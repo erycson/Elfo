@@ -5,11 +5,12 @@
 
 use crate::procfs;
 use crate::sys::errno::{EACCES, EBADF, EEXIST, EINVAL, EISDIR, EMFILE, ENOENT, ENOTDIR};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const MAX_FDS: usize = 256;
 
@@ -36,6 +37,16 @@ pub enum Fd {
         entries: Vec<(String, bool)>,
         pos: usize,
     },
+    /// Arquivo em RAM (prefixo configurado em ELFO_TMPFS). `pos` é compartilhado entre
+    /// duplicatas, como o cursor de um descritor no Linux.
+    Ram {
+        node: Node,
+        pos: Arc<Mutex<u64>>,
+        readable: bool,
+        writable: bool,
+        append: bool,
+        ino: u64,
+    },
     /// Arquivo virtual de /proc: conteúdo gerado na abertura.
     Mem {
         data: Vec<u8>,
@@ -43,17 +54,105 @@ pub enum Fd {
     },
 }
 
+/// Conteúdo de um arquivo em RAM. Compartilhado por todos os descritores que o abriram.
+pub type Node = Arc<Mutex<Vec<u8>>>;
+
 struct Table {
     root: PathBuf,
     fds: Vec<Option<Fd>>,
+    /// Prefixos do convidado (normalizados, ex.: "/tmp") servidos em RAM.
+    tmpfs: Vec<String>,
+    /// Arquivos em RAM, pela chave do caminho do convidado normalizado.
+    ram: BTreeMap<String, Node>,
 }
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
 
-/// Inicializa a tabela com stdin/stdout/stderr e a raiz do convidado.
-pub fn init(root: PathBuf) {
+/// Inicializa a tabela com stdin/stdout/stderr, a raiz do convidado e os prefixos em RAM.
+pub fn init(root: PathBuf, tmpfs: &[String]) {
     let fds = vec![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr)];
-    *TABLE.lock().expect("mutex de arquivos envenenado") = Some(Table { root, fds });
+    let tmpfs = tmpfs.iter().filter_map(|p| norm(p)).collect();
+    *TABLE.lock().expect("mutex de arquivos envenenado") = Some(Table {
+        root,
+        fds,
+        tmpfs,
+        ram: BTreeMap::new(),
+    });
+}
+
+/// Prefixos em RAM vindos de ELFO_TMPFS (separados por vírgula). Ausente = tudo no disco.
+pub fn tmpfs_from_env() -> Vec<String> {
+    std::env::var("ELFO_TMPFS")
+        .map(|v| {
+            v.split(',')
+                .map(str::to_string)
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Caminho do convidado normalizado ("/a/b"), sem "." e barras repetidas.
+/// Devolve None se houver ".." ou prefixo de unidade (esses são recusados em `resolve`).
+fn norm(guest: &str) -> Option<String> {
+    let mut out = String::new();
+    for comp in Path::new(guest).components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => {
+                out.push('/');
+                out.push_str(&name.to_string_lossy());
+            }
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// Chave em RAM se `guest` está em um prefixo configurado; None se é do disco.
+fn ram_key(t: &Table, guest: &str) -> Option<String> {
+    let key = norm(guest)?;
+    let inside = t.tmpfs.iter().any(|pre| {
+        key == *pre
+            || (key.starts_with(pre.as_str()) && key.as_bytes().get(pre.len()) == Some(&b'/'))
+    });
+    inside.then_some(key)
+}
+
+/// Diretório em RAM: é um prefixo, ou algum arquivo em RAM está abaixo dele.
+fn ram_is_dir(t: &Table, key: &str) -> bool {
+    t.tmpfs.iter().any(|pre| pre == key)
+        || t.ram
+            .keys()
+            .any(|k| k.starts_with(key) && k.as_bytes().get(key.len()) == Some(&b'/'))
+}
+
+/// Entradas diretas de um diretório em RAM (subdiretórios implícitos, arquivos).
+fn ram_list(t: &Table, key: &str) -> Vec<(String, bool)> {
+    let prefix = if key == "/" {
+        "/".to_string()
+    } else {
+        format!("{key}/")
+    };
+    let mut names: BTreeMap<String, bool> = BTreeMap::new();
+    for k in t.ram.keys() {
+        if let Some(rest) = k.strip_prefix(&prefix) {
+            match rest.split_once('/') {
+                Some((dir, _)) => {
+                    names.entry(dir.to_string()).or_insert(true);
+                }
+                None => {
+                    names.insert(rest.to_string(), false);
+                }
+            }
+        }
+    }
+    let mut entries = vec![(".".to_string(), true), ("..".to_string(), true)];
+    entries.extend(names);
+    entries
 }
 
 fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
@@ -114,6 +213,13 @@ pub fn stat_path(guest: &str) -> Result<(bool, u64, u64), i64> {
             None => Err(-ENOENT),
         };
     }
+    if let Some(key) = with(|t| ram_key(t, guest)) {
+        return with(|t| match t.ram.get(&key) {
+            Some(n) => Ok((false, lock(n).len() as u64, ident(Path::new(&key)))),
+            None if ram_is_dir(t, &key) => Ok((true, 0, ident(Path::new(&key)))),
+            None => Err(-ENOENT),
+        });
+    }
     let path = with(|t| resolve(&t.root, guest))?;
     match std::fs::metadata(&path) {
         Ok(m) => Ok((m.is_dir(), m.len(), ident(&path))),
@@ -133,6 +239,9 @@ pub fn open(guest: &str, flags: u64) -> i64 {
             Some(data) => with(|t| install(&mut t.fds, Fd::Mem { data, pos: 0 })),
             None => -ENOENT,
         };
+    }
+    if let Some(key) = with(|t| ram_key(t, guest)) {
+        return open_ram(&key, flags);
     }
     with(|t| {
         let path = match resolve(&t.root, guest) {
@@ -175,10 +284,94 @@ pub fn open(guest: &str, flags: u64) -> i64 {
     })
 }
 
+/// Abertura de um caminho em RAM (ver `ram_key`).
+fn open_ram(key: &str, flags: u64) -> i64 {
+    let acc = flags & O_ACCMODE;
+    let writing = acc != 0;
+    let ino = ident(Path::new(key));
+    with(|t| {
+        let existing = t.ram.get(key).cloned();
+        let node = match existing {
+            Some(n) => {
+                if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                    return -EEXIST;
+                }
+                n
+            }
+            None if ram_is_dir(t, key) => {
+                if writing {
+                    return -EISDIR;
+                }
+                let entries = ram_list(t, key);
+                return install(&mut t.fds, Fd::Dir { entries, pos: 0 });
+            }
+            None => {
+                if flags & O_CREAT == 0 {
+                    return -ENOENT;
+                }
+                let n: Node = Arc::new(Mutex::new(Vec::new()));
+                t.ram.insert(key.to_string(), Arc::clone(&n));
+                n
+            }
+        };
+        if writing && flags & O_TRUNC != 0 {
+            lock(&node).clear();
+        }
+        install(
+            &mut t.fds,
+            Fd::Ram {
+                node,
+                pos: Arc::new(Mutex::new(0)),
+                readable: acc != O_WRONLY,
+                writable: writing,
+                append: flags & O_APPEND != 0,
+                ino,
+            },
+        )
+    })
+}
+
+fn lock(n: &Node) -> std::sync::MutexGuard<'_, Vec<u8>> {
+    n.lock().expect("mutex de arquivo em RAM envenenado")
+}
+
+/// Lê de um arquivo em RAM a partir de `*pos` e avança o cursor.
+fn ram_read(node: &Node, pos: &Mutex<u64>, buf: &mut [u8]) -> i64 {
+    let mut p = pos.lock().expect("mutex de cursor envenenado");
+    let data = lock(node);
+    let start = (*p as usize).min(data.len());
+    let n = buf.len().min(data.len() - start);
+    buf[..n].copy_from_slice(&data[start..start + n]);
+    *p += n as u64;
+    n as i64
+}
+
+/// Grava em `off` (ou no fim, com O_APPEND). Estende com zeros se `off` passa do tamanho.
+fn ram_write_at(node: &Node, off: u64, data: &[u8]) -> usize {
+    let mut v = lock(node);
+    let off = off as usize;
+    if v.len() < off + data.len() {
+        v.resize(off + data.len(), 0);
+    }
+    v[off..off + data.len()].copy_from_slice(data);
+    data.len()
+}
+
 /// unlink(guest): remove um arquivo (não diretório) da raiz do convidado.
 pub fn unlink(guest: &str) -> i64 {
     if is_proc(guest) {
         return -EACCES;
+    }
+    if let Some(key) = with(|t| ram_key(t, guest)) {
+        return with(|t| {
+            if t.ram.remove(&key).is_some() {
+                0
+            } else if ram_is_dir(t, &key) {
+                -EISDIR
+            } else {
+                -ENOENT
+            }
+        });
     }
     with(|t| {
         let path = match resolve(&t.root, guest) {
@@ -279,6 +472,13 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
             *pos += n;
             n as i64
         }
+        Fd::Ram {
+            node,
+            pos,
+            readable: true,
+            ..
+        } => ram_read(node, pos, buf),
+        Fd::Ram { .. } => -EBADF,
         Fd::Stdout | Fd::Stderr | Fd::Dir { .. } => -EBADF,
     })
     .unwrap_or_else(|e| e)
@@ -288,6 +488,21 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
 pub fn write(fd: u64, data: &[u8]) -> i64 {
     with_fd(fd, |entry| match entry {
         Fd::File { f, .. } => f.write(data).map_or(-EINVAL, |n| n as i64),
+        Fd::Ram {
+            node,
+            pos,
+            writable: true,
+            append,
+            ..
+        } => {
+            let mut p = pos.lock().expect("mutex de cursor envenenado");
+            if *append {
+                *p = lock(node).len() as u64;
+            }
+            let n = ram_write_at(node, *p, data);
+            *p += n as u64;
+            n as i64
+        }
         _ => -EBADF,
     })
     .unwrap_or_else(|e| e)
@@ -297,6 +512,11 @@ pub fn write(fd: u64, data: &[u8]) -> i64 {
 pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     with_fd(fd, |entry| match entry {
         Fd::File { f, .. } => f.seek_write(data, off).map_err(|e| io_errno(&e)),
+        Fd::Ram {
+            node,
+            writable: true,
+            ..
+        } => Ok(ram_write_at(node, off, data)),
         _ => Err(-EBADF),
     })?
 }
@@ -305,6 +525,14 @@ pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
 pub fn truncate(fd: u64, len: u64) -> i64 {
     with_fd(fd, |entry| match entry {
         Fd::File { f, .. } => f.set_len(len).map_or_else(|e| io_errno(&e), |()| 0),
+        Fd::Ram {
+            node,
+            writable: true,
+            ..
+        } => {
+            lock(node).resize(len as usize, 0);
+            0
+        }
         _ => -EINVAL,
     })
     .unwrap_or_else(|e| e)
@@ -317,6 +545,7 @@ pub fn fstat_info(fd: u64) -> Result<(bool, u64, u64), i64> {
             .metadata()
             .map(|m| (m.is_dir(), m.len(), *ino))
             .map_err(|_| -EINVAL),
+        Fd::Ram { node, ino, .. } => Ok((false, lock(node).len() as u64, *ino)),
         Fd::Mem { data, .. } => Ok((false, data.len() as u64, 0)),
         Fd::Dir { .. } => Ok((true, 0, 0)),
         Fd::Stdin | Fd::Stdout | Fd::Stderr => Ok((false, 0, 0)),
@@ -337,6 +566,17 @@ pub fn host_file_path(fd: u64) -> Option<PathBuf> {
 pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
     with_fd(fd, |entry| match entry {
         Fd::File { f, .. } => f.seek_read(buf, off).map_err(|e| io_errno(&e)),
+        Fd::Ram {
+            node,
+            readable: true,
+            ..
+        } => {
+            let data = lock(node);
+            let start = (off as usize).min(data.len());
+            let n = buf.len().min(data.len() - start);
+            buf[..n].copy_from_slice(&data[start..start + n]);
+            Ok(n)
+        }
         Fd::Mem { data, .. } => {
             let start = (off as usize).min(data.len());
             let n = buf.len().min(data.len() - start);
@@ -357,6 +597,21 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
                 _ => return -EINVAL,
             };
             f.seek(pos).map_or(-EINVAL, |p| p as i64)
+        }
+        Fd::Ram { node, pos, .. } => {
+            let mut p = pos.lock().expect("mutex de cursor envenenado");
+            let base = match whence {
+                0 => 0i64,
+                1 => *p as i64,
+                2 => lock(node).len() as i64,
+                _ => return -EINVAL,
+            };
+            let np = base + off;
+            if np < 0 {
+                return -EINVAL;
+            }
+            *p = np as u64;
+            np
         }
         Fd::Mem { data, pos } => {
             let base = match whence {
@@ -395,6 +650,21 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         Fd::Mem { data, pos } => Fd::Mem {
             data: data.clone(),
             pos: *pos,
+        },
+        Fd::Ram {
+            node,
+            pos,
+            readable,
+            writable,
+            append,
+            ino,
+        } => Fd::Ram {
+            node: Arc::clone(node),
+            pos: Arc::clone(pos),
+            readable: *readable,
+            writable: *writable,
+            append: *append,
+            ino: *ino,
         },
     })
 }
@@ -461,6 +731,65 @@ pub fn console_of(fd: u64) -> Option<u32> {
 pub fn is_writable(fd: u64) -> bool {
     with_fd(fd, |entry| {
         matches!(entry, Fd::File { .. } | Fd::Stdout | Fd::Stderr)
+            || matches!(entry, Fd::Ram { writable: true, .. })
     })
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tabela(prefixos: &[&str]) -> Table {
+        Table {
+            root: PathBuf::from("raiz"),
+            fds: Vec::new(),
+            tmpfs: prefixos.iter().filter_map(|p| norm(p)).collect(),
+            ram: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn norm_remove_ponto_e_barras_repetidas() {
+        assert_eq!(norm("/tmp//a/./b").as_deref(), Some("/tmp/a/b"));
+        assert_eq!(norm("/").as_deref(), Some("/"));
+        assert_eq!(norm("/tmp/../etc"), None);
+    }
+
+    #[test]
+    fn ram_so_pega_o_prefixo_inteiro() {
+        let t = tabela(&["/tmp"]);
+        assert_eq!(ram_key(&t, "/tmp/x").as_deref(), Some("/tmp/x"));
+        assert_eq!(ram_key(&t, "/tmp").as_deref(), Some("/tmp"));
+        // "/tmpx" é outro nome, não está dentro de /tmp.
+        assert_eq!(ram_key(&t, "/tmpx/y"), None);
+        assert_eq!(ram_key(&t, "/etc/passwd"), None);
+        assert_eq!(ram_key(&t, "/tmp/../etc"), None);
+    }
+
+    #[test]
+    fn diretorio_em_ram_aparece_pelos_arquivos_abaixo() {
+        let mut t = tabela(&["/tmp"]);
+        t.ram
+            .insert("/tmp/a/b.txt".into(), Arc::new(Mutex::new(vec![1])));
+        t.ram
+            .insert("/tmp/c".into(), Arc::new(Mutex::new(Vec::new())));
+        assert!(ram_is_dir(&t, "/tmp"));
+        assert!(ram_is_dir(&t, "/tmp/a"));
+        assert!(!ram_is_dir(&t, "/tmp/c"));
+        let nomes: Vec<_> = ram_list(&t, "/tmp").into_iter().map(|e| e.0).collect();
+        assert_eq!(nomes, [".", "..", "a", "c"]);
+    }
+
+    #[test]
+    fn escrita_em_ram_estende_com_zeros_e_le_de_volta() {
+        let n: Node = Arc::new(Mutex::new(Vec::new()));
+        assert_eq!(ram_write_at(&n, 2, b"ab"), 2);
+        assert_eq!(*lock(&n), vec![0, 0, b'a', b'b']);
+        let pos = Mutex::new(1u64);
+        let mut buf = [0u8; 4];
+        assert_eq!(ram_read(&n, &pos, &mut buf), 3);
+        assert_eq!(&buf[..3], &[0, b'a', b'b']);
+        assert_eq!(*pos.lock().unwrap(), 4);
+    }
 }

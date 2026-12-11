@@ -42,7 +42,7 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
     let guest_name = program
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    files::init(root.clone());
+    files::init(root.clone(), &files::tmpfs_from_env());
     procfs::set_process(program.to_path_buf(), guest_name.clone(), argv.clone());
 
     let data =

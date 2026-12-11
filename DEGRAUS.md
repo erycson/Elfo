@@ -13,7 +13,8 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 5 | AppContainer + Job Object | feito (AppContainer opt-in, ver nota) | commit do degrau 5 (ver git log) |
 | 6 | Trampolines para read/write/futex (quentes) | feito (ganho pequeno, ver nota) | commit do degrau 6 (ver git log) |
 | 7 | Imagem abstrata (rootfs + manifesto + volumes + build em arquivo único) | pendente (só desenho) | |
-| 8 | I/O direto no Windows: open sem stat prévio, fstat sem clonar caminho, inode guardado na abertura | feito | commit do degrau 8 (ver git log) |
+| 8 | I/O direto no Windows: open sem stat prévio, fstat sem clonar caminho, inode guardado na abertura | feito | b521777 |
+| 8b | Parâmetro ELFO_TMPFS: prefixos do convidado em RAM, para comparar com tmpfs do Kiri | feito | commit do 8b (ver git log) |
 | 9 | Threads reais: clone(CLONE_THREAD) em thread do Windows, futex nativo, base de fs por thread no TEB | pendente | |
 | 10 | Sinais: rt_sigaction/rt_sigprocmask/kill entregues pelo loader (VEH e Ctrl events) | pendente | |
 | 11 | fork e clone gerais: processo filho via CreateProcess com estado do convidado | pendente | |
@@ -87,6 +88,16 @@ O custo que sobra é quase todo do NTFS: `open`+`close` nativo custa ~55 µs por
 
 Para cair abaixo desse piso seria preciso manter o handle aberto entre `fopen` e `fclose` (cache de handles). Isso muda a semântica (o arquivo fica travado para renomear e apagar, a não ser que se use FILE_SHARE_DELETE) e precisa de decisão sua antes de implementar. Outra alavanca é excluir a pasta da imagem do antivírus (Microsoft Defender), que cobra no close. Isso é uma configuração de segurança: quem aplica é você.
 
+### 8b: feito (parâmetro ELFO_TMPFS, arquivos em RAM)
+
+Para comparar arquivo com arquivo (o Kiri usa `--tmpfs /rootfs/tmp`), o loader aceita `ELFO_TMPFS=/tmp` (lista separada por vírgula). Caminhos dentro desses prefixos viram arquivos em RAM: começam vazios, somem ao sair, e nada é gravado no disco. Sem a variável, tudo segue no disco. Quando o degrau 7 (manifesto) existir, esse parâmetro vira um volume do manifesto.
+
+Limites desta versão:
+
+- `mmap` com `MAP_SHARED` e escrita em arquivo de RAM devolve `EINVAL`: não há arquivo do host para gravar de volta. O modo somente leitura e o `MAP_PRIVATE` funcionam.
+- Os prefixos em RAM ocultam o conteúdo do disco na mesma pasta do convidado.
+- `open`/`read`/`write`/`lseek`/`dup`/`fstat`/`unlink` estão implementados em RAM. Diretórios em RAM são listados a partir dos arquivos abaixo deles.
+
 ### 7: pendente (só desenho, sem formato fixo)
 Objetivo: rodar uma aplicação Linux pronta (imagem Alpine ou Distroless) direto no Windows, sem WSL nem VM. O Elfo já faz isso porque traduz as syscalls no próprio processo; o degrau 7 só define como a aplicação é empacotada.
 
@@ -99,7 +110,7 @@ Conceitos (abstratos, sem formato fixo):
 
 Fora de escopo deste degrau: formato de arquivo, comandos de linha de comando e compatibilidade com o formato do Docker. Isso vira uma camada posterior, que simula o Docker (rodar e fazer build de imagens) por cima destes conceitos.
 
-### Benchmark PHP: Elfo x Kiri (pós degrau 6)
+### Benchmark PHP: Elfo x Kiri (pós degrau 8b)
 Mesmo binário nos dois lados: `php83` 8.3.36 da fixture do Alpine. Elfo roda direto no Windows (release). Kiri roda o mesmo binário com `chroot` dentro de um container `alpine` (kernel WSL2 do Kiri). Mediana de 3 execuções; tempo interno do PHP em ms, exceto startup.
 
 | Carga | Elfo | Kiri | Traps `fs:` no Elfo | Observação |
@@ -122,3 +133,15 @@ Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs
 - Sinais: entrega não implementada (sigaction/sigprocmask são stubs).
 - Entropia de AT_RANDOM fraca.
 - A pilha de guest roda com o VEH no mesmo stack.
+
+
+### Benchmark de arquivo: disco x RAM x tmpfs (pós degrau 8b)
+
+Medição com `php_ms` (tempo interno do PHP), mediana de 3 rodadas. Arquivo com arquivo: o Elfo em RAM usa `ELFO_TMPFS=/tmp` e o Kiri usa `--tmpfs /rootfs/tmp`.
+
+| Carga | Elfo disco (NTFS) | Elfo RAM | Kiri tmpfs |
+|---|---|---|---|
+| I/O (2000 `file_put_contents`, arquivo recriado) | 147 ms | 1 ms | 3 ms |
+| CPU / chamadas / syscalls | 17 / 11 / 3 ms | 16 / 12 / 3 ms | 15 / 11 / 14 ms |
+
+Leitura: em RAM, o Elfo fica na frente do Kiri em I/O. Em disco, o custo é o NTFS (abrir e fechar arquivo), e o piso medido é ~55 µs por par `open`+`close`. Esse é o número que o manifesto e o cache de handles precisam atacar.

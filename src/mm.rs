@@ -526,7 +526,7 @@ mod tests {
     fn mapeamento_compartilhado_grava_no_arquivo() {
         let dir = std::env::temp_dir().join(format!("elfo-mm-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        files::init(dir.clone());
+        files::init(dir.clone(), &[]);
         init().unwrap();
         let fd = files::open("/dado.bin", O_RDWR | O_CREAT | O_TRUNC);
         assert!(fd >= 0, "open devolveu {fd}");
