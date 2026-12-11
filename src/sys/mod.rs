@@ -27,6 +27,7 @@ pub mod errno {
     pub const ERANGE: i64 = 34;
     pub const ENOTTY: i64 = 25;
     pub const ENOSYS: i64 = 38;
+    pub const EPERM: i64 = 1;
 }
 
 const SYS_MMAP: u64 = 9;
@@ -77,6 +78,10 @@ const SYS_GETEUID: u64 = 107;
 const SYS_GETEGID: u64 = 108;
 const SYS_GETPPID: u64 = 110;
 const SYS_ARCH_PRCTL: u64 = 158;
+const SYS_PRCTL: u64 = 157;
+const SYS_ACCESS: u64 = 21;
+const SYS_GETRLIMIT: u64 = 97;
+const SYS_PRLIMIT64: u64 = 302;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_EXIT_GROUP: u64 = 231;
 
@@ -129,6 +134,10 @@ pub fn dispatch(c: &CONTEXT) -> i64 {
         SYS_GETPPID => proc::getppid(),
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => proc::zero_id(),
         SYS_ARCH_PRCTL => proc::arch_prctl(a[0], a[1]),
+        SYS_PRCTL => proc::prctl(a[0]),
+        SYS_GETRLIMIT => proc::getrlimit(a[0], a[1]),
+        SYS_PRLIMIT64 => proc::prlimit64(a[1], a[2], a[3]),
+        SYS_ACCESS => fs::access(a[0], a[1]),
         SYS_SET_TID_ADDRESS => proc::set_tid_address(),
         SYS_EXIT | SYS_EXIT_GROUP => proc::exit_process(a[0]),
         _ => {

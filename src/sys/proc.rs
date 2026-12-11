@@ -1,8 +1,11 @@
 //! Syscalls de processo/thread e o mínimo de terminal exigido pelo musl.
 
-use super::errno::{EFAULT, EINVAL, ENOTTY};
+use super::errno::{EFAULT, EINVAL, ENOTTY, EPERM};
 use crate::fsemu;
 use crate::mem;
+const RLIMIT_NOFILE: u64 = 7;
+const RLIMIT_STACK: u64 = 3;
+
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
@@ -21,10 +24,51 @@ pub fn zero_id() -> i64 {
     0
 }
 
-/// gettid: id da thread atual (o convidado roda numa thread só, mas o id é real).
+/// prctl(option): só PR_SET_VMA (nomes de regiões, sem equivalente no Windows) é aceito, como no-op.
+pub fn prctl(option: u64) -> i64 {
+    const PR_SET_VMA: u64 = 0x5356_4d41;
+    if option == PR_SET_VMA { 0 } else { -EINVAL }
+}
+
+/// Limites de recurso simulados: pilha de 8 MB, nofile de 1024 e o resto ilimitado.
+fn limite_de(resource: u64) -> (u64, u64) {
+    const RLIM_INFINITY: u64 = u64::MAX;
+    match resource {
+        RLIMIT_STACK => (8 << 20, RLIM_INFINITY),
+        RLIMIT_NOFILE => (1024, 1024),
+        _ => (RLIM_INFINITY, RLIM_INFINITY),
+    }
+}
+
+/// getrlimit(resource, rlim): escreve {cur, max} no convidado.
+pub fn getrlimit(resource: u64, buf: u64) -> i64 {
+    if buf == 0 {
+        return -EFAULT;
+    }
+    let (cur, max) = limite_de(resource);
+    // SAFETY: buf aponta para um struct rlimit de 16 bytes no convidado.
+    let dst = unsafe { mem::slice_mut(buf, 16) };
+    dst[0..8].copy_from_slice(&cur.to_le_bytes());
+    dst[8..16].copy_from_slice(&max.to_le_bytes());
+    0
+}
+
+/// prlimit64(resource, new, old): consulta funciona; alterar limites não é suportado.
+pub fn prlimit64(resource: u64, new: u64, old: u64) -> i64 {
+    if new != 0 {
+        return -EPERM;
+    }
+    if old == 0 {
+        return 0;
+    }
+    getrlimit(resource, old)
+}
+
+/// gettid: o convidado roda numa thread só, que é a principal, então tid == pid, como no Linux.
+/// (O id de thread do Windows não serve: programas como o PHP comparam getpid() com gettid()
+/// para saber se estão na thread principal.)
 pub fn gettid() -> i64 {
-    // SAFETY: GetCurrentThreadId não tem pré-condições.
-    i64::from(unsafe { GetCurrentThreadId() })
+    getpid()
 }
 
 pub fn getpid() -> i64 {

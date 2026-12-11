@@ -6,3 +6,6 @@ fixtures/alpine/busybox
 # Python do Alpine: binários e bibliotecas baixados por fetch.py (o script fica versionado)
 /fixtures/alpine-py/*
 !/fixtures/alpine-py/fetch.py
+# PHP do Alpine: mesma regra do alpine-py
+/fixtures/alpine-php/*
+!/fixtures/alpine-php/fetch.py

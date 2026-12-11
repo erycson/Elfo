@@ -133,6 +133,19 @@ pub fn fstat(fd: u64, statbuf: u64) -> i64 {
     }
 }
 
+/// access(path, mode): existência do caminho. O Windows não tem bits de permissão POSIX aqui,
+/// então F_OK/R_OK/W_OK/X_OK valem só para "o caminho existe".
+pub fn access(path: u64, _mode: u64) -> i64 {
+    let p = match guest_path(path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match files::stat_path(&p) {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
 /// readlink(path, buf, size): só os links de /proc são suportados.
 pub fn readlink(path: u64, buf: u64, size: u64) -> i64 {
     let p = match guest_path(path) {
