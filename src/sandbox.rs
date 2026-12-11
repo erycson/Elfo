@@ -40,10 +40,17 @@ pub const VAR_SANDBOX: &str = "ELFO_SANDBOX";
 /// Variável que marca o filho já dentro do sandbox.
 pub const VAR_CHILD: &str = "ELFO_SANDBOX_CHILD";
 
-/// Limite de memória comprometida do convidado (bytes).
+/// Variáveis com os limites pedidos pelo manifesto de uma imagem.
+pub const VAR_MEMORIA: &str = "ELFO_LIMIT_MEMORY";
+pub const VAR_PROCESSOS: &str = "ELFO_LIMIT_PROCESSES";
+/// Limite de memória comprometida do convidado (bytes), se nada foi pedido.
 const LIMITE_MEMORIA: usize = 2 << 30;
-/// Máximo de processos do convidado (cada fork é um processo do Windows).
+/// Máximo de processos do convidado (cada fork é um processo do Windows), se nada foi pedido.
 const LIMITE_PROCESSOS: u32 = 256;
+
+fn limite<T: std::str::FromStr>(var: &str, padrao: T) -> T {
+    env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(padrao)
+}
 /// Nome do perfil AppContainer (até 64 caracteres).
 const NOME_PERFIL: &str = "elfo.guest";
 /// PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES.
@@ -103,8 +110,8 @@ fn criar_no_job(
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     // Contra fork bomb.
-    limites.BasicLimitInformation.ActiveProcessLimit = LIMITE_PROCESSOS;
-    limites.ProcessMemoryLimit = LIMITE_MEMORIA;
+    limites.BasicLimitInformation.ActiveProcessLimit = limite(VAR_PROCESSOS, LIMITE_PROCESSOS);
+    limites.ProcessMemoryLimit = limite(VAR_MEMORIA, LIMITE_MEMORIA);
     // SAFETY: `limites` tem o tamanho e o layout esperados pela API.
     let ok = unsafe {
         SetInformationJobObject(

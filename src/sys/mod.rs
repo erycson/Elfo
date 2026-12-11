@@ -25,6 +25,7 @@ pub mod errno {
     pub const ERESTART: i64 = 512;
     pub const EOPNOTSUPP: i64 = 95;
     pub const ENOENT: i64 = 2;
+    pub const EROFS: i64 = 30;
     pub const EDEADLK: i64 = 35;
     pub const EOVERFLOW: i64 = 75;
     pub const ENOLCK: i64 = 37;

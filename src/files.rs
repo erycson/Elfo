@@ -229,11 +229,68 @@ impl Table {
     }
 }
 
+/// Um volume: pasta do host montada num caminho do convidado (degrau 7).
+pub struct Volume {
+    pub guest: String,
+    pub host: PathBuf,
+    pub somente_leitura: bool,
+}
+
+static VOLUMES: std::sync::OnceLock<Vec<Volume>> = std::sync::OnceLock::new();
+
+/// Registra os volumes da execução. Cada ponto de montagem vira um diretório no espaço de
+/// nomes em RAM, para aparecer na listagem do pai. Só vale uma vez por processo.
+pub fn monta_volumes(volumes: Vec<Volume>) -> Result<(), String> {
+    let mut vs = Vec::new();
+    for v in volumes {
+        let guest = norm(&v.guest).ok_or_else(|| format!("volume {}: caminho invalido", v.guest))?;
+        if guest == "/" {
+            return Err("volume em / nao e suportado".to_string());
+        }
+        std::fs::create_dir_all(&v.host)
+            .map_err(|e| format!("volume {guest}: {}: {e}", v.host.display()))?;
+        with(|t| {
+            let mut acc = String::new();
+            for comp in guest.split('/').filter(|c| !c.is_empty()) {
+                acc.push('/');
+                acc.push_str(comp);
+                if !t.ram.contains_key(&acc) {
+                    t.ram.insert(acc.clone(), RamEntry::Dir(RamNode::novo(S_IFDIR | 0o755)));
+                }
+            }
+        });
+        vs.push(Volume { guest, ..v });
+    }
+    VOLUMES.set(vs).map_err(|_| "volumes ja montados".to_string())
+}
+
+/// Volume que contém `guest` (o de caminho mais longo) e o resto do caminho dentro dele.
+fn volume_de(guest: &str) -> Option<(&'static Volume, String)> {
+    let key = norm(guest)?;
+    VOLUMES
+        .get()?
+        .iter()
+        .filter(|v| {
+            key == v.guest || (key.starts_with(v.guest.as_str()) && key.as_bytes().get(v.guest.len()) == Some(&b'/'))
+        })
+        .max_by_key(|v| v.guest.len())
+        .map(|v| (v, key[v.guest.len()..].to_string()))
+}
+
+/// O caminho está num volume montado como somente leitura?
+fn volume_ro(guest: &str) -> bool {
+    volume_de(guest).is_some_and(|(v, _)| v.somente_leitura)
+}
+
 /// Chave em RAM se `guest` está em um prefixo configurado; None se é do disco.
 fn ram_key(t: &Table, guest: &str) -> Option<String> {
     let key = norm(guest)?;
+    if volume_de(&key).is_some() {
+        return None;
+    }
     let inside = t.tmpfs.iter().any(|pre| {
-        key == *pre
+        pre == "/"
+            || key == *pre
             || (key.starts_with(pre.as_str()) && key.as_bytes().get(pre.len()) == Some(&b'/'))
     });
     inside.then_some(key)
@@ -295,8 +352,11 @@ fn nome_do_host(nome: &str) -> String {
 
 /// Converte um caminho do convidado, já sem "..", em caminho do Windows dentro da raiz.
 pub fn resolve(root: &Path, guest: &str) -> Result<PathBuf, i64> {
-    let mut out = root.to_path_buf();
-    for comp in guest.split('/') {
+    let (mut out, resto) = match volume_de(guest) {
+        Some((v, resto)) => (v.host.clone(), resto),
+        None => (root.to_path_buf(), guest.to_string()),
+    };
+    for comp in resto.split('/') {
         match comp {
             "" | "." => {}
             ".." => return Err(-EACCES),
@@ -306,12 +366,38 @@ pub fn resolve(root: &Path, guest: &str) -> Result<PathBuf, i64> {
     Ok(out)
 }
 
-/// Caminho do host de um caminho do convidado (usado pelo loader para o interpretador).
-pub fn host_path(guest: &str) -> Result<PathBuf, String> {
-    let recusado = |e| format!("caminho {guest} recusado (errno {e})");
-    let abs = ops::absoluto_com_links(ops::AT_FDCWD, guest, true).map_err(recusado)?;
-    let root = with(|t| t.root.clone());
-    resolve(&root, &abs).map_err(recusado)
+/// Nome de um arquivo do host como o convidado o vê (desfaz a troca dos caracteres do Windows).
+pub fn nome_no_convidado(host: &str) -> String {
+    nome_do_host(host)
+}
+
+/// Modo (com o tipo) e, se for link simbólico, o alvo de um caminho do host. Serve ao build.
+pub fn info_do_host(path: &Path) -> io::Result<(u32, Option<String>)> {
+    let st = disco::stat(path)?;
+    let alvo = if st.mode & S_IFMT == S_IFLNK { Some(disco::le_link(path)?) } else { None };
+    Ok((st.mode, alvo))
+}
+
+/// Põe uma entrada no espaço de nomes em RAM (a camada da imagem). Os pais já existem.
+pub fn semeia(caminho: &str, mode: u32, dados: &[u8], alvo: Option<&str>) -> Result<(), String> {
+    let key = norm(caminho).ok_or_else(|| format!("caminho invalido na imagem: {caminho}"))?;
+    let no = RamNode::novo(mode);
+    let entrada = match mode & S_IFMT {
+        S_IFDIR => RamEntry::Dir(no),
+        S_IFLNK => {
+            let alvo = alvo.unwrap_or("");
+            no.define_alvo(alvo);
+            RamEntry::Link(no, alvo.to_string())
+        }
+        _ => {
+            if !dados.is_empty() {
+                no.write_at(0, dados).map_err(|e| format!("{caminho}: errno {}", -e))?;
+            }
+            RamEntry::File(no)
+        }
+    };
+    with(|t| t.ram.insert(key, entrada));
+    Ok(())
 }
 
 fn io_errno(e: &io::Error) -> i64 {
@@ -447,6 +533,9 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
 }
 
 fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
+    if (flags & O_ACCMODE != 0 || flags & (O_CREAT | O_TRUNC) != 0) && volume_ro(guest) {
+        return -EROFS;
+    }
     if is_proc(guest) {
         return open_proc(guest, flags);
     }

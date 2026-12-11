@@ -3,11 +3,12 @@
 
 use super::inotify;
 use super::meta::{Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Tempo};
-use super::{Fd, RamEntry, Table, disco, io_errno, is_proc, ram_is_dir, ram_key, resolve, with};
+use super::{Fd, RamEntry, Table, disco, io_errno, is_proc, ram_is_dir, ram_key, resolve, volume_ro, with};
 use crate::procfs;
 use crate::ram::RamNode;
 use crate::sys::errno::{
-    EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, EXDEV,
+    EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, EROFS,
+    EXDEV,
 };
 use std::sync::Arc;
 
@@ -231,7 +232,13 @@ fn com_aviso(
 }
 
 fn nao_virtual(guest: &str) -> Result<(), i64> {
-    if is_proc(guest) { Err(-EACCES) } else { Ok(()) }
+    if is_proc(guest) {
+        Err(-EACCES)
+    } else if volume_ro(guest) {
+        Err(-EROFS)
+    } else {
+        Ok(())
+    }
 }
 
 pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {

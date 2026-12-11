@@ -12,7 +12,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 4 | Python, depois PHP | feito | commit do degrau 4 (ver git log) |
 | 5 | AppContainer + Job Object | feito (AppContainer opt-in, ver nota) | commit do degrau 5 (ver git log) |
 | 6 | Trampolines para read/write/futex (quentes) | feito (ganho pequeno, ver nota) | commit do degrau 6 (ver git log) |
-| 7 | Imagem abstrata (rootfs + manifesto + volumes + build em arquivo único) | pendente (só desenho) | |
+| 7 | Imagem abstrata (rootfs + manifesto + volumes + build em arquivo único) | feito | `loader build` / `loader run`, `src/imagem.rs`, `tests/imagem.rs` |
 | 8 | I/O direto no Windows: open sem stat prévio, fstat sem clonar caminho, inode guardado na abertura | feito | b521777 |
 | 8b | Parâmetro ELFO_TMPFS: prefixos do convidado em RAM, para comparar com tmpfs do Kiri | feito | commit do 8b (ver git log) |
 | 9 | Threads reais: clone(CLONE_THREAD) em thread do Windows, futex nativo, base de fs por thread no TEB | feito (ver nota) | commit do degrau 9 (ver git log) |
@@ -142,7 +142,7 @@ Para cair abaixo desse piso seria preciso manter o handle aberto entre `fopen` e
 
 ### 8b: feito (parâmetro ELFO_TMPFS, arquivos em RAM)
 
-Para comparar arquivo com arquivo (o Kiri usa `--tmpfs /rootfs/tmp`), o loader aceita `ELFO_TMPFS=/tmp` (lista separada por vírgula). Caminhos dentro desses prefixos viram arquivos em RAM: começam vazios, somem ao sair, e nada é gravado no disco. Sem a variável, tudo segue no disco. Quando o degrau 7 (manifesto) existir, esse parâmetro vira um volume do manifesto.
+Para comparar arquivo com arquivo (o Kiri usa `--tmpfs /rootfs/tmp`), o loader aceita `ELFO_TMPFS=/tmp` (lista separada por vírgula). Caminhos dentro desses prefixos viram arquivos em RAM: começam vazios, somem ao sair, e nada é gravado no disco. Sem a variável, tudo segue no disco. No modo imagem (degrau 7) o rootfs inteiro fica em RAM e a persistência é por volume.
 
 Limites desta versão:
 
@@ -209,17 +209,20 @@ Busybox, Python 3.12 e PHP 8.3 rodados no loader; o que apareceu como `ENOSYS` f
 - Socket segue o mesmo modelo. A tabela de descrições fica na memória do loader, com contagem de referências. Fork duplica a referência; o handle do Windows vai para o processo filho por duplicação (`NtDuplicateObject`) ou `WSADuplicateSocket`. Fechar de um lado não derruba a conexão do outro enquanto houver referência.
 - Implementado: o filho do `fork` herda a tabela e os handles; o socket clonado aceita conexões no filho (`tests/rede.rs`).
 
-### 7: pendente (só desenho, sem formato fixo)
-Objetivo: rodar uma aplicação Linux pronta (imagem Alpine ou Distroless) direto no Windows, sem WSL nem VM. O Elfo já faz isso porque traduz as syscalls no próprio processo; o degrau 7 só define como a aplicação é empacotada.
+### 7: feito (imagem em arquivo único)
 
-Conceitos (abstratos, sem formato fixo):
-- **Rootfs:** árvore de arquivos que o convidado enxerga como `/`. Em imagem Distroless contém só o necessário (binário, libs, `/etc` mínimo). Em imagem Alpine contém também shell e utilitários.
-- **Manifesto:** parâmetros da execução: entrypoint, argumentos padrão, diretório de trabalho, usuário, variáveis de ambiente, volumes e limites (memória, processos).
-- **Volumes:** pares "caminho no convidado → caminho no host", consultados pela camada de arquivos antes de resolver qualquer caminho. Só o loader toca nas pastas do host.
-- **Build:** empacota rootfs e manifesto num arquivo único, que o loader executa sem extração manual.
-- **Execução:** o loader lê o arquivo, monta o rootfs e os volumes e executa o entrypoint dentro dos limites do Job Object.
+```
+loader build <rootfs> <manifesto> -o app.elfo
+loader run app.elfo [args...]
+```
 
-Fora de escopo deste degrau: formato de arquivo, comandos de linha de comando e compatibilidade com o formato do Docker. Isso vira uma camada posterior, que simula o Docker (rodar e fazer build de imagens) por cima destes conceitos.
+- **Imagem:** um arquivo com a magia `ELFOIMG1`, o manifesto e as entradas do rootfs (diretório, arquivo, link; modo e dados). Formato em `src/imagem.rs`. Não segue o formato do Docker.
+- **Camada:** ao executar, o rootfs inteiro vira arquivos em RAM (a raiz `/` é um prefixo de temp FS). O convidado escreve nele à vontade e nada vai para o disco nem para o arquivo da imagem; tudo some na saída, como a camada gravável de um container. O programa e o interpretador (`PT_INTERP`) são lidos dessa camada, não do host. O ambiente é só o do manifesto (mais o básico de um login root); nada do Windows vaza.
+- **Volumes:** `volume = /caminho "C:\pasta" [ro|rw]`. A tabela de arquivos consulta os volumes antes de qualquer outro caminho; o volume tem precedência sobre a camada e a escrita vai para o host de verdade. Em `ro`, abrir para escrita, criar, remover, renomear, `mkdir`, `chmod` etc. dão `EROFS`. O ponto de montagem aparece na listagem do pai.
+- **Manifesto** (`chave = valor`, `#` comenta): `entrypoint`, `cmd` (os argumentos de `run` o substituem), `workdir`, `user` (só root: o loader tem um só usuário, outro valor é recusado no build), `env` (repetível), `volume` (repetível), `limit.memory` (aceita k, m, g) e `limit.processes`.
+- **Limites:** valem pelo Job Object. Com `limit.*` no manifesto o loader se relança dentro do Job (`ELFO_LIMIT_MEMORY`, `ELFO_LIMIT_PROCESSES`), sem mexer em ACL.
+- Fora do modo imagem nada mudou: `loader <programa>` com `ELFO_ROOT` e `ELFO_TMPFS` continua como antes.
+- Teste: `tests/imagem.rs` (build e run, volumes rw e ro, env, workdir, cmd padrão, busybox dinâmico com `ld-musl` vindo da camada, recusa de imagem e manifesto inválidos).
 
 ### Benchmark PHP: Elfo x Kiri (pós degrau 8b)
 Mesmo binário nos dois lados: `php83` 8.3.36 da fixture do Alpine. Elfo roda direto no Windows (release). Kiri roda o mesmo binário com `chroot` dentro de um container `alpine` (kernel WSL2 do Kiri). Mediana de 3 execuções; tempo interno do PHP em ms, exceto startup.

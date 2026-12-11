@@ -3,6 +3,7 @@
 
 use crate::elf::{self, Elf, PF_R, PF_W, PF_X};
 use crate::exec::Programa;
+use crate::imagem::Imagem;
 use crate::procfs;
 use crate::stack::{self, AT_BASE, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM};
 use crate::{files, fsemu, image, mm, processo, rewrite, sinais, threads, trace, veh};
@@ -143,6 +144,46 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
 
     let dados =
         fs::read(program).map_err(|e| format!("nao consegui ler {}: {e}", program.display()))?;
+    parte_final(caminho, nome, dados, argv, envp)
+}
+
+/// Executa uma imagem (degrau 7): a camada do rootfs fica em RAM e os volumes apontam para o
+/// host. `extra` substitui o `cmd` do manifesto. Só retorna em erro.
+pub fn run_imagem(img: &Imagem, extra: &[String]) -> Result<Infallible, String> {
+    mm::init()?;
+    files::init(PathBuf::from("."), &["/".to_string()]);
+    img.monta()?;
+    let m = &img.manifesto;
+    files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
+    let envp = ambiente_do_convidado(m.env.iter().cloned());
+    let mut argv = m.argv(extra);
+    let caminho = acha_programa(&argv[0], &envp)?;
+    let nome = caminho.rsplit('/').next().unwrap_or("").to_string();
+    argv[0].clone_from(&caminho);
+    let dados = files::le_tudo(files::ops::AT_FDCWD, &caminho)
+        .map_err(|e| format!("nao consegui ler {caminho} (errno {})", -e))?;
+    parte_final(caminho, nome, dados, argv, envp)
+}
+
+/// Caminho do programa dentro da imagem: o dado, se tem barra, ou o primeiro do PATH.
+fn acha_programa(nome: &str, envp: &[String]) -> Result<String, String> {
+    if nome.contains('/') {
+        return Ok(nome.to_string());
+    }
+    let path = envp.iter().find_map(|e| e.strip_prefix("PATH=")).unwrap_or("/usr/bin:/bin");
+    path.split(':')
+        .map(|d| format!("{}/{nome}", d.trim_end_matches('/')))
+        .find(|c| files::ops::stat_guest(c).is_ok_and(|s| !s.eh_dir()))
+        .ok_or_else(|| format!("{nome}: nao encontrado no PATH da imagem"))
+}
+
+fn parte_final(
+    caminho: String,
+    nome: String,
+    dados: Vec<u8>,
+    argv: Vec<String>,
+    envp: Vec<String>,
+) -> Result<Infallible, String> {
     let elf = elf::parse(&dados)?;
     let interp = match &elf.interp {
         None => None,
@@ -185,8 +226,8 @@ pub fn substituir(p: Programa) -> ! {
 }
 
 fn le_interpretador(guest: &str) -> Result<(String, Vec<u8>, Elf), String> {
-    let host = files::host_path(guest)?;
-    let dados = fs::read(&host).map_err(|e| format!("interpretador {guest}: {e}"))?;
+    let dados = files::le_tudo(files::ops::AT_FDCWD, guest)
+        .map_err(|e| format!("interpretador {guest}: errno {}", -e))?;
     let elf = elf::parse(&dados).map_err(|e| format!("interpretador {guest}: {e}"))?;
     if !elf.is_dyn() {
         return Err(format!("interpretador {guest} precisa ser ET_DYN"));
