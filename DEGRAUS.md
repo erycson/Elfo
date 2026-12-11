@@ -241,6 +241,25 @@ Conclusão: o Elfo empata em código de usuário e perde em chamadas ao sistema.
 
 Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs:[0x28]` (ArbitraryUserPointer do TEB, por thread). Os acessos absolutos `fs:[disp]` viram trampolins que carregam essa base num registrador livre, refazem a instrução e restauram o registrador (sem tocar nas flags). Resultado no PHP: zero traps `fs:` nas cargas de CPU, chamadas e syscalls (eram 421 mil em `getmypid`). `getmypid` caiu de 336 ms para 3 ms (Kiri: 15 ms). Formas com base ou índice variável continuam em int3. I/O (208 ms) continua caro: é o próximo gargalo, e o princípio é que `open`/`write`/`close` virem chamadas diretas às APIs de arquivo do Windows.
 
+### Medição: NTDLL puro x Win32 em arquivo e rede (2026-12-11)
+
+Pedido: ir direto ao NTDLL onde o Elfo perder feio. Antes de reescrever, medi o piso de cada camada (3 mil repetições, mediana de duas rodadas, NTFS local, programa Rust nativo).
+
+| Operação | Win32 / std | NTDLL direto |
+|---|---|---|
+| open + close de arquivo existente | 15,0 µs | 14,7 a 15,2 µs |
+| open + read 4 KB + close | 20,1 µs | 20,1 a 20,6 µs |
+| criar + escrever + fechar (`OVERWRITE_IF`) | 88 a 90 µs | 91 a 94 µs |
+| read 4 KB de arquivo aberto | 1,3 µs | 1,0 a 1,1 µs |
+
+Leitura: `CreateFileW` e `NtCreateFile` empatam. A camada Win32 não custa nada aqui; o custo é o NTFS (criar e fechar arquivo). Os ~73 µs por `file_put_contents` do Elfo em disco já estão no piso. Trocar `open`/`read`/`write` por `Nt*` não rende ganho mensurável; o que rende é não ir ao disco (arquivo em RAM, camada da imagem, degrau 8b), onde o Elfo mede 1 ms contra 147 ms.
+
+Rede (ida e volta TCP de 4 bytes no loopback, `TCP_NODELAY`, duas threads, 20 mil repetições): Elfo 21,9 µs; o mesmo laço em Winsock nativo 18,1 µs. O convidado paga 3,8 µs por volta (4 syscalls), ou 17% acima do piso do TCP do Windows. Ir ao AFD (`NtDeviceIoControlFile`) cortaria, no máximo, parte desses 3,8 µs, numa interface não documentada. Não vale o risco sem uma carga em que o Elfo perca feio.
+
+Pipe (ida e volta de 4 bytes entre duas threads, 20 mil repetições): Elfo 3,1 µs; `CreatePipe` nativo do Windows 8,6 a 10,4 µs. O pipe do Elfo, em memória, já é de 2,8 a 3,4 vezes mais rápido que o do Windows; ir ao NTDLL não tem o que ganhar ali.
+
+Regra daqui em diante: migrar para `Nt*` o que a medição mostrar lento (como foi com a memória, o `fs:` e o fork), e manter o resto até aparecer o número. Pendente na camada de objetos (eventos, esperas, `DuplicateHandle`, `CreatePipe`): medir antes. Teste de teto: `tests/rede.rs::pingpong_tcp_dentro_do_teto`; fixture `fixtures/musl/pingpong.c`.
+
 ## Limitações conhecidas (vale para todos os degraus)
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
 - A pilha de guest roda com o VEH no mesmo stack.

@@ -35,3 +35,19 @@ fn sem_trampolins() {
 fn com_tmpfs_em_ram() {
     rede("rede-ram", &[("ELFO_TMPFS", "/tmp")]);
 }
+
+/// Ida e volta TCP no loopback entre duas threads (medição do degrau 13). O teste só confere
+/// que o laço termina e fica dentro de um teto folgado; os números estão em DEGRAUS.md.
+#[test]
+fn pingpong_tcp_dentro_do_teto() {
+    let out = run_loader(&fixture("musl/pingpong"), &[], &[]);
+    let texto = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{}", describe(&out));
+    let us: f64 = texto
+        .split(", ")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("saida inesperada: {texto}"));
+    assert!(us < 200.0, "ida e volta de {us} us: {texto}");
+}
