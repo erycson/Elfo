@@ -20,8 +20,8 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 11 | fork e clone gerais: processo filho via CreateProcess com estado do convidado | pendente | |
 | 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | pendente | |
 | 13 | Sockets e poll: socket/bind/connect/send/recv via Winsock, poll/select via WSAPoll | pendente | |
-| 14 | mmap com persistência em arquivo: RAM controlada pelo loader, dados gravados no arquivo | pendente | |
-| 15 | mmap MAP_SHARED sobre arquivo em RAM: o mapeamento é a própria memória do arquivo (mesma página), sem arquivo do host; controle de acesso pelo loader | pendente (desenho, ver nota) | |
+| 14 | mmap com persistência em arquivo: view nativa da seção do arquivo, escrita grava no arquivo (controle de acesso entre processos vem no degrau 11) | feito (parte) | commit do degrau 15 (ver git log) |
+| 15 | mmap MAP_SHARED sobre arquivo em RAM: o mapeamento é a própria seção de paginação (mesma página que read/write), sem arquivo do host | feito (ver nota; MAP_FIXED compartilhado pendente) | commit do degrau 15 (ver git log) |
 
 ## Detalhes
 
@@ -99,25 +99,26 @@ Limites desta versão:
 - Os prefixos em RAM ocultam o conteúdo do disco na mesma pasta do convidado.
 - `open`/`read`/`write`/`lseek`/`dup`/`fstat`/`unlink` estão implementados em RAM. Diretórios em RAM são listados a partir dos arquivos abaixo deles.
 
-### 15: pendente (MAP_SHARED sobre RAM)
+### 15: feito (mmap sobre arquivo por seção nativa)
 
-Objetivo: `mmap(MAP_SHARED)` sobre arquivo em RAM devolve a própria memória do arquivo (mesma página). Escrita pelo convidado e por `write` aparecem nos dois lados. Não há arquivo do host, e some com o processo. Hoje devolve `EINVAL`.
+O que foi feito, com as chamadas NT diretas (`NtCreateSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection`, `NtFlushVirtualMemory`), sem a camada Win32:
 
-Comportamento do Linux que o desenho reproduz (sem valor inventado):
+- Arquivo em RAM (`ELFO_TMPFS`) é uma seção de paginação do NT (`src/ram.rs`). `read`/`write` e `mmap(MAP_SHARED)` usam as mesmas páginas, então a coerência vem da própria seção.
+- `mmap(MAP_SHARED)` de arquivo do disco é view da seção do próprio arquivo (`NtCreateSection` com o handle). A escrita pelo ponteiro vai ao arquivo; `msync` chama `NtFlushVirtualMemory`. Não há cópia nem writeback simulado.
+- `mmap` sem endereço fixo escolhe o endereço ao sistema; o deslocamento da view fica alinhado a 64 KB (granularidade do NT) e o endereço do convidado soma o resto.
+- Crescimento do temp FS: quando o arquivo passa da capacidade da seção, cria-se uma seção maior, copia-se o conteúdo e `mm::ram_moved` remapeia as views no mesmo endereço. A capacidade dobra só como detalhe interno; o tamanho visível ao convidado é o do arquivo, como no Linux.
+- `munmap` de parte de uma view desfaz a view inteira e remapeia as pontas que sobram.
+- Status NT é traduzido para errno do Linux em `section::errno_of` (ENOMEM, EINVAL, EACCES, EBADF; o resto vira EIO).
+- Medido: `file_put_contents` ×2000 com arquivo em RAM = 1 ms; no disco (NTFS) = 149 ms; Kiri tmpfs = 3 ms. CPU, chamadas e syscalls não mudaram.
 
-- O tamanho do mapeamento é o `len` pedido na chamada. Não existe capacidade reservada por arquivo.
-- O conteúdo visível é o tamanho atual do arquivo. Páginas além do fim do arquivo geram `SIGBUS` no acesso.
-- Todos os mapeamentos e `read`/`write` enxergam as mesmas páginas (page cache). Por isso o mapeamento é coerente por construção.
+Diferenças do Linux, documentadas:
 
-Desenho proposto:
+- `MAP_PRIVATE` e arquivo com `PROT_EXEC` vão para a arena como cópia privada. Mapeamento privado nunca grava no arquivo, então a cópia é equivalente para o convidado, exceto que mudanças no arquivo feitas depois do mapeamento não aparecem nele (no Linux aparecem até a página ser copiada). Volta a ser view quando houver placeholders.
+- `MAP_FIXED` compartilhado com escrita devolve `ENOMEM` e registra no log. Uma view em endereço fixo dentro da arena exige placeholders do NT (`VirtualAlloc2` com `MEM_RESERVE_PLACEHOLDER` e `MapViewOfFile3` com `MEM_REPLACE_PLACEHOLDER`). Pendente.
+- Páginas inteiras além do fim do arquivo não ganham view (no Linux dão `SIGBUS`). A última página parcial lê zero além do EOF, como no Linux. O NT só mapeia até o tamanho exato do arquivo, por isso a view usa esse tamanho.
+- Entre desmapear e remapear uma view de RAM no crescimento, o convidado não roda. Com uma thread só isso não se vê; com threads (degrau 9) entra o placeholder.
 
-- Cada arquivo em RAM tem uma seção do Windows (memória de paginação, sem arquivo do host) com tamanho = tamanho do arquivo arredondado à página. Ao crescer, a seção é estendida (`NtExtendSection`).
-- `mmap(MAP_SHARED)` cria uma view dessa seção dentro da arena do `mm`, no endereço escolhido pelo `mm`. Para mapear uma seção dentro de uma reserva da arena, usar placeholders (`VirtualAlloc2` com `MEM_PRESERVE_PLACEHOLDER` e `MapViewOfFile3` com `MEM_REPLACE_PLACEHOLDER`). Isso exige Windows 10 1803 ou posterior.
-- Partes do `len` além do fim do arquivo ficam sem view, então acessam e causam falha, como o `SIGBUS` do Linux.
-- `munmap` remove a view e o registro, nunca o conteúdo do arquivo.
-- A verificação deste desenho (placeholders e extensão de seção) ainda não foi feita. Vai ser feita com teste antes de virar código definitivo.
-
-Controle entre processos (etapa seguinte): a seção recebe nome, e o loader controla o acesso dentro da memória dele.
+Controle entre processos (degrau 11): a seção recebe nome, e o loader controla o acesso dentro da memória dele.
 
 ### Requisitos de fork e sockets (valem para os degraus 11 e 13)
 
@@ -160,6 +161,7 @@ Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs
 - Sinais: entrega não implementada (sigaction/sigprocmask são stubs).
 - Entropia de AT_RANDOM fraca.
 - A pilha de guest roda com o VEH no mesmo stack.
+- `MAP_FIXED` compartilhado com escrita e views em endereço fixo: pendentes (placeholders do NT).
 
 
 ### Benchmark de arquivo: disco x RAM x tmpfs (pós degrau 8b)

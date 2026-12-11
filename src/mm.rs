@@ -4,14 +4,14 @@
 //! Páginas executáveis: a região é escrita em RW, reescrita (int3 nas syscalls e nos fs:)
 //! e só depois fica RX (W^X). Região RWX é recusada.
 
-use crate::sys::errno::{EINVAL, EIO, ENOMEM};
+use crate::files::MapSrc;
+use crate::ram::RamNode;
+use crate::section::{self, View};
+use crate::sys::errno::{EINVAL, ENOMEM};
 use crate::{files, rewrite, trace, veh};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::fs::OpenOptions;
-use std::os::windows::fs::FileExt;
-use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY,
     PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
@@ -47,16 +47,22 @@ struct State {
     brk: u64,
     heap_committed: u64,
     regions: BTreeMap<u64, Region>,
-    /// Mapeamentos MAP_SHARED com escrita: o conteúdo volta para `path` em munmap, msync e saída.
-    shared: Vec<Shared>,
+    /// Views de seção (arquivos e temp FS) que o convidado enxerga.
+    views: Vec<SecView>,
 }
 
-/// Intervalo [start, end) de um mapeamento compartilhado; `off` é o deslocamento no arquivo.
-struct Shared {
+/// View de seção registrada: o intervalo [start, end) do convidado mostra `src` a partir de `off`.
+/// `base` é a base do NT (para NtUnmapViewOfSection); `perms` são os bits PROT_* do convidado.
+#[derive(Clone)]
+struct SecView {
     start: u64,
     end: u64,
-    path: PathBuf,
+    base: u64,
     off: u64,
+    src: MapSrc,
+    shared: bool,
+    writable: bool,
+    perms: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -95,7 +101,7 @@ pub fn init() -> Result<(), String> {
         brk: 0,
         heap_committed: 0,
         regions: BTreeMap::new(),
-        shared: Vec::new(),
+        views: Vec::new(),
     };
     let heap = reserve_in(&mut st, HEAP_RESERVE)?;
     st.heap_base = heap;
@@ -176,7 +182,9 @@ fn finish(addr: u64, len: u64, prot: u64) -> Result<(), i64> {
     if ok == 0 { Err(-ENOMEM) } else { Ok(()) }
 }
 
-/// Mapeia `len` bytes em `addr`, anônimo ou do arquivo `fd` (MAP_PRIVATE, lido a partir de `off`).
+/// Mapeia `len` bytes em `addr` ou em endereço escolhido pelo sistema, de anônimo ou de arquivo.
+/// Arquivo compartilhado com escrita, sem endereço fixo, é uma view da seção do próprio arquivo:
+/// sem cópia e sem writeback. O resto vai para a arena como cópia (ver comentários abaixo).
 pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     if len == 0 {
         return -EINVAL;
@@ -184,6 +192,17 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     let len = align_up(len, PAGE);
     let fixed = flags & MAP_FIXED != 0;
     let anon = flags & MAP_ANONYMOUS != 0;
+    let shared = flags & MAP_SHARED != 0;
+    if !anon && shared && !fixed && prot & PROT_EXEC == 0 {
+        return map_file_view(fd, off, len, prot, flags);
+    }
+    if !anon && shared && fixed && prot & PROT_WRITE != 0 {
+        // View de seção em endereço fixo dentro da arena exige placeholders do NT (pendente).
+        eprintln!("[loader] MAP_FIXED compartilhado com escrita ainda nao suportado (0x{addr:x})");
+        return -ENOMEM;
+    }
+    // Restante vai para a arena como cópia: anônimo, arquivo privado (cópia-na-escrita: nunca grava
+    // no arquivo), arquivo executável (reescrito para W^X) e compartilhado só de leitura.
     let target = {
         let mut g = lock();
         let st = g.as_mut().expect("mm::init nao foi chamado");
@@ -212,22 +231,66 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     if let Err(e) = finish(target, len, prot) {
         return e;
     }
-    if !anon && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 {
-        let Some(path) = files::host_file_path(fd) else {
-            return -EINVAL;
-        };
-        let mut g = lock();
-        let st = g.as_mut().expect("mm::init nao foi chamado");
-        st.shared.push(Shared {
-            start: target,
-            end: target + len,
-            path,
-            off,
-        });
-    }
     let name = if anon { "[anon]" } else { "[file]" };
     record(target, len, prot, name);
     target as i64
+}
+
+/// Mapeamento de arquivo por view de seção. O endereço é escolhido pelo sistema (64 KB).
+fn map_file_view(fd: u64, off: u64, len: u64, prot: u64, flags: u64) -> i64 {
+    let shared = flags & MAP_SHARED != 0;
+    let writable = prot & PROT_WRITE != 0;
+    let src = match files::map_source(fd, shared, writable) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    // O NT só mapeia até o tamanho exato do arquivo (a seção tem esse tamanho). A sobra da última
+    // página lê zero, como no Linux; páginas inteiras além do EOF não ganham view (no Linux dão
+    // SIGBUS). É a diferença documentada no DEGRAUS.md.
+    let size = match files::fstat_info(fd) {
+        Ok((_, size, _)) => size,
+        Err(e) => return e,
+    };
+    if off >= size {
+        return -EINVAL;
+    }
+    let mlen = len.min(size - off);
+    let view = match map_src(&src, off, mlen, shared, writable, None) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    lock()
+        .as_mut()
+        .expect("mm::init nao foi chamado")
+        .views
+        .push(SecView {
+            start: view.user,
+            end: view.user + mlen,
+            base: view.base,
+            off,
+            src,
+            shared,
+            writable,
+            perms: prot,
+        });
+    record(view.user, len, prot, "[file]");
+    view.user as i64
+}
+
+/// Cria a view de `src` em [off, off+len). `at` é o endereço do convidado quando é fixo.
+fn map_src(
+    src: &MapSrc,
+    off: u64,
+    len: u64,
+    shared: bool,
+    writable: bool,
+    at: Option<u64>,
+) -> Result<View, i64> {
+    let prot = section::file_prot(shared, writable);
+    match src {
+        MapSrc::File(sec) => section::map(sec, off, len, prot, at),
+        MapSrc::Ram(node) => node.map(off, len, prot, at),
+    }
 }
 
 fn fill_from_file(fd: u64, off: u64, addr: u64, len: u64) -> Result<(), i64> {
@@ -244,27 +307,69 @@ fn fill_from_file(fd: u64, off: u64, addr: u64, len: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// munmap: devolve as páginas ao sistema (decommit). O endereço não é reutilizado.
+/// Desfaz as views que cruzam [lo, hi). As pontas que sobram são remapeadas no mesmo endereço.
+/// Devolve true se alguma view foi tocada.
+fn unmap_views(st: &mut State, lo: u64, hi: u64) -> Result<bool, i64> {
+    let mut hit = false;
+    let mut i = 0;
+    while i < st.views.len() {
+        let v = &st.views[i];
+        if v.start >= hi || v.end <= lo {
+            i += 1;
+            continue;
+        }
+        hit = true;
+        let v = st.views.remove(i);
+        section::unmap(v.base);
+        let mut pieces = Vec::with_capacity(2);
+        if v.start < lo {
+            pieces.push((v.start, lo));
+        }
+        if v.end > hi {
+            pieces.push((hi, v.end));
+        }
+        for (start, end) in pieces {
+            let off = v.off + (start - v.start);
+            let view = map_src(&v.src, off, end - start, v.shared, v.writable, Some(start))?;
+            st.views.push(SecView {
+                start,
+                end,
+                base: view.base,
+                off,
+                src: v.src.clone(),
+                shared: v.shared,
+                writable: v.writable,
+                perms: v.perms,
+            });
+        }
+    }
+    Ok(hit)
+}
+
+/// munmap: devolve as páginas da arena (decommit) ou desfaz as views. O endereço não é reutilizado.
 pub fn munmap(addr: u64, len: u64) -> i64 {
     let len = align_up(len, PAGE);
     let end = addr + len;
     let mut g = lock();
     let st = g.as_mut().expect("mm::init nao foi chamado");
-    if !in_arena(st, addr, len) {
+    if in_arena(st, addr, len) {
+        // SAFETY: intervalo dentro da arena.
+        unsafe { VirtualFree(addr as *mut c_void, len as usize, MEM_DECOMMIT) };
+        forget(st, addr, end);
         return 0;
     }
-    if let Err(e) = writeback(st, addr, end) {
-        return e;
+    match unmap_views(st, addr, end) {
+        Ok(true) => {
+            forget(st, addr, end);
+            0
+        }
+        Ok(false) => 0,
+        Err(e) => e,
     }
-    // SAFETY: intervalo dentro da arena.
-    unsafe { VirtualFree(addr as *mut c_void, len as usize, MEM_DECOMMIT) };
-    split_shared(st, addr, end);
-    forget(st, addr, end);
-    0
 }
 
 /// mremap(old, old_len, new_len): encolhe no lugar ou move para um intervalo novo (MREMAP_MAYMOVE).
-/// Mapeamento compartilhado que se move é re-registrado no novo endereço, com o mesmo arquivo.
+/// View de arquivo que se move continua sendo view da mesma seção (mesmo conteúdo).
 pub fn mremap(old: u64, old_len: u64, new_len: u64) -> i64 {
     let old_len = align_up(old_len, PAGE);
     let new_len = align_up(new_len, PAGE);
@@ -275,14 +380,40 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64) -> i64 {
         munmap(old + new_len, old_len - new_len);
         return old as i64;
     }
-    let shared = {
-        let g = lock();
-        let st = g.as_ref().expect("mm::init nao foi chamado");
-        st.shared
+    {
+        let mut g = lock();
+        let st = g.as_mut().expect("mm::init nao foi chamado");
+        if let Some(i) = st
+            .views
             .iter()
-            .find(|sh| sh.start == old && sh.end == old + old_len)
-            .map(|sh| (sh.path.clone(), sh.off))
-    };
+            .position(|v| v.start == old && v.end.next_multiple_of(PAGE) == old + old_len)
+        {
+            let (src, off, shared, writable, perms) = {
+                let v = &st.views[i];
+                (v.src.clone(), v.off, v.shared, v.writable, v.perms)
+            };
+            let view = match map_src(&src, off, new_len, shared, writable, None) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            section::unmap(st.views[i].base);
+            let novo = view.user;
+            st.views[i] = SecView {
+                start: novo,
+                end: novo + new_len,
+                base: view.base,
+                off,
+                src,
+                shared,
+                writable,
+                perms,
+            };
+            forget(st, old, old + old_len);
+            drop(g);
+            record(novo, new_len, perms, "[file]");
+            return novo as i64;
+        }
+    }
     let novo = mmap(
         0,
         new_len,
@@ -301,95 +432,65 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64) -> i64 {
         crate::mem::slice_mut(novo, old_len as usize).copy_from_slice(src);
     }
     munmap(old, old_len);
-    if let Some((path, off)) = shared {
-        let mut g = lock();
-        let st = g.as_mut().expect("mm::init nao foi chamado");
-        st.shared.push(Shared {
-            start: novo,
-            end: novo + new_len,
-            path,
-            off,
-        });
-    }
     novo as i64
 }
 
-/// msync: grava no arquivo o conteúdo de um intervalo compartilhado.
+/// msync: escreve no arquivo o intervalo das views compartilhadas com escrita (NtFlushVirtualMemory).
 pub fn msync(addr: u64, len: u64) -> i64 {
     let len = align_up(len, PAGE);
+    let end = addr + len;
     let g = lock();
     let st = g.as_ref().expect("mm::init nao foi chamado");
-    match writeback(st, addr, addr + len) {
-        Ok(()) => 0,
-        Err(e) => e,
+    for v in st
+        .views
+        .iter()
+        .filter(|v| v.shared && v.writable && v.start < end && v.end > addr)
+    {
+        let a = v.start.max(addr);
+        let b = v.end.min(end);
+        if let Err(e) = section::flush(a, b - a) {
+            return e;
+        }
     }
+    0
 }
 
-/// Grava no arquivo todos os mapeamentos compartilhados (chamado na saída do processo).
+/// Escreve no arquivo todas as views compartilhadas com escrita (chamado na saída do processo).
 pub fn flush_shared() {
     let g = lock();
-    if let Some(st) = g.as_ref()
-        && let Err(e) = writeback(st, 0, u64::MAX)
-    {
-        eprintln!("[loader] write-back na saida falhou (errno {e})");
-    }
-}
-
-/// Copia o conteúdo de [lo, hi) de cada mapeamento compartilhado para o seu arquivo.
-fn writeback(st: &State, lo: u64, hi: u64) -> Result<(), i64> {
-    for sh in &st.shared {
-        let a = sh.start.max(lo);
-        let b = sh.end.min(hi);
-        if a >= b {
-            continue;
-        }
-        // SAFETY: [a, b) está dentro de um mapeamento commitado em RW registrado em `shared`.
-        let data = unsafe { crate::mem::slice(a, (b - a) as usize) };
-        let file = OpenOptions::new()
-            .write(true)
-            .open(&sh.path)
-            .map_err(|_| -EIO)?;
-        let mut done = 0usize;
-        let pos = sh.off + (a - sh.start);
-        while done < data.len() {
-            let n = file
-                .seek_write(&data[done..], pos + done as u64)
-                .map_err(|_| -EIO)?;
-            if n == 0 {
-                return Err(-EIO);
+    if let Some(st) = g.as_ref() {
+        for v in st.views.iter().filter(|v| v.shared && v.writable) {
+            if let Err(e) = section::flush(v.start, v.end - v.start) {
+                eprintln!("[loader] flush das views na saida falhou (errno {e})");
             }
-            done += n;
         }
     }
-    Ok(())
 }
 
-/// Remove de `shared` o intervalo [lo, hi), mantendo as sobras das pontas.
-fn split_shared(st: &mut State, lo: u64, hi: u64) {
-    let mut kept = Vec::with_capacity(st.shared.len());
-    for sh in st.shared.drain(..) {
-        if sh.end <= lo || sh.start >= hi {
-            kept.push(sh);
+/// Chamado por `RamNode` depois de trocar a seção: remapeia no mesmo endereço as views do nó.
+/// Entre o desmapear e o remapear o convidado não roda (uma thread só, até o degrau 9).
+pub fn ram_moved(node: &Arc<RamNode>) {
+    let mut g = lock();
+    // Sem mm::init não há views a remapear.
+    let Some(st) = g.as_mut() else { return };
+    for v in st.views.iter_mut() {
+        let MapSrc::Ram(n) = &v.src else { continue };
+        if !Arc::ptr_eq(n, node) {
             continue;
         }
-        if sh.start < lo {
-            kept.push(Shared {
-                start: sh.start,
-                end: lo,
-                path: sh.path.clone(),
-                off: sh.off,
-            });
-        }
-        if sh.end > hi {
-            kept.push(Shared {
-                start: hi,
-                end: sh.end,
-                off: sh.off + (hi - sh.start),
-                path: sh.path,
-            });
+        section::unmap(v.base);
+        match map_src(
+            &v.src,
+            v.off,
+            v.end - v.start,
+            v.shared,
+            v.writable,
+            Some(v.start),
+        ) {
+            Ok(view) => v.base = view.base,
+            Err(e) => eprintln!("[loader] remapeamento de view em RAM falhou (errno {e})"),
         }
     }
-    st.shared = kept;
 }
 
 /// mprotect: troca a proteção de um intervalo commitado. Para PROT_EXEC, reescreve antes.
@@ -523,25 +624,49 @@ mod tests {
     const O_TRUNC: u64 = 0o1000;
 
     #[test]
-    fn mapeamento_compartilhado_grava_no_arquivo() {
+    fn mapeamento_compartilhado_do_disco_e_do_temp_fs_por_secao() {
         let dir = std::env::temp_dir().join(format!("elfo-mm-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        files::init(dir.clone(), &[]);
+        files::init(dir.clone(), &["/tmp".to_string()]);
         init().unwrap();
+        let zeros = vec![0u8; PAGE as usize];
+
+        // Disco: a view é a seção do arquivo; a escrita pelo ponteiro aparece no arquivo.
         let fd = files::open("/dado.bin", O_RDWR | O_CREAT | O_TRUNC);
         assert!(fd >= 0, "open devolveu {fd}");
-        let zeros = vec![0u8; PAGE as usize];
         assert_eq!(files::write(fd as u64, &zeros), PAGE as i64);
         let addr = mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd as u64, 0);
         assert!(addr > 0, "mmap devolveu {addr}");
-        // SAFETY: página recém-mapeada em RW dentro da arena.
+        // SAFETY: página mapeada em RW por uma view viva.
         unsafe { *(addr as *mut u8) = 0xAB };
+        assert_eq!(msync(addr as u64, PAGE), 0);
+        assert_eq!(std::fs::read(dir.join("dado.bin")).unwrap()[0], 0xAB);
         assert_eq!(munmap(addr as u64, PAGE), 0);
-        let conteudo = std::fs::read(dir.join("dado.bin")).unwrap();
+        files::close(fd as u64);
+
+        // Temp FS: a view é a seção de paginação; crescer o arquivo troca a seção e remapeia.
+        let fd = files::open("/tmp/x.bin", O_RDWR | O_CREAT | O_TRUNC);
+        assert!(fd >= 0, "open devolveu {fd}");
+        assert_eq!(files::write(fd as u64, &zeros), PAGE as i64);
+        let addr = mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd as u64, 0);
+        assert!(addr > 0, "mmap em RAM devolveu {addr}");
+        // SAFETY: página mapeada em RW por uma view viva.
+        unsafe { *(addr as *mut u8) = 0xCD };
+        // Escreve além da capacidade: a seção é trocada e a view tem de ser remapeada.
         assert_eq!(
-            conteudo[0], 0xAB,
-            "write-back do munmap nao chegou ao arquivo"
+            files::pwrite(fd as u64, 5 * PAGE, &[7u8; PAGE as usize]),
+            Ok(PAGE as usize)
         );
+        // SAFETY: a view foi remapeada no mesmo endereço; a página continua mapeada.
+        assert_eq!(
+            unsafe { *(addr as *const u8) },
+            0xCD,
+            "view perdeu o conteudo ao crescer"
+        );
+        let mut buf = [0u8; 1];
+        assert_eq!(files::pread(fd as u64, 0, &mut buf), Ok(1));
+        assert_eq!(buf[0], 0xCD);
+        assert_eq!(munmap(addr as u64, PAGE), 0);
         files::close(fd as u64);
         std::fs::remove_dir_all(&dir).ok();
     }

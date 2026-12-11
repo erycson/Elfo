@@ -4,13 +4,17 @@
 //! Arquivos são gravados no disco de verdade: a RAM só guarda o que o convidado mapeou.
 
 use crate::procfs;
+use crate::ram::RamNode;
+use crate::section::{self, Section};
 use crate::sys::errno::{EACCES, EBADF, EEXIST, EINVAL, EISDIR, EMFILE, ENOENT, ENOTDIR};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use windows_sys::Win32::Foundation::HANDLE;
 
 const MAX_FDS: usize = 256;
 
@@ -55,7 +59,7 @@ pub enum Fd {
 }
 
 /// Conteúdo de um arquivo em RAM. Compartilhado por todos os descritores que o abriram.
-pub type Node = Arc<Mutex<Vec<u8>>>;
+pub type Node = Arc<RamNode>;
 
 struct Table {
     root: PathBuf,
@@ -215,7 +219,7 @@ pub fn stat_path(guest: &str) -> Result<(bool, u64, u64), i64> {
     }
     if let Some(key) = with(|t| ram_key(t, guest)) {
         return with(|t| match t.ram.get(&key) {
-            Some(n) => Ok((false, lock(n).len() as u64, ident(Path::new(&key)))),
+            Some(n) => Ok((false, n.size(), ident(Path::new(&key)))),
             None if ram_is_dir(t, &key) => Ok((true, 0, ident(Path::new(&key)))),
             None => Err(-ENOENT),
         });
@@ -309,13 +313,13 @@ fn open_ram(key: &str, flags: u64) -> i64 {
                 if flags & O_CREAT == 0 {
                     return -ENOENT;
                 }
-                let n: Node = Arc::new(Mutex::new(Vec::new()));
+                let n: Node = RamNode::new();
                 t.ram.insert(key.to_string(), Arc::clone(&n));
                 n
             }
         };
         if writing && flags & O_TRUNC != 0 {
-            lock(&node).clear();
+            let _ = node.set_len(0);
         }
         install(
             &mut t.fds,
@@ -331,30 +335,12 @@ fn open_ram(key: &str, flags: u64) -> i64 {
     })
 }
 
-fn lock(n: &Node) -> std::sync::MutexGuard<'_, Vec<u8>> {
-    n.lock().expect("mutex de arquivo em RAM envenenado")
-}
-
 /// Lê de um arquivo em RAM a partir de `*pos` e avança o cursor.
 fn ram_read(node: &Node, pos: &Mutex<u64>, buf: &mut [u8]) -> i64 {
     let mut p = pos.lock().expect("mutex de cursor envenenado");
-    let data = lock(node);
-    let start = (*p as usize).min(data.len());
-    let n = buf.len().min(data.len() - start);
-    buf[..n].copy_from_slice(&data[start..start + n]);
+    let n = node.read_at(*p, buf);
     *p += n as u64;
     n as i64
-}
-
-/// Grava em `off` (ou no fim, com O_APPEND). Estende com zeros se `off` passa do tamanho.
-fn ram_write_at(node: &Node, off: u64, data: &[u8]) -> usize {
-    let mut v = lock(node);
-    let off = off as usize;
-    if v.len() < off + data.len() {
-        v.resize(off + data.len(), 0);
-    }
-    v[off..off + data.len()].copy_from_slice(data);
-    data.len()
 }
 
 /// unlink(guest): remove um arquivo (não diretório) da raiz do convidado.
@@ -497,9 +483,12 @@ pub fn write(fd: u64, data: &[u8]) -> i64 {
         } => {
             let mut p = pos.lock().expect("mutex de cursor envenenado");
             if *append {
-                *p = lock(node).len() as u64;
+                *p = node.size();
             }
-            let n = ram_write_at(node, *p, data);
+            let n = match node.write_at(*p, data) {
+                Ok(n) => n,
+                Err(e) => return e,
+            };
             *p += n as u64;
             n as i64
         }
@@ -516,7 +505,7 @@ pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
             node,
             writable: true,
             ..
-        } => Ok(ram_write_at(node, off, data)),
+        } => node.write_at(off, data),
         _ => Err(-EBADF),
     })?
 }
@@ -529,10 +518,10 @@ pub fn truncate(fd: u64, len: u64) -> i64 {
             node,
             writable: true,
             ..
-        } => {
-            lock(node).resize(len as usize, 0);
-            0
-        }
+        } => match node.set_len(len) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
         _ => -EINVAL,
     })
     .unwrap_or_else(|e| e)
@@ -545,21 +534,32 @@ pub fn fstat_info(fd: u64) -> Result<(bool, u64, u64), i64> {
             .metadata()
             .map(|m| (m.is_dir(), m.len(), *ino))
             .map_err(|_| -EINVAL),
-        Fd::Ram { node, ino, .. } => Ok((false, lock(node).len() as u64, *ino)),
+        Fd::Ram { node, ino, .. } => Ok((false, node.size(), *ino)),
         Fd::Mem { data, .. } => Ok((false, data.len() as u64, 0)),
         Fd::Dir { .. } => Ok((true, 0, 0)),
         Fd::Stdin | Fd::Stdout | Fd::Stderr => Ok((false, 0, 0)),
     })?
 }
 
-/// Caminho do host de um descritor de arquivo (None se não for arquivo do host).
-pub fn host_file_path(fd: u64) -> Option<PathBuf> {
+/// Fonte de um mapeamento de arquivo: seção NT do próprio arquivo, ou o nó do temp FS.
+#[derive(Clone)]
+pub enum MapSrc {
+    File(Arc<Section>),
+    Ram(Arc<RamNode>),
+}
+
+/// Fonte de mapeamento para um descritor aberto. Arquivo do disco vira seção do próprio arquivo
+/// (`shared && writable` exige acesso de escrita, como no Linux: EACCES se faltar).
+pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> {
     with_fd(fd, |entry| match entry {
-        Fd::File { path, .. } => Some(path.clone()),
-        _ => None,
-    })
-    .ok()
-    .flatten()
+        Fd::File { f, .. } => {
+            let prot = section::file_prot(shared, writable);
+            section::create_for_file(f.as_raw_handle() as HANDLE, prot)
+                .map(|s| MapSrc::File(Arc::new(s)))
+        }
+        Fd::Ram { node, .. } => Ok(MapSrc::Ram(Arc::clone(node))),
+        _ => Err(-EBADF),
+    })?
 }
 
 /// pread: lê em `off` sem mexer na posição do descritor (usado pelo mmap de arquivo).
@@ -570,13 +570,7 @@ pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
             node,
             readable: true,
             ..
-        } => {
-            let data = lock(node);
-            let start = (off as usize).min(data.len());
-            let n = buf.len().min(data.len() - start);
-            buf[..n].copy_from_slice(&data[start..start + n]);
-            Ok(n)
-        }
+        } => Ok(node.read_at(off, buf)),
         Fd::Mem { data, .. } => {
             let start = (off as usize).min(data.len());
             let n = buf.len().min(data.len() - start);
@@ -603,7 +597,7 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
             let base = match whence {
                 0 => 0i64,
                 1 => *p as i64,
-                2 => lock(node).len() as i64,
+                2 => node.size() as i64,
                 _ => return -EINVAL,
             };
             let np = base + off;
@@ -767,13 +761,17 @@ mod tests {
         assert_eq!(ram_key(&t, "/tmp/../etc"), None);
     }
 
+    fn conteudo_ram(bytes: &[u8]) -> Node {
+        let n = RamNode::new();
+        n.write_at(0, bytes).expect("escrita de teste");
+        n
+    }
+
     #[test]
     fn diretorio_em_ram_aparece_pelos_arquivos_abaixo() {
         let mut t = tabela(&["/tmp"]);
-        t.ram
-            .insert("/tmp/a/b.txt".into(), Arc::new(Mutex::new(vec![1])));
-        t.ram
-            .insert("/tmp/c".into(), Arc::new(Mutex::new(Vec::new())));
+        t.ram.insert("/tmp/a/b.txt".into(), conteudo_ram(&[1]));
+        t.ram.insert("/tmp/c".into(), RamNode::new());
         assert!(ram_is_dir(&t, "/tmp"));
         assert!(ram_is_dir(&t, "/tmp/a"));
         assert!(!ram_is_dir(&t, "/tmp/c"));
@@ -783,13 +781,16 @@ mod tests {
 
     #[test]
     fn escrita_em_ram_estende_com_zeros_e_le_de_volta() {
-        let n: Node = Arc::new(Mutex::new(Vec::new()));
-        assert_eq!(ram_write_at(&n, 2, b"ab"), 2);
-        assert_eq!(*lock(&n), vec![0, 0, b'a', b'b']);
-        let pos = Mutex::new(1u64);
+        let n = RamNode::new();
+        assert_eq!(n.write_at(2, b"ab"), Ok(2));
+        assert_eq!(n.size(), 4);
         let mut buf = [0u8; 4];
-        assert_eq!(ram_read(&n, &pos, &mut buf), 3);
-        assert_eq!(&buf[..3], &[0, b'a', b'b']);
+        assert_eq!(n.read_at(0, &mut buf), 4);
+        assert_eq!(buf, [0, 0, b'a', b'b']);
+        let pos = Mutex::new(3u64);
+        let mut um = [0u8; 4];
+        assert_eq!(ram_read(&n, &pos, &mut um), 1);
+        assert_eq!(um[0], b'b');
         assert_eq!(*pos.lock().unwrap(), 4);
     }
 }
