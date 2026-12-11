@@ -1,8 +1,6 @@
 //! Syscalls de arquivo: abrir, ler, `stat`, diretórios, nomes, atributos e tempos.
 
-use super::errno::{
-    EACCES, EBADF, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE,
-};
+use super::errno::{EACCES, EBADF, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE};
 use super::io;
 use crate::files::ops::{self, AT_FDCWD, Muda};
 use crate::files::{self, S_IFMT, S_IFREG, Stat, Tempo};

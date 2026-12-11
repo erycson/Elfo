@@ -139,6 +139,65 @@ static void sistema(void) {
     OK(sched_yield() == 0);
 }
 
+// mmap enquanto o arquivo muda de tamanho, é cortado, descartado e apagado.
+static void memoria(void) {
+    int fd = open("m", O_RDWR | O_CREAT, 0600);
+    OK(fd >= 0);
+    // Mapear além do fim (aqui, um arquivo vazio) é permitido; o acesso vale depois que cresce.
+    volatile char *p = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    OK(p != MAP_FAILED);
+    OK(ftruncate(fd, 10) == 0);
+    p[0] = 'a';
+    OK(pwrite(fd, "z", 1, 70000) == 1);
+    OK(p[70000] == 'z');
+    OK(ftruncate(fd, 3) == 0);
+    OK(p[0] == 'a' && p[5] == 0);
+
+    int so_le = open("m", O_RDONLY);
+    ERRO((long)mmap(0, 4096, PROT_WRITE, MAP_SHARED, so_le, 0), EACCES);
+    volatile char *q = mmap(0, 1 << 16, PROT_READ, MAP_SHARED, so_le, 0);
+    OK(q != MAP_FAILED);
+    OK(close(so_le) == 0);
+    OK(lseek(fd, 9000, SEEK_SET) == 9000 && write(fd, "y", 1) == 1);
+    OK(q[9000] == 'y' && p[9000] == 'y');
+
+    char *copia = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    OK(copia != MAP_FAILED);
+    copia[0] = 'X';
+    OK(p[0] == 'a');
+    OK(madvise(copia, 4096, MADV_DONTNEED) == 0 && copia[0] == 'a');
+
+    OK(unlink("m") == 0);
+    p[1] = 'b';
+    OK(q[1] == 'b' && msync((void *)p, 4096, MS_SYNC) == 0);
+    OK(ftruncate(fd, 1) == 0);
+    OK(close(fd) == 0);
+    OK(p[0] == 'a');
+    OK(munmap(copia, 4096) == 0);
+    OK(munmap((void *)q, 1 << 16) == 0);
+    OK(munmap((void *)p, 1 << 20) == 0);
+}
+
+// Anel clássico: reserva o dobro e põe o mesmo arquivo duas vezes, com MAP_FIXED.
+static void anel(void) {
+    const size_t g = 1 << 16;
+    int fd = open("anel", O_RDWR | O_CREAT, 0600);
+    OK(fd >= 0 && ftruncate(fd, g) == 0);
+    char *base = mmap(0, 3 * g, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    OK(base != MAP_FAILED);
+    // A reserva só é múltipla de 4 KB no Linux; o segundo bloco inteiro de 64 KB serve aos dois.
+    char *p = (char *)(((unsigned long)base + g - 1) & ~(g - 1));
+    OK(mmap(p, g, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == p);
+    OK(mmap(p + g, g, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == p + g);
+    volatile char *v = p;
+    memcpy(p + g - 2, "volta", 5);
+    OK(v[0] == 'l' && v[1] == 't' && v[2] == 'a');
+    char lido[3] = {0};
+    OK(pread(fd, lido, 3, 0) == 3 && memcmp(lido, "lta", 3) == 0);
+    OK(munmap(base, 3 * g) == 0);
+    OK(close(fd) == 0 && unlink("anel") == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || chdir(argv[1]) != 0) {
         puts("sem diretorio");
@@ -147,6 +206,8 @@ int main(int argc, char **argv) {
     nomes();
     conteudo();
     sistema();
+    memoria();
+    anel();
     printf("fim %d\n", falhas);
     return falhas != 0;
 }

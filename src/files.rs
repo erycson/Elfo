@@ -12,18 +12,15 @@ pub use meta::{Meta, S_IFDIR, S_IFMT, S_IFREG, Stat, Tempo};
 pub use trava::Donos;
 
 use crate::procfs;
-use crate::ram::RamNode;
-use crate::section::{self, Section};
+use crate::ram::{self, RamNode};
 use crate::sys::errno::*;
 use meta::S_IFCHR;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use windows_sys::Win32::Foundation::HANDLE;
 
 const MAX_FDS: usize = 256;
 
@@ -99,7 +96,10 @@ pub enum Fd {
         name: String,
     },
     /// Dispositivo de /dev.
-    Dev { dev: Dev, name: String },
+    Dev {
+        dev: Dev,
+        name: String,
+    },
 }
 
 /// Conteúdo de um arquivo em RAM. Compartilhado por todos os descritores que o abriram.
@@ -311,7 +311,11 @@ pub fn ident(path: &Path) -> u64 {
 /// Metadados de /dev e dos dispositivos simulados.
 fn dev_stat(guest: &str) -> Option<Stat> {
     if guest == "/dev" {
-        return Some(Stat::simples(S_IFDIR | 0o755, 4096, ident(Path::new(guest))));
+        return Some(Stat::simples(
+            S_IFDIR | 0o755,
+            4096,
+            ident(Path::new(guest)),
+        ));
     }
     let nome = guest.strip_prefix("/dev/")?;
     let &(_, _, rdev) = DISPOSITIVOS.iter().find(|d| d.0 == nome)?;
@@ -450,7 +454,7 @@ fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     }
     if acc != 0 && flags & O_TRUNC != 0 && flags & O_APPEND != 0 {
         // A biblioteca padrão não aceita append com truncate numa só abertura.
-        OpenOptions::new().write(true).truncate(true).open(path)?;
+        ram::com_disco_solto(|| OpenOptions::new().write(true).truncate(true).open(path))?;
     }
     let mut o = OpenOptions::new();
     o.read(acc != O_WRONLY);
@@ -461,7 +465,7 @@ fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
             o.write(true).truncate(flags & O_TRUNC != 0);
         }
     }
-    o.open(path)
+    ram::com_disco_solto(|| o.open(path))
 }
 
 /// Abertura de um caminho em RAM (ver `ram_key`).
@@ -501,7 +505,8 @@ fn open_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> i64 {
             }
             let n: Node = RamNode::new();
             n.meta.muda(|a| a.mode = S_IFREG | perm);
-            t.ram.insert(key.to_string(), RamEntry::File(Arc::clone(&n)));
+            t.ram
+                .insert(key.to_string(), RamEntry::File(Arc::clone(&n)));
             n
         }
     };
@@ -750,9 +755,10 @@ pub fn truncate(fd: u64, len: u64) -> i64 {
             let r = if *append {
                 resolve(&raiz, name)
                     .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
-                    .and_then(|p| OpenOptions::new().write(true).open(p)?.set_len(len))
+                    .and_then(|p| OpenOptions::new().write(true).open(p))
+                    .and_then(|f| ram::com_disco_solto(|| f.set_len(len)))
             } else {
-                f.set_len(len)
+                ram::com_disco_solto(|| f.set_len(len))
             };
             r.map_or_else(|e| io_errno(&e), |()| 0)
         }
@@ -817,7 +823,7 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
             ..
         } if fura => resolve(&raiz, name)
             .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
-            .and_then(|p| disco::fura(&p, off, len))
+            .and_then(|p| ram::com_disco_solto(|| disco::fura(&p, off, len)))
             .map_or_else(|e| io_errno(&e), |()| 0),
         Fd::File {
             f, writable: true, ..
@@ -995,25 +1001,123 @@ pub fn flock(fd: u64, op: u64) -> i64 {
 /// Fonte de um mapeamento de arquivo: seção NT do próprio arquivo, ou o nó do temp FS.
 #[derive(Clone)]
 pub enum MapSrc {
-    File(Arc<Section>),
+    File(Arc<File>),
     Ram(Arc<RamNode>),
 }
 
-/// Fonte de mapeamento para um descritor aberto. Arquivo do disco vira seção do próprio arquivo
-/// (`shared && writable` exige acesso de escrita, como no Linux: EACCES se faltar).
+/// Fonte de mapeamento para um descritor aberto. Arquivo do disco fica com um handle próprio, que
+/// vale depois do `close` (`shared && writable` exige acesso de escrita, como no Linux: EACCES).
 pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> {
+    let raiz = with(|t| t.root.clone());
     with_fd(fd, |entry| match entry {
-        Fd::File { f, .. } => {
-            let prot = section::file_prot(shared, writable);
-            section::create_for_file(f.as_raw_handle() as HANDLE, prot)
-                .map(|s| MapSrc::File(Arc::new(s)))
+        Fd::File {
+            f,
+            readable,
+            writable: pode,
+            append,
+            name,
+        } => {
+            if !*readable || (shared && writable && !*pode) {
+                return Err(-EACCES);
+            }
+            // O handle de append não serve para uma seção com escrita.
+            let proprio = if *append && *pode {
+                resolve(&raiz, name)
+                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
+                    .and_then(|p| OpenOptions::new().read(true).write(true).open(p))
+            } else {
+                f.try_clone()
+            };
+            proprio
+                .map(|f| MapSrc::File(Arc::new(f)))
+                .map_err(|e| io_errno(&e))
         }
-        Fd::Ram { node, .. } => Ok(MapSrc::Ram(Arc::clone(node))),
+        Fd::Ram {
+            node,
+            readable,
+            writable: pode,
+            ..
+        } => {
+            if !*readable || (shared && writable && !*pode) {
+                return Err(-EACCES);
+            }
+            Ok(MapSrc::Ram(Arc::clone(node)))
+        }
         _ => Err(-EBADF),
     })?
 }
 
-/// pread: lê em `off` sem mexer na posição do descritor (usado pelo mmap de arquivo).
+/// `MADV_REMOVE` sobre arquivo do disco: devolve os blocos do trecho, que passa a ler zeros.
+pub fn fura_mapeado(f: &File, off: u64, n: u64) -> Result<(), i64> {
+    // Como no Linux, o buraco não aumenta o arquivo.
+    let tam = f.metadata().map_err(|e| io_errno(&e))?.len();
+    let n = n.min(tam.saturating_sub(off));
+    if n == 0 {
+        return Ok(());
+    }
+    ram::com_disco_solto(|| disco::fura_aberto(f, off, n)).map_err(|e| io_errno(&e))
+}
+
+/// De onde veio uma cópia privada de arquivo. Vale depois do `close` do descritor, como o
+/// mapeamento no Linux, que segura o arquivo.
+pub enum Fonte {
+    Disco(File),
+    Ram(Arc<RamNode>),
+    Gerado(Vec<u8>),
+}
+
+impl Fonte {
+    /// Lê em `off` até encher `buf` ou o arquivo acabar; o resto de `buf` fica como estava.
+    pub fn le(&self, off: u64, buf: &mut [u8]) -> Result<(), i64> {
+        let mut feito = 0;
+        while feito < buf.len() {
+            let pos = off + feito as u64;
+            let n = match self {
+                Fonte::Disco(f) => {
+                    // O cursor é o mesmo do descritor duplicado: devolve onde estava.
+                    let mut f = f;
+                    let antes = f.stream_position().map_err(|e| io_errno(&e))?;
+                    let n = f
+                        .seek_read(&mut buf[feito..], pos)
+                        .map_err(|e| io_errno(&e))?;
+                    f.seek(SeekFrom::Start(antes)).map_err(|e| io_errno(&e))?;
+                    n
+                }
+                Fonte::Ram(node) => node.read_at(pos, &mut buf[feito..]),
+                Fonte::Gerado(data) => {
+                    let ini = (pos as usize).min(data.len());
+                    let n = (buf.len() - feito).min(data.len() - ini);
+                    buf[feito..feito + n].copy_from_slice(&data[ini..ini + n]);
+                    n
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            feito += n;
+        }
+        Ok(())
+    }
+}
+
+/// Fonte de leitura de um descritor, para o mmap privado.
+pub fn fonte(fd: u64) -> Result<Fonte, i64> {
+    with_fd(fd, |entry| match entry {
+        Fd::File {
+            f, readable: true, ..
+        } => f.try_clone().map(Fonte::Disco).map_err(|e| io_errno(&e)),
+        Fd::Ram {
+            node,
+            readable: true,
+            ..
+        } => Ok(Fonte::Ram(Arc::clone(node))),
+        Fd::Mem { data, .. } => Ok(Fonte::Gerado(data.clone())),
+        Fd::Dev { .. } => Err(-ENODEV),
+        _ => Err(-EBADF),
+    })?
+}
+
+/// pread: lê em `off` sem mexer na posição do descritor.
 pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
     with_fd(fd, |entry| match entry {
         Fd::File {

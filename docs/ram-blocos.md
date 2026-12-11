@@ -47,15 +47,11 @@ O kernel cobra a estrutura de cada seção reservada, cerca de passo/256 por arq
 
 Acesso além do fim do arquivo, a um trecho removido por `munmap` ou escrita em mapa só de leitura derruba o processo, como a falha de memória no Linux. O loader não entrega `SIGBUS`/`SIGSEGV` a um tratador do convidado.
 
-- Depois de um corte, até 64 KB além do fim podem ser lidos como zeros em vez de `SIGBUS` (o commit é feito em grãos de 64 KB).
-- A memória e o endereço de um trecho removido por `munmap` só são devolvidos quando o mapeamento inteiro sai.
-- `madvise(DONTNEED)` em cópia privada de arquivo não faz nada (o Linux releria o arquivo).
-- `fallocate(PUNCH_HOLE)` em arquivo do disco devolve `EOPNOTSUPP`.
+- `munmap` de um trecho devolve só os blocos de 64 KB inteiros; as sobras ficam inacessíveis, mas ocupam memória até o mapeamento sair.
+- A view de arquivo do disco só acompanha mudanças de tamanho feitas pelo próprio convidado.
+- `MAP_FIXED` compartilhado com escrita exige endereço e deslocamento múltiplos de 64 KB.
 - Limite de 4 milhões de segmentos por arquivo (8 TB com `mb:2`).
 
 ## Fora desta mudança
 
-- `MAP_FIXED` compartilhado com escrita continua recusado.
-- `mmap` de arquivo do disco continua limitado ao tamanho do arquivo no momento do mapeamento.
-- `nanosleep` (syscall 35) não está implementada.
 - Vários processos sobre o mesmo arquivo dependem dos degraus 9 e 11.

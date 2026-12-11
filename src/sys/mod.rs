@@ -24,6 +24,7 @@ pub mod errno {
     pub const ENOTDIR: i64 = 20;
     pub const EIO: i64 = 5;
     pub const EACCES: i64 = 13;
+    pub const ENODEV: i64 = 19;
     pub const EBADF: i64 = 9;
     pub const EFAULT: i64 = 14;
     pub const ENOMEM: i64 = 12;
@@ -197,6 +198,28 @@ pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
 }
 
 fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
+    let r = executa(nr, a);
+    // Arquivo do disco que muda de tamanho leva junto as views dele.
+    if matches!(
+        nr,
+        SYS_WRITE
+            | SYS_PWRITE64
+            | SYS_WRITEV
+            | SYS_SENDFILE
+            | SYS_COPY_FILE_RANGE
+            | SYS_FALLOCATE
+            | SYS_FTRUNCATE
+            | SYS_TRUNCATE
+            | SYS_OPEN
+            | SYS_OPENAT
+            | SYS_CREAT
+    ) {
+        crate::ram::acompanha_disco();
+    }
+    r
+}
+
+fn executa(nr: u64, a: [u64; 6]) -> i64 {
     trace!("syscall {nr} args={:x?}", &a[..3]);
     match nr {
         SYS_WRITE => io::write(a[0], a[1], a[2]),

@@ -11,10 +11,10 @@ use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection}
 use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY,
-    PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect,
-    VirtualQuery, VirtualUnlock,
+    MEM_COMMIT, MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS,
+    VirtualProtect, VirtualQuery, VirtualUnlock,
 };
 
 #[link(name = "ntdll")]
@@ -55,6 +55,9 @@ unsafe extern "system" {
         param_count: u32,
     ) -> NTSTATUS;
 }
+
+/// `NtFreeVirtualMemory`: junta placeholders vizinhos (valor do winnt.h).
+const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
 
 /// SECTION_INHERIT: a view não é herdada por processos filhos (ViewShare).
 const VIEW_SHARE: i32 = 1;
@@ -211,18 +214,6 @@ pub fn regioes(
     Ok(())
 }
 
-/// Torna [addr, addr+len) de views de arquivo inacessível, sem desfazê-las. Só as páginas
-/// commitadas mudam; as demais já falham ao acesso.
-pub fn bloqueia(addr: u64, len: u64) -> Result<(), i64> {
-    regioes(addr, len, |a, n, info| {
-        if info.State == MEM_COMMIT {
-            protege(a, n, PAGE_NOACCESS)
-        } else {
-            Ok(())
-        }
-    })
-}
-
 /// Avisa que o conteúdo de [addr, addr+len) não interessa mais (`MEM_RESET`): as páginas inteiras
 /// do intervalo podem sair da RAM sem ir para o arquivo de paginação.
 pub fn descarta(addr: u64, len: u64) {
@@ -298,12 +289,85 @@ pub struct Pedaco<'a> {
     pub len: u64,
 }
 
+/// Divide o placeholder que começa em `addr`: os primeiros `len` bytes viram um placeholder à
+/// parte (`len` múltiplo de 64 KB).
+pub fn divide(addr: u64, len: u64) -> Result<(), i64> {
+    let mut b = addr as *mut c_void;
+    let mut l = len as usize;
+    // SAFETY: o kernel valida que [addr, addr+len) está dentro de um placeholder.
+    let st = unsafe {
+        NtFreeVirtualMemory(
+            CURRENT_PROCESS,
+            &mut b,
+            &mut l,
+            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        )
+    };
+    check(st)
+}
+
+/// Junta os placeholders vizinhos que formam [addr, addr+len) num só.
+pub fn junta(addr: u64, len: u64) -> Result<(), i64> {
+    let mut b = addr as *mut c_void;
+    let mut l = len as usize;
+    // SAFETY: o kernel valida que o intervalo é feito de placeholders inteiros.
+    let st = unsafe {
+        NtFreeVirtualMemory(
+            CURRENT_PROCESS,
+            &mut b,
+            &mut l,
+            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+        )
+    };
+    check(st)
+}
+
+/// Tira [addr, addr+len) de uma reserva privada, deixando o endereço livre. O NT permite soltar
+/// um trecho do meio (o `VirtualFree` do Win32, não).
+pub fn solta_reserva(addr: u64, len: u64) -> Result<(), i64> {
+    regioes(addr, len, |a, n, info| {
+        if info.State == MEM_FREE {
+            return Ok(());
+        }
+        let mut b = a as *mut c_void;
+        let mut l = n as usize;
+        // SAFETY: trecho de uma reserva privada da arena do convidado.
+        check(unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut b, &mut l, MEM_RELEASE) })
+    })
+}
+
+/// Volta a reservar o que estiver livre em [addr, addr+len).
+pub fn reserva_de_volta(addr: u64, len: u64) {
+    let r = regioes(addr, len, |a, n, info| {
+        if info.State != MEM_FREE {
+            return Ok(());
+        }
+        let mut b = a as *mut c_void;
+        let mut l = n as usize;
+        // SAFETY: reserva sem commit num trecho livre.
+        check(unsafe {
+            NtAllocateVirtualMemory(
+                CURRENT_PROCESS,
+                &mut b,
+                0,
+                &mut l,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+            )
+        })
+    });
+    if let Err(e) = r {
+        eprintln!("[loader] nao consegui devolver 0x{addr:x} a arena (errno {e})");
+    }
+}
+
 /// Mapeia vários pedaços em endereços consecutivos, como uma faixa só. Todo `off` é múltiplo de
 /// 64 KB, e todo `len` também, menos o do último (múltiplo de página).
 /// Devolve a base de cada pedaço (a primeira é o início da faixa); cada uma sai com `unmap`.
-pub fn map_contiguo(pedacos: &[Pedaco], prot: u32) -> Result<Vec<u64>, i64> {
+/// `at` põe a faixa num endereço livre dado (múltiplo de 64 KB).
+pub fn map_contiguo(pedacos: &[Pedaco], prot: u32, at: Option<u64>) -> Result<Vec<u64>, i64> {
     let total: u64 = pedacos.iter().map(|p| p.len).sum();
-    let mut base: *mut c_void = null_mut();
+    let mut base: *mut c_void = at.map_or(null_mut(), |a| a as *mut c_void);
     let mut size = total as usize;
     // SAFETY: reserva um placeholder (endereço sem memória) do tamanho da faixa inteira.
     let st = unsafe {
@@ -323,22 +387,11 @@ pub fn map_contiguo(pedacos: &[Pedaco], prot: u32) -> Result<Vec<u64>, i64> {
     let mut addr = inicio;
     for (i, p) in pedacos.iter().enumerate() {
         // Separa do restante o placeholder deste pedaço (o último já tem o tamanho certo).
-        if i + 1 < pedacos.len() {
-            let mut b = addr as *mut c_void;
-            let mut l = p.len as usize;
-            // SAFETY: [addr, addr+len) está dentro do placeholder reservado acima.
-            let st = unsafe {
-                NtFreeVirtualMemory(
-                    CURRENT_PROCESS,
-                    &mut b,
-                    &mut l,
-                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-                )
-            };
-            if let Err(e) = check(st) {
-                desfaz(&feitos, addr);
-                return Err(e);
-            }
+        if i + 1 < pedacos.len()
+            && let Err(e) = divide(addr, p.len)
+        {
+            desfaz(&feitos, addr);
+            return Err(e);
         }
         if let Some(sec) = p.sec
             && let Err(e) = preenche(addr, sec, p.off, p.len, prot)
@@ -364,6 +417,7 @@ fn desfaz(feitos: &[(u64, bool)], resto: u64) {
 /// dentro da granularidade). `size` é o tamanho real da view mapeada.
 pub struct View {
     pub base: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub user: u64,
 }
 
@@ -488,11 +542,16 @@ mod tests {
     #[test]
     fn view_exige_enderecamento_de_64k() {
         let sec = create_anon(0x20000).expect("seção anônima");
-        let a = map(&sec, 0, 0x10000, PAGE_READWRITE, None).expect("view de teste");
-        let base = a.base;
-        unmap(base);
-        let alinhado = map(&sec, 0, 0x1000, PAGE_READWRITE, Some(base)).expect("64K alinhado");
-        unmap(alinhado.base);
+        // Entre soltar um endereço e pedi-lo de novo, outro teste do mesmo processo pode ocupá-lo.
+        let base = (0..32)
+            .find_map(|_| {
+                let a = map(&sec, 0, 0x10000, PAGE_READWRITE, None).expect("view de teste");
+                unmap(a.base);
+                let v = map(&sec, 0, 0x1000, PAGE_READWRITE, Some(a.base)).ok()?;
+                unmap(v.base);
+                Some(a.base)
+            })
+            .expect("view em endereço múltiplo de 64 KB");
         assert!(
             map(&sec, 0, 0x1000, PAGE_READWRITE, Some(base + 0x1000)).is_err(),
             "view em endereço só alinhado a 4 KB deveria falhar"

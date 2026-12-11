@@ -8,15 +8,15 @@ use crate::mem;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
-    GetProcessAffinityMask, GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-    SetPriorityClass,
+    GetProcessAffinityMask, GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS, SetPriorityClass,
 };
 
 const PAGE: u64 = 4096;
@@ -43,7 +43,8 @@ fn escreve_statfs(guest: &str, buf: u64) -> i64 {
         return -EFAULT;
     }
     let em_ram = files::tmpfs_prefixes().iter().any(|p| {
-        guest == p || (guest.starts_with(p.as_str()) && guest.as_bytes().get(p.len()) == Some(&b'/'))
+        guest == p
+            || (guest.starts_with(p.as_str()) && guest.as_bytes().get(p.len()) == Some(&b'/'))
     });
     let (tipo, total, livre) = if guest == "/proc" || guest.starts_with("/proc/") {
         (PROC_MAGIC, 0, 0)
@@ -61,9 +62,8 @@ fn escreve_statfs(guest: &str, buf: u64) -> i64 {
             .collect();
         let (mut disponivel, mut total, mut livre) = (0u64, 0u64, 0u64);
         // SAFETY: caminho terminado em zero e três saídas válidas.
-        let ok = unsafe {
-            GetDiskFreeSpaceExW(raiz.as_ptr(), &mut disponivel, &mut total, &mut livre)
-        };
+        let ok =
+            unsafe { GetDiskFreeSpaceExW(raiz.as_ptr(), &mut disponivel, &mut total, &mut livre) };
         if ok == 0 {
             return -ENOENT;
         }

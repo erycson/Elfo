@@ -67,8 +67,12 @@ unsafe extern "system" {
         len: u32,
         class: u32,
     ) -> NTSTATUS;
-    fn NtSetEaFile(file: HANDLE, io: *mut IO_STATUS_BLOCK, buf: *const c_void, len: u32)
-    -> NTSTATUS;
+    fn NtSetEaFile(
+        file: HANDLE,
+        io: *mut IO_STATUS_BLOCK,
+        buf: *const c_void,
+        len: u32,
+    ) -> NTSTATUS;
 }
 
 fn handle(f: &File) -> HANDLE {
@@ -142,12 +146,24 @@ pub fn stat_handle(f: &File) -> io::Result<Stat> {
         dev: 1,
         mode: tipo | perm,
         nlink: u64::from(s.links.max(1)),
-        uid: if s.lx_flags & LX_HAS_UID != 0 { s.uid } else { 0 },
-        gid: if s.lx_flags & LX_HAS_GID != 0 { s.gid } else { 0 },
+        uid: if s.lx_flags & LX_HAS_UID != 0 {
+            s.uid
+        } else {
+            0
+        },
+        gid: if s.lx_flags & LX_HAS_GID != 0 {
+            s.gid
+        } else {
+            0
+        },
         size,
         ino: (s.file_id as u64) | 1,
         rdev: 0,
-        blocks: if dir { 8 } else { (s.alocado as u64).div_ceil(512) },
+        blocks: if dir {
+            8
+        } else {
+            (s.alocado as u64).div_ceil(512)
+        },
         atime: tempo(s.acesso),
         mtime: tempo(s.escrita),
         ctime: tempo(s.mudanca),
@@ -180,7 +196,14 @@ fn grava_ea(f: &File, nome: &str, valor: u32) -> io::Result<()> {
     // SAFETY: a estrutura é só de inteiros.
     let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
     // SAFETY: handle com FILE_WRITE_EA e buffer alinhado a 4 bytes.
-    nt(unsafe { NtSetEaFile(handle(f), &mut io, alinhado.as_ptr().cast(), buf.len() as u32) })
+    nt(unsafe {
+        NtSetEaFile(
+            handle(f),
+            &mut io,
+            alinhado.as_ptr().cast(),
+            buf.len() as u32,
+        )
+    })
 }
 
 /// Grava o modo (com o tipo) num arquivo já aberto para escrita.
@@ -192,7 +215,11 @@ pub fn grava_modo(f: &File, modo: u32) -> io::Result<()> {
 pub fn muda_modo(path: &Path, perm: u32) -> io::Result<()> {
     let atual = stat(path)?;
     let f = abre(path, FILE_WRITE_EA | FILE_READ_ATTRIBUTES)?;
-    grava_ea(&f, "$LXMOD", (atual.mode & super::meta::S_IFMT) | (perm & 0o7777))
+    grava_ea(
+        &f,
+        "$LXMOD",
+        (atual.mode & super::meta::S_IFMT) | (perm & 0o7777),
+    )
 }
 
 /// chown: `u32::MAX` mantém o valor.
@@ -284,10 +311,14 @@ pub fn le_link(path: &Path) -> io::Result<String> {
 
 /// Zera [off, off+n) devolvendo os blocos ao disco. Falha em arquivo mapeado.
 pub fn fura(path: &Path, off: u64, n: u64) -> io::Result<()> {
-    let f = abre(path, GENERIC_READ | GENERIC_WRITE)?;
-    controle(&f, FSCTL_SET_SPARSE, &[], &mut [])?;
+    fura_aberto(&abre(path, GENERIC_READ | GENERIC_WRITE)?, off, n)
+}
+
+/// Como `fura`, num handle já aberto com escrita.
+pub fn fura_aberto(f: &File, off: u64, n: u64) -> io::Result<()> {
+    controle(f, FSCTL_SET_SPARSE, &[], &mut [])?;
     let mut faixa = [0u8; 16];
     faixa[0..8].copy_from_slice(&off.to_le_bytes());
     faixa[8..16].copy_from_slice(&(off + n).to_le_bytes());
-    controle(&f, FSCTL_SET_ZERO_DATA, &faixa, &mut []).map(|_| ())
+    controle(f, FSCTL_SET_ZERO_DATA, &faixa, &mut []).map(|_| ())
 }
