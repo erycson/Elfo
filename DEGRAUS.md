@@ -201,7 +201,7 @@ Busybox, Python 3.12 e PHP 8.3 rodados no loader; o que apareceu como `ENOSYS` f
 - No disco, modo, dono e links são gravados no formato do WSL (EAs `$LXMOD`/`$LXUID`/`$LXGID` e reparse `LX_SYMLINK`).
 - Sistema: `sysinfo`, `getrusage`, `nanosleep`, prioridade, afinidade, ids (sempre root), grupos de sessão, `wait4` (`ECHILD`, não há filhos).
 - Testes: `tests/arquivos.rs` (disco e RAM) com `fixtures/musl/arquivos.c`.
-- Limitações: `flock` em conflito bloqueante sobre arquivo em RAM encerra o loader; travas `fcntl` não valem entre processos do loader; `mknod` só cria arquivo comum (FIFO dá `EPERM`); `alarm`/`setitimer` dependem de sinais (degrau 10).
+- Limitações: `flock` em conflito bloqueante sobre arquivo em RAM encerra o loader; travas `fcntl` não valem entre processos do loader; `mknod` cria arquivo comum, FIFO e nó de socket (dispositivo dá `EPERM`); `alarm`/`setitimer` dependem de sinais (degrau 10).
 
 ### Requisitos de fork e sockets (valem para os degraus 11 e 13)
 
@@ -255,3 +255,7 @@ Medição com `php_ms` (tempo interno do PHP), mediana de 3 rodadas. Arquivo com
 | CPU / chamadas / syscalls | 17 / 11 / 3 ms | 16 / 12 / 3 ms | 15 / 11 / 14 ms |
 
 Leitura: em RAM, o Elfo fica na frente do Kiri em I/O. Em disco, o custo é o NTFS (abrir e fechar arquivo), e o piso medido é ~55 µs por par `open`+`close`. Esse é o número que o manifesto e o cache de handles precisam atacar.
+
+## FIFO
+
+`mkfifo`/`mknod(S_IFIFO)` no disco e no temp FS. O anel de 64 KiB e as contagens de leitores e escritores por processo ficam na memória comum (`src/files/fifo.rs`), então vale entre processos sem parentesco. `open` com encontro (leitor espera escritor e vice-versa), `O_NONBLOCK` (ENXIO, EAGAIN), EOF sem escritor, `EPIPE`/SIGPIPE sem leitor, escrita atômica até `PIPE_BUF`, poll/epoll, `FIONREAD`, `SCM_RIGHTS`. Um processo morto sem avisar deixa de contar assim que sai da árvore. Teste: `tests/fifo.rs`.

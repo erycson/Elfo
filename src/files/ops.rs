@@ -544,13 +544,15 @@ pub fn truncate_path(path: &str, len: u64) -> Result<(), i64> {
     })
 }
 
-/// mknod: arquivo comum é criado; FIFO e dispositivos dependem de pipes (degraus 11 e 13).
+/// mknod: arquivo comum, FIFO e o nó de socket; dispositivos dão EPERM (só root os cria).
 pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
     // S_IFSOCK é o nó criado pelo bind de um socket AF_UNIX.
     const S_IFSOCK: u32 = 0o140000;
+    const S_IFIFO: u32 = 0o010000;
     let tipo = match mode & S_IFMT {
         0 | S_IFREG => S_IFREG,
         S_IFSOCK => S_IFSOCK,
+        S_IFIFO => S_IFIFO,
         _ => return Err(-EPERM),
     };
     com_caminho(dirfd, path, false, |g| {
@@ -569,7 +571,7 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
             }
             let p = resolve(&t.root, g)?;
             let f = std::fs::File::create_new(p).map_err(|e| io_errno(&e))?;
-            if tipo == S_IFSOCK {
+            if tipo != S_IFREG {
                 super::disco::grava_modo(&f, tipo | perm).map_err(|e| io_errno(&e))?;
             }
             Ok(())

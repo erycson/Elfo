@@ -41,7 +41,9 @@ pub mod errno {
     pub const EINTR: i64 = 4;
     pub const E2BIG: i64 = 7;
     pub const ENOEXEC: i64 = 8;
+    pub const ENFILE: i64 = 23;
     pub const EMFILE: i64 = 24;
+    pub const ENXIO: i64 = 6;
     pub const ERANGE: i64 = 34;
     pub const ENOTTY: i64 = 25;
     pub const ENOSYS: i64 = 38;

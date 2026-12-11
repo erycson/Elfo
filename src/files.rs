@@ -6,6 +6,7 @@
 mod disco;
 pub mod espera;
 mod etc;
+pub mod fifo;
 mod meta;
 pub mod netlink;
 mod objetos;
@@ -416,10 +417,12 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
     if let Some(r) = abre_dispositivo(guest, flags) {
         return r;
     }
+    // Um FIFO espera a outra ponta fora da tabela.
+    let mut fifo = None;
     let r = with(|t| {
         let perm = mode & 0o7777 & !t.umask;
         if let Some(key) = ram_key(t, guest) {
-            return open_ram(t, &key, flags, perm);
+            return open_ram(t, &key, flags, perm, &mut fifo);
         }
         let path = match resolve(&t.root, guest) {
             Ok(p) => p,
@@ -431,6 +434,13 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
                     return -ENOTDIR;
                 }
                 let acc = flags & O_ACCMODE;
+                // Um handle só de escrita não deixa ler os atributos: aí se consulta pelo caminho.
+                if let Ok(st) = disco::stat_handle(&f).or_else(|_| disco::stat(&path))
+                    && st.mode & S_IFMT == S_IFIFO
+                {
+                    drop(f);
+                    return abre_fifo(t, st.ino, None, guest, flags, &mut fifo);
+                }
                 let name = nome_guest(guest);
                 install(
                     &mut t.fds,
@@ -466,6 +476,13 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
             Err(e) => io_errno(&e),
         }
     });
+    if let Some((o, gens)) = fifo
+        && r >= 0
+        && let Err(e) = o.espera_encontro(gens)
+    {
+        close(r as u64);
+        return e;
+    }
     match etc::gerado(guest) {
         Some(data) if r == -crate::sys::errno::ENOENT && flags & O_ACCMODE == 0 => with(|t| {
             install(
@@ -514,7 +531,37 @@ fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
 }
 
 /// Abertura de um caminho em RAM (ver `ram_key`).
-fn open_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> i64 {
+/// Instala o descritor de um FIFO; quem chama espera a outra ponta depois de soltar a tabela.
+fn abre_fifo(
+    t: &mut Table,
+    chave: u64,
+    no: Option<Node>,
+    nome: &str,
+    flags: u64,
+    espera: &mut Option<(Arc<Objeto>, [u64; 2])>,
+) -> i64 {
+    match Objeto::fifo(
+        chave,
+        no,
+        nome.to_string(),
+        flags & O_ACCMODE,
+        flags & O_NONBLOCK != 0,
+    ) {
+        Ok((o, gens)) => {
+            *espera = Some((Arc::clone(&o), gens));
+            install(&mut t.fds, Fd::Objeto(o))
+        }
+        Err(e) => e,
+    }
+}
+
+fn open_ram(
+    t: &mut Table,
+    key: &str,
+    flags: u64,
+    perm: u32,
+    fifo: &mut Option<(Arc<Objeto>, [u64; 2])>,
+) -> i64 {
     let acc = flags & O_ACCMODE;
     let writing = acc != 0;
     let node = match t.ram.get(key) {
@@ -558,6 +605,9 @@ fn open_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> i64 {
     };
     if flags & O_DIRECTORY != 0 {
         return -ENOTDIR;
+    }
+    if node.meta.stat(0).mode & S_IFMT == S_IFIFO {
+        return abre_fifo(t, node.meta.ino, Some(Arc::clone(&node)), key, flags, fifo);
     }
     if writing
         && flags & O_TRUNC != 0
@@ -727,6 +777,9 @@ pub fn fecha_no_exec() {
 pub fn disponivel(fd: u64) -> Result<u32, i64> {
     if let Some(s) = soquete(fd) {
         return s.disponivel();
+    }
+    if let Some(n) = objeto(fd).and_then(|o| o.bytes_a_ler()) {
+        return Ok(n as u32);
     }
     with_fd(fd, |entry| match entry {
         Fd::Pipe { f, .. } => Ok(pipe::disponivel(
@@ -1291,7 +1344,7 @@ fn nome_de(e: &Fd) -> String {
         Fd::Pipe { ino, .. } => format!("pipe:[{ino}]"),
         Fd::Epoll(_) => "anon_inode:[eventpoll]".into(),
         Fd::Sinais(..) => "anon_inode:[signalfd]".into(),
-        Fd::Objeto(o) => o.nome().into(),
+        Fd::Objeto(o) => o.nome(),
         Fd::Soquete(s) => format!("socket:[{}]", s.ino),
         Fd::File { name, .. }
         | Fd::Dir { name, .. }
@@ -1428,6 +1481,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             ident(Path::new(name)),
         )),
         Fd::Dir { name, .. } | Fd::Dev { name, .. } => Onde::Caminho(name.clone()),
+        Fd::Objeto(o) if o.stat_fifo().is_some() => Onde::Pronto(o.stat_fifo().expect("fifo")),
         Fd::Epoll(_) | Fd::Sinais(..) | Fd::Objeto(_) => Onde::Pronto(Stat::simples(0o600, 0, 4)),
         Fd::Soquete(s) => Onde::Pronto(Stat::simples(0o140_777, 0, s.ino)),
         Fd::Pipe { ino, .. } => Onde::Pronto(Stat::simples(S_IFIFO | 0o600, 0, *ino)),
@@ -2028,7 +2082,8 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
             }
             Fd::Objeto(o) => {
                 livre = o.sem_espera.load(Ordering::Relaxed);
-                (true, true, false)
+                let (le, escreve) = o.acesso();
+                (le, escreve, false)
             }
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
             Fd::Stdout | Fd::Stderr | Fd::Dev { .. } | Fd::Epoll(_) => (true, true, false),

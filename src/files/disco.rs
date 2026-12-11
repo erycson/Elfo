@@ -126,9 +126,11 @@ pub fn stat_handle(f: &File) -> io::Result<Stat> {
         (super::meta::S_IFLNK, 0o777)
     } else if dir {
         (super::meta::S_IFDIR, 0o755)
-    } else if s.lx_flags & LX_HAS_MODE != 0 && s.mode & super::meta::S_IFMT == 0o140000 {
-        // Nó de socket AF_UNIX criado pelo bind.
-        (0o140000, 0o755)
+    } else if s.lx_flags & LX_HAS_MODE != 0
+        && matches!(s.mode & super::meta::S_IFMT, 0o140000 | 0o010000)
+    {
+        // Nó de socket AF_UNIX (criado pelo bind) ou de FIFO.
+        (s.mode & super::meta::S_IFMT, 0o755)
     } else {
         // O Windows não tem bit de execução: sem $LXMOD, todo arquivo é executável.
         (super::meta::S_IFREG, 0o755)

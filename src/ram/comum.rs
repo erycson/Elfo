@@ -26,6 +26,8 @@ struct Cabeca {
     nos: u64,
     /// Descritores em trânsito por `SCM_RIGHTS`.
     passagem: u64,
+    /// Os FIFOs abertos: (chave, anel).
+    fifos: u64,
 }
 
 struct Monte {
@@ -142,6 +144,12 @@ pub fn raiz_dos_nos() -> *mut u64 {
 pub fn raiz_da_passagem() -> *mut u64 {
     // SAFETY: campo do cabeçalho.
     unsafe { &raw mut (*cabeca()).passagem }
+}
+
+/// Onde ficam os FIFOs abertos (0 = ainda não criado). Com a trava tomada.
+pub fn raiz_dos_fifos() -> *mut u64 {
+    // SAFETY: campo do cabeçalho.
+    unsafe { &raw mut (*cabeca()).fifos }
 }
 
 /// Vetor na memória comum. Zerado é um vetor vazio. Só se mexe nele com a trava tomada.

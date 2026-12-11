@@ -1,6 +1,8 @@
 //! Descritores que o Linux cria sem arquivo: eventfd, timerfd e pidfd. O estado do eventfd e do
 //! timerfd fica num arquivo em RAM sem nome, então vale entre pai e filho do fork.
 
+use super::fifo::{self, Fifo};
+use super::meta::{S_IFIFO, Stat};
 use crate::ram::{RamNode, comum};
 use crate::sys::errno::*;
 use crate::{sinais, sys, threads};
@@ -16,6 +18,7 @@ const CHEIO: u64 = u64::MAX - 1;
 const EVENTO: u64 = 1;
 const RELOGIO: u64 = 2;
 pub const PROCESSO: u64 = 3;
+const FILA: u64 = 4;
 const TFD_TIMER_ABSTIME: u64 = 1;
 
 enum Tipo {
@@ -32,6 +35,8 @@ enum Tipo {
         pid: u32,
         h: usize,
     },
+    /// FIFO aberto por nome.
+    Fifo(Fifo),
 }
 
 pub struct Objeto {
@@ -110,6 +115,32 @@ impl Objeto {
         ))
     }
 
+    /// Abre um FIFO. Sem `O_NONBLOCK`, `espera_encontro` espera a outra ponta.
+    pub fn fifo(
+        chave: u64,
+        no: Option<Arc<RamNode>>,
+        nome: String,
+        acc: u64,
+        sem_espera: bool,
+    ) -> Result<(Arc<Objeto>, [u64; 2]), i64> {
+        let (f, gens) = Fifo::abre(chave, no, nome, acc, sem_espera)?;
+        Ok((Objeto::novo(Tipo::Fifo(f), sem_espera), gens))
+    }
+
+    /// O `open` de uma ponta só espera a outra (já feito se `O_NONBLOCK`).
+    pub fn espera_encontro(&self, gens: [u64; 2]) -> Result<(), i64> {
+        let Tipo::Fifo(f) = &self.tipo else {
+            return Ok(());
+        };
+        if self.sem_espera.load(Relaxed) {
+            return Ok(());
+        }
+        match fifo::espera(false, || f.encontro(gens)) {
+            r if r < 0 => Err(r),
+            _ => Ok(()),
+        }
+    }
+
     /// Para `SCM_RIGHTS`: tipo, dois dados e o handle, se houver.
     pub fn exporta(&self) -> ([u64; 3], Option<HANDLE>) {
         let esp = u64::from(self.sem_espera.load(Relaxed)) << 8;
@@ -122,11 +153,21 @@ impl Objeto {
             Tipo::Processo { pid, h } => {
                 ([PROCESSO, esp, u64::from(*pid)], Some(*h as HANDLE))
             }
+            Tipo::Fifo(f) => {
+                fifo::em_voo(f);
+                let modo = u64::from(f.le) | u64::from(f.escreve) << 1;
+                ([FILA, esp | modo, f.chave()], None)
+            }
         }
     }
 
     pub fn importa([tipo, dado, x]: [u64; 3], h: Option<HANDLE>) -> Arc<Objeto> {
         let tipo = match tipo {
+            FILA => match fifo::recebe(x, dado & 1 != 0, dado & 2 != 0, format!("pipe:[{x}]")) {
+                Ok(f) => Tipo::Fifo(f),
+                // Sem lugar para mais uma ponta: o descritor chega sem uso.
+                Err(_) => Tipo::Processo { pid: 0, h: 0 },
+            },
             EVENTO => Tipo::Evento {
                 node: RamNode::recebe(x),
                 semaforo: dado & 0xff != 0,
@@ -143,11 +184,38 @@ impl Objeto {
         Objeto::novo(tipo, dado >> 8 != 0)
     }
 
-    pub fn nome(&self) -> &'static str {
-        match self.tipo {
-            Tipo::Evento { .. } => "anon_inode:[eventfd]",
-            Tipo::Relogio { .. } => "anon_inode:[timerfd]",
-            Tipo::Processo { .. } => "anon_inode:[pidfd]",
+    pub fn nome(&self) -> String {
+        match &self.tipo {
+            Tipo::Evento { .. } => "anon_inode:[eventfd]".into(),
+            Tipo::Relogio { .. } => "anon_inode:[timerfd]".into(),
+            Tipo::Processo { .. } => "anon_inode:[pidfd]".into(),
+            Tipo::Fifo(f) => f.nome().into(),
+        }
+    }
+
+    /// Se é um FIFO: `stat` e bytes à espera.
+    pub fn stat_fifo(&self) -> Option<Stat> {
+        let Tipo::Fifo(f) = &self.tipo else {
+            return None;
+        };
+        Some(match &f.no {
+            Some(n) => n.meta.stat(0),
+            None => Stat::simples(S_IFIFO | 0o600, 0, f.chave()),
+        })
+    }
+
+    pub fn bytes_a_ler(&self) -> Option<usize> {
+        match &self.tipo {
+            Tipo::Fifo(f) => Some(f.usado()),
+            _ => None,
+        }
+    }
+
+    /// (pode ler, pode escrever) conforme a abertura.
+    pub fn acesso(&self) -> (bool, bool) {
+        match &self.tipo {
+            Tipo::Fifo(f) => (f.le, f.escreve),
+            _ => (true, true),
         }
     }
 
@@ -175,6 +243,7 @@ impl Objeto {
                 unsafe { WaitForSingleObject(*h as HANDLE, 0) } == WAIT_OBJECT_0,
                 false,
             ),
+            Tipo::Fifo(f) => f.pronto(),
         }
     }
 
@@ -198,6 +267,12 @@ impl Objeto {
     }
 
     pub fn le(&self, buf: &mut [u8]) -> i64 {
+        if let Tipo::Fifo(f) = &self.tipo {
+            if buf.is_empty() {
+                return if f.le { 0 } else { -EBADF };
+            }
+            return fifo::espera(self.sem_espera.load(Relaxed), || f.tenta_le(buf));
+        }
         if buf.len() < 8 {
             return -EINVAL;
         }
@@ -218,7 +293,7 @@ impl Objeto {
                 }
                 Some(grava(node, [depois, intervalo]).map_or_else(|e| e, |()| n as i64))
             }),
-            Tipo::Processo { .. } => return -EINVAL,
+            Tipo::Processo { .. } | Tipo::Fifo(_) => return -EINVAL,
         };
         // Os contadores não passam de `CHEIO`; erros são negativos pequenos.
         if (-4095..0).contains(&v) {
@@ -229,6 +304,9 @@ impl Objeto {
     }
 
     pub fn escreve(&self, data: &[u8]) -> i64 {
+        if let Tipo::Fifo(f) = &self.tipo {
+            return self.escreve_fifo(f, data);
+        }
         let Tipo::Evento { node, .. } = &self.tipo else {
             return -EINVAL;
         };
@@ -243,6 +321,23 @@ impl Objeto {
             let [v] = estado(node);
             (soma <= CHEIO - v).then(|| grava(node, [v + soma]).map_or_else(|e| e, |()| 8))
         })
+    }
+
+    fn escreve_fifo(&self, f: &Fifo, data: &[u8]) -> i64 {
+        if data.is_empty() {
+            return if f.escreve { 0 } else { -EBADF };
+        }
+        let mut feito = 0;
+        while feito < data.len() {
+            let r = fifo::espera(self.sem_espera.load(Relaxed), || {
+                f.tenta_escreve(&data[feito..])
+            });
+            if r < 0 {
+                return if feito > 0 { feito as i64 } else { r };
+            }
+            feito += r as usize;
+        }
+        feito as i64
     }
 
     /// (intervalo, falta) do relógio, em ns.
