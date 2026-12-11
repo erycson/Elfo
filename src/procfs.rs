@@ -13,21 +13,16 @@ use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};
 use windows_sys::Wdk::System::SystemServices::{KERNEL_USER_TIMES, VM_COUNTERS_EX};
 use windows_sys::Wdk::System::Threading::{
-    NtQueryInformationProcess, ProcessBasicInformation, ProcessTimes, ProcessVmCounters,
+    NtQueryInformationProcess, ProcessTimes, ProcessVmCounters,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemTimeAsFileTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_BASIC_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 /// Pseudo-handle do processo atual (-1) para as consultas NT.
 const CURRENT_PROCESS: HANDLE = -1isize as HANDLE;
-/// Código de GetExitCodeProcess de processo ainda em execução.
-const STILL_ACTIVE: u32 = 259;
 /// Tamanho de página do convidado (x86-64 Linux).
 const PAGE: u64 = 4096;
 /// Unidades de tempo de /proc/<pid>/stat: USER_HZ = 100, ou seja 10 ms por tick.
@@ -284,64 +279,9 @@ fn times() -> Option<KERNEL_USER_TIMES> {
     query::<KERNEL_USER_TIMES>(ProcessTimes)
 }
 
-/// Pai real do processo (InheritedFromUniqueProcessId). Se o pai já terminou, devolve 1: é o que o
-/// Linux faz com órfãos (reparenta para o init). Um pai com outro instante de criação é um pid
-/// reaproveitado e também conta como terminado.
+/// Pai pelo que a árvore do convidado diz (1 para o processo inicial ou órfão).
 pub fn ppid() -> u32 {
-    let Some(info) = query::<PROCESS_BASIC_INFORMATION>(ProcessBasicInformation) else {
-        return 1;
-    };
-    let pai = info.InheritedFromUniqueProcessId as u32;
-    let (Some(eu), true) = (times(), pai != 0) else {
-        return 1;
-    };
-    // SAFETY: OpenProcess sem pré-condições; o handle é fechado logo depois.
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pai) };
-    if h.is_null() {
-        return 1;
-    }
-    let mut code = 0u32;
-    // SAFETY: handle aberto acima; `code` recebe o código de saída.
-    let ok = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
-    // SAFETY: handle aberto acima, fechado uma vez.
-    unsafe { CloseHandle(h) };
-    if !ok || code != STILL_ACTIVE {
-        return 1;
-    }
-    // O pai tem de ter sido criado antes do filho; se não, o pid foi reaproveitado.
-    let Some(pai_ft) = pai_criacao(pai) else {
-        return 1;
-    };
-    if pai_ft <= eu.CreateTime { pai } else { 1 }
-}
-
-/// Instante de criação de outro processo, pelo pid (None se não puder consultar).
-fn pai_criacao(pid: u32) -> Option<i64> {
-    // SAFETY: OpenProcess sem pré-condições; handle fechado abaixo.
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if h.is_null() {
-        return None;
-    }
-    let mut criado = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let mut sair = criado;
-    let mut kern = criado;
-    let mut user = criado;
-    // SAFETY: handle aberto acima; ponteiros para FILETIME locais.
-    let ok = unsafe {
-        windows_sys::Win32::System::Threading::GetProcessTimes(
-            h,
-            &mut criado,
-            &mut sair,
-            &mut kern,
-            &mut user,
-        )
-    } != 0;
-    // SAFETY: handle aberto acima, fechado uma vez.
-    unsafe { CloseHandle(h) };
-    ok.then(|| ft_para_i64(criado))
+    crate::arvore::ppid(std::process::id())
 }
 
 fn ft_para_i64(ft: FILETIME) -> i64 {

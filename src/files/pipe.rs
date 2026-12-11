@@ -15,7 +15,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, HANDLE};
+use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_OPERATION_ABORTED, ERROR_NO_DATA, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, ReadFile};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, STD_HANDLE, STD_INPUT_HANDLE,
@@ -146,7 +146,7 @@ pub fn le(f: &File, sem_espera: bool, buf: &mut [u8]) -> i64 {
             Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => return 0,
             Err(e) => return io_errno(&e),
         }
-        if sinais::pendente() || threads::morrendo() {
+        if sinais::entrega() || threads::morrendo() {
             return -ERESTART;
         }
         // Quem escreve costuma estar a poucos microssegundos: cede antes de dormir.
@@ -219,17 +219,31 @@ pub fn pronto_entrada() -> u32 {
 
 /// Escreve; sem leitor devolve -EPIPE (quem chama trata o SIGPIPE).
 pub fn escreve(mut f: &File, data: &[u8]) -> i64 {
-    match threads::bloqueia(|| f.write_all(data)) {
-        Ok(()) => data.len() as i64,
-        Err(e)
-            if matches!(
-                e.raw_os_error().map(|c| c as u32),
-                Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA)
-            ) =>
-        {
-            -EPIPE
+    let mut feito = 0;
+    loop {
+        match threads::bloqueia(|| f.write(&data[feito..])) {
+            Ok(n) => {
+                feito += n;
+                if feito >= data.len() {
+                    return feito as i64;
+                }
+            }
+            // Um sinal cancelou a escrita: como no Linux, vale o que já foi.
+            Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => {
+                if sinais::entrega() || threads::morrendo() {
+                    return if feito > 0 { feito as i64 } else { -ERESTART };
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error().map(|c| c as u32),
+                    Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA)
+                ) =>
+            {
+                return -EPIPE;
+            }
+            Err(e) => return io_errno(&e),
         }
-        Err(e) => io_errno(&e),
     }
 }
 
@@ -263,9 +277,16 @@ pub fn le_entrada(buf: &mut [u8]) -> i64 {
     }
     // SAFETY: o handle é do processo; ManuallyDrop impede que seja fechado aqui.
     let f = ManuallyDrop::new(unsafe { File::from_raw_handle(h) });
-    threads::bloqueia(|| match (&*f).read(buf) {
-        Ok(n) => n as i64,
-        Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => 0,
-        Err(e) => io_errno(&e),
-    })
+    loop {
+        match threads::bloqueia(|| (&*f).read(buf)) {
+            Ok(n) => return n as i64,
+            Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => return 0,
+            Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => {
+                if sinais::entrega() || threads::morrendo() {
+                    return -ERESTART;
+                }
+            }
+            Err(e) => return io_errno(&e),
+        }
+    }
 }

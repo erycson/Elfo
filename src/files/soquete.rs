@@ -414,7 +414,8 @@ impl Soquete {
                 return Ok(());
             }
             if sinais::entrega() {
-                return Err(-EINTR);
+                // Com prazo no socket o Linux não recomeça.
+                return Err(if prazo.is_some() { -EINTR } else { -ERESTART });
             }
             if prazo.is_some_and(|p| inicio.elapsed() >= p) {
                 return Err(-EAGAIN);
@@ -629,7 +630,9 @@ impl Soquete {
                     self.aguarda(
                         true,
                         (prazo != 0).then(|| Duration::from_micros(prazo)),
-                    )?;
+                    )
+                    // O connect em andamento não recomeça.
+                    .map_err(|e| if e == -ERESTART { -EINTR } else { e })?;
                     e = self.erro_pendente();
                 }
             }

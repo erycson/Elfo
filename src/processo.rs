@@ -3,8 +3,9 @@
 //! compartilhadas, e os handles (descritores, pipes) são herdados.
 
 use crate::fsemu;
-use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, ERESTART, ESRCH};
-use crate::{futex, mem, sinais, threads, trace};
+use crate::sinais::Info;
+use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, ERESTART};
+use crate::{arvore, futex, mem, sinais, threads, trace};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,8 +23,8 @@ use windows_sys::Win32::System::Console::{
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows_sys::Win32::System::Threading::{
-    ExitProcess, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, TerminateProcess, TlsAlloc, WaitForMultipleObjects,
+    ExitProcess, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE,
+    TerminateProcess, TlsAlloc, WaitForMultipleObjects,
     WaitForSingleObject,
 };
 
@@ -33,14 +34,17 @@ const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
 const WNOHANG: u64 = 1;
+const WUNTRACED: u64 = 2;
+const WCONTINUED: u64 = 8;
 const WEXITED: u64 = 4;
 const WNOWAIT: u64 = 0x0100_0000;
 const P_ALL: u64 = 0;
 const P_PID: u64 = 1;
 const P_PGID: u64 = 2;
-const SIGCHLD: u32 = 17;
 const CLD_EXITED: u32 = 1;
 const CLD_KILLED: u32 = 2;
+const CLD_STOPPED: u32 = 5;
+const CLD_CONTINUED: u32 = 6;
 
 /// Marca, no código de saída do Windows, a morte por sinal (o número fica no byte baixo).
 const POR_SINAL: u32 = 0xE1F0_0000;
@@ -134,6 +138,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     let console = Console::atual();
     herdar_handles();
     let pai = std::process::id();
+    let vaga = arvore::reserva();
 
     let mut info = InfoClone {
         len: size_of::<InfoClone>() as u32,
@@ -161,10 +166,17 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
             base_fs
         });
         console.reanexar(pai);
+        if let Some(v) = vaga {
+            arvore::nasceu(v, std::process::id(), pai);
+        }
         threads::no_filho();
         futex::no_filho();
         crate::files::no_filho();
         sinais::no_filho();
+        // Por último: recolhe os sinais que o pai já mandou, que a limpeza acima apagaria.
+        if let Some(v) = vaga {
+            arvore::no_filho(v);
+        }
         // Os filhos do pai são irmãos deste processo, não filhos.
         for f in filhos().drain(..) {
             // SAFETY: cópia herdada do handle, só deste processo.
@@ -180,11 +192,17 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     threads::retoma_mundo();
     if st < 0 {
         trace!("RtlCloneUserProcess falhou: {st:#x}");
+        if let Some(v) = vaga {
+            arvore::desiste(v);
+        }
         return -ENOMEM;
     }
     // SAFETY: handles devolvidos ao pai.
     unsafe { CloseHandle(info.thread) };
-    vigia(info.processo);
+    if let Some(v) = vaga {
+        arvore::nasceu(v, info.pid as u32, pai);
+    }
+    vigia(info.processo, info.pid as u32);
     filhos().push(Filho {
         pid: info.pid as u32,
         processo: info.processo as usize,
@@ -197,7 +215,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
 }
 
 /// Gera o SIGCHLD quando o filho terminar.
-fn vigia(processo: HANDLE) {
+fn vigia(processo: HANDLE, pid: u32) {
     let mut copia: HANDLE = ptr::null_mut();
     // SAFETY: duplica o handle para a thread ter o seu, independente de quem colhe o filho.
     let ok = unsafe {
@@ -219,46 +237,54 @@ fn vigia(processo: HANDLE) {
         .stack_size(64 << 10)
         .spawn(move || {
             // SAFETY: handle exclusivo desta thread.
+            let mut codigo = 0;
             unsafe {
                 WaitForSingleObject(h as HANDLE, INFINITE);
+                GetExitCodeProcess(h as HANDLE, &mut codigo);
                 CloseHandle(h as HANDLE);
             }
-            sinais::envia(sinais::SIGCHLD);
+            let (sinal, saida) = decodifica(codigo);
+            let (como, valor) = if sinal != 0 {
+                (CLD_KILLED, sinal)
+            } else {
+                (CLD_EXITED, saida)
+            };
+            let mut info = Info::novo(sinais::SIGCHLD, como as i32, pid);
+            info.valor = u64::from(valor);
+            let _p = threads::porta_host();
+            arvore::recebe();
+            if sinais::colhe_sozinho() {
+                colhe_terminados();
+                threads::acorda_todas();
+            }
+            sinais::envia(info);
         });
     if r.is_err() {
         trace!("sem thread para vigiar o filho: nao havera SIGCHLD");
     }
 }
 
+/// Tira da lista, sem contar a ninguém, os filhos que já terminaram.
+fn colhe_terminados() {
+    filhos().retain(|f| {
+        let h = f.processo as HANDLE;
+        // SAFETY: handle de processo da lista; fechado uma vez, ao sair dela.
+        let saiu = unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0;
+        if saiu {
+            unsafe { CloseHandle(h) };
+        }
+        !saiu
+    });
+}
+
+/// `pid` é um filho ainda não colhido?
+pub fn e_filho(pid: u32) -> bool {
+    filhos().iter().any(|f| f.pid == pid)
+}
+
 /// Este processo faz parte de uma árvore de fork (pode dividir memória com outro).
 pub fn tem_parentes() -> bool {
     CLONADO.load(Ordering::Relaxed) || !filhos().is_empty()
-}
-
-pub fn existe(pid: u32) -> bool {
-    if filhos().iter().any(|f| f.pid == pid) {
-        return true;
-    }
-    // SAFETY: abre só para saber se existe.
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return false;
-        }
-        CloseHandle(h);
-    }
-    true
-}
-
-/// Mata um filho como o sinal faria.
-pub fn mata(pid: u32, sinal: u32) -> i64 {
-    let lista = filhos();
-    let Some(f) = lista.iter().find(|f| f.pid == pid) else {
-        return -ESRCH;
-    };
-    // SAFETY: handle de processo da lista.
-    unsafe { TerminateProcess(f.processo as HANDLE, POR_SINAL | sinal) };
-    0
 }
 
 /// O clone herda só os handles herdáveis: o fork do Linux herda todos.
@@ -356,6 +382,7 @@ impl Console {
 
 /// Encerra o processo com o código de saída do Windows já montado.
 fn termina(codigo: u32) -> ! {
+    arvore::saiu();
     crate::files::fecha_soquetes();
     // Mapeamentos compartilhados com escrita precisam voltar para o arquivo antes de sair.
     crate::mm::flush_shared();
@@ -381,6 +408,11 @@ pub fn morrer_por_sinal(sinal: u32) -> ! {
     termina(128 + sinal)
 }
 
+/// Código de saída do Windows para um processo morto de fora pelo sinal.
+pub fn codigo_por_sinal(sinal: u32, raiz: bool) -> u32 {
+    if raiz { 128 + sinal } else { POR_SINAL | sinal }
+}
+
 /// Estado no formato do wait: (sinal ou 0, código de saída).
 fn decodifica(codigo: u32) -> (u32, u32) {
     if codigo & 0xFFFF_FF00 == POR_SINAL {
@@ -398,10 +430,22 @@ fn decodifica(codigo: u32) -> (u32, u32) {
     }
 }
 
-/// Filho terminado que `serve` aceita: (pid, código do Windows, handle). `None` com WNOHANG.
-/// `colhe` tira o filho da lista (o zumbi deixa de existir).
-fn espera(serve: impl Fn(u32) -> bool, nohang: bool, colhe: bool) -> Result<Option<Colhido>, i64> {
+/// O que o wait pode contar.
+struct Quer {
+    terminados: bool,
+    parados: bool,
+    continuados: bool,
+    nohang: bool,
+    /// Tira o que contou (o zumbi deixa de existir).
+    colhe: bool,
+}
+
+/// Filho que `serve` aceita e mudou de estado. `None` com WNOHANG.
+fn espera(serve: impl Fn(u32) -> bool, q: Quer) -> Result<Option<Colhido>, i64> {
     loop {
+        if sinais::colhe_sozinho() {
+            colhe_terminados();
+        }
         let handles: Vec<HANDLE> = {
             let mut lista = filhos();
             let candidatos: Vec<usize> = (0..lista.len()).filter(|&i| serve(lista[i].pid)).collect();
@@ -410,16 +454,27 @@ fn espera(serve: impl Fn(u32) -> bool, nohang: bool, colhe: bool) -> Result<Opti
             }
             for &i in &candidatos {
                 let h = lista[i].processo as HANDLE;
+                let pid = lista[i].pid;
                 // SAFETY: handle de processo da lista.
-                if unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 {
-                    let pid = lista[i].pid;
+                if q.terminados && unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 {
+                    arvore::recebe();
                     let colhido = colher(pid, h);
-                    if colhe {
+                    if q.colhe {
                         lista.remove(i);
                         // SAFETY: ninguém mais usa o handle.
                         unsafe { CloseHandle(h) };
                     }
                     return Ok(Some(colhido));
+                }
+                if let Some(parou) = arvore::mudanca(pid, q.parados, q.continuados, q.colhe) {
+                    return Ok(Some(Colhido {
+                        pid,
+                        estado: match parou {
+                            Some(s) => Estado::Parado(s),
+                            None => Estado::Continuado,
+                        },
+                        tempos: (0, 0),
+                    }));
                 }
             }
             candidatos
@@ -427,15 +482,22 @@ fn espera(serve: impl Fn(u32) -> bool, nohang: bool, colhe: bool) -> Result<Opti
                 .map(|&i| lista[i].processo as HANDLE)
                 .collect()
         };
-        if nohang {
+        if q.nohang {
             return Ok(None);
         }
-        if threads::morrendo() || sinais::pendente() {
+        if threads::morrendo() || sinais::entrega() {
             return Err(-ERESTART);
         }
         let n = handles.len().min(63);
         // Com mais filhos não cabe numa espera só: volta a olhar todos de tempo em tempo.
-        let ms = if handles.len() > n { 10 } else { INFINITE };
+        // Paradas não sinalizam o handle; o SIGCHLD acorda o evento, com uma folga de garantia.
+        let ms = if handles.len() > n {
+            10
+        } else if q.parados || q.continuados {
+            50
+        } else {
+            INFINITE
+        };
         // O evento da thread acorda a espera quando chega um sinal.
         let mut alvos = handles[..n].to_vec();
         alvos.push(threads::evento());
@@ -446,10 +508,17 @@ fn espera(serve: impl Fn(u32) -> bool, nohang: bool, colhe: bool) -> Result<Opti
     }
 }
 
+#[derive(Clone, Copy)]
+enum Estado {
+    Saiu(u32),
+    Morto(u32),
+    Parado(u32),
+    Continuado,
+}
+
 struct Colhido {
     pid: u32,
-    sinal: u32,
-    codigo: u32,
+    estado: Estado,
     /// (usuário, sistema) em unidades de 100 ns.
     tempos: (u64, u64),
 }
@@ -470,8 +539,11 @@ fn colher(pid: u32, h: HANDLE) -> Colhido {
     let (sinal, codigo) = decodifica(bruto);
     Colhido {
         pid,
-        sinal,
-        codigo,
+        estado: if sinal != 0 {
+            Estado::Morto(sinal)
+        } else {
+            Estado::Saiu(codigo)
+        },
         tempos: (t(u), t(k)),
     }
 }
@@ -490,14 +562,39 @@ fn grava_rusage(end: u64, tempos: (u64, u64)) {
     }
 }
 
-/// wait4(pid, status, options, rusage). Sem grupos de processos: 0 e < -1 valem qualquer filho.
+/// wait4(pid, status, options, rusage).
 pub fn wait4(pid: u64, status: u64, opcoes: u64, rusage: u64) -> i64 {
     let alvo = pid as i32;
-    let serve = |p: u32| alvo <= 0 || p == alvo as u32;
-    match espera(serve, opcoes & WNOHANG != 0, true) {
+    let eu = std::process::id();
+    let serve = |p: u32| match alvo {
+        -1 => true,
+        a if a > 0 => p == a as u32,
+        // 0 é o próprio grupo; < -1, o grupo -pid. Sem registro (já morto) vale.
+        a => {
+            let g = if a == 0 {
+                arvore::grupo(eu)
+            } else {
+                Some(a.unsigned_abs())
+            };
+            arvore::grupo(p).is_none_or(|x| Some(x) == g)
+        }
+    };
+    let quer = Quer {
+        terminados: true,
+        parados: opcoes & WUNTRACED != 0,
+        continuados: opcoes & WCONTINUED != 0,
+        nohang: opcoes & WNOHANG != 0,
+        colhe: true,
+    };
+    match espera(serve, quer) {
         Ok(Some(c)) => {
             if status != 0 {
-                let v = if c.sinal != 0 { c.sinal } else { c.codigo << 8 };
+                let v = match c.estado {
+                    Estado::Saiu(codigo) => codigo << 8,
+                    Estado::Morto(sinal) => sinal,
+                    Estado::Parado(sinal) => sinal << 8 | 0x7f,
+                    Estado::Continuado => 0xffff,
+                };
                 // SAFETY: int do convidado.
                 unsafe { mem::write(status, 4, u64::from(v)) };
             }
@@ -511,28 +608,41 @@ pub fn wait4(pid: u64, status: u64, opcoes: u64, rusage: u64) -> i64 {
 
 /// waitid(idtype, id, siginfo, options, rusage).
 pub fn waitid(tipo: u64, id: u64, info: u64, opcoes: u64, rusage: u64) -> i64 {
-    if opcoes & WEXITED == 0 || !matches!(tipo, P_ALL | P_PID | P_PGID) {
+    // No waitid o 2 é WSTOPPED.
+    if opcoes & (WEXITED | WUNTRACED | WCONTINUED) == 0 || !matches!(tipo, P_ALL | P_PID | P_PGID) {
         return -EINVAL;
     }
     if info == 0 {
         return -EFAULT;
     }
-    let serve = |p: u32| tipo != P_PID || p == id as u32;
-    let r = espera(serve, opcoes & WNOHANG != 0, opcoes & WNOWAIT == 0);
+    let serve = |p: u32| match tipo {
+        P_PID => p == id as u32,
+        P_PGID => arvore::grupo(p).is_none_or(|g| g == id as u32),
+        _ => true,
+    };
+    let quer = Quer {
+        terminados: opcoes & WEXITED != 0,
+        parados: opcoes & WUNTRACED != 0,
+        continuados: opcoes & WCONTINUED != 0,
+        nohang: opcoes & WNOHANG != 0,
+        colhe: opcoes & WNOWAIT == 0,
+    };
+    let r = espera(serve, quer);
     // SAFETY: siginfo_t de 128 bytes do convidado.
     let b = unsafe { mem::slice_mut(info, 128) };
     match r {
         Ok(c) => {
             b.fill(0);
             if let Some(c) = c {
-                let (como, valor) = if c.sinal != 0 {
-                    (CLD_KILLED, c.sinal)
-                } else {
-                    (CLD_EXITED, c.codigo)
+                let (como, valor) = match c.estado {
+                    Estado::Saiu(codigo) => (CLD_EXITED, codigo),
+                    Estado::Morto(sinal) => (CLD_KILLED, sinal),
+                    Estado::Parado(sinal) => (CLD_STOPPED, sinal),
+                    Estado::Continuado => (CLD_CONTINUED, sinais::SIGCONT),
                 };
-                for (off, v) in [(0, SIGCHLD), (8, como), (16, c.pid), (24, valor)] {
-                    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                }
+                let mut si = Info::novo(sinais::SIGCHLD, como as i32, c.pid);
+                si.valor = u64::from(valor);
+                b.copy_from_slice(&si.bytes());
                 grava_rusage(rusage, c.tempos);
             }
             0

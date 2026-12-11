@@ -55,9 +55,10 @@ fn memoria_de_arquivo_em_ram_some_e_volta_como_no_linux() {
                 "{passo} {modo} {}",
                 describe(&out)
             );
+            // Além do fim do arquivo é SIGBUS (7); o resto é SIGSEGV (11), como no Linux.
             assert_eq!(
                 out.status.code(),
-                Some(0xC000_0005_u32 as i32), // STATUS_ACCESS_VIOLATION
+                Some(128 + if modo == "t" { 7 } else { 11 }),
                 "{passo} {modo} {}",
                 describe(&out)
             );

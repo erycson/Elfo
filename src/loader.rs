@@ -158,6 +158,7 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
         envp,
     };
     threads::registra_principal();
+    crate::arvore::inicia();
     veh::install();
     let (entry, sp) = instala(programa)?;
     // SAFETY: entry e sp pertencem à imagem e à pilha recém-mapeadas; o VEH já está instalado.

@@ -32,7 +32,7 @@ use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex, MutexGuard};
 use windows_sys::Win32::Foundation::{ERROR_USER_MAPPED_FILE, HANDLE};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_DECOMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
+    MEM_COMMIT, MEM_DECOMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
     PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualAlloc, VirtualFree,
 };
 
@@ -1299,6 +1299,35 @@ pub fn falta(addr: u64) -> bool {
     !tem_view(st, pagina)
         && atualiza(st, pagina, pagina + PAGE).is_ok()
         && tem_view(st, pagina)
+}
+
+/// `addr` está num mapeamento de arquivo, numa página depois do fim dele? (SIGBUS)
+pub fn alem_do_fim(addr: u64) -> bool {
+    let Some(g) = lock_de_fora() else {
+        return false;
+    };
+    let Some(st) = g.as_ref() else { return false };
+    let pagina = addr & !(PAGE - 1);
+    let em_arquivo = st
+        .vmas
+        .range(..=pagina)
+        .next_back()
+        .is_some_and(|(_, v)| v.end > pagina && matches!(v.obj, Obj::Arquivo(_)));
+    em_arquivo && !tem_view(st, pagina)
+}
+
+/// Há algo do convidado mapeado em `addr`? (distingue as duas falhas de SIGSEGV)
+pub fn mapeado(addr: u64) -> bool {
+    // SAFETY: estrutura zerada preenchida por VirtualQuery.
+    unsafe {
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(
+            addr as *const _,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        ) != 0
+            && info.State == MEM_COMMIT
+    }
 }
 
 /// Antes de entregar um buffer do convidado ao Windows: o kernel não passa pela `falta`.

@@ -93,7 +93,7 @@ fn espera(
         if e.acordado.load(Ordering::SeqCst) {
             return 0;
         }
-        if threads::morrendo() || sinais::pendente() {
+        if threads::morrendo() || sinais::entrega() {
             return match (retira(&e), prazo) {
                 (false, _) => 0,
                 (true, None) => -ERESTART,

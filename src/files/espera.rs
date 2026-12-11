@@ -53,6 +53,13 @@ fn de(e: &Fd) -> u32 {
         Fd::Stdout | Fd::Stderr => ESCRITA,
         // Um epoll dentro de outro: o conjunto de dentro não é percorrido aqui.
         Fd::Epoll(_) => 0,
+        Fd::Sinais(m, _) => {
+            if crate::sinais::pendente_em(m.load(std::sync::atomic::Ordering::Relaxed)) {
+                LEITURA
+            } else {
+                0
+            }
+        }
         Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. } | Fd::Mem { .. } | Fd::Dev { .. } => {
             LEITURA | ESCRITA
         }

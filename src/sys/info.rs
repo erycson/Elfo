@@ -3,6 +3,7 @@
 use super::errno::{EINTR, EFAULT, EINVAL, ENOENT, EPERM, ESRCH};
 use super::fs::guest_path;
 use super::proc::getpid;
+use crate::arvore;
 use crate::files::{self, ops};
 use crate::mem;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -271,9 +272,22 @@ pub fn get_res_ids(ptrs: [u64; 3]) -> i64 {
     0
 }
 
-/// setsid/getpgrp/getpgid/getsid: um processo só, líder do próprio grupo e sessão.
+/// getpgrp e getpgid (pid 0 = este).
 pub fn grupo(pid: u64) -> i64 {
-    if eh_este(pid) { getpid() } else { -ESRCH }
+    de_quem(pid).and_then(arvore::grupo).map_or(-ESRCH, i64::from)
+}
+
+/// getsid.
+pub fn sessao(pid: u64) -> i64 {
+    de_quem(pid).and_then(arvore::sessao).map_or(-ESRCH, i64::from)
+}
+
+fn de_quem(pid: u64) -> Option<u32> {
+    Some(if pid as u32 == 0 {
+        std::process::id()
+    } else {
+        pid as u32
+    })
 }
 
 /// syslog(type, buf, len): o loader não tem log de kernel.

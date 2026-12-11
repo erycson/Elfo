@@ -1,7 +1,7 @@
 //! Tabela de syscalls Linux (x86-64) traduzidas para o Windows.
 //! Argumentos: rdi, rsi, rdx, r10, r8, r9. Retorno em rax (negativo = -errno).
 
-use crate::{exec, futex, mm, processo, sinais, threads};
+use crate::{arvore, exec, futex, mm, processo, sinais, threads};
 
 use crate::files::ops::AT_FDCWD;
 
@@ -223,6 +223,8 @@ const SYS_SENDMMSG: u64 = 307;
 const SYS_POLL: u64 = 7;
 const SYS_SELECT: u64 = 23;
 const SYS_EPOLL_CREATE: u64 = 213;
+const SYS_SIGNALFD: u64 = 282;
+const SYS_SIGNALFD4: u64 = 289;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_PSELECT6: u64 = 270;
@@ -237,6 +239,17 @@ const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_MEMBARRIER: u64 = 324;
 const SYS_RSEQ: u64 = 334;
 const SYS_TGKILL: u64 = 234;
+const SYS_ALARM: u64 = 37;
+const SYS_SETITIMER: u64 = 38;
+const SYS_GETITIMER: u64 = 36;
+const SYS_RT_SIGTIMEDWAIT: u64 = 128;
+const SYS_RT_SIGQUEUEINFO: u64 = 129;
+const SYS_TIMER_CREATE: u64 = 222;
+const SYS_TIMER_SETTIME: u64 = 223;
+const SYS_TIMER_GETTIME: u64 = 224;
+const SYS_TIMER_GETOVERRUN: u64 = 225;
+const SYS_TIMER_DELETE: u64 = 226;
+const SYS_RT_TGSIGQUEUEINFO: u64 = 297;
 
 /// Preenche `dst` com bytes aleatórios do sistema (BCryptGenRandom).
 pub fn aleatorio(dst: &mut [u8]) {
@@ -277,7 +290,7 @@ pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
 /// A syscall mais os efeitos que o kernel faz na volta.
 fn chama(nr: u64, a: [u64; 6]) -> i64 {
     loop {
-        let mut ret = {
+        let ret = {
             let _d = threads::entra();
             dispatch_nr(nr, a)
         };
@@ -294,12 +307,18 @@ fn chama(nr: u64, a: [u64; 6]) -> i64 {
         if threads::termina_agora() {
             return ret;
         }
-        let reinicia = sinais::entrega_reinicia();
-        if ret == -errno::ERESTART {
-            if reinicia != Some(false) {
-                continue;
-            }
-            ret = -errno::EINTR;
+        let entregar = {
+            let _d = threads::entra();
+            sinais::entrega()
+        };
+        // Sem handler para rodar, a syscall interrompida só recomeça.
+        if ret == -errno::ERESTART && !entregar {
+            continue;
+        }
+        // A entrega precisa de todos os registradores: o int3 depois da syscall a faz.
+        if entregar {
+            sinais::interrompida(nr);
+            sinais::entrega::marca(true);
         }
         return ret;
     }
@@ -339,6 +358,17 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_RT_SIGPENDING => sinais::rt_sigpending(a[0]),
         SYS_RT_SIGSUSPEND => sinais::suspende(Some(a[0])),
         SYS_PAUSE => sinais::suspende(None),
+        SYS_RT_SIGTIMEDWAIT => sinais::rt_sigtimedwait(a[0], a[1], a[2]),
+        SYS_RT_SIGQUEUEINFO => sinais::sigqueue(a[0], None, a[1], a[2]),
+        SYS_RT_TGSIGQUEUEINFO => sinais::sigqueue(a[0], Some(a[1]), a[2], a[3]),
+        SYS_ALARM => sinais::relogios::alarm(a[0]),
+        SYS_SETITIMER => sinais::relogios::setitimer(a[0], a[1], a[2]),
+        SYS_GETITIMER => sinais::relogios::getitimer(a[0], a[1]),
+        SYS_TIMER_CREATE => sinais::relogios::timer_create(a[0], a[1], a[2]),
+        SYS_TIMER_SETTIME => sinais::relogios::timer_settime(a[0], a[1], a[2], a[3]),
+        SYS_TIMER_GETTIME => sinais::relogios::timer_gettime(a[0], a[1]),
+        SYS_TIMER_GETOVERRUN => sinais::relogios::timer_getoverrun(a[0]),
+        SYS_TIMER_DELETE => sinais::relogios::timer_delete(a[0]),
         SYS_SOCKET => rede::socket(a[0], a[1], a[2]),
         SYS_SOCKETPAIR => rede::socketpair(a[0], a[1], a[2], a[3]),
         SYS_BIND => rede::bind(a[0], a[1], a[2]),
@@ -361,6 +391,9 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_PPOLL => espera::ppoll(a[0], a[1], a[2], a[3]),
         SYS_SELECT => espera::select(a[0], a[1], a[2], a[3], a[4]),
         SYS_PSELECT6 => espera::pselect6(a[0], a[1], a[2], a[3], a[4], a[5]),
+        // signalfd(fd, máscara, tamanho[, flags]).
+        SYS_SIGNALFD => crate::files::signalfd(a[0], a[1], 0),
+        SYS_SIGNALFD4 => crate::files::signalfd(a[0], a[1], a[3]),
         SYS_EPOLL_CREATE => crate::files::espera::cria(0),
         SYS_EPOLL_CREATE1 => crate::files::espera::cria(a[0]),
         SYS_EPOLL_CTL => espera::epoll_ctl(a[0], a[1], a[2], a[3]),
@@ -473,9 +506,11 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SETREUID | SYS_SETREGID => info::set_ids(&a[..2]),
         SYS_SETRESUID | SYS_SETRESGID => info::set_ids(&a[..3]),
         SYS_GETRESUID | SYS_GETRESGID => info::get_res_ids([a[0], a[1], a[2]]),
-        SYS_SETPGID => info::grupo(a[0]).min(0),
-        SYS_GETPGRP | SYS_SETSID => info::grupo(0),
-        SYS_GETPGID | SYS_GETSID => info::grupo(a[0]),
+        SYS_SETPGID => arvore::define_grupo(a[0] as u32, a[1] as u32),
+        SYS_SETSID => arvore::nova_sessao(),
+        SYS_GETPGRP => info::grupo(0),
+        SYS_GETPGID => info::grupo(a[0]),
+        SYS_GETSID => info::sessao(a[0]),
         188..=199 => fs::xattr(nr, a[0]),
         SYS_COPY_FILE_RANGE => fs::copy_file_range(a),
         SYS_GETRUSAGE => info::getrusage(a[0], a[1]),

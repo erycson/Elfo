@@ -21,6 +21,7 @@
 
 use crate::elf::{Elf, PF_X};
 use crate::fsemu::TEB_FS_OFF;
+use crate::sinais::entrega;
 use crate::{image, mem, mm, processo, sys, trace};
 use iced_x86::{
     Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, OpKind, Register,
@@ -243,7 +244,7 @@ fn carrega_base_fs(r: Register) -> Vec<u8> {
 
 /// Corpo do stub de syscall: a cópia da janela, depois a chamada a `sys::fast` no ABI Win64.
 /// Onde, depois das instruções realocadas, fica o int3 do clone de thread.
-const INT3_DO_CLONE: usize = 13;
+const INT3_DO_CLONE: usize = 25;
 
 fn corpo_sys(reloc: &[u8]) -> Vec<u8> {
     let fast = sys::fast as *const () as usize as u64;
@@ -279,10 +280,17 @@ fn corpo_sys(reloc: &[u8]) -> Vec<u8> {
     ]);
     c.extend_from_slice(&LEA_RED_ZONE_CIMA);
     c.extend(troca_de_pilha());
+    // Sinal a entregar: `mov rcx, gs:[slot]; jrcxz +1; int3`.
+    c.extend_from_slice(&[0x65, 0x48, 0x8B, 0x0C, 0x25]);
+    c.extend_from_slice(&entrega::teb_entrega().to_le_bytes());
+    c.extend_from_slice(&[0xE3, 1, INT3]);
 
-    // clone(CLONE_THREAD) precisa de todos os registradores, que só o int3 entrega:
-    // `cmp eax, 56; jne; test edi, 0x10000; jz; int3; nop; jmp <fim do corpo>`.
+    // clone(CLONE_THREAD), rt_sigreturn e sigaltstack precisam de registradores que só o int3
+    // entrega: `cmp eax, 15; je int3; cmp eax, 131; je int3; cmp eax, 56; jne;
+    // test edi, 0x10000; jz; int3; nop; jmp <fim do corpo>`.
     let resto = c.split_off(reloc.len());
+    c.extend_from_slice(&[0x83, 0xF8, 15, 0x74, 20]);
+    c.extend_from_slice(&[0x3D, 131, 0, 0, 0, 0x74, 13]);
     c.extend_from_slice(&[0x83, 0xF8, 56, 0x75, 15]);
     c.extend_from_slice(&[0xF7, 0xC7, 0x00, 0x00, 0x01, 0x00, 0x74, 7]);
     c.extend_from_slice(&[INT3, NOP, 0xE9]);
@@ -376,6 +384,9 @@ fn instalar(tramps: &[Tramp], fim: u64) -> Option<Vec<Instruction>> {
     let ips: Vec<u64> = tramps.iter().map(|t| t.ip).collect();
     let len = (tramps.len() as u64 * STUB_MAX as u64).next_multiple_of(GRAN);
     let pool = alocar_bloco(len, &ips, fim)?;
+    if let Ok(mut b) = BLOCOS.write() {
+        b.push((pool, pool + len));
+    }
     let mut nos_stubs = Vec::new();
     // O bloco é RW enquanto os stubs são escritos; depois vira RX (W^X).
     for (i, t) in tramps.iter().enumerate() {
@@ -387,6 +398,12 @@ fn instalar(tramps: &[Tramp], fim: u64) -> Option<Vec<Instruction>> {
             let mut ins = t.sys;
             ins.set_ip(at + reloc + INT3_DO_CLONE as u64);
             nos_stubs.push(ins);
+            // O int3 de entrega é o último byte do corpo; recomeçar é voltar a este ponto
+            // depois das instruções realocadas.
+            let mut entrega = Instruction::with_branch(Code::Jmp_rel32_64, at + reloc)
+                .expect("jmp com destino de 64 bits");
+            entrega.set_ip(at + t.corpo.len() as u64 - 1);
+            nos_stubs.push(entrega);
         }
         // SAFETY: `at..at+codigo.len()` está dentro do bloco commitado em RW.
         unsafe { ptr::copy_nonoverlapping(codigo.as_ptr(), at as *mut u8, codigo.len()) };
@@ -419,6 +436,16 @@ fn instalar(tramps: &[Tramp], fim: u64) -> Option<Vec<Instruction>> {
         }
     }
     Some(nos_stubs)
+}
+
+/// Blocos de stubs: código do loader fora de qualquer módulo.
+static BLOCOS: std::sync::RwLock<Vec<(u64, u64)>> = std::sync::RwLock::new(Vec::new());
+
+/// `rip` está num trampolim, com o estado do convidado pela metade?
+pub fn em_stub(rip: u64) -> bool {
+    BLOCOS
+        .read()
+        .is_ok_and(|b| b.iter().any(|&(ini, fim)| (ini..fim).contains(&rip)))
 }
 
 /// Bloco de `len` bytes commitado em RW ao alcance de todos os `ips` e perto de `fim`.

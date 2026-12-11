@@ -28,7 +28,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_FDS: usize = 256;
@@ -81,6 +81,8 @@ pub enum Fd {
     Soquete(Arc<soquete::Soquete>),
     /// Conjunto de um epoll.
     Epoll(espera::Conjunto),
+    /// signalfd: máscara e O_NONBLOCK valem para as duplicatas.
+    Sinais(Arc<AtomicU64>, Arc<AtomicBool>),
     Stdin,
     Stdout,
     Stderr,
@@ -732,7 +734,7 @@ pub fn disponivel(fd: u64) -> Result<u32, i64> {
 /// F_SETFL: só O_APPEND e O_NONBLOCK mudam depois de aberto.
 pub fn setfl(fd: u64, flags: u64) -> i64 {
     with_fd(fd, |entry| match entry {
-        Fd::Pipe { sem_espera, .. } => {
+        Fd::Pipe { sem_espera, .. } | Fd::Sinais(_, sem_espera) => {
             sem_espera.store(flags & O_NONBLOCK != 0, Ordering::Relaxed);
         }
         Fd::Soquete(s) => s
@@ -845,8 +847,95 @@ pub fn no_filho() {
     });
 }
 
+/// signalfd/signalfd4(fd, máscara, flags): `fd` -1 cria, senão troca a máscara.
+pub fn signalfd(fd: u64, mascara: u64, flags: u64) -> i64 {
+    if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+        return -EINVAL;
+    }
+    // SAFETY: sigset_t de 8 bytes do convidado.
+    let m = unsafe { crate::mem::read(mascara, 8) };
+    if fd as i32 != -1 {
+        return with_fd(fd, |e| match e {
+            Fd::Sinais(atual, _) => {
+                atual.store(m, Ordering::Relaxed);
+                fd as i64
+            }
+            _ => -EINVAL,
+        })
+        .unwrap_or_else(|e| e);
+    }
+    with(|t| {
+        let novo = Fd::Sinais(
+            Arc::new(AtomicU64::new(m)),
+            Arc::new(AtomicBool::new(flags & O_NONBLOCK != 0)),
+        );
+        let fd = install(&mut t.fds, novo);
+        if fd >= 0 {
+            if flags & O_CLOEXEC != 0 {
+                t.cloexec.insert(fd as usize);
+            } else {
+                t.cloexec.remove(&(fd as usize));
+            }
+        }
+        fd
+    })
+}
+
+/// Um struct signalfd_siginfo (128 bytes) por sinal pendente; sem nenhum, espera.
+fn le_sinais(mascara: &AtomicU64, sem_espera: bool, buf: &mut [u8]) -> i64 {
+    if buf.len() < 128 {
+        return -EINVAL;
+    }
+    loop {
+        let mut n = 0;
+        while n + 128 <= buf.len() {
+            let Some(i) = sinais::consome(mascara.load(Ordering::Relaxed)) else {
+                break;
+            };
+            registro(&i, &mut buf[n..n + 128]);
+            n += 128;
+        }
+        if n > 0 {
+            return n as i64;
+        }
+        if sem_espera {
+            return -EAGAIN;
+        }
+        if sinais::entrega() || threads::morrendo() {
+            return -ERESTART;
+        }
+        sinais::dorme(Duration::from_millis(100));
+    }
+}
+
+fn registro(i: &sinais::Info, r: &mut [u8]) {
+    const SI_TIMER: i32 = -2;
+    r.fill(0);
+    let mut poe = |off: usize, v: &[u8]| r[off..off + v.len()].copy_from_slice(v);
+    poe(0, &i.sinal.to_le_bytes());
+    poe(8, &i.codigo.to_le_bytes());
+    if i.codigo == SI_TIMER {
+        poe(24, &i.pid.to_le_bytes());
+    } else {
+        poe(12, &i.pid.to_le_bytes());
+    }
+    if i.sinal == sinais::SIGCHLD {
+        poe(40, &(i.valor as i32).to_le_bytes());
+    } else {
+        poe(44, &(i.valor as u32).to_le_bytes());
+        poe(48, &i.valor.to_le_bytes());
+    }
+}
+
 /// read(fd, buf, n).
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
+    let sinais_de = with_fd(fd, |e| match e {
+        Fd::Sinais(m, n) => Some((Arc::clone(m), n.load(Ordering::Relaxed))),
+        _ => None,
+    });
+    if let Ok(Some((m, sem_espera))) = sinais_de {
+        return le_sinais(&m, sem_espera, buf);
+    }
     if let Some(s) = soquete(fd) {
         return s.recv(buf, 0).map_or_else(|e| e, |r| r.0 as i64);
     }
@@ -1076,6 +1165,7 @@ fn nome_de(e: &Fd) -> String {
         Fd::Stderr => "/dev/stderr".into(),
         Fd::Pipe { ino, .. } => format!("pipe:[{ino}]"),
         Fd::Epoll(_) => "anon_inode:[eventpoll]".into(),
+        Fd::Sinais(..) => "anon_inode:[signalfd]".into(),
         Fd::Soquete(s) => format!("socket:[{}]", s.ino),
         Fd::File { name, .. }
         | Fd::Dir { name, .. }
@@ -1207,7 +1297,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             ident(Path::new(name)),
         )),
         Fd::Dir { name, .. } | Fd::Dev { name, .. } => Onde::Caminho(name.clone()),
-        Fd::Epoll(_) => Onde::Pronto(Stat::simples(0o600, 0, 4)),
+        Fd::Epoll(_) | Fd::Sinais(..) => Onde::Pronto(Stat::simples(0o600, 0, 4)),
         Fd::Soquete(s) => Onde::Pronto(Stat::simples(0o140_777, 0, s.ino)),
         Fd::Pipe { ino, .. } => Onde::Pronto(Stat::simples(S_IFIFO | 0o600, 0, *ino)),
         Fd::Stdin => Onde::Pronto(pipe::stat_padrao(STD_INPUT_HANDLE, 1)),
@@ -1234,7 +1324,7 @@ pub fn flock(fd: u64, op: u64) -> i64 {
         if r != -EAGAIN || op & LOCK_NB != 0 {
             return r;
         }
-        if sinais::pendente() || threads::morrendo() {
+        if sinais::entrega() || threads::morrendo() {
             return -ERESTART;
         }
         sinais::dorme(Duration::from_millis(1));
@@ -1488,6 +1578,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             name: name.clone(),
         },
         Fd::Epoll(c) => Fd::Epoll(Arc::clone(c)),
+        Fd::Sinais(m, n) => Fd::Sinais(Arc::clone(m), Arc::clone(n)),
         Fd::Soquete(s) => Fd::Soquete(Arc::clone(s)),
         Fd::Dev { dev, name } => Fd::Dev {
             dev: *dev,
@@ -1601,6 +1692,10 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
             }
             Fd::Soquete(s) => {
                 livre = s.sem_espera.load(Ordering::Relaxed);
+                (true, true, false)
+            }
+            Fd::Sinais(_, sem_espera) => {
+                livre = sem_espera.load(Ordering::Relaxed);
                 (true, true, false)
             }
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),

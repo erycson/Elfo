@@ -16,7 +16,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 8 | I/O direto no Windows: open sem stat prévio, fstat sem clonar caminho, inode guardado na abertura | feito | b521777 |
 | 8b | Parâmetro ELFO_TMPFS: prefixos do convidado em RAM, para comparar com tmpfs do Kiri | feito | commit do 8b (ver git log) |
 | 9 | Threads reais: clone(CLONE_THREAD) em thread do Windows, futex nativo, base de fs por thread no TEB | feito (ver nota) | commit do degrau 9 (ver git log) |
-| 10 | Sinais: rt_sigaction/rt_sigprocmask/kill entregues pelo loader (VEH e Ctrl events) | pendente | |
+| 10 | Sinais: rt_sigaction/rt_sigprocmask/kill entregues pelo loader (VEH e Ctrl events) | feito | commit do degrau 10 (ver git log) |
 | 11 | fork, exec, pipe e wait: clone do processo pelo NTDLL, `execve` no mesmo processo | em andamento (falta compartilhar temp FS e travas entre processos) | commit do degrau 11 (ver git log) |
 | 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | feito | commit do degrau 12 (ver git log) |
 | 13 | Sockets e poll: sockets sobre Winsock (AF_INET, AF_INET6, AF_UNIX), poll/select/epoll | feito (falta SCM_RIGHTS e AF_NETLINK, ver nota) | commits do degrau 13 (ver git log) |
@@ -31,7 +31,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - Pipes anônimos do NT (`pipe`, `pipe2`, `FD_CLOEXEC`, `O_NONBLOCK`, `SIGPIPE`/`EPIPE`); `wait4` e `waitid`.
 - Sinais básicos, adiantados do degrau 10 porque o `sh` depende deles: `rt_sigaction`, `rt_sigprocmask`, `rt_sigsuspend`, `pause`, `kill`/`tgkill` no próprio processo, `SIGKILL` em filho e `SIGCHLD`. Entrega na volta das syscalls.
 - Teste: `tests/processos.rs` (programa em C e `sh` do busybox).
-- Falta: temp FS em RAM e travas (`flock`, `fcntl`) compartilhados entre pai e filho; sinais entre processos (degrau 10).
+- Falta: temp FS em RAM e travas (`flock`, `fcntl`) compartilhados entre pai e filho.
 
 ### 13: feito (poll, select, epoll e sockets)
 
@@ -40,7 +40,17 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - `AF_UNIX`: o `bind` cria um nó `S_IFSOCK` na raiz do convidado (disco ou RAM); o endereço real fica em `%TEMP%\elfo-un`. Nomes abstratos pertencem ao socket até ele fechar, mesmo se o processo morrer.
 - Sem `/etc/hosts` e `/etc/resolv.conf` na raiz, o loader os gera com os servidores DNS do host.
 - Teste: `tests/rede.rs` com `fixtures/musl/rede.c` (com e sem trampolins, e com temp FS em RAM).
-- Falta: `SCM_RIGHTS` (passar descritores; devolve `EOPNOTSUPP`), `AF_NETLINK` e ioctls de interface de rede; interrupção por sinal de escrita bloqueante em pipe (degrau 10).
+- Falta: `SCM_RIGHTS` (passar descritores; devolve `EOPNOTSUPP`), `AF_NETLINK` e ioctls de interface de rede.
+
+### 10: feito (sinais)
+
+- Frame como no kernel na pilha do convidado ou na `sigaltstack`: `ucontext`, `siginfo`, estado x87/SSE e, com AVX, a área XSTATE com as metades altas dos YMM. O handler pode mudar os registradores (inclusive `rip`) e o `rt_sigreturn` os repõe.
+- Falhas do próprio programa viram `SIGSEGV`, `SIGBUS` (inclusive além do fim de um arquivo mapeado), `SIGFPE`, `SIGILL` e `SIGTRAP`, com o endereço e o código do Linux.
+- Entrega assíncrona a uma thread que só calcula: ela é suspensa e anda por passo único até estar em código do convidado.
+- `SA_RESTART`/`EINTR` em esperas, `nanosleep`, leitura e escrita em pipe e socket; `sigsuspend`, `sigtimedwait`, `signalfd`, fila de tempo real.
+- `alarm`, `setitimer` e `timer_create` numa thread do loader com temporizador de alta resolução.
+- Entre processos do fork: tabela em memória compartilhada (pid, ppid, grupo, sessão e pendentes) e um evento por processo. `kill` para processo, grupo ou todos, `sigqueue`, `SIGSTOP`/`SIGCONT` com `waitpid` (`WUNTRACED`, `WCONTINUED`), `SIGCHLD` com `siginfo`, `SIG_IGN` colhendo os filhos. Ctrl+C, Ctrl+Break e o fechamento do console viram `SIGINT`, `SIGQUIT` e `SIGHUP`.
+- Teste: `tests/sinais.rs` com `fixtures/musl/sinais.c` (com e sem trampolins).
 
 ### 9: feito (threads)
 
@@ -180,7 +190,6 @@ Busybox, Python 3.12 e PHP 8.3 rodados no loader; o que apareceu como `ENOSYS` f
 - Sistema: `sysinfo`, `getrusage`, `nanosleep`, prioridade, afinidade, ids (sempre root), grupos de sessão, `wait4` (`ECHILD`, não há filhos).
 - Testes: `tests/arquivos.rs` (disco e RAM) com `fixtures/musl/arquivos.c`.
 - Limitações: `flock` em conflito bloqueante sobre arquivo em RAM encerra o loader; travas `fcntl` não valem entre processos do loader; `mknod` só cria arquivo comum (FIFO dá `EPERM`); `alarm`/`setitimer` dependem de sinais (degrau 10).
-- Ainda sem implementação: threads (9) e sinais completos (10).
 
 ### Requisitos de fork e sockets (valem para os degraus 11 e 13)
 
@@ -219,7 +228,6 @@ Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs
 
 ## Limitações conhecidas (vale para todos os degraus)
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
-- Sinais: falta `ucontext` real, falhas síncronas e a entrega a uma thread que só roda código do convidado, sem syscall (degrau 10).
 - Entropia de AT_RANDOM fraca.
 - A pilha de guest roda com o VEH no mesmo stack.
 - Arquivo mapeado não pode ser cortado por um processo de fora do loader enquanto a view existe (o Windows recusa a operação a quem tenta).

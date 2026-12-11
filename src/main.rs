@@ -2,6 +2,7 @@
 //! Uso: `loader <programa> [argumentos...]`. Ativa o trace com `LOADER_TRACE=1`.
 
 mod alu;
+mod arvore;
 mod elf;
 mod exec;
 mod files;

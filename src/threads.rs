@@ -13,7 +13,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc;
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext, SetThreadContext};
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
+use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ExitThread, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
     ResumeThread, SetEvent, SuspendThread, TerminateThread,
@@ -28,6 +30,7 @@ const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 const CONTEXT_COMPLETO: u32 = 0x0010_000B;
+const TRAP_FLAG: u32 = 0x100;
 
 /// CONTEXT precisa estar alinhado a 16 (XMM); o tipo do windows-sys não garante.
 #[repr(C, align(16))]
@@ -39,11 +42,6 @@ unsafe extern "system" {
     fn RtlRestoreContext(contexto: *const CONTEXT, registro: *const c_void) -> !;
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetModuleHandleExW(flags: u32, endereco: *const c_void, modulo: *mut HANDLE) -> i32;
-}
-
 /// Estado de uma thread visível pelas outras. Só atômicos: nada aqui precisa de trava.
 pub struct Linha {
     /// Id da thread no Windows (0 = entrada livre).
@@ -51,8 +49,10 @@ pub struct Linha {
     lider: AtomicBool,
     evento: AtomicUsize,
     handle: AtomicUsize,
-    /// Sinais pendentes só desta thread (bits `sinal - 1`).
-    pub pendentes: AtomicU64,
+    /// Cópia da máscara de sinais, para quem manda um sinal.
+    mascara: AtomicU64,
+    /// Foi desviada no meio do código do convidado para receber um sinal.
+    interrompida: AtomicBool,
     /// Dentro do loader, podendo segurar travas.
     dentro: AtomicBool,
     /// Numa espera bloqueante, fora do portão.
@@ -66,7 +66,8 @@ impl Linha {
             lider: AtomicBool::new(false),
             evento: AtomicUsize::new(0),
             handle: AtomicUsize::new(0),
-            pendentes: AtomicU64::new(0),
+            mascara: AtomicU64::new(0),
+            interrompida: AtomicBool::new(false),
             dentro: AtomicBool::new(false),
             esperando: AtomicBool::new(false),
         }
@@ -77,6 +78,8 @@ static LINHAS: [Linha; MAX] = [const { Linha::nova() }; MAX];
 /// Threads do convidado vivas.
 static VIVAS: AtomicUsize = AtomicUsize::new(1);
 static PARANDO: AtomicBool = AtomicBool::new(false);
+/// Threads do loader (não do convidado) segurando o portão.
+static HOSTS: AtomicUsize = AtomicUsize::new(0);
 /// `execve` em andamento: o id da única thread que sobrevive.
 static MORRENDO: AtomicU32 = AtomicU32::new(0);
 
@@ -130,7 +133,8 @@ fn ocupa(i: usize, lider: bool) {
     l.handle.store(h as usize, SeqCst);
     l.evento.store(novo_evento(), SeqCst);
     l.lider.store(lider, SeqCst);
-    l.pendentes.store(0, SeqCst);
+    l.mascara.store(0, SeqCst);
+    l.interrompida.store(false, SeqCst);
     l.dentro.store(false, SeqCst);
     l.esperando.store(false, SeqCst);
     // SAFETY: sem pré-condições.
@@ -183,16 +187,6 @@ pub fn acorda_todas() {
     }
 }
 
-pub fn pendentes_meus() -> u64 {
-    minha().map_or(0, |l| l.pendentes.load(SeqCst))
-}
-
-pub fn tira_pendente(bit: u64) {
-    if let Some(l) = minha() {
-        l.pendentes.fetch_and(!bit, SeqCst);
-    }
-}
-
 fn pid() -> u32 {
     std::process::id()
 }
@@ -225,9 +219,120 @@ pub fn procura(tid: u32) -> Option<usize> {
     })
 }
 
-pub fn pendencia(i: usize, bit: u64) {
-    LINHAS[i].pendentes.fetch_or(bit, SeqCst);
+// Sinais -----------------------------------------------------------------------
+
+pub fn publica_mascara(m: u64) {
+    if let Some(l) = minha() {
+        l.mascara.store(m, SeqCst);
+    }
+}
+
+pub fn aceita(i: usize, bit: u64) -> bool {
+    !matches!(LINHAS[i].id.load(SeqCst), 0 | NASCENDO) && LINHAS[i].mascara.load(SeqCst) & bit == 0
+}
+
+/// Thread que pode receber um sinal do processo: quem manda, se puder; senão a líder; senão
+/// qualquer uma.
+pub fn escolhe(bit: u64) -> Option<usize> {
+    let eu = EU.get();
+    if eu < MAX && aceita(eu, bit) {
+        return Some(eu);
+    }
+    let lider = (0..MAX).find(|&i| LINHAS[i].lider.load(SeqCst) && aceita(i, bit));
+    lider.or_else(|| (0..MAX).find(|&i| aceita(i, bit)))
+}
+
+/// Endereço dentro de um executável ou DLL (loader ou Windows). Só consulta o kernel: pode ser
+/// chamada com outra thread suspensa.
+pub fn em_modulo(endereco: u64) -> bool {
+    // SAFETY: estrutura zerada preenchida por VirtualQuery.
+    unsafe {
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(
+            endereco as *const c_void,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        ) != 0
+            && info.Type == MEM_IMAGE
+    }
+}
+
+/// Faz a thread `i` notar um sinal: acorda a espera, cancela a E/S bloqueante ou, se está só no
+/// código do convidado, a para na próxima instrução (trap flag).
+pub fn cutuca(i: usize) {
     acorda(i);
+    let l = &LINHAS[i];
+    let h = l.handle.load(SeqCst) as HANDLE;
+    if i == EU.get() || h.is_null() {
+        return;
+    }
+    for _ in 0..100 {
+        if l.esperando.load(SeqCst) {
+            // SAFETY: handle da thread; sem E/S em andamento não faz nada.
+            unsafe { CancelSynchronousIo(h) };
+            return;
+        }
+        // Dentro do loader, confere os sinais na saída.
+        if l.dentro.load(SeqCst) {
+            return;
+        }
+        // SAFETY: handle da própria thread, com acesso total; nada é alocado enquanto ela está
+        // suspensa.
+        unsafe {
+            if SuspendThread(h) == u32::MAX {
+                return;
+            }
+            let mut r: Registros = std::mem::zeroed();
+            r.0.ContextFlags = CONTEXT_COMPLETO;
+            let pronta = GetThreadContext(h, &mut r.0) != 0
+                && !l.dentro.load(SeqCst)
+                && !em_modulo(r.0.Rip);
+            if pronta {
+                l.interrompida.store(true, SeqCst);
+                r.0.EFlags |= TRAP_FLAG;
+                SetThreadContext(h, &r.0);
+            }
+            ResumeThread(h);
+            if pronta {
+                return;
+            }
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// A exceção de passo único foi pedida por `cutuca`?
+pub fn toma_interrupcao() -> bool {
+    minha().is_some_and(|l| l.interrompida.swap(false, SeqCst))
+}
+
+/// O passo único ainda não chegou ao código do convidado: o próximo também é de `cutuca`.
+pub fn interrompe_de_novo() {
+    if let Some(l) = minha() {
+        l.interrompida.store(true, SeqCst);
+    }
+}
+
+/// Portão para uma thread do loader que vai usar travas: o fork espera por ela.
+pub struct Host(());
+
+pub fn porta_host() -> Host {
+    loop {
+        while PARANDO.load(SeqCst) {
+            std::thread::yield_now();
+        }
+        HOSTS.fetch_add(1, SeqCst);
+        if !PARANDO.load(SeqCst) {
+            return Host(());
+        }
+        HOSTS.fetch_sub(1, SeqCst);
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        HOSTS.fetch_sub(1, SeqCst);
+    }
 }
 
 // Portão ---------------------------------------------------------------------
@@ -271,11 +376,12 @@ impl Drop for Dentro {
     }
 }
 
-fn sai_um_pouco<T>(espera: bool, f: impl FnOnce() -> T) -> T {
+/// Roda uma espera bloqueante fora do portão. `f` não pode usar travas do loader.
+pub fn bloqueia<T>(f: impl FnOnce() -> T) -> T {
     let p = PROFUNDIDADE.replace(0);
     let l = minha().filter(|_| p > 0);
     if let Some(l) = l {
-        l.esperando.store(espera, SeqCst);
+        l.esperando.store(true, SeqCst);
         l.dentro.store(false, SeqCst);
     }
     let r = f();
@@ -284,16 +390,6 @@ fn sai_um_pouco<T>(espera: bool, f: impl FnOnce() -> T) -> T {
     }
     PROFUNDIDADE.set(p);
     r
-}
-
-/// Roda uma espera bloqueante fora do portão. `f` não pode usar travas do loader.
-pub fn bloqueia<T>(f: impl FnOnce() -> T) -> T {
-    sai_um_pouco(true, f)
-}
-
-/// Roda código do convidado (handler de sinal) chamado de dentro do loader.
-pub fn como_convidado<T>(f: impl FnOnce() -> T) -> T {
-    sai_um_pouco(false, f)
 }
 
 /// Antes do fork: espera as outras threads saírem do loader e segura quem tentar entrar.
@@ -308,6 +404,9 @@ pub fn para_mundo() {
         while i != EU.get() && l.dentro.load(SeqCst) {
             std::thread::yield_now();
         }
+    }
+    while HOSTS.load(SeqCst) != 0 {
+        std::thread::yield_now();
     }
 }
 
@@ -332,6 +431,7 @@ pub fn no_filho() {
         l.dentro.store(dentro, SeqCst);
     }
     VIVAS.store(1, SeqCst);
+    HOSTS.store(0, SeqCst);
     PARANDO.store(false, SeqCst);
     MORRENDO.store(0, SeqCst);
     LIMPA_TID.set(0);
@@ -495,10 +595,7 @@ fn pode_terminar(l: &Linha, h: HANDLE) -> bool {
     if unsafe { GetThreadContext(h, c) } == 0 {
         return false;
     }
-    let mut modulo: HANDLE = std::ptr::null_mut();
-    // FROM_ADDRESS | UNCHANGED_REFCOUNT: dentro de um módulo é o loader ou o Windows.
-    // SAFETY: só consulta o endereço.
-    unsafe { GetModuleHandleExW(6, c.Rip as *const c_void, &mut modulo) == 0 }
+    !em_modulo(c.Rip)
 }
 
 /// execve numa thread: as outras morrem, e quem chamou vira a líder.
