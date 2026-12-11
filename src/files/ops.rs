@@ -649,9 +649,9 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                 return Ok(());
             }
             let p = resolve(&t.root, g)?;
-            let f = std::fs::File::create_new(p).map_err(|e| io_errno(&e))?;
+            let f = super::disco::cria_novo(&p).map_err(|e| io_errno(&e))?;
             if tipo != S_IFREG {
-                super::disco::grava_modo(&f, tipo | perm).map_err(|e| io_errno(&e))?;
+                super::disco::grava_modo(&p, &f, tipo | perm).map_err(|e| io_errno(&e))?;
             }
             Ok(())
         })

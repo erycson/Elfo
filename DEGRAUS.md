@@ -262,6 +262,15 @@ Pipe (ida e volta de 4 bytes entre duas threads, 20 mil repetições): Elfo 3,1 
 
 Regra daqui em diante: migrar para `Nt*` o que a medição mostrar lento (como foi com a memória, o `fs:` e o fork), e manter o resto até aparecer o número. Pendente na camada de objetos (eventos, esperas, `DuplicateHandle`, `CreatePipe`): medir antes. Teste de teto: `tests/rede.rs::pingpong_tcp_dentro_do_teto`; fixture `fixtures/musl/pingpong.c`.
 
+### Permissões virtuais (sem EA do NTFS)
+
+- **Onde ficam:** modo, uid e gid dos arquivos do disco ficam numa tabela na memória comum da árvore (`src/files/permissoes.rs`), ordenada pela identidade do NTFS (`FileId` + data de criação). Sobrevive a `rename`; hardlinks dividem o registro; um id reaproveitado não herda o modo de um arquivo apagado. O `stat` consulta a tabela (sem trava se nada foi definido) antes do EA do WSL, que continua sendo lido para arquivos que já o tinham, mas nunca mais é gravado.
+- **Só o que foge do padrão:** arquivo 0755 e diretório 0755 como root não geram registro.
+- **Persistência:** log de registros de 32 bytes no fluxo alternativo da pasta de cada raiz (`<raiz>:elfo.perms`), invisível em listagem e levado junto com o disco. Lido ao registrar a raiz (a do loader e cada volume) e compactado na leitura quando tem muito registro velho. Volume sem fluxos (FAT, alguns compartilhamentos) fica só com a tabela em memória.
+- **Medido:** criar + gravar 1 byte + fechar, 3000 arquivos no C:, de 121,7 para 89,9 µs por arquivo (o resto é o NTFS). `chmod`, `chown` e `mkdir` com modo deixaram de abrir o arquivo para escrita.
+- **Limites conhecidos:** dois loaders independentes na mesma raiz só veem o que o outro gravou na próxima partida (a trava entre loaders vem com o cache em arquivo); registro de arquivo apagado fica no log até a compactação.
+- Teste: `tests/permissoes.rs` (persistência entre execuções, rename, hardlink, setuid, FIFO, dono, filho do fork).
+
 ## Limitações conhecidas (vale para todos os degraus)
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
 - A pilha de guest roda com o VEH no mesmo stack.

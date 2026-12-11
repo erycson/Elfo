@@ -9,6 +9,7 @@ mod etc;
 pub mod fifo;
 pub mod inotify;
 mod meta;
+pub mod permissoes;
 pub mod netlink;
 mod objetos;
 pub mod ops;
@@ -178,6 +179,10 @@ fn nova_tabela(root: PathBuf, tmpfs: &[String]) -> Table {
 
 /// Inicializa a tabela com stdin/stdout/stderr, a raiz do convidado e os prefixos em RAM.
 pub fn init(root: PathBuf, tmpfs: &[String]) {
+    // Com tudo em RAM não há arquivo do disco na raiz: nada de permissões a carregar.
+    if !tmpfs.iter().any(|p| p == "/") {
+        permissoes::registra_raiz(&root);
+    }
     *TABLE.lock().expect("mutex de arquivos envenenado") = Some(nova_tabela(root, tmpfs));
 }
 
@@ -249,6 +254,7 @@ pub fn monta_volumes(volumes: Vec<Volume>) -> Result<(), String> {
         }
         std::fs::create_dir_all(&v.host)
             .map_err(|e| format!("volume {guest}: {}: {e}", v.host.display()))?;
+        permissoes::registra_raiz(&v.host);
         with(|t| {
             let mut acc = String::new();
             for comp in guest.split('/').filter(|c| !c.is_empty()) {
@@ -627,10 +633,9 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
 fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     let acc = flags & O_ACCMODE;
     if flags & O_CREAT != 0 {
-        match OpenOptions::new().write(true).create_new(true).open(path) {
+        match disco::cria_novo(path) {
             Ok(f) => {
-                // Volume sem atributos estendidos (não NTFS) fica com o modo padrão.
-                let _ = disco::grava_modo(&f, S_IFREG | perm);
+                let _ = disco::grava_modo(path, &f, S_IFREG | perm);
                 if acc == O_WRONLY && flags & O_APPEND == 0 {
                     return Ok(f);
                 }

@@ -32,6 +32,8 @@ struct Cabeca {
     vigias: u64,
     /// O registro do IPC SysV e das filas POSIX (0 = nenhum ainda).
     sysv: u64,
+    /// A tabela de permissões virtuais dos arquivos do disco (0 = nenhuma ainda).
+    perm: u64,
 }
 
 struct Monte {
@@ -166,6 +168,12 @@ pub fn raiz_dos_vigias() -> *mut u64 {
 pub fn raiz_do_sysv() -> *mut u64 {
     // SAFETY: campo do cabeçalho.
     unsafe { &raw mut (*cabeca()).sysv }
+}
+
+/// Onde fica a tabela de permissões virtuais. Com a trava tomada, ou só para ver se existe.
+pub fn raiz_das_permissoes() -> *mut u64 {
+    // SAFETY: campo do cabeçalho.
+    unsafe { &raw mut (*cabeca()).perm }
 }
 
 /// Vetor na memória comum. Zerado é um vetor vazio. Só se mexe nele com a trava tomada.

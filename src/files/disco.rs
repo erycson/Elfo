@@ -1,8 +1,10 @@
-//! Metadados e operações de arquivo do disco pelo NTDLL. Permissões, dono e links simbólicos usam
-//! o mesmo formato do WSL (`$LXMOD`, `$LXUID`, `$LXGID` e reparse `LX_SYMLINK`), que o NTFS guarda
-//! sem exigir privilégio.
+//! Metadados e operações de arquivo do disco pelo NTDLL. Links simbólicos usam o reparse
+//! `LX_SYMLINK` do WSL, que o NTFS guarda sem exigir privilégio. Permissões e dono ficam na
+//! tabela virtual (`permissoes`); os EA do WSL (`$LXMOD`, `$LXUID`, `$LXGID`) só são lidos,
+//! para arquivos que já os tinham.
 
 use super::meta::{Stat, Tempo};
+use super::permissoes;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -16,7 +18,6 @@ use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const FILE_READ_EA: u32 = 0x8;
-const FILE_WRITE_EA: u32 = 0x10;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -67,12 +68,6 @@ unsafe extern "system" {
         len: u32,
         class: u32,
     ) -> NTSTATUS;
-    fn NtSetEaFile(
-        file: HANDLE,
-        io: *mut IO_STATUS_BLOCK,
-        buf: *const c_void,
-        len: u32,
-    ) -> NTSTATUS;
 }
 
 fn handle(f: &File) -> HANDLE {
@@ -107,6 +102,11 @@ fn tempo(t: i64) -> Tempo {
 
 /// `stat` de um arquivo já aberto, numa só consulta ao kernel.
 pub fn stat_handle(f: &File) -> io::Result<Stat> {
+    le_stat(f).map(|(s, _, _)| s)
+}
+
+/// O `stat` com a identidade do NTFS (`FileId` e data de criação) que chaveia as permissões.
+fn le_stat(f: &File) -> io::Result<(Stat, u64, i64)> {
     let mut s = StatLx::default();
     // SAFETY: a estrutura é só de inteiros.
     let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
@@ -140,6 +140,16 @@ pub fn stat_handle(f: &File) -> io::Result<Stat> {
     } else {
         perm
     };
+    // A tabela virtual vence o EA do WSL.
+    let reg = super::permissoes::consulta(s.file_id as u64, s.criacao);
+    let (tipo, perm) = match reg.filter(|r| r.tem(permissoes::TEM_MODO)) {
+        Some(r) => {
+            let t = r.mode & super::meta::S_IFMT;
+            let especial = matches!(t, 0o140000 | 0o010000) && !link && !dir;
+            (if especial { t } else { tipo }, r.mode & 0o7777)
+        }
+        None => (tipo, perm),
+    };
     let size = if link {
         le_link_handle(f).map_or(0, |t| t.len() as u64)
     } else if dir {
@@ -147,20 +157,22 @@ pub fn stat_handle(f: &File) -> io::Result<Stat> {
     } else {
         s.tamanho as u64
     };
-    Ok(Stat {
+    let uid = match reg.filter(|r| r.tem(permissoes::TEM_UID)) {
+        Some(r) => r.uid,
+        None if s.lx_flags & LX_HAS_UID != 0 => s.uid,
+        None => 0,
+    };
+    let gid = match reg.filter(|r| r.tem(permissoes::TEM_GID)) {
+        Some(r) => r.gid,
+        None if s.lx_flags & LX_HAS_GID != 0 => s.gid,
+        None => 0,
+    };
+    let st = Stat {
         dev: 1,
         mode: tipo | perm,
         nlink: u64::from(s.links.max(1)),
-        uid: if s.lx_flags & LX_HAS_UID != 0 {
-            s.uid
-        } else {
-            0
-        },
-        gid: if s.lx_flags & LX_HAS_GID != 0 {
-            s.gid
-        } else {
-            0
-        },
+        uid,
+        gid,
         size,
         ino: (s.file_id as u64) | 1,
         rdev: 0,
@@ -172,7 +184,8 @@ pub fn stat_handle(f: &File) -> io::Result<Stat> {
         atime: tempo(s.acesso),
         mtime: tempo(s.escrita),
         ctime: tempo(s.mudanca),
-    })
+    };
+    Ok((st, s.file_id as u64, s.criacao))
 }
 
 /// `lstat` de um caminho do host.
@@ -183,59 +196,46 @@ pub fn stat(path: &Path) -> io::Result<Stat> {
     )
 }
 
-/// Grava um atributo estendido de 32 bits (`$LXMOD`, `$LXUID`, `$LXGID`).
-fn grava_ea(f: &File, nome: &str, valor: u32) -> io::Result<()> {
-    // FILE_FULL_EA_INFORMATION: próximo(4), flags(1), tam. nome(1), tam. valor(2), nome\0, valor.
-    let mut buf = vec![0u8; 4];
-    buf.push(0);
-    buf.push(nome.len() as u8);
-    buf.extend_from_slice(&4u16.to_le_bytes());
-    buf.extend_from_slice(nome.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(&valor.to_le_bytes());
-    let mut alinhado = vec![0u32; buf.len().div_ceil(4)];
-    // SAFETY: o destino tem pelo menos buf.len() bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(buf.as_ptr(), alinhado.as_mut_ptr().cast(), buf.len());
-    }
-    // SAFETY: a estrutura é só de inteiros.
-    let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // SAFETY: handle com FILE_WRITE_EA e buffer alinhado a 4 bytes.
-    nt(unsafe {
-        NtSetEaFile(
-            handle(f),
-            &mut io,
-            alinhado.as_ptr().cast(),
-            buf.len() as u32,
-        )
-    })
+/// Cria um arquivo novo (falha se já existe) que também pode ter os atributos lidos.
+pub fn cria_novo(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES | FILE_READ_EA)
+        .open(path)
 }
 
-/// Grava o modo (com o tipo) num arquivo já aberto para escrita.
-pub fn grava_modo(f: &File, modo: u32) -> io::Result<()> {
-    grava_ea(f, "$LXMOD", modo)
+/// Abre só para ler a identidade e o estado (o `stat`).
+fn abre_identidade(path: &Path) -> io::Result<File> {
+    abre(path, FILE_READ_ATTRIBUTES | FILE_READ_EA).or_else(|_| abre(path, FILE_READ_ATTRIBUTES))
+}
+
+/// Registra o modo (com o tipo) de um arquivo recém-criado, aberto com `FILE_READ_ATTRIBUTES`.
+/// O padrão do Windows (arquivo 0755) não gera registro.
+pub fn grava_modo(path: &Path, f: &File, modo: u32) -> io::Result<()> {
+    if modo == super::meta::S_IFREG | 0o755 {
+        return Ok(());
+    }
+    let (_, id, criacao) = le_stat(f)?;
+    permissoes::define(path, id, criacao, Some(modo), None, None);
+    Ok(())
 }
 
 /// chmod: guarda o modo completo (com o tipo, como o WSL).
 pub fn muda_modo(path: &Path, perm: u32) -> io::Result<()> {
-    let atual = stat(path)?;
-    let f = abre(path, FILE_WRITE_EA | FILE_READ_ATTRIBUTES)?;
-    grava_ea(
-        &f,
-        "$LXMOD",
-        (atual.mode & super::meta::S_IFMT) | (perm & 0o7777),
-    )
+    let f = abre_identidade(path)?;
+    let (atual, id, criacao) = le_stat(&f)?;
+    let modo = (atual.mode & super::meta::S_IFMT) | (perm & 0o7777);
+    permissoes::define(path, id, criacao, Some(modo), None, None);
+    Ok(())
 }
 
 /// chown: `u32::MAX` mantém o valor.
 pub fn muda_dono(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
-    let f = abre(path, FILE_WRITE_EA | FILE_READ_ATTRIBUTES)?;
-    if uid != u32::MAX {
-        grava_ea(&f, "$LXUID", uid)?;
-    }
-    if gid != u32::MAX {
-        grava_ea(&f, "$LXGID", gid)?;
-    }
+    let f = abre_identidade(path)?;
+    let (_, id, criacao) = le_stat(&f)?;
+    let novo = |v: u32| (v != u32::MAX).then_some(v);
+    permissoes::define(path, id, criacao, None, novo(uid), novo(gid));
     Ok(())
 }
 
