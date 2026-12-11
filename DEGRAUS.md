@@ -43,7 +43,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - Sem `/etc/hosts` e `/etc/resolv.conf` na raiz, o loader os gera com os servidores DNS do host.
 - Teste: `tests/rede.rs` com `fixtures/musl/rede.c` (com e sem trampolins, e com temp FS em RAM).
 - `SCM_RIGHTS` e `SCM_CREDENTIALS`: pipes, arquivos, diretórios, memfd, eventfd/timerfd, sockets e o resto passam entre processos da mesma árvore (fluxo, datagrama e seqpacket). Os handles são duplicados para o destino na hora do envio e a leitura de fluxo não junta bytes de um envio com descritores aos de outro, como no Linux. Teste: `tests/scm.rs` com `fixtures/musl/scm.c`.
-- Falta: `AF_NETLINK` e ioctls de interface de rede.
+- Interfaces de rede (`src/files/netlink.rs`): `AF_NETLINK`/`NETLINK_ROUTE` (RTM_GETLINK, RTM_GETADDR, RTM_GETROUTE vazio, erro para o resto), `getifaddrs`, `if_nametoindex` e os `SIOCGIF*` (CONF, NAME, INDEX, FLAGS, ADDR, NETMASK, BRDADDR, MTU, HWADDR, METRIC, TXQLEN). O convidado vê `lo` (índice 1) e as placas ativas do host como `eth0`, `eth1`...; nomes e índices do Windows não aparecem. Teste: `tests/rede_if.rs` com `fixtures/musl/rede_if.c`.
 - Filho de fork: o connect não bloqueante do Winsock, depois de usado no pai, derruba o primeiro connect do filho (ntdll, dentro do mswsock). O connect de socket bloqueante do convidado e o `socketpair` passam a conectar bloqueando, numa thread.
 
 ### 10: feito (sinais)
