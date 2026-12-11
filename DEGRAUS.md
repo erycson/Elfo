@@ -212,15 +212,17 @@ Busybox, Python 3.12 e PHP 8.3 rodados no loader; o que apareceu como `ENOSYS` f
 ### 7: feito (imagem em arquivo único)
 
 ```
-loader build <rootfs> <manifesto> -o app.elfo
+loader build <rootfs> <compose.yml> -o app.elfo
 loader run app.elfo [args...]
 ```
 
 - **Imagem:** um arquivo com a magia `ELFOIMG1`, o manifesto e as entradas do rootfs (diretório, arquivo, link; modo e dados). Formato em `src/imagem.rs`. Não segue o formato do Docker.
 - **Camada:** ao executar, o rootfs inteiro vira arquivos em RAM (a raiz `/` é um prefixo de temp FS). O convidado escreve nele à vontade e nada vai para o disco nem para o arquivo da imagem; tudo some na saída, como a camada gravável de um container. O programa e o interpretador (`PT_INTERP`) são lidos dessa camada, não do host. O ambiente é só o do manifesto (mais o básico de um login root); nada do Windows vaza.
 - **Volumes:** `volume = /caminho "C:\pasta" [ro|rw]`. A tabela de arquivos consulta os volumes antes de qualquer outro caminho; o volume tem precedência sobre a camada e a escrita vai para o host de verdade. Em `ro`, abrir para escrita, criar, remover, renomear, `mkdir`, `chmod` etc. dão `EROFS`. O ponto de montagem aparece na listagem do pai.
-- **Manifesto** (`chave = valor`, `#` comenta): `entrypoint`, `cmd` (os argumentos de `run` o substituem), `workdir`, `user` (só root: o loader tem um só usuário, outro valor é recusado no build), `env` (repetível), `volume` (repetível), `limit.memory` (aceita k, m, g) e `limit.processes`.
-- **Limites:** valem pelo Job Object. Com `limit.*` no manifesto o loader se relança dentro do Job (`ELFO_LIMIT_MEMORY`, `ELFO_LIMIT_PROCESSES`), sem mexer em ACL.
+- **Manifesto = arquivo do Docker Compose** (`src/yaml.rs` lê o subconjunto de YAML; `src/compose.rs` mapeia um serviço). Chaves do Compose, em inglês: `image`, `entrypoint`, `command` (texto ou lista; os argumentos de `run` o substituem), `working_dir`, `environment` (mapa ou lista), `user`, `volumes` (curta `origem:destino[:ro]`, com unidade do Windows, e longa `type/source/target/read_only`), `tmpfs`, `mem_limit`, `pids_limit`, `ports`. Chave não tratada dá erro, nunca é ignorada. Um serviço por arquivo; volume nomeado ainda não existe (use caminho do host).
+- **Avisos (o Elfo não aplica):** `user` diferente de root roda como root e avisa; `ports: "8080:80"` vale a porta do convidado e avisa (isolamento de rede fica pendente: vários servidores no mesmo IP, redes internas e externas).
+- **Extensão Elfo (não existe no Compose):** `cache` no volume (`direct`, tamanho, ou `{size, storage: file|ram, path}`). Já é lido, mas ainda grava direto e avisa; a implementação vem no degrau do cache.
+- **Limites:** valem pelo Job Object. Com `mem_limit` e `pids_limit` o loader se relança dentro do Job (`ELFO_LIMIT_MEMORY`, `ELFO_LIMIT_PROCESSES`), sem mexer em ACL.
 - Fora do modo imagem nada mudou: `loader <programa>` com `ELFO_ROOT` e `ELFO_TMPFS` continua como antes.
 - Teste: `tests/imagem.rs` (build e run, volumes rw e ro, env, workdir, cmd padrão, busybox dinâmico com `ld-musl` vindo da camada, recusa de imagem e manifesto inválidos).
 

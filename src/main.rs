@@ -3,6 +3,7 @@
 
 mod alu;
 mod arvore;
+mod compose;
 mod elf;
 mod exec;
 mod files;
@@ -29,6 +30,7 @@ mod threads;
 mod trace;
 mod veh;
 mod vizinhos;
+mod yaml;
 
 use std::env;
 use std::path::Path;
@@ -59,6 +61,13 @@ fn main() {
     } else {
         None
     };
+    if let Some(m) = imagem.as_ref().map(|i| &i.manifesto)
+        && env::var_os(sandbox::VAR_CHILD).is_none()
+    {
+        for a in &m.avisos {
+            eprintln!("[loader] aviso: {a}");
+        }
+    }
     if let Some(m) = imagem.as_ref().map(|i| &i.manifesto)
         && env::var_os(sandbox::VAR_CHILD).is_none()
         && (m.memoria.is_some() || m.processos.is_some())

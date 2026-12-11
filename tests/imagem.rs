@@ -32,8 +32,9 @@ fn build_e_run_com_volumes_env_e_workdir() {
     fs::write(
         &manifesto,
         format!(
-            "entrypoint = /bin/app\ncmd = padrao\nworkdir = /srv\nenv = APP=minha\n\
-             volume = /dados \"{}\"\nvolume = /ro \"{}\" ro\nlimit.memory = 1g\nlimit.processes = 16\n",
+            "services:\n  app:\n    entrypoint: /bin/app\n    command: padrao\n    working_dir: /srv\n    \
+             environment:\n      APP: minha\n    user: nonroot\n    mem_limit: 1g\n    pids_limit: 16\n    \
+             volumes:\n      - '{}:/dados'\n      - '{}:/ro:ro'\n",
             dados.display(),
             ro.display()
         ),
@@ -54,6 +55,7 @@ fn build_e_run_com_volumes_env_e_workdir() {
     let r = Command::new(LOADER).arg("run").arg(&img).arg("a b").env("USERPROFILE", "C:/x").output().unwrap();
     let out = String::from_utf8_lossy(&r.stdout).into_owned();
     assert_eq!(r.status.code(), Some(7), "{}", describe(&r));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("aviso: user nonroot"), "{}", describe(&r));
     for esperado in [
         "argc=2 [/bin/app] [a b]\n",
         "cwd=/srv\n",
@@ -92,10 +94,10 @@ fn imagem_e_manifesto_invalidos_sao_recusados() {
     let rootfs = tmp.join("rootfs");
     fs::create_dir_all(&rootfs).unwrap();
     let man = tmp.join("m");
-    fs::write(&man, "user = nobody\ncmd = /bin/x\n").unwrap();
+    fs::write(&man, "services:\n  a:\n    command: /bin/x\n    bogus: 1\n").unwrap();
     let b = Command::new(LOADER).arg("build").arg(&rootfs).arg(&man).arg("-o").arg(tmp.join("x.elfo")).output().unwrap();
     assert_eq!(b.status.code(), Some(1), "{}", describe(&b));
-    assert!(String::from_utf8_lossy(&b.stderr).contains("so root"));
+    assert!(String::from_utf8_lossy(&b.stderr).contains("bogus"));
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -119,7 +121,7 @@ fn busybox_dinamico_na_imagem_com_subprocesso() {
     fs::write(
         &manifesto,
         format!(
-            "entrypoint = /bin/busybox sh -c\ncmd = \"echo ola > /dados/a.txt; echo x > /tmp-camada; /bin/busybox cat /dados/a.txt\"\nvolume = /dados \"{}\"\n",
+            "services:\n  a:\n    entrypoint: /bin/busybox sh -c\n    command: [\"echo ola > /dados/a.txt; echo x > /tmp-camada; /bin/busybox cat /dados/a.txt\"]\n    volumes:\n      - '{}:/dados'\n",
             dados.display()
         ),
     )
