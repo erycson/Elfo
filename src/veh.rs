@@ -5,7 +5,7 @@
 use crate::sites::Sites;
 use crate::{fsemu, sys, trace};
 use iced_x86::{Code, Instruction};
-use std::sync::OnceLock;
+use std::sync::{Once, RwLock};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS,
 };
@@ -14,14 +14,24 @@ const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
 const CONTINUE_SEARCH: i32 = 0;
 const CONTINUE_EXECUTION: i32 = -1;
 
-static SITES: OnceLock<Sites> = OnceLock::new();
+static SITES: RwLock<Sites> = RwLock::new(Sites::new());
+static INSTALL: Once = Once::new();
 
-/// Instala a tabela e o handler. Deve ser chamado uma única vez, antes de saltar para o convidado.
-pub fn install(sites: Sites) {
-    trace!("{} pontos reescritos", sites.len());
-    let _ = SITES.set(sites);
-    // SAFETY: o handler tem a assinatura exigida e vive durante todo o processo.
-    unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
+/// Acrescenta pontos reescritos (imagem ou região executável mapeada depois).
+pub fn add_sites(list: Vec<Instruction>) {
+    trace!("{} pontos reescritos", list.len());
+    SITES
+        .write()
+        .expect("tabela de sites envenenada")
+        .extend(list);
+}
+
+/// Instala o handler (uma vez, antes de saltar para o convidado).
+pub fn install() {
+    INSTALL.call_once(|| {
+        // SAFETY: o handler tem a assinatura exigida e vive durante todo o processo.
+        unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
+    });
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
@@ -35,7 +45,8 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code != EXCEPTION_BREAKPOINT {
         return CONTINUE_SEARCH;
     }
-    let Some(site) = SITES.get().and_then(|s| s.get(ctx.Rip)).copied() else {
+    let found = SITES.read().ok().and_then(|s| s.get(ctx.Rip).copied());
+    let Some(site) = found else {
         return CONTINUE_SEARCH;
     };
     if let Err(e) = trap(ctx, &site) {

@@ -1,0 +1,46 @@
+# Elfo: degraus do roadmap
+
+Acompanhamento vivo. Os dados ficam aqui (arquivo versionado), e a memória só aponta para este arquivo.
+Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em andamento`, `pendente`.
+
+| # | Degrau | Status | Commit |
+|---|--------|--------|--------|
+| 1 | ELF estático, syscall→int3 + VEH, hello world musl | feito | b9f7c88, c8db0b7, 65f0899 |
+| 2 | busybox estático do Alpine (echo, sh, ls, cat, printf, uname) | feito | 86ef193 |
+| 2b | /proc virtual (exe, cmdline, maps, status, meminfo, cpuinfo, uptime), mmap com arquivo, escrita em arquivo (open/write/pwrite/ftruncate/unlink), dup/dup2/F_DUPFD e mmap MAP_SHARED com write-back | feito | commit do degrau 2b+3 (ver git log) |
+| 3 | Binário dinâmico: PT_INTERP + ld-musl, mmap executável com reescrita de código | feito | mesmo commit do 2b |
+| 4 | Python, depois PHP | pendente | |
+| 5 | AppContainer + Job Object | pendente | |
+| 6 | Trampolines para read/write/futex (quentes) | pendente | |
+
+## Detalhes
+
+### 1 a 2: feito
+- Syscalls por int3 + VEH, fs: emulado para `mov` e ALU (add, sub, and, or, xor, cmp, test).
+- Testes: `tests/nolibc.rs`, `tests/musl.rs`, `tests/busybox.rs` (pulam se o binário não existir).
+- Binário busybox: `fixtures/alpine/fetch.ps1` (fora do git).
+
+### 2b: feito
+- `/proc` virtual em `src/procfs.rs`. `self` e o pid real são equivalentes.
+- `mmap` com arquivo (MAP_PRIVATE, lido por `pread`) e MAP_FIXED dentro da arena. PROT_EXEC reescreve o código antes de ficar RX. RWX é recusado (W^X).
+- Escrita: open com O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND/O_EXCL vai para o disco do host. Shell do busybox faz `echo > arq` e `>>` via dup2.
+- MAP_SHARED com PROT_WRITE grava de volta no arquivo em munmap, msync e na saída do processo. MAP_PRIVATE não grava.
+- Limitações: a arena tem 8 GB de endereço e não reutiliza endereços após munmap; MAP_FIXED fora da arena é recusado.
+
+### 3: feito
+- ET_DYN (PIE e ld.so) carregado na arena. PT_INTERP resolvido na raiz do convidado (`/lib/ld-musl-x86_64.so.1` vira `<pasta>/lib/ld-musl-x86_64.so.1`).
+- AT_BASE e AT_PHDR apontam para o interpretador e para o programa principal.
+- Fixture: `fixtures/alpine-dyn/fetch.ps1` baixa busybox 1.37.0-r15 e musl 1.2.5-r12 do Alpine v3.21 (fora do git).
+- Testes: `tests/busybox_dyn.rs` (5 casos: echo, sh -c, uname, ls, /proc/self/maps).
+
+### 4 a 6: pendentes
+- 4: Python e PHP estáticos ou com musl, usando o mesmo caminho do degrau 3.
+- 5: AppContainer para isolamento de arquivos e Job Object para limitar recursos.
+- 6: trampolines para as syscalls quentes, evitando a ida ao VEH.
+
+## Limitações conhecidas (vale para todos os degraus)
+- Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
+- Um thread só: a base de fs: é global.
+- Sinais: entrega não implementada (sigaction/sigprocmask são stubs).
+- Entropia de AT_RANDOM fraca.
+- A pilha de guest roda com o VEH no mesmo stack.

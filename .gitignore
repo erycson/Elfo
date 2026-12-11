@@ -1,3 +1,5 @@
 /target
 *.log
 fixtures/alpine/busybox
+/fixtures/alpine-dyn/busybox
+/fixtures/alpine-dyn/lib/

@@ -9,6 +9,7 @@ mod image;
 mod loader;
 mod mem;
 mod mm;
+mod procfs;
 mod regs;
 mod rewrite;
 mod sites;

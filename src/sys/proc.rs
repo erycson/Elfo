@@ -120,6 +120,8 @@ pub fn arch_prctl(code: u64, addr: u64) -> i64 {
 }
 
 pub fn exit_process(code: u64) -> ! {
+    // Mapeamentos compartilhados com escrita precisam voltar para o arquivo antes de sair.
+    crate::mm::flush_shared();
     // SAFETY: ExitProcess encerra o processo inteiro; não há estado a preservar.
     unsafe { ExitProcess(code as u32) }
 }

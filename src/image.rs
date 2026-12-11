@@ -1,6 +1,8 @@
-//! Mapeia os segmentos PT_LOAD nos endereços fixos que o ELF pede.
+//! Mapeia os segmentos PT_LOAD. ET_EXEC fica nos endereços fixos que o ELF pede;
+//! ET_DYN (PIE e ld.so) vai para a arena em qualquer endereço livre.
 
 use crate::elf::{Elf, PF_R, PF_W, PF_X, Segment};
+use crate::mm;
 use std::ffi::c_void;
 use std::ptr;
 use windows_sys::Win32::System::Memory::{
@@ -12,7 +14,7 @@ use windows_sys::Win32::System::Memory::{
 const GRAN: u64 = 0x10000;
 const PAGE: u64 = 0x1000;
 
-/// Faixa [lo, hi) alinhada a 64 KB que cobre todos os segmentos.
+/// Faixa [lo, hi) relativa ao ELF, alinhada a 64 KB, que cobre todos os segmentos.
 fn span(elf: &Elf) -> (u64, u64) {
     let lo = elf.segments.iter().map(|s| s.vaddr).min().unwrap() & !(GRAN - 1);
     let hi = elf
@@ -24,29 +26,38 @@ fn span(elf: &Elf) -> (u64, u64) {
     (lo, (hi + GRAN - 1) & !(GRAN - 1))
 }
 
-/// Reserva a imagem no endereço pedido e copia os bytes do arquivo.
-/// Tudo fica RW até `protect`, para o rewriter poder escrever o código.
-pub fn load(elf: &Elf, data: &[u8]) -> Result<(), String> {
+/// Reserva a imagem e copia os bytes dos segmentos. Tudo fica RW até `protect`,
+/// para a reescrita poder alterar o código. Devolve a base: endereço = base + vaddr.
+pub fn load(elf: &Elf, data: &[u8]) -> Result<u64, String> {
     let (lo, hi) = span(elf);
-    let p = unsafe {
-        VirtualAlloc(
-            lo as *const c_void,
-            (hi - lo) as usize,
-            MEM_RESERVE | MEM_COMMIT,
-            PAGE_READWRITE,
-        )
+    let len = (hi - lo) as usize;
+    let base = if elf.is_dyn() {
+        let at = mm::reserve(hi - lo)?;
+        mm::commit_rw(at, hi - lo)?;
+        at.wrapping_sub(lo)
+    } else {
+        let p = unsafe {
+            VirtualAlloc(
+                lo as *const c_void,
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if p as u64 != lo {
+            return Err(format!(
+                "nao consegui reservar a imagem em 0x{lo:x}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        0
     };
-    if p as u64 != lo {
-        return Err(format!(
-            "nao consegui reservar a imagem em 0x{lo:x}: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
     for s in &elf.segments {
         let src = &data[s.offset as usize..(s.offset + s.filesz) as usize];
-        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), s.vaddr as *mut u8, src.len()) };
+        // SAFETY: o destino está commitado em RW (acima) e cobre vaddr..vaddr+filesz.
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), (base + s.vaddr) as *mut u8, src.len()) };
     }
-    Ok(())
+    Ok(base)
 }
 
 fn seg_bits(flags: u32) -> u8 {
@@ -75,12 +86,13 @@ fn to_prot(bits: u8) -> u32 {
 
 /// Aplica a proteção final página a página (somando as permissões de
 /// segmentos que dividem uma página). Depois disso o código fica RX, sem W.
-pub fn protect(elf: &Elf) -> Result<(), String> {
-    let (lo, hi) = span(elf);
-    let n = ((hi - lo) / PAGE) as usize;
+pub fn protect(elf: &Elf, base: u64) -> Result<(), String> {
+    let (lo_rel, hi_rel) = span(elf);
+    let lo = base + lo_rel;
+    let n = ((hi_rel - lo_rel) / PAGE) as usize;
     let mut perm = vec![0u8; n];
     for s in &elf.segments {
-        mark(&mut perm, lo, s);
+        mark(&mut perm, lo, base, s);
     }
     let mut i = 0;
     while i < n {
@@ -109,9 +121,9 @@ pub fn protect(elf: &Elf) -> Result<(), String> {
     Ok(())
 }
 
-fn mark(perm: &mut [u8], lo: u64, s: &Segment) {
-    let a = s.vaddr & !(PAGE - 1);
-    let b = (s.vaddr + s.memsz + PAGE - 1) & !(PAGE - 1);
+fn mark(perm: &mut [u8], lo: u64, base: u64, s: &Segment) {
+    let a = (base + s.vaddr) & !(PAGE - 1);
+    let b = (base + s.vaddr + s.memsz + PAGE - 1) & !(PAGE - 1);
     let mut p = a;
     while p < b {
         perm[((p - lo) / PAGE) as usize] |= seg_bits(s.flags);

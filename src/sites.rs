@@ -1,5 +1,6 @@
 //! Tabela dos pontos reescritos: endereço -> instrução original.
 //! Fica ordenada por endereço, então a busca é binária e não usa hashing.
+//! Cresce quando uma região executável é mapeada (mmap/mprotect com PROT_EXEC).
 
 use iced_x86::Instruction;
 
@@ -9,9 +10,19 @@ pub struct Sites {
 }
 
 impl Sites {
-    pub fn from_instructions(mut entries: Vec<Instruction>) -> Self {
-        entries.sort_unstable_by_key(Instruction::ip);
-        Self { entries }
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Acrescenta pontos novos (de outra região) mantendo a ordenação.
+    pub fn extend(&mut self, more: Vec<Instruction>) {
+        if more.is_empty() {
+            return;
+        }
+        self.entries.extend(more);
+        self.entries.sort_unstable_by_key(Instruction::ip);
     }
 
     pub fn get(&self, ip: u64) -> Option<&Instruction> {
@@ -19,9 +30,5 @@ impl Sites {
             .binary_search_by_key(&ip, Instruction::ip)
             .ok()
             .map(|i| &self.entries[i])
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
     }
 }

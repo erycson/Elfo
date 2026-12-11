@@ -8,7 +8,6 @@
 
 use crate::elf::{Elf, PF_X};
 use crate::mem;
-use crate::sites::Sites;
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Register};
 use std::slice;
 
@@ -31,18 +30,24 @@ pub fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
     out
 }
 
-/// Reescreve as seções executáveis da imagem (que ainda está RW) e devolve a tabela.
-pub fn rewrite(elf: &Elf) -> Result<Sites, String> {
+/// Reescreve as seções executáveis de uma imagem carregada em `base` e devolve os pontos.
+pub fn rewrite(elf: &Elf, base: u64) -> Result<Vec<Instruction>, String> {
     let mut found = Vec::new();
     for seg in elf.segments.iter().filter(|s| s.flags & PF_X != 0) {
-        // SAFETY: a imagem foi mapeada por `image::load` com filesz bytes válidos no segmento.
-        let code = unsafe { mem::slice(seg.vaddr, seg.filesz as usize) }.to_vec();
-        for ins in sites_in(&code, seg.vaddr) {
-            trap_in_place(ins.ip(), ins.len());
-            found.push(ins);
-        }
+        found.extend(rewrite_range(base + seg.vaddr, seg.filesz as usize));
     }
-    Ok(Sites::from_instructions(found))
+    Ok(found)
+}
+
+/// Reescreve `addr..addr+len` (memória RW já preenchida) e devolve os pontos trocados.
+pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
+    // SAFETY: o chamador garante que o intervalo é memória do convidado legível e gravável.
+    let code = unsafe { mem::slice(addr, len) }.to_vec();
+    let found = sites_in(&code, addr);
+    for ins in &found {
+        trap_in_place(ins.ip(), ins.len());
+    }
+    found
 }
 
 fn trap_in_place(ip: u64, len: usize) {

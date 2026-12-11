@@ -1,6 +1,7 @@
 //! Syscalls de E/S: write e writev sobre stdout/stderr.
 
 use super::errno::{EBADF, EFAULT, EIO};
+use crate::files;
 use crate::mem;
 use std::ptr;
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
@@ -10,11 +11,6 @@ use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OU
 const MAX_CHUNK: usize = 1 << 20;
 
 pub fn write(fd: u64, buf: u64, count: u64) -> i64 {
-    let id = match fd {
-        1 => STD_OUTPUT_HANDLE,
-        2 => STD_ERROR_HANDLE,
-        _ => return -EBADF,
-    };
     if count == 0 {
         return 0;
     }
@@ -23,7 +19,11 @@ pub fn write(fd: u64, buf: u64, count: u64) -> i64 {
     }
     // SAFETY: buf/count vêm do convidado, que deve passar um intervalo legível (sem checagem ainda).
     let data = unsafe { mem::slice(buf, count as usize) };
-    write_handle(id, data)
+    match files::console_of(fd) {
+        Some(1) => write_handle(STD_OUTPUT_HANDLE, data),
+        Some(2) => write_handle(STD_ERROR_HANDLE, data),
+        _ => files::write(fd, data),
+    }
 }
 
 /// Escreve bytes já no host em stdout/stderr (usado por sendfile, sem passar por ponteiro do convidado).

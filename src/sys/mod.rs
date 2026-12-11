@@ -14,13 +14,14 @@ use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 pub mod errno {
     pub const ENOENT: i64 = 2;
+    pub const EEXIST: i64 = 17;
+    pub const EISDIR: i64 = 21;
     pub const ENOTDIR: i64 = 20;
     pub const EIO: i64 = 5;
     pub const EACCES: i64 = 13;
     pub const EBADF: i64 = 9;
     pub const EFAULT: i64 = 14;
     pub const ENOMEM: i64 = 12;
-    pub const ENODEV: i64 = 19;
     pub const EINVAL: i64 = 22;
     pub const EMFILE: i64 = 24;
     pub const ERANGE: i64 = 34;
@@ -29,11 +30,21 @@ pub mod errno {
 }
 
 const SYS_MMAP: u64 = 9;
+const SYS_PWRITE64: u64 = 18;
+const SYS_MSYNC: u64 = 26;
+const SYS_DUP: u64 = 32;
+const SYS_DUP2: u64 = 33;
+const SYS_DUP3: u64 = 292;
+const SYS_FTRUNCATE: u64 = 77;
+const SYS_UNLINK: u64 = 87;
+const SYS_UNLINKAT: u64 = 263;
 const SYS_MPROTECT: u64 = 10;
 const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
 const SYS_READ: u64 = 0;
 const SYS_STAT: u64 = 4;
+const SYS_READLINK: u64 = 89;
+const SYS_READLINKAT: u64 = 267;
 const SYS_LSTAT: u64 = 6;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
@@ -88,11 +99,21 @@ pub fn dispatch(c: &CONTEXT) -> i64 {
         SYS_FSTAT => fs::fstat(a[0], a[1]),
         SYS_NEWFSTATAT => fs::newfstatat(a[0], a[1], a[2], a[3]),
         SYS_LSEEK => fs::lseek(a[0], a[1], a[2]),
-        SYS_FCNTL => fs::fcntl(a[0], a[1]),
+        SYS_FCNTL => fs::fcntl(a[0], a[1], a[2]),
+        SYS_DUP => fs::dup(a[0]),
+        SYS_DUP2 => fs::dup2(a[0], a[1]),
+        SYS_DUP3 => fs::dup2(a[0], a[1]),
         SYS_GETCWD => fs::getcwd(a[0], a[1]),
         SYS_BRK => mm::brk(a[0]),
-        SYS_MMAP => mm::mmap(a[0], a[1], a[2], a[3]),
+        SYS_MMAP => mm::mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
+        SYS_READLINK => fs::readlink(a[0], a[1], a[2]),
+        SYS_READLINKAT => fs::readlink(a[1], a[2], a[3]),
         SYS_MUNMAP => mm::munmap(a[0], a[1]),
+        SYS_MSYNC => mm::msync(a[0], a[1]),
+        SYS_PWRITE64 => fs::pwrite64(a[0], a[1], a[2], a[3]),
+        SYS_FTRUNCATE => fs::ftruncate(a[0], a[1]),
+        SYS_UNLINK => fs::unlink(a[0]),
+        SYS_UNLINKAT => fs::unlinkat(a[0], a[1], a[2]),
         SYS_MPROTECT => mm::mprotect(a[0], a[1], a[2]),
         SYS_WRITEV => io::writev(a[0], a[1], a[2]),
         SYS_IOCTL => proc::ioctl(),

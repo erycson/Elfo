@@ -1,16 +1,19 @@
 //! Syscalls de arquivo: openat, read, close, lseek, fstat, newfstatat, fcntl, getcwd.
 
-use super::errno::{EFAULT, EINVAL, ERANGE};
+use super::errno::{EBADF, EFAULT, EINVAL, ERANGE};
 use super::io;
-use crate::files::{self, Fd};
+use crate::files;
 use crate::mem;
+use crate::procfs;
 
 const CHUNK: usize = 64 << 10;
 
 const AT_EMPTY_PATH: u64 = 0x1000;
-const O_ACCMODE: u64 = 3;
 const O_RDONLY: u64 = 0;
+const O_RDWR: u64 = 2;
+const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
+const F_DUPFD_CLOEXEC: u64 = 1030;
 const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
@@ -30,13 +33,45 @@ fn guest_path(addr: u64) -> Result<String, i64> {
 
 /// openat: `dirfd` é ignorado; todo caminho é relativo à raiz do convidado.
 pub fn openat(_dirfd: u64, path: u64, flags: u64) -> i64 {
-    if flags & O_ACCMODE != O_RDONLY {
-        return -EINVAL; // escrita ainda não suportada
-    }
     match guest_path(path) {
-        Ok(p) => files::open_read(&p),
+        Ok(p) => files::open(&p, flags),
         Err(e) => e,
     }
+}
+
+/// pwrite64(fd, buf, count, off): grava sem mudar a posição do descritor.
+pub fn pwrite64(fd: u64, buf: u64, count: u64, off: u64) -> i64 {
+    if count == 0 {
+        return 0;
+    }
+    if buf == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: buf/count vêm do convidado, que deve passar um intervalo legível.
+    let data = unsafe { mem::slice(buf, count as usize) };
+    match files::pwrite(fd, off, data) {
+        Ok(n) => n as i64,
+        Err(e) => e,
+    }
+}
+
+pub fn ftruncate(fd: u64, len: u64) -> i64 {
+    files::truncate(fd, len)
+}
+
+pub fn unlink(path: u64) -> i64 {
+    match guest_path(path) {
+        Ok(p) => files::unlink(&p),
+        Err(e) => e,
+    }
+}
+
+/// unlinkat: só remove arquivos (sem AT_REMOVEDIR); o dirfd é ignorado como no openat.
+pub fn unlinkat(_dirfd: u64, path: u64, flags: u64) -> i64 {
+    if flags != 0 {
+        return -EINVAL;
+    }
+    unlink(path)
 }
 
 pub fn read(fd: u64, buf: u64, count: u64) -> i64 {
@@ -68,20 +103,33 @@ pub fn lseek(fd: u64, off: u64, whence: u64) -> i64 {
     files::lseek(fd, off as i64, whence)
 }
 
-/// fstat(fd, statbuf).
+/// fstat(fd, statbuf). Stdio é tratado como dispositivo de caracteres.
 pub fn fstat(fd: u64, statbuf: u64) -> i64 {
-    let res = files::with_fd(fd, |entry| match entry {
-        Fd::Stdin | Fd::Stdout | Fd::Stderr => Ok((S_IFCHR | 0o620, 0)),
-        Fd::File(f) => f
-            .metadata()
-            .map(|m| (mode_of(m.is_dir()), m.len()))
-            .map_err(|_| -EINVAL),
-        Fd::Dir { .. } => Ok((S_IFDIR | 0o755, 0)),
-    });
-    match res {
-        Ok(Ok((mode, size))) => write_stat(statbuf, mode, size),
-        Ok(Err(e)) | Err(e) => e,
+    if fd <= 2 {
+        return write_stat(statbuf, S_IFCHR | 0o620, 0);
     }
+    match files::size_of(fd) {
+        Ok((is_dir, size)) => write_stat(statbuf, mode_of(is_dir), size),
+        Err(e) => e,
+    }
+}
+
+/// readlink(path, buf, size): só os links de /proc são suportados.
+pub fn readlink(path: u64, buf: u64, size: u64) -> i64 {
+    let p = match guest_path(path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let Some(target) = procfs::link(&p) else {
+        return -EINVAL;
+    };
+    let n = target.len().min(size as usize);
+    if n > 0 && buf == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: buf/size vêm do convidado, que deve passar um intervalo gravável.
+    unsafe { mem::slice_mut(buf, n) }.copy_from_slice(&target.as_bytes()[..n]);
+    n as i64
 }
 
 /// newfstatat(dirfd, path, statbuf, flags): com AT_EMPTY_PATH age como fstat sobre dirfd.
@@ -150,14 +198,27 @@ pub fn sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64 {
     total
 }
 
-pub fn fcntl(fd: u64, cmd: u64) -> i64 {
+pub fn dup(fd: u64) -> i64 {
+    files::dup(fd, 0)
+}
+
+pub fn dup2(old: u64, new: u64) -> i64 {
+    files::dup2(old, new)
+}
+
+pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     match cmd {
+        F_DUPFD | F_DUPFD_CLOEXEC => files::dup(fd, arg),
         F_GETFD | F_SETFD | F_SETFL => 0,
-        F_GETFL => match files::with_fd(fd, |e| matches!(e, Fd::File(_) | Fd::Stdin)) {
-            Ok(true) => O_RDONLY as i64,
-            Ok(false) => 2, // O_RDWR para stdout/stderr
-            Err(e) => e,
-        },
+        F_GETFL => {
+            if files::with_fd(fd, |_| ()).is_err() {
+                -EBADF
+            } else if files::is_writable(fd) {
+                O_RDWR as i64
+            } else {
+                O_RDONLY as i64
+            }
+        }
         _ => -EINVAL,
     }
 }

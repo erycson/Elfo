@@ -17,6 +17,11 @@ pub struct Segment {
 }
 
 pub struct Elf {
+    /// true para ET_DYN (PIE ou ld.so): a carga escolhe a base.
+    dynamic: bool,
+    /// Caminho do interpretador (PT_INTERP), sem o NUL final.
+    pub interp: Option<String>,
+    /// Endereço de entrada relativo à base da imagem.
     pub entry: u64,
     /// Endereço virtual da tabela de program headers (vai no AT_PHDR).
     pub phdr_vaddr: u64,
@@ -41,13 +46,16 @@ fn u64at(d: &[u8], o: u64) -> Result<u64, String> {
 }
 
 impl Elf {
-    /// Primeiro endereço depois do maior segmento (onde o heap começa).
-    pub fn image_end(&self) -> u64 {
-        self.segments
-            .iter()
-            .map(|s| s.vaddr + s.memsz)
-            .max()
-            .unwrap_or(0)
+    pub fn is_dyn(&self) -> bool {
+        self.dynamic
+    }
+}
+
+/// Fim exclusivo de [offset, offset+len) se couber no arquivo.
+fn offset_of(d: &[u8], offset: u64, len: u64) -> Result<usize, String> {
+    match offset.checked_add(len) {
+        Some(e) if e <= d.len() as u64 => Ok(e as usize),
+        _ => Err(format!("campo em 0x{offset:x} passa do fim do arquivo")),
     }
 }
 
@@ -68,10 +76,8 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
             "arquitetura e_machine={machine:#x}: so x86-64 (0x3e)"
         ));
     }
-    if e_type != 2 {
-        return Err(format!(
-            "e_type={e_type}: nesta etapa so ET_EXEC estatico (PIE/ET_DYN ainda nao)"
-        ));
+    if e_type != 2 && e_type != 3 {
+        return Err(format!("e_type={e_type}: so ET_EXEC (2) e ET_DYN (3)"));
     }
     let entry = u64at(d, 24)?;
     let phoff = u64at(d, 32)?;
@@ -83,6 +89,7 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
 
     let mut segments = Vec::new();
     let mut phdr_vaddr = None;
+    let mut interp = None;
     for i in 0..phnum {
         let o = phoff + i * 56;
         let p_type = u32at(d, o)?;
@@ -112,9 +119,10 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
             }
             PT_PHDR => phdr_vaddr = Some(vaddr),
             PT_INTERP => {
-                return Err(
-                    "binario dinamico (PT_INTERP): ainda nao suportado neste degrau".into(),
-                );
+                let end = offset_of(d, offset, filesz)?;
+                let raw = &d[offset as usize..end];
+                let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                interp = Some(String::from_utf8_lossy(&raw[..nul]).into_owned());
             }
             _ => {}
         }
@@ -131,6 +139,8 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
             .ok_or("tabela de program headers fora dos segmentos PT_LOAD")?,
     };
     Ok(Elf {
+        dynamic: e_type == 3,
+        interp,
         entry,
         phdr_vaddr,
         phnum,
@@ -180,15 +190,31 @@ mod tests {
     }
 
     #[test]
-    fn rejeita_binario_dinamico() {
-        let err = parse(&elf_with(2, 0x3e, PT_INTERP)).err().unwrap();
-        assert!(err.contains("dinamico"), "{err}");
+    fn aceita_et_dyn_e_marca_como_dinamico() {
+        let elf = parse(&elf_with(3, 0x3e, PT_LOAD)).unwrap();
+        assert!(elf.is_dyn());
     }
 
     #[test]
-    fn rejeita_pie_nesta_etapa() {
-        let err = parse(&elf_with(3, 0x3e, PT_LOAD)).err().unwrap();
-        assert!(err.contains("ET_EXEC"), "{err}");
+    fn rejeita_tipo_relocavel_sem_pt_load_util() {
+        let err = parse(&elf_with(1, 0x3e, PT_LOAD)).err().unwrap();
+        assert!(err.contains("e_type"), "{err}");
+    }
+
+    #[test]
+    fn pt_interp_vira_caminho_do_interpretador() {
+        // Duas entradas: PT_LOAD (o proprio cabecalho) e PT_INTERP apontando para "/lib/x".
+        let mut d = elf_with(3, 0x3e, PT_LOAD);
+        d[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+        d.resize(256, 0);
+        d[200..207].copy_from_slice(b"/lib/x\0");
+        let ph = 64 + 56;
+        d[ph..ph + 4].copy_from_slice(&PT_INTERP.to_le_bytes());
+        d[ph + 8..ph + 16].copy_from_slice(&200u64.to_le_bytes());
+        d[ph + 32..ph + 40].copy_from_slice(&7u64.to_le_bytes());
+        d[ph + 40..ph + 48].copy_from_slice(&7u64.to_le_bytes());
+        let elf = parse(&d).unwrap();
+        assert_eq!(elf.interp.as_deref(), Some("/lib/x"));
     }
 
     #[test]
