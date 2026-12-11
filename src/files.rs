@@ -28,6 +28,8 @@ pub enum Fd {
     File {
         f: File,
         path: PathBuf,
+        /// Identidade (st_ino) calculada na abertura: evita hash do caminho em cada fstat.
+        ino: u64,
     },
     /// Diretório: entradas listadas na abertura e posição de leitura do getdents64.
     Dir {
@@ -137,15 +139,6 @@ pub fn open(guest: &str, flags: u64) -> i64 {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if path.is_dir() {
-            if acc != 0 {
-                return -EISDIR;
-            }
-            return match list_dir(&path) {
-                Ok(entries) => install(&mut t.fds, Fd::Dir { entries, pos: 0 }),
-                Err(e) => io_errno(&e),
-            };
-        }
         let writing = acc != 0;
         let mut o = OpenOptions::new();
         o.read(acc != O_WRONLY);
@@ -162,7 +155,21 @@ pub fn open(guest: &str, flags: u64) -> i64 {
                 .append(flags & O_APPEND != 0);
         }
         match o.open(&path) {
-            Ok(f) => install(&mut t.fds, Fd::File { f, path }),
+            Ok(f) => {
+                let ino = ident(&path);
+                install(&mut t.fds, Fd::File { f, path, ino })
+            }
+            // Diretório não abre como arquivo no Windows: só se consulta is_dir após a falha,
+            // para não pagar um stat extra em cada open de arquivo comum.
+            Err(_) if path.is_dir() => {
+                if acc != 0 {
+                    return -EISDIR;
+                }
+                match list_dir(&path) {
+                    Ok(entries) => install(&mut t.fds, Fd::Dir { entries, pos: 0 }),
+                    Err(e) => io_errno(&e),
+                }
+            }
             Err(e) => io_errno(&e),
         }
     })
@@ -303,6 +310,19 @@ pub fn truncate(fd: u64, len: u64) -> i64 {
     .unwrap_or_else(|e| e)
 }
 
+/// Metadados de um descritor: (é diretório, tamanho, identidade). Sem clonar o caminho.
+pub fn fstat_info(fd: u64) -> Result<(bool, u64, u64), i64> {
+    with_fd(fd, |entry| match entry {
+        Fd::File { f, ino, .. } => f
+            .metadata()
+            .map(|m| (m.is_dir(), m.len(), *ino))
+            .map_err(|_| -EINVAL),
+        Fd::Mem { data, .. } => Ok((false, data.len() as u64, 0)),
+        Fd::Dir { .. } => Ok((true, 0, 0)),
+        Fd::Stdin | Fd::Stdout | Fd::Stderr => Ok((false, 0, 0)),
+    })?
+}
+
 /// Caminho do host de um descritor de arquivo (None se não for arquivo do host).
 pub fn host_file_path(fd: u64) -> Option<PathBuf> {
     with_fd(fd, |entry| match entry {
@@ -324,19 +344,6 @@ pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
             Ok(n)
         }
         _ => Err(-EBADF),
-    })?
-}
-
-/// Tamanho do arquivo aberto, quando conhecido (para fstat).
-pub fn size_of(fd: u64) -> Result<(bool, u64), i64> {
-    with_fd(fd, |entry| match entry {
-        Fd::File { f, .. } => f
-            .metadata()
-            .map(|m| (m.is_dir(), m.len()))
-            .map_err(|_| -EINVAL),
-        Fd::Mem { data, .. } => Ok((false, data.len() as u64)),
-        Fd::Dir { .. } => Ok((true, 0)),
-        Fd::Stdin | Fd::Stdout | Fd::Stderr => Ok((false, 0)),
     })?
 }
 
@@ -376,9 +383,10 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         Fd::Stdin => Fd::Stdin,
         Fd::Stdout => Fd::Stdout,
         Fd::Stderr => Fd::Stderr,
-        Fd::File { f, path } => Fd::File {
+        Fd::File { f, path, ino } => Fd::File {
             f: f.try_clone()?,
             path: path.clone(),
+            ino: *ino,
         },
         Fd::Dir { entries, pos } => Fd::Dir {
             entries: entries.clone(),

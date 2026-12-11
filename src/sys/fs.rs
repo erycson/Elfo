@@ -126,9 +126,8 @@ pub fn fstat(fd: u64, statbuf: u64) -> i64 {
     if fd <= 2 {
         return write_stat(statbuf, S_IFCHR | 0o620, 0, fd + 1);
     }
-    let ino = files::host_file_path(fd).map_or(fd + 1, |p| files::ident(&p));
-    match files::size_of(fd) {
-        Ok((is_dir, size)) => write_stat(statbuf, mode_of(is_dir), size, ino),
+    match files::fstat_info(fd) {
+        Ok((is_dir, size, ino)) => write_stat(statbuf, mode_of(is_dir), size, ino),
         Err(e) => e,
     }
 }

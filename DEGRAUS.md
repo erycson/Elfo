@@ -13,6 +13,13 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 5 | AppContainer + Job Object | feito (AppContainer opt-in, ver nota) | commit do degrau 5 (ver git log) |
 | 6 | Trampolines para read/write/futex (quentes) | feito (ganho pequeno, ver nota) | commit do degrau 6 (ver git log) |
 | 7 | Imagem abstrata (rootfs + manifesto + volumes + build em arquivo único) | pendente (só desenho) | |
+| 8 | I/O direto no Windows: open sem stat prévio, fstat sem clonar caminho, inode guardado na abertura | feito | commit do degrau 8 (ver git log) |
+| 9 | Threads reais: clone(CLONE_THREAD) em thread do Windows, futex nativo, base de fs por thread no TEB | pendente | |
+| 10 | Sinais: rt_sigaction/rt_sigprocmask/kill entregues pelo loader (VEH e Ctrl events) | pendente | |
+| 11 | fork e clone gerais: processo filho via CreateProcess com estado do convidado | pendente | |
+| 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | pendente | |
+| 13 | Sockets e poll: socket/bind/connect/send/recv via Winsock, poll/select via WSAPoll | pendente | |
+| 14 | mmap com persistência em arquivo: RAM controlada pelo loader, dados gravados no arquivo | pendente | |
 
 ## Detalhes
 
@@ -59,6 +66,26 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - Testes: unitários em `src/rewrite.rs` (janela, alvo de salto, RIP-relativo, stub) e suíte completa passando com e sem trampolins.
 - Nota de ganho: 493 trampolins instalados no busybox. Medido com 300 execuções de `busybox echo`: 17,5 s com trampolim contra 18,1 s sem (cerca de 3%). O tempo é dominado pela inicialização do processo, então o ganho não é conclusivo; falta um benchmark com carga de syscalls.
 - Limitações: salto indireto (jmp/call por registrador ou memória) não é verificado; o stub não preserva xmm (Win64 trata xmm0-5 como voláteis e o musl não as usa entre syscalls, assumido); a `mov eax` + `syscall` padrão de `read`/`write` no musl não é adjacente, por isso a janela recua até cobrir 5 bytes.
+
+### 8: feito (I/O direto no Windows)
+
+Mede-se o ciclo `fopen`/`fwrite`/`fclose` (2000 vezes) e `file_put_contents` (2000 vezes). Mudanças em `src/files.rs` e `src/sys/fs.rs`:
+
+- `open` abre direto no Windows. A checagem de diretório (`is_dir`) só roda se a abertura falhar, então um arquivo comum não paga um stat extra.
+- O inode (`st_ino`) é calculado uma vez na abertura e guardado em `Fd::File`. Antes, cada `fstat` clonava o caminho, fazia lowercase e rodava o hash FNV.
+- `fstat_info` lê metadados pelo handle (`GetFileInformationByHandle`), sem clonar caminho.
+- Removido `size_of`, que ficou sem uso.
+
+Resultado (PHP 8.3 no Elfo; PHP 8.4 nativo do Windows só como referência):
+
+| Carga | Antes | Depois | Referência |
+|---|---|---|---|
+| Ciclo fopen/fwrite/fclose ×2000 | ~215 ms | ~149 ms (mediana de 5) | nativo Windows ~165–177 ms |
+| file_put_contents ×2000 | 208 ms | 155 ms | Kiri 3 ms (tmpfs em RAM, não é disco) |
+
+O custo que sobra é quase todo do NTFS: `open`+`close` nativo custa ~55 µs por par (111 ms em 2000), e o Elfo fica perto desse piso. Rodadas isoladas de 430 a 1000 ms aparecem também no PHP nativo, então são ruído do sistema de arquivos.
+
+Para cair abaixo desse piso seria preciso manter o handle aberto entre `fopen` e `fclose` (cache de handles). Isso muda a semântica (o arquivo fica travado para renomear e apagar, a não ser que se use FILE_SHARE_DELETE) e precisa de decisão sua antes de implementar. Outra alavanca é excluir a pasta da imagem do antivírus (Microsoft Defender), que cobra no close. Isso é uma configuração de segurança: quem aplica é você.
 
 ### 7: pendente (só desenho, sem formato fixo)
 Objetivo: rodar uma aplicação Linux pronta (imagem Alpine ou Distroless) direto no Windows, sem WSL nem VM. O Elfo já faz isso porque traduz as syscalls no próprio processo; o degrau 7 só define como a aplicação é empacotada.
