@@ -622,9 +622,44 @@ mod tests {
     const O_RDWR: u64 = 2;
     const O_CREAT: u64 = 0o100;
     const O_TRUNC: u64 = 0o1000;
+    /// Os testes deste módulo usam o estado global de `mm`: rodam um de cada vez.
+    static TRAVA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn mapeamento_privado_do_disco_nao_grava_no_arquivo() {
+        let _t = TRAVA.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("elfo-mmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        files::init(dir.clone(), &["/tmp".to_string()]);
+        init().unwrap();
+        let mut conteudo = vec![0u8; PAGE as usize];
+        conteudo[..4].copy_from_slice(b"ABCD");
+        let fd = files::open("/priv.bin", O_RDWR | O_CREAT | O_TRUNC);
+        assert!(fd >= 0, "open devolveu {fd}");
+        assert_eq!(files::write(fd as u64, &conteudo), PAGE as i64);
+        // Privado: cópia na arena (não é view). A escrita fica na cópia e msync não toca o arquivo.
+        let addr = mmap(0, PAGE, PROT_READ | PROT_WRITE, 0x02, fd as u64, 0);
+        assert!(addr > 0, "mmap privado devolveu {addr}");
+        // SAFETY: página privada mapeada em RW.
+        unsafe {
+            assert_eq!(*(addr as *const u8), b'A');
+            *(addr as *mut u8) = b'Z';
+            assert_eq!(
+                *(addr as *const u8),
+                b'Z',
+                "a cópia privada não aceitou a escrita"
+            );
+        }
+        assert_eq!(msync(addr as u64, PAGE), 0);
+        assert_eq!(&std::fs::read(dir.join("priv.bin")).unwrap()[..4], b"ABCD");
+        assert_eq!(munmap(addr as u64, PAGE), 0);
+        files::close(fd as u64);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn mapeamento_compartilhado_do_disco_e_do_temp_fs_por_secao() {
+        let _t = TRAVA.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("elfo-mm-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         files::init(dir.clone(), &["/tmp".to_string()]);

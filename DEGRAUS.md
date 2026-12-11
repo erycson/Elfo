@@ -7,7 +7,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 |---|--------|--------|--------|
 | 1 | ELF estático, syscall→int3 + VEH, hello world musl | feito | b9f7c88, c8db0b7, 65f0899 |
 | 2 | busybox estático do Alpine (echo, sh, ls, cat, printf, uname) | feito | 86ef193 |
-| 2b | /proc virtual (exe, cmdline, maps, status, meminfo, cpuinfo, uptime), mmap com arquivo, escrita em arquivo (open/write/pwrite/ftruncate/unlink), dup/dup2/F_DUPFD e mmap MAP_SHARED com write-back | feito | commit do degrau 2b+3 (ver git log) |
+| 2b | /proc virtual (exe, cmdline, maps, status, meminfo, cpuinfo, uptime), mmap com arquivo, escrita em arquivo (open/write/pwrite/ftruncate/unlink), dup/dup2/F_DUPFD e mmap MAP_SHARED com write-back (trocado por view nativa no degrau 15) | feito | commit do degrau 2b+3 (ver git log) |
 | 3 | Binário dinâmico: PT_INTERP + ld-musl, mmap executável com reescrita de código | feito | mesmo commit do 2b |
 | 4 | Python, depois PHP | feito | commit do degrau 4 (ver git log) |
 | 5 | AppContainer + Job Object | feito (AppContainer opt-in, ver nota) | commit do degrau 5 (ver git log) |
@@ -34,7 +34,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - `/proc` virtual em `src/procfs.rs`. `self` e o pid real são equivalentes.
 - `mmap` com arquivo (MAP_PRIVATE, lido por `pread`) e MAP_FIXED dentro da arena. PROT_EXEC reescreve o código antes de ficar RX. RWX é recusado (W^X).
 - Escrita: open com O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND/O_EXCL vai para o disco do host. Shell do busybox faz `echo > arq` e `>>` via dup2.
-- MAP_SHARED com PROT_WRITE grava de volta no arquivo em munmap, msync e na saída do processo. MAP_PRIVATE não grava.
+- MAP_SHARED de arquivo do disco é view nativa da seção do arquivo (degrau 15): a escrita pelo ponteiro vai ao arquivo; msync e a saída do processo chamam NtFlushVirtualMemory. MAP_PRIVATE não grava no arquivo.
 - Limitações: a arena tem 8 GB de endereço e não reutiliza endereços após munmap; MAP_FIXED fora da arena é recusado.
 
 ### 3: feito
@@ -95,7 +95,7 @@ Para comparar arquivo com arquivo (o Kiri usa `--tmpfs /rootfs/tmp`), o loader a
 
 Limites desta versão:
 
-- `mmap` com `MAP_SHARED` e escrita em arquivo de RAM devolve `EINVAL`: não há arquivo do host para gravar de volta. O modo somente leitura e o `MAP_PRIVATE` funcionam.
+- Arquivo em RAM (temp FS): leitura, escrita compartilhada e privada funcionam; a view é da própria seção de paginação (degrau 15).
 - Os prefixos em RAM ocultam o conteúdo do disco na mesma pasta do convidado.
 - `open`/`read`/`write`/`lseek`/`dup`/`fstat`/`unlink` estão implementados em RAM. Diretórios em RAM são listados a partir dos arquivos abaixo deles.
 
@@ -113,8 +113,8 @@ O que foi feito, com as chamadas NT diretas (`NtCreateSection`, `NtMapViewOfSect
 
 Diferenças do Linux, documentadas:
 
-- `MAP_PRIVATE` e arquivo com `PROT_EXEC` vão para a arena como cópia privada. Mapeamento privado nunca grava no arquivo, então a cópia é equivalente para o convidado, exceto que mudanças no arquivo feitas depois do mapeamento não aparecem nele (no Linux aparecem até a página ser copiada). Volta a ser view quando houver placeholders.
-- `MAP_FIXED` compartilhado com escrita devolve `ENOMEM` e registra no log. Uma view em endereço fixo dentro da arena exige placeholders do NT (`VirtualAlloc2` com `MEM_RESERVE_PLACEHOLDER` e `MapViewOfFile3` com `MEM_REPLACE_PLACEHOLDER`). Pendente.
+- `MAP_PRIVATE` e arquivo com `PROT_EXEC` sem endereço fixo vão para a arena como cópia privada. Não é view por restrição do NT, medida em `section::tests::view_exige_enderecamento_de_64k`: a view só entra em endereço múltiplo de 64 KB, e o deslocamento no arquivo tem de bater com o endereço módulo 64 KB. O musl reserva o bloco da biblioteca com `mmap` privado e depois põe cada segmento com `MAP_FIXED` dentro dele; esses segmentos não respeitam 64 KB, então a cópia é o caminho nativo que funciona. Uma view copy-on-write para esse caso quebrou o PHP (`MAP_FIXED fora da arena`) e foi revertida. Diferença: mudanças no arquivo depois do mapeamento não aparecem na cópia (no Linux aparecem nas páginas ainda não copiadas).
+- `MAP_FIXED` compartilhado com escrita devolve `ENOMEM` e registra no log. Para ter view nessa posição, o endereço e o deslocamento têm de bater módulo 64 KB (restrição acima) e a arena deixa de ser uma reserva única: placeholders do NT (`VirtualAlloc2` com `MEM_RESERVE_PLACEHOLDER` e `MapViewOfFile3` com `MEM_REPLACE_PLACEHOLDER`). Pendente. Sem isso, a escrita não chega ao arquivo sem simular writeback, o que as regras proíbem.
 - Páginas inteiras além do fim do arquivo não ganham view (no Linux dão `SIGBUS`). A última página parcial lê zero além do EOF, como no Linux. O NT só mapeia até o tamanho exato do arquivo, por isso a view usa esse tamanho.
 - Entre desmapear e remapear uma view de RAM no crescimento, o convidado não roda. Com uma thread só isso não se vê; com threads (degrau 9) entra o placeholder.
 
@@ -161,7 +161,7 @@ Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs
 - Sinais: entrega não implementada (sigaction/sigprocmask são stubs).
 - Entropia de AT_RANDOM fraca.
 - A pilha de guest roda com o VEH no mesmo stack.
-- `MAP_FIXED` compartilhado com escrita e views em endereço fixo: pendentes (placeholders do NT).
+- `MAP_FIXED` compartilhado com escrita: pendente (placeholders do NT e restrição de 64 KB).
 
 
 ### Benchmark de arquivo: disco x RAM x tmpfs (pós degrau 8b)

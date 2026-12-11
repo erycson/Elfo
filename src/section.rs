@@ -214,4 +214,20 @@ mod tests {
         drop(f);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// O NT só põe view em endereço múltiplo de 64 KB. Esta é a restrição que impede view para
+    /// segmento ELF cujo endereço e deslocamento no arquivo não batem módulo 64 KB (ver DEGRAUS.md).
+    #[test]
+    fn view_exige_enderecamento_de_64k() {
+        let sec = create_anon(0x20000).expect("seção anônima");
+        let a = map(&sec, 0, 0x10000, PAGE_READWRITE, None).expect("view de teste");
+        let base = a.base;
+        unmap(base);
+        let alinhado = map(&sec, 0, 0x1000, PAGE_READWRITE, Some(base)).expect("64K alinhado");
+        unmap(alinhado.base);
+        assert!(
+            map(&sec, 0, 0x1000, PAGE_READWRITE, Some(base + 0x1000)).is_err(),
+            "view em endereço só alinhado a 4 KB deveria falhar"
+        );
+    }
 }
