@@ -10,7 +10,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 2b | /proc virtual (exe, cmdline, maps, status, meminfo, cpuinfo, uptime), mmap com arquivo, escrita em arquivo (open/write/pwrite/ftruncate/unlink), dup/dup2/F_DUPFD e mmap MAP_SHARED com write-back | feito | commit do degrau 2b+3 (ver git log) |
 | 3 | Binário dinâmico: PT_INTERP + ld-musl, mmap executável com reescrita de código | feito | mesmo commit do 2b |
 | 4 | Python, depois PHP | feito | commit do degrau 4 (ver git log) |
-| 5 | AppContainer + Job Object | pendente | |
+| 5 | AppContainer + Job Object | feito (AppContainer opt-in, ver nota) | commit do degrau 5 (ver git log) |
 | 6 | Trampolines para read/write/futex (quentes) | pendente | |
 
 ## Detalhes
@@ -46,8 +46,13 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
   - `zend.max_allowed_stack_size=-1`: com o padrão (detecção automática) o PHP lança "Maximum call stack size" logo no início. O PHP calcula a pilha por `/proc/self/maps` quando acha que está na thread principal, e neste caminho nenhuma leitura de maps chega a ocorrer. Causa exata ainda não identificada (o `gettid` do convidado já devolve o pid, como no Linux).
   - `pcre.jit=0`: o JIT do PCRE precisa de memória RWX, que o loader recusa (W^X). Sem o JIT o regex funciona, só mais devagar.
 
-### 5 a 6: pendentes
-- 5: AppContainer para isolamento de arquivos e Job Object para limitar recursos.
+### 5: feito
+- `src/sandbox.rs`, ativado por `ELFO_SANDBOX`. O loader se relança como filho suspenso e o põe num Job Object antes de rodar: limite de memória de 2 GB, um processo só, e `KILL_ON_JOB_CLOSE`.
+- `ELFO_SANDBOX=appcontainer` cria o perfil AppContainer `elfo.guest` (sem capacidades) e roda o filho nele. Limitação: o perfil não tem ACL na raiz do convidado, então o filho dá "Acesso negado". O loader imprime o SID e o `icacls` que concede leitura. Esse `icacls` altera ACL das fixtures e fica a seu critério; ainda não foi executado.
+- Testes: `tests/sandbox.rs` (Job roda e devolve saída; propaga código de saída; AppContainer cria o perfil e mostra o SID).
+
+### 6: pendente
+- Trampolines para as syscalls quentes, evitando a ida ao VEH.
 - 6: trampolines para as syscalls quentes, evitando a ida ao VEH.
 
 ## Limitações conhecidas (vale para todos os degraus)

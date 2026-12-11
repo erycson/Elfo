@@ -12,6 +12,7 @@ mod mm;
 mod procfs;
 mod regs;
 mod rewrite;
+mod sandbox;
 mod sites;
 mod stack;
 mod sys;
@@ -28,6 +29,15 @@ fn main() {
         eprintln!("uso: loader <programa-elf-estatico> [argumentos...]");
         exit(2);
     };
+    if sandbox::pedido() {
+        match sandbox::executar_filho() {
+            Ok(codigo) => exit(codigo as i32),
+            Err(e) => {
+                eprintln!("[loader] {e}");
+                exit(1);
+            }
+        }
+    }
     if env::var_os("LOADER_TRACE").is_some() {
         trace::enable();
     }
