@@ -33,7 +33,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - Teste: `tests/processos.rs` (programa em C e `sh` do busybox).
 - Travas (`fcntl` POSIX e OFD, `F_SETLKW` com `EINTR`/`EDEADLK`, `F_GETLK`, `flock`): tabela numa seção de memória com nome, comum a todos os processos do Elfo. Valem entre pai, filhos e execuções separadas sobre o mesmo arquivo; processo morto não segura nada. Programas do Windows não enxergam essas travas (no Linux elas são consultivas). Teste: `tests/travas.rs`.
 - Temp FS compartilhado entre os processos do `fork`: nomes, tamanho, atributos, alvo de link e cursor ficam numa seção reservada herdada pelo clone no mesmo endereço (`src/ram/comum.rs`); cada segmento do conteúdo é uma seção cujo handle é entregue a todos os processos da árvore. Um segmento que outro processo também tem não é trocado nem solto ao encolher ou esburacar: é zerado no lugar (a memória volta quando o arquivo deixa de ser partilhado). Teste: `tests/tmpfork.rs`.
-- Falta: encolher um arquivo do disco que outro processo tem mapeado com `MAP_SHARED` (o NTFS recusa; hoje devolve `EBUSY`).
+- Encolher um arquivo do disco que outro processo do Elfo tem mapeado (o NTFS recusa): quem corta pede aos outros que soltem as views, corta, e eles as repõem; quem tocar o mapeamento nesse meio tempo espera na falta (`src/vizinhos.rs`). Um processo parado por `SIGSTOP` não responde: depois de 2 s o corte devolve `EBUSY`. Testes: `tests/corte.rs`, `tests/tmpfork.rs`.
 
 ### 13: feito (poll, select, epoll e sockets)
 

@@ -4,24 +4,34 @@ mod common;
 
 use common::{describe, fixture, run_loader};
 
-#[test]
-fn compartilhado_entre_pai_e_filhos() {
-    let raiz = std::env::temp_dir().join(format!("elfo-tmpfork-{}", std::process::id()));
+fn roda(tmpfs: &str, nome: &str) {
+    let raiz = std::env::temp_dir().join(format!("elfo-tmpfork-{}-{nome}", std::process::id()));
     std::fs::create_dir_all(raiz.join("tmp")).unwrap();
     let env = [
         ("ELFO_ROOT", raiz.to_str().unwrap()),
-        ("ELFO_TMPFS", "/tmp"),
+        ("ELFO_TMPFS", tmpfs),
     ];
     let out = run_loader(&fixture("musl/tmpfork"), &["/tmp"], &env);
-    // Nada do temp FS foi para o disco.
+    // Nada do temp FS vai para o disco.
     let no_disco = std::fs::read_dir(raiz.join("tmp")).unwrap().count();
     std::fs::remove_dir_all(&raiz).ok();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "tmpfork ok\n",
+        "tmpfork ok
+",
         "{}",
         describe(&out)
     );
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
-    assert_eq!(no_disco, 0);
+    assert!(tmpfs.is_empty() || no_disco == 0);
+}
+
+#[test]
+fn no_temp_fs() {
+    roda("/tmp", "ram");
+}
+
+#[test]
+fn no_disco() {
+    roda("", "disco");
 }

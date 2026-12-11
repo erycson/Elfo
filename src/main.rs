@@ -26,6 +26,7 @@ mod sys;
 mod threads;
 mod trace;
 mod veh;
+mod vizinhos;
 
 use std::env;
 use std::path::Path;

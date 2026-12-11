@@ -177,6 +177,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
         // A trava é do pai: aqui não há o que soltar.
         std::mem::forget(temp_fs);
         threads::no_filho();
+        crate::vizinhos::no_filho();
         futex::no_filho();
         crate::files::no_filho();
         travas::no_filho();

@@ -22,6 +22,7 @@ use crate::ram::RamNode;
 use crate::section::{self, Section};
 use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP};
 use crate::{files, rewrite, trace, veh};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -221,7 +222,12 @@ type Salvas = Vec<(u64, Vec<u8>)>;
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// Quantas vezes as views do disco foram tiradas: quem falhou durante isso repete o acesso.
+static DESMONTES: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
+    /// Último acesso repetido sem nada a montar: endereço e `DESMONTES` de então.
+    static REPETIDO: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static COM_A_TRAVA: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -861,11 +867,14 @@ fn mapa_de(fd: u64, off: u64, shared: bool, writable: bool) -> Result<Mapa, i64>
         Err(e) => return Err(e),
     };
     let origem = match src {
-        MapSrc::File(f) => Origem::Disco {
-            f,
-            sec: Mutex::new(None),
-            prot: section::file_prot(shared, grava),
-        },
+        MapSrc::File(f) => {
+            crate::vizinhos::anuncia();
+            Origem::Disco {
+                f,
+                sec: Mutex::new(None),
+                prot: section::file_prot(shared, grava),
+            }
+        }
         MapSrc::Ram(node) => Origem::Ram(node),
     };
     Ok(Mapa {
@@ -1295,10 +1304,19 @@ pub fn falta(addr: u64) -> bool {
     };
     let Some(st) = g.as_mut() else { return false };
     let pagina = addr & !(PAGE - 1);
-    // Com view montada a falha é de proteção, e é do programa.
-    !tem_view(st, pagina)
-        && atualiza(st, pagina, pagina + PAGE).is_ok()
-        && tem_view(st, pagina)
+    // Com view montada a falha é de proteção, e é do programa. A não ser que a view tenha saído e
+    // voltado entre a falha e agora (outro corte): em arquivo, o acesso é repetido uma vez a cada
+    // vez que as views saíram.
+    if tem_view(st, pagina) {
+        let em_arquivo = st
+            .vmas
+            .range(..=pagina)
+            .next_back()
+            .is_some_and(|(_, v)| v.end > pagina && matches!(v.obj, Obj::Arquivo(_)));
+        let agora = (addr, DESMONTES.load(SeqCst));
+        return em_arquivo && REPETIDO.replace(agora) != agora;
+    }
+    atualiza(st, pagina, pagina + PAGE).is_ok() && tem_view(st, pagina)
 }
 
 /// `addr` está num mapeamento de arquivo, numa página depois do fim dele? (SIGBUS)
@@ -1360,20 +1378,12 @@ pub fn acompanha() {
     }
 }
 
-/// O Windows recusa cortar ou furar um arquivo com view mapeada, e o Linux permite: tira as views
-/// do disco, repete a operação e as repõe com o tamanho que o arquivo passou a ter.
-pub fn com_disco_solto<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    match op() {
-        Err(e) if e.raw_os_error() == Some(ERROR_USER_MAPPED_FILE as i32) => {}
-        r => return r,
-    }
-    let mut g = lock();
-    let Some(st) = g.as_mut() else { return op() };
-    let falhou = |_| io::Error::from(io::ErrorKind::Other);
+/// Tira todas as views de arquivos do disco; devolve as páginas privadas delas.
+fn solta_disco(st: &mut State) -> Result<Salvas, i64> {
     let mut salvas = Salvas::new();
     for s in st.views.keys().copied().collect::<Vec<_>>() {
         if matches!(*st.views[&s].origem, Origem::Disco { .. }) {
-            salvas.append(&mut desfaz_view(st, s).map_err(falhou)?.1);
+            salvas.append(&mut desfaz_view(st, s)?.1);
         }
     }
     // A seção guardada para o próximo trecho também prende o arquivo.
@@ -1384,10 +1394,57 @@ pub fn com_disco_solto<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T
             sec.lock().expect("mutex de secao envenenado").take();
         }
     }
-    let r = op();
-    atualiza(st, 0, u64::MAX >> 1).map_err(falhou)?;
+    DESMONTES.fetch_add(1, SeqCst);
+    Ok(salvas)
+}
+
+/// Monta de novo o que `solta_disco` tirou, com o tamanho que cada arquivo tiver agora.
+fn repoe_disco(st: &mut State, salvas: Salvas) -> Result<(), i64> {
+    atualiza(st, 0, u64::MAX >> 1)?;
     for (p, dados) in salvas {
-        repoe(st, p, &dados).map_err(falhou)?;
+        repoe(st, p, &dados)?;
+    }
+    Ok(())
+}
+
+/// Roda `f` sem nenhuma view de arquivo do disco neste processo (outro processo vai cortar um).
+/// Quem tocar um mapeamento enquanto isso espera na falta.
+pub fn empresta(f: impl FnOnce()) {
+    let mut g = lock();
+    let Some(st) = g.as_mut() else { return f() };
+    let salvas = solta_disco(st);
+    f();
+    if let Err(e) = salvas.and_then(|s| repoe_disco(st, s)) {
+        eprintln!("[loader] nao consegui repor os mapeamentos (errno {e})");
+    }
+}
+
+fn mapeado_alhures(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(ERROR_USER_MAPPED_FILE as i32)
+}
+
+/// O Windows recusa cortar ou furar um arquivo com view mapeada, e o Linux permite: tira as views
+/// do disco (as deste processo e, se preciso, as dos outros), repete a operação e as repõe com o
+/// tamanho que o arquivo passou a ter.
+pub fn com_disco_solto<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match op() {
+        Err(e) if mapeado_alhures(&e) => {}
+        r => return r,
+    }
+    let vez = crate::vizinhos::vez();
+    let mut g = lock();
+    let falhou = |_| io::Error::from(io::ErrorKind::Other);
+    let salvas = match g.as_mut() {
+        Some(st) => solta_disco(st).map_err(falhou)?,
+        None => Salvas::new(),
+    };
+    let mut r = op();
+    if matches!(&r, Err(e) if mapeado_alhures(e)) {
+        let _soltos = vez.pede();
+        r = op();
+    }
+    if let Some(st) = g.as_mut() {
+        repoe_disco(st, salvas).map_err(falhou)?;
     }
     r
 }
