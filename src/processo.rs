@@ -25,8 +25,7 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::Threading::{
     ExitProcess, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE,
-    TerminateProcess, TlsAlloc, WaitForMultipleObjects,
-    WaitForSingleObject,
+    TerminateProcess, TlsAlloc, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -137,6 +136,8 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     toma_pilha_nova();
     let base_fs = fsemu::base();
     let console = Console::atual();
+    // A trava do temp FS cobre o clone e o registro do filho (a memória é criada antes dele).
+    let temp_fs = crate::ram::comum::trava();
     herdar_handles();
     let pai = std::process::id();
     let vaga = arvore::reserva();
@@ -173,6 +174,8 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
         if let Some(v) = vaga {
             arvore::nasceu(v, std::process::id(), pai);
         }
+        // A trava é do pai: aqui não há o que soltar.
+        std::mem::forget(temp_fs);
         threads::no_filho();
         futex::no_filho();
         crate::files::no_filho();
@@ -198,6 +201,14 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
         pede_pilha(pilha);
         return 0;
     }
+    if st >= 0 {
+        // Já na árvore antes de soltar o temp FS: o que for criado a partir daqui chega a ele.
+        if let Some(v) = vaga {
+            arvore::nasceu(v, info.pid as u32, pai);
+        }
+        crate::ram::pro_filho(info.pid as u32);
+    }
+    drop(temp_fs);
     threads::retoma_mundo();
     if st < 0 {
         trace!("RtlCloneUserProcess falhou: {st:#x}");
@@ -212,9 +223,6 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     }
     // SAFETY: handles devolvidos ao pai.
     unsafe { CloseHandle(info.thread) };
-    if let Some(v) = vaga {
-        arvore::nasceu(v, info.pid as u32, pai);
-    }
     vigia(info.processo, info.pid as u32);
     filhos().push(Filho {
         pid: info.pid as u32,
@@ -266,6 +274,7 @@ fn vigia(processo: HANDLE, pid: u32) {
             info.valor = u64::from(valor);
             let _p = threads::porta_host();
             arvore::recebe();
+            crate::ram::varre();
             if sinais::colhe_sozinho() {
                 colhe_terminados();
                 threads::acorda_todas();
@@ -461,7 +470,8 @@ fn espera(serve: impl Fn(u32) -> bool, q: Quer) -> Result<Option<Colhido>, i64> 
         }
         let handles: Vec<HANDLE> = {
             let mut lista = filhos();
-            let candidatos: Vec<usize> = (0..lista.len()).filter(|&i| serve(lista[i].pid)).collect();
+            let candidatos: Vec<usize> =
+                (0..lista.len()).filter(|&i| serve(lista[i].pid)).collect();
             if candidatos.is_empty() {
                 return Err(-ECHILD);
             }

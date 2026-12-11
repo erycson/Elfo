@@ -31,3 +31,35 @@ fn no_disco() {
 fn no_temp_fs() {
     travas("/tmp", "ram");
 }
+
+#[test]
+fn entre_execucoes_separadas() {
+    let raiz = std::env::temp_dir().join(format!("elfo-travas-{}-duas", std::process::id()));
+    std::fs::create_dir_all(raiz.join("tmp")).unwrap();
+    let env = [("ELFO_ROOT", raiz.to_str().unwrap())];
+    let args = |modo: &'static str| [modo, "/tmp/a", "/tmp/pronto", "/tmp/solta"];
+    std::thread::scope(|s| {
+        let dono = s.spawn(|| run_loader(&fixture("musl/trava2"), &args("segura"), &env));
+        for _ in 0..3000 {
+            if raiz.join("tmp/pronto").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let outro = run_loader(&fixture("musl/trava2"), &args("tenta"), &env);
+        assert_eq!(
+            String::from_utf8_lossy(&outro.stdout),
+            "tomado\n",
+            "{}",
+            describe(&outro)
+        );
+        let dono = dono.join().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&dono.stdout),
+            "solto\n",
+            "{}",
+            describe(&dono)
+        );
+    });
+    std::fs::remove_dir_all(&raiz).ok();
+}

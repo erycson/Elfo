@@ -1,7 +1,6 @@
 //! `stat` do convidado e os atributos de um nó em RAM.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::ram::comum;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const S_IFMT: u32 = 0o170000;
@@ -73,6 +72,7 @@ impl Stat {
 }
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Attr {
     pub mode: u32,
     pub uid: u32,
@@ -83,50 +83,60 @@ pub struct Attr {
     pub ctime: Tempo,
 }
 
-/// Atributos de um objeto em RAM. O inode é dele, não do nome: sobrevive a `rename` e `link`.
-pub struct Meta {
-    pub ino: u64,
-    a: Mutex<Attr>,
+impl Attr {
+    /// `mode` com o tipo (`S_IFREG`, `S_IFDIR`...).
+    pub fn novo(mode: u32) -> Attr {
+        let t = Tempo::agora();
+        Attr {
+            mode,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            atime: t,
+            mtime: t,
+            ctime: t,
+        }
+    }
 }
 
-static PROXIMO_INO: AtomicU64 = AtomicU64::new(1);
+/// Os atributos de um objeto em RAM, que ficam na memória comum. O inode é dele, não do nome:
+/// sobrevive a `rename` e `link`.
+pub struct Meta {
+    pub ino: u64,
+    a: u64,
+}
 
 impl Meta {
-    /// `mode` com o tipo (`S_IFREG`, `S_IFDIR`...).
-    pub fn novo(mode: u32) -> Meta {
-        let t = Tempo::agora();
-        Meta {
-            // O pid na parte alta: inodes criados depois do fork não se repetem entre processos.
-            ino: (u64::from(std::process::id()) << 32) | PROXIMO_INO.fetch_add(1, Ordering::Relaxed),
-            a: Mutex::new(Attr {
-                mode,
-                uid: 0,
-                gid: 0,
-                nlink: 1,
-                atime: t,
-                mtime: t,
-                ctime: t,
-            }),
-        }
+    /// `a`: endereço do `Attr` na memória comum.
+    pub fn de(ino: u64, a: u64) -> Meta {
+        Meta { ino, a }
+    }
+
+    fn com<R>(&self, f: impl FnOnce(&mut Attr) -> R) -> R {
+        let _t = comum::trava();
+        // SAFETY: o `Attr` vive com o nó, que o dono deste `Meta` segura.
+        f(unsafe { &mut *(self.a as *mut Attr) })
     }
 
     pub fn muda(&self, f: impl FnOnce(&mut Attr)) {
-        let mut a = self.a.lock().expect("mutex de atributos envenenado");
-        f(&mut a);
-        a.ctime = Tempo::agora();
+        self.com(|a| {
+            f(a);
+            a.ctime = Tempo::agora();
+        });
     }
 
     /// Conteúdo alterado.
     pub fn tocado(&self) {
         let t = Tempo::agora();
-        let mut a = self.a.lock().expect("mutex de atributos envenenado");
-        a.mtime = t;
-        a.ctime = t;
+        self.com(|a| {
+            a.mtime = t;
+            a.ctime = t;
+        });
     }
 
     /// `stat` de um objeto em RAM.
     pub fn stat(&self, size: u64) -> Stat {
-        let a = *self.a.lock().expect("mutex de atributos envenenado");
+        let a = self.com(|a| *a);
         Stat {
             dev: DEV_RAM,
             mode: a.mode,

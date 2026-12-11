@@ -4,24 +4,23 @@
 //! Arquivos são gravados no disco de verdade: a RAM só guarda o que o convidado mapeou.
 
 mod disco;
-mod meta;
-pub mod ops;
-pub mod soquete;
 pub mod espera;
 mod etc;
+mod meta;
+pub mod ops;
 mod pipe;
+pub mod soquete;
 pub mod travas;
 
-pub use meta::{Meta, S_IFDIR, S_IFMT, S_IFREG, Stat, Tempo};
+pub use meta::{Attr, Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Tempo};
 pub use pipe::cria_pipe;
 
 use crate::procfs;
-use crate::ram::RamNode;
+pub use crate::ram::RamEntry;
+use crate::ram::{Cursor, Espaco, RamNode};
 use crate::sys::errno::*;
 use crate::{sinais, threads};
-use std::time::Duration;
 use meta::{S_IFCHR, S_IFIFO};
-use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -29,6 +28,8 @@ use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
 const MAX_FDS: usize = 256;
 
@@ -107,7 +108,7 @@ pub enum Fd {
     /// entre duplicatas, como na descrição de arquivo aberto do Linux.
     Ram {
         node: Node,
-        pos: Arc<Mutex<u64>>,
+        pos: Arc<Cursor>,
         marca: travas::Marca,
         readable: bool,
         writable: bool,
@@ -130,20 +131,13 @@ pub enum Fd {
 /// Conteúdo de um arquivo em RAM. Compartilhado por todos os descritores que o abriram.
 pub type Node = Arc<RamNode>;
 
-/// Entrada do temp FS.
-pub enum RamEntry {
-    File(Node),
-    Dir(Arc<Meta>),
-    Link(Arc<Meta>, String),
-}
-
 struct Table {
     root: PathBuf,
     fds: Vec<Option<Fd>>,
     /// Prefixos do convidado (normalizados, ex.: "/tmp") servidos em RAM.
     tmpfs: Vec<String>,
     /// Temp FS, pela chave do caminho do convidado normalizado.
-    ram: BTreeMap<String, RamEntry>,
+    ram: Espaco,
     cwd: String,
     umask: u32,
     /// Descritores com FD_CLOEXEC: fechados no execve.
@@ -154,13 +148,10 @@ static TABLE: Mutex<Option<Table>> = Mutex::new(None);
 
 fn nova_tabela(root: PathBuf, tmpfs: &[String]) -> Table {
     let tmpfs: Vec<String> = tmpfs.iter().filter_map(|p| norm(p)).collect();
-    let ram = tmpfs
-        .iter()
-        .map(|p| {
-            let m = Meta::novo(S_IFDIR | 0o1777);
-            (p.clone(), RamEntry::Dir(Arc::new(m)))
-        })
-        .collect();
+    let ram = Espaco::novo();
+    for p in &tmpfs {
+        ram.insert(p.clone(), RamEntry::Dir(RamNode::novo(S_IFDIR | 0o1777)));
+    }
     Table {
         root,
         fds: vec![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr)],
@@ -227,20 +218,19 @@ fn ram_is_dir(t: &Table, key: &str) -> bool {
 fn ram_list(t: &Table, key: &str) -> Vec<(String, u8)> {
     let prefix = format!("{}/", key.trim_end_matches('/'));
     let mut entries = pontos();
-    entries.extend(
-        t.ram
-            .range(prefix.clone()..)
-            .take_while(|(k, _)| k.starts_with(&prefix))
-            .filter(|(k, _)| !k[prefix.len()..].contains('/'))
-            .map(|(k, e)| {
-                let tipo = match e {
-                    RamEntry::File(_) => DT_REG,
-                    RamEntry::Dir(_) => DT_DIR,
-                    RamEntry::Link(..) => DT_LNK,
-                };
-                (k[prefix.len()..].to_string(), tipo)
-            }),
-    );
+    for k in t.ram.caminhos(&prefix) {
+        let nome = &k[prefix.len()..];
+        if nome.is_empty() || nome.contains('/') {
+            continue;
+        }
+        let tipo = match t.ram.get(&k) {
+            Some(RamEntry::File(_)) => DT_REG,
+            Some(RamEntry::Dir(_)) => DT_DIR,
+            Some(RamEntry::Link(..)) => DT_LNK,
+            None => continue,
+        };
+        entries.push((nome.to_string(), tipo));
+    }
     entries
 }
 
@@ -542,7 +532,7 @@ fn open_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> i64 {
                         },
                     );
                 }
-                RamEntry::File(n) => Arc::clone(n),
+                RamEntry::File(n) => n,
             }
         }
         None => {
@@ -573,7 +563,7 @@ fn open_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> i64 {
         Fd::Ram {
             marca: travas::Marca::ram(node.meta.ino),
             node,
-            pos: Arc::new(Mutex::new(0)),
+            pos: Cursor::new(),
             readable: acc != O_WRONLY,
             writable: writing,
             append: flags & O_APPEND != 0,
@@ -583,8 +573,8 @@ fn open_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> i64 {
 }
 
 /// Lê de um arquivo em RAM a partir de `*pos` e avança o cursor.
-fn ram_read(node: &Node, pos: &Mutex<u64>, buf: &mut [u8]) -> i64 {
-    let mut p = pos.lock().expect("mutex de cursor envenenado");
+fn ram_read(node: &Node, pos: &Cursor, buf: &mut [u8]) -> i64 {
+    let mut p = pos.lock().expect("sem erro");
     let n = node.read_at(*p, buf);
     *p += n as u64;
     n as i64
@@ -732,7 +722,10 @@ pub fn disponivel(fd: u64) -> Result<u32, i64> {
         return s.disponivel();
     }
     with_fd(fd, |entry| match entry {
-        Fd::Pipe { f, .. } => Ok(pipe::disponivel(std::os::windows::io::AsRawHandle::as_raw_handle(&**f)).unwrap_or(0)),
+        Fd::Pipe { f, .. } => Ok(pipe::disponivel(
+            std::os::windows::io::AsRawHandle::as_raw_handle(&**f),
+        )
+        .unwrap_or(0)),
         _ => Err(-crate::sys::errno::ENOTTY),
     })?
 }
@@ -1010,7 +1003,7 @@ pub fn write(fd: u64, data: &[u8]) -> i64 {
             append,
             ..
         } => {
-            let mut p = pos.lock().expect("mutex de cursor envenenado");
+            let mut p = pos.lock().expect("sem erro");
             if *append {
                 *p = node.size();
             }
@@ -1221,7 +1214,11 @@ fn stat_proc(guest: &str) -> Result<Stat, i64> {
     match procfs::lookup(guest) {
         Some(procfs::Entry::File(d)) => {
             // O executável pode ser executado de novo por /proc/self/exe.
-            let perm = if guest.ends_with("/exe") { 0o755 } else { 0o444 };
+            let perm = if guest.ends_with("/exe") {
+                0o755
+            } else {
+                0o444
+            };
             Ok(proc(S_IFREG | perm, d.len() as u64))
         }
         Some(procfs::Entry::Dir(_)) => Ok(proc(S_IFDIR | 0o555, 0)),
@@ -1348,7 +1345,11 @@ pub fn tem_travas() -> bool {
 /// No filho do fork: assume as travas das descrições herdadas.
 pub fn herda_travas() {
     with(|t| {
-        let marcas = t.fds.iter().flatten().filter_map(|e| marcado(e).map(|m| m.0));
+        let marcas = t
+            .fds
+            .iter()
+            .flatten()
+            .filter_map(|e| marcado(e).map(|m| m.0));
         travas::herda(marcas);
     });
 }
@@ -1455,7 +1456,7 @@ fn pedido_de(e: &Fd, f: &Flock, ofd: bool, consulta: bool) -> Result<travas::Ped
             let mut arq = arq;
             arq.stream_position().map_err(|e| io_errno(&e))? as i64
         }
-        (1, Fd::Ram { pos, .. }) => *pos.lock().expect("mutex de cursor envenenado") as i64,
+        (1, Fd::Ram { pos, .. }) => *pos.lock().expect("sem erro") as i64,
         (2, Fd::File { f: arq, .. }) => arq.metadata().map_err(|e| io_errno(&e))?.len() as i64,
         (2, Fd::Ram { node, .. }) => node.size() as i64,
         (1 | 2, _) => 0,
@@ -1486,9 +1487,7 @@ fn pedido_de(e: &Fd, f: &Flock, ofd: bool, consulta: bool) -> Result<travas::Ped
 
 /// `F_SETLK`, `F_SETLKW` e os de OFD.
 pub fn trava_registro(fd: u64, f: Flock, ofd: bool, bloqueia: bool) -> i64 {
-    espera_trava(fd, bloqueia, |e| {
-        pedido_de(e, &f, ofd, false).map(Some)
-    })
+    espera_trava(fd, bloqueia, |e| pedido_de(e, &f, ofd, false).map(Some))
 }
 
 /// `F_GETLK`: preenche `f` com a trava que impediria o pedido, ou `F_UNLCK`.
@@ -1680,7 +1679,7 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
             f.seek(pos).map_or(-EINVAL, |p| p as i64)
         }
         Fd::Ram { node, pos, .. } => {
-            let mut p = pos.lock().expect("mutex de cursor envenenado");
+            let mut p = pos.lock().expect("sem erro");
             let base = match whence {
                 0 => 0i64,
                 1 => *p as i64,
@@ -1940,8 +1939,8 @@ mod tests {
 
     #[test]
     fn diretorio_em_ram_lista_so_os_filhos_diretos() {
-        let mut t = tabela(&["/tmp"]);
-        let dir = RamEntry::Dir(Arc::new(Meta::novo(S_IFDIR | 0o755)));
+        let t = tabela(&["/tmp"]);
+        let dir = RamEntry::Dir(RamNode::novo(S_IFDIR | 0o755));
         t.ram.insert("/tmp/a".into(), dir);
         t.ram
             .insert("/tmp/a/b.txt".into(), RamEntry::File(RamNode::new()));
@@ -1970,7 +1969,8 @@ mod tests {
         let mut buf = [0u8; 4];
         assert_eq!(n.read_at(0, &mut buf), 4);
         assert_eq!(buf, [0, 0, b'a', b'b']);
-        let pos = Mutex::new(3u64);
+        let pos = Cursor::new();
+        *pos.lock().unwrap() = 3;
         let mut um = [0u8; 4];
         assert_eq!(ram_read(&n, &pos, &mut um), 1);
         assert_eq!(um[0], b'b');

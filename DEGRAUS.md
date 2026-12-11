@@ -17,7 +17,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 8b | Parâmetro ELFO_TMPFS: prefixos do convidado em RAM, para comparar com tmpfs do Kiri | feito | commit do 8b (ver git log) |
 | 9 | Threads reais: clone(CLONE_THREAD) em thread do Windows, futex nativo, base de fs por thread no TEB | feito (ver nota) | commit do degrau 9 (ver git log) |
 | 10 | Sinais: rt_sigaction/rt_sigprocmask/kill entregues pelo loader (VEH e Ctrl events) | feito | commit do degrau 10 (ver git log) |
-| 11 | fork, exec, pipe e wait: clone do processo pelo NTDLL, `execve` no mesmo processo | em andamento (falta compartilhar temp FS e travas entre processos) | commit do degrau 11 (ver git log) |
+| 11 | fork, exec, pipe e wait: clone do processo pelo NTDLL, `execve` no mesmo processo | feito | commit do degrau 11 (ver git log) |
 | 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | feito | commit do degrau 12 (ver git log) |
 | 13 | Sockets e poll: sockets sobre Winsock (AF_INET, AF_INET6, AF_UNIX), poll/select/epoll | feito (falta SCM_RIGHTS e AF_NETLINK, ver nota) | commits do degrau 13 (ver git log) |
 | 14 | mmap com persistência em arquivo: view nativa da seção do arquivo, escrita grava no arquivo (controle de acesso entre processos vem no degrau 11) | feito (parte) | commit do degrau 15 (ver git log) |
@@ -32,7 +32,8 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - Sinais básicos, adiantados do degrau 10 porque o `sh` depende deles: `rt_sigaction`, `rt_sigprocmask`, `rt_sigsuspend`, `pause`, `kill`/`tgkill` no próprio processo, `SIGKILL` em filho e `SIGCHLD`. Entrega na volta das syscalls.
 - Teste: `tests/processos.rs` (programa em C e `sh` do busybox).
 - Travas (`fcntl` POSIX e OFD, `F_SETLKW` com `EINTR`/`EDEADLK`, `F_GETLK`, `flock`): tabela numa seção de memória com nome, comum a todos os processos do Elfo. Valem entre pai, filhos e execuções separadas sobre o mesmo arquivo; processo morto não segura nada. Programas do Windows não enxergam essas travas (no Linux elas são consultivas). Teste: `tests/travas.rs`.
-- Falta: temp FS em RAM e cursor de arquivo em RAM compartilhados entre pai e filho.
+- Temp FS compartilhado entre os processos do `fork`: nomes, tamanho, atributos, alvo de link e cursor ficam numa seção reservada herdada pelo clone no mesmo endereço (`src/ram/comum.rs`); cada segmento do conteúdo é uma seção cujo handle é entregue a todos os processos da árvore. Um segmento que outro processo também tem não é trocado nem solto ao encolher ou esburacar: é zerado no lugar (a memória volta quando o arquivo deixa de ser partilhado). Teste: `tests/tmpfork.rs`.
+- Falta: encolher um arquivo do disco que outro processo tem mapeado com `MAP_SHARED` (o NTFS recusa; hoje devolve `EBUSY`).
 
 ### 13: feito (poll, select, epoll e sockets)
 

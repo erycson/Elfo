@@ -8,14 +8,19 @@ use std::ptr::null_mut;
 use windows_sys::Wdk::Foundation::NtClose;
 use windows_sys::Wdk::Storage::FileSystem::{NtCreateSection, NtFlushVirtualMemory};
 use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection};
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, NTSTATUS};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+    INVALID_HANDLE_VALUE, NTSTATUS,
+};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-    MEM_FREE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS,
-    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, CreateFileMappingW, SEC_RESERVE, SECTION_ALL_ACCESS,
-    VirtualProtect, VirtualQuery, VirtualUnlock,
+    CreateFileMappingW, MEM_COMMIT, MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET,
+    MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery, VirtualUnlock,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE,
 };
 
 #[link(name = "ntdll")]
@@ -97,6 +102,86 @@ impl Drop for Section {
         // SAFETY: handle criado por `create_*` e ainda não fechado.
         unsafe { NtClose(self.0) };
     }
+}
+
+impl Section {
+    /// Dá a outro processo (ou a este) um handle herdável para a seção, que quem chama passa a
+    /// contar: devolve o valor dele no destino. `None` se o processo já se foi.
+    pub fn entrega_a(&self, pid: u32) -> Option<u32> {
+        com_processo(pid, |p| {
+            let mut h: HANDLE = std::ptr::null_mut();
+            // SAFETY: handles válidos; o destino recebe um handle herdável.
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    self.0,
+                    p,
+                    &mut h,
+                    0,
+                    1,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            (ok != 0).then_some(h as u32)
+        })
+        .flatten()
+    }
+}
+
+/// Handle próprio para a seção que `h` (um handle deste processo) guarda.
+pub fn duplica_local(h: u32) -> Result<Section, i64> {
+    let mut novo: HANDLE = std::ptr::null_mut();
+    // SAFETY: `h` foi entregue a este processo e continua aberto.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            h as usize as HANDLE,
+            GetCurrentProcess(),
+            &mut novo,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        Err(-ENOMEM)
+    } else {
+        Ok(Section(novo))
+    }
+}
+
+/// Fecha o handle `h` do processo `pid` (entregue por `entrega_a`).
+pub fn fecha_em(pid: u32, h: u32) {
+    com_processo(pid, |p| {
+        // SAFETY: handle entregue a `p` e fechado só aqui.
+        unsafe {
+            DuplicateHandle(
+                p,
+                h as usize as HANDLE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                DUPLICATE_CLOSE_SOURCE,
+            )
+        };
+    });
+}
+
+fn com_processo<R>(pid: u32, f: impl FnOnce(HANDLE) -> R) -> Option<R> {
+    if pid == std::process::id() {
+        // SAFETY: pseudo-handle.
+        return Some(f(unsafe { GetCurrentProcess() }));
+    }
+    // SAFETY: handle fechado abaixo.
+    let p = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
+    if p.is_null() {
+        return None;
+    }
+    let r = f(p);
+    // SAFETY: aberto acima.
+    unsafe { CloseHandle(p) };
+    Some(r)
 }
 
 /// Seção sobre arquivo do disco, com tamanho igual ao do arquivo (sem aumentar o arquivo).

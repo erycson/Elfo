@@ -18,13 +18,28 @@
 //!   exatamente até a página do fim do arquivo: a primeira página inteira além dele falha ao
 //!   acesso, como no Linux.
 //!
-//! Ordem de travas: TABELA de arquivos -> STATE do mm -> este nó. Este nó nunca chama o mm.
+//! O nome, o tamanho e o índice vivem na memória comum à árvore de processos (`comum`): pai e
+//! filho do fork veem o mesmo arquivo. Cada seção tem o handle entregue a todos os processos.
+//!
+//! Ordem de travas: TABELA de arquivos -> STATE do mm -> árvore (`comum`) -> este nó. Este nó nunca
+//! chama o mm.
 
-use crate::files::{Meta, S_IFREG};
+pub mod comum;
+mod cursor;
+mod espaco;
+
+pub use cursor::Cursor;
+pub use espaco::{Espaco, RamEntry};
+
+use crate::arvore;
+use crate::files::{Attr, Meta, S_IFREG};
 use crate::mm::PAGE;
 use crate::section::{self, GRAN, Section, View};
 use crate::sys::errno::ENOMEM;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use comum::Vetor;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use windows_sys::Win32::System::Memory::PAGE_READWRITE;
 
 /// Passo padrão de crescimento.
@@ -60,58 +75,235 @@ fn le_passo(v: &str) -> Option<u64> {
     Some(bytes.next_multiple_of(GRAN))
 }
 
-/// Segmento: seção reservada de `passo` bytes e a view do loader sobre ela.
-struct Segmento {
-    /// Cada mapeamento do convidado guarda um clone; enquanto houver um, o segmento não é solto.
-    sec: Arc<Section>,
-    view: u64,
+/// Um segmento, na memória comum.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Seg {
+    /// 0 = buraco (zeros).
+    id: u64,
     /// Bytes commitados a partir do início do segmento.
     com: u64,
+    /// `(pid, handle)`: o handle da seção entregue a cada processo da árvore. É ele que mantém a
+    /// seção viva enquanto o arquivo existir; só quem solta o segmento o fecha.
+    copias: Vetor,
 }
 
-impl Segmento {
-    fn novo(passo: u64) -> Result<Segmento, i64> {
-        let sec = section::create_reserve(passo)?;
-        let View { base, .. } = section::map(&sec, 0, passo, PAGE_READWRITE, None)?;
-        Ok(Segmento {
-            sec: Arc::new(sec),
-            view: base,
-            com: 0,
-        })
-    }
+/// O arquivo, na memória comum.
+#[repr(C)]
+struct No {
+    ino: u64,
+    attr: Attr,
+    passo: u64,
+    /// Tamanho do arquivo, como o convidado vê (`fstat`, `lseek`).
+    len: u64,
+    /// Nomes que apontam para ele.
+    nomes: u64,
+    /// Processos que o têm aberto ou mapeado (pids).
+    donos: Vetor,
+    /// Índice = deslocamento / passo.
+    segs: Vetor,
+    /// Alvo, se é link simbólico.
+    alvo: Vetor,
+}
 
-    /// Commit até `ate` bytes do segmento (nunca reduz).
-    fn commita(&mut self, ate: u64) -> Result<(), i64> {
-        if ate > self.com {
-            section::commit(self.view + self.com, ate - self.com)?;
-            self.com = ate;
+/// Todos os arquivos que existem (o fork e a varredura precisam deles). Com a trava tomada.
+fn todos() -> &'static mut Vetor {
+    let p = comum::raiz_dos_nos();
+    // SAFETY: campo do cabeçalho; zero é "ainda não criado".
+    unsafe {
+        if *p == 0 {
+            *p = comum::aloca(size_of::<Vetor>()).expect("memoria comum");
         }
-        Ok(())
-    }
-
-    fn mapeado(&self) -> bool {
-        Arc::strong_count(&self.sec) > 1
+        &mut *(*p as *mut Vetor)
     }
 }
 
-impl Drop for Segmento {
+/// O segmento deste processo: a seção e a view do loader sobre ela.
+struct Local {
+    id: u64,
+    /// Cada mapeamento do convidado guarda um clone; enquanto houver um, há páginas à vista.
+    sec: Arc<Section>,
+    view: u64,
+}
+
+impl Drop for Local {
     fn drop(&mut self) {
         section::unmap(self.view);
     }
 }
 
-struct Data {
-    /// Índice = deslocamento / passo. `None` é buraco (zeros).
-    segs: Vec<Option<Segmento>>,
-    /// Tamanho do arquivo, como o convidado vê (`fstat`, `lseek`).
-    len: u64,
+/// Um arquivo em RAM, visto por este processo. Há um só por arquivo.
+pub struct RamNode {
+    no: u64,
+    pub meta: Meta,
+    local: Mutex<Vec<Option<Local>>>,
 }
 
-pub struct RamNode {
-    /// Inode, modo, dono e tempos do arquivo.
-    pub meta: Meta,
-    passo: u64,
-    d: Mutex<Data>,
+static NOS: Mutex<BTreeMap<u64, Weak<RamNode>>> = Mutex::new(BTreeMap::new());
+
+fn nos() -> MutexGuard<'static, BTreeMap<u64, Weak<RamNode>>> {
+    NOS.lock().expect("mutex dos arquivos em RAM envenenado")
+}
+
+fn eu() -> u32 {
+    std::process::id()
+}
+
+fn entra(donos: &mut Vetor, pid: u32) {
+    // SAFETY: o vetor de donos é de u32.
+    if !unsafe { donos.fatia::<u32>() }.contains(&pid) {
+        donos.empurra(pid).expect("memoria comum");
+    }
+}
+
+fn sai(donos: &mut Vetor, vale: impl Fn(u32) -> bool) {
+    let mut i = donos.len();
+    while i > 0 {
+        i -= 1;
+        // SAFETY: idem; `i` dentro do vetor.
+        if !vale(unsafe { donos.fatia::<u32>() }[i]) {
+            donos.remove::<u32>(i);
+        }
+    }
+}
+
+/// Entrega a seção a todos os processos da árvore.
+fn distribui(sec: &Section, copias: &mut Vetor) {
+    let mut pids = arvore::pids();
+    if !pids.contains(&eu()) {
+        pids.push(eu());
+    }
+    for pid in pids {
+        if let Some(h) = sec.entrega_a(pid) {
+            copias.empurra((pid, h)).expect("memoria comum");
+        }
+    }
+}
+
+/// Solta o segmento: fecha a seção em cada processo. Com a trava tomada.
+fn solta_seg(s: &mut Seg) {
+    if s.id == 0 {
+        return;
+    }
+    let vivos = arvore::pids();
+    // SAFETY: o vetor de cópias é de (pid, handle).
+    for &(pid, h) in unsafe { s.copias.fatia::<(u32, u32)>() }.iter() {
+        if pid == eu() || vivos.contains(&pid) {
+            section::fecha_em(pid, h);
+        }
+    }
+    s.copias.solta::<(u32, u32)>();
+    *s = Seg {
+        id: 0,
+        com: 0,
+        copias: Vetor::VAZIO,
+    };
+}
+
+/// Outro processo também tem o arquivo: um segmento dele não pode ser trocado nem solto, ou o
+/// mapeamento de lá ficaria olhando a seção velha. Zera-se no lugar.
+fn partilhado(n: &No) -> bool {
+    n.donos.len() > 1
+}
+
+/// Zera [a, b) do segmento `i` (dentro do que está commitado) e devolve as páginas físicas.
+fn zera(n: &mut No, l: &mut Vec<Option<Local>>, i: usize, a: u64, b: u64) -> Result<(), i64> {
+    // SAFETY: vetor de Seg; `i` existe.
+    let com = (unsafe { n.segs.fatia::<Seg>() })[i].com;
+    let (a, b) = (a.min(com), b.min(com));
+    if a < b {
+        let v = local(n, l, i)?.view;
+        // SAFETY: [a, b) está commitado na view do segmento.
+        unsafe { std::ptr::write_bytes((v + a) as *mut u8, 0, (b - a) as usize) };
+        section::descarta(v + a, b - a);
+    }
+    Ok(())
+}
+
+/// Apaga o arquivo se ninguém mais o nomeia nem o tem aberto. Com a trava tomada.
+fn talvez_apaga(no: u64) {
+    // SAFETY: nó vivo (está em `todos`).
+    let n = unsafe { &mut *(no as *mut No) };
+    if n.nomes != 0 || n.donos.len() != 0 {
+        return;
+    }
+    // SAFETY: o vetor de segmentos é de Seg.
+    for s in unsafe { n.segs.fatia::<Seg>() } {
+        solta_seg(s);
+    }
+    n.segs.solta::<Seg>();
+    n.donos.solta::<u32>();
+    n.alvo.solta::<u8>();
+    let t = todos();
+    // SAFETY: o vetor de nós é de u64.
+    if let Some(i) = unsafe { t.fatia::<u64>() }.iter().position(|&x| x == no) {
+        t.remove::<u64>(i);
+    }
+    comum::solta(no, size_of::<No>());
+}
+
+/// Tira os donos que morreram sem avisar (SIGKILL) e apaga o que sobrou sem ninguém.
+pub fn varre() {
+    let _t = comum::trava();
+    let mut vivos = arvore::pids();
+    vivos.push(eu());
+    // SAFETY: o vetor de nós é de u64; a cópia permite apagar durante o laço.
+    let lista = unsafe { todos().fatia::<u64>() }.to_vec();
+    for no in lista {
+        // SAFETY: nó da lista.
+        sai(&mut unsafe { &mut *(no as *mut No) }.donos, |p| {
+            vivos.contains(&p)
+        });
+        talvez_apaga(no);
+    }
+}
+
+/// No pai, logo depois do fork e ainda na trava: o filho passa a segurar o que herdou (arquivos
+/// abertos, seções e posições). Os handles herdados têm no filho o mesmo valor que têm aqui.
+pub fn pro_filho(filho: u32) {
+    let _t = comum::trava();
+    let abertos: Vec<u64> = nos()
+        .iter()
+        .filter(|(_, w)| w.strong_count() > 0)
+        .map(|(&no, _)| no)
+        .collect();
+    // SAFETY: o vetor de nós é de u64.
+    for &no in unsafe { todos().fatia::<u64>() }.iter() {
+        // SAFETY: nó da lista.
+        let n = unsafe { &mut *(no as *mut No) };
+        // Um processo morto pode ter tido o mesmo pid.
+        sai(&mut n.donos, |p| p != filho);
+        if abertos.contains(&no) {
+            entra(&mut n.donos, filho);
+        }
+        // SAFETY: vetor de Seg.
+        for s in unsafe { n.segs.fatia::<Seg>() } {
+            let mut i = s.copias.len();
+            while i > 0 {
+                i -= 1;
+                // SAFETY: vetor de (pid, handle).
+                if unsafe { s.copias.fatia::<(u32, u32)>() }[i].0 == filho {
+                    s.copias.remove::<(u32, u32)>(i);
+                }
+            }
+            // SAFETY: idem.
+            let meu = unsafe { s.copias.fatia::<(u32, u32)>() }
+                .iter()
+                .find(|c| c.0 == eu())
+                .map(|c| c.1);
+            if let Some(h) = meu {
+                s.copias.empurra((filho, h)).expect("memoria comum");
+            }
+        }
+    }
+    cursor::pro_filho(filho);
+}
+
+static PROXIMO: AtomicU64 = AtomicU64::new(1);
+
+/// Número único na árvore (inodes e segmentos).
+fn novo_id() -> u64 {
+    (u64::from(eu()) << 32) | PROXIMO.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Divide [off, off+n) pelos segmentos: (índice, deslocamento dentro do segmento, bytes).
@@ -130,67 +322,228 @@ fn pedacos(passo: u64, off: u64, n: u64) -> impl Iterator<Item = (usize, u64, u6
     })
 }
 
+/// Segmento `i` (que existe) como este processo o vê, abrindo-o na primeira vez.
+fn local<'a>(n: &mut No, l: &'a mut Vec<Option<Local>>, i: usize) -> Result<&'a Local, i64> {
+    // SAFETY: vetor de Seg; `i` existe.
+    let s = unsafe { n.segs.fatia::<Seg>() }[i];
+    if l.len() <= i {
+        l.resize_with(i + 1, || None);
+    }
+    if l[i].as_ref().is_none_or(|x| x.id != s.id) {
+        // SAFETY: vetor de (pid, handle).
+        let h = unsafe { s.copias.fatia::<(u32, u32)>() }
+            .iter()
+            .find(|c| c.0 == eu())
+            .ok_or(-ENOMEM)?
+            .1;
+        let sec = section::duplica_local(h)?;
+        let View { base, .. } = section::map(&sec, 0, n.passo, PAGE_READWRITE, None)?;
+        l[i] = Some(Local {
+            id: s.id,
+            sec: Arc::new(sec),
+            view: base,
+        });
+    }
+    Ok(l[i].as_ref().expect("segmento aberto acima"))
+}
+
+/// Cria o segmento `i`, se for buraco.
+fn cria_seg(n: &mut No, i: usize) -> Result<(), i64> {
+    // SAFETY: vetor de Seg; `i` existe.
+    let s = &mut unsafe { n.segs.fatia::<Seg>() }[i];
+    if s.id != 0 {
+        return Ok(());
+    }
+    let sec = section::create_reserve(n.passo)?;
+    distribui(&sec, &mut s.copias);
+    s.id = novo_id();
+    s.com = 0;
+    Ok(())
+}
+
+/// Commit até `ate` bytes do segmento (nunca reduz).
+fn commita(n: &mut No, l: &mut Vec<Option<Local>>, i: usize, ate: u64) -> Result<(), i64> {
+    let view = local(n, l, i)?.view;
+    // SAFETY: vetor de Seg; `i` existe.
+    let s = &mut unsafe { n.segs.fatia::<Seg>() }[i];
+    if ate > s.com {
+        section::commit(view + s.com, ate - s.com)?;
+        s.com = ate;
+    }
+    Ok(())
+}
+
+/// Troca o segmento `i` por um com só os `fica` primeiros bytes.
+fn refaz_segmento(n: &mut No, l: &mut Vec<Option<Local>>, i: usize, fica: u64) -> Result<(), i64> {
+    local(n, l, i)?;
+    let velho = l[i].take().expect("segmento aberto");
+    // SAFETY: vetor de Seg; `i` existe.
+    let mut antigo = unsafe { n.segs.fatia::<Seg>() }[i];
+    // SAFETY: idem.
+    (unsafe { n.segs.fatia::<Seg>() })[i] = Seg {
+        id: 0,
+        com: 0,
+        copias: Vetor::VAZIO,
+    };
+    cria_seg(n, i)?;
+    commita(n, l, i, fica.next_multiple_of(PAGE))?;
+    let novo = local(n, l, i)?.view;
+    // SAFETY: [0, fica) está commitado nos dois segmentos, que são distintos.
+    unsafe {
+        std::ptr::copy_nonoverlapping(velho.view as *const u8, novo as *mut u8, fica as usize);
+    }
+    solta_seg(&mut antigo);
+    Ok(())
+}
+
+/// Mantém só os `fica` primeiros bytes do segmento `i`. O commit de uma seção só volta quando ela
+/// é fechada: se há o que devolver, o começo é copiado para um segmento novo.
+fn corta_segmento(n: &mut No, l: &mut Vec<Option<Local>>, i: usize, fica: u64) -> Result<(), i64> {
+    let paginas = fica.next_multiple_of(PAGE);
+    // SAFETY: vetor de Seg; `i` existe.
+    let com = unsafe { n.segs.fatia::<Seg>() }[i].com;
+    // Só compensa copiar se a sobra passa de um grão. As views de quem mapeou o arquivo não
+    // passam do fim dele: `mm` as refaz depois da syscall.
+    if com >= paginas + GRAN && !partilhado(n) {
+        refaz_segmento(n, l, i, fica)?;
+    } else if com > fica {
+        zera(n, l, i, fica, com)?;
+    }
+    Ok(())
+}
+
 impl RamNode {
     pub fn new() -> Arc<RamNode> {
-        RamNode::com_passo(passo_configurado())
+        RamNode::cria(S_IFREG | 0o644, passo_configurado())
     }
 
+    /// Arquivo, diretório ou link, conforme o tipo em `mode`. Sem nome ainda.
+    pub fn novo(mode: u32) -> Arc<RamNode> {
+        RamNode::cria(mode, passo_configurado())
+    }
+
+    #[cfg(test)]
     fn com_passo(passo: u64) -> Arc<RamNode> {
-        Arc::new(RamNode {
-            meta: Meta::novo(S_IFREG | 0o644),
-            passo,
-            d: Mutex::new(Data {
-                segs: Vec::new(),
-                len: 0,
-            }),
-        })
+        RamNode::cria(S_IFREG | 0o644, passo)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Data> {
-        self.d.lock().expect("mutex de arquivo em RAM envenenado")
+    fn cria(mode: u32, passo: u64) -> Arc<RamNode> {
+        let _t = comum::trava();
+        let no = comum::aloca(size_of::<No>()).expect("memoria comum do temp FS esgotada");
+        let ino = novo_id();
+        // SAFETY: bloco novo, zerado (vetores vazios).
+        unsafe {
+            let n = &mut *(no as *mut No);
+            n.ino = ino;
+            n.attr = Attr::novo(mode);
+            n.passo = passo;
+        }
+        todos().empurra(no).expect("memoria comum");
+        RamNode::local(no, ino)
+    }
+
+    fn local(no: u64, ino: u64) -> Arc<RamNode> {
+        // SAFETY: nó vivo; quem chama tem a trava.
+        entra(&mut unsafe { &mut *(no as *mut No) }.donos, eu());
+        let r = Arc::new(RamNode {
+            no,
+            meta: Meta::de(ino, no + std::mem::offset_of!(No, attr) as u64),
+            local: Mutex::default(),
+        });
+        nos().insert(no, Arc::downgrade(&r));
+        r
+    }
+
+    /// O arquivo do endereço `no`, que o espaço de nomes guarda. Com a trava tomada.
+    fn abre(no: u64) -> Arc<RamNode> {
+        let aberto = nos().get(&no).and_then(Weak::upgrade);
+        // SAFETY: o nó está no espaço de nomes.
+        aberto.unwrap_or_else(|| RamNode::local(no, unsafe { (*(no as *const No)).ino }))
+    }
+
+    /// Roda `f` com o nó e os segmentos deste processo, na trava da árvore.
+    fn com<R>(&self, f: impl FnOnce(&mut No, &mut Vec<Option<Local>>) -> R) -> R {
+        let _t = comum::trava();
+        let mut local = self
+            .local
+            .lock()
+            .expect("mutex de arquivo em RAM envenenado");
+        // SAFETY: o nó vive enquanto este processo constar nos donos.
+        f(unsafe { &mut *(self.no as *mut No) }, &mut local)
+    }
+
+    /// Um nome a mais ou a menos (o espaço de nomes). Com a trava tomada.
+    fn nomeia(&self, mais: bool) {
+        self.com(|n, _| {
+            n.nomes = if mais { n.nomes + 1 } else { n.nomes - 1 };
+        });
+    }
+
+    /// Alvo do link simbólico.
+    pub fn alvo(&self) -> String {
+        // SAFETY: o vetor do alvo é de bytes.
+        self.com(|n, _| String::from_utf8_lossy(unsafe { n.alvo.fatia::<u8>() }).into_owned())
+    }
+
+    pub fn define_alvo(&self, alvo: &str) {
+        self.com(|n, _| {
+            for &b in alvo.as_bytes() {
+                n.alvo.empurra(b).expect("memoria comum");
+            }
+        });
     }
 
     /// Tamanho do arquivo em bytes.
     pub fn size(&self) -> u64 {
-        self.lock().len
+        self.com(|n, _| n.len)
     }
 
     /// Copia até `buf.len()` bytes a partir de `off`, limitado ao tamanho do arquivo.
     pub fn read_at(&self, off: u64, buf: &mut [u8]) -> usize {
-        let d = self.lock();
-        if off >= d.len {
-            return 0;
-        }
-        let n = buf.len().min((d.len - off) as usize);
-        let mut feito = 0usize;
-        for (i, dentro, take) in pedacos(self.passo, off, n as u64) {
-            let out = &mut buf[feito..feito + take as usize];
-            feito += take as usize;
-            let mut copia = 0usize;
-            if let Some(Some(s)) = d.segs.get(i) {
-                // Só o trecho commitado é lido; o resto é zero.
-                copia = s.com.saturating_sub(dentro).min(take) as usize;
-                // SAFETY: [dentro, dentro+copia) está commitado na view do segmento.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        (s.view + dentro) as *const u8,
-                        out.as_mut_ptr(),
-                        copia,
-                    );
-                }
+        self.com(|no, l| {
+            if off >= no.len {
+                return 0;
             }
-            out[copia..].fill(0);
-        }
-        n
+            let n = buf.len().min((no.len - off) as usize);
+            let mut feito = 0usize;
+            for (i, dentro, take) in pedacos(no.passo, off, n as u64) {
+                let out = &mut buf[feito..feito + take as usize];
+                feito += take as usize;
+                let mut copia = 0usize;
+                // SAFETY: vetor de Seg.
+                let s = unsafe { no.segs.fatia::<Seg>() }.get(i).copied();
+                if let Some(s) = s.filter(|s| s.id != 0)
+                    && let Ok(v) = local(no, l, i).map(|x| x.view)
+                {
+                    // Só o trecho commitado é lido; o resto é zero.
+                    copia = s.com.saturating_sub(dentro).min(take) as usize;
+                    // SAFETY: [dentro, dentro+copia) está commitado na view do segmento.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (v + dentro) as *const u8,
+                            out.as_mut_ptr(),
+                            copia,
+                        );
+                    }
+                }
+                out[copia..].fill(0);
+            }
+            n
+        })
     }
 
     /// Garante que o índice alcança a posição `i`.
-    fn alcanca(&self, d: &mut Data, i: u64) -> Result<(), i64> {
+    fn alcanca(n: &mut No, i: u64) -> Result<(), i64> {
         if i >= MAX_SEGMENTOS {
             return Err(-ENOMEM);
         }
-        if d.segs.len() <= i as usize {
-            d.segs.resize_with(i as usize + 1, || None);
+        while n.segs.len() <= i as usize {
+            let vazio = Seg {
+                id: 0,
+                com: 0,
+                copias: Vetor::VAZIO,
+            };
+            n.segs.empurra(vazio).ok_or(-ENOMEM)?;
         }
         Ok(())
     }
@@ -199,156 +552,152 @@ impl RamNode {
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<usize, i64> {
         let end = off.checked_add(data.len() as u64).ok_or(-ENOMEM)?;
         self.meta.tocado();
-        let mut d = self.lock();
-        if !data.is_empty() {
-            self.alcanca(&mut d, (end - 1) / self.passo)?;
-            // Toda a memória é obtida antes de gravar: a falha não deixa escrita pela metade.
-            for (i, dentro, take) in pedacos(self.passo, off, data.len() as u64) {
-                if d.segs[i].is_none() {
-                    d.segs[i] = Some(Segmento::novo(self.passo)?);
+        self.com(|n, l| {
+            if !data.is_empty() {
+                Self::alcanca(n, (end - 1) / n.passo)?;
+                // Toda a memória é obtida antes de gravar: a falha não deixa escrita pela metade.
+                for (i, dentro, take) in pedacos(n.passo, off, data.len() as u64) {
+                    cria_seg(n, i)?;
+                    // Commit em múltiplos de 64 KB (menos chamadas); na página exata quando
+                    // mapeado ou no começo do segmento, para arquivo pequeno não cobrar 64 KB.
+                    let mapeado = Arc::strong_count(&local(n, l, i)?.sec) > 1;
+                    let pequeno = dentro + take <= GRAN;
+                    let grao = if pequeno || mapeado { PAGE } else { GRAN };
+                    commita(n, l, i, (dentro + take).next_multiple_of(grao).min(n.passo))?;
                 }
-                let s = d.segs[i].as_mut().expect("segmento recem-criado");
-                // Commit em múltiplos de 64 KB (menos chamadas); na página exata quando mapeado ou
-                // no começo do segmento, para arquivo pequeno não cobrar 64 KB.
-                let pequeno = dentro + take <= GRAN;
-                let grao = if pequeno || s.mapeado() { PAGE } else { GRAN };
-                s.commita((dentro + take).next_multiple_of(grao).min(self.passo))?;
             }
-        }
-        let mut feito = 0usize;
-        for (i, dentro, take) in pedacos(self.passo, off, data.len() as u64) {
-            let src = &data[feito..feito + take as usize];
-            feito += take as usize;
-            let s = d.segs[i].as_ref().expect("segmento criado acima");
-            // SAFETY: [dentro, dentro+take) foi commitado acima na view do segmento. `src` pode ser
-            // um mapeamento do próprio arquivo, por isso `copy` e não `copy_nonoverlapping`.
-            unsafe {
-                std::ptr::copy(src.as_ptr(), (s.view + dentro) as *mut u8, src.len());
+            let mut feito = 0usize;
+            for (i, dentro, take) in pedacos(n.passo, off, data.len() as u64) {
+                let src = &data[feito..feito + take as usize];
+                feito += take as usize;
+                let v = local(n, l, i)?.view;
+                // SAFETY: [dentro, dentro+take) foi commitado acima na view do segmento. `src`
+                // pode ser um mapeamento do próprio arquivo, por isso `copy`.
+                unsafe {
+                    std::ptr::copy(src.as_ptr(), (v + dentro) as *mut u8, src.len());
+                }
             }
-        }
-        d.len = d.len.max(end);
-        Ok(data.len())
+            n.len = n.len.max(end);
+            Ok(data.len())
+        })
     }
 
     /// Define o tamanho: encolhe (devolvendo a memória cortada) ou estende com zeros. Como no
     /// Linux, o que fica além do fim deixa de existir mesmo para quem tem o arquivo mapeado.
     pub fn set_len(&self, new_len: u64) -> Result<(), i64> {
         self.meta.tocado();
-        let mut d = self.lock();
-        let len = d.len;
-        if new_len < len {
-            for i in (new_len / self.passo) as usize..d.segs.len() {
-                if d.segs[i].is_none() {
-                    continue;
+        self.com(|n, l| {
+            if new_len < n.len {
+                for i in (new_len / n.passo) as usize..n.segs.len() {
+                    // SAFETY: vetor de Seg.
+                    if unsafe { n.segs.fatia::<Seg>() }[i].id == 0 {
+                        continue;
+                    }
+                    let ini = i as u64 * n.passo;
+                    if ini >= new_len && !partilhado(n) {
+                        // SAFETY: idem.
+                        solta_seg(&mut unsafe { n.segs.fatia::<Seg>() }[i]);
+                        if let Some(x) = l.get_mut(i) {
+                            *x = None;
+                        }
+                    } else {
+                        corta_segmento(n, l, i, new_len.saturating_sub(ini))?;
+                    }
                 }
-                let ini = i as u64 * self.passo;
-                if ini >= new_len {
-                    d.segs[i] = None;
-                } else {
-                    self.corta_segmento(&mut d, i, new_len - ini)?;
+                // SAFETY: idem.
+                while unsafe { n.segs.fatia::<Seg>() }
+                    .last()
+                    .is_some_and(|s| s.id == 0)
+                {
+                    n.segs.remove::<Seg>(n.segs.len() - 1);
                 }
             }
-            while d.segs.last().is_some_and(|s| s.is_none()) {
-                d.segs.pop();
-            }
-        }
-        d.len = new_len;
-        Ok(())
-    }
-
-    /// Troca o segmento `i` por um com só os `fica` primeiros bytes, nos mesmos endereços.
-    fn refaz_segmento(&self, d: &mut Data, i: usize, fica: u64) -> Result<(), i64> {
-        let mut novo = Segmento::novo(self.passo)?;
-        novo.commita(fica.next_multiple_of(PAGE))?;
-        let velho = d.segs[i].as_ref().expect("segmento existente");
-        // SAFETY: [0, fica) está commitado nos dois segmentos, que são distintos.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                velho.view as *const u8,
-                novo.view as *mut u8,
-                fica as usize,
-            );
-        }
-        d.segs[i] = Some(novo);
-        Ok(())
-    }
-
-    /// Mantém só os `fica` primeiros bytes do segmento `i`. O commit de uma seção só volta quando
-    /// ela é fechada: se há o que devolver, o começo é copiado para um segmento novo.
-    fn corta_segmento(&self, d: &mut Data, i: usize, fica: u64) -> Result<(), i64> {
-        let paginas = fica.next_multiple_of(PAGE);
-        let s = d.segs[i].as_mut().expect("segmento existente");
-        // Só compensa copiar se a sobra passa de um grão. As views de quem mapeou o arquivo não
-        // passam do fim dele: `mm` as refaz depois da syscall.
-        if s.com >= paginas + GRAN {
-            self.refaz_segmento(d, i, fica)?;
-        } else if s.com > fica {
-            // SAFETY: [fica, com) está commitado na view do segmento.
-            unsafe {
-                std::ptr::write_bytes((s.view + fica) as *mut u8, 0, (s.com - fica) as usize);
-            }
-        }
-        Ok(())
+            n.len = new_len;
+            Ok(())
+        })
     }
 
     /// `fallocate(PUNCH_HOLE)`: zera [off, off+n) sem mudar o tamanho e devolve a memória.
     pub fn fura(&self, off: u64, n: u64) -> Result<(), i64> {
         self.meta.tocado();
-        let mut d = self.lock();
-        let len = d.len;
-        let fim = off.saturating_add(n).min(len);
-        if off >= fim {
-            return Ok(());
-        }
-        for i in (off / self.passo) as usize..d.segs.len() {
-            let ini = i as u64 * self.passo;
-            if ini >= fim {
-                break;
+        self.com(|no, l| {
+            let len = no.len;
+            let fim = off.saturating_add(n).min(len);
+            if off >= fim {
+                return Ok(());
             }
-            if d.segs[i].is_none() {
-                continue;
+            for i in (off / no.passo) as usize..no.segs.len() {
+                let ini = i as u64 * no.passo;
+                if ini >= fim {
+                    break;
+                }
+                // SAFETY: vetor de Seg.
+                let s = unsafe { no.segs.fatia::<Seg>() }[i];
+                if s.id == 0 {
+                    continue;
+                }
+                if off <= ini && fim >= (ini + no.passo).min(len) && !partilhado(no) {
+                    // SAFETY: idem.
+                    solta_seg(&mut unsafe { no.segs.fatia::<Seg>() }[i]);
+                    if let Some(x) = l.get_mut(i) {
+                        *x = None;
+                    }
+                    continue;
+                }
+                zera(no, l, i, off.saturating_sub(ini), fim - ini)?;
             }
-            if off <= ini && fim >= (ini + self.passo).min(len) {
-                d.segs[i] = None;
-                continue;
-            }
-            let s = d.segs[i].as_ref().expect("segmento existente");
-            let a = off.saturating_sub(ini).min(s.com);
-            let b = (fim - ini).min(s.com);
-            // SAFETY: [a, b) está commitado na view do segmento.
-            unsafe { std::ptr::write_bytes((s.view + a) as *mut u8, 0, (b - a) as usize) };
-            section::descarta(s.view + a, b - a);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Seção e deslocamento que mostram o arquivo a partir de `off` (múltiplo de página), e quantos
     /// bytes de endereço seguem nela. `None`: além do fim do arquivo.
     pub fn trecho(&self, off: u64) -> Result<Option<(Arc<Section>, u64, u64)>, i64> {
-        let mut d = self.lock();
-        if off >= d.len {
-            return Ok(None);
-        }
-        let (i, dentro) = (off / self.passo, off % self.passo);
-        self.alcanca(&mut d, i)?;
-        let usado = (d.len - i * self.passo)
-            .min(self.passo)
-            .next_multiple_of(PAGE);
-        let i = i as usize;
-        if d.segs[i].is_none() {
-            d.segs[i] = Some(Segmento::novo(self.passo)?);
-        }
-        let s = d.segs[i].as_mut().expect("segmento recem-criado");
-        s.commita(usado)?;
-        Ok(Some((Arc::clone(&s.sec), dentro, usado - dentro)))
+        self.com(|n, l| {
+            if off >= n.len {
+                return Ok(None);
+            }
+            let (i, dentro) = (off / n.passo, off % n.passo);
+            Self::alcanca(n, i)?;
+            let usado = (n.len - i * n.passo).min(n.passo).next_multiple_of(PAGE);
+            let i = i as usize;
+            cria_seg(n, i)?;
+            commita(n, l, i, usado)?;
+            Ok(Some((
+                Arc::clone(&local(n, l, i)?.sec),
+                dentro,
+                usado - dentro,
+            )))
+        })
     }
 
     /// Uma view de `len` bytes em `off` sobre `sec` ainda mostra este arquivo?
     pub fn mostra(&self, off: u64, len: u64, sec: &Arc<Section>) -> bool {
-        let d = self.lock();
-        off + len <= d.len.next_multiple_of(PAGE)
-            && matches!(d.segs.get((off / self.passo) as usize),
-                Some(Some(s)) if Arc::ptr_eq(&s.sec, sec))
+        self.com(|n, l| {
+            let i = (off / n.passo) as usize;
+            // SAFETY: vetor de Seg.
+            let atual = unsafe { n.segs.fatia::<Seg>() }.get(i).map_or(0, |s| s.id);
+            off + len <= n.len.next_multiple_of(PAGE)
+                && matches!(l.get(i), Some(Some(x)) if x.id == atual && Arc::ptr_eq(&x.sec, sec))
+        })
+    }
+}
+
+impl Drop for RamNode {
+    fn drop(&mut self) {
+        let _t = comum::trava();
+        let mut mapa = nos();
+        // Outro `RamNode` do mesmo arquivo pode ter nascido enquanto este morria.
+        if mapa.get(&self.no).is_some_and(|w| w.strong_count() > 0) {
+            return;
+        }
+        mapa.remove(&self.no);
+        drop(mapa);
+        // SAFETY: nó vivo: este processo ainda consta nos donos.
+        sai(&mut unsafe { &mut *(self.no as *mut No) }.donos, |p| {
+            p != eu()
+        });
+        talvez_apaga(self.no);
     }
 }
 
@@ -477,12 +826,12 @@ mod testes {
     fn crescer_nao_move_nem_recria_o_que_ja_existe() {
         let n = RamNode::com_passo(GRAN);
         n.write_at(0, &[1u8; 4]).unwrap();
-        let antes = n.lock().segs[0].as_ref().map(|s| s.view);
+        let antes = n.com(|no, l| local(no, l, 0).map(|x| x.view));
         for i in 1..200u64 {
             n.write_at(i * GRAN, &[2u8; 4]).unwrap();
         }
-        assert_eq!(n.lock().segs[0].as_ref().map(|s| s.view), antes);
-        assert_eq!(n.lock().segs.len(), 200);
+        assert_eq!(n.com(|no, l| local(no, l, 0).map(|x| x.view)), antes);
+        assert_eq!(n.com(|no, _| no.segs.len()), 200);
     }
 
     #[test]
@@ -518,17 +867,10 @@ mod testes {
             n.set_len(1 << 20).unwrap();
             mm::acompanha();
             // SAFETY: mesma faixa de antes, ainda mapeada.
-            assert!(
-                unsafe { mem(m, 1 << 20) }[10..]
-                    .iter()
-                    .all(|&b| b == 0)
-            );
+            assert!(unsafe { mem(m, 1 << 20) }[10..].iter().all(|&b| b == 0));
             n.write_at(900 << 10, b"depois").unwrap();
             // SAFETY: idem.
-            assert_eq!(
-                &unsafe { mem(m, 1 << 20) }[900 << 10..][..6],
-                b"depois"
-            );
+            assert_eq!(&unsafe { mem(m, 1 << 20) }[900 << 10..][..6], b"depois");
             assert_eq!(mm::munmap(m, 1 << 20), 0);
         }
     }
@@ -556,7 +898,7 @@ mod testes {
             let m = mm::mapeia_no(&n, 0, 1 << 20);
             n.set_len(0).unwrap();
             mm::acompanha();
-            assert!(n.lock().segs.is_empty(), "nada sobra no índice");
+            assert_eq!(n.com(|no, _| no.segs.len()), 0, "nada sobra no índice");
             assert!(!acessivel(m), "nem no mapa");
             n.write_at(0, &padrao(300 << 10, 8)).unwrap();
             // SAFETY: faixa mapeada; o arquivo voltou a 300 KB.
@@ -569,11 +911,7 @@ mod testes {
             n.set_len(1 << 20).unwrap();
             mm::acompanha();
             // SAFETY: o arquivo tem o tamanho da faixa mapeada.
-            assert!(
-                unsafe { mem(m, 1 << 20) }[5000..]
-                    .iter()
-                    .all(|&b| b == 0)
-            );
+            assert!(unsafe { mem(m, 1 << 20) }[5000..].iter().all(|&b| b == 0));
         }
     }
 
@@ -596,7 +934,7 @@ mod testes {
             assert_eq!(mm::munmap(m, 700 << 10), 0);
             n.fura(0, 700 << 10).unwrap();
             assert!(
-                n.lock().segs.iter().all(Option::is_none),
+                n.com(|no, _| unsafe { no.segs.fatia::<Seg>() }.iter().all(|s| s.id == 0)),
                 "sem mapa, tudo é solto"
             );
         }

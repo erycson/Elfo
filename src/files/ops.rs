@@ -20,7 +20,7 @@ fn alvo_do_link(t: &Table, guest: &str) -> Option<String> {
     }
     if let Some(key) = ram_key(t, guest) {
         return match t.ram.get(&key) {
-            Some(RamEntry::Link(_, alvo)) => Some(alvo.clone()),
+            Some(RamEntry::Link(_, alvo)) => Some(alvo),
             _ => None,
         };
     }
@@ -145,8 +145,8 @@ pub fn stat_guest(guest: &str) -> Result<Stat, i64> {
         if let Some(key) = ram_key(t, guest) {
             return match t.ram.get(&key) {
                 Some(RamEntry::File(n)) => Ok(n.meta.stat(n.size())),
-                Some(RamEntry::Dir(m)) => Ok(m.stat(4096)),
-                Some(RamEntry::Link(m, alvo)) => Ok(m.stat(alvo.len() as u64)),
+                Some(RamEntry::Dir(m)) => Ok(m.meta.stat(4096)),
+                Some(RamEntry::Link(m, alvo)) => Ok(m.meta.stat(alvo.len() as u64)),
                 None => Err(-ENOENT),
             };
         }
@@ -208,7 +208,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                 }
                 exige_pai(t, &key)?;
                 t.ram
-                    .insert(key, RamEntry::Dir(Arc::new(Meta::novo(S_IFDIR | mode))));
+                    .insert(key, RamEntry::Dir(RamNode::novo(S_IFDIR | mode)));
                 return Ok(());
             }
             let p = resolve(&t.root, g)?;
@@ -223,10 +223,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
 
 fn tem_filhos(t: &Table, key: &str) -> bool {
     let prefixo = format!("{key}/");
-    t.ram
-        .range(prefixo.clone()..)
-        .next()
-        .is_some_and(|(k, _)| k.starts_with(&prefixo))
+    !t.ram.caminhos(&prefixo).is_empty()
 }
 
 /// unlink (`dir` falso) e rmdir (`dir` verdadeiro).
@@ -316,12 +313,12 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, sem_substituir: bool) -> Result<(
         Some(e) => matches!(e, RamEntry::Dir(_)),
     };
     exige_pai(t, b)?;
-    if let Some(alvo) = t.ram.get(b) {
+    if let Some(alvo) = &t.ram.get(b) {
         if sem_substituir {
             return Err(-EEXIST);
         }
         if let (Some(RamEntry::File(x)), RamEntry::File(y)) = (t.ram.get(a), alvo)
-            && Arc::ptr_eq(x, y)
+            && Arc::ptr_eq(&x, y)
         {
             return Ok(());
         }
@@ -336,12 +333,7 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, sem_substituir: bool) -> Result<(
         }
     }
     let prefixo = format!("{a}/");
-    let filhos: Vec<String> = t
-        .ram
-        .range(prefixo.clone()..)
-        .map(|(k, _)| k.clone())
-        .take_while(|k| k.starts_with(&prefixo))
-        .collect();
+    let filhos = t.ram.caminhos(&prefixo);
     for k in filhos.into_iter().chain([a.to_string()]) {
         if let Some(e) = t.ram.remove(&k) {
             t.ram.insert(format!("{b}{}", &k[a.len()..]), e);
@@ -359,7 +351,7 @@ pub fn link(de_fd: u64, de: &str, para_fd: u64, para: &str) -> Result<(), i64> {
     with(|t| match (ram_key(t, &origem), ram_key(t, &destino)) {
         (Some(a), Some(b)) => {
             let n = match t.ram.get(&a) {
-                Some(RamEntry::File(n)) => Arc::clone(n),
+                Some(RamEntry::File(n)) => n,
                 Some(RamEntry::Dir(_)) => return Err(-EPERM),
                 // Um link simbólico não é duplicado: o inode é do próprio link.
                 Some(RamEntry::Link(..)) => return Err(-EPERM),
@@ -397,7 +389,8 @@ pub fn symlink(alvo: &str, dirfd: u64, path: &str) -> Result<(), i64> {
                     return Err(-EEXIST);
                 }
                 exige_pai(t, &key)?;
-                let m = Arc::new(Meta::novo(S_IFLNK | 0o777));
+                let m = RamNode::novo(S_IFLNK | 0o777);
+                m.define_alvo(alvo);
                 t.ram.insert(key, RamEntry::Link(m, alvo.to_string()));
                 return Ok(());
             }
@@ -459,7 +452,7 @@ fn muda_guest(g: &str, muda: Muda) -> Result<(), i64> {
                     Ok(())
                 }
                 Some(RamEntry::Dir(m) | RamEntry::Link(m, _)) => {
-                    muda_meta(m, muda);
+                    muda_meta(&m.meta, muda);
                     Ok(())
                 }
                 None => Err(-ENOENT),
@@ -533,7 +526,7 @@ pub fn truncate_path(path: &str, len: u64) -> Result<(), i64> {
         let alvo = with(|t| {
             if let Some(key) = ram_key(t, g) {
                 return match t.ram.get(&key) {
-                    Some(RamEntry::File(n)) => Ok(Ok(Arc::clone(n))),
+                    Some(RamEntry::File(n)) => Ok(Ok(n)),
                     Some(RamEntry::Dir(_)) => Err(-EISDIR),
                     _ => Err(-ENOENT),
                 };
