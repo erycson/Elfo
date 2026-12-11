@@ -105,19 +105,21 @@ O que foi feito, com as chamadas NT diretas (`NtCreateSection`, `NtMapViewOfSect
 
 - Arquivo em RAM (`ELFO_TMPFS`) é um índice (vetor) de segmentos, cada um uma seção de paginação do NT só reservada (`SEC_RESERVE`), com commit conforme o arquivo cresce (`src/ram.rs`). Crescer nunca copia nem troca seção. `read`/`write` e `mmap(MAP_SHARED)` usam as mesmas páginas. Ver `docs/ram-blocos.md`.
 - `mmap(MAP_SHARED)` de arquivo do disco é view da seção do próprio arquivo (`NtCreateSection` com o handle). A escrita pelo ponteiro vai ao arquivo; `msync` chama `NtFlushVirtualMemory`. Não há cópia nem writeback simulado.
-- `mmap` sem endereço fixo escolhe o endereço ao sistema; o deslocamento da view fica alinhado a 64 KB (granularidade do NT) e o endereço do convidado soma o resto.
+- A arena é um placeholder do NT fatiado em páginas de 4 KB: view de arquivo e memória privada ficam lado a lado, com endereço e deslocamento múltiplos de 4 KB, como no Linux (`src/mm.rs`).
 - Tamanho do segmento (passo de crescimento): `ELFO_CRESCE` = `kb:N`, `mb:N` ou `gb:N`, padrão `mb:2`. `mmap` compartilhado monta uma faixa contínua com os segmentos (placeholders do NT), inclusive além do fim do arquivo, e o ponteiro continua valendo enquanto o arquivo cresce.
 - A memória volta quando o Linux a devolveria: `unlink` + último `close`/`munmap`; `ftruncate` que encolhe (mesmo com `mmap` aberto: o segmento cortado é solto, o acesso além do fim falha, e outro entra no mesmo endereço se o arquivo crescer); `fallocate(PUNCH_HOLE)`; `madvise(DONTNEED/FREE/REMOVE)`.
-- `munmap` de parte de uma view devolve memória e endereço dos blocos de 64 KB inteiros que saíram; o resto do trecho fica inacessível (vale para disco e RAM).
+- `munmap` de parte de um mapeamento devolve o trecho página por página (disco, RAM e anônimo).
 - Status NT é traduzido para errno do Linux em `section::errno_of` (ENOMEM, EINVAL, EACCES, EBADF; o resto vira EIO).
 - Medido: `file_put_contents` ×2000 com arquivo em RAM = 1 ms; no disco (NTFS) = 149 ms; Kiri tmpfs = 3 ms. CPU, chamadas e syscalls não mudaram.
 
-Diferenças do Linux, documentadas:
+Como o comportamento do Linux é reproduzido:
 
-- `MAP_PRIVATE` e arquivo com `PROT_EXEC` sem endereço fixo vão para a arena como cópia privada. Não é view por restrição do NT, medida em `section::tests::view_exige_enderecamento_de_64k`: a view só entra em endereço múltiplo de 64 KB, e o deslocamento no arquivo tem de bater com o endereço módulo 64 KB. O musl reserva o bloco da biblioteca com `mmap` privado e depois põe cada segmento com `MAP_FIXED` dentro dele; esses segmentos não respeitam 64 KB, então a cópia é o caminho nativo que funciona. Uma view copy-on-write para esse caso quebrou o PHP (`MAP_FIXED fora da arena`) e foi revertida. Diferença: mudanças no arquivo depois do mapeamento não aparecem na cópia (no Linux aparecem nas páginas ainda não copiadas).
-- `MAP_FIXED` compartilhado dentro da arena vira view de verdade: o loader solta aquele trecho da reserva (`NtFreeVirtualMemory` aceita soltar um pedaço do meio), põe a view ali e devolve o trecho à arena quando ela sai. Como a arena passa a ter várias reservas, commit, decommit e proteção andam região por região. Limites, todos do NT: com escrita, endereço e deslocamento têm de ser múltiplos de 64 KB (senão `ENOMEM`, com aviso no log); um `MAP_FIXED` que cortaria uma view fora de 64 KB é recusado sem tocar nela; só leitura fora de 64 KB vira cópia privada, e `mprotect` para escrita nela devolve `EACCES`.
-- Páginas inteiras além do fim do arquivo não ganham view (acesso falha, como o `SIGBUS` do Linux), e ganham quando o arquivo cresce. A view do disco acompanha o tamanho depois das syscalls do próprio convidado (`write`, `ftruncate`, `fallocate`, `open` com `O_TRUNC` etc.); mudança de tamanho feita por outro processo do Windows não é percebida. A última página parcial lê zero além do EOF.
-- Entre desmapear e remapear uma view de RAM no crescimento, o convidado não roda. Com uma thread só isso não se vê; com threads (degrau 9) entra o placeholder.
+- `MAP_SHARED` e `MAP_PRIVATE` de arquivo são views em qualquer página; o privado é cópia-na-escrita (`PAGE_WRITECOPY`). `PROT_EXEC` e arquivo gerado (`/proc`) são cópia privada, porque o código é reescrito antes de rodar.
+- Páginas além do fim do arquivo ficam sem view (o acesso falha, como o `SIGBUS`). Quando o arquivo cresce, a view é montada na falha de acesso (VEH) ou antes de o buffer ir para o kernel, inclusive se quem cresceu o arquivo foi outro processo do Windows. Quando o convidado o encolhe, as views são ajustadas depois da syscall.
+- O Windows recusa cortar um arquivo mapeado: o loader solta as views, repete a operação e as repõe, preservando as páginas privadas já copiadas.
+- `mremap` respeita `MREMAP_MAYMOVE` e `MREMAP_FIXED`; sem `MAYMOVE` e sem espaço devolve `ENOMEM` (é como o musl mede a pilha).
+
+A anotação anterior de que o NT só aceitava views em múltiplos de 64 KB valia para `NtMapViewOfSection` comum; sobre placeholder (`MEM_REPLACE_PLACEHOLDER`) a granulação é de 4 KB (`section::tests::placeholder_aceita_view_e_memoria_privada_em_4k`).
 
 Controle entre processos (degrau 11): a seção recebe nome, e o loader controla o acesso dentro da memória dele.
 
@@ -192,7 +194,7 @@ Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs
 - Sinais: entrega não implementada (sigaction/sigprocmask são stubs).
 - Entropia de AT_RANDOM fraca.
 - A pilha de guest roda com o VEH no mesmo stack.
-- `MAP_FIXED` compartilhado com escrita exige endereço e deslocamento múltiplos de 64 KB (ver degrau 15).
+- Arquivo mapeado não pode ser cortado por um processo de fora do loader enquanto a view existe (o Windows recusa a operação a quem tenta).
 
 
 ### Benchmark de arquivo: disco x RAM x tmpfs (pós degrau 8b)

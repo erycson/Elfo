@@ -381,8 +381,8 @@ fn instalar(tramps: &[Tramp], fim: u64) -> bool {
 
 /// Bloco de `len` bytes commitado em RW ao alcance de todos os `ips` e perto de `fim`.
 fn alocar_bloco(len: u64, ips: &[u64], fim: u64) -> Option<u64> {
-    // 1) Arena: a reserva é um bump após a última região, então fica colada no código.
-    if let Ok(at) = mm::reserve(len)
+    // 1) Arena: o primeiro espaço livre depois do código, para o salto alcançar.
+    if let Ok(at) = mm::reserve_perto(len, fim)
         && ao_alcance(at, ips)
         && mm::commit_rw(at, len).is_ok()
     {

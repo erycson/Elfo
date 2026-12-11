@@ -538,7 +538,7 @@ pub fn truncate_path(path: &str, len: u64) -> Result<(), i64> {
             Err(p) => std::fs::OpenOptions::new()
                 .write(true)
                 .open(p)
-                .and_then(|f| crate::ram::com_disco_solto(|| f.set_len(len)))
+                .and_then(|f| crate::mm::com_disco_solto(|| f.set_len(len)))
                 .map_err(|e| io_errno(&e)),
         }
     })

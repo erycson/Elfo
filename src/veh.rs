@@ -11,6 +11,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
+const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const CONTINUE_SEARCH: i32 = 0;
 const CONTINUE_EXECUTION: i32 = -1;
 
@@ -42,6 +43,15 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             &mut *(*info).ContextRecord,
         )
     };
+    if code == EXCEPTION_ACCESS_VIOLATION {
+        // SAFETY: numa violação de acesso o segundo parâmetro é o endereço.
+        let addr = unsafe { (*(*info).ExceptionRecord).ExceptionInformation[1] } as u64;
+        return if crate::mm::falta(addr) {
+            CONTINUE_EXECUTION
+        } else {
+            CONTINUE_SEARCH
+        };
+    }
     if code != EXCEPTION_BREAKPOINT {
         return CONTINUE_SEARCH;
     }

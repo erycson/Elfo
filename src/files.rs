@@ -12,7 +12,7 @@ pub use meta::{Meta, S_IFDIR, S_IFMT, S_IFREG, Stat, Tempo};
 pub use trava::Donos;
 
 use crate::procfs;
-use crate::ram::{self, RamNode};
+use crate::ram::RamNode;
 use crate::sys::errno::*;
 use meta::S_IFCHR;
 use std::collections::BTreeMap;
@@ -454,7 +454,7 @@ fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     }
     if acc != 0 && flags & O_TRUNC != 0 && flags & O_APPEND != 0 {
         // A biblioteca padrão não aceita append com truncate numa só abertura.
-        ram::com_disco_solto(|| OpenOptions::new().write(true).truncate(true).open(path))?;
+        crate::mm::com_disco_solto(|| OpenOptions::new().write(true).truncate(true).open(path))?;
     }
     let mut o = OpenOptions::new();
     o.read(acc != O_WRONLY);
@@ -465,7 +465,7 @@ fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
             o.write(true).truncate(flags & O_TRUNC != 0);
         }
     }
-    ram::com_disco_solto(|| o.open(path))
+    crate::mm::com_disco_solto(|| o.open(path))
 }
 
 /// Abertura de um caminho em RAM (ver `ram_key`).
@@ -756,9 +756,9 @@ pub fn truncate(fd: u64, len: u64) -> i64 {
                 resolve(&raiz, name)
                     .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
                     .and_then(|p| OpenOptions::new().write(true).open(p))
-                    .and_then(|f| ram::com_disco_solto(|| f.set_len(len)))
+                    .and_then(|f| crate::mm::com_disco_solto(|| f.set_len(len)))
             } else {
-                ram::com_disco_solto(|| f.set_len(len))
+                crate::mm::com_disco_solto(|| f.set_len(len))
             };
             r.map_or_else(|e| io_errno(&e), |()| 0)
         }
@@ -823,7 +823,7 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
             ..
         } if fura => resolve(&raiz, name)
             .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
-            .and_then(|p| ram::com_disco_solto(|| disco::fura(&p, off, len)))
+            .and_then(|p| crate::mm::com_disco_solto(|| disco::fura(&p, off, len)))
             .map_or_else(|e| io_errno(&e), |()| 0),
         Fd::File {
             f, writable: true, ..
@@ -1055,7 +1055,7 @@ pub fn fura_mapeado(f: &File, off: u64, n: u64) -> Result<(), i64> {
     if n == 0 {
         return Ok(());
     }
-    ram::com_disco_solto(|| disco::fura_aberto(f, off, n)).map_err(|e| io_errno(&e))
+    crate::mm::com_disco_solto(|| disco::fura_aberto(f, off, n)).map_err(|e| io_errno(&e))
 }
 
 /// De onde veio uma cópia privada de arquivo. Vale depois do `close` do descritor, como o

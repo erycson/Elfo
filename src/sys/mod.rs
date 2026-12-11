@@ -199,22 +199,12 @@ pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
 
 fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
     let r = executa(nr, a);
-    // Arquivo do disco que muda de tamanho leva junto as views dele.
+    // Arquivo que encolhe leva junto as views dele (o que cresce é montado na falha de acesso).
     if matches!(
         nr,
-        SYS_WRITE
-            | SYS_PWRITE64
-            | SYS_WRITEV
-            | SYS_SENDFILE
-            | SYS_COPY_FILE_RANGE
-            | SYS_FALLOCATE
-            | SYS_FTRUNCATE
-            | SYS_TRUNCATE
-            | SYS_OPEN
-            | SYS_OPENAT
-            | SYS_CREAT
+        SYS_FALLOCATE | SYS_FTRUNCATE | SYS_TRUNCATE | SYS_OPEN | SYS_OPENAT | SYS_CREAT
     ) {
-        crate::ram::acompanha_disco();
+        crate::mm::acompanha();
     }
     r
 }
@@ -244,7 +234,7 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_GETRANDOM => proc::getrandom(a[0], a[1]),
         SYS_GETTID => proc::gettid(),
         SYS_READV => fs::readv(a[0], a[1], a[2]),
-        SYS_MREMAP => mm::mremap(a[0], a[1], a[2]),
+        SYS_MREMAP => mm::mremap(a[0], a[1], a[2], a[3], a[4]),
         SYS_DUP2 => fs::dup2(a[0], a[1]),
         SYS_DUP3 => fs::dup3(a[0], a[1]),
         SYS_GETCWD => fs::getcwd(a[0], a[1]),

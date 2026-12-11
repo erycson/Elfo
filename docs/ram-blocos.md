@@ -47,9 +47,7 @@ O kernel cobra a estrutura de cada seção reservada, cerca de passo/256 por arq
 
 Acesso além do fim do arquivo, a um trecho removido por `munmap` ou escrita em mapa só de leitura derruba o processo, como a falha de memória no Linux. O loader não entrega `SIGBUS`/`SIGSEGV` a um tratador do convidado.
 
-- `munmap` de um trecho devolve só os blocos de 64 KB inteiros; as sobras ficam inacessíveis, mas ocupam memória até o mapeamento sair.
-- A view de arquivo do disco só acompanha mudanças de tamanho feitas pelo próprio convidado.
-- `MAP_FIXED` compartilhado com escrita exige endereço e deslocamento múltiplos de 64 KB.
+- `munmap` de parte do mapeamento libera o endereço página por página; os dados continuam no arquivo, como no tmpfs.
 - Limite de 4 milhões de segmentos por arquivo (8 TB com `mb:2`).
 
 ## Fora desta mudança

@@ -198,6 +198,57 @@ static void anel(void) {
     OK(close(fd) == 0 && unlink("anel") == 0);
 }
 
+// Mapeamentos em páginas de 4 KB, como no Linux: sem blocos de 64 KB visíveis.
+static void paginas(void) {
+    const size_t g = 4096;
+    int fd = open("pg", O_RDWR | O_CREAT, 0600);
+    OK(fd >= 0 && ftruncate(fd, 4 * g) == 0);
+    OK(pwrite(fd, "um", 2, g) == 2 && pwrite(fd, "tres", 4, 3 * g) == 4);
+    char *base = mmap(0, 8 * g, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    OK(base != MAP_FAILED);
+
+    // Anel de uma página só, em duas posições seguidas.
+    volatile char *v = base + g;
+    OK(mmap(base + g, g, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, g) == base + g);
+    OK(mmap(base + 2 * g, g, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, g) == base + 2 * g);
+    OK(v[0] == 'u' && v[g] == 'u');
+    v[g - 1] = 'a';
+    OK(v[2 * g - 1] == 'a');
+    ERRO((long)mmap(base + g, g, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0),
+         EEXIST);
+    OK(munmap(base, 8 * g) == 0);
+
+    // Desmapear só o meio: as pontas continuam ligadas ao arquivo.
+    char *m = mmap(0, 4 * g, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    OK(m != MAP_FAILED);
+    OK(munmap(m + g, g) == 0);
+    m[0] = 'z';
+    m[3 * g] = 'T';
+    char lido[4] = {0};
+    OK(pread(fd, lido, 1, 0) == 1 && lido[0] == 'z');
+    OK(pread(fd, lido, 4, 3 * g) == 4 && memcmp(lido, "Tres", 4) == 0);
+    OK(mmap(m + g, g, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+            0) == m + g);
+    OK(m[g] == 0);
+    OK(munmap(m, 4 * g) == 0);
+
+    // Cópia privada a partir de uma página qualquer: a escrita não chega ao arquivo.
+    char *c = mmap(0, 2 * g, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 3 * g);
+    OK(c != MAP_FAILED && memcmp(c, "Tres", 4) == 0);
+    c[0] = 'X';
+    OK(pread(fd, lido, 1, 3 * g) == 1 && lido[0] == 'T');
+
+    // mremap: sem MAYMOVE não muda de lugar.
+    char *r = mmap(0, 2 * g, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    OK(r != MAP_FAILED);
+    ERRO((long)mremap(r, g, 2 * g, 0), ENOMEM);
+    r[0] = 'r';
+    char *novo = mremap(r, g, 64 * g, MREMAP_MAYMOVE);
+    OK(novo != MAP_FAILED && novo[0] == 'r');
+    OK(munmap(c, 2 * g) == 0);
+    OK(close(fd) == 0 && unlink("pg") == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || chdir(argv[1]) != 0) {
         puts("sem diretorio");
@@ -208,6 +259,7 @@ int main(int argc, char **argv) {
     sistema();
     memoria();
     anel();
+    paginas();
     printf("fim %d\n", falhas);
     return falhas != 0;
 }
