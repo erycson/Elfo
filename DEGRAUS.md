@@ -15,7 +15,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 7 | Imagem abstrata (rootfs + manifesto + volumes + build em arquivo único) | pendente (só desenho) | |
 | 8 | I/O direto no Windows: open sem stat prévio, fstat sem clonar caminho, inode guardado na abertura | feito | b521777 |
 | 8b | Parâmetro ELFO_TMPFS: prefixos do convidado em RAM, para comparar com tmpfs do Kiri | feito | commit do 8b (ver git log) |
-| 9 | Threads reais: clone(CLONE_THREAD) em thread do Windows, futex nativo, base de fs por thread no TEB | pendente | |
+| 9 | Threads reais: clone(CLONE_THREAD) em thread do Windows, futex nativo, base de fs por thread no TEB | feito (ver nota) | commit do degrau 9 (ver git log) |
 | 10 | Sinais: rt_sigaction/rt_sigprocmask/kill entregues pelo loader (VEH e Ctrl events) | pendente | |
 | 11 | fork, exec, pipe e wait: clone do processo pelo NTDLL, `execve` no mesmo processo | em andamento (falta compartilhar temp FS e travas entre processos) | commit do degrau 11 (ver git log) |
 | 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | feito | commit do degrau 12 (ver git log) |
@@ -40,7 +40,19 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - `AF_UNIX`: o `bind` cria um nó `S_IFSOCK` na raiz do convidado (disco ou RAM); o endereço real fica em `%TEMP%\elfo-un`. Nomes abstratos pertencem ao socket até ele fechar, mesmo se o processo morrer.
 - Sem `/etc/hosts` e `/etc/resolv.conf` na raiz, o loader os gera com os servidores DNS do host.
 - Teste: `tests/rede.rs` com `fixtures/musl/rede.c` (com e sem trampolins, e com temp FS em RAM).
-- Falta: `SCM_RIGHTS` (passar descritores; devolve `EOPNOTSUPP`), `AF_NETLINK` e ioctls de interface de rede; `SA_RESTART` e interrupção de leitura bloqueante de pipe por sinal (degrau 10).
+- Falta: `SCM_RIGHTS` (passar descritores; devolve `EOPNOTSUPP`), `AF_NETLINK` e ioctls de interface de rede; interrupção por sinal de escrita bloqueante em pipe (degrau 10).
+
+### 9: feito (threads)
+
+- Cada thread do convidado é uma thread do Windows, com a base de fs no TEB. `clone(CLONE_THREAD)` precisa de todos os registradores: o trampolim cai num int3 próprio só nesse caso.
+- `futex` (WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAKE_OP, BITSET, PI sem herança de prioridade e lista robusta) com filas na memória do loader. Futex compartilhado entre processos do fork é consultado a cada 1 ms.
+- Sinais por thread (máscara, `tkill`/`tgkill`), `SA_RESTART`/`EINTR`.
+- O fork espera as outras threads saírem do loader; no filho resta só a que o chamou. `execve` encerra as demais. `exit` termina só a thread.
+- A leitura de pipe não bloqueia no Windows: a espera é do loader, interrompível por sinal.
+- `/proc/<pid>/task` lista as threads.
+- Python `threading`, `ThreadPoolExecutor`, `subprocess` e `asyncio` com subprocesso funcionam.
+- O programa não vê o hospedeiro no `argv[0]` nem no ambiente: variáveis do Windows e caminhos `C:\` não passam; `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL` e `TERM` recebem os valores de um Linux.
+- Teste: `tests/threads.rs` com `fixtures/musl/threads.c` (com e sem trampolins) e `tests/python.rs`.
 
 ### 1 a 2: feito
 - Syscalls por int3 + VEH, fs: emulado para `mov` e ALU (add, sub, and, or, xor, cmp, test).
@@ -207,8 +219,7 @@ Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs
 
 ## Limitações conhecidas (vale para todos os degraus)
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
-- Um thread só: a base de fs: é global.
-- Sinais: só os básicos (ver degrau 11); falta interromper syscalls, `ucontext` real e falhas síncronas (degrau 10).
+- Sinais: falta `ucontext` real, falhas síncronas e a entrega a uma thread que só roda código do convidado, sem syscall (degrau 10).
 - Entropia de AT_RANDOM fraca.
 - A pilha de guest roda com o VEH no mesmo stack.
 - Arquivo mapeado não pode ser cortado por um processo de fora do loader enquanto a view existe (o Windows recusa a operação a quem tenta).
