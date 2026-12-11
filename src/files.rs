@@ -53,9 +53,9 @@ pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 
 const DT_CHR: u8 = 2;
-const DT_DIR: u8 = 4;
-const DT_REG: u8 = 8;
-const DT_LNK: u8 = 10;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
 
 /// Caracteres que o NTFS não aceita em nomes; no disco viram U+F000+c, como no WSL.
 const PROIBIDOS: &[char] = &['<', '>', ':', '"', '|', '?', '*', '\\'];
@@ -1526,10 +1526,6 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
             })
         }
         Some(procfs::Entry::Dir(entries)) => {
-            let entries: Vec<(String, u8)> = entries
-                .into_iter()
-                .map(|(n, dir)| (n, if dir { DT_DIR } else { DT_REG }))
-                .collect();
             if flags & O_ACCMODE != 0 {
                 return -EISDIR;
             }

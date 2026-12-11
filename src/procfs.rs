@@ -8,6 +8,7 @@
 //! filhos, sinais, etc.) saem em zero, como um processo sem essas informações.
 
 use crate::threads;
+use crate::files::{DT_DIR, DT_LNK, DT_REG};
 use crate::{files, mm};
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};
@@ -75,8 +76,8 @@ pub fn set_process(
 pub enum Entry {
     /// Arquivo com o conteúdo gerado na consulta.
     File(Vec<u8>),
-    /// Diretório: (nome, é diretório) de cada entrada.
-    Dir(Vec<(String, bool)>),
+    /// Diretório: (nome, tipo `DT_*`) de cada entrada.
+    Dir(Vec<(String, u8)>),
     /// Link cujo destino é um caminho do convidado (cwd, root).
     Link(String),
     /// Link para um descritor aberto (/proc/<pid>/fd/N).
@@ -132,11 +133,11 @@ pub fn lookup(guest: &str) -> Option<Entry> {
         ["cpuinfo"] => Some(Entry::File(cpuinfo().into_bytes())),
         ["uptime"] => Some(Entry::File(uptime().into_bytes())),
         ["mounts"] => Some(Entry::File(mounts().into_bytes())),
-        ["sys"] => Some(Entry::Dir(vec![("kernel".into(), true)])),
+        ["sys"] => Some(Entry::Dir(vec![("kernel".into(), DT_DIR)])),
         ["sys", "kernel"] => Some(Entry::Dir(
             ["hostname", "domainname", "osrelease", "ostype", "version"]
                 .iter()
-                .map(|n| ((*n).to_string(), false))
+                .map(|n| ((*n).to_string(), DT_REG))
                 .collect(),
         )),
         ["sys", "kernel", f] => {
@@ -166,6 +167,7 @@ pub fn link(guest: &str) -> Option<String> {
     let p = parts(guest)?;
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
+        ["self"] => Some(pid_text()),
         ["self", "exe"] => {
             let g = lock();
             let proc_ = g.as_ref()?;
@@ -180,21 +182,21 @@ pub fn link(guest: &str) -> Option<String> {
 }
 
 /// Entradas de /proc na raiz: o próprio processo (self e pid), e os arquivos do sistema.
-fn root_entries() -> Vec<(String, bool)> {
+fn root_entries() -> Vec<(String, u8)> {
     vec![
-        ("self".into(), true),
-        (pid_text(), true),
-        ("meminfo".into(), false),
-        ("cpuinfo".into(), false),
-        ("uptime".into(), false),
-        ("mounts".into(), false),
-        ("sys".into(), true),
+        ("self".into(), DT_LNK),
+        (pid_text(), DT_DIR),
+        ("meminfo".into(), DT_REG),
+        ("cpuinfo".into(), DT_REG),
+        ("uptime".into(), DT_REG),
+        ("mounts".into(), DT_LNK),
+        ("sys".into(), DT_DIR),
     ]
 }
 
 /// Entradas de /proc/self. `task` não se repete dentro de task/<tid>.
-fn process_entries(leader: bool) -> Vec<(String, bool)> {
-    let mut v: Vec<(String, bool)> = [
+fn process_entries(leader: bool) -> Vec<(String, u8)> {
+    let mut v: Vec<(String, u8)> = [
         "cmdline",
         "comm",
         "cwd",
@@ -209,10 +211,17 @@ fn process_entries(leader: bool) -> Vec<(String, bool)> {
         "status",
     ]
     .iter()
-    .map(|n| ((*n).to_string(), matches!(*n, "fd")))
+    .map(|n| {
+        let tipo = match *n {
+            "fd" => DT_DIR,
+            "cwd" | "exe" | "root" => DT_LNK,
+            _ => DT_REG,
+        };
+        ((*n).to_string(), tipo)
+    })
     .collect();
     if leader {
-        v.push(("task".into(), true));
+        v.push(("task".into(), DT_DIR));
     }
     v
 }
@@ -249,7 +258,7 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         ["fd"] => Entry::Dir(
             files::fd_numbers()
                 .into_iter()
-                .map(|n| (n.to_string(), false))
+                .map(|n| (n.to_string(), DT_LNK))
                 .collect(),
         ),
         ["fd", n] => {
@@ -257,7 +266,7 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
             files::fd_guest_name(n)?;
             Entry::Fd(n)
         }
-        ["task"] => Entry::Dir(tids().into_iter().map(|t| (t, true)).collect()),
+        ["task"] => Entry::Dir(tids().into_iter().map(|t| (t, DT_DIR)).collect()),
         // Toda thread mostra o mesmo processo.
         ["task", t] if *t == "self" || e_thread(t) => Entry::Dir(process_entries(false)),
         ["task", t, rest @ ..] if (*t == "self" || e_thread(t)) && !rest.is_empty() => {

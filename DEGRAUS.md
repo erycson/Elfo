@@ -274,3 +274,7 @@ Leitura: em RAM, o Elfo fica na frente do Kiri em I/O. Em disco, o custo é o NT
 
 `sethostname`/`setdomainname` e `/proc/sys/kernel/{hostname,domainname,osrelease,ostype,version}`. `unshare`: `CLONE_NEWUTS` e `CLONE_NEWIPC` separam de verdade (nome do host próprio; chaves e ids de IPC próprios); `NEWNS`, `NEWUSER`, `NEWCGROUP`, `FS`, `FILES`, `SYSVSEM` são aceitos sem efeito visível; `NEWPID` e `NEWNET` dão `EPERM`. Testes: `tests/sysv.rs`.
 
+## /proc: tipos de entrada
+
+`getdents` de `/proc`, `/proc/self` e `/proc/self/fd` devolve `DT_LNK` para o que é link (`self`, `mounts`, `exe`, `cwd`, `root`, cada `fd/N`), `DT_DIR` para diretórios e `DT_REG` para o resto; `lstat` de `/proc/self` é link e `readlink` dá o pid. `/proc/self/exe` é sempre o caminho completo do executável no convidado (resolvido na carga e em cada `execve`, inclusive por caminho relativo). Teste: `tests/proclinks.rs`.
+
