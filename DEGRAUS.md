@@ -12,6 +12,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 4 | Python, depois PHP | feito | commit do degrau 4 (ver git log) |
 | 5 | AppContainer + Job Object | feito (AppContainer opt-in, ver nota) | commit do degrau 5 (ver git log) |
 | 6 | Trampolines para read/write/futex (quentes) | feito (ganho pequeno, ver nota) | commit do degrau 6 (ver git log) |
+| 7 | Imagem abstrata (rootfs + manifesto + volumes + build em arquivo único) | pendente (só desenho) | |
 
 ## Detalhes
 
@@ -58,6 +59,18 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - Testes: unitários em `src/rewrite.rs` (janela, alvo de salto, RIP-relativo, stub) e suíte completa passando com e sem trampolins.
 - Nota de ganho: 493 trampolins instalados no busybox. Medido com 300 execuções de `busybox echo`: 17,5 s com trampolim contra 18,1 s sem (cerca de 3%). O tempo é dominado pela inicialização do processo, então o ganho não é conclusivo; falta um benchmark com carga de syscalls.
 - Limitações: salto indireto (jmp/call por registrador ou memória) não é verificado; o stub não preserva xmm (Win64 trata xmm0-5 como voláteis e o musl não as usa entre syscalls, assumido); a `mov eax` + `syscall` padrão de `read`/`write` no musl não é adjacente, por isso a janela recua até cobrir 5 bytes.
+
+### 7: pendente (só desenho, sem formato fixo)
+Objetivo: rodar uma aplicação Linux pronta (imagem Alpine ou Distroless) direto no Windows, sem WSL nem VM. O Elfo já faz isso porque traduz as syscalls no próprio processo; o degrau 7 só define como a aplicação é empacotada.
+
+Conceitos (abstratos, sem formato fixo):
+- **Rootfs:** árvore de arquivos que o convidado enxerga como `/`. Em imagem Distroless contém só o necessário (binário, libs, `/etc` mínimo). Em imagem Alpine contém também shell e utilitários.
+- **Manifesto:** parâmetros da execução: entrypoint, argumentos padrão, diretório de trabalho, usuário, variáveis de ambiente, volumes e limites (memória, processos).
+- **Volumes:** pares "caminho no convidado → caminho no host", consultados pela camada de arquivos antes de resolver qualquer caminho. Só o loader toca nas pastas do host.
+- **Build:** empacota rootfs e manifesto num arquivo único, que o loader executa sem extração manual.
+- **Execução:** o loader lê o arquivo, monta o rootfs e os volumes e executa o entrypoint dentro dos limites do Job Object.
+
+Fora de escopo deste degrau: formato de arquivo, comandos de linha de comando e compatibilidade com o formato do Docker. Isso vira uma camada posterior, que simula o Docker (rodar e fazer build de imagens) por cima destes conceitos.
 
 ## Limitações conhecidas (vale para todos os degraus)
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
