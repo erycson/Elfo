@@ -243,7 +243,6 @@ Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs
 
 ## Limitações conhecidas (vale para todos os degraus)
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
-- Entropia de AT_RANDOM fraca.
 - A pilha de guest roda com o VEH no mesmo stack.
 - Arquivo mapeado não pode ser cortado por um processo de fora do loader enquanto a view existe (o Windows recusa a operação a quem tenta).
 

@@ -1,8 +1,6 @@
 //! Pilha inicial do processo Linux (argc, argv, envp, auxv), montada como o kernel faz.
 //! A montagem escreve numa fatia de bytes; assim é testável sem tocar memória real.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,10 +79,7 @@ impl Down<'_> {
 
 fn random16() -> [u8; 16] {
     let mut out = [0u8; 16];
-    for chunk in out.chunks_mut(8) {
-        let h = RandomState::new().build_hasher().finish();
-        chunk.copy_from_slice(&h.to_le_bytes());
-    }
+    crate::sys::aleatorio(&mut out);
     out
 }
 
