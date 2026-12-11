@@ -21,6 +21,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | pendente | |
 | 13 | Sockets e poll: socket/bind/connect/send/recv via Winsock, poll/select via WSAPoll | pendente | |
 | 14 | mmap com persistência em arquivo: RAM controlada pelo loader, dados gravados no arquivo | pendente | |
+| 15 | mmap MAP_SHARED sobre arquivo em RAM: o mapeamento é a própria memória do arquivo (mesma página), sem arquivo do host; controle de acesso pelo loader | pendente (desenho, ver nota) | |
 
 ## Detalhes
 
@@ -97,6 +98,16 @@ Limites desta versão:
 - `mmap` com `MAP_SHARED` e escrita em arquivo de RAM devolve `EINVAL`: não há arquivo do host para gravar de volta. O modo somente leitura e o `MAP_PRIVATE` funcionam.
 - Os prefixos em RAM ocultam o conteúdo do disco na mesma pasta do convidado.
 - `open`/`read`/`write`/`lseek`/`dup`/`fstat`/`unlink` estão implementados em RAM. Diretórios em RAM são listados a partir dos arquivos abaixo deles.
+
+### 15: pendente (MAP_SHARED sobre RAM)
+
+Hoje `mmap(MAP_SHARED)` sobre arquivo em RAM devolve `EINVAL`. O objetivo é que o mapeamento seja a própria memória do arquivo: escrita pelo convidado e por `write` aparecem nos dois lados, sem arquivo do host, e some com o processo.
+
+Por que não é só trocar uma linha: as regiões do `mm` vivem numa arena reservada de 8 GiB, e `munmap`, `mremap`, `mprotect` e `brk` assumem essa arena. Um arquivo em RAM que cresce precisa de endereço estável, senão um mapa antigo deixa de enxergar o conteúdo novo.
+
+Desenho proposto (a confirmar): o conteúdo de cada arquivo em RAM fica num bloco reservado na arena, com capacidade própria, e cresce comitando dentro do bloco (endereço não muda). `mmap(MAP_SHARED)` devolve `base + off` desse bloco, sem cópia. `munmap` só tira o registro e nunca decomita o bloco do arquivo. Para o controle entre processos, o bloco vira seção nomeada do Windows (`NtCreateSection`) em uma etapa seguinte.
+
+Decisão em aberto: capacidade reservada por arquivo (ex.: 64 MiB cada, o que limita a ~128 arquivos na arena) ou realocação com perda de coerência para mapas ativos. Recomendação: capacidade reservada.
 
 ### 7: pendente (só desenho, sem formato fixo)
 Objetivo: rodar uma aplicação Linux pronta (imagem Alpine ou Distroless) direto no Windows, sem WSL nem VM. O Elfo já faz isso porque traduz as syscalls no próprio processo; o degrau 7 só define como a aplicação é empacotada.

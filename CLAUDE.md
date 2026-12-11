@@ -10,6 +10,13 @@ Responder ao usuário sempre em português.
 - **Roadmap em `DEGRAUS.md`** (raiz). Atualizar a tabela de status a cada degrau. Degraus 1 a 6 são o escopo; só parar quando o 6 estiver fechado ou houver bloqueio que só o usuário resolve.
 - **Não commitar o degrau 3 à parte**: o usuário pediu para acompanhar os degraus sem commit separado; o commit final reúne o trabalho.
 
+## Desempenho: ir direto ao nível mais baixo
+
+- **Começar pelo NTDLL** (chamadas `Nt*`, declaradas à mão a partir de `ntdll.dll`) sempre que der mais desempenho que a camada Win32. Isso vale para todo degrau, não só o atual. Criação de processo (fork, clone) é o caso principal: começar por `NtCreateUserProcess` ou equivalente, não por `CreateProcess`.
+- **Memória do convidado é memória do aplicativo.** Arquivo em RAM (`ELFO_TMPFS`) e `mmap` sobre ele ficam na memória do loader e somem quando o processo termina. Nada disso vai para arquivo do host.
+- **Controle de acesso compartilhado fica dentro da memória** que o loader gerencia. O Windows não oferece esse controle geral entre processos, então o loader faz isso.
+- **E/S 1:1 vai direto ao Windows.** Só se simula (mmap, /proc, fork, sinais) o que o Windows não tem nativamente.
+
 ## Ferramentas
 
 - **Compilador das fixtures de teste:** Zig, via `python -m ziglang cc` (target `x86_64-linux-musl`). Script em `fixtures/build.ps1`. Requer `python -m pip install ziglang`. Não há gcc nem clang no PATH.
