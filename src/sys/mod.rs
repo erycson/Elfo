@@ -5,6 +5,7 @@ use crate::{arvore, exec, futex, mm, processo, sinais, threads};
 
 use crate::files::ops::AT_FDCWD;
 
+mod diversos;
 mod espera;
 mod fs;
 mod info;
@@ -397,6 +398,22 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         // signalfd(fd, máscara, tamanho[, flags]).
         SYS_SIGNALFD => crate::files::signalfd(a[0], a[1], 0),
         SYS_SIGNALFD4 => crate::files::signalfd(a[0], a[1], a[3]),
+        284 => diversos::eventfd(a[0], 0),
+        290 => diversos::eventfd(a[0], a[1]),
+        283 => diversos::timerfd_create(a[0], a[1]),
+        286 => diversos::timerfd_settime(a[0], a[1], a[2], a[3]),
+        287 => diversos::timerfd_gettime(a[0], a[1]),
+        319 => diversos::memfd_create(a[0], a[1]),
+        434 => diversos::pidfd_open(a[0], a[1]),
+        424 => diversos::pidfd_send_signal(a[0], a[1]),
+        436 => diversos::close_range(a[0], a[1], a[2]),
+        437 => diversos::openat2(a[0], a[1], a[2], a[3]),
+        332 => diversos::statx(a[0], a[1], a[2], a[4]),
+        275 => diversos::splice(a),
+        310 => diversos::process_vm(a, false),
+        311 => diversos::process_vm(a, true),
+        // mlock, munlock, mlockall, munlockall e mlock2: nada sai da memória por causa deles.
+        149..=152 | 325 => 0,
         SYS_EPOLL_CREATE => crate::files::espera::cria(0),
         SYS_EPOLL_CREATE1 => crate::files::espera::cria(a[0]),
         SYS_EPOLL_CTL => espera::epoll_ctl(a[0], a[1], a[2], a[3]),
@@ -526,7 +543,7 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_EXECVE => exec::execve(AT_FDCWD, a[0], a[1], a[2], 0),
         SYS_EXECVEAT => exec::execve(a[0], a[1], a[2], a[3], a[4]),
         SYS_WAIT4 => processo::wait4(a[0], a[1], a[2], a[3]),
-        SYS_WAITID => processo::waitid(a[0], a[1], a[2], a[3], a[4]),
+        SYS_WAITID => diversos::waitid(a[0], a[1], a[2], a[3], a[4]),
         SYS_EXIT => threads::sair(a[0]),
         SYS_EXIT_GROUP => processo::sair(a[0]),
         _ => {

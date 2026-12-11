@@ -35,7 +35,7 @@ use crate::arvore;
 use crate::files::{Attr, Meta, S_IFREG};
 use crate::mm::PAGE;
 use crate::section::{self, GRAN, Section, View};
-use crate::sys::errno::ENOMEM;
+use crate::sys::errno::{ENOMEM, EPERM};
 use comum::Vetor;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -104,7 +104,15 @@ struct No {
     segs: Vetor,
     /// Alvo, se é link simbólico.
     alvo: Vetor,
+    /// Selos de `fcntl` (`F_SEAL_*`).
+    selos: u32,
 }
+
+const SELO_SELAR: u32 = 1;
+const SELO_ENCOLHER: u32 = 2;
+const SELO_CRESCER: u32 = 4;
+const SELO_ESCREVER: u32 = 8;
+const SELO_ESCRITA_FUTURA: u32 = 0x10;
 
 /// Todos os arquivos que existem (o fork e a varredura precisam deles). Com a trava tomada.
 fn todos() -> &'static mut Vetor {
@@ -437,6 +445,8 @@ impl RamNode {
             n.ino = ino;
             n.attr = Attr::novo(mode);
             n.passo = passo;
+            // Só um memfd que pede aceita selos.
+            n.selos = SELO_SELAR;
         }
         todos().empurra(no).expect("memoria comum");
         RamNode::local(no, ino)
@@ -491,6 +501,19 @@ impl RamNode {
                 n.alvo.empurra(b).expect("memoria comum");
             }
         });
+    }
+
+    pub fn selos(&self) -> u32 {
+        self.com(|n, _| n.selos)
+    }
+
+    pub fn define_selos(&self, selos: u32) {
+        self.com(|n, _| n.selos = selos);
+    }
+
+    /// Os selos proíbem mapear o arquivo compartilhado e gravável?
+    pub fn selado_para_escrita(&self) -> bool {
+        self.selos() & (SELO_ESCREVER | SELO_ESCRITA_FUTURA) != 0
     }
 
     /// Tamanho do arquivo em bytes.
@@ -553,6 +576,11 @@ impl RamNode {
         let end = off.checked_add(data.len() as u64).ok_or(-ENOMEM)?;
         self.meta.tocado();
         self.com(|n, l| {
+            if n.selos & (SELO_ESCREVER | SELO_ESCRITA_FUTURA) != 0
+                || end > n.len && n.selos & SELO_CRESCER != 0
+            {
+                return Err(-EPERM);
+            }
             if !data.is_empty() {
                 Self::alcanca(n, (end - 1) / n.passo)?;
                 // Toda a memória é obtida antes de gravar: a falha não deixa escrita pela metade.
@@ -587,6 +615,11 @@ impl RamNode {
     pub fn set_len(&self, new_len: u64) -> Result<(), i64> {
         self.meta.tocado();
         self.com(|n, l| {
+            if new_len < n.len && n.selos & SELO_ENCOLHER != 0
+                || new_len > n.len && n.selos & SELO_CRESCER != 0
+            {
+                return Err(-EPERM);
+            }
             if new_len < n.len {
                 for i in (new_len / n.passo) as usize..n.segs.len() {
                     // SAFETY: vetor de Seg.

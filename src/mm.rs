@@ -20,7 +20,7 @@
 use crate::files::{Fonte, MapSrc};
 use crate::ram::RamNode;
 use crate::section::{self, Section};
-use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP};
+use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, EPERM};
 use crate::{files, rewrite, trace, veh};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::cell::Cell;
@@ -1010,6 +1010,7 @@ fn mapa_de(fd: u64, off: u64, shared: bool, writable: bool) -> Result<Mapa, i64>
         }
         Err(e) => return Err(e),
     };
+    let mut grava = grava;
     let origem = match src {
         MapSrc::File(f) => {
             crate::vizinhos::anuncia();
@@ -1019,7 +1020,16 @@ fn mapa_de(fd: u64, off: u64, shared: bool, writable: bool) -> Result<Mapa, i64>
                 prot: section::file_prot(shared, grava),
             }
         }
-        MapSrc::Ram(node) => Origem::Ram(node),
+        MapSrc::Ram(node) => {
+            // Selo de escrita: não há mapeamento compartilhado que possa escrever.
+            if shared && node.selado_para_escrita() {
+                if writable {
+                    return Err(-EPERM);
+                }
+                grava = false;
+            }
+            Origem::Ram(node)
+        }
     };
     Ok(Mapa {
         origem: Arc::new(origem),

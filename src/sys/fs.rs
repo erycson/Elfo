@@ -25,6 +25,8 @@ const F_OFD_GETLK: u64 = 36;
 const F_OFD_SETLK: u64 = 37;
 const F_OFD_SETLKW: u64 = 38;
 const F_DUPFD_CLOEXEC: u64 = 1030;
+const F_ADD_SEALS: u64 = 1033;
+const F_GET_SEALS: u64 = 1034;
 const FD_CLOEXEC: u64 = 1;
 const X_OK: u64 = 1;
 const UTIME_NOW: i64 = 0x3fff_ffff;
@@ -546,6 +548,8 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         Err(e) => return e,
     };
     match cmd {
+        F_ADD_SEALS => files::selos(fd, Some(arg)),
+        F_GET_SEALS => files::selos(fd, None),
         F_DUPFD => files::dup(fd, arg),
         F_DUPFD_CLOEXEC => {
             let novo = files::dup(fd, arg);

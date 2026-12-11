@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
@@ -18,10 +19,11 @@ int main(int argc, char **argv) {
         m[0] = 'a';
         close(open(argv[3], O_CREAT | O_WRONLY, 0600));
         // Lê o começo (que nunca é cortado) durante o corte, e escreve nele também.
+        time_t t0 = time(0);
         for (long i = 0; access(argv[4], F_OK) != 0; i++) {
             if (m[0] != 'a') return 6;
             m[1] = (char)i;
-            if (i > 100000000) return 7;
+            if (i % 1024 == 0 && time(0) - t0 > 60) return 7;
         }
         if (m[800000] != 'Z') return 8;
         puts("visto");

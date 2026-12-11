@@ -83,6 +83,10 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - `mprotect` para RX reescreve de modo reversível; voltar a RW repõe os bytes do programa.
 - O JIT do PCRE (PHP) funciona. Teste: `tests/jit.rs`.
 
+### Descritores sem arquivo e syscalls miúdas
+- `eventfd`, `timerfd`, `memfd_create` (com selos), `pidfd_open`/`pidfd_send_signal`/`waitid(P_PIDFD)`, `splice`, `statx`, `openat2` sem restrições, `close_range`, `process_vm_readv`/`writev`, `mlock`. Estado compartilhado entre pai e filho do `fork`. Limite de descritores 1024.
+- Teste: `tests/miudas.rs`.
+
 ### 3: feito
 - ET_DYN (PIE e ld.so) carregado na arena. PT_INTERP resolvido na raiz do convidado (`/lib/ld-musl-x86_64.so.1` vira `<pasta>/lib/ld-musl-x86_64.so.1`).
 - AT_BASE e AT_PHDR apontam para o interpretador e para o programa principal.

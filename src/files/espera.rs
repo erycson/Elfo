@@ -60,6 +60,10 @@ fn de(e: &Fd) -> u32 {
                 0
             }
         }
+        Fd::Objeto(o) => {
+            let (le, escreve) = o.pronto();
+            (if le { LEITURA } else { 0 }) | (if escreve { ESCRITA } else { 0 })
+        }
         Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. } | Fd::Mem { .. } | Fd::Dev { .. } => {
             LEITURA | ESCRITA
         }

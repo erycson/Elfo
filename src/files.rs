@@ -7,11 +7,13 @@ mod disco;
 pub mod espera;
 mod etc;
 mod meta;
+mod objetos;
 pub mod ops;
 mod pipe;
 pub mod soquete;
 pub mod travas;
 
+pub use objetos::Objeto;
 pub use meta::{Attr, Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Tempo};
 pub use pipe::cria_pipe;
 
@@ -31,7 +33,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
-const MAX_FDS: usize = 256;
+/// O mesmo que o `RLIMIT_NOFILE` informado.
+const MAX_FDS: usize = 1024;
 
 const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
@@ -83,6 +86,8 @@ pub enum Fd {
     Epoll(espera::Conjunto),
     /// signalfd: máscara e O_NONBLOCK valem para as duplicatas.
     Sinais(Arc<AtomicU64>, Arc<AtomicBool>),
+    /// eventfd, timerfd ou pidfd.
+    Objeto(Arc<Objeto>),
     Stdin,
     Stdout,
     Stderr,
@@ -740,6 +745,9 @@ pub fn setfl(fd: u64, flags: u64) -> i64 {
             .sem_espera
             .store(flags & O_NONBLOCK != 0, Ordering::Relaxed),
         Fd::Ram { append, .. } => *append = flags & O_APPEND != 0,
+        Fd::Objeto(o) => o
+            .sem_espera
+            .store(flags & O_NONBLOCK != 0, Ordering::Relaxed),
         _ => {}
     })
     .map_or_else(|e| e, |()| 0)
@@ -846,6 +854,76 @@ pub fn no_filho() {
     });
 }
 
+/// O eventfd, timerfd ou pidfd de `fd`, se for um.
+pub fn objeto(fd: u64) -> Option<Arc<Objeto>> {
+    with_fd(fd, |e| match e {
+        Fd::Objeto(o) => Some(Arc::clone(o)),
+        _ => None,
+    })
+    .ok()
+    .flatten()
+}
+
+pub fn instala_objeto(o: Arc<Objeto>, cloexec: bool) -> i64 {
+    instala_com(Fd::Objeto(o), cloexec)
+}
+
+fn instala_com(entry: Fd, cloexec: bool) -> i64 {
+    with(|t| {
+        let fd = install(&mut t.fds, entry);
+        if fd >= 0 {
+            if cloexec {
+                t.cloexec.insert(fd as usize);
+            } else {
+                t.cloexec.remove(&(fd as usize));
+            }
+        }
+        fd
+    })
+}
+
+/// memfd_create: um arquivo em RAM sem nome.
+pub fn memfd(nome: &str, cloexec: bool, selavel: bool) -> i64 {
+    let node = RamNode::new();
+    node.meta.muda(|a| a.mode = S_IFREG | 0o777);
+    if selavel {
+        node.define_selos(0);
+    }
+    let entry = Fd::Ram {
+        marca: travas::Marca::ram(node.meta.ino),
+        node,
+        pos: Cursor::new(),
+        readable: true,
+        writable: true,
+        append: false,
+        name: format!("/memfd:{nome} (deleted)"),
+    };
+    instala_com(entry, cloexec)
+}
+
+/// fcntl F_ADD_SEALS e F_GET_SEALS: só em arquivo em RAM.
+pub fn selos(fd: u64, novos: Option<u64>) -> i64 {
+    const SELAR: u32 = 1;
+    with_fd(fd, |e| {
+        let Fd::Ram { node, writable, .. } = e else {
+            return -EINVAL;
+        };
+        let atuais = node.selos();
+        let Some(novos) = novos else {
+            return i64::from(atuais);
+        };
+        if novos & !0x1f != 0 {
+            return -EINVAL;
+        }
+        if !*writable || atuais & SELAR != 0 {
+            return -EPERM;
+        }
+        node.define_selos(atuais | novos as u32);
+        0
+    })
+    .unwrap_or_else(|e| e)
+}
+
 /// signalfd/signalfd4(fd, máscara, flags): `fd` -1 cria, senão troca a máscara.
 pub fn signalfd(fd: u64, mascara: u64, flags: u64) -> i64 {
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
@@ -935,6 +1013,9 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     if let Ok(Some((m, sem_espera))) = sinais_de {
         return le_sinais(&m, sem_espera, buf);
     }
+    if let Some(o) = objeto(fd) {
+        return o.le(buf);
+    }
     if let Some(s) = soquete(fd) {
         return s.recv(buf, 0).map_or_else(|e| e, |r| r.0 as i64);
     }
@@ -986,6 +1067,9 @@ fn escreve_dispositivo(dev: Dev, len: usize) -> Result<usize, i64> {
 
 /// write(fd, data) para arquivos (stdout/stderr são tratados em sys::io).
 pub fn write(fd: u64, data: &[u8]) -> i64 {
+    if let Some(o) = objeto(fd) {
+        return o.escreve(data);
+    }
     if let Some(s) = soquete(fd) {
         return s.send(data, 0, None).map_or_else(|e| e, |n| n as i64);
     }
@@ -1165,6 +1249,7 @@ fn nome_de(e: &Fd) -> String {
         Fd::Pipe { ino, .. } => format!("pipe:[{ino}]"),
         Fd::Epoll(_) => "anon_inode:[eventpoll]".into(),
         Fd::Sinais(..) => "anon_inode:[signalfd]".into(),
+        Fd::Objeto(o) => o.nome().into(),
         Fd::Soquete(s) => format!("socket:[{}]", s.ino),
         Fd::File { name, .. }
         | Fd::Dir { name, .. }
@@ -1301,7 +1386,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             ident(Path::new(name)),
         )),
         Fd::Dir { name, .. } | Fd::Dev { name, .. } => Onde::Caminho(name.clone()),
-        Fd::Epoll(_) | Fd::Sinais(..) => Onde::Pronto(Stat::simples(0o600, 0, 4)),
+        Fd::Epoll(_) | Fd::Sinais(..) | Fd::Objeto(_) => Onde::Pronto(Stat::simples(0o600, 0, 4)),
         Fd::Soquete(s) => Onde::Pronto(Stat::simples(0o140_777, 0, s.ino)),
         Fd::Pipe { ino, .. } => Onde::Pronto(Stat::simples(S_IFIFO | 0o600, 0, *ino)),
         Fd::Stdin => Onde::Pronto(pipe::stat_padrao(STD_INPUT_HANDLE, 1)),
@@ -1780,6 +1865,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         Fd::Epoll(c) => Fd::Epoll(Arc::clone(c)),
         Fd::Sinais(m, n) => Fd::Sinais(Arc::clone(m), Arc::clone(n)),
         Fd::Soquete(s) => Fd::Soquete(Arc::clone(s)),
+        Fd::Objeto(o) => Fd::Objeto(Arc::clone(o)),
         Fd::Dev { dev, name } => Fd::Dev {
             dev: *dev,
             name: name.clone(),
@@ -1896,6 +1982,10 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
             }
             Fd::Sinais(_, sem_espera) => {
                 livre = sem_espera.load(Ordering::Relaxed);
+                (true, true, false)
+            }
+            Fd::Objeto(o) => {
+                livre = o.sem_espera.load(Ordering::Relaxed);
                 (true, true, false)
             }
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
