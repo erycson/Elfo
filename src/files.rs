@@ -1,60 +1,95 @@
 //! Tabela de descritores de arquivo do convidado.
-//! Caminhos do convidado são resolvidos dentro da pasta da imagem (a raiz "/" do convidado).
-//! Componentes ".." e prefixos de unidade (C:) são recusados. /proc é virtual (src/procfs.rs).
+//! Caminhos do convidado são resolvidos dentro da pasta da imagem (a raiz "/" do convidado); a
+//! resolução de "..", diretório corrente e links fica em `ops`. /proc é virtual (src/procfs.rs).
 //! Arquivos são gravados no disco de verdade: a RAM só guarda o que o convidado mapeou.
+
+mod disco;
+mod meta;
+pub mod ops;
+mod trava;
+
+pub use meta::{Meta, S_IFDIR, S_IFMT, S_IFREG, Stat, Tempo};
+pub use trava::Donos;
 
 use crate::procfs;
 use crate::ram::RamNode;
 use crate::section::{self, Section};
-use crate::sys::errno::{
-    EACCES, EBADF, EEXIST, EINVAL, EISDIR, EMFILE, ENOENT, ENOTDIR, EOPNOTSUPP,
-};
+use crate::sys::errno::*;
+use meta::S_IFCHR;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::HANDLE;
 
 const MAX_FDS: usize = 256;
 
 const O_WRONLY: u64 = 1;
+const O_RDWR: u64 = 2;
 const O_ACCMODE: u64 = 3;
 const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
+const O_DIRECTORY: u64 = 0o200000;
+pub const O_NOFOLLOW: u64 = 0o400000;
+
+const DT_CHR: u8 = 2;
+const DT_DIR: u8 = 4;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+
+/// Caracteres que o NTFS não aceita em nomes; no disco viram U+F000+c, como no WSL.
+const PROIBIDOS: &[char] = &['<', '>', ':', '"', '|', '?', '*', '\\'];
+
+/// Dispositivos de /dev que o loader simula.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Dev {
+    Null,
+    Zero,
+    Full,
+    Random,
+}
+
+const DISPOSITIVOS: &[(&str, Dev, u64)] = &[
+    ("full", Dev::Full, 0x107),
+    ("null", Dev::Null, 0x103),
+    ("random", Dev::Random, 0x108),
+    ("urandom", Dev::Random, 0x109),
+    ("zero", Dev::Zero, 0x105),
+];
 
 pub enum Fd {
     Stdin,
     Stdout,
     Stderr,
-    /// Arquivo do host; `path` é o caminho do host, usado pelo write-back de mmap compartilhado.
+    /// Arquivo do host.
     File {
         f: File,
-        path: PathBuf,
         /// Caminho do convidado (normalizado) usado para /proc/<pid>/fd/N.
         name: String,
-        /// Identidade (st_ino) calculada na abertura: evita hash do caminho em cada fstat.
-        ino: u64,
+        append: bool,
+        readable: bool,
+        writable: bool,
     },
-    /// Diretório: entradas listadas na abertura e posição de leitura do getdents64.
+    /// Diretório: entradas (nome, d_type) listadas na abertura e posição do getdents64.
     Dir {
-        entries: Vec<(String, bool)>,
+        entries: Vec<(String, u8)>,
         pos: usize,
         name: String,
     },
-    /// Arquivo em RAM (prefixo configurado em ELFO_TMPFS). `pos` é compartilhado entre
-    /// duplicatas, como o cursor de um descritor no Linux.
+    /// Arquivo em RAM (prefixo configurado em ELFO_TMPFS). `pos` e `trava` são compartilhados
+    /// entre duplicatas, como na descrição de arquivo aberto do Linux.
     Ram {
         node: Node,
         pos: Arc<Mutex<u64>>,
+        trava: Arc<trava::TravaRam>,
         readable: bool,
         writable: bool,
         append: bool,
-        ino: u64,
         name: String,
     },
     /// Arquivo virtual de /proc: conteúdo gerado na abertura.
@@ -63,32 +98,55 @@ pub enum Fd {
         pos: usize,
         name: String,
     },
+    /// Dispositivo de /dev.
+    Dev { dev: Dev, name: String },
 }
 
 /// Conteúdo de um arquivo em RAM. Compartilhado por todos os descritores que o abriram.
 pub type Node = Arc<RamNode>;
+
+/// Entrada do temp FS.
+pub enum RamEntry {
+    File(Node),
+    Dir(Arc<Meta>),
+    Link(Arc<Meta>, String),
+}
 
 struct Table {
     root: PathBuf,
     fds: Vec<Option<Fd>>,
     /// Prefixos do convidado (normalizados, ex.: "/tmp") servidos em RAM.
     tmpfs: Vec<String>,
-    /// Arquivos em RAM, pela chave do caminho do convidado normalizado.
-    ram: BTreeMap<String, Node>,
+    /// Temp FS, pela chave do caminho do convidado normalizado.
+    ram: BTreeMap<String, RamEntry>,
+    cwd: String,
+    umask: u32,
 }
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
 
+fn nova_tabela(root: PathBuf, tmpfs: &[String]) -> Table {
+    let tmpfs: Vec<String> = tmpfs.iter().filter_map(|p| norm(p)).collect();
+    let ram = tmpfs
+        .iter()
+        .map(|p| {
+            let m = Meta::novo(S_IFDIR | 0o1777);
+            (p.clone(), RamEntry::Dir(Arc::new(m)))
+        })
+        .collect();
+    Table {
+        root,
+        fds: vec![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr)],
+        tmpfs,
+        ram,
+        cwd: "/".to_string(),
+        umask: 0o022,
+    }
+}
+
 /// Inicializa a tabela com stdin/stdout/stderr, a raiz do convidado e os prefixos em RAM.
 pub fn init(root: PathBuf, tmpfs: &[String]) {
-    let fds = vec![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr)];
-    let tmpfs = tmpfs.iter().filter_map(|p| norm(p)).collect();
-    *TABLE.lock().expect("mutex de arquivos envenenado") = Some(Table {
-        root,
-        fds,
-        tmpfs,
-        ram: BTreeMap::new(),
-    });
+    *TABLE.lock().expect("mutex de arquivos envenenado") = Some(nova_tabela(root, tmpfs));
 }
 
 /// Prefixos em RAM vindos de ELFO_TMPFS (separados por vírgula). Ausente = tudo no disco.
@@ -104,17 +162,17 @@ pub fn tmpfs_from_env() -> Vec<String> {
 }
 
 /// Caminho do convidado normalizado ("/a/b"), sem "." e barras repetidas.
-/// Devolve None se houver ".." ou prefixo de unidade (esses são recusados em `resolve`).
+/// Devolve None se houver ".." (quem resolve ".." é `ops`).
 fn norm(guest: &str) -> Option<String> {
     let mut out = String::new();
-    for comp in Path::new(guest).components() {
+    for comp in guest.split('/') {
         match comp {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => {
+            "" | "." => {}
+            ".." => return None,
+            nome => {
                 out.push('/');
-                out.push_str(&name.to_string_lossy());
+                out.push_str(nome);
             }
-            Component::ParentDir | Component::Prefix(_) => return None,
         }
     }
     if out.is_empty() {
@@ -133,37 +191,33 @@ fn ram_key(t: &Table, guest: &str) -> Option<String> {
     inside.then_some(key)
 }
 
-/// Diretório em RAM: é um prefixo, ou algum arquivo em RAM está abaixo dele.
 fn ram_is_dir(t: &Table, key: &str) -> bool {
-    t.tmpfs.iter().any(|pre| pre == key)
-        || t.ram
-            .keys()
-            .any(|k| k.starts_with(key) && k.as_bytes().get(key.len()) == Some(&b'/'))
+    matches!(t.ram.get(key), Some(RamEntry::Dir(_)))
 }
 
-/// Entradas diretas de um diretório em RAM (subdiretórios implícitos, arquivos).
-fn ram_list(t: &Table, key: &str) -> Vec<(String, bool)> {
-    let prefix = if key == "/" {
-        "/".to_string()
-    } else {
-        format!("{key}/")
-    };
-    let mut names: BTreeMap<String, bool> = BTreeMap::new();
-    for k in t.ram.keys() {
-        if let Some(rest) = k.strip_prefix(&prefix) {
-            match rest.split_once('/') {
-                Some((dir, _)) => {
-                    names.entry(dir.to_string()).or_insert(true);
-                }
-                None => {
-                    names.insert(rest.to_string(), false);
-                }
-            }
-        }
-    }
-    let mut entries = vec![(".".to_string(), true), ("..".to_string(), true)];
-    entries.extend(names);
+/// Entradas diretas de um diretório em RAM.
+fn ram_list(t: &Table, key: &str) -> Vec<(String, u8)> {
+    let prefix = format!("{}/", key.trim_end_matches('/'));
+    let mut entries = pontos();
+    entries.extend(
+        t.ram
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter(|(k, _)| !k[prefix.len()..].contains('/'))
+            .map(|(k, e)| {
+                let tipo = match e {
+                    RamEntry::File(_) => DT_REG,
+                    RamEntry::Dir(_) => DT_DIR,
+                    RamEntry::Link(..) => DT_LNK,
+                };
+                (k[prefix.len()..].to_string(), tipo)
+            }),
+    );
     entries
+}
+
+fn pontos() -> Vec<(String, u8)> {
+    vec![(".".to_string(), DT_DIR), ("..".to_string(), DT_DIR)]
 }
 
 fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
@@ -171,14 +225,35 @@ fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
     f(g.as_mut().expect("files::init nao foi chamado"))
 }
 
-/// Converte um caminho do convidado em caminho do Windows dentro da raiz.
+fn nome_host(nome: &str) -> String {
+    nome.chars()
+        .map(|c| {
+            if PROIBIDOS.contains(&c) {
+                char::from_u32(0xF000 + c as u32).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn nome_do_host(nome: &str) -> String {
+    nome.chars()
+        .map(|c| {
+            let baixo = (c as u32).checked_sub(0xF000).and_then(char::from_u32);
+            baixo.filter(|b| PROIBIDOS.contains(b)).unwrap_or(c)
+        })
+        .collect()
+}
+
+/// Converte um caminho do convidado, já sem "..", em caminho do Windows dentro da raiz.
 pub fn resolve(root: &Path, guest: &str) -> Result<PathBuf, i64> {
     let mut out = root.to_path_buf();
-    for comp in Path::new(guest).components() {
+    for comp in guest.split('/') {
         match comp {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => out.push(name),
-            Component::ParentDir | Component::Prefix(_) => return Err(-EACCES),
+            "" | "." => {}
+            ".." => return Err(-EACCES),
+            nome => out.push(nome_host(nome)),
         }
     }
     Ok(out)
@@ -186,17 +261,34 @@ pub fn resolve(root: &Path, guest: &str) -> Result<PathBuf, i64> {
 
 /// Caminho do host de um caminho do convidado (usado pelo loader para o interpretador).
 pub fn host_path(guest: &str) -> Result<PathBuf, String> {
+    let recusado = |e| format!("caminho {guest} recusado (errno {e})");
+    let abs = ops::absoluto_com_links(ops::AT_FDCWD, guest, true).map_err(recusado)?;
     let root = with(|t| t.root.clone());
-    resolve(&root, guest).map_err(|e| format!("caminho {guest} recusado (errno {e})"))
+    resolve(&root, &abs).map_err(recusado)
 }
 
 fn io_errno(e: &io::Error) -> i64 {
-    match e.kind() {
-        io::ErrorKind::NotFound => -ENOENT,
-        io::ErrorKind::PermissionDenied => -EACCES,
-        io::ErrorKind::AlreadyExists => -EEXIST,
-        _ => -EINVAL,
-    }
+    // Códigos do Windows que `ErrorKind` não separa.
+    let codigo = match e.raw_os_error() {
+        Some(17) => Some(EXDEV),
+        Some(32 | 33 | 1224) => Some(EBUSY),
+        Some(39 | 112) => Some(ENOSPC),
+        Some(123) => Some(ENOENT),
+        Some(145) => Some(ENOTEMPTY),
+        Some(206) => Some(ENAMETOOLONG),
+        Some(267) => Some(ENOTDIR),
+        // Reparse point que o Windows não segue (link simbólico no meio do caminho).
+        Some(1920 | 1921) => Some(ELOOP),
+        Some(1314) => Some(EPERM),
+        _ => None,
+    };
+    -codigo.unwrap_or(match e.kind() {
+        io::ErrorKind::NotFound => ENOENT,
+        io::ErrorKind::PermissionDenied => EACCES,
+        io::ErrorKind::AlreadyExists => EEXIST,
+        io::ErrorKind::Unsupported => EOPNOTSUPP,
+        _ => EINVAL,
+    })
 }
 
 /// true se o caminho do convidado está em /proc (virtual).
@@ -216,68 +308,114 @@ pub fn ident(path: &Path) -> u64 {
     h | 1
 }
 
-/// Metadados de um caminho do convidado: (é diretório, tamanho, identidade).
-pub fn stat_path(guest: &str) -> Result<(bool, u64, u64), i64> {
-    if is_proc(guest) {
-        return stat_proc(guest);
+/// Metadados de /dev e dos dispositivos simulados.
+fn dev_stat(guest: &str) -> Option<Stat> {
+    if guest == "/dev" {
+        return Some(Stat::simples(S_IFDIR | 0o755, 4096, ident(Path::new(guest))));
     }
-    if let Some(key) = with(|t| ram_key(t, guest)) {
-        return with(|t| match t.ram.get(&key) {
-            Some(n) => Ok((false, n.size(), ident(Path::new(&key)))),
-            None if ram_is_dir(t, &key) => Ok((true, 0, ident(Path::new(&key)))),
-            None => Err(-ENOENT),
-        });
-    }
-    let path = with(|t| resolve(&t.root, guest))?;
-    match std::fs::metadata(&path) {
-        Ok(m) => Ok((m.is_dir(), m.len(), ident(&path))),
-        Err(e) => Err(io_errno(&e)),
-    }
+    let nome = guest.strip_prefix("/dev/")?;
+    let &(_, _, rdev) = DISPOSITIVOS.iter().find(|d| d.0 == nome)?;
+    let mut s = Stat::simples(S_IFCHR | 0o666, 0, ident(Path::new(guest)));
+    s.rdev = rdev;
+    Some(s)
 }
 
-/// open(guest, flags): arquivo, diretório (só leitura) ou arquivo de /proc (só leitura).
-/// Flags de escrita (O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND) vão para o host.
+fn abre_dispositivo(guest: &str, flags: u64) -> Option<i64> {
+    let entrada = if guest == "/dev" {
+        if flags & O_ACCMODE != 0 {
+            return Some(-EISDIR);
+        }
+        let mut entries = pontos();
+        entries.extend(DISPOSITIVOS.iter().map(|d| (d.0.to_string(), DT_CHR)));
+        Fd::Dir {
+            entries,
+            pos: 0,
+            name: guest.to_string(),
+        }
+    } else {
+        let nome = guest.strip_prefix("/dev/")?;
+        match nome {
+            "stdin" => return Some(dup(0, 0)),
+            "stdout" => return Some(dup(1, 0)),
+            "stderr" => return Some(dup(2, 0)),
+            _ => {}
+        }
+        let &(_, dev, _) = DISPOSITIVOS.iter().find(|d| d.0 == nome)?;
+        if flags & O_DIRECTORY != 0 {
+            return Some(-ENOTDIR);
+        }
+        Fd::Dev {
+            dev,
+            name: guest.to_string(),
+        }
+    };
+    Some(with(|t| install(&mut t.fds, entrada)))
+}
+
+/// true se `fd` é /dev/zero (mmap dele é memória anônima).
+pub fn is_zero(fd: u64) -> bool {
+    with_fd(fd, |e| matches!(e, Fd::Dev { dev: Dev::Zero, .. })).unwrap_or(false)
+}
+
+/// open com o modo padrão de criação (0666).
 pub fn open(guest: &str, flags: u64) -> i64 {
-    let acc = flags & O_ACCMODE;
+    open_mode(guest, flags, 0o666)
+}
+
+/// openat(dirfd, path, flags, mode).
+pub fn open_at(dirfd: u64, path: &str, flags: u64, mode: u32) -> i64 {
+    let exclusivo = flags & O_CREAT != 0 && flags & O_EXCL != 0;
+    let segue = flags & O_NOFOLLOW == 0 && !exclusivo;
+    ops::com_caminho(dirfd, path, segue, |g| match open_mode(g, flags, mode) {
+        r if r < 0 => Err(r),
+        r => Ok(r),
+    })
+    .unwrap_or_else(|e| e)
+}
+
+/// open de um caminho absoluto já resolvido: arquivo, diretório (só leitura), dispositivo ou
+/// arquivo de /proc.
+fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
     if is_proc(guest) {
         return open_proc(guest, flags);
     }
-    if let Some(key) = with(|t| ram_key(t, guest)) {
-        return open_ram(&key, flags);
+    if let Some(r) = abre_dispositivo(guest, flags) {
+        return r;
     }
     with(|t| {
+        let perm = mode & 0o7777 & !t.umask;
+        if let Some(key) = ram_key(t, guest) {
+            return open_ram(t, &key, flags, perm);
+        }
         let path = match resolve(&t.root, guest) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let writing = acc != 0;
-        let mut o = OpenOptions::new();
-        o.read(acc != O_WRONLY);
-        if writing {
-            if flags & O_CREAT != 0 {
-                if flags & O_EXCL != 0 {
-                    o.create_new(true);
-                } else {
-                    o.create(true);
-                }
-            }
-            o.write(true)
-                .truncate(flags & O_TRUNC != 0)
-                .append(flags & O_APPEND != 0);
-        }
-        match o.open(&path) {
+        match abre_disco(&path, flags, perm) {
             Ok(f) => {
-                let ino = ident(&path);
+                if flags & O_DIRECTORY != 0 {
+                    return -ENOTDIR;
+                }
+                let acc = flags & O_ACCMODE;
                 let name = nome_guest(guest);
-                install(&mut t.fds, Fd::File { f, path, name, ino })
+                install(
+                    &mut t.fds,
+                    Fd::File {
+                        f,
+                        name,
+                        append: flags & O_APPEND != 0,
+                        readable: acc != O_WRONLY,
+                        writable: acc != 0,
+                    },
+                )
             }
             // Diretório não abre como arquivo no Windows: só se consulta is_dir após a falha,
             // para não pagar um stat extra em cada open de arquivo comum.
             Err(_) if path.is_dir() => {
-                if acc != 0 {
+                if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
                     return -EISDIR;
                 }
-                match list_dir(&path) {
+                match list_dir(t, guest, &path) {
                     Ok(entries) => install(
                         &mut t.fds,
                         Fd::Dir {
@@ -294,59 +432,100 @@ pub fn open(guest: &str, flags: u64) -> i64 {
     })
 }
 
+/// Abre um arquivo do disco; o que for criado recebe o modo pedido.
+fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
+    let acc = flags & O_ACCMODE;
+    if flags & O_CREAT != 0 {
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(f) => {
+                // Volume sem atributos estendidos (não NTFS) fica com o modo padrão.
+                let _ = disco::grava_modo(&f, S_IFREG | perm);
+                if acc == O_WRONLY && flags & O_APPEND == 0 {
+                    return Ok(f);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && flags & O_EXCL == 0 => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if acc != 0 && flags & O_TRUNC != 0 && flags & O_APPEND != 0 {
+        // A biblioteca padrão não aceita append com truncate numa só abertura.
+        OpenOptions::new().write(true).truncate(true).open(path)?;
+    }
+    let mut o = OpenOptions::new();
+    o.read(acc != O_WRONLY);
+    if acc != 0 {
+        if flags & O_APPEND != 0 {
+            o.append(true);
+        } else {
+            o.write(true).truncate(flags & O_TRUNC != 0);
+        }
+    }
+    o.open(path)
+}
+
 /// Abertura de um caminho em RAM (ver `ram_key`).
-fn open_ram(key: &str, flags: u64) -> i64 {
+fn open_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> i64 {
     let acc = flags & O_ACCMODE;
     let writing = acc != 0;
-    let ino = ident(Path::new(key));
-    with(|t| {
-        let existing = t.ram.get(key).cloned();
-        let node = match existing {
-            Some(n) => {
-                if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
-                    return -EEXIST;
-                }
-                n
+    let node = match t.ram.get(key) {
+        Some(e) => {
+            if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                return -EEXIST;
             }
-            None if ram_is_dir(t, key) => {
-                if writing {
-                    return -EISDIR;
+            match e {
+                RamEntry::Link(..) => return -ELOOP,
+                RamEntry::Dir(_) => {
+                    if writing || flags & O_CREAT != 0 {
+                        return -EISDIR;
+                    }
+                    let entries = ram_list(t, key);
+                    return install(
+                        &mut t.fds,
+                        Fd::Dir {
+                            entries,
+                            pos: 0,
+                            name: key.to_string(),
+                        },
+                    );
                 }
-                let entries = ram_list(t, key);
-                return install(
-                    &mut t.fds,
-                    Fd::Dir {
-                        entries,
-                        pos: 0,
-                        name: key.to_string(),
-                    },
-                );
+                RamEntry::File(n) => Arc::clone(n),
             }
-            None => {
-                if flags & O_CREAT == 0 {
-                    return -ENOENT;
-                }
-                let n: Node = RamNode::new();
-                t.ram.insert(key.to_string(), Arc::clone(&n));
-                n
-            }
-        };
-        if writing && flags & O_TRUNC != 0 {
-            let _ = node.set_len(0);
         }
-        install(
-            &mut t.fds,
-            Fd::Ram {
-                node,
-                pos: Arc::new(Mutex::new(0)),
-                readable: acc != O_WRONLY,
-                writable: writing,
-                append: flags & O_APPEND != 0,
-                ino,
-                name: key.to_string(),
-            },
-        )
-    })
+        None => {
+            if let Err(e) = ops::exige_pai(t, key) {
+                return e;
+            }
+            if flags & O_CREAT == 0 {
+                return -ENOENT;
+            }
+            let n: Node = RamNode::new();
+            n.meta.muda(|a| a.mode = S_IFREG | perm);
+            t.ram.insert(key.to_string(), RamEntry::File(Arc::clone(&n)));
+            n
+        }
+    };
+    if flags & O_DIRECTORY != 0 {
+        return -ENOTDIR;
+    }
+    if writing
+        && flags & O_TRUNC != 0
+        && let Err(e) = node.set_len(0)
+    {
+        return e;
+    }
+    install(
+        &mut t.fds,
+        Fd::Ram {
+            trava: Arc::new(trava::TravaRam::new(Arc::clone(&node))),
+            node,
+            pos: Arc::new(Mutex::new(0)),
+            readable: acc != O_WRONLY,
+            writable: writing,
+            append: flags & O_APPEND != 0,
+            name: key.to_string(),
+        },
+    )
 }
 
 /// Lê de um arquivo em RAM a partir de `*pos` e avança o cursor.
@@ -357,47 +536,33 @@ fn ram_read(node: &Node, pos: &Mutex<u64>, buf: &mut [u8]) -> i64 {
     n as i64
 }
 
-/// unlink(guest): remove um arquivo (não diretório) da raiz do convidado.
-pub fn unlink(guest: &str) -> i64 {
-    if is_proc(guest) {
-        return -EACCES;
-    }
-    if let Some(key) = with(|t| ram_key(t, guest)) {
-        return with(|t| {
-            if t.ram.remove(&key).is_some() {
-                0
-            } else if ram_is_dir(t, &key) {
-                -EISDIR
-            } else {
-                -ENOENT
-            }
-        });
-    }
-    with(|t| {
-        let path = match resolve(&t.root, guest) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        if path.is_dir() {
-            return -EISDIR;
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => 0,
-            Err(e) => io_errno(&e),
-        }
-    })
-}
-
-/// Lista um diretório com "." e ".." primeiro (como o Linux), depois por nome.
-fn list_dir(path: &Path) -> io::Result<Vec<(String, bool)>> {
-    let mut names = Vec::new();
+/// Lista um diretório do disco com "." e ".." primeiro (como o Linux), depois por nome. Os
+/// pontos de montagem virtuais aparecem mesmo que não existam no disco.
+fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>> {
+    let mut names = BTreeMap::new();
     for e in std::fs::read_dir(path)? {
         let e = e?;
-        let is_dir = e.file_type()?.is_dir();
-        names.push((e.file_name().to_string_lossy().into_owned(), is_dir));
+        let ft = e.file_type()?;
+        let tipo = if ft.is_symlink() {
+            DT_LNK
+        } else if ft.is_dir() {
+            DT_DIR
+        } else {
+            DT_REG
+        };
+        names.insert(nome_do_host(&e.file_name().to_string_lossy()), tipo);
     }
-    names.sort();
-    let mut entries = vec![(".".to_string(), true), ("..".to_string(), true)];
+    let pai = nome_guest(guest);
+    let montagens = t.tmpfs.iter().map(String::as_str).chain(["/dev", "/proc"]);
+    for m in montagens {
+        if let Some((dir, nome)) = m.rsplit_once('/')
+            && !nome.is_empty()
+            && (if dir.is_empty() { "/" } else { dir }) == pai
+        {
+            names.insert(nome.to_string(), DT_DIR);
+        }
+    }
+    let mut entries = pontos();
     entries.extend(names);
     Ok(entries)
 }
@@ -421,9 +586,13 @@ pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
         Fd::Dir { entries, pos, .. } => {
             let mut off = 0usize;
             while *pos < entries.len() {
-                let (name, is_dir) = &entries[*pos];
+                let (name, tipo) = &entries[*pos];
                 let reclen = (19 + name.len() + 1 + 7) & !7;
                 if off + reclen > buf.len() {
+                    // Nem o primeiro registro coube.
+                    if off == 0 {
+                        return -EINVAL;
+                    }
                     break;
                 }
                 let rec = &mut buf[off..off + reclen];
@@ -431,7 +600,7 @@ pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
                 rec[0..8].copy_from_slice(&((*pos + 1) as u64).to_le_bytes()); // d_ino
                 rec[8..16].copy_from_slice(&((*pos + 1) as i64).to_le_bytes()); // d_off
                 rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-                rec[18] = if *is_dir { 4 } else { 8 }; // DT_DIR / DT_REG
+                rec[18] = *tipo;
                 rec[19..19 + name.len()].copy_from_slice(name.as_bytes());
                 off += reclen;
                 *pos += 1;
@@ -465,7 +634,9 @@ pub fn with_fd<T>(fd: u64, f: impl FnOnce(&mut Fd) -> T) -> Result<T, i64> {
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     with_fd(fd, |entry| match entry {
         Fd::Stdin => io::stdin().read(buf).map_or(-EBADF, |n| n as i64),
-        Fd::File { f, .. } => f.read(buf).map_or(-EINVAL, |n| n as i64),
+        Fd::File {
+            f, readable: true, ..
+        } => f.read(buf).map_or_else(|e| io_errno(&e), |n| n as i64),
         Fd::Mem { data, pos, .. } => {
             let n = buf.len().min(data.len().saturating_sub(*pos));
             buf[..n].copy_from_slice(&data[*pos..*pos + n]);
@@ -478,16 +649,36 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
             readable: true,
             ..
         } => ram_read(node, pos, buf),
-        Fd::Ram { .. } => -EBADF,
-        Fd::Stdout | Fd::Stderr | Fd::Dir { .. } => -EBADF,
+        Fd::Dev { dev, .. } => le_dispositivo(*dev, buf) as i64,
+        Fd::Dir { .. } => -EISDIR,
+        _ => -EBADF,
     })
     .unwrap_or_else(|e| e)
 }
 
-/// write(fd, data) para arquivos do host (stdout/stderr são tratados em sys::io).
+fn le_dispositivo(dev: Dev, buf: &mut [u8]) -> usize {
+    match dev {
+        Dev::Null => return 0,
+        Dev::Zero | Dev::Full => buf.fill(0),
+        Dev::Random => crate::sys::aleatorio(buf),
+    }
+    buf.len()
+}
+
+fn escreve_dispositivo(dev: Dev, len: usize) -> Result<usize, i64> {
+    if dev == Dev::Full {
+        Err(-ENOSPC)
+    } else {
+        Ok(len)
+    }
+}
+
+/// write(fd, data) para arquivos (stdout/stderr são tratados em sys::io).
 pub fn write(fd: u64, data: &[u8]) -> i64 {
     with_fd(fd, |entry| match entry {
-        Fd::File { f, .. } => f.write(data).map_or(-EINVAL, |n| n as i64),
+        Fd::File {
+            f, writable: true, ..
+        } => f.write(data).map_or_else(|e| io_errno(&e), |n| n as i64),
         Fd::Ram {
             node,
             pos,
@@ -506,6 +697,9 @@ pub fn write(fd: u64, data: &[u8]) -> i64 {
             *p += n as u64;
             n as i64
         }
+        Fd::Dev { dev, .. } => {
+            escreve_dispositivo(*dev, data.len()).map_or_else(|e| e, |n| n as i64)
+        }
         _ => -EBADF,
     })
     .unwrap_or_else(|e| e)
@@ -514,28 +708,73 @@ pub fn write(fd: u64, data: &[u8]) -> i64 {
 /// pwrite: grava em `off` sem mexer na posição do descritor.
 pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     with_fd(fd, |entry| match entry {
-        Fd::File { f, .. } => f.seek_write(data, off).map_err(|e| io_errno(&e)),
+        Fd::File {
+            f,
+            writable: true,
+            append,
+            ..
+        } => {
+            // No Linux, pwrite com O_APPEND acrescenta no fim.
+            if *append {
+                f.write(data).map_err(|e| io_errno(&e))
+            } else {
+                // seek_write move o cursor do arquivo; o pwrite não pode mover.
+                let antes = f.stream_position().map_err(|e| io_errno(&e))?;
+                let n = f.seek_write(data, off).map_err(|e| io_errno(&e))?;
+                f.seek(SeekFrom::Start(antes)).map_err(|e| io_errno(&e))?;
+                Ok(n)
+            }
+        }
         Fd::Ram {
             node,
             writable: true,
             ..
         } => node.write_at(off, data),
+        Fd::Dev { dev, .. } => escreve_dispositivo(*dev, data.len()),
         _ => Err(-EBADF),
     })?
 }
 
 /// ftruncate: redimensiona um arquivo aberto para gravação.
 pub fn truncate(fd: u64, len: u64) -> i64 {
+    let raiz = with(|t| t.root.clone());
     with_fd(fd, |entry| match entry {
-        Fd::File { f, .. } => f.set_len(len).map_or_else(|e| io_errno(&e), |()| 0),
+        Fd::File {
+            f,
+            name,
+            writable: true,
+            append,
+            ..
+        } => {
+            // O handle de append não tem acesso para mudar o tamanho.
+            let r = if *append {
+                resolve(&raiz, name)
+                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
+                    .and_then(|p| OpenOptions::new().write(true).open(p)?.set_len(len))
+            } else {
+                f.set_len(len)
+            };
+            r.map_or_else(|e| io_errno(&e), |()| 0)
+        }
         Fd::Ram {
             node,
             writable: true,
             ..
-        } => match node.set_len(len) {
-            Ok(()) => 0,
-            Err(e) => e,
-        },
+        } => node.set_len(len).map_or_else(|e| e, |()| 0),
+        _ => -EINVAL,
+    })
+    .unwrap_or_else(|e| e)
+}
+
+/// fsync/fdatasync.
+pub fn fsync(fd: u64) -> i64 {
+    with_fd(fd, |entry| match entry {
+        Fd::File {
+            f, writable: true, ..
+        } => f.sync_all().map_or_else(|e| io_errno(&e), |()| 0),
+        // Sem acesso de escrita o Windows não descarrega; o que há para gravar saiu por outro
+        // descritor. RAM e dispositivos não têm o que persistir.
+        Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. } | Fd::Dev { .. } => 0,
         _ => -EINVAL,
     })
     .unwrap_or_else(|e| e)
@@ -545,7 +784,7 @@ const FALLOC_KEEP_SIZE: u64 = 1;
 const FALLOC_PUNCH_HOLE: u64 = 2;
 
 /// fallocate: modo 0 estende o arquivo; `PUNCH_HOLE|KEEP_SIZE` devolve a memória do trecho (só
-/// arquivo em RAM). `KEEP_SIZE` sozinho é reserva antecipada, que aqui não muda nada.
+/// arquivo). `KEEP_SIZE` sozinho é reserva antecipada, que aqui não muda nada.
 pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
     if (off as i64) < 0 || (len as i64) <= 0 {
         return -EINVAL;
@@ -555,6 +794,7 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
         return -EOPNOTSUPP;
     }
     let fim = off.saturating_add(len);
+    let raiz = with(|t| t.root.clone());
     with_fd(fd, |entry| match entry {
         Fd::Ram {
             node,
@@ -570,8 +810,18 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
             };
             r.map_or_else(|e| e, |()| 0)
         }
-        Fd::File { .. } if fura => -EOPNOTSUPP,
-        Fd::File { f, .. } => match f.metadata() {
+        // No disco o NTFS devolve os blocos (arquivo esparso); o tamanho não muda.
+        Fd::File {
+            name,
+            writable: true,
+            ..
+        } if fura => resolve(&raiz, name)
+            .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
+            .and_then(|p| disco::fura(&p, off, len))
+            .map_or_else(|e| io_errno(&e), |()| 0),
+        Fd::File {
+            f, writable: true, ..
+        } => match f.metadata() {
             Ok(m) if mode == 0 && fim > m.len() => {
                 f.set_len(fim).map_or_else(|e| io_errno(&e), |()| 0)
             }
@@ -597,7 +847,8 @@ fn nome_de(e: &Fd) -> String {
         Fd::File { name, .. }
         | Fd::Dir { name, .. }
         | Fd::Ram { name, .. }
-        | Fd::Mem { name, .. } => name.clone(),
+        | Fd::Mem { name, .. }
+        | Fd::Dev { name, .. } => name.clone(),
     }
 }
 
@@ -632,12 +883,17 @@ pub fn tmpfs_prefixes() -> Vec<String> {
 }
 
 /// Metadados de um nó de /proc. Link segue o alvo; descritor usa o próprio descritor.
-fn stat_proc(guest: &str) -> Result<(bool, u64, u64), i64> {
+fn stat_proc(guest: &str) -> Result<Stat, i64> {
+    let ino = ident(Path::new(guest));
+    let proc = |mode, size| Stat {
+        dev: meta::DEV_PROC,
+        ..Stat::simples(mode, size, ino)
+    };
     match procfs::lookup(guest) {
-        Some(procfs::Entry::File(d)) => Ok((false, d.len() as u64, ident(Path::new(guest)))),
-        Some(procfs::Entry::Dir(_)) => Ok((true, 0, ident(Path::new(guest)))),
-        Some(procfs::Entry::Link(alvo)) if !is_proc(&alvo) => stat_path(&alvo),
-        Some(procfs::Entry::Fd(n)) => fstat_info(n),
+        Some(procfs::Entry::File(d)) => Ok(proc(S_IFREG | 0o444, d.len() as u64)),
+        Some(procfs::Entry::Dir(_)) => Ok(proc(S_IFDIR | 0o555, 0)),
+        Some(procfs::Entry::Link(alvo)) if !is_proc(&alvo) => ops::stat_guest(&alvo),
+        Some(procfs::Entry::Fd(n)) => fstat(n),
         _ => Err(-ENOENT),
     }
 }
@@ -663,6 +919,10 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
             })
         }
         Some(procfs::Entry::Dir(entries)) => {
+            let entries: Vec<(String, u8)> = entries
+                .into_iter()
+                .map(|(n, dir)| (n, if dir { DT_DIR } else { DT_REG }))
+                .collect();
             if flags & O_ACCMODE != 0 {
                 return -EISDIR;
             }
@@ -692,18 +952,44 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
     }
 }
 
-/// Metadados de um descritor: (é diretório, tamanho, identidade). Sem clonar o caminho.
-pub fn fstat_info(fd: u64) -> Result<(bool, u64, u64), i64> {
+/// fstat: metadados de um descritor.
+pub fn fstat(fd: u64) -> Result<Stat, i64> {
+    enum Onde {
+        Pronto(Stat),
+        Caminho(String),
+    }
+    let chr = |ino| Onde::Pronto(Stat::simples(S_IFCHR | 0o620, 0, ino));
+    let onde = with_fd(fd, |entry| match entry {
+        // Arquivo aberto só para escrita pode não permitir a consulta pelo próprio handle.
+        Fd::File { f, name, .. } => {
+            disco::stat_handle(f).map_or_else(|_| Onde::Caminho(name.clone()), Onde::Pronto)
+        }
+        Fd::Ram { node, .. } => Onde::Pronto(node.meta.stat(node.size())),
+        Fd::Mem { data, name, .. } => Onde::Pronto(Stat::simples(
+            S_IFREG | 0o444,
+            data.len() as u64,
+            ident(Path::new(name)),
+        )),
+        Fd::Dir { name, .. } | Fd::Dev { name, .. } => Onde::Caminho(name.clone()),
+        Fd::Stdin => chr(1),
+        Fd::Stdout => chr(2),
+        Fd::Stderr => chr(3),
+    })?;
+    match onde {
+        Onde::Pronto(s) => Ok(s),
+        Onde::Caminho(c) => ops::stat_guest(&c),
+    }
+}
+
+/// flock(fd, op).
+pub fn flock(fd: u64, op: u64) -> i64 {
     with_fd(fd, |entry| match entry {
-        Fd::File { f, ino, .. } => f
-            .metadata()
-            .map(|m| (m.is_dir(), m.len(), *ino))
-            .map_err(|_| -EINVAL),
-        Fd::Ram { node, ino, .. } => Ok((false, node.size(), *ino)),
-        Fd::Mem { data, .. } => Ok((false, data.len() as u64, 0)),
-        Fd::Dir { .. } => Ok((true, 0, 0)),
-        Fd::Stdin | Fd::Stdout | Fd::Stderr => Ok((false, 0, 0)),
-    })?
+        Fd::File { f, .. } => trava::disco(f, op),
+        Fd::Ram { trava, .. } => trava.aplica(op),
+        _ => trava::valida(op).map(|_| ()),
+    })
+    .and_then(|r| r)
+    .map_or_else(|e| e, |()| 0)
 }
 
 /// Fonte de um mapeamento de arquivo: seção NT do próprio arquivo, ou o nó do temp FS.
@@ -730,12 +1016,21 @@ pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> 
 /// pread: lê em `off` sem mexer na posição do descritor (usado pelo mmap de arquivo).
 pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
     with_fd(fd, |entry| match entry {
-        Fd::File { f, .. } => f.seek_read(buf, off).map_err(|e| io_errno(&e)),
+        Fd::File {
+            f, readable: true, ..
+        } => {
+            // seek_read move o cursor do arquivo; o pread não pode mover.
+            let antes = f.stream_position().map_err(|e| io_errno(&e))?;
+            let n = f.seek_read(buf, off).map_err(|e| io_errno(&e))?;
+            f.seek(SeekFrom::Start(antes)).map_err(|e| io_errno(&e))?;
+            Ok(n)
+        }
         Fd::Ram {
             node,
             readable: true,
             ..
         } => Ok(node.read_at(off, buf)),
+        Fd::Dev { dev, .. } => Ok(le_dispositivo(*dev, buf)),
         Fd::Mem { data, .. } => {
             let start = (off as usize).min(data.len());
             let n = buf.len().min(data.len() - start);
@@ -786,7 +1081,21 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
             *pos = np as usize;
             np
         }
-        _ => -EINVAL,
+        // rewinddir/seekdir: a posição é o índice da entrada.
+        Fd::Dir { entries, pos, .. } => {
+            let np = match whence {
+                0 => off,
+                1 => *pos as i64 + off,
+                _ => return -EINVAL,
+            };
+            if np < 0 {
+                return -EINVAL;
+            }
+            *pos = (np as usize).min(entries.len());
+            np
+        }
+        Fd::Dev { .. } => 0,
+        _ => -ESPIPE,
     })
     .unwrap_or_else(|e| e)
 }
@@ -797,11 +1106,18 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         Fd::Stdin => Fd::Stdin,
         Fd::Stdout => Fd::Stdout,
         Fd::Stderr => Fd::Stderr,
-        Fd::File { f, path, name, ino } => Fd::File {
+        Fd::File {
+            f,
+            name,
+            append,
+            readable,
+            writable,
+        } => Fd::File {
             f: f.try_clone()?,
-            path: path.clone(),
             name: name.clone(),
-            ino: *ino,
+            append: *append,
+            readable: *readable,
+            writable: *writable,
         },
         Fd::Dir { entries, pos, name } => Fd::Dir {
             entries: entries.clone(),
@@ -813,21 +1129,25 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             pos: *pos,
             name: name.clone(),
         },
+        Fd::Dev { dev, name } => Fd::Dev {
+            dev: *dev,
+            name: name.clone(),
+        },
         Fd::Ram {
             node,
             pos,
+            trava,
             readable,
             writable,
             append,
-            ino,
             name,
         } => Fd::Ram {
             node: Arc::clone(node),
             pos: Arc::clone(pos),
+            trava: Arc::clone(trava),
             readable: *readable,
             writable: *writable,
             append: *append,
-            ino: *ino,
             name: name.clone(),
         },
     })
@@ -891,13 +1211,32 @@ pub fn console_of(fd: u64) -> Option<u32> {
     .flatten()
 }
 
-/// Permite ao chamador saber se o descritor foi aberto para escrita (usado por fcntl).
-pub fn is_writable(fd: u64) -> bool {
+/// Flags de acesso para F_GETFL.
+pub fn getfl(fd: u64) -> Result<u64, i64> {
     with_fd(fd, |entry| {
-        matches!(entry, Fd::File { .. } | Fd::Stdout | Fd::Stderr)
-            || matches!(entry, Fd::Ram { writable: true, .. })
+        let (r, w, a) = match entry {
+            Fd::File {
+                readable,
+                writable,
+                append,
+                ..
+            }
+            | Fd::Ram {
+                readable,
+                writable,
+                append,
+                ..
+            } => (*readable, *writable, *append),
+            Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
+            Fd::Stdout | Fd::Stderr | Fd::Dev { .. } => (true, true, false),
+        };
+        let acc = match (r, w) {
+            (true, true) => O_RDWR,
+            (false, true) => O_WRONLY,
+            _ => 0,
+        };
+        acc | if a { O_APPEND } else { 0 }
     })
-    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -905,12 +1244,8 @@ mod tests {
     use super::*;
 
     fn tabela(prefixos: &[&str]) -> Table {
-        Table {
-            root: PathBuf::from("raiz"),
-            fds: Vec::new(),
-            tmpfs: prefixos.iter().filter_map(|p| norm(p)).collect(),
-            ram: BTreeMap::new(),
-        }
+        let lista: Vec<String> = prefixos.iter().map(|p| p.to_string()).collect();
+        nova_tabela(PathBuf::from("raiz"), &lista)
     }
 
     #[test]
@@ -931,22 +1266,28 @@ mod tests {
         assert_eq!(ram_key(&t, "/tmp/../etc"), None);
     }
 
-    fn conteudo_ram(bytes: &[u8]) -> Node {
-        let n = RamNode::new();
-        n.write_at(0, bytes).expect("escrita de teste");
-        n
-    }
-
     #[test]
-    fn diretorio_em_ram_aparece_pelos_arquivos_abaixo() {
+    fn diretorio_em_ram_lista_so_os_filhos_diretos() {
         let mut t = tabela(&["/tmp"]);
-        t.ram.insert("/tmp/a/b.txt".into(), conteudo_ram(&[1]));
-        t.ram.insert("/tmp/c".into(), RamNode::new());
+        let dir = RamEntry::Dir(Arc::new(Meta::novo(S_IFDIR | 0o755)));
+        t.ram.insert("/tmp/a".into(), dir);
+        t.ram
+            .insert("/tmp/a/b.txt".into(), RamEntry::File(RamNode::new()));
+        t.ram
+            .insert("/tmp/c".into(), RamEntry::File(RamNode::new()));
         assert!(ram_is_dir(&t, "/tmp"));
         assert!(ram_is_dir(&t, "/tmp/a"));
         assert!(!ram_is_dir(&t, "/tmp/c"));
         let nomes: Vec<_> = ram_list(&t, "/tmp").into_iter().map(|e| e.0).collect();
         assert_eq!(nomes, [".", "..", "a", "c"]);
+    }
+
+    #[test]
+    fn nomes_proibidos_no_ntfs_nao_saem_da_raiz() {
+        let p = resolve(Path::new("raiz"), "/C:/a\\..\\b").unwrap();
+        assert!(p.starts_with("raiz"));
+        assert_eq!(p.components().count(), 3);
+        assert_eq!(nome_do_host(&nome_host("12:30?")), "12:30?");
     }
 
     #[test]

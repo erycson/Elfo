@@ -1,6 +1,6 @@
-//! Syscalls de E/S: write e writev sobre stdout/stderr.
+//! Syscalls de E/S: write e writev.
 
-use super::errno::{EBADF, EFAULT, EIO};
+use super::errno::{EFAULT, EIO};
 use crate::files;
 use crate::mem;
 use std::ptr;
@@ -18,20 +18,15 @@ pub fn write(fd: u64, buf: u64, count: u64) -> i64 {
         return -EFAULT;
     }
     // SAFETY: buf/count vêm do convidado, que deve passar um intervalo legível (sem checagem ainda).
-    let data = unsafe { mem::slice(buf, count as usize) };
+    write_bytes(fd, unsafe { mem::slice(buf, count as usize) })
+}
+
+/// Escreve bytes já no host em qualquer descritor (write e sendfile).
+pub fn write_bytes(fd: u64, data: &[u8]) -> i64 {
     match files::console_of(fd) {
         Some(1) => write_handle(STD_OUTPUT_HANDLE, data),
         Some(2) => write_handle(STD_ERROR_HANDLE, data),
         _ => files::write(fd, data),
-    }
-}
-
-/// Escreve bytes já no host em stdout/stderr (usado por sendfile, sem passar por ponteiro do convidado).
-pub fn write_bytes(fd: u64, data: &[u8]) -> i64 {
-    match fd {
-        1 => write_handle(STD_OUTPUT_HANDLE, data),
-        2 => write_handle(STD_ERROR_HANDLE, data),
-        _ => -EBADF,
     }
 }
 

@@ -107,6 +107,7 @@ pub fn lookup(guest: &str) -> Option<Entry> {
         ["meminfo"] => Some(Entry::File(meminfo().into_bytes())),
         ["cpuinfo"] => Some(Entry::File(cpuinfo().into_bytes())),
         ["uptime"] => Some(Entry::File(uptime().into_bytes())),
+        ["mounts"] => Some(Entry::File(mounts().into_bytes())),
         ["self"] => Some(Entry::Dir(process_entries(true))),
         ["self", rest @ ..] => {
             let g = lock();
@@ -127,7 +128,9 @@ pub fn link(guest: &str) -> Option<String> {
             let proc_ = g.as_ref()?;
             Some(format!("/{}", proc_.guest_name))
         }
-        ["self", "cwd"] | ["self", "root"] => Some("/".into()),
+        ["self", "cwd"] => Some(files::ops::cwd()),
+        ["self", "root"] => Some("/".into()),
+        ["mounts"] => Some("self/mounts".into()),
         ["self", "fd", n] => files::fd_guest_name(n.parse().ok()?),
         _ => None,
     }
@@ -141,6 +144,7 @@ fn root_entries() -> Vec<(String, bool)> {
         ("meminfo".into(), false),
         ("cpuinfo".into(), false),
         ("uptime".into(), false),
+        ("mounts".into(), false),
     ]
 }
 
@@ -155,6 +159,7 @@ fn process_entries(leader: bool) -> Vec<(String, bool)> {
         "fd",
         "maps",
         "mountinfo",
+        "mounts",
         "root",
         "stat",
         "status",
@@ -197,7 +202,9 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         ["mountinfo"] => Entry::File(mountinfo().into_bytes()),
         ["status"] => Entry::File(status(proc_).into_bytes()),
         ["stat"] => Entry::File(stat(proc_).into_bytes()),
-        ["cwd"] | ["root"] => Entry::Link("/".into()),
+        ["cwd"] => Entry::Link(files::ops::cwd()),
+        ["root"] => Entry::Link("/".into()),
+        ["mounts"] => Entry::File(mounts().into_bytes()),
         ["fd"] => Entry::Dir(
             files::fd_numbers()
                 .into_iter()
@@ -386,6 +393,15 @@ fn mountinfo() -> String {
     }
     let mut s = linhas.join("\n");
     s.push('\n');
+    s
+}
+
+/// /proc/mounts: os mesmos pontos de montagem do mountinfo, no formato antigo.
+fn mounts() -> String {
+    let mut s = String::from("elfo / elfo rw 0 0\nproc /proc proc rw 0 0\n");
+    for prefixo in files::tmpfs_prefixes() {
+        s.push_str(&format!("tmpfs {prefixo} tmpfs rw 0 0\n"));
+    }
     s
 }
 

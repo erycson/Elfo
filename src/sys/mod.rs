@@ -3,13 +3,17 @@
 
 use crate::mm;
 
-const AT_FDCWD: u64 = (-100i64) as u64;
+use crate::files::ops::AT_FDCWD;
 
 mod fs;
+mod info;
 mod io;
 mod proc;
 
 use crate::trace;
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 pub mod errno {
@@ -31,6 +35,16 @@ pub mod errno {
     pub const EPERM: i64 = 1;
     pub const EAGAIN: i64 = 11;
     pub const ETIMEDOUT: i64 = 110;
+    pub const ESRCH: i64 = 3;
+    pub const ECHILD: i64 = 10;
+    pub const ENODATA: i64 = 61;
+    pub const EBUSY: i64 = 16;
+    pub const EXDEV: i64 = 18;
+    pub const ENOSPC: i64 = 28;
+    pub const ESPIPE: i64 = 29;
+    pub const ENAMETOOLONG: i64 = 36;
+    pub const ENOTEMPTY: i64 = 39;
+    pub const ELOOP: i64 = 40;
 }
 
 const SYS_MMAP: u64 = 9;
@@ -91,6 +105,85 @@ const SYS_PRLIMIT64: u64 = 302;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_FUTEX: u64 = 202;
+const SYS_WAIT4: u64 = 61;
+const SYS_GETRUSAGE: u64 = 98;
+const SYS_COPY_FILE_RANGE: u64 = 326;
+const SYS_WAITID: u64 = 247;
+const SYS_FLOCK: u64 = 73;
+const SYS_FSYNC: u64 = 74;
+const SYS_FDATASYNC: u64 = 75;
+const SYS_TRUNCATE: u64 = 76;
+const SYS_CHDIR: u64 = 80;
+const SYS_FCHDIR: u64 = 81;
+const SYS_RENAME: u64 = 82;
+const SYS_MKDIR: u64 = 83;
+const SYS_RMDIR: u64 = 84;
+const SYS_CREAT: u64 = 85;
+const SYS_LINK: u64 = 86;
+const SYS_SYMLINK: u64 = 88;
+const SYS_CHMOD: u64 = 90;
+const SYS_FCHMOD: u64 = 91;
+const SYS_CHOWN: u64 = 92;
+const SYS_FCHOWN: u64 = 93;
+const SYS_LCHOWN: u64 = 94;
+const SYS_UMASK: u64 = 95;
+const SYS_SYSINFO: u64 = 99;
+const SYS_SYSLOG: u64 = 103;
+const SYS_SETUID: u64 = 105;
+const SYS_SETGID: u64 = 106;
+const SYS_SETPGID: u64 = 109;
+const SYS_GETPGRP: u64 = 111;
+const SYS_SETSID: u64 = 112;
+const SYS_SETREUID: u64 = 113;
+const SYS_SETREGID: u64 = 114;
+const SYS_GETGROUPS: u64 = 115;
+const SYS_SETGROUPS: u64 = 116;
+const SYS_SETRESUID: u64 = 117;
+const SYS_GETRESUID: u64 = 118;
+const SYS_SETRESGID: u64 = 119;
+const SYS_GETRESGID: u64 = 120;
+const SYS_GETPGID: u64 = 121;
+const SYS_GETSID: u64 = 124;
+const SYS_UTIME: u64 = 132;
+const SYS_MKNOD: u64 = 133;
+const SYS_STATFS: u64 = 137;
+const SYS_FSTATFS: u64 = 138;
+const SYS_GETPRIORITY: u64 = 140;
+const SYS_SETPRIORITY: u64 = 141;
+const SYS_SYNC: u64 = 162;
+const SYS_NANOSLEEP: u64 = 35;
+const SYS_SCHED_YIELD: u64 = 24;
+const SYS_SCHED_GETAFFINITY: u64 = 204;
+const SYS_CLOCK_NANOSLEEP: u64 = 230;
+const SYS_UTIMES: u64 = 235;
+const SYS_MKDIRAT: u64 = 258;
+const SYS_MKNODAT: u64 = 259;
+const SYS_FCHOWNAT: u64 = 260;
+const SYS_FUTIMESAT: u64 = 261;
+const SYS_RENAMEAT: u64 = 264;
+const SYS_LINKAT: u64 = 265;
+const SYS_SYMLINKAT: u64 = 266;
+const SYS_FCHMODAT: u64 = 268;
+const SYS_FACCESSAT: u64 = 269;
+const SYS_UTIMENSAT: u64 = 280;
+const SYS_SYNCFS: u64 = 306;
+const SYS_RENAMEAT2: u64 = 316;
+const SYS_FACCESSAT2: u64 = 439;
+const SYS_FCHMODAT2: u64 = 452;
+
+/// Preenche `dst` com bytes aleatórios do sistema (BCryptGenRandom).
+pub fn aleatorio(dst: &mut [u8]) {
+    // SAFETY: dst é uma fatia válida; com BCRYPT_USE_SYSTEM_PREFERRED_RNG o handle é nulo.
+    let st = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            dst.as_mut_ptr(),
+            dst.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    assert_eq!(st, 0, "BCryptGenRandom falhou");
+}
 
 /// Executa a syscall descrita pelo contexto (rax = número) e devolve o valor para rax.
 pub fn dispatch(c: &CONTEXT) -> i64 {
@@ -117,8 +210,8 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
         SYS_CLOCK_GETTIME => proc::clock_gettime(a[1]),
         SYS_SENDFILE => fs::sendfile(a[0], a[1], a[2], a[3]),
         SYS_UNAME => proc::uname(a[0]),
-        SYS_OPEN => fs::openat(AT_FDCWD, a[0], a[1]),
-        SYS_OPENAT => fs::openat(a[0], a[1], a[2]),
+        SYS_OPEN => fs::openat(AT_FDCWD, a[0], a[1], a[2]),
+        SYS_OPENAT => fs::openat(a[0], a[1], a[2], a[3]),
         SYS_CLOSE => fs::close(a[0]),
         SYS_FSTAT => fs::fstat(a[0], a[1]),
         SYS_NEWFSTATAT => fs::newfstatat(a[0], a[1], a[2], a[3]),
@@ -130,12 +223,12 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
         SYS_READV => fs::readv(a[0], a[1], a[2]),
         SYS_MREMAP => mm::mremap(a[0], a[1], a[2]),
         SYS_DUP2 => fs::dup2(a[0], a[1]),
-        SYS_DUP3 => fs::dup2(a[0], a[1]),
+        SYS_DUP3 => fs::dup3(a[0], a[1]),
         SYS_GETCWD => fs::getcwd(a[0], a[1]),
         SYS_BRK => mm::brk(a[0]),
         SYS_MMAP => mm::mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
-        SYS_READLINK => fs::readlink(a[0], a[1], a[2]),
-        SYS_READLINKAT => fs::readlink(a[1], a[2], a[3]),
+        SYS_READLINK => fs::readlinkat(AT_FDCWD, a[0], a[1], a[2]),
+        SYS_READLINKAT => fs::readlinkat(a[0], a[1], a[2], a[3]),
         SYS_MUNMAP => mm::munmap(a[0], a[1]),
         SYS_MSYNC => mm::msync(a[0], a[1]),
         SYS_MADVISE => mm::madvise(a[0], a[1], a[2]),
@@ -143,11 +236,11 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
         SYS_PREAD64 => fs::pread64(a[0], a[1], a[2], a[3]),
         SYS_PWRITE64 => fs::pwrite64(a[0], a[1], a[2], a[3]),
         SYS_FTRUNCATE => fs::ftruncate(a[0], a[1]),
-        SYS_UNLINK => fs::unlink(a[0]),
+        SYS_UNLINK => fs::unlinkat(AT_FDCWD, a[0], 0),
         SYS_UNLINKAT => fs::unlinkat(a[0], a[1], a[2]),
         SYS_MPROTECT => mm::mprotect(a[0], a[1], a[2]),
         SYS_WRITEV => io::writev(a[0], a[1], a[2]),
-        SYS_IOCTL => proc::ioctl(),
+        SYS_IOCTL => fs::ioctl(a[0]),
         SYS_GETPID => proc::getpid(),
         SYS_GETPPID => proc::getppid(),
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => proc::zero_id(),
@@ -155,9 +248,70 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
         SYS_PRCTL => proc::prctl(a[0]),
         SYS_GETRLIMIT => proc::getrlimit(a[0], a[1]),
         SYS_PRLIMIT64 => proc::prlimit64(a[1], a[2], a[3]),
-        SYS_ACCESS => fs::access(a[0], a[1]),
+        SYS_ACCESS => fs::faccessat(AT_FDCWD, a[0], a[1], 0),
         SYS_SET_TID_ADDRESS => proc::set_tid_address(),
         SYS_FUTEX => proc::futex(a[0], a[1], a[2], a[3]),
+        SYS_FLOCK => fs::flock(a[0], a[1]),
+        SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => fs::fsync(a[0]),
+        // Os dados já foram entregues ao cache do Windows a cada escrita.
+        SYS_SYNC => 0,
+        SYS_TRUNCATE => fs::truncate(a[0], a[1]),
+        SYS_CHDIR => fs::chdir(a[0]),
+        SYS_FCHDIR => fs::fchdir(a[0]),
+        SYS_RENAME => fs::renameat2(AT_FDCWD, a[0], AT_FDCWD, a[1], 0),
+        SYS_RENAMEAT => fs::renameat2(a[0], a[1], a[2], a[3], 0),
+        SYS_RENAMEAT2 => fs::renameat2(a[0], a[1], a[2], a[3], a[4]),
+        SYS_MKDIR => fs::mkdirat(AT_FDCWD, a[0], a[1]),
+        SYS_MKDIRAT => fs::mkdirat(a[0], a[1], a[2]),
+        SYS_RMDIR => fs::rmdir(a[0]),
+        SYS_CREAT => fs::creat(a[0], a[1]),
+        SYS_LINK => fs::linkat(AT_FDCWD, a[0], AT_FDCWD, a[1], 0),
+        SYS_LINKAT => fs::linkat(a[0], a[1], a[2], a[3], a[4]),
+        SYS_SYMLINK => fs::symlinkat(a[0], AT_FDCWD, a[1]),
+        SYS_SYMLINKAT => fs::symlinkat(a[0], a[1], a[2]),
+        SYS_MKNOD => fs::mknodat(AT_FDCWD, a[0], a[1]),
+        SYS_MKNODAT => fs::mknodat(a[0], a[1], a[2]),
+        SYS_CHMOD => fs::chmod_at(AT_FDCWD, a[0], a[1]),
+        SYS_FCHMOD => fs::fchmod(a[0], a[1]),
+        SYS_FCHMODAT | SYS_FCHMODAT2 => fs::chmod_at(a[0], a[1], a[2]),
+        SYS_CHOWN => fs::chown_at(AT_FDCWD, a[0], a[1], a[2], 0),
+        SYS_LCHOWN => fs::chown_at(AT_FDCWD, a[0], a[1], a[2], AT_SYMLINK_NOFOLLOW),
+        SYS_FCHOWN => fs::fchown(a[0], a[1], a[2]),
+        SYS_FCHOWNAT => fs::chown_at(a[0], a[1], a[2], a[3], a[4]),
+        SYS_UTIME => fs::utime(a[0], a[1]),
+        SYS_UTIMES => fs::futimesat(AT_FDCWD, a[0], a[1]),
+        SYS_FUTIMESAT => fs::futimesat(a[0], a[1], a[2]),
+        SYS_UTIMENSAT => fs::utimensat(a[0], a[1], a[2], a[3]),
+        SYS_UMASK => fs::umask(a[0]),
+        SYS_FACCESSAT => fs::faccessat(a[0], a[1], a[2], 0),
+        SYS_FACCESSAT2 => fs::faccessat(a[0], a[1], a[2], a[3]),
+        SYS_STATFS => info::statfs(a[0], a[1]),
+        SYS_FSTATFS => info::fstatfs(a[0], a[1]),
+        SYS_SYSINFO => info::sysinfo(a[0]),
+        SYS_SYSLOG => info::syslog(a[0]),
+        SYS_SCHED_YIELD => {
+            std::thread::yield_now();
+            0
+        }
+        SYS_SCHED_GETAFFINITY => info::sched_getaffinity(a[0], a[1], a[2]),
+        SYS_GETPRIORITY => info::getpriority(a[0], a[1]),
+        SYS_SETPRIORITY => info::setpriority(a[0], a[1], a[2]),
+        SYS_NANOSLEEP => info::nanosleep(a[0]),
+        SYS_CLOCK_NANOSLEEP => info::clock_nanosleep(a[0], a[1], a[2]),
+        SYS_GETGROUPS => info::getgroups(a[0]),
+        SYS_SETGROUPS => 0,
+        SYS_SETUID | SYS_SETGID => info::set_ids(&a[..1]),
+        SYS_SETREUID | SYS_SETREGID => info::set_ids(&a[..2]),
+        SYS_SETRESUID | SYS_SETRESGID => info::set_ids(&a[..3]),
+        SYS_GETRESUID | SYS_GETRESGID => info::get_res_ids([a[0], a[1], a[2]]),
+        SYS_SETPGID => info::grupo(a[0]).min(0),
+        SYS_GETPGRP | SYS_SETSID => info::grupo(0),
+        SYS_GETPGID | SYS_GETSID => info::grupo(a[0]),
+        188..=199 => fs::xattr(nr, a[0]),
+        SYS_COPY_FILE_RANGE => fs::copy_file_range(a),
+        SYS_GETRUSAGE => info::getrusage(a[0], a[1]),
+        // Sem fork não há filhos para esperar.
+        SYS_WAIT4 | SYS_WAITID => -errno::ECHILD,
         SYS_EXIT | SYS_EXIT_GROUP => proc::exit_process(a[0]),
         _ => {
             eprintln!(

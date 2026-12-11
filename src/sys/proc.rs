@@ -1,6 +1,6 @@
 //! Syscalls de processo/thread e o mínimo de terminal exigido pelo musl.
 
-use super::errno::{EAGAIN, EFAULT, EINVAL, ENOSYS, ENOTTY, EPERM, ETIMEDOUT};
+use super::errno::{EAGAIN, EFAULT, EINVAL, ENOSYS, EPERM, ETIMEDOUT};
 use crate::fsemu;
 use crate::mem;
 use crate::procfs;
@@ -8,18 +8,10 @@ use std::time::Duration;
 const RLIMIT_NOFILE: u64 = 7;
 const RLIMIT_STACK: u64 = 3;
 
-use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-};
 use windows_sys::Win32::System::Threading::{ExitProcess, GetCurrentProcessId, GetCurrentThreadId};
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
-
-/// ioctl: nenhum descritor é terminal nesta etapa.
-pub fn ioctl() -> i64 {
-    -ENOTTY
-}
 
 /// getuid/getgid/geteuid/getegid: o convidado roda como root (sem modelo de usuários ainda).
 pub fn zero_id() -> i64 {
@@ -184,20 +176,8 @@ pub fn getrandom(buf: u64, len: u64) -> i64 {
     }
     // SAFETY: buf/len vêm do convidado, que deve passar um intervalo gravável.
     let dst = unsafe { mem::slice_mut(buf, len as usize) };
-    // SAFETY: dst é uma fatia válida; com BCRYPT_USE_SYSTEM_PREFERRED_RNG o handle é nulo.
-    let st = unsafe {
-        BCryptGenRandom(
-            std::ptr::null_mut(),
-            dst.as_mut_ptr(),
-            dst.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    if st == 0 {
-        len as i64
-    } else {
-        -super::errno::EIO
-    }
+    super::aleatorio(dst);
+    len as i64
 }
 
 const FUTEX_WAIT: u64 = 0;

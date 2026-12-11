@@ -142,6 +142,15 @@ Limitações conhecidas deste degrau:
 - `/proc/self/fd` não lista o descritor do próprio diretório que está sendo lido.
 - `mountinfo` mostra a raiz como caminho do host e cada prefixo de `ELFO_TMPFS` como `tmpfs`; ids e opções são fixos.
 
+### Syscalls de arquivo e sistema (varredura de programas reais)
+Busybox, Python 3.12 e PHP 8.3 rodados no loader; o que apareceu como `ENOSYS` fora de threads, sinais, fork, pipe/poll e sockets foi implementado.
+- Arquivos: diretórios, rename, links duros e simbólicos, permissões, dono, tempos, `truncate`, `fsync`, `flock`, `statfs`, `sendfile`, `copy_file_range`, atributos estendidos (lista vazia), `/dev/null`, `zero`, `full`, `random`, `urandom`, `/proc/mounts`.
+- No disco, modo, dono e links são gravados no formato do WSL (EAs `$LXMOD`/`$LXUID`/`$LXGID` e reparse `LX_SYMLINK`).
+- Sistema: `sysinfo`, `getrusage`, `nanosleep`, prioridade, afinidade, ids (sempre root), grupos de sessão, `wait4` (`ECHILD`, não há filhos).
+- Testes: `tests/arquivos.rs` (disco e RAM) com `fixtures/musl/arquivos.c`.
+- Limitações: `flock` em conflito bloqueante sobre arquivo em RAM encerra o loader; travas `fcntl` não valem entre processos do loader; `mknod` só cria arquivo comum (FIFO dá `EPERM`); `alarm`/`setitimer` dependem de sinais (degrau 10).
+- Ainda sem implementação: `pipe`, `poll`, `select`, `epoll` (degraus 11 e 13), threads (9), sinais (10), `fork`/`exec` (11), sockets (13).
+
 ### Requisitos de fork e sockets (valem para os degraus 11 e 13)
 
 - O descritor do Linux é uma referência a uma descrição de arquivo, com cursor e flags compartilhados. Fork duplica a tabela de descritores e compartilha as descrições. Isso já vale para arquivo em RAM, onde o cursor é um `Arc` compartilhado.

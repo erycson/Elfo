@@ -199,7 +199,8 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     }
     let len = align_up(len, PAGE);
     let fixed = flags & MAP_FIXED != 0;
-    let anon = flags & MAP_ANONYMOUS != 0;
+    // Mapear /dev/zero é o mesmo que pedir memória anônima.
+    let anon = flags & MAP_ANONYMOUS != 0 || files::is_zero(fd);
     let shared = flags & MAP_SHARED != 0;
     if !anon && shared && !fixed && prot & PROT_EXEC == 0 {
         return map_file_view(fd, off, len, prot, flags);
@@ -259,8 +260,8 @@ fn map_file_view(fd: u64, off: u64, len: u64, prot: u64, flags: u64) -> i64 {
     let mlen = match &src {
         MapSrc::Ram(_) => len,
         MapSrc::File(_) => {
-            let size = match files::fstat_info(fd) {
-                Ok((_, size, _)) => size,
+            let size = match files::fstat(fd) {
+                Ok(s) => s.size,
                 Err(e) => return e,
             };
             if off >= size {

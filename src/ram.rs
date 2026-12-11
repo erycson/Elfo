@@ -19,6 +19,7 @@
 //!
 //! Ordem de travas: TABELA de arquivos -> STATE do mm -> este nó. Este nó nunca chama o mm.
 
+use crate::files::{Donos, Meta, S_IFREG};
 use crate::mm::PAGE;
 use crate::section::{self, GRAN, Pedaco, Section, View};
 use crate::sys::errno::{EINVAL, ENOMEM};
@@ -245,6 +246,10 @@ fn solta_segmento(d: &mut Data, i: usize) {
 }
 
 pub struct RamNode {
+    /// Inode, modo, dono e tempos do arquivo.
+    pub meta: Meta,
+    /// Donos do flock.
+    pub donos: Mutex<Donos>,
     passo: u64,
     d: Mutex<Data>,
 }
@@ -272,6 +277,8 @@ impl RamNode {
 
     fn com_passo(passo: u64) -> Arc<RamNode> {
         Arc::new(RamNode {
+            meta: Meta::novo(S_IFREG | 0o644),
+            donos: Mutex::default(),
             passo,
             d: Mutex::new(Data {
                 segs: Vec::new(),
@@ -380,6 +387,7 @@ impl RamNode {
     /// Grava `data` em `off`, estendendo o arquivo se preciso (o buraco fica com zeros).
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<usize, i64> {
         let end = off.checked_add(data.len() as u64).ok_or(-ENOMEM)?;
+        self.meta.tocado();
         let mut d = self.lock();
         if !data.is_empty() {
             self.alcanca(&mut d, (end - 1) / self.passo)?;
@@ -419,6 +427,7 @@ impl RamNode {
     /// Define o tamanho: encolhe (devolvendo a memória cortada) ou estende com zeros. Como no
     /// Linux, o que fica além do fim deixa de existir mesmo para quem tem o arquivo mapeado.
     pub fn set_len(&self, new_len: u64) -> Result<(), i64> {
+        self.meta.tocado();
         let mut d = self.lock();
         let len = d.len;
         if new_len < len {
@@ -476,6 +485,7 @@ impl RamNode {
 
     /// `fallocate(PUNCH_HOLE)`: zera [off, off+n) sem mudar o tamanho e devolve a memória.
     pub fn fura(&self, off: u64, n: u64) -> Result<(), i64> {
+        self.meta.tocado();
         let mut d = self.lock();
         let len = d.len;
         let fim = off.saturating_add(n).min(len);
