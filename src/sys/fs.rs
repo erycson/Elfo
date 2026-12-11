@@ -39,6 +39,22 @@ pub fn openat(_dirfd: u64, path: u64, flags: u64) -> i64 {
     }
 }
 
+/// pread64(fd, buf, count, off): lê sem mudar a posição do descritor.
+pub fn pread64(fd: u64, buf: u64, count: u64, off: u64) -> i64 {
+    if count == 0 {
+        return 0;
+    }
+    if buf == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: buf/count vêm do convidado, que deve passar um intervalo gravável.
+    let data = unsafe { mem::slice_mut(buf, count as usize) };
+    match files::pread(fd, off, data) {
+        Ok(n) => n as i64,
+        Err(e) => e,
+    }
+}
+
 /// pwrite64(fd, buf, count, off): grava sem mudar a posição do descritor.
 pub fn pwrite64(fd: u64, buf: u64, count: u64, off: u64) -> i64 {
     if count == 0 {

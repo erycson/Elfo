@@ -5,8 +5,8 @@
 //! e só depois fica RX (W^X). Região RWX é recusada.
 
 use crate::files::MapSrc;
-use crate::ram::RamNode;
-use crate::section::{self, View};
+use crate::ram::Mapa;
+use crate::section;
 use crate::sys::errno::{EINVAL, ENOMEM};
 use crate::{files, rewrite, trace, veh};
 use std::collections::BTreeMap;
@@ -52,17 +52,25 @@ struct State {
 }
 
 /// View de seção registrada: o intervalo [start, end) do convidado mostra `src` a partir de `off`.
-/// `base` é a base do NT (para NtUnmapViewOfSection); `perms` são os bits PROT_* do convidado.
+/// `mapa` são as views do NT (arquivo em RAM pode ter várias). Um `munmap` parcial divide o
+/// registro e os pedaços compartilham o mesmo `mapa`; `perms` são os bits PROT_* do convidado.
 #[derive(Clone)]
 struct SecView {
     start: u64,
     end: u64,
-    base: u64,
+    mapa: Arc<Mapa>,
     off: u64,
     src: MapSrc,
     shared: bool,
     writable: bool,
     perms: u64,
+}
+
+impl SecView {
+    /// Só view de arquivo do disco, compartilhada e com escrita, tem o que gravar de volta.
+    fn do_disco(&self) -> bool {
+        self.shared && self.writable && matches!(self.src, MapSrc::File(_))
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -244,52 +252,56 @@ fn map_file_view(fd: u64, off: u64, len: u64, prot: u64, flags: u64) -> i64 {
         Ok(s) => s,
         Err(e) => return e,
     };
-    // O NT só mapeia até o tamanho exato do arquivo (a seção tem esse tamanho). A sobra da última
-    // página lê zero, como no Linux; páginas inteiras além do EOF não ganham view (no Linux dão
-    // SIGBUS). É a diferença documentada no DEGRAUS.md.
-    let size = match files::fstat_info(fd) {
-        Ok((_, size, _)) => size,
-        Err(e) => return e,
+    // Disco: o NT só mapeia até o tamanho exato do arquivo (a seção tem esse tamanho). A sobra da
+    // última página lê zero, como no Linux; páginas inteiras além do EOF não ganham view (no Linux
+    // dão SIGBUS). É a diferença documentada no DEGRAUS.md. Arquivo em RAM mapeia a faixa pedida
+    // inteira, e ela acompanha o crescimento do arquivo.
+    let mlen = match &src {
+        MapSrc::Ram(_) => len,
+        MapSrc::File(_) => {
+            let size = match files::fstat_info(fd) {
+                Ok((_, size, _)) => size,
+                Err(e) => return e,
+            };
+            if off >= size {
+                return -EINVAL;
+            }
+            len.min(size - off)
+        }
     };
-    if off >= size {
-        return -EINVAL;
-    }
-    let mlen = len.min(size - off);
-    let view = match map_src(&src, off, mlen, shared, writable, None) {
+    let view = match map_src(&src, off, mlen, shared, writable) {
         Ok(v) => v,
         Err(e) => return e,
     };
+    let user = view.user;
     lock()
         .as_mut()
         .expect("mm::init nao foi chamado")
         .views
         .push(SecView {
-            start: view.user,
-            end: view.user + mlen,
-            base: view.base,
+            start: user,
+            end: user + mlen,
+            mapa: Arc::new(view),
             off,
             src,
             shared,
             writable,
             perms: prot,
         });
-    record(view.user, len, prot, "[file]");
-    view.user as i64
+    record(user, len, prot, "[file]");
+    user as i64
 }
 
-/// Cria a view de `src` em [off, off+len). `at` é o endereço do convidado quando é fixo.
-fn map_src(
-    src: &MapSrc,
-    off: u64,
-    len: u64,
-    shared: bool,
-    writable: bool,
-    at: Option<u64>,
-) -> Result<View, i64> {
+/// Cria o mapeamento de `src` em [off, off+len).
+fn map_src(src: &MapSrc, off: u64, len: u64, shared: bool, writable: bool) -> Result<Mapa, i64> {
     let prot = section::file_prot(shared, writable);
     match src {
-        MapSrc::File(sec) => section::map(sec, off, len, prot, at),
-        MapSrc::Ram(node) => node.map(off, len, prot, at),
+        MapSrc::File(sec) => section::map(sec, off, len, prot, None).map(|v| Mapa {
+            user: v.user,
+            bases: vec![v.base],
+            _secs: Vec::new(),
+        }),
+        MapSrc::Ram(node) => node.map(off, len, prot),
     }
 }
 
@@ -307,8 +319,9 @@ fn fill_from_file(fd: u64, off: u64, addr: u64, len: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Desfaz as views que cruzam [lo, hi). As pontas que sobram são remapeadas no mesmo endereço.
-/// Devolve true se alguma view foi tocada.
+/// Retira [lo, hi) das views. Nada é remapeado (o NT só desfaz uma view inteira): o trecho fica
+/// inacessível e as views saem quando o último pedaço do mapeamento sai. Devolve true se alguma
+/// view foi tocada.
 fn unmap_views(st: &mut State, lo: u64, hi: u64) -> Result<bool, i64> {
     let mut hit = false;
     let mut i = 0;
@@ -319,28 +332,24 @@ fn unmap_views(st: &mut State, lo: u64, hi: u64) -> Result<bool, i64> {
             continue;
         }
         hit = true;
+        let sobra = v.start < lo || v.end > hi;
+        if sobra || Arc::strong_count(&v.mapa) > 1 {
+            let (a, b) = (v.start.max(lo), v.end.min(hi));
+            section::bloqueia(a, b - a)?;
+        }
         let v = st.views.remove(i);
-        section::unmap(v.base);
-        let mut pieces = Vec::with_capacity(2);
         if v.start < lo {
-            pieces.push((v.start, lo));
+            let mut antes = v.clone();
+            antes.end = lo;
+            st.views.insert(i, antes);
+            i += 1;
         }
         if v.end > hi {
-            pieces.push((hi, v.end));
-        }
-        for (start, end) in pieces {
-            let off = v.off + (start - v.start);
-            let view = map_src(&v.src, off, end - start, v.shared, v.writable, Some(start))?;
-            st.views.push(SecView {
-                start,
-                end,
-                base: view.base,
-                off,
-                src: v.src.clone(),
-                shared: v.shared,
-                writable: v.writable,
-                perms: v.perms,
-            });
+            let mut depois = v.clone();
+            depois.start = hi;
+            depois.off = v.off + (hi - v.start);
+            st.views.insert(i, depois);
+            i += 1;
         }
     }
     Ok(hit)
@@ -392,16 +401,21 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64) -> i64 {
                 let v = &st.views[i];
                 (v.src.clone(), v.off, v.shared, v.writable, v.perms)
             };
-            let view = match map_src(&src, off, new_len, shared, writable, None) {
+            let view = match map_src(&src, off, new_len, shared, writable) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            section::unmap(st.views[i].base);
+            // Se outro pedaço ainda usa as views antigas, este trecho precisa ficar inacessível.
+            if Arc::strong_count(&st.views[i].mapa) > 1
+                && let Err(e) = section::bloqueia(old, old_len)
+            {
+                return e;
+            }
             let novo = view.user;
             st.views[i] = SecView {
                 start: novo,
                 end: novo + new_len,
-                base: view.base,
+                mapa: Arc::new(view),
                 off,
                 src,
                 shared,
@@ -444,7 +458,7 @@ pub fn msync(addr: u64, len: u64) -> i64 {
     for v in st
         .views
         .iter()
-        .filter(|v| v.shared && v.writable && v.start < end && v.end > addr)
+        .filter(|v| v.do_disco() && v.start < end && v.end > addr)
     {
         let a = v.start.max(addr);
         let b = v.end.min(end);
@@ -459,36 +473,10 @@ pub fn msync(addr: u64, len: u64) -> i64 {
 pub fn flush_shared() {
     let g = lock();
     if let Some(st) = g.as_ref() {
-        for v in st.views.iter().filter(|v| v.shared && v.writable) {
+        for v in st.views.iter().filter(|v| v.do_disco()) {
             if let Err(e) = section::flush(v.start, v.end - v.start) {
                 eprintln!("[loader] flush das views na saida falhou (errno {e})");
             }
-        }
-    }
-}
-
-/// Chamado por `RamNode` depois de trocar a seção: remapeia no mesmo endereço as views do nó.
-/// Entre o desmapear e o remapear o convidado não roda (uma thread só, até o degrau 9).
-pub fn ram_moved(node: &Arc<RamNode>) {
-    let mut g = lock();
-    // Sem mm::init não há views a remapear.
-    let Some(st) = g.as_mut() else { return };
-    for v in st.views.iter_mut() {
-        let MapSrc::Ram(n) = &v.src else { continue };
-        if !Arc::ptr_eq(n, node) {
-            continue;
-        }
-        section::unmap(v.base);
-        match map_src(
-            &v.src,
-            v.off,
-            v.end - v.start,
-            v.shared,
-            v.writable,
-            Some(v.start),
-        ) {
-            Ok(view) => v.base = view.base,
-            Err(e) => eprintln!("[loader] remapeamento de view em RAM falhou (errno {e})"),
         }
     }
 }
@@ -512,13 +500,54 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
             )
         };
     }
-    match finish(addr, len, prot) {
+    let resultado = match protege_views_ram(addr, len, prot) {
+        Some(r) => r,
+        None => finish(addr, len, prot),
+    };
+    match resultado {
         Ok(()) => {
             record(addr, len, prot, "[anon]");
             0
         }
         Err(e) => e,
     }
+}
+
+/// mprotect (sem PROT_EXEC) sobre arquivo em RAM: a faixa pode ser feita de várias views, e o
+/// VirtualProtect não cruza a emenda, então é aplicado pedaço a pedaço. Página além do fim do
+/// arquivo ainda não existe; ela recebe commit para guardar a proteção pedida. None = o intervalo
+/// não é (só) de arquivo em RAM.
+fn protege_views_ram(addr: u64, len: u64, prot: u64) -> Option<Result<(), i64>> {
+    if prot & PROT_EXEC != 0 {
+        return None;
+    }
+    let end = addr.checked_add(len)?;
+    let mut partes = Vec::new();
+    {
+        let g = lock();
+        let st = g.as_ref()?;
+        for v in &st.views {
+            if !matches!(v.src, MapSrc::Ram(_)) || v.start >= end || v.end <= addr {
+                continue;
+            }
+            let bases = &v.mapa.bases;
+            let fins = bases.iter().skip(1).copied().chain([u64::MAX]);
+            for (&ini, fim) in bases.iter().zip(fins) {
+                let a = ini.max(v.start).max(addr);
+                let b = fim.min(v.end).min(end);
+                if a < b {
+                    partes.push((a, b - a));
+                }
+            }
+        }
+    }
+    if partes.iter().map(|p| p.1).sum::<u64>() != len {
+        return None;
+    }
+    Some(partes.into_iter().try_for_each(|(a, n)| {
+        section::commit(a, n)?;
+        finish(a, n, prot)
+    }))
 }
 
 /// brk(addr): addr == 0 consulta a quebra atual; falha devolve a quebra atual (semântica do Linux).
@@ -679,7 +708,7 @@ mod tests {
         assert_eq!(munmap(addr as u64, PAGE), 0);
         files::close(fd as u64);
 
-        // Temp FS: a view é a seção de paginação; crescer o arquivo troca a seção e remapeia.
+        // Temp FS: a faixa é feita das seções dos segmentos; crescer o arquivo não mexe nela.
         let fd = files::open("/tmp/x.bin", O_RDWR | O_CREAT | O_TRUNC);
         assert!(fd >= 0, "open devolveu {fd}");
         assert_eq!(files::write(fd as u64, &zeros), PAGE as i64);
@@ -687,12 +716,12 @@ mod tests {
         assert!(addr > 0, "mmap em RAM devolveu {addr}");
         // SAFETY: página mapeada em RW por uma view viva.
         unsafe { *(addr as *mut u8) = 0xCD };
-        // Escreve além da capacidade: a seção é trocada e a view tem de ser remapeada.
+        // Cresce o arquivo com o mapeamento ativo.
         assert_eq!(
             files::pwrite(fd as u64, 5 * PAGE, &[7u8; PAGE as usize]),
             Ok(PAGE as usize)
         );
-        // SAFETY: a view foi remapeada no mesmo endereço; a página continua mapeada.
+        // SAFETY: o mapeamento não muda quando o arquivo cresce.
         assert_eq!(
             unsafe { *(addr as *const u8) },
             0xCD,

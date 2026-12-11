@@ -11,8 +11,48 @@ use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection}
 use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
-    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SECTION_ALL_ACCESS,
+    MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery,
 };
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtAllocateVirtualMemory(
+        process: HANDLE,
+        base: *mut *mut c_void,
+        zero_bits: usize,
+        size: *mut usize,
+        alloc_type: u32,
+        protect: u32,
+    ) -> NTSTATUS;
+    fn NtAllocateVirtualMemoryEx(
+        process: HANDLE,
+        base: *mut *mut c_void,
+        size: *mut usize,
+        alloc_type: u32,
+        protect: u32,
+        params: *mut c_void,
+        param_count: u32,
+    ) -> NTSTATUS;
+    fn NtFreeVirtualMemory(
+        process: HANDLE,
+        base: *mut *mut c_void,
+        size: *mut usize,
+        free_type: u32,
+    ) -> NTSTATUS;
+    fn NtMapViewOfSectionEx(
+        section: HANDLE,
+        process: HANDLE,
+        base: *mut *mut c_void,
+        offset: *mut i64,
+        view_size: *mut usize,
+        alloc_type: u32,
+        protect: u32,
+        params: *mut c_void,
+        param_count: u32,
+    ) -> NTSTATUS;
+}
 
 /// SECTION_INHERIT: a view não é herdada por processos filhos (ViewShare).
 const VIEW_SHARE: i32 = 1;
@@ -74,6 +114,7 @@ pub fn create_for_file(file: HANDLE, prot: u32) -> Result<Section, i64> {
 
 /// Seção de memória de paginação de `size` bytes (temp FS). O conteúdo some quando a última
 /// referência fecha.
+#[cfg(test)]
 pub fn create_anon(size: u64) -> Result<Section, i64> {
     let max = size as i64;
     let mut h: HANDLE = null_mut();
@@ -90,6 +131,172 @@ pub fn create_anon(size: u64) -> Result<Section, i64> {
         )
     };
     check(st).map(|()| Section(h))
+}
+
+/// Seção de paginação só reservada: `size` bytes de endereço, sem memória cobrada. As páginas
+/// passam a existir com `commit` numa view dela, e valem para todas as views da seção.
+pub fn create_reserve(size: u64) -> Result<Section, i64> {
+    let max = size as i64;
+    let mut h: HANDLE = null_mut();
+    // SAFETY: ponteiros válidos; sem arquivo de origem.
+    let st = unsafe {
+        NtCreateSection(
+            &mut h,
+            SECTION_ALL_ACCESS,
+            std::ptr::null(),
+            &max,
+            PAGE_READWRITE,
+            SEC_RESERVE,
+            null_mut(),
+        )
+    };
+    check(st).map(|()| Section(h))
+}
+
+/// Commit de [addr, addr+len) dentro de uma view de seção reservada. Páginas já commitadas ficam
+/// como estão (o conteúdo não muda).
+pub fn commit(addr: u64, len: u64) -> Result<(), i64> {
+    let mut base = addr as *mut c_void;
+    let mut size = len as usize;
+    // SAFETY: o kernel valida o intervalo; só atua sobre a view informada.
+    let st = unsafe {
+        NtAllocateVirtualMemory(
+            CURRENT_PROCESS,
+            &mut base,
+            0,
+            &mut size,
+            MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    check(st)
+}
+
+/// Torna [addr, addr+len) de uma ou mais views inacessível, sem desfazê-las. Só as páginas
+/// commitadas mudam; as demais já falham ao acesso.
+pub fn bloqueia(addr: u64, len: u64) -> Result<(), i64> {
+    let end = addr + len;
+    let mut a = addr;
+    while a < end {
+        // SAFETY: a estrutura é só de inteiros e ponteiros; zerada é válida como saída.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: ponteiro e tamanho da estrutura de saída corretos.
+        let n = unsafe {
+            VirtualQuery(
+                a as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if n == 0 {
+            return Err(-ENOMEM);
+        }
+        let fim = (info.BaseAddress as u64 + info.RegionSize as u64).min(end);
+        if info.State == MEM_COMMIT {
+            let mut antes = 0u32;
+            // SAFETY: região commitada, informada pelo VirtualQuery.
+            let ok = unsafe {
+                VirtualProtect(
+                    a as *const c_void,
+                    (fim - a) as usize,
+                    PAGE_NOACCESS,
+                    &mut antes,
+                )
+            };
+            if ok == 0 {
+                return Err(-ENOMEM);
+            }
+        }
+        a = fim;
+    }
+    Ok(())
+}
+
+/// Pedaço de uma view contínua: `len` bytes de `sec` a partir de `off`.
+pub struct Pedaco<'a> {
+    pub sec: &'a Section,
+    pub off: u64,
+    pub len: u64,
+}
+
+/// Mapeia vários pedaços em endereços consecutivos, como uma faixa só. Todo `off` é múltiplo de
+/// 64 KB, e todo `len` também, menos o do último (múltiplo de página).
+/// Devolve a base de cada pedaço (a primeira é o início da faixa); cada uma sai com `unmap`.
+pub fn map_contiguo(pedacos: &[Pedaco], prot: u32) -> Result<Vec<u64>, i64> {
+    let total: u64 = pedacos.iter().map(|p| p.len).sum();
+    let mut base: *mut c_void = null_mut();
+    let mut size = total as usize;
+    // SAFETY: reserva um placeholder (endereço sem memória) do tamanho da faixa inteira.
+    let st = unsafe {
+        NtAllocateVirtualMemoryEx(
+            CURRENT_PROCESS,
+            &mut base,
+            &mut size,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            null_mut(),
+            0,
+        )
+    };
+    check(st)?;
+    let inicio = base as u64;
+    let mut feitos: Vec<u64> = Vec::with_capacity(pedacos.len());
+    let mut addr = inicio;
+    for (i, p) in pedacos.iter().enumerate() {
+        // Separa do restante o placeholder deste pedaço (o último já tem o tamanho certo).
+        if i + 1 < pedacos.len() {
+            let mut b = addr as *mut c_void;
+            let mut l = p.len as usize;
+            // SAFETY: [addr, addr+len) está dentro do placeholder reservado acima.
+            let st = unsafe {
+                NtFreeVirtualMemory(
+                    CURRENT_PROCESS,
+                    &mut b,
+                    &mut l,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            };
+            if let Err(e) = check(st) {
+                desfaz(&feitos, addr);
+                return Err(e);
+            }
+        }
+        let mut b = addr as *mut c_void;
+        let mut off = p.off as i64;
+        let mut vsize = p.len as usize;
+        // SAFETY: `b` é um placeholder de exatamente `p.len` bytes, substituído pela view.
+        let st = unsafe {
+            NtMapViewOfSectionEx(
+                p.sec.0,
+                CURRENT_PROCESS,
+                &mut b,
+                &mut off,
+                &mut vsize,
+                MEM_REPLACE_PLACEHOLDER,
+                prot,
+                null_mut(),
+                0,
+            )
+        };
+        if let Err(e) = check(st) {
+            desfaz(&feitos, addr);
+            return Err(e);
+        }
+        feitos.push(addr);
+        addr += p.len;
+    }
+    Ok(feitos)
+}
+
+/// Limpa uma montagem que falhou: views já feitas e o placeholder que sobrou em `resto`.
+fn desfaz(feitos: &[u64], resto: u64) {
+    for &b in feitos {
+        unmap(b);
+    }
+    let mut b = resto as *mut c_void;
+    let mut l = 0usize;
+    // SAFETY: libera o placeholder remanescente que começa em `resto`.
+    unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut b, &mut l, MEM_RELEASE) };
 }
 
 /// View mapeada de uma seção. `user` é o endereço que o convidado recebe (base + deslocamento

@@ -103,11 +103,11 @@ Limites desta versão:
 
 O que foi feito, com as chamadas NT diretas (`NtCreateSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection`, `NtFlushVirtualMemory`), sem a camada Win32:
 
-- Arquivo em RAM (`ELFO_TMPFS`) é uma seção de paginação do NT (`src/ram.rs`). `read`/`write` e `mmap(MAP_SHARED)` usam as mesmas páginas, então a coerência vem da própria seção.
+- Arquivo em RAM (`ELFO_TMPFS`) é um índice (vetor) de segmentos, cada um uma seção de paginação do NT só reservada (`SEC_RESERVE`), com commit conforme o arquivo cresce (`src/ram.rs`). Crescer nunca copia nem troca seção. `read`/`write` e `mmap(MAP_SHARED)` usam as mesmas páginas. Ver `docs/ram-blocos.md`.
 - `mmap(MAP_SHARED)` de arquivo do disco é view da seção do próprio arquivo (`NtCreateSection` com o handle). A escrita pelo ponteiro vai ao arquivo; `msync` chama `NtFlushVirtualMemory`. Não há cópia nem writeback simulado.
 - `mmap` sem endereço fixo escolhe o endereço ao sistema; o deslocamento da view fica alinhado a 64 KB (granularidade do NT) e o endereço do convidado soma o resto.
-- Crescimento do temp FS: quando o arquivo passa da capacidade da seção, cria-se uma seção maior, copia-se o conteúdo e `mm::ram_moved` remapeia as views no mesmo endereço. A capacidade dobra só como detalhe interno; o tamanho visível ao convidado é o do arquivo, como no Linux.
-- `munmap` de parte de uma view desfaz a view inteira e remapeia as pontas que sobram.
+- Tamanho do segmento (passo de crescimento): `ELFO_CRESCE` = `kb:N`, `mb:N` ou `gb:N`, padrão `mb:8`. `mmap` compartilhado monta uma faixa contínua com os segmentos (placeholders do NT), inclusive além do fim do arquivo, e o ponteiro continua valendo enquanto o arquivo cresce.
+- `munmap` de parte de uma view não remapeia nada: o trecho fica inacessível e as views saem quando o último pedaço do mapeamento sai (vale para disco e RAM).
 - Status NT é traduzido para errno do Linux em `section::errno_of` (ENOMEM, EINVAL, EACCES, EBADF; o resto vira EIO).
 - Medido: `file_put_contents` ×2000 com arquivo em RAM = 1 ms; no disco (NTFS) = 149 ms; Kiri tmpfs = 3 ms. CPU, chamadas e syscalls não mudaram.
 
