@@ -101,13 +101,29 @@ Limites desta versão:
 
 ### 15: pendente (MAP_SHARED sobre RAM)
 
-Hoje `mmap(MAP_SHARED)` sobre arquivo em RAM devolve `EINVAL`. O objetivo é que o mapeamento seja a própria memória do arquivo: escrita pelo convidado e por `write` aparecem nos dois lados, sem arquivo do host, e some com o processo.
+Objetivo: `mmap(MAP_SHARED)` sobre arquivo em RAM devolve a própria memória do arquivo (mesma página). Escrita pelo convidado e por `write` aparecem nos dois lados. Não há arquivo do host, e some com o processo. Hoje devolve `EINVAL`.
 
-Por que não é só trocar uma linha: as regiões do `mm` vivem numa arena reservada de 8 GiB, e `munmap`, `mremap`, `mprotect` e `brk` assumem essa arena. Um arquivo em RAM que cresce precisa de endereço estável, senão um mapa antigo deixa de enxergar o conteúdo novo.
+Comportamento do Linux que o desenho reproduz (sem valor inventado):
 
-Desenho proposto (a confirmar): o conteúdo de cada arquivo em RAM fica num bloco reservado na arena, com capacidade própria, e cresce comitando dentro do bloco (endereço não muda). `mmap(MAP_SHARED)` devolve `base + off` desse bloco, sem cópia. `munmap` só tira o registro e nunca decomita o bloco do arquivo. Para o controle entre processos, o bloco vira seção nomeada do Windows (`NtCreateSection`) em uma etapa seguinte.
+- O tamanho do mapeamento é o `len` pedido na chamada. Não existe capacidade reservada por arquivo.
+- O conteúdo visível é o tamanho atual do arquivo. Páginas além do fim do arquivo geram `SIGBUS` no acesso.
+- Todos os mapeamentos e `read`/`write` enxergam as mesmas páginas (page cache). Por isso o mapeamento é coerente por construção.
 
-Decisão em aberto: capacidade reservada por arquivo (ex.: 64 MiB cada, o que limita a ~128 arquivos na arena) ou realocação com perda de coerência para mapas ativos. Recomendação: capacidade reservada.
+Desenho proposto:
+
+- Cada arquivo em RAM tem uma seção do Windows (memória de paginação, sem arquivo do host) com tamanho = tamanho do arquivo arredondado à página. Ao crescer, a seção é estendida (`NtExtendSection`).
+- `mmap(MAP_SHARED)` cria uma view dessa seção dentro da arena do `mm`, no endereço escolhido pelo `mm`. Para mapear uma seção dentro de uma reserva da arena, usar placeholders (`VirtualAlloc2` com `MEM_PRESERVE_PLACEHOLDER` e `MapViewOfFile3` com `MEM_REPLACE_PLACEHOLDER`). Isso exige Windows 10 1803 ou posterior.
+- Partes do `len` além do fim do arquivo ficam sem view, então acessam e causam falha, como o `SIGBUS` do Linux.
+- `munmap` remove a view e o registro, nunca o conteúdo do arquivo.
+- A verificação deste desenho (placeholders e extensão de seção) ainda não foi feita. Vai ser feita com teste antes de virar código definitivo.
+
+Controle entre processos (etapa seguinte): a seção recebe nome, e o loader controla o acesso dentro da memória dele.
+
+### Requisitos de fork e sockets (valem para os degraus 11 e 13)
+
+- O descritor do Linux é uma referência a uma descrição de arquivo, com cursor e flags compartilhados. Fork duplica a tabela de descritores e compartilha as descrições. Isso já vale para arquivo em RAM, onde o cursor é um `Arc` compartilhado.
+- Socket segue o mesmo modelo. A tabela de descrições fica na memória do loader, com contagem de referências. Fork duplica a referência; o handle do Windows vai para o processo filho por duplicação (`NtDuplicateObject`) ou `WSADuplicateSocket`. Fechar de um lado não derruba a conexão do outro enquanto houver referência.
+- Isso só entra quando fork ou socket forem implementados. Não há código agora.
 
 ### 7: pendente (só desenho, sem formato fixo)
 Objetivo: rodar uma aplicação Linux pronta (imagem Alpine ou Distroless) direto no Windows, sem WSL nem VM. O Elfo já faz isso porque traduz as syscalls no próprio processo; o degrau 7 só define como a aplicação é empacotada.
