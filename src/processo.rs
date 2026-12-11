@@ -2,6 +2,7 @@
 //! que copia o espaço de endereços inteiro em cópia-na-escrita. As views compartilhadas continuam
 //! compartilhadas, e os handles (descritores, pipes) são herdados.
 
+use crate::files::travas;
 use crate::fsemu;
 use crate::sinais::Info;
 use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, ERESTART};
@@ -139,6 +140,9 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     herdar_handles();
     let pai = std::process::id();
     let vaga = arvore::reserva();
+    let travado = crate::files::tem_travas()
+        .then(travas::Aviso::novo)
+        .flatten();
 
     let mut info = InfoClone {
         len: size_of::<InfoClone>() as u32,
@@ -172,6 +176,11 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
         threads::no_filho();
         futex::no_filho();
         crate::files::no_filho();
+        travas::no_filho();
+        if let Some(aviso) = travado {
+            crate::files::herda_travas();
+            aviso.avisa();
+        }
         sinais::no_filho();
         // Por último: recolhe os sinais que o pai já mandou, que a limpeza acima apagaria.
         if let Some(v) = vaga {
@@ -196,6 +205,10 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
             arvore::desiste(v);
         }
         return -ENOMEM;
+    }
+    // Antes de o convidado voltar a rodar aqui: o filho precisa ter assumido as travas herdadas.
+    if let Some(aviso) = travado {
+        aviso.espera(info.processo);
     }
     // SAFETY: handles devolvidos ao pai.
     unsafe { CloseHandle(info.thread) };

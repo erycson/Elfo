@@ -21,8 +21,10 @@ const F_SETFL: u64 = 4;
 const F_GETLK: u64 = 5;
 const F_SETLK: u64 = 6;
 const F_SETLKW: u64 = 7;
+const F_OFD_GETLK: u64 = 36;
+const F_OFD_SETLK: u64 = 37;
+const F_OFD_SETLKW: u64 = 38;
 const F_DUPFD_CLOEXEC: u64 = 1030;
-const F_UNLCK: u64 = 2;
 const FD_CLOEXEC: u64 = 1;
 const X_OK: u64 = 1;
 const UTIME_NOW: i64 = 0x3fff_ffff;
@@ -559,15 +561,25 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         }
         F_SETFL => files::setfl(fd, arg),
         F_GETFL => flags as i64,
-        // Travas de registro POSIX são por processo: com um processo só, nunca há conflito.
-        F_SETLK | F_SETLKW => 0,
-        F_GETLK => {
+        F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW | F_GETLK | F_OFD_GETLK => {
             if arg == 0 {
                 return -EFAULT;
             }
-            // SAFETY: struct flock do convidado; l_type é o primeiro campo (short).
-            unsafe { mem::write(arg, 2, F_UNLCK) };
-            0
+            let ofd = cmd >= F_OFD_GETLK;
+            let ptr = arg as *mut files::Flock;
+            // SAFETY: struct flock do convidado.
+            let mut f = unsafe { ptr.read_unaligned() };
+            if cmd == F_GETLK || cmd == F_OFD_GETLK {
+                let r = files::consulta_registro(fd, &mut f, ofd);
+                if r == 0 {
+                    // SAFETY: mesma struct, que o convidado dá como saída.
+                    unsafe { ptr.write_unaligned(f) };
+                }
+                r
+            } else {
+                let bloqueia = cmd == F_SETLKW || cmd == F_OFD_SETLKW;
+                files::trava_registro(fd, f, ofd, bloqueia)
+            }
         }
         _ => -EINVAL,
     }

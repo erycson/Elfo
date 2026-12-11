@@ -31,7 +31,8 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - Pipes anônimos do NT (`pipe`, `pipe2`, `FD_CLOEXEC`, `O_NONBLOCK`, `SIGPIPE`/`EPIPE`); `wait4` e `waitid`.
 - Sinais básicos, adiantados do degrau 10 porque o `sh` depende deles: `rt_sigaction`, `rt_sigprocmask`, `rt_sigsuspend`, `pause`, `kill`/`tgkill` no próprio processo, `SIGKILL` em filho e `SIGCHLD`. Entrega na volta das syscalls.
 - Teste: `tests/processos.rs` (programa em C e `sh` do busybox).
-- Falta: temp FS em RAM e travas (`flock`, `fcntl`) compartilhados entre pai e filho.
+- Travas (`fcntl` POSIX e OFD, `F_SETLKW` com `EINTR`/`EDEADLK`, `F_GETLK`, `flock`): tabela numa seção de memória com nome, comum a todos os processos do Elfo. Valem entre pai, filhos e execuções separadas sobre o mesmo arquivo; processo morto não segura nada. Programas do Windows não enxergam essas travas (no Linux elas são consultivas). Teste: `tests/travas.rs`.
+- Falta: temp FS em RAM e cursor de arquivo em RAM compartilhados entre pai e filho.
 
 ### 13: feito (poll, select, epoll e sockets)
 

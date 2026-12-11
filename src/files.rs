@@ -10,11 +10,10 @@ pub mod soquete;
 pub mod espera;
 mod etc;
 mod pipe;
-mod trava;
+pub mod travas;
 
 pub use meta::{Meta, S_IFDIR, S_IFMT, S_IFREG, Stat, Tempo};
 pub use pipe::cria_pipe;
-pub use trava::Donos;
 
 use crate::procfs;
 use crate::ram::RamNode;
@@ -88,6 +87,8 @@ pub enum Fd {
     Stderr,
     /// Arquivo do host.
     File {
+        /// Antes de `f`: é solta enquanto o handle ainda vale.
+        marca: travas::Marca,
         f: File,
         /// Caminho do convidado (normalizado) usado para /proc/<pid>/fd/N.
         name: String,
@@ -97,16 +98,17 @@ pub enum Fd {
     },
     /// Diretório: entradas (nome, d_type) listadas na abertura e posição do getdents64.
     Dir {
+        marca: travas::Marca,
         entries: Vec<(String, u8)>,
         pos: usize,
         name: String,
     },
-    /// Arquivo em RAM (prefixo configurado em ELFO_TMPFS). `pos` e `trava` são compartilhados
+    /// Arquivo em RAM (prefixo configurado em ELFO_TMPFS). `pos` e `marca` são compartilhados
     /// entre duplicatas, como na descrição de arquivo aberto do Linux.
     Ram {
         node: Node,
         pos: Arc<Mutex<u64>>,
-        trava: Arc<trava::TravaRam>,
+        marca: travas::Marca,
         readable: bool,
         writable: bool,
         append: bool,
@@ -358,6 +360,7 @@ fn abre_dispositivo(guest: &str, flags: u64) -> Option<i64> {
         let mut entries = pontos();
         entries.extend(DISPOSITIVOS.iter().map(|d| (d.0.to_string(), DT_CHR)));
         Fd::Dir {
+            marca: travas::Marca::nome(guest),
             entries,
             pos: 0,
             name: guest.to_string(),
@@ -435,6 +438,7 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
                 install(
                     &mut t.fds,
                     Fd::File {
+                        marca: travas::Marca::disco(&f),
                         f,
                         name,
                         append: flags & O_APPEND != 0,
@@ -453,6 +457,7 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
                     Ok(entries) => install(
                         &mut t.fds,
                         Fd::Dir {
+                            marca: travas::Marca::nome(&nome_guest(guest)),
                             entries,
                             pos: 0,
                             name: nome_guest(guest),
@@ -530,6 +535,7 @@ fn open_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> i64 {
                     return install(
                         &mut t.fds,
                         Fd::Dir {
+                            marca: travas::Marca::nome(key),
                             entries,
                             pos: 0,
                             name: key.to_string(),
@@ -565,7 +571,7 @@ fn open_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> i64 {
     install(
         &mut t.fds,
         Fd::Ram {
-            trava: Arc::new(trava::TravaRam::new(Arc::clone(&node))),
+            marca: travas::Marca::ram(node.meta.ino),
             node,
             pos: Arc::new(Mutex::new(0)),
             readable: acc != O_WRONLY,
@@ -1257,6 +1263,7 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
                 install(
                     &mut t.fds,
                     Fd::Dir {
+                        marca: travas::Marca::nome(&nome),
                         entries,
                         pos: 0,
                         name: nome,
@@ -1310,25 +1317,207 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     }
 }
 
-/// flock(fd, op). Sem LOCK_NB, tenta de novo até conseguir, sem segurar a tabela.
-pub fn flock(fd: u64, op: u64) -> i64 {
-    const LOCK_NB: u64 = 4;
+/// A marca de travas de um descritor que aceita `flock`/`fcntl`, e o que ele permite.
+fn marcado(e: &Fd) -> Option<(&travas::Marca, bool, bool)> {
+    match e {
+        Fd::File {
+            marca,
+            readable,
+            writable,
+            ..
+        }
+        | Fd::Ram {
+            marca,
+            readable,
+            writable,
+            ..
+        } => Some((marca, *readable, *writable)),
+        Fd::Dir { marca, .. } => Some((marca, true, false)),
+        _ => None,
+    }
+}
+
+/// Alguma descrição aberta já foi travada? (o fork passa as travas ao filho)
+pub fn tem_travas() -> bool {
+    with(|t| {
+        let mut marcas = t.fds.iter().flatten().filter_map(marcado);
+        marcas.any(|m| travas::marcada(m.0))
+    })
+}
+
+/// No filho do fork: assume as travas das descrições herdadas.
+pub fn herda_travas() {
+    with(|t| {
+        let marcas = t.fds.iter().flatten().filter_map(|e| marcado(e).map(|m| m.0));
+        travas::herda(marcas);
+    });
+}
+
+/// Insiste numa trava até conseguir, sem segurar a tabela. `monta` roda com o descritor.
+fn espera_trava(
+    fd: u64,
+    bloqueia: bool,
+    monta: impl Fn(&Fd) -> Result<Option<travas::Pedido>, i64>,
+) -> i64 {
     loop {
-        let r = with_fd(fd, |entry| match entry {
-            Fd::File { f, .. } => trava::disco(f, op),
-            Fd::Ram { trava, .. } => trava.aplica(op),
-            _ => trava::valida(op).map(|_| ()),
+        let r = with_fd(fd, |entry| match monta(entry)? {
+            Some(p) => match marcado(entry) {
+                Some((m, ..)) => m.tenta(p, bloqueia).map(|()| 0),
+                None => Ok(0),
+            },
+            // Pipe, socket e console: não há quem dispute.
+            None => Ok(0),
         })
         .and_then(|r| r)
-        .map_or_else(|e| e, |()| 0);
-        if r != -EAGAIN || op & LOCK_NB != 0 {
+        .unwrap_or_else(|e| e);
+        if r != -EAGAIN || !bloqueia {
             return r;
         }
         if sinais::entrega() || threads::morrendo() {
-            return -ERESTART;
+            break;
         }
         sinais::dorme(Duration::from_millis(1));
     }
+    // Interrompido: este processo deixa de constar como quem espera.
+    let _ = with_fd(fd, |entry| {
+        if let Some((m, ..)) = marcado(entry) {
+            m.desiste();
+        }
+    });
+    -ERESTART
+}
+
+/// flock(fd, op).
+pub fn flock(fd: u64, op: u64) -> i64 {
+    const LOCK_SH: u64 = 1;
+    const LOCK_EX: u64 = 2;
+    const LOCK_NB: u64 = 4;
+    const LOCK_UN: u64 = 8;
+    let escrita = match op & !LOCK_NB {
+        LOCK_SH => Some(false),
+        LOCK_EX => Some(true),
+        LOCK_UN => None,
+        _ => return -EINVAL,
+    };
+    espera_trava(fd, op & LOCK_NB == 0, |entry| {
+        let Some((m, ..)) = marcado(entry) else {
+            return Ok(None);
+        };
+        let Some(chave) = m.chave() else {
+            return Ok(None);
+        };
+        let p = travas::Pedido {
+            classe: travas::Classe::Flock,
+            chave,
+            ini: 0,
+            fim: travas::FIM,
+            escrita,
+        };
+        Ok(Some(p))
+    })
+}
+
+/// `struct flock` do x86-64.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Flock {
+    pub tipo: i16,
+    pub de_onde: i16,
+    pub inicio: i64,
+    pub tamanho: i64,
+    pub pid: i32,
+}
+
+const F_RDLCK: i16 = 0;
+const F_WRLCK: i16 = 1;
+const F_UNLCK: i16 = 2;
+
+/// Converte o pedido do convidado num trecho do arquivo.
+fn pedido_de(e: &Fd, f: &Flock, ofd: bool, consulta: bool) -> Result<travas::Pedido, i64> {
+    let Some((m, le, grava)) = marcado(e) else {
+        return Err(-EINVAL);
+    };
+    let escrita = match f.tipo {
+        F_RDLCK => Some(false),
+        F_WRLCK => Some(true),
+        F_UNLCK if !consulta => None,
+        _ => return Err(-EINVAL),
+    };
+    if !consulta && (escrita == Some(false) && !le || escrita == Some(true) && !grava) {
+        return Err(-EBADF);
+    }
+    if ofd && f.pid != 0 {
+        return Err(-EINVAL);
+    }
+    let base = match (f.de_onde, e) {
+        (0, _) => 0,
+        (1, Fd::File { f: arq, .. }) => {
+            let mut arq = arq;
+            arq.stream_position().map_err(|e| io_errno(&e))? as i64
+        }
+        (1, Fd::Ram { pos, .. }) => *pos.lock().expect("mutex de cursor envenenado") as i64,
+        (2, Fd::File { f: arq, .. }) => arq.metadata().map_err(|e| io_errno(&e))?.len() as i64,
+        (2, Fd::Ram { node, .. }) => node.size() as i64,
+        (1 | 2, _) => 0,
+        _ => return Err(-EINVAL),
+    };
+    let ini = base.checked_add(f.inicio).ok_or(-EOVERFLOW)?;
+    // Tamanho 0 vai até o infinito; negativo é o trecho antes do início.
+    let (ini, fim) = match f.tamanho {
+        0 => (ini, travas::FIM),
+        n if n > 0 => (ini, ini.saturating_add(n - 1) as u64),
+        n => (ini.checked_add(n).ok_or(-EINVAL)?, (ini - 1) as u64),
+    };
+    if ini < 0 {
+        return Err(-EINVAL);
+    }
+    Ok(travas::Pedido {
+        classe: if ofd {
+            travas::Classe::Ofd
+        } else {
+            travas::Classe::Posix
+        },
+        chave: m.chave().ok_or(-EINVAL)?,
+        ini: ini as u64,
+        fim,
+        escrita,
+    })
+}
+
+/// `F_SETLK`, `F_SETLKW` e os de OFD.
+pub fn trava_registro(fd: u64, f: Flock, ofd: bool, bloqueia: bool) -> i64 {
+    espera_trava(fd, bloqueia, |e| {
+        pedido_de(e, &f, ofd, false).map(Some)
+    })
+}
+
+/// `F_GETLK`: preenche `f` com a trava que impediria o pedido, ou `F_UNLCK`.
+pub fn consulta_registro(fd: u64, f: &mut Flock, ofd: bool) -> i64 {
+    with_fd(fd, |e| {
+        let p = pedido_de(e, f, ofd, true)?;
+        let Some((m, ..)) = marcado(e) else {
+            return Err(-EINVAL);
+        };
+        match m.consulta(p) {
+            None => f.tipo = F_UNLCK,
+            Some(c) => {
+                *f = Flock {
+                    tipo: if c.escrita { F_WRLCK } else { F_RDLCK },
+                    de_onde: 0,
+                    inicio: c.ini as i64,
+                    tamanho: if c.fim == travas::FIM {
+                        0
+                    } else {
+                        (c.fim - c.ini + 1) as i64
+                    },
+                    pid: c.pid.map_or(-1, |p| p as i32),
+                };
+            }
+        }
+        Ok(0)
+    })
+    .and_then(|r| r)
+    .unwrap_or_else(|e| e)
 }
 
 /// Fonte de um mapeamento de arquivo: seção NT do próprio arquivo, ou o nó do temp FS.
@@ -1349,6 +1538,7 @@ pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> 
             writable: pode,
             append,
             name,
+            ..
         } => {
             if !*readable || (shared && writable && !*pode) {
                 return Err(-EACCES);
@@ -1555,19 +1745,30 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         Fd::Stdout => Fd::Stdout,
         Fd::Stderr => Fd::Stderr,
         Fd::File {
+            marca,
             f,
             name,
             append,
             readable,
             writable,
-        } => Fd::File {
-            f: f.try_clone()?,
-            name: name.clone(),
-            append: *append,
-            readable: *readable,
-            writable: *writable,
-        },
-        Fd::Dir { entries, pos, name } => Fd::Dir {
+        } => {
+            let f = f.try_clone()?;
+            Fd::File {
+                marca: marca.duplica(Some(&f)),
+                f,
+                name: name.clone(),
+                append: *append,
+                readable: *readable,
+                writable: *writable,
+            }
+        }
+        Fd::Dir {
+            marca,
+            entries,
+            pos,
+            name,
+        } => Fd::Dir {
+            marca: marca.duplica(None),
             entries: entries.clone(),
             pos: *pos,
             name: name.clone(),
@@ -1587,7 +1788,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         Fd::Ram {
             node,
             pos,
-            trava,
+            marca,
             readable,
             writable,
             append,
@@ -1595,7 +1796,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         } => Fd::Ram {
             node: Arc::clone(node),
             pos: Arc::clone(pos),
-            trava: Arc::clone(trava),
+            marca: marca.duplica(None),
             readable: *readable,
             writable: *writable,
             append: *append,

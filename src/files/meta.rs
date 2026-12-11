@@ -96,7 +96,8 @@ impl Meta {
     pub fn novo(mode: u32) -> Meta {
         let t = Tempo::agora();
         Meta {
-            ino: PROXIMO_INO.fetch_add(1, Ordering::Relaxed),
+            // O pid na parte alta: inodes criados depois do fork não se repetem entre processos.
+            ino: (u64::from(std::process::id()) << 32) | PROXIMO_INO.fetch_add(1, Ordering::Relaxed),
             a: Mutex::new(Attr {
                 mode,
                 uid: 0,

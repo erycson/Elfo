@@ -20,7 +20,7 @@
 //!
 //! Ordem de travas: TABELA de arquivos -> STATE do mm -> este nó. Este nó nunca chama o mm.
 
-use crate::files::{Donos, Meta, S_IFREG};
+use crate::files::{Meta, S_IFREG};
 use crate::mm::PAGE;
 use crate::section::{self, GRAN, Section, View};
 use crate::sys::errno::ENOMEM;
@@ -110,8 +110,6 @@ struct Data {
 pub struct RamNode {
     /// Inode, modo, dono e tempos do arquivo.
     pub meta: Meta,
-    /// Donos do flock.
-    pub donos: Mutex<Donos>,
     passo: u64,
     d: Mutex<Data>,
 }
@@ -140,7 +138,6 @@ impl RamNode {
     fn com_passo(passo: u64) -> Arc<RamNode> {
         Arc::new(RamNode {
             meta: Meta::novo(S_IFREG | 0o644),
-            donos: Mutex::default(),
             passo,
             d: Mutex::new(Data {
                 segs: Vec::new(),

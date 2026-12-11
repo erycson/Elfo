@@ -8,12 +8,13 @@ use std::ptr::null_mut;
 use windows_sys::Wdk::Foundation::NtClose;
 use windows_sys::Wdk::Storage::FileSystem::{NtCreateSection, NtFlushVirtualMemory};
 use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection};
-use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, NTSTATUS};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
     MEM_FREE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS,
-    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, CreateFileMappingW, SEC_RESERVE, SECTION_ALL_ACCESS,
     VirtualProtect, VirtualQuery, VirtualUnlock,
 };
 
@@ -136,6 +137,31 @@ pub fn create_anon(size: u64) -> Result<Section, i64> {
         )
     };
     check(st).map(|()| Section(h))
+}
+
+/// Seção de paginação com nome, de `size` bytes, e o mutex do mesmo nome: memória que todos os
+/// processos do Elfo dividem (a tabela de travas). Nasce zerada e some com o último processo.
+pub fn com_nome(nome: &str, size: u64) -> Option<(Section, HANDLE)> {
+    let wide = |s: String| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let (secao, mutex) = (wide(nome.to_string()), wide(format!("{nome}-m")));
+    // SAFETY: nomes terminados em zero; sem arquivo de origem.
+    let h = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            (size >> 32) as u32,
+            size as u32,
+            secao.as_ptr(),
+        )
+    };
+    if h.is_null() {
+        return None;
+    }
+    let h = Section(h);
+    // SAFETY: idem.
+    let m = unsafe { CreateMutexW(std::ptr::null(), 0, mutex.as_ptr()) };
+    (!m.is_null()).then_some((h, m))
 }
 
 /// Seção de paginação só reservada: `size` bytes de endereço, sem memória cobrada. As páginas
