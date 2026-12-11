@@ -49,6 +49,15 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     let Some(site) = found else {
         return CONTINUE_SEARCH;
     };
+    crate::trace!(
+        "veh trap 0x{:x} {}",
+        site.ip(),
+        if site.code() == iced_x86::Code::Syscall {
+            "sys"
+        } else {
+            "fs"
+        }
+    );
     if let Err(e) = trap(ctx, &site) {
         eprintln!("[loader] {e} (em 0x{:x})", site.ip());
         std::process::exit(134);

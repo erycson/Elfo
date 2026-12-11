@@ -221,6 +221,9 @@ fn instalar(tramps: &[Tramp], fim: u64) -> bool {
         return false;
     }
     trace!("{} trampolins instalados em 0x{pool:x}", tramps.len());
+    for t in tramps {
+        trace!("tramp ip=0x{:x} janela={} bytes", t.ip, t.ret - t.ip);
+    }
     for (i, t) in tramps.iter().enumerate() {
         let alvo = pool + (i * STUB_MAX) as u64;
         let rel = alvo as i64 - (t.ip as i64 + JMP_LEN as i64);

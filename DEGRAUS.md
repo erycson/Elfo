@@ -72,6 +72,23 @@ Conceitos (abstratos, sem formato fixo):
 
 Fora de escopo deste degrau: formato de arquivo, comandos de linha de comando e compatibilidade com o formato do Docker. Isso vira uma camada posterior, que simula o Docker (rodar e fazer build de imagens) por cima destes conceitos.
 
+### Benchmark PHP: Elfo x Kiri (pós degrau 6)
+Mesmo binário nos dois lados: `php83` 8.3.36 da fixture do Alpine. Elfo roda direto no Windows (release). Kiri roda o mesmo binário com `chroot` dentro de um container `alpine` (kernel WSL2 do Kiri). Mediana de 3 execuções; tempo interno do PHP em ms, exceto startup.
+
+| Carga | Elfo | Kiri | Traps `fs:` no Elfo | Observação |
+|---|---|---|---|---|
+| Startup (`php -r 1;`) | 81 ms | 90 ms | 21 mil | Kiri inclui o chroot |
+| CPU (3M iterações) | 16 | 15 | ~0 extra | user puro, sem overhead |
+| Chamadas de função (1M) | 12 | 11 | ~0 extra | user puro |
+| Syscall (200 mil `getmypid`) | 336 | 15 | 421 mil | gargalo |
+| I/O (2000 `file_put_contents`) | 222 | 3 | 79 mil | Kiri em tmpfs; Elfo grava no NTFS |
+
+Referência, PHP 8.4.26 nativo do Windows (não é o mesmo binário): CPU 31 ms, `getmypid` 3 ms (função interna, sem syscall), I/O 182 ms.
+
+Conclusão: o Elfo empata em código de usuário e perde em chamadas ao sistema. Os trampolins estão funcionando (syscalls não geram trap, `sys=3` só no startup). O custo está nos acessos `fs:` do musl (`errno` e ponteiro de thread), que ainda são emulados por int3 + VEH, a ~1 µs cada. `getpid` faz ~2 deles e `time()` faz ~4. Com `ELFO_NO_TRAMP=1` o tempo de syscall não muda (496 contra 505 ms), o que confirma que o gargalo não é o caminho de syscall.
+
+Próximo passo sugerido: reescrever acessos absolutos `fs:[disp]` para um bloco TLS simulado dentro da arena, com acesso relativo a RIP (sem trap). Formas indexadas (`fs:[reg+disp]`) exigem tratamento extra. Não iniciado.
+
 ## Limitações conhecidas (vale para todos os degraus)
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
 - Um thread só: a base de fs: é global.
