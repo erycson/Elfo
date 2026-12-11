@@ -3,18 +3,21 @@
 
 mod alu;
 mod elf;
+mod exec;
 mod files;
 mod fsemu;
 mod image;
 mod loader;
 mod mem;
 mod mm;
+mod processo;
 mod procfs;
 mod ram;
 mod regs;
 mod rewrite;
 mod sandbox;
 mod section;
+mod sinais;
 mod sites;
 mod stack;
 mod sys;

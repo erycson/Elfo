@@ -5,7 +5,10 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::ptr;
 use std::slice;
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+};
 
 pub const STACK_SIZE: usize = 8 << 20;
 
@@ -19,7 +22,19 @@ pub const AT_ENTRY: u64 = 9;
 pub const AT_RANDOM: u64 = 25;
 pub const AT_EXECFN: u64 = 31;
 
-/// Reserva a pilha. Devolve o endereço base e a fatia que a cobre (nunca liberada).
+/// Pilha do programa atual.
+static ATUAL: AtomicU64 = AtomicU64::new(0);
+
+/// execve: devolve a pilha do programa antigo.
+pub fn libera() {
+    let p = ATUAL.swap(0, Ordering::Relaxed);
+    if p != 0 {
+        // SAFETY: base devolvida por VirtualAlloc; ninguém mais roda nela.
+        unsafe { VirtualFree(p as *mut std::ffi::c_void, 0, MEM_RELEASE) };
+    }
+}
+
+/// Reserva a pilha. Devolve o endereço base e a fatia que a cobre (vale até `libera`).
 pub fn alloc() -> Result<(u64, &'static mut [u8]), String> {
     // SAFETY: pedido ao sistema de uma região nova, sem sobreposição com nada existente.
     let p = unsafe {
@@ -36,7 +51,8 @@ pub fn alloc() -> Result<(u64, &'static mut [u8]), String> {
             std::io::Error::last_os_error()
         ));
     }
-    // SAFETY: a região foi commitada com STACK_SIZE bytes RW e nunca é liberada.
+    ATUAL.store(p as u64, Ordering::Relaxed);
+    // SAFETY: a região foi commitada com STACK_SIZE bytes RW e só `libera` a devolve.
     let region = unsafe { slice::from_raw_parts_mut(p.cast::<u8>(), STACK_SIZE) };
     Ok((p as u64, region))
 }

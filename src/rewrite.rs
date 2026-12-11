@@ -21,7 +21,7 @@
 
 use crate::elf::{Elf, PF_X};
 use crate::fsemu::TEB_FS_OFF;
-use crate::{mem, mm, sys, trace};
+use crate::{image, mem, mm, processo, sys, trace};
 use iced_x86::{
     Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, OpKind, Register,
 };
@@ -275,6 +275,19 @@ fn corpo_sys(reloc: &[u8]) -> Vec<u8> {
         0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x5E, 0x5F, 0x41, 0x5B, 0x59, 0x5B,
     ]);
     c.extend_from_slice(&LEA_RED_ZONE_CIMA);
+    c.extend(troca_de_pilha());
+    c
+}
+
+/// Filho de um clone com pilha própria: `mov rcx, gs:[slot]; jrcxz +16; mov rsp, rcx;
+/// mov qword gs:[slot], 0`. O syscall do Linux já destrói rcx, e jrcxz não mexe nas flags.
+fn troca_de_pilha() -> Vec<u8> {
+    let slot = processo::teb_pilha_nova().to_le_bytes();
+    let mut c = vec![0x65, 0x48, 0x8B, 0x0C, 0x25];
+    c.extend_from_slice(&slot);
+    c.extend_from_slice(&[0xE3, 16, 0x48, 0x89, 0xCC, 0x65, 0x48, 0xC7, 0x04, 0x25]);
+    c.extend_from_slice(&slot);
+    c.extend_from_slice(&[0; 4]);
     c
 }
 
@@ -399,6 +412,9 @@ fn alocar_bloco(len: u64, ips: &[u64], fim: u64) -> Option<u64> {
             PAGE_READWRITE,
         )
     } as u64;
+    if p != 0 {
+        image::registra_fixa(p);
+    }
     (p == hint && ao_alcance(p, ips)).then_some(p)
 }
 

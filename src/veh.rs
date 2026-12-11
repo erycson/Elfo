@@ -3,7 +3,7 @@
 //! No x64 o Windows reporta `Rip` apontando para o próprio int3.
 
 use crate::sites::Sites;
-use crate::{fsemu, sys, trace};
+use crate::{exec, fsemu, processo, sys, trace};
 use iced_x86::{Code, Instruction};
 use std::sync::{Once, RwLock};
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -25,6 +25,11 @@ pub fn add_sites(list: Vec<Instruction>) {
         .write()
         .expect("tabela de sites envenenada")
         .extend(list);
+}
+
+/// execve: os pontos da imagem antiga deixam de existir.
+pub fn limpa_sites() {
+    SITES.write().expect("tabela de sites envenenada").clear();
 }
 
 /// Instala o handler (uma vez, antes de saltar para o convidado).
@@ -78,7 +83,17 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// Executa o efeito de um ponto reescrito e posiciona Rip logo após a instrução original.
 fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     if ins.code() == Code::Syscall {
+        let nr = ctx.Rax;
         let ret = sys::dispatch(ctx);
+        if sys::trocou_programa(nr, ret) {
+            // O handler volta num contexto do loader, que faz a troca fora da pilha do convidado.
+            (ctx.Rip, ctx.Rsp) = exec::contexto_da_troca();
+            return Ok(());
+        }
+        let pilha = processo::toma_pilha_nova();
+        if pilha != 0 {
+            ctx.Rsp = pilha;
+        }
         // Convenção do `syscall`: rcx recebe o rip de retorno e r11 as flags.
         ctx.Rcx = ins.ip() + 2;
         ctx.R11 = u64::from(ctx.EFlags);

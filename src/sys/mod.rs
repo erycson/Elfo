@@ -1,7 +1,7 @@
 //! Tabela de syscalls Linux (x86-64) traduzidas para o Windows.
 //! Argumentos: rdi, rsi, rdx, r10, r8, r9. Retorno em rax (negativo = -errno).
 
-use crate::mm;
+use crate::{exec, mm, processo, sinais};
 
 use crate::files::ops::AT_FDCWD;
 
@@ -29,6 +29,9 @@ pub mod errno {
     pub const EFAULT: i64 = 14;
     pub const ENOMEM: i64 = 12;
     pub const EINVAL: i64 = 22;
+    pub const EINTR: i64 = 4;
+    pub const E2BIG: i64 = 7;
+    pub const ENOEXEC: i64 = 8;
     pub const EMFILE: i64 = 24;
     pub const ERANGE: i64 = 34;
     pub const ENOTTY: i64 = 25;
@@ -43,6 +46,7 @@ pub mod errno {
     pub const EXDEV: i64 = 18;
     pub const ENOSPC: i64 = 28;
     pub const ESPIPE: i64 = 29;
+    pub const EPIPE: i64 = 32;
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOTEMPTY: i64 = 39;
     pub const ELOOP: i64 = 40;
@@ -171,6 +175,20 @@ const SYS_SYNCFS: u64 = 306;
 const SYS_RENAMEAT2: u64 = 316;
 const SYS_FACCESSAT2: u64 = 439;
 const SYS_FCHMODAT2: u64 = 452;
+const SYS_PIPE: u64 = 22;
+const SYS_CLONE: u64 = 56;
+const SYS_FORK: u64 = 57;
+const SYS_VFORK: u64 = 58;
+const SYS_EXECVE: u64 = 59;
+const SYS_PIPE2: u64 = 293;
+const SYS_EXECVEAT: u64 = 322;
+const SYS_CLONE3: u64 = 435;
+const SYS_PAUSE: u64 = 34;
+const SYS_KILL: u64 = 62;
+const SYS_RT_SIGPENDING: u64 = 127;
+const SYS_RT_SIGSUSPEND: u64 = 130;
+const SYS_TKILL: u64 = 200;
+const SYS_TGKILL: u64 = 234;
 
 /// Preenche `dst` com bytes aleatórios do sistema (BCryptGenRandom).
 pub fn aleatorio(dst: &mut [u8]) {
@@ -188,13 +206,32 @@ pub fn aleatorio(dst: &mut [u8]) {
 
 /// Executa a syscall descrita pelo contexto (rax = número) e devolve o valor para rax.
 pub fn dispatch(c: &CONTEXT) -> i64 {
-    dispatch_nr(c.Rax, [c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8, c.R9])
+    chama(c.Rax, [c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8, c.R9])
 }
 
 /// Entrada dos trampolins: os stubs chamam esta função com o número e os seis argumentos.
 /// ABI Win64 (é chamada de código gerado), por isso `extern "win64"`.
 pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
-    dispatch_nr(nr, [a0, a1, a2, a3, a4, a5])
+    let ret = chama(nr, [a0, a1, a2, a3, a4, a5]);
+    if trocou_programa(nr, ret) {
+        exec::continuar();
+    }
+    ret
+}
+
+/// A syscall mais os efeitos que o kernel faz na volta.
+fn chama(nr: u64, a: [u64; 6]) -> i64 {
+    let ret = dispatch_nr(nr, a);
+    if ret == -errno::EPIPE && matches!(nr, SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_SENDFILE) {
+        sinais::envia(sinais::SIGPIPE);
+    }
+    sinais::entrega();
+    ret
+}
+
+/// Um execve que deu certo não volta ao programa que o chamou.
+pub fn trocou_programa(nr: u64, ret: i64) -> bool {
+    matches!(nr, SYS_EXECVE | SYS_EXECVEAT) && ret == 0
 }
 
 fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
@@ -216,8 +253,13 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_READ => fs::read(a[0], a[1], a[2]),
         SYS_STAT => fs::newfstatat(AT_FDCWD, a[0], a[1], 0),
         SYS_LSTAT => fs::newfstatat(AT_FDCWD, a[0], a[1], AT_SYMLINK_NOFOLLOW),
-        SYS_RT_SIGACTION => proc::rt_sigaction(a[2]),
-        SYS_RT_SIGPROCMASK => proc::rt_sigprocmask(a[2]),
+        SYS_RT_SIGACTION => sinais::rt_sigaction(a[0], a[1], a[2]),
+        SYS_RT_SIGPENDING => sinais::rt_sigpending(a[0]),
+        SYS_RT_SIGSUSPEND => sinais::suspende(Some(a[0])),
+        SYS_PAUSE => sinais::suspende(None),
+        SYS_KILL | SYS_TKILL => sinais::kill(a[0], a[1]),
+        SYS_TGKILL => sinais::kill(a[1], a[2]),
+        SYS_RT_SIGPROCMASK => sinais::rt_sigprocmask(a[0], a[1], a[2]),
         SYS_GETDENTS64 => fs::getdents64(a[0], a[1], a[2]),
         SYS_GETTIMEOFDAY => proc::gettimeofday(a[0]),
         SYS_CLOCK_GETTIME => proc::clock_gettime(a[1]),
@@ -236,7 +278,7 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_READV => fs::readv(a[0], a[1], a[2]),
         SYS_MREMAP => mm::mremap(a[0], a[1], a[2], a[3], a[4]),
         SYS_DUP2 => fs::dup2(a[0], a[1]),
-        SYS_DUP3 => fs::dup3(a[0], a[1]),
+        SYS_DUP3 => fs::dup3(a[0], a[1], a[2]),
         SYS_GETCWD => fs::getcwd(a[0], a[1]),
         SYS_BRK => mm::brk(a[0]),
         SYS_MMAP => mm::mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
@@ -323,9 +365,17 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         188..=199 => fs::xattr(nr, a[0]),
         SYS_COPY_FILE_RANGE => fs::copy_file_range(a),
         SYS_GETRUSAGE => info::getrusage(a[0], a[1]),
-        // Sem fork não há filhos para esperar.
-        SYS_WAIT4 | SYS_WAITID => -errno::ECHILD,
-        SYS_EXIT | SYS_EXIT_GROUP => proc::exit_process(a[0]),
+        SYS_PIPE => fs::pipe2(a[0], 0),
+        SYS_PIPE2 => fs::pipe2(a[0], a[1]),
+        SYS_CLONE => processo::clone(a[0], a[1], a[2], a[3], a[4]),
+        SYS_FORK | SYS_VFORK => processo::clone(0, 0, 0, 0, 0),
+        // A glibc cai para o clone.
+        SYS_CLONE3 => -errno::ENOSYS,
+        SYS_EXECVE => exec::execve(AT_FDCWD, a[0], a[1], a[2], 0),
+        SYS_EXECVEAT => exec::execve(a[0], a[1], a[2], a[3], a[4]),
+        SYS_WAIT4 => processo::wait4(a[0], a[1], a[2], a[3]),
+        SYS_WAITID => processo::waitid(a[0], a[1], a[2], a[3], a[4]),
+        SYS_EXIT | SYS_EXIT_GROUP => processo::sair(a[0]),
         _ => {
             eprintln!(
                 "[loader] syscall {nr} nao implementada, args={:x?}",

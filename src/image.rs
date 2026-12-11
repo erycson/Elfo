@@ -5,14 +5,30 @@ use crate::elf::{Elf, PF_R, PF_W, PF_X, Segment};
 use crate::mm;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Mutex;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualFree, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
     PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
 
 /// VirtualAlloc reserva em blocos de 64 KB; o ELF usa páginas de 4 KB.
 const GRAN: u64 = 0x10000;
 const PAGE: u64 = 0x1000;
+
+/// Alocações em endereço fixo, fora da arena (imagem ET_EXEC e os stubs dela).
+static FIXAS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+pub fn registra_fixa(base: u64) {
+    FIXAS.lock().expect("mutex de imagens envenenado").push(base);
+}
+
+/// execve: libera o que ficou fora da arena.
+pub fn libera() {
+    for p in FIXAS.lock().expect("mutex de imagens envenenado").drain(..) {
+        // SAFETY: base devolvida por VirtualAlloc; o programa antigo não roda mais.
+        unsafe { VirtualFree(p as *mut c_void, 0, MEM_RELEASE) };
+    }
+}
 
 /// Faixa [lo, hi) relativa ao ELF, alinhada a 64 KB, que cobre todos os segmentos.
 fn span(elf: &Elf) -> (u64, u64) {
@@ -50,6 +66,7 @@ pub fn load(elf: &Elf, data: &[u8]) -> Result<u64, String> {
                 std::io::Error::last_os_error()
             ));
         }
+        registra_fixa(lo);
         0
     };
     for s in &elf.segments {

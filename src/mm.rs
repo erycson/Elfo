@@ -22,10 +22,12 @@ use crate::ram::RamNode;
 use crate::section::{self, Section};
 use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP};
 use crate::{files, rewrite, trace, veh};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex, MutexGuard};
 use windows_sys::Win32::Foundation::{ERROR_USER_MAPPED_FILE, HANDLE};
@@ -219,8 +221,42 @@ type Salvas = Vec<(u64, Vec<u8>)>;
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-fn lock() -> MutexGuard<'static, Option<State>> {
-    STATE.lock().expect("mutex de memoria envenenado")
+thread_local! {
+    static COM_A_TRAVA: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `STATE` preso por esta thread. Marca quem o tem, para `falta` e `toca` distinguirem a própria
+/// thread (não há como esperar) de outra (é só esperar).
+struct Trava(MutexGuard<'static, Option<State>>);
+
+impl Deref for Trava {
+    type Target = Option<State>;
+    fn deref(&self) -> &Option<State> {
+        &self.0
+    }
+}
+
+impl DerefMut for Trava {
+    fn deref_mut(&mut self) -> &mut Option<State> {
+        &mut self.0
+    }
+}
+
+impl Drop for Trava {
+    fn drop(&mut self) {
+        COM_A_TRAVA.set(false);
+    }
+}
+
+fn lock() -> Trava {
+    let g = STATE.lock().expect("mutex de memoria envenenado");
+    COM_A_TRAVA.set(true);
+    Trava(g)
+}
+
+/// `None` quando é esta própria thread que está com a trava.
+fn lock_de_fora() -> Option<Trava> {
+    (!COM_A_TRAVA.get()).then(lock)
 }
 
 fn estado<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -634,6 +670,23 @@ pub fn init() -> Result<(), String> {
     Ok(())
 }
 
+/// execve: desfaz todos os mapeamentos do programa e deixa um heap novo.
+pub fn reset() -> Result<(), String> {
+    estado(|st| {
+        for (a, b) in st.geridas.clone() {
+            remove(st, a, b).map_err(|e| format!("nao consegui limpar a memoria (errno {e})"))?;
+        }
+        st.vmas.clear();
+        st.sujas.clear();
+        let base = st.heap_base;
+        aloca_anon(st, base, HEAP_RESERVE)
+            .map_err(|e| format!("nao consegui reservar o heap (errno {e})"))?;
+        st.brk = base;
+        st.heap_committed = base;
+        Ok(())
+    })
+}
+
 /// Reserva `len` bytes de endereço (ainda sem commit) na arena, a partir de `perto` quando der.
 pub fn reserve_perto(len: u64, perto: u64) -> Result<u64, String> {
     let len = align_up(len, PAGE);
@@ -713,7 +766,18 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
 
     // A fonte vem antes de mexer no destino: um erro não pode destruir o que o MAP_FIXED cobriria.
     let (mut mapa, mut copia) = (None, None);
-    if !anon {
+    if anon && shared && prot & PROT_EXEC == 0 {
+        let node = RamNode::new();
+        if let Err(e) = node.set_len(len) {
+            return e;
+        }
+        mapa = Some(Mapa {
+            origem: Arc::new(Origem::Ram(node)),
+            off: 0,
+            shared: true,
+            grava: true,
+        });
+    } else if !anon {
         let fonte = match files::fonte(fd) {
             Ok(f) => f,
             Err(e) => return e,
@@ -732,6 +796,8 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         }
     }
 
+    // Mapeamento servido por views de seção: nada de commit nem de cópia depois.
+    let por_view = mapa.is_some();
     let alvo = estado(|st| -> Result<u64, i64> {
         let alvo = if fixed {
             let fim = addr.checked_add(len).ok_or(-ENOMEM)?;
@@ -763,7 +829,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         Ok(a) => a,
         Err(e) => return e,
     };
-    if !anon && copia.is_none() {
+    if por_view {
         return alvo as i64;
     }
     if commit_rw(alvo, len).is_err() {
@@ -1224,7 +1290,7 @@ fn tem_view(st: &State, p: u64) -> bool {
 /// (o arquivo cresceu), monta a view. `true` = repetir o acesso.
 pub fn falta(addr: u64) -> bool {
     // A falha pode vir do próprio loader com a trava presa: aí não há o que fazer aqui.
-    let Ok(mut g) = STATE.try_lock() else {
+    let Some(mut g) = lock_de_fora() else {
         return false;
     };
     let Some(st) = g.as_mut() else { return false };
@@ -1237,7 +1303,7 @@ pub fn falta(addr: u64) -> bool {
 
 /// Antes de entregar um buffer do convidado ao Windows: o kernel não passa pela `falta`.
 pub fn toca(addr: u64, len: usize) {
-    let Ok(mut g) = STATE.try_lock() else { return };
+    let Some(mut g) = lock_de_fora() else { return };
     let Some(st) = g.as_mut() else { return };
     if len == 0 || st.vmas.is_empty() {
         return;
@@ -1696,17 +1762,29 @@ pub(crate) mod tests {
         let _raiz = Raiz::new("mmx");
         let anon = MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE;
         // Um endereço que o Windows acabou de mostrar estar livre.
-        let a = section::reserva_placeholder(None, 4 * GRAN).unwrap();
-        // SAFETY: libera o placeholder reservado na linha acima.
-        assert_ne!(
-            unsafe { VirtualFree(a as *mut c_void, 0, MEM_RELEASE) },
-            0
-        );
-        let p = a + GRAN + PAGE;
-        assert_eq!(mmap(p, PAGE, RW, anon, 0, 0), p as i64);
-        poe(p, 5);
-        assert_eq!(byte(p), 5);
-        mapeia(p + PAGE, 2 * GRAN, RW, anon, 0, 0);
+        // As outras threads do processo de teste também alocam: se alguém ocupar o endereço entre
+        // a liberação e o mmap, tenta outro.
+        let p = (0..32)
+            .find_map(|_| {
+                let a = section::reserva_placeholder(None, 4 * GRAN).unwrap();
+                // SAFETY: libera o placeholder reservado na linha acima.
+                assert_ne!(
+                    unsafe { VirtualFree(a as *mut c_void, 0, MEM_RELEASE) },
+                    0
+                );
+                let p = a + GRAN + PAGE;
+                if mmap(p, PAGE, RW, anon, 0, 0) != p as i64 {
+                    return None;
+                }
+                poe(p, 5);
+                // O vizinho também tem de continuar livre.
+                if mmap(p + PAGE, 2 * GRAN, RW, anon, 0, 0) != (p + PAGE) as i64 {
+                    assert_eq!(munmap(p, PAGE), 0);
+                    return None;
+                }
+                Some(p)
+            })
+            .expect("nenhum endereço livre fora da arena");
         assert_eq!(byte(p), 5);
         assert_eq!(munmap(p, 2 * GRAN + PAGE), 0);
         assert_eq!(mapeia(p, PAGE, RW, anon, 0, 0), p);

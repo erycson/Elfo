@@ -17,13 +17,21 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 8b | Parâmetro ELFO_TMPFS: prefixos do convidado em RAM, para comparar com tmpfs do Kiri | feito | commit do 8b (ver git log) |
 | 9 | Threads reais: clone(CLONE_THREAD) em thread do Windows, futex nativo, base de fs por thread no TEB | pendente | |
 | 10 | Sinais: rt_sigaction/rt_sigprocmask/kill entregues pelo loader (VEH e Ctrl events) | pendente | |
-| 11 | fork e clone gerais: processo filho via CreateProcess com estado do convidado | pendente | |
+| 11 | fork, exec, pipe e wait: clone do processo pelo NTDLL, `execve` no mesmo processo | em andamento (falta compartilhar temp FS e travas entre processos) | commit do degrau 11 (ver git log) |
 | 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | feito | commit do degrau 12 (ver git log) |
 | 13 | Sockets e poll: socket/bind/connect/send/recv via Winsock, poll/select via WSAPoll | pendente | |
 | 14 | mmap com persistência em arquivo: view nativa da seção do arquivo, escrita grava no arquivo (controle de acesso entre processos vem no degrau 11) | feito (parte) | commit do degrau 15 (ver git log) |
 | 15 | mmap MAP_SHARED sobre arquivo em RAM: o mapeamento é a própria seção de paginação (mesma página que read/write), sem arquivo do host | feito (ver nota) | commit do degrau 15 (ver git log) |
 
 ## Detalhes
+
+### Degrau 11 (processos)
+- `fork`/`vfork`/`clone` sem `CLONE_THREAD`: `RtlCloneUserProcess`, com handles herdados e console reanexado no filho.
+- `execve`/`execveat` (inclusive `#!`): troca a imagem dentro do mesmo processo Windows, então o pid não muda.
+- Pipes anônimos do NT (`pipe`, `pipe2`, `FD_CLOEXEC`, `O_NONBLOCK`, `SIGPIPE`/`EPIPE`); `wait4` e `waitid`.
+- Sinais básicos, adiantados do degrau 10 porque o `sh` depende deles: `rt_sigaction`, `rt_sigprocmask`, `rt_sigsuspend`, `pause`, `kill`/`tgkill` no próprio processo, `SIGKILL` em filho e `SIGCHLD`. Entrega na volta das syscalls.
+- Teste: `tests/processos.rs` (programa em C e `sh` do busybox).
+- Falta: temp FS em RAM e travas (`flock`, `fcntl`) compartilhados entre pai e filho; sinais entre processos (degrau 10).
 
 ### 1 a 2: feito
 - Syscalls por int3 + VEH, fs: emulado para `mov` e ALU (add, sub, and, or, xor, cmp, test).
@@ -191,7 +199,7 @@ Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs
 ## Limitações conhecidas (vale para todos os degraus)
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
 - Um thread só: a base de fs: é global.
-- Sinais: entrega não implementada (sigaction/sigprocmask são stubs).
+- Sinais: só os básicos (ver degrau 11); falta interromper syscalls, `ucontext` real e falhas síncronas (degrau 10).
 - Entropia de AT_RANDOM fraca.
 - A pilha de guest roda com o VEH no mesmo stack.
 - Arquivo mapeado não pode ser cortado por um processo de fora do loader enquanto a view existe (o Windows recusa a operação a quem tenta).

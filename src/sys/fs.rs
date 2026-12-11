@@ -23,6 +23,7 @@ const F_SETLK: u64 = 6;
 const F_SETLKW: u64 = 7;
 const F_DUPFD_CLOEXEC: u64 = 1030;
 const F_UNLCK: u64 = 2;
+const FD_CLOEXEC: u64 = 1;
 const X_OK: u64 = 1;
 const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
@@ -505,11 +506,33 @@ pub fn dup2(old: u64, new: u64) -> i64 {
     files::dup2(old, new)
 }
 
-pub fn dup3(old: u64, new: u64) -> i64 {
-    if old == new {
+pub fn dup3(old: u64, new: u64, flags: u64) -> i64 {
+    if old == new || flags & !files::O_CLOEXEC != 0 {
         return -EINVAL;
     }
-    files::dup2(old, new)
+    let r = files::dup2(old, new);
+    if r >= 0 && flags != 0 {
+        files::marca_cloexec(new, true);
+    }
+    r
+}
+
+/// pipe/pipe2: grava os dois descritores (leitura, escrita) em `saida`.
+pub fn pipe2(saida: u64, flags: u64) -> i64 {
+    if saida == 0 {
+        return -EFAULT;
+    }
+    match files::cria_pipe(flags) {
+        Ok((r, w)) => {
+            // SAFETY: int pipefd[2] do convidado.
+            unsafe {
+                mem::write(saida, 4, r);
+                mem::write(saida + 4, 4, w);
+            }
+            0
+        }
+        Err(e) => e,
+    }
 }
 
 pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
@@ -518,8 +541,20 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         Err(e) => return e,
     };
     match cmd {
-        F_DUPFD | F_DUPFD_CLOEXEC => files::dup(fd, arg),
-        F_GETFD | F_SETFD | F_SETFL => 0,
+        F_DUPFD => files::dup(fd, arg),
+        F_DUPFD_CLOEXEC => {
+            let novo = files::dup(fd, arg);
+            if novo >= 0 {
+                files::marca_cloexec(novo as u64, true);
+            }
+            novo
+        }
+        F_GETFD => files::cloexec(fd).map_or_else(|e| e, i64::from),
+        F_SETFD => {
+            files::marca_cloexec(fd, arg & FD_CLOEXEC != 0);
+            0
+        }
+        F_SETFL => files::setfl(fd, arg),
         F_GETFL => flags as i64,
         // Travas de registro POSIX são por processo: com um processo só, nunca há conflito.
         F_SETLK | F_SETLKW => 0,

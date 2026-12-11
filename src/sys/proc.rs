@@ -3,12 +3,12 @@
 use super::errno::{EAGAIN, EFAULT, EINVAL, ENOSYS, EPERM, ETIMEDOUT};
 use crate::fsemu;
 use crate::mem;
+use crate::processo;
 use crate::procfs;
 use std::time::Duration;
 const RLIMIT_NOFILE: u64 = 7;
 const RLIMIT_STACK: u64 = 3;
-
-use windows_sys::Win32::System::Threading::{ExitProcess, GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
@@ -126,26 +126,6 @@ pub fn gettimeofday(tv: u64) -> i64 {
     0
 }
 
-/// rt_sigaction(sig, act, oact): sem entrega de sinais ainda; devolve a ação anterior como SIG_DFL.
-pub fn rt_sigaction(oact: u64) -> i64 {
-    zero_out(oact, 32)
-}
-
-/// rt_sigprocmask(how, set, oldset): máscara sempre vazia nesta etapa.
-pub fn rt_sigprocmask(oldset: u64) -> i64 {
-    zero_out(oldset, 8)
-}
-
-/// Zera `len` bytes do convidado se o ponteiro de saída foi passado (0 = não quer resposta).
-fn zero_out(addr: u64, len: usize) -> i64 {
-    if addr == 0 {
-        return 0;
-    }
-    // SAFETY: o convidado passa um ponteiro gravável de `len` bytes quando não é nulo.
-    unsafe { mem::slice_mut(addr, len) }.fill(0);
-    0
-}
-
 pub fn set_tid_address() -> i64 {
     // SAFETY: GetCurrentThreadId não tem pré-condições.
     i64::from(unsafe { GetCurrentThreadId() })
@@ -202,7 +182,7 @@ pub fn futex(uaddr: u64, op: u64, val: u64, timeout: u64) -> i64 {
             }
             if timeout == 0 {
                 eprintln!("[loader] futex WAIT sem prazo: o unico thread travaria para sempre");
-                exit_process(134);
+                processo::sair(134);
             }
             // SAFETY: timeout aponta para struct timespec de 16 bytes no convidado.
             let (seg, nseg) = unsafe { (mem::read(timeout, 8), mem::read(timeout + 8, 8)) };
@@ -212,11 +192,4 @@ pub fn futex(uaddr: u64, op: u64, val: u64, timeout: u64) -> i64 {
         FUTEX_WAKE => 0,
         _ => -ENOSYS,
     }
-}
-
-pub fn exit_process(code: u64) -> ! {
-    // Mapeamentos compartilhados com escrita precisam voltar para o arquivo antes de sair.
-    crate::mm::flush_shared();
-    // SAFETY: ExitProcess encerra o processo inteiro; não há estado a preservar.
-    unsafe { ExitProcess(code as u32) }
 }

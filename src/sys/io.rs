@@ -1,9 +1,10 @@
 //! Syscalls de E/S: write e writev.
 
-use super::errno::{EFAULT, EIO};
+use super::errno::{EFAULT, EIO, EPIPE};
 use crate::files;
 use crate::mem;
 use std::ptr;
+use windows_sys::Win32::Foundation::{self, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 
@@ -48,7 +49,14 @@ fn write_handle(id: u32, data: &[u8]) -> i64 {
             )
         };
         if ok == 0 || written == 0 {
-            return if off == 0 { -EIO } else { off as i64 };
+            // SAFETY: sem pré-condições.
+            let sem_leitor = ok == 0
+                && matches!(
+                    unsafe { GetLastError() },
+                    Foundation::ERROR_BROKEN_PIPE | Foundation::ERROR_NO_DATA
+                );
+            let erro = if sem_leitor { -EPIPE } else { -EIO };
+            return if off == 0 { erro } else { off as i64 };
         }
         off += written as usize;
     }

@@ -9,7 +9,6 @@
 
 use crate::{files, mm};
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use windows_sys::Wdk::System::SystemServices::{KERNEL_USER_TIMES, VM_COUNTERS_EX};
 use windows_sys::Wdk::System::Threading::{
@@ -38,7 +37,10 @@ const STAT_FIELDS: usize = 52;
 const COMM_MAX: usize = 15;
 
 struct Process {
-    host_exe: PathBuf,
+    /// Bytes do executável, para ler /proc/self/exe.
+    exe: Vec<u8>,
+    /// Caminho dele no convidado.
+    caminho: String,
     guest_name: String,
     argv: Vec<String>,
     envp: Vec<String>,
@@ -50,10 +52,23 @@ fn lock() -> MutexGuard<'static, Option<Process>> {
     PROCESS.lock().expect("mutex de procfs envenenado")
 }
 
-/// Registra o executável, o nome, o argv e o envp do convidado (chamado uma vez pelo loader).
-pub fn set_process(host_exe: PathBuf, guest_name: String, argv: Vec<String>, envp: Vec<String>) {
-    *lock() = Some(Process {
-        host_exe,
+/// Registra o executável, o nome, o argv e o envp do convidado (na carga e a cada execve).
+pub fn set_process(
+    exe: Vec<u8>,
+    caminho: String,
+    guest_name: String,
+    argv: Vec<String>,
+    envp: Vec<String>,
+) {
+    let mut g = lock();
+    // execve de /proc/self/exe: o caminho continua sendo o do executável.
+    let caminho = match &*g {
+        Some(p) if caminho.starts_with("/proc/") => p.caminho.clone(),
+        _ => caminho,
+    };
+    *g = Some(Process {
+        exe,
+        caminho,
         guest_name,
         argv,
         envp,
@@ -126,7 +141,7 @@ pub fn link(guest: &str) -> Option<String> {
         ["self", "exe"] => {
             let g = lock();
             let proc_ = g.as_ref()?;
-            Some(format!("/{}", proc_.guest_name))
+            Some(proc_.caminho.clone())
         }
         ["self", "cwd"] => Some(files::ops::cwd()),
         ["self", "root"] => Some("/".into()),
@@ -194,10 +209,7 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
             }
             Entry::File(v)
         }
-        ["exe"] => match std::fs::read(&proc_.host_exe) {
-            Ok(d) => Entry::File(d),
-            Err(_) => return None,
-        },
+        ["exe"] => Entry::File(proc_.exe.clone()),
         ["maps"] => Entry::File(mm::maps_text().into_bytes()),
         ["mountinfo"] => Entry::File(mountinfo().into_bytes()),
         ["status"] => Entry::File(status(proc_).into_bytes()),
@@ -447,7 +459,8 @@ mod tests {
 
     fn processo(nome: &str) -> Process {
         Process {
-            host_exe: PathBuf::from("x.exe"),
+            exe: Vec::new(),
+            caminho: "/x".into(),
             guest_name: nome.into(),
             argv: vec![nome.into()],
             envp: vec!["A=1".into()],

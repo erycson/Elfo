@@ -42,6 +42,8 @@ pub const VAR_CHILD: &str = "ELFO_SANDBOX_CHILD";
 
 /// Limite de memória comprometida do convidado (bytes).
 const LIMITE_MEMORIA: usize = 2 << 30;
+/// Máximo de processos do convidado (cada fork é um processo do Windows).
+const LIMITE_PROCESSOS: u32 = 256;
 /// Nome do perfil AppContainer (até 64 caracteres).
 const NOME_PERFIL: &str = "elfo.guest";
 /// PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES.
@@ -100,7 +102,8 @@ fn criar_no_job(
     limites.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    limites.BasicLimitInformation.ActiveProcessLimit = 1;
+    // Contra fork bomb.
+    limites.BasicLimitInformation.ActiveProcessLimit = LIMITE_PROCESSOS;
     limites.ProcessMemoryLimit = LIMITE_MEMORIA;
     // SAFETY: `limites` tem o tamanho e o layout esperados pela API.
     let ok = unsafe {

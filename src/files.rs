@@ -6,20 +6,24 @@
 mod disco;
 mod meta;
 pub mod ops;
+mod pipe;
 mod trava;
 
 pub use meta::{Meta, S_IFDIR, S_IFMT, S_IFREG, Stat, Tempo};
+pub use pipe::cria_pipe;
 pub use trava::Donos;
 
 use crate::procfs;
 use crate::ram::RamNode;
 use crate::sys::errno::*;
-use meta::S_IFCHR;
-use std::collections::BTreeMap;
+use meta::{S_IFCHR, S_IFIFO};
+use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_FDS: usize = 256;
@@ -33,6 +37,8 @@ const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
 const O_DIRECTORY: u64 = 0o200000;
 pub const O_NOFOLLOW: u64 = 0o400000;
+pub const O_NONBLOCK: u64 = 0o4000;
+pub const O_CLOEXEC: u64 = 0o2000000;
 
 const DT_CHR: u8 = 2;
 const DT_DIR: u8 = 4;
@@ -60,6 +66,13 @@ const DISPOSITIVOS: &[(&str, Dev, u64)] = &[
 ];
 
 pub enum Fd {
+    /// Ponta de um pipe anônimo do NT. `sem_espera` (O_NONBLOCK) vale para as duplicatas.
+    Pipe {
+        f: File,
+        escrita: bool,
+        sem_espera: Arc<AtomicBool>,
+        ino: u64,
+    },
     Stdin,
     Stdout,
     Stderr,
@@ -121,6 +134,8 @@ struct Table {
     ram: BTreeMap<String, RamEntry>,
     cwd: String,
     umask: u32,
+    /// Descritores com FD_CLOEXEC: fechados no execve.
+    cloexec: BTreeSet<usize>,
 }
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
@@ -141,6 +156,7 @@ fn nova_tabela(root: PathBuf, tmpfs: &[String]) -> Table {
         ram,
         cwd: "/".to_string(),
         umask: 0o022,
+        cloexec: BTreeSet::new(),
     }
 }
 
@@ -370,11 +386,15 @@ pub fn open(guest: &str, flags: u64) -> i64 {
 pub fn open_at(dirfd: u64, path: &str, flags: u64, mode: u32) -> i64 {
     let exclusivo = flags & O_CREAT != 0 && flags & O_EXCL != 0;
     let segue = flags & O_NOFOLLOW == 0 && !exclusivo;
-    ops::com_caminho(dirfd, path, segue, |g| match open_mode(g, flags, mode) {
+    let fd = ops::com_caminho(dirfd, path, segue, |g| match open_mode(g, flags, mode) {
         r if r < 0 => Err(r),
         r => Ok(r),
     })
-    .unwrap_or_else(|e| e)
+    .unwrap_or_else(|e| e);
+    if fd >= 0 && flags & O_CLOEXEC != 0 {
+        marca_cloexec(fd as u64, true);
+    }
+    fd
 }
 
 /// open de um caminho absoluto já resolvido: arquivo, diretório (só leitura), dispositivo ou
@@ -621,10 +641,71 @@ pub fn close(fd: u64) -> i64 {
     with(|t| match t.fds.get_mut(fd as usize) {
         Some(slot @ Some(_)) => {
             *slot = None;
+            t.cloexec.remove(&(fd as usize));
             0
         }
         _ => -EBADF,
     })
+}
+
+/// Conteúdo inteiro de um arquivo do convidado.
+pub fn le_tudo(dirfd: u64, path: &str) -> Result<Vec<u8>, i64> {
+    let fd = open_at(dirfd, path, 0, 0);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let mut tudo = Vec::new();
+    let mut bloco = vec![0; 1 << 20];
+    let r = loop {
+        match read(fd as u64, &mut bloco) {
+            0 => break Ok(()),
+            n if n < 0 => break Err(n),
+            n => tudo.extend_from_slice(&bloco[..n as usize]),
+        }
+    };
+    close(fd as u64);
+    r.map(|()| tudo)
+}
+
+/// FD_CLOEXEC do descritor.
+pub fn cloexec(fd: u64) -> Result<bool, i64> {
+    with(|t| match t.fds.get(fd as usize) {
+        Some(Some(_)) => Ok(t.cloexec.contains(&(fd as usize))),
+        _ => Err(-EBADF),
+    })
+}
+
+pub fn marca_cloexec(fd: u64, sim: bool) {
+    with(|t| {
+        if sim {
+            t.cloexec.insert(fd as usize);
+        } else {
+            t.cloexec.remove(&(fd as usize));
+        }
+    });
+}
+
+/// execve: fecha o que tem FD_CLOEXEC.
+pub fn fecha_no_exec() {
+    with(|t| {
+        for i in std::mem::take(&mut t.cloexec) {
+            if let Some(slot) = t.fds.get_mut(i) {
+                *slot = None;
+            }
+        }
+    });
+}
+
+/// F_SETFL: só O_APPEND e O_NONBLOCK mudam depois de aberto.
+pub fn setfl(fd: u64, flags: u64) -> i64 {
+    with_fd(fd, |entry| match entry {
+        Fd::Pipe { sem_espera, .. } => {
+            sem_espera.store(flags & O_NONBLOCK != 0, Ordering::Relaxed);
+        }
+        Fd::Ram { append, .. } => *append = flags & O_APPEND != 0,
+        _ => {}
+    })
+    .map_or_else(|e| e, |()| 0)
 }
 
 /// Executa `f` sobre o descritor `fd`. Erro -EBADF se o descritor não existir.
@@ -638,7 +719,13 @@ pub fn with_fd<T>(fd: u64, f: impl FnOnce(&mut Fd) -> T) -> Result<T, i64> {
 /// read(fd, buf, n).
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     with_fd(fd, |entry| match entry {
-        Fd::Stdin => io::stdin().read(buf).map_or(-EBADF, |n| n as i64),
+        Fd::Stdin => pipe::le_entrada(buf),
+        Fd::Pipe {
+            f,
+            escrita: false,
+            sem_espera,
+            ..
+        } => pipe::le(f, sem_espera.load(Ordering::Relaxed), buf),
         Fd::File {
             f, readable: true, ..
         } => f.read(buf).map_or_else(|e| io_errno(&e), |n| n as i64),
@@ -681,6 +768,9 @@ fn escreve_dispositivo(dev: Dev, len: usize) -> Result<usize, i64> {
 /// write(fd, data) para arquivos (stdout/stderr são tratados em sys::io).
 pub fn write(fd: u64, data: &[u8]) -> i64 {
     with_fd(fd, |entry| match entry {
+        Fd::Pipe {
+            f, escrita: true, ..
+        } => pipe::escreve(f, data),
         Fd::File {
             f, writable: true, ..
         } => f.write(data).map_or_else(|e| io_errno(&e), |n| n as i64),
@@ -850,6 +940,7 @@ fn nome_de(e: &Fd) -> String {
         Fd::Stdin => "/dev/stdin".into(),
         Fd::Stdout => "/dev/stdout".into(),
         Fd::Stderr => "/dev/stderr".into(),
+        Fd::Pipe { ino, .. } => format!("pipe:[{ino}]"),
         Fd::File { name, .. }
         | Fd::Dir { name, .. }
         | Fd::Ram { name, .. }
@@ -896,7 +987,11 @@ fn stat_proc(guest: &str) -> Result<Stat, i64> {
         ..Stat::simples(mode, size, ino)
     };
     match procfs::lookup(guest) {
-        Some(procfs::Entry::File(d)) => Ok(proc(S_IFREG | 0o444, d.len() as u64)),
+        Some(procfs::Entry::File(d)) => {
+            // O executável pode ser executado de novo por /proc/self/exe.
+            let perm = if guest.ends_with("/exe") { 0o755 } else { 0o444 };
+            Ok(proc(S_IFREG | perm, d.len() as u64))
+        }
         Some(procfs::Entry::Dir(_)) => Ok(proc(S_IFDIR | 0o555, 0)),
         Some(procfs::Entry::Link(alvo)) if !is_proc(&alvo) => ops::stat_guest(&alvo),
         Some(procfs::Entry::Fd(n)) => fstat(n),
@@ -964,7 +1059,6 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         Pronto(Stat),
         Caminho(String),
     }
-    let chr = |ino| Onde::Pronto(Stat::simples(S_IFCHR | 0o620, 0, ino));
     let onde = with_fd(fd, |entry| match entry {
         // Arquivo aberto só para escrita pode não permitir a consulta pelo próprio handle.
         Fd::File { f, name, .. } => {
@@ -977,9 +1071,10 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             ident(Path::new(name)),
         )),
         Fd::Dir { name, .. } | Fd::Dev { name, .. } => Onde::Caminho(name.clone()),
-        Fd::Stdin => chr(1),
-        Fd::Stdout => chr(2),
-        Fd::Stderr => chr(3),
+        Fd::Pipe { ino, .. } => Onde::Pronto(Stat::simples(S_IFIFO | 0o600, 0, *ino)),
+        Fd::Stdin => Onde::Pronto(pipe::stat_padrao(STD_INPUT_HANDLE, 1)),
+        Fd::Stdout => Onde::Pronto(pipe::stat_padrao(STD_OUTPUT_HANDLE, 2)),
+        Fd::Stderr => Onde::Pronto(pipe::stat_padrao(STD_ERROR_HANDLE, 3)),
     })?;
     match onde {
         Onde::Pronto(s) => Ok(s),
@@ -1207,6 +1302,17 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
 /// Cópia de um descritor (dup). Arquivos do host compartilham o cursor, como no Linux.
 fn clone_entry(e: &Fd) -> io::Result<Fd> {
     Ok(match e {
+        Fd::Pipe {
+            f,
+            escrita,
+            sem_espera,
+            ino,
+        } => Fd::Pipe {
+            f: f.try_clone()?,
+            escrita: *escrita,
+            sem_espera: Arc::clone(sem_espera),
+            ino: *ino,
+        },
         Fd::Stdin => Fd::Stdin,
         Fd::Stdout => Fd::Stdout,
         Fd::Stderr => Fd::Stderr,
@@ -1269,6 +1375,7 @@ pub fn dup(fd: u64, min: u64) -> i64 {
         };
         let min = min as usize;
         if let Some(i) = (min..t.fds.len()).find(|&i| t.fds[i].is_none()) {
+            t.cloexec.remove(&i);
             t.fds[i] = Some(copy);
             return i as i64;
         }
@@ -1277,6 +1384,7 @@ pub fn dup(fd: u64, min: u64) -> i64 {
             return -EMFILE;
         }
         t.fds.resize_with(i, || None);
+        t.cloexec.remove(&i);
         t.fds.push(Some(copy));
         i as i64
     })
@@ -1300,6 +1408,7 @@ pub fn dup2(old: u64, new: u64) -> i64 {
             t.fds.resize_with(n + 1, || None);
         }
         t.fds[n] = Some(copy);
+        t.cloexec.remove(&n);
         n as i64
     })
 }
@@ -1331,6 +1440,7 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
                 append,
                 ..
             } => (*readable, *writable, *append),
+            Fd::Pipe { escrita, .. } => (!*escrita, *escrita, false),
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
             Fd::Stdout | Fd::Stderr | Fd::Dev { .. } => (true, true, false),
         };
