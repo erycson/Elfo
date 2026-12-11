@@ -2,10 +2,10 @@
 //! -> proteção -> VEH -> pilha -> entry.
 
 use crate::elf::{self, Elf, PF_R, PF_W, PF_X};
-use crate::exec::{self, Programa};
+use crate::exec::Programa;
 use crate::procfs;
 use crate::stack::{self, AT_BASE, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM};
-use crate::{files, fsemu, image, mm, processo, rewrite, sinais, trace, veh};
+use crate::{files, fsemu, image, mm, processo, rewrite, sinais, threads, trace, veh};
 use std::convert::Infallible;
 use std::env;
 use std::fs;
@@ -22,13 +22,101 @@ fn raiz_do_convidado(program: &Path) -> PathBuf {
     }
 }
 
-/// Com ELFO_ROOT, argv[0] vira o caminho de convidado do programa (ex.: /usr/bin/python3.12).
-fn argv_do_convidado(program: &Path, root: &Path, args: &[String]) -> Vec<String> {
-    let mut argv = args.to_vec();
-    if let (Ok(rel), Some(first)) = (program.strip_prefix(root), argv.first_mut()) {
-        *first = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+/// Caminho do programa visto de dentro da raiz; fora dela, só o nome, na raiz.
+fn caminho_no_convidado(program: &Path, root: &Path, nome: &str) -> String {
+    let absoluto = |p: &Path| {
+        let p = if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        };
+        std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+    };
+    match absoluto(program).strip_prefix(absoluto(root)) {
+        Ok(rel) => format!("/{}", rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")),
+        Err(_) => format!("/{nome}"),
     }
-    argv
+}
+
+/// Variáveis que só existem por o hospedeiro ser Windows.
+const SO_DO_WINDOWS: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMW6432",
+    "COMPUTERNAME",
+    "COMSPEC",
+    "DRIVERDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "LOGONSERVER",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATHEXT",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMW6432",
+    "PSMODULEPATH",
+    "PUBLIC",
+    "SESSIONNAME",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERDOMAIN_ROAMINGPROFILE",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
+
+/// O valor traz um caminho do Windows (`C:\...` ou `C:/...`)?
+fn caminho_do_windows(v: &str) -> bool {
+    let b = v.as_bytes();
+    (0..b.len()).any(|i| {
+        b[i].is_ascii_alphabetic()
+            && (i == 0 || b[i - 1] == b';' || b[i - 1] == b'=')
+            && b.get(i + 1) == Some(&b':')
+            && matches!(b.get(i + 2), None | Some(0x5C | 0x2F))
+    })
+}
+
+/// O ambiente de um Linux: o que o usuário definiu passa, o que é do Windows não, e o básico
+/// que um login do root daria é completado.
+fn ambiente_do_convidado(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    let mut envp: Vec<String> = vars
+        .filter(|(k, v)| {
+            let k = k.to_ascii_uppercase();
+            !k.is_empty()
+                && !k.starts_with("ELFO_")
+                && k != "LOADER_TRACE"
+                && !k.contains('(')
+                && !k.starts_with("PROCESSOR_")
+                && !SO_DO_WINDOWS.contains(&k.as_str())
+                && !caminho_do_windows(v)
+        })
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    for (nome, valor) in [
+        (
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ),
+        ("HOME", "/root"),
+        ("USER", "root"),
+        ("LOGNAME", "root"),
+        ("SHELL", "/bin/sh"),
+        ("TERM", "xterm-256color"),
+    ] {
+        let tem = envp
+            .iter()
+            .any(|e| e.split_once('=').is_some_and(|(k, _)| k == nome));
+        if !tem {
+            envp.push(format!("{nome}={valor}"));
+        }
+    }
+    envp
 }
 const PHENT: u64 = 56;
 
@@ -39,16 +127,19 @@ const PHENT: u64 = 56;
 pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> {
     mm::init()?;
     let root = raiz_do_convidado(program);
-    let argv = argv_do_convidado(program, &root, guest_args);
     let nome = program
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     files::init(root.clone(), &files::tmpfs_from_env());
-    let envp: Vec<String> = env::vars().map(|(k, v)| format!("{k}={v}")).collect();
-    let caminho = match program.strip_prefix(&root) {
-        Ok(rel) => format!("/{}", rel.to_string_lossy().replace('\\', "/")),
-        Err(_) => format!("/{nome}"),
-    };
+    let envp = ambiente_do_convidado(
+        env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    );
+    let caminho = caminho_no_convidado(program, &root, &nome);
+    // O argv[0] é o caminho como o convidado o vê, nunca o do hospedeiro.
+    let mut argv = guest_args.to_vec();
+    if let Some(primeiro) = argv.first_mut() {
+        primeiro.clone_from(&caminho);
+    }
 
     let dados =
         fs::read(program).map_err(|e| format!("nao consegui ler {}: {e}", program.display()))?;
@@ -66,6 +157,7 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
         argv,
         envp,
     };
+    threads::registra_principal();
     veh::install();
     let (entry, sp) = instala(programa)?;
     // SAFETY: entry e sp pertencem à imagem e à pilha recém-mapeadas; o VEH já está instalado.
@@ -173,7 +265,7 @@ unsafe fn enter(entry: u64, sp: u64) -> ! {
     let rsp: u64;
     // SAFETY: só lê o rsp.
     unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
-    exec::guarda_rsp(rsp);
+    threads::guarda_rsp(rsp);
     // SAFETY: o trecho de assembly não retorna; os registradores de entrada são explícitos.
     unsafe {
         std::arch::asm!(
@@ -185,5 +277,32 @@ unsafe fn enter(entry: u64, sp: u64) -> ! {
             in("rcx") sp,
             options(noreturn)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nada_do_windows_chega_ao_convidado() {
+        let vars = [
+            ("Path", r"C:\Windows;C:\x"),
+            ("SystemRoot", r"C:\Windows"),
+            ("ELFO_ROOT", "x"),
+            ("ProgramFiles(x86)", "x"),
+            ("OneDrive", r"C:\Users\a\OneDrive"),
+            ("LANG", "pt_BR.UTF-8"),
+            ("URL", "http://exemplo/a:/b"),
+            ("HOME", "/home/a"),
+        ];
+        let envp = ambiente_do_convidado(vars.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        for esperado in ["LANG=pt_BR.UTF-8", "URL=http://exemplo/a:/b", "HOME=/home/a"] {
+            assert!(envp.iter().any(|e| e == esperado), "{envp:?}");
+        }
+        assert!(envp.iter().any(|e| e.starts_with("PATH=/usr/local/sbin:")));
+        let vazou = |e: &String| e.contains(char::from(0x5C)) || e.starts_with("Path=");
+        assert!(!envp.iter().any(vazou), "{envp:?}");
+        assert_eq!(envp.iter().filter(|e| e.starts_with("HOME=")).count(), 1);
     }
 }

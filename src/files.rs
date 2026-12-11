@@ -19,6 +19,8 @@ pub use trava::Donos;
 use crate::procfs;
 use crate::ram::RamNode;
 use crate::sys::errno::*;
+use crate::{sinais, threads};
+use std::time::Duration;
 use meta::{S_IFCHR, S_IFIFO};
 use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,7 +73,7 @@ const DISPOSITIVOS: &[(&str, Dev, u64)] = &[
 pub enum Fd {
     /// Ponta de um pipe anônimo do NT. `sem_espera` (O_NONBLOCK) vale para as duplicatas.
     Pipe {
-        f: File,
+        f: Arc<File>,
         escrita: bool,
         sem_espera: Arc<AtomicBool>,
         ino: u64,
@@ -722,7 +724,7 @@ pub fn disponivel(fd: u64) -> Result<u32, i64> {
         return s.disponivel();
     }
     with_fd(fd, |entry| match entry {
-        Fd::Pipe { f, .. } => Ok(pipe::disponivel(std::os::windows::io::AsRawHandle::as_raw_handle(f)).unwrap_or(0)),
+        Fd::Pipe { f, .. } => Ok(pipe::disponivel(std::os::windows::io::AsRawHandle::as_raw_handle(&**f)).unwrap_or(0)),
         _ => Err(-crate::sys::errno::ENOTTY),
     })?
 }
@@ -785,19 +787,76 @@ pub fn fecha_soquetes() {
     });
 }
 
+enum Ponta {
+    Entrada,
+    /// Arquivo do pipe, ponta de escrita, O_NONBLOCK.
+    Pipe(Arc<File>, bool, bool),
+}
+
+fn ponta_de_pipe(fd: u64) -> Option<Ponta> {
+    with_fd(fd, |entry| match entry {
+        Fd::Stdin => Some(Ponta::Entrada),
+        Fd::Pipe {
+            f,
+            escrita,
+            sem_espera,
+            ..
+        } => Some(Ponta::Pipe(
+            Arc::clone(f),
+            *escrita,
+            sem_espera.load(Ordering::Relaxed),
+        )),
+        _ => None,
+    })
+    .ok()
+    .flatten()
+}
+
+/// No filho do fork só restam as referências da tabela: as que outras threads tinham em uso
+/// deixariam o pipe ou socket aberto para sempre.
+pub fn no_filho() {
+    fn acerta<T>(refs: Vec<&Arc<T>>) {
+        let mut vistas: Vec<*const T> = Vec::new();
+        for r in &refs {
+            let p = Arc::as_ptr(r);
+            if vistas.contains(&p) {
+                continue;
+            }
+            vistas.push(p);
+            let na_tabela = refs.iter().filter(|x| Arc::as_ptr(x) == p).count();
+            for _ in na_tabela..Arc::strong_count(r) {
+                // SAFETY: referência de uma thread que não existe neste processo; as da
+                // tabela continuam contadas.
+                unsafe { Arc::decrement_strong_count(p) };
+            }
+        }
+    }
+    with(|t| {
+        let pipes = t.fds.iter().filter_map(|e| match e {
+            Some(Fd::Pipe { f, .. }) => Some(f),
+            _ => None,
+        });
+        acerta(pipes.collect());
+        let soquetes = t.fds.iter().filter_map(|e| match e {
+            Some(Fd::Soquete(s)) => Some(s),
+            _ => None,
+        });
+        acerta(soquetes.collect());
+    });
+}
+
 /// read(fd, buf, n).
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     if let Some(s) = soquete(fd) {
         return s.recv(buf, 0).map_or_else(|e| e, |r| r.0 as i64);
     }
+    // Pipes e a entrada do host podem esperar: sem a tabela travada.
+    match ponta_de_pipe(fd) {
+        Some(Ponta::Entrada) => return pipe::le_entrada(buf),
+        Some(Ponta::Pipe(f, false, sem_espera)) => return pipe::le(&f, sem_espera, buf),
+        _ => {}
+    }
     with_fd(fd, |entry| match entry {
-        Fd::Stdin => pipe::le_entrada(buf),
-        Fd::Pipe {
-            f,
-            escrita: false,
-            sem_espera,
-            ..
-        } => pipe::le(f, sem_espera.load(Ordering::Relaxed), buf),
         Fd::File {
             f, readable: true, ..
         } => f.read(buf).map_or_else(|e| io_errno(&e), |n| n as i64),
@@ -842,10 +901,10 @@ pub fn write(fd: u64, data: &[u8]) -> i64 {
     if let Some(s) = soquete(fd) {
         return s.send(data, 0, None).map_or_else(|e| e, |n| n as i64);
     }
+    if let Some(Ponta::Pipe(f, true, _)) = ponta_de_pipe(fd) {
+        return pipe::escreve(&f, data);
+    }
     with_fd(fd, |entry| match entry {
-        Fd::Pipe {
-            f, escrita: true, ..
-        } => pipe::escreve(f, data),
         Fd::File {
             f, writable: true, ..
         } => f.write(data).map_or_else(|e| io_errno(&e), |n| n as i64),
@@ -1161,15 +1220,25 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     }
 }
 
-/// flock(fd, op).
+/// flock(fd, op). Sem LOCK_NB, tenta de novo até conseguir, sem segurar a tabela.
 pub fn flock(fd: u64, op: u64) -> i64 {
-    with_fd(fd, |entry| match entry {
-        Fd::File { f, .. } => trava::disco(f, op),
-        Fd::Ram { trava, .. } => trava.aplica(op),
-        _ => trava::valida(op).map(|_| ()),
-    })
-    .and_then(|r| r)
-    .map_or_else(|e| e, |()| 0)
+    const LOCK_NB: u64 = 4;
+    loop {
+        let r = with_fd(fd, |entry| match entry {
+            Fd::File { f, .. } => trava::disco(f, op),
+            Fd::Ram { trava, .. } => trava.aplica(op),
+            _ => trava::valida(op).map(|_| ()),
+        })
+        .and_then(|r| r)
+        .map_or_else(|e| e, |()| 0);
+        if r != -EAGAIN || op & LOCK_NB != 0 {
+            return r;
+        }
+        if sinais::pendente() || threads::morrendo() {
+            return -ERESTART;
+        }
+        sinais::dorme(Duration::from_millis(1));
+    }
 }
 
 /// Fonte de um mapeamento de arquivo: seção NT do próprio arquivo, ou o nó do temp FS.
@@ -1387,7 +1456,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             sem_espera,
             ino,
         } => Fd::Pipe {
-            f: f.try_clone()?,
+            f: Arc::clone(f),
             escrita: *escrita,
             sem_espera: Arc::clone(sem_espera),
             ino: *ino,

@@ -8,17 +8,22 @@ use super::{Fd, O_CLOEXEC, O_NONBLOCK, S_IFREG, Stat, install, io_errno, with};
 use crate::sys::errno::{EAGAIN, EINVAL, EPIPE};
 use std::fs::File;
 use std::io::{Read, Write};
+use crate::sys::errno::ERESTART;
+use crate::{sinais, threads};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, HANDLE};
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
+use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, ReadFile};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, STD_HANDLE, STD_INPUT_HANDLE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+use windows_sys::Win32::System::Pipes::{
+    CreatePipe, PIPE_NOWAIT, PeekNamedPipe, SetNamedPipeHandleState,
+};
 
 const LEITURA: u32 = POLLIN | 0x40;
 const ESCRITA: u32 = POLLOUT | 0x100;
@@ -52,10 +57,19 @@ pub fn cria_pipe(flags: u64) -> Result<(u64, u64), i64> {
             File::from(OwnedHandle::from_raw_handle(w)),
         )
     };
+    // A ponta de leitura não bloqueia no Windows: quem espera é o loader, que pode ser
+    // interrompido por um sinal e não deixa um pedido pendente no objeto (que atrasaria as
+    // outras threads).
+    // SAFETY: handle do pipe recém-criado.
+    if unsafe { SetNamedPipeHandleState(r.as_raw_handle(), &PIPE_NOWAIT, std::ptr::null(), std::ptr::null()) }
+        == 0
+    {
+        return Err(io_errno(&std::io::Error::last_os_error()));
+    }
     // Os pids diferem entre os processos: o número é único em toda a árvore.
     let ino = novo_ino();
     let ponta = |f, escrita| Fd::Pipe {
-        f,
+        f: Arc::new(f),
         escrita,
         sem_espera: Arc::new(AtomicBool::new(flags & O_NONBLOCK != 0)),
         ino,
@@ -98,20 +112,51 @@ pub fn disponivel(h: HANDLE) -> Option<u32> {
     (ok != 0).then_some(n)
 }
 
-pub fn le(f: &mut File, sem_espera: bool, buf: &mut [u8]) -> i64 {
-    let mut max = buf.len();
-    if disponivel(f.as_raw_handle()) == Some(0) {
-        if sem_espera {
-            return -EAGAIN;
-        }
-        // Um pedido pendente desconta da cota de escrita: limitado, quem escreve (ou espera
-        // POLLOUT) continua vendo espaço.
-        max = max.min(CAPACIDADE as usize / 2);
+/// ReadFile direto: o `File::read` do Rust transforma "pipe vazio" (ERROR_NO_DATA) em fim.
+fn le_cru(f: &File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    // SAFETY: buffer de `len` bytes; handle síncrono.
+    let ok = unsafe {
+        ReadFile(
+            f.as_raw_handle(),
+            buf.as_mut_ptr(),
+            len,
+            &mut n,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
     }
-    match f.read(&mut buf[..max]) {
-        Ok(n) => n as i64,
-        Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => 0,
-        Err(e) => io_errno(&e),
+}
+
+pub fn le(f: &File, sem_espera: bool, buf: &mut [u8]) -> i64 {
+    let mut voltas = 0u32;
+    loop {
+        match le_cru(f, buf) {
+            Ok(n) => return n as i64,
+            Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                if sem_espera {
+                    return -EAGAIN;
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => return 0,
+            Err(e) => return io_errno(&e),
+        }
+        if sinais::pendente() || threads::morrendo() {
+            return -ERESTART;
+        }
+        // Quem escreve costuma estar a poucos microssegundos: cede antes de dormir.
+        voltas = voltas.saturating_add(1);
+        if voltas < 64 {
+            threads::bloqueia(std::thread::yield_now);
+        } else {
+            let passo = u64::from(voltas - 63).min(100) * 10;
+            sinais::dorme(Duration::from_micros(passo));
+        }
     }
 }
 
@@ -173,8 +218,8 @@ pub fn pronto_entrada() -> u32 {
 }
 
 /// Escreve; sem leitor devolve -EPIPE (quem chama trata o SIGPIPE).
-pub fn escreve(f: &mut File, data: &[u8]) -> i64 {
-    match f.write_all(data) {
+pub fn escreve(mut f: &File, data: &[u8]) -> i64 {
+    match threads::bloqueia(|| f.write_all(data)) {
         Ok(()) => data.len() as i64,
         Err(e)
             if matches!(
@@ -217,6 +262,10 @@ pub fn le_entrada(buf: &mut [u8]) -> i64 {
         return 0;
     }
     // SAFETY: o handle é do processo; ManuallyDrop impede que seja fechado aqui.
-    let mut f = ManuallyDrop::new(unsafe { File::from_raw_handle(h) });
-    le(&mut f, false, buf)
+    let f = ManuallyDrop::new(unsafe { File::from_raw_handle(h) });
+    threads::bloqueia(|| match (&*f).read(buf) {
+        Ok(n) => n as i64,
+        Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => 0,
+        Err(e) => io_errno(&e),
+    })
 }

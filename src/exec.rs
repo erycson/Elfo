@@ -7,9 +7,8 @@
 use crate::elf::{self, Elf};
 use crate::files::{self, S_IFMT, S_IFREG, ops, ops::AT_FDCWD};
 use crate::sys::errno::{E2BIG, EACCES, EFAULT, EINVAL, ELOOP, ENOENT, ENOEXEC};
-use crate::{loader, mem, processo};
+use crate::{loader, mem, processo, threads};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const AT_EMPTY_PATH: u64 = 0x1000;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -33,13 +32,6 @@ pub struct Programa {
 }
 
 static PENDENTE: Mutex<Option<Box<Programa>>> = Mutex::new(None);
-/// rsp do loader antes de saltar para o convidado: dali para baixo a pilha está livre.
-static RSP_DO_LOADER: AtomicU64 = AtomicU64::new(0);
-
-pub fn guarda_rsp(rsp: u64) {
-    let _ = RSP_DO_LOADER.compare_exchange(0, rsp, Ordering::Relaxed, Ordering::Relaxed);
-}
-
 /// Lê o ELF de `caminho` (do convidado) e o interpretador dele.
 fn interpretador(guest: &str) -> Result<(String, Vec<u8>, Elf), i64> {
     let dados = le_programa(AT_FDCWD, guest, true)?;
@@ -175,25 +167,14 @@ pub fn execve(dirfd: u64, caminho: u64, argv: u64, envp: u64, flags: u64) -> i64
     }
 }
 
-/// rip e rsp com que um contexto de exceção deve continuar para fazer a troca.
-pub fn contexto_da_troca() -> (u64, u64) {
-    // Como na entrada de uma função: rsp ≡ 8 (mod 16), com os 32 bytes de sombra acima.
-    let rsp = (RSP_DO_LOADER.load(Ordering::Relaxed) & !15) - 40;
-    (troca as *const () as u64, rsp)
-}
-
-/// Faz a troca a partir de um trampolim: sai da pilha do convidado e não volta.
-pub fn continuar() -> ! {
-    let (rip, rsp) = contexto_da_troca();
-    // SAFETY: abaixo de RSP_DO_LOADER não há nada vivo; `troca` não retorna.
-    unsafe {
-        std::arch::asm!("mov rsp, rdx", "jmp rax", in("rax") rip, in("rdx") rsp,
-            options(noreturn))
-    }
-}
-
-extern "win64" fn troca() -> ! {
-    let p = PENDENTE.lock().expect("mutex de exec envenenado").take();
+/// Faz a troca, já fora da pilha do convidado.
+pub extern "win64" fn troca() -> ! {
+    let p = {
+        let _d = threads::entra();
+        // As outras threads do programa antigo deixam de existir.
+        threads::encerra_outras();
+        PENDENTE.lock().expect("mutex de exec envenenado").take()
+    };
     let Some(p) = p else {
         processo::morrer_por_sinal(11)
     };

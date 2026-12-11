@@ -6,6 +6,7 @@ mod elf;
 mod exec;
 mod files;
 mod fsemu;
+mod futex;
 mod image;
 mod loader;
 mod mem;
@@ -21,6 +22,7 @@ mod sinais;
 mod sites;
 mod stack;
 mod sys;
+mod threads;
 mod trace;
 mod veh;
 

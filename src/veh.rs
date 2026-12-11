@@ -3,7 +3,7 @@
 //! No x64 o Windows reporta `Rip` apontando para o próprio int3.
 
 use crate::sites::Sites;
-use crate::{exec, fsemu, processo, sys, trace};
+use crate::{fsemu, processo, sys, threads, trace};
 use iced_x86::{Code, Instruction};
 use std::sync::{Once, RwLock};
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -51,6 +51,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code == EXCEPTION_ACCESS_VIOLATION {
         // SAFETY: numa violação de acesso o segundo parâmetro é o endereço.
         let addr = unsafe { (*(*info).ExceptionRecord).ExceptionInformation[1] } as u64;
+        let _d = threads::entra();
         return if crate::mm::falta(addr) {
             CONTINUE_EXECUTION
         } else {
@@ -60,19 +61,25 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code != EXCEPTION_BREAKPOINT {
         return CONTINUE_SEARCH;
     }
-    let found = SITES.read().ok().and_then(|s| s.get(ctx.Rip).copied());
+    let found = {
+        let _d = threads::entra();
+        SITES.read().ok().and_then(|s| s.get(ctx.Rip).copied())
+    };
     let Some(site) = found else {
         return CONTINUE_SEARCH;
     };
-    crate::trace!(
-        "veh trap 0x{:x} {}",
-        site.ip(),
-        if site.code() == iced_x86::Code::Syscall {
-            "sys"
-        } else {
-            "fs"
-        }
-    );
+    {
+        let _d = threads::entra();
+        crate::trace!(
+            "veh trap 0x{:x} {}",
+            site.ip(),
+            if site.code() == iced_x86::Code::Syscall {
+                "sys"
+            } else {
+                "fs"
+            }
+        );
+    }
     if let Err(e) = trap(ctx, &site) {
         eprintln!("[loader] {e} (em 0x{:x})", site.ip());
         std::process::exit(134);
@@ -84,10 +91,13 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     if ins.code() == Code::Syscall {
         let nr = ctx.Rax;
-        let ret = sys::dispatch(ctx);
-        if sys::trocou_programa(nr, ret) {
-            // O handler volta num contexto do loader, que faz a troca fora da pilha do convidado.
-            (ctx.Rip, ctx.Rsp) = exec::contexto_da_troca();
+        let ret = match sys::clone_de_thread(ctx, ins.ip() + 2) {
+            Some(r) => r,
+            None => sys::dispatch(ctx),
+        };
+        if let Some(destino) = sys::desvio(nr, ret) {
+            // O handler volta num contexto do loader, fora da pilha do convidado.
+            (ctx.Rip, ctx.Rsp) = threads::contexto_host(destino);
             return Ok(());
         }
         let pilha = processo::toma_pilha_nova();
@@ -101,6 +111,7 @@ fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
         ctx.Rip = ins.ip() + 2;
         Ok(())
     } else {
+        let _d = threads::entra();
         fsemu::emulate(ctx, ins)?;
         ctx.Rip = ins.ip() + ins.len() as u64;
         Ok(())

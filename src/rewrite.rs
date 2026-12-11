@@ -242,6 +242,9 @@ fn carrega_base_fs(r: Register) -> Vec<u8> {
 }
 
 /// Corpo do stub de syscall: a cópia da janela, depois a chamada a `sys::fast` no ABI Win64.
+/// Onde, depois das instruções realocadas, fica o int3 do clone de thread.
+const INT3_DO_CLONE: usize = 13;
+
 fn corpo_sys(reloc: &[u8]) -> Vec<u8> {
     let fast = sys::fast as *const () as usize as u64;
     let mut c: Vec<u8> = Vec::with_capacity(STUB_MAX);
@@ -276,6 +279,15 @@ fn corpo_sys(reloc: &[u8]) -> Vec<u8> {
     ]);
     c.extend_from_slice(&LEA_RED_ZONE_CIMA);
     c.extend(troca_de_pilha());
+
+    // clone(CLONE_THREAD) precisa de todos os registradores, que só o int3 entrega:
+    // `cmp eax, 56; jne; test edi, 0x10000; jz; int3; nop; jmp <fim do corpo>`.
+    let resto = c.split_off(reloc.len());
+    c.extend_from_slice(&[0x83, 0xF8, 56, 0x75, 15]);
+    c.extend_from_slice(&[0xF7, 0xC7, 0x00, 0x00, 0x01, 0x00, 0x74, 7]);
+    c.extend_from_slice(&[INT3, NOP, 0xE9]);
+    c.extend_from_slice(&(resto.len() as u32).to_le_bytes());
+    c.extend(resto);
     c
 }
 
@@ -319,10 +331,20 @@ pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
         mut tramps,
     } = scan(&code, addr);
     if !tramps.is_empty() && env::var_os(VAR_SEM_TRAMP).is_none() {
-        if !instalar(&tramps, addr + len as u64) {
+        match instalar(&tramps, addr + len as u64) {
+            Some(nos_stubs) => {
+                for ins in &traps {
+                    trap_in_place(ins.ip(), ins.len());
+                }
+                // Os dos stubs já nascem com o int3 escrito.
+                traps.extend(nos_stubs);
+                return traps;
+            }
             // Sem espaço perto do código: esses pontos voltam a usar int3.
-            traps.extend(tramps.iter().map(|t| t.sys));
-            tramps.clear();
+            None => {
+                traps.extend(tramps.iter().map(|t| t.sys));
+                tramps.clear();
+            }
         }
     } else {
         traps.extend(tramps.iter().map(|t| t.sys));
@@ -342,23 +364,30 @@ fn trap_in_place(ip: u64, len: usize) {
 }
 
 /// Monta os stubs num bloco RX perto de `fim` e troca cada janela por `jmp stub`.
-/// Devolve falso, sem alterar código, se não houver bloco ao alcance de todos os pontos.
-fn instalar(tramps: &[Tramp], fim: u64) -> bool {
+/// Devolve os pontos de int3 que existem dentro dos stubs, ou None (sem alterar código) se não
+/// houver bloco ao alcance de todos os pontos.
+fn instalar(tramps: &[Tramp], fim: u64) -> Option<Vec<Instruction>> {
     if tramps
         .iter()
         .any(|t| t.corpo.len() + JMP_LEN as usize > STUB_MAX)
     {
-        return false;
+        return None;
     }
     let ips: Vec<u64> = tramps.iter().map(|t| t.ip).collect();
     let len = (tramps.len() as u64 * STUB_MAX as u64).next_multiple_of(GRAN);
-    let Some(pool) = alocar_bloco(len, &ips, fim) else {
-        return false;
-    };
+    let pool = alocar_bloco(len, &ips, fim)?;
+    let mut nos_stubs = Vec::new();
     // O bloco é RW enquanto os stubs são escritos; depois vira RX (W^X).
     for (i, t) in tramps.iter().enumerate() {
         let at = pool + (i * STUB_MAX) as u64;
         let codigo = finalizar(&t.corpo, at, t.ret);
+        if t.sys.code() == Code::Syscall {
+            // O syscall é a última instrução da janela; antes dele vem o que foi realocado.
+            let reloc = t.ret - t.sys.len() as u64 - t.ip;
+            let mut ins = t.sys;
+            ins.set_ip(at + reloc + INT3_DO_CLONE as u64);
+            nos_stubs.push(ins);
+        }
         // SAFETY: `at..at+codigo.len()` está dentro do bloco commitado em RW.
         unsafe { ptr::copy_nonoverlapping(codigo.as_ptr(), at as *mut u8, codigo.len()) };
     }
@@ -366,7 +395,7 @@ fn instalar(tramps: &[Tramp], fim: u64) -> bool {
     // SAFETY: bloco criado por alocar_bloco; VirtualProtect valida o intervalo.
     let ok = unsafe { VirtualProtect(pool as *const _, len as usize, PAGE_EXECUTE_READ, &mut old) };
     if ok == 0 {
-        return false;
+        return None;
     }
     let fs = tramps
         .iter()
@@ -389,7 +418,7 @@ fn instalar(tramps: &[Tramp], fim: u64) -> bool {
             dst[5..].fill(NOP);
         }
     }
-    true
+    Some(nos_stubs)
 }
 
 /// Bloco de `len` bytes commitado em RW ao alcance de todos os `ips` e perto de `fim`.

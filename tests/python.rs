@@ -57,3 +57,25 @@ fn escreve_arquivo_no_disco_do_host() {
     let _ = std::fs::remove_file(&alvo);
     assert_eq!(conteudo, "ola do python\n", "{}", describe(&out));
 }
+
+#[test]
+fn threading_e_subprocesso_asyncio() {
+    let Some(py) = python() else { return };
+    let codigo = "import asyncio,threading,queue,subprocess,sys\n\
+        from concurrent.futures import ThreadPoolExecutor\n\
+        q = queue.Queue()\n\
+        t = [threading.Thread(target=lambda n=n: q.put(n * n)) for n in range(20)]\n\
+        [x.start() for x in t]; [x.join() for x in t]\n\
+        print(sum(q.get() for _ in range(20)))\n\
+        with ThreadPoolExecutor(4) as e: print(sum(e.map(len, ['ab'] * 50)))\n\
+        print(subprocess.check_output([sys.executable, '-c', 'print(7)']).decode().strip())\n\
+        async def roda():\n\
+        \x20   p = await asyncio.create_subprocess_exec(sys.executable, '-c', 'print(8)',\n\
+        \x20       stdout=asyncio.subprocess.PIPE)\n\
+        \x20   o, _ = await p.communicate()\n\
+        \x20   print(o.decode().strip(), p.returncode)\n\
+        asyncio.run(roda())\n";
+    let out = run_loader(&py, &["-c", codigo], &PY_ENV);
+    assert_eq!(stdout(&out), "2470\n100\n7\n8 0\n", "{}", describe(&out));
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+}

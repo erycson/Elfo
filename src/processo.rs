@@ -3,8 +3,8 @@
 //! compartilhadas, e os handles (descritores, pipes) são herdados.
 
 use crate::fsemu;
-use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, ESRCH};
-use crate::{mem, sinais, trace};
+use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, ERESTART, ESRCH};
+use crate::{futex, mem, sinais, threads, trace};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,6 +126,8 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     if flags & CLONE_THREAD != 0 {
         return -ENOSYS;
     }
+    // O filho só tem esta thread: nenhuma outra pode estar segurando uma trava do loader.
+    threads::para_mundo();
     // Zera o slot antes: o filho herda o TEB como está.
     toma_pilha_nova();
     let base_fs = fsemu::base();
@@ -159,6 +161,9 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
             base_fs
         });
         console.reanexar(pai);
+        threads::no_filho();
+        futex::no_filho();
+        crate::files::no_filho();
         sinais::no_filho();
         // Os filhos do pai são irmãos deste processo, não filhos.
         for f in filhos().drain(..) {
@@ -172,6 +177,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
         pede_pilha(pilha);
         return 0;
     }
+    threads::retoma_mundo();
     if st < 0 {
         trace!("RtlCloneUserProcess falhou: {st:#x}");
         return -ENOMEM;
@@ -222,6 +228,11 @@ fn vigia(processo: HANDLE) {
     if r.is_err() {
         trace!("sem thread para vigiar o filho: nao havera SIGCHLD");
     }
+}
+
+/// Este processo faz parte de uma árvore de fork (pode dividir memória com outro).
+pub fn tem_parentes() -> bool {
+    CLONADO.load(Ordering::Relaxed) || !filhos().is_empty()
 }
 
 pub fn existe(pid: u32) -> bool {
@@ -419,11 +430,19 @@ fn espera(serve: impl Fn(u32) -> bool, nohang: bool, colhe: bool) -> Result<Opti
         if nohang {
             return Ok(None);
         }
-        let n = handles.len().min(64);
-        // Com mais de 64 filhos não cabe numa espera só: volta a olhar todos de tempo em tempo.
+        if threads::morrendo() || sinais::pendente() {
+            return Err(-ERESTART);
+        }
+        let n = handles.len().min(63);
+        // Com mais filhos não cabe numa espera só: volta a olhar todos de tempo em tempo.
         let ms = if handles.len() > n { 10 } else { INFINITE };
-        // SAFETY: `n` handles válidos.
-        unsafe { WaitForMultipleObjects(n as u32, handles.as_ptr(), 0, ms) };
+        // O evento da thread acorda a espera quando chega um sinal.
+        let mut alvos = handles[..n].to_vec();
+        alvos.push(threads::evento());
+        // SAFETY: handles válidos.
+        threads::bloqueia(|| unsafe {
+            WaitForMultipleObjects(alvos.len() as u32, alvos.as_ptr(), 0, ms)
+        });
     }
 }
 

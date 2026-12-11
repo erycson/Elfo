@@ -1,10 +1,11 @@
 //! Syscalls de processo/thread e o mínimo de terminal exigido pelo musl.
 
-use super::errno::{EAGAIN, EFAULT, EINVAL, ENOSYS, EPERM, ETIMEDOUT};
+use super::errno::{EFAULT, EINVAL, EPERM};
 use crate::fsemu;
 use crate::mem;
-use crate::processo;
+
 use crate::procfs;
+use crate::threads;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Performance::{
@@ -13,7 +14,7 @@ use windows_sys::Win32::System::Performance::{
 const RLIMIT_NOFILE: u64 = 7;
 const RLIMIT_STACK: u64 = 3;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetProcessTimes,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetProcessTimes,
     GetThreadTimes,
 };
 
@@ -25,10 +26,25 @@ pub fn zero_id() -> i64 {
     0
 }
 
-/// prctl(option): só PR_SET_VMA (nomes de regiões, sem equivalente no Windows) é aceito, como no-op.
-pub fn prctl(option: u64) -> i64 {
+/// prctl(option, arg): nome da thread; PR_SET_VMA (nomes de regiões) é aceito sem efeito.
+pub fn prctl(option: u64, arg: u64) -> i64 {
+    const PR_SET_NAME: u64 = 15;
+    const PR_GET_NAME: u64 = 16;
     const PR_SET_VMA: u64 = 0x5356_4d41;
-    if option == PR_SET_VMA { 0 } else { -EINVAL }
+    match option {
+        PR_SET_NAME => {
+            // SAFETY: string C do convidado.
+            threads::define_nome(&unsafe { mem::cstr(arg, 16) });
+            0
+        }
+        PR_GET_NAME => {
+            // SAFETY: buffer de 16 bytes do convidado.
+            unsafe { mem::slice_mut(arg, 16) }.copy_from_slice(&threads::nome());
+            0
+        }
+        PR_SET_VMA => 0,
+        _ => -EINVAL,
+    }
 }
 
 /// Limites de recurso simulados: pilha de 8 MB, nofile de 1024 e o resto ilimitado.
@@ -63,13 +79,6 @@ pub fn prlimit64(resource: u64, new: u64, old: u64) -> i64 {
         return 0;
     }
     getrlimit(resource, old)
-}
-
-/// gettid: o convidado roda numa thread só, que é a principal, então tid == pid, como no Linux.
-/// (O id de thread do Windows não serve: programas como o PHP comparam getpid() com gettid()
-/// para saber se estão na thread principal.)
-pub fn gettid() -> i64 {
-    getpid()
 }
 
 pub fn getpid() -> i64 {
@@ -202,11 +211,6 @@ pub fn gettimeofday(tv: u64) -> i64 {
     0
 }
 
-pub fn set_tid_address() -> i64 {
-    // SAFETY: GetCurrentThreadId não tem pré-condições.
-    i64::from(unsafe { GetCurrentThreadId() })
-}
-
 pub fn arch_prctl(code: u64, addr: u64) -> i64 {
     match code {
         ARCH_SET_FS => {
@@ -234,38 +238,4 @@ pub fn getrandom(buf: u64, len: u64) -> i64 {
     let dst = unsafe { mem::slice_mut(buf, len as usize) };
     super::aleatorio(dst);
     len as i64
-}
-
-const FUTEX_WAIT: u64 = 0;
-const FUTEX_WAKE: u64 = 1;
-
-/// futex. O convidado tem um único thread, então ninguém pode acordar um WAIT:
-/// - WAIT com valor diferente: -EAGAIN, como no Linux.
-/// - WAIT com prazo: dorme o prazo e devolve -ETIMEDOUT.
-/// - WAIT sem prazo e valor igual: travaria para sempre; o loader encerra com erro.
-/// - WAKE: não há ninguém esperando, então devolve 0.
-pub fn futex(uaddr: u64, op: u64, val: u64, timeout: u64) -> i64 {
-    if uaddr == 0 {
-        return -EFAULT;
-    }
-    // Remove FUTEX_PRIVATE_FLAG (128) e FUTEX_CLOCK_REALTIME (256).
-    match op & 0x7f {
-        FUTEX_WAIT => {
-            // SAFETY: uaddr é o endereço de um u32 do convidado (alinhado por contrato do futex).
-            let atual = unsafe { mem::read(uaddr, 4) } as u32;
-            if atual != val as u32 {
-                return -EAGAIN;
-            }
-            if timeout == 0 {
-                eprintln!("[loader] futex WAIT sem prazo: o unico thread travaria para sempre");
-                processo::sair(134);
-            }
-            // SAFETY: timeout aponta para struct timespec de 16 bytes no convidado.
-            let (seg, nseg) = unsafe { (mem::read(timeout, 8), mem::read(timeout + 8, 8)) };
-            std::thread::sleep(Duration::new(seg, nseg as u32));
-            -ETIMEDOUT
-        }
-        FUTEX_WAKE => 0,
-        _ => -ENOSYS,
-    }
 }

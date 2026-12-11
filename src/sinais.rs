@@ -4,15 +4,15 @@
 //! Fontes: fim de filho (SIGCHLD), pipe sem leitor (SIGPIPE) e o próprio processo (kill, tkill).
 
 use crate::sys::errno::{EINTR, EINVAL, ENOSYS, ESRCH};
-use crate::{mem, processo};
+use crate::{mem, processo, threads};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
-    SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 pub const SIGKILL: u32 = 9;
@@ -29,6 +29,7 @@ const MAIOR: u64 = 64;
 
 const SIG_DFL: u64 = 0;
 const SIG_IGN: u64 = 1;
+const SA_RESTART: u64 = 0x1000_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
 
@@ -40,11 +41,21 @@ const SIG_SETMASK: u64 = 2;
 type Acao = [u64; 4];
 
 static ACOES: Mutex<[Acao; 65]> = Mutex::new([[0; 4]; 65]);
-/// Bits `sinal - 1`.
+/// Pendentes do processo (bits `sinal - 1`); os de uma thread só ficam na entrada dela.
 static PENDENTES: AtomicU64 = AtomicU64::new(0);
-static BLOQUEADOS: AtomicU64 = AtomicU64::new(0);
-/// Evento que acorda quem espera um sinal (um por processo).
-static EVENTO: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Máscara da thread.
+    static BLOQUEADOS: Cell<u64> = const { Cell::new(0) };
+}
+
+pub fn mascara() -> u64 {
+    BLOQUEADOS.get()
+}
+
+pub fn define_mascara(m: u64) {
+    BLOQUEADOS.set(m);
+}
 
 fn bit(sinal: u32) -> u64 {
     1 << (sinal - 1)
@@ -59,23 +70,9 @@ fn acoes() -> MutexGuard<'static, [Acao; 65]> {
     ACOES.lock().expect("mutex de sinais envenenado")
 }
 
-fn evento() -> HANDLE {
-    let atual = EVENTO.load(Ordering::Acquire);
-    if atual != 0 {
-        return atual as HANDLE;
-    }
-    // SAFETY: evento anônimo, de reset automático.
-    let novo = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as usize;
-    match EVENTO.compare_exchange(0, novo, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => novo as HANDLE,
-        Err(outro) => outro as HANDLE,
-    }
-}
-
-/// No filho de um fork: o evento e o temporizador herdados são os do pai (um rearmaria o do
-/// outro), e os pendentes não passam.
+/// No filho de um fork: o temporizador herdado é o do pai (um rearmaria o do outro), e os
+/// pendentes não passam.
 pub fn no_filho() {
-    EVENTO.store(0, Ordering::Release);
     RELOGIO.set(0);
     PENDENTES.store(0, Ordering::Relaxed);
 }
@@ -89,11 +86,36 @@ pub fn no_exec() {
     }
 }
 
-/// Deixa `sinal` pendente. Pode ser chamado de outra thread do loader.
+/// Deixa `sinal` pendente no processo. Pode ser chamado de qualquer thread.
 pub fn envia(sinal: u32) {
     PENDENTES.fetch_or(bit(sinal), Ordering::SeqCst);
-    // SAFETY: evento do processo.
-    unsafe { SetEvent(evento()) };
+    threads::acorda_todas();
+}
+
+/// Há sinal pendente que esta thread pode receber?
+pub fn pendente() -> bool {
+    (PENDENTES.load(Ordering::SeqCst) | threads::pendentes_meus()) & !mascara() != 0
+}
+
+/// Tira um pendente desbloqueado; os da thread vêm antes dos do processo.
+fn proximo() -> Option<u32> {
+    loop {
+        let meus = threads::pendentes_meus() & !mascara();
+        if meus != 0 {
+            let sinal = meus.trailing_zeros() + 1;
+            threads::tira_pendente(bit(sinal));
+            return Some(sinal);
+        }
+        let gerais = PENDENTES.load(Ordering::SeqCst) & !mascara();
+        if gerais == 0 {
+            return None;
+        }
+        let sinal = gerais.trailing_zeros() + 1;
+        // Outra thread pode ter levado o mesmo.
+        if PENDENTES.fetch_and(!bit(sinal), Ordering::SeqCst) & bit(sinal) != 0 {
+            return Some(sinal);
+        }
+    }
 }
 
 fn ignorado_por_padrao(sinal: u32) -> bool {
@@ -105,15 +127,15 @@ fn ignorado_por_padrao(sinal: u32) -> bool {
 
 /// Entrega os pendentes desbloqueados. `true` se algum handler rodou.
 pub fn entrega() -> bool {
-    let mut rodou = false;
-    loop {
-        let prontos = PENDENTES.load(Ordering::Relaxed) & !BLOQUEADOS.load(Ordering::Relaxed);
-        if prontos == 0 {
-            return rodou;
-        }
-        let sinal = prontos.trailing_zeros() + 1;
-        PENDENTES.fetch_and(!bit(sinal), Ordering::SeqCst);
+    entrega_reinicia().is_some()
+}
+
+/// Como `entrega`; se algum handler rodou, diz se a syscall interrompida pode recomeçar.
+pub fn entrega_reinicia() -> Option<bool> {
+    let mut rodou = None;
+    while let Some(sinal) = proximo() {
         let acao = {
+            let _d = threads::entra();
             let mut a = acoes();
             let atual = a[sinal as usize];
             if atual[1] & SA_RESETHAND != 0 {
@@ -126,22 +148,24 @@ pub fn entrega() -> bool {
             SIG_DFL if ignorado_por_padrao(sinal) => {}
             SIG_DFL => processo::morrer_por_sinal(sinal),
             handler => {
-                chama(handler, sinal, acao);
-                rodou = true;
+                threads::como_convidado(|| chama(handler, sinal, acao));
+                let reinicia = acao[1] & SA_RESTART != 0;
+                rodou = Some(rodou.unwrap_or(true) && reinicia);
             }
         }
     }
+    rodou
 }
 
 /// Chama o handler do convidado com a máscara da ação.
-fn chama(handler: u64, sinal: u32, [_, flags, _, mascara]: Acao) {
-    let antes = BLOQUEADOS.load(Ordering::Relaxed);
+fn chama(handler: u64, sinal: u32, [_, flags, _, da_acao]: Acao) {
+    let antes = mascara();
     let proprio = if flags & SA_NODEFER != 0 {
         0
     } else {
         bit(sinal)
     };
-    BLOQUEADOS.store(bloqueaveis(antes | mascara | proprio), Ordering::Relaxed);
+    define_mascara(bloqueaveis(antes | da_acao | proprio));
     // siginfo_t e ucontext_t; só o número do sinal é preenchido.
     let mut info = [0u64; 16];
     info[0] = u64::from(sinal);
@@ -152,7 +176,7 @@ fn chama(handler: u64, sinal: u32, [_, flags, _, mascara]: Acao) {
             std::mem::transmute(handler as usize);
         f(u64::from(sinal), info.as_mut_ptr(), contexto.as_ptr());
     }
-    BLOQUEADOS.store(antes, Ordering::Relaxed);
+    define_mascara(antes);
 }
 
 /// rt_sigaction(sig, act, oact, sigsetsize).
@@ -182,7 +206,7 @@ pub fn rt_sigaction(sinal: u64, act: u64, oact: u64) -> i64 {
 
 /// rt_sigprocmask(how, set, oldset).
 pub fn rt_sigprocmask(como: u64, set: u64, antigo: u64) -> i64 {
-    let atual = BLOQUEADOS.load(Ordering::Relaxed);
+    let atual = mascara();
     if set != 0 {
         // SAFETY: sigset_t de 8 bytes do convidado.
         let m = unsafe { mem::read(set, 8) };
@@ -192,7 +216,7 @@ pub fn rt_sigprocmask(como: u64, set: u64, antigo: u64) -> i64 {
             SIG_SETMASK => m,
             _ => return -EINVAL,
         };
-        BLOQUEADOS.store(bloqueaveis(nova), Ordering::Relaxed);
+        define_mascara(bloqueaveis(nova));
     }
     if antigo != 0 {
         // SAFETY: sigset_t de 8 bytes do convidado.
@@ -203,7 +227,7 @@ pub fn rt_sigprocmask(como: u64, set: u64, antigo: u64) -> i64 {
 
 /// rt_sigpending(set).
 pub fn rt_sigpending(set: u64) -> i64 {
-    let v = PENDENTES.load(Ordering::Relaxed) & BLOQUEADOS.load(Ordering::Relaxed);
+    let v = (PENDENTES.load(Ordering::Relaxed) | threads::pendentes_meus()) & mascara();
     // SAFETY: sigset_t de 8 bytes do convidado.
     unsafe { mem::write(set, 8, v) };
     0
@@ -211,18 +235,19 @@ pub fn rt_sigpending(set: u64) -> i64 {
 
 /// rt_sigsuspend(mask) e pause: espera, com a máscara dada, um sinal que rode um handler (ou
 /// mate o processo).
-pub fn suspende(mascara: Option<u64>) -> i64 {
-    let antes = BLOQUEADOS.load(Ordering::Relaxed);
-    if let Some(p) = mascara {
+pub fn suspende(nova: Option<u64>) -> i64 {
+    let antes = mascara();
+    if let Some(p) = nova {
         // SAFETY: sigset_t de 8 bytes do convidado.
         let m = unsafe { mem::read(p, 8) };
-        BLOQUEADOS.store(bloqueaveis(m), Ordering::Relaxed);
+        define_mascara(bloqueaveis(m));
     }
-    while !entrega() {
-        // SAFETY: evento do processo.
-        unsafe { WaitForSingleObject(evento(), INFINITE) };
+    while !entrega() && !threads::morrendo() {
+        let e = threads::evento();
+        // SAFETY: evento desta thread.
+        threads::bloqueia(|| unsafe { WaitForSingleObject(e, INFINITE) });
     }
-    BLOQUEADOS.store(antes, Ordering::Relaxed);
+    define_mascara(antes);
     -EINTR
 }
 
@@ -252,31 +277,51 @@ pub fn dorme(quanto: Duration) {
     };
     // Intervalos de 100 ns, negativos = relativo.
     let prazo = -((quanto.as_nanos() / 100).max(1) as i64);
-    let alvos = [evento(), r];
-    // SAFETY: handles do processo.
-    unsafe {
-        if SetWaitableTimer(r, &prazo, 0, None, std::ptr::null(), 0) != 0 {
-            WaitForMultipleObjects(2, alvos.as_ptr(), 0, INFINITE);
-        } else {
-            WaitForSingleObject(evento(), quanto.as_millis().max(1) as u32);
+    let e = threads::evento();
+    let alvos = [e, r];
+    threads::bloqueia(|| {
+        // SAFETY: handles desta thread.
+        unsafe {
+            if SetWaitableTimer(r, &prazo, 0, None, std::ptr::null(), 0) != 0 {
+                WaitForMultipleObjects(2, alvos.as_ptr(), 0, INFINITE);
+            } else {
+                WaitForSingleObject(e, quanto.as_millis().max(1) as u32);
+            }
         }
-    }
+    });
 }
 
 /// Roda `f` com a máscara de sinais do convidado em `mascara` (0 = sem troca).
-pub fn com_mascara<T>(mascara: u64, f: impl FnOnce() -> T) -> T {
-    if mascara == 0 {
+pub fn com_mascara<T>(nova: u64, f: impl FnOnce() -> T) -> T {
+    if nova == 0 {
         return f();
     }
-    let antes = BLOQUEADOS.load(Ordering::Relaxed);
+    let antes = mascara();
     // SAFETY: sigset_t de 8 bytes do convidado.
-    let m = unsafe { mem::read(mascara, 8) };
-    BLOQUEADOS.store(bloqueaveis(m), Ordering::Relaxed);
+    let m = unsafe { mem::read(nova, 8) };
+    define_mascara(bloqueaveis(m));
     let r = f();
     // Os liberados pela máscara temporária são entregues antes de ela sair.
     entrega();
-    BLOQUEADOS.store(antes, Ordering::Relaxed);
+    define_mascara(antes);
     r
+}
+
+/// tkill e tgkill: o sinal vai para uma thread deste processo.
+pub fn tkill(tid: u64, sinal: u64) -> i64 {
+    if sinal > MAIOR {
+        return -EINVAL;
+    }
+    match threads::procura(tid as u32) {
+        Some(i) => {
+            if sinal != 0 {
+                threads::pendencia(i, bit(sinal as u32));
+            }
+            0
+        }
+        // Um pid de outro processo é a thread líder dele.
+        None => kill(tid, sinal),
+    }
 }
 
 /// kill(pid, sinal). Para outros processos só SIGKILL e a consulta (sinal 0).

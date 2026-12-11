@@ -7,6 +7,7 @@
 //! Campos de `stat` que o loader não modela (pgrp, session, tty, falhas de página, tempos de
 //! filhos, sinais, etc.) saem em zero, como um processo sem essas informações.
 
+use crate::threads;
 use crate::{files, mm};
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};
@@ -107,10 +108,23 @@ fn parts(guest: &str) -> Option<Vec<String>> {
     {
         *first = "self".into();
     }
-    if v.len() == 3 && v[0] == "self" && v[1] == "task" && v[2] == me {
+    if v.len() >= 3 && v[0] == "self" && v[1] == "task" && e_thread(&v[2]) {
         v[2] = "self".into();
     }
     Some(v)
+}
+
+/// Tids das threads vivas; a líder (tid == pid) sempre aparece.
+fn tids() -> Vec<String> {
+    let mut v: Vec<String> = threads::tids().iter().map(u32::to_string).collect();
+    if v.is_empty() {
+        v.push(pid_text());
+    }
+    v
+}
+
+fn e_thread(t: &str) -> bool {
+    tids().iter().any(|x| x == t)
 }
 
 /// Consulta o nó de /proc para o caminho do convidado.
@@ -163,7 +177,7 @@ fn root_entries() -> Vec<(String, bool)> {
     ]
 }
 
-/// Entradas de /proc/self. `task` só existe no processo principal (com uma thread só).
+/// Entradas de /proc/self. `task` não se repete dentro de task/<tid>.
 fn process_entries(leader: bool) -> Vec<(String, bool)> {
     let mut v: Vec<(String, bool)> = [
         "cmdline",
@@ -228,9 +242,10 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
             files::fd_guest_name(n)?;
             Entry::Fd(n)
         }
-        ["task"] => Entry::Dir(vec![(pid_text(), true)]),
-        ["task", t] if *t == "self" || *t == pid_text() => Entry::Dir(process_entries(false)),
-        ["task", t, rest @ ..] if (*t == "self" || *t == pid_text()) && !rest.is_empty() => {
+        ["task"] => Entry::Dir(tids().into_iter().map(|t| (t, true)).collect()),
+        // Toda thread mostra o mesmo processo.
+        ["task", t] if *t == "self" || e_thread(t) => Entry::Dir(process_entries(false)),
+        ["task", t, rest @ ..] if (*t == "self" || e_thread(t)) && !rest.is_empty() => {
             return process_node(proc_, rest);
         }
         _ => return None,
@@ -354,11 +369,12 @@ fn status(p: &Process) -> String {
     let pid = pid_text();
     let (vsize, rss) = memoria().unwrap_or((0, 0));
     format!(
-        "Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t1\n",
+        "Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
         comm(p),
         ppid(),
         vsize / 1024,
-        rss / 1024
+        rss / 1024,
+        tids().len()
     )
 }
 

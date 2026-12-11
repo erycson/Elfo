@@ -1,7 +1,7 @@
 //! Tabela de syscalls Linux (x86-64) traduzidas para o Windows.
 //! Argumentos: rdi, rsi, rdx, r10, r8, r9. Retorno em rax (negativo = -errno).
 
-use crate::{exec, mm, processo, sinais};
+use crate::{exec, futex, mm, processo, sinais, threads};
 
 use crate::files::ops::AT_FDCWD;
 
@@ -10,6 +10,7 @@ mod fs;
 mod info;
 mod io;
 mod proc;
+pub use proc::relogio;
 mod rede;
 
 use crate::trace;
@@ -19,6 +20,8 @@ use windows_sys::Win32::Security::Cryptography::{
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 pub mod errno {
+    /// Interno: a syscall foi interrompida e recomeça se o handler pedir SA_RESTART.
+    pub const ERESTART: i64 = 512;
     pub const EOPNOTSUPP: i64 = 95;
     pub const ENOENT: i64 = 2;
     pub const EEXIST: i64 = 17;
@@ -230,6 +233,9 @@ const SYS_KILL: u64 = 62;
 const SYS_RT_SIGPENDING: u64 = 127;
 const SYS_RT_SIGSUSPEND: u64 = 130;
 const SYS_TKILL: u64 = 200;
+const SYS_SET_ROBUST_LIST: u64 = 273;
+const SYS_MEMBARRIER: u64 = 324;
+const SYS_RSEQ: u64 = 334;
 const SYS_TGKILL: u64 = 234;
 
 /// Preenche `dst` com bytes aleatórios do sistema (BCryptGenRandom).
@@ -246,6 +252,13 @@ pub fn aleatorio(dst: &mut [u8]) {
     assert_eq!(st, 0, "BCryptGenRandom falhou");
 }
 
+/// clone com CLONE_THREAD precisa de todos os registradores, então só existe no caminho do int3.
+pub fn clone_de_thread(c: &CONTEXT, retorno: u64) -> Option<i64> {
+    const CLONE_THREAD: u64 = 0x0001_0000;
+    (c.Rax == SYS_CLONE && c.Rdi & CLONE_THREAD != 0)
+        .then(|| threads::cria(c, retorno, c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8))
+}
+
 /// Executa a syscall descrita pelo contexto (rax = número) e devolve o valor para rax.
 pub fn dispatch(c: &CONTEXT) -> i64 {
     chama(c.Rax, [c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8, c.R9])
@@ -255,32 +268,52 @@ pub fn dispatch(c: &CONTEXT) -> i64 {
 /// ABI Win64 (é chamada de código gerado), por isso `extern "win64"`.
 pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     let ret = chama(nr, [a0, a1, a2, a3, a4, a5]);
-    if trocou_programa(nr, ret) {
-        exec::continuar();
+    if let Some(destino) = desvio(nr, ret) {
+        threads::vai_para_o_host(destino);
     }
     ret
 }
 
 /// A syscall mais os efeitos que o kernel faz na volta.
 fn chama(nr: u64, a: [u64; 6]) -> i64 {
-    let ret = dispatch_nr(nr, a);
-    const MSG_NOSIGNAL: u64 = 0x4000;
-    let gera_sigpipe = match nr {
-        SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_SENDFILE => true,
-        SYS_SENDTO | SYS_SENDMMSG => a[3] & MSG_NOSIGNAL == 0,
-        SYS_SENDMSG => a[2] & MSG_NOSIGNAL == 0,
-        _ => false,
-    };
-    if ret == -errno::EPIPE && gera_sigpipe {
-        sinais::envia(sinais::SIGPIPE);
+    loop {
+        let mut ret = {
+            let _d = threads::entra();
+            dispatch_nr(nr, a)
+        };
+        const MSG_NOSIGNAL: u64 = 0x4000;
+        let gera_sigpipe = match nr {
+            SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_SENDFILE => true,
+            SYS_SENDTO | SYS_SENDMMSG => a[3] & MSG_NOSIGNAL == 0,
+            SYS_SENDMSG => a[2] & MSG_NOSIGNAL == 0,
+            _ => false,
+        };
+        if ret == -errno::EPIPE && gera_sigpipe {
+            sinais::tkill(u64::from(threads::gettid()), u64::from(sinais::SIGPIPE));
+        }
+        if threads::termina_agora() {
+            return ret;
+        }
+        let reinicia = sinais::entrega_reinicia();
+        if ret == -errno::ERESTART {
+            if reinicia != Some(false) {
+                continue;
+            }
+            ret = -errno::EINTR;
+        }
+        return ret;
     }
-    sinais::entrega();
-    ret
 }
 
-/// Um execve que deu certo não volta ao programa que o chamou.
-pub fn trocou_programa(nr: u64, ret: i64) -> bool {
-    matches!(nr, SYS_EXECVE | SYS_EXECVEAT) && ret == 0
+/// A syscall não volta ao programa: um execve que deu certo, ou o fim da thread.
+pub fn desvio(nr: u64, ret: i64) -> Option<extern "win64" fn() -> !> {
+    if threads::termina_agora() {
+        Some(threads::fim)
+    } else if matches!(nr, SYS_EXECVE | SYS_EXECVEAT) && ret == 0 {
+        Some(exec::troca)
+    } else {
+        None
+    }
 }
 
 fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
@@ -333,8 +366,9 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_EPOLL_CTL => espera::epoll_ctl(a[0], a[1], a[2], a[3]),
         SYS_EPOLL_WAIT => espera::epoll_wait(a[0], a[1], a[2], a[3], 0),
         SYS_EPOLL_PWAIT => espera::epoll_wait(a[0], a[1], a[2], a[3], a[4]),
-        SYS_KILL | SYS_TKILL => sinais::kill(a[0], a[1]),
-        SYS_TGKILL => sinais::kill(a[1], a[2]),
+        SYS_KILL => sinais::kill(a[0], a[1]),
+        SYS_TKILL => sinais::tkill(a[0], a[1]),
+        SYS_TGKILL => sinais::tkill(a[1], a[2]),
         SYS_RT_SIGPROCMASK => sinais::rt_sigprocmask(a[0], a[1], a[2]),
         SYS_GETDENTS64 => fs::getdents64(a[0], a[1], a[2]),
         SYS_GETTIMEOFDAY => proc::gettimeofday(a[0]),
@@ -351,7 +385,7 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_FCNTL => fs::fcntl(a[0], a[1], a[2]),
         SYS_DUP => fs::dup(a[0]),
         SYS_GETRANDOM => proc::getrandom(a[0], a[1]),
-        SYS_GETTID => proc::gettid(),
+        SYS_GETTID => i64::from(threads::gettid()),
         SYS_READV => fs::readv(a[0], a[1], a[2]),
         SYS_MREMAP => mm::mremap(a[0], a[1], a[2], a[3], a[4]),
         SYS_DUP2 => fs::dup2(a[0], a[1]),
@@ -361,7 +395,7 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_MMAP => mm::mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
         SYS_READLINK => fs::readlinkat(AT_FDCWD, a[0], a[1], a[2]),
         SYS_READLINKAT => fs::readlinkat(a[0], a[1], a[2], a[3]),
-        SYS_MUNMAP => mm::munmap(a[0], a[1]),
+        SYS_MUNMAP => threads::munmap(a[0], a[1]),
         SYS_MSYNC => mm::msync(a[0], a[1]),
         SYS_MADVISE => mm::madvise(a[0], a[1], a[2]),
         SYS_FALLOCATE => crate::files::fallocate(a[0], a[1], a[2], a[3]),
@@ -377,12 +411,15 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_GETPPID => proc::getppid(),
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => proc::zero_id(),
         SYS_ARCH_PRCTL => proc::arch_prctl(a[0], a[1]),
-        SYS_PRCTL => proc::prctl(a[0]),
+        SYS_PRCTL => proc::prctl(a[0], a[1]),
         SYS_GETRLIMIT => proc::getrlimit(a[0], a[1]),
         SYS_PRLIMIT64 => proc::prlimit64(a[1], a[2], a[3]),
         SYS_ACCESS => fs::faccessat(AT_FDCWD, a[0], a[1], 0),
-        SYS_SET_TID_ADDRESS => proc::set_tid_address(),
-        SYS_FUTEX => proc::futex(a[0], a[1], a[2], a[3]),
+        SYS_SET_TID_ADDRESS => threads::set_tid_address(a[0]),
+        SYS_SET_ROBUST_LIST => threads::set_robust_list(a[0], a[1]),
+        // O musl e a glibc têm caminho próprio quando estes não existem.
+        SYS_MEMBARRIER | SYS_RSEQ => -errno::ENOSYS,
+        SYS_FUTEX => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         SYS_FLOCK => fs::flock(a[0], a[1]),
         SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => fs::fsync(a[0]),
         // Os dados já foram entregues ao cache do Windows a cada escrita.
@@ -452,7 +489,8 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_EXECVEAT => exec::execve(a[0], a[1], a[2], a[3], a[4]),
         SYS_WAIT4 => processo::wait4(a[0], a[1], a[2], a[3]),
         SYS_WAITID => processo::waitid(a[0], a[1], a[2], a[3], a[4]),
-        SYS_EXIT | SYS_EXIT_GROUP => processo::sair(a[0]),
+        SYS_EXIT => threads::sair(a[0]),
+        SYS_EXIT_GROUP => processo::sair(a[0]),
         _ => {
             eprintln!(
                 "[loader] syscall {nr} nao implementada, args={:x?}",

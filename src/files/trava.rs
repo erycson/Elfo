@@ -1,4 +1,4 @@
-//! flock. No disco usa a trava de bytes do próprio Windows (vale entre processos), numa faixa
+//! flock. Quem espera é `files::flock`: aqui as tentativas nunca bloqueiam. No disco usa a trava de bytes do próprio Windows (vale entre processos), numa faixa
 //! longe de qualquer conteúdo para continuar consultiva. No temp FS o loader conta os donos.
 
 use super::{Node, io_errno};
@@ -22,21 +22,14 @@ const FAIXA_ALTA: u32 = 0x7FFF_0000;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pedido {
     Solta,
-    Trava { exclusiva: bool, espera: bool },
+    Trava { exclusiva: bool },
 }
 
 pub fn valida(op: u64) -> Result<Pedido, i64> {
-    let espera = op & LOCK_NB == 0;
     match op & !LOCK_NB {
         LOCK_UN => Ok(Pedido::Solta),
-        LOCK_SH => Ok(Pedido::Trava {
-            exclusiva: false,
-            espera,
-        }),
-        LOCK_EX => Ok(Pedido::Trava {
-            exclusiva: true,
-            espera,
-        }),
+        LOCK_SH => Ok(Pedido::Trava { exclusiva: false }),
+        LOCK_EX => Ok(Pedido::Trava { exclusiva: true }),
         _ => Err(-EINVAL),
     }
 }
@@ -50,17 +43,14 @@ pub fn disco(f: &File, op: u64) -> Result<(), i64> {
     // Trocar de tipo solta a trava anterior, como no Linux.
     // SAFETY: handle válido; chamadas síncronas.
     while unsafe { UnlockFileEx(h, 0, 1, 0, &mut o) } != 0 {}
-    let Pedido::Trava { exclusiva, espera } = pedido else {
+    let Pedido::Trava { exclusiva } = pedido else {
         return Ok(());
     };
-    let mut flags = 0;
+    let mut flags = LOCKFILE_FAIL_IMMEDIATELY;
     if exclusiva {
         flags |= LOCKFILE_EXCLUSIVE_LOCK;
     }
-    if !espera {
-        flags |= LOCKFILE_FAIL_IMMEDIATELY;
-    }
-    // SAFETY: handle válido e síncrono: a chamada bloqueia até travar.
+    // SAFETY: handle válido e síncrono.
     if unsafe { LockFileEx(h, flags, 0, 1, 0, &mut o) } != 0 {
         return Ok(());
     }
@@ -106,17 +96,12 @@ impl TravaRam {
     pub fn aplica(&self, op: u64) -> Result<(), i64> {
         let pedido = valida(op)?;
         self.solta();
-        let Pedido::Trava { exclusiva, espera } = pedido else {
+        let Pedido::Trava { exclusiva } = pedido else {
             return Ok(());
         };
         let mut tenho = self.tenho.lock().expect("mutex de trava envenenado");
         let mut d = self.node.donos.lock().expect("mutex de donos envenenado");
         if d.exclusivo || (exclusiva && d.compartilhados > 0) {
-            if espera {
-                // Só há uma thread: ninguém poderia soltar a trava.
-                eprintln!("[loader] flock sem LOCK_NB travaria para sempre");
-                std::process::exit(134);
-            }
             return Err(-EAGAIN);
         }
         if exclusiva {
