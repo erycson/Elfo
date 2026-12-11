@@ -13,7 +13,7 @@
 //! precisa ser refeita.
 //!
 //! Código executável é cópia em memória privada, reescrita (int3 nas syscalls e nos fs:) antes de
-//! ficar RX (W^X). Região RWX é recusada.
+//! ficar RX (W^X). Região RWX alterna por página entre RW e RX (`falta_rwx`).
 //!
 //! Ordem de travas: tabela de arquivos -> STATE -> nó do temp FS.
 
@@ -215,6 +215,8 @@ struct State {
     geridas: Vec<(u64, u64)>,
     /// Páginas de views privadas que já são cópia.
     sujas: BTreeSet<u64>,
+    /// Pontos reescritos em código gerado pelo programa: endereço e bytes originais.
+    jit: BTreeMap<u64, Vec<u8>>,
 }
 
 /// Páginas privadas guardadas antes de desfazer uma view.
@@ -229,6 +231,8 @@ thread_local! {
     /// Último acesso repetido sem nada a montar: endereço e `DESMONTES` de então.
     static REPETIDO: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static COM_A_TRAVA: Cell<bool> = const { Cell::new(false) };
+    /// Página liberada por uma instrução em `falta_rwx`.
+    static PASSO: Cell<u64> = const { Cell::new(0) };
 }
 
 /// `STATE` preso por esta thread. Marca quem o tem, para `falta` e `toca` distinguirem a própria
@@ -573,6 +577,7 @@ fn aloca_anon(st: &mut State, a: u64, len: u64) -> Result<(), i64> {
 
 /// Tira tudo que houver em [a, b) e devolve o espaço (munmap e MAP_FIXED).
 fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
+    esquece_pontos(st, a, b);
     divide_view(st, a)?;
     divide_view(st, b)?;
     divide_vma(st, a);
@@ -606,6 +611,144 @@ fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
         st.vmas.remove(&s);
     }
     Ok(())
+}
+
+fn pontos_em(st: &State, a: u64, b: u64) -> Vec<u64> {
+    st.jit.range(a..b).map(|(&p, _)| p).collect()
+}
+
+/// A memória vai sumir: os pontos dela também.
+fn esquece_pontos(st: &mut State, a: u64, b: u64) {
+    for p in pontos_em(st, a, b) {
+        st.jit.remove(&p);
+        veh::remove_site(p);
+    }
+}
+
+/// Repõe os bytes que o programa escreveu. A página tocada fica RW.
+fn restaura_pontos(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
+    for p in pontos_em(st, a, b) {
+        let Some(orig) = st.jit.remove(&p) else {
+            continue;
+        };
+        veh::remove_site(p);
+        let pagina = p & !(PAGE - 1);
+        let fim = align_up(p + orig.len() as u64, PAGE);
+        protege_regioes(pagina, fim - pagina, PAGE_READWRITE)?;
+        // SAFETY: páginas commitadas e RW logo acima.
+        unsafe { crate::mem::slice_mut(p, orig.len()) }.copy_from_slice(&orig);
+    }
+    Ok(())
+}
+
+/// Reescreve `[a, a+len)` (RW) de modo reversível; só instruções que começam antes de `ate`.
+fn arma_pontos(st: &mut State, a: u64, len: u64, ate: u64) {
+    let novos = rewrite::pontos(a, len as usize, ate);
+    let mut lista = Vec::with_capacity(novos.len());
+    for (i, orig) in novos {
+        veh::remove_site(i.ip());
+        st.jit.insert(i.ip(), orig);
+        lista.push(i);
+    }
+    veh::add_sites(lista);
+}
+
+fn rwx(prot: u64) -> bool {
+    prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0
+}
+
+/// A região de `addr` é gravável e executável para o programa?
+fn em_rwx(st: &State, addr: u64) -> bool {
+    st.vmas
+        .range(..=addr)
+        .next_back()
+        .is_some_and(|(_, v)| v.end > addr && rwx(v.prot))
+}
+
+fn protecao(addr: u64) -> u32 {
+    // SAFETY: estrutura zerada preenchida por VirtualQuery.
+    unsafe {
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(
+            addr as *const _,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
+        info.Protect
+    }
+}
+
+/// Falha em memória RWX. O loader mantém cada página ou gravável ou executável, para reescrever o
+/// código antes de ele rodar. `tipo` é o do Windows: 1 escrita, 8 execução. `Some(true)` pede um
+/// passo único (a instrução escreve na própria página).
+pub fn falta_rwx(addr: u64, tipo: usize, rip: u64) -> Option<bool> {
+    const ESCRITA: usize = 1;
+    const EXECUCAO: usize = 8;
+    if tipo != ESCRITA && tipo != EXECUCAO {
+        return None;
+    }
+    let mut g = lock_de_fora()?;
+    let st = g.as_mut()?;
+    if !em_rwx(st, addr) {
+        return None;
+    }
+    let pagina = addr & !(PAGE - 1);
+    if tipo == ESCRITA {
+        if protecao(pagina) != PAGE_EXECUTE_READ {
+            return Some(false);
+        }
+        restaura_pontos(st, pagina, pagina + PAGE).ok()?;
+        let propria = rip & !(PAGE - 1) == pagina;
+        let p = if propria {
+            PASSO.set(pagina);
+            PAGE_EXECUTE_READWRITE
+        } else {
+            PAGE_READWRITE
+        };
+        protege_regioes(pagina, PAGE, p).ok()?;
+        return Some(propria);
+    }
+    if protecao(pagina) == PAGE_EXECUTE_READ {
+        return Some(false);
+    }
+    // Instrução que atravessa para a página seguinte.
+    let seguinte = em_rwx(st, pagina + PAGE);
+    let fim = pagina + PAGE + if seguinte { 15 } else { 0 };
+    restaura_pontos(st, pagina, fim).ok()?;
+    let antes = seguinte.then(|| protecao(pagina + PAGE));
+    protege_regioes(pagina, fim - pagina, PAGE_READWRITE).ok()?;
+    // `rip` é começo certo de instrução; antes dele a decodificação parte do início da página.
+    if rip > pagina && rip < pagina + PAGE {
+        arma_pontos(st, rip, fim - rip, pagina + PAGE);
+        arma_pontos(st, pagina, rip - pagina, rip);
+    } else {
+        arma_pontos(st, pagina, fim - pagina, pagina + PAGE);
+    }
+    if let Some(p) = antes {
+        protege_regioes(pagina + PAGE, PAGE, p).ok()?;
+    }
+    protege_regioes(pagina, PAGE, PAGE_EXECUTE_READ).ok()?;
+    Some(false)
+}
+
+/// Um int3 sem ponto registrado em `rip`: em memória RWX, ele ainda é do programa? `true` manda
+/// repetir. Com a trava presa, nenhuma reescrita está pela metade.
+pub fn ponto_mudou(rip: u64, registrado: impl FnOnce() -> bool) -> bool {
+    let Some(g) = lock_de_fora() else {
+        return false;
+    };
+    let Some(st) = g.as_ref() else { return false };
+    // SAFETY: o int3 acabou de ser executado ali; a região continua mapeada enquanto é RWX.
+    em_rwx(st, rip) && (unsafe { crate::mem::slice(rip, 1) }[0] != 0xCC || registrado())
+}
+
+/// Fim do passo único de `falta_rwx`.
+pub fn passo_rwx() -> bool {
+    let pagina = PASSO.replace(0);
+    if pagina != 0 && protege_regioes(pagina, PAGE, PAGE_READWRITE).is_err() {
+        eprintln!("[loader] nao consegui proteger a pagina 0x{pagina:x}");
+    }
+    pagina != 0
 }
 
 /// Monta as views que faltam nos mapeamentos de arquivo que cruzam [a, b) e refaz as que não
@@ -668,6 +811,7 @@ pub fn init() -> Result<(), String> {
         livres: BTreeMap::from([(base, base + ARENA_SIZE)]),
         geridas: vec![(base, base + ARENA_SIZE)],
         sujas: BTreeSet::new(),
+        jit: BTreeMap::new(),
     };
     aloca_anon(&mut st, base, HEAP_RESERVE)
         .map_err(|e| format!("nao consegui reservar o heap (errno {e})"))?;
@@ -696,6 +840,10 @@ pub fn reset() -> Result<(), String> {
 /// Reserva `len` bytes de endereço (ainda sem commit) na arena, a partir de `perto` quando der.
 pub fn reserve_perto(len: u64, perto: u64) -> Result<u64, String> {
     let len = align_up(len, PAGE);
+    // Reescrita feita com a trava presa (mremap, madvise): sem bloco novo, fica o int3.
+    if COM_A_TRAVA.get() {
+        return Err("memoria travada".into());
+    }
     estado(|st| {
         let a = acha(st, len, perto, GRAN)
             .or_else(|| acha(st, len, 0, GRAN))
@@ -738,9 +886,9 @@ fn protege_regioes(addr: u64, len: u64, prot: u32) -> Result<(), i64> {
 
 /// Aplica a proteção final de memória privada já escrita. Código é reescrito antes.
 fn finish(addr: u64, len: u64, prot: u64) -> Result<(), i64> {
-    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
-        eprintln!("[loader] mapeamento RWX recusado (W^X)");
-        return Err(-ENOMEM);
+    // RWX fica RW até a primeira execução (`falta_rwx`).
+    if rwx(prot) {
+        return protege_regioes(addr, len, PAGE_READWRITE);
     }
     if prot & PROT_EXEC != 0 {
         veh::add_sites(rewrite::rewrite_range(addr, len as usize));
@@ -754,10 +902,6 @@ fn finish(addr: u64, len: u64, prot: u64) -> Result<(), i64> {
 pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     if len == 0 || !off.is_multiple_of(PAGE) {
         return -EINVAL;
-    }
-    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
-        eprintln!("[loader] mapeamento RWX recusado (W^X)");
-        return -ENOMEM;
     }
     let Some(len) = len.checked_add(PAGE - 1).map(|l| l & !(PAGE - 1)) else {
         return -ENOMEM;
@@ -1100,9 +1244,6 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         return -EINVAL;
     }
     let len = align_up(len, PAGE);
-    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
-        return -ENOMEM;
-    }
     let Some(end) = addr.checked_add(len) else {
         return -ENOMEM;
     };
@@ -1123,6 +1264,7 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
             // Memória do loader fora do registro (imagem ET_EXEC).
             return protege_regioes(addr, len, win_anon(prot));
         }
+        restaura_pontos(st, addr, end)?;
         anota_sujas(st, addr, end);
         divide_vma(st, addr);
         divide_vma(st, end);
@@ -1137,11 +1279,14 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
             v.prot = prot;
             if matches!(v.obj, Obj::Arquivo(_)) {
                 protege_views(st, k, fim)?;
+            } else if rwx(prot) {
+                protege_regioes(k, fim - k, PAGE_READWRITE)?;
+            } else if prot & PROT_EXEC != 0 {
+                // Volta a RW para poder reescrever o código; pode voltar a ser escrito depois.
+                protege_regioes(k, fim - k, PAGE_READWRITE)?;
+                arma_pontos(st, k, fim - k, fim);
+                protege_regioes(k, fim - k, win_anon(prot))?;
             } else {
-                if prot & PROT_EXEC != 0 {
-                    // Volta a RW para poder reescrever o código.
-                    protege_regioes(k, fim - k, PAGE_READWRITE)?;
-                }
                 finish(k, fim - k, prot)?;
             }
         }
@@ -1179,6 +1324,9 @@ pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
             .collect();
         if trechos.iter().map(|t| t.1 - t.0).sum::<u64>() < len {
             return Err(-ENOMEM);
+        }
+        if advice == MADV_DONTNEED {
+            restaura_pontos(st, addr, end)?;
         }
         for (a, b, obj) in trechos {
             match (advice, &obj) {
@@ -1356,6 +1504,16 @@ pub fn toca(addr: u64, len: usize) {
         return;
     }
     let (a, b) = (addr & !(PAGE - 1), addr.saturating_add(len as u64));
+    // O kernel não passa por `falta_rwx`: a página volta a ser gravável antes.
+    for p in (a..b).step_by(PAGE as usize) {
+        if em_rwx(st, p) && protecao(p) == PAGE_EXECUTE_READ {
+            let ok = restaura_pontos(st, p, p + PAGE)
+                .and_then(|()| protege_regioes(p, PAGE, PAGE_READWRITE));
+            if ok.is_err() {
+                eprintln!("[loader] nao consegui liberar a pagina 0x{p:x}");
+            }
+        }
+    }
     let falta_view = vmas_em(st, a, b).into_iter().any(|k| {
         let v = &st.vmas[&k];
         let (x, y) = (a.max(k), b.min(v.end));

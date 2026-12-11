@@ -306,6 +306,11 @@ pub fn toma_interrupcao() -> bool {
     minha().is_some_and(|l| l.interrompida.swap(false, SeqCst))
 }
 
+/// Como `toma_interrupcao`, sem consumir.
+pub fn interrompido() -> bool {
+    minha().is_some_and(|l| l.interrompida.load(SeqCst))
+}
+
 /// O passo único ainda não chegou ao código do convidado: o próximo também é de `cutuca`.
 pub fn interrompe_de_novo() {
     if let Some(l) = minha() {

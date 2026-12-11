@@ -25,6 +25,12 @@ impl Sites {
         self.entries.sort_unstable_by_key(Instruction::ip);
     }
 
+    pub fn remove(&mut self, ip: u64) {
+        if let Ok(i) = self.entries.binary_search_by_key(&ip, Instruction::ip) {
+            self.entries.remove(i);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }

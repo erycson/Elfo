@@ -3,13 +3,12 @@
 //!
 //! Duas opções de ini são passadas na linha de comando; motivos em DEGRAUS.md:
 //! - zend.max_allowed_stack_size=-1: a detecção automática de pilha do PHP não acerta no convidado.
-//! - pcre.jit=0: o JIT do PCRE pede memória RWX, que o loader recusa (W^X).
 
 mod common;
 use common::{describe, fixture, run_loader};
 use std::path::PathBuf;
 
-const PHP_INI: [&str; 4] = ["-d", "zend.max_allowed_stack_size=-1", "-d", "pcre.jit=0"];
+const PHP_INI: [&str; 2] = ["-d", "zend.max_allowed_stack_size=-1"];
 const PHP_ENV: [(&str, &str); 1] = [("ELFO_ROOT", "fixtures/alpine-php")];
 
 fn php() -> Option<PathBuf> {

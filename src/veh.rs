@@ -41,6 +41,11 @@ pub fn add_sites(list: Vec<Instruction>) {
         .extend(list);
 }
 
+/// Os bytes originais voltaram: o ponto deixa de existir.
+pub fn remove_site(ip: u64) {
+    SITES.write().expect("tabela de sites envenenada").remove(ip);
+}
+
 /// execve: os pontos da imagem antiga deixam de existir.
 pub fn limpa_sites() {
     SITES.write().expect("tabela de sites envenenada").clear();
@@ -64,9 +69,19 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     };
     if code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR {
         // SAFETY: nas falhas de acesso os parâmetros são o tipo e o endereço.
-        let addr = unsafe { (*(*info).ExceptionRecord).ExceptionInformation[1] } as u64;
+        let (tipo, addr) = unsafe {
+            let e = &(*(*info).ExceptionRecord).ExceptionInformation;
+            (e[0], e[1] as u64)
+        };
         {
             let _d = threads::entra();
+            if let Some(passo) = crate::mm::falta_rwx(addr, tipo, ctx.Rip) {
+                // Escrita na própria página que executa: uma instrução com tudo liberado.
+                if passo {
+                    ctx.EFlags |= 0x100;
+                }
+                return CONTINUE_EXECUTION;
+            }
             if crate::mm::falta(addr) {
                 return CONTINUE_EXECUTION;
             }
@@ -82,6 +97,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             (sinais::SIGSEGV, if crate::mm::mapeado(addr) { 2 } else { 1 })
         };
         return falha(ctx, sinal, codigo, addr);
+    }
+    if code == EXCEPTION_SINGLE_STEP && crate::mm::passo_rwx() && !threads::interrompido() {
+        ctx.EFlags &= !0x100;
+        return CONTINUE_EXECUTION;
     }
     if code == EXCEPTION_SINGLE_STEP && threads::toma_interrupcao() {
         ctx.EFlags &= !0x100;
@@ -120,6 +139,14 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         let _d = threads::entra();
         SITES.read().ok().and_then(|s| s.get(ctx.Rip).copied())
     };
+    if found.is_none() {
+        // Outra thread pode ter desfeito ou refeito o ponto entre o int3 e a busca.
+        let _d = threads::entra();
+        let tem = || SITES.read().is_ok_and(|s| s.get(rip).is_some());
+        if crate::mm::ponto_mudou(rip, tem) {
+            return CONTINUE_EXECUTION;
+        }
+    }
     let Some(site) = found else {
         // int3 do próprio programa: o Linux informa o rip depois dele.
         if threads::em_modulo(rip) {

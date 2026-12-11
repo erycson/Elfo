@@ -73,10 +73,15 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 
 ### 2b: feito
 - `/proc` virtual em `src/procfs.rs`. `self` e o pid real são equivalentes.
-- `mmap` com arquivo (MAP_PRIVATE, lido por `pread`) e MAP_FIXED dentro da arena. PROT_EXEC reescreve o código antes de ficar RX. RWX é recusado (W^X).
+- `mmap` com arquivo (MAP_PRIVATE, lido por `pread`) e MAP_FIXED dentro da arena. PROT_EXEC reescreve o código antes de ficar RX. Memória RWX e `mprotect` com `PROT_EXEC` valem (ver "Código gerado").
 - Escrita: open com O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND/O_EXCL vai para o disco do host. Shell do busybox faz `echo > arq` e `>>` via dup2.
 - MAP_SHARED de arquivo do disco é view nativa da seção do arquivo (degrau 15): a escrita pelo ponteiro vai ao arquivo; msync e a saída do processo chamam NtFlushVirtualMemory. MAP_PRIVATE não grava no arquivo.
 - Limitações: a arena tem 8 GB de endereço e não reutiliza endereços após munmap; MAP_FIXED fora da arena é recusado.
+
+### Código gerado pelo programa (JIT)
+- Memória anônima RWX: cada página fica ora gravável, ora executável no Windows. Na primeira execução as `syscall` e os acessos `fs:` são reescritos; na escrita os bytes originais voltam. Escrita na própria página que executa anda um passo com tudo liberado.
+- `mprotect` para RX reescreve de modo reversível; voltar a RW repõe os bytes do programa.
+- O JIT do PCRE (PHP) funciona. Teste: `tests/jit.rs`.
 
 ### 3: feito
 - ET_DYN (PIE e ld.so) carregado na arena. PT_INTERP resolvido na raiz do convidado (`/lib/ld-musl-x86_64.so.1` vira `<pasta>/lib/ld-musl-x86_64.so.1`).
@@ -95,7 +100,6 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - Testes: `tests/php.rs` (aritmética, json/preg/hash/sprintf, escrita no host).
 - Limitações do PHP no convidado (testes passam `-d` para contornar):
   - `zend.max_allowed_stack_size=-1`: com o padrão (detecção automática) o PHP lança "Maximum call stack size" logo no início. O PHP calcula a pilha por `/proc/self/maps` quando acha que está na thread principal, e neste caminho nenhuma leitura de maps chega a ocorrer. Causa exata ainda não identificada (o `gettid` do convidado já devolve o pid, como no Linux).
-  - `pcre.jit=0`: o JIT do PCRE precisa de memória RWX, que o loader recusa (W^X). Sem o JIT o regex funciona, só mais devagar.
 
 ### 5: feito
 - `src/sandbox.rs`, ativado por `ELFO_SANDBOX`. O loader se relança como filho suspenso e o põe num Job Object antes de rodar: limite de memória de 2 GB, um processo só, e `KILL_ON_JOB_CLOSE`.

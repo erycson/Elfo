@@ -363,6 +363,25 @@ pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
     traps
 }
 
+/// Reescrita que pode ser desfeita (código gerado pelo programa): só int3, e devolve os bytes
+/// originais de cada ponto. Memória RW já preenchida; só valem instruções que começam antes de
+/// `ate`.
+pub fn pontos(addr: u64, len: usize, ate: u64) -> Vec<(Instruction, Vec<u8>)> {
+    // SAFETY: o chamador garante que o intervalo é memória do convidado legível e gravável.
+    let code = unsafe { mem::slice(addr, len) }.to_vec();
+    let Scan { traps, tramps } = scan(&code, addr);
+    traps
+        .into_iter()
+        .chain(tramps.into_iter().map(|t| t.sys))
+        .filter(|i| i.ip() < ate)
+        .map(|i| {
+            let a = (i.ip() - addr) as usize;
+            trap_in_place(i.ip(), i.len());
+            (i, code[a..a + i.len()].to_vec())
+        })
+        .collect()
+}
+
 fn trap_in_place(ip: u64, len: usize) {
     // SAFETY: `ip..ip+len` é uma instrução decodificada de um segmento executável
     // que ainda está RW (antes de `image::protect`), então a escrita é válida.
