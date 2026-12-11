@@ -26,6 +26,15 @@ pub fn write(fd: u64, buf: u64, count: u64) -> i64 {
     write_handle(id, data)
 }
 
+/// Escreve bytes já no host em stdout/stderr (usado por sendfile, sem passar por ponteiro do convidado).
+pub fn write_bytes(fd: u64, data: &[u8]) -> i64 {
+    match fd {
+        1 => write_handle(STD_OUTPUT_HANDLE, data),
+        2 => write_handle(STD_ERROR_HANDLE, data),
+        _ => -EBADF,
+    }
+}
+
 fn write_handle(id: u32, data: &[u8]) -> i64 {
     // SAFETY: GetStdHandle não tem pré-condições; handle inválido só faz WriteFile falhar.
     let h = unsafe { GetStdHandle(id) };

@@ -1,11 +1,14 @@
 //! loader: executa um ELF x86-64 estático do Linux dentro do Windows (modo usuário).
 //! Uso: `loader <programa> [argumentos...]`. Ativa o trace com `LOADER_TRACE=1`.
 
+mod alu;
 mod elf;
+mod files;
 mod fsemu;
 mod image;
 mod loader;
 mod mem;
+mod mm;
 mod regs;
 mod rewrite;
 mod sites;

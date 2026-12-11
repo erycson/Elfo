@@ -40,6 +40,17 @@ fn u64at(d: &[u8], o: u64) -> Result<u64, String> {
     Ok(u64::from_le_bytes(rd(d, o)?))
 }
 
+impl Elf {
+    /// Primeiro endereço depois do maior segmento (onde o heap começa).
+    pub fn image_end(&self) -> u64 {
+        self.segments
+            .iter()
+            .map(|s| s.vaddr + s.memsz)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 pub fn parse(d: &[u8]) -> Result<Elf, String> {
     if d.len() < 64 || !d.starts_with(b"\x7fELF") {
         return Err("o arquivo nao e ELF".into());

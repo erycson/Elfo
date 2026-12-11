@@ -1,9 +1,9 @@
 //! Syscalls de processo/thread e o mínimo de terminal exigido pelo musl.
 
-use super::errno::{EINVAL, ENOTTY};
+use super::errno::{EFAULT, EINVAL, ENOTTY};
 use crate::fsemu;
 use crate::mem;
-use windows_sys::Win32::System::Threading::{ExitProcess, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{ExitProcess, GetCurrentProcessId, GetCurrentThreadId};
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
@@ -11,6 +11,92 @@ const ARCH_GET_FS: u64 = 0x1003;
 /// ioctl: nenhum descritor é terminal nesta etapa.
 pub fn ioctl() -> i64 {
     -ENOTTY
+}
+
+/// getuid/getgid/geteuid/getegid: o convidado roda como root (sem modelo de usuários ainda).
+pub fn zero_id() -> i64 {
+    0
+}
+
+pub fn getpid() -> i64 {
+    // SAFETY: GetCurrentProcessId não tem pré-condições.
+    i64::from(unsafe { GetCurrentProcessId() })
+}
+
+/// Pai fixo em 1 (init): não há hierarquia de processos Linux ainda.
+pub fn getppid() -> i64 {
+    1
+}
+
+/// uname(buf): struct utsname de 6 campos de 65 bytes. Identidade fixa do convidado.
+pub fn uname(buf: u64) -> i64 {
+    const FIELD: usize = 65;
+    if buf == 0 {
+        return -EFAULT;
+    }
+    let fields = ["Linux", "elfo", "6.1.0-elfo", "#1 elfo", "x86_64", "(none)"];
+    // SAFETY: buf aponta para struct utsname de 6 * 65 bytes no convidado.
+    let dst = unsafe { mem::slice_mut(buf, FIELD * fields.len()) };
+    dst.fill(0);
+    for (i, f) in fields.iter().enumerate() {
+        dst[i * FIELD..i * FIELD + f.len()].copy_from_slice(f.as_bytes());
+    }
+    0
+}
+
+/// Tempo de parede (CLOCK_REALTIME e CLOCK_MONOTONIC usam a mesma fonte nesta etapa).
+fn now() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// clock_gettime(clk, timespec): grava { tv_sec, tv_nsec } em 16 bytes.
+pub fn clock_gettime(ts: u64) -> i64 {
+    if ts == 0 {
+        return -EFAULT;
+    }
+    let d = now();
+    // SAFETY: ts aponta para struct timespec de 16 bytes no convidado.
+    unsafe {
+        mem::write(ts, 8, d.as_secs());
+        mem::write(ts + 8, 8, u64::from(d.subsec_nanos()));
+    }
+    0
+}
+
+/// gettimeofday(tv, tz): grava { tv_sec, tv_usec }; tz é ignorado.
+pub fn gettimeofday(tv: u64) -> i64 {
+    if tv == 0 {
+        return 0;
+    }
+    let d = now();
+    // SAFETY: tv aponta para struct timeval de 16 bytes no convidado.
+    unsafe {
+        mem::write(tv, 8, d.as_secs());
+        mem::write(tv + 8, 8, u64::from(d.subsec_micros()));
+    }
+    0
+}
+
+/// rt_sigaction(sig, act, oact): sem entrega de sinais ainda; devolve a ação anterior como SIG_DFL.
+pub fn rt_sigaction(oact: u64) -> i64 {
+    zero_out(oact, 32)
+}
+
+/// rt_sigprocmask(how, set, oldset): máscara sempre vazia nesta etapa.
+pub fn rt_sigprocmask(oldset: u64) -> i64 {
+    zero_out(oldset, 8)
+}
+
+/// Zera `len` bytes do convidado se o ponteiro de saída foi passado (0 = não quer resposta).
+fn zero_out(addr: u64, len: usize) -> i64 {
+    if addr == 0 {
+        return 0;
+    }
+    // SAFETY: o convidado passa um ponteiro gravável de `len` bytes quando não é nulo.
+    unsafe { mem::slice_mut(addr, len) }.fill(0);
+    0
 }
 
 pub fn set_tid_address() -> i64 {

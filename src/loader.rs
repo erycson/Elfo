@@ -2,7 +2,7 @@
 
 use crate::elf::{self, Elf};
 use crate::stack::{self, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM};
-use crate::{image, rewrite, trace, veh};
+use crate::{files, image, mm, rewrite, trace, veh};
 use std::convert::Infallible;
 use std::env;
 use std::fs;
@@ -20,6 +20,8 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
     image::load(&elf, &data)?;
     let sites = rewrite::rewrite(&elf)?;
     image::protect(&elf)?;
+    mm::init(elf.image_end())?;
+    files::init(program.parent().unwrap_or(Path::new(".")).to_path_buf());
     veh::install(sites);
 
     let (stack_base, stack_region) = stack::alloc()?;

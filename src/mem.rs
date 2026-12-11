@@ -44,3 +44,23 @@ pub unsafe fn slice<'a>(addr: u64, len: usize) -> &'a [u8] {
     // SAFETY: o chamador garante validade e legibilidade do intervalo.
     unsafe { std::slice::from_raw_parts(addr as *const u8, len) }
 }
+
+/// String terminada em NUL no convidado (até `max` bytes), em UTF-8 com perdas se inválida.
+///
+/// # Safety
+/// `addr` deve apontar para memória legível até o NUL ou até `max` bytes.
+pub unsafe fn cstr(addr: u64, max: usize) -> String {
+    // SAFETY: o chamador garante que a leitura até o NUL/limite é válida.
+    let bytes = unsafe { slice(addr, max) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(max);
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Fatia mutável de `len` bytes do convidado (para read e getcwd).
+///
+/// # Safety
+/// `addr..addr+len` deve ser memória gravável do convidado, sem alias durante o uso.
+pub unsafe fn slice_mut<'a>(addr: u64, len: usize) -> &'a mut [u8] {
+    // SAFETY: o chamador garante validade, escrita e exclusividade do intervalo.
+    unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) }
+}
