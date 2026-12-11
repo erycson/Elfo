@@ -260,7 +260,8 @@ pub fn varre() {
     for no in lista {
         // SAFETY: nó da lista.
         sai(&mut unsafe { &mut *(no as *mut No) }.donos, |p| {
-            vivos.contains(&p)
+            // 0: um descritor a caminho por `SCM_RIGHTS`.
+            p == 0 || vivos.contains(&p)
         });
         talvez_apaga(no);
     }
@@ -469,6 +470,26 @@ impl RamNode {
         let aberto = nos().get(&no).and_then(Weak::upgrade);
         // SAFETY: o nó está no espaço de nomes.
         aberto.unwrap_or_else(|| RamNode::local(no, unsafe { (*(no as *const No)).ino }))
+    }
+
+    /// Um descritor a caminho de outro processo (`SCM_RIGHTS`) mantém o arquivo.
+    pub fn em_voo(&self) -> u64 {
+        self.com(|n, _| n.donos.empurra(0u32).expect("memoria comum"));
+        self.no
+    }
+
+    /// O arquivo de um descritor que chegou.
+    pub fn recebe(no: u64) -> Arc<RamNode> {
+        let _t = comum::trava();
+        // SAFETY: o nó vive enquanto o descritor a caminho constar nos donos.
+        let donos = &mut unsafe { &mut *(no as *mut No) }.donos;
+        entra(donos, eu());
+        let r = RamNode::abre(no);
+        // SAFETY: vetor de u32.
+        if let Some(i) = unsafe { donos.fatia::<u32>() }.iter().position(|&p| p == 0) {
+            donos.remove::<u32>(i);
+        }
+        r
     }
 
     /// Roda `f` com o nó e os segmentos deste processo, na trava da árvore.

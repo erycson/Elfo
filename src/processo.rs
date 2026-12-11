@@ -209,6 +209,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
             arvore::nasceu(v, info.pid as u32, pai);
         }
         crate::ram::pro_filho(info.pid as u32);
+        crate::files::passa::pro_filho(info.pid as u32);
     }
     drop(temp_fs);
     threads::retoma_mundo();

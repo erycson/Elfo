@@ -24,6 +24,8 @@ struct Cabeca {
     livres: [u64; CLASSES],
     /// Lista de todos os arquivos.
     nos: u64,
+    /// Descritores em trânsito por `SCM_RIGHTS`.
+    passagem: u64,
 }
 
 struct Monte {
@@ -134,6 +136,12 @@ pub fn solta(addr: u64, bytes: usize) {
 pub fn raiz_dos_nos() -> *mut u64 {
     // SAFETY: campo do cabeçalho.
     unsafe { &raw mut (*cabeca()).nos }
+}
+
+/// Onde fica o que está em trânsito (0 = ainda não criado). Com a trava tomada.
+pub fn raiz_da_passagem() -> *mut u64 {
+    // SAFETY: campo do cabeçalho.
+    unsafe { &raw mut (*cabeca()).passagem }
 }
 
 /// Vetor na memória comum. Zerado é um vetor vazio. Só se mexe nele com a trava tomada.

@@ -9,6 +9,7 @@ mod etc;
 mod meta;
 mod objetos;
 pub mod ops;
+pub mod passa;
 mod pipe;
 pub mod soquete;
 pub mod travas;
@@ -787,6 +788,7 @@ pub fn instala_soquete(s: Arc<soquete::Soquete>, cloexec: bool) -> i64 {
 
 /// Na saída do processo: fecha os sockets, para o outro lado ver o fim e não uma queda.
 pub fn fecha_soquetes() {
+    passa::encerra();
     with(|t| {
         for slot in &mut t.fds {
             if matches!(slot, Some(Fd::Soquete(_))) {
@@ -852,6 +854,43 @@ pub fn no_filho() {
         });
         acerta(soquetes.collect());
     });
+}
+
+/// `SCM_RIGHTS`: o próximo envio desta thread leva os descritores `fds`.
+pub fn anexa_descritores(fds: &[u64]) -> Result<(), i64> {
+    with(|t| {
+        let entradas: Vec<&Fd> = fds
+            .iter()
+            .map(|&fd| t.fds.get(fd as usize).and_then(Option::as_ref).ok_or(-EBADF))
+            .collect::<Result<_, _>>()?;
+        passa::anexa(passa::empacota(&entradas)?);
+        Ok(())
+    })
+}
+
+/// Instala o que as leituras desta thread alcançaram, até `cabem` descritores; o resto é fechado,
+/// como no Linux. Devolve os números e se algum ficou de fora.
+pub fn instala_recebidos(cabem: usize, cloexec: bool) -> (Vec<u64>, bool) {
+    let mut novos = Vec::new();
+    let mut cortado = false;
+    for entry in passa::colhe() {
+        let fd = if novos.len() < cabem {
+            instala_com(entry, cloexec)
+        } else {
+            drop(entry);
+            -1
+        };
+        match u64::try_from(fd) {
+            Ok(fd) => novos.push(fd),
+            Err(_) => cortado = true,
+        }
+    }
+    (novos, cortado)
+}
+
+/// Uma leitura sem lugar para descritores fecha os que vieram.
+pub fn descarta_recebidos() {
+    drop(passa::colhe());
 }
 
 /// O eventfd, timerfd ou pidfd de `fd`, se for um.
@@ -1017,7 +1056,9 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
         return o.le(buf);
     }
     if let Some(s) = soquete(fd) {
-        return s.recv(buf, 0).map_or_else(|e| e, |r| r.0 as i64);
+        let r = s.recv(buf, 0);
+        descarta_recebidos();
+        return r.map_or_else(|e| e, |r| r.0 as i64);
     }
     // Pipes e a entrada do host podem esperar: sem a tabela travada.
     match ponta_de_pipe(fd) {

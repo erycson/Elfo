@@ -453,7 +453,12 @@ impl Marca {
         Some(*self.desc.chave.get_or_init(|| c))
     }
 
-    fn id(&self) -> u64 {
+    /// A descrição de um descritor que chegou continua a de quem mandou.
+    pub fn define_id(&self, id: u64) {
+        self.desc.id.store(id, SeqCst);
+    }
+
+    pub fn id(&self) -> u64 {
         let v = self.desc.id.load(SeqCst);
         if v != 0 {
             return v;

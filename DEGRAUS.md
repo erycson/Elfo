@@ -19,7 +19,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 10 | Sinais: rt_sigaction/rt_sigprocmask/kill entregues pelo loader (VEH e Ctrl events) | feito | commit do degrau 10 (ver git log) |
 | 11 | fork, exec, pipe e wait: clone do processo pelo NTDLL, `execve` no mesmo processo | feito | commit do degrau 11 (ver git log) |
 | 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | feito | commit do degrau 12 (ver git log) |
-| 13 | Sockets e poll: sockets sobre Winsock (AF_INET, AF_INET6, AF_UNIX), poll/select/epoll | feito (falta SCM_RIGHTS e AF_NETLINK, ver nota) | commits do degrau 13 (ver git log) |
+| 13 | Sockets e poll: sockets sobre Winsock (AF_INET, AF_INET6, AF_UNIX), poll/select/epoll | feito (falta AF_NETLINK, ver nota) | commits do degrau 13 (ver git log) |
 | 14 | mmap com persistência em arquivo: view nativa da seção do arquivo, escrita grava no arquivo (controle de acesso entre processos vem no degrau 11) | feito (parte) | commit do degrau 15 (ver git log) |
 | 15 | mmap MAP_SHARED sobre arquivo em RAM: o mapeamento é a própria seção de paginação (mesma página que read/write), sem arquivo do host | feito (ver nota) | commit do degrau 15 (ver git log) |
 
@@ -42,7 +42,9 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - `AF_UNIX`: o `bind` cria um nó `S_IFSOCK` na raiz do convidado (disco ou RAM); o endereço real fica em `%TEMP%\elfo-un`. Nomes abstratos pertencem ao socket até ele fechar, mesmo se o processo morrer.
 - Sem `/etc/hosts` e `/etc/resolv.conf` na raiz, o loader os gera com os servidores DNS do host.
 - Teste: `tests/rede.rs` com `fixtures/musl/rede.c` (com e sem trampolins, e com temp FS em RAM).
-- Falta: `SCM_RIGHTS` (passar descritores; devolve `EOPNOTSUPP`), `AF_NETLINK` e ioctls de interface de rede.
+- `SCM_RIGHTS` e `SCM_CREDENTIALS`: pipes, arquivos, diretórios, memfd, eventfd/timerfd, sockets e o resto passam entre processos da mesma árvore (fluxo, datagrama e seqpacket). Os handles são duplicados para o destino na hora do envio e a leitura de fluxo não junta bytes de um envio com descritores aos de outro, como no Linux. Teste: `tests/scm.rs` com `fixtures/musl/scm.c`.
+- Falta: `AF_NETLINK` e ioctls de interface de rede.
+- Filho de fork: o connect não bloqueante do Winsock, depois de usado no pai, derruba o primeiro connect do filho (ntdll, dentro do mswsock). O connect de socket bloqueante do convidado e o `socketpair` passam a conectar bloqueando, numa thread.
 
 ### 10: feito (sinais)
 

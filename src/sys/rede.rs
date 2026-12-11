@@ -15,7 +15,11 @@ const UIO_MAXIOV: u64 = 1024;
 const MAIOR_MENSAGEM: u64 = 1 << 24;
 const SOL_SOCKET: u32 = 1;
 const SCM_RIGHTS: u32 = 1;
+const SCM_CREDENTIALS: u32 = 2;
+const SO_PASSCRED: u32 = 16;
 const MSG_CTRUNC: u32 = 0x8;
+const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+const SCM_MAX_FD: usize = 253;
 const MSG_WAITFORONE: u64 = 0x10000;
 
 fn ret<T>(r: Result<T, i64>, ok: impl FnOnce(T) -> i64) -> i64 {
@@ -179,7 +183,9 @@ pub fn recvfrom(fd: u64, buf: u64, len: u64, flags: u64, end: u64, plen: u64) ->
         }
         // SAFETY: buffer do convidado.
         let destino = unsafe { bytes(buf, len.min(MAIOR_MENSAGEM)) };
-        s.recv(destino, flags as u32)
+        let r = s.recv(destino, flags as u32);
+        files::descarta_recebidos();
+        r
     });
     ret(r, |(n, total, de)| {
         if !de.is_empty() {
@@ -245,6 +251,7 @@ pub fn readv(s: &Soquete, iov: u64, cnt: u64) -> i64 {
     let r = blocos(iov, cnt).and_then(|v| {
         let mut dados = vec![0u8; v.iter().map(|b| b.1 as usize).sum()];
         let (n, _, _) = s.recv(&mut dados, 0)?;
+        files::descarta_recebidos();
         espalha(&v, &dados[..n]);
         Ok(n)
     });
@@ -269,8 +276,9 @@ fn campos(msg: u64) -> Result<[u64; 6], i64> {
     })
 }
 
-/// Há SCM_RIGHTS no controle? Passar descritores ainda não é suportado.
-fn passa_descritores(controle: u64, len: u64) -> bool {
+/// Os descritores de um controle `SCM_RIGHTS`.
+fn descritores(controle: u64, len: u64) -> Result<Vec<u64>, i64> {
+    let mut fds = Vec::new();
     let mut p = 0;
     while controle != 0 && p + 16 <= len {
         // SAFETY: struct cmsghdr dentro do controle do convidado.
@@ -281,30 +289,83 @@ fn passa_descritores(controle: u64, len: u64) -> bool {
                 mem::read(controle + p + 12, 4) as u32,
             )
         };
-        if nivel == SOL_SOCKET && tipo == SCM_RIGHTS {
-            return true;
-        }
         if n < 16 || n > len - p {
-            break;
+            return Err(-EINVAL);
+        }
+        if nivel == SOL_SOCKET && tipo == SCM_RIGHTS {
+            for i in 0..(n - 16) / 4 {
+                // SAFETY: dentro do cmsg.
+                fds.push(unsafe { mem::read(controle + p + 16 + 4 * i, 4) });
+            }
         }
         p += n.next_multiple_of(8);
     }
-    false
+    if fds.len() > SCM_MAX_FD {
+        return Err(-EINVAL);
+    }
+    Ok(fds)
+}
+
+/// Escreve o controle de uma mensagem recebida: devolve o tamanho usado e `MSG_CTRUNC`, se couber
+/// menos do que veio.
+fn grava_controle(s: &Soquete, controle: u64, len: u64, flags: u64) -> (u64, u64) {
+    let (mut usado, mut marca) = (0, 0);
+    let poe = |tipo: u32, dados: &[u32], usado: &mut u64| {
+        let n = 16 + 4 * dados.len() as u64;
+        // SAFETY: cabe em `len` (conferido por quem chama).
+        unsafe {
+            let p = controle + *usado;
+            mem::write(p, 8, n);
+            mem::write(p + 8, 4, u64::from(SOL_SOCKET));
+            mem::write(p + 12, 4, u64::from(tipo));
+            for (i, &d) in dados.iter().enumerate() {
+                mem::write(p + 16 + 4 * i as u64, 4, u64::from(d));
+            }
+        }
+        *usado = (*usado + n.next_multiple_of(8)).min(len);
+    };
+    let espaco = if controle == 0 { 0 } else { len };
+    if s.quer_credenciais(SOL_SOCKET, SO_PASSCRED) {
+        if espaco >= 28 {
+            poe(SCM_CREDENTIALS, &[s.pid_do_par(), 0, 0], &mut usado);
+        } else {
+            marca = u64::from(MSG_CTRUNC);
+        }
+    }
+    let cabem = espaco.saturating_sub(usado).saturating_sub(16) / 4;
+    let (fds, cortado) =
+        files::instala_recebidos(cabem as usize, flags & MSG_CMSG_CLOEXEC != 0);
+    if !fds.is_empty() {
+        let fds: Vec<u32> = fds.iter().map(|&f| f as u32).collect();
+        poe(SCM_RIGHTS, &fds, &mut usado);
+    }
+    if cortado {
+        marca = u64::from(MSG_CTRUNC);
+    }
+    (usado, marca)
 }
 
 fn manda_msg(s: &Soquete, msg: u64, flags: u64) -> Result<usize, i64> {
     let [nome, nlen, iov, cnt, controle, clen] = campos(msg)?;
-    if passa_descritores(controle, clen) {
-        return Err(-EOPNOTSUPP);
-    }
+    let fds = descritores(controle, clen)?;
     let destino = (nome != 0 && nlen != 0)
         .then(|| le_endereco(nome, nlen))
         .transpose()?;
-    s.send(&junta(&blocos(iov, cnt)?), flags as u32, destino.as_deref())
+    let dados = junta(&blocos(iov, cnt)?);
+    if !fds.is_empty() && s.dominio == AF_UNIX {
+        // Num fluxo os descritores vão presos a um byte; sem dados, nada vai.
+        if s.tipo == SOCK_STREAM && dados.is_empty() {
+            return Ok(0);
+        }
+        files::anexa_descritores(&fds)?;
+    }
+    let r = s.send(&dados, flags as u32, destino.as_deref());
+    files::passa::sobra();
+    r
 }
 
 fn recebe_msg(s: &Soquete, msg: u64, flags: u64) -> Result<(usize, usize), i64> {
-    let [nome, _, iov, cnt, _, _] = campos(msg)?;
+    let [nome, _, iov, cnt, controle, clen] = campos(msg)?;
     let v = blocos(iov, cnt)?;
     let mut dados = vec![0u8; v.iter().map(|b| b.1 as usize).sum()];
     let (n, total, de) = s.recv(&mut dados, flags as u32)?;
@@ -322,10 +383,11 @@ fn recebe_msg(s: &Soquete, msg: u64, flags: u64) -> Result<(usize, usize), i64> 
     } else {
         0
     };
+    let (usado, cortado) = grava_controle(s, controle, clen, flags);
     // SAFETY: msg_controllen e msg_flags.
     unsafe {
-        mem::write(msg + 40, 8, 0);
-        mem::write(msg + 48, 4, marca & !u64::from(MSG_CTRUNC));
+        mem::write(msg + 40, 8, usado);
+        mem::write(msg + 48, 4, marca | cortado);
     }
     Ok((n, total))
 }

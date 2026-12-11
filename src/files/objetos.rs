@@ -13,6 +13,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const CHEIO: u64 = u64::MAX - 1;
+const EVENTO: u64 = 1;
+const RELOGIO: u64 = 2;
+pub const PROCESSO: u64 = 3;
 const TFD_TIMER_ABSTIME: u64 = 1;
 
 enum Tipo {
@@ -105,6 +108,39 @@ impl Objeto {
             Tipo::Processo { pid, h: h as usize },
             sem_espera,
         ))
+    }
+
+    /// Para `SCM_RIGHTS`: tipo, dois dados e o handle, se houver.
+    pub fn exporta(&self) -> ([u64; 3], Option<HANDLE>) {
+        let esp = u64::from(self.sem_espera.load(Relaxed)) << 8;
+        match &self.tipo {
+            Tipo::Evento { node, semaforo } => (
+                [EVENTO, esp | u64::from(*semaforo), node.em_voo()],
+                None,
+            ),
+            Tipo::Relogio { node, clock } => ([RELOGIO, esp | clock, node.em_voo()], None),
+            Tipo::Processo { pid, h } => {
+                ([PROCESSO, esp, u64::from(*pid)], Some(*h as HANDLE))
+            }
+        }
+    }
+
+    pub fn importa([tipo, dado, x]: [u64; 3], h: Option<HANDLE>) -> Arc<Objeto> {
+        let tipo = match tipo {
+            EVENTO => Tipo::Evento {
+                node: RamNode::recebe(x),
+                semaforo: dado & 0xff != 0,
+            },
+            RELOGIO => Tipo::Relogio {
+                node: RamNode::recebe(x),
+                clock: dado & 0xff,
+            },
+            _ => Tipo::Processo {
+                pid: x as u32,
+                h: h.map_or(0, |h| h as usize),
+            },
+        };
+        Objeto::novo(tipo, dado >> 8 != 0)
     }
 
     pub fn nome(&self) -> &'static str {

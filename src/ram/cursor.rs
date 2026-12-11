@@ -60,6 +60,29 @@ impl Cursor {
         c
     }
 
+    /// Uma descrição a caminho de outro processo (`SCM_RIGHTS`): conta como dono.
+    pub fn em_voo(&self) -> u64 {
+        let _t = comum::trava();
+        posicao(self.0).donos.empurra(0u32).expect("memoria comum");
+        self.0
+    }
+
+    pub fn recebe(p: u64) -> Arc<Cursor> {
+        let _t = comum::trava();
+        let d = &mut posicao(p).donos;
+        // SAFETY: vetor de u32.
+        if let Some(i) = unsafe { d.fatia::<u32>() }.iter().position(|&x| x == 0) {
+            d.remove::<u32>(i);
+        }
+        entra(d, std::process::id());
+        let c = Arc::new(Cursor(p));
+        ABERTOS
+            .lock()
+            .expect("mutex de cursores envenenado")
+            .push(Arc::downgrade(&c));
+        c
+    }
+
     pub fn lock(&self) -> Result<Guarda, Infallible> {
         Ok(Guarda {
             _t: comum::trava(),

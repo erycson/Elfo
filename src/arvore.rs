@@ -255,6 +255,11 @@ pub fn saiu() {
     }
 }
 
+/// O pid do processo que começou a árvore.
+pub fn raiz() -> u32 {
+    tabela().map_or_else(eu, |t| t.raiz.load(SeqCst))
+}
+
 pub fn existe(pid: u32) -> bool {
     vaga(pid).is_some()
 }

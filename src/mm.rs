@@ -1474,7 +1474,11 @@ pub fn falta(addr: u64) -> bool {
         let agora = (addr, DESMONTES.load(SeqCst));
         return em_arquivo && REPETIDO.replace(agora) != agora;
     }
-    atualiza(st, pagina, pagina + PAGE).is_ok() && tem_view(st, pagina)
+    // Endereço no fim do espaço: nada o cobre.
+    let Some(fim) = pagina.checked_add(PAGE) else {
+        return false;
+    };
+    atualiza(st, pagina, fim).is_ok() && tem_view(st, pagina)
 }
 
 /// `addr` está num mapeamento de arquivo, numa página depois do fim dele? (SIGBUS)
