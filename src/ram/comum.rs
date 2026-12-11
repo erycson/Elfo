@@ -30,6 +30,8 @@ struct Cabeca {
     fifos: u64,
     /// As vigias do inotify (0 = nenhuma instância ainda).
     vigias: u64,
+    /// O registro do IPC SysV e das filas POSIX (0 = nenhum ainda).
+    sysv: u64,
 }
 
 struct Monte {
@@ -158,6 +160,12 @@ pub fn raiz_dos_fifos() -> *mut u64 {
 pub fn raiz_dos_vigias() -> *mut u64 {
     // SAFETY: campo do cabeçalho.
     unsafe { &raw mut (*cabeca()).vigias }
+}
+
+/// Onde fica o registro do IPC SysV. Com a trava tomada.
+pub fn raiz_do_sysv() -> *mut u64 {
+    // SAFETY: campo do cabeçalho.
+    unsafe { &raw mut (*cabeca()).sysv }
 }
 
 /// Vetor na memória comum. Zerado é um vetor vazio. Só se mexe nele com a trava tomada.

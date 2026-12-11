@@ -181,6 +181,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
         crate::vizinhos::no_filho();
         futex::no_filho();
         crate::files::no_filho();
+        crate::sysv::no_filho();
         travas::no_filho();
         if let Some(aviso) = travado {
             crate::files::herda_travas();
@@ -212,6 +213,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
         crate::files::passa::pro_filho(info.pid as u32);
         crate::files::fifo::pro_filho(info.pid as u32);
         crate::files::inotify::pro_filho(info.pid as u32);
+        crate::sysv::pro_filho(info.pid as u32);
     }
     drop(temp_fs);
     threads::retoma_mundo();
@@ -411,6 +413,7 @@ impl Console {
 fn termina(codigo: u32) -> ! {
     arvore::saiu();
     crate::files::fecha_soquetes();
+    crate::sysv::encerra();
     // Mapeamentos compartilhados com escrita precisam voltar para o arquivo antes de sair.
     crate::mm::flush_shared();
     // SAFETY: encerra o processo inteiro; não há estado a preservar.

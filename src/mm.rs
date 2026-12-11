@@ -1039,6 +1039,43 @@ fn mapa_de(fd: u64, off: u64, shared: bool, writable: bool) -> Result<Mapa, i64>
     })
 }
 
+/// `shmdt`: desfaz o mapeamento de memória compartilhada que começa em `addr`.
+pub fn desmapeia_shm(addr: u64) -> i64 {
+    estado(|st| {
+        let fim = match st.vmas.get(&addr) {
+            Some(v) if v.name == "[shm]" => v.end,
+            _ => return -EINVAL,
+        };
+        remove(st, addr, fim).map_or_else(|e| e, |()| 0)
+    })
+}
+
+/// Mapeia `len` bytes de um arquivo em RAM, compartilhado, onde a dica diz (se estiver livre) ou
+/// onde houver lugar. É o `shmat`.
+pub fn mapeia_ram(node: &Arc<RamNode>, len: u64, prot: u64, dica: u64) -> Result<u64, i64> {
+    let len = align_up(len.max(1), PAGE);
+    let mapa = Mapa {
+        origem: Arc::new(Origem::Ram(Arc::clone(node))),
+        off: 0,
+        shared: true,
+        grava: prot & PROT_WRITE != 0,
+    };
+    estado(|st| {
+        let a = if dica != 0 {
+            if !dica.is_multiple_of(PAGE) || !esta_livre(st, dica, len) {
+                return Err(-EINVAL);
+            }
+            dica
+        } else {
+            acha(st, len, 0, PAGE).ok_or(-ENOMEM)?
+        };
+        ocupa(st, a, a + len);
+        registra(st, a, len, prot, "[shm]", Obj::Arquivo(mapa));
+        atualiza(st, a, a + len)?;
+        Ok(a)
+    })
+}
+
 /// Mapeamento compartilhado de um arquivo em RAM, para os testes dele.
 #[cfg(test)]
 pub fn mapeia_no(node: &Arc<RamNode>, off: u64, len: u64) -> u64 {

@@ -97,7 +97,16 @@ pub fn uname(buf: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    let fields = ["Linux", "elfo", "6.1.0-elfo", "#1 elfo", "x86_64", "(none)"];
+    let host = crate::sysv::uts(false);
+    let dominio = crate::sysv::uts(true);
+    let fields = [
+        "Linux",
+        host.as_str(),
+        "6.1.0-elfo",
+        "#1 elfo",
+        "x86_64",
+        dominio.as_str(),
+    ];
     // SAFETY: buf aponta para struct utsname de 6 * 65 bytes no convidado.
     let dst = unsafe { mem::slice_mut(buf, FIELD * fields.len()) };
     dst.fill(0);

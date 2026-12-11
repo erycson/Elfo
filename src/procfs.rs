@@ -132,6 +132,25 @@ pub fn lookup(guest: &str) -> Option<Entry> {
         ["cpuinfo"] => Some(Entry::File(cpuinfo().into_bytes())),
         ["uptime"] => Some(Entry::File(uptime().into_bytes())),
         ["mounts"] => Some(Entry::File(mounts().into_bytes())),
+        ["sys"] => Some(Entry::Dir(vec![("kernel".into(), true)])),
+        ["sys", "kernel"] => Some(Entry::Dir(
+            ["hostname", "domainname", "osrelease", "ostype", "version"]
+                .iter()
+                .map(|n| ((*n).to_string(), false))
+                .collect(),
+        )),
+        ["sys", "kernel", f] => {
+            let texto = match *f {
+                "hostname" => crate::sysv::uts(false),
+                "domainname" => crate::sysv::uts(true),
+                "osrelease" => "6.1.0-elfo".into(),
+                "ostype" => "Linux".into(),
+                "version" => "#1 elfo".into(),
+                _ => return None,
+            };
+            Some(Entry::File(format!("{texto}
+").into_bytes()))
+        }
         ["self"] => Some(Entry::Dir(process_entries(true))),
         ["self", rest @ ..] => {
             let g = lock();
@@ -169,6 +188,7 @@ fn root_entries() -> Vec<(String, bool)> {
         ("cpuinfo".into(), false),
         ("uptime".into(), false),
         ("mounts".into(), false),
+        ("sys".into(), true),
     ]
 }
 

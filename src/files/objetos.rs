@@ -3,6 +3,7 @@
 
 use super::fifo::{self, Fifo};
 use super::inotify::Inotify;
+use crate::sysv::FilaMq;
 use super::meta::{S_IFIFO, Stat};
 use crate::ram::{RamNode, comum};
 use crate::sys::errno::*;
@@ -21,6 +22,7 @@ const RELOGIO: u64 = 2;
 pub const PROCESSO: u64 = 3;
 const FILA: u64 = 4;
 const VIGIA: u64 = 5;
+const FILA_MQ: u64 = 6;
 const TFD_TIMER_ABSTIME: u64 = 1;
 
 enum Tipo {
@@ -40,6 +42,8 @@ enum Tipo {
     /// FIFO aberto por nome.
     Fifo(Fifo),
     Inotify(Inotify),
+    /// Fila de mensagens POSIX.
+    Mq(FilaMq),
 }
 
 pub struct Objeto {
@@ -118,6 +122,18 @@ impl Objeto {
         ))
     }
 
+    /// O descritor de fila POSIX, se for um.
+    pub fn fila_mq(&self) -> Option<&FilaMq> {
+        match &self.tipo {
+            Tipo::Mq(q) => Some(q),
+            _ => None,
+        }
+    }
+
+    pub fn mq(q: FilaMq, sem_espera: bool) -> Arc<Objeto> {
+        Objeto::novo(Tipo::Mq(q), sem_espera)
+    }
+
     pub fn inotify(sem_espera: bool) -> Result<Arc<Objeto>, i64> {
         Ok(Objeto::novo(Tipo::Inotify(Inotify::novo()?), sem_espera))
     }
@@ -174,12 +190,17 @@ impl Objeto {
                 ([FILA, esp | modo, f.chave()], None)
             }
             Tipo::Inotify(i) => ([VIGIA, esp, i.em_voo()], None),
+            Tipo::Mq(q) => {
+                let modo = u64::from(q.le) | u64::from(q.escreve) << 1;
+                ([FILA_MQ, esp | modo, q.em_voo()], None)
+            }
         }
     }
 
     pub fn importa([tipo, dado, x]: [u64; 3], h: Option<HANDLE>) -> Arc<Objeto> {
         let tipo = match tipo {
             VIGIA => Tipo::Inotify(Inotify::recebe(x)),
+            FILA_MQ => Tipo::Mq(FilaMq::chegou(x, dado & 1 != 0, dado & 2 != 0)),
             FILA => match fifo::recebe(x, dado & 1 != 0, dado & 2 != 0, format!("pipe:[{x}]")) {
                 Ok(f) => Tipo::Fifo(f),
                 // Sem lugar para mais uma ponta: o descritor chega sem uso.
@@ -208,6 +229,7 @@ impl Objeto {
             Tipo::Processo { .. } => "anon_inode:[pidfd]".into(),
             Tipo::Fifo(f) => f.nome().into(),
             Tipo::Inotify(_) => "anon_inode:inotify".into(),
+            Tipo::Mq(_) => "anon_inode:[mqueue]".into(),
         }
     }
 
@@ -235,6 +257,7 @@ impl Objeto {
         match &self.tipo {
             Tipo::Fifo(f) => (f.le, f.escreve),
             Tipo::Inotify(_) => (true, false),
+            Tipo::Mq(q) => (q.le, q.escreve),
             _ => (true, true),
         }
     }
@@ -265,6 +288,7 @@ impl Objeto {
             ),
             Tipo::Fifo(f) => f.pronto(),
             Tipo::Inotify(i) => (i.pronto(), false),
+            Tipo::Mq(q) => q.pronto(),
         }
     }
 
@@ -317,7 +341,7 @@ impl Objeto {
                 }
                 Some(grava(node, [depois, intervalo]).map_or_else(|e| e, |()| n as i64))
             }),
-            Tipo::Processo { .. } | Tipo::Fifo(_) | Tipo::Inotify(_) => return -EINVAL,
+            Tipo::Processo { .. } | Tipo::Fifo(_) | Tipo::Inotify(_) | Tipo::Mq(_) => return -EINVAL,
         };
         // Os contadores não passam de `CHEIO`; erros são negativos pequenos.
         if (-4095..0).contains(&v) {

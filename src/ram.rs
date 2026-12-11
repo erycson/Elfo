@@ -478,6 +478,35 @@ impl RamNode {
         self.no
     }
 
+    /// Quantos processos têm o arquivo aberto ou mapeado (o `em_voo` não conta).
+    pub fn donos_externos(no: u64) -> usize {
+        let _t = comum::trava();
+        // SAFETY: o nó vive enquanto alguém o mantém em voo.
+        let donos = &unsafe { &*(no as *const No) }.donos;
+        // SAFETY: vetor de u32.
+        unsafe { donos.fatia::<u32>() }.iter().filter(|&&p| p != 0).count()
+    }
+
+    /// Abre o arquivo do endereço `no` sem tirar o que o mantém (o `em_voo`).
+    pub fn segura(no: u64) -> Arc<RamNode> {
+        let _t = comum::trava();
+        // SAFETY: o nó vive enquanto alguém o mantém em voo.
+        entra(&mut unsafe { &mut *(no as *mut No) }.donos, eu());
+        RamNode::abre(no)
+    }
+
+    /// Larga o que `em_voo` mantinha; o arquivo some quando ninguém mais o tem.
+    pub fn larga_em_voo(no: u64) {
+        let _t = comum::trava();
+        // SAFETY: o nó vive enquanto alguém o mantém em voo.
+        let donos = &mut unsafe { &mut *(no as *mut No) }.donos;
+        // SAFETY: vetor de u32.
+        if let Some(i) = unsafe { donos.fatia::<u32>() }.iter().position(|&p| p == 0) {
+            donos.remove::<u32>(i);
+        }
+        talvez_apaga(no);
+    }
+
     /// O arquivo de um descritor que chegou.
     pub fn recebe(no: u64) -> Arc<RamNode> {
         let _t = comum::trava();

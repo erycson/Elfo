@@ -268,3 +268,9 @@ Leitura: em RAM, o Elfo fica na frente do Kiri em I/O. Em disco, o custo é o NT
 
 `inotify_init/init1/add_watch/rm_watch` (`src/files/inotify.rs`). Quem muda arquivo no loader (qualquer processo da árvore) avisa as vigias, que ficam na memória comum com uma fila por instância: `IN_CREATE`, `DELETE`, `MODIFY`, `ATTRIB`, `ACCESS`, `OPEN`, `CLOSE_*`, `MOVED_FROM/TO` (com cookie), `MOVE_SELF`, `DELETE_SELF`, `IGNORED`, `ISDIR`, `ONESHOT`, `MASK_ADD`, `ONLYDIR`, `DONT_FOLLOW`. Eventos repetidos seguidos se juntam e a fila cheia vira `IN_Q_OVERFLOW`. O custo só existe depois do primeiro `inotify_init` da árvore. As vigias seguem o nome (e o rename de um diretório leva as vigias de dentro). Mudanças feitas por fora do loader (outro programa do Windows) não geram evento. Teste: `tests/inotify.rs`.
 
+## IPC SysV, filas POSIX e unshare
+
+`src/sysv.rs`. Memória compartilhada (`shmget/shmat/shmdt/shmctl`), semáforos (`semget/semop/semtimedop/semctl`, com `SEM_UNDO` desfeito na saída) e filas de mensagens (`msgget/msgsnd/msgrcv/msgctl`), mais as filas POSIX (`mq_open/unlink/timedsend/timedreceive/notify/getsetattr`, que são descritores e entram no `poll`). O registro de chaves e todos os objetos ficam na memória comum da árvore; a memória compartilhada é um arquivo em RAM mapeado em cada processo (por isso `IPC_RMID` espera o último `shmdt` e `shm_nattch` conta processos). Quem espera (semáforo, `msgrcv`, `mq_receive`) acorda com `EIDRM` se o objeto some. `mq_notify` com `SIGEV_SIGNAL` e `SIGEV_NONE`; `SIGEV_THREAD` devolve `ENOSYS`.
+
+`sethostname`/`setdomainname` e `/proc/sys/kernel/{hostname,domainname,osrelease,ostype,version}`. `unshare`: `CLONE_NEWUTS` e `CLONE_NEWIPC` separam de verdade (nome do host próprio; chaves e ids de IPC próprios); `NEWNS`, `NEWUSER`, `NEWCGROUP`, `FS`, `FILES`, `SYSVSEM` são aceitos sem efeito visível; `NEWPID` e `NEWNET` dão `EPERM`. Testes: `tests/sysv.rs`.
+

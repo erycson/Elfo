@@ -25,6 +25,62 @@ pub fn eventfd(inicial: u64, flags: u64) -> i64 {
     instala(o, flags & O_CLOEXEC != 0)
 }
 
+/// A fila POSIX aberta em `fd`.
+fn fila_de(fd: u64) -> Result<Arc<Objeto>, i64> {
+    files::objeto(fd)
+        .filter(|o| o.fila_mq().is_some())
+        .ok_or(-EBADF)
+}
+
+pub fn mq_open(nome: u64, oflag: u64, attr: u64) -> i64 {
+    // SAFETY: nome C do convidado.
+    let n = unsafe { mem::cstr(nome, 256) };
+    let nb = oflag & O_NONBLOCK != 0;
+    crate::sysv::mq_abre(&n, oflag, attr).map_or_else(
+        |e| e,
+        |q| files::instala_objeto(Objeto::mq(q, nb), oflag & O_CLOEXEC != 0),
+    )
+}
+
+pub fn mq_unlink(nome: u64) -> i64 {
+    // SAFETY: nome C do convidado.
+    crate::sysv::mq_unlink(&unsafe { mem::cstr(nome, 256) })
+}
+
+pub fn mq_timedsend(fd: u64, msg: u64, len: u64, prio: u64, ts: u64) -> i64 {
+    match fila_de(fd) {
+        Ok(o) => o.fila_mq().map_or(-EBADF, |q| {
+            q.envia(msg, len, prio, ts, o.sem_espera.load(std::sync::atomic::Ordering::Relaxed))
+        }),
+        Err(e) => e,
+    }
+}
+
+pub fn mq_timedreceive(fd: u64, buf: u64, len: u64, prio: u64, ts: u64) -> i64 {
+    match fila_de(fd) {
+        Ok(o) => o.fila_mq().map_or(-EBADF, |q| {
+            q.recebe(buf, len, prio, ts, o.sem_espera.load(std::sync::atomic::Ordering::Relaxed))
+        }),
+        Err(e) => e,
+    }
+}
+
+pub fn mq_notify(fd: u64, sev: u64) -> i64 {
+    match fila_de(fd) {
+        Ok(o) => o.fila_mq().map_or(-EBADF, |q| q.notifica(sev)),
+        Err(e) => e,
+    }
+}
+
+pub fn mq_getsetattr(fd: u64, novo: u64, velho: u64) -> i64 {
+    match fila_de(fd) {
+        Ok(o) => o
+            .fila_mq()
+            .map_or(-EBADF, |q| q.atributos(novo, velho, &o.sem_espera)),
+        Err(e) => e,
+    }
+}
+
 pub fn inotify_init(flags: u64) -> i64 {
     const IN_NONBLOCK: u64 = 0o4000;
     const IN_CLOEXEC: u64 = 0o2000000;
