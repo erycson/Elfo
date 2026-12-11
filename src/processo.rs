@@ -345,6 +345,7 @@ impl Console {
 
 /// Encerra o processo com o código de saída do Windows já montado.
 fn termina(codigo: u32) -> ! {
+    crate::files::fecha_soquetes();
     // Mapeamentos compartilhados com escrita precisam voltar para o arquivo antes de sair.
     crate::mm::flush_shared();
     // SAFETY: encerra o processo inteiro; não há estado a preservar.

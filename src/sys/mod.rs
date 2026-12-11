@@ -10,6 +10,7 @@ mod fs;
 mod info;
 mod io;
 mod proc;
+mod rede;
 
 use crate::trace;
 use windows_sys::Win32::Security::Cryptography::{
@@ -51,6 +52,18 @@ pub mod errno {
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOTEMPTY: i64 = 39;
     pub const ELOOP: i64 = 40;
+    pub const ECONNABORTED: i64 = 103;
+    pub const ECONNRESET: i64 = 104;
+    pub const EINPROGRESS: i64 = 115;
+    pub const EALREADY: i64 = 114;
+    pub const EHOSTUNREACH: i64 = 113;
+    pub const ECONNREFUSED: i64 = 111;
+    pub const EADDRINUSE: i64 = 98;
+    pub const EAFNOSUPPORT: i64 = 97;
+    pub const EPROTONOSUPPORT: i64 = 93;
+    pub const ENOPROTOOPT: i64 = 92;
+    pub const EMSGSIZE: i64 = 90;
+    pub const ENOTSOCK: i64 = 88;
 }
 
 const SYS_MMAP: u64 = 9;
@@ -186,6 +199,24 @@ const SYS_PIPE2: u64 = 293;
 const SYS_EXECVEAT: u64 = 322;
 const SYS_CLONE3: u64 = 435;
 const SYS_PAUSE: u64 = 34;
+const SYS_SOCKET: u64 = 41;
+const SYS_CONNECT: u64 = 42;
+const SYS_ACCEPT: u64 = 43;
+const SYS_SENDTO: u64 = 44;
+const SYS_RECVFROM: u64 = 45;
+const SYS_SENDMSG: u64 = 46;
+const SYS_RECVMSG: u64 = 47;
+const SYS_SHUTDOWN: u64 = 48;
+const SYS_BIND: u64 = 49;
+const SYS_LISTEN: u64 = 50;
+const SYS_GETSOCKNAME: u64 = 51;
+const SYS_GETPEERNAME: u64 = 52;
+const SYS_SOCKETPAIR: u64 = 53;
+const SYS_SETSOCKOPT: u64 = 54;
+const SYS_GETSOCKOPT: u64 = 55;
+const SYS_ACCEPT4: u64 = 288;
+const SYS_RECVMMSG: u64 = 299;
+const SYS_SENDMMSG: u64 = 307;
 const SYS_POLL: u64 = 7;
 const SYS_SELECT: u64 = 23;
 const SYS_EPOLL_CREATE: u64 = 213;
@@ -233,7 +264,14 @@ pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
 /// A syscall mais os efeitos que o kernel faz na volta.
 fn chama(nr: u64, a: [u64; 6]) -> i64 {
     let ret = dispatch_nr(nr, a);
-    if ret == -errno::EPIPE && matches!(nr, SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_SENDFILE) {
+    const MSG_NOSIGNAL: u64 = 0x4000;
+    let gera_sigpipe = match nr {
+        SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_SENDFILE => true,
+        SYS_SENDTO | SYS_SENDMMSG => a[3] & MSG_NOSIGNAL == 0,
+        SYS_SENDMSG => a[2] & MSG_NOSIGNAL == 0,
+        _ => false,
+    };
+    if ret == -errno::EPIPE && gera_sigpipe {
         sinais::envia(sinais::SIGPIPE);
     }
     sinais::entrega();
@@ -268,6 +306,24 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_RT_SIGPENDING => sinais::rt_sigpending(a[0]),
         SYS_RT_SIGSUSPEND => sinais::suspende(Some(a[0])),
         SYS_PAUSE => sinais::suspende(None),
+        SYS_SOCKET => rede::socket(a[0], a[1], a[2]),
+        SYS_SOCKETPAIR => rede::socketpair(a[0], a[1], a[2], a[3]),
+        SYS_BIND => rede::bind(a[0], a[1], a[2]),
+        SYS_CONNECT => rede::connect(a[0], a[1], a[2]),
+        SYS_LISTEN => rede::listen(a[0], a[1]),
+        SYS_ACCEPT => rede::accept(a[0], a[1], a[2], 0),
+        SYS_ACCEPT4 => rede::accept(a[0], a[1], a[2], a[3]),
+        SYS_SHUTDOWN => rede::shutdown(a[0], a[1]),
+        SYS_GETSOCKNAME => rede::getsockname(a[0], a[1], a[2]),
+        SYS_GETPEERNAME => rede::getpeername(a[0], a[1], a[2]),
+        SYS_SENDTO => rede::sendto(a[0], a[1], a[2], a[3], a[4], a[5]),
+        SYS_RECVFROM => rede::recvfrom(a[0], a[1], a[2], a[3], a[4], a[5]),
+        SYS_SENDMSG => rede::sendmsg(a[0], a[1], a[2]),
+        SYS_RECVMSG => rede::recvmsg(a[0], a[1], a[2]),
+        SYS_SENDMMSG => rede::sendmmsg(a[0], a[1], a[2], a[3]),
+        SYS_RECVMMSG => rede::recvmmsg(a[0], a[1], a[2], a[3]),
+        SYS_SETSOCKOPT => rede::setsockopt(a[0], a[1], a[2], a[3], a[4]),
+        SYS_GETSOCKOPT => rede::getsockopt(a[0], a[1], a[2], a[3], a[4]),
         SYS_POLL => espera::poll(a[0], a[1], a[2]),
         SYS_PPOLL => espera::ppoll(a[0], a[1], a[2], a[3]),
         SYS_SELECT => espera::select(a[0], a[1], a[2], a[3], a[4]),
@@ -316,7 +372,7 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_UNLINKAT => fs::unlinkat(a[0], a[1], a[2]),
         SYS_MPROTECT => mm::mprotect(a[0], a[1], a[2]),
         SYS_WRITEV => io::writev(a[0], a[1], a[2]),
-        SYS_IOCTL => fs::ioctl(a[0]),
+        SYS_IOCTL => fs::ioctl(a[0], a[1], a[2]),
         SYS_GETPID => proc::getpid(),
         SYS_GETPPID => proc::getppid(),
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => proc::zero_id(),

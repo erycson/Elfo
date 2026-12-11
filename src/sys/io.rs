@@ -65,6 +65,9 @@ fn write_handle(id: u32, data: &[u8]) -> i64 {
 
 /// writev(fd, iov, iovcnt): iov é um array de { base: u64, len: u64 }.
 pub fn writev(fd: u64, iov: u64, cnt: u64) -> i64 {
+    if let Some(s) = files::soquete(fd) {
+        return super::rede::writev(&s, iov, cnt);
+    }
     let mut total = 0i64;
     for i in 0..cnt {
         // SAFETY: o array iov do convidado tem iovcnt entradas de 16 bytes.

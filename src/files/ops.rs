@@ -141,7 +141,7 @@ pub fn stat_guest(guest: &str) -> Result<Stat, i64> {
     if let Some(s) = super::dev_stat(guest) {
         return Ok(s);
     }
-    with(|t| {
+    let r = with(|t| {
         if let Some(key) = ram_key(t, guest) {
             return match t.ram.get(&key) {
                 Some(RamEntry::File(n)) => Ok(n.meta.stat(n.size())),
@@ -152,7 +152,14 @@ pub fn stat_guest(guest: &str) -> Result<Stat, i64> {
         }
         let path = resolve(&t.root, guest)?;
         disco::stat(&path).map_err(|e| io_errno(&e))
-    })
+    });
+    match r {
+        Err(e) if e == -ENOENT => super::etc::gerado(guest).map_or(Err(e), |d| {
+            let ino = super::ident(std::path::Path::new(guest));
+            Ok(Stat::simples(S_IFREG | 0o644, d.len() as u64, ino))
+        }),
+        r => r,
+    }
 }
 
 /// stat/lstat/fstatat.
@@ -546,9 +553,13 @@ pub fn truncate_path(path: &str, len: u64) -> Result<(), i64> {
 
 /// mknod: arquivo comum é criado; FIFO e dispositivos dependem de pipes (degraus 11 e 13).
 pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
-    if mode & S_IFMT != 0 && mode & S_IFMT != S_IFREG {
-        return Err(-EPERM);
-    }
+    // S_IFSOCK é o nó criado pelo bind de um socket AF_UNIX.
+    const S_IFSOCK: u32 = 0o140000;
+    let tipo = match mode & S_IFMT {
+        0 | S_IFREG => S_IFREG,
+        S_IFSOCK => S_IFSOCK,
+        _ => return Err(-EPERM),
+    };
     com_caminho(dirfd, path, false, |g| {
         nao_virtual(g)?;
         with(|t| {
@@ -559,14 +570,16 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                 }
                 exige_pai(t, &key)?;
                 let n = RamNode::new();
-                n.meta.muda(|a| a.mode = S_IFREG | perm);
+                n.meta.muda(|a| a.mode = tipo | perm);
                 t.ram.insert(key, RamEntry::File(n));
                 return Ok(());
             }
             let p = resolve(&t.root, g)?;
-            std::fs::File::create_new(p)
-                .map(|_| ())
-                .map_err(|e| io_errno(&e))
+            let f = std::fs::File::create_new(p).map_err(|e| io_errno(&e))?;
+            if tipo == S_IFSOCK {
+                super::disco::grava_modo(&f, tipo | perm).map_err(|e| io_errno(&e))?;
+            }
+            Ok(())
         })
     })
 }

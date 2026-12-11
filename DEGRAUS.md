@@ -19,7 +19,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 10 | Sinais: rt_sigaction/rt_sigprocmask/kill entregues pelo loader (VEH e Ctrl events) | pendente | |
 | 11 | fork, exec, pipe e wait: clone do processo pelo NTDLL, `execve` no mesmo processo | em andamento (falta compartilhar temp FS e travas entre processos) | commit do degrau 11 (ver git log) |
 | 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | feito | commit do degrau 12 (ver git log) |
-| 13 | Sockets e poll: socket/bind/connect/send/recv via Winsock, poll/select via WSAPoll | pendente | |
+| 13 | Sockets e poll: sockets sobre Winsock (AF_INET, AF_INET6, AF_UNIX), poll/select/epoll | feito (falta SCM_RIGHTS e AF_NETLINK, ver nota) | commits do degrau 13 (ver git log) |
 | 14 | mmap com persistência em arquivo: view nativa da seção do arquivo, escrita grava no arquivo (controle de acesso entre processos vem no degrau 11) | feito (parte) | commit do degrau 15 (ver git log) |
 | 15 | mmap MAP_SHARED sobre arquivo em RAM: o mapeamento é a própria seção de paginação (mesma página que read/write), sem arquivo do host | feito (ver nota) | commit do degrau 15 (ver git log) |
 
@@ -32,6 +32,15 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - Sinais básicos, adiantados do degrau 10 porque o `sh` depende deles: `rt_sigaction`, `rt_sigprocmask`, `rt_sigsuspend`, `pause`, `kill`/`tgkill` no próprio processo, `SIGKILL` em filho e `SIGCHLD`. Entrega na volta das syscalls.
 - Teste: `tests/processos.rs` (programa em C e `sh` do busybox).
 - Falta: temp FS em RAM e travas (`flock`, `fcntl`) compartilhados entre pai e filho; sinais entre processos (degrau 10).
+
+### 13: feito (poll, select, epoll e sockets)
+
+- Espera: `poll`, `ppoll`, `select`, `pselect6`, `epoll_*` (com `EPOLLET` e `EPOLLONESHOT`), sobre pipes, sockets, arquivos e console. Relógios e `nanosleep` interrompível por sinal.
+- Sockets sobre Winsock, handle sempre não bloqueante (o bloqueio é o laço do loader, que entrega sinais): `AF_INET`, `AF_INET6` e `AF_UNIX` (stream, dgram e seqpacket), `socketpair`, `accept4`, `sendmsg`/`recvmsg`, `sendmmsg`/`recvmmsg`, opções, `FIONREAD`/`FIONBIO`, `SO_PEERCRED`.
+- `AF_UNIX`: o `bind` cria um nó `S_IFSOCK` na raiz do convidado (disco ou RAM); o endereço real fica em `%TEMP%\elfo-un`. Nomes abstratos pertencem ao socket até ele fechar, mesmo se o processo morrer.
+- Sem `/etc/hosts` e `/etc/resolv.conf` na raiz, o loader os gera com os servidores DNS do host.
+- Teste: `tests/rede.rs` com `fixtures/musl/rede.c` (com e sem trampolins, e com temp FS em RAM).
+- Falta: `SCM_RIGHTS` (passar descritores; devolve `EOPNOTSUPP`), `AF_NETLINK` e ioctls de interface de rede; `SA_RESTART` e interrupção de leitura bloqueante de pipe por sinal (degrau 10).
 
 ### 1 a 2: feito
 - Syscalls por int3 + VEH, fs: emulado para `mov` e ALU (add, sub, and, or, xor, cmp, test).
@@ -159,13 +168,13 @@ Busybox, Python 3.12 e PHP 8.3 rodados no loader; o que apareceu como `ENOSYS` f
 - Sistema: `sysinfo`, `getrusage`, `nanosleep`, prioridade, afinidade, ids (sempre root), grupos de sessão, `wait4` (`ECHILD`, não há filhos).
 - Testes: `tests/arquivos.rs` (disco e RAM) com `fixtures/musl/arquivos.c`.
 - Limitações: `flock` em conflito bloqueante sobre arquivo em RAM encerra o loader; travas `fcntl` não valem entre processos do loader; `mknod` só cria arquivo comum (FIFO dá `EPERM`); `alarm`/`setitimer` dependem de sinais (degrau 10).
-- Ainda sem implementação: `pipe`, `poll`, `select`, `epoll` (degraus 11 e 13), threads (9), sinais (10), `fork`/`exec` (11), sockets (13).
+- Ainda sem implementação: threads (9) e sinais completos (10).
 
 ### Requisitos de fork e sockets (valem para os degraus 11 e 13)
 
 - O descritor do Linux é uma referência a uma descrição de arquivo, com cursor e flags compartilhados. Fork duplica a tabela de descritores e compartilha as descrições. Isso já vale para arquivo em RAM, onde o cursor é um `Arc` compartilhado.
 - Socket segue o mesmo modelo. A tabela de descrições fica na memória do loader, com contagem de referências. Fork duplica a referência; o handle do Windows vai para o processo filho por duplicação (`NtDuplicateObject`) ou `WSADuplicateSocket`. Fechar de um lado não derruba a conexão do outro enquanto houver referência.
-- Isso só entra quando fork ou socket forem implementados. Não há código agora.
+- Implementado: o filho do `fork` herda a tabela e os handles; o socket clonado aceita conexões no filho (`tests/rede.rs`).
 
 ### 7: pendente (só desenho, sem formato fixo)
 Objetivo: rodar uma aplicação Linux pronta (imagem Alpine ou Distroless) direto no Windows, sem WSL nem VM. O Elfo já faz isso porque traduz as syscalls no próprio processo; o degrau 7 só define como a aplicação é empacotada.

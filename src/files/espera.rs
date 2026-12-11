@@ -49,6 +49,7 @@ fn de(e: &Fd) -> u32 {
         } => pipe::pronto_leitura(f.as_raw_handle()),
         Fd::Pipe { f, .. } => pipe::pronto_escrita(f.as_raw_handle()),
         Fd::Stdin => pipe::pronto_entrada(),
+        Fd::Soquete(s) => s.pronto(),
         Fd::Stdout | Fd::Stderr => ESCRITA,
         // Um epoll dentro de outro: o conjunto de dentro não é percorrido aqui.
         Fd::Epoll(_) => 0,

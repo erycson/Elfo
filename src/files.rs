@@ -6,7 +6,9 @@
 mod disco;
 mod meta;
 pub mod ops;
+pub mod soquete;
 pub mod espera;
+mod etc;
 mod pipe;
 mod trava;
 
@@ -74,6 +76,7 @@ pub enum Fd {
         sem_espera: Arc<AtomicBool>,
         ino: u64,
     },
+    Soquete(Arc<soquete::Soquete>),
     /// Conjunto de um epoll.
     Epoll(espera::Conjunto),
     Stdin,
@@ -409,7 +412,7 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
     if let Some(r) = abre_dispositivo(guest, flags) {
         return r;
     }
-    with(|t| {
+    let r = with(|t| {
         let perm = mode & 0o7777 & !t.umask;
         if let Some(key) = ram_key(t, guest) {
             return open_ram(t, &key, flags, perm);
@@ -456,7 +459,20 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
             }
             Err(e) => io_errno(&e),
         }
-    })
+    });
+    match etc::gerado(guest) {
+        Some(data) if r == -crate::sys::errno::ENOENT && flags & O_ACCMODE == 0 => with(|t| {
+            install(
+                &mut t.fds,
+                Fd::Mem {
+                    data,
+                    pos: 0,
+                    name: nome_guest(guest),
+                },
+            )
+        }),
+        _ => r,
+    }
 }
 
 /// Abre um arquivo do disco; o que for criado recebe o modo pedido.
@@ -700,12 +716,26 @@ pub fn fecha_no_exec() {
     });
 }
 
+/// FIONREAD: bytes que uma leitura entrega sem esperar (pipes e sockets).
+pub fn disponivel(fd: u64) -> Result<u32, i64> {
+    if let Some(s) = soquete(fd) {
+        return s.disponivel();
+    }
+    with_fd(fd, |entry| match entry {
+        Fd::Pipe { f, .. } => Ok(pipe::disponivel(std::os::windows::io::AsRawHandle::as_raw_handle(f)).unwrap_or(0)),
+        _ => Err(-crate::sys::errno::ENOTTY),
+    })?
+}
+
 /// F_SETFL: só O_APPEND e O_NONBLOCK mudam depois de aberto.
 pub fn setfl(fd: u64, flags: u64) -> i64 {
     with_fd(fd, |entry| match entry {
         Fd::Pipe { sem_espera, .. } => {
             sem_espera.store(flags & O_NONBLOCK != 0, Ordering::Relaxed);
         }
+        Fd::Soquete(s) => s
+            .sem_espera
+            .store(flags & O_NONBLOCK != 0, Ordering::Relaxed),
         Fd::Ram { append, .. } => *append = flags & O_APPEND != 0,
         _ => {}
     })
@@ -720,8 +750,46 @@ pub fn with_fd<T>(fd: u64, f: impl FnOnce(&mut Fd) -> T) -> Result<T, i64> {
     })
 }
 
+/// O socket de `fd`, se for um. Quem o usa não segura a tabela de descritores enquanto espera.
+pub fn soquete(fd: u64) -> Option<Arc<soquete::Soquete>> {
+    with_fd(fd, |entry| match entry {
+        Fd::Soquete(s) => Some(Arc::clone(s)),
+        _ => None,
+    })
+    .ok()
+    .flatten()
+}
+
+pub fn instala_soquete(s: Arc<soquete::Soquete>, cloexec: bool) -> i64 {
+    with(|t| {
+        let fd = install(&mut t.fds, Fd::Soquete(s));
+        if fd >= 0 {
+            if cloexec {
+                t.cloexec.insert(fd as usize);
+            } else {
+                t.cloexec.remove(&(fd as usize));
+            }
+        }
+        fd
+    })
+}
+
+/// Na saída do processo: fecha os sockets, para o outro lado ver o fim e não uma queda.
+pub fn fecha_soquetes() {
+    with(|t| {
+        for slot in &mut t.fds {
+            if matches!(slot, Some(Fd::Soquete(_))) {
+                *slot = None;
+            }
+        }
+    });
+}
+
 /// read(fd, buf, n).
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
+    if let Some(s) = soquete(fd) {
+        return s.recv(buf, 0).map_or_else(|e| e, |r| r.0 as i64);
+    }
     with_fd(fd, |entry| match entry {
         Fd::Stdin => pipe::le_entrada(buf),
         Fd::Pipe {
@@ -771,6 +839,9 @@ fn escreve_dispositivo(dev: Dev, len: usize) -> Result<usize, i64> {
 
 /// write(fd, data) para arquivos (stdout/stderr são tratados em sys::io).
 pub fn write(fd: u64, data: &[u8]) -> i64 {
+    if let Some(s) = soquete(fd) {
+        return s.send(data, 0, None).map_or_else(|e| e, |n| n as i64);
+    }
     with_fd(fd, |entry| match entry {
         Fd::Pipe {
             f, escrita: true, ..
@@ -946,6 +1017,7 @@ fn nome_de(e: &Fd) -> String {
         Fd::Stderr => "/dev/stderr".into(),
         Fd::Pipe { ino, .. } => format!("pipe:[{ino}]"),
         Fd::Epoll(_) => "anon_inode:[eventpoll]".into(),
+        Fd::Soquete(s) => format!("socket:[{}]", s.ino),
         Fd::File { name, .. }
         | Fd::Dir { name, .. }
         | Fd::Ram { name, .. }
@@ -1077,6 +1149,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         )),
         Fd::Dir { name, .. } | Fd::Dev { name, .. } => Onde::Caminho(name.clone()),
         Fd::Epoll(_) => Onde::Pronto(Stat::simples(0o600, 0, 4)),
+        Fd::Soquete(s) => Onde::Pronto(Stat::simples(0o140_777, 0, s.ino)),
         Fd::Pipe { ino, .. } => Onde::Pronto(Stat::simples(S_IFIFO | 0o600, 0, *ino)),
         Fd::Stdin => Onde::Pronto(pipe::stat_padrao(STD_INPUT_HANDLE, 1)),
         Fd::Stdout => Onde::Pronto(pipe::stat_padrao(STD_OUTPUT_HANDLE, 2)),
@@ -1346,6 +1419,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             name: name.clone(),
         },
         Fd::Epoll(c) => Fd::Epoll(Arc::clone(c)),
+        Fd::Soquete(s) => Fd::Soquete(Arc::clone(s)),
         Fd::Dev { dev, name } => Fd::Dev {
             dev: *dev,
             name: name.clone(),
@@ -1434,6 +1508,7 @@ pub fn console_of(fd: u64) -> Option<u32> {
 /// Flags de acesso para F_GETFL.
 pub fn getfl(fd: u64) -> Result<u64, i64> {
     with_fd(fd, |entry| {
+        let mut livre = false;
         let (r, w, a) = match entry {
             Fd::File {
                 readable,
@@ -1447,7 +1522,18 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
                 append,
                 ..
             } => (*readable, *writable, *append),
-            Fd::Pipe { escrita, .. } => (!*escrita, *escrita, false),
+            Fd::Pipe {
+                escrita,
+                sem_espera,
+                ..
+            } => {
+                livre = sem_espera.load(Ordering::Relaxed);
+                (!*escrita, *escrita, false)
+            }
+            Fd::Soquete(s) => {
+                livre = s.sem_espera.load(Ordering::Relaxed);
+                (true, true, false)
+            }
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
             Fd::Stdout | Fd::Stderr | Fd::Dev { .. } | Fd::Epoll(_) => (true, true, false),
         };
@@ -1456,7 +1542,7 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
             (false, true) => O_WRONLY,
             _ => 0,
         };
-        acc | if a { O_APPEND } else { 0 }
+        acc | if a { O_APPEND } else { 0 } | if livre { O_NONBLOCK } else { 0 }
     })
 }
 

@@ -30,6 +30,11 @@ const CAPACIDADE: u32 = 64 << 10;
 
 static NUMERO: AtomicU64 = AtomicU64::new(1);
 
+/// Número de inode de pipes e sockets.
+pub fn novo_ino() -> u64 {
+    u64::from(std::process::id()) << 32 | NUMERO.fetch_add(1, Ordering::Relaxed)
+}
+
 /// pipe2: devolve (descritor de leitura, descritor de escrita).
 pub fn cria_pipe(flags: u64) -> Result<(u64, u64), i64> {
     if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
@@ -48,7 +53,7 @@ pub fn cria_pipe(flags: u64) -> Result<(u64, u64), i64> {
         )
     };
     // Os pids diferem entre os processos: o número é único em toda a árvore.
-    let ino = u64::from(std::process::id()) << 32 | NUMERO.fetch_add(1, Ordering::Relaxed);
+    let ino = novo_ino();
     let ponta = |f, escrita| Fd::Pipe {
         f,
         escrita,
@@ -77,7 +82,7 @@ pub fn cria_pipe(flags: u64) -> Result<(u64, u64), i64> {
 }
 
 /// Bytes esperando no pipe; `None` se não há mais quem escreva (ou não é um pipe).
-fn disponivel(h: HANDLE) -> Option<u32> {
+pub fn disponivel(h: HANDLE) -> Option<u32> {
     let mut n = 0;
     // SAFETY: handle válido; só o total disponível é pedido.
     let ok = unsafe {

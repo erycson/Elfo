@@ -1,6 +1,6 @@
 //! Syscalls de arquivo: abrir, ler, `stat`, diretórios, nomes, atributos e tempos.
 
-use super::errno::{EACCES, EBADF, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE};
+use super::errno::{EACCES, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE};
 use super::io;
 use crate::files::ops::{self, AT_FDCWD, Muda};
 use crate::files::{self, S_IFMT, S_IFREG, Stat, Tempo};
@@ -120,6 +120,9 @@ pub fn read(fd: u64, buf: u64, count: u64) -> i64 {
 
 /// readv(fd, iov, cnt): lê em cada bloco do vetor, parando na primeira leitura curta.
 pub fn readv(fd: u64, iov: u64, cnt: u64) -> i64 {
+    if let Some(s) = files::soquete(fd) {
+        return super::rede::readv(&s, iov, cnt);
+    }
     let mut total = 0i64;
     for i in 0..cnt {
         // SAFETY: o array iov do convidado tem cnt entradas de 16 bytes (base, len).
@@ -571,10 +574,31 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
 }
 
 /// ioctl: nenhum descritor é um terminal por enquanto.
-pub fn ioctl(fd: u64) -> i64 {
-    if files::getfl(fd).is_err() {
-        -EBADF
-    } else {
-        -ENOTTY
+pub fn ioctl(fd: u64, pedido: u64, arg: u64) -> i64 {
+    const FIONREAD: u64 = 0x541B;
+    const FIONBIO: u64 = 0x5421;
+    let flags = match files::getfl(fd) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    if !matches!(pedido, FIONREAD | FIONBIO) {
+        return -ENOTTY;
+    }
+    if arg == 0 {
+        return -EFAULT;
+    }
+    if pedido == FIONBIO {
+        // SAFETY: int do convidado.
+        let liga = unsafe { mem::read(arg, 4) } != 0;
+        let livre = if liga { files::O_NONBLOCK } else { 0 };
+        return files::setfl(fd, flags & !files::O_NONBLOCK | livre);
+    }
+    match files::disponivel(fd) {
+        Ok(n) => {
+            // SAFETY: int do convidado.
+            unsafe { mem::write(arg, 4, u64::from(n)) };
+            0
+        }
+        Err(e) => e,
     }
 }
