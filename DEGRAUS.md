@@ -259,3 +259,8 @@ Leitura: em RAM, o Elfo fica na frente do Kiri em I/O. Em disco, o custo é o NT
 ## FIFO
 
 `mkfifo`/`mknod(S_IFIFO)` no disco e no temp FS. O anel de 64 KiB e as contagens de leitores e escritores por processo ficam na memória comum (`src/files/fifo.rs`), então vale entre processos sem parentesco. `open` com encontro (leitor espera escritor e vice-versa), `O_NONBLOCK` (ENXIO, EAGAIN), EOF sem escritor, `EPIPE`/SIGPIPE sem leitor, escrita atômica até `PIPE_BUF`, poll/epoll, `FIONREAD`, `SCM_RIGHTS`. Um processo morto sem avisar deixa de contar assim que sai da árvore. Teste: `tests/fifo.rs`.
+
+## chroot
+
+`chroot(2)` troca a raiz do convidado (`Table::jail`). Por dentro circulam caminhos completos; o `..` e os links absolutos não passam da raiz (`ops::percorre`), `getcwd` e `/proc/self/fd` mostram o caminho sem ela e o filho do fork herda. Como no Linux sem montagens, `/proc` e `/dev` não aparecem dentro da jaula a menos que existam nela. Teste: `tests/chroot.rs`.
+

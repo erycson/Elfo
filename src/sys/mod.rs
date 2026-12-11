@@ -144,6 +144,7 @@ const SYS_FSYNC: u64 = 74;
 const SYS_FDATASYNC: u64 = 75;
 const SYS_TRUNCATE: u64 = 76;
 const SYS_CHDIR: u64 = 80;
+const SYS_CHROOT: u64 = 161;
 const SYS_FCHDIR: u64 = 81;
 const SYS_RENAME: u64 = 82;
 const SYS_MKDIR: u64 = 83;
@@ -482,6 +483,7 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SYNC => 0,
         SYS_TRUNCATE => fs::truncate(a[0], a[1]),
         SYS_CHDIR => fs::chdir(a[0]),
+        SYS_CHROOT => fs::chroot(a[0]),
         SYS_FCHDIR => fs::fchdir(a[0]),
         SYS_RENAME => fs::renameat2(AT_FDCWD, a[0], AT_FDCWD, a[1], 0),
         SYS_RENAMEAT => fs::renameat2(a[0], a[1], a[2], a[3], 0),

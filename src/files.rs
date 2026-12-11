@@ -147,6 +147,9 @@ struct Table {
     /// Temp FS, pela chave do caminho do convidado normalizado.
     ram: Espaco,
     cwd: String,
+    /// Raiz do `chroot`, como caminho do convidado sem a barra final ("" = sem chroot). Os
+    /// caminhos que circulam por dentro são sempre os completos; só o convidado os vê sem ela.
+    jail: String,
     umask: u32,
     /// Descritores com FD_CLOEXEC: fechados no execve.
     cloexec: BTreeSet<usize>,
@@ -166,6 +169,7 @@ fn nova_tabela(root: PathBuf, tmpfs: &[String]) -> Table {
         tmpfs,
         ram,
         cwd: "/".to_string(),
+        jail: String::new(),
         umask: 0o022,
         cloexec: BTreeSet::new(),
     }
@@ -206,6 +210,22 @@ fn norm(guest: &str) -> Option<String> {
         out.push('/');
     }
     Some(out)
+}
+
+impl Table {
+    /// O caminho como o convidado o vê: sem a raiz do `chroot`.
+    fn fora_da_raiz(&self, global: &str) -> String {
+        if self.jail.is_empty() {
+            return global.to_string();
+        }
+        match global.strip_prefix(self.jail.as_str()) {
+            Some("") => "/".to_string(),
+            Some(resto) if resto.starts_with('/') => resto.to_string(),
+            // Fora da raiz (o diretório corrente de antes do chroot): como o Linux mostra.
+            _ if global.starts_with('/') => format!("(unreachable){global}"),
+            _ => global.to_string(),
+        }
+    }
 }
 
 /// Chave em RAM se `guest` está em um prefixo configurado; None se é do disco.
@@ -1357,7 +1377,7 @@ fn nome_de(e: &Fd) -> String {
 /// Nome do convidado do descritor `n`; None se ele não estiver aberto.
 pub fn fd_guest_name(n: u64) -> Option<String> {
     with(|t| match t.fds.get(n as usize) {
-        Some(Some(e)) => Some(nome_de(e)),
+        Some(Some(e)) => Some(t.fora_da_raiz(&nome_de(e))),
         _ => None,
     })
 }

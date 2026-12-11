@@ -290,6 +290,10 @@ pub fn chdir(path: u64) -> i64 {
     com_path(path, ops::chdir)
 }
 
+pub fn chroot(path: u64) -> i64 {
+    com_path(path, ops::chroot)
+}
+
 pub fn fchdir(fd: u64) -> i64 {
     ret(ops::fchdir(fd))
 }

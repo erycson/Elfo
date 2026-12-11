@@ -40,6 +40,14 @@ fn percorre(
     if path.is_empty() {
         return Err(-ENOENT);
     }
+    // Dentro de um `chroot` a raiz é o diretório da jaula: o ".." não passa dela, e um caminho
+    // ou link absoluto recomeça nela.
+    let jaula: Vec<String> = t
+        .jail
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .collect();
     let junto = if path.starts_with('/') {
         path.to_string()
     } else {
@@ -47,13 +55,19 @@ fn percorre(
     };
     let olha_disco = tudo || junto.split('/').any(|c| c == "..");
     let mut fila: Vec<String> = junto.split('/').rev().map(str::to_string).collect();
-    let mut feito: Vec<String> = Vec::new();
+    let mut feito: Vec<String> = if path.starts_with('/') {
+        jaula.clone()
+    } else {
+        Vec::new()
+    };
     let mut links = 0;
     while let Some(c) = fila.pop() {
         match c.as_str() {
             "" | "." => {}
             ".." => {
-                feito.pop();
+                if feito != jaula {
+                    feito.pop();
+                }
             }
             _ => {
                 feito.push(c);
@@ -72,7 +86,7 @@ fn percorre(
                     }
                     feito.pop();
                     if alvo.starts_with('/') {
-                        feito.clear();
+                        feito.clone_from(&jaula);
                     }
                     fila.extend(alvo.split('/').rev().map(str::to_string));
                 }
@@ -511,7 +525,20 @@ pub fn fchdir(fd: u64) -> Result<(), i64> {
 }
 
 pub fn cwd() -> String {
-    with(|t| t.cwd.clone())
+    with(|t| t.fora_da_raiz(&t.cwd))
+}
+
+/// chroot(path): a raiz do convidado passa a ser o diretório `path`.
+pub fn chroot(path: &str) -> Result<(), i64> {
+    let destino = com_caminho(AT_FDCWD, path, true, |g| {
+        if stat_guest(g)?.eh_dir() {
+            Ok(g.to_string())
+        } else {
+            Err(-ENOTDIR)
+        }
+    })?;
+    with(|t| t.jail = destino.trim_end_matches('/').to_string());
+    Ok(())
 }
 
 /// Troca a máscara de criação e devolve a anterior.
