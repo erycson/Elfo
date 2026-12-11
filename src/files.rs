@@ -385,9 +385,20 @@ pub fn info_do_host(path: &Path) -> io::Result<(u32, Option<String>)> {
 }
 
 /// Põe uma entrada no espaço de nomes em RAM (a camada da imagem). Os pais já existem.
-pub fn semeia(caminho: &str, mode: u32, dados: &[u8], alvo: Option<&str>) -> Result<(), String> {
+pub fn semeia(
+    caminho: &str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    dados: &[u8],
+    alvo: Option<&str>,
+) -> Result<(), String> {
     let key = norm(caminho).ok_or_else(|| format!("caminho invalido na imagem: {caminho}"))?;
     let no = RamNode::novo(mode);
+    no.meta.muda(|a| {
+        a.uid = uid;
+        a.gid = gid;
+    });
     let entrada = match mode & S_IFMT {
         S_IFDIR => RamEntry::Dir(no),
         S_IFLNK => {

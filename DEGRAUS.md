@@ -12,7 +12,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 4 | Python, depois PHP | feito | commit do degrau 4 (ver git log) |
 | 5 | AppContainer + Job Object | feito (AppContainer opt-in, ver nota) | commit do degrau 5 (ver git log) |
 | 6 | Trampolines para read/write/futex (quentes) | feito (ganho pequeno, ver nota) | commit do degrau 6 (ver git log) |
-| 7 | Imagem abstrata (rootfs + manifesto + volumes + build em arquivo único) | feito | `loader build` / `loader run`, `src/imagem.rs`, `tests/imagem.rs` |
+| 7 | Imagem OCI (rootfs + Compose + volumes + build em arquivo único) | feito | `loader build` / `loader run`, `src/imagem.rs`, `tests/imagem.rs` |
 | 8 | I/O direto no Windows: open sem stat prévio, fstat sem clonar caminho, inode guardado na abertura | feito | b521777 |
 | 8b | Parâmetro ELFO_TMPFS: prefixos do convidado em RAM, para comparar com tmpfs do Kiri | feito | commit do 8b (ver git log) |
 | 9 | Threads reais: clone(CLONE_THREAD) em thread do Windows, futex nativo, base de fs por thread no TEB | feito (ver nota) | commit do degrau 9 (ver git log) |
@@ -212,19 +212,21 @@ Busybox, Python 3.12 e PHP 8.3 rodados no loader; o que apareceu como `ENOSYS` f
 ### 7: feito (imagem em arquivo único)
 
 ```
-loader build <rootfs> <compose.yml> -o app.elfo
-loader run app.elfo [args...]
+loader build <rootfs> <compose.yml> -o app.tar
+loader run app.tar [-f compose.yml] [args...]
+loader run -f compose.yml [args...]      # a imagem vem de `image:` (relativa ao Compose)
 ```
 
-- **Imagem:** um arquivo com a magia `ELFOIMG1`, o manifesto e as entradas do rootfs (diretório, arquivo, link; modo e dados). Formato em `src/imagem.rs`. Não segue o formato do Docker.
+- **Imagem = OCI/distroless** (`src/imagem.rs`, `src/tar.rs`, `src/json.rs`, `src/sha256.rs`): um tar com `oci-layout`, `index.json`, `blobs/sha256/*` (config, manifesto, uma camada sem compressão) e o `manifest.json` do `docker save`. SHA-256 pelo BCrypt do Windows; o digest de cada blob é conferido na leitura. `run` lê também imagens do `docker save` e OCI de várias camadas (whiteouts `.wh.*` e `.wh..wh..opq`, hardlinks, nomes longos pax/GNU, índice multi-arquitetura linux/amd64). **Camada comprimida (gzip/zstd) dá erro claro**; inflate, `pull` e `load` ficam para depois, e `Dockerfile` também. A compatibilidade do arquivo gerado com `docker load` não foi testada.
+- **O que a imagem leva:** rootfs mais `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User` (do Compose do `build`). Volumes, limites e portas vêm do Compose de execução, como no Docker. Mescla: o Compose vence; trocar `entrypoint` descarta o `Cmd` da imagem; `environment` por chave.
 - **Camada:** ao executar, o rootfs inteiro vira arquivos em RAM (a raiz `/` é um prefixo de temp FS). O convidado escreve nele à vontade e nada vai para o disco nem para o arquivo da imagem; tudo some na saída, como a camada gravável de um container. O programa e o interpretador (`PT_INTERP`) são lidos dessa camada, não do host. O ambiente é só o do manifesto (mais o básico de um login root); nada do Windows vaza.
-- **Volumes:** `volume = /caminho "C:\pasta" [ro|rw]`. A tabela de arquivos consulta os volumes antes de qualquer outro caminho; o volume tem precedência sobre a camada e a escrita vai para o host de verdade. Em `ro`, abrir para escrita, criar, remover, renomear, `mkdir`, `chmod` etc. dão `EROFS`. O ponto de montagem aparece na listagem do pai.
+- **Volumes (no Compose de execução):** `origem:destino[:ro]`; caminho relativo vale a partir da pasta do Compose. A tabela de arquivos consulta os volumes antes de qualquer outro caminho; o volume tem precedência sobre a camada e a escrita vai para o host de verdade. Em `ro`, abrir para escrita, criar, remover, renomear, `mkdir`, `chmod` etc. dão `EROFS`. O ponto de montagem aparece na listagem do pai.
 - **Manifesto = arquivo do Docker Compose** (`src/yaml.rs` lê o subconjunto de YAML; `src/compose.rs` mapeia um serviço). Chaves do Compose, em inglês: `image`, `entrypoint`, `command` (texto ou lista; os argumentos de `run` o substituem), `working_dir`, `environment` (mapa ou lista), `user`, `volumes` (curta `origem:destino[:ro]`, com unidade do Windows, e longa `type/source/target/read_only`), `tmpfs`, `mem_limit`, `pids_limit`, `ports`. Chave não tratada dá erro, nunca é ignorada. Um serviço por arquivo; volume nomeado ainda não existe (use caminho do host).
 - **Avisos (o Elfo não aplica):** `user` diferente de root roda como root e avisa; `ports: "8080:80"` vale a porta do convidado e avisa (isolamento de rede fica pendente: vários servidores no mesmo IP, redes internas e externas).
 - **Extensão Elfo (não existe no Compose):** `cache` no volume (`direct`, tamanho, ou `{size, storage: file|ram, path}`). Já é lido, mas ainda grava direto e avisa; a implementação vem no degrau do cache.
 - **Limites:** valem pelo Job Object. Com `mem_limit` e `pids_limit` o loader se relança dentro do Job (`ELFO_LIMIT_MEMORY`, `ELFO_LIMIT_PROCESSES`), sem mexer em ACL.
 - Fora do modo imagem nada mudou: `loader <programa>` com `ELFO_ROOT` e `ELFO_TMPFS` continua como antes.
-- Teste: `tests/imagem.rs` (build e run, volumes rw e ro, env, workdir, cmd padrão, busybox dinâmico com `ld-musl` vindo da camada, recusa de imagem e manifesto inválidos).
+- Teste: `tests/imagem.rs` (build e run em OCI, Compose de execução com `image:` relativa, volumes rw e ro, env, workdir, Cmd da imagem e troca por `command`, busybox dinâmico com `ld-musl` vindo da camada, recusa de imagem, manifesto e digest inválidos) e unitários em `src/imagem.rs` (camadas, whiteouts, mescla) e `src/tar.rs`.
 
 ### Benchmark PHP: Elfo x Kiri (pós degrau 8b)
 Mesmo binário nos dois lados: `php83` 8.3.36 da fixture do Alpine. Elfo roda direto no Windows (release). Kiri roda o mesmo binário com `chroot` dentro de um container `alpine` (kernel WSL2 do Kiri). Mediana de 3 execuções; tempo interno do PHP em ms, exceto startup.

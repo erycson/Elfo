@@ -11,6 +11,7 @@ mod fsemu;
 mod futex;
 mod image;
 mod imagem;
+mod json;
 mod loader;
 mod mem;
 mod mm;
@@ -20,12 +21,14 @@ mod ram;
 mod regs;
 mod rewrite;
 mod sandbox;
+mod sha256;
 mod section;
 mod sinais;
 mod sites;
 mod stack;
 mod sys;
 mod sysv;
+mod tar;
 mod threads;
 mod trace;
 mod veh;
@@ -39,7 +42,7 @@ use std::process::exit;
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(program) = args.first() else {
-        eprintln!("uso: loader <programa> [args...] | build <rootfs> <manifesto> -o <imagem> | run <imagem> [args...]");
+        eprintln!("uso: loader <programa> [args...] | build <rootfs> <compose.yml> -o <imagem> | run <imagem> [-f compose.yml] [args...]");
         exit(2);
     };
     // `build` e `run` são subcomandos só quando o primeiro argumento não é um arquivo.
@@ -47,11 +50,7 @@ fn main() {
         exit(comando_build(&args[1..]));
     }
     let imagem = if program == "run" && !Path::new(program).is_file() {
-        let Some(caminho) = args.get(1) else {
-            eprintln!("uso: loader run <imagem> [args...]");
-            exit(2);
-        };
-        match imagem::le(Path::new(caminho)) {
+        match imagem::prepara(&args[1..]) {
             Ok(i) => Some(i),
             Err(e) => {
                 eprintln!("[loader] {e}");
@@ -61,14 +60,14 @@ fn main() {
     } else {
         None
     };
-    if let Some(m) = imagem.as_ref().map(|i| &i.manifesto)
+    if let Some((_, m, _)) = imagem.as_ref()
         && env::var_os(sandbox::VAR_CHILD).is_none()
     {
         for a in &m.avisos {
             eprintln!("[loader] aviso: {a}");
         }
     }
-    if let Some(m) = imagem.as_ref().map(|i| &i.manifesto)
+    if let Some((_, m, _)) = imagem.as_ref()
         && env::var_os(sandbox::VAR_CHILD).is_none()
         && (m.memoria.is_some() || m.processos.is_some())
     {
@@ -100,7 +99,7 @@ fn main() {
     }
     // `run` só retorna em erro (Ok carrega Infallible), então o único caso é Err.
     let Err(e) = match &imagem {
-        Some(img) => loader::run_imagem(img, &args[2..]),
+        Some((img, m, extra)) => loader::run_imagem(img, m, extra),
         None => loader::run(Path::new(program), &args),
     };
     eprintln!("[loader] {e}");
@@ -110,11 +109,11 @@ fn main() {
 /// `build <rootfs> <manifesto> -o <saida>`.
 fn comando_build(a: &[String]) -> i32 {
     let [rootfs, manifesto, o, saida] = a else {
-        eprintln!("uso: loader build <rootfs> <manifesto> -o <imagem>");
+        eprintln!("uso: loader build <rootfs> <compose.yml> -o <imagem>");
         return 2;
     };
     if o != "-o" {
-        eprintln!("uso: loader build <rootfs> <manifesto> -o <imagem>");
+        eprintln!("uso: loader build <rootfs> <compose.yml> -o <imagem>");
         return 2;
     }
     let feito = std::fs::read_to_string(manifesto)

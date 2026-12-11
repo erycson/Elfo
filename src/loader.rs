@@ -3,6 +3,7 @@
 
 use crate::elf::{self, Elf, PF_R, PF_W, PF_X};
 use crate::exec::Programa;
+use crate::compose::Manifesto;
 use crate::imagem::Imagem;
 use crate::procfs;
 use crate::stack::{self, AT_BASE, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM};
@@ -149,11 +150,10 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
 
 /// Executa uma imagem (degrau 7): a camada do rootfs fica em RAM e os volumes apontam para o
 /// host. `extra` substitui o `cmd` do manifesto. Só retorna em erro.
-pub fn run_imagem(img: &Imagem, extra: &[String]) -> Result<Infallible, String> {
+pub fn run_imagem(img: &Imagem, m: &Manifesto, extra: &[String]) -> Result<Infallible, String> {
     mm::init()?;
     files::init(PathBuf::from("."), &["/".to_string()]);
-    img.monta()?;
-    let m = &img.manifesto;
+    img.monta(m)?;
     files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
     let envp = ambiente_do_convidado(m.env.iter().cloned());
     let mut argv = m.argv(extra);

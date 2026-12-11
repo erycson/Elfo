@@ -27,9 +27,14 @@ pub struct VolumeDecl {
 /// Parâmetros da execução de um serviço.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Manifesto {
+    /// `image` do Compose (arquivo da imagem, relativo à pasta do Compose), vazio se não definido.
+    pub imagem: String,
     pub entrypoint: Vec<String>,
     pub cmd: Vec<String>,
+    /// Vazio quando o Compose não define: vale o da imagem (ou `/`).
     pub workdir: String,
+    /// `user` do Compose, vazio se não definido.
+    pub user: String,
     pub env: Vec<(String, String)>,
     pub volumes: Vec<VolumeDecl>,
     /// Pastas só em memória (`tmpfs`).
@@ -320,10 +325,11 @@ fn tmpfs_de(v: &Valor, out: &mut Manifesto) -> Result<(), String> {
 }
 
 fn servico(m: &[(String, Valor)]) -> Result<Manifesto, String> {
-    let mut r = Manifesto { workdir: "/".to_string(), ..Manifesto::default() };
+    let mut r = Manifesto::default();
     for (k, v) in m {
         match k.as_str() {
-            "image" | "container_name" | "hostname" => {
+            "image" => r.imagem = escalar(v, k)?.to_string(),
+            "container_name" | "hostname" => {
                 escalar(v, k)?;
             }
             "entrypoint" => r.entrypoint = comando(v, k)?,
@@ -337,12 +343,7 @@ fn servico(m: &[(String, Valor)]) -> Result<Manifesto, String> {
             }
             "environment" => ambiente(v, &mut r.env)?,
             "user" => {
-                let t = escalar(v, k)?;
-                if !matches!(t, "root" | "0" | "0:0" | "root:root") {
-                    r.avisos.push(format!(
-                        "user {t}: o Elfo roda o convidado como root (uid 0); o programa nao tera a barreira de permissao desse usuario"
-                    ));
-                }
+                r.user = escalar(v, k)?.to_string();
             }
             "volumes" => {
                 let itens = v.lista().ok_or("volumes: esperava uma lista")?;
@@ -375,9 +376,6 @@ fn servico(m: &[(String, Valor)]) -> Result<Manifesto, String> {
             x if x.starts_with("x-") => {}
             outra => return Err(format!("chave do servico ainda nao suportada: {outra}")),
         }
-    }
-    if r.entrypoint.is_empty() && r.cmd.is_empty() {
-        return Err("defina entrypoint ou command".to_string());
     }
     Ok(r)
 }
@@ -437,8 +435,9 @@ mod testes {
         assert_eq!(m.tmpfs, ["/tmp"]);
         assert_eq!(m.memoria, Some(512 << 20));
         assert_eq!(m.processos, Some(8));
-        assert_eq!(m.avisos.len(), 2, "{:?}", m.avisos);
-        assert!(m.avisos[0].contains("nonroot") && m.avisos[1].contains("8080:80"));
+        assert_eq!((m.imagem.as_str(), m.user.as_str()), ("app:1", "nonroot"));
+        assert_eq!(m.avisos.len(), 1, "{:?}", m.avisos);
+        assert!(m.avisos[0].contains("8080:80"));
         assert_eq!(m.argv(&[]), ["/bin/app", "--x", "a", "b c"]);
         assert_eq!(m.argv(&["z".into()]), ["/bin/app", "--x", "z"]);
     }
@@ -468,7 +467,6 @@ mod testes {
             "services:\n  a:\n    command: x\n    volumes:\n      - /h:rel\n",
             "services:\n  a:\n    command: x\n    mem_limit: 0\n",
             "services:\n  a:\n    command: x\n    working_dir: rel\n",
-            "services:\n  a:\n    image: x\n",
             "services:\n  a:\n    command: x\n  b:\n    command: y\n",
             "services:\n  a:\n    command: \"aberta\n",
             "networks: {}\nservices:\n  a:\n    command: x\n",
