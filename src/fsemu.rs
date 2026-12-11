@@ -1,23 +1,33 @@
 //! Emulação de instruções com prefixo `fs:`. No Windows não dá para trocar a base de FS
-//! em modo usuário, então a base do Linux fica aqui e o acesso é refeito pelo VEH.
+//! em modo usuário. A base do Linux fica no TEB do thread atual (`gs:[0x28]`, o campo
+//! ArbitraryUserPointer), então cada thread tem a sua. Os acessos absolutos `fs:[disp]` são
+//! reescritos para ler esse campo (ver rewrite.rs). O VEH só trata as formas que sobram.
 //! Emulados: mov, add, sub, and, or, xor, cmp e test (com flags). O resto gera erro explícito.
 
 use crate::alu::{self, Op};
 use crate::mem;
 use crate::regs;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::arch::asm;
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
-/// Base fs emulada. Um thread só nesta etapa; threads virão com estado por thread.
-static FS_BASE: AtomicU64 = AtomicU64::new(0);
+/// Deslocamento, dentro do TEB (gs:), do campo que guarda a base de fs do Linux.
+pub const TEB_FS_OFF: u32 = 0x28;
 
+/// Grava a base de fs do thread atual no TEB.
 pub fn set_base(addr: u64) {
-    FS_BASE.store(addr, Ordering::Relaxed);
+    // SAFETY: gs aponta para o TEB do thread atual; ArbitraryUserPointer é reservado ao usuário.
+    unsafe { asm!("mov qword ptr gs:[0x28], {}", in(reg) addr, options(nostack, preserves_flags)) };
 }
 
+/// Base de fs do thread atual (lida do TEB).
 pub fn base() -> u64 {
-    FS_BASE.load(Ordering::Relaxed)
+    let v: u64;
+    // SAFETY: leitura do mesmo campo do TEB que `set_base` grava.
+    unsafe {
+        asm!("mov {}, qword ptr gs:[0x28]", out(reg) v, options(nostack, preserves_flags, readonly))
+    };
+    v
 }
 
 /// Executa `ins` (uma instrução com operando fs:) sobre o contexto.

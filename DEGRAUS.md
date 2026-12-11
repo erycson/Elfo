@@ -87,7 +87,7 @@ Referência, PHP 8.4.26 nativo do Windows (não é o mesmo binário): CPU 31 ms,
 
 Conclusão: o Elfo empata em código de usuário e perde em chamadas ao sistema. Os trampolins estão funcionando (syscalls não geram trap, `sys=3` só no startup). O custo está nos acessos `fs:` do musl (`errno` e ponteiro de thread), que ainda são emulados por int3 + VEH, a ~1 µs cada. `getpid` faz ~2 deles e `time()` faz ~4. Com `ELFO_NO_TRAMP=1` o tempo de syscall não muda (496 contra 505 ms), o que confirma que o gargalo não é o caminho de syscall.
 
-Próximo passo sugerido: reescrever acessos absolutos `fs:[disp]` para um bloco TLS simulado dentro da arena, com acesso relativo a RIP (sem trap). Formas indexadas (`fs:[reg+disp]`) exigem tratamento extra. Não iniciado.
+Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs:[0x28]` (ArbitraryUserPointer do TEB, por thread). Os acessos absolutos `fs:[disp]` viram trampolins que carregam essa base num registrador livre, refazem a instrução e restauram o registrador (sem tocar nas flags). Resultado no PHP: zero traps `fs:` nas cargas de CPU, chamadas e syscalls (eram 421 mil em `getmypid`). `getmypid` caiu de 336 ms para 3 ms (Kiri: 15 ms). Formas com base ou índice variável continuam em int3. I/O (208 ms) continua caro: é o próximo gargalo, e o princípio é que `open`/`write`/`close` virem chamadas diretas às APIs de arquivo do Windows.
 
 ## Limitações conhecidas (vale para todos os degraus)
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
