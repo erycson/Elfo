@@ -9,7 +9,11 @@ fn hello_musl_estatico_imprime_e_sai_com_zero() {
         .output()
         .expect("nao consegui executar o loader");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello from musl static!\n", "stderr:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Hello from musl static!\n",
+        "stderr:\n{stderr}"
+    );
     assert_eq!(out.status.code(), Some(0), "stderr:\n{stderr}");
 }
 
@@ -22,6 +26,10 @@ fn acesso_fs_0_via_loader_retorna_self_pointer() {
         .output()
         .expect("nao consegui executar o loader");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "fs0 ok\n", "stderr:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "fs0 ok\n",
+        "stderr:\n{stderr}"
+    );
     assert_eq!(out.status.code(), Some(0), "stderr:\n{stderr}");
 }

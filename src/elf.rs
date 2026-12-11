@@ -30,9 +30,15 @@ fn rd<const N: usize>(d: &[u8], o: u64) -> Result<[u8; N], String> {
         .map(|s| s.try_into().unwrap())
         .ok_or_else(|| format!("arquivo truncado na posicao 0x{o:x}"))
 }
-fn u16at(d: &[u8], o: u64) -> Result<u16, String> { Ok(u16::from_le_bytes(rd(d, o)?)) }
-fn u32at(d: &[u8], o: u64) -> Result<u32, String> { Ok(u32::from_le_bytes(rd(d, o)?)) }
-fn u64at(d: &[u8], o: u64) -> Result<u64, String> { Ok(u64::from_le_bytes(rd(d, o)?)) }
+fn u16at(d: &[u8], o: u64) -> Result<u16, String> {
+    Ok(u16::from_le_bytes(rd(d, o)?))
+}
+fn u32at(d: &[u8], o: u64) -> Result<u32, String> {
+    Ok(u32::from_le_bytes(rd(d, o)?))
+}
+fn u64at(d: &[u8], o: u64) -> Result<u64, String> {
+    Ok(u64::from_le_bytes(rd(d, o)?))
+}
 
 pub fn parse(d: &[u8]) -> Result<Elf, String> {
     if d.len() < 64 || !d.starts_with(b"\x7fELF") {
@@ -47,7 +53,9 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
     let e_type = u16at(d, 16)?;
     let machine = u16at(d, 18)?;
     if machine != 0x3e {
-        return Err(format!("arquitetura e_machine={machine:#x}: so x86-64 (0x3e)"));
+        return Err(format!(
+            "arquitetura e_machine={machine:#x}: so x86-64 (0x3e)"
+        ));
     }
     if e_type != 2 {
         return Err(format!(
@@ -77,14 +85,25 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
                 if filesz > memsz {
                     return Err(format!("segmento em 0x{vaddr:x}: filesz > memsz"));
                 }
-                if offset.checked_add(filesz).is_none_or(|e| e > d.len() as u64) {
+                if offset
+                    .checked_add(filesz)
+                    .is_none_or(|e| e > d.len() as u64)
+                {
                     return Err(format!("segmento em 0x{vaddr:x} passa do fim do arquivo"));
                 }
-                segments.push(Segment { offset, vaddr, filesz, memsz, flags });
+                segments.push(Segment {
+                    offset,
+                    vaddr,
+                    filesz,
+                    memsz,
+                    flags,
+                });
             }
             PT_PHDR => phdr_vaddr = Some(vaddr),
             PT_INTERP => {
-                return Err("binario dinamico (PT_INTERP): ainda nao suportado neste degrau".into())
+                return Err(
+                    "binario dinamico (PT_INTERP): ainda nao suportado neste degrau".into(),
+                );
             }
             _ => {}
         }
@@ -100,5 +119,76 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
             .map(|s| s.vaddr + (phoff - s.offset))
             .ok_or("tabela de program headers fora dos segmentos PT_LOAD")?,
     };
-    Ok(Elf { entry, phdr_vaddr, phnum, segments })
+    Ok(Elf {
+        entry,
+        phdr_vaddr,
+        phnum,
+        segments,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ELF64 mínimo com um program header do tipo `p_type`.
+    fn elf_with(e_type: u16, machine: u16, p_type: u32) -> Vec<u8> {
+        let mut d = vec![0u8; 64 + 56];
+        d[..4].copy_from_slice(b"ELF");
+        d[4] = 2; // ELFCLASS64
+        d[5] = 1; // little-endian
+        d[16..18].copy_from_slice(&e_type.to_le_bytes());
+        d[18..20].copy_from_slice(&machine.to_le_bytes());
+        d[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes()); // e_entry
+        d[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        d[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        d[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let ph = 64;
+        d[ph..ph + 4].copy_from_slice(&p_type.to_le_bytes());
+        d[ph + 4..ph + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+        d[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        d[ph + 16..ph + 24].copy_from_slice(&0x40_0000u64.to_le_bytes()); // p_vaddr
+        d[ph + 32..ph + 40].copy_from_slice(&120u64.to_le_bytes()); // p_filesz
+        d[ph + 40..ph + 48].copy_from_slice(&120u64.to_le_bytes()); // p_memsz
+        d
+    }
+
+    #[test]
+    fn aceita_et_exec_x86_64_com_pt_load() {
+        let elf = parse(&elf_with(2, 0x3e, PT_LOAD)).unwrap();
+        assert_eq!(elf.entry, 0x40_1000);
+        assert_eq!(elf.segments.len(), 1);
+        assert_eq!(elf.segments[0].vaddr, 0x40_0000);
+        assert_eq!(elf.phdr_vaddr, 0x40_0040);
+    }
+
+    #[test]
+    fn rejeita_arquitetura_que_nao_e_x86_64() {
+        let err = parse(&elf_with(2, 0xB7, PT_LOAD)).err().unwrap();
+        assert!(err.contains("x86-64"), "{err}");
+    }
+
+    #[test]
+    fn rejeita_binario_dinamico() {
+        let err = parse(&elf_with(2, 0x3e, PT_INTERP)).err().unwrap();
+        assert!(err.contains("dinamico"), "{err}");
+    }
+
+    #[test]
+    fn rejeita_pie_nesta_etapa() {
+        let err = parse(&elf_with(3, 0x3e, PT_LOAD)).err().unwrap();
+        assert!(err.contains("ET_EXEC"), "{err}");
+    }
+
+    #[test]
+    fn rejeita_arquivo_que_nao_e_elf() {
+        assert!(parse(b"MZ not elf at all, just some bytes padding padding padding padding padding padding padding").is_err());
+    }
+
+    #[test]
+    fn rejeita_segmento_alem_do_fim_do_arquivo() {
+        let mut d = elf_with(2, 0x3e, PT_LOAD);
+        d[64 + 8..64 + 16].copy_from_slice(&10_000u64.to_le_bytes()); // p_offset
+        assert!(parse(&d).is_err());
+    }
 }

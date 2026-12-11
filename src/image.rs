@@ -4,8 +4,8 @@ use crate::elf::{Elf, PF_R, PF_W, PF_X, Segment};
 use std::ffi::c_void;
 use std::ptr;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
 
 /// VirtualAlloc reserva em blocos de 64 KB; o ELF usa páginas de 4 KB.
@@ -15,7 +15,12 @@ const PAGE: u64 = 0x1000;
 /// Faixa [lo, hi) alinhada a 64 KB que cobre todos os segmentos.
 fn span(elf: &Elf) -> (u64, u64) {
     let lo = elf.segments.iter().map(|s| s.vaddr).min().unwrap() & !(GRAN - 1);
-    let hi = elf.segments.iter().map(|s| s.vaddr + s.memsz).max().unwrap();
+    let hi = elf
+        .segments
+        .iter()
+        .map(|s| s.vaddr + s.memsz)
+        .max()
+        .unwrap();
     (lo, (hi + GRAN - 1) & !(GRAN - 1))
 }
 
@@ -24,7 +29,12 @@ fn span(elf: &Elf) -> (u64, u64) {
 pub fn load(elf: &Elf, data: &[u8]) -> Result<(), String> {
     let (lo, hi) = span(elf);
     let p = unsafe {
-        VirtualAlloc(lo as *const c_void, (hi - lo) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        VirtualAlloc(
+            lo as *const c_void,
+            (hi - lo) as usize,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )
     };
     if p as u64 != lo {
         return Err(format!(
@@ -41,9 +51,15 @@ pub fn load(elf: &Elf, data: &[u8]) -> Result<(), String> {
 
 fn seg_bits(flags: u32) -> u8 {
     let mut b = 0;
-    if flags & PF_R != 0 { b |= 1; }
-    if flags & PF_W != 0 { b |= 2; }
-    if flags & PF_X != 0 { b |= 4; }
+    if flags & PF_R != 0 {
+        b |= 1;
+    }
+    if flags & PF_W != 0 {
+        b |= 2;
+    }
+    if flags & PF_X != 0 {
+        b |= 4;
+    }
     b
 }
 
@@ -83,7 +99,10 @@ pub fn protect(elf: &Elf) -> Result<(), String> {
             )
         };
         if ok == 0 {
-            return Err(format!("VirtualProtect falhou em 0x{:x}", lo + i as u64 * PAGE));
+            return Err(format!(
+                "VirtualProtect falhou em 0x{:x}",
+                lo + i as u64 * PAGE
+            ));
         }
         i = j;
     }

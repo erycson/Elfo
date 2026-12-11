@@ -1,39 +1,89 @@
-//! Desmonta as seções executáveis (varredura linear com iced-x86) e troca:
-//!   - `syscall` (0F 05)            -> int3 + nop   (2 bytes, mesmo tamanho)
-//!   - instruções com prefixo `fs:` -> int3 + nops  (o VEH emula o acesso)
-//! Só são tocados bytes em fronteira de instrução, então 0F 05 dentro de
-//! imediatos ou deslocamentos não é confundido com syscall.
+//! Desmontagem linear (iced-x86) e reescrita das seções executáveis.
+//!
+//! - `syscall` (0F 05) vira int3 + nop (2 bytes, mesmo tamanho).
+//! - instruções com prefixo `fs:` viram int3 + nops; o VEH emula o acesso.
+//!
+//! Só bytes em fronteira de instrução são alterados, então 0F 05 dentro de
+//! imediato ou deslocamento não é confundido com syscall.
 
 use crate::elf::{Elf, PF_X};
+use crate::mem;
+use crate::sites::Sites;
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Register};
-use std::collections::HashMap;
+use std::slice;
 
-pub fn rewrite(elf: &Elf) -> Result<HashMap<u64, Instruction>, String> {
-    let mut sites = HashMap::new();
-    for s in elf.segments.iter().filter(|s| s.flags & PF_X != 0) {
-        // Cópia dos bytes do arquivo: decodificamos a cópia e escrevemos na imagem.
-        let code: Vec<u8> =
-            unsafe { std::slice::from_raw_parts(s.vaddr as *const u8, s.filesz as usize) }.to_vec();
-        let mut dec = Decoder::with_ip(64, &code, s.vaddr, DecoderOptions::NONE);
-        let mut ins = Instruction::default();
-        while dec.can_decode() {
-            dec.decode_out(&mut ins);
-            if ins.is_invalid() {
-                continue;
-            }
-            let is_syscall = ins.code() == Code::Syscall;
-            let is_fs = ins.segment_prefix() == Register::FS;
-            if !is_syscall && !is_fs {
-                continue;
-            }
-            let len = ins.len();
-            let dst = unsafe { std::slice::from_raw_parts_mut(ins.ip() as *mut u8, len) };
-            dst[0] = 0xCC;
-            for b in &mut dst[1..] {
-                *b = 0x90;
-            }
-            sites.insert(ins.ip(), ins);
+const INT3: u8 = 0xCC;
+const NOP: u8 = 0x90;
+
+/// Instruções de `code` (carregado em `ip0`) que precisam de trap.
+pub fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
+    let mut out = Vec::new();
+    let mut dec = Decoder::with_ip(64, code, ip0, DecoderOptions::NONE);
+    let mut ins = Instruction::default();
+    while dec.can_decode() {
+        dec.decode_out(&mut ins);
+        if !ins.is_invalid()
+            && (ins.code() == Code::Syscall || ins.segment_prefix() == Register::FS)
+        {
+            out.push(ins);
         }
     }
-    Ok(sites)
+    out
+}
+
+/// Reescreve as seções executáveis da imagem (que ainda está RW) e devolve a tabela.
+pub fn rewrite(elf: &Elf) -> Result<Sites, String> {
+    let mut found = Vec::new();
+    for seg in elf.segments.iter().filter(|s| s.flags & PF_X != 0) {
+        // SAFETY: a imagem foi mapeada por `image::load` com filesz bytes válidos no segmento.
+        let code = unsafe { mem::slice(seg.vaddr, seg.filesz as usize) }.to_vec();
+        for ins in sites_in(&code, seg.vaddr) {
+            trap_in_place(ins.ip(), ins.len());
+            found.push(ins);
+        }
+    }
+    Ok(Sites::from_instructions(found))
+}
+
+fn trap_in_place(ip: u64, len: usize) {
+    // SAFETY: `ip..ip+len` é uma instrução decodificada de um segmento executável
+    // que ainda está RW (antes de `image::protect`), então a escrita é válida.
+    let dst = unsafe { slice::from_raw_parts_mut(ip as *mut u8, len) };
+    dst[0] = INT3;
+    dst[1..].fill(NOP);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syscall_isolada_vira_site() {
+        let sites = sites_in(&[0x0F, 0x05, 0xC3], 0x1000);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].ip(), 0x1000);
+        assert_eq!(sites[0].len(), 2);
+    }
+
+    #[test]
+    fn bytes_0f05_dentro_de_imediato_nao_sao_site() {
+        // mov eax, 0x0000050F : B8 0F 05 00 00 (o 0F 05 é imediato, não syscall)
+        assert!(sites_in(&[0xB8, 0x0F, 0x05, 0x00, 0x00], 0x1000).is_empty());
+    }
+
+    #[test]
+    fn acesso_fs_vira_site_com_tamanho_da_instrucao() {
+        // mov rax, fs:[0] : 64 48 8B 04 25 00 00 00 00
+        let code = [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0];
+        let sites = sites_in(&code, 0x2000);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].len(), 9);
+    }
+
+    #[test]
+    fn trap_substitui_primeiro_byte_e_preenche_com_nop() {
+        let mut buf = [0u8; 4];
+        trap_in_place(buf.as_mut_ptr() as u64, 3);
+        assert_eq!(buf, [INT3, NOP, NOP, 0]);
+    }
 }
