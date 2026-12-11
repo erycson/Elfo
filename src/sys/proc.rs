@@ -6,9 +6,16 @@ use crate::mem;
 use crate::processo;
 use crate::procfs;
 use std::time::Duration;
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::System::Performance::{
+    QueryPerformanceCounter, QueryPerformanceFrequency,
+};
 const RLIMIT_NOFILE: u64 = 7;
 const RLIMIT_STACK: u64 = 3;
-use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetProcessTimes,
+    GetThreadTimes,
+};
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
@@ -91,23 +98,92 @@ pub fn uname(buf: u64) -> i64 {
     0
 }
 
-/// Tempo de parede (CLOCK_REALTIME e CLOCK_MONOTONIC usam a mesma fonte nesta etapa).
-fn now() -> std::time::Duration {
+/// Tempo de parede.
+fn now() -> Duration {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
 }
 
-/// clock_gettime(clk, timespec): grava { tv_sec, tv_nsec } em 16 bytes.
-pub fn clock_gettime(ts: u64) -> i64 {
-    if ts == 0 {
-        return -EFAULT;
+fn dos_tempos(partes: [FILETIME; 2]) -> Duration {
+    let cem_ns = partes
+        .iter()
+        .map(|f| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime))
+        .sum::<u64>();
+    Duration::from_nanos(cem_ns * 100)
+}
+
+/// Valor do relógio `clk`; `None` se ele não existe.
+pub fn relogio(clk: u64) -> Option<Duration> {
+    match clk {
+        // REALTIME e REALTIME_COARSE, REALTIME_ALARM, TAI.
+        0 | 5 | 8 | 11 => Some(now()),
+        // MONOTONIC, RAW, COARSE, BOOTTIME e BOOTTIME_ALARM: contador desde o boot, que não
+        // volta quando a hora é acertada.
+        1 | 4 | 6 | 7 | 9 => {
+            let (mut v, mut f) = (0i64, 0i64);
+            // SAFETY: ponteiros de saída válidos.
+            unsafe {
+                QueryPerformanceCounter(&mut v);
+                QueryPerformanceFrequency(&mut f);
+            }
+            let (v, f) = (v as u64, f.max(1) as u64);
+            Some(Duration::new(v / f, ((v % f) * 1_000_000_000 / f) as u32))
+        }
+        // CPU do processo e da thread.
+        2 | 3 => {
+            let mut t = [FILETIME::default(); 4];
+            let [a, b, c, d] = &mut t;
+            // SAFETY: pseudo-handle do próprio processo ou thread; ponteiros válidos.
+            unsafe {
+                if clk == 2 {
+                    GetProcessTimes(GetCurrentProcess(), a, b, c, d);
+                } else {
+                    GetThreadTimes(GetCurrentThread(), a, b, c, d);
+                }
+            }
+            Some(dos_tempos([t[2], t[3]]))
+        }
+        _ => None,
     }
-    let d = now();
-    // SAFETY: ts aponta para struct timespec de 16 bytes no convidado.
+}
+
+/// # Safety
+/// `ts` aponta para um struct timespec de 16 bytes no convidado.
+unsafe fn grava_tempo(ts: u64, d: Duration) {
+    // SAFETY: garantido por quem chama.
     unsafe {
         mem::write(ts, 8, d.as_secs());
         mem::write(ts + 8, 8, u64::from(d.subsec_nanos()));
+    }
+}
+
+/// clock_gettime(clk, timespec): grava { tv_sec, tv_nsec } em 16 bytes.
+pub fn clock_gettime(clk: u64, ts: u64) -> i64 {
+    let Some(d) = relogio(clk) else {
+        return -EINVAL;
+    };
+    if ts == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: timespec do convidado.
+    unsafe { grava_tempo(ts, d) };
+    0
+}
+
+/// clock_getres(clk, timespec): os relógios de tempo têm 100 ns; os de CPU, o tique do agendador.
+pub fn clock_getres(clk: u64, ts: u64) -> i64 {
+    if relogio(clk).is_none() {
+        return -EINVAL;
+    }
+    if ts != 0 {
+        let res = if matches!(clk, 2 | 3 | 5 | 6) {
+            Duration::from_micros(15_625)
+        } else {
+            Duration::from_nanos(100)
+        };
+        // SAFETY: timespec do convidado.
+        unsafe { grava_tempo(ts, res) };
     }
     0
 }

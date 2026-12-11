@@ -1,7 +1,9 @@
 //! Pipes anônimos do NT. O fim de arquivo e o EPIPE saem do próprio Windows, que conta os
 //! handles abertos em todos os processos criados pelo fork.
 
+use super::espera::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use super::meta::{S_IFCHR, S_IFIFO};
+use super::disco::NtQueryInformationFile;
 use super::{Fd, O_CLOEXEC, O_NONBLOCK, S_IFREG, Stat, install, io_errno, with};
 use crate::sys::errno::{EAGAIN, EINVAL, EPIPE};
 use std::fs::File;
@@ -12,8 +14,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
-use windows_sys::Win32::System::Console::{GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, STD_HANDLE, STD_INPUT_HANDLE,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+
+const LEITURA: u32 = POLLIN | 0x40;
+const ESCRITA: u32 = POLLOUT | 0x100;
+const FILE_PIPE_LOCAL_INFORMATION: u32 = 24;
+const PIPE_CONECTADO: u32 = 3;
 
 /// Capacidade de um pipe no Linux.
 const CAPACIDADE: u32 = 64 << 10;
@@ -84,13 +94,76 @@ fn disponivel(h: HANDLE) -> Option<u32> {
 }
 
 pub fn le(f: &mut File, sem_espera: bool, buf: &mut [u8]) -> i64 {
-    if sem_espera && disponivel(f.as_raw_handle()) == Some(0) {
-        return -EAGAIN;
+    let mut max = buf.len();
+    if disponivel(f.as_raw_handle()) == Some(0) {
+        if sem_espera {
+            return -EAGAIN;
+        }
+        // Um pedido pendente desconta da cota de escrita: limitado, quem escreve (ou espera
+        // POLLOUT) continua vendo espaço.
+        max = max.min(CAPACIDADE as usize / 2);
     }
-    match f.read(buf) {
+    match f.read(&mut buf[..max]) {
         Ok(n) => n as i64,
         Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => 0,
         Err(e) => io_errno(&e),
+    }
+}
+
+pub fn pronto_leitura(h: HANDLE) -> u32 {
+    match disponivel(h) {
+        Some(0) => 0,
+        Some(_) => LEITURA,
+        None => POLLHUP,
+    }
+}
+
+pub fn pronto_escrita(h: HANDLE) -> u32 {
+    // FILE_PIPE_LOCAL_INFORMATION: dez ULONGs.
+    let mut info = [0u32; 10];
+    // SAFETY: estrutura de saída, zerada é válida.
+    let mut estado: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: buffers do tamanho que a classe pede; IO_STATUS_BLOCK de dois ponteiros.
+    let st = unsafe {
+        NtQueryInformationFile(
+            h,
+            &mut estado,
+            info.as_mut_ptr().cast(),
+            size_of_val(&info) as u32,
+            FILE_PIPE_LOCAL_INFORMATION,
+        )
+    };
+    if st < 0 || info[8] != PIPE_CONECTADO {
+        return POLLERR | ESCRITA;
+    }
+    // O Linux só diz que há espaço quando cabe PIPE_BUF.
+    if info[7] >= 4096 { ESCRITA } else { 0 }
+}
+
+pub fn pronto_entrada() -> u32 {
+    // SAFETY: GetStdHandle não tem pré-condições.
+    let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    // SAFETY: handle inválido só faz a consulta falhar.
+    match unsafe { GetFileType(h) } {
+        FILE_TYPE_PIPE => pronto_leitura(h),
+        FILE_TYPE_DISK => LEITURA,
+        _ => {
+            let mut eventos = [INPUT_RECORD::default(); 64];
+            let mut n = 0;
+            // SAFETY: buffer com 64 registros.
+            if unsafe { PeekConsoleInputW(h, eventos.as_mut_ptr(), 64, &mut n) } == 0 {
+                // Não é console (NUL): a leitura devolve fim na hora.
+                return LEITURA;
+            }
+            let tecla = eventos[..n as usize].iter().any(|e| {
+                // SAFETY: KeyEvent vale quando EventType é KEY_EVENT.
+                u32::from(e.EventType) == KEY_EVENT
+                    && unsafe {
+                        e.Event.KeyEvent.bKeyDown != 0 && e.Event.KeyEvent.uChar.UnicodeChar != 0
+                    }
+            });
+            if tecla { LEITURA } else { 0 }
+        }
     }
 }
 

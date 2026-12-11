@@ -1,12 +1,12 @@
 //! Informações e controle do sistema: statfs, sysinfo, CPUs, prioridade, espera e identidade.
 
-use super::errno::{EFAULT, EINVAL, ENOENT, EPERM, ESRCH};
+use super::errno::{EINTR, EFAULT, EINVAL, ENOENT, EPERM, ESRCH};
 use super::fs::guest_path;
 use super::proc::getpid;
 use crate::files::{self, ops};
 use crate::mem;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -206,28 +206,42 @@ fn le_duracao(addr: u64) -> Result<Duration, i64> {
     Ok(Duration::new(seg as u64, nano as u32))
 }
 
-pub fn nanosleep(req: u64) -> i64 {
-    clock_nanosleep(0, 0, req)
+pub fn nanosleep(req: u64, resto: u64) -> i64 {
+    clock_nanosleep(1, 0, req, resto)
 }
 
-/// clock_nanosleep. Sem sinais, a espera nunca é interrompida.
-pub fn clock_nanosleep(clock: u64, flags: u64, req: u64) -> i64 {
-    if clock > 11 {
+/// clock_nanosleep. Um sinal com handler interrompe a espera; sem TIMER_ABSTIME, o que faltava
+/// vai para `resto`.
+pub fn clock_nanosleep(clock: u64, flags: u64, req: u64, resto: u64) -> i64 {
+    let Some(agora) = super::proc::relogio(clock) else {
         return -EINVAL;
-    }
+    };
     let mut d = match le_duracao(req) {
         Ok(d) => d,
         Err(e) => return e,
     };
-    if flags & TIMER_ABSTIME != 0 {
-        // Todos os relógios do loader usam a hora do sistema.
-        let agora = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
+    let absoluto = flags & TIMER_ABSTIME != 0;
+    if absoluto {
         d = d.saturating_sub(agora);
     }
-    std::thread::sleep(d);
-    0
+    let inicio = Instant::now();
+    loop {
+        let falta = d.saturating_sub(inicio.elapsed());
+        if falta.is_zero() {
+            return 0;
+        }
+        if crate::sinais::entrega() {
+            if !absoluto && resto != 0 {
+                // SAFETY: timespec do convidado.
+                unsafe {
+                    mem::write(resto, 8, falta.as_secs());
+                    mem::write(resto + 8, 8, u64::from(falta.subsec_nanos()));
+                }
+            }
+            return -EINTR;
+        }
+        crate::sinais::dorme(falta);
+    }
 }
 
 /// getgroups: root sem grupos suplementares.

@@ -6,6 +6,7 @@
 mod disco;
 mod meta;
 pub mod ops;
+pub mod espera;
 mod pipe;
 mod trava;
 
@@ -73,6 +74,8 @@ pub enum Fd {
         sem_espera: Arc<AtomicBool>,
         ino: u64,
     },
+    /// Conjunto de um epoll.
+    Epoll(espera::Conjunto),
     Stdin,
     Stdout,
     Stderr,
@@ -642,6 +645,7 @@ pub fn close(fd: u64) -> i64 {
         Some(slot @ Some(_)) => {
             *slot = None;
             t.cloexec.remove(&(fd as usize));
+            espera::esquece(t, fd);
             0
         }
         _ => -EBADF,
@@ -941,6 +945,7 @@ fn nome_de(e: &Fd) -> String {
         Fd::Stdout => "/dev/stdout".into(),
         Fd::Stderr => "/dev/stderr".into(),
         Fd::Pipe { ino, .. } => format!("pipe:[{ino}]"),
+        Fd::Epoll(_) => "anon_inode:[eventpoll]".into(),
         Fd::File { name, .. }
         | Fd::Dir { name, .. }
         | Fd::Ram { name, .. }
@@ -1071,6 +1076,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             ident(Path::new(name)),
         )),
         Fd::Dir { name, .. } | Fd::Dev { name, .. } => Onde::Caminho(name.clone()),
+        Fd::Epoll(_) => Onde::Pronto(Stat::simples(0o600, 0, 4)),
         Fd::Pipe { ino, .. } => Onde::Pronto(Stat::simples(S_IFIFO | 0o600, 0, *ino)),
         Fd::Stdin => Onde::Pronto(pipe::stat_padrao(STD_INPUT_HANDLE, 1)),
         Fd::Stdout => Onde::Pronto(pipe::stat_padrao(STD_OUTPUT_HANDLE, 2)),
@@ -1339,6 +1345,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             pos: *pos,
             name: name.clone(),
         },
+        Fd::Epoll(c) => Fd::Epoll(Arc::clone(c)),
         Fd::Dev { dev, name } => Fd::Dev {
             dev: *dev,
             name: name.clone(),
@@ -1442,7 +1449,7 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
             } => (*readable, *writable, *append),
             Fd::Pipe { escrita, .. } => (!*escrita, *escrita, false),
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
-            Fd::Stdout | Fd::Stderr | Fd::Dev { .. } => (true, true, false),
+            Fd::Stdout | Fd::Stderr | Fd::Dev { .. } | Fd::Epoll(_) => (true, true, false),
         };
         let acc = match (r, w) {
             (true, true) => O_RDWR,

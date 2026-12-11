@@ -5,6 +5,7 @@ use crate::{exec, mm, processo, sinais};
 
 use crate::files::ops::AT_FDCWD;
 
+mod espera;
 mod fs;
 mod info;
 mod io;
@@ -82,6 +83,7 @@ const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const SYS_GETTIMEOFDAY: u64 = 96;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_CLOCK_GETRES: u64 = 229;
 const SYS_SENDFILE: u64 = 40;
 const SYS_UNAME: u64 = 63;
 const SYS_WRITE: u64 = 1;
@@ -184,6 +186,15 @@ const SYS_PIPE2: u64 = 293;
 const SYS_EXECVEAT: u64 = 322;
 const SYS_CLONE3: u64 = 435;
 const SYS_PAUSE: u64 = 34;
+const SYS_POLL: u64 = 7;
+const SYS_SELECT: u64 = 23;
+const SYS_EPOLL_CREATE: u64 = 213;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_CTL: u64 = 233;
+const SYS_PSELECT6: u64 = 270;
+const SYS_PPOLL: u64 = 271;
+const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_KILL: u64 = 62;
 const SYS_RT_SIGPENDING: u64 = 127;
 const SYS_RT_SIGSUSPEND: u64 = 130;
@@ -257,12 +268,22 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_RT_SIGPENDING => sinais::rt_sigpending(a[0]),
         SYS_RT_SIGSUSPEND => sinais::suspende(Some(a[0])),
         SYS_PAUSE => sinais::suspende(None),
+        SYS_POLL => espera::poll(a[0], a[1], a[2]),
+        SYS_PPOLL => espera::ppoll(a[0], a[1], a[2], a[3]),
+        SYS_SELECT => espera::select(a[0], a[1], a[2], a[3], a[4]),
+        SYS_PSELECT6 => espera::pselect6(a[0], a[1], a[2], a[3], a[4], a[5]),
+        SYS_EPOLL_CREATE => crate::files::espera::cria(0),
+        SYS_EPOLL_CREATE1 => crate::files::espera::cria(a[0]),
+        SYS_EPOLL_CTL => espera::epoll_ctl(a[0], a[1], a[2], a[3]),
+        SYS_EPOLL_WAIT => espera::epoll_wait(a[0], a[1], a[2], a[3], 0),
+        SYS_EPOLL_PWAIT => espera::epoll_wait(a[0], a[1], a[2], a[3], a[4]),
         SYS_KILL | SYS_TKILL => sinais::kill(a[0], a[1]),
         SYS_TGKILL => sinais::kill(a[1], a[2]),
         SYS_RT_SIGPROCMASK => sinais::rt_sigprocmask(a[0], a[1], a[2]),
         SYS_GETDENTS64 => fs::getdents64(a[0], a[1], a[2]),
         SYS_GETTIMEOFDAY => proc::gettimeofday(a[0]),
-        SYS_CLOCK_GETTIME => proc::clock_gettime(a[1]),
+        SYS_CLOCK_GETTIME => proc::clock_gettime(a[0], a[1]),
+        SYS_CLOCK_GETRES => proc::clock_getres(a[0], a[1]),
         SYS_SENDFILE => fs::sendfile(a[0], a[1], a[2], a[3]),
         SYS_UNAME => proc::uname(a[0]),
         SYS_OPEN => fs::openat(AT_FDCWD, a[0], a[1], a[2]),
@@ -351,8 +372,8 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SCHED_GETAFFINITY => info::sched_getaffinity(a[0], a[1], a[2]),
         SYS_GETPRIORITY => info::getpriority(a[0], a[1]),
         SYS_SETPRIORITY => info::setpriority(a[0], a[1], a[2]),
-        SYS_NANOSLEEP => info::nanosleep(a[0]),
-        SYS_CLOCK_NANOSLEEP => info::clock_nanosleep(a[0], a[1], a[2]),
+        SYS_NANOSLEEP => info::nanosleep(a[0], a[1]),
+        SYS_CLOCK_NANOSLEEP => info::clock_nanosleep(a[0], a[1], a[2], a[3]),
         SYS_GETGROUPS => info::getgroups(a[0]),
         SYS_SETGROUPS => 0,
         SYS_SETUID | SYS_SETGID => info::set_ids(&a[..1]),

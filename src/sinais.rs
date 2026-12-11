@@ -5,11 +5,14 @@
 
 use crate::sys::errno::{EINTR, EINVAL, ENOSYS, ESRCH};
 use crate::{mem, processo};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
+    SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 pub const SIGKILL: u32 = 9;
@@ -69,9 +72,11 @@ fn evento() -> HANDLE {
     }
 }
 
-/// No filho de um fork: o evento herdado é o do pai, e os pendentes não passam.
+/// No filho de um fork: o evento e o temporizador herdados são os do pai (um rearmaria o do
+/// outro), e os pendentes não passam.
 pub fn no_filho() {
     EVENTO.store(0, Ordering::Release);
+    RELOGIO.set(0);
     PENDENTES.store(0, Ordering::Relaxed);
 }
 
@@ -219,6 +224,59 @@ pub fn suspende(mascara: Option<u64>) -> i64 {
     }
     BLOQUEADOS.store(antes, Ordering::Relaxed);
     -EINTR
+}
+
+thread_local! {
+    /// Temporizador da thread (0 = ainda não criado).
+    static RELOGIO: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Dorme até `quanto`, ou menos se chegar um sinal. Usa temporizador de alta resolução (o prazo
+/// das esperas comuns do Windows arredonda para ~16 ms).
+pub fn dorme(quanto: Duration) {
+    let r = match RELOGIO.get() {
+        0 => {
+            // SAFETY: temporizador anônimo.
+            let r = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            RELOGIO.set(r as usize);
+            r
+        }
+        r => r as HANDLE,
+    };
+    // Intervalos de 100 ns, negativos = relativo.
+    let prazo = -((quanto.as_nanos() / 100).max(1) as i64);
+    let alvos = [evento(), r];
+    // SAFETY: handles do processo.
+    unsafe {
+        if SetWaitableTimer(r, &prazo, 0, None, std::ptr::null(), 0) != 0 {
+            WaitForMultipleObjects(2, alvos.as_ptr(), 0, INFINITE);
+        } else {
+            WaitForSingleObject(evento(), quanto.as_millis().max(1) as u32);
+        }
+    }
+}
+
+/// Roda `f` com a máscara de sinais do convidado em `mascara` (0 = sem troca).
+pub fn com_mascara<T>(mascara: u64, f: impl FnOnce() -> T) -> T {
+    if mascara == 0 {
+        return f();
+    }
+    let antes = BLOQUEADOS.load(Ordering::Relaxed);
+    // SAFETY: sigset_t de 8 bytes do convidado.
+    let m = unsafe { mem::read(mascara, 8) };
+    BLOQUEADOS.store(bloqueaveis(m), Ordering::Relaxed);
+    let r = f();
+    // Os liberados pela máscara temporária são entregues antes de ela sair.
+    entrega();
+    BLOQUEADOS.store(antes, Ordering::Relaxed);
+    r
 }
 
 /// kill(pid, sinal). Para outros processos só SIGKILL e a consulta (sinal 0).
