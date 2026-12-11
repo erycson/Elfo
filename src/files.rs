@@ -7,6 +7,7 @@ mod disco;
 pub mod espera;
 mod etc;
 mod meta;
+pub mod netlink;
 mod objetos;
 pub mod ops;
 pub mod passa;

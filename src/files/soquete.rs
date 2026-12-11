@@ -5,6 +5,7 @@
 //! no loopback; SEQPACKET é stream com o tamanho na frente de cada mensagem. O nome do
 //! convidado é um nó de socket na raiz dele; o endereço do host sai da identidade desse nó.
 
+use super::netlink::{self, AF_NETLINK};
 use super::passa;
 use crate::arvore;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -12,7 +13,7 @@ use super::espera::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use super::{ops, with};
 use crate::sinais;
 use crate::sys::errno::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -25,6 +26,7 @@ pub const AF_INET6: u16 = 10;
 pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
 pub const SOCK_SEQPACKET: u32 = 5;
+const SOCK_RAW: u32 = 3;
 
 pub const MSG_PEEK: u32 = 0x2;
 pub const MSG_TRUNC: u32 = 0x20;
@@ -63,6 +65,9 @@ pub struct Soquete {
     /// AF_UNIX: o que liga esta ponta à outra para o `SCM_RIGHTS` (0 = nada).
     canal: AtomicU64,
     lado: AtomicU32,
+    /// AF_NETLINK: pid do socket e as respostas que esperam leitura.
+    pid_nl: AtomicU32,
+    fila_nl: Mutex<VecDeque<Vec<u8>>>,
 }
 
 impl Drop for Soquete {
@@ -288,6 +293,8 @@ impl Soquete {
             posse: Mutex::new(None),
             canal: AtomicU64::new(0),
             lado: AtomicU32::new(0),
+            pid_nl: AtomicU32::new(0),
+            fila_nl: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -371,6 +378,17 @@ impl Soquete {
 
     /// socket(2), sem os bits SOCK_NONBLOCK e SOCK_CLOEXEC.
     pub fn novo(dominio: u16, tipo: u32, protocolo: u32) -> Result<Self, i64> {
+        if dominio == AF_NETLINK {
+            // Só o NETLINK_ROUTE (interfaces e endereços); o handle do host é só um suporte.
+            if !matches!(tipo, SOCK_RAW | SOCK_DGRAM) {
+                return Err(-ESOCKTNOSUPPORT);
+            }
+            if protocolo != 0 {
+                return Err(-EPROTONOSUPPORT);
+            }
+            let s = cru(i32::from(ws::AF_INET), ws::SOCK_DGRAM)?;
+            return Ok(Self::de(s, dominio, tipo, protocolo));
+        }
         match (dominio, tipo, protocolo) {
             (AF_UNIX, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET, 0) => {}
             (AF_INET | AF_INET6, SOCK_STREAM, 0 | 6) => {}
@@ -560,6 +578,10 @@ impl Soquete {
 
     /// Eventos prontos, nos bits do Linux.
     pub fn pronto(&self) -> u32 {
+        if self.dominio == AF_NETLINK {
+            let lendo = if trava(&self.fila_nl).is_empty() { 0 } else { POLLIN | 0x40 };
+            return lendo | POLLOUT | 0x100;
+        }
         if trava(&self.retida).is_some() {
             return POLLIN | 0x40 | POLLOUT | 0x100;
         }
@@ -589,6 +611,15 @@ impl Soquete {
     }
 
     pub fn bind(&self, end: &[u8]) -> Result<(), i64> {
+        if self.dominio == AF_NETLINK {
+            if familia(end) != AF_NETLINK || end.len() < 12 {
+                return Err(-EINVAL);
+            }
+            let pid = u32::from_le_bytes(end[4..8].try_into().expect("4 bytes"));
+            self.pid_nl
+                .store(if pid == 0 { std::process::id() } else { pid }, Ordering::Relaxed);
+            return Ok(());
+        }
         if self.dominio != AF_UNIX {
             return self.liga_host(&para_host(end, self.dominio)?);
         }
@@ -909,6 +940,15 @@ impl Soquete {
     }
 
     pub fn send(&self, dados: &[u8], flags: u32, destino: Option<&[u8]>) -> Result<usize, i64> {
+        if self.dominio == AF_NETLINK {
+            let mut pid = self.pid_nl.load(Ordering::Relaxed);
+            if pid == 0 {
+                pid = std::process::id();
+                self.pid_nl.store(pid, Ordering::Relaxed);
+            }
+            trava(&self.fila_nl).extend(netlink::responde(dados, pid));
+            return Ok(dados.len());
+        }
         match self.tipo {
             SOCK_STREAM => self.manda_tudo(dados, flags),
             SOCK_SEQPACKET => {
@@ -996,6 +1036,9 @@ impl Soquete {
 
     /// Lê: (bytes copiados, tamanho real da mensagem, origem).
     pub fn recv(&self, buf: &mut [u8], flags: u32) -> Result<(usize, usize, Endereco), i64> {
+        if self.dominio == AF_NETLINK {
+            return self.recebe_netlink(buf, flags);
+        }
         let espiar = if flags & MSG_PEEK != 0 {
             ws::MSG_PEEK
         } else {
@@ -1060,6 +1103,29 @@ impl Soquete {
         }
     }
 
+    fn recebe_netlink(&self, buf: &mut [u8], flags: u32) -> Result<(usize, usize, Endereco), i64> {
+        loop {
+            {
+                let mut fila = trava(&self.fila_nl);
+                if let Some(m) = fila.front() {
+                    let (n, total) = (m.len().min(buf.len()), m.len());
+                    buf[..n].copy_from_slice(&m[..n]);
+                    if flags & MSG_PEEK == 0 {
+                        fila.pop_front();
+                    }
+                    return Ok((n, total, netlink::endereco(0)));
+                }
+            }
+            if flags & MSG_DONTWAIT != 0 || self.sem_espera.load(Ordering::Relaxed) {
+                return Err(-EAGAIN);
+            }
+            if sinais::entrega() {
+                return Err(-ERESTART);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub fn shutdown(&self, como: u64) -> Result<(), i64> {
         if como > 2 {
             return Err(-EINVAL);
@@ -1072,6 +1138,9 @@ impl Soquete {
     }
 
     pub fn nome(&self) -> Result<Endereco, i64> {
+        if self.dominio == AF_NETLINK {
+            return Ok(netlink::endereco(self.pid_nl.load(Ordering::Relaxed)));
+        }
         if self.dominio == AF_UNIX {
             return Ok(unix_de(&trava(&self.local)));
         }
@@ -1136,6 +1205,9 @@ impl Soquete {
 
     /// Bytes que uma leitura entrega sem esperar (FIONREAD).
     pub fn disponivel(&self) -> Result<u32, i64> {
+        if self.dominio == AF_NETLINK {
+            return Ok(trava(&self.fila_nl).front().map_or(0, |m| m.len() as u32));
+        }
         if let Some(m) = trava(&self.retida).as_ref() {
             return Ok(m.len() as u32);
         }
@@ -1148,6 +1220,10 @@ impl Soquete {
     }
 
     pub fn setsockopt(&self, nivel: u32, nome: u32, valor: &[u8]) -> Result<(), i64> {
+        // SOL_NETLINK (grupos, ACKs estendidos...): aceito, sem eventos para entregar.
+        if self.dominio == AF_NETLINK && nivel == 270 {
+            return Ok(());
+        }
         let inteiro = || {
             valor
                 .get(..4)

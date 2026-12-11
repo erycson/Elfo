@@ -597,6 +597,14 @@ pub fn ioctl(fd: u64, pedido: u64, arg: u64) -> i64 {
         Ok(f) => f,
         Err(e) => return e,
     };
+    if crate::files::netlink::e_pedido_de_interface(pedido) {
+        // Valem em qualquer socket; em outro descritor, não.
+        return if files::soquete(fd).is_some() {
+            crate::files::netlink::ioctl(pedido, arg)
+        } else {
+            -ENOTTY
+        };
+    }
     if !matches!(pedido, FIONREAD | FIONBIO) {
         return -ENOTTY;
     }

@@ -67,6 +67,7 @@ pub mod errno {
     pub const ECONNREFUSED: i64 = 111;
     pub const EADDRINUSE: i64 = 98;
     pub const EAFNOSUPPORT: i64 = 97;
+    pub const ESOCKTNOSUPPORT: i64 = 94;
     pub const EPROTONOSUPPORT: i64 = 93;
     pub const ENOPROTOOPT: i64 = 92;
     pub const EMSGSIZE: i64 = 90;
