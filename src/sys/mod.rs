@@ -13,6 +13,7 @@ use crate::trace;
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 pub mod errno {
+    pub const EOPNOTSUPP: i64 = 95;
     pub const ENOENT: i64 = 2;
     pub const EEXIST: i64 = 17;
     pub const EISDIR: i64 = 21;
@@ -34,6 +35,8 @@ pub mod errno {
 
 const SYS_MMAP: u64 = 9;
 const SYS_PREAD64: u64 = 17;
+const SYS_MADVISE: u64 = 28;
+const SYS_FALLOCATE: u64 = 285;
 const SYS_PWRITE64: u64 = 18;
 const SYS_MSYNC: u64 = 26;
 const SYS_DUP: u64 = 32;
@@ -135,6 +138,8 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
         SYS_READLINKAT => fs::readlink(a[1], a[2], a[3]),
         SYS_MUNMAP => mm::munmap(a[0], a[1]),
         SYS_MSYNC => mm::msync(a[0], a[1]),
+        SYS_MADVISE => mm::madvise(a[0], a[1], a[2]),
+        SYS_FALLOCATE => crate::files::fallocate(a[0], a[1], a[2], a[3]),
         SYS_PREAD64 => fs::pread64(a[0], a[1], a[2], a[3]),
         SYS_PWRITE64 => fs::pwrite64(a[0], a[1], a[2], a[3]),
         SYS_FTRUNCATE => fs::ftruncate(a[0], a[1]),

@@ -39,3 +39,28 @@ fn argv_chega_intacto_ate_o_programa() {
     // argc = programa + 2 argumentos = 3
     assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
 }
+
+#[test]
+fn memoria_de_arquivo_em_ram_some_e_volta_como_no_linux() {
+    // 'o' roda todas as checagens; t, u, w e x fazem um acesso que no Linux mata o processo.
+    for passo in ["kb:64", "mb:2"] {
+        let env = [("ELFO_TMPFS", "/ram"), ("ELFO_CRESCE", passo)];
+        let out = run_loader(&fixture("nolibc/memoria"), &["o"], &env);
+        assert_eq!(out.status.code(), Some(0), "{passo} {}", describe(&out));
+        for modo in ["t", "u", "w", "x"] {
+            let out = run_loader(&fixture("nolibc/memoria"), &[modo], &env);
+            let texto = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !texto.contains("FALHOU"),
+                "{passo} {modo} {}",
+                describe(&out)
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(0xC000_0005_u32 as i32), // STATUS_ACCESS_VIOLATION
+                "{passo} {modo} {}",
+                describe(&out)
+            );
+        }
+    }
+}

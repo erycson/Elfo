@@ -7,7 +7,7 @@
 use crate::files::MapSrc;
 use crate::ram::Mapa;
 use crate::section;
-use crate::sys::errno::{EINVAL, ENOMEM};
+use crate::sys::errno::{EINVAL, ENOMEM, EOPNOTSUPP};
 use crate::{files, rewrite, trace, veh};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -281,7 +281,7 @@ fn map_file_view(fd: u64, off: u64, len: u64, prot: u64, flags: u64) -> i64 {
         .push(SecView {
             start: user,
             end: user + mlen,
-            mapa: Arc::new(view),
+            mapa: view,
             off,
             src,
             shared,
@@ -293,14 +293,18 @@ fn map_file_view(fd: u64, off: u64, len: u64, prot: u64, flags: u64) -> i64 {
 }
 
 /// Cria o mapeamento de `src` em [off, off+len).
-fn map_src(src: &MapSrc, off: u64, len: u64, shared: bool, writable: bool) -> Result<Mapa, i64> {
+fn map_src(
+    src: &MapSrc,
+    off: u64,
+    len: u64,
+    shared: bool,
+    writable: bool,
+) -> Result<Arc<Mapa>, i64> {
     let prot = section::file_prot(shared, writable);
     match src {
-        MapSrc::File(sec) => section::map(sec, off, len, prot, None).map(|v| Mapa {
-            user: v.user,
-            bases: vec![v.base],
-            _secs: Vec::new(),
-        }),
+        MapSrc::File(sec) => {
+            section::map(sec, off, len, prot, None).map(|v| Arc::new(Mapa::de_disco(v)))
+        }
         MapSrc::Ram(node) => node.map(off, len, prot),
     }
 }
@@ -335,7 +339,7 @@ fn unmap_views(st: &mut State, lo: u64, hi: u64) -> Result<bool, i64> {
         let sobra = v.start < lo || v.end > hi;
         if sobra || Arc::strong_count(&v.mapa) > 1 {
             let (a, b) = (v.start.max(lo), v.end.min(hi));
-            section::bloqueia(a, b - a)?;
+            v.mapa.protege(a, b - a, PAGE_NOACCESS)?;
         }
         let v = st.views.remove(i);
         if v.start < lo {
@@ -407,7 +411,7 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64) -> i64 {
             };
             // Se outro pedaço ainda usa as views antigas, este trecho precisa ficar inacessível.
             if Arc::strong_count(&st.views[i].mapa) > 1
-                && let Err(e) = section::bloqueia(old, old_len)
+                && let Err(e) = st.views[i].mapa.protege(old, old_len, PAGE_NOACCESS)
             {
                 return e;
             }
@@ -415,7 +419,7 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64) -> i64 {
             st.views[i] = SecView {
                 start: novo,
                 end: novo + new_len,
-                mapa: Arc::new(view),
+                mapa: view,
                 off,
                 src,
                 shared,
@@ -506,7 +510,7 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     };
     match resultado {
         Ok(()) => {
-            record(addr, len, prot, "[anon]");
+            reprotege(addr, len, prot);
             0
         }
         Err(e) => e,
@@ -514,40 +518,153 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
 }
 
 /// mprotect (sem PROT_EXEC) sobre arquivo em RAM: a faixa pode ser feita de várias views, e o
-/// VirtualProtect não cruza a emenda, então é aplicado pedaço a pedaço. Página além do fim do
-/// arquivo ainda não existe; ela recebe commit para guardar a proteção pedida. None = o intervalo
+/// VirtualProtect não cruza a emenda; o próprio mapa aplica pedaço a pedaço. None = o intervalo
 /// não é (só) de arquivo em RAM.
 fn protege_views_ram(addr: u64, len: u64, prot: u64) -> Option<Result<(), i64>> {
     if prot & PROT_EXEC != 0 {
         return None;
     }
     let end = addr.checked_add(len)?;
-    let mut partes = Vec::new();
+    let partes: Vec<(Arc<Mapa>, u64, u64)> = lock()
+        .as_ref()?
+        .views
+        .iter()
+        .filter(|v| matches!(v.src, MapSrc::Ram(_)) && v.start < end && v.end > addr)
+        .map(|v| {
+            let a = v.start.max(addr);
+            (Arc::clone(&v.mapa), a, v.end.min(end) - a)
+        })
+        .collect();
+    if partes.iter().map(|p| p.2).sum::<u64>() != len {
+        return None;
+    }
+    Some(
+        partes
+            .into_iter()
+            .try_for_each(|(m, a, n)| m.protege(a, n, to_win(prot))),
+    )
+}
+
+/// Troca as permissões registradas em [addr, addr+len) sem perder o nome de cada região.
+fn reprotege(addr: u64, len: u64, perms: u64) {
+    let mut g = lock();
+    let st = g.as_mut().expect("mm::init nao foi chamado");
+    let end = addr + len;
+    let trechos: Vec<(u64, u64, String)> = st
+        .regions
+        .range(..end)
+        .filter(|(_, r)| r.end > addr)
+        .map(|(&s, r)| (s.max(addr), r.end.min(end), r.name.clone()))
+        .collect();
+    forget(st, addr, end);
+    let anon = |fim| Region {
+        end: fim,
+        perms,
+        name: "[anon]".into(),
+    };
+    let mut pos = addr;
+    for (a, b, name) in trechos {
+        if a > pos {
+            st.regions.insert(pos, anon(a));
+        }
+        st.regions.insert(
+            a,
+            Region {
+                end: b,
+                perms,
+                name,
+            },
+        );
+        pos = b;
+    }
+    if pos < end {
+        st.regions.insert(pos, anon(end));
+    }
+}
+
+const MADV_DONTNEED: u64 = 4;
+const MADV_FREE: u64 = 8;
+const MADV_REMOVE: u64 = 9;
+
+/// madvise: devolve memória sem desmapear. `DONTNEED` em memória anônima faz a próxima leitura
+/// ver zeros; `FREE` deixa o Windows descartar quando precisar; `REMOVE` fura o arquivo em RAM.
+/// Os demais conselhos são só dicas. Cópia privada de arquivo fica como está (o Linux releria o
+/// arquivo; aqui não há de onde).
+pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
+    if !addr.is_multiple_of(PAGE) || !matches!(advice, 0..=4 | 8..=21) {
+        return -EINVAL;
+    }
+    let len = align_up(len, PAGE);
+    let Some(end) = addr.checked_add(len) else {
+        return -EINVAL;
+    };
+    let mut anon = Vec::new();
+    let mut arquivos = Vec::new();
     {
         let g = lock();
-        let st = g.as_ref()?;
-        for v in &st.views {
-            if !matches!(v.src, MapSrc::Ram(_)) || v.start >= end || v.end <= addr {
-                continue;
+        let st = g.as_ref().expect("mm::init nao foi chamado");
+        let mut coberto = 0;
+        for (&s, r) in st.regions.range(..end).filter(|(_, r)| r.end > addr) {
+            let (a, b) = (s.max(addr), r.end.min(end));
+            coberto += b - a;
+            if matches!(r.name.as_str(), "[anon]" | "[heap]" | "[stack]") && in_arena(st, a, b - a)
+            {
+                anon.push((a, b - a));
             }
-            let bases = &v.mapa.bases;
-            let fins = bases.iter().skip(1).copied().chain([u64::MAX]);
-            for (&ini, fim) in bases.iter().zip(fins) {
-                let a = ini.max(v.start).max(addr);
-                let b = fim.min(v.end).min(end);
-                if a < b {
-                    partes.push((a, b - a));
+        }
+        if coberto < len {
+            return -ENOMEM;
+        }
+        for v in st.views.iter().filter(|v| v.start < end && v.end > addr) {
+            let a = v.start.max(addr);
+            let n = v.end.min(end) - a;
+            arquivos.push((v.src.clone(), v.shared, v.off + (a - v.start), n));
+        }
+    }
+    match advice {
+        MADV_DONTNEED | MADV_FREE => {
+            for (a, n) in anon {
+                if let Err(e) = devolve(a, n, advice == MADV_FREE) {
+                    return e;
                 }
             }
         }
+        MADV_REMOVE => {
+            if !anon.is_empty() {
+                return -EINVAL;
+            }
+            for (src, shared, off, n) in arquivos {
+                let r = match src {
+                    MapSrc::Ram(node) if shared => node.fura(off, n),
+                    _ => Err(-EOPNOTSUPP),
+                };
+                if let Err(e) = r {
+                    return e;
+                }
+            }
+        }
+        _ => {}
     }
-    if partes.iter().map(|p| p.1).sum::<u64>() != len {
-        return None;
-    }
-    Some(partes.into_iter().try_for_each(|(a, n)| {
-        section::commit(a, n)?;
-        finish(a, n, prot)
-    }))
+    0
+}
+
+/// Páginas commitadas de memória anônima: `preguicoso` só as marca como descartáveis; senão são
+/// devolvidas já e voltam zeradas, com a mesma proteção.
+fn devolve(addr: u64, len: u64, preguicoso: bool) -> Result<(), i64> {
+    section::regioes(addr, len, |a, n, info| {
+        if info.State != MEM_COMMIT {
+            return Ok(());
+        }
+        if preguicoso {
+            section::descarta(a, n);
+            return Ok(());
+        }
+        // SAFETY: região commitada da arena do convidado.
+        unsafe { VirtualFree(a as *mut c_void, n as usize, MEM_DECOMMIT) };
+        // SAFETY: o mesmo intervalo, ainda reservado.
+        let p = unsafe { VirtualAlloc(a as *const c_void, n as usize, MEM_COMMIT, info.Protect) };
+        if p.is_null() { Err(-ENOMEM) } else { Ok(()) }
+    })
 }
 
 /// brk(addr): addr == 0 consulta a quebra atual; falha devolve a quebra atual (semântica do Linux).

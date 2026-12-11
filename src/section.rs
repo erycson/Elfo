@@ -11,9 +11,10 @@ use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection}
 use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
-    MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-    SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery,
+    MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect,
+    VirtualQuery, VirtualUnlock,
 };
 
 #[link(name = "ntdll")]
@@ -41,6 +42,7 @@ unsafe extern "system" {
         size: *mut usize,
         free_type: u32,
     ) -> NTSTATUS;
+    fn NtUnmapViewOfSectionEx(process: HANDLE, base: *mut c_void, flags: u32) -> NTSTATUS;
     fn NtMapViewOfSectionEx(
         section: HANDLE,
         process: HANDLE,
@@ -172,9 +174,20 @@ pub fn commit(addr: u64, len: u64) -> Result<(), i64> {
     check(st)
 }
 
-/// Torna [addr, addr+len) de uma ou mais views inacessível, sem desfazê-las. Só as páginas
-/// commitadas mudam; as demais já falham ao acesso.
-pub fn bloqueia(addr: u64, len: u64) -> Result<(), i64> {
+/// Aplica `prot` (Win32) em [addr, addr+len), já commitado.
+pub fn protege(addr: u64, len: u64, prot: u32) -> Result<(), i64> {
+    let mut antes = 0u32;
+    // SAFETY: o kernel valida o intervalo; falha sem efeito.
+    let ok = unsafe { VirtualProtect(addr as *const c_void, len as usize, prot, &mut antes) };
+    if ok == 0 { Err(-ENOMEM) } else { Ok(()) }
+}
+
+/// Percorre as regiões de [addr, addr+len): (início, bytes, informação do kernel).
+pub fn regioes(
+    addr: u64,
+    len: u64,
+    mut f: impl FnMut(u64, u64, &MEMORY_BASIC_INFORMATION) -> Result<(), i64>,
+) -> Result<(), i64> {
     let end = addr + len;
     let mut a = addr;
     while a < end {
@@ -192,29 +205,95 @@ pub fn bloqueia(addr: u64, len: u64) -> Result<(), i64> {
             return Err(-ENOMEM);
         }
         let fim = (info.BaseAddress as u64 + info.RegionSize as u64).min(end);
-        if info.State == MEM_COMMIT {
-            let mut antes = 0u32;
-            // SAFETY: região commitada, informada pelo VirtualQuery.
-            let ok = unsafe {
-                VirtualProtect(
-                    a as *const c_void,
-                    (fim - a) as usize,
-                    PAGE_NOACCESS,
-                    &mut antes,
-                )
-            };
-            if ok == 0 {
-                return Err(-ENOMEM);
-            }
-        }
+        f(a, fim - a, &info)?;
         a = fim;
     }
     Ok(())
 }
 
+/// Torna [addr, addr+len) de views de arquivo inacessível, sem desfazê-las. Só as páginas
+/// commitadas mudam; as demais já falham ao acesso.
+pub fn bloqueia(addr: u64, len: u64) -> Result<(), i64> {
+    regioes(addr, len, |a, n, info| {
+        if info.State == MEM_COMMIT {
+            protege(a, n, PAGE_NOACCESS)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Avisa que o conteúdo de [addr, addr+len) não interessa mais (`MEM_RESET`): as páginas inteiras
+/// do intervalo podem sair da RAM sem ir para o arquivo de paginação.
+pub fn descarta(addr: u64, len: u64) {
+    let ini = addr.next_multiple_of(4096);
+    let fim = (addr + len) & !4095;
+    if ini >= fim {
+        return;
+    }
+    let mut base = ini as *mut c_void;
+    let mut size = (fim - ini) as usize;
+    // SAFETY: intervalo commitado do chamador; MEM_RESET não muda proteção nem commit.
+    unsafe {
+        NtAllocateVirtualMemory(
+            CURRENT_PROCESS,
+            &mut base,
+            0,
+            &mut size,
+            MEM_RESET,
+            PAGE_READWRITE,
+        );
+        // Destravar uma página não travada a retira do working set.
+        VirtualUnlock(ini as *const c_void, (fim - ini) as usize);
+    }
+}
+
+/// Mapeia `len` bytes de `sec` no placeholder que começa em `addr` (do mesmo tamanho).
+pub fn preenche(addr: u64, sec: &Section, off: u64, len: u64, prot: u32) -> Result<(), i64> {
+    let mut base = addr as *mut c_void;
+    let mut off = off as i64;
+    let mut size = len as usize;
+    // SAFETY: `addr` é um placeholder de `len` bytes, substituído pela view.
+    let st = unsafe {
+        NtMapViewOfSectionEx(
+            sec.0,
+            CURRENT_PROCESS,
+            &mut base,
+            &mut off,
+            &mut size,
+            MEM_REPLACE_PLACEHOLDER,
+            prot,
+            null_mut(),
+            0,
+        )
+    };
+    check(st)
+}
+
+/// Desfaz a view em `addr` deixando um placeholder: o endereço continua reservado e o acesso falha.
+pub fn esvazia(addr: u64) {
+    // SAFETY: `addr` é a base de uma view que substituiu um placeholder.
+    unsafe {
+        NtUnmapViewOfSectionEx(
+            CURRENT_PROCESS,
+            addr as *mut c_void,
+            MEM_PRESERVE_PLACEHOLDER,
+        )
+    };
+}
+
+/// Libera um placeholder.
+pub fn libera(addr: u64) {
+    let mut b = addr as *mut c_void;
+    let mut l = 0usize;
+    // SAFETY: libera o placeholder que começa em `addr`.
+    unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut b, &mut l, MEM_RELEASE) };
+}
+
 /// Pedaço de uma view contínua: `len` bytes de `sec` a partir de `off`.
 pub struct Pedaco<'a> {
-    pub sec: &'a Section,
+    /// `None` deixa o pedaço vazio (placeholder).
+    pub sec: Option<&'a Section>,
     pub off: u64,
     pub len: u64,
 }
@@ -240,7 +319,7 @@ pub fn map_contiguo(pedacos: &[Pedaco], prot: u32) -> Result<Vec<u64>, i64> {
     };
     check(st)?;
     let inicio = base as u64;
-    let mut feitos: Vec<u64> = Vec::with_capacity(pedacos.len());
+    let mut feitos: Vec<(u64, bool)> = Vec::with_capacity(pedacos.len());
     let mut addr = inicio;
     for (i, p) in pedacos.iter().enumerate() {
         // Separa do restante o placeholder deste pedaço (o último já tem o tamanho certo).
@@ -261,42 +340,24 @@ pub fn map_contiguo(pedacos: &[Pedaco], prot: u32) -> Result<Vec<u64>, i64> {
                 return Err(e);
             }
         }
-        let mut b = addr as *mut c_void;
-        let mut off = p.off as i64;
-        let mut vsize = p.len as usize;
-        // SAFETY: `b` é um placeholder de exatamente `p.len` bytes, substituído pela view.
-        let st = unsafe {
-            NtMapViewOfSectionEx(
-                p.sec.0,
-                CURRENT_PROCESS,
-                &mut b,
-                &mut off,
-                &mut vsize,
-                MEM_REPLACE_PLACEHOLDER,
-                prot,
-                null_mut(),
-                0,
-            )
-        };
-        if let Err(e) = check(st) {
+        if let Some(sec) = p.sec
+            && let Err(e) = preenche(addr, sec, p.off, p.len, prot)
+        {
             desfaz(&feitos, addr);
             return Err(e);
         }
-        feitos.push(addr);
+        feitos.push((addr, p.sec.is_some()));
         addr += p.len;
     }
-    Ok(feitos)
+    Ok(feitos.into_iter().map(|(b, _)| b).collect())
 }
 
-/// Limpa uma montagem que falhou: views já feitas e o placeholder que sobrou em `resto`.
-fn desfaz(feitos: &[u64], resto: u64) {
-    for &b in feitos {
-        unmap(b);
+/// Limpa uma montagem que falhou: pedaços já feitos e o placeholder que sobrou em `resto`.
+fn desfaz(feitos: &[(u64, bool)], resto: u64) {
+    for &(b, mapeado) in feitos {
+        if mapeado { unmap(b) } else { libera(b) }
     }
-    let mut b = resto as *mut c_void;
-    let mut l = 0usize;
-    // SAFETY: libera o placeholder remanescente que começa em `resto`.
-    unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut b, &mut l, MEM_RELEASE) };
+    libera(resto);
 }
 
 /// View mapeada de uma seção. `user` é o endereço que o convidado recebe (base + deslocamento

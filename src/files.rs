@@ -6,7 +6,9 @@
 use crate::procfs;
 use crate::ram::RamNode;
 use crate::section::{self, Section};
-use crate::sys::errno::{EACCES, EBADF, EEXIST, EINVAL, EISDIR, EMFILE, ENOENT, ENOTDIR};
+use crate::sys::errno::{
+    EACCES, EBADF, EEXIST, EINVAL, EISDIR, EMFILE, ENOENT, ENOTDIR, EOPNOTSUPP,
+};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -535,6 +537,48 @@ pub fn truncate(fd: u64, len: u64) -> i64 {
             Err(e) => e,
         },
         _ => -EINVAL,
+    })
+    .unwrap_or_else(|e| e)
+}
+
+const FALLOC_KEEP_SIZE: u64 = 1;
+const FALLOC_PUNCH_HOLE: u64 = 2;
+
+/// fallocate: modo 0 estende o arquivo; `PUNCH_HOLE|KEEP_SIZE` devolve a memória do trecho (só
+/// arquivo em RAM). `KEEP_SIZE` sozinho é reserva antecipada, que aqui não muda nada.
+pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
+    if (off as i64) < 0 || (len as i64) <= 0 {
+        return -EINVAL;
+    }
+    let fura = mode == FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE;
+    if !(fura || mode == 0 || mode == FALLOC_KEEP_SIZE) {
+        return -EOPNOTSUPP;
+    }
+    let fim = off.saturating_add(len);
+    with_fd(fd, |entry| match entry {
+        Fd::Ram {
+            node,
+            writable: true,
+            ..
+        } => {
+            let r = if fura {
+                node.fura(off, len)
+            } else if mode == 0 && fim > node.size() {
+                node.set_len(fim)
+            } else {
+                Ok(())
+            };
+            r.map_or_else(|e| e, |()| 0)
+        }
+        Fd::File { .. } if fura => -EOPNOTSUPP,
+        Fd::File { f, .. } => match f.metadata() {
+            Ok(m) if mode == 0 && fim > m.len() => {
+                f.set_len(fim).map_or_else(|e| io_errno(&e), |()| 0)
+            }
+            Ok(_) => 0,
+            Err(e) => io_errno(&e),
+        },
+        _ => -EBADF,
     })
     .unwrap_or_else(|e| e)
 }

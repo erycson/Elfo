@@ -22,11 +22,11 @@
 use crate::mm::PAGE;
 use crate::section::{self, GRAN, Pedaco, Section, View};
 use crate::sys::errno::{EINVAL, ENOMEM};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE};
 
 /// Passo padrão de crescimento.
-const PASSO_PADRAO: u64 = 8 << 20;
+const PASSO_PADRAO: u64 = 2 << 20;
 /// Limite de posições do índice, para um deslocamento absurdo virar erro e não esgotar a memória.
 const MAX_SEGMENTOS: u64 = 1 << 22;
 
@@ -36,7 +36,7 @@ fn passo_configurado() -> u64 {
     *PASSO.get_or_init(|| match std::env::var("ELFO_CRESCE") {
         Err(_) => PASSO_PADRAO,
         Ok(v) => le_passo(&v).unwrap_or_else(|| {
-            eprintln!("[loader] ELFO_CRESCE invalido ({v}); usando mb:8");
+            eprintln!("[loader] ELFO_CRESCE invalido ({v}); usando mb:2");
             PASSO_PADRAO
         }),
     })
@@ -103,24 +103,145 @@ struct Data {
     segs: Vec<Option<Segmento>>,
     /// Tamanho do arquivo, como o convidado vê (`fstat`, `lseek`).
     len: u64,
+    /// Mapeamentos vivos, para tirar e repor segmentos neles quando o arquivo muda de tamanho.
+    mapas: Vec<Weak<Mapa>>,
+}
+
+/// Trecho de um mapeamento de arquivo em RAM que cai num segmento.
+struct Parte {
+    addr: u64,
+    len: u64,
+    indice: usize,
+    /// Deslocamento dentro do segmento.
+    dentro: u64,
+    /// `None`: o arquivo não chega ao segmento e o endereço é um placeholder (acesso falha).
+    /// O clone da seção impede que ela pareça sem uso enquanto estiver mapeada.
+    sec: Option<Arc<Section>>,
 }
 
 /// Views de um mapeamento do convidado, desfeitas quando o último dono as solta.
 pub struct Mapa {
     /// Endereço que o convidado recebe.
     pub user: u64,
-    /// Início de cada pedaço da faixa (cada um é uma view do NT).
-    pub bases: Vec<u64>,
-    /// Seções usadas pela faixa: impedem o arquivo de soltar os segmentos enquanto mapeados.
-    pub _secs: Vec<Arc<Section>>,
+    /// Base da view única de um arquivo do disco.
+    disco: Option<u64>,
+    /// Proteção Win32 com que as views são criadas.
+    prot: u32,
+    partes: Mutex<Vec<Parte>>,
+    /// Proteções pedidas depois (`mprotect`, `munmap` parcial), refeitas quando uma view é reposta.
+    ajustes: Mutex<Vec<(u64, u64, u32)>>,
+}
+
+/// Commit e proteção da interseção de [ini, ini+len) com a parte.
+fn aplica(p: &Parte, ini: u64, len: u64, prot: u32) -> Result<(), i64> {
+    let a = ini.max(p.addr);
+    let b = (ini + len).min(p.addr + p.len);
+    if a >= b || p.sec.is_none() {
+        return Ok(());
+    }
+    section::commit(a, b - a)?;
+    section::protege(a, b - a, prot)
+}
+
+impl Mapa {
+    /// Mapeamento de um arquivo do disco: uma view comum.
+    pub fn de_disco(v: View) -> Mapa {
+        Mapa {
+            user: v.user,
+            disco: Some(v.base),
+            prot: 0,
+            partes: Mutex::new(Vec::new()),
+            ajustes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn partes(&self) -> MutexGuard<'_, Vec<Parte>> {
+        self.partes.lock().expect("mutex de mapa envenenado")
+    }
+
+    /// Aplica a proteção Win32 `prot` em [addr, addr+len). Em arquivo em RAM ela vale também
+    /// para os segmentos que ainda vão aparecer ou ser trocados.
+    pub fn protege(&self, addr: u64, len: u64, prot: u32) -> Result<(), i64> {
+        if self.disco.is_some() {
+            return if prot == PAGE_NOACCESS {
+                section::bloqueia(addr, len)
+            } else {
+                section::protege(addr, len, prot)
+            };
+        }
+        let partes = self.partes();
+        let mut ajustes = self.ajustes.lock().expect("mutex de ajustes envenenado");
+        // Um ajuste novo substitui os que ele cobre por inteiro.
+        ajustes.retain(|&(a, n, _)| a < addr || a + n > addr + len);
+        ajustes.push((addr, len, prot));
+        partes.iter().try_for_each(|p| aplica(p, addr, len, prot))
+    }
+
+    /// Tira o segmento `indice` do mapeamento, deixando o endereço vazio.
+    fn esvazia(&self, indice: usize) {
+        for p in self.partes().iter_mut().filter(|p| p.indice == indice) {
+            if p.sec.is_some() {
+                section::esvazia(p.addr);
+                p.sec = None;
+            }
+        }
+    }
+
+    /// Põe o segmento `indice` nas partes vazias, no mesmo endereço de sempre.
+    fn preenche(&self, indice: usize, sec: &Arc<Section>) -> Result<(), i64> {
+        let mut partes = self.partes();
+        let ajustes = self.ajustes.lock().expect("mutex de ajustes envenenado");
+        for p in partes.iter_mut().filter(|p| p.indice == indice) {
+            if p.sec.is_some() {
+                continue;
+            }
+            section::preenche(p.addr, sec, p.dentro, p.len, self.prot)?;
+            p.sec = Some(Arc::clone(sec));
+            for &(a, n, prot) in ajustes.iter() {
+                aplica(p, a, n, prot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Índices das partes vazias cujo segmento começa antes de `len`.
+    fn vazias(&self, passo: u64, len: u64, saida: &mut Vec<usize>) {
+        for p in self.partes().iter() {
+            if p.sec.is_none() && (p.indice as u64) * passo < len {
+                saida.push(p.indice);
+            }
+        }
+    }
 }
 
 impl Drop for Mapa {
     fn drop(&mut self) {
-        for &b in &self.bases {
-            section::unmap(b);
+        if let Some(base) = self.disco {
+            section::unmap(base);
+        }
+        let partes = self.partes.get_mut().expect("mutex de mapa envenenado");
+        for p in partes.iter() {
+            if p.sec.is_some() {
+                section::unmap(p.addr);
+            } else {
+                section::libera(p.addr);
+            }
         }
     }
+}
+
+/// Mapeamentos ainda vivos (os desfeitos saem da lista).
+fn vivos(d: &mut Data) -> Vec<Arc<Mapa>> {
+    d.mapas.retain(|m| m.strong_count() > 0);
+    d.mapas.iter().filter_map(Weak::upgrade).collect()
+}
+
+/// Solta o segmento `i`: sai dos mapeamentos e a memória volta ao sistema.
+fn solta_segmento(d: &mut Data, i: usize) {
+    for m in vivos(d) {
+        m.esvazia(i);
+    }
+    d.segs[i] = None;
 }
 
 pub struct RamNode {
@@ -155,6 +276,7 @@ impl RamNode {
             d: Mutex::new(Data {
                 segs: Vec::new(),
                 len: 0,
+                mapas: Vec::new(),
             }),
         })
     }
@@ -208,6 +330,30 @@ impl RamNode {
         Ok(())
     }
 
+    /// Repõe nos mapeamentos os segmentos que o arquivo, com tamanho `len`, alcança.
+    fn acompanha(&self, d: &mut Data, len: u64) -> Result<(), i64> {
+        let mapas = vivos(d);
+        let mut faltam = Vec::new();
+        for m in &mapas {
+            m.vazias(self.passo, len, &mut faltam);
+        }
+        faltam.sort_unstable();
+        faltam.dedup();
+        for i in faltam {
+            self.alcanca(d, i as u64)?;
+            if d.segs[i].is_none() {
+                d.segs[i] = Some(Segmento::novo(self.passo)?);
+            }
+            let s = d.segs[i].as_mut().expect("segmento recem-criado");
+            let usado = (len - i as u64 * self.passo).next_multiple_of(PAGE);
+            s.commita(usado.min(self.passo))?;
+            for m in &mapas {
+                m.preenche(i, &s.sec)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Commita nos segmentos mapeados tudo que passou a fazer parte do arquivo em [de, ate).
     fn commita_mapeados(&self, d: &mut Data, de: u64, ate: u64) -> Result<(), i64> {
         if ate <= de {
@@ -215,7 +361,13 @@ impl RamNode {
         }
         let primeiro = (de / self.passo) as usize;
         let ultimo = ((ate - 1) / self.passo) as usize;
-        for (i, s) in d.segs.iter_mut().enumerate().take(ultimo + 1).skip(primeiro) {
+        for (i, s) in d
+            .segs
+            .iter_mut()
+            .enumerate()
+            .take(ultimo + 1)
+            .skip(primeiro)
+        {
             let Some(s) = s else { continue };
             if s.mapeado() {
                 let ini = i as u64 * self.passo;
@@ -246,6 +398,7 @@ impl RamNode {
         }
         if end > d.len {
             let antes = d.len;
+            self.acompanha(&mut d, end)?;
             self.commita_mapeados(&mut d, antes, end)?;
         }
         let mut feito = 0usize;
@@ -263,40 +416,97 @@ impl RamNode {
         Ok(data.len())
     }
 
-    /// Define o tamanho: encolhe (zerando a sobra) ou estende com zeros.
+    /// Define o tamanho: encolhe (devolvendo a memória cortada) ou estende com zeros. Como no
+    /// Linux, o que fica além do fim deixa de existir mesmo para quem tem o arquivo mapeado.
     pub fn set_len(&self, new_len: u64) -> Result<(), i64> {
         let mut d = self.lock();
         let len = d.len;
         if new_len < len {
-            let passo = self.passo;
-            for (i, s) in d.segs.iter_mut().enumerate() {
-                let ini = i as u64 * passo;
-                let Some(seg) = s else { continue };
-                if ini >= new_len && !seg.mapeado() {
-                    // Ninguém enxerga o segmento: a memória é devolvida.
-                    *s = None;
+            for i in (new_len / self.passo) as usize..d.segs.len() {
+                if d.segs[i].is_none() {
                     continue;
                 }
-                // Zera o commitado além do novo tamanho (também o que um mapeamento escreveu
-                // depois do antigo fim).
-                let de = new_len.saturating_sub(ini).min(seg.com);
-                // SAFETY: [de, com) está commitado na view do segmento.
-                unsafe {
-                    std::ptr::write_bytes((seg.view + de) as *mut u8, 0, (seg.com - de) as usize);
+                let ini = i as u64 * self.passo;
+                if ini >= new_len {
+                    solta_segmento(&mut d, i);
+                } else {
+                    self.corta_segmento(&mut d, i, new_len - ini)?;
                 }
             }
             while d.segs.last().is_some_and(|s| s.is_none()) {
                 d.segs.pop();
             }
         } else {
+            self.acompanha(&mut d, new_len)?;
             self.commita_mapeados(&mut d, len, new_len)?;
         }
         d.len = new_len;
         Ok(())
     }
 
+    /// Mantém só os `fica` primeiros bytes do segmento `i`. O commit de uma seção só volta quando
+    /// ela é fechada: se há o que devolver, o começo é copiado para um segmento novo.
+    fn corta_segmento(&self, d: &mut Data, i: usize, fica: u64) -> Result<(), i64> {
+        let paginas = fica.next_multiple_of(PAGE);
+        let s = d.segs[i].as_mut().expect("segmento existente");
+        if s.com >= paginas + GRAN {
+            let mut novo = Segmento::novo(self.passo)?;
+            novo.commita(paginas)?;
+            // SAFETY: [0, fica) está commitado nos dois segmentos, que são distintos.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    s.view as *const u8,
+                    novo.view as *mut u8,
+                    fica as usize,
+                );
+            }
+            solta_segmento(d, i);
+            for m in vivos(d) {
+                m.preenche(i, &novo.sec)?;
+            }
+            d.segs[i] = Some(novo);
+        } else if s.com > fica {
+            // SAFETY: [fica, com) está commitado na view do segmento.
+            unsafe {
+                std::ptr::write_bytes((s.view + fica) as *mut u8, 0, (s.com - fica) as usize);
+            }
+        }
+        Ok(())
+    }
+
+    /// `fallocate(PUNCH_HOLE)`: zera [off, off+n) sem mudar o tamanho e devolve a memória.
+    pub fn fura(&self, off: u64, n: u64) -> Result<(), i64> {
+        let mut d = self.lock();
+        let len = d.len;
+        let fim = off.saturating_add(n).min(len);
+        if off >= fim {
+            return Ok(());
+        }
+        for i in (off / self.passo) as usize..d.segs.len() {
+            let ini = i as u64 * self.passo;
+            if ini >= fim {
+                break;
+            }
+            if d.segs[i].is_none() {
+                continue;
+            }
+            if off <= ini && fim >= (ini + self.passo).min(len) {
+                solta_segmento(&mut d, i);
+                continue;
+            }
+            let s = d.segs[i].as_ref().expect("segmento existente");
+            let a = off.saturating_sub(ini).min(s.com);
+            let b = (fim - ini).min(s.com);
+            // SAFETY: [a, b) está commitado na view do segmento.
+            unsafe { std::ptr::write_bytes((s.view + a) as *mut u8, 0, (b - a) as usize) };
+            section::descarta(s.view + a, b - a);
+        }
+        // Onde há mapeamento, o buraco precisa continuar acessível (lendo zeros).
+        self.acompanha(&mut d, len)
+    }
+
     /// Mapeia [off, off+len) numa faixa contínua.
-    pub fn map(&self, off: u64, len: u64, prot: u32) -> Result<Mapa, i64> {
+    pub fn map(&self, off: u64, len: u64, prot: u32) -> Result<Arc<Mapa>, i64> {
         // O NT só começa uma view em múltiplo de 64 KB do arquivo: a sobra à esquerda entra junto.
         let delta = off % GRAN;
         let ini = off - delta;
@@ -304,34 +514,57 @@ impl RamNode {
         if len == 0 {
             return Err(-EINVAL);
         }
+        if (fim - 1) / self.passo >= MAX_SEGMENTOS {
+            return Err(-ENOMEM);
+        }
         let mut d = self.lock();
-        self.alcanca(&mut d, (fim - 1) / self.passo)?;
         let tam = d.len;
+        // Só os segmentos que o arquivo alcança existem; o resto da faixa fica vazio.
         let mut secs = Vec::new();
         for (i, _, _) in pedacos(self.passo, ini, fim - ini) {
+            let base = i as u64 * self.passo;
+            if base >= tam {
+                secs.push(None);
+                continue;
+            }
+            self.alcanca(&mut d, i as u64)?;
             if d.segs[i].is_none() {
                 d.segs[i] = Some(Segmento::novo(self.passo)?);
             }
             let s = d.segs[i].as_mut().expect("segmento recem-criado");
-            let base = i as u64 * self.passo;
-            let usado = tam.saturating_sub(base).next_multiple_of(PAGE);
-            s.commita(usado.min(self.passo))?;
-            secs.push(Arc::clone(&s.sec));
+            s.commita((tam - base).next_multiple_of(PAGE).min(self.passo))?;
+            secs.push(Some(Arc::clone(&s.sec)));
         }
         let partes: Vec<Pedaco> = pedacos(self.passo, ini, fim - ini)
             .zip(&secs)
             .map(|((_, dentro, take), sec)| Pedaco {
-                sec,
+                sec: sec.as_deref(),
                 off: dentro,
                 len: take.next_multiple_of(PAGE),
             })
             .collect();
         let bases = section::map_contiguo(&partes, prot)?;
-        Ok(Mapa {
+        let partes: Vec<Parte> = pedacos(self.passo, ini, fim - ini)
+            .zip(secs)
+            .zip(&bases)
+            .map(|(((indice, dentro, take), sec), &addr)| Parte {
+                addr,
+                len: take.next_multiple_of(PAGE),
+                indice,
+                dentro,
+                sec,
+            })
+            .collect();
+        let mapa = Arc::new(Mapa {
             user: bases[0] + delta,
-            bases,
-            _secs: secs,
-        })
+            disco: None,
+            prot,
+            partes: Mutex::new(partes),
+            ajustes: Mutex::new(Vec::new()),
+        });
+        vivos(&mut d);
+        d.mapas.push(Arc::downgrade(&mapa));
+        Ok(mapa)
     }
 }
 
@@ -439,10 +672,17 @@ mod testes {
             n.set_len(10).unwrap();
             n.set_len(1 << 20).unwrap();
             // SAFETY: mesma faixa de antes, ainda mapeada.
-            assert!(unsafe { mem(m.user, 1 << 20) }[10..].iter().all(|&b| b == 0));
+            assert!(
+                unsafe { mem(m.user, 1 << 20) }[10..]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
             n.write_at(900 << 10, b"depois").unwrap();
             // SAFETY: idem.
-            assert_eq!(&unsafe { mem(m.user, 1 << 20) }[900 << 10..][..6], b"depois");
+            assert_eq!(
+                &unsafe { mem(m.user, 1 << 20) }[900 << 10..][..6],
+                b"depois"
+            );
             drop(m);
         }
     }
@@ -461,16 +701,51 @@ mod testes {
     }
 
     #[test]
-    fn segmento_mapeado_nao_e_solto_ao_truncar() {
-        let n = RamNode::com_passo(GRAN);
-        n.write_at(0, &padrao(300 << 10, 2)).unwrap();
-        let m = n.map(0, 300 << 10, PAGE_READWRITE).expect("map");
-        n.set_len(0).unwrap();
-        n.write_at(0, &padrao(300 << 10, 8)).unwrap();
-        // SAFETY: faixa mapeada; o arquivo voltou ao mesmo tamanho.
-        assert_eq!(unsafe { mem(m.user, 300 << 10) }, padrao(300 << 10, 8));
-        drop(m);
-        n.set_len(0).unwrap();
-        assert!(n.lock().segs.is_empty(), "segmentos sem mapa são soltos");
+    fn truncar_solta_segmentos_mapeados_e_crescer_os_repoe() {
+        for passo in PASSOS {
+            let n = RamNode::com_passo(passo);
+            n.write_at(0, &padrao(300 << 10, 2)).unwrap();
+            let m = n.map(0, 1 << 20, PAGE_READWRITE).expect("map");
+            n.set_len(0).unwrap();
+            assert!(n.lock().segs.is_empty(), "nada sobra no índice");
+            assert!(m.partes().iter().all(|p| p.sec.is_none()), "nem no mapa");
+            n.write_at(0, &padrao(300 << 10, 8)).unwrap();
+            // SAFETY: faixa mapeada; o arquivo voltou a 300 KB.
+            assert_eq!(unsafe { mem(m.user, 300 << 10) }, padrao(300 << 10, 8));
+            // Corte no meio de um segmento: o começo continua no mesmo ponteiro.
+            n.set_len(5000).unwrap();
+            // SAFETY: [0, 5000) está dentro do arquivo.
+            assert_eq!(unsafe { mem(m.user, 5000) }, padrao(5000, 8));
+            n.set_len(1 << 20).unwrap();
+            // SAFETY: o arquivo tem o tamanho da faixa mapeada.
+            assert!(
+                unsafe { mem(m.user, 1 << 20) }[5000..]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
+    }
+
+    #[test]
+    fn furar_zera_o_trecho_e_mantem_o_tamanho() {
+        for passo in PASSOS {
+            let n = RamNode::com_passo(passo);
+            let dados = padrao(700 << 10, 5);
+            n.write_at(0, &dados).unwrap();
+            let m = n.map(0, 700 << 10, PAGE_READWRITE).expect("map");
+            n.fura(10_000, 500 << 10).unwrap();
+            let mut esperado = dados.clone();
+            esperado[10_000..10_000 + (500 << 10)].fill(0);
+            assert_eq!(n.size(), dados.len() as u64);
+            assert_eq!(le(&n, 0, dados.len()), esperado, "passo={passo}");
+            // SAFETY: faixa mapeada e dentro do arquivo.
+            assert_eq!(unsafe { mem(m.user, 700 << 10) }, &esperado[..]);
+            drop(m);
+            n.fura(0, 700 << 10).unwrap();
+            assert!(
+                n.lock().segs.iter().all(Option::is_none),
+                "sem mapa, tudo é solto"
+            );
+        }
     }
 }
