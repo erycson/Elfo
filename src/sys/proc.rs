@@ -1,8 +1,9 @@
 //! Syscalls de processo/thread e o mínimo de terminal exigido pelo musl.
 
-use super::errno::{EFAULT, EINVAL, ENOTTY, EPERM};
+use super::errno::{EAGAIN, EFAULT, EINVAL, ENOSYS, ENOTTY, EPERM, ETIMEDOUT};
 use crate::fsemu;
 use crate::mem;
+use std::time::Duration;
 const RLIMIT_NOFILE: u64 = 7;
 const RLIMIT_STACK: u64 = 3;
 
@@ -195,6 +196,40 @@ pub fn getrandom(buf: u64, len: u64) -> i64 {
         len as i64
     } else {
         -super::errno::EIO
+    }
+}
+
+const FUTEX_WAIT: u64 = 0;
+const FUTEX_WAKE: u64 = 1;
+
+/// futex. O convidado tem um único thread, então ninguém pode acordar um WAIT:
+/// - WAIT com valor diferente: -EAGAIN, como no Linux.
+/// - WAIT com prazo: dorme o prazo e devolve -ETIMEDOUT.
+/// - WAIT sem prazo e valor igual: travaria para sempre; o loader encerra com erro.
+/// - WAKE: não há ninguém esperando, então devolve 0.
+pub fn futex(uaddr: u64, op: u64, val: u64, timeout: u64) -> i64 {
+    if uaddr == 0 {
+        return -EFAULT;
+    }
+    // Remove FUTEX_PRIVATE_FLAG (128) e FUTEX_CLOCK_REALTIME (256).
+    match op & 0x7f {
+        FUTEX_WAIT => {
+            // SAFETY: uaddr é o endereço de um u32 do convidado (alinhado por contrato do futex).
+            let atual = unsafe { mem::read(uaddr, 4) } as u32;
+            if atual != val as u32 {
+                return -EAGAIN;
+            }
+            if timeout == 0 {
+                eprintln!("[loader] futex WAIT sem prazo: o unico thread travaria para sempre");
+                exit_process(134);
+            }
+            // SAFETY: timeout aponta para struct timespec de 16 bytes no convidado.
+            let (seg, nseg) = unsafe { (mem::read(timeout, 8), mem::read(timeout + 8, 8)) };
+            std::thread::sleep(Duration::new(seg, nseg as u32));
+            -ETIMEDOUT
+        }
+        FUTEX_WAKE => 0,
+        _ => -ENOSYS,
     }
 }
 

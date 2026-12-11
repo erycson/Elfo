@@ -28,6 +28,8 @@ pub mod errno {
     pub const ENOTTY: i64 = 25;
     pub const ENOSYS: i64 = 38;
     pub const EPERM: i64 = 1;
+    pub const EAGAIN: i64 = 11;
+    pub const ETIMEDOUT: i64 = 110;
 }
 
 const SYS_MMAP: u64 = 9;
@@ -84,11 +86,20 @@ const SYS_GETRLIMIT: u64 = 97;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_FUTEX: u64 = 202;
 
 /// Executa a syscall descrita pelo contexto (rax = número) e devolve o valor para rax.
 pub fn dispatch(c: &CONTEXT) -> i64 {
-    let nr = c.Rax;
-    let a = [c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8, c.R9];
+    dispatch_nr(c.Rax, [c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8, c.R9])
+}
+
+/// Entrada dos trampolins: os stubs chamam esta função com o número e os seis argumentos.
+/// ABI Win64 (é chamada de código gerado), por isso `extern "win64"`.
+pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    dispatch_nr(nr, [a0, a1, a2, a3, a4, a5])
+}
+
+fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
     trace!("syscall {nr} args={:x?}", &a[..3]);
     match nr {
         SYS_WRITE => io::write(a[0], a[1], a[2]),
@@ -139,6 +150,7 @@ pub fn dispatch(c: &CONTEXT) -> i64 {
         SYS_PRLIMIT64 => proc::prlimit64(a[1], a[2], a[3]),
         SYS_ACCESS => fs::access(a[0], a[1]),
         SYS_SET_TID_ADDRESS => proc::set_tid_address(),
+        SYS_FUTEX => proc::futex(a[0], a[1], a[2], a[3]),
         SYS_EXIT | SYS_EXIT_GROUP => proc::exit_process(a[0]),
         _ => {
             eprintln!(

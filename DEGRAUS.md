@@ -11,7 +11,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 3 | Binário dinâmico: PT_INTERP + ld-musl, mmap executável com reescrita de código | feito | mesmo commit do 2b |
 | 4 | Python, depois PHP | feito | commit do degrau 4 (ver git log) |
 | 5 | AppContainer + Job Object | feito (AppContainer opt-in, ver nota) | commit do degrau 5 (ver git log) |
-| 6 | Trampolines para read/write/futex (quentes) | pendente | |
+| 6 | Trampolines para read/write/futex (quentes) | feito (ganho pequeno, ver nota) | commit do degrau 6 (ver git log) |
 
 ## Detalhes
 
@@ -51,9 +51,13 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - `ELFO_SANDBOX=appcontainer` cria o perfil AppContainer `elfo.guest` (sem capacidades) e roda o filho nele. Limitação: o perfil não tem ACL na raiz do convidado, então o filho dá "Acesso negado". O loader imprime o SID e o `icacls` que concede leitura. Esse `icacls` altera ACL das fixtures e fica a seu critério; ainda não foi executado.
 - Testes: `tests/sandbox.rs` (Job roda e devolve saída; propaga código de saída; AppContainer cria o perfil e mostra o SID).
 
-### 6: pendente
-- Trampolines para as syscalls quentes, evitando a ida ao VEH.
-- 6: trampolines para as syscalls quentes, evitando a ida ao VEH.
+### 6: feito (ganho pequeno, ver nota)
+- Janela de instruções lineares (>= 5 bytes) terminando no `syscall` vira `jmp rel32` para um stub RX perto do código. O stub executa a cópia da janela (que deixa o número em rax), salva os registradores do Linux, chama `sys::fast` no ABI Win64 e volta. Vale para qualquer syscall, não só read/write/futex.
+- Recusa (int3 como antes): janela com desvio direto, RIP-relativo, ou alvo de salto dentro dela; `syscall` com janela pequena demais.
+- `fs:` continua por int3. `ELFO_NO_TRAMP=1` desliga os trampolins (comparação).
+- Testes: unitários em `src/rewrite.rs` (janela, alvo de salto, RIP-relativo, stub) e suíte completa passando com e sem trampolins.
+- Nota de ganho: 493 trampolins instalados no busybox. Medido com 300 execuções de `busybox echo`: 17,5 s com trampolim contra 18,1 s sem (cerca de 3%). O tempo é dominado pela inicialização do processo, então o ganho não é conclusivo; falta um benchmark com carga de syscalls.
+- Limitações: salto indireto (jmp/call por registrador ou memória) não é verificado; o stub não preserva xmm (Win64 trata xmm0-5 como voláteis e o musl não as usa entre syscalls, assumido); a `mov eax` + `syscall` padrão de `read`/`write` no musl não é adjacente, por isso a janela recua até cobrir 5 bytes.
 
 ## Limitações conhecidas (vale para todos os degraus)
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.

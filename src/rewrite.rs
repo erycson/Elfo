@@ -1,33 +1,155 @@
 //! Desmontagem linear (iced-x86) e reescrita das seções executáveis.
 //!
-//! - `syscall` (0F 05) vira int3 + nop (2 bytes, mesmo tamanho).
+//! - `syscall` (0F 05) vira int3 + nop (2 bytes). O VEH executa a syscall (caminho lento).
+//! - Trampolim (degrau 6): quando há uma janela de instruções lineares de pelo menos 5 bytes
+//!   terminando no `syscall`, a janela vira `jmp stub` + nops. O stub executa as instruções
+//!   originais da janela (copiadas), chama `sys::fast` com o número em rax e volta para a
+//!   instrução seguinte ao syscall. Assim não há ida ao VEH. O número vem de rax em tempo de
+//!   execução, então vale para qualquer syscall (read, write, futex, ...).
+//!   Os stubs ficam num bloco RX perto do código (o jmp rel32 precisa de ±2 GB).
 //! - instruções com prefixo `fs:` viram int3 + nops; o VEH emula o acesso.
+//!
+//! Uma janela só é usada se nenhuma instrução dela desvia (jmp/call/jcc) nem usa RIP
+//! relativo (a cópia mudaria o significado), e se nenhum alvo de salto cai dentro dela
+//! depois do início (quem chega lá executaria o meio da janela). Senão, int3.
 //!
 //! Só bytes em fronteira de instrução são alterados, então 0F 05 dentro de
 //! imediato ou deslocamento não é confundido com syscall.
+//!
+//! Limitação: salto indireto (jmp/call por registrador ou memória) não tem alvo conhecido,
+//! então não é verificado. O código do musl não gera esse padrão no meio de uma janela.
 
 use crate::elf::{Elf, PF_X};
-use crate::mem;
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Register};
-use std::slice;
+use crate::{mem, mm, sys, trace};
+use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
+use std::collections::BTreeSet;
+use std::{env, ptr, slice};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+};
 
 const INT3: u8 = 0xCC;
 const NOP: u8 = 0x90;
+const GRAN: u64 = 0x10000;
+/// Tamanho reservado por stub: cópia da janela (até ~40 bytes) mais o corpo fixo (99 bytes).
+const STUB_MAX: usize = 192;
+/// Variável de ambiente que desliga os trampolins (para comparar com o caminho do VEH).
+const VAR_SEM_TRAMP: &str = "ELFO_NO_TRAMP";
+/// Bytes mínimos para acomodar `jmp rel32`.
+const JMP_LEN: u64 = 5;
 
-/// Instruções de `code` (carregado em `ip0`) que precisam de trap.
+/// Syscall que vira trampolim: a janela `ip..ret` é trocada por `jmp stub`.
+#[derive(Clone)]
+struct Tramp {
+    /// Início da janela (onde entra o jmp).
+    ip: u64,
+    /// Fim da janela = instrução seguinte ao syscall (para onde o stub volta).
+    ret: u64,
+    /// Instruções originais que precedem o syscall dentro da janela (copiadas para o stub).
+    reloc: Vec<u8>,
+    /// O syscall original, para cair no int3 se o trampolim não puder ser instalado.
+    sys: Instruction,
+}
+
+/// Resultado da varredura: o que vira int3 e o que vira trampolim.
+#[derive(Default)]
+struct Scan {
+    traps: Vec<Instruction>,
+    tramps: Vec<Tramp>,
+}
+
+/// Instruções de `code` (carregado em `ip0`) que precisam de int3.
+#[cfg(test)]
 pub fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
-    let mut out = Vec::new();
+    scan(code, ip0).traps
+}
+
+fn scan(code: &[u8], ip0: u64) -> Scan {
+    let mut todas: Vec<Instruction> = Vec::new();
     let mut dec = Decoder::with_ip(64, code, ip0, DecoderOptions::NONE);
     let mut ins = Instruction::default();
     while dec.can_decode() {
         dec.decode_out(&mut ins);
-        if !ins.is_invalid()
-            && (ins.code() == Code::Syscall || ins.segment_prefix() == Register::FS)
-        {
-            out.push(ins);
+        todas.push(ins);
+    }
+    // Alvos de salto direto: nenhuma janela pode conter um deles depois do início.
+    let alvos: BTreeSet<u64> = todas
+        .iter()
+        .filter(|i| !i.is_invalid() && desvio_direto(i))
+        .map(Instruction::near_branch_target)
+        .collect();
+
+    let mut out = Scan::default();
+    for k in 0..todas.len() {
+        let ins = todas[k];
+        if ins.is_invalid() {
+            continue;
+        }
+        if ins.code() == Code::Syscall {
+            match janela(&todas, k, &alvos, code, ip0) {
+                Some(t) => out.tramps.push(t),
+                None => out.traps.push(ins),
+            }
+        } else if ins.segment_prefix() == Register::FS {
+            out.traps.push(ins);
         }
     }
     out
+}
+
+/// Desvio direto (call, jmp ou jcc com alvo fixo no código).
+fn desvio_direto(i: &Instruction) -> bool {
+    matches!(
+        i.flow_control(),
+        FlowControl::Call | FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+    ) && matches!(
+        i.op0_kind(),
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+    )
+}
+
+/// Instrução que pode ser copiada para o stub sem mudar de significado.
+fn copiavel(i: &Instruction) -> bool {
+    !i.is_invalid()
+        && i.code() != Code::Syscall
+        && i.segment_prefix() != Register::FS
+        && i.flow_control() == FlowControl::Next
+        && !i.is_ip_rel_memory_operand()
+}
+
+/// Janela de pelo menos 5 bytes que termina no syscall `todas[k]`, ou None se não der.
+fn janela(
+    todas: &[Instruction],
+    k: usize,
+    alvos: &BTreeSet<u64>,
+    code: &[u8],
+    ip0: u64,
+) -> Option<Tramp> {
+    let sys = todas[k];
+    let ret = sys.ip() + sys.len() as u64;
+    let mut j = k;
+    while ret - todas[j].ip() < JMP_LEN {
+        if j == 0 {
+            return None;
+        }
+        j -= 1;
+        if !copiavel(&todas[j]) {
+            return None;
+        }
+    }
+    let ini = todas[j].ip();
+    // Um alvo de salto dentro de (ini, syscall] faria o stub ser pulado no meio.
+    if alvos.range(ini + 1..=sys.ip()).next().is_some() {
+        return None;
+    }
+    let a = (ini - ip0) as usize;
+    let b = (sys.ip() - ip0) as usize;
+    Some(Tramp {
+        ip: ini,
+        ret,
+        reloc: code[a..b].to_vec(),
+        sys,
+    })
 }
 
 /// Reescreve as seções executáveis de uma imagem carregada em `base` e devolve os pontos.
@@ -39,15 +161,27 @@ pub fn rewrite(elf: &Elf, base: u64) -> Result<Vec<Instruction>, String> {
     Ok(found)
 }
 
-/// Reescreve `addr..addr+len` (memória RW já preenchida) e devolve os pontos trocados.
+/// Reescreve `addr..addr+len` (memória RW já preenchida) e devolve os pontos de int3.
 pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
     // SAFETY: o chamador garante que o intervalo é memória do convidado legível e gravável.
     let code = unsafe { mem::slice(addr, len) }.to_vec();
-    let found = sites_in(&code, addr);
-    for ins in &found {
+    let Scan {
+        mut traps,
+        mut tramps,
+    } = scan(&code, addr);
+    if !tramps.is_empty() && env::var_os(VAR_SEM_TRAMP).is_none() {
+        if !instalar(&tramps, addr + len as u64) {
+            // Sem espaço perto do código: esses syscalls voltam a usar int3.
+            traps.extend(tramps.iter().map(|t| t.sys));
+            tramps.clear();
+        }
+    } else {
+        traps.extend(tramps.iter().map(|t| t.sys));
+    }
+    for ins in &traps {
         trap_in_place(ins.ip(), ins.len());
     }
-    found
+    traps
 }
 
 fn trap_in_place(ip: u64, len: usize) {
@@ -56,6 +190,124 @@ fn trap_in_place(ip: u64, len: usize) {
     let dst = unsafe { slice::from_raw_parts_mut(ip as *mut u8, len) };
     dst[0] = INT3;
     dst[1..].fill(NOP);
+}
+
+/// Monta os stubs num bloco RX perto de `fim` e troca cada janela por `jmp stub`.
+/// Devolve falso, sem alterar código, se não houver bloco ao alcance de todos os pontos.
+fn instalar(tramps: &[Tramp], fim: u64) -> bool {
+    // O tamanho do stub não depende do endereço (o jmp final é sempre rel32).
+    if tramps
+        .iter()
+        .any(|t| stub(&t.reloc, 0, t.ret).len() > STUB_MAX)
+    {
+        return false;
+    }
+    let ips: Vec<u64> = tramps.iter().map(|t| t.ip).collect();
+    let len = (tramps.len() as u64 * STUB_MAX as u64).next_multiple_of(GRAN);
+    let Some(pool) = alocar_bloco(len, &ips, fim) else {
+        return false;
+    };
+    // O bloco é RW enquanto os stubs são escritos; depois vira RX (W^X).
+    for (i, t) in tramps.iter().enumerate() {
+        let at = pool + (i * STUB_MAX) as u64;
+        let codigo = stub(&t.reloc, at, t.ret);
+        // SAFETY: `at..at+codigo.len()` está dentro do bloco commitado em RW.
+        unsafe { ptr::copy_nonoverlapping(codigo.as_ptr(), at as *mut u8, codigo.len()) };
+    }
+    let mut old = 0u32;
+    // SAFETY: bloco criado por alocar_bloco; VirtualProtect valida o intervalo.
+    let ok = unsafe { VirtualProtect(pool as *const _, len as usize, PAGE_EXECUTE_READ, &mut old) };
+    if ok == 0 {
+        return false;
+    }
+    trace!("{} trampolins instalados em 0x{pool:x}", tramps.len());
+    for (i, t) in tramps.iter().enumerate() {
+        let alvo = pool + (i * STUB_MAX) as u64;
+        let rel = alvo as i64 - (t.ip as i64 + JMP_LEN as i64);
+        let rel = i32::try_from(rel).expect("stub fora de alcance (verificado antes)");
+        let janela = (t.ret - t.ip) as usize;
+        // SAFETY: `t.ip..t.ret` é a janela de instruções decodificadas, ainda RW.
+        unsafe {
+            let dst = slice::from_raw_parts_mut(t.ip as *mut u8, janela);
+            dst[0] = 0xE9;
+            dst[1..5].copy_from_slice(&rel.to_le_bytes());
+            dst[5..].fill(NOP);
+        }
+    }
+    true
+}
+
+/// Bloco de `len` bytes commitado em RW ao alcance de todos os `ips` e perto de `fim`.
+fn alocar_bloco(len: u64, ips: &[u64], fim: u64) -> Option<u64> {
+    // 1) Arena: a reserva é um bump após a última região, então fica colada no código.
+    if let Ok(at) = mm::reserve(len)
+        && ao_alcance(at, ips)
+        && mm::commit_rw(at, len).is_ok()
+    {
+        return Some(at);
+    }
+    // 2) ET_EXEC (fora da arena): pede o endereço logo após a imagem.
+    let hint = fim.next_multiple_of(GRAN);
+    // SAFETY: reserva e commit de um intervalo novo; o resultado é checado.
+    let p = unsafe {
+        VirtualAlloc(
+            hint as *const _,
+            len as usize,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    } as u64;
+    (p == hint && ao_alcance(p, ips)).then_some(p)
+}
+
+/// JMP rel32 vai de -2 GB a +2 GB: todos os pontos precisam estar a menos de 2 GB do bloco.
+fn ao_alcance(bloco: u64, ips: &[u64]) -> bool {
+    ips.iter().all(|&ip| bloco.abs_diff(ip) < 0x7000_0000)
+}
+
+/// Stub de um trampolim em `at`: executa a cópia da janela (`reloc`), salva os registradores
+/// que o Linux preserva, chama `sys::fast(rax, rdi, rsi, rdx, r10, r8, r9)` no ABI Win64,
+/// restaura tudo menos rax e termina em `jmp ret`.
+fn stub(reloc: &[u8], at: u64, ret: u64) -> Vec<u8> {
+    let fast = sys::fast as *const () as usize as u64;
+    let mut c: Vec<u8> = Vec::with_capacity(STUB_MAX);
+    // 1) instruções originais da janela (rax recebe o número do syscall aqui)
+    c.extend_from_slice(reloc);
+    // 2) lea rsp, [rsp-128]: pula a zona vermelha do convidado
+    c.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x80]);
+    // push rbx, rcx, r11, rdi, rsi, rdx, r8, r9, r10
+    c.extend_from_slice(&[
+        0x53, 0x51, 0x41, 0x53, 0x57, 0x56, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52,
+    ]);
+    // mov rbx, rsp ; and rsp, -16 ; sub rsp, 64
+    c.extend_from_slice(&[
+        0x48, 0x89, 0xE3, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x40,
+    ]);
+    // args 5..7 na pilha (Win64): [rsp+32]=r10, [rsp+40]=r8, [rsp+48]=r9
+    c.extend_from_slice(&[0x4C, 0x89, 0x54, 0x24, 0x20]);
+    c.extend_from_slice(&[0x4C, 0x89, 0x44, 0x24, 0x28]);
+    c.extend_from_slice(&[0x4C, 0x89, 0x4C, 0x24, 0x30]);
+    // rcx=nr (rax), rdx=rdi, r8=rsi, r9=rdx (nesta ordem, para não perder valores)
+    c.extend_from_slice(&[0x49, 0x89, 0xD1]); // mov r9, rdx
+    c.extend_from_slice(&[0x49, 0x89, 0xF0]); // mov r8, rsi
+    c.extend_from_slice(&[0x48, 0x89, 0xFA]); // mov rdx, rdi
+    c.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+    c.extend_from_slice(&[0x48, 0xB8]); // mov rax, fast
+    c.extend_from_slice(&fast.to_le_bytes());
+    c.extend_from_slice(&[0xFF, 0xD0]); // call rax
+    // mov rsp, rbx ; restaura o convidado
+    c.extend_from_slice(&[0x48, 0x89, 0xDC]);
+    c.extend_from_slice(&[
+        0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x5E, 0x5F, 0x41, 0x5B, 0x59, 0x5B,
+    ]);
+    // lea rsp, [rsp+128]
+    c.extend_from_slice(&[0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00]);
+    // jmp ret
+    let jmp_em = at + c.len() as u64;
+    let rel = ret as i64 - (jmp_em as i64 + JMP_LEN as i64);
+    c.push(0xE9);
+    c.extend_from_slice(&(rel as i32).to_le_bytes());
+    c
 }
 
 #[cfg(test)]
@@ -83,6 +335,63 @@ mod tests {
         let sites = sites_in(&code, 0x2000);
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].len(), 9);
+    }
+
+    #[test]
+    fn mov_eax_antes_do_syscall_vira_trampolim_com_a_copia() {
+        // mov eax, 1 (write) ; syscall ; ret
+        let s = scan(&[0xB8, 0x01, 0, 0, 0, 0x0F, 0x05, 0xC3], 0x1000);
+        assert!(s.traps.is_empty());
+        assert_eq!(s.tramps.len(), 1);
+        assert_eq!(s.tramps[0].ip, 0x1000);
+        assert_eq!(s.tramps[0].ret, 0x1007);
+        assert_eq!(s.tramps[0].reloc, vec![0xB8, 0x01, 0, 0, 0]);
+    }
+
+    #[test]
+    fn janela_comeca_no_mov_e_deixa_o_nop_de_fora() {
+        // nop ; mov eax, 1 ; syscall: a janela começa no mov (5 bytes); o nop fica de fora.
+        let s = scan(&[0x90, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05], 0x1000);
+        assert_eq!(s.tramps.len(), 1);
+        assert_eq!(s.tramps[0].ip, 0x1001);
+    }
+
+    #[test]
+    fn janela_pequena_demais_continua_int3() {
+        // nop ; syscall: só 3 bytes disponíveis
+        let s = scan(&[0x90, 0x0F, 0x05], 0x1000);
+        assert!(s.tramps.is_empty());
+        assert_eq!(s.traps.len(), 1);
+    }
+
+    #[test]
+    fn alvo_de_salto_no_syscall_impede_janela() {
+        // je +5 (alvo 0x1007 = syscall) ; mov eax, 1 ; syscall
+        let s = scan(&[0x74, 0x05, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05], 0x1000);
+        assert!(s.tramps.is_empty());
+        assert_eq!(s.traps.len(), 1);
+    }
+
+    #[test]
+    fn rip_relativo_na_janela_impede_copia() {
+        // lea rax, [rip+0] (48 8D 05 00 00 00 00) ; syscall
+        let s = scan(&[0x48, 0x8D, 0x05, 0, 0, 0, 0, 0x0F, 0x05], 0x1000);
+        assert!(s.tramps.is_empty());
+        assert_eq!(s.traps.len(), 1);
+    }
+
+    #[test]
+    fn stub_termina_em_jmp_para_o_retorno() {
+        let ret = 0x4_0000u64 + 0x100;
+        let at = 0x4_0000u64;
+        let reloc = [0xB8, 0x01, 0, 0, 0];
+        let c = stub(&reloc, at, ret);
+        assert!(c.len() <= STUB_MAX);
+        assert_eq!(&c[..5], &reloc);
+        let n = c.len();
+        assert_eq!(c[n - 5], 0xE9);
+        let rel = i32::from_le_bytes([c[n - 4], c[n - 3], c[n - 2], c[n - 1]]) as i64;
+        assert_eq!(at as i64 + n as i64 + rel, ret as i64);
     }
 
     #[test]
