@@ -245,6 +245,9 @@ Atualização (acesso fs: pelo TEB): a base de fs do Linux passou a ficar em `gs
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
 - A pilha de guest roda com o VEH no mesmo stack.
 - Arquivo mapeado não pode ser cortado por um processo de fora do loader enquanto a view existe (o Windows recusa a operação a quem tenta).
+- `ptrace` não existe (precisa de um protocolo de parada do tracee dentro do loader).
+- `mq_notify` com `SIGEV_THREAD` devolve `ENOSYS`; `unshare(CLONE_NEWPID | CLONE_NEWNET)` devolve `EPERM` (sem modelo de pid nem de rede por namespace).
+- `connect` não bloqueante em processo filho, futex com herança de prioridade (PI) e `SIGSTOP` durante o corte de arquivo mapeado (EBUSY após 2 s) seguem abertos.
 
 
 ### Benchmark de arquivo: disco x RAM x tmpfs (pós degrau 8b)
