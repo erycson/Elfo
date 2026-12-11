@@ -1,6 +1,7 @@
 //! Operações por caminho: resolução (diretório corrente, ".." e links simbólicos), `stat`,
 //! criação, remoção, renomeação, atributos e travas.
 
+use super::inotify;
 use super::meta::{Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Tempo};
 use super::{Fd, RamEntry, Table, disco, io_errno, is_proc, ram_is_dir, ram_key, resolve, with};
 use crate::procfs;
@@ -207,12 +208,34 @@ pub(super) fn exige_pai(t: &Table, key: &str) -> Result<(), i64> {
     }
 }
 
+/// Como `com_caminho`, e se deu certo avisa o inotify com o caminho em que a operação valeu.
+fn com_aviso(
+    dirfd: u64,
+    path: &str,
+    segue: bool,
+    aviso: impl Fn(&str),
+    mut f: impl FnMut(&str) -> Result<(), i64>,
+) -> Result<(), i64> {
+    let mut feito = String::new();
+    let r = com_caminho(dirfd, path, segue, |g| {
+        let r = f(g);
+        if r.is_ok() {
+            feito = g.to_string();
+        }
+        r
+    });
+    if r.is_ok() {
+        aviso(&feito);
+    }
+    r
+}
+
 fn nao_virtual(guest: &str) -> Result<(), i64> {
     if is_proc(guest) { Err(-EACCES) } else { Ok(()) }
 }
 
 pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
-    com_caminho(dirfd, path, false, |g| {
+    com_aviso(dirfd, path, false, |g| inotify::evento(inotify::IN_CREATE, g, true), |g| {
         nao_virtual(g)?;
         with(|t| {
             let mode = mode & 0o7777 & !t.umask;
@@ -242,7 +265,7 @@ fn tem_filhos(t: &Table, key: &str) -> bool {
 
 /// unlink (`dir` falso) e rmdir (`dir` verdadeiro).
 pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
-    com_caminho(dirfd, path, false, |g| {
+    com_aviso(dirfd, path, false, |g| inotify::apagado(g, dir), |g| {
         nao_virtual(g)?;
         with(|t| {
             if let Some(key) = ram_key(t, g) {
@@ -291,7 +314,8 @@ pub fn rename(
     if destino.starts_with(&format!("{origem}/")) {
         return Err(-EINVAL);
     }
-    with(|t| match (ram_key(t, &origem), ram_key(t, &destino)) {
+    let dir = inotify::ativo() && stat_guest(&origem).is_ok_and(|s| s.eh_dir());
+    let r = with(|t| match (ram_key(t, &origem), ram_key(t, &destino)) {
         (Some(a), Some(b)) => rename_ram(t, &a, &b, sem_substituir),
         (None, None) => {
             let a = resolve(&t.root, &origem)?;
@@ -315,7 +339,11 @@ pub fn rename(
             std::fs::rename(&a, &b).map_err(|e| io_errno(&e))
         }
         _ => Err(-EXDEV),
-    })
+    });
+    if r.is_ok() && origem != destino {
+        inotify::renomeado(&origem, &destino, dir);
+    }
+    r
 }
 
 fn rename_ram(t: &mut Table, a: &str, b: &str, sem_substituir: bool) -> Result<(), i64> {
@@ -362,7 +390,7 @@ pub fn link(de_fd: u64, de: &str, para_fd: u64, para: &str) -> Result<(), i64> {
     let destino = absoluto_com_links(para_fd, para, false)?;
     nao_virtual(&origem)?;
     nao_virtual(&destino)?;
-    with(|t| match (ram_key(t, &origem), ram_key(t, &destino)) {
+    let r = with(|t| match (ram_key(t, &origem), ram_key(t, &destino)) {
         (Some(a), Some(b)) => {
             let n = match t.ram.get(&a) {
                 Some(RamEntry::File(n)) => n,
@@ -388,14 +416,18 @@ pub fn link(de_fd: u64, de: &str, para_fd: u64, para: &str) -> Result<(), i64> {
             std::fs::hard_link(a, b).map_err(|e| io_errno(&e))
         }
         _ => Err(-EXDEV),
-    })
+    });
+    if r.is_ok() {
+        inotify::evento(inotify::IN_CREATE, &destino, false);
+    }
+    r
 }
 
 pub fn symlink(alvo: &str, dirfd: u64, path: &str) -> Result<(), i64> {
     if alvo.is_empty() {
         return Err(-ENOENT);
     }
-    com_caminho(dirfd, path, false, |g| {
+    com_aviso(dirfd, path, false, |g| inotify::evento(inotify::IN_CREATE, g, false), |g| {
         nao_virtual(g)?;
         with(|t| {
             if let Some(key) = ram_key(t, g) {
@@ -454,6 +486,14 @@ fn muda_meta(m: &Meta, muda: Muda) {
 }
 
 fn muda_guest(g: &str, muda: Muda) -> Result<(), i64> {
+    let r = muda_guest_sem_aviso(g, muda);
+    if r.is_ok() {
+        inotify::evento(inotify::IN_ATTRIB, g, false);
+    }
+    r
+}
+
+fn muda_guest_sem_aviso(g: &str, muda: Muda) -> Result<(), i64> {
     nao_virtual(g)?;
     if super::dev_stat(g).is_some() {
         return Ok(());
@@ -490,8 +530,9 @@ pub fn muda_at(dirfd: u64, path: &str, segue: bool, muda: Muda) -> Result<(), i6
 /// fchmod, fchown e futimens.
 pub fn muda_fd(fd: u64, muda: Muda) -> Result<(), i64> {
     let nome = with(|t| match t.fds.get(fd as usize) {
-        Some(Some(Fd::Ram { node, .. })) => {
+        Some(Some(Fd::Ram { node, name, .. })) => {
             muda_meta(&node.meta, muda);
+            inotify::evento(inotify::IN_ATTRIB, name, false);
             Ok(None)
         }
         Some(Some(Fd::File { name, .. } | Fd::Dir { name, .. })) => Ok(Some(name.clone())),
@@ -560,14 +601,18 @@ pub fn truncate_path(path: &str, len: u64) -> Result<(), i64> {
             }
             resolve(&t.root, g).map(Err)
         })?;
-        match alvo {
+        let r = match alvo {
             Ok::<Arc<RamNode>, _>(n) => n.set_len(len),
             Err(p) => std::fs::OpenOptions::new()
                 .write(true)
                 .open(p)
                 .and_then(|f| crate::mm::com_disco_solto(|| f.set_len(len)))
                 .map_err(|e| io_errno(&e)),
+        };
+        if r.is_ok() {
+            inotify::evento(inotify::IN_MODIFY, g, false);
         }
+        r
     })
 }
 
@@ -582,7 +627,7 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
         S_IFIFO => S_IFIFO,
         _ => return Err(-EPERM),
     };
-    com_caminho(dirfd, path, false, |g| {
+    com_aviso(dirfd, path, false, |g| inotify::evento(inotify::IN_CREATE, g, false), |g| {
         nao_virtual(g)?;
         with(|t| {
             let perm = mode & 0o7777 & !t.umask;

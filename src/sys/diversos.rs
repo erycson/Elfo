@@ -25,6 +25,49 @@ pub fn eventfd(inicial: u64, flags: u64) -> i64 {
     instala(o, flags & O_CLOEXEC != 0)
 }
 
+pub fn inotify_init(flags: u64) -> i64 {
+    const IN_NONBLOCK: u64 = 0o4000;
+    const IN_CLOEXEC: u64 = 0o2000000;
+    if flags & !(IN_NONBLOCK | IN_CLOEXEC) != 0 {
+        return -EINVAL;
+    }
+    instala(
+        Objeto::inotify(flags & IN_NONBLOCK != 0),
+        flags & IN_CLOEXEC != 0,
+    )
+}
+
+pub fn inotify_add_watch(fd: u64, path: u64, mask: u64) -> i64 {
+    use files::inotify::{IN_DONT_FOLLOW, IN_ISDIR, IN_ONLYDIR};
+    let Some(o) = files::objeto(fd) else {
+        return -EBADF;
+    };
+    let Some(i) = o.vigia() else {
+        return -EINVAL;
+    };
+    let mask = mask as u32;
+    let r = super::fs::guest_path(path).and_then(|p| {
+        let segue = mask & IN_DONT_FOLLOW == 0;
+        let g = ops::com_caminho(ops::AT_FDCWD, &p, segue, |g| {
+            ops::stat_guest(g).map(|s| (g.to_string(), s.eh_dir()))
+        })?;
+        if mask & IN_ONLYDIR != 0 && !g.1 {
+            return Err(-ENOTDIR);
+        }
+        i.add(&g.0, mask & !IN_ISDIR)
+    });
+    r.map_or_else(|e| e, i64::from)
+}
+
+pub fn inotify_rm_watch(fd: u64, wd: u64) -> i64 {
+    let Some(o) = files::objeto(fd) else {
+        return -EBADF;
+    };
+    o.vigia().map_or(-EINVAL, |v| {
+        v.remove(wd as i32).map_or_else(|e| e, |()| 0)
+    })
+}
+
 pub fn timerfd_create(clock: u64, flags: u64) -> i64 {
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return -EINVAL;

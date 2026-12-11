@@ -28,6 +28,8 @@ struct Cabeca {
     passagem: u64,
     /// Os FIFOs abertos: (chave, anel).
     fifos: u64,
+    /// As vigias do inotify (0 = nenhuma instância ainda).
+    vigias: u64,
 }
 
 struct Monte {
@@ -150,6 +152,12 @@ pub fn raiz_da_passagem() -> *mut u64 {
 pub fn raiz_dos_fifos() -> *mut u64 {
     // SAFETY: campo do cabeçalho.
     unsafe { &raw mut (*cabeca()).fifos }
+}
+
+/// Onde ficam as vigias do inotify. Com a trava tomada, ou só para ver se já existem.
+pub fn raiz_dos_vigias() -> *mut u64 {
+    // SAFETY: campo do cabeçalho.
+    unsafe { &raw mut (*cabeca()).vigias }
 }
 
 /// Vetor na memória comum. Zerado é um vetor vazio. Só se mexe nele com a trava tomada.

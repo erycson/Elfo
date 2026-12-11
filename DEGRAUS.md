@@ -264,3 +264,7 @@ Leitura: em RAM, o Elfo fica na frente do Kiri em I/O. Em disco, o custo é o NT
 
 `chroot(2)` troca a raiz do convidado (`Table::jail`). Por dentro circulam caminhos completos; o `..` e os links absolutos não passam da raiz (`ops::percorre`), `getcwd` e `/proc/self/fd` mostram o caminho sem ela e o filho do fork herda. Como no Linux sem montagens, `/proc` e `/dev` não aparecem dentro da jaula a menos que existam nela. Teste: `tests/chroot.rs`.
 
+## inotify
+
+`inotify_init/init1/add_watch/rm_watch` (`src/files/inotify.rs`). Quem muda arquivo no loader (qualquer processo da árvore) avisa as vigias, que ficam na memória comum com uma fila por instância: `IN_CREATE`, `DELETE`, `MODIFY`, `ATTRIB`, `ACCESS`, `OPEN`, `CLOSE_*`, `MOVED_FROM/TO` (com cookie), `MOVE_SELF`, `DELETE_SELF`, `IGNORED`, `ISDIR`, `ONESHOT`, `MASK_ADD`, `ONLYDIR`, `DONT_FOLLOW`. Eventos repetidos seguidos se juntam e a fila cheia vira `IN_Q_OVERFLOW`. O custo só existe depois do primeiro `inotify_init` da árvore. As vigias seguem o nome (e o rename de um diretório leva as vigias de dentro). Mudanças feitas por fora do loader (outro programa do Windows) não geram evento. Teste: `tests/inotify.rs`.
+

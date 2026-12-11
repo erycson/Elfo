@@ -2,6 +2,7 @@
 //! timerfd fica num arquivo em RAM sem nome, então vale entre pai e filho do fork.
 
 use super::fifo::{self, Fifo};
+use super::inotify::Inotify;
 use super::meta::{S_IFIFO, Stat};
 use crate::ram::{RamNode, comum};
 use crate::sys::errno::*;
@@ -19,6 +20,7 @@ const EVENTO: u64 = 1;
 const RELOGIO: u64 = 2;
 pub const PROCESSO: u64 = 3;
 const FILA: u64 = 4;
+const VIGIA: u64 = 5;
 const TFD_TIMER_ABSTIME: u64 = 1;
 
 enum Tipo {
@@ -37,6 +39,7 @@ enum Tipo {
     },
     /// FIFO aberto por nome.
     Fifo(Fifo),
+    Inotify(Inotify),
 }
 
 pub struct Objeto {
@@ -115,6 +118,18 @@ impl Objeto {
         ))
     }
 
+    pub fn inotify(sem_espera: bool) -> Result<Arc<Objeto>, i64> {
+        Ok(Objeto::novo(Tipo::Inotify(Inotify::novo()?), sem_espera))
+    }
+
+    /// O descritor de inotify, se for um.
+    pub fn vigia(&self) -> Option<&Inotify> {
+        match &self.tipo {
+            Tipo::Inotify(i) => Some(i),
+            _ => None,
+        }
+    }
+
     /// Abre um FIFO. Sem `O_NONBLOCK`, `espera_encontro` espera a outra ponta.
     pub fn fifo(
         chave: u64,
@@ -158,11 +173,13 @@ impl Objeto {
                 let modo = u64::from(f.le) | u64::from(f.escreve) << 1;
                 ([FILA, esp | modo, f.chave()], None)
             }
+            Tipo::Inotify(i) => ([VIGIA, esp, i.em_voo()], None),
         }
     }
 
     pub fn importa([tipo, dado, x]: [u64; 3], h: Option<HANDLE>) -> Arc<Objeto> {
         let tipo = match tipo {
+            VIGIA => Tipo::Inotify(Inotify::recebe(x)),
             FILA => match fifo::recebe(x, dado & 1 != 0, dado & 2 != 0, format!("pipe:[{x}]")) {
                 Ok(f) => Tipo::Fifo(f),
                 // Sem lugar para mais uma ponta: o descritor chega sem uso.
@@ -190,6 +207,7 @@ impl Objeto {
             Tipo::Relogio { .. } => "anon_inode:[timerfd]".into(),
             Tipo::Processo { .. } => "anon_inode:[pidfd]".into(),
             Tipo::Fifo(f) => f.nome().into(),
+            Tipo::Inotify(_) => "anon_inode:inotify".into(),
         }
     }
 
@@ -207,6 +225,7 @@ impl Objeto {
     pub fn bytes_a_ler(&self) -> Option<usize> {
         match &self.tipo {
             Tipo::Fifo(f) => Some(f.usado()),
+            Tipo::Inotify(i) => Some(i.usado()),
             _ => None,
         }
     }
@@ -215,6 +234,7 @@ impl Objeto {
     pub fn acesso(&self) -> (bool, bool) {
         match &self.tipo {
             Tipo::Fifo(f) => (f.le, f.escreve),
+            Tipo::Inotify(_) => (true, false),
             _ => (true, true),
         }
     }
@@ -244,6 +264,7 @@ impl Objeto {
                 false,
             ),
             Tipo::Fifo(f) => f.pronto(),
+            Tipo::Inotify(i) => (i.pronto(), false),
         }
     }
 
@@ -273,6 +294,9 @@ impl Objeto {
             }
             return fifo::espera(self.sem_espera.load(Relaxed), || f.tenta_le(buf));
         }
+        if let Tipo::Inotify(i) = &self.tipo {
+            return fifo::espera(self.sem_espera.load(Relaxed), || i.tenta_le(buf));
+        }
         if buf.len() < 8 {
             return -EINVAL;
         }
@@ -293,7 +317,7 @@ impl Objeto {
                 }
                 Some(grava(node, [depois, intervalo]).map_or_else(|e| e, |()| n as i64))
             }),
-            Tipo::Processo { .. } | Tipo::Fifo(_) => return -EINVAL,
+            Tipo::Processo { .. } | Tipo::Fifo(_) | Tipo::Inotify(_) => return -EINVAL,
         };
         // Os contadores não passam de `CHEIO`; erros são negativos pequenos.
         if (-4095..0).contains(&v) {

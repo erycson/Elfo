@@ -7,6 +7,7 @@ mod disco;
 pub mod espera;
 mod etc;
 pub mod fifo;
+pub mod inotify;
 mod meta;
 pub mod netlink;
 mod objetos;
@@ -431,6 +432,21 @@ pub fn open_at(dirfd: u64, path: &str, flags: u64, mode: u32) -> i64 {
 /// open de um caminho absoluto já resolvido: arquivo, diretório (só leitura), dispositivo ou
 /// arquivo de /proc.
 fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
+    if !inotify::ativo() {
+        return abre_caminho(guest, flags, mode);
+    }
+    let existia = flags & O_CREAT == 0 || ops::stat_guest(guest).is_ok();
+    let r = abre_caminho(guest, flags, mode);
+    if r >= 0 {
+        if !existia {
+            inotify::evento(inotify::IN_CREATE, guest, false);
+        }
+        vigia_fd(r as u64, inotify::IN_OPEN);
+    }
+    r
+}
+
+fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
     if is_proc(guest) {
         return open_proc(guest, flags);
     }
@@ -733,7 +749,36 @@ pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
     .unwrap_or_else(|e| e)
 }
 
+/// Avisa o inotify de `bits` sobre o arquivo ou diretório aberto em `fd`.
+fn vigia_fd(fd: u64, bits: u32) {
+    if !inotify::ativo() {
+        return;
+    }
+    let alvo = with_fd(fd, |e| match e {
+        Fd::File { name, .. } | Fd::Ram { name, .. } => Some((name.clone(), false)),
+        Fd::Dir { name, .. } => Some((name.clone(), true)),
+        _ => None,
+    });
+    if let Ok(Some((nome, dir))) = alvo {
+        inotify::evento(bits, &nome, dir);
+    }
+}
+
 pub fn close(fd: u64) -> i64 {
+    if inotify::ativo() {
+        let bits = with_fd(fd, |e| match e {
+            Fd::File { writable, .. } | Fd::Ram { writable, .. } => Some(if *writable {
+                inotify::IN_CLOSE_WRITE
+            } else {
+                inotify::IN_CLOSE_NOWRITE
+            }),
+            Fd::Dir { .. } => Some(inotify::IN_CLOSE_NOWRITE),
+            _ => None,
+        });
+        if let Ok(Some(bits)) = bits {
+            vigia_fd(fd, bits);
+        }
+    }
     with(|t| match t.fds.get_mut(fd as usize) {
         Some(slot @ Some(_)) => {
             *slot = None;
@@ -1119,6 +1164,14 @@ fn registro(i: &sinais::Info, r: &mut [u8]) {
 
 /// read(fd, buf, n).
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
+    let r = le_fd(fd, buf);
+    if r > 0 {
+        vigia_fd(fd, inotify::IN_ACCESS);
+    }
+    r
+}
+
+fn le_fd(fd: u64, buf: &mut [u8]) -> i64 {
     let sinais_de = with_fd(fd, |e| match e {
         Fd::Sinais(m, n) => Some((Arc::clone(m), n.load(Ordering::Relaxed))),
         _ => None,
@@ -1182,6 +1235,14 @@ fn escreve_dispositivo(dev: Dev, len: usize) -> Result<usize, i64> {
 
 /// write(fd, data) para arquivos (stdout/stderr são tratados em sys::io).
 pub fn write(fd: u64, data: &[u8]) -> i64 {
+    let r = escreve_fd(fd, data);
+    if r > 0 {
+        vigia_fd(fd, inotify::IN_MODIFY);
+    }
+    r
+}
+
+fn escreve_fd(fd: u64, data: &[u8]) -> i64 {
     if let Some(o) = objeto(fd) {
         return o.escreve(data);
     }
@@ -1223,6 +1284,14 @@ pub fn write(fd: u64, data: &[u8]) -> i64 {
 
 /// pwrite: grava em `off` sem mexer na posição do descritor.
 pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
+    let r = pwrite_fd(fd, off, data);
+    if matches!(r, Ok(n) if n > 0) {
+        vigia_fd(fd, inotify::IN_MODIFY);
+    }
+    r
+}
+
+fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     with_fd(fd, |entry| match entry {
         Fd::File {
             f,
@@ -1253,6 +1322,14 @@ pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
 
 /// ftruncate: redimensiona um arquivo aberto para gravação.
 pub fn truncate(fd: u64, len: u64) -> i64 {
+    let r = trunca_fd(fd, len);
+    if r == 0 {
+        vigia_fd(fd, inotify::IN_MODIFY);
+    }
+    r
+}
+
+fn trunca_fd(fd: u64, len: u64) -> i64 {
     let raiz = with(|t| t.root.clone());
     with_fd(fd, |entry| match entry {
         Fd::File {
@@ -1842,6 +1919,14 @@ pub fn fonte(fd: u64) -> Result<Fonte, i64> {
 
 /// pread: lê em `off` sem mexer na posição do descritor.
 pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
+    let r = pread_fd(fd, off, buf);
+    if matches!(r, Ok(n) if n > 0) {
+        vigia_fd(fd, inotify::IN_ACCESS);
+    }
+    r
+}
+
+fn pread_fd(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
     with_fd(fd, |entry| match entry {
         Fd::File {
             f, readable: true, ..

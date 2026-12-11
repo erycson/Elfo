@@ -211,6 +211,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
         crate::ram::pro_filho(info.pid as u32);
         crate::files::passa::pro_filho(info.pid as u32);
         crate::files::fifo::pro_filho(info.pid as u32);
+        crate::files::inotify::pro_filho(info.pid as u32);
     }
     drop(temp_fs);
     threads::retoma_mundo();
