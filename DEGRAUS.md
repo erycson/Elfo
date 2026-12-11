@@ -18,7 +18,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 9 | Threads reais: clone(CLONE_THREAD) em thread do Windows, futex nativo, base de fs por thread no TEB | pendente | |
 | 10 | Sinais: rt_sigaction/rt_sigprocmask/kill entregues pelo loader (VEH e Ctrl events) | pendente | |
 | 11 | fork e clone gerais: processo filho via CreateProcess com estado do convidado | pendente | |
-| 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | pendente | |
+| 12 | /proc completo (pid/*, fd/, task/, stat, mountinfo) gerado a partir do estado real | feito | commit do degrau 12 (ver git log) |
 | 13 | Sockets e poll: socket/bind/connect/send/recv via Winsock, poll/select via WSAPoll | pendente | |
 | 14 | mmap com persistência em arquivo: view nativa da seção do arquivo, escrita grava no arquivo (controle de acesso entre processos vem no degrau 11) | feito (parte) | commit do degrau 15 (ver git log) |
 | 15 | mmap MAP_SHARED sobre arquivo em RAM: o mapeamento é a própria seção de paginação (mesma página que read/write), sem arquivo do host | feito (ver nota; MAP_FIXED compartilhado pendente) | commit do degrau 15 (ver git log) |
@@ -119,6 +119,27 @@ Diferenças do Linux, documentadas:
 - Entre desmapear e remapear uma view de RAM no crescimento, o convidado não roda. Com uma thread só isso não se vê; com threads (degrau 9) entra o placeholder.
 
 Controle entre processos (degrau 11): a seção recebe nome, e o loader controla o acesso dentro da memória dele.
+
+### 12: feito (/proc gerado a partir do estado real)
+
+Nada de /proc vai para disco: cada consulta gera o conteúdo (`src/procfs.rs`), e os descritores vêm da tabela de `src/files.rs`.
+
+- `/proc/self` e `/proc/<pid>` (pid real, `GetCurrentProcessId`): `cmdline` (argv), `comm` (15 bytes, como no Linux), `environ` (envp real), `exe` (link e conteúdo do executável no host), `cwd` e `root` (link para `/`), `maps` (mapa de memória do degrau 15), `fd/` (um link por descritor aberto), `task/<pid>`, `status`, `stat` e `mountinfo`.
+- `/proc/meminfo`, `/proc/cpuinfo` e `/proc/uptime`: a partir de `GlobalMemoryStatusEx`, do número de processadores e de `GetTickCount64`.
+- `/proc/self/fd/N` abre uma cópia do descritor N, compartilhando o mesmo objeto, como no Linux.
+- `PPid` e a coluna 4 de `stat` são o pai real (`InheritedFromUniqueProcessId`, por `NtQueryInformationProcess`). Se o pai já terminou, vale 1, como um órfão reparentado para o init. `getppid` usa o mesmo valor. Conferido: `PPid` igual ao PID do PowerShell que chamou o loader.
+- `VmSize`, `VmRSS` e as colunas 23 e 24 de `stat` vêm de `VM_COUNTERS_EX`. Tempos de usuário, de sistema e início (colunas 14, 15 e 22) vêm de `KERNEL_USER_TIMES`, em USER_HZ = 100.
+- `task/<pid>` é a única thread. Threads reais chegam no degrau 9.
+
+Campos sem modelo, documentados e fixos: colunas de `stat` como pgrp, session, tty, falhas de página, tempos de filhos, sinais e prioridade real ficam em 0 (prioridade 20 e nice 0). Uid e Gid são 0, como o `getuid` atual.
+
+Limitações conhecidas deste degrau:
+
+- `ls -l /proc/self/fd` lista as entradas como arquivos regulares (o tipo de link não sai no getdents). `readlink` funciona.
+- `exe` aponta para `/<nome>`, o nome do programa no convidado, não o caminho completo.
+- `VmSize` é a memória virtual do processo no Windows, não o mapa de endereços do Linux.
+- `/proc/self/fd` não lista o descritor do próprio diretório que está sendo lido.
+- `mountinfo` mostra a raiz como caminho do host e cada prefixo de `ELFO_TMPFS` como `tmpfs`; ids e opções são fixos.
 
 ### Requisitos de fork e sockets (valem para os degraus 11 e 13)
 

@@ -33,6 +33,8 @@ pub enum Fd {
     File {
         f: File,
         path: PathBuf,
+        /// Caminho do convidado (normalizado) usado para /proc/<pid>/fd/N.
+        name: String,
         /// Identidade (st_ino) calculada na abertura: evita hash do caminho em cada fstat.
         ino: u64,
     },
@@ -40,6 +42,7 @@ pub enum Fd {
     Dir {
         entries: Vec<(String, bool)>,
         pos: usize,
+        name: String,
     },
     /// Arquivo em RAM (prefixo configurado em ELFO_TMPFS). `pos` é compartilhado entre
     /// duplicatas, como o cursor de um descritor no Linux.
@@ -50,11 +53,13 @@ pub enum Fd {
         writable: bool,
         append: bool,
         ino: u64,
+        name: String,
     },
     /// Arquivo virtual de /proc: conteúdo gerado na abertura.
     Mem {
         data: Vec<u8>,
         pos: usize,
+        name: String,
     },
 }
 
@@ -212,10 +217,7 @@ pub fn ident(path: &Path) -> u64 {
 /// Metadados de um caminho do convidado: (é diretório, tamanho, identidade).
 pub fn stat_path(guest: &str) -> Result<(bool, u64, u64), i64> {
     if is_proc(guest) {
-        return match procfs::content(guest) {
-            Some(data) => Ok((false, data.len() as u64, ident(Path::new(guest)))),
-            None => Err(-ENOENT),
-        };
+        return stat_proc(guest);
     }
     if let Some(key) = with(|t| ram_key(t, guest)) {
         return with(|t| match t.ram.get(&key) {
@@ -236,13 +238,7 @@ pub fn stat_path(guest: &str) -> Result<(bool, u64, u64), i64> {
 pub fn open(guest: &str, flags: u64) -> i64 {
     let acc = flags & O_ACCMODE;
     if is_proc(guest) {
-        if acc != 0 {
-            return -EACCES;
-        }
-        return match procfs::content(guest) {
-            Some(data) => with(|t| install(&mut t.fds, Fd::Mem { data, pos: 0 })),
-            None => -ENOENT,
-        };
+        return open_proc(guest, flags);
     }
     if let Some(key) = with(|t| ram_key(t, guest)) {
         return open_ram(&key, flags);
@@ -270,7 +266,8 @@ pub fn open(guest: &str, flags: u64) -> i64 {
         match o.open(&path) {
             Ok(f) => {
                 let ino = ident(&path);
-                install(&mut t.fds, Fd::File { f, path, ino })
+                let name = nome_guest(guest);
+                install(&mut t.fds, Fd::File { f, path, name, ino })
             }
             // Diretório não abre como arquivo no Windows: só se consulta is_dir após a falha,
             // para não pagar um stat extra em cada open de arquivo comum.
@@ -279,7 +276,14 @@ pub fn open(guest: &str, flags: u64) -> i64 {
                     return -EISDIR;
                 }
                 match list_dir(&path) {
-                    Ok(entries) => install(&mut t.fds, Fd::Dir { entries, pos: 0 }),
+                    Ok(entries) => install(
+                        &mut t.fds,
+                        Fd::Dir {
+                            entries,
+                            pos: 0,
+                            name: nome_guest(guest),
+                        },
+                    ),
                     Err(e) => io_errno(&e),
                 }
             }
@@ -307,7 +311,14 @@ fn open_ram(key: &str, flags: u64) -> i64 {
                     return -EISDIR;
                 }
                 let entries = ram_list(t, key);
-                return install(&mut t.fds, Fd::Dir { entries, pos: 0 });
+                return install(
+                    &mut t.fds,
+                    Fd::Dir {
+                        entries,
+                        pos: 0,
+                        name: key.to_string(),
+                    },
+                );
             }
             None => {
                 if flags & O_CREAT == 0 {
@@ -330,6 +341,7 @@ fn open_ram(key: &str, flags: u64) -> i64 {
                 writable: writing,
                 append: flags & O_APPEND != 0,
                 ino,
+                name: key.to_string(),
             },
         )
     })
@@ -404,7 +416,7 @@ fn install(fds: &mut Vec<Option<Fd>>, entry: Fd) -> i64 {
 /// getdents64: escreve registros linux_dirent64 a partir da posição do descritor.
 pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
     with_fd(fd, |entry| match entry {
-        Fd::Dir { entries, pos } => {
+        Fd::Dir { entries, pos, .. } => {
             let mut off = 0usize;
             while *pos < entries.len() {
                 let (name, is_dir) = &entries[*pos];
@@ -452,7 +464,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     with_fd(fd, |entry| match entry {
         Fd::Stdin => io::stdin().read(buf).map_or(-EBADF, |n| n as i64),
         Fd::File { f, .. } => f.read(buf).map_or(-EINVAL, |n| n as i64),
-        Fd::Mem { data, pos } => {
+        Fd::Mem { data, pos, .. } => {
             let n = buf.len().min(data.len().saturating_sub(*pos));
             buf[..n].copy_from_slice(&data[*pos..*pos + n]);
             *pos += n;
@@ -525,6 +537,115 @@ pub fn truncate(fd: u64, len: u64) -> i64 {
         _ => -EINVAL,
     })
     .unwrap_or_else(|e| e)
+}
+
+/// Nome do convidado normalizado (sem "." nem barras repetidas), para /proc/<pid>/fd.
+fn nome_guest(guest: &str) -> String {
+    norm(guest).unwrap_or_else(|| guest.to_string())
+}
+
+/// Nome do convidado de um descritor aberto (o que readlink de /proc/<pid>/fd/N mostra).
+fn nome_de(e: &Fd) -> String {
+    match e {
+        Fd::Stdin => "/dev/stdin".into(),
+        Fd::Stdout => "/dev/stdout".into(),
+        Fd::Stderr => "/dev/stderr".into(),
+        Fd::File { name, .. }
+        | Fd::Dir { name, .. }
+        | Fd::Ram { name, .. }
+        | Fd::Mem { name, .. } => name.clone(),
+    }
+}
+
+/// Nome do convidado do descritor `n`; None se ele não estiver aberto.
+pub fn fd_guest_name(n: u64) -> Option<String> {
+    with(|t| match t.fds.get(n as usize) {
+        Some(Some(e)) => Some(nome_de(e)),
+        _ => None,
+    })
+}
+
+/// Números dos descritores abertos, em ordem (entradas de /proc/<pid>/fd).
+pub fn fd_numbers() -> Vec<u64> {
+    with(|t| {
+        t.fds
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.is_some())
+            .map(|(i, _)| i as u64)
+            .collect()
+    })
+}
+
+/// Pasta do host que é a raiz do convidado (para mountinfo).
+pub fn guest_root_host() -> PathBuf {
+    with(|t| t.root.clone())
+}
+
+/// Prefixos do convidado servidos em RAM (para mountinfo).
+pub fn tmpfs_prefixes() -> Vec<String> {
+    with(|t| t.tmpfs.clone())
+}
+
+/// Metadados de um nó de /proc. Link segue o alvo; descritor usa o próprio descritor.
+fn stat_proc(guest: &str) -> Result<(bool, u64, u64), i64> {
+    match procfs::lookup(guest) {
+        Some(procfs::Entry::File(d)) => Ok((false, d.len() as u64, ident(Path::new(guest)))),
+        Some(procfs::Entry::Dir(_)) => Ok((true, 0, ident(Path::new(guest)))),
+        Some(procfs::Entry::Link(alvo)) if !is_proc(&alvo) => stat_path(&alvo),
+        Some(procfs::Entry::Fd(n)) => fstat_info(n),
+        _ => Err(-ENOENT),
+    }
+}
+
+/// Abertura de um nó de /proc: arquivo gerado, diretório, alvo de link ou duplicata de
+/// /proc/<pid>/fd/N (o mesmo objeto do descritor original, como no Linux).
+fn open_proc(guest: &str, flags: u64) -> i64 {
+    let nome = nome_guest(guest);
+    match procfs::lookup(guest) {
+        Some(procfs::Entry::File(data)) => {
+            if flags & O_ACCMODE != 0 {
+                return -EACCES;
+            }
+            with(|t| {
+                install(
+                    &mut t.fds,
+                    Fd::Mem {
+                        data,
+                        pos: 0,
+                        name: nome,
+                    },
+                )
+            })
+        }
+        Some(procfs::Entry::Dir(entries)) => {
+            if flags & O_ACCMODE != 0 {
+                return -EISDIR;
+            }
+            with(|t| {
+                install(
+                    &mut t.fds,
+                    Fd::Dir {
+                        entries,
+                        pos: 0,
+                        name: nome,
+                    },
+                )
+            })
+        }
+        Some(procfs::Entry::Link(alvo)) if !is_proc(&alvo) => open(&alvo, flags),
+        Some(procfs::Entry::Fd(n)) => with(|t| {
+            let copia = match t.fds.get(n as usize) {
+                Some(Some(e)) => match clone_entry(e) {
+                    Ok(c) => c,
+                    Err(err) => return io_errno(&err),
+                },
+                _ => return -EBADF,
+            };
+            install(&mut t.fds, copia)
+        }),
+        _ => -ENOENT,
+    }
 }
 
 /// Metadados de um descritor: (é diretório, tamanho, identidade). Sem clonar o caminho.
@@ -607,7 +728,7 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
             *p = np as u64;
             np
         }
-        Fd::Mem { data, pos } => {
+        Fd::Mem { data, pos, .. } => {
             let base = match whence {
                 0 => 0i64,
                 1 => *pos as i64,
@@ -632,18 +753,21 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         Fd::Stdin => Fd::Stdin,
         Fd::Stdout => Fd::Stdout,
         Fd::Stderr => Fd::Stderr,
-        Fd::File { f, path, ino } => Fd::File {
+        Fd::File { f, path, name, ino } => Fd::File {
             f: f.try_clone()?,
             path: path.clone(),
+            name: name.clone(),
             ino: *ino,
         },
-        Fd::Dir { entries, pos } => Fd::Dir {
+        Fd::Dir { entries, pos, name } => Fd::Dir {
             entries: entries.clone(),
             pos: *pos,
+            name: name.clone(),
         },
-        Fd::Mem { data, pos } => Fd::Mem {
+        Fd::Mem { data, pos, name } => Fd::Mem {
             data: data.clone(),
             pos: *pos,
+            name: name.clone(),
         },
         Fd::Ram {
             node,
@@ -652,6 +776,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             writable,
             append,
             ino,
+            name,
         } => Fd::Ram {
             node: Arc::clone(node),
             pos: Arc::clone(pos),
@@ -659,6 +784,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             writable: *writable,
             append: *append,
             ino: *ino,
+            name: name.clone(),
         },
     })
 }

@@ -43,7 +43,13 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     files::init(root.clone(), &files::tmpfs_from_env());
-    procfs::set_process(program.to_path_buf(), guest_name.clone(), argv.clone());
+    let envp: Vec<String> = env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+    procfs::set_process(
+        program.to_path_buf(),
+        guest_name.clone(),
+        argv.clone(),
+        envp.clone(),
+    );
 
     let data =
         fs::read(program).map_err(|e| format!("nao consegui ler {}: {e}", program.display()))?;
@@ -67,7 +73,6 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
         mm::PROT_READ | mm::PROT_WRITE,
         "[stack]",
     );
-    let envp: Vec<String> = env::vars().map(|(k, v)| format!("{k}={v}")).collect();
     let aux = auxv(&elf, base, main_entry, interp_base);
     let sp = stack::fill(stack_region, stack_base, &argv, &envp, &aux);
     trace!("entry=0x{entry:x} sp=0x{sp:x}");

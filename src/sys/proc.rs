@@ -3,6 +3,7 @@
 use super::errno::{EAGAIN, EFAULT, EINVAL, ENOSYS, ENOTTY, EPERM, ETIMEDOUT};
 use crate::fsemu;
 use crate::mem;
+use crate::procfs;
 use std::time::Duration;
 const RLIMIT_NOFILE: u64 = 7;
 const RLIMIT_STACK: u64 = 3;
@@ -77,9 +78,9 @@ pub fn getpid() -> i64 {
     i64::from(unsafe { GetCurrentProcessId() })
 }
 
-/// Pai fixo em 1 (init): não há hierarquia de processos Linux ainda.
+/// Pai real (ver `procfs::ppid`): o pai do processo no Windows, ou 1 se já terminou.
 pub fn getppid() -> i64 {
-    1
+    i64::from(procfs::ppid())
 }
 
 /// uname(buf): struct utsname de 6 campos de 65 bytes. Identidade fixa do convidado.
