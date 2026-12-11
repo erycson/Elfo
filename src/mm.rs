@@ -263,6 +263,57 @@ pub fn munmap(addr: u64, len: u64) -> i64 {
     0
 }
 
+/// mremap(old, old_len, new_len): encolhe no lugar ou move para um intervalo novo (MREMAP_MAYMOVE).
+/// Mapeamento compartilhado que se move é re-registrado no novo endereço, com o mesmo arquivo.
+pub fn mremap(old: u64, old_len: u64, new_len: u64) -> i64 {
+    let old_len = align_up(old_len, PAGE);
+    let new_len = align_up(new_len, PAGE);
+    if new_len == old_len {
+        return old as i64;
+    }
+    if new_len < old_len {
+        munmap(old + new_len, old_len - new_len);
+        return old as i64;
+    }
+    let shared = {
+        let g = lock();
+        let st = g.as_ref().expect("mm::init nao foi chamado");
+        st.shared
+            .iter()
+            .find(|sh| sh.start == old && sh.end == old + old_len)
+            .map(|sh| (sh.path.clone(), sh.off))
+    };
+    let novo = mmap(
+        0,
+        new_len,
+        PROT_READ | PROT_WRITE,
+        MAP_ANONYMOUS,
+        u64::MAX,
+        0,
+    );
+    if novo < 0 {
+        return novo;
+    }
+    let novo = novo as u64;
+    // SAFETY: [old, old+old_len) é um mapeamento commitado e [novo, novo+old_len) é recém-commitado.
+    unsafe {
+        let src = crate::mem::slice(old, old_len as usize);
+        crate::mem::slice_mut(novo, old_len as usize).copy_from_slice(src);
+    }
+    munmap(old, old_len);
+    if let Some((path, off)) = shared {
+        let mut g = lock();
+        let st = g.as_mut().expect("mm::init nao foi chamado");
+        st.shared.push(Shared {
+            start: novo,
+            end: novo + new_len,
+            path,
+            off,
+        });
+    }
+    novo as i64
+}
+
 /// msync: grava no arquivo o conteúdo de um intervalo compartilhado.
 pub fn msync(addr: u64, len: u64) -> i64 {
     let len = align_up(len, PAGE);

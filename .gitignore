@@ -3,3 +3,6 @@
 fixtures/alpine/busybox
 /fixtures/alpine-dyn/busybox
 /fixtures/alpine-dyn/lib/
+# Python do Alpine: binários e bibliotecas baixados por fetch.py (o script fica versionado)
+/fixtures/alpine-py/*
+!/fixtures/alpine-py/fetch.py

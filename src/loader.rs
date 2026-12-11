@@ -8,9 +8,27 @@ use crate::{files, image, mm, rewrite, trace, veh};
 use std::convert::Infallible;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const PAGE_SIZE: u64 = 4096;
+
+/// Raiz do convidado: a variável ELFO_ROOT, se definida (ex.: uma distro inteira com /usr e /lib),
+/// ou a pasta do programa.
+fn raiz_do_convidado(program: &Path) -> PathBuf {
+    match env::var_os("ELFO_ROOT") {
+        Some(r) => PathBuf::from(r),
+        None => program.parent().unwrap_or(Path::new(".")).to_path_buf(),
+    }
+}
+
+/// Com ELFO_ROOT, argv[0] vira o caminho de convidado do programa (ex.: /usr/bin/python3.12).
+fn argv_do_convidado(program: &Path, root: &Path, args: &[String]) -> Vec<String> {
+    let mut argv = args.to_vec();
+    if let (Ok(rel), Some(first)) = (program.strip_prefix(root), argv.first_mut()) {
+        *first = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+    }
+    argv
+}
 const PHENT: u64 = 56;
 
 /// Carrega e executa `program`. `guest_args` é o argv do convidado (argv[0] incluso).
@@ -19,16 +37,13 @@ const PHENT: u64 = 56;
 /// assume a entrada; ele então carrega as bibliotecas com mmap, como no Linux.
 pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> {
     mm::init()?;
-    let root = program.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let root = raiz_do_convidado(program);
+    let argv = argv_do_convidado(program, &root, guest_args);
     let guest_name = program
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    files::init(root);
-    procfs::set_process(
-        program.to_path_buf(),
-        guest_name.clone(),
-        guest_args.to_vec(),
-    );
+    files::init(root.clone());
+    procfs::set_process(program.to_path_buf(), guest_name.clone(), argv.clone());
 
     let data =
         fs::read(program).map_err(|e| format!("nao consegui ler {}: {e}", program.display()))?;
@@ -54,7 +69,7 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
     );
     let envp: Vec<String> = env::vars().map(|(k, v)| format!("{k}={v}")).collect();
     let aux = auxv(&elf, base, main_entry, interp_base);
-    let sp = stack::fill(stack_region, stack_base, guest_args, &envp, &aux);
+    let sp = stack::fill(stack_region, stack_base, &argv, &envp, &aux);
     trace!("entry=0x{entry:x} sp=0x{sp:x}");
     // SAFETY: entry e sp pertencem à imagem e à pilha recém-mapeadas; o VEH já está instalado.
     unsafe { enter(entry, sp) }

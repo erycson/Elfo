@@ -3,6 +3,9 @@
 use super::errno::{EFAULT, EINVAL, ENOTTY};
 use crate::fsemu;
 use crate::mem;
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+};
 use windows_sys::Win32::System::Threading::{ExitProcess, GetCurrentProcessId, GetCurrentThreadId};
 
 const ARCH_SET_FS: u64 = 0x1002;
@@ -16,6 +19,12 @@ pub fn ioctl() -> i64 {
 /// getuid/getgid/geteuid/getegid: o convidado roda como root (sem modelo de usuários ainda).
 pub fn zero_id() -> i64 {
     0
+}
+
+/// gettid: id da thread atual (o convidado roda numa thread só, mas o id é real).
+pub fn gettid() -> i64 {
+    // SAFETY: GetCurrentThreadId não tem pré-condições.
+    i64::from(unsafe { GetCurrentThreadId() })
 }
 
 pub fn getpid() -> i64 {
@@ -116,6 +125,32 @@ pub fn arch_prctl(code: u64, addr: u64) -> i64 {
             0
         }
         _ => -EINVAL,
+    }
+}
+
+/// getrandom(buf, len, flags): bytes aleatórios do sistema (BCryptGenRandom). As flags são ignoradas.
+pub fn getrandom(buf: u64, len: u64) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    if buf == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: buf/len vêm do convidado, que deve passar um intervalo gravável.
+    let dst = unsafe { mem::slice_mut(buf, len as usize) };
+    // SAFETY: dst é uma fatia válida; com BCRYPT_USE_SYSTEM_PREFERRED_RNG o handle é nulo.
+    let st = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            dst.as_mut_ptr(),
+            dst.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if st == 0 {
+        len as i64
+    } else {
+        -super::errno::EIO
     }
 }
 

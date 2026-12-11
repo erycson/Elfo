@@ -9,7 +9,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 | 2 | busybox estático do Alpine (echo, sh, ls, cat, printf, uname) | feito | 86ef193 |
 | 2b | /proc virtual (exe, cmdline, maps, status, meminfo, cpuinfo, uptime), mmap com arquivo, escrita em arquivo (open/write/pwrite/ftruncate/unlink), dup/dup2/F_DUPFD e mmap MAP_SHARED com write-back | feito | commit do degrau 2b+3 (ver git log) |
 | 3 | Binário dinâmico: PT_INTERP + ld-musl, mmap executável com reescrita de código | feito | mesmo commit do 2b |
-| 4 | Python, depois PHP | pendente | |
+| 4 | Python, depois PHP | em andamento (Python feito, PHP pendente) | commit do degrau 4 (ver git log) |
 | 5 | AppContainer + Job Object | pendente | |
 | 6 | Trampolines para read/write/futex (quentes) | pendente | |
 
@@ -33,8 +33,16 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 - Fixture: `fixtures/alpine-dyn/fetch.ps1` baixa busybox 1.37.0-r15 e musl 1.2.5-r12 do Alpine v3.21 (fora do git).
 - Testes: `tests/busybox_dyn.rs` (5 casos: echo, sh -c, uname, ls, /proc/self/maps).
 
-### 4 a 6: pendentes
-- 4: Python e PHP estáticos ou com musl, usando o mesmo caminho do degrau 3.
+
+### 4: Python feito, PHP pendente
+- `ELFO_ROOT` escolhe a raiz do convidado (ex.: `fixtures/alpine-py`); sem ela, a pasta do programa. Com ela, argv[0] vira o caminho de convidado (`/usr/bin/python3.12`).
+- Fixture: `fixtures/alpine-py/fetch.py` baixa python3 3.12.16-r0 e as bibliotecas (musl dinamico, libs do sistema, ncurses e readline) do Alpine v3.21 (fora do git).
+- Syscalls novas: getrandom (BCryptGenRandom), gettid, readv, mremap (move mapeamento compartilhado com o mesmo arquivo).
+- st_dev/st_ino agora tem identidade estavel (hash do caminho no host). Sem isso o musl achava que toda biblioteca era a primeira e nao carregava os modulos nativos (`.so`).
+- Testes: `tests/python.rs` (aritmetica, stdlib com modulos nativos zlib/sqlite/hashlib/decimal, escrita de arquivo no host). Pulam se o fetch nao foi rodado.
+- Pendente para fechar o degrau 4: PHP (mesmo caminho: fetch, ELFO_ROOT, testes em `tests/php.rs`).
+
+### 5 a 6: pendentes
 - 5: AppContainer para isolamento de arquivos e Job Object para limitar recursos.
 - 6: trampolines para as syscalls quentes, evitando a ida ao VEH.
 

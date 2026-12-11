@@ -92,17 +92,29 @@ fn is_proc(guest: &str) -> bool {
     guest == "/proc" || guest.starts_with("/proc/")
 }
 
-/// Metadados de um caminho do convidado: (é diretório, tamanho).
-pub fn stat_path(guest: &str) -> Result<(bool, u64), i64> {
+/// Identidade estável de um arquivo (st_ino): hash FNV-1a do caminho no host, sem zero.
+/// O musl compara st_dev/st_ino para não carregar duas vezes a mesma biblioteca.
+pub fn ident(path: &Path) -> u64 {
+    let s = path.to_string_lossy().to_lowercase();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h | 1
+}
+
+/// Metadados de um caminho do convidado: (é diretório, tamanho, identidade).
+pub fn stat_path(guest: &str) -> Result<(bool, u64, u64), i64> {
     if is_proc(guest) {
         return match procfs::content(guest) {
-            Some(data) => Ok((false, data.len() as u64)),
+            Some(data) => Ok((false, data.len() as u64, ident(Path::new(guest)))),
             None => Err(-ENOENT),
         };
     }
     let path = with(|t| resolve(&t.root, guest))?;
     match std::fs::metadata(&path) {
-        Ok(m) => Ok((m.is_dir(), m.len())),
+        Ok(m) => Ok((m.is_dir(), m.len(), ident(&path))),
         Err(e) => Err(io_errno(&e)),
     }
 }

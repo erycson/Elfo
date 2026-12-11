@@ -86,6 +86,24 @@ pub fn read(fd: u64, buf: u64, count: u64) -> i64 {
     files::read(fd, dst)
 }
 
+/// readv(fd, iov, cnt): lê em cada bloco do vetor, parando na primeira leitura curta.
+pub fn readv(fd: u64, iov: u64, cnt: u64) -> i64 {
+    let mut total = 0i64;
+    for i in 0..cnt {
+        // SAFETY: o array iov do convidado tem cnt entradas de 16 bytes (base, len).
+        let (base, len) = unsafe { (mem::read(iov + i * 16, 8), mem::read(iov + i * 16 + 8, 8)) };
+        let r = read(fd, base, len);
+        if r < 0 {
+            return if total == 0 { r } else { total };
+        }
+        total += r;
+        if (r as u64) < len {
+            break;
+        }
+    }
+    total
+}
+
 pub fn getdents64(fd: u64, buf: u64, count: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
@@ -106,10 +124,11 @@ pub fn lseek(fd: u64, off: u64, whence: u64) -> i64 {
 /// fstat(fd, statbuf). Stdio é tratado como dispositivo de caracteres.
 pub fn fstat(fd: u64, statbuf: u64) -> i64 {
     if fd <= 2 {
-        return write_stat(statbuf, S_IFCHR | 0o620, 0);
+        return write_stat(statbuf, S_IFCHR | 0o620, 0, fd + 1);
     }
+    let ino = files::host_file_path(fd).map_or(fd + 1, |p| files::ident(&p));
     match files::size_of(fd) {
-        Ok((is_dir, size)) => write_stat(statbuf, mode_of(is_dir), size),
+        Ok((is_dir, size)) => write_stat(statbuf, mode_of(is_dir), size, ino),
         Err(e) => e,
     }
 }
@@ -142,7 +161,7 @@ pub fn newfstatat(dirfd: u64, path: u64, statbuf: u64, flags: u64) -> i64 {
         Err(e) => return e,
     };
     match files::stat_path(&p) {
-        Ok((is_dir, size)) => write_stat(statbuf, mode_of(is_dir), size),
+        Ok((is_dir, size, ino)) => write_stat(statbuf, mode_of(is_dir), size, ino),
         Err(e) => e,
     }
 }
@@ -156,13 +175,15 @@ fn mode_of(is_dir: bool) -> u32 {
 }
 
 /// Preenche `struct stat` do x86-64 (144 bytes): st_mode em 24 e st_size em 48.
-fn write_stat(buf: u64, mode: u32, size: u64) -> i64 {
+fn write_stat(buf: u64, mode: u32, size: u64, ino: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
     // SAFETY: buf aponta para uma struct stat de 144 bytes no convidado.
     let dst = unsafe { mem::slice_mut(buf, STAT_SIZE) };
     dst.fill(0);
+    dst[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev: um único volume lógico
+    dst[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino: identidade do arquivo
     dst[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
     dst[24..28].copy_from_slice(&mode.to_le_bytes());
     dst[48..56].copy_from_slice(&size.to_le_bytes());
