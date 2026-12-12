@@ -34,8 +34,8 @@ Elfo has no daemon. State lives in files under `ELFO_HOME`:
 Every Docker flag is either mapped, accepted with no effect, or an error:
 
 - Mapped to Compose keys: `-d`, `--name`, `-e/--env`, `--env-file`, `-p/--publish`, `--expose`, `-v/--volume`, `--mount`, `--tmpfs`, `--network/--net`, `--network-alias`, `-h/--hostname`, `--domainname`, `-u/--user`, `-w/--workdir`, `--entrypoint`, `--restart`, `--health-*`, `--no-healthcheck`, `-m/--memory`, `--pids-limit`, `--add-host`, `--dns*`, `-l/--label`, `--label-file`, `--stop-signal`, `--stop-timeout`, `--read-only`, `--privileged`, `--init`.
-- Accepted with a warning that they have no effect: flags that depend on kernel namespaces, cgroups or devices, for example `--cpu-shares`, `--cpuset-cpus`, `--memory-swap`, `--device`, `--ipc`, `--pid`, `--uts`, `--cgroup-parent`, `--gpus`, `--mac-address`, `--platform`, `--ip`.
-- Accepted silently: `-i`, `-t`, `--sig-proxy`, `--oom-kill-disable`, `--disable-content-trust`, and a few that take a value and are ignored such as `--pull`, `--log-driver`, `--log-opt`, `--cidfile`.
+- Implemented or validated like Docker (see "Security, namespace and device options" below): `--cap-add/--cap-drop`, `--security-opt`, `--group-add`, `--sysctl`, `--init`, `--ip/--ip6/--link-local-ip/--mac-address`, `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation`, `--device`, `--device-cgroup-rule`, `--gpus`, `--storage-opt`, `--annotation`, `--volume-driver`, `--platform`, `--sig-proxy`.
+- Accepted silently: `--disable-content-trust`, and a few that take a value and are ignored such as `--pull`, `--log-driver`, `--log-opt`, `--cidfile`.
 - An unknown flag stops with `unknown option: X (see `loader run --help`)`.
 
 `-P` warns that image ports are not published automatically. `--network` accepts `none`, `host`, `bridge` and `default`, or the name of an existing user network.
@@ -73,6 +73,33 @@ Differences from Docker:
 - `top` and `attach` need a running container, as in Docker. The writable layer is kept with the container record (`layer.tar` and `layer.changes`): it is saved when the container ends, every few seconds while it runs, and before `stop` or `kill` ends it by force.
 - `exec -i` and `exec -t` work like Docker's: `-i` streams stdin while the command runs, `-t` gives the command a simulated terminal (with `-it` the input must be a console, otherwise: `the input device is not a TTY`).
 - Anonymous volumes disappear with their container.
+
+## Security, namespace and device options
+
+Elfo has no kernel, so each option below is simulated inside the loader and behaves as Docker's does. Invalid values fail with Docker's own message.
+
+| Option (Compose key) | Behavior |
+| --- | --- |
+| `--cap-add`, `--cap-drop`, `--privileged` (`cap_add`, `cap_drop`, `privileged`) | Real capability sets, starting from Docker's default bounding set. `--cap-drop` is applied first, then `--cap-add`; `ALL` is accepted. `capget`, `capset` and `prctl` work, and `/proc/self/status` shows `CapInh`, `CapPrm`, `CapEff`, `CapBnd`, `CapAmb`. With `--cap-drop ALL`, root obeys file permissions like any user. An unknown name fails with `Unknown capability to add/drop: "X"`. |
+| `--security-opt` (`security_opt`) | `no-new-privileges` sets `NoNewPrivs` in `/proc/self/status`. `seccomp`, `apparmor`, `label`, `systempaths` and `writable-cgroups` are accepted. Anything else fails with `invalid --security-opt`. |
+| `--group-add` (`group_add`) | Names are resolved in `/etc/group` (error: `Unable to find group X`), numbers are used as they are. The groups show in `Groups:` of `/proc/self/status`. |
+| `--sysctl` (`sysctls`) | Only the keys Docker allows (`net.*`, `fs.mqueue.*`, `kernel.msg*`, `kernel.sem`, `kernel.shm*`); others fail with `sysctl "X" is not whitelisted`. Values show in `/proc/sys`. Writing to `/proc/sys` fails with `EROFS` unless the container is privileged. |
+| `--init` (`init`) | The program runs as pid 2 under a pid 1 named `docker-init`. `/proc/1` exists, the parent of the program is 1, and `kill 1` reaches the program. |
+| `--ip`, `--ip6`, `--link-local-ip`, `--mac-address` (`ipv4_address`, `ipv6_address`, `link_local_ips`, `mac_address`) | A fixed address on a user-defined network (on the default network `run` fails with `user specified IP address is supported on user defined networks only`). Other containers of the network reach it, the container sees `eth0` (`/proc/net`, `/sys/class/net/eth0`) with that IP and MAC, and `inspect` shows them. Without `--mac-address` the MAC is `02:42:` plus the IP. |
+| `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation` | Validated with Docker's messages (`invalid IPC mode`, `invalid PID mode`, `unknown or invalid runtime name`, ...) and shown by `inspect`. `--uts host` uses the Windows host name. `pid: host` and sharing an IPC namespace with `host` or another container warn, because Windows processes are not Linux processes. |
+| `--device`, `--device-cgroup-rule` | Devices the guest has (`/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`) are accepted. A Windows file or folder is mounted at the container path. Any other device fails with `error gathering device information while adding custom device`. Rules are checked against Docker's format. |
+| `--gpus`, `--storage-opt` | Fail with the error Docker gives on a host without that support (`could not select device driver ... with capabilities: [[gpu]]`, `--storage-opt is supported only for overlay over xfs with 'pquota' mount option`). |
+| `--annotation`, `--volume-driver`, `--platform` | Annotations are stored and shown by `inspect`. Only the `local` volume driver exists. The platform must be `linux/amd64`. |
+| `--sig-proxy` | With `start -a` and `attach`, Ctrl+C is sent to the container as `SIGINT` and the command keeps waiting. With `--sig-proxy=false` the command detaches and exits with 130, leaving the container running. |
+| `use_api_socket` | Warns: Elfo has no Docker API socket to hand over. |
+
+## Compose global options
+
+- `--ansi always|never|auto` and `--no-ansi` control the colored service prefix of `up` and `logs` (one color per service, as Compose does).
+- `--compatibility` names containers `<project>_<service>_<n>` as Compose v1 did.
+- `--all-resources` also creates and lists the networks and volumes that no service uses.
+- `--parallel N` is validated. Elfo starts services one after another in dependency order, so it never runs more than `N` at once.
+- `config --no-interpolate` leaves `${VAR}` as written; `--no-normalize` prints the files as merged, without normalizing; `--no-path-resolution` keeps relative paths; `--no-consistency` skips the checks for undefined services, networks and volumes; `--resolve-image-digests` and `--lock-image-digests` pin each image to the digest recorded when it was pulled (a locally built image fails, as an image with no registry does in Docker).
 
 ## Related commands
 

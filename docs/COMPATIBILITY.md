@@ -25,33 +25,36 @@ Elfo is a loader, so the command is `loader`; the Docker commands below map onto
 
 Identity and process
 - [x] image, command, entrypoint, working_dir, user, environment, restart, healthcheck
-- [x] env_file, container_name, hostname, domainname, labels, stop_signal, stop_grace_period; `init` accepted with a warning
+- [x] env_file, container_name, hostname, domainname, labels, stop_signal, stop_grace_period; `init` (pid 2 under a pid 1 `docker-init`)
 - [x] build (context, dockerfile, dockerfile_inline, args, target, no_cache, tags, labels, secrets, additional_contexts, cache_from; BuildKit-only keys warn)
 - [x] pull_policy, platform, scale, deploy.replicas, attach (`up --attach/--no-attach`)
 - [x] depends_on (started, healthy, completed_successfully)
 - [x] lifecycle hooks: post_start, pre_stop
 - [x] tty, stdin_open (simulated terminal: `isatty`, termios, window size, line editing, echo, `^C`/`^D`)
-- [n/a] runtime, gpus, use_api_socket
+- [x] runtime (runc only, Docker error otherwise), gpus and storage_opt (Docker's error on a host without them)
+- [n/a] use_api_socket (there is no Docker API socket; warns)
 
 Networking
 - [x] ports (short/long), network_mode none|host|bridge, networks (internal)
 - [x] networks (several, aliases), service-name resolution between services (`/etc/hosts` + virtual IPs 127.77.0.n),
 - [x] network_mode service:<x> (same networks and address as the other service)
 - [x] extra_hosts, dns, dns_search, expose, dns_opt, links, external_links
-- [n/a] mac_address, ipc, pid, uts, cgroup, userns_mode, isolation (no kernel namespaces)
+- [x] ipv4_address, ipv6_address, link_local_ips, mac_address (fixed on user-defined networks, `eth0`, reachable from other containers)
+- [x] ipc, pid, uts, cgroup, cgroup_parent, userns_mode, isolation (validated like Docker, shown by inspect; `uts: host` uses the Windows host name; `pid: host` and IPC sharing warn)
 
 Storage
 - [x] volumes (short/long: bind, volume, tmpfs), tmpfs, Elfo `cache` extension
 - [x] volumes_from, configs, secrets, read_only, shm_size
-- [n/a] storage_opt, volume.bind.propagation/selinux, consistency
+- [n/a] volume.bind.propagation/selinux, consistency
 
 Resources
 - [x] mem_limit, pids_limit
 - [x] deploy.resources.limits (memory/pids; cpus accepted with a warning: no cgroups), mem_reservation, cpus, ulimits
-- [n/a] cpu_shares/period/quota/rt, cpuset, memswap, oom_*, blkio_config, devices, device_cgroup_rules
+- [x] cpu_shares/period/quota, cpuset, memswap, oom_*, blkio_config (Job Object and I/O rate limits)
+- [x] devices (guest devices accepted, Windows files mounted, others fail like Docker), device_cgroup_rules (validated), annotations
 
 Security
-- [x] cap_add/cap_drop, privileged, security_opt, group_add, sysctls (accepted and recorded; AppContainer is the boundary)
+- [x] cap_add/cap_drop, privileged (real capability sets, `capget`/`capset`, `/proc/self/status`), security_opt (no-new-privileges, seccomp, apparmor, label, systempaths, writable-cgroups), group_add, sysctls (Docker's whitelist, `/proc/sys`)
 
 Other
 - [x] develop.watch (sync / rebuild / restart / sync+restart / sync+exec; polling every 0.5 s, `include`, `ignore`, `initial_sync`)
@@ -75,7 +78,7 @@ Containers
       --label, --init, --stop-signal, --stop-timeout, --read-only, --cap-add/drop, --privileged, -i/-t
 - [x] create, start, restart, kill, rm, pause, unpause, wait, logs, exec, top, stats, port, cp, diff,
       rename, update, attach, commit, export, events, container prune
-- [n/a] --device, --cpu-*, --blkio-*, --cgroup-*, --ipc/--pid/--uts, --runtime, --gpus, --oom-*
+- [x] --device, --device-cgroup-rule, --cpu-*, --blkio-*, --cgroup-parent, --cgroupns, --ipc/--pid/--uts/--userns, --runtime, --isolation, --gpus, --storage-opt, --annotation, --volume-driver, --ip/--ip6/--link-local-ip/--mac-address, --sig-proxy, --oom-*
 
 Images
 - [x] build (Dockerfile), load, pull, images
@@ -106,10 +109,10 @@ through the Job Object.
 Still different:
 
 - `volume update` has no meaning (`[n/a]`).
-- Memory limits are per process; the other cgroup keys (blkio, pids per cgroup, devices, namespaces, fixed IPs) have no Windows equivalent and are accepted with a warning.
-- `--parallel`, `--ansi`, `--compatibility`, `--all-resources` are accepted; output is always plain.
-- `config --no-interpolate/--no-normalize/--no-path-resolution/--no-consistency/--resolve-image-digests` are accepted with a warning: the model is always resolved.
+- `-P` does not publish image ports automatically; `pid: host` and IPC sharing with the host or another container have no effect; `use_api_socket` has no Docker socket to hand over (all warn).
+- `--parallel N` starts services one after another in dependency order (never more than N at once); `--ansi`/`--no-ansi` colour the service prefix; `--compatibility` names containers with `_`; `--all-resources` handles unused networks and volumes.
+- `config --no-interpolate/--no-normalize/--no-path-resolution/--no-consistency/--resolve-image-digests` work; digests come from the registry digest kept at `pull` (a locally built image fails, as in Docker).
 
 ## Audit
 
-- Every flag of `docker run` / `docker create` is accepted; those that need kernel features (cgroup limits, devices, namespaces, fixed IPs) warn that they have no effect.
+- Every flag of `docker run` / `docker create` is implemented, validated with Docker's error message, or warns (`-P`, `pid: host`, IPC sharing, `use_api_socket`).

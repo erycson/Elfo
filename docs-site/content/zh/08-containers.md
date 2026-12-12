@@ -34,8 +34,8 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 每个 Docker 标志要么被映射，要么被接受但无效果，要么报错：
 
 - 映射到 Compose 键：`-d`、`--name`、`-e/--env`、`--env-file`、`-p/--publish`、`--expose`、`-v/--volume`、`--mount`、`--tmpfs`、`--network/--net`、`--network-alias`、`-h/--hostname`、`--domainname`、`-u/--user`、`-w/--workdir`、`--entrypoint`、`--restart`、`--health-*`、`--no-healthcheck`、`-m/--memory`、`--pids-limit`、`--add-host`、`--dns*`、`-l/--label`、`--label-file`、`--stop-signal`、`--stop-timeout`、`--read-only`、`--privileged`、`--init`。
-- 被接受并给出无效果警告的：依赖内核 namespace、cgroup 或设备的标志，例如 `--cpu-shares`、`--cpuset-cpus`、`--memory-swap`、`--device`、`--ipc`、`--pid`、`--uts`、`--cgroup-parent`、`--gpus`、`--mac-address`、`--platform`、`--ip`。
-- 被静默接受的：`-i`、`-t`、`--sig-proxy`、`--oom-kill-disable`、`--disable-content-trust`，以及少数带值但被忽略的标志，例如 `--pull`、`--log-driver`、`--log-opt`、`--cidfile`。
+- 与 Docker 一样实现或校验(见下文"安全、namespace 与设备选项"):`--cap-add/--cap-drop`、`--security-opt`、`--group-add`、`--sysctl`、`--init`、`--ip/--ip6/--link-local-ip/--mac-address`、`--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime`、`--isolation`、`--device`、`--device-cgroup-rule`、`--gpus`、`--storage-opt`、`--annotation`、`--volume-driver`、`--platform`、`--sig-proxy`。
+- 被静默接受的:`--disable-content-trust`,以及少数带值但被忽略的标志,例如 `--pull`、`--log-driver`、`--log-opt`、`--cidfile`。
 - 未知标志会以 `unknown option: X (see `loader run --help`)` 终止。
 
 `-P` 会警告镜像端口不会被自动发布。`--network` 接受 `none`、`host`、`bridge` 和 `default`，或已存在的用户网络的名称。
@@ -73,6 +73,33 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 - 与 Docker 一样,`top` 和 `attach` 需要正在运行的容器。可写层保存在容器记录中(`layer.tar` 与 `layer.changes`):容器结束时、运行期间每隔几秒、以及 `stop` 或 `kill` 强制结束之前都会保存。
 - `exec -i` 与 `exec -t` 的行为与 Docker 一致:`-i` 在命令运行期间持续传入 stdin,`-t` 为命令提供模拟终端(`-it` 要求输入是控制台,否则报 `the input device is not a TTY`)。
 - 匿名卷会随其容器一同消失。
+
+## 安全、namespace 与设备选项
+
+Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 Docker 一致。无效的值会以 Docker 自己的消息报错。
+
+| 选项(Compose 键) | 行为 |
+| --- | --- |
+| `--cap-add`、`--cap-drop`、`--privileged`(`cap_add`、`cap_drop`、`privileged`) | 真实的 capability 集合,起点是 Docker 的默认 bounding 集合。先应用 `--cap-drop`,再应用 `--cap-add`;接受 `ALL`。`capget`、`capset` 和 `prctl` 可用,`/proc/self/status` 显示 `CapInh`、`CapPrm`、`CapEff`、`CapBnd`、`CapAmb`。使用 `--cap-drop ALL` 时,root 与普通用户一样遵守文件权限。未知名称会报错 `Unknown capability to add/drop: "X"`。 |
+| `--security-opt`(`security_opt`) | `no-new-privileges` 会在 `/proc/self/status` 中设置 `NoNewPrivs`。接受 `seccomp`、`apparmor`、`label`、`systempaths` 和 `writable-cgroups`。其他值报错 `invalid --security-opt`。 |
+| `--group-add`(`group_add`) | 名称在 `/etc/group` 中解析(错误:`Unable to find group X`),数字原样使用。这些组显示在 `/proc/self/status` 的 `Groups:` 中。 |
+| `--sysctl`(`sysctls`) | 只允许 Docker 允许的键(`net.*`、`fs.mqueue.*`、`kernel.msg*`、`kernel.sem`、`kernel.shm*`);其他键报错 `sysctl "X" is not whitelisted`。值显示在 `/proc/sys` 中。除非容器是特权容器,否则写入 `/proc/sys` 会返回 `EROFS`。 |
+| `--init`(`init`) | 程序作为 pid 2 运行在名为 `docker-init` 的 pid 1 之下。`/proc/1` 存在,程序的父进程是 1,`kill 1` 会送达程序。 |
+| `--ip`、`--ip6`、`--link-local-ip`、`--mac-address`(`ipv4_address`、`ipv6_address`、`link_local_ips`、`mac_address`) | 在用户自定义网络上使用固定地址(在默认网络上 `run` 会报错 `user specified IP address is supported on user defined networks only`)。同一网络的其他容器可以访问它,容器能看到带有该 IP 和 MAC 的 `eth0`(`/proc/net`、`/sys/class/net/eth0`),`inspect` 也会显示。未指定 `--mac-address` 时,MAC 为 `02:42:` 加 IP。 |
+| `--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime`、`--isolation` | 使用 Docker 的消息校验(`invalid IPC mode`、`invalid PID mode`、`unknown or invalid runtime name` 等),并由 `inspect` 显示。`--uts host` 使用 Windows 主机名。`pid: host` 以及与 `host` 或其他容器共享 IPC namespace 会给出警告,因为 Windows 进程不是 Linux 进程。 |
+| `--device`、`--device-cgroup-rule` | 接受来宾已有的设备(`/dev/null`、`zero`、`full`、`random`、`urandom`、`tty`、`console`、`ptmx`)。Windows 文件或文件夹会挂载到容器路径。其他设备报错 `error gathering device information while adding custom device`。规则按 Docker 的格式检查。 |
+| `--gpus`、`--storage-opt` | 与 Docker 在不支持的主机上一样报错(`could not select device driver ... with capabilities: [[gpu]]`、`--storage-opt is supported only for overlay over xfs with 'pquota' mount option`)。 |
+| `--annotation`、`--volume-driver`、`--platform` | 注解会被保存并由 `inspect` 显示。只有 `local` 卷驱动。平台必须是 `linux/amd64`。 |
+| `--sig-proxy` | 使用 `start -a` 和 `attach` 时,Ctrl+C 会以 `SIGINT` 发送给容器,命令继续等待。使用 `--sig-proxy=false` 时,命令分离并以 130 退出,容器继续运行。 |
+| `use_api_socket` | 给出警告:Elfo 没有可交出的 Docker API socket。 |
+
+## Compose 全局选项
+
+- `--ansi always|never|auto` 和 `--no-ansi` 控制 `up` 与 `logs` 中服务前缀的颜色(每个服务一种颜色,与 Compose 一致)。
+- `--compatibility` 将容器命名为 `<项目>_<服务>_<n>`,与 Compose v1 相同。
+- `--all-resources` 还会创建并列出没有服务使用的网络和卷。
+- `--parallel N` 会被校验。Elfo 按依赖顺序逐个启动服务,因此同时运行的数量不会超过 `N`。
+- `config --no-interpolate` 保持 `${VAR}` 原样;`--no-normalize` 输出合并后但未规范化的文件;`--no-path-resolution` 保留相对路径;`--no-consistency` 跳过对未定义服务、网络和卷的检查;`--resolve-image-digests` 和 `--lock-image-digests` 将每个镜像固定到拉取时记录的 digest(本地构建的镜像会失败,与 Docker 中没有注册表的镜像一样)。
 
 ## 相关命令
 

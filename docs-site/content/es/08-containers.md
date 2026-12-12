@@ -34,8 +34,8 @@ Elfo no tiene daemon. El estado vive en archivos bajo `ELFO_HOME`:
 Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 
 - Asignadas a claves de Compose: `-d`, `--name`, `-e/--env`, `--env-file`, `-p/--publish`, `--expose`, `-v/--volume`, `--mount`, `--tmpfs`, `--network/--net`, `--network-alias`, `-h/--hostname`, `--domainname`, `-u/--user`, `-w/--workdir`, `--entrypoint`, `--restart`, `--health-*`, `--no-healthcheck`, `-m/--memory`, `--pids-limit`, `--add-host`, `--dns*`, `-l/--label`, `--label-file`, `--stop-signal`, `--stop-timeout`, `--read-only`, `--privileged`, `--init`.
-- Aceptadas con una advertencia de que no tienen efecto: las opciones que dependen de espacios de nombres del kernel, cgroups o dispositivos, por ejemplo `--cpu-shares`, `--cpuset-cpus`, `--memory-swap`, `--device`, `--ipc`, `--pid`, `--uts`, `--cgroup-parent`, `--gpus`, `--mac-address`, `--platform`, `--ip`.
-- Aceptadas en silencio: `-i`, `-t`, `--sig-proxy`, `--oom-kill-disable`, `--disable-content-trust`, y algunas que reciben un valor y se ignoran, como `--pull`, `--log-driver`, `--log-opt`, `--cidfile`.
+- Implementadas o validadas como en Docker (véase "Opciones de seguridad, espacios de nombres y dispositivos" más abajo): `--cap-add/--cap-drop`, `--security-opt`, `--group-add`, `--sysctl`, `--init`, `--ip/--ip6/--link-local-ip/--mac-address`, `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation`, `--device`, `--device-cgroup-rule`, `--gpus`, `--storage-opt`, `--annotation`, `--volume-driver`, `--platform`, `--sig-proxy`.
+- Aceptadas en silencio: `--disable-content-trust` y algunas que reciben un valor y se ignoran, como `--pull`, `--log-driver`, `--log-opt`, `--cidfile`.
 - Una opción desconocida se detiene con `unknown option: X (see `loader run --help`)`.
 
 `-P` advierte que los puertos de la imagen no se publican automáticamente. `--network` acepta `none`, `host`, `bridge` y `default`, o el nombre de una red de usuario existente.
@@ -73,6 +73,33 @@ Diferencias con Docker:
 - `top` y `attach` necesitan un contenedor en ejecución, como en Docker. La capa escribible se guarda en el registro del contenedor (`layer.tar` y `layer.changes`): al terminar, cada pocos segundos mientras corre y antes de que `stop` o `kill` lo terminen a la fuerza.
 - `exec -i` y `exec -t` funcionan como en Docker: `-i` transmite la entrada mientras el comando se ejecuta, `-t` le da un terminal simulado (con `-it` la entrada debe ser una consola, si no: `the input device is not a TTY`).
 - Los volúmenes anónimos desaparecen con su contenedor.
+
+## Opciones de seguridad, espacios de nombres y dispositivos
+
+Elfo no tiene kernel, así que cada opción de abajo se simula dentro del loader y se comporta como la de Docker. Los valores no válidos fallan con el mensaje del propio Docker.
+
+| Opción (clave de Compose) | Comportamiento |
+| --- | --- |
+| `--cap-add`, `--cap-drop`, `--privileged` (`cap_add`, `cap_drop`, `privileged`) | Conjuntos de capacidades reales, a partir del conjunto predeterminado de Docker. Primero se aplica `--cap-drop` y después `--cap-add`; se acepta `ALL`. `capget`, `capset` y `prctl` funcionan, y `/proc/self/status` muestra `CapInh`, `CapPrm`, `CapEff`, `CapBnd`, `CapAmb`. Con `--cap-drop ALL`, root obedece los permisos de archivo como cualquier usuario. Un nombre desconocido falla con `Unknown capability to add/drop: "X"`. |
+| `--security-opt` (`security_opt`) | `no-new-privileges` define `NoNewPrivs` en `/proc/self/status`. Se aceptan `seccomp`, `apparmor`, `label`, `systempaths` y `writable-cgroups`. Cualquier otro falla con `invalid --security-opt`. |
+| `--group-add` (`group_add`) | Los nombres se resuelven en `/etc/group` (error: `Unable to find group X`); los números se usan tal cual. Los grupos aparecen en `Groups:` de `/proc/self/status`. |
+| `--sysctl` (`sysctls`) | Solo las claves que Docker permite (`net.*`, `fs.mqueue.*`, `kernel.msg*`, `kernel.sem`, `kernel.shm*`); las demás fallan con `sysctl "X" is not whitelisted`. Los valores aparecen en `/proc/sys`. Escribir en `/proc/sys` falla con `EROFS`, salvo que el contenedor sea privilegiado. |
+| `--init` (`init`) | El programa corre como pid 2 bajo un pid 1 llamado `docker-init`. `/proc/1` existe, el padre del programa es 1 y `kill 1` llega al programa. |
+| `--ip`, `--ip6`, `--link-local-ip`, `--mac-address` (`ipv4_address`, `ipv6_address`, `link_local_ips`, `mac_address`) | Dirección fija en una red definida por el usuario (en la red predeterminada `run` falla con `user specified IP address is supported on user defined networks only`). Los demás contenedores de la red la alcanzan, el contenedor ve `eth0` (`/proc/net`, `/sys/class/net/eth0`) con esa IP y MAC, e `inspect` las muestra. Sin `--mac-address`, la MAC es `02:42:` más la IP. |
+| `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation` | Validadas con los mensajes de Docker (`invalid IPC mode`, `invalid PID mode`, `unknown or invalid runtime name`, ...) y mostradas por `inspect`. `--uts host` usa el nombre de la máquina Windows. `pid: host` y compartir el espacio IPC con `host` u otro contenedor generan una advertencia, porque los procesos de Windows no son procesos Linux. |
+| `--device`, `--device-cgroup-rule` | Se aceptan los dispositivos que el invitado tiene (`/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`). Un archivo o carpeta de Windows se monta en la ruta del contenedor. Cualquier otro dispositivo falla con `error gathering device information while adding custom device`. Las reglas se comprueban con el formato de Docker. |
+| `--gpus`, `--storage-opt` | Fallan con el error que da Docker en un equipo sin ese soporte (`could not select device driver ... with capabilities: [[gpu]]`, `--storage-opt is supported only for overlay over xfs with 'pquota' mount option`). |
+| `--annotation`, `--volume-driver`, `--platform` | Las anotaciones se guardan y las muestra `inspect`. Solo existe el controlador de volúmenes `local`. La plataforma debe ser `linux/amd64`. |
+| `--sig-proxy` | Con `start -a` y `attach`, Ctrl+C llega al contenedor como `SIGINT` y el comando sigue esperando. Con `--sig-proxy=false` el comando se desacopla y sale con 130, dejando el contenedor en ejecución. |
+| `use_api_socket` | Advierte: Elfo no tiene un socket de la API de Docker que entregar. |
+
+## Opciones globales de Compose
+
+- `--ansi always|never|auto` y `--no-ansi` controlan el prefijo de color de los servicios en `up` y `logs` (un color por servicio, como hace Compose).
+- `--compatibility` nombra los contenedores `<proyecto>_<servicio>_<n>`, como Compose v1.
+- `--all-resources` también crea y lista las redes y los volúmenes que ningún servicio usa.
+- `--parallel N` se valida. Elfo inicia los servicios uno tras otro, en el orden de las dependencias, así que nunca ejecuta más de `N` a la vez.
+- `config --no-interpolate` deja `${VAR}` como está escrito; `--no-normalize` muestra los archivos combinados, sin normalizar; `--no-path-resolution` mantiene las rutas relativas; `--no-consistency` omite las comprobaciones de servicios, redes y volúmenes no definidos; `--resolve-image-digests` y `--lock-image-digests` fijan cada imagen al digest guardado al descargarla (una imagen construida localmente falla, como una imagen sin registro en Docker).
 
 ## Comandos relacionados
 

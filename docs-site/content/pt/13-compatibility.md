@@ -14,9 +14,16 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 - Volumes anônimos são volumes reais: aparecem em `volume ls`, sobrevivem ao `rm` e são removidos por `rm -v` ou `--rm`.
 - Limites de CPU (`--cpus`, `--cpu-period/--cpu-quota`, `--cpu-shares`, `--cpuset-cpus` e, no Compose, `cpus`, `cpu_percent`, `cpu_shares`, `cpuset`) são aplicados pelo Job Object.
 
+## Também como o Docker
+
+- Limites de memória, CPU, pids, ulimits, memória compartilhada, swap, OOM e E/S de bloco são aplicados, e o `update` os altera com o contêiner rodando.
+- Capacidades, grupos, sysctls, `init`, IP e MAC fixos, modos de namespace, dispositivos e `--sig-proxy`: veja [Contêineres](containers.md).
+- `--ansi`, `--compatibility`, `--all-resources`, `--parallel` e as flags `config --no-*` funcionam como descrito em [Contêineres](containers.md).
+
 ## Ainda diferente (e por quê)
 
 - `volume update` não faz sentido (`[n/a]`).
-- Os limites de memória são por processo. As demais chaves de cgroup (blkio, devices, namespaces, IPs fixos) não têm equivalente no Windows e são aceitas com aviso.
-- `--parallel`, `--ansi`, `--compatibility`, `--all-resources` são aceitos; a saída é sempre simples.
-- `config --no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--no-consistency`, `--resolve-image-digests` são aceitos com aviso: o modelo é sempre resolvido.
+- `-P` não publica as portas da imagem automaticamente.
+- `pid: host` e o compartilhamento de IPC com o host ou com outro contêiner não têm efeito: processos do Windows não são processos Linux.
+- `use_api_socket` não tem efeito: não existe socket da API do Docker.
+- `--parallel` nunca inicia serviços ao mesmo tempo; o resultado é o mesmo do Docker, só demora mais para subir.
