@@ -139,7 +139,7 @@ pub fn build(rootfs: &Path, compose: &str, saida: &Path) -> Result<usize, String
     let mut nos = Vec::new();
     percorre(rootfs, "/", &mut nos)?;
 
-    let mut camada = Vec::new();
+    let mut camada = tar::Escritor::default();
     for n in &nos {
         let (tipo, nome, alvo, dados) = match n.mode & S_IFMT {
             S_IFDIR => (
@@ -161,20 +161,17 @@ pub fn build(rootfs: &Path, compose: &str, saida: &Path) -> Result<usize, String
                 n.dados.clone(),
             ),
         };
-        tar::escreve(
-            &mut camada,
-            &Item {
-                caminho: nome,
-                tipo,
-                mode: n.mode & 0o7777,
-                uid: n.uid,
-                gid: n.gid,
-                alvo,
-                dados,
-            },
-        );
+        camada.escreve(&Item {
+            caminho: nome,
+            tipo,
+            mode: n.mode & 0o7777,
+            uid: n.uid,
+            gid: n.gid,
+            alvo,
+            dados,
+        });
     }
-    tar::fecha(&mut camada);
+    let camada = camada.fecha();
     let camada_hex = digest(&camada);
 
     let env: Vec<String> = m.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -202,18 +199,15 @@ pub fn build(rootfs: &Path, compose: &str, saida: &Path) -> Result<usize, String
         "[{{\"Config\":\"blobs/sha256/{config_hex}\",\"RepoTags\":null,\"Layers\":[\"blobs/sha256/{camada_hex}\"]}}]"
     );
 
-    let mut tarball = Vec::new();
+    let mut tarball = tar::Escritor::default();
     let mut poe = |nome: String, dados: &[u8]| {
-        tar::escreve(
-            &mut tarball,
-            &Item {
-                caminho: nome,
-                tipo: tar::ARQUIVO,
-                mode: 0o644,
-                dados: dados.to_vec(),
-                ..Item::default()
-            },
-        );
+        tarball.escreve(&Item {
+            caminho: nome,
+            tipo: tar::ARQUIVO,
+            mode: 0o644,
+            dados: dados.to_vec(),
+            ..Item::default()
+        });
     };
     poe("oci-layout".into(), b"{\"imageLayoutVersion\":\"1.0.0\"}");
     poe("index.json".into(), indice.as_bytes());
@@ -224,7 +218,7 @@ pub fn build(rootfs: &Path, compose: &str, saida: &Path) -> Result<usize, String
         manifesto.as_bytes(),
     );
     poe(format!("blobs/sha256/{camada_hex}"), &camada);
-    tar::fecha(&mut tarball);
+    let tarball = tarball.fecha();
     fs::write(saida, &tarball).map_err(|e| format!("{}: {e}", saida.display()))?;
     Ok(nos.len())
 }
