@@ -419,6 +419,8 @@ pub fn link(de_fd: u64, de: &str, para_fd: u64, para: &str) -> Result<(), i64> {
     let destino = absoluto_com_links(para_fd, para, false)?;
     nao_virtual(&origem)?;
     nao_virtual(&destino)?;
+    // Dois nomes para o mesmo arquivo: o cache de volume não distingue os dois caminhos.
+    crate::files::cache::desliga_global("link duro");
     let r = with(|t| match (ram_key(t, &origem), ram_key(t, &destino)) {
         (Some(a), Some(b)) => {
             let n = match t.ram.get(&a) {

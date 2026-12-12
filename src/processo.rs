@@ -134,6 +134,8 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     }
     // O filho só tem esta thread: nenhuma outra pode estar segurando uma trava do loader.
     threads::para_mundo();
+    // O filho veria o arquivo sem o que o cache de volume ainda não gravou.
+    crate::files::cache::desliga_global("fork");
     // Zera o slot antes: o filho herda o TEB como está.
     toma_pilha_nova();
     let base_fs = fsemu::base();
@@ -414,6 +416,7 @@ impl Console {
 fn termina(codigo: u32) -> ! {
     arvore::saiu();
     crate::files::fecha_soquetes();
+    crate::files::cache::ao_sair();
     crate::sysv::encerra();
     // Mapeamentos compartilhados com escrita precisam voltar para o arquivo antes de sair.
     crate::mm::flush_shared();
@@ -433,6 +436,10 @@ pub fn sair(codigo: u64) -> ! {
 
 /// Morte por sinal. O processo raiz sai com 128+sinal, como um shell mostraria.
 pub fn morrer_por_sinal(sinal: u32) -> ! {
+    // SIGKILL não deixa o processo arrumar nada: o cache de volume fica para a recuperação.
+    if sinal == crate::sinais::SIGKILL {
+        crate::files::cache::abandona();
+    }
     if CLONADO.load(Ordering::Relaxed) {
         termina(POR_SINAL | sinal)
     }

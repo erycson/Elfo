@@ -3,6 +3,7 @@
 //! resolução de "..", diretório corrente e links fica em `ops`. /proc é virtual (src/procfs.rs).
 //! Arquivos são gravados no disco de verdade: a RAM só guarda o que o convidado mapeou.
 
+pub mod cache;
 mod disco;
 pub mod espera;
 mod etc;
@@ -239,6 +240,8 @@ pub struct Volume {
     pub guest: String,
     pub host: PathBuf,
     pub somente_leitura: bool,
+    /// Cache de escrita do volume (extensão Elfo), se pedido.
+    pub cache: Option<Arc<cache::Cache>>,
 }
 
 static VOLUMES: std::sync::OnceLock<Vec<Volume>> = std::sync::OnceLock::new();
@@ -269,6 +272,7 @@ pub fn monta_volumes(volumes: Vec<Volume>) -> Result<(), String> {
         });
         vs.push(Volume { guest, ..v });
     }
+    cache::registra(vs.iter().filter_map(|v| v.cache.clone()).collect());
     VOLUMES
         .set(vs)
         .map_err(|_| "volumes ja montados".to_string())
@@ -364,10 +368,18 @@ fn nome_do_host(nome: &str) -> String {
 
 /// Converte um caminho do convidado, já sem "..", em caminho do Windows dentro da raiz.
 pub fn resolve(root: &Path, guest: &str) -> Result<PathBuf, i64> {
-    let (mut out, resto) = match volume_de(guest) {
-        Some((v, resto)) => (v.host.clone(), resto),
-        None => (root.to_path_buf(), guest.to_string()),
+    let out = match volume_de(guest) {
+        Some((v, resto)) => junta(v.host.clone(), &resto)?,
+        None => junta(root.to_path_buf(), guest)?,
     };
+    // O que o cache de volume ainda não gravou precisa estar no disco antes de olhar o caminho.
+    if let Err(c) = cache::antes_de_caminho(&out) {
+        return Err(io_errno(&io::Error::from_raw_os_error(c)));
+    }
+    Ok(out)
+}
+
+fn junta(mut out: PathBuf, resto: &str) -> Result<PathBuf, i64> {
     for comp in resto.split('/') {
         match comp {
             "" | "." => {}
@@ -376,6 +388,46 @@ pub fn resolve(root: &Path, guest: &str) -> Result<PathBuf, i64> {
         }
     }
     Ok(out)
+}
+
+/// Cache de escrita do volume que contém o arquivo `guest`, com o caminho dele no host.
+fn cache_de(guest: &str) -> Option<(&'static Arc<cache::Cache>, PathBuf)> {
+    if !cache::ativo() {
+        return None;
+    }
+    let (v, resto) = volume_de(guest)?;
+    let c = v.cache.as_ref()?;
+    Some((c, junta(v.host.clone(), &resto).ok()?))
+}
+
+/// Grava pelo cache do volume, se o arquivo estiver num. `None`: grava direto.
+fn escreve_no_cache(
+    f: &File,
+    guest: &str,
+    append: bool,
+    off: Option<u64>,
+    data: &[u8],
+) -> Option<io::Result<usize>> {
+    let (c, host) = cache_de(guest)?;
+    c.escreve(&host, f, append, off, data).transpose()
+}
+
+/// Antes de olhar os dados do arquivo `guest` no disco (leitura, tamanho, mapeamento...).
+fn cache_drena(guest: &str) -> Result<(), i64> {
+    match cache_de(guest) {
+        Some((c, host)) => c
+            .antes_de(&host)
+            .map_err(|e| io_errno(&io::Error::from_raw_os_error(e))),
+        None => Ok(()),
+    }
+}
+
+/// O arquivo vai ser mapeado: dali em diante grava direto, para o mapeamento ver tudo.
+fn cache_solta(guest: &str) -> Result<(), i64> {
+    if let Some((c, host)) = cache_de(guest) {
+        c.solta(&host);
+    }
+    Ok(())
 }
 
 /// Nome de um arquivo do host como o convidado o vê (desfaz a troca dos caracteres do Windows).
@@ -799,6 +851,9 @@ fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>
     let mut names = BTreeMap::new();
     for e in std::fs::read_dir(path)? {
         let e = e?;
+        if cache::oculta(path, &e.file_name().to_string_lossy()) {
+            continue;
+        }
         let ft = e.file_type()?;
         let tipo = if ft.is_symlink() {
             DT_LNK
@@ -1320,8 +1375,14 @@ fn le_fd(fd: u64, buf: &mut [u8]) -> i64 {
     }
     with_fd(fd, |entry| match entry {
         Fd::File {
-            f, readable: true, ..
-        } => f.read(buf).map_or_else(|e| io_errno(&e), |n| n as i64),
+            f,
+            name,
+            readable: true,
+            ..
+        } => match cache_drena(name) {
+            Err(e) => e,
+            Ok(()) => f.read(buf).map_or_else(|e| io_errno(&e), |n| n as i64),
+        },
         Fd::Mem { data, pos, .. } => {
             let n = buf.len().min(data.len().saturating_sub(*pos));
             buf[..n].copy_from_slice(&data[*pos..*pos + n]);
@@ -1379,8 +1440,15 @@ fn escreve_fd(fd: u64, data: &[u8]) -> i64 {
     }
     with_fd(fd, |entry| match entry {
         Fd::File {
-            f, writable: true, ..
-        } => f.write(data).map_or_else(|e| io_errno(&e), |n| n as i64),
+            f,
+            name,
+            append,
+            writable: true,
+            ..
+        } => match escreve_no_cache(f, name, *append, None, data) {
+            Some(r) => r.map_or_else(|e| io_errno(&e), |n| n as i64),
+            None => f.write(data).map_or_else(|e| io_errno(&e), |n| n as i64),
+        },
         Fd::Ram {
             node,
             pos,
@@ -1420,10 +1488,14 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     with_fd(fd, |entry| match entry {
         Fd::File {
             f,
+            name,
             writable: true,
             append,
             ..
         } => {
+            if let Some(r) = escreve_no_cache(f, name, *append, (!*append).then_some(off), data) {
+                return r.map_err(|e| io_errno(&e));
+            }
             // No Linux, pwrite com O_APPEND acrescenta no fim.
             if *append {
                 f.write(data).map_err(|e| io_errno(&e))
@@ -1464,6 +1536,9 @@ fn trunca_fd(fd: u64, len: u64) -> i64 {
             append,
             ..
         } => {
+            if let Err(e) = cache_drena(name) {
+                return e;
+            }
             // O handle de append não tem acesso para mudar o tamanho.
             let r = if *append {
                 resolve(&raiz, name)
@@ -1489,8 +1564,14 @@ fn trunca_fd(fd: u64, len: u64) -> i64 {
 pub fn fsync(fd: u64) -> i64 {
     with_fd(fd, |entry| match entry {
         Fd::File {
-            f, writable: true, ..
-        } => f.sync_all().map_or_else(|e| io_errno(&e), |()| 0),
+            f,
+            name,
+            writable: true,
+            ..
+        } => match cache_drena(name) {
+            Err(e) => e,
+            Ok(()) => f.sync_all().map_or_else(|e| io_errno(&e), |()| 0),
+        },
         // Sem acesso de escrita o Windows não descarrega; o que há para gravar saiu por outro
         // descritor. RAM e dispositivos não têm o que persistir.
         Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. } | Fd::Dev { .. } => 0,
@@ -1539,13 +1620,16 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
             .and_then(|p| crate::mm::com_disco_solto(|| disco::fura(&p, off, len)))
             .map_or_else(|e| io_errno(&e), |()| 0),
         Fd::File {
-            f, writable: true, ..
-        } => match f.metadata() {
+            f,
+            name,
+            writable: true,
+            ..
+        } => match cache_drena(name).and_then(|()| f.metadata().map_err(|e| io_errno(&e))) {
             Ok(m) if mode == 0 && fim > m.len() => {
                 f.set_len(fim).map_or_else(|e| io_errno(&e), |()| 0)
             }
             Ok(_) => 0,
-            Err(e) => io_errno(&e),
+            Err(e) => e,
         },
         _ => -EBADF,
     })
@@ -1686,12 +1770,16 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     enum Onde {
         Pronto(Stat),
         Caminho(String),
+        Erro(i64),
     }
     let onde = with_fd(fd, |entry| match entry {
         // Arquivo aberto só para escrita pode não permitir a consulta pelo próprio handle.
-        Fd::File { f, name, .. } => {
-            disco::stat_handle(f).map_or_else(|_| Onde::Caminho(name.clone()), Onde::Pronto)
-        }
+        Fd::File { f, name, .. } => match cache_drena(name) {
+            Err(e) => Onde::Erro(e),
+            Ok(()) => {
+                disco::stat_handle(f).map_or_else(|_| Onde::Caminho(name.clone()), Onde::Pronto)
+            }
+        },
         Fd::Ram { node, .. } => Onde::Pronto(node.meta.stat(node.size())),
         Fd::Mem { data, name, .. } => Onde::Pronto(Stat::simples(
             S_IFREG | 0o444,
@@ -1710,6 +1798,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     match onde {
         Onde::Pronto(s) => Ok(s),
         Onde::Caminho(c) => ops::stat_guest(&c),
+        Onde::Erro(e) => Err(e),
     }
 }
 
@@ -1941,6 +2030,7 @@ pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> 
             if !*readable || (shared && writable && !*pode) {
                 return Err(-EACCES);
             }
+            cache_solta(name)?;
             // O handle de append não serve para uma seção com escrita.
             let proprio = if *append && *pode {
                 resolve(&raiz, name)
@@ -2025,8 +2115,14 @@ impl Fonte {
 pub fn fonte(fd: u64) -> Result<Fonte, i64> {
     with_fd(fd, |entry| match entry {
         Fd::File {
-            f, readable: true, ..
-        } => f.try_clone().map(Fonte::Disco).map_err(|e| io_errno(&e)),
+            f,
+            name,
+            readable: true,
+            ..
+        } => {
+            cache_solta(name)?;
+            f.try_clone().map(Fonte::Disco).map_err(|e| io_errno(&e))
+        }
         Fd::Ram {
             node,
             readable: true,
@@ -2050,8 +2146,12 @@ pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
 fn pread_fd(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
     with_fd(fd, |entry| match entry {
         Fd::File {
-            f, readable: true, ..
+            f,
+            name,
+            readable: true,
+            ..
         } => {
+            cache_drena(name)?;
             // seek_read move o cursor do arquivo; o pread não pode mover.
             let antes = f.stream_position().map_err(|e| io_errno(&e))?;
             let n = f.seek_read(buf, off).map_err(|e| io_errno(&e))?;
@@ -2076,11 +2176,16 @@ fn pread_fd(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
 
 pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
     with_fd(fd, |entry| match entry {
-        Fd::File { f, .. } => {
+        Fd::File { f, name, .. } => {
             let pos = match whence {
                 0 => SeekFrom::Start(off.max(0) as u64),
                 1 => SeekFrom::Current(off),
-                2 => SeekFrom::End(off),
+                2 => {
+                    if let Err(e) = cache_drena(name) {
+                        return e;
+                    }
+                    SeekFrom::End(off)
+                }
                 _ => return -EINVAL,
             };
             f.seek(pos).map_or(-EINVAL, |p| p as i64)

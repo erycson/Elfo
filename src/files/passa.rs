@@ -374,6 +374,8 @@ fn grava(e: &Fd, s: &mut Saida, copias: &mut Vetor, k: &mut u32) -> Result<(), i
             writable,
         } => {
             s.n(ARQUIVO);
+            // O outro processo veria o arquivo sem o que o cache de volume não gravou.
+            super::cache::desliga_global("descritor enviado a outro processo");
             handle(s, copias, f.as_raw_handle());
             s.s(name.as_bytes());
             for b in [*append, *readable, *writable] {

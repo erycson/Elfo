@@ -527,6 +527,9 @@ pub fn prepara(a: &[String]) -> Result<(Imagem, Manifesto, Vec<String>), String>
         let mut m = crate::compose::parse(&texto)?;
         for v in &mut m.volumes {
             v.host = dir.join(&v.host).to_string_lossy().into_owned();
+            if let crate::compose::Cache::Bytes { path: Some(p), .. } = &mut v.cache {
+                *p = dir.join(&*p).to_string_lossy().into_owned();
+            }
         }
         if img_arg.is_none() {
             if m.imagem.is_empty() {
@@ -561,10 +564,25 @@ impl Imagem {
             .map(|v: &VolumeDecl| {
                 let host =
                     std::path::absolute(&v.host).map_err(|e| format!("volume {}: {e}", v.guest))?;
+                let cache = match &v.cache {
+                    crate::compose::Cache::Direct => None,
+                    crate::compose::Cache::Bytes { bytes, ram, path } => {
+                        let cfg = crate::files::cache::Config {
+                            bytes: *bytes,
+                            ram: *ram,
+                            caminho: path.as_ref().map(std::path::PathBuf::from),
+                        };
+                        Some(
+                            crate::files::cache::Cache::novo(&host, &cfg, true)
+                                .map_err(|e| format!("volume {}: {e}", v.guest))?,
+                        )
+                    }
+                };
                 Ok(Volume {
                     guest: v.guest.clone(),
                     host,
                     somente_leitura: v.somente_leitura,
+                    cache,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -591,14 +609,6 @@ impl Imagem {
                     files::semeia(&e.caminho, e.mode, e.uid, e.gid, &[], Some(&alvo))?;
                 }
                 _ => files::semeia(&e.caminho, e.mode, e.uid, e.gid, &e.dados, None)?,
-            }
-        }
-        for v in &m.volumes {
-            if v.cache != crate::compose::Cache::Direct {
-                eprintln!(
-                    "[loader] aviso: volume {}: cache ainda nao implementado; gravando direto",
-                    v.guest
-                );
             }
         }
         for t in &m.tmpfs {
