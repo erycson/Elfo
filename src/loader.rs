@@ -159,6 +159,9 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     files::init(PathBuf::from("."), &["/".to_string()]);
     img.mount(m)?;
     crate::ports::start(&m.ports, m.network);
+    files::etc::configure(&m.hosts, &m.dns, &m.dns_search, &m.hostname);
+    crate::sysv::init_uts(false, &m.hostname);
+    crate::sysv::init_uts(true, &m.domainname);
     crate::cred::define_user(&m.user)?;
     files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
     let envp = guest_environment(m.env.iter().cloned());

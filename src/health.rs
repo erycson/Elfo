@@ -204,8 +204,8 @@ pub fn start() {
 fn control() {
     loop {
         std::thread::sleep(Duration::from_millis(250));
-        if crate::status::take_term() {
-            signal_all(crate::signals::SIGTERM);
+        if let Some(signal) = crate::status::take_signal() {
+            signal_all(signal);
         }
     }
 }

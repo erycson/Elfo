@@ -1295,6 +1295,27 @@ pub fn uts(domain: bool) -> String {
     name_of(if domain { &r.domain } else { &r.host }, default)
 }
 
+/// Sets the hostname or domain name from the manifest, before the guest starts.
+pub fn init_uts(domain: bool, text: &str) {
+    if text.is_empty() || text.len() > 64 {
+        return;
+    }
+    let mut n = Name {
+        defined: 1,
+        len: text.len() as u32,
+        b: [0; 65],
+    };
+    n.b[..text.len()].copy_from_slice(text.as_bytes());
+    let i = usize::from(domain);
+    if let Some(l) = UTS_LOCAL.lock().expect("uts").as_mut() {
+        l[i] = n;
+        return;
+    }
+    let _t = common::lock();
+    let r = reg();
+    *(if domain { &mut r.domain } else { &mut r.host }) = n;
+}
+
 /// `sethostname` and `setdomainname`.
 pub fn define_uts(domain: bool, name: u64, len: u64) -> i64 {
     if len > 64 {

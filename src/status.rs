@@ -73,6 +73,24 @@ pub fn register(image: &str, restart: &str) {
     write_fields(&file(id), &f);
 }
 
+/// What the manifest says about stopping and naming, kept for `stop`, `ps` and `inspect`.
+pub fn record(id: u32, m: &crate::compose::Manifest) {
+    let mut f = read_fields(&file(id));
+    if let Some(s) = m.stop_signal {
+        f.insert("stop_signal".into(), s.to_string());
+    }
+    if let Some(g) = m.stop_grace {
+        f.insert("stop_grace".into(), g.to_string());
+    }
+    if !m.container_name.is_empty() {
+        f.insert("name".into(), m.container_name.clone());
+    }
+    for (k, v) in &m.labels {
+        f.insert(format!("label.{k}"), v.clone());
+    }
+    write_fields(&file(id), &f);
+}
+
 pub fn set(id: u32, key: &str, value: &str) {
     let mut f = read_fields(&file(id));
     f.insert(key.to_string(), value.to_string());
@@ -200,9 +218,13 @@ pub fn stop(id: &str) -> i32 {
     // The supervisor must not bring it back.
     set(id, "stopped", "1");
     if let Some(d) = get(id, "ctl_dir") {
-        let _ = std::fs::write(PathBuf::from(d).join(format!("elfo-ctl-{id}")), "TERM");
+        let signal = get(id, "stop_signal").unwrap_or_else(|| "15".to_string());
+        let _ = std::fs::write(PathBuf::from(d).join(format!("elfo-ctl-{id}")), signal);
     }
-    let limit = Instant::now() + Duration::from_secs(10);
+    let grace = get(id, "stop_grace")
+        .and_then(|g| g.parse::<u64>().ok())
+        .unwrap_or(10);
+    let limit = Instant::now() + Duration::from_secs(grace);
     let target = |id| {
         get(id, "child")
             .and_then(|c| c.parse::<u32>().ok())
@@ -233,11 +255,11 @@ pub fn write_health(status: &str, streak: u32, last_exit: i32) {
     write_fields(&ctl_dir().join(format!("elfo-health-{id}")), &f);
 }
 
-/// The `TERM` the `stop` command left in the control file; consumed here.
-pub fn take_term() -> bool {
-    let Some(id) = current_id() else {
-        return false;
-    };
+/// The signal the `stop` command left in the control file (a number); consumed here.
+pub fn take_signal() -> Option<u32> {
+    let id = current_id()?;
     let p = ctl_dir().join(format!("elfo-ctl-{id}"));
-    p.exists() && std::fs::remove_file(p).is_ok()
+    let text = std::fs::read_to_string(&p).ok()?;
+    std::fs::remove_file(p).ok()?;
+    Some(text.trim().parse().unwrap_or(15))
 }

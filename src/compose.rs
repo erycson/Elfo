@@ -59,6 +59,21 @@ pub struct Manifest {
     /// `healthcheck: {disable: true}` or `test: [NONE]`: the image's does not apply.
     pub health_off: bool,
     pub restart: crate::health::Restart,
+    /// `env_file` entries: (path, required). The files are read by the caller, which knows the folder.
+    pub env_files: Vec<(String, bool)>,
+    pub container_name: String,
+    pub hostname: String,
+    pub domainname: String,
+    pub labels: Vec<(String, String)>,
+    /// `extra_hosts`: (name, address).
+    pub hosts: Vec<(String, String)>,
+    pub dns: Vec<String>,
+    pub dns_search: Vec<String>,
+    /// `stop_signal` (number); None is SIGTERM.
+    pub stop_signal: Option<u32>,
+    /// `stop_grace_period` in seconds; None is 10.
+    pub stop_grace: Option<u64>,
+    pub init: bool,
 }
 
 /// What the container sees of the network (AppContainer: network capabilities).
@@ -449,13 +464,328 @@ fn tmpfs_of(v: &Value, out: &mut Manifest) -> Result<(), String> {
     Ok(())
 }
 
+/// Compose keys that Elfo accepts but cannot apply, with the reason (no Linux kernel underneath).
+fn has_no_effect(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "tty" | "stdin_open" => "there is no terminal device",
+        "privileged" | "cap_add" | "cap_drop" | "security_opt" | "group_add" | "sysctls" => {
+            "the AppContainer is the security boundary"
+        }
+        "ulimits" | "cpus" | "cpu_shares" | "cpu_period" | "cpu_quota" | "cpu_count"
+        | "cpu_percent" | "cpu_rt_runtime" | "cpu_rt_period" | "cpuset" | "memswap_limit"
+        | "mem_reservation" | "mem_swappiness" | "oom_kill_disable" | "oom_score_adj"
+        | "blkio_config" | "shm_size" => "no cgroups on Windows",
+        "ipc"
+        | "pid"
+        | "uts"
+        | "cgroup"
+        | "cgroup_parent"
+        | "userns_mode"
+        | "isolation"
+        | "runtime"
+        | "mac_address"
+        | "gpus"
+        | "devices"
+        | "device_cgroup_rules"
+        | "storage_opt"
+        | "credential_spec"
+        | "use_api_socket" => "no kernel namespaces or devices",
+        "platform" | "pull_policy" | "annotations" | "attach" => "only meaningful with a registry",
+        _ => return None,
+    })
+}
+
+/// RFC 1123 style name (container name, hostname, domain name).
+fn name_of(s: &str, location: &str) -> Result<String, String> {
+    let ok = !s.is_empty()
+        && s.len() <= 253
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(s.to_string())
+    } else {
+        Err(format!("{location}: invalid name: {s}"))
+    }
+}
+
+/// Text or list of texts.
+fn strings_of(v: &Value, location: &str) -> Result<Vec<String>, String> {
+    match v {
+        Value::Scalar(s) => Ok(vec![s.clone()]),
+        Value::List(l) => l
+            .iter()
+            .map(|x| scalar(x, location).map(str::to_string))
+            .collect(),
+        Value::Map(_) => Err(format!("{location}: expected text or a list")),
+    }
+}
+
+/// Map `K: V` or list `K=V` (labels).
+fn pairs_of(v: &Value, location: &str) -> Result<Vec<(String, String)>, String> {
+    match v {
+        Value::Map(m) => m
+            .iter()
+            .map(|(k, x)| Ok((k.clone(), scalar(x, location)?.to_string())))
+            .collect(),
+        Value::List(l) => l
+            .iter()
+            .map(|x| {
+                let t = scalar(x, location)?;
+                let (k, val) = t.split_once('=').unwrap_or((t, ""));
+                Ok((k.to_string(), val.to_string()))
+            })
+            .collect(),
+        Value::Scalar(_) => Err(format!("{location}: expected a map or a list")),
+    }
+}
+
+/// `extra_hosts`: `name=ip`, `name:ip` or a map `name: ip`.
+fn hosts_of(v: &Value) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    match v {
+        Value::Map(m) => {
+            for (k, x) in m {
+                out.push((k.clone(), scalar(x, "extra_hosts")?.to_string()));
+            }
+        }
+        Value::List(l) => {
+            for x in l {
+                let t = scalar(x, "extra_hosts")?;
+                let (h, ip) = t
+                    .split_once('=')
+                    .or_else(|| t.split_once(':'))
+                    .ok_or_else(|| format!("extra_hosts: invalid item: {t}"))?;
+                out.push((h.to_string(), ip.trim_matches(['[', ']']).to_string()));
+            }
+        }
+        Value::Scalar(_) => return Err("extra_hosts: expected a list or a map".to_string()),
+    }
+    Ok(out)
+}
+
+/// `env_file`: path, or list of paths / `{path, required}`.
+fn env_files_of(v: &Value) -> Result<Vec<(String, bool)>, String> {
+    let items: Vec<&Value> = match v {
+        Value::List(l) => l.iter().collect(),
+        _ => vec![v],
+    };
+    items
+        .into_iter()
+        .map(|i| match i {
+            Value::Scalar(s) => Ok((s.clone(), true)),
+            Value::Map(m) => {
+                let mut path = None;
+                let mut required = true;
+                for (k, x) in m {
+                    match k.as_str() {
+                        "path" => path = Some(scalar(x, "env_file.path")?.to_string()),
+                        "required" => required = boolean(scalar(x, "env_file.required")?)?,
+                        "format" => {}
+                        other => return Err(format!("env_file: unsupported key: {other}")),
+                    }
+                }
+                Ok((path.ok_or("env_file: missing path")?, required))
+            }
+            Value::List(_) => Err("env_file: invalid item".to_string()),
+        })
+        .collect()
+}
+
+/// Signal by name (`SIGTERM`, `TERM`) or number.
+fn signal_of(s: &str) -> Result<u32, String> {
+    if let Ok(n) = s.parse::<u32>() {
+        return if (1..=64).contains(&n) {
+            Ok(n)
+        } else {
+            Err(format!("stop_signal: invalid signal: {s}"))
+        };
+    }
+    const NAMES: [(&str, u32); 22] = [
+        ("HUP", 1),
+        ("INT", 2),
+        ("QUIT", 3),
+        ("ILL", 4),
+        ("TRAP", 5),
+        ("ABRT", 6),
+        ("BUS", 7),
+        ("FPE", 8),
+        ("KILL", 9),
+        ("USR1", 10),
+        ("SEGV", 11),
+        ("USR2", 12),
+        ("PIPE", 13),
+        ("ALRM", 14),
+        ("TERM", 15),
+        ("CHLD", 17),
+        ("CONT", 18),
+        ("STOP", 19),
+        ("TSTP", 20),
+        ("TTIN", 21),
+        ("TTOU", 22),
+        ("WINCH", 28),
+    ];
+    let t = s.to_ascii_uppercase();
+    let t = t.strip_prefix("SIG").unwrap_or(&t);
+    NAMES
+        .iter()
+        .find(|(n, _)| *n == t)
+        .map(|(_, v)| *v)
+        .ok_or_else(|| format!("stop_signal: unknown signal: {s}"))
+}
+
+/// Content of an env file (`KEY=VALUE`, `#` comments, `export`, quotes). A key without `=` is
+/// inherited from the host environment, like Compose.
+pub fn parse_env_file(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
+        let (k, v) = match l.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (l, None),
+        };
+        let value = match v {
+            Some(v) => {
+                let q = v.chars().next().filter(|c| matches!(c, '"' | '\''));
+                match q {
+                    Some(q) if v.len() >= 2 && v.ends_with(q) => v[1..v.len() - 1].to_string(),
+                    // Unquoted: an inline comment starts at " #".
+                    _ => v.split(" #").next().unwrap_or("").trim_end().to_string(),
+                }
+            }
+            None => match std::env::var(k) {
+                Ok(x) => x,
+                Err(_) => continue,
+            },
+        };
+        out.retain(|(x, _)| x != k);
+        out.push((k.to_string(), value));
+    }
+    out
+}
+
+/// Compose interpolation: `$VAR`, `${VAR}`, `${VAR:-d}`, `${VAR-d}`, `${VAR:?e}`, `${VAR?e}`,
+/// `${VAR:+r}`, `${VAR+r}` and `$$`. `vars` gives the value of a variable.
+pub fn interpolate(text: &str, vars: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let is_name = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    while i < c.len() {
+        if c[i] != '$' {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        match c.get(i + 1) {
+            Some('$') => {
+                out.push('$');
+                i += 2;
+            }
+            Some('{') => {
+                let end = c[i..]
+                    .iter()
+                    .position(|&x| x == '}')
+                    .ok_or("interpolation: missing }")?
+                    + i;
+                let body: String = c[i + 2..end].iter().collect();
+                let n = body.find(|ch: char| !is_name(ch)).unwrap_or(body.len());
+                let (name, op) = body.split_at(n);
+                if name.is_empty() {
+                    return Err(format!("interpolation: invalid expression: ${{{body}}}"));
+                }
+                let value = vars(name);
+                let set = value.is_some();
+                let non_empty = value.as_deref().is_some_and(|v| !v.is_empty());
+                let text_of = |s: &str| s.to_string();
+                let result = if op.is_empty() {
+                    value.unwrap_or_default()
+                } else if let Some(d) = op.strip_prefix(":-") {
+                    if non_empty {
+                        value.unwrap_or_default()
+                    } else {
+                        text_of(d)
+                    }
+                } else if let Some(d) = op.strip_prefix('-') {
+                    if set {
+                        value.unwrap_or_default()
+                    } else {
+                        text_of(d)
+                    }
+                } else if let Some(m) = op.strip_prefix(":?") {
+                    if non_empty {
+                        value.unwrap_or_default()
+                    } else {
+                        return Err(format!("{name}: {m}"));
+                    }
+                } else if let Some(m) = op.strip_prefix('?') {
+                    if set {
+                        value.unwrap_or_default()
+                    } else {
+                        return Err(format!("{name}: {m}"));
+                    }
+                } else if let Some(r) = op.strip_prefix(":+") {
+                    if non_empty { text_of(r) } else { String::new() }
+                } else if let Some(r) = op.strip_prefix('+') {
+                    if set { text_of(r) } else { String::new() }
+                } else {
+                    return Err(format!("interpolation: invalid expression: ${{{body}}}"));
+                };
+                out.push_str(&result);
+                i = end + 1;
+            }
+            Some(&ch) if is_name(ch) && !ch.is_ascii_digit() => {
+                let mut j = i + 1;
+                while j < c.len() && is_name(c[j]) {
+                    j += 1;
+                }
+                let name: String = c[i + 1..j].iter().collect();
+                out.push_str(&vars(&name).unwrap_or_default());
+                i = j;
+            }
+            _ => {
+                return Err("interpolation: invalid $ (write $$ for a literal dollar)".to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
     let mut r = Manifest::default();
     for (k, v) in m {
         match k.as_str() {
             "image" => r.image = scalar(v, k)?.to_string(),
-            "container_name" | "hostname" => {
-                scalar(v, k)?;
+            "container_name" => r.container_name = name_of(scalar(v, k)?, k)?,
+            "hostname" => r.hostname = name_of(scalar(v, k)?, k)?,
+            "domainname" => r.domainname = name_of(scalar(v, k)?, k)?,
+            "env_file" => r.env_files = env_files_of(v)?,
+            "labels" => r.labels = pairs_of(v, k)?,
+            "extra_hosts" => r.hosts = hosts_of(v)?,
+            "dns" => r.dns = strings_of(v, k)?,
+            "dns_search" => r.dns_search = strings_of(v, k)?,
+            "init" => {
+                r.init = boolean(scalar(v, k)?)?;
+                if r.init {
+                    r.warnings.push(
+                        "`init` has no effect in Elfo (the first process is not replaced)"
+                            .to_string(),
+                    );
+                }
+            }
+            "stop_signal" => r.stop_signal = Some(signal_of(scalar(v, k)?)?),
+            "stop_grace_period" => {
+                r.stop_grace = Some(crate::health::duration(scalar(v, k)?)?.as_secs());
+            }
+            "expose" => {
+                strings_of(v, k)?;
+            }
+            x if let Some(why) = has_no_effect(x) => {
+                r.warnings
+                    .push(format!("`{x}` has no effect in Elfo ({why})"));
             }
             "entrypoint" => r.entrypoint = command(v, k)?,
             "command" => r.cmd = command(v, k)?,
@@ -711,5 +1041,51 @@ volumes:
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod interpolation_tests {
+    use super::*;
+
+    fn vars(k: &str) -> Option<String> {
+        match k {
+            "A" => Some("a".into()),
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn forms() {
+        let i = |t: &str| interpolate(t, &vars);
+        assert_eq!(i("$A-${A}-$$").unwrap(), "a-a-$");
+        assert_eq!(i("${NO:-d}${EMPTY:-e}${EMPTY-e}${A:-x}").unwrap(), "dea");
+        assert_eq!(i("${A:+yes}${NO:+yes}${EMPTY+set}").unwrap(), "yesset");
+        assert!(i("${NO:?need it}").unwrap_err().contains("need it"));
+        assert!(i("${EMPTY:?e}").is_err() && i("${EMPTY?e}").is_ok());
+        assert!(i("cost $5").is_err());
+    }
+
+    #[test]
+    fn env_file_syntax() {
+        let v = parse_env_file("# c\nA=1\nexport B='x y'\nC=v # note\nA=2\n\nD=\n");
+        assert_eq!(
+            v,
+            [
+                ("B".into(), "x y".into()),
+                ("C".into(), "v".into()),
+                ("A".into(), "2".into()),
+                ("D".into(), String::new())
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_signal_names() {
+        assert_eq!(signal_of("SIGINT"), Ok(2));
+        assert_eq!(signal_of("quit"), Ok(3));
+        assert_eq!(signal_of("10"), Ok(10));
+        assert!(signal_of("SIGNOPE").is_err());
     }
 }

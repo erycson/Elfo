@@ -82,6 +82,9 @@ fn main() {
     {
         let image = e.image.clone().unwrap_or_else(|| c.image.clone());
         status::register(&image, &format!("{:?}", c.restart));
+        if let Some(id) = status::current_id() {
+            status::record(id, &c);
+        }
         let code = health::supervise(&args[1..], c.restart);
         status::unregister();
         exit(code);
@@ -280,6 +283,9 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             .clone()
             .or_else(|| compose.as_ref().map(|c| c.image.clone()));
         status::register(image.as_deref().unwrap_or(""), "no");
+        if let (Some(c), Some(id)) = (compose.as_ref(), status::current_id()) {
+            status::record(id, c);
+        }
     }
     // The manifest limits apply through the Job Object.
     // SAFETY: there is still only one thread, before any loader work.

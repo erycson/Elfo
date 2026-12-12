@@ -5,7 +5,7 @@
 
 pub mod cache;
 mod disk;
-mod etc;
+pub mod etc;
 pub mod fifo;
 pub mod inotify;
 pub mod locks;

@@ -552,6 +552,16 @@ pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
         m.ports = c.ports.clone();
         m.network = c.network;
         m.restart = c.restart;
+        m.container_name.clone_from(&c.container_name);
+        m.hostname.clone_from(&c.hostname);
+        m.domainname.clone_from(&c.domainname);
+        m.labels.clone_from(&c.labels);
+        m.hosts.clone_from(&c.hosts);
+        m.dns.clone_from(&c.dns);
+        m.dns_search.clone_from(&c.dns_search);
+        m.stop_signal = c.stop_signal;
+        m.stop_grace = c.stop_grace;
+        m.init = c.init;
         if c.health_off {
             m.health = None;
         } else if c.health.is_some() {
@@ -571,6 +581,8 @@ pub struct Input {
     pub image: Option<String>,
     /// Compose text and its folder (the base for relative paths).
     pub compose: Option<(String, PathBuf)>,
+    /// Variables from the service's `env_file`s, read by the parent (the child may not reach the disk).
+    pub file_env: Vec<(String, String)>,
     pub rest: Vec<String>,
 }
 
@@ -584,6 +596,7 @@ impl Input {
             rest = &rest[1..];
         }
         let mut compose = None;
+        let mut file_env: Vec<(String, String)> = Vec::new();
         if rest.first().is_some_and(|p| p == "-f") {
             let c = rest.get(1).ok_or("-f needs the path of the compose file")?;
             let text = fs::read_to_string(c).map_err(|e| format!("{c}: {e}"))?;
@@ -591,12 +604,31 @@ impl Input {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_default();
+            // `.env` next to the Compose file, then the process environment, feed `${VAR}`.
+            let dotenv = fs::read_to_string(dir.join(".env"))
+                .map(|t| crate::compose::parse_env_file(&t))
+                .unwrap_or_default();
+            let text = crate::compose::interpolate(&text, &|k| {
+                std::env::var(k)
+                    .ok()
+                    .or_else(|| dotenv.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()))
+            })
+            .map_err(|e| format!("{c}: {e}"))?;
+            let parsed = crate::compose::parse(&text)?;
+            for (path, required) in &parsed.env_files {
+                match fs::read_to_string(dir.join(path)) {
+                    Ok(t) => file_env.extend(crate::compose::parse_env_file(&t)),
+                    Err(e) if *required => return Err(format!("env_file {path}: {e}")),
+                    Err(_) => {}
+                }
+            }
             compose = Some((text, dir));
             rest = &rest[2..];
         }
         Ok(Input {
             image,
             compose,
+            file_env,
             rest: rest.to_vec(),
         })
     }
@@ -607,6 +639,13 @@ impl Input {
             return Ok(None);
         };
         let mut m = crate::compose::parse(text)?;
+        // `env_file` values first; `environment` wins.
+        let mut env = self.file_env.clone();
+        for (k, v) in std::mem::take(&mut m.env) {
+            env.retain(|(x, _)| *x != k);
+            env.push((k, v));
+        }
+        m.env = env;
         for v in &mut m.volumes {
             v.host = dir.join(&v.host).to_string_lossy().into_owned();
             if let crate::compose::Cache::Bytes { path: Some(p), .. } = &mut v.cache {
@@ -649,6 +688,7 @@ impl Input {
             "image": self.image,
             "compose": text,
             "dir": dir,
+            "file_env": self.file_env,
             "rest": self.rest,
         })
         .to_string()
@@ -660,6 +700,16 @@ impl Input {
         Ok(Input {
             image: text("image"),
             compose: text("compose").map(|t| (t, PathBuf::from(text("dir").unwrap_or_default()))),
+            file_env: v["file_env"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|p| {
+                            Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             rest: v["rest"]
                 .as_array()
                 .map(|a| {

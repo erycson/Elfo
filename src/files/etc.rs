@@ -1,7 +1,7 @@
 //! `/etc/hosts` and `/etc/resolv.conf` generated when the guest's root lacks them, as a
 //! container engine does: the guest resolves names with the machine's DNS servers.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FIXED_INFO_W2KSP1, GetNetworkParams, IP_ADDR_STRING,
 };
@@ -41,7 +41,80 @@ fn servers() -> Vec<String> {
     output
 }
 
+/// What the manifest adds: `extra_hosts` and the service names, `dns` and `dns_search`.
+#[derive(Default)]
+struct Extra {
+    hosts: Vec<(String, String)>,
+    dns: Vec<String>,
+    search: Vec<String>,
+    hostname: String,
+}
+
+static EXTRA: Mutex<Option<Extra>> = Mutex::new(None);
+
+/// Sets the container's own names and DNS before the guest starts.
+pub fn configure(hosts: &[(String, String)], dns: &[String], search: &[String], hostname: &str) {
+    *EXTRA.lock().expect("etc") = Some(Extra {
+        hosts: hosts.to_vec(),
+        dns: dns.to_vec(),
+        search: search.to_vec(),
+        hostname: hostname.to_string(),
+    });
+}
+
 fn resolv() -> Vec<u8> {
+    if let Some(x) = EXTRA.lock().expect("etc").as_ref()
+        && (!x.dns.is_empty() || !x.search.is_empty())
+    {
+        let mut t = String::new();
+        if !x.search.is_empty() {
+            t.push_str(&format!(
+                "search {}
+",
+                x.search.join(" ")
+            ));
+        }
+        let servers: Vec<String> = if x.dns.is_empty() {
+            servers()
+        } else {
+            x.dns.clone()
+        };
+        for s in servers.iter().take(3) {
+            t.push_str(&format!(
+                "nameserver {s}
+"
+            ));
+        }
+        return t.into_bytes();
+    }
+    resolv_host()
+}
+
+fn hosts_file() -> Vec<u8> {
+    let mut t = String::from(
+        "127.0.0.1	localhost
+::1	localhost ip6-localhost ip6-loopback
+",
+    );
+    if let Some(x) = EXTRA.lock().expect("etc").as_ref() {
+        if !x.hostname.is_empty() {
+            t.push_str(&format!(
+                "127.0.0.1	{}
+",
+                x.hostname
+            ));
+        }
+        for (h, ip) in &x.hosts {
+            t.push_str(&format!(
+                "{ip}	{h}
+"
+            ));
+        }
+    }
+    t.into_bytes()
+}
+
+fn resolv_host() -> Vec<u8> {
     static TEXT: OnceLock<Vec<u8>> = OnceLock::new();
     TEXT.get_or_init(|| {
         // musl reads at most three.
@@ -58,10 +131,21 @@ fn resolv() -> Vec<u8> {
 /// Contents of a generated file, if the path is one of them.
 pub fn generated(guest: &str) -> Option<Vec<u8>> {
     match guest {
-        "/etc/hosts" => {
-            Some(b"127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n".to_vec())
-        }
+        "/etc/hosts" => Some(hosts_file()),
         "/etc/resolv.conf" => Some(resolv()),
+        "/etc/hostname" => EXTRA
+            .lock()
+            .expect("etc")
+            .as_ref()
+            .filter(|x| !x.hostname.is_empty())
+            .map(|x| {
+                format!(
+                    "{}
+",
+                    x.hostname
+                )
+                .into_bytes()
+            }),
         _ => None,
     }
 }
