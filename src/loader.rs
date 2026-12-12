@@ -174,6 +174,8 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     crate::sysv::init_uts(false, &m.hostname);
     crate::sysv::init_uts(true, &m.domainname);
     crate::cred::define_user(&m.user)?;
+    crate::cred::add_groups(&m.limits.list("group_add"))?;
+    crate::caps::init();
     files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
     let envp = guest_environment(m.env.iter().cloned());
     let mut argv = m.argv(extra);

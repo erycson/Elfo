@@ -21,6 +21,9 @@ pub fn prctl(option: u64, arg: u64) -> i64 {
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
     const PR_SET_VMA: u64 = 0x5356_4d41;
+    if let Some(r) = crate::caps::prctl(option, arg) {
+        return r;
+    }
     match option {
         PR_SET_NAME => {
             // SAFETY: the guest's C string.

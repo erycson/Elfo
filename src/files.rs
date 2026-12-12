@@ -1752,6 +1752,17 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
             n as i64
         }
         Fd::Dev { dev, .. } => write_device(*dev, data.len()).map_or_else(|e| e, |n| n as i64),
+        Fd::Mem { name, .. } if name.starts_with("/proc/sys/") => {
+            let key = name.trim_start_matches("/proc/sys/").replace('/', ".");
+            let value = String::from_utf8_lossy(data).trim().to_string();
+            crate::limits::put(&format!("sysctl.{key}"), &value);
+            match key.as_str() {
+                "kernel.hostname" => crate::sysv::init_uts(false, &value),
+                "kernel.domainname" => crate::sysv::init_uts(true, &value),
+                _ => {}
+            }
+            data.len() as i64
+        }
         Fd::Mem { name, .. } if name.ends_with("/oom_score_adj") || name.ends_with("/oom_adj") => {
             let text = String::from_utf8_lossy(data);
             let Ok(mut v) = text.trim().parse::<i64>() else {
@@ -2074,7 +2085,12 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
     match procfs::lookup(guest) {
         Some(procfs::Entry::File(data)) => {
             let settable = name.ends_with("/oom_score_adj") || name.ends_with("/oom_adj");
-            if flags & O_ACCMODE != 0 && !settable {
+            if flags & O_ACCMODE != 0 && name.starts_with("/proc/sys/") {
+                // Docker mounts /proc/sys read-only, except for a privileged container.
+                if crate::limits::get("privileged").as_deref() != Some("1") {
+                    return -EROFS;
+                }
+            } else if flags & O_ACCMODE != 0 && !settable {
                 return -EACCES;
             }
             with(|t| install(&mut t.fds, Fd::Mem { data, pos: 0, name }))

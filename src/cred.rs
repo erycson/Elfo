@@ -25,7 +25,7 @@ static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// True for root: no permission checks.
 pub fn root() -> bool {
-    EUID.load(Relaxed) == 0
+    EUID.load(Relaxed) == 0 && crate::caps::has(1)
 }
 
 pub fn euid() -> u32 {
@@ -46,6 +46,41 @@ pub fn ids() -> [u32; 6] {
         EGID.load(Relaxed),
         SGID.load(Relaxed),
     ]
+}
+
+/// `group_add`: names (from the image's /etc/group) or numbers join the supplementary groups.
+pub fn add_groups(list: &[&str]) -> Result<(), String> {
+    let file = lines("/etc/group");
+    let mut add = Vec::new();
+    for g in list {
+        let id = match g.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => file
+                .iter()
+                .find(|l| l.first().map(String::as_str) == Some(*g))
+                .and_then(|l| l.get(2)?.parse().ok())
+                .ok_or_else(|| {
+                    format!("Unable to find group {g}: no matching entries in group file")
+                })?,
+        };
+        add.push(id);
+    }
+    let mut cur = GROUPS.lock().expect("groups");
+    for id in add {
+        if !cur.contains(&id) {
+            cur.push(id);
+        }
+    }
+    Ok(())
+}
+
+/// Supplementary groups as /proc/self/status shows them.
+pub fn group_list() -> String {
+    groups()
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn groups() -> Vec<u32> {

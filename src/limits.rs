@@ -334,6 +334,11 @@ pub fn num(key: &str) -> Option<i64> {
     get(key)?.parse().ok()
 }
 
+/// Sets a runtime value (what a guest wrote to /proc/sys).
+pub fn put(key: &str, value: &str) {
+    with(|r| r.kv.insert(key.to_string(), value.to_string()));
+}
+
 /// All the keys (for /sys/fs/cgroup).
 pub fn all() -> BTreeMap<String, String> {
     with(|r| r.kv.clone()).unwrap_or_default()
@@ -426,7 +431,7 @@ pub fn set_oom_score_adj(v: i64) -> Result<(), i64> {
             .unwrap_or(0)
     })
     .unwrap_or(0);
-    if v < floor {
+    if v < floor && !crate::caps::has(24) {
         return Err(13);
     }
     with(|r| r.kv.insert("oom_score_adj".into(), v.to_string()));

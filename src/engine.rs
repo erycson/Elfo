@@ -1034,6 +1034,13 @@ fn resources_json(file: Option<&str>) -> serde_json::Value {
         "BlkioDeviceWriteIOps": devices("write_iops", "Rate"),
         "IOMaximumBandwidth": n("io_max_bandwidth_all"),
         "IOMaximumIOps": n("io_max_iops_all"),
+        "Privileged": l.get("privileged") == Some("1"),
+        "CapAdd": l.list("cap_add"),
+        "CapDrop": l.list("cap_drop"),
+        "GroupAdd": l.list("group_add"),
+        "SecurityOpt": l.list("security_opt"),
+        "Sysctls": l.list("sysctls").iter().filter_map(|s| s.split_once('='))
+            .map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
     })
 }
 

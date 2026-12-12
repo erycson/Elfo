@@ -136,6 +136,8 @@ const SYS_PRCTL: u64 = 157;
 const SYS_ACCESS: u64 = 21;
 const SYS_GETRLIMIT: u64 = 97;
 const SYS_SETRLIMIT: u64 = 160;
+const SYS_CAPGET: u64 = 125;
+const SYS_CAPSET: u64 = 126;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_EXIT_GROUP: u64 = 231;
@@ -574,6 +576,8 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SETPRIORITY => info::setpriority(a[0], a[1], a[2]),
         SYS_NANOSLEEP => info::nanosleep(a[0], a[1]),
         SYS_CLOCK_NANOSLEEP => info::clock_nanosleep(a[0], a[1], a[2], a[3]),
+        SYS_CAPGET => crate::caps::capget(a[0], a[1]),
+        SYS_CAPSET => crate::caps::capset(a[0], a[1]),
         SYS_GETGROUPS => crate::cred::getgroups(a[0], a[1]),
         SYS_SETGROUPS => crate::cred::setgroups(a[0], a[1]),
         SYS_SETUID | SYS_SETGID | SYS_SETREUID | SYS_SETREGID | SYS_SETRESUID | SYS_SETRESGID => {

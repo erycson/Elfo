@@ -134,30 +134,7 @@ pub fn lookup(guest: &str) -> Option<Entry> {
         ["cpuinfo"] => Some(Entry::File(cpuinfo().into_bytes())),
         ["uptime"] => Some(Entry::File(uptime().into_bytes())),
         ["mounts"] => Some(Entry::File(mounts().into_bytes())),
-        ["sys"] => Some(Entry::Dir(vec![("kernel".into(), DT_DIR)])),
-        ["sys", "kernel"] => Some(Entry::Dir(
-            ["hostname", "domainname", "osrelease", "ostype", "version"]
-                .iter()
-                .map(|n| ((*n).to_string(), DT_REG))
-                .collect(),
-        )),
-        ["sys", "kernel", f] => {
-            let text = match *f {
-                "hostname" => crate::sysv::uts(false),
-                "domainname" => crate::sysv::uts(true),
-                "osrelease" => "6.1.0-elfo".into(),
-                "ostype" => "Linux".into(),
-                "version" => "#1 elfo".into(),
-                _ => return None,
-            };
-            Some(Entry::File(
-                format!(
-                    "{text}
-"
-                )
-                .into_bytes(),
-            ))
-        }
+        ["sys", rest @ ..] => sysctl(rest),
         ["self"] => Some(Entry::Dir(process_entries(true))),
         ["self", rest @ ..] => {
             let g = lock();
@@ -530,7 +507,7 @@ fn status(p: &Process) -> String {
     let (vsize, rss) = memory().unwrap_or((0, 0));
     let i = crate::cred::ids();
     format!(
-        "Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
+        "Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nGroups:\t{}\n{}",
         comm(p),
         ppid(),
         i[0],
@@ -543,7 +520,9 @@ fn status(p: &Process) -> String {
         i[3],
         vsize / 1024,
         rss / 1024,
-        tids().len()
+        tids().len(),
+        crate::cred::group_list(),
+        crate::caps::status_lines()
     )
 }
 
@@ -647,6 +626,95 @@ fn uptime() -> String {
     // SAFETY: GetTickCount64 has no preconditions.
     let ms = unsafe { GetTickCount64() };
     format!("{}.{:02} 0.00\n", ms / 1000, (ms % 1000) / 10)
+}
+
+/// Kernel parameters a container sees, with Docker's values (and what `sysctls` changed).
+const SYSCTLS: [(&str, &str); 27] = [
+    ("kernel.osrelease", "6.1.0-elfo"),
+    ("kernel.ostype", "Linux"),
+    ("kernel.version", "#1 elfo"),
+    ("kernel.pid_max", "4194304"),
+    ("kernel.threads-max", "63704"),
+    ("kernel.shmmax", "18446744073692774399"),
+    ("kernel.shmall", "18446744073692774399"),
+    ("kernel.shmmni", "4096"),
+    ("kernel.msgmax", "8192"),
+    ("kernel.msgmnb", "16384"),
+    ("kernel.msgmni", "32000"),
+    ("kernel.sem", "32000	1024000000	500	32000"),
+    ("kernel.ngroups_max", "65536"),
+    ("kernel.panic", "0"),
+    ("kernel.core_pattern", "core"),
+    ("fs.file-max", "9223372036854775807"),
+    ("fs.nr_open", "1073741816"),
+    ("fs.mqueue.msg_max", "10"),
+    ("vm.overcommit_memory", "0"),
+    ("vm.max_map_count", "65530"),
+    ("vm.dirty_ratio", "20"),
+    ("net.core.somaxconn", "4096"),
+    ("net.ipv4.ip_forward", "0"),
+    ("net.ipv4.ip_local_port_range", "32768	60999"),
+    ("net.ipv4.tcp_syncookies", "1"),
+    ("net.ipv4.ip_unprivileged_port_start", "0"),
+    ("net.ipv6.conf.all.disable_ipv6", "0"),
+];
+
+/// Every parameter with its current value.
+pub fn sysctl_table() -> std::collections::BTreeMap<String, String> {
+    let l = crate::limits::all();
+    let mut t: std::collections::BTreeMap<String, String> = SYSCTLS
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    t.insert("kernel.hostname".into(), crate::sysv::uts(false));
+    t.insert("kernel.domainname".into(), crate::sysv::uts(true));
+    t.insert(
+        "vm.swappiness".into(),
+        l.get("swappiness").cloned().unwrap_or_else(|| "60".into()),
+    );
+    for item in l.get("sysctls").into_iter().flat_map(|v| v.split(';')) {
+        if let Some((k, v)) = item.split_once('=') {
+            t.insert(k.to_string(), v.to_string());
+        }
+    }
+    for (k, v) in &l {
+        if let Some(name) = k.strip_prefix("sysctl.") {
+            t.insert(name.to_string(), v.clone());
+        }
+    }
+    t
+}
+
+fn sysctl(path: &[&str]) -> Option<Entry> {
+    let table = sysctl_table();
+    let prefix = path.join(".");
+    if let Some(v) = table.get(&prefix) {
+        return Some(Entry::File(
+            format!(
+                "{v}
+"
+            )
+            .into_bytes(),
+        ));
+    }
+    let mut kids: Vec<(String, u8)> = Vec::new();
+    for key in table.keys() {
+        let rest = if prefix.is_empty() {
+            key.as_str()
+        } else if let Some(r) = key.strip_prefix(&format!("{prefix}.")) {
+            r
+        } else {
+            continue;
+        };
+        let (name, kind) = match rest.split_once('.') {
+            Some((n, _)) => (n, DT_DIR),
+            None => (rest, DT_REG),
+        };
+        if !kids.iter().any(|(n, _)| n == name) {
+            kids.push((name.to_string(), kind));
+        }
+    }
+    (!kids.is_empty()).then_some(Entry::Dir(kids))
 }
 
 #[cfg(test)]

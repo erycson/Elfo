@@ -3,6 +3,7 @@
 
 mod alu;
 mod builder;
+mod caps;
 mod cli;
 mod compose;
 mod containers;

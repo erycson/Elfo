@@ -763,9 +763,6 @@ fn tmpfs_of(v: &Value, out: &mut Manifest) -> Result<(), String> {
 /// Compose keys that Elfo accepts but cannot apply, with the reason (no Linux kernel underneath).
 fn has_no_effect(key: &str) -> Option<&'static str> {
     Some(match key {
-        "privileged" | "cap_add" | "cap_drop" | "security_opt" | "group_add" | "sysctls" => {
-            "the AppContainer is the security boundary"
-        }
         "ipc"
         | "pid"
         | "uts"
@@ -885,6 +882,8 @@ fn finish_limits(r: &mut Manifest) -> Result<(), String> {
         r.limits.set("cpuset", m);
     }
     r.limits.validate()?;
+    let bound = crate::caps::bounding(&r.limits)?;
+    r.limits.set("cap_bnd", format!("{bound:x}"));
     let w = r.limits.warnings();
     r.warnings.extend(w);
     Ok(())
@@ -1454,6 +1453,57 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                 r.limits.set("io_max_iops_all", t);
             }
             "blkio_config" => blkio_of(v, &mut r)?,
+            "privileged" => {
+                if boolean(scalar(v, k)?)? {
+                    r.limits.set("privileged", "1");
+                }
+            }
+            "cap_add" | "cap_drop" => {
+                for c in strings_of(v, k)? {
+                    r.limits.add(k, c);
+                }
+            }
+            "security_opt" => {
+                for (n, o) in strings_of(v, k)?.into_iter().enumerate() {
+                    let (key, val) = o.split_once(['=', ':']).unwrap_or((o.as_str(), ""));
+                    match key {
+                        "no-new-privileges" => {
+                            if val.is_empty() || boolean(val)? {
+                                r.limits.set("no_new_privs", "1");
+                            }
+                        }
+                        "seccomp" | "apparmor" | "label" | "systempaths" | "writable-cgroups" => {}
+                        _ => return Err(format!("invalid --security-opt {}: \"{o}\"", n + 1)),
+                    }
+                    r.limits.add("security_opt", o);
+                }
+            }
+            "group_add" => {
+                for g in strings_of(v, k)? {
+                    r.limits.add("group_add", g);
+                }
+            }
+            "sysctls" => {
+                for (n, val) in pairs_of(v, k)? {
+                    let ok = n.starts_with("net.")
+                        || n.starts_with("fs.mqueue.")
+                        || matches!(
+                            n.as_str(),
+                            "kernel.msgmax"
+                                | "kernel.msgmnb"
+                                | "kernel.msgmni"
+                                | "kernel.sem"
+                                | "kernel.shmall"
+                                | "kernel.shmmax"
+                                | "kernel.shmmni"
+                                | "kernel.shm_rmid_forced"
+                        );
+                    if !ok {
+                        return Err(format!("sysctl \"{n}\" is not whitelisted"));
+                    }
+                    r.limits.add("sysctls", format!("{n}={val}"));
+                }
+            }
             x if let Some(why) = has_no_effect(x) => {
                 r.warnings
                     .push(format!("`{x}` has no effect in Elfo ({why})"));

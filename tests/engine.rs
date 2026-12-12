@@ -651,3 +651,67 @@ fn nproc_and_io_rate_limits_are_enforced() {
     assert!(text(&o).contains("done"), "{}", describe(&o));
     assert!(start.elapsed().as_secs_f64() > 1.5, "{:?}", start.elapsed());
 }
+
+#[test]
+fn capabilities_groups_and_sysctls_are_real() {
+    let (home, ctx) = (folder("home-engcap"), folder("ctx-engcap"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let run = |extra: &[&str], script: &str| {
+        let mut a = vec!["run", "--rm"];
+        a.extend_from_slice(extra);
+        a.extend_from_slice(&["bb", "sh", "-c", script]);
+        elfo(&home, &a)
+    };
+    let status = "/bin/busybox grep -E '^(CapEff|CapBnd|Groups|NoNewPrivs)' /proc/self/status";
+    let o = run(&[], status);
+    let t = text(&o);
+    assert!(t.contains("CapBnd:\t00000000a80425fb"), "{}", describe(&o));
+    assert!(t.contains("CapEff:\t00000000a80425fb"), "{}", describe(&o));
+    let o = run(
+        &["--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE"],
+        status,
+    );
+    assert!(
+        text(&o).contains("CapBnd:\t0000000000000400"),
+        "{}",
+        describe(&o)
+    );
+    let o = run(&["--privileged"], status);
+    assert!(
+        text(&o).contains("CapEff:\t000001ffffffffff"),
+        "{}",
+        describe(&o)
+    );
+    let o = run(&["--cap-add", "NOPE"], status);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Unknown capability to add"));
+    let o = run(&["--security-opt", "no-new-privileges"], status);
+    assert!(text(&o).contains("NoNewPrivs:\t1"), "{}", describe(&o));
+    let o = run(&["--group-add", "20", "--group-add", "30"], status);
+    assert!(text(&o).contains("Groups:\t20 30"), "{}", describe(&o));
+    let o = run(&["--group-add", "nogroup-here"], status);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Unable to find group"));
+    // Without CAP_DAC_OVERRIDE root obeys the file modes.
+    let o = run(
+        &["--cap-drop", "ALL"],
+        "echo x > /tmp/f; chmod 000 /tmp/f; /bin/busybox cat /tmp/f; echo rc=$?",
+    );
+    assert!(text(&o).contains("rc=1"), "{}", describe(&o));
+    // sysctls
+    let o = run(
+        &["--sysctl", "net.core.somaxconn=1234"],
+        "/bin/busybox cat /proc/sys/net/core/somaxconn /proc/sys/kernel/pid_max",
+    );
+    assert!(text(&o).contains("1234\n4194304"), "{}", describe(&o));
+    let o = run(&["--sysctl", "vm.dirty_ratio=5"], "true");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not whitelisted"));
+    let o = run(&[], "echo 1 > /proc/sys/net/ipv4/ip_forward; echo rc=$?");
+    assert!(!text(&o).contains("rc=0"), "{}", describe(&o));
+    let o = run(
+        &["--privileged"],
+        "echo 1 > /proc/sys/net/ipv4/ip_forward; /bin/busybox cat /proc/sys/net/ipv4/ip_forward",
+    );
+    assert!(text(&o).trim().ends_with('1'), "{}", describe(&o));
+}
