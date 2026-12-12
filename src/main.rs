@@ -33,6 +33,7 @@ mod ram;
 mod registry;
 mod regs;
 mod requests;
+mod resources;
 mod rewrite;
 mod sandbox;
 mod section;
@@ -201,8 +202,13 @@ fn engine_command(program: &str, a: &[String]) -> Option<i32> {
         "port" => engine::port(a),
         "rename" => engine::rename(a),
         "update" => engine::update(a),
-        "events" => engine::events(a),
-        "prune" => engine::prune(),
+        "events" => resources::events(a),
+        "volume" => resources::volume(a),
+        "network" => resources::network(a),
+        "system" => resources::system(a),
+        "version" => resources::version(a),
+        "info" => resources::info(a),
+        "prune" => engine::prune(a),
         "images" => images::images(a),
         "tag" => images::tag(a),
         "rmi" => images::rmi(a),

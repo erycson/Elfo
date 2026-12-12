@@ -137,6 +137,7 @@ pub fn create(
     st.insert("image".into(), image.to_string());
     st.insert("created".into(), now().to_string());
     write(dir(name).join("state"), &st);
+    crate::resources::container_event(name, "create");
     Ok(())
 }
 
@@ -147,6 +148,9 @@ pub fn set_spec(name: &str, key: &str, value: &str) {
 }
 
 pub fn remove(name: &str) {
+    if exists(name) {
+        crate::resources::container_event(name, "destroy");
+    }
     let _ = fs::remove_dir_all(dir(name));
 }
 
@@ -182,6 +186,7 @@ pub fn start(name: &str, hide_console: bool) -> Result<Child, String> {
     use std::os::windows::process::CommandExt;
     let s = spec(name);
     let file = s.get("file").ok_or("container has no spec")?;
+    crate::resources::check_networks(name)?;
     if running(name).is_some() {
         return Err(format!("container {name} is already running"));
     }

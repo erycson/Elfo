@@ -939,6 +939,10 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                     other => return Err(format!("network_mode: {other} not supported")),
                 }
             }
+            "x-elfo-index" => {
+                r.service_index = scalar(v, k)?.parse().map_err(|_| "x-elfo-index: invalid")?
+            }
+            "x-elfo-project" => r.project = scalar(v, k)?.to_string(),
             x if x.starts_with("x-") => {}
             other => return Err(format!("service key not supported yet: {other}")),
         }
@@ -1031,8 +1035,12 @@ pub fn parse_project(text: &str, project: &str) -> Result<Project, String> {
         {
             r.network = Network::Internal;
         }
-        r.project.clone_from(&name);
-        r.service_index = i as u32 + 1;
+        if r.project.is_empty() {
+            r.project.clone_from(&name);
+        }
+        if r.service_index == 0 {
+            r.service_index = i as u32 + 1;
+        }
         out.push(Service {
             name: sname.clone(),
             manifest: r,
@@ -1084,9 +1092,11 @@ pub fn parse_project(text: &str, project: &str) -> Result<Project, String> {
                 s.manifest.hosts.push((n, address.clone()));
             }
         }
-        // The service can also reach itself by name.
-        let address = format!("127.77.0.{}", s.manifest.service_index);
-        s.manifest.hosts.push((s.name.clone(), address));
+        // The service can also reach itself by name (a `run` container is `app` only to itself).
+        if s.manifest.project != "elfo-net" {
+            let address = format!("127.77.0.{}", s.manifest.service_index);
+            s.manifest.hosts.push((s.name.clone(), address));
+        }
     }
     Ok(Project {
         name,

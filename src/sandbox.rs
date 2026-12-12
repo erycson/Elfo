@@ -167,6 +167,7 @@ pub fn run_appcontainer(
     std::fs::create_dir_all(&temp).map_err(|x| format!("sandbox: {}: {x}", temp.display()))?;
     if let Some(id) = crate::status::current_id() {
         crate::status::set(id, "ctl_dir", &temp.to_string_lossy());
+        crate::resources::publish_hosts();
     }
 
     // Initial channel to the broker: anonymous pipes, inherited only by the child.

@@ -1,0 +1,1711 @@
+//! Docker's `volume`, `network`, `system`, `version`, `info` and `events` commands.
+//!
+//! * A volume is a folder `ELFO_HOME/volumes/<name>`; what Docker keeps about it (driver, labels,
+//!   options, creation time) is in `ELFO_HOME/meta/volumes/<name>.json`.
+//! * A network is `ELFO_HOME/meta/networks/<name>.json`. Which containers are on it lives in each
+//!   container's spec (`networks`), so there is a single source of truth. Containers on user
+//!   networks resolve each other by name (`/etc/hosts` of the guest is refreshed while they run).
+//! * Every change is also written to `ELFO_HOME/events.jsonl`, which `events` reads.
+
+use crate::engine::{fail, has, iso8601, split_flags, unknown, val};
+use crate::images::human;
+use crate::{containers as c, sha256, status, store, template};
+use serde_json::{Map, Value, json};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// 64 hexadecimal digits that will not repeat.
+pub fn random_id(seed: &str) -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    sha256::hex(format!("{seed}/{}/{}/{n}", nanos(), std::process::id()).as_bytes())
+}
+
+fn meta_dir(kind: &str) -> PathBuf {
+    store::home().join("meta").join(kind)
+}
+
+fn read_json(p: &std::path::Path) -> Option<Value> {
+    serde_json::from_str(&fs::read_to_string(p).ok()?).ok()
+}
+
+fn write_json(p: &std::path::Path, v: &Value) -> Result<(), String> {
+    if let Some(d) = p.parent() {
+        fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    fs::write(p, v.to_string()).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+fn is_label(s: &str) -> Result<(String, String), String> {
+    let (k, v) = s.split_once('=').unwrap_or((s, ""));
+    if k.is_empty() {
+        return Err(format!("invalid label: {s}"));
+    }
+    Ok((k.to_string(), v.to_string()))
+}
+
+fn labels_of(
+    flags: &[(String, Option<String>)],
+    names: &[&str],
+) -> Result<Map<String, Value>, String> {
+    let mut m = Map::new();
+    for (k, v) in flags {
+        if names.contains(&k.as_str()) {
+            let (a, b) = is_label(v.as_deref().unwrap_or(""))?;
+            m.insert(a, Value::String(b));
+        }
+    }
+    Ok(m)
+}
+
+fn size_of(p: &std::path::Path) -> u64 {
+    let Ok(md) = fs::symlink_metadata(p) else {
+        return 0;
+    };
+    if md.is_dir() {
+        fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| size_of(&e.path()))
+            .sum()
+    } else {
+        md.len()
+    }
+}
+
+// ---- events --------------------------------------------------------------------------------
+
+fn events_file() -> PathBuf {
+    store::home().join("events.jsonl")
+}
+
+/// Appends an event (`type`: container, image, volume, network; `action`: create, start, die, ...).
+pub fn emit(kind: &str, action: &str, id: &str, attrs: &[(&str, &str)]) {
+    let a: Map<String, Value> = attrs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), Value::String((*v).to_string())))
+        .collect();
+    let t = nanos();
+    let mut ev = json!({
+        "status": action,
+        "id": id,
+        "Type": kind,
+        "Action": action,
+        "Actor": {"ID": id, "Attributes": a},
+        "scope": "local",
+        "time": (t / 1_000_000_000) as u64,
+        "timeNano": t as u64,
+    });
+    if kind == "container" {
+        ev["from"] = attrs
+            .iter()
+            .find(|(k, _)| *k == "image")
+            .map_or(Value::Null, |(_, v)| json!(v));
+    }
+    use std::io::Write;
+    if let Some(d) = events_file().parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(events_file())
+    {
+        let _ = writeln!(f, "{ev}");
+    }
+}
+
+/// An event of a container, with its image and name as attributes.
+pub fn container_event(name: &str, action: &str) {
+    let st = c::read(name);
+    let id = st.get("id").cloned().unwrap_or_default();
+    let image = st.get("image").cloned().unwrap_or_default();
+    emit(
+        "container",
+        action,
+        &id,
+        &[("image", image.as_str()), ("name", name)],
+    );
+}
+
+/// Seconds (optionally fractional) since 1970 from `--since`/`--until`: a timestamp, an RFC 3339
+/// time or a duration (`10m`, `1h30m`) counted back from now.
+fn when(s: &str) -> Option<f64> {
+    if let Ok(v) = s.parse::<f64>() {
+        return Some(v);
+    }
+    if let Some(t) = crate::images::parse_time(s) {
+        return Some(t as f64);
+    }
+    let mut secs = 0.0;
+    let mut num = String::new();
+    let mut any = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num.push(ch);
+            continue;
+        }
+        let n: f64 = num.parse().ok()?;
+        num.clear();
+        let unit = match ch {
+            'h' => 3600.0,
+            'm' if chars.peek() == Some(&'s') => {
+                chars.next();
+                0.001
+            }
+            'm' => 60.0,
+            's' => 1.0,
+            'd' => 86400.0,
+            _ => return None,
+        };
+        secs += n * unit;
+        any = true;
+    }
+    (any && num.is_empty()).then(|| nanos() as f64 / 1e9 - secs)
+}
+
+fn event_matches(ev: &Value, filters: &[(String, String)]) -> bool {
+    let attrs = &ev["Actor"]["Attributes"];
+    let mut by_key: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (k, v) in filters {
+        match by_key.iter_mut().find(|(x, _)| x == k) {
+            Some((_, l)) => l.push(v),
+            None => by_key.push((k, vec![v])),
+        }
+    }
+    by_key.iter().all(|(k, wanted)| {
+        wanted.iter().any(|w| match *k {
+            "type" => ev["Type"] == *w,
+            "event" => ev["Action"] == *w,
+            "image" => attrs["image"] == *w,
+            "container" => {
+                attrs["name"] == *w || ev["id"].as_str().is_some_and(|i| i.starts_with(w))
+            }
+            "volume" | "network" => ev["Type"] == *k && (attrs["name"] == *w || ev["id"] == *w),
+            "label" => match w.split_once('=') {
+                Some((a, b)) => attrs[a] == b,
+                None => attrs.get(*w).is_some(),
+            },
+            "scope" => ev["scope"] == *w,
+            _ => true,
+        })
+    })
+}
+
+fn event_text(ev: &Value) -> String {
+    let t = ev["timeNano"].as_u64().unwrap_or(0);
+    let stamp = format!(
+        "{}.{:09}Z",
+        iso8601(t / 1_000_000_000).trim_end_matches('Z'),
+        t % 1_000_000_000
+    );
+    let attrs: Vec<String> = ev["Actor"]["Attributes"]
+        .as_object()
+        .map(|m| {
+            let mut v: Vec<(&String, &Value)> = m.iter().collect();
+            v.sort_by_key(|(k, _)| (*k).clone());
+            v.iter()
+                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "{stamp} {} {} {}{}",
+        ev["Type"].as_str().unwrap_or(""),
+        ev["Action"].as_str().unwrap_or(""),
+        ev["id"].as_str().unwrap_or(""),
+        if attrs.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", attrs.join(", "))
+        }
+    )
+}
+
+/// `events [--since T] [--until T] [-f filter] [--format F]`: the past ones, then the new ones until
+/// `--until` (or forever).
+pub fn events(args: &[String]) -> i32 {
+    let (flags, _) = split_flags(args, &["--since", "--until", "-f", "--filter", "--format"]);
+    if let Err(e) = unknown(
+        &flags,
+        &["--since", "--until", "-f", "--filter", "--format"],
+    ) {
+        return fail(e);
+    }
+    let mut filters = Vec::new();
+    for (k, v) in &flags {
+        if matches!(k.as_str(), "-f" | "--filter") {
+            let f = v.clone().unwrap_or_default();
+            let Some((a, b)) = f.split_once('=') else {
+                return fail(format!("bad format of filter (expected name=value): {f}"));
+            };
+            filters.push((a.to_string(), b.to_string()));
+        }
+    }
+    let parse = |names: &[&str]| -> Result<Option<f64>, String> {
+        match val(&flags, names) {
+            None => Ok(None),
+            Some(s) => when(s)
+                .map(Some)
+                .ok_or_else(|| format!("failed to parse {s} as time")),
+        }
+    };
+    let (since, until) = match (parse(&["--since"]), parse(&["--until"])) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return fail(e),
+    };
+    let format = val(&flags, &["--format"]).map(str::to_string);
+    let mut offset = 0usize;
+    let start = c::now() as f64;
+    let mut first = true;
+    loop {
+        let text = fs::read_to_string(events_file()).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        // Without --since only what happens from now on is shown.
+        if first && since.is_none() {
+            offset = lines.len();
+        }
+        first = false;
+        for l in lines.iter().skip(offset) {
+            let Ok(ev) = serde_json::from_str::<Value>(l) else {
+                continue;
+            };
+            let t = ev["timeNano"].as_f64().unwrap_or(0.0) / 1e9;
+            if since.is_some_and(|s| t < s) || until.is_some_and(|u| t > u) {
+                continue;
+            }
+            if !event_matches(&ev, &filters) {
+                continue;
+            }
+            match format.as_deref() {
+                None => println!("{}", event_text(&ev)),
+                Some("json") | Some("{{json .}}") => println!("{ev}"),
+                Some(f) => match template::render(f, &ev) {
+                    Ok(t) => println!("{t}"),
+                    Err(e) => return fail(e),
+                },
+            }
+        }
+        offset = lines.len();
+        if until.is_some_and(|u| nanos() as f64 / 1e9 >= u) {
+            return 0;
+        }
+        let _ = start;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+// ---- volumes -------------------------------------------------------------------------------
+
+fn volume_meta(name: &str) -> Value {
+    read_json(&meta_dir("volumes").join(format!("{name}.json"))).unwrap_or_else(|| {
+        let created = fs::metadata(store::home().join("volumes").join(name))
+            .and_then(|m| m.created())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        json!({"driver": "local", "labels": {}, "options": {}, "created": iso8601(created)})
+    })
+}
+
+fn volume_names() -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(store::home().join("volumes"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    v.sort();
+    v
+}
+
+fn volume_row(name: &str) -> Value {
+    let m = volume_meta(name);
+    let path = store::home().join("volumes").join(name);
+    json!({
+        "CreatedAt": m["created"],
+        "Driver": m["driver"],
+        "Labels": m["labels"],
+        "Mountpoint": path.to_string_lossy(),
+        "Name": name,
+        "Options": if m["options"].as_object().is_some_and(|o| o.is_empty()) { Value::Null } else { m["options"].clone() },
+        "Scope": "local",
+    })
+}
+
+/// The containers (any state) that mount the volume.
+fn volume_users(name: &str) -> Vec<String> {
+    let path = store::home().join("volumes").join(name);
+    let needle = path.to_string_lossy().replace('\\', "\\\\");
+    let plain = path.to_string_lossy().to_string();
+    c::names()
+        .into_iter()
+        .filter(|n| {
+            fs::read_to_string(c::dir(n).join("compose.json"))
+                .map(|t| t.contains(&needle) || t.contains(&plain))
+                .unwrap_or(false)
+                || fs::read_to_string(c::spec(n).get("file").cloned().unwrap_or_default())
+                    .map(|t| t.contains(&needle) || t.contains(&plain))
+                    .unwrap_or(false)
+        })
+        .collect()
+}
+
+fn anonymous(name: &str) -> bool {
+    name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub fn volume(args: &[String]) -> i32 {
+    let Some((sub, rest)) = args.split_first() else {
+        return fail("usage: volume create|ls|inspect|rm|prune");
+    };
+    match sub.as_str() {
+        "create" => volume_create(rest),
+        "ls" | "list" => volume_ls(rest),
+        "inspect" => volume_inspect(rest),
+        "rm" | "remove" => volume_rm(rest),
+        "prune" => volume_prune(rest),
+        "update" => {
+            fail("volume update: only for cluster volumes (Swarm), which Elfo does not have")
+        }
+        other => fail(format!("unknown command: volume {other}")),
+    }
+}
+
+fn volume_create(args: &[String]) -> i32 {
+    let known = [
+        "-d",
+        "--driver",
+        "--label",
+        "-o",
+        "--opt",
+        "--scope",
+        "--group",
+        "--type",
+        "--availability",
+        "--sharing",
+        "--limit-bytes",
+        "--required-bytes",
+        "--secret",
+        "--topology-preferred",
+        "--topology-required",
+    ];
+    let (flags, ops) = split_flags(args, &known);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    if ops.len() > 1 {
+        return fail("volume create: accepts at most 1 argument");
+    }
+    let driver = val(&flags, &["-d", "--driver"]).unwrap_or("local");
+    if driver != "local" {
+        return fail(format!(
+            "plugin \"{driver}\" not found: only the local driver exists"
+        ));
+    }
+    let labels = match labels_of(&flags, &["--label"]) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let mut options = Map::new();
+    for (k, v) in &flags {
+        if matches!(k.as_str(), "-o" | "--opt") {
+            let (a, b) = match is_label(v.as_deref().unwrap_or("")) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            eprintln!("[loader] warning: volume option {a} is recorded, not applied");
+            options.insert(a, Value::String(b));
+        }
+    }
+    let name = ops.first().cloned().unwrap_or_else(|| random_id("volume"));
+    if volume_names().contains(&name) {
+        // Same name: Docker returns the existing one (if the driver is the same).
+        println!("{name}");
+        return 0;
+    }
+    if let Err(e) = store::volume(&name) {
+        return fail(e);
+    }
+    let meta = json!({"driver": "local", "labels": labels, "options": options, "created": iso8601(c::now())});
+    if let Err(e) = write_json(&meta_dir("volumes").join(format!("{name}.json")), &meta) {
+        return fail(e);
+    }
+    emit("volume", "create", &name, &[("driver", "local")]);
+    println!("{name}");
+    0
+}
+
+/// `key=value` filters of a list command over rows (`name`, `label`, `driver`, ...).
+fn filters_of(
+    flags: &[(String, Option<String>)],
+    names: &[&str],
+) -> Result<Vec<(String, String)>, String> {
+    let mut v = Vec::new();
+    for (k, x) in flags {
+        if names.contains(&k.as_str()) {
+            let f = x.clone().unwrap_or_default();
+            let (a, b) = f
+                .split_once('=')
+                .ok_or_else(|| format!("bad format of filter (expected name=value): {f}"))?;
+            v.push((a.to_string(), b.to_string()));
+        }
+    }
+    Ok(v)
+}
+
+fn label_ok(labels: &Value, want: &str) -> bool {
+    match want.split_once('=') {
+        Some((k, v)) => labels[k].as_str() == Some(v),
+        None => labels.get(want).is_some(),
+    }
+}
+
+fn text_match(have: &str, want: &str) -> bool {
+    have.contains(want)
+}
+
+fn volume_ls(args: &[String]) -> i32 {
+    let known = ["-q", "--quiet", "-f", "--filter", "--format", "--cluster"];
+    let (flags, ops) = split_flags(args, &["-f", "--filter", "--format"]);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    if !ops.is_empty() {
+        return fail("volume ls: accepts no arguments");
+    }
+    let filters = match filters_of(&flags, &["-f", "--filter"]) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    let mut rows = Vec::new();
+    for n in volume_names() {
+        let r = volume_row(&n);
+        let used = !volume_users(&n).is_empty();
+        let mut keep = true;
+        for (k, w) in &filters {
+            keep &= match k.as_str() {
+                "name" => text_match(&n, w),
+                "driver" => r["Driver"] == w.as_str(),
+                "label" => label_ok(&r["Labels"], w),
+                "dangling" => (!used) == matches!(w.as_str(), "true" | "1"),
+                "scope" => w == "local",
+                "mountpoint" => text_match(r["Mountpoint"].as_str().unwrap_or(""), w),
+                other => return fail(format!("invalid filter '{other}'")),
+            };
+        }
+        if keep {
+            rows.push(r);
+        }
+    }
+    list_out(
+        &flags,
+        &rows,
+        "table {{.Driver}}\t{{.Name}}",
+        &[("Driver", "DRIVER"), ("Name", "VOLUME NAME")],
+        "Name",
+    )
+}
+
+/// Prints rows as Docker lists do: `-q`, `--format` (`json`, `table ...`, a template).
+fn list_out(
+    flags: &[(String, Option<String>)],
+    rows: &[Value],
+    default: &str,
+    heads: &[(&str, &str)],
+    id_field: &str,
+) -> i32 {
+    if has(flags, &["-q", "--quiet"]) {
+        for r in rows {
+            println!("{}", r[id_field].as_str().unwrap_or(""));
+        }
+        return 0;
+    }
+    let fmt = val(flags, &["--format"]).unwrap_or(default);
+    if fmt == "json" {
+        rows.iter().for_each(|r| println!("{r}"));
+        return 0;
+    }
+    match template::rows(fmt, rows, heads) {
+        Ok(t) => {
+            print!("{t}");
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// Inspect output: `[ {...}, ... ]` or a template per item; the exit status is 1 if something is missing.
+fn inspect_out(
+    flags: &[(String, Option<String>)],
+    found: &[Value],
+    missing: &[String],
+    what: &str,
+) -> i32 {
+    match val(flags, &["-f", "--format"]) {
+        Some(f) => {
+            for v in found {
+                match template::render(f, v) {
+                    Ok(t) => println!("{t}"),
+                    Err(e) => return fail(e),
+                }
+            }
+        }
+        None => println!(
+            "{}",
+            serde_json::to_string_pretty(&found).unwrap_or_default()
+        ),
+    }
+    for m in missing {
+        eprintln!("Error response from daemon: {what} {m}");
+    }
+    i32::from(!missing.is_empty())
+}
+
+fn volume_inspect(args: &[String]) -> i32 {
+    let known = ["-f", "--format"];
+    let (flags, ops) = split_flags(args, &known);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    if ops.is_empty() {
+        return fail("volume inspect: requires at least 1 argument");
+    }
+    let names = volume_names();
+    let (mut found, mut missing) = (Vec::new(), Vec::new());
+    for o in &ops {
+        if names.contains(o) {
+            found.push(volume_row(o));
+        } else {
+            missing.push(format!("get {o}: no such volume"));
+        }
+    }
+    inspect_out(&flags, &found, &missing, "")
+}
+
+fn volume_rm(args: &[String]) -> i32 {
+    let known = ["-f", "--force"];
+    let (flags, ops) = split_flags(args, &[]);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    if ops.is_empty() {
+        return fail("volume rm: requires at least 1 argument");
+    }
+    let force = has(&flags, &["-f", "--force"]);
+    let mut code = 0;
+    for n in &ops {
+        if !volume_names().contains(n) {
+            if !force {
+                code = fail(format!(
+                    "Error response from daemon: get {n}: no such volume"
+                ));
+            }
+            continue;
+        }
+        let users = volume_users(n);
+        if !users.is_empty() {
+            let ids: Vec<String> = users
+                .iter()
+                .map(|u| c::read(u).get("id").cloned().unwrap_or_default())
+                .collect();
+            code = fail(format!(
+                "Error response from daemon: remove {n}: volume is in use - [{}]",
+                ids.join(", ")
+            ));
+            continue;
+        }
+        let _ = fs::remove_dir_all(store::home().join("volumes").join(n));
+        let _ = fs::remove_file(meta_dir("volumes").join(format!("{n}.json")));
+        emit("volume", "destroy", n, &[("driver", "local")]);
+        println!("{n}");
+    }
+    code
+}
+
+/// Asks "Are you sure ...?" unless `-f`; false if not confirmed.
+pub fn confirm(flags: &[(String, Option<String>)], warning: &str) -> bool {
+    if has(flags, &["-f", "--force"]) {
+        return true;
+    }
+    use std::io::Write;
+    print!("WARNING! {warning}\nAre you sure you want to continue? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut s = String::new();
+    let _ = std::io::stdin().read_line(&mut s);
+    matches!(s.trim(), "y" | "Y" | "yes" | "Yes" | "YES")
+}
+
+fn volume_prune(args: &[String]) -> i32 {
+    let known = ["-a", "--all", "-f", "--force", "--filter"];
+    let (flags, ops) = split_flags(args, &["--filter"]);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    if !ops.is_empty() {
+        return fail("volume prune: accepts no arguments");
+    }
+    let all = has(&flags, &["-a", "--all"]);
+    let filters = match filters_of(&flags, &["--filter"]) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    let what = if all {
+        "all volumes"
+    } else {
+        "anonymous volumes"
+    };
+    if !confirm(
+        &flags,
+        &format!("This will remove {what} not used by at least one container."),
+    ) {
+        return 0;
+    }
+    let (deleted, reclaimed) = match prune_volumes(all, &filters) {
+        Ok(x) => x,
+        Err(e) => return fail(e),
+    };
+    println!("Deleted Volumes:");
+    for d in &deleted {
+        println!("{d}");
+    }
+    println!("\nTotal reclaimed space: {}", human(reclaimed));
+    0
+}
+
+fn prune_volumes(all: bool, filters: &[(String, String)]) -> Result<(Vec<String>, u64), String> {
+    let (mut deleted, mut bytes) = (Vec::new(), 0);
+    for n in volume_names() {
+        if !all && !anonymous(&n) {
+            continue;
+        }
+        let r = volume_row(&n);
+        let ok = filters.iter().all(|(k, w)| match k.as_str() {
+            "label" => label_ok(&r["Labels"], w),
+            "label!" => !label_ok(&r["Labels"], w),
+            _ => true,
+        });
+        if !ok || !volume_users(&n).is_empty() {
+            continue;
+        }
+        let dir = store::home().join("volumes").join(&n);
+        bytes += size_of(&dir);
+        fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let _ = fs::remove_file(meta_dir("volumes").join(format!("{n}.json")));
+        emit("volume", "destroy", &n, &[("driver", "local")]);
+        deleted.push(n);
+    }
+    Ok((deleted, bytes))
+}
+
+// ---- networks ------------------------------------------------------------------------------
+
+const BUILTIN: [&str; 3] = ["bridge", "host", "none"];
+
+fn network_names() -> Vec<String> {
+    let mut v: Vec<String> = BUILTIN.iter().map(|s| (*s).to_string()).collect();
+    let mut user: Vec<String> = fs::read_dir(meta_dir("networks"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|n| n.strip_suffix(".json").map(str::to_string))
+        .collect();
+    user.sort();
+    v.extend(user);
+    v
+}
+
+pub fn network_exists(name: &str) -> bool {
+    BUILTIN.contains(&name)
+        || name == "default"
+        || meta_dir("networks").join(format!("{name}.json")).is_file()
+}
+
+fn network_meta(name: &str) -> Value {
+    if let Some(m) = read_json(&meta_dir("networks").join(format!("{name}.json"))) {
+        return m;
+    }
+    let (driver, created) = match name {
+        "host" => ("host", 0),
+        "none" => ("null", 0),
+        _ => ("bridge", 0),
+    };
+    json!({
+        "id": sha256::hex(format!("elfo-builtin-network/{name}").as_bytes()),
+        "driver": driver, "internal": false, "attachable": false, "ipv6": false,
+        "labels": {}, "options": {}, "created": iso8601(created), "subnet": "", "gateway": "",
+    })
+}
+
+/// `(network, aliases)` pairs the container is on, from its spec.
+pub fn container_networks(name: &str) -> Vec<(String, Vec<String>)> {
+    let Some(t) = c::spec(name).get("networks").cloned() else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Value>(&t)
+        .ok()
+        .and_then(|v| {
+            v.as_array().map(|a| {
+                a.iter()
+                    .filter_map(|e| {
+                        Some((
+                            e["name"].as_str()?.to_string(),
+                            e["aliases"]
+                                .as_array()
+                                .map(|l| {
+                                    l.iter()
+                                        .filter_map(|x| x.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                        ))
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn save_container_networks(name: &str, list: &[(String, Vec<String>)]) {
+    let v: Vec<Value> = list
+        .iter()
+        .map(|(n, a)| json!({"name": n, "aliases": a}))
+        .collect();
+    c::set_spec(name, "networks", &Value::Array(v).to_string());
+}
+
+/// The index (address `127.77.0.<n>`) of the container on user networks; given on first use.
+pub fn container_index(name: &str) -> Result<u32, String> {
+    if let Some(n) = c::spec(name)
+        .get("index")
+        .and_then(|i| i.parse::<u32>().ok())
+    {
+        return Ok(n);
+    }
+    let used: Vec<u32> = c::names()
+        .iter()
+        .filter_map(|n| c::spec(n).get("index").and_then(|i| i.parse().ok()))
+        .collect();
+    let free = (1..=250)
+        .find(|i| !used.contains(i))
+        .ok_or("at most 250 containers on networks")?;
+    c::set_spec(name, "index", &free.to_string());
+    Ok(free)
+}
+
+/// Members of a network: the containers (any state) that list it.
+fn members(net: &str) -> Vec<String> {
+    c::names()
+        .into_iter()
+        .filter(|n| container_networks(n).iter().any(|(x, _)| x == net))
+        .collect()
+}
+
+fn network_row(name: &str) -> Value {
+    let m = network_meta(name);
+    let mut containers = Map::new();
+    let list: Vec<String> = if name == "bridge" {
+        c::names()
+            .into_iter()
+            .filter(|n| container_networks(n).is_empty())
+            .filter(|n| crate::containers::running(n).is_some())
+            .collect()
+    } else if BUILTIN.contains(&name) {
+        Vec::new()
+    } else {
+        members(name)
+            .into_iter()
+            .filter(|n| c::running(n).is_some())
+            .collect()
+    };
+    for n in list {
+        let st = c::read(&n);
+        let id = st.get("id").cloned().unwrap_or_default();
+        let idx = c::spec(&n).get("index").cloned().unwrap_or_default();
+        containers.insert(
+            id.clone(),
+            json!({
+                "Name": n, "EndpointID": sha256::hex(format!("{name}/{id}").as_bytes()),
+                "MacAddress": "", "IPv4Address": if idx.is_empty() { String::new() } else { format!("127.77.0.{idx}/32") },
+                "IPv6Address": "",
+            }),
+        );
+    }
+    let config = if m["subnet"].as_str().is_some_and(|s| !s.is_empty()) {
+        json!([{"Subnet": m["subnet"], "Gateway": m["gateway"]}])
+    } else {
+        json!([])
+    };
+    json!({
+        "Name": name,
+        "Id": m["id"],
+        "Created": m["created"],
+        "Scope": "local",
+        "Driver": m["driver"],
+        "EnableIPv6": m["ipv6"],
+        "IPAM": {"Driver": "default", "Options": null, "Config": config},
+        "Internal": m["internal"],
+        "Attachable": m["attachable"],
+        "Ingress": false,
+        "ConfigFrom": {"Network": ""},
+        "ConfigOnly": false,
+        "Containers": containers,
+        "Options": m["options"],
+        "Labels": m["labels"],
+        "ID": m["id"].as_str().unwrap_or("").chars().take(12).collect::<String>(),
+        "FullID": m["id"],
+    })
+}
+
+pub fn network(args: &[String]) -> i32 {
+    let Some((sub, rest)) = args.split_first() else {
+        return fail("usage: network create|ls|inspect|rm|prune|connect|disconnect");
+    };
+    match sub.as_str() {
+        "create" => network_create(rest),
+        "ls" | "list" => network_ls(rest),
+        "inspect" => network_inspect(rest),
+        "rm" | "remove" => network_rm(rest),
+        "prune" => network_prune(rest),
+        "connect" => network_connect(rest),
+        "disconnect" => network_disconnect(rest),
+        other => fail(format!("unknown command: network {other}")),
+    }
+}
+
+fn network_create(args: &[String]) -> i32 {
+    let known = [
+        "-d",
+        "--driver",
+        "--internal",
+        "--label",
+        "-o",
+        "--opt",
+        "--subnet",
+        "--gateway",
+        "--ip-range",
+        "--ipv6",
+        "--ipv4",
+        "--attachable",
+        "--scope",
+        "--ingress",
+        "--aux-address",
+        "--ipam-driver",
+        "--ipam-opt",
+        "--config-from",
+        "--config-only",
+    ];
+    let with_value = [
+        "-d",
+        "--driver",
+        "--label",
+        "-o",
+        "--opt",
+        "--subnet",
+        "--gateway",
+        "--ip-range",
+        "--scope",
+        "--aux-address",
+        "--ipam-driver",
+        "--ipam-opt",
+        "--config-from",
+    ];
+    let (flags, ops) = split_flags(args, &with_value);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    let [name] = ops.as_slice() else {
+        return fail("network create: requires exactly 1 argument");
+    };
+    let driver = val(&flags, &["-d", "--driver"]).unwrap_or("bridge");
+    if !matches!(driver, "bridge" | "local") {
+        return fail(format!(
+            "Error response from daemon: only the bridge driver exists here (not {driver}): the network is virtual, between containers of this host"
+        ));
+    }
+    if network_exists(name) || name == "default" {
+        return fail(format!(
+            "Error response from daemon: network with name {name} already exists"
+        ));
+    }
+    if name.is_empty() || name.contains(['/', '\\', ':']) {
+        return fail(format!(
+            "Error response from daemon: invalid network name: {name}"
+        ));
+    }
+    let labels = match labels_of(&flags, &["--label"]) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let mut options = Map::new();
+    for (k, v) in &flags {
+        if matches!(k.as_str(), "-o" | "--opt") {
+            match is_label(v.as_deref().unwrap_or("")) {
+                Ok((a, b)) => {
+                    options.insert(a, Value::String(b));
+                }
+                Err(e) => return fail(e),
+            }
+        }
+    }
+    for k in [
+        "--ip-range",
+        "--aux-address",
+        "--ipam-opt",
+        "--ingress",
+        "--scope",
+    ] {
+        if has(&flags, &[k]) {
+            eprintln!(
+                "[loader] warning: network create {k}: accepted, it has no effect (addresses are 127.77.0.n)"
+            );
+        }
+    }
+    let flag = |n: &str| val(&flags, &[n]).is_none_or(|v| v != "false") && has(&flags, &[n]);
+    let id = random_id(&format!("network/{name}"));
+    let meta = json!({
+        "id": id, "driver": "bridge", "internal": flag("--internal"),
+        "attachable": flag("--attachable"), "ipv6": flag("--ipv6"),
+        "labels": labels, "options": options, "created": iso8601(c::now()),
+        "subnet": val(&flags, &["--subnet"]).unwrap_or(""), "gateway": val(&flags, &["--gateway"]).unwrap_or(""),
+    });
+    if let Err(e) = write_json(&meta_dir("networks").join(format!("{name}.json")), &meta) {
+        return fail(e);
+    }
+    emit(
+        "network",
+        "create",
+        &id,
+        &[("name", name.as_str()), ("type", "bridge")],
+    );
+    println!("{id}");
+    0
+}
+
+/// A network by name, full id or prefix of the id.
+fn network_resolve(s: &str) -> Option<String> {
+    let names = network_names();
+    if names.iter().any(|n| n == s) || s == "default" {
+        return Some(if s == "default" {
+            "bridge".into()
+        } else {
+            s.to_string()
+        });
+    }
+    let hits: Vec<&String> = names
+        .iter()
+        .filter(|n| {
+            network_meta(n)["id"]
+                .as_str()
+                .is_some_and(|i| !s.is_empty() && i.starts_with(s))
+        })
+        .collect();
+    (hits.len() == 1).then(|| hits[0].clone())
+}
+
+fn network_ls(args: &[String]) -> i32 {
+    let known = ["-q", "--quiet", "--no-trunc", "-f", "--filter", "--format"];
+    let (flags, ops) = split_flags(args, &["-f", "--filter", "--format"]);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    if !ops.is_empty() {
+        return fail("network ls: accepts no arguments");
+    }
+    let filters = match filters_of(&flags, &["-f", "--filter"]) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    let mut rows = Vec::new();
+    for n in network_names() {
+        let r = network_row(&n);
+        let builtin = BUILTIN.contains(&n.as_str());
+        let mut keep = true;
+        for (k, w) in &filters {
+            keep &= match k.as_str() {
+                "name" => text_match(&n, w),
+                "id" => r["FullID"]
+                    .as_str()
+                    .is_some_and(|i| i.starts_with(w.as_str())),
+                "driver" => r["Driver"] == w.as_str(),
+                "label" => label_ok(&r["Labels"], w),
+                "scope" => w == "local",
+                "type" => match w.as_str() {
+                    "builtin" => builtin,
+                    "custom" => !builtin,
+                    _ => return fail(format!("invalid filter 'type={w}'")),
+                },
+                "dangling" => {
+                    (r["Containers"].as_object().is_none_or(Map::is_empty)
+                        && members(&n).is_empty()
+                        && !builtin)
+                        == matches!(w.as_str(), "true" | "1")
+                }
+                other => return fail(format!("invalid filter '{other}'")),
+            };
+        }
+        if keep {
+            rows.push(r);
+        }
+    }
+    let mut rows = rows;
+    if has(&flags, &["--no-trunc"]) {
+        for r in &mut rows {
+            r["ID"] = r["FullID"].clone();
+        }
+    }
+    let flags2: Vec<(String, Option<String>)> = flags.clone();
+    list_out(
+        &flags2,
+        &rows,
+        "table {{.ID}}\t{{.Name}}\t{{.Driver}}\t{{.Scope}}",
+        &[
+            ("ID", "NETWORK ID"),
+            ("Name", "NAME"),
+            ("Driver", "DRIVER"),
+            ("Scope", "SCOPE"),
+        ],
+        "ID",
+    )
+}
+
+fn network_inspect(args: &[String]) -> i32 {
+    let known = ["-f", "--format", "-v", "--verbose"];
+    let (flags, ops) = split_flags(args, &["-f", "--format"]);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    if ops.is_empty() {
+        return fail("network inspect: requires at least 1 argument");
+    }
+    let (mut found, mut missing) = (Vec::new(), Vec::new());
+    for o in &ops {
+        match network_resolve(o) {
+            Some(n) => {
+                let mut r = network_row(&n);
+                if let Some(m) = r.as_object_mut() {
+                    m.remove("ID");
+                    m.remove("FullID");
+                }
+                found.push(r);
+            }
+            None => missing.push(format!("network {o} not found")),
+        }
+    }
+    inspect_out(&flags, &found, &missing, "")
+}
+
+fn network_rm(args: &[String]) -> i32 {
+    let known = ["-f", "--force"];
+    let (flags, ops) = split_flags(args, &[]);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    if ops.is_empty() {
+        return fail("network rm: requires at least 1 argument");
+    }
+    let force = has(&flags, &["-f", "--force"]);
+    let mut code = 0;
+    for o in &ops {
+        let Some(n) = network_resolve(o) else {
+            if !force {
+                code = fail(format!("Error response from daemon: network {o} not found"));
+            }
+            continue;
+        };
+        if BUILTIN.contains(&n.as_str()) {
+            code = fail(format!(
+                "Error response from daemon: {n} is a pre-defined network and cannot be removed"
+            ));
+            continue;
+        }
+        if members(&n).iter().any(|m| c::running(m).is_some()) {
+            code = fail(format!(
+                "Error response from daemon: error while removing network: network {n} has active endpoints"
+            ));
+            continue;
+        }
+        let id = network_meta(&n)["id"].as_str().unwrap_or("").to_string();
+        // Stopped containers forget it (Docker would refuse to start them on a missing network).
+        for m in members(&n) {
+            let rest: Vec<_> = container_networks(&m)
+                .into_iter()
+                .filter(|(x, _)| *x != n)
+                .collect();
+            save_container_networks(&m, &rest);
+        }
+        let _ = fs::remove_file(meta_dir("networks").join(format!("{n}.json")));
+        emit(
+            "network",
+            "destroy",
+            &id,
+            &[("name", n.as_str()), ("type", "bridge")],
+        );
+        println!("{o}");
+    }
+    code
+}
+
+fn prune_networks(filters: &[(String, String)]) -> Vec<String> {
+    let mut gone = Vec::new();
+    for n in network_names() {
+        if BUILTIN.contains(&n.as_str()) || !members(&n).is_empty() {
+            continue;
+        }
+        let m = network_meta(&n);
+        let ok = filters.iter().all(|(k, w)| match k.as_str() {
+            "label" => label_ok(&m["labels"], w),
+            "label!" => !label_ok(&m["labels"], w),
+            "until" => when(w).is_none_or(|t| {
+                crate::images::parse_time(m["created"].as_str().unwrap_or(""))
+                    .is_some_and(|c| (c as f64) < t)
+            }),
+            _ => true,
+        });
+        if ok {
+            let id = m["id"].as_str().unwrap_or("").to_string();
+            let _ = fs::remove_file(meta_dir("networks").join(format!("{n}.json")));
+            emit(
+                "network",
+                "destroy",
+                &id,
+                &[("name", n.as_str()), ("type", "bridge")],
+            );
+            gone.push(n);
+        }
+    }
+    gone
+}
+
+fn network_prune(args: &[String]) -> i32 {
+    let known = ["-f", "--force", "--filter"];
+    let (flags, ops) = split_flags(args, &["--filter"]);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    if !ops.is_empty() {
+        return fail("network prune: accepts no arguments");
+    }
+    let filters = match filters_of(&flags, &["--filter"]) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    if !confirm(
+        &flags,
+        "This will remove all custom networks not used by at least one container.",
+    ) {
+        return 0;
+    }
+    println!("Deleted Networks:");
+    for n in prune_networks(&filters) {
+        println!("{n}");
+    }
+    0
+}
+
+fn network_connect(args: &[String]) -> i32 {
+    let known = [
+        "--alias",
+        "--ip",
+        "--ip6",
+        "--link",
+        "--link-local-ip",
+        "--driver-opt",
+    ];
+    let (flags, ops) = split_flags(args, &known);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    let [net, ctr] = ops.as_slice() else {
+        return fail("network connect: requires exactly 2 arguments");
+    };
+    for k in ["--ip", "--ip6", "--link", "--link-local-ip", "--driver-opt"] {
+        if has(&flags, &[k]) {
+            eprintln!(
+                "[loader] warning: network connect {k}: accepted, it has no effect (addresses are 127.77.0.n)"
+            );
+        }
+    }
+    let Some(n) = network_resolve(net) else {
+        return fail(format!(
+            "Error response from daemon: network {net} not found"
+        ));
+    };
+    let Some(cn) = c::resolve(ctr) else {
+        return fail(format!(
+            "Error response from daemon: No such container: {ctr}"
+        ));
+    };
+    if BUILTIN.contains(&n.as_str()) {
+        return fail(format!(
+            "Error response from daemon: container cannot be connected to the {n} network after it was created (use --network when running it)"
+        ));
+    }
+    let mut list = container_networks(&cn);
+    if list.iter().any(|(x, _)| *x == n) {
+        return fail(format!(
+            "Error response from daemon: endpoint with name {cn} already exists in network {n}"
+        ));
+    }
+    let aliases: Vec<String> = flags
+        .iter()
+        .filter(|(k, _)| k == "--alias")
+        .filter_map(|(_, v)| v.clone())
+        .collect();
+    list.push((n.clone(), aliases));
+    if let Err(e) = container_index(&cn) {
+        return fail(e);
+    }
+    save_container_networks(&cn, &list);
+    let id = network_meta(&n)["id"].as_str().unwrap_or("").to_string();
+    emit(
+        "network",
+        "connect",
+        &id,
+        &[
+            (
+                "container",
+                c::read(&cn).get("id").map_or("", String::as_str),
+            ),
+            ("name", n.as_str()),
+            ("type", "bridge"),
+        ],
+    );
+    publish_hosts();
+    0
+}
+
+fn network_disconnect(args: &[String]) -> i32 {
+    let (flags, ops) = split_flags(args, &[]);
+    if let Err(e) = unknown(&flags, &["-f", "--force"]) {
+        return fail(e);
+    }
+    let [net, ctr] = ops.as_slice() else {
+        return fail("network disconnect: requires exactly 2 arguments");
+    };
+    let Some(n) = network_resolve(net) else {
+        return fail(format!(
+            "Error response from daemon: network {net} not found"
+        ));
+    };
+    let Some(cn) = c::resolve(ctr) else {
+        return fail(format!(
+            "Error response from daemon: No such container: {ctr}"
+        ));
+    };
+    let list = container_networks(&cn);
+    if !list.iter().any(|(x, _)| *x == n) {
+        return fail(format!(
+            "Error response from daemon: container {cn} is not connected to network {n}"
+        ));
+    }
+    let rest: Vec<_> = list.into_iter().filter(|(x, _)| *x != n).collect();
+    save_container_networks(&cn, &rest);
+    let id = network_meta(&n)["id"].as_str().unwrap_or("").to_string();
+    emit(
+        "network",
+        "disconnect",
+        &id,
+        &[
+            (
+                "container",
+                c::read(&cn).get("id").map_or("", String::as_str),
+            ),
+            ("name", n.as_str()),
+            ("type", "bridge"),
+        ],
+    );
+    publish_hosts();
+    0
+}
+
+/// Fails if a network of the container does not exist (a `start` after `network rm`).
+pub fn check_networks(name: &str) -> Result<(), String> {
+    for (n, _) in container_networks(name) {
+        if !network_exists(&n) {
+            return Err(format!("network {n} not found"));
+        }
+    }
+    Ok(())
+}
+
+/// The names the container sees: for each running peer on a shared network, its name, id prefix and
+/// aliases, at `127.77.0.<index>`.
+pub fn hosts_of(name: &str) -> Vec<(String, String)> {
+    let mine = container_networks(name);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for peer in c::names() {
+        if c::running(&peer).is_none() && peer != name {
+            continue;
+        }
+        let Some(idx) = c::spec(&peer)
+            .get("index")
+            .and_then(|i| i.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let theirs = container_networks(&peer);
+        let mut names: Vec<String> = Vec::new();
+        for (n, aliases) in &theirs {
+            if mine.iter().any(|(x, _)| x == n) {
+                names.extend(aliases.iter().cloned());
+            }
+        }
+        let shared = peer == name || theirs.iter().any(|(n, _)| mine.iter().any(|(x, _)| x == n));
+        if !shared {
+            continue;
+        }
+        names.push(peer.clone());
+        if let Some(id) = c::read(&peer).get("id") {
+            names.push(id.chars().take(12).collect());
+        }
+        let address = format!("127.77.0.{idx}");
+        for n in names {
+            if !out.iter().any(|(h, _)| *h == n) {
+                out.push((n, address.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Where the container `id` reads its peers: in its own control folder (its `ctl_dir` field
+/// for whoever writes, `ELFO_CTL` for the container itself).
+fn hosts_file_of(id: u32, ctl: Option<&str>) -> PathBuf {
+    match ctl {
+        Some(d) => PathBuf::from(d),
+        None => status::ctl_dir(),
+    }
+    .join(format!("elfo-hosts-{id}.txt"))
+}
+
+/// Writes, for each running container on user networks, the file its control thread reads to keep
+/// `/etc/hosts` current. Called when containers start, stop, connect or disconnect.
+pub fn publish_hosts() {
+    for (pid, f) in status::list() {
+        let Some(name) = f.get("name") else {
+            continue;
+        };
+        if container_networks(name).is_empty() {
+            continue;
+        }
+        let text: String = hosts_of(name)
+            .iter()
+            .map(|(h, ip)| format!("{ip}\t{h}\n"))
+            .collect();
+        let Some(ctl) = f.get("ctl_dir") else {
+            continue;
+        };
+        let p = hosts_file_of(pid, Some(ctl));
+        if fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
+            let _ = fs::write(&p, text);
+        }
+    }
+}
+
+/// What a container's control thread reads: the lines `address<TAB>name` written by `publish_hosts`.
+pub fn read_hosts(pid: u32) -> Option<Vec<(String, String)>> {
+    let t = fs::read_to_string(hosts_file_of(pid, None)).ok()?;
+    Some(
+        t.lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(ip, h)| (h.to_string(), ip.to_string()))
+            .collect(),
+    )
+}
+
+// ---- system, version, info -----------------------------------------------------------------
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn version_json() -> Value {
+    json!({
+        "Client": {
+            "Version": VERSION, "Os": "linux", "Arch": "amd64", "Platform": {"Name": "Elfo"},
+            "Context": "default",
+        },
+        "Server": {
+            "Platform": {"Name": "Elfo"},
+            "Version": VERSION,
+            "Os": "linux", "Arch": "amd64",
+            "Components": [{"Name": "Engine", "Version": VERSION}],
+        },
+    })
+}
+
+pub fn version(args: &[String]) -> i32 {
+    let (flags, _) = split_flags(args, &["-f", "--format"]);
+    if let Err(e) = unknown(&flags, &["-f", "--format"]) {
+        return fail(e);
+    }
+    let v = version_json();
+    match val(&flags, &["-f", "--format"]) {
+        Some("json") | Some("{{json .}}") => println!("{v}"),
+        Some(f) => match template::render(f, &v) {
+            Ok(t) => println!("{t}"),
+            Err(e) => return fail(e),
+        },
+        None => {
+            println!(
+                "Client:\n Version:           {VERSION}\n OS/Arch:           linux/amd64\n Context:           default\n"
+            );
+            println!(
+                "Server: Elfo\n Engine:\n  Version:          {VERSION}\n  OS/Arch:          linux/amd64"
+            );
+        }
+    }
+    0
+}
+
+fn counts() -> (usize, usize, usize, usize) {
+    let all = c::names();
+    let running = all.iter().filter(|n| c::running(n).is_some()).count();
+    (all.len(), running, 0, all.len() - running)
+}
+
+fn info_json() -> Value {
+    let (total, running, paused, stopped) = counts();
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    json!({
+        "ID": sha256::hex(store::home().to_string_lossy().as_bytes())[..32].to_string(),
+        "Containers": total, "ContainersRunning": running, "ContainersPaused": paused, "ContainersStopped": stopped,
+        "Images": crate::images::rows().len(),
+        "Driver": "elfo-ram", "DockerRootDir": store::home().to_string_lossy(),
+        "ServerVersion": VERSION, "OperatingSystem": "Elfo (Windows host)", "OSType": "linux",
+        "Architecture": "x86_64", "NCPU": cpus, "Name": std::env::var("COMPUTERNAME").unwrap_or_default(),
+        "Plugins": {"Volume": ["local"], "Network": ["bridge", "host", "null"], "Log": ["file"]},
+        "LoggingDriver": "file", "CgroupDriver": "none", "SecurityOptions": ["name=appcontainer"],
+        "Runtimes": {"elfo": {"path": std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()}},
+        "DefaultRuntime": "elfo", "Isolation": "appcontainer", "Labels": [],
+    })
+}
+
+pub fn info(args: &[String]) -> i32 {
+    let (flags, _) = split_flags(args, &["-f", "--format"]);
+    if let Err(e) = unknown(&flags, &["-f", "--format"]) {
+        return fail(e);
+    }
+    let v = info_json();
+    match val(&flags, &["-f", "--format"]) {
+        Some("json") | Some("{{json .}}") => println!("{v}"),
+        Some(f) => match template::render(f, &v) {
+            Ok(t) => println!("{t}"),
+            Err(e) => return fail(e),
+        },
+        None => {
+            println!("Client:\n Context:    default\n\nServer:");
+            println!(
+                " Containers: {}\n  Running: {}\n  Paused: {}\n  Stopped: {}",
+                v["Containers"],
+                v["ContainersRunning"],
+                v["ContainersPaused"],
+                v["ContainersStopped"]
+            );
+            println!(" Images: {}", v["Images"]);
+            println!(" Server Version: {VERSION}\n Storage Driver: elfo-ram");
+            println!(" Plugins:\n  Volume: local\n  Network: bridge host null\n  Log: file");
+            println!(
+                " Isolation: appcontainer\n Operating System: Elfo (Windows host)\n OSType: linux\n Architecture: x86_64"
+            );
+            println!(
+                " CPUs: {}\n Name: {}\n Docker Root Dir: {}",
+                v["NCPU"],
+                v["Name"].as_str().unwrap_or(""),
+                v["DockerRootDir"].as_str().unwrap_or("")
+            );
+        }
+    }
+    0
+}
+
+pub fn system(args: &[String]) -> i32 {
+    let Some((sub, rest)) = args.split_first() else {
+        return fail("usage: system df|events|info|prune");
+    };
+    match sub.as_str() {
+        "df" => system_df(rest),
+        "events" => events(rest),
+        "info" => info(rest),
+        "prune" => system_prune(rest),
+        "dial-stdio" => fail("system dial-stdio: there is no daemon socket"),
+        other => fail(format!("unknown command: system {other}")),
+    }
+}
+
+fn system_df(args: &[String]) -> i32 {
+    let (flags, _) = split_flags(args, &["--format"]);
+    if let Err(e) = unknown(&flags, &["-v", "--verbose", "--format"]) {
+        return fail(e);
+    }
+    let images = crate::images::rows();
+    let image_size: u64 = store::list()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|n| crate::images::meta(n).ok().map(|m| m.size))
+        .sum();
+    let used_images: Vec<String> = c::names()
+        .iter()
+        .filter_map(|n| c::read(n).get("image").cloned())
+        .collect();
+    let active_images = images
+        .iter()
+        .filter(|r| {
+            let n = r["Name"].as_str().unwrap_or("");
+            used_images.iter().any(|u| store::name_full(u) == n)
+        })
+        .count();
+    let (total, running, _, _) = counts();
+    let vols = volume_names();
+    let vol_size: u64 = vols
+        .iter()
+        .map(|v| size_of(&store::home().join("volumes").join(v)))
+        .sum();
+    let active_vols = vols.iter().filter(|v| !volume_users(v).is_empty()).count();
+    let rows = vec![
+        json!({"Type": "Images", "TotalCount": images.len(), "Active": active_images, "Size": human(image_size), "Reclaimable": human(0)}),
+        json!({"Type": "Containers", "TotalCount": total, "Active": running, "Size": human(0), "Reclaimable": human(0)}),
+        json!({"Type": "Local Volumes", "TotalCount": vols.len(), "Active": active_vols, "Size": human(vol_size), "Reclaimable": human(0)}),
+        json!({"Type": "Build Cache", "TotalCount": 0, "Active": 0, "Size": human(0), "Reclaimable": human(0)}),
+    ];
+    if has(&flags, &["-v", "--verbose"]) && val(&flags, &["--format"]).is_none() {
+        println!("Images space usage:\n");
+        let img_rows: Vec<Value> = images.iter().map(|r| json!({"Repository": r["Repository"], "Tag": r["Tag"], "ID": r["ID"], "Created": r["CreatedSince"], "Size": r["Size"]})).collect();
+        print!(
+            "{}",
+            template::rows(
+                "table {{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Created}}\t{{.Size}}",
+                &img_rows,
+                &[
+                    ("Repository", "REPOSITORY"),
+                    ("Tag", "TAG"),
+                    ("ID", "IMAGE ID"),
+                    ("Created", "CREATED"),
+                    ("Size", "SIZE")
+                ]
+            )
+            .unwrap_or_default()
+        );
+        println!("\nLocal Volumes space usage:\n");
+        let vrows: Vec<Value> = vols.iter().map(|v| json!({"Name": v, "Links": volume_users(v).len(), "Size": human(size_of(&store::home().join("volumes").join(v)))})).collect();
+        print!(
+            "{}",
+            template::rows(
+                "table {{.Name}}\t{{.Links}}\t{{.Size}}",
+                &vrows,
+                &[
+                    ("Name", "VOLUME NAME"),
+                    ("Links", "LINKS"),
+                    ("Size", "SIZE")
+                ]
+            )
+            .unwrap_or_default()
+        );
+        return 0;
+    }
+    let fmt = val(&flags, &["--format"])
+        .unwrap_or("table {{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}");
+    if fmt == "json" {
+        rows.iter().for_each(|r| println!("{r}"));
+        return 0;
+    }
+    match template::rows(
+        fmt,
+        &rows,
+        &[
+            ("Type", "TYPE"),
+            ("TotalCount", "TOTAL"),
+            ("Active", "ACTIVE"),
+            ("Size", "SIZE"),
+            ("Reclaimable", "RECLAIMABLE"),
+        ],
+    ) {
+        Ok(t) => {
+            print!("{t}");
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn system_prune(args: &[String]) -> i32 {
+    let known = ["-a", "--all", "-f", "--force", "--volumes", "--filter"];
+    let (flags, _) = split_flags(args, &["--filter"]);
+    if let Err(e) = unknown(&flags, &known) {
+        return fail(e);
+    }
+    let all = has(&flags, &["-a", "--all"]);
+    let volumes = has(&flags, &["--volumes"]);
+    let mut warning = String::from(
+        "This will remove:\n  - all stopped containers\n  - all networks not used by at least one container",
+    );
+    if volumes {
+        warning.push_str("\n  - all anonymous volumes not used by at least one container");
+    }
+    warning.push_str(if all {
+        "\n  - all images without at least one container associated to them"
+    } else {
+        "\n  - all dangling images"
+    });
+    warning.push_str("\n  - unused build cache\n");
+    if !confirm(&flags, &warning) {
+        return 0;
+    }
+    let mut reclaimed = 0u64;
+    let stopped: Vec<String> = c::names()
+        .into_iter()
+        .filter(|n| c::running(n).is_none())
+        .collect();
+    println!("Deleted Containers:");
+    for n in &stopped {
+        println!(
+            "{}",
+            c::read(n).get("id").cloned().unwrap_or_else(|| n.clone())
+        );
+        reclaimed += size_of(&c::dir(n));
+        container_event(n, "destroy");
+        c::remove(n);
+    }
+    println!("\nDeleted Networks:");
+    for n in prune_networks(&[]) {
+        println!("{n}");
+    }
+    if volumes {
+        match prune_volumes(false, &[]) {
+            Ok((d, b)) => {
+                println!("\nDeleted Volumes:");
+                d.iter().for_each(|x| println!("{x}"));
+                reclaimed += b;
+            }
+            Err(e) => return fail(e),
+        }
+    }
+    println!("\nDeleted Images:");
+    let used: Vec<String> = c::names()
+        .iter()
+        .filter_map(|n| c::read(n).get("image").cloned())
+        .collect();
+    for r in crate::images::rows() {
+        let n = r["Name"].as_str().unwrap_or("").to_string();
+        let dangling = r["Repository"] == "<none>";
+        let in_use = used.iter().any(|u| store::name_full(u) == n);
+        if (dangling || all) && !in_use {
+            reclaimed += crate::images::meta(&n).map_or(0, |m| m.size);
+            let _ = fs::remove_file(store::image_path(&n));
+            let _ = fs::remove_file(store::image_path(&n).with_extension("meta"));
+            println!("deleted: {n}");
+        }
+    }
+    println!("\nTotal reclaimed space: {}", human(reclaimed));
+    0
+}

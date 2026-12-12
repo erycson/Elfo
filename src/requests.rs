@@ -35,6 +35,9 @@ pub fn poll() {
     let Some(id) = status::current_id() else {
         return;
     };
+    if let Some(p) = crate::resources::read_hosts(id) {
+        files::etc::set_peers(p);
+    }
     let dir = status::ctl_dir();
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return;

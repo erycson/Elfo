@@ -161,6 +161,9 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     crate::ports::start(&m.ports, m.network);
     crate::ports::join_project(&m.project, m.service_index);
     files::etc::configure(&m.hosts, &m.dns, &m.dns_search, &m.hostname);
+    if let Some(p) = crate::status::current_id().and_then(crate::resources::read_hosts) {
+        files::etc::set_peers(p);
+    }
     crate::sysv::init_uts(false, &m.hostname);
     crate::sysv::init_uts(true, &m.domainname);
     crate::cred::define_user(&m.user)?;

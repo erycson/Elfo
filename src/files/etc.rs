@@ -48,6 +48,15 @@ struct Extra {
     dns: Vec<String>,
     search: Vec<String>,
     hostname: String,
+    /// Peers on the container's networks, kept current by the control thread.
+    peers: Vec<(String, String)>,
+}
+
+/// Replaces the names of the container's network peers (`/etc/hosts` shows them from now on).
+pub fn set_peers(peers: Vec<(String, String)>) {
+    if let Some(x) = EXTRA.lock().expect("etc").as_mut() {
+        x.peers = peers;
+    }
 }
 
 static EXTRA: Mutex<Option<Extra>> = Mutex::new(None);
@@ -59,6 +68,7 @@ pub fn configure(hosts: &[(String, String)], dns: &[String], search: &[String], 
         dns: dns.to_vec(),
         search: search.to_vec(),
         hostname: hostname.to_string(),
+        peers: Vec::new(),
     });
 }
 
@@ -104,7 +114,7 @@ fn hosts_file() -> Vec<u8> {
                 x.hostname
             ));
         }
-        for (h, ip) in &x.hosts {
+        for (h, ip) in x.hosts.iter().chain(&x.peers) {
             t.push_str(&format!(
                 "{ip}	{h}
 "

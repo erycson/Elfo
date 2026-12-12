@@ -90,11 +90,11 @@ pub fn split_flags(args: &[String], with_value: &[&str]) -> (Flags, Vec<String>)
     (flags, rest)
 }
 
-pub fn has(flags: &Flags, names: &[&str]) -> bool {
+pub fn has(flags: &[(String, Option<String>)], names: &[&str]) -> bool {
     flags.iter().any(|(k, _)| names.contains(&k.as_str()))
 }
 
-pub fn val<'a>(flags: &'a Flags, names: &[&str]) -> Option<&'a str> {
+pub fn val<'a>(flags: &'a [(String, Option<String>)], names: &[&str]) -> Option<&'a str> {
     flags
         .iter()
         .find(|(k, _)| names.contains(&k.as_str()))
@@ -118,10 +118,32 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     } else {
         r.name.clone()
     };
-    let text = crate::cli::compose_text(&r, &name);
+    let mut text = crate::cli::compose_text(&r, &name);
+    for n in &r.networks {
+        if !crate::resources::network_exists(n) {
+            return Err(format!("network {n} not found"));
+        }
+    }
     // Checked now, so that a mistake is reported by `run` and not by a later `start`.
     crate::compose::parse(&text)?;
     c::create(&name, "", "", "", &r.image, r.rm)?;
+    if !r.networks.is_empty() {
+        let list: Vec<serde_json::Value> = r
+            .networks
+            .iter()
+            .map(|n| serde_json::json!({"name": n, "aliases": r.aliases}))
+            .collect();
+        c::set_spec(
+            &name,
+            "networks",
+            &serde_json::Value::Array(list).to_string(),
+        );
+        let index = crate::resources::container_index(&name)?;
+        let mut doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        doc["services"]["app"]["x-elfo-index"] = serde_json::json!(index.to_string());
+        doc["services"]["app"]["x-elfo-project"] = serde_json::json!("elfo-net");
+        text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    }
     let file = c::dir(&name).join("compose.json");
     std::fs::write(&file, text).map_err(|e| e.to_string())?;
     c::set_spec(&name, "file", &file.to_string_lossy());
@@ -1017,48 +1039,86 @@ pub fn stats(args: &[String]) -> i32 {
     }
 }
 
-pub fn events(_args: &[String]) -> i32 {
-    catch_ctrl_c();
-    let snapshot = || -> std::collections::BTreeMap<String, String> {
-        rows()
-            .into_iter()
-            .map(|r| (r.name, r.state.to_string()))
-            .collect()
-    };
-    let mut known = snapshot();
-    while !interrupted() {
-        std::thread::sleep(Duration::from_millis(300));
-        let now = snapshot();
-        for (n, s) in &now {
-            if known.get(n) != Some(s) {
-                let ev = match s.as_str() {
-                    "running" => "start",
-                    "exited" => "die",
-                    "paused" => "pause",
-                    _ => "create",
-                };
-                println!("{} container {ev} {n}", iso8601(c::now()));
+pub fn prune(args: &[String]) -> i32 {
+    let (flags, ops) = split_flags(args, &["--filter"]);
+    if let Err(e) = unknown(&flags, &["-f", "--force", "--filter"]) {
+        return fail(e);
+    }
+    if !ops.is_empty() {
+        return fail("container prune: accepts no arguments");
+    }
+    let mut label: Vec<String> = Vec::new();
+    let mut until: Option<u64> = None;
+    for (k, v) in &flags {
+        if k == "--filter" {
+            let f = v.clone().unwrap_or_default();
+            match f.split_once('=') {
+                Some(("label", l)) => label.push(l.to_string()),
+                Some(("until", t)) => {
+                    until = crate::images::parse_time(t).or_else(|| {
+                        let d = t.trim_end_matches(|c: char| !c.is_ascii_digit());
+                        let secs = d.parse::<u64>().ok()?
+                            * match t.chars().last()? {
+                                'h' => 3600,
+                                'm' => 60,
+                                's' => 1,
+                                'd' => 86400,
+                                _ => return None,
+                            };
+                        Some(c::now().saturating_sub(secs))
+                    })
+                }
+                _ => return fail(format!("invalid filter '{f}'")),
             }
         }
-        for n in known.keys().filter(|n| !now.contains_key(*n)) {
-            println!("{} container destroy {n}", iso8601(c::now()));
-        }
-        known = now;
     }
+    if !crate::resources::confirm(&flags, "This will remove all stopped containers.") {
+        return 0;
+    }
+    println!("Deleted Containers:");
+    let mut bytes = 0u64;
+    for n in c::names() {
+        if c::running(&n).is_some() {
+            continue;
+        }
+        let st = c::read(&n);
+        if until.is_some_and(|u| {
+            st.get("created")
+                .and_then(|t| t.parse::<u64>().ok())
+                .is_some_and(|t| t >= u)
+        }) {
+            continue;
+        }
+        let labels = c::spec(&n).get("labels").cloned().unwrap_or_default();
+        if !label
+            .iter()
+            .all(|l| labels.split(',').any(|x| x == l) || labels.contains(l.as_str()))
+        {
+            continue;
+        }
+        bytes += dir_size(&c::dir(&n));
+        println!("{}", st.get("id").cloned().unwrap_or_else(|| n.clone()));
+        crate::resources::container_event(&n, "destroy");
+        c::remove(&n);
+    }
+    println!("\nTotal reclaimed space: {}", crate::images::human(bytes));
     0
 }
 
-pub fn prune() -> i32 {
-    let mut removed = 0;
-    for n in c::names() {
-        if c::running(&n).is_none() {
-            c::remove(&n);
-            println!("{n}");
-            removed += 1;
-        }
-    }
-    eprintln!("Total removed containers: {removed}");
-    0
+fn dir_size(p: &std::path::Path) -> u64 {
+    std::fs::read_dir(p)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            let m = e.metadata();
+            match m {
+                Ok(m) if m.is_dir() => dir_size(&e.path()),
+                Ok(m) => m.len(),
+                Err(_) => 0,
+            }
+        })
+        .sum()
 }
 
 // ---- requests to a running container: exec, cp, diff, export ------------------------------

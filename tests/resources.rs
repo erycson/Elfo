@@ -1,0 +1,281 @@
+//! volume, network, system, version, info and events.
+
+mod common;
+use common::{describe, fixture};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+fn folder(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("elfo-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).expect("create the folder");
+    p
+}
+
+fn elfo(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_loader"))
+        .args(args)
+        .env("ELFO_HOME", home)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the loader")
+}
+
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+fn ok(home: &Path, args: &[&str]) -> String {
+    let o = elfo(home, args);
+    assert!(o.status.success(), "{args:?}: {}", describe(&o));
+    out(&o)
+}
+
+fn fails(home: &Path, args: &[&str]) -> String {
+    let o = elfo(home, args);
+    assert!(
+        !o.status.success(),
+        "{args:?} should fail: {}",
+        describe(&o)
+    );
+    String::from_utf8_lossy(&o.stderr).to_string()
+}
+
+fn image(home: &Path, tag: &str) {
+    let ctx = folder(&format!("ctx-{}", tag.replace(':', "-")));
+    // Another test may be reading the same file: retry the copy.
+    let mut tries = 0;
+    while let Err(e) = std::fs::copy(fixture("alpine/busybox"), ctx.join("busybox")) {
+        tries += 1;
+        assert!(tries < 50, "copy: {e}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    ok(home, &["build", "-t", tag, ctx.to_str().expect("utf8")]);
+}
+
+#[test]
+fn volumes_life_cycle() {
+    let home = folder("home-vol");
+    let id = ok(&home, &["volume", "create", "--label", "team=a", "data"]);
+    assert_eq!(id.trim(), "data");
+    assert_eq!(
+        ok(&home, &["volume", "create", "data"]).trim(),
+        "data",
+        "create is idempotent"
+    );
+    let anon = ok(&home, &["volume", "create"]);
+    assert_eq!(anon.trim().len(), 64);
+    let ls = ok(&home, &["volume", "ls"]);
+    assert!(ls.starts_with("DRIVER"), "{ls}");
+    assert!(ls.contains("local") && ls.contains("data"), "{ls}");
+    assert_eq!(
+        ok(&home, &["volume", "ls", "-q", "-f", "label=team=a"]).trim(),
+        "data"
+    );
+    assert_eq!(
+        ok(
+            &home,
+            &[
+                "volume",
+                "inspect",
+                "-f",
+                "{{.Labels.team}} {{.Driver}} {{.Scope}}",
+                "data"
+            ]
+        )
+        .trim(),
+        "a local local"
+    );
+    let j = ok(&home, &["volume", "inspect", "data"]);
+    assert!(
+        j.contains("\"Mountpoint\"") && j.contains("\"CreatedAt\""),
+        "{j}"
+    );
+    assert!(fails(&home, &["volume", "inspect", "nope"]).contains("no such volume"));
+    assert!(fails(&home, &["volume", "rm", "nope"]).contains("no such volume"));
+    // `prune` without -a only takes the anonymous ones.
+    let p = ok(&home, &["volume", "prune", "-f"]);
+    assert!(p.contains(anon.trim()) && !p.contains("data\n"), "{p}");
+    assert!(p.contains("Total reclaimed space"), "{p}");
+    assert_eq!(ok(&home, &["volume", "rm", "data"]).trim(), "data");
+    assert!(ok(&home, &["volume", "ls", "-q"]).trim().is_empty());
+}
+
+#[test]
+fn networks_names_and_events() {
+    if !fixture("alpine/busybox").is_file() {
+        return;
+    }
+    let home = folder("home-net");
+    image(&home, "bb:1");
+    let id = ok(
+        &home,
+        &["network", "create", "--label", "k=v", "--internal", "front"],
+    );
+    assert_eq!(id.trim().len(), 64);
+    assert!(fails(&home, &["network", "create", "front"]).contains("already exists"));
+    let ls = ok(&home, &["network", "ls"]);
+    assert!(ls.starts_with("NETWORK ID"), "{ls}");
+    for n in ["bridge", "host", "none", "front"] {
+        assert!(ls.contains(n), "{ls}");
+    }
+    assert_eq!(
+        ok(&home, &["network", "ls", "-q", "-f", "type=custom"]).trim(),
+        &id.trim()[..12]
+    );
+    assert_eq!(
+        ok(
+            &home,
+            &[
+                "network",
+                "inspect",
+                "-f",
+                "{{.Internal}} {{.Driver}} {{.Labels.k}}",
+                "front"
+            ]
+        )
+        .trim(),
+        "true bridge v"
+    );
+    assert!(fails(&home, &["network", "rm", "bridge"]).contains("pre-defined"));
+    assert!(
+        fails(&home, &["run", "--network", "ghost", "bb:1", "true"])
+            .contains("network ghost not found")
+    );
+
+    // Two containers on the same network see each other by name; a third, outside, does not.
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "web",
+            "--network",
+            "front",
+            "--network-alias",
+            "site",
+            "bb:1",
+            "sleep",
+            "60",
+        ],
+    );
+    ok(
+        &home,
+        &["run", "-d", "--name", "outsider", "bb:1", "sleep", "60"],
+    );
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "front",
+            "bb:1",
+            "cat",
+            "/etc/hosts",
+        ],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let hosts = out(&o);
+    assert!(hosts.contains("web") && hosts.contains("site"), "{hosts}");
+    assert!(!hosts.contains("outsider"), "{hosts}");
+    let info = ok(&home, &["network", "inspect", "front"]);
+    assert!(info.contains("\"Name\": \"web\""), "{info}");
+    assert!(fails(&home, &["network", "rm", "front"]).contains("active endpoints"));
+
+    // connect / disconnect on a running container.
+    ok(&home, &["network", "create", "back"]);
+    ok(
+        &home,
+        &["network", "connect", "--alias", "db", "back", "outsider"],
+    );
+    assert!(fails(&home, &["network", "connect", "back", "outsider"]).contains("already exists"));
+    assert!(
+        ok(
+            &home,
+            &["network", "inspect", "-f", "{{len .Containers}}", "back"]
+        )
+        .trim()
+            == "1"
+    );
+    ok(&home, &["network", "disconnect", "back", "outsider"]);
+    assert!(fails(&home, &["network", "disconnect", "back", "outsider"]).contains("not connected"));
+
+    let ev = ok(&home, &["events", "--since", "1h", "--until", "0s"]);
+    assert!(
+        ev.contains("container create") && ev.contains("container start"),
+        "{ev}"
+    );
+    assert!(
+        ev.contains("network create") && ev.contains("network connect"),
+        "{ev}"
+    );
+    let only = ok(
+        &home,
+        &[
+            "system",
+            "events",
+            "--since",
+            "1h",
+            "--until",
+            "0s",
+            "-f",
+            "type=network",
+            "--format",
+            "{{.Action}}",
+        ],
+    );
+    assert!(
+        only.lines()
+            .all(|l| matches!(l, "create" | "connect" | "disconnect")),
+        "{only}"
+    );
+
+    ok(&home, &["rm", "-f", "web", "outsider"]);
+    ok(&home, &["network", "rm", "front", "back"]);
+    ok(&home, &["network", "create", "idle"]);
+    assert!(ok(&home, &["network", "prune", "-f"]).contains("idle"));
+}
+
+#[test]
+fn system_version_info_df_prune() {
+    if !fixture("alpine/busybox").is_file() {
+        return;
+    }
+    let home = folder("home-sys");
+    image(&home, "bb:1");
+    let v = ok(&home, &["version", "-f", "{{.Server.Os}}/{{.Client.Arch}}"]);
+    assert_eq!(v.trim(), "linux/amd64");
+    assert!(ok(&home, &["version"]).starts_with("Client:"));
+    let n = ok(
+        &home,
+        &["info", "-f", "{{.Images}} {{.OSType}} {{.Containers}}"],
+    );
+    assert_eq!(n.trim(), "1 linux 0");
+    assert!(ok(&home, &["system", "info"]).contains("Server Version"));
+    let df = ok(&home, &["system", "df"]);
+    assert!(
+        df.starts_with("TYPE") && df.contains("Images") && df.contains("Local Volumes"),
+        "{df}"
+    );
+    ok(&home, &["create", "--name", "idle", "bb:1", "true"]);
+    ok(&home, &["volume", "create"]);
+    ok(&home, &["network", "create", "n1"]);
+    let p = ok(&home, &["system", "prune", "-f", "--volumes"]);
+    for s in [
+        "Deleted Containers:",
+        "Deleted Networks:",
+        "n1",
+        "Deleted Volumes:",
+        "Total reclaimed space",
+    ] {
+        assert!(p.contains(s), "{s}: {p}");
+    }
+    assert!(ok(&home, &["ps", "-a", "-q"]).trim().is_empty());
+}

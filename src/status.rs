@@ -83,6 +83,7 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
         f.insert("stop_grace".into(), g.to_string());
     }
     let service = std::env::var("ELFO_SERVICE").unwrap_or_default();
+    let mut started = false;
     if let Ok(n) = std::env::var("ELFO_NAME") {
         if crate::containers::exists(&n) {
             crate::containers::set(
@@ -92,6 +93,7 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
             );
         }
         f.insert("name".into(), n);
+        started = true;
     } else if !m.container_name.is_empty() {
         f.insert("name".into(), m.container_name.clone());
     } else if !m.project.is_empty() && !service.is_empty() {
@@ -112,6 +114,12 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
         f.insert(format!("label.{k}"), v.clone());
     }
     write_fields(&file(id), &f);
+    if let Some(n) = f.get("name").filter(|n| crate::containers::exists(n)) {
+        crate::resources::container_event(n, "start");
+    }
+    if started {
+        crate::resources::publish_hosts();
+    }
 }
 
 pub fn unset(id: u32, key: &str) {
@@ -168,6 +176,17 @@ pub fn finish(code: i32) {
         if let Some(name) = f.get("name").filter(|n| crate::containers::exists(n)) {
             crate::containers::set(name, "finished", &now().to_string());
             crate::containers::set(name, "exit", &code.to_string());
+            let st = crate::containers::read(name);
+            crate::resources::emit(
+                "container",
+                "die",
+                st.get("id").map_or("", String::as_str),
+                &[
+                    ("exitCode", code.to_string().as_str()),
+                    ("image", st.get("image").map_or("", String::as_str)),
+                    ("name", name),
+                ],
+            );
             if crate::containers::spec(name)
                 .get("rm")
                 .is_some_and(|r| r == "1")
@@ -176,6 +195,7 @@ pub fn finish(code: i32) {
             }
         }
         let _ = std::fs::remove_file(file(id));
+        crate::resources::publish_hosts();
     }
 }
 
