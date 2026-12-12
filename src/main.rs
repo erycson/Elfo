@@ -194,9 +194,10 @@ fn engine_command(program: &str, a: &[String]) -> Option<i32> {
     Some(match program {
         "exec" => {
             let c = engine::container_in(a);
+
+            let code = engine::exec(a);
             engine::announce(c.as_deref(), "exec_create");
             engine::announce(c.as_deref(), "exec_start");
-            let code = engine::exec(a);
             engine::announce_with(c.as_deref(), "exec_die", &[("exitCode", &code.to_string())]);
             code
         }

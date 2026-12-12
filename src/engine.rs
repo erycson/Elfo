@@ -261,11 +261,40 @@ fn stop_one(n: &str, grace: Option<u64>, signal: Option<u32>) {
     }
 }
 
-/// The container an argument list talks about: the first argument (or `name:path`) that names one.
+/// The container an argument list talks about: the first positional argument, or the one written
+/// `name:path` (`cp`). Words of the command that runs inside are never taken for a name.
 pub fn container_in(args: &[String]) -> Option<String> {
-    args.iter()
-        .filter(|a| !a.starts_with('-'))
-        .find_map(|a| c::resolve(a.split(':').next().unwrap_or(a)))
+    const WITH_VALUE: [&str; 8] = [
+        "-e",
+        "--env",
+        "-w",
+        "--workdir",
+        "-u",
+        "--user",
+        "--env-file",
+        "-o",
+    ];
+    let mut it = args.iter();
+    let mut first = None;
+    while let Some(a) = it.next() {
+        if WITH_VALUE.contains(&a.as_str()) {
+            it.next();
+        } else if !a.starts_with('-') {
+            first = Some(a);
+            break;
+        }
+    }
+    let named = |t: &str| {
+        let n = t.split_once(':').map_or(t, |(n, _)| n);
+        (!n.is_empty() && !n.contains(['/', '\\']))
+            .then(|| c::resolve(n))
+            .flatten()
+    };
+    first.and_then(|a| named(a)).or_else(|| {
+        args.iter()
+            .filter(|a| !a.starts_with('-') && a.contains(':'))
+            .find_map(|a| named(a))
+    })
 }
 
 /// An event of the container (`attach`, `top`, `copy`, `export`, `exec_*`...), as Docker emits.
