@@ -35,6 +35,27 @@ pub struct Config {
     pub workdir: String,
     pub user: String,
     pub health: Option<crate::health::Health>,
+    pub labels: Vec<(String, String)>,
+    /// `80/tcp`, `53/udp`.
+    pub exposed: Vec<String>,
+    pub volumes: Vec<String>,
+    /// Signal name or number from `STOPSIGNAL`.
+    pub stop_signal: String,
+    /// `ONBUILD` instructions, run when another image is built `FROM` this one.
+    pub onbuild: Vec<String>,
+    pub author: String,
+    /// RFC 3339 time of creation.
+    pub created: String,
+    pub history: Vec<History>,
+}
+
+/// An entry of the image history (`docker history`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct History {
+    pub created: String,
+    pub created_by: String,
+    pub comment: String,
+    pub empty_layer: bool,
 }
 
 /// A rootfs entry, already resolved (no layers).
@@ -51,6 +72,10 @@ pub struct Node {
 }
 
 pub struct Image {
+    /// SHA-256 of the configuration blob (what Docker calls the image ID).
+    pub id: String,
+    /// Bytes of the layers once uncompressed.
+    pub size: u64,
     pub config: Config,
     pub inputs: Vec<Node>,
 }
@@ -171,21 +196,102 @@ pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
     let layer_hex = digest(layer);
 
     let env: Vec<String> = cfg.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let config = format!(
-        "{{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Entrypoint\":{},\"Cmd\":{},\"Env\":{},\"WorkingDir\":{},\"User\":{}{}}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{layer_hex}\"]}},\"history\":[{{\"created_by\":\"elfo build\"}}]}}",
-        json::texts_list(&cfg.entrypoint),
-        json::texts_list(&cfg.cmd),
-        json::texts_list(&env),
-        json::quotes(&cfg.workdir),
-        json::quotes(&cfg.user),
-        cfg.health.as_ref().map_or_else(String::new, |s| format!(
+    let set = |names: &[String]| -> String {
+        let m: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .map(|n| (n.clone(), serde_json::json!({})))
+            .collect();
+        serde_json::Value::Object(m).to_string()
+    };
+    let labels: serde_json::Map<String, serde_json::Value> = cfg
+        .labels
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+        .collect();
+    let mut extra = String::new();
+    if let Some(s) = &cfg.health {
+        extra.push_str(&format!(
             ",\"Healthcheck\":{{\"Test\":{},\"Interval\":{},\"Timeout\":{},\"StartPeriod\":{},\"Retries\":{}}}",
             json::texts_list(&[vec!["CMD".to_string()], s.test.clone()].concat()),
             s.interval.as_nanos(),
             s.time.as_nanos(),
             s.start.as_nanos(),
             s.attempts
-        )),
+        ));
+    }
+    if !cfg.labels.is_empty() {
+        extra.push_str(&format!(
+            ",\"Labels\":{}",
+            serde_json::Value::Object(labels)
+        ));
+    }
+    if !cfg.exposed.is_empty() {
+        extra.push_str(&format!(",\"ExposedPorts\":{}", set(&cfg.exposed)));
+    }
+    if !cfg.volumes.is_empty() {
+        extra.push_str(&format!(",\"Volumes\":{}", set(&cfg.volumes)));
+    }
+    if !cfg.stop_signal.is_empty() {
+        extra.push_str(&format!(
+            ",\"StopSignal\":{}",
+            json::quotes(&cfg.stop_signal)
+        ));
+    }
+    if !cfg.onbuild.is_empty() {
+        extra.push_str(&format!(",\"OnBuild\":{}", json::texts_list(&cfg.onbuild)));
+    }
+    let created = if cfg.created.is_empty() {
+        crate::engine::iso8601(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        )
+    } else {
+        cfg.created.clone()
+    };
+    // One flattened layer: the last instruction that wrote files owns it, the others are metadata.
+    let mut history: Vec<History> = cfg.history.clone();
+    if history.is_empty() {
+        history.push(History {
+            created_by: "elfo build".into(),
+            ..History::default()
+        });
+    }
+    let owner = history
+        .iter()
+        .rposition(|h| !h.empty_layer)
+        .unwrap_or(history.len() - 1);
+    let history: Vec<serde_json::Value> = history
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let mut v = serde_json::json!({
+                "created": if h.created.is_empty() { &created } else { &h.created },
+                "created_by": h.created_by,
+            });
+            if !h.comment.is_empty() {
+                v["comment"] = serde_json::Value::String(h.comment.clone());
+            }
+            if i != owner {
+                v["empty_layer"] = serde_json::Value::Bool(true);
+            }
+            v
+        })
+        .collect();
+    let author = if cfg.author.is_empty() {
+        String::new()
+    } else {
+        format!("\"author\":{},", json::quotes(&cfg.author))
+    };
+    let config = format!(
+        "{{\"created\":{},{author}\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Entrypoint\":{},\"Cmd\":{},\"Env\":{},\"WorkingDir\":{},\"User\":{}{extra}}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{layer_hex}\"]}},\"history\":{}}}",
+        json::quotes(&created),
+        json::texts_list(&cfg.entrypoint),
+        json::texts_list(&cfg.cmd),
+        json::texts_list(&env),
+        json::quotes(&cfg.workdir),
+        json::quotes(&cfg.user),
+        serde_json::Value::Array(history),
     );
     let config_hex = digest(config.as_bytes());
     let manifest = format!(
@@ -244,6 +350,7 @@ pub fn build(rootfs: &Path, compose: &str, output: &Path) -> Result<usize, Strin
         workdir: m.workdir.clone(),
         user: m.user.clone(),
         health: if m.health_off { None } else { m.health.clone() },
+        ..Config::default()
     };
     let tarball = pack(&layer, &cfg, None);
     fs::write(output, &tarball).map_err(|e| format!("{}: {e}", output.display()))?;
@@ -293,6 +400,49 @@ fn config_of(j: &J) -> Config {
             .to_string(),
         user: c.get("User").and_then(J::text).unwrap_or("").to_string(),
         health: image_health(c),
+        labels: object_of(c.get("Labels"))
+            .into_iter()
+            .map(|(k, v)| (k, v.text().unwrap_or("").to_string()))
+            .collect(),
+        exposed: object_of(c.get("ExposedPorts"))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect(),
+        volumes: object_of(c.get("Volumes"))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect(),
+        stop_signal: c
+            .get("StopSignal")
+            .and_then(J::text)
+            .unwrap_or("")
+            .to_string(),
+        onbuild: c.texts("OnBuild"),
+        author: j.get("author").and_then(J::text).unwrap_or("").to_string(),
+        created: j.get("created").and_then(J::text).unwrap_or("").to_string(),
+        history: j
+            .get("history")
+            .map(J::list)
+            .unwrap_or_default()
+            .iter()
+            .map(|h| History {
+                created: h.get("created").and_then(J::text).unwrap_or("").to_string(),
+                created_by: h
+                    .get("created_by")
+                    .and_then(J::text)
+                    .unwrap_or("")
+                    .to_string(),
+                comment: h.get("comment").and_then(J::text).unwrap_or("").to_string(),
+                empty_layer: matches!(h.get("empty_layer"), Some(J::Bool(true))),
+            })
+            .collect(),
+    }
+}
+
+fn object_of(j: Option<&J>) -> Vec<(String, J)> {
+    match j {
+        Some(J::Obj(m)) => m.clone(),
+        _ => Vec::new(),
     }
 }
 
@@ -490,6 +640,20 @@ pub fn read(path: &Path) -> Result<Image, String> {
     read_bytes(&bytes)
 }
 
+/// The configuration blob and the uncompressed layers of an image tar, as stored.
+pub fn blobs(bytes: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+    let items = tar::read(bytes).map_err(|e| format!("not an image ({e})"))?;
+    let mut files = BTreeMap::new();
+    for i in items {
+        if i.kind == tar::FILE
+            && let Some(c) = normalize(&i.path)?
+        {
+            files.insert(c[1..].to_string(), i.data);
+        }
+    }
+    parts(&files)
+}
+
 /// The image from the file's bytes.
 pub fn read_bytes(bytes: &[u8]) -> Result<Image, String> {
     let items = tar::read(bytes).map_err(|e| format!("not an image ({e})"))?;
@@ -509,6 +673,8 @@ pub fn read_bytes(bytes: &[u8]) -> Result<Image, String> {
         apply_layer(&items, &mut map)?;
     }
     Ok(Image {
+        id: digest(&config_data),
+        size: layers.iter().map(|l| l.len() as u64).sum(),
         config,
         inputs: map.into_values().collect(),
     })
@@ -931,6 +1097,7 @@ mod tests {
             workdir: "/srv".into(),
             user: "nonroot".into(),
             health: None,
+            ..Config::default()
         };
         let without = effective(&img, None);
         assert_eq!(without.argv(&[]), ["/bin/app", "default"]);

@@ -30,6 +30,11 @@ impl Drop for Handle {
 
 /// GET on `https://host/path` (or `http` for `localhost`), with extra headers.
 fn get(url: &str, extras: &[String]) -> Result<Response, String> {
+    send("GET", url, extras, &[])
+}
+
+/// Any method, with a body. Redirects and TLS are WinHTTP's.
+fn send(method: &str, url: &str, extras: &[String], payload: &[u8]) -> Result<Response, String> {
     let (https, rest) = match url.strip_prefix("https://") {
         Some(r) => (true, r),
         None => (
@@ -62,7 +67,7 @@ fn get(url: &str, extras: &[String]) -> Result<Response, String> {
         }
         let req = Handle(WinHttpOpenRequest(
             con.0,
-            wide("GET").as_ptr(),
+            wide(method).as_ptr(),
             wide(&path).as_ptr(),
             null(),
             null(),
@@ -81,7 +86,12 @@ fn get(url: &str, extras: &[String]) -> Result<Response, String> {
                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
             );
         }
-        if WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0
+        let (data, len) = if payload.is_empty() {
+            (null(), 0)
+        } else {
+            (payload.as_ptr().cast(), payload.len() as u32)
+        };
+        if WinHttpSendRequest(req.0, null(), 0, data, len, len, 0) == 0
             || WinHttpReceiveResponse(req.0, null_mut()) == 0
         {
             return Err(format!(
@@ -143,6 +153,15 @@ fn get(url: &str, extras: &[String]) -> Result<Response, String> {
             body,
         })
     }
+}
+
+/// Body of a GET on any URL (`import` from a URL, `ADD`).
+pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    let r = get(url, &[])?;
+    if r.status != 200 {
+        return Err(format!("{url}: HTTP {}", r.status));
+    }
+    Ok(r.body)
 }
 
 fn header<'a>(r: &'a Response, name: &str) -> Option<&'a str> {

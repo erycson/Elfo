@@ -801,10 +801,16 @@ pub fn inspect(args: &[String]) -> i32 {
     let format = val(&flags, &["-f", "--format"]);
     let mut out = Vec::new();
     let mut code = 0;
+    let kind = val(&flags, &["--type"]).unwrap_or("");
     for n in &names {
-        match inspect_json(n) {
+        let found = match kind {
+            "image" => crate::images::inspect_json(n).ok(),
+            "container" => inspect_json(n),
+            _ => inspect_json(n).or_else(|| crate::images::inspect_json(n).ok()),
+        };
+        match found {
             Some(j) => out.push(j),
-            None => code = fail(format!("no such container: {n}")),
+            None => code = fail(format!("No such object: {n}")),
         }
     }
     match format {
@@ -816,35 +822,9 @@ pub fn inspect(args: &[String]) -> i32 {
     code
 }
 
-/// `{{.State.Status}}`-style lookups over a JSON value (also `{{json .X}}`).
+/// `--format` over one JSON value, with the Go template subset.
 pub fn template_value(t: &str, v: &serde_json::Value) -> String {
-    let mut out = String::new();
-    let mut rest = t;
-    while let Some(i) = rest.find("{{") {
-        out.push_str(&rest[..i]);
-        let Some(j) = rest[i..].find("}}") else { break };
-        let expr = rest[i + 2..i + j].trim();
-        let (as_json, path) = match expr.strip_prefix("json ") {
-            Some(p) => (true, p.trim()),
-            None => (false, expr),
-        };
-        let mut cur = Some(v);
-        for part in path
-            .trim_start_matches('.')
-            .split('.')
-            .filter(|p| !p.is_empty())
-        {
-            cur = cur.and_then(|c| c.get(part));
-        }
-        out.push_str(&match cur {
-            Some(serde_json::Value::String(s)) if !as_json => s.clone(),
-            Some(x) => x.to_string(),
-            None => "<no value>".to_string(),
-        });
-        rest = &rest[i + j + 2..];
-    }
-    out.push_str(rest);
-    out
+    crate::template::render(t, v).unwrap_or_else(|e| e.to_string())
 }
 
 pub fn print_log(name: &str, offset: &mut u64, stamps: bool) {
@@ -1331,7 +1311,7 @@ pub fn diff(args: &[String]) -> i32 {
 }
 
 /// The flat file system of a running container, as a tar.
-fn dump_of(name: &str) -> Result<Vec<u8>, String> {
+pub fn dump_of(name: &str) -> Result<Vec<u8>, String> {
     let p = ask(name, json!({"kind": "dump"}), None)?;
     let (code, out) = finish(&p, true);
     if code == 0 {

@@ -17,6 +17,7 @@ mod futex;
 mod health;
 mod hostfs;
 mod image;
+mod images;
 mod json;
 mod loader;
 mod mem;
@@ -43,6 +44,7 @@ mod store;
 mod sys;
 mod sysv;
 mod tar;
+mod template;
 mod threads;
 mod trace;
 mod tree;
@@ -150,6 +152,16 @@ fn main() {
 /// The container commands (`docker ps`, `docker stop`, ...). `None`: not one of them.
 fn engine_command(program: &str, a: &[String]) -> Option<i32> {
     let (program, a): (&str, &[String]) = match (program, a.first()) {
+        ("image", Some(sub)) => (
+            match sub.as_str() {
+                "ls" | "list" => "images",
+                "remove" | "rm" => "rmi",
+                "inspect" => "image-inspect",
+                "prune" => "image-prune",
+                s => s,
+            },
+            &a[1..],
+        ),
         ("container", Some(sub)) => (
             match sub.as_str() {
                 "ls" | "list" => "ps",
@@ -185,27 +197,50 @@ fn engine_command(program: &str, a: &[String]) -> Option<i32> {
         "update" => engine::update(a),
         "events" => engine::events(a),
         "prune" => engine::prune(),
+        "images" => images::images(a),
+        "tag" => images::tag(a),
+        "rmi" => images::rmi(a),
+        "save" => images::save(a),
+        "import" => images::import(a),
+        "history" => images::history(a),
+        "commit" => images::commit(a),
+        "image-inspect" => images::inspect(a),
+        "image-prune" => images::prune(a),
         _ => return None,
     })
 }
 
 fn command_store(cmd: &str, a: &[String]) -> i32 {
-    let r = match (cmd, a) {
-        ("load", [tar]) => store::load(Path::new(tar), None),
-        ("load", [tar, t, name]) if t == "-t" => store::load(Path::new(tar), Some(name)),
-        ("pull", [name]) => registry::pull(name).map(|n| vec![n]),
-        ("images", []) => store::list().map(|v| {
-            v.iter().for_each(|n| println!("{n}"));
-            Vec::new()
-        }),
-        _ => {
-            eprintln!("usage: loader load <tar> [-t name] | pull <name> | images");
-            return 2;
+    let (flags, ops) = engine::split_flags(a, &["-i", "--input", "-t", "--platform"]);
+    let quiet = engine::has(&flags, &["-q", "--quiet"]);
+    let r = match cmd {
+        "load" => {
+            let file = engine::val(&flags, &["-i", "--input"])
+                .map(str::to_string)
+                .or_else(|| ops.first().cloned());
+            let name = engine::val(&flags, &["-t"]).map(str::to_string);
+            match file {
+                Some(f) => store::load(Path::new(&f), name.as_deref()),
+                None => Err("usage: load [-i file] [-q]".to_string()),
+            }
         }
+        "pull" => match ops.as_slice() {
+            [name] => registry::pull(name).map(|n| vec![n]),
+            _ => Err("usage: pull [OPTIONS] NAME[:TAG|@DIGEST]".to_string()),
+        },
+        _ => Err("usage: loader load <tar> | pull <name> | images".to_string()),
     };
     match r {
         Ok(names) => {
-            names.iter().for_each(|n| eprintln!("[loader] image {n}"));
+            if !quiet {
+                names.iter().for_each(|n| {
+                    if cmd == "load" {
+                        println!("Loaded image: {n}");
+                    } else {
+                        println!("{n}");
+                    }
+                });
+            }
             0
         }
         Err(e) => {

@@ -581,7 +581,12 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
             .find(|s| s.name.as_deref() == Some(ref_))
             .map(|s| s.nodes.clone())
     };
-    for (num, (inst, rest)) in ins.iter().enumerate() {
+    let mut queue: std::collections::VecDeque<(String, String)> = ins.into();
+    let mut num = 0usize;
+    while let Some((inst, rest)) = queue.pop_front() {
+        let (inst, rest) = (&inst, &rest);
+        num += 1;
+        let num = num - 1;
         let ctx = |e: String| format!("Dockerfile, instruction {} ({inst}): {e}", num + 1);
         if inst == "ARG" && current.is_none() {
             let (k, d) = rest.split_once('=').unwrap_or((rest, ""));
@@ -633,11 +638,24 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 shell: vec!["/bin/sh".into(), "-c".into()],
                 args,
             });
+            // What the base image asked to run when something is built on it (ONBUILD).
+            if let Some(s) = current.as_mut() {
+                let triggers = std::mem::take(&mut s.cfg.onbuild);
+                for t in triggers.iter().rev() {
+                    let (i, r) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+                    queue.push_front((i.to_ascii_uppercase(), r.trim().to_string()));
+                }
+            }
             continue;
         }
         let Some(e) = current.as_mut() else {
             return Err(ctx("the instruction comes before the first FROM".into()));
         };
+        e.cfg.history.push(image::History {
+            created_by: format!("{inst} {rest}"),
+            empty_layer: !matches!(inst.as_str(), "RUN" | "COPY" | "ADD"),
+            ..image::History::default()
+        });
         match inst.as_str() {
             "ARG" => {
                 let (k, d) = rest.split_once('=').unwrap_or((rest, ""));
@@ -813,7 +831,76 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
             "HEALTHCHECK" => {
                 e.cfg.health = healthcheck(&expand(rest, &e.args), &e.shell).map_err(&ctx)?
             }
-            "EXPOSE" | "LABEL" | "VOLUME" | "STOPSIGNAL" | "MAINTAINER" | "ONBUILD" => {}
+            "EXPOSE" => {
+                for w in split_words(&expand(rest, &e.args)) {
+                    let (port, proto) = w.split_once('/').unwrap_or((&w, "tcp"));
+                    let ok = !port.is_empty()
+                        && port.split('-').all(|n| n.parse::<u16>().is_ok())
+                        && ["tcp", "udp", "sctp"].contains(&proto);
+                    if !ok {
+                        return Err(ctx(format!("invalid EXPOSE: {w}")));
+                    }
+                    let entry = format!("{port}/{proto}");
+                    if !e.cfg.exposed.contains(&entry) {
+                        e.cfg.exposed.push(entry);
+                    }
+                }
+            }
+            "LABEL" => {
+                let ex = expand(rest, &e.args);
+                let words = split_words(&ex);
+                let pairs: Vec<(String, String)> = if words.iter().all(|w| w.contains('=')) {
+                    words
+                        .iter()
+                        .filter_map(|w| {
+                            w.split_once('=')
+                                .map(|(k, v)| (k.to_string(), v.to_string()))
+                        })
+                        .collect()
+                } else {
+                    // Old form: `LABEL key value with spaces`.
+                    let (k, v) = ex
+                        .split_once(char::is_whitespace)
+                        .ok_or_else(|| ctx("LABEL without a value".into()))?;
+                    vec![(k.to_string(), v.trim().to_string())]
+                };
+                for (k, v) in pairs {
+                    e.cfg.labels.retain(|(c, _)| *c != k);
+                    e.cfg.labels.push((k, v));
+                }
+            }
+            "VOLUME" => {
+                let ex = expand(rest, &e.args);
+                let list =
+                    serde_json::from_str::<Vec<String>>(&ex).unwrap_or_else(|_| split_words(&ex));
+                for v in list {
+                    let abs = normalize(&if v.starts_with('/') {
+                        v
+                    } else {
+                        format!("{}/{v}", e.cfg.workdir)
+                    });
+                    dirs_until(&mut e.nodes, &abs);
+                    if !e.cfg.volumes.contains(&abs) {
+                        e.cfg.volumes.push(abs);
+                    }
+                }
+            }
+            "STOPSIGNAL" => {
+                let s = expand(rest, &e.args);
+                crate::compose::signal_number(&s).map_err(&ctx)?;
+                e.cfg.stop_signal = s;
+            }
+            "MAINTAINER" => e.cfg.author = expand(rest, &e.args),
+            "ONBUILD" => {
+                let (i, _) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                if matches!(
+                    i.to_ascii_uppercase().as_str(),
+                    "FROM" | "ONBUILD" | "MAINTAINER"
+                ) {
+                    return Err(ctx(format!("ONBUILD {i} is not allowed")));
+                }
+                e.cfg.onbuild.push(rest.clone());
+            }
             other => return Err(ctx(format!("unknown instruction: {other}"))),
         }
     }
