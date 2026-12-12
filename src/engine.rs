@@ -194,7 +194,10 @@ pub fn run_detached(args: &[String]) -> i32 {
 pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
     let (name, _) = create_from(args)?;
     // SAFETY: still a single thread, before any loader work.
-    unsafe { std::env::set_var("ELFO_NAME", &name) };
+    unsafe {
+        std::env::set_var("ELFO_NAME", &name);
+        std::env::set_var(crate::sandbox::VAR_TEE_LOG, c::log_path(&name));
+    }
     Ok(vec![
         "run".into(),
         "-f".into(),

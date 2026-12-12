@@ -262,6 +262,120 @@ fn create_and_wait(l: Launch) -> Result<u32, String> {
     result
 }
 
+/// Variable with the container log: a foreground `run` copies the output there as well as to the
+/// terminal (Docker's `logs` works for it too).
+pub const VAR_TEE_LOG: &str = "ELFO_TEE_LOG";
+
+/// The child's standard output and error through pipes, copied to our own standard handles and
+/// appended to the container log.
+struct Tee {
+    /// Write ends for the child (stdout, stderr).
+    child: [HANDLE; 2],
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Tee {
+    fn new() -> Option<Tee> {
+        use windows_sys::Win32::System::Pipes::CreatePipe;
+        let log = env::var_os(VAR_TEE_LOG)?;
+        let log = std::sync::Arc::new(std::sync::Mutex::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .ok()?,
+        ));
+        let mut child = [ptr::null_mut(); 2];
+        let mut threads = Vec::new();
+        for (i, which) in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut r, mut w): (HANDLE, HANDLE) = (ptr::null_mut(), ptr::null_mut());
+            // SAFETY: valid out-pointers; no security attributes, default buffer.
+            if unsafe { CreatePipe(&mut r, &mut w, ptr::null(), 0) } == 0 {
+                return None;
+            }
+            child[i] = w;
+            // SAFETY: standard handle of this process (may be invalid: then only the log is written).
+            let out = unsafe { GetStdHandle(which) } as usize;
+            let (r, log) = (r as usize, log.clone());
+            threads.push(std::thread::spawn(move || {
+                use std::io::Write;
+                use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+                let mut buf = [0u8; 8192];
+                loop {
+                    let mut n = 0u32;
+                    // SAFETY: read end of the pipe owned by this thread; buffer of the stated size.
+                    let ok = unsafe {
+                        ReadFile(
+                            r as HANDLE,
+                            buf.as_mut_ptr(),
+                            buf.len() as u32,
+                            &mut n,
+                            ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 || n == 0 {
+                        break;
+                    }
+                    let data = &buf[..n as usize];
+                    if out != 0 && out != usize::MAX {
+                        let (mut done, mut w) = (0usize, 0u32);
+                        while done < data.len() {
+                            // SAFETY: our own standard handle; slice within the buffer.
+                            let ok = unsafe {
+                                WriteFile(
+                                    out as HANDLE,
+                                    data[done..].as_ptr(),
+                                    (data.len() - done) as u32,
+                                    &mut w,
+                                    ptr::null_mut(),
+                                )
+                            };
+                            if ok == 0 {
+                                break;
+                            }
+                            done += w as usize;
+                        }
+                    }
+                    if let Ok(mut f) = log.lock() {
+                        let _ = f.write_all(data);
+                    }
+                }
+                // SAFETY: closes the read end opened above.
+                unsafe { CloseHandle(r as HANDLE) };
+            }));
+        }
+        Some(Tee { child, threads })
+    }
+
+    /// The parent's copies of the write ends, once the child holds its own.
+    fn close_child_ends(&mut self) {
+        for h in &mut self.child {
+            if !h.is_null() {
+                // SAFETY: write end created in `new`, closed once.
+                unsafe { CloseHandle(*h) };
+                *h = ptr::null_mut();
+            }
+        }
+    }
+
+    /// Waits for what is still in the pipes (a grandchild left running could hold them open).
+    fn finish(mut self) {
+        self.close_child_ends();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        for t in self.threads {
+            while !t.is_finished() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
 fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     // SAFETY: the struct is plain C data; zeroed and then filled in field by field.
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
@@ -291,6 +405,11 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     info.StartupInfo.hStdInput = handle_inheritable(STD_INPUT_HANDLE);
     info.StartupInfo.hStdOutput = handle_inheritable(STD_OUTPUT_HANDLE);
     info.StartupInfo.hStdError = handle_inheritable(STD_ERROR_HANDLE);
+    let mut tee = Tee::new();
+    if let Some(t) = tee.as_ref() {
+        info.StartupInfo.hStdOutput = t.child[0];
+        info.StartupInfo.hStdError = t.child[1];
+    }
     let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
 
     // The attribute list only exists with an AppContainer; without it the child is an ordinary process in the Job.
@@ -411,6 +530,9 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     if created == 0 {
         return Err(error("CreateProcessW"));
     }
+    if let Some(t) = tee.as_mut() {
+        t.close_child_ends();
+    }
 
     // SAFETY: the child is suspended; it joins the Job before running and only then is resumed.
     unsafe {
@@ -447,6 +569,9 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         GetExitCodeProcess(pi.hProcess, &mut code);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        if let Some(t) = tee.take() {
+            t.finish();
+        }
         Ok(code)
     }
 }

@@ -70,6 +70,9 @@ fn run_flags_exit_code_and_records() {
     );
     let all = text(&elfo(&home, &["ps", "-a"]));
     assert!(all.contains("Exited (3)"), "{all}");
+    // A foreground run is also kept in the container log, as Docker does.
+    let logs = text(&elfo(&home, &["logs", "a"]));
+    assert!(logs.contains("v=42"), "logs: {logs:?}");
     let code = text(&elfo(&home, &["inspect", "-f", "{{.State.ExitCode}}", "a"]));
     assert_eq!(code.trim(), "3");
     let w = elfo(&home, &["wait", "a"]);

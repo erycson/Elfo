@@ -923,7 +923,7 @@ fn pull_image(ctx: &Ctx, image: &str) -> Result<(), String> {
         return Ok(());
     }
     say(ctx, &format!("Image {image}  Pulling"));
-    crate::registry::pull(image).map(|_| ())
+    crate::registry::pull(image, crate::registry::Show::Nothing).map(|_| ())
 }
 
 // ───────────────────────────── start and wait ─────────────────────────────

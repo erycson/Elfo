@@ -623,7 +623,7 @@ fn load_image(name: &str, pull: bool) -> Result<(Nodes, Config), String> {
     if pull && name != "scratch" {
         eprintln!("[loader] {name}: pulling");
         // A failed pull is not fatal when the image is stored.
-        if let Err(e) = crate::registry::pull(name)
+        if let Err(e) = crate::registry::pull(name, crate::registry::Show::Nothing)
             && store::find_image(name).is_none()
         {
             return Err(e);
@@ -633,7 +633,7 @@ fn load_image(name: &str, pull: bool) -> Result<(Nodes, Config), String> {
         Some(p) => p,
         None => {
             eprintln!("[loader] {name} is not in the store: pulling");
-            crate::registry::pull(name)?;
+            crate::registry::pull(name, crate::registry::Show::Nothing)?;
             store::find_image(name).ok_or("the pulled image vanished from the store")?
         }
     };

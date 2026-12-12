@@ -49,6 +49,12 @@ pub fn meta(name: &str) -> Result<Meta, String> {
     Ok(m)
 }
 
+/// The digest the registry gave the image when it was pulled (none for built or loaded images).
+fn repo_digest(name: &str) -> Option<String> {
+    let d = fs::read_to_string(store::image_path(name).with_extension("digest")).ok()?;
+    Some(d.trim().to_string())
+}
+
 /// Full name for what the user typed: a name (with or without tag) or the prefix of an ID.
 pub fn resolve(arg: &str) -> Result<String, String> {
     let full = store::name_full(arg);
@@ -161,7 +167,7 @@ pub fn rows() -> Vec<Value> {
                 "Tag": tag,
                 "ID": short(&m.id),
                 "FullID": format!("sha256:{}", m.id),
-                "Digest": format!("sha256:{}", m.id),
+                "Digest": repo_digest(n).unwrap_or_else(|| "<none>".to_string()),
                 "CreatedSince": ago(&m.created),
                 "CreatedAt": m.created,
                 "Size": human(m.size),
@@ -725,7 +731,7 @@ pub fn inspect_json(arg: &str) -> Result<Value, String> {
     Ok(json!({
         "Id": format!("sha256:{}", img.id),
         "RepoTags": tags,
-        "RepoDigests": [],
+        "RepoDigests": repo_digest(&full).map_or_else(Vec::new, |d| vec![format!("{}@{d}", split_name(&full).0)]),
         "Parent": "",
         "Comment": "",
         "Created": cfg.created,

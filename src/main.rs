@@ -265,7 +265,15 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
             }
         }
         "pull" => match ops.as_slice() {
-            [name] => registry::pull(name).map(|n| vec![n]),
+            [name] => registry::pull(
+                name,
+                if quiet {
+                    registry::Show::Quiet
+                } else {
+                    registry::Show::All
+                },
+            )
+            .map(|n| vec![n]),
             _ => Err("usage: pull [OPTIONS] NAME[:TAG|@DIGEST]".to_string()),
         },
         _ => Err("usage: loader load <tar> | pull <name> | images".to_string()),
@@ -280,8 +288,6 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
                 names.iter().for_each(|n| {
                     if cmd == "load" {
                         println!("Loaded image: {n}");
-                    } else {
-                        println!("{n}");
                     }
                 });
             }

@@ -667,11 +667,25 @@ pub fn push(name: &str) -> Result<(String, usize), String> {
 }
 
 /// Downloads `name` and stores it. Returns the full name written.
-pub fn pull(name: &str) -> Result<String, String> {
+/// How much `pull` tells: all of Docker's lines, only the final reference (`-q`), or nothing
+/// (a pull made by `build` or `compose`, which have their own output).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Show {
+    All,
+    Quiet,
+    Nothing,
+}
+
+pub fn pull(name: &str, show: Show) -> Result<String, String> {
     let r = reference(name)?;
     let mut c = Client::new(&r.registry, &r.repo, "pull");
     let mut resp = c.get(&format!("manifests/{}", r.tag), KINDS)?;
     let (mut m, mut raw) = (json(&resp.body)?, resp.body.clone());
+    // What the registry calls the image (the index, if there is one): the `Digest:` line.
+    let top = format!("sha256:{}", sha256::hex(&resp.body));
+    if show == Show::All {
+        println!("{}: Pulling from {}", r.tag, r.repo);
+    }
     // Index (multi-architecture): descends to the linux/amd64 manifest.
     if let Some(list) = m["manifests"].as_array() {
         let chosen = list
@@ -707,8 +721,11 @@ pub fn pull(name: &str) -> Result<String, String> {
             .as_str()
             .ok_or("layer without digest")?
             .to_string();
-        eprintln!("[loader] downloading {d}");
-        layers.push((d.clone(), low(&mut c, &d)?));
+        let blob = low(&mut c, &d)?;
+        if show == Show::All {
+            println!("{}: Pull complete", &d[7..19.min(d.len())]);
+        }
+        layers.push((d.clone(), blob));
     }
     let full = store::name_full(name);
     let man_dig = sha256::hex(&raw);
@@ -746,7 +763,31 @@ pub fn pull(name: &str) -> Result<String, String> {
     }
     let bytes = t.close();
     crate::image::read_bytes(&bytes)?;
+    let digest_file = store::image_path(&full).with_extension("digest");
+    let same = std::fs::read_to_string(&digest_file).is_ok_and(|d| d.trim() == top);
     store::keep(&full, &bytes)?;
+    let _ = std::fs::write(&digest_file, &top);
+    let shown = if r.registry == "registry-1.docker.io" {
+        format!("docker.io/{}:{}", r.repo, r.tag)
+    } else {
+        format!("{}/{}:{}", r.registry, r.repo, r.tag)
+    };
+    if show == Show::Quiet {
+        println!("{shown}");
+    } else if show == Show::All {
+        let typed = if name.contains(':') || name.contains('@') {
+            name.to_string()
+        } else {
+            format!("{name}:{}", r.tag)
+        };
+        println!("Digest: {top}");
+        if same {
+            println!("Status: Image is up to date for {typed}");
+        } else {
+            println!("Status: Downloaded newer image for {typed}");
+        }
+        println!("{shown}");
+    }
     Ok(full)
 }
 
