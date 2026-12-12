@@ -170,7 +170,7 @@ pub fn supervise(args: &[String], policy: Restart) -> i32 {
     }
 }
 
-pub const VAR_SUPERVISED: &str = "ELFO_SUPERVISIONADO";
+pub const VAR_SUPERVISED: &str = "ELFO_SUPERVISED";
 
 static PENDING: Mutex<Option<(Health, Vec<String>, bool)>> = Mutex::new(None);
 

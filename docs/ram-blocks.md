@@ -6,7 +6,7 @@
 - Each segment is a paging section of `step` bytes, only reserved (`SEC_RESERVE`), with one loader view. Memory is charged by commit as the file grows.
 - Growing means committing in the current segment or appending a segment. Nothing is copied.
 - `mmap(MAP_SHARED)` reserves a placeholder of the requested size and places one view of each segment in it, side by side. Segments never move, so the guest pointer stays valid.
-- Step: `ELFO_CRESCE` = `kb:N`, `mb:N` or `gb:N` (multiple of 64 KB; default `mb:2`).
+- Step: `ELFO_GROWS` = `kb:N`, `mb:N` or `gb:N` (multiple of 64 KB; default `mb:2`).
 
 ## Giving memory back
 
@@ -41,7 +41,7 @@ Release build, median of 5 runs (`mb:8` was the previous default). Times in ms.
 
 The kernel charges for the structure of each reserved section, about step/256 per file: 8 KB with `mb:2`, 32 KB with `mb:8`, 4 MB with `gb:1`.
 
-**Default `mb:2`:** the smallest step at which writing and growing stay within 10% of the best. Only repeatedly mapping a large file still gains from a larger step (one view per segment: 0.46 ms per 256 MB `mmap`, against 0.12 ms with `mb:8`); anyone doing that can raise `ELFO_CRESCE`.
+**Default `mb:2`:** the smallest step at which writing and growing stay within 10% of the best. Only repeatedly mapping a large file still gains from a larger step (one view per segment: 0.46 ms per 256 MB `mmap`, against 0.12 ms with `mb:8`); anyone doing that can raise `ELFO_GROWS`.
 
 ## Differences from Linux
 

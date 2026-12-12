@@ -9,7 +9,7 @@
 //! Linux: the segments stay reserved and come into existence when the file reaches them; before
 //! that, access fails (on Linux, SIGBUS).
 //!
-//! Step: `ELFO_CRESCE` = `kb:N`, `mb:N` or `gb:N` (rounded to a multiple of 64 KB; default
+//! Step: `ELFO_GROWS` = `kb:N`, `mb:N` or `gb:N` (rounded to a multiple of 64 KB; default
 //! `mb:8`).
 //!
 //! Invariants:
@@ -47,13 +47,13 @@ const STEP_DEFAULT: u64 = 2 << 20;
 /// Limit of index positions, so an absurd offset becomes an error instead of exhausting memory.
 const MAX_SEGMENTS: u64 = 1 << 22;
 
-/// Step configured in `ELFO_CRESCE`, read once.
+/// Step configured in `ELFO_GROWS`, read once.
 fn step_configured() -> u64 {
     static STEP: OnceLock<u64> = OnceLock::new();
-    *STEP.get_or_init(|| match std::env::var("ELFO_CRESCE") {
+    *STEP.get_or_init(|| match std::env::var("ELFO_GROWS") {
         Err(_) => STEP_DEFAULT,
         Ok(v) => read_step(&v).unwrap_or_else(|| {
-            eprintln!("[loader] ELFO_CRESCE invalid ({v}); using mb:2");
+            eprintln!("[loader] ELFO_GROWS invalid ({v}); using mb:2");
             STEP_DEFAULT
         }),
     })

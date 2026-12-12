@@ -44,7 +44,7 @@ fn argv_reaches_the_program_intact() {
 fn ram_file_memory_vanishes_and_returns_as_on_linux() {
     // 'o' runs all the checks; t, u, w and x make an access that kills the process on Linux.
     for step in ["kb:64", "mb:2"] {
-        let env = [("ELFO_TMPFS", "/ram"), ("ELFO_CRESCE", step)];
+        let env = [("ELFO_TMPFS", "/ram"), ("ELFO_GROWS", step)];
         let out = run_loader(&fixture("nolibc/memory"), &["o"], &env);
         assert_eq!(out.status.code(), Some(0), "{step} {}", describe(&out));
         for mode in ["t", "u", "w", "x"] {

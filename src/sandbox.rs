@@ -55,9 +55,9 @@ pub const VAR_SANDBOX: &str = "ELFO_SANDBOX";
 /// Variable that marks the child already inside the sandbox.
 pub const VAR_CHILD: &str = "ELFO_SANDBOX_CHILD";
 /// In the AppContainer child: `req,rep,folder` (handles in hexadecimal) of the channel to the broker.
-const VAR_CHANNEL: &str = "ELFO_CANAL";
+const VAR_CHANNEL: &str = "ELFO_CHANNEL";
 /// In the AppContainer child: `image,size,package,size` (section handles in hex).
-const VAR_PACKAGE: &str = "ELFO_PACOTE";
+const VAR_PACKAGE: &str = "ELFO_PACKAGE";
 
 /// Variables with the limits requested by an image's manifest.
 pub const VAR_MEMORY: &str = "ELFO_LIMIT_MEMORY";
@@ -439,7 +439,7 @@ const NETWORK_CAPABILITIES: [&str; 3] = [
 ];
 
 /// Variable with the requested network mode (`bridge`, `none`, `internal`, `host`).
-pub const VAR_NETWORK: &str = "ELFO_REDE";
+pub const VAR_NETWORK: &str = "ELFO_NETWORK";
 
 pub fn network_name(r: crate::compose::Network) -> &'static str {
     use crate::compose::Network;
