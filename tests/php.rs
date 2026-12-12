@@ -1,7 +1,7 @@
 //! PHP 8.3 do Alpine (fixtures/alpine-php, musl dinâmico). Gerado por fixtures/alpine-php/fetch.py.
 //! Se o binário não existir, cada teste avisa e passa.
 //!
-//! Duas opções de ini são passadas na linha de comando; motivos em DEGRAUS.md:
+//! Duas opções de ini são passadas na linha de comando; motivos em `git show ea5afb4:DEGRAUS.md`:
 //! - zend.max_allowed_stack_size=-1: a detecção automática de pilha do PHP não acerta no convidado.
 
 mod common;

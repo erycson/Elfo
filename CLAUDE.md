@@ -6,9 +6,8 @@ Responder ao usuário sempre em português.
 ## Regras de trabalho
 
 - **Simular internamente o que o Windows não tem:** mmap, /proc, fork, sinais, etc. A RAM controla a simulação, mas os dados ficam em arquivos com o mesmo comportamento. Escrita em arquivo do convidado grava no disco de verdade. Um `MAP_SHARED` com escrita grava de volta no arquivo (munmap, msync, saída).
-- **Sem pontas soltas:** quando um degrau ou tarefa termina, testar, rodar clippy (`-D warnings`), atualizar `DEGRAUS.md` e commitar. Não deixar código sem commit ou sem teste.
-- **Roadmap em `DEGRAUS.md`** (raiz). Atualizar a tabela de status a cada degrau. Degraus 1 a 6 são o escopo; só parar quando o 6 estiver fechado ou houver bloqueio que só o usuário resolve.
-- **Não commitar o degrau 3 à parte**: o usuário pediu para acompanhar os degraus sem commit separado; o commit final reúne o trabalho.
+- **Sem pontas soltas:** quando um degrau ou tarefa termina, testar, rodar clippy (`-D warnings`) e commitar. Não deixar código sem commit ou sem teste.
+- **Roadmap encerrado:** os degraus e as notas de projeto/medição ficam no histórico do git (`git show ea5afb4:DEGRAUS.md`); o arquivo foi removido porque nada ficou em aberto.
 
 ## Desempenho: ir direto ao nível mais baixo
 

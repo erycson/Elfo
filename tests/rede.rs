@@ -37,7 +37,7 @@ fn com_tmpfs_em_ram() {
 }
 
 /// Ida e volta TCP no loopback entre duas threads (medição do degrau 13). O teste só confere
-/// que o laço termina e fica dentro de um teto folgado; os números estão em DEGRAUS.md.
+/// que o laço termina e fica dentro de um teto folgado; os números estão em `git show ea5afb4:DEGRAUS.md`.
 #[test]
 fn pingpong_tcp_dentro_do_teto() {
     let out = run_loader(&fixture("musl/pingpong"), &[], &[]);
