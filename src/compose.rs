@@ -74,6 +74,38 @@ pub struct Manifest {
     /// `stop_grace_period` in seconds; None is 10.
     pub stop_grace: Option<u64>,
     pub init: bool,
+    /// `depends_on`: (service, condition, required).
+    pub depends_on: Vec<(String, Condition, bool)>,
+    /// Network aliases of the service (all its networks).
+    pub aliases: Vec<String>,
+    /// Project name and the service's position in it, from 1 (0: not part of a project).
+    pub project: String,
+    pub service_index: u32,
+}
+
+/// What `depends_on` waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    /// The dependency has started.
+    Started,
+    /// The dependency's healthcheck passes.
+    Healthy,
+    /// The dependency ran and exited with 0.
+    Completed,
+}
+
+/// One service of a project: its name and manifest.
+#[derive(Debug, Clone)]
+pub struct Service {
+    pub name: String,
+    pub manifest: Manifest,
+}
+
+/// A Compose file: the project and its services, in file order.
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub name: String,
+    pub services: Vec<Service>,
 }
 
 /// What the container sees of the network (AppContainer: network capabilities).
@@ -386,15 +418,74 @@ fn port(v: &Value, output: &mut Vec<(u16, u16)>) -> Result<(), String> {
     Ok(())
 }
 
-/// The service's `networks`: a list of names or a name -> options map.
-fn networks_of(v: &Value) -> Result<Vec<String>, String> {
+/// The service's `networks`: a list of names or a name -> options map. Returns the names and
+/// every alias given.
+fn networks_of(v: &Value) -> Result<(Vec<String>, Vec<String>), String> {
+    match v {
+        Value::List(l) => Ok((
+            l.iter()
+                .map(|x| scalar(x, "networks").map(str::to_string))
+                .collect::<Result<_, _>>()?,
+            Vec::new(),
+        )),
+        Value::Map(m) => {
+            let mut aliases = Vec::new();
+            for (k, o) in m {
+                let Some(o) = o.map() else { continue };
+                for (key, x) in o {
+                    match key.as_str() {
+                        "aliases" => aliases.extend(strings_of(x, "networks.aliases")?),
+                        "use_service_name_alias" | "priority" => {}
+                        other => {
+                            return Err(format!("networks.{k}: unsupported key: {other}"));
+                        }
+                    }
+                }
+            }
+            Ok((m.iter().map(|(k, _)| k.clone()).collect(), aliases))
+        }
+        Value::Scalar(_) => Err("networks: expected a list or a map".to_string()),
+    }
+}
+
+/// `depends_on`: a list of names, or a map name -> `{condition, required, restart}`.
+fn depends_of(v: &Value) -> Result<Vec<(String, Condition, bool)>, String> {
     match v {
         Value::List(l) => l
             .iter()
-            .map(|x| scalar(x, "networks").map(str::to_string))
+            .map(|x| {
+                Ok((
+                    scalar(x, "depends_on")?.to_string(),
+                    Condition::Started,
+                    true,
+                ))
+            })
             .collect(),
-        Value::Map(m) => Ok(m.iter().map(|(k, _)| k.clone()).collect()),
-        Value::Scalar(_) => Err("networks: expected a list or a map".to_string()),
+        Value::Map(m) => m
+            .iter()
+            .map(|(name, o)| {
+                let (mut condition, mut required) = (Condition::Started, true);
+                for (k, x) in o.map().ok_or("depends_on: expected a map per service")? {
+                    match k.as_str() {
+                        "condition" => {
+                            condition = match scalar(x, "depends_on.condition")? {
+                                "service_started" => Condition::Started,
+                                "service_healthy" => Condition::Healthy,
+                                "service_completed_successfully" => Condition::Completed,
+                                other => {
+                                    return Err(format!("depends_on: unknown condition: {other}"));
+                                }
+                            }
+                        }
+                        "required" => required = boolean(scalar(x, "depends_on.required")?)?,
+                        "restart" => {}
+                        other => return Err(format!("depends_on: unsupported key: {other}")),
+                    }
+                }
+                Ok((name.clone(), condition, required))
+            })
+            .collect(),
+        Value::Scalar(_) => Err("depends_on: expected a list or a map".to_string()),
     }
 }
 
@@ -832,7 +923,8 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                     port(p, &mut r.ports)?;
                 }
             }
-            "networks" => r.networks = networks_of(v)?,
+            "networks" => (r.networks, r.aliases) = networks_of(v)?,
+            "depends_on" => r.depends_on = depends_of(v)?,
             "restart" => r.restart = crate::health::Restart::parse(scalar(v, k)?)?,
             "healthcheck" => health_of(v, &mut r)?,
             "network_mode" => {
@@ -852,28 +944,55 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
 
 /// Reads a Compose file with a single service.
 pub fn parse(text: &str) -> Result<Manifest, String> {
+    let mut project = parse_project(text, "")?;
+    match project.services.len() {
+        0 => Err("compose: no service".to_string()),
+        1 => Ok(project.services.remove(0).manifest),
+        _ => Err(
+            "compose: several services: pick one with ELFO_SERVICE or use `compose up`".to_string(),
+        ),
+    }
+}
+
+/// The manifest of one service of the file, as a member of project `project`.
+pub fn parse_service(text: &str, project: &str, service: &str) -> Result<Manifest, String> {
+    parse_project(text, project)?
+        .services
+        .into_iter()
+        .find(|s| s.name == service)
+        .map(|s| s.manifest)
+        .ok_or_else(|| format!("compose: no such service: {service}"))
+}
+
+/// Reads a whole Compose file. Each service gets its position in the project, the names of the
+/// services it shares a network with (resolved to `127.77.0.<n>`) and its `depends_on` checked.
+pub fn parse_project(text: &str, project: &str) -> Result<Project, String> {
     let root = yaml::parse(text).map_err(|e| format!("compose: {e}"))?;
     let Some(top) = root.map() else {
         return Err("compose: expected a map at the top level".to_string());
     };
     let mut services = None;
+    let mut name = project.to_string();
     let mut internals: Vec<&str> = Vec::new();
     let mut known: Vec<&str> = Vec::new();
     for (k, v) in top {
         match k.as_str() {
             "services" => services = Some(v),
             "networks" => {
-                for (name, o) in v.map().ok_or("networks: expected a map")? {
-                    known.push(name);
+                for (net, o) in v.map().ok_or("networks: expected a map")? {
+                    known.push(net);
                     let internal = o.map().is_some_and(|m| {
                         m.iter().any(|(c, x)| {
                             c == "internal" && matches!(x, Value::Scalar(t) if t == "true")
                         })
                     });
                     if internal {
-                        internals.push(name);
+                        internals.push(net);
                     }
                 }
+            }
+            "name" if name.is_empty() => {
+                name = scalar(v, "name")?.to_string();
             }
             "version" | "name" | "volumes" => {}
             x if x.starts_with("x-") => {}
@@ -885,33 +1004,127 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
     let services = services
         .and_then(Value::map)
         .ok_or("compose: missing the services key")?;
-    match services {
-        [(name, v)] => {
-            let m = v
-                .map()
-                .ok_or_else(|| format!("compose: service {name}: expected a map"))?;
-            let mut r = service(m).map_err(|e| format!("compose: service {name}: {e}"))?;
-            if let Some(x) = r
-                .networks
-                .iter()
-                .find(|x| *x != "default" && !known.contains(&x.as_str()))
-            {
+    let mut out = Vec::new();
+    for (i, (sname, v)) in services.iter().enumerate() {
+        let m = v
+            .map()
+            .ok_or_else(|| format!("compose: service {sname}: expected a map"))?;
+        let mut r = service(m).map_err(|e| format!("compose: service {sname}: {e}"))?;
+        if let Some(x) = r
+            .networks
+            .iter()
+            .find(|x| *x != "default" && !known.contains(&x.as_str()))
+        {
+            return Err(format!(
+                "compose: service {sname}: network {x} was not declared in networks"
+            ));
+        }
+        // With more than one network, a single external one is enough for the container to
+        // reach the internet.
+        if r.network == Network::Bridge
+            && !r.networks.is_empty()
+            && r.networks.iter().all(|x| internals.contains(&x.as_str()))
+        {
+            r.network = Network::Internal;
+        }
+        r.project.clone_from(&name);
+        r.service_index = i as u32 + 1;
+        out.push(Service {
+            name: sname.clone(),
+            manifest: r,
+        });
+    }
+    if out.len() > 250 {
+        return Err("compose: at most 250 services".to_string());
+    }
+    // depends_on must point at services of the file.
+    for s in &out {
+        for (d, _, required) in &s.manifest.depends_on {
+            if *required && !out.iter().any(|o| &o.name == d) {
                 return Err(format!(
-                    "compose: service {name}: network {x} was not declared in networks"
+                    "compose: service {}: depends_on: {d} is not defined",
+                    s.name
                 ));
             }
-            // With more than one network, a single external one is enough for the container to
-            // reach the internet.
-            if r.network == Network::Bridge
-                && !r.networks.is_empty()
-                && r.networks.iter().all(|x| internals.contains(&x.as_str()))
-            {
-                r.network = Network::Internal;
-            }
-            Ok(r)
         }
-        [] => Err("compose: no service".to_string()),
-        _ => Err("compose: only one service at a time is supported".to_string()),
+    }
+    check_cycles(&out)?;
+    // Names: the service, its aliases and container name, for those it shares a network with.
+    let nets = |m: &Manifest| -> Vec<String> {
+        if m.networks.is_empty() {
+            vec!["default".to_string()]
+        } else {
+            m.networks.clone()
+        }
+    };
+    let snapshot: Vec<(String, Manifest)> = out
+        .iter()
+        .map(|s| (s.name.clone(), s.manifest.clone()))
+        .collect();
+    for s in &mut out {
+        let mine = nets(&s.manifest);
+        for (peer, pm) in &snapshot {
+            if peer == &s.name
+                || pm.network == Network::None
+                || !nets(pm).iter().any(|n| mine.contains(n))
+            {
+                continue;
+            }
+            let address = format!("127.77.0.{}", pm.service_index);
+            let mut names = vec![peer.clone()];
+            names.extend(pm.aliases.iter().cloned());
+            if !pm.container_name.is_empty() {
+                names.push(pm.container_name.clone());
+            }
+            for n in names {
+                s.manifest.hosts.push((n, address.clone()));
+            }
+        }
+        // The service can also reach itself by name.
+        let address = format!("127.77.0.{}", s.manifest.service_index);
+        s.manifest.hosts.push((s.name.clone(), address));
+    }
+    Ok(Project {
+        name,
+        services: out,
+    })
+}
+
+/// Start order: dependencies first. A cycle is an error.
+pub fn order(p: &Project) -> Vec<usize> {
+    let mut done: Vec<usize> = Vec::new();
+    while done.len() < p.services.len() {
+        let before = done.len();
+        for (i, s) in p.services.iter().enumerate() {
+            if done.contains(&i) {
+                continue;
+            }
+            let ready = s.manifest.depends_on.iter().all(|(d, _, _)| {
+                p.services
+                    .iter()
+                    .position(|o| &o.name == d)
+                    .is_none_or(|j| done.contains(&j))
+            });
+            if ready {
+                done.push(i);
+            }
+        }
+        if done.len() == before {
+            break;
+        }
+    }
+    done
+}
+
+fn check_cycles(services: &[Service]) -> Result<(), String> {
+    let p = Project {
+        name: String::new(),
+        services: services.to_vec(),
+    };
+    if order(&p).len() == services.len() {
+        Ok(())
+    } else {
+        Err("compose: depends_on has a cycle".to_string())
     }
 }
 

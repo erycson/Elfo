@@ -9,6 +9,7 @@
 //! reverse (real -> guest) lives only in memory: `fork` inherits it, and the addresses the guest
 //! sees (getsockname, accept, recvfrom) show its own port.
 
+use crate::section;
 use crate::tree;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,6 +21,122 @@ static PUBLISHED: Mutex<Vec<(u16, u16)>> = Mutex::new(Vec::new());
 static HOST: AtomicBool = AtomicBool::new(false);
 /// `none` and `internal`: the guest only reaches its own container.
 static CLOSED: AtomicBool = AtomicBool::new(false);
+/// The project's service network: services reach each other by name. Each service has the
+/// address `127.77.0.<n>` (n = its position, from 1); a connect to it goes to the real port
+/// that the service published in a table every container of the project can read.
+const ENTRIES: usize = 2048;
+
+#[repr(C)]
+struct Entry {
+    /// `service << 16 | guest port`; 0 is a free entry. Claimed first, then `real` is set.
+    key: std::sync::atomic::AtomicU32,
+    real: std::sync::atomic::AtomicU32,
+}
+
+struct Network {
+    service: u32,
+    frame: *const Entry,
+}
+
+// SAFETY: the shared memory is only touched through atomics and lives as long as the process.
+unsafe impl Send for Network {}
+unsafe impl Sync for Network {}
+
+static NETWORK: Mutex<Option<Network>> = Mutex::new(None);
+
+fn project_name_hash(project: &str) -> u64 {
+    project.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+        (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Joins the project's network as service number `service` (from 1); 0 means no project.
+pub fn join_project(project: &str, service: u32) {
+    if project.is_empty() || service == 0 {
+        *NETWORK.lock().expect("ports") = None;
+        return;
+    }
+    let size = (ENTRIES * size_of::<Entry>()) as u64;
+    let name = format!(r"Local\elfo-net-{:016x}", project_name_hash(project));
+    let Some((sec, _)) = section::with_name(&name, size) else {
+        return;
+    };
+    let Ok(view) = section::map(
+        &sec,
+        0,
+        size,
+        windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        None,
+    ) else {
+        return;
+    };
+    // The name exists only while a handle is open: this one stays until the process ends.
+    std::mem::forget(sec);
+    *NETWORK.lock().expect("ports") = Some(Network {
+        service,
+        frame: view.base as *const Entry,
+    });
+}
+
+fn entries(n: &Network) -> &[Entry] {
+    // SAFETY: the view holds ENTRIES entries and is never unmapped.
+    unsafe { std::slice::from_raw_parts(n.frame, ENTRIES) }
+}
+
+/// Publishes that this service's guest port `guest` is the host port `real`.
+fn publish(guest: u16, real: u16) {
+    let guard = NETWORK.lock().expect("ports");
+    let Some(n) = guard.as_ref() else { return };
+    let key = n.service << 16 | u32::from(guest);
+    for e in entries(n) {
+        let k = e.key.load(std::sync::atomic::Ordering::SeqCst);
+        if k == key
+            || (k == 0
+                && e.key
+                    .compare_exchange(
+                        0,
+                        key,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok())
+        {
+            e.real
+                .store(u32::from(real), std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+    }
+}
+
+/// Host port of service `service`'s guest port, if it is listening.
+fn lookup(service: u32, guest: u16) -> Option<u16> {
+    let guard = NETWORK.lock().expect("ports");
+    let n = guard.as_ref()?;
+    let key = service << 16 | u32::from(guest);
+    entries(n)
+        .iter()
+        .find(|e| e.key.load(std::sync::atomic::Ordering::SeqCst) == key)
+        .map(|e| e.real.load(std::sync::atomic::Ordering::SeqCst))
+        .filter(|&r| r != 0)
+        .map(|r| r as u16)
+}
+
+/// A connect to a service's address (`h` is a Windows `sockaddr_in`): the real address to use.
+/// A service that is not listening gets a port nobody listens on, so the connect is refused.
+pub fn route_to_service(h: &mut [u8]) -> bool {
+    if h.len() < 16 || h[0..2] != [2, 0] || h[4..7] != [127, 77, 0] || h[7] == 0 {
+        return false;
+    }
+    if NETWORK.lock().expect("ports").is_none() {
+        return false;
+    }
+    let guest = u16::from_be_bytes([h[2], h[3]]);
+    let real = lookup(u32::from(h[7]), guest).unwrap_or(1);
+    h[2..4].copy_from_slice(&real.to_be_bytes());
+    h[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    true
+}
+
 static GOING: Mutex<Option<HashMap<u16, u16>>> = Mutex::new(None);
 static BACK: Mutex<Option<HashMap<u16, u16>>> = Mutex::new(None);
 
@@ -91,7 +208,12 @@ pub fn to_bind(guest: u16) -> u16 {
 
 /// The `bind` succeeded: `real` is the host port the guest sees as `guest`.
 pub fn register(guest: u16, real: u16) {
-    if HOST.load(Relaxed) || guest == real {
+    if HOST.load(Relaxed) {
+        publish(guest, guest);
+        return;
+    }
+    publish(guest, real);
+    if guest == real {
         return;
     }
     if GOING

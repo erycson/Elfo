@@ -562,6 +562,8 @@ pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
         m.stop_signal = c.stop_signal;
         m.stop_grace = c.stop_grace;
         m.init = c.init;
+        m.project.clone_from(&c.project);
+        m.service_index = c.service_index;
         if c.health_off {
             m.health = None;
         } else if c.health.is_some() {
@@ -574,6 +576,35 @@ pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
     m
 }
 
+/// Reads a Compose file and interpolates `${VAR}` (process environment, then the `.env` next
+/// to the file). Returns the text and the folder the file is in.
+pub fn read_compose(path: &str) -> Result<(String, PathBuf), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let dir = Path::new(path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    // `.env` next to the Compose file, then the process environment, feed `${VAR}`.
+    let dotenv = fs::read_to_string(dir.join(".env"))
+        .map(|t| crate::compose::parse_env_file(&t))
+        .unwrap_or_default();
+    let text = crate::compose::interpolate(&text, &|k| {
+        std::env::var(k)
+            .ok()
+            .or_else(|| dotenv.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()))
+    })
+    .map_err(|e| format!("{path}: {e}"))?;
+    Ok((text, dir))
+}
+
+/// The service the run is about: the named one of a project, or the only one of the file.
+fn parse_selected(text: &str, service: Option<&str>, project: &str) -> Result<Manifest, String> {
+    match service {
+        Some(s) => crate::compose::parse_service(text, project, s),
+        None => crate::compose::parse(text),
+    }
+}
+
 /// What the `run` command line asked for, with the Compose text already read from disk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Input {
@@ -583,6 +614,9 @@ pub struct Input {
     pub compose: Option<(String, PathBuf)>,
     /// Variables from the service's `env_file`s, read by the parent (the child may not reach the disk).
     pub file_env: Vec<(String, String)>,
+    /// The service of a multi-service file (`ELFO_SERVICE`) and its project (`ELFO_PROJECT`).
+    pub service: Option<String>,
+    pub project: String,
     pub rest: Vec<String>,
 }
 
@@ -595,26 +629,14 @@ impl Input {
             image = Some(p.clone());
             rest = &rest[1..];
         }
+        let service = std::env::var("ELFO_SERVICE").ok().filter(|s| !s.is_empty());
+        let project = std::env::var("ELFO_PROJECT").unwrap_or_default();
         let mut compose = None;
         let mut file_env: Vec<(String, String)> = Vec::new();
         if rest.first().is_some_and(|p| p == "-f") {
             let c = rest.get(1).ok_or("-f needs the path of the compose file")?;
-            let text = fs::read_to_string(c).map_err(|e| format!("{c}: {e}"))?;
-            let dir = Path::new(c)
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_default();
-            // `.env` next to the Compose file, then the process environment, feed `${VAR}`.
-            let dotenv = fs::read_to_string(dir.join(".env"))
-                .map(|t| crate::compose::parse_env_file(&t))
-                .unwrap_or_default();
-            let text = crate::compose::interpolate(&text, &|k| {
-                std::env::var(k)
-                    .ok()
-                    .or_else(|| dotenv.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()))
-            })
-            .map_err(|e| format!("{c}: {e}"))?;
-            let parsed = crate::compose::parse(&text)?;
+            let (text, dir) = read_compose(c)?;
+            let parsed = parse_selected(&text, service.as_deref(), &project)?;
             for (path, required) in &parsed.env_files {
                 match fs::read_to_string(dir.join(path)) {
                     Ok(t) => file_env.extend(crate::compose::parse_env_file(&t)),
@@ -629,6 +651,8 @@ impl Input {
             image,
             compose,
             file_env,
+            service,
+            project,
             rest: rest.to_vec(),
         })
     }
@@ -638,7 +662,7 @@ impl Input {
         let Some((text, dir)) = &self.compose else {
             return Ok(None);
         };
-        let mut m = crate::compose::parse(text)?;
+        let mut m = parse_selected(text, self.service.as_deref(), &self.project)?;
         // `env_file` values first; `environment` wins.
         let mut env = self.file_env.clone();
         for (k, v) in std::mem::take(&mut m.env) {
@@ -689,6 +713,8 @@ impl Input {
             "compose": text,
             "dir": dir,
             "file_env": self.file_env,
+            "service": self.service,
+            "project": self.project,
             "rest": self.rest,
         })
         .to_string()
@@ -700,6 +726,8 @@ impl Input {
         Ok(Input {
             image: text("image"),
             compose: text("compose").map(|t| (t, PathBuf::from(text("dir").unwrap_or_default()))),
+            service: text("service"),
+            project: text("project").unwrap_or_default(),
             file_env: v["file_env"]
                 .as_array()
                 .map(|a| {

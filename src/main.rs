@@ -22,6 +22,7 @@ mod neighbors;
 mod ports;
 mod process;
 mod procfs;
+mod project;
 mod ram;
 mod registry;
 mod regs;
@@ -58,6 +59,9 @@ fn main() {
     // `build` and `run` are subcommands only when the first argument is not a file.
     if program == "build" && !Path::new(program).is_file() {
         exit(command_build(&args[1..]));
+    }
+    if program == "compose" && !Path::new(program).is_file() {
+        exit(project::command(&args[1..]));
     }
     if let ("ps" | "inspect" | "stop", false) = (program.as_str(), Path::new(program).is_file()) {
         exit(match (program.as_str(), &args[1..]) {

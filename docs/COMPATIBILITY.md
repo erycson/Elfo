@@ -12,7 +12,7 @@ Elfo is a loader, so the command is `loader`; the Docker commands below map onto
 
 - [x] `services` (one service)
 - [ ] `services` (many services, one project)
-- [x] `networks` (`internal`), [ ] `networks` (many, per-service membership, aliases)
+- [x] `networks` (`internal`, several, per-service membership, aliases)
 - [ ] `volumes` (named volumes, `external`, `name`)
 - [ ] `configs`, `secrets` (file / environment / content sources)
 - [ ] `name` (project name), `include`, `x-*` extensions, YAML anchors/merge keys
@@ -25,16 +25,18 @@ Elfo is a loader, so the command is `loader`; the Docker commands below map onto
 
 Identity and process
 - [x] image, command, entrypoint, working_dir, user, environment, restart, healthcheck
-- [ ] env_file, container_name, hostname, domainname, labels, init, stop_signal, stop_grace_period
+- [x] env_file, container_name, hostname, domainname, labels, stop_signal, stop_grace_period; `init` accepted with a warning
 - [ ] build (context, dockerfile, dockerfile_inline, args, target, no_cache, tags, labels, ...)
-- [ ] pull_policy, platform, scale, deploy.replicas, depends_on (all conditions), attach
+- [ ] pull_policy, platform, scale, deploy.replicas, attach
+- [x] depends_on (started, healthy, completed_successfully)
 - [ ] lifecycle hooks: post_start, pre_stop
 - [n/a] tty, stdin_open (no terminal device yet: accepted, warned), runtime, gpus, use_api_socket
 
 Networking
 - [x] ports (short/long), network_mode none|host|bridge, networks (internal)
-- [ ] networks (several, aliases), service-name DNS between services, network_mode service:<x>
-- [ ] expose, extra_hosts, dns, dns_search, dns_opt, links, external_links
+- [x] networks (several, aliases), service-name resolution between services (`/etc/hosts` + virtual IPs 127.77.0.n),
+- [ ] network_mode service:<x>
+- [x] extra_hosts, dns, dns_search; [ ] expose, dns_opt, links, external_links
 - [n/a] mac_address, ipc, pid, uts, cgroup, userns_mode, isolation (no kernel namespaces)
 
 Storage
@@ -90,3 +92,5 @@ Volumes, networks, system
       VOLUME, USER, WORKDIR, SHELL, STOPSIGNAL, HEALTHCHECK, multi-stage
 - [ ] ADD URL / git, COPY --chown/--chmod/--link/--exclude, RUN --mount, heredocs, ONBUILD effect,
       .dockerignore completeness, parser directives, predefined ARGs (TARGETARCH, ...)
+
+- [x] `compose up [-d] [--abort-on-container-exit]`, `down`, `stop`, `restart`, `ps`, `logs [-f] [--tail]`, `config`, `-f`, `-p`

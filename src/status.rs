@@ -82,8 +82,15 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
     if let Some(g) = m.stop_grace {
         f.insert("stop_grace".into(), g.to_string());
     }
+    let service = std::env::var("ELFO_SERVICE").unwrap_or_default();
     if !m.container_name.is_empty() {
         f.insert("name".into(), m.container_name.clone());
+    } else if !m.project.is_empty() && !service.is_empty() {
+        f.insert("name".into(), format!("{}-{service}-1", m.project));
+    }
+    if !m.project.is_empty() {
+        f.insert("project".into(), m.project.clone());
+        f.insert("service".into(), service);
     }
     for (k, v) in &m.labels {
         f.insert(format!("label.{k}"), v.clone());
@@ -95,6 +102,11 @@ pub fn set(id: u32, key: &str, value: &str) {
     let mut f = read_fields(&file(id));
     f.insert(key.to_string(), value.to_string());
     write_fields(&file(id), &f);
+}
+
+/// A field of the registry joined with the health the container wrote.
+pub fn field(id: u32, key: &str) -> Option<String> {
+    merged(id).remove(key)
 }
 
 pub fn get(id: u32, key: &str) -> Option<String> {
@@ -181,7 +193,7 @@ fn since(started: u64) -> String {
 }
 
 pub fn ps() -> i32 {
-    println!("{:<10} {:<28} STATUS", "CONTAINER", "IMAGE");
+    println!("{:<10} {:<28} {:<28} STATUS", "CONTAINER", "NAME", "IMAGE");
     for (id, f) in list() {
         let up = f
             .get("started")
@@ -191,7 +203,8 @@ pub fn ps() -> i32 {
             .get("health")
             .map_or_else(String::new, |h| format!(" ({h})"));
         println!(
-            "{id:<10} {:<28} Up {up}{health}",
+            "{id:<10} {:<28} {:<28} Up {up}{health}",
+            f.get("name").map_or("", String::as_str),
             f.get("image").map_or("", String::as_str)
         );
     }
@@ -199,7 +212,7 @@ pub fn ps() -> i32 {
 }
 
 pub fn inspect(id: &str) -> i32 {
-    let Some(id) = id.parse::<u32>().ok().filter(|&i| alive(i)) else {
+    let Some(id) = resolve(id) else {
         eprintln!("[loader] no such container: {id}");
         return 1;
     };
@@ -210,11 +223,27 @@ pub fn inspect(id: &str) -> i32 {
 }
 
 /// `docker stop`: SIGTERM, then SIGKILL after the grace period (10 s).
-pub fn stop(id: &str) -> i32 {
-    let Some(id) = id.parse::<u32>().ok().filter(|&i| alive(i)) else {
-        eprintln!("[loader] no such container: {id}");
+pub fn stop(name: &str) -> i32 {
+    let Some(id) = resolve(name) else {
+        eprintln!("[loader] no such container: {name}");
         return 1;
     };
+    stop_id(id)
+}
+
+/// Id of a running container given its id or its name.
+pub fn resolve(name: &str) -> Option<u32> {
+    if let Some(id) = name.parse::<u32>().ok().filter(|&i| alive(i)) {
+        return Some(id);
+    }
+    list()
+        .into_iter()
+        .find(|(_, f)| f.get("name").is_some_and(|n| n == name))
+        .map(|(id, _)| id)
+}
+
+/// Stops a container: signal, grace period, then a hard kill.
+pub fn stop_id(id: u32) -> i32 {
     // The supervisor must not bring it back.
     set(id, "stopped", "1");
     if let Some(d) = get(id, "ctl_dir") {

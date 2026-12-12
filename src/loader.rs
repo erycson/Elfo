@@ -159,6 +159,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     files::init(PathBuf::from("."), &["/".to_string()]);
     img.mount(m)?;
     crate::ports::start(&m.ports, m.network);
+    crate::ports::join_project(&m.project, m.service_index);
     files::etc::configure(&m.hosts, &m.dns, &m.dns_search, &m.hostname);
     crate::sysv::init_uts(false, &m.hostname);
     crate::sysv::init_uts(true, &m.domainname);

@@ -556,7 +556,8 @@ impl Socket {
         };
         let start = Instant::now();
         loop {
-            if self.probe(wants, 10) != 0 {
+            // Outside the gate: a fork in another thread must not wait for this poll.
+            if crate::threads::run_blocking(|| self.probe(wants, 10)) != 0 {
                 return Ok(());
             }
             if signals::delivery() {
@@ -726,6 +727,9 @@ impl Socket {
         if self.domain != AF_UNIX {
             let mut h = to_host(end, self.domain)?;
             crate::ports::allow_destination(&h)?;
+            if self.map_ports() && crate::ports::route_to_service(&mut h) {
+                return Ok(h);
+            }
             if self.map_ports() && crate::ports::is_local(&h) {
                 let p = u16::from_be_bytes([h[2], h[3]]);
                 h[2..4].copy_from_slice(&crate::ports::for_connection(p).to_be_bytes());
