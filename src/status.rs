@@ -102,10 +102,17 @@ pub fn register(image: &str, restart: &str) {
     f.insert("image".into(), image.to_string());
     f.insert("started".into(), now().to_string());
     f.insert("restart".into(), restart.to_string());
-    f.insert(
-        "ctl_dir".into(),
-        std::env::temp_dir().to_string_lossy().into_owned(),
-    );
+    // Under the sandbox the folder is the guest's own and the sandbox publishes it; announcing
+    // the host's one first would send an early `exec` or `stop` to a place nobody reads.
+    if !matches!(
+        crate::sandbox::image_mode(),
+        crate::sandbox::Mode::AppContainer
+    ) {
+        f.insert(
+            "ctl_dir".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        );
+    }
     write_fields(&file(id), &f);
 }
 

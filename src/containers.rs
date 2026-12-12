@@ -262,18 +262,21 @@ pub fn start(name: &str, hide_console: bool) -> Result<Child, String> {
 }
 
 /// Detached services must not keep the caller's pipes open (its `output()` would wait for them).
+/// Besides the standard handles, every inheritable handle of this process stops being so: a
+/// process created by another thread of the caller (a parallel test, a script) may have passed us
+/// the write end of somebody else's pipe, and the long-lived service would hold it until it ends.
 pub fn not_inheritable() {
-    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-    use windows_sys::Win32::System::Console::{
-        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
     };
-    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: standard handles of this process; clearing the flag changes only inheritance.
-        unsafe {
-            let h = GetStdHandle(which);
-            if !h.is_null() {
-                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-            }
+    // Handle values are multiples of four; a process of this kind has far fewer than this.
+    for value in (4usize..0x8000).step_by(4) {
+        let h = value as HANDLE;
+        let mut flags = 0u32;
+        // SAFETY: a plain query; a value that is not a handle only makes it fail.
+        if unsafe { GetHandleInformation(h, &mut flags) } != 0 && flags & HANDLE_FLAG_INHERIT != 0 {
+            // SAFETY: clearing the flag changes only whether children inherit the handle.
+            unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
         }
     }
 }

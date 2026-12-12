@@ -1320,7 +1320,16 @@ impl Pending {
 /// Sends a request to the running container `name` (`input` goes in first, for `-i` and `cp`).
 fn ask(name: &str, req: serde_json::Value, input: Option<&[u8]>) -> Result<Pending, String> {
     let pid = c::running(name).ok_or_else(|| format!("container {name} is not running"))?;
-    let dir = status::get(pid, "ctl_dir")
+    // The container publishes its control folder a moment after it is registered.
+    let mut dir = status::get(pid, "ctl_dir");
+    for _ in 0..200 {
+        if dir.is_some() || c::running(name) != Some(pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        dir = status::get(pid, "ctl_dir");
+    }
+    let dir = dir
         .map(PathBuf::from)
         .ok_or("the container has no control channel")?;
     let n = std::time::SystemTime::now()
