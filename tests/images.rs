@@ -217,3 +217,188 @@ fn commit_keeps_the_files_of_the_container() {
         "me [echo x]"
     );
 }
+
+#[test]
+fn build_flags_labels_tags_output_and_contexts() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (home, ctx) = (folder("home-bf"), folder("ctx-bf"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nARG V=none\nLABEL v=$V\nCOPY busybox /bin/busybox\nCOPY --from=extra /note.txt /note.txt\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    let extra = folder("extra-bf");
+    std::fs::write(extra.join("note.txt"), "named context").expect("write");
+    let c = ctx.to_str().expect("utf8");
+    let iid = ctx.join("iid");
+    let o = elfo(
+        &home,
+        &[
+            "build",
+            "-q",
+            "-t",
+            "one:1",
+            "--tag",
+            "two:2",
+            "--build-arg",
+            "V=7",
+            "--label",
+            "extra=yes",
+            "--build-context",
+            &format!("extra={}", extra.display()),
+            "--pull",
+            "--no-cache",
+            "--network",
+            "none",
+            "--platform",
+            "linux/amd64",
+            "--iidfile",
+            iid.to_str().expect("utf8"),
+            c,
+        ],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let id = out(&o).trim().to_string();
+    assert!(id.starts_with("sha256:"), "{id}");
+    assert_eq!(std::fs::read_to_string(&iid).expect("iidfile"), id);
+    assert_eq!(ok(&home, &["images", "-q"]).lines().count(), 2);
+    let l = ok(
+        &home,
+        &["image", "inspect", "-f", "{{json .Config.Labels}}", "two:2"],
+    );
+    assert_eq!(l.trim(), "{\"v\":\"7\",\"extra\":\"yes\"}");
+    assert_eq!(
+        ok(&home, &["run", "--rm", "one:1", "cat", "/note.txt"]).trim(),
+        "named context"
+    );
+
+    // Other architectures and unknown flags fail clearly.
+    let o = elfo(&home, &["build", "--platform", "linux/arm64", "-t", "x", c]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("linux/amd64"));
+    let o = elfo(&home, &["build", "--bogus", "-t", "x", c]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unknown flag"));
+
+    // The result as a tar and as a folder; `image build` and `buildx build` are the same command.
+    let t = ctx.join("o.tar");
+    ok(
+        &home,
+        &[
+            "image",
+            "build",
+            "-o",
+            t.to_str().expect("utf8"),
+            "--build-context",
+            &format!("extra={}", extra.display()),
+            c,
+        ],
+    );
+    assert!(t.is_file());
+    let dir = ctx.join("rootfs");
+    ok(
+        &home,
+        &[
+            "buildx",
+            "build",
+            "-o",
+            &format!("type=local,dest={}", dir.display()),
+            "--build-context",
+            &format!("extra={}", extra.display()),
+            c,
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("note.txt")).expect("note"),
+        "named context"
+    );
+
+    // A tar file as the context.
+    let mut raw = Vec::new();
+    {
+        let mut b = tar::Builder::new(&mut raw);
+        for (name, data) in [
+            ("Dockerfile", &b"FROM scratch\nCOPY a /a\n"[..]),
+            ("a", &b"A"[..]),
+        ] {
+            let mut h = tar::Header::new_ustar();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_uid(0);
+            h.set_gid(0);
+            h.set_mtime(0);
+            h.set_cksum();
+            b.append_data(&mut h, name, data).expect("append");
+        }
+        b.finish().expect("finish");
+    }
+    let tc = ctx.join("ctx.tar");
+    std::fs::write(&tc, raw).expect("write");
+    ok(
+        &home,
+        &["build", "-t", "fromtar", tc.to_str().expect("utf8")],
+    );
+    assert!(ok(&home, &["images", "fromtar"]).contains("fromtar"));
+}
+
+#[test]
+fn dockerfile_heredoc_secret_chmod_exclude() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (home, ctx) = (folder("home-df"), folder("ctx-df"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::create_dir_all(ctx.join("d")).expect("dir");
+    std::fs::write(ctx.join("d/keep.txt"), "k").expect("write");
+    std::fs::write(ctx.join("d/skip.log"), "s").expect("write");
+    std::fs::write(
+        ctx.join("pw.txt"),
+        "s3cret
+",
+    )
+    .expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "# syntax=docker/dockerfile:1\nFROM scratch\nCOPY --chmod=755 busybox /bin/busybox\nCOPY --exclude=*.log d /d\nCOPY <<EOF /hello.txt\nhi $TARGETARCH\nEOF\nARG TARGETARCH
+SHELL [\"/bin/busybox\", \"sh\", \"-c\"]\nRUN --mount=type=secret,id=pw while read l; do echo $l; done < /run/secrets/pw > /seen.txt\nRUN <<EOF\necho one > /one.txt\necho two >> /one.txt\nEOF\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    let pw = ctx.join("pw.txt");
+    let o = elfo(
+        &home,
+        &[
+            "build",
+            "-t",
+            "df:1",
+            "--secret",
+            &format!("id=pw,src={}", pw.display()),
+            ctx.to_str().expect("utf8"),
+        ],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    assert_eq!(
+        ok(&home, &["run", "--rm", "df:1", "cat", "/seen.txt"]),
+        "s3cret
+"
+    );
+    assert_eq!(
+        ok(&home, &["run", "--rm", "df:1", "cat", "/one.txt"]),
+        "one\ntwo\n"
+    );
+    assert_eq!(
+        ok(&home, &["run", "--rm", "df:1", "cat", "/hello.txt"]).trim(),
+        "hi amd64"
+    );
+    assert_eq!(
+        ok(&home, &["run", "--rm", "df:1", "ls", "/d"]).trim(),
+        "keep.txt"
+    );
+    let o = elfo(&home, &["run", "--rm", "df:1", "ls", "/run/secrets"]);
+    assert!(
+        !o.status.success() || !out(&o).contains("pw"),
+        "the secret stayed in the image"
+    );
+}

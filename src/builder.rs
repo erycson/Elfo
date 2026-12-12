@@ -1,0 +1,531 @@
+//! `docker build` (and `image build`, `buildx build`): flags, contexts (folder, tar from a file,
+//! `-` or a URL, git repository), and where the result goes.
+
+use crate::{dockerfile, image, store, tar};
+use std::path::{Path, PathBuf};
+
+/// Options that take a value (the next word, or `=value`).
+pub const VALUE_FLAGS: &[&str] = &[
+    "-t",
+    "--tag",
+    "-f",
+    "--file",
+    "-o",
+    "--output",
+    "--target",
+    "--build-arg",
+    "--label",
+    "--platform",
+    "--secret",
+    "--ssh",
+    "--progress",
+    "--network",
+    "--add-host",
+    "--iidfile",
+    "--cache-from",
+    "--cache-to",
+    "--build-context",
+    "--shm-size",
+    "--ulimit",
+    "-m",
+    "--memory",
+    "--memory-swap",
+    "--cpu-period",
+    "--cpu-quota",
+    "--cpu-shares",
+    "--cpuset-cpus",
+    "--cpuset-mems",
+    "--cgroup-parent",
+    "--isolation",
+    "--security-opt",
+    "--no-cache-filter",
+    "--provenance",
+    "--sbom",
+    "--builder",
+    "--attest",
+    "--metadata-file",
+    "--call",
+];
+
+/// Options that stand alone.
+const SWITCHES: &[&str] = &[
+    "--no-cache",
+    "--pull",
+    "-q",
+    "--quiet",
+    "--rm",
+    "--force-rm",
+    "--compress",
+    "--squash",
+    "--load",
+    "--push",
+    "--disable-content-trust",
+    "--check",
+    "-D",
+    "--debug",
+];
+
+/// Options that are accepted and have nothing to act on here; named in a warning.
+const IGNORED: &[&str] = &[
+    "--network",
+    "--add-host",
+    "--ssh",
+    "--cache-from",
+    "--cache-to",
+    "--shm-size",
+    "--ulimit",
+    "-m",
+    "--memory",
+    "--memory-swap",
+    "--cpu-period",
+    "--cpu-quota",
+    "--cpu-shares",
+    "--cpuset-cpus",
+    "--cpuset-mems",
+    "--cgroup-parent",
+    "--isolation",
+    "--security-opt",
+    "--squash",
+    "--compress",
+    "--provenance",
+    "--sbom",
+    "--attest",
+    "--builder",
+    "--call",
+    "--no-cache-filter",
+];
+
+#[derive(Default)]
+struct Options {
+    tags: Vec<String>,
+    file: Option<String>,
+    outputs: Vec<String>,
+    target: Option<String>,
+    args: Vec<(String, String)>,
+    labels: Vec<(String, String)>,
+    secrets: Vec<(String, PathBuf)>,
+    iidfile: Option<String>,
+    pull: bool,
+    quiet: bool,
+    push: bool,
+    contexts: Vec<(String, String)>,
+    context: Option<String>,
+}
+
+fn parse(a: &[String]) -> Result<Options, String> {
+    let mut o = Options::default();
+    let mut warned: Vec<String> = Vec::new();
+    let mut it = a.iter();
+    while let Some(x) = it.next() {
+        let (key, inline) = match x.split_once('=') {
+            Some((k, v)) if x.starts_with("--") => (k, Some(v.to_string())),
+            _ => (x.as_str(), None),
+        };
+        if VALUE_FLAGS.contains(&key) {
+            let v = match inline {
+                Some(v) => v,
+                None => it.next().cloned().ok_or(format!("{key} needs a value"))?,
+            };
+            match key {
+                "-t" | "--tag" => o.tags.push(v),
+                "-f" | "--file" => o.file = Some(v),
+                "-o" | "--output" => o.outputs.push(v),
+                "--target" => o.target = Some(v),
+                "--build-arg" => {
+                    let (k, val) = match v.split_once('=') {
+                        Some((k, val)) => (k.to_string(), val.to_string()),
+                        None => (v.clone(), std::env::var(&v).unwrap_or_default()),
+                    };
+                    o.args.push((k, val));
+                }
+                "--label" => {
+                    let (k, val) = v.split_once('=').unwrap_or((&v, ""));
+                    o.labels.push((k.to_string(), val.to_string()));
+                }
+                "--platform" => {
+                    for p in v.split(',') {
+                        let ok = matches!(
+                            p,
+                            "linux/amd64"
+                                | "linux/x86_64"
+                                | "linux/amd64/v2"
+                                | "linux/amd64/v3"
+                                | "linux/amd64/v4"
+                        );
+                        if !ok {
+                            return Err(format!(
+                                "--platform {p}: only linux/amd64 can run here (Elfo runs x86-64 Linux programs)"
+                            ));
+                        }
+                    }
+                }
+                "--secret" => {
+                    let mut id = String::new();
+                    let mut src = String::new();
+                    for part in v.split(',') {
+                        match part.split_once('=') {
+                            Some(("id", x)) => id = x.to_string(),
+                            Some(("src" | "source", x)) => src = x.to_string(),
+                            Some(("env", x)) => src = format!("env:{x}"),
+                            _ => {}
+                        }
+                    }
+                    if id.is_empty() {
+                        return Err(format!("--secret {v}: needs id=NAME"));
+                    }
+                    if src.is_empty() {
+                        src = id.clone();
+                    }
+                    o.secrets.push((id, PathBuf::from(src)));
+                }
+                "--iidfile" => o.iidfile = Some(v),
+                "--build-context" => {
+                    let (k, val) = v
+                        .split_once('=')
+                        .ok_or(format!("--build-context {v}: needs name=path"))?;
+                    o.contexts.push((k.to_string(), val.to_string()));
+                }
+                "--progress"
+                    if !matches!(v.as_str(), "auto" | "plain" | "tty" | "quiet" | "rawjson") =>
+                {
+                    return Err(format!("--progress {v}: invalid"));
+                }
+                _ => {}
+            }
+            if IGNORED.contains(&key) && !warned.iter().any(|w| w == key) {
+                warned.push(key.to_string());
+            }
+        } else if SWITCHES.contains(&key) {
+            match key {
+                "--pull" => o.pull = true,
+                "-q" | "--quiet" => o.quiet = true,
+                "--push" => o.push = true,
+                _ => {}
+            }
+            if IGNORED.contains(&key) && !warned.iter().any(|w| w == key) {
+                warned.push(key.to_string());
+            }
+        } else if x.starts_with('-') && x != "-" {
+            return Err(format!("unknown flag: {x}"));
+        } else if o.context.is_none() {
+            o.context = Some(x.clone());
+        } else {
+            return Err(format!("unexpected argument: {x}"));
+        }
+    }
+    if !warned.is_empty() && !o.quiet {
+        eprintln!(
+            "[loader] warning: {} accepted and ignored: the build runs inside Elfo, with no network, cgroup or cache of its own to configure",
+            warned.join(", ")
+        );
+    }
+    Ok(o)
+}
+
+/// Writes the files of a tar under `dest` (no path may leave it).
+fn extract(items: &[tar::Item], dest: &Path) -> Result<(), String> {
+    for i in items {
+        let rel = i.path.trim_start_matches("./").trim_end_matches('/');
+        if rel.is_empty() || rel.split('/').any(|p| p == "..") {
+            continue;
+        }
+        let to = dest.join(rel);
+        match i.kind {
+            tar::DIR => {
+                std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?
+            }
+            tar::FILE => {
+                if let Some(p) = to.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+                std::fs::write(&to, &i.data).map_err(|e| format!("{}: {e}", to.display()))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A scratch folder under the store, removed by the caller.
+fn scratch(tag: &str) -> Result<PathBuf, String> {
+    let p = store::home()
+        .join("tmp")
+        .join(format!("{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(p)
+}
+
+/// The folder a context stands for: a path, `-` (tar on stdin), an http(s) tarball or a git URL.
+/// The second value is a scratch folder to remove afterwards.
+pub fn context_dir(ctx: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let is_git = ctx.starts_with("git@")
+        || ctx.starts_with("git://")
+        || ctx.starts_with("github.com/")
+        || ((ctx.starts_with("http://") || ctx.starts_with("https://")) && (ctx.contains(".git")));
+    if is_git {
+        let (url, branch) = ctx.split_once('#').unwrap_or((ctx, ""));
+        let url = if url.starts_with("github.com/") {
+            format!("https://{url}")
+        } else {
+            url.to_string()
+        };
+        let dir = scratch("git")?;
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["clone", "--depth", "1"]);
+        let (rev, sub) = branch.split_once(':').unwrap_or((branch, ""));
+        if !rev.is_empty() {
+            cmd.args(["--branch", rev]);
+        }
+        let st = cmd
+            .arg(&url)
+            .arg(&dir)
+            .status()
+            .map_err(|e| format!("git is needed for a git context: {e}"))?;
+        if !st.success() {
+            return Err(format!("git clone {url} failed"));
+        }
+        let root = if sub.is_empty() {
+            dir.clone()
+        } else {
+            dir.join(sub)
+        };
+        return Ok((root, Some(dir)));
+    }
+    if ctx == "-" || ctx.starts_with("http://") || ctx.starts_with("https://") {
+        let raw = if ctx == "-" {
+            let mut b = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut b).map_err(|e| e.to_string())?;
+            b
+        } else {
+            crate::registry::fetch(ctx)?
+        };
+        let raw = image::decompress(&raw)?;
+        let items =
+            tar::read(&raw).map_err(|e| format!("the context is not a tar archive: {e}"))?;
+        let dir = scratch("ctx")?;
+        extract(&items, &dir)?;
+        return Ok((dir.clone(), Some(dir)));
+    }
+    let p = PathBuf::from(ctx);
+    if p.is_file() {
+        // A tar file as the context.
+        let raw = image::decompress(&std::fs::read(&p).map_err(|e| format!("{ctx}: {e}"))?)?;
+        let items =
+            tar::read(&raw).map_err(|e| format!("{ctx}: not a folder or a tar archive: {e}"))?;
+        let dir = scratch("ctx")?;
+        extract(&items, &dir)?;
+        return Ok((dir.clone(), Some(dir)));
+    }
+    if !p.is_dir() {
+        return Err(format!(
+            "unable to prepare context: path \"{ctx}\" not found"
+        ));
+    }
+    Ok((p, None))
+}
+
+/// `local` output: the files of the final image in a folder.
+fn write_local(image_tar: &[u8], dest: &Path) -> Result<(), String> {
+    let img = image::read_bytes(image_tar)?;
+    for n in &img.inputs {
+        let to = dest.join(n.path.trim_start_matches('/'));
+        match n.mode & crate::files::S_IFMT {
+            crate::files::S_IFDIR => {
+                std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?
+            }
+            crate::files::S_IFREG => {
+                if let Some(p) = to.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+                std::fs::write(&to, &n.data).map_err(|e| format!("{}: {e}", to.display()))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn command(a: &[String]) -> i32 {
+    match run(a) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[loader] {e}");
+            1
+        }
+    }
+}
+
+fn run(a: &[String]) -> Result<(), String> {
+    let o = parse(a)?;
+    let Some(context) = o.context.clone() else {
+        return Err("\"build\" requires exactly 1 argument: PATH | URL | -".into());
+    };
+    let mut outputs: Vec<(String, String)> = Vec::new(); // (type, dest)
+    for out in &o.outputs {
+        if out.contains("type=") {
+            let mut kind = String::new();
+            let mut dest = String::new();
+            for part in out.split(',') {
+                match part.split_once('=') {
+                    Some(("type", v)) => kind = v.to_string(),
+                    Some(("dest", v)) => dest = v.to_string(),
+                    _ => {}
+                }
+            }
+            outputs.push((kind, dest));
+        } else if out.ends_with(".tar") || Path::new(out).extension().is_some() {
+            outputs.push(("tar".into(), out.clone()));
+        } else {
+            outputs.push(("local".into(), out.clone()));
+        }
+    }
+    let to_store = outputs.is_empty() || outputs.iter().any(|(k, _)| k == "docker" || k == "image");
+    if o.tags.is_empty() && outputs.is_empty() {
+        return Err("build needs -t name or -o output".into());
+    }
+    let (ctx, temp) = context_dir(&context)?;
+    let result = (|| {
+        let text = match o.file.as_deref() {
+            Some("-") => {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+                    .map_err(|e| e.to_string())?;
+                s
+            }
+            Some(f) => {
+                let p = Path::new(f);
+                let p = if p.is_file() || p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    ctx.join(f)
+                };
+                std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?
+            }
+            None => {
+                let p = ["Dockerfile", "dockerfile"]
+                    .iter()
+                    .map(|n| ctx.join(n))
+                    .find(|p| p.is_file())
+                    .unwrap_or_else(|| ctx.join("Dockerfile"));
+                std::fs::read_to_string(&p)
+                    .map_err(|e| format!("failed to read dockerfile: {}: {e}", p.display()))?
+            }
+        };
+        // Secrets read from the environment (`env=NAME`) become files for the build.
+        let mut secrets = Vec::new();
+        for (id, src) in &o.secrets {
+            if let Some(var) = src.to_str().and_then(|s| s.strip_prefix("env:")) {
+                let v = std::env::var(var)
+                    .map_err(|_| format!("--secret {id}: variable {var} is not set"))?;
+                let f = scratch("secret")?.join(id);
+                std::fs::write(&f, v).map_err(|e| e.to_string())?;
+                secrets.push((id.clone(), f));
+            } else {
+                if !src.is_file() {
+                    return Err(format!("--secret {id}: {} is not a file", src.display()));
+                }
+                secrets.push((id.clone(), src.clone()));
+            }
+        }
+        let main_name = o.tags.first().map(|t| store::name_full(t));
+        let tar = dockerfile::build(
+            &dockerfile::Request {
+                text: &text,
+                context: &ctx,
+                args: o.args.clone(),
+                target: o.target.clone(),
+                labels: o.labels.clone(),
+                pull: o.pull,
+                secrets,
+                contexts: o.contexts.clone(),
+            },
+            main_name.as_deref(),
+        )?;
+        let id = image::read_bytes(&tar)?.id;
+        if to_store {
+            for t in &o.tags {
+                store::keep(t, &tar)?;
+            }
+        }
+        for (kind, dest) in &outputs {
+            match kind.as_str() {
+                "tar" | "oci" => {
+                    if dest.is_empty() || dest == "-" {
+                        std::io::Write::write_all(&mut std::io::stdout(), &tar)
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        std::fs::write(dest, &tar).map_err(|e| format!("{dest}: {e}"))?;
+                    }
+                }
+                "local" => {
+                    let d = if dest.is_empty() { "." } else { dest };
+                    std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
+                    write_local(&tar, Path::new(d))?;
+                }
+                "docker" | "image" => {}
+                other => {
+                    return Err(format!(
+                        "--output type={other}: not supported (tar, local, docker, image)"
+                    ));
+                }
+            }
+        }
+        if let Some(f) = &o.iidfile {
+            std::fs::write(f, format!("sha256:{id}")).map_err(|e| format!("{f}: {e}"))?;
+        }
+        if o.quiet {
+            println!("sha256:{id}");
+        } else {
+            eprintln!("[loader] writing image sha256:{id}");
+            for t in &o.tags {
+                eprintln!("[loader] naming to {}", store::name_full(t));
+            }
+        }
+        if o.push {
+            for t in &o.tags {
+                crate::registry::push(t)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Some(t) = temp {
+        let _ = std::fs::remove_dir_all(t);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn flags_are_parsed_like_docker() {
+        let o = parse(&s(&[
+            "-t",
+            "a:1",
+            "--tag=b",
+            "--build-arg",
+            "K=V",
+            "--label",
+            "x=y",
+            "--pull",
+            "-q",
+            "--no-cache",
+            ".",
+        ]))
+        .unwrap();
+        assert_eq!(o.tags, ["a:1", "b"]);
+        assert_eq!(o.args, [("K".to_string(), "V".to_string())]);
+        assert_eq!(o.labels, [("x".to_string(), "y".to_string())]);
+        assert!(o.pull && o.quiet);
+        assert_eq!(o.context.as_deref(), Some("."));
+        assert!(parse(&s(&["--platform", "linux/arm64", "."])).is_err());
+        assert!(parse(&s(&["--nope", "."])).is_err());
+        assert!(parse(&s(&["a", "b"])).is_err());
+    }
+}

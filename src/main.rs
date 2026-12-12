@@ -2,6 +2,7 @@
 //! Usage: `loader <program> [arguments...]`. Enable tracing with `LOADER_TRACE=1`.
 
 mod alu;
+mod builder;
 mod cli;
 mod compose;
 mod containers;
@@ -57,12 +58,14 @@ use std::process::exit;
 
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
-    let Some(program) = args.first() else {
+    if args.is_empty() {
         eprintln!(
             "usage: loader <program> [args...] | build <rootfs> <compose.yml> -o <image> | run <image> [-f compose.yml] [args...]"
         );
         exit(2);
-    };
+    }
+    normalize(&mut args);
+    let program = &args[0];
     // `build` and `run` are subcommands only when the first argument is not a file.
     if program == "build" && !Path::new(program).is_file() {
         exit(command_build(&args[1..]));
@@ -150,28 +153,31 @@ fn main() {
 
 /// `load <tar> [-t name]`, `pull <name>` e `images`.
 /// The container commands (`docker ps`, `docker stop`, ...). `None`: not one of them.
+/// `docker image ls`, `container rm`, `buildx build`...: the same commands under their short names.
+fn normalize(args: &mut Vec<String>) {
+    if Path::new(&args[0]).is_file() || args.len() < 2 {
+        return;
+    }
+    let sub = args[1].as_str();
+    let mapped = match (args[0].as_str(), sub) {
+        ("image", "ls" | "list") => "images",
+        ("image", "remove" | "rm") => "rmi",
+        ("image", "inspect") => "image-inspect",
+        ("image", "prune") => "image-prune",
+        ("image", s) if !matches!(s, "images") => s,
+        ("container", "ls" | "list") => "ps",
+        ("container", "remove") => "rm",
+        ("container", s) => s,
+        ("buildx" | "builder", "build") => "build",
+        ("builder" | "buildx", "prune") => "builder-prune",
+        _ => return,
+    }
+    .to_string();
+    args.remove(0);
+    args[0] = mapped;
+}
+
 fn engine_command(program: &str, a: &[String]) -> Option<i32> {
-    let (program, a): (&str, &[String]) = match (program, a.first()) {
-        ("image", Some(sub)) => (
-            match sub.as_str() {
-                "ls" | "list" => "images",
-                "remove" | "rm" => "rmi",
-                "inspect" => "image-inspect",
-                "prune" => "image-prune",
-                s => s,
-            },
-            &a[1..],
-        ),
-        ("container", Some(sub)) => (
-            match sub.as_str() {
-                "ls" | "list" => "ps",
-                "remove" => "rm",
-                s => s,
-            },
-            &a[1..],
-        ),
-        (p, _) => (p, a),
-    };
     Some(match program {
         "exec" => engine::exec(a),
         "attach" => engine::attach(a),
@@ -210,6 +216,10 @@ fn engine_command(program: &str, a: &[String]) -> Option<i32> {
         "search" => images::search(a),
         "image-inspect" => images::inspect(a),
         "image-prune" => images::prune(a),
+        "builder-prune" => {
+            println!("Total:	0B");
+            0
+        }
         _ => return None,
     })
 }
@@ -254,77 +264,6 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
     }
 }
 
-/// `build -t name [-f Dockerfile] [-o output] [--build-arg K=V] [--target stage] <context>`.
-fn command_dockerfile(a: &[String]) -> i32 {
-    let (mut name, mut file, mut output, mut target) = (None, None, None, None);
-    let mut args = Vec::new();
-    let mut context = None;
-    let mut it = a.iter();
-    while let Some(x) = it.next() {
-        let mut value = |n: &str| it.next().cloned().ok_or(format!("{n} needs a value"));
-        let r = match x.as_str() {
-            "-t" => value("-t").map(|v| name = Some(v)),
-            "-f" => value("-f").map(|v| file = Some(v)),
-            "-o" => value("-o").map(|v| output = Some(v)),
-            "--target" => value("--target").map(|v| target = Some(v)),
-            "--build-arg" => value("--build-arg").map(|v| {
-                let (k, val) = v.split_once('=').unwrap_or((&v, ""));
-                args.push((k.to_string(), val.to_string()));
-            }),
-            _ if context.is_none() => {
-                context = Some(x.clone());
-                Ok(())
-            }
-            _ => Err(format!("unexpected argument: {x}")),
-        };
-        if let Err(e) = r {
-            eprintln!("[loader] {e}");
-            return 2;
-        }
-    }
-    let Some(context) = context else {
-        eprintln!(
-            "usage: loader build [-t name] [-f Dockerfile] [-o output.tar] [--build-arg K=V] [--target stage] <context>"
-        );
-        return 2;
-    };
-    if name.is_none() && output.is_none() {
-        eprintln!("[loader] build needs -t name or -o output.tar");
-        return 2;
-    }
-    let ctx = Path::new(&context);
-    let df = file.map_or_else(|| ctx.join("Dockerfile"), std::path::PathBuf::from);
-    let done = std::fs::read_to_string(&df)
-        .map_err(|e| format!("{}: {e}", df.display()))
-        .and_then(|text| {
-            dockerfile::build(
-                &dockerfile::Request {
-                    text: &text,
-                    context: ctx,
-                    args,
-                    target,
-                },
-                name.as_deref().map(store::name_full).as_deref(),
-            )
-        })
-        .and_then(|tar| {
-            if let Some(n) = &name {
-                store::keep(n, &tar)?;
-            }
-            if let Some(s) = &output {
-                std::fs::write(s, &tar).map_err(|e| format!("{s}: {e}"))?;
-            }
-            Ok(())
-        });
-    match done {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("[loader] {e}");
-            1
-        }
-    }
-}
-
 /// `build <rootfs> <manifest> -o <output>`.
 fn command_build(a: &[String]) -> i32 {
     // With two loose arguments (rootfs and compose) the old form applies; with one, it is a Dockerfile.
@@ -332,16 +271,16 @@ fn command_build(a: &[String]) -> i32 {
         let mut n = 0;
         let mut it = a.iter();
         while let Some(x) = it.next() {
-            if matches!(x.as_str(), "-t" | "-f" | "-o" | "--target" | "--build-arg") {
+            if builder::VALUE_FLAGS.contains(&x.as_str()) {
                 it.next();
-            } else {
+            } else if !x.starts_with('-') || x == "-" {
                 n += 1;
             }
         }
         n
     };
     if loose != 2 {
-        return command_dockerfile(a);
+        return builder::command(a);
     }
     let [rootfs, manifest, o, output] = a else {
         eprintln!("usage: loader build <rootfs> <compose.yml> -o <image>");
