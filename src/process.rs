@@ -1,6 +1,6 @@
-//! Processos do convidado: fork/vfork/clone são o clone nativo do NT (`RtlCloneUserProcess`),
-//! que copia o espaço de endereços inteiro em cópia-na-escrita. As views compartilhadas continuam
-//! compartilhadas, e os handles (descritores, pipes) são herdados.
+//! Guest processes: fork/vfork/clone are the native NT clone (`RtlCloneUserProcess`),
+//! which copies the whole address space copy-on-write. Shared views stay
+//! shared, and handles (descriptors, pipes) are inherited.
 
 use crate::files::locks;
 use crate::fsemu;
@@ -48,7 +48,7 @@ const CLD_KILLED: u32 = 2;
 const CLD_STOPPED: u32 = 5;
 const CLD_CONTINUED: u32 = 6;
 
-/// Marca, no código de saída do Windows, a morte por sinal (o número fica no byte baixo).
+/// Marks, in the Windows exit code, a death by signal (the number sits in the low byte).
 const BY_SIGNAL: u32 = 0xE1F0_0000;
 const STATUS_PROCESS_CLONED: i32 = 0x129;
 const INHERIT_HANDLES: u32 = 2;
@@ -82,30 +82,30 @@ struct Child {
 }
 
 static CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
-/// Este processo nasceu de um fork. Ele não está registrado no CSRSS, então sai pelo NT.
+/// This process was born from a fork. It is not registered with CSRSS, so it exits through the NT.
 static CLONED: AtomicBool = AtomicBool::new(false);
 
 fn children() -> std::sync::MutexGuard<'static, Vec<Child>> {
-    CHILDREN.lock().expect("mutex de filhos envenenado")
+    CHILDREN.lock().expect("children mutex poisoned")
 }
 
-/// Deslocamento no TEB da pilha pedida pelo clone: o trampolim troca o rsp quando não é zero.
+/// TEB offset of the stack requested by the clone: the trampoline swaps rsp when it is non-zero.
 pub fn teb_stack_new() -> u32 {
     static SLOT: OnceLock<u32> = OnceLock::new();
     *SLOT.get_or_init(|| {
-        // SAFETY: sem pré-condições.
+        // SAFETY: no preconditions.
         let i = unsafe { TlsAlloc() };
-        assert!(i < 64, "sem slot de TLS no TEB");
+        assert!(i < 64, "no TLS slot in the TEB");
         // TEB64.TlsSlots
         0x1480 + 8 * i
     })
 }
 
-/// Lê e zera a pilha pedida pelo clone (usado pelo caminho do VEH).
+/// Reads and clears the stack requested by the clone (used by the VEH path).
 pub fn take_stack_new() -> u64 {
     let off = u64::from(teb_stack_new());
     let v: u64;
-    // SAFETY: o slot de TLS é do loader.
+    // SAFETY: the TLS slot belongs to the loader.
     unsafe {
         std::arch::asm!(
             "xor {v:e}, {v:e}",
@@ -120,25 +120,25 @@ pub fn take_stack_new() -> u64 {
 
 fn ask_stack(sp: u64) {
     let off = u64::from(teb_stack_new());
-    // SAFETY: o slot de TLS é do loader.
+    // SAFETY: the TLS slot belongs to the loader.
     unsafe {
         std::arch::asm!("mov qword ptr gs:[{o}], {v}", o = in(reg) off, v = in(reg) sp,
             options(nostack, preserves_flags));
     }
 }
 
-/// fork, vfork e clone sem CLONE_THREAD. `stack` != 0 é o rsp do filho.
+/// fork, vfork and clone without CLONE_THREAD. `stack` != 0 is the child's rsp.
 pub fn clone(flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     clone_process(flags, stack, ptid, ctid, tls, None)
 }
 
-/// Fork que o convidado não vê (HEALTHCHECK): sem SIGCHLD, fora de `wait4`. Devolve 0 no filho,
-/// que continua nesta thread, e o pid no pai, com o handle do filho em `h` (de quem chama).
+/// Fork that the guest does not see (HEALTHCHECK): no SIGCHLD, outside `wait4`. Returns 0 in the child,
+/// which continues on this thread, and the pid in the parent, with the child's handle in `h` (owned by the caller).
 pub fn clone_hidden(h: &mut HANDLE) -> i64 {
     clone_process(17, 0, 0, 0, 0, Some(h))
 }
 
-/// O processo terminou com saída 0 (e não por sinal)?
+/// Did the process end with exit code 0 (and not by a signal)?
 pub fn exited_ok(code: u32) -> bool {
     decode(code) == (0, 0)
 }
@@ -162,18 +162,18 @@ fn clone_process(
     if flags & CLONE_THREAD != 0 {
         return -ENOSYS;
     }
-    // O filho só tem esta thread: nenhuma outra pode estar segurando uma trava do loader.
+    // The child has only this thread: no other can be holding a loader lock.
     threads::for_world();
-    // No AppContainer o filho precisa do canal próprio com o broker de arquivos.
+    // In the AppContainer the child needs its own channel to the file broker.
     let channel = crate::hostfs::child_channel();
-    // O filho veria o arquivo sem o que o cache de volume ainda não gravou.
+    // The child would see the file without what the volume cache has not yet written.
     crate::files::overlay::everything_now();
     crate::files::cache::turn_off_global("fork");
-    // Zera o slot antes: o filho herda o TEB como está.
+    // Clear the slot first: the child inherits the TEB as it is.
     take_stack_new();
     let base_fs = fsemu::base();
     let console = Console::current();
-    // A trava do temp FS cobre o clone e o registro do filho (a memória é criada antes dele).
+    // The temp FS lock covers the clone and the child's registration (memory is created before it).
     let temp_fs = crate::ram::common::lock();
     inherit_handles();
     let parent = std::process::id();
@@ -190,7 +190,7 @@ fn clone_process(
         tid: 0,
         image: [0; 128],
     };
-    // SAFETY: `info` tem o layout de RTL_USER_PROCESS_INFORMATION.
+    // SAFETY: `info` has the layout of RTL_USER_PROCESS_INFORMATION.
     let st = unsafe {
         RtlCloneUserProcess(
             INHERIT_HANDLES,
@@ -212,7 +212,7 @@ fn clone_process(
         if let Some(v) = slot {
             tree::was_born(v, std::process::id(), parent);
         }
-        // A trava é do pai: aqui não há o que soltar.
+        // The lock belongs to the parent: there is nothing to release here.
         std::mem::forget(temp_fs);
         threads::in_child();
         crate::neighbors::in_child();
@@ -225,27 +225,27 @@ fn clone_process(
             warning.warn();
         }
         signals::in_child();
-        // Por último: recolhe os sinais que o pai já mandou, que a limpeza acima apagaria.
+        // Last: collect the signals the parent already sent, which the cleanup above would erase.
         if let Some(v) = slot {
             tree::in_child(v);
         }
-        // Os filhos do pai são irmãos deste processo, não filhos.
+        // The parent's children are siblings of this process, not children.
         for f in children().drain(..) {
-            // SAFETY: cópia herdada do handle, só deste processo.
+            // SAFETY: inherited copy of the handle, only for this process.
             unsafe { CloseHandle(f.process as HANDLE) };
         }
         if hidden.is_some() {
             return 0;
         }
         if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
-            // SAFETY: int do convidado.
+            // SAFETY: guest int.
             unsafe { mem::write(ctid, 4, u64::from(tree::my())) };
         }
         ask_stack(stack);
         return 0;
     }
     if st >= 0 {
-        // Já na árvore antes de soltar o temp FS: o que for criado a partir daqui chega a ele.
+        // Already in the tree before releasing the temp FS: whatever is created from here on reaches it.
         if let Some(v) = slot {
             tree::was_born(v, info.pid as u32, parent);
         }
@@ -259,17 +259,17 @@ fn clone_process(
     threads::resume_world();
     crate::hostfs::release_child_channel(channel);
     if st < 0 {
-        trace!("RtlCloneUserProcess falhou: {st:#x}");
+        trace!("RtlCloneUserProcess failed: {st:#x}");
         if let Some(v) = slot {
             tree::give_up(v);
         }
         return -ENOMEM;
     }
-    // Antes de o convidado voltar a rodar aqui: o filho precisa ter assumido as travas herdadas.
+    // Before the guest runs here again: the child must have taken over the inherited locks.
     if let Some(warning) = locked {
         warning.wait(info.process);
     }
-    // SAFETY: handles devolvidos ao pai.
+    // SAFETY: handles returned to the parent.
     unsafe { CloseHandle(info.thread) };
     if let Some(h) = hidden {
         *h = info.process;
@@ -285,16 +285,16 @@ fn clone_process(
         process: info.process as usize,
     });
     if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
-        // SAFETY: int do convidado.
+        // SAFETY: guest int.
         unsafe { mem::write(ptid, 4, u64::from(child_virtual)) };
     }
     i64::from(child_virtual)
 }
 
-/// Gera o SIGCHLD quando o filho terminar.
+/// Raises SIGCHLD when the child ends.
 fn watch(process: HANDLE, pid: u32) {
     let mut copy: HANDLE = ptr::null_mut();
-    // SAFETY: duplica o handle para a thread ter o seu, independente de quem colhe o filho.
+    // SAFETY: duplicates the handle so the thread has its own, independent of whoever reaps the child.
     let ok = unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
@@ -313,7 +313,7 @@ fn watch(process: HANDLE, pid: u32) {
     let r = std::thread::Builder::new()
         .stack_size(64 << 10)
         .spawn(move || {
-            // SAFETY: handle exclusivo desta thread.
+            // SAFETY: handle exclusive to this thread.
             let mut code = 0;
             unsafe {
                 WaitForSingleObject(h as HANDLE, INFINITE);
@@ -338,15 +338,15 @@ fn watch(process: HANDLE, pid: u32) {
             signals::send(info);
         });
     if r.is_err() {
-        trace!("sem thread para vigiar o filho: nao havera SIGCHLD");
+        trace!("no thread to watch the child: there will be no SIGCHLD");
     }
 }
 
-/// Tira da lista, sem contar a ninguém, os filhos que já terminaram.
+/// Removes from the list, without counting them for anyone, the children that already ended.
 fn collect_finished() {
     children().retain(|f| {
         let h = f.process as HANDLE;
-        // SAFETY: handle de processo da lista; fechado uma vez, ao sair dela.
+        // SAFETY: process handle from the list; closed once, when it leaves it.
         let left = unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0;
         if left {
             unsafe { CloseHandle(h) };
@@ -355,22 +355,22 @@ fn collect_finished() {
     });
 }
 
-/// `pid` é um filho ainda não colhido?
+/// Is `pid` a child that has not been reaped yet?
 pub fn is_child(pid: u32) -> bool {
     children().iter().any(|f| f.pid == pid)
 }
 
-/// Este processo faz parte de uma árvore de fork (pode dividir memória com outro).
+/// This process is part of a fork tree (it may share memory with another).
 pub fn has_relatives() -> bool {
     CLONED.load(Ordering::Relaxed) || !children().is_empty()
 }
 
-/// O clone herda só os handles herdáveis: o fork do Linux herda todos.
+/// The clone inherits only the inheritable handles: Linux fork inherits all of them.
 fn inherit_handles() {
     let mut buf = vec![0u64; 1024];
     loop {
         let mut used = 0;
-        // SAFETY: buffer gravável do tamanho informado; -1 é o próprio processo.
+        // SAFETY: writable buffer of the stated size; -1 is the process itself.
         let st = unsafe {
             NtQueryInformationProcess(
                 GetCurrentProcess(),
@@ -386,23 +386,23 @@ fn inherit_handles() {
             continue;
         }
         if st < 0 {
-            trace!("lista de handles indisponivel: {st:#x}");
+            trace!("handle list unavailable: {st:#x}");
             return;
         }
         break;
     }
-    // Cabeçalho de 2 palavras; cada entrada tem 40 bytes e começa pelo handle.
+    // Header of 2 words; each entry is 40 bytes and starts with the handle.
     for i in 0..buf[0] as usize {
         let h = buf[2 + 5 * i] as usize as HANDLE;
-        // SAFETY: handle do próprio processo; falha sem efeito nos que não aceitam a flag.
+        // SAFETY: handle of the process itself; failure has no effect on those that do not accept the flag.
         unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
     }
 }
 
 const DEFAULTS: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
 
-/// Quais dos handles padrão são o console. O clone não está ligado ao console e precisa se
-/// reanexar a ele.
+/// Which of the standard handles are the console. The clone is not attached to the console and must
+/// reattach to it.
 struct Console {
     handles: [HANDLE; 3],
     console: [bool; 3],
@@ -410,11 +410,11 @@ struct Console {
 
 impl Console {
     fn current() -> Console {
-        // SAFETY: sem pré-condições.
+        // SAFETY: no preconditions.
         let handles = DEFAULTS.map(|id| unsafe { GetStdHandle(id) });
         let console = handles.map(|h| {
             let mut mode = 0;
-            // SAFETY: handle qualquer; falha se não for console.
+            // SAFETY: any handle; fails if it is not a console.
             unsafe { GetConsoleMode(h, &mut mode) != 0 }
         });
         Console { handles, console }
@@ -424,7 +424,7 @@ impl Console {
         if !self.console.contains(&true) {
             return;
         }
-        // SAFETY: troca o console do próprio processo.
+        // SAFETY: swaps the console of the process itself.
         unsafe {
             FreeConsole();
             if AttachConsole(parent) == 0 {
@@ -436,7 +436,7 @@ impl Console {
                 let name: Vec<u16> = if i == 0 { "CONIN$\0" } else { "CONOUT$\0" }
                     .encode_utf16()
                     .collect();
-                // SAFETY: nome terminado em NUL.
+                // SAFETY: NUL-terminated name.
                 unsafe {
                     CreateFileW(
                         name.as_ptr(),
@@ -449,16 +449,16 @@ impl Console {
                     )
                 }
             } else {
-                // AttachConsole troca os handles padrão; os redirecionados voltam.
+                // AttachConsole replaces the standard handles; the redirected ones are restored.
                 self.handles[i]
             };
-            // SAFETY: handle válido ou nulo.
+            // SAFETY: valid or null handle.
             unsafe { SetStdHandle(id, h) };
         }
     }
 }
 
-/// Encerra o processo com o código de saída do Windows já montado.
+/// Ends the process with the Windows exit code already built.
 fn end(code: u32) -> ! {
     crate::status::unregister();
     tree::left();
@@ -466,9 +466,9 @@ fn end(code: u32) -> ! {
     crate::files::overlay::everything();
     crate::files::cache::on_exit();
     crate::sysv::end();
-    // Mapeamentos compartilhados com escrita precisam voltar para o arquivo antes de sair.
+    // Shared writable mappings must go back to the file before exiting.
     crate::mm::flush_shared();
-    // `build` de um Dockerfile: o que o RUN deixou na RAM vira a camada seguinte.
+    // Dockerfile `build`: whatever the RUN left in RAM becomes the next layer.
     if !CLONED.load(Ordering::Relaxed)
         && let Some(p) = std::env::var_os("ELFO_DUMP")
     {
@@ -477,7 +477,7 @@ fn end(code: u32) -> ! {
             eprintln!("[loader] ELFO_DUMP: {e}");
         }
     }
-    // SAFETY: encerra o processo inteiro; não há estado a preservar.
+    // SAFETY: ends the whole process; there is no state to preserve.
     unsafe {
         if CLONED.load(Ordering::Relaxed) {
             TerminateProcess(GetCurrentProcess(), code);
@@ -491,10 +491,10 @@ pub fn exit(code: u64) -> ! {
     end(code as u32 & 0xff)
 }
 
-/// Morte por sinal. O processo raiz sai com 128+sinal, como um shell mostraria.
+/// Death by signal. The root process exits with 128+signal, as a shell would show.
 pub fn die_by_signal(signal: u32) -> ! {
-    // SIGKILL não deixa o processo arrumar nada: o cache de volume fica para a recuperação, e o
-    // arquivo novo que ainda só estava na RAM se perde.
+    // SIGKILL lets the process tidy nothing: the volume cache is left for recovery, and the
+    // new file that was still only in RAM is lost.
     if signal == crate::signals::SIGKILL {
         crate::files::overlay::abandon();
         crate::files::cache::abandon();
@@ -505,7 +505,7 @@ pub fn die_by_signal(signal: u32) -> ! {
     end(128 + signal)
 }
 
-/// Código de saída do Windows para um processo morto de fora pelo sinal.
+/// Windows exit code for a process killed from outside by the signal.
 pub fn code_by_signal(signal: u32, root: bool) -> u32 {
     if root {
         128 + signal
@@ -514,34 +514,34 @@ pub fn code_by_signal(signal: u32, root: bool) -> u32 {
     }
 }
 
-/// Estado no formato do wait: (sinal ou 0, código de saída).
+/// State in the wait format: (signal or 0, exit code).
 fn decode(code: u32) -> (u32, u32) {
     if code & 0xFFFF_FF00 == BY_SIGNAL {
         return (code & 0x7f, 0);
     }
     match code {
         0xC000_013A => (2, 0),  // Ctrl+C: SIGINT
-        0xC000_001D => (4, 0),  // instrução ilegal: SIGILL
+        0xC000_001D => (4, 0),  // illegal instruction: SIGILL
         0x8000_0003 => (5, 0),  // breakpoint: SIGTRAP
         0xC000_0409 => (6, 0),  // abort: SIGABRT
-        0xC000_0094 => (8, 0),  // divisão por zero: SIGFPE
-        0xC000_0005 => (11, 0), // violação de acesso: SIGSEGV
+        0xC000_0094 => (8, 0),  // division by zero: SIGFPE
+        0xC000_0005 => (11, 0), // access violation: SIGSEGV
         c if c >= 0xC000_0000 => (9, 0),
         c => (0, c & 0xff),
     }
 }
 
-/// O que o wait pode contar.
+/// What wait can count.
 struct Wants {
     finished: bool,
     stopped: bool,
     continued: bool,
     nohang: bool,
-    /// Tira o que contou (o zumbi deixa de existir).
+    /// Removes what it counted (the zombie stops existing).
     collect: bool,
 }
 
-/// Filho que `serve` aceita e mudou de estado. `None` com WNOHANG.
+/// Child that `serve` accepts and whose state changed. `None` with WNOHANG.
 fn wait(serve: impl Fn(u32) -> bool, q: Wants) -> Result<Option<Collected>, i64> {
     loop {
         if signals::collect_alone() {
@@ -556,13 +556,13 @@ fn wait(serve: impl Fn(u32) -> bool, q: Wants) -> Result<Option<Collected>, i64>
             for &i in &candidates {
                 let h = list[i].process as HANDLE;
                 let pid = list[i].pid;
-                // SAFETY: handle de processo da lista.
+                // SAFETY: process handle from the list.
                 if q.finished && unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 {
                     tree::receive();
                     let collected = collect(pid, h);
                     if q.collect {
                         list.remove(i);
-                        // SAFETY: ninguém mais usa o handle.
+                        // SAFETY: nobody else uses the handle.
                         unsafe { CloseHandle(h) };
                     }
                     return Ok(Some(collected));
@@ -590,8 +590,8 @@ fn wait(serve: impl Fn(u32) -> bool, q: Wants) -> Result<Option<Collected>, i64>
             return Err(-ERESTART);
         }
         let n = handles.len().min(63);
-        // Com mais filhos não cabe numa espera só: volta a olhar todos de tempo em tempo.
-        // Paradas não sinalizam o handle; o SIGCHLD acorda o evento, com uma folga de garantia.
+        // With more children it does not fit in a single wait: look at all of them again from time to time.
+        // Stops do not signal the handle; SIGCHLD wakes the event, with a safety margin.
         let ms = if handles.len() > n {
             10
         } else if q.stopped || q.continued {
@@ -599,10 +599,10 @@ fn wait(serve: impl Fn(u32) -> bool, q: Wants) -> Result<Option<Collected>, i64>
         } else {
             INFINITE
         };
-        // O evento da thread acorda a espera quando chega um sinal.
+        // The thread's event wakes the wait when a signal arrives.
         let mut targets = handles[..n].to_vec();
         targets.push(threads::event());
-        // SAFETY: handles válidos.
+        // SAFETY: valid handles.
         threads::run_blocking(|| unsafe {
             WaitForMultipleObjects(targets.len() as u32, targets.as_ptr(), 0, ms)
         });
@@ -620,7 +620,7 @@ enum State {
 struct Collected {
     pid: u32,
     state: State,
-    /// (usuário, sistema) em unidades de 100 ns.
+    /// (user, system) in units of 100 ns.
     times: (u64, u64),
 }
 
@@ -631,7 +631,7 @@ fn collect(pid: u32, h: HANDLE) -> Collected {
         dwHighDateTime: 0,
     };
     let (mut c, mut s, mut k, mut u) = (zero, zero, zero, zero);
-    // SAFETY: handle de processo terminado e ponteiros de saída válidos.
+    // SAFETY: terminated process handle and valid output pointers.
     unsafe {
         GetExitCodeProcess(h, &mut raw);
         GetProcessTimes(h, &mut c, &mut s, &mut k, &mut u);
@@ -649,12 +649,12 @@ fn collect(pid: u32, h: HANDLE) -> Collected {
     }
 }
 
-/// struct rusage: só os dois tempos de CPU são conhecidos.
+/// struct rusage: only the two CPU times are known.
 fn write_rusage(end: u64, times: (u64, u64)) {
     if end == 0 {
         return;
     }
-    // SAFETY: struct rusage de 144 bytes do convidado.
+    // SAFETY: 144-byte guest struct rusage.
     let b = unsafe { mem::slice_mut(end, 144) };
     b.fill(0);
     for (i, t) in [times.0, times.1].into_iter().enumerate() {
@@ -670,7 +670,7 @@ pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
     let serve = |p: u32| match target {
         -1 => true,
         a if a > 0 => tree::virt(p) == a as u32,
-        // 0 é o próprio grupo; < -1, o grupo -pid. Sem registro (já morto) vale.
+        // 0 is the process's own group; < -1, the group -pid. Without a record (already dead) it counts.
         a => {
             let g = if a == 0 {
                 tree::group(self_pid)
@@ -696,7 +696,7 @@ pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
                     State::Stopped(signal) => signal << 8 | 0x7f,
                     State::Continued => 0xffff,
                 };
-                // SAFETY: int do convidado.
+                // SAFETY: guest int.
                 unsafe { mem::write(status, 4, u64::from(v)) };
             }
             write_rusage(rusage, c.times);
@@ -708,9 +708,9 @@ pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
 }
 
 /// waitid(idtype, id, siginfo, options, rusage).
-/// process_vm_readv/writev entre os vetores de `local` (neste processo) e `remote` (em `pid`).
+/// process_vm_readv/writev between the `local` vectors (in this process) and `remote` (in `pid`).
 pub fn copy_memory(pid: u32, local: &[(u64, usize)], remote: &[(u64, usize)], write: bool) -> i64 {
-    // SAFETY: pid conferido por quem chama; o handle é fechado no fim.
+    // SAFETY: pid checked by the caller; the handle is closed at the end.
     let h = unsafe {
         OpenProcess(
             PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION,
@@ -728,17 +728,17 @@ pub fn copy_memory(pid: u32, local: &[(u64, usize)], remote: &[(u64, usize)], wr
     while i < local.len() && j < remote.len() {
         let n = (local[i].1 - a).min(remote[j].1 - b).min(buf.len());
         let (l, r) = (local[i].0 + a as u64, remote[j].0 + b as u64);
-        let ((from, from_h), (para, para_h)) = if write {
+        let ((from, from_h), (to, to_h)) = if write {
             ((l, self_pid), (r, h))
         } else {
             ((r, h), (l, self_pid))
         };
         let mut done = 0;
-        // SAFETY: o Windows confere os dois endereços; `buf` tem `n` bytes.
+        // SAFETY: Windows checks both addresses; `buf` has `n` bytes.
         let ok = n == 0
             || unsafe {
                 ReadProcessMemory(from_h, from as _, buf.as_mut_ptr().cast(), n, &mut done) != 0
-                    && WriteProcessMemory(para_h, para as _, buf.as_ptr().cast(), n, &mut done) != 0
+                    && WriteProcessMemory(to_h, to as _, buf.as_ptr().cast(), n, &mut done) != 0
             };
         if !ok {
             failed = true;
@@ -754,7 +754,7 @@ pub fn copy_memory(pid: u32, local: &[(u64, usize)], remote: &[(u64, usize)], wr
             (j, b) = (j + 1, 0);
         }
     }
-    // SAFETY: handle aberto acima.
+    // SAFETY: handle opened above.
     unsafe { CloseHandle(h) };
     if failed && total == 0 {
         -EFAULT
@@ -764,7 +764,7 @@ pub fn copy_memory(pid: u32, local: &[(u64, usize)], remote: &[(u64, usize)], wr
 }
 
 pub fn waitid(kind: u64, id: u64, info: u64, options: u64, rusage: u64) -> i64 {
-    // No waitid o 2 é WSTOPPED.
+    // In waitid, 2 is WSTOPPED.
     if options & (WEXITED | WUNTRACED | WCONTINUED) == 0 || !matches!(kind, P_ALL | P_PID | P_PGID)
     {
         return -EINVAL;
@@ -785,7 +785,7 @@ pub fn waitid(kind: u64, id: u64, info: u64, options: u64, rusage: u64) -> i64 {
         collect: options & WNOWAIT == 0,
     };
     let r = wait(serve, wants);
-    // SAFETY: siginfo_t de 128 bytes do convidado.
+    // SAFETY: 128-byte guest siginfo_t.
     let b = unsafe { mem::slice_mut(info, 128) };
     match r {
         Ok(c) => {

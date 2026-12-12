@@ -1,6 +1,6 @@
-//! Usuário do convidado: ids reais, efetivos e salvos, grupos suplementares e a barreira de
-//! permissão dos arquivos. Quem roda como root (o padrão) passa direto, sem custo: cada
-//! verificação começa por um teste de um inteiro.
+//! Guest user: real, effective and saved ids, supplementary groups and the file
+//! permission barrier. Whoever runs as root (the default) passes straight through at no cost: each
+//! check starts with a test of one integer.
 
 use crate::files::{self, S_IFDIR, S_IFMT, S_IFREG, Stat};
 use std::sync::Mutex;
@@ -23,7 +23,7 @@ static EGID: AtomicU32 = AtomicU32::new(0);
 static SGID: AtomicU32 = AtomicU32::new(0);
 static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// Verdadeiro para o root: nenhuma verificação de permissão.
+/// True for root: no permission checks.
 pub fn root() -> bool {
     EUID.load(Relaxed) == 0
 }
@@ -49,7 +49,7 @@ pub fn ids() -> [u32; 6] {
 }
 
 fn groups() -> Vec<u32> {
-    GROUPS.lock().expect("grupos").clone()
+    GROUPS.lock().expect("groups").clone()
 }
 
 fn lines(file: &str) -> Vec<Vec<String>> {
@@ -62,8 +62,8 @@ fn lines(file: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// `user` do manifesto: `name`, `uid`, `name:group` ou `uid:gid`, resolvidos pelo /etc/passwd e
-/// /etc/group da imagem. Um nome que não existe é erro, como no Docker.
+/// `user` from the manifest: `name`, `uid`, `name:group` or `uid:gid`, resolved through the image's
+/// /etc/passwd and /etc/group. A name that does not exist is an error, as in Docker.
 pub fn define_user(user: &str) -> Result<(), String> {
     if user.is_empty() || user == "root" || user == "0" || user == "0:0" {
         return Ok(());
@@ -89,11 +89,11 @@ pub fn define_user(user: &str) -> Result<(), String> {
             let l = passwd
                 .iter()
                 .find(|l| l.first().map(String::as_str) == Some(u))
-                .ok_or_else(|| format!("user {u}: nao existe em /etc/passwd da imagem"))?;
+                .ok_or_else(|| format!("user {u}: does not exist in the image's /etc/passwd"))?;
             let n = l
                 .get(2)
                 .and_then(|x| x.parse().ok())
-                .ok_or("passwd invalido")?;
+                .ok_or("invalid passwd")?;
             (
                 n,
                 l.get(3).and_then(|x| x.parse().ok()).unwrap_or(0),
@@ -109,7 +109,7 @@ pub fn define_user(user: &str) -> Result<(), String> {
                 .iter()
                 .find(|l| l.first().map(String::as_str) == Some(g))
                 .and_then(|l| l.get(2)?.parse().ok())
-                .ok_or_else(|| format!("user {user}: o grupo {g} nao existe em /etc/group"))?,
+                .ok_or_else(|| format!("user {user}: group {g} does not exist in /etc/group"))?,
         },
     };
     let mut supplementary = Vec::new();
@@ -130,20 +130,20 @@ pub fn define_user(user: &str) -> Result<(), String> {
     for a in [&GID, &EGID, &SGID] {
         a.store(gid, Relaxed);
     }
-    *GROUPS.lock().expect("grupos") = supplementary;
+    *GROUPS.lock().expect("groups") = supplementary;
     Ok(())
 }
 
-/// O usuário pode fazer `wants` (bits R/W/X) num objeto com essa permissão?
+/// Can the user do `wants` (R/W/X bits) on an object with this permission?
 pub fn allow(st: &Stat, wants: u32) -> bool {
     let euid = EUID.load(Relaxed);
     if euid == 0 {
-        // Executar um arquivo comum exige ao menos um bit x, mesmo do root.
+        // Executing a regular file requires at least one x bit, even for root.
         return wants & X == 0 || st.mode & S_IFMT != S_IFREG || st.mode & 0o111 != 0;
     }
     let class = if st.uid == euid {
         (st.mode >> 6) & 7
-    } else if st.gid == EGID.load(Relaxed) || GROUPS.lock().expect("grupos").contains(&st.gid) {
+    } else if st.gid == EGID.load(Relaxed) || GROUPS.lock().expect("groups").contains(&st.gid) {
         (st.mode >> 3) & 7
     } else {
         st.mode & 7
@@ -158,7 +158,7 @@ fn parent(g: &str) -> &str {
     }
 }
 
-/// Todas as pastas do caminho (sem o último componente) precisam deixar passar (x).
+/// Every folder of the path (without the last component) must allow traversal (x).
 fn search(g: &str) -> Result<(), i64> {
     let mut acc = String::new();
     let comps: Vec<&str> = g.split('/').filter(|c| !c.is_empty()).collect();
@@ -173,14 +173,14 @@ fn search(g: &str) -> Result<(), i64> {
         match files::ops::stat_guest(&acc) {
             Ok(s) if s.mode & S_IFMT == S_IFDIR && !allow(&s, X) => return Err(-EACCES),
             Ok(_) => {}
-            // Quem não existe, o próprio sistema de arquivos reporta.
+            // What does not exist is reported by the file system itself.
             Err(_) => return Ok(()),
         }
     }
     Ok(())
 }
 
-/// Abrir/criar/truncar: permissão no arquivo (ou, se vai nascer, na pasta).
+/// Open/create/truncate: permission on the file (or, if it is about to be created, on the folder).
 pub fn open(g: &str, flags: u64, exist: impl FnOnce() -> Option<Stat>) -> Result<(), i64> {
     if root() {
         return Ok(());
@@ -208,7 +208,7 @@ pub fn open(g: &str, flags: u64, exist: impl FnOnce() -> Option<Stat>) -> Result
     }
 }
 
-/// Criar ou apagar um nome: a pasta do nome precisa de w e x.
+/// Creating or removing a name: the name's folder needs w and x.
 pub fn folder(g: &str) -> Result<(), i64> {
     if root() {
         return Ok(());
@@ -220,7 +220,7 @@ pub fn folder(g: &str) -> Result<(), i64> {
     }
 }
 
-/// Apagar ou renomear: além de w+x na pasta, o bit sticky (`/tmp`) limita a quem é dono.
+/// Removing or renaming: besides w+x on the folder, the sticky bit (`/tmp`) restricts it to the owner.
 pub fn delete(g: &str) -> Result<(), i64> {
     if root() {
         return Ok(());
@@ -236,8 +236,8 @@ pub fn delete(g: &str) -> Result<(), i64> {
     Ok(())
 }
 
-/// chmod/chown/utime: chmod e utime pedem ser o dono; trocar o dono pede root; trocar o grupo,
-/// ser o dono e pertencer ao grupo novo.
+/// chmod/chown/utime: chmod and utime require being the owner; changing the owner requires root; changing the group
+/// requires being the owner and belonging to the new group.
 pub fn change(g: &str, mode: bool, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
     if root() {
         return Ok(());
@@ -262,7 +262,7 @@ pub fn change(g: &str, mode: bool, new_owner: Option<(u32, u32)>) -> Result<(), 
     Ok(())
 }
 
-/// access/faccessat: vale o uid e o gid reais.
+/// access/faccessat: the real uid and gid apply.
 pub fn access(st: &Stat, wants: u32) -> bool {
     let [uid, euid, _, gid, egid, _] = ids();
     if (uid, gid) == (euid, egid) {
@@ -275,7 +275,7 @@ pub fn access(st: &Stat, wants: u32) -> bool {
     r
 }
 
-/// setuid/setgid e as variantes; `gid` escolhe a família. -1 mantém o valor.
+/// setuid/setgid and their variants; `gid` selects the family. -1 keeps the value.
 pub fn define(nr: u64, a: [u64; 3]) -> i64 {
     const SETUID: u64 = 105;
     const SETGID: u64 = 106;
@@ -347,7 +347,7 @@ pub fn read_res(gid: bool, ptrs: [u64; 3]) -> i64 {
         if p == 0 {
             return -EFAULT;
         }
-        // SAFETY: uid_t/gid_t do convidado.
+        // SAFETY: guest uid_t/gid_t.
         unsafe { crate::mem::write(p, 4, u64::from(i[base + k])) };
     }
     0
@@ -362,7 +362,7 @@ pub fn getgroups(size: u64, list: u64) -> i64 {
         return -EINVAL;
     }
     for (i, x) in g.iter().enumerate() {
-        // SAFETY: vetor de gid_t do convidado, com `size` posições.
+        // SAFETY: guest gid_t vector, with `size` slots.
         unsafe { crate::mem::write(list + 4 * i as u64, 4, u64::from(*x)) };
     }
     g.len() as i64
@@ -377,9 +377,9 @@ pub fn setgroups(n: u64, list: u64) -> i64 {
     }
     let mut v = Vec::new();
     for i in 0..n {
-        // SAFETY: vetor de gid_t do convidado.
+        // SAFETY: guest gid_t vector.
         v.push(unsafe { crate::mem::read(list + 4 * i, 4) } as u32);
     }
-    *GROUPS.lock().expect("grupos") = v;
+    *GROUPS.lock().expect("groups") = v;
     0
 }

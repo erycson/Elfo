@@ -1,26 +1,26 @@
-//! Camada de nomes sobreposta: o arquivo novo de um volume com cache nasce só na RAM e chega ao
-//! disco depois (1 s de idade, tamanho do cache, `fsync`, `mmap`, saída, ou qualquer operação
-//! por caminho que o toque). Um temporário que o convidado apaga antes disso nunca toca o NTFS.
+//! Overlay naming layer: a new file on a cached volume is born only in RAM and reaches the
+//! disk later (1 s of age, cache size, `fsync`, `mmap`, exit, or any path-based operation
+//! that touches it). A temporary file the guest deletes before then never touches NTFS.
 //!
-//! O que vale a pena saber:
-//! - Só nasce na camada o arquivo criado por `open(O_CREAT)` cujo nome não existe no disco, num
-//!   volume com cache ativo, com o pai sendo uma pasta real do volume (sem link no caminho).
-//! - Abrir, ler, gravar, `stat`, `unlink` e `rename` (para nome que não existe no disco) valem
-//!   sobre o nó em RAM. Qualquer outra operação por caminho passa por `resolve`, que grava antes
-//!   o que for o próprio caminho ou estiver dentro dele (`before`).
-//! - Gravar no disco cria o arquivo com os dados, modo, dono e tempos do nó. Os descritores
-//!   abertos (`Fd::Ram`) viram `Fd::File` no mesmo instante em que o processo volta à tabela
-//!   (`input`), com a posição e o modo de abertura de cada um; assim o disco é a única verdade.
-//! - Ordem de travas: TABLE, depois REG, depois as do nó. Quem não tem a TABLE (a thread do
-//!   cache) só toca a tabela com `try_lock`.
+//! What is worth knowing:
+//! - Only a file created by `open(O_CREAT)` whose name does not exist on disk is born in the layer, on a
+//!   volume with the cache active, with the parent being a real folder of the volume (no link in the path).
+//! - Open, read, write, `stat`, `unlink` and `rename` (to a name that does not exist on disk) apply
+//!   to the RAM node. Any other path-based operation goes through `resolve`, which first writes out
+//!   whatever is the path itself or lies inside it (`before`).
+//! - Writing to disk creates the file with the node's data, mode, owner and times. Open descriptors
+//!   (`Fd::Ram`) become `Fd::File` at the same instant the process returns to the table
+//!   (`input`), with each one's position and open mode; this way the disk is the only truth.
+//! - Lock order: TABLE, then REG, then the node's. Whoever does not hold TABLE (the cache
+//!   thread) only touches the table with `try_lock`.
 
 use super::*;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
-/// Idade a partir da qual o arquivo vai para o disco.
+/// Age after which the file goes to disk.
 const AGE: Duration = Duration::from_secs(1);
-/// Arquivos novos na camada ao mesmo tempo.
+/// New files in the layer at the same time.
 const MAX_INPUTS: usize = 4096;
 
 struct Input {
@@ -28,16 +28,16 @@ struct Input {
     host: PathBuf,
     no: Node,
     created: Instant,
-    /// Tamanho (do cache do volume) a partir do qual o arquivo vai para o disco.
+    /// Size (of the volume cache) after which the file goes to disk.
     limit: u64,
-    /// Erro da última tentativa de gravar; só uma operação por caminho volta a tentar.
+    /// Error of the last write attempt; only a path-based operation tries again.
     failed: Option<i64>,
 }
 
 #[derive(Default)]
 struct Registry {
     items: Vec<Input>,
-    /// Pasta do volume -> a mesma pasta, canônica.
+    /// Volume folder -> the same folder, canonical.
     canonical: Vec<(PathBuf, String)>,
 }
 
@@ -46,21 +46,21 @@ static REG: Mutex<Registry> = Mutex::new(Registry {
     canonical: Vec::new(),
 });
 static N: AtomicUsize = AtomicUsize::new(0);
-/// Há arquivos gravados cujos descritores ainda são `Fd::Ram`.
+/// There are written files whose descriptors are still `Fd::Ram`.
 static PENDING: AtomicBool = AtomicBool::new(false);
-/// O que já está no disco e falta trocar nos descritores: o nó (preso, para o endereço não ser
-/// reaproveitado), o caminho do host e o tamanho/mtime de quando foi copiado.
+/// What is already on disk and still needs swapping in the descriptors: the node (pinned, so the address is not
+/// reused), the host path and the size/mtime from when it was copied.
 static ADOPTED: Mutex<Vec<(Node, PathBuf, u64, Time)>> = Mutex::new(Vec::new());
 
 fn reg() -> std::sync::MutexGuard<'static, Registry> {
-    REG.lock().expect("camada sobreposta envenenada")
+    REG.lock().expect("overlay layer poisoned")
 }
 
 fn low(p: &Path) -> PathBuf {
     PathBuf::from(p.to_string_lossy().to_lowercase())
 }
 
-/// O nó do arquivo novo que ainda só existe na RAM, pelo caminho do convidado.
+/// The node of the new file that exists only in RAM so far, by guest path.
 pub fn from(guest: &str) -> Option<Node> {
     if N.load(Ordering::Relaxed) == 0 {
         return None;
@@ -73,19 +73,19 @@ pub fn from(guest: &str) -> Option<Node> {
         .map(|e| Arc::clone(&e.no))
 }
 
-/// `Stat` de um nó da camada: para o convidado é um arquivo do disco.
+/// `Stat` of a layer node: to the guest it is a disk file.
 pub fn stat(no: &Node) -> Stat {
     let mut s = no.meta.stat(no.size());
     s.dev = 0;
     s
 }
 
-/// O nó é de um arquivo ainda não gravado?
+/// Is the node of a file not yet written?
 pub fn eh(no: &Node) -> bool {
     N.load(Ordering::Relaxed) != 0 && reg().items.iter().any(|e| Arc::ptr_eq(&e.no, no))
 }
 
-/// A pasta `parent` do volume é mesmo a pasta do disco (nenhum componente é link ou junção)?
+/// Is the volume's `parent` folder really the disk folder (no component is a link or junction)?
 fn parent_real(r: &mut Registry, volume: &Path, parent: &Path) -> bool {
     let Ok(real) = crate::hostfs::canonicalize(parent) else {
         return false;
@@ -112,7 +112,7 @@ fn not_exist(p: &Path) -> bool {
     matches!(disk::stat(p), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
-/// Pode o arquivo `guest` nascer na camada? Devolve o caminho no host e o limite de tamanho.
+/// Can the `guest` file be born in the layer? Returns the host path and the size limit.
 fn can_be_born(r: &mut Registry, guest: &str) -> Option<(PathBuf, u64)> {
     let (v, rest) = volume_of(guest)?;
     let c = v.cache.as_ref()?;
@@ -133,8 +133,8 @@ fn can_be_born(r: &mut Registry, guest: &str) -> Option<(PathBuf, u64)> {
     Some((host, c.limit()))
 }
 
-/// `open` de `guest`: usa o nó da camada, ou cria um (com `O_CREAT`) quando cabe. `None`: o
-/// caminho é do disco.
+/// `open` of `guest`: uses the layer node, or creates one (with `O_CREAT`) when it fits. `None`: the
+/// path belongs to the disk.
 pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<i64> {
     let key = norm(guest)?;
     let acc = flags & O_ACCMODE;
@@ -186,7 +186,7 @@ pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<
     ))
 }
 
-/// `unlink` de um arquivo da camada: some sem nunca ter ido ao disco.
+/// `unlink` of a layer file: it vanishes without ever having gone to disk.
 pub fn remove(guest: &str) -> bool {
     if N.load(Ordering::Relaxed) == 0 {
         return false;
@@ -204,13 +204,13 @@ pub fn remove(guest: &str) -> bool {
     true
 }
 
-/// `rename` de um arquivo da camada para um nome que não existe no disco. `None`: a operação é
-/// do disco (o caminho passa por `resolve`, que grava o arquivo antes).
-pub fn rename(from: &str, para: &str, without_replace: bool) -> Option<Result<(), i64>> {
+/// `rename` of a layer file to a name that does not exist on disk. `None`: the operation
+/// belongs to the disk (the path goes through `resolve`, which writes the file first).
+pub fn rename(from: &str, to: &str, without_replace: bool) -> Option<Result<(), i64>> {
     if N.load(Ordering::Relaxed) == 0 {
         return None;
     }
-    let (a, b) = (norm(from)?, norm(para)?);
+    let (a, b) = (norm(from)?, norm(to)?);
     let mut r = reg();
     r.items.iter().position(|e| e.key == a)?;
     if a == b {
@@ -224,7 +224,7 @@ pub fn rename(from: &str, para: &str, without_replace: bool) -> Option<Result<()
     if vol(&a) != vol(&b) {
         return None;
     }
-    // Um nome já da camada tem pasta e caminho validados; o livre precisa poder nascer nela.
+    // A name already in the layer has a validated folder and path; a free one must be able to be born in it.
     let host = match j {
         Some(j) => r.items[j].host.clone(),
         None => can_be_born(&mut r, &b)?.0,
@@ -240,14 +240,14 @@ pub fn rename(from: &str, para: &str, without_replace: bool) -> Option<Result<()
     Some(Ok(()))
 }
 
-/// Cria o arquivo no disco com o conteúdo, o modo, o dono e os tempos do nó.
+/// Creates the file on disk with the node's content, mode, owner and times.
 fn write(e: &Input) -> io::Result<(u64, Time)> {
     let st = e.no.meta.stat(e.no.size());
     let f = match disk::create_new(&e.host) {
         Ok(f) => f,
         Err(x) if x.kind() == io::ErrorKind::AlreadyExists => {
             eprintln!(
-                "[loader] aviso: {} apareceu no disco antes de a camada gravar; vale o do convidado",
+                "[loader] warning: {} appeared on disk before the layer wrote it; the guest's version wins",
                 e.host.display()
             );
             OpenOptions::new()
@@ -282,14 +282,14 @@ fn copy(no: &Node, f: &File) -> io::Result<()> {
     f.set_len(size)
 }
 
-/// Grava a entrada `i` e a tira da camada.
+/// Writes entry `i` and removes it from the layer.
 fn materialize(r: &mut Registry, i: usize) -> Result<(), i64> {
     match write(&r.items[i]) {
         Ok((size, mtime)) => {
             let e = r.items.remove(i);
             ADOPTED
                 .lock()
-                .expect("adotados")
+                .expect("adopted")
                 .push((e.no, e.host, size, mtime));
             PENDING.store(true, Ordering::SeqCst);
             N.store(r.items.len(), Ordering::Relaxed);
@@ -303,12 +303,12 @@ fn materialize(r: &mut Registry, i: usize) -> Result<(), i64> {
     }
 }
 
-/// Grava no disco o arquivo que for o próprio caminho `host`. Chamado por `resolve`.
+/// Writes to disk the file that is the `host` path itself. Called by `resolve`.
 pub fn before(host: &Path) -> Result<(), i64> {
     write_if(host, |e, target| e == target)
 }
 
-/// Grava no disco o que estiver dentro da pasta `host` (listagem, `rmdir`, `rename` da pasta).
+/// Writes to disk whatever is inside the `host` folder (listing, `rmdir`, `rename` of the folder).
 pub fn before_dir(host: &Path) -> Result<(), i64> {
     write_if(host, |e, target| e.starts_with(target))
 }
@@ -330,27 +330,27 @@ fn write_if(host: &Path, serve: impl Fn(&Path, &Path) -> bool) -> Result<(), i64
     Ok(())
 }
 
-/// Morte abrupta (SIGKILL): o que só existia na RAM se perde, como o cache de página do Linux.
+/// Abrupt death (SIGKILL): what existed only in RAM is lost, like the Linux page cache.
 pub fn abandon() {
     let mut r = reg();
     r.items.clear();
     N.store(0, Ordering::Relaxed);
 }
 
-/// Grava tudo e já troca os descritores: os handles novos têm de existir antes de o fork os
-/// herdar.
+/// Writes everything and swaps the descriptors right away: the new handles must exist before fork
+/// inherits them.
 pub fn everything_now() {
     with(everything_in_table);
 }
 
-/// Grava tudo (saída, fork).
+/// Writes everything (exit, fork).
 pub fn everything() {
     let mut r = reg();
     let mut i = 0;
     while i < r.items.len() {
         if materialize(&mut r, i).is_err() {
             eprintln!(
-                "[loader] aviso: nao foi possivel gravar {} no disco",
+                "[loader] warning: could not write {} to disk",
                 r.items[i].host.display()
             );
             i += 1;
@@ -358,7 +358,7 @@ pub fn everything() {
     }
 }
 
-/// Grava o arquivo de `no`, se for da camada.
+/// Writes the file of `no`, if it belongs to the layer.
 fn write_in(no: &Node) -> Result<(), i64> {
     let mut r = reg();
     match r.items.iter().position(|e| Arc::ptr_eq(&e.no, no)) {
@@ -367,8 +367,8 @@ fn write_in(no: &Node) -> Result<(), i64> {
     }
 }
 
-/// O descritor `fd` é de um arquivo da camada: grava-o agora (`fsync`, `mmap`). A troca do
-/// descritor acontece na próxima volta à tabela, que é esta mesma.
+/// The descriptor `fd` belongs to a layer file: write it now (`fsync`, `mmap`). The swap of the
+/// descriptor happens on the next return to the table, which is this very one.
 pub(super) fn ensure(fd: u64) -> Result<(), i64> {
     with(|t| {
         if let Some(Some(Fd::Ram { node, .. })) = t.fds.get(fd as usize) {
@@ -380,13 +380,13 @@ pub(super) fn ensure(fd: u64) -> Result<(), i64> {
     })
 }
 
-/// Grava tudo o que a tabela `t` pode enviar a outro processo e troca os descritores.
+/// Writes everything the table `t` can send to another process and swaps the descriptors.
 pub(super) fn everything_in_table(t: &mut Table) {
     everything();
     adopt(t);
 }
 
-/// Primeira coisa de cada volta à tabela: grava o que venceu e troca os descritores.
+/// First thing on each return to the table: writes what expired and swaps the descriptors.
 pub(super) fn input(t: &mut Table) {
     if N.load(Ordering::Relaxed) != 0 {
         win();
@@ -409,20 +409,20 @@ fn win() {
     }
 }
 
-/// Troca por `Fd::File` os descritores dos arquivos que acabaram de ir ao disco.
+/// Swaps to `Fd::File` the descriptors of the files that have just gone to disk.
 fn adopt(t: &mut Table) {
     if !PENDING.swap(false, Ordering::SeqCst) {
         return;
     }
-    let list = std::mem::take(&mut *ADOPTED.lock().expect("adotados"));
+    let list = std::mem::take(&mut *ADOPTED.lock().expect("adopted"));
     for (no, host, size, mtime) in list {
-        // Alguém gravou no nó depois da cópia (outra thread, sem a tabela): copia de novo.
+        // Someone wrote to the node after the copy (another thread, without the table): copy again.
         if (no.size() != size || no.meta.stat(0).mtime != mtime)
             && let Ok(f) = OpenOptions::new().write(true).open(&host)
         {
             let _ = copy(&no, &f);
         }
-        // As duplicatas dividem a posição e, no disco, o mesmo handle.
+        // Duplicates share the position and, on disk, the same handle.
         let mut groups: Vec<(*const Cursor, File)> = Vec::new();
         for slot in t.fds.iter_mut() {
             let Some(Fd::Ram {
@@ -446,7 +446,7 @@ fn adopt(t: &mut Table) {
                 None => {
                     let open = open_host(&host, *readable, *writable, *append).and_then(|mut f| {
                         if !*append {
-                            f.seek(SeekFrom::Start(*pos.lock().expect("sem erro")))?;
+                            f.seek(SeekFrom::Start(*pos.lock().expect("no error")))?;
                         }
                         Ok(f)
                     });
@@ -483,7 +483,7 @@ fn open_host(host: &Path, read: bool, write: bool, append: bool) -> io::Result<F
     o.open(host)
 }
 
-/// Chamada pela thread do cache: grava o que venceu sem esperar a tabela.
+/// Called by the cache thread: writes what expired without waiting for the table.
 pub fn tick() {
     if N.load(Ordering::Relaxed) == 0 && !PENDING.load(Ordering::Relaxed) {
         return;

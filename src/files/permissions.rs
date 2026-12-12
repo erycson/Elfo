@@ -1,17 +1,17 @@
-//! Permissões virtuais dos arquivos do disco: modo, dono e grupo ficam numa tabela do loader,
-//! na memória comum da árvore, e não nos atributos estendidos (EA) do NTFS. Criar um EA custa
-//! de 15 a 90 µs por arquivo (medido); inserir na tabela custa menos de 1 µs.
+//! Virtual permissions for disk files: mode, owner and group live in a loader table,
+//! in the tree's shared memory, and not in NTFS extended attributes (EA). Creating an EA costs
+//! 15 to 90 µs per file (measured); inserting into the table costs under 1 µs.
 //!
-//! A chave é a identidade do NTFS (`FileId` + data de criação), que sobrevive a `rename` e é
-//! a mesma nos hardlinks; a data de criação evita que um id reaproveitado herde o modo de um
-//! arquivo apagado. Só existe registro para o que foge do padrão do Windows (arquivo 0755,
-//! diretório 0755, uid e gid 0). Sem registro, vale o EA do WSL, se o arquivo tiver um.
+//! The key is the NTFS identity (`FileId` + creation time), which survives `rename` and is
+//! the same across hard links; the creation time keeps a reused id from inheriting the mode of a
+//! deleted file. A record exists only for what departs from the Windows default (file 0755,
+//! directory 0755, uid and gid 0). Without a record, the WSL EA applies, if the file has one.
 //!
-//! Persistência: cada raiz do convidado (a raiz do loader e cada volume) guarda um log de
-//! registros fixos de 32 bytes num fluxo alternativo da própria pasta (`<root>:elfo.perms`),
-//! que não aparece em listagem nenhuma e acompanha o disco. É lido ao registrar a raiz; cada
-//! mudança acrescenta um registro (o último vence). Volume sem fluxos alternativos (FAT, alguns
-//! compartilhamentos de rede) fica só com a tabela em memória.
+//! Persistence: each guest root (the loader root and each volume) keeps a log of
+//! fixed 32-byte records in an alternate stream of the folder itself (`<root>:elfo.perms`),
+//! which shows up in no listing and travels with the disk. It is read when the root is registered; each
+//! change appends a record (the last one wins). A volume without alternate streams (FAT, some
+//! network shares) keeps only the in-memory table.
 
 use crate::hostfs::Open as OpenOptions;
 use crate::ram::common::{self, Vector};
@@ -25,11 +25,11 @@ pub const HAS_UID: u32 = 2;
 pub const HAS_GID: u32 = 4;
 const MAGIC: u32 = 0xE1F0;
 const SIZE: usize = 32;
-/// Necessário para abrir um fluxo de um diretório.
+/// Required to open a stream of a directory.
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const STREAM: &str = ":elfo.perms";
 
-/// Um registro: o que o convidado definiu para um arquivo.
+/// A record: what the guest defined for a file.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reg {
@@ -38,7 +38,7 @@ pub struct Reg {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    /// Bits `TEM_*` na parte baixa; `MAGIC` na alta (valida o registro no log).
+    /// `TEM_*` bits in the low part; `MAGIC` in the high part (validates the record in the log).
     pub flags: u32,
 }
 
@@ -49,7 +49,7 @@ impl Reg {
     pub fn has(&self, bit: u32) -> bool {
         self.flags & bit != 0
     }
-    fn para_bytes(&self) -> [u8; SIZE] {
+    fn encode(&self) -> [u8; SIZE] {
         let mut b = [0u8; SIZE];
         b[0..8].copy_from_slice(&self.id.to_le_bytes());
         b[8..16].copy_from_slice(&self.creation.to_le_bytes());
@@ -75,34 +75,34 @@ impl Reg {
 
 fn table() -> &'static mut Vector {
     let p = common::permissions_root();
-    // SAFETY: campo do cabeçalho; zero é "ainda não criado". Com a trava tomada.
+    // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<Vector>()).expect("memoria comum");
+            *p = common::allocate(size_of::<Vector>()).expect("shared memory");
         }
         &mut *(*p as *mut Vector)
     }
 }
 
 fn regs() -> &'static mut [Reg] {
-    // SAFETY: o vetor é de `Reg`. Com a trava tomada.
+    // SAFETY: the vector holds `Reg`. With the lock held.
     unsafe { table().slice::<Reg>() }
 }
 
-/// Coloca o registro na tabela, trocando o de mesma chave. Com a trava tomada.
+/// Puts the record in the table, replacing the one with the same key. With the lock held.
 fn put(r: Reg) {
     match regs().binary_search_by_key(&r.key(), Reg::key) {
         Ok(i) => regs()[i] = r,
         Err(i) => {
-            table().insert(i, r).expect("memoria comum");
+            table().insert(i, r).expect("shared memory");
         }
     }
 }
 
-/// O registro de um arquivo, se o convidado definiu algo para ele.
+/// A file's record, if the guest defined anything for it.
 pub fn query(id: u64, creation: i64) -> Option<Reg> {
-    // Leitura sem a trava: se ninguém definiu nada, o `stat` não paga nada.
-    // SAFETY: campo do cabeçalho, lido de relance.
+    // Read without the lock: if nobody defined anything, `stat` pays nothing.
+    // SAFETY: header field, read at a glance.
     if unsafe { common::permissions_root().read_volatile() } == 0 {
         return None;
     }
@@ -114,11 +114,11 @@ pub fn query(id: u64, creation: i64) -> Option<Reg> {
 }
 
 struct Root {
-    /// Como o loader a conhece (os caminhos resolvidos começam por ela).
+    /// How the loader knows it (resolved paths start with it).
     prefix: PathBuf,
-    /// Caminho absoluto do fluxo do log.
+    /// Absolute path of the log stream.
     stream: PathBuf,
-    /// Handle de anexar, deste processo (o handle não vale em outro processo).
+    /// Append handle, belonging to this process (the handle is not valid in another process).
     file: Option<(u32, Option<File>)>,
 }
 
@@ -133,7 +133,7 @@ fn open_log(stream: &Path) -> Option<File> {
         .ok()
 }
 
-/// Registra uma raiz do convidado e carrega o log dela para a tabela.
+/// Registers a guest root and loads its log into the table.
 pub fn register_root(dir: &Path) {
     let Ok(abs) = std::path::absolute(dir) else {
         return;
@@ -142,7 +142,7 @@ pub fn register_root(dir: &Path) {
     stream.push(STREAM);
     let stream = PathBuf::from(stream);
     {
-        let mut rs = ROOTS.lock().expect("raizes");
+        let mut rs = ROOTS.lock().expect("roots");
         if rs.iter().any(|r| r.prefix == dir) {
             return;
         }
@@ -172,9 +172,9 @@ pub fn register_root(dir: &Path) {
             }
         }
     }
-    // Muito registro velho no log: reescreve só com o último de cada arquivo.
+    // Too many stale records in the log: rewrite with only the latest of each file.
     if read > 4096 && read > 4 * unique.len() {
-        let new: Vec<u8> = unique.iter().flat_map(Reg::para_bytes).collect();
+        let new: Vec<u8> = unique.iter().flat_map(Reg::encode).collect();
         if let Ok(mut f) = OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -186,8 +186,8 @@ pub fn register_root(dir: &Path) {
     }
 }
 
-/// Define modo, dono e/ou grupo do arquivo `path` (de identidade `id`/`creation`): atualiza a
-/// tabela e acrescenta o registro ao log da raiz que contém o caminho.
+/// Sets mode, owner and/or group of file `path` (with identity `id`/`creation`): updates the
+/// table and appends the record to the log of the root that contains the path.
 pub fn define(
     path: &Path,
     id: u64,
@@ -221,8 +221,8 @@ pub fn define(
         put(r);
         r
     };
-    let mut rs = ROOTS.lock().expect("raizes");
-    // A raiz de prefixo mais longo que contém o caminho.
+    let mut rs = ROOTS.lock().expect("roots");
+    // The root with the longest prefix that contains the path.
     let Some(root) = rs
         .iter_mut()
         .filter(|r| path.starts_with(&r.prefix))
@@ -235,7 +235,7 @@ pub fn define(
         root.file = Some((self_pid, open_log(&root.stream)));
     }
     if let Some((_, Some(f))) = root.file.as_mut() {
-        let _ = f.write_all(&reg.para_bytes());
+        let _ = f.write_all(&reg.encode());
     }
 }
 
@@ -253,8 +253,8 @@ mod tests {
             gid: 100,
             flags: HAS_MODE | HAS_UID,
         };
-        assert_eq!(Reg::from_bytes(&r.para_bytes()), Some(r));
-        let mut bad = r.para_bytes();
+        assert_eq!(Reg::from_bytes(&r.encode()), Some(r));
+        let mut bad = r.encode();
         bad[31] = 0;
         assert_eq!(Reg::from_bytes(&bad), None);
     }

@@ -1,15 +1,15 @@
-//! Acesso à memória do convidado. O convidado roda no mesmo processo, então os
-//! ponteiros Linux são ponteiros reais. Toda leitura de ponteiro vindo do convidado
-//! passa por aqui, para que o `unsafe` fique concentrado num lugar só.
+//! Access to guest memory. The guest runs in the same process, so Linux
+//! pointers are real pointers. Every read of a pointer coming from the guest
+//! goes through here, so that the `unsafe` stays concentrated in one place.
 
 use std::ptr;
 
-/// Lê `size` bytes (1, 2, 4 ou 8) little-endian em `addr`.
+/// Reads `size` bytes (1, 2, 4 or 8) little-endian at `addr`.
 ///
 /// # Safety
-/// `addr..addr+size` deve ser memória legível do convidado.
+/// `addr..addr+size` must be readable guest memory.
 pub unsafe fn read(addr: u64, size: usize) -> u64 {
-    // SAFETY: o chamador garante que o intervalo é legível.
+    // SAFETY: the caller guarantees the range is readable.
     unsafe {
         match size {
             1 => *(addr as *const u8) as u64,
@@ -20,12 +20,12 @@ pub unsafe fn read(addr: u64, size: usize) -> u64 {
     }
 }
 
-/// Escreve os `size` bytes menos significativos de `v` em `addr`.
+/// Writes the `size` least significant bytes of `v` to `addr`.
 ///
 /// # Safety
-/// `addr..addr+size` deve ser memória gravável do convidado.
+/// `addr..addr+size` must be writable guest memory.
 pub unsafe fn write(addr: u64, size: usize, v: u64) {
-    // SAFETY: o chamador garante que o intervalo é gravável.
+    // SAFETY: the caller guarantees the range is writable.
     unsafe {
         match size {
             1 => *(addr as *mut u8) = v as u8,
@@ -36,35 +36,35 @@ pub unsafe fn write(addr: u64, size: usize, v: u64) {
     }
 }
 
-/// Fatia de `len` bytes do convidado começando em `addr`.
+/// Slice of `len` guest bytes starting at `addr`.
 ///
 /// # Safety
-/// `addr..addr+len` deve ser memória legível, que fique válida pela vida de `'a`.
+/// `addr..addr+len` must be readable memory that stays valid for the lifetime of `'a`.
 pub unsafe fn slice<'a>(addr: u64, len: usize) -> &'a [u8] {
-    // O kernel do Windows não passa pelo tratador de falhas: o mapeamento tem de estar montado.
+    // The Windows kernel does not go through the fault handler: the mapping must already be set up.
     crate::mm::touch(addr, len);
-    // SAFETY: o chamador garante validade e legibilidade do intervalo.
+    // SAFETY: the caller guarantees the range is valid and readable.
     unsafe { std::slice::from_raw_parts(addr as *const u8, len) }
 }
 
-/// String terminada em NUL no convidado (até `max` bytes), em UTF-8 com perdas se inválida.
+/// NUL-terminated string in the guest (up to `max` bytes), lossy UTF-8 if invalid.
 ///
 /// # Safety
-/// `addr` deve apontar para memória legível até o NUL ou até `max` bytes.
+/// `addr` must point to readable memory up to the NUL or up to `max` bytes.
 pub unsafe fn cstr(addr: u64, max: usize) -> String {
-    // SAFETY: o chamador garante que a leitura até o NUL/limite é válida.
+    // SAFETY: the caller guarantees that reading up to the NUL/limit is valid.
     let bytes = unsafe { slice(addr, max) };
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(max);
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-/// Fatia mutável de `len` bytes do convidado (para read e getcwd).
+/// Mutable slice of `len` guest bytes (for read and getcwd).
 ///
 /// # Safety
-/// `addr..addr+len` deve ser memória gravável do convidado, sem alias durante o uso.
+/// `addr..addr+len` must be writable guest memory, with no alias during use.
 pub unsafe fn slice_mut<'a>(addr: u64, len: usize) -> &'a mut [u8] {
-    // O kernel do Windows não passa pelo tratador de falhas: o mapeamento tem de estar montado.
+    // The Windows kernel does not go through the fault handler: the mapping must already be set up.
     crate::mm::touch(addr, len);
-    // SAFETY: o chamador garante validade, escrita e exclusividade do intervalo.
+    // SAFETY: the caller guarantees validity, writability and exclusivity of the range.
     unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) }
 }

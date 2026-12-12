@@ -1,6 +1,6 @@
-//! Tabela dos pontos reescritos: endereço -> instrução original.
-//! Fica ordenada por endereço, então a busca é binária e não usa hashing.
-//! Cresce quando uma região executável é mapeada (mmap/mprotect com PROT_EXEC).
+//! Table of rewritten sites: address -> original instruction.
+//! It stays sorted by address, so lookup is a binary search and needs no hashing.
+//! It grows when an executable region is mapped (mmap/mprotect with PROT_EXEC).
 
 use iced_x86::Instruction;
 
@@ -16,7 +16,7 @@ impl Sites {
         }
     }
 
-    /// Acrescenta pontos novos (de outra região) mantendo a ordenação.
+    /// Adds new sites (from another region) while keeping the ordering.
     pub fn extend(&mut self, more: Vec<Instruction>) {
         if more.is_empty() {
             return;

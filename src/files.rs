@@ -1,7 +1,7 @@
-//! Tabela de descritores de arquivo do convidado.
-//! Caminhos do convidado são resolvidos dentro da pasta da imagem (a raiz "/" do convidado); a
-//! resolução de "..", diretório corrente e links fica em `ops`. /proc é virtual (src/procfs.rs).
-//! Arquivos são gravados no disco de verdade: a RAM só guarda o que o convidado mapeou.
+//! The guest's file descriptor table.
+//! Guest paths are resolved inside the image folder (the guest's "/" root); the
+//! resolution of "..", the current directory and links lives in `ops`. /proc is virtual (src/procfs.rs).
+//! Files are written to the real disk: RAM only keeps what the guest mapped.
 
 pub mod cache;
 mod disk;
@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
-/// O mesmo que o `RLIMIT_NOFILE` informado.
+/// Same as the reported `RLIMIT_NOFILE`.
 const MAX_FDS: usize = 1024;
 
 const O_WRONLY: u64 = 1;
@@ -61,10 +61,10 @@ pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
 pub const DT_LNK: u8 = 10;
 
-/// Caracteres que o NTFS não aceita em nomes; no disco viram U+F000+c, como no WSL.
+/// Characters NTFS does not accept in names; on disk they become U+F000+c, as in WSL.
 const FORBIDDEN: &[char] = &['<', '>', ':', '"', '|', '?', '*', '\\'];
 
-/// Dispositivos de /dev que o loader simula.
+/// /dev devices that the loader simulates.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Dev {
     Null,
@@ -82,7 +82,7 @@ const DEVICES: &[(&str, Dev, u64)] = &[
 ];
 
 pub enum Fd {
-    /// Ponta de um pipe anônimo do NT. `without_wait` (O_NONBLOCK) vale para as duplicatas.
+    /// End of an anonymous NT pipe. `without_wait` (O_NONBLOCK) is shared by duplicates.
     Pipe {
         f: Arc<File>,
         write: bool,
@@ -90,35 +90,35 @@ pub enum Fd {
         ino: u64,
     },
     Socket(Arc<socket::Socket>),
-    /// Conjunto de um epoll.
+    /// The set of an epoll.
     Epoll(wait::Set),
-    /// signalfd: máscara e O_NONBLOCK valem para as duplicatas.
+    /// signalfd: mask and O_NONBLOCK are shared by duplicates.
     Signals(Arc<AtomicU64>, Arc<AtomicBool>),
-    /// eventfd, timerfd ou pidfd.
+    /// eventfd, timerfd or pidfd.
     Object(Arc<Object>),
     Stdin,
     Stdout,
     Stderr,
-    /// Arquivo do host.
+    /// Host file.
     File {
-        /// Antes de `f`: é solta enquanto o handle ainda vale.
+        /// Before `f`: released while the handle is still valid.
         mark: locks::Mark,
         f: File,
-        /// Caminho do convidado (normalizado) usado para /proc/<pid>/fd/N.
+        /// Guest path (normalized) used for /proc/<pid>/fd/N.
         name: String,
         append: bool,
         readable: bool,
         writable: bool,
     },
-    /// Diretório: entradas (nome, d_type) listadas na abertura e posição do getdents64.
+    /// Directory: entries (name, d_type) listed at open time and the getdents64 position.
     Dir {
         mark: locks::Mark,
         entries: Vec<(String, u8)>,
         pos: usize,
         name: String,
     },
-    /// Arquivo em RAM (prefixo configurado em ELFO_TMPFS). `pos` e `mark` são compartilhados
-    /// entre duplicatas, como na descrição de arquivo aberto do Linux.
+    /// RAM file (prefix configured in ELFO_TMPFS). `pos` and `mark` are shared
+    /// between duplicates, as in the Linux open file description.
     Ram {
         node: Node,
         pos: Arc<Cursor>,
@@ -128,35 +128,35 @@ pub enum Fd {
         append: bool,
         name: String,
     },
-    /// Arquivo virtual de /proc: conteúdo gerado na abertura.
+    /// Virtual /proc file: content generated at open time.
     Mem {
         data: Vec<u8>,
         pos: usize,
         name: String,
     },
-    /// Dispositivo de /dev.
+    /// /dev device.
     Dev {
         dev: Dev,
         name: String,
     },
 }
 
-/// Conteúdo de um arquivo em RAM. Compartilhado por todos os descritores que o abriram.
+/// Contents of a RAM file. Shared by all descriptors that opened it.
 pub type Node = Arc<RamNode>;
 
 struct Table {
     root: PathBuf,
     fds: Vec<Option<Fd>>,
-    /// Prefixos do convidado (normalizados, ex.: "/tmp") servidos em RAM.
+    /// Guest prefixes (normalized, e.g. "/tmp") served from RAM.
     tmpfs: Vec<String>,
-    /// Temp FS, pela chave do caminho do convidado normalizado.
+    /// Temp FS, keyed by the normalized guest path.
     ram: Space,
     cwd: String,
-    /// Raiz do `chroot`, como caminho do convidado sem a barra final ("" = sem chroot). Os
-    /// caminhos que circulam por dentro são sempre os completos; só o convidado os vê sem ela.
+    /// Root of the `chroot`, as a guest path without the trailing slash ("" = no chroot). The
+    /// paths circulating inside are always the full ones; only the guest sees them without it.
     jail: String,
     umask: u32,
-    /// Descritores com FD_CLOEXEC: fechados no execve.
+    /// Descriptors with FD_CLOEXEC: closed on execve.
     cloexec: BTreeSet<usize>,
 }
 
@@ -183,16 +183,16 @@ fn new_table(root: PathBuf, tmpfs: &[String]) -> Table {
     }
 }
 
-/// Inicializa a tabela com stdin/stdout/stderr, a raiz do convidado e os prefixos em RAM.
+/// Initializes the table with stdin/stdout/stderr, the guest root and the RAM prefixes.
 pub fn init(root: PathBuf, tmpfs: &[String]) {
-    // Com tudo em RAM não há arquivo do disco na raiz: nada de permissões a carregar.
+    // With everything in RAM there is no disk file at the root: no permissions to load.
     if !tmpfs.iter().any(|p| p == "/") {
         permissions::register_root(&root);
     }
-    *TABLE.lock().expect("mutex de arquivos envenenado") = Some(new_table(root, tmpfs));
+    *TABLE.lock().expect("files mutex poisoned") = Some(new_table(root, tmpfs));
 }
 
-/// Prefixos em RAM vindos de ELFO_TMPFS (separados por vírgula). Ausente = tudo no disco.
+/// RAM prefixes from ELFO_TMPFS (comma-separated). Absent = everything on disk.
 pub fn tmpfs_from_env() -> Vec<String> {
     std::env::var("ELFO_TMPFS")
         .map(|v| {
@@ -204,8 +204,8 @@ pub fn tmpfs_from_env() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Caminho do convidado normalizado ("/a/b"), sem "." e barras repetidas.
-/// Devolve None se houver ".." (quem resolve ".." é `ops`).
+/// Normalized guest path ("/a/b"), without "." and repeated slashes.
+/// Returns None if there is ".." (`ops` resolves "..").
 fn norm(guest: &str) -> Option<String> {
     let mut out = String::new();
     for comp in guest.split('/') {
@@ -225,7 +225,7 @@ fn norm(guest: &str) -> Option<String> {
 }
 
 impl Table {
-    /// O caminho como o convidado o vê: sem a raiz do `chroot`.
+    /// The path as the guest sees it: without the `chroot` root.
     fn root_outside(&self, global: &str) -> String {
         if self.jail.is_empty() {
             return global.to_string();
@@ -233,33 +233,32 @@ impl Table {
         match global.strip_prefix(self.jail.as_str()) {
             Some("") => "/".to_string(),
             Some(rest) if rest.starts_with('/') => rest.to_string(),
-            // Fora da raiz (o diretório corrente de antes do chroot): como o Linux mostra.
+            // Outside the root (the current directory from before the chroot): as Linux shows it.
             _ if global.starts_with('/') => format!("(unreachable){global}"),
             _ => global.to_string(),
         }
     }
 }
 
-/// Um volume: pasta do host montada num caminho do convidado (degrau 7).
+/// A volume: a host folder mounted at a guest path (step 7).
 pub struct Volume {
     pub guest: String,
     pub host: PathBuf,
     pub only_read: bool,
-    /// Cache de escrita do volume (extensão Elfo), se pedido.
+    /// The volume's write cache (an Elfo extension), if requested.
     pub cache: Option<Arc<cache::Cache>>,
 }
 
 static VOLUMES: std::sync::OnceLock<Vec<Volume>> = std::sync::OnceLock::new();
 
-/// Registra os volumes da execução. Cada ponto de montagem vira um diretório no espaço de
-/// nomes em RAM, para aparecer na listagem do pai. Só vale uma vez por processo.
+/// Registers the volumes of this run. Each mount point becomes a directory in the RAM
+/// namespace, so it shows up in the parent's listing. Only valid once per process.
 pub fn mount_volumes(volumes: Vec<Volume>) -> Result<(), String> {
     let mut vs = Vec::new();
     for v in volumes {
-        let guest =
-            norm(&v.guest).ok_or_else(|| format!("volume {}: caminho invalido", v.guest))?;
+        let guest = norm(&v.guest).ok_or_else(|| format!("volume {}: invalid path", v.guest))?;
         if guest == "/" {
-            return Err("volume em / nao e suportado".to_string());
+            return Err("a volume at / is not supported".to_string());
         }
         crate::hostfs::create_dir_all(&v.host)
             .map_err(|e| format!("volume {guest}: {}: {e}", v.host.display()))?;
@@ -282,10 +281,10 @@ pub fn mount_volumes(volumes: Vec<Volume>) -> Result<(), String> {
     cache::register(vs.iter().filter_map(|v| v.cache.clone()).collect());
     VOLUMES
         .set(vs)
-        .map_err(|_| "volumes ja montados".to_string())
+        .map_err(|_| "volumes already mounted".to_string())
 }
 
-/// Volume que contém `guest` (o de caminho mais longo) e o resto do caminho dentro dele.
+/// The volume containing `guest` (the one with the longest path) and the rest of the path inside it.
 fn volume_of(guest: &str) -> Option<(&'static Volume, String)> {
     let key = norm(guest)?;
     VOLUMES
@@ -300,12 +299,12 @@ fn volume_of(guest: &str) -> Option<(&'static Volume, String)> {
         .map(|v| (v, key[v.guest.len()..].to_string()))
 }
 
-/// O caminho está num volume montado como somente leitura?
+/// Is the path on a volume mounted read-only?
 fn volume_ro(guest: &str) -> bool {
     volume_of(guest).is_some_and(|(v, _)| v.only_read)
 }
 
-/// Chave em RAM se `guest` está em um prefixo configurado; None se é do disco.
+/// RAM key if `guest` is under a configured prefix; None if it is on disk.
 fn ram_key(t: &Table, guest: &str) -> Option<String> {
     let key = norm(guest)?;
     if volume_of(&key).is_some() {
@@ -323,7 +322,7 @@ fn ram_is_dir(t: &Table, key: &str) -> bool {
     matches!(t.ram.get(key), Some(RamEntry::Dir(_)))
 }
 
-/// Entradas diretas de um diretório em RAM.
+/// Direct entries of a RAM directory.
 fn ram_list(t: &Table, key: &str) -> Vec<(String, u8)> {
     let prefix = format!("{}/", key.trim_end_matches('/'));
     let mut entries = points();
@@ -348,8 +347,8 @@ fn points() -> Vec<(String, u8)> {
 }
 
 fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
-    let mut g = TABLE.lock().expect("mutex de arquivos envenenado");
-    let t = g.as_mut().expect("files::init nao foi chamado");
+    let mut g = TABLE.lock().expect("files mutex poisoned");
+    let t = g.as_mut().expect("files::init was not called");
     overlay::input(t);
     f(t)
 }
@@ -375,15 +374,15 @@ fn host_name(name: &str) -> String {
         .collect()
 }
 
-/// Converte um caminho do convidado, já sem "..", em caminho do Windows dentro da raiz.
+/// Converts a guest path, already free of "..", into a Windows path inside the root.
 pub fn resolve(root: &Path, guest: &str) -> Result<PathBuf, i64> {
     let out = match volume_of(guest) {
         Some((v, rest)) => join(v.host.clone(), &rest)?,
         None => join(root.to_path_buf(), guest)?,
     };
-    // O arquivo novo que só existe na RAM precisa estar no disco antes de olhar o caminho.
+    // A new file that exists only in RAM must be on disk before looking at the path.
     overlay::before(&out)?;
-    // O que o cache de volume ainda não gravou precisa estar no disco antes de olhar o caminho.
+    // What the volume cache has not yet written must be on disk before looking at the path.
     if let Err(c) = cache::path_before(&out) {
         return Err(io_errno(&io::Error::from_raw_os_error(c)));
     }
@@ -401,7 +400,7 @@ fn join(mut out: PathBuf, rest: &str) -> Result<PathBuf, i64> {
     Ok(out)
 }
 
-/// Cache de escrita do volume que contém o arquivo `guest`, com o caminho dele no host.
+/// Write cache of the volume containing file `guest`, with its host path.
 fn cache_of(guest: &str) -> Option<(&'static Arc<cache::Cache>, PathBuf)> {
     if !cache::active() {
         return None;
@@ -411,7 +410,7 @@ fn cache_of(guest: &str) -> Option<(&'static Arc<cache::Cache>, PathBuf)> {
     Some((c, join(v.host.clone(), &rest).ok()?))
 }
 
-/// Grava pelo cache do volume, se o arquivo estiver num. `None`: grava direto.
+/// Writes through the volume's cache, if the file is on one. `None`: writes directly.
 fn write_in_cache(
     f: &File,
     guest: &str,
@@ -423,7 +422,7 @@ fn write_in_cache(
     c.write(&host, f, append, off, data).transpose()
 }
 
-/// Antes de olhar os dados do arquivo `guest` no disco (leitura, tamanho, mapeamento...).
+/// Before looking at the data of file `guest` on disk (read, size, mapping...).
 fn cache_drain(guest: &str) -> Result<(), i64> {
     match cache_of(guest) {
         Some((c, host)) => c
@@ -433,7 +432,7 @@ fn cache_drain(guest: &str) -> Result<(), i64> {
     }
 }
 
-/// O arquivo vai ser mapeado: dali em diante grava direto, para o mapeamento ver tudo.
+/// The file is about to be mapped: from then on it is written directly, so the mapping sees everything.
 fn cache_release(guest: &str) -> Result<(), i64> {
     if let Some((c, host)) = cache_of(guest) {
         c.release(&host);
@@ -441,12 +440,12 @@ fn cache_release(guest: &str) -> Result<(), i64> {
     Ok(())
 }
 
-/// Nome de um arquivo do host como o convidado o vê (desfaz a troca dos caracteres do Windows).
+/// Name of a host file as the guest sees it (undoes the substitution of Windows characters).
 pub fn name_in_guest(host: &str) -> String {
     host_name(host)
 }
 
-/// Modo (com o tipo) e, se for link simbólico, o alvo de um caminho do host. Serve ao build.
+/// Mode (with the type) and, for a symbolic link, the target of a host path. Serves the build.
 pub fn host_info(path: &Path) -> io::Result<(u32, Option<String>)> {
     let st = disk::stat(path)?;
     let target = if st.mode & S_IFMT == S_IFLNK {
@@ -457,7 +456,7 @@ pub fn host_info(path: &Path) -> io::Result<(u32, Option<String>)> {
     Ok((st.mode, target))
 }
 
-/// A camada em RAM inteira (menos /dev e /proc), para o `build` guardar o que um `RUN` fez.
+/// The entire RAM layer (except /dev and /proc), so `build` keeps what a `RUN` did.
 pub fn dump() -> Vec<crate::image::Node> {
     with(|t| {
         let mut nodes = Vec::new();
@@ -495,7 +494,7 @@ pub fn dump() -> Vec<crate::image::Node> {
     })
 }
 
-/// Põe uma entrada no espaço de nomes em RAM (a camada da imagem). Os pais já existem.
+/// Puts an entry in the RAM namespace (the image layer). The parents already exist.
 pub fn seed(
     path: &str,
     mode: u32,
@@ -504,7 +503,7 @@ pub fn seed(
     data: &[u8],
     target: Option<&str>,
 ) -> Result<(), String> {
-    let key = norm(path).ok_or_else(|| format!("caminho invalido na imagem: {path}"))?;
+    let key = norm(path).ok_or_else(|| format!("invalid path in image: {path}"))?;
     let no = RamNode::with_mode(mode);
     no.meta.change(|a| {
         a.uid = uid;
@@ -530,7 +529,7 @@ pub fn seed(
 }
 
 fn io_errno(e: &io::Error) -> i64 {
-    // Códigos do Windows que `ErrorKind` não separa.
+    // Windows codes that `ErrorKind` does not separate.
     let code = match e.raw_os_error() {
         Some(17) => Some(EXDEV),
         Some(32 | 33 | 1224) => Some(EBUSY),
@@ -539,7 +538,7 @@ fn io_errno(e: &io::Error) -> i64 {
         Some(145) => Some(ENOTEMPTY),
         Some(206) => Some(ENAMETOOLONG),
         Some(267) => Some(ENOTDIR),
-        // Reparse point que o Windows não segue (link simbólico no meio do caminho).
+        // Reparse point that Windows does not follow (symbolic link in the middle of the path).
         Some(1920 | 1921) => Some(ELOOP),
         Some(1314) => Some(EPERM),
         _ => None,
@@ -553,13 +552,13 @@ fn io_errno(e: &io::Error) -> i64 {
     })
 }
 
-/// true se o caminho do convidado está em /proc (virtual).
+/// true if the guest path is in /proc (virtual).
 fn is_proc(guest: &str) -> bool {
     guest == "/proc" || guest.starts_with("/proc/")
 }
 
-/// Identidade estável de um arquivo (st_ino): hash FNV-1a do caminho no host, sem zero.
-/// O musl compara st_dev/st_ino para não carregar duas vezes a mesma biblioteca.
+/// Stable identity of a file (st_ino): FNV-1a hash of the host path, never zero.
+/// musl compares st_dev/st_ino so as not to load the same library twice.
 pub fn ident(path: &Path) -> u64 {
     let s = path.to_string_lossy().to_lowercase();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -570,7 +569,7 @@ pub fn ident(path: &Path) -> u64 {
     h | 1
 }
 
-/// Metadados de /dev e dos dispositivos simulados.
+/// Metadata of /dev and the simulated devices.
 fn dev_stat(guest: &str) -> Option<Stat> {
     if guest == "/dev" {
         return Some(Stat::simple(S_IFDIR | 0o755, 4096, ident(Path::new(guest))));
@@ -615,12 +614,12 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
     Some(with(|t| install(&mut t.fds, input)))
 }
 
-/// true se `fd` é /dev/zero (mmap dele é memória anônima).
+/// true if `fd` is /dev/zero (its mmap is anonymous memory).
 pub fn is_zero(fd: u64) -> bool {
     with_fd(fd, |e| matches!(e, Fd::Dev { dev: Dev::Zero, .. })).unwrap_or(false)
 }
 
-/// open com o modo padrão de criação (0666).
+/// open with the default creation mode (0666).
 pub fn open(guest: &str, flags: u64) -> i64 {
     open_mode(guest, flags, 0o666)
 }
@@ -640,8 +639,8 @@ pub fn open_at(dirfd: u64, path: &str, flags: u64, mode: u32) -> i64 {
     fd
 }
 
-/// open de um caminho absoluto já resolvido: arquivo, diretório (só leitura), dispositivo ou
-/// arquivo de /proc.
+/// open of an already-resolved absolute path: file, directory (read-only), device or
+/// /proc file.
 fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
     if !inotify::active() {
         return open_path(guest, flags, mode);
@@ -672,7 +671,7 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
     {
         return e;
     }
-    // Um FIFO espera a outra ponta fora da tabela.
+    // A FIFO waits for the other end outside the table.
     let mut fifo = None;
     let r = with(|t| {
         let perm = mode & 0o7777 & !t.umask;
@@ -686,7 +685,7 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
             Ok(p) => p,
             Err(e) => return e,
         };
-        // O link nativo do Windows seria seguido pela abertura; o Linux recusa com ELOOP.
+        // The native Windows link would be followed by the open; Linux refuses with ELOOP.
         if flags & O_NOFOLLOW != 0 && disk::stat(&path).is_ok_and(|s| s.mode & S_IFMT == S_IFLNK) {
             return -ELOOP;
         }
@@ -696,7 +695,7 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
                     return -ENOTDIR;
                 }
                 let acc = flags & O_ACCMODE;
-                // Um handle só de escrita não deixa ler os atributos: aí se consulta pelo caminho.
+                // A write-only handle does not allow reading attributes: then query by path.
                 if let Ok(st) = disk::stat_handle(&f).or_else(|_| disk::stat(&path))
                     && st.mode & S_IFMT == S_IFIFO
                 {
@@ -716,8 +715,8 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
                     },
                 )
             }
-            // Diretório não abre como arquivo no Windows: só se consulta is_dir após a falha,
-            // para não pagar um stat extra em cada open de arquivo comum.
+            // A directory does not open as a file on Windows: is_dir is only queried after the failure,
+            // to avoid paying an extra stat on every regular-file open.
             Err(_) if crate::hostfs::is_dir(&path) => {
                 if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
                     return -EISDIR;
@@ -760,7 +759,7 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
     }
 }
 
-/// Abre um arquivo do disco; o que for criado recebe o modo pedido.
+/// Opens a disk file; what gets created receives the requested mode.
 fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     let acc = flags & O_ACCMODE;
     if flags & O_CREAT != 0 {
@@ -786,7 +785,7 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
         }
     }
     if acc != 0 && flags & O_TRUNC != 0 && flags & O_APPEND != 0 {
-        // A biblioteca padrão não aceita append com truncate numa só abertura.
+        // The standard library does not accept append with truncate in a single open.
         crate::mm::with_disk_loose(|| OpenOptions::new().write(true).truncate(true).open(path))?;
     }
     let mut o = OpenOptions::new();
@@ -801,8 +800,8 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     crate::mm::with_disk_loose(|| o.open(path))
 }
 
-/// Abertura de um caminho em RAM (ver `ram_key`).
-/// Instala o descritor de um FIFO; quem chama espera a outra ponta depois de soltar a tabela.
+/// Open of a RAM path (see `ram_key`).
+/// Installs a FIFO descriptor; the caller waits for the other end after releasing the table.
 fn open_fifo(
     t: &mut Table,
     key: u64,
@@ -900,19 +899,19 @@ fn open_ram(
     )
 }
 
-/// Lê de um arquivo em RAM a partir de `*pos` e avança o cursor.
+/// Reads from a RAM file starting at `*pos` and advances the cursor.
 fn ram_read(node: &Node, pos: &Cursor, buf: &mut [u8]) -> i64 {
-    let mut p = pos.lock().expect("sem erro");
+    let mut p = pos.lock().expect("no error");
     let n = node.read_at(*p, buf);
     *p += n as u64;
     n as i64
 }
 
-/// Lista um diretório do disco com "." e ".." primeiro (como o Linux), depois por nome. Os
-/// pontos de montagem virtuais aparecem mesmo que não existam no disco.
+/// Lists a disk directory with "." and ".." first (like Linux), then by name. The
+/// virtual mount points appear even if they do not exist on disk.
 fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>> {
-    // Os arquivos novos que só existem na RAM precisam aparecer.
-    overlay::before_dir(path).map_err(|_| io::Error::other("camada sobreposta"))?;
+    // New files that exist only in RAM must show up.
+    overlay::before_dir(path).map_err(|_| io::Error::other("overlay layer"))?;
     let mut names = BTreeMap::new();
     for e in crate::hostfs::read_dir(path)? {
         if cache::hide(path, &e.name.to_string_lossy()) {
@@ -942,7 +941,7 @@ fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>
     Ok(entries)
 }
 
-/// Põe `entry` no menor descritor livre (ou no fim da tabela, até MAX_FDS).
+/// Puts `entry` in the lowest free descriptor (or at the end of the table, up to MAX_FDS).
 fn install(fds: &mut Vec<Option<Fd>>, entry: Fd) -> i64 {
     if let Some(i) = fds.iter().position(Option::is_none) {
         fds[i] = Some(entry);
@@ -955,7 +954,7 @@ fn install(fds: &mut Vec<Option<Fd>>, entry: Fd) -> i64 {
     -EMFILE
 }
 
-/// getdents64: escreve registros linux_dirent64 a partir da posição do descritor.
+/// getdents64: writes linux_dirent64 records starting at the descriptor's position.
 pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
     with_fd(fd, |entry| match entry {
         Fd::Dir { entries, pos, .. } => {
@@ -964,7 +963,7 @@ pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
                 let (name, kind) = &entries[*pos];
                 let reclen = (19 + name.len() + 1 + 7) & !7;
                 if off + reclen > buf.len() {
-                    // Nem o primeiro registro coube.
+                    // Not even the first record fit.
                     if off == 0 {
                         return -EINVAL;
                     }
@@ -987,7 +986,7 @@ pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
     .unwrap_or_else(|e| e)
 }
 
-/// Avisa o inotify de `bits` sobre o arquivo ou diretório aberto em `fd`.
+/// Notifies inotify of `bits` about the file or directory open at `fd`.
 fn watch_fd(fd: u64, bits: u32) {
     if !inotify::active() {
         return;
@@ -1028,7 +1027,7 @@ pub fn close(fd: u64) -> i64 {
     })
 }
 
-/// Conteúdo inteiro de um arquivo do convidado.
+/// Entire contents of a guest file.
 pub fn read_everything(dirfd: u64, path: &str) -> Result<Vec<u8>, i64> {
     let fd = open_at(dirfd, path, 0, 0);
     if fd < 0 {
@@ -1047,7 +1046,7 @@ pub fn read_everything(dirfd: u64, path: &str) -> Result<Vec<u8>, i64> {
     r.map(|()| everything)
 }
 
-/// FD_CLOEXEC do descritor.
+/// FD_CLOEXEC of the descriptor.
 pub fn cloexec(fd: u64) -> Result<bool, i64> {
     with(|t| match t.fds.get(fd as usize) {
         Some(Some(_)) => Ok(t.cloexec.contains(&(fd as usize))),
@@ -1065,7 +1064,7 @@ pub fn mark_cloexec(fd: u64, yes: bool) {
     });
 }
 
-/// execve: fecha o que tem FD_CLOEXEC.
+/// execve: closes what has FD_CLOEXEC.
 pub fn close_in_exec() {
     with(|t| {
         for i in std::mem::take(&mut t.cloexec) {
@@ -1076,7 +1075,7 @@ pub fn close_in_exec() {
     });
 }
 
-/// FIONREAD: bytes que uma leitura entrega sem esperar (pipes e sockets).
+/// FIONREAD: bytes a read delivers without waiting (pipes and sockets).
 pub fn available(fd: u64) -> Result<u32, i64> {
     if let Some(s) = socket(fd) {
         return s.available();
@@ -1093,7 +1092,7 @@ pub fn available(fd: u64) -> Result<u32, i64> {
     })?
 }
 
-/// F_SETFL: só O_APPEND e O_NONBLOCK mudam depois de aberto.
+/// F_SETFL: only O_APPEND and O_NONBLOCK change after opening.
 pub fn setfl(fd: u64, flags: u64) -> i64 {
     with_fd(fd, |entry| match entry {
         Fd::Pipe { without_wait, .. } | Fd::Signals(_, without_wait) => {
@@ -1111,7 +1110,7 @@ pub fn setfl(fd: u64, flags: u64) -> i64 {
     .map_or_else(|e| e, |()| 0)
 }
 
-/// Executa `f` sobre o descritor `fd`. Erro -EBADF se o descritor não existir.
+/// Runs `f` on descriptor `fd`. Error -EBADF if the descriptor does not exist.
 pub fn with_fd<T>(fd: u64, f: impl FnOnce(&mut Fd) -> T) -> Result<T, i64> {
     with(|t| match t.fds.get_mut(fd as usize) {
         Some(Some(entry)) => Ok(f(entry)),
@@ -1119,7 +1118,7 @@ pub fn with_fd<T>(fd: u64, f: impl FnOnce(&mut Fd) -> T) -> Result<T, i64> {
     })
 }
 
-/// O socket de `fd`, se for um. Quem o usa não segura a tabela de descritores enquanto espera.
+/// The socket of `fd`, if it is one. Whoever uses it does not hold the descriptor table while waiting.
 pub fn socket(fd: u64) -> Option<Arc<socket::Socket>> {
     with_fd(fd, |entry| match entry {
         Fd::Socket(s) => Some(Arc::clone(s)),
@@ -1143,7 +1142,7 @@ pub fn install_socket(s: Arc<socket::Socket>, cloexec: bool) -> i64 {
     })
 }
 
-/// Na saída do processo: fecha os sockets, para o outro lado ver o fim e não uma queda.
+/// On process exit: closes the sockets, so the other side sees an end and not a drop.
 pub fn close_sockets() {
     scm_rights::end();
     with(|t| {
@@ -1157,7 +1156,7 @@ pub fn close_sockets() {
 
 enum End {
     Input,
-    /// Arquivo do pipe, ponta de escrita, O_NONBLOCK.
+    /// Pipe file, write end, O_NONBLOCK.
     Pipe(Arc<File>, bool, bool),
 }
 
@@ -1180,8 +1179,8 @@ fn pipe_end(fd: u64) -> Option<End> {
     .flatten()
 }
 
-/// No filho do fork só restam as referências da tabela: as que outras threads tinham em uso
-/// deixariam o pipe ou socket aberto para sempre.
+/// In the fork child only the table's references remain: those that other threads had in use
+/// would keep the pipe or socket open forever.
 pub fn in_child() {
     fn adjust<T>(refs: Vec<&Arc<T>>) {
         let mut seen: Vec<*const T> = Vec::new();
@@ -1193,8 +1192,8 @@ pub fn in_child() {
             seen.push(p);
             let in_table = refs.iter().filter(|x| Arc::as_ptr(x) == p).count();
             for _ in in_table..Arc::strong_count(r) {
-                // SAFETY: referência de uma thread que não existe neste processo; as da
-                // tabela continuam contadas.
+                // SAFETY: reference of a thread that does not exist in this process; the ones in the
+                // table remain counted.
                 unsafe { Arc::decrement_strong_count(p) };
             }
         }
@@ -1213,10 +1212,10 @@ pub fn in_child() {
     });
 }
 
-/// `SCM_RIGHTS`: o próximo envio desta thread leva os descritores `fds`.
+/// `SCM_RIGHTS`: this thread's next send carries descriptors `fds`.
 pub fn attach_descriptors(fds: &[u64]) -> Result<(), i64> {
     with(|t| {
-        // O outro processo só alcança o que está no disco.
+        // The other process only reaches what is on disk.
         overlay::everything_in_table(t);
         let inputs: Vec<&Fd> = fds
             .iter()
@@ -1232,8 +1231,8 @@ pub fn attach_descriptors(fds: &[u64]) -> Result<(), i64> {
     })
 }
 
-/// Instala o que as leituras desta thread alcançaram, até `fit` descritores; o resto é fechado,
-/// como no Linux. Devolve os números e se algum ficou de fora.
+/// Installs what this thread's reads reached, up to `fit` descriptors; the rest are closed,
+/// as on Linux. Returns the numbers and whether any was left out.
 pub fn install_received(fit: usize, cloexec: bool) -> (Vec<u64>, bool) {
     let mut new = Vec::new();
     let mut cut = false;
@@ -1252,12 +1251,12 @@ pub fn install_received(fit: usize, cloexec: bool) -> (Vec<u64>, bool) {
     (new, cut)
 }
 
-/// Uma leitura sem lugar para descritores fecha os que vieram.
+/// A read with no room for descriptors closes those that arrived.
 pub fn discard_received() {
     drop(scm_rights::collect());
 }
 
-/// O eventfd, timerfd ou pidfd de `fd`, se for um.
+/// The eventfd, timerfd or pidfd of `fd`, if it is one.
 pub fn object(fd: u64) -> Option<Arc<Object>> {
     with_fd(fd, |e| match e {
         Fd::Object(o) => Some(Arc::clone(o)),
@@ -1285,7 +1284,7 @@ fn install_with(entry: Fd, cloexec: bool) -> i64 {
     })
 }
 
-/// memfd_create: um arquivo em RAM sem nome.
+/// memfd_create: an unnamed RAM file.
 pub fn memfd(name: &str, cloexec: bool, sealable: bool) -> i64 {
     let node = RamNode::new();
     node.meta.change(|a| a.mode = S_IFREG | 0o777);
@@ -1304,7 +1303,7 @@ pub fn memfd(name: &str, cloexec: bool, sealable: bool) -> i64 {
     install_with(entry, cloexec)
 }
 
-/// fcntl F_ADD_SEALS e F_GET_SEALS: só em arquivo em RAM.
+/// fcntl F_ADD_SEALS and F_GET_SEALS: only on a RAM file.
 pub fn seals(fd: u64, new: Option<u64>) -> i64 {
     const SEAL: u32 = 1;
     with_fd(fd, |e| {
@@ -1327,12 +1326,12 @@ pub fn seals(fd: u64, new: Option<u64>) -> i64 {
     .unwrap_or_else(|e| e)
 }
 
-/// signalfd/signalfd4(fd, máscara, flags): `fd` -1 cria, senão troca a máscara.
+/// signalfd/signalfd4(fd, mask, flags): `fd` -1 creates, otherwise swaps the mask.
 pub fn signalfd(fd: u64, mask: u64, flags: u64) -> i64 {
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return -EINVAL;
     }
-    // SAFETY: sigset_t de 8 bytes do convidado.
+    // SAFETY: 8-byte sigset_t of the guest.
     let m = unsafe { crate::mem::read(mask, 8) };
     if fd as i32 != -1 {
         return with_fd(fd, |e| match e {
@@ -1361,7 +1360,7 @@ pub fn signalfd(fd: u64, mask: u64, flags: u64) -> i64 {
     })
 }
 
-/// Um struct signalfd_siginfo (128 bytes) por sinal pendente; sem nenhum, espera.
+/// One struct signalfd_siginfo (128 bytes) per pending signal; with none, waits.
 fn read_signals(mask: &AtomicU64, without_wait: bool, buf: &mut [u8]) -> i64 {
     if buf.len() < 128 {
         return -EINVAL;
@@ -1432,7 +1431,7 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
         discard_received();
         return r.map_or_else(|e| e, |r| r.0 as i64);
     }
-    // Pipes e a entrada do host podem esperar: sem a tabela travada.
+    // Pipes and host input can wait: without the table locked.
     match pipe_end(fd) {
         Some(End::Input) => return pipe::read_input(buf),
         Some(End::Pipe(f, false, without_wait)) => return pipe::read(&f, without_wait, buf),
@@ -1484,7 +1483,7 @@ fn write_device(dev: Dev, len: usize) -> Result<usize, i64> {
     }
 }
 
-/// write(fd, data) para arquivos (stdout/stderr são tratados em sys::io).
+/// write(fd, data) for files (stdout/stderr are handled in sys::io).
 pub fn write(fd: u64, data: &[u8]) -> i64 {
     let r = write_fd(fd, data);
     if r > 0 {
@@ -1521,7 +1520,7 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
             append,
             ..
         } => {
-            let mut p = pos.lock().expect("sem erro");
+            let mut p = pos.lock().expect("no error");
             if *append {
                 *p = node.size();
             }
@@ -1538,7 +1537,7 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
     .unwrap_or_else(|e| e)
 }
 
-/// pwrite: grava em `off` sem mexer na posição do descritor.
+/// pwrite: writes at `off` without touching the descriptor's position.
 pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     let r = pwrite_fd(fd, off, data);
     if matches!(r, Ok(n) if n > 0) {
@@ -1559,11 +1558,11 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
             if let Some(r) = write_in_cache(f, name, *append, (!*append).then_some(off), data) {
                 return r.map_err(|e| io_errno(&e));
             }
-            // No Linux, pwrite com O_APPEND acrescenta no fim.
+            // On Linux, pwrite with O_APPEND appends at the end.
             if *append {
                 f.write(data).map_err(|e| io_errno(&e))
             } else {
-                // seek_write move o cursor do arquivo; o pwrite não pode mover.
+                // seek_write moves the file's cursor; pwrite must not move it.
                 let before = f.stream_position().map_err(|e| io_errno(&e))?;
                 let n = f.seek_write(data, off).map_err(|e| io_errno(&e))?;
                 f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
@@ -1580,7 +1579,7 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     })?
 }
 
-/// ftruncate: redimensiona um arquivo aberto para gravação.
+/// ftruncate: resizes a file open for writing.
 pub fn truncate(fd: u64, len: u64) -> i64 {
     let r = truncate_fd(fd, len);
     if r == 0 {
@@ -1602,7 +1601,7 @@ fn truncate_fd(fd: u64, len: u64) -> i64 {
             if let Err(e) = cache_drain(name) {
                 return e;
             }
-            // O handle de append não tem acesso para mudar o tamanho.
+            // The append handle has no access to change the size.
             let r = if *append {
                 resolve(&root, name)
                     .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
@@ -1625,7 +1624,7 @@ fn truncate_fd(fd: u64, len: u64) -> i64 {
 
 /// fsync/fdatasync.
 pub fn fsync(fd: u64) -> i64 {
-    // Arquivo novo ainda só na RAM: o fsync é o pedido para gravá-lo.
+    // A new file still only in RAM: fsync is the request to write it out.
     if let Err(e) = overlay::ensure(fd) {
         return e;
     }
@@ -1639,8 +1638,8 @@ pub fn fsync(fd: u64) -> i64 {
             Err(e) => e,
             Ok(()) => f.sync_all().map_or_else(|e| io_errno(&e), |()| 0),
         },
-        // Sem acesso de escrita o Windows não descarrega; o que há para gravar saiu por outro
-        // descritor. RAM e dispositivos não têm o que persistir.
+        // Without write access Windows does not flush; what there is to write went out through another
+        // descriptor. RAM and devices have nothing to persist.
         Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. } | Fd::Dev { .. } => 0,
         _ => -EINVAL,
     })
@@ -1650,8 +1649,8 @@ pub fn fsync(fd: u64) -> i64 {
 const FALLOC_KEEP_SIZE: u64 = 1;
 const FALLOC_PUNCH_HOLE: u64 = 2;
 
-/// fallocate: modo 0 estende o arquivo; `PUNCH_HOLE|KEEP_SIZE` devolve a memória do trecho (só
-/// arquivo). `KEEP_SIZE` sozinho é reserva antecipada, que aqui não muda nada.
+/// fallocate: mode 0 extends the file; `PUNCH_HOLE|KEEP_SIZE` returns the memory of the range (file
+/// only). `KEEP_SIZE` alone is an advance reservation, which changes nothing here.
 pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
     if (off as i64) < 0 || (len as i64) <= 0 {
         return -EINVAL;
@@ -1677,7 +1676,7 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
             };
             r.map_or_else(|e| e, |()| 0)
         }
-        // No disco o NTFS devolve os blocos (arquivo esparso); o tamanho não muda.
+        // On disk NTFS returns the blocks (sparse file); the size does not change.
         Fd::File {
             name,
             writable: true,
@@ -1703,12 +1702,12 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
     .unwrap_or_else(|e| e)
 }
 
-/// Nome do convidado normalizado (sem "." nem barras repetidas), para /proc/<pid>/fd.
+/// Normalized guest name (without "." or repeated slashes), for /proc/<pid>/fd.
 fn name_guest(guest: &str) -> String {
     norm(guest).unwrap_or_else(|| guest.to_string())
 }
 
-/// Nome do convidado de um descritor aberto (o que readlink de /proc/<pid>/fd/N mostra).
+/// Guest name of an open descriptor (what readlink of /proc/<pid>/fd/N shows).
 fn name_of(e: &Fd) -> String {
     match e {
         Fd::Stdin => "/dev/stdin".into(),
@@ -1727,7 +1726,7 @@ fn name_of(e: &Fd) -> String {
     }
 }
 
-/// Nome do convidado do descritor `n`; None se ele não estiver aberto.
+/// Guest name of descriptor `n`; None if it is not open.
 pub fn fd_guest_name(n: u64) -> Option<String> {
     with(|t| match t.fds.get(n as usize) {
         Some(Some(e)) => Some(t.root_outside(&name_of(e))),
@@ -1735,7 +1734,7 @@ pub fn fd_guest_name(n: u64) -> Option<String> {
     })
 }
 
-/// Números dos descritores abertos, em ordem (entradas de /proc/<pid>/fd).
+/// Numbers of the open descriptors, in order (entries of /proc/<pid>/fd).
 pub fn fd_numbers() -> Vec<u64> {
     with(|t| {
         t.fds
@@ -1747,17 +1746,17 @@ pub fn fd_numbers() -> Vec<u64> {
     })
 }
 
-/// Pasta do host que é a raiz do convidado (para mountinfo).
+/// Host folder that is the guest's root (for mountinfo).
 pub fn guest_root_host() -> PathBuf {
     with(|t| t.root.clone())
 }
 
-/// Prefixos do convidado servidos em RAM (para mountinfo).
+/// Guest prefixes served from RAM (for mountinfo).
 pub fn tmpfs_prefixes() -> Vec<String> {
     with(|t| t.tmpfs.clone())
 }
 
-/// Metadados de um nó de /proc. Link segue o alvo; descritor usa o próprio descritor.
+/// Metadata of a /proc node. A link follows the target; a descriptor uses the descriptor itself.
 fn stat_proc(guest: &str) -> Result<Stat, i64> {
     let ino = ident(Path::new(guest));
     let proc = |mode, size| Stat {
@@ -1766,7 +1765,7 @@ fn stat_proc(guest: &str) -> Result<Stat, i64> {
     };
     match procfs::lookup(guest) {
         Some(procfs::Entry::File(d)) => {
-            // O executável pode ser executado de novo por /proc/self/exe.
+            // The executable can be executed again through /proc/self/exe.
             let perm = if guest.ends_with("/exe") {
                 0o755
             } else {
@@ -1781,8 +1780,8 @@ fn stat_proc(guest: &str) -> Result<Stat, i64> {
     }
 }
 
-/// Abertura de um nó de /proc: arquivo gerado, diretório, alvo de link ou duplicata de
-/// /proc/<pid>/fd/N (o mesmo objeto do descritor original, como no Linux).
+/// Open of a /proc node: generated file, directory, link target or duplicate of
+/// /proc/<pid>/fd/N (the same object as the original descriptor, as on Linux).
 fn open_proc(guest: &str, flags: u64) -> i64 {
     let name = name_guest(guest);
     match procfs::lookup(guest) {
@@ -1823,7 +1822,7 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
     }
 }
 
-/// fstat: metadados de um descritor.
+/// fstat: metadata of a descriptor.
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
     enum Where {
         Ready(Stat),
@@ -1831,7 +1830,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         Error(i64),
     }
     let location = with_fd(fd, |entry| match entry {
-        // Arquivo aberto só para escrita pode não permitir a consulta pelo próprio handle.
+        // A file open only for writing may not allow the query through its own handle.
         Fd::File { f, name, .. } => match cache_drain(name) {
             Err(e) => Where::Error(e),
             Ok(()) => disk::stat_handle(f).map_or_else(|_| Where::Path(name.clone()), Where::Ready),
@@ -1859,7 +1858,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     }
 }
 
-/// A marca de travas de um descritor que aceita `flock`/`fcntl`, e o que ele permite.
+/// The lock mark of a descriptor that accepts `flock`/`fcntl`, and what it allows.
 fn marked(e: &Fd) -> Option<(&locks::Mark, bool, bool)> {
     match e {
         Fd::File {
@@ -1879,7 +1878,7 @@ fn marked(e: &Fd) -> Option<(&locks::Mark, bool, bool)> {
     }
 }
 
-/// Alguma descrição aberta já foi travada? (o fork passa as travas ao filho)
+/// Has any open description ever been locked? (fork passes the locks to the child)
 pub fn has_locks() -> bool {
     with(|t| {
         let mut marks = t.fds.iter().flatten().filter_map(marked);
@@ -1887,7 +1886,7 @@ pub fn has_locks() -> bool {
     })
 }
 
-/// No filho do fork: assume as travas das descrições herdadas.
+/// In the fork child: takes over the locks of the inherited descriptions.
 pub fn inherit_locks() {
     with(|t| {
         let marks = t
@@ -1899,7 +1898,7 @@ pub fn inherit_locks() {
     });
 }
 
-/// Insiste numa trava até conseguir, sem segurar a tabela. `mount` roda com o descritor.
+/// Keeps retrying a lock until it succeeds, without holding the table. `mount` runs with the descriptor.
 fn wait_lock(
     fd: u64,
     run_blocking: bool,
@@ -1911,7 +1910,7 @@ fn wait_lock(
                 Some((m, ..)) => m.attempt(p, run_blocking).map(|()| 0),
                 None => Ok(0),
             },
-            // Pipe, socket e console: não há quem dispute.
+            // Pipe, socket and console: nobody to contend with.
             None => Ok(0),
         })
         .and_then(|r| r)
@@ -1924,7 +1923,7 @@ fn wait_lock(
         }
         signals::sleep(Duration::from_millis(1));
     }
-    // Interrompido: este processo deixa de constar como quem espera.
+    // Interrupted: this process stops being listed as a waiter.
     let _ = with_fd(fd, |entry| {
         if let Some((m, ..)) = marked(entry) {
             m.give_up();
@@ -1955,7 +1954,7 @@ pub fn flock(fd: u64, op: u64) -> i64 {
         let p = locks::Request {
             class: locks::Class::Flock,
             key,
-            ini: 0,
+            start: 0,
             end: locks::END,
             write,
         };
@@ -1963,7 +1962,7 @@ pub fn flock(fd: u64, op: u64) -> i64 {
     })
 }
 
-/// `struct flock` do x86-64.
+/// x86-64 `struct flock`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Flock {
@@ -1978,7 +1977,7 @@ const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
 
-/// Converte o pedido do convidado num trecho do arquivo.
+/// Converts the guest's request into a range of the file.
 fn request_of(e: &Fd, f: &Flock, ofd: bool, query: bool) -> Result<locks::Request, i64> {
     let Some((m, read, may_write)) = marked(e) else {
         return Err(-EINVAL);
@@ -2001,20 +2000,20 @@ fn request_of(e: &Fd, f: &Flock, ofd: bool, query: bool) -> Result<locks::Reques
             let mut file = file;
             file.stream_position().map_err(|e| io_errno(&e))? as i64
         }
-        (1, Fd::Ram { pos, .. }) => *pos.lock().expect("sem erro") as i64,
+        (1, Fd::Ram { pos, .. }) => *pos.lock().expect("no error") as i64,
         (2, Fd::File { f: file, .. }) => file.metadata().map_err(|e| io_errno(&e))?.len() as i64,
         (2, Fd::Ram { node, .. }) => node.size() as i64,
         (1 | 2, _) => 0,
         _ => return Err(-EINVAL),
     };
-    let ini = base.checked_add(f.start).ok_or(-EOVERFLOW)?;
-    // Tamanho 0 vai até o infinito; negativo é o trecho antes do início.
-    let (ini, end) = match f.size {
-        0 => (ini, locks::END),
-        n if n > 0 => (ini, ini.saturating_add(n - 1) as u64),
-        n => (ini.checked_add(n).ok_or(-EINVAL)?, (ini - 1) as u64),
+    let start = base.checked_add(f.start).ok_or(-EOVERFLOW)?;
+    // Length 0 goes to infinity; negative is the range before the start.
+    let (start, end) = match f.size {
+        0 => (start, locks::END),
+        n if n > 0 => (start, start.saturating_add(n - 1) as u64),
+        n => (start.checked_add(n).ok_or(-EINVAL)?, (start - 1) as u64),
     };
-    if ini < 0 {
+    if start < 0 {
         return Err(-EINVAL);
     }
     Ok(locks::Request {
@@ -2024,20 +2023,20 @@ fn request_of(e: &Fd, f: &Flock, ofd: bool, query: bool) -> Result<locks::Reques
             locks::Class::Posix
         },
         key: m.key().ok_or(-EINVAL)?,
-        ini: ini as u64,
+        start: start as u64,
         end,
         write,
     })
 }
 
-/// `F_SETLK`, `F_SETLKW` e os de OFD.
+/// `F_SETLK`, `F_SETLKW` and the OFD ones.
 pub fn lock_record(fd: u64, f: Flock, ofd: bool, run_blocking: bool) -> i64 {
     wait_lock(fd, run_blocking, |e| {
         request_of(e, &f, ofd, false).map(Some)
     })
 }
 
-/// `F_GETLK`: preenche `f` com a trava que impediria o pedido, ou `F_UNLCK`.
+/// `F_GETLK`: fills `f` with the lock that would block the request, or `F_UNLCK`.
 pub fn query_registry(fd: u64, f: &mut Flock, ofd: bool) -> i64 {
     with_fd(fd, |e| {
         let p = request_of(e, f, ofd, true)?;
@@ -2050,11 +2049,11 @@ pub fn query_registry(fd: u64, f: &mut Flock, ofd: bool) -> i64 {
                 *f = Flock {
                     kind: if c.write { F_WRLCK } else { F_RDLCK },
                     from_where: 0,
-                    start: c.ini as i64,
+                    start: c.start as i64,
                     size: if c.end == locks::END {
                         0
                     } else {
-                        (c.end - c.ini + 1) as i64
+                        (c.end - c.start + 1) as i64
                     },
                     pid: c.pid.map_or(-1, |p| crate::tree::virt(p) as i32),
                 };
@@ -2066,15 +2065,15 @@ pub fn query_registry(fd: u64, f: &mut Flock, ofd: bool) -> i64 {
     .unwrap_or_else(|e| e)
 }
 
-/// Fonte de um mapeamento de arquivo: seção NT do próprio arquivo, ou o nó do temp FS.
+/// Source of a file mapping: NT section of the file itself, or the temp FS node.
 #[derive(Clone)]
 pub enum MapSrc {
     File(Arc<File>),
     Ram(Arc<RamNode>),
 }
 
-/// Fonte de mapeamento para um descritor aberto. Arquivo do disco fica com um handle próprio, que
-/// vale depois do `close` (`shared && writable` exige acesso de escrita, como no Linux: EACCES).
+/// Mapping source for an open descriptor. A disk file gets its own handle, which
+/// stays valid after `close` (`shared && writable` requires write access, as on Linux: EACCES).
 pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> {
     overlay::ensure(fd)?;
     let root = with(|t| t.root.clone());
@@ -2091,7 +2090,7 @@ pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> 
                 return Err(-EACCES);
             }
             cache_release(name)?;
-            // O handle de append não serve para uma seção com escrita.
+            // The append handle does not work for a writable section.
             let own = if *append && *can {
                 resolve(&root, name)
                     .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
@@ -2117,9 +2116,9 @@ pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> 
     })?
 }
 
-/// `MADV_REMOVE` sobre arquivo do disco: devolve os blocos do trecho, que passa a ler zeros.
+/// `MADV_REMOVE` on a disk file: returns the blocks of the range, which then reads as zeros.
 pub fn punch_mapped(f: &File, off: u64, n: u64) -> Result<(), i64> {
-    // Como no Linux, o buraco não aumenta o arquivo.
+    // As on Linux, the hole does not grow the file.
     let size = f.metadata().map_err(|e| io_errno(&e))?.len();
     let n = n.min(size.saturating_sub(off));
     if n == 0 {
@@ -2128,8 +2127,8 @@ pub fn punch_mapped(f: &File, off: u64, n: u64) -> Result<(), i64> {
     crate::mm::with_disk_loose(|| disk::punch_open(f, off, n)).map_err(|e| io_errno(&e))
 }
 
-/// De onde veio uma cópia privada de arquivo. Vale depois do `close` do descritor, como o
-/// mapeamento no Linux, que segura o arquivo.
+/// Where a private copy of a file came from. Valid after the descriptor's `close`, like the
+/// mapping on Linux, which holds the file.
 pub enum Source {
     Disk(File),
     Ram(Arc<RamNode>),
@@ -2137,14 +2136,14 @@ pub enum Source {
 }
 
 impl Source {
-    /// Lê em `off` até encher `buf` ou o arquivo acabar; o resto de `buf` fica como estava.
+    /// Reads at `off` until `buf` is full or the file ends; the rest of `buf` stays as it was.
     pub fn read(&self, off: u64, buf: &mut [u8]) -> Result<(), i64> {
         let mut done = 0;
         while done < buf.len() {
             let pos = off + done as u64;
             let n = match self {
                 Source::Disk(f) => {
-                    // O cursor é o mesmo do descritor duplicado: devolve onde estava.
+                    // The cursor is the same as the duplicated descriptor's: puts it back where it was.
                     let mut f = f;
                     let before = f.stream_position().map_err(|e| io_errno(&e))?;
                     let n = f
@@ -2155,9 +2154,9 @@ impl Source {
                 }
                 Source::Ram(node) => node.read_at(pos, &mut buf[done..]),
                 Source::Generated(data) => {
-                    let ini = (pos as usize).min(data.len());
-                    let n = (buf.len() - done).min(data.len() - ini);
-                    buf[done..done + n].copy_from_slice(&data[ini..ini + n]);
+                    let start = (pos as usize).min(data.len());
+                    let n = (buf.len() - done).min(data.len() - start);
+                    buf[done..done + n].copy_from_slice(&data[start..start + n]);
                     n
                 }
             };
@@ -2170,7 +2169,7 @@ impl Source {
     }
 }
 
-/// Fonte de leitura de um descritor, para o mmap privado.
+/// Read source of a descriptor, for the private mmap.
 pub fn source(fd: u64) -> Result<Source, i64> {
     with_fd(fd, |entry| match entry {
         Fd::File {
@@ -2193,7 +2192,7 @@ pub fn source(fd: u64) -> Result<Source, i64> {
     })?
 }
 
-/// pread: lê em `off` sem mexer na posição do descritor.
+/// pread: reads at `off` without touching the descriptor's position.
 pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
     let r = pread_fd(fd, off, buf);
     if matches!(r, Ok(n) if n > 0) {
@@ -2211,7 +2210,7 @@ fn pread_fd(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
             ..
         } => {
             cache_drain(name)?;
-            // seek_read move o cursor do arquivo; o pread não pode mover.
+            // seek_read moves the file's cursor; pread must not move it.
             let before = f.stream_position().map_err(|e| io_errno(&e))?;
             let n = f.seek_read(buf, off).map_err(|e| io_errno(&e))?;
             f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
@@ -2250,7 +2249,7 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
             f.seek(pos).map_or(-EINVAL, |p| p as i64)
         }
         Fd::Ram { node, pos, .. } => {
-            let mut p = pos.lock().expect("sem erro");
+            let mut p = pos.lock().expect("no error");
             let base = match whence {
                 0 => 0i64,
                 1 => *p as i64,
@@ -2278,7 +2277,7 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
             *pos = np as usize;
             np
         }
-        // rewinddir/seekdir: a posição é o índice da entrada.
+        // rewinddir/seekdir: the position is the entry index.
         Fd::Dir { entries, pos, .. } => {
             let np = match whence {
                 0 => off,
@@ -2297,7 +2296,7 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
     .unwrap_or_else(|e| e)
 }
 
-/// Cópia de um descritor (dup). Arquivos do host compartilham o cursor, como no Linux.
+/// Copy of a descriptor (dup). Host files share the cursor, as on Linux.
 fn clone_entry(e: &Fd) -> io::Result<Fd> {
     Ok(match e {
         Fd::Pipe {
@@ -2376,7 +2375,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
     })
 }
 
-/// dup / F_DUPFD: copia `fd` para o menor descritor livre >= `min`.
+/// dup / F_DUPFD: copies `fd` to the lowest free descriptor >= `min`.
 pub fn dup(fd: u64, min: u64) -> i64 {
     with(|t| {
         let copy = match t.fds.get(fd as usize) {
@@ -2403,7 +2402,7 @@ pub fn dup(fd: u64, min: u64) -> i64 {
     })
 }
 
-/// dup2(old, new): copia `old` para `new`, fechando o que estava em `new`.
+/// dup2(old, new): copies `old` to `new`, closing what was at `new`.
 pub fn dup2(old: u64, new: u64) -> i64 {
     with(|t| {
         let copy = match t.fds.get(old as usize) {
@@ -2426,7 +2425,7 @@ pub fn dup2(old: u64, new: u64) -> i64 {
     })
 }
 
-/// Se `fd` é o console do convidado (stdout=1 ou stderr=2 na tabela), devolve o número do handle.
+/// If `fd` is the guest's console (stdout=1 or stderr=2 in the table), returns the handle number.
 pub fn console_of(fd: u64) -> Option<u32> {
     with_fd(fd, |entry| match entry {
         Fd::Stdout => Some(1),
@@ -2437,7 +2436,7 @@ pub fn console_of(fd: u64) -> Option<u32> {
     .flatten()
 }
 
-/// Flags de acesso para F_GETFL.
+/// Access flags for F_GETFL.
 pub fn getfl(fd: u64) -> Result<u64, i64> {
     with_fd(fd, |entry| {
         let mut free_slot = false;
@@ -2493,7 +2492,7 @@ mod tests {
 
     fn table(prefixes: &[&str]) -> Table {
         let list: Vec<String> = prefixes.iter().map(|p| p.to_string()).collect();
-        new_table(PathBuf::from("raiz"), &list)
+        new_table(PathBuf::from("root"), &list)
     }
 
     #[test]
@@ -2508,7 +2507,7 @@ mod tests {
         let t = table(&["/tmp"]);
         assert_eq!(ram_key(&t, "/tmp/x").as_deref(), Some("/tmp/x"));
         assert_eq!(ram_key(&t, "/tmp").as_deref(), Some("/tmp"));
-        // "/tmpx" é outro nome, não está dentro de /tmp.
+        // "/tmpx" is another name, not inside /tmp.
         assert_eq!(ram_key(&t, "/tmpx/y"), None);
         assert_eq!(ram_key(&t, "/etc/passwd"), None);
         assert_eq!(ram_key(&t, "/tmp/../etc"), None);
@@ -2532,8 +2531,8 @@ mod tests {
 
     #[test]
     fn names_forbidden_on_ntfs_do_not_leave_the_root() {
-        let p = resolve(Path::new("raiz"), "/C:/a\\..\\b").unwrap();
-        assert!(p.starts_with("raiz"));
+        let p = resolve(Path::new("root"), "/C:/a\\..\\b").unwrap();
+        assert!(p.starts_with("root"));
         assert_eq!(p.components().count(), 3);
         assert_eq!(host_name(&name_host("12:30?")), "12:30?");
     }
@@ -2548,9 +2547,9 @@ mod tests {
         assert_eq!(buf, [0, 0, b'a', b'b']);
         let pos = Cursor::new();
         *pos.lock().unwrap() = 3;
-        let mut um = [0u8; 4];
-        assert_eq!(ram_read(&n, &pos, &mut um), 1);
-        assert_eq!(um[0], b'b');
+        let mut one = [0u8; 4];
+        assert_eq!(ram_read(&n, &pos, &mut one), 1);
+        assert_eq!(one[0], b'b');
         assert_eq!(*pos.lock().unwrap(), 4);
     }
 }

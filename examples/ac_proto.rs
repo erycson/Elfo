@@ -1,6 +1,6 @@
-//! Protótipo (não faz parte do loader): o que funciona dentro de um AppContainer e quanto custa
-//! falar com um broker fora dele. O pai (sem sandbox) cria o que o filho vai usar e o lança no
-//! AppContainer `elfo.proto`; o filho tenta, imprime `ok`/`NEGADO` por teste e mede a fila.
+//! Prototype (not part of the loader): what works inside an AppContainer and how much it costs
+//! to talk to a broker outside it. The parent (unsandboxed) creates what the child will use and launches it in the
+//! `elfo.proto` AppContainer; the child tries each test, prints `ok`/`DENIED` and measures the queue.
 //!
 //! `cargo run --release --example ac_proto [without-network|network]`
 
@@ -49,22 +49,22 @@ fn inheritable() -> SECURITY_ATTRIBUTES {
 }
 
 fn main() {
-    match env::var("AC_PAPEL").as_deref() {
-        Ok("filho") => child(),
-        Ok("neto") => std::process::exit(7),
+    match env::var("AC_ROLE").as_deref() {
+        Ok("child") => child(),
+        Ok("grandchild") => std::process::exit(7),
         _ => parent(),
     }
 }
 
-// ───────────────────────────── pai (broker) ─────────────────────────────
+// ───────────────────────────── parent (broker) ─────────────────────────────
 
-/// Pasta de dados do próprio perfil: o AppContainer tem acesso total a ela sem ACL nenhuma.
+/// Data folder of the profile itself: the AppContainer has full access to it without any ACL.
 fn profile_folder() -> std::path::PathBuf {
     use windows_sys::Win32::Security::Isolation::GetAppContainerFolderPath;
     let sid = profile();
     let mut s: *mut u16 = ptr::null_mut();
     let mut txt: *mut u16 = ptr::null_mut();
-    // SAFETY: sid válido; as saídas são cadeias alocadas pela API.
+    // SAFETY: valid sid; the outputs are strings allocated by the API.
     unsafe {
         windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut txt);
         let hr = GetAppContainerFolderPath(txt, &mut s);
@@ -77,7 +77,7 @@ fn profile_folder() -> std::path::PathBuf {
 fn profile() -> PSID {
     let name = w(NAME);
     let mut sid: PSID = ptr::null_mut();
-    // SAFETY: nome UTF-16 com NUL; sid é saída.
+    // SAFETY: UTF-16 name with NUL; sid is an output.
     let hr = unsafe {
         CreateAppContainerProfile(
             name.as_ptr(),
@@ -89,23 +89,23 @@ fn profile() -> PSID {
         )
     };
     if hr != 0 {
-        // SAFETY: idem.
+        // SAFETY: same.
         let hr2 = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
-        assert_eq!(hr2, 0, "perfil: {hr:#x} / {hr2:#x}");
+        assert_eq!(hr2, 0, "profile: {hr:#x} / {hr2:#x}");
     }
     sid
 }
 
 fn parent() {
-    let with_network = env::args().nth(1).as_deref() == Some("rede");
+    let with_network = env::args().nth(1).as_deref() == Some("network");
     let dir = env::temp_dir().join("ac_proto");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("segredo.txt"), "0123456789").unwrap();
-    let file_w = w(dir.join("segredo.txt").to_str().unwrap());
+    std::fs::write(dir.join("secret.txt"), "0123456789").unwrap();
+    let file_w = w(dir.join("secret.txt").to_str().unwrap());
     let dir_w = w(dir.to_str().unwrap());
     let sa = inheritable();
-    // SAFETY: caminhos UTF-16 válidos; `sa` vive durante as chamadas.
+    // SAFETY: valid UTF-16 paths; `sa` lives through the calls.
     let (file, folder, section, ev_req, ev_rep) = unsafe {
         (
             CreateFileW(
@@ -139,13 +139,13 @@ fn parent() {
         )
     };
     assert!(file != INVALID_HANDLE_VALUE && folder != INVALID_HANDLE_VALUE && !section.is_null());
-    // SAFETY: seção válida.
+    // SAFETY: valid section.
     let seen = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, SIZE_SECTION) };
     assert!(!seen.Value.is_null());
     let base = seen.Value as usize;
     let (rq, rp) = (ev_req as usize, ev_rep as usize);
 
-    // Servidor da fila: atende o filho enquanto ele mede.
+    // Queue server: serves the child while it measures.
     let server = std::thread::spawn(move || server(base, rq, rp));
 
     let sid = profile();
@@ -155,9 +155,9 @@ fn parent() {
         Attributes: 4,
     }];
     if with_network {
-        // internetClient, internetClientServer e privateNetworkClientServer.
+        // internetClient, internetClientServer and privateNetworkClientServer.
         let t = w("S-1-15-3-1");
-        // SAFETY: string de SID válida; saída em `caps_sid`.
+        // SAFETY: valid SID string; output in `caps_sid`.
         assert!(unsafe { ConvertStringSidToSidW(t.as_ptr(), &mut caps_sid) } != 0);
         caps[0].Sid = caps_sid;
     }
@@ -172,7 +172,7 @@ fn parent() {
         Reserved: 0,
     };
 
-    // SAFETY: handles padrão do pai.
+    // SAFETY: the parent's standard handles.
     let (so, se) = unsafe {
         (
             GetStdHandle(STD_OUTPUT_HANDLE),
@@ -181,15 +181,15 @@ fn parent() {
     };
     let list_h = [file, folder, section, ev_req, ev_rep, so, se];
     for h in [so, se] {
-        // SAFETY: handle do próprio processo.
+        // SAFETY: handle of the process itself.
         unsafe { SetHandleInformation(h, 1, 1) };
     }
     let mut size = 0usize;
-    // SAFETY: consulta de tamanho.
+    // SAFETY: size query.
     unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut size) };
     let mut buf = vec![0u8; size];
     let list = buf.as_mut_ptr().cast::<c_void>();
-    // SAFETY: buffer do tamanho pedido; seg e lista_h vivem até o CreateProcess.
+    // SAFETY: buffer of the requested size; seg and the handle list live until CreateProcess.
     unsafe {
         assert!(InitializeProcThreadAttributeList(list, 2, 0, &mut size) != 0);
         assert!(
@@ -215,14 +215,14 @@ fn parent() {
             ) != 0
         );
     }
-    // Ambiente: o do pai mais o papel e os valores dos handles.
-    let mut amb: Vec<u16> = Vec::new();
+    // Environment: the parent's plus the role and the handle values.
+    let mut env_block: Vec<u16> = Vec::new();
     for (k, v) in env::vars() {
-        amb.extend(format!("{k}={v}").encode_utf16());
-        amb.push(0);
+        env_block.extend(format!("{k}={v}").encode_utf16());
+        env_block.push(0);
     }
     let extra = format!(
-        "AC_PAPEL=filho\0AC_H={},{},{},{},{}\0AC_DIR={}\0",
+        "AC_ROLE=child\0AC_H={},{},{},{},{}\0AC_DIR={}\0",
         hex(file),
         hex(folder),
         hex(section),
@@ -230,12 +230,12 @@ fn parent() {
         hex(ev_rep),
         dir.display()
     );
-    amb.extend(extra.encode_utf16());
-    amb.push(0);
+    env_block.extend(extra.encode_utf16());
+    env_block.push(0);
     let exe = profile_folder().join("proto.exe");
     std::fs::copy(env::current_exe().unwrap(), &exe).unwrap();
     let mut line = w(&format!("\"{}\"", exe.display()));
-    // SAFETY: estruturas zeradas e preenchidas; blocos UTF-16 válidos.
+    // SAFETY: zeroed and filled structures; valid UTF-16 blocks.
     unsafe {
         let mut si: STARTUPINFOEXW = mem::zeroed();
         si.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -251,7 +251,7 @@ fn parent() {
             ptr::null(),
             1,
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-            amb.as_ptr().cast(),
+            env_block.as_ptr().cast(),
             ptr::null(),
             &si.StartupInfo,
             &mut pi,
@@ -260,22 +260,22 @@ fn parent() {
         WaitForSingleObject(pi.hProcess, INFINITE);
         let mut code = 0;
         GetExitCodeProcess(pi.hProcess, &mut code);
-        println!("[pai] filho saiu com {code}");
+        println!("[parent] child exited with {code}");
     }
-    // O arquivo mudou pelo filho?
-    let after = std::fs::read_to_string(dir.join("segredo.txt")).unwrap();
-    println!("[pai] segredo.txt agora: {after:?}");
-    // SAFETY: base da fila.
+    // Did the child change the file?
+    let after = std::fs::read_to_string(dir.join("secret.txt")).unwrap();
+    println!("[parent] secret.txt now: {after:?}");
+    // SAFETY: queue base.
     unsafe { (*(base as *const AtomicU32).add(50)).store(2, Ordering::SeqCst) };
-    // SAFETY: evento válido.
+    // SAFETY: valid event.
     unsafe { SetEvent(ev_req) };
     server.join().unwrap();
 }
 
-/// Layout da seção: u64 em 0 (pedido), 64 (resposta); u32 em 200 (modo: 0 espera ativa,
-/// 1 evento, 2 parar); dados a partir de 256.
+/// Section layout: u64 at 0 (request), 64 (reply); u32 at 200 (mode: 0 busy wait,
+/// 1 event, 2 stop); data from 256.
 fn server(base: usize, ev_req: usize, ev_rep: usize) {
-    // SAFETY: a seção tem 1 MiB e fica mapeada até o fim do processo.
+    // SAFETY: the section is 1 MiB and stays mapped until the process ends.
     let (req, rep, mode) = unsafe {
         (
             &*(base as *const AtomicU64),
@@ -297,7 +297,7 @@ fn server(base: usize, ev_req: usize, ev_rep: usize) {
                 }
             }
             _ => {
-                // SAFETY: eventos herdáveis criados no pai.
+                // SAFETY: inheritable events created in the parent.
                 unsafe {
                     if WaitForSingleObject(ev_req as HANDLE, 1) == 0 {
                         let v = req.load(Ordering::Acquire);
@@ -311,13 +311,13 @@ fn server(base: usize, ev_req: usize, ev_rep: usize) {
     }
 }
 
-// ───────────────────────────── filho (AppContainer) ─────────────────────────────
+// ───────────────────────────── child (AppContainer) ─────────────────────────────
 
 fn ok(name: &str, good: bool, detail: impl std::fmt::Display) {
     println!(
-        "[filho] {:<44} {} {detail}",
+        "[child] {:<44} {} {detail}",
         name,
-        if good { "ok    " } else { "FALHOU" }
+        if good { "ok    " } else { "FAILED" }
     );
 }
 
@@ -326,31 +326,35 @@ fn child() {
     let (file, folder, section, ev_req, ev_rep) = (hs[0], hs[1], hs[2], hs[3], hs[4]);
     let dir = env::var("AC_DIR").unwrap();
 
-    // T1: por caminho, o filho não pode abrir o arquivo do host.
-    let r = std::fs::read(format!("{dir}\\segredo.txt"));
+    // T1: by path, the child cannot open the host file.
+    let r = std::fs::read(format!("{dir}\\secret.txt"));
     ok(
-        "abrir arquivo do host por caminho (esperado: negado)",
+        "open host file by path (expected: denied)",
         r.is_err(),
         format!("{:?}", r.err().map(|e| e.kind())),
     );
 
-    // T2: handle herdado funciona para ler e gravar, com ponteiro e tudo.
+    // T2: an inherited handle works for reading and writing, file pointer and all.
     let mut b = [0u8; 4];
     let mut n = 0u32;
-    // SAFETY: handle herdado válido; buffers locais.
+    // SAFETY: valid inherited handle; local buffers.
     let read = unsafe { ReadFile(file, b.as_mut_ptr().cast(), 4, &mut n, ptr::null_mut()) };
     ok(
-        "ReadFile no handle herdado",
+        "ReadFile on the inherited handle",
         read != 0 && &b == b"0123",
         format!("{b:?}"),
     );
-    // SAFETY: idem.
-    let esc = unsafe { WriteFile(file, b"XY".as_ptr().cast(), 2, &mut n, ptr::null_mut()) };
-    ok("WriteFile no handle herdado", esc != 0 && n == 2, "");
+    // SAFETY: same.
+    let written = unsafe { WriteFile(file, b"XY".as_ptr().cast(), 2, &mut n, ptr::null_mut()) };
+    ok(
+        "WriteFile on the inherited handle",
+        written != 0 && n == 2,
+        "",
+    );
     let t = Instant::now();
     let mut cycles = 0u32;
     for _ in 0..20000 {
-        // SAFETY: idem.
+        // SAFETY: same.
         unsafe {
             SetFilePointer(file, 0, ptr::null_mut(), 0);
             ReadFile(file, b.as_mut_ptr().cast(), 4, &mut n, ptr::null_mut());
@@ -358,29 +362,33 @@ fn child() {
         cycles += 1;
     }
     println!(
-        "[filho]   pread de 4 B no handle herdado: {:.2} us",
+        "[child]   4 B pread on the inherited handle: {:.2} us",
         t.elapsed().as_secs_f64() * 1e6 / f64::from(cycles)
     );
 
-    // T3: criar arquivo novo relativo à pasta herdada (esperado: negado, o token não muda).
-    let new = std::fs::File::create(format!("{dir}\\novo.txt"));
+    // T3: create a new file relative to the inherited folder (expected: denied, the token does not change).
+    let new = std::fs::File::create(format!("{dir}\\new.txt"));
     ok(
-        "criar arquivo na pasta do host (esperado: negado)",
+        "create file in the host folder (expected: denied)",
         new.is_err(),
         "",
     );
-    let rel = nt_create_relative(folder, "novo2.txt");
+    let rel = nt_create_relative(folder, "new2.txt");
     ok(
-        "NtCreateFile relativo à pasta herdada",
+        "NtCreateFile relative to the inherited folder",
         true,
-        format!("status {rel:#x} (0 = criou, c0000022 = negado)"),
+        format!("status {rel:#x} (0 = created, c0000022 = denied)"),
     );
 
-    // T4: seção herdada e seção nova, compartilhada com um neto.
-    // SAFETY: seção herdada.
+    // T4: inherited section and a new section, shared with a grandchild.
+    // SAFETY: inherited section.
     let v = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, SIZE_SECTION) };
-    ok("mapear a seção herdada do pai", !v.Value.is_null(), "");
-    // SAFETY: seção anônima nova.
+    ok(
+        "map the section inherited from the parent",
+        !v.Value.is_null(),
+        "",
+    );
+    // SAFETY: new anonymous section.
     let own = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
@@ -391,25 +399,25 @@ fn child() {
             ptr::null(),
         )
     };
-    ok("criar seção anônima própria", !own.is_null(), "");
+    ok("create own anonymous section", !own.is_null(), "");
 
-    // T5: processo filho dentro do AppContainer (CreateProcess), em três lugares diferentes.
+    // T5: child process inside the AppContainer (CreateProcess), in three different places.
     let exe = env::current_exe().unwrap();
     for (label, line, expected) in [
         (
-            "executavel do sistema (System32)",
+            "system executable (System32)",
             r"C:\Windows\System32\cmd.exe /c exit 7".to_string(),
             7,
         ),
         (
-            "o proprio exe, na pasta do projeto",
+            "the exe itself, in the project folder",
             format!("\"{}\"", exe.display()),
             7,
         ),
     ] {
         let mut l = w(&line);
-        let amb: Vec<u16> = "AC_PAPEL=neto\0\0".encode_utf16().collect();
-        // SAFETY: estruturas zeradas e preenchidas.
+        let env_block: Vec<u16> = "AC_ROLE=grandchild\0\0".encode_utf16().collect();
+        // SAFETY: zeroed and filled structures.
         let code = unsafe {
             let mut si: STARTUPINFOW = mem::zeroed();
             si.cb = mem::size_of::<STARTUPINFOW>() as u32;
@@ -421,7 +429,7 @@ fn child() {
                 ptr::null(),
                 0,
                 CREATE_UNICODE_ENVIRONMENT,
-                amb.as_ptr().cast(),
+                env_block.as_ptr().cast(),
                 ptr::null(),
                 &si,
                 &mut pi,
@@ -438,39 +446,39 @@ fn child() {
         ok(
             &format!("CreateProcess: {label}"),
             code == expected,
-            format!("codigo {code}"),
+            format!("code {code}"),
         );
     }
     let clone = clone_process();
     ok(
-        "RtlCloneUserProcess (o fork do Elfo)",
+        "RtlCloneUserProcess (Elfo's fork)",
         clone == 0,
         format!("{clone}"),
     );
 
-    // T6: pipe anônimo.
+    // T6: anonymous pipe.
     let (mut l, mut e) = (ptr::null_mut(), ptr::null_mut());
-    // SAFETY: saídas locais.
+    // SAFETY: local outputs.
     let p = unsafe { CreatePipe(&mut l, &mut e, ptr::null(), 0) };
     let mut ok_pipe = p != 0;
     if ok_pipe {
         let mut c = [0u8; 4];
-        // SAFETY: handles do pipe.
+        // SAFETY: pipe handles.
         unsafe {
             WriteFile(e, b"ping".as_ptr().cast(), 4, &mut n, ptr::null_mut());
             ReadFile(l, c.as_mut_ptr().cast(), 4, &mut n, ptr::null_mut());
         }
         ok_pipe = &c == b"ping";
     }
-    ok("pipe anônimo", ok_pipe, "");
+    ok("anonymous pipe", ok_pipe, "");
 
-    // T7: soquetes.
+    // T7: sockets.
     network();
 
-    // T8: fila com o pai.
-    // SAFETY: seção mapeada acima, 1 MiB.
+    // T8: queue with the parent.
+    // SAFETY: section mapped above, 1 MiB.
     let base = v.Value as usize;
-    // SAFETY: idem.
+    // SAFETY: same.
     let (req, rep, mode) = unsafe {
         (
             &*(base as *const AtomicU64),
@@ -488,7 +496,7 @@ fn child() {
         }
     }
     println!(
-        "[filho] fila em memória, espera ativa:  {:.2} us por ida e volta",
+        "[child] in-memory queue, busy wait:     {:.2} us per round trip",
         t.elapsed().as_secs_f64() * 1e6 / turns as f64
     );
     mode.store(1, Ordering::Release);
@@ -497,14 +505,14 @@ fn child() {
     let t = Instant::now();
     for i in 1..=turns {
         req.store(1_000_000 + i, Ordering::Release);
-        // SAFETY: eventos herdados.
+        // SAFETY: inherited events.
         unsafe {
             SetEvent(ev_req);
             WaitForSingleObject(ev_rep, INFINITE);
         }
     }
     println!(
-        "[filho] fila em memória, com eventos:   {:.2} us por ida e volta",
+        "[child] in-memory queue, with events:  {:.2} us per round trip",
         t.elapsed().as_secs_f64() * 1e6 / turns as f64
     );
     mode.store(0, Ordering::Release);
@@ -515,7 +523,7 @@ fn network() {
     use std::net::{TcpListener, TcpStream};
     let l = TcpListener::bind("127.0.0.1:0");
     match l {
-        Err(e) => ok("bind TCP em 127.0.0.1", false, e),
+        Err(e) => ok("bind TCP on 127.0.0.1", false, e),
         Ok(l) => {
             let port = l.local_addr().unwrap().port();
             let t = std::thread::spawn(move || {
@@ -530,7 +538,7 @@ fn network() {
                     s.write_all(b"pong").unwrap();
                     let mut b = [0u8; 4];
                     let r = s.read_exact(&mut b);
-                    ok("TCP loopback ida e volta", r.is_ok() && &b == b"pong", "");
+                    ok("TCP loopback round trip", r.is_ok() && &b == b"pong", "");
                 }
             }
             let _ = t.join();
@@ -558,13 +566,13 @@ fn clone_process() -> i32 {
             i: *mut Info,
         ) -> i32;
     }
-    // SAFETY: layout de RTL_USER_PROCESS_INFORMATION, como no loader.
+    // SAFETY: layout of RTL_USER_PROCESS_INFORMATION, as in the loader.
     unsafe {
         let mut i: Info = mem::zeroed();
         i.len = mem::size_of::<Info>() as u32;
         let st = RtlCloneUserProcess(2, ptr::null(), ptr::null(), ptr::null_mut(), &mut i);
         if st == 0x129 {
-            // Este é o clone: sai com 0 pelo NT.
+            // This is the clone: exits with 0 through NT.
             #[link(name = "ntdll")]
             unsafe extern "system" {
                 fn NtTerminateProcess(h: HANDLE, st: i32) -> i32;
@@ -600,7 +608,7 @@ fn nt_create_relative(folder: HANDLE, name: &str) -> i32 {
         SecurityQualityOfService: ptr::null(),
     };
     let mut h: HANDLE = ptr::null_mut();
-    // SAFETY: estruturas locais válidas.
+    // SAFETY: valid local structures.
     unsafe {
         let mut io: IO_STATUS_BLOCK = mem::zeroed();
         NtCreateFile(

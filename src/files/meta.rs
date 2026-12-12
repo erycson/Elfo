@@ -1,4 +1,4 @@
-//! `stat` do convidado e os atributos de um nó em RAM.
+//! The guest's `stat` and the attributes of a RAM node.
 
 use crate::ram::common;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,7 +10,7 @@ pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFLNK: u32 = 0o120000;
 
-// `st_dev` distinto por montagem: o df acha o ponto de montagem comparando esse número.
+// A distinct `st_dev` per mount: df finds the mount point by comparing this number.
 pub const DEV_RAM: u64 = 2;
 pub const DEV_PROC: u64 = 3;
 
@@ -36,10 +36,10 @@ impl Time {
     }
 }
 
-/// O que o convidado vê em `struct stat`.
+/// What the guest sees in `struct stat`.
 #[derive(Clone, Copy, Default)]
 pub struct Stat {
-    /// Sistema de arquivos: 1 disco, `DEV_RAM`, `DEV_PROC` (0 vale 1).
+    /// Filesystem: 1 disk, `DEV_RAM`, `DEV_PROC` (0 means 1).
     pub dev: u64,
     pub mode: u32,
     pub nlink: u64,
@@ -59,7 +59,7 @@ impl Stat {
         self.mode & S_IFMT == S_IFDIR
     }
 
-    /// Objeto sintético (/proc, dispositivos, stdio).
+    /// Synthetic object (/proc, devices, stdio).
     pub fn simple(mode: u32, size: u64, ino: u64) -> Stat {
         Stat {
             mode,
@@ -84,7 +84,7 @@ pub struct Attr {
 }
 
 impl Attr {
-    /// `mode` com o tipo (`S_IFREG`, `S_IFDIR`...).
+    /// `mode` with the type (`S_IFREG`, `S_IFDIR`...).
     pub fn new(mode: u32) -> Attr {
         let t = Time::now();
         Attr {
@@ -99,22 +99,22 @@ impl Attr {
     }
 }
 
-/// Os atributos de um objeto em RAM, que ficam na memória comum. O inode é dele, não do nome:
-/// sobrevive a `rename` e `link`.
+/// The attributes of a RAM object, kept in shared memory. The inode belongs to the object, not the name:
+/// it survives `rename` and `link`.
 pub struct Meta {
     pub ino: u64,
     a: u64,
 }
 
 impl Meta {
-    /// `a`: endereço do `Attr` na memória comum.
+    /// `a`: address of the `Attr` in shared memory.
     pub fn from(ino: u64, a: u64) -> Meta {
         Meta { ino, a }
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Attr) -> R) -> R {
         let _t = common::lock();
-        // SAFETY: o `Attr` vive com o nó, que o dono deste `Meta` segura.
+        // SAFETY: the `Attr` lives with the node, which the owner of this `Meta` holds.
         f(unsafe { &mut *(self.a as *mut Attr) })
     }
 
@@ -125,7 +125,7 @@ impl Meta {
         });
     }
 
-    /// Conteúdo alterado.
+    /// Content changed.
     pub fn touched(&self) {
         let t = Time::now();
         self.with(|a| {
@@ -134,7 +134,7 @@ impl Meta {
         });
     }
 
-    /// `stat` de um objeto em RAM.
+    /// `stat` of a RAM object.
     pub fn stat(&self, size: u64) -> Stat {
         let a = self.with(|a| *a);
         Stat {

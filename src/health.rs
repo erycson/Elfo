@@ -1,9 +1,9 @@
-//! HEALTHCHECK e política de reinício, como no Docker.
+//! HEALTHCHECK and restart policy, as in Docker.
 //!
-//! O teste roda dentro do contêiner (como `docker exec`): um processo escondido nasce por fork
-//! do contêiner, vê a mesma RAM, as mesmas portas e os mesmos volumes, executa o comando e
-//! entrega o código de saída. Falhas seguidas, depois do período de partida, derrubam o
-//! contêiner com SIGKILL (137). Quem reinicia é a política `restart` (`supervisiona`).
+//! The test runs inside the container (like `docker exec`): a hidden process is born by fork
+//! from the container, sees the same RAM, ports and volumes, runs the command and
+//! hands over the exit code. Consecutive failures, after the start period, take the
+//! container down with SIGKILL (137). The `restart` policy (`supervise`) does the restarting.
 
 use crate::process;
 use std::process::Command;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Health {
-    /// O que executar (já sem `CMD` / `CMD-SHELL`).
+    /// What to run (already without `CMD` / `CMD-SHELL`).
     pub test: Vec<String>,
     pub interval: Duration,
     pub time: Duration,
@@ -21,7 +21,7 @@ pub struct Health {
 }
 
 impl Health {
-    /// Padrões do Docker: 30 s, 30 s, sem período de partida, 3 tentativas.
+    /// Docker's defaults: 30 s, 30 s, no start period, 3 attempts.
     pub fn new(test: Vec<String>) -> Health {
         Health {
             test,
@@ -32,7 +32,7 @@ impl Health {
         }
     }
 
-    /// `["CMD", ...]`, `["CMD-SHELL", "text"]` ou texto (shell). `None` para `NONE`.
+    /// `["CMD", ...]`, `["CMD-SHELL", "text"]` or text (shell). `None` for `NONE`.
     pub fn test_of(list: &[String]) -> Result<Option<Vec<String>>, String> {
         match list.first().map(String::as_str) {
             None => Ok(None),
@@ -43,14 +43,14 @@ impl Health {
                 "-c".to_string(),
                 list[1].clone(),
             ])),
-            _ => Err(format!("healthcheck.test invalido: {list:?}")),
+            _ => Err(format!("invalid healthcheck.test: {list:?}")),
         }
     }
 }
 
-/// `30s`, `1m30s`, `500ms`, `1.5h`, ou só um número (segundos). Vazio ou `0` vale zero.
+/// `30s`, `1m30s`, `500ms`, `1.5h`, or just a number (seconds). Empty or `0` is zero.
 pub fn duration(t: &str) -> Result<Duration, String> {
-    let bad = || format!("duracao invalida: {t}");
+    let bad = || format!("invalid duration: {t}");
     if let Ok(n) = t.parse::<f64>() {
         return if n >= 0.0 {
             Ok(Duration::from_secs_f64(n))
@@ -86,12 +86,12 @@ pub fn duration(t: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs_f64(total))
 }
 
-/// `restart` do Compose.
+/// Compose's `restart`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Restart {
     #[default]
     Never,
-    /// `always` e `unless-stopped`.
+    /// `always` and `unless-stopped`.
     Always,
     /// `on-failure[:max]`.
     InFail(Option<u32>),
@@ -107,7 +107,7 @@ impl Restart {
                 .strip_prefix("on-failure:")
                 .and_then(|n| n.parse().ok())
                 .map(|n| Restart::InFail(Some(n)))
-                .ok_or_else(|| format!("restart: {t} nao suportado")),
+                .ok_or_else(|| format!("restart: {t} not supported")),
         }
     }
 
@@ -174,10 +174,10 @@ pub const VAR_SUPERVISED: &str = "ELFO_SUPERVISIONADO";
 
 static PENDING: Mutex<Option<(Health, Vec<String>, bool)>> = Mutex::new(None);
 
-/// Guarda o teste e o ambiente do contêiner; `start` o liga quando o programa começa.
+/// Holds the container's test and environment; `start` turns it on when the program starts.
 /// `kill_when_unhealthy`: there is a restart policy to bring the container back.
 pub fn prepare(health: Option<Health>, envp: &[String], kill_when_unhealthy: bool) {
-    *PENDING.lock().expect("mutex de saude envenenado") =
+    *PENDING.lock().expect("health mutex poisoned") =
         health.map(|s| (s, envp.to_vec(), kill_when_unhealthy));
 }
 

@@ -1,4 +1,4 @@
-//! Syscalls de E/S: write e writev.
+//! I/O syscalls: write and writev.
 
 use super::errno::{EFAULT, EIO, EPIPE};
 use crate::files;
@@ -8,7 +8,7 @@ use windows_sys::Win32::Foundation::{self, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 
-/// Limite por chamada a WriteFile (evita pedir mais que u32 e bloquear demais).
+/// Per-call limit on WriteFile (avoids asking for more than a u32 and blocking too much).
 const MAX_CHUNK: usize = 1 << 20;
 
 pub fn write(fd: u64, buf: u64, count: u64) -> i64 {
@@ -18,11 +18,11 @@ pub fn write(fd: u64, buf: u64, count: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    // SAFETY: buf/count vêm do convidado, que deve passar um intervalo legível (sem checagem ainda).
+    // SAFETY: buf/count come from the guest, which must pass a readable range (no check yet).
     write_bytes(fd, unsafe { mem::slice(buf, count as usize) })
 }
 
-/// Escreve bytes já no host em qualquer descritor (write e sendfile).
+/// Writes bytes already on the host to any descriptor (write and sendfile).
 pub fn write_bytes(fd: u64, data: &[u8]) -> i64 {
     match files::console_of(fd) {
         Some(1) => write_handle(STD_OUTPUT_HANDLE, data),
@@ -32,13 +32,13 @@ pub fn write_bytes(fd: u64, data: &[u8]) -> i64 {
 }
 
 fn write_handle(id: u32, data: &[u8]) -> i64 {
-    // SAFETY: GetStdHandle não tem pré-condições; handle inválido só faz WriteFile falhar.
+    // SAFETY: GetStdHandle has no preconditions; an invalid handle only makes WriteFile fail.
     let h = unsafe { GetStdHandle(id) };
     let mut off = 0usize;
     while off < data.len() {
         let chunk = &data[off..(off + MAX_CHUNK).min(data.len())];
         let mut written = 0u32;
-        // SAFETY: chunk é uma fatia válida, `written` é um out-pointer válido e não há I/O sobreposto.
+        // SAFETY: chunk is a valid slice, `written` is a valid out-pointer and there is no overlapped I/O.
         let ok = unsafe {
             WriteFile(
                 h,
@@ -49,7 +49,7 @@ fn write_handle(id: u32, data: &[u8]) -> i64 {
             )
         };
         if ok == 0 || written == 0 {
-            // SAFETY: sem pré-condições.
+            // SAFETY: no preconditions.
             let without_reader = ok == 0
                 && matches!(
                     unsafe { GetLastError() },
@@ -63,14 +63,14 @@ fn write_handle(id: u32, data: &[u8]) -> i64 {
     off as i64
 }
 
-/// writev(fd, iov, iovcnt): iov é um array de { base: u64, len: u64 }.
+/// writev(fd, iov, iovcnt): iov is an array of { base: u64, len: u64 }.
 pub fn writev(fd: u64, iov: u64, cnt: u64) -> i64 {
     if let Some(s) = files::socket(fd) {
         return super::network::writev(&s, iov, cnt);
     }
     let mut total = 0i64;
     for i in 0..cnt {
-        // SAFETY: o array iov do convidado tem iovcnt entradas de 16 bytes.
+        // SAFETY: the guest's iov array has iovcnt entries of 16 bytes.
         let (base, len) = unsafe { (mem::read(iov + i * 16, 8), mem::read(iov + i * 16 + 8, 8)) };
         let r = write(fd, base, len);
         if r < 0 {

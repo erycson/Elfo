@@ -1,21 +1,21 @@
-//! Memória do convidado. A arena é um *placeholder* do NT, fatiado em páginas de 4 KB: memória
-//! privada e views de arquivo ficam lado a lado, na mesma granulação do Linux. Os 64 KB do Windows
-//! não aparecem para o programa.
+//! Guest memory. The arena is an NT *placeholder*, sliced into 4 KB pages: private memory
+//! and file views sit side by side, at the same granularity as Linux. Windows' 64 KB
+//! does not show through to the program.
 //!
-//! Duas camadas:
-//! - **regiões** (`vmas`): o que o convidado pediu (proteção, nome, anônimo ou arquivo);
-//! - **views**: o que o NT tem mapeado. Num mapeamento de arquivo, o que não tem view é
-//!   *placeholder*: está além do fim do arquivo (no Linux, SIGBUS) ou ainda não foi montado.
+//! Two layers:
+//! - **regions** (`vmas`): what the guest asked for (protection, name, anonymous or file);
+//! - **views**: what NT has mapped. In a file mapping, whatever has no view is a
+//!   *placeholder*: it is beyond the end of the file (on Linux, SIGBUS) or has not been mounted yet.
 //!
-//! Arquivo que cresce é resolvido na falha de acesso (`missing`), inclusive quando quem o cresceu foi
-//! outro processo do Windows. Arquivo que encolhe é resolvido depois da syscall (`follow`).
-//! Mapeamento privado é cópia-na-escrita; as páginas já copiadas são preservadas quando a view
-//! precisa ser refeita.
+//! A file that grows is resolved at the access fault (`missing`), including when whoever grew it was
+//! another Windows process. A file that shrinks is resolved after the syscall (`follow`).
+//! A private mapping is copy-on-write; pages already copied are preserved when the view
+//! has to be rebuilt.
 //!
-//! Código executável é cópia em memória privada, reescrita (int3 nas syscalls e nos fs:) antes de
-//! ficar RX (W^X). Região RWX alterna por página entre RW e RX (`missing_rwx`).
+//! Executable code is a copy in private memory, rewritten (int3 on syscalls and fs:) before
+//! becoming RX (W^X). An RWX region alternates per page between RW and RX (`missing_rwx`).
 //!
-//! Ordem de travas: tabela de arquivos -> STATE -> nó do temp FS.
+//! Lock order: file table -> STATE -> temp FS node.
 
 use crate::files::{MapSrc, Source};
 use crate::ram::RamNode;
@@ -39,9 +39,9 @@ use windows_sys::Win32::System::Memory::{
 };
 
 pub const PAGE: u64 = 4096;
-/// Alinhamento de reserva do Windows (só para pedir endereço novo ao sistema).
+/// Windows reservation alignment (only to ask the system for a new address).
 const GRAN: u64 = 0x10000;
-/// Espaço de endereços reservado para a arena inteira (sem custo de memória até o commit).
+/// Address space reserved for the whole arena (no memory cost until commit).
 const ARENA_SIZE: u64 = 8 << 30;
 const HEAP_RESERVE: u64 = 256 << 20;
 
@@ -55,24 +55,24 @@ const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
 
-/// Arquivo por trás de um mapeamento.
+/// File behind a mapping.
 enum Origin {
     Disk {
         f: Arc<File>,
-        /// A seção de um arquivo do disco tem o tamanho que ele tinha ao ser criada.
+        /// The section of a disk file has the size the file had when it was created.
         sec: Mutex<Option<(u64, Arc<Section>)>>,
         prot: u32,
     },
     Ram(Arc<RamNode>),
 }
 
-/// Trecho que dá para mapear a partir de um deslocamento do arquivo.
+/// Piece that can be mapped from a file offset.
 struct Span {
     sec: Arc<Section>,
     sec_off: u64,
-    /// Bytes de endereço (páginas inteiras).
+    /// Bytes of address (whole pages).
     len: u64,
-    /// Bytes da seção que a view mostra (menos que `len` na última página de um arquivo do disco).
+    /// Bytes of the section that the view shows (less than `len` on the last page of a disk file).
     visible: u64,
 }
 
@@ -81,7 +81,7 @@ fn size(f: &File) -> u64 {
 }
 
 impl Origin {
-    /// O que o arquivo tem em `off` (múltiplo de página), até `max` bytes. `None`: além do fim.
+    /// What the file has at `off` (a page multiple), up to `max` bytes. `None`: beyond the end.
     fn span(&self, off: u64, max: u64) -> Result<Option<Span>, i64> {
         match self {
             Origin::Disk { f, sec, prot } => {
@@ -89,7 +89,7 @@ impl Origin {
                 if off >= size {
                     return Ok(None);
                 }
-                let mut keep = sec.lock().expect("mutex de secao envenenado");
+                let mut keep = sec.lock().expect("section mutex poisoned");
                 let current = match &*keep {
                     Some((t, s)) if *t == size => Arc::clone(s),
                     _ => {
@@ -117,13 +117,13 @@ impl Origin {
     }
 }
 
-/// View de seção mapeada na arena.
+/// Section view mapped in the arena.
 #[derive(Clone)]
 struct View {
     len: u64,
     visible: u64,
     origin: Arc<Origin>,
-    /// Deslocamento no arquivo.
+    /// Offset in the file.
     off: u64,
     sec: Arc<Section>,
     sec_off: u64,
@@ -131,7 +131,7 @@ struct View {
 }
 
 impl View {
-    /// A view ainda mostra o arquivo como ele está.
+    /// The view still shows the file as it is.
     fn holds(&self) -> bool {
         match &*self.origin {
             Origin::Disk { f, .. } => {
@@ -144,12 +144,12 @@ impl View {
     }
 }
 
-/// Cópia privada de um arquivo em memória anônima (código executável e arquivos gerados).
+/// Private copy of a file in anonymous memory (executable code and generated files).
 #[derive(Clone)]
 struct Copy {
     source: Arc<Source>,
     off: u64,
-    /// Pedida com `MAP_SHARED`: escrever nela não chegaria ao arquivo.
+    /// Requested with `MAP_SHARED`: writing to it would not reach the file.
     shared: bool,
 }
 
@@ -158,7 +158,7 @@ struct Map {
     origin: Arc<Origin>,
     off: u64,
     shared: bool,
-    /// O descritor permitia escrever (`mprotect` com escrita num mapa compartilhado).
+    /// The descriptor allowed writing (`mprotect` with write on a shared map).
     write: bool,
 }
 
@@ -169,7 +169,7 @@ enum Obj {
 }
 
 impl Obj {
-    /// O mesmo objeto, `n` bytes adiante.
+    /// The same object, `n` bytes further on.
     fn ahead(&self, n: u64) -> Obj {
         let mut o = self.clone();
         match &mut o {
@@ -180,7 +180,7 @@ impl Obj {
         o
     }
 
-    /// `b` é a continuação deste objeto, `n` bytes adiante?
+    /// Is `b` the continuation of this object, `n` bytes further on?
     fn follow(&self, b: &Obj, n: u64) -> bool {
         match (self, b) {
             (Obj::Anon(None), Obj::Anon(None)) => true,
@@ -195,7 +195,7 @@ impl Obj {
     }
 }
 
-/// Região visível ao convidado (uma linha de /proc/self/maps).
+/// Region visible to the guest (one line of /proc/self/maps).
 #[derive(Clone)]
 struct Vma {
     end: u64,
@@ -210,34 +210,34 @@ struct State {
     heap_committed: u64,
     vmas: BTreeMap<u64, Vma>,
     views: BTreeMap<u64, View>,
-    /// Endereços livres (placeholders), juntados quando vizinhos.
+    /// Free addresses (placeholders), merged when adjacent.
     free: BTreeMap<u64, u64>,
-    /// Faixas que são nossas: a arena e o que um `MAP_FIXED` pediu fora dela.
+    /// Ranges that are ours: the arena and what a `MAP_FIXED` asked for outside it.
     managed: Vec<(u64, u64)>,
-    /// Páginas de views privadas que já são cópia.
+    /// Pages of private views that are already a copy.
     dirty: BTreeSet<u64>,
-    /// Pontos reescritos em código gerado pelo programa: endereço e bytes originais.
+    /// Sites rewritten in code generated by the program: address and original bytes.
     jit: BTreeMap<u64, Vec<u8>>,
 }
 
-/// Páginas privadas guardadas antes de desfazer uma view.
+/// Private pages saved before undoing a view.
 type Saved = Vec<(u64, Vec<u8>)>;
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-/// Quantas vezes as views do disco foram tiradas: quem falhou durante isso repete o acesso.
+/// How many times the disk views were removed: whoever faulted during that repeats the access.
 static UNMOUNTS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// Último acesso repetido sem nada a montar: endereço e `UNMOUNTS` de então.
+    /// Last repeated access with nothing to mount: address and the `UNMOUNTS` of that time.
     static REPEATED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static WITH_LOCK: Cell<bool> = const { Cell::new(false) };
-    /// Página liberada por uma instrução em `missing_rwx`.
+    /// Page released by an instruction in `missing_rwx`.
     static STEP: Cell<u64> = const { Cell::new(0) };
 }
 
-/// `STATE` preso por esta thread. Marca quem o tem, para `missing` e `touch` distinguirem a própria
-/// thread (não há como esperar) de outra (é só esperar).
+/// `STATE` held by this thread. Marks who has it, so `missing` and `touch` can tell the thread
+/// itself (there is no way to wait) from another one (just wait).
 struct Lock(MutexGuard<'static, Option<State>>);
 
 impl Deref for Lock {
@@ -260,25 +260,25 @@ impl Drop for Lock {
 }
 
 fn lock() -> Lock {
-    let g = STATE.lock().expect("mutex de memoria envenenado");
+    let g = STATE.lock().expect("memory mutex poisoned");
     WITH_LOCK.set(true);
     Lock(g)
 }
 
-/// `None` quando é esta própria thread que está com a trava.
+/// `None` when it is this very thread that holds the lock.
 fn outside_lock() -> Option<Lock> {
     (!WITH_LOCK.get()).then(lock)
 }
 
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
-    f(lock().as_mut().expect("mm::init nao foi chamado"))
+    f(lock().as_mut().expect("mm::init was not called"))
 }
 
 fn align_up(v: u64, a: u64) -> u64 {
     (v + a - 1) & !(a - 1)
 }
 
-/// Chaves de `map` cujo intervalo [chave, fim(valor)) cruza [a, b).
+/// Keys of `map` whose range [key, end(value)) crosses [a, b).
 fn cross<V>(map: &BTreeMap<u64, V>, a: u64, b: u64, end: impl Fn(u64, &V) -> u64) -> Vec<u64> {
     let before = map
         .range(..a)
@@ -299,7 +299,7 @@ fn views_em(st: &State, a: u64, b: u64) -> Vec<u64> {
     cross(&st.views, a, b, |s, v| s + v.len)
 }
 
-/// Partes de [a, b) fora de `remove` (intervalos ordenados).
+/// Parts of [a, b) outside `remove` (sorted ranges).
 fn less(a: u64, b: u64, remove: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut output = Vec::new();
     let mut pos = a;
@@ -336,7 +336,7 @@ fn win_view(prot: u64, private: bool) -> u32 {
     }
 }
 
-/// Anota as páginas de views privadas em [a, b) que o NT já copiou (aparecem como RW).
+/// Records the pages of private views in [a, b) that NT already copied (they show up as RW).
 fn note_dirty(st: &mut State, a: u64, b: u64) {
     for s in views_em(st, a, b) {
         let v = &st.views[&s];
@@ -345,7 +345,7 @@ fn note_dirty(st: &mut State, a: u64, b: u64) {
         }
         let (x, y) = (a.max(s), b.min(s + v.len));
         let dirty = &mut st.dirty;
-        // Falha aqui significaria view inexistente, e ela está registrada.
+        // Failing here would mean a nonexistent view, and it is registered.
         let _ = section::regions(x, y - x, |r, n, info| {
             if info.State == MEM_COMMIT
                 && matches!(info.Protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)
@@ -357,19 +357,19 @@ fn note_dirty(st: &mut State, a: u64, b: u64) {
     }
 }
 
-/// Conteúdo das páginas privadas de [a, b).
+/// Content of the private pages of [a, b).
 fn save(st: &mut State, a: u64, b: u64) -> Result<Saved, i64> {
     note_dirty(st, a, b);
     let mut saved = Saved::new();
     for &p in st.dirty.range(a..b) {
         section::protect(p, PAGE, PAGE_READONLY)?;
-        // SAFETY: página de view commitada, agora legível.
+        // SAFETY: committed view page, now readable.
         saved.push((p, unsafe { crate::mem::slice(p, PAGE as usize) }.to_vec()));
     }
     Ok(saved)
 }
 
-/// Repõe uma página privada em `p`, se há view ali (a que o corte levou não volta).
+/// Puts a private page back at `p`, if there is a view there (the one the cut took does not come back).
 fn restore(st: &mut State, p: u64, data: &[u8]) -> Result<(), i64> {
     let Some((&s, v)) = st.views.range(..=p).next_back() else {
         return Ok(());
@@ -378,13 +378,13 @@ fn restore(st: &mut State, p: u64, data: &[u8]) -> Result<(), i64> {
         return Ok(());
     }
     section::protect(p, PAGE, PAGE_WRITECOPY)?;
-    // SAFETY: página de view privada com cópia-na-escrita.
+    // SAFETY: private copy-on-write view page.
     unsafe { crate::mem::slice_mut(p, PAGE as usize) }.copy_from_slice(data);
     st.dirty.insert(p);
     protect_views(st, p, p + PAGE)
 }
 
-/// Desfaz a view que começa em `s`, deixando placeholder; devolve as páginas privadas copiadas.
+/// Undoes the view that starts at `s`, leaving a placeholder; returns the private pages copied.
 fn undo_view(st: &mut State, s: u64) -> Result<(View, Saved), i64> {
     let len = st.views[&s].len;
     let saved = save(st, s, s + len)?;
@@ -392,10 +392,10 @@ fn undo_view(st: &mut State, s: u64) -> Result<(View, Saved), i64> {
         st.dirty.remove(p);
     }
     section::empty(s);
-    Ok((st.views.remove(&s).expect("view registrada"), saved))
+    Ok((st.views.remove(&s).expect("view registered"), saved))
 }
 
-/// Aplica nas views de [a, b) a proteção das regiões.
+/// Applies the regions' protection to the views of [a, b).
 fn protect_views(st: &State, a: u64, b: u64) -> Result<(), i64> {
     for s in views_em(st, a, b) {
         let v = &st.views[&s];
@@ -409,7 +409,7 @@ fn protect_views(st: &State, a: u64, b: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Mapeia `v` em `addr`, que precisa estar vazio, e repõe as páginas privadas.
+/// Maps `v` at `addr`, which must be empty, and puts the private pages back.
 fn mount_view(st: &mut State, addr: u64, v: View, saved: &Saved) -> Result<(), i64> {
     section::isolate(addr, v.len)?;
     let initial = if v.private {
@@ -432,7 +432,7 @@ fn mount_view(st: &mut State, addr: u64, v: View, saved: &Saved) -> Result<(), i
     Ok(())
 }
 
-/// Se uma view cruza `at`, parte-a em duas (o NT desfaz a view inteira; as metades voltam).
+/// If a view crosses `at`, splits it in two (NT undoes the whole view; the halves come back).
 fn divide_view(st: &mut State, at: u64) -> Result<(), i64> {
     let Some((&s, _)) = st
         .views
@@ -460,14 +460,14 @@ fn divide_vma(st: &mut State, at: u64) {
     let Some((&s, _)) = st.vmas.range(..at).next_back().filter(|(_, v)| v.end > at) else {
         return;
     };
-    let v = st.vmas.get_mut(&s).expect("regiao registrada");
+    let v = st.vmas.get_mut(&s).expect("region registered");
     let mut after = v.clone();
     v.end = at;
     after.obj = after.obj.ahead(at - s);
     st.vmas.insert(at, after);
 }
 
-/// Junta regiões anônimas iguais e vizinhas, como o Linux faz.
+/// Merges equal, adjacent anonymous regions, as Linux does.
 fn join_vmas(st: &mut State, a: u64, b: u64) {
     let mut keys = vmas_em(st, a.saturating_sub(1), b.saturating_add(1)).into_iter();
     let Some(mut current) = keys.next() else {
@@ -478,14 +478,14 @@ fn join_vmas(st: &mut State, a: u64, b: u64) {
         if x.end == k && x.prot == y.prot && x.name == y.name && x.obj.follow(&y.obj, k - current) {
             let end = y.end;
             st.vmas.remove(&k);
-            st.vmas.get_mut(&current).expect("regiao registrada").end = end;
+            st.vmas.get_mut(&current).expect("region registered").end = end;
         } else {
             current = k;
         }
     }
 }
 
-/// Registra uma região (substitui o que o registro tinha ali, sem mexer na memória).
+/// Registers a region (replaces what the registry had there, without touching memory).
 fn register(st: &mut State, addr: u64, len: u64, prot: u64, name: &str, obj: Obj) {
     let end = addr + len;
     divide_vma(st, addr);
@@ -507,7 +507,7 @@ fn register(st: &mut State, addr: u64, len: u64, prot: u64, name: &str, obj: Obj
 
 fn occupy(st: &mut State, a: u64, b: u64) {
     for s in cross(&st.free, a, b, |_, f| *f) {
-        let f = st.free.remove(&s).expect("livre registrado");
+        let f = st.free.remove(&s).expect("free registered");
         if s < a {
             st.free.insert(s, a);
         }
@@ -531,7 +531,7 @@ fn release_range(st: &mut State, mut a: u64, mut b: u64) {
     st.free.insert(a, b);
 }
 
-/// Primeiro endereço livre, múltiplo de `grain`, com `len` bytes a partir de `from`.
+/// First free address, a multiple of `grain`, with `len` bytes from `from`.
 fn find(st: &State, len: u64, from: u64, grain: u64) -> Option<u64> {
     st.free
         .iter()
@@ -547,13 +547,13 @@ fn is_free(st: &State, a: u64, len: u64) -> bool {
         .is_some_and(|(_, &f)| a.checked_add(len).is_some_and(|b| b <= f))
 }
 
-/// Passa a gerir [a, b) por inteiro (`MAP_FIXED` fora da arena): reserva placeholders nos blocos
-/// de 64 KB que faltam.
+/// Takes over [a, b) entirely (`MAP_FIXED` outside the arena): reserves placeholders in the 64 KB
+/// blocks that are missing.
 fn ensure_managed(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     st.managed.sort_unstable();
     for (x, y) in less(a, b, &st.managed.clone()) {
-        let (ini, end) = (x & !(GRAN - 1), align_up(y, GRAN));
-        for (i, f) in less(ini, end, &st.managed.clone()) {
+        let (begin, end) = (x & !(GRAN - 1), align_up(y, GRAN));
+        for (i, f) in less(begin, end, &st.managed.clone()) {
             section::reserve_placeholder(Some(i), f - i).map_err(|_| -ENOMEM)?;
             st.managed.push((i, f));
             st.managed.sort_unstable();
@@ -563,7 +563,7 @@ fn ensure_managed(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Ocupa [a, a+len), livre, com uma reserva privada sem commit.
+/// Occupies [a, a+len), which is free, with a private reservation without commit.
 fn allocate_anon(st: &mut State, a: u64, len: u64) -> Result<(), i64> {
     section::isolate(a, len)?;
     section::allocate_private(a, len)?;
@@ -571,7 +571,7 @@ fn allocate_anon(st: &mut State, a: u64, len: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Tira tudo que houver em [a, b) e devolve o espaço (munmap e MAP_FIXED).
+/// Removes everything in [a, b) and returns the space (munmap and MAP_FIXED).
 fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     forget_points(st, a, b);
     divide_view(st, a)?;
@@ -586,7 +586,7 @@ fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
         if x >= y {
             continue;
         }
-        // O que não é livre nem mapeamento de arquivo é memória privada nossa.
+        // What is neither free nor a file mapping is our own private memory.
         let mut outside: Vec<(u64, u64)> = cross(&st.free, x, y, |_, f| *f)
             .into_iter()
             .map(|s| (s, st.free[&s]))
@@ -613,7 +613,7 @@ fn points_in(st: &State, a: u64, b: u64) -> Vec<u64> {
     st.jit.range(a..b).map(|(&p, _)| p).collect()
 }
 
-/// A memória vai sumir: os pontos dela também.
+/// The memory is going away: so are its sites.
 fn forget_points(st: &mut State, a: u64, b: u64) {
     for p in points_in(st, a, b) {
         st.jit.remove(&p);
@@ -621,7 +621,7 @@ fn forget_points(st: &mut State, a: u64, b: u64) {
     }
 }
 
-/// Repõe os bytes que o programa escreveu. A página tocada fica RW.
+/// Puts back the bytes the program wrote. The touched page becomes RW.
 fn restore_points(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     for p in points_in(st, a, b) {
         let Some(orig) = st.jit.remove(&p) else {
@@ -631,13 +631,13 @@ fn restore_points(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
         let page = p & !(PAGE - 1);
         let end = align_up(p + orig.len() as u64, PAGE);
         protect_regions(page, end - page, PAGE_READWRITE)?;
-        // SAFETY: páginas commitadas e RW logo acima.
+        // SAFETY: pages committed and RW just above.
         unsafe { crate::mem::slice_mut(p, orig.len()) }.copy_from_slice(&orig);
     }
     Ok(())
 }
 
-/// Reescreve `[a, a+len)` (RW) de modo reversível; só instruções que começam antes de `until`.
+/// Rewrites `[a, a+len)` (RW) reversibly; only instructions that start before `until`.
 fn arm_points(st: &mut State, a: u64, len: u64, until: u64) {
     let new = rewrite::points(a, len as usize, until);
     let mut list = Vec::with_capacity(new.len());
@@ -653,7 +653,7 @@ fn rwx(prot: u64) -> bool {
     prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0
 }
 
-/// A região de `addr` é gravável e executável para o programa?
+/// Is the region of `addr` writable and executable for the program?
 fn em_rwx(st: &State, addr: u64) -> bool {
     st.vmas
         .range(..=addr)
@@ -662,7 +662,7 @@ fn em_rwx(st: &State, addr: u64) -> bool {
 }
 
 fn protection(addr: u64) -> u32 {
-    // SAFETY: estrutura zerada preenchida por VirtualQuery.
+    // SAFETY: zeroed structure filled by VirtualQuery.
     unsafe {
         let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
         VirtualQuery(
@@ -674,9 +674,9 @@ fn protection(addr: u64) -> u32 {
     }
 }
 
-/// Falha em memória RWX. O loader mantém cada página ou gravável ou executável, para reescrever o
-/// código antes de ele rodar. `kind` é o do Windows: 1 escrita, 8 execução. `Some(true)` pede um
-/// passo único (a instrução escreve na própria página).
+/// Fault in RWX memory. The loader keeps each page either writable or executable, to rewrite the
+/// code before it runs. `kind` is the Windows one: 1 write, 8 execute. `Some(true)` asks for a
+/// single step (the instruction writes to its own page).
 pub fn missing_rwx(addr: u64, kind: usize, rip: u64) -> Option<bool> {
     const WRITE: usize = 1;
     const EXECUTION: usize = 8;
@@ -707,13 +707,13 @@ pub fn missing_rwx(addr: u64, kind: usize, rip: u64) -> Option<bool> {
     if protection(page) == PAGE_EXECUTE_READ {
         return Some(false);
     }
-    // Instrução que atravessa para a página seguinte.
+    // Instruction that crosses into the next page.
     let next = em_rwx(st, page + PAGE);
     let end = page + PAGE + if next { 15 } else { 0 };
     restore_points(st, page, end).ok()?;
     let before = next.then(|| protection(page + PAGE));
     protect_regions(page, end - page, PAGE_READWRITE).ok()?;
-    // `rip` é começo certo de instrução; antes dele a decodificação parte do início da página.
+    // `rip` is a correct start of an instruction; before it, decoding starts from the beginning of the page.
     if rip > page && rip < page + PAGE {
         arm_points(st, rip, end - rip, page + PAGE);
         arm_points(st, page, rip - page, rip);
@@ -727,28 +727,28 @@ pub fn missing_rwx(addr: u64, kind: usize, rip: u64) -> Option<bool> {
     Some(false)
 }
 
-/// Um int3 sem ponto registrado em `rip`: em memória RWX, ele ainda é do programa? `true` manda
-/// repetir. Com a trava presa, nenhuma reescrita está pela metade.
+/// An int3 with no registered site at `rip`: in RWX memory, is it still the program's? `true` asks
+/// to repeat. With the lock held, no rewrite is half done.
 pub fn point_changed(rip: u64, registered: impl FnOnce() -> bool) -> bool {
     let Some(g) = outside_lock() else {
         return false;
     };
     let Some(st) = g.as_ref() else { return false };
-    // SAFETY: o int3 acabou de ser executado ali; a região continua mapeada enquanto é RWX.
+    // SAFETY: the int3 was just executed there; the region stays mapped while it is RWX.
     em_rwx(st, rip) && (unsafe { crate::mem::slice(rip, 1) }[0] != 0xCC || registered())
 }
 
-/// Fim do passo único de `missing_rwx`.
+/// End of the single step of `missing_rwx`.
 pub fn step_rwx() -> bool {
     let page = STEP.replace(0);
     if page != 0 && protect_regions(page, PAGE, PAGE_READWRITE).is_err() {
-        eprintln!("[loader] nao consegui proteger a pagina 0x{page:x}");
+        eprintln!("[loader] could not protect page 0x{page:x}");
     }
     page != 0
 }
 
-/// Monta as views que faltam nos mapeamentos de arquivo que cruzam [a, b) e refaz as que não
-/// mostram mais o arquivo.
+/// Mounts the views missing in the file mappings that cross [a, b) and rebuilds those that no longer
+/// show the file.
 fn update(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     let mut saved = Saved::new();
     for s in views_em(st, a, b) {
@@ -789,15 +789,15 @@ fn update(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Reserva a arena e o heap. Deve ser chamado antes de qualquer outra função deste módulo; chamar
-/// de novo não faz nada.
+/// Reserves the arena and the heap. Must be called before any other function of this module; calling
+/// it again does nothing.
 pub fn init() -> Result<(), String> {
     let mut g = lock();
     if g.is_some() {
         return Ok(());
     }
     let base = section::reserve_placeholder(None, ARENA_SIZE)
-        .map_err(|e| format!("nao consegui reservar a arena (errno {e})"))?;
+        .map_err(|e| format!("could not reserve the arena (errno {e})"))?;
     let mut st = State {
         heap_base: base,
         brk: base,
@@ -810,67 +810,67 @@ pub fn init() -> Result<(), String> {
         jit: BTreeMap::new(),
     };
     allocate_anon(&mut st, base, HEAP_RESERVE)
-        .map_err(|e| format!("nao consegui reservar o heap (errno {e})"))?;
+        .map_err(|e| format!("could not reserve the heap (errno {e})"))?;
     *g = Some(st);
-    trace!("arena em 0x{base:x}");
+    trace!("arena at 0x{base:x}");
     Ok(())
 }
 
-/// execve: desfaz todos os mapeamentos do programa e deixa um heap novo.
+/// execve: undoes all of the program's mappings and leaves a new heap.
 pub fn reset() -> Result<(), String> {
     state(|st| {
         for (a, b) in st.managed.clone() {
-            remove(st, a, b).map_err(|e| format!("nao consegui limpar a memoria (errno {e})"))?;
+            remove(st, a, b).map_err(|e| format!("could not clear memory (errno {e})"))?;
         }
         st.vmas.clear();
         st.dirty.clear();
         let base = st.heap_base;
         allocate_anon(st, base, HEAP_RESERVE)
-            .map_err(|e| format!("nao consegui reservar o heap (errno {e})"))?;
+            .map_err(|e| format!("could not reserve the heap (errno {e})"))?;
         st.brk = base;
         st.heap_committed = base;
         Ok(())
     })
 }
 
-/// Reserva `len` bytes de endereço (ainda sem commit) na arena, a partir de `near` quando der.
+/// Reserves `len` bytes of address (still without commit) in the arena, starting at `near` when possible.
 pub fn reserve_near(len: u64, near: u64) -> Result<u64, String> {
     let len = align_up(len, PAGE);
-    // Reescrita feita com a trava presa (mremap, madvise): sem bloco novo, fica o int3.
+    // Rewrite done with the lock held (mremap, madvise): no new block, the int3 stays.
     if WITH_LOCK.get() {
-        return Err("memoria travada".into());
+        return Err("memory locked".into());
     }
     state(|st| {
         let a = find(st, len, near, GRAN)
             .or_else(|| find(st, len, 0, GRAN))
-            .ok_or("arena esgotada")?;
-        allocate_anon(st, a, len).map_err(|e| format!("reserva falhou (errno {e})"))?;
+            .ok_or("arena exhausted")?;
+        allocate_anon(st, a, len).map_err(|e| format!("reservation failed (errno {e})"))?;
         Ok(a)
     })
 }
 
-/// Reserva `len` bytes de endereço (ainda sem commit) na arena.
+/// Reserves `len` bytes of address (still without commit) in the arena.
 pub fn reserve(len: u64) -> Result<u64, String> {
     reserve_near(len, 0)
 }
 
-/// Commit RW de `addr..addr+len`, que deve estar dentro de reservas privadas.
+/// RW commit of `addr..addr+len`, which must be inside private reservations.
 pub fn commit_rw(addr: u64, len: u64) -> Result<(), String> {
-    // A faixa pode juntar mais de uma reserva, e o VirtualAlloc não atravessa a emenda.
+    // The range may join more than one reservation, and VirtualAlloc does not cross the seam.
     section::regions(addr, len, |a, n, _| {
-        // SAFETY: intervalo reservado; VirtualAlloc falha sem efeito se não for válido.
+        // SAFETY: reserved range; VirtualAlloc fails with no effect if it is not valid.
         let p = unsafe { VirtualAlloc(a as *const c_void, n as usize, MEM_COMMIT, PAGE_READWRITE) };
         if p.is_null() { Err(-ENOMEM) } else { Ok(()) }
     })
     .map_err(|_| {
         format!(
-            "commit falhou em 0x{addr:x}: {}",
+            "commit failed at 0x{addr:x}: {}",
             std::io::Error::last_os_error()
         )
     })
 }
 
-/// VirtualProtect pedaço a pedaço; erro se algum trecho não estiver mapeado.
+/// VirtualProtect piece by piece; error if any stretch is not mapped.
 fn protect_regions(addr: u64, len: u64, prot: u32) -> Result<(), i64> {
     section::regions(addr, len, |a, n, info| {
         if info.State != MEM_COMMIT {
@@ -880,9 +880,9 @@ fn protect_regions(addr: u64, len: u64, prot: u32) -> Result<(), i64> {
     })
 }
 
-/// Aplica a proteção final de memória privada já escrita. Código é reescrito antes.
+/// Applies the final protection of already-written private memory. Code is rewritten first.
 fn finish(addr: u64, len: u64, prot: u64) -> Result<(), i64> {
-    // RWX fica RW até a primeira execução (`missing_rwx`).
+    // RWX stays RW until the first execution (`missing_rwx`).
     if rwx(prot) {
         return protect_regions(addr, len, PAGE_READWRITE);
     }
@@ -892,9 +892,9 @@ fn finish(addr: u64, len: u64, prot: u64) -> Result<(), i64> {
     protect_regions(addr, len, win_anon(prot))
 }
 
-/// Mapeia `len` bytes em `addr` ou em endereço livre, de anônimo ou de arquivo. Arquivo vira view
-/// da seção dele (compartilhada, ou cópia-na-escrita quando privada). Executável e arquivo gerado
-/// pelo loader viram cópia em memória privada.
+/// Maps `len` bytes at `addr` or at a free address, anonymous or from a file. A file becomes a view
+/// of its section (shared, or copy-on-write when private). Executable and loader-generated
+/// files become a copy in private memory.
 pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     if len == 0 || !off.is_multiple_of(PAGE) {
         return -EINVAL;
@@ -906,11 +906,11 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     if fixed && !addr.is_multiple_of(PAGE) {
         return -EINVAL;
     }
-    // Mapear /dev/zero é o mesmo que pedir memória anônima.
+    // Mapping /dev/zero is the same as asking for anonymous memory.
     let anon = flags & MAP_ANONYMOUS != 0 || files::is_zero(fd);
     let shared = flags & MAP_SHARED != 0;
 
-    // A fonte vem antes de mexer no destino: um erro não pode destruir o que o MAP_FIXED cobriria.
+    // The source comes before touching the destination: an error must not destroy what MAP_FIXED would cover.
     let (mut map, mut copy) = (None, None);
     if anon && shared && prot & PROT_EXEC == 0 {
         let node = RamNode::new();
@@ -942,7 +942,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         }
     }
 
-    // Mapeamento servido por views de seção: nada de commit nem de cópia depois.
+    // Mapping served by section views: no commit or copy afterwards.
     let por_view = map.is_some();
     let target = state(|st| -> Result<u64, i64> {
         let target = if fixed {
@@ -982,7 +982,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         return -ENOMEM;
     }
     if let Some(c) = &copy {
-        // SAFETY: região commitada em RW logo acima, sem alias.
+        // SAFETY: region committed as RW just above, with no alias.
         let dst = unsafe { crate::mem::slice_mut(target, len as usize) };
         if let Err(e) = c.source.read(c.off, dst) {
             return e;
@@ -996,9 +996,9 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     target as i64
 }
 
-/// Descrição do mapeamento do arquivo aberto em `fd`.
+/// Description of the mapping of the file open at `fd`.
 fn map_of(fd: u64, off: u64, shared: bool, writable: bool) -> Result<Map, i64> {
-    // No compartilhado importa se o descritor permite escrever, para um `mprotect` posterior.
+    // For shared it matters whether the descriptor allows writing, for a later `mprotect`.
     let (src, write) = match files::map_source(fd, shared, true) {
         Ok(s) => (s, true),
         Err(e) if e == -EACCES && !(shared && writable) => {
@@ -1017,7 +1017,7 @@ fn map_of(fd: u64, off: u64, shared: bool, writable: bool) -> Result<Map, i64> {
             }
         }
         MapSrc::Ram(node) => {
-            // Selo de escrita: não há mapeamento compartilhado que possa escrever.
+            // Write seal: there is no shared mapping that can write.
             if shared && node.sealed_for_write() {
                 if writable {
                     return Err(-EPERM);
@@ -1035,7 +1035,7 @@ fn map_of(fd: u64, off: u64, shared: bool, writable: bool) -> Result<Map, i64> {
     })
 }
 
-/// `shmdt`: desfaz o mapeamento de memória compartilhada que começa em `addr`.
+/// `shmdt`: undoes the shared memory mapping that starts at `addr`.
 pub fn unmap_shm(addr: u64) -> i64 {
     state(|st| {
         let end = match st.vmas.get(&addr) {
@@ -1046,8 +1046,8 @@ pub fn unmap_shm(addr: u64) -> i64 {
     })
 }
 
-/// Mapeia `len` bytes de um arquivo em RAM, compartilhado, onde a dica diz (se estiver livre) ou
-/// onde houver lugar. É o `shmat`.
+/// Maps `len` bytes of a RAM file, shared, where the hint says (if free) or
+/// wherever there is room. It is `shmat`.
 pub fn map_ram(node: &Arc<RamNode>, len: u64, prot: u64, hint: u64) -> Result<u64, i64> {
     let len = align_up(len.max(1), PAGE);
     let map = Map {
@@ -1072,7 +1072,7 @@ pub fn map_ram(node: &Arc<RamNode>, len: u64, prot: u64, hint: u64) -> Result<u6
     })
 }
 
-/// Mapeamento compartilhado de um arquivo em RAM, para os testes dele.
+/// Shared mapping of a RAM file, for its tests.
 #[cfg(test)]
 pub fn map_in(node: &Arc<RamNode>, off: u64, len: u64) -> u64 {
     init().expect("arena");
@@ -1084,7 +1084,7 @@ pub fn map_in(node: &Arc<RamNode>, off: u64, len: u64) -> u64 {
         write: true,
     };
     state(|st| {
-        let a = find(st, len, 0, PAGE).expect("arena esgotada");
+        let a = find(st, len, 0, PAGE).expect("arena exhausted");
         occupy(st, a, a + len);
         let prot = PROT_READ | PROT_WRITE;
         register(st, a, len, prot, "[file]", Obj::File(map));
@@ -1093,7 +1093,7 @@ pub fn map_in(node: &Arc<RamNode>, off: u64, len: u64) -> u64 {
     })
 }
 
-/// munmap: devolve memória e endereço.
+/// munmap: returns memory and address.
 pub fn munmap(addr: u64, len: u64) -> i64 {
     if len == 0 || !addr.is_multiple_of(PAGE) {
         return -EINVAL;
@@ -1107,8 +1107,8 @@ pub fn munmap(addr: u64, len: u64) -> i64 {
     state(|st| remove(st, addr, end)).map_or_else(|e| e, |()| 0)
 }
 
-/// mremap: encolhe, cresce no lugar quando há espaço e, com `MREMAP_MAYMOVE`, move
-/// (`MREMAP_FIXED`: para `destination`).
+/// mremap: shrinks, grows in place when there is room and, with `MREMAP_MAYMOVE`, moves
+/// (`MREMAP_FIXED`: to `destination`).
 pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, destination: u64) -> i64 {
     let mut old_len = align_up(old_len, PAGE);
     let new_len = align_up(new_len, PAGE);
@@ -1139,7 +1139,7 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, destination: u64
     }
     let r = state(|st| -> Result<u64, i64> {
         let end = old.checked_add(old_len).ok_or(-EINVAL)?;
-        // As conferências vêm antes de mexer em qualquer coisa.
+        // The checks come before touching anything.
         st.vmas
             .range(..=old)
             .next_back()
@@ -1184,27 +1184,27 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, destination: u64
                 protect_views(st, new, new + new_len)?;
             }
             Obj::Anon(c) => {
-                let (ini, n) = if here { (end, extra) } else { (new, new_len) };
-                allocate_anon(st, ini, n)?;
-                commit_rw(ini, n).map_err(|_| -ENOMEM)?;
+                let (begin, n) = if here { (end, extra) } else { (new, new_len) };
+                allocate_anon(st, begin, n)?;
+                commit_rw(begin, n).map_err(|_| -ENOMEM)?;
                 if !here {
                     protect_regions(old, old_len, PAGE_READONLY)?;
-                    // SAFETY: [old, fim) é legível e o destino é recém-commitado.
+                    // SAFETY: [old, end) is readable and the destination is freshly committed.
                     unsafe {
                         let src = crate::mem::slice(old, old_len as usize);
                         crate::mem::slice_mut(new, old_len as usize).copy_from_slice(src);
                     }
                 }
-                // Mapeamento de arquivo que cresce mostra mais do arquivo, não zeros.
+                // A file mapping that grows shows more of the file, not zeros.
                 if let Some(c) = c {
-                    // SAFETY: parte recém-commitada, ainda sem uso.
+                    // SAFETY: freshly committed part, not yet in use.
                     let dst = unsafe { crate::mem::slice_mut(new + old_len, extra as usize) };
                     c.source.read(c.off + old_len, dst)?;
                 }
                 if !here {
                     remove(st, old, end)?;
                 }
-                finish(ini, n, v.prot)?;
+                finish(begin, n, v.prot)?;
                 register(st, new, new_len, v.prot, &v.name, v.obj.clone());
             }
         }
@@ -1213,7 +1213,7 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, destination: u64
     r.map_or_else(|e| e, |a| a as i64)
 }
 
-/// msync: escreve no arquivo o intervalo das views compartilhadas do disco.
+/// msync: writes to the file the range of the shared disk views.
 pub fn msync(addr: u64, len: u64) -> i64 {
     let end = addr.saturating_add(align_up(len, PAGE));
     state(|st| write(st, addr, end)).map_or_else(|e| e, |()| 0)
@@ -1224,7 +1224,7 @@ fn write(st: &State, a: u64, b: u64) -> Result<(), i64> {
         let v = &st.views[&s];
         if !v.private && matches!(*v.origin, Origin::Disk { .. }) {
             let (x, y) = (a.max(s), b.min(s + v.len));
-            // Página sem acesso não dá para gravar daqui; o Windows a escreve por conta própria.
+            // A page without access cannot be written from here; Windows writes it on its own.
             section::regions(x, y - x, |r, n, info| {
                 if info.State == MEM_COMMIT && info.Protect != PAGE_NOACCESS {
                     section::flush(r, n)
@@ -1237,16 +1237,16 @@ fn write(st: &State, a: u64, b: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Escreve no arquivo todas as views compartilhadas (chamado na saída do processo).
+/// Writes to the file all the shared views (called on process exit).
 pub fn flush_shared() {
     if let Some(st) = lock().as_ref()
         && let Err(e) = write(st, 0, u64::MAX >> 1)
     {
-        eprintln!("[loader] flush das views na saida falhou (errno {e})");
+        eprintln!("[loader] flushing the views at exit failed (errno {e})");
     }
 }
 
-/// Troca um mapeamento de arquivo em [a, b) por memória privada com o mesmo conteúdo.
+/// Replaces a file mapping in [a, b) with private memory with the same content.
 fn materialize(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     let Some(v) = st.vmas.get(&a) else {
         return Ok(());
@@ -1259,7 +1259,7 @@ fn materialize(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     for s in views_em(st, a, b) {
         let (x, y) = (a.max(s), b.min(s + st.views[&s].len));
         section::protect(x, y - x, PAGE_READONLY)?;
-        // SAFETY: trecho de view, agora legível.
+        // SAFETY: view piece, now readable.
         let src = unsafe { crate::mem::slice(x, (y - x) as usize) };
         data[(x - a) as usize..(y - a) as usize].copy_from_slice(src);
     }
@@ -1270,7 +1270,7 @@ fn materialize(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     remove(st, a, b)?;
     allocate_anon(st, a, b - a)?;
     commit_rw(a, b - a).map_err(|_| -ENOMEM)?;
-    // SAFETY: recém-commitada em RW.
+    // SAFETY: freshly committed as RW.
     unsafe { crate::mem::slice_mut(a, (b - a) as usize) }.copy_from_slice(&data);
     let copy = Copy {
         source: Arc::new(source),
@@ -1281,7 +1281,7 @@ fn materialize(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// mprotect. Para PROT_EXEC, o mapeamento de arquivo vira cópia privada e o código é reescrito.
+/// mprotect. For PROT_EXEC, the file mapping becomes a private copy and the code is rewritten.
 pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     if !addr.is_multiple_of(PAGE) {
         return -EINVAL;
@@ -1304,7 +1304,7 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
             }
         }
         if covered < len {
-            // Memória do loader fora do registro (imagem ET_EXEC).
+            // Loader memory outside the registry (ET_EXEC image).
             return protect_regions(addr, len, win_anon(prot));
         }
         restore_points(st, addr, end)?;
@@ -1318,14 +1318,14 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
                 divide_view(st, end)?;
                 materialize(st, k, end)?;
             }
-            let v = st.vmas.get_mut(&k).expect("regiao registrada");
+            let v = st.vmas.get_mut(&k).expect("region registered");
             v.prot = prot;
             if matches!(v.obj, Obj::File(_)) {
                 protect_views(st, k, end)?;
             } else if rwx(prot) {
                 protect_regions(k, end - k, PAGE_READWRITE)?;
             } else if prot & PROT_EXEC != 0 {
-                // Volta a RW para poder reescrever o código; pode voltar a ser escrito depois.
+                // Goes back to RW to be able to rewrite the code; it may be written again later.
                 protect_regions(k, end - k, PAGE_READWRITE)?;
                 arm_points(st, k, end - k, end);
                 protect_regions(k, end - k, win_anon(prot))?;
@@ -1343,9 +1343,9 @@ const MADV_DONTNEED: u64 = 4;
 const MADV_FREE: u64 = 8;
 const MADV_REMOVE: u64 = 9;
 
-/// madvise. `DONTNEED` em memória anônima faz a próxima leitura ver zeros, e em mapa privado de
-/// arquivo volta a mostrar o arquivo; `FREE` (só anônima) deixa o Windows descartar quando
-/// precisar; `REMOVE` fura o arquivo. Os demais conselhos são só dicas.
+/// madvise. `DONTNEED` on anonymous memory makes the next read see zeros, and on a private map of a
+/// file shows the file again; `FREE` (anonymous only) lets Windows discard when it
+/// needs to; `REMOVE` punches the file. The other advice values are just hints.
 pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
     if !addr.is_multiple_of(PAGE) || !matches!(advice, 0..=4 | 8..=21) {
         return -EINVAL;
@@ -1354,7 +1354,7 @@ pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
     let Some(end) = addr.checked_add(len) else {
         return -EINVAL;
     };
-    // Furos feitos fora da trava: eles podem precisar soltar e repor as views.
+    // Holes made outside the lock: they may need to release and put back the views.
     let mut holes = Vec::new();
     let r = state(|st| -> Result<(), i64> {
         let spans: Vec<(u64, u64, Obj)> = vmas_em(st, addr, end)
@@ -1415,18 +1415,18 @@ pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
     0
 }
 
-/// Descarta o que foi escrito na cópia privada e lê o arquivo de novo, mantendo a proteção.
+/// Discards what was written to the private copy and reads the file again, keeping the protection.
 fn reload(addr: u64, len: u64, c: &Copy) -> Result<(), i64> {
     section::regions(addr, len, |a, n, info| {
         if info.State != MEM_COMMIT {
             return Ok(());
         }
         section::protect(a, n, PAGE_READWRITE)?;
-        // SAFETY: região commitada em RW, sem alias.
+        // SAFETY: region committed as RW, with no alias.
         let dst = unsafe { std::slice::from_raw_parts_mut(a as *mut u8, n as usize) };
         dst.fill(0);
         c.source.read(c.off + (a - addr), dst)?;
-        // Código volta com as instruções originais: reescreve antes de proteger.
+        // Code comes back with the original instructions: rewrite before protecting.
         if info.Protect == PAGE_EXECUTE_READ {
             veh::add_sites(rewrite::rewrite_range(a, n as usize));
         }
@@ -1434,8 +1434,8 @@ fn reload(addr: u64, len: u64, c: &Copy) -> Result<(), i64> {
     })
 }
 
-/// Páginas commitadas de memória anônima: `lazy` só as marca como descartáveis; senão são
-/// devolvidas já e voltam zeradas, com a mesma proteção.
+/// Committed pages of anonymous memory: `lazy` only marks them as discardable; otherwise they are
+/// returned right away and come back zeroed, with the same protection.
 fn give_back(addr: u64, len: u64, lazy: bool) -> Result<(), i64> {
     section::regions(addr, len, |a, n, info| {
         if info.State != MEM_COMMIT {
@@ -1445,15 +1445,15 @@ fn give_back(addr: u64, len: u64, lazy: bool) -> Result<(), i64> {
             section::discard(a, n);
             return Ok(());
         }
-        // SAFETY: região commitada da arena do convidado.
+        // SAFETY: committed region of the guest arena.
         unsafe { VirtualFree(a as *mut c_void, n as usize, MEM_DECOMMIT) };
-        // SAFETY: o mesmo intervalo, ainda reservado.
+        // SAFETY: the same range, still reserved.
         let p = unsafe { VirtualAlloc(a as *const c_void, n as usize, MEM_COMMIT, info.Protect) };
         if p.is_null() { Err(-ENOMEM) } else { Ok(()) }
     })
 }
 
-/// brk(addr): addr == 0 consulta a quebra atual; falha devolve a quebra atual (semântica do Linux).
+/// brk(addr): addr == 0 queries the current break; failure returns the current break (Linux semantics).
 pub fn brk(addr: u64) -> i64 {
     state(|st| {
         if addr == 0 || addr < st.heap_base || addr > st.heap_base + HEAP_RESERVE {
@@ -1480,12 +1480,12 @@ pub fn brk(addr: u64) -> i64 {
     })
 }
 
-/// Registra um mapeamento para /proc/self/maps (imagem e pilha, montadas pelo loader).
+/// Registers a mapping for /proc/self/maps (image and stack, set up by the loader).
 pub fn record(addr: u64, len: u64, perms: u64, name: &str) {
     state(|st| register(st, addr, len, perms, name, Obj::Anon(None)));
 }
 
-/// Há view na página `p`?
+/// Is there a view on page `p`?
 fn has_view(st: &State, p: u64) -> bool {
     st.views
         .range(..=p)
@@ -1493,18 +1493,18 @@ fn has_view(st: &State, p: u64) -> bool {
         .is_some_and(|(s, v)| s + v.len > p)
 }
 
-/// Falha de acesso em `addr`: se é um mapeamento de arquivo que passou a alcançar a página
-/// (o arquivo cresceu), monta a view. `true` = repetir o acesso.
+/// Access fault at `addr`: if it is a file mapping that now reaches the page
+/// (the file grew), mounts the view. `true` = repeat the access.
 pub fn missing(addr: u64) -> bool {
-    // A falha pode vir do próprio loader com a trava presa: aí não há o que fazer aqui.
+    // The fault may come from the loader itself with the lock held: then there is nothing to do here.
     let Some(mut g) = outside_lock() else {
         return false;
     };
     let Some(st) = g.as_mut() else { return false };
     let page = addr & !(PAGE - 1);
-    // Com view montada a falha é de proteção, e é do programa. A não ser que a view tenha saído e
-    // voltado entre a falha e agora (outro corte): em arquivo, o acesso é repetido uma vez a cada
-    // vez que as views saíram.
+    // With a view mounted the fault is a protection one, and the program's. Unless the view left and
+    // came back between the fault and now (another cut): on a file, the access is repeated once each
+    // time the views left.
     if has_view(st, page) {
         let in_file = st
             .vmas
@@ -1514,14 +1514,14 @@ pub fn missing(addr: u64) -> bool {
         let now = (addr, UNMOUNTS.load(SeqCst));
         return in_file && REPEATED.replace(now) != now;
     }
-    // Endereço no fim do espaço: nada o cobre.
+    // Address at the end of the space: nothing covers it.
     let Some(end) = page.checked_add(PAGE) else {
         return false;
     };
     update(st, page, end).is_ok() && has_view(st, page)
 }
 
-/// `addr` está num mapeamento de arquivo, numa página depois do fim dele? (SIGBUS)
+/// Is `addr` in a file mapping, on a page after its end? (SIGBUS)
 pub fn end_beyond(addr: u64) -> bool {
     let Some(g) = outside_lock() else {
         return false;
@@ -1536,9 +1536,9 @@ pub fn end_beyond(addr: u64) -> bool {
     in_file && !has_view(st, page)
 }
 
-/// Há algo do convidado mapeado em `addr`? (distingue as duas falhas de SIGSEGV)
+/// Is anything of the guest mapped at `addr`? (distinguishes the two SIGSEGV faults)
 pub fn mapped(addr: u64) -> bool {
-    // SAFETY: estrutura zerada preenchida por VirtualQuery.
+    // SAFETY: zeroed structure filled by VirtualQuery.
     unsafe {
         let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
         VirtualQuery(
@@ -1550,7 +1550,7 @@ pub fn mapped(addr: u64) -> bool {
     }
 }
 
-/// Antes de entregar um buffer do convidado ao Windows: o kernel não passa pela `missing`.
+/// Before handing a guest buffer to Windows: the kernel does not go through `missing`.
 pub fn touch(addr: u64, len: usize) {
     let Some(mut g) = outside_lock() else { return };
     let Some(st) = g.as_mut() else { return };
@@ -1558,13 +1558,13 @@ pub fn touch(addr: u64, len: usize) {
         return;
     }
     let (a, b) = (addr & !(PAGE - 1), addr.saturating_add(len as u64));
-    // O kernel não passa por `missing_rwx`: a página volta a ser gravável antes.
+    // The kernel does not go through `missing_rwx`: the page becomes writable again beforehand.
     for p in (a..b).step_by(PAGE as usize) {
         if em_rwx(st, p) && protection(p) == PAGE_EXECUTE_READ {
             let ok = restore_points(st, p, p + PAGE)
                 .and_then(|()| protect_regions(p, PAGE, PAGE_READWRITE));
             if ok.is_err() {
-                eprintln!("[loader] nao consegui liberar a pagina 0x{p:x}");
+                eprintln!("[loader] could not release page 0x{p:x}");
             }
         }
     }
@@ -1577,20 +1577,20 @@ pub fn touch(addr: u64, len: usize) {
                 .any(|p| !has_view(st, p))
     });
     if missing_view && let Err(e) = update(st, a, align_up(b, PAGE)) {
-        eprintln!("[loader] nao consegui montar o mapeamento em 0x{addr:x} (errno {e})");
+        eprintln!("[loader] could not mount the mapping at 0x{addr:x} (errno {e})");
     }
 }
 
-/// Depois de uma syscall que pode ter encolhido um arquivo: as views passam a mostrar o que há.
+/// After a syscall that may have shrunk a file: the views come to show what is there.
 pub fn follow() {
     let mut g = lock();
     let Some(st) = g.as_mut() else { return };
     if let Err(e) = update(st, 0, u64::MAX >> 1) {
-        eprintln!("[loader] nao consegui ajustar os mapeamentos aos arquivos (errno {e})");
+        eprintln!("[loader] could not adjust the mappings to the files (errno {e})");
     }
 }
 
-/// Tira todas as views de arquivos do disco; devolve as páginas privadas delas.
+/// Removes all the disk file views; returns their private pages.
 fn release_disk(st: &mut State) -> Result<Saved, i64> {
     let mut saved = Saved::new();
     for s in st.views.keys().copied().collect::<Vec<_>>() {
@@ -1598,19 +1598,19 @@ fn release_disk(st: &mut State) -> Result<Saved, i64> {
             saved.append(&mut undo_view(st, s)?.1);
         }
     }
-    // A seção guardada para o próximo trecho também prende o arquivo.
+    // The section kept for the next stretch also pins the file.
     for v in st.vmas.values() {
         if let Obj::File(m) = &v.obj
             && let Origin::Disk { sec, .. } = &*m.origin
         {
-            sec.lock().expect("mutex de secao envenenado").take();
+            sec.lock().expect("section mutex poisoned").take();
         }
     }
     UNMOUNTS.fetch_add(1, SeqCst);
     Ok(saved)
 }
 
-/// Monta de novo o que `release_disk` tirou, com o tamanho que cada arquivo tiver agora.
+/// Mounts again what `release_disk` removed, with the size each file has now.
 fn restore_disk(st: &mut State, saved: Saved) -> Result<(), i64> {
     update(st, 0, u64::MAX >> 1)?;
     for (p, data) in saved {
@@ -1619,15 +1619,15 @@ fn restore_disk(st: &mut State, saved: Saved) -> Result<(), i64> {
     Ok(())
 }
 
-/// Roda `f` sem nenhuma view de arquivo do disco neste processo (outro processo vai cortar um).
-/// Quem tocar um mapeamento enquanto isso espera na falta.
+/// Runs `f` with no disk file view in this process (another process is going to cut one).
+/// Whoever touches a mapping meanwhile waits at the fault.
 pub fn lend(f: impl FnOnce()) {
     let mut g = lock();
     let Some(st) = g.as_mut() else { return f() };
     let saved = release_disk(st);
     f();
     if let Err(e) = saved.and_then(|s| restore_disk(st, s)) {
-        eprintln!("[loader] nao consegui repor os mapeamentos (errno {e})");
+        eprintln!("[loader] could not restore the mappings (errno {e})");
     }
 }
 
@@ -1635,9 +1635,9 @@ fn mapped_elsewhere(e: &io::Error) -> bool {
     e.raw_os_error() == Some(ERROR_USER_MAPPED_FILE as i32)
 }
 
-/// O Windows recusa cortar ou furar um arquivo com view mapeada, e o Linux permite: tira as views
-/// do disco (as deste processo e, se preciso, as dos outros), repete a operação e as repõe com o
-/// tamanho que o arquivo passou a ter.
+/// Windows refuses to cut or punch a file with a mapped view, and Linux allows it: removes the disk
+/// views (this process's and, if needed, the others'), repeats the operation and puts them back with the
+/// size the file came to have.
 pub fn with_disk_loose<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     match op() {
         Err(e) if mapped_elsewhere(&e) => {}
@@ -1661,7 +1661,7 @@ pub fn with_disk_loose<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T
     r
 }
 
-/// Texto no formato de /proc/self/maps.
+/// Text in the /proc/self/maps format.
 pub fn maps_text() -> String {
     let g = lock();
     let Some(st) = g.as_ref() else {
@@ -1697,10 +1697,10 @@ pub(crate) mod tests {
     const O_TRUNC: u64 = 0o1000;
     const RW: u64 = PROT_READ | PROT_WRITE;
     const MAP_PRIVATE: u64 = 0x02;
-    /// Os testes que usam o estado global de `mm` rodam um de cada vez.
+    /// Tests that use the global state of `mm` run one at a time.
     pub(crate) static LOCK: Mutex<()> = Mutex::new(());
 
-    /// Prepara um diretório raiz próprio e a arena; apaga o diretório no fim.
+    /// Sets up its own root directory and the arena; deletes the directory at the end.
     struct Root(
         std::path::PathBuf,
         #[allow(dead_code)] MutexGuard<'static, ()>,
@@ -1725,7 +1725,7 @@ pub(crate) mod tests {
 
     fn create(path: &str, content: &[u8]) -> u64 {
         let fd = files::open(path, O_RDWR | O_CREAT | O_TRUNC);
-        assert!(fd >= 0, "{path}: open devolveu {fd}");
+        assert!(fd >= 0, "{path}: open returned {fd}");
         let n = files::write(fd as u64, content);
         assert_eq!(n, content.len() as i64, "{path}");
         fd as u64
@@ -1733,23 +1733,23 @@ pub(crate) mod tests {
 
     fn map(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64 {
         let a = mmap(addr, len, prot, flags, fd, off);
-        assert!(a > 0, "mmap devolveu {a}");
+        assert!(a > 0, "mmap returned {a}");
         a as u64
     }
 
     fn byte(x: u64) -> u8 {
         touch(x, 1);
-        // SAFETY: página que o teste sabe estar mapeada e legível.
+        // SAFETY: page the test knows is mapped and readable.
         unsafe { *(x as *const u8) }
     }
 
     fn put(x: u64, v: u8) {
         touch(x, 1);
-        // SAFETY: página que o teste sabe estar mapeada em RW.
+        // SAFETY: page the test knows is mapped as RW.
         unsafe { *(x as *mut u8) = v }
     }
 
-    /// Proteção Win32 da página, ou 0 se não há memória nela (o acesso falha).
+    /// Win32 protection of the page, or 0 if there is no memory in it (access faults).
     fn protection(a: u64) -> u32 {
         let mut p = 0;
         section::regions(a, PAGE, |_, _, info| {
@@ -1780,7 +1780,7 @@ pub(crate) mod tests {
             let fd = create(path, &content);
             let a = map(0, PAGE, RW, MAP_PRIVATE, fd, 0);
             let s = map(0, PAGE, RW, MAP_SHARED, fd, 0);
-            // Enquanto não escreve, o privado vê o que os outros gravam.
+            // While it does not write, the private mapping sees what the others write.
             put(s + 1, b'x');
             assert_eq!((byte(a), byte(a + 1)), (b'A', b'x'), "{path}");
             put(a, b'Z');
@@ -1799,21 +1799,21 @@ pub(crate) mod tests {
     fn shared_mapping_of_disk_and_temp_fs_by_section() {
         let root = Root::new("mm");
         let zeros = vec![0u8; PAGE as usize];
-        let fd = create("/dado.bin", &zeros);
+        let fd = create("/data.bin", &zeros);
         let addr = map(0, PAGE, RW, MAP_SHARED, fd, 0);
         put(addr, 0xAB);
         assert_eq!(msync(addr, PAGE), 0);
-        assert_eq!(std::fs::read(root.0.join("dado.bin")).unwrap()[0], 0xAB);
+        assert_eq!(std::fs::read(root.0.join("data.bin")).unwrap()[0], 0xAB);
         assert_eq!(munmap(addr, PAGE), 0);
         files::close(fd);
 
         let fd = create("/tmp/x.bin", &zeros);
         let addr = map(0, PAGE, RW, MAP_SHARED, fd, 0);
         put(addr, 0xCD);
-        // Cresce o arquivo com o mapeamento ativo.
+        // Grows the file with the mapping active.
         let sevens = [7u8; PAGE as usize];
         assert_eq!(files::pwrite(fd, 5 * PAGE, &sevens), Ok(PAGE as usize));
-        assert_eq!(byte(addr), 0xCD, "view perdeu o conteudo ao crescer");
+        assert_eq!(byte(addr), 0xCD, "view lost its content on growing");
         let mut buf = [0u8; 1];
         assert_eq!(files::pread(fd, 0, &mut buf), Ok(1));
         assert_eq!(buf[0], 0xCD);
@@ -1826,11 +1826,11 @@ pub(crate) mod tests {
         let root = Root::new("mmu");
         let content = vec![9u8; (256 << 10) + 100];
         let size = content.len() as u64;
-        for path in ["/grande.bin", "/tmp/grande.bin"] {
+        for path in ["/large.bin", "/tmp/large.bin"] {
             for flags in [MAP_SHARED, MAP_PRIVATE] {
                 let fd = create(path, &content);
                 let a = map(0, size, RW, flags, fd, 0);
-                // Escrita privada antes do corte: sobrevive ao remapeamento das sobras.
+                // Private write before the cut: survives the remapping of the leftovers.
                 put(a + 8, 1);
                 put(a + 5 * PAGE, 2);
                 assert_eq!(munmap(a + PAGE, 3 * PAGE), 0);
@@ -1846,9 +1846,9 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(
-            std::fs::read(root.0.join("grande.bin")).unwrap()[200 << 10],
+            std::fs::read(root.0.join("large.bin")).unwrap()[200 << 10],
             9,
-            "a ultima abertura (privada) recriou o arquivo"
+            "the last (private) open recreated the file"
         );
     }
 
@@ -1859,7 +1859,7 @@ pub(crate) mod tests {
         let content: Vec<u8> = (0..4 * PAGE).map(|i| (i / PAGE) as u8 + 1).collect();
         for path in ["/priv.bin", "/tmp/priv.bin"] {
             let fd = create(path, &content);
-            // Duas páginas do arquivo a partir da segunda.
+            // Two pages of the file starting from the second.
             let a = map(0, 2 * PAGE, RW, MAP_PRIVATE, fd, PAGE);
             files::close(fd);
             put(a, 99);
@@ -1867,15 +1867,15 @@ pub(crate) mod tests {
             assert_eq!(madvise(a, PAGE, MADV_NORMAL), 0);
             assert_eq!(byte(a), 99);
             assert_eq!(madvise(a, PAGE, MADV_FREE), -EINVAL);
-            // Só a segunda página, e ela era só de leitura.
+            // Only the second page, and it was read-only.
             assert_eq!(mprotect(a + PAGE, PAGE, PROT_READ), 0);
             assert_eq!(madvise(a + PAGE, PAGE, MADV_DONTNEED), 0);
             assert_eq!((byte(a), byte(a + PAGE)), (99, 3), "{path}");
             assert_eq!(protection(a + PAGE), PAGE_READONLY);
-            // mremap leva a origem junto e o crescimento mostra o resto do arquivo.
+            // mremap takes the source along and growth shows the rest of the file.
             assert_eq!(mprotect(a + PAGE, PAGE, RW), 0);
             let b = mremap(a, 2 * PAGE, 3 * PAGE, 1, 0);
-            assert!(b > 0, "mremap devolveu {b}");
+            assert!(b > 0, "mremap returned {b}");
             let b = b as u64;
             assert_eq!((byte(b), byte(b + PAGE), byte(b + 2 * PAGE)), (99, 3, 4));
             put(b + 2 * PAGE, 99);
@@ -1890,19 +1890,19 @@ pub(crate) mod tests {
         let _root = Root::new("mmr");
         let fd = create("/m.bin", &vec![5u8; 3 * PAGE as usize]);
         let a = map(0, 2 * PAGE, RW, MAP_PRIVATE, fd, 0);
-        // Ocupa a página seguinte, para não haver como crescer no lugar.
+        // Occupies the next page, so there is no way to grow in place.
         let anon = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
         map(a + 2 * PAGE, PAGE, RW, anon, 0, 0);
         put(a + PAGE, 6);
-        // Sem MAYMOVE não muda de lugar (é como o musl mede a pilha).
+        // Without MAYMOVE it does not change place (this is how musl measures the stack).
         assert_eq!(mremap(a, 2 * PAGE, 3 * PAGE, 0, 0), -ENOMEM);
         assert_eq!(mremap(a + 64 * PAGE, PAGE, 2 * PAGE, 1, 0), -EFAULT);
         let b = mremap(a, 2 * PAGE, 3 * PAGE, MREMAP_MAYMOVE, 0);
-        assert!(b > 0 && b as u64 != a, "mremap devolveu {b}");
+        assert!(b > 0 && b as u64 != a, "mremap returned {b}");
         let b = b as u64;
         assert_eq!((byte(b), byte(b + PAGE), byte(b + 2 * PAGE)), (5, 6, 5));
         assert!(free_slot(a, 2 * PAGE));
-        // MREMAP_FIXED leva para o endereço pedido, por cima do que houver.
+        // MREMAP_FIXED takes it to the requested address, over whatever is there.
         let fixed = MREMAP_MAYMOVE | MREMAP_FIXED;
         assert_eq!(mremap(b, 3 * PAGE, 2 * PAGE, fixed, a), a as i64);
         assert_eq!((byte(a), byte(a + PAGE)), (5, 6));
@@ -1914,26 +1914,26 @@ pub(crate) mod tests {
     #[test]
     fn disk_view_follows_file_size() {
         let root = Root::new("mmc");
-        let host = root.0.join("cresce.bin");
-        let fd = create("/cresce.bin", b"");
-        // Arquivo vazio mapeado em 1 MB: nada é acessível ainda.
+        let host = root.0.join("grows.bin");
+        let fd = create("/grows.bin", b"");
+        // Empty file mapped at 1 MB: nothing is accessible yet.
         let a = map(0, 1 << 20, RW, MAP_SHARED, fd, 0);
         let check = |size: u64| {
             let end = size.next_multiple_of(PAGE);
             if size > 0 {
-                assert!(accessible(a + end - PAGE), "tam={size}");
+                assert!(accessible(a + end - PAGE), "size={size}");
             }
-            assert!(!accessible(a + end), "tam={size}");
+            assert!(!accessible(a + end), "size={size}");
         };
         check(0);
-        // Cresce por ftruncate e por escrita.
+        // Grows by ftruncate and by write.
         assert_eq!(files::truncate(fd, 100), 0);
         check(100);
         put(a, 7);
-        assert_eq!(files::pwrite(fd, 70_000, b"fim"), Ok(3));
+        assert_eq!(files::pwrite(fd, 70_000, b"end"), Ok(3));
         check(70_003);
-        assert_eq!((byte(a), byte(a + 70_000)), (7, b'f'));
-        // Cresce por fora do loader, dentro da mesma página e além dela.
+        assert_eq!((byte(a), byte(a + 70_000)), (7, b'e'));
+        // Grows from outside the loader, within the same page and beyond it.
         {
             use std::os::windows::fs::FileExt;
             let h = std::fs::OpenOptions::new().write(true).open(&host).unwrap();
@@ -1941,37 +1941,37 @@ pub(crate) mod tests {
             h.seek_write(b"h", 90_000).unwrap();
         }
         assert_eq!((byte(a + 70_100), byte(a + 90_000)), (b'g', b'h'));
-        // mprotect cruzando view e placeholder, mantido quando o arquivo cresce.
+        // mprotect crossing view and placeholder, kept when the file grows.
         assert_eq!(mprotect(a, 1 << 20, PROT_READ), 0);
         assert_eq!(files::truncate(fd, 200_000), 0);
         assert!(accessible(a + 150_000));
         assert_eq!(protection(a + 150_000), PAGE_READONLY);
         assert_eq!(mprotect(a, 1 << 20, RW), 0);
         put(a + 150_000, 8);
-        // Corte com a view ativa (o Windows recusaria sem soltá-la).
+        // Cut with the view active (Windows would refuse without releasing it).
         assert_eq!(files::truncate(fd, 5000), 0);
         follow();
         check(5000);
         assert_eq!(std::fs::metadata(&host).unwrap().len(), 5000);
         assert_eq!((byte(a), byte(a + 4999)), (7, 0));
-        // PUNCH_HOLE e MADV_REMOVE no arquivo mapeado.
+        // PUNCH_HOLE and MADV_REMOVE on the mapped file.
         put(a + 4097, 9);
         assert_eq!(files::fallocate(fd, 3, 4096, 904), 0);
         follow();
         assert_eq!((byte(a), byte(a + 4097)), (7, 0));
         assert_eq!(madvise(a, PAGE, MADV_REMOVE), 0);
         assert_eq!(byte(a), 0);
-        // O_TRUNC por outra abertura.
-        let other = files::open("/cresce.bin", O_RDWR | O_TRUNC);
-        assert!(other >= 0, "open com O_TRUNC devolveu {other}");
+        // O_TRUNC through another open.
+        let other = files::open("/grows.bin", O_RDWR | O_TRUNC);
+        assert!(other >= 0, "open with O_TRUNC returned {other}");
         follow();
         check(0);
-        assert_eq!(files::pwrite(fd, 0, b"volta"), Ok(5));
+        assert_eq!(files::pwrite(fd, 0, b"again"), Ok(5));
         check(5);
-        put(a, b'V');
+        put(a, b'A');
         assert_eq!(msync(a, 1 << 20), 0);
-        assert_eq!(std::fs::read(&host).unwrap(), b"Volta");
-        // Parte desmapeada não volta quando o arquivo cresce.
+        assert_eq!(std::fs::read(&host).unwrap(), b"Again");
+        // The unmapped part does not come back when the file grows.
         assert_eq!(munmap(a + PAGE, PAGE), 0);
         assert_eq!(files::truncate(fd, 1 << 20), 0);
         assert!(!accessible(a + PAGE) && free_slot(a + PAGE, PAGE));
@@ -1995,7 +1995,7 @@ pub(crate) mod tests {
             assert!(!accessible(a + 2 * PAGE));
             assert_eq!(files::truncate(fd, 4 * PAGE), 0);
             follow();
-            // O que passou do fim foi descartado, como no Linux.
+            // What went past the end was discarded, as on Linux.
             assert_eq!((byte(a), byte(a + 3 * PAGE)), (1, 0), "{path}");
             assert_eq!(munmap(a, 4 * PAGE), 0);
             files::close(fd);
@@ -2007,12 +2007,12 @@ pub(crate) mod tests {
         let _root = Root::new("mmf");
         let anon = MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE;
         let fixed = MAP_SHARED | MAP_FIXED;
-        for path in ["/fixo.bin", "/tmp/fixo.bin"] {
+        for path in ["/fixed.bin", "/tmp/fixed.bin"] {
             let fd = create(path, &vec![0u8; 3 * PAGE as usize]);
             let base = map(0, 16 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
             put(base, 1);
             put(base + 6 * PAGE, 3);
-            // Duas views do mesmo trecho em páginas vizinhas, com deslocamento de 4 KB.
+            // Two views of the same stretch on neighboring pages, with a 4 KB offset.
             for a in [base + PAGE, base + 2 * PAGE] {
                 assert_eq!(map(a, PAGE, RW, fixed, fd, PAGE), a, "{path}");
             }
@@ -2022,15 +2022,15 @@ pub(crate) mod tests {
             assert_eq!(files::pread(fd, PAGE + 5, &mut read), Ok(1));
             assert_eq!(read[0], 42);
             assert_eq!((byte(base), byte(base + 6 * PAGE)), (1, 3));
-            // mprotect atravessando reserva, views e reserva.
+            // mprotect crossing reservation, views and reservation.
             assert_eq!(mprotect(base, 16 * PAGE, PROT_READ), 0, "{path}");
             assert_eq!(mprotect(base, 16 * PAGE, RW), 0);
-            // Anônimo por cima de uma das views: volta a ser memória zerada.
+            // Anonymous over one of the views: becomes zeroed memory again.
             map(base + PAGE, PAGE, RW, anon, 0, 0);
             assert_eq!(byte(base + PAGE + 5), 0);
             put(base + PAGE + 5, 9);
             assert_eq!(byte(base + 2 * PAGE + 5), 42);
-            // Uma página anônima no meio de uma view de três.
+            // One anonymous page in the middle of a three-page view.
             map(base + 8 * PAGE, 3 * PAGE, RW, fixed, fd, 0);
             map(base + 9 * PAGE, PAGE, RW, anon, 0, 0);
             put(base + 8 * PAGE, 11);
@@ -2038,17 +2038,17 @@ pub(crate) mod tests {
             put(base + 10 * PAGE, 13);
             let mut pages = [0u8; 3];
             for (i, p) in pages.iter_mut().enumerate() {
-                let mut um = [0u8];
-                assert_eq!(files::pread(fd, i as u64 * PAGE, &mut um), Ok(1));
-                *p = um[0];
+                let mut one = [0u8];
+                assert_eq!(files::pread(fd, i as u64 * PAGE, &mut one), Ok(1));
+                *p = one[0];
             }
             assert_eq!(pages, [11, 0, 13], "{path}");
-            // Anônimo atravessando tudo, e desmapear.
+            // Anonymous crossing everything, and unmap.
             assert_eq!(map(base, 16 * PAGE, RW, anon, 0, 0), base);
             assert_eq!(byte(base + 2 * PAGE + 5), 0);
             assert_eq!(munmap(base, 16 * PAGE), 0);
             assert!(free_slot(base, 16 * PAGE));
-            // Só leitura em descritor só de leitura não vira gravável; NOREPLACE não sobrepõe.
+            // Read-only on a read-only descriptor does not become writable; NOREPLACE does not overlap.
             let ro = PROT_READ;
             map(base + PAGE, PAGE, ro, fixed, fd, 0);
             let noreplace = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
@@ -2062,27 +2062,27 @@ pub(crate) mod tests {
     fn map_fixed_outside_the_arena() {
         let _root = Root::new("mmx");
         let anon = MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE;
-        // Um endereço que o Windows acabou de mostrar estar livre.
-        // As outras threads do processo de teste também alocam: se alguém ocupar o endereço entre
-        // a liberação e o mmap, tenta outro.
+        // An address that Windows just showed to be free.
+        // The other threads of the test process also allocate: if someone takes the address between
+        // the release and the mmap, try another.
         let p = (0..32)
             .find_map(|_| {
                 let a = section::reserve_placeholder(None, 4 * GRAN).unwrap();
-                // SAFETY: libera o placeholder reservado na linha acima.
+                // SAFETY: releases the placeholder reserved on the line above.
                 assert_ne!(unsafe { VirtualFree(a as *mut c_void, 0, MEM_RELEASE) }, 0);
                 let p = a + GRAN + PAGE;
                 if mmap(p, PAGE, RW, anon, 0, 0) != p as i64 {
                     return None;
                 }
                 put(p, 5);
-                // O vizinho também tem de continuar livre.
+                // The neighbor also has to remain free.
                 if mmap(p + PAGE, 2 * GRAN, RW, anon, 0, 0) != (p + PAGE) as i64 {
                     assert_eq!(munmap(p, PAGE), 0);
                     return None;
                 }
                 Some(p)
             })
-            .expect("nenhum endereço livre fora da arena");
+            .expect("no free address outside the arena");
         assert_eq!(byte(p), 5);
         assert_eq!(munmap(p, 2 * GRAN + PAGE), 0);
         assert_eq!(map(p, PAGE, RW, anon, 0, 0), p);

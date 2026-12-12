@@ -1,7 +1,7 @@
-//! `SCM_RIGHTS`: descritores que vão dentro de um socket AF_UNIX. O AF_UNIX do Windows não leva
-//! nada além dos bytes, então o que descreve cada descritor fica na memória comum, marcado com o
-//! ponto do fluxo (ou o datagrama) a que pertence. Os handles são entregues a todos os processos
-//! da árvore na hora do envio: quem envia pode fechar e sair, e quem receber fecha as sobras.
+//! `SCM_RIGHTS`: descriptors carried inside an AF_UNIX socket. Windows AF_UNIX carries
+//! nothing besides the bytes, so what describes each descriptor lives in common memory, marked with the
+//! stream point (or the datagram) it belongs to. The handles are delivered to every process
+//! in the tree at send time: the sender may close and exit, and whoever receives closes the leftovers.
 
 use super::socket::Socket;
 use super::{Dev, Fd, RamNode, locks};
@@ -18,39 +18,39 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
 
-/// Bit da chave de um datagrama (os 16 bits baixos são a porta de destino).
+/// Key bit of a datagram (the low 16 bits are the destination port).
 const DATAGRAM: u64 = 1 << 63;
 
-/// Um par de pontas ligadas: contagem de bytes e quem tem cada ponta aberta.
+/// A pair of linked ends: byte count and who has each end open.
 #[repr(C)]
 struct Channel {
     sent: [u64; 2],
     nread_total: [u64; 2],
-    /// pids com a ponta aberta; 0 é uma ponta a caminho (accept ou `SCM_RIGHTS`).
+    /// pids with the end open; 0 is an end in flight (accept or `SCM_RIGHTS`).
     owners: [Vector; 2],
-    /// Datagrama: a porta desta ponta.
+    /// Datagram: this end's port.
     port: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Pending {
-    /// Endereço do canal, ou `DATAGRAM | port`.
+    /// Channel address, or `DATAGRAM | port`.
     key: u64,
-    /// Ponta que vai receber.
+    /// End that will receive.
     side: u64,
-    /// Fluxo: posição do primeiro byte; datagrama: resumo do remetente e dos dados.
+    /// Stream: position of the first byte; datagram: digest of the sender and the data.
     mark: u64,
-    /// Fluxo: posição logo depois do último byte do envio; datagrama: 0.
+    /// Stream: position right after the last byte of the send; datagram: 0.
     end: u64,
     package: u64,
 }
 
 #[repr(C)]
 struct Package {
-    /// Os descritores, serializados.
+    /// The descriptors, serialized.
     data: Vector,
-    /// `(pid, k, handle)`: o handle `k` em cada processo.
+    /// `(pid, k, handle)`: handle `k` in each process.
     copies: Vector,
 }
 
@@ -60,42 +60,42 @@ struct Root {
 }
 
 thread_local! {
-    /// Pacote do `sendmsg` em andamento, à espera do primeiro byte que sair.
+    /// Packet of the `sendmsg` in progress, waiting for the first byte to go out.
     static LEAVING: RefCell<u64> = const { RefCell::new(0) };
-    /// Pacotes que as leituras desta chamada alcançaram.
+    /// Packets that the reads of this call reached.
     static ARRIVED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Pontas que este processo tem abertas: `(channel, side)`.
+/// Ends this process has open: `(channel, side)`.
 static ENDS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
 
 fn root() -> &'static mut Root {
     let p = common::passage_root();
-    // SAFETY: campo do cabeçalho; zero é "ainda não criado". Quem chama tem a trava.
+    // SAFETY: header field; zero means "not created yet". The caller holds the lock.
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<Root>()).expect("memoria comum");
+            *p = common::allocate(size_of::<Root>()).expect("common memory");
         }
         &mut *(*p as *mut Root)
     }
 }
 
 fn channel<'a>(c: u64) -> &'a mut Channel {
-    // SAFETY: bloco de `new_channel`, vivo enquanto houver dono; acesso com a trava.
+    // SAFETY: block from `new_channel`, alive while there is an owner; access with the lock.
     unsafe { &mut *(c as *mut Channel) }
 }
 
 fn pending() -> &'static mut [Pending] {
-    // SAFETY: o vetor é de `Pending`.
+    // SAFETY: the vector is of `Pending`.
     unsafe { root().pending.slice::<Pending>() }
 }
 
 fn put(owners: &mut Vector, pid: u32) {
-    owners.push(pid).expect("memoria comum");
+    owners.push(pid).expect("common memory");
 }
 
 fn remove(owners: &mut Vector, pid: u32) -> bool {
-    // SAFETY: vetor de u32.
+    // SAFETY: vector of u32.
     let i = unsafe { owners.slice::<u32>() }
         .iter()
         .position(|&p| p == pid);
@@ -106,39 +106,39 @@ fn self_pid() -> u32 {
     std::process::id()
 }
 
-/// Canal novo, com este processo na ponta 0 e a ponta 1 a caminho.
+/// New channel, with this process on end 0 and end 1 in flight.
 pub fn new_channel() -> u64 {
     let _t = common::lock();
-    let c = common::allocate(size_of::<Channel>()).expect("memoria comum");
+    let c = common::allocate(size_of::<Channel>()).expect("common memory");
     put(&mut channel(c).owners[0], self_pid());
     put(&mut channel(c).owners[1], 0);
-    ENDS.lock().expect("pontas").push((c, 0));
+    ENDS.lock().expect("ends").push((c, 0));
     c
 }
 
-/// Uma ponta a mais a caminho (`SCM_RIGHTS`).
+/// One more end in flight (`SCM_RIGHTS`).
 pub fn in_flight(c: u64, side: usize) {
     let _t = common::lock();
     put(&mut channel(c).owners[side], 0);
 }
 
-/// Há um pacote esperando o próximo envio?
+/// Is a packet waiting for the next send?
 pub fn attached() -> bool {
     LEAVING.with_borrow(|s| *s != 0)
 }
 
-/// Este processo passa a segurar uma ponta que estava a caminho.
+/// This process now holds an end that was in flight.
 pub fn assume(c: u64, side: usize) {
     let _t = common::lock();
     remove(&mut channel(c).owners[side], 0);
     put(&mut channel(c).owners[side], self_pid());
-    ENDS.lock().expect("pontas").push((c, side));
+    ENDS.lock().expect("ends").push((c, side));
 }
 
-/// Fecha a ponta deste processo; sem ninguém, o que ia para ela é descartado.
+/// Closes this process's end; with nobody left, what was headed for it is discarded.
 pub fn release(c: u64, side: usize) {
     let _t = common::lock();
-    let mut ends = ENDS.lock().expect("pontas");
+    let mut ends = ENDS.lock().expect("ends");
     let Some(i) = ends.iter().position(|&x| x == (c, side)) else {
         return;
     };
@@ -152,7 +152,7 @@ fn clear(c: u64) {
     let k = channel(c);
     let port = k.port;
     for side in 0..2 {
-        // Canal de porta só tem a ponta 0; o que chega à porta some quando ela fecha.
+        // A port channel only has end 0; what arrives at the port vanishes when it closes.
         if k.owners[side].len() == 0 && (port == 0 || side == 0) {
             discard_where(|p| {
                 p.key == c && p.side == side as u64 || port != 0 && p.key == DATAGRAM | port
@@ -166,7 +166,7 @@ fn clear(c: u64) {
     }
 }
 
-/// Canal de um socket de datagrama que passou a ter porta.
+/// Channel of a datagram socket that has acquired a port.
 pub fn port_channel(port: u16) -> u64 {
     let c = new_channel();
     let _t = common::lock();
@@ -175,32 +175,32 @@ pub fn port_channel(port: u16) -> u64 {
     c
 }
 
-/// Na saída do processo.
+/// On process exit.
 pub fn end() {
-    let all = ENDS.lock().expect("pontas").clone();
+    let all = ENDS.lock().expect("ends").clone();
     for (c, side) in all {
         release(c, side);
     }
 }
 
-/// No pai, logo depois do fork e ainda na trava.
+/// In the parent, right after fork and still under the lock.
 pub fn to_child(child: u32) {
     let _t = common::lock();
-    for &(c, side) in ENDS.lock().expect("pontas").iter() {
+    for &(c, side) in ENDS.lock().expect("ends").iter() {
         put(&mut channel(c).owners[side], child);
     }
     for p in pending().iter() {
-        // SAFETY: pacote pendente; o vetor é de (pid, k, handle).
+        // SAFETY: pending packet; the vector is of (pid, k, handle).
         let pkt = unsafe { &mut *(p.package as *mut Package) };
-        // O filho herdou os handles deste processo, com os mesmos valores.
-        // SAFETY: idem.
+        // The child inherited this process's handles, with the same values.
+        // SAFETY: same as above.
         let my: Vec<(u32, u32, u64)> = unsafe { pkt.copies.slice::<(u32, u32, u64)>() }
             .iter()
             .filter(|c| c.0 == self_pid())
             .copied()
             .collect();
         for (_, k, h) in my {
-            pkt.copies.push((child, k, h)).expect("memoria comum");
+            pkt.copies.push((child, k, h)).expect("common memory");
         }
     }
 }
@@ -213,7 +213,7 @@ fn with_process(pid: u32, f: impl FnOnce(HANDLE)) {
         // SAFETY: pseudo-handle.
         return f(unsafe { GetCurrentProcess() });
     }
-    // SAFETY: handle fechado abaixo.
+    // SAFETY: handle closed below.
     unsafe {
         let p = OpenProcess(PROCESS_DUP_HANDLE, 0, pid);
         if !p.is_null() {
@@ -231,7 +231,7 @@ fn delivery(h: HANDLE, k: u32, copies: &mut Vector) {
     for pid in pids {
         with_process(pid, |p| {
             let mut new: HANDLE = std::ptr::null_mut();
-            // SAFETY: handles válidos; o destino recebe um handle herdável.
+            // SAFETY: valid handles; the destination receives an inheritable handle.
             let ok = unsafe {
                 DuplicateHandle(
                     GetCurrentProcess(),
@@ -244,7 +244,7 @@ fn delivery(h: HANDLE, k: u32, copies: &mut Vector) {
                 )
             };
             if ok != 0 {
-                copies.push((pid, k, new as u64)).expect("memoria comum");
+                copies.push((pid, k, new as u64)).expect("common memory");
             }
         });
     }
@@ -252,7 +252,7 @@ fn delivery(h: HANDLE, k: u32, copies: &mut Vector) {
 
 fn close(pid: u32, h: u64) {
     with_process(pid, |p| {
-        // SAFETY: handle entregue a `p` e fechado só aqui.
+        // SAFETY: handle delivered to `p` and closed only here.
         unsafe {
             DuplicateHandle(
                 p,
@@ -268,7 +268,7 @@ fn close(pid: u32, h: u64) {
 }
 
 // ----------------------------------------------------------------------------------------------
-// Serialização
+// Serialization
 
 #[derive(Default)]
 struct Output {
@@ -291,7 +291,7 @@ struct Input<'a> {
 
 impl Input<'_> {
     fn n(&mut self) -> u64 {
-        let (v, r) = self.b.split_first_chunk::<8>().expect("pacote");
+        let (v, r) = self.b.split_first_chunk::<8>().expect("packet");
         self.b = r;
         u64::from_le_bytes(*v)
     }
@@ -372,8 +372,8 @@ fn write(e: &Fd, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(),
             writable,
         } => {
             s.n(FILE);
-            // O outro processo veria o arquivo sem o que o cache de volume não gravou.
-            super::cache::turn_off_global("descritor enviado a outro processo");
+            // The other process would see the file without what the volume cache has not written.
+            super::cache::turn_off_global("descriptor sent to another process");
             handle(s, copies, f.as_raw_handle());
             s.s(name.as_bytes());
             for b in [*append, *readable, *writable] {
@@ -425,7 +425,7 @@ fn write(e: &Fd, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(),
             s.n(i.unwrap_or(0) as u64);
             s.s(name.as_bytes());
         }
-        // Um epoll fala dos números de descritor de quem o criou.
+        // An epoll talks about the descriptor numbers of whoever created it.
         Fd::Epoll(_) => return Err(-EOPNOTSUPP),
     }
     Ok(())
@@ -433,7 +433,7 @@ fn write(e: &Fd, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(),
 
 fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
     let yes = |v: u64| v != 0;
-    // SAFETY: cada handle foi entregue a este processo e passa a ter este dono só.
+    // SAFETY: each handle was delivered to this process and now has this owner only.
     let file = |h: HANDLE| unsafe { File::from_raw_handle(h) };
     match e.n() {
         PIPE => {
@@ -515,13 +515,13 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
 }
 
 // ----------------------------------------------------------------------------------------------
-// Pacotes
+// Packets
 
-/// Monta o pacote com os descritores de `fds`.
+/// Builds the packet with the descriptors of `fds`.
 pub(super) fn pack(fds: &[&Fd]) -> Result<u64, i64> {
     let _t = common::lock();
     let block = common::allocate(size_of::<Package>()).ok_or(-ENOMEM)?;
-    // SAFETY: bloco novo e zerado.
+    // SAFETY: new, zeroed block.
     let pkt = unsafe { &mut *(block as *mut Package) };
     let mut s = Output::default();
     let mut k = 0;
@@ -531,7 +531,7 @@ pub(super) fn pack(fds: &[&Fd]) -> Result<u64, i64> {
         if let Err(r) = write(e, &mut s, &mut pkt.copies, &mut k) {
             s.b.truncate(before);
             s.b[..8].copy_from_slice(&0u64.to_le_bytes());
-            // SAFETY: vetor de bytes.
+            // SAFETY: byte vector.
             for &b in &s.b {
                 pkt.data.push(b);
             }
@@ -545,12 +545,12 @@ pub(super) fn pack(fds: &[&Fd]) -> Result<u64, i64> {
     Ok(block)
 }
 
-/// Os descritores do pacote, agora deste processo.
+/// The packet's descriptors, now belonging to this process.
 fn open(block: u64) -> Vec<Fd> {
     let _t = common::lock();
-    // SAFETY: pacote que saiu da lista de pendentes; só esta chamada o tem.
+    // SAFETY: packet that left the pending list; only this call has it.
     let pkt = unsafe { &mut *(block as *mut Package) };
-    // SAFETY: vetor de bytes e vetor de (pid, k, handle).
+    // SAFETY: byte vector and vector of (pid, k, handle).
     let (data, copies) = unsafe {
         (
             pkt.data.slice::<u8>().to_vec(),
@@ -576,7 +576,7 @@ fn open(block: u64) -> Vec<Fd> {
     fds
 }
 
-/// Joga fora um pacote que ninguém vai receber: recebe e fecha.
+/// Throws away a packet nobody will receive: receives and closes.
 pub fn discard(block: u64) {
     drop(open(block));
 }
@@ -584,7 +584,7 @@ pub fn discard(block: u64) {
 fn discard_where(f: impl Fn(&Pending) -> bool) {
     let mut i = pending().len();
     while i > 0 {
-        // Descartar um socket pode descartar outros pacotes: o vetor encolhe.
+        // Discarding a socket may discard other packets: the vector shrinks.
         i = (i - 1).min(pending().len().saturating_sub(1));
         match pending().get(i).copied() {
             Some(p) if f(&p) => {
@@ -597,14 +597,14 @@ fn discard_where(f: impl Fn(&Pending) -> bool) {
 }
 
 // ----------------------------------------------------------------------------------------------
-// Envio e recebimento
+// Sending and receiving
 
-/// O próximo envio desta thread leva o pacote `block`.
+/// The next send of this thread carries packet `block`.
 pub fn attach(block: u64) {
     LEAVING.with_borrow_mut(|s| *s = block);
 }
 
-/// Depois do envio: um pacote que não saiu é descartado.
+/// After the send: a packet that did not go out is discarded.
 pub fn leftover() {
     let b = LEAVING.take();
     if b != 0 {
@@ -624,24 +624,24 @@ fn register(key: u64, side: u64, mark: u64, end: u64) {
                 end,
                 package: b,
             })
-            .expect("memoria comum");
+            .expect("common memory");
     }
 }
 
-/// Envio num fluxo: `send_to` roda na trava, para a posição e o pacote casarem.
+/// Send on a stream: `send_to` runs under the lock, so the position and the packet match.
 pub fn send(c: u64, side: usize, send_to: impl FnOnce() -> isize) -> isize {
     let _t = common::lock();
     let r = send_to();
     if r > 0 {
-        let para = 1 - side;
-        let ini = channel(c).sent[para];
-        register(c, para as u64, ini, ini + r as u64);
-        channel(c).sent[para] += r as u64;
+        let to = 1 - side;
+        let start = channel(c).sent[to];
+        register(c, to as u64, start, start + r as u64);
+        channel(c).sent[to] += r as u64;
     }
     r
 }
 
-/// Leitura num fluxo: não passa do começo do próximo pacote.
+/// Read on a stream: does not go past the start of the next packet.
 pub fn receive(
     c: u64,
     side: usize,
@@ -652,7 +652,7 @@ pub fn receive(
     let _t = common::lock();
     let my = |p: &Pending| p.key == c && p.side == side as u64;
     let nread_total = channel(c).nread_total[side];
-    // A leitura não junta bytes de envios com descritores aos de outros envios.
+    // A read does not merge bytes from sends with descriptors with those of other sends.
     let ceiling = pending()
         .iter()
         .filter(|p| my(p) && p.end > nread_total)
@@ -687,12 +687,12 @@ fn summary(port: u16, data: &[u8]) -> u64 {
         })
 }
 
-/// Datagrama da porta `from` para a porta `para`.
-pub fn send_datagram(from: u16, para: u16, data: &[u8], send_to: impl FnOnce() -> isize) -> isize {
+/// Datagram from port `from` to port `to`.
+pub fn send_datagram(from: u16, to: u16, data: &[u8], send_to: impl FnOnce() -> isize) -> isize {
     let _t = common::lock();
     let mark = summary(from, data);
-    // Antes de sair: o outro lado pode ler logo em seguida.
-    let key = DATAGRAM | u64::from(para);
+    // Before it leaves: the other side may read right after.
+    let key = DATAGRAM | u64::from(to);
     register(key, 0, mark, 0);
     let r = send_to();
     if r < 0 {
@@ -701,7 +701,7 @@ pub fn send_datagram(from: u16, para: u16, data: &[u8], send_to: impl FnOnce() -
     r
 }
 
-/// Um datagrama chegou a `port`, vindo de `from`.
+/// A datagram arrived at `port`, coming from `from`.
 pub fn arrived_datagram(port: u16, from: u16, data: &[u8]) {
     let _t = common::lock();
     if root().pending.len() == 0 {
@@ -718,12 +718,12 @@ pub fn arrived_datagram(port: u16, from: u16, data: &[u8]) {
     }
 }
 
-/// Há descritores alcançados pela leitura em andamento?
+/// Are there descriptors reached by the read in progress?
 pub fn reached() -> bool {
     ARRIVED.with_borrow(|v| !v.is_empty())
 }
 
-/// Os descritores alcançados pelas leituras desta thread.
+/// The descriptors reached by the reads of this thread.
 pub(super) fn collect() -> Vec<Fd> {
     ARRIVED.take().into_iter().flat_map(open).collect()
 }

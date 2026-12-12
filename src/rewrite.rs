@@ -1,23 +1,23 @@
-//! Desmontagem linear (iced-x86) e reescrita das seções executáveis.
+//! Linear disassembly (iced-x86) and rewriting of the executable sections.
 //!
-//! Três formas de tratar uma instrução:
-//! - `syscall` (0F 05) vira int3 + nop (2 bytes). O VEH executa a syscall (caminho lento).
-//! - Trampolim de syscall: uma janela de instruções lineares (>= 5 bytes) terminando no
-//!   `syscall` vira `jmp rel32` para um stub. O stub executa a cópia da janela (que deixa o
-//!   número em rax), chama `sys::fast` e volta. Vale para qualquer número de syscall.
-//! - Trampolim de fs: um acesso absoluto `fs:[disp]` vira `jmp` para um stub. O stub guarda um
-//!   registrador livre, lê a base de fs do TEB (`gs:[0x28]`, por thread), refaz o acesso com
-//!   essa base no lugar do segmento e restaura o registrador. Não toca nas flags.
-//!   Outras formas de acesso fs: continuam em int3 (VEH emula).
+//! Three ways of handling an instruction:
+//! - `syscall` (0F 05) becomes int3 + nop (2 bytes). The VEH executes the syscall (slow path).
+//! - Syscall trampoline: a window of linear instructions (>= 5 bytes) ending in the
+//!   `syscall` becomes `jmp rel32` to a stub. The stub runs the copy of the window (which leaves the
+//!   number in rax), calls `sys::fast` and returns. It works for any syscall number.
+//! - fs trampoline: an absolute `fs:[disp]` access becomes `jmp` to a stub. The stub saves a
+//!   free register, reads the fs base from the TEB (`gs:[0x28]`, per thread), redoes the access with
+//!   that base in place of the segment and restores the register. It does not touch the flags.
+//!   Other forms of fs: access stay as int3 (the VEH emulates them).
 //!
-//! Uma janela só é usada se nenhuma instrução dela desvia nem usa RIP relativo, e se nenhum
-//! alvo de salto cai dentro dela depois do início. Senão, int3.
+//! A window is only used if none of its instructions branches or uses RIP-relative addressing, and if no
+//! jump target falls inside it after the start. Otherwise, int3.
 //!
-//! Só bytes em fronteira de instrução são alterados, então 0F 05 dentro de
-//! imediato ou deslocamento não é confundido com syscall.
+//! Only bytes on instruction boundaries are changed, so 0F 05 inside an
+//! immediate or displacement is not mistaken for a syscall.
 //!
-//! Limitação: salto indireto (jmp/call por registrador ou memória) não tem alvo conhecido,
-//! então não é verificado. O código do musl não gera esse padrão no meio de uma janela.
+//! Limitation: an indirect jump (jmp/call through a register or memory) has no known target,
+//! so it is not checked. musl's code does not generate that pattern in the middle of a window.
 
 use crate::elf::{Elf, PF_X};
 use crate::fsemu::TEB_FS_OFF;
@@ -35,13 +35,13 @@ use windows_sys::Win32::System::Memory::{
 const INT3: u8 = 0xCC;
 const NOP: u8 = 0x90;
 const GRAN: u64 = 0x10000;
-/// Tamanho reservado por stub (o corpo mais o jmp de volta cabe com folga).
+/// Size reserved per stub (the body plus the jmp back fits with room to spare).
 const STUB_MAX: usize = 192;
-/// Variável de ambiente que desliga os trampolins (para comparar com o caminho do VEH).
+/// Environment variable that turns the trampolines off (to compare against the VEH path).
 const VAR_WITHOUT_TRAMP: &str = "ELFO_NO_TRAMP";
-/// Bytes mínimos para acomodar `jmp rel32`.
+/// Minimum bytes to hold `jmp rel32`.
 const JMP_LEN: u64 = 5;
-/// Registradores que o trampolim de fs pode usar como base temporária (nunca rsp/rbp).
+/// Registers the fs trampoline may use as a temporary base (never rsp/rbp).
 const SCRATCH: [Register; 10] = [
     Register::R11,
     Register::R10,
@@ -55,27 +55,27 @@ const SCRATCH: [Register; 10] = [
     Register::RAX,
 ];
 
-/// Uma instrução que vira `jmp` para um stub. A janela `ip..ret` é substituída.
+/// An instruction that becomes a `jmp` to a stub. The window `ip..ret` is replaced.
 #[derive(Clone)]
 struct Tramp {
-    /// Início da janela (onde entra o jmp).
+    /// Start of the window (where the jmp goes).
     ip: u64,
-    /// Fim da janela: instrução seguinte à original, para onde o stub volta.
+    /// End of the window: the instruction after the original, where the stub returns.
     ret: u64,
-    /// Corpo do stub, sem o jmp final.
+    /// Stub body, without the final jmp.
     body: Vec<u8>,
-    /// A instrução original, para cair no int3 se o trampolim não puder ser instalado.
+    /// The original instruction, to fall back to int3 if the trampoline cannot be installed.
     sys: Instruction,
 }
 
-/// Resultado da varredura: o que vira int3 e o que vira trampolim.
+/// Scan result: what becomes int3 and what becomes a trampoline.
 #[derive(Default)]
 struct Scan {
     traps: Vec<Instruction>,
     tramps: Vec<Tramp>,
 }
 
-/// Instruções de `code` (carregado em `ip0`) que precisam de int3.
+/// Instructions of `code` (loaded at `ip0`) that need int3.
 #[cfg(test)]
 pub fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
     scan(code, ip0).traps
@@ -89,7 +89,7 @@ fn scan(code: &[u8], ip0: u64) -> Scan {
         dec.decode_out(&mut ins);
         all.push(ins);
     }
-    // Alvos de salto direto: nenhuma janela pode conter um deles depois do início.
+    // Direct jump targets: no window may contain one of them after its start.
     let targets: BTreeSet<u64> = all
         .iter()
         .filter(|i| !i.is_invalid() && detour_direct(i))
@@ -117,7 +117,7 @@ fn scan(code: &[u8], ip0: u64) -> Scan {
     out
 }
 
-/// Desvio direto (call, jmp ou jcc com alvo fixo no código).
+/// Direct branch (call, jmp or jcc with a fixed target in the code).
 fn detour_direct(i: &Instruction) -> bool {
     matches!(
         i.flow_control(),
@@ -128,7 +128,7 @@ fn detour_direct(i: &Instruction) -> bool {
     )
 }
 
-/// Instrução que pode ser copiada para o stub sem mudar de significado.
+/// Instruction that can be copied into the stub without changing its meaning.
 fn copyable(i: &Instruction) -> bool {
     !i.is_invalid()
         && i.code() != Code::Syscall
@@ -137,7 +137,7 @@ fn copyable(i: &Instruction) -> bool {
         && !i.is_ip_rel_memory_operand()
 }
 
-/// Janela de pelo menos 5 bytes que termina no syscall `all[k]`, ou None se não der.
+/// Window of at least 5 bytes ending at the syscall `all[k]`, or None if it is not possible.
 fn window(
     all: &[Instruction],
     k: usize,
@@ -157,26 +157,26 @@ fn window(
             return None;
         }
     }
-    let ini = all[j].ip();
-    // Um alvo de salto dentro de (ini, syscall] faria o stub ser pulado no meio.
-    if targets.range(ini + 1..=sys.ip()).next().is_some() {
+    let begin = all[j].ip();
+    // A jump target inside (begin, syscall] would make the stub be entered in the middle.
+    if targets.range(begin + 1..=sys.ip()).next().is_some() {
         return None;
     }
-    let a = (ini - ip0) as usize;
+    let a = (begin - ip0) as usize;
     let b = (sys.ip() - ip0) as usize;
     Some(Tramp {
-        ip: ini,
+        ip: begin,
         ret,
         body: body_sys(&code[a..b]),
         sys,
     })
 }
 
-/// Trampolim para `fs:[disp]` absoluto (sem base nem índice). Refaz a instrução com um
-/// registrador livre como base, com a base de fs carregada do TEB logo antes.
+/// Trampoline for an absolute `fs:[disp]` (no base or index). Redoes the instruction with a
+/// free register as the base, with the fs base loaded from the TEB just before.
 fn fs_tramp(ins: &Instruction, targets: &BTreeSet<u64>) -> Option<Tramp> {
-    let ini = ins.ip();
-    let ret = ini + ins.len() as u64;
+    let begin = ins.ip();
+    let ret = begin + ins.len() as u64;
     if ins.segment_prefix() != Register::FS
         || ins.memory_base() != Register::None
         || ins.memory_index() != Register::None
@@ -185,7 +185,7 @@ fn fs_tramp(ins: &Instruction, targets: &BTreeSet<u64>) -> Option<Tramp> {
     {
         return None;
     }
-    if targets.range(ini + 1..ret).next().is_some() {
+    if targets.range(begin + 1..ret).next().is_some() {
         return None;
     }
     let used: Vec<Register> = (0..ins.op_count())
@@ -211,18 +211,18 @@ fn fs_tramp(ins: &Instruction, targets: &BTreeSet<u64>) -> Option<Tramp> {
     body.extend(push_pop(s, true));
     body.extend_from_slice(&LEA_RED_ZONE_TOP);
     Some(Tramp {
-        ip: ini,
+        ip: begin,
         ret,
         body,
         sys: *ins,
     })
 }
 
-/// `lea rsp, [rsp-128]` e `lea rsp, [rsp+128]`: pulam a zona vermelha do convidado.
+/// `lea rsp, [rsp-128]` e `lea rsp, [rsp+128]`: skip the guest's red zone.
 const LEA_RED_ZONE_LOW: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0x80];
 const LEA_RED_ZONE_TOP: [u8; 8] = [0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00];
 
-/// `push r` (ou `pop r`) para um registrador de 64 bits.
+/// `push r` (or `pop r`) for a 64-bit register.
 fn push_pop(r: Register, pop: bool) -> Vec<u8> {
     let n = r.number() as u8;
     let mut v = Vec::with_capacity(2);
@@ -233,7 +233,7 @@ fn push_pop(r: Register, pop: bool) -> Vec<u8> {
     v
 }
 
-/// `mov r, gs:[TEB_FS_OFF]`: lê a base de fs do Linux do TEB do thread atual.
+/// `mov r, gs:[TEB_FS_OFF]`: reads the Linux fs base from the current thread's TEB.
 fn load_base_fs(r: Register) -> Vec<u8> {
     let n = r.number() as u8;
     let rex = 0x48 | if n >= 8 { 0x04 } else { 0 };
@@ -242,16 +242,16 @@ fn load_base_fs(r: Register) -> Vec<u8> {
     v
 }
 
-/// Corpo do stub de syscall: a cópia da janela, depois a chamada a `sys::fast` no ABI Win64.
-/// Onde, depois das instruções realocadas, fica o int3 do clone de thread.
+/// Syscall stub body: the copy of the window, then the call to `sys::fast` in the Win64 ABI.
+/// Where, after the relocated instructions, the thread clone's int3 sits.
 const CLONE_INT3: usize = 25;
 
 fn body_sys(reloc: &[u8]) -> Vec<u8> {
     let fast = sys::fast as *const () as usize as u64;
     let mut c: Vec<u8> = Vec::with_capacity(STUB_MAX);
-    // 1) instruções originais da janela (rax recebe o número do syscall aqui)
+    // 1) original instructions of the window (rax receives the syscall number here)
     c.extend_from_slice(reloc);
-    // 2) zona vermelha do convidado
+    // 2) the guest's red zone
     c.extend_from_slice(&LEA_RED_ZONE_LOW);
     // push rbx, rcx, r11, rdi, rsi, rdx, r8, r9, r10
     c.extend_from_slice(&[
@@ -261,11 +261,11 @@ fn body_sys(reloc: &[u8]) -> Vec<u8> {
     c.extend_from_slice(&[
         0x48, 0x89, 0xE3, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x40,
     ]);
-    // args 5..7 na pilha (Win64): [rsp+32]=r10, [rsp+40]=r8, [rsp+48]=r9
+    // args 5..7 on the stack (Win64): [rsp+32]=r10, [rsp+40]=r8, [rsp+48]=r9
     c.extend_from_slice(&[0x4C, 0x89, 0x54, 0x24, 0x20]);
     c.extend_from_slice(&[0x4C, 0x89, 0x44, 0x24, 0x28]);
     c.extend_from_slice(&[0x4C, 0x89, 0x4C, 0x24, 0x30]);
-    // rcx=nr (rax), rdx=rdi, r8=rsi, r9=rdx (nesta ordem, para não perder valores)
+    // rcx=nr (rax), rdx=rdi, r8=rsi, r9=rdx (in this order, so no values are lost)
     c.extend_from_slice(&[0x49, 0x89, 0xD1]); // mov r9, rdx
     c.extend_from_slice(&[0x49, 0x89, 0xF0]); // mov r8, rsi
     c.extend_from_slice(&[0x48, 0x89, 0xFA]); // mov rdx, rdi
@@ -273,21 +273,21 @@ fn body_sys(reloc: &[u8]) -> Vec<u8> {
     c.extend_from_slice(&[0x48, 0xB8]); // mov rax, fast
     c.extend_from_slice(&fast.to_le_bytes());
     c.extend_from_slice(&[0xFF, 0xD0]); // call rax
-    // mov rsp, rbx ; restaura o convidado
+    // mov rsp, rbx ; restores the guest
     c.extend_from_slice(&[0x48, 0x89, 0xDC]);
     c.extend_from_slice(&[
         0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x5E, 0x5F, 0x41, 0x5B, 0x59, 0x5B,
     ]);
     c.extend_from_slice(&LEA_RED_ZONE_TOP);
     c.extend(stack_swap());
-    // Sinal a entregar: `mov rcx, gs:[slot]; jrcxz +1; int3`.
+    // Signal to deliver: `mov rcx, gs:[slot]; jrcxz +1; int3`.
     c.extend_from_slice(&[0x65, 0x48, 0x8B, 0x0C, 0x25]);
     c.extend_from_slice(&delivery::teb_delivery().to_le_bytes());
     c.extend_from_slice(&[0xE3, 1, INT3]);
 
-    // clone(CLONE_THREAD), rt_sigreturn e sigaltstack precisam de registradores que só o int3
-    // entrega: `cmp eax, 15; je int3; cmp eax, 131; je int3; cmp eax, 56; jne;
-    // test edi, 0x10000; jz; int3; nop; jmp <fim do corpo>`.
+    // clone(CLONE_THREAD), rt_sigreturn and sigaltstack need registers that only int3
+    // provides: `cmp eax, 15; je int3; cmp eax, 131; je int3; cmp eax, 56; jne;
+    // test edi, 0x10000; jz; int3; nop; jmp <end of body>`.
     let rest = c.split_off(reloc.len());
     c.extend_from_slice(&[0x83, 0xF8, 15, 0x74, 20]);
     c.extend_from_slice(&[0x3D, 131, 0, 0, 0, 0x74, 13]);
@@ -299,8 +299,8 @@ fn body_sys(reloc: &[u8]) -> Vec<u8> {
     c
 }
 
-/// Filho de um clone com pilha própria: `mov rcx, gs:[slot]; jrcxz +16; mov rsp, rcx;
-/// mov qword gs:[slot], 0`. O syscall do Linux já destrói rcx, e jrcxz não mexe nas flags.
+/// Child of a clone with its own stack: `mov rcx, gs:[slot]; jrcxz +16; mov rsp, rcx;
+/// mov qword gs:[slot], 0`. The Linux syscall already destroys rcx, and jrcxz does not touch the flags.
 fn stack_swap() -> Vec<u8> {
     let slot = process::teb_stack_new().to_le_bytes();
     let mut c = vec![0x65, 0x48, 0x8B, 0x0C, 0x25];
@@ -311,7 +311,7 @@ fn stack_swap() -> Vec<u8> {
     c
 }
 
-/// Corpo completo: `body` seguido de `jmp ret`, para um stub em `at`.
+/// Complete body: `body` followed by `jmp ret`, for a stub at `at`.
 fn finish(body: &[u8], at: u64, ret: u64) -> Vec<u8> {
     let mut c = body.to_vec();
     let jmp_em = at + c.len() as u64;
@@ -321,7 +321,7 @@ fn finish(body: &[u8], at: u64, ret: u64) -> Vec<u8> {
     c
 }
 
-/// Reescreve as seções executáveis de uma imagem carregada em `base` e devolve os pontos.
+/// Rewrites the executable sections of an image loaded at `base` and returns the points.
 pub fn rewrite(elf: &Elf, base: u64) -> Result<Vec<Instruction>, String> {
     let mut found = Vec::new();
     for seg in elf.segments.iter().filter(|s| s.flags & PF_X != 0) {
@@ -330,9 +330,9 @@ pub fn rewrite(elf: &Elf, base: u64) -> Result<Vec<Instruction>, String> {
     Ok(found)
 }
 
-/// Reescreve `addr..addr+len` (memória RW já preenchida) e devolve os pontos de int3.
+/// Rewrites `addr..addr+len` (RW memory already filled) and returns the int3 points.
 pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
-    // SAFETY: o chamador garante que o intervalo é memória do convidado legível e gravável.
+    // SAFETY: the caller guarantees the range is readable and writable guest memory.
     let code = unsafe { mem::slice(addr, len) }.to_vec();
     let Scan {
         mut traps,
@@ -344,11 +344,11 @@ pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
                 for ins in &traps {
                     trap_in_place(ins.ip(), ins.len());
                 }
-                // Os dos stubs já nascem com o int3 escrito.
+                // Those in the stubs are born with the int3 already written.
                 traps.extend(nos_stubs);
                 return traps;
             }
-            // Sem espaço perto do código: esses pontos voltam a usar int3.
+            // No room near the code: those points go back to using int3.
             None => {
                 traps.extend(tramps.iter().map(|t| t.sys));
                 tramps.clear();
@@ -363,11 +363,11 @@ pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
     traps
 }
 
-/// Reescrita que pode ser desfeita (código gerado pelo programa): só int3, e devolve os bytes
-/// originais de cada ponto. Memória RW já preenchida; só valem instruções que começam antes de
-/// `until`.
+/// Rewrite that can be undone (code generated by the program): int3 only, and returns the
+/// original bytes of each point. RW memory already filled; only instructions that start before
+/// `until` count.
 pub fn points(addr: u64, len: usize, until: u64) -> Vec<(Instruction, Vec<u8>)> {
-    // SAFETY: o chamador garante que o intervalo é memória do convidado legível e gravável.
+    // SAFETY: the caller guarantees the range is readable and writable guest memory.
     let code = unsafe { mem::slice(addr, len) }.to_vec();
     let Scan { traps, tramps } = scan(&code, addr);
     traps
@@ -383,16 +383,16 @@ pub fn points(addr: u64, len: usize, until: u64) -> Vec<(Instruction, Vec<u8>)> 
 }
 
 fn trap_in_place(ip: u64, len: usize) {
-    // SAFETY: `ip..ip+len` é uma instrução decodificada de um segmento executável
-    // que ainda está RW (antes de `elf_image::protect`), então a escrita é válida.
+    // SAFETY: `ip..ip+len` is a decoded instruction of an executable segment
+    // that is still RW (before `elf_image::protect`), so the write is valid.
     let dst = unsafe { slice::from_raw_parts_mut(ip as *mut u8, len) };
     dst[0] = INT3;
     dst[1..].fill(NOP);
 }
 
-/// Monta os stubs num bloco RX perto de `end` e troca cada janela por `jmp stub`.
-/// Devolve os pontos de int3 que existem dentro dos stubs, ou None (sem alterar código) se não
-/// houver bloco ao alcance de todos os pontos.
+/// Builds the stubs in an RX block near `end` and replaces each window with `jmp stub`.
+/// Returns the int3 points that exist inside the stubs, or None (without altering code) if there
+/// is no block within reach of all the points.
 fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
     if tramps
         .iter()
@@ -407,28 +407,28 @@ fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
         b.push((pool, pool + len));
     }
     let mut nos_stubs = Vec::new();
-    // O bloco é RW enquanto os stubs são escritos; depois vira RX (W^X).
+    // The block is RW while the stubs are written; afterwards it becomes RX (W^X).
     for (i, t) in tramps.iter().enumerate() {
         let at = pool + (i * STUB_MAX) as u64;
         let code = finish(&t.body, at, t.ret);
         if t.sys.code() == Code::Syscall {
-            // O syscall é a última instrução da janela; antes dele vem o que foi realocado.
+            // The syscall is the last instruction of the window; before it comes what was relocated.
             let reloc = t.ret - t.sys.len() as u64 - t.ip;
             let mut ins = t.sys;
             ins.set_ip(at + reloc + CLONE_INT3 as u64);
             nos_stubs.push(ins);
-            // O int3 de entrega é o último byte do corpo; recomeçar é voltar a este ponto
-            // depois das instruções realocadas.
+            // The delivery int3 is the last byte of the body; restarting means returning to this point
+            // after the relocated instructions.
             let mut delivery = Instruction::with_branch(Code::Jmp_rel32_64, at + reloc)
-                .expect("jmp com destino de 64 bits");
+                .expect("jmp with a 64-bit destination");
             delivery.set_ip(at + t.body.len() as u64 - 1);
             nos_stubs.push(delivery);
         }
-        // SAFETY: `at..at+code.len()` está dentro do bloco commitado em RW.
+        // SAFETY: `at..at+code.len()` is inside the block committed RW.
         unsafe { ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
     }
     let mut old = 0u32;
-    // SAFETY: bloco criado por alocar_bloco; VirtualProtect valida o intervalo.
+    // SAFETY: block created by allocate_block; VirtualProtect validates the range.
     let ok = unsafe { VirtualProtect(pool as *const _, len as usize, PAGE_EXECUTE_READ, &mut old) };
     if ok == 0 {
         return None;
@@ -438,15 +438,15 @@ fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
         .filter(|t| t.sys.segment_prefix() == Register::FS)
         .count();
     trace!(
-        "{} trampolins instalados em 0x{pool:x} ({fs} de fs:)",
+        "{} trampolines installed at 0x{pool:x} ({fs} of fs:)",
         tramps.len()
     );
     for (i, t) in tramps.iter().enumerate() {
         let target = pool + (i * STUB_MAX) as u64;
         let rel = target as i64 - (t.ip as i64 + JMP_LEN as i64);
-        let rel = i32::try_from(rel).expect("stub fora de alcance (verificado antes)");
+        let rel = i32::try_from(rel).expect("stub out of range (checked earlier)");
         let window = (t.ret - t.ip) as usize;
-        // SAFETY: `t.ip..t.ret` é a janela de instruções decodificadas, ainda RW.
+        // SAFETY: `t.ip..t.ret` is the window of decoded instructions, still RW.
         unsafe {
             let dst = slice::from_raw_parts_mut(t.ip as *mut u8, window);
             dst[0] = 0xE9;
@@ -457,28 +457,28 @@ fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
     Some(nos_stubs)
 }
 
-/// Blocos de stubs: código do loader fora de qualquer módulo.
+/// Stub blocks: loader code outside any module.
 static BLOCKS: std::sync::RwLock<Vec<(u64, u64)>> = std::sync::RwLock::new(Vec::new());
 
-/// `rip` está num trampolim, com o estado do convidado pela metade?
+/// Is `rip` in a trampoline, with the guest state half-way through?
 pub fn em_stub(rip: u64) -> bool {
     BLOCKS
         .read()
-        .is_ok_and(|b| b.iter().any(|&(ini, end)| (ini..end).contains(&rip)))
+        .is_ok_and(|b| b.iter().any(|&(begin, end)| (begin..end).contains(&rip)))
 }
 
-/// Bloco de `len` bytes commitado em RW ao alcance de todos os `ips` e perto de `end`.
+/// Block of `len` bytes committed RW within reach of all the `ips` and near `end`.
 fn allocate_block(len: u64, ips: &[u64], end: u64) -> Option<u64> {
-    // 1) Arena: o primeiro espaço livre depois do código, para o salto alcançar.
+    // 1) Arena: the first free space after the code, so the jump can reach it.
     if let Ok(at) = mm::reserve_near(len, end)
         && in_range(at, ips)
         && mm::commit_rw(at, len).is_ok()
     {
         return Some(at);
     }
-    // 2) ET_EXEC (fora da arena): pede o endereço logo após a imagem.
+    // 2) ET_EXEC (outside the arena): asks for the address right after the image.
     let hint = end.next_multiple_of(GRAN);
-    // SAFETY: reserva e commit de um intervalo novo; o resultado é checado.
+    // SAFETY: reserve and commit of a new range; the result is checked.
     let p = unsafe {
         VirtualAlloc(
             hint as *const _,
@@ -493,7 +493,7 @@ fn allocate_block(len: u64, ips: &[u64], end: u64) -> Option<u64> {
     (p == hint && in_range(p, ips)).then_some(p)
 }
 
-/// JMP rel32 vai de -2 GB a +2 GB: todos os pontos precisam estar a menos de 2 GB do bloco.
+/// JMP rel32 reaches -2 GB to +2 GB: every point must be within 2 GB of the block.
 fn in_range(block: u64, ips: &[u64]) -> bool {
     ips.iter().all(|&ip| block.abs_diff(ip) < 0x7000_0000)
 }
@@ -512,13 +512,13 @@ mod tests {
 
     #[test]
     fn bytes_0f05_inside_immediate_are_not_a_site() {
-        // mov eax, 0x0000050F : B8 0F 05 00 00 (o 0F 05 é imediato, não syscall)
+        // mov eax, 0x0000050F : B8 0F 05 00 00 (the 0F 05 is an immediate, not a syscall)
         assert!(sites_in(&[0xB8, 0x0F, 0x05, 0x00, 0x00], 0x1000).is_empty());
     }
 
     #[test]
     fn fs_access_with_base_register_stays_a_site() {
-        // mov rax, fs:[rbx] : 64 48 8B 03 (base variável: fica com int3)
+        // mov rax, fs:[rbx] : 64 48 8B 03 (variable base: stays as int3)
         let sites = sites_in(&[0x64, 0x48, 0x8B, 0x03], 0x2000);
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].len(), 4);
@@ -534,14 +534,14 @@ mod tests {
         let t = &s.tramps[0];
         assert_eq!(t.ip, 0x2000);
         assert_eq!(t.ret, 0x2009);
-        // o corpo carrega a base do TEB (gs:[0x28]) e não usa mais o prefixo fs
+        // the body loads the base from the TEB (gs:[0x28]) and no longer uses the fs prefix
         assert!(t.body.windows(3).any(|w| w[0] == 0x65 && w[2] == 0x8B));
         assert!(!t.body.windows(3).any(|w| w == [0x64, 0x48, 0x8B]));
     }
 
     #[test]
     fn absolute_fs_with_jump_target_inside_stays_int3() {
-        // je +1 (alvo = meio do fs:) ; mov rax, fs:[0x28]
+        // je +1 (target = middle of the fs:) ; mov rax, fs:[0x28]
         let code = [
             0x74, 0x01, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0, 0xC3,
         ];
@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn window_starts_at_the_mov_and_leaves_the_nop_out() {
-        // nop ; mov eax, 1 ; syscall: a janela começa no mov (5 bytes); o nop fica de fora.
+        // nop ; mov eax, 1 ; syscall: the window starts at the mov (5 bytes); the nop is left out.
         let s = scan(&[0x90, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05], 0x1000);
         assert_eq!(s.tramps.len(), 1);
         assert_eq!(s.tramps[0].ip, 0x1001);
@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn window_too_small_stays_int3() {
-        // nop ; syscall: só 3 bytes disponíveis
+        // nop ; syscall: only 3 bytes available
         let s = scan(&[0x90, 0x0F, 0x05], 0x1000);
         assert!(s.tramps.is_empty());
         assert_eq!(s.traps.len(), 1);
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn jump_target_at_syscall_prevents_window() {
-        // je +5 (alvo 0x1007 = syscall) ; mov eax, 1 ; syscall
+        // je +5 (target 0x1007 = syscall) ; mov eax, 1 ; syscall
         let s = scan(&[0x74, 0x05, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05], 0x1000);
         assert!(s.tramps.is_empty());
         assert_eq!(s.traps.len(), 1);

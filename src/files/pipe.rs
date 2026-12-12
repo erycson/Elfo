@@ -1,5 +1,5 @@
-//! Pipes anônimos do NT. O fim de arquivo e o EPIPE saem do próprio Windows, que conta os
-//! handles abertos em todos os processos criados pelo fork.
+//! Anonymous NT pipes. End-of-file and EPIPE come from Windows itself, which counts the
+//! handles open across all processes created by fork.
 
 use super::disk::NtQueryInformationFile;
 use super::meta::{S_IFCHR, S_IFIFO};
@@ -34,37 +34,37 @@ const WRITE: u32 = POLLOUT | 0x100;
 const FILE_PIPE_LOCAL_INFORMATION: u32 = 24;
 const PIPE_CONNECTED: u32 = 3;
 
-/// Capacidade de um pipe no Linux.
+/// Capacity of a pipe on Linux.
 const CAPACITY: u32 = 64 << 10;
 
 static NUMBER: AtomicU64 = AtomicU64::new(1);
 
-/// Número de inode de pipes e sockets.
+/// Inode number of pipes and sockets.
 pub fn new_ino() -> u64 {
     u64::from(std::process::id()) << 32 | NUMBER.fetch_add(1, Ordering::Relaxed)
 }
 
-/// pipe2: devolve (descritor de leitura, descritor de escrita).
+/// pipe2: returns (read descriptor, write descriptor).
 pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
     if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
         return Err(-EINVAL);
     }
     let (mut r, mut w): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
-    // SAFETY: dois ponteiros de saída válidos; sem atributos de segurança.
+    // SAFETY: two valid output pointers; no security attributes.
     if unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), CAPACITY) } == 0 {
         return Err(io_errno(&std::io::Error::last_os_error()));
     }
-    // SAFETY: handles recém-criados, com um dono só.
+    // SAFETY: freshly created handles, with a single owner.
     let (r, w) = unsafe {
         (
             File::from(OwnedHandle::from_raw_handle(r)),
             File::from(OwnedHandle::from_raw_handle(w)),
         )
     };
-    // A ponta de leitura não bloqueia no Windows: quem espera é o loader, que pode ser
-    // interrompido por um sinal e não deixa um pedido pendente no objeto (que atrasaria as
-    // outras threads).
-    // SAFETY: handle do pipe recém-criado.
+    // The read end does not block on Windows: the loader does the waiting, so it can be
+    // interrupted by a signal and does not leave a pending request on the object (which would delay the
+    // other threads).
+    // SAFETY: handle of the freshly created pipe.
     if unsafe {
         SetNamedPipeHandleState(
             r.as_raw_handle(),
@@ -76,7 +76,7 @@ pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
     {
         return Err(io_errno(&std::io::Error::last_os_error()));
     }
-    // Os pids diferem entre os processos: o número é único em toda a árvore.
+    // Pids differ between processes: the number is unique across the whole tree.
     let ino = new_ino();
     let end = |f, write| Fd::Pipe {
         f: Arc::new(f),
@@ -105,10 +105,10 @@ pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
     })
 }
 
-/// Bytes esperando no pipe; `None` se não há mais quem escreva (ou não é um pipe).
+/// Bytes waiting in the pipe; `None` if there is no writer left (or it is not a pipe).
 pub fn available(h: HANDLE) -> Option<u32> {
     let mut n = 0;
-    // SAFETY: handle válido; só o total disponível é pedido.
+    // SAFETY: valid handle; only the available total is requested.
     let ok = unsafe {
         PeekNamedPipe(
             h,
@@ -122,11 +122,11 @@ pub fn available(h: HANDLE) -> Option<u32> {
     (ok != 0).then_some(n)
 }
 
-/// ReadFile direto: o `File::read` do Rust transforma "pipe vazio" (ERROR_NO_DATA) em fim.
+/// Direct ReadFile: Rust's `File::read` turns "empty pipe" (ERROR_NO_DATA) into end of file.
 fn read_raw(f: &File, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;
     let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-    // SAFETY: buffer de `len` bytes; handle síncrono.
+    // SAFETY: buffer of `len` bytes; synchronous handle.
     let ok = unsafe {
         ReadFile(
             f.as_raw_handle(),
@@ -159,7 +159,7 @@ pub fn read(f: &File, without_wait: bool, buf: &mut [u8]) -> i64 {
         if signals::delivery() || threads::dying() {
             return -ERESTART;
         }
-        // Quem escreve costuma estar a poucos microssegundos: cede antes de dormir.
+        // The writer is usually a few microseconds away: yield before sleeping.
         turns = turns.saturating_add(1);
         if turns < 64 {
             threads::run_blocking(std::thread::yield_now);
@@ -179,11 +179,11 @@ pub fn ready_read(h: HANDLE) -> u32 {
 }
 
 pub fn ready_write(h: HANDLE) -> u32 {
-    // FILE_PIPE_LOCAL_INFORMATION: dez ULONGs.
+    // FILE_PIPE_LOCAL_INFORMATION: ten ULONGs.
     let mut info = [0u32; 10];
-    // SAFETY: estrutura de saída, zerada é válida.
+    // SAFETY: output structure, all zeroes is valid.
     let mut state: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // SAFETY: buffers do tamanho que a classe pede; IO_STATUS_BLOCK de dois ponteiros.
+    // SAFETY: buffers of the size the class asks for; IO_STATUS_BLOCK of two pointers.
     let st = unsafe {
         NtQueryInformationFile(
             h,
@@ -196,27 +196,27 @@ pub fn ready_write(h: HANDLE) -> u32 {
     if st < 0 || info[8] != PIPE_CONNECTED {
         return POLLERR | WRITE;
     }
-    // O Linux só diz que há espaço quando cabe PIPE_BUF.
+    // Linux only says there is space when PIPE_BUF fits.
     if info[7] >= 4096 { WRITE } else { 0 }
 }
 
 pub fn ready_input() -> u32 {
-    // SAFETY: GetStdHandle não tem pré-condições.
+    // SAFETY: GetStdHandle has no preconditions.
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-    // SAFETY: handle inválido só faz a consulta falhar.
+    // SAFETY: an invalid handle only makes the query fail.
     match unsafe { GetFileType(h) } {
         FILE_TYPE_PIPE => ready_read(h),
         FILE_TYPE_DISK => READ,
         _ => {
             let mut events = [INPUT_RECORD::default(); 64];
             let mut n = 0;
-            // SAFETY: buffer com 64 registros.
+            // SAFETY: buffer with 64 records.
             if unsafe { PeekConsoleInputW(h, events.as_mut_ptr(), 64, &mut n) } == 0 {
-                // Não é console (NUL): a leitura devolve fim na hora.
+                // Not a console (NUL): the read returns end of file immediately.
                 return READ;
             }
             let key = events[..n as usize].iter().any(|e| {
-                // SAFETY: KeyEvent vale quando EventType é KEY_EVENT.
+                // SAFETY: KeyEvent is valid when EventType is KEY_EVENT.
                 u32::from(e.EventType) == KEY_EVENT
                     && unsafe {
                         e.Event.KeyEvent.bKeyDown != 0 && e.Event.KeyEvent.uChar.UnicodeChar != 0
@@ -227,7 +227,7 @@ pub fn ready_input() -> u32 {
     }
 }
 
-/// Escreve; sem leitor devolve -EPIPE (quem chama trata o SIGPIPE).
+/// Writes; with no reader returns -EPIPE (the caller handles SIGPIPE).
 pub fn write(mut f: &File, data: &[u8]) -> i64 {
     let mut done = 0;
     loop {
@@ -238,7 +238,7 @@ pub fn write(mut f: &File, data: &[u8]) -> i64 {
                     return done as i64;
                 }
             }
-            // Um sinal cancelou a escrita: como no Linux, vale o que já foi.
+            // A signal cancelled the write: as on Linux, what was already written counts.
             Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => {
                 if signals::delivery() || threads::dying() {
                     return if done > 0 { done as i64 } else { -ERESTART };
@@ -257,10 +257,10 @@ pub fn write(mut f: &File, data: &[u8]) -> i64 {
     }
 }
 
-/// fstat de um handle padrão herdado do Windows: pipe e arquivo redirecionado aparecem como o
-/// que são; o resto (console, NUL) é um dispositivo de caracteres.
+/// fstat of a standard handle inherited from Windows: a pipe and a redirected file show up as
+/// what they are; the rest (console, NUL) is a character device.
 pub fn stat_default(id: STD_HANDLE, ino: u64) -> Stat {
-    // SAFETY: sem pré-condições; handle inválido só faz a consulta falhar.
+    // SAFETY: no preconditions; an invalid handle only makes the query fail.
     let (h, kind) = unsafe {
         let h = GetStdHandle(id);
         (h, GetFileType(h))
@@ -268,7 +268,7 @@ pub fn stat_default(id: STD_HANDLE, ino: u64) -> Stat {
     match kind {
         FILE_TYPE_PIPE => Stat::simple(S_IFIFO | 0o600, 0, ino),
         FILE_TYPE_DISK => {
-            // SAFETY: o handle é do processo; ManuallyDrop impede que seja fechado aqui.
+            // SAFETY: the handle belongs to the process; ManuallyDrop keeps it from being closed here.
             let f = ManuallyDrop::new(unsafe { File::from_raw_handle(h) });
             super::disk::stat_handle(&f).unwrap_or_else(|_| Stat::simple(S_IFREG | 0o644, 0, ino))
         }
@@ -276,15 +276,15 @@ pub fn stat_default(id: STD_HANDLE, ino: u64) -> Stat {
     }
 }
 
-/// read do stdin herdado do Windows, direto no handle: um buffer do loader seria copiado pelo
-/// fork e os dados seriam lidos duas vezes.
+/// read of the stdin inherited from Windows, directly on the handle: a loader buffer would be copied by
+/// fork and the data would be read twice.
 pub fn read_input(buf: &mut [u8]) -> i64 {
-    // SAFETY: GetStdHandle não tem pré-condições.
+    // SAFETY: GetStdHandle has no preconditions.
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     if h.is_null() || h as isize == -1 {
         return 0;
     }
-    // SAFETY: o handle é do processo; ManuallyDrop impede que seja fechado aqui.
+    // SAFETY: the handle belongs to the process; ManuallyDrop keeps it from being closed here.
     let f = ManuallyDrop::new(unsafe { File::from_raw_handle(h) });
     loop {
         match threads::run_blocking(|| (&*f).read(buf)) {

@@ -1,4 +1,4 @@
-//! Leitura do cabeçalho ELF64 e dos program headers (segmentos PT_LOAD).
+//! Reading the ELF64 header and the program headers (PT_LOAD segments).
 
 pub const PT_LOAD: u32 = 1;
 pub const PT_INTERP: u32 = 3;
@@ -17,13 +17,13 @@ pub struct Segment {
 }
 
 pub struct Elf {
-    /// true para ET_DYN (PIE ou ld.so): a carga escolhe a base.
+    /// True for ET_DYN (PIE or ld.so): the loader picks the base.
     dynamic: bool,
-    /// Caminho do interpretador (PT_INTERP), sem o NUL final.
+    /// Interpreter path (PT_INTERP), without the trailing NUL.
     pub interp: Option<String>,
-    /// Endereço de entrada relativo à base da imagem.
+    /// Entry address relative to the image base.
     pub entry: u64,
-    /// Endereço virtual da tabela de program headers (vai no AT_PHDR).
+    /// Virtual address of the program header table (goes into AT_PHDR).
     pub phdr_vaddr: u64,
     pub phnum: u64,
     pub segments: Vec<Segment>,
@@ -33,7 +33,7 @@ fn rd<const N: usize>(d: &[u8], o: u64) -> Result<[u8; N], String> {
     let o = o as usize;
     d.get(o..o + N)
         .map(|s| s.try_into().unwrap())
-        .ok_or_else(|| format!("arquivo truncado na posicao 0x{o:x}"))
+        .ok_or_else(|| format!("file truncated at position 0x{o:x}"))
 }
 fn u16at(d: &[u8], o: u64) -> Result<u16, String> {
     Ok(u16::from_le_bytes(rd(d, o)?))
@@ -51,40 +51,44 @@ impl Elf {
     }
 }
 
-/// Fim exclusivo de [offset, offset+len) se couber no arquivo.
+/// Exclusive end of [offset, offset+len) if it fits in the file.
 fn offset_of(d: &[u8], offset: u64, len: u64) -> Result<usize, String> {
     match offset.checked_add(len) {
         Some(e) if e <= d.len() as u64 => Ok(e as usize),
-        _ => Err(format!("campo em 0x{offset:x} passa do fim do arquivo")),
+        _ => Err(format!(
+            "field at 0x{offset:x} runs past the end of the file"
+        )),
     }
 }
 
 pub fn parse(d: &[u8]) -> Result<Elf, String> {
     if d.len() < 64 || !d.starts_with(b"\x7fELF") {
-        return Err("o arquivo nao e ELF".into());
+        return Err("the file is not ELF".into());
     }
     if d[4] != 2 {
-        return Err("so ELF de 64 bits (ELFCLASS64) e suportado".into());
+        return Err("only 64-bit ELF (ELFCLASS64) is supported".into());
     }
     if d[5] != 1 {
-        return Err("so ELF little-endian e suportado".into());
+        return Err("only little-endian ELF is supported".into());
     }
     let e_type = u16at(d, 16)?;
     let machine = u16at(d, 18)?;
     if machine != 0x3e {
         return Err(format!(
-            "arquitetura e_machine={machine:#x}: so x86-64 (0x3e)"
+            "architecture e_machine={machine:#x}: only x86-64 (0x3e) is supported"
         ));
     }
     if e_type != 2 && e_type != 3 {
-        return Err(format!("e_type={e_type}: so ET_EXEC (2) e ET_DYN (3)"));
+        return Err(format!(
+            "e_type={e_type}: only ET_EXEC (2) and ET_DYN (3) are supported"
+        ));
     }
     let entry = u64at(d, 24)?;
     let phoff = u64at(d, 32)?;
     let phentsize = u16at(d, 54)?;
     let phnum = u16at(d, 56)? as u64;
     if phentsize != 56 {
-        return Err(format!("e_phentsize={phentsize}, esperado 56"));
+        return Err(format!("e_phentsize={phentsize}, expected 56"));
     }
 
     let mut segments = Vec::new();
@@ -101,13 +105,15 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
         match p_type {
             PT_LOAD => {
                 if filesz > memsz {
-                    return Err(format!("segmento em 0x{vaddr:x}: filesz > memsz"));
+                    return Err(format!("segment at 0x{vaddr:x}: filesz > memsz"));
                 }
                 if offset
                     .checked_add(filesz)
                     .is_none_or(|e| e > d.len() as u64)
                 {
-                    return Err(format!("segmento em 0x{vaddr:x} passa do fim do arquivo"));
+                    return Err(format!(
+                        "segment at 0x{vaddr:x} runs past the end of the file"
+                    ));
                 }
                 segments.push(Segment {
                     offset,
@@ -128,7 +134,7 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
         }
     }
     if segments.is_empty() {
-        return Err("nenhum segmento PT_LOAD".into());
+        return Err("no PT_LOAD segment".into());
     }
     let phdr_vaddr = match phdr_vaddr {
         Some(v) => v,
@@ -136,7 +142,7 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
             .iter()
             .find(|s| phoff >= s.offset && phoff < s.offset + s.filesz)
             .map(|s| s.vaddr + (phoff - s.offset))
-            .ok_or("tabela de program headers fora dos segmentos PT_LOAD")?,
+            .ok_or("program header table outside the PT_LOAD segments")?,
     };
     Ok(Elf {
         dynamic: e_type == 3,
@@ -152,7 +158,7 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
 mod tests {
     use super::*;
 
-    /// ELF64 mínimo com um program header do tipo `p_type`.
+    /// Minimal ELF64 with one program header of type `p_type`.
     fn elf_with(e_type: u16, machine: u16, p_type: u32) -> Vec<u8> {
         let mut d = vec![0u8; 64 + 56];
         d[..4].copy_from_slice(b"ELF");
@@ -203,7 +209,7 @@ mod tests {
 
     #[test]
     fn pt_interp_becomes_interpreter_path() {
-        // Duas entradas: PT_LOAD (o proprio cabecalho) e PT_INTERP apontando para "/lib/x".
+        // Two entries: PT_LOAD (the header itself) and PT_INTERP pointing to "/lib/x".
         let mut d = elf_with(3, 0x3e, PT_LOAD);
         d[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
         d.resize(256, 0);

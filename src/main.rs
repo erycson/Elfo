@@ -1,5 +1,5 @@
-//! loader: executa um ELF x86-64 estático do Linux dentro do Windows (modo usuário).
-//! Uso: `loader <program> [argumentos...]`. Ativa o trace com `LOADER_TRACE=1`.
+//! loader: runs a static Linux x86-64 ELF inside Windows (user mode).
+//! Usage: `loader <program> [arguments...]`. Enable tracing with `LOADER_TRACE=1`.
 
 mod alu;
 mod compose;
@@ -51,11 +51,11 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(program) = args.first() else {
         eprintln!(
-            "uso: loader <programa> [args...] | build <rootfs> <compose.yml> -o <imagem> | run <imagem> [-f compose.yml] [args...]"
+            "usage: loader <program> [args...] | build <rootfs> <compose.yml> -o <image> | run <image> [-f compose.yml] [args...]"
         );
         exit(2);
     };
-    // `build` e `run` são subcomandos só quando o primeiro argumento não é um arquivo.
+    // `build` and `run` are subcommands only when the first argument is not a file.
     if program == "build" && !Path::new(program).is_file() {
         exit(command_build(&args[1..]));
     }
@@ -99,7 +99,7 @@ fn main() {
     };
     if let Some((_, m, _)) = image.as_ref() {
         for a in &m.warnings {
-            eprintln!("[loader] aviso: {a}");
+            eprintln!("[loader] warning: {a}");
         }
     }
     if sandbox::request() {
@@ -114,7 +114,7 @@ fn main() {
     if env::var_os("LOADER_TRACE").is_some() {
         trace::enable();
     }
-    // `run` só retorna em erro (Ok carrega Infallible), então o único caso é Err.
+    // `run` only returns on error (Ok carries Infallible), so the only case is Err.
     let Err(e) = match &image {
         Some((img, m, extra)) => loader::run_image(img, m, extra),
         None => loader::run(Path::new(program), &args),
@@ -134,13 +134,13 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
             Vec::new()
         }),
         _ => {
-            eprintln!("uso: loader load <tar> [-t nome] | pull <nome> | images");
+            eprintln!("usage: loader load <tar> [-t name] | pull <name> | images");
             return 2;
         }
     };
     match r {
         Ok(names) => {
-            names.iter().for_each(|n| eprintln!("[loader] imagem {n}"));
+            names.iter().for_each(|n| eprintln!("[loader] image {n}"));
             0
         }
         Err(e) => {
@@ -150,14 +150,14 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
     }
 }
 
-/// `build -t name [-f Dockerfile] [-o output] [--build-arg K=V] [--target estagio] <context>`.
+/// `build -t name [-f Dockerfile] [-o output] [--build-arg K=V] [--target stage] <context>`.
 fn command_dockerfile(a: &[String]) -> i32 {
     let (mut name, mut file, mut output, mut target) = (None, None, None, None);
     let mut args = Vec::new();
     let mut context = None;
     let mut it = a.iter();
     while let Some(x) = it.next() {
-        let mut value = |n: &str| it.next().cloned().ok_or(format!("{n} precisa de um valor"));
+        let mut value = |n: &str| it.next().cloned().ok_or(format!("{n} needs a value"));
         let r = match x.as_str() {
             "-t" => value("-t").map(|v| name = Some(v)),
             "-f" => value("-f").map(|v| file = Some(v)),
@@ -171,7 +171,7 @@ fn command_dockerfile(a: &[String]) -> i32 {
                 context = Some(x.clone());
                 Ok(())
             }
-            _ => Err(format!("argumento inesperado: {x}")),
+            _ => Err(format!("unexpected argument: {x}")),
         };
         if let Err(e) = r {
             eprintln!("[loader] {e}");
@@ -180,12 +180,12 @@ fn command_dockerfile(a: &[String]) -> i32 {
     }
     let Some(context) = context else {
         eprintln!(
-            "uso: loader build [-t nome] [-f Dockerfile] [-o saida.tar] [--build-arg K=V] [--target estagio] <contexto>"
+            "usage: loader build [-t name] [-f Dockerfile] [-o output.tar] [--build-arg K=V] [--target stage] <context>"
         );
         return 2;
     };
     if name.is_none() && output.is_none() {
-        eprintln!("[loader] build precisa de -t nome ou -o saida.tar");
+        eprintln!("[loader] build needs -t name or -o output.tar");
         return 2;
     }
     let ctx = Path::new(&context);
@@ -223,7 +223,7 @@ fn command_dockerfile(a: &[String]) -> i32 {
 
 /// `build <rootfs> <manifest> -o <output>`.
 fn command_build(a: &[String]) -> i32 {
-    // Com dois argumentos soltos (rootfs e compose) vale a forma antiga; com um, é um Dockerfile.
+    // With two loose arguments (rootfs and compose) the old form applies; with one, it is a Dockerfile.
     let loose = {
         let mut n = 0;
         let mut it = a.iter();
@@ -240,11 +240,11 @@ fn command_build(a: &[String]) -> i32 {
         return command_dockerfile(a);
     }
     let [rootfs, manifest, o, output] = a else {
-        eprintln!("uso: loader build <rootfs> <compose.yml> -o <imagem>");
+        eprintln!("usage: loader build <rootfs> <compose.yml> -o <image>");
         return 2;
     };
     if o != "-o" {
-        eprintln!("uso: loader build <rootfs> <compose.yml> -o <imagem>");
+        eprintln!("usage: loader build <rootfs> <compose.yml> -o <image>");
         return 2;
     }
     let done = std::fs::read_to_string(manifest)
@@ -252,7 +252,7 @@ fn command_build(a: &[String]) -> i32 {
         .and_then(|text| image::build(Path::new(rootfs), &text, Path::new(output)));
     match done {
         Ok(n) => {
-            eprintln!("[loader] imagem {output}: {n} entradas");
+            eprintln!("[loader] image {output}: {n} entries");
             0
         }
         Err(e) => {
@@ -262,10 +262,10 @@ fn command_build(a: &[String]) -> i32 {
     }
 }
 
-/// `run`: no AppContainer o pai só prepara o isolamento e o filho recebe a imagem por memória;
-/// nos demais modos a imagem é lida aqui mesmo. Só volta no processo que vai rodar o convidado.
+/// `run`: in the AppContainer the parent only prepares isolation and the child receives the image through memory;
+/// in the other modes the image is read right here. Only returns in the process that will run the guest.
 fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<String>), String> {
-    // O filho do AppContainer: a imagem e o Compose vieram pelas seções herdadas.
+    // The AppContainer child: the image and the Compose file came through the inherited sections.
     if let Some((e, bytes)) = sandbox::start_child_ac()? {
         return image::prepare_of(&e, Some(bytes));
     }
@@ -281,8 +281,8 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             .or_else(|| compose.as_ref().map(|c| c.image.clone()));
         status::register(image.as_deref().unwrap_or(""), "no");
     }
-    // Os limites do manifesto valem pelo Job Object.
-    // SAFETY: ainda só há uma thread, antes de qualquer trabalho do loader.
+    // The manifest limits apply through the Job Object.
+    // SAFETY: there is still only one thread, before any loader work.
     unsafe {
         if let Some(b) = compose.as_ref().and_then(|c| c.memory) {
             env::set_var(sandbox::VAR_MEMORY, b.to_string());
@@ -303,7 +303,7 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             Err(m) => Err(m),
         },
         sandbox::Mode::Job => {
-            // SAFETY: ainda só há uma thread.
+            // SAFETY: there is still only one thread.
             unsafe { env::set_var(sandbox::VAR_SANDBOX, "1") };
             image::prepare_of(&e, None)
         }

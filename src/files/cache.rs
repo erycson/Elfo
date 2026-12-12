@@ -1,17 +1,17 @@
-//! Cache de escrita (write-back) de um volume. A escrita do convidado é confirmada depois de
-//! registrada num arquivo pré-alocado (o log, padrão `<volume>/.elfo/cache.bin`) e guardada na
-//! RAM; a gravação no arquivo de destino acontece depois, em lotes contíguos (extents
-//! coalescidos), por tempo ocioso, por volume de dados pendentes, ao `fsync` e na saída.
+//! Write-back cache of a volume. A guest write is acknowledged after being
+//! recorded in a preallocated file (the log, by default `<volume>/.elfo/cache.bin`) and kept in
+//! RAM; the write to the destination file happens later, in contiguous batches (coalesced
+//! extents), on idle time, on the amount of pending data, on `fsync` and on exit.
 //!
-//! O log é o diário: se o loader morre antes de drenar (SIGKILL, falha), a próxima montagem do
-//! volume reaplica os registros válidos nos arquivos e avisa. Isso protege contra a morte do
-//! processo, não contra queda de energia (o log fica no cache do sistema, salvo com `fsync`).
-//! Com `storage: ram` o log some, e a recuperação também.
+//! The log is the journal: if the loader dies before draining (SIGKILL, crash), the next mount of the
+//! volume replays the valid records into the files and warns. This protects against the death of the
+//! process, not against power loss (the log sits in the system cache, except with `fsync`).
+//! With `storage: ram` the log vanishes, and so does recovery.
 //!
-//! Coerência: toda operação por caminho (`resolve`) e toda leitura, `fstat`, `ftruncate`, mapeamento
-//! etc. drena antes o arquivo envolvido; mapeamento de arquivo desliga o cache para ele. O cache
-//! é do processo: o `fork` e o link duro drenam tudo e o desligam (limite documentado), porque
-//! outro processo veria o arquivo sem os dados pendentes.
+//! Coherence: every per-path operation (`resolve`) and every read, `fstat`, `ftruncate`, mapping
+//! etc. first drains the file involved; mapping a file turns the cache off for it. The cache
+//! belongs to the process: `fork` and hard links drain everything and turn it off (a documented limit), because
+//! another process would see the file without the pending data.
 
 use crate::hostfs::Open as OpenOptions;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -48,10 +48,10 @@ unsafe extern "system" {
 
 const FILE_ALLOCATION_INFORMATION: u32 = 19;
 
-/// Reserva os clusters do arquivo (o NTFS não deixa o espaço faltar no meio da escrita).
+/// Reserves the file's clusters (NTFS does not let space run out in the middle of a write).
 fn pre_allocate(f: &File, bytes: u64) -> io::Result<()> {
     let mut size = bytes as i64;
-    // SAFETY: `size` é o FILE_ALLOCATION_INFORMATION (um i64) e vive durante a chamada.
+    // SAFETY: `size` is the FILE_ALLOCATION_INFORMATION (an i64) and lives during the call.
     let st = unsafe {
         let mut io: IO_STATUS_BLOCK = std::mem::zeroed();
         NtSetInformationFile(
@@ -64,14 +64,14 @@ fn pre_allocate(f: &File, bytes: u64) -> io::Result<()> {
     };
     if st < 0 {
         return Err(io::Error::from_raw_os_error(
-            // SAFETY: conversão pura de código.
+            // SAFETY: pure code conversion.
             unsafe { windows_sys::Win32::Foundation::RtlNtStatusToDosError(st) } as i32,
         ));
     }
     f.set_len(bytes)
 }
 
-/// Parâmetros do cache de um volume.
+/// Parameters of a volume's cache.
 pub struct Config {
     pub bytes: u64,
     pub ram: bool,
@@ -83,9 +83,9 @@ enum Log {
     Ram,
 }
 
-/// Outro objeto de arquivo para o mesmo arquivo: a posição é própria. Com a cópia do handle
-/// (`try_clone`) a posição seria dividida, e a gravação em lote (que a mexe no Windows) deslocaria
-/// o `read` e o `write` do convidado. O handle que só acrescenta não depende de posição.
+/// Another file object for the same file: the position is its own. With a copy of the handle
+/// (`try_clone`) the position would be shared, and the batch write (which moves it on Windows) would shift
+/// the guest's `read` and `write`. The append-only handle does not depend on position.
 fn reopen(f: &File, append: bool, host: &Path) -> io::Result<File> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -96,13 +96,13 @@ fn reopen(f: &File, append: bool, host: &Path) -> io::Result<File> {
         return f.try_clone();
     }
     if crate::hostfs::remote() {
-        // Dentro do AppContainer o ReOpenFile é negado: o broker abre de novo, pelo caminho.
+        // Inside the AppContainer ReOpenFile is denied: the broker opens it again, by path.
         return OpenOptions::new()
             .write(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .open(host);
     }
-    // SAFETY: o handle é válido enquanto `f` existir; o resultado é um handle novo, só nosso.
+    // SAFETY: the handle is valid while `f` exists; the result is a new handle, ours alone.
     let h = unsafe {
         ReOpenFile(
             f.as_raw_handle(),
@@ -114,16 +114,16 @@ fn reopen(f: &File, append: bool, host: &Path) -> io::Result<File> {
     if h as isize == -1 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: handle recém-criado que ninguém mais tem.
+    // SAFETY: freshly created handle that nobody else has.
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(h) }))
 }
 
-/// Dados pendentes de um arquivo do host.
+/// Pending data of a host file.
 struct CacheFile {
     h: File,
-    /// O handle só acrescenta (O_APPEND): os dados são sempre contíguos no fim.
+    /// The handle only appends (O_APPEND): the data is always contiguous at the end.
     append: bool,
-    /// Fim lógico do arquivo, contando o que ainda não foi gravado.
+    /// Logical end of the file, counting what has not been written yet.
     eof: u64,
     ext: BTreeMap<u64, Vec<u8>>,
 }
@@ -144,9 +144,9 @@ struct State {
 }
 
 pub struct Cache {
-    /// Pasta do volume.
+    /// Volume folder.
     root: PathBuf,
-    /// Nome (no volume) a esconder da listagem: a pasta do log padrão.
+    /// Name (in the volume) to hide from listings: the default log folder.
     hidden: Option<String>,
     state: Mutex<State>,
     disabled: AtomicBool,
@@ -155,12 +155,12 @@ pub struct Cache {
 static CACHES: OnceLock<Vec<Arc<Cache>>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Algum cache está ligado neste processo? (barato; guarda o caminho comum)
+/// Is any cache turned on in this process? (cheap; guards the common path)
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Registra os caches dos volumes da execução (uma vez por processo).
+/// Registers the caches of the volumes of this run (once per process).
 pub fn register(caches: Vec<Arc<Cache>>) {
     if !caches.is_empty() && CACHES.set(caches).is_ok() {
         ACTIVE.store(true, Ordering::SeqCst);
@@ -217,10 +217,10 @@ fn read_in(f: &File, mut off: u64, mut b: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Junta `data` em `off` aos trechos já pendentes (o novo vale sobre o antigo).
+/// Merges `data` at `off` into the already-pending extents (the new one wins over the old).
 fn insert(ext: &mut BTreeMap<u64, Vec<u8>>, off: u64, data: &[u8]) {
     let end = off + data.len() as u64;
-    // Caso comum: continua o último trecho.
+    // Common case: continues the last extent.
     if let Some((&k, v)) = ext.iter_mut().next_back()
         && k + v.len() as u64 == off
     {
@@ -232,18 +232,18 @@ fn insert(ext: &mut BTreeMap<u64, Vec<u8>>, off: u64, data: &[u8]) {
         .filter(|(k, v)| **k + v.len() as u64 >= off)
         .map(|(k, _)| *k)
         .collect();
-    let ini = touched.first().map_or(off, |k| (*k).min(off));
+    let start = touched.first().map_or(off, |k| (*k).min(off));
     let mut end_new = end;
     for k in &touched {
         end_new = end_new.max(k + ext[k].len() as u64);
     }
-    let mut buf = vec![0u8; (end_new - ini) as usize];
+    let mut buf = vec![0u8; (end_new - start) as usize];
     for k in &touched {
-        let v = ext.remove(k).expect("trecho existe");
-        buf[(k - ini) as usize..(k - ini) as usize + v.len()].copy_from_slice(&v);
+        let v = ext.remove(k).expect("extent exists");
+        buf[(k - start) as usize..(k - start) as usize + v.len()].copy_from_slice(&v);
     }
-    buf[(off - ini) as usize..(off - ini) as usize + data.len()].copy_from_slice(data);
-    ext.insert(ini, buf);
+    buf[(off - start) as usize..(off - start) as usize + data.len()].copy_from_slice(data);
+    ext.insert(start, buf);
 }
 
 impl State {
@@ -272,9 +272,9 @@ impl State {
         }
     }
 
-    /// Acrescenta um registro ao log, drenando se o anel estiver cheio.
+    /// Appends a record to the log, draining if the ring is full.
     fn register(&mut self, host: &Path, off: u64, data: &[u8]) -> io::Result<()> {
-        // Sem arquivo de log não há o que registrar: o índice na RAM é tudo.
+        // Without a log file there is nothing to record: the RAM index is everything.
         if matches!(self.log, Log::Ram) {
             return Ok(());
         }
@@ -318,7 +318,7 @@ impl State {
         Ok(())
     }
 
-    /// Grava no destino o que o arquivo tem pendente e solta o handle.
+    /// Writes the file's pending data to the destination and releases the handle.
     fn drain_file(&mut self, a: CacheFile) {
         let mut fail = None;
         for (off, data) in &a.ext {
@@ -338,9 +338,9 @@ impl State {
         }
     }
 
-    /// Grava tudo o que está pendente. Com isso o log inteiro já está no destino e recomeça vazio:
-    /// um arquivo nunca é drenado sozinho, para que a recuperação não reaplique um registro velho
-    /// por cima de uma escrita posterior.
+    /// Writes everything that is pending. With that the whole log is already at the destination and restarts empty:
+    /// a file is never drained alone, so that recovery does not replay an old record
+    /// on top of a later write.
     fn drain_everything(&mut self) {
         let files: Vec<CacheFile> = self.files.drain().map(|(_, a)| a).collect();
         for a in files {
@@ -362,7 +362,7 @@ impl State {
 }
 
 impl Cache {
-    /// Abre (e recupera) o cache de um volume. `thread` liga a thread que drena por tempo.
+    /// Opens (and recovers) a volume's cache. `thread` turns on the thread that drains on a timer.
     pub fn new(root: &Path, cfg: &Config, thread: bool) -> Result<Arc<Cache>, String> {
         let cap = alinha8((cfg.bytes.saturating_mul(2)).max(MIN_CAP));
         let mut hidden = None;
@@ -388,7 +388,7 @@ impl Cache {
                 .open(&path)
                 .map_err(|e| {
                     format!(
-                        "cache: {}: {e} (outro loader usa este cache?)",
+                        "cache: {}: {e} (is another loader using this cache?)",
                         path.display()
                     )
                 })?;
@@ -411,9 +411,9 @@ impl Cache {
         if let Log::CacheFile(f) = &state.log {
             let n = recover(f, root);
             if n > 0 {
-                eprintln!("[loader] cache: {n} registros recuperados de um encerramento anterior");
+                eprintln!("[loader] cache: {n} records recovered from a previous shutdown");
             }
-            pre_allocate(f, HDR + cap).map_err(|e| format!("cache: reservar o espaco: {e}"))?;
+            pre_allocate(f, HDR + cap).map_err(|e| format!("cache: reserving space: {e}"))?;
         }
         state.epoch = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -438,7 +438,7 @@ impl Cache {
                         if c.disabled.load(Ordering::Relaxed) {
                             continue;
                         }
-                        let mut e = c.state.lock().expect("cache envenenado");
+                        let mut e = c.state.lock().expect("cache poisoned");
                         let stale = e.first.is_some_and(|p| p.elapsed() >= AGE_MAX);
                         if e.pending > 0 && (e.last.elapsed() >= IDLE || stale) {
                             e.drain_everything();
@@ -450,18 +450,18 @@ impl Cache {
         Ok(c)
     }
 
-    /// Bytes pendentes a partir dos quais o cache grava.
+    /// Pending bytes from which the cache writes.
     pub fn limit(&self) -> u64 {
         self.lock().limit
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().expect("cache envenenado")
+        self.state.lock().expect("cache poisoned")
     }
 
-    /// Grava `data` no cache do arquivo `host`. `off` é a posição de um `pwrite`; sem ela, a
-    /// escrita vai na posição do handle (ou no fim, com `append`). `Ok(None)`: este arquivo não
-    /// usa o cache (o chamador grava direto).
+    /// Writes `data` into the cache of file `host`. `off` is the position of a `pwrite`; without it, the
+    /// write goes at the handle's position (or at the end, with `append`). `Ok(None)`: this file does not
+    /// use the cache (the caller writes directly).
     pub fn write(
         &self,
         host: &Path,
@@ -481,7 +481,7 @@ impl Cache {
         if e.bypass.contains(&k) {
             return Ok(None);
         }
-        // Handle que só acrescenta não escreve em posição: troca por outro quando o tipo muda.
+        // An append-only handle does not write at a position: swap it for another when the type changes.
         if e.files.get(&k).is_some_and(|a| a.append && !append) {
             e.drain_everything();
         }
@@ -503,7 +503,7 @@ impl Cache {
         } else if let Some(o) = off {
             o
         } else {
-            // Uma chamada só: o cursor avança e a posição antiga sai da conta.
+            // A single call: the cursor advances and the old position drops out of the count.
             let mut cursor = f;
             cursor.seek(SeekFrom::Current(n as i64))? - n
         };
@@ -514,7 +514,7 @@ impl Cache {
             }
             return Err(er);
         }
-        let a = e.files.get_mut(&k).expect("entrada criada");
+        let a = e.files.get_mut(&k).expect("entry created");
         insert(&mut a.ext, pos, data);
         a.eof = a.eof.max(pos + n);
         e.pending += n;
@@ -527,8 +527,8 @@ impl Cache {
         Ok(Some(data.len()))
     }
 
-    /// Drena o arquivo `host` e tudo o que fica abaixo dele (se for pasta), antes de uma
-    /// operação que olha o disco. Devolve o erro de uma gravação adiada, se houve.
+    /// Drains file `host` and everything below it (if it is a folder), before an
+    /// operation that looks at the disk. Returns the error of a deferred write, if any.
     pub fn before_of(&self, host: &Path) -> Result<(), i32> {
         if self.disabled.load(Ordering::Relaxed) {
             return Ok(());
@@ -545,20 +545,20 @@ impl Cache {
         e.error.take().map_or(Ok(()), Err)
     }
 
-    /// O arquivo passa a ser gravado direto (mapeamento): drena e nunca mais usa o cache.
+    /// The file is from now on written directly (mapping): drain it and never use the cache again.
     pub fn release(&self, host: &Path) {
         let _ = self.before_of(host);
         self.lock().bypass.insert(key(host));
     }
 
-    /// Drena tudo e para de usar o cache.
+    /// Drains everything and stops using the cache.
     pub fn turn_off(&self) {
         let mut e = self.lock();
         e.drain_everything();
         self.disabled.store(true, Ordering::SeqCst);
     }
 
-    /// Saída normal: drena e deixa o log vazio.
+    /// Normal exit: drain and leave the log empty.
     fn close(&self) {
         if !self.disabled.load(Ordering::Relaxed) {
             self.lock().drain_everything();
@@ -566,7 +566,7 @@ impl Cache {
     }
 }
 
-/// Reaplica os registros válidos do log nos arquivos do host. Devolve quantos eram.
+/// Replays the valid records of the log into the host files. Returns how many there were.
 fn recover(f: &File, root: &Path) -> u64 {
     let mut hdr = [0u8; 40];
     if read_in(f, 0, &mut hdr).is_err()
@@ -609,7 +609,7 @@ fn recover(f: &File, root: &Path) -> u64 {
                     break;
                 }
                 let host = PathBuf::from(String::from_utf8_lossy(&body[..lc]).into_owned());
-                // Só reaplica dentro do volume e em arquivo que ainda existe.
+                // Only replays inside the volume and into a file that still exists.
                 if host.starts_with(root)
                     && let Ok(target) = OpenOptions::new().write(true).open(&host)
                 {
@@ -624,12 +624,12 @@ fn recover(f: &File, root: &Path) -> u64 {
     n
 }
 
-/// Cache do volume que contém `host`, se houver.
+/// Cache of the volume containing `host`, if any.
 fn from(host: &Path) -> Option<&'static Arc<Cache>> {
     CACHES.get()?.iter().find(|c| host.starts_with(&c.root))
 }
 
-/// Gancho de toda operação por caminho do host.
+/// Hook for every host per-path operation.
 pub fn path_before(host: &Path) -> Result<(), i32> {
     if !active() {
         return Ok(());
@@ -637,7 +637,7 @@ pub fn path_before(host: &Path) -> Result<(), i32> {
     from(host).map_or(Ok(()), |c| c.before_of(host))
 }
 
-/// Esconde da listagem a pasta do log padrão.
+/// Hides the default log folder from listings.
 pub fn hide(folder: &Path, name: &str) -> bool {
     active()
         && CACHES.get().is_some_and(|v| {
@@ -646,7 +646,7 @@ pub fn hide(folder: &Path, name: &str) -> bool {
         })
 }
 
-/// Drena tudo e desliga os caches (fork, link duro, descritor enviado a outro processo).
+/// Drains everything and turns the caches off (fork, hard link, descriptor sent to another process).
 pub fn turn_off_global(reason: &str) {
     if !active() {
         return;
@@ -656,11 +656,11 @@ pub fn turn_off_global(reason: &str) {
         for c in v {
             c.turn_off();
         }
-        eprintln!("[loader] aviso: cache de volume desligado ({reason}); gravando direto");
+        eprintln!("[loader] warning: volume cache turned off ({reason}); writing directly");
     }
 }
 
-/// Morte abrupta (SIGKILL): nada é gravado; o log é que guarda o que faltou.
+/// Abrupt death (SIGKILL): nothing is written; the log is what keeps what was missing.
 pub fn abandon() {
     if !active() {
         return;
@@ -673,7 +673,7 @@ pub fn abandon() {
     }
 }
 
-/// Saída normal do processo: nada fica pendente.
+/// Normal process exit: nothing remains pending.
 pub fn on_exit() {
     if !active() {
         return;
@@ -692,7 +692,7 @@ mod tests {
     fn folder(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("elfo-cache-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).expect("criar pasta");
+        std::fs::create_dir_all(&p).expect("create folder");
         p
     }
 
@@ -711,7 +711,7 @@ mod tests {
             .create(true)
             .truncate(false)
             .open(p)
-            .expect("abrir")
+            .expect("open")
     }
 
     #[test]
@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn drain_at_before_and_coalesce() {
-        let root = folder("drena");
+        let root = folder("drain");
         let c = Cache::new(&root, &cfg(1 << 20), false).expect("cache");
         let target = root.join("a.txt");
         let mut f = open(&target);
@@ -742,12 +742,12 @@ mod tests {
                 Some(10)
             );
         }
-        // Nada no disco ainda, mas o cursor avançou.
+        // Nothing on disk yet, but the cursor advanced.
         assert_eq!(std::fs::metadata(&target).expect("meta").len(), 0);
         assert_eq!(f.stream_position().expect("pos"), 1000);
-        c.before_of(&target).expect("drena");
-        assert_eq!(std::fs::read(&target).expect("ler").len(), 1000);
-        f.write_all(b"fim").expect("direto");
+        c.before_of(&target).expect("drain");
+        assert_eq!(std::fs::read(&target).expect("read").len(), 1000);
+        f.write_all(b"end").expect("direct");
         assert_eq!(std::fs::metadata(&target).expect("meta").len(), 1003);
         drop(f);
         drop(c);
@@ -758,16 +758,13 @@ mod tests {
     fn append_continues_at_the_end() {
         let root = folder("append");
         let target = root.join("log.txt");
-        std::fs::write(&target, b"ini").expect("criar");
+        std::fs::write(&target, b"old").expect("create");
         let c = Cache::new(&root, &cfg(1 << 20), false).expect("cache");
-        let f = OpenOptions::new()
-            .append(true)
-            .open(&target)
-            .expect("abrir");
+        let f = OpenOptions::new().append(true).open(&target).expect("open");
         c.write(&target, &f, true, None, b"-a").expect("ok");
         c.write(&target, &f, true, None, b"-b").expect("ok");
-        c.before_of(&root).expect("drena pela pasta");
-        assert_eq!(std::fs::read(&target).expect("ler"), b"ini-a-b");
+        c.before_of(&root).expect("drain via folder");
+        assert_eq!(std::fs::read(&target).expect("read"), b"old-a-b");
         drop(f);
         drop(c);
         let _ = std::fs::remove_dir_all(&root);
@@ -775,7 +772,7 @@ mod tests {
 
     #[test]
     fn recovers_after_death() {
-        let root = folder("morte");
+        let root = folder("death");
         let target = root.join("d.bin");
         {
             let c = Cache::new(&root, &cfg(1 << 20), false).expect("cache");
@@ -784,23 +781,23 @@ mod tests {
             c.write(&target, &f, false, Some(10), b"BB").expect("ok");
             c.write(&target, &f, false, None, b"CC").expect("ok");
             assert_eq!(std::fs::metadata(&target).expect("meta").len(), 0);
-            // Cai sem drenar: o Cache some junto com o processo.
+            // Falls without draining: the Cache vanishes along with the process.
         }
-        let c = Cache::new(&root, &cfg(1 << 20), false).expect("recupera");
-        let b = std::fs::read(&target).expect("ler");
+        let c = Cache::new(&root, &cfg(1 << 20), false).expect("recover");
+        let b = std::fs::read(&target).expect("read");
         assert_eq!(&b[..6], b"AAAACC");
         assert_eq!(&b[10..12], b"BB");
-        // Uma segunda partida não reaplica nada (o log foi reiniciado).
-        std::fs::write(&target, b"novo").expect("sobrescrever");
+        // A second start replays nothing (the log was reset).
+        std::fs::write(&target, b"new").expect("overwrite");
         drop(c);
         let _c2 = Cache::new(&root, &cfg(1 << 20), false).expect("cache");
-        assert_eq!(std::fs::read(&target).expect("ler"), b"novo");
+        assert_eq!(std::fs::read(&target).expect("read"), b"new");
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn full_ring_drains_and_continues() {
-        let root = folder("anel");
+        let root = folder("ring");
         let target = root.join("g.bin");
         let c = Cache::new(&root, &cfg(300 * 1024), false).expect("cache");
         let f = open(&target);
@@ -808,7 +805,7 @@ mod tests {
         for _ in 0..600 {
             c.write(&target, &f, false, None, &block).expect("ok");
         }
-        c.before_of(&target).expect("drena");
+        c.before_of(&target).expect("drain");
         assert_eq!(std::fs::metadata(&target).expect("meta").len(), 600 * 4096);
         drop(f);
         drop(c);

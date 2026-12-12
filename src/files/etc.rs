@@ -1,5 +1,5 @@
-//! `/etc/hosts` e `/etc/resolv.conf` gerados quando a raiz do convidado não os tem, como faz um
-//! motor de contêiner: o convidado resolve nomes com os servidores DNS da máquina.
+//! `/etc/hosts` and `/etc/resolv.conf` generated when the guest's root lacks them, as a
+//! container engine does: the guest resolves names with the machine's DNS servers.
 
 use std::sync::OnceLock;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -8,20 +8,20 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 
 fn servers() -> Vec<String> {
     let mut size = 0u32;
-    // SAFETY: com buffer nulo, só devolve o tamanho necessário.
+    // SAFETY: with a null buffer, it only returns the required size.
     unsafe { GetNetworkParams(std::ptr::null_mut(), &mut size) };
     if size == 0 {
         return Vec::new();
     }
-    // u64 para o alinhamento da struct.
+    // u64 for the struct's alignment.
     let mut buf = vec![0u64; (size as usize).div_ceil(8)];
     let info = buf.as_mut_ptr().cast::<FIXED_INFO_W2KSP1>();
-    // SAFETY: buffer do tamanho pedido.
+    // SAFETY: buffer of the requested size.
     if unsafe { GetNetworkParams(info, &mut size) } != 0 {
         return Vec::new();
     }
     let mut output = Vec::new();
-    // SAFETY: lista ligada preenchida pelo sistema dentro de `buf`.
+    // SAFETY: linked list filled in by the system inside `buf`.
     unsafe {
         let mut no: *const IP_ADDR_STRING = &(*info).DnsServerList;
         while !no.is_null() {
@@ -44,7 +44,7 @@ fn servers() -> Vec<String> {
 fn resolv() -> Vec<u8> {
     static TEXT: OnceLock<Vec<u8>> = OnceLock::new();
     TEXT.get_or_init(|| {
-        // O musl lê no máximo três.
+        // musl reads at most three.
         servers()
             .iter()
             .take(3)
@@ -55,7 +55,7 @@ fn resolv() -> Vec<u8> {
     .clone()
 }
 
-/// Conteúdo de um arquivo gerado, se o caminho for um deles.
+/// Contents of a generated file, if the path is one of them.
 pub fn generated(guest: &str) -> Option<Vec<u8>> {
     match guest {
         "/etc/hosts" => {

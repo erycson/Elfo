@@ -1,7 +1,7 @@
-//! futex: filas de espera na memória do loader; cada thread dorme no próprio evento.
+//! futex: wait queues in the loader's memory; each thread sleeps on its own event.
 //!
-//! Entre processos do `fork` (futex sem `FUTEX_PRIVATE_FLAG`) a fila é de cada processo: quem
-//! espera acorda de tempos em tempos, o que o Linux permite (despertar espúrio).
+//! Across `fork` processes (futex without `FUTEX_PRIVATE_FLAG`) each process has its own queue: a
+//! waiter wakes up from time to time, which Linux allows (spurious wakeup).
 
 use crate::sys::clock;
 use crate::sys::errno::{EAGAIN, EFAULT, EINTR, EINVAL, ENOSYS, EPERM, ERESTART, ETIMEDOUT};
@@ -37,18 +37,18 @@ struct Wait {
 static QUEUE: Mutex<Vec<(u64, Arc<Wait>)>> = Mutex::new(Vec::new());
 
 fn queue() -> MutexGuard<'static, Vec<(u64, Arc<Wait>)>> {
-    QUEUE.lock().expect("mutex de futex envenenado")
+    QUEUE.lock().expect("futex mutex poisoned")
 }
 
-/// No filho do fork não há ninguém esperando.
+/// In the fork child nobody is waiting.
 pub fn in_child() {
     queue().clear();
 }
 
 /// # Safety
-/// `addr` aponta para um u32 alinhado do convidado.
+/// `addr` points to an aligned guest u32.
 unsafe fn word<'a>(addr: u64) -> &'a AtomicU32 {
-    // SAFETY: garantido por quem chama.
+    // SAFETY: guaranteed by the caller.
     unsafe { AtomicU32::from_ptr(addr as *mut u32) }
 }
 
@@ -67,7 +67,7 @@ fn remove(e: &Arc<Wait>) -> bool {
     f.len() != before
 }
 
-/// Dorme na fila de `addr` enquanto o valor for `val`.
+/// Sleeps on the queue of `addr` while the value is `val`.
 fn wait(
     addr: u64,
     val: u32,
@@ -83,7 +83,7 @@ fn wait(
     });
     {
         let mut f = queue();
-        // SAFETY: validado por quem chama.
+        // SAFETY: validated by the caller.
         if unsafe { word(addr) }.load(Ordering::SeqCst) != val {
             return -EAGAIN;
         }
@@ -106,7 +106,7 @@ fn wait(
         }
         let mut step = deadline.map_or(Duration::from_secs(60), |p| p - passed);
         if between_processes {
-            // SAFETY: validado por quem chama.
+            // SAFETY: validated by the caller.
             let changed = unsafe { word(addr) }.load(Ordering::SeqCst) != val;
             if changed || passed >= Duration::from_millis(10) {
                 remove(&e);
@@ -136,10 +136,10 @@ pub fn wake(addr: u64, how_many: u32) -> i64 {
     wake_with(&mut queue(), addr, how_many, ALL)
 }
 
-/// FUTEX_WAKE_OP: altera `addr2`, acorda `addr` e, conforme o valor antigo, também `addr2`.
+/// FUTEX_WAKE_OP: modifies `addr2`, wakes `addr` and, depending on the old value, also `addr2`.
 fn wake_op(addr: u64, n: u32, n2: u32, addr2: u64, op: u32) -> i64 {
     let (kind, cmp) = (op >> 28, (op >> 24) & 0xf);
-    // Os argumentos têm 12 bits com sinal.
+    // The arguments are 12-bit signed values.
     let extend = |v: u32| ((v << 20) as i32) >> 20;
     let mut arg = extend((op >> 12) & 0xfff);
     let compared = extend(op & 0xfff);
@@ -147,7 +147,7 @@ fn wake_op(addr: u64, n: u32, n2: u32, addr2: u64, op: u32) -> i64 {
         arg = 1i32.wrapping_shl(arg as u32);
     }
     let mut f = queue();
-    // SAFETY: validado por quem chama.
+    // SAFETY: validated by the caller.
     let p = unsafe { word(addr2) };
     let arg = arg as u32;
     let old = match kind & 7 {
@@ -174,9 +174,9 @@ fn wake_op(addr: u64, n: u32, n2: u32, addr2: u64, op: u32) -> i64 {
     total
 }
 
-/// Mutex com herança de prioridade: aqui só o bloqueio (o Windows não deixa herdar prioridade).
+/// Priority-inheritance mutex: only the locking part here (Windows does not allow priority inheritance).
 fn lock_pi(addr: u64, attempt: bool, deadline: Option<Duration>, between: bool) -> i64 {
-    // SAFETY: validado por quem chama.
+    // SAFETY: validated by the caller.
     let p = unsafe { word(addr) };
     let self_pid = threads::gettid();
     let start = Instant::now();
@@ -210,7 +210,7 @@ fn lock_pi(addr: u64, attempt: bool, deadline: Option<Duration>, between: bool) 
 }
 
 fn release_pi(addr: u64) -> i64 {
-    // SAFETY: validado por quem chama.
+    // SAFETY: validated by the caller.
     let p = unsafe { word(addr) };
     if p.load(Ordering::SeqCst) & MASK_TID != threads::gettid() {
         return -EPERM;
@@ -221,12 +221,12 @@ fn release_pi(addr: u64) -> i64 {
 }
 
 /// # Safety
-/// `ts` é nulo ou aponta para struct timespec do convidado.
+/// `ts` is null or points to a guest struct timespec.
 unsafe fn read_deadline(ts: u64) -> Result<Option<Duration>, i64> {
     if ts == 0 {
         return Ok(None);
     }
-    // SAFETY: garantido por quem chama.
+    // SAFETY: guaranteed by the caller.
     let (s, n) = unsafe { (mem::read(ts, 8) as i64, mem::read(ts + 8, 8)) };
     if s < 0 || n >= 1_000_000_000 {
         return Err(-EINVAL);
@@ -242,16 +242,16 @@ pub fn futex(addr: u64, op: u64, val: u64, deadline: u64, addr2: u64, val3: u64)
     let cmd = op & 0x7f;
     let between = op & PRIVATE == 0 && process::has_relatives();
     let val = val as u32;
-    // Prazo absoluto vira o que falta a partir de agora.
+    // An absolute deadline becomes the time remaining from now.
     let absolute = |clock_id: u64| {
-        // SAFETY: timespec do convidado.
+        // SAFETY: guest timespec.
         unsafe { read_deadline(deadline) }
             .map(|p| p.map(|end| end.saturating_sub(clock(clock_id).unwrap_or_default())))
     };
     let clock_id = if op & CLOCK_REAL != 0 { 0 } else { 1 };
     let two = || validate(addr2);
     let r = match cmd {
-        // SAFETY: timespec do convidado, relativo.
+        // SAFETY: guest timespec, relative.
         WAIT => unsafe { read_deadline(deadline) }.map(|p| wait(addr, val, ALL, p, between)),
         WAIT_BITSET if val3 as u32 == 0 => Err(-EINVAL),
         WAIT_BITSET => absolute(clock_id).map(|p| wait(addr, val, val3 as u32, p, between)),
@@ -260,7 +260,7 @@ pub fn futex(addr: u64, op: u64, val: u64, deadline: u64, addr2: u64, val3: u64)
         WAKE_BITSET => Ok(wake_with(&mut queue(), addr, val, val3 as u32)),
         REQUEUE | CMP_REQUEUE => two().and_then(|()| {
             let mut f = queue();
-            // SAFETY: validado acima.
+            // SAFETY: validated above.
             if cmd == CMP_REQUEUE && unsafe { word(addr) }.load(Ordering::SeqCst) != val3 as u32 {
                 return Err(-EAGAIN);
             }
@@ -276,7 +276,7 @@ pub fn futex(addr: u64, op: u64, val: u64, deadline: u64, addr2: u64, val3: u64)
             Ok(n)
         }),
         WAKE_OP => two().map(|()| wake_op(addr, val, deadline as u32, addr2, val3 as u32)),
-        // O prazo do LOCK_PI é absoluto em CLOCK_REALTIME.
+        // The LOCK_PI deadline is absolute, in CLOCK_REALTIME.
         LOCK_PI => absolute(0).map(|p| lock_pi(addr, false, p, between)),
         TRYLOCK_PI => Ok(lock_pi(addr, true, None, between)),
         UNLOCK_PI => Ok(release_pi(addr)),
@@ -285,12 +285,12 @@ pub fn futex(addr: u64, op: u64, val: u64, deadline: u64, addr2: u64, val3: u64)
     r.unwrap_or_else(|e| e)
 }
 
-/// Thread que morre segurando travas robustas: marca o dono morto e acorda quem espera.
+/// Thread dying while holding robust locks: marks the owner dead and wakes the waiters.
 pub fn died(head: u64, tid: u32) {
     if head == 0 {
         return;
     }
-    // SAFETY: struct robust_list_head registrada pelo convidado.
+    // SAFETY: struct robust_list_head registered by the guest.
     let (mut no, offset, pending) = unsafe {
         (
             mem::read(head, 8),
@@ -303,7 +303,7 @@ pub fn died(head: u64, tid: u32) {
         if validate(addr).is_err() {
             return;
         }
-        // SAFETY: palavra do mutex robusto, dentro da estrutura do convidado.
+        // SAFETY: robust mutex word, inside the guest's structure.
         let p = unsafe { word(addr) };
         let v = p.load(Ordering::SeqCst);
         if v & MASK_TID == tid {
@@ -313,12 +313,12 @@ pub fn died(head: u64, tid: u32) {
             }
         }
     };
-    // O kernel também limita o tamanho da lista, contra ciclos.
+    // The kernel also limits the list size, to guard against cycles.
     for _ in 0..2048 {
         if no == 0 || no == head {
             break;
         }
-        // SAFETY: nó da lista do convidado.
+        // SAFETY: node of the guest's list.
         let next = unsafe { mem::read(no, 8) };
         if no != pending {
             release(no);

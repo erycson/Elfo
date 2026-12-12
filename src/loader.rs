@@ -1,5 +1,5 @@
-//! Sequência de carga: mm -> arquivos/proc -> imagem (+ interpretador) -> reescrita
-//! -> proteção -> VEH -> pilha -> entry.
+//! Load sequence: mm -> files/proc -> image (+ interpreter) -> rewrite
+//! -> protection -> VEH -> stack -> entry.
 
 use crate::compose::Manifest;
 use crate::elf::{self, Elf, PF_R, PF_W, PF_X};
@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 const PAGE_SIZE: u64 = 4096;
 
-/// Raiz do convidado: a variável ELFO_ROOT, se definida (ex.: uma distro inteira com /usr e /lib),
-/// ou a pasta do programa.
+/// Guest root: the ELFO_ROOT variable, if set (e.g. a whole distro with /usr and /lib),
+/// or the program's folder.
 fn guest_root(program: &Path) -> PathBuf {
     match env::var_os("ELFO_ROOT") {
         Some(r) => PathBuf::from(r),
@@ -24,7 +24,7 @@ fn guest_root(program: &Path) -> PathBuf {
     }
 }
 
-/// Caminho do programa visto de dentro da raiz; fora dela, só o nome, na raiz.
+/// Program path as seen from inside the root; outside it, just the name, at the root.
 fn path_in_guest(program: &Path, root: &Path, name: &str) -> String {
     let absolute = |p: &Path| {
         let p = if p.as_os_str().is_empty() {
@@ -44,7 +44,7 @@ fn path_in_guest(program: &Path, root: &Path, name: &str) -> String {
     }
 }
 
-/// Variáveis que só existem por o hospedeiro ser Windows.
+/// Variables that only exist because the host is Windows.
 const WINDOWS_ONLY: &[&str] = &[
     "ALLUSERSPROFILE",
     "APPDATA",
@@ -77,7 +77,7 @@ const WINDOWS_ONLY: &[&str] = &[
     "WINDIR",
 ];
 
-/// O valor traz um caminho do Windows (`C:\...` ou `C:/...`)?
+/// Does the value carry a Windows path (`C:\...` or `C:/...`)?
 fn windows_path(v: &str) -> bool {
     let b = v.as_bytes();
     (0..b.len()).any(|i| {
@@ -88,8 +88,8 @@ fn windows_path(v: &str) -> bool {
     })
 }
 
-/// O ambiente de um Linux: o que o usuário definiu passa, o que é do Windows não, e o básico
-/// que um login do root daria é completado.
+/// A Linux environment: what the user defined passes through, what belongs to Windows does not, and the basics
+/// that a root login would give are filled in.
 fn guest_environment(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
     let mut envp: Vec<String> = vars
         .filter(|(k, v)| {
@@ -126,10 +126,10 @@ fn guest_environment(vars: impl Iterator<Item = (String, String)>) -> Vec<String
 }
 const PHENT: u64 = 56;
 
-/// Carrega e executa `program`. `guest_args` é o argv do convidado (argv[0] incluso).
-/// Só retorna em erro: em sucesso o convidado termina o processo com exit_group.
-/// Se o ELF pede interpretador (PT_INTERP), o ld.so da raiz do convidado é carregado e
-/// assume a entrada; ele então carrega as bibliotecas com mmap, como no Linux.
+/// Loads and runs `program`. `guest_args` is the guest's argv (argv[0] included).
+/// Only returns on error: on success the guest ends the process with exit_group.
+/// If the ELF asks for an interpreter (PT_INTERP), the ld.so from the guest root is loaded and
+/// takes over the entry; it then loads the libraries with mmap, as on Linux.
 pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> {
     mm::init()?;
     let root = guest_root(program);
@@ -141,19 +141,19 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
         env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
     );
     let path = path_in_guest(program, &root, &name);
-    // O argv[0] é o caminho como o convidado o vê, nunca o do hospedeiro.
+    // argv[0] is the path as the guest sees it, never the host's.
     let mut argv = guest_args.to_vec();
     if let Some(first) = argv.first_mut() {
         first.clone_from(&path);
     }
 
     let data =
-        fs::read(program).map_err(|e| format!("nao consegui ler {}: {e}", program.display()))?;
+        fs::read(program).map_err(|e| format!("could not read {}: {e}", program.display()))?;
     part_final(path, name, data, argv, envp)
 }
 
-/// Executa uma imagem (degrau 7): a camada do rootfs fica em RAM e os volumes apontam para o
-/// host. `extra` substitui o `cmd` do manifesto. Só retorna em erro.
+/// Runs an image (step 7): the rootfs layer lives in RAM and the volumes point to the
+/// host. `extra` replaces the manifest's `cmd`. Only returns on error.
 pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallible, String> {
     mm::init()?;
     files::init(PathBuf::from("."), &["/".to_string()]);
@@ -167,7 +167,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     let name = path.rsplit('/').next().unwrap_or("").to_string();
     argv[0].clone_from(&path);
     let data = files::read_everything(files::ops::AT_FDCWD, &path)
-        .map_err(|e| format!("nao consegui ler {path} (errno {})", -e))?;
+        .map_err(|e| format!("could not read {path} (errno {})", -e))?;
     crate::health::prepare(
         m.health.clone(),
         &envp,
@@ -176,7 +176,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     part_final(path, name, data, argv, envp)
 }
 
-/// Caminho do programa dentro da imagem: o dado, se tem barra, ou o primeiro do PATH.
+/// Program path inside the image: the given one if it has a slash, or the first match in PATH.
 pub fn find_program(name: &str, envp: &[String]) -> Result<String, String> {
     if name.contains('/') {
         return Ok(name.to_string());
@@ -188,7 +188,7 @@ pub fn find_program(name: &str, envp: &[String]) -> Result<String, String> {
     path.split(':')
         .map(|d| format!("{}/{name}", d.trim_end_matches('/')))
         .find(|c| files::ops::stat_guest(c).is_ok_and(|s| !s.is_dir()))
-        .ok_or_else(|| format!("{name}: nao encontrado no PATH da imagem"))
+        .ok_or_else(|| format!("{name}: not found in the image PATH"))
 }
 
 fn part_final(
@@ -217,11 +217,11 @@ fn part_final(
     veh::install();
     let (entry, sp) = install(program)?;
     crate::health::start();
-    // SAFETY: entry e sp pertencem à imagem e à pilha recém-mapeadas; o VEH já está instalado.
+    // SAFETY: entry and sp belong to the freshly mapped image and stack; the VEH is already installed.
     unsafe { enter(entry, sp) }
 }
 
-/// execve: descarta o programa atual e salta para `p`. Já não há para onde voltar em erro.
+/// execve: discards the current program and jumps to `p`. There is no way back on error.
 pub fn replace(p: Program) -> ! {
     mm::flush_shared();
     files::close_in_exec();
@@ -231,7 +231,7 @@ pub fn replace(p: Program) -> ! {
     fsemu::set_base(0);
     signals::no_exec();
     match mm::reset().and_then(|()| install(p)) {
-        // SAFETY: como em `run`.
+        // SAFETY: as in `run`.
         Ok((entry, sp)) => unsafe { enter(entry, sp) },
         Err(e) => {
             eprintln!("[loader] execve: {e}");
@@ -242,15 +242,15 @@ pub fn replace(p: Program) -> ! {
 
 fn read_interpreter(guest: &str) -> Result<(String, Vec<u8>, Elf), String> {
     let data = files::read_everything(files::ops::AT_FDCWD, guest)
-        .map_err(|e| format!("interpretador {guest}: errno {}", -e))?;
-    let elf = elf::parse(&data).map_err(|e| format!("interpretador {guest}: {e}"))?;
+        .map_err(|e| format!("interpreter {guest}: errno {}", -e))?;
+    let elf = elf::parse(&data).map_err(|e| format!("interpreter {guest}: {e}"))?;
     if !elf.is_dyn() {
-        return Err(format!("interpretador {guest} precisa ser ET_DYN"));
+        return Err(format!("interpreter {guest} must be ET_DYN"));
     }
     Ok((guest.to_string(), data, elf))
 }
 
-/// Mapeia a imagem (e o interpretador), monta a pilha e devolve (entrada, rsp).
+/// Maps the image (and the interpreter), builds the stack and returns (entry, rsp).
 fn install(p: Program) -> Result<(u64, u64), String> {
     let elf = &p.elf;
     let base = elf_image::load(elf, &p.data)?;
@@ -266,7 +266,7 @@ fn install(p: Program) -> Result<(u64, u64), String> {
             veh::add_sites(rewrite::rewrite(elf, base)?);
             elf_image::protect(elf, base)?;
             record_image(elf, base, guest);
-            trace!("interpretador {guest} em 0x{base:x}");
+            trace!("interpreter {guest} at 0x{base:x}");
             (base + elf.entry, base)
         }
     };
@@ -285,7 +285,7 @@ fn install(p: Program) -> Result<(u64, u64), String> {
     Ok((entry, sp))
 }
 
-/// Registra cada segmento PT_LOAD em /proc/self/maps.
+/// Registers each PT_LOAD segment in /proc/self/maps.
 fn record_image(elf: &Elf, base: u64, name: &str) {
     for s in &elf.segments {
         let start = (base + s.vaddr) & !(PAGE_SIZE - 1);
@@ -313,17 +313,17 @@ fn auxv(elf: &Elf, base: u64, main_entry: u64, interp_base: u64) -> [(u64, u64);
     ]
 }
 
-/// Salta para `entry` com rsp = `sp`, zerando rbp e rdx como o kernel faz para o _start.
+/// Jumps to `entry` with rsp = `sp`, zeroing rbp and rdx as the kernel does for _start.
 ///
 /// # Safety
-/// `entry` deve ser código executável da imagem e `sp` deve apontar para uma pilha válida
-/// montada por `stack::fill`.
+/// `entry` must be executable code of the image and `sp` must point to a valid stack
+/// built by `stack::fill`.
 unsafe fn enter(entry: u64, sp: u64) -> ! {
     let rsp: u64;
-    // SAFETY: só lê o rsp.
+    // SAFETY: only reads rsp.
     unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
     threads::keep_rsp(rsp);
-    // SAFETY: o trecho de assembly não retorna; os registradores de entrada são explícitos.
+    // SAFETY: the assembly block does not return; the input registers are explicit.
     unsafe {
         std::arch::asm!(
             "mov rsp, rcx",
@@ -350,13 +350,13 @@ mod tests {
             ("ProgramFiles(x86)", "x"),
             ("OneDrive", r"C:\Users\a\OneDrive"),
             ("LANG", "pt_BR.UTF-8"),
-            ("URL", "http://exemplo/a:/b"),
+            ("URL", "http://example/a:/b"),
             ("HOME", "/home/a"),
         ];
         let envp = guest_environment(vars.iter().map(|(k, v)| ((*k).into(), (*v).into())));
         for expected in [
             "LANG=pt_BR.UTF-8",
-            "URL=http://exemplo/a:/b",
+            "URL=http://example/a:/b",
             "HOME=/home/a",
         ] {
             assert!(envp.iter().any(|e| e == expected), "{envp:?}");

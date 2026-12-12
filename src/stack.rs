@@ -1,5 +1,5 @@
-//! Pilha inicial do processo Linux (argc, argv, envp, auxv), montada como o kernel faz.
-//! A montagem escreve numa fatia de bytes; assim é testável sem tocar memória real.
+//! Initial stack of the Linux process (argc, argv, envp, auxv), built the way the kernel does.
+//! The build writes into a byte slice, so it is testable without touching real memory.
 
 use std::ptr;
 use std::slice;
@@ -20,21 +20,21 @@ pub const AT_ENTRY: u64 = 9;
 pub const AT_RANDOM: u64 = 25;
 pub const AT_EXECFN: u64 = 31;
 
-/// Pilha do programa atual.
+/// Stack of the current program.
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 
-/// execve: devolve a pilha do programa antigo.
+/// execve: returns the old program's stack.
 pub fn release() {
     let p = CURRENT.swap(0, Ordering::Relaxed);
     if p != 0 {
-        // SAFETY: base devolvida por VirtualAlloc; ninguém mais roda nela.
+        // SAFETY: base returned by VirtualAlloc; nobody else runs on it.
         unsafe { VirtualFree(p as *mut std::ffi::c_void, 0, MEM_RELEASE) };
     }
 }
 
-/// Reserva a pilha. Devolve o endereço base e a fatia que a cobre (vale até `release`).
+/// Reserves the stack. Returns the base address and the slice covering it (valid until `release`).
 pub fn alloc() -> Result<(u64, &'static mut [u8]), String> {
-    // SAFETY: pedido ao sistema de uma região nova, sem sobreposição com nada existente.
+    // SAFETY: asks the system for a new region, with no overlap with anything existing.
     let p = unsafe {
         VirtualAlloc(
             ptr::null(),
@@ -45,17 +45,17 @@ pub fn alloc() -> Result<(u64, &'static mut [u8]), String> {
     };
     if p.is_null() {
         return Err(format!(
-            "sem memoria para a pilha: {}",
+            "no memory for the stack: {}",
             std::io::Error::last_os_error()
         ));
     }
     CURRENT.store(p as u64, Ordering::Relaxed);
-    // SAFETY: a região foi commitada com STACK_SIZE bytes RW e só `release` a devolve.
+    // SAFETY: the region was committed with STACK_SIZE bytes RW and only `release` gives it back.
     let region = unsafe { slice::from_raw_parts_mut(p.cast::<u8>(), STACK_SIZE) };
     Ok((p as u64, region))
 }
 
-/// Cursor que empilha de cima para baixo dentro da região.
+/// Cursor that pushes from top to bottom inside the region.
 struct Down<'a> {
     region: &'a mut [u8],
     base: u64,
@@ -83,9 +83,9 @@ fn random16() -> [u8; 16] {
     out
 }
 
-/// Monta a pilha em `region` (cujo endereço inicial é `base`) e devolve o rsp de entrada,
-/// alinhado a 16 bytes e apontando para argc. `aux` traz AT_PHDR, AT_PHENT, AT_PHNUM,
-/// AT_PAGESZ e AT_ENTRY; AT_RANDOM, AT_EXECFN e AT_NULL são acrescentados aqui.
+/// Builds the stack in `region` (whose start address is `base`) and returns the entry rsp,
+/// aligned to 16 bytes and pointing at argc. `aux` carries AT_PHDR, AT_PHENT, AT_PHNUM,
+/// AT_PAGESZ and AT_ENTRY; AT_RANDOM, AT_EXECFN and AT_NULL are appended here.
 pub fn fill(
     region: &mut [u8],
     base: u64,
@@ -147,15 +147,15 @@ mod tests {
 
         let sp = fill(&mut region, BASE, &argv, &envp, &aux);
 
-        assert_eq!(sp % 16, 0, "rsp de entrada precisa estar alinhado a 16");
+        assert_eq!(sp % 16, 0, "entry rsp must be 16-byte aligned");
         assert_eq!(word(&region, BASE, sp), 2, "argc");
         let argv0 = word(&region, BASE, sp + 8);
         let argv1 = word(&region, BASE, sp + 16);
         assert_eq!(cstr(&region, BASE, argv0), "prog");
         assert_eq!(cstr(&region, BASE, argv1), "x");
-        assert_eq!(word(&region, BASE, sp + 24), 0, "fim de argv");
+        assert_eq!(word(&region, BASE, sp + 24), 0, "end of argv");
         assert_eq!(cstr(&region, BASE, word(&region, BASE, sp + 32)), "A=1");
-        assert_eq!(word(&region, BASE, sp + 40), 0, "fim de envp");
+        assert_eq!(word(&region, BASE, sp + 40), 0, "end of envp");
 
         let mut auxv = Vec::new();
         for i in (sp + 48..).step_by(16) {

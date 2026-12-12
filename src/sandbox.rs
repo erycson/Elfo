@@ -1,14 +1,14 @@
-//! Modo sandbox (degrau 5):
-//! - `ELFO_SANDBOX=1`: o loader se relança como filho dentro de um Job Object com limite de
-//!   memória e de processos.
-//! - `loader run <image>`: o padrão é o AppContainer (token sem capacidades, sem acesso a nada
-//!   do usuário) dentro do Job. `ELFO_SANDBOX=0` desliga todo o isolamento (só para depuração).
-//!   O filho é o loader inteiro (runtime e convidado no mesmo processo): a imagem e o Compose
-//!   chegam por seções de memória herdadas, os volumes são abertos pelo broker (este processo,
-//!   fora do AppContainer, em `hostfs`) e o handle é entregue ao filho. Nenhuma ACL é mexida:
-//!   o executável roda de uma cópia na pasta do próprio perfil, que o AppContainer já acessa.
+//! Sandbox mode (step 5):
+//! - `ELFO_SANDBOX=1`: the loader relaunches itself as a child inside a Job Object with a limit on
+//!   memory and processes.
+//! - `loader run <image>`: the default is the AppContainer (token with no capabilities, no access to anything
+//!   of the user's) inside the Job. `ELFO_SANDBOX=0` turns off all isolation (for debugging only).
+//!   The child is the whole loader (runtime and guest in the same process): the image and the Compose file
+//!   arrive through inherited memory sections, volumes are opened by the broker (this process,
+//!   outside the AppContainer, in `hostfs`) and the handle is handed to the child. No ACL is touched:
+//!   the executable runs from a copy in the profile's own folder, which the AppContainer already has access to.
 //!
-//! O filho é marcado por `ELFO_SANDBOX_CHILD=1` e executa o convidado normalmente.
+//! The child is marked by `ELFO_SANDBOX_CHILD=1` and runs the guest normally.
 
 use crate::hostfs::{self, Broker};
 use crate::image::Input;
@@ -50,21 +50,21 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 
-/// Variável que liga o modo sandbox no pai.
+/// Variable that turns on sandbox mode in the parent.
 pub const VAR_SANDBOX: &str = "ELFO_SANDBOX";
-/// Variável que marca o filho já dentro do sandbox.
+/// Variable that marks the child already inside the sandbox.
 pub const VAR_CHILD: &str = "ELFO_SANDBOX_CHILD";
-/// No filho do AppContainer: `req,rep,folder` (handles em hexadecimal) do canal com o broker.
+/// In the AppContainer child: `req,rep,folder` (handles in hexadecimal) of the channel to the broker.
 const VAR_CHANNEL: &str = "ELFO_CANAL";
-/// No filho do AppContainer: `image,size,package,size` (handles das seções em hex).
+/// In the AppContainer child: `image,size,package,size` (section handles in hex).
 const VAR_PACKAGE: &str = "ELFO_PACOTE";
 
-/// Variáveis com os limites pedidos pelo manifesto de uma imagem.
+/// Variables with the limits requested by an image's manifest.
 pub const VAR_MEMORY: &str = "ELFO_LIMIT_MEMORY";
 pub const VAR_PROCESSES: &str = "ELFO_LIMIT_PROCESSES";
-/// Limite de memória comprometida do convidado (bytes), se nada foi pedido.
+/// Limit on the guest's committed memory (bytes), if nothing was requested.
 const LIMIT_MEMORY: usize = 2 << 30;
-/// Máximo de processos do convidado (cada fork é um processo do Windows), se nada foi pedido.
+/// Maximum number of guest processes (each fork is a Windows process), if nothing was requested.
 const LIMIT_PROCESSES: u32 = 256;
 
 fn limit<T: std::str::FromStr>(var: &str, default: T) -> T {
@@ -73,27 +73,27 @@ fn limit<T: std::str::FromStr>(var: &str, default: T) -> T {
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
-/// Nome do perfil AppContainer (até 64 caracteres).
+/// Name of the AppContainer profile (up to 64 characters).
 const NAME_PROFILE: &str = "elfo.guest";
 /// PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES.
 const ATTRIBUTE_CAPABILITIES: usize = 0x0002_0009;
 /// PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
 const ATTRIBUTE_HANDLES: usize = 0x0002_0002;
-/// HRESULT de ERROR_ALREADY_EXISTS: o perfil já foi criado em outra execução.
+/// HRESULT of ERROR_ALREADY_EXISTS: the profile was already created in another run.
 const HRESULT_ALREADY_EXIST: i32 = 0x8007_00B7_u32 as i32;
 
-/// Como o `run` de imagem deve isolar o convidado.
+/// How an image's `run` should isolate the guest.
 #[derive(PartialEq, Eq, Debug)]
 pub enum Mode {
-    /// Sem relançar: nenhum isolamento.
+    /// Without relaunching: no isolation.
     Disabled,
-    /// Só o Job Object (limites de memória e de processos).
+    /// Job Object only (memory and process limits).
     Job,
-    /// Job Object e AppContainer.
+    /// Job Object and AppContainer.
     AppContainer,
 }
 
-/// O modo pedido por `ELFO_SANDBOX` para `run <image>` (o padrão é o AppContainer).
+/// The mode requested by `ELFO_SANDBOX` for `run <image>` (the default is the AppContainer).
 pub fn image_mode() -> Mode {
     match env::var(VAR_SANDBOX).as_deref() {
         Ok("0") => Mode::Disabled,
@@ -102,19 +102,19 @@ pub fn image_mode() -> Mode {
     }
 }
 
-/// Verdadeiro quando o processo atual deve se relançar dentro do sandbox (programa avulso).
+/// True when the current process must relaunch itself inside the sandbox (standalone program).
 pub fn request() -> bool {
     env::var_os(VAR_SANDBOX).is_some_and(|v| v != "0") && env::var_os(VAR_CHILD).is_none()
 }
 
-/// Verdadeiro no filho que o loader já lançou dentro do sandbox.
+/// True in the child the loader already launched inside the sandbox.
 pub fn is_child() -> bool {
     env::var_os(VAR_CHILD).is_some()
 }
 
-/// Relança o loader como filho no Job e devolve o código de saída dele.
+/// Relaunches the loader as a child in the Job and returns its exit code.
 pub fn run_child() -> Result<u32, String> {
-    let exe = env::current_exe().map_err(|e| format!("sandbox: exe atual: {e}"))?;
+    let exe = env::current_exe().map_err(|e| format!("sandbox: current exe: {e}"))?;
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let l = Launch {
         line: command_line(&exe, &args),
@@ -127,7 +127,7 @@ pub fn run_child() -> Result<u32, String> {
     create_and_wait(l)
 }
 
-/// Executa `loader run` no AppContainer: o pai é o broker de arquivos e fica esperando.
+/// Runs `loader run` in the AppContainer: the parent is the file broker and keeps waiting.
 pub fn run_appcontainer(
     e: &Input,
     compose: Option<&crate::compose::Manifest>,
@@ -136,18 +136,18 @@ pub fn run_appcontainer(
     let file = File::open(&image).map_err(|x| format!("{}: {x}", image.display()))?;
     let size_img = {
         let mut t = 0i64;
-        // SAFETY: handle de arquivo válido.
+        // SAFETY: valid file handle.
         unsafe { GetFileSizeEx(file.as_raw_handle() as HANDLE, &mut t) };
         t as usize
     };
     let sec_img = file_section(&file, size_img)?;
-    let json = e.para_json();
+    let json = e.to_json();
     let sec_pkt = section_with(json.as_bytes())?;
 
     let sid = profile_appcontainer()?;
     let folder = profile_folder(sid)?;
     let exe = exe_copy(&folder)?;
-    // Uma pasta por execução: o TEMP do convidado (endereços AF_UNIX etc.) não é de mais ninguém.
+    // One folder per run: the guest's TEMP (AF_UNIX addresses etc.) belongs to no one else.
     let exec = folder.join(format!("exec-{}", std::process::id()));
     let temp = exec.join("tmp");
     std::fs::create_dir_all(&temp).map_err(|x| format!("sandbox: {}: {x}", temp.display()))?;
@@ -155,7 +155,7 @@ pub fn run_appcontainer(
         crate::status::set(id, "ctl_dir", &temp.to_string_lossy());
     }
 
-    // Canal inicial com o broker: pipes anônimos, herdados só pelo filho.
+    // Initial channel to the broker: anonymous pipes, inherited only by the child.
     let (req_r, req_w) = hostfs::pipe().map_err(|x| format!("sandbox: pipe: {x}"))?;
     let (rep_r, rep_w) = hostfs::pipe().map_err(|x| format!("sandbox: pipe: {x}"))?;
 
@@ -206,7 +206,7 @@ pub fn run_appcontainer(
         broker: Some((Broker::new(&roots), req_r, rep_w)),
     };
     let r = create_and_wait(l);
-    // SAFETY: handles criados acima; o filho já saiu.
+    // SAFETY: handles created above; the child has already exited.
     unsafe {
         CloseHandle(sec_img);
         CloseHandle(sec_pkt);
@@ -217,39 +217,39 @@ pub fn run_appcontainer(
     r
 }
 
-/// Tudo o que `CreateProcessW` precisa saber do filho.
+/// Everything `CreateProcessW` needs to know about the child.
 struct Launch {
     line: Vec<u16>,
     environment: Vec<u16>,
     cwd: Option<Vec<u16>>,
     sid: Option<PSID>,
-    /// Handles herdados pelo filho (além dos padrão); só vale com `sid`.
+    /// Handles inherited by the child (besides the standard ones); only valid with `sid`.
     inherit: Vec<HANDLE>,
     broker: Option<(Arc<Broker>, File, File)>,
 }
 
 fn create_and_wait(l: Launch) -> Result<u32, String> {
-    // SAFETY: CreateJobObjectW sem atributos cria um Job anônimo.
+    // SAFETY: CreateJobObjectW without attributes creates an anonymous Job.
     let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     if job.is_null() {
         return Err(error("CreateJobObjectW"));
     }
     let result = create_in_job(job, l);
-    // SAFETY: `job` é o handle criado acima. Com KILL_ON_JOB_CLOSE, fechar mata o que sobrou.
+    // SAFETY: `job` is the handle created above. With KILL_ON_JOB_CLOSE, closing kills what is left.
     unsafe { CloseHandle(job) };
     result
 }
 
 fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
-    // SAFETY: a struct é só dados C; zerada e depois preenchida campo a campo.
+    // SAFETY: the struct is plain C data; zeroed and then filled in field by field.
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // Contra fork bomb.
+    // Against fork bombs.
     limits.BasicLimitInformation.ActiveProcessLimit = limit(VAR_PROCESSES, LIMIT_PROCESSES);
     limits.ProcessMemoryLimit = limit(VAR_MEMORY, LIMIT_MEMORY);
-    // SAFETY: `limits` tem o tamanho e o layout esperados pela API.
+    // SAFETY: `limits` has the size and layout the API expects.
     let ok = unsafe {
         SetInformationJobObject(
             job,
@@ -262,7 +262,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         return Err(error("SetInformationJobObject"));
     }
 
-    // SAFETY: estrutura de dados C, zerada e preenchida campo a campo.
+    // SAFETY: C data structure, zeroed and filled in field by field.
     let mut info: STARTUPINFOEXW = unsafe { mem::zeroed() };
     info.StartupInfo.cb = mem::size_of::<STARTUPINFOW>() as u32;
     info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -271,8 +271,8 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     info.StartupInfo.hStdError = handle_inheritable(STD_ERROR_HANDLE);
     let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
 
-    // Lista de atributos só existe com AppContainer; sem ele o filho é um processo comum no Job.
-    // Como a rede padrão do Docker: saída para a internet e para a rede local, e servidores.
+    // The attribute list only exists with an AppContainer; without it the child is an ordinary process in the Job.
+    // Like Docker's default network: outbound to the internet and the local network, and servers.
     let mut capabilities: Vec<SID_AND_ATTRIBUTES> = if l.sid.is_some() {
         network_capabilities()
             .iter()
@@ -295,7 +295,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         CapabilityCount: capabilities.len() as u32,
         Reserved: 0,
     });
-    // Só herda o que foi listado: os handles padrão e os do canal e das seções.
+    // It only inherits what was listed: the standard handles and those of the channel and the sections.
     let mut inherit: Vec<HANDLE> = [
         info.StartupInfo.hStdInput,
         info.StartupInfo.hStdOutput,
@@ -308,18 +308,18 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     inherit.sort_unstable();
     inherit.dedup();
     for h in &inherit {
-        // SAFETY: handles deste processo.
+        // SAFETY: handles of this process.
         unsafe { SetHandleInformation(*h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
     }
     let mut buffer: Vec<u8> = Vec::new();
     let mut list: LPPROC_THREAD_ATTRIBUTE_LIST = ptr::null_mut();
     if let Some(caps) = caps.as_mut() {
         let mut size = 0usize;
-        // SAFETY: a primeira chamada só consulta o tamanho do buffer de atributos.
+        // SAFETY: the first call only queries the size of the attribute buffer.
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut size) };
         buffer.resize(size, 0);
         list = buffer.as_mut_ptr().cast::<c_void>() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        // SAFETY: `buffer` tem o tamanho pedido e vive até DeleteProcThreadAttributeList.
+        // SAFETY: `buffer` has the requested size and lives until DeleteProcThreadAttributeList.
         unsafe {
             if InitializeProcThreadAttributeList(list, 2, 0, &mut size) == 0 {
                 return Err(error("InitializeProcThreadAttributeList"));
@@ -352,7 +352,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         flags |= EXTENDED_STARTUPINFO_PRESENT;
     }
 
-    // SAFETY: estrutura de dados C, preenchida pelo CreateProcessW.
+    // SAFETY: C data structure, filled in by CreateProcessW.
     let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
     let cwd = l.cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr());
     // Many loaders starting at once can find the freshly written copy of the executable still
@@ -383,14 +383,14 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if !list.is_null() {
-        // SAFETY: a lista foi inicializada acima e não é mais usada depois desta linha.
+        // SAFETY: the list was initialized above and is not used after this line.
         unsafe { DeleteProcThreadAttributeList(list) };
     }
     if created == 0 {
         return Err(error("CreateProcessW"));
     }
 
-    // SAFETY: o filho está suspenso; entra no Job antes de rodar e só então é retomado.
+    // SAFETY: the child is suspended; it joins the Job before running and only then is resumed.
     unsafe {
         if AssignProcessToJobObject(job, pi.hProcess) == 0 {
             let e = error("AssignProcessToJobObject");
@@ -400,10 +400,10 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         }
     }
     if let Some((broker, req_r, rep_w)) = l.broker {
-        // O broker só entrega handles a processos do Job, e o Job só existe aqui.
+        // The broker only hands handles to processes in the Job, and the Job only exists here.
         broker.with_job(job);
         let mut dup: HANDLE = ptr::null_mut();
-        // SAFETY: duplica o handle do filho para uso do atendente do canal.
+        // SAFETY: duplicates the child's handle for the channel handler's use.
         unsafe {
             DuplicateHandle(
                 GetCurrentProcess(),
@@ -417,7 +417,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         };
         broker.serve(req_r, rep_w, Some(dup));
     }
-    // SAFETY: handles do filho criado acima.
+    // SAFETY: handles of the child created above.
     unsafe {
         ResumeThread(pi.hThread);
         WaitForSingleObject(pi.hProcess, INFINITE);
@@ -429,7 +429,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     }
 }
 
-/// Capacidades de rede do AppContainer (nomes da plataforma), as que o Docker dá por padrão.
+/// AppContainer network capabilities (platform names), the ones Docker grants by default.
 /// SE_GROUP_ENABLED.
 const SE_GROUP_ENABLED: u32 = 4;
 const NETWORK_CAPABILITIES: [&str; 3] = [
@@ -438,7 +438,7 @@ const NETWORK_CAPABILITIES: [&str; 3] = [
     "privateNetworkClientServer",
 ];
 
-/// Variável com o modo de rede pedido (`bridge`, `none`, `internal`, `host`).
+/// Variable with the requested network mode (`bridge`, `none`, `internal`, `host`).
 pub const VAR_NETWORK: &str = "ELFO_REDE";
 
 pub fn network_name(r: crate::compose::Network) -> &'static str {
@@ -451,8 +451,8 @@ pub fn network_name(r: crate::compose::Network) -> &'static str {
     }
 }
 
-/// `none`: nenhuma capacidade, o convidado só alcança a si mesmo. `internal`: só a rede privada,
-/// sem a internet. Nos demais, a rede padrão do Docker.
+/// `none`: no capability, the guest only reaches itself. `internal`: only the private network,
+/// without the internet. In the others, Docker's default network.
 fn network_capabilities() -> &'static [&'static str] {
     match env::var(VAR_NETWORK).as_deref() {
         Ok("none") => &[],
@@ -472,12 +472,12 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// SID da capacidade `name`. A memória fica alocada até o fim do processo (o pai só lança um).
+/// SID of capability `name`. The memory stays allocated until the process ends (the parent only launches one).
 fn capacity(name: &str) -> Option<PSID> {
     let n = utf16(name);
     let (mut groups, mut n_groups, mut sids, mut n_sids) =
         (ptr::null_mut(), 0u32, ptr::null_mut(), 0u32);
-    // SAFETY: nome UTF-16 terminado em NUL; as saídas são alocadas pela API.
+    // SAFETY: NUL-terminated UTF-16 name; the outputs are allocated by the API.
     let ok = unsafe {
         DeriveCapabilitySidsFromName(
             n.as_ptr(),
@@ -488,28 +488,28 @@ fn capacity(name: &str) -> Option<PSID> {
         )
     };
     (ok != 0 && n_sids > 0 && !sids.is_null()).then(|| {
-        // SAFETY: `sids` tem `n_sids` ponteiros.
+        // SAFETY: `sids` has `n_sids` pointers.
         unsafe { *sids }
     })
 }
 
-/// Handle padrão, tornado herdável para o filho.
+/// Standard handle, made inheritable for the child.
 fn handle_inheritable(which: u32) -> HANDLE {
-    // SAFETY: GetStdHandle não tem pré-condições além do identificador.
+    // SAFETY: GetStdHandle has no preconditions beyond the identifier.
     let h = unsafe { GetStdHandle(which) };
     if !h.is_null() && h != usize::MAX as HANDLE {
-        // SAFETY: `h` é um handle deste processo.
+        // SAFETY: `h` is a handle of this process.
         unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
     }
     h
 }
 
-/// Seção só de leitura sobre um arquivo (a imagem): o filho a mapeia sem abrir o arquivo.
+/// Read-only section over a file (the image): the child maps it without opening the file.
 fn file_section(file: &File, size: usize) -> Result<HANDLE, String> {
     if size == 0 {
-        return Err("sandbox: imagem vazia".to_string());
+        return Err("sandbox: empty image".to_string());
     }
-    // SAFETY: handle de arquivo válido; sem nome nem atributos.
+    // SAFETY: valid file handle; no name or attributes.
     let h = unsafe {
         CreateFileMappingW(
             file.as_raw_handle() as HANDLE,
@@ -526,10 +526,10 @@ fn file_section(file: &File, size: usize) -> Result<HANDLE, String> {
     Ok(h)
 }
 
-/// Seção anônima com uma cópia de `data`.
+/// Anonymous section with a copy of `data`.
 fn section_with(data: &[u8]) -> Result<HANDLE, String> {
     let n = data.len().max(1);
-    // SAFETY: seção anônima de `n` bytes.
+    // SAFETY: anonymous section of `n` bytes.
     let h = unsafe {
         CreateFileMappingW(
             usize::MAX as HANDLE,
@@ -543,7 +543,7 @@ fn section_with(data: &[u8]) -> Result<HANDLE, String> {
     if h.is_null() {
         return Err(error("CreateFileMappingW"));
     }
-    // SAFETY: a vista tem `n` bytes; é desmapeada logo depois da cópia.
+    // SAFETY: the view has `n` bytes; it is unmapped right after the copy.
     unsafe {
         let v = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, n);
         if v.Value.is_null() {
@@ -557,7 +557,7 @@ fn section_with(data: &[u8]) -> Result<HANDLE, String> {
 }
 
 fn map(h: usize, size: usize) -> Result<&'static [u8], String> {
-    // SAFETY: handle de seção herdado do pai; a vista dura até o fim do processo.
+    // SAFETY: section handle inherited from the parent; the view lasts until the process ends.
     unsafe {
         let v = MapViewOfFile(h as HANDLE, FILE_MAP_READ, 0, 0, 0);
         if v.Value.is_null() {
@@ -567,8 +567,8 @@ fn map(h: usize, size: usize) -> Result<&'static [u8], String> {
     }
 }
 
-/// No filho do AppContainer: liga o acesso ao disco pelo broker e entrega a imagem e a linha de
-/// comando que o pai preparou. `None` se este processo não foi lançado assim.
+/// In the AppContainer child: hooks up disk access through the broker and hands over the image and the command
+/// line the parent prepared. `None` if this process was not launched that way.
 pub fn start_child_ac() -> Result<Option<(Input, &'static [u8])>, String> {
     let (Ok(channel), Ok(package)) = (env::var(VAR_CHANNEL), env::var(VAR_PACKAGE)) else {
         return Ok(None);
@@ -577,10 +577,10 @@ pub fn start_child_ac() -> Result<Option<(Input, &'static [u8])>, String> {
     let c: Vec<&str> = channel.splitn(3, ',').collect();
     let p: Vec<&str> = package.split(',').collect();
     let [req, rep, folder] = c[..] else {
-        return Err("sandbox: canal mal formado".to_string());
+        return Err("sandbox: malformed channel".to_string());
     };
     let [h_img, t_img, h_pkt, t_pkt] = p[..] else {
-        return Err("sandbox: pacote mal formado".to_string());
+        return Err("sandbox: malformed package".to_string());
     };
     hostfs::link_remote(hex(req)?, hex(rep)?, PathBuf::from(folder));
     let bytes_img = map(hex(h_img)?, hex(t_img)?)?;
@@ -589,7 +589,7 @@ pub fn start_child_ac() -> Result<Option<(Input, &'static [u8])>, String> {
     Ok(Some((e, bytes_img)))
 }
 
-/// SID do perfil AppContainer do convidado; cria o perfil na primeira vez.
+/// SID of the guest's AppContainer profile; creates the profile the first time.
 fn profile_appcontainer() -> Result<PSID, String> {
     // Creating the profile from several loaders at once can fail with E_UNEXPECTED: try again.
     let mut last = Err(String::new());
@@ -606,7 +606,7 @@ fn profile_appcontainer() -> Result<PSID, String> {
 fn create_profile() -> Result<PSID, String> {
     let name = utf16(NAME_PROFILE);
     let mut sid: PSID = ptr::null_mut();
-    // SAFETY: nome é UTF-16 terminado em NUL; sid recebe um SID alocado pela API.
+    // SAFETY: name is NUL-terminated UTF-16; sid receives a SID allocated by the API.
     let hr = unsafe {
         CreateAppContainerProfile(
             name.as_ptr(),
@@ -618,37 +618,37 @@ fn create_profile() -> Result<PSID, String> {
         )
     };
     if hr == HRESULT_ALREADY_EXIST {
-        // SAFETY: mesmos requisitos da chamada acima.
+        // SAFETY: same requirements as the call above.
         let hr2 = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
         if hr2 != 0 {
             return Err(format!(
-                "sandbox: derivar SID do AppContainer (HRESULT {hr2:#x})"
+                "sandbox: derive AppContainer SID (HRESULT {hr2:#x})"
             ));
         }
     } else if hr != 0 {
         return Err(format!(
-            "sandbox: criar perfil AppContainer (HRESULT {hr:#x})"
+            "sandbox: create AppContainer profile (HRESULT {hr:#x})"
         ));
     }
     Ok(sid)
 }
 
-/// Pasta de dados do próprio perfil: o AppContainer tem acesso total a ela sem ACL nenhuma.
+/// The profile's own data folder: the AppContainer has full access to it without any ACL.
 fn profile_folder(sid: PSID) -> Result<PathBuf, String> {
     let mut text: *mut u16 = ptr::null_mut();
-    // SAFETY: sid válido; a cadeia alocada pela API é liberada abaixo.
+    // SAFETY: valid sid; the string allocated by the API is freed below.
     if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
         return Err(error("ConvertSidToStringSidW"));
     }
     let mut folder: *mut u16 = ptr::null_mut();
-    // SAFETY: `text` é o SID em texto; `folder` recebe uma cadeia alocada pela API.
+    // SAFETY: `text` is the SID as text; `folder` receives a string allocated by the API.
     let hr = unsafe { GetAppContainerFolderPath(text, &mut folder) };
-    // SAFETY: `text` foi alocado por ConvertSidToStringSidW.
+    // SAFETY: `text` was allocated by ConvertSidToStringSidW.
     unsafe { LocalFree(text.cast()) };
     if hr != 0 || folder.is_null() {
-        return Err(format!("sandbox: pasta do perfil (HRESULT {hr:#x})"));
+        return Err(format!("sandbox: profile folder (HRESULT {hr:#x})"));
     }
-    // SAFETY: cadeia UTF-16 terminada em NUL, alocada por CoTaskMemAlloc (liberada abaixo).
+    // SAFETY: NUL-terminated UTF-16 string, allocated by CoTaskMemAlloc (freed below).
     let s = unsafe {
         let n = (0..).take_while(|&i| *folder.add(i) != 0).count();
         let s = String::from_utf16_lossy(std::slice::from_raw_parts(folder, n));
@@ -658,10 +658,10 @@ fn profile_folder(sid: PSID) -> Result<PathBuf, String> {
     Ok(PathBuf::from(s))
 }
 
-/// Cópia do executável na pasta do perfil, onde o AppContainer pode executá-lo. O nome leva o
-/// tamanho e a data: um loader novo gera outra cópia, e o que já estava em uso não é tocado.
+/// Copy of the executable in the profile folder, where the AppContainer can run it. The name carries the
+/// size and the date: a new loader produces another copy, and the one already in use is not touched.
 fn exe_copy(folder: &Path) -> Result<PathBuf, String> {
-    let exe = env::current_exe().map_err(|e| format!("sandbox: exe atual: {e}"))?;
+    let exe = env::current_exe().map_err(|e| format!("sandbox: current exe: {e}"))?;
     let meta = std::fs::metadata(&exe).map_err(|e| format!("sandbox: {}: {e}", exe.display()))?;
     let data = meta
         .modified()
@@ -673,18 +673,18 @@ fn exe_copy(folder: &Path) -> Result<PathBuf, String> {
         return Ok(destination);
     }
     let tmp = folder.join(format!("elfo-{}.tmp", std::process::id()));
-    std::fs::copy(&exe, &tmp).map_err(|e| format!("sandbox: copiar o loader: {e}"))?;
-    // Outro loader pode ter chegado antes: a cópia dele vale igual.
+    std::fs::copy(&exe, &tmp).map_err(|e| format!("sandbox: copy the loader: {e}"))?;
+    // Another loader may have arrived first: its copy is just as good.
     if std::fs::rename(&tmp, &destination).is_err() {
         let _ = std::fs::remove_file(&tmp);
         if !destination.is_file() {
-            return Err("sandbox: nao consegui criar a copia do loader".to_string());
+            return Err("sandbox: could not create the loader copy".to_string());
         }
     }
     Ok(destination)
 }
 
-/// Linha de comando: o próprio exe e os argumentos, com as aspas do Windows.
+/// Command line: the exe itself and the arguments, with Windows quoting.
 fn command_line(exe: &Path, args: &[OsString]) -> Vec<u16> {
     let mut s: Vec<u16> = Vec::new();
     quotes(exe.as_os_str(), &mut s);
@@ -696,7 +696,7 @@ fn command_line(exe: &Path, args: &[OsString]) -> Vec<u16> {
     s
 }
 
-/// Acrescenta `arg` entre aspas, escapando aspas e barras invertidas antes delas (regra do CRT).
+/// Appends `arg` in quotes, escaping quotes and backslashes before them (CRT rule).
 fn quotes(arg: &OsStr, out: &mut Vec<u16>) {
     out.push(u16::from(b'"'));
     let mut slashes = 0usize;
@@ -717,8 +717,8 @@ fn quotes(arg: &OsStr, out: &mut Vec<u16>) {
     out.push(u16::from(b'"'));
 }
 
-/// Bloco de ambiente do filho: o do pai (menos o que `extra` troca) mais `ELFO_SANDBOX_CHILD=1`,
-/// terminado por NUL duplo.
+/// Child's environment block: the parent's (minus what `extra` replaces) plus `ELFO_SANDBOX_CHILD=1`,
+/// terminated by a double NUL.
 fn environment_block(extra: &[(String, String)]) -> Vec<u16> {
     let mut block: Vec<u16> = Vec::new();
     for (k, v) in env::vars_os() {
@@ -748,7 +748,7 @@ fn utf16(s: &str) -> Vec<u16> {
 }
 
 fn error(location: &str) -> String {
-    // SAFETY: GetLastError só lê o estado da thread.
+    // SAFETY: GetLastError only reads the thread's state.
     let code = unsafe { GetLastError() };
-    format!("sandbox: {location} falhou (erro {code})")
+    format!("sandbox: {location} failed (error {code})")
 }

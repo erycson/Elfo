@@ -1,4 +1,4 @@
-//! poll, ppoll, select, pselect6 e epoll.
+//! poll, ppoll, select, pselect6 and epoll.
 
 use super::errno::{EFAULT, EINTR, EINVAL};
 use crate::files::wait::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 const MAX_DESCRIPTORS: u64 = 4096;
 
-/// Repete `check` até haver resultado, o prazo acabar (`None`) ou um sinal rodar um handler.
+/// Repeats `check` until there is a result, the deadline passes (`None`) or a signal runs a handler.
 fn until<T>(
     deadline: Option<Duration>,
     mut check: impl FnMut() -> Option<T>,
@@ -25,7 +25,7 @@ fn until<T>(
         if deadline.is_some_and(|p| passed >= p) {
             return Ok(None);
         }
-        // Primeiro só cede a vez (resposta rápida em pipelines); depois dorme.
+        // First it only yields (fast response in pipelines); then it sleeps.
         turns += 1;
         if turns < 64 {
             std::thread::yield_now();
@@ -41,12 +41,12 @@ fn until<T>(
 }
 
 /// # Safety
-/// `ts` é nulo ou aponta para 16 bytes do convidado.
+/// `ts` is null or points to 16 bytes of the guest.
 unsafe fn read_pair(ts: u64, fraction_by_second: u64) -> Result<Option<Duration>, i64> {
     if ts == 0 {
         return Ok(None);
     }
-    // SAFETY: garantido por quem chama.
+    // SAFETY: guaranteed by the caller.
     let (s, f) = unsafe { (mem::read(ts, 8) as i64, mem::read(ts + 8, 8) as i64) };
     if s < 0 || f < 0 || f as u64 >= fraction_by_second {
         return Err(-EINVAL);
@@ -66,14 +66,14 @@ fn query(fds: u64, n: u64, deadline: Option<Duration>) -> i64 {
         let mut ready = 0i64;
         for i in 0..n {
             let p = fds + 8 * i;
-            // SAFETY: struct pollfd do convidado.
+            // SAFETY: the guest's struct pollfd.
             let (fd, wants) = unsafe { (mem::read(p, 4) as i32, mem::read(p + 4, 2) as u32) };
             let came = if fd < 0 {
                 0
             } else {
                 wait::readiness(fd as u64) & (wants | POLLERR | POLLHUP | POLLNVAL)
             };
-            // SAFETY: idem.
+            // SAFETY: same.
             unsafe { mem::write(p + 6, 2, u64::from(came)) };
             ready += i64::from(came != 0);
         }
@@ -93,7 +93,7 @@ pub fn poll(fds: u64, n: u64, ms: u64) -> i64 {
 
 /// ppoll(fds, nfds, timespec, sigmask).
 pub fn ppoll(fds: u64, n: u64, ts: u64, mask: u64) -> i64 {
-    // SAFETY: timespec do convidado.
+    // SAFETY: the guest's timespec.
     let deadline = match unsafe { read_pair(ts, 1_000_000_000) } {
         Ok(p) => p,
         Err(e) => return e,
@@ -101,7 +101,7 @@ pub fn ppoll(fds: u64, n: u64, ts: u64, mask: u64) -> i64 {
     signals::with_mask(mask, || query(fds, n, deadline))
 }
 
-/// Conjuntos de select: leitura, escrita e exceção (este nunca fica pronto).
+/// select sets: read, write and exception (the latter never becomes ready).
 fn select_sets(n: u64, sets: [u64; 3], deadline: Option<Duration>) -> i64 {
     if n > MAX_DESCRIPTORS {
         return -EINVAL;
@@ -109,7 +109,7 @@ fn select_sets(n: u64, sets: [u64; 3], deadline: Option<Duration>) -> i64 {
     let words = n.div_ceil(64) as usize;
     let requests: [Vec<u64>; 3] = sets.map(|c| {
         (0..words)
-            // SAFETY: fd_set do convidado com ao menos `n` bits.
+            // SAFETY: the guest's fd_set with at least `n` bits.
             .map(|i| {
                 if c == 0 {
                     0
@@ -153,7 +153,7 @@ fn select_sets(n: u64, sets: [u64; 3], deadline: Option<Duration>) -> i64 {
     for (c, v) in sets.into_iter().zip(hits) {
         if c != 0 {
             for (i, x) in v.into_iter().enumerate() {
-                // SAFETY: fd_set do convidado.
+                // SAFETY: the guest's fd_set.
                 unsafe { mem::write(c + 8 * i as u64, 8, x) };
             }
         }
@@ -161,12 +161,12 @@ fn select_sets(n: u64, sets: [u64; 3], deadline: Option<Duration>) -> i64 {
     total
 }
 
-/// O Linux devolve no próprio timeout o tempo que sobrou.
+/// Linux returns the remaining time in the timeout itself.
 fn leftover(ts: u64, deadline: Option<Duration>, start: Instant, fraction: u64) {
     if let Some(p) = deadline {
         let rest = p.saturating_sub(start.elapsed());
         let f = u64::from(rest.subsec_nanos()) / (1_000_000_000 / fraction);
-        // SAFETY: mesmo struct de onde o prazo foi lido.
+        // SAFETY: same struct the deadline was read from.
         unsafe {
             mem::write(ts, 8, rest.as_secs());
             mem::write(ts + 8, 8, f);
@@ -176,7 +176,7 @@ fn leftover(ts: u64, deadline: Option<Duration>, start: Instant, fraction: u64) 
 
 /// select(nfds, readfds, writefds, exceptfds, timeval).
 pub fn select(n: u64, r: u64, w: u64, e: u64, tv: u64) -> i64 {
-    // SAFETY: timeval do convidado.
+    // SAFETY: the guest's timeval.
     let deadline = match unsafe { read_pair(tv, 1_000_000) } {
         Ok(p) => p,
         Err(e) => return e,
@@ -187,14 +187,14 @@ pub fn select(n: u64, r: u64, w: u64, e: u64, tv: u64) -> i64 {
     ret
 }
 
-/// pselect6: o sexto argumento é {ponteiro da máscara, tamanho}.
+/// pselect6: the sixth argument is {mask pointer, size}.
 pub fn pselect6(n: u64, r: u64, w: u64, e: u64, ts: u64, sig: u64) -> i64 {
-    // SAFETY: timespec do convidado.
+    // SAFETY: the guest's timespec.
     let deadline = match unsafe { read_pair(ts, 1_000_000_000) } {
         Ok(p) => p,
         Err(e) => return e,
     };
-    // SAFETY: struct de 16 bytes do convidado.
+    // SAFETY: the guest's 16-byte struct.
     let mask = if sig == 0 {
         0
     } else {
@@ -206,7 +206,7 @@ pub fn pselect6(n: u64, r: u64, w: u64, e: u64, ts: u64, sig: u64) -> i64 {
     ret
 }
 
-/// epoll_ctl(epfd, op, fd, event). `struct epoll_event` tem 12 bytes no x86-64.
+/// epoll_ctl(epfd, op, fd, event). `struct epoll_event` is 12 bytes on x86-64.
 pub fn epoll_ctl(epfd: u64, op: u64, fd: u64, ev: u64) -> i64 {
     const CTL_DEL: u64 = 2;
     if op != CTL_DEL && ev == 0 {
@@ -215,13 +215,13 @@ pub fn epoll_ctl(epfd: u64, op: u64, fd: u64, ev: u64) -> i64 {
     let data = if op == CTL_DEL {
         (0, 0)
     } else {
-        // SAFETY: struct epoll_event do convidado.
+        // SAFETY: the guest's struct epoll_event.
         unsafe { (mem::read(ev, 4) as u32, mem::read(ev + 4, 8)) }
     };
     wait::control(epfd, op, fd, data)
 }
 
-/// epoll_wait e epoll_pwait (`mask` 0 no primeiro).
+/// epoll_wait and epoll_pwait (`mask` 0 in the first).
 pub fn epoll_wait(epfd: u64, output: u64, max: u64, ms: u64, mask: u64) -> i64 {
     if max as i32 <= 0 {
         return -EINVAL;
@@ -238,7 +238,7 @@ pub fn epoll_wait(epfd: u64, output: u64, max: u64, ms: u64, mask: u64) -> i64 {
             Ok(Some(Ok(v))) => {
                 for (i, (events, data)) in v.iter().enumerate() {
                     let p = output + 12 * i as u64;
-                    // SAFETY: vetor de epoll_event do convidado com `max` posições.
+                    // SAFETY: the guest's epoll_event vector with `max` slots.
                     unsafe {
                         mem::write(p, 4, u64::from(*events));
                         mem::write(p + 4, 8, *data);

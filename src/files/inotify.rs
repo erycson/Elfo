@@ -1,7 +1,7 @@
-//! inotify: quem muda arquivos neste loader (qualquer processo da árvore) avisa aqui, e o aviso
-//! vai para a fila de cada instância que vigia o caminho. As vigias e as filas ficam na memória
-//! comum, então valem entre processos. Um processo só paga por isso depois de o primeiro
-//! `inotify_init` da árvore.
+//! inotify: whoever changes files in this loader (any process in the tree) reports here, and the notice
+//! goes to the queue of each instance watching the path. The watches and queues live in common
+//! memory, so they hold across processes. A process only pays for this after the first
+//! `inotify_init` in the tree.
 
 use crate::ram::common;
 use crate::sys::errno::*;
@@ -28,9 +28,9 @@ pub const IN_DONT_FOLLOW: u32 = 0x0200_0000;
 const IN_MASK_ADD: u32 = 0x2000_0000;
 pub const IN_ISDIR: u32 = 0x4000_0000;
 const IN_ONESHOT: u32 = 0x8000_0000;
-/// Os bits que escolhem eventos (o resto são opções).
+/// The bits that select events (the rest are options).
 const EVENTS: u32 = 0xfff;
-/// Eventos que também valem para o próprio objeto vigiado.
+/// Events that also apply to the watched object itself.
 const OWN: u32 = IN_ACCESS | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_OPEN;
 
 const QUEUE: usize = 65536;
@@ -42,12 +42,12 @@ const HEAD: usize = 16;
 struct Queue {
     written: u64,
     read: u64,
-    /// Início e tamanho do último evento ainda não lido (para juntar repetidos).
+    /// Start and size of the last event not yet read (to coalesce repeats).
     last: u64,
     last_len: u64,
     next_wd: i32,
     overflowed: u32,
-    /// (pid + 1, quantos descritores); o pid 0 guarda os a caminho por `SCM_RIGHTS`.
+    /// (pid + 1, how many descriptors); pid 0 holds those in flight via `SCM_RIGHTS`.
     owners: [(u64, u32); OWNERS],
     data: [u8; QUEUE],
 }
@@ -76,30 +76,30 @@ fn root() -> *mut u64 {
     common::watches_root()
 }
 
-/// Há alguma instância na árvore? Leitura sem a trava: só decide se vale olhar.
+/// Is there any instance in the tree? Read without the lock: it only decides whether it is worth looking.
 pub fn active() -> bool {
-    // SAFETY: campo do cabeçalho, lido de relance.
+    // SAFETY: header field, read in passing.
     unsafe { root().read_volatile() != 0 }
 }
 
 fn watches() -> &'static mut common::Vector {
     let p = root();
-    // SAFETY: campo do cabeçalho; zero é "ainda não criado". Com a trava tomada.
+    // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<common::Vector>()).expect("memoria comum");
+            *p = common::allocate(size_of::<common::Vector>()).expect("common memory");
         }
         &mut *(*p as *mut common::Vector)
     }
 }
 
 fn list() -> &'static mut [Watch] {
-    // SAFETY: o vetor é de `Watch`. Com a trava tomada.
+    // SAFETY: the vector is of `Watch`. With the lock held.
     unsafe { watches().slice::<Watch>() }
 }
 
 fn queue<'a>(f: u64) -> &'a mut Queue {
-    // SAFETY: a fila vive enquanto algum descritor a segura; com a trava tomada.
+    // SAFETY: the queue lives as long as some descriptor holds it; with the lock held.
     unsafe { &mut *(f as *mut Queue) }
 }
 
@@ -128,16 +128,16 @@ fn has_owners(f: &Queue) -> bool {
     f.owners.iter().any(|d| d.0 != 0 && d.1 > 0 && alive(d.0))
 }
 
-/// As instâncias que este processo tem abertas, uma por descritor.
+/// The instances this process has open, one per descriptor.
 static LOCAL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// No pai, logo depois do fork e ainda na trava: o filho herda os descritores.
+/// In the parent, right after fork and still under the lock: the child inherits the descriptors.
 pub fn to_child(child: u32) {
     if !active() {
         return;
     }
     let _t = common::lock();
-    let local = LOCAL.lock().expect("inotify locais").clone();
+    let local = LOCAL.lock().expect("local inotify").clone();
     for &f in &local {
         let q = queue(f);
         for d in q.owners.iter_mut().filter(|d| d.0 == u64::from(child) + 1) {
@@ -149,7 +149,7 @@ pub fn to_child(child: u32) {
     }
 }
 
-/// Uma instância (`inotify_init`) vista por este processo.
+/// An instance (`inotify_init`) as seen by this process.
 pub struct Inotify {
     f: u64,
 }
@@ -162,11 +162,11 @@ impl Inotify {
         q.next_wd = 1;
         count(q, self_pid(), true);
         watches();
-        LOCAL.lock().expect("inotify locais").push(f);
+        LOCAL.lock().expect("local inotify").push(f);
         Ok(Inotify { f })
     }
 
-    /// Para `SCM_RIGHTS`: o descritor fica a caminho (pid 0) até alguém recebê-lo.
+    /// For `SCM_RIGHTS`: the descriptor is in flight (pid 0) until someone receives it.
     pub fn in_flight(&self) -> u64 {
         let _t = common::lock();
         count(queue(self.f), 0, true);
@@ -178,7 +178,7 @@ impl Inotify {
         let q = queue(f);
         count(q, self_pid(), true);
         count(q, 0, false);
-        LOCAL.lock().expect("inotify locais").push(f);
+        LOCAL.lock().expect("local inotify").push(f);
         Inotify { f }
     }
 
@@ -226,7 +226,7 @@ impl Inotify {
         Ok(())
     }
 
-    /// Entrega os eventos inteiros que cabem em `buf`; 0 se não há nenhum.
+    /// Delivers the whole events that fit in `buf`; 0 if there are none.
     pub fn try_le(&self, buf: &mut [u8]) -> Option<i64> {
         let q = queue(self.f);
         if q.written == q.read {
@@ -270,7 +270,7 @@ impl Drop for Inotify {
     fn drop(&mut self) {
         let _t = common::lock();
         {
-            let mut l = LOCAL.lock().expect("inotify locais");
+            let mut l = LOCAL.lock().expect("local inotify");
             if let Some(i) = l.iter().position(|&f| f == self.f) {
                 l.remove(i);
             }
@@ -284,7 +284,7 @@ impl Drop for Inotify {
         let mut i = v.len();
         while i > 0 {
             i -= 1;
-            // SAFETY: o vetor é de `Watch`.
+            // SAFETY: the vector is of `Watch`.
             if unsafe { v.slice::<Watch>() }[i].queue == self.f {
                 v.remove::<Watch>(i);
             }
@@ -294,21 +294,21 @@ impl Drop for Inotify {
 }
 
 fn copy_of(q: &Queue, from: u64, dest: &mut [u8]) {
-    let ini = (from % QUEUE as u64) as usize;
-    let a = dest.len().min(QUEUE - ini);
-    dest[..a].copy_from_slice(&q.data[ini..ini + a]);
+    let start = (from % QUEUE as u64) as usize;
+    let a = dest.len().min(QUEUE - start);
+    dest[..a].copy_from_slice(&q.data[start..start + a]);
     let rest = dest.len() - a;
     dest[a..].copy_from_slice(&q.data[..rest]);
 }
 
-fn copy_for(q: &mut Queue, para: u64, src: &[u8]) {
-    let ini = (para % QUEUE as u64) as usize;
-    let a = src.len().min(QUEUE - ini);
-    q.data[ini..ini + a].copy_from_slice(&src[..a]);
+fn copy_for(q: &mut Queue, to: u64, src: &[u8]) {
+    let start = (to % QUEUE as u64) as usize;
+    let a = src.len().min(QUEUE - start);
+    q.data[start..start + a].copy_from_slice(&src[..a]);
     q.data[..src.len() - a].copy_from_slice(&src[a..]);
 }
 
-/// Põe um evento na fila: repetidos seguidos se juntam e a fila cheia vira `IN_Q_OVERFLOW`.
+/// Puts an event on the queue: consecutive repeats are coalesced and a full queue becomes `IN_Q_OVERFLOW`.
 fn put(q: &mut Queue, wd: i32, mask: u32, cookie: u32, name: &[u8]) {
     let len = if name.is_empty() {
         0
@@ -356,8 +356,8 @@ fn parent_and_name(path: &str) -> (&str, &str) {
 
 static COOKIE: AtomicU32 = AtomicU32::new(1);
 
-/// Entrega `bits` do objeto em `path` (`dir`: é um diretório) às vigias que o veem: as do
-/// próprio caminho, para os eventos que valem para ele, e as do diretório que o contém.
+/// Delivers `bits` of the object at `path` (`dir`: it is a directory) to the watches that see it: those of the
+/// path itself, for the events that apply to it, and those of the directory that contains it.
 pub fn event(bits: u32, path: &str, dir: bool) {
     if !active() {
         return;
@@ -387,8 +387,8 @@ pub fn event(bits: u32, path: &str, dir: bool) {
     }
 }
 
-/// O objeto em `path` foi apagado: `IN_DELETE` para o diretório, `IN_DELETE_SELF` e
-/// `IN_IGNORED` para quem o vigiava (que deixa de vigiar).
+/// The object at `path` was deleted: `IN_DELETE` for the directory, `IN_DELETE_SELF` and
+/// `IN_IGNORED` for whoever was watching it (which stops watching).
 pub fn deleted(path: &str, dir: bool) {
     if !active() {
         return;
@@ -410,16 +410,16 @@ pub fn deleted(path: &str, dir: bool) {
     }
 }
 
-/// `from` passou a se chamar `para`: `IN_MOVED_FROM` e `IN_MOVED_TO` com o mesmo cookie, e as
-/// vigias do objeto (e do que há dentro dele) o seguem.
-pub fn renamed(from: &str, para: &str, dir: bool) {
+/// `from` was renamed to `to`: `IN_MOVED_FROM` and `IN_MOVED_TO` with the same cookie, and the
+/// watches of the object (and of what is inside it) follow it.
+pub fn renamed(from: &str, to: &str, dir: bool) {
     if !active() {
         return;
     }
     let _t = common::lock();
     let cookie = (self_pid() << 16) ^ COOKIE.fetch_add(1, Ordering::Relaxed);
     let extra = if dir { IN_ISDIR } else { 0 };
-    for (path, bit) in [(from, IN_MOVED_FROM), (para, IN_MOVED_TO)] {
+    for (path, bit) in [(from, IN_MOVED_FROM), (to, IN_MOVED_TO)] {
         let (parent, name) = parent_and_name(path);
         for v in list().iter() {
             if v.mask & bit != 0 && v.path() == parent.as_bytes() {
@@ -438,7 +438,7 @@ pub fn renamed(from: &str, para: &str, dir: bool) {
         if rest.is_empty() && v.mask & IN_MOVE_SELF != 0 {
             put(queue(v.queue), v.wd, IN_MOVE_SELF | extra, 0, b"");
         }
-        let new = [para.as_bytes(), &rest].concat();
+        let new = [to.as_bytes(), &rest].concat();
         if new.len() <= PATH {
             v.path = [0; PATH];
             v.path[..new.len()].copy_from_slice(&new);

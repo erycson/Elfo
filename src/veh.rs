@@ -1,6 +1,6 @@
-//! Vectored Exception Handler: captura os int3 plantados por `rewrite` e
-//! executa a syscall ou o acesso fs: correspondente, depois retoma a execução.
-//! No x64 o Windows reporta `Rip` apontando para o próprio int3.
+//! Vectored Exception Handler: catches the int3s planted by `rewrite` and
+//! runs the matching syscall or fs: access, then resumes execution.
+//! On x64 Windows reports `Rip` pointing at the int3 itself.
 
 use crate::signals::{self, Info, delivery};
 use crate::sites::Sites;
@@ -32,38 +32,32 @@ const CONTINUE_EXECUTION: i32 = -1;
 static SITES: RwLock<Sites> = RwLock::new(Sites::new());
 static INSTALL: Once = Once::new();
 
-/// Acrescenta pontos reescritos (imagem ou região executável mapeada depois).
+/// Adds rewritten sites (image or executable region mapped later).
 pub fn add_sites(list: Vec<Instruction>) {
-    trace!("{} pontos reescritos", list.len());
-    SITES
-        .write()
-        .expect("tabela de sites envenenada")
-        .extend(list);
+    trace!("{} rewritten sites", list.len());
+    SITES.write().expect("sites table poisoned").extend(list);
 }
 
-/// Os bytes originais voltaram: o ponto deixa de existir.
+/// The original bytes are back: the site ceases to exist.
 pub fn remove_site(ip: u64) {
-    SITES
-        .write()
-        .expect("tabela de sites envenenada")
-        .remove(ip);
+    SITES.write().expect("sites table poisoned").remove(ip);
 }
 
-/// execve: os pontos da imagem antiga deixam de existir.
+/// execve: the old image's sites cease to exist.
 pub fn clear_sites() {
-    SITES.write().expect("tabela de sites envenenada").clear();
+    SITES.write().expect("sites table poisoned").clear();
 }
 
-/// Instala o handler (uma vez, antes de saltar para o convidado).
+/// Installs the handler (once, before jumping into the guest).
 pub fn install() {
     INSTALL.call_once(|| {
-        // SAFETY: o handler tem a assinatura exigida e vive durante todo o processo.
+        // SAFETY: the handler has the required signature and lives for the whole process.
         unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
     });
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
-    // SAFETY: o Windows passa ponteiros válidos durante a chamada do handler.
+    // SAFETY: Windows passes valid pointers for the duration of the handler call.
     let (code, ctx) = unsafe {
         (
             (*(*info).ExceptionRecord).ExceptionCode as u32,
@@ -71,7 +65,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         )
     };
     if code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR {
-        // SAFETY: nas falhas de acesso os parâmetros são o tipo e o endereço.
+        // SAFETY: on access faults the parameters are the type and the address.
         let (kind, addr) = unsafe {
             let e = &(*(*info).ExceptionRecord).ExceptionInformation;
             (e[0], e[1] as u64)
@@ -79,7 +73,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         {
             let _d = threads::enter();
             if let Some(step) = crate::mm::missing_rwx(addr, kind, ctx.Rip) {
-                // Escrita na própria página que executa: uma instrução com tudo liberado.
+                // Write to the very page that is executing: an instruction with everything unprotected.
                 if step {
                     ctx.EFlags |= 0x100;
                 }
@@ -96,7 +90,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         let (signal, code) = if code == EXCEPTION_IN_PAGE_ERROR || beyond {
             (signals::SIGBUS, 2)
         } else {
-            // 1 = nada mapeado, 2 = sem permissão.
+            // 1 = nothing mapped, 2 = no permission.
             (
                 signals::SIGSEGV,
                 if crate::mm::mapped(addr) { 2 } else { 1 },
@@ -111,10 +105,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code == EXCEPTION_SINGLE_STEP && threads::take_interruption() {
         ctx.EFlags &= !0x100;
         if threads::in_module(ctx.Rip) {
-            // Já em código do loader (um trampolim chamou): a volta confere a marca.
+            // Already in loader code (a trampoline called): the return checks the mark.
             delivery::mark(true);
         } else if crate::rewrite::em_stub(ctx.Rip) {
-            // No meio de um trampolim: anda mais uma instrução.
+            // In the middle of a trampoline: step one more instruction.
             ctx.EFlags |= 0x100;
             threads::new_interrupt();
         } else {
@@ -146,7 +140,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         SITES.read().ok().and_then(|s| s.get(ctx.Rip).copied())
     };
     if found.is_none() {
-        // Outra thread pode ter desfeito ou refeito o ponto entre o int3 e a busca.
+        // Another thread may have undone or redone the site between the int3 and the lookup.
         let _d = threads::enter();
         let has = || SITES.read().is_ok_and(|s| s.get(rip).is_some());
         if crate::mm::point_changed(rip, has) {
@@ -154,7 +148,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
     }
     let Some(site) = found else {
-        // int3 do próprio programa: o Linux informa o rip depois dele.
+        // The program's own int3: Linux reports the rip after it.
         if threads::in_module(rip) {
             return CONTINUE_SEARCH;
         }
@@ -168,25 +162,25 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             site.ip(),
             match site.code() {
                 Code::Syscall => "sys",
-                Code::Jmp_rel32_64 => "sinal",
+                Code::Jmp_rel32_64 => "signal",
                 _ => "fs",
             }
         );
     }
-    // Passo único ainda pendente num syscall: a flag não pode passar para o filho de um fork nem
-    // para a emulação. O sinal fica para a volta.
+    // Single-step still pending on a syscall: the flag must not pass to a fork's child nor
+    // to the emulation. The signal is left for the return.
     if site.code() == Code::Syscall && ctx.EFlags & 0x100 != 0 && threads::take_interruption() {
         ctx.EFlags &= !0x100;
         delivery::mark(true);
     }
     if let Err(e) = trap(ctx, &site) {
-        eprintln!("[loader] {e} (em 0x{:x})", site.ip());
+        eprintln!("[loader] {e} (at 0x{:x})", site.ip());
         std::process::exit(134);
     }
     CONTINUE_EXECUTION
 }
 
-/// Falha do próprio código do convidado: vira sinal. Falha do loader ou do Windows segue adiante.
+/// Fault in the guest's own code: becomes a signal. A loader or Windows fault goes on.
 fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
     if threads::in_module(ctx.Rip) {
         return CONTINUE_SEARCH;
@@ -198,10 +192,10 @@ fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
     CONTINUE_EXECUTION
 }
 
-/// Executa o efeito de um ponto reescrito e posiciona Rip logo após a instrução original.
+/// Runs the effect of a rewritten site and positions Rip right after the original instruction.
 fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     if ins.code() == Code::Jmp_rel32_64 {
-        // O ponto de entrega depois de um trampolim; o destino é onde a syscall recomeça.
+        // The delivery point after a trampoline; the destination is where the syscall restarts.
         let restart = (signals::nr_interrupted(), ins.near_branch64());
         ctx.Rip += 1;
         if delivery::take_mark() {
@@ -216,9 +210,9 @@ fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
         if nr == SYS_RT_SIGRETURN {
             let _d = threads::enter();
             delivery::do_return(ctx);
-            // A máscara reposta pode liberar mais sinais.
+            // The restored mask may release more signals.
             if signals::delivery() {
-                // `divert` lê os registradores do próprio contexto.
+                // `divert` reads the registers of the context itself.
                 delivery::divert_in_back(ctx);
             } else {
                 delivery::finish_return(ctx);
@@ -227,12 +221,12 @@ fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
         }
         let ret = match sys::thread_clone(ctx, ins.ip() + 2) {
             Some(r) => r,
-            // Precisa do rsp do convidado, que só o contexto tem.
+            // Needs the guest's rsp, which only the context has.
             None if nr == SYS_SIGALTSTACK => delivery::sigaltstack(ctx.Rdi, ctx.Rsi, ctx.Rsp),
             None => sys::dispatch(ctx),
         };
         if let Some(destination) = sys::detour(nr, ret) {
-            // O handler volta num contexto do loader, fora da pilha do convidado.
+            // The handler returns in a loader context, outside the guest's stack.
             (ctx.Rip, ctx.Rsp) = threads::context_host(destination);
             return Ok(());
         }
@@ -240,7 +234,7 @@ fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
         if stack != 0 {
             ctx.Rsp = stack;
         }
-        // Convenção do `syscall`: rcx recebe o rip de retorno e r11 as flags.
+        // `syscall` convention: rcx receives the return rip and r11 the flags.
         ctx.Rcx = ins.ip() + 2;
         ctx.R11 = u64::from(ctx.EFlags);
         ctx.Rax = ret as u64;

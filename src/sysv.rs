@@ -1,7 +1,7 @@
-//! IPC SysV: memória compartilhada, semáforos e filas de mensagens. O Windows não tem nada
-//! disso entre processos, então o registro (chave, id, objeto) e os próprios objetos ficam na
-//! memória comum da árvore. A memória compartilhada é um arquivo em RAM mapeado em cada
-//! processo; os semáforos e as filas esperam em laço curto, como o FIFO.
+//! SysV IPC: shared memory, semaphores and message queues. Windows has nothing
+//! of the kind between processes, so the registry (key, id, object) and the objects themselves live in
+//! the tree's common memory. Shared memory is a RAM file mapped into each
+//! process; semaphores and queues wait in a short loop, like the FIFO.
 
 use crate::files::fifo;
 use crate::mem;
@@ -23,7 +23,7 @@ const SEM_UNDO: i16 = 0x1000;
 const MSG_NOERROR: u64 = 0o10000;
 const MSG_EXCEPT: u64 = 0o20000;
 const PAGE: u64 = 4096;
-/// Limites do Linux (`SEMMSL`, `SEMOPM`, `MSGMAX`, `MSGMNB`, `SHMMNI`).
+/// Linux limits (`SEMMSL`, `SEMOPM`, `MSGMAX`, `MSGMNB`, `SHMMNI`).
 const SEMMSL: u64 = 32000;
 const SEMOPM: u64 = 500;
 const MSGMAX: u64 = 8192;
@@ -41,19 +41,19 @@ struct Ent {
     kind: u32,
     id: u32,
     key: i64,
-    /// Endereço do objeto: o arquivo em RAM, os semáforos ou a fila.
+    /// Address of the object: the RAM file, the semaphores or the queue.
     data: u64,
-    /// Tamanho do segmento ou quantidade de semáforos.
+    /// Size of the segment or number of semaphores.
     n: u64,
     mode: u32,
-    /// Removido com `IPC_RMID`, mas ainda com quem o usa (só a memória compartilhada).
+    /// Removed with `IPC_RMID`, but still attached by whoever uses it (shared memory only).
     dest: u32,
     creator: u32,
     last: u32,
     ctime: u64,
     atime: u64,
     dtime: u64,
-    /// O espaço de nomes de IPC a que pertence (0 = o do começo).
+    /// The IPC namespace it belongs to (0 = the initial one).
     ns: u32,
     _p: u32,
 }
@@ -61,14 +61,14 @@ struct Ent {
 #[repr(C)]
 struct Reg {
     next: u32,
-    /// Último espaço de nomes criado por `unshare`.
+    /// Last namespace created by `unshare`.
     next_ns: u32,
     entries: common::Vector,
     host: Name,
     domain: Name,
 }
 
-/// Nome do host ou do domínio; `defined == 0` é o padrão.
+/// Host or domain name; `defined == 0` is the default.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Name {
@@ -77,10 +77,10 @@ struct Name {
     b: [u8; 65],
 }
 
-/// O espaço de nomes de IPC deste processo; o filho herda.
+/// The IPC namespace of this process; the child inherits it.
 static IPC_NS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Hostname e domínio próprios deste processo, depois de `unshare(CLONE_NEWUTS)`.
+/// This process's own hostname and domain, after `unshare(CLONE_NEWUTS)`.
 static UTS_LOCAL: Mutex<Option<[Name; 2]>> = Mutex::new(None);
 
 fn ns() -> u32 {
@@ -100,7 +100,7 @@ struct Without {
 struct Queue {
     bytes: u64,
     qbytes: u64,
-    /// Endereços dos blocos de mensagem, do mais antigo ao mais novo.
+    /// Addresses of the message blocks, from oldest to newest.
     msgs: common::Vector,
     stime: u64,
     rtime: u64,
@@ -109,7 +109,7 @@ struct Queue {
     lrpid: u32,
 }
 
-/// Cabeçalho de uma mensagem; o texto vem logo depois.
+/// Header of a message; the text follows right after.
 #[repr(C)]
 struct Msg {
     kind: i64,
@@ -128,17 +128,17 @@ fn self_pid() -> u32 {
 
 fn reg() -> &'static mut Reg {
     let p = common::sysv_root();
-    // SAFETY: campo do cabeçalho; zero é "ainda não criado". Com a trava tomada.
+    // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<Reg>()).expect("memoria comum");
+            *p = common::allocate(size_of::<Reg>()).expect("common memory");
         }
         &mut *(*p as *mut Reg)
     }
 }
 
 fn entries() -> &'static mut [Ent] {
-    // SAFETY: o vetor é de Ent; vale até a próxima inserção ou remoção.
+    // SAFETY: the vector is of Ent; valid until the next insertion or removal.
     unsafe { reg().entries.slice::<Ent>() }
 }
 
@@ -154,7 +154,7 @@ fn remove(id: u32, kind: u32) {
     }
 }
 
-/// Memória compartilhada removida que ninguém mais usa vai embora.
+/// Removed shared memory that nobody uses anymore goes away.
 fn clear() {
     let dead: Vec<(u32, u64)> = entries()
         .iter()
@@ -167,7 +167,7 @@ fn clear() {
     }
 }
 
-/// `shmget`, `semget`, `msgget`: acha ou cria o objeto da chave.
+/// `shmget`, `semget`, `msgget`: finds or creates the key's object.
 fn get(
     kind: u32,
     key: i32,
@@ -223,10 +223,10 @@ fn get(
     i64::from(id)
 }
 
-/// Escreve o `ipc_perm` (48 bytes) no começo de `p`.
+/// Writes the `ipc_perm` (48 bytes) at the start of `p`.
 fn perm(p: &mut [u8], e: &Ent) {
     p[0..4].copy_from_slice(&(e.key as i32).to_le_bytes());
-    // uid, gid, cuid e cgid: o convidado é root.
+    // uid, gid, cuid and cgid: the guest is root.
     p[20..24].copy_from_slice(&(e.mode | if e.dest != 0 { 0o1000 } else { 0 }).to_le_bytes());
     p[24..26].copy_from_slice(&(e.id as u16).to_le_bytes());
 }
@@ -239,7 +239,7 @@ fn write_u32(p: &mut [u8], off: usize, v: u32) {
     p[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-// ---- memória compartilhada ----
+// ---- shared memory ----
 
 pub fn shmget(key: u64, size: u64, flags: u64) -> i64 {
     get(
@@ -300,7 +300,7 @@ pub fn shmctl(id: u64, cmd: u64, buf: u64) -> i64 {
             if buf == 0 {
                 return -EFAULT;
             }
-            // SAFETY: struct shmid64_ds de 112 bytes do convidado.
+            // SAFETY: the guest's 112-byte struct shmid64_ds.
             let p = unsafe { mem::slice_mut(buf, 112) };
             p.fill(0);
             perm(p, e);
@@ -317,7 +317,7 @@ pub fn shmctl(id: u64, cmd: u64, buf: u64) -> i64 {
             if buf == 0 {
                 return -EFAULT;
             }
-            // SAFETY: struct shmid64_ds do convidado; o modo fica em perm.mode.
+            // SAFETY: the guest's struct shmid64_ds; the mode is in perm.mode.
             e.mode = (unsafe { mem::read(buf + 20, 4) } & 0o777) as u32;
             e.ctime = now();
             0
@@ -328,16 +328,16 @@ pub fn shmctl(id: u64, cmd: u64, buf: u64) -> i64 {
             clear();
             0
         }
-        // SHM_LOCK e SHM_UNLOCK: a memória não vai para swap.
+        // SHM_LOCK and SHM_UNLOCK: memory does not go to swap.
         11 | 12 => 0,
         _ => -EINVAL,
     }
 }
 
-// ---- semáforos ----
+// ---- semaphores ----
 
 fn sems(e: &Ent) -> &'static mut [Without] {
-    // SAFETY: bloco de `n` semáforos, alocado em `semget`.
+    // SAFETY: block of `n` semaphores, allocated in `semget`.
     unsafe { std::slice::from_raw_parts_mut(e.data as *mut Without, e.n as usize) }
 }
 
@@ -362,7 +362,7 @@ fn bring_down_without(e: Ent) {
     remove(e.id, WITHOUT);
 }
 
-/// Os ajustes de `SEM_UNDO` deste processo: (id, semáforo, soma).
+/// This process's `SEM_UNDO` adjustments: (id, semaphore, sum).
 static UNDO: Mutex<Vec<(u32, u16, i32)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy)]
@@ -373,7 +373,7 @@ struct Op {
 }
 
 fn read_ops(sops: u64, n: u64) -> Vec<Op> {
-    // SAFETY: vetor de struct sembuf (6 bytes) do convidado.
+    // SAFETY: the guest's vector of struct sembuf (6 bytes).
     let b = unsafe { mem::slice(sops, n as usize * 6) };
     b.chunks_exact(6)
         .map(|c| Op {
@@ -384,7 +384,7 @@ fn read_ops(sops: u64, n: u64) -> Vec<Op> {
         .collect()
 }
 
-/// Tenta o conjunto de operações de uma vez: `Some` com o resultado, ou `None` se precisa esperar.
+/// Tries the set of operations at once: `Some` with the result, or `None` if it has to wait.
 fn try_ops(id: u64, ops: &[Op]) -> Option<i64> {
     let Some(e) = find(WITHOUT, id) else {
         return Some(-EIDRM);
@@ -420,7 +420,7 @@ fn try_ops(id: u64, ops: &[Op]) -> Option<i64> {
     for o in ops {
         s[usize::from(o.num)].pid = self_pid();
         if o.flg & SEM_UNDO != 0 {
-            let mut d = UNDO.lock().expect("desfaz");
+            let mut d = UNDO.lock().expect("undo");
             let adjustment = -i32::from(o.op);
             match d.iter_mut().find(|x| x.0 == e.id && x.1 == o.num) {
                 Some(x) => x.2 += adjustment,
@@ -446,7 +446,7 @@ pub fn semtimedop(id: u64, sops: u64, n: u64, ts: u64) -> i64 {
     let deadline = if ts == 0 {
         None
     } else {
-        // SAFETY: struct timespec do convidado.
+        // SAFETY: the guest's struct timespec.
         let (s, ns) = unsafe { (mem::read(ts, 8), mem::read(ts + 8, 8)) };
         if ns >= 1_000_000_000 {
             return -EINVAL;
@@ -461,7 +461,7 @@ pub fn semtimedop(id: u64, sops: u64, n: u64, ts: u64) -> i64 {
         if ops.iter().any(|o| u64::from(o.num) >= e.n) {
             return -EFBIG;
         }
-        // Quem espera aparece nas contagens de GETNCNT e GETZCNT.
+        // Whoever waits shows up in the GETNCNT and GETZCNT counts.
         let s = sems(e);
         for o in &ops {
             match o.op.cmp(&0) {
@@ -513,7 +513,7 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             if arg == 0 {
                 return -EFAULT;
             }
-            // SAFETY: struct semid64_ds de 104 bytes do convidado.
+            // SAFETY: the guest's 104-byte struct semid64_ds.
             let p = unsafe { mem::slice_mut(arg, 104) };
             p.fill(0);
             perm(p, &ec);
@@ -526,7 +526,7 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             if arg == 0 {
                 return -EFAULT;
             }
-            // SAFETY: struct semid64_ds do convidado.
+            // SAFETY: the guest's struct semid64_ds.
             e.mode = (unsafe { mem::read(arg + 20, 4) } & 0o777) as u32;
             e.ctime = now();
             0
@@ -539,7 +539,7 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             if arg == 0 {
                 return -EFAULT;
             }
-            // SAFETY: vetor de u16 com um valor por semáforo.
+            // SAFETY: vector of u16 with one value per semaphore.
             let p = unsafe { mem::slice_mut(arg, s.len() * 2) };
             for (x, c) in s.iter().zip(p.chunks_exact_mut(2)) {
                 c.copy_from_slice(&(x.val as u16).to_le_bytes());
@@ -553,9 +553,9 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             match item(s) {
                 Ok(x) => {
                     x.val = arg as u32;
-                    // O ajuste de SEM_UNDO deste semáforo deixa de valer.
+                    // This semaphore's SEM_UNDO adjustment stops applying.
                     UNDO.lock()
-                        .expect("desfaz")
+                        .expect("undo")
                         .retain(|d| !(d.0 == ec.id && u64::from(d.1) == num));
                     e.ctime = now();
                     0
@@ -567,7 +567,7 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             if arg == 0 {
                 return -EFAULT;
             }
-            // SAFETY: vetor de u16 com um valor por semáforo.
+            // SAFETY: vector of u16 with one value per semaphore.
             let p = unsafe { mem::slice(arg, s.len() * 2) };
             if p.chunks_exact(2)
                 .any(|c| u16::from_le_bytes([c[0], c[1]]) > 32767)
@@ -577,7 +577,7 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             for (x, c) in s.iter_mut().zip(p.chunks_exact(2)) {
                 x.val = u32::from(u16::from_le_bytes([c[0], c[1]]));
             }
-            UNDO.lock().expect("desfaz").retain(|d| d.0 != ec.id);
+            UNDO.lock().expect("undo").retain(|d| d.0 != ec.id);
             e.ctime = now();
             0
         }
@@ -585,9 +585,9 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
     }
 }
 
-/// Na saída do processo: desfaz o que `SEM_UNDO` marcou.
+/// On process exit: undoes what `SEM_UNDO` recorded.
 pub fn end() {
-    let d = std::mem::take(&mut *UNDO.lock().expect("desfaz"));
+    let d = std::mem::take(&mut *UNDO.lock().expect("undo"));
     if d.is_empty() {
         return;
     }
@@ -601,15 +601,15 @@ pub fn end() {
     }
 }
 
-/// No filho do fork os ajustes do pai não valem.
+/// In the fork's child the parent's adjustments do not apply.
 pub fn in_child() {
-    UNDO.lock().expect("desfaz").clear();
+    UNDO.lock().expect("undo").clear();
 }
 
-// ---- filas de mensagens ----
+// ---- message queues ----
 
 fn queue(e: &Ent) -> &'static mut Queue {
-    // SAFETY: bloco alocado em `msgget`.
+    // SAFETY: block allocated in `msgget`.
     unsafe { &mut *(e.data as *mut Queue) }
 }
 
@@ -621,7 +621,7 @@ pub fn msgget(key: u64, flags: u64) -> i64 {
         |_| Ok(()),
         || {
             let a = common::allocate(size_of::<Queue>()).ok_or(-ENOMEM)?;
-            // SAFETY: bloco zerado, recém-alocado.
+            // SAFETY: zeroed, freshly allocated block.
             let f = unsafe { &mut *(a as *mut Queue) };
             f.qbytes = MSGMNB;
             f.ctime = now();
@@ -632,9 +632,9 @@ pub fn msgget(key: u64, flags: u64) -> i64 {
 
 fn bring_down_queue(e: Ent) {
     let f = queue(&e);
-    // SAFETY: o vetor é de endereços de mensagens.
+    // SAFETY: the vector is of message addresses.
     for &m in unsafe { f.msgs.slice::<u64>() }.iter() {
-        // SAFETY: bloco de mensagem vivo.
+        // SAFETY: live message block.
         let len = unsafe { (*(m as *const Msg)).len } as usize;
         common::release(m, size_of::<Msg>() + len);
     }
@@ -650,12 +650,12 @@ pub fn msgsnd(id: u64, msgp: u64, size: u64, flags: u64) -> i64 {
     if msgp == 0 {
         return -EFAULT;
     }
-    // SAFETY: struct msgbuf do convidado: tipo e `size` bytes de texto.
+    // SAFETY: the guest's struct msgbuf: type and `size` bytes of text.
     let kind = unsafe { mem::read(msgp, 8) } as i64;
     if kind <= 0 {
         return -EINVAL;
     }
-    // SAFETY: o texto vem logo depois do tipo.
+    // SAFETY: the text follows right after the type.
     let text = unsafe { mem::slice(msgp + 8, size as usize) };
     fifo::wait(flags & IPC_NOWAIT != 0, || {
         let Some(e) = find(MSG, id) else {
@@ -668,7 +668,7 @@ pub fn msgsnd(id: u64, msgp: u64, size: u64, flags: u64) -> i64 {
         let Some(m) = common::allocate(size_of::<Msg>() + size as usize) else {
             return Some(-ENOMEM);
         };
-        // SAFETY: bloco recém-alocado com espaço para o cabeçalho e o texto.
+        // SAFETY: freshly allocated block with room for the header and the text.
         unsafe {
             (*(m as *mut Msg)).kind = kind;
             (*(m as *mut Msg)).len = size;
@@ -695,10 +695,10 @@ pub fn msgrcv(id: u64, msgp: u64, size: u64, kind: u64, flags: u64) -> i64 {
             return Some(-EIDRM);
         };
         let f = queue(e);
-        // SAFETY: o vetor é de endereços de mensagens.
+        // SAFETY: the vector is of message addresses.
         let list = unsafe { f.msgs.slice::<u64>() };
         let type_of = |a: u64| {
-            // SAFETY: bloco de mensagem vivo.
+            // SAFETY: live message block.
             unsafe { (*(a as *const Msg)).kind }
         };
         let chosen = if kind == 0 {
@@ -710,7 +710,7 @@ pub fn msgrcv(id: u64, msgp: u64, size: u64, kind: u64, flags: u64) -> i64 {
                 list.iter().position(|&a| type_of(a) == kind)
             }
         } else {
-            // O menor tipo que não passe de |tipo|; o mais antigo desempata.
+            // The smallest type not exceeding |type|; the oldest breaks ties.
             let mut best: Option<usize> = None;
             for (i, &a) in list.iter().enumerate() {
                 let t = type_of(a);
@@ -728,13 +728,13 @@ pub fn msgrcv(id: u64, msgp: u64, size: u64, kind: u64, flags: u64) -> i64 {
             };
         };
         let m = list[i];
-        // SAFETY: bloco de mensagem vivo.
+        // SAFETY: live message block.
         let (t, len) = unsafe { ((*(m as *const Msg)).kind, (*(m as *const Msg)).len) };
         if len > size && flags & MSG_NOERROR == 0 {
             return Some(-E2BIG);
         }
         let n = len.min(size);
-        // SAFETY: o convidado deu espaço para o tipo e `size` bytes.
+        // SAFETY: the guest provided room for the type and `size` bytes.
         unsafe {
             mem::write(msgp, 8, t as u64);
             mem::slice_mut(msgp + 8, n as usize)
@@ -765,7 +765,7 @@ pub fn msgctl(id: u64, cmd: u64, buf: u64) -> i64 {
             if buf == 0 {
                 return -EFAULT;
             }
-            // SAFETY: struct msqid64_ds de 120 bytes do convidado.
+            // SAFETY: the guest's 120-byte struct msqid64_ds.
             let p = unsafe { mem::slice_mut(buf, 120) };
             p.fill(0);
             perm(p, &ec);
@@ -783,7 +783,7 @@ pub fn msgctl(id: u64, cmd: u64, buf: u64) -> i64 {
             if buf == 0 {
                 return -EFAULT;
             }
-            // SAFETY: struct msqid64_ds do convidado.
+            // SAFETY: the guest's struct msqid64_ds.
             let (mode, q) = unsafe { (mem::read(buf + 20, 4), mem::read(buf + 88, 8)) };
             e.mode = (mode & 0o777) as u32;
             f.qbytes = q;
@@ -794,39 +794,39 @@ pub fn msgctl(id: u64, cmd: u64, buf: u64) -> i64 {
     }
 }
 
-// ---- filas de mensagens POSIX ----
+// ---- POSIX message queues ----
 
 const NAME_MQ: usize = 256;
 
 #[repr(C)]
 struct Mq {
-    /// Descritores abertos em todos os processos (e a caminho por `SCM_RIGHTS`).
+    /// Descriptors open in all processes (and in flight via `SCM_RIGHTS`).
     refs: u32,
-    /// Sem nome: some quando o último descritor fechar.
+    /// Nameless: goes away when the last descriptor closes.
     removida: u32,
     maxmsg: u64,
     msgsize: u64,
-    /// Blocos de mensagem (prioridade no tipo), da maior prioridade para a menor.
+    /// Message blocks (priority in the type), from highest priority to lowest.
     msgs: common::Vector,
-    /// Quem pediu `mq_notify` (pid 0 = ninguém) e o sinal (0 = `SIGEV_NONE`).
+    /// Whoever requested `mq_notify` (pid 0 = nobody) and the signal (0 = `SIGEV_NONE`).
     warn_pid: u32,
     warn_signal: u32,
-    /// `SIGEV_THREAD`: 1 registrado, 2 disparado e ainda não entregue (o aviso é uma mensagem de
-    /// 32 bytes num soquete netlink do convidado, como no kernel).
+    /// `SIGEV_THREAD`: 1 registered, 2 fired and not yet delivered (the notification is a message of
+    /// 32 bytes on a guest netlink socket, as in the kernel).
     warn_thread: u32,
     warn_fd: u32,
     cookie: [u8; 32],
-    /// Quantos processos esperam em `mq_receive`.
+    /// How many processes are waiting in `mq_receive`.
     waiting: u32,
     name_len: u32,
     name: [u8; NAME_MQ],
 }
 
-/// As filas que este processo tem abertas, uma entrada por descritor.
+/// The queues this process has open, one entry per descriptor.
 static MQ_LOCAL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 fn mq(a: u64) -> &'static mut Mq {
-    // SAFETY: bloco alocado em `open`, vivo enquanto `refs > 0` ou com nome.
+    // SAFETY: block allocated in `open`, alive while `refs > 0` or named.
     unsafe { &mut *(a as *mut Mq) }
 }
 
@@ -836,9 +836,9 @@ fn name_mq(m: &Mq) -> &[u8] {
 
 fn delete_mq(a: u64) {
     let m = mq(a);
-    // SAFETY: o vetor é de endereços de mensagens.
+    // SAFETY: the vector is of message addresses.
     for &b in unsafe { m.msgs.slice::<u64>() }.iter() {
-        // SAFETY: bloco de mensagem vivo.
+        // SAFETY: live message block.
         let len = unsafe { (*(b as *const Msg)).len } as usize;
         common::release(b, size_of::<Msg>() + len);
     }
@@ -846,14 +846,14 @@ fn delete_mq(a: u64) {
     common::release(a, size_of::<Mq>());
 }
 
-/// O descritor de uma fila POSIX: a fila fica na memória comum.
+/// The descriptor of a POSIX queue: the queue lives in common memory.
 pub struct QueueMq {
     q: u64,
     pub read: bool,
     pub write: bool,
 }
 
-/// `mq_open`: `attr` é o `struct mq_attr` do convidado (0 = padrão).
+/// `mq_open`: `attr` is the guest's `struct mq_attr` (0 = default).
 pub fn mq_open(name: &str, oflag: u64, attr: u64) -> Result<QueueMq, i64> {
     const O_CREAT: u64 = 0o100;
     const O_EXCL: u64 = 0o200;
@@ -882,7 +882,7 @@ pub fn mq_open(name: &str, oflag: u64, attr: u64) -> Result<QueueMq, i64> {
         let (maxmsg, msgsize) = if attr == 0 {
             (10, 8192)
         } else {
-            // SAFETY: struct mq_attr do convidado: flags, maxmsg, msgsize, curmsgs.
+            // SAFETY: the guest's struct mq_attr: flags, maxmsg, msgsize, curmsgs.
             unsafe { (mem::read(attr + 8, 8), mem::read(attr + 16, 8)) }
         };
         if maxmsg == 0 || maxmsg > 65536 || msgsize == 0 || msgsize > 1 << 24 {
@@ -923,7 +923,7 @@ pub fn mq_open(name: &str, oflag: u64, attr: u64) -> Result<QueueMq, i64> {
         q
     };
     mq(q).refs += 1;
-    MQ_LOCAL.lock().expect("mq locais").push(q);
+    MQ_LOCAL.lock().expect("local mqs").push(q);
     let acc = oflag & 3;
     Ok(QueueMq {
         q,
@@ -932,12 +932,12 @@ pub fn mq_open(name: &str, oflag: u64, attr: u64) -> Result<QueueMq, i64> {
     })
 }
 
-/// O prazo absoluto (relógio de parede) de `mq_timed*`, como instante.
+/// The absolute deadline (wall clock) of `mq_timed*`, as an instant.
 fn deadline_abs(ts: u64) -> Result<Option<Instant>, i64> {
     if ts == 0 {
         return Ok(None);
     }
-    // SAFETY: struct timespec do convidado.
+    // SAFETY: the guest's struct timespec.
     let (s, ns) = unsafe { (mem::read(ts, 8), mem::read(ts + 8, 8)) };
     if ns >= 1_000_000_000 {
         return Err(-EINVAL);
@@ -949,7 +949,7 @@ fn deadline_abs(ts: u64) -> Result<Option<Instant>, i64> {
     Ok(Some(Instant::now() + target.saturating_sub(now)))
 }
 
-/// Cancela o pedido de aviso; o thread do `SIGEV_THREAD` é liberado com o cookie "removido".
+/// Cancels the notification request; the `SIGEV_THREAD` thread is released with the "removed" cookie.
 fn undo_warning(m: &mut Mq) {
     if m.warn_thread == 1 {
         m.cookie[31] = NOTIFY_REMOVED;
@@ -963,7 +963,7 @@ fn undo_warning(m: &mut Mq) {
 const NOTIFY_WOKENUP: u8 = 1;
 const NOTIFY_REMOVED: u8 = 2;
 
-/// Entrega o cookie de `SIGEV_THREAD` ao soquete netlink do convidado (neste processo).
+/// Delivers the `SIGEV_THREAD` cookie to the guest's netlink socket (in this process).
 fn delivery_cookie(m: &mut Mq) {
     m.warn_thread = 0;
     m.warn_pid = 0;
@@ -973,10 +973,10 @@ fn delivery_cookie(m: &mut Mq) {
     }
 }
 
-/// Neste processo: entrega os avisos de `SIGEV_THREAD` que outro processo disparou.
+/// In this process: delivers the `SIGEV_THREAD` notifications that another process fired.
 pub fn delivery_warnings_mq() {
     let _t = common::lock();
-    let local: Vec<u64> = MQ_LOCAL.lock().expect("mutex de filas").clone();
+    let local: Vec<u64> = MQ_LOCAL.lock().expect("queue mutex").clone();
     for q in local {
         let m = mq(q);
         if m.warn_thread == 2 && m.warn_pid == self_pid() {
@@ -1008,7 +1008,7 @@ fn warn(m: &mut Mq) {
 }
 
 impl QueueMq {
-    /// (pode ler, pode escrever) para o poll.
+    /// (can read, can write) for poll.
     pub fn ready(&self) -> (bool, bool) {
         let _t = common::lock();
         let m = mq(self.q);
@@ -1032,7 +1032,7 @@ impl QueueMq {
                 return -EMSGSIZE;
             }
         }
-        // SAFETY: `len` bytes de mensagem do convidado.
+        // SAFETY: `len` bytes of the guest's message.
         let text = unsafe { mem::slice(msg, len as usize) };
         let mut first = true;
         fifo::wait(without_wait, || {
@@ -1047,15 +1047,15 @@ impl QueueMq {
             let Some(b) = common::allocate(size_of::<Msg>() + len as usize) else {
                 return Some(-ENOMEM);
             };
-            // SAFETY: bloco recém-alocado com espaço para o cabeçalho e o texto.
+            // SAFETY: freshly allocated block with room for the header and the text.
             unsafe {
                 (*(b as *mut Msg)).kind = prio as i64;
                 (*(b as *mut Msg)).len = len;
                 mem::slice_mut(b + size_of::<Msg>() as u64, len as usize).copy_from_slice(text);
             }
-            // SAFETY: o vetor é de endereços de mensagens.
+            // SAFETY: the vector is of message addresses.
             let list = unsafe { m.msgs.slice::<u64>() };
-            // SAFETY: blocos de mensagem vivos.
+            // SAFETY: live message blocks.
             let pos = list
                 .iter()
                 .position(|&x| unsafe { (*(x as *const Msg)).kind } < prio as i64)
@@ -1097,10 +1097,10 @@ impl QueueMq {
                 first = false;
                 return None;
             }
-            // SAFETY: o vetor é de endereços de mensagens.
+            // SAFETY: the vector is of message addresses.
             let b = unsafe { m.msgs.slice::<u64>() }[0];
             m.msgs.remove::<u64>(0);
-            // SAFETY: bloco de mensagem vivo; o convidado deu `size >= msgsize` bytes.
+            // SAFETY: live message block; the guest provided `size >= msgsize` bytes.
             unsafe {
                 let (p, len) = ((*(b as *const Msg)).kind, (*(b as *const Msg)).len);
                 mem::slice_mut(buf, len as usize)
@@ -1118,7 +1118,7 @@ impl QueueMq {
         r
     }
 
-    /// `mq_notify`: `sev` é o `struct sigevent` do convidado (0 desfaz o pedido).
+    /// `mq_notify`: `sev` is the guest's `struct sigevent` (0 cancels the request).
     pub fn notify(&self, sev: u64) -> i64 {
         let _t = common::lock();
         let m = mq(self.q);
@@ -1128,16 +1128,16 @@ impl QueueMq {
             }
             return 0;
         }
-        // SAFETY: struct sigevent do convidado: signo em 8 e notify em 12.
+        // SAFETY: the guest's struct sigevent: signo at 8 and notify at 12.
         let (signo, como) =
             unsafe { (mem::read(sev + 8, 4) as u32, mem::read(sev + 12, 4) as u32) };
         let signal = match como {
-            // SIGEV_SIGNAL e SIGEV_NONE.
+            // SIGEV_SIGNAL and SIGEV_NONE.
             0 if signo == 0 || signo > 64 => return -EINVAL,
             0 => signo,
             1 => 0,
-            // SIGEV_THREAD: o signo é o descritor de um soquete netlink e o valor aponta para o
-            // cookie de 32 bytes que o aviso devolve.
+            // SIGEV_THREAD: the signo is the descriptor of a netlink socket and the value points to the
+            // 32-byte cookie that the notification returns.
             2 => 0,
             _ => return -ENOSYS,
         };
@@ -1146,7 +1146,7 @@ impl QueueMq {
         }
         m.warn_thread = 0;
         if como == 2 {
-            // SAFETY: sigev_value.sival_ptr no início do struct, apontando para 32 bytes.
+            // SAFETY: sigev_value.sival_ptr at the start of the struct, pointing to 32 bytes.
             let ptr = unsafe { mem::read(sev, 8) };
             if crate::files::socket(u64::from(signo)).is_none() {
                 return -EBADF;
@@ -1154,7 +1154,7 @@ impl QueueMq {
             if ptr == 0 {
                 return -EFAULT;
             }
-            // SAFETY: cookie de 32 bytes do convidado.
+            // SAFETY: the guest's 32-byte cookie.
             m.cookie.copy_from_slice(unsafe { mem::slice(ptr, 32) });
             m.warn_thread = 1;
             m.warn_fd = signo;
@@ -1164,7 +1164,7 @@ impl QueueMq {
         0
     }
 
-    /// `mq_getsetattr`: devolve os atributos em `stale`; só `mq_flags` muda.
+    /// `mq_getsetattr`: returns the attributes in `stale`; only `mq_flags` changes.
     pub fn attributes(
         &self,
         new: u64,
@@ -1175,7 +1175,7 @@ impl QueueMq {
         let _t = common::lock();
         let m = mq(self.q);
         if stale != 0 {
-            // SAFETY: struct mq_attr de 64 bytes do convidado.
+            // SAFETY: the guest's 64-byte struct mq_attr.
             let p = unsafe { mem::slice_mut(stale, 64) };
             p.fill(0);
             write_u64(
@@ -1192,23 +1192,23 @@ impl QueueMq {
             write_u64(p, 24, m.msgs.len() as u64);
         }
         if new != 0 {
-            // SAFETY: struct mq_attr do convidado.
+            // SAFETY: the guest's struct mq_attr.
             let flags = unsafe { mem::read(new, 8) };
             without_wait.store(flags & 0o4000 != 0, Relaxed);
         }
         0
     }
 
-    /// Para `SCM_RIGHTS`: o descritor a caminho segura a fila.
+    /// For `SCM_RIGHTS`: the descriptor in flight holds the queue.
     pub fn in_flight(&self) -> u64 {
         let _t = common::lock();
         mq(self.q).refs += 1;
         self.q
     }
 
-    /// O descritor que chegou: fica com a referência que estava a caminho.
+    /// The descriptor that arrived: takes over the reference that was in flight.
     pub fn arrived(q: u64, read: bool, write: bool) -> QueueMq {
-        MQ_LOCAL.lock().expect("mq locais").push(q);
+        MQ_LOCAL.lock().expect("local mqs").push(q);
         QueueMq { q, read, write }
     }
 }
@@ -1217,7 +1217,7 @@ impl Drop for QueueMq {
     fn drop(&mut self) {
         let _t = common::lock();
         {
-            let mut l = MQ_LOCAL.lock().expect("mq locais");
+            let mut l = MQ_LOCAL.lock().expect("local mqs");
             if let Some(i) = l.iter().position(|&q| q == self.q) {
                 l.remove(i);
             }
@@ -1234,7 +1234,7 @@ impl Drop for QueueMq {
     }
 }
 
-/// `mq_unlink`: tira o nome; a fila some quando o último descritor fechar.
+/// `mq_unlink`: removes the name; the queue goes away when the last descriptor closes.
 pub fn mq_unlink(name: &str) -> i64 {
     let _t = common::lock();
     let Some(i) = entries().iter().position(|e| {
@@ -1255,15 +1255,15 @@ pub fn mq_unlink(name: &str) -> i64 {
     0
 }
 
-/// No pai, logo depois do fork: o filho herda os descritores de fila abertos.
+/// In the parent, right after the fork: the child inherits the open queue descriptors.
 pub fn to_child(_child: u32) {
     let _t = common::lock();
-    for &q in MQ_LOCAL.lock().expect("mq locais").iter() {
+    for &q in MQ_LOCAL.lock().expect("local mqs").iter() {
         mq(q).refs += 1;
     }
 }
 
-// ---- nomes do sistema e espaços de nomes ----
+// ---- system names and namespaces ----
 
 const CLONE_FS: u64 = 0x200;
 const CLONE_FILES: u64 = 0x400;
@@ -1283,7 +1283,7 @@ fn name_of(n: &Name, default: &str) -> String {
     String::from_utf8_lossy(&n.b[..n.len as usize]).into_owned()
 }
 
-/// O hostname (`domain == false`) ou o nome de domínio, como o `uname` os mostra.
+/// The hostname (`domain == false`) or the domain name, as `uname` shows them.
 pub fn uts(domain: bool) -> String {
     let i = usize::from(domain);
     let default = if domain { "(none)" } else { "elfo" };
@@ -1295,7 +1295,7 @@ pub fn uts(domain: bool) -> String {
     name_of(if domain { &r.domain } else { &r.host }, default)
 }
 
-/// `sethostname` e `setdomainname`.
+/// `sethostname` and `setdomainname`.
 pub fn define_uts(domain: bool, name: u64, len: u64) -> i64 {
     if len > 64 {
         return -EINVAL;
@@ -1308,7 +1308,7 @@ pub fn define_uts(domain: bool, name: u64, len: u64) -> i64 {
         len: len as u32,
         b: [0; 65],
     };
-    // SAFETY: `len` bytes do convidado.
+    // SAFETY: `len` bytes of the guest.
     n.b[..len as usize].copy_from_slice(unsafe { mem::slice(name, len as usize) });
     let i = usize::from(domain);
     if let Some(l) = UTS_LOCAL.lock().expect("uts").as_mut() {
@@ -1321,7 +1321,7 @@ pub fn define_uts(domain: bool, name: u64, len: u64) -> i64 {
     0
 }
 
-/// `unshare`: o que o Windows não separa, o loader separa por conta própria.
+/// `unshare`: what Windows does not separate, the loader separates on its own.
 pub fn unshare(flags: u64) -> i64 {
     let known = CLONE_FS
         | CLONE_FILES
@@ -1336,7 +1336,7 @@ pub fn unshare(flags: u64) -> i64 {
     if flags & !known != 0 {
         return -EINVAL;
     }
-    // Sem como dar ao processo uma numeração de pids ou uma pilha de rede só dele.
+    // No way to give the process its own pid numbering or network stack.
     if flags & (CLONE_NEWPID | CLONE_NEWNET) != 0 {
         return -EPERM;
     }
@@ -1349,7 +1349,7 @@ pub fn unshare(flags: u64) -> i64 {
         let r = reg();
         r.next_ns += 1;
         IPC_NS.store(r.next_ns, std::sync::atomic::Ordering::Relaxed);
-        UNDO.lock().expect("desfaz").clear();
+        UNDO.lock().expect("undo").clear();
     }
     0
 }

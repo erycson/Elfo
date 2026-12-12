@@ -1,7 +1,7 @@
-//! Interfaces de rede para o convidado: `AF_NETLINK` (NETLINK_ROUTE) e os ioctls `SIOCGIF*`.
+//! Network interfaces for the guest: `AF_NETLINK` (NETLINK_ROUTE) and the `SIOCGIF*` ioctls.
 //!
-//! O convidado vê o que um Linux mostraria: `lo` com índice 1 e as placas ativas do host como
-//! `eth0`, `eth1`... Os nomes e índices do Windows não aparecem.
+//! The guest sees what Linux would show: `lo` with index 1 and the host's active adapters as
+//! `eth0`, `eth1`... The Windows names and indices do not appear.
 
 use std::ffi::c_void;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -40,7 +40,7 @@ fn broadcast(a: [u8; 4], prefix: u8) -> [u8; 4] {
     (u32::from_be_bytes(a) | !m).to_be_bytes()
 }
 
-/// As interfaces como o Linux as numeraria: `lo` primeiro, depois as placas ativas.
+/// The interfaces as Linux would number them: `lo` first, then the active adapters.
 pub fn interfaces() -> Vec<Interface> {
     let mut v = vec![Interface {
         name: "lo".into(),
@@ -56,7 +56,7 @@ pub fn interfaces() -> Vec<Interface> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     for _ in 0..4 {
         buf.resize(size as usize / 8 + 1, 0);
-        // SAFETY: buffer de `size` bytes alinhado em 8.
+        // SAFETY: buffer of `size` bytes aligned to 8.
         let r = unsafe {
             GetAdaptersAddresses(
                 0,
@@ -75,12 +75,12 @@ pub fn interfaces() -> Vec<Interface> {
     }
     let mut p = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     let mut n = 0;
-    // SAFETY: lista encadeada preenchida por GetAdaptersAddresses dentro de `buf`.
+    // SAFETY: linked list filled in by GetAdaptersAddresses inside `buf`.
     unsafe {
         while !p.is_null() {
             let a = &*p;
             p = a.Next;
-            // 24 = loopback de software, 131 = túnel; 1 = operacional.
+            // 24 = software loopback, 131 = tunnel; 1 = operational.
             if a.OperStatus != 1 || a.IfType == 24 || a.IfType == 131 {
                 continue;
             }
@@ -129,7 +129,7 @@ const RTM_GETADDR: u16 = 22;
 const RTM_GETROUTE: u16 = 26;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_DUMP: u16 = 0x300;
-/// Cada datagrama de resposta cabe no buffer que os programas costumam usar.
+/// Each reply datagram fits in the buffer programs usually use.
 const MAX_RESPONSE: usize = 3800;
 
 fn align(n: usize) -> usize {
@@ -189,7 +189,7 @@ fn new_address(i: &Interface, family: u8, end: &[u8], prefix: u8, seq: u32, pid:
     message(RTM_NEWADDR, NLM_F_MULTI, seq, pid, &c)
 }
 
-/// Junta mensagens em datagramas que cabem no buffer do leitor.
+/// Packs messages into datagrams that fit in the reader's buffer.
 fn pack(msgs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let mut output: Vec<Vec<u8>> = Vec::new();
     for m in msgs {
@@ -221,7 +221,7 @@ fn find_attribute(mut a: &[u8], kind: u16) -> Option<&[u8]> {
     None
 }
 
-/// Responde ao que um programa escreveu num socket NETLINK_ROUTE; cada item é um datagrama.
+/// Answers what a program wrote to a NETLINK_ROUTE socket; each item is a datagram.
 pub fn reply(request: &[u8], pid: u32) -> Vec<Vec<u8>> {
     let all = interfaces();
     let mut output = Vec::new();
@@ -276,7 +276,7 @@ pub fn reply(request: &[u8], pid: u32) -> Vec<Vec<u8>> {
                     }
                 }
             }
-            // Sem tabela de rotas: o despejo vem vazio.
+            // No routing table: the dump comes back empty.
             RTM_GETROUTE if dump => {}
             _ => {
                 output.push(error(seq, pid, 95, m));
@@ -297,7 +297,7 @@ pub fn reply(request: &[u8], pid: u32) -> Vec<Vec<u8>> {
     output
 }
 
-/// `sockaddr_nl` com o pid dado.
+/// `sockaddr_nl` with the given pid.
 pub fn address(pid: u32) -> Vec<u8> {
     let mut e = AF_NETLINK.to_le_bytes().to_vec();
     e.extend_from_slice(&[0, 0]);
@@ -347,7 +347,7 @@ fn sockaddr_in(a: [u8; 4]) -> [u8; 16] {
     s
 }
 
-/// Os `SIOCGIF*` sobre a memória do convidado em `arg`. Devolve 0 ou -errno.
+/// The `SIOCGIF*` ioctls over guest memory at `arg`. Returns 0 or -errno.
 pub fn ioctl(request: u64, arg: u64) -> i64 {
     use crate::mem;
     const ENODEV: i64 = 19;
@@ -359,7 +359,7 @@ pub fn ioctl(request: u64, arg: u64) -> i64 {
     let all = interfaces();
     if request == SIOCGIFCONF {
         // struct ifconf { int ifc_len; char *ifc_buf; }
-        // SAFETY: estrutura do convidado.
+        // SAFETY: guest structure.
         let (cap, buf) = unsafe { (mem::read(arg, 4) as i32, mem::read(arg + 8, 8)) };
         let mut written = 0usize;
         for i in &all {
@@ -369,7 +369,7 @@ pub fn ioctl(request: u64, arg: u64) -> i64 {
                     let n = i.name.len().min(15);
                     r[..n].copy_from_slice(&i.name.as_bytes()[..n]);
                     r[16..32].copy_from_slice(&sockaddr_in(*a));
-                    // SAFETY: o convidado deu `cap` bytes em `buf`.
+                    // SAFETY: the guest gave `cap` bytes in `buf`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             r.as_ptr(),
@@ -383,11 +383,11 @@ pub fn ioctl(request: u64, arg: u64) -> i64 {
                 }
             }
         }
-        // SAFETY: campo do convidado.
+        // SAFETY: guest field.
         unsafe { mem::write(arg, 4, written as u64) };
         return 0;
     }
-    // SAFETY: struct ifreq do convidado, 40 bytes.
+    // SAFETY: guest struct ifreq, 40 bytes.
     let req = unsafe { mem::slice(arg, SIZE_IFREQ) }.to_vec();
     let found = if request == SIOCGIFNAME {
         let ix = i32::from_le_bytes(req[16..20].try_into().expect("4 bytes"));
@@ -402,7 +402,7 @@ pub fn ioctl(request: u64, arg: u64) -> i64 {
     match request {
         SIOCGIFNAME => {
             let n = i.name.len().min(15);
-            // SAFETY: nome no começo do ifreq.
+            // SAFETY: name at the start of the ifreq.
             unsafe {
                 std::ptr::copy_nonoverlapping(i.name.as_ptr(), arg as *mut u8, n);
                 *((arg as usize + n) as *mut u8) = 0;
@@ -432,7 +432,7 @@ pub fn ioctl(request: u64, arg: u64) -> i64 {
         }
         _ => return -25,
     }
-    // SAFETY: a união do ifreq começa 16 bytes depois do nome.
+    // SAFETY: the ifreq union starts 16 bytes after the name.
     unsafe { std::ptr::copy_nonoverlapping(output.as_ptr(), (arg + 16) as *mut u8, 24) };
     0
 }
@@ -453,7 +453,7 @@ mod tests {
         let request = message(RTM_GETLINK, NLM_F_DUMP, 7, 0, &[0; 16]);
         let r = reply(&request, 99);
         let everything: Vec<u8> = r.concat();
-        // A última mensagem é o fim do despejo, com o mesmo seq.
+        // The last message is the end of the dump, with the same seq.
         let n = everything.len();
         assert_eq!(
             u16::from_le_bytes([everything[n - 20 + 4], everything[n - 20 + 5]]),
@@ -461,7 +461,7 @@ mod tests {
         );
         let request = message(RTM_GETADDR, NLM_F_DUMP, 8, 0, &[0; 8]);
         assert!(!reply(&request, 99).is_empty());
-        // Uma interface inexistente devolve NLMSG_ERROR.
+        // A nonexistent interface returns NLMSG_ERROR.
         let mut c = vec![0u8; 16];
         c[4..8].copy_from_slice(&999i32.to_le_bytes());
         let r = reply(&message(RTM_GETLINK, 1, 9, 0, &c), 99);

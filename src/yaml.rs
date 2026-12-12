@@ -1,7 +1,7 @@
-//! YAML do Compose, lido pela crate `saphyr` (YAML 1.2 completo: âncoras, `<<`, escalares em
-//! bloco `|` e `>`, fluxo, aspas). Aqui o resultado vira `Value`, com a ordem das chaves
-//! preservada. Todo escalar chega como o texto original (`1.0`, `0755`, `yes` ficam como
-//! escritos); quem consome decide se é número ou booleano. Só um documento é aceito.
+//! Compose YAML, read by the `saphyr` crate (full YAML 1.2: anchors, `<<`, block
+//! scalars `|` and `>`, flow style, quotes). Here the result becomes a `Value`, with key order
+//! preserved. Every scalar arrives as the original text (`1.0`, `0755`, `yes` stay as
+//! written); the consumer decides whether it is a number or a boolean. Only one document is accepted.
 
 use saphyr::{Mapping, ScalarStyle, Yaml, YamlLoader};
 use saphyr_parser::Parser;
@@ -37,7 +37,7 @@ impl Value {
 fn scalar(y: &Yaml) -> Result<String, String> {
     match y {
         Yaml::Representation(t, style, _) => {
-            // `a:` e `a: ~` sem aspas são nulos: texto vazio, como o Compose trata.
+            // Unquoted `a:` and `a: ~` are null: empty text, as Compose treats them.
             if matches!(style, ScalarStyle::Plain) && matches!(&**t, "~" | "null" | "Null" | "NULL")
             {
                 Ok(String::new())
@@ -45,17 +45,17 @@ fn scalar(y: &Yaml) -> Result<String, String> {
                 Ok(t.to_string())
             }
         }
-        _ => Err("chave ou valor invalido".to_string()),
+        _ => Err("invalid key or value".to_string()),
     }
 }
 
-/// Mapa em ordem. `<<` (mescla do YAML 1.1, usada pelo Compose) entra por último e nunca
-/// sobrescreve uma chave escrita no próprio mapa.
+/// Ordered map. `<<` (the YAML 1.1 merge, used by Compose) is applied last and never
+/// overrides a key written in the map itself.
 fn map(m: &Mapping) -> Result<Vec<(String, Value)>, String> {
     let mut own: Vec<(String, Value)> = Vec::new();
     let mut merges: Vec<(String, Value)> = Vec::new();
     for (k, v) in m {
-        let k = scalar(k).map_err(|_| "chave que nao e texto".to_string())?;
+        let k = scalar(k).map_err(|_| "key that is not text".to_string())?;
         if k == "<<" {
             let sources: Vec<&Yaml> = match v.as_sequence() {
                 Some(l) => l.iter().collect(),
@@ -64,7 +64,7 @@ fn map(m: &Mapping) -> Result<Vec<(String, Value)>, String> {
             for f in sources {
                 match value(f)? {
                     Value::Map(mm) => merges.extend(mm),
-                    _ => return Err("`<<` precisa de um mapa".to_string()),
+                    _ => return Err("`<<` needs a map".to_string()),
                 }
             }
         } else {
@@ -84,15 +84,15 @@ fn value(y: &Yaml) -> Result<Value, String> {
         Yaml::Tagged(_, inside) => value(inside),
         Yaml::Sequence(l) => Ok(Value::List(l.iter().map(value).collect::<Result<_, _>>()?)),
         Yaml::Mapping(m) => Ok(Value::Map(map(m)?)),
-        Yaml::BadValue => Err("valor invalido".to_string()),
+        Yaml::BadValue => Err("invalid value".to_string()),
         _ => Ok(Value::Scalar(scalar(y)?)),
     }
 }
 
-/// Lê um documento YAML.
+/// Reads a YAML document.
 pub fn parse(text: &str) -> Result<Value, String> {
     let mut loader = YamlLoader::<Yaml>::default();
-    // Sem interpretar os escalares: o texto escrito é o que chega.
+    // Without interpreting the scalars: the written text is what arrives.
     loader.early_parse(false);
     Parser::new_from_str(text)
         .load(&mut loader, true)
@@ -104,7 +104,7 @@ pub fn parse(text: &str) -> Result<Value, String> {
     match docs.len() {
         0 => Ok(Value::Map(Vec::new())),
         1 => value(&docs.remove(0)),
-        _ => Err("so um documento e suportado".to_string()),
+        _ => Err("only one document is supported".to_string()),
     }
 }
 
@@ -119,8 +119,8 @@ mod tests {
     #[test]
     fn map_list_and_stream() {
         let v = parse(
-            "# topo\nservices:\n  app:\n    image: x:1  # comentario\n    command: [\"a b\", c]\n    \
-             environment:\n      A: 1\n      B: 'dois: 2'\n    volumes:\n      - D:\\dados:/dados:ro\n      \
+            "# top\nservices:\n  app:\n    image: x:1  # comment\n    command: [\"a b\", c]\n    \
+             environment:\n      A: 1\n      B: 'two: 2'\n    volumes:\n      - D:\\data:/data:ro\n      \
              - type: bind\n        source: /a\n        target: /b\n    cache: {size: 256MB, storage: ram}\n",
         )
         .unwrap();
@@ -130,10 +130,10 @@ mod tests {
         assert_eq!(m[1].1, Value::List(vec![e("a b"), e("c")]));
         assert_eq!(
             m[2].1,
-            Value::Map(vec![("A".into(), e("1")), ("B".into(), e("dois: 2"))])
+            Value::Map(vec![("A".into(), e("1")), ("B".into(), e("two: 2"))])
         );
         let vols = m[3].1.list().unwrap();
-        assert_eq!(vols[0], e("D:\\dados:/dados:ro"));
+        assert_eq!(vols[0], e("D:\\data:/data:ro"));
         assert_eq!(
             vols[1],
             Value::Map(vec![
@@ -153,13 +153,13 @@ mod tests {
 
     #[test]
     fn list_at_key_indentation_is_nested() {
-        let v = parse("a:\n- 1\n- - x\n  - y\n- k: v\n  w: z\nb: fim\n").unwrap();
+        let v = parse("a:\n- 1\n- - x\n  - y\n- k: v\n  w: z\nb: end\n").unwrap();
         let m = v.map().unwrap();
         let l = m[0].1.list().unwrap();
         assert_eq!(l[0], e("1"));
         assert_eq!(l[1], Value::List(vec![e("x"), e("y")]));
         assert_eq!(l[2].map().unwrap().len(), 2);
-        assert_eq!(m[1], ("b".into(), e("fim")));
+        assert_eq!(m[1], ("b".into(), e("end")));
     }
 
     #[test]
@@ -169,7 +169,7 @@ mod tests {
             "a: 1\na: 2\n",
             "a:\n\tb: 1\n",
             "a: [1, 2\n",
-            "a: \"aberta\n",
+            "a: \"open\n",
             "a: 1\n---\nb: 2\n",
             "a: 1\n  b: 2\n",
         ] {
@@ -190,11 +190,11 @@ mod tests {
             "    command: |\n",
             "      sh -c\n",
             "      ls\n",
-            "    nota: >\n",
-            "      um\n",
-            "      dois\n",
+            "    note: >\n",
+            "      one\n",
+            "      two\n",
             "    zero: 0755\n",
-            "    vazio:\n",
+            "    empty:\n",
         ))
         .unwrap();
         let app = v.map().unwrap()[1].1.map().unwrap()[0]
@@ -212,11 +212,11 @@ ls
 "))
         );
         assert_eq!(
-            get("nota"),
-            Some(e("um dois
+            get("note"),
+            Some(e("one two
 "))
         );
         assert_eq!(get("zero"), Some(e("0755")));
-        assert_eq!(get("vazio"), Some(e("")));
+        assert_eq!(get("empty"), Some(e("")));
     }
 }

@@ -1,5 +1,5 @@
-//! Descritores que o Linux cria sem arquivo: eventfd, timerfd e pidfd. O estado do eventfd e do
-//! timerfd fica num arquivo em RAM sem nome, então vale entre pai e filho do fork.
+//! Descriptors that Linux creates without a file: eventfd, timerfd and pidfd. The state of eventfd and
+//! timerfd lives in an unnamed RAM file, so it is shared between parent and child across fork.
 
 use super::fifo::{self, Fifo};
 use super::inotify::Inotify;
@@ -30,7 +30,7 @@ enum Kind {
         node: Arc<RamNode>,
         semaphore: bool,
     },
-    /// Estado: próximo disparo (0 = parado) e intervalo, em ns.
+    /// State: next expiry (0 = stopped) and interval, in ns.
     Clock {
         node: Arc<RamNode>,
         clock: u64,
@@ -39,16 +39,16 @@ enum Kind {
         pid: u32,
         h: usize,
     },
-    /// FIFO aberto por nome.
+    /// FIFO opened by name.
     Fifo(Fifo),
     Inotify(Inotify),
-    /// Fila de mensagens POSIX.
+    /// POSIX message queue.
     Mq(QueueMq),
 }
 
 pub struct Object {
     kind: Kind,
-    /// O_NONBLOCK: vale para as duplicatas.
+    /// O_NONBLOCK: shared by the duplicates.
     pub without_wait: AtomicBool,
 }
 
@@ -67,7 +67,7 @@ fn now(clock: u64) -> u64 {
     sys::clock(clock).map_or(0, |d| d.as_nanos() as u64)
 }
 
-/// Quantas vezes o relógio disparou até `now`, e o próximo disparo.
+/// How many times the clock fired up to `now`, and the next expiry.
 fn firings(next: u64, interval: u64, now: u64) -> (u64, u64) {
     if next == 0 || now < next {
         return (0, next);
@@ -102,7 +102,7 @@ impl Object {
     }
 
     pub fn process(pid: u32, without_wait: bool) -> Result<Arc<Object>, i64> {
-        // SAFETY: handle herdável pelo filho do fork; fechado no Drop.
+        // SAFETY: handle inheritable by the fork child; closed on Drop.
         let h = unsafe {
             OpenProcess(
                 PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -119,7 +119,7 @@ impl Object {
         ))
     }
 
-    /// O descritor de fila POSIX, se for um.
+    /// The POSIX queue descriptor, if it is one.
     pub fn queue_mq(&self) -> Option<&QueueMq> {
         match &self.kind {
             Kind::Mq(q) => Some(q),
@@ -135,7 +135,7 @@ impl Object {
         Ok(Object::new(Kind::Inotify(Inotify::new()?), without_wait))
     }
 
-    /// O descritor de inotify, se for um.
+    /// The inotify descriptor, if it is one.
     pub fn watch(&self) -> Option<&Inotify> {
         match &self.kind {
             Kind::Inotify(i) => Some(i),
@@ -143,7 +143,7 @@ impl Object {
         }
     }
 
-    /// Abre um FIFO. Sem `O_NONBLOCK`, `wait_rendezvous` espera a outra ponta.
+    /// Opens a FIFO. Without `O_NONBLOCK`, `wait_rendezvous` waits for the other end.
     pub fn fifo(
         key: u64,
         no: Option<Arc<RamNode>>,
@@ -155,7 +155,7 @@ impl Object {
         Ok((Object::new(Kind::Fifo(f), without_wait), gens))
     }
 
-    /// O `open` de uma ponta só espera a outra (já feito se `O_NONBLOCK`).
+    /// The `open` of one end only waits for the other (already done if `O_NONBLOCK`).
     pub fn wait_rendezvous(&self, gens: [u64; 2]) -> Result<(), i64> {
         let Kind::Fifo(f) = &self.kind else {
             return Ok(());
@@ -169,7 +169,7 @@ impl Object {
         }
     }
 
-    /// Para `SCM_RIGHTS`: tipo, dois dados e o handle, se houver.
+    /// For `SCM_RIGHTS`: kind, two data words and the handle, if any.
     pub fn export(&self) -> ([u64; 3], Option<HANDLE>) {
         let esp = u64::from(self.without_wait.load(Relaxed)) << 8;
         match &self.kind {
@@ -197,7 +197,7 @@ impl Object {
             QUEUE_MQ => Kind::Mq(QueueMq::arrived(x, data & 1 != 0, data & 2 != 0)),
             QUEUE => match fifo::receive(x, data & 1 != 0, data & 2 != 0, format!("pipe:[{x}]")) {
                 Ok(f) => Kind::Fifo(f),
-                // Sem lugar para mais uma ponta: o descritor chega sem uso.
+                // No room for another end: the descriptor arrives unused.
                 Err(_) => Kind::Process { pid: 0, h: 0 },
             },
             EVENT => Kind::Event {
@@ -227,7 +227,7 @@ impl Object {
         }
     }
 
-    /// Se é um FIFO: `stat` e bytes à espera.
+    /// Whether it is a FIFO: `stat` and bytes waiting.
     pub fn stat_fifo(&self) -> Option<Stat> {
         let Kind::Fifo(f) = &self.kind else {
             return None;
@@ -246,7 +246,7 @@ impl Object {
         }
     }
 
-    /// (pode ler, pode escrever) conforme a abertura.
+    /// (can read, can write) according to how it was opened.
     pub fn access(&self) -> (bool, bool) {
         match &self.kind {
             Kind::Fifo(f) => (f.read, f.write),
@@ -263,7 +263,7 @@ impl Object {
         }
     }
 
-    /// Prontidão para poll: (leitura, escrita).
+    /// Readiness for poll: (read, write).
     pub fn ready(&self) -> (bool, bool) {
         let _t = common::lock();
         match &self.kind {
@@ -275,7 +275,7 @@ impl Object {
                 let [next, interval] = state(node);
                 (firings(next, interval, now(*clock)).0 > 0, false)
             }
-            // SAFETY: handle de processo aberto por este objeto.
+            // SAFETY: process handle opened by this object.
             Kind::Process { h, .. } => (
                 unsafe { WaitForSingleObject(*h as HANDLE, 0) } == WAIT_OBJECT_0,
                 false,
@@ -286,7 +286,7 @@ impl Object {
         }
     }
 
-    /// Repete `attempt` até dar um resultado, a espera ser interrompida ou o descritor não esperar.
+    /// Repeats `attempt` until it gives a result, the wait is interrupted or the descriptor does not wait.
     fn wait(&self, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
         loop {
             {
@@ -339,7 +339,7 @@ impl Object {
                 return -EINVAL;
             }
         };
-        // Os contadores não passam de `FULL`; erros são negativos pequenos.
+        // The counters do not exceed `FULL`; errors are small negatives.
         if (-4095..0).contains(&v) {
             return v;
         }
@@ -384,7 +384,7 @@ impl Object {
         done as i64
     }
 
-    /// (intervalo, falta) do relógio, em ns.
+    /// (interval, remaining) of the clock, in ns.
     pub fn query(&self) -> Result<(u64, u64), i64> {
         let Kind::Clock { node, clock } = &self.kind else {
             return Err(-EINVAL);
@@ -403,7 +403,7 @@ impl Object {
         ))
     }
 
-    /// timerfd_settime; devolve o estado anterior.
+    /// timerfd_settime; returns the previous state.
     pub fn arm(&self, flags: u64, interval: u64, value: u64) -> Result<(u64, u64), i64> {
         let Kind::Clock { node, clock } = &self.kind else {
             return Err(-EINVAL);
@@ -423,7 +423,7 @@ impl Object {
 impl Drop for Object {
     fn drop(&mut self) {
         if let Kind::Process { h, .. } = self.kind {
-            // SAFETY: handle deste objeto.
+            // SAFETY: handle of this object.
             unsafe { CloseHandle(h as HANDLE) };
         }
     }

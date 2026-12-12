@@ -1,4 +1,4 @@
-//! Log opcional de depuração, ativado com `LOADER_TRACE=1`.
+//! Optional debug log, enabled with `LOADER_TRACE=1`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,7 +13,7 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Imprime só quando o trace está ligado; os argumentos não são formatados caso contrário.
+/// Prints only when tracing is on; the arguments are not formatted otherwise.
 #[macro_export]
 macro_rules! trace {
     ($($arg:tt)*) => {

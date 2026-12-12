@@ -1,9 +1,9 @@
-//! Acesso a registradores de uso geral no CONTEXT do Windows, incluindo subregistradores.
+//! Access to the general-purpose registers in the Windows CONTEXT, including sub-registers.
 
 use iced_x86::Register;
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
-/// Referência ao registrador de 64 bits que contém `r`.
+/// Reference to the 64-bit register that contains `r`.
 pub fn full_mut(c: &mut CONTEXT, r: Register) -> Result<&mut u64, String> {
     Ok(match r.full_register() {
         Register::RAX => &mut c.Rax,
@@ -22,7 +22,7 @@ pub fn full_mut(c: &mut CONTEXT, r: Register) -> Result<&mut u64, String> {
         Register::R13 => &mut c.R13,
         Register::R14 => &mut c.R14,
         Register::R15 => &mut c.R15,
-        other => return Err(format!("registrador {other:?} nao suportado")),
+        other => return Err(format!("register {other:?} not supported")),
     })
 }
 
@@ -30,13 +30,13 @@ fn is_high8(r: Register) -> bool {
     matches!(r, Register::AH | Register::BH | Register::CH | Register::DH)
 }
 
-/// Lê `r` alinhado à direita (AH é lido como byte alto).
+/// Reads `r` right-aligned (AH is read as the high byte).
 pub fn read(c: &mut CONTEXT, r: Register) -> Result<u64, String> {
     let v = *full_mut(c, r)?;
     Ok(if is_high8(r) { v >> 8 } else { v })
 }
 
-/// Escreve `v` em `r` com a semântica do x86: 32 bits zera a metade alta; 8/16 bits preservam o resto.
+/// Writes `v` to `r` with x86 semantics: 32 bits zero the upper half; 8/16 bits preserve the rest.
 pub fn write(c: &mut CONTEXT, r: Register, v: u64) -> Result<(), String> {
     let high = is_high8(r);
     let slot = full_mut(c, r)?;
@@ -46,7 +46,7 @@ pub fn write(c: &mut CONTEXT, r: Register, v: u64) -> Result<(), String> {
         2 => *slot = (*slot & !0xffff) | (v & 0xffff),
         1 if high => *slot = (*slot & !0xff00) | ((v & 0xff) << 8),
         1 => *slot = (*slot & !0xff) | (v & 0xff),
-        n => return Err(format!("tamanho de registrador {n} invalido")),
+        n => return Err(format!("invalid register size {n}")),
     }
     Ok(())
 }
@@ -56,7 +56,7 @@ mod tests {
     use super::*;
 
     fn ctx() -> CONTEXT {
-        // SAFETY: CONTEXT é uma struct de campos inteiros; zero é um valor válido.
+        // SAFETY: CONTEXT is a struct of integer fields; zero is a valid value.
         unsafe { std::mem::zeroed() }
     }
 

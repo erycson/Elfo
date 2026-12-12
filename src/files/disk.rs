@@ -1,10 +1,10 @@
-//! Metadados e operações de arquivo do disco pelo NTDLL. Links simbólicos relativos, dentro do
-//! mesmo volume e com alvo existente, viram links nativos do Windows (o `readlink` devolve o
-//! texto do Linux); sem permissão do Windows para isso o convidado recebe `EPERM`. Os demais
-//! (absolutos, alvo ainda inexistente, volume diferente) usam o reparse `LX_SYMLINK` do WSL, que
-//! o NTFS guarda sem exigir privilégio. Permissões e dono ficam na
-//! tabela virtual (`permissions`); os EA do WSL (`$LXMOD`, `$LXUID`, `$LXGID`) só são lidos,
-//! para arquivos que já os tinham.
+//! Disk file metadata and operations through NTDLL. Relative symbolic links, within the
+//! same volume and with an existing target, become native Windows links (`readlink` returns the
+//! Linux text); without Windows permission for that the guest gets `EPERM`. The others
+//! (absolute, target not yet existing, different volume) use the WSL `LX_SYMLINK` reparse, which
+//! NTFS stores without requiring privilege. Permissions and owner live in the
+//! virtual table (`permissions`); the WSL EAs (`$LXMOD`, `$LXUID`, `$LXGID`) are only read,
+//! for files that already had them.
 
 use super::meta::{Stat, Time};
 use super::permissions;
@@ -38,7 +38,7 @@ const FILE_STAT_LX_INFORMATION: u32 = 70;
 const LX_HAS_UID: u32 = 1;
 const LX_HAS_GID: u32 = 2;
 const LX_HAS_MODE: u32 = 4;
-/// Intervalos de 100 ns entre 1601 (época do NT) e 1970.
+/// 100 ns intervals between 1601 (the NT epoch) and 1970.
 const EPOCH: i64 = 116_444_736_000_000_000;
 
 #[repr(C)]
@@ -82,13 +82,13 @@ fn nt(st: NTSTATUS) -> io::Result<()> {
     if st >= 0 {
         Ok(())
     } else {
-        // SAFETY: conversão pura de código.
+        // SAFETY: pure code conversion.
         let e = unsafe { RtlNtStatusToDosError(st) };
         Err(io::Error::from_raw_os_error(e as i32))
     }
 }
 
-/// Abre o próprio objeto (arquivo, diretório ou link), sem seguir reparse points.
+/// Opens the object itself (file, directory or link), without following reparse points.
 fn open(path: &Path, access: u32) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(access)
@@ -104,17 +104,17 @@ fn time(t: i64) -> Time {
     }
 }
 
-/// `stat` de um arquivo já aberto, numa só consulta ao kernel.
+/// `stat` of an already-open file, in a single kernel query.
 pub fn stat_handle(f: &File) -> io::Result<Stat> {
     read_stat(f).map(|(s, _, _)| s)
 }
 
-/// O `stat` com a identidade do NTFS (`FileId` e data de criação) que chaveia as permissões.
+/// The `stat` with the NTFS identity (`FileId` and creation time) that keys the permissions.
 fn read_stat(f: &File) -> io::Result<(Stat, u64, i64)> {
     let mut s = StatLx::default();
-    // SAFETY: a estrutura é só de inteiros.
+    // SAFETY: the structure is only integers.
     let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // SAFETY: handle válido e buffer do tamanho da classe pedida.
+    // SAFETY: valid handle and a buffer of the size of the requested class.
     nt(unsafe {
         NtQueryInformationFile(
             handle(f),
@@ -133,10 +133,10 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64, i64)> {
     } else if s.lx_flags & LX_HAS_MODE != 0
         && matches!(s.mode & super::meta::S_IFMT, 0o140000 | 0o010000)
     {
-        // Nó de socket AF_UNIX (criado pelo bind) ou de FIFO.
+        // AF_UNIX socket node (created by bind) or FIFO.
         (s.mode & super::meta::S_IFMT, 0o755)
     } else {
-        // O Windows não tem bit de execução: sem $LXMOD, todo arquivo é executável.
+        // Windows has no execute bit: without $LXMOD, every file is executable.
         (super::meta::S_IFREG, 0o755)
     };
     let perm = if s.lx_flags & LX_HAS_MODE != 0 {
@@ -144,7 +144,7 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64, i64)> {
     } else {
         perm
     };
-    // A tabela virtual vence o EA do WSL.
+    // The virtual table wins over the WSL EA.
     let reg = super::permissions::query(s.file_id as u64, s.creation);
     let (kind, perm) = match reg.filter(|r| r.has(permissions::HAS_MODE)) {
         Some(r) => {
@@ -192,7 +192,7 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64, i64)> {
     Ok((st, s.file_id as u64, s.creation))
 }
 
-/// `lstat` de um caminho do host.
+/// `lstat` of a host path.
 pub fn stat(path: &Path) -> io::Result<Stat> {
     stat_handle(
         &open(path, FILE_READ_ATTRIBUTES | FILE_READ_EA)
@@ -200,7 +200,7 @@ pub fn stat(path: &Path) -> io::Result<Stat> {
     )
 }
 
-/// Cria um arquivo novo (falha se já existe) que também pode ter os atributos lidos.
+/// Creates a new file (fails if it already exists) whose attributes can also be read.
 pub fn create_new(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
@@ -209,13 +209,13 @@ pub fn create_new(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Abre só para ler a identidade e o estado (o `stat`).
+/// Opens only to read the identity and state (the `stat`).
 fn open_identity(path: &Path) -> io::Result<File> {
     open(path, FILE_READ_ATTRIBUTES | FILE_READ_EA).or_else(|_| open(path, FILE_READ_ATTRIBUTES))
 }
 
-/// Registra o modo (com o tipo) de um arquivo recém-criado, aberto com `FILE_READ_ATTRIBUTES`.
-/// O padrão do Windows (arquivo 0755) não gera registro.
+/// Records the mode (with the type) of a newly created file, opened with `FILE_READ_ATTRIBUTES`.
+/// The Windows default (file 0755) generates no record.
 pub fn write_mode(path: &Path, f: &File, mode: u32) -> io::Result<()> {
     if mode == super::meta::S_IFREG | 0o755 {
         return Ok(());
@@ -225,7 +225,7 @@ pub fn write_mode(path: &Path, f: &File, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Como `write_mode`, e também o dono e o grupo: o arquivo vindo da camada sobreposta.
+/// Like `write_mode`, and also the owner and group: the file coming from the overlay layer.
 pub fn write_attributes(path: &Path, f: &File, mode: u32, uid: u32, gid: u32) -> io::Result<()> {
     let (_, id, creation) = read_stat(f)?;
     let m = (mode != super::meta::S_IFREG | 0o755).then_some(mode);
@@ -236,7 +236,7 @@ pub fn write_attributes(path: &Path, f: &File, mode: u32, uid: u32, gid: u32) ->
     Ok(())
 }
 
-/// chmod: guarda o modo completo (com o tipo, como o WSL).
+/// chmod: stores the full mode (with the type, like WSL).
 pub fn change_mode(path: &Path, perm: u32) -> io::Result<()> {
     let f = open_identity(path)?;
     let (current, id, creation) = read_stat(&f)?;
@@ -245,7 +245,7 @@ pub fn change_mode(path: &Path, perm: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// chown: `u32::MAX` mantém o valor.
+/// chown: `u32::MAX` keeps the value.
 pub fn change_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     let f = open_identity(path)?;
     let (_, id, creation) = read_stat(&f)?;
@@ -254,7 +254,7 @@ pub fn change_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// utimensat: `None` mantém o tempo.
+/// utimensat: `None` keeps the time.
 pub fn change_times(path: &Path, atime: Option<Time>, mtime: Option<Time>) -> io::Result<()> {
     let f = open(path, FILE_WRITE_ATTRIBUTES)?;
     let mut t = std::fs::FileTimes::new();
@@ -267,10 +267,10 @@ pub fn change_times(path: &Path, atime: Option<Time>, mtime: Option<Time>) -> io
     f.set_times(t)
 }
 
-/// DeviceIoControl síncrono; devolve os bytes de saída.
+/// Synchronous DeviceIoControl; returns the output bytes.
 fn control(f: &File, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
     let mut n = 0u32;
-    // SAFETY: buffers e tamanhos coerentes; chamada síncrona.
+    // SAFETY: consistent buffers and sizes; synchronous call.
     let ok = unsafe {
         DeviceIoControl(
             handle(f),
@@ -290,7 +290,7 @@ fn control(f: &File, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<u
     }
 }
 
-/// Cria um link simbólico que aponta para `target` (caminho do convidado, guardado como está).
+/// Creates a symbolic link pointing to `target` (guest path, stored as is).
 pub fn create_link(path: &Path, target: &str, limit: &Path) -> io::Result<()> {
     if create_link_native(path, target, limit)? {
         return Ok(());
@@ -300,7 +300,7 @@ pub fn create_link(path: &Path, target: &str, limit: &Path) -> io::Result<()> {
         .create_new(true)
         .custom_flags(OPEN_REPARSE_POINT)
         .open(path)?;
-    // REPARSE_DATA_BUFFER: tag, tamanho, reservado; dados LX: versão 2 + alvo em UTF-8.
+    // REPARSE_DATA_BUFFER: tag, size, reserved; LX data: version 2 + target in UTF-8.
     let mut buf = Vec::with_capacity(12 + target.len());
     buf.extend_from_slice(&TAG_LX_SYMLINK.to_le_bytes());
     buf.extend_from_slice(&((4 + target.len()) as u16).to_le_bytes());
@@ -316,8 +316,8 @@ pub fn create_link(path: &Path, target: &str, limit: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Texto do alvo (do convidado) como o link nativo do Windows o guarda.
-fn para_windows(target: &str) -> String {
+/// Target text (the guest's) as the native Windows link stores it.
+fn to_windows(target: &str) -> String {
     target
         .split('/')
         .map(super::name_host)
@@ -333,17 +333,16 @@ fn from_windows(target: &str) -> String {
         .join("/")
 }
 
-/// Tenta o link nativo. `Ok(false)` quer dizer "na dúvida, não": o chamador usa o formato LX.
-/// `limit` é a pasta que o convidado enxerga como raiz (ou o volume), de onde o alvo não sai.
+/// Tries the native link. `Ok(false)` means "when in doubt, no": the caller uses the LX format.
+/// `limit` is the folder the guest sees as root (or the volume), which the target does not leave.
 fn create_link_native(path: &Path, target: &str, limit: &Path) -> io::Result<bool> {
-    if target.is_empty() || target.starts_with('/') || from_windows(&para_windows(target)) != target
-    {
+    if target.is_empty() || target.starts_with('/') || from_windows(&to_windows(target)) != target {
         return Ok(false);
     }
     let Some(parent) = path.parent() else {
         return Ok(false);
     };
-    let win = para_windows(target);
+    let win = to_windows(target);
     let destination = parent.join(&win);
     let (Ok(real), Ok(parent_real), Ok(lim)) = (
         crate::hostfs::canonicalize(&destination),
@@ -352,7 +351,7 @@ fn create_link_native(path: &Path, target: &str, limit: &Path) -> io::Result<boo
     ) else {
         return Ok(false);
     };
-    // O Windows resolve o alvo no ato da criação; fora do volume ou da raiz fica o formato LX.
+    // Windows resolves the target at creation time; outside the volume or root the LX format is used.
     if !real.starts_with(&lim) || real.components().next() != parent_real.components().next() {
         return Ok(false);
     }
@@ -360,13 +359,13 @@ fn create_link_native(path: &Path, target: &str, limit: &Path) -> io::Result<boo
     Ok(true)
 }
 
-/// Nome de impressão (o texto) de um link nativo: o `readlink` do Linux.
+/// Print name (the text) of a native link: Linux `readlink`.
 fn read_link_native(buf: &[u8]) -> Option<String> {
     let u16_em = |i: usize| {
         buf.get(i..i + 2)
             .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
     };
-    // Cabeçalho de 8 bytes + deslocamentos/tamanhos de 4 campos + flags; o texto vem depois.
+    // 8-byte header + offsets/sizes of 4 fields + flags; the text comes after.
     let (so, sl, po, pl) = (u16_em(8)?, u16_em(10)?, u16_em(12)?, u16_em(14)?);
     let base = 20;
     let (off, len) = if pl > 0 { (po, pl) } else { (so, sl) };
@@ -393,17 +392,17 @@ fn read_link_handle(f: &File) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf[12..end]).into_owned())
 }
 
-/// Alvo de um link simbólico; erro se `path` não for um.
+/// Target of a symbolic link; error if `path` is not one.
 pub fn read_link(path: &Path) -> io::Result<String> {
     read_link_handle(&open(path, FILE_READ_ATTRIBUTES)?)
 }
 
-/// Zera [off, off+n) devolvendo os blocos ao disco. Falha em arquivo mapeado.
+/// Zeroes [off, off+n), returning the blocks to the disk. Fails on a mapped file.
 pub fn punch(path: &Path, off: u64, n: u64) -> io::Result<()> {
     punch_open(&open(path, GENERIC_READ | GENERIC_WRITE)?, off, n)
 }
 
-/// Como `punch`, num handle já aberto com escrita.
+/// Like `punch`, on a handle already opened for writing.
 pub fn punch_open(f: &File, off: u64, n: u64) -> io::Result<()> {
     control(f, FSCTL_SET_SPARSE, &[], &mut [])?;
     let mut range = [0u8; 16];

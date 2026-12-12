@@ -1,10 +1,10 @@
-//! Threads do convidado: cada uma é uma thread do Windows, com a base de fs no TEB dela.
+//! Guest threads: each is a Windows thread, with the fs base in its TEB.
 //!
-//! O código do convidado roda na pilha do convidado; a pilha da thread do Windows fica reservada
-//! para o fim dela (e para o `execve`), quando a pilha do convidado já pode ter sido desmontada.
+//! Guest code runs on the guest stack; the Windows thread's stack is reserved
+//! for its end (and for `execve`), when the guest stack may already have been torn down.
 //!
-//! O "portão" marca quando uma thread está dentro do loader, podendo segurar travas dele. O fork
-//! espera todas as outras saírem antes de clonar o processo; esperas bloqueantes saem do portão.
+//! The "gate" marks when a thread is inside the loader and may hold its locks. Fork
+//! waits for all the others to leave before cloning the process; blocking waits leave the gate.
 
 use crate::sys::errno::{EAGAIN, EINVAL};
 use crate::{fsemu, mem, process, signals, trace, tree};
@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const MAX: usize = 1024;
-/// Marca de entrada ocupada por uma thread que ainda está nascendo.
+/// Busy-entry marker for a thread that is still being born.
 const BEING_BORN: u32 = u32::MAX;
 
 const CLONE_SETTLS: u64 = 0x0008_0000;
@@ -32,7 +32,7 @@ const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 const CONTEXT_FULL: u32 = 0x0010_000B;
 const TRAP_FLAG: u32 = 0x100;
 
-/// CONTEXT precisa estar alinhado a 16 (XMM); o tipo do windows-sys não garante.
+/// CONTEXT must be 16-byte aligned (XMM); the windows-sys type does not guarantee it.
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct Records(CONTEXT);
@@ -42,22 +42,22 @@ unsafe extern "system" {
     fn RtlRestoreContext(context: *const CONTEXT, registry: *const c_void) -> !;
 }
 
-/// Estado de uma thread visível pelas outras. Só atômicos: nada aqui precisa de trava.
+/// State of a thread visible to the others. Atomics only: nothing here needs a lock.
 pub struct Line {
-    /// Id da thread no Windows (0 = entrada livre).
+    /// Windows thread id (0 = free entry).
     id: AtomicU32,
-    /// tid que o convidado vê (o da líder é o pid dela).
+    /// tid the guest sees (the leader's is its pid).
     vtid: AtomicU32,
     leader: AtomicBool,
     event: AtomicUsize,
     handle: AtomicUsize,
-    /// Cópia da máscara de sinais, para quem manda um sinal.
+    /// Copy of the signal mask, for whoever sends a signal.
     mask: AtomicU64,
-    /// Foi desviada no meio do código do convidado para receber um sinal.
+    /// Was diverted in the middle of guest code to receive a signal.
     interrupted: AtomicBool,
-    /// Dentro do loader, podendo segurar travas.
+    /// Inside the loader, possibly holding locks.
     inside: AtomicBool,
-    /// Numa espera bloqueante, fora do portão.
+    /// In a blocking wait, outside the gate.
     waiting: AtomicBool,
 }
 
@@ -78,24 +78,24 @@ impl Line {
 }
 
 static LINES: [Line; MAX] = [const { Line::new() }; MAX];
-/// Threads do convidado vivas.
+/// Live guest threads.
 static ALIVE: AtomicUsize = AtomicUsize::new(1);
 static STOPPING: AtomicBool = AtomicBool::new(false);
-/// Threads do loader (não do convidado) segurando o portão.
+/// Loader (non-guest) threads holding the gate.
 static HOSTS: AtomicUsize = AtomicUsize::new(0);
-/// `execve` em andamento: o id da única thread que sobrevive.
+/// `execve` in progress: the id of the only thread that survives.
 static DYING: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static EU: Cell<usize> = const { Cell::new(usize::MAX) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
-    /// rsp da pilha da thread do Windows, para onde se volta ao deixar a do convidado.
+    /// rsp of the Windows thread's stack, where to return when leaving the guest's.
     static RSP_HOST: Cell<u64> = const { Cell::new(0) };
     static CLEAR_TID: Cell<u64> = const { Cell::new(0) };
     static ROBUST: Cell<u64> = const { Cell::new(0) };
     static LEAVING: Cell<bool> = const { Cell::new(false) };
     static NAME: Cell<[u8; 16]> = const { Cell::new([0; 16]) };
-    /// munmap da própria pilha, adiado até a thread sair dela.
+    /// munmap of its own stack, deferred until the thread leaves it.
     static DEFERRED: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -113,15 +113,15 @@ fn free_slot() -> Option<usize> {
 }
 
 fn new_event() -> usize {
-    // SAFETY: evento anônimo, de reset automático.
+    // SAFETY: anonymous, auto-reset event.
     unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) as usize }
 }
 
-/// Preenche a entrada `i` com a thread atual.
+/// Fills entry `i` with the current thread.
 fn occupy(i: usize, leader: bool) {
     let l = &LINES[i];
     let mut h: HANDLE = std::ptr::null_mut();
-    // SAFETY: duplica o pseudo-handle da própria thread num handle de verdade.
+    // SAFETY: duplicates the thread's own pseudo-handle into a real handle.
     unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
@@ -142,7 +142,7 @@ fn occupy(i: usize, leader: bool) {
     l.interrupted.store(false, SeqCst);
     l.inside.store(false, SeqCst);
     l.waiting.store(false, SeqCst);
-    // SAFETY: sem pré-condições.
+    // SAFETY: no preconditions.
     l.id.store(unsafe { GetCurrentThreadId() }, SeqCst);
     EU.set(i);
 }
@@ -150,7 +150,7 @@ fn occupy(i: usize, leader: bool) {
 fn release_slot(l: &Line) {
     for h in [l.handle.swap(0, SeqCst), l.event.swap(0, SeqCst)] {
         if h != 0 {
-            // SAFETY: handles da entrada, que sai de uso.
+            // SAFETY: handles of the entry, which goes out of use.
             unsafe { CloseHandle(h as HANDLE) };
         }
     }
@@ -158,7 +158,7 @@ fn release_slot(l: &Line) {
     l.id.store(0, SeqCst);
 }
 
-/// A thread que carrega o programa é a líder (tid == pid).
+/// The thread that loads the program is the leader (tid == pid).
 pub fn register_main() {
     if EU.get() == usize::MAX
         && let Some(i) = free_slot()
@@ -167,7 +167,7 @@ pub fn register_main() {
     }
 }
 
-/// Evento que acorda esta thread (sinal, futex).
+/// Event that wakes this thread (signal, futex).
 pub fn event() -> HANDLE {
     my().map_or(std::ptr::null_mut(), |l| l.event.load(SeqCst) as HANDLE)
 }
@@ -179,7 +179,7 @@ pub fn index() -> usize {
 pub fn wake(i: usize) {
     let e = LINES[i].event.load(SeqCst);
     if e != 0 {
-        // SAFETY: evento de uma thread viva (um já fechado só faz a chamada falhar).
+        // SAFETY: event of a live thread (a closed one only makes the call fail).
         unsafe { SetEvent(e as HANDLE) };
     }
 }
@@ -196,7 +196,7 @@ fn pid() -> u32 {
     tree::my()
 }
 
-/// tid do Linux: o da líder é o pid.
+/// Linux tid: the leader's is the pid.
 fn tid_of(l: &Line) -> u32 {
     if l.leader.load(SeqCst) {
         pid()
@@ -217,13 +217,13 @@ pub fn tids() -> Vec<u32> {
         .collect()
 }
 
-/// Entrada da thread `tid` do convidado.
+/// Entry of guest thread `tid`.
 pub fn find(tid: u32) -> Option<usize> {
     (0..MAX)
         .find(|&i| !matches!(LINES[i].id.load(SeqCst), 0 | BEING_BORN) && tid_of(&LINES[i]) == tid)
 }
 
-// Sinais -----------------------------------------------------------------------
+// Signals ----------------------------------------------------------------------
 
 pub fn public_mask(m: u64) {
     if let Some(l) = my() {
@@ -235,8 +235,8 @@ pub fn accept(i: usize, bit: u64) -> bool {
     !matches!(LINES[i].id.load(SeqCst), 0 | BEING_BORN) && LINES[i].mask.load(SeqCst) & bit == 0
 }
 
-/// Thread que pode receber um sinal do processo: quem manda, se puder; senão a líder; senão
-/// qualquer uma.
+/// Thread that can receive a process signal: the sender, if it can; otherwise the leader; otherwise
+/// any.
 pub fn choose(bit: u64) -> Option<usize> {
     let self_pid = EU.get();
     if self_pid < MAX && accept(self_pid, bit) {
@@ -246,10 +246,10 @@ pub fn choose(bit: u64) -> Option<usize> {
     leader.or_else(|| (0..MAX).find(|&i| accept(i, bit)))
 }
 
-/// Endereço dentro de um executável ou DLL (loader ou Windows). Só consulta o kernel: pode ser
-/// chamada com outra thread suspensa.
+/// Address inside an executable or DLL (loader or Windows). Only queries the kernel: can be
+/// called with another thread suspended.
 pub fn in_module(address: u64) -> bool {
-    // SAFETY: estrutura zerada preenchida por VirtualQuery.
+    // SAFETY: zeroed structure filled in by VirtualQuery.
     unsafe {
         let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
         VirtualQuery(
@@ -261,8 +261,8 @@ pub fn in_module(address: u64) -> bool {
     }
 }
 
-/// Faz a thread `i` notar um sinal: acorda a espera, cancela a E/S bloqueante ou, se está só no
-/// código do convidado, a para na próxima instrução (trap flag).
+/// Makes thread `i` notice a signal: wakes the wait, cancels the blocking I/O or, if it is only in
+/// guest code, stops it at the next instruction (trap flag).
 pub fn poke(i: usize) {
     wake(i);
     let l = &LINES[i];
@@ -272,16 +272,16 @@ pub fn poke(i: usize) {
     }
     for _ in 0..100 {
         if l.waiting.load(SeqCst) {
-            // SAFETY: handle da thread; sem E/S em andamento não faz nada.
+            // SAFETY: thread handle; with no I/O in progress it does nothing.
             unsafe { CancelSynchronousIo(h) };
             return;
         }
-        // Dentro do loader, confere os sinais na saída.
+        // Inside the loader, it checks the signals on the way out.
         if l.inside.load(SeqCst) {
             return;
         }
-        // SAFETY: handle da própria thread, com acesso total; nada é alocado enquanto ela está
-        // suspensa.
+        // SAFETY: handle of the thread itself, with full access; nothing is allocated while it is
+        // suspended.
         unsafe {
             if SuspendThread(h) == u32::MAX {
                 return;
@@ -304,24 +304,24 @@ pub fn poke(i: usize) {
     }
 }
 
-/// A exceção de passo único foi pedida por `poke`?
+/// Was the single-step exception requested by `poke`?
 pub fn take_interruption() -> bool {
     my().is_some_and(|l| l.interrupted.swap(false, SeqCst))
 }
 
-/// Como `take_interruption`, sem consumir.
+/// Like `take_interruption`, without consuming.
 pub fn interrupted() -> bool {
     my().is_some_and(|l| l.interrupted.load(SeqCst))
 }
 
-/// O passo único ainda não chegou ao código do convidado: o próximo também é de `poke`.
+/// The single step has not yet reached guest code: the next one is also from `poke`.
 pub fn new_interrupt() {
     if let Some(l) = my() {
         l.interrupted.store(true, SeqCst);
     }
 }
 
-/// Portão para uma thread do loader que vai usar travas: o fork espera por ela.
+/// Gate for a loader thread that is going to use locks: fork waits for it.
 pub struct Host(());
 
 pub fn port_host() -> Host {
@@ -343,7 +343,7 @@ impl Drop for Host {
     }
 }
 
-// Portão ---------------------------------------------------------------------
+// Gate ---------------------------------------------------------------------
 
 fn close(l: &Line) {
     loop {
@@ -359,7 +359,7 @@ fn close(l: &Line) {
     l.waiting.store(false, SeqCst);
 }
 
-/// Guarda de "dentro do loader"; pode ser aninhada.
+/// "Inside the loader" guard; can be nested.
 pub struct Inside(());
 
 pub fn enter() -> Inside {
@@ -384,7 +384,7 @@ impl Drop for Inside {
     }
 }
 
-/// Roda uma espera bloqueante fora do portão. `f` não pode usar travas do loader.
+/// Runs a blocking wait outside the gate. `f` must not use loader locks.
 pub fn run_blocking<T>(f: impl FnOnce() -> T) -> T {
     let p = DEPTH.replace(0);
     let l = my().filter(|_| p > 0);
@@ -400,7 +400,7 @@ pub fn run_blocking<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
-/// Antes do fork: espera as outras threads saírem do loader e segura quem tentar entrar.
+/// Before the fork: waits for the other threads to leave the loader and holds back whoever tries to enter.
 pub fn for_world() {
     while STOPPING
         .compare_exchange(false, true, SeqCst, SeqCst)
@@ -422,7 +422,7 @@ pub fn resume_world() {
     STOPPING.store(false, SeqCst);
 }
 
-/// No filho do fork só existe a thread que o chamou, e ela vira a líder.
+/// In the fork's child only the thread that called it exists, and it becomes the leader.
 pub fn in_child() {
     for (i, l) in LINES.iter().enumerate() {
         if i != EU.get() && l.id.load(SeqCst) != 0 {
@@ -430,7 +430,7 @@ pub fn in_child() {
         }
     }
     if let Some(l) = my() {
-        // Os handles herdados são os da thread do pai.
+        // The inherited handles are the parent's thread's.
         let i = EU.get();
         let inside = l.inside.load(SeqCst);
         release_slot(l);
@@ -445,7 +445,7 @@ pub fn in_child() {
     CLEAR_TID.set(0);
 }
 
-// Criação e fim ---------------------------------------------------------------
+// Creation and end ---------------------------------------------------------------
 
 pub fn keep_rsp(rsp: u64) {
     if RSP_HOST.get() == 0 {
@@ -453,25 +453,25 @@ pub fn keep_rsp(rsp: u64) {
     }
 }
 
-/// rip e rsp com que um contexto de exceção deve continuar para rodar `f` na pilha do host.
+/// rip and rsp with which an exception context must continue to run `f` on the host stack.
 pub fn context_host(f: extern "win64" fn() -> !) -> (u64, u64) {
-    // Como na entrada de uma função: rsp ≡ 8 (mod 16), com os 32 bytes de sombra acima.
+    // As on function entry: rsp ≡ 8 (mod 16), with the 32 shadow bytes above.
     let rsp = (RSP_HOST.get() & !15) - 40;
     (f as *const () as u64, rsp)
 }
 
-/// Sai da pilha do convidado e roda `f`, sem volta.
+/// Leaves the guest stack and runs `f`, with no return.
 pub fn goes_for_host(f: extern "win64" fn() -> !) -> ! {
     let (rip, rsp) = context_host(f);
-    // SAFETY: abaixo de RSP_HOST não há nada vivo; `f` não retorna.
+    // SAFETY: below RSP_HOST there is nothing alive; `f` does not return.
     unsafe {
         std::arch::asm!("mov rsp, rdx", "jmp rax", in("rax") rip, in("rdx") rsp,
             options(noreturn))
     }
 }
 
-/// clone(CLONE_THREAD): a nova thread continua do mesmo ponto, com os mesmos registradores,
-/// rax = 0 e a pilha pedida.
+/// clone(CLONE_THREAD): the new thread continues from the same point, with the same registers,
+/// rax = 0 and the requested stack.
 pub fn create(
     ctx: &CONTEXT,
     result_value: u64,
@@ -518,17 +518,17 @@ pub fn create(
             }
             for (ask, location) in [(CLONE_PARENT_SETTID, ptid), (CLONE_CHILD_SETTID, ctid)] {
                 if flags & ask != 0 && location != 0 {
-                    // SAFETY: int do convidado.
+                    // SAFETY: the guest's int.
                     unsafe { mem::write(location, 4, u64::from(tid)) };
                 }
             }
             let _ = warn.send(tid);
             drop(warn);
             let rsp: u64;
-            // SAFETY: só lê o rsp.
+            // SAFETY: only reads rsp.
             unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
             keep_rsp(rsp);
-            // SAFETY: contexto copiado da thread que chamou clone, com pilha e rip válidos.
+            // SAFETY: context copied from the thread that called clone, with a valid stack and rip.
             unsafe { RtlRestoreContext(&context.0, std::ptr::null()) }
         });
     if r.is_err() {
@@ -542,7 +542,7 @@ pub fn create(
     }
 }
 
-/// exit(2): só a thread atual termina; a última leva o processo.
+/// exit(2): only the current thread ends; the last one takes the process with it.
 pub fn exit(code: u64) -> i64 {
     if ALIVE.fetch_sub(1, SeqCst) <= 1 {
         process::exit(code);
@@ -551,19 +551,19 @@ pub fn exit(code: u64) -> i64 {
     0
 }
 
-/// A syscall que acabou de rodar encerra esta thread?
+/// Does the syscall that just ran end this thread?
 pub fn end_now() -> bool {
     LEAVING.get() || dying()
 }
 
-/// Outra thread fez `execve`: esta precisa sair.
+/// Another thread did `execve`: this one must leave.
 pub fn dying() -> bool {
     let m = DYING.load(SeqCst);
-    // SAFETY: sem pré-condições.
+    // SAFETY: no preconditions.
     m != 0 && m != unsafe { GetCurrentThreadId() }
 }
 
-/// Fim de uma thread, já na pilha do host.
+/// End of a thread, already on the host stack.
 pub extern "win64" fn end() -> ! {
     {
         let _d = enter();
@@ -574,7 +574,7 @@ pub extern "win64" fn end() -> ! {
         crate::futex::died(ROBUST.get(), tid);
         let clear = CLEAR_TID.get();
         if clear != 0 && !dying() {
-            // SAFETY: int do convidado registrado com CLONE_CHILD_CLEARTID ou set_tid_address.
+            // SAFETY: guest int registered with CLONE_CHILD_CLEARTID or set_tid_address.
             unsafe { mem::write(clear, 4, 0) };
             crate::futex::wake(clear, 1);
         }
@@ -583,11 +583,11 @@ pub extern "win64" fn end() -> ! {
         EU.set(usize::MAX);
         release_slot(l);
     }
-    // SAFETY: termina só esta thread; não há nada nesta pilha a desfazer.
+    // SAFETY: ends only this thread; there is nothing on this stack to undo.
     unsafe { ExitThread(0) }
 }
 
-/// A thread está em código do convidado ou numa espera: pode ser terminada sem levar trava junto.
+/// The thread is in guest code or in a wait: it can be terminated without taking a lock with it.
 fn can_finish(l: &Line, h: HANDLE) -> bool {
     if l.inside.load(SeqCst) {
         return false;
@@ -595,21 +595,21 @@ fn can_finish(l: &Line, h: HANDLE) -> bool {
     if l.waiting.load(SeqCst) {
         return true;
     }
-    // SAFETY: CONTEXT zerado com as flags pedidas; a thread está suspensa.
+    // SAFETY: zeroed CONTEXT with the requested flags; the thread is suspended.
     let mut r: Records = unsafe { std::mem::zeroed() };
     let c = &mut r.0;
     c.ContextFlags = CONTEXT_FULL;
-    // SAFETY: handle de thread com acesso total.
+    // SAFETY: thread handle with full access.
     if unsafe { GetThreadContext(h, c) } == 0 {
         return false;
     }
     !in_module(c.Rip)
 }
 
-/// execve numa thread: as outras morrem, e quem chamou vira a líder.
+/// execve in a thread: the others die, and the caller becomes the leader.
 pub fn end_other() {
     let self_pid = EU.get();
-    // SAFETY: sem pré-condições.
+    // SAFETY: no preconditions.
     DYING.store(unsafe { GetCurrentThreadId() }, SeqCst);
     let mut turns = 0u32;
     loop {
@@ -621,11 +621,11 @@ pub fn end_other() {
             remain = true;
             wake(i);
             let h = l.handle.load(SeqCst) as HANDLE;
-            // Primeiro dá tempo de sair sozinha, na volta de uma syscall.
+            // First it gives them time to leave on their own, on the return from a syscall.
             if turns < 20 || h.is_null() || l.inside.load(SeqCst) {
                 continue;
             }
-            // SAFETY: handle da própria thread, guardado na entrada.
+            // SAFETY: handle of the thread itself, saved in the entry.
             unsafe {
                 if SuspendThread(h) == u32::MAX {
                     continue;
@@ -651,7 +651,7 @@ pub fn end_other() {
     }
     CLEAR_TID.set(0);
     ROBUST.set(0);
-    trace!("execve: restou uma thread");
+    trace!("execve: one thread left");
 }
 
 pub fn set_tid_address(addr: u64) -> i64 {
@@ -678,7 +678,7 @@ pub fn name() -> [u8; 16] {
     NAME.get()
 }
 
-/// munmap que pode alcançar a pilha em uso (musl desmonta a própria pilha antes de sair).
+/// munmap that can reach the stack in use (musl tears down its own stack before exiting).
 pub fn munmap(addr: u64, len: u64) -> i64 {
     let mark = 0u8;
     let here = std::ptr::from_ref(&mark) as u64;

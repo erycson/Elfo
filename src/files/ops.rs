@@ -1,5 +1,5 @@
-//! Operações por caminho: resolução (diretório corrente, ".." e links simbólicos), `stat`,
-//! criação, remoção, renomeação, atributos e travas.
+//! Per-path operations: resolution (current directory, ".." and symbolic links), `stat`,
+//! creation, removal, renaming, attributes and locks.
 
 use super::inotify;
 use super::meta::{Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Time};
@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub const AT_FDCWD: u64 = (-100i64) as u64;
 const MAX_LINKS: u32 = 40;
 
-/// Alvo, se o caminho (normalizado, sem links antes do fim) é um link simbólico.
+/// Target, if the path (normalized, with no links before the end) is a symbolic link.
 fn link_target(t: &Table, guest: &str) -> Option<String> {
     if is_proc(guest) {
         return None;
@@ -36,8 +36,8 @@ fn link_target(t: &Table, guest: &str) -> Option<String> {
     disk::read_link(&path).ok()
 }
 
-/// Caminho absoluto do convidado, resolvendo "..", e os links simbólicos dos componentes. No
-/// disco cada componente custa uma consulta, então só se olha com `everything` (ou quando há "..").
+/// Absolute guest path, resolving "..", and the symbolic links of the components. On
+/// disk each component costs a query, so it is only looked at with `everything` (or when there is "..").
 fn walk(
     t: &Table,
     base: &str,
@@ -48,8 +48,8 @@ fn walk(
     if path.is_empty() {
         return Err(-ENOENT);
     }
-    // Dentro de um `chroot` a raiz é o diretório da jaula: o ".." não passa dela, e um caminho
-    // ou link absoluto recomeça nela.
+    // Inside a `chroot` the root is the jail directory: ".." does not go past it, and an absolute path
+    // or link restarts there.
     let jail: Vec<String> = t
         .jail
         .split('/')
@@ -104,7 +104,7 @@ fn walk(
     Ok(format!("/{}", done.join("/")))
 }
 
-/// Base de um caminho relativo: o diretório corrente ou o do descritor `dirfd`.
+/// Base of a relative path: the current directory or that of descriptor `dirfd`.
 fn base_of(t: &Table, dirfd: u64, path: &str) -> Result<String, i64> {
     if path.starts_with('/') || dirfd as u32 == AT_FDCWD as u32 {
         return Ok(t.cwd.clone());
@@ -116,7 +116,7 @@ fn base_of(t: &Table, dirfd: u64, path: &str) -> Result<String, i64> {
     }
 }
 
-/// Resolve (dirfd, path) para um caminho absoluto. `follow`: seguir o link do último componente.
+/// Resolves (dirfd, path) to an absolute path. `follow`: follow the link of the last component.
 pub fn absolute(dirfd: u64, path: &str, follow: bool) -> Result<String, i64> {
     with(|t| {
         let base = base_of(t, dirfd, path)?;
@@ -124,8 +124,8 @@ pub fn absolute(dirfd: u64, path: &str, follow: bool) -> Result<String, i64> {
     })
 }
 
-/// Como `absolute`, mas olhando links também nos componentes do disco (usado ao repetir uma
-/// operação que não achou o caminho).
+/// Like `absolute`, but also looking at links in the disk components (used when repeating an
+/// operation that did not find the path).
 pub fn absolute_with_links(dirfd: u64, path: &str, follow: bool) -> Result<String, i64> {
     with(|t| {
         let base = base_of(t, dirfd, path)?;
@@ -133,8 +133,8 @@ pub fn absolute_with_links(dirfd: u64, path: &str, follow: bool) -> Result<Strin
     })
 }
 
-/// Executa `f` sobre o caminho resolvido; se ele não existir, tenta de novo seguindo os links
-/// do disco. Assim o caminho sem links não paga consultas a mais.
+/// Runs `f` on the resolved path; if it does not exist, tries again following the links
+/// of the disk. This way the link-free path does not pay for extra queries.
 pub fn with_path<T>(
     dirfd: u64,
     path: &str,
@@ -151,7 +151,7 @@ pub fn with_path<T>(
     }
 }
 
-/// `lstat` de um caminho já resolvido.
+/// `lstat` of an already-resolved path.
 pub fn stat_guest(guest: &str) -> Result<Stat, i64> {
     if is_proc(guest) {
         return super::stat_proc(guest);
@@ -191,7 +191,7 @@ pub fn stat_at(dirfd: u64, path: &str, follow: bool) -> Result<Stat, i64> {
             return Ok(Stat::simple(S_IFLNK | 0o777, target.len() as u64, ino));
         }
         let s = stat_guest(g)?;
-        // Um link que só foi visto agora precisa ser seguido na segunda tentativa.
+        // A link only seen now must be followed on the second attempt.
         if follow && s.mode & S_IFMT == S_IFLNK && !is_proc(g) {
             return Err(-ELOOP);
         }
@@ -199,7 +199,7 @@ pub fn stat_at(dirfd: u64, path: &str, follow: bool) -> Result<Stat, i64> {
     })
 }
 
-/// Diretório pai de um caminho em RAM precisa existir, como no Linux.
+/// The parent directory of a RAM path must exist, as on Linux.
 pub(super) fn require_parent(t: &Table, key: &str) -> Result<(), i64> {
     let parent = match key.rfind('/') {
         Some(0) | None => "/",
@@ -214,7 +214,7 @@ pub(super) fn require_parent(t: &Table, key: &str) -> Result<(), i64> {
     }
 }
 
-/// Como `with_path`, e se deu certo avisa o inotify com o caminho em que a operação valeu.
+/// Like `with_path`, and on success notifies inotify with the path the operation applied to.
 fn with_warning(
     dirfd: u64,
     path: &str,
@@ -286,7 +286,7 @@ fn has_children(t: &Table, key: &str) -> bool {
     !t.ram.paths(&prefix).is_empty()
 }
 
-/// unlink (`dir` falso) e rmdir (`dir` verdadeiro).
+/// unlink (`dir` false) and rmdir (`dir` true).
 pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
     with_warning(
         dirfd,
@@ -328,7 +328,7 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                 let r = if dir {
                     crate::hostfs::remove_dir(&p)
                 } else {
-                    // Link simbólico nativo para diretório: o Windows o remove como diretório.
+                    // Native symbolic link to a directory: Windows removes it as a directory.
                     crate::hostfs::remove_file(&p).or_else(|e| {
                         if s.mode & S_IFMT == S_IFLNK {
                             crate::hostfs::remove_dir(&p)
@@ -346,12 +346,12 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
 pub fn rename(
     from_fd: u64,
     from: &str,
-    para_fd: u64,
-    para: &str,
+    to_fd: u64,
+    to: &str,
     without_replace: bool,
 ) -> Result<(), i64> {
     let origin = absolute_with_links(from_fd, from, false)?;
-    let destination = absolute_with_links(para_fd, para, false)?;
+    let destination = absolute_with_links(to_fd, to, false)?;
     not_virtual(&origin)?;
     not_virtual(&destination)?;
     crate::cred::delete(&origin)?;
@@ -380,7 +380,7 @@ pub fn rename(
                 match (sa.is_dir(), sb.is_dir()) {
                     (false, true) => return Err(-EISDIR),
                     (true, false) => return Err(-ENOTDIR),
-                    // O Windows não substitui diretório; o Linux substitui o que está vazio.
+                    // Windows does not replace a directory; Linux replaces an empty one.
                     (true, true) => crate::hostfs::remove_dir(&b).map_err(|e| io_errno(&e))?,
                     (false, false) => {}
                 }
@@ -434,20 +434,20 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<
 }
 
 /// Hard link.
-pub fn link(from_fd: u64, from: &str, para_fd: u64, para: &str) -> Result<(), i64> {
+pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     let origin = absolute_with_links(from_fd, from, false)?;
-    let destination = absolute_with_links(para_fd, para, false)?;
+    let destination = absolute_with_links(to_fd, to, false)?;
     not_virtual(&origin)?;
     not_virtual(&destination)?;
     crate::cred::folder(&destination)?;
-    // Dois nomes para o mesmo arquivo: o cache de volume não distingue os dois caminhos.
-    crate::files::cache::turn_off_global("link duro");
+    // Two names for the same file: the volume cache does not tell the two paths apart.
+    crate::files::cache::turn_off_global("hard link");
     let r = with(|t| match (ram_key(t, &origin), ram_key(t, &destination)) {
         (Some(a), Some(b)) => {
             let n = match t.ram.get(&a) {
                 Some(RamEntry::File(n)) => n,
                 Some(RamEntry::Dir(_)) => return Err(-EPERM),
-                // Um link simbólico não é duplicado: o inode é do próprio link.
+                // A symbolic link is not duplicated: the inode belongs to the link itself.
                 Some(RamEntry::Link(..)) => return Err(-EPERM),
                 None => return Err(-ENOENT),
             };
@@ -518,7 +518,7 @@ pub fn readlink(dirfd: u64, path: &str) -> Result<String, i64> {
     })
 }
 
-/// Atributos a mudar em um caminho já resolvido.
+/// Attributes to change on an already-resolved path.
 #[derive(Clone, Copy)]
 pub enum Change {
     Mode(u32),
@@ -590,12 +590,12 @@ fn change_guest_without_warning(g: &str, change: Change) -> Result<(), i64> {
     })
 }
 
-/// chmod, chown e utime por caminho.
+/// chmod, chown and utime by path.
 pub fn change_at(dirfd: u64, path: &str, follow: bool, change: Change) -> Result<(), i64> {
     with_path(dirfd, path, follow, |g| change_guest(g, change))
 }
 
-/// fchmod, fchown e futimens.
+/// fchmod, fchown and futimens.
 pub fn change_fd(fd: u64, change: Change) -> Result<(), i64> {
     let name = with(|t| match t.fds.get(fd as usize) {
         Some(Some(Fd::Ram { node, name, .. })) => {
@@ -637,7 +637,7 @@ pub fn cwd() -> String {
     with(|t| t.root_outside(&t.cwd))
 }
 
-/// chroot(path): a raiz do convidado passa a ser o diretório `path`.
+/// chroot(path): the guest's root becomes the directory `path`.
 pub fn chroot(path: &str) -> Result<(), i64> {
     let destination = with_path(AT_FDCWD, path, true, |g| {
         if stat_guest(g)?.is_dir() {
@@ -650,7 +650,7 @@ pub fn chroot(path: &str) -> Result<(), i64> {
     Ok(())
 }
 
-/// Troca a máscara de criação e devolve a anterior.
+/// Swaps the creation mask and returns the previous one.
 pub fn umask(new: u32) -> u32 {
     with(|t| std::mem::replace(&mut t.umask, new & 0o777))
 }
@@ -684,9 +684,9 @@ pub fn truncate_path(path: &str, len: u64) -> Result<(), i64> {
     })
 }
 
-/// mknod: arquivo comum, FIFO e o nó de socket; dispositivos dão EPERM (só root os cria).
+/// mknod: regular file, FIFO and the socket node; devices give EPERM (only root creates them).
 pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
-    // S_IFSOCK é o nó criado pelo bind de um socket AF_UNIX.
+    // S_IFSOCK is the node created by the bind of an AF_UNIX socket.
     const S_IFSOCK: u32 = 0o140000;
     const S_IFIFO: u32 = 0o010000;
     let kind = match mode & S_IFMT {

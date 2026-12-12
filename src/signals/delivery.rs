@@ -1,9 +1,9 @@
-//! Entrega como no kernel: um frame na pilha do convidado (restorer, ucontext, siginfo, estado
-//! x87/SSE), o handler roda como código comum do convidado e `rt_sigreturn` repõe os
-//! registradores do ucontext.
+//! Delivery as in the kernel: a frame on the guest stack (restorer, ucontext, siginfo, x87/SSE
+//! state), the handler runs as ordinary guest code and `rt_sigreturn` restores the
+//! registers from the ucontext.
 //!
-//! O Windows monta o registro de exceção logo abaixo do rsp, então o frame não pode ser escrito
-//! de dentro do VEH: o contexto é guardado, e a montagem acontece na pilha da thread do Windows.
+//! Windows builds the exception record right below rsp, so the frame cannot be written
+//! from inside the VEH: the context is saved, and assembly happens on the Windows thread's stack.
 
 use super::{Info, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART};
 use crate::sys::errno::{EINTR, EINVAL, ENOMEM, EPERM, ERESTART};
@@ -14,14 +14,14 @@ use std::sync::OnceLock;
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 use windows_sys::Win32::System::Threading::TlsAlloc;
 
-/// CONTEXT_AMD64 com controle, inteiros, segmentos e ponto flutuante.
+/// CONTEXT_AMD64 with control, integers, segments and floating point.
 const CONTEXT_FULL: u32 = 0x0010_000F;
 const SS_ONSTACK: u64 = 1;
 const SS_DISABLE: u64 = 2;
 const MINSIGSTKSZ: u64 = 2048;
 const FRAME: u64 = 8 + 304 + 128;
 const FPSTATE: usize = 512;
-/// Área XSTATE do Linux: fxsave, cabeçalho de 64 bytes, metades altas dos YMM e a marca do fim.
+/// Linux XSTATE area: fxsave, 64-byte header, upper halves of the YMM and the end marker.
 const YMM: usize = 256;
 const XSTATE: usize = FPSTATE + 64 + YMM;
 const XSTATE_MARK_START: u32 = 0x4650_5853;
@@ -31,7 +31,7 @@ const XFEATURES: u64 = 7;
 const XSTATE_AVX: u32 = 2;
 const CONTEXT_XSTATE: u32 = 0x0010_0040;
 const RED_ZONE: u64 = 128;
-/// Flags que o convidado pode mudar pelo ucontext (as demais são do processador/sistema).
+/// Flags the guest may change through the ucontext (the others belong to the processor/system).
 const USER_FLAGS: u32 = 0x0004_0DD5;
 const DF: u32 = 0x400;
 
@@ -52,27 +52,27 @@ unsafe extern "system" {
 
 thread_local! {
     static STORED: UnsafeCell<Records> = const {
-        // SAFETY: CONTEXT zerada é um valor válido.
+        // SAFETY: a zeroed CONTEXT is a valid value.
         UnsafeCell::new(unsafe { std::mem::zeroed() })
     };
-    /// Syscall interrompida: (número, endereço que a executa de novo).
+    /// Interrupted syscall: (number, address that runs it again).
     static RESTART: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
-    /// Sinal de uma falha síncrona, entregue antes dos pendentes.
+    /// Signal from a synchronous fault, delivered before the pending ones.
     static FAIL: Cell<Option<Info>> = const { Cell::new(None) };
-    /// Metades altas dos YMM do convidado: na entrega, as interrompidas; no rt_sigreturn, as
-    /// que voltam. `None` sem AVX.
+    /// Upper halves of the guest's YMM: on delivery, the interrupted ones; on rt_sigreturn, the
+    /// ones coming back. `None` without AVX.
     static HIGH: Cell<Option<[u8; YMM]>> = const { Cell::new(None) };
-    /// sigaltstack: (base, flags, tamanho).
+    /// sigaltstack: (base, flags, size).
     static ALTERNATIVE: Cell<(u64, u64, u64)> = const { Cell::new((0, SS_DISABLE, 0)) };
 }
 
-/// Deslocamento no TEB da marca "há o que entregar", testada pelo trampolim na volta.
+/// Offset in the TEB of the "there is something to deliver" mark, tested by the trampoline on return.
 pub fn teb_delivery() -> u32 {
     static SLOT: OnceLock<u32> = OnceLock::new();
     *SLOT.get_or_init(|| {
-        // SAFETY: sem pré-condições.
+        // SAFETY: no preconditions.
         let i = unsafe { TlsAlloc() };
-        assert!(i < 64, "sem slot de TLS no TEB");
+        assert!(i < 64, "no TLS slot in the TEB");
         // TEB64.TlsSlots
         0x1480 + 8 * i
     })
@@ -80,18 +80,18 @@ pub fn teb_delivery() -> u32 {
 
 pub fn mark(v: bool) {
     let off = u64::from(teb_delivery());
-    // SAFETY: o slot de TLS é do loader.
+    // SAFETY: the TLS slot belongs to the loader.
     unsafe {
         std::arch::asm!("mov qword ptr gs:[{o}], {v}", o = in(reg) off, v = in(reg) u64::from(v),
             options(nostack, preserves_flags));
     }
 }
 
-/// Há algo a entregar nesta thread? Zera a marca.
+/// Is there something to deliver on this thread? Clears the mark.
 pub fn take_mark() -> bool {
     let off = u64::from(teb_delivery());
     let v: u64;
-    // SAFETY: o slot de TLS é do loader.
+    // SAFETY: the TLS slot belongs to the loader.
     unsafe {
         std::arch::asm!("xor {v:e}, {v:e}", "xchg {v}, qword ptr gs:[{o}]",
             v = out(reg) v, o = in(reg) off, options(nostack));
@@ -103,8 +103,8 @@ fn has_avx() -> bool {
     std::arch::is_x86_feature_detected!("avx")
 }
 
-/// Metades altas dos YMM num contexto de exceção (zeradas se o processador as tem no estado
-/// inicial).
+/// Upper halves of the YMM in an exception context (zero if the processor has them in the
+/// initial state).
 fn high_of(ctx: &CONTEXT) -> Option<[u8; YMM]> {
     if !has_avx() || ctx.ContextFlags & CONTEXT_XSTATE != CONTEXT_XSTATE {
         return None;
@@ -112,7 +112,7 @@ fn high_of(ctx: &CONTEXT) -> Option<[u8; YMM]> {
     let mut present = 0;
     let mut v = [0u8; YMM];
     let mut len = 0;
-    // SAFETY: contexto de exceção com área XSTATE.
+    // SAFETY: exception context with an XSTATE area.
     unsafe {
         if GetXStateFeaturesMask(ctx, &mut present) == 0 {
             return None;
@@ -125,11 +125,11 @@ fn high_of(ctx: &CONTEXT) -> Option<[u8; YMM]> {
     Some(v)
 }
 
-/// Põe as metades altas nos registradores. Só XMM/YMM mudam, e `RtlRestoreContext` repõe os XMM
-/// com instruções que preservam a metade alta.
+/// Puts the upper halves into the registers. Only XMM/YMM change, and `RtlRestoreContext` restores the XMM
+/// with instructions that preserve the upper half.
 #[target_feature(enable = "avx")]
 unsafe fn load_high(p: *const u8) {
-    // SAFETY: 256 bytes legíveis em `p`.
+    // SAFETY: 256 readable bytes at `p`.
     unsafe {
         std::arch::asm!(
             "vinsertf128 ymm0, ymm0, [{p}], 1",
@@ -154,11 +154,11 @@ unsafe fn load_high(p: *const u8) {
     }
 }
 
-/// Faz o contexto de uma exceção continuar na entrega de sinais, fora da pilha do convidado.
-/// `restart` vale quando a syscall devolveu ERESTART (em `ctx.Rax`).
+/// Makes an exception's context continue in signal delivery, off the guest stack.
+/// `restart` applies when the syscall returned ERESTART (in `ctx.Rax`).
 pub fn divert(ctx: &mut CONTEXT, restart: Option<(u64, u64)>) {
     mark(false);
-    // Um passo único pendente não pode seguir para dentro do handler.
+    // A pending single step cannot proceed into the handler.
     ctx.EFlags &= !0x100;
     RESTART.set(restart.filter(|_| ctx.Rax as i64 == -ERESTART));
     HIGH.set(high_of(ctx));
@@ -166,8 +166,8 @@ pub fn divert(ctx: &mut CONTEXT, restart: Option<(u64, u64)>) {
     (ctx.Rip, ctx.Rsp) = threads::context_host(dispatch);
 }
 
-/// Sinal liberado pela máscara que o rt_sigreturn repôs: as metades altas a salvar no novo
-/// frame são as que acabaram de sair do frame anterior.
+/// Signal released by the mask that rt_sigreturn restored: the upper halves to save in the new
+/// frame are the ones that just left the previous frame.
 pub fn divert_in_back(ctx: &mut CONTEXT) {
     let high = HIGH.get();
     divert(ctx, None);
@@ -177,16 +177,16 @@ pub fn divert_in_back(ctx: &mut CONTEXT) {
 }
 
 fn keep(ctx: &CONTEXT) {
-    // SAFETY: só esta thread toca o próprio buffer, e `dispatch` ainda não rodou.
+    // SAFETY: only this thread touches its own buffer, and `dispatch` has not run yet.
     STORED.with(|g| unsafe {
         (*g.get()).0 = *ctx;
-        // A cópia não leva a área XSTATE que o contexto da exceção possa anunciar.
+        // The copy does not carry the XSTATE area that the exception context may advertise.
         (*g.get()).0.ContextFlags = CONTEXT_FULL;
     });
 }
 
-/// Como `divert`, para uma falha do próprio código (SIGSEGV, SIGFPE...). Sinal ignorado ou
-/// bloqueado numa falha mata o processo, como no Linux.
+/// Like `divert`, for a fault in the code itself (SIGSEGV, SIGFPE...). An ignored or
+/// blocked signal on a fault kills the process, as on Linux.
 pub fn fail(ctx: &mut CONTEXT, info: Info) {
     let action = super::action(info.signal);
     if action[0] <= super::SIG_IGN || super::mask() & super::bit(info.signal) != 0 {
@@ -196,9 +196,9 @@ pub fn fail(ctx: &mut CONTEXT, info: Info) {
     divert(ctx, None);
 }
 
-/// Já na pilha do host: monta um frame por sinal entregável e volta ao convidado.
+/// Already on the host stack: builds one frame per deliverable signal and returns to the guest.
 extern "win64" fn dispatch() -> ! {
-    // SAFETY: preenchido por `divert`, nesta thread.
+    // SAFETY: filled in by `divert`, on this thread.
     let mut r: Records = STORED.with(|g| unsafe { *g.get() });
     {
         let _d = threads::enter();
@@ -207,29 +207,29 @@ extern "win64" fn dispatch() -> ! {
     if threads::end_now() {
         threads::goes_for_host(threads::end);
     }
-    // O handler começa e o programa continua com estes registradores.
+    // The handler starts and the program continues with these registers.
     restore(&r)
 }
 
-/// Volta do rt_sigreturn com AVX: já na pilha do host, repõe tudo.
+/// Return from rt_sigreturn with AVX: already on the host stack, restores everything.
 extern "win64" fn back() -> ! {
-    // SAFETY: preenchido por `do_return`, nesta thread.
+    // SAFETY: filled in by `do_return`, on this thread.
     let r: Records = STORED.with(|g| unsafe { *g.get() });
     restore(&r)
 }
 
 fn restore(r: &Records) -> ! {
     if let Some(v) = HIGH.take() {
-        // SAFETY: só há `Some` quando o processador tem AVX.
+        // SAFETY: there is only `Some` when the processor has AVX.
         unsafe { load_high(v.as_ptr()) };
     }
-    // SAFETY: contexto do convidado capturado por uma exceção, com rip e rsp ajustados.
+    // SAFETY: guest context captured by an exception, with rip and rsp adjusted.
     unsafe { RtlRestoreContext(&r.0, std::ptr::null()) }
 }
 
 fn mount_pending(ctx: &mut CONTEXT) {
     let mut restart = RESTART.take();
-    // A máscara que o frame mais antigo repõe: a de antes de um sigsuspend/ppoll, se houver.
+    // The mask the oldest frame restores: the one from before a sigsuspend/ppoll, if any.
     let mut restore = super::mask_previous();
     let mut fail = FAIL.take();
     loop {
@@ -265,7 +265,7 @@ fn mount_pending(ctx: &mut CONTEXT) {
         };
         super::define_mask(super::mask() | mask | own);
     }
-    // Nada rodou: a syscall recomeça e a máscara temporária sai.
+    // Nothing ran: the syscall restarts and the temporary mask goes away.
     if let Some((nr, ip)) = restart {
         (ctx.Rax, ctx.Rip) = (nr, ip);
     }
@@ -278,7 +278,7 @@ fn in_alternative(rsp: u64, (base, flags, size): (u64, u64, u64)) -> bool {
     flags & SS_DISABLE == 0 && rsp > base && rsp <= base + size
 }
 
-/// Escreve o frame e aponta `ctx` para o handler.
+/// Writes the frame and points `ctx` at the handler.
 fn mount(ctx: &mut CONTEXT, info: Info, handler: u64, flags: u64, restorer: u64, mask_old: u64) {
     let alt = ALTERNATIVE.get();
     let alt_inside = in_alternative(ctx.Rsp, alt);
@@ -293,7 +293,7 @@ fn mount(ctx: &mut CONTEXT, info: Info, handler: u64, flags: u64, restorer: u64,
     let base = ((fp - FRAME) & !15) - 8;
     let uc = base + 8;
     let si = uc + 304;
-    // SAFETY: área da pilha do convidado abaixo do rsp dele (ou a pilha alternativa).
+    // SAFETY: area of the guest stack below its rsp (or the alternate stack).
     let frame = unsafe { mem::slice_mut(base, (fp - base) as usize + size_fp) };
     frame.fill(0);
     let mut put = |address: u64, v: u64| {
@@ -342,14 +342,14 @@ fn mount(ctx: &mut CONTEXT, info: Info, handler: u64, flags: u64, restorer: u64,
             u64::from_le_bytes(v.try_into().expect("8 bytes")),
         );
     }
-    // SAFETY: FltSave tem os 512 bytes do formato fxsave.
+    // SAFETY: FltSave has the 512 bytes of the fxsave format.
     let state = unsafe {
         std::slice::from_raw_parts((&raw const ctx.Anonymous.FltSave).cast::<u8>(), FPSTATE)
     };
     let area = &mut frame[(fp - base) as usize..];
     area[..FPSTATE].copy_from_slice(state);
     if let Some(v) = high {
-        // struct _fpx_sw_bytes, no fim livre do fxsave.
+        // struct _fpx_sw_bytes, in the free tail of the fxsave.
         area[464..468].copy_from_slice(&XSTATE_MARK_START.to_le_bytes());
         area[468..472].copy_from_slice(&(XSTATE as u32 + 4).to_le_bytes());
         area[472..480].copy_from_slice(&XFEATURES.to_le_bytes());
@@ -370,22 +370,22 @@ fn mount(ctx: &mut CONTEXT, info: Info, handler: u64, flags: u64, restorer: u64,
     ctx.EFlags &= !DF;
 }
 
-/// rt_sigreturn: o rsp aponta para o ucontext (o restorer já saiu pelo `ret` do handler). Com
-/// AVX o resto da volta passa pela pilha do host; sem sinais novos, `ctx` é desviado para lá.
+/// rt_sigreturn: rsp points to the ucontext (the restorer already left through the handler's `ret`). With
+/// AVX the rest of the return goes through the host stack; with no new signals, `ctx` is diverted there.
 pub fn do_return(ctx: &mut CONTEXT) {
     HIGH.set(None);
     let uc = ctx.Rsp;
-    // SAFETY: frame montado por `mount`, possivelmente alterado pelo handler.
+    // SAFETY: frame built by `mount`, possibly changed by the handler.
     let read = |off: u64| unsafe { mem::read(uc + off, 8) };
     let r: [u64; 18] = std::array::from_fn(|i| read(40 + 8 * i as u64));
     [
         ctx.R8, ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15, ctx.Rdi, ctx.Rsi,
         ctx.Rbp, ctx.Rbx, ctx.Rdx, ctx.Rax, ctx.Rcx, ctx.Rsp, ctx.Rip,
-    ] = r[..17].try_into().expect("17 registradores");
+    ] = r[..17].try_into().expect("17 registers");
     ctx.EFlags = (ctx.EFlags & !USER_FLAGS) | (r[17] as u32 & USER_FLAGS);
     let fp = read(224);
     if fp != 0 {
-        // SAFETY: fpstate de 512 bytes; MXCSR é mascarado para não gerar #GP ao repor.
+        // SAFETY: 512-byte fpstate; MXCSR is masked to avoid #GP on restore.
         unsafe {
             let destination = (&raw mut ctx.Anonymous.FltSave).cast::<u8>();
             std::ptr::copy_nonoverlapping(fp as *const u8, destination, FPSTATE);
@@ -406,7 +406,7 @@ pub fn do_return(ctx: &mut CONTEXT) {
     super::define_mask(read(296));
 }
 
-/// Depois de `do_return`: repõe as metades altas dos YMM, que o contexto da exceção não leva.
+/// After `do_return`: restores the upper halves of the YMM, which the exception context does not carry.
 pub fn finish_return(ctx: &mut CONTEXT) {
     let high = HIGH.get();
     if high.is_some() {
@@ -415,18 +415,18 @@ pub fn finish_return(ctx: &mut CONTEXT) {
     }
 }
 
-/// No execve o programa novo começa sem pilha alternativa.
+/// On execve the new program starts without an alternate stack.
 pub fn no_exec() {
     ALTERNATIVE.set((0, SS_DISABLE, 0));
     mark(false);
 }
 
-/// sigaltstack(ss, old_ss). `rsp` é o do convidado: dentro da pilha alternativa ela não muda.
+/// sigaltstack(ss, old_ss). `rsp` is the guest's: inside the alternate stack it does not change.
 pub fn sigaltstack(new: u64, old: u64, rsp: u64) -> i64 {
     let current = ALTERNATIVE.get();
     let inside = in_alternative(rsp, current);
     let request = (new != 0).then(|| {
-        // SAFETY: stack_t do convidado: ss_sp, ss_flags (int), ss_size.
+        // SAFETY: the guest's stack_t: ss_sp, ss_flags (int), ss_size.
         unsafe {
             (
                 mem::read(new, 8),
@@ -436,7 +436,7 @@ pub fn sigaltstack(new: u64, old: u64, rsp: u64) -> i64 {
         }
     });
     if old != 0 {
-        // SAFETY: stack_t do convidado.
+        // SAFETY: the guest's stack_t.
         unsafe {
             mem::write(old, 8, current.0);
             mem::write(old + 8, 8, if inside { SS_ONSTACK } else { current.1 });

@@ -1,4 +1,4 @@
-//! Syscalls de arquivo: abrir, ler, `stat`, diretórios, nomes, atributos e tempos.
+//! File syscalls: open, read, `stat`, directories, names, attributes and times.
 
 use super::errno::{EACCES, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE};
 use super::io;
@@ -33,16 +33,16 @@ const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
 const STAT_SIZE: usize = 144;
 
-/// Lê o caminho C do convidado, rejeitando ponteiro nulo.
+/// Reads the guest's C path, rejecting a null pointer.
 pub(super) fn guest_path(addr: u64) -> Result<String, i64> {
     if addr == 0 {
         return Err(-EFAULT);
     }
-    // SAFETY: o convidado passa um ponteiro para string terminada em NUL (limitada a 4096).
+    // SAFETY: the guest passes a pointer to a NUL-terminated string (limited to 4096).
     Ok(unsafe { mem::cstr(addr, 4096) })
 }
 
-/// Converte o resultado interno no valor de retorno da syscall.
+/// Converts the internal result into the syscall's return value.
 fn ret(r: Result<(), i64>) -> i64 {
     r.map_or_else(|e| e, |()| 0)
 }
@@ -62,12 +62,12 @@ pub fn openat(dirfd: u64, path: u64, flags: u64, mode: u64) -> i64 {
     }
 }
 
-/// creat(path, mode) = open com O_WRONLY|O_CREAT|O_TRUNC.
+/// creat(path, mode) = open with O_WRONLY|O_CREAT|O_TRUNC.
 pub fn creat(path: u64, mode: u64) -> i64 {
     openat(AT_FDCWD, path, 0o1101, mode)
 }
 
-/// pread64(fd, buf, count, off): lê sem mudar a posição do descritor.
+/// pread64(fd, buf, count, off): reads without changing the descriptor's position.
 pub fn pread64(fd: u64, buf: u64, count: u64, off: u64) -> i64 {
     if count == 0 {
         return 0;
@@ -75,7 +75,7 @@ pub fn pread64(fd: u64, buf: u64, count: u64, off: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    // SAFETY: buf/count vêm do convidado, que deve passar um intervalo gravável.
+    // SAFETY: buf/count come from the guest, which must pass a writable range.
     let data = unsafe { mem::slice_mut(buf, count as usize) };
     match files::pread(fd, off, data) {
         Ok(n) => n as i64,
@@ -83,7 +83,7 @@ pub fn pread64(fd: u64, buf: u64, count: u64, off: u64) -> i64 {
     }
 }
 
-/// pwrite64(fd, buf, count, off): grava sem mudar a posição do descritor.
+/// pwrite64(fd, buf, count, off): writes without changing the descriptor's position.
 pub fn pwrite64(fd: u64, buf: u64, count: u64, off: u64) -> i64 {
     if count == 0 {
         return 0;
@@ -91,7 +91,7 @@ pub fn pwrite64(fd: u64, buf: u64, count: u64, off: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    // SAFETY: buf/count vêm do convidado, que deve passar um intervalo legível.
+    // SAFETY: buf/count come from the guest, which must pass a readable range.
     let data = unsafe { mem::slice(buf, count as usize) };
     match files::pwrite(fd, off, data) {
         Ok(n) => n as i64,
@@ -117,19 +117,19 @@ pub fn read(fd: u64, buf: u64, count: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    // SAFETY: buf/count vêm do convidado, que deve passar um intervalo gravável.
+    // SAFETY: buf/count come from the guest, which must pass a writable range.
     let dst = unsafe { mem::slice_mut(buf, count as usize) };
     files::read(fd, dst)
 }
 
-/// readv(fd, iov, cnt): lê em cada bloco do vetor, parando na primeira leitura curta.
+/// readv(fd, iov, cnt): reads into each block of the vector, stopping at the first short read.
 pub fn readv(fd: u64, iov: u64, cnt: u64) -> i64 {
     if let Some(s) = files::socket(fd) {
         return super::network::readv(&s, iov, cnt);
     }
     let mut total = 0i64;
     for i in 0..cnt {
-        // SAFETY: o array iov do convidado tem cnt entradas de 16 bytes (base, len).
+        // SAFETY: the guest's iov array has cnt entries of 16 bytes (base, len).
         let (base, len) = unsafe { (mem::read(iov + i * 16, 8), mem::read(iov + i * 16 + 8, 8)) };
         let r = read(fd, base, len);
         if r < 0 {
@@ -147,7 +147,7 @@ pub fn getdents64(fd: u64, buf: u64, count: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    // SAFETY: buf/count vêm do convidado, que deve passar um intervalo gravável.
+    // SAFETY: buf/count come from the guest, which must pass a writable range.
     let dst = unsafe { mem::slice_mut(buf, count as usize) };
     files::getdents64(fd, dst)
 }
@@ -167,7 +167,7 @@ pub fn fstat(fd: u64, statbuf: u64) -> i64 {
     }
 }
 
-/// newfstatat(dirfd, path, statbuf, flags); também serve stat e lstat.
+/// newfstatat(dirfd, path, statbuf, flags); also serves stat and lstat.
 pub fn newfstatat(dirfd: u64, path: u64, statbuf: u64, flags: u64) -> i64 {
     let p = match guest_path(path) {
         Ok(p) => p,
@@ -187,12 +187,12 @@ pub fn newfstatat(dirfd: u64, path: u64, statbuf: u64, flags: u64) -> i64 {
     }
 }
 
-/// Preenche `struct stat` do x86-64 (144 bytes).
+/// Fills the x86-64 `struct stat` (144 bytes).
 fn write_stat(buf: u64, s: &Stat) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    // SAFETY: buf aponta para uma struct stat de 144 bytes no convidado.
+    // SAFETY: buf points to a 144-byte struct stat in the guest.
     let dst = unsafe { mem::slice_mut(buf, STAT_SIZE) };
     dst.fill(0);
     let mut put = |off: usize, v: u64| dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
@@ -212,8 +212,8 @@ fn write_stat(buf: u64, s: &Stat) -> i64 {
     0
 }
 
-/// access/faccessat: existência; X_OK em arquivo comum exige algum bit de execução (o convidado é
-/// root, que passa nas demais permissões).
+/// access/faccessat: existence; X_OK on a regular file requires some execute bit (the guest is
+/// root, which passes the other permission checks).
 pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
     with_path(path, |p| {
         let s = ops::stat_at(dirfd, p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
@@ -239,7 +239,7 @@ pub fn readlinkat(dirfd: u64, path: u64, buf: u64, size: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    // SAFETY: buf/size vêm do convidado, que deve passar um intervalo gravável.
+    // SAFETY: buf/size come from the guest, which must pass a writable range.
     unsafe { mem::slice_mut(buf, n) }.copy_from_slice(&target.as_bytes()[..n]);
     n as i64
 }
@@ -259,24 +259,24 @@ pub fn unlinkat(dirfd: u64, path: u64, flags: u64) -> i64 {
     with_path(path, |p| ops::remove(dirfd, p, flags == AT_REMOVEDIR))
 }
 
-pub fn renameat2(from_fd: u64, from: u64, para_fd: u64, para: u64, flags: u64) -> i64 {
-    // RENAME_EXCHANGE e RENAME_WHITEOUT não são suportados (como em sistemas de arquivos que
-    // não os implementam).
+pub fn renameat2(from_fd: u64, from: u64, to_fd: u64, to: u64, flags: u64) -> i64 {
+    // RENAME_EXCHANGE and RENAME_WHITEOUT are not supported (as on filesystems that
+    // do not implement them).
     if flags & !RENAME_NOREPLACE != 0 {
         return -EINVAL;
     }
-    with_two(from, para, |a, b| {
-        ops::rename(from_fd, a, para_fd, b, flags == RENAME_NOREPLACE)
+    with_two(from, to, |a, b| {
+        ops::rename(from_fd, a, to_fd, b, flags == RENAME_NOREPLACE)
     })
 }
 
-pub fn linkat(from_fd: u64, from: u64, para_fd: u64, para: u64, flags: u64) -> i64 {
-    with_two(from, para, |a, b| {
+pub fn linkat(from_fd: u64, from: u64, to_fd: u64, to: u64, flags: u64) -> i64 {
+    with_two(from, to, |a, b| {
         if flags & AT_SYMLINK_FOLLOW != 0 {
             let real = ops::absolute_with_links(from_fd, a, true)?;
-            ops::link(AT_FDCWD, &real, para_fd, b)
+            ops::link(AT_FDCWD, &real, to_fd, b)
         } else {
-            ops::link(from_fd, a, para_fd, b)
+            ops::link(from_fd, a, to_fd, b)
         }
     })
 }
@@ -310,7 +310,7 @@ pub fn getcwd(buf: u64, size: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    // SAFETY: buf/size vêm do convidado e o intervalo é gravável.
+    // SAFETY: buf/size come from the guest and the range is writable.
     unsafe { mem::slice_mut(buf, cwd.len()) }.copy_from_slice(&cwd);
     cwd.len() as i64
 }
@@ -342,7 +342,7 @@ pub fn fchown(fd: u64, uid: u64, gid: u64) -> i64 {
     ret(ops::change_fd(fd, Change::Owner(uid as u32, gid as u32)))
 }
 
-/// Aplica tempos a (dirfd, path); `path` nulo age sobre o descritor, como no futimens.
+/// Applies times to (dirfd, path); a null `path` acts on the descriptor, as in futimens.
 fn change_times(dirfd: u64, path: u64, follow: bool, a: Option<Time>, m: Option<Time>) -> i64 {
     let change = Change::Times(a, m);
     if path == 0 {
@@ -351,13 +351,13 @@ fn change_times(dirfd: u64, path: u64, follow: bool, a: Option<Time>, m: Option<
     with_path(path, |p| ops::change_at(dirfd, p, follow, change))
 }
 
-/// Dois pares (segundos, fração) no endereço dado.
+/// Two (seconds, fraction) pairs at the given address.
 fn read_pairs(addr: u64) -> [(i64, i64); 2] {
-    let um = |a: u64| {
-        // SAFETY: o convidado passa duas estruturas de 16 bytes.
+    let one = |a: u64| {
+        // SAFETY: the guest passes two 16-byte structures.
         unsafe { (mem::read(a, 8) as i64, mem::read(a + 8, 8) as i64) }
     };
-    [um(addr), um(addr + 16)]
+    [one(addr), one(addr + 16)]
 }
 
 /// utimensat(dirfd, path, struct timespec[2], flags).
@@ -367,13 +367,13 @@ pub fn utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
         (Some(now), Some(now))
     } else {
         let pair = read_pairs(times);
-        let um = |(seg, nano): (i64, i64)| match nano {
+        let one = |(seg, nano): (i64, i64)| match nano {
             UTIME_NOW => Ok(Some(now)),
             UTIME_OMIT => Ok(None),
             0..1_000_000_000 => Ok(Some(Time { seg, nano })),
             _ => Err(-EINVAL),
         };
-        match (um(pair[0]), um(pair[1])) {
+        match (one(pair[0]), one(pair[1])) {
             (Ok(a), Ok(m)) => (a, m),
             _ => return -EINVAL,
         }
@@ -381,7 +381,7 @@ pub fn utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
     change_times(dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0, a, m)
 }
 
-/// utimes e futimesat: struct timeval[2] (microssegundos).
+/// utimes and futimesat: struct timeval[2] (microseconds).
 pub fn futimesat(dirfd: u64, path: u64, times: u64) -> i64 {
     let (a, m) = if times == 0 {
         let t = Time::now();
@@ -406,7 +406,7 @@ pub fn utime(path: u64, times: u64) -> i64 {
         let t = Time::now();
         (t, t)
     } else {
-        // SAFETY: struct utimbuf do convidado, 16 bytes.
+        // SAFETY: the guest's struct utimbuf, 16 bytes.
         let (a, m) = unsafe { (mem::read(times, 8) as i64, mem::read(times + 8, 8) as i64) };
         (Time { seg: a, nano: 0 }, Time { seg: m, nano: 0 })
     };
@@ -425,11 +425,11 @@ pub fn fsync(fd: u64) -> i64 {
     files::fsync(fd)
 }
 
-/// Atributos estendidos: nenhum objeto os tem. Listar devolve vazio, ler devolve ENODATA e
-/// gravar devolve EOPNOTSUPP, como num sistema de arquivos sem suporte a eles.
+/// Extended attributes: no object has them. Listing returns empty, reading returns ENODATA and
+/// writing returns EOPNOTSUPP, as on a filesystem without support for them.
 pub fn xattr(nr: u64, target: u64) -> i64 {
     let (set, get) = (matches!(nr, 188..=190 | 197..=199), matches!(nr, 191..=193));
-    // Variantes f* recebem descritor; l* não seguem o link final.
+    // f* variants take a descriptor; l* do not follow the final link.
     let exist = if matches!(nr, 190 | 193 | 196 | 199) {
         files::fstat(target).map(drop)
     } else {
@@ -458,14 +458,14 @@ pub fn sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64 {
     copy(in_fd, offset, out_fd, 0, count)
 }
 
-/// Posição apontada pelo convidado (off_t), se o ponteiro não for nulo.
+/// Position pointed to by the guest (off_t), if the pointer is not null.
 fn read_pos(addr: u64) -> Option<u64> {
-    // SAFETY: off_t do convidado.
+    // SAFETY: the guest's off_t.
     (addr != 0).then(|| unsafe { mem::read(addr, 8) })
 }
 
-/// Copia entre descritores por um buffer no host. Com ponteiro de posição, a operação começa
-/// nela, não move o descritor e o novo valor é devolvido; sem ele, usa a posição do descritor.
+/// Copies between descriptors through a host buffer. With a position pointer, the operation starts
+/// there, does not move the descriptor and the new value is returned; without it, it uses the descriptor's position.
 fn copy(in_fd: u64, off_in: u64, out_fd: u64, off_out: u64, count: u64) -> i64 {
     let mut pos = read_pos(off_in);
     let mut dest = read_pos(off_out);
@@ -499,7 +499,7 @@ fn copy(in_fd: u64, off_in: u64, out_fd: u64, off_out: u64, count: u64) -> i64 {
     }
     for (addr, value) in [(off_in, pos), (off_out, dest)] {
         if let Some(p) = value {
-            // SAFETY: o mesmo off_t do convidado.
+            // SAFETY: the same guest off_t.
             unsafe { mem::write(addr, 8, p) };
         }
     }
@@ -531,14 +531,14 @@ pub fn dup3(old: u64, new: u64, flags: u64) -> i64 {
     r
 }
 
-/// pipe/pipe2: grava os dois descritores (leitura, escrita) em `output`.
+/// pipe/pipe2: writes the two descriptors (read, write) to `output`.
 pub fn pipe2(output: u64, flags: u64) -> i64 {
     if output == 0 {
         return -EFAULT;
     }
     match files::create_pipe(flags) {
         Ok((r, w)) => {
-            // SAFETY: int pipefd[2] do convidado.
+            // SAFETY: the guest's int pipefd[2].
             unsafe {
                 mem::write(output, 4, r);
                 mem::write(output + 4, 4, w);
@@ -578,12 +578,12 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             }
             let ofd = cmd >= F_OFD_GETLK;
             let ptr = arg as *mut files::Flock;
-            // SAFETY: struct flock do convidado.
+            // SAFETY: the guest's struct flock.
             let mut f = unsafe { ptr.read_unaligned() };
             if cmd == F_GETLK || cmd == F_OFD_GETLK {
                 let r = files::query_registry(fd, &mut f, ofd);
                 if r == 0 {
-                    // SAFETY: mesma struct, que o convidado dá como saída.
+                    // SAFETY: same struct, which the guest provides as output.
                     unsafe { ptr.write_unaligned(f) };
                 }
                 r
@@ -596,7 +596,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     }
 }
 
-/// ioctl: nenhum descritor é um terminal por enquanto.
+/// ioctl: no descriptor is a terminal for now.
 pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     const FIONREAD: u64 = 0x541B;
     const FIONBIO: u64 = 0x5421;
@@ -605,7 +605,7 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         Err(e) => return e,
     };
     if crate::files::netlink::and_interface_request(request) {
-        // Valem em qualquer socket; em outro descritor, não.
+        // Valid on any socket; on another descriptor, not.
         return if files::socket(fd).is_some() {
             crate::files::netlink::ioctl(request, arg)
         } else {
@@ -619,14 +619,14 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         return -EFAULT;
     }
     if request == FIONBIO {
-        // SAFETY: int do convidado.
+        // SAFETY: the guest's int.
         let link = unsafe { mem::read(arg, 4) } != 0;
         let free_slot = if link { files::O_NONBLOCK } else { 0 };
         return files::setfl(fd, flags & !files::O_NONBLOCK | free_slot);
     }
     match files::available(fd) {
         Ok(n) => {
-            // SAFETY: int do convidado.
+            // SAFETY: the guest's int.
             unsafe { mem::write(arg, 4, u64::from(n)) };
             0
         }

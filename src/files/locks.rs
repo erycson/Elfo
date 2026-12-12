@@ -1,11 +1,11 @@
-//! Travas de arquivo do Linux: `fcntl` (de registro, POSIX e OFD) e `flock`. O Windows não tem
-//! essa semântica (a trava de bytes dele é obrigatória e é do processo), então a tabela é do
-//! loader: uma seção de memória com nome, dividida por todos os processos do Elfo.
+//! Linux file locks: `fcntl` (record, POSIX and OFD) and `flock`. Windows lacks
+//! these semantics (its byte-range lock is mandatory and per process), so the table belongs to the
+//! loader: a named memory section, shared by all Elfo processes.
 //!
-//! Donos, como no Linux: a trava POSIX é do processo e cai quando ele fecha qualquer descritor do
-//! arquivo; a OFD e a `flock` são da descrição aberta (duplicatas e filhos do fork a dividem) e
-//! caem com o último descritor. Processo morto não segura nada: a limpeza é feita por quem
-//! encontra o registro.
+//! Owners, as on Linux: a POSIX lock belongs to the process and is dropped when it closes any descriptor of the
+//! file; OFD and `flock` locks belong to the open description (duplicates and fork children share it) and
+//! are dropped with the last descriptor. A dead process holds nothing: cleanup is done by whoever
+//! finds the record.
 
 use crate::section::{self, Section};
 use crate::sys::errno::{EAGAIN, EDEADLK, ENOLCK};
@@ -27,13 +27,13 @@ use windows_sys::Win32::System::Threading::{
     WaitForMultipleObjects, WaitForSingleObject,
 };
 
-/// Fim de uma trava que vai até o infinito (`l_len` 0).
+/// End of a lock that extends to infinity (`l_len` 0).
 pub const END: u64 = u64::MAX;
 const RECORDS: usize = 4096;
 const WAITS: usize = 256;
-/// Processos que podem dividir uma mesma descrição travada.
+/// Processes that may share one locked description.
 const OWNERS: usize = 24;
-const NAME: &str = "Local\\elfo-travas-1";
+const NAME: &str = "Local\\elfo-locks-1";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Key {
@@ -42,14 +42,14 @@ pub struct Key {
 }
 
 impl Key {
-    /// Arquivo do temp FS: o inode já é único entre processos.
+    /// Temp FS file: the inode is already unique across processes.
     pub fn ram(ino: u64) -> Key {
         Key { vol: u64::MAX, ino }
     }
 
-    /// Objeto sem arquivo por trás (diretório, dispositivo): o caminho do convidado.
+    /// Object with no file behind it (directory, device): the guest path.
     fn name(name: &str) -> Key {
-        // FNV-1a: estável entre processos.
+        // FNV-1a: stable across processes.
         let ino = name.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3)
         });
@@ -60,9 +60,9 @@ impl Key {
     }
 
     fn from_disk(h: HANDLE) -> Option<Key> {
-        // SAFETY: estrutura só de inteiros, preenchida pela chamada.
+        // SAFETY: structure of only integers, filled in by the call.
         let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: handle de arquivo vivo (de quem guarda a marca).
+        // SAFETY: live file handle (belonging to whoever holds the mark).
         if unsafe { GetFileInformationByHandle(h, &mut i) } == 0 {
             return None;
         }
@@ -83,17 +83,17 @@ pub enum Class {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Registry {
-    /// 0 = livre; senão `Class`.
+    /// 0 = free; otherwise `Class`.
     class: u32,
     write: u32,
     vol: u64,
     ino: u64,
-    ini: u64,
-    /// Último byte (inclusive).
+    start: u64,
+    /// Last byte (inclusive).
     end: u64,
-    /// POSIX: o processo (`who`); OFD e flock: a descrição.
+    /// POSIX: the process (`who`); OFD and flock: the description.
     owner: u64,
-    /// Processos que seguram o registro (0 = vaga).
+    /// Processes holding the record (0 = vacant).
     owners: [u64; OWNERS],
 }
 
@@ -117,7 +117,7 @@ struct Common {
     _section: Section,
 }
 
-// SAFETY: o ponteiro só é usado com o mutex do sistema tomado.
+// SAFETY: the pointer is only used with the system mutex held.
 unsafe impl Send for Common {}
 unsafe impl Sync for Common {}
 
@@ -143,17 +143,17 @@ fn common() -> Option<&'static Common> {
         .as_ref()
 }
 
-/// Roda `f` com a tabela travada entre processos.
+/// Runs `f` with the table locked across processes.
 fn with<R>(f: impl FnOnce(&mut Table) -> R) -> Option<R> {
-    // As travas do próprio processo entram em fila antes (o mutex do NT é reentrante por thread).
+    // This process's own locks queue up first (the NT mutex is reentrant per thread).
     static LOCAL: Mutex<()> = Mutex::new(());
     let c = common()?;
     let _l = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: mutex válido pelo resto do processo. Abandonado (dono morto) também é nosso.
+    // SAFETY: mutex valid for the rest of the process. Abandoned (dead owner) is ours too.
     unsafe { WaitForSingleObject(c.mutex, u32::MAX) };
-    // SAFETY: a seção tem o tamanho de `Table`, zerada é válida, e o mutex dá acesso exclusivo.
+    // SAFETY: the section has the size of `Table`, zeroed is valid, and the mutex gives exclusive access.
     let r = f(unsafe { &mut *c.table });
-    // SAFETY: tomado acima.
+    // SAFETY: taken above.
     unsafe { ReleaseMutex(c.mutex) };
     Some(r)
 }
@@ -164,12 +164,12 @@ fn creation(h: HANDLE) -> u32 {
         dwHighDateTime: 0,
     };
     let (mut c, mut s, mut k, mut u) = (zero, zero, zero, zero);
-    // SAFETY: handle de processo e quatro FILETIME de saída.
+    // SAFETY: process handle and four output FILETIMEs.
     unsafe { GetProcessTimes(h, &mut c, &mut s, &mut k, &mut u) };
     c.dwLowDateTime
 }
 
-/// Identidade de um processo: o pid na parte baixa e o instante de criação, contra pid reusado.
+/// Identity of a process: the pid in the low part and the creation instant, against a reused pid.
 fn who_of(h: HANDLE, pid: u32) -> u64 {
     (u64::from(creation(h)) << 32) | u64::from(pid)
 }
@@ -178,11 +178,11 @@ fn self_pid() -> u64 {
     static EU: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let v = EU.load(SeqCst);
-    // No filho do fork o valor copiado é o do pai.
+    // In the fork child the copied value is the parent's.
     if v as u32 == pid {
         return v;
     }
-    // SAFETY: pseudo-handle do próprio processo.
+    // SAFETY: pseudo-handle of the process itself.
     let v = who_of(unsafe { GetCurrentProcess() }, pid);
     EU.store(v, SeqCst);
     v
@@ -192,7 +192,7 @@ fn alive(who: u64) -> bool {
     if who == self_pid() {
         return true;
     }
-    // SAFETY: handle fechado abaixo.
+    // SAFETY: handle closed below.
     let h = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -201,13 +201,13 @@ fn alive(who: u64) -> bool {
         )
     };
     if h.is_null() {
-        // SAFETY: leitura do erro da chamada acima.
+        // SAFETY: reads the error of the call above.
         return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
     }
-    // SAFETY: handle recém-aberto.
+    // SAFETY: freshly opened handle.
     let r =
         creation(h) == (who >> 32) as u32 && unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
-    // SAFETY: idem.
+    // SAFETY: same.
     unsafe { CloseHandle(h) };
     r
 }
@@ -225,7 +225,7 @@ impl Registry {
         self.class == Class::Flock as u32
     }
 
-    /// Tira os donos mortos; sem nenhum, o registro fica livre.
+    /// Drops dead owners; with none left, the record becomes free.
     fn scan(&mut self) -> bool {
         for d in &mut self.owners {
             if *d != 0 && !alive(*d) {
@@ -250,24 +250,24 @@ impl Registry {
     }
 }
 
-/// Um pedido de trava ou de destrava sobre um trecho.
+/// A lock or unlock request over a range.
 #[derive(Clone, Copy)]
 pub struct Request {
     pub class: Class,
     pub key: Key,
-    pub ini: u64,
+    pub start: u64,
     pub end: u64,
-    /// `None` destrava.
+    /// `None` unlocks.
     pub write: Option<bool>,
 }
 
-/// A trava que impede um pedido (para `F_GETLK`).
+/// The lock that blocks a request (for `F_GETLK`).
 #[derive(Clone, Copy)]
 pub struct Conflict {
     pub write: bool,
-    pub ini: u64,
+    pub start: u64,
     pub end: u64,
-    /// pid do dono; `None` para OFD (o Linux devolve -1).
+    /// pid of the owner; `None` for OFD (Linux returns -1).
     pub pid: Option<u32>,
     owner: u64,
 }
@@ -279,8 +279,8 @@ fn conflict(t: &mut Table, p: &Request, owner: u64) -> Option<Conflict> {
         if !r.matches_file(p.key)
             || r.flock() != flock
             || r.owner == owner
-            || r.ini > p.end
-            || r.end < p.ini
+            || r.start > p.end
+            || r.end < p.start
             || (!write && r.write == 0)
             || !r.scan()
         {
@@ -288,7 +288,7 @@ fn conflict(t: &mut Table, p: &Request, owner: u64) -> Option<Conflict> {
         }
         return Some(Conflict {
             write: r.write != 0,
-            ini: r.ini,
+            start: r.start,
             end: r.end,
             pid: (r.class == Class::Posix as u32).then_some(r.owner as u32),
             owner: r.owner,
@@ -297,11 +297,11 @@ fn conflict(t: &mut Table, p: &Request, owner: u64) -> Option<Conflict> {
     None
 }
 
-/// Troca o que `owner` tem no trecho pelo pedido, juntando e partindo como o Linux.
+/// Replaces what `owner` has in the range with the request, merging and splitting as Linux does.
 fn apply_in(t: &mut Table, p: &Request, owner: u64, who: u64) -> Result<(), i64> {
     let flock = p.class == Class::Flock;
-    let (mut ini, mut end) = (p.ini, p.end);
-    // Partir um trecho ao meio e gravar o novo pedem até duas vagas: conferidas antes de mexer.
+    let (mut start, mut end) = (p.start, p.end);
+    // Splitting a range in the middle and writing the new one need up to two slots: checked before touching anything.
     let mut slots = t.records.iter().filter(|r| r.free_slot()).take(2).count();
     if slots < 2 {
         for r in &mut t.records {
@@ -321,9 +321,9 @@ fn apply_in(t: &mut Table, p: &Request, owner: u64, who: u64) -> Result<(), i64>
             continue;
         }
         let same = p.write == Some(r.write != 0);
-        // Vizinho do mesmo tipo se junta.
-        let touch = r.ini <= p.end.saturating_add(u64::from(same))
-            && r.end.saturating_add(u64::from(same)) >= p.ini;
+        // A neighbor of the same kind merges.
+        let touch = r.start <= p.end.saturating_add(u64::from(same))
+            && r.end.saturating_add(u64::from(same)) >= p.start;
         if !touch {
             continue;
         }
@@ -336,19 +336,19 @@ fn apply_in(t: &mut Table, p: &Request, owner: u64, who: u64) -> Result<(), i64>
             }
         }
         if same {
-            ini = ini.min(r.ini);
+            start = start.min(r.start);
             end = end.max(r.end);
             r.class = 0;
-        } else if r.ini < p.ini && r.end > p.end {
+        } else if r.start < p.start && r.end > p.end {
             rest = Some(Registry {
-                ini: p.end + 1,
+                start: p.end + 1,
                 ..*r
             });
-            r.end = p.ini - 1;
-        } else if r.ini < p.ini {
-            r.end = p.ini - 1;
+            r.end = p.start - 1;
+        } else if r.start < p.start {
+            r.end = p.start - 1;
         } else if r.end > p.end {
-            r.ini = p.end + 1;
+            r.start = p.end + 1;
         } else {
             r.class = 0;
         }
@@ -358,7 +358,7 @@ fn apply_in(t: &mut Table, p: &Request, owner: u64, who: u64) -> Result<(), i64>
         write: u32::from(e),
         vol: p.key.vol,
         ino: p.key.ino,
-        ini,
+        start,
         end,
         owner,
         owners,
@@ -374,7 +374,7 @@ fn apply_in(t: &mut Table, p: &Request, owner: u64, who: u64) -> Result<(), i64>
     Ok(())
 }
 
-/// Quem espera por `who` fecha um ciclo? (só travas POSIX, como o Linux)
+/// Does whoever waits for `who` close a cycle? (POSIX locks only, as on Linux)
 fn cycle(t: &Table, self_pid: u64, mut por: u64) -> bool {
     for _ in 0..WAITS {
         if por == self_pid {
@@ -396,22 +396,22 @@ fn wait_let(t: &mut Table, who: u64) {
     }
 }
 
-/// A marca de uma descrição de arquivo aberto.
+/// The mark of an open file description.
 struct Description {
-    /// Identificação entre processos, dada no primeiro uso.
+    /// Identification across processes, given on first use.
     id: AtomicU64,
     key: OnceLock<Key>,
 }
 
-/// Quem este processo é nas travas POSIX: se nunca travou, fechar um descritor não custa nada.
+/// Who this process is in the POSIX locks: if it never locked, closing a descriptor costs nothing.
 static HAS_POSIX: AtomicBool = AtomicBool::new(false);
 static MY: Mutex<BTreeSet<Key>> = Mutex::new(BTreeSet::new());
 
-/// Um descritor de uma descrição. Vai junto no `Fd`, declarada antes do arquivo para ser solta
-/// enquanto o handle ainda vale.
+/// A descriptor of a description. Goes along in the `Fd`, declared before the file so it is released
+/// while the handle is still valid.
 pub struct Mark {
     desc: Arc<Description>,
-    /// Handle do arquivo do disco (0: a chave já é conhecida).
+    /// Disk file handle (0: the key is already known).
     h: usize,
 }
 
@@ -442,7 +442,7 @@ impl Mark {
         Mark::new(Some(Key::name(name)), 0)
     }
 
-    /// Marca de uma duplicata; `f` é o handle novo, se for arquivo do disco.
+    /// Mark of a duplicate; `f` is the new handle, if it is a disk file.
     pub fn duplicate(&self, f: Option<&File>) -> Mark {
         Mark {
             desc: Arc::clone(&self.desc),
@@ -458,7 +458,7 @@ impl Mark {
         Some(*self.desc.key.get_or_init(|| c))
     }
 
-    /// A descrição de um descritor que chegou continua a de quem mandou.
+    /// The description of an incoming descriptor remains the sender's.
     pub fn define_id(&self, id: u64) {
         self.desc.id.store(id, SeqCst);
     }
@@ -486,7 +486,7 @@ impl Mark {
         }
     }
 
-    /// Uma tentativa, sem bloquear. `wait` registra que este processo vai insistir (EDEADLK).
+    /// One attempt, without blocking. `wait` records that this process will keep trying (EDEADLK).
     pub fn attempt(&self, p: Request, wait: bool) -> Result<(), i64> {
         let owner = self.owner(p.class);
         let who = self_pid();
@@ -495,7 +495,7 @@ impl Mark {
             MY.lock().unwrap_or_else(|e| e.into_inner()).insert(p.key);
         }
         with(|t| {
-            // A conversão de `flock` solta a antiga antes de tentar.
+            // The `flock` conversion releases the old lock before trying.
             if p.class == Class::Flock {
                 let release = Request { write: None, ..p };
                 apply_in(t, &release, owner, who)?;
@@ -517,12 +517,12 @@ impl Mark {
         .unwrap_or(Err(-ENOLCK))
     }
 
-    /// Desistiu de esperar (sinal).
+    /// Gave up waiting (signal).
     pub fn give_up(&self) {
         with(|t| wait_let(t, self_pid()));
     }
 
-    /// `F_GETLK`: a primeira trava que impediria o pedido.
+    /// `F_GETLK`: the first lock that would block the request.
     pub fn query(&self, p: Request) -> Option<Conflict> {
         let owner = self.owner(p.class);
         with(|t| conflict(t, &p, owner)).flatten()
@@ -531,7 +531,7 @@ impl Mark {
 
 impl Drop for Mark {
     fn drop(&mut self) {
-        // POSIX: fechar qualquer descritor do arquivo solta as travas do processo.
+        // POSIX: closing any descriptor of the file releases the process's locks.
         if HAS_POSIX.load(SeqCst)
             && let Some(key) = self.key()
             && MY.lock().unwrap_or_else(|e| e.into_inner()).remove(&key)
@@ -565,12 +565,12 @@ impl Drop for Description {
     }
 }
 
-/// A descrição já foi travada alguma vez?
+/// Has the description ever been locked?
 pub fn marked(m: &Mark) -> bool {
     m.desc.id.load(SeqCst) != 0
 }
 
-/// Fork, no filho: passa a segurar as travas das descrições que herdou (`marks`).
+/// Fork, in the child: starts holding the locks of the descriptions it inherited (`marks`).
 pub fn inherit<'a>(marks: impl Iterator<Item = &'a Mark>) {
     let child = self_pid();
     let ids: BTreeSet<u64> = marks
@@ -594,8 +594,8 @@ pub fn inherit<'a>(marks: impl Iterator<Item = &'a Mark>) {
     });
 }
 
-/// Evento herdável que o filho do fork sinaliza depois de assumir as travas herdadas. Sem ele o
-/// pai poderia fechar o descritor antes e a trava cair.
+/// Inheritable event that the fork child signals after taking over the inherited locks. Without it the
+/// parent could close the descriptor first and the lock would drop.
 pub struct Warning(HANDLE);
 
 impl Warning {
@@ -605,32 +605,32 @@ impl Warning {
             lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: 1,
         };
-        // SAFETY: evento anônimo, sem sinal.
+        // SAFETY: anonymous event, unsignaled.
         let h = unsafe { CreateEventW(&sa, 1, 0, std::ptr::null()) };
         (!h.is_null()).then_some(Warning(h))
     }
 
     pub fn warn(self) {
-        // SAFETY: handle vivo.
+        // SAFETY: live handle.
         unsafe { SetEvent(self.0) };
     }
 
-    /// No pai: até o filho avisar ou morrer.
+    /// In the parent: until the child signals or dies.
     pub fn wait(self, child: HANDLE) {
         let h = [self.0, child];
-        // SAFETY: dois handles vivos.
+        // SAFETY: two live handles.
         unsafe { WaitForMultipleObjects(2, h.as_ptr(), 0, u32::MAX) };
     }
 }
 
 impl Drop for Warning {
     fn drop(&mut self) {
-        // SAFETY: handle criado em `new`, fechado uma vez por processo.
+        // SAFETY: handle created in `new`, closed once per process.
         unsafe { CloseHandle(self.0) };
     }
 }
 
-/// Fork, no filho: as travas POSIX do pai não são herdadas.
+/// Fork, in the child: the parent's POSIX locks are not inherited.
 pub fn in_child() {
     HAS_POSIX.store(false, SeqCst);
     MY.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -640,11 +640,11 @@ pub fn in_child() {
 mod tests {
     use super::*;
 
-    fn request(m: &Mark, class: Class, ini: u64, end: u64, write: Option<bool>) -> Request {
+    fn request(m: &Mark, class: Class, start: u64, end: u64, write: Option<bool>) -> Request {
         Request {
             class,
             key: m.key().unwrap(),
-            ini,
+            start,
             end,
             write,
         }
@@ -652,20 +652,20 @@ mod tests {
 
     #[test]
     fn ofd_splits_merges_and_conflicts_between_descriptions() {
-        let name = format!("/teste-{}", std::process::id());
+        let name = format!("/test-{}", std::process::id());
         let (a, b) = (Mark::name(&name), Mark::name(&name));
         let ofd = |m: &Mark, i, f, e| m.attempt(request(m, Class::Ofd, i, f, e), false);
         assert_eq!(ofd(&a, 0, 99, Some(true)), Ok(()));
         assert_eq!(ofd(&b, 50, 60, Some(false)), Err(-EAGAIN));
-        // Destravar o meio parte o trecho.
+        // Unlocking the middle splits the range.
         assert_eq!(ofd(&a, 40, 59, None), Ok(()));
         assert_eq!(ofd(&b, 40, 59, Some(true)), Ok(()));
         assert_eq!(ofd(&b, 39, 39, Some(false)), Err(-EAGAIN));
         let c = b
             .query(request(&b, Class::Ofd, 0, END, Some(true)))
             .unwrap();
-        assert_eq!((c.ini, c.end, c.write, c.pid), (0, 39, true, None));
-        // Rebaixar para leitura deixa outra leitura entrar.
+        assert_eq!((c.start, c.end, c.write, c.pid), (0, 39, true, None));
+        // Downgrading to read lets another read in.
         assert_eq!(ofd(&a, 0, 39, Some(false)), Ok(()));
         assert_eq!(ofd(&b, 0, 10, Some(false)), Ok(()));
         drop(a);
@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn flock_and_fcntl_do_not_see_each_other_and_the_duplicate_holds_the_lock() {
-        let name = format!("/teste-flock-{}", std::process::id());
+        let name = format!("/test-flock-{}", std::process::id());
         let (a, b) = (Mark::name(&name), Mark::name(&name));
         let f = |m: &Mark, class, e| m.attempt(request(m, class, 0, END, e), false);
         assert_eq!(f(&a, Class::Flock, Some(true)), Ok(()));

@@ -1,28 +1,28 @@
-//! Arquivo em RAM (temp FS). O conteúdo é um índice de segmentos; cada segmento é uma seção de
-//! paginação do tamanho do passo de crescimento, só reservada (`SEC_RESERVE`): endereço sem memória.
-//! A memória é cobrada (commit) conforme o arquivo cresce. Crescer nunca copia nem troca seção:
-//! faz commit no segmento atual ou acrescenta um segmento ao índice.
+//! File in RAM (temp FS). The content is an index of segments; each segment is a paging section
+//! the size of the growth step, only reserved (`SEC_RESERVE`): address without memory.
+//! Memory is charged (commit) as the file grows. Growing never copies or swaps a section:
+//! it commits in the current segment or appends a segment to the index.
 //!
-//! `mmap` compartilhado monta uma faixa contínua com os segmentos (`section::map_contiguo`). Como
-//! os segmentos nunca mudam, o ponteiro do convidado continua valendo enquanto o arquivo cresce, e
-//! `read`/`write` enxergam a mesma memória. Mapear além do fim do arquivo é permitido, como no
-//! Linux: os segmentos ficam reservados e passam a existir quando o arquivo chega neles; antes
-//! disso o acesso falha (no Linux, SIGBUS).
+//! Shared `mmap` builds a contiguous range from the segments (see `section`). Since
+//! segments never change, the guest pointer stays valid while the file grows, and
+//! `read`/`write` see the same memory. Mapping past the end of the file is allowed, as on
+//! Linux: the segments stay reserved and come into existence when the file reaches them; before
+//! that, access fails (on Linux, SIGBUS).
 //!
-//! Passo: `ELFO_CRESCE` = `kb:N`, `mb:N` ou `gb:N` (arredondado para múltiplo de 64 KB; padrão
+//! Step: `ELFO_CRESCE` = `kb:N`, `mb:N` or `gb:N` (rounded to a multiple of 64 KB; default
 //! `mb:8`).
 //!
-//! Invariantes:
-//! - todo byte commitado além do tamanho do arquivo é zero;
-//! - um segmento mapeado pelo convidado (`Arc` da seção com mais de um dono) está commitado
-//!   exatamente até a página do fim do arquivo: a primeira página inteira além dele falha ao
-//!   acesso, como no Linux.
+//! Invariants:
+//! - every committed byte beyond the file size is zero;
+//! - a segment mapped by the guest (`Arc` of the section with more than one owner) is committed
+//!   exactly up to the page at the end of the file: the first whole page beyond it faults on
+//!   access, as on Linux.
 //!
-//! O nome, o tamanho e o índice vivem na memória comum à árvore de processos (`common`): pai e
-//! filho do fork veem o mesmo arquivo. Cada seção tem o handle entregue a todos os processos.
+//! The name, the size and the index live in the memory common to the process tree (`common`): fork's
+//! parent and child see the same file. Each section has its handle delivered to all processes.
 //!
-//! Ordem de travas: TABELA de arquivos -> STATE do mm -> árvore (`common`) -> este nó. Este nó nunca
-//! chama o mm.
+//! Lock order: file TABLE -> mm STATE -> tree (`common`) -> this node. This node never
+//! calls mm.
 
 pub mod common;
 mod cursor;
@@ -42,24 +42,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use windows_sys::Win32::System::Memory::PAGE_READWRITE;
 
-/// Passo padrão de crescimento.
+/// Default growth step.
 const STEP_DEFAULT: u64 = 2 << 20;
-/// Limite de posições do índice, para um deslocamento absurdo virar erro e não esgotar a memória.
+/// Limit of index positions, so an absurd offset becomes an error instead of exhausting memory.
 const MAX_SEGMENTS: u64 = 1 << 22;
 
-/// Passo configurado em `ELFO_CRESCE`, lido uma vez.
+/// Step configured in `ELFO_CRESCE`, read once.
 fn step_configured() -> u64 {
     static STEP: OnceLock<u64> = OnceLock::new();
     *STEP.get_or_init(|| match std::env::var("ELFO_CRESCE") {
         Err(_) => STEP_DEFAULT,
         Ok(v) => read_step(&v).unwrap_or_else(|| {
-            eprintln!("[loader] ELFO_CRESCE invalido ({v}); usando mb:2");
+            eprintln!("[loader] ELFO_CRESCE invalid ({v}); using mb:2");
             STEP_DEFAULT
         }),
     })
 }
 
-/// `kb:N`, `mb:N` ou `gb:N`, arredondado para cima ao múltiplo de 64 KB.
+/// `kb:N`, `mb:N` or `gb:N`, rounded up to a multiple of 64 KB.
 fn read_step(v: &str) -> Option<u64> {
     let (unit, n) = v.split_once(':')?;
     let places = match unit {
@@ -75,36 +75,36 @@ fn read_step(v: &str) -> Option<u64> {
     Some(bytes.next_multiple_of(GRAN))
 }
 
-/// Um segmento, na memória comum.
+/// A segment, in the common memory.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Seg {
-    /// 0 = buraco (zeros).
+    /// 0 = hole (zeros).
     id: u64,
-    /// Bytes commitados a partir do início do segmento.
+    /// Bytes committed from the start of the segment.
     with: u64,
-    /// `(pid, handle)`: o handle da seção entregue a cada processo da árvore. É ele que mantém a
-    /// seção viva enquanto o arquivo existir; só quem solta o segmento o fecha.
+    /// `(pid, handle)`: the section handle delivered to each process of the tree. It is what keeps the
+    /// section alive while the file exists; only whoever releases the segment closes it.
     copies: Vector,
 }
 
-/// O arquivo, na memória comum.
+/// The file, in the common memory.
 #[repr(C)]
 struct Node {
     ino: u64,
     attr: Attr,
     step: u64,
-    /// Tamanho do arquivo, como o convidado vê (`fstat`, `lseek`).
+    /// File size, as the guest sees it (`fstat`, `lseek`).
     len: u64,
-    /// Nomes que apontam para ele.
+    /// Names that point to it.
     names: u64,
-    /// Processos que o têm aberto ou mapeado (pids).
+    /// Processes that have it open or mapped (pids).
     owners: Vector,
-    /// Índice = deslocamento / passo.
+    /// Index = offset / step.
     segs: Vector,
-    /// Alvo, se é link simbólico.
+    /// Target, if it is a symbolic link.
     target: Vector,
-    /// Selos de `fcntl` (`F_SEAL_*`).
+    /// `fcntl` seals (`F_SEAL_*`).
     seals: u32,
 }
 
@@ -114,22 +114,22 @@ const SEAL_GROW: u32 = 4;
 const SEAL_WRITE: u32 = 8;
 const SEAL_WRITE_FUTURE: u32 = 0x10;
 
-/// Todos os arquivos que existem (o fork e a varredura precisam deles). Com a trava tomada.
+/// All the files that exist (fork and the sweep need them). With the lock held.
 fn all() -> &'static mut Vector {
     let p = common::nodes_root();
-    // SAFETY: campo do cabeçalho; zero é "ainda não criado".
+    // SAFETY: header field; zero means "not created yet".
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<Vector>()).expect("memoria comum");
+            *p = common::allocate(size_of::<Vector>()).expect("common memory");
         }
         &mut *(*p as *mut Vector)
     }
 }
 
-/// O segmento deste processo: a seção e a view do loader sobre ela.
+/// This process's segment: the section and the loader's view of it.
 struct Local {
     id: u64,
-    /// Cada mapeamento do convidado guarda um clone; enquanto houver um, há páginas à vista.
+    /// Each guest mapping keeps a clone; while there is one, there are pages in view.
     sec: Arc<Section>,
     view: u64,
 }
@@ -140,7 +140,7 @@ impl Drop for Local {
     }
 }
 
-/// Um arquivo em RAM, visto por este processo. Há um só por arquivo.
+/// A file in RAM, as seen by this process. There is only one per file.
 pub struct RamNode {
     no: u64,
     pub meta: Meta,
@@ -150,7 +150,7 @@ pub struct RamNode {
 static NOS: Mutex<BTreeMap<u64, Weak<RamNode>>> = Mutex::new(BTreeMap::new());
 
 fn nodes() -> MutexGuard<'static, BTreeMap<u64, Weak<RamNode>>> {
-    NOS.lock().expect("mutex dos arquivos em RAM envenenado")
+    NOS.lock().expect("RAM files mutex poisoned")
 }
 
 fn self_pid() -> u32 {
@@ -158,9 +158,9 @@ fn self_pid() -> u32 {
 }
 
 fn enter(owners: &mut Vector, pid: u32) {
-    // SAFETY: o vetor de donos é de u32.
+    // SAFETY: the owners vector is of u32.
     if !unsafe { owners.slice::<u32>() }.contains(&pid) {
-        owners.push(pid).expect("memoria comum");
+        owners.push(pid).expect("common memory");
     }
 }
 
@@ -168,14 +168,14 @@ fn leave(owners: &mut Vector, holds: impl Fn(u32) -> bool) {
     let mut i = owners.len();
     while i > 0 {
         i -= 1;
-        // SAFETY: idem; `i` dentro do vetor.
+        // SAFETY: same; `i` within the vector.
         if !holds(unsafe { owners.slice::<u32>() }[i]) {
             owners.remove::<u32>(i);
         }
     }
 }
 
-/// Entrega a seção a todos os processos da árvore.
+/// Delivers the section to all processes of the tree.
 fn distribute(sec: &Section, copies: &mut Vector) {
     let mut pids = tree::pids();
     if !pids.contains(&self_pid()) {
@@ -183,18 +183,18 @@ fn distribute(sec: &Section, copies: &mut Vector) {
     }
     for pid in pids {
         if let Some(h) = sec.delivery(pid) {
-            copies.push((pid, h)).expect("memoria comum");
+            copies.push((pid, h)).expect("common memory");
         }
     }
 }
 
-/// Solta o segmento: fecha a seção em cada processo. Com a trava tomada.
+/// Releases the segment: closes the section in each process. With the lock held.
 fn release_seg(s: &mut Seg) {
     if s.id == 0 {
         return;
     }
     let alive = tree::pids();
-    // SAFETY: o vetor de cópias é de (pid, handle).
+    // SAFETY: the copies vector is of (pid, handle).
     for &(pid, h) in unsafe { s.copies.slice::<(u32, u32)>() }.iter() {
         if pid == self_pid() || alive.contains(&pid) {
             section::close_in(pid, h);
@@ -208,34 +208,34 @@ fn release_seg(s: &mut Seg) {
     };
 }
 
-/// Outro processo também tem o arquivo: um segmento dele não pode ser trocado nem solto, ou o
-/// mapeamento de lá ficaria olhando a seção velha. Zera-se no lugar.
+/// Another process also has the file: one of its segments cannot be swapped or released, or the
+/// mapping over there would be left looking at the old section. It is zeroed in place.
 fn shared(n: &Node) -> bool {
     n.owners.len() > 1
 }
 
-/// Zera [a, b) do segmento `i` (dentro do que está commitado) e devolve as páginas físicas.
+/// Zeroes [a, b) of segment `i` (within what is committed) and returns the physical pages.
 fn zero(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, a: u64, b: u64) -> Result<(), i64> {
-    // SAFETY: vetor de Seg; `i` existe.
+    // SAFETY: vector of Seg; `i` exists.
     let with = (unsafe { n.segs.slice::<Seg>() })[i].with;
     let (a, b) = (a.min(with), b.min(with));
     if a < b {
         let v = local(n, l, i)?.view;
-        // SAFETY: [a, b) está commitado na view do segmento.
+        // SAFETY: [a, b) is committed in the segment's view.
         unsafe { std::ptr::write_bytes((v + a) as *mut u8, 0, (b - a) as usize) };
         section::discard(v + a, b - a);
     }
     Ok(())
 }
 
-/// Apaga o arquivo se ninguém mais o nomeia nem o tem aberto. Com a trava tomada.
+/// Deletes the file if nobody else names it or has it open. With the lock held.
 fn maybe_delete(no: u64) {
-    // SAFETY: nó vivo (está em `all`).
+    // SAFETY: live node (it is in `all`).
     let n = unsafe { &mut *(no as *mut Node) };
     if n.names != 0 || n.owners.len() != 0 {
         return;
     }
-    // SAFETY: o vetor de segmentos é de Seg.
+    // SAFETY: the segments vector is of Seg.
     for s in unsafe { n.segs.slice::<Seg>() } {
         release_seg(s);
     }
@@ -243,32 +243,32 @@ fn maybe_delete(no: u64) {
     n.owners.release::<u32>();
     n.target.release::<u8>();
     let t = all();
-    // SAFETY: o vetor de nós é de u64.
+    // SAFETY: the nodes vector is of u64.
     if let Some(i) = unsafe { t.slice::<u64>() }.iter().position(|&x| x == no) {
         t.remove::<u64>(i);
     }
     common::release(no, size_of::<Node>());
 }
 
-/// Tira os donos que morreram sem avisar (SIGKILL) e apaga o que sobrou sem ninguém.
+/// Removes the owners that died without notice (SIGKILL) and deletes what is left with nobody.
 pub fn scan() {
     let _t = common::lock();
     let mut alive = tree::pids();
     alive.push(self_pid());
-    // SAFETY: o vetor de nós é de u64; a cópia permite apagar durante o laço.
+    // SAFETY: the nodes vector is of u64; the copy allows deleting during the loop.
     let list = unsafe { all().slice::<u64>() }.to_vec();
     for no in list {
-        // SAFETY: nó da lista.
+        // SAFETY: node from the list.
         leave(&mut unsafe { &mut *(no as *mut Node) }.owners, |p| {
-            // 0: um descritor a caminho por `SCM_RIGHTS`.
+            // 0: a descriptor on its way via `SCM_RIGHTS`.
             p == 0 || alive.contains(&p)
         });
         maybe_delete(no);
     }
 }
 
-/// No pai, logo depois do fork e ainda na trava: o filho passa a segurar o que herdou (arquivos
-/// abertos, seções e posições). Os handles herdados têm no filho o mesmo valor que têm aqui.
+/// In the parent, right after fork and still under the lock: the child starts holding what it inherited (open
+/// files, sections and positions). The inherited handles have the same value in the child as they have here.
 pub fn to_child(child: u32) {
     let _t = common::lock();
     let open: Vec<u64> = nodes()
@@ -276,32 +276,32 @@ pub fn to_child(child: u32) {
         .filter(|(_, w)| w.strong_count() > 0)
         .map(|(&no, _)| no)
         .collect();
-    // SAFETY: o vetor de nós é de u64.
+    // SAFETY: the nodes vector is of u64.
     for &no in unsafe { all().slice::<u64>() }.iter() {
-        // SAFETY: nó da lista.
+        // SAFETY: node from the list.
         let n = unsafe { &mut *(no as *mut Node) };
-        // Um processo morto pode ter tido o mesmo pid.
+        // A dead process may have had the same pid.
         leave(&mut n.owners, |p| p != child);
         if open.contains(&no) {
             enter(&mut n.owners, child);
         }
-        // SAFETY: vetor de Seg.
+        // SAFETY: vector of Seg.
         for s in unsafe { n.segs.slice::<Seg>() } {
             let mut i = s.copies.len();
             while i > 0 {
                 i -= 1;
-                // SAFETY: vetor de (pid, handle).
+                // SAFETY: vector of (pid, handle).
                 if unsafe { s.copies.slice::<(u32, u32)>() }[i].0 == child {
                     s.copies.remove::<(u32, u32)>(i);
                 }
             }
-            // SAFETY: idem.
+            // SAFETY: same.
             let my = unsafe { s.copies.slice::<(u32, u32)>() }
                 .iter()
                 .find(|c| c.0 == self_pid())
                 .map(|c| c.1);
             if let Some(h) = my {
-                s.copies.push((child, h)).expect("memoria comum");
+                s.copies.push((child, h)).expect("common memory");
             }
         }
     }
@@ -310,12 +310,12 @@ pub fn to_child(child: u32) {
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-/// Número único na árvore (inodes e segmentos).
+/// Unique number in the tree (inodes and segments).
 fn new_id() -> u64 {
     (u64::from(self_pid()) << 32) | NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Divide [off, off+n) pelos segmentos: (índice, deslocamento dentro do segmento, bytes).
+/// Splits [off, off+n) across the segments: (index, offset within the segment, bytes).
 fn pieces(step: u64, off: u64, n: u64) -> impl Iterator<Item = (usize, u64, u64)> {
     let mut pos = off;
     let end = off + n;
@@ -331,15 +331,15 @@ fn pieces(step: u64, off: u64, n: u64) -> impl Iterator<Item = (usize, u64, u64)
     })
 }
 
-/// Segmento `i` (que existe) como este processo o vê, abrindo-o na primeira vez.
+/// Segment `i` (which exists) as this process sees it, opening it the first time.
 fn local<'a>(n: &mut Node, l: &'a mut Vec<Option<Local>>, i: usize) -> Result<&'a Local, i64> {
-    // SAFETY: vetor de Seg; `i` existe.
+    // SAFETY: vector of Seg; `i` exists.
     let s = unsafe { n.segs.slice::<Seg>() }[i];
     if l.len() <= i {
         l.resize_with(i + 1, || None);
     }
     if l[i].as_ref().is_none_or(|x| x.id != s.id) {
-        // SAFETY: vetor de (pid, handle).
+        // SAFETY: vector of (pid, handle).
         let h = unsafe { s.copies.slice::<(u32, u32)>() }
             .iter()
             .find(|c| c.0 == self_pid())
@@ -353,12 +353,12 @@ fn local<'a>(n: &mut Node, l: &'a mut Vec<Option<Local>>, i: usize) -> Result<&'
             view: base,
         });
     }
-    Ok(l[i].as_ref().expect("segmento aberto acima"))
+    Ok(l[i].as_ref().expect("segment opened above"))
 }
 
-/// Cria o segmento `i`, se for buraco.
+/// Creates segment `i`, if it is a hole.
 fn create_seg(n: &mut Node, i: usize) -> Result<(), i64> {
-    // SAFETY: vetor de Seg; `i` existe.
+    // SAFETY: vector of Seg; `i` exists.
     let s = &mut unsafe { n.segs.slice::<Seg>() }[i];
     if s.id != 0 {
         return Ok(());
@@ -370,10 +370,10 @@ fn create_seg(n: &mut Node, i: usize) -> Result<(), i64> {
     Ok(())
 }
 
-/// Commit até `until` bytes do segmento (nunca reduz).
+/// Commit up to `until` bytes of the segment (never reduces).
 fn commit(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, until: u64) -> Result<(), i64> {
     let view = local(n, l, i)?.view;
-    // SAFETY: vetor de Seg; `i` existe.
+    // SAFETY: vector of Seg; `i` exists.
     let s = &mut unsafe { n.segs.slice::<Seg>() }[i];
     if until > s.with {
         section::commit(view + s.with, until - s.with)?;
@@ -382,13 +382,13 @@ fn commit(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, until: u64) -> Res
     Ok(())
 }
 
-/// Troca o segmento `i` por um com só os `stay` primeiros bytes.
+/// Replaces segment `i` with one holding only the first `stay` bytes.
 fn redo_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) -> Result<(), i64> {
     local(n, l, i)?;
-    let stale = l[i].take().expect("segmento aberto");
-    // SAFETY: vetor de Seg; `i` existe.
+    let stale = l[i].take().expect("segment open");
+    // SAFETY: vector of Seg; `i` exists.
     let mut old = unsafe { n.segs.slice::<Seg>() }[i];
-    // SAFETY: idem.
+    // SAFETY: same.
     (unsafe { n.segs.slice::<Seg>() })[i] = Seg {
         id: 0,
         with: 0,
@@ -397,7 +397,7 @@ fn redo_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) -
     create_seg(n, i)?;
     commit(n, l, i, stay.next_multiple_of(PAGE))?;
     let new = local(n, l, i)?.view;
-    // SAFETY: [0, fica) está commitado nos dois segmentos, que são distintos.
+    // SAFETY: [0, stay) is committed in both segments, which are distinct.
     unsafe {
         std::ptr::copy_nonoverlapping(stale.view as *const u8, new as *mut u8, stay as usize);
     }
@@ -405,14 +405,14 @@ fn redo_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) -
     Ok(())
 }
 
-/// Mantém só os `stay` primeiros bytes do segmento `i`. O commit de uma seção só volta quando ela
-/// é fechada: se há o que devolver, o começo é copiado para um segmento novo.
+/// Keeps only the first `stay` bytes of segment `i`. A section's commit only comes back when it
+/// is closed: if there is something to give back, the beginning is copied to a new segment.
 fn cut_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) -> Result<(), i64> {
     let pages = stay.next_multiple_of(PAGE);
-    // SAFETY: vetor de Seg; `i` existe.
+    // SAFETY: vector of Seg; `i` exists.
     let with = unsafe { n.segs.slice::<Seg>() }[i].with;
-    // Só compensa copiar se a sobra passa de um grão. As views de quem mapeou o arquivo não
-    // passam do fim dele: `mm` as refaz depois da syscall.
+    // It only pays to copy if the excess exceeds a grain. The views of whoever mapped the file do not
+    // go past its end: `mm` redoes them after the syscall.
     if with >= pages + GRAN && !shared(n) {
         redo_segment(n, l, i, stay)?;
     } else if with > stay {
@@ -426,7 +426,7 @@ impl RamNode {
         RamNode::create(S_IFREG | 0o644, step_configured())
     }
 
-    /// Arquivo, diretório ou link, conforme o tipo em `mode`. Sem nome ainda.
+    /// File, directory or link, depending on the type in `mode`. No name yet.
     pub fn with_mode(mode: u32) -> Arc<RamNode> {
         RamNode::create(mode, step_configured())
     }
@@ -438,23 +438,23 @@ impl RamNode {
 
     fn create(mode: u32, step: u64) -> Arc<RamNode> {
         let _t = common::lock();
-        let no = common::allocate(size_of::<Node>()).expect("memoria comum do temp FS esgotada");
+        let no = common::allocate(size_of::<Node>()).expect("temp FS common memory exhausted");
         let ino = new_id();
-        // SAFETY: bloco novo, zerado (vetores vazios).
+        // SAFETY: new block, zeroed (empty vectors).
         unsafe {
             let n = &mut *(no as *mut Node);
             n.ino = ino;
             n.attr = Attr::new(mode);
             n.step = step;
-            // Só um memfd que pede aceita selos.
+            // Only a memfd that asks accepts seals.
             n.seals = SEAL_SEAL;
         }
-        all().push(no).expect("memoria comum");
+        all().push(no).expect("common memory");
         RamNode::local(no, ino)
     }
 
     fn local(no: u64, ino: u64) -> Arc<RamNode> {
-        // SAFETY: nó vivo; quem chama tem a trava.
+        // SAFETY: live node; the caller holds the lock.
         enter(&mut unsafe { &mut *(no as *mut Node) }.owners, self_pid());
         let r = Arc::new(RamNode {
             no,
@@ -465,45 +465,45 @@ impl RamNode {
         r
     }
 
-    /// O arquivo do endereço `no`, que o espaço de nomes guarda. Com a trava tomada.
+    /// The file at address `no`, which the namespace holds. With the lock held.
     fn open(no: u64) -> Arc<RamNode> {
         let open = nodes().get(&no).and_then(Weak::upgrade);
-        // SAFETY: o nó está no espaço de nomes.
+        // SAFETY: the node is in the namespace.
         open.unwrap_or_else(|| RamNode::local(no, unsafe { (*(no as *const Node)).ino }))
     }
 
-    /// Um descritor a caminho de outro processo (`SCM_RIGHTS`) mantém o arquivo.
+    /// A descriptor on its way to another process (`SCM_RIGHTS`) keeps the file.
     pub fn in_flight(&self) -> u64 {
-        self.with(|n, _| n.owners.push(0u32).expect("memoria comum"));
+        self.with(|n, _| n.owners.push(0u32).expect("common memory"));
         self.no
     }
 
-    /// Quantos processos têm o arquivo aberto ou mapeado (o `in_flight` não conta).
+    /// How many processes have the file open or mapped (`in_flight` does not count).
     pub fn owners_external(no: u64) -> usize {
         let _t = common::lock();
-        // SAFETY: o nó vive enquanto alguém o mantém em voo.
+        // SAFETY: the node lives while someone keeps it in flight.
         let owners = &unsafe { &*(no as *const Node) }.owners;
-        // SAFETY: vetor de u32.
+        // SAFETY: u32 vector.
         unsafe { owners.slice::<u32>() }
             .iter()
             .filter(|&&p| p != 0)
             .count()
     }
 
-    /// Abre o arquivo do endereço `no` sem tirar o que o mantém (o `in_flight`).
+    /// Opens the file at address `no` without removing what keeps it (`in_flight`).
     pub fn safe(no: u64) -> Arc<RamNode> {
         let _t = common::lock();
-        // SAFETY: o nó vive enquanto alguém o mantém em voo.
+        // SAFETY: the node lives while someone keeps it in flight.
         enter(&mut unsafe { &mut *(no as *mut Node) }.owners, self_pid());
         RamNode::open(no)
     }
 
-    /// Larga o que `in_flight` mantinha; o arquivo some quando ninguém mais o tem.
+    /// Releases what `in_flight` held; the file disappears when nobody has it anymore.
     pub fn release_in_flight(no: u64) {
         let _t = common::lock();
-        // SAFETY: o nó vive enquanto alguém o mantém em voo.
+        // SAFETY: the node lives while someone keeps it in flight.
         let owners = &mut unsafe { &mut *(no as *mut Node) }.owners;
-        // SAFETY: vetor de u32.
+        // SAFETY: u32 vector.
         if let Some(i) = unsafe { owners.slice::<u32>() }
             .iter()
             .position(|&p| p == 0)
@@ -513,14 +513,14 @@ impl RamNode {
         maybe_delete(no);
     }
 
-    /// O arquivo de um descritor que chegou.
+    /// The file of a descriptor that arrived.
     pub fn receive(no: u64) -> Arc<RamNode> {
         let _t = common::lock();
-        // SAFETY: o nó vive enquanto o descritor a caminho constar nos donos.
+        // SAFETY: the node lives while the descriptor in transit is listed among the owners.
         let owners = &mut unsafe { &mut *(no as *mut Node) }.owners;
         enter(owners, self_pid());
         let r = RamNode::open(no);
-        // SAFETY: vetor de u32.
+        // SAFETY: u32 vector.
         if let Some(i) = unsafe { owners.slice::<u32>() }
             .iter()
             .position(|&p| p == 0)
@@ -530,34 +530,31 @@ impl RamNode {
         r
     }
 
-    /// Roda `f` com o nó e os segmentos deste processo, na trava da árvore.
+    /// Runs `f` with the node and this process's segments, under the tree lock.
     fn with<R>(&self, f: impl FnOnce(&mut Node, &mut Vec<Option<Local>>) -> R) -> R {
         let _t = common::lock();
-        let mut local = self
-            .local
-            .lock()
-            .expect("mutex de arquivo em RAM envenenado");
-        // SAFETY: o nó vive enquanto este processo constar nos donos.
+        let mut local = self.local.lock().expect("RAM file mutex poisoned");
+        // SAFETY: the node lives while this process is listed among the owners.
         f(unsafe { &mut *(self.no as *mut Node) }, &mut local)
     }
 
-    /// Um nome a mais ou a menos (o espaço de nomes). Com a trava tomada.
+    /// One more or one less name (the namespace). With the lock held.
     fn name(&self, more: bool) {
         self.with(|n, _| {
             n.names = if more { n.names + 1 } else { n.names - 1 };
         });
     }
 
-    /// Alvo do link simbólico.
+    /// Target of the symbolic link.
     pub fn target(&self) -> String {
-        // SAFETY: o vetor do alvo é de bytes.
+        // SAFETY: the target vector is of bytes.
         self.with(|n, _| String::from_utf8_lossy(unsafe { n.target.slice::<u8>() }).into_owned())
     }
 
     pub fn define_target(&self, target: &str) {
         self.with(|n, _| {
             for &b in target.as_bytes() {
-                n.target.push(b).expect("memoria comum");
+                n.target.push(b).expect("common memory");
             }
         });
     }
@@ -570,17 +567,17 @@ impl RamNode {
         self.with(|n, _| n.seals = seals);
     }
 
-    /// Os selos proíbem mapear o arquivo compartilhado e gravável?
+    /// Do the seals forbid mapping the file as shared and writable?
     pub fn sealed_for_write(&self) -> bool {
         self.seals() & (SEAL_WRITE | SEAL_WRITE_FUTURE) != 0
     }
 
-    /// Tamanho do arquivo em bytes.
+    /// File size in bytes.
     pub fn size(&self) -> u64 {
         self.with(|n, _| n.len)
     }
 
-    /// Copia até `buf.len()` bytes a partir de `off`, limitado ao tamanho do arquivo.
+    /// Copies up to `buf.len()` bytes from `off`, limited to the file size.
     pub fn read_at(&self, off: u64, buf: &mut [u8]) -> usize {
         self.with(|no, l| {
             if off >= no.len {
@@ -592,14 +589,14 @@ impl RamNode {
                 let out = &mut buf[done..done + take as usize];
                 done += take as usize;
                 let mut copy = 0usize;
-                // SAFETY: vetor de Seg.
+                // SAFETY: vector of Seg.
                 let s = unsafe { no.segs.slice::<Seg>() }.get(i).copied();
                 if let Some(s) = s.filter(|s| s.id != 0)
                     && let Ok(v) = local(no, l, i).map(|x| x.view)
                 {
-                    // Só o trecho commitado é lido; o resto é zero.
+                    // Only the committed part is read; the rest is zero.
                     copy = s.with.saturating_sub(inside).min(take) as usize;
-                    // SAFETY: [dentro, dentro+copia) está commitado na view do segmento.
+                    // SAFETY: [inside, inside+copy) is committed in the segment's view.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             (v + inside) as *const u8,
@@ -614,7 +611,7 @@ impl RamNode {
         })
     }
 
-    /// Garante que o índice alcança a posição `i`.
+    /// Ensures the index reaches position `i`.
     fn reach(n: &mut Node, i: u64) -> Result<(), i64> {
         if i >= MAX_SEGMENTS {
             return Err(-ENOMEM);
@@ -630,7 +627,7 @@ impl RamNode {
         Ok(())
     }
 
-    /// Grava `data` em `off`, estendendo o arquivo se preciso (o buraco fica com zeros).
+    /// Writes `data` at `off`, extending the file if needed (the hole is left with zeros).
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<usize, i64> {
         let end = off.checked_add(data.len() as u64).ok_or(-ENOMEM)?;
         self.meta.touched();
@@ -642,11 +639,11 @@ impl RamNode {
             }
             if !data.is_empty() {
                 Self::reach(n, (end - 1) / n.step)?;
-                // Toda a memória é obtida antes de gravar: a falha não deixa escrita pela metade.
+                // All memory is obtained before writing: failure does not leave a half-done write.
                 for (i, inside, take) in pieces(n.step, off, data.len() as u64) {
                     create_seg(n, i)?;
-                    // Commit em múltiplos de 64 KB (menos chamadas); na página exata quando
-                    // mapeado ou no começo do segmento, para arquivo pequeno não cobrar 64 KB.
+                    // Commit in multiples of 64 KB (fewer calls); at the exact page when
+                    // mapped or at the start of the segment, so a small file is not charged 64 KB.
                     let mapped = Arc::strong_count(&local(n, l, i)?.sec) > 1;
                     let small = inside + take <= GRAN;
                     let grain = if small || mapped { PAGE } else { GRAN };
@@ -658,8 +655,8 @@ impl RamNode {
                 let src = &data[done..done + take as usize];
                 done += take as usize;
                 let v = local(n, l, i)?.view;
-                // SAFETY: [dentro, dentro+take) foi commitado acima na view do segmento. `src`
-                // pode ser um mapeamento do próprio arquivo, por isso `copy`.
+                // SAFETY: [inside, inside+take) was committed above in the segment's view. `src`
+                // may be a mapping of the file itself, hence `copy`.
                 unsafe {
                     std::ptr::copy(src.as_ptr(), (v + inside) as *mut u8, src.len());
                 }
@@ -669,8 +666,8 @@ impl RamNode {
         })
     }
 
-    /// Define o tamanho: encolhe (devolvendo a memória cortada) ou estende com zeros. Como no
-    /// Linux, o que fica além do fim deixa de existir mesmo para quem tem o arquivo mapeado.
+    /// Sets the size: shrinks (returning the cut memory) or extends with zeros. As on
+    /// Linux, what lies beyond the end ceases to exist even for whoever has the file mapped.
     pub fn set_len(&self, new_len: u64) -> Result<(), i64> {
         self.meta.touched();
         self.with(|n, l| {
@@ -681,22 +678,22 @@ impl RamNode {
             }
             if new_len < n.len {
                 for i in (new_len / n.step) as usize..n.segs.len() {
-                    // SAFETY: vetor de Seg.
+                    // SAFETY: vector of Seg.
                     if unsafe { n.segs.slice::<Seg>() }[i].id == 0 {
                         continue;
                     }
-                    let ini = i as u64 * n.step;
-                    if ini >= new_len && !shared(n) {
-                        // SAFETY: idem.
+                    let begin = i as u64 * n.step;
+                    if begin >= new_len && !shared(n) {
+                        // SAFETY: same.
                         release_seg(&mut unsafe { n.segs.slice::<Seg>() }[i]);
                         if let Some(x) = l.get_mut(i) {
                             *x = None;
                         }
                     } else {
-                        cut_segment(n, l, i, new_len.saturating_sub(ini))?;
+                        cut_segment(n, l, i, new_len.saturating_sub(begin))?;
                     }
                 }
-                // SAFETY: idem.
+                // SAFETY: same.
                 while unsafe { n.segs.slice::<Seg>() }
                     .last()
                     .is_some_and(|s| s.id == 0)
@@ -709,7 +706,7 @@ impl RamNode {
         })
     }
 
-    /// `fallocate(PUNCH_HOLE)`: zera [off, off+n) sem mudar o tamanho e devolve a memória.
+    /// `fallocate(PUNCH_HOLE)`: zeroes [off, off+n) without changing the size and returns the memory.
     pub fn punch(&self, off: u64, n: u64) -> Result<(), i64> {
         self.meta.touched();
         self.with(|no, l| {
@@ -719,31 +716,31 @@ impl RamNode {
                 return Ok(());
             }
             for i in (off / no.step) as usize..no.segs.len() {
-                let ini = i as u64 * no.step;
-                if ini >= end {
+                let begin = i as u64 * no.step;
+                if begin >= end {
                     break;
                 }
-                // SAFETY: vetor de Seg.
+                // SAFETY: vector of Seg.
                 let s = unsafe { no.segs.slice::<Seg>() }[i];
                 if s.id == 0 {
                     continue;
                 }
-                if off <= ini && end >= (ini + no.step).min(len) && !shared(no) {
-                    // SAFETY: idem.
+                if off <= begin && end >= (begin + no.step).min(len) && !shared(no) {
+                    // SAFETY: same.
                     release_seg(&mut unsafe { no.segs.slice::<Seg>() }[i]);
                     if let Some(x) = l.get_mut(i) {
                         *x = None;
                     }
                     continue;
                 }
-                zero(no, l, i, off.saturating_sub(ini), end - ini)?;
+                zero(no, l, i, off.saturating_sub(begin), end - begin)?;
             }
             Ok(())
         })
     }
 
-    /// Seção e deslocamento que mostram o arquivo a partir de `off` (múltiplo de página), e quantos
-    /// bytes de endereço seguem nela. `None`: além do fim do arquivo.
+    /// Section and offset that show the file from `off` (a page multiple), and how many
+    /// bytes of address follow in it. `None`: beyond the end of the file.
     pub fn span(&self, off: u64) -> Result<Option<(Arc<Section>, u64, u64)>, i64> {
         self.with(|n, l| {
             if off >= n.len {
@@ -763,11 +760,11 @@ impl RamNode {
         })
     }
 
-    /// Uma view de `len` bytes em `off` sobre `sec` ainda mostra este arquivo?
+    /// Does a view of `len` bytes at `off` over `sec` still show this file?
     pub fn show(&self, off: u64, len: u64, sec: &Arc<Section>) -> bool {
         self.with(|n, l| {
             let i = (off / n.step) as usize;
-            // SAFETY: vetor de Seg.
+            // SAFETY: vector of Seg.
             let current = unsafe { n.segs.slice::<Seg>() }.get(i).map_or(0, |s| s.id);
             off + len <= n.len.next_multiple_of(PAGE)
                 && matches!(l.get(i), Some(Some(x)) if x.id == current && Arc::ptr_eq(&x.sec, sec))
@@ -779,13 +776,13 @@ impl Drop for RamNode {
     fn drop(&mut self) {
         let _t = common::lock();
         let mut map = nodes();
-        // Outro `RamNode` do mesmo arquivo pode ter nascido enquanto este morria.
+        // Another `RamNode` of the same file may have been born while this one died.
         if map.get(&self.no).is_some_and(|w| w.strong_count() > 0) {
             return;
         }
         map.remove(&self.no);
         drop(map);
-        // SAFETY: nó vivo: este processo ainda consta nos donos.
+        // SAFETY: live node: this process is still listed among the owners.
         leave(&mut unsafe { &mut *(self.no as *mut Node) }.owners, |p| {
             p != self_pid()
         });
@@ -800,7 +797,7 @@ mod tests {
     use crate::section;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_NOACCESS, PAGE_READONLY};
 
-    /// Passos usados nos testes: o menor possível (muitas emendas), um médio e o padrão.
+    /// Steps used in the tests: the smallest possible (many seams), a medium one and the default.
     const STEPS: [u64; 3] = [GRAN, 3 * GRAN, STEP_DEFAULT];
 
     fn default(n: usize, seed: u8) -> Vec<u8> {
@@ -817,10 +814,10 @@ mod tests {
     }
 
     /// # Safety
-    /// [addr, addr+len) precisa estar mapeado e legível enquanto a fatia for usada.
+    /// [addr, addr+len) must be mapped and readable while the slice is used.
     unsafe fn mem<'a>(addr: u64, len: usize) -> &'a mut [u8] {
         mm::touch(addr, len);
-        // SAFETY: garantido por quem chama.
+        // SAFETY: guaranteed by the caller.
         unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) }
     }
 
@@ -828,7 +825,7 @@ mod tests {
         mm::tests::LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A página em `addr` existe (acesso permitido) ou falharia.
+    /// The page at `addr` exists (access allowed) or would fault.
     fn accessible(addr: u64) -> bool {
         mm::follow();
         let mut ok = false;
@@ -845,22 +842,22 @@ mod tests {
         let _t = lock();
         for step in STEPS {
             let n = RamNode::with_step(step);
-            // Escrita grande: o loader commita em grãos de 64 KB, além do fim.
+            // Large write: the loader commits in 64 KB grains, beyond the end.
             let data = default(68 << 10, 5);
             n.write_at(0, &data).unwrap();
             let m = mm::map_in(&n, 0, 1 << 20);
             let check = |size: u64| {
                 let end = size.next_multiple_of(PAGE);
-                assert!(accessible(m + end - PAGE), "passo={step} tam={size}");
-                assert!(!accessible(m + end), "passo={step} tam={size}");
+                assert!(accessible(m + end - PAGE), "step={step} size={size}");
+                assert!(!accessible(m + end), "step={step} size={size}");
             };
             check(68 << 10);
-            // Corte pequeno dentro do mesmo segmento.
+            // Small cut inside the same segment.
             n.set_len((60 << 10) + 1).unwrap();
             mm::follow();
             check((60 << 10) + 1);
             assert_eq!(read(&n, 0, (60 << 10) + 1), &data[..(60 << 10) + 1]);
-            // mprotect não cria páginas além do fim, e vale para as que aparecem depois.
+            // mprotect does not create pages beyond the end, and applies to those that appear later.
             assert_eq!(mm::mprotect(m, 1 << 20, PROT_READ), 0);
             check((60 << 10) + 1);
             n.set_len(80 << 10).unwrap();
@@ -872,7 +869,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            assert_eq!(protection, PAGE_READONLY, "passo={step}");
+            assert_eq!(protection, PAGE_READONLY, "step={step}");
         }
     }
 
@@ -893,7 +890,7 @@ mod tests {
             let data = default(500 << 10, 7);
             assert_eq!(n.write_at(300 << 10, &data), Ok(data.len()));
             assert_eq!(n.size(), (300 << 10) + data.len() as u64);
-            assert_eq!(read(&n, 300 << 10, data.len()), data, "passo={step}");
+            assert_eq!(read(&n, 300 << 10, data.len()), data, "step={step}");
             assert!(read(&n, 0, 300 << 10).iter().all(|&b| b == 0));
             assert!(read(&n, n.size(), 10).is_empty());
         }
@@ -910,7 +907,7 @@ mod tests {
             mm::follow();
             assert_eq!(read(&n, 0, 70_000), default(70_000, 3));
             let rest = read(&n, 70_000, (500 << 10) - 70_000);
-            assert!(rest.iter().all(|&b| b == 0), "passo={step}");
+            assert!(rest.iter().all(|&b| b == 0), "step={step}");
         }
     }
 
@@ -932,37 +929,37 @@ mod tests {
         for step in STEPS {
             let n = RamNode::with_step(step);
             n.write_at(0, &default(1000, 1)).unwrap();
-            // Faixa de 1 MB sobre um arquivo de 1000 bytes.
+            // 1 MB range over a 1000-byte file.
             let m = mm::map_in(&n, 0, 1 << 20);
-            // SAFETY: a página 0 está dentro do arquivo, logo commitada.
+            // SAFETY: page 0 is inside the file, hence committed.
             assert_eq!(unsafe { mem(m, 1000) }, default(1000, 1));
-            // Cresce por write: o mesmo ponteiro enxerga os dados novos.
+            // Grows by write: the same pointer sees the new data.
             let new = default(700 << 10, 9);
             n.write_at(1000, &new).unwrap();
-            // SAFETY: [0, tamanho do arquivo) está commitado nos segmentos mapeados.
+            // SAFETY: [0, file size) is committed in the mapped segments.
             let range = unsafe { mem(m, 1000 + new.len()) };
-            assert_eq!(&range[1000..], &new[..], "passo={step}");
-            // Escrita pelo ponteiro aparece no read.
+            assert_eq!(&range[1000..], &new[..], "step={step}");
+            // A write through the pointer shows up in read.
             range[600 << 10] = 0x5A;
             assert_eq!(read(&n, 600 << 10, 1), [0x5A]);
-            // Cresce por ftruncate: a área nova é acessível, zerada e gravável.
+            // Grows by ftruncate: the new area is accessible, zeroed and writable.
             n.set_len(1 << 20).unwrap();
             mm::follow();
-            // SAFETY: o arquivo tem agora o tamanho da faixa mapeada.
+            // SAFETY: the file now has the size of the mapped range.
             let everything = unsafe { mem(m, 1 << 20) };
             assert!(everything[1000 + new.len()..].iter().all(|&b| b == 0));
             everything[(1 << 20) - 1] = 7;
             assert_eq!(read(&n, (1 << 20) - 1, 1), [7]);
-            // Encolhe e volta: o mesmo ponteiro vê zeros.
+            // Shrinks and comes back: the same pointer sees zeros.
             n.set_len(10).unwrap();
             mm::follow();
             n.set_len(1 << 20).unwrap();
             mm::follow();
-            // SAFETY: mesma faixa de antes, ainda mapeada.
+            // SAFETY: same range as before, still mapped.
             assert!(unsafe { mem(m, 1 << 20) }[10..].iter().all(|&b| b == 0));
-            n.write_at(900 << 10, b"depois").unwrap();
-            // SAFETY: idem.
-            assert_eq!(&unsafe { mem(m, 1 << 20) }[900 << 10..][..6], b"depois");
+            n.write_at(900 << 10, b"behind").unwrap();
+            // SAFETY: same.
+            assert_eq!(&unsafe { mem(m, 1 << 20) }[900 << 10..][..6], b"behind");
             assert_eq!(mm::munmap(m, 1 << 20), 0);
         }
     }
@@ -975,7 +972,7 @@ mod tests {
         n.write_at(0, &data).unwrap();
         let off = GRAN * 2 + PAGE;
         let m = mm::map_in(&n, off, 200 << 10);
-        // SAFETY: faixa mapeada e dentro do arquivo.
+        // SAFETY: range mapped and inside the file.
         let seen = unsafe { mem(m, 200 << 10) };
         assert_eq!(seen, &data[off as usize..][..200 << 10]);
         assert_eq!(m % PAGE, 0);
@@ -990,19 +987,23 @@ mod tests {
             let m = mm::map_in(&n, 0, 1 << 20);
             n.set_len(0).unwrap();
             mm::follow();
-            assert_eq!(n.with(|no, _| no.segs.len()), 0, "nada sobra no índice");
-            assert!(!accessible(m), "nem no mapa");
+            assert_eq!(
+                n.with(|no, _| no.segs.len()),
+                0,
+                "nothing is left in the index"
+            );
+            assert!(!accessible(m), "nor in the map");
             n.write_at(0, &default(300 << 10, 8)).unwrap();
-            // SAFETY: faixa mapeada; o arquivo voltou a 300 KB.
+            // SAFETY: range mapped; the file went back to 300 KB.
             assert_eq!(unsafe { mem(m, 300 << 10) }, default(300 << 10, 8));
-            // Corte no meio de um segmento: o começo continua no mesmo ponteiro.
+            // Cut in the middle of a segment: the start stays at the same pointer.
             n.set_len(5000).unwrap();
             mm::follow();
-            // SAFETY: [0, 5000) está dentro do arquivo.
+            // SAFETY: [0, 5000) is inside the file.
             assert_eq!(unsafe { mem(m, 5000) }, default(5000, 8));
             n.set_len(1 << 20).unwrap();
             mm::follow();
-            // SAFETY: o arquivo tem o tamanho da faixa mapeada.
+            // SAFETY: the file has the size of the mapped range.
             assert!(unsafe { mem(m, 1 << 20) }[5000..].iter().all(|&b| b == 0));
         }
     }
@@ -1020,14 +1021,14 @@ mod tests {
             let mut expected = data.clone();
             expected[10_000..10_000 + (500 << 10)].fill(0);
             assert_eq!(n.size(), data.len() as u64);
-            assert_eq!(read(&n, 0, data.len()), expected, "passo={step}");
-            // SAFETY: faixa mapeada e dentro do arquivo.
+            assert_eq!(read(&n, 0, data.len()), expected, "step={step}");
+            // SAFETY: range mapped and inside the file.
             assert_eq!(unsafe { mem(m, 700 << 10) }, &expected[..]);
             assert_eq!(mm::munmap(m, 700 << 10), 0);
             n.punch(0, 700 << 10).unwrap();
             assert!(
                 n.with(|no, _| unsafe { no.segs.slice::<Seg>() }.iter().all(|s| s.id == 0)),
-                "sem mapa, tudo é solto"
+                "without a map, everything is loose"
             );
         }
     }

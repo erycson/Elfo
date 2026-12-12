@@ -1,4 +1,4 @@
-//! Syscalls de socket: leem e escrevem as estruturas do convidado.
+//! Socket syscalls: they read and write the guest's structures.
 
 use super::errno::*;
 use crate::files::socket::{AF_UNIX, MSG_TRUNC, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, Socket};
@@ -33,12 +33,12 @@ fn get(fd: u64) -> Result<Arc<Socket>, i64> {
 }
 
 /// # Safety
-/// `ptr` aponta para `len` bytes do convidado.
+/// `ptr` points to `len` bytes of the guest.
 unsafe fn bytes<'a>(ptr: u64, len: u64) -> &'a mut [u8] {
     if len == 0 {
         return &mut [];
     }
-    // SAFETY: garantido por quem chama.
+    // SAFETY: guaranteed by the caller.
     unsafe { mem::slice_mut(ptr, len as usize) }
 }
 
@@ -49,16 +49,16 @@ fn read_address(ptr: u64, len: u64) -> Result<Vec<u8>, i64> {
     if ptr == 0 {
         return Err(-EFAULT);
     }
-    // SAFETY: sockaddr do convidado com `len` bytes.
+    // SAFETY: guest sockaddr with `len` bytes.
     Ok(unsafe { bytes(ptr, len as u32 as u64) }.to_vec())
 }
 
-/// Grava o endereço respeitando o espaço em `*plen`, que recebe o tamanho real.
+/// Writes the address respecting the space in `*plen`, which receives the real size.
 fn write_address(end: &[u8], ptr: u64, plen: u64) {
     if ptr == 0 || plen == 0 {
         return;
     }
-    // SAFETY: socklen_t e buffer do convidado.
+    // SAFETY: guest socklen_t and buffer.
     unsafe {
         let fits = (mem::read(plen, 4) as usize).min(end.len());
         bytes(ptr, fits as u64).copy_from_slice(&end[..fits]);
@@ -107,7 +107,7 @@ pub fn socketpair(domain: u64, kind: u64, protocol: u64, output: u64) -> i64 {
         files::close(x as u64);
         return y;
     }
-    // SAFETY: int[2] do convidado.
+    // SAFETY: guest int[2].
     unsafe {
         mem::write(output, 4, x as u64);
         mem::write(output + 4, 4, y as u64);
@@ -167,7 +167,7 @@ pub fn sendto(fd: u64, buf: u64, len: u64, flags: u64, end: u64, elen: u64) -> i
         if len != 0 && buf == 0 {
             return Err(-EFAULT);
         }
-        // SAFETY: buffer do convidado.
+        // SAFETY: guest buffer.
         let data = unsafe { bytes(buf, len.min(MAX_MESSAGE)) };
         s.send(data, flags as u32, destination.as_deref())
     });
@@ -179,7 +179,7 @@ pub fn recvfrom(fd: u64, buf: u64, len: u64, flags: u64, end: u64, plen: u64) ->
         if len != 0 && buf == 0 {
             return Err(-EFAULT);
         }
-        // SAFETY: buffer do convidado.
+        // SAFETY: guest buffer.
         let destination = unsafe { bytes(buf, len.min(MAX_MESSAGE)) };
         let r = s.recv(destination, flags as u32);
         files::discard_received();
@@ -189,7 +189,7 @@ pub fn recvfrom(fd: u64, buf: u64, len: u64, flags: u64, end: u64, plen: u64) ->
         if !from.is_empty() {
             write_address(&from, end, plen);
         } else if plen != 0 {
-            // SAFETY: socklen_t do convidado.
+            // SAFETY: guest socklen_t.
             unsafe { mem::write(plen, 4, 0) };
         }
         if flags as u32 & MSG_TRUNC != 0 {
@@ -200,7 +200,7 @@ pub fn recvfrom(fd: u64, buf: u64, len: u64, flags: u64, end: u64, plen: u64) ->
     })
 }
 
-/// Blocos (base, tamanho) de um vetor iovec.
+/// Blocks (base, size) of an iovec vector.
 fn blocks(iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, i64> {
     if cnt > UIO_MAXIOV {
         return Err(-EMSGSIZE);
@@ -209,7 +209,7 @@ fn blocks(iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, i64> {
         return Err(-EFAULT);
     }
     let v: Vec<(u64, u64)> = (0..cnt)
-        // SAFETY: vetor iovec do convidado com `cnt` entradas.
+        // SAFETY: guest iovec vector with `cnt` entries.
         .map(|i| unsafe { (mem::read(iov + 16 * i, 8), mem::read(iov + 16 * i + 8, 8)) })
         .collect();
     if v.iter().map(|b| b.1).fold(0, u64::saturating_add) > MAX_MESSAGE {
@@ -221,7 +221,7 @@ fn blocks(iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, i64> {
 fn join(v: &[(u64, u64)]) -> Vec<u8> {
     let mut data = Vec::new();
     for &(base, len) in v {
-        // SAFETY: bloco do convidado.
+        // SAFETY: guest block.
         data.extend_from_slice(unsafe { bytes(base, len) });
     }
     data
@@ -230,13 +230,13 @@ fn join(v: &[(u64, u64)]) -> Vec<u8> {
 fn spread(v: &[(u64, u64)], mut data: &[u8]) {
     for &(base, len) in v {
         let n = data.len().min(len as usize);
-        // SAFETY: bloco gravável do convidado.
+        // SAFETY: writable guest block.
         unsafe { bytes(base, n as u64) }.copy_from_slice(&data[..n]);
         data = &data[n..];
     }
 }
 
-/// writev em socket: uma mensagem só.
+/// writev on a socket: a single message.
 pub fn writev(s: &Socket, iov: u64, cnt: u64) -> i64 {
     ret(
         blocks(iov, cnt).and_then(|v| s.send(&join(&v), 0, None)),
@@ -244,7 +244,7 @@ pub fn writev(s: &Socket, iov: u64, cnt: u64) -> i64 {
     )
 }
 
-/// readv em socket: uma mensagem só, espalhada nos blocos.
+/// readv on a socket: a single message, spread across the blocks.
 pub fn readv(s: &Socket, iov: u64, cnt: u64) -> i64 {
     let r = blocks(iov, cnt).and_then(|v| {
         let mut data = vec![0u8; v.iter().map(|b| b.1 as usize).sum()];
@@ -256,12 +256,12 @@ pub fn readv(s: &Socket, iov: u64, cnt: u64) -> i64 {
     ret(r, |n| n as i64)
 }
 
-/// Campos de struct msghdr.
+/// Fields of struct msghdr.
 fn fields(msg: u64) -> Result<[u64; 6], i64> {
     if msg == 0 {
         return Err(-EFAULT);
     }
-    // SAFETY: struct msghdr de 56 bytes do convidado.
+    // SAFETY: guest 56-byte struct msghdr.
     Ok(unsafe {
         [
             mem::read(msg, 8),
@@ -274,12 +274,12 @@ fn fields(msg: u64) -> Result<[u64; 6], i64> {
     })
 }
 
-/// Os descritores de um controle `SCM_RIGHTS`.
+/// The descriptors of an `SCM_RIGHTS` control message.
 fn descriptors(control: u64, len: u64) -> Result<Vec<u64>, i64> {
     let mut fds = Vec::new();
     let mut p = 0;
     while control != 0 && p + 16 <= len {
-        // SAFETY: struct cmsghdr dentro do controle do convidado.
+        // SAFETY: struct cmsghdr inside the guest's control buffer.
         let (n, level, kind) = unsafe {
             (
                 mem::read(control + p, 8),
@@ -292,7 +292,7 @@ fn descriptors(control: u64, len: u64) -> Result<Vec<u64>, i64> {
         }
         if level == SOL_SOCKET && kind == SCM_RIGHTS {
             for i in 0..(n - 16) / 4 {
-                // SAFETY: dentro do cmsg.
+                // SAFETY: inside the cmsg.
                 fds.push(unsafe { mem::read(control + p + 16 + 4 * i, 4) });
             }
         }
@@ -304,13 +304,13 @@ fn descriptors(control: u64, len: u64) -> Result<Vec<u64>, i64> {
     Ok(fds)
 }
 
-/// Escreve o controle de uma mensagem recebida: devolve o tamanho usado e `MSG_CTRUNC`, se couber
-/// menos do que veio.
+/// Writes the control of a received message: returns the size used and `MSG_CTRUNC`, if it fits
+/// less than what came.
 fn write_control(s: &Socket, control: u64, len: u64, flags: u64) -> (u64, u64) {
     let (mut used, mut mark) = (0, 0);
     let put = |kind: u32, data: &[u32], used: &mut u64| {
         let n = 16 + 4 * data.len() as u64;
-        // SAFETY: cabe em `len` (conferido por quem chama).
+        // SAFETY: fits in `len` (checked by the caller).
         unsafe {
             let p = control + *used;
             mem::write(p, 8, n);
@@ -350,7 +350,7 @@ fn send_msg(s: &Socket, msg: u64, flags: u64) -> Result<usize, i64> {
         .transpose()?;
     let data = join(&blocks(iov, cnt)?);
     if !fds.is_empty() && s.domain == AF_UNIX {
-        // Num fluxo os descritores vão presos a um byte; sem dados, nada vai.
+        // On a stream the descriptors are attached to one byte; with no data, nothing goes.
         if s.kind == SOCK_STREAM && data.is_empty() {
             return Ok(0);
         }
@@ -377,7 +377,7 @@ fn receive_msg(s: &Socket, msg: u64, flags: u64) -> Result<(usize, usize), i64> 
     }
     let mark = if total > n { u64::from(MSG_TRUNC) } else { 0 };
     let (used, cut) = write_control(s, control, clen, flags);
-    // SAFETY: msg_controllen e msg_flags.
+    // SAFETY: msg_controllen and msg_flags.
     unsafe {
         mem::write(msg + 40, 8, used);
         mem::write(msg + 48, 4, mark | cut);
@@ -402,7 +402,7 @@ pub fn recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
     )
 }
 
-/// sendmmsg: struct mmsghdr tem 64 bytes (msghdr + msg_len).
+/// sendmmsg: struct mmsghdr is 64 bytes (msghdr + msg_len).
 pub fn sendmmsg(fd: u64, vector: u64, n: u64, flags: u64) -> i64 {
     let s = match get(fd) {
         Ok(s) => s,
@@ -419,7 +419,7 @@ pub fn sendmmsg(fd: u64, vector: u64, n: u64, flags: u64) -> i64 {
     n.min(UIO_MAXIOV) as i64
 }
 
-/// recvmmsg. O prazo vale pelo SO_RCVTIMEO do socket.
+/// recvmmsg. The deadline follows the socket's SO_RCVTIMEO.
 pub fn recvmmsg(fd: u64, vector: u64, n: u64, flags: u64) -> i64 {
     let s = match get(fd) {
         Ok(s) => s,
@@ -448,7 +448,7 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> i64 {
         if len != 0 && value == 0 {
             return Err(-EFAULT);
         }
-        // SAFETY: valor do convidado.
+        // SAFETY: guest value.
         s.setsockopt(level as u32, name as u32, unsafe { bytes(value, len) })
     });
     ret(r, |()| 0)
@@ -460,7 +460,7 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, plen: u64) -> i64 
         if value == 0 || plen == 0 {
             return -EFAULT;
         }
-        // SAFETY: socklen_t e buffer do convidado.
+        // SAFETY: guest socklen_t and buffer.
         unsafe {
             let fits = (mem::read(plen, 4) as usize).min(v.len());
             bytes(value, fits as u64).copy_from_slice(&v[..fits]);

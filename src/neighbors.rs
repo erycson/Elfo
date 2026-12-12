@@ -1,6 +1,6 @@
-//! Os outros processos do Elfo que mapeiam arquivos do disco. O NTFS não corta um arquivo com view
-//! mapeada em qualquer processo, e o Linux corta: quem vai cortar pede aos outros que tirem as
-//! views, corta, e eles as repõem.
+//! The other Elfo processes that map disk files. NTFS will not truncate a file that has a view
+//! mapped in any process, but Linux does: whoever is about to truncate asks the others to drop their
+//! views, truncates, and they put them back.
 
 use crate::section;
 use crate::trace;
@@ -14,23 +14,23 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const SLOTS: usize = 1024;
-/// Quanto se espera um vizinho soltar as views (um processo parado por SIGSTOP não responde).
+/// How long to wait for a neighbor to drop its views (a process stopped by SIGSTOP does not respond).
 const DEADLINE_MS: u32 = 2000;
 
 #[repr(C)]
 struct Frame {
-    /// Quem está cortando agora (só ele escreve, com a vez).
+    /// Whoever is truncating right now (only that one writes, holding the turn).
     requester: AtomicU32,
     pids: [AtomicU32; SLOTS],
 }
 
 struct Board {
     frame: *const Frame,
-    /// Um corte por vez, entre todos os processos.
+    /// One truncation at a time, across all processes.
     time: HANDLE,
 }
 
-// SAFETY: memória compartilhada só com atômicos; o handle vale para o processo.
+// SAFETY: shared memory only through atomics; the handle is valid for the process.
 unsafe impl Send for Board {}
 unsafe impl Sync for Board {}
 
@@ -39,9 +39,9 @@ fn board() -> Option<&'static Board> {
     BOARD
         .get_or_init(|| {
             let size = size_of::<Frame>() as u64;
-            let (section, time) = section::with_name("Local\\elfo-vizinhos-1", size)?;
+            let (section, time) = section::with_name("Local\\elfo-neighbors-1", size)?;
             let view = section::map(&section, 0, size, PAGE_READWRITE, None).ok()?;
-            // O nome só existe enquanto houver handle aberto: este fica até o processo acabar.
+            // The name only exists while a handle is open: this one stays until the process ends.
             std::mem::forget(section);
             Some(Board {
                 frame: view.base as *const Frame,
@@ -53,42 +53,42 @@ fn board() -> Option<&'static Board> {
 
 impl Board {
     fn frame(&self) -> &Frame {
-        // SAFETY: view do tamanho do quadro, mapeada enquanto o processo viver.
+        // SAFETY: view of the frame size, mapped for as long as the process lives.
         unsafe { &*self.frame }
     }
 }
 
-/// Evento de `pid`, criado por quem chegar primeiro.
+/// Event of `pid`, created by whoever gets there first.
 struct Event(HANDLE);
 
-// SAFETY: handle de objeto do kernel, usável de qualquer thread.
+// SAFETY: kernel object handle, usable from any thread.
 unsafe impl Send for Event {}
 
 impl Event {
     fn from(pid: u32, which: &str) -> Event {
-        let name: Vec<u16> = format!("Local\\elfo-solta-{pid}-{which}")
+        let name: Vec<u16> = format!("Local\\elfo-loose-{pid}-{which}")
             .encode_utf16()
             .chain([0])
             .collect();
-        // SAFETY: nome terminado em zero; auto-reset, não sinalizado.
+        // SAFETY: NUL-terminated name; auto-reset, not signaled.
         Event(unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) })
     }
 
     fn send_signal(&self) {
-        // SAFETY: evento próprio.
+        // SAFETY: own event.
         unsafe { SetEvent(self.0) };
     }
 }
 
 impl Drop for Event {
     fn drop(&mut self) {
-        // SAFETY: aberto em `from`.
+        // SAFETY: opened in `from`.
         unsafe { CloseHandle(self.0) };
     }
 }
 
 fn open_process(pid: u32) -> Option<HANDLE> {
-    // SAFETY: só para esperar o fim dele.
+    // SAFETY: only used to wait for its end.
     let h = unsafe {
         OpenProcess(
             PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -99,16 +99,16 @@ fn open_process(pid: u32) -> Option<HANDLE> {
     (!h.is_null()).then_some(h)
 }
 
-/// Espera o evento ou o fim do processo. `true` = o evento.
+/// Waits for the event or for the process to end. `true` = the event.
 fn wait(e: &Event, process: HANDLE, ms: u32) -> bool {
     let two = [e.0, process];
-    // SAFETY: dois handles abertos.
+    // SAFETY: two open handles.
     unsafe { WaitForMultipleObjects(2, two.as_ptr(), 0, ms) == WAIT_OBJECT_0 }
 }
 
 fn alive(pid: u32) -> bool {
     open_process(pid).is_some_and(|h| {
-        // SAFETY: handle aberto acima, fechado aqui.
+        // SAFETY: handle opened above, closed here.
         unsafe {
             let alive = WaitForSingleObject(h, 0) != WAIT_OBJECT_0;
             CloseHandle(h);
@@ -119,7 +119,7 @@ fn alive(pid: u32) -> bool {
 
 static ANNOUNCED: AtomicU32 = AtomicU32::new(0);
 
-/// Este processo vai mapear arquivo do disco: entra no mural e passa a atender pedidos.
+/// This process is about to map a disk file: it joins the board and starts serving requests.
 pub fn announce() {
     let self_pid = std::process::id();
     if ANNOUNCED.swap(self_pid, SeqCst) == self_pid {
@@ -132,23 +132,23 @@ pub fn announce() {
         (p == 0 || p == self_pid || !alive(p))
             && v.compare_exchange(p, self_pid, SeqCst, SeqCst).is_ok()
     });
-    // Os eventos existem antes de a thread: um pedido feito já não se perde.
+    // The events exist before the thread: a request already made is not lost.
     let (ask, loose, back) = (
-        Event::from(self_pid, "pede"),
-        Event::from(self_pid, "solto"),
-        Event::from(self_pid, "volta"),
+        Event::from(self_pid, "ask"),
+        Event::from(self_pid, "loose"),
+        Event::from(self_pid, "back"),
     );
     if entered {
         let r = std::thread::Builder::new()
             .stack_size(128 << 10)
             .spawn(move || handle_request(m, &ask, &loose, &back));
         if r.is_err() {
-            trace!("sem thread para atender pedidos de outros processos");
+            trace!("no thread to serve requests from other processes");
         }
     }
 }
 
-/// No filho do fork a thread não existe.
+/// In the fork child the thread does not exist.
 pub fn in_child() {
     if ANNOUNCED.load(SeqCst) != 0 {
         announce();
@@ -157,7 +157,7 @@ pub fn in_child() {
 
 fn handle_request(m: &Board, ask: &Event, loose: &Event, back: &Event) {
     loop {
-        // SAFETY: evento próprio.
+        // SAFETY: own event.
         if unsafe { WaitForSingleObject(ask.0, INFINITE) } != WAIT_OBJECT_0 {
             return;
         }
@@ -171,20 +171,20 @@ fn handle_request(m: &Board, ask: &Event, loose: &Event, back: &Event) {
                 wait(back, who, INFINITE);
             });
         }
-        // Segunda vez: as views estão de volta, e já se pode cortar de novo.
+        // Second time: the views are back, and truncation can happen again.
         loose.send_signal();
-        // SAFETY: aberto acima.
+        // SAFETY: opened above.
         unsafe { CloseHandle(who) };
     }
 }
 
-/// A vez de cortar. Tomada antes da trava de memória.
+/// The turn to truncate. Taken before the memory lock.
 pub struct Time(Option<&'static Board>);
 
 pub fn time() -> Time {
     let m = board();
     if let Some(m) = m {
-        // SAFETY: mutex do mural; abandonado também passa a ser nosso.
+        // SAFETY: board mutex; an abandoned one also becomes ours.
         unsafe { WaitForSingleObject(m.time, INFINITE) };
     }
     Time(m)
@@ -193,13 +193,13 @@ pub fn time() -> Time {
 impl Drop for Time {
     fn drop(&mut self) {
         if let Some(m) = self.0 {
-            // SAFETY: tomado em `time`.
+            // SAFETY: taken in `time`.
             unsafe { ReleaseMutex(m.time) };
         }
     }
 }
 
-/// Vizinhos sem as views; no drop, eles as repõem, e só então o drop volta.
+/// Neighbors without their views; on drop, they put them back, and only then does the drop return.
 pub struct Loose(Vec<Neighbor>);
 
 struct Neighbor {
@@ -213,14 +213,14 @@ impl Drop for Loose {
         self.0.iter().for_each(|v| v.back.send_signal());
         for v in &self.0 {
             wait(&v.loose, v.process, DEADLINE_MS);
-            // SAFETY: aberto em `ask`.
+            // SAFETY: opened in `ask`.
             unsafe { CloseHandle(v.process) };
         }
     }
 }
 
 impl Time {
-    /// Pede a todos os outros que soltem as views e espera.
+    /// Asks all the others to drop their views and waits.
     pub fn ask(&self) -> Loose {
         let mut loose_list = Loose(Vec::new());
         let Some(m) = self.0 else { return loose_list };
@@ -234,13 +234,13 @@ impl Time {
             let Some(process) = open_process(p) else {
                 continue;
             };
-            let loose = Event::from(p, "solto");
-            // SAFETY: evento próprio.
+            let loose = Event::from(p, "loose");
+            // SAFETY: own event.
             unsafe { ResetEvent(loose.0) };
-            Event::from(p, "pede").send_signal();
+            Event::from(p, "ask").send_signal();
             loose_list.0.push(Neighbor {
                 loose,
-                back: Event::from(p, "volta"),
+                back: Event::from(p, "back"),
                 process,
             });
         }

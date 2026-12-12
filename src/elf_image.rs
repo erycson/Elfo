@@ -1,5 +1,5 @@
-//! Mapeia os segmentos PT_LOAD. ET_EXEC fica nos endereços fixos que o ELF pede;
-//! ET_DYN (PIE e ld.so) vai para a arena em qualquer endereço livre.
+//! Maps the PT_LOAD segments. ET_EXEC goes at the fixed addresses the ELF asks for;
+//! ET_DYN (PIE and ld.so) goes into the arena at any free address.
 
 use crate::elf::{Elf, PF_R, PF_W, PF_X, Segment};
 use crate::mm;
@@ -11,29 +11,26 @@ use windows_sys::Win32::System::Memory::{
     PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
 };
 
-/// VirtualAlloc reserva em blocos de 64 KB; o ELF usa páginas de 4 KB.
+/// VirtualAlloc reserves in 64 KB blocks; the ELF uses 4 KB pages.
 const GRAN: u64 = 0x10000;
 const PAGE: u64 = 0x1000;
 
-/// Alocações em endereço fixo, fora da arena (imagem ET_EXEC e os stubs dela).
+/// Fixed-address allocations outside the arena (the ET_EXEC image and its stubs).
 static FIXED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 pub fn register_fixed(base: u64) {
-    FIXED
-        .lock()
-        .expect("mutex de imagens envenenado")
-        .push(base);
+    FIXED.lock().expect("images mutex poisoned").push(base);
 }
 
-/// execve: libera o que ficou fora da arena.
+/// execve: frees what lives outside the arena.
 pub fn release() {
-    for p in FIXED.lock().expect("mutex de imagens envenenado").drain(..) {
-        // SAFETY: base devolvida por VirtualAlloc; o programa antigo não roda mais.
+    for p in FIXED.lock().expect("images mutex poisoned").drain(..) {
+        // SAFETY: base returned by VirtualAlloc; the old program no longer runs.
         unsafe { VirtualFree(p as *mut c_void, 0, MEM_RELEASE) };
     }
 }
 
-/// Faixa [lo, hi) relativa ao ELF, alinhada a 64 KB, que cobre todos os segmentos.
+/// Range [lo, hi) relative to the ELF, aligned to 64 KB, covering all segments.
 fn span(elf: &Elf) -> (u64, u64) {
     let lo = elf.segments.iter().map(|s| s.vaddr).min().unwrap() & !(GRAN - 1);
     let hi = elf
@@ -45,8 +42,8 @@ fn span(elf: &Elf) -> (u64, u64) {
     (lo, (hi + GRAN - 1) & !(GRAN - 1))
 }
 
-/// Reserva a imagem e copia os bytes dos segmentos. Tudo fica RW até `protect`,
-/// para a reescrita poder alterar o código. Devolve a base: endereço = base + vaddr.
+/// Reserves the image and copies the segment bytes. Everything stays RW until `protect`,
+/// so the rewriter can modify the code. Returns the base: address = base + vaddr.
 pub fn load(elf: &Elf, data: &[u8]) -> Result<u64, String> {
     let (lo, hi) = span(elf);
     let len = (hi - lo) as usize;
@@ -65,7 +62,7 @@ pub fn load(elf: &Elf, data: &[u8]) -> Result<u64, String> {
         };
         if p as u64 != lo {
             return Err(format!(
-                "nao consegui reservar a imagem em 0x{lo:x}: {}",
+                "could not reserve the image at 0x{lo:x}: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -74,7 +71,7 @@ pub fn load(elf: &Elf, data: &[u8]) -> Result<u64, String> {
     };
     for s in &elf.segments {
         let src = &data[s.offset as usize..(s.offset + s.filesz) as usize];
-        // SAFETY: o destino está commitado em RW (acima) e cobre vaddr..vaddr+filesz.
+        // SAFETY: the destination is committed RW (above) and covers vaddr..vaddr+filesz.
         unsafe { ptr::copy_nonoverlapping(src.as_ptr(), (base + s.vaddr) as *mut u8, src.len()) };
     }
     Ok(base)
@@ -104,8 +101,8 @@ fn to_prot(bits: u8) -> u32 {
     }
 }
 
-/// Aplica a proteção final página a página (somando as permissões de
-/// segmentos que dividem uma página). Depois disso o código fica RX, sem W.
+/// Applies the final protection page by page (summing the permissions of
+/// segments that share a page). After this the code is RX, without W.
 pub fn protect(elf: &Elf, base: u64) -> Result<(), String> {
     let (lo_rel, hi_rel) = span(elf);
     let lo = base + lo_rel;
@@ -132,7 +129,7 @@ pub fn protect(elf: &Elf, base: u64) -> Result<(), String> {
         };
         if ok == 0 {
             return Err(format!(
-                "VirtualProtect falhou em 0x{:x}",
+                "VirtualProtect failed at 0x{:x}",
                 lo + i as u64 * PAGE
             ));
         }

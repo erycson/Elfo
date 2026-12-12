@@ -1,5 +1,5 @@
-//! Sinais do convidado: disposições, máscara, pendentes e espera. A montagem do frame e a volta
-//! do handler ficam em `delivery`; os temporizadores em `clocks`; entre processos, em `tree`.
+//! Guest signals: dispositions, mask, pending and waiting. Frame assembly and the return
+//! from the handler live in `delivery`; timers in `clocks`; between processes, in `tree`.
 
 pub mod clocks;
 pub mod delivery;
@@ -36,7 +36,7 @@ const SIGTTOU: u32 = 22;
 const SIGURG: u32 = 23;
 const SIGWINCH: u32 = 28;
 const MAX: u64 = 64;
-/// A partir daqui os sinais são enfileirados, um por envio.
+/// From here on signals are queued, one per send.
 const TIME_REAL: u32 = 32;
 const SI_TKILL: i32 = -6;
 
@@ -51,17 +51,17 @@ const SIG_BLOCK: u64 = 0;
 const SIG_UNBLOCK: u64 = 1;
 const SIG_SETMASK: u64 = 2;
 
-/// struct sigaction do kernel: handler, flags, restorer, mask.
+/// The kernel's struct sigaction: handler, flags, restorer, mask.
 type Action = [u64; 4];
 
-/// O que vai no siginfo_t.
+/// What goes in the siginfo_t.
 #[derive(Clone, Copy)]
 pub struct Info {
     pub signal: u32,
     pub code: i32,
-    /// Remetente (ou id do temporizador).
+    /// Sender (or timer id).
     pub pid: u32,
-    /// si_value, si_status ou o endereço da falha.
+    /// si_value, si_status or the fault address.
     pub value: u64,
 }
 
@@ -84,7 +84,7 @@ impl Info {
         if fail {
             b[16..24].copy_from_slice(&self.value.to_le_bytes());
         } else {
-            // O id do temporizador (SI_TIMER, -2) não é um pid.
+            // The timer id (SI_TIMER, -2) is not a pid.
             let id = if self.code == -2 {
                 self.pid
             } else {
@@ -98,7 +98,7 @@ impl Info {
 }
 
 struct Pending {
-    /// Só desta thread (índice em `threads`), ou do processo.
+    /// Only this thread (index in `threads`), or the process.
     target: Option<usize>,
     info: Info,
 }
@@ -107,13 +107,13 @@ static ACTIONS: Mutex<[Action; 65]> = Mutex::new([[0; 4]; 65]);
 static QUEUE: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 
 thread_local! {
-    /// Máscara da thread.
+    /// The thread's mask.
     static BLOCKED: Cell<u64> = const { Cell::new(0) };
-    /// Máscara a repor depois da entrega (sigsuspend, ppoll e afins).
+    /// Mask to restore after delivery (sigsuspend, ppoll and the like).
     static PREVIOUS: Cell<Option<u64>> = const { Cell::new(None) };
-    /// Número da última syscall interrompida, para recomeçá-la.
+    /// Number of the last interrupted syscall, to restart it.
     static INTERRUPTED: Cell<u64> = const { Cell::new(0) };
-    /// Temporizador de espera da thread (0 = ainda não criado).
+    /// The thread's wait timer (0 = not created yet).
     static CLOCK: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -143,17 +143,17 @@ fn bit(signal: u32) -> u64 {
     1 << (signal - 1)
 }
 
-/// SIGKILL e SIGSTOP não podem ser bloqueados.
+/// SIGKILL and SIGSTOP cannot be blocked.
 fn blockable(mask: u64) -> u64 {
     mask & !(bit(SIGKILL) | bit(SIGSTOP))
 }
 
 fn actions() -> MutexGuard<'static, [Action; 65]> {
-    ACTIONS.lock().expect("mutex de sinais envenenado")
+    ACTIONS.lock().expect("signal mutex poisoned")
 }
 
 fn queue() -> MutexGuard<'static, Vec<Pending>> {
-    QUEUE.lock().expect("fila de sinais envenenada")
+    QUEUE.lock().expect("signal queue poisoned")
 }
 
 pub fn action(signal: u32) -> Action {
@@ -164,7 +164,7 @@ pub fn forget_action(signal: u32) {
     actions()[signal as usize] = [0; 4];
 }
 
-/// No filho de um fork o temporizador herdado é o do pai e os pendentes não passam.
+/// In a fork's child the inherited timer is the parent's and pending signals do not carry over.
 pub fn in_child() {
     CLOCK.set(0);
     queue().clear();
@@ -172,7 +172,7 @@ pub fn in_child() {
     clocks::in_child();
 }
 
-/// execve: handlers voltam ao padrão; o que era ignorado continua ignorado.
+/// execve: handlers go back to the default; what was ignored stays ignored.
 pub fn no_exec() {
     for a in actions().iter_mut() {
         if a[0] != SIG_IGN {
@@ -193,8 +193,8 @@ fn enqueue(target: Option<usize>, info: Info) {
     }
 }
 
-/// Posição do próximo pendente desta thread em `serve`: os dela antes dos do processo, o menor
-/// número primeiro.
+/// Position of this thread's next pending signal in `serve`: its own before the process's, the lowest
+/// number first.
 fn position(f: &[Pending], serve: u64) -> Option<usize> {
     let self_pid = threads::index();
     f.iter()
@@ -210,7 +210,7 @@ fn remove(serve: u64) -> Option<Info> {
     Some(f.remove(i).info)
 }
 
-/// Tira o próximo pendente desbloqueado.
+/// Takes the next unblocked pending signal.
 pub fn next() -> Option<Info> {
     remove(!mask())
 }
@@ -219,34 +219,34 @@ fn ignored_by_default(signal: u32) -> bool {
     matches!(signal, SIGCHLD | SIGCONT | SIGURG | SIGWINCH)
 }
 
-/// Efeito de um sinal sem handler.
+/// Effect of a signal without a handler.
 pub fn without_handler(info: Info, action: u64) {
     match (action, info.signal) {
         (SIG_IGN, _) => {}
         (_, s) if ignored_by_default(s) => {}
-        (_, s @ (SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)) => tree::para(std::process::id(), s),
+        (_, s @ (SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)) => tree::stop(std::process::id(), s),
         (_, s) => process::die_by_signal(s),
     }
 }
 
-/// Há pendente de `which` para esta thread? (signalfd)
+/// Is there a pending signal from `which` for this thread? (signalfd)
 pub fn pending_in(which: u64) -> bool {
     position(&queue(), which).is_some()
 }
 
-/// Tira o próximo pendente de `which` sem rodar handler. (signalfd)
+/// Takes the next pending signal from `which` without running a handler. (signalfd)
 pub fn consume(which: u64) -> Option<Info> {
     remove(blockable(which))
 }
 
-/// SIGCHLD ignorado (ou SA_NOCLDWAIT): os filhos terminados não viram zumbis.
+/// SIGCHLD ignored (or SA_NOCLDWAIT): terminated children do not become zombies.
 pub fn collect_alone() -> bool {
     const SA_NOCLDWAIT: u64 = 2;
     let a = action(SIGCHLD);
     a[0] == SIG_IGN || a[1] & SA_NOCLDWAIT != 0
 }
 
-/// Há um sinal com handler para rodar nesta thread? Os sem handler já têm efeito aqui.
+/// Is there a signal with a handler to run on this thread? Those without a handler already take effect here.
 pub fn delivery() -> bool {
     loop {
         let signal = {
@@ -277,7 +277,7 @@ fn send_to(target: Option<usize>, info: Info) {
         None => threads::choose(bit(signal)),
     };
     match accepted {
-        // Sem handler e sem bloqueio o efeito é imediato, mesmo com o programa só calculando.
+        // With no handler and no blocking the effect is immediate, even if the program is just computing.
         Some(_) if a <= SIG_IGN => without_handler(info, a),
         _ => {
             enqueue(target, info);
@@ -289,12 +289,12 @@ fn send_to(target: Option<usize>, info: Info) {
     }
 }
 
-/// Manda um sinal para este processo. Pode ser chamado de qualquer thread.
+/// Sends a signal to this process. Can be called from any thread.
 pub fn send(info: Info) {
     send_to(None, info);
 }
 
-/// Manda um sinal para uma thread deste processo.
+/// Sends a signal to a thread of this process.
 pub fn send_thread(index: usize, info: Info) {
     send_to(Some(index), info);
 }
@@ -305,20 +305,20 @@ pub fn rt_sigaction(signal: u64, act: u64, oact: u64) -> i64 {
         return -EINVAL;
     }
     let new: Option<Action> = (act != 0).then(|| {
-        // SAFETY: struct sigaction de 32 bytes do convidado.
+        // SAFETY: the guest's 32-byte struct sigaction.
         std::array::from_fn(|i| unsafe { mem::read(act + 8 * i as u64, 8) })
     });
     let old = action(signal as u32);
     if oact != 0 {
         for (i, v) in old.into_iter().enumerate() {
-            // SAFETY: struct sigaction de 32 bytes do convidado.
+            // SAFETY: the guest's 32-byte struct sigaction.
             unsafe { mem::write(oact + 8 * i as u64, 8, v) };
         }
     }
     if let Some(n) = new {
         actions()[signal as usize] = n;
         let s = signal as u32;
-        // Passar a ignorar descarta o que estava pendente.
+        // Starting to ignore a signal discards what was pending.
         if n[0] == SIG_IGN || (n[0] == SIG_DFL && ignored_by_default(s)) {
             queue().retain(|p| p.info.signal != s);
         }
@@ -330,7 +330,7 @@ pub fn rt_sigaction(signal: u64, act: u64, oact: u64) -> i64 {
 pub fn rt_sigprocmask(como: u64, set: u64, old: u64) -> i64 {
     let current = mask();
     if set != 0 {
-        // SAFETY: sigset_t de 8 bytes do convidado.
+        // SAFETY: the guest's 8-byte sigset_t.
         let m = unsafe { mem::read(set, 8) };
         let new = match como {
             SIG_BLOCK => current | m,
@@ -341,7 +341,7 @@ pub fn rt_sigprocmask(como: u64, set: u64, old: u64) -> i64 {
         define_mask(new);
     }
     if old != 0 {
-        // SAFETY: sigset_t de 8 bytes do convidado.
+        // SAFETY: the guest's 8-byte sigset_t.
         unsafe { mem::write(old, 8, current) };
     }
     0
@@ -355,30 +355,30 @@ pub fn rt_sigpending(set: u64) -> i64 {
         .filter(|p| p.target.is_none_or(|a| a == self_pid))
         .fold(0, |v, p| v | bit(p.info.signal))
         & mask();
-    // SAFETY: sigset_t de 8 bytes do convidado.
+    // SAFETY: the guest's 8-byte sigset_t.
     unsafe { mem::write(set, 8, v) };
     0
 }
 
-/// rt_sigsuspend(mask) e pause: espera, com a máscara dada, um sinal que rode um handler (ou
-/// mate o processo).
+/// rt_sigsuspend(mask) and pause: wait, with the given mask, for a signal that runs a handler (or
+/// kills the process).
 pub fn suspend(new: Option<u64>) -> i64 {
     if let Some(p) = new {
         PREVIOUS.set(Some(mask()));
-        // SAFETY: sigset_t de 8 bytes do convidado.
+        // SAFETY: the guest's 8-byte sigset_t.
         define_mask(unsafe { mem::read(p, 8) });
     }
     while !delivery() && !threads::dying() {
         let e = threads::event();
-        // SAFETY: evento desta thread.
+        // SAFETY: this thread's event.
         threads::run_blocking(|| unsafe { WaitForSingleObject(e, INFINITE) });
     }
     -EINTR
 }
 
-/// rt_sigtimedwait(set, info, timeout): tira um pendente de `set` sem rodar handler.
+/// rt_sigtimedwait(set, info, timeout): takes a pending signal from `set` without running a handler.
 pub fn rt_sigtimedwait(set: u64, info: u64, deadline: u64) -> i64 {
-    // SAFETY: sigset_t e timespec do convidado.
+    // SAFETY: the guest's sigset_t and timespec.
     let (which, deadline) = unsafe {
         (
             blockable(mem::read(set, 8)),
@@ -393,7 +393,7 @@ pub fn rt_sigtimedwait(set: u64, info: u64, deadline: u64) -> i64 {
     loop {
         if let Some(i) = remove(which) {
             if info != 0 {
-                // SAFETY: siginfo_t de 128 bytes do convidado.
+                // SAFETY: the guest's 128-byte siginfo_t.
                 unsafe { mem::slice_mut(info, 128) }.copy_from_slice(&i.bytes());
             }
             return i64::from(i.signal);
@@ -410,12 +410,12 @@ pub fn rt_sigtimedwait(set: u64, info: u64, deadline: u64) -> i64 {
     }
 }
 
-/// Dorme até `how_much`, ou menos se chegar um sinal. Usa temporizador de alta resolução (o prazo
-/// das esperas comuns do Windows arredonda para ~16 ms).
+/// Sleeps until `how_much`, or less if a signal arrives. Uses a high-resolution timer (the timeout
+/// of ordinary Windows waits rounds up to ~16 ms).
 pub fn sleep(how_much: Duration) {
     let r = match CLOCK.get() {
         0 => {
-            // SAFETY: temporizador anônimo.
+            // SAFETY: anonymous timer.
             let r = unsafe {
                 CreateWaitableTimerExW(
                     std::ptr::null(),
@@ -429,12 +429,12 @@ pub fn sleep(how_much: Duration) {
         }
         r => r as HANDLE,
     };
-    // Intervalos de 100 ns, negativos = relativo.
+    // 100 ns intervals, negative = relative.
     let deadline = -((how_much.as_nanos() / 100).max(1) as i64);
     let e = threads::event();
     let targets = [e, r];
     threads::run_blocking(|| {
-        // SAFETY: handles desta thread.
+        // SAFETY: this thread's handles.
         unsafe {
             if SetWaitableTimer(r, &deadline, 0, None, std::ptr::null(), 0) != 0 {
                 WaitForMultipleObjects(2, targets.as_ptr(), 0, INFINITE);
@@ -445,14 +445,14 @@ pub fn sleep(how_much: Duration) {
     });
 }
 
-/// Roda `f` com a máscara de sinais do convidado em `new` (0 = sem troca). Se `f` foi
-/// interrompida, a máscara anterior só volta depois do handler.
+/// Runs `f` with the guest's signal mask set to `new` (0 = no swap). If `f` was
+/// interrupted, the previous mask only returns after the handler.
 pub fn with_mask(new: u64, f: impl FnOnce() -> i64) -> i64 {
     if new == 0 {
         return f();
     }
     let before = mask();
-    // SAFETY: sigset_t de 8 bytes do convidado.
+    // SAFETY: the guest's 8-byte sigset_t.
     define_mask(unsafe { mem::read(new, 8) });
     let r = f();
     if r == -EINTR {
@@ -463,7 +463,7 @@ pub fn with_mask(new: u64, f: impl FnOnce() -> i64) -> i64 {
     r
 }
 
-/// kill(pid, sinal): um processo, um grupo ou todos.
+/// kill(pid, signal): a process, a group or all.
 pub fn kill(pid: u64, signal: u64) -> i64 {
     if signal > MAX {
         return -EINVAL;
@@ -471,7 +471,7 @@ pub fn kill(pid: u64, signal: u64) -> i64 {
     tree::kill(pid as i32, signal as u32)
 }
 
-/// tkill e tgkill.
+/// tkill and tgkill.
 pub fn tkill(tid: u64, signal: u64) -> i64 {
     if signal > MAX {
         return -EINVAL;
@@ -483,14 +483,14 @@ pub fn tkill(tid: u64, signal: u64) -> i64 {
             }
             0
         }
-        // Um pid de outro processo é a thread líder dele.
+        // A pid of another process is its leader thread.
         None => kill(tid, signal),
     }
 }
 
-/// siginfo_t que o programa montou, com o sinal `signal`.
+/// The siginfo_t the program built, with signal `signal`.
 fn guest_info(signal: u64, address: u64) -> Info {
-    // SAFETY: siginfo_t de 128 bytes do convidado.
+    // SAFETY: the guest's 128-byte siginfo_t.
     unsafe {
         Info {
             signal: signal as u32,
@@ -501,13 +501,13 @@ fn guest_info(signal: u64, address: u64) -> Info {
     }
 }
 
-/// rt_sigqueueinfo e rt_tgsigqueueinfo (`tid` só no segundo).
+/// rt_sigqueueinfo and rt_tgsigqueueinfo (`tid` only in the second).
 pub fn sigqueue(pid: u64, tid: Option<u64>, signal: u64, address: u64) -> i64 {
     if signal > MAX {
         return -EINVAL;
     }
     let info = guest_info(signal, address);
-    // Códigos do kernel não podem ser forjados para outro processo.
+    // Kernel codes cannot be forged for another process.
     if info.code >= 0 && pid as u32 != tree::my() {
         return -EPERM;
     }

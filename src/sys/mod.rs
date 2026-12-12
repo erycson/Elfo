@@ -1,5 +1,5 @@
-//! Tabela de syscalls Linux (x86-64) traduzidas para o Windows.
-//! Argumentos: rdi, rsi, rdx, r10, r8, r9. Retorno em rax (negativo = -errno).
+//! Table of Linux (x86-64) syscalls translated to Windows.
+//! Arguments: rdi, rsi, rdx, r10, r8, r9. Return value in rax (negative = -errno).
 
 use crate::{exec, futex, mm, process, signals, threads, tree};
 
@@ -21,7 +21,7 @@ use windows_sys::Win32::Security::Cryptography::{
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 pub mod errno {
-    /// Interno: a syscall foi interrompida e recomeça se o handler pedir SA_RESTART.
+    /// Internal: the syscall was interrupted and restarts if the handler asks for SA_RESTART.
     pub const ERESTART: i64 = 512;
     pub const EOPNOTSUPP: i64 = 95;
     pub const ENOENT: i64 = 2;
@@ -276,9 +276,9 @@ const SYS_TIMER_GETOVERRUN: u64 = 225;
 const SYS_TIMER_DELETE: u64 = 226;
 const SYS_RT_TGSIGQUEUEINFO: u64 = 297;
 
-/// Preenche `dst` com bytes aleatórios do sistema (BCryptGenRandom).
+/// Fills `dst` with random bytes from the system (BCryptGenRandom).
 pub fn random(dst: &mut [u8]) {
-    // SAFETY: dst é uma fatia válida; com BCRYPT_USE_SYSTEM_PREFERRED_RNG o handle é nulo.
+    // SAFETY: dst is a valid slice; with BCRYPT_USE_SYSTEM_PREFERRED_RNG the handle is null.
     let st = unsafe {
         BCryptGenRandom(
             std::ptr::null_mut(),
@@ -287,23 +287,23 @@ pub fn random(dst: &mut [u8]) {
             BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         )
     };
-    assert_eq!(st, 0, "BCryptGenRandom falhou");
+    assert_eq!(st, 0, "BCryptGenRandom failed");
 }
 
-/// clone com CLONE_THREAD precisa de todos os registradores, então só existe no caminho do int3.
+/// clone with CLONE_THREAD needs all the registers, so it only exists on the int3 path.
 pub fn thread_clone(c: &CONTEXT, result_value: u64) -> Option<i64> {
     const CLONE_THREAD: u64 = 0x0001_0000;
     (c.Rax == SYS_CLONE && c.Rdi & CLONE_THREAD != 0)
         .then(|| threads::create(c, result_value, c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8))
 }
 
-/// Executa a syscall descrita pelo contexto (rax = número) e devolve o valor para rax.
+/// Runs the syscall described by the context (rax = number) and returns the value for rax.
 pub fn dispatch(c: &CONTEXT) -> i64 {
     call(c.Rax, [c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8, c.R9])
 }
 
-/// Entrada dos trampolins: os stubs chamam esta função com o número e os seis argumentos.
-/// ABI Win64 (é chamada de código gerado), por isso `extern "win64"`.
+/// Trampoline entry: the stubs call this function with the number and the six arguments.
+/// Win64 ABI (it is called from generated code), hence `extern "win64"`.
 pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     let ret = call(nr, [a0, a1, a2, a3, a4, a5]);
     if let Some(destination) = detour(nr, ret) {
@@ -312,7 +312,7 @@ pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
     ret
 }
 
-/// A syscall mais os efeitos que o kernel faz na volta.
+/// The syscall plus the effects the kernel performs on the way back.
 fn call(nr: u64, a: [u64; 6]) -> i64 {
     loop {
         let ret = {
@@ -336,11 +336,11 @@ fn call(nr: u64, a: [u64; 6]) -> i64 {
             let _d = threads::enter();
             signals::delivery()
         };
-        // Sem handler para rodar, a syscall interrompida só recomeça.
+        // With no handler to run, the interrupted syscall just restarts.
         if ret == -errno::ERESTART && !deliver {
             continue;
         }
-        // A entrega precisa de todos os registradores: o int3 depois da syscall a faz.
+        // Delivery needs all the registers: the int3 after the syscall does it.
         if deliver {
             signals::interrupted(nr);
             signals::delivery::mark(true);
@@ -349,7 +349,7 @@ fn call(nr: u64, a: [u64; 6]) -> i64 {
     }
 }
 
-/// A syscall não volta ao programa: um execve que deu certo, ou o fim da thread.
+/// The syscall does not return to the program: a successful execve, or the end of the thread.
 pub fn detour(nr: u64, ret: i64) -> Option<extern "win64" fn() -> !> {
     if threads::end_now() {
         Some(threads::end)
@@ -362,7 +362,7 @@ pub fn detour(nr: u64, ret: i64) -> Option<extern "win64" fn() -> !> {
 
 fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
     let r = run(nr, a);
-    // Arquivo que encolhe leva junto as views dele (o que cresce é montado na falha de acesso).
+    // A file that shrinks takes its views with it (what grows is mapped on the access fault).
     if matches!(
         nr,
         SYS_FALLOCATE | SYS_FTRUNCATE | SYS_TRUNCATE | SYS_OPEN | SYS_OPENAT | SYS_CREAT
@@ -431,7 +431,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_PPOLL => wait::ppoll(a[0], a[1], a[2], a[3]),
         SYS_SELECT => wait::select(a[0], a[1], a[2], a[3], a[4]),
         SYS_PSELECT6 => wait::pselect6(a[0], a[1], a[2], a[3], a[4], a[5]),
-        // signalfd(fd, máscara, tamanho[, flags]).
+        // signalfd(fd, mask, size[, flags]).
         SYS_SIGNALFD => crate::files::signalfd(a[0], a[1], 0),
         SYS_SIGNALFD4 => crate::files::signalfd(a[0], a[1], a[3]),
         284 => misc::eventfd(a[0], 0),
@@ -458,7 +458,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         275 => misc::splice(a),
         310 => misc::process_vm(a, false),
         311 => misc::process_vm(a, true),
-        // mlock, munlock, mlockall, munlockall e mlock2: nada sai da memória por causa deles.
+        // mlock, munlock, mlockall, munlockall and mlock2: nothing leaves memory because of them.
         149..=152 | 325 => 0,
         SYS_EPOLL_CREATE => crate::files::wait::create(0),
         SYS_EPOLL_CREATE1 => crate::files::wait::create(a[0]),
@@ -519,14 +519,14 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_ACCESS => fs::faccessat(AT_FDCWD, a[0], a[1], 0),
         SYS_SET_TID_ADDRESS => threads::set_tid_address(a[0]),
         SYS_SET_ROBUST_LIST => threads::set_robust_list(a[0], a[1]),
-        // O musl e a glibc têm caminho próprio quando estes não existem.
+        // musl and glibc have their own fallback path when these do not exist.
         SYS_MEMBARRIER | SYS_RSEQ => -errno::ENOSYS,
-        // Como um contêiner Docker sem CAP_SYS_PTRACE: a chamada existe e é negada.
+        // Like a Docker container without CAP_SYS_PTRACE: the call exists and is denied.
         SYS_PTRACE => -errno::EPERM,
         SYS_FUTEX => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         SYS_FLOCK => fs::flock(a[0], a[1]),
         SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => fs::fsync(a[0]),
-        // Os dados já foram entregues ao cache do Windows a cada escrita.
+        // The data was already handed to the Windows cache on each write.
         SYS_SYNC => 0,
         SYS_TRUNCATE => fs::truncate(a[0], a[1]),
         SYS_CHDIR => fs::chdir(a[0]),
@@ -591,7 +591,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_PIPE2 => fs::pipe2(a[0], a[1]),
         SYS_CLONE => process::clone(a[0], a[1], a[2], a[3], a[4]),
         SYS_FORK | SYS_VFORK => process::clone(0, 0, 0, 0, 0),
-        // A glibc cai para o clone.
+        // glibc falls back to clone.
         SYS_CLONE3 => -errno::ENOSYS,
         SYS_EXECVE => exec::execve(AT_FDCWD, a[0], a[1], a[2], 0),
         SYS_EXECVEAT => exec::execve(a[0], a[1], a[2], a[3], a[4]),
@@ -600,10 +600,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_EXIT => threads::exit(a[0]),
         SYS_EXIT_GROUP => process::exit(a[0]),
         _ => {
-            eprintln!(
-                "[loader] syscall {nr} nao implementada, args={:x?}",
-                &a[..3]
-            );
+            eprintln!("[loader] syscall {nr} not implemented, args={:x?}", &a[..3]);
             -errno::ENOSYS
         }
     }

@@ -1,6 +1,6 @@
-//! A árvore de processos do convidado: uma tabela numa seção de memória compartilhada, herdada
-//! pelo fork. Só quem está nela existe para o programa. Guarda pai, grupo, sessão, parada e os
-//! sinais mandados de um processo para outro (cada processo tem um evento que os anuncia).
+//! The guest's process tree: a table in a shared memory section, inherited
+//! by fork. Only those in it exist for the program. It holds parent, group, session, stop state and the
+//! signals sent from one process to another (each process has an event that announces them).
 
 use crate::signals::{self, Info, SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGQUIT, SIGSTOP, SIGTERM};
 use crate::sys::errno::{EPERM, ESRCH};
@@ -23,11 +23,11 @@ use windows_sys::core::BOOL;
 
 const SLOTS: usize = 1024;
 const HISTORY: usize = 4096;
-/// Como o `pid_max` do Linux: os pids virtuais dão a volta aqui.
+/// Like Linux's `pid_max`: virtual pids wrap around here.
 const PID_MAX: u32 = 4_194_304;
 const SI_USER: i32 = 0;
 const EVENT_MODIFY_STATE: u32 = 2;
-/// Bit de `stop`: voltou a rodar e o pai ainda não soube.
+/// `stop` bit: it resumed running and the parent has not been told yet.
 const CONTINUED: u32 = 0x100;
 
 #[link(name = "ntdll")]
@@ -38,14 +38,14 @@ unsafe extern "system" {
 
 struct Slot {
     pid: AtomicU32,
-    /// pid que o convidado enxerga (1 para o primeiro processo, 2, 3… para os filhos).
+    /// pid the guest sees (1 for the first process, 2, 3... for the children).
     vpid: AtomicU32,
     ppid: AtomicU32,
     pgid: AtomicU32,
     sid: AtomicU32,
-    /// Sinal que parou o processo (0 = rodando), `| 0x200` já informado ao pai, ou CONTINUOU.
+    /// Signal that stopped the process (0 = running), `| 0x200` already reported to the parent, or CONTINUED.
     stop: AtomicU32,
-    /// Há aviso de fila de mensagens (`mq_notify` com thread) para este processo entregar.
+    /// There is a message-queue notification (`mq_notify` with a thread) for this process to deliver.
     warning_mq: AtomicU32,
     pending: AtomicU64,
     sender: [AtomicU32; 65],
@@ -56,10 +56,10 @@ struct Slot {
 #[repr(C)]
 struct Table {
     root: AtomicU32,
-    /// Último pid virtual distribuído (processos e threads).
+    /// Last virtual pid handed out (processes and threads).
     next: AtomicU32,
-    /// Pares (pid real << 32 | pid virtual) dos processos que já nasceram, indexados pelo pid
-    /// virtual: sobrevive à vaga, para o pid de um filho já morto ainda ser traduzido.
+    /// Pairs (real pid << 32 | virtual pid) of the processes that were born, indexed by the virtual
+    /// pid: survives the slot, so the pid of an already dead child can still be translated.
     history: [AtomicU64; HISTORY],
     slots: [Slot; SLOTS],
 }
@@ -67,11 +67,11 @@ struct Table {
 static TABLE: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
 static MY: AtomicUsize = AtomicUsize::new(0);
 static EVENT: AtomicUsize = AtomicUsize::new(0);
-/// pid virtual deste processo (0 até a tabela existir).
+/// virtual pid of this process (0 until the table exists).
 static MY_VIRTUAL: AtomicU32 = AtomicU32::new(0);
 
 fn table() -> Option<&'static Table> {
-    // SAFETY: view mapeada em `start`, nunca desfeita; só atômicos.
+    // SAFETY: view mapped in `start`, never undone; atomics only.
     unsafe { TABLE.load(SeqCst).as_ref() }
 }
 
@@ -85,9 +85,9 @@ fn name_event(root: u32, pid: u32) -> Vec<u16> {
         .collect()
 }
 
-/// No processo inicial: cria a tabela com ele como líder do próprio grupo.
+/// In the initial process: creates the table with it as leader of its own group.
 pub fn start() {
-    // SAFETY: seção anônima do tamanho da tabela; páginas zeradas são uma tabela vazia.
+    // SAFETY: anonymous section the size of the table; zeroed pages are an empty table.
     let base = unsafe {
         let h = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
@@ -106,7 +106,7 @@ pub fn start() {
         return;
     }
     TABLE.store(base.cast(), SeqCst);
-    let t = table().expect("tabela recém-mapeada");
+    let t = table().expect("freshly mapped table");
     t.root.store(self_pid(), SeqCst);
     let v = &t.slots[0];
     v.pid.store(self_pid(), SeqCst);
@@ -120,7 +120,7 @@ pub fn start() {
     listen();
 }
 
-/// Próximo pid (ou tid) virtual: o do processo que nasce ou o de uma thread nova.
+/// Next virtual pid (or tid): that of the process being born or of a new thread.
 pub fn new_id() -> u32 {
     let Some(t) = table() else {
         return self_pid();
@@ -135,13 +135,13 @@ fn register(real: u32, virt: u32) {
     }
 }
 
-/// O pid que o convidado vê para o processo Windows `real`; 0 se não é do convidado.
+/// The pid the guest sees for Windows process `real`; 0 if it is not the guest's.
 pub fn virt(real: u32) -> u32 {
     let Some(t) = table() else { return real };
     if real == self_pid() {
         return my();
     }
-    // Se o Windows reaproveitou o pid, vale o par mais novo.
+    // If Windows reused the pid, the newest pair wins.
     t.history
         .iter()
         .map(|h| h.load(SeqCst))
@@ -151,14 +151,14 @@ pub fn virt(real: u32) -> u32 {
         .unwrap_or(0)
 }
 
-/// O processo Windows do pid `virt` que o convidado usa; `None` se nunca existiu.
+/// The Windows process of pid `virt` that the guest uses; `None` if it never existed.
 pub fn real(virt: u32) -> Option<u32> {
     let Some(t) = table() else { return Some(virt) };
     let h = t.history[virt as usize % HISTORY].load(SeqCst);
     (virt != 0 && h as u32 == virt).then_some((h >> 32) as u32)
 }
 
-/// O pid deste processo, como o convidado o vê.
+/// The pid of this process, as the guest sees it.
 pub fn my() -> u32 {
     match MY_VIRTUAL.load(SeqCst) {
         0 => self_pid(),
@@ -166,10 +166,10 @@ pub fn my() -> u32 {
     }
 }
 
-/// Cria o evento do processo e a thread que traz os sinais dos outros; liga o console.
+/// Creates the process event and the thread that brings in signals from the others; hooks up the console.
 fn listen() {
     let Some(t) = table() else { return };
-    // SAFETY: nome terminado em NUL; evento de reset automático.
+    // SAFETY: NUL-terminated name; auto-reset event.
     let e = unsafe {
         CreateEventW(
             std::ptr::null(),
@@ -184,7 +184,7 @@ fn listen() {
         .spawn(move || {
             let e = EVENT.load(SeqCst) as HANDLE;
             loop {
-                // SAFETY: evento do processo.
+                // SAFETY: process event.
                 if unsafe { WaitForSingleObject(e, INFINITE) } != WAIT_OBJECT_0 {
                     return;
                 }
@@ -193,9 +193,9 @@ fn listen() {
             }
         });
     if r.is_err() {
-        crate::trace!("sem thread para receber sinais de outros processos");
+        crate::trace!("no thread to receive signals from other processes");
     }
-    // SAFETY: função com a assinatura do handler de console.
+    // SAFETY: function with the console handler's signature.
     unsafe { SetConsoleCtrlHandler(Some(console), 1) };
 }
 
@@ -211,11 +211,11 @@ unsafe extern "system" fn console(event: u32) -> BOOL {
     1
 }
 
-/// Quem estiver passando os sinais da vaga para a fila: o próximo espera terminar.
+/// Whoever is moving signals from the slot to the queue: the next one waits for it to finish.
 static RECEIVING: Mutex<()> = Mutex::new(());
 
-/// Passa os sinais deixados na vaga deste processo para a fila dele. Também chamada antes de
-/// contar o fim de um filho: o que ele mandou antes de sair chega antes, como no Linux.
+/// Moves the signals left in this process's slot to its queue. Also called before
+/// counting a child's end: what it sent before exiting arrives first, as on Linux.
 pub fn receive() {
     let Some(t) = table() else { return };
     receive_signals(t);
@@ -224,12 +224,12 @@ pub fn receive() {
     }
 }
 
-/// Acorda o processo `pid` para entregar os avisos de `mq_notify` dele.
+/// Wakes process `pid` to deliver its `mq_notify` notices.
 pub fn warn_mq(pid: u32) {
     let Some(t) = table() else { return };
     let Some(v) = slot(pid) else { return };
     v.warning_mq.store(1, SeqCst);
-    // SAFETY: abre o evento do destino, sinaliza e fecha.
+    // SAFETY: opens the target's event, signals it and closes it.
     unsafe {
         let name = name_event(t.root.load(SeqCst), pid);
         let e = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
@@ -241,7 +241,7 @@ pub fn warn_mq(pid: u32) {
 }
 
 fn receive_signals(t: &Table) {
-    let _um = RECEIVING.lock().expect("mutex de recepção envenenado");
+    let _guard = RECEIVING.lock().expect("receiving mutex poisoned");
     let v = &t.slots[MY.load(SeqCst)];
     let mut bits = v.pending.swap(0, SeqCst);
     while bits != 0 {
@@ -258,7 +258,7 @@ fn receive_signals(t: &Table) {
 }
 
 fn alive(pid: u32) -> bool {
-    // SAFETY: abre só para consultar; handle fechado em seguida.
+    // SAFETY: opens only to query; handle closed right after.
     unsafe {
         let h = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -277,7 +277,7 @@ fn alive(pid: u32) -> bool {
 fn slot(pid: u32) -> Option<&'static Slot> {
     let t = table()?;
     let v = t.slots.iter().find(|v| v.pid.load(SeqCst) == pid)?;
-    // Quem caiu sem avisar libera a vaga aqui.
+    // Whoever fell without notice frees the slot here.
     if pid != self_pid() && !alive(pid) {
         v.pid.store(0, SeqCst);
         return None;
@@ -285,11 +285,11 @@ fn slot(pid: u32) -> Option<&'static Slot> {
     Some(v)
 }
 
-/// Antes do fork: uma vaga para o filho (marcada com `u32::MAX` até ele ter pid).
+/// Before the fork: a slot for the child (marked `u32::MAX` until it has a pid).
 pub fn reserve() -> Option<usize> {
     let t = table()?;
     let free_slot = |v: &Slot| v.pid.compare_exchange(0, u32::MAX, SeqCst, SeqCst).is_ok();
-    // Sinais deixados para quem usou a vaga antes não passam para o filho.
+    // Signals left for whoever used the slot before do not pass to the child.
     let clear = |i: usize| {
         t.slots[i].pending.store(0, SeqCst);
         i
@@ -310,7 +310,7 @@ pub fn reserve() -> Option<usize> {
     t.slots.iter().position(free_slot).map(clear).map(number)
 }
 
-/// Preenche a vaga do filho; pai e filho chamam, com os mesmos valores.
+/// Fills the child's slot; parent and child call it, with the same values.
 pub fn was_born(i: usize, child: u32, parent: u32) {
     let (Some(t), Some(p)) = (table(), slot(parent)) else {
         return;
@@ -332,20 +332,20 @@ pub fn give_up(i: usize) {
     }
 }
 
-/// No filho do fork: passa a usar a vaga reservada.
+/// In the fork child: starts using the reserved slot.
 pub fn in_child(i: usize) {
-    // SAFETY: handle herdado do evento do pai.
+    // SAFETY: inherited handle of the parent's event.
     unsafe { CloseHandle(EVENT.swap(0, SeqCst) as HANDLE) };
     MY.store(i, SeqCst);
     if let Some(t) = table() {
         MY_VIRTUAL.store(t.slots[i].vpid.load(SeqCst), SeqCst);
     }
     listen();
-    // Sinais que chegaram antes de o evento existir.
+    // Signals that arrived before the event existed.
     receive();
 }
 
-/// Na saída do processo.
+/// On process exit.
 pub fn left() {
     if let Some(t) = table() {
         let v = &t.slots[MY.load(SeqCst)];
@@ -353,7 +353,7 @@ pub fn left() {
     }
 }
 
-/// O pid do processo que começou a árvore.
+/// The pid of the process that started the tree.
 pub fn root() -> u32 {
     table().map_or_else(self_pid, |t| t.root.load(SeqCst))
 }
@@ -373,14 +373,14 @@ pub fn pids() -> Vec<u32> {
     })
 }
 
-/// Pai do processo (real); 1 se ele já terminou.
+/// Parent of the process (real); 1 if it already ended.
 fn ppid_real(pid: u32) -> u32 {
     let p = slot(pid).map_or(1, |v| v.ppid.load(SeqCst));
     if p != 1 && slot(p).is_none() { 1 } else { p }
 }
 
-/// Pai do processo, no pid do convidado: 0 para o primeiro processo (que não tem pai dentro do
-/// contêiner) e 1 quando o pai já terminou.
+/// Parent of the process, as a guest pid: 0 for the first process (which has no parent inside the
+/// container) and 1 when the parent already ended.
 pub fn ppid(pid: u32) -> u32 {
     if pid == root() {
         return 0;
@@ -399,7 +399,7 @@ pub fn session(pid: u32) -> Option<u32> {
     slot(pid).map(|v| v.sid.load(SeqCst))
 }
 
-/// setpgid(pid, pgid): o próprio processo ou um filho.
+/// setpgid(pid, pgid): the process itself or a child.
 pub fn define_group(pid: u32, pgid: u32) -> i64 {
     let pid = if pid == 0 { my() } else { pid };
     let pgid = if pgid == 0 { pid } else { pgid };
@@ -427,13 +427,13 @@ pub fn new_session() -> i64 {
     i64::from(my())
 }
 
-/// Parada (SIGSTOP e afins) do próprio processo ou de outro: o pai é avisado e o processo
-/// suspenso.
-pub fn para(pid: u32, signal: u32) {
+/// Stop (SIGSTOP and the like) of the process itself or another: the parent is notified and the process
+/// suspended.
+pub fn stop(pid: u32, signal: u32) {
     let Some(v) = slot(pid) else { return };
     v.stop.store(signal, SeqCst);
     send_to(v.ppid.load(SeqCst), Info::new(signals::SIGCHLD, 5, pid));
-    // SAFETY: handle aberto e fechado aqui.
+    // SAFETY: handle opened and closed here.
     unsafe {
         let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
         if !h.is_null() {
@@ -449,7 +449,7 @@ fn proceed(pid: u32) {
         return;
     }
     v.stop.store(CONTINUED, SeqCst);
-    // SAFETY: handle aberto e fechado aqui.
+    // SAFETY: handle opened and closed here.
     unsafe {
         let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
         if !h.is_null() {
@@ -460,7 +460,7 @@ fn proceed(pid: u32) {
     send_to(v.ppid.load(SeqCst), Info::new(signals::SIGCHLD, 6, pid));
 }
 
-/// Mudança de estado que o wait ainda não viu: o sinal de parada, ou None se continuou.
+/// State change that wait has not seen yet: the stop signal, or None if it continued.
 pub fn change(pid: u32, stops: bool, continued: bool, consume: bool) -> Option<Option<u32>> {
     const SEEN: u32 = 0x200;
     let v = slot(pid)?;
@@ -480,7 +480,7 @@ pub fn change(pid: u32, stops: bool, continued: bool, consume: bool) -> Option<O
     None
 }
 
-/// Entrega `info` a outro processo da árvore (ou a este).
+/// Delivers `info` to another process in the tree (or to this one).
 fn send_to(pid: u32, info: Info) -> i64 {
     if pid == self_pid() {
         if info.signal != 0 {
@@ -495,7 +495,7 @@ fn send_to(pid: u32, info: Info) -> i64 {
     v.sender[i].store(info.pid, SeqCst);
     v.value[i].store(info.value, SeqCst);
     v.pending.fetch_or(1 << (info.signal - 1), SeqCst);
-    // SAFETY: abre o evento do destino, sinaliza e fecha.
+    // SAFETY: opens the target's event, signals it and closes it.
     unsafe {
         let name = name_event(t.root.load(SeqCst), pid);
         let e = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
@@ -507,11 +507,11 @@ fn send_to(pid: u32, info: Info) -> i64 {
     0
 }
 
-/// Um sinal para o processo `pid`, com os efeitos que não passam pelo programa (matar, parar,
-/// continuar). `info.signal` 0 só consulta.
+/// A signal for process `pid`, with the effects that do not go through the program (kill, stop,
+/// continue). `info.signal` 0 only queries.
 pub fn send_signal(pid: u32, info: Info) -> i64 {
     if !exist(pid) {
-        // Um filho morto e ainda não colhido existe, e o sinal não faz nada nele.
+        // A dead child that has not been reaped yet exists, and the signal does nothing to it.
         return if process::is_child(pid) { 0 } else { -ESRCH };
     }
     match info.signal {
@@ -520,7 +520,7 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
             if pid == self_pid() {
                 process::die_by_signal(SIGKILL);
             }
-            // SAFETY: processo da árvore; handle fechado em seguida.
+            // SAFETY: process in the tree; handle closed right after.
             unsafe {
                 let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
                 if h.is_null() {
@@ -533,7 +533,7 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
             0
         }
         SIGSTOP => {
-            para(pid, SIGSTOP);
+            stop(pid, SIGSTOP);
             0
         }
         SIGCONT => {
@@ -544,7 +544,7 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
     }
 }
 
-/// kill(pid, sinal): um processo, um grupo (0 ou -pgid) ou todos (-1).
+/// kill(pid, signal): one process, a group (0 or -pgid) or all (-1).
 pub fn kill(pid: i32, signal: u32) -> i64 {
     let info = Info::new(signal, SI_USER, self_pid());
     if pid > 0 {
@@ -552,7 +552,7 @@ pub fn kill(pid: i32, signal: u32) -> i64 {
     }
     let mut targets = pids();
     if pid == -1 {
-        // Como no Linux, quem chama fica de fora.
+        // As on Linux, the caller is left out.
         targets.retain(|&p| p != self_pid());
     } else {
         let g = if pid == 0 {
@@ -562,7 +562,7 @@ pub fn kill(pid: i32, signal: u32) -> i64 {
         };
         targets.retain(|&p| group(p) == Some(g));
     }
-    // O próprio processo por último: o sinal pode matá-lo.
+    // The process itself last: the signal may kill it.
     targets.sort_by_key(|&p| p == self_pid());
     let mut r = -ESRCH;
     for p in targets {
@@ -582,7 +582,7 @@ mod tests {
         start();
         assert_eq!(virt(self_pid()), 1);
         assert_eq!(real(1), Some(self_pid()));
-        // Mil processos que nasceram e morreram: o histórico continua traduzindo os últimos.
+        // A thousand processes that were born and died: the history keeps translating the latest ones.
         for k in 0..1000u32 {
             register(100_000 + k, new_id());
         }
@@ -595,7 +595,7 @@ mod tests {
             std::hint::black_box(virt(std::hint::black_box(100_500)));
         }
         let ns = t.elapsed().as_nanos() / 10_000;
-        eprintln!("virt: {ns} ns por chamada");
+        eprintln!("virt: {ns} ns per call");
         assert!(ns < 20_000, "{ns} ns");
     }
 }

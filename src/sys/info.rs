@@ -1,4 +1,4 @@
-//! Informações e controle do sistema: statfs, sysinfo, CPUs, prioridade, espera e identidade.
+//! System information and control: statfs, sysinfo, CPUs, priority, waiting and identity.
 
 use super::errno::{EFAULT, EINTR, EINVAL, ENOENT, ESRCH};
 use super::fs::guest_path;
@@ -30,15 +30,15 @@ const PRIO_PROCESS: u64 = 0;
 fn memory() -> MEMORYSTATUSEX {
     let mut m = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        // SAFETY: estrutura só de inteiros.
+        // SAFETY: structure of integers only.
         ..unsafe { std::mem::zeroed() }
     };
-    // SAFETY: dwLength correto; a chamada só preenche a estrutura.
+    // SAFETY: correct dwLength; the call only fills in the structure.
     unsafe { GlobalMemoryStatusEx(&mut m) };
     m
 }
 
-/// Preenche struct statfs (120 bytes) para um caminho já resolvido.
+/// Fills struct statfs (120 bytes) for an already resolved path.
 fn write_statfs(guest: &str, buf: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
@@ -50,7 +50,7 @@ fn write_statfs(guest: &str, buf: u64) -> i64 {
     let (kind, total, free_slot) = if guest == "/proc" || guest.starts_with("/proc/") {
         (PROC_MAGIC, 0, 0)
     } else if em_ram {
-        // Como no tmpfs do Linux: metade da memória física.
+        // As on Linux tmpfs: half of the physical memory.
         let m = memory();
         let total = m.ullTotalPhys / 2;
         (TMPFS_MAGIC, total, total.min(m.ullAvailPhys))
@@ -62,7 +62,7 @@ fn write_statfs(guest: &str, buf: u64) -> i64 {
             .chain([0])
             .collect();
         let (mut available, mut total, mut free_slot) = (0u64, 0u64, 0u64);
-        // SAFETY: caminho terminado em zero e três saídas válidas.
+        // SAFETY: zero-terminated path and three valid outputs.
         let ok = unsafe {
             GetDiskFreeSpaceExW(root.as_ptr(), &mut available, &mut total, &mut free_slot)
         };
@@ -71,7 +71,7 @@ fn write_statfs(guest: &str, buf: u64) -> i64 {
         }
         (NTFS_MAGIC, total, available)
     };
-    // SAFETY: struct statfs de 120 bytes no convidado.
+    // SAFETY: 120-byte struct statfs in the guest.
     unsafe { mem::slice_mut(buf, 120) }.fill(0);
     let fields = [
         (0, kind),
@@ -83,7 +83,7 @@ fn write_statfs(guest: &str, buf: u64) -> i64 {
         (72, PAGE),
     ];
     for (off, v) in fields {
-        // SAFETY: dentro dos 120 bytes.
+        // SAFETY: within the 120 bytes.
         unsafe { mem::write(buf + off, 8, v) };
     }
     0
@@ -112,9 +112,9 @@ pub fn sysinfo(buf: u64) -> i64 {
         return -EFAULT;
     }
     let m = memory();
-    // SAFETY: struct sysinfo de 112 bytes no convidado.
+    // SAFETY: 112-byte struct sysinfo in the guest.
     unsafe { mem::slice_mut(buf, 112) }.fill(0);
-    // SAFETY: GetTickCount64 não tem pré-condições.
+    // SAFETY: GetTickCount64 has no preconditions.
     let uptime = unsafe { GetTickCount64() } / 1000;
     let swap_total = m.ullTotalPageFile.saturating_sub(m.ullTotalPhys);
     let swap_free = m.ullAvailPageFile.saturating_sub(m.ullAvailPhys);
@@ -128,7 +128,7 @@ pub fn sysinfo(buf: u64) -> i64 {
         (104, 4, 1), // mem_unit
     ];
     for (off, size, v) in fields {
-        // SAFETY: dentro dos 112 bytes.
+        // SAFETY: within the 112 bytes.
         unsafe { mem::write(buf + off, size, v) };
     }
     0
@@ -140,7 +140,7 @@ fn is_this(pid: u64) -> bool {
 
 fn process_mask() -> u64 {
     let (mut process, mut system) = (0usize, 0usize);
-    // SAFETY: pseudo-handle do processo atual e duas saídas válidas.
+    // SAFETY: pseudo-handle of the current process and two valid outputs.
     unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
     process.max(1) as u64
 }
@@ -155,15 +155,15 @@ pub fn sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
     if mask == 0 {
         return -EFAULT;
     }
-    // SAFETY: mask tem pelo menos 8 bytes.
+    // SAFETY: mask has at least 8 bytes.
     unsafe { mem::write(mask, 8, process_mask()) };
     8
 }
 
-/// Valor nice do convidado (-20..19).
+/// The guest's nice value (-20..19).
 static NICE: AtomicI32 = AtomicI32::new(0);
 
-/// setpriority: guarda o nice e aplica a classe de prioridade correspondente no Windows.
+/// setpriority: stores the nice value and applies the matching priority class on Windows.
 pub fn setpriority(which: u64, who: u64, prio: u64) -> i64 {
     if which != PRIO_PROCESS {
         return -EINVAL;
@@ -180,12 +180,12 @@ pub fn setpriority(which: u64, who: u64, prio: u64) -> i64 {
         1..=14 => BELOW_NORMAL_PRIORITY_CLASS,
         _ => IDLE_PRIORITY_CLASS,
     };
-    // SAFETY: pseudo-handle do processo atual.
+    // SAFETY: pseudo-handle of the current process.
     unsafe { SetPriorityClass(GetCurrentProcess(), class) };
     0
 }
 
-/// getpriority: o kernel devolve 20 - nice.
+/// getpriority: the kernel returns 20 - nice.
 pub fn getpriority(which: u64, who: u64) -> i64 {
     if which != PRIO_PROCESS {
         return -EINVAL;
@@ -200,7 +200,7 @@ fn read_duration(addr: u64) -> Result<Duration, i64> {
     if addr == 0 {
         return Err(-EFAULT);
     }
-    // SAFETY: struct timespec de 16 bytes.
+    // SAFETY: 16-byte struct timespec.
     let (seg, nano) = unsafe { (mem::read(addr, 8) as i64, mem::read(addr + 8, 8) as i64) };
     if seg < 0 || !(0..1_000_000_000).contains(&nano) {
         return Err(-EINVAL);
@@ -212,8 +212,8 @@ pub fn nanosleep(req: u64, rest: u64) -> i64 {
     clock_nanosleep(1, 0, req, rest)
 }
 
-/// clock_nanosleep. Um sinal com handler interrompe a espera; sem TIMER_ABSTIME, o que faltava
-/// vai para `rest`.
+/// clock_nanosleep. A signal with a handler interrupts the wait; without TIMER_ABSTIME, the time
+/// remaining goes to `rest`.
 pub fn clock_nanosleep(clock: u64, flags: u64, req: u64, rest: u64) -> i64 {
     let Some(now) = super::proc::clock(clock) else {
         return -EINVAL;
@@ -234,7 +234,7 @@ pub fn clock_nanosleep(clock: u64, flags: u64, req: u64, rest: u64) -> i64 {
         }
         if crate::signals::delivery() {
             if !absolute && rest != 0 {
-                // SAFETY: timespec do convidado.
+                // SAFETY: the guest's timespec.
                 unsafe {
                     mem::write(rest, 8, missing.as_secs());
                     mem::write(rest + 8, 8, u64::from(missing.subsec_nanos()));
@@ -246,7 +246,7 @@ pub fn clock_nanosleep(clock: u64, flags: u64, req: u64, rest: u64) -> i64 {
     }
 }
 
-/// getpgrp e getpgid (pid 0 = este).
+/// getpgrp and getpgid (pid 0 = this one).
 pub fn group(pid: u64) -> i64 {
     from_who(pid)
         .and_then(tree::group)
@@ -268,7 +268,7 @@ fn from_who(pid: u64) -> Option<u32> {
     }
 }
 
-/// syslog(type, buf, len): o loader não tem log de kernel.
+/// syslog(type, buf, len): the loader has no kernel log.
 pub fn syslog(kind: u64) -> i64 {
     const SIZE_UNREAD: u64 = 9;
     const SIZE_BUFFER: u64 = 10;
@@ -280,7 +280,7 @@ pub fn syslog(kind: u64) -> i64 {
     }
 }
 
-/// getrusage: tempos de CPU e pico de memória do processo (ele tem uma thread só e nenhum filho).
+/// getrusage: CPU times and peak memory of the process (it has a single thread and no children).
 pub fn getrusage(who: u64, buf: u64) -> i64 {
     const CHILDREN: i32 = -1;
     let who = who as i32;
@@ -290,7 +290,7 @@ pub fn getrusage(who: u64, buf: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    // SAFETY: struct rusage de 144 bytes no convidado.
+    // SAFETY: 144-byte struct rusage in the guest.
     unsafe { mem::slice_mut(buf, 144) }.fill(0);
     if who == CHILDREN {
         return 0;
@@ -300,7 +300,7 @@ pub fn getrusage(who: u64, buf: u64) -> i64 {
         dwHighDateTime: 0,
     };
     let (mut created, mut left, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: pseudo-handle do processo atual e quatro saídas válidas.
+    // SAFETY: pseudo-handle of the current process and four valid outputs.
     unsafe {
         GetProcessTimes(
             GetCurrentProcess(),
@@ -310,22 +310,22 @@ pub fn getrusage(who: u64, buf: u64) -> i64 {
             &mut user,
         )
     };
-    // SAFETY: estrutura só de inteiros.
+    // SAFETY: structure of integers only.
     let mut memory: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     memory.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    // SAFETY: cb correto; a chamada só preenche a estrutura.
+    // SAFETY: correct cb; the call only fills in the structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut memory, memory.cb) };
-    // FILETIME conta intervalos de 100 ns.
+    // FILETIME counts 100 ns intervals.
     for (off, t) in [(0, user), (16, kernel)] {
         let n = u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
-        // SAFETY: dentro dos 144 bytes.
+        // SAFETY: within the 144 bytes.
         unsafe {
             mem::write(buf + off, 8, n / 10_000_000);
             mem::write(buf + off + 8, 8, n % 10_000_000 / 10);
         }
     }
     // ru_maxrss em KB.
-    // SAFETY: dentro dos 144 bytes.
+    // SAFETY: within the 144 bytes.
     unsafe { mem::write(buf + 32, 8, memory.PeakWorkingSetSize as u64 / 1024) };
     0
 }

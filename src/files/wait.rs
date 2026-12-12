@@ -1,5 +1,5 @@
-//! Prontidão dos descritores (poll, select, epoll). O Windows não oferece espera única sobre
-//! pipe, console e arquivo: o loader consulta cada um sem bloquear.
+//! Descriptor readiness (poll, select, epoll). Windows offers no single wait over
+//! pipe, console and file: the loader polls each one without blocking.
 
 use super::{Fd, O_CLOEXEC, Table, install, pipe, with};
 use crate::sys::errno::{EBADF, EEXIST, EINVAL, ENOENT, EPERM};
@@ -24,22 +24,22 @@ const CTL_MOD: u64 = 3;
 const READ: u32 = POLLIN | POLLRDNORM;
 const WRITE: u32 = POLLOUT | POLLWRNORM;
 
-/// Registro de um descritor num epoll.
+/// Registration of a descriptor in an epoll.
 #[derive(Clone, Copy)]
 pub struct Interest {
     events: u32,
     data: u64,
-    /// Prontidão já relatada (para EPOLLET).
+    /// Readiness already reported (for EPOLLET).
     seen: u32,
-    /// EPOLLONESHOT já disparou: parado até o próximo MOD.
+    /// EPOLLONESHOT already fired: parked until the next MOD.
     stopped: bool,
 }
 
-/// Conjunto de um epoll; compartilhado pelas duplicatas do descritor.
+/// The set of an epoll; shared by the duplicates of the descriptor.
 pub type Set = Arc<Mutex<BTreeMap<u64, Interest>>>;
 
 fn lock(c: &Set) -> std::sync::MutexGuard<'_, BTreeMap<u64, Interest>> {
-    c.lock().expect("mutex de epoll envenenado")
+    c.lock().expect("epoll mutex poisoned")
 }
 
 fn from(e: &Fd) -> u32 {
@@ -51,7 +51,7 @@ fn from(e: &Fd) -> u32 {
         Fd::Stdin => pipe::ready_input(),
         Fd::Socket(s) => s.ready(),
         Fd::Stdout | Fd::Stderr => WRITE,
-        // Um epoll dentro de outro: o conjunto de dentro não é percorrido aqui.
+        // An epoll inside another: the inner set is not walked here.
         Fd::Epoll(_) => 0,
         Fd::Signals(m, _) => {
             if crate::signals::pending_in(m.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -77,12 +77,12 @@ fn from_fd(t: &Table, fd: u64) -> u32 {
     }
 }
 
-/// Eventos prontos de `fd` (`POLLNVAL` se não estiver aberto).
+/// Ready events of `fd` (`POLLNVAL` if it is not open).
 pub fn readiness(fd: u64) -> u32 {
     with(|t| from_fd(t, fd))
 }
 
-/// O descritor foi fechado ou reaproveitado: sai de todos os conjuntos.
+/// The descriptor was closed or reused: remove it from every set.
 pub(super) fn forget(t: &Table, fd: u64) {
     for e in t.fds.iter().flatten() {
         if let Fd::Epoll(c) = e {
@@ -117,7 +117,7 @@ fn set(t: &Table, epfd: u64) -> Result<Set, i64> {
     }
 }
 
-/// epoll_ctl; `event` é (events, data) para ADD e MOD.
+/// epoll_ctl; `event` is (events, data) for ADD and MOD.
 pub fn control(epfd: u64, op: u64, fd: u64, event: (u32, u64)) -> i64 {
     with(|t| {
         let c = match set(t, epfd) {
@@ -125,7 +125,7 @@ pub fn control(epfd: u64, op: u64, fd: u64, event: (u32, u64)) -> i64 {
             Err(e) => return e,
         };
         match t.fds.get(fd as usize) {
-            // Arquivo comum e diretório não entram em epoll.
+            // Regular files and directories do not go into epoll.
             Some(Some(Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. })) => return -EPERM,
             Some(Some(_)) => {}
             _ => return -EBADF,
@@ -156,7 +156,7 @@ pub fn control(epfd: u64, op: u64, fd: u64, event: (u32, u64)) -> i64 {
     })
 }
 
-/// Até `max` eventos prontos, como (events, data).
+/// Up to `max` ready events, as (events, data).
 pub fn collect(epfd: u64, max: usize) -> Result<Vec<(u32, u64)>, i64> {
     with(|t| {
         let c = set(t, epfd)?;

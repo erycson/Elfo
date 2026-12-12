@@ -1,10 +1,10 @@
-//! JSON mínimo: o bastante para ler e escrever o manifesto e a configuração de uma imagem OCI.
+//! Minimal JSON: enough to read and write the manifest and the configuration of an OCI image.
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum J {
     Null,
     Bool(bool),
-    /// Número, como veio no texto.
+    /// Number, as it came in the text.
     Num(String),
     Text(String),
     List(Vec<J>),
@@ -30,14 +30,14 @@ impl J {
             _ => None,
         }
     }
-    /// A lista; `null` conta como lista vazia (o Docker grava `"Cmd": null`).
+    /// The list; `null` counts as an empty list (Docker writes `"Cmd": null`).
     pub fn list(&self) -> &[J] {
         match self {
             J::List(l) => l,
             _ => &[],
         }
     }
-    /// `get(key)` como lista de textos.
+    /// `get(key)` as a list of strings.
     pub fn texts(&self, key: &str) -> Vec<String> {
         self.get(key)
             .map(|v| {
@@ -50,14 +50,14 @@ impl J {
     }
 }
 
-/// Texto entre aspas, escapado.
+/// Quoted, escaped string.
 pub fn quotes(s: &str) -> String {
-    serde_json::to_string(s).expect("texto sempre vira JSON")
+    serde_json::to_string(s).expect("a string always becomes JSON")
 }
 
-/// Lista de textos em JSON.
+/// List of strings as JSON.
 pub fn texts_list(v: &[String]) -> String {
-    serde_json::to_string(v).expect("texto sempre vira JSON")
+    serde_json::to_string(v).expect("a string always becomes JSON")
 }
 
 fn from(v: serde_json::Value) -> J {
@@ -93,7 +93,7 @@ mod tests {
             parse(&quotes("a\"b\\c\n\u{1}")).unwrap(),
             J::Text("a\"b\\c\n\u{1}".to_string())
         );
-        for bad in ["{", "[1,]x", "{\"a\" 1}", "\"abc", "nulo"] {
+        for bad in ["{", "[1,]x", "{\"a\" 1}", "\"abc", "nul"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }

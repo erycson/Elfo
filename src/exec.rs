@@ -1,8 +1,8 @@
-//! execve no mesmo processo do Windows: o pid, os descritores e o diretório continuam; a imagem,
-//! o heap, os mapeamentos e a pilha são trocados.
+//! execve inside the same Windows process: the pid, the descriptors and the directory stay; the image,
+//! the heap, the mappings and the stack are replaced.
 //!
-//! Tudo que pode falhar é feito antes, com o programa antigo intacto. A troca roda fora da pilha
-//! do convidado (que vai ser descartada), na pilha original do loader.
+//! Everything that can fail is done beforehand, with the old program intact. The swap runs off the
+//! guest stack (which is about to be discarded), on the loader's original stack.
 
 use crate::elf::{self, Elf};
 use crate::files::{self, S_IFMT, S_IFREG, ops, ops::AT_FDCWD};
@@ -17,22 +17,22 @@ const MAX_SHEBANGS: usize = 4;
 const MAX_TEXT: usize = 128 << 10;
 const LINE_SHEBANG: usize = 256;
 
-/// Programa lido e conferido, pronto para substituir o atual.
+/// Program read and checked, ready to replace the current one.
 pub struct Program {
-    /// Caminho do convidado, para /proc/self/exe.
+    /// Guest path, for /proc/self/exe.
     pub path: String,
-    /// Nome do processo (comm).
+    /// Process name (comm).
     pub name: String,
     pub data: Vec<u8>,
     pub elf: Elf,
-    /// Interpretador do PT_INTERP: (caminho, bytes, ELF).
+    /// PT_INTERP interpreter: (path, bytes, ELF).
     pub interp: Option<(String, Vec<u8>, Elf)>,
     pub argv: Vec<String>,
     pub envp: Vec<String>,
 }
 
 static PENDING: Mutex<Option<Box<Program>>> = Mutex::new(None);
-/// Lê o ELF de `path` (do convidado) e o interpretador dele.
+/// Reads the ELF at `path` (a guest path) and its interpreter.
 fn interpreter(guest: &str) -> Result<(String, Vec<u8>, Elf), i64> {
     let data = read_program(AT_FDCWD, guest, true)?;
     let elf = elf::parse(&data).map_err(|_| -ENOEXEC)?;
@@ -42,7 +42,7 @@ fn interpreter(guest: &str) -> Result<(String, Vec<u8>, Elf), i64> {
     Ok((guest.to_string(), data, elf))
 }
 
-/// Bytes de um arquivo executável do convidado (disco, temp FS ou /proc).
+/// Bytes of a guest executable file (disk, temp FS or /proc).
 fn read_program(dirfd: u64, path: &str, follow: bool) -> Result<Vec<u8>, i64> {
     let st = ops::stat_at(dirfd, path, follow)?;
     if st.mode & S_IFMT != S_IFREG
@@ -54,7 +54,7 @@ fn read_program(dirfd: u64, path: &str, follow: bool) -> Result<Vec<u8>, i64> {
     files::read_everything(dirfd, path)
 }
 
-/// `#!interpreter argumento`: o resto da linha é um argumento só, como no Linux.
+/// `#!interpreter argument`: the rest of the line is a single argument, as on Linux.
 fn shebang(data: &[u8]) -> Option<(String, Option<String>)> {
     let line = data.strip_prefix(b"#!")?;
     let line = &line[..line.len().min(LINE_SHEBANG)];
@@ -99,7 +99,7 @@ fn prepare(
             None => None,
         };
         let name = current.rsplit('/').next().unwrap_or_default().to_string();
-        // /proc/self/exe aponta para o executável de verdade, não para o próprio link.
+        // /proc/self/exe points to the real executable, not to the link itself.
         let path = ops::absolute_with_links(dirfd, &current, true)?;
         return Ok(Program {
             path,
@@ -114,24 +114,24 @@ fn prepare(
     Err(-ELOOP)
 }
 
-/// Programa do convidado já conferido, para um processo novo (HEALTHCHECK).
+/// Guest program already checked, for a new process (HEALTHCHECK).
 pub fn program(path: String, argv: Vec<String>, envp: Vec<String>) -> Result<Program, i64> {
     prepare(AT_FDCWD, path, argv, envp, true)
 }
 
-/// Vetor de strings terminado em NULL. Ponteiro nulo vale vetor vazio, como no Linux.
+/// NULL-terminated vector of strings. A null pointer means an empty vector, as on Linux.
 fn vector(mut p: u64, total: &mut usize) -> Result<Vec<String>, i64> {
     let mut v = Vec::new();
     if p == 0 {
         return Ok(v);
     }
     loop {
-        // SAFETY: vetor de ponteiros do convidado, terminado em NULL.
+        // SAFETY: guest pointer vector, NULL-terminated.
         let s = unsafe { mem::read(p, 8) };
         if s == 0 {
             return Ok(v);
         }
-        // SAFETY: string C do convidado.
+        // SAFETY: guest C string.
         let s = unsafe { mem::cstr(s, MAX_TEXT) };
         *total += s.len() + 9;
         if *total > MAX_ARGUMENTS {
@@ -142,7 +142,7 @@ fn vector(mut p: u64, total: &mut usize) -> Result<Vec<String>, i64> {
     }
 }
 
-/// execve / execveat. Em sucesso devolve 0 e deixa a troca pendente.
+/// execve / execveat. On success returns 0 and leaves the swap pending.
 pub fn execve(dirfd: u64, path: u64, argv: u64, envp: u64, flags: u64) -> i64 {
     if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
         return -EINVAL;
@@ -150,7 +150,7 @@ pub fn execve(dirfd: u64, path: u64, argv: u64, envp: u64, flags: u64) -> i64 {
     if path == 0 {
         return -EFAULT;
     }
-    // SAFETY: string C do convidado.
+    // SAFETY: guest C string.
     let mut path = unsafe { mem::cstr(path, MAX_TEXT) };
     if path.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
@@ -168,20 +168,20 @@ pub fn execve(dirfd: u64, path: u64, argv: u64, envp: u64, flags: u64) -> i64 {
     });
     match r {
         Ok(p) => {
-            *PENDING.lock().expect("mutex de exec envenenado") = Some(Box::new(p));
+            *PENDING.lock().expect("exec mutex poisoned") = Some(Box::new(p));
             0
         }
         Err(e) => e,
     }
 }
 
-/// Faz a troca, já fora da pilha do convidado.
+/// Performs the swap, already off the guest stack.
 pub extern "win64" fn swap() -> ! {
     let p = {
         let _d = threads::enter();
-        // As outras threads do programa antigo deixam de existir.
+        // The other threads of the old program cease to exist.
         threads::end_other();
-        PENDING.lock().expect("mutex de exec envenenado").take()
+        PENDING.lock().expect("exec mutex poisoned").take()
     };
     let Some(p) = p else {
         process::die_by_signal(11)

@@ -1,16 +1,16 @@
-//! Arquivos tar (ustar, com os cabeçalhos pax e GNU de nome longo): é o formato das camadas
-//! de uma imagem OCI e do contêiner que as guarda.
+//! Tar archives (ustar, with the pax and GNU long-name headers): the format of the layers
+//! of an OCI image and of the container that holds them.
 
-/// Uma entrada de tar.
+/// A tar entry.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Item {
     pub path: String,
-    /// Tipo: `b'0'` arquivo, `b'5'` diretório, `b'2'` link simbólico, `b'1'` hardlink...
+    /// Type: `b'0'` file, `b'5'` directory, `b'2'` symbolic link, `b'1'` hardlink...
     pub kind: u8,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    /// Alvo do link (simbólico ou hardlink).
+    /// Link target (symbolic or hardlink).
     pub target: String,
     pub data: Vec<u8>,
 }
@@ -24,7 +24,7 @@ fn text_of(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// Lê todas as entradas de um tar (ustar, pax e nomes longos do GNU).
+/// Reads all entries of a tar (ustar, pax and GNU long names).
 pub fn read(b: &[u8]) -> Result<Vec<Item>, String> {
     let mut items = Vec::new();
     let mut file = ::tar::Archive::new(b);
@@ -41,7 +41,7 @@ pub fn read(b: &[u8]) -> Result<Vec<Item>, String> {
             target: e.link_name_bytes().map(|a| text_of(&a)).unwrap_or_default(),
             data: Vec::new(),
         };
-        // uid e gid grandes demais para o octal vêm no cabeçalho pax.
+        // uid and gid too large for octal come in the pax header.
         if let Some(ext) = e.pax_extensions().map_err(|e| format!("tar: {e}"))? {
             for x in ext.flatten() {
                 let v = x.value().ok().and_then(|v| v.parse::<u32>().ok());
@@ -58,8 +58,8 @@ pub fn read(b: &[u8]) -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
-/// Monta um tar em memória. O tempo de modificação é sempre zero: a mesma entrada gera os
-/// mesmos bytes (e o mesmo digest).
+/// Builds a tar in memory. The modification time is always zero: the same entry yields the
+/// same bytes (and the same digest).
 pub struct Writer(::tar::Builder<Vec<u8>>);
 
 impl Default for Writer {
@@ -87,7 +87,7 @@ impl Writer {
             }
             self.0
                 .append_pax_extensions(ext.iter().map(|(k, v)| (*k, v.as_bytes())))
-                .expect("escrever em memoria");
+                .expect("write to memory");
         }
         h.set_uid(u64::from(i.uid.min(0o777_7777)));
         h.set_gid(u64::from(i.gid.min(0o777_7777)));
@@ -101,12 +101,12 @@ impl Writer {
             FILE => self.0.append_data(&mut h, &i.path, i.data.as_slice()),
             _ => self.0.append_data(&mut h, &i.path, std::io::empty()),
         }
-        .expect("escrever em memoria");
+        .expect("write to memory");
     }
 
-    /// Fim do arquivo: dois blocos zerados.
+    /// End of archive: two zeroed blocks.
     pub fn close(self) -> Vec<u8> {
-        self.0.into_inner().expect("escrever em memoria")
+        self.0.into_inner().expect("write to memory")
     }
 }
 
@@ -136,12 +136,12 @@ mod tests {
 
     #[test]
     fn writes_and_reads_including_long_names() {
-        let long = format!("{}/arquivo", "d".repeat(150));
+        let long = format!("{}/file", "d".repeat(150));
         let target_long = "a".repeat(130);
         let items = vec![
             item("bin/", DIR, 0o755, b"", ""),
             item("bin/app", FILE, 0o4755, &[7u8; 700], ""),
-            item("bin/vazio", FILE, 0o600, b"", ""),
+            item("bin/empty", FILE, 0o600, b"", ""),
             item("bin/ln", LINK, 0o777, b"", "app"),
             item(&long, FILE, 0o644, b"x", ""),
             item("bin/ln2", LINK, 0o777, b"", &target_long),
@@ -149,9 +149,9 @@ mod tests {
         let mut t = mount(&items);
         assert_eq!(t.len() % 512, 0);
         assert_eq!(read(&t).unwrap(), items);
-        // Igual de novo, byte a byte: o digest da camada é estável.
+        // Equal again, byte for byte: the layer digest is stable.
         assert_eq!(t, mount(&items));
-        // Um bit trocado no cabeçalho quebra a soma.
+        // A flipped bit in the header breaks the checksum.
         t[10] ^= 1;
         assert!(read(&t).is_err());
     }

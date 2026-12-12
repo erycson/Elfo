@@ -1,6 +1,6 @@
-//! `build` de um Dockerfile. O sistema de arquivos de cada estágio fica em memória; `RUN` roda o
-//! próprio Elfo sobre ele (sem AppContainer, como o build do Docker roda como root) e o que o
-//! processo deixou na RAM volta como o novo estado. O resultado é uma imagem de uma só camada.
+//! `build` of a Dockerfile. Each stage's file system lives in memory; `RUN` runs Elfo itself on
+//! top of it (without AppContainer, as the Docker build runs as root) and whatever the process
+//! left in RAM comes back as the new state. The result is a single-layer image.
 
 use crate::files::{S_IFDIR, S_IFMT, S_IFREG};
 use crate::image::{self, Config, Node};
@@ -16,7 +16,7 @@ struct Stage {
     nodes: Nodes,
     cfg: Config,
     shell: Vec<String>,
-    /// ARG e ENV visíveis (ENV vence).
+    /// Visible ARG and ENV (ENV wins).
     args: BTreeMap<String, String>,
 }
 
@@ -27,7 +27,7 @@ pub struct Request<'a> {
     pub target: Option<String>,
 }
 
-/// Junta linhas com `\` no fim e descarta comentários e linhas vazias.
+/// Joins lines ending in `\` and discards comments and blank lines.
 fn instructions(text: &str) -> Vec<(String, String)> {
     let mut output = Vec::new();
     let mut current = String::new();
@@ -106,8 +106,8 @@ fn expand(s: &str, vars: &BTreeMap<String, String>) -> String {
     o
 }
 
-/// Divide em palavras respeitando aspas simples, duplas e barra invertida.
-fn divide(s: &str) -> Vec<String> {
+/// Splits into words honoring single quotes, double quotes and backslash.
+fn split_words(s: &str) -> Vec<String> {
     let mut v = Vec::new();
     let mut p = String::new();
     let mut has = false;
@@ -142,7 +142,7 @@ fn divide(s: &str) -> Vec<String> {
     v
 }
 
-/// Forma exec (`["a","b"]`) ou shell.
+/// Exec form (`["a","b"]`) or shell form.
 fn command(r: &str, shell: &[String]) -> Vec<String> {
     if r.starts_with('[')
         && let Ok(v) = serde_json::from_str::<Vec<String>>(r)
@@ -154,7 +154,7 @@ fn command(r: &str, shell: &[String]) -> Vec<String> {
     c
 }
 
-/// `HEALTHCHECK [--interval=..] [--timeout=..] [--start-period=..] [--retries=N] CMD ...` ou `NONE`.
+/// `HEALTHCHECK [--interval=..] [--timeout=..] [--start-period=..] [--retries=N] CMD ...` or `NONE`.
 fn healthcheck(rest: &str, shell: &[String]) -> Result<Option<crate::health::Health>, String> {
     use crate::health::{Health, duration};
     let mut r = rest.trim();
@@ -165,10 +165,10 @@ fn healthcheck(rest: &str, shell: &[String]) -> Result<Option<crate::health::Hea
     while let Some(f) = r.strip_prefix("--") {
         let (option, after) = f
             .split_once(char::is_whitespace)
-            .ok_or("HEALTHCHECK sem CMD")?;
+            .ok_or("HEALTHCHECK without CMD")?;
         let (k, v) = option
             .split_once('=')
-            .ok_or("HEALTHCHECK: opcao sem valor")?;
+            .ok_or("HEALTHCHECK: option without a value")?;
         match k {
             "interval" => s.interval = duration(v)?,
             "timeout" => s.time = duration(v)?,
@@ -176,17 +176,17 @@ fn healthcheck(rest: &str, shell: &[String]) -> Result<Option<crate::health::Hea
             "start-interval" => {
                 duration(v)?;
             }
-            "retries" => s.attempts = v.parse().map_err(|_| "HEALTHCHECK: --retries invalido")?,
-            _ => return Err(format!("HEALTHCHECK: opcao desconhecida: --{k}")),
+            "retries" => s.attempts = v.parse().map_err(|_| "HEALTHCHECK: invalid --retries")?,
+            _ => return Err(format!("HEALTHCHECK: unknown option: --{k}")),
         }
         r = after.trim_start();
     }
     let cmd = r
         .strip_prefix("CMD")
-        .ok_or("HEALTHCHECK precisa de CMD ou NONE")?
+        .ok_or("HEALTHCHECK needs CMD or NONE")?
         .trim();
     if cmd.is_empty() {
-        return Err("HEALTHCHECK CMD sem comando".to_string());
+        return Err("HEALTHCHECK CMD without a command".to_string());
     }
     s.test = command(cmd, shell);
     Ok(Some(s))
@@ -242,29 +242,29 @@ fn normalize(c: &str) -> String {
     format!("/{}", p.join("/"))
 }
 
-/// `*`, `?` e (com `**`) qualquer coisa; sem `**` o `*` não atravessa `/`.
-fn home(pad: &[char], s: &[char]) -> bool {
-    match pad.first() {
+/// `*`, `?` and (with `**`) anything; without `**` the `*` does not cross `/`.
+fn glob_match(pattern: &[char], s: &[char]) -> bool {
+    match pattern.first() {
         None => s.is_empty(),
-        Some('*') if pad.get(1) == Some(&'*') => {
-            let rest = if pad.get(2) == Some(&'/') {
-                &pad[3..]
+        Some('*') if pattern.get(1) == Some(&'*') => {
+            let rest = if pattern.get(2) == Some(&'/') {
+                &pattern[3..]
             } else {
-                &pad[2..]
+                &pattern[2..]
             };
-            (0..=s.len()).any(|i| home(rest, &s[i..]))
+            (0..=s.len()).any(|i| glob_match(rest, &s[i..]))
         }
         Some('*') => (0..=s.len())
             .take_while(|&i| i == 0 || s[i - 1] != '/')
-            .any(|i| home(&pad[1..], &s[i..])),
-        Some('?') => !s.is_empty() && s[0] != '/' && home(&pad[1..], &s[1..]),
-        Some(c) => s.first() == Some(c) && home(&pad[1..], &s[1..]),
+            .any(|i| glob_match(&pattern[1..], &s[i..])),
+        Some('?') => !s.is_empty() && s[0] != '/' && glob_match(&pattern[1..], &s[1..]),
+        Some(c) => s.first() == Some(c) && glob_match(&pattern[1..], &s[1..]),
     }
 }
 
-fn home_text(pad: &str, s: &str) -> bool {
-    home(
-        &pad.chars().collect::<Vec<_>>(),
+fn glob_match_text(pattern: &str, s: &str) -> bool {
+    glob_match(
+        &pattern.chars().collect::<Vec<_>>(),
         &s.chars().collect::<Vec<_>>(),
     )
 }
@@ -286,13 +286,13 @@ impl Ignore {
         )
     }
 
-    /// O último padrão que casa com o caminho (ou com um de seus pais) decide.
-    fn holds(&self, rel: &str) -> bool {
+    /// The last pattern that matches the path (or one of its parents) decides.
+    fn is_ignored(&self, rel: &str) -> bool {
         let mut ignored = false;
-        for (deny, pad) in &self.0 {
+        for (deny, pattern) in &self.0 {
             let mut p = rel;
             loop {
-                if home_text(pad, p) {
+                if glob_match_text(pattern, p) {
                     ignored = !deny;
                     break;
                 }
@@ -310,7 +310,7 @@ fn is_executable(data: &[u8]) -> bool {
     data.starts_with(b"#!") || data.starts_with(b"\x7fELF")
 }
 
-/// Copia a pasta ou o arquivo do host para o estágio. `dest_dir`: o destino é uma pasta.
+/// Copies the host folder or file into the stage. `dest_dir`: the destination is a folder.
 fn host_copy(
     nodes: &mut Nodes,
     origin: &Path,
@@ -338,7 +338,7 @@ fn host_copy(
             } else {
                 format!("{rel}/{name}")
             };
-            if ign.holds(&r) {
+            if ign.is_ignored(&r) {
                 continue;
             }
             host_copy(
@@ -358,7 +358,7 @@ fn host_copy(
     Ok(())
 }
 
-/// Copia de outro estágio ou imagem: o nó e tudo o que está sob ele.
+/// Copies from another stage or image: the node and everything under it.
 fn copy_of_nodes(
     destination: &mut Nodes,
     from: &Nodes,
@@ -369,11 +369,11 @@ fn copy_of_nodes(
     let src = normalize(src);
     let root = from.get(&src);
     if root.is_none() && src != "/" {
-        return Err(format!("COPY --from: {src} nao existe"));
+        return Err(format!("COPY --from: {src} does not exist"));
     }
     let is_dir = src == "/" || root.is_some_and(|n| n.mode & S_IFMT == S_IFDIR);
     if !is_dir {
-        let n = root.expect("existe");
+        let n = root.expect("exists");
         put(
             destination,
             dest,
@@ -407,7 +407,7 @@ fn copy_of_nodes(
     Ok(())
 }
 
-/// Resolve `--chown=user:group` (número ou nome do /etc/passwd e /etc/group do estágio).
+/// Resolves `--chown=user:group` (number or name from the stage's /etc/passwd and /etc/group).
 fn resolve_owner(nodes: &Nodes, s: &str) -> Result<(u32, u32), String> {
     let (u, g) = s.split_once(':').unwrap_or((s, s));
     let search = |file: &str, name: &str| -> Result<u32, String> {
@@ -424,7 +424,7 @@ fn resolve_owner(nodes: &Nodes, s: &str) -> Result<(u32, u32), String> {
                 (c.first() == Some(&name)).then(|| c.get(2)?.parse().ok())?
             })
             .next()
-            .ok_or_else(|| format!("{name}: nao existe em {file}"))
+            .ok_or_else(|| format!("{name}: does not exist in {file}"))
     };
     let uid = search("/etc/passwd", u)?;
     let gid = if s.contains(':') || u.parse::<u32>().is_err() {
@@ -453,7 +453,7 @@ fn list_with_glob(context: &Path, default: &str) -> Vec<String> {
                         .collect();
                     names.sort();
                     for n in names {
-                        if home_text(c, &n) {
+                        if glob_match_text(c, &n) {
                             next.push(if base.is_empty() {
                                 n
                             } else {
@@ -479,9 +479,9 @@ fn load_image(name: &str) -> Result<(Nodes, Config), String> {
     let path = match store::find_image(name) {
         Some(p) => p,
         None => {
-            eprintln!("[loader] {name} nao esta na loja: baixando");
+            eprintln!("[loader] {name} is not in the store: pulling");
             crate::registry::pull(name)?;
-            store::find_image(name).ok_or("a imagem baixada sumiu da loja")?
+            store::find_image(name).ok_or("the pulled image vanished from the store")?
         }
     };
     let img = image::read(&path)?;
@@ -509,7 +509,7 @@ fn extract_tar(nodes: &mut Nodes, data: &[u8], dest: &str) -> Result<(), String>
 
 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// `RUN`: o Elfo roda o comando sobre o estágio e o que ficou na RAM vira o estado novo.
+/// `RUN`: Elfo runs the command on the stage and what was left in RAM becomes the new state.
 fn run(e: &mut Stage, args: Vec<String>) -> Result<(), String> {
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = store::home()
@@ -526,7 +526,7 @@ fn run(e: &mut Stage, args: Vec<String>) -> Result<(), String> {
     }
     let nodes: Vec<Node> = e.nodes.values().cloned().collect();
     let img = dir.join("img.tar");
-    let output = dir.join("camada.tar");
+    let output = dir.join("layer.tar");
     std::fs::write(&img, image::pack(&image::layer_of(&nodes), &cfg, None))
         .map_err(|er| er.to_string())?;
     let exe = std::env::current_exe().map_err(|er| er.to_string())?;
@@ -540,11 +540,11 @@ fn run(e: &mut Stage, args: Vec<String>) -> Result<(), String> {
     let result = (|| {
         if !status.success() {
             return Err(format!(
-                "RUN: o comando terminou com {}",
+                "RUN: the command exited with {}",
                 status.code().unwrap_or(-1)
             ));
         }
-        let layer = std::fs::read(&output).map_err(|er| format!("RUN: sem resultado ({er})"))?;
+        let layer = std::fs::read(&output).map_err(|er| format!("RUN: no result ({er})"))?;
         let items = crate::tar::read(&layer)?;
         let mut new = Nodes::new();
         image::apply_layer(&items, &mut new)?;
@@ -560,7 +560,7 @@ fn run(e: &mut Stage, args: Vec<String>) -> Result<(), String> {
     result
 }
 
-/// Executa o Dockerfile e devolve a imagem (tar) do estágio final.
+/// Executes the Dockerfile and returns the final stage's image (tar).
 pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
     let ins = instructions(p.text);
     let ign = Ignore::read(p.context);
@@ -582,7 +582,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
             .map(|s| s.nodes.clone())
     };
     for (num, (inst, rest)) in ins.iter().enumerate() {
-        let ctx = |e: String| format!("Dockerfile, instrucao {} ({inst}): {e}", num + 1);
+        let ctx = |e: String| format!("Dockerfile, instruction {} ({inst}): {e}", num + 1);
         if inst == "ARG" && current.is_none() {
             let (k, d) = rest.split_once('=').unwrap_or((rest, ""));
             globals
@@ -603,12 +603,12 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 }
             }
             let ex = expand(rest, &globals);
-            let mut pal = divide(&ex);
-            pal.retain(|x| !x.starts_with("--platform"));
-            let (base, name_state) = match pal.as_slice() {
+            let mut words = split_words(&ex);
+            words.retain(|x| !x.starts_with("--platform"));
+            let (base, name_state) = match words.as_slice() {
                 [b] => (b.clone(), None),
                 [b, a, n] if a.eq_ignore_ascii_case("as") => (b.clone(), Some(n.clone())),
-                _ => return Err(ctx("FROM invalido".into())),
+                _ => return Err(ctx("invalid FROM".into())),
             };
             let (nodes, cfg) = if base == "scratch" {
                 (Nodes::new(), Config::default())
@@ -636,7 +636,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
             continue;
         }
         let Some(e) = current.as_mut() else {
-            return Err(ctx("a instrucao vem antes do primeiro FROM".into()));
+            return Err(ctx("the instruction comes before the first FROM".into()));
         };
         match inst.as_str() {
             "ARG" => {
@@ -656,7 +656,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                         .next()
                         .is_some_and(|p| !p.contains('='))
                 {
-                    divide(&ex)
+                    split_words(&ex)
                         .iter()
                         .filter_map(|x| {
                             x.split_once('=')
@@ -666,7 +666,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 } else {
                     let (k, v) = ex
                         .split_once(char::is_whitespace)
-                        .ok_or_else(|| ctx("ENV sem valor".into()))?;
+                        .ok_or_else(|| ctx("ENV without a value".into()))?;
                     vec![(k.to_string(), v.trim().to_string())]
                 };
                 for (k, v) in pairs {
@@ -709,9 +709,9 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
             }
             "COPY" | "ADD" => {
                 let ex = expand(rest, &e.args);
-                let mut pal = divide(&ex);
+                let mut words = split_words(&ex);
                 let (mut from, mut owner) = (None, None);
-                pal.retain(|x| {
+                words.retain(|x| {
                     if let Some(v) = x.strip_prefix("--from=") {
                         from = Some(v.to_string());
                         false
@@ -722,10 +722,10 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                         !x.starts_with("--chmod=") && !x.starts_with("--link")
                     }
                 });
-                if pal.len() < 2 {
-                    return Err(ctx("faltam origem e destino".into()));
+                if words.len() < 2 {
+                    return Err(ctx("missing source and destination".into()));
                 }
-                let dest_txt = pal.pop().expect("tem destino");
+                let dest_txt = words.pop().expect("has a destination");
                 let owner = owner
                     .map(|d| resolve_owner(&e.nodes, &d))
                     .transpose()
@@ -744,14 +744,14 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                     || e.nodes
                         .get(&dest)
                         .is_some_and(|n| n.mode & S_IFMT == S_IFDIR)
-                    || pal.len() > 1
-                    || pal.iter().any(|s| s.contains(['*', '?']));
+                    || words.len() > 1
+                    || words.iter().any(|s| s.contains(['*', '?']));
                 if let Some(ref_) = from {
                     let source = match found(&stages, &current_clone_nodes(e), &ref_) {
                         Some(n) => n,
                         None => load_image(&ref_).map_err(&ctx)?.0,
                     };
-                    for s in &pal {
+                    for s in &words {
                         let name = s.rsplit('/').next().unwrap_or(s);
                         let target = if dest_dir {
                             format!("{}/{name}", dest.trim_end_matches('/'))
@@ -761,21 +761,21 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                         copy_of_nodes(&mut e.nodes, &source, s, &target, owner).map_err(&ctx)?;
                     }
                 } else {
-                    for s in &pal {
+                    for s in &words {
                         if inst == "ADD" && (s.starts_with("http://") || s.starts_with("https://"))
                         {
                             return Err(ctx(
-                                "ADD de URL nao e suportado: baixe o arquivo antes e use COPY"
+                                "ADD from a URL is not supported: download the file first and use COPY"
                                     .into(),
                             ));
                         }
                         let hits = list_with_glob(p.context, s);
                         if hits.is_empty() {
-                            return Err(ctx(format!("{s}: nao existe no contexto")));
+                            return Err(ctx(format!("{s}: does not exist in the context")));
                         }
                         for rel in hits {
-                            if ign.holds(&rel) {
-                                return Err(ctx(format!("{rel}: ignorado pelo .dockerignore")));
+                            if ign.is_ignored(&rel) {
+                                return Err(ctx(format!("{rel}: ignored by .dockerignore")));
                             }
                             let origin: PathBuf = p.context.join(&rel);
                             let name = rel.rsplit('/').next().unwrap_or(&rel);
@@ -809,12 +809,12 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                     }
                 }
             }
-            // Metadados que só descrevem a imagem para quem a roda: aceitos, sem efeito aqui.
+            // Metadata that only describes the image to whoever runs it: accepted, no effect here.
             "HEALTHCHECK" => {
                 e.cfg.health = healthcheck(&expand(rest, &e.args), &e.shell).map_err(&ctx)?
             }
             "EXPOSE" | "LABEL" | "VOLUME" | "STOPSIGNAL" | "MAINTAINER" | "ONBUILD" => {}
-            other => return Err(ctx(format!("instrucao desconhecida: {other}"))),
+            other => return Err(ctx(format!("unknown instruction: {other}"))),
         }
     }
     let final_ = if stopped {
@@ -822,12 +822,12 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
     } else {
         current.or_else(|| stages.pop())
     }
-    .ok_or("o Dockerfile nao tem FROM")?;
+    .ok_or("the Dockerfile has no FROM")?;
     if let Some(a) = &p.target
         && !stopped
         && final_.name.as_deref() != Some(a)
     {
-        return Err(format!("--target {a}: estagio inexistente"));
+        return Err(format!("--target {a}: no such stage"));
     }
     let nodes: Vec<Node> = final_.nodes.into_values().collect();
     Ok(image::pack(&image::layer_of(&nodes), &final_.cfg, name))
@@ -843,7 +843,7 @@ mod tests {
 
     #[test]
     fn joins_lines_and_ignores_comments() {
-        let i = instructions("# c\nFROM a\nRUN x \\\n  # no meio\n  y\n\nCMD [\"z\"]\n");
+        let i = instructions("# c\nFROM a\nRUN x \\\n  # in the middle\n  y\n\nCMD [\"z\"]\n");
         assert_eq!(
             i,
             vec![
@@ -863,7 +863,7 @@ mod tests {
     #[test]
     fn words_with_quotes() {
         assert_eq!(
-            divide("a \"b c\" d\\ e 'f g'"),
+            split_words("a \"b c\" d\\ e 'f g'"),
             vec!["a", "b c", "d e", "f g"]
         );
     }
@@ -876,10 +876,10 @@ mod tests {
             (true, "keep.log".into()),
         ]);
         assert!(
-            i.holds("a.log")
-                && i.holds("node_modules/x/y")
-                && !i.holds("keep.log")
-                && !i.holds("src/a.rs")
+            i.is_ignored("a.log")
+                && i.is_ignored("node_modules/x/y")
+                && !i.is_ignored("keep.log")
+                && !i.is_ignored("src/a.rs")
         );
     }
 
@@ -887,10 +887,10 @@ mod tests {
     fn build_from_scratch_with_copy() {
         let dir = std::env::temp_dir().join(format!("elfo-df-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("a.txt"), "ola").unwrap();
+        std::fs::write(dir.join("a.txt"), "hi").unwrap();
         std::fs::write(dir.join("sub/b.txt"), "b").unwrap();
         let p = Request {
-            text: "FROM scratch\nARG V=7\nENV X=$V\nWORKDIR /app\nCOPY a.txt .\nCOPY sub/ /dados/\nENTRYPOINT [\"/bin/x\"]\nCMD [\"-v\"]\n",
+            text: "FROM scratch\nARG V=7\nENV X=$V\nWORKDIR /app\nCOPY a.txt .\nCOPY sub/ /data/\nENTRYPOINT [\"/bin/x\"]\nCMD [\"-v\"]\n",
             context: &dir,
             args: vec![],
             target: None,
@@ -908,7 +908,7 @@ mod tests {
                 .find(|n| n.path == c)
                 .map(|n| n.data.clone())
         };
-        assert_eq!(found("/app/a.txt").unwrap(), b"ola");
-        assert_eq!(found("/dados/b.txt").unwrap(), b"b");
+        assert_eq!(found("/app/a.txt").unwrap(), b"hi");
+        assert_eq!(found("/data/b.txt").unwrap(), b"b");
     }
 }

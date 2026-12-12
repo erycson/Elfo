@@ -1,12 +1,12 @@
-//! Acesso do loader ao disco do host. Fora do AppContainer cada chamada vai direto ao Windows
-//! (`std::fs`). Dentro dele o token do convidado não tem acesso a nenhuma pasta do usuário, e
-//! quem abre é o broker, o processo pai do loader: o filho pede por um par de pipes herdados, o
-//! pai confere se o caminho está dentro de um volume declarado, abre e entrega o handle por
-//! `DuplicateHandle`. Dali em diante `ReadFile`/`WriteFile`/mapeamento são do filho, direto, sem
-//! passar pelo pai. Nenhuma ACL é alterada.
+//! The loader's access to the host disk. Outside the AppContainer each call goes straight to Windows
+//! (`std::fs`). Inside it, the guest's token has no access to any user folder, and
+//! whoever opens is the broker, the loader's parent process: the child asks over a pair of inherited pipes, the
+//! parent checks that the path is inside a declared volume, opens it and hands over the handle through
+//! `DuplicateHandle`. From then on `ReadFile`/`WriteFile`/mapping belong to the child, directly, without
+//! going through the parent. No ACL is changed.
 //!
-//! Cada processo do convidado tem o seu canal (as threads dele se revezam nele). No fork o pai
-//! pede um canal novo ao broker antes do clone e o filho passa a usá-lo (`in_child`).
+//! Each guest process has its own channel (its threads take turns on it). On fork the parent
+//! asks the broker for a new channel before the clone and the child starts using it (`in_child`).
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -47,9 +47,9 @@ const OP_CANONICAL: u8 = 11;
 const OP_INFO: u8 = 12;
 const OP_NEW_CHANNEL: u8 = 13;
 
-// ───────────────────────────── lado do convidado ─────────────────────────────
+// ───────────────────────────── guest side ─────────────────────────────
 
-/// Canal de um processo do convidado com o broker.
+/// A guest process's channel to the broker.
 struct Channel {
     req: File,
     rep: File,
@@ -57,26 +57,26 @@ struct Channel {
 
 static REMOTE: AtomicBool = AtomicBool::new(false);
 static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
-/// Pasta do perfil do AppContainer: o próprio token tem acesso a ela, sem passar pelo broker.
+/// The AppContainer profile folder: the token itself has access to it, without going through the broker.
 static LOCAL: OnceLock<PathBuf> = OnceLock::new();
 
-/// Liga o modo remoto no filho do AppContainer, com o canal herdado do broker.
+/// Turns on remote mode in the AppContainer child, with the channel inherited from the broker.
 pub fn link_remote(req: usize, rep: usize, local: PathBuf) {
-    // SAFETY: os handles foram herdados do broker para este processo e são só nossos.
+    // SAFETY: the handles were inherited from the broker into this process and are ours alone.
     let c = unsafe {
         Channel {
             req: File::from_raw_handle(req as _),
             rep: File::from_raw_handle(rep as _),
         }
     };
-    // O próximo fork herda os handles por outra via (um canal novo): este não passa adiante.
-    // SAFETY: handles válidos.
+    // The next fork inherits the handles another way (a new channel): this one is not passed on.
+    // SAFETY: valid handles.
     unsafe {
         SetHandleInformation(req as HANDLE, HANDLE_FLAG_INHERIT, 0);
         SetHandleInformation(rep as HANDLE, HANDLE_FLAG_INHERIT, 0);
     }
     let _ = LOCAL.set(local);
-    *CHANNEL.lock().expect("canal") = Some(c);
+    *CHANNEL.lock().expect("channel") = Some(c);
     REMOTE.store(true, Ordering::Release);
     let mut m = Msg::new(OP_OI);
     m.u32(std::process::id());
@@ -91,9 +91,9 @@ fn local(p: &Path) -> bool {
     !remote() || LOCAL.get().is_some_and(|d| p.starts_with(d))
 }
 
-/// Uma chamada ao broker: devolve o corpo da resposta ou o erro do Windows.
+/// One call to the broker: returns the response body or the Windows error.
 fn call(m: &Msg) -> io::Result<Vec<u8>> {
-    let mut g = CHANNEL.lock().expect("canal");
+    let mut g = CHANNEL.lock().expect("channel");
     let c = g
         .as_mut()
         .ok_or_else(|| io::Error::from_raw_os_error(ERROR_ACCESS))?;
@@ -111,7 +111,7 @@ fn call(m: &Msg) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Antes do fork: pede ao broker um canal novo para o filho. Devolve os handles (já herdáveis).
+/// Before the fork: asks the broker for a new channel for the child. Returns the handles (already inheritable).
 pub fn child_channel() -> Option<(usize, usize)> {
     if !remote() {
         return None;
@@ -121,38 +121,38 @@ pub fn child_channel() -> Option<(usize, usize)> {
     Some((l.u64() as usize, l.u64() as usize))
 }
 
-/// No filho do fork: troca para o canal novo e solta o do pai.
+/// In the fork child: switches to the new channel and drops the parent's.
 pub fn in_child(new: Option<(usize, usize)>) {
     let Some((req, rep)) = new else { return };
-    // O mutex pode ter ficado travado por uma thread que não existe mais aqui.
-    // SAFETY: só esta thread existe no filho; o conteúdo antigo é abandonado sem fechar o canal
-    // do pai (o `forget` evita que o Drop feche handles que o pai ainda usa).
+    // The mutex may have been left locked by a thread that no longer exists here.
+    // SAFETY: only this thread exists in the child; the old contents are abandoned without closing the
+    // parent's channel (`forget` stops Drop from closing handles the parent still uses).
     unsafe {
         let p = (&raw const CHANNEL).cast_mut();
         std::ptr::write(p, Mutex::new(None));
     }
-    // SAFETY: handles criados pelo broker neste processo (herdados pelo clone).
+    // SAFETY: handles created by the broker in this process (inherited by the clone).
     let c = unsafe {
         Channel {
             req: File::from_raw_handle(req as _),
             rep: File::from_raw_handle(rep as _),
         }
     };
-    // SAFETY: handles válidos.
+    // SAFETY: valid handles.
     unsafe {
         SetHandleInformation(req as HANDLE, HANDLE_FLAG_INHERIT, 0);
         SetHandleInformation(rep as HANDLE, HANDLE_FLAG_INHERIT, 0);
     }
-    *CHANNEL.lock().expect("canal") = Some(c);
+    *CHANNEL.lock().expect("channel") = Some(c);
     let mut m = Msg::new(OP_OI);
     m.u32(std::process::id());
     let _ = call(&m);
 }
 
-/// No pai, depois do clone: o canal novo já é do filho.
+/// In the parent, after the clone: the new channel already belongs to the child.
 pub fn release_child_channel(new: Option<(usize, usize)>) {
     if let Some((a, b)) = new {
-        // SAFETY: handles criados para o filho nesta chamada; o pai não os usa.
+        // SAFETY: handles created for the child in this call; the parent does not use them.
         unsafe {
             CloseHandle(a as HANDLE);
             CloseHandle(b as HANDLE);
@@ -160,7 +160,7 @@ pub fn release_child_channel(new: Option<(usize, usize)>) {
     }
 }
 
-/// Como `OpenOptions` (com a parte do Windows), mas aberto pelo broker quando preciso.
+/// Like `OpenOptions` (with the Windows part), but opened by the broker when needed.
 #[derive(Clone, Default)]
 pub struct Open {
     read: bool,
@@ -175,7 +175,7 @@ pub struct Open {
 }
 
 impl Open {
-    /// Mesmo nome do `OpenOptions` da biblioteca padrão.
+    /// Same name as the standard library's `OpenOptions`.
     pub fn new() -> Open {
         Open::default()
     }
@@ -254,7 +254,7 @@ impl Open {
         m.path(p);
         let r = call(&m)?;
         let h = Reader::new(&r).u64();
-        // SAFETY: o broker duplicou o handle para este processo; é só nosso.
+        // SAFETY: the broker duplicated the handle into this process; it is ours alone.
         Ok(unsafe { File::from_raw_handle(h as usize as _) })
     }
 }
@@ -321,7 +321,7 @@ pub fn hard_link<A: AsRef<Path>, B: AsRef<Path>>(a: A, b: B) -> io::Result<()> {
     }
 }
 
-/// Link simbólico nativo (o alvo é o texto do Windows, relativo ao link).
+/// Native symbolic link (the target is Windows text, relative to the link).
 pub fn symlink_native(link: &Path, target: &str, dir: bool) -> io::Result<()> {
     if local(link) {
         return symbolic(link, target, dir);
@@ -337,14 +337,14 @@ fn symbolic(link: &Path, target: &str, dir: bool) -> io::Result<()> {
     let w = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
     let (l, a) = (w(link.as_os_str()), w(std::ffi::OsStr::new(target)));
     let flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE | if dir { 1 } else { 0 };
-    // SAFETY: as duas cadeias são UTF-16 terminadas em zero.
+    // SAFETY: both strings are zero-terminated UTF-16.
     if unsafe { CreateSymbolicLinkW(l.as_ptr(), a.as_ptr(), flags) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-/// Um item de diretório: nome e tipo.
+/// A directory entry: name and type.
 pub struct Item {
     pub name: OsString,
     pub dir: bool,
@@ -392,7 +392,7 @@ pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
     Ok(PathBuf::from(Reader::new(&r).text()))
 }
 
-/// `(exist, é diretório, size)` seguindo links, como `std::fs::metadata`.
+/// `(exist, is directory, size)` following links, like `std::fs::metadata`.
 fn info(p: &Path) -> Option<(bool, u64)> {
     if local(p) {
         return std::fs::metadata(p).ok().map(|m| (m.is_dir(), m.len()));
@@ -408,12 +408,12 @@ pub fn is_dir(p: &Path) -> bool {
     info(p).is_some_and(|(d, _)| d)
 }
 
-/// Tamanho do arquivo, ou `None` se não existe.
+/// File size, or `None` if it does not exist.
 pub fn size(p: &Path) -> Option<u64> {
     info(p).map(|(_, n)| n)
 }
 
-// ───────────────────────────── protocolo ─────────────────────────────
+// ───────────────────────────── protocol ─────────────────────────────
 
 struct Msg(Vec<u8>);
 
@@ -496,15 +496,15 @@ fn frame_le(f: &mut File) -> io::Result<Vec<u8>> {
     Ok(v)
 }
 
-// ───────────────────────────── broker (lado do pai) ─────────────────────────────
+// ───────────────────────────── broker (parent side) ─────────────────────────────
 
-/// O que o broker deixa o convidado tocar e quem é o convidado.
+/// What the broker lets the guest touch and who the guest is.
 pub struct Broker {
     roots: Vec<String>,
     job: AtomicUsize,
 }
 
-/// `\\?\D:\a\b` em minúsculas, sem o prefixo, para comparar caminhos.
+/// `\?\D:\a\b` in lowercase, without the prefix, for comparing paths.
 fn key(p: &Path) -> String {
     let s = p.to_string_lossy().to_lowercase().replace('/', "\\");
     s.strip_prefix(r"\\?\")
@@ -513,14 +513,14 @@ fn key(p: &Path) -> String {
         .to_string()
 }
 
-/// `p` está em `root` (ou é ela); depois da raiz só vale `\` ou `:` (fluxo alternativo).
+/// `p` is in `root` (or is it); after the root only `\` or `:` is valid (alternate stream).
 fn inside(p: &str, root: &str) -> bool {
     p.strip_prefix(root)
         .is_some_and(|r| r.is_empty() || r.starts_with('\\') || r.starts_with(':'))
 }
 
 impl Broker {
-    /// `roots`: as pastas do host que o convidado pode tocar (volumes e a do cache).
+    /// `roots`: the host folders the guest may touch (volumes and the cache's).
     pub fn new(roots: &[PathBuf]) -> Arc<Broker> {
         let roots = roots
             .iter()
@@ -536,7 +536,7 @@ impl Broker {
         })
     }
 
-    /// O Job do convidado: só processos dele recebem handles.
+    /// The guest's Job: only its processes receive handles.
     pub fn with_job(&self, job: HANDLE) {
         self.job.store(job as usize, Ordering::Release);
     }
@@ -545,7 +545,7 @@ impl Broker {
         self.roots.iter().any(|r| inside(c, r))
     }
 
-    /// Confere o caminho antes de qualquer coisa: absoluto, sem `..`, dentro de uma raiz.
+    /// Checks the path before anything else: absolute, no `..`, inside a root.
     fn check(&self, p: &Path) -> io::Result<()> {
         let denied = || io::Error::from_raw_os_error(ERROR_ACCESS);
         if !p.is_absolute()
@@ -561,7 +561,7 @@ impl Broker {
         }
     }
 
-    /// Confere o destino real depois de resolver links: o pai do caminho (que tem de existir).
+    /// Checks the real target after resolving links: the path's parent (which must exist).
     fn check_real(&self, p: &Path) -> io::Result<()> {
         self.check(p)?;
         let parent = p
@@ -575,7 +575,7 @@ impl Broker {
         }
     }
 
-    /// Inicia o atendimento de um canal. `proc` é o convidado, se já se sabe quem é.
+    /// Starts serving a channel. `proc` is the guest, if it is already known who it is.
     pub fn serve(self: &Arc<Broker>, req: File, rep: File, proc: Option<HANDLE>) {
         let b = self.clone();
         let proc = proc.map(|h| h as usize);
@@ -602,7 +602,7 @@ impl Broker {
             }
         }
         if let Some(p) = proc {
-            // SAFETY: handle aberto por este laço (ou passado a ele pelo lançador).
+            // SAFETY: handle opened by this loop (or passed to it by the launcher).
             unsafe { CloseHandle(p as HANDLE) };
         }
     }
@@ -614,7 +614,7 @@ impl Broker {
         if op == OP_OI {
             let pid = l.u32();
             if proc.is_none() {
-                // SAFETY: OpenProcess com direitos mínimos; o resultado é conferido.
+                // SAFETY: OpenProcess with minimal rights; the result is checked.
                 let h = unsafe {
                     OpenProcess(
                         PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -626,12 +626,12 @@ impl Broker {
                     return Err(io::Error::last_os_error());
                 }
                 let mut inside = 0;
-                // SAFETY: handles válidos.
+                // SAFETY: valid handles.
                 let ok = unsafe {
                     IsProcessInJob(h, self.job.load(Ordering::Acquire) as HANDLE, &mut inside)
                 };
                 if ok == 0 || inside == 0 {
-                    // SAFETY: handle aberto acima.
+                    // SAFETY: handle opened above.
                     unsafe { CloseHandle(h) };
                     return Err(denied());
                 }
@@ -659,9 +659,9 @@ impl Broker {
                     share: (f & 128 != 0).then_some(share),
                 };
                 let file = a.std().open(&p)?;
-                // O destino real, depois de seguir links, também tem de estar numa raiz.
+                // The real target, after following links, must also be in a root.
                 let mut buf = [0u16; 1024];
-                // SAFETY: handle válido e buffer do tamanho informado.
+                // SAFETY: valid handle and buffer of the stated size.
                 let n = unsafe {
                     GetFinalPathNameByHandleW(
                         file.as_raw_handle() as HANDLE,
@@ -675,7 +675,7 @@ impl Broker {
                 }
                 let end = String::from_utf16_lossy(&buf[..n]).to_lowercase();
                 let end = end.strip_prefix(r"\\?\").unwrap_or(&end);
-                // Corta o nome do fluxo alternativo (`D:\folder:stream:$DATA`).
+                // Cuts off the alternate stream name (`D:\folder:stream:$DATA`).
                 let end = match end.get(2..).and_then(|r| r.find(':')) {
                     Some(i) => &end[..i + 2],
                     None => end,
@@ -685,7 +685,7 @@ impl Broker {
                 }
                 let h = file.as_raw_handle() as HANDLE;
                 let mut new: HANDLE = std::ptr::null_mut();
-                // SAFETY: o handle fonte é nosso; o destino é o convidado verificado.
+                // SAFETY: the source handle is ours; the target is the verified guest.
                 let ok = unsafe {
                     DuplicateHandle(
                         GetCurrentProcess(),
@@ -737,7 +737,7 @@ impl Broker {
                 let dir = l.u8() != 0;
                 let (link, target_p) = (l.path(), l.path());
                 self.check_real(&link)?;
-                // O destino do link (relativo ao pai dele) tem de ficar dentro de uma raiz.
+                // The link's target (relative to its parent) must stay inside a root.
                 let parent = link.parent().ok_or_else(denied)?;
                 let real = std::fs::canonicalize(parent.join(&target_p))?;
                 if !self.root_ok(&key(&real)) {
@@ -780,12 +780,12 @@ impl Broker {
             OP_NEW_CHANNEL => {
                 let (req_r, req_w) = pipe()?;
                 let (rep_r, rep_w) = pipe()?;
-                // Os pontos de ponta do convidado, no processo dele, já herdáveis.
+                // The guest's endpoints, in its process, already inheritable.
                 let a = duplicate_for(req_w.as_raw_handle() as HANDLE, target)?;
                 let b = duplicate_for(rep_r.as_raw_handle() as HANDLE, target)?;
                 drop(req_w);
                 drop(rep_r);
-                // Esta ponta fica com o broker.
+                // This end stays with the broker.
                 let broker = Arc::new(Broker {
                     roots: self.roots.clone(),
                     job: AtomicUsize::new(self.job.load(Ordering::Acquire)),
@@ -800,21 +800,21 @@ impl Broker {
     }
 }
 
-/// Pipe anônimo: `(leitura, write)`, nenhum herdável.
+/// Anonymous pipe: `(read, write)`, neither inheritable.
 pub fn pipe() -> io::Result<(File, File)> {
     let (mut r, mut w): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
-    // SAFETY: saídas válidas; sem atributos de segurança.
+    // SAFETY: valid outputs; no security attributes.
     if unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: handles recém-criados, só nossos.
+    // SAFETY: newly created handles, only ours.
     Ok(unsafe { (File::from_raw_handle(r as _), File::from_raw_handle(w as _)) })
 }
 
-/// Copia um handle do broker para o convidado, herdável (o próximo fork o leva).
+/// Copies a handle from the broker to the guest, inheritable (the next fork carries it).
 fn duplicate_for(h: HANDLE, target: HANDLE) -> io::Result<HANDLE> {
     let mut new: HANDLE = std::ptr::null_mut();
-    // SAFETY: handle fonte nosso; destino é o convidado verificado.
+    // SAFETY: source handle is ours; target is the verified guest.
     let ok = unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
@@ -845,7 +845,7 @@ mod tests {
         assert!(inside(r"d:\vol", r"d:\vol"));
         assert!(inside(r"d:\vol:elfo.perms", r"d:\vol"));
         assert!(!inside(r"d:\volume", r"d:\vol"));
-        assert!(!inside(r"d:\outro", r"d:\vol"));
+        assert!(!inside(r"d:\other", r"d:\vol"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Aritmética inteira com flags do x86 (EFLAGS), usada na emulação de instruções fs:.
-//! Funções puras: cada operação recebe o tamanho em bytes e devolve o resultado e as flags.
+//! x86 integer arithmetic with flags (EFLAGS), used to emulate fs: instructions.
+//! Pure functions: each operation takes the size in bytes and returns the result and the flags.
 
 pub const CF: u32 = 1 << 0;
 pub const PF: u32 = 1 << 2;
@@ -25,7 +25,7 @@ fn mask(size: usize) -> u64 {
     }
 }
 
-/// Executa `a op b` em operandos de `size` bytes. Devolve (resultado, flags aritméticas).
+/// Executes `a op b` on operands of `size` bytes. Returns (result, arithmetic flags).
 pub fn apply(op: Op, a: u64, b: u64, size: usize) -> (u64, u32) {
     let m = mask(size);
     let (a, b) = (a & m, b & m);
@@ -62,7 +62,7 @@ pub fn apply(op: Op, a: u64, b: u64, size: usize) -> (u64, u32) {
     (res, flags)
 }
 
-/// Substitui as flags arit. de `eflags` pelas de `new`, preservando o resto.
+/// Replaces the arithmetic flags of `eflags` with those of `new`, preserving the rest.
 pub fn merge_flags(eflags: u32, new: u32) -> u32 {
     (eflags & !FLAG_MASK) | new
 }
@@ -103,7 +103,7 @@ mod tests {
 
     #[test]
     fn signed_overflow_sets_of() {
-        // 0x7f + 1 em 8 bits: estoura o sinal
+        // 0x7f + 1 in 8 bits: sign overflow
         let (_, f) = apply(Op::Add, 0x7F, 1, 1);
         assert_eq!(f & OF, OF);
     }

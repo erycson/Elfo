@@ -1,15 +1,17 @@
-//! Imagem OCI em arquivo único (degrau 7).
+//! OCI image in a single file (step 7).
 //!
-//! `loader build <rootfs> <compose.yml> -o app.tar` empacota; `loader run app.tar [-f compose.yml]
-//! [args]` run. O file é um contêiner from image OCI (um tar with `oci-layout`, `index.json`
-//! e `blobs/sha256/*`) com uma só camada sem compressão, mais o `manifest.json` do `docker save`.
-//! `run` também lê imagens do `docker save` e do layout OCI de várias camadas (inclusive as
-//! distroless), com os marcadores de remoção (`.wh.*`). Camada comprimida (gzip) ainda não.
+//! `loader build <rootfs> <compose.yml> -o app.tar` packs; `loader run app.tar [-f compose.yml]
+//! [args]` runs. The file is a container image in OCI format (a tar with `oci-layout`,
+//! `index.json` and `blobs/sha256/*`) with a single uncompressed layer, plus the `docker save`
+//! `manifest.json`. `run` also reads `docker save` images and multi-layer OCI layouts (including
+//! distroless ones), honoring whiteout markers (`.wh.*`). Compressed layers are handled by
+//! `decompress` (gzip and zstd).
 //!
-//! A imagem leva só o que o programa é: o rootfs e `Entrypoint`, `Cmd`, `Env`, `WorkingDir`,
-//! `User`. Volumes, limites e portas vêm do Compose que se passa a `run`, como no Docker. Ao
-//! executar, o rootfs vira a camada do convidado, inteira na memória do loader: o que o convidado
-//! escreve nela some na saída. Persistência só por volume (pasta do host).
+//! The image carries only what the program is: the rootfs and `Entrypoint`, `Cmd`, `Env`,
+//! `WorkingDir`, `User`. Volumes, limits and ports come from the Compose file passed to `run`, as
+//! in Docker. When running, the rootfs becomes the guest's layer, entirely in the loader's memory:
+//! whatever the guest writes to it vanishes on exit. Persistence only through a volume (host
+//! folder).
 
 use crate::compose::{Manifest, VolumeDecl};
 use crate::files::{self, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Volume};
@@ -24,7 +26,7 @@ const TYPE_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 const TYPE_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const TYPE_LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
 
-/// O que a imagem diz sobre como executar o programa (a configuração OCI).
+/// What the image says about how to run the program (the OCI configuration).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Config {
     pub entrypoint: Vec<String>,
@@ -35,16 +37,16 @@ pub struct Config {
     pub health: Option<crate::health::Health>,
 }
 
-/// Uma entrada do rootfs, já resolvida (sem camadas).
+/// A rootfs entry, already resolved (no layers).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
-    /// Caminho absoluto no convidado (`/bin/app`).
+    /// Absolute path in the guest (`/bin/app`).
     pub path: String,
-    /// Modo com o tipo (`S_IFREG`, `S_IFDIR`, `S_IFLNK`).
+    /// Mode with the type (`S_IFREG`, `S_IFDIR`, `S_IFLNK`).
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    /// Conteúdo do arquivo; para link, o alvo.
+    /// File contents; for a link, the target.
     pub data: Vec<u8>,
 }
 
@@ -53,13 +55,13 @@ pub struct Image {
     pub inputs: Vec<Node>,
 }
 
-/// Normaliza um caminho de tar para `/a/b`. `None` para a raiz; erro se sair dela (`..`).
+/// Normalizes a tar path to `/a/b`. `None` for the root; error if it escapes it (`..`).
 fn normalize(c: &str) -> Result<Option<String>, String> {
     let mut out = String::new();
     for p in c.split('/') {
         match p {
             "" | "." => {}
-            ".." => return Err(format!("caminho invalido na imagem: {c}")),
+            ".." => return Err(format!("invalid path in image: {c}")),
             p => {
                 out.push('/');
                 out.push_str(p);
@@ -69,7 +71,7 @@ fn normalize(c: &str) -> Result<Option<String>, String> {
     Ok((!out.is_empty()).then_some(out))
 }
 
-/// Entradas do rootfs de uma pasta do host, em ordem.
+/// Rootfs entries from a host folder, in order.
 fn walk(dir: &Path, guest: &str, out: &mut Vec<Node>) -> Result<(), String> {
     let mut names: Vec<(String, PathBuf)> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
@@ -116,7 +118,7 @@ fn walk(dir: &Path, guest: &str, out: &mut Vec<Node>) -> Result<(), String> {
                     data,
                 });
             }
-            // Dispositivos, FIFOs e soquetes do disco não fazem parte de uma imagem.
+            // Devices, FIFOs and sockets on disk are not part of an image.
             _ => {}
         }
     }
@@ -127,7 +129,7 @@ fn digest(data: &[u8]) -> String {
     sha256::hex(data)
 }
 
-/// Empacota os nós numa camada tar (sem compressão).
+/// Packs the nodes into a tar layer (uncompressed).
 pub fn layer_of(nodes: &[Node]) -> Vec<u8> {
     let mut layer = tar::Writer::default();
     for n in nodes {
@@ -164,7 +166,7 @@ pub fn layer_of(nodes: &[Node]) -> Vec<u8> {
     layer.close()
 }
 
-/// A imagem OCI (e do `docker save`) com uma só camada; `name` entra como `RepoTags`.
+/// The OCI (and `docker save`) image with a single layer; `name` goes in as `RepoTags`.
 pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
     let layer_hex = digest(layer);
 
@@ -196,7 +198,7 @@ pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
         "{{\"schemaVersion\":2,\"manifests\":[{{\"mediaType\":\"{TYPE_MANIFEST}\",\"digest\":\"sha256:{manifest_hex}\",\"size\":{}}}]}}",
         manifest.len()
     );
-    // Formato do `docker save`: manifest.json aponta a configuração e as camadas.
+    // `docker save` format: manifest.json points at the configuration and the layers.
     let tags = name.map_or_else(|| "null".to_string(), |n| format!("[{}]", json::quotes(n)));
     let docker = format!(
         "[{{\"Config\":\"blobs/sha256/{config_hex}\",\"RepoTags\":{tags},\"Layers\":[\"blobs/sha256/{layer_hex}\"]}}]"
@@ -221,15 +223,15 @@ pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
     tarball.close()
 }
 
-/// Empacota `rootfs` numa imagem OCI; `Entrypoint`, `Cmd`, `Env`, `WorkingDir` e `User` vêm do
-/// serviço do Compose. Devolve quantas entradas a camada tem.
+/// Packs `rootfs` into an OCI image; `Entrypoint`, `Cmd`, `Env`, `WorkingDir` and `User` come from
+/// the Compose service. Returns how many entries the layer has.
 pub fn build(rootfs: &Path, compose: &str, output: &Path) -> Result<usize, String> {
     let m = crate::compose::parse(compose)?;
     if m.entrypoint.is_empty() && m.cmd.is_empty() {
-        return Err("o Compose do build precisa de entrypoint ou command".to_string());
+        return Err("the build Compose file needs an entrypoint or command".to_string());
     }
     if !rootfs.is_dir() {
-        return Err(format!("{} nao e uma pasta", rootfs.display()));
+        return Err(format!("{} is not a folder", rootfs.display()));
     }
     let mut nodes = Vec::new();
     walk(rootfs, "/", &mut nodes)?;
@@ -248,22 +250,22 @@ pub fn build(rootfs: &Path, compose: &str, output: &Path) -> Result<usize, Strin
     Ok(nodes.len())
 }
 
-/// Procura um blob pelo digest (`sha256:...`) e confere o conteúdo contra ele.
+/// Looks up a blob by digest (`sha256:...`) and checks its contents against it.
 fn blob<'a>(files: &'a BTreeMap<String, Vec<u8>>, dig: &str) -> Result<&'a [u8], String> {
     let hex = dig
         .strip_prefix("sha256:")
-        .ok_or_else(|| format!("digest nao suportado: {dig}"))?;
+        .ok_or_else(|| format!("unsupported digest: {dig}"))?;
     let data = files
         .get(&format!("blobs/sha256/{hex}"))
-        .ok_or_else(|| format!("falta o blob {dig}"))?;
+        .ok_or_else(|| format!("missing blob {dig}"))?;
     if digest(data) != hex {
-        return Err(format!("o blob {dig} esta corrompido (digest nao confere)"));
+        return Err(format!("blob {dig} is corrupted (digest mismatch)"));
     }
     Ok(data)
 }
 
 fn read_json(data: &[u8], o: &str) -> Result<J, String> {
-    let t = std::str::from_utf8(data).map_err(|_| format!("{o}: nao e UTF-8"))?;
+    let t = std::str::from_utf8(data).map_err(|_| format!("{o}: not UTF-8"))?;
     json::parse(t).map_err(|e| format!("{o}: {e}"))
 }
 
@@ -294,7 +296,7 @@ fn config_of(j: &J) -> Config {
     }
 }
 
-/// `Healthcheck` da configuração OCI (durações em nanossegundos; 0 vale o padrão do Docker).
+/// `Healthcheck` from the OCI configuration (durations in nanoseconds; 0 means the Docker default).
 fn image_health(c: &J) -> Option<crate::health::Health> {
     let h = c.get("Healthcheck")?;
     let test = crate::health::Health::test_of(&h.texts("Test")).ok()??;
@@ -317,8 +319,8 @@ fn image_health(c: &J) -> Option<crate::health::Health> {
     Some(s)
 }
 
-/// Aplica uma camada sobre o que já existe: entradas novas substituem, `.wh.name` remove e
-/// `.wh..wh..opq` esvazia a pasta (só o que veio de camadas anteriores).
+/// Applies a layer on top of what already exists: new entries replace, `.wh.name` removes and
+/// `.wh..wh..opq` empties the folder (only what came from earlier layers).
 pub fn apply_layer(items: &[Item], map: &mut BTreeMap<String, Node>) -> Result<(), String> {
     let remove_under = |map: &mut BTreeMap<String, Node>, c: &str| {
         let prefix = format!("{c}/");
@@ -357,7 +359,10 @@ pub fn apply_layer(items: &[Item], map: &mut BTreeMap<String, Node>) -> Result<(
             tar::HARDLINK => {
                 let origin = normalize(&i.target)?.and_then(|a| map.get(&a).cloned());
                 let Some(o) = origin else {
-                    return Err(format!("hardlink {path}: alvo {} nao existe", i.target));
+                    return Err(format!(
+                        "hardlink {path}: target {} does not exist",
+                        i.target
+                    ));
                 };
                 Node {
                     path: path.clone(),
@@ -371,10 +376,10 @@ pub fn apply_layer(items: &[Item], map: &mut BTreeMap<String, Node>) -> Result<(
                 gid: i.gid,
                 data: i.data.clone(),
             },
-            // Dispositivos e FIFOs: não existem numa imagem sem privilégio.
+            // Devices and FIFOs: they do not exist in an unprivileged image.
             _ => continue,
         };
-        // Um diretório que substitui outra coisa (ou o contrário) leva embora o que havia embaixo.
+        // A directory that replaces something else (or the reverse) takes away what was underneath.
         if map.get(&path).is_some_and(|o| o.mode & S_IFMT != S_IFDIR) || no.mode & S_IFMT != S_IFDIR
         {
             remove_under(map, &path);
@@ -391,7 +396,7 @@ fn is_linux_amd64(m: &J) -> bool {
     })
 }
 
-/// O digest do manifesto que serve a linux/amd64 num índice (ou o único, sem `platform`).
+/// The digest of the manifest that serves linux/amd64 in an index (or the only one, without `platform`).
 fn choose_manifest(index: &J) -> Result<String, String> {
     let ms = index.get("manifests").map(J::list).unwrap_or_default();
     ms.iter()
@@ -399,11 +404,11 @@ fn choose_manifest(index: &J) -> Result<String, String> {
         .or_else(|| ms.iter().find(|m| m.get("platform").is_none()))
         .and_then(|m| m.get("digest").and_then(J::text))
         .map(str::to_string)
-        .ok_or_else(|| "nenhum manifesto linux/amd64 na imagem".to_string())
+        .ok_or_else(|| "no linux/amd64 manifest in the image".to_string())
 }
 
-/// Configuração e camadas (cada uma sem compressão), de um tar OCI ou do `docker save`.
-/// Camada em gzip ou zstd vira tar; tar puro passa como está (o formato vem dos primeiros bytes).
+/// Layer data without compression, from an OCI tar or `docker save`.
+/// A gzip or zstd layer becomes a tar; a plain tar passes through as is (the format comes from the first bytes).
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut output = Vec::new();
@@ -425,9 +430,9 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
 fn parts(files: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
     if let Some(idx) = files.get("index.json") {
         let mut dig = choose_manifest(&read_json(idx, "index.json")?)?;
-        // Um índice pode apontar para outro (multi-arquitetura): desce até achar o manifesto.
+        // An index can point to another (multi-architecture): descend until the manifest is found.
         let m = loop {
-            let j = read_json(blob(files, &dig)?, "manifesto")?;
+            let j = read_json(blob(files, &dig)?, "manifest")?;
             if j.get("config").is_some() {
                 break j;
             }
@@ -438,7 +443,7 @@ fn parts(files: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<u8>, Vec<Vec<u8>>), S
             m.get("config")
                 .and_then(|c| c.get("digest"))
                 .and_then(J::text)
-                .ok_or("manifesto sem config")?,
+                .ok_or("manifest without config")?,
         )?
         .to_vec();
         let mut layers = Vec::new();
@@ -446,51 +451,48 @@ fn parts(files: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<u8>, Vec<Vec<u8>>), S
             let d = l
                 .get("digest")
                 .and_then(J::text)
-                .ok_or("camada sem digest")?;
+                .ok_or("layer without digest")?;
             let data = blob(files, d)?;
             let kind = l.get("mediaType").and_then(J::text).unwrap_or("");
             let _ = kind;
-            layers.push(decompress(data).map_err(|e| format!("camada {d}: {e}"))?);
+            layers.push(decompress(data).map_err(|e| format!("layer {d}: {e}"))?);
         }
         Ok((cfg, layers))
     } else if let Some(m) = files.get("manifest.json") {
         let m = read_json(m, "manifest.json")?;
-        let first = m.list().first().ok_or("manifest.json vazio")?;
+        let first = m.list().first().ok_or("empty manifest.json")?;
         let get = |c: &str| -> Result<Vec<u8>, String> {
-            let n = normalize(c)?.ok_or("caminho vazio em manifest.json")?;
+            let n = normalize(c)?.ok_or("empty path in manifest.json")?;
             files
                 .get(&n[1..])
                 .cloned()
-                .ok_or_else(|| format!("falta {c} na imagem"))
+                .ok_or_else(|| format!("missing {c} in the image"))
         };
         let cfg = get(first
             .get("Config")
             .and_then(J::text)
-            .ok_or("manifest.json sem Config")?)?;
+            .ok_or("manifest.json without Config")?)?;
         let mut layers = Vec::new();
         for l in first.get("Layers").map(J::list).unwrap_or_default() {
-            let c = l.text().ok_or("Layers invalido")?;
+            let c = l.text().ok_or("invalid Layers")?;
             let data = get(c)?;
-            layers.push(decompress(&data).map_err(|e| format!("camada {c}: {e}"))?);
+            layers.push(decompress(&data).map_err(|e| format!("layer {c}: {e}"))?);
         }
         Ok((cfg, layers))
     } else {
-        Err(
-            "nao e uma imagem OCI nem do docker save (falta index.json ou manifest.json)"
-                .to_string(),
-        )
+        Err("not an OCI or docker save image (missing index.json or manifest.json)".to_string())
     }
 }
 
-/// Lê uma imagem: OCI (`index.json`) ou do `docker save` (`manifest.json`).
+/// Reads an image: OCI (`index.json`) or `docker save` (`manifest.json`).
 pub fn read(path: &Path) -> Result<Image, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     read_bytes(&bytes)
 }
 
-/// A imagem a partir dos bytes do arquivo.
+/// The image from the file's bytes.
 pub fn read_bytes(bytes: &[u8]) -> Result<Image, String> {
-    let items = tar::read(bytes).map_err(|e| format!("nao e uma imagem ({e})"))?;
+    let items = tar::read(bytes).map_err(|e| format!("not an image ({e})"))?;
     let mut files = BTreeMap::new();
     for i in items {
         if i.kind == tar::FILE
@@ -500,10 +502,10 @@ pub fn read_bytes(bytes: &[u8]) -> Result<Image, String> {
         }
     }
     let (config_data, layers) = parts(&files)?;
-    let config = config_of(&read_json(&config_data, "configuracao")?);
+    let config = config_of(&read_json(&config_data, "configuration")?);
     let mut map = BTreeMap::new();
     for c in &layers {
-        let items = tar::read(c).map_err(|e| format!("camada: {e}"))?;
+        let items = tar::read(c).map_err(|e| format!("layer: {e}"))?;
         apply_layer(&items, &mut map)?;
     }
     Ok(Image {
@@ -512,8 +514,8 @@ pub fn read_bytes(bytes: &[u8]) -> Result<Image, String> {
     })
 }
 
-/// Junta o que a imagem diz com o que o Compose pede (o Compose vence, como no Docker). Trocar
-/// o `entrypoint` descarta o `Cmd` da imagem.
+/// Merges what the image says with what Compose asks for (Compose wins, as in Docker). Replacing
+/// the `entrypoint` discards the image's `Cmd`.
 pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
     let mut m = Manifest {
         entrypoint: config.entrypoint.clone(),
@@ -562,12 +564,12 @@ pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
     m
 }
 
-/// O que a linha de comando de `run` pediu, já com o texto do Compose lido do disco.
+/// What the `run` command line asked for, with the Compose text already read from disk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Input {
-    /// Caminho da imagem dado na linha de comando, se houve.
+    /// Image path given on the command line, if any.
     pub image: Option<String>,
-    /// Texto do Compose e a pasta dele (a base dos caminhos relativos).
+    /// Compose text and its folder (the base for relative paths).
     pub compose: Option<(String, PathBuf)>,
     pub rest: Vec<String>,
 }
@@ -583,7 +585,7 @@ impl Input {
         }
         let mut compose = None;
         if rest.first().is_some_and(|p| p == "-f") {
-            let c = rest.get(1).ok_or("-f precisa do caminho do compose")?;
+            let c = rest.get(1).ok_or("-f needs the path of the compose file")?;
             let text = fs::read_to_string(c).map_err(|e| format!("{c}: {e}"))?;
             let dir = Path::new(c)
                 .parent()
@@ -599,7 +601,7 @@ impl Input {
         })
     }
 
-    /// O Compose interpretado, com os caminhos do host relativos à pasta dele já resolvidos.
+    /// The parsed Compose file, with host paths relative to its folder already resolved.
     pub fn compose(&self) -> Result<Option<Manifest>, String> {
         let Some((text, dir)) = &self.compose else {
             return Ok(None);
@@ -614,9 +616,9 @@ impl Input {
         Ok(Some(m))
     }
 
-    /// Arquivo da imagem: o da linha de comando ou o `image:` do Compose.
+    /// Image file: the one from the command line or the Compose `image:`.
     pub fn path_image(&self, compose: Option<&Manifest>) -> Result<PathBuf, String> {
-        // Arquivo existente vale como está; senão o nome é procurado na loja (`load`, `pull`, `build -t`).
+        // An existing file is used as is; otherwise the name is looked up in the store (`load`, `pull`, `build -t`).
         let resolve = |name: &str, base: Option<&Path>| {
             let direct = base.map_or_else(|| PathBuf::from(name), |d| d.join(name));
             if direct.is_file() {
@@ -629,25 +631,25 @@ impl Input {
         }
         match (compose, &self.compose) {
             (Some(m), Some((_, dir))) if !m.image.is_empty() => Ok(resolve(&m.image, Some(dir))),
-            (Some(_), _) => Err("o compose nao tem image: e nenhuma imagem foi dada".to_string()),
+            (Some(_), _) => Err("the compose file has no image: and no image was given".to_string()),
             _ => Err(
-                "uso: loader run <imagem> [-f compose.yml] [args...] | run -f compose.yml [args...]"
+                "usage: loader run <image> [-f compose.yml] [args...] | run -f compose.yml [args...]"
                     .to_string(),
             ),
         }
     }
 
-    /// Para o filho do AppContainer, que recebe isto por memória e não lê o disco.
-    pub fn para_json(&self) -> String {
+    /// For the AppContainer child, which receives this through memory and does not read the disk.
+    pub fn to_json(&self) -> String {
         let (text, dir) = match &self.compose {
             Some((t, d)) => (Some(t.as_str()), Some(d.to_string_lossy().into_owned())),
             None => (None, None),
         };
         serde_json::json!({
-            "imagem": self.image,
+            "image": self.image,
             "compose": text,
             "dir": dir,
-            "resto": self.rest,
+            "rest": self.rest,
         })
         .to_string()
     }
@@ -656,9 +658,9 @@ impl Input {
         let v: serde_json::Value = serde_json::from_str(s).map_err(|e| e.to_string())?;
         let text = |k: &str| v[k].as_str().map(str::to_string);
         Ok(Input {
-            image: text("imagem"),
+            image: text("image"),
             compose: text("compose").map(|t| (t, PathBuf::from(text("dir").unwrap_or_default()))),
-            rest: v["resto"]
+            rest: v["rest"]
                 .as_array()
                 .map(|a| {
                     a.iter()
@@ -670,8 +672,8 @@ impl Input {
     }
 }
 
-/// A imagem e o manifesto efetivo. `bytes` é a imagem já em memória (o filho do AppContainer
-/// a recebe do pai); sem ele o arquivo é lido do disco.
+/// The image and the effective manifest. `bytes` is the image already in memory (the AppContainer
+/// child receives it from the parent); without it the file is read from disk.
 pub fn prepare_of(
     e: &Input,
     bytes: Option<&[u8]>,
@@ -684,14 +686,15 @@ pub fn prepare_of(
     let m = effective(&img.config, compose.as_ref());
     if m.entrypoint.is_empty() && m.cmd.is_empty() && e.rest.is_empty() {
         return Err(
-            "a imagem nao define Entrypoint nem Cmd: passe o programa nos argumentos".to_string(),
+            "the image defines neither Entrypoint nor Cmd: pass the program in the arguments"
+                .to_string(),
         );
     }
     Ok((img, m, e.rest.clone()))
 }
 
 impl Image {
-    /// Monta a camada na tabela de arquivos em RAM, depois os volumes e os `tmpfs`.
+    /// Mounts the layer into the in-RAM file table, then the volumes and the `tmpfs` mounts.
     pub fn mount(&self, m: &Manifest) -> Result<(), String> {
         let volumes = m
             .volumes
@@ -723,7 +726,7 @@ impl Image {
             .collect::<Result<Vec<_>, String>>()?;
         let mut done: BTreeSet<String> = BTreeSet::new();
         for e in &self.inputs {
-            // Pais que a camada não declarou (um tar pode listar só os arquivos).
+            // Parents the layer did not declare (a tar may list only the files).
             let mut acc = String::new();
             let comps: Vec<&str> = e.path.split('/').filter(|p| !p.is_empty()).collect();
             for p in &comps[..comps.len().saturating_sub(1)] {
@@ -735,7 +738,7 @@ impl Image {
             }
             match e.mode & S_IFMT {
                 S_IFDIR => {
-                    // Um pai implícito criado antes é substituído pelo declarado, com o modo certo.
+                    // An implicit parent created earlier is replaced by the declared one, with the right mode.
                     done.insert(e.path.clone());
                     files::seed(&e.path, e.mode, e.uid, e.gid, &[], None)?;
                 }
@@ -788,7 +791,7 @@ mod tests {
             &mut m,
         )
         .unwrap();
-        // O link nasce com o alvo como dados; o hardlink copia o conteúdo do alvo.
+        // The link is born with the target as data; the hardlink copies the target's contents.
         m.insert(
             "/bin/busybox".into(),
             Node {
@@ -802,7 +805,7 @@ mod tests {
         apply_layer(
             &[
                 f("etc/.wh.a", tar::FILE, b"", ""),
-                f("etc/b", tar::FILE, b"novo", ""),
+                f("etc/b", tar::FILE, b"new", ""),
                 f("usr/lib/.wh..wh..opq", tar::FILE, b"", ""),
                 f("usr/lib/w", tar::FILE, b"w", ""),
                 f("var/.wh.log", tar::FILE, b"", ""),
@@ -823,45 +826,45 @@ mod tests {
                 "/usr/lib/w"
             ]
         );
-        assert_eq!(m["/etc/b"].data, b"novo");
+        assert_eq!(m["/etc/b"].data, b"new");
         assert_eq!(m["/bin/bb2"].data, b"bb");
         assert_eq!(m["/bin/sh"].mode & S_IFMT, S_IFLNK);
-        // Sair da raiz ou hardlink sem alvo é erro.
-        assert!(apply_layer(&[f("../fora", tar::FILE, b"", "")], &mut m).is_err());
-        assert!(apply_layer(&[f("l", tar::HARDLINK, b"", "nao/existe")], &mut m).is_err());
+        // Escaping the root or a hardlink without a target is an error.
+        assert!(apply_layer(&[f("../outside", tar::FILE, b"", "")], &mut m).is_err());
+        assert!(apply_layer(&[f("l", tar::HARDLINK, b"", "no/such")], &mut m).is_err());
     }
 
     #[test]
     fn gzip_layer_is_read() {
         use std::io::Write;
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        e.write_all(b"conteudo de uma camada").unwrap();
+        e.write_all(b"contents of a layer").unwrap();
         let gz = e.finish().unwrap();
-        assert_eq!(decompress(&gz).unwrap(), b"conteudo de uma camada");
-        assert_eq!(decompress(b"puro").unwrap(), b"puro");
+        assert_eq!(decompress(&gz).unwrap(), b"contents of a layer");
+        assert_eq!(decompress(b"plain").unwrap(), b"plain");
     }
 
     #[test]
     fn effective_merges_image_and_compose() {
         let img = Config {
             entrypoint: vec!["/bin/app".into()],
-            cmd: vec!["padrao".into()],
+            cmd: vec!["default".into()],
             env: vec![("A".into(), "1".into()), ("B".into(), "2".into())],
             workdir: "/srv".into(),
             user: "nonroot".into(),
             health: None,
         };
         let without = effective(&img, None);
-        assert_eq!(without.argv(&[]), ["/bin/app", "padrao"]);
+        assert_eq!(without.argv(&[]), ["/bin/app", "default"]);
         assert_eq!(without.workdir, "/srv");
         assert_eq!(without.user, "nonroot");
         let c = crate::compose::parse(
-            "services:\n  a:\n    entrypoint: /bin/outro\n    environment:\n      B: 3\n    user: root\n    mem_limit: 1g\n",
+            "services:\n  a:\n    entrypoint: /bin/other\n    environment:\n      B: 3\n    user: root\n    mem_limit: 1g\n",
         )
         .unwrap();
         let m = effective(&img, Some(&c));
-        // Trocar o entrypoint descarta o Cmd da imagem; o env do Compose vence por chave.
-        assert_eq!(m.argv(&[]), ["/bin/outro"]);
+        // Replacing the entrypoint discards the image's Cmd; Compose env wins per key.
+        assert_eq!(m.argv(&[]), ["/bin/other"]);
         assert_eq!(m.env, [("A".into(), "1".into()), ("B".into(), "3".into())]);
         assert_eq!(m.workdir, "/srv");
         assert_eq!(m.memory, Some(1 << 30));

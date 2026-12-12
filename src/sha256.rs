@@ -1,13 +1,13 @@
-//! SHA-256 pelo BCrypt do Windows (sem dependência nova).
+//! SHA-256 through the Windows BCrypt API (no new dependency).
 
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 
-/// O SHA-256 de `data`, em hexadecimal minúsculo.
+/// The SHA-256 of `data`, as lowercase hexadecimal.
 pub fn hex(data: &[u8]) -> String {
     let mut output = [0u8; 32];
-    // O BCrypt recebe o tamanho em u32: recusa em vez de truncar.
-    assert!(u32::try_from(data.len()).is_ok(), "bloco acima de 4 GiB");
-    // SAFETY: entrada e saída válidas, com os tamanhos informados; handle pseudo do algoritmo.
+    // BCrypt takes the length as a u32: refuse instead of truncating.
+    assert!(u32::try_from(data.len()).is_ok(), "block larger than 4 GiB");
+    // SAFETY: input and output are valid for the given sizes; the algorithm handle is a pseudo handle.
     let st = unsafe {
         BCryptHash(
             BCRYPT_SHA256_ALG_HANDLE,
@@ -19,7 +19,7 @@ pub fn hex(data: &[u8]) -> String {
             32,
         )
     };
-    assert!(st >= 0, "BCryptHash falhou: {st:#x}");
+    assert!(st >= 0, "BCryptHash failed: {st:#x}");
     output.iter().map(|b| format!("{b:02x}")).collect()
 }
 

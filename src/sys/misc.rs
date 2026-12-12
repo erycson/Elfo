@@ -1,4 +1,4 @@
-//! eventfd, timerfd, memfd, pidfd, splice e outras syscalls miúdas.
+//! eventfd, timerfd, memfd, pidfd, splice and other small syscalls.
 
 use super::errno::*;
 use crate::files::{self, O_CLOEXEC, O_NONBLOCK, Object, Stat, ops};
@@ -25,7 +25,7 @@ pub fn eventfd(initial: u64, flags: u64) -> i64 {
     install(o, flags & O_CLOEXEC != 0)
 }
 
-/// A fila POSIX aberta em `fd`.
+/// The POSIX queue opened on `fd`.
 fn queue_of(fd: u64) -> Result<Arc<Object>, i64> {
     files::object(fd)
         .filter(|o| o.queue_mq().is_some())
@@ -33,7 +33,7 @@ fn queue_of(fd: u64) -> Result<Arc<Object>, i64> {
 }
 
 pub fn mq_open(name: u64, oflag: u64, attr: u64) -> i64 {
-    // SAFETY: nome C do convidado.
+    // SAFETY: the guest's C name.
     let n = unsafe { mem::cstr(name, 256) };
     let nb = oflag & O_NONBLOCK != 0;
     crate::sysv::mq_open(&n, oflag, attr).map_or_else(
@@ -43,7 +43,7 @@ pub fn mq_open(name: u64, oflag: u64, attr: u64) -> i64 {
 }
 
 pub fn mq_unlink(name: u64) -> i64 {
-    // SAFETY: nome C do convidado.
+    // SAFETY: the guest's C name.
     crate::sysv::mq_unlink(&unsafe { mem::cstr(name, 256) })
 }
 
@@ -145,12 +145,12 @@ pub fn timerfd_create(clock: u64, flags: u64) -> i64 {
     )
 }
 
-/// Um `struct itimerspec`: (intervalo, valor) em ns.
+/// A `struct itimerspec`: (interval, value) in ns.
 fn read_itimerspec(ptr: u64) -> Result<(u64, u64), i64> {
     if ptr == 0 {
         return Err(-EFAULT);
     }
-    // SAFETY: struct de 4 longs do convidado.
+    // SAFETY: the guest's struct of 4 longs.
     let v: [u64; 4] = std::array::from_fn(|i| unsafe { mem::read(ptr + 8 * i as u64, 8) });
     if v[1] >= NS || v[3] >= NS || (v[0] as i64) < 0 || (v[2] as i64) < 0 {
         return Err(-EINVAL);
@@ -164,7 +164,7 @@ fn write_itimerspec(ptr: u64, (interval, value): (u64, u64)) {
         .into_iter()
         .enumerate()
     {
-        // SAFETY: struct de 4 longs do convidado.
+        // SAFETY: the guest's struct of 4 longs.
         unsafe { mem::write(ptr + 8 * i as u64, 8, x) };
     }
 }
@@ -202,7 +202,7 @@ pub fn timerfd_gettime(fd: u64, ptr: u64) -> i64 {
 pub fn memfd_create(name: u64, flags: u64) -> i64 {
     const CLOEXEC: u64 = 1;
     const ALLOW_SEALING: u64 = 2;
-    // HUGETLB não muda o que o programa vê.
+    // HUGETLB does not change what the program sees.
     if flags & !(CLOEXEC | ALLOW_SEALING | 4 | (0x3f << 26)) != 0 {
         return -EINVAL;
     }
@@ -236,7 +236,7 @@ pub fn pidfd_send_signal(fd: u64, signal: u64) -> i64 {
     pid_of(fd).map_or_else(|e| e, |p| signals::kill(u64::from(tree::virt(p)), signal))
 }
 
-/// waitid, com `P_PIDFD`.
+/// waitid, with `P_PIDFD`.
 pub fn waitid(kind: u64, id: u64, info: u64, options: u64, rusage: u64) -> i64 {
     const P_PID: u64 = 1;
     const P_PIDFD: u64 = 3;
@@ -271,10 +271,10 @@ pub fn openat2(dirfd: u64, path: u64, how: u64, size: u64) -> i64 {
     if how == 0 || size < 24 {
         return -EINVAL;
     }
-    // SAFETY: struct open_how do convidado.
+    // SAFETY: the guest's struct open_how.
     let [flags, mode, resolve] =
         std::array::from_fn(|i| unsafe { mem::read(how + 8 * i as u64, 8) });
-    // Sem as restrições de resolução, quem pede cai no openat.
+    // Without the resolution restrictions, the caller falls back to openat.
     if resolve != 0 {
         return -ENOSYS;
     }
@@ -306,7 +306,7 @@ pub fn statx(dirfd: u64, path: u64, flags: u64, buf: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    // SAFETY: struct statx de 256 bytes do convidado.
+    // SAFETY: the guest's 256-byte struct statx.
     let d = unsafe { mem::slice_mut(buf, 256) };
     d.fill(0);
     let mut put = |off: usize, v: &[u8]| d[off..off + v.len()].copy_from_slice(v);
@@ -323,14 +323,14 @@ pub fn statx(dirfd: u64, path: u64, flags: u64, buf: u64) -> i64 {
         put(off, &t.seg.to_le_bytes());
         put(off + 8, &(t.nano as u32).to_le_bytes());
     }
-    // st_rdev no formato do Linux (major:minor).
+    // st_rdev in the Linux format (major:minor).
     put(128, &((s.rdev >> 8) as u32 & 0xfff).to_le_bytes());
     put(132, &(s.rdev as u32 & 0xff).to_le_bytes());
     put(140, &(s.dev.max(1) as u32).to_le_bytes());
     0
 }
 
-/// splice(fd_in, off_in, fd_out, off_out, len, flags): um bloco por chamada, como o Linux pode.
+/// splice(fd_in, off_in, fd_out, off_out, len, flags): one block per call, as Linux may do.
 pub fn splice(a: [u64; 6]) -> i64 {
     const NONBLOCK: u64 = 2;
     let [enter, off_in, leave, off_out, len, flags] = a;
@@ -338,7 +338,7 @@ pub fn splice(a: [u64; 6]) -> i64 {
     if buf.is_empty() {
         return 0;
     }
-    // SAFETY: loff_t do convidado, quando não nulo.
+    // SAFETY: the guest's loff_t, when not null.
     let read_off = |p: u64| (p != 0).then(|| unsafe { mem::read(p, 8) });
     let (pi, po) = (read_off(off_in), read_off(off_out));
     let n = match pi {
@@ -373,14 +373,14 @@ pub fn splice(a: [u64; 6]) -> i64 {
     }
     for (p, before) in [(off_in, pi), (off_out, po)] {
         if let Some(o) = before {
-            // SAFETY: mesmo loff_t.
+            // SAFETY: the same loff_t.
             unsafe { mem::write(p, 8, o + done as u64) };
         }
     }
     done as i64
 }
 
-/// process_vm_readv/writev: no próprio processo ou noutro da árvore.
+/// process_vm_readv/writev: on the process itself or on another one in the tree.
 pub fn process_vm(a: [u64; 6], write: bool) -> i64 {
     let [pid, local, n_local, remote, n_remote, flags] = a;
     if flags != 0 || n_local > 1024 || n_remote > 1024 {
@@ -395,7 +395,7 @@ pub fn process_vm(a: [u64; 6], write: bool) -> i64 {
     let iov = |p: u64, n: u64| -> Vec<(u64, usize)> {
         (0..n)
             .map(|i| {
-                // SAFETY: vetor de iovec do convidado.
+                // SAFETY: the guest's iovec vector.
                 let (base, len) =
                     unsafe { (mem::read(p + 16 * i, 8), mem::read(p + 16 * i + 8, 8)) };
                 (base, len as usize)

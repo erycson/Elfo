@@ -1,11 +1,11 @@
-//! /proc virtual: entradas geradas na consulta a partir do estado real do processo, dos
-//! descritores abertos (files.rs) e da memória (mm.rs). Nada é guardado em disco.
+//! Virtual /proc: entries generated on lookup from the process's real state, the
+//! open descriptors (files.rs) and memory (mm.rs). Nothing is stored on disk.
 //!
-//! Árvore: /proc/{self,<pid>}/{cmdline,comm,cwd,environ,exe,fd/,maps,mountinfo,root,stat,status,task/}
-//! e /proc/{meminfo,cpuinfo,uptime}. As entradas do processo valem também para task/<pid>: o
-//! convidado tem uma thread só (threads reais chegam no degrau 9).
-//! Campos de `stat` que o loader não modela (pgrp, session, tty, falhas de página, tempos de
-//! filhos, sinais, etc.) saem em zero, como um processo sem essas informações.
+//! Tree: /proc/{self,<pid>}/{cmdline,comm,cwd,environ,exe,fd/,maps,mountinfo,root,stat,status,task/}
+//! and /proc/{meminfo,cpuinfo,uptime}. The process entries also apply to task/<pid>: the
+//! guest has a single thread (real threads arrive in step 9).
+//! `stat` fields the loader does not model (pgrp, session, tty, page faults, children's
+//! times, signals, etc.) come out as zero, like a process without that information.
 
 use crate::files::{DT_DIR, DT_LNK, DT_REG};
 use crate::threads;
@@ -21,21 +21,21 @@ use windows_sys::Win32::System::SystemInformation::{
     GetSystemTimeAsFileTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 
-/// Pseudo-handle do processo atual (-1) para as consultas NT.
+/// Pseudo-handle of the current process (-1) for NT queries.
 const CURRENT_PROCESS: HANDLE = -1isize as HANDLE;
-/// Tamanho de página do convidado (x86-64 Linux).
+/// Guest page size (x86-64 Linux).
 const PAGE: u64 = 4096;
-/// Unidades de tempo de /proc/<pid>/stat: USER_HZ = 100, ou seja 10 ms por tick.
+/// Time units in /proc/<pid>/stat: USER_HZ = 100, that is 10 ms per tick.
 const USER_HZ_100NS: i64 = 100_000;
-/// Campos de /proc/<pid>/stat do Linux (até exit_code).
+/// Linux /proc/<pid>/stat fields (up to exit_code).
 const STAT_FIELDS: usize = 52;
-/// Tamanho máximo do nome de processo em /proc (TASK_COMM_LEN - 1).
+/// Maximum process name size in /proc (TASK_COMM_LEN - 1).
 const COMM_MAX: usize = 15;
 
 struct Process {
-    /// Bytes do executável, para ler /proc/self/exe.
+    /// Executable bytes, for reading /proc/self/exe.
     exe: Vec<u8>,
-    /// Caminho dele no convidado.
+    /// Its path in the guest.
     path: String,
     guest_name: String,
     argv: Vec<String>,
@@ -45,10 +45,10 @@ struct Process {
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
 
 fn lock() -> MutexGuard<'static, Option<Process>> {
-    PROCESS.lock().expect("mutex de procfs envenenado")
+    PROCESS.lock().expect("procfs mutex poisoned")
 }
 
-/// Registra o executável, o nome, o argv e o envp do convidado (na carga e a cada execve).
+/// Registers the guest's executable, name, argv and envp (at load and on each execve).
 pub fn set_process(
     exe: Vec<u8>,
     path: String,
@@ -57,7 +57,7 @@ pub fn set_process(
     envp: Vec<String>,
 ) {
     let mut g = lock();
-    // execve de /proc/self/exe: o caminho continua sendo o do executável.
+    // execve of /proc/self/exe: the path remains that of the executable.
     let path = match &*g {
         Some(p) if path.starts_with("/proc/") => p.path.clone(),
         _ => path,
@@ -71,24 +71,24 @@ pub fn set_process(
     });
 }
 
-/// Resultado de uma entrada de /proc.
+/// Result of a /proc entry.
 pub enum Entry {
-    /// Arquivo com o conteúdo gerado na consulta.
+    /// File with the contents generated on lookup.
     File(Vec<u8>),
-    /// Diretório: (nome, tipo `DT_*`) de cada entrada.
+    /// Directory: (name, `DT_*` type) of each entry.
     Dir(Vec<(String, u8)>),
-    /// Link cujo destino é um caminho do convidado (cwd, root).
+    /// Link whose target is a guest path (cwd, root).
     Link(String),
-    /// Link para um descritor aberto (/proc/<pid>/fd/N).
+    /// Link to an open descriptor (/proc/<pid>/fd/N).
     Fd(u64),
 }
 
-/// Pid real deste processo, em texto.
+/// Real pid of this process, as text.
 fn pid_text() -> String {
     crate::tree::my().to_string()
 }
 
-/// Componentes depois de "/proc". O pid real vira "self" no primeiro componente e em task/<pid>.
+/// Components after "/proc". The real pid becomes "self" in the first component and in task/<pid>.
 fn parts(guest: &str) -> Option<Vec<String>> {
     let rest = guest.strip_prefix("/proc")?.trim_start_matches('/');
     let mut v: Vec<String> = rest
@@ -102,13 +102,13 @@ fn parts(guest: &str) -> Option<Vec<String>> {
     {
         *first = "self".into();
     }
-    if v.len() >= 3 && v[0] == "self" && v[1] == "task" && e_thread(&v[2]) {
+    if v.len() >= 3 && v[0] == "self" && v[1] == "task" && is_thread(&v[2]) {
         v[2] = "self".into();
     }
     Some(v)
 }
 
-/// Tids das threads vivas; a líder (tid == pid) sempre aparece.
+/// Tids of the live threads; the leader (tid == pid) always shows up.
 fn tids() -> Vec<String> {
     let mut v: Vec<String> = threads::tids().iter().map(u32::to_string).collect();
     if v.is_empty() {
@@ -117,11 +117,11 @@ fn tids() -> Vec<String> {
     v
 }
 
-fn e_thread(t: &str) -> bool {
+fn is_thread(t: &str) -> bool {
     tids().iter().any(|x| x == t)
 }
 
-/// Consulta o nó de /proc para o caminho do convidado.
+/// Looks up the /proc node for the guest path.
 pub fn lookup(guest: &str) -> Option<Entry> {
     let p = parts(guest)?;
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
@@ -165,7 +165,7 @@ pub fn lookup(guest: &str) -> Option<Entry> {
     }
 }
 
-/// Destino de readlink para entradas que são links em /proc.
+/// Readlink target for entries that are links in /proc.
 pub fn link(guest: &str) -> Option<String> {
     let p = parts(guest)?;
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
@@ -184,7 +184,7 @@ pub fn link(guest: &str) -> Option<String> {
     }
 }
 
-/// Entradas de /proc na raiz: o próprio processo (self e pid), e os arquivos do sistema.
+/// /proc entries at the root: the process itself (self and pid), and the system files.
 fn root_entries() -> Vec<(String, u8)> {
     vec![
         ("self".into(), DT_LNK),
@@ -197,7 +197,7 @@ fn root_entries() -> Vec<(String, u8)> {
     ]
 }
 
-/// Entradas de /proc/self. `task` não se repete dentro de task/<tid>.
+/// /proc/self entries. `task` does not repeat inside task/<tid>.
 fn process_entries(leader: bool) -> Vec<(String, u8)> {
     let mut v: Vec<(String, u8)> = [
         "cmdline",
@@ -229,7 +229,7 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
     v
 }
 
-/// Nó dentro de /proc/self (ou de task/<pid>, sem `task`).
+/// Node inside /proc/self (or task/<pid>, without `task`).
 fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
     Some(match rest {
         [] => Entry::Dir(process_entries(true)),
@@ -270,16 +270,16 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
             Entry::Fd(n)
         }
         ["task"] => Entry::Dir(tids().into_iter().map(|t| (t, DT_DIR)).collect()),
-        // Toda thread mostra o mesmo processo.
-        ["task", t] if *t == "self" || e_thread(t) => Entry::Dir(process_entries(false)),
-        ["task", t, rest @ ..] if (*t == "self" || e_thread(t)) && !rest.is_empty() => {
+        // Every thread shows the same process.
+        ["task", t] if *t == "self" || is_thread(t) => Entry::Dir(process_entries(false)),
+        ["task", t, rest @ ..] if (*t == "self" || is_thread(t)) && !rest.is_empty() => {
             return process_node(proc_, rest);
         }
         _ => return None,
     })
 }
 
-/// Nome do processo como o Linux mostra em comm: primeiros 15 bytes do nome.
+/// Process name as Linux shows it in comm: the first 15 bytes of the name.
 fn comm(p: &Process) -> &str {
     let mut end = p.guest_name.len().min(COMM_MAX);
     while !p.guest_name.is_char_boundary(end) {
@@ -288,12 +288,12 @@ fn comm(p: &Process) -> &str {
     &p.guest_name[..end]
 }
 
-/// Consulta de estruturas NT do próprio processo. None se a consulta falhar.
+/// Query of NT structures of the process itself. None if the query fails.
 fn query<T>(class: i32) -> Option<T> {
-    // SAFETY: a struct é preenchida pela consulta; `len` é o tamanho exato de T.
+    // SAFETY: the struct is filled in by the query; `len` is the exact size of T.
     let mut v: T = unsafe { std::mem::zeroed() };
     let mut len = 0u32;
-    // SAFETY: ponteiro e tamanho da struct T; o NT escreve no máximo esse tamanho.
+    // SAFETY: pointer and size of struct T; the NT writes at most that size.
     let st = unsafe {
         NtQueryInformationProcess(
             CURRENT_PROCESS,
@@ -306,12 +306,12 @@ fn query<T>(class: i32) -> Option<T> {
     (st >= 0).then_some(v)
 }
 
-/// Instante de criação do processo (FILETIME) e tempos de CPU em unidades de 100 ns.
+/// Process creation time (FILETIME) and CPU times in units of 100 ns.
 fn times() -> Option<KERNEL_USER_TIMES> {
     query::<KERNEL_USER_TIMES>(ProcessTimes)
 }
 
-/// Pai pelo que a árvore do convidado diz (1 para o processo inicial ou órfão).
+/// Parent according to the guest's tree (1 for the initial or orphaned process).
 pub fn ppid() -> u32 {
     crate::tree::ppid(std::process::id())
 }
@@ -325,18 +325,18 @@ fn now_ft() -> i64 {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
     };
-    // SAFETY: ponteiro para FILETIME local.
+    // SAFETY: pointer to a local FILETIME.
     unsafe { GetSystemTimeAsFileTime(&mut ft) };
     ft_para_i64(ft)
 }
 
-/// Memória do processo: (memória virtual, memória residente) em bytes. None se a consulta falhar.
+/// Process memory: (virtual memory, resident memory) in bytes. None if the query fails.
 fn memory() -> Option<(u64, u64)> {
     let vm = query::<VM_COUNTERS_EX>(ProcessVmCounters)?;
     Some((vm.VirtualSize as u64, vm.WorkingSetSize as u64))
 }
 
-/// Conteúdo de /proc/self/status (sem tempos de CPU, que ficam em stat).
+/// Contents of /proc/self/status (without CPU times, which are in stat).
 fn status(p: &Process) -> String {
     let pid = pid_text();
     let (vsize, rss) = memory().unwrap_or((0, 0));
@@ -359,7 +359,7 @@ fn status(p: &Process) -> String {
     )
 }
 
-/// /proc/self/stat no formato do Linux (52 campos). Campos não modelados ficam em zero.
+/// /proc/self/stat in Linux format (52 fields). Unmodeled fields stay zero.
 fn stat(p: &Process) -> String {
     let mut f: Vec<String> = vec!["0".into(); STAT_FIELDS];
     let set = |f: &mut Vec<String>, n: usize, v: String| f[n - 1] = v;
@@ -382,14 +382,14 @@ fn stat(p: &Process) -> String {
         let ticks = |x: i64| (x / USER_HZ_100NS).to_string();
         set(&mut f, 14, ticks(t.UserTime));
         set(&mut f, 15, ticks(t.KernelTime));
-        // starttime: ticks desde o boot. Idade = agora - criação; boot = agora_ms - idade.
+        // starttime: ticks since boot. Age = now - creation; boot = now_ms - age.
         let age_ms = (now_ft() - t.CreateTime).max(0) / 10_000;
         let boot_ms = unsafe { GetTickCount64() } as i64 - age_ms;
         set(&mut f, 22, (boot_ms.max(0) / 10).to_string());
     }
-    set(&mut f, 18, "20".into()); // prioridade do nice 0 (PRI = 20 + nice)
-    set(&mut f, 19, "0".into()); // nice: processo normal
-    set(&mut f, 20, "1".into()); // uma thread
+    set(&mut f, 18, "20".into()); // priority for nice 0 (PRI = 20 + nice)
+    set(&mut f, 19, "0".into()); // nice: normal process
+    set(&mut f, 20, "1".into()); // one thread
     if let Some((vsize, rss)) = memory() {
         set(&mut f, 23, vsize.to_string());
         set(&mut f, 24, (rss / PAGE).to_string());
@@ -399,8 +399,8 @@ fn stat(p: &Process) -> String {
     s
 }
 
-/// /proc/self/mountinfo: a raiz do convidado (pasta do host), /proc e os prefixos em RAM
-/// (ELFO_TMPFS, com o mesmo comportamento de tmpfs). Os ids são atribuídos pelo loader.
+/// /proc/self/mountinfo: the guest root (host folder), /proc and the RAM prefixes
+/// (ELFO_TMPFS, with the same behavior as tmpfs). The ids are assigned by the loader.
 fn mountinfo() -> String {
     let root = files::guest_root_host();
     let mut lines = vec![
@@ -416,7 +416,7 @@ fn mountinfo() -> String {
     s
 }
 
-/// /proc/mounts: os mesmos pontos de montagem do mountinfo, no formato antigo.
+/// /proc/mounts: the same mount points as mountinfo, in the old format.
 fn mounts() -> String {
     let mut s = String::from("elfo / elfo rw 0 0\nproc /proc proc rw 0 0\n");
     for prefix in files::tmpfs_prefixes() {
@@ -430,7 +430,7 @@ fn meminfo() -> String {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..unsafe { std::mem::zeroed() }
     };
-    // SAFETY: m tem dwLength correto; a chamada só preenche a estrutura.
+    // SAFETY: m has the correct dwLength; the call only fills in the structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) };
     if ok == 0 {
         return String::new();
@@ -456,7 +456,7 @@ fn cpuinfo() -> String {
 }
 
 fn uptime() -> String {
-    // SAFETY: GetTickCount64 não tem pré-condições.
+    // SAFETY: GetTickCount64 has no preconditions.
     let ms = unsafe { GetTickCount64() };
     format!("{}.{:02} 0.00\n", ms / 1000, (ms % 1000) / 10)
 }
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn comm_truncates_at_fifteen_bytes() {
-        assert_eq!(comm(&process("programa-muito-longo")), "programa-muito-");
+        assert_eq!(comm(&process("very-long-program")), "very-long-progr");
         assert_eq!(comm(&process("ls")), "ls");
     }
 
@@ -503,7 +503,7 @@ mod tests {
         let p = process("ls");
         match process_node(&p, &["environ"]) {
             Some(Entry::File(v)) => assert_eq!(v, b"A=1\0"),
-            _ => panic!("environ deveria ser arquivo"),
+            _ => panic!("environ should be a file"),
         }
     }
 

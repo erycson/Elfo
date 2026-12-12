@@ -1,8 +1,8 @@
-//! Emulação de instruções com prefixo `fs:`. No Windows não dá para trocar a base de FS
-//! em modo usuário. A base do Linux fica no TEB do thread atual (`gs:[0x28]`, o campo
-//! ArbitraryUserPointer), então cada thread tem a sua. Os acessos absolutos `fs:[disp]` são
-//! reescritos para ler esse campo (ver rewrite.rs). O VEH só trata as formas que sobram.
-//! Emulados: mov, add, sub, and, or, xor, cmp e test (com flags). O resto gera erro explícito.
+//! Emulation of instructions with the `fs:` prefix. On Windows the FS base cannot be switched
+//! in user mode. The Linux base lives in the current thread's TEB (`gs:[0x28]`, the
+//! ArbitraryUserPointer field), so each thread has its own. Absolute `fs:[disp]` accesses are
+//! rewritten to read that field (see rewrite.rs). The VEH only handles the forms that remain.
+//! Emulated: mov, add, sub, and, or, xor, cmp and test (with flags). Anything else yields an explicit error.
 
 use crate::alu::{self, Op};
 use crate::mem;
@@ -11,26 +11,26 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use std::arch::asm;
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
-/// Deslocamento, dentro do TEB (gs:), do campo que guarda a base de fs do Linux.
+/// Offset, within the TEB (gs:), of the field that holds the Linux fs base.
 pub const TEB_FS_OFF: u32 = 0x28;
 
-/// Grava a base de fs do thread atual no TEB.
+/// Stores the current thread's fs base in the TEB.
 pub fn set_base(addr: u64) {
-    // SAFETY: gs aponta para o TEB do thread atual; ArbitraryUserPointer é reservado ao usuário.
+    // SAFETY: gs points to the current thread's TEB; ArbitraryUserPointer is reserved for the user.
     unsafe { asm!("mov qword ptr gs:[0x28], {}", in(reg) addr, options(nostack, preserves_flags)) };
 }
 
-/// Base de fs do thread atual (lida do TEB).
+/// The current thread's fs base (read from the TEB).
 pub fn base() -> u64 {
     let v: u64;
-    // SAFETY: leitura do mesmo campo do TEB que `set_base` grava.
+    // SAFETY: reads the same TEB field that `set_base` writes.
     unsafe {
         asm!("mov {}, qword ptr gs:[0x28]", out(reg) v, options(nostack, preserves_flags, readonly))
     };
     v
 }
 
-/// Executa `ins` (uma instrução com operando fs:) sobre o contexto.
+/// Executes `ins` (an instruction with an fs: operand) on the context.
 pub fn emulate(c: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     match ins.mnemonic() {
         Mnemonic::Mov => mov(c, ins),
@@ -42,7 +42,7 @@ pub fn emulate(c: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
         Mnemonic::Cmp => alu_op(c, ins, Op::Sub, false),
         Mnemonic::Test => alu_op(c, ins, Op::And, false),
         other => Err(format!(
-            "instrucao com prefixo fs: ainda nao emulada: {other:?}"
+            "instruction with fs: prefix not emulated yet: {other:?}"
         )),
     }
 }
@@ -50,7 +50,7 @@ pub fn emulate(c: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
 fn mov(c: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     if ins.op_count() != 2 {
         return Err(format!(
-            "mov fs: com {} operandos nao suportado",
+            "mov fs: with {} operands is not supported",
             ins.op_count()
         ));
     }
@@ -59,11 +59,11 @@ fn mov(c: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     write_operand(c, ins, 0, size, v)
 }
 
-/// Operação aritmética/lógica: dst = dst op src. `write` falso para cmp/test (só flags).
+/// Arithmetic/logic operation: dst = dst op src. `write` is false for cmp/test (flags only).
 fn alu_op(c: &mut CONTEXT, ins: &Instruction, op: Op, write: bool) -> Result<(), String> {
     if ins.op_count() != 2 {
         return Err(format!(
-            "{:?} com {} operandos nao suportado",
+            "{:?} with {} operands is not supported",
             ins.mnemonic(),
             ins.op_count()
         ));
@@ -79,7 +79,7 @@ fn alu_op(c: &mut CONTEXT, ins: &Instruction, op: Op, write: bool) -> Result<(),
     Ok(())
 }
 
-/// Tamanho em bytes do operando: o do registrador de destino, ou o da memória.
+/// Operand size in bytes: that of the destination register, or of the memory operand.
 fn operand_size(ins: &Instruction) -> usize {
     if ins.op0_kind() == OpKind::Register {
         ins.op0_register().size()
@@ -93,11 +93,11 @@ fn read_operand(c: &mut CONTEXT, ins: &Instruction, idx: u32, size: usize) -> Re
         OpKind::Register => regs::read(c, ins.op_register(idx)),
         OpKind::Memory => {
             let addr = effective_address(c, ins)?;
-            // SAFETY: endereço a partir da base fs emulada; o convidado deve apontar para memória válida.
+            // SAFETY: address derived from the emulated fs base; the guest must point to valid memory.
             Ok(unsafe { mem::read(addr, size) })
         }
         k if is_imm(k) => Ok(ins.immediate(idx)),
-        k => Err(format!("operando {k:?} nao suportado no acesso fs:")),
+        k => Err(format!("operand {k:?} is not supported in an fs: access")),
     }
 }
 
@@ -112,18 +112,20 @@ fn write_operand(
         OpKind::Register => regs::write(c, ins.op_register(idx), v),
         OpKind::Memory => {
             let addr = effective_address(c, ins)?;
-            // SAFETY: mesmo critério da leitura acima.
+            // SAFETY: same criterion as the read above.
             unsafe { mem::write(addr, size, v) };
             Ok(())
         }
-        k => Err(format!("destino {k:?} nao suportado no acesso fs:")),
+        k => Err(format!(
+            "destination {k:?} is not supported in an fs: access"
+        )),
     }
 }
 
-/// Endereço efetivo com a base fs emulada no lugar do segmento real.
+/// Effective address with the emulated fs base in place of the real segment.
 fn effective_address(c: &mut CONTEXT, ins: &Instruction) -> Result<u64, String> {
     if ins.memory_base() == Register::RIP {
-        return Err("acesso fs: relativo a RIP nao suportado".into());
+        return Err("RIP-relative fs: access is not supported".into());
     }
     let mut a = base();
     if ins.memory_base() != Register::None {
