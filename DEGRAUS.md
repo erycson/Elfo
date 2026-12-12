@@ -110,7 +110,7 @@ Status: `feito` (commitado), `pronto` (funciona e testado, sem commit), `em anda
 ### 5: feito
 - `src/sandbox.rs`, ativado por `ELFO_SANDBOX`. O loader se relança como filho suspenso e o põe num Job Object antes de rodar: limite de memória de 2 GB, um processo só, e `KILL_ON_JOB_CLOSE`.
 - **AppContainer é o padrão de `loader run <imagem>`** (`ELFO_SANDBOX=0` desliga o isolamento, `=1` só o Job). O perfil `elfo.guest` não tem capacidades. O filho é o loader inteiro (runtime e convidado no mesmo processo), lançado de uma cópia do exe na pasta do próprio perfil (`GetAppContainerFolderPath`), que o AppContainer já acessa: nenhuma ACL é alterada. A imagem entra por seção só de leitura sobre o arquivo e o Compose por seção anônima (`ELFO_PACOTE`), sem o filho abrir nada por caminho. Os volumes passam pelo broker (`src/hostfs.rs`, o processo pai fora do AppContainer): valida o caminho (absoluto, sem `..`, dentro das raízes dos volumes e do cache), abre e duplica o handle ao filho; depois disso `read`/`write` vão direto. Operações por caminho (criar, renomear, apagar, link, `stat`) viram RPC por pipes anônimos, um canal por processo (no `fork` o broker abre um canal novo antes do clone) e só entrega handle a processo do Job. As tabelas de permissões e inodes ficam na memória do convidado. `TEMP`/`TMP` do filho apontam para uma pasta por execução dentro do perfil.
-- PID do contêiner (1, 2, 3…) **não foi feito**: exige trocar o pid em `kill`, `waitpid`, `pidfd`, `/proc` e na tabela de sinais; o convidado vê o pid real do Windows (não é requisito).
+- **PID do contêiner:** o primeiro processo é o 1 (pai 0) e os filhos e threads recebem 2, 3… de um contador na tabela de processos (`src/arvore.rs`, volta em 4194304 como o `pid_max`). O Windows nunca aparece: `getpid`, `getppid`, `gettid`, o retorno de `fork`/`clone` e do `wait4`/`waitid`, `si_pid` dos sinais, `getpgid`/`getsid`, `/proc/self` (`stat`, `status`, `task`), `F_GETLK`, `SO_PEERCRED`, `pidfd`, `sysv` e `mq_notify` usam o número virtual, e `kill`, `tkill`, `setpgid`, `waitpid`, `pidfd_open` e `process_vm_readv` o traduzem de volta. Por dentro tudo continua com o pid real (a tabela guarda o par real e virtual num histórico de 4096 entradas, que sobrevive à morte do filho). Pgid e sid ficam guardados já virtuais. Um processo de outra execução do loader (outro contêiner) aparece como pid 0, como o Linux faz com outro namespace. Custo medido: 300 `fork`+`exec` levam 4,7 s antes e depois (≈15 ms cada), sem diferença fora do ruído; `getpid` é uma leitura atômica. Teste: `tests/pid.rs`.
 - Testes: `tests/sandbox.rs` (Job roda e devolve saída; propaga código de saída; `run` de imagem no AppContainer e com `ELFO_SANDBOX=0`); `tests/imagem.rs` roda tudo dentro do AppContainer.
 
 ### 6: feito (ganho pequeno, ver nota)
@@ -282,7 +282,7 @@ Regra daqui em diante: migrar para `Nt*` o que a medição mostrar lento (como f
 - A pilha de guest roda com o VEH no mesmo stack.
 - Arquivo mapeado não pode ser cortado por um processo de fora do loader enquanto a view existe (o Windows recusa a operação a quem tenta).
 - `ptrace` não existe (precisa de um protocolo de parada do tracee dentro do loader).
-- `mq_notify` com `SIGEV_THREAD` devolve `ENOSYS`; `unshare(CLONE_NEWPID | CLONE_NEWNET)` devolve `EPERM` (sem modelo de pid nem de rede por namespace).
+- `mq_notify` com `SIGEV_THREAD` devolve `ENOSYS`; `unshare(CLONE_NEWPID | CLONE_NEWNET)` devolve `EPERM` (o contêiner inteiro já é um namespace de pids; não há um segundo nível).
 - `connect` não bloqueante em processo filho, futex com herança de prioridade (PI) e `SIGSTOP` durante o corte de arquivo mapeado (EBUSY após 2 s) seguem abertos.
 
 
@@ -313,7 +313,7 @@ Leitura: em RAM, o Elfo fica na frente do Kiri em I/O. Em disco, o custo é o NT
 
 `src/sysv.rs`. Memória compartilhada (`shmget/shmat/shmdt/shmctl`), semáforos (`semget/semop/semtimedop/semctl`, com `SEM_UNDO` desfeito na saída) e filas de mensagens (`msgget/msgsnd/msgrcv/msgctl`), mais as filas POSIX (`mq_open/unlink/timedsend/timedreceive/notify/getsetattr`, que são descritores e entram no `poll`). O registro de chaves e todos os objetos ficam na memória comum da árvore; a memória compartilhada é um arquivo em RAM mapeado em cada processo (por isso `IPC_RMID` espera o último `shmdt` e `shm_nattch` conta processos). Quem espera (semáforo, `msgrcv`, `mq_receive`) acorda com `EIDRM` se o objeto some. `mq_notify` com `SIGEV_SIGNAL` e `SIGEV_NONE`; `SIGEV_THREAD` devolve `ENOSYS`.
 
-`sethostname`/`setdomainname` e `/proc/sys/kernel/{hostname,domainname,osrelease,ostype,version}`. `unshare`: `CLONE_NEWUTS` e `CLONE_NEWIPC` separam de verdade (nome do host próprio; chaves e ids de IPC próprios); `NEWNS`, `NEWUSER`, `NEWCGROUP`, `FS`, `FILES`, `SYSVSEM` são aceitos sem efeito visível; `NEWPID` e `NEWNET` dão `EPERM`. Testes: `tests/sysv.rs`.
+`sethostname`/`setdomainname` e `/proc/sys/kernel/{hostname,domainname,osrelease,ostype,version}`. `unshare`: `CLONE_NEWUTS` e `CLONE_NEWIPC` separam de verdade (nome do host próprio; chaves e ids de IPC próprios); `NEWNS`, `NEWUSER`, `NEWCGROUP`, `FS`, `FILES`, `SYSVSEM` são aceitos sem efeito visível; `NEWPID` e `NEWNET` dão `EPERM` (um segundo namespace de pids dentro do contêiner não existe). Testes: `tests/sysv.rs`.
 
 ## /proc: tipos de entrada
 

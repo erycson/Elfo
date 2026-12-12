@@ -219,7 +219,9 @@ pub fn pidfd_open(pid: u64, flags: u64) -> i64 {
     if flags & !O_NONBLOCK != 0 || pid as i32 <= 0 {
         return -EINVAL;
     }
-    let pid = pid as u32;
+    let Some(pid) = arvore::real(pid as u32) else {
+        return -ESRCH;
+    };
     if pid != std::process::id() && !arvore::pids().contains(&pid) {
         return -ESRCH;
     }
@@ -231,7 +233,7 @@ fn pid_de(fd: u64) -> Result<u32, i64> {
 }
 
 pub fn pidfd_send_signal(fd: u64, sinal: u64) -> i64 {
-    pid_de(fd).map_or_else(|e| e, |p| sinais::kill(u64::from(p), sinal))
+    pid_de(fd).map_or_else(|e| e, |p| sinais::kill(u64::from(arvore::virt(p)), sinal))
 }
 
 /// waitid, com `P_PIDFD`.
@@ -243,7 +245,7 @@ pub fn waitid(tipo: u64, id: u64, info: u64, opcoes: u64, rusage: u64) -> i64 {
     }
     pid_de(id).map_or_else(
         |e| e,
-        |p| processo::waitid(P_PID, u64::from(p), info, opcoes, rusage),
+        |p| processo::waitid(P_PID, u64::from(arvore::virt(p)), info, opcoes, rusage),
     )
 }
 
@@ -384,7 +386,9 @@ pub fn process_vm(a: [u64; 6], escreve: bool) -> i64 {
     if flags != 0 || n_local > 1024 || n_remoto > 1024 {
         return -EINVAL;
     }
-    let pid = pid as u32;
+    let Some(pid) = arvore::real(pid as u32) else {
+        return -ESRCH;
+    };
     if pid != std::process::id() && !arvore::pids().contains(&pid) {
         return -ESRCH;
     }

@@ -615,7 +615,7 @@ impl Soquete {
             }
             let pid = u32::from_le_bytes(end[4..8].try_into().expect("4 bytes"));
             self.pid_nl.store(
-                if pid == 0 { std::process::id() } else { pid },
+                if pid == 0 { arvore::meu() } else { pid },
                 Ordering::Relaxed,
             );
             return Ok(());
@@ -941,7 +941,7 @@ impl Soquete {
         if self.dominio == AF_NETLINK {
             let mut pid = self.pid_nl.load(Ordering::Relaxed);
             if pid == 0 {
-                pid = std::process::id();
+                pid = arvore::meu();
                 self.pid_nl.store(pid, Ordering::Relaxed);
             }
             trava(&self.fila_nl).extend(netlink::responde(dados, pid));
@@ -1200,7 +1200,11 @@ impl Soquete {
                 None,
             )
         };
-        if r == 0 { pid } else { std::process::id() }
+        if r == 0 {
+            arvore::virt(pid)
+        } else {
+            arvore::meu()
+        }
     }
 
     /// Bytes que uma leitura entrega sem esperar (FIONREAD).

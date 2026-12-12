@@ -84,7 +84,13 @@ impl Info {
         if falha {
             b[16..24].copy_from_slice(&self.valor.to_le_bytes());
         } else {
-            b[16..20].copy_from_slice(&self.pid.to_le_bytes());
+            // O id do temporizador (SI_TIMER, -2) não é um pid.
+            let id = if self.codigo == -2 {
+                self.pid
+            } else {
+                arvore::virt(self.pid)
+            };
+            b[16..20].copy_from_slice(&id.to_le_bytes());
             b[24..32].copy_from_slice(&self.valor.to_le_bytes());
         }
         b
@@ -502,7 +508,7 @@ pub fn sigqueue(pid: u64, tid: Option<u64>, sinal: u64, endereco: u64) -> i64 {
     }
     let info = info_do_convidado(sinal, endereco);
     // Códigos do kernel não podem ser forjados para outro processo.
-    if info.codigo >= 0 && pid as u32 != std::process::id() {
+    if info.codigo >= 0 && pid as u32 != arvore::meu() {
         return -EPERM;
     }
     match tid {
@@ -513,6 +519,6 @@ pub fn sigqueue(pid: u64, tid: Option<u64>, sinal: u64, endereco: u64) -> i64 {
             }
             None => -ESRCH,
         },
-        None => arvore::sinaliza(pid as u32, info),
+        None => arvore::real(pid as u32).map_or(-ESRCH, |r| arvore::sinaliza(r, info)),
     }
 }

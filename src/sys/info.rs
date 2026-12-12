@@ -287,11 +287,11 @@ pub fn sessao(pid: u64) -> i64 {
 }
 
 fn de_quem(pid: u64) -> Option<u32> {
-    Some(if pid as u32 == 0 {
-        std::process::id()
+    if pid as u32 == 0 {
+        Some(std::process::id())
     } else {
-        pid as u32
-    })
+        arvore::real(pid as u32)
+    }
 }
 
 /// syslog(type, buf, len): o loader não tem log de kernel.

@@ -1343,7 +1343,7 @@ fn registro(i: &sinais::Info, r: &mut [u8]) {
     if i.codigo == SI_TIMER {
         poe(24, &i.pid.to_le_bytes());
     } else {
-        poe(12, &i.pid.to_le_bytes());
+        poe(12, &crate::arvore::virt(i.pid).to_le_bytes());
     }
     if i.sinal == sinais::SIGCHLD {
         poe(40, &(i.valor as i32).to_le_bytes());
@@ -2013,7 +2013,7 @@ pub fn consulta_registro(fd: u64, f: &mut Flock, ofd: bool) -> i64 {
                     } else {
                         (c.fim - c.ini + 1) as i64
                     },
-                    pid: c.pid.map_or(-1, |p| p as i32),
+                    pid: c.pid.map_or(-1, |p| crate::arvore::virt(p) as i32),
                 };
             }
         }

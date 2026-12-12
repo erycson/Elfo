@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerf
 const RLIMIT_NOFILE: u64 = 7;
 const RLIMIT_STACK: u64 = 3;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetProcessTimes, GetThreadTimes,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes,
 };
 
 const ARCH_SET_FS: u64 = 0x1002;
@@ -79,8 +79,7 @@ pub fn prlimit64(resource: u64, new: u64, old: u64) -> i64 {
 }
 
 pub fn getpid() -> i64 {
-    // SAFETY: GetCurrentProcessId não tem pré-condições.
-    i64::from(unsafe { GetCurrentProcessId() })
+    i64::from(crate::arvore::meu())
 }
 
 /// Pai real (ver `procfs::ppid`): o pai do processo no Windows, ou 1 se já terminou.

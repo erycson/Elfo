@@ -7,7 +7,7 @@
 //! espera todas as outras saírem antes de clonar o processo; esperas bloqueantes saem do portão.
 
 use crate::sys::errno::{EAGAIN, EINVAL};
-use crate::{fsemu, mem, processo, sinais, trace};
+use crate::{arvore, fsemu, mem, processo, sinais, trace};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -46,6 +46,8 @@ unsafe extern "system" {
 pub struct Linha {
     /// Id da thread no Windows (0 = entrada livre).
     id: AtomicU32,
+    /// tid que o convidado vê (o da líder é o pid dela).
+    vtid: AtomicU32,
     lider: AtomicBool,
     evento: AtomicUsize,
     handle: AtomicUsize,
@@ -63,6 +65,7 @@ impl Linha {
     const fn nova() -> Linha {
         Linha {
             id: AtomicU32::new(0),
+            vtid: AtomicU32::new(0),
             lider: AtomicBool::new(false),
             evento: AtomicUsize::new(0),
             handle: AtomicUsize::new(0),
@@ -133,6 +136,8 @@ fn ocupa(i: usize, lider: bool) {
     l.handle.store(h as usize, SeqCst);
     l.evento.store(novo_evento(), SeqCst);
     l.lider.store(lider, SeqCst);
+    l.vtid
+        .store(if lider { 0 } else { arvore::novo_id() }, SeqCst);
     l.mascara.store(0, SeqCst);
     l.interrompida.store(false, SeqCst);
     l.dentro.store(false, SeqCst);
@@ -188,7 +193,7 @@ pub fn acorda_todas() {
 }
 
 fn pid() -> u32 {
-    std::process::id()
+    arvore::meu()
 }
 
 /// tid do Linux: o da líder é o pid.
@@ -196,7 +201,7 @@ fn tid_de(l: &Linha) -> u32 {
     if l.lider.load(SeqCst) {
         pid()
     } else {
-        l.id.load(SeqCst)
+        l.vtid.load(SeqCst)
     }
 }
 

@@ -206,7 +206,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
         }
         if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
             // SAFETY: int do convidado.
-            unsafe { mem::write(ctid, 4, u64::from(std::process::id())) };
+            unsafe { mem::write(ctid, 4, u64::from(arvore::meu())) };
         }
         pede_pilha(pilha);
         return 0;
@@ -238,6 +238,10 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     }
     // SAFETY: handles devolvidos ao pai.
     unsafe { CloseHandle(info.thread) };
+    let virtual_do_filho = match arvore::virt(info.pid as u32) {
+        0 => info.pid as u32,
+        v => v,
+    };
     vigia(info.processo, info.pid as u32);
     filhos().push(Filho {
         pid: info.pid as u32,
@@ -245,9 +249,9 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     });
     if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
         // SAFETY: int do convidado.
-        unsafe { mem::write(ptid, 4, info.pid as u64) };
+        unsafe { mem::write(ptid, 4, u64::from(virtual_do_filho)) };
     }
-    info.pid as i64
+    i64::from(virtual_do_filho)
 }
 
 /// Gera o SIGCHLD quando o filho terminar.
@@ -615,7 +619,7 @@ pub fn wait4(pid: u64, status: u64, opcoes: u64, rusage: u64) -> i64 {
     let eu = std::process::id();
     let serve = |p: u32| match alvo {
         -1 => true,
-        a if a > 0 => p == a as u32,
+        a if a > 0 => arvore::virt(p) == a as u32,
         // 0 é o próprio grupo; < -1, o grupo -pid. Sem registro (já morto) vale.
         a => {
             let g = if a == 0 {
@@ -646,7 +650,7 @@ pub fn wait4(pid: u64, status: u64, opcoes: u64, rusage: u64) -> i64 {
                 unsafe { mem::write(status, 4, u64::from(v)) };
             }
             grava_rusage(rusage, c.tempos);
-            i64::from(c.pid)
+            i64::from(arvore::virt(c.pid))
         }
         Ok(None) => 0,
         Err(e) => e,
@@ -724,7 +728,7 @@ pub fn waitid(tipo: u64, id: u64, info: u64, opcoes: u64, rusage: u64) -> i64 {
         return -EFAULT;
     }
     let serve = |p: u32| match tipo {
-        P_PID => p == id as u32,
+        P_PID => arvore::virt(p) == id as u32,
         P_PGID => arvore::grupo(p).is_none_or(|g| g == id as u32),
         _ => true,
     };

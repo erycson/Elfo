@@ -20,7 +20,6 @@ use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemTimeAsFileTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 /// Pseudo-handle do processo atual (-1) para as consultas NT.
 const CURRENT_PROCESS: HANDLE = -1isize as HANDLE;
@@ -86,8 +85,7 @@ pub enum Entry {
 
 /// Pid real deste processo, em texto.
 fn pid_text() -> String {
-    // SAFETY: GetCurrentProcessId não tem pré-condições.
-    unsafe { GetCurrentProcessId() }.to_string()
+    crate::arvore::meu().to_string()
 }
 
 /// Componentes depois de "/proc". O pid real vira "self" no primeiro componente e em task/<pid>.
@@ -360,6 +358,13 @@ fn stat(p: &Process) -> String {
     set(&mut f, 2, format!("({})", comm(p)));
     set(&mut f, 3, "R".into());
     set(&mut f, 4, ppid().to_string());
+    let eu = std::process::id();
+    set(&mut f, 5, crate::arvore::grupo(eu).unwrap_or(0).to_string());
+    set(
+        &mut f,
+        6,
+        crate::arvore::sessao(eu).unwrap_or(0).to_string(),
+    );
     if let Some(t) = times() {
         let ticks = |x: i64| (x / USER_HZ_100NS).to_string();
         set(&mut f, 14, ticks(t.UserTime));

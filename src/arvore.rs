@@ -22,6 +22,9 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::core::BOOL;
 
 const VAGAS: usize = 1024;
+const HISTORICO: usize = 4096;
+/// Como o `pid_max` do Linux: os pids virtuais dão a volta aqui.
+const PID_MAX: u32 = 4_194_304;
 const SI_USER: i32 = 0;
 const EVENT_MODIFY_STATE: u32 = 2;
 /// Bit de `parada`: voltou a rodar e o pai ainda não soube.
@@ -35,6 +38,8 @@ unsafe extern "system" {
 
 struct Vaga {
     pid: AtomicU32,
+    /// pid que o convidado enxerga (1 para o primeiro processo, 2, 3… para os filhos).
+    vpid: AtomicU32,
     ppid: AtomicU32,
     pgid: AtomicU32,
     sid: AtomicU32,
@@ -49,12 +54,19 @@ struct Vaga {
 #[repr(C)]
 struct Tabela {
     raiz: AtomicU32,
+    /// Último pid virtual distribuído (processos e threads).
+    proximo: AtomicU32,
+    /// Pares (pid real << 32 | pid virtual) dos processos que já nasceram, indexados pelo pid
+    /// virtual: sobrevive à vaga, para o pid de um filho já morto ainda ser traduzido.
+    historico: [AtomicU64; HISTORICO],
     vagas: [Vaga; VAGAS],
 }
 
 static TABELA: AtomicPtr<Tabela> = AtomicPtr::new(std::ptr::null_mut());
 static MINHA: AtomicUsize = AtomicUsize::new(0);
 static EVENTO: AtomicUsize = AtomicUsize::new(0);
+/// pid virtual deste processo (0 até a tabela existir).
+static MEU_VIRTUAL: AtomicU32 = AtomicU32::new(0);
 
 fn tabela() -> Option<&'static Tabela> {
     // SAFETY: view mapeada em `inicia`, nunca desfeita; só atômicos.
@@ -96,10 +108,61 @@ pub fn inicia() {
     t.raiz.store(eu(), SeqCst);
     let v = &t.vagas[0];
     v.pid.store(eu(), SeqCst);
+    v.vpid.store(1, SeqCst);
     v.ppid.store(1, SeqCst);
-    v.pgid.store(eu(), SeqCst);
-    v.sid.store(eu(), SeqCst);
+    v.pgid.store(1, SeqCst);
+    v.sid.store(1, SeqCst);
+    t.proximo.store(1, SeqCst);
+    registra(eu(), 1);
+    MEU_VIRTUAL.store(1, SeqCst);
     escuta();
+}
+
+/// Próximo pid (ou tid) virtual: o do processo que nasce ou o de uma thread nova.
+pub fn novo_id() -> u32 {
+    let Some(t) = tabela() else {
+        return eu();
+    };
+    let n = t.proximo.fetch_add(1, SeqCst).wrapping_add(1);
+    (n.wrapping_sub(2)) % (PID_MAX - 2) + 2
+}
+
+fn registra(real: u32, virt: u32) {
+    if let Some(t) = tabela() {
+        t.historico[virt as usize % HISTORICO]
+            .store(u64::from(real) << 32 | u64::from(virt), SeqCst);
+    }
+}
+
+/// O pid que o convidado vê para o processo Windows `real`; 0 se não é do convidado.
+pub fn virt(real: u32) -> u32 {
+    let Some(t) = tabela() else { return real };
+    if real == eu() {
+        return meu();
+    }
+    // Se o Windows reaproveitou o pid, vale o par mais novo.
+    t.historico
+        .iter()
+        .map(|h| h.load(SeqCst))
+        .filter(|&h| (h >> 32) as u32 == real)
+        .map(|h| h as u32)
+        .max()
+        .unwrap_or(0)
+}
+
+/// O processo Windows do pid `virt` que o convidado usa; `None` se nunca existiu.
+pub fn real(virt: u32) -> Option<u32> {
+    let Some(t) = tabela() else { return Some(virt) };
+    let h = t.historico[virt as usize % HISTORICO].load(SeqCst);
+    (virt != 0 && h as u32 == virt).then_some((h >> 32) as u32)
+}
+
+/// O pid deste processo, como o convidado o vê.
+pub fn meu() -> u32 {
+    match MEU_VIRTUAL.load(SeqCst) {
+        0 => eu(),
+        v => v,
+    }
 }
 
 /// Cria o evento do processo e a thread que traz os sinais dos outros; liga o console.
@@ -207,8 +270,12 @@ pub fn reserva() -> Option<usize> {
         t.vagas[i].pendentes.store(0, SeqCst);
         i
     };
+    let numera = |i: usize| {
+        t.vagas[i].vpid.store(novo_id(), SeqCst);
+        i
+    };
     if let Some(i) = t.vagas.iter().position(livre) {
-        return Some(limpa(i));
+        return Some(numera(limpa(i)));
     }
     for v in &t.vagas {
         let pid = v.pid.load(SeqCst);
@@ -216,7 +283,7 @@ pub fn reserva() -> Option<usize> {
             v.pid.store(0, SeqCst);
         }
     }
-    t.vagas.iter().position(livre).map(limpa)
+    t.vagas.iter().position(livre).map(limpa).map(numera)
 }
 
 /// Preenche a vaga do filho; pai e filho chamam, com os mesmos valores.
@@ -231,6 +298,7 @@ pub fn nasceu(i: usize, filho: u32, pai: u32) {
         v.parada.store(0, SeqCst);
         v.pid.store(filho, SeqCst);
     }
+    registra(filho, v.vpid.load(SeqCst));
 }
 
 pub fn desiste(i: usize) {
@@ -244,6 +312,9 @@ pub fn no_filho(i: usize) {
     // SAFETY: handle herdado do evento do pai.
     unsafe { CloseHandle(EVENTO.swap(0, SeqCst) as HANDLE) };
     MINHA.store(i, SeqCst);
+    if let Some(t) = tabela() {
+        MEU_VIRTUAL.store(t.vagas[i].vpid.load(SeqCst), SeqCst);
+    }
     escuta();
     // Sinais que chegaram antes de o evento existir.
     recebe();
@@ -277,10 +348,22 @@ pub fn pids() -> Vec<u32> {
     })
 }
 
-/// Pai do processo; 1 se ele já terminou.
-pub fn ppid(pid: u32) -> u32 {
+/// Pai do processo (real); 1 se ele já terminou.
+fn ppid_real(pid: u32) -> u32 {
     let p = vaga(pid).map_or(1, |v| v.ppid.load(SeqCst));
     if p != 1 && vaga(p).is_none() { 1 } else { p }
+}
+
+/// Pai do processo, no pid do convidado: 0 para o primeiro processo (que não tem pai dentro do
+/// contêiner) e 1 quando o pai já terminou.
+pub fn ppid(pid: u32) -> u32 {
+    if pid == raiz() {
+        return 0;
+    }
+    match ppid_real(pid) {
+        1 => 1,
+        p => virt(p).max(1),
+    }
 }
 
 pub fn grupo(pid: u32) -> Option<u32> {
@@ -293,10 +376,11 @@ pub fn sessao(pid: u32) -> Option<u32> {
 
 /// setpgid(pid, pgid): o próprio processo ou um filho.
 pub fn define_grupo(pid: u32, pgid: u32) -> i64 {
-    let pid = if pid == 0 { eu() } else { pid };
+    let pid = if pid == 0 { meu() } else { pid };
     let pgid = if pgid == 0 { pid } else { pgid };
-    let Some(v) = vaga(pid) else { return -ESRCH };
-    if pid != eu() && v.ppid.load(SeqCst) != eu() {
+    let Some(real) = real(pid) else { return -ESRCH };
+    let Some(v) = vaga(real) else { return -ESRCH };
+    if real != eu() && v.ppid.load(SeqCst) != eu() {
         return -ESRCH;
     }
     if v.sid.load(SeqCst) == pid {
@@ -308,14 +392,14 @@ pub fn define_grupo(pid: u32, pgid: u32) -> i64 {
 
 pub fn nova_sessao() -> i64 {
     let Some(v) = vaga(eu()) else {
-        return i64::from(eu());
+        return i64::from(meu());
     };
-    if v.pgid.load(SeqCst) == eu() {
+    if v.pgid.load(SeqCst) == meu() {
         return -EPERM;
     }
-    v.pgid.store(eu(), SeqCst);
-    v.sid.store(eu(), SeqCst);
-    i64::from(eu())
+    v.pgid.store(meu(), SeqCst);
+    v.sid.store(meu(), SeqCst);
+    i64::from(meu())
 }
 
 /// Parada (SIGSTOP e afins) do próprio processo ou de outro: o pai é avisado e o processo
@@ -439,7 +523,7 @@ pub fn sinaliza(pid: u32, info: Info) -> i64 {
 pub fn kill(pid: i32, sinal: u32) -> i64 {
     let info = Info::novo(sinal, SI_USER, eu());
     if pid > 0 {
-        return sinaliza(pid as u32, info);
+        return real(pid as u32).map_or(-ESRCH, |r| sinaliza(r, info));
     }
     let mut alvos = pids();
     if pid == -1 {

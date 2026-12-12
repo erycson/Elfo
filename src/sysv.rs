@@ -531,7 +531,7 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             e.ctime = agora();
             0
         }
-        11 => item(s).map_or_else(|e| e, |x| i64::from(x.pid)),
+        11 => item(s).map_or_else(|e| e, |x| i64::from(crate::arvore::virt(x.pid))),
         12 => item(s).map_or_else(|e| e, |x| i64::from(x.val)),
         14 => item(s).map_or_else(|e| e, |x| i64::from(x.ncnt)),
         15 => item(s).map_or_else(|e| e, |x| i64::from(x.zcnt)),
@@ -776,8 +776,8 @@ pub fn msgctl(id: u64, cmd: u64, buf: u64) -> i64 {
             escreve_u64(p, 72, f.bytes);
             escreve_u64(p, 80, f.msgs.len() as u64);
             escreve_u64(p, 88, f.qbytes);
-            escreve_u32(p, 96, f.lspid);
-            escreve_u32(p, 100, f.lrpid);
+            escreve_u32(p, 96, crate::arvore::virt(f.lspid));
+            escreve_u32(p, 100, crate::arvore::virt(f.lrpid));
             0
         }
         IPC_SET => {
@@ -953,7 +953,7 @@ fn avisa(m: &mut Mq) {
     m.avisa_pid = 0;
     m.avisa_sinal = 0;
     if sinal != 0 {
-        crate::arvore::kill(pid as i32, sinal);
+        crate::arvore::kill(crate::arvore::virt(pid) as i32, sinal);
     }
 }
 
