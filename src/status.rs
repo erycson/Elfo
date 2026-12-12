@@ -337,11 +337,18 @@ pub fn write_health(status: &str, streak: u32, last_exit: i32) {
     let Some(id) = current_id() else {
         return;
     };
+    let path = ctl_dir().join(format!("elfo-health-{id}"));
+    if read_fields(&path).get("health").map(String::as_str) != Some(status) {
+        let name = read_fields(&file(id)).get("name").cloned();
+        if let Some(n) = name.filter(|n| crate::containers::exists(n)) {
+            crate::resources::container_event(&n, &format!("health_status: {status}"));
+        }
+    }
     let mut f = Fields::new();
     f.insert("health".into(), status.to_string());
     f.insert("failing_streak".into(), streak.to_string());
     f.insert("last_exit".into(), last_exit.to_string());
-    write_fields(&ctl_dir().join(format!("elfo-health-{id}")), &f);
+    write_fields(&path, &f);
 }
 
 /// The signal the `stop` command left in the control file (a number); consumed here.

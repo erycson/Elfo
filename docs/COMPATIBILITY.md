@@ -109,5 +109,4 @@ Volumes, networks, system
 ## Open items
 
 - Dockerfile: `ONBUILD` effect, `.dockerignore` completeness (negations, `**`), parser directives, `COPY --parents`, `STOPSIGNAL` taking effect at stop, copy-up of image content into a new named volume.
-- Events not yet emitted by every command (kill, stop, restart, pause/unpause, rename, update, copy, commit, export, top, attach, exec_*, health_status, image pull/tag/delete/save/load).
 - Audit of every `run`/`create` flag against `docker run --help`.

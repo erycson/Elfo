@@ -261,6 +261,44 @@ fn stop_one(n: &str, grace: Option<u64>, signal: Option<u32>) {
     }
 }
 
+/// The container an argument list talks about: the first argument (or `name:path`) that names one.
+pub fn container_in(args: &[String]) -> Option<String> {
+    args.iter()
+        .filter(|a| !a.starts_with('-'))
+        .find_map(|a| c::resolve(a.split(':').next().unwrap_or(a)))
+}
+
+/// An event of the container (`attach`, `top`, `copy`, `export`, `exec_*`...), as Docker emits.
+pub fn announce(name: Option<&str>, action: &str) {
+    announce_with(name, action, &[]);
+}
+
+pub fn announce_with(name: Option<&str>, action: &str, extra: &[(&str, &str)]) {
+    let Some(n) = name else { return };
+    let st = c::read(n);
+    let mut attrs: Vec<(&str, &str)> = vec![
+        ("image", st.get("image").map_or("", String::as_str)),
+        ("name", n),
+    ];
+    attrs.extend_from_slice(extra);
+    crate::resources::emit(
+        "container",
+        action,
+        st.get("id").map_or("", String::as_str),
+        &attrs,
+    );
+}
+
+/// Runs a command and, if it ended well, emits its event on the container it touched.
+pub fn with_event(action: &str, args: &[String], f: fn(&[String]) -> i32) -> i32 {
+    let c = container_in(args);
+    let code = f(args);
+    if code == 0 {
+        announce(c.as_deref(), action);
+    }
+    code
+}
+
 pub fn stop(args: &[String]) -> i32 {
     let (flags, names) = split_flags(args, &["-t", "--time", "-s", "--signal"]);
     if let Err(e) = unknown(&flags, &["-t", "--time", "-s", "--signal"]) {
@@ -272,6 +310,7 @@ pub fn stop(args: &[String]) -> i32 {
     each(&names, |n| match c::resolve(n) {
         Some(r) => {
             stop_one(&r, grace, signal);
+            crate::resources::container_event(&r, "stop");
             Ok(())
         }
         // A running container without a record: the registry knows it by pid or name.
@@ -302,6 +341,19 @@ pub fn kill(args: &[String]) -> i32 {
         }
         .ok_or_else(|| format!("container {n} is not running"))?;
         status::signal_id(pid, signal);
+        if let Some(r) = c::resolve(n) {
+            let st = c::read(&r);
+            crate::resources::emit(
+                "container",
+                "kill",
+                st.get("id").map_or("", String::as_str),
+                &[
+                    ("image", st.get("image").map_or("", String::as_str)),
+                    ("name", r.as_str()),
+                    ("signal", signal.to_string().as_str()),
+                ],
+            );
+        }
         Ok(())
     })
 }
@@ -315,7 +367,9 @@ pub fn restart(args: &[String]) -> i32 {
     each(&names, |n| {
         let r = target(n)?;
         stop_one(&r, grace, None);
-        c::start(&r, true).map(|_| ())
+        c::start(&r, true)?;
+        crate::resources::container_event(&r, "restart");
+        Ok(())
     })
 }
 
@@ -385,6 +439,7 @@ pub fn pause(args: &[String], on: bool) -> i32 {
         } else {
             status::unset(pid, "paused");
         }
+        crate::resources::container_event(&r, if on { "pause" } else { "unpause" });
         Ok(())
     })
 }
@@ -404,7 +459,10 @@ pub fn rename(args: &[String]) -> i32 {
         return fail(format!("the container name \"{new}\" is already in use"));
     }
     match std::fs::rename(c::dir(&r), c::dir(new)) {
-        Ok(()) => 0,
+        Ok(()) => {
+            crate::resources::container_event(new, "rename");
+            0
+        }
         Err(e) => fail(e),
     }
 }
@@ -451,7 +509,9 @@ pub fn update(args: &[String]) -> i32 {
             &file,
             serde_json::to_string_pretty(&doc).unwrap_or_default(),
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        crate::resources::container_event(&r, "update");
+        Ok(())
     })
 }
 

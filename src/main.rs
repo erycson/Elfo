@@ -179,13 +179,31 @@ fn normalize(args: &mut Vec<String>) {
     args[0] = mapped;
 }
 
+/// Image events (`tag`, `delete`, `save`, `import`, `push`) after a command that went well.
+fn image_event(action: &str, a: &[String], f: fn(&[String]) -> i32) -> i32 {
+    let code = f(a);
+    if code == 0
+        && let Some(n) = a.iter().find(|x| !x.starts_with('-'))
+    {
+        resources::emit("image", action, n, &[("name", n.as_str())]);
+    }
+    code
+}
+
 fn engine_command(program: &str, a: &[String]) -> Option<i32> {
     Some(match program {
-        "exec" => engine::exec(a),
-        "attach" => engine::attach(a),
+        "exec" => {
+            let c = engine::container_in(a);
+            engine::announce(c.as_deref(), "exec_create");
+            engine::announce(c.as_deref(), "exec_start");
+            let code = engine::exec(a);
+            engine::announce_with(c.as_deref(), "exec_die", &[("exitCode", &code.to_string())]);
+            code
+        }
+        "attach" => engine::with_event("attach", a, engine::attach),
         "diff" => engine::diff(a),
-        "export" => engine::export(a),
-        "cp" => engine::cp(a),
+        "export" => engine::with_event("export", a, engine::export),
+        "cp" => engine::with_event("copy", a, engine::cp),
         "create" => engine::create(a),
         "start" => engine::start(a),
         "stop" => engine::stop(a),
@@ -198,7 +216,7 @@ fn engine_command(program: &str, a: &[String]) -> Option<i32> {
         "wait" => engine::wait(a),
         "pause" => engine::pause(a, true),
         "unpause" => engine::pause(a, false),
-        "top" => engine::top(a),
+        "top" => engine::with_event("top", a, engine::top),
         "stats" => engine::stats(a),
         "port" => engine::port(a),
         "rename" => engine::rename(a),
@@ -211,15 +229,15 @@ fn engine_command(program: &str, a: &[String]) -> Option<i32> {
         "info" => resources::info(a),
         "prune" => engine::prune(a),
         "images" => images::images(a),
-        "tag" => images::tag(a),
-        "rmi" => images::rmi(a),
-        "save" => images::save(a),
-        "import" => images::import(a),
+        "tag" => image_event("tag", a, images::tag),
+        "rmi" => image_event("delete", a, images::rmi),
+        "save" => image_event("save", a, images::save),
+        "import" => image_event("import", a, images::import),
         "history" => images::history(a),
-        "commit" => images::commit(a),
+        "commit" => engine::with_event("commit", a, images::commit),
         "login" => images::login(a),
         "logout" => images::logout(a),
-        "push" => images::push(a),
+        "push" => image_event("push", a, images::push),
         "search" => images::search(a),
         "image-inspect" => images::inspect(a),
         "image-prune" => images::prune(a),
@@ -253,6 +271,10 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
     };
     match r {
         Ok(names) => {
+            for n in &names {
+                let action = if cmd == "load" { "load" } else { "pull" };
+                resources::emit("image", action, n, &[("name", n.as_str())]);
+            }
             if !quiet {
                 names.iter().for_each(|n| {
                     if cmd == "load" {

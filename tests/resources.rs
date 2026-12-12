@@ -279,3 +279,40 @@ fn system_version_info_df_prune() {
     }
     assert!(ok(&home, &["ps", "-a", "-q"]).trim().is_empty());
 }
+
+#[test]
+fn lifecycle_events_like_docker() {
+    if !fixture("alpine/busybox").is_file() {
+        return;
+    }
+    let home = folder("home-ev");
+    image(&home, "bb:2");
+    ok(&home, &["tag", "bb:2", "bb:3"]);
+    ok(&home, &["create", "--name", "w", "bb:2", "sleep", "60"]);
+    ok(&home, &["start", "w"]);
+    ok(&home, &["pause", "w"]);
+    ok(&home, &["unpause", "w"]);
+    ok(&home, &["top", "w"]);
+    ok(&home, &["exec", "w", "/bin/busybox", "true"]);
+    ok(&home, &["update", "--restart", "no", "w"]);
+    ok(&home, &["kill", "w"]);
+    ok(&home, &["rename", "w", "w2"]);
+    ok(&home, &["rmi", "bb:3"]);
+    let ev = ok(&home, &["events", "--since", "1h", "--until", "0s"]);
+    for a in [
+        "container pause",
+        "container unpause",
+        "container top",
+        "container exec_create",
+        "container exec_start",
+        "container exec_die",
+        "container kill",
+        "container update",
+        "container rename",
+        "image tag",
+        "image delete",
+    ] {
+        assert!(ev.contains(a), "{a}\n{ev}");
+    }
+    ok(&home, &["rm", "-f", "w2"]);
+}
