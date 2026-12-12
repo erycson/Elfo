@@ -1,55 +1,55 @@
-# Arquivo em RAM: índice de segmentos
+# In-RAM file: segment index
 
-## Desenho
+## Design
 
-- O arquivo é um vetor de segmentos (`índice = offset / passo`). Posição vazia é buraco (zeros).
-- Cada segmento é uma seção de paginação de `passo` bytes, só reservada (`SEC_RESERVE`), com uma view do loader. A memória é cobrada por commit, conforme o arquivo cresce.
-- Crescer é commitar no segmento atual ou acrescentar um segmento. Nada é copiado.
-- `mmap(MAP_SHARED)` reserva um placeholder do tamanho pedido e põe nele uma view de cada segmento, lado a lado. Os segmentos nunca mudam, então o ponteiro do convidado continua válido.
-- Passo: `ELFO_CRESCE` = `kb:N`, `mb:N` ou `gb:N` (múltiplo de 64 KB; padrão `mb:2`).
+- The file is a vector of segments (`index = offset / step`). An empty slot is a hole (zeros).
+- Each segment is a paging section of `step` bytes, only reserved (`SEC_RESERVE`), with one loader view. Memory is charged by commit as the file grows.
+- Growing means committing in the current segment or appending a segment. Nothing is copied.
+- `mmap(MAP_SHARED)` reserves a placeholder of the requested size and places one view of each segment in it, side by side. Segments never move, so the guest pointer stays valid.
+- Step: `ELFO_CRESCE` = `kb:N`, `mb:N` or `gb:N` (multiple of 64 KB; default `mb:2`).
 
-## Devolução de memória
+## Giving memory back
 
-O commit de uma seção só volta quando ela é fechada, então a unidade de devolução é o segmento.
+A section's commit is only returned when it is closed, so the unit of release is the segment.
 
-| O convidado faz | O loader faz |
+| The guest does | The loader does |
 |---|---|
-| `unlink` + último `close`/`munmap` | fecha as seções |
-| `munmap` com o arquivo ainda existindo | mantém os dados, como o tmpfs |
-| `ftruncate` que encolhe | solta os segmentos além do fim, mesmo mapeados; o do corte é refeito só com o começo (cópia de até um passo) |
-| arquivo volta a crescer | segmento novo no mesmo endereço, com o `mprotect`/`munmap` já pedido |
-| `fallocate(PUNCH_HOLE)` | solta segmentos inteiros; nas bordas, zera e marca `MEM_RESET` |
-| `madvise(DONTNEED)` em anônimo ou heap | devolve as páginas; a próxima leitura vê zeros |
-| `madvise(FREE)` / `madvise(REMOVE)` | `MEM_RESET` / fura o arquivo em RAM |
+| `unlink` + last `close`/`munmap` | closes the sections |
+| `munmap` while the file still exists | keeps the data, like tmpfs |
+| `ftruncate` that shrinks | drops the segments past the end, even if mapped; the cut segment is rebuilt with only its beginning (a copy of up to one step) |
+| file grows again | new segment at the same address, with the `mprotect`/`munmap` already requested |
+| `fallocate(PUNCH_HOLE)` | drops whole segments; at the edges, zeroes and marks `MEM_RESET` |
+| `madvise(DONTNEED)` on anonymous memory or heap | returns the pages; the next read sees zeros |
+| `madvise(FREE)` / `madvise(REMOVE)` | `MEM_RESET` / punches a hole in the in-RAM file |
 
-Medido com arquivos e blocos de 256 MB: depois de cada uma dessas operações o working set do loader volta de 262 MB para 6 MB.
+Measured with 256 MB files and blocks: after each of these operations the loader's working set drops from 262 MB back to 6 MB.
 
-## Escolha do passo padrão
+## Choosing the default step
 
-Build release, mediana de 5 rodadas (`mb:8` era o padrão anterior). Tempos em ms.
+Release build, median of 5 runs (`mb:8` was the previous default). Times in ms.
 
-| Cenário | `kb:64` | `kb:256` | `mb:1` | `mb:2` | `mb:4` | `mb:8` | `mb:16` | `mb:64` |
+| Scenario | `kb:64` | `kb:256` | `mb:1` | `mb:2` | `mb:4` | `mb:8` | `mb:16` | `mb:64` |
 |---|---|---|---|---|---|---|---|---|
-| 2000 arquivos de 10 bytes | 22 | 24 | 27 | 28 | 28 | 27 | 28 | 29 |
-| 500 arquivos de 300 KB | 57 | 54 | 53 | 55 | 54 | 54 | 53 | 53 |
-| escrita de 256 MB em 4 KB | 182 | 153 | 147 | 147 | 144 | 144 | 142 | 144 |
-| 64 MB escritos com `mmap` aberto | 158 | 74 | 54 | 48 | 46 | 45 | 44 | 44 |
-| `ftruncate` + escrita pelo mapa, 128 MB | 40 | 32 | 30 | 29 | 30 | 29 | 29 | 29 |
-| 200 ciclos de 3 MB e corte a 100 KB | 257 | 238 | 227 | 229 | 226 | 223 | 225 | 223 |
-| 50 `mmap`/`munmap` de 256 MB | 754 | 177 | 45 | 23 | 12 | 6 | 4 | 1 |
-| 2 milhões de leituras aleatórias no mapa | 65 | 60 | 58 | 56 | 55 | 55 | 54 | 54 |
+| 2000 files of 10 bytes | 22 | 24 | 27 | 28 | 28 | 27 | 28 | 29 |
+| 500 files of 300 KB | 57 | 54 | 53 | 55 | 54 | 54 | 53 | 53 |
+| 256 MB written in 4 KB chunks | 182 | 153 | 147 | 147 | 144 | 144 | 142 | 144 |
+| 64 MB written with `mmap` open | 158 | 74 | 54 | 48 | 46 | 45 | 44 | 44 |
+| `ftruncate` + write through the map, 128 MB | 40 | 32 | 30 | 29 | 30 | 29 | 29 | 29 |
+| 200 cycles of 3 MB and a cut at 100 KB | 257 | 238 | 227 | 229 | 226 | 223 | 225 | 223 |
+| 50 `mmap`/`munmap` of 256 MB | 754 | 177 | 45 | 23 | 12 | 6 | 4 | 1 |
+| 2 million random reads through the map | 65 | 60 | 58 | 56 | 55 | 55 | 54 | 54 |
 
-O kernel cobra a estrutura de cada seção reservada, cerca de passo/256 por arquivo: 8 KB com `mb:2`, 32 KB com `mb:8`, 4 MB com `gb:1`.
+The kernel charges for the structure of each reserved section, about step/256 per file: 8 KB with `mb:2`, 32 KB with `mb:8`, 4 MB with `gb:1`.
 
-**Padrão `mb:2`:** o menor passo em que a escrita e o crescimento ficam a até 10% do melhor. Só mapear um arquivo grande repetidamente ainda ganha com passo maior (uma view por segmento: 0,46 ms por `mmap` de 256 MB, contra 0,12 ms com `mb:8`); quem fizer isso pode subir o `ELFO_CRESCE`.
+**Default `mb:2`:** the smallest step at which writing and growing stay within 10% of the best. Only repeatedly mapping a large file still gains from a larger step (one view per segment: 0.46 ms per 256 MB `mmap`, against 0.12 ms with `mb:8`); anyone doing that can raise `ELFO_CRESCE`.
 
-## Diferenças em relação ao Linux
+## Differences from Linux
 
-Acesso além do fim do arquivo, a um trecho removido por `munmap` ou escrita em mapa só de leitura derruba o processo, como a falha de memória no Linux. O loader não entrega `SIGBUS`/`SIGSEGV` a um tratador do convidado.
+Access past the end of the file, to a range removed by `munmap`, or a write to a read-only mapping kills the process, like a memory fault on Linux. The loader does not deliver `SIGBUS`/`SIGSEGV` to a guest handler.
 
-- `munmap` de parte do mapeamento libera o endereço página por página; os dados continuam no arquivo, como no tmpfs.
-- Limite de 4 milhões de segmentos por arquivo (8 TB com `mb:2`).
+- `munmap` of part of the mapping releases the address page by page; the data stays in the file, like tmpfs.
+- Limit of 4 million segments per file (8 TB with `mb:2`).
 
-## Fora desta mudança
+## Out of scope for this change
 
-- Vários processos sobre o mesmo arquivo dependem dos degraus 9 e 11.
+- Several processes over the same file depend on steps 9 and 11.

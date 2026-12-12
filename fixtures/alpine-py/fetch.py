@@ -1,7 +1,7 @@
-"""Baixa python3 3.12.16 e as bibliotecas que ele exige do Alpine v3.21 (x86_64) para fixtures/alpine-py.
+"""Downloads python3 3.12.16 and the libraries it needs from Alpine v3.21 (x86_64) into fixtures/alpine-py.
 
-Os pacotes usam links simbólicos; o tar do Windows não os cria sem privilégio, então cada link
-é materializado como cópia do alvo. Os binários não vão para o git (ver .gitignore).
+The packages use symbolic links; Windows tar cannot create them without privilege, so each link
+is materialized as a copy of its target. The binaries are not committed to git (see .gitignore).
 """
 import io
 import os
@@ -10,7 +10,7 @@ import tarfile
 import urllib.request
 
 BASE = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64"
-PACOTES = [
+PACKAGES = [
     "musl-1.2.5-r12.apk",
     "python3-3.12.16-r0.apk",
     "libssl3-3.3.7-r2.apk",
@@ -29,44 +29,44 @@ PACOTES = [
     "zlib-1.4-r0.apk",
     "libuuid-2.40.4-r1.apk",
 ]
-DESTINO = os.path.dirname(os.path.abspath(__file__))
+DEST = os.path.dirname(os.path.abspath(__file__))
 
 
-def extrair(dados, destino):
-    with tarfile.open(fileobj=io.BytesIO(dados), mode="r:gz") as tf:
-        membros = tf.getmembers()
-        por_nome = {m.name: m for m in membros}
-        for m in membros:
+def extrair(data, dest):
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        members = tf.getmembers()
+        by_name = {m.name: m for m in members}
+        for m in members:
             if m.name.startswith("."):
-                continue  # metadados do apk (.PKGINFO, .SIGN...)
-            alvo = os.path.join(destino, m.name)
+                continue  # apk metadata (.PKGINFO, .SIGN...)
+            target = os.path.join(dest, m.name)
             if m.isdir():
-                os.makedirs(alvo, exist_ok=True)
+                os.makedirs(target, exist_ok=True)
                 continue
-            os.makedirs(os.path.dirname(alvo), exist_ok=True)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
             if m.issym() or m.islnk():
-                origem = posixpath.normpath(posixpath.join(posixpath.dirname(m.name), m.linkname))
+                source = posixpath.normpath(posixpath.join(posixpath.dirname(m.name), m.linkname))
                 if m.islnk():
-                    origem = m.linkname
-                fonte = por_nome.get(origem)
-                if fonte is None or not fonte.isfile():
+                    source = m.linkname
+                src_member = by_name.get(source)
+                if src_member is None or not src_member.isfile():
                     continue
-                conteudo = tf.extractfile(fonte).read()
+                content = tf.extractfile(src_member).read()
             elif m.isfile():
-                conteudo = tf.extractfile(m).read()
+                content = tf.extractfile(m).read()
             else:
                 continue
-            with open(alvo, "wb") as out:
-                out.write(conteudo)
-            os.chmod(alvo, 0o755 if (m.mode & 0o111) else 0o644)
+            with open(target, "wb") as out:
+                out.write(content)
+            os.chmod(target, 0o755 if (m.mode & 0o111) else 0o644)
 
 
 def main():
-    for pkg in PACOTES:
-        print("baixando", pkg)
+    for pkg in PACKAGES:
+        print("downloading", pkg)
         with urllib.request.urlopen(f"{BASE}/{pkg}") as r:
-            extrair(r.read(), DESTINO)
-    print("pronto:", DESTINO)
+            extrair(r.read(), DEST)
+    print("done:", DEST)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
-# Baixa o busybox estático do Alpine (pacote apk) e extrai bin/busybox.static como fixtures/alpine/busybox.
-# O binário não vai para o git (ver .gitignore).
+# Downloads Alpine's static busybox (apk package) and extracts bin/busybox.static as fixtures/alpine/busybox.
+# The binary is not committed to git (see .gitignore).
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $pkg = 'busybox-static-1.37.0-r15.apk'

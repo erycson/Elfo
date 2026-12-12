@@ -1,29 +1,29 @@
-# Elfo: instruções do projeto
+# Elfo: project instructions
 
-Loader em Rust que executa binários Linux x86-64 no Windows, traduzindo syscalls (int3 + VEH).
-Responder ao usuário sempre em português.
+Rust loader that runs Linux x86-64 binaries on Windows, translating syscalls (int3 + VEH).
+Always answer the user in Portuguese.
 
-## Regras de trabalho
+## Working rules
 
-- **Simular internamente o que o Windows não tem:** mmap, /proc, fork, sinais, etc. A RAM controla a simulação, mas os dados ficam em arquivos com o mesmo comportamento. Escrita em arquivo do convidado grava no disco de verdade. Um `MAP_SHARED` com escrita grava de volta no arquivo (munmap, msync, saída).
-- **Sem pontas soltas:** quando um degrau ou tarefa termina, testar, rodar clippy (`-D warnings`) e commitar. Não deixar código sem commit ou sem teste.
-- **Roadmap encerrado:** os degraus e as notas de projeto/medição ficam no histórico do git (`git show ea5afb4:DEGRAUS.md`); o arquivo foi removido porque nada ficou em aberto.
+- **Simulate internally what Windows lacks:** mmap, /proc, fork, signals, etc. RAM controls the simulation, but the data lives in files with the same behavior. A write to a guest file writes to the real disk. A writable `MAP_SHARED` writes back to the file (munmap, msync, exit).
+- **No loose ends:** when a step or task finishes, test it, run clippy (`-D warnings`) and commit. Do not leave code uncommitted or untested.
+- **Roadmap closed:** the steps and the project/measurement notes live in the git history (`git show ea5afb4:DEGRAUS.md`); the file was removed because nothing was left open.
 
-## Desempenho: ir direto ao nível mais baixo
+## Performance: go straight to the lowest level
 
-- **Começar pelo NTDLL** (chamadas `Nt*`, declaradas à mão a partir de `ntdll.dll`) sempre que der mais desempenho que a camada Win32. Isso vale para todo degrau, não só o atual. Criação de processo (fork, clone) é o caso principal: começar por `NtCreateUserProcess` ou equivalente, não por `CreateProcess`.
-- **Memória do convidado é memória do aplicativo.** Arquivo em RAM (`ELFO_TMPFS`) e `mmap` sobre ele ficam na memória do loader e somem quando o processo termina. Nada disso vai para arquivo do host.
-- **Controle de acesso compartilhado fica dentro da memória** que o loader gerencia. O Windows não oferece esse controle geral entre processos, então o loader faz isso.
-- **E/S 1:1 vai direto ao Windows.** Só se simula (mmap, /proc, fork, sinais) o que o Windows não tem nativamente.
+- **Start with NTDLL** (`Nt*` calls, declared by hand from `ntdll.dll`) whenever it gives more performance than the Win32 layer. This applies to every step, not just the current one. Process creation (fork, clone) is the main case: start with `NtCreateUserProcess` or equivalent, not `CreateProcess`.
+- **Guest memory is application memory.** An in-RAM file (`ELFO_TMPFS`) and `mmap` over it live in the loader's memory and disappear when the process ends. None of it goes to a host file.
+- **Shared access control stays inside the memory** the loader manages. Windows offers no such general control between processes, so the loader does it.
+- **1:1 I/O goes straight to Windows.** Only what Windows lacks natively is simulated (mmap, /proc, fork, signals).
 
-## Ferramentas
+## Tools
 
-- **Compilador das fixtures de teste:** Zig, via `python -m ziglang cc` (target `x86_64-linux-musl`). Script em `fixtures/build.ps1`. Requer `python -m pip install ziglang`. Não há gcc nem clang no PATH.
-- **Binários do Alpine** (busybox, musl, busybox dinâmico): baixados por `fixtures/alpine/fetch.ps1` e `fixtures/alpine-dyn/fetch.ps1`. Ficam fora do git.
-- **Git Bash:** definir `MSYS_NO_PATHCONV=1` ao passar caminhos `/...` ao loader; senão o Git Bash reescreve `/nonexistent` para `C:/Program Files/Git/...`.
-- **Edições em arquivos:** o projeto usa CRLF em parte dos arquivos. Ao editar com Python, preservar o fim de linha de cada arquivo.
+- **Test fixture compiler:** Zig, via `python -m ziglang cc` (target `x86_64-linux-musl`). Script in `fixtures/build.ps1`. Requires `python -m pip install ziglang`. There is no gcc or clang on the PATH.
+- **Alpine binaries** (busybox, musl, dynamic busybox): downloaded by `fixtures/alpine/fetch.ps1` and `fixtures/alpine-dyn/fetch.ps1`. They are kept out of git.
+- **Git Bash:** set `MSYS_NO_PATHCONV=1` when passing `/...` paths to the loader; otherwise Git Bash rewrites `/nonexistent` to `C:/Program Files/Git/...`.
+- **File edits:** the project uses CRLF in some files. When editing with Python, preserve each file's line endings.
 
-## Testes
+## Tests
 
-- `cargo test` roda unitários e integração. Os testes de busybox pulam se o binário não existir.
-- `cargo clippy --all-targets -- -D warnings` tem que passar antes do commit.
+- `cargo test` runs unit and integration tests. The busybox tests are skipped if the binary does not exist.
+- `cargo clippy --all-targets -- -D warnings` must pass before committing.

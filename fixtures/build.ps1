@@ -1,6 +1,6 @@
-# Gera os binários de teste (Linux x86-64, estáticos) com zig, que traz clang e musl embutidos.
-# Requer: python -m pip install ziglang
-# musl/*.c: linkados com musl. nolibc/*.c: sem libc (-nostdlib, _start próprio).
+# Builds the test binaries (Linux x86-64, static) with zig, which bundles clang and musl.
+# Requires: python -m pip install ziglang
+# musl/*.c: linked against musl. nolibc/*.c: no libc (-nostdlib, own _start).
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $target = @('-target', 'x86_64-linux-musl', '-static', '-O2', '-s')

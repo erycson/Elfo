@@ -1,9 +1,9 @@
-"""Baixa o PHP 8.3 do Alpine v3.21 (x86_64) e o fecho de dependências dele para fixtures/alpine-php.
+"""Downloads PHP 8.3 from Alpine v3.21 (x86_64) and its dependency closure into fixtures/alpine-php.
 
-Lê os índices APKINDEX de main e community, resolve as dependências (nomes de pacote e sonames
-`so:`) a partir de `php83` e extrai cada .apk. Os links simbólicos viram cópias, porque o tar do
-Windows não os cria sem privilégio; por isso usamos posixpath (os.path usa \\ no Windows).
-Os binários não vão para o git (ver .gitignore).
+Reads the APKINDEX indexes of main and community, resolves the dependencies (package names and sonames
+`so:`) starting from `php83`, and extracts each .apk. Symbolic links become copies, because Windows
+tar cannot create them without privilege; that is why we use posixpath (os.path uses \\ on Windows).
+The binaries are not committed to git (see .gitignore).
 """
 
 import io
@@ -13,102 +13,102 @@ import re
 import tarfile
 import urllib.request
 
-RAIZ = "https://dl-cdn.alpinelinux.org/alpine/v3.21"
+ROOT_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.21"
 REPOS = ["main", "community"]
-ALVO = "php83"
-DESTINO = os.path.dirname(os.path.abspath(__file__))
+TARGET = "php83"
+DEST = os.path.dirname(os.path.abspath(__file__))
 
 
-def indice(repo):
-    """Pacotes de um repositório: nome -> (repo, campos do APKINDEX)."""
-    with urllib.request.urlopen(f"{RAIZ}/{repo}/x86_64/APKINDEX.tar.gz") as r:
-        dados = r.read()
-    with tarfile.open(fileobj=io.BytesIO(dados), mode="r:gz") as tf:
-        texto = tf.extractfile("APKINDEX").read().decode("utf-8")
-    pacotes = {}
-    for bloco in texto.strip().split("\n\n"):
-        campos = {}
-        for linha in bloco.split("\n"):
-            if len(linha) > 2 and linha[1] == ":":
-                campos.setdefault(linha[0], []).append(linha[2:])
-        if "P" in campos:
-            pacotes[campos["P"][0]] = (repo, campos)
-    return pacotes
+def index(repo):
+    """Packages of a repository: name -> (repo, APKINDEX fields)."""
+    with urllib.request.urlopen(f"{ROOT_URL}/{repo}/x86_64/APKINDEX.tar.gz") as r:
+        data = r.read()
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        text = tf.extractfile("APKINDEX").read().decode("utf-8")
+    packages = {}
+    for block in text.strip().split("\n\n"):
+        fields = {}
+        for line in block.split("\n"):
+            if len(line) > 2 and line[1] == ":":
+                fields.setdefault(line[0], []).append(line[2:])
+        if "P" in fields:
+            packages[fields["P"][0]] = (repo, fields)
+    return packages
 
 
 def base(req):
     return re.split(r"[<>=~]", req)[0].strip()
 
 
-def fecho(alvo, pacotes):
-    """Conjunto de pacotes necessários para `alvo`, seguindo dependências e provedores."""
-    provedor = {}
-    for nome, (_, campos) in pacotes.items():
-        provedor.setdefault(nome, nome)
-        for p in campos.get("p", []):
+def closure(target, packages):
+    """Set of packages needed for `target`, following dependencies and providers."""
+    provider = {}
+    for name, (_, fields) in packages.items():
+        provider.setdefault(name, name)
+        for p in fields.get("p", []):
             for token in p.split():
-                provedor.setdefault(base(token), nome)
-    visto, pilha = set(), [alvo]
-    while pilha:
-        nome = pilha.pop()
-        if nome in visto:
+                provider.setdefault(base(token), name)
+    seen, stack = set(), [target]
+    while stack:
+        name = stack.pop()
+        if name in seen:
             continue
-        visto.add(nome)
-        _, campos = pacotes[nome]
-        for linha in campos.get("D", [""]):
-            for req in linha.split():
+        seen.add(name)
+        _, fields = packages[name]
+        for line in fields.get("D", [""]):
+            for req in line.split():
                 if req.startswith("!"):
                     continue
-                dono = provedor.get(base(req))
-                if dono is None:
-                    print("aviso: sem provedor para", req)
+                owner = provider.get(base(req))
+                if owner is None:
+                    print("warning: no provider for", req)
                     continue
-                pilha.append(dono)
-    return sorted(visto)
+                stack.append(owner)
+    return sorted(seen)
 
 
-def extrair(dados, destino):
-    with tarfile.open(fileobj=io.BytesIO(dados), mode="r:gz") as tf:
-        membros = tf.getmembers()
-        por_nome = {m.name: m for m in membros}
-        for m in membros:
+def extract(data, dest):
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        members = tf.getmembers()
+        by_name = {m.name: m for m in members}
+        for m in members:
             if m.name.startswith("."):
-                continue  # metadados do apk (.PKGINFO, .SIGN...)
-            alvo = os.path.join(destino, m.name)
+                continue  # apk metadata (.PKGINFO, .SIGN...)
+            target = os.path.join(dest, m.name)
             if m.isdir():
-                os.makedirs(alvo, exist_ok=True)
+                os.makedirs(target, exist_ok=True)
                 continue
-            os.makedirs(os.path.dirname(alvo), exist_ok=True)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
             if m.issym() or m.islnk():
-                origem = m.linkname if m.islnk() else posixpath.normpath(
+                source = m.linkname if m.islnk() else posixpath.normpath(
                     posixpath.join(posixpath.dirname(m.name), m.linkname)
                 )
-                fonte = por_nome.get(origem)
-                if fonte is None or not fonte.isfile():
+                src_member = by_name.get(source)
+                if src_member is None or not src_member.isfile():
                     continue
-                conteudo = tf.extractfile(fonte).read()
+                content = tf.extractfile(src_member).read()
             elif m.isfile():
-                conteudo = tf.extractfile(m).read()
+                content = tf.extractfile(m).read()
             else:
                 continue
-            with open(alvo, "wb") as out:
-                out.write(conteudo)
-            os.chmod(alvo, 0o755 if (m.mode & 0o111) else 0o644)
+            with open(target, "wb") as out:
+                out.write(content)
+            os.chmod(target, 0o755 if (m.mode & 0o111) else 0o644)
 
 
 def main():
-    pacotes = {}
+    packages = {}
     for repo in REPOS:
-        pacotes.update(indice(repo))
-    nomes = fecho(ALVO, pacotes)
-    print(len(nomes), "pacotes:", " ".join(nomes))
-    for nome in nomes:
-        repo, campos = pacotes[nome]
-        arq = f"{nome}-{campos['V'][0]}.apk"
-        print("baixando", repo, arq)
-        with urllib.request.urlopen(f"{RAIZ}/{repo}/x86_64/{arq}") as r:
-            extrair(r.read(), DESTINO)
-    print("pronto:", DESTINO)
+        packages.update(index(repo))
+    names = closure(TARGET, packages)
+    print(len(names), "packages:", " ".join(names))
+    for name in names:
+        repo, fields = packages[name]
+        apkfile = f"{name}-{fields['V'][0]}.apk"
+        print("downloading", repo, apkfile)
+        with urllib.request.urlopen(f"{ROOT_URL}/{repo}/x86_64/{apkfile}") as r:
+            extract(r.read(), DEST)
+    print("done:", DEST)
 
 
 if __name__ == "__main__":

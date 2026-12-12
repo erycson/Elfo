@@ -1,6 +1,6 @@
-# Baixa o busybox dinâmico do Alpine e o musl (ld-musl-x86_64.so.1) para fixtures/alpine-dyn.
+# Downloads Alpine's dynamic busybox and musl (ld-musl-x86_64.so.1) into fixtures/alpine-dyn.
 # Layout: fixtures/alpine-dyn/busybox e fixtures/alpine-dyn/lib/ld-musl-x86_64.so.1.
-# Os binários não vão para o git (ver .gitignore).
+# The binaries are not committed to git (see .gitignore).
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $base = 'https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64'
