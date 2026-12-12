@@ -394,8 +394,11 @@ fn inherit_handles() {
     // Header of 2 words; each entry is 40 bytes and starts with the handle.
     for i in 0..buf[0] as usize {
         let h = buf[2 + 5 * i] as usize as HANDLE;
-        // SAFETY: handle of the process itself; failure has no effect on those that do not accept the flag.
-        unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        // A handle closed since the list was taken only raises the invalid-handle exception.
+        crate::veh::tolerate_invalid_handle(|| {
+            // SAFETY: handle of the process itself; failure has no effect on those that do not accept the flag.
+            unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+        });
     }
 }
 

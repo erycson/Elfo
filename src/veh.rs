@@ -56,6 +56,19 @@ pub fn install() {
     });
 }
 
+thread_local! {
+    static TOLERATE_INVALID_HANDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the "invalid handle" exception (raised after a syscall on a handle another thread
+/// has just closed) ignored: the call then simply returns its error.
+pub fn tolerate_invalid_handle<R>(f: impl FnOnce() -> R) -> R {
+    let before = TOLERATE_INVALID_HANDLE.with(|t| t.replace(true));
+    let r = f();
+    TOLERATE_INVALID_HANDLE.with(|t| t.set(before));
+    r
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid pointers for the duration of the handler call.
     let (code, ctx) = unsafe {
@@ -64,6 +77,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             &mut *(*info).ContextRecord,
         )
     };
+    if code == 0xC000_0008 && TOLERATE_INVALID_HANDLE.with(std::cell::Cell::get) {
+        return CONTINUE_EXECUTION;
+    }
     if code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR {
         // SAFETY: on access faults the parameters are the type and the address.
         let (kind, addr) = unsafe {
