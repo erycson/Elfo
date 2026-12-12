@@ -59,6 +59,16 @@ pub fn set_peers(peers: Vec<(String, String)>) {
     }
 }
 
+/// Service number behind a fixed address (`ip` in text), from the routes the peers file carries.
+pub fn route_of(ip: &str) -> Option<u32> {
+    let g = EXTRA.lock().expect("etc");
+    g.as_ref()?
+        .peers
+        .iter()
+        .find(|(h, a)| a == ip && h.starts_with('#'))
+        .and_then(|(h, _)| h[1..].parse().ok())
+}
+
 static EXTRA: Mutex<Option<Extra>> = Mutex::new(None);
 
 /// Sets the container's own names and DNS before the guest starts.
@@ -115,6 +125,10 @@ fn hosts_file() -> Vec<u8> {
             ));
         }
         for (h, ip) in x.hosts.iter().chain(&x.peers) {
+            // `#<service>` lines are routes for fixed addresses, not names.
+            if h.starts_with('#') {
+                continue;
+            }
             t.push_str(&format!(
                 "{ip}	{h}
 "

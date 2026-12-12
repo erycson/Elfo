@@ -95,35 +95,7 @@ fn restart(v: &str) -> String {
     v.to_string()
 }
 
-const WITHOUT_EFFECT: [&str; 19] = [
-    "--ip",
-    "--ip6",
-    "--link-local-ip",
-    "--volume-driver",
-    "--annotation",
-    "--device-cgroup-rule",
-    "--storage-opt",
-    "--device",
-    "--ipc",
-    "--pid",
-    "--uts",
-    "--userns",
-    "--cgroup-parent",
-    "--cgroupns",
-    "--runtime",
-    "--gpus",
-    "--mac-address",
-    "--isolation",
-    "--platform",
-];
-
-const WITHOUT_EFFECT_FLAGS: [&str; 5] = [
-    "--use-api-socket",
-    "--sig-proxy",
-    "--no-healthcheck-ignored",
-    "--publish-all-ignored",
-    "--disable-content-trust",
-];
+const WITHOUT_EFFECT_FLAGS: [&str; 1] = ["--disable-content-trust"];
 
 /// Parses `[OPTIONS] IMAGE [COMMAND] [ARG...]`.
 pub fn parse_run(args: &[String]) -> Result<Request, String> {
@@ -141,6 +113,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
         off: false,
     };
     let mut warnings: Vec<String> = Vec::new();
+    let mut user_ip = false;
     let mut i = 0;
     let mut image = None;
     while i < args.len() {
@@ -182,6 +155,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 | "--no-healthcheck"
                 | "--oom-kill-disable"
                 | "--sig-proxy"
+                | "--use-api-socket"
                 | "--disable-content-trust"
                 | "-q"
                 | "--quiet"
@@ -196,31 +170,38 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
         if boolean {
+            let on = !matches!(inline.as_deref(), Some("false" | "0" | "no" | "off"));
             match flag.as_str() {
-                "-d" | "--detach" => detach = true,
-                "--rm" => rm = true,
+                "-d" | "--detach" => detach = on,
+                "--rm" => rm = on,
                 "-dit" => detach = true,
                 "-i" | "--interactive" => {
-                    svc.insert("stdin_open".into(), json!(true));
+                    svc.insert("stdin_open".into(), json!(on));
                 }
                 "-t" | "--tty" => {
-                    svc.insert("tty".into(), json!(true));
+                    svc.insert("tty".into(), json!(on));
                 }
                 "-it" | "-ti" => {
-                    svc.insert("stdin_open".into(), json!(true));
-                    svc.insert("tty".into(), json!(true));
+                    svc.insert("stdin_open".into(), json!(on));
+                    svc.insert("tty".into(), json!(on));
                 }
                 "--init" => {
-                    svc.insert("init".into(), json!(true));
+                    svc.insert("init".into(), json!(on));
                 }
                 "--read-only" => {
-                    svc.insert("read_only".into(), json!(true));
+                    svc.insert("read_only".into(), json!(on));
                 }
                 "--privileged" => {
-                    svc.insert("privileged".into(), json!(true));
+                    svc.insert("privileged".into(), json!(on));
                 }
                 "--oom-kill-disable" => {
-                    svc.insert("oom_kill_disable".into(), json!(true));
+                    svc.insert("oom_kill_disable".into(), json!(on));
+                }
+                "--sig-proxy" => {
+                    svc.insert("x-elfo-sig-proxy".into(), json!(on));
+                }
+                "--use-api-socket" => {
+                    svc.insert("use_api_socket".into(), json!(on));
                 }
                 "--no-healthcheck" => health.off = true,
                 "-P" | "--publish-all" => {
@@ -400,6 +381,59 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                     json!(format!("{}s", value(&mut inline)?)),
                 );
             }
+            "--ip" | "--ip6" | "--link-local-ip" => {
+                let v = value(&mut inline)?;
+                user_ip = true;
+                match a {
+                    "--ip" => {
+                        svc.insert("ipv4_address".into(), json!(v));
+                    }
+                    "--ip6" => {
+                        svc.insert("ipv6_address".into(), json!(v));
+                    }
+                    _ => push(&mut svc, "link_local_ips", json!(v)),
+                }
+            }
+            "--device" => push(&mut svc, "devices", json!(value(&mut inline)?)),
+            "--device-cgroup-rule" => {
+                push(&mut svc, "device_cgroup_rules", json!(value(&mut inline)?))
+            }
+            "--gpus" => push(&mut svc, "gpus", json!(value(&mut inline)?)),
+            "--storage-opt" => push(&mut svc, "storage_opt", json!(value(&mut inline)?)),
+            "--annotation" => push(&mut svc, "annotations", json!(value(&mut inline)?)),
+            "--ipc" => {
+                svc.insert("ipc".into(), json!(value(&mut inline)?));
+            }
+            "--pid" => {
+                svc.insert("pid".into(), json!(value(&mut inline)?));
+            }
+            "--uts" => {
+                svc.insert("uts".into(), json!(value(&mut inline)?));
+            }
+            "--userns" => {
+                svc.insert("userns_mode".into(), json!(value(&mut inline)?));
+            }
+            "--cgroupns" => {
+                svc.insert("cgroup".into(), json!(value(&mut inline)?));
+            }
+            "--cgroup-parent" => {
+                svc.insert("cgroup_parent".into(), json!(value(&mut inline)?));
+            }
+            "--runtime" => {
+                svc.insert("runtime".into(), json!(value(&mut inline)?));
+            }
+            "--isolation" => {
+                svc.insert("isolation".into(), json!(value(&mut inline)?));
+            }
+            "--volume-driver" => {
+                svc.insert("x-elfo-volume-driver".into(), json!(value(&mut inline)?));
+            }
+            "--platform" => {
+                svc.insert("platform".into(), json!(value(&mut inline)?));
+            }
+            "--mac-address" => {
+                svc.insert("mac_address".into(), json!(value(&mut inline)?));
+            }
             "--cap-add" => push(&mut svc, "cap_add", json!(value(&mut inline)?)),
             "--cap-drop" => push(&mut svc, "cap_drop", json!(value(&mut inline)?)),
             "--security-opt" => push(&mut svc, "security_opt", json!(value(&mut inline)?)),
@@ -418,17 +452,18 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
             "-a" | "--attach" => {
                 value(&mut inline)?;
             }
-            x if WITHOUT_EFFECT.contains(&x) => {
-                value(&mut inline)?;
-                warnings.push(format!(
-                    "{x} has no effect in Elfo (no kernel namespaces, cgroups or devices)"
-                ));
-            }
             x if WITHOUT_EFFECT_FLAGS.contains(&x) => {}
             x => return Err(format!("unknown option: {x} (see `loader run --help`)")),
         }
     }
     let image = image.ok_or("`run` needs an image")?;
+    if user_ip && networks.is_empty() {
+        return Err(
+            "invalid config for network bridge: invalid endpoint settings:
+user specified IP address is supported on user defined networks only"
+                .into(),
+        );
+    }
     if health.off {
         svc.insert("healthcheck".into(), json!({"disable": true}));
     } else if health.cmd.is_some()
@@ -506,14 +541,12 @@ mod tests {
 
     #[test]
     fn flags_without_effect_and_health_tuning() {
-        for f in [
-            "--ip=10.0.0.5",
-            "--annotation=a=b",
-            "-c=512",
-            "--kernel-memory=10m",
-        ] {
+        for f in ["--annotation=a=b", "-c=512", "--kernel-memory=10m"] {
             assert!(p(&[f, "img"]).is_ok(), "{f}");
         }
+        // A fixed address needs a user-defined network, as in Docker.
+        assert!(p(&["--ip=10.0.0.5", "img"]).is_err());
+        assert!(p(&["--network=n", "--ip=10.0.0.5", "img"]).is_ok());
         // Timings alone adjust the image's check.
         assert!(p(&["--health-interval=1s", "--health-retries=2", "img"]).is_ok());
     }

@@ -176,17 +176,46 @@ fn lookup(service: u32, guest: u16, udp: bool) -> Option<u16> {
 /// A connect to a service's address (`h` is a Windows `sockaddr_in`): the real address to use.
 /// A service that is not listening gets a port nobody listens on, so the connect is refused.
 pub fn route_to_service(h: &mut [u8], udp: bool) -> bool {
-    if h.len() < 16 || h[0..2] != [2, 0] || h[4..7] != [127, 77, 0] || h[7] == 0 {
+    if h.len() < 16 || h[0..2] != [2, 0] {
         return false;
     }
+    let dest = [h[4], h[5], h[6], h[7]];
+    let service = if dest[0..3] == [127, 77, 0] && dest[3] != 0 {
+        u32::from(dest[3])
+    } else if let Some(s) =
+        crate::files::etc::route_of(&format!("{}.{}.{}.{}", dest[0], dest[1], dest[2], dest[3]))
+    {
+        s
+    } else {
+        // The container's own address is the machine itself.
+        if IDENTITY
+            .lock()
+            .expect("ports")
+            .is_some_and(|(ip, _)| ip == dest)
+        {
+            h[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        }
+        return false;
+    };
     if NETWORK.lock().expect("ports").is_none() {
         return false;
     }
     let guest = u16::from_be_bytes([h[2], h[3]]);
-    let real = lookup(u32::from(h[7]), guest, udp).unwrap_or(1);
+    let real = lookup(service, guest, udp).unwrap_or(1);
     h[2..4].copy_from_slice(&real.to_be_bytes());
     h[4..8].copy_from_slice(&[127, 0, 0, 1]);
     true
+}
+
+/// The container's own address and MAC (what `eth0` shows); None with the host's network.
+static IDENTITY: Mutex<Option<([u8; 4], [u8; 6])>> = Mutex::new(None);
+
+pub fn identify(ip: [u8; 4], mac: [u8; 6]) {
+    *IDENTITY.lock().expect("ports") = Some((ip, mac));
+}
+
+pub fn identity() -> Option<([u8; 4], [u8; 6])> {
+    *IDENTITY.lock().expect("ports")
 }
 
 static GOING: Mutex<Option<HashMap<(u16, bool), u16>>> = Mutex::new(None);

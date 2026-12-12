@@ -157,6 +157,13 @@ pub struct Manifest {
     /// Project name and the service's position in it, from 1 (0: not part of a project).
     pub project: String,
     pub service_index: u32,
+    /// Fixed addresses (`ipv4_address`, `ipv6_address`, `link_local_ips`) and `mac_address`.
+    /// `attach: false`: `up` does not follow its logs.
+    pub no_attach: bool,
+    pub ipv4: String,
+    pub ipv6: String,
+    pub link_local: Vec<String>,
+    pub mac: String,
 }
 
 /// What `depends_on` waits for.
@@ -606,7 +613,11 @@ fn port(v: &Value, output: &mut Vec<crate::ports::Port>) -> Result<(), String> {
 
 /// The service's `networks`: a list of names or a name -> options map. Returns the names and
 /// every alias given.
-fn networks_of(v: &Value) -> Result<(Vec<String>, Vec<String>), String> {
+fn networks_of(
+    v: &Value,
+    fixed: &mut [String; 4],
+    link_local: &mut Vec<String>,
+) -> Result<(Vec<String>, Vec<String>), String> {
     match v {
         Value::List(l) => Ok((
             l.iter()
@@ -621,7 +632,14 @@ fn networks_of(v: &Value) -> Result<(Vec<String>, Vec<String>), String> {
                 for (key, x) in o {
                     match key.as_str() {
                         "aliases" => aliases.extend(strings_of(x, "networks.aliases")?),
-                        "use_service_name_alias" | "priority" => {}
+                        "ipv4_address" => fixed[0] = scalar(x, key)?.to_string(),
+                        "ipv6_address" => fixed[1] = scalar(x, key)?.to_string(),
+                        "mac_address" => fixed[2] = scalar(x, key)?.to_string(),
+                        "link_local_ips" => link_local.extend(strings_of(x, key)?),
+                        "use_service_name_alias"
+                        | "priority"
+                        | "gw_priority"
+                        | "interface_name" => {}
                         other => {
                             return Err(format!("networks.{k}: unsupported key: {other}"));
                         }
@@ -763,24 +781,128 @@ fn tmpfs_of(v: &Value, out: &mut Manifest) -> Result<(), String> {
 /// Compose keys that Elfo accepts but cannot apply, with the reason (no Linux kernel underneath).
 fn has_no_effect(key: &str) -> Option<&'static str> {
     Some(match key {
-        "ipc"
-        | "pid"
-        | "uts"
-        | "cgroup"
-        | "cgroup_parent"
-        | "userns_mode"
-        | "isolation"
-        | "runtime"
-        | "mac_address"
-        | "gpus"
-        | "devices"
-        | "device_cgroup_rules"
-        | "storage_opt"
-        | "credential_spec"
-        | "use_api_socket" => "no kernel namespaces or devices",
-        "annotations" | "attach" => "only meaningful with a registry",
+        "use_api_socket" => "Elfo has no Docker API socket to hand over",
         _ => return None,
     })
+}
+
+/// A device of `devices`/`--device`: `host[:container[:rwm]]`. A host device that guests know is
+/// already in /dev; a Windows file or folder is mounted at the container path; anything else is
+/// the daemon's error.
+fn device_of(spec: &str, r: &mut Manifest) -> Result<(), String> {
+    const KNOWN: [&str; 8] = [
+        "null", "zero", "full", "random", "urandom", "tty", "console", "ptmx",
+    ];
+    let missing = |p: &str| {
+        format!(
+            "error gathering device information while adding custom device \"{p}\": no such file or directory"
+        )
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for p in spec.split(':') {
+        let single = parts.len() == 1;
+        match parts.last_mut() {
+            Some(prev)
+                if single
+                    && prev.len() == 1
+                    && prev.as_bytes()[0].is_ascii_alphabetic()
+                    && p.starts_with(['\\', '/']) =>
+            {
+                prev.push(':');
+                prev.push_str(p);
+            }
+            _ => parts.push(p.to_string()),
+        }
+    }
+    let host = parts.first().cloned().unwrap_or_default();
+    let modes = parts
+        .last()
+        .filter(|m| parts.len() > 1 && m.chars().all(|c| "rwm".contains(c)));
+    if let Some(m) = parts.get(2).or(modes.filter(|_| parts.len() == 2))
+        && !m.chars().all(|c| "rwm".contains(c))
+    {
+        return Err(format!("invalid device mode: {m}"));
+    }
+    if let Some(name) = host.strip_prefix("/dev/") {
+        return if KNOWN.contains(&name) {
+            Ok(())
+        } else {
+            Err(missing(&host))
+        };
+    }
+    if !std::path::Path::new(&host).exists() {
+        return Err(missing(&host));
+    }
+    let container = match parts.get(1) {
+        Some(c) if c.starts_with('/') => c.clone(),
+        _ => format!(
+            "/dev/{}",
+            host.rsplit(['/', '\\']).next().unwrap_or("device")
+        ),
+    };
+    r.volumes
+        .push(volume_short(&format!("{host}:{container}"))?);
+    r.limits.add("devices", spec);
+    Ok(())
+}
+
+/// `gpus`: Docker with no NVIDIA runtime installed refuses with this error, and so does Elfo.
+fn gpus_of(v: &Value) -> Result<(), String> {
+    let mut driver = String::new();
+    let mut caps = "gpu".to_string();
+    match v {
+        Value::Scalar(t) => {
+            for part in t.split(',') {
+                if let Some(d) = part.strip_prefix("driver=") {
+                    driver = d.to_string();
+                }
+                if let Some(c) = part.strip_prefix("capabilities=") {
+                    caps = format!("gpu {}", c.replace(['"', '\''], "").replace(';', " "));
+                }
+            }
+        }
+        Value::List(l) => {
+            if let Some(m) = l.first().and_then(Value::map) {
+                for (k, x) in m {
+                    match (k.as_str(), x) {
+                        ("driver", Value::Scalar(d)) => driver = d.clone(),
+                        ("capabilities", Value::List(c)) => {
+                            let names: Vec<&str> = c.iter().filter_map(Value::text).collect();
+                            if !names.is_empty() {
+                                caps = names.join(" ");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Value::Map(_) => {}
+    }
+    Err(format!(
+        "could not select device driver \"{driver}\" with capabilities: [[{caps}]]"
+    ))
+}
+
+/// `device_cgroup_rules`: `a|b|c  major:minor  rwm`.
+fn check_device_rule(rule: &str) -> Result<(), String> {
+    let bad = || format!("invalid device cgroup rule format: '{rule}'");
+    let f: Vec<&str> = rule.split_whitespace().collect();
+    let [kind, nums, modes] = f.as_slice() else {
+        return Err(bad());
+    };
+    let number = |n: &str| n == "*" || n.parse::<u32>().is_ok();
+    let (major, minor) = nums.split_once(':').ok_or_else(bad)?;
+    if !matches!(*kind, "a" | "b" | "c")
+        || !number(major)
+        || !number(minor)
+        || modes.is_empty()
+        || modes.len() > 3
+        || !modes.chars().all(|c| "rwm".contains(c))
+    {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 /// `ulimits`: `name: N` or `name: {soft, hard}`.
@@ -865,7 +987,46 @@ fn blkio_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
 
 /// Brings the values the manifest keeps elsewhere (memory, pids, cpu) into the table the
 /// guest reads, then checks them together like the Docker daemon does.
+/// Fixed addresses and MAC, with the daemon's errors.
+fn check_addresses(r: &Manifest) -> Result<(), String> {
+    if !r.ipv4.is_empty() && r.ipv4.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(format!("invalid IPv4 address: {}", r.ipv4));
+    }
+    if !r.ipv6.is_empty() && r.ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(format!("invalid IPv6 address: {}", r.ipv6));
+    }
+    for a in &r.link_local {
+        if a.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!("invalid link-local address: {a}"));
+        }
+    }
+    if !r.mac.is_empty() {
+        let parts: Vec<&str> = r.mac.split([':', '-']).collect();
+        let ok = parts.len() == 6
+            && parts
+                .iter()
+                .all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
+        if !ok {
+            return Err(format!("invalid MAC address {}", r.mac));
+        }
+    }
+    Ok(())
+}
+
+/// The MAC Docker gives a container: 02:42 and its IPv4 address.
+pub fn mac_of(r: &Manifest, address: [u8; 4]) -> String {
+    if r.mac.is_empty() {
+        format!(
+            "02:42:{:02x}:{:02x}:{:02x}:{:02x}",
+            address[0], address[1], address[2], address[3]
+        )
+    } else {
+        r.mac.replace('-', ":").to_ascii_lowercase()
+    }
+}
+
 fn finish_limits(r: &mut Manifest) -> Result<(), String> {
+    check_addresses(r)?;
     if let Some(m) = r.memory {
         r.limits.set("memory", m);
     }
@@ -1306,12 +1467,6 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "dns_search" => r.dns_search = strings_of(v, k)?,
             "init" => {
                 r.init = boolean(scalar(v, k)?)?;
-                if r.init {
-                    r.warnings.push(
-                        "`init` has no effect in Elfo (the first process is not replaced)"
-                            .to_string(),
-                    );
-                }
             }
             "read_only" => r.read_only = boolean(scalar(v, k)?)?,
             "tty" => r.tty = boolean(scalar(v, k)?)?,
@@ -1504,6 +1659,93 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                     r.limits.add("sysctls", format!("{n}={val}"));
                 }
             }
+            "devices" => {
+                for d in strings_of(v, k)? {
+                    device_of(&d, &mut r)?;
+                }
+            }
+            "device_cgroup_rules" => {
+                for d in strings_of(v, k)? {
+                    check_device_rule(&d)?;
+                    r.limits.add("device_rules", d);
+                }
+            }
+            "gpus" => gpus_of(v)?,
+            "storage_opt" => {
+                if !strings_of(v, k).map(|l| l.is_empty()).unwrap_or(false) {
+                    return Err("--storage-opt is supported only for overlay over xfs with 'pquota' mount option".to_string());
+                }
+            }
+            "annotations" => {
+                for (n, val) in pairs_of(v, k)? {
+                    r.limits.add("annotations", format!("{n}={val}"));
+                }
+            }
+            "ipc" | "pid" | "uts" | "userns_mode" | "cgroup" | "cgroup_parent" | "runtime"
+            | "isolation" => {
+                let t = scalar(v, k)?;
+                let ok = match k.as_str() {
+                    "ipc" => {
+                        matches!(t, "" | "none" | "private" | "shareable" | "host")
+                            || t.starts_with("container:")
+                            || t.starts_with("service:")
+                    }
+                    "pid" => {
+                        matches!(t, "" | "host")
+                            || t.starts_with("container:")
+                            || t.starts_with("service:")
+                    }
+                    "uts" | "userns_mode" => matches!(t, "" | "host"),
+                    "cgroup" => matches!(t, "" | "host" | "private"),
+                    "runtime" => matches!(t, "" | "runc" | "io.containerd.runc.v2"),
+                    "isolation" => matches!(t, "" | "default"),
+                    _ => true,
+                };
+                if !ok {
+                    return Err(match k.as_str() {
+                        "ipc" => format!("invalid IPC mode: {t}"),
+                        "pid" => format!("invalid PID mode: {t}"),
+                        "uts" => format!("invalid UTS mode: {t}"),
+                        "userns_mode" => format!("invalid userns mode: {t}"),
+                        "cgroup" => format!("invalid cgroup namespace mode: {t}"),
+                        "runtime" => format!("unknown or invalid runtime name: {t}"),
+                        _ => format!("invalid isolation '{t}' on linux"),
+                    });
+                }
+                if !t.is_empty() {
+                    r.limits.set(k, t);
+                }
+                if k == "uts" && t == "host" && r.hostname.is_empty() {
+                    r.hostname = std::env::var("COMPUTERNAME")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                }
+                if k == "pid" && t == "host" {
+                    r.warnings.push(
+                        "`pid: host` has no effect in Elfo (Windows processes are not Linux processes)".to_string(),
+                    );
+                }
+                if k == "ipc" && (t == "host" || t.starts_with("container:")) {
+                    r.warnings.push(
+                        "`ipc` sharing has no effect in Elfo (each container has its own IPC)"
+                            .to_string(),
+                    );
+                }
+            }
+            "x-elfo-volume-driver" => {
+                let t = scalar(v, k)?;
+                if !matches!(t, "" | "local") {
+                    return Err(format!(
+                        "error looking up volume plugin {t}: plugin \"{t}\" not found"
+                    ));
+                }
+            }
+            "x-elfo-sig-proxy" => {
+                if !boolean(scalar(v, k)?)? {
+                    r.limits.set("sig_proxy", "0");
+                }
+            }
+            "attach" => r.no_attach = !boolean(scalar(v, k)?)?,
             x if let Some(why) = has_no_effect(x) => {
                 r.warnings
                     .push(format!("`{x}` has no effect in Elfo ({why})"));
@@ -1555,7 +1797,19 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                     port(p, &mut r.ports)?;
                 }
             }
-            "networks" => (r.networks, r.aliases) = networks_of(v)?,
+            "networks" => {
+                let mut f: [String; 4] = Default::default();
+                (r.networks, r.aliases) = networks_of(v, &mut f, &mut r.link_local)?;
+                for (slot, val) in [&mut r.ipv4, &mut r.ipv6, &mut r.mac].into_iter().zip(f) {
+                    if !val.is_empty() {
+                        *slot = val;
+                    }
+                }
+            }
+            "ipv4_address" => r.ipv4 = scalar(v, k)?.to_string(),
+            "ipv6_address" => r.ipv6 = scalar(v, k)?.to_string(),
+            "mac_address" => r.mac = scalar(v, k)?.to_string(),
+            "link_local_ips" => r.link_local.extend(strings_of(v, k)?),
             "depends_on" => r.depends_on = depends_of(v)?,
             "restart" => r.restart = crate::health::Restart::parse(scalar(v, k)?)?,
             "healthcheck" => health_of(v, &mut r)?,

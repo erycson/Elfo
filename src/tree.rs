@@ -69,6 +69,8 @@ static MY: AtomicUsize = AtomicUsize::new(0);
 static EVENT: AtomicUsize = AtomicUsize::new(0);
 /// virtual pid of this process (0 until the table exists).
 static MY_VIRTUAL: AtomicU32 = AtomicU32::new(0);
+/// `--init`: pid 1 is the container's init and the program is its child (pid 2).
+static INIT: AtomicU32 = AtomicU32::new(0);
 
 fn table() -> Option<&'static Table> {
     // SAFETY: view mapped in `start`, never undone; atomics only.
@@ -156,6 +158,23 @@ pub fn real(virt: u32) -> Option<u32> {
     let Some(t) = table() else { return Some(virt) };
     let h = t.history[virt as usize % HISTORY].load(SeqCst);
     (virt != 0 && h as u32 == virt).then_some((h >> 32) as u32)
+}
+
+/// Puts an init in front of the program, as `docker run --init` does: it takes pid 1 (signals sent
+/// to it reach the program, which is its child) and the program becomes pid 2.
+pub fn enable_init() {
+    let Some(t) = table() else { return };
+    if INIT.swap(1, SeqCst) == 1 {
+        return;
+    }
+    t.slots[0].vpid.store(2, SeqCst);
+    t.next.store(2, SeqCst);
+    register(self_pid(), 2);
+    MY_VIRTUAL.store(2, SeqCst);
+}
+
+pub fn has_init() -> bool {
+    INIT.load(SeqCst) == 1
 }
 
 /// The pid of this process, as the guest sees it.
@@ -383,7 +402,7 @@ fn ppid_real(pid: u32) -> u32 {
 /// container) and 1 when the parent already ended.
 pub fn ppid(pid: u32) -> u32 {
     if pid == root() {
-        return 0;
+        return u32::from(has_init());
     }
     match ppid_real(pid) {
         1 => 1,

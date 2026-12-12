@@ -1286,7 +1286,9 @@ fn up(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     let attach: Vec<Unit> = units_of(ctx, &order)
         .into_iter()
         .filter(|u| {
-            !no_attach.contains(&u.service) && (only.is_empty() || only.contains(&u.service))
+            !no_attach.contains(&u.service)
+                && !detached_in_file(ctx, &u.service)
+                && (only.is_empty() || only.contains(&u.service))
         })
         .collect();
     if has(&flags, &["--watch", "-w"]) {
@@ -1359,6 +1361,20 @@ struct FollowOptions {
     prefix: bool,
     stamps: bool,
     grace: Option<u64>,
+}
+
+/// `attach: false` in the service of the file: `up` does not follow its logs.
+fn detached_in_file(ctx: &Ctx, service: &str) -> bool {
+    ctx.r
+        .doc
+        .map()
+        .and_then(|m| crate::resolve::get(m, "services"))
+        .and_then(|v| v.map())
+        .and_then(|m| crate::resolve::get(m, service))
+        .and_then(|v| v.map())
+        .and_then(|m| crate::resolve::get(m, "attach"))
+        .and_then(|v| v.text())
+        == Some("false")
 }
 
 /// Foreground: prints the containers' output until they all end (or Ctrl+C).

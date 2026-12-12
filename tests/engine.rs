@@ -715,3 +715,190 @@ fn capabilities_groups_and_sysctls_are_real() {
     );
     assert!(text(&o).trim().ends_with('1'), "{}", describe(&o));
 }
+
+#[test]
+fn init_takes_pid_one() {
+    let (home, ctx) = (folder("home-enginit"), folder("ctx-enginit"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--init",
+            "bb",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            "echo pid=$$ ppid=$PPID; /bin/busybox cat /proc/1/comm; /bin/busybox tr '\\0' ' ' < /proc/1/cmdline; echo; /bin/busybox sh -c 'echo child=$$ parent=$PPID'; true",
+        ],
+    );
+    let t = text(&o);
+    assert!(t.contains("pid=2 ppid=1"), "{}", describe(&o));
+    assert!(t.contains("docker-init"), "{}", describe(&o));
+    assert!(
+        t.contains("/sbin/docker-init -- /bin/busybox"),
+        "{}",
+        describe(&o)
+    );
+    assert!(
+        t.contains(" parent=2") && t.contains("child="),
+        "{}",
+        describe(&o)
+    );
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "bb",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            "echo pid=$$ ppid=$PPID",
+        ],
+    );
+    assert!(text(&o).contains("pid=1 ppid=0"), "{}", describe(&o));
+}
+
+#[test]
+fn fixed_address_and_mac_are_real() {
+    let (home, ctx) = (folder("home-engip"), folder("ctx-engip"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    // Docker only allows a fixed address on a user-defined network.
+    let o = elfo(&home, &["run", "--rm", "--ip", "10.9.0.5", "bb", "true"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("user defined networks only"));
+    let o = elfo(
+        &home,
+        &["run", "--rm", "--mac-address", "nonsense", "bb", "true"],
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("invalid MAC address"));
+    let o = elfo(&home, &["network", "create", "nn"]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "srv",
+            "--network",
+            "nn",
+            "--ip",
+            "10.9.0.5",
+            "--mac-address",
+            "02:42:0a:09:00:05",
+            "bb",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            "while true; do echo hello | /bin/busybox nc -l -p 8080; done",
+        ],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "nn",
+            "bb",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            "/bin/busybox nc -w 3 10.9.0.5 8080 </dev/null; /bin/busybox cat /sys/class/net/eth0/address",
+        ],
+    );
+    let t = text(&o);
+    assert!(t.contains("hello"), "{}", describe(&o));
+    assert!(t.contains("02:42:"), "{}", describe(&o));
+    let f = |fmt: &str| text(&elfo(&home, &["inspect", "-f", fmt, "srv"]));
+    assert_eq!(f("{{.NetworkSettings.IPAddress}}").trim(), "10.9.0.5");
+    assert_eq!(
+        f("{{.NetworkSettings.MacAddress}}").trim(),
+        "02:42:0a:09:00:05"
+    );
+    let o = elfo(&home, &["exec", "srv", "/bin/busybox", "ip", "addr"]);
+    assert!(text(&o).contains("inet 10.9.0.5/16"), "{}", describe(&o));
+    let _ = elfo(&home, &["rm", "-f", "srv"]);
+    let _ = elfo(&home, &["network", "rm", "nn"]);
+}
+
+#[test]
+fn namespace_and_device_options_follow_docker() {
+    let (home, ctx) = (folder("home-engns"), folder("ctx-engns"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let fails = |args: &[&str], want: &str| {
+        let mut a = vec!["run", "--rm"];
+        a.extend_from_slice(args);
+        a.extend_from_slice(&["bb", "true"]);
+        let o = elfo(&home, &a);
+        assert!(!o.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains(want), "{args:?}: {err}");
+    };
+    fails(&["--ipc", "bogus"], "invalid IPC mode: bogus");
+    fails(&["--pid", "bogus"], "invalid PID mode: bogus");
+    fails(&["--uts", "bogus"], "invalid UTS mode: bogus");
+    fails(
+        &["--runtime", "kata"],
+        "unknown or invalid runtime name: kata",
+    );
+    fails(
+        &["--device-cgroup-rule", "x 1:2 rwm"],
+        "invalid device cgroup rule format: 'x 1:2 rwm'",
+    );
+    fails(&["--gpus", "all"], "could not select device driver");
+    fails(
+        &["--storage-opt", "size=1G"],
+        "supported only for overlay over xfs",
+    );
+    fails(
+        &["--device", "/dev/nonexistent"],
+        "error gathering device information while adding custom device \"/dev/nonexistent\"",
+    );
+    fails(&["--volume-driver", "foo"], "plugin \"foo\" not found");
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "ns1",
+            "--annotation",
+            "a=b",
+            "--device-cgroup-rule",
+            "c 1:3 rmw",
+            "--runtime",
+            "runc",
+            "--ipc",
+            "shareable",
+            "bb",
+            "sleep",
+            "30",
+        ],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(
+        &home,
+        &[
+            "inspect",
+            "--format",
+            "{{.HostConfig.IpcMode}} {{.HostConfig.Runtime}}",
+            "ns1",
+        ],
+    );
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "shareable runc");
+    let _ = elfo(&home, &["rm", "-f", "ns1"]);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&ctx);
+}

@@ -863,7 +863,7 @@ fn network_row(name: &str) -> Value {
             id.clone(),
             json!({
                 "Name": n, "EndpointID": sha256::hex(format!("{name}/{id}").as_bytes()),
-                "MacAddress": "", "IPv4Address": if idx.is_empty() { String::new() } else { format!("127.77.0.{idx}/32") },
+                "MacAddress": "", "IPv4Address": if idx.is_empty() { String::new() } else { format!("{}/32", fixed_address(&n).unwrap_or_else(|| format!("127.77.0.{idx}"))) },
                 "IPv6Address": "",
             }),
         );
@@ -1366,6 +1366,13 @@ pub fn check_networks(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `ipv4_address` of the container's manifest, if it asked for one.
+pub fn fixed_address(name: &str) -> Option<String> {
+    let file = c::spec(name).get("file").cloned()?;
+    let m = crate::compose::parse(&fs::read_to_string(file).ok()?).ok()?;
+    (!m.ipv4.is_empty()).then_some(m.ipv4)
+}
+
 /// The names the container sees: for each running peer on a shared network, its name, id prefix and
 /// aliases, at `127.77.0.<index>`.
 pub fn hosts_of(name: &str) -> Vec<(String, String)> {
@@ -1396,7 +1403,11 @@ pub fn hosts_of(name: &str) -> Vec<(String, String)> {
         if let Some(id) = c::read(&peer).get("id") {
             names.push(id.chars().take(12).collect());
         }
-        let address = format!("127.77.0.{idx}");
+        let fixed = fixed_address(&peer);
+        let address = fixed.clone().unwrap_or_else(|| format!("127.77.0.{idx}"));
+        if fixed.is_some() {
+            out.push((format!("#{idx}"), address.clone()));
+        }
         for n in names {
             if !out.iter().any(|(h, _)| *h == n) {
                 out.push((n, address.clone()));

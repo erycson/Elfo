@@ -126,6 +126,9 @@ pub fn lookup(guest: &str) -> Option<Entry> {
     if guest == "/sys/fs/cgroup" || guest.starts_with("/sys/fs/cgroup/") {
         return cgroup(guest.strip_prefix("/sys/fs/cgroup")?.trim_matches('/'));
     }
+    if guest == "/sys/class/net" || guest.starts_with("/sys/class/net/") {
+        return net_class(guest.strip_prefix("/sys/class/net")?.trim_matches('/'));
+    }
     let p = parts(guest)?;
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
@@ -135,6 +138,44 @@ pub fn lookup(guest: &str) -> Option<Entry> {
         ["uptime"] => Some(Entry::File(uptime().into_bytes())),
         ["mounts"] => Some(Entry::File(mounts().into_bytes())),
         ["sys", rest @ ..] => sysctl(rest),
+        ["1"] if crate::tree::has_init() => Some(Entry::Dir(
+            ["cmdline", "comm", "stat", "status"]
+                .iter()
+                .map(|n| ((*n).to_string(), DT_REG))
+                .collect(),
+        )),
+        ["1", f] if crate::tree::has_init() => {
+            let text = match *f {
+                "cmdline" => crate::limits::get("init_cmd").unwrap_or_default(),
+                "comm" => "docker-init
+"
+                .into(),
+                "stat" => {
+                    let mut f: Vec<String> = vec!["0".into(); STAT_FIELDS];
+                    f[0] = "1".into();
+                    f[1] = "(docker-init)".into();
+                    f[2] = "S".into();
+                    f[4] = "1".into();
+                    f[5] = "1".into();
+                    format!(
+                        "{}
+",
+                        f.join(" ")
+                    )
+                }
+                "status" => "Name:	docker-init
+State:	S (sleeping)
+Tgid:	1
+Pid:	1
+PPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+"
+                .into(),
+                _ => return None,
+            };
+            Some(Entry::File(text.into_bytes()))
+        }
         ["self"] => Some(Entry::Dir(process_entries(true))),
         ["self", rest @ ..] => {
             let g = lock();
@@ -166,15 +207,19 @@ pub fn link(guest: &str) -> Option<String> {
 
 /// /proc entries at the root: the process itself (self and pid), and the system files.
 fn root_entries() -> Vec<(String, u8)> {
-    vec![
-        ("self".into(), DT_LNK),
+    let mut v = vec![("self".into(), DT_LNK)];
+    if crate::tree::has_init() {
+        v.push(("1".into(), DT_DIR));
+    }
+    v.extend([
         (pid_text(), DT_DIR),
         ("meminfo".into(), DT_REG),
         ("cpuinfo".into(), DT_REG),
         ("uptime".into(), DT_REG),
         ("mounts".into(), DT_LNK),
         ("sys".into(), DT_DIR),
-    ]
+    ]);
+    v
 }
 
 /// /proc/self entries. `task` does not repeat inside task/<tid>.
@@ -626,6 +671,60 @@ fn uptime() -> String {
     // SAFETY: GetTickCount64 has no preconditions.
     let ms = unsafe { GetTickCount64() };
     format!("{}.{:02} 0.00\n", ms / 1000, (ms % 1000) / 10)
+}
+
+/// /sys/class/net: one folder per interface, with the files programs read.
+fn net_class(rest: &str) -> Option<Entry> {
+    let all = crate::files::netlink::interfaces();
+    if rest.is_empty() {
+        return Some(Entry::Dir(
+            all.iter().map(|i| (i.name.clone(), DT_DIR)).collect(),
+        ));
+    }
+    let (name, file) = match rest.split_once('/') {
+        Some((n, f)) => (n, Some(f)),
+        None => (rest, None),
+    };
+    let i = all.iter().find(|i| i.name == name)?;
+    let Some(file) = file else {
+        return Some(Entry::Dir(
+            [
+                "address",
+                "broadcast",
+                "flags",
+                "ifindex",
+                "mtu",
+                "operstate",
+                "type",
+            ]
+            .iter()
+            .map(|n| ((*n).to_string(), DT_REG))
+            .collect(),
+        ));
+    };
+    let mac = i
+        .mac
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let text = match file {
+        "address" => mac,
+        "broadcast" => "ff:ff:ff:ff:ff:ff".into(),
+        "flags" => format!("{:#x}", i.flags),
+        "ifindex" => i.index.to_string(),
+        "mtu" => i.mtu.to_string(),
+        "operstate" => if i.name == "lo" { "unknown" } else { "up" }.into(),
+        "type" => if i.name == "lo" { "772" } else { "1" }.into(),
+        _ => return None,
+    };
+    Some(Entry::File(
+        format!(
+            "{text}
+"
+        )
+        .into_bytes(),
+    ))
 }
 
 /// Kernel parameters a container sees, with Docker's values (and what `sysctls` changed).

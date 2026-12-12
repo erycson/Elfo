@@ -235,9 +235,19 @@ pub fn detach_requested(args: &[String]) -> bool {
 
 // ---- start / stop / ... --------------------------------------------------------------------
 
+/// `--sig-proxy` (on by default); `--sig-proxy=false` turns it off.
+fn sig_proxy(args: &[String]) -> bool {
+    !args
+        .iter()
+        .any(|a| a == "--sig-proxy=false" || a == "--sig-proxy=0")
+}
+
 pub fn start(args: &[String]) -> i32 {
     let (flags, names) = split_flags(args, &[]);
-    if let Err(e) = unknown(&flags, &["-a", "--attach", "-i", "--interactive"]) {
+    if let Err(e) = unknown(
+        &flags,
+        &["-a", "--attach", "-i", "--interactive", "--detach-keys"],
+    ) {
         return fail(e);
     }
     let attach = has(&flags, &["-a", "--attach"]);
@@ -249,17 +259,34 @@ pub fn start(args: &[String]) -> i32 {
         && code == 0
         && let Some(n) = names.first().and_then(|n| target(n).ok())
     {
-        return follow_until_exit(&n);
+        return follow(&n, sig_proxy(args));
     }
     code
 }
 
 pub fn follow_until_exit(name: &str) -> i32 {
+    follow(name, true)
+}
+
+/// Prints the container's output until it ends. Ctrl+C goes to the container as SIGINT while
+/// `proxy` is on (Docker's `--sig-proxy`, the default); without it, the follower lets go and
+/// leaves the container running, with status 130.
+pub fn follow(name: &str, proxy: bool) -> i32 {
     catch_ctrl_c();
     let mut off = 0u64;
     loop {
         print_log(name, &mut off, false);
-        if c::running(name).is_none() || interrupted() {
+        if proxy
+            && interrupted()
+            && let Some(pid) = c::running(name)
+        {
+            INTERRUPTED.store(false, SeqCst);
+            status::signal_id(pid, 2);
+        }
+        if !proxy && interrupted() {
+            return 130;
+        }
+        if c::running(name).is_none() {
             print_log(name, &mut off, false);
             return c::read(name)
                 .get("exit")
@@ -975,8 +1002,33 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
             "Labels": labels,
             "Hostname": reg.get("hostname").cloned().unwrap_or_default(),
         },
-        "NetworkSettings": {"Ports": {}},
+        "NetworkSettings": network_settings(&spec),
     }))
+}
+
+/// `IPAddress` and `MacAddress` as the container's `eth0` shows them.
+fn network_settings(spec: &std::collections::BTreeMap<String, String>) -> serde_json::Value {
+    let m = spec
+        .get("file")
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| crate::compose::parse(&t).ok());
+    let Some(m) = m else {
+        return json!({"Ports": {}});
+    };
+    let index = spec.get("index").and_then(|i| i.parse::<u8>().ok());
+    let ip: std::net::Ipv4Addr = m.ipv4.parse().unwrap_or_else(|_| match index {
+        Some(i) => std::net::Ipv4Addr::new(127, 77, 0, i),
+        None => std::net::Ipv4Addr::new(172, 17, 0, 2),
+    });
+    json!({
+        "Ports": {},
+        "IPAddress": ip.to_string(),
+        "IPPrefixLen": 16,
+        "Gateway": "",
+        "MacAddress": crate::compose::mac_of(&m, ip.octets()),
+        "GlobalIPv6Address": m.ipv6,
+        "LinkLocalIPv4Addresses": m.link_local,
+    })
 }
 
 /// `HostConfig` resource fields (what `docker inspect` shows), from the container's manifest.
@@ -1007,7 +1059,7 @@ fn resources_json(file: Option<&str>) -> serde_json::Value {
         })
         .collect();
     let cpus = crate::compose::cpu_numbers(&m);
-    json!({
+    let mut out = json!({
         "Memory": m.memory.unwrap_or(0),
         "MemorySwap": l.num("memswap").unwrap_or(if m.memory.is_some() { 2 * m.memory.unwrap_or(0) as i64 } else { 0 }),
         "MemoryReservation": n("reservation"),
@@ -1041,7 +1093,24 @@ fn resources_json(file: Option<&str>) -> serde_json::Value {
         "SecurityOpt": l.list("security_opt"),
         "Sysctls": l.list("sysctls").iter().filter_map(|s| s.split_once('='))
             .map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
-    })
+    });
+    let more = json!({
+        "IpcMode": l.get("ipc").unwrap_or("private"),
+        "PidMode": l.get("pid").unwrap_or(""),
+        "UTSMode": l.get("uts").unwrap_or(""),
+        "UsernsMode": l.get("userns_mode").unwrap_or(""),
+        "CgroupnsMode": l.get("cgroup").unwrap_or("private"),
+        "CgroupParent": l.get("cgroup_parent").unwrap_or(""),
+        "Runtime": l.get("runtime").unwrap_or("runc"),
+        "Isolation": l.get("isolation").unwrap_or(""),
+        "DeviceCgroupRules": l.list("device_rules"),
+        "Annotations": l.list("annotations").iter().filter_map(|s| s.split_once('='))
+            .map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+    });
+    if let (Some(o), Some(m)) = (out.as_object_mut(), more.as_object()) {
+        o.extend(m.clone());
+    }
+    out
 }
 
 pub fn inspect(args: &[String]) -> i32 {
@@ -1941,7 +2010,7 @@ pub fn attach(args: &[String]) -> i32 {
         return fail("attach needs a container");
     };
     match target(name) {
-        Ok(n) if c::running(&n).is_some() => follow_until_exit(&n),
+        Ok(n) if c::running(&n).is_some() => follow(&n, sig_proxy(args)),
         Ok(n) => fail(format!("container {n} is not running")),
         Err(e) => fail(e),
     }

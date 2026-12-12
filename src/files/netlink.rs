@@ -51,6 +51,19 @@ pub fn interfaces() -> Vec<Interface> {
         v4: vec![([127, 0, 0, 1], 8)],
         v6: vec![([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 128)],
     }];
+    // A container has its own `eth0`, with the address and MAC Docker would give it.
+    if let Some((ip, mac)) = crate::ports::identity() {
+        v.push(Interface {
+            name: "eth0".into(),
+            index: 2,
+            mac,
+            mtu: 1500,
+            flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST,
+            v4: vec![(ip, 16)],
+            v6: Vec::new(),
+        });
+        return v;
+    }
     let mut size = 16384u32;
     let mut buf: Vec<u64> = Vec::new();
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
