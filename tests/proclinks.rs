@@ -1,4 +1,4 @@
-//! /proc: DT_LNK nas entradas que são links e /proc/self/exe com caminho completo.
+//! /proc: DT_LNK on entries that are links and /proc/self/exe with the full path.
 
 mod common;
 use common::{describe, fixture, run_loader};
@@ -9,7 +9,7 @@ fn proc_links() {
         let out = run_loader(&fixture("musl/proclinks"), &[], env);
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            out.status.success() && !text.contains("FALHOU") && text.ends_with("fim 0\n"),
+            out.status.success() && !text.contains("FAILED") && text.ends_with("end 0\n"),
             "{}",
             describe(&out)
         );

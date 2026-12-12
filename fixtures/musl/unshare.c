@@ -1,4 +1,4 @@
-// unshare: UTS e IPC viram do processo; PID e rede ficam proibidos.
+// unshare: UTS and IPC become per-process; PID and network stay forbidden.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -11,16 +11,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static int erros;
-static void confere(const char *nome, int ok) {
-    printf("%s %s", nome, ok ? "ok" : "FALHOU");
+static int errors;
+static void check(const char *name, int ok) {
+    printf("%s %s", name, ok ? "ok" : "FAILED");
     if (!ok) printf(": %s", strerror(errno));
     printf("\n");
     fflush(stdout);
-    erros += !ok;
+    errors += !ok;
 }
 
-static void le_host(char *dst, int n) {
+static void read_host(char *dst, int n) {
     int fd = open("/proc/sys/kernel/hostname", O_RDONLY);
     int r = read(fd, dst, n - 1);
     close(fd);
@@ -31,15 +31,15 @@ static void le_host(char *dst, int n) {
 int main(void) {
     struct utsname u;
     char h[80];
-    confere("uname", uname(&u) == 0 && !strcmp(u.sysname, "Linux"));
-    confere("sethostname", sethostname("compartilhado", 13) == 0);
+    check("uname", uname(&u) == 0 && !strcmp(u.sysname, "Linux"));
+    check("sethostname", sethostname("shared", 6) == 0);
     uname(&u);
-    le_host(h, sizeof h);
-    confere("hostname_uname_proc", !strcmp(u.nodename, "compartilhado") && !strcmp(h, "compartilhado"));
-    confere("host_longo", sethostname("x", 100) == -1 && errno == EINVAL);
-    confere("domain", setdomainname("dom", 3) == 0 && (uname(&u), !strcmp(u.domainname, "dom")));
+    read_host(h, sizeof h);
+    check("hostname_uname_proc", !strcmp(u.nodename, "shared") && !strcmp(h, "shared"));
+    check("host_long", sethostname("x", 100) == -1 && errno == EINVAL);
+    check("domain", setdomainname("dom", 3) == 0 && (uname(&u), !strcmp(u.domainname, "dom")));
 
-    // Sem unshare, o filho enxerga o nome que o pai mudou depois.
+    // Without unshare, the child sees the name the parent changed later.
     int p[2];
     pipe(p);
     pid_t f = fork();
@@ -48,31 +48,31 @@ int main(void) {
         read(p[0], &b, 1);
         struct utsname v;
         uname(&v);
-        _exit(!strcmp(v.nodename, "novo") ? 0 : 1);
+        _exit(!strcmp(v.nodename, "new") ? 0 : 1);
     }
-    sethostname("novo", 4);
+    sethostname("new", 3);
     write(p[1], "x", 1);
     int st;
     waitpid(f, &st, 0);
-    confere("host_global", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    check("host_global", WIFEXITED(st) && WEXITSTATUS(st) == 0);
 
-    // Com CLONE_NEWUTS, o filho muda só o dele.
+    // With CLONE_NEWUTS, the child changes only its own.
     f = fork();
     if (f == 0) {
         if (unshare(CLONE_NEWUTS) != 0) _exit(2);
-        sethostname("isolado", 7);
+        sethostname("isolated", 8);
         struct utsname v;
         uname(&v);
-        _exit(!strcmp(v.nodename, "isolado") ? 0 : 1);
+        _exit(!strcmp(v.nodename, "isolated") ? 0 : 1);
     }
     waitpid(f, &st, 0);
-    confere("uts_isolado", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    check("uts_isolated", WIFEXITED(st) && WEXITSTATUS(st) == 0);
     uname(&u);
-    confere("uts_pai_igual", !strcmp(u.nodename, "novo"));
+    check("uts_parent_same", !strcmp(u.nodename, "new"));
 
-    // IPC: a fila do pai some dentro do espaço novo, e o que o filho cria não vaza.
+    // IPC: the parent's queue vanishes inside the new namespace, and what the child creates does not leak.
     int q = msgget(0x7777, IPC_CREAT | 0600);
-    confere("msgget", q >= 0);
+    check("msgget", q >= 0);
     f = fork();
     if (f == 0) {
         if (unshare(CLONE_NEWIPC) != 0) _exit(2);
@@ -84,13 +84,13 @@ int main(void) {
         _exit(errno == EINVAL ? 0 : 5);
     }
     waitpid(f, &st, 0);
-    confere("ipc_isolado", WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    confere("ipc_pai_intacto", msgctl(q, IPC_RMID, 0) == 0);
+    check("ipc_isolated", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    check("ipc_parent_intact", msgctl(q, IPC_RMID, 0) == 0);
 
-    confere("newpid", unshare(CLONE_NEWPID) == -1 && errno == EPERM);
-    confere("newnet", unshare(CLONE_NEWNET) == -1 && errno == EPERM);
-    confere("flag_invalida", unshare(0x1) == -1 && errno == EINVAL);
-    confere("newns_ok", unshare(CLONE_NEWNS) == 0);
-    printf("fim %d\n", erros);
-    return erros != 0;
+    check("newpid", unshare(CLONE_NEWPID) == -1 && errno == EPERM);
+    check("newnet", unshare(CLONE_NEWNET) == -1 && errno == EPERM);
+    check("invalid_flag", unshare(0x1) == -1 && errno == EINVAL);
+    check("newns_ok", unshare(CLONE_NEWNS) == 0);
+    printf("end %d\n", errors);
+    return errors != 0;
 }

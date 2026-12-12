@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include <pthread.h>
 
-/* Lê o self pointer via %fs:0 (exercita a emulação de acesso fs:). */
+/* Reads the self pointer through %fs:0 (exercises the emulation of fs: accesses). */
 int main(void) {
     void *via_fs;
     __asm__ volatile("movq %%fs:0, %0" : "=r"(via_fs));

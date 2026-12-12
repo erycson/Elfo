@@ -1,5 +1,5 @@
-// Sinais como no Linux: siginfo e ucontext, falhas síncronas, pilha alternativa, entrega no meio
-// de um laço, temporizadores, E/S interrompida e sinais entre processos.
+// Signals as on Linux: siginfo and ucontext, synchronous faults, alternate stack, delivery in the middle
+// of a loop, timers, interrupted I/O and signals between processes.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fenv.h>
@@ -23,54 +23,54 @@
 #define OK(c)                                                    \
     do {                                                         \
         if (!(c)) {                                              \
-            printf("FALHOU linha %d: %s (errno %d)\n", __LINE__, \
+            printf("FAILED line %d: %s (errno %d)\n", __LINE__,  \
                    #c, errno);                                   \
             exit(1);                                             \
         }                                                        \
     } while (0)
 
-static volatile sig_atomic_t veio, codigo, remetente, valor;
-static void *volatile falha;
-static sigjmp_buf volta;
-static char pilha[64 * 1024];
-static volatile sig_atomic_t na_alternativa;
+static volatile sig_atomic_t got, code, sender, value;
+static void *volatile fault;
+static sigjmp_buf jump_back;
+static char altstack[64 * 1024];
+static volatile sig_atomic_t on_altstack;
 
-static void anota(int s, siginfo_t *i, void *u) {
+static void note(int s, siginfo_t *i, void *u) {
     (void)u;
-    veio = s;
-    codigo = i->si_code;
-    remetente = i->si_pid;
-    valor = i->si_value.sival_int;
-    char aqui;
-    na_alternativa = &aqui >= pilha && &aqui < pilha + sizeof pilha;
+    got = s;
+    code = i->si_code;
+    sender = i->si_pid;
+    value = i->si_value.sival_int;
+    char here;
+    on_altstack = &here >= altstack && &here < altstack + sizeof altstack;
 }
 
-static void salta(int s, siginfo_t *i, void *u) {
-    anota(s, i, u);
-    falha = i->si_addr;
-    siglongjmp(volta, 1);
+static void jump(int s, siginfo_t *i, void *u) {
+    note(s, i, u);
+    fault = i->si_addr;
+    siglongjmp(jump_back, 1);
 }
 
-// Conserta a falha mudando o rip salvo no ucontext, e o handler volta normalmente.
-static void pula_ud2(int s, siginfo_t *i, void *u) {
-    anota(s, i, u);
+// Fixes the fault by changing the rip saved in the ucontext, and the handler returns normally.
+static void skip_ud2(int s, siginfo_t *i, void *u) {
+    note(s, i, u);
     ((ucontext_t *)u)->uc_mcontext.gregs[REG_RIP] += 2;
 }
 
-static void libera(int s, siginfo_t *i, void *u) {
-    anota(s, i, u);
-    falha = i->si_addr;
+static void unprotect(int s, siginfo_t *i, void *u) {
+    note(s, i, u);
+    fault = i->si_addr;
     mprotect((void *)((uintptr_t)i->si_addr & ~4095UL), 4096, PROT_READ | PROT_WRITE);
 }
 
-static void na_pilha(int s, siginfo_t *i, void *u) {
-    anota(s, i, u);
+static void on_stack(int s, siginfo_t *i, void *u) {
+    note(s, i, u);
     stack_t v, n = {.ss_flags = SS_DISABLE};
-    OK(na_alternativa && sigaltstack(0, &v) == 0 && v.ss_flags == SS_ONSTACK);
+    OK(on_altstack && sigaltstack(0, &v) == 0 && v.ss_flags == SS_ONSTACK);
     OK(sigaltstack(&n, 0) == -1 && errno == EPERM);
 }
 
-static void trata(int s, void (*h)(int, siginfo_t *, void *), int flags) {
+static void handle(int s, void (*h)(int, siginfo_t *, void *), int flags) {
     struct sigaction a;
     memset(&a, 0, sizeof a);
     a.sa_sigaction = h;
@@ -78,64 +78,64 @@ static void trata(int s, void (*h)(int, siginfo_t *, void *), int flags) {
     OK(sigaction(s, &a, 0) == 0);
 }
 
-static void falhas(void) {
-    trata(SIGSEGV, salta, 0);
-    if (!sigsetjmp(volta, 1)) {
+static void faults(void) {
+    handle(SIGSEGV, jump, 0);
+    if (!sigsetjmp(jump_back, 1)) {
         *(volatile int *)16 = 1;
         OK(0);
     }
-    OK(veio == SIGSEGV && falha == (void *)16 && codigo == SEGV_MAPERR);
+    OK(got == SIGSEGV && fault == (void *)16 && code == SEGV_MAPERR);
 
     char *p = mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     OK(p != MAP_FAILED);
-    if (!sigsetjmp(volta, 1)) {
+    if (!sigsetjmp(jump_back, 1)) {
         p[1] = 1;
         OK(0);
     }
-    OK(falha == p + 1 && codigo == SEGV_ACCERR);
-    // O handler abre a página e a instrução roda de novo.
-    trata(SIGSEGV, libera, 0);
+    OK(fault == p + 1 && code == SEGV_ACCERR);
+    // The handler opens the page and the instruction runs again.
+    handle(SIGSEGV, unprotect, 0);
     p[2] = 7;
-    OK(p[2] == 7 && falha == p + 2);
+    OK(p[2] == 7 && fault == p + 2);
 
-    trata(SIGFPE, salta, 0);
-    if (!sigsetjmp(volta, 1)) {
+    handle(SIGFPE, jump, 0);
+    if (!sigsetjmp(jump_back, 1)) {
         volatile int zero = 0, x = 1;
         x = x / zero;
         OK(0);
     }
-    OK(veio == SIGFPE && codigo == FPE_INTDIV);
+    OK(got == SIGFPE && code == FPE_INTDIV);
 
-    trata(SIGILL, pula_ud2, 0);
-    veio = 0;
+    handle(SIGILL, skip_ud2, 0);
+    got = 0;
     __asm__ volatile("ud2");
-    OK(veio == SIGILL);
+    OK(got == SIGILL);
 
-    trata(SIGTRAP, anota, 0);
-    veio = 0;
+    handle(SIGTRAP, note, 0);
+    got = 0;
     __asm__ volatile("int3");
-    OK(veio == SIGTRAP);
+    OK(got == SIGTRAP);
 
-    stack_t s = {.ss_sp = pilha, .ss_size = sizeof pilha}, velha;
-    OK(sigaltstack(&s, &velha) == 0 && (velha.ss_flags & SS_DISABLE));
-    trata(SIGSEGV, salta, SA_ONSTACK);
-    if (!sigsetjmp(volta, 1)) {
+    stack_t s = {.ss_sp = altstack, .ss_size = sizeof altstack}, old;
+    OK(sigaltstack(&s, &old) == 0 && (old.ss_flags & SS_DISABLE));
+    handle(SIGSEGV, jump, SA_ONSTACK);
+    if (!sigsetjmp(jump_back, 1)) {
         *(volatile int *)32 = 1;
         OK(0);
     }
-    OK(na_alternativa);
-    // Dentro da pilha alternativa o Linux diz SS_ONSTACK e recusa trocá-la.
-    veio = 0;
-    trata(SIGUSR1, na_pilha, SA_ONSTACK);
-    OK(raise(SIGUSR1) == 0 && veio == SIGUSR1);
-    OK(sigaltstack(0, &velha) == 0 && velha.ss_flags == 0 && velha.ss_sp == pilha);
+    OK(on_altstack);
+    // Inside the alternate stack Linux reports SS_ONSTACK and refuses to change it.
+    got = 0;
+    handle(SIGUSR1, on_stack, SA_ONSTACK);
+    OK(raise(SIGUSR1) == 0 && got == SIGUSR1);
+    OK(sigaltstack(0, &old) == 0 && old.ss_flags == 0 && old.ss_sp == altstack);
     signal(SIGSEGV, SIG_DFL);
-    puts("falhas ok");
+    puts("faults ok");
 }
 
-static void registradores(void) {
-    trata(SIGUSR1, anota, 0);
-    // O handler suja registradores e a conta em ponto flutuante continua certa.
+static void registers(void) {
+    handle(SIGUSR1, note, 0);
+    // The handler dirties registers and the floating-point computation stays correct.
     volatile double base = 1.5;
     double a = base * 3;
     long r;
@@ -143,90 +143,90 @@ static void registradores(void) {
     __asm__ volatile("syscall" : "=a"(r) : "a"(62), "D"((long)getpid()), "S"((long)SIGUSR1), "r"(r12)
                      : "rcx", "r11", "memory");
     OK(r == 0 && r12 == 0x1234 && a == 4.5);
-    OK(veio == SIGUSR1 && codigo == SI_USER && remetente == getpid() && !na_alternativa);
+    OK(got == SIGUSR1 && code == SI_USER && sender == getpid() && !on_altstack);
 
     union sigval v = {.sival_int = 77};
     OK(sigqueue(getpid(), SIGUSR1, v) == 0);
-    OK(codigo == SI_QUEUE && valor == 77);
+    OK(code == SI_QUEUE && value == 77);
     puts("siginfo ok");
 }
 
-static volatile sig_atomic_t contagem;
-static void conta(int s) {
+static volatile sig_atomic_t count;
+static void counter(int s) {
     (void)s;
-    contagem++;
+    count++;
 }
 
-// Suja todos os YMM: a volta do handler tem de repor as duas metades.
-static void suja_ymm(int s) {
+// Dirties all the YMM: the handler's return must restore both halves.
+static void dirty_ymm(int s) {
     (void)s;
     __asm__ volatile("vzeroall");
-    contagem++;
+    count++;
 }
 
 __attribute__((target("avx"))) static void avx(void) {
-    static const uint64_t antes[4] = {0x1111, 0x2222, 0x3333, 0x4444};
-    uint64_t depois[4];
-    signal(SIGALRM, suja_ymm);
-    signal(SIGUSR1, suja_ymm);
-    // Interrompido no meio de um laço, sem syscall.
-    contagem = 0;
+    static const uint64_t before[4] = {0x1111, 0x2222, 0x3333, 0x4444};
+    uint64_t after[4];
+    signal(SIGALRM, dirty_ymm);
+    signal(SIGUSR1, dirty_ymm);
+    // Interrupted in the middle of a loop, with no syscall.
+    count = 0;
     ualarm(30000, 0);
     __asm__ volatile("vmovdqu %1, %%ymm7\n"
                      "1: cmpl $0, %2\n"
                      "je 1b\n"
                      "vmovdqu %%ymm7, %0\n"
-                     : "=m"(depois)
-                     : "m"(antes), "m"(contagem)
+                     : "=m"(after)
+                     : "m"(before), "m"(count)
                      : "xmm7", "cc", "memory");
-    OK(!memcmp(antes, depois, sizeof antes));
-    // Na volta de um syscall, com o handler rodando no meio.
-    sigset_t um;
-    sigemptyset(&um);
-    sigaddset(&um, SIGUSR1);
-    OK(sigprocmask(SIG_BLOCK, &um, 0) == 0 && raise(SIGUSR1) == 0);
-    contagem = 0;
-    memset(depois, 0, sizeof depois);
-    register long dez __asm__("r10") = 8;
+    OK(!memcmp(before, after, sizeof before));
+    // On the return from a syscall, with the handler running in the middle.
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR1);
+    OK(sigprocmask(SIG_BLOCK, &one, 0) == 0 && raise(SIGUSR1) == 0);
+    count = 0;
+    memset(after, 0, sizeof after);
+    register long sigsetsize __asm__("r10") = 8;
     long r;
     __asm__ volatile("vmovdqu %2, %%ymm9\n"
                      "syscall\n"
                      "vmovdqu %%ymm9, %1\n"
-                     : "=a"(r), "=m"(depois)
-                     : "m"(antes), "a"(14L), "D"((long)SIG_UNBLOCK), "S"(&um), "d"(0L), "r"(dez)
+                     : "=a"(r), "=m"(after)
+                     : "m"(before), "a"(14L), "D"((long)SIG_UNBLOCK), "S"(&one), "d"(0L), "r"(sigsetsize)
                      : "xmm9", "rcx", "r11", "memory");
-    OK(r == 0 && contagem == 1 && !memcmp(antes, depois, sizeof antes));
+    OK(r == 0 && count == 1 && !memcmp(before, after, sizeof before));
     puts("avx ok");
 }
 
-static double agora(void) {
+static double now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
-static void relogios(void) {
-    signal(SIGALRM, conta);
-    // Laço sem nenhuma syscall: o sinal precisa interromper o código no meio.
-    contagem = 0;
+static void clocks(void) {
+    signal(SIGALRM, counter);
+    // Loop with no syscall at all: the signal has to interrupt the code in the middle.
+    count = 0;
     struct itimerval it = {{0, 0}, {0, 50000}};
     OK(setitimer(ITIMER_REAL, &it, 0) == 0);
-    while (!contagem)
+    while (!count)
         __asm__ volatile("");
-    // Periódico.
-    contagem = 0;
+    // Periodic.
+    count = 0;
     struct itimerval p = {{0, 20000}, {0, 20000}};
     OK(setitimer(ITIMER_REAL, &p, 0) == 0);
-    while (contagem < 3)
+    while (count < 3)
         __asm__ volatile("");
     memset(&p, 0, sizeof p);
     OK(setitimer(ITIMER_REAL, &p, 0) == 0);
 
-    contagem = 0;
-    double ini = agora();
+    count = 0;
+    double start = now();
     OK(alarm(1) == 0);
-    OK(pause() == -1 && errno == EINTR && contagem == 1);
-    OK(agora() - ini > 0.9);
+    OK(pause() == -1 && errno == EINTR && count == 1);
+    OK(now() - start > 0.9);
 
     OK(alarm(100) == 0);
     OK(alarm(0) == 100);
@@ -237,33 +237,33 @@ static void relogios(void) {
     ev.sigev_notify = SIGEV_SIGNAL;
     ev.sigev_signo = SIGUSR2;
     ev.sigev_value.sival_int = 42;
-    trata(SIGUSR2, anota, 0);
+    handle(SIGUSR2, note, 0);
     OK(timer_create(CLOCK_MONOTONIC, &ev, &t) == 0);
     struct itimerspec q = {{0, 0}, {0, 30000000}};
-    veio = 0;
+    got = 0;
     OK(timer_settime(t, 0, &q, 0) == 0);
-    while (veio != SIGUSR2)
+    while (got != SIGUSR2)
         usleep(1000);
-    OK(codigo == SI_TIMER && valor == 42);
+    OK(code == SI_TIMER && value == 42);
     OK(timer_delete(t) == 0);
-    puts("relogios ok");
+    puts("clocks ok");
 }
 
-static void esperas(void) {
+static void waits(void) {
     int p[2];
-    char c, bloco[1 << 16];
+    char c, block[1 << 16];
     OK(pipe(p) == 0);
     struct sigaction a;
     memset(&a, 0, sizeof a);
-    a.sa_handler = conta;
+    a.sa_handler = counter;
     OK(sigaction(SIGALRM, &a, 0) == 0);
 
-    // Sem SA_RESTART a leitura volta com EINTR.
-    contagem = 0;
+    // Without SA_RESTART the read returns with EINTR.
+    count = 0;
     ualarm(30000, 0);
-    OK(read(p[0], &c, 1) == -1 && errno == EINTR && contagem == 1);
+    OK(read(p[0], &c, 1) == -1 && errno == EINTR && count == 1);
 
-    // Com SA_RESTART ela recomeça e recebe o dado que o segundo alarme faz chegar.
+    // With SA_RESTART it restarts and receives the data that the second alarm makes arrive.
     a.sa_flags = SA_RESTART;
     OK(sigaction(SIGALRM, &a, 0) == 0);
     pid_t f = fork();
@@ -273,55 +273,55 @@ static void esperas(void) {
         write(p[1], "z", 1);
         _exit(0);
     }
-    contagem = 0;
+    count = 0;
     ualarm(30000, 0);
-    OK(read(p[0], &c, 1) == 1 && c == 'z' && contagem == 1);
+    OK(read(p[0], &c, 1) == 1 && c == 'z' && count == 1);
     OK(waitpid(f, 0, 0) == f);
 
-    // Escrita bloqueada num pipe cheio também é interrompida.
+    // A write blocked on a full pipe is also interrupted.
     a.sa_flags = 0;
     OK(sigaction(SIGALRM, &a, 0) == 0);
-    memset(bloco, 1, sizeof bloco);
-    contagem = 0;
+    memset(block, 1, sizeof block);
+    count = 0;
     ualarm(50000, 0);
     ssize_t n, total = 0;
-    while ((n = write(p[1], bloco, sizeof bloco)) > 0)
+    while ((n = write(p[1], block, sizeof block)) > 0)
         total += n;
-    OK(n == -1 && errno == EINTR && total > 0 && contagem == 1);
+    OK(n == -1 && errno == EINTR && total > 0 && count == 1);
 
-    struct timespec d = {5, 0}, resto;
-    contagem = 0;
+    struct timespec d = {5, 0}, rest;
+    count = 0;
     ualarm(30000, 0);
-    OK(nanosleep(&d, &resto) == -1 && errno == EINTR && resto.tv_sec >= 4);
+    OK(nanosleep(&d, &rest) == -1 && errno == EINTR && rest.tv_sec >= 4);
 
-    sigset_t um, antes, vazio;
-    sigemptyset(&um);
-    sigaddset(&um, SIGUSR1);
-    sigemptyset(&vazio);
-    OK(sigprocmask(SIG_BLOCK, &um, &antes) == 0);
-    signal(SIGUSR1, conta);
-    contagem = 0;
-    OK(raise(SIGUSR1) == 0 && contagem == 0);
-    OK(sigpending(&antes) == 0 && sigismember(&antes, SIGUSR1));
-    OK(sigsuspend(&vazio) == -1 && errno == EINTR && contagem == 1);
-    OK(sigprocmask(SIG_BLOCK, 0, &antes) == 0 && sigismember(&antes, SIGUSR1));
+    sigset_t one, before, empty;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR1);
+    sigemptyset(&empty);
+    OK(sigprocmask(SIG_BLOCK, &one, &before) == 0);
+    signal(SIGUSR1, counter);
+    count = 0;
+    OK(raise(SIGUSR1) == 0 && count == 0);
+    OK(sigpending(&before) == 0 && sigismember(&before, SIGUSR1));
+    OK(sigsuspend(&empty) == -1 && errno == EINTR && count == 1);
+    OK(sigprocmask(SIG_BLOCK, 0, &before) == 0 && sigismember(&before, SIGUSR1));
 
     OK(raise(SIGUSR1) == 0);
     siginfo_t si;
-    struct timespec curto = {0, 10000000};
-    OK(sigtimedwait(&um, &si, &curto) == SIGUSR1 && contagem == 1);
-    OK(sigtimedwait(&um, &si, &curto) == -1 && errno == EAGAIN);
-    OK(sigprocmask(SIG_UNBLOCK, &um, 0) == 0);
-    puts("esperas ok");
+    struct timespec short_wait = {0, 10000000};
+    OK(sigtimedwait(&one, &si, &short_wait) == SIGUSR1 && count == 1);
+    OK(sigtimedwait(&one, &si, &short_wait) == -1 && errno == EAGAIN);
+    OK(sigprocmask(SIG_UNBLOCK, &one, 0) == 0);
+    puts("waits ok");
 }
 
-static void descritor(void) {
-    sigset_t um;
-    sigemptyset(&um);
-    sigaddset(&um, SIGUSR1);
-    sigaddset(&um, SIGALRM);
-    OK(sigprocmask(SIG_BLOCK, &um, 0) == 0);
-    int fd = signalfd(-1, &um, SFD_NONBLOCK | SFD_CLOEXEC);
+static void descriptor(void) {
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR1);
+    sigaddset(&one, SIGALRM);
+    OK(sigprocmask(SIG_BLOCK, &one, 0) == 0);
+    int fd = signalfd(-1, &one, SFD_NONBLOCK | SFD_CLOEXEC);
     OK(fd >= 0);
     struct signalfd_siginfo s[2];
     OK(read(fd, s, sizeof s) == -1 && errno == EAGAIN);
@@ -333,14 +333,14 @@ static void descritor(void) {
     OK(read(fd, s, sizeof s) == sizeof s[0]);
     OK(s[0].ssi_signo == SIGUSR1 && s[0].ssi_code == SI_QUEUE && s[0].ssi_int == 99);
     OK(s[0].ssi_pid == (uint32_t)getpid());
-    // Leitura bloqueante espera o sinal chegar.
+    // A blocking read waits for the signal to arrive.
     OK(fcntl(fd, F_SETFL, 0) == 0);
     ualarm(30000, 0);
     OK(read(fd, s, sizeof s) == sizeof s[0] && s[0].ssi_signo == SIGALRM);
     OK(close(fd) == 0);
-    OK(sigprocmask(SIG_UNBLOCK, &um, 0) == 0);
+    OK(sigprocmask(SIG_UNBLOCK, &one, 0) == 0);
 
-    // SIGCHLD ignorado: o filho não vira zumbi e o wait não acha ninguém.
+    // SIGCHLD ignored: the child does not become a zombie and wait finds nobody.
     signal(SIGCHLD, SIG_IGN);
     pid_t f = fork();
     if (f == 0)
@@ -348,93 +348,93 @@ static void descritor(void) {
     OK(f > 0 && waitpid(f, 0, 0) == -1 && errno == ECHILD);
     OK(kill(f, 0) == -1 && errno == ESRCH);
     signal(SIGCHLD, SIG_DFL);
-    // Zumbi ainda não colhido existe.
+    // A zombie not yet reaped exists.
     f = fork();
     if (f == 0)
         _exit(0);
     usleep(100000);
     OK(kill(f, 0) == 0 && kill(f, SIGTERM) == 0 && waitpid(f, 0, 0) == f);
-    puts("descritor ok");
+    puts("descriptor ok");
 }
 
-static void *gira(void *arg) {
-    volatile int *parar = arg;
-    while (!*parar)
+static void *spin(void *arg) {
+    volatile int *stop = arg;
+    while (!*stop)
         __asm__ volatile("");
     return 0;
 }
 
-static volatile pthread_t quem;
-static void marca_quem(int s) {
+static volatile pthread_t who;
+static void mark_who(int s) {
     (void)s;
-    quem = pthread_self();
-    contagem++;
+    who = pthread_self();
+    count++;
 }
 
-static void entre_threads(void) {
-    volatile int parar = 0;
+static void between_threads(void) {
+    volatile int stop = 0;
     pthread_t t;
-    signal(SIGUSR1, marca_quem);
-    OK(pthread_create(&t, 0, gira, (void *)&parar) == 0);
+    signal(SIGUSR1, mark_who);
+    OK(pthread_create(&t, 0, spin, (void *)&stop) == 0);
     usleep(10000);
-    contagem = 0;
+    count = 0;
     OK(pthread_kill(t, SIGUSR1) == 0);
-    for (int i = 0; i < 1000 && !contagem; i++)
+    for (int i = 0; i < 1000 && !count; i++)
         usleep(1000);
-    OK(contagem == 1 && pthread_equal(quem, t));
-    parar = 1;
+    OK(count == 1 && pthread_equal(who, t));
+    stop = 1;
     OK(pthread_join(t, 0) == 0);
     puts("threads ok");
 }
 
-static void entre_processos(void) {
+static void between_processes(void) {
     int p[2], st;
     char c;
     OK(pipe(p) == 0);
-    pid_t pai = getpid();
-    trata(SIGCHLD, anota, SA_RESTART);
+    pid_t parent = getpid();
+    handle(SIGCHLD, note, SA_RESTART);
 
-    // Filho que espera o sinal do pai e responde com outro.
-    sigset_t um, vazio;
-    sigemptyset(&um);
-    sigaddset(&um, SIGUSR1);
-    sigemptyset(&vazio);
-    sigprocmask(SIG_BLOCK, &um, 0);
-    trata(SIGUSR1, anota, 0);
+    // Child that waits for the parent's signal and answers with another.
+    sigset_t one, empty;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR1);
+    sigemptyset(&empty);
+    sigprocmask(SIG_BLOCK, &one, 0);
+    handle(SIGUSR1, note, 0);
     pid_t f = fork();
     OK(f >= 0);
     if (f == 0) {
-        OK(getppid() == pai);
+        OK(getppid() == parent);
         write(p[1], "p", 1);
-        sigsuspend(&vazio);
-        _exit(veio == SIGUSR1 && remetente == pai && kill(pai, SIGUSR1) == 0 ? 3 : 4);
+        sigsuspend(&empty);
+        _exit(got == SIGUSR1 && sender == parent && kill(parent, SIGUSR1) == 0 ? 3 : 4);
     }
     OK(read(p[0], &c, 1) == 1);
     OK(kill(f, 0) == 0 && kill(f, SIGUSR1) == 0);
-    while (!(veio == SIGUSR1 && remetente == f)) {
-        veio = 0;
-        sigsuspend(&vazio);
-        if (veio == SIGCHLD)
+    while (!(got == SIGUSR1 && sender == f)) {
+        got = 0;
+        sigsuspend(&empty);
+        if (got == SIGCHLD)
             break;
     }
     OK(waitpid(f, &st, 0) == f && WIFEXITED(st) && WEXITSTATUS(st) == 3);
-    sigprocmask(SIG_UNBLOCK, &um, 0);
+    sigprocmask(SIG_UNBLOCK, &one, 0);
 
-    // SIGTERM num filho que só calcula: morre e o pai vê o sinal.
+    // SIGTERM on a child that only computes: it dies and the parent sees the signal.
     f = fork();
     if (f == 0) {
         for (;;)
             __asm__ volatile("");
     }
     usleep(30000);
-    veio = 0;
+    got = 0;
     OK(kill(f, SIGTERM) == 0);
     OK(waitpid(f, &st, 0) == f && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
-    for (int i = 0; i < 1000 && veio != SIGCHLD; i++)
+    for (int i = 0; i < 1000 && got != SIGCHLD; i++)
         usleep(1000);
-    OK(veio == SIGCHLD && codigo == CLD_KILLED && remetente == f);
+    OK(got == SIGCHLD && code == CLD_KILLED && sender == f);
 
-    // Parar e continuar.
+    // Stop and continue.
     f = fork();
     if (f == 0) {
         for (;;)
@@ -446,35 +446,35 @@ static void entre_processos(void) {
     OK(kill(f, SIGCONT) == 0);
     OK(waitpid(f, &st, WCONTINUED) == f && WIFCONTINUED(st));
 
-    // Grupo de processos.
+    // Process group.
     OK(setpgid(f, f) == 0 && getpgid(f) == f && getpgid(0) != f);
     OK(kill(-f, SIGKILL) == 0);
     OK(waitpid(-f, &st, 0) == f && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
     OK(kill(f, 0) == -1 && errno == ESRCH);
 
-    // Falha sem handler no filho.
+    // Fault without a handler in the child.
     f = fork();
     if (f == 0) {
         *(volatile int *)8 = 1;
         _exit(0);
     }
     OK(waitpid(f, &st, 0) == f && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
-    puts("processos ok");
+    puts("processes ok");
 }
 
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
-    falhas();
-    registradores();
-    relogios();
+    faults();
+    registers();
+    clocks();
     if (__builtin_cpu_supports("avx"))
         avx();
     else
         puts("avx ok");
-    descritor();
-    esperas();
-    entre_threads();
-    entre_processos();
-    puts("sinais: tudo certo");
+    descriptor();
+    waits();
+    between_threads();
+    between_processes();
+    puts("signals: all good");
     return 0;
 }

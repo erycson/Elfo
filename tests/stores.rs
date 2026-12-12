@@ -1,4 +1,4 @@
-//! Loja local de imagens, `load`, volume nomeado e `build` de Dockerfile.
+//! Local image store, `load`, named volume and Dockerfile `build`.
 
 mod common;
 use common::{describe, fixture};
@@ -10,13 +10,13 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("ELFO_HOME", home)
         .output()
-        .expect("executar o loader")
+        .expect("run the loader")
 }
 
 fn folder(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("elfo-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).expect("criar a pasta");
+    std::fs::create_dir_all(&p).expect("create the folder");
     p
 }
 
@@ -26,38 +26,35 @@ fn text(o: &Output) -> String {
 
 #[test]
 fn dockerfile_scratch_load_and_run_by_name() {
-    let home = folder("casa");
+    let home = folder("home");
     let ctx = folder("ctx");
-    std::fs::copy(fixture("musl/hello"), ctx.join("hello")).expect("copiar");
+    std::fs::copy(fixture("musl/hello"), ctx.join("hello")).expect("copy");
     std::fs::write(
         ctx.join("Dockerfile"),
         "FROM scratch\nCOPY hello /bin/hello\nENTRYPOINT [\"/bin/hello\"]\n",
     )
-    .expect("escrever");
-    let tar = ctx.join("saida.tar");
+    .expect("write");
+    let tar = ctx.join("output.tar");
     let o = elfo(
         &home,
         &[
             "build",
             "-t",
-            "ola:1",
+            "hello:1",
             "-o",
             tar.to_str().expect("utf8"),
             ctx.to_str().expect("utf8"),
         ],
     );
     assert!(o.status.success(), "{}", describe(&o));
-    let o = elfo(&home, &["run", "ola:1"]);
+    let o = elfo(&home, &["run", "hello:1"]);
     assert_eq!(text(&o), "Hello from musl static!\n", "{}", describe(&o));
-    // Outra loja: o tar vira imagem com `load -t`.
-    let other = folder("outra");
-    let o = elfo(
-        &other,
-        &["load", tar.to_str().expect("utf8"), "-t", "copia"],
-    );
+    // Another store: the tar becomes an image with `load -t`.
+    let other = folder("other");
+    let o = elfo(&other, &["load", tar.to_str().expect("utf8"), "-t", "copy"]);
     assert!(o.status.success(), "{}", describe(&o));
-    assert_eq!(text(&elfo(&other, &["images"])), "copia:latest\n");
-    let o = elfo(&other, &["run", "copia"]);
+    assert_eq!(text(&elfo(&other, &["images"])), "copy:latest\n");
+    let o = elfo(&other, &["run", "copy"]);
     assert_eq!(text(&o), "Hello from musl static!\n", "{}", describe(&o));
     for p in [home, ctx, other] {
         let _ = std::fs::remove_dir_all(p);
@@ -70,45 +67,45 @@ fn dockerfile_with_run_and_stages() {
     if !busybox.is_file() {
         return;
     }
-    let home = folder("casa-run");
+    let home = folder("home-run");
     let ctx = folder("ctx-run");
-    std::fs::copy(&busybox, ctx.join("busybox")).expect("copiar");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
     std::fs::write(
         ctx.join("msg.txt"),
-        "do contexto
+        "from the context
 ",
     )
-    .expect("escrever");
-    std::fs::write(ctx.join("lixo.log"), "x").expect("escrever");
-    std::fs::write(ctx.join(".dockerignore"), "*.log\n").expect("escrever");
+    .expect("write");
+    std::fs::write(ctx.join("junk.log"), "x").expect("write");
+    std::fs::write(ctx.join(".dockerignore"), "*.log\n").expect("write");
     std::fs::write(
         ctx.join("Dockerfile"),
         "FROM scratch AS base\nCOPY busybox /bin/busybox\nRUN [\"/bin/busybox\", \"mkdir\", \"-p\", \"/bin\"]\n\
-         ARG QUEM=mundo\nENV QUEM=$QUEM\nCOPY msg.txt /msg.txt\n\
-         RUN [\"/bin/busybox\", \"sh\", \"-c\", \"/bin/busybox cp /msg.txt /copia.txt && /bin/busybox echo $QUEM >> /copia.txt\"]\n\
-         FROM scratch\nCOPY --from=base /bin/busybox /bin/busybox\nCOPY --from=base /copia.txt /copia.txt\n\
-         ENTRYPOINT [\"/bin/busybox\"]\nCMD [\"cat\", \"/copia.txt\"]\n",
+         ARG WHO=world\nENV WHO=$WHO\nCOPY msg.txt /msg.txt\n\
+         RUN [\"/bin/busybox\", \"sh\", \"-c\", \"/bin/busybox cp /msg.txt /copy.txt && /bin/busybox echo $WHO >> /copy.txt\"]\n\
+         FROM scratch\nCOPY --from=base /bin/busybox /bin/busybox\nCOPY --from=base /copy.txt /copy.txt\n\
+         ENTRYPOINT [\"/bin/busybox\"]\nCMD [\"cat\", \"/copy.txt\"]\n",
     )
-    .expect("escrever");
+    .expect("write");
     let o = elfo(
         &home,
         &[
             "build",
             "-t",
-            "rodada",
+            "launched",
             "--build-arg",
-            "QUEM=Elfo",
+            "WHO=Elfo",
             ctx.to_str().expect("utf8"),
         ],
     );
     assert!(o.status.success(), "{}", describe(&o));
-    let o = elfo(&home, &["run", "rodada"]);
-    assert_eq!(text(&o), "do contexto\nElfo\n", "{}", describe(&o));
-    // O .dockerignore vale: copiar o arquivo ignorado falha.
-    std::fs::write(ctx.join("Dockerfile"), "FROM scratch\nCOPY lixo.log /x\n").expect("escrever");
+    let o = elfo(&home, &["run", "launched"]);
+    assert_eq!(text(&o), "from the context\nElfo\n", "{}", describe(&o));
+    // The .dockerignore applies: copying the ignored file fails.
+    std::fs::write(ctx.join("Dockerfile"), "FROM scratch\nCOPY junk.log /x\n").expect("write");
     let o = elfo(
         &home,
-        &["build", "-t", "falha", ctx.to_str().expect("utf8")],
+        &["build", "-t", "failure", ctx.to_str().expect("utf8")],
     );
     assert!(!o.status.success());
     for p in [home, ctx] {
@@ -122,31 +119,31 @@ fn named_volume_persists_across_runs() {
     if !busybox.is_file() {
         return;
     }
-    let home = folder("casa-vol");
+    let home = folder("home-vol");
     let ctx = folder("ctx-vol");
-    std::fs::copy(&busybox, ctx.join("busybox")).expect("copiar");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
     std::fs::write(
         ctx.join("Dockerfile"),
         "FROM scratch\nCOPY busybox /bin/busybox\nENTRYPOINT [\"/bin/busybox\"]\n",
     )
-    .expect("escrever");
+    .expect("write");
     let o = elfo(&home, &["build", "-t", "bb", ctx.to_str().expect("utf8")]);
     assert!(o.status.success(), "{}", describe(&o));
     let compose = ctx.join("compose.yml");
     std::fs::write(
         &compose,
-        "services:\n  a:\n    image: bb\n    volumes:\n      - dados:/dados\nvolumes:\n  dados:\n",
+        "services:\n  a:\n    image: bb\n    volumes:\n      - data:/data\nvolumes:\n  data:\n",
     )
-    .expect("escrever");
+    .expect("write");
     let c = compose.to_str().expect("utf8");
     let o = elfo(
         &home,
-        &["run", "-f", c, "sh", "-c", "echo guardado > /dados/x.txt"],
+        &["run", "-f", c, "sh", "-c", "echo stored > /data/x.txt"],
     );
     assert!(o.status.success(), "{}", describe(&o));
-    let o = elfo(&home, &["run", "-f", c, "cat", "/dados/x.txt"]);
-    assert_eq!(text(&o), "guardado\n", "{}", describe(&o));
-    assert!(home.join("volumes/dados/x.txt").is_file());
+    let o = elfo(&home, &["run", "-f", c, "cat", "/data/x.txt"]);
+    assert_eq!(text(&o), "stored\n", "{}", describe(&o));
+    assert!(home.join("volumes/data/x.txt").is_file());
     for p in [home, ctx] {
         let _ = std::fs::remove_dir_all(p);
     }
@@ -158,25 +155,25 @@ fn dockerfile_user_hits_permission_barrier() {
     if !busybox.is_file() {
         return;
     }
-    let home = folder("casa-user");
+    let home = folder("home-user");
     let ctx = folder("ctx-user");
-    std::fs::copy(&busybox, ctx.join("busybox")).expect("copiar");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
     std::fs::write(
         ctx.join("passwd"),
         "root:x:0:0::/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\n",
     )
-    .expect("escrever");
-    std::fs::write(ctx.join("group"), "root:x:0:\napp:x:1000:\n").expect("escrever");
-    std::fs::write(ctx.join("segredo"), "so do root\n").expect("escrever");
+    .expect("write");
+    std::fs::write(ctx.join("group"), "root:x:0:\napp:x:1000:\n").expect("write");
+    std::fs::write(ctx.join("secret"), "root only\n").expect("write");
     std::fs::write(
         ctx.join("Dockerfile"),
         "FROM scratch\nCOPY busybox /bin/busybox\nCOPY passwd /etc/passwd\nCOPY group /etc/group\n\
-         COPY segredo /segredo\nRUN [\"/bin/busybox\", \"chmod\", \"600\", \"/segredo\"]\n\
-         RUN [\"/bin/busybox\", \"mkdir\", \"-m\", \"755\", \"/dados\"]\n\
+         COPY secret /secret\nRUN [\"/bin/busybox\", \"chmod\", \"600\", \"/secret\"]\n\
+         RUN [\"/bin/busybox\", \"mkdir\", \"-m\", \"755\", \"/data\"]\n\
          RUN [\"/bin/busybox\", \"mkdir\", \"-m\", \"1777\", \"/tmp\"]\n\
          USER app\nENTRYPOINT [\"/bin/busybox\"]\n",
     )
-    .expect("escrever");
+    .expect("write");
     let c = ctx.to_str().expect("utf8");
     let o = elfo(&home, &["build", "-t", "usr", c]);
     assert!(o.status.success(), "{}", describe(&o));
@@ -184,14 +181,14 @@ fn dockerfile_user_hits_permission_barrier() {
     assert_eq!(text(&o), "1000\n", "{}", describe(&o));
     let o = elfo(&home, &["run", "usr", "id", "-g"]);
     assert_eq!(text(&o), "1000\n", "{}", describe(&o));
-    let o = elfo(&home, &["run", "usr", "cat", "/segredo"]);
+    let o = elfo(&home, &["run", "usr", "cat", "/secret"]);
     assert!(!o.status.success(), "{}", describe(&o));
     assert!(
         String::from_utf8_lossy(&o.stderr).contains("ermission denied"),
         "{}",
         describe(&o)
     );
-    let o = elfo(&home, &["run", "usr", "touch", "/dados/x"]);
+    let o = elfo(&home, &["run", "usr", "touch", "/data/x"]);
     assert!(!o.status.success(), "{}", describe(&o));
     let o = elfo(
         &home,

@@ -1,4 +1,4 @@
-//! Degrau 7: imagem OCI (build e run) com o Compose de execução (volumes e limites).
+//! Step 7: OCI image (build and run) with the run-time Compose file (volumes and limits).
 
 #[allow(dead_code)]
 mod common;
@@ -9,7 +9,7 @@ use std::process::Command;
 const LOADER: &str = env!("CARGO_BIN_EXE_loader");
 
 fn folder(name: &str) -> std::path::PathBuf {
-    let p = std::env::temp_dir().join(format!("elfo-imagem-{name}-{}", std::process::id()));
+    let p = std::env::temp_dir().join(format!("elfo-image-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -23,17 +23,17 @@ fn build_and_run_with_volumes_env_and_workdir() {
     fs::create_dir_all(rootfs.join("etc")).unwrap();
     fs::create_dir_all(rootfs.join("srv")).unwrap();
     fs::copy(fixture("musl/image"), rootfs.join("bin/app")).unwrap();
-    fs::write(rootfs.join("etc/config"), "modo=teste\n").unwrap();
-    let data = tmp.join("dados");
+    fs::write(rootfs.join("etc/config"), "mode=test\n").unwrap();
+    let data = tmp.join("data");
     let ro = tmp.join("ro");
     fs::create_dir_all(&ro).unwrap();
-    fs::write(ro.join("entrada.txt"), "somente leitura").unwrap();
-    // O Compose do build só descreve o programa; o de execução traz volumes e limites.
+    fs::write(ro.join("input.txt"), "read only").unwrap();
+    // The build Compose file only describes the program; the run-time one brings volumes and limits.
     let manifest = tmp.join("build.yml");
     fs::write(
         &manifest,
-        "services:\n  app:\n    entrypoint: /bin/app\n    command: padrao\n    working_dir: /srv\n    \
-         environment:\n      APP: minha\n",
+        "services:\n  app:\n    entrypoint: /bin/app\n    command: default\n    working_dir: /srv\n    \
+         environment:\n      APP: mine\n",
     )
     .unwrap();
     let execution = tmp.join("run.yml");
@@ -41,7 +41,7 @@ fn build_and_run_with_volumes_env_and_workdir() {
         &execution,
         format!(
             "services:\n  app:\n    image: app.tar\n    mem_limit: 1g\n    pids_limit: 16\n    \
-             volumes:\n      - '{}:/dados'\n      - '{}:/ro:ro'\n",
+             volumes:\n      - '{}:/data'\n      - '{}:/ro:ro'\n",
             data.display(),
             ro.display()
         ),
@@ -59,7 +59,7 @@ fn build_and_run_with_volumes_env_and_workdir() {
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
 
-    // A imagem é um tar OCI: tem o layout e o índice.
+    // The image is an OCI tar: it has the layout and the index.
     let names = String::from_utf8_lossy(&fs::read(&img).unwrap()).into_owned();
     assert!(
         names.contains("oci-layout")
@@ -81,31 +81,31 @@ fn build_and_run_with_volumes_env_and_workdir() {
     for expected in [
         "argc=2 [/bin/app] [a b]\n",
         "cwd=/srv\n",
-        "APP=minha\n",
-        "HOSTPATH=limpo\n",
-        "config=modo=teste\n",
-        "rootfs_escreve=ok\n",
-        "volume_escreve=ok\n",
-        "ro_le=somente leitura\n",
-        "ro_escreve=Read-only file system\n",
+        "APP=mine\n",
+        "HOSTPATH=clean\n",
+        "config=mode=test\n",
+        "rootfs_write=ok\n",
+        "volume_write=ok\n",
+        "ro_read=read only\n",
+        "ro_write=Read-only file system\n",
         "ro_mkdir=Read-only file system\n",
         "ro_unlink=Read-only file system\n",
     ] {
         assert!(
             out.contains(expected),
-            "falta {expected:?}\n{}",
+            "missing {expected:?}\n{}",
             describe(&r)
         );
     }
-    // O volume gravou no host; a camada do rootfs não.
+    // The volume wrote to the host; the rootfs layer did not.
     assert_eq!(
-        fs::read_to_string(data.join("saida.txt")).unwrap(),
-        "do convidado"
+        fs::read_to_string(data.join("output.txt")).unwrap(),
+        "from the guest"
     );
-    assert!(!rootfs.join("etc/escrito").exists());
-    assert!(!ro.join("novo.txt").exists() && ro.join("entrada.txt").exists());
+    assert!(!rootfs.join("etc/written").exists());
+    assert!(!ro.join("new.txt").exists() && ro.join("input.txt").exists());
 
-    // Sem argumentos extras vale o Cmd da imagem; a imagem vem do `image:` do Compose.
+    // Without extra arguments the image's Cmd applies; the image comes from the Compose `image:`.
     let r = Command::new(LOADER)
         .arg("run")
         .arg("-f")
@@ -113,15 +113,15 @@ fn build_and_run_with_volumes_env_and_workdir() {
         .output()
         .unwrap();
     assert!(
-        String::from_utf8_lossy(&r.stdout).contains("argc=2 [/bin/app] [padrao]"),
+        String::from_utf8_lossy(&r.stdout).contains("argc=2 [/bin/app] [default]"),
         "{}",
         describe(&r)
     );
-    // O `command` do Compose troca o Cmd da imagem.
-    let other = tmp.join("outro.yml");
+    // The Compose `command` replaces the image's Cmd.
+    let other = tmp.join("other.yml");
     fs::write(
         &other,
-        "services:\n  app:\n    image: app.tar\n    command: trocado\n",
+        "services:\n  app:\n    image: app.tar\n    command: replaced\n",
     )
     .unwrap();
     let r = Command::new(LOADER)
@@ -131,7 +131,7 @@ fn build_and_run_with_volumes_env_and_workdir() {
         .output()
         .unwrap();
     assert!(
-        String::from_utf8_lossy(&r.stdout).contains("argc=2 [/bin/app] [trocado]"),
+        String::from_utf8_lossy(&r.stdout).contains("argc=2 [/bin/app] [replaced]"),
         "{}",
         describe(&r)
     );
@@ -140,16 +140,16 @@ fn build_and_run_with_volumes_env_and_workdir() {
 
 #[test]
 fn invalid_image_and_manifest_are_rejected() {
-    let tmp = folder("erro");
-    let garbage = tmp.join("lixo.tar");
-    fs::write(&garbage, b"isso nao e uma imagem").unwrap();
+    let tmp = folder("error");
+    let garbage = tmp.join("garbage.tar");
+    fs::write(&garbage, b"this is not an image").unwrap();
     let r = Command::new(LOADER)
         .arg("run")
         .arg(&garbage)
         .output()
         .unwrap();
     assert_eq!(r.status.code(), Some(1), "{}", describe(&r));
-    assert!(String::from_utf8_lossy(&r.stderr).contains("nao e uma imagem"));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("not an image"));
 
     let rootfs = tmp.join("rootfs");
     fs::create_dir_all(&rootfs).unwrap();
@@ -166,8 +166,8 @@ fn invalid_image_and_manifest_are_rejected() {
     assert_eq!(b.status.code(), Some(1), "{}", describe(&b));
     assert!(String::from_utf8_lossy(&b.stderr).contains("bogus"));
 
-    // Um byte trocado dentro da camada quebra o digest.
-    fs::write(rootfs.join("dado"), "conteudo-conferido").unwrap();
+    // A byte flipped inside the layer breaks the digest.
+    fs::write(rootfs.join("datum"), "checked-content").unwrap();
     let ok = tmp.join("ok.tar");
     fs::write(&man, "services:\n  a:\n    command: /bin/x\n").unwrap();
     let b = Command::new(LOADER)
@@ -181,11 +181,11 @@ fn invalid_image_and_manifest_are_rejected() {
     assert!(b.status.success(), "{}", describe(&b));
     let mut bytes = fs::read(&ok).unwrap();
     let pos = bytes
-        .windows(18)
-        .position(|w| w == b"conteudo-conferido")
+        .windows(15)
+        .position(|w| w == b"checked-content")
         .unwrap();
     bytes[pos] ^= 1;
-    let bad = tmp.join("ruim.tar");
+    let bad = tmp.join("bad.tar");
     fs::write(&bad, &bytes).unwrap();
     let r = Command::new(LOADER).arg("run").arg(&bad).output().unwrap();
     assert_eq!(r.status.code(), Some(1), "{}", describe(&r));
@@ -197,13 +197,13 @@ fn invalid_image_and_manifest_are_rejected() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Busybox dinâmico dentro da imagem: o interpretador (ld-musl) sai da camada em RAM, e o
-/// shell cria subprocessos que herdam a camada e o volume.
+/// Dynamic busybox inside the image: the interpreter (ld-musl) comes from the in-RAM layer, and the
+/// shell creates subprocesses that inherit the layer and the volume.
 #[test]
 fn dynamic_busybox_in_image_with_subprocess() {
     let origin = fixture("alpine-dyn");
     if !origin.join("busybox").exists() {
-        eprintln!("pulando: rode fixtures/alpine-dyn/fetch.ps1");
+        eprintln!("skipping: run fixtures/alpine-dyn/fetch.ps1");
         return;
     }
     let tmp = folder("bb");
@@ -216,18 +216,18 @@ fn dynamic_busybox_in_image_with_subprocess() {
         rootfs.join("lib/ld-musl-x86_64.so.1"),
     )
     .unwrap();
-    let data = tmp.join("dados");
+    let data = tmp.join("data");
     let manifest = tmp.join("m");
     fs::write(
         &manifest,
-        "services:\n  a:\n    entrypoint: /bin/busybox sh -c\n    command: [\"echo ola > /dados/a.txt; echo x > /tmp-camada; /bin/busybox cat /dados/a.txt\"]\n",
+        "services:\n  a:\n    entrypoint: /bin/busybox sh -c\n    command: [\"echo hi > /data/a.txt; echo x > /tmp-layer; /bin/busybox cat /data/a.txt\"]\n",
     )
     .unwrap();
     let execution = tmp.join("run.yml");
     fs::write(
         &execution,
         format!(
-            "services:\n  a:\n    volumes:\n      - '{}:/dados'\n",
+            "services:\n  a:\n    volumes:\n      - '{}:/data'\n",
             data.display()
         ),
     )
@@ -252,11 +252,11 @@ fn dynamic_busybox_in_image_with_subprocess() {
     assert!(r.status.success(), "{}", describe(&r));
     assert_eq!(
         String::from_utf8_lossy(&r.stdout),
-        "ola\n",
+        "hi\n",
         "{}",
         describe(&r)
     );
-    assert_eq!(fs::read_to_string(data.join("a.txt")).unwrap(), "ola\n");
-    assert!(!rootfs.join("tmp-camada").exists());
+    assert_eq!(fs::read_to_string(data.join("a.txt")).unwrap(), "hi\n");
+    assert!(!rootfs.join("tmp-layer").exists());
     let _ = fs::remove_dir_all(&tmp);
 }

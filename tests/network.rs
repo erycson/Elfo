@@ -1,21 +1,21 @@
-//! Sockets: socketpair, TCP, UDP e AF_UNIX, com fork.
+//! Sockets: socketpair, TCP, UDP and AF_UNIX, with fork.
 
 mod common;
 use common::{describe, fixture, run_loader};
 
 fn network(name: &str, extra: &[(&str, &str)]) {
-    // Raiz própria: o AF_UNIX cria nós em /tmp.
+    // Own root: AF_UNIX creates nodes in /tmp.
     let root = std::env::temp_dir().join(format!("elfo-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(root.join("tmp")).expect("criar a raiz");
-    let program = root.join("rede");
-    std::fs::copy(fixture("musl/network"), &program).expect("copiar o programa");
-    let mut env = vec![("ELFO_ROOT", root.to_str().expect("caminho em UTF-8"))];
+    std::fs::create_dir_all(root.join("tmp")).expect("create the root");
+    let program = root.join("network");
+    std::fs::copy(fixture("musl/network"), &program).expect("copy the program");
+    let mut env = vec![("ELFO_ROOT", root.to_str().expect("path in UTF-8"))];
     env.extend_from_slice(extra);
     let out = run_loader(&program, &[], &env);
-    std::fs::remove_dir_all(&root).expect("limpar a raiz");
+    std::fs::remove_dir_all(&root).expect("clean up the root");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "rede: tudo certo\n",
+        "network: all good\n",
         "{}",
         describe(&out)
     );
@@ -23,21 +23,21 @@ fn network(name: &str, extra: &[(&str, &str)]) {
 
 #[test]
 fn with_trampolines() {
-    network("rede-tramp", &[]);
+    network("network-tramp", &[]);
 }
 
 #[test]
 fn without_trampolines() {
-    network("rede-veh", &[("ELFO_NO_TRAMP", "1")]);
+    network("network-veh", &[("ELFO_NO_TRAMP", "1")]);
 }
 
 #[test]
 fn with_tmpfs_in_ram() {
-    network("rede-ram", &[("ELFO_TMPFS", "/tmp")]);
+    network("network-ram", &[("ELFO_TMPFS", "/tmp")]);
 }
 
-/// Ida e volta TCP no loopback entre duas threads (medição do degrau 13). O teste só confere
-/// que o laço termina e fica dentro de um teto folgado; os números estão em `git show ea5afb4:DEGRAUS.md`.
+/// TCP round trip over loopback between two threads (step 13 measurement). The test only checks
+/// that the loop finishes and stays within a generous ceiling; the numbers are in `git show ea5afb4:DEGRAUS.md`.
 #[test]
 fn pingpong_tcp_within_ceiling() {
     let out = run_loader(&fixture("musl/pingpong"), &[], &[]);
@@ -48,13 +48,13 @@ fn pingpong_tcp_within_ceiling() {
         .nth(1)
         .and_then(|s| s.split(' ').next())
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| panic!("saida inesperada: {text}"));
-    assert!(us < 200.0, "ida e volta de {us} us: {text}");
+        .unwrap_or_else(|| panic!("unexpected output: {text}"));
+    assert!(us < 200.0, "round trip of {us} us: {text}");
 }
 
 #[test]
 fn nonblocking_connect_in_child() {
     let out = run_loader(&fixture("musl/connect_child"), &[], &[]);
     let output = String::from_utf8_lossy(&out.stdout);
-    assert!(output.ends_with("fim 0\n"), "{output}\n{}", describe(&out));
+    assert!(output.ends_with("end 0\n"), "{output}\n{}", describe(&out));
 }

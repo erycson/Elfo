@@ -1,4 +1,4 @@
-// Temp FS entre processos do fork: o que um faz o outro vê, com os dois vivos e depois que um sai.
+// Temp FS between fork processes: what one does the other sees, with both alive and after one exits.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -11,178 +11,178 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define CONFERE(c)                                                              \
+#define CHECK(c)                                                                \
     do {                                                                        \
         if (!(c)) {                                                             \
-            printf("FALHOU linha %d (errno %d)\n", __LINE__, errno);            \
+            printf("FAILED line %d (errno %d)\n", __LINE__, errno);             \
             fflush(stdout);                                                     \
             _exit(1);                                                           \
         }                                                                       \
     } while (0)
 
-static int ida[2], volta[2];
+static int to_child[2], back[2];
 
-static void avisa(int *p) { char c = 'x'; CONFERE(write(p[1], &c, 1) == 1); }
-static void espera(int *p) { char c; CONFERE(read(p[0], &c, 1) == 1); }
+static void notify(int *p) { char c = 'x'; CHECK(write(p[1], &c, 1) == 1); }
+static void wait_for(int *p) { char c; CHECK(read(p[0], &c, 1) == 1); }
 
-static char *caminho(const char *dir, const char *nome) {
+static char *path(const char *dir, const char *name) {
     static char buf[4][512];
     static int i;
     char *b = buf[i = (i + 1) % 4];
-    snprintf(b, 512, "%s/%s", dir, nome);
+    snprintf(b, 512, "%s/%s", dir, name);
     return b;
 }
 
-static void escreve(const char *p, const char *texto) {
+static void write_file(const char *p, const char *text) {
     int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0640);
-    CONFERE(fd >= 0);
-    CONFERE(write(fd, texto, strlen(texto)) == (ssize_t)strlen(texto));
+    CHECK(fd >= 0);
+    CHECK(write(fd, text, strlen(text)) == (ssize_t)strlen(text));
     close(fd);
 }
 
-static void confere_texto(const char *p, const char *texto) {
+static void check_text(const char *p, const char *text) {
     char buf[256] = {0};
     int fd = open(p, O_RDONLY);
-    CONFERE(fd >= 0);
-    CONFERE(read(fd, buf, sizeof buf - 1) == (ssize_t)strlen(texto));
-    CONFERE(strcmp(buf, texto) == 0);
+    CHECK(fd >= 0);
+    CHECK(read(fd, buf, sizeof buf - 1) == (ssize_t)strlen(text));
+    CHECK(strcmp(buf, text) == 0);
     close(fd);
 }
 
 int main(int argc, char **argv) {
-    CONFERE(argc == 2);
+    CHECK(argc == 2);
     const char *d = argv[1];
-    CONFERE(mkdir(caminho(d, "tf"), 0755) == 0);
-    d = strdup(caminho(d, "tf"));
+    CHECK(mkdir(path(d, "tf"), 0755) == 0);
+    d = strdup(path(d, "tf"));
 
-    escreve(caminho(d, "antes"), "do pai");
-    int cursor = open(caminho(d, "cursor"), O_CREAT | O_RDWR, 0600);
-    CONFERE(cursor >= 0 && write(cursor, "ab", 2) == 2);
-    // Mapeado antes do fork; o resto do mapeamento fica além do fim.
-    int mapa = open(caminho(d, "mapa"), O_CREAT | O_RDWR, 0600);
-    CONFERE(mapa >= 0 && ftruncate(mapa, 1 << 20) == 0);
-    char *m = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, mapa, 0);
-    CONFERE(m != MAP_FAILED);
+    write_file(path(d, "before"), "from parent");
+    int cursor = open(path(d, "cursor"), O_CREAT | O_RDWR, 0600);
+    CHECK(cursor >= 0 && write(cursor, "ab", 2) == 2);
+    // Mapped before the fork; the rest of the mapping lies beyond the end.
+    int map_fd = open(path(d, "map"), O_CREAT | O_RDWR, 0600);
+    CHECK(map_fd >= 0 && ftruncate(map_fd, 1 << 20) == 0);
+    char *m = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, map_fd, 0);
+    CHECK(m != MAP_FAILED);
     char *anon = mmap(0, 8 << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    CONFERE(anon != MAP_FAILED);
+    CHECK(anon != MAP_FAILED);
     anon[10] = 'p';
-    CONFERE(pipe(ida) == 0 && pipe(volta) == 0);
+    CHECK(pipe(to_child) == 0 && pipe(back) == 0);
 
     pid_t f = fork();
-    CONFERE(f >= 0);
+    CHECK(f >= 0);
     if (f == 0) {
-        confere_texto(caminho(d, "antes"), "do pai");
-        CONFERE(anon[10] == 'p');
+        check_text(path(d, "before"), "from parent");
+        CHECK(anon[10] == 'p');
         anon[7 << 20] = 'f';
-        // O cursor é da descrição: o que o filho escreve anda para o pai.
-        CONFERE(write(cursor, "cd", 2) == 2);
+        // The cursor belongs to the description: what the child writes moves forward for the parent.
+        CHECK(write(cursor, "cd", 2) == 2);
         m[0] = 'F';
         m[900000] = 'G';
-        escreve(caminho(d, "novo"), "do filho");
-        CONFERE(rename(caminho(d, "antes"), caminho(d, "depois")) == 0);
-        CONFERE(mkdir(caminho(d, "sub"), 0700) == 0);
-        CONFERE(symlink("novo", caminho(d, "atalho")) == 0);
-        CONFERE(chmod(caminho(d, "novo"), 0600) == 0);
-        // Passa de um segmento.
-        int g = open(caminho(d, "grande"), O_CREAT | O_WRONLY, 0600);
-        CONFERE(g >= 0);
-        static char bloco[1 << 16];
+        write_file(path(d, "new"), "from child");
+        CHECK(rename(path(d, "before"), path(d, "after")) == 0);
+        CHECK(mkdir(path(d, "sub"), 0700) == 0);
+        CHECK(symlink("new", path(d, "shortcut")) == 0);
+        CHECK(chmod(path(d, "new"), 0600) == 0);
+        // Goes past one segment.
+        int g = open(path(d, "big"), O_CREAT | O_WRONLY, 0600);
+        CHECK(g >= 0);
+        static char block[1 << 16];
         for (int i = 0; i < 80; i++) {
-            memset(bloco, i + 1, sizeof bloco);
-            CONFERE(write(g, bloco, sizeof bloco) == sizeof bloco);
+            memset(block, i + 1, sizeof block);
+            CHECK(write(g, block, sizeof block) == sizeof block);
         }
         close(g);
-        avisa(volta);
-        espera(ida);
-        // O pai mexeu com o filho vivo.
-        confere_texto(caminho(d, "resposta"), "do pai, depois");
-        CONFERE(access(caminho(d, "novo"), F_OK) == -1 && errno == ENOENT);
-        CONFERE(m[1] == 'P');
-        // Neto: vê tudo e deixa algo para o avô.
+        notify(back);
+        wait_for(to_child);
+        // The parent touched things while the child was alive.
+        check_text(path(d, "reply"), "from parent, after");
+        CHECK(access(path(d, "new"), F_OK) == -1 && errno == ENOENT);
+        CHECK(m[1] == 'P');
+        // Grandchild: sees everything and leaves something for the grandparent.
         pid_t n = fork();
-        CONFERE(n >= 0);
+        CHECK(n >= 0);
         if (n == 0) {
-            confere_texto(caminho(d, "resposta"), "do pai, depois");
-            CONFERE(anon[7 << 20] == 'f' && m[1] == 'P');
-            escreve(caminho(d, "neto"), "do neto");
+            check_text(path(d, "reply"), "from parent, after");
+            CHECK(anon[7 << 20] == 'f' && m[1] == 'P');
+            write_file(path(d, "grandchild"), "from grandchild");
             anon[5 << 20] = 'n';
             _exit(0);
         }
         int s;
-        CONFERE(waitpid(n, &s, 0) == n && WIFEXITED(s) && WEXITSTATUS(s) == 0);
-        confere_texto(caminho(d, "neto"), "do neto");
+        CHECK(waitpid(n, &s, 0) == n && WIFEXITED(s) && WEXITSTATUS(s) == 0);
+        check_text(path(d, "grandchild"), "from grandchild");
         _exit(0);
     }
 
-    espera(volta);
-    confere_texto(caminho(d, "novo"), "do filho");
-    confere_texto(caminho(d, "depois"), "do pai");
-    CONFERE(access(caminho(d, "antes"), F_OK) == -1 && errno == ENOENT);
-    CONFERE(anon[7 << 20] == 'f');
-    CONFERE(m[0] == 'F' && m[900000] == 'G');
-    CONFERE(lseek(cursor, 0, SEEK_CUR) == 4);
-    char quatro[5] = {0};
-    CONFERE(pread(cursor, quatro, 4, 0) == 4 && strcmp(quatro, "abcd") == 0);
+    wait_for(back);
+    check_text(path(d, "new"), "from child");
+    check_text(path(d, "after"), "from parent");
+    CHECK(access(path(d, "before"), F_OK) == -1 && errno == ENOENT);
+    CHECK(anon[7 << 20] == 'f');
+    CHECK(m[0] == 'F' && m[900000] == 'G');
+    CHECK(lseek(cursor, 0, SEEK_CUR) == 4);
+    char four[5] = {0};
+    CHECK(pread(cursor, four, 4, 0) == 4 && strcmp(four, "abcd") == 0);
     struct stat st;
-    CONFERE(stat(caminho(d, "novo"), &st) == 0 && (st.st_mode & 0777) == 0600);
-    CONFERE(stat(caminho(d, "sub"), &st) == 0 && S_ISDIR(st.st_mode));
-    confere_texto(caminho(d, "atalho"), "do filho");
-    escreve(caminho(d, "resposta"), "do pai, depois");
-    CONFERE(unlink(caminho(d, "novo")) == 0);
+    CHECK(stat(path(d, "new"), &st) == 0 && (st.st_mode & 0777) == 0600);
+    CHECK(stat(path(d, "sub"), &st) == 0 && S_ISDIR(st.st_mode));
+    check_text(path(d, "shortcut"), "from child");
+    write_file(path(d, "reply"), "from parent, after");
+    CHECK(unlink(path(d, "new")) == 0);
     m[1] = 'P';
-    avisa(ida);
+    notify(to_child);
 
     int s;
-    CONFERE(waitpid(f, &s, 0) == f && WIFEXITED(s) && WEXITSTATUS(s) == 0);
-    // O filho saiu: o que ele criou continua.
-    confere_texto(caminho(d, "neto"), "do neto");
-    CONFERE(anon[5 << 20] == 'n' && anon[7 << 20] == 'f');
-    int g = open(caminho(d, "grande"), O_RDONLY);
-    CONFERE(g >= 0 && fstat(g, &st) == 0 && st.st_size == 80 << 16);
-    static char bloco[1 << 16];
+    CHECK(waitpid(f, &s, 0) == f && WIFEXITED(s) && WEXITSTATUS(s) == 0);
+    // The child exited: what it created is still there.
+    check_text(path(d, "grandchild"), "from grandchild");
+    CHECK(anon[5 << 20] == 'n' && anon[7 << 20] == 'f');
+    int g = open(path(d, "big"), O_RDONLY);
+    CHECK(g >= 0 && fstat(g, &st) == 0 && st.st_size == 80 << 16);
+    static char block[1 << 16];
     for (int i = 0; i < 80; i++) {
-        CONFERE(read(g, bloco, sizeof bloco) == sizeof bloco);
-        CONFERE(bloco[0] == i + 1 && bloco[sizeof bloco - 1] == i + 1);
+        CHECK(read(g, block, sizeof block) == sizeof block);
+        CHECK(block[0] == i + 1 && block[sizeof block - 1] == i + 1);
     }
     close(g);
 
-    // Encolher e esburacar em outro processo não pode descolar o mapeamento deste.
+    // Shrinking and punching holes in another process must not detach this one's mapping.
     f = fork();
-    CONFERE(f >= 0);
+    CHECK(f >= 0);
     if (f == 0) {
-        CONFERE(ftruncate(mapa, 4096) == 0);
-        CONFERE(ftruncate(mapa, 1 << 20) == 0);
-        CONFERE(pwrite(mapa, "Z", 1, 900000) == 1);
+        CHECK(ftruncate(map_fd, 4096) == 0);
+        CHECK(ftruncate(map_fd, 1 << 20) == 0);
+        CHECK(pwrite(map_fd, "Z", 1, 900000) == 1);
         _exit(0);
     }
-    CONFERE(waitpid(f, &s, 0) == f && WEXITSTATUS(s) == 0);
-    CONFERE(m[0] == 'F' && m[1] == 'P' && m[900000] == 'Z');
+    CHECK(waitpid(f, &s, 0) == f && WEXITSTATUS(s) == 0);
+    CHECK(m[0] == 'F' && m[1] == 'P' && m[900000] == 'Z');
 
-    // Mapeado além do fim; outro processo estende o arquivo e o mapeamento passa a mostrá-lo.
-    int curto = open(caminho(d, "curto"), O_CREAT | O_RDWR, 0600);
-    CONFERE(curto >= 0 && ftruncate(curto, 10) == 0);
-    char *c = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, curto, 0);
-    CONFERE(c != MAP_FAILED);
+    // Mapped beyond the end; another process extends the file and the mapping starts showing it.
+    int short_fd = open(path(d, "short"), O_CREAT | O_RDWR, 0600);
+    CHECK(short_fd >= 0 && ftruncate(short_fd, 10) == 0);
+    char *c = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, short_fd, 0);
+    CHECK(c != MAP_FAILED);
     f = fork();
-    CONFERE(f >= 0);
+    CHECK(f >= 0);
     if (f == 0) {
-        CONFERE(pwrite(curto, "longe", 5, 600000) == 5);
+        CHECK(pwrite(short_fd, "far", 3, 600000) == 3);
         _exit(0);
     }
-    CONFERE(waitpid(f, &s, 0) == f && WEXITSTATUS(s) == 0);
-    CONFERE(memcmp(c + 600000, "longe", 5) == 0);
+    CHECK(waitpid(f, &s, 0) == f && WEXITSTATUS(s) == 0);
+    CHECK(memcmp(c + 600000, "far", 3) == 0);
     c[500000] = 'q';
     char q;
-    CONFERE(pread(curto, &q, 1, 500000) == 1 && q == 'q');
-    CONFERE(unlink(caminho(d, "curto")) == 0);
+    CHECK(pread(short_fd, &q, 1, 500000) == 1 && q == 'q');
+    CHECK(unlink(path(d, "short")) == 0);
 
     DIR *dir = opendir(d);
-    CONFERE(dir);
-    int nomes = 0;
+    CHECK(dir);
+    int names = 0;
     struct dirent *e;
-    while ((e = readdir(dir))) nomes += e->d_name[0] != '.';
-    // cursor, mapa, depois, sub, atalho, grande, resposta, neto
-    CONFERE(nomes == 8);
+    while ((e = readdir(dir))) names += e->d_name[0] != '.';
+    // cursor, map, after, sub, shortcut, big, reply, grandchild
+    CHECK(names == 8);
     closedir(dir);
     puts("tmpfork ok");
     return 0;

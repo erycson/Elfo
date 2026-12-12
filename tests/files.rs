@@ -1,4 +1,4 @@
-//! Operações de arquivo e de sistema do convidado, no disco e no temp FS em RAM.
+//! Guest file and system operations, on disk and on the RAM temp FS.
 
 mod common;
 use common::{describe, fixture, run_loader};
@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 
 fn root_new(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("elfo-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(root.join("trabalho")).expect("criar a raiz de teste");
+    std::fs::create_dir_all(root.join("work")).expect("create the test root");
     root
 }
 
 fn run(root: &Path, dir: &str) {
-    let root = root.to_str().expect("caminho temporário em UTF-8");
+    let root = root.to_str().expect("temporary path in UTF-8");
     let out = run_loader(
         &fixture("musl/files"),
         &[dir],
@@ -19,7 +19,7 @@ fn run(root: &Path, dir: &str) {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "fim 0\n",
+        "end 0\n",
         "{}",
         describe(&out)
     );
@@ -28,12 +28,12 @@ fn run(root: &Path, dir: &str) {
 
 #[test]
 fn operations_on_disk() {
-    let root = root_new("disco");
-    run(&root, "/trabalho");
-    let leftovers = std::fs::read_dir(root.join("trabalho"))
-        .expect("ler o diretório de trabalho")
+    let root = root_new("disk");
+    run(&root, "/work");
+    let leftovers = std::fs::read_dir(root.join("work"))
+        .expect("read the work directory")
         .count();
-    std::fs::remove_dir_all(&root).expect("limpar a raiz de teste");
+    std::fs::remove_dir_all(&root).expect("clean up the test root");
     assert_eq!(leftovers, 0);
 }
 
@@ -41,5 +41,5 @@ fn operations_on_disk() {
 fn operations_in_ram() {
     let root = root_new("ram");
     run(&root, "/ram");
-    std::fs::remove_dir_all(&root).expect("limpar a raiz de teste");
+    std::fs::remove_dir_all(&root).expect("clean up the test root");
 }

@@ -1,4 +1,4 @@
-//! Programas Linux linkados com musl estático (stdio, getenv, TLS via fs:).
+//! Linux programs linked with static musl (stdio, getenv, TLS via fs:).
 
 mod common;
 use common::{describe, fixture, run_loader};
@@ -32,9 +32,9 @@ fn args_and_environment_reach_musl() {
     let out = run_loader(
         &fixture("musl/args"),
         &["x", "y"],
-        &[("LOADER_TEST_VAR", "valor-42")],
+        &[("LOADER_TEST_VAR", "value-42")],
     );
-    let expected = "argc=3\nargv[1]=x\nargv[2]=y\nenv=valor-42\n";
+    let expected = "argc=3\nargv[1]=x\nargv[2]=y\nenv=value-42\n";
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         expected,

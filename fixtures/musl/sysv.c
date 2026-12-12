@@ -1,4 +1,4 @@
-// IPC SysV: memória compartilhada, semáforos e filas de mensagens, entre processos.
+// SysV IPC: shared memory, semaphores and message queues, between processes.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
@@ -11,30 +11,30 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static int erros;
-static void confere(const char *nome, int ok) {
-    printf("%s %s", nome, ok ? "ok" : "FALHOU");
+static int errors;
+static void check(const char *name, int ok) {
+    printf("%s %s", name, ok ? "ok" : "FAILED");
     if (!ok) printf(": %s", strerror(errno));
     printf("\n");
     fflush(stdout);
-    erros += !ok;
+    errors += !ok;
 }
 
 union semun { int val; struct semid_ds *buf; unsigned short *array; };
-struct mensagem { long tipo; char texto[64]; };
+struct message { long type; char text[64]; };
 
 int main(void) {
-    // ---- memória compartilhada ----
+    // ---- shared memory ----
     int shm = shmget(0x1234, 8192, IPC_CREAT | 0600);
-    confere("shmget", shm >= 0);
-    confere("shmget_igual", shmget(0x1234, 100, 0) == shm);
-    confere("shmget_excl", shmget(0x1234, 100, IPC_CREAT | IPC_EXCL) == -1 && errno == EEXIST);
-    confere("shmget_grande", shmget(0x1234, 1 << 20, 0) == -1 && errno == EINVAL);
-    confere("shmget_ausente", shmget(0x9999, 100, 0) == -1 && errno == ENOENT);
+    check("shmget", shm >= 0);
+    check("shmget_same", shmget(0x1234, 100, 0) == shm);
+    check("shmget_excl", shmget(0x1234, 100, IPC_CREAT | IPC_EXCL) == -1 && errno == EEXIST);
+    check("shmget_large", shmget(0x1234, 1 << 20, 0) == -1 && errno == EINVAL);
+    check("shmget_missing", shmget(0x9999, 100, 0) == -1 && errno == ENOENT);
     int *p = shmat(shm, 0, 0);
-    confere("shmat", p != (void *)-1);
+    check("shmat", p != (void *)-1);
     struct shmid_ds ds;
-    confere("shm_stat", shmctl(shm, IPC_STAT, &ds) == 0 && ds.shm_segsz == 8192 && ds.shm_nattch == 1);
+    check("shm_stat", shmctl(shm, IPC_STAT, &ds) == 0 && ds.shm_segsz == 8192 && ds.shm_nattch == 1);
     p[0] = 7;
     pid_t f = fork();
     if (f == 0) {
@@ -45,64 +45,64 @@ int main(void) {
     }
     p[0] = 8;
     waitpid(f, 0, 0);
-    confere("shm_filho", p[1] == 42);
-    // Outro attach do mesmo segmento enxerga os mesmos dados.
+    check("shm_child", p[1] == 42);
+    // Another attach of the same segment sees the same data.
     int *q = shmat(shm, 0, SHM_RDONLY);
-    confere("shm_rdonly", q != (void *)-1 && q[1] == 42);
-    confere("shmdt", shmdt(q) == 0);
-    confere("shmdt_invalido", shmdt((char *)p + 1) == -1 && errno == EINVAL);
-    confere("shm_rmid", shmctl(shm, IPC_RMID, 0) == 0);
+    check("shm_rdonly", q != (void *)-1 && q[1] == 42);
+    check("shmdt", shmdt(q) == 0);
+    check("shmdt_invalid", shmdt((char *)p + 1) == -1 && errno == EINVAL);
+    check("shm_rmid", shmctl(shm, IPC_RMID, 0) == 0);
     p[2] = 5;
-    confere("shm_vive_apos_rmid", p[2] == 5 && p[1] == 42);
-    confere("shm_stat_apos_rmid", shmctl(shm, IPC_STAT, &ds) == 0 && (ds.shm_perm.mode & 01000));
-    confere("shm_chave_livre", shmget(0x1234, 100, 0) == -1 && errno == ENOENT);
-    confere("shmdt_final", shmdt(p) == 0);
-    confere("shm_some", shmctl(shm, IPC_STAT, &ds) == -1 && errno == EINVAL);
+    check("shm_lives_after_rmid", p[2] == 5 && p[1] == 42);
+    check("shm_stat_after_rmid", shmctl(shm, IPC_STAT, &ds) == 0 && (ds.shm_perm.mode & 01000));
+    check("shm_key_free", shmget(0x1234, 100, 0) == -1 && errno == ENOENT);
+    check("shmdt_final", shmdt(p) == 0);
+    check("shm_gone", shmctl(shm, IPC_STAT, &ds) == -1 && errno == EINVAL);
 
-    // ---- semáforos ----
+    // ---- semaphores ----
     int sem = semget(0x2345, 2, IPC_CREAT | 0600);
-    confere("semget", sem >= 0);
+    check("semget", sem >= 0);
     union semun u = {.val = 0};
-    confere("setval", semctl(sem, 0, SETVAL, u) == 0 && semctl(sem, 0, GETVAL) == 0);
-    struct sembuf sobe = {0, 1, 0}, desce = {0, -1, 0}, nowait = {0, -1, IPC_NOWAIT};
-    confere("nowait", semop(sem, &nowait, 1) == -1 && errno == EAGAIN);
+    check("setval", semctl(sem, 0, SETVAL, u) == 0 && semctl(sem, 0, GETVAL) == 0);
+    struct sembuf up = {0, 1, 0}, down = {0, -1, 0}, nowait = {0, -1, IPC_NOWAIT};
+    check("nowait", semop(sem, &nowait, 1) == -1 && errno == EAGAIN);
     f = fork();
     if (f == 0) {
         usleep(150000);
-        semop(sem, &sobe, 1);
+        semop(sem, &up, 1);
         _exit(0);
     }
-    confere("bloqueia_e_acorda", semop(sem, &desce, 1) == 0);
+    check("blocks_and_wakes", semop(sem, &down, 1) == 0);
     waitpid(f, 0, 0);
-    confere("getncnt_zero", semctl(sem, 0, GETNCNT) == 0);
-    // Esperando: o contador aparece.
+    check("getncnt_zero", semctl(sem, 0, GETNCNT) == 0);
+    // While waiting: the counter shows up.
     f = fork();
     if (f == 0) {
-        semop(sem, &desce, 1);
+        semop(sem, &down, 1);
         _exit(0);
     }
-    int visto = 0;
-    for (int i = 0; i < 200 && !visto; i++) {
+    int seen = 0;
+    for (int i = 0; i < 200 && !seen; i++) {
         usleep(5000);
-        visto = semctl(sem, 0, GETNCNT) == 1;
+        seen = semctl(sem, 0, GETNCNT) == 1;
     }
-    confere("getncnt", visto);
-    semop(sem, &sobe, 1);
+    check("getncnt", seen);
+    semop(sem, &up, 1);
     waitpid(f, 0, 0);
-    // Tudo ou nada: o segundo semáforo falta, nada muda.
-    struct sembuf par[2] = {{0, 1, 0}, {1, -1, IPC_NOWAIT}};
-    confere("atomico", semop(sem, par, 2) == -1 && errno == EAGAIN && semctl(sem, 0, GETVAL) == 0);
-    struct sembuf fora = {5, 1, 0};
-    confere("fora_do_conjunto", semop(sem, &fora, 1) == -1 && errno == EFBIG);
-    struct sembuf estoura = {0, 32767, 0};
-    semop(sem, &estoura, 1);
-    confere("erange", semop(sem, &sobe, 1) == -1 && errno == ERANGE);
-    unsigned short todos[2];
-    confere("getall", semctl(sem, 0, GETALL, todos) == 0 && todos[0] == 32767 && todos[1] == 0);
-    todos[0] = 3;
-    todos[1] = 4;
-    confere("setall", semctl(sem, 0, SETALL, todos) == 0 && semctl(sem, 1, GETVAL) == 4);
-    // SEM_UNDO desfaz na saída do processo.
+    // All or nothing: the second semaphore is missing, nothing changes.
+    struct sembuf pair[2] = {{0, 1, 0}, {1, -1, IPC_NOWAIT}};
+    check("atomic", semop(sem, pair, 2) == -1 && errno == EAGAIN && semctl(sem, 0, GETVAL) == 0);
+    struct sembuf outside = {5, 1, 0};
+    check("outside_the_set", semop(sem, &outside, 1) == -1 && errno == EFBIG);
+    struct sembuf overflow = {0, 32767, 0};
+    semop(sem, &overflow, 1);
+    check("erange", semop(sem, &up, 1) == -1 && errno == ERANGE);
+    unsigned short all[2];
+    check("getall", semctl(sem, 0, GETALL, all) == 0 && all[0] == 32767 && all[1] == 0);
+    all[0] = 3;
+    all[1] = 4;
+    check("setall", semctl(sem, 0, SETALL, all) == 0 && semctl(sem, 1, GETVAL) == 4);
+    // SEM_UNDO undoes on process exit.
     f = fork();
     if (f == 0) {
         struct sembuf d = {1, -3, SEM_UNDO};
@@ -110,11 +110,11 @@ int main(void) {
         _exit(0);
     }
     waitpid(f, 0, 0);
-    confere("sem_undo", semctl(sem, 1, GETVAL) == 4);
+    check("sem_undo", semctl(sem, 1, GETVAL) == 4);
     struct timespec t = {0, 50000000};
     struct sembuf zero = {0, 0, 0};
-    confere("timedop", semtimedop(sem, &zero, 1, &t) == -1 && errno == EAGAIN);
-    // Quem espera e perde o semáforo recebe EIDRM.
+    check("timedop", semtimedop(sem, &zero, 1, &t) == -1 && errno == EAGAIN);
+    // A waiter that loses the semaphore gets EIDRM.
     f = fork();
     if (f == 0) {
         struct sembuf z = {1, 0, 0};
@@ -122,74 +122,74 @@ int main(void) {
         _exit(r == -1 && errno == EIDRM ? 0 : 1);
     }
     usleep(100000);
-    confere("sem_rmid", semctl(sem, 0, IPC_RMID) == 0);
+    check("sem_rmid", semctl(sem, 0, IPC_RMID) == 0);
     int st = 0;
     waitpid(f, &st, 0);
-    confere("eidrm", WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    confere("sem_some", semctl(sem, 0, GETVAL) == -1 && errno == EINVAL);
+    check("eidrm", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    check("sem_gone", semctl(sem, 0, GETVAL) == -1 && errno == EINVAL);
 
-    // ---- filas de mensagens ----
+    // ---- message queues ----
     int q1 = msgget(0x3456, IPC_CREAT | 0600);
-    confere("msgget", q1 >= 0);
-    struct mensagem m = {1, "primeira"}, r;
-    confere("msgsnd", msgsnd(q1, &m, 9, 0) == 0);
-    m.tipo = 5;
-    strcpy(m.texto, "cinco");
-    msgsnd(q1, &m, 6, 0);
-    m.tipo = 3;
-    strcpy(m.texto, "tres");
+    check("msgget", q1 >= 0);
+    struct message m = {1, "first"}, r;
+    check("msgsnd", msgsnd(q1, &m, 6, 0) == 0);
+    m.type = 5;
+    strcpy(m.text, "five");
     msgsnd(q1, &m, 5, 0);
+    m.type = 3;
+    strcpy(m.text, "three");
+    msgsnd(q1, &m, 6, 0);
     struct msqid_ds qs;
-    confere("msg_stat", msgctl(q1, IPC_STAT, &qs) == 0 && qs.msg_qnum == 3 && qs.msg_cbytes == 20);
-    confere("rcv_tipo", msgrcv(q1, &r, 64, 5, 0) == 6 && !strcmp(r.texto, "cinco"));
-    confere("rcv_menor", msgrcv(q1, &r, 64, -4, 0) == 9 && r.tipo == 1);
-    confere("rcv_except", msgrcv(q1, &r, 64, 7, MSG_EXCEPT) == 5 && r.tipo == 3);
-    confere("rcv_vazia", msgrcv(q1, &r, 64, 0, IPC_NOWAIT) == -1 && errno == ENOMSG);
-    m.tipo = 2;
-    strcpy(m.texto, "comprida");
-    msgsnd(q1, &m, 9, 0);
-    confere("e2big", msgrcv(q1, &r, 3, 0, 0) == -1 && errno == E2BIG);
-    confere("noerror", msgrcv(q1, &r, 3, 0, MSG_NOERROR) == 3 && !strncmp(r.texto, "com", 3));
-    confere("tipo_zero", (m.tipo = 0, msgsnd(q1, &m, 1, 0)) == -1 && errno == EINVAL);
-    // Bloqueia até o filho mandar; o filho bloqueia até haver lugar.
+    check("msg_stat", msgctl(q1, IPC_STAT, &qs) == 0 && qs.msg_qnum == 3 && qs.msg_cbytes == 17);
+    check("rcv_type", msgrcv(q1, &r, 64, 5, 0) == 5 && !strcmp(r.text, "five"));
+    check("rcv_lowest", msgrcv(q1, &r, 64, -4, 0) == 6 && r.type == 1);
+    check("rcv_except", msgrcv(q1, &r, 64, 7, MSG_EXCEPT) == 6 && r.type == 3);
+    check("rcv_empty", msgrcv(q1, &r, 64, 0, IPC_NOWAIT) == -1 && errno == ENOMSG);
+    m.type = 2;
+    strcpy(m.text, "lengthy");
+    msgsnd(q1, &m, 8, 0);
+    check("e2big", msgrcv(q1, &r, 3, 0, 0) == -1 && errno == E2BIG);
+    check("noerror", msgrcv(q1, &r, 3, 0, MSG_NOERROR) == 3 && !strncmp(r.text, "len", 3));
+    check("type_zero", (m.type = 0, msgsnd(q1, &m, 1, 0)) == -1 && errno == EINVAL);
+    // Blocks until the child sends; the child blocks until there is room.
     f = fork();
     if (f == 0) {
-        struct mensagem x = {9, "do filho"};
+        struct message x = {9, "from child"};
         usleep(150000);
-        msgsnd(q1, &x, 9, 0);
+        msgsnd(q1, &x, 11, 0);
         _exit(0);
     }
-    confere("rcv_bloqueia", msgrcv(q1, &r, 64, 9, 0) == 9 && !strcmp(r.texto, "do filho"));
+    check("rcv_blocks", msgrcv(q1, &r, 64, 9, 0) == 11 && !strcmp(r.text, "from child"));
     waitpid(f, 0, 0);
-    // Fila cheia: IPC_NOWAIT dá EAGAIN, e esvaziar libera.
+    // Full queue: IPC_NOWAIT gives EAGAIN, and emptying frees it.
     qs.msg_qbytes = 64;
-    confere("msg_set", msgctl(q1, IPC_SET, &qs) == 0);
-    struct mensagem grande = {1};
-    memset(grande.texto, 'x', 64);
-    confere("cheia_primeira", msgsnd(q1, &grande, 64, 0) == 0);
-    confere("cheia_nowait", msgsnd(q1, &grande, 1, IPC_NOWAIT) == -1 && errno == EAGAIN);
+    check("msg_set", msgctl(q1, IPC_SET, &qs) == 0);
+    struct message big = {1};
+    memset(big.text, 'x', 64);
+    check("full_first", msgsnd(q1, &big, 64, 0) == 0);
+    check("full_nowait", msgsnd(q1, &big, 1, IPC_NOWAIT) == -1 && errno == EAGAIN);
     f = fork();
     if (f == 0) {
         usleep(150000);
-        struct mensagem d;
+        struct message d;
         msgrcv(q1, &d, 64, 0, 0);
         _exit(0);
     }
-    confere("snd_bloqueia", msgsnd(q1, &grande, 1, 0) == 0);
+    check("snd_blocks", msgsnd(q1, &big, 1, 0) == 0);
     waitpid(f, 0, 0);
-    // RMID acorda quem espera.
+    // RMID wakes whoever is waiting.
     msgrcv(q1, &r, 64, 0, 0);
     f = fork();
     if (f == 0) {
-        struct mensagem d;
+        struct message d;
         int rr = msgrcv(q1, &d, 64, 0, 0);
         _exit(rr == -1 && errno == EIDRM ? 0 : 1);
     }
     usleep(100000);
-    confere("msg_rmid", msgctl(q1, IPC_RMID, 0) == 0);
+    check("msg_rmid", msgctl(q1, IPC_RMID, 0) == 0);
     waitpid(f, &st, 0);
-    confere("msg_eidrm", WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    confere("msg_some", msgsnd(q1, &m, 1, 0) == -1 && errno == EINVAL);
-    printf("fim %d\n", erros);
-    return erros != 0;
+    check("msg_eidrm", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    check("msg_gone", msgsnd(q1, &m, 1, 0) == -1 && errno == EINVAL);
+    printf("end %d\n", errors);
+    return errors != 0;
 }

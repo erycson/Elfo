@@ -1,4 +1,4 @@
-// inotify: eventos de diretório e de arquivo, cookie de rename, IGNORED, bloqueio e entre processos.
+// inotify: directory and file events, rename cookie, IGNORED, blocking and across processes.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,19 +12,19 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static int erros;
-static void confere(const char *nome, int ok) {
-    printf("%s %s", nome, ok ? "ok" : "FALHOU");
+static int errors;
+static void check(const char *name, int ok) {
+    printf("%s %s", name, ok ? "ok" : "FAILED");
     if (!ok) printf(": %s", strerror(errno));
     printf("\n");
     fflush(stdout);
-    erros += !ok;
+    errors += !ok;
 }
 
-struct ev { int wd; unsigned mask, cookie; char nome[64]; };
+struct ev { int wd; unsigned mask, cookie; char name[64]; };
 static struct ev evs[64];
 
-static int le_eventos(int ino) {
+static int read_events(int ino) {
     char buf[4096] __attribute__((aligned(8)));
     int n = read(ino, buf, sizeof buf), k = 0;
     if (n <= 0) return n;
@@ -33,21 +33,21 @@ static int le_eventos(int ino) {
         evs[k].wd = e->wd;
         evs[k].mask = e->mask;
         evs[k].cookie = e->cookie;
-        snprintf(evs[k].nome, sizeof evs[k].nome, "%s", e->len ? e->name : "");
+        snprintf(evs[k].name, sizeof evs[k].name, "%s", e->len ? e->name : "");
         k++;
         p += sizeof *e + e->len;
     }
     return k;
 }
 
-static int tem(int k, unsigned mask, const char *nome) {
+static int has(int k, unsigned mask, const char *name) {
     for (int i = 0; i < k; i++)
-        if (evs[i].mask == mask && !strcmp(evs[i].nome, nome)) return 1;
+        if (evs[i].mask == mask && !strcmp(evs[i].name, name)) return 1;
     return 0;
 }
 
-static void escreve(const char *caminho, const char *t) {
-    int fd = open(caminho, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+static void write_file(const char *path, const char *t) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     write(fd, t, strlen(t));
     close(fd);
 }
@@ -61,102 +61,102 @@ int main(int argc, char **argv) {
     snprintf(d, sizeof d, "%s/d", dir);
 
     int ino = inotify_init1(IN_NONBLOCK);
-    confere("init", ino >= 0);
-    confere("vazio", read(ino, evs, 1000) == -1 && errno == EAGAIN);
-    confere("add_invalido", inotify_add_watch(ino, dir, 0) == -1 && errno == EINVAL);
-    confere("add_inexistente", inotify_add_watch(ino, "/nao/existe", IN_ALL_EVENTS) == -1 && errno == ENOENT);
+    check("init", ino >= 0);
+    check("empty", read(ino, evs, 1000) == -1 && errno == EAGAIN);
+    check("add_invalid", inotify_add_watch(ino, dir, 0) == -1 && errno == EINVAL);
+    check("add_nonexistent", inotify_add_watch(ino, "/does/not/exist", IN_ALL_EVENTS) == -1 && errno == ENOENT);
     int wd = inotify_add_watch(ino, dir, IN_ALL_EVENTS);
-    confere("add", wd > 0);
-    confere("add_repetido", inotify_add_watch(ino, dir, IN_ALL_EVENTS) == wd);
+    check("add", wd > 0);
+    check("add_repeated", inotify_add_watch(ino, dir, IN_ALL_EVENTS) == wd);
 
-    escreve(f, "um");
-    int k = le_eventos(ino);
-    confere("criar", tem(k, IN_CREATE, "f") && tem(k, IN_OPEN, "f") && tem(k, IN_MODIFY, "f") &&
-                         tem(k, IN_CLOSE_WRITE, "f"));
-    // Repetidos seguidos se juntam.
+    write_file(f, "one");
+    int k = read_events(ino);
+    check("create", has(k, IN_CREATE, "f") && has(k, IN_OPEN, "f") && has(k, IN_MODIFY, "f") &&
+                         has(k, IN_CLOSE_WRITE, "f"));
+    // Consecutive repeats are coalesced.
     int fd = open(f, O_WRONLY);
-    le_eventos(ino);
+    read_events(ino);
     write(fd, "a", 1);
     write(fd, "b", 1);
     close(fd);
-    k = le_eventos(ino);
+    k = read_events(ino);
     int mods = 0;
     for (int i = 0; i < k; i++) mods += evs[i].mask == IN_MODIFY;
-    confere("junta_repetidos", mods == 1 && tem(k, IN_CLOSE_WRITE, "f"));
+    check("coalesces_repeats", mods == 1 && has(k, IN_CLOSE_WRITE, "f"));
 
     fd = open(f, O_RDONLY);
     char b[8];
     read(fd, b, sizeof b);
     close(fd);
-    k = le_eventos(ino);
-    confere("le", tem(k, IN_OPEN, "f") && tem(k, IN_ACCESS, "f") && tem(k, IN_CLOSE_NOWRITE, "f"));
+    k = read_events(ino);
+    check("read", has(k, IN_OPEN, "f") && has(k, IN_ACCESS, "f") && has(k, IN_CLOSE_NOWRITE, "f"));
 
-    confere("chmod", chmod(f, 0600) == 0);
-    k = le_eventos(ino);
-    confere("attrib", tem(k, IN_ATTRIB, "f"));
+    check("chmod", chmod(f, 0600) == 0);
+    k = read_events(ino);
+    check("attrib", has(k, IN_ATTRIB, "f"));
 
-    confere("rename", rename(f, g) == 0);
-    k = le_eventos(ino);
+    check("rename", rename(f, g) == 0);
+    k = read_events(ino);
     unsigned c1 = 0, c2 = 1;
     for (int i = 0; i < k; i++) {
-        if (evs[i].mask == IN_MOVED_FROM && !strcmp(evs[i].nome, "f")) c1 = evs[i].cookie;
-        if (evs[i].mask == IN_MOVED_TO && !strcmp(evs[i].nome, "g")) c2 = evs[i].cookie;
+        if (evs[i].mask == IN_MOVED_FROM && !strcmp(evs[i].name, "f")) c1 = evs[i].cookie;
+        if (evs[i].mask == IN_MOVED_TO && !strcmp(evs[i].name, "g")) c2 = evs[i].cookie;
     }
-    confere("moved", k == 2 && c1 != 0 && c1 == c2);
+    check("moved", k == 2 && c1 != 0 && c1 == c2);
 
-    confere("mkdir", mkdir(d, 0755) == 0);
-    k = le_eventos(ino);
-    confere("mkdir_evento", tem(k, IN_CREATE | IN_ISDIR, "d"));
-    confere("rmdir", rmdir(d) == 0);
-    k = le_eventos(ino);
-    confere("rmdir_evento", tem(k, IN_DELETE | IN_ISDIR, "d"));
+    check("mkdir", mkdir(d, 0755) == 0);
+    k = read_events(ino);
+    check("mkdir_event", has(k, IN_CREATE | IN_ISDIR, "d"));
+    check("rmdir", rmdir(d) == 0);
+    k = read_events(ino);
+    check("rmdir_event", has(k, IN_DELETE | IN_ISDIR, "d"));
 
-    // Vigia de arquivo: o evento vem sem nome, e quem escreve é outro processo.
+    // File watch: the event comes without a name, and the writer is another process.
     int wf = inotify_add_watch(ino, g, IN_MODIFY | IN_DELETE_SELF | IN_ATTRIB);
-    confere("add_arquivo", wf > 0 && wf != wd);
+    check("add_file", wf > 0 && wf != wd);
     pid_t p = fork();
     if (p == 0) {
         usleep(150000);
-        escreve(g, "do filho");
+        write_file(g, "by child");
         _exit(0);
     }
-    // Bloqueante: um poll espera o filho.
+    // Blocking: a poll waits for the child.
     struct pollfd pf = {ino, POLLIN, 0};
-    confere("poll_espera", poll(&pf, 1, 5000) == 1 && (pf.revents & POLLIN));
+    check("poll_waits", poll(&pf, 1, 5000) == 1 && (pf.revents & POLLIN));
     int n = -1;
-    confere("fionread", ioctl(ino, FIONREAD, &n) == 0 && n > 0);
-    k = le_eventos(ino);
-    int proprio = 0;
-    for (int i = 0; i < k; i++) proprio += evs[i].wd == wf && evs[i].mask == IN_MODIFY && !evs[i].nome[0];
-    confere("evento_do_arquivo", proprio == 1);
+    check("fionread", ioctl(ino, FIONREAD, &n) == 0 && n > 0);
+    k = read_events(ino);
+    int own = 0;
+    for (int i = 0; i < k; i++) own += evs[i].wd == wf && evs[i].mask == IN_MODIFY && !evs[i].name[0];
+    check("file_event", own == 1);
     waitpid(p, 0, 0);
 
-    // Buffer pequeno demais para o evento.
+    // Buffer too small for the event.
     unlink(g);
-    char pouco[8];
-    confere("buffer_pequeno", read(ino, pouco, sizeof pouco) == -1 && errno == EINVAL);
-    k = le_eventos(ino);
-    int delete_self = 0, ignorado = 0;
+    char small[8];
+    check("small_buffer", read(ino, small, sizeof small) == -1 && errno == EINVAL);
+    k = read_events(ino);
+    int delete_self = 0, ignored = 0;
     for (int i = 0; i < k; i++) {
         delete_self += evs[i].wd == wf && evs[i].mask == IN_DELETE_SELF;
-        ignorado += evs[i].wd == wf && evs[i].mask == IN_IGNORED;
+        ignored += evs[i].wd == wf && evs[i].mask == IN_IGNORED;
     }
-    confere("delete_self_ignored", delete_self == 1 && ignorado == 1 && tem(k, IN_DELETE, "g"));
-    confere("rm_watch", inotify_rm_watch(ino, wd) == 0);
-    k = le_eventos(ino);
-    confere("rm_ignored", k == 1 && evs[0].mask == IN_IGNORED && evs[0].wd == wd);
-    confere("rm_de_novo", inotify_rm_watch(ino, wd) == -1 && errno == EINVAL);
+    check("delete_self_ignored", delete_self == 1 && ignored == 1 && has(k, IN_DELETE, "g"));
+    check("rm_watch", inotify_rm_watch(ino, wd) == 0);
+    k = read_events(ino);
+    check("rm_ignored", k == 1 && evs[0].mask == IN_IGNORED && evs[0].wd == wd);
+    check("rm_again", inotify_rm_watch(ino, wd) == -1 && errno == EINVAL);
 
     // IN_ONESHOT.
     int w1 = inotify_add_watch(ino, dir, IN_CREATE | IN_ONESHOT);
-    escreve(f, "x");
-    escreve(g, "y");
-    k = le_eventos(ino);
-    confere("oneshot", w1 > 0 && k == 2 && evs[0].mask == IN_CREATE && evs[1].mask == IN_IGNORED);
+    write_file(f, "x");
+    write_file(g, "y");
+    k = read_events(ino);
+    check("oneshot", w1 > 0 && k == 2 && evs[0].mask == IN_CREATE && evs[1].mask == IN_IGNORED);
     unlink(f);
     unlink(g);
     rmdir(dir);
     close(ino);
-    printf("fim %d\n", erros);
-    return erros != 0;
+    printf("end %d\n", errors);
+    return errors != 0;
 }

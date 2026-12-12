@@ -1,4 +1,4 @@
-//! eventfd, timerfd, memfd, pidfd, splice, statx, close_range e vizinhos.
+//! eventfd, timerfd, memfd, pidfd, splice, statx, close_range and neighbors.
 
 mod common;
 
@@ -10,7 +10,7 @@ fn descriptors_and_small_syscalls() {
         let out = run_loader(&fixture("musl/small_syscalls"), &[], env);
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            out.status.success() && !text.contains("FALHOU") && text.contains("close_range ok"),
+            out.status.success() && !text.contains("FAILED") && text.contains("close_range ok"),
             "{}",
             describe(&out)
         );

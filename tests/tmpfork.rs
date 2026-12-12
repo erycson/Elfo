@@ -1,4 +1,4 @@
-//! O temp FS é um só para os processos do fork: arquivos, nomes, atributos, cursor e mapeamentos.
+//! The temp FS is shared by the fork's processes: files, names, attributes, cursor and mappings.
 
 mod common;
 
@@ -9,7 +9,7 @@ fn run(tmpfs: &str, name: &str) {
     std::fs::create_dir_all(root.join("tmp")).unwrap();
     let env = [("ELFO_ROOT", root.to_str().unwrap()), ("ELFO_TMPFS", tmpfs)];
     let out = run_loader(&fixture("musl/tmpfork"), &["/tmp"], &env);
-    // Nada do temp FS vai para o disco.
+    // None of the temp FS goes to disk.
     let on_disk = std::fs::read_dir(root.join("tmp")).unwrap().count();
     std::fs::remove_dir_all(&root).ok();
     assert_eq!(
@@ -30,5 +30,5 @@ fn no_temp_fs() {
 
 #[test]
 fn on_disk() {
-    run("", "disco");
+    run("", "disk");
 }

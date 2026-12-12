@@ -1,5 +1,5 @@
-//! Permissões virtuais: modo, dono e grupo ficam na tabela do loader (sem EA do NTFS),
-//! persistem no fluxo `:elfo.perms` da raiz e valem para toda a árvore de processos.
+//! Virtual permissions: mode, owner and group live in the loader table (no NTFS EA),
+//! persist in the root's `:elfo.perms` stream and apply to the whole process tree.
 
 mod common;
 use common::{describe, fixture, run_loader};
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 fn root_new(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("elfo-perm-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("criar a raiz de teste");
+    std::fs::create_dir_all(&root).expect("create the test root");
     root
 }
 
@@ -21,26 +21,26 @@ fn run(root: &Path, mode: &str) -> String {
 
 #[test]
 fn modes_persist_across_runs_without_ea() {
-    let root = root_new("persiste");
-    run(&root, "criar");
-    // Outro processo do loader: tudo vem do log da raiz.
-    let output = run(&root, "ler");
+    let root = root_new("persists");
+    run(&root, "create");
+    // Another loader process: everything comes from the root log.
+    let output = run(&root, "read");
     for expected in [
-        "/renomeado=600 0 0\n",
-        "/comum=444 0 0\n", // o hardlink compartilha a identidade: o chmod do /hard vale para os dois
+        "/renamed=600 0 0\n",
+        "/common=444 0 0\n", // the hard link shares the identity: chmod of /hard applies to both
         "/hard=444 0 0\n",
         "/exec=4711 0 0\n",
         "/dir700=700 0 0\n",
         "/dir755=755 0 0\n",
         "/fifo=640 0 0\n",
-        "/dono=644 1000 100\n",
+        "/owner=644 1000 100\n",
     ] {
-        assert!(output.contains(expected), "falta {expected:?}\n{output}");
+        assert!(output.contains(expected), "missing {expected:?}\n{output}");
     }
-    // O log mora no fluxo da raiz e nenhum arquivo ganhou EA do WSL.
+    // The log lives in the root stream and no file got a WSL EA.
     let mut stream = root.clone().into_os_string();
     stream.push(":elfo.perms");
-    let log = std::fs::read(&stream).expect("fluxo :elfo.perms");
+    let log = std::fs::read(&stream).expect("stream :elfo.perms");
     assert!(
         !log.is_empty() && log.len().is_multiple_of(32),
         "{} bytes",
@@ -48,11 +48,11 @@ fn modes_persist_across_runs_without_ea() {
     );
     let eas = std::process::Command::new("fsutil")
         .args(["file", "queryEA"])
-        .arg(root.join("renomeado"))
+        .arg(root.join("renamed"))
         .output();
     if let Ok(o) = eas {
         let t = String::from_utf8_lossy(&o.stdout);
-        assert!(!t.contains("$LXMOD"), "EA gravado: {t}");
+        assert!(!t.contains("$LXMOD"), "EA written: {t}");
     }
     let _ = std::fs::remove_dir_all(&root);
 }

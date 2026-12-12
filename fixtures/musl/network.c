@@ -1,4 +1,4 @@
-/* Sockets: socketpair, TCP, UDP, AF_UNIX, espera, fork e erros. */
+/* Sockets: socketpair, TCP, UDP, AF_UNIX, waiting, fork and errors. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -20,12 +20,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static int falhas;
-#define OK(c) do { if (!(c)) { printf("FALHOU %s:%d errno=%d\n", #c, __LINE__, errno); falhas++; } } while (0)
+static int failures;
+#define OK(c) do { if (!(c)) { printf("FAILED %s:%d errno=%d\n", #c, __LINE__, errno); failures++; } } while (0)
 
 static char b[200000];
 
-static void pares(void) {
+static void pairs(void) {
     int p[2];
     OK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, p) == 0);
     struct stat st;
@@ -38,7 +38,7 @@ static void pares(void) {
     OK(recv(p[1], b, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     OK(fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK) == 0);
     OK((fcntl(p[1], F_GETFL) & O_NONBLOCK) && read(p[1], b, 1) == -1 && errno == EAGAIN);
-    /* Quem só encerrou a escrita continua recebendo. */
+    /* Whoever only shut down writing keeps receiving. */
     OK(shutdown(p[0], SHUT_WR) == 0 && read(p[1], b, 1) == 0);
     OK(write(p[1], "m", 1) == 1 && read(p[0], b, 9) == 1);
     close(p[0]);
@@ -48,8 +48,8 @@ static void pares(void) {
     close(p[1]);
 
     OK(socketpair(AF_UNIX, SOCK_DGRAM, 0, p) == 0);
-    OK(send(p[0], "um", 2, 0) == 2 && send(p[0], "dois", 4, 0) == 4);
-    OK(recv(p[1], b, 99, 0) == 2 && recv(p[1], b, 1, MSG_TRUNC) == 4);
+    OK(send(p[0], "one", 3, 0) == 3 && send(p[0], "four", 4, 0) == 4);
+    OK(recv(p[1], b, 99, 0) == 3 && recv(p[1], b, 1, MSG_TRUNC) == 4);
     close(p[0]);
     close(p[1]);
 
@@ -62,23 +62,23 @@ static void pares(void) {
     close(p[1]);
 }
 
-static void tcp(int familia) {
+static void tcp(int family) {
     struct sockaddr_storage end = {0};
     struct sockaddr_in *v4 = (void *)&end;
     struct sockaddr_in6 *v6 = (void *)&end;
-    socklen_t len = familia == AF_INET ? sizeof *v4 : sizeof *v6;
-    end.ss_family = familia;
-    if (familia == AF_INET)
+    socklen_t len = family == AF_INET ? sizeof *v4 : sizeof *v6;
+    end.ss_family = family;
+    if (family == AF_INET)
         v4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     else
         v6->sin6_addr = in6addr_loopback;
-    int s = socket(familia, SOCK_STREAM, 0), um = 1;
-    OK(s >= 0 && setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &um, sizeof um) == 0);
+    int s = socket(family, SOCK_STREAM, 0), one = 1;
+    OK(s >= 0 && setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0);
     OK(bind(s, (void *)&end, len) == 0 && listen(s, 8) == 0);
     OK(getsockname(s, (void *)&end, &len) == 0);
-    int tipo = 0;
-    socklen_t tl = sizeof tipo;
-    OK(getsockopt(s, SOL_SOCKET, SO_TYPE, &tipo, &tl) == 0 && tipo == SOCK_STREAM);
+    int type = 0;
+    socklen_t tl = sizeof type;
+    OK(getsockopt(s, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM);
 
     pid_t pid = fork();
     if (pid == 0) {
@@ -88,120 +88,120 @@ static void tcp(int familia) {
         ssize_t k;
         while (total < sizeof b && (k = read(c, b + total, sizeof b - total)) > 0)
             total += k;
-        _exit(total != sizeof b || write(c, "pronto", 6) != 6);
+        _exit(total != sizeof b || write(c, "ready", 5) != 5);
     }
     close(s);
-    int c = socket(familia, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    OK(setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &um, sizeof um) == 0);
+    int c = socket(family, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    OK(setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) == 0);
     OK(connect(c, (void *)&end, len) == -1 && errno == EINPROGRESS);
     struct pollfd q = {c, POLLOUT, 0};
-    int erro = -1;
-    tl = sizeof erro;
-    OK(poll(&q, 1, 5000) == 1 && getsockopt(c, SOL_SOCKET, SO_ERROR, &erro, &tl) == 0 && erro == 0);
+    int err = -1;
+    tl = sizeof err;
+    OK(poll(&q, 1, 5000) == 1 && getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &tl) == 0 && err == 0);
     OK(fcntl(c, F_SETFL, 0) == 0);
     memset(b, 'z', sizeof b);
     OK(write(c, b, sizeof b) == sizeof b);
     int e = epoll_create1(0);
-    struct epoll_event ev = {EPOLLIN | EPOLLRDHUP, {.fd = c}}, saiu;
+    struct epoll_event ev = {EPOLLIN | EPOLLRDHUP, {.fd = c}}, got;
     OK(epoll_ctl(e, EPOLL_CTL_ADD, c, &ev) == 0);
-    OK(epoll_wait(e, &saiu, 1, 5000) == 1 && (saiu.events & EPOLLIN));
-    OK(recv(c, b, 6, MSG_WAITALL) == 6 && !memcmp(b, "pronto", 6));
-    OK(epoll_wait(e, &saiu, 1, 5000) == 1 && (saiu.events & EPOLLRDHUP));
+    OK(epoll_wait(e, &got, 1, 5000) == 1 && (got.events & EPOLLIN));
+    OK(recv(c, b, 5, MSG_WAITALL) == 5 && !memcmp(b, "ready", 5));
+    OK(epoll_wait(e, &got, 1, 5000) == 1 && (got.events & EPOLLRDHUP));
     OK(read(c, b, 1) == 0);
     int st;
     OK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     close(c);
     close(e);
 
-    c = socket(familia, SOCK_STREAM, 0);
+    c = socket(family, SOCK_STREAM, 0);
     OK(connect(c, (void *)&end, len) == -1 && errno == ECONNREFUSED);
-    struct timeval prazo = {0, 50000};
-    OK(setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &prazo, sizeof prazo) == 0);
+    struct timeval deadline = {0, 50000};
+    OK(setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline) == 0);
     close(c);
 }
 
 static void udp(void) {
-    struct sockaddr_in end = {AF_INET, 0, {htonl(INADDR_LOOPBACK)}}, de;
-    socklen_t len = sizeof end, dl = sizeof de;
+    struct sockaddr_in end = {AF_INET, 0, {htonl(INADDR_LOOPBACK)}}, from;
+    socklen_t len = sizeof end, dl = sizeof from;
     int a = socket(AF_INET, SOCK_DGRAM, 0), c = socket(AF_INET, SOCK_DGRAM, 0);
     OK(bind(a, (void *)&end, len) == 0 && getsockname(a, (void *)&end, &len) == 0);
     OK(sendto(c, "ping", 4, 0, (void *)&end, len) == 4);
-    OK(recvfrom(a, b, 99, 0, (void *)&de, &dl) == 4 && de.sin_addr.s_addr == end.sin_addr.s_addr);
-    OK(sendto(a, "pong", 4, 0, (void *)&de, dl) == 4);
+    OK(recvfrom(a, b, 99, 0, (void *)&from, &dl) == 4 && from.sin_addr.s_addr == end.sin_addr.s_addr);
+    OK(sendto(a, "pong", 4, 0, (void *)&from, dl) == 4);
     struct iovec v = {b, 99};
-    struct sockaddr_in veio;
-    struct msghdr m = {&veio, sizeof veio, &v, 1, 0, 0, 0};
-    OK(recvmsg(c, &m, 0) == 4 && veio.sin_port == end.sin_port);
-    struct timeval prazo = {0, 50000};
-    OK(setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &prazo, sizeof prazo) == 0);
+    struct sockaddr_in came_from;
+    struct msghdr m = {&came_from, sizeof came_from, &v, 1, 0, 0, 0};
+    OK(recvmsg(c, &m, 0) == 4 && came_from.sin_port == end.sin_port);
+    struct timeval deadline = {0, 50000};
+    OK(setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline) == 0);
     OK(recv(c, b, 9, 0) == -1 && errno == EAGAIN);
     close(a);
     close(c);
 }
 
-static void local(int tipo, const char *nome, int abstrato) {
-    struct sockaddr_un end = {AF_UNIX, {0}}, de, meu;
-    size_t k = strlen(nome);
-    memcpy(end.sun_path + abstrato, nome, k);
-    socklen_t len = offsetof(struct sockaddr_un, sun_path) + abstrato + k + !abstrato;
-    socklen_t dl = sizeof de;
-    int s = socket(AF_UNIX, tipo, 0), c = socket(AF_UNIX, tipo, 0);
-    OK(connect(c, (void *)&end, len) == -1 && errno == (abstrato ? ECONNREFUSED : ENOENT));
+static void local(int type, const char *name, int is_abstract) {
+    struct sockaddr_un end = {AF_UNIX, {0}}, from, mine;
+    size_t k = strlen(name);
+    memcpy(end.sun_path + is_abstract, name, k);
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + is_abstract + k + !is_abstract;
+    socklen_t dl = sizeof from;
+    int s = socket(AF_UNIX, type, 0), c = socket(AF_UNIX, type, 0);
+    OK(connect(c, (void *)&end, len) == -1 && errno == (is_abstract ? ECONNREFUSED : ENOENT));
     close(c);
-    c = socket(AF_UNIX, tipo, 0);
+    c = socket(AF_UNIX, type, 0);
     OK(bind(s, (void *)&end, len) == 0);
-    if (!abstrato) {
+    if (!is_abstract) {
         struct stat st;
-        OK(stat(nome, &st) == 0 && S_ISSOCK(st.st_mode));
+        OK(stat(name, &st) == 0 && S_ISSOCK(st.st_mode));
     }
-    int outro = socket(AF_UNIX, tipo, 0);
-    OK(bind(outro, (void *)&end, len) == -1 && errno == EADDRINUSE);
-    close(outro);
-    if (tipo == SOCK_STREAM) {
+    int other = socket(AF_UNIX, type, 0);
+    OK(bind(other, (void *)&end, len) == -1 && errno == EADDRINUSE);
+    close(other);
+    if (type == SOCK_STREAM) {
         OK(listen(s, 1) == 0 && connect(c, (void *)&end, len) == 0);
-        int x = accept(s, (void *)&de, &dl);
+        int x = accept(s, (void *)&from, &dl);
         OK(x >= 0 && send(c, "u", 1, 0) == 1 && recv(x, b, 9, 0) == 1);
         struct ucred u;
         socklen_t ul = sizeof u;
         OK(getsockopt(x, SOL_SOCKET, SO_PEERCRED, &u, &ul) == 0 && u.pid == getpid() && u.uid == 0);
-        dl = sizeof meu;
-        OK(getpeername(c, (void *)&meu, &dl) == 0 && !memcmp(meu.sun_path, end.sun_path, abstrato + k));
+        dl = sizeof mine;
+        OK(getpeername(c, (void *)&mine, &dl) == 0 && !memcmp(mine.sun_path, end.sun_path, is_abstract + k));
         close(x);
     } else {
-        struct sockaddr_un cli = {AF_UNIX, "cliente"};
+        struct sockaddr_un cli = {AF_UNIX, "client"};
         OK(bind(c, (void *)&cli, sizeof cli) == 0);
         OK(sendto(c, "dg", 2, 0, (void *)&end, len) == 2);
-        OK(recvfrom(s, b, 99, 0, (void *)&de, &dl) == 2 && !strcmp(de.sun_path, "cliente"));
-        OK(sendto(s, "volta", 5, 0, (void *)&de, dl) == 5 && recv(c, b, 99, 0) == 5);
-        unlink("cliente");
+        OK(recvfrom(s, b, 99, 0, (void *)&from, &dl) == 2 && !strcmp(from.sun_path, "client"));
+        OK(sendto(s, "back!", 5, 0, (void *)&from, dl) == 5 && recv(c, b, 99, 0) == 5);
+        unlink("client");
     }
     close(c);
     close(s);
-    if (!abstrato) {
-        /* O nó continua depois do close; apagado, o nome fica livre. */
-        s = socket(AF_UNIX, tipo, 0);
+    if (!is_abstract) {
+        /* The node remains after close; once deleted, the name becomes free again. */
+        s = socket(AF_UNIX, type, 0);
         OK(bind(s, (void *)&end, len) == -1 && errno == EADDRINUSE);
-        OK(unlink(nome) == 0 && bind(s, (void *)&end, len) == 0 && unlink(nome) == 0);
+        OK(unlink(name) == 0 && bind(s, (void *)&end, len) == 0 && unlink(name) == 0);
         close(s);
     }
 }
 
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
-    const char *pasta = getenv("PASTA") ? getenv("PASTA") : "/tmp";
-    OK(chdir(pasta) == 0);
-    pares();
+    const char *folder = getenv("FOLDER") ? getenv("FOLDER") : "/tmp";
+    OK(chdir(folder) == 0);
+    pairs();
     tcp(AF_INET);
     tcp(AF_INET6);
     udp();
     local(SOCK_STREAM, "s.sock", 0);
-    local(SOCK_STREAM, "elfo-abstrato", 1);
+    local(SOCK_STREAM, "elfo-abstract", 1);
     local(SOCK_DGRAM, "d.sock", 0);
     struct addrinfo *r = 0;
     OK(getaddrinfo("localhost", "80", 0, &r) == 0 && r);
-    if (!falhas)
-        puts("rede: tudo certo");
+    if (!failures)
+        puts("network: all good");
     else
-        printf("rede: %d falhas\n", falhas);
-    return falhas != 0;
+        printf("network: %d failures\n", failures);
+    return failures != 0;
 }

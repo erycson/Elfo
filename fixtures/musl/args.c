@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* Confere a passagem de argv e de ambiente ao convidado via musl. */
+/* Checks that argv and the environment are passed to the guest through musl. */
 int main(int argc, char **argv) {
     const char *env = getenv("LOADER_TEST_VAR");
     printf("argc=%d\n", argc);

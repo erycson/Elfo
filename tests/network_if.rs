@@ -1,4 +1,4 @@
-//! Interfaces de rede do convidado: getifaddrs, NETLINK_ROUTE e os ioctls SIOCGIF*.
+//! Guest network interfaces: getifaddrs, NETLINK_ROUTE and the SIOCGIF* ioctls.
 
 mod common;
 
@@ -10,7 +10,7 @@ fn network_interfaces() {
         let out = run_loader(&fixture("musl/network_if"), &[], env);
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            out.status.success() && !text.contains("FALHOU") && text.contains("netlink_links ok"),
+            out.status.success() && !text.contains("FAILED") && text.contains("netlink_links ok"),
             "{}",
             describe(&out)
         );

@@ -1,4 +1,4 @@
-//! HEALTHCHECK (Compose e Dockerfile) e política de reinício.
+//! HEALTHCHECK (Compose and Dockerfile) and restart policy.
 
 mod common;
 use common::{describe, fixture};
@@ -9,22 +9,22 @@ use std::time::{Duration, Instant};
 fn folder(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("elfo-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).expect("criar a pasta");
+    std::fs::create_dir_all(&p).expect("create the folder");
     p
 }
 
-/// Constrói a imagem `bb` com o busybox, mais as linhas extras no Dockerfile.
+/// Builds image `bb` with busybox, plus the extra lines in the Dockerfile.
 fn image(home: &Path, ctx: &Path, extra: &str) -> bool {
     let busybox = fixture("alpine/busybox");
     if !busybox.is_file() {
         return false;
     }
-    std::fs::copy(&busybox, ctx.join("busybox")).expect("copiar");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
     std::fs::write(
         ctx.join("Dockerfile"),
         format!("FROM scratch\nCOPY busybox /bin/busybox\n{extra}ENTRYPOINT [\"/bin/busybox\"]\n"),
     )
-    .expect("escrever");
+    .expect("write");
     let o = elfo(home, &["build", "-t", "bb", ctx.to_str().expect("utf8")]);
     assert!(o.status.success(), "{}", describe(&o));
     true
@@ -36,12 +36,12 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())
         .output()
-        .expect("executar o loader")
+        .expect("run the loader")
 }
 
 fn compose(ctx: &Path, name: &str, body: &str) -> String {
     let f = ctx.join(format!("{name}.yml"));
-    std::fs::write(&f, format!("services:\n  a:\n    image: bb\n{body}")).expect("escrever");
+    std::fs::write(&f, format!("services:\n  a:\n    image: bb\n{body}")).expect("write");
     f.to_str().expect("utf8").to_string()
 }
 
@@ -59,20 +59,20 @@ fn clear(ps: &[&Path]) {
 
 #[test]
 fn compose_healthcheck_brings_the_container_down() {
-    let (home, ctx) = (folder("casa-saude1"), folder("ctx-saude1"));
+    let (home, ctx) = (folder("home-health1"), folder("ctx-health1"));
     if !image(&home, &ctx, "") {
         return;
     }
     let c = compose(
         &ctx,
-        "ruim",
+        "bad",
         "    command: [\"sleep\", \"60\"]\n    restart: \"on-failure:0\"\n    healthcheck:\n      test: [\"CMD\", \"/bin/busybox\", \"false\"]\n      interval: 1s\n      timeout: 5s\n      retries: 2\n",
     );
     let (o, t) = run(&home, &c);
     assert_eq!(o.status.code(), Some(137), "{}", describe(&o));
     assert!(
         t < Duration::from_secs(20),
-        "demorou {t:?}: {}",
+        "took too long {t:?}: {}",
         describe(&o)
     );
     clear(&[&home, &ctx]);
@@ -80,32 +80,32 @@ fn compose_healthcheck_brings_the_container_down() {
 
 #[test]
 fn healthy_healthcheck_lets_the_container_live() {
-    let (home, ctx) = (folder("casa-saude2"), folder("ctx-saude2"));
+    let (home, ctx) = (folder("home-health2"), folder("ctx-health2"));
     if !image(&home, &ctx, "") {
         return;
     }
     let c = compose(
         &ctx,
-        "bom",
-        "    command: [\"sh\", \"-c\", \"/bin/busybox sleep 4; echo terminou\"]\n    healthcheck:\n      test: [\"CMD\", \"/bin/busybox\", \"true\"]\n      interval: 1s\n      retries: 1\n",
+        "good",
+        "    command: [\"sh\", \"-c\", \"/bin/busybox sleep 4; echo finished\"]\n    healthcheck:\n      test: [\"CMD\", \"/bin/busybox\", \"true\"]\n      interval: 1s\n      retries: 1\n",
     );
     let (o, _) = run(&home, &c);
     assert!(o.status.success(), "{}", describe(&o));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("terminou"));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("finished"));
     clear(&[&home, &ctx]);
 }
 
 #[test]
 fn healthcheck_sees_the_same_container() {
-    // O teste enxerga o arquivo que o programa cria na RAM do contêiner.
-    let (home, ctx) = (folder("casa-saude3"), folder("ctx-saude3"));
+    // The test sees the file the program creates in the container's RAM.
+    let (home, ctx) = (folder("home-health3"), folder("ctx-health3"));
     if !image(&home, &ctx, "") {
         return;
     }
     let c = compose(
         &ctx,
-        "mesmo",
-        "    command: [\"sh\", \"-c\", \"echo ok > /tmp/pronto; /bin/busybox sleep 4; echo fim\"]\n    tmpfs: /tmp\n    healthcheck:\n      test: [\"CMD\", \"/bin/busybox\", \"cat\", \"/tmp/pronto\"]\n      interval: 1s\n      retries: 1\n",
+        "same",
+        "    command: [\"sh\", \"-c\", \"echo ok > /tmp/ready; /bin/busybox sleep 4; echo end\"]\n    tmpfs: /tmp\n    healthcheck:\n      test: [\"CMD\", \"/bin/busybox\", \"cat\", \"/tmp/ready\"]\n      interval: 1s\n      retries: 1\n",
     );
     let (o, _) = run(&home, &c);
     assert!(o.status.success(), "{}", describe(&o));
@@ -114,7 +114,7 @@ fn healthcheck_sees_the_same_container() {
 
 #[test]
 fn dockerfile_healthcheck_applies_and_compose_disables_it() {
-    let (home, ctx) = (folder("casa-saude4"), folder("ctx-saude4"));
+    let (home, ctx) = (folder("home-health4"), folder("ctx-health4"));
     if !image(
         &home,
         &ctx,
@@ -129,7 +129,7 @@ fn dockerfile_healthcheck_applies_and_compose_disables_it() {
     );
     let (o, t) = run(&home, &bad);
     assert_eq!(o.status.code(), Some(137), "{}", describe(&o));
-    assert!(t < Duration::from_secs(20), "demorou {t:?}");
+    assert!(t < Duration::from_secs(20), "took too long {t:?}");
     let off = compose(
         &ctx,
         "d2",
@@ -142,15 +142,15 @@ fn dockerfile_healthcheck_applies_and_compose_disables_it() {
 
 #[test]
 fn unhealthy_restarts_by_restart_policy() {
-    let (home, ctx) = (folder("casa-saude5"), folder("ctx-saude5"));
+    let (home, ctx) = (folder("home-health5"), folder("ctx-health5"));
     if !image(&home, &ctx, "") {
         return;
     }
-    let data = ctx.join("dados");
-    std::fs::create_dir_all(&data).expect("pasta");
+    let data = ctx.join("data");
+    std::fs::create_dir_all(&data).expect("folder");
     let c = compose(
         &ctx,
-        "reinicia",
+        "restarts",
         &format!(
             "    command: [\"sh\", \"-c\", \"echo x >> /d/log; /bin/busybox sleep 60\"]\n    restart: \"on-failure:1\"\n    volumes:\n      - \"{}:/d\"\n    healthcheck:\n      test: [\"CMD\", \"/bin/busybox\", \"false\"]\n      interval: 1s\n      retries: 1\n",
             data.to_str().expect("utf8").replace(char::from(92), "/")
@@ -158,7 +158,7 @@ fn unhealthy_restarts_by_restart_policy() {
     );
     let (o, t) = run(&home, &c);
     assert_eq!(o.status.code(), Some(137), "{}", describe(&o));
-    assert!(t < Duration::from_secs(40), "demorou {t:?}");
+    assert!(t < Duration::from_secs(40), "took too long {t:?}");
     let log = std::fs::read_to_string(data.join("log")).expect("log");
     assert_eq!(log.lines().count(), 2, "{log:?}\n{}", describe(&o));
     clear(&[&home, &ctx]);
@@ -195,13 +195,13 @@ fn wait_ps(home: &Path, want: &str) -> Option<(String, String)> {
 
 #[test]
 fn unhealthy_without_restart_is_only_marked_and_stop_works() {
-    let (home, ctx) = (folder("casa-saude6"), folder("ctx-saude6"));
+    let (home, ctx) = (folder("home-health6"), folder("ctx-health6"));
     if !image(&home, &ctx, "") {
         return;
     }
     let c = compose(
         &ctx,
-        "marca",
+        "marks",
         "    command: [\"sleep\", \"60\"]
     healthcheck:
       test: [\"CMD\", \"/bin/busybox\", \"false\"]
@@ -225,13 +225,13 @@ fn unhealthy_without_restart_is_only_marked_and_stop_works() {
 
 #[test]
 fn stop_is_not_undone_by_the_restart_policy() {
-    let (home, ctx) = (folder("casa-saude7"), folder("ctx-saude7"));
+    let (home, ctx) = (folder("home-health7"), folder("ctx-health7"));
     if !image(&home, &ctx, "") {
         return;
     }
     let c = compose(
         &ctx,
-        "sempre",
+        "always",
         "    command: [\"sleep\", \"60\"]
     restart: always
 ",

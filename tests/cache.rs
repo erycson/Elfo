@@ -1,5 +1,5 @@
-//! Cache de escrita de volume (extensão Elfo): gravação em lote, coerência, recuperação depois
-//! de a execução morrer sem drenar, e o log fora da listagem.
+//! Volume write cache (Elfo extension): batched writes, coherence, recovery after
+//! a run dies without draining, and the log kept out of listings.
 
 #[allow(dead_code)]
 mod common;
@@ -21,7 +21,7 @@ fn prepare(name: &str, cache: &str) -> Environment {
     let rootfs = tmp.join("rootfs");
     fs::create_dir_all(rootfs.join("bin")).unwrap();
     fs::copy(fixture("musl/cache"), rootfs.join("bin/app")).unwrap();
-    fs::create_dir_all(tmp.join("dados")).unwrap();
+    fs::create_dir_all(tmp.join("data")).unwrap();
     let build = tmp.join("build.yml");
     fs::write(&build, "services:\n  app:\n    entrypoint: /bin/app\n").unwrap();
     let img = tmp.join("app.tar");
@@ -38,8 +38,8 @@ fn prepare(name: &str, cache: &str) -> Environment {
         tmp.join("run.yml"),
         format!(
             "services:\n  app:\n    image: app.tar\n    volumes:\n      - source: '{}'\n        \
-             target: /dados\n        type: bind\n        cache: {cache}\n",
-            tmp.join("dados").display()
+             target: /data\n        type: bind\n        cache: {cache}\n",
+            tmp.join("data").display()
         ),
     )
     .unwrap();
@@ -59,7 +59,7 @@ impl Environment {
     }
 
     fn data(&self) -> PathBuf {
-        self.tmp.join("dados")
+        self.tmp.join("data")
     }
 }
 
@@ -75,15 +75,15 @@ fn read(p: &Path) -> Vec<u8> {
 
 #[test]
 fn batch_write_leaves_the_log_empty() {
-    let a = prepare("lote", "8MB");
-    let o = a.run(&["grava", "/dados/x.bin", "300"]);
+    let a = prepare("batch", "8MB");
+    let o = a.run(&["write", "/data/x.bin", "300"]);
     assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
     assert_eq!(read(&a.data().join("x.bin")), expected(300));
     assert!(a.data().join(".elfo/cache.bin").exists());
-    // Uma partida depois de um encerramento normal não tem o que recuperar.
-    let o = a.run(&["grava", "/dados/y.bin", "1"]);
+    // A start after a normal shutdown has nothing to recover.
+    let o = a.run(&["write", "/data/y.bin", "1"]);
     assert!(
-        !String::from_utf8_lossy(&o.stderr).contains("recuperados"),
+        !String::from_utf8_lossy(&o.stderr).contains("records recovered"),
         "{}",
         describe(&o)
     );
@@ -92,11 +92,11 @@ fn batch_write_leaves_the_log_empty() {
 
 #[test]
 fn coherence_with_read_stat_rename_truncate_and_fsync() {
-    let a = prepare("coer", "8MB");
-    let o = a.run(&["coerencia", "/dados"]);
+    let a = prepare("coher", "8MB");
+    let o = a.run(&["coherence", "/data"]);
     assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
     assert!(
-        String::from_utf8_lossy(&o.stdout).contains("coerente"),
+        String::from_utf8_lossy(&o.stdout).contains("coherent"),
         "{}",
         describe(&o)
     );
@@ -106,19 +106,19 @@ fn coherence_with_read_stat_rename_truncate_and_fsync() {
 
 #[test]
 fn recovers_what_the_dead_run_did_not_flush() {
-    let a = prepare("morte", "8MB");
-    // O arquivo já existe no disco: um novo, ainda só na RAM, se perderia com a morte.
+    let a = prepare("death", "8MB");
+    // The file already exists on disk: a new one, still only in RAM, would be lost with the death.
     fs::write(a.data().join("z.bin"), "").unwrap();
-    let o = a.run(&["grava", "/dados/z.bin", "200", "mata"]);
+    let o = a.run(&["write", "/data/z.bin", "200", "kill"]);
     assert_ne!(o.status.code(), Some(0), "{}", describe(&o));
-    // Morreu antes de drenar: o destino está incompleto.
+    // It died before draining: the destination is incomplete.
     let before = fs::metadata(a.data().join("z.bin")).map_or(0, |m| m.len());
-    assert!(before < 200_000, "tamanho antes: {before}");
-    // A execução seguinte reaplica o log ao montar o volume.
-    let o = a.run(&["lista", "/dados"]);
+    assert!(before < 200_000, "size before: {before}");
+    // The next run replays the log when mounting the volume.
+    let o = a.run(&["list", "/data"]);
     assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains("registros recuperados"),
+        String::from_utf8_lossy(&o.stderr).contains("records recovered"),
         "{}",
         describe(&o)
     );
@@ -128,23 +128,23 @@ fn recovers_what_the_dead_run_did_not_flush() {
 
 #[test]
 fn log_is_not_listed_and_ram_does_not_recover() {
-    let a = prepare("lista", "8MB");
-    fs::write(a.data().join("visivel.txt"), "x").unwrap();
-    let o = a.run(&["lista", "/dados"]);
+    let a = prepare("list", "8MB");
+    fs::write(a.data().join("visible.txt"), "x").unwrap();
+    let o = a.run(&["list", "/data"]);
     let s = String::from_utf8_lossy(&o.stdout).into_owned();
     assert!(
-        s.contains("visivel.txt") && !s.contains(".elfo"),
+        s.contains("visible.txt") && !s.contains(".elfo"),
         "{}",
         describe(&o)
     );
     let _ = fs::remove_dir_all(&a.tmp);
 
     let r = prepare("ram", "{size: 8MB, storage: ram}");
-    let o = r.run(&["grava", "/dados/r.bin", "10", "mata"]);
+    let o = r.run(&["write", "/data/r.bin", "10", "kill"]);
     assert_ne!(o.status.code(), Some(0), "{}", describe(&o));
-    let o = r.run(&["lista", "/dados"]);
+    let o = r.run(&["list", "/data"]);
     assert!(
-        !String::from_utf8_lossy(&o.stderr).contains("recuperados"),
+        !String::from_utf8_lossy(&o.stderr).contains("records recovered"),
         "{}",
         describe(&o)
     );
@@ -155,7 +155,7 @@ fn log_is_not_listed_and_ram_does_not_recover() {
 #[test]
 fn second_loader_on_same_cache_fails_with_clear_error() {
     let a = prepare("excl", "8MB");
-    // Segura o log aberto sem compartilhamento, como um loader vivo faria.
+    // Hold the log open without sharing, as a live loader would.
     fs::create_dir_all(a.data().join(".elfo")).unwrap();
     let stuck = {
         use std::os::windows::fs::OpenOptionsExt;
@@ -168,10 +168,10 @@ fn second_loader_on_same_cache_fails_with_clear_error() {
             .open(a.data().join(".elfo/cache.bin"))
             .unwrap()
     };
-    let o = a.run(&["lista", "/dados"]);
+    let o = a.run(&["list", "/data"]);
     assert_ne!(o.status.code(), Some(0), "{}", describe(&o));
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains("outro loader"),
+        String::from_utf8_lossy(&o.stderr).contains("another loader"),
         "{}",
         describe(&o)
     );

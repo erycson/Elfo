@@ -1,4 +1,4 @@
-//! Portas publicadas, vários contêineres na mesma porta e modos de rede.
+//! Published ports, several containers on the same port, and network modes.
 
 mod common;
 use common::{describe, fixture};
@@ -11,22 +11,22 @@ use std::time::{Duration, Instant};
 fn folder(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("elfo-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).expect("criar a pasta");
+    std::fs::create_dir_all(&p).expect("create the folder");
     p
 }
 
-/// Imagem com o busybox como entrypoint, na loja `home`.
+/// Image with busybox as its entrypoint, in the `home` store.
 fn image(home: &Path, ctx: &Path) -> bool {
     let busybox = fixture("alpine/busybox");
     if !busybox.is_file() {
         return false;
     }
-    std::fs::copy(&busybox, ctx.join("busybox")).expect("copiar");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
     std::fs::write(
         ctx.join("Dockerfile"),
         "FROM scratch\nCOPY busybox /bin/busybox\nENTRYPOINT [\"/bin/busybox\"]\n",
     )
-    .expect("escrever");
+    .expect("write");
     let o = elfo(
         home,
         &[],
@@ -43,14 +43,14 @@ fn elfo(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .output()
-        .expect("executar o loader")
+        .expect("run the loader")
 }
 
 fn compose(ctx: &Path, extra: &str) -> String {
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static N: AtomicU32 = AtomicU32::new(0);
     let f = ctx.join(format!("compose{}.yml", N.fetch_add(1, Relaxed)));
-    std::fs::write(&f, format!("services:\n  a:\n    image: bb\n{extra}")).expect("escrever");
+    std::fs::write(&f, format!("services:\n  a:\n    image: bb\n{extra}")).expect("write");
     f.to_str().expect("utf8").to_string()
 }
 
@@ -58,8 +58,8 @@ const SERVER: &str = "B=/bin/busybox; ($B echo $MSG | $B nc -l -p 80 -w 8 >/dev/
 
 #[test]
 fn two_containers_listen_on_the_same_port() {
-    let home = folder("casa-portas");
-    let ctx = folder("ctx-portas");
+    let home = folder("home-ports");
+    let ctx = folder("ctx-ports");
     if !image(&home, &ctx) {
         return;
     }
@@ -68,17 +68,17 @@ fn two_containers_listen_on_the_same_port() {
         let home = home.clone();
         std::thread::spawn(move || elfo(&home, &[], &["run", "-f", &c, "sh", "-c", SERVER]))
     };
-    let (a, b) = (f("um"), f("dois"));
+    let (a, b) = (f("one"), f("two"));
     let (a, b) = (a.join().expect("a"), b.join().expect("b"));
     assert_eq!(
         String::from_utf8_lossy(&a.stdout),
-        "um\n",
+        "one\n",
         "{}",
         describe(&a)
     );
     assert_eq!(
         String::from_utf8_lossy(&b.stdout),
-        "dois\n",
+        "two\n",
         "{}",
         describe(&b)
     );
@@ -89,7 +89,7 @@ fn two_containers_listen_on_the_same_port() {
 
 #[test]
 fn published_port_reaches_from_host() {
-    let home = folder("casa-pub");
+    let home = folder("home-pub");
     let ctx = folder("ctx-pub");
     if !image(&home, &ctx) {
         return;
@@ -102,14 +102,14 @@ fn published_port_reaches_from_host() {
             &c,
             "sh",
             "-c",
-            "/bin/busybox echo publicada | /bin/busybox nc -l -p 80 -w 10",
+            "/bin/busybox echo published | /bin/busybox nc -l -p 80 -w 10",
         ])
         .env("ELFO_HOME", &home)
         .env("ELFO_SANDBOX", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
-        .expect("executar");
+        .expect("run");
     let end = Instant::now() + Duration::from_secs(8);
     let mut text = String::new();
     while Instant::now() < end {
@@ -122,7 +122,7 @@ fn published_port_reaches_from_host() {
     }
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(text, "publicada\n");
+    assert_eq!(text, "published\n");
     for p in [home, ctx] {
         let _ = std::fs::remove_dir_all(p);
     }
@@ -130,14 +130,14 @@ fn published_port_reaches_from_host() {
 
 #[test]
 fn none_network_does_not_leave_the_container() {
-    let home = folder("casa-none");
+    let home = folder("home-none");
     let ctx = folder("ctx-none");
     if !image(&home, &ctx) {
         return;
     }
-    // Um servidor local do host: o contêiner sem rede não chega nele.
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("escutar");
-    let port = l.local_addr().expect("endereco").port();
+    // A local host server: the container without a network cannot reach it.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    let port = l.local_addr().expect("address").port();
     let cmd = format!("/bin/busybox nc -w 2 127.0.0.1 {port}");
     let c = compose(&ctx, "    network_mode: none\n");
     let o = elfo(&home, &[], &["run", "-f", &c, "sh", "-c", &cmd]);
@@ -149,19 +149,19 @@ fn none_network_does_not_leave_the_container() {
 
 #[test]
 fn none_network_still_talks_to_itself() {
-    let home = folder("casa-none2");
+    let home = folder("home-none2");
     let ctx = folder("ctx-none2");
     if !image(&home, &ctx) {
         return;
     }
     let c = compose(
         &ctx,
-        "    network_mode: none\n    environment:\n      MSG: eco\n",
+        "    network_mode: none\n    environment:\n      MSG: echo\n",
     );
     let o = elfo(&home, &[], &["run", "-f", &c, "sh", "-c", SERVER]);
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "eco\n",
+        "echo\n",
         "{}",
         describe(&o)
     );
@@ -172,14 +172,14 @@ fn none_network_still_talks_to_itself() {
 
 #[test]
 fn closed_network_rejects_external_destination_immediately() {
-    let home = folder("casa-fechada");
-    let ctx = folder("ctx-fechada");
+    let home = folder("home-closed");
+    let ctx = folder("ctx-closed");
     if !image(&home, &ctx) {
         return;
     }
-    let internal = "networks:\n  dentro:\n    internal: true\nservices:\n  a:\n    image: bb\n    networks: [dentro]\n";
-    let f = ctx.join("interna.yml");
-    std::fs::write(&f, internal).expect("escrever");
+    let internal = "networks:\n  inside:\n    internal: true\nservices:\n  a:\n    image: bb\n    networks: [inside]\n";
+    let f = ctx.join("internal.yml");
+    std::fs::write(&f, internal).expect("write");
     let f = f.to_str().expect("utf8").to_string();
     let none = compose(&ctx, "    network_mode: none\n");
     for c in [f, none] {
@@ -199,7 +199,7 @@ fn closed_network_rejects_external_destination_immediately() {
         assert!(!o.status.success(), "{}", describe(&o));
         assert!(
             t.elapsed() < Duration::from_secs(4),
-            "demorou: {}",
+            "took too long: {}",
             describe(&o)
         );
     }

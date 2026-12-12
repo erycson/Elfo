@@ -1,4 +1,4 @@
-// /proc: tipos de entrada (DT_LNK) e /proc/self/exe sempre com caminho completo.
+// /proc: entry types (DT_LNK) and /proc/self/exe always with the full path.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -10,22 +10,22 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int erros;
-static void confere(const char *nome, int ok) {
-    printf("%s %s", nome, ok ? "ok" : "FALHOU");
+static int errors;
+static void check(const char *name, int ok) {
+    printf("%s %s", name, ok ? "ok" : "FAILED");
     if (!ok) printf(": %s", strerror(errno));
     printf("\n");
     fflush(stdout);
-    erros += !ok;
+    errors += !ok;
 }
 
-static int tipo_em(const char *dir, const char *nome) {
+static int type_in(const char *dir, const char *name) {
     DIR *d = opendir(dir);
     if (!d) return -1;
     struct dirent *e;
     int t = -1;
     while ((e = readdir(d)))
-        if (!strcmp(e->d_name, nome)) t = e->d_type;
+        if (!strcmp(e->d_name, name)) t = e->d_type;
     closedir(d);
     return t;
 }
@@ -36,57 +36,57 @@ int main(int argc, char **argv) {
     if (n < 0) n = 0;
     exe[n] = 0;
     if (argc > 1 && !strcmp(argv[1], "reexec")) {
-        // Chegou por caminho relativo: o link continua completo.
-        confere("exe_apos_exec_relativo", exe[0] == '/' && strstr(exe, "proclinks") && !strstr(exe, "./"));
-        printf("fim %d\n", erros);
-        return erros != 0;
+        // Reached through a relative path: the link is still complete.
+        check("exe_after_relative_exec", exe[0] == '/' && strstr(exe, "proclinks") && !strstr(exe, "./"));
+        printf("end %d\n", errors);
+        return errors != 0;
     }
-    confere("exe_absoluto", exe[0] == '/' && strstr(exe, "proclinks") && !strstr(exe, "/./") && !strstr(exe, ".."));
+    check("exe_absolute", exe[0] == '/' && strstr(exe, "proclinks") && !strstr(exe, "/./") && !strstr(exe, ".."));
 
-    confere("dt_proc_self", tipo_em("/proc", "self") == DT_LNK);
-    confere("dt_proc_mounts", tipo_em("/proc", "mounts") == DT_LNK);
-    confere("dt_proc_meminfo", tipo_em("/proc", "meminfo") == DT_REG);
-    confere("dt_self_exe", tipo_em("/proc/self", "exe") == DT_LNK);
-    confere("dt_self_cwd", tipo_em("/proc/self", "cwd") == DT_LNK);
-    confere("dt_self_root", tipo_em("/proc/self", "root") == DT_LNK);
-    confere("dt_self_fd", tipo_em("/proc/self", "fd") == DT_DIR);
-    confere("dt_self_status", tipo_em("/proc/self", "status") == DT_REG);
-    confere("dt_self_task", tipo_em("/proc/self", "task") == DT_DIR);
-    confere("dt_fd_0", tipo_em("/proc/self/fd", "0") == DT_LNK);
+    check("dt_proc_self", type_in("/proc", "self") == DT_LNK);
+    check("dt_proc_mounts", type_in("/proc", "mounts") == DT_LNK);
+    check("dt_proc_meminfo", type_in("/proc", "meminfo") == DT_REG);
+    check("dt_self_exe", type_in("/proc/self", "exe") == DT_LNK);
+    check("dt_self_cwd", type_in("/proc/self", "cwd") == DT_LNK);
+    check("dt_self_root", type_in("/proc/self", "root") == DT_LNK);
+    check("dt_self_fd", type_in("/proc/self", "fd") == DT_DIR);
+    check("dt_self_status", type_in("/proc/self", "status") == DT_REG);
+    check("dt_self_task", type_in("/proc/self", "task") == DT_DIR);
+    check("dt_fd_0", type_in("/proc/self/fd", "0") == DT_LNK);
 
-    // Todo item de fd é link e leva a um alvo legível.
+    // Every fd item is a link and leads to a readable target.
     DIR *d = opendir("/proc/self/fd");
     struct dirent *e;
-    int todos_links = 1, lidos = 0;
+    int all_links = 1, seen = 0;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
-        lidos++;
+        seen++;
         char dest[PATH_MAX];
-        char caminho[64];
-        snprintf(caminho, sizeof caminho, "/proc/self/fd/%s", e->d_name);
-        if (e->d_type != DT_LNK) todos_links = 0;
-        if (readlink(caminho, dest, sizeof dest) < 0 && errno != ENOENT) todos_links = 0;
+        char path[64];
+        snprintf(path, sizeof path, "/proc/self/fd/%s", e->d_name);
+        if (e->d_type != DT_LNK) all_links = 0;
+        if (readlink(path, dest, sizeof dest) < 0 && errno != ENOENT) all_links = 0;
     }
     closedir(d);
-    confere("fd_todos_links", lidos >= 3 && todos_links);
+    check("fd_all_links", seen >= 3 && all_links);
 
-    // lstat de /proc/self é link, stat segue.
+    // lstat of /proc/self is a link, stat follows it.
     struct stat st;
-    confere("lstat_self_link", lstat("/proc/self", &st) == 0 && S_ISLNK(st.st_mode));
-    confere("stat_self_dir", stat("/proc/self", &st) == 0 && S_ISDIR(st.st_mode));
-    char alvo[64];
-    n = readlink("/proc/self", alvo, sizeof alvo - 1);
-    alvo[n > 0 ? n : 0] = 0;
-    confere("self_e_o_pid", n > 0 && atoi(alvo) == getpid());
-    confere("via_pid", access("/proc/self/exe", R_OK) == 0);
+    check("lstat_self_link", lstat("/proc/self", &st) == 0 && S_ISLNK(st.st_mode));
+    check("stat_self_dir", stat("/proc/self", &st) == 0 && S_ISDIR(st.st_mode));
+    char target[64];
+    n = readlink("/proc/self", target, sizeof target - 1);
+    target[n > 0 ? n : 0] = 0;
+    check("self_is_the_pid", n > 0 && atoi(target) == getpid());
+    check("via_pid", access("/proc/self/exe", R_OK) == 0);
 
-    // Exec por caminho relativo depois de chdir para a pasta do executável.
+    // Exec through a relative path after chdir to the executable's folder.
     char dir[PATH_MAX];
     strcpy(dir, exe);
     *strrchr(dir, '/') = 0;
     if (chdir(dir[0] ? dir : "/") != 0) return 1;
-    char *novo[] = {"./proclinks", "reexec", 0};
-    execv("./proclinks", novo);
-    confere("execv", 0);
+    char *fresh[] = {"./proclinks", "reexec", 0};
+    execv("./proclinks", fresh);
+    check("execv", 0);
     return 1;
 }

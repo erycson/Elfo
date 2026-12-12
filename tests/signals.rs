@@ -1,10 +1,10 @@
-//! Sinais: siginfo/ucontext, falhas, temporizadores, interrupção e sinais entre processos.
+//! Signals: siginfo/ucontext, faults, timers, interruption and signals between processes.
 
 mod common;
 
 use common::{describe, fixture, run_loader};
 
-const OUTPUT: &str = "falhas ok\nsiginfo ok\nrelogios ok\navx ok\ndescritor ok\nesperas ok\nthreads ok\nprocessos ok\nsinais: tudo certo\n";
+const OUTPUT: &str = "faults ok\nsiginfo ok\nclocks ok\navx ok\ndescriptor ok\nwaits ok\nthreads ok\nprocesses ok\nsignals: all good\n";
 
 fn signals(env: &[(&str, &str)]) {
     let out = run_loader(&fixture("musl/signals"), &[], env);

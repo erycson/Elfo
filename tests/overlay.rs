@@ -1,5 +1,5 @@
-//! Camada de nomes sobreposta: o arquivo novo de um volume com cache só chega ao disco quando é
-//! preciso. Os testes olham a pasta do host de fora, enquanto o convidado roda.
+//! Overlay naming layer: a new file on a cached volume only reaches the disk when
+//! needed. The tests look at the host folder from outside while the guest runs.
 
 #[allow(dead_code)]
 mod common;
@@ -17,12 +17,12 @@ struct Environment {
 }
 
 fn prepare(name: &str, cache: &str) -> Environment {
-    let tmp = std::env::temp_dir().join(format!("elfo-sobre-{name}-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("elfo-overlay-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let rootfs = tmp.join("rootfs");
     fs::create_dir_all(rootfs.join("bin")).unwrap();
     fs::copy(fixture("musl/overlay"), rootfs.join("bin/app")).unwrap();
-    fs::create_dir_all(tmp.join("dados")).unwrap();
+    fs::create_dir_all(tmp.join("data")).unwrap();
     let build = tmp.join("build.yml");
     fs::write(&build, "services:\n  app:\n    entrypoint: /bin/app\n").unwrap();
     let img = tmp.join("app.tar");
@@ -39,8 +39,8 @@ fn prepare(name: &str, cache: &str) -> Environment {
         tmp.join("run.yml"),
         format!(
             "services:\n  app:\n    image: app.tar\n    volumes:\n      - source: '{}'\n        \
-             target: /dados\n        type: bind\n        cache: {cache}\n",
-            tmp.join("dados").display()
+             target: /data\n        type: bind\n        cache: {cache}\n",
+            tmp.join("data").display()
         ),
     )
     .unwrap();
@@ -71,10 +71,10 @@ impl Environment {
     }
 
     fn data(&self) -> PathBuf {
-        self.tmp.join("dados")
+        self.tmp.join("data")
     }
 
-    /// Nomes na pasta de dados, sem a do log do cache.
+    /// Names in the data folder, excluding the cache log one.
     fn names(&self) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(self.data())
             .unwrap()
@@ -101,7 +101,7 @@ fn ok(o: &Output) {
     );
 }
 
-/// Espera `cond` com o processo ainda rodando; devolve se a condição valeu antes da saída.
+/// Waits for `cond` with the process still running; returns whether the condition held before exit.
 fn wait(c: &mut Child, until: Duration, cond: impl Fn() -> bool) -> bool {
     let t = Instant::now();
     while t.elapsed() < until {
@@ -119,9 +119,9 @@ fn wait(c: &mut Child, until: Duration, cond: impl Fn() -> bool) -> bool {
 #[test]
 fn deleted_temporary_never_reaches_disk() {
     let a = prepare("temp", "8MB");
-    let mut c = a.start(&["temp", "/dados"]);
+    let mut c = a.start(&["temp", "/data"]);
     let dir = a.data();
-    // Enquanto o convidado segura o arquivo (400 ms), a pasta do host não ganha nada.
+    // While the guest holds the file (400 ms), the host folder gains nothing.
     let t = Instant::now();
     let mut seen = false;
     while c.try_wait().unwrap().is_none() && t.elapsed() < Duration::from_secs(30) {
@@ -132,34 +132,34 @@ fn deleted_temporary_never_reaches_disk() {
     }
     let o = c.wait_with_output().unwrap();
     ok(&o);
-    assert!(!seen, "o temporario apareceu no disco");
+    assert!(!seen, "the temporary file showed up on disk");
     assert!(a.names().is_empty(), "{:?}", a.names());
 }
 
 #[test]
 fn surviving_file_reaches_disk_on_exit_with_mode() {
-    let a = prepare("fica", "8MB");
-    ok(&a.run(&["fica", "/dados"]));
-    assert_eq!(fs::read(a.data().join("a.tmp")).unwrap(), b"ola");
-    // O modo 0640 sobrevive: outra execução o confere.
-    ok(&a.run(&["confere", "/dados"]));
+    let a = prepare("stays", "8MB");
+    ok(&a.run(&["stays", "/data"]));
+    assert_eq!(fs::read(a.data().join("a.tmp")).unwrap(), b"hi!");
+    // Mode 0640 survives: another run checks it.
+    ok(&a.run(&["check", "/data"]));
 }
 
 #[test]
 fn mode_and_size_hold_before_and_after_flush() {
     let a = prepare("stat", "8MB");
-    ok(&a.run(&["stat", "/dados"]));
+    ok(&a.run(&["stat", "/data"]));
 }
 
 #[test]
 fn age_carries_file_to_disk_with_live_process() {
-    let a = prepare("idade", "8MB");
-    let mut c = a.start(&["idade", "/dados"]);
+    let a = prepare("age", "8MB");
+    let mut c = a.start(&["age", "/data"]);
     let p = a.data().join("a.tmp");
-    // 1 s de idade mais o passo da thread do cache; o convidado dorme 2,2 s.
+    // 1 s of age plus the cache thread's step; the guest sleeps 2.2 s.
     assert!(
         wait(&mut c, Duration::from_millis(2100), || p.exists()),
-        "o arquivo nao chegou ao disco com o processo vivo"
+        "the file did not reach the disk while the process was alive"
     );
     let o = c.wait_with_output().unwrap();
     ok(&o);
@@ -169,13 +169,13 @@ fn age_carries_file_to_disk_with_live_process() {
 #[test]
 fn fsync_writes_immediately() {
     let a = prepare("fsync", "8MB");
-    let mut c = a.start(&["fsync", "/dados"]);
+    let mut c = a.start(&["fsync", "/data"]);
     let p = a.data().join("a.tmp");
     assert!(
         wait(&mut c, Duration::from_millis(900), || {
             fs::read(&p).is_ok_and(|d| d == b"dur")
         }),
-        "fsync nao levou o arquivo ao disco"
+        "fsync did not take the file to disk"
     );
     ok(&c.wait_with_output().unwrap());
 }
@@ -183,22 +183,22 @@ fn fsync_writes_immediately() {
 #[test]
 fn descriptors_stay_correct_after_flush() {
     let a = prepare("pos", "8MB");
-    ok(&a.run(&["pos", "/dados"]));
+    ok(&a.run(&["pos", "/data"]));
     assert_eq!(fs::read(a.data().join("a.tmp")).unwrap(), b"abcdef");
 }
 
 #[test]
 fn batch_write_does_not_move_the_descriptor_position() {
-    let a = prepare("posicao", "8MB");
+    let a = prepare("position", "8MB");
     fs::write(a.data().join("a.tmp"), "hello").unwrap();
-    ok(&a.run(&["posicao", "/dados"]));
+    ok(&a.run(&["position", "/data"]));
     assert_eq!(fs::read(a.data().join("a.tmp")).unwrap(), b"XYZlo!");
 }
 
 #[test]
 fn path_operations_flush_first_and_stay_correct() {
-    let a = prepare("caminho", "8MB");
-    ok(&a.run(&["caminho", "/dados"]));
+    let a = prepare("path", "8MB");
+    ok(&a.run(&["path", "/data"]));
     assert_eq!(fs::read(a.data().join("b.txt")).unwrap(), b"12ab");
     assert_eq!(a.names(), ["b.txt"]);
 }
@@ -206,69 +206,69 @@ fn path_operations_flush_first_and_stay_correct() {
 #[test]
 fn descriptor_sent_by_scm_rights_carries_file_to_disk() {
     let a = prepare("scm", "8MB");
-    ok(&a.run(&["scm", "/dados"]));
-    assert_eq!(fs::read(a.data().join("a.tmp")).unwrap(), b"oXY");
+    ok(&a.run(&["scm", "/data"]));
+    assert_eq!(fs::read(a.data().join("a.tmp")).unwrap(), b"hXY");
 }
 
 #[test]
 fn rename_in_layer_and_over_disk_file() {
     let a = prepare("rename", "8MB");
-    fs::write(a.data().join("existente.txt"), "velho").unwrap();
-    ok(&a.run(&["renomeia", "/dados"]));
-    assert_eq!(fs::read(a.data().join("b.txt")).unwrap(), b"dados");
-    assert_eq!(fs::read(a.data().join("existente.txt")).unwrap(), b"novo");
-    assert_eq!(a.names(), ["b.txt", "existente.txt"]);
+    fs::write(a.data().join("existing.txt"), "old").unwrap();
+    ok(&a.run(&["rename", "/data"]));
+    assert_eq!(fs::read(a.data().join("b.txt")).unwrap(), b"stuff");
+    assert_eq!(fs::read(a.data().join("existing.txt")).unwrap(), b"new!");
+    assert_eq!(a.names(), ["b.txt", "existing.txt"]);
 }
 
 #[test]
 fn excl_trunc_append_and_unlink_with_open_descriptor() {
     let a = prepare("excl", "8MB");
-    ok(&a.run(&["excl", "/dados"]));
+    ok(&a.run(&["excl", "/data"]));
     assert!(a.names().is_empty(), "{:?}", a.names());
 }
 
 #[test]
 fn dir_with_new_file_lists_and_is_not_removed() {
     let a = prepare("dir", "8MB");
-    ok(&a.run(&["dir", "/dados"]));
+    ok(&a.run(&["dir", "/data"]));
     assert!(a.names().is_empty(), "{:?}", a.names());
-    let b = prepare("lista", "8MB");
-    ok(&b.run(&["lista", "/dados"]));
+    let b = prepare("list", "8MB");
+    ok(&b.run(&["list", "/data"]));
     assert_eq!(fs::read(b.data().join("a.tmp")).unwrap(), b"l");
 }
 
 #[test]
 fn mmap_writes_the_whole_file() {
     let a = prepare("mmap", "8MB");
-    ok(&a.run(&["mmap", "/dados"]));
+    ok(&a.run(&["mmap", "/data"]));
     let d = fs::read(a.data().join("a.tmp")).unwrap();
     assert_eq!(d.len(), 4096);
-    assert!(d.starts_with(b"mapeado\0"));
+    assert!(d.starts_with(b"mapped\0"));
 }
 
 #[test]
 fn fork_carries_file_to_disk_and_child_sees_it() {
     let a = prepare("fork", "8MB");
-    ok(&a.run(&["fork", "/dados"]));
-    assert_eq!(fs::read(a.data().join("a.tmp")).unwrap(), b"pai-filho");
+    ok(&a.run(&["fork", "/data"]));
+    assert_eq!(fs::read(a.data().join("a.tmp")).unwrap(), b"dad-child");
 }
 
 #[test]
 fn volume_without_cache_stays_direct() {
-    let a = prepare("direto", "direct");
-    let mut c = a.start(&["temp", "/dados"]);
+    let a = prepare("direct", "direct");
+    let mut c = a.start(&["temp", "/data"]);
     let p = a.data().join("a.tmp");
     assert!(
         wait(&mut c, Duration::from_millis(350), || p.exists()),
-        "sem cache o arquivo tem de existir no disco logo"
+        "without cache the file must exist on disk right away"
     );
     ok(&c.wait_with_output().unwrap());
 }
 
 #[test]
 fn many_temporaries() {
-    let a = prepare("muitos", "8MB");
-    let o = a.run(&["muitos", "/dados", "500"]);
+    let a = prepare("many", "8MB");
+    let o = a.run(&["many", "/data", "500"]);
     ok(&o);
     assert!(a.names().is_empty(), "{:?}", a.names());
 }

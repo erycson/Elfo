@@ -1,4 +1,4 @@
-//! IPC SysV: memória compartilhada, semáforos e filas de mensagens entre processos.
+//! SysV IPC: shared memory, semaphores and message queues between processes.
 
 mod common;
 use common::{describe, fixture, run_loader};
@@ -7,7 +7,7 @@ fn run(fixt: &str, env: &[(&str, &str)]) {
     let out = run_loader(&fixture(fixt), &[], env);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success() && !text.contains("FALHOU") && text.ends_with("fim 0\n"),
+        out.status.success() && !text.contains("FAILED") && text.ends_with("end 0\n"),
         "{}",
         describe(&out)
     );

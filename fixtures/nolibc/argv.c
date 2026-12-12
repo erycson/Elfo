@@ -1,5 +1,5 @@
-/* Sem libc: imprime cada argv[i] (i >= 1) seguido de \n e sai com argc.
- * Lê argc/argv direto da pilha inicial, como o _start do kernel entrega. */
+/* No libc: prints each argv[i] (i >= 1) followed by \n and exits with argc.
+ * Reads argc/argv straight from the initial stack, as the kernel's _start hands it over. */
 __asm__(".globl _start\n_start:\n  xor %ebp, %ebp\n  mov %rsp, %rdi\n  and $-16, %rsp\n  call start_c\n  hlt\n");
 
 static long syscall3(long n, long a, long b, long c) {

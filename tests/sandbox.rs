@@ -1,4 +1,4 @@
-//! Modo sandbox (degrau 5): Job Object com `ELFO_SANDBOX=1`; AppContainer por padrão em `run`. Usa o busybox dinâmico; se ele não existir, o teste pula.
+//! Sandbox mode (step 5): Job Object with `ELFO_SANDBOX=1`; AppContainer by default in `run`. Uses the dynamic busybox; if it does not exist, the test is skipped.
 
 mod common;
 use common::{describe, fixture, run_loader};
@@ -9,7 +9,7 @@ fn busybox() -> Option<PathBuf> {
     if p.exists() {
         Some(p)
     } else {
-        eprintln!("pulando: rode fixtures/alpine-dyn/fetch.ps1 para baixar o busybox");
+        eprintln!("skipping: run fixtures/alpine-dyn/fetch.ps1 to download busybox");
         None
     }
 }
@@ -17,10 +17,10 @@ fn busybox() -> Option<PathBuf> {
 #[test]
 fn job_object_runs_the_guest_and_returns_output() {
     let Some(bb) = busybox() else { return };
-    let out = run_loader(&bb, &["echo", "ola-job"], &[("ELFO_SANDBOX", "1")]);
+    let out = run_loader(&bb, &["echo", "hello-job"], &[("ELFO_SANDBOX", "1")]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "ola-job\n",
+        "hello-job\n",
         "{}",
         describe(&out)
     );
@@ -38,7 +38,7 @@ fn job_object_propagates_exit_code() {
 fn image_run_uses_appcontainer_by_default() {
     let bb = fixture("alpine/busybox");
     if !bb.exists() {
-        eprintln!("pulando: rode fixtures/alpine/fetch.ps1");
+        eprintln!("skipping: run fixtures/alpine/fetch.ps1");
         return;
     }
     let tmp = std::env::temp_dir().join(format!("elfo-ac-{}", std::process::id()));
@@ -71,32 +71,32 @@ fn image_run_uses_appcontainer_by_default() {
 ",
     )
     .unwrap();
-    // O filho roda a cópia do loader na pasta do perfil, o sinal de que está no AppContainer.
+    // The child runs the loader's copy in the profile folder, the sign that it is in the AppContainer.
     let r = std::process::Command::new(loader)
         .args(["run", "-f"])
         .arg(tmp.join("run.yml"))
-        .args(["sh", "-c", "echo ola-ac; exit 3"])
+        .args(["sh", "-c", "echo hello-ac; exit 3"])
         .output()
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&r.stdout),
-        "ola-ac
+        "hello-ac
 ",
         "{}",
         describe(&r)
     );
     assert_eq!(r.status.code(), Some(3), "{}", describe(&r));
-    // `ELFO_SANDBOX=0` desliga o isolamento e o resultado é o mesmo.
+    // `ELFO_SANDBOX=0` turns isolation off and the result is the same.
     let r = std::process::Command::new(loader)
         .env("ELFO_SANDBOX", "0")
         .args(["run", "-f"])
         .arg(tmp.join("run.yml"))
-        .args(["sh", "-c", "echo ola-ac; exit 3"])
+        .args(["sh", "-c", "echo hello-ac; exit 3"])
         .output()
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&r.stdout),
-        "ola-ac
+        "hello-ac
 ",
         "{}",
         describe(&r)
@@ -105,15 +105,15 @@ fn image_run_uses_appcontainer_by_default() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// Servidor e cliente TCP dentro do AppContainer (loopback do próprio contêiner).
+/// TCP server and client inside the AppContainer (the container's own loopback).
 #[test]
 fn network_inside_appcontainer() {
     let bb = fixture("alpine/busybox");
     if !bb.exists() {
-        eprintln!("pulando: rode fixtures/alpine/fetch.ps1");
+        eprintln!("skipping: run fixtures/alpine/fetch.ps1");
         return;
     }
-    let tmp = std::env::temp_dir().join(format!("elfo-ac-rede-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("elfo-ac-network-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
     std::fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();
@@ -149,13 +149,13 @@ fn network_inside_appcontainer() {
         .args([
             "sh",
             "-c",
-            "B=/bin/busybox; ($B echo servidor-ok | $B nc -l -p 18433 -w 5 >/dev/null &); $B sleep 1; $B nc -w 3 127.0.0.1 18433",
+            "B=/bin/busybox; ($B echo server-ok | $B nc -l -p 18433 -w 5 >/dev/null &); $B sleep 1; $B nc -w 3 127.0.0.1 18433",
         ])
         .output()
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&r.stdout),
-        "servidor-ok
+        "server-ok
 ",
         "{}",
         describe(&r)

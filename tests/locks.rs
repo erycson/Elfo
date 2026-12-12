@@ -1,18 +1,18 @@
-//! Travas de arquivo (`fcntl` e `flock`) entre processos do fork, no disco e no temp FS.
+//! File locks (`fcntl` and `flock`) between fork processes, on disk and on the temp FS.
 
 mod common;
 
 use common::{describe, fixture, run_loader};
 
 fn locks(tmpfs: &str, name: &str) {
-    let root = std::env::temp_dir().join(format!("elfo-travas-{}-{name}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("elfo-locks-{}-{name}", std::process::id()));
     std::fs::create_dir_all(root.join("tmp")).unwrap();
     let env = [("ELFO_ROOT", root.to_str().unwrap()), ("ELFO_TMPFS", tmpfs)];
     let out = run_loader(&fixture("musl/locks"), &["/tmp"], &env);
     std::fs::remove_dir_all(&root).ok();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "travas ok\n",
+        "locks ok\n",
         "{}",
         describe(&out)
     );
@@ -21,7 +21,7 @@ fn locks(tmpfs: &str, name: &str) {
 
 #[test]
 fn on_disk() {
-    locks("", "disco");
+    locks("", "disk");
 }
 
 #[test]
@@ -31,29 +31,29 @@ fn no_temp_fs() {
 
 #[test]
 fn across_separate_runs() {
-    let root = std::env::temp_dir().join(format!("elfo-travas-{}-duas", std::process::id()));
+    let root = std::env::temp_dir().join(format!("elfo-locks-{}-two", std::process::id()));
     std::fs::create_dir_all(root.join("tmp")).unwrap();
     let env = [("ELFO_ROOT", root.to_str().unwrap())];
-    let args = |mode: &'static str| [mode, "/tmp/a", "/tmp/pronto", "/tmp/solta"];
+    let args = |mode: &'static str| [mode, "/tmp/a", "/tmp/ready", "/tmp/release"];
     std::thread::scope(|s| {
-        let owner = s.spawn(|| run_loader(&fixture("musl/lock2"), &args("segura"), &env));
+        let owner = s.spawn(|| run_loader(&fixture("musl/lock2"), &args("hold"), &env));
         for _ in 0..3000 {
-            if root.join("tmp/pronto").exists() {
+            if root.join("tmp/ready").exists() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let other = run_loader(&fixture("musl/lock2"), &args("tenta"), &env);
+        let other = run_loader(&fixture("musl/lock2"), &args("try"), &env);
         assert_eq!(
             String::from_utf8_lossy(&other.stdout),
-            "tomado\n",
+            "taken\n",
             "{}",
             describe(&other)
         );
         let owner = owner.join().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&owner.stdout),
-            "solto\n",
+            "released\n",
             "{}",
             describe(&owner)
         );

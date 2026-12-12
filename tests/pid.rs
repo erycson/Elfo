@@ -1,5 +1,5 @@
-//! PID do contêiner: o primeiro processo é o 1 (pai 0), os filhos seguem 2, 3… e `kill`, `wait`,
-//! `/proc` e `$PPID` usam esses números, nunca os do Windows.
+//! Container PID: the first process is 1 (parent 0), the children follow 2, 3... and `kill`, `wait`,
+//! `/proc` and `$PPID` use those numbers, never Windows'.
 
 #[allow(dead_code)]
 mod common;
@@ -13,7 +13,7 @@ const LOADER: &str = env!("CARGO_BIN_EXE_loader");
 fn container_pids_start_at_1() {
     let bb = fixture("alpine/busybox");
     if !bb.exists() {
-        eprintln!("pulando: rode fixtures/alpine/fetch.ps1");
+        eprintln!("skipping: run fixtures/alpine/fetch.ps1");
         return;
     }
     let tmp = std::env::temp_dir().join(format!("elfo-pid-{}", std::process::id()));
@@ -40,16 +40,16 @@ fn container_pids_start_at_1() {
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     let script = r#"B=/bin/busybox
-echo eu=$$ pai=$PPID
-$B sh -c 'echo filho=$$ pai=$PPID'
+echo me=$$ parent=$PPID
+$B sh -c 'echo child=$$ parent=$PPID'
 $B cat /proc/self/stat | $B cut -d' ' -f1,4,5,6
 $B sleep 30 &
-alvo=$!
-kill $alvo
-wait $alvo
-echo morto=$?
+target=$!
+kill $target
+wait $target
+echo dead=$?
 kill -0 4000000 2>/dev/null
-echo inexistente=$?
+echo missing=$?
 "#;
     let r = Command::new(LOADER)
         .args(["run", "-f"])
@@ -59,11 +59,11 @@ echo inexistente=$?
         .unwrap();
     let output = String::from_utf8_lossy(&r.stdout);
     let lines: Vec<&str> = output.lines().collect();
-    assert_eq!(lines[0], "eu=1 pai=0", "{}", describe(&r));
-    assert_eq!(lines[1], "filho=2 pai=1", "{}", describe(&r));
-    // pid, ppid, pgrp, sid do `cat` (terceiro processo).
+    assert_eq!(lines[0], "me=1 parent=0", "{}", describe(&r));
+    assert_eq!(lines[1], "child=2 parent=1", "{}", describe(&r));
+    // pid, ppid, pgrp, sid of the `cat` (third process).
     assert_eq!(lines[2], "3 1 1 1", "{}", describe(&r));
-    assert_eq!(lines[3], "morto=143", "{}", describe(&r));
-    assert_eq!(lines[4], "inexistente=1", "{}", describe(&r));
+    assert_eq!(lines[3], "dead=143", "{}", describe(&r));
+    assert_eq!(lines[4], "missing=1", "{}", describe(&r));
     let _ = fs::remove_dir_all(&tmp);
 }
