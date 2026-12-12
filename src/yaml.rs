@@ -34,6 +34,10 @@ impl Value {
     }
 }
 
+/// Marker keys for the `!reset` and `!override` tags.
+pub const RESET: &str = "!reset";
+pub const OVERRIDE: &str = "!override";
+
 fn scalar(y: &Yaml) -> Result<String, String> {
     match y {
         Yaml::Representation(t, style, _) => {
@@ -81,7 +85,20 @@ fn map(m: &Mapping) -> Result<Vec<(String, Value)>, String> {
 
 fn value(y: &Yaml) -> Result<Value, String> {
     match y {
-        Yaml::Tagged(_, inside) => value(inside),
+        // `!reset` and `!override` (Compose merge): kept as a one-key map for `resolve` to apply.
+        Yaml::Tagged(tag, inside) => {
+            let name = format!("{}{}", tag.handle, tag.suffix);
+            if name.ends_with("reset") {
+                Ok(Value::Map(vec![(
+                    RESET.to_string(),
+                    Value::Scalar(String::new()),
+                )]))
+            } else if name.ends_with("override") {
+                Ok(Value::Map(vec![(OVERRIDE.to_string(), value(inside)?)]))
+            } else {
+                value(inside)
+            }
+        }
         Yaml::Sequence(l) => Ok(Value::List(l.iter().map(value).collect::<Result<_, _>>()?)),
         Yaml::Mapping(m) => Ok(Value::Map(map(m)?)),
         Yaml::BadValue => Err("invalid value".to_string()),

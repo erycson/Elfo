@@ -89,10 +89,10 @@ fn services_reach_each_other_by_name() {
         logs.contains("web") && logs.contains("hello-from-db"),
         "logs: {logs}\nps: {ps}"
     );
-    assert!(ps.contains("proj-db-1") && ps.contains("running"), "{ps}");
+    assert!(ps.contains("proj-db-1") && ps.contains("Up"), "{ps}");
     assert!(down.status.success(), "{}", describe(&down));
     let after = String::from_utf8_lossy(&compose(&home, f, &["ps"]).stdout).into_owned();
-    assert!(!after.contains("running"), "{after}");
+    assert!(!after.contains("Up"), "{after}");
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&ctx);
 }
@@ -102,7 +102,7 @@ fn depends_on_validation() {
     for (bad, why) in [
         (
             "services:\n  a:\n    image: x\n    depends_on: [b]\n",
-            "not defined",
+            "undefined or disabled",
         ),
         (
             "services:\n  a:\n    image: x\n    depends_on: [b]\n  b:\n    image: x\n    depends_on: [a]\n",

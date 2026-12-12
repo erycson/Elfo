@@ -42,6 +42,8 @@ fn dockerfile_scratch_load_and_run_by_name() {
             "-t",
             "hello:1",
             "-o",
+            "type=image",
+            "-o",
             tar.to_str().expect("utf8"),
             ctx.to_str().expect("utf8"),
         ],

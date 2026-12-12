@@ -158,6 +158,9 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     mm::init()?;
     files::init(PathBuf::from("."), &["/".to_string()]);
     img.mount(m)?;
+    if m.read_only {
+        files::set_read_only(&m.tmpfs);
+    }
     crate::ports::start(&m.ports, m.network);
     crate::ports::join_project(&m.project, m.service_index);
     files::etc::configure(&m.hosts, &m.dns, &m.dns_search, &m.hostname);

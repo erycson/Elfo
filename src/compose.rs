@@ -28,6 +28,48 @@ pub struct VolumeDecl {
     pub cache: Cache,
 }
 
+/// `build:` of a service: the Dockerfile build the image comes from.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Build {
+    /// Folder, URL or git repository (absolute once resolved).
+    pub context: String,
+    pub dockerfile: String,
+    pub inline: String,
+    /// `args`: an empty value is taken from the environment of whoever builds.
+    pub args: Vec<(String, String)>,
+    pub target: String,
+    pub labels: Vec<(String, String)>,
+    pub tags: Vec<String>,
+    pub cache_from: Vec<String>,
+    pub no_cache: bool,
+    pub pull: bool,
+    /// `secrets`: (id, file or `env:NAME`).
+    pub secrets: Vec<(String, String)>,
+    pub contexts: Vec<(String, String)>,
+}
+
+/// A `post_start` / `pre_stop` command, run inside the container.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Hook {
+    pub command: Vec<String>,
+    pub user: String,
+    pub workdir: String,
+    pub env: Vec<(String, String)>,
+}
+
+/// One `develop.watch` rule.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Watch {
+    /// `sync`, `rebuild`, `restart`, `sync+restart` or `sync+exec`.
+    pub action: String,
+    pub path: String,
+    pub target: String,
+    pub ignore: Vec<String>,
+    pub include: Vec<String>,
+    pub exec: Option<Hook>,
+    pub initial_sync: bool,
+}
+
 /// Run parameters of a service.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Manifest {
@@ -74,6 +116,25 @@ pub struct Manifest {
     /// `stop_grace_period` in seconds; None is 10.
     pub stop_grace: Option<u64>,
     pub init: bool,
+    /// `read_only`: the root is read-only (volumes and `tmpfs` keep their own mode).
+    pub read_only: bool,
+    pub build: Option<Build>,
+    pub profiles: Vec<String>,
+    /// `scale` or `deploy.replicas` (None: one).
+    pub replicas: Option<u32>,
+    /// `links` and `external_links`: (container or service, alias).
+    pub links: Vec<(String, String)>,
+    /// `volumes_from`: (service or `container:name`, read-only).
+    pub volumes_from: Vec<(String, bool)>,
+    pub post_start: Vec<Hook>,
+    pub pre_stop: Vec<Hook>,
+    pub watch: Vec<Watch>,
+    pub dns_opt: Vec<String>,
+    /// `network_mode: service:x` or `container:x`: the name it shares the network with.
+    pub share_network: String,
+    /// `logging.driver` (empty: the default).
+    pub logging: String,
+    pub pull_policy: String,
     /// `depends_on`: (service, condition, required).
     pub depends_on: Vec<(String, Condition, bool)>,
     /// Network aliases of the service (all its networks).
@@ -104,7 +165,6 @@ pub struct Service {
 /// A Compose file: the project and its services, in file order.
 #[derive(Debug, Clone)]
 pub struct Project {
-    pub name: String,
     pub services: Vec<Service>,
 }
 
@@ -245,7 +305,7 @@ fn environment(v: &Value, env: &mut Vec<(String, String)>) -> Result<(), String>
     Ok(())
 }
 
-fn is_host_path(s: &str) -> bool {
+pub fn is_host_path(s: &str) -> bool {
     let b = s.as_bytes();
     s.starts_with(['/', '.', '~', '\\'])
         || s.contains(['/', '\\'])
@@ -270,6 +330,16 @@ fn volume_short(s: &str) -> Result<VolumeDecl, String> {
             }
             _ => parts.push(p.to_string()),
         }
+    }
+    if let [d] = parts.as_slice()
+        && d.starts_with('/')
+    {
+        return Ok(VolumeDecl {
+            guest: d.clone(),
+            host: crate::store::anonymous(d)?.to_string_lossy().into_owned(),
+            only_read: false,
+            cache: Cache::Direct,
+        });
     }
     let (origin, destination, mode) = match parts.as_slice() {
         [o, d] => (o, d, ""),
@@ -338,6 +408,7 @@ fn cache(v: &Value) -> Result<Cache, String> {
 fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String> {
     let (mut kind, mut origin, mut destination, mut ro, mut c) =
         ("volume".to_string(), None, None, false, Cache::Direct);
+    let (mut create_host, mut subpath) = (true, String::new());
     for (k, v) in m {
         match k.as_str() {
             "type" => kind = scalar(v, "volumes.type")?.to_string(),
@@ -345,6 +416,42 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
             "target" => destination = Some(scalar(v, "volumes.target")?.to_string()),
             "read_only" => ro = boolean(scalar(v, "volumes.read_only")?)?,
             "cache" => c = cache(v)?,
+            "bind" => {
+                for (key, x) in v.map().ok_or("volumes.bind: expected a map")? {
+                    match key.as_str() {
+                        "create_host_path" => {
+                            create_host = boolean(scalar(x, "volumes.bind.create_host_path")?)?;
+                        }
+                        "propagation" | "selinux" | "recursive" => m_out.warnings.push(format!(
+                            "`volumes.bind.{key}` has no effect in Elfo (no mount namespaces)"
+                        )),
+                        other => return Err(format!("volumes.bind: unsupported key: {other}")),
+                    }
+                }
+            }
+            "volume" => {
+                for (key, x) in v.map().ok_or("volumes.volume: expected a map")? {
+                    match key.as_str() {
+                        "nocopy" | "labels" => {}
+                        "subpath" => subpath = scalar(x, "volumes.volume.subpath")?.to_string(),
+                        other => return Err(format!("volumes.volume: unsupported key: {other}")),
+                    }
+                }
+            }
+            "tmpfs" => {
+                for (key, x) in v.map().ok_or("volumes.tmpfs: expected a map")? {
+                    match key.as_str() {
+                        "size" | "mode" => {
+                            scalar(x, "volumes.tmpfs")?;
+                            m_out.warnings.push(format!(
+                                "`volumes.tmpfs.{key}` has no effect in Elfo (the folder lives in memory)"
+                            ));
+                        }
+                        other => return Err(format!("volumes.tmpfs: unsupported key: {other}")),
+                    }
+                }
+            }
+            "consistency" => {}
             other => return Err(format!("volumes: unsupported key: {other}")),
         }
     }
@@ -355,6 +462,11 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
     match kind.as_str() {
         "bind" => {
             let host = origin.ok_or("volumes: bind without source")?;
+            if !create_host && !std::path::Path::new(&host).exists() {
+                return Err(format!(
+                    "volumes: bind source {host} does not exist (create_host_path is false)"
+                ));
+            }
             m_out.volumes.push(VolumeDecl {
                 guest: destination,
                 host,
@@ -365,9 +477,13 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
         "tmpfs" => m_out.tmpfs.push(destination),
         "volume" => {
             let name = origin.ok_or("volumes: volume without source")?;
+            let mut host = crate::store::volume(&name)?;
+            if !subpath.is_empty() {
+                host = host.join(subpath.trim_matches('/'));
+            }
             m_out.volumes.push(VolumeDecl {
                 guest: destination,
-                host: crate::store::volume(&name)?.to_string_lossy().into_owned(),
+                host: host.to_string_lossy().into_owned(),
                 only_read: ro,
                 cache: c,
             });
@@ -379,14 +495,28 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
 
 /// `ports`: (host, guest). Without a published port Docker picks one at random; here the guest
 /// port already becomes a free host port (see `ports.rs`), so there is nothing to register.
+/// Accepts ranges (`8000-8002:80-82`), a host address (`127.0.0.1:8080:80`) and a protocol
+/// (`53:53/udp`; the translation of the guest's port does not depend on it).
 fn port(v: &Value, output: &mut Vec<(u16, u16)>) -> Result<(), String> {
     let (published, target) = match v {
         Value::Scalar(s) => {
-            let s = s.split('/').next().unwrap_or("");
-            let p: Vec<&str> = s.split(':').collect();
-            match p.as_slice() {
-                [a] => (None, a.to_string()),
-                [pub_, a] | [_, pub_, a] => (Some(pub_.to_string()), a.to_string()),
+            let (spec, proto) = s.split_once('/').unwrap_or((s, "tcp"));
+            if !matches!(proto, "tcp" | "udp" | "sctp") {
+                return Err(format!("ports: invalid protocol: {proto}"));
+            }
+            // A host address in front: `ip:host:guest`, `[::1]:host:guest`, `ip::guest`.
+            let rest = if let Some(r) = spec.strip_prefix('[') {
+                r.split_once("]:")
+                    .map(|(_, r)| r)
+                    .ok_or_else(|| format!("ports: invalid format: {s}"))?
+            } else if spec.matches(':').count() == 2 {
+                spec.split_once(':').map_or(spec, |(_, r)| r)
+            } else {
+                spec
+            };
+            match rest.split(':').collect::<Vec<_>>().as_slice() {
+                [t] => (None, (*t).to_string()),
+                [p, t] => ((!p.is_empty()).then(|| (*p).to_string()), (*t).to_string()),
                 _ => return Err(format!("ports: invalid format: {s}")),
             }
         }
@@ -405,15 +535,37 @@ fn port(v: &Value, output: &mut Vec<(u16, u16)>) -> Result<(), String> {
         }
         Value::List(_) => return Err("ports: invalid item".to_string()),
     };
-    let number = |t: &str| {
-        t.parse::<u16>()
-            .ok()
-            .filter(|&n| n != 0)
-            .ok_or_else(|| format!("ports: invalid port or unsupported range: {t}"))
+    let numbers = |t: &str| -> Result<Vec<u16>, String> {
+        let one = |x: &str| {
+            x.parse::<u16>()
+                .ok()
+                .filter(|&n| n != 0)
+                .ok_or_else(|| format!("ports: invalid port: {t}"))
+        };
+        match t.split_once('-') {
+            Some((a, z)) => {
+                let (a, z) = (one(a)?, one(z)?);
+                if a > z {
+                    return Err(format!("ports: invalid range: {t}"));
+                }
+                Ok((a..=z).collect())
+            }
+            None => Ok(vec![one(t)?]),
+        }
     };
-    let guest = number(&target)?;
+    let guest = numbers(&target)?;
     if let Some(p) = published.filter(|p| !p.is_empty()) {
-        output.push((number(&p)?, guest));
+        let host = numbers(&p)?;
+        match (host.len(), guest.len()) {
+            (h, g) if h == g => output.extend(host.into_iter().zip(guest)),
+            // A range of host ports for one container port: the first one is used.
+            (_, 1) => output.push((host[0], guest[0])),
+            _ => {
+                return Err(format!(
+                    "ports: the ranges {p} and {target} must have the same length"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -544,13 +696,16 @@ fn tmpfs_of(v: &Value, out: &mut Manifest) -> Result<(), String> {
     };
     for i in items {
         let t = scalar(i, "tmpfs")?;
-        if t.contains(':') {
-            return Err(format!("tmpfs {t}: options are not supported yet"));
-        }
-        if !t.starts_with('/') {
+        let (path, options) = t.split_once(':').unwrap_or((t, ""));
+        if !path.starts_with('/') {
             return Err(format!("tmpfs {t}: must be absolute"));
         }
-        out.tmpfs.push(t.to_string());
+        if !options.is_empty() {
+            out.warnings.push(format!(
+                "tmpfs {path}: the options `{options}` have no effect in Elfo (the folder lives in memory)"
+            ));
+        }
+        out.tmpfs.push(path.to_string());
     }
     Ok(())
 }
@@ -581,7 +736,7 @@ fn has_no_effect(key: &str) -> Option<&'static str> {
         | "storage_opt"
         | "credential_spec"
         | "use_api_socket" => "no kernel namespaces or devices",
-        "platform" | "pull_policy" | "annotations" | "attach" => "only meaningful with a registry",
+        "annotations" | "attach" => "only meaningful with a registry",
         _ => return None,
     })
 }
@@ -871,6 +1026,75 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                     );
                 }
             }
+            "read_only" => r.read_only = boolean(scalar(v, k)?)?,
+            "build" => r.build = Some(build_of(v, &mut r.warnings)?),
+            "profiles" => r.profiles = strings_of(v, k)?,
+            "scale" => {
+                let t = scalar(v, k)?;
+                r.replicas = Some(
+                    t.parse()
+                        .map_err(|_| format!("scale: invalid number: {t}"))?,
+                );
+            }
+            "deploy" => deploy_of(v, &mut r, m.iter().any(|(n, _)| n == "restart"))?,
+            "links" | "external_links" => links_of(v, &mut r.links)?,
+            "volumes_from" => volumes_from_of(v, &mut r.volumes_from)?,
+            "post_start" => r.post_start = hooks_of(v, k)?,
+            "pre_stop" => r.pre_stop = hooks_of(v, k)?,
+            "develop" => develop_of(v, &mut r)?,
+            "dns_opt" => r.dns_opt = strings_of(v, k)?,
+            "logging" => {
+                for (key, val) in v.map().ok_or("logging: expected a map")? {
+                    match key.as_str() {
+                        "driver" => r.logging = scalar(val, "logging.driver")?.to_string(),
+                        "options" => {}
+                        other => return Err(format!("logging: unsupported key: {other}")),
+                    }
+                }
+                if !matches!(r.logging.as_str(), "" | "json-file" | "local" | "none") {
+                    r.warnings.push(format!(
+                        "`logging.driver: {}` is not available in Elfo: json-file is used",
+                        r.logging
+                    ));
+                    r.logging.clear();
+                }
+            }
+            "platform" => {
+                let t = scalar(v, k)?;
+                if t != "linux/amd64" && t != "linux/x86_64" {
+                    return Err(format!(
+                        "platform: {t} is not supported (Elfo runs linux/amd64)"
+                    ));
+                }
+            }
+            "pull_policy" => {
+                let t = scalar(v, k)?;
+                let ok = matches!(
+                    t,
+                    "always"
+                        | "never"
+                        | "missing"
+                        | "if_not_present"
+                        | "build"
+                        | "daily"
+                        | "weekly"
+                ) || t.starts_with("every_");
+                if !ok {
+                    return Err(format!("pull_policy: invalid value: {t}"));
+                }
+                r.pull_policy = t.to_string();
+            }
+            "pull_refresh_after" | "label_file" => {}
+            "extends" | "secrets" | "configs" => {
+                return Err(format!(
+                    "{k}: must be resolved first (use `loader compose` or a resolved file)"
+                ));
+            }
+            "models" | "provider" => {
+                return Err(format!(
+                    "{k}: not supported (needs a model runner or a plugin)"
+                ));
+            }
             "stop_signal" => r.stop_signal = Some(signal_of(scalar(v, k)?)?),
             "stop_grace_period" => {
                 r.stop_grace = Some(crate::health::duration(scalar(v, k)?)?.as_secs());
@@ -936,7 +1160,13 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                     "none" => Network::None,
                     "bridge" | "default" => Network::Bridge,
                     "host" => Network::Host,
-                    other => return Err(format!("network_mode: {other} not supported")),
+                    other => match other.split_once(':') {
+                        Some(("service" | "container", name)) if !name.is_empty() => {
+                            r.share_network = other.to_string();
+                            Network::Bridge
+                        }
+                        _ => return Err(format!("network_mode: {other} not supported")),
+                    },
                 }
             }
             "x-elfo-index" => {
@@ -948,6 +1178,248 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
         }
     }
     Ok(r)
+}
+
+/// `build:`: a context (text) or a map.
+pub fn build_of(v: &Value, warnings: &mut Vec<String>) -> Result<Build, String> {
+    let mut b = Build::default();
+    let m = match v {
+        Value::Scalar(s) => {
+            b.context.clone_from(s);
+            return Ok(b);
+        }
+        Value::Map(m) => m,
+        Value::List(_) => return Err("build: expected text or a map".to_string()),
+    };
+    for (k, x) in m {
+        let t = |l: &str| scalar(x, &format!("build.{l}")).map(str::to_string);
+        match k.as_str() {
+            "context" => b.context = t("context")?,
+            "dockerfile" => b.dockerfile = t("dockerfile")?,
+            "dockerfile_inline" => b.inline = t("dockerfile_inline")?,
+            "args" => b.args = pairs_of(x, "build.args")?,
+            "target" => b.target = t("target")?,
+            "labels" => b.labels = pairs_of(x, "build.labels")?,
+            "tags" => b.tags = strings_of(x, "build.tags")?,
+            "cache_from" => b.cache_from = strings_of(x, "build.cache_from")?,
+            "no_cache" => b.no_cache = boolean(&t("no_cache")?)?,
+            "pull" => b.pull = boolean(&t("pull")?)?,
+            "additional_contexts" => b.contexts = pairs_of(x, "build.additional_contexts")?,
+            "secrets" => {
+                for s in x.list().ok_or("build.secrets: expected a list")? {
+                    match s {
+                        Value::Scalar(n) => b.secrets.push((n.clone(), String::new())),
+                        Value::Map(mm) => {
+                            let get = |key: &str| {
+                                mm.iter()
+                                    .find(|(n, _)| n == key)
+                                    .and_then(|(_, v)| v.text())
+                                    .unwrap_or("")
+                                    .to_string()
+                            };
+                            b.secrets.push((get("source"), get("target")));
+                        }
+                        Value::List(_) => return Err("build.secrets: invalid item".to_string()),
+                    }
+                }
+            }
+            "platforms" => {
+                for p in strings_of(x, "build.platforms")? {
+                    if p != "linux/amd64" {
+                        return Err(format!(
+                            "build.platforms: {p} is not supported (Elfo runs linux/amd64)"
+                        ));
+                    }
+                }
+            }
+            "cache_to" | "ssh" | "network" | "shm_size" | "ulimits" | "entitlements"
+            | "provenance" | "sbom" | "privileged" | "isolation" | "extra_hosts" | "tags_extra" => {
+                warnings.push(format!("`build.{k}` has no effect in Elfo (no BuildKit)"));
+            }
+            other => return Err(format!("build: unsupported key: {other}")),
+        }
+    }
+    Ok(b)
+}
+
+/// A `post_start` / `pre_stop` list.
+fn hooks_of(v: &Value, location: &str) -> Result<Vec<Hook>, String> {
+    let mut out = Vec::new();
+    for h in v
+        .list()
+        .ok_or_else(|| format!("{location}: expected a list"))?
+    {
+        let mut hook = Hook::default();
+        for (k, x) in h
+            .map()
+            .ok_or_else(|| format!("{location}: expected a map"))?
+        {
+            match k.as_str() {
+                "command" => hook.command = command(x, &format!("{location}.command"))?,
+                "user" => hook.user = scalar(x, k)?.to_string(),
+                "working_dir" => hook.workdir = scalar(x, k)?.to_string(),
+                "environment" => environment(x, &mut hook.env)?,
+                "privileged" => {}
+                other => return Err(format!("{location}: unsupported key: {other}")),
+            }
+        }
+        if hook.command.is_empty() {
+            return Err(format!("{location}: missing command"));
+        }
+        out.push(hook);
+    }
+    Ok(out)
+}
+
+/// `develop`: only `watch` exists.
+fn develop_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
+    for (k, x) in v.map().ok_or("develop: expected a map")? {
+        if k != "watch" {
+            return Err(format!("develop: unsupported key: {k}"));
+        }
+        for w in x.list().ok_or("develop.watch: expected a list")? {
+            let mut rule = Watch {
+                initial_sync: false,
+                ..Watch::default()
+            };
+            for (key, val) in w.map().ok_or("develop.watch: expected a map")? {
+                match key.as_str() {
+                    "action" => rule.action = scalar(val, key)?.to_string(),
+                    "path" => rule.path = scalar(val, key)?.to_string(),
+                    "target" => rule.target = scalar(val, key)?.to_string(),
+                    "ignore" => rule.ignore = strings_of(val, "develop.watch.ignore")?,
+                    "include" => rule.include = strings_of(val, "develop.watch.include")?,
+                    "initial_sync" => rule.initial_sync = boolean(scalar(val, key)?)?,
+                    "exec" => {
+                        rule.exec =
+                            hooks_of(&Value::List(vec![val.clone()]), "develop.watch.exec")?
+                                .into_iter()
+                                .next();
+                    }
+                    other => return Err(format!("develop.watch: unsupported key: {other}")),
+                }
+            }
+            if !matches!(
+                rule.action.as_str(),
+                "sync" | "rebuild" | "restart" | "sync+restart" | "sync+exec"
+            ) {
+                return Err(format!("develop.watch: invalid action: {}", rule.action));
+            }
+            if rule.path.is_empty() {
+                return Err("develop.watch: missing path".to_string());
+            }
+            if rule.action.starts_with("sync") && !rule.target.starts_with('/') {
+                return Err("develop.watch: sync needs an absolute target".to_string());
+            }
+            if rule.action == "sync+exec" && rule.exec.is_none() {
+                return Err("develop.watch: sync+exec needs exec".to_string());
+            }
+            r.watch.push(rule);
+        }
+    }
+    Ok(())
+}
+
+/// `deploy`: what Compose applies outside Swarm (replicas, limits, restart policy).
+fn deploy_of(v: &Value, r: &mut Manifest, restart_set: bool) -> Result<(), String> {
+    for (k, x) in v.map().ok_or("deploy: expected a map")? {
+        match k.as_str() {
+            "replicas" => {
+                let t = scalar(x, "deploy.replicas")?;
+                r.replicas = Some(t.parse().map_err(|_| format!("deploy.replicas: {t}"))?);
+            }
+            "resources" => {
+                for (kind, o) in x.map().ok_or("deploy.resources: expected a map")? {
+                    for (key, val) in o.map().ok_or("deploy.resources: expected a map")? {
+                        let t = scalar_or_empty(val);
+                        match (kind.as_str(), key.as_str()) {
+                            ("limits", "memory") if r.memory.is_none() => {
+                                r.memory = Some(
+                                    size(t).map_err(|e| format!("deploy.resources.limits: {e}"))?,
+                                );
+                            }
+                            ("limits", "pids") => {
+                                r.processes = t.parse().ok().filter(|n: &u32| *n > 0);
+                            }
+                            ("limits", "memory") => {}
+                            ("limits" | "reservations", "cpus" | "memory" | "devices") => r
+                                .warnings
+                                .push(format!(
+                                    "`deploy.resources.{kind}.{key}` has no effect in Elfo (no cgroups on Windows)"
+                                )),
+                            _ => {
+                                return Err(format!("deploy.resources.{kind}.{key}: unsupported"));
+                            }
+                        }
+                    }
+                }
+            }
+            "restart_policy" => {
+                let mut condition = "any".to_string();
+                let mut attempts = None;
+                for (key, val) in x.map().ok_or("deploy.restart_policy: expected a map")? {
+                    match key.as_str() {
+                        "condition" => condition = scalar(val, key)?.to_string(),
+                        "max_attempts" => {
+                            attempts = scalar(val, key)?.parse::<u32>().ok();
+                        }
+                        "delay" | "window" => r.warnings.push(format!(
+                            "`deploy.restart_policy.{key}` has no effect in Elfo"
+                        )),
+                        other => {
+                            return Err(format!("deploy.restart_policy: unsupported key: {other}"));
+                        }
+                    }
+                }
+                if !restart_set {
+                    r.restart = match condition.as_str() {
+                        "none" => crate::health::Restart::Never,
+                        "on-failure" => crate::health::Restart::InFail(attempts),
+                        "any" => crate::health::Restart::Always,
+                        other => return Err(format!("deploy.restart_policy.condition: {other}")),
+                    };
+                }
+            }
+            // Swarm only: Compose ignores them outside it.
+            "mode" | "endpoint_mode" | "labels" | "update_config" | "rollback_config"
+            | "placement" => {}
+            other => return Err(format!("deploy: unsupported key: {other}")),
+        }
+    }
+    Ok(())
+}
+
+fn scalar_or_empty(v: &Value) -> &str {
+    v.text().unwrap_or("")
+}
+
+/// `links` / `external_links`: `name[:alias]`.
+fn links_of(v: &Value, out: &mut Vec<(String, String)>) -> Result<(), String> {
+    for l in strings_of(v, "links")? {
+        let (name, alias) = l.split_once(':').unwrap_or((&l, &l));
+        out.push((name.to_string(), alias.to_string()));
+    }
+    Ok(())
+}
+
+/// `volumes_from`: `service[:ro|rw]` or `container:name[:ro|rw]`.
+fn volumes_from_of(v: &Value, out: &mut Vec<(String, bool)>) -> Result<(), String> {
+    for l in strings_of(v, "volumes_from")? {
+        let parts: Vec<&str> = l.split(':').collect();
+        let (name, mode) = match parts.as_slice() {
+            ["container", n] => (format!("container:{n}"), ""),
+            ["container", n, m] => (format!("container:{n}"), *m),
+            [n] => ((*n).to_string(), ""),
+            [n, m] => ((*n).to_string(), *m),
+            _ => return Err(format!("volumes_from: invalid format: {l}")),
+        };
+        match mode {
+            "" | "rw" => out.push((name, false)),
+            "ro" => out.push((name, true)),
+            other => return Err(format!("volumes_from: unsupported mode: {other}")),
+        }
+    }
+    Ok(())
 }
 
 /// Reads a Compose file with a single service.
@@ -1098,10 +1570,7 @@ pub fn parse_project(text: &str, project: &str) -> Result<Project, String> {
             s.manifest.hosts.push((s.name.clone(), address));
         }
     }
-    Ok(Project {
-        name,
-        services: out,
-    })
+    Ok(Project { services: out })
 }
 
 /// Start order: dependencies first. A cycle is an error.
@@ -1132,7 +1601,6 @@ pub fn order(p: &Project) -> Vec<usize> {
 
 fn check_cycles(services: &[Service]) -> Result<(), String> {
     let p = Project {
-        name: String::new(),
         services: services.to_vec(),
     };
     if order(&p).len() == services.len() {
@@ -1261,10 +1729,7 @@ volumes:
             "services:\n  a:\n    command: x\n  b:\n    command: y\n",
             "services:\n  a:\n    command: \"open\n",
             "networks:\n  r: {}\nservices:\n  a:\n    command: x\n    networks: [other]\n",
-            "services:\n  a:\n    command: x\n    network_mode: \"service:b\"\n",
-            "services:\n  a:\n    command: x\n    ports:\n      - \"8000-8010:80\"\n",
             "command: x\n",
-            "services:\n  a:\n    command: x\n    tmpfs: /t:size=1m\n",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

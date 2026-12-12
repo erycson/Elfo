@@ -1709,3 +1709,120 @@ fn system_prune(args: &[String]) -> i32 {
     println!("\nTotal reclaimed space: {}", human(reclaimed));
     0
 }
+
+// ---- for Compose ---------------------------------------------------------------------------
+
+/// Creates the network if it is missing (true when it did). Compose labels it with its project.
+pub fn ensure_network(
+    name: &str,
+    labels: &[(String, String)],
+    internal: bool,
+) -> Result<bool, String> {
+    if network_exists(name) {
+        return Ok(false);
+    }
+    let id = random_id(&format!("network/{name}"));
+    let lab: serde_json::Map<String, Value> = labels
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    let meta = json!({
+        "id": id, "driver": "bridge", "internal": internal, "attachable": false, "ipv6": false,
+        "labels": lab, "options": {}, "created": iso8601(c::now()), "subnet": "", "gateway": "",
+    });
+    write_json(&meta_dir("networks").join(format!("{name}.json")), &meta)?;
+    emit(
+        "network",
+        "create",
+        &id,
+        &[("name", name), ("type", "bridge")],
+    );
+    Ok(true)
+}
+
+/// Removes a network nobody is running on (false when it was not there).
+pub fn drop_network(name: &str) -> Result<bool, String> {
+    if !meta_dir("networks").join(format!("{name}.json")).is_file() {
+        return Ok(false);
+    }
+    if members(name).iter().any(|m| c::running(m).is_some()) {
+        return Err(format!("network {name} has active endpoints"));
+    }
+    let id = network_meta(name)["id"].as_str().unwrap_or("").to_string();
+    for m in members(name) {
+        let rest: Vec<_> = container_networks(&m)
+            .into_iter()
+            .filter(|(x, _)| x != name)
+            .collect();
+        save_container_networks(&m, &rest);
+    }
+    let _ = fs::remove_file(meta_dir("networks").join(format!("{name}.json")));
+    emit(
+        "network",
+        "destroy",
+        &id,
+        &[("name", name), ("type", "bridge")],
+    );
+    Ok(true)
+}
+
+/// Creates the named volume if it is missing (true when it did).
+pub fn ensure_volume(name: &str, labels: &[(String, String)]) -> Result<bool, String> {
+    if volume_names().contains(&name.to_string()) {
+        return Ok(false);
+    }
+    store::volume(name)?;
+    let lab: serde_json::Map<String, Value> = labels
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    let meta =
+        json!({"driver": "local", "labels": lab, "options": {}, "created": iso8601(c::now())});
+    write_json(&meta_dir("volumes").join(format!("{name}.json")), &meta)?;
+    emit("volume", "create", name, &[("driver", "local")]);
+    Ok(true)
+}
+
+/// Removes a volume no container uses (false when it was not there).
+pub fn drop_volume(name: &str) -> Result<bool, String> {
+    if !volume_names().contains(&name.to_string()) {
+        return Ok(false);
+    }
+    if !volume_users(name).is_empty() {
+        return Err(format!("volume {name} is in use"));
+    }
+    let _ = fs::remove_dir_all(store::home().join("volumes").join(name));
+    let _ = fs::remove_file(meta_dir("volumes").join(format!("{name}.json")));
+    emit("volume", "destroy", name, &[("driver", "local")]);
+    Ok(true)
+}
+
+/// The labels recorded for a network or volume (`kind` is `networks` or `volumes`).
+pub fn meta_labels(kind: &str, name: &str) -> Vec<(String, String)> {
+    let m = read_json(&meta_dir(kind).join(format!("{name}.json"))).unwrap_or(Value::Null);
+    m["labels"]
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Names of the networks or volumes that carry the label `key=value`.
+pub fn with_label(kind: &str, key: &str, value: &str) -> Vec<String> {
+    let names = if kind == "networks" {
+        network_names()
+    } else {
+        volume_names()
+    };
+    names
+        .into_iter()
+        .filter(|n| {
+            meta_labels(kind, n)
+                .iter()
+                .any(|(k, v)| k == key && v == value)
+        })
+        .collect()
+}

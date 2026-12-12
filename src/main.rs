@@ -33,6 +33,7 @@ mod ram;
 mod registry;
 mod regs;
 mod requests;
+mod resolve;
 mod resources;
 mod rewrite;
 mod sandbox;

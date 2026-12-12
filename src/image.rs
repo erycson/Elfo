@@ -683,57 +683,43 @@ pub fn read_bytes(bytes: &[u8]) -> Result<Image, String> {
 /// Merges what the image says with what Compose asks for (Compose wins, as in Docker). Replacing
 /// the `entrypoint` discards the image's `Cmd`.
 pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
-    let mut m = Manifest {
-        entrypoint: config.entrypoint.clone(),
-        cmd: config.cmd.clone(),
-        env: config.env.clone(),
-        workdir: config.workdir.clone(),
-        user: config.user.clone(),
-        health: config.health.clone(),
-        ..Manifest::default()
-    };
-    if let Some(c) = compose {
-        if !c.entrypoint.is_empty() {
-            m.entrypoint = c.entrypoint.clone();
-            m.cmd = Vec::new();
-        }
-        if !c.cmd.is_empty() {
-            m.cmd = c.cmd.clone();
-        }
-        for (k, v) in &c.env {
-            m.env.retain(|(x, _)| x != k);
-            m.env.push((k.clone(), v.clone()));
-        }
-        if !c.workdir.is_empty() {
-            m.workdir = c.workdir.clone();
-        }
-        if !c.user.is_empty() {
-            m.user = c.user.clone();
-        }
-        m.volumes = c.volumes.clone();
-        m.tmpfs = c.tmpfs.clone();
-        m.memory = c.memory;
-        m.processes = c.processes;
-        m.warnings = c.warnings.clone();
-        m.ports = c.ports.clone();
-        m.network = c.network;
-        m.restart = c.restart;
-        m.container_name.clone_from(&c.container_name);
-        m.hostname.clone_from(&c.hostname);
-        m.domainname.clone_from(&c.domainname);
-        m.labels.clone_from(&c.labels);
-        m.hosts.clone_from(&c.hosts);
-        m.dns.clone_from(&c.dns);
-        m.dns_search.clone_from(&c.dns_search);
-        m.stop_signal = c.stop_signal;
-        m.stop_grace = c.stop_grace;
-        m.init = c.init;
-        m.project.clone_from(&c.project);
-        m.service_index = c.service_index;
-        if c.health_off {
-            m.health = None;
-        } else if c.health.is_some() {
-            m.health.clone_from(&c.health);
+    // Start from what Compose says (every field it has), then fill what only the image knows.
+    let mut m = compose.cloned().unwrap_or_default();
+    if m.entrypoint.is_empty() && m.cmd.is_empty() {
+        m.entrypoint.clone_from(&config.entrypoint);
+        m.cmd.clone_from(&config.cmd);
+    } else if m.entrypoint.is_empty() {
+        m.entrypoint.clone_from(&config.entrypoint);
+    }
+    // Environment: the image's first, then Compose's on top.
+    let mut env = config.env.clone();
+    for (k, v) in std::mem::take(&mut m.env) {
+        env.retain(|(x, _)| *x != k);
+        env.push((k, v));
+    }
+    m.env = env;
+    if m.workdir.is_empty() {
+        m.workdir.clone_from(&config.workdir);
+    }
+    if m.user.is_empty() {
+        m.user.clone_from(&config.user);
+    }
+    if m.health_off {
+        m.health = None;
+    } else if m.health.is_none() {
+        m.health.clone_from(&config.health);
+    }
+    // `VOLUME` of the image: an anonymous volume, unless something is already mounted there.
+    for v in &config.volumes {
+        if !m.volumes.iter().any(|x| x.guest == *v)
+            && let Ok(p) = crate::store::anonymous(v)
+        {
+            m.volumes.push(crate::compose::VolumeDecl {
+                guest: v.clone(),
+                host: p.to_string_lossy().into_owned(),
+                only_read: false,
+                cache: crate::compose::Cache::Direct,
+            });
         }
     }
     if m.workdir.is_empty() {

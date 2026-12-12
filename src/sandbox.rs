@@ -186,6 +186,13 @@ pub fn run_appcontainer(
         }
     }
 
+    // Anonymous volumes (`-v /data`, `VOLUME`) live with the container record.
+    if let Ok(n) = std::env::var("ELFO_NAME") {
+        let anon = crate::containers::dir(&n).join("anon");
+        let _ = std::fs::create_dir_all(&anon);
+        roots.push(anon);
+    }
+
     let hex = |h: HANDLE| format!("{:x}", h as usize);
     let h_req = req_w.as_raw_handle() as HANDLE;
     let h_rep = rep_r.as_raw_handle() as HANDLE;

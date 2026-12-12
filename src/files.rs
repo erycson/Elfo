@@ -260,14 +260,23 @@ pub fn mount_volumes(volumes: Vec<Volume>) -> Result<(), String> {
         if guest == "/" {
             return Err("a volume at / is not supported".to_string());
         }
-        crate::hostfs::create_dir_all(&v.host)
-            .map_err(|e| format!("volume {guest}: {}: {e}", v.host.display()))?;
-        permissions::register_root(&v.host);
+        // A single file (`-v ./nginx.conf:/etc/nginx/nginx.conf`) is mounted as it is: its own
+        // mount point is not a directory.
+        let single = crate::hostfs::size(&v.host).is_some() && !crate::hostfs::is_dir(&v.host);
+        if !single {
+            crate::hostfs::create_dir_all(&v.host)
+                .map_err(|e| format!("volume {guest}: {}: {e}", v.host.display()))?;
+            permissions::register_root(&v.host);
+        }
         with(|t| {
             let mut acc = String::new();
-            for comp in guest.split('/').filter(|c| !c.is_empty()) {
+            let parts = guest.split('/').filter(|c| !c.is_empty()).count();
+            for (n, comp) in guest.split('/').filter(|c| !c.is_empty()).enumerate() {
                 acc.push('/');
                 acc.push_str(comp);
+                if single && n + 1 == parts {
+                    break;
+                }
                 if !t.ram.contains_key(&acc) {
                     t.ram.insert(
                         acc.clone(),
@@ -299,9 +308,38 @@ fn volume_of(guest: &str) -> Option<(&'static Volume, String)> {
         .map(|v| (v, key[v.guest.len()..].to_string()))
 }
 
-/// Is the path on a volume mounted read-only?
+/// With `read_only: true` the root is read-only except for these prefixes (the `tmpfs` mounts).
+static READ_ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Makes the root read-only (`read_only: true`). Volumes keep their own mode; `tmpfs`
+/// mounts, the devices, `/proc`, `/sys` and the files Docker mounts (`/etc/hosts`...) stay writable.
+pub fn set_read_only(writable: &[String]) {
+    let mut w: Vec<String> = writable.iter().filter_map(|p| norm(p)).collect();
+    for p in [
+        "/dev",
+        "/proc",
+        "/sys",
+        "/etc/hosts",
+        "/etc/resolv.conf",
+        "/etc/hostname",
+    ] {
+        w.push(p.to_string());
+    }
+    let _ = READ_ONLY.set(w);
+}
+
+/// Is the path on a volume mounted read-only, or on a read-only root?
 fn volume_ro(guest: &str) -> bool {
-    volume_of(guest).is_some_and(|(v, _)| v.only_read)
+    if let Some((v, _)) = volume_of(guest) {
+        return v.only_read;
+    }
+    READ_ONLY.get().is_some_and(|w| {
+        norm(guest).is_some_and(|k| {
+            !w.iter().any(|p| {
+                k == *p || (k.starts_with(p.as_str()) && k.as_bytes().get(p.len()) == Some(&b'/'))
+            })
+        })
+    })
 }
 
 /// RAM key if `guest` is under a configured prefix; None if it is on disk.

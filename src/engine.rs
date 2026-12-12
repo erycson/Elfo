@@ -125,6 +125,8 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
         }
     }
     // Checked now, so that a mistake is reported by `run` and not by a later `start`.
+    // SAFETY: still a single thread (the name is what anonymous volumes hang from).
+    unsafe { std::env::set_var("ELFO_NAME", &name) };
     crate::compose::parse(&text)?;
     c::create(&name, "", "", "", &r.image, r.rm)?;
     if !r.networks.is_empty() {
@@ -533,7 +535,7 @@ fn labels_of(f: &status::Fields) -> Vec<(String, String)> {
         .collect()
 }
 
-fn ports_text(f: &status::Fields) -> String {
+pub fn ports_text(f: &status::Fields) -> String {
     f.get("ports")
         .map(|p| {
             p.split(',')
@@ -1592,4 +1594,25 @@ pub fn attach(args: &[String]) -> i32 {
         Ok(n) => fail(format!("container {n} is not running")),
         Err(e) => fail(e),
     }
+}
+
+/// The volumes of a container, as the entries of a service's `volumes` (for `volumes_from`).
+pub fn container_volumes(name: &str) -> Result<Vec<crate::yaml::Value>, String> {
+    use crate::yaml::Value;
+    let path = c::dir(name).join("compose.json");
+    let text = std::fs::read_to_string(&path).map_err(|_| format!("no such container: {name}"))?;
+    let doc = crate::yaml::parse(&text)?;
+    let services = doc
+        .map()
+        .and_then(|m| m.iter().find(|(k, _)| k == "services"))
+        .and_then(|(_, v)| v.map())
+        .ok_or("the container has no volumes")?;
+    let volumes = services
+        .iter()
+        .find_map(|(_, s)| s.map()?.iter().find(|(k, _)| k == "volumes"))
+        .map(|(_, v)| v.clone());
+    Ok(match volumes {
+        Some(Value::List(l)) => l,
+        _ => Vec::new(),
+    })
 }

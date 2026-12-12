@@ -132,6 +132,20 @@ pub fn volume(name: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// Folder of the anonymous volume of the container `ELFO_NAME` at the guest path `guest` (`-v /data`,
+/// `VOLUME /data`). It lives with the container record and goes away with it.
+pub fn anonymous(guest: &str) -> Result<PathBuf, String> {
+    let name = std::env::var("ELFO_NAME")
+        .map_err(|_| format!("volume {guest}: an anonymous volume needs a named container"))?;
+    let hash = guest.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+        (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3)
+    });
+    // Only the path: the folder is created when the volume is mounted.
+    Ok(crate::containers::dir(&name)
+        .join("anon")
+        .join(format!("{hash:016x}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
