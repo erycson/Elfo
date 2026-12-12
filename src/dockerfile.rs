@@ -154,6 +154,44 @@ fn comando(r: &str, shell: &[String]) -> Vec<String> {
     c
 }
 
+/// `HEALTHCHECK [--interval=..] [--timeout=..] [--start-period=..] [--retries=N] CMD ...` ou `NONE`.
+fn healthcheck(resto: &str, shell: &[String]) -> Result<Option<crate::saude::Saude>, String> {
+    use crate::saude::{Saude, duracao};
+    let mut r = resto.trim();
+    if r == "NONE" {
+        return Ok(None);
+    }
+    let mut s = Saude::novo(Vec::new());
+    while let Some(f) = r.strip_prefix("--") {
+        let (opcao, depois) = f
+            .split_once(char::is_whitespace)
+            .ok_or("HEALTHCHECK sem CMD")?;
+        let (k, v) = opcao
+            .split_once('=')
+            .ok_or("HEALTHCHECK: opcao sem valor")?;
+        match k {
+            "interval" => s.intervalo = duracao(v)?,
+            "timeout" => s.tempo = duracao(v)?,
+            "start-period" => s.inicio = duracao(v)?,
+            "start-interval" => {
+                duracao(v)?;
+            }
+            "retries" => s.tentativas = v.parse().map_err(|_| "HEALTHCHECK: --retries invalido")?,
+            _ => return Err(format!("HEALTHCHECK: opcao desconhecida: --{k}")),
+        }
+        r = depois.trim_start();
+    }
+    let cmd = r
+        .strip_prefix("CMD")
+        .ok_or("HEALTHCHECK precisa de CMD ou NONE")?
+        .trim();
+    if cmd.is_empty() {
+        return Err("HEALTHCHECK CMD sem comando".to_string());
+    }
+    s.teste = comando(cmd, shell);
+    Ok(Some(s))
+}
+
 fn pai(c: &str) -> &str {
     match c.rfind('/') {
         Some(0) | None => "/",
@@ -770,8 +808,10 @@ pub fn constroi(p: &Pedido, nome: Option<&str>) -> Result<Vec<u8>, String> {
                 }
             }
             // Metadados que só descrevem a imagem para quem a roda: aceitos, sem efeito aqui.
-            "EXPOSE" | "LABEL" | "VOLUME" | "STOPSIGNAL" | "HEALTHCHECK" | "MAINTAINER"
-            | "ONBUILD" => {}
+            "HEALTHCHECK" => {
+                e.cfg.saude = healthcheck(&expande(resto, &e.args), &e.shell).map_err(&ctx)?
+            }
+            "EXPOSE" | "LABEL" | "VOLUME" | "STOPSIGNAL" | "MAINTAINER" | "ONBUILD" => {}
             outra => return Err(ctx(format!("instrucao desconhecida: {outra}"))),
         }
     }

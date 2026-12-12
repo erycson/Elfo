@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 static PUBLICADAS: Mutex<Vec<(u16, u16)>> = Mutex::new(Vec::new());
 /// `network_mode: host`: as portas do convidado são as do host.
 static HOST: AtomicBool = AtomicBool::new(false);
+/// `none` e `internal`: o convidado só alcança o próprio contêiner.
+static FECHADA: AtomicBool = AtomicBool::new(false);
 static IDA: Mutex<Option<HashMap<u16, u16>>> = Mutex::new(None);
 static VOLTA: Mutex<Option<HashMap<u16, u16>>> = Mutex::new(None);
 
@@ -28,7 +30,15 @@ fn pasta() -> PathBuf {
 }
 
 /// Começa um contêiner: (porta do host, porta do convidado) e o modo de rede.
-pub fn inicia(publicadas: &[(u16, u16)], host: bool) {
+pub fn inicia(publicadas: &[(u16, u16)], rede: crate::compose::Rede) {
+    let host = rede == crate::compose::Rede::Host;
+    FECHADA.store(
+        matches!(
+            rede,
+            crate::compose::Rede::Nenhuma | crate::compose::Rede::Interna
+        ),
+        Relaxed,
+    );
     let _ = std::fs::remove_dir_all(
         std::env::temp_dir().join(format!("elfo-portas-{}", arvore::raiz())),
     );
@@ -122,6 +132,16 @@ pub fn do_real(real: u16) -> u16 {
         .unwrap_or(real)
 }
 
+/// Rede fechada (`none`, `internal`): só loopback e o endereço não especificado; o resto é
+/// `ENETUNREACH`, como numa interface sem rota. Vale para todo connect e sendto, e o convidado
+/// não tem outro caminho para a rede: toda syscall passa por aqui.
+pub fn permite_destino(h: &[u8]) -> Result<(), i64> {
+    if !FECHADA.load(Relaxed) || eh_local(h) {
+        return Ok(());
+    }
+    Err(-101)
+}
+
 /// Endereço do próprio contêiner (loopback ou qualquer): só esses passam pela tabela.
 pub fn eh_local(h: &[u8]) -> bool {
     match (
@@ -142,7 +162,7 @@ mod testes {
 
     #[test]
     fn ida_e_volta() {
-        inicia(&[(18080, 80)], false);
+        inicia(&[(18080, 80)], crate::compose::Rede::Bridge);
         assert_eq!(para_bind(80), 18080);
         assert_eq!(para_bind(9000), 0);
         registra(80, 18080);
@@ -152,8 +172,22 @@ mod testes {
         assert_eq!(para_conexao(7), 7);
         assert_eq!(do_real(51234), 9000);
         assert_eq!(do_real(1), 1);
-        inicia(&[], true);
+        inicia(&[], crate::compose::Rede::Host);
         assert_eq!(para_bind(80), 80);
+    }
+
+    #[test]
+    fn rede_fechada_recusa_o_que_nao_e_local() {
+        let mut ext = vec![0u8; 16];
+        ext[..2].copy_from_slice(&2u16.to_le_bytes());
+        ext[4..8].copy_from_slice(&[8, 8, 8, 8]);
+        let mut lo = ext.clone();
+        lo[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        inicia(&[], crate::compose::Rede::Interna);
+        assert_eq!(permite_destino(&ext), Err(-101));
+        assert_eq!(permite_destino(&lo), Ok(()));
+        inicia(&[], crate::compose::Rede::Bridge);
+        assert_eq!(permite_destino(&ext), Ok(()));
     }
 
     #[test]

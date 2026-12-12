@@ -158,7 +158,7 @@ pub fn run_imagem(img: &Imagem, m: &Manifesto, extra: &[String]) -> Result<Infal
     mm::init()?;
     files::init(PathBuf::from("."), &["/".to_string()]);
     img.monta(m)?;
-    crate::portas::inicia(&m.portas, m.rede == crate::compose::Rede::Host);
+    crate::portas::inicia(&m.portas, m.rede);
     crate::cred::define_usuario(&m.user)?;
     files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
     let envp = ambiente_do_convidado(m.env.iter().cloned());
@@ -168,11 +168,12 @@ pub fn run_imagem(img: &Imagem, m: &Manifesto, extra: &[String]) -> Result<Infal
     argv[0].clone_from(&caminho);
     let dados = files::le_tudo(files::ops::AT_FDCWD, &caminho)
         .map_err(|e| format!("nao consegui ler {caminho} (errno {})", -e))?;
+    crate::saude::prepara(m.saude.clone(), &envp);
     parte_final(caminho, nome, dados, argv, envp)
 }
 
 /// Caminho do programa dentro da imagem: o dado, se tem barra, ou o primeiro do PATH.
-fn acha_programa(nome: &str, envp: &[String]) -> Result<String, String> {
+pub fn acha_programa(nome: &str, envp: &[String]) -> Result<String, String> {
     if nome.contains('/') {
         return Ok(nome.to_string());
     }
@@ -211,6 +212,7 @@ fn parte_final(
     crate::arvore::inicia();
     veh::install();
     let (entry, sp) = instala(programa)?;
+    crate::saude::inicia();
     // SAFETY: entry e sp pertencem à imagem e à pilha recém-mapeadas; o VEH já está instalado.
     unsafe { enter(entry, sp) }
 }

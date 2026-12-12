@@ -54,6 +54,11 @@ pub struct Manifesto {
     pub rede: Rede,
     /// Nomes de `networks` do serviço (resolvidos em `rede` por `parse`).
     pub redes: Vec<String>,
+    /// `healthcheck` do serviço; vence o da imagem.
+    pub saude: Option<crate::saude::Saude>,
+    /// `healthcheck: {disable: true}` ou `test: [NONE]`: o da imagem não vale.
+    pub saude_off: bool,
+    pub reinicio: crate::saude::Reinicio,
 }
 
 /// O que o contêiner enxerga da rede (AppContainer: capacidades de rede).
@@ -378,6 +383,53 @@ fn redes_de(v: &Valor) -> Result<Vec<String>, String> {
     }
 }
 
+/// `healthcheck` do serviço.
+fn saude_de(v: &Valor, r: &mut Manifesto) -> Result<(), String> {
+    use crate::saude::{Saude, duracao};
+    let m = v.mapa().ok_or("healthcheck: esperava um mapa")?;
+    let mut s = Saude::novo(Vec::new());
+    let mut teste = None;
+    for (k, val) in m {
+        let t = |onde: &str| escalar(val, onde).map(str::to_string);
+        match k.as_str() {
+            "test" => {
+                let lista = match val {
+                    Valor::Escalar(t) => vec!["CMD-SHELL".to_string(), t.clone()],
+                    Valor::Lista(l) => l
+                        .iter()
+                        .map(|x| escalar(x, "healthcheck.test").map(str::to_string))
+                        .collect::<Result<_, _>>()?,
+                    Valor::Mapa(_) => return Err("healthcheck.test invalido".to_string()),
+                };
+                teste = Some(Saude::teste_de(&lista)?);
+            }
+            "interval" => s.intervalo = duracao(&t("healthcheck.interval")?)?,
+            "timeout" => s.tempo = duracao(&t("healthcheck.timeout")?)?,
+            "start_period" => s.inicio = duracao(&t("healthcheck.start_period")?)?,
+            "start_interval" => {
+                duracao(&t("healthcheck.start_interval")?)?;
+            }
+            "retries" => {
+                s.tentativas = t("healthcheck.retries")?
+                    .parse()
+                    .map_err(|_| "healthcheck.retries invalido".to_string())?;
+            }
+            "disable" => r.saude_off = t("healthcheck.disable")? == "true",
+            outra => return Err(format!("healthcheck: chave nao suportada: {outra}")),
+        }
+    }
+    match teste {
+        Some(None) => r.saude_off = true,
+        Some(Some(t)) if !r.saude_off => {
+            s.teste = t;
+            r.saude = Some(s);
+        }
+        None if !r.saude_off => return Err("healthcheck: falta test".to_string()),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn tmpfs_de(v: &Valor, out: &mut Manifesto) -> Result<(), String> {
     let itens: Vec<&Valor> = match v {
         Valor::Lista(l) => l.iter().collect(),
@@ -451,6 +503,8 @@ fn servico(m: &[(String, Valor)]) -> Result<Manifesto, String> {
                 }
             }
             "networks" => r.redes = redes_de(v)?,
+            "restart" => r.reinicio = crate::saude::Reinicio::parse(escalar(v, k)?)?,
+            "healthcheck" => saude_de(v, &mut r)?,
             "network_mode" => {
                 r.rede = match escalar(v, k)? {
                     "none" => Rede::Nenhuma,

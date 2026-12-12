@@ -114,6 +114,11 @@ fn prepara(
     Err(-ELOOP)
 }
 
+/// Programa do convidado já conferido, para um processo novo (HEALTHCHECK).
+pub fn programa(caminho: String, argv: Vec<String>, envp: Vec<String>) -> Result<Programa, i64> {
+    prepara(AT_FDCWD, caminho, argv, envp, true)
+}
+
 /// Vetor de strings terminado em NULL. Ponteiro nulo vale vetor vazio, como no Linux.
 fn vetor(mut p: u64, total: &mut usize) -> Result<Vec<String>, i64> {
     let mut v = Vec::new();

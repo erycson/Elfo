@@ -169,3 +169,41 @@ fn rede_none_ainda_fala_consigo_mesmo() {
         let _ = std::fs::remove_dir_all(p);
     }
 }
+
+#[test]
+fn rede_fechada_recusa_destino_externo_na_hora() {
+    let casa = pasta("casa-fechada");
+    let ctx = pasta("ctx-fechada");
+    if !imagem(&casa, &ctx) {
+        return;
+    }
+    let interna = "networks:\n  dentro:\n    internal: true\nservices:\n  a:\n    image: bb\n    networks: [dentro]\n";
+    let f = ctx.join("interna.yml");
+    std::fs::write(&f, interna).expect("escrever");
+    let f = f.to_str().expect("utf8").to_string();
+    let none = compose(&ctx, "    network_mode: none\n");
+    for c in [f, none] {
+        let t = Instant::now();
+        let o = elfo(
+            &casa,
+            &[],
+            &[
+                "run",
+                "-f",
+                &c,
+                "sh",
+                "-c",
+                "/bin/busybox nc -w 5 192.0.2.1 80",
+            ],
+        );
+        assert!(!o.status.success(), "{}", describe(&o));
+        assert!(
+            t.elapsed() < Duration::from_secs(4),
+            "demorou: {}",
+            describe(&o)
+        );
+    }
+    for p in [casa, ctx] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}

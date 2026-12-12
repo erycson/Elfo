@@ -721,6 +721,7 @@ impl Soquete {
     fn destino(&self, end: &[u8]) -> Result<Vec<u8>, i64> {
         if self.dominio != AF_UNIX {
             let mut h = para_host(end, self.dominio)?;
+            crate::portas::permite_destino(&h)?;
             if self.mapeia_portas() && crate::portas::eh_local(&h) {
                 let p = u16::from_be_bytes([h[2], h[3]]);
                 h[2..4].copy_from_slice(&crate::portas::para_conexao(p).to_be_bytes());

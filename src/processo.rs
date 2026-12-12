@@ -129,6 +129,28 @@ fn pede_pilha(sp: u64) {
 
 /// fork, vfork e clone sem CLONE_THREAD. `pilha` != 0 é o rsp do filho.
 pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
+    clona(flags, pilha, ptid, ctid, tls, None)
+}
+
+/// Fork que o convidado não vê (HEALTHCHECK): sem SIGCHLD, fora de `wait4`. Devolve 0 no filho,
+/// que continua nesta thread, e o pid no pai, com o handle do filho em `h` (de quem chama).
+pub fn clone_oculto(h: &mut HANDLE) -> i64 {
+    clona(17, 0, 0, 0, 0, Some(h))
+}
+
+/// O processo terminou com saída 0 (e não por sinal)?
+pub fn saiu_bem(codigo: u32) -> bool {
+    decodifica(codigo) == (0, 0)
+}
+
+fn clona(
+    flags: u64,
+    pilha: u64,
+    ptid: u64,
+    ctid: u64,
+    tls: u64,
+    oculto: Option<&mut HANDLE>,
+) -> i64 {
     if flags & CLONE_THREAD != 0 {
         return -ENOSYS;
     }
@@ -204,6 +226,9 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
             // SAFETY: cópia herdada do handle, só deste processo.
             unsafe { CloseHandle(f.processo as HANDLE) };
         }
+        if oculto.is_some() {
+            return 0;
+        }
         if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
             // SAFETY: int do convidado.
             unsafe { mem::write(ctid, 4, u64::from(arvore::meu())) };
@@ -238,6 +263,10 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     }
     // SAFETY: handles devolvidos ao pai.
     unsafe { CloseHandle(info.thread) };
+    if let Some(h) = oculto {
+        *h = info.processo;
+        return info.pid as i64;
+    }
     let virtual_do_filho = match arvore::virt(info.pid as u32) {
         0 => info.pid as u32,
         v => v,

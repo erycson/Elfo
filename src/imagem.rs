@@ -32,6 +32,7 @@ pub struct Config {
     pub env: Vec<(String, String)>,
     pub workdir: String,
     pub user: String,
+    pub saude: Option<crate::saude::Saude>,
 }
 
 /// Uma entrada do rootfs, já resolvida (sem camadas).
@@ -169,12 +170,20 @@ pub fn empacota(camada: &[u8], cfg: &Config, nome: Option<&str>) -> Vec<u8> {
 
     let env: Vec<String> = cfg.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let config = format!(
-        "{{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Entrypoint\":{},\"Cmd\":{},\"Env\":{},\"WorkingDir\":{},\"User\":{}}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{camada_hex}\"]}},\"history\":[{{\"created_by\":\"elfo build\"}}]}}",
+        "{{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Entrypoint\":{},\"Cmd\":{},\"Env\":{},\"WorkingDir\":{},\"User\":{}{}}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{camada_hex}\"]}},\"history\":[{{\"created_by\":\"elfo build\"}}]}}",
         json::lista_de_textos(&cfg.entrypoint),
         json::lista_de_textos(&cfg.cmd),
         json::lista_de_textos(&env),
         json::aspas(&cfg.workdir),
         json::aspas(&cfg.user),
+        cfg.saude.as_ref().map_or_else(String::new, |s| format!(
+            ",\"Healthcheck\":{{\"Test\":{},\"Interval\":{},\"Timeout\":{},\"StartPeriod\":{},\"Retries\":{}}}",
+            json::lista_de_textos(&[vec!["CMD".to_string()], s.teste.clone()].concat()),
+            s.intervalo.as_nanos(),
+            s.tempo.as_nanos(),
+            s.inicio.as_nanos(),
+            s.tentativas
+        )),
     );
     let config_hex = digest(config.as_bytes());
     let manifesto = format!(
@@ -235,6 +244,7 @@ pub fn build(rootfs: &Path, compose: &str, saida: &Path) -> Result<usize, String
         env: m.env.clone(),
         workdir: m.workdir.clone(),
         user: m.user.clone(),
+        saude: if m.saude_off { None } else { m.saude.clone() },
     };
     let tarball = empacota(&camada, &cfg, None);
     fs::write(saida, &tarball).map_err(|e| format!("{}: {e}", saida.display()))?;
@@ -283,7 +293,31 @@ fn config_de(j: &J) -> Config {
             .unwrap_or("")
             .to_string(),
         user: c.get("User").and_then(J::texto).unwrap_or("").to_string(),
+        saude: saude_da_imagem(c),
     }
+}
+
+/// `Healthcheck` da configuração OCI (durações em nanossegundos; 0 vale o padrão do Docker).
+fn saude_da_imagem(c: &J) -> Option<crate::saude::Saude> {
+    let h = c.get("Healthcheck")?;
+    let teste = crate::saude::Saude::teste_de(&h.textos("Test")).ok()??;
+    let mut s = crate::saude::Saude::novo(teste);
+    let ns = |k: &str, padrao: std::time::Duration| {
+        h.get(k)
+            .and_then(J::numero)
+            .filter(|&n| n > 0.0)
+            .map_or(padrao, |n| std::time::Duration::from_nanos(n as u64))
+    };
+    s.intervalo = ns("Interval", s.intervalo);
+    s.tempo = ns("Timeout", s.tempo);
+    s.inicio = h
+        .get("StartPeriod")
+        .and_then(J::numero)
+        .map_or(s.inicio, |n| std::time::Duration::from_nanos(n as u64));
+    if let Some(n) = h.get("Retries").and_then(J::numero).filter(|&n| n > 0.0) {
+        s.tentativas = n as u32;
+    }
+    Some(s)
 }
 
 /// Aplica uma camada sobre o que já existe: entradas novas substituem, `.wh.nome` remove e
@@ -495,6 +529,7 @@ pub fn efetivo(config: &Config, compose: Option<&Manifesto>) -> Manifesto {
         env: config.env.clone(),
         workdir: config.workdir.clone(),
         user: config.user.clone(),
+        saude: config.saude.clone(),
         ..Manifesto::default()
     };
     if let Some(c) = compose {
@@ -522,6 +557,12 @@ pub fn efetivo(config: &Config, compose: Option<&Manifesto>) -> Manifesto {
         m.avisos = c.avisos.clone();
         m.portas = c.portas.clone();
         m.rede = c.rede;
+        m.reinicio = c.reinicio;
+        if c.saude_off {
+            m.saude = None;
+        } else if c.saude.is_some() {
+            m.saude.clone_from(&c.saude);
+        }
     }
     if m.workdir.is_empty() {
         m.workdir = "/".to_string();
@@ -816,6 +857,7 @@ mod testes {
             env: vec![("A".into(), "1".into()), ("B".into(), "2".into())],
             workdir: "/srv".into(),
             user: "nonroot".into(),
+            saude: None,
         };
         let sem = efetivo(&img, None);
         assert_eq!(sem.argv(&[]), ["/bin/app", "padrao"]);

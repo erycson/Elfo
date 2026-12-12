@@ -24,6 +24,12 @@ impl J {
             _ => None,
         }
     }
+    pub fn numero(&self) -> Option<f64> {
+        match self {
+            J::Num(n) => n.parse().ok(),
+            _ => None,
+        }
+    }
     /// A lista; `null` conta como lista vazia (o Docker grava `"Cmd": null`).
     pub fn lista(&self) -> &[J] {
         match self {

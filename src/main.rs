@@ -27,6 +27,7 @@ mod registro;
 mod regs;
 mod rewrite;
 mod sandbox;
+mod saude;
 mod section;
 mod sha256;
 mod sinais;
@@ -59,6 +60,17 @@ fn main() {
     }
     if matches!(program.as_str(), "load" | "pull" | "images") && !Path::new(program).is_file() {
         exit(comando_loja(program, &args[1..]));
+    }
+    if program == "run"
+        && !Path::new(program).is_file()
+        && env::var_os(saude::VAR_SUPERVISIONADO).is_none()
+        && let Some(politica) = imagem::Entrada::analisa(&args[1..])
+            .ok()
+            .and_then(|e| e.compose().ok().flatten())
+            .map(|c| c.reinicio)
+            .filter(|&p| p != saude::Reinicio::Nunca)
+    {
+        exit(saude::supervisiona(&args[1..], politica));
     }
     let imagem = if program == "run" && !Path::new(program).is_file() {
         match prepara_imagem(&args[1..]) {
