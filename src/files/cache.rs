@@ -13,10 +13,11 @@
 //! é do processo: o `fork` e o link duro drenam tudo e o desligam (limite documentado), porque
 //! outro processo veria o arquivo sem os dados pendentes.
 
+use crate::hostfs::Abre as OpenOptions;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
-use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::fs::FileExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +86,7 @@ enum Log {
 /// Outro objeto de arquivo para o mesmo arquivo: a posição é própria. Com a cópia do handle
 /// (`try_clone`) a posição seria dividida, e a gravação em lote (que a mexe no Windows) deslocaria
 /// o `read` e o `write` do convidado. O handle que só acrescenta não depende de posição.
-fn reabre(f: &File, append: bool) -> io::Result<File> {
+fn reabre(f: &File, append: bool, host: &Path) -> io::Result<File> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_APPEND_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
@@ -93,6 +94,13 @@ fn reabre(f: &File, append: bool) -> io::Result<File> {
     };
     if append {
         return f.try_clone();
+    }
+    if crate::hostfs::remoto() {
+        // Dentro do AppContainer o ReOpenFile é negado: o broker abre de novo, pelo caminho.
+        return OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(host);
     }
     // SAFETY: o handle é válido enquanto `f` existir; o resultado é um handle novo, só nosso.
     let h = unsafe {
@@ -368,7 +376,7 @@ impl Cache {
                 raiz.join(".elfo").join("cache.bin")
             };
             if let Some(pai) = caminho.parent() {
-                std::fs::create_dir_all(pai)
+                crate::hostfs::create_dir_all(pai)
                     .map_err(|e| format!("cache: {}: {e}", pai.display()))?;
             }
             let f = OpenOptions::new()
@@ -478,11 +486,11 @@ impl Cache {
             e.drena_tudo();
         }
         if !e.arqs.contains_key(&k) {
-            let eof = std::fs::metadata(host).map_or(0, |m| m.len());
+            let eof = crate::hostfs::tamanho(host).unwrap_or(0);
             e.arqs.insert(
                 k.clone(),
                 Arq {
-                    h: reabre(f, append)?,
+                    h: reabre(f, append, host)?,
                     append,
                     eof,
                     ext: BTreeMap::new(),

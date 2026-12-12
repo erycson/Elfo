@@ -24,6 +24,7 @@ pub use meta::{Attr, Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Tempo};
 pub use objetos::Objeto;
 pub use pipe::cria_pipe;
 
+use crate::hostfs::Abre as OpenOptions;
 use crate::procfs;
 pub use crate::ram::RamEntry;
 use crate::ram::{Cursor, Espaco, RamNode};
@@ -31,7 +32,7 @@ use crate::sys::errno::*;
 use crate::{sinais, threads};
 use meta::{S_IFCHR, S_IFIFO};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -257,7 +258,7 @@ pub fn monta_volumes(volumes: Vec<Volume>) -> Result<(), String> {
         if guest == "/" {
             return Err("volume em / nao e suportado".to_string());
         }
-        std::fs::create_dir_all(&v.host)
+        crate::hostfs::create_dir_all(&v.host)
             .map_err(|e| format!("volume {guest}: {}: {e}", v.host.display()))?;
         permissoes::registra_raiz(&v.host);
         with(|t| {
@@ -673,7 +674,7 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
             }
             // Diretório não abre como arquivo no Windows: só se consulta is_dir após a falha,
             // para não pagar um stat extra em cada open de arquivo comum.
-            Err(_) if path.is_dir() => {
+            Err(_) if crate::hostfs::eh_dir(&path) => {
                 if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
                     return -EISDIR;
                 }
@@ -859,20 +860,18 @@ fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>
     // Os arquivos novos que só existem na RAM precisam aparecer.
     sobre::antes_dir(path).map_err(|_| io::Error::other("camada sobreposta"))?;
     let mut names = BTreeMap::new();
-    for e in std::fs::read_dir(path)? {
-        let e = e?;
-        if cache::oculta(path, &e.file_name().to_string_lossy()) {
+    for e in crate::hostfs::read_dir(path)? {
+        if cache::oculta(path, &e.nome.to_string_lossy()) {
             continue;
         }
-        let ft = e.file_type()?;
-        let tipo = if ft.is_symlink() {
+        let tipo = if e.link {
             DT_LNK
-        } else if ft.is_dir() {
+        } else if e.dir {
             DT_DIR
         } else {
             DT_REG
         };
-        names.insert(nome_do_host(&e.file_name().to_string_lossy()), tipo);
+        names.insert(nome_do_host(&e.nome.to_string_lossy()), tipo);
     }
     let pai = nome_guest(guest);
     let montagens = t.tmpfs.iter().map(String::as_str).chain(["/dev", "/proc"]);

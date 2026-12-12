@@ -9,6 +9,7 @@ mod exec;
 mod files;
 mod fsemu;
 mod futex;
+mod hostfs;
 mod image;
 mod imagem;
 mod json;
@@ -52,7 +53,7 @@ fn main() {
         exit(comando_build(&args[1..]));
     }
     let imagem = if program == "run" && !Path::new(program).is_file() {
-        match imagem::prepara(&args[1..]) {
+        match prepara_imagem(&args[1..]) {
             Ok(i) => Some(i),
             Err(e) => {
                 eprintln!("[loader] {e}");
@@ -62,29 +63,9 @@ fn main() {
     } else {
         None
     };
-    if let Some((_, m, _)) = imagem.as_ref()
-        && env::var_os(sandbox::VAR_CHILD).is_none()
-    {
+    if let Some((_, m, _)) = imagem.as_ref() {
         for a in &m.avisos {
             eprintln!("[loader] aviso: {a}");
-        }
-    }
-    if let Some((_, m, _)) = imagem.as_ref()
-        && env::var_os(sandbox::VAR_CHILD).is_none()
-        && (m.memoria.is_some() || m.processos.is_some())
-    {
-        // Os limites do manifesto valem pelo Job Object: o loader se relança dentro dele.
-        // SAFETY: ainda só há uma thread, antes de qualquer trabalho do loader.
-        unsafe {
-            if let Some(b) = m.memoria {
-                env::set_var(sandbox::VAR_MEMORIA, b.to_string());
-            }
-            if let Some(n) = m.processos {
-                env::set_var(sandbox::VAR_PROCESSOS, n.to_string());
-            }
-            if env::var_os(sandbox::VAR_SANDBOX).is_none() {
-                env::set_var(sandbox::VAR_SANDBOX, "1");
-            }
         }
     }
     if sandbox::pedido() {
@@ -130,5 +111,43 @@ fn comando_build(a: &[String]) -> i32 {
             eprintln!("[loader] {e}");
             1
         }
+    }
+}
+
+/// `run`: no AppContainer o pai só prepara o isolamento e o filho recebe a imagem por memória;
+/// nos demais modos a imagem é lida aqui mesmo. Só volta no processo que vai rodar o convidado.
+fn prepara_imagem(
+    a: &[String],
+) -> Result<(imagem::Imagem, compose::Manifesto, Vec<String>), String> {
+    // O filho do AppContainer: a imagem e o Compose vieram pelas seções herdadas.
+    if let Some((e, bytes)) = sandbox::inicia_filho_ac()? {
+        return imagem::prepara_de(&e, Some(bytes));
+    }
+    let e = imagem::Entrada::analisa(a)?;
+    if sandbox::eh_filho() {
+        return imagem::prepara_de(&e, None);
+    }
+    let compose = e.compose()?;
+    // Os limites do manifesto valem pelo Job Object.
+    // SAFETY: ainda só há uma thread, antes de qualquer trabalho do loader.
+    unsafe {
+        if let Some(b) = compose.as_ref().and_then(|c| c.memoria) {
+            env::set_var(sandbox::VAR_MEMORIA, b.to_string());
+        }
+        if let Some(n) = compose.as_ref().and_then(|c| c.processos) {
+            env::set_var(sandbox::VAR_PROCESSOS, n.to_string());
+        }
+    }
+    match sandbox::modo_da_imagem() {
+        sandbox::Modo::AppContainer => match sandbox::executar_appcontainer(&e, compose.as_ref()) {
+            Ok(codigo) => exit(codigo as i32),
+            Err(m) => Err(m),
+        },
+        sandbox::Modo::Job => {
+            // SAFETY: ainda só há uma thread.
+            unsafe { env::set_var(sandbox::VAR_SANDBOX, "1") };
+            imagem::prepara_de(&e, None)
+        }
+        sandbox::Modo::Nenhum => imagem::prepara_de(&e, None),
     }
 }

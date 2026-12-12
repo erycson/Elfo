@@ -134,6 +134,8 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     }
     // O filho só tem esta thread: nenhuma outra pode estar segurando uma trava do loader.
     threads::para_mundo();
+    // No AppContainer o filho precisa do canal próprio com o broker de arquivos.
+    let canal = crate::hostfs::canal_do_filho();
     // O filho veria o arquivo sem o que o cache de volume ainda não gravou.
     crate::files::sobre::tudo_agora();
     crate::files::cache::desliga_global("fork");
@@ -170,6 +172,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     };
     if st == STATUS_PROCESS_CLONED {
         CLONADO.store(true, Ordering::Relaxed);
+        crate::hostfs::no_filho(canal);
         fsemu::set_base(if flags & CLONE_SETTLS != 0 {
             tls
         } else {
@@ -221,6 +224,7 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
     }
     drop(temp_fs);
     threads::retoma_mundo();
+    crate::hostfs::solta_canal_do_filho(canal);
     if st < 0 {
         trace!("RtlCloneUserProcess falhou: {st:#x}");
         if let Some(v) = vaga {

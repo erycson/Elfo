@@ -1,5 +1,4 @@
-//! Modo sandbox (degrau 5): Job Object sempre que `ELFO_SANDBOX` está setado; AppContainer com
-//! `ELFO_SANDBOX=appcontainer`. Usa o busybox dinâmico; se ele não existir, o teste pula.
+//! Modo sandbox (degrau 5): Job Object com `ELFO_SANDBOX=1`; AppContainer por padrão em `run`. Usa o busybox dinâmico; se ele não existir, o teste pula.
 
 mod common;
 use common::{describe, fixture, run_loader};
@@ -36,17 +35,72 @@ fn job_object_propaga_codigo_de_saida() {
 }
 
 #[test]
-fn appcontainer_cria_perfil_e_mostra_como_conceder() {
-    let Some(bb) = busybox() else { return };
-    let out = run_loader(
-        &bb,
-        &["echo", "ola-ac"],
-        &[("ELFO_SANDBOX", "appcontainer")],
+fn run_de_imagem_usa_appcontainer_por_padrao() {
+    let bb = fixture("alpine/busybox");
+    if !bb.exists() {
+        eprintln!("pulando: rode fixtures/alpine/fetch.ps1");
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!("elfo-ac-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
+    std::fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();
+    std::fs::write(
+        tmp.join("build.yml"),
+        "services:
+  app:
+    entrypoint: /bin/busybox
+",
+    )
+    .unwrap();
+    let loader = env!("CARGO_BIN_EXE_loader");
+    let b = std::process::Command::new(loader)
+        .arg("build")
+        .arg(tmp.join("rootfs"))
+        .arg(tmp.join("build.yml"))
+        .arg("-o")
+        .arg(tmp.join("app.tar"))
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "{}", describe(&b));
+    std::fs::write(
+        tmp.join("run.yml"),
+        "services:
+  app:
+    image: app.tar
+",
+    )
+    .unwrap();
+    // O filho roda a cópia do loader na pasta do perfil, o sinal de que está no AppContainer.
+    let r = std::process::Command::new(loader)
+        .args(["run", "-f"])
+        .arg(tmp.join("run.yml"))
+        .args(["sh", "-c", "echo ola-ac; exit 3"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "ola-ac
+",
+        "{}",
+        describe(&r)
     );
-    // O perfil é criado e o SID impresso. Sem ACL para o SID na pasta do convidado o filho
-    // não lê o binário; com a ACL concedida ele roda. Os dois resultados são aceitos.
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("AppContainer S-1-15-2-"), "{}", describe(&out));
-    let rodou = String::from_utf8_lossy(&out.stdout) == "ola-ac\n";
-    assert!(rodou || err.contains("Acesso negado"), "{}", describe(&out));
+    assert_eq!(r.status.code(), Some(3), "{}", describe(&r));
+    // `ELFO_SANDBOX=0` desliga o isolamento e o resultado é o mesmo.
+    let r = std::process::Command::new(loader)
+        .env("ELFO_SANDBOX", "0")
+        .args(["run", "-f"])
+        .arg(tmp.join("run.yml"))
+        .args(["sh", "-c", "echo ola-ac; exit 3"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "ola-ac
+",
+        "{}",
+        describe(&r)
+    );
+    assert_eq!(r.status.code(), Some(3), "{}", describe(&r));
+    let _ = std::fs::remove_dir_all(&tmp);
 }

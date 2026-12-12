@@ -58,6 +58,22 @@ fn main() {
 
 // ───────────────────────────── pai (broker) ─────────────────────────────
 
+/// Pasta de dados do próprio perfil: o AppContainer tem acesso total a ela sem ACL nenhuma.
+fn pasta_do_perfil() -> std::path::PathBuf {
+    use windows_sys::Win32::Security::Isolation::GetAppContainerFolderPath;
+    let sid = perfil();
+    let mut s: *mut u16 = ptr::null_mut();
+    let mut txt: *mut u16 = ptr::null_mut();
+    // SAFETY: sid válido; as saídas são cadeias alocadas pela API.
+    unsafe {
+        windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut txt);
+        let hr = GetAppContainerFolderPath(txt, &mut s);
+        assert_eq!(hr, 0, "GetAppContainerFolderPath {hr:#x}");
+        let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+        std::path::PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(s, n)))
+    }
+}
+
 fn perfil() -> PSID {
     let nome = w(NOME);
     let mut sid: PSID = ptr::null_mut();
@@ -216,7 +232,8 @@ fn pai() {
     );
     amb.extend(extra.encode_utf16());
     amb.push(0);
-    let exe = env::current_exe().unwrap();
+    let exe = pasta_do_perfil().join("proto.exe");
+    std::fs::copy(env::current_exe().unwrap(), &exe).unwrap();
     let mut linha = w(&format!("\"{}\"", exe.display()));
     // SAFETY: estruturas zeradas e preenchidas; blocos UTF-16 válidos.
     unsafe {
@@ -376,41 +393,54 @@ fn filho() {
     };
     ok("criar seção anônima própria", !propria.is_null(), "");
 
-    // T5: processo filho dentro do AppContainer (CreateProcess) e clone (fork).
+    // T5: processo filho dentro do AppContainer (CreateProcess), em três lugares diferentes.
     let exe = env::current_exe().unwrap();
-    let mut linha = w(&format!("\"{}\"", exe.display()));
-    let amb: Vec<u16> = "AC_PAPEL=neto\0\0".encode_utf16().collect();
-    // SAFETY: estruturas zeradas e preenchidas.
-    let cod = unsafe {
-        let mut si: STARTUPINFOW = mem::zeroed();
-        si.cb = mem::size_of::<STARTUPINFOW>() as u32;
-        let mut pi: PROCESS_INFORMATION = mem::zeroed();
-        let c = CreateProcessW(
-            ptr::null(),
-            linha.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            0,
-            CREATE_UNICODE_ENVIRONMENT,
-            amb.as_ptr().cast(),
-            ptr::null(),
-            &si,
-            &mut pi,
+    for (rotulo, linha, esperado) in [
+        (
+            "executavel do sistema (System32)",
+            r"C:\Windows\System32\cmd.exe /c exit 7".to_string(),
+            7,
+        ),
+        (
+            "o proprio exe, na pasta do projeto",
+            format!("\"{}\"", exe.display()),
+            7,
+        ),
+    ] {
+        let mut l = w(&linha);
+        let amb: Vec<u16> = "AC_PAPEL=neto\0\0".encode_utf16().collect();
+        // SAFETY: estruturas zeradas e preenchidas.
+        let cod = unsafe {
+            let mut si: STARTUPINFOW = mem::zeroed();
+            si.cb = mem::size_of::<STARTUPINFOW>() as u32;
+            let mut pi: PROCESS_INFORMATION = mem::zeroed();
+            let c = CreateProcessW(
+                ptr::null(),
+                l.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                CREATE_UNICODE_ENVIRONMENT,
+                amb.as_ptr().cast(),
+                ptr::null(),
+                &si,
+                &mut pi,
+            );
+            if c == 0 {
+                9999 + GetLastError()
+            } else {
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                let mut x = 0;
+                GetExitCodeProcess(pi.hProcess, &mut x);
+                x
+            }
+        };
+        ok(
+            &format!("CreateProcess: {rotulo}"),
+            cod == esperado,
+            format!("codigo {cod}"),
         );
-        if c == 0 {
-            9999 + GetLastError()
-        } else {
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            let mut x = 0;
-            GetExitCodeProcess(pi.hProcess, &mut x);
-            x
-        }
-    };
-    ok(
-        "CreateProcess de dentro do AppContainer",
-        cod == 7,
-        format!("código {cod}"),
-    );
+    }
     let clone = clona();
     ok(
         "RtlCloneUserProcess (o fork do Elfo)",

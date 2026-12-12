@@ -87,7 +87,7 @@ pub fn eh(no: &Node) -> bool {
 
 /// A pasta `pai` do volume é mesmo a pasta do disco (nenhum componente é link ou junção)?
 fn pai_real(r: &mut Registro, volume: &Path, pai: &Path) -> bool {
-    let Ok(real) = std::fs::canonicalize(pai) else {
+    let Ok(real) = crate::hostfs::canonicalize(pai) else {
         return false;
     };
     let Ok(rel) = pai.strip_prefix(volume) else {
@@ -96,7 +96,7 @@ fn pai_real(r: &mut Registro, volume: &Path, pai: &Path) -> bool {
     let vol = match r.canonicas.iter().find(|(p, _)| p == volume) {
         Some((_, v)) => v.clone(),
         None => {
-            let Ok(c) = std::fs::canonicalize(volume) else {
+            let Ok(c) = crate::hostfs::canonicalize(volume) else {
                 return false;
             };
             let v = c.to_string_lossy().to_lowercase();

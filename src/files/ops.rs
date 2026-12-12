@@ -270,7 +270,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                     return Ok(());
                 }
                 let p = resolve(&t.root, g)?;
-                std::fs::create_dir(&p).map_err(|e| io_errno(&e))?;
+                crate::hostfs::create_dir(&p).map_err(|e| io_errno(&e))?;
                 if mode != 0o755 {
                     disco::muda_modo(&p, mode).map_err(|e| io_errno(&e))?;
                 }
@@ -324,12 +324,12 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                     return Err(if dir { -ENOTDIR } else { -EISDIR });
                 }
                 let r = if dir {
-                    std::fs::remove_dir(&p)
+                    crate::hostfs::remove_dir(&p)
                 } else {
                     // Link simbólico nativo para diretório: o Windows o remove como diretório.
-                    std::fs::remove_file(&p).or_else(|e| {
+                    crate::hostfs::remove_file(&p).or_else(|e| {
                         if s.mode & S_IFMT == S_IFLNK {
-                            std::fs::remove_dir(&p)
+                            crate::hostfs::remove_dir(&p)
                         } else {
                             Err(e)
                         }
@@ -377,11 +377,11 @@ pub fn rename(
                     (false, true) => return Err(-EISDIR),
                     (true, false) => return Err(-ENOTDIR),
                     // O Windows não substitui diretório; o Linux substitui o que está vazio.
-                    (true, true) => std::fs::remove_dir(&b).map_err(|e| io_errno(&e))?,
+                    (true, true) => crate::hostfs::remove_dir(&b).map_err(|e| io_errno(&e))?,
                     (false, false) => {}
                 }
             }
-            std::fs::rename(&a, &b).map_err(|e| io_errno(&e))
+            crate::hostfs::rename(&a, &b).map_err(|e| io_errno(&e))
         }
         _ => Err(-EXDEV),
     });
@@ -460,7 +460,7 @@ pub fn link(de_fd: u64, de: &str, para_fd: u64, para: &str) -> Result<(), i64> {
             if disco::stat(&a).map_err(|e| io_errno(&e))?.eh_dir() {
                 return Err(-EPERM);
             }
-            std::fs::hard_link(a, b).map_err(|e| io_errno(&e))
+            crate::hostfs::hard_link(a, b).map_err(|e| io_errno(&e))
         }
         _ => Err(-EXDEV),
     });
@@ -657,7 +657,7 @@ pub fn truncate_path(path: &str, len: u64) -> Result<(), i64> {
         })?;
         let r = match alvo {
             Ok::<Arc<RamNode>, _>(n) => n.set_len(len),
-            Err(p) => std::fs::OpenOptions::new()
+            Err(p) => crate::hostfs::Abre::novo()
                 .write(true)
                 .open(p)
                 .and_then(|f| crate::mm::com_disco_solto(|| f.set_len(len)))

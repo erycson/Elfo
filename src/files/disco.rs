@@ -8,10 +8,10 @@
 
 use super::meta::{Stat, Tempo};
 use super::permissoes;
+use crate::hostfs::Abre as OpenOptions;
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
@@ -310,7 +310,7 @@ pub fn cria_link(path: &Path, alvo: &str, limite: &Path) -> io::Result<()> {
     let r = controle(&f, FSCTL_SET_REPARSE_POINT, &buf, &mut []);
     drop(f);
     if let Err(e) = r {
-        let _ = std::fs::remove_file(path);
+        let _ = crate::hostfs::remove_file(path);
         return Err(e);
     }
     Ok(())
@@ -334,11 +334,6 @@ fn do_windows(alvo: &str) -> String {
 /// Tenta o link nativo. `Ok(false)` quer dizer "na dúvida, não": o chamador usa o formato LX.
 /// `limite` é a pasta que o convidado enxerga como raiz (ou o volume), de onde o alvo não sai.
 fn cria_link_nativo(path: &Path, alvo: &str, limite: &Path) -> io::Result<bool> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateSymbolicLinkW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-        SYMBOLIC_LINK_FLAG_DIRECTORY,
-    };
     if alvo.is_empty() || alvo.starts_with('/') || do_windows(&para_windows(alvo)) != alvo {
         return Ok(false);
     }
@@ -348,9 +343,9 @@ fn cria_link_nativo(path: &Path, alvo: &str, limite: &Path) -> io::Result<bool> 
     let win = para_windows(alvo);
     let destino = pai.join(&win);
     let (Ok(real), Ok(pai_real), Ok(lim)) = (
-        std::fs::canonicalize(&destino),
-        std::fs::canonicalize(pai),
-        std::fs::canonicalize(limite),
+        crate::hostfs::canonicalize(&destino),
+        crate::hostfs::canonicalize(pai),
+        crate::hostfs::canonicalize(limite),
     ) else {
         return Ok(false);
     };
@@ -358,17 +353,7 @@ fn cria_link_nativo(path: &Path, alvo: &str, limite: &Path) -> io::Result<bool> 
     if !real.starts_with(&lim) || real.components().next() != pai_real.components().next() {
         return Ok(false);
     }
-    let dir = real.is_dir();
-    let mut link: Vec<u16> = path.as_os_str().encode_wide().collect();
-    link.push(0);
-    let mut alvo_w: Vec<u16> = std::ffi::OsStr::new(&win).encode_wide().collect();
-    alvo_w.push(0);
-    let flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
-        | if dir { SYMBOLIC_LINK_FLAG_DIRECTORY } else { 0 };
-    // SAFETY: as duas cadeias são UTF-16 terminadas em zero.
-    if unsafe { CreateSymbolicLinkW(link.as_ptr(), alvo_w.as_ptr(), flags) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    crate::hostfs::symlink_nativo(path, &win, crate::hostfs::eh_dir(&real))?;
     Ok(true)
 }
 

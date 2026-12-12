@@ -13,10 +13,10 @@
 //! mudança acrescenta um registro (o último vence). Volume sem fluxos alternativos (FAT, alguns
 //! compartilhamentos de rede) fica só com a tabela em memória.
 
+use crate::hostfs::Abre as OpenOptions;
 use crate::ram::comum::{self, Vetor};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 

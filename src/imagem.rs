@@ -431,7 +431,12 @@ fn partes(arquivos: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<u8>, Vec<Vec<u8>>
 /// Lê uma imagem: OCI (`index.json`) ou do `docker save` (`manifest.json`).
 pub fn le(caminho: &Path) -> Result<Imagem, String> {
     let bytes = fs::read(caminho).map_err(|e| format!("{}: {e}", caminho.display()))?;
-    let itens = tar::le(&bytes).map_err(|e| format!("nao e uma imagem ({e})"))?;
+    le_bytes(&bytes)
+}
+
+/// A imagem a partir dos bytes do arquivo.
+pub fn le_bytes(bytes: &[u8]) -> Result<Imagem, String> {
+    let itens = tar::le(bytes).map_err(|e| format!("nao e uma imagem ({e})"))?;
     let mut arquivos = BTreeMap::new();
     for i in itens {
         if i.tipo == tar::ARQUIVO
@@ -500,53 +505,124 @@ pub fn efetivo(config: &Config, compose: Option<&Manifesto>) -> Manifesto {
     m
 }
 
-/// Interpreta `run <imagem> [-f compose] [args...]` / `run -f compose [args...]`: devolve a imagem,
-/// o manifesto efetivo e os argumentos extras do convidado. A imagem de `image:` e os volumes
-/// relativos valem a partir da pasta do Compose.
-pub fn prepara(a: &[String]) -> Result<(Imagem, Manifesto, Vec<String>), String> {
-    let mut resto = a;
-    let mut img_arg = None;
-    if let Some(p) = resto.first().filter(|p| p.as_str() != "-f") {
-        img_arg = Some(p.clone());
-        resto = &resto[1..];
+/// O que a linha de comando de `run` pediu, já com o texto do Compose lido do disco.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entrada {
+    /// Caminho da imagem dado na linha de comando, se houve.
+    pub imagem: Option<String>,
+    /// Texto do Compose e a pasta dele (a base dos caminhos relativos).
+    pub compose: Option<(String, PathBuf)>,
+    pub resto: Vec<String>,
+}
+
+impl Entrada {
+    /// Interpreta `run <imagem> [-f compose] [args...]` / `run -f compose [args...]`.
+    pub fn analisa(a: &[String]) -> Result<Entrada, String> {
+        let mut resto = a;
+        let mut imagem = None;
+        if let Some(p) = resto.first().filter(|p| p.as_str() != "-f") {
+            imagem = Some(p.clone());
+            resto = &resto[1..];
+        }
+        let mut compose = None;
+        if resto.first().is_some_and(|p| p == "-f") {
+            let c = resto.get(1).ok_or("-f precisa do caminho do compose")?;
+            let texto = fs::read_to_string(c).map_err(|e| format!("{c}: {e}"))?;
+            let dir = Path::new(c)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            compose = Some((texto, dir));
+            resto = &resto[2..];
+        }
+        Ok(Entrada {
+            imagem,
+            compose,
+            resto: resto.to_vec(),
+        })
     }
-    let mut compose = None;
-    if resto.first().is_some_and(|p| p == "-f") {
-        let c = resto.get(1).ok_or("-f precisa do caminho do compose")?;
-        let texto = fs::read_to_string(c).map_err(|e| format!("{c}: {e}"))?;
-        let dir = Path::new(c)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let mut m = crate::compose::parse(&texto)?;
+
+    /// O Compose interpretado, com os caminhos do host relativos à pasta dele já resolvidos.
+    pub fn compose(&self) -> Result<Option<Manifesto>, String> {
+        let Some((texto, dir)) = &self.compose else {
+            return Ok(None);
+        };
+        let mut m = crate::compose::parse(texto)?;
         for v in &mut m.volumes {
             v.host = dir.join(&v.host).to_string_lossy().into_owned();
             if let crate::compose::Cache::Bytes { path: Some(p), .. } = &mut v.cache {
                 *p = dir.join(&*p).to_string_lossy().into_owned();
             }
         }
-        if img_arg.is_none() {
-            if m.imagem.is_empty() {
-                return Err(format!(
-                    "{c}: sem image: e nenhuma imagem na linha de comando"
-                ));
-            }
-            img_arg = Some(dir.join(&m.imagem).to_string_lossy().into_owned());
-        }
-        compose = Some(m);
-        resto = &resto[2..];
+        Ok(Some(m))
     }
-    let caminho = img_arg.ok_or(
-        "uso: loader run <imagem> [-f compose.yml] [args...] | run -f compose.yml [args...]",
-    )?;
-    let img = le(Path::new(&caminho))?;
+
+    /// Arquivo da imagem: o da linha de comando ou o `image:` do Compose.
+    pub fn caminho_imagem(&self, compose: Option<&Manifesto>) -> Result<PathBuf, String> {
+        if let Some(i) = &self.imagem {
+            return Ok(PathBuf::from(i));
+        }
+        match (compose, &self.compose) {
+            (Some(m), Some((_, dir))) if !m.imagem.is_empty() => Ok(dir.join(&m.imagem)),
+            (Some(_), _) => Err("o compose nao tem image: e nenhuma imagem foi dada".to_string()),
+            _ => Err(
+                "uso: loader run <imagem> [-f compose.yml] [args...] | run -f compose.yml [args...]"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Para o filho do AppContainer, que recebe isto por memória e não lê o disco.
+    pub fn para_json(&self) -> String {
+        let (texto, dir) = match &self.compose {
+            Some((t, d)) => (Some(t.as_str()), Some(d.to_string_lossy().into_owned())),
+            None => (None, None),
+        };
+        serde_json::json!({
+            "imagem": self.imagem,
+            "compose": texto,
+            "dir": dir,
+            "resto": self.resto,
+        })
+        .to_string()
+    }
+
+    pub fn de_json(s: &str) -> Result<Entrada, String> {
+        let v: serde_json::Value = serde_json::from_str(s).map_err(|e| e.to_string())?;
+        let texto = |k: &str| v[k].as_str().map(str::to_string);
+        Ok(Entrada {
+            imagem: texto("imagem"),
+            compose: texto("compose").map(|t| (t, PathBuf::from(texto("dir").unwrap_or_default()))),
+            resto: v["resto"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// A imagem e o manifesto efetivo. `bytes` é a imagem já em memória (o filho do AppContainer
+/// a recebe do pai); sem ele o arquivo é lido do disco.
+pub fn prepara_de(
+    e: &Entrada,
+    bytes: Option<&[u8]>,
+) -> Result<(Imagem, Manifesto, Vec<String>), String> {
+    let compose = e.compose()?;
+    let img = match bytes {
+        Some(b) => le_bytes(b)?,
+        None => le(&e.caminho_imagem(compose.as_ref())?)?,
+    };
     let m = efetivo(&img.config, compose.as_ref());
-    if m.entrypoint.is_empty() && m.cmd.is_empty() && resto.is_empty() {
+    if m.entrypoint.is_empty() && m.cmd.is_empty() && e.resto.is_empty() {
         return Err(
             "a imagem nao define Entrypoint nem Cmd: passe o programa nos argumentos".to_string(),
         );
     }
-    Ok((img, m, resto.to_vec()))
+    Ok((img, m, e.resto.clone()))
 }
 
 impl Imagem {
