@@ -502,6 +502,8 @@ fn frame_le(f: &mut File) -> io::Result<Vec<u8>> {
 pub struct Broker {
     roots: Vec<String>,
     job: AtomicUsize,
+    /// Anonymous volumes (`volumes\<64 hex>`) the container may touch, as `(folder key, noted)`.
+    anon: (String, std::sync::Mutex<std::collections::HashSet<String>>),
 }
 
 /// `\?\D:\a\b` in lowercase, without the prefix, for comparing paths.
@@ -530,9 +532,11 @@ impl Broker {
                 Some(key(&std::fs::canonicalize(&a).unwrap_or(a)))
             })
             .collect();
+        let base = key(&crate::store::home().join("volumes"));
         Arc::new(Broker {
             roots,
             job: AtomicUsize::new(0),
+            anon: (base, Default::default()),
         })
     }
 
@@ -542,7 +546,30 @@ impl Broker {
     }
 
     fn root_ok(&self, c: &str) -> bool {
-        self.roots.iter().any(|r| inside(c, r))
+        self.roots.iter().any(|r| inside(c, r)) || self.anonymous(c)
+    }
+
+    /// `volumes\<64 hex>`: the container's anonymous volumes (`-v /data`, `VOLUME`), whose
+    /// folders only exist once something is mounted. The first touch records the volume in the
+    /// container, so that `rm -v` removes it.
+    fn anonymous(&self, c: &str) -> bool {
+        let Some(rest) = c
+            .strip_prefix(self.anon.0.as_str())
+            .and_then(|r| r.strip_prefix('\\'))
+        else {
+            return false;
+        };
+        let name = rest.split('\\').next().unwrap_or("");
+        if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        if let Ok(mut seen) = self.anon.1.lock()
+            && seen.insert(name.to_string())
+            && let Ok(n) = std::env::var("ELFO_NAME")
+        {
+            crate::containers::note_anonymous(&n, name);
+        }
+        true
     }
 
     /// Checks the path before anything else: absolute, no `..`, inside a root.
@@ -788,6 +815,7 @@ impl Broker {
                 // This end stays with the broker.
                 let broker = Arc::new(Broker {
                     roots: self.roots.clone(),
+                    anon: (self.anon.0.clone(), Default::default()),
                     job: AtomicUsize::new(self.job.load(Ordering::Acquire)),
                 });
                 broker.serve(req_r, rep_w, None);

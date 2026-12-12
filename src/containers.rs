@@ -147,7 +147,44 @@ pub fn set_spec(name: &str, key: &str, value: &str) {
     write(dir(name).join("spec"), &s);
 }
 
+/// The anonymous volumes of the container (names), as noted when they were mounted.
+pub fn anonymous_volumes(name: &str) -> Vec<String> {
+    fs::read_to_string(dir(name).join("anon-volumes"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Remembers that the container mounts the anonymous volume (only once its record exists).
+pub fn note_anonymous(name: &str, volume: &str) {
+    if exists(name) && !anonymous_volumes(name).iter().any(|v| v == volume) {
+        use std::io::Write;
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir(name).join("anon-volumes"))
+        {
+            let _ = writeln!(f, "{volume}");
+        }
+    }
+}
+
+/// Removes the container and its anonymous volumes (`rm -v`, `--rm`, `compose down`).
 pub fn remove(name: &str) {
+    for v in anonymous_volumes(name) {
+        crate::resources::remove_volume_files(&v);
+    }
+    remove_keeping_volumes(name);
+}
+
+/// Removes the container; its anonymous volumes stay, as with Docker's plain `rm`.
+pub fn remove_keeping_volumes(name: &str) {
+    // The volumes keep their data but give the name back (a new container with the same name
+    // and `-v /data` starts with an empty volume, as in Docker).
+    for v in anonymous_volumes(name) {
+        crate::resources::detach_volume(&v);
+    }
     if exists(name) {
         crate::resources::container_event(name, "destroy");
     }

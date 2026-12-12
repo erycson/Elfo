@@ -343,6 +343,32 @@ fn volume_row(name: &str) -> Value {
     })
 }
 
+/// Moves an anonymous volume to a fresh name (its content stays).
+pub fn detach_volume(name: &str) {
+    let from = store::home().join("volumes").join(name);
+    if !from.exists() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fresh = crate::sha256::hex(format!("{name} {now}").as_bytes());
+    if fs::rename(&from, store::home().join("volumes").join(&fresh)).is_ok() {
+        let meta = meta_dir("volumes");
+        let _ = fs::rename(
+            meta.join(format!("{name}.json")),
+            meta.join(format!("{fresh}.json")),
+        );
+    }
+}
+
+/// Deletes a volume's folder and its record.
+pub fn remove_volume_files(name: &str) {
+    let _ = fs::remove_dir_all(store::home().join("volumes").join(name));
+    let _ = fs::remove_file(meta_dir("volumes").join(format!("{name}.json")));
+}
+
 /// The containers (any state) that mount the volume.
 fn volume_users(name: &str) -> Vec<String> {
     let path = store::home().join("volumes").join(name);
@@ -351,9 +377,10 @@ fn volume_users(name: &str) -> Vec<String> {
     c::names()
         .into_iter()
         .filter(|n| {
-            fs::read_to_string(c::dir(n).join("compose.json"))
-                .map(|t| t.contains(&needle) || t.contains(&plain))
-                .unwrap_or(false)
+            c::anonymous_volumes(n).iter().any(|v| v == name)
+                || fs::read_to_string(c::dir(n).join("compose.json"))
+                    .map(|t| t.contains(&needle) || t.contains(&plain))
+                    .unwrap_or(false)
                 || fs::read_to_string(c::spec(n).get("file").cloned().unwrap_or_default())
                     .map(|t| t.contains(&needle) || t.contains(&plain))
                     .unwrap_or(false)
@@ -625,8 +652,7 @@ fn volume_rm(args: &[String]) -> i32 {
             ));
             continue;
         }
-        let _ = fs::remove_dir_all(store::home().join("volumes").join(n));
-        let _ = fs::remove_file(meta_dir("volumes").join(format!("{n}.json")));
+        remove_volume_files(n);
         emit("volume", "destroy", n, &[("driver", "local")]);
         println!("{n}");
     }
@@ -1674,7 +1700,7 @@ fn system_prune(args: &[String]) -> i32 {
         );
         reclaimed += size_of(&c::dir(n));
         container_event(n, "destroy");
-        c::remove(n);
+        c::remove_keeping_volumes(n);
     }
     println!("\nDeleted Networks:");
     for n in prune_networks(&[]) {

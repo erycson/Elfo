@@ -399,3 +399,48 @@ fn named_volume_gets_image_content_first_time() {
     );
     assert_eq!(c.trim(), "from-image");
 }
+
+#[test]
+fn anonymous_volumes_outlive_plain_rm_like_docker() {
+    if !fixture("alpine/busybox").is_file() {
+        return;
+    }
+    let home = folder("home-anonvol");
+    image(&home, "bb:av");
+    let anon = |home: &Path| -> Vec<String> {
+        ok(home, &["volume", "ls", "-q"])
+            .lines()
+            .filter(|l| l.len() == 64)
+            .map(str::to_string)
+            .collect()
+    };
+    // `--rm` takes its anonymous volumes with it.
+    ok(&home, &["run", "--rm", "-v", "/data", "bb:av", "true"]);
+    assert!(anon(&home).is_empty(), "{:?}", anon(&home));
+    // A plain `rm` keeps the volume (it shows up in `volume ls`); `rm -v` takes it.
+    ok(
+        &home,
+        &["run", "--name", "k", "-v", "/data", "bb:av", "true"],
+    );
+    assert_eq!(anon(&home).len(), 1);
+    ok(&home, &["rm", "k"]);
+    let left = anon(&home);
+    assert_eq!(left.len(), 1, "{left:?}");
+    ok(&home, &["volume", "rm", &left[0]]);
+    ok(
+        &home,
+        &["run", "--name", "k2", "-v", "/data", "bb:av", "true"],
+    );
+    assert_eq!(anon(&home).len(), 1);
+    ok(&home, &["rm", "-v", "k2"]);
+    assert!(anon(&home).is_empty());
+    // In use by a container (stopped included) it cannot be removed.
+    ok(
+        &home,
+        &["run", "--name", "k3", "-v", "/data", "bb:av", "true"],
+    );
+    let v = anon(&home);
+    let e = fails(&home, &["volume", "rm", &v[0]]);
+    assert!(e.contains("in use"), "{e}");
+    ok(&home, &["rm", "-v", "k3"]);
+}

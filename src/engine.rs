@@ -433,7 +433,11 @@ pub fn rm(args: &[String]) -> i32 {
             }
             stop_one(&r, Some(0), None);
         }
-        c::remove(&r);
+        if has(&flags, &["-v", "--volumes"]) {
+            c::remove(&r);
+        } else {
+            c::remove_keeping_volumes(&r);
+        }
         println!("{n}");
     }
     code
@@ -1193,7 +1197,7 @@ pub fn prune(args: &[String]) -> i32 {
         bytes += dir_size(&c::dir(&n));
         println!("{}", st.get("id").cloned().unwrap_or_else(|| n.clone()));
         crate::resources::container_event(&n, "destroy");
-        c::remove(&n);
+        c::remove_keeping_volumes(&n);
     }
     println!("\nTotal reclaimed space: {}", crate::images::human(bytes));
     0
