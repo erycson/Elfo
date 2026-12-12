@@ -168,7 +168,11 @@ pub fn run_imagem(img: &Imagem, m: &Manifesto, extra: &[String]) -> Result<Infal
     argv[0].clone_from(&caminho);
     let dados = files::le_tudo(files::ops::AT_FDCWD, &caminho)
         .map_err(|e| format!("nao consegui ler {caminho} (errno {})", -e))?;
-    crate::saude::prepara(m.saude.clone(), &envp);
+    crate::saude::prepara(
+        m.saude.clone(),
+        &envp,
+        m.reinicio != crate::saude::Reinicio::Nunca,
+    );
     parte_final(caminho, nome, dados, argv, envp)
 }
 
@@ -212,7 +216,7 @@ fn parte_final(
     crate::arvore::inicia();
     veh::install();
     let (entry, sp) = instala(programa)?;
-    crate::saude::inicia();
+    crate::saude::start();
     // SAFETY: entry e sp pertencem à imagem e à pilha recém-mapeadas; o VEH já está instalado.
     unsafe { enter(entry, sp) }
 }

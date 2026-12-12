@@ -160,8 +160,12 @@ pub fn eh_local(h: &[u8]) -> bool {
 mod testes {
     use super::*;
 
+    /// The tests share the global tables: one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn ida_e_volta() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         inicia(&[(18080, 80)], crate::compose::Rede::Bridge);
         assert_eq!(para_bind(80), 18080);
         assert_eq!(para_bind(9000), 0);
@@ -178,6 +182,7 @@ mod testes {
 
     #[test]
     fn rede_fechada_recusa_o_que_nao_e_local() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut ext = vec![0u8; 16];
         ext[..2].copy_from_slice(&2u16.to_le_bytes());
         ext[4..8].copy_from_slice(&[8, 8, 8, 8]);
@@ -192,6 +197,7 @@ mod testes {
 
     #[test]
     fn so_o_local_passa_pela_tabela() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut h = vec![0u8; 16];
         h[..2].copy_from_slice(&2u16.to_le_bytes());
         h[4..8].copy_from_slice(&[127, 0, 0, 1]);

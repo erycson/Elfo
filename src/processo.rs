@@ -134,13 +134,21 @@ pub fn clone(flags: u64, pilha: u64, ptid: u64, ctid: u64, tls: u64) -> i64 {
 
 /// Fork que o convidado não vê (HEALTHCHECK): sem SIGCHLD, fora de `wait4`. Devolve 0 no filho,
 /// que continua nesta thread, e o pid no pai, com o handle do filho em `h` (de quem chama).
-pub fn clone_oculto(h: &mut HANDLE) -> i64 {
+pub fn clone_hidden(h: &mut HANDLE) -> i64 {
     clona(17, 0, 0, 0, 0, Some(h))
 }
 
 /// O processo terminou com saída 0 (e não por sinal)?
-pub fn saiu_bem(codigo: u32) -> bool {
+pub fn exited_ok(codigo: u32) -> bool {
     decodifica(codigo) == (0, 0)
+}
+
+/// The exit status as a shell shows it: the code, or 128 + signal.
+pub fn guest_exit_code(codigo: u32) -> i32 {
+    match decodifica(codigo) {
+        (0, c) => c as i32,
+        (s, _) => 128 + s as i32,
+    }
 }
 
 fn clona(
@@ -452,6 +460,7 @@ impl Console {
 
 /// Encerra o processo com o código de saída do Windows já montado.
 fn termina(codigo: u32) -> ! {
+    crate::status::unregister();
     arvore::saiu();
     crate::files::fecha_soquetes();
     crate::files::sobre::tudo();

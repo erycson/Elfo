@@ -115,7 +115,7 @@ fn prepara(
 }
 
 /// Programa do convidado já conferido, para um processo novo (HEALTHCHECK).
-pub fn programa(caminho: String, argv: Vec<String>, envp: Vec<String>) -> Result<Programa, i64> {
+pub fn program(caminho: String, argv: Vec<String>, envp: Vec<String>) -> Result<Programa, i64> {
     prepara(AT_FDCWD, caminho, argv, envp, true)
 }
 

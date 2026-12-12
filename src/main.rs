@@ -33,6 +33,7 @@ mod sha256;
 mod sinais;
 mod sites;
 mod stack;
+mod status;
 mod sys;
 mod sysv;
 mod tar;
@@ -58,19 +59,32 @@ fn main() {
     if program == "build" && !Path::new(program).is_file() {
         exit(comando_build(&args[1..]));
     }
+    if let ("ps" | "inspect" | "stop", false) = (program.as_str(), Path::new(program).is_file()) {
+        exit(match (program.as_str(), &args[1..]) {
+            ("ps", []) => status::ps(),
+            ("inspect", [id]) => status::inspect(id),
+            ("stop", [id]) => status::stop(id),
+            _ => {
+                eprintln!("usage: loader ps | inspect <id> | stop <id>");
+                2
+            }
+        });
+    }
     if matches!(program.as_str(), "load" | "pull" | "images") && !Path::new(program).is_file() {
         exit(comando_loja(program, &args[1..]));
     }
     if program == "run"
         && !Path::new(program).is_file()
         && env::var_os(saude::VAR_SUPERVISIONADO).is_none()
-        && let Some(politica) = imagem::Entrada::analisa(&args[1..])
-            .ok()
-            .and_then(|e| e.compose().ok().flatten())
-            .map(|c| c.reinicio)
-            .filter(|&p| p != saude::Reinicio::Nunca)
+        && let Ok(e) = imagem::Entrada::analisa(&args[1..])
+        && let Ok(Some(c)) = e.compose()
+        && c.reinicio != saude::Reinicio::Nunca
     {
-        exit(saude::supervisiona(&args[1..], politica));
+        let image = e.imagem.clone().unwrap_or_else(|| c.imagem.clone());
+        status::register(&image, &format!("{:?}", c.reinicio));
+        let code = saude::supervise(&args[1..], c.reinicio);
+        status::unregister();
+        exit(code);
     }
     let imagem = if program == "run" && !Path::new(program).is_file() {
         match prepara_imagem(&args[1..]) {
@@ -262,6 +276,13 @@ fn prepara_imagem(
         return imagem::prepara_de(&e, None);
     }
     let compose = e.compose()?;
+    if status::current_id().is_none() {
+        let image = e
+            .imagem
+            .clone()
+            .or_else(|| compose.as_ref().map(|c| c.imagem.clone()));
+        status::register(image.as_deref().unwrap_or(""), "no");
+    }
     // Os limites do manifesto valem pelo Job Object.
     // SAFETY: ainda só há uma thread, antes de qualquer trabalho do loader.
     unsafe {
@@ -277,7 +298,10 @@ fn prepara_imagem(
     }
     match sandbox::modo_da_imagem() {
         sandbox::Modo::AppContainer => match sandbox::executar_appcontainer(&e, compose.as_ref()) {
-            Ok(codigo) => exit(codigo as i32),
+            Ok(codigo) => {
+                status::unregister();
+                exit(codigo as i32)
+            }
             Err(m) => Err(m),
         },
         sandbox::Modo::Job => {

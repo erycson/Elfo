@@ -151,6 +151,9 @@ pub fn executar_appcontainer(
     let exec = pasta.join(format!("exec-{}", std::process::id()));
     let temp = exec.join("tmp");
     std::fs::create_dir_all(&temp).map_err(|x| format!("sandbox: {}: {x}", temp.display()))?;
+    if let Some(id) = crate::status::current_id() {
+        crate::status::set(id, "ctl_dir", &temp.to_string_lossy());
+    }
 
     // Canal inicial com o broker: pipes anônimos, herdados só pelo filho.
     let (req_r, req_w) = hostfs::pipe().map_err(|x| format!("sandbox: pipe: {x}"))?;
@@ -187,6 +190,10 @@ pub fn executar_appcontainer(
             ),
         ),
         ("TEMP".to_string(), temp.display().to_string()),
+        (
+            crate::status::VAR_CTL.to_string(),
+            temp.display().to_string(),
+        ),
         ("TMP".to_string(), temp.display().to_string()),
     ];
     let args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -345,25 +352,36 @@ fn criar_no_job(job: HANDLE, l: Lancamento) -> Result<u32, String> {
         flags |= EXTENDED_STARTUPINFO_PRESENT;
     }
 
-    let mut linha = l.linha.clone();
     // SAFETY: estrutura de dados C, preenchida pelo CreateProcessW.
     let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
     let cwd = l.cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr());
-    // SAFETY: `linha` e `ambiente` são blocos UTF-16 terminados em NUL; `info` e `pi` são válidos.
-    let criado = unsafe {
-        CreateProcessW(
-            ptr::null(),
-            linha.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            1,
-            flags,
-            l.ambiente.as_ptr().cast::<c_void>(),
-            cwd,
-            &info.StartupInfo,
-            &mut pi,
-        )
-    };
+    // Many loaders starting at once can find the freshly written copy of the executable still
+    // locked or not yet visible: a few retries cover it.
+    let mut criado = 0;
+    for attempt in 0..6 {
+        let mut linha = l.linha.clone();
+        // SAFETY: `linha` and `ambiente` are NUL-terminated UTF-16 blocks; `info` and `pi` are valid.
+        criado = unsafe {
+            CreateProcessW(
+                ptr::null(),
+                linha.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                flags,
+                l.ambiente.as_ptr().cast::<c_void>(),
+                cwd,
+                &info.StartupInfo,
+                &mut pi,
+            )
+        };
+        // SAFETY: reads the thread's last error.
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if criado != 0 || attempt == 5 || ![2, 3, 5, 32].contains(&code) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     if !lista.is_null() {
         // SAFETY: a lista foi inicializada acima e não é mais usada depois desta linha.
         unsafe { DeleteProcThreadAttributeList(lista) };
@@ -573,6 +591,19 @@ pub fn inicia_filho_ac() -> Result<Option<(Entrada, &'static [u8])>, String> {
 
 /// SID do perfil AppContainer do convidado; cria o perfil na primeira vez.
 fn perfil_appcontainer() -> Result<PSID, String> {
+    // Creating the profile from several loaders at once can fail with E_UNEXPECTED: try again.
+    let mut last = Err(String::new());
+    for _ in 0..6 {
+        last = criar_perfil();
+        if last.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    last
+}
+
+fn criar_perfil() -> Result<PSID, String> {
     let nome = utf16(NOME_PERFIL);
     let mut sid: PSID = ptr::null_mut();
     // SAFETY: nome é UTF-16 terminado em NUL; sid recebe um SID alocado pela API.
