@@ -16,7 +16,54 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-static PUBLISHED: Mutex<Vec<(u16, u16)>> = Mutex::new(Vec::new());
+/// A published port (`-p [ip:]host:guest[/proto]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Port {
+    pub host: u16,
+    pub guest: u16,
+    pub udp: bool,
+    /// Host address it is bound to; empty is every address.
+    pub ip: String,
+}
+
+impl Port {
+    pub fn proto(&self) -> &'static str {
+        if self.udp { "udp" } else { "tcp" }
+    }
+
+    /// Address as `docker ps` shows it.
+    pub fn shown_ip(&self) -> &str {
+        if self.ip.is_empty() {
+            "0.0.0.0"
+        } else {
+            &self.ip
+        }
+    }
+
+    /// One entry of the `ports` field of the process record: `host:guest:proto:ip`.
+    pub fn field(&self) -> String {
+        format!("{}:{}:{}:{}", self.host, self.guest, self.proto(), self.ip)
+    }
+}
+
+/// The `ports` field of the process record.
+pub fn from_field(text: &str) -> Vec<Port> {
+    text.split(',')
+        .filter_map(|x| {
+            let mut it = x.splitn(4, ':');
+            let host = it.next()?.parse().ok()?;
+            let guest = it.next()?.parse().ok()?;
+            Some(Port {
+                host,
+                guest,
+                udp: it.next() == Some("udp"),
+                ip: it.next().unwrap_or("").to_string(),
+            })
+        })
+        .collect()
+}
+
+static PUBLISHED: Mutex<Vec<Port>> = Mutex::new(Vec::new());
 /// `network_mode: host`: the guest's ports are the host's.
 static HOST: AtomicBool = AtomicBool::new(false);
 /// `none` and `internal`: the guest only reaches its own container.
@@ -84,10 +131,10 @@ fn entries(n: &Network) -> &[Entry] {
 }
 
 /// Publishes that this service's guest port `guest` is the host port `real`.
-fn publish(guest: u16, real: u16) {
+fn publish(guest: u16, real: u16, udp: bool) {
     let guard = NETWORK.lock().expect("ports");
     let Some(n) = guard.as_ref() else { return };
-    let key = n.service << 16 | u32::from(guest);
+    let key = table_key(n.service, guest, udp);
     for e in entries(n) {
         let k = e.key.load(std::sync::atomic::Ordering::SeqCst);
         if k == key
@@ -108,11 +155,16 @@ fn publish(guest: u16, real: u16) {
     }
 }
 
+/// Entry of the shared table: UDP and TCP have separate ports (bit 31 marks UDP).
+fn table_key(service: u32, guest: u16, udp: bool) -> u32 {
+    u32::from(udp) << 31 | service << 16 | u32::from(guest)
+}
+
 /// Host port of service `service`'s guest port, if it is listening.
-fn lookup(service: u32, guest: u16) -> Option<u16> {
+fn lookup(service: u32, guest: u16, udp: bool) -> Option<u16> {
     let guard = NETWORK.lock().expect("ports");
     let n = guard.as_ref()?;
-    let key = service << 16 | u32::from(guest);
+    let key = table_key(service, guest, udp);
     entries(n)
         .iter()
         .find(|e| e.key.load(std::sync::atomic::Ordering::SeqCst) == key)
@@ -123,7 +175,7 @@ fn lookup(service: u32, guest: u16) -> Option<u16> {
 
 /// A connect to a service's address (`h` is a Windows `sockaddr_in`): the real address to use.
 /// A service that is not listening gets a port nobody listens on, so the connect is refused.
-pub fn route_to_service(h: &mut [u8]) -> bool {
+pub fn route_to_service(h: &mut [u8], udp: bool) -> bool {
     if h.len() < 16 || h[0..2] != [2, 0] || h[4..7] != [127, 77, 0] || h[7] == 0 {
         return false;
     }
@@ -131,14 +183,14 @@ pub fn route_to_service(h: &mut [u8]) -> bool {
         return false;
     }
     let guest = u16::from_be_bytes([h[2], h[3]]);
-    let real = lookup(u32::from(h[7]), guest).unwrap_or(1);
+    let real = lookup(u32::from(h[7]), guest, udp).unwrap_or(1);
     h[2..4].copy_from_slice(&real.to_be_bytes());
     h[4..8].copy_from_slice(&[127, 0, 0, 1]);
     true
 }
 
-static GOING: Mutex<Option<HashMap<u16, u16>>> = Mutex::new(None);
-static BACK: Mutex<Option<HashMap<u16, u16>>> = Mutex::new(None);
+static GOING: Mutex<Option<HashMap<(u16, bool), u16>>> = Mutex::new(None);
+static BACK: Mutex<Option<HashMap<(u16, bool), u16>>> = Mutex::new(None);
 
 fn folder() -> PathBuf {
     let p = std::env::temp_dir().join(format!("elfo-ports-{}", tree::root()));
@@ -147,7 +199,7 @@ fn folder() -> PathBuf {
 }
 
 /// Starts a container: (host port, guest port) pairs and the network mode.
-pub fn start(published: &[(u16, u16)], network: crate::compose::Network) {
+pub fn start(published: &[Port], network: crate::compose::Network) {
     let host = network == crate::compose::Network::Host;
     CLOSED.store(
         matches!(
@@ -164,20 +216,20 @@ pub fn start(published: &[(u16, u16)], network: crate::compose::Network) {
     *BACK.lock().expect("ports") = None;
 }
 
-fn file(guest: u16) -> PathBuf {
-    folder().join(format!("g{guest}"))
+fn file(guest: u16, udp: bool) -> PathBuf {
+    folder().join(format!("{}{guest}", if udp { 'u' } else { 'g' }))
 }
 
-fn real_known(guest: u16) -> Option<u16> {
+fn real_known(guest: u16, udp: bool) -> Option<u16> {
     if let Some(r) = GOING
         .lock()
         .expect("ports")
         .as_ref()
-        .and_then(|m| m.get(&guest))
+        .and_then(|m| m.get(&(guest, udp)))
     {
         return Some(*r);
     }
-    let r: u16 = std::fs::read_to_string(file(guest))
+    let r: u16 = std::fs::read_to_string(file(guest, udp))
         .ok()?
         .trim()
         .parse()
@@ -186,33 +238,57 @@ fn real_known(guest: u16) -> Option<u16> {
         .lock()
         .expect("ports")
         .get_or_insert_with(HashMap::new)
-        .insert(guest, r);
+        .insert((guest, udp), r);
     Some(r)
 }
 
 /// Host port for a guest `bind` on port `guest` (0 = the system picks).
-pub fn to_bind(guest: u16) -> u16 {
+pub fn to_bind(guest: u16, udp: bool) -> u16 {
     if HOST.load(Relaxed) {
         return guest;
     }
-    if let Some(r) = real_known(guest) {
+    if let Some(r) = real_known(guest, udp) {
         return r;
     }
     PUBLISHED
         .lock()
         .expect("ports")
         .iter()
-        .find(|(_, g)| *g == guest)
-        .map_or(0, |(h, _)| *h)
+        .find(|p| p.guest == guest && p.udp == udp)
+        .map_or(0, |p| p.host)
+}
+
+/// Host address a published port is bound to (`-p 127.0.0.1:8080:80`), when the guest listens on
+/// every address: the host address of the same family, as a Windows `sockaddr`.
+pub fn bind_address(h: &mut [u8], guest: u16, udp: bool) {
+    if HOST.load(Relaxed) {
+        return;
+    }
+    let ip = PUBLISHED
+        .lock()
+        .expect("ports")
+        .iter()
+        .find(|p| p.guest == guest && p.udp == udp)
+        .map(|p| p.ip.clone())
+        .unwrap_or_default();
+    match (ip.parse::<std::net::IpAddr>(), h.len()) {
+        (Ok(std::net::IpAddr::V4(a)), 16..) if h[4..8] == [0; 4] => {
+            h[4..8].copy_from_slice(&a.octets())
+        }
+        (Ok(std::net::IpAddr::V6(a)), 28..) if h[8..24] == [0; 16] => {
+            h[8..24].copy_from_slice(&a.octets())
+        }
+        _ => {}
+    }
 }
 
 /// The `bind` succeeded: `real` is the host port the guest sees as `guest`.
-pub fn register(guest: u16, real: u16) {
+pub fn register(guest: u16, real: u16, udp: bool) {
     if HOST.load(Relaxed) {
-        publish(guest, guest);
+        publish(guest, guest, udp);
         return;
     }
-    publish(guest, real);
+    publish(guest, real, udp);
     if guest == real {
         return;
     }
@@ -220,36 +296,36 @@ pub fn register(guest: u16, real: u16) {
         .lock()
         .expect("ports")
         .as_ref()
-        .and_then(|m| m.get(&guest))
+        .and_then(|m| m.get(&(guest, udp)))
         != Some(&real)
     {
-        let _ = std::fs::write(file(guest), real.to_string());
+        let _ = std::fs::write(file(guest, udp), real.to_string());
         GOING
             .lock()
             .expect("ports")
             .get_or_insert_with(HashMap::new)
-            .insert(guest, real);
+            .insert((guest, udp), real);
     }
     BACK.lock()
         .expect("ports")
         .get_or_insert_with(HashMap::new)
-        .insert(real, guest);
+        .insert((real, udp), guest);
 }
 
 /// Host port to look up when the guest connects to `guest` in its own container.
-pub fn for_connection(guest: u16) -> u16 {
+pub fn for_connection(guest: u16, udp: bool) -> u16 {
     if HOST.load(Relaxed) {
         return guest;
     }
-    real_known(guest).unwrap_or(guest)
+    real_known(guest, udp).unwrap_or(guest)
 }
 
 /// Port the guest sees for a real host port.
-pub fn from_real(real: u16) -> u16 {
+pub fn from_real(real: u16, udp: bool) -> u16 {
     BACK.lock()
         .expect("ports")
         .as_ref()
-        .and_then(|m| m.get(&real).copied())
+        .and_then(|m| m.get(&(real, udp)).copied())
         .unwrap_or(real)
 }
 
@@ -287,18 +363,48 @@ mod tests {
     #[test]
     fn round_trip() {
         let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        start(&[(18080, 80)], crate::compose::Network::Bridge);
-        assert_eq!(to_bind(80), 18080);
-        assert_eq!(to_bind(9000), 0);
-        register(80, 18080);
-        register(9000, 51234);
-        assert_eq!(to_bind(9000), 51234);
-        assert_eq!(for_connection(9000), 51234);
-        assert_eq!(for_connection(7), 7);
-        assert_eq!(from_real(51234), 9000);
-        assert_eq!(from_real(1), 1);
+        let tcp = Port {
+            host: 18080,
+            guest: 80,
+            udp: false,
+            ip: String::new(),
+        };
+        let udp = Port {
+            host: 18053,
+            guest: 53,
+            udp: true,
+            ip: "127.0.0.1".into(),
+        };
+        start(&[tcp, udp], crate::compose::Network::Bridge);
+        assert_eq!(to_bind(80, false), 18080);
+        assert_eq!(to_bind(80, true), 0);
+        assert_eq!(to_bind(53, true), 18053);
+        assert_eq!(to_bind(53, false), 0);
+        let mut h = vec![0u8; 16];
+        h[..2].copy_from_slice(&2u16.to_le_bytes());
+        bind_address(&mut h, 53, true);
+        assert_eq!(h[4..8], [127, 0, 0, 1]);
+        let mut h = vec![0u8; 16];
+        bind_address(&mut h, 80, false);
+        assert_eq!(h[4..8], [0; 4]);
+        register(80, 18080, false);
+        register(9000, 51234, false);
+        assert_eq!(to_bind(9000, false), 51234);
+        assert_eq!(to_bind(9000, true), 0);
+        assert_eq!(for_connection(9000, false), 51234);
+        assert_eq!(for_connection(7, false), 7);
+        assert_eq!(from_real(51234, false), 9000);
+        assert_eq!(from_real(51234, true), 51234);
+        assert_eq!(from_real(1, false), 1);
         start(&[], crate::compose::Network::Host);
-        assert_eq!(to_bind(80), 80);
+        assert_eq!(to_bind(80, false), 80);
+        let p = Port {
+            host: 1,
+            guest: 2,
+            udp: true,
+            ip: "::1".into(),
+        };
+        assert_eq!(from_field(&p.field()), [p]);
     }
 
     #[test]

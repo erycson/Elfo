@@ -99,8 +99,8 @@ pub struct Manifest {
     cpu_keys: Vec<(String, String)>,
     /// Warnings for the user (what was requested and Elfo does not apply).
     pub warnings: Vec<String>,
-    /// Published ports: (host port, guest port).
-    pub ports: Vec<(u16, u16)>,
+    /// Published ports.
+    pub ports: Vec<crate::ports::Port>,
     pub network: Network,
     /// Service `networks` names (resolved into `network` by `parse`).
     pub networks: Vec<String>,
@@ -510,20 +510,24 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
 /// port already becomes a free host port (see `ports.rs`), so there is nothing to register.
 /// Accepts ranges (`8000-8002:80-82`), a host address (`127.0.0.1:8080:80`) and a protocol
 /// (`53:53/udp`; the translation of the guest's port does not depend on it).
-fn port(v: &Value, output: &mut Vec<(u16, u16)>) -> Result<(), String> {
+fn port(v: &Value, output: &mut Vec<crate::ports::Port>) -> Result<(), String> {
+    let mut ip = String::new();
+    let mut proto = "tcp".to_string();
     let (published, target) = match v {
         Value::Scalar(s) => {
-            let (spec, proto) = s.split_once('/').unwrap_or((s, "tcp"));
-            if !matches!(proto, "tcp" | "udp" | "sctp") {
-                return Err(format!("ports: invalid protocol: {proto}"));
-            }
+            let (spec, p) = s.split_once('/').unwrap_or((s, "tcp"));
+            proto = p.to_string();
             // A host address in front: `ip:host:guest`, `[::1]:host:guest`, `ip::guest`.
             let rest = if let Some(r) = spec.strip_prefix('[') {
-                r.split_once("]:")
-                    .map(|(_, r)| r)
-                    .ok_or_else(|| format!("ports: invalid format: {s}"))?
+                let (a, r) = r
+                    .split_once("]:")
+                    .ok_or_else(|| format!("ports: invalid format: {s}"))?;
+                ip = a.to_string();
+                r
             } else if spec.matches(':').count() == 2 {
-                spec.split_once(':').map_or(spec, |(_, r)| r)
+                let (a, r) = spec.split_once(':').unwrap_or(("", spec));
+                ip = a.to_string();
+                r
             } else {
                 spec
             };
@@ -540,13 +544,28 @@ fn port(v: &Value, output: &mut Vec<(u16, u16)>) -> Result<(), String> {
                 match k.as_str() {
                     "target" => target = Some(scalar(val, "ports.target")?.to_string()),
                     "published" => published = Some(scalar(val, "ports.published")?.to_string()),
-                    "protocol" | "host_ip" | "mode" | "name" | "app_protocol" => {}
+                    "protocol" => proto = scalar(val, "ports.protocol")?.to_string(),
+                    "host_ip" => ip = scalar(val, "ports.host_ip")?.to_string(),
+                    "mode" | "name" | "app_protocol" => {}
                     other => return Err(format!("ports: unsupported key: {other}")),
                 }
             }
             (published, target.ok_or("ports: missing target")?)
         }
         Value::List(_) => return Err("ports: invalid item".to_string()),
+    };
+    if !matches!(proto.as_str(), "tcp" | "udp" | "sctp") {
+        return Err(format!("ports: invalid protocol: {proto}"));
+    }
+    if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_err() {
+        return Err(format!("ports: invalid IP address: {ip}"));
+    }
+    let udp = proto == "udp";
+    let mk = |host: u16, guest: u16| crate::ports::Port {
+        host,
+        guest,
+        udp,
+        ip: ip.clone(),
     };
     let numbers = |t: &str| -> Result<Vec<u16>, String> {
         let one = |x: &str| {
@@ -570,9 +589,9 @@ fn port(v: &Value, output: &mut Vec<(u16, u16)>) -> Result<(), String> {
     if let Some(p) = published.filter(|p| !p.is_empty()) {
         let host = numbers(&p)?;
         match (host.len(), guest.len()) {
-            (h, g) if h == g => output.extend(host.into_iter().zip(guest)),
+            (h, g) if h == g => output.extend(host.into_iter().zip(guest).map(|(h, g)| mk(h, g))),
             // A range of host ports for one container port: the first one is used.
-            (_, 1) => output.push((host[0], guest[0])),
+            (_, 1) => output.push(mk(host[0], guest[0])),
             _ => {
                 return Err(format!(
                     "ports: the ranges {p} and {target} must have the same length"
@@ -1793,7 +1812,8 @@ mod tests {
         assert_eq!(m.processes, Some(8));
         assert_eq!((m.image.as_str(), m.user.as_str()), ("app:1", "nonroot"));
         assert!(m.warnings.is_empty(), "{:?}", m.warnings);
-        assert_eq!(m.ports, [(8080, 80), (90, 90)]);
+        let pairs: Vec<(u16, u16)> = m.ports.iter().map(|p| (p.host, p.guest)).collect();
+        assert_eq!(pairs, [(8080, 80), (90, 90)]);
         assert_eq!(m.argv(&[]), ["/bin/app", "--x", "a", "b c"]);
         assert_eq!(m.argv(&["z".into()]), ["/bin/app", "--x", "z"]);
     }

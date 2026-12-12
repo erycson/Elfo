@@ -207,14 +207,14 @@ fn to_host(end: &[u8], domain: u16) -> Result<Vec<u8>, i64> {
     Ok(h)
 }
 
-fn from_host(mut h: Vec<u8>) -> Address {
+fn from_host(mut h: Vec<u8>, udp: bool) -> Address {
     if family(&h) == ws::AF_INET6 {
         h[..2].copy_from_slice(&AF_INET6.to_le_bytes());
     }
     if h.len() >= 4 && matches!(family(&h), 2 | 10) {
         let p = u16::from_be_bytes([h[2], h[3]]);
         if p != 0 {
-            h[2..4].copy_from_slice(&crate::ports::from_real(p).to_be_bytes());
+            h[2..4].copy_from_slice(&crate::ports::from_real(p, udp).to_be_bytes());
         }
     }
     h
@@ -672,12 +672,18 @@ impl Socket {
             let guest = u16::from_be_bytes([h[2], h[3]]);
             let map = self.map_ports() && guest != 0;
             if map {
-                h[2..4].copy_from_slice(&crate::ports::to_bind(guest).to_be_bytes());
+                let udp = self.kind == SOCK_DGRAM;
+                h[2..4].copy_from_slice(&crate::ports::to_bind(guest, udp).to_be_bytes());
+                crate::ports::bind_address(&mut h, guest, udp);
             }
             self.link_host(&h)?;
             if map {
                 let n = self.name_host()?;
-                crate::ports::register(guest, u16::from_be_bytes([n[2], n[3]]));
+                crate::ports::register(
+                    guest,
+                    u16::from_be_bytes([n[2], n[3]]),
+                    self.kind == SOCK_DGRAM,
+                );
             }
             return Ok(());
         }
@@ -727,12 +733,14 @@ impl Socket {
         if self.domain != AF_UNIX {
             let mut h = to_host(end, self.domain)?;
             crate::ports::allow_destination(&h)?;
-            if self.map_ports() && crate::ports::route_to_service(&mut h) {
+            if self.map_ports() && crate::ports::route_to_service(&mut h, self.kind == SOCK_DGRAM) {
                 return Ok(h);
             }
             if self.map_ports() && crate::ports::is_local(&h) {
                 let p = u16::from_be_bytes([h[2], h[3]]);
-                h[2..4].copy_from_slice(&crate::ports::for_connection(p).to_be_bytes());
+                h[2..4].copy_from_slice(
+                    &crate::ports::for_connection(p, self.kind == SOCK_DGRAM).to_be_bytes(),
+                );
             }
             return Ok(h);
         }
@@ -754,7 +762,7 @@ impl Socket {
     /// Linux address of whoever is at `h` (host).
     fn origin(&self, h: Vec<u8>) -> Address {
         if self.domain != AF_UNIX {
-            return from_host(h);
+            return from_host(h, self.kind == SOCK_DGRAM);
         }
         let file = if self.kind == SOCK_DGRAM && h.len() >= 4 {
             Some(folder().join(format!("p{}.name", u16::from_be_bytes([h[2], h[3]]))))
@@ -1245,7 +1253,7 @@ impl Socket {
             return Ok(unix_of(&lock(&self.local)));
         }
         match self.name_host() {
-            Ok(h) => Ok(from_host(h)),
+            Ok(h) => Ok(from_host(h, self.kind == SOCK_DGRAM)),
             // No bind: Linux returns the zeroed address.
             Err(e) if e == -EINVAL => {
                 let mut z = vec![0u8; if self.domain == AF_INET6 { 28 } else { 16 }];
@@ -1272,7 +1280,7 @@ impl Socket {
         if self.domain == AF_UNIX {
             return Ok(unix_of(&lock(&self.pair)));
         }
-        Ok(from_host(h))
+        Ok(from_host(h, self.kind == SOCK_DGRAM))
     }
 
     /// `SO_PASSCRED` on.

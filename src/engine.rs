@@ -652,9 +652,9 @@ fn labels_of(f: &status::Fields) -> Vec<(String, String)> {
 pub fn ports_text(f: &status::Fields) -> String {
     f.get("ports")
         .map(|p| {
-            p.split(',')
-                .filter_map(|x| x.split_once(':'))
-                .map(|(h, g)| format!("0.0.0.0:{h}->{g}/tcp"))
+            crate::ports::from_field(p)
+                .iter()
+                .map(|p| format!("{}:{}->{}/{}", p.shown_ip(), p.host, p.guest, p.proto()))
                 .collect::<Vec<_>>()
                 .join(", ")
         })
@@ -900,17 +900,14 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         .cloned()
         .unwrap_or_default();
     let mut bindings = serde_json::Map::new();
-    for (h, g) in reg
-        .get("ports")
-        .map(String::as_str)
-        .unwrap_or("")
-        .split(',')
-        .filter_map(|x| x.split_once(':'))
-    {
-        bindings.insert(
-            format!("{g}/tcp"),
-            json!([{"HostIp": "0.0.0.0", "HostPort": h}]),
-        );
+    for p in crate::ports::from_field(reg.get("ports").map(String::as_str).unwrap_or("")) {
+        let entry = json!({"HostIp": p.shown_ip(), "HostPort": p.host.to_string()});
+        let slot = bindings
+            .entry(format!("{}/{}", p.guest, p.proto()))
+            .or_insert_with(|| json!([]));
+        if let Some(a) = slot.as_array_mut() {
+            a.push(entry);
+        }
     }
     Some(json!({
         "Id": st.get("id").cloned().unwrap_or_else(|| pid.map(|p| p.to_string()).unwrap_or_default()),
@@ -1059,22 +1056,28 @@ pub fn port(args: &[String]) -> i32 {
     let Some(j) = inspect_json(n) else {
         return fail(format!("no such container: {n}"));
     };
-    let want = args
-        .get(1)
-        .map(|p| p.split('/').next().unwrap_or("").to_string());
+    let want = args.get(1).cloned();
     let Some(map) = j["HostConfig"]["PortBindings"].as_object() else {
         return 0;
     };
     let mut found = false;
     for (k, v) in map {
-        let g = k.split('/').next().unwrap_or("");
-        if want.as_deref().is_none_or(|w| w == g) {
+        let (g, proto) = k.split_once('/').unwrap_or((k.as_str(), "tcp"));
+        // `docker port c 53/udp` names the protocol; without one, tcp.
+        let matches = want.as_deref().is_none_or(|w| {
+            let (wg, wp) = w.split_once('/').unwrap_or((w, "tcp"));
+            wg == g && wp == proto
+        });
+        if matches {
             found = true;
-            let host = v[0]["HostPort"].as_str().unwrap_or("");
-            if want.is_some() {
-                println!("0.0.0.0:{host}");
-            } else {
-                println!("{k} -> 0.0.0.0:{host}");
+            for b in v.as_array().into_iter().flatten() {
+                let host = b["HostPort"].as_str().unwrap_or("");
+                let ip = b["HostIp"].as_str().unwrap_or("0.0.0.0");
+                if want.is_some() {
+                    println!("{ip}:{host}");
+                } else {
+                    println!("{k} -> {ip}:{host}");
+                }
             }
         }
     }

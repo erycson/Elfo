@@ -141,7 +141,7 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
         f.insert("service".into(), service);
     }
     if !m.ports.is_empty() {
-        let p: Vec<String> = m.ports.iter().map(|(h, g)| format!("{h}:{g}")).collect();
+        let p: Vec<String> = m.ports.iter().map(crate::ports::Port::field).collect();
         f.insert("ports".into(), p.join(","));
     }
     if !m.hostname.is_empty() {

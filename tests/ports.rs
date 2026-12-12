@@ -207,3 +207,108 @@ fn closed_network_rejects_external_destination_immediately() {
         let _ = std::fs::remove_dir_all(p);
     }
 }
+
+#[test]
+fn udp_port_is_published_and_separate_from_tcp() {
+    use std::net::UdpSocket;
+    let home = folder("home-udp");
+    let ctx = folder("ctx-udp");
+    if !image(&home, &ctx) {
+        return;
+    }
+    let c = compose(
+        &ctx,
+        "    ports:\n      - \"127.0.0.1:18553:5353/udp\"\n      - \"127.0.0.1:18554:5353\"\n",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_loader"))
+        .args([
+            "run",
+            "-f",
+            &c,
+            "/bin/busybox",
+            "nc",
+            "-u",
+            "-l",
+            "-p",
+            "5353",
+            "-w",
+            "10",
+        ])
+        .env("ELFO_HOME", &home)
+        .env("ELFO_SANDBOX", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run");
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        let _ = sock.send_to(b"datagram\n", ("127.0.0.1", 18553));
+        std::thread::sleep(Duration::from_millis(300));
+        if child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        // The TCP port with the same guest number is another socket: nothing listens there.
+        if TcpStream::connect(("127.0.0.1", 18554)).is_ok() {
+            break;
+        }
+        if Instant::now() + Duration::from_secs(5) > end {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let o = child.wait_with_output().expect("wait");
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("datagram"),
+        "{}",
+        describe(&o)
+    );
+    for p in [home, ctx] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+#[test]
+fn host_ip_limits_the_published_address() {
+    let home = folder("home-hip");
+    let ctx = folder("ctx-hip");
+    if !image(&home, &ctx) {
+        return;
+    }
+    let c = compose(&ctx, "    ports:\n      - \"127.0.0.2:18556:80\"\n");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_loader"))
+        .args([
+            "run",
+            "-f",
+            &c,
+            "sh",
+            "-c",
+            "/bin/busybox echo bound | /bin/busybox nc -l -p 80 -w 10",
+        ])
+        .env("ELFO_HOME", &home)
+        .env("ELFO_SANDBOX", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("run");
+    let end = Instant::now() + Duration::from_secs(8);
+    let mut text = String::new();
+    let mut other = true;
+    while Instant::now() < end {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.2", 18556)) {
+            // Another address of the same machine must not reach the container.
+            other = TcpStream::connect(("127.0.0.1", 18556)).is_ok();
+            let _ = s.write_all(b"x");
+            let _ = s.read_to_string(&mut text);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(text, "bound\n");
+    assert!(!other, "127.0.0.1 reached a port published on 127.0.0.2");
+    for p in [home, ctx] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
