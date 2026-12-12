@@ -16,7 +16,6 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 
 ## Still different (and why)
 
-- `cp`, `exec`, `diff`, `commit`, `top`, `attach` need a running container: a stopped container has no writable layer on disk.
 - `volume update` has no meaning (`[n/a]`).
 - Memory limits are per process. Other cgroup keys (blkio, devices, namespaces, fixed IPs) have no Windows equivalent and are accepted with a warning.
 - `--parallel`, `--ansi`, `--compatibility`, `--all-resources` are accepted; output is always plain.

@@ -60,7 +60,7 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 
 ## The control channel
 
-`exec`, `cp`, `diff`, `export` and `commit` work on a running container. They talk to it through its control folder:
+`exec` needs a running container; `cp`, `diff`, `export` and `commit` also work on a stopped one, over the saved layer (see below).
 
 1. The client writes `elfo-op-<id>-<n>.req`, a JSON request.
 2. The container's control thread renames it to `.run` and starts a request thread.
@@ -70,7 +70,7 @@ Request kinds are `exec`, `cp-out`, `cp-in`, `diff` and `dump`. The container re
 
 Differences from Docker:
 
-- `cp`, `exec`, `diff`, `commit`, `top` and `attach` need a running container.
+- `top` and `attach` need a running container, as in Docker. The writable layer is kept with the container record (`layer.tar` and `layer.changes`): it is saved when the container ends, every few seconds while it runs, and before `stop` or `kill` ends it by force.
 - `exec -i` and `exec -t` work like Docker's: `-i` streams stdin while the command runs, `-t` gives the command a simulated terminal (with `-it` the input must be a console, otherwise: `the input device is not a TTY`).
 - Anonymous volumes disappear with their container.
 

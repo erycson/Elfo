@@ -78,4 +78,4 @@ Dockerfile 的 `RUN` 步骤使用 `ELFO_SANDBOX=0` 运行 `loader run`。Docker 
 - Windows 内核漏洞或 AppContainer 本身的弱点超出了 Elfo 的控制范围。
 - 内存限制是针对每个进程的。CPU、磁盘 I/O 和 swap 限制不会被强制执行。
 - 不要把 Elfo 当作像虚拟机那样用来隔离恶意代码的沙盒。把它用于你原本会在普通容器中运行的代码，并且对 `run` 保持 `ELFO_SANDBOX` 为默认值。
-- `exec`、`cp`、`diff` 和 `commit` 仅适用于正在运行的容器。它们不会触及已停止容器的真实文件系统状态。
+- `exec` 仅适用于正在运行的容器。`cp`、`diff`、`export` 和 `commit` 也适用于已停止的容器:可写层保存在容器记录中,`start` 会把它还原。

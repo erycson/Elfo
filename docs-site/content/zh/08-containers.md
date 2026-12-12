@@ -60,7 +60,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 
 ## 控制通道
 
-`exec`、`cp`、`diff`、`export` 和 `commit` 作用于正在运行的容器。它们通过容器的控制文件夹与其通信：
+`exec` 需要正在运行的容器;`cp`、`diff`、`export` 和 `commit` 也可作用于已停止的容器,基于保存的可写层(见下文)。
 
 1. 客户端写入 `elfo-op-<id>-<n>.req`，即一个 JSON 请求。
 2. 容器的控制线程把它重命名为 `.run`，并启动一个请求线程。
@@ -70,7 +70,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 
 与 Docker 的差异：
 
-- `cp`、`exec`、`diff`、`commit`、`top` 和 `attach` 需要正在运行的容器。
+- 与 Docker 一样,`top` 和 `attach` 需要正在运行的容器。可写层保存在容器记录中(`layer.tar` 与 `layer.changes`):容器结束时、运行期间每隔几秒、以及 `stop` 或 `kill` 强制结束之前都会保存。
 - `exec -i` 与 `exec -t` 的行为与 Docker 一致:`-i` 在命令运行期间持续传入 stdin,`-t` 为命令提供模拟终端(`-it` 要求输入是控制台,否则报 `the input device is not a TTY`)。
 - 匿名卷会随其容器一同消失。
 

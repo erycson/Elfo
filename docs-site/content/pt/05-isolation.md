@@ -78,4 +78,4 @@ Seja realista quanto ao que isso protege.
 - Vulnerabilidades do kernel do Windows, ou fraquezas do próprio AppContainer, estão fora do controle do Elfo.
 - O limite de memória é por processo. Os limites de CPU, E/S de disco e swap não são aplicados.
 - Não trate o Elfo como uma sandbox para código hostil do modo como uma VM seria. Use-o para código que você executaria em um contêiner normal e mantenha `ELFO_SANDBOX` no padrão para `run`.
-- `exec`, `cp`, `diff` e `commit` funcionam apenas em contêineres em execução. Eles não tocam o estado real do sistema de arquivos dos contêineres parados.
+- `exec` funciona apenas em contêineres em execução. `cp`, `diff`, `export` e `commit` funcionam também em contêineres parados: a camada gravável fica salva no registro do contêiner e o `start` a devolve.

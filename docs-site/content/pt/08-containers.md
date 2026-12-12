@@ -60,7 +60,7 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 
 ## O canal de controle
 
-`exec`, `cp`, `diff`, `export` e `commit` funcionam em um contêiner em execução. Eles se comunicam com ele por meio de sua pasta de controle:
+`exec` exige um contêiner em execução; `cp`, `diff`, `export` e `commit` funcionam também em um parado, sobre a camada salva (veja abaixo).
 
 1. O cliente grava `elfo-op-<id>-<n>.req`, uma requisição JSON.
 2. A thread de controle do contêiner a renomeia para `.run` e inicia uma thread de requisição.
@@ -70,7 +70,7 @@ Os tipos de requisição são `exec`, `cp-out`, `cp-in`, `diff` e `dump`. O cont
 
 Diferenças em relação ao Docker:
 
-- `cp`, `exec`, `diff`, `commit`, `top` e `attach` exigem um contêiner em execução.
+- `top` e `attach` exigem um contêiner em execução, como no Docker. A camada gravável fica no registro do contêiner (`layer.tar` e `layer.changes`): é salva quando o contêiner termina, a cada poucos segundos enquanto roda e antes de `stop` ou `kill` o encerrar à força.
 - `exec -i` e `exec -t` funcionam como no Docker: `-i` transmite a stdin enquanto o comando roda, `-t` dá ao comando um terminal simulado (com `-it` a entrada precisa ser um console, senão: `the input device is not a TTY`).
 - Volumes anônimos desaparecem junto com o contêiner.
 

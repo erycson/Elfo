@@ -60,7 +60,7 @@ Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 
 ## El canal de control
 
-`exec`, `cp`, `diff`, `export` y `commit` funcionan sobre un contenedor en ejecución. Se comunican con él a través de su carpeta de control:
+`exec` necesita un contenedor en ejecución; `cp`, `diff`, `export` y `commit` también funcionan con uno detenido, sobre la capa guardada (véase abajo).
 
 1. El cliente escribe `elfo-op-<id>-<n>.req`, una solicitud JSON.
 2. El hilo de control del contenedor la renombra a `.run` e inicia un hilo de solicitud.
@@ -70,7 +70,7 @@ Los tipos de solicitud son `exec`, `cp-out`, `cp-in`, `diff` y `dump`. El conten
 
 Diferencias con Docker:
 
-- `cp`, `exec`, `diff`, `commit`, `top` y `attach` necesitan un contenedor en ejecución.
+- `top` y `attach` necesitan un contenedor en ejecución, como en Docker. La capa escribible se guarda en el registro del contenedor (`layer.tar` y `layer.changes`): al terminar, cada pocos segundos mientras corre y antes de que `stop` o `kill` lo terminen a la fuerza.
 - `exec -i` y `exec -t` funcionan como en Docker: `-i` transmite la entrada mientras el comando se ejecuta, `-t` le da un terminal simulado (con `-it` la entrada debe ser una consola, si no: `the input device is not a TTY`).
 - Los volúmenes anónimos desaparecen con su contenedor.
 

@@ -16,7 +16,6 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 
 ## Ainda diferente (e por quê)
 
-- `cp`, `exec`, `diff`, `commit`, `top`, `attach` exigem contêiner em execução: um contêiner parado não tem camada gravável em disco.
 - `volume update` não faz sentido (`[n/a]`).
 - Os limites de memória são por processo. As demais chaves de cgroup (blkio, devices, namespaces, IPs fixos) não têm equivalente no Windows e são aceitas com aviso.
 - `--parallel`, `--ansi`, `--compatibility`, `--all-resources` são aceitos; a saída é sempre simples.
