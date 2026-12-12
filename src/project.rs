@@ -15,7 +15,27 @@ use crate::yaml::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Child;
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use std::time::{Duration, Instant};
+
+/// `--ansi`: 0 auto, 1 never, 2 always.
+static ANSI: AtomicU8 = AtomicU8::new(0);
+/// `--compatibility`: container names use `_` as v1 did.
+static COMPAT: AtomicU8 = AtomicU8::new(0);
+/// The prefix colours of Compose, in the order it hands them out.
+const COLORS: [u8; 6] = [36, 33, 32, 35, 34, 31];
+
+fn colored() -> bool {
+    match ANSI.load(SeqCst) {
+        1 => false,
+        2 => true,
+        _ => crate::tty::stdout_is_console(),
+    }
+}
+
+fn separator() -> char {
+    if COMPAT.load(SeqCst) == 1 { '_' } else { '-' }
+}
 
 type Map = Vec<(String, Value)>;
 
@@ -35,6 +55,8 @@ struct Global {
     dry: bool,
     scale: Vec<(String, u32)>,
     quiet: bool,
+    /// `--all-resources`: networks and volumes nobody uses are also handled.
+    all: bool,
 }
 
 struct Ctx {
@@ -101,11 +123,12 @@ pub fn command(args: &[String]) -> i32 {
                 "--env-file" => g.opts.env_files.push(v),
                 "--profile" => g.opts.profiles.push(v),
                 "--project-directory" => g.opts.project_dir = Some(v),
-                "--ansi" => {
-                    if !matches!(v.as_str(), "never" | "always" | "auto") {
-                        return fail(format!("invalid value for --ansi: {v}"));
-                    }
-                }
+                "--ansi" => match v.as_str() {
+                    "never" => ANSI.store(1, SeqCst),
+                    "always" => ANSI.store(2, SeqCst),
+                    "auto" => ANSI.store(0, SeqCst),
+                    _ => return fail(format!("invalid value for --ansi: {v}")),
+                },
                 "--progress" => {
                     if !matches!(v.as_str(), "auto" | "tty" | "plain" | "json" | "quiet") {
                         return fail(format!("invalid value for --progress: {v}"));
@@ -120,7 +143,10 @@ pub fn command(args: &[String]) -> i32 {
         } else {
             match k.as_str() {
                 "--dry-run" => g.dry = true,
-                "--compatibility" | "--all-resources" | "--verbose" | "--no-ansi" => {}
+                "--compatibility" => COMPAT.store(1, SeqCst),
+                "--all-resources" => g.all = true,
+                "--no-ansi" => ANSI.store(1, SeqCst),
+                "--verbose" => {}
                 "-h" | "--help" => return usage(0),
                 "--version" | "-v" => return version(&[]),
                 _ => return fail(format!("unknown flag: {k}")),
@@ -235,6 +261,18 @@ fn run_command(g: Global, cmd: &str, rest: &[String]) -> i32 {
     // The services named bring their profiles in.
     let mut g = g;
     g.opts.targets = named_services(cmd, rest);
+    if cmd == "config" {
+        let mut bits = 0;
+        for a in rest {
+            bits |= match a.as_str() {
+                "--no-interpolate" => resolve::NO_INTERPOLATE,
+                "--no-path-resolution" => resolve::NO_PATHS,
+                "--no-consistency" => resolve::NO_CONSISTENCY,
+                _ => 0,
+            };
+        }
+        resolve::set_mode(bits);
+    }
     let r = match resolve::load(&g.opts) {
         Ok(r) => r,
         Err(e) => return fail(e),
@@ -425,7 +463,10 @@ fn unit_name(ctx: &Ctx, svc: &str, n: u32) -> Result<String, String> {
             "service {svc}: container_name \"{c}\" cannot be used with more than one replica"
         )),
         Some(c) => Ok(c.to_string()),
-        None => Ok(format!("{}-{svc}-{n}", ctx.r.name)),
+        None => {
+            let d = separator();
+            Ok(format!("{}{d}{svc}{d}{n}", ctx.r.name))
+        }
     }
 }
 
@@ -604,6 +645,18 @@ fn ensure_resources(ctx: &Ctx, services: &[String]) -> Result<(), String> {
                 {
                     used_vols.push(n);
                 }
+            }
+        }
+    }
+    if ctx.g.all {
+        for d in &ctx.r.networks {
+            if !used_nets.contains(&d.name) {
+                used_nets.push(d.name.clone());
+            }
+        }
+        for d in &ctx.r.volumes {
+            if !used_vols.contains(&d.name) {
+                used_vols.push(d.name.clone());
             }
         }
     }
@@ -1445,6 +1498,12 @@ fn follow(
     }
 }
 
+/// A stable colour per container: the same name always gets the same one.
+fn color_of(name: &str) -> usize {
+    name.bytes()
+        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize))
+}
+
 fn print_prefixed(name: &str, offset: &mut u64, width: usize, prefix: bool, stamps: bool) {
     use std::io::{Read, Seek, SeekFrom, Write};
     let Ok(mut f) = std::fs::File::open(c::log_path(name)) else {
@@ -1467,7 +1526,10 @@ fn print_prefixed(name: &str, offset: &mut u64, width: usize, prefix: bool, stam
         } else {
             line.to_string()
         };
-        let _ = if prefix {
+        let _ = if prefix && colored() {
+            let c = COLORS[color_of(name) % COLORS.len()];
+            writeln!(o, "[{c}m{name:<width$}  |[0m {line}")
+        } else if prefix {
             writeln!(o, "{name:<width$}  | {line}")
         } else {
             writeln!(o, "{line}")
@@ -2059,28 +2121,18 @@ fn config(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     ];
     let (flags, names) = split_flags(args, values_of("config"));
     unknown(&flags, &known)?;
-    for k in [
-        "--no-interpolate",
-        "--no-normalize",
-        "--no-path-resolution",
-        "--no-consistency",
-        "--resolve-image-digests",
-        "--lock-image-digests",
-    ] {
-        if has(&flags, &[k]) {
-            eprintln!(
-                "[loader] warning: config {k}: accepted, it has no effect (the model is always resolved)"
-            );
-        }
-    }
     let services = if names.is_empty() {
         ctx.r.services.clone()
     } else {
         ordered(ctx, &names, false)?
     };
+    let raw = has(&flags, &["--no-normalize", "--no-interpolate"]);
+    let digests = has(&flags, &["--resolve-image-digests", "--lock-image-digests"]);
     // A key the service parser does not know is an error here, not only at `up`.
-    for s in &services {
-        manifest_of(ctx, s)?;
+    if !raw && !has(&flags, &["--no-consistency"]) {
+        for s in &services {
+            manifest_of(ctx, s)?;
+        }
     }
     if has(&flags, &["--services"]) {
         for s in &services {
@@ -2095,7 +2147,7 @@ fn config(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     if has(&flags, &["--networks"]) {
-        for n in ctx.r.networks.iter().filter(|n| n.used) {
+        for n in ctx.r.networks.iter().filter(|n| n.used || ctx.g.all) {
             println!("{}", n.key);
         }
         return Ok(0);
@@ -2132,16 +2184,49 @@ fn config(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     let mut doc: Map = vec![("name".into(), text(&ctx.r.name))];
-    let svcs: Map = services
-        .iter()
-        .map(|s| Ok((s.clone(), Value::Map(service(ctx, s)?.to_vec()))))
-        .collect::<Result<_, String>>()?;
+    let svcs: Map = if raw {
+        // As written in the files (merged, with `extends` and `include` applied).
+        let all = ctx
+            .r
+            .raw
+            .map()
+            .and_then(|m| get(m, "services"))
+            .and_then(|v| v.map())
+            .unwrap_or(&[]);
+        all.iter()
+            .filter(|(k, _)| services.contains(k))
+            .cloned()
+            .collect()
+    } else {
+        services
+            .iter()
+            .map(|s| Ok((s.clone(), Value::Map(service(ctx, s)?.to_vec()))))
+            .collect::<Result<_, String>>()?
+    };
+    let mut svcs = svcs;
+    if digests {
+        for (name, s) in svcs.iter_mut() {
+            let Value::Map(m) = s else { continue };
+            let Some(image) = text_of(m, "image").map(str::to_string) else {
+                continue;
+            };
+            if image.contains('@') {
+                continue;
+            }
+            let full = crate::store::name_full(&image);
+            let d = crate::images::repo_digest(&full).ok_or_else(|| {
+                format!("service {name}: failed to resolve the digest of {image}: not pulled from a registry")
+            })?;
+            let (repo, _) = crate::images::split_name(&image);
+            set(m, "image", text(&format!("{repo}@{d}")));
+        }
+    }
     doc.push(("services".into(), Value::Map(svcs)));
     let nets: Map = ctx
         .r
         .networks
         .iter()
-        .filter(|n| n.used)
+        .filter(|n| n.used || ctx.g.all)
         .map(|n| {
             let mut m: Map = vec![("name".into(), text(&n.name))];
             if n.internal {
@@ -2417,11 +2502,14 @@ fn run(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     }
     let name = match val(&flags, &["--name"]) {
         Some(n) => n.to_string(),
-        None => format!(
-            "{}-{svc}-run-{}",
-            ctx.r.name,
-            &resources::random_id(svc)[..12]
-        ),
+        None => {
+            let d = separator();
+            format!(
+                "{}{d}{svc}{d}run{d}{}",
+                ctx.r.name,
+                &resources::random_id(svc)[..12]
+            )
+        }
     };
     let over = |s: &mut Map| {
         if let Some(e) = val(&flags, &["--entrypoint"]) {

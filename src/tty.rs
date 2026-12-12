@@ -165,6 +165,10 @@ fn is_console(h: HANDLE) -> bool {
     !h.is_null() && h as isize != -1 && unsafe { GetConsoleMode(h, &mut m) } != 0
 }
 
+pub fn stdout_is_console() -> bool {
+    is_console(std_handle(STD_OUTPUT_HANDLE))
+}
+
 pub fn stdin_is_console() -> bool {
     is_console(std_handle(STD_INPUT_HANDLE))
 }

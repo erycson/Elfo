@@ -48,6 +48,8 @@ pub struct Resolved {
     pub files: Vec<PathBuf>,
     /// The merged model: `name`, `services`, `networks`, `volumes`.
     pub doc: Value,
+    /// The merged files as written (after interpolation), before they are normalized.
+    pub raw: Value,
     /// Enabled services, in file order.
     pub services: Vec<String>,
     /// Services a profile left out.
@@ -448,7 +450,11 @@ fn read_model(path: &Path, env: &Env) -> Result<Map, String> {
         std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
     };
     let doc = yaml::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let doc = interpolate(&doc, env).map_err(|e| format!("{}: {e}", path.display()))?;
+    let doc = if mode(NO_INTERPOLATE) {
+        doc
+    } else {
+        interpolate(&doc, env).map_err(|e| format!("{}: {e}", path.display()))?
+    };
     match doc {
         Value::Map(m) => Ok(m),
         _ => Err(format!(
@@ -633,14 +639,17 @@ impl Loader<'_> {
             model = merge_models(included, model);
         }
         // Paths of this file's services against this file's folder.
-        if let Some((_, Value::Map(services))) = model.iter_mut().find(|(k, _)| k == "services") {
-            for (_, s) in services.iter_mut() {
-                if let Value::Map(m) = s {
-                    absolutize(m, &base);
+        if !mode(NO_PATHS) {
+            if let Some((_, Value::Map(services))) = model.iter_mut().find(|(k, _)| k == "services")
+            {
+                for (_, s) in services.iter_mut() {
+                    if let Value::Map(m) = s {
+                        absolutize(m, &base);
+                    }
                 }
             }
+            absolutize_top(&mut model, &base);
         }
-        absolutize_top(&mut model, &base);
         self.extends(&mut model, path, depth)?;
         Ok(model)
     }
@@ -1017,6 +1026,23 @@ fn find_cycle(services: &[(String, Map)], path: &mut Vec<String>) -> Option<Vec<
     None
 }
 
+/// `config --no-interpolate`.
+pub const NO_INTERPOLATE: u8 = 1;
+/// `config --no-path-resolution`.
+pub const NO_PATHS: u8 = 2;
+/// `config --no-consistency`.
+pub const NO_CONSISTENCY: u8 = 4;
+
+static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_mode(bits: u8) {
+    MODE.store(bits, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn mode(bit: u8) -> bool {
+    MODE.load(std::sync::atomic::Ordering::SeqCst) & bit != 0
+}
+
 pub fn load(o: &Options) -> Result<Resolved, String> {
     let files = find_files(o)?;
     let first = files.first().ok_or("no configuration file provided")?;
@@ -1102,6 +1128,7 @@ pub fn load(o: &Options) -> Result<Resolved, String> {
         warnings: std::mem::take(&mut loader.warnings),
         ..Resolved::default()
     };
+    r.raw = Value::Map(model.clone());
     build(&mut r, model, o)?;
     Ok(r)
 }
@@ -1190,8 +1217,9 @@ fn build(r: &mut Resolved, model: Map, o: &Options) -> Result<(), String> {
             for (dep, opts) in std::mem::take(d) {
                 if enabled.contains(&dep) {
                     keep.push((dep, opts));
-                } else if truthy(opts.map().and_then(|m| get(m, "required")))
-                    || opts.map().and_then(|m| get(m, "required")).is_none()
+                } else if !mode(NO_CONSISTENCY)
+                    && (truthy(opts.map().and_then(|m| get(m, "required")))
+                        || opts.map().and_then(|m| get(m, "required")).is_none())
                 {
                     return Err(format!(
                         "service \"{n}\" depends on service \"{dep}\" which is undefined or disabled by profiles"
@@ -1204,7 +1232,7 @@ fn build(r: &mut Resolved, model: Map, o: &Options) -> Result<(), String> {
     for (n, s) in &services {
         if let Some(Value::Map(d)) = get(s, "depends_on") {
             for (dep, _) in d {
-                if !services.iter().any(|(x, _)| x == dep) {
+                if !mode(NO_CONSISTENCY) && !services.iter().any(|(x, _)| x == dep) {
                     return Err(format!(
                         "service \"{n}\" depends on undefined service \"{dep}\": invalid compose project"
                     ));
@@ -1216,7 +1244,9 @@ fn build(r: &mut Resolved, model: Map, o: &Options) -> Result<(), String> {
     // A cycle in `depends_on` (Docker: "dependency cycle detected: a -> b -> a").
     for (start, _) in &services {
         let mut path = vec![start.clone()];
-        if let Some(cycle) = find_cycle(&services, &mut path) {
+        if !mode(NO_CONSISTENCY)
+            && let Some(cycle) = find_cycle(&services, &mut path)
+        {
             return Err(format!("dependency cycle detected: {}", cycle.join(" -> ")));
         }
     }
@@ -1479,9 +1509,12 @@ fn names_of_volumes(
         };
         let Some(key) = named else { continue };
         let Some(i) = r.volumes.iter().position(|d| d.key == key) else {
-            return Err(format!(
-                "service \"{svc}\" refers to undefined volume {key}: invalid compose project"
-            ));
+            if !mode(NO_CONSISTENCY) {
+                return Err(format!(
+                    "service \"{svc}\" refers to undefined volume {key}: invalid compose project"
+                ));
+            }
+            continue;
         };
         r.volumes[i].used = true;
         let d = r.volumes[i].clone();
@@ -1556,6 +1589,14 @@ fn names_of_networks(svc: &str, s: &mut Map, r: &mut Resolved) -> Result<(), Str
                 r.networks.push(Decl {
                     key: "default".into(),
                     name: format!("{}_default", r.name),
+                    ..Decl::default()
+                });
+                r.networks.len() - 1
+            }
+            None if mode(NO_CONSISTENCY) => {
+                r.networks.push(Decl {
+                    key: key.clone(),
+                    name: format!("{}_{key}", r.name),
                     ..Decl::default()
                 });
                 r.networks.len() - 1

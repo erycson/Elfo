@@ -123,3 +123,52 @@ fn keys_without_effect_warn_and_unknown_keys_fail() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&ctx);
 }
+
+#[test]
+fn compose_global_and_config_flags_take_effect() {
+    let (home, ctx) = (folder("home-cfgflags"), folder("ctx-cfgflags"));
+    std::fs::write(
+        ctx.join("c.yml"),
+        "services:\n  web:\n    image: ${IMG:-bb}\n    volumes: [\"./data:/data\"]\n    networks: [front]\n  db:\n    image: bb\nnetworks:\n  front: {}\n  unused: {}\n",
+    )
+    .expect("write");
+    let f = ctx.join("c.yml");
+    let f = f.to_str().expect("utf8");
+    let out = |args: &[&str]| {
+        let o = elfo(&home, args);
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr),
+        )
+    };
+    let (ok, t) = out(&["compose", "-f", f, "config", "--no-interpolate"]);
+    assert!(ok && t.contains("${IMG:-bb}"), "{t}");
+    let (ok, t) = out(&["compose", "-f", f, "config", "--no-path-resolution"]);
+    assert!(ok && t.contains("./data:/data"), "{t}");
+    let (ok, t) = out(&["compose", "-f", f, "config"]);
+    assert!(ok && !t.contains("unused") && !t.contains("./data"), "{t}");
+    let (ok, t) = out(&["compose", "--all-resources", "-f", f, "config"]);
+    assert!(ok && t.contains("unused"), "{t}");
+    let (ok, t) = out(&["compose", "-f", f, "config", "--no-normalize"]);
+    assert!(ok && t.contains("- front"), "{t}");
+    let (ok, t) = out(&["compose", "-f", f, "config", "--resolve-image-digests"]);
+    assert!(!ok && t.contains("failed to resolve the digest"), "{t}");
+    let (ok, t) = out(&["compose", "--ansi", "sometimes", "-f", f, "config"]);
+    assert!(!ok && t.contains("invalid value for --ansi"), "{t}");
+    let (ok, t) = out(&["compose", "--parallel", "x", "-f", f, "config"]);
+    assert!(!ok && t.contains("--parallel"), "{t}");
+    // Without consistency checks a reference to a missing service does not fail.
+    std::fs::write(
+        ctx.join("d.yml"),
+        "services:\n  a:\n    image: bb\n    depends_on: [zz]\n",
+    )
+    .expect("write");
+    let d = ctx.join("d.yml");
+    let d = d.to_str().expect("utf8");
+    let (ok, _) = out(&["compose", "-f", d, "config"]);
+    assert!(!ok);
+    let (ok, t) = out(&["compose", "-f", d, "config", "--no-consistency"]);
+    assert!(ok, "{t}");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&ctx);
+}

@@ -50,7 +50,7 @@ pub fn meta(name: &str) -> Result<Meta, String> {
 }
 
 /// The digest the registry gave the image when it was pulled (none for built or loaded images).
-fn repo_digest(name: &str) -> Option<String> {
+pub fn repo_digest(name: &str) -> Option<String> {
     let d = fs::read_to_string(store::image_path(name).with_extension("digest")).ok()?;
     Some(d.trim().to_string())
 }

@@ -300,11 +300,18 @@ pub fn bind_address(h: &mut [u8], guest: u16, udp: bool) {
         .find(|p| p.guest == guest && p.udp == udp)
         .map(|p| p.ip.clone())
         .unwrap_or_default();
+    // A Windows `sockaddr_in` is family 2, a `sockaddr_in6` family 23 (28 bytes).
+    let v6 = h.len() >= 28 && h[0..2] == [23, 0];
     match (ip.parse::<std::net::IpAddr>(), h.len()) {
-        (Ok(std::net::IpAddr::V4(a)), 16..) if h[4..8] == [0; 4] => {
+        (Ok(std::net::IpAddr::V4(a)), 28..) if v6 && h[8..24] == [0; 16] => {
+            // A dual-stack socket takes an IPv4 address in its mapped form.
+            h[18..20].copy_from_slice(&[0xff, 0xff]);
+            h[20..24].copy_from_slice(&a.octets());
+        }
+        (Ok(std::net::IpAddr::V4(a)), 16..) if !v6 && h[4..8] == [0; 4] => {
             h[4..8].copy_from_slice(&a.octets())
         }
-        (Ok(std::net::IpAddr::V6(a)), 28..) if h[8..24] == [0; 16] => {
+        (Ok(std::net::IpAddr::V6(a)), 28..) if v6 && h[8..24] == [0; 16] => {
             h[8..24].copy_from_slice(&a.octets())
         }
         _ => {}
