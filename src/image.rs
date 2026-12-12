@@ -709,6 +709,10 @@ pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
     } else if m.health.is_none() {
         m.health.clone_from(&config.health);
     }
+    // `STOPSIGNAL` of the image, unless Compose chose another.
+    if m.stop_signal.is_none() && !config.stop_signal.is_empty() {
+        m.stop_signal = crate::compose::signal_number(&config.stop_signal).ok();
+    }
     // `VOLUME` of the image: an anonymous volume, unless something is already mounted there.
     for v in &config.volumes {
         if !m.volumes.iter().any(|x| x.guest == *v)
@@ -982,7 +986,52 @@ impl Image {
         for t in &m.tmpfs {
             files::seed(t, S_IFDIR | 0o1777, 0, 0, &[], None)?;
         }
+        for v in &volumes {
+            self.copy_up(v);
+        }
         files::mount_volumes(volumes)
+    }
+
+    /// An empty named or anonymous volume gets the image's content of its mount point (as Docker
+    /// does); bind mounts and read-only volumes are left alone.
+    fn copy_up(&self, v: &Volume) {
+        use std::io::Write;
+        let managed = v.host.starts_with(crate::store::home().join("volumes"))
+            || v.host.components().any(|c| c.as_os_str() == "anon");
+        if !managed || v.only_read || v.cache.is_some() {
+            return;
+        }
+        if crate::hostfs::create_dir_all(&v.host).is_err()
+            || crate::hostfs::read_dir(&v.host).is_ok_and(|d| !d.is_empty())
+        {
+            return;
+        }
+        let prefix = format!("{}/", v.guest.trim_end_matches('/'));
+        for e in &self.inputs {
+            let Some(rel) = e.path.strip_prefix(&prefix) else {
+                continue;
+            };
+            let target = v.host.join(rel);
+            match e.mode & S_IFMT {
+                S_IFDIR => {
+                    let _ = crate::hostfs::create_dir_all(&target);
+                }
+                S_IFREG => {
+                    if let Some(d) = target.parent() {
+                        let _ = crate::hostfs::create_dir_all(d);
+                    }
+                    if let Ok(mut f) = crate::hostfs::Open::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&target)
+                    {
+                        let _ = f.write_all(&e.data);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 

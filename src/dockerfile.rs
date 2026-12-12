@@ -429,6 +429,27 @@ impl Ignore {
     }
 }
 
+/// `COPY --parents` pivot: `a/./b/c` copies `b/c` below the destination. Returns the source without
+/// the marker and how many leading path segments are dropped (0 without a marker).
+fn parents_split(src: &str) -> (String, usize) {
+    match src.split_once("/./") {
+        Some((a, b)) => (
+            format!("{a}/{b}"),
+            a.split('/').filter(|x| !x.is_empty()).count(),
+        ),
+        None => (src.to_string(), 0),
+    }
+}
+
+/// The path below the destination for `--parents`: the hit without its dropped leading segments.
+fn parents_tail(rel: &str, skip: usize) -> String {
+    rel.split('/')
+        .filter(|x| !x.is_empty())
+        .skip(skip)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn is_executable(data: &[u8]) -> bool {
     data.starts_with(b"#!") || data.starts_with(b"\x7fELF")
 }
@@ -1000,9 +1021,13 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 let mut words = split_words(&ex);
                 let (mut from, mut owner, mut chmod) = (None, None, None);
                 let mut exclude: Vec<String> = Vec::new();
+                let mut parents = false;
                 let mut flag_error = None;
                 words.retain(|x| {
-                    if let Some(v) = x.strip_prefix("--from=") {
+                    if x == "--parents" || x == "--parents=true" {
+                        parents = true;
+                        false
+                    } else if let Some(v) = x.strip_prefix("--from=") {
                         from = Some(v.to_string());
                         false
                     } else if let Some(v) = x.strip_prefix("--chown=") {
@@ -1112,8 +1137,14 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                         },
                     };
                     for s in &words {
-                        let name = s.rsplit('/').next().unwrap_or(s);
-                        let target = if dest_dir {
+                        let (s, skip) = parents_split(s);
+                        let s = &s;
+                        let name = if parents {
+                            parents_tail(s, skip)
+                        } else {
+                            s.rsplit('/').next().unwrap_or(s).to_string()
+                        };
+                        let target = if dest_dir || parents {
                             format!("{}/{name}", dest.trim_end_matches('/'))
                         } else {
                             dest.clone()
@@ -1159,7 +1190,8 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                             put(&mut e.nodes, &target, S_IFREG | 0o600, u, g, data);
                             continue;
                         }
-                        let hits = list_with_glob(p.context, s);
+                        let (clean, skip) = parents_split(s);
+                        let hits = list_with_glob(p.context, &clean);
                         if hits.is_empty() {
                             return Err(ctx(format!("{s}: does not exist in the context")));
                         }
@@ -1170,7 +1202,13 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                             let origin: PathBuf = p.context.join(&rel);
                             let name = rel.rsplit('/').next().unwrap_or(&rel);
                             let is_folder = origin.is_dir();
-                            let target = if dest_dir && !is_folder {
+                            let target = if parents {
+                                format!(
+                                    "{}/{}",
+                                    dest.trim_end_matches('/'),
+                                    parents_tail(&rel, skip)
+                                )
+                            } else if dest_dir && !is_folder {
                                 format!("{}/{name}", dest.trim_end_matches('/'))
                             } else {
                                 dest.clone()
@@ -1388,5 +1426,39 @@ mod tests {
         };
         assert_eq!(found("/app/a.txt").unwrap(), b"hi");
         assert_eq!(found("/data/b.txt").unwrap(), b"b");
+    }
+
+    #[test]
+    fn copy_parents_keeps_the_path() {
+        let dir = std::env::temp_dir().join(format!("elfo-par-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/c.txt"), "c").unwrap();
+        let text = "FROM scratch
+COPY --parents a/b/c.txt /x/
+COPY --parents a/./b/c.txt /y/
+STOPSIGNAL SIGINT
+";
+        let p = Request {
+            text,
+            context: &dir,
+            args: vec![],
+            target: None,
+            labels: vec![],
+            pull: false,
+            secrets: vec![],
+            contexts: vec![],
+        };
+        let tar = build(&p, Some("t:2")).unwrap();
+        let img = image::read_bytes(&tar).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let has = |c: &str| img.inputs.iter().any(|n| n.path == c);
+        assert!(
+            has("/x/a/b/c.txt"),
+            "{:?}",
+            img.inputs.iter().map(|n| &n.path).collect::<Vec<_>>()
+        );
+        assert!(has("/y/b/c.txt"));
+        let m = image::effective(&img.config, None);
+        assert_eq!(m.stop_signal, Some(2));
     }
 }

@@ -316,3 +316,80 @@ fn lifecycle_events_like_docker() {
     }
     ok(&home, &["rm", "-f", "w2"]);
 }
+
+#[test]
+fn named_volume_gets_image_content_first_time() {
+    if !fixture("alpine/busybox").is_file() {
+        return;
+    }
+    let home = folder("home-copyup");
+    let ctx = folder("ctx-copyup");
+    let mut tries = 0;
+    while let Err(e) = std::fs::copy(fixture("alpine/busybox"), ctx.join("busybox")) {
+        tries += 1;
+        assert!(tries < 50, "copy: {e}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::fs::write(ctx.join("seed.txt"), "from-image").expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY seed.txt /data/seed.txt\nVOLUME /data\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "cu:1", ctx.to_str().expect("utf8")]);
+    ok(&home, &["volume", "create", "v1"]);
+    let a = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "v1:/data",
+            "cu:1",
+            "cat",
+            "/data/seed.txt",
+        ],
+    );
+    assert_eq!(a.trim(), "from-image");
+    // The content is now the volume's: a change survives and the image does not overwrite it.
+    ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "v1:/data",
+            "cu:1",
+            "sh",
+            "-c",
+            "echo mine > /data/seed.txt",
+        ],
+    );
+    let b = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "v1:/data",
+            "cu:1",
+            "cat",
+            "/data/seed.txt",
+        ],
+    );
+    assert_eq!(b.trim(), "mine");
+    // Anonymous volume of `VOLUME` also starts with the image's content.
+    let c = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--name",
+            "an",
+            "cu:1",
+            "cat",
+            "/data/seed.txt",
+        ],
+    );
+    assert_eq!(c.trim(), "from-image");
+}

@@ -92,7 +92,7 @@ Volumes, networks, system
 - [x] FROM (stages, --platform), RUN, CMD, ENTRYPOINT, COPY, ADD (local), ENV, ARG, LABEL, EXPOSE,
       VOLUME, USER, WORKDIR, SHELL, STOPSIGNAL, HEALTHCHECK, multi-stage
 - [x] ADD URL / git, COPY --chown/--chmod/--link/--exclude, RUN --mount, heredocs, predefined ARGs (TARGETARCH, ...)
-- [ ] ONBUILD effect, `.dockerignore` completeness, parser directives, `COPY --parents`, effective STOPSIGNAL (see "Open items")
+- [x] ONBUILD effect, `.dockerignore` (negations, `**`), parser directives, `COPY --parents`, effective STOPSIGNAL, copy-up of image content into new volumes
 
 ## Differences from Docker (by design)
 
@@ -108,5 +108,4 @@ Volumes, networks, system
 
 ## Open items
 
-- Dockerfile: `ONBUILD` effect, `.dockerignore` completeness (negations, `**`), parser directives, `COPY --parents`, `STOPSIGNAL` taking effect at stop, copy-up of image content into a new named volume.
 - Audit of every `run`/`create` flag against `docker run --help`.
