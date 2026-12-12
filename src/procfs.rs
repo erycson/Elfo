@@ -123,6 +123,9 @@ fn is_thread(t: &str) -> bool {
 
 /// Looks up the /proc node for the guest path.
 pub fn lookup(guest: &str) -> Option<Entry> {
+    if guest == "/sys/fs/cgroup" || guest.starts_with("/sys/fs/cgroup/") {
+        return cgroup(guest.strip_prefix("/sys/fs/cgroup")?.trim_matches('/'));
+    }
     let p = parts(guest)?;
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
@@ -209,6 +212,10 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
         "maps",
         "mountinfo",
         "mounts",
+        "limits",
+        "oom_adj",
+        "oom_score",
+        "oom_score_adj",
         "root",
         "stat",
         "status",
@@ -258,6 +265,24 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         ["cwd"] => Entry::Link(files::ops::cwd()),
         ["root"] => Entry::Link("/".into()),
         ["mounts"] => Entry::File(mounts().into_bytes()),
+        ["limits"] => Entry::File(crate::limits::limits_text().into_bytes()),
+        ["oom_score_adj"] => {
+            Entry::File(format!("{}\n", crate::limits::oom_score_adj()).into_bytes())
+        }
+        ["oom_adj"] => {
+            let a = crate::limits::oom_score_adj();
+            let legacy = if a == -1000 { -17 } else { a * 17 / 1000 };
+            Entry::File(format!("{legacy}\n").into_bytes())
+        }
+        ["oom_score"] => {
+            let used = memory().map_or(0, |(rss, _)| rss);
+            let total = crate::limits::num("memory")
+                .filter(|m| *m > 0)
+                .map_or(0, |m| m as u64);
+            let base = (used * 1000).checked_div(total).unwrap_or(0);
+            let score = (base as i64 + crate::limits::oom_score_adj()).clamp(0, 1000);
+            Entry::File(format!("{score}\n").into_bytes())
+        }
         ["fd"] => Entry::Dir(
             files::fd_numbers()
                 .into_iter()
@@ -277,6 +302,169 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         }
         _ => return None,
     })
+}
+
+/// Files of /sys/fs/cgroup (cgroup v2 of the container), from the limits table.
+fn cgroup(rest: &str) -> Option<Entry> {
+    let l = crate::limits::all();
+    let n = |k: &str| l.get(k).and_then(|v| v.parse::<i64>().ok());
+    let max = |v: Option<i64>| {
+        v.filter(|x| *x > 0)
+            .map_or("max".to_string(), |x| x.to_string())
+    };
+    let files = [
+        "cgroup.controllers",
+        "cgroup.procs",
+        "cgroup.type",
+        "cpu.max",
+        "cpu.weight",
+        "cpuset.cpus",
+        "cpuset.cpus.effective",
+        "cpuset.mems",
+        "cpuset.mems.effective",
+        "io.max",
+        "io.weight",
+        "memory.current",
+        "memory.events",
+        "memory.high",
+        "memory.low",
+        "memory.max",
+        "memory.oom.group",
+        "memory.swap.max",
+        "pids.current",
+        "pids.max",
+    ];
+    if rest.is_empty() {
+        return Some(Entry::Dir(
+            files.iter().map(|f| ((*f).to_string(), DT_REG)).collect(),
+        ));
+    }
+    let procs = processors();
+    let text = match rest {
+        "cgroup.controllers" => "cpuset cpu io memory pids\n".to_string(),
+        "cgroup.procs" => crate::tree::pids()
+            .iter()
+            .map(|p| format!("{}\n", crate::tree::virt(*p)))
+            .collect(),
+        "cgroup.type" => "domain\n".into(),
+        "cpu.max" => match n("cpu_rate") {
+            Some(r) => format!("{} 100000\n", r * procs as i64 * 100_000 / 10_000),
+            None => "max 100000\n".into(),
+        },
+        "cpu.weight" => {
+            // Docker's conversion of cpu-shares (2..262144) to the v2 weight (1..10000).
+            let shares = n("cpu_shares").unwrap_or(1024);
+            format!("{}\n", 1 + ((shares - 2).max(0) * 9999) / 262_142)
+        }
+        "cpuset.cpus" | "cpuset.cpus.effective" => {
+            let mask = n("cpuset").map_or(u64::MAX >> (64 - procs), |m| m as u64);
+            format!("{}\n", mask_text(mask, procs))
+        }
+        "cpuset.mems" | "cpuset.mems.effective" => {
+            format!("{}\n", l.get("cpuset_mems").map_or("0", String::as_str))
+        }
+        "io.max" => io_max(&l),
+        "io.weight" => {
+            let mut t = format!(
+                "default {}\n",
+                n("blkio_weight").filter(|w| *w > 0).unwrap_or(100)
+            );
+            for (i, d) in list_of(&l, "blkio_weight_device").iter().enumerate() {
+                if let Some((_, w)) = d.rsplit_once(':') {
+                    t.push_str(&format!("8:{} {w}\n", i * 16));
+                }
+            }
+            t
+        }
+        "memory.current" => format!("{}\n", memory().map_or(0, |(rss, _)| rss)),
+        "memory.events" => "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n".into(),
+        "memory.high" => "max\n".into(),
+        "memory.low" => format!("{}\n", n("reservation").unwrap_or(0)),
+        "memory.max" => format!("{}\n", max(n("memory"))),
+        "memory.oom.group" => "0\n".into(),
+        "memory.swap.max" => match (n("memswap"), n("memory")) {
+            (Some(-1), _) => "max\n".into(),
+            (Some(s), Some(m)) if s > 0 => format!("{}\n", s - m),
+            // Docker's default: as much swap as memory.
+            (_, Some(m)) if m > 0 => format!("{m}\n"),
+            _ => "max\n".into(),
+        },
+        "pids.current" => format!("{}\n", crate::tree::pids().len()),
+        "pids.max" => format!("{}\n", max(n("pids"))),
+        _ => return None,
+    };
+    Some(Entry::File(text.into_bytes()))
+}
+
+fn list_of(l: &std::collections::BTreeMap<String, String>, key: &str) -> Vec<String> {
+    l.get(key)
+        .map(|v| {
+            v.split(';')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `io.max`: one line per device with its rates (`max` where there is no limit).
+fn io_max(l: &std::collections::BTreeMap<String, String>) -> String {
+    let mut devs: Vec<String> = Vec::new();
+    let keys = ["read_bps", "write_bps", "read_iops", "write_iops"];
+    for k in keys {
+        for d in list_of(l, k) {
+            if let Some((p, _)) = d.rsplit_once(':')
+                && !devs.iter().any(|x| x == p)
+            {
+                devs.push(p.to_string());
+            }
+        }
+    }
+    let mut t = String::new();
+    for (i, d) in devs.iter().enumerate() {
+        let rate = |k: &str| {
+            list_of(l, k)
+                .iter()
+                .find_map(|x| x.strip_prefix(&format!("{d}:")).map(String::from))
+                .unwrap_or_else(|| "max".into())
+        };
+        t.push_str(&format!(
+            "8:{} rbps={} wbps={} riops={} wiops={}\n",
+            i * 16,
+            rate("read_bps"),
+            rate("write_bps"),
+            rate("read_iops"),
+            rate("write_iops")
+        ));
+    }
+    t
+}
+
+/// `0-3,5` for a processor mask.
+fn mask_text(mask: u64, n: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if mask >> i & 1 == 1 {
+            let a = i;
+            while i + 1 < n && mask >> (i + 1) & 1 == 1 {
+                i += 1;
+            }
+            out.push(if a == i {
+                a.to_string()
+            } else {
+                format!("{a}-{i}")
+            });
+        }
+        i += 1;
+    }
+    out.join(",")
+}
+
+fn processors() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(64)
 }
 
 /// Process name as Linux shows it in comm: the first 15 bytes of the name.

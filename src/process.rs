@@ -162,6 +162,12 @@ fn clone_process(
     if flags & CLONE_THREAD != 0 {
         return -ENOSYS;
     }
+    // RLIMIT_NPROC (ulimits, pids_limit): no more processes than the limit.
+    if crate::limits::nproc() != crate::limits::INFINITY
+        && crate::tree::pids().len() as u64 >= crate::limits::nproc()
+    {
+        return -crate::sys::errno::EAGAIN;
+    }
     // The child has only this thread: no other can be holding a loader lock.
     threads::for_world();
     // In the AppContainer the child needs its own channel to the file broker.

@@ -21,6 +21,7 @@ mod image;
 mod images;
 mod json;
 mod layer;
+mod limits;
 mod loader;
 mod mem;
 mod mm;
@@ -372,7 +373,9 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     // The manifest limits apply through the Job Object.
     // SAFETY: there is still only one thread, before any loader work.
     unsafe {
-        if let Some(b) = compose.as_ref().and_then(|c| c.memory) {
+        if let Some(c) = compose.as_ref()
+            && let Some(b) = sandbox::memory_of(c.memory, c.limits.num("memswap"))
+        {
             env::set_var(sandbox::VAR_MEMORY, b.to_string());
         }
         if let Some(n) = compose.as_ref().and_then(|c| c.processes) {

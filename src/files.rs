@@ -41,8 +41,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
-/// Same as the reported `RLIMIT_NOFILE`.
-const MAX_FDS: usize = 1024;
+/// Descriptor table size: the `RLIMIT_NOFILE` soft limit (ulimits), at most this many.
+fn max_fds() -> usize {
+    crate::limits::nofile().min(1 << 20)
+}
 
 const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
@@ -717,7 +719,10 @@ fn io_errno(e: &io::Error) -> i64 {
 
 /// true if the guest path is in /proc (virtual).
 fn is_proc(guest: &str) -> bool {
-    guest == "/proc" || guest.starts_with("/proc/")
+    guest == "/proc"
+        || guest.starts_with("/proc/")
+        || guest == "/sys/fs/cgroup"
+        || guest.starts_with("/sys/fs/cgroup/")
 }
 
 /// Stable identity of a file (st_ino): FNV-1a hash of the host path, never zero.
@@ -1126,7 +1131,7 @@ fn install(fds: &mut Vec<Option<Fd>>, entry: Fd) -> i64 {
         fds[i] = Some(entry);
         return i as i64;
     }
-    if fds.len() < MAX_FDS {
+    if fds.len() < max_fds() {
         fds.push(Some(entry));
         return (fds.len() - 1) as i64;
     }
@@ -1671,7 +1676,37 @@ pub fn write(fd: u64, data: &[u8]) -> i64 {
     r
 }
 
+/// Size limits of a write to a RAM file (outside the table lock: /dev/shm adds up the others).
+fn ram_gate(fd: u64, off: Option<u64>, len: usize) -> Result<(), i64> {
+    let info = with_fd(fd, |e| match e {
+        Fd::Ram {
+            node,
+            pos,
+            append,
+            name,
+            ..
+        } => {
+            let at = off.unwrap_or_else(|| {
+                if *append {
+                    node.size()
+                } else {
+                    *pos.lock().expect("no error")
+                }
+            });
+            Some((name.clone(), at, node.size()))
+        }
+        _ => None,
+    });
+    match info {
+        Ok(Some((name, at, size))) => check_size(&name, at + len as u64, size),
+        _ => Ok(()),
+    }
+}
+
 fn write_fd(fd: u64, data: &[u8]) -> i64 {
+    if let Err(e) = ram_gate(fd, None, data.len()) {
+        return e;
+    }
     if let Some(o) = object(fd) {
         return o.write(data);
     }
@@ -1688,10 +1723,15 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
             append,
             writable: true,
             ..
-        } => match write_in_cache(f, name, *append, None, data) {
-            Some(r) => r.map_or_else(|e| io_errno(&e), |n| n as i64),
-            None => f.write(data).map_or_else(|e| io_errno(&e), |n| n as i64),
-        },
+        } => {
+            if let Err(e) = disk_gate(f, *append, None, data.len()) {
+                return e;
+            }
+            match write_in_cache(f, name, *append, None, data) {
+                Some(r) => r.map_or_else(|e| io_errno(&e), |n| n as i64),
+                None => f.write(data).map_or_else(|e| io_errno(&e), |n| n as i64),
+            }
+        }
         Fd::Ram {
             node,
             pos,
@@ -1703,6 +1743,7 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
             if *append {
                 *p = node.size();
             }
+            crate::limits::throttle(data.len() as u64);
             let n = match node.write_at(*p, data) {
                 Ok(n) => n,
                 Err(e) => return e,
@@ -1711,6 +1752,20 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
             n as i64
         }
         Fd::Dev { dev, .. } => write_device(*dev, data.len()).map_or_else(|e| e, |n| n as i64),
+        Fd::Mem { name, .. } if name.ends_with("/oom_score_adj") || name.ends_with("/oom_adj") => {
+            let text = String::from_utf8_lossy(data);
+            let Ok(mut v) = text.trim().parse::<i64>() else {
+                return -EINVAL;
+            };
+            if name.ends_with("/oom_adj") {
+                // Legacy scale: -17..15 maps to -1000..1000.
+                v = if v == -17 { -1000 } else { v * 1000 / 17 };
+            }
+            match crate::limits::set_oom_score_adj(v) {
+                Ok(()) => data.len() as i64,
+                Err(e) => -e,
+            }
+        }
         _ => -EBADF,
     })
     .unwrap_or_else(|e| e)
@@ -1726,6 +1781,7 @@ pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
 }
 
 fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
+    ram_gate(fd, Some(off), data.len())?;
     with_fd(fd, |entry| match entry {
         Fd::File {
             f,
@@ -1734,6 +1790,7 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
             append,
             ..
         } => {
+            disk_gate(f, *append, Some(off), data.len())?;
             if let Some(r) = write_in_cache(f, name, *append, (!*append).then_some(off), data) {
                 return r.map_err(|e| io_errno(&e));
             }
@@ -1752,7 +1809,10 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
             node,
             writable: true,
             ..
-        } => node.write_at(off, data),
+        } => {
+            crate::limits::throttle(data.len() as u64);
+            node.write_at(off, data)
+        }
         Fd::Dev { dev, .. } => write_device(*dev, data.len()),
         _ => Err(-EBADF),
     })?
@@ -1938,6 +1998,51 @@ pub fn tmpfs_prefixes() -> Vec<String> {
     with(|t| t.tmpfs.clone())
 }
 
+/// Bytes in use under /dev/shm (RAM files).
+fn shm_used() -> u64 {
+    with(|t| {
+        t.ram
+            .paths("/dev/shm/")
+            .iter()
+            .filter_map(|k| match t.ram.get(k) {
+                Some(RamEntry::File(n)) => Some(n.size()),
+                _ => None,
+            })
+            .sum()
+    })
+}
+
+/// A write that ends at `end` in a file now `current` bytes long: `RLIMIT_FSIZE` and the
+/// size of /dev/shm (`shm_size`) apply.
+fn check_size(name: &str, end: u64, current: u64) -> Result<(), i64> {
+    if end > crate::limits::fsize() {
+        return Err(-EFBIG);
+    }
+    if name.starts_with("/dev/shm/") && end > current {
+        let growth = end - current;
+        if shm_used().saturating_add(growth) > crate::limits::shm_size() {
+            return Err(-ENOSPC);
+        }
+    }
+    Ok(())
+}
+
+/// Limits of a write to a host file: `RLIMIT_FSIZE`, then the I/O rate.
+fn disk_gate(f: &mut File, append: bool, off: Option<u64>, len: usize) -> Result<(), i64> {
+    if crate::limits::fsize() != crate::limits::INFINITY {
+        let at = match off {
+            Some(o) => o,
+            None if append => f.metadata().map_or(0, |m| m.len()),
+            None => f.stream_position().unwrap_or(0),
+        };
+        if at + len as u64 > crate::limits::fsize() {
+            return Err(-EFBIG);
+        }
+    }
+    crate::limits::throttle(len as u64);
+    Ok(())
+}
+
 /// Metadata of a /proc node. A link follows the target; a descriptor uses the descriptor itself.
 fn stat_proc(guest: &str) -> Result<Stat, i64> {
     let ino = ident(Path::new(guest));
@@ -1968,7 +2073,8 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
     let name = name_guest(guest);
     match procfs::lookup(guest) {
         Some(procfs::Entry::File(data)) => {
-            if flags & O_ACCMODE != 0 {
+            let settable = name.ends_with("/oom_score_adj") || name.ends_with("/oom_adj");
+            if flags & O_ACCMODE != 0 && !settable {
                 return -EACCES;
             }
             with(|t| install(&mut t.fds, Fd::Mem { data, pos: 0, name }))
@@ -2578,7 +2684,7 @@ pub fn dup(fd: u64, min: u64) -> i64 {
             return i as i64;
         }
         let i = min.max(t.fds.len());
-        if i >= MAX_FDS {
+        if i >= max_fds() {
             return -EMFILE;
         }
         t.fds.resize_with(i, || None);
@@ -2599,7 +2705,7 @@ pub fn dup2(old: u64, new: u64) -> i64 {
             _ => return -EBADF,
         };
         let n = new as usize;
-        if n >= MAX_FDS {
+        if n >= max_fds() {
             return -EBADF;
         }
         if t.fds.len() <= n {

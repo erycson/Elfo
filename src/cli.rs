@@ -95,30 +95,14 @@ fn restart(v: &str) -> String {
     v.to_string()
 }
 
-const WITHOUT_EFFECT: [&str; 35] = [
+const WITHOUT_EFFECT: [&str; 19] = [
     "--ip",
     "--ip6",
     "--link-local-ip",
     "--volume-driver",
     "--annotation",
-    "--blkio-weight-device",
-    "--cpu-rt-period",
-    "--cpu-rt-runtime",
     "--device-cgroup-rule",
-    "--device-read-bps",
-    "--device-read-iops",
-    "--device-write-bps",
-    "--device-write-iops",
-    "--io-maxbandwidth",
-    "--io-maxiops",
-    "--kernel-memory",
     "--storage-opt",
-    "--cpuset-mems",
-    "--memory-swap",
-    "--memory-swappiness",
-    "--memory-reservation",
-    "--oom-score-adj",
-    "--blkio-weight",
     "--device",
     "--ipc",
     "--pid",
@@ -133,9 +117,8 @@ const WITHOUT_EFFECT: [&str; 35] = [
     "--platform",
 ];
 
-const WITHOUT_EFFECT_FLAGS: [&str; 6] = [
+const WITHOUT_EFFECT_FLAGS: [&str; 5] = [
     "--use-api-socket",
-    "--oom-kill-disable",
     "--sig-proxy",
     "--no-healthcheck-ignored",
     "--publish-all-ignored",
@@ -236,6 +219,9 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 "--privileged" => {
                     svc.insert("privileged".into(), json!(true));
                 }
+                "--oom-kill-disable" => {
+                    svc.insert("oom_kill_disable".into(), json!(true));
+                }
                 "--no-healthcheck" => health.off = true,
                 "-P" | "--publish-all" => {
                     warnings.push("-P: image ports are not published automatically".into());
@@ -318,6 +304,68 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 let m = svc.entry("ulimits").or_insert_with(|| json!({}));
                 if let Some((k, lim)) = v.split_once('=') {
                     m[k] = json!(lim);
+                }
+            }
+            "--memory-swap" => {
+                svc.insert("memswap_limit".into(), json!(value(&mut inline)?));
+            }
+            "--memory-reservation" => {
+                svc.insert("mem_reservation".into(), json!(value(&mut inline)?));
+            }
+            "--memory-swappiness" => {
+                svc.insert("mem_swappiness".into(), json!(value(&mut inline)?));
+            }
+            "--oom-score-adj" => {
+                svc.insert("oom_score_adj".into(), json!(value(&mut inline)?));
+            }
+            "--kernel-memory" => {
+                svc.insert("kernel_memory".into(), json!(value(&mut inline)?));
+            }
+            "--cpuset-mems" => {
+                svc.insert("cpuset_mems".into(), json!(value(&mut inline)?));
+            }
+            "--cpu-rt-period" => {
+                svc.insert("cpu_rt_period".into(), json!(value(&mut inline)?));
+            }
+            "--cpu-rt-runtime" => {
+                svc.insert("cpu_rt_runtime".into(), json!(value(&mut inline)?));
+            }
+            "--io-maxbandwidth" => {
+                svc.insert("io_max_bandwidth".into(), json!(value(&mut inline)?));
+            }
+            "--io-maxiops" => {
+                svc.insert("io_max_iops".into(), json!(value(&mut inline)?));
+            }
+            "--blkio-weight" => {
+                let v = value(&mut inline)?;
+                svc.entry("blkio_config").or_insert_with(|| json!({}))["weight"] = json!(v);
+            }
+            "--blkio-weight-device"
+            | "--device-read-bps"
+            | "--device-write-bps"
+            | "--device-read-iops"
+            | "--device-write-iops" => {
+                let v = value(&mut inline)?;
+                let (key, field) = match flag.as_str() {
+                    "--blkio-weight-device" => ("weight_device", "weight"),
+                    "--device-read-bps" => ("device_read_bps", "rate"),
+                    "--device-write-bps" => ("device_write_bps", "rate"),
+                    "--device-read-iops" => ("device_read_iops", "rate"),
+                    _ => ("device_write_iops", "rate"),
+                };
+                let Some((path, rate)) = v.rsplit_once(':') else {
+                    return Err(format!(
+                        "invalid argument \"{v}\" for \"{flag}\" flag: bad format: expected PATH:RATE"
+                    ));
+                };
+                let e = svc.entry("blkio_config").or_insert_with(|| json!({}));
+                let list = e
+                    .as_object_mut()
+                    .expect("object")
+                    .entry(key)
+                    .or_insert_with(|| json!([]));
+                if let Some(a) = list.as_array_mut() {
+                    a.push(json!({"path": path, field: rate}));
                 }
             }
             "--shm-size" => {

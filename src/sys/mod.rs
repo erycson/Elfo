@@ -135,6 +135,7 @@ const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_PRCTL: u64 = 157;
 const SYS_ACCESS: u64 = 21;
 const SYS_GETRLIMIT: u64 = 97;
+const SYS_SETRLIMIT: u64 = 160;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_EXIT_GROUP: u64 = 231;
@@ -515,6 +516,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_ARCH_PRCTL => proc::arch_prctl(a[0], a[1]),
         SYS_PRCTL => proc::prctl(a[0], a[1]),
         SYS_GETRLIMIT => proc::getrlimit(a[0], a[1]),
+        SYS_SETRLIMIT => proc::setrlimit(a[0], a[1]),
         SYS_PRLIMIT64 => proc::prlimit64(a[1], a[2], a[3]),
         SYS_ACCESS => fs::faccessat(AT_FDCWD, a[0], a[1], 0),
         SYS_SET_TID_ADDRESS => threads::set_tid_address(a[0]),

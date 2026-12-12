@@ -1,6 +1,6 @@
 //! Process/thread syscalls and the minimum terminal support musl requires.
 
-use super::errno::{EFAULT, EINVAL, EPERM};
+use super::errno::{EFAULT, EINVAL};
 use crate::fsemu;
 use crate::mem;
 
@@ -9,8 +9,6 @@ use crate::threads;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-const RLIMIT_NOFILE: u64 = 7;
-const RLIMIT_STACK: u64 = 3;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes,
 };
@@ -39,22 +37,15 @@ pub fn prctl(option: u64, arg: u64) -> i64 {
     }
 }
 
-/// Simulated resource limits: 8 MB stack, nofile of 1024 and the rest unlimited.
-fn limit_of(resource: u64) -> (u64, u64) {
-    const RLIM_INFINITY: u64 = u64::MAX;
-    match resource {
-        RLIMIT_STACK => (8 << 20, RLIM_INFINITY),
-        RLIMIT_NOFILE => (1024, 1024),
-        _ => (RLIM_INFINITY, RLIM_INFINITY),
-    }
-}
-
 /// getrlimit(resource, rlim): writes {cur, max} to the guest.
 pub fn getrlimit(resource: u64, buf: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    let (cur, max) = limit_of(resource);
+    if resource >= 16 {
+        return -EINVAL;
+    }
+    let (cur, max) = crate::limits::rlimit(resource);
     // SAFETY: buf points to a 16-byte struct rlimit in the guest.
     let dst = unsafe { mem::slice_mut(buf, 16) };
     dst[0..8].copy_from_slice(&cur.to_le_bytes());
@@ -62,15 +53,36 @@ pub fn getrlimit(resource: u64, buf: u64) -> i64 {
     0
 }
 
-/// prlimit64(resource, new, old): querying works; changing limits is not supported.
+/// setrlimit(resource, rlim): only root raises the hard limit.
+pub fn setrlimit(resource: u64, buf: u64) -> i64 {
+    if buf == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: buf points to a 16-byte struct rlimit in the guest.
+    let src = unsafe { mem::slice_mut(buf, 16) };
+    let soft = u64::from_le_bytes(src[0..8].try_into().expect("8 bytes"));
+    let hard = u64::from_le_bytes(src[8..16].try_into().expect("8 bytes"));
+    match crate::limits::set_rlimit(resource, soft, hard, crate::cred::root()) {
+        Ok(()) => 0,
+        Err(e) => -e,
+    }
+}
+
+/// prlimit64(pid, resource, new, old): the limits of this process (pid 0 or its own).
 pub fn prlimit64(resource: u64, new: u64, old: u64) -> i64 {
+    if resource >= 16 {
+        return -EINVAL;
+    }
+    if old != 0 {
+        let r = getrlimit(resource, old);
+        if r != 0 {
+            return r;
+        }
+    }
     if new != 0 {
-        return -EPERM;
+        return setrlimit(resource, new);
     }
-    if old == 0 {
-        return 0;
-    }
-    getrlimit(resource, old)
+    0
 }
 
 pub fn getpid() -> i64 {

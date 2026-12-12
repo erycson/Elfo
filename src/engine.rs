@@ -532,11 +532,15 @@ pub fn update(args: &[String]) -> i32 {
             "--pids-limit",
             "--cpus",
             "--cpu-shares",
+            "-c",
             "--memory-swap",
             "--memory-reservation",
+            "--kernel-memory",
             "--blkio-weight",
             "--cpu-period",
             "--cpu-quota",
+            "--cpu-rt-period",
+            "--cpu-rt-runtime",
             "--cpuset-cpus",
             "--cpuset-mems",
         ],
@@ -551,22 +555,59 @@ pub fn update(args: &[String]) -> i32 {
         let svc = &mut doc["services"]["app"];
         for (k, v) in &flags {
             let Some(v) = v else { continue };
-            match k.as_str() {
-                "--restart" => svc["restart"] = json!(v),
-                "-m" | "--memory" => svc["mem_limit"] = json!(v),
-                "--pids-limit" => svc["pids_limit"] = json!(v),
-                "--cpus" => svc["cpus"] = json!(v),
-                _ => {}
-            }
+            let key = match k.as_str() {
+                "--restart" => "restart",
+                "-m" | "--memory" => "mem_limit",
+                "--pids-limit" => "pids_limit",
+                "--cpus" => "cpus",
+                "-c" | "--cpu-shares" => "cpu_shares",
+                "--memory-swap" => "memswap_limit",
+                "--memory-reservation" => "mem_reservation",
+                "--kernel-memory" => "kernel_memory",
+                "--cpu-period" => "cpu_period",
+                "--cpu-quota" => "cpu_quota",
+                "--cpu-rt-period" => "cpu_rt_period",
+                "--cpu-rt-runtime" => "cpu_rt_runtime",
+                "--cpuset-cpus" => "cpuset",
+                "--cpuset-mems" => "cpuset_mems",
+                "--blkio-weight" => {
+                    svc["blkio_config"]["weight"] = json!(v);
+                    continue;
+                }
+                _ => continue,
+            };
+            svc[key] = json!(v);
         }
-        std::fs::write(
-            &file,
-            serde_json::to_string_pretty(&doc).unwrap_or_default(),
-        )
-        .map_err(|e| e.to_string())?;
+        // The new file must be a valid container, with the errors Docker gives for the limits.
+        let new_text = serde_json::to_string_pretty(&doc).unwrap_or_default();
+        let manifest = crate::compose::parse(&new_text)?;
+        std::fs::write(&file, new_text).map_err(|e| e.to_string())?;
+        if let Some(pid) = c::running(&r) {
+            apply_live(pid, &manifest)?;
+        }
         crate::resources::container_event(&r, "update");
         Ok(())
     })
+}
+
+/// A running container takes the new limits at once: the Job Object, and the table the
+/// guest reads (/proc, /sys/fs/cgroup, getrlimit) through a file in its control folder.
+fn apply_live(pid: u32, m: &crate::compose::Manifest) -> Result<(), String> {
+    let memory = crate::sandbox::memory_of(m.memory, m.limits.num("memswap"));
+    let l = crate::sandbox::JobLimits {
+        memory: memory.filter(|b| *b > 0).map(|b| b as usize),
+        processes: m.processes.unwrap_or(256),
+        cpuset: m.cpuset.map(|c| c as usize),
+        rate: m.cpu_rate,
+        weight: m.cpu_weight,
+    };
+    // A container started in Job mode, or by an older loader, may have no named Job.
+    let _ = crate::sandbox::update_job(pid, &l);
+    if let Some(dir) = status::get(pid, "ctl_dir") {
+        let p = PathBuf::from(dir).join(format!("elfo-limits-{pid}"));
+        std::fs::write(p, crate::limits::encode(&m.limits.kv)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 // ---- ps / inspect / logs -------------------------------------------------------------------
@@ -909,6 +950,17 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
             a.push(entry);
         }
     }
+    let mut host = json!({
+        "RestartPolicy": {"Name": reg.get("restart").cloned().unwrap_or_else(|| "no".into())},
+        "AutoRemove": spec.get("rm").is_some_and(|r| r == "1"),
+        "PortBindings": bindings,
+    });
+    if let (Some(h), Some(r)) = (
+        host.as_object_mut(),
+        resources_json(spec.get("file").map(String::as_str)).as_object(),
+    ) {
+        h.extend(r.clone());
+    }
     Some(json!({
         "Id": st.get("id").cloned().unwrap_or_else(|| pid.map(|p| p.to_string()).unwrap_or_default()),
         "Created": ts("created", &st),
@@ -917,11 +969,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         "Image": image,
         "LogPath": c::log_path(&cname).to_string_lossy(),
         "RestartCount": 0,
-        "HostConfig": {
-            "RestartPolicy": {"Name": reg.get("restart").cloned().unwrap_or_else(|| "no".into())},
-            "AutoRemove": spec.get("rm").is_some_and(|r| r == "1"),
-            "PortBindings": bindings,
-        },
+        "HostConfig": host,
         "Config": {
             "Image": image,
             "Labels": labels,
@@ -929,6 +977,64 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         },
         "NetworkSettings": {"Ports": {}},
     }))
+}
+
+/// `HostConfig` resource fields (what `docker inspect` shows), from the container's manifest.
+fn resources_json(file: Option<&str>) -> serde_json::Value {
+    let Some(m) = file
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| crate::compose::parse(&t).ok())
+    else {
+        return json!({});
+    };
+    let l = &m.limits;
+    let n = |k: &str| l.num(k).unwrap_or(0);
+    let devices = |k: &str, rate: &str| -> Vec<serde_json::Value> {
+        l.list(k)
+            .iter()
+            .filter_map(|d| d.rsplit_once(':'))
+            .map(|(p, r)| json!({"Path": p, rate: r.parse::<u64>().unwrap_or(0)}))
+            .collect()
+    };
+    let ulimits: Vec<serde_json::Value> = l
+        .list("ulimits")
+        .iter()
+        .filter_map(|u| {
+            let (name, v) = u.split_once('=')?;
+            let (_, soft, hard) = crate::limits::parse_ulimit(name, v).ok()?;
+            let num = |x: u64| if x == u64::MAX { json!(-1) } else { json!(x) };
+            Some(json!({"Name": name, "Soft": num(soft), "Hard": num(hard)}))
+        })
+        .collect();
+    let cpus = crate::compose::cpu_numbers(&m);
+    json!({
+        "Memory": m.memory.unwrap_or(0),
+        "MemorySwap": l.num("memswap").unwrap_or(if m.memory.is_some() { 2 * m.memory.unwrap_or(0) as i64 } else { 0 }),
+        "MemoryReservation": n("reservation"),
+        "MemorySwappiness": l.num("swappiness"),
+        "KernelMemory": 0,
+        "OomKillDisable": l.get("oom_kill_disable") == Some("true"),
+        "OomScoreAdj": n("oom_score_adj"),
+        "PidsLimit": m.processes.map_or(json!(null), |p| json!(p)),
+        "NanoCpus": cpus.0,
+        "CpuShares": n("cpu_shares"),
+        "CpuPeriod": cpus.1,
+        "CpuQuota": cpus.2,
+        "CpusetCpus": m.cpuset.map(crate::compose::mask_text).unwrap_or_default(),
+        "CpusetMems": l.get("cpuset_mems").unwrap_or(""),
+        "CpuRealtimePeriod": n("rt_period"),
+        "CpuRealtimeRuntime": n("rt_runtime"),
+        "ShmSize": l.num("shm").unwrap_or(64 << 20),
+        "Ulimits": ulimits,
+        "BlkioWeight": n("blkio_weight"),
+        "BlkioWeightDevice": devices("blkio_weight_device", "Weight"),
+        "BlkioDeviceReadBps": devices("read_bps", "Rate"),
+        "BlkioDeviceWriteBps": devices("write_bps", "Rate"),
+        "BlkioDeviceReadIOps": devices("read_iops", "Rate"),
+        "BlkioDeviceWriteIOps": devices("write_iops", "Rate"),
+        "IOMaximumBandwidth": n("io_max_bandwidth_all"),
+        "IOMaximumIOps": n("io_max_iops_all"),
+    })
 }
 
 pub fn inspect(args: &[String]) -> i32 {

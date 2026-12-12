@@ -466,3 +466,188 @@ fn stopped_container_keeps_its_layer() {
     assert!(diff.contains("A /data/late"), "{diff}");
     assert!(elfo(&home, &["rm", "-f", "l"]).status.success());
 }
+
+#[test]
+fn cgroup_limits_are_real() {
+    let (home, ctx) = (folder("home-englim"), folder("ctx-englim"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).to_string();
+    // Errors as the Docker daemon gives them.
+    let o = elfo(&home, &["run", "--memory-swap", "100m", "bb", "true"]);
+    assert!(
+        err(&o).contains("always set the Memory limit"),
+        "{}",
+        describe(&o)
+    );
+    let o = elfo(
+        &home,
+        &["run", "-m", "100m", "--memory-swap", "50m", "bb", "true"],
+    );
+    assert!(err(&o).contains("Minimum memoryswap"), "{}", describe(&o));
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "-m",
+            "10m",
+            "--memory-reservation",
+            "20m",
+            "bb",
+            "true",
+        ],
+    );
+    assert!(err(&o).contains("memory reservation"), "{}", describe(&o));
+    let o = elfo(&home, &["run", "--oom-score-adj", "5000", "bb", "true"]);
+    assert!(err(&o).contains("oom score adj"), "{}", describe(&o));
+    let o = elfo(&home, &["run", "--blkio-weight", "5", "bb", "true"]);
+    assert!(err(&o).contains("blkio weight"), "{}", describe(&o));
+    let o = elfo(&home, &["run", "--cpuset-mems", "3", "bb", "true"]);
+    assert!(
+        err(&o).contains("memory nodes are not available"),
+        "{}",
+        describe(&o)
+    );
+    // ulimits: getrlimit, /proc/self/limits and the descriptor table.
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--ulimit",
+            "nofile=20:30",
+            "--oom-score-adj",
+            "300",
+            "-m",
+            "64m",
+            "--pids-limit",
+            "50",
+            "--device-read-bps",
+            "/dev/sda:1mb",
+            "--shm-size",
+            "1m",
+            "bb",
+            "sh",
+            "-c",
+            "B=/bin/busybox; ulimit -n; ulimit -Hn; $B cat /proc/self/limits;              $B cat /proc/self/oom_score_adj; $B cat /sys/fs/cgroup/memory.max;              $B cat /sys/fs/cgroup/pids.max; $B cat /sys/fs/cgroup/io.max;              $B dd if=/dev/zero of=/dev/shm/big bs=1000 count=2000 2>/dev/null; echo shm=$?;              echo 100 > /proc/self/oom_score_adj; echo oom=$?",
+        ],
+    );
+    let t = text(&o);
+    assert!(o.status.success(), "{}", describe(&o));
+    assert!(t.starts_with("20\n30\n"), "{t}");
+    assert!(t.contains("Max open files            20"), "{t}");
+    assert!(t.contains("\n300\n67108864\n50\n"), "{t}");
+    assert!(t.contains("rbps=1048576"), "{t}");
+    assert!(t.contains("shm=1"), "{t}");
+    assert!(t.contains("oom=1"), "{t}");
+}
+
+#[test]
+fn update_reaches_the_running_container_and_inspect_shows_limits() {
+    let (home, ctx) = (folder("home-engupd"), folder("ctx-engupd"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "u",
+            "-m",
+            "64m",
+            "--ulimit",
+            "nofile=100:200",
+            "--shm-size",
+            "2m",
+            "bb",
+            "sleep",
+            "60",
+        ],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let cgroup = |file: &str| {
+        text(&elfo(
+            &home,
+            &[
+                "exec",
+                "u",
+                "/bin/busybox",
+                "cat",
+                &format!("/sys/fs/cgroup/{file}"),
+            ],
+        ))
+    };
+    let mut ready = false;
+    for _ in 0..40 {
+        if cgroup("memory.max").trim() == "67108864" {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(ready, "the container never showed its limits");
+    let host = |f: &str| text(&elfo(&home, &["inspect", "-f", f, "u"]));
+    assert_eq!(host("{{.HostConfig.Memory}}").trim(), "67108864");
+    assert_eq!(host("{{.HostConfig.ShmSize}}").trim(), "2097152");
+    assert!(host("{{json .HostConfig.Ulimits}}").contains("nofile"));
+    // Docker refuses what the daemon refuses.
+    let o = elfo(&home, &["update", "--memory-swap", "10m", "u"]);
+    assert!(!o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["update", "-m", "128m", "--pids-limit", "40", "u"]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let mut updated = false;
+    for _ in 0..40 {
+        if cgroup("memory.max").trim() == "134217728" && cgroup("pids.max").trim() == "40" {
+            updated = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(updated, "the update did not reach the container");
+    assert_eq!(host("{{.HostConfig.Memory}}").trim(), "134217728");
+    let _ = elfo(&home, &["rm", "-f", "u"]);
+}
+
+#[test]
+fn nproc_and_io_rate_limits_are_enforced() {
+    let (home, ctx) = (folder("home-engnp"), folder("ctx-engnp"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    // One process only: the shell cannot start another.
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--ulimit",
+            "nproc=1",
+            "bb",
+            "sh",
+            "-c",
+            "/bin/busybox true; echo rc=$?",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("Resource temporarily unavailable"),
+        "{}",
+        describe(&o)
+    );
+    // 100 KB/s of writes: 300 KB cannot take less than two seconds.
+    let start = std::time::Instant::now();
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--device-write-bps",
+            "/dev/sda:100kb",
+            "bb",
+            "sh",
+            "-c",
+            "/bin/busybox dd if=/dev/zero of=/dev/shm/x bs=10000 count=30 2>/dev/null; echo done",
+        ],
+    );
+    assert!(text(&o).contains("done"), "{}", describe(&o));
+    assert!(start.elapsed().as_secs_f64() > 1.5, "{:?}", start.elapsed());
+}

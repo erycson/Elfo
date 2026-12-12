@@ -99,6 +99,8 @@ pub struct Manifest {
     cpu_keys: Vec<(String, String)>,
     /// Warnings for the user (what was requested and Elfo does not apply).
     pub warnings: Vec<String>,
+    /// ulimits, shm, swap, OOM, I/O and the other cgroup values (see `limits.rs`).
+    pub limits: crate::limits::Limits,
     /// Published ports.
     pub ports: Vec<crate::ports::Port>,
     pub network: Network,
@@ -764,10 +766,6 @@ fn has_no_effect(key: &str) -> Option<&'static str> {
         "privileged" | "cap_add" | "cap_drop" | "security_opt" | "group_add" | "sysctls" => {
             "the AppContainer is the security boundary"
         }
-        "ulimits" | "cpu_rt_runtime" | "cpu_rt_period" | "memswap_limit" | "mem_reservation"
-        | "mem_swappiness" | "oom_kill_disable" | "oom_score_adj" | "blkio_config" | "shm_size" => {
-            "no cgroups on Windows"
-        }
         "ipc"
         | "pid"
         | "uts"
@@ -788,11 +786,147 @@ fn has_no_effect(key: &str) -> Option<&'static str> {
     })
 }
 
+/// `ulimits`: `name: N` or `name: {soft, hard}`.
+fn ulimits_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
+    for (name, x) in v.map().ok_or("ulimits: expected a map")? {
+        let spec = match x {
+            Value::Scalar(t) => t.clone(),
+            Value::Map(m) => {
+                let get = |k: &str| {
+                    m.iter()
+                        .find(|(n, _)| n == k)
+                        .and_then(|(_, v)| v.text())
+                        .map(str::to_string)
+                };
+                let soft = get("soft").ok_or("ulimits: `soft` is missing")?;
+                let hard = get("hard").ok_or("ulimits: `hard` is missing")?;
+                format!("{soft}:{hard}")
+            }
+            Value::List(_) => return Err("ulimits: invalid value".into()),
+        };
+        crate::limits::parse_ulimit(name, &spec)?;
+        r.limits.add("ulimits", format!("{name}={spec}"));
+    }
+    Ok(())
+}
+
+/// `blkio_config`: weight, weight_device and the device_{read,write}_{bps,iops} lists.
+fn blkio_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
+    for (k, x) in v.map().ok_or("blkio_config: expected a map")? {
+        match k.as_str() {
+            "weight" => {
+                let t = scalar(x, "blkio_config.weight")?;
+                t.parse::<u32>()
+                    .map_err(|_| format!("blkio_config.weight: invalid number: {t}"))?;
+                r.limits.set("blkio_weight", t);
+            }
+            "weight_device" | "device_read_bps" | "device_write_bps" | "device_read_iops"
+            | "device_write_iops" => {
+                let key = match k.as_str() {
+                    "weight_device" => "blkio_weight_device",
+                    "device_read_bps" => "read_bps",
+                    "device_write_bps" => "write_bps",
+                    "device_read_iops" => "read_iops",
+                    _ => "write_iops",
+                };
+                for item in x
+                    .list()
+                    .ok_or_else(|| format!("blkio_config.{k}: expected a list"))?
+                {
+                    let m = item
+                        .map()
+                        .ok_or_else(|| format!("blkio_config.{k}: expected path and rate"))?;
+                    let get = |n: &str| {
+                        m.iter()
+                            .find(|(a, _)| a == n)
+                            .and_then(|(_, v)| v.text())
+                            .map(str::to_string)
+                    };
+                    let path = get("path").ok_or_else(|| format!("blkio_config.{k}: no path"))?;
+                    let rate = get(if key == "blkio_weight_device" {
+                        "weight"
+                    } else {
+                        "rate"
+                    })
+                    .ok_or_else(|| format!("blkio_config.{k}: no rate"))?;
+                    let n = if key.ends_with("iops") || key == "blkio_weight_device" {
+                        rate.parse::<u64>()
+                            .map_err(|_| format!("blkio_config.{k}: invalid rate {rate}"))?
+                    } else {
+                        size(&rate)
+                            .or_else(|_| rate.parse::<u64>().map_err(|e| e.to_string()))
+                            .map_err(|_| format!("blkio_config.{k}: invalid rate {rate}"))?
+                    };
+                    r.limits.add(key, format!("{path}:{n}"));
+                }
+            }
+            other => return Err(format!("blkio_config: unsupported key: {other}")),
+        }
+    }
+    Ok(())
+}
+
+/// Brings the values the manifest keeps elsewhere (memory, pids, cpu) into the table the
+/// guest reads, then checks them together like the Docker daemon does.
+fn finish_limits(r: &mut Manifest) -> Result<(), String> {
+    if let Some(m) = r.memory {
+        r.limits.set("memory", m);
+    }
+    if let Some(p) = r.processes {
+        r.limits.set("pids", p);
+    }
+    if let Some(c) = r.cpu_rate {
+        r.limits.set("cpu_rate", c);
+    }
+    if let Some(w) = r.cpu_weight {
+        r.limits.set("cpu_weight", w);
+    }
+    if let Some(m) = r.cpuset {
+        r.limits.set("cpuset", m);
+    }
+    r.limits.validate()?;
+    let w = r.limits.warnings();
+    r.warnings.extend(w);
+    Ok(())
+}
+
 /// Number of processors of the machine (at most the 64 of one processor group).
 fn processors() -> usize {
     std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(64)
+}
+
+/// (NanoCpus, CpuPeriod, CpuQuota) as Docker shows them for the manifest's CPU cap.
+pub fn cpu_numbers(m: &Manifest) -> (u64, u64, i64) {
+    match m.cpu_rate {
+        Some(r) => {
+            let cpus = f64::from(r) / 10_000.0 * processors() as f64;
+            ((cpus * 1e9).round() as u64, 0, 0)
+        }
+        None => (0, 0, 0),
+    }
+}
+
+/// `0,2-3` for an affinity mask.
+pub fn mask_text(mask: u64) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < 64 {
+        if mask >> i & 1 == 1 {
+            let a = i;
+            while i + 1 < 64 && mask >> (i + 1) & 1 == 1 {
+                i += 1;
+            }
+            out.push(if a == i {
+                a.to_string()
+            } else {
+                format!("{a}-{i}")
+            });
+        }
+        i += 1;
+    }
+    out.join(",")
 }
 
 /// `0-3,5` as an affinity mask. Like Docker, a processor that does not exist is an error.
@@ -877,6 +1011,7 @@ fn apply_cpu(r: &mut Manifest) -> Result<(), String> {
     if let Some(v) = get("cpu_shares") {
         let s = number("cpu_shares", v)?;
         if s > 0.0 {
+            r.limits.set("cpu_shares", s as u64);
             // Windows weights go from 1 to 9 (5 is the default): Docker's 1024 is the middle.
             r.cpu_weight = Some(((s / 1024.0 * 5.0).round() as u32).clamp(1, 9));
         }
@@ -1259,6 +1394,66 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "expose" => {
                 strings_of(v, k)?;
             }
+            "ulimits" => ulimits_of(v, &mut r)?,
+            "shm_size" => {
+                let n = size(scalar(v, k)?).map_err(|e| format!("shm_size: {e}"))?;
+                r.limits.set("shm", n);
+            }
+            "memswap_limit" => {
+                let t = scalar(v, k)?;
+                let n = if t == "-1" || t == "0" {
+                    t.parse::<i64>().unwrap_or(0)
+                } else {
+                    i64::try_from(size(t).map_err(|e| format!("memswap_limit: {e}"))?)
+                        .map_err(|_| "memswap_limit: too large")?
+                };
+                r.limits.set("memswap", n);
+            }
+            "mem_reservation" => {
+                let n = size(scalar(v, k)?).map_err(|e| format!("mem_reservation: {e}"))?;
+                r.limits.set("reservation", n);
+            }
+            "mem_swappiness" => {
+                let t = scalar(v, k)?;
+                t.parse::<i64>()
+                    .map_err(|_| format!("mem_swappiness: invalid number: {t}"))?;
+                r.limits.set("swappiness", t);
+            }
+            "oom_score_adj" => {
+                let t = scalar(v, k)?;
+                t.parse::<i64>()
+                    .map_err(|_| format!("oom_score_adj: invalid number: {t}"))?;
+                r.limits.set("oom_score_adj", t);
+            }
+            "oom_kill_disable" => r.limits.set("oom_kill_disable", boolean(scalar(v, k)?)?),
+            "kernel_memory" => r.limits.set("kernel_memory", scalar(v, k)?),
+            "cpu_rt_runtime" | "cpu_rt_period" => {
+                let n = crate::health::duration(scalar(v, k)?)
+                    .map(|d| d.as_micros() as i64)
+                    .or_else(|_| scalar(v, k)?.parse::<i64>().map_err(|e| e.to_string()))
+                    .map_err(|_| format!("{k}: invalid value"))?;
+                r.limits.set(
+                    if k == "cpu_rt_runtime" {
+                        "rt_runtime"
+                    } else {
+                        "rt_period"
+                    },
+                    n,
+                );
+            }
+            "cpuset_mems" => r.limits.set("cpuset_mems", scalar(v, k)?),
+            "io_max_bandwidth" => {
+                let t = scalar(v, k)?;
+                let n = size(t).map_err(|e| format!("io_max_bandwidth: {e}"))?;
+                r.limits.set("io_max_bandwidth_all", n);
+            }
+            "io_max_iops" => {
+                let t = scalar(v, k)?;
+                t.parse::<u64>()
+                    .map_err(|_| format!("io_max_iops: invalid number: {t}"))?;
+                r.limits.set("io_max_iops_all", t);
+            }
+            "blkio_config" => blkio_of(v, &mut r)?,
             x if let Some(why) = has_no_effect(x) => {
                 r.warnings
                     .push(format!("`{x}` has no effect in Elfo ({why})"));
@@ -1337,6 +1532,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
         }
     }
     apply_cpu(&mut r)?;
+    finish_limits(&mut r)?;
     Ok(r)
 }
 
@@ -1505,7 +1701,12 @@ fn deploy_of(v: &Value, r: &mut Manifest, restart_set: bool) -> Result<(), Strin
                             ("limits", "cpus") => {
                                 r.cpu_keys.push(("cpus".to_string(), t.to_string()))
                             }
-                            ("limits" | "reservations", "cpus" | "memory" | "devices") => r
+                            ("reservations", "memory") => {
+                                let n = size(t)
+                                    .map_err(|e| format!("deploy.resources.reservations: {e}"))?;
+                                r.limits.set("reservation", n);
+                            }
+                            ("limits", "devices") | ("reservations", "cpus" | "devices") => r
                                 .warnings
                                 .push(format!(
                                     "`deploy.resources.{kind}.{key}` has no effect in Elfo (no cgroups on Windows)"

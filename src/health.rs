@@ -220,6 +220,9 @@ fn control() {
             signal_all(signal);
         }
         crate::requests::poll();
+        if let Some(id) = crate::status::current_id() {
+            crate::limits::reload(&crate::status::ctl_dir().join(format!("elfo-limits-{id}")));
+        }
     }
 }
 

@@ -976,6 +976,14 @@ impl Image {
         for t in &m.tmpfs {
             files::seed(t, S_IFDIR | 0o1777, 0, 0, &[], None)?;
         }
+        // Docker mounts a tmpfs of `shm_size` on /dev/shm in every container.
+        if !m
+            .tmpfs
+            .iter()
+            .any(|t| t.trim_end_matches('/') == "/dev/shm")
+        {
+            files::seed("/dev/shm", S_IFDIR | 0o1777, 0, 0, &[], None)?;
+        }
         for v in &volumes {
             self.copy_up(v);
         }

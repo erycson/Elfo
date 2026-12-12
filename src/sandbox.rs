@@ -38,7 +38,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_AFFINITY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectCpuRateControlInformation,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JobObjectExtendedLimitInformation, OpenJobObjectW, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY,
@@ -250,8 +250,15 @@ struct Launch {
 }
 
 fn create_and_wait(l: Launch) -> Result<u32, String> {
-    // SAFETY: CreateJobObjectW without attributes creates an anonymous Job.
-    let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    // The Job is named by the container id, when there is one, so that `update` can open it.
+    let name = crate::status::current_id().map(job_name);
+    // SAFETY: CreateJobObjectW with a NUL-terminated name or none (anonymous).
+    let job = unsafe {
+        CreateJobObjectW(
+            ptr::null(),
+            name.as_ref().map_or(ptr::null(), |n| n.as_ptr()),
+        )
+    };
     if job.is_null() {
         return Err(error("CreateJobObjectW"));
     }
@@ -375,22 +382,57 @@ impl Tee {
     }
 }
 
-fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
+const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x2;
+const JOB_OBJECT_QUERY: u32 = 0x4;
+
+/// What the Job Object enforces; `None` is no limit.
+pub struct JobLimits {
+    pub memory: Option<usize>,
+    pub processes: u32,
+    pub cpuset: Option<usize>,
+    pub rate: Option<u32>,
+    pub weight: Option<u32>,
+}
+
+impl JobLimits {
+    /// From the variables `main` leaves for the sandbox.
+    fn from_env() -> JobLimits {
+        let memory: usize = limit(VAR_MEMORY, LIMIT_MEMORY);
+        JobLimits {
+            memory: (memory > 0).then_some(memory),
+            processes: limit(VAR_PROCESSES, LIMIT_PROCESSES),
+            cpuset: env::var(VAR_CPUSET).ok().and_then(|v| v.parse().ok()),
+            rate: env::var(VAR_CPU_RATE).ok().and_then(|v| v.parse().ok()),
+            weight: env::var(VAR_CPU_WEIGHT).ok().and_then(|v| v.parse().ok()),
+        }
+    }
+}
+
+/// Memory the Job enforces for a table of limits: Windows commits RAM and swap together, so an
+/// explicit `memswap` (RAM + swap) is the commit limit; `-1` removes it. 0 is no limit.
+pub fn memory_of(memory: Option<u64>, memswap: Option<i64>) -> Option<u64> {
+    match (memory, memswap) {
+        (_, Some(-1)) => Some(0),
+        (Some(_), Some(s)) if s > 0 => Some(s as u64),
+        (m, _) => m,
+    }
+}
+
+fn apply_limits(job: HANDLE, l: &JobLimits) -> Result<(), String> {
     // SAFETY: the struct is plain C data; zeroed and then filled in field by field.
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     // Against fork bombs.
-    limits.BasicLimitInformation.ActiveProcessLimit = limit(VAR_PROCESSES, LIMIT_PROCESSES);
-    if let Some(mask) = env::var(VAR_CPUSET)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-    {
+    limits.BasicLimitInformation.ActiveProcessLimit = l.processes;
+    if let Some(mask) = l.cpuset {
         limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
         limits.BasicLimitInformation.Affinity = mask;
     }
-    limits.ProcessMemoryLimit = limit(VAR_MEMORY, LIMIT_MEMORY);
+    if let Some(m) = l.memory {
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = m;
+    }
     // SAFETY: `limits` has the size and layout the API expects.
     let ok = unsafe {
         SetInformationJobObject(
@@ -404,20 +446,14 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         return Err(error("SetInformationJobObject"));
     }
     // CPU: a hard cap (`cpus`, quota/period) or a weight (`cpu_shares`), never both.
-    let rate = env::var(VAR_CPU_RATE)
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok());
-    let weight = env::var(VAR_CPU_WEIGHT)
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok());
-    if rate.is_some() || weight.is_some() {
+    if l.rate.is_some() || l.weight.is_some() {
         // SAFETY: plain C data, zeroed and then filled in.
         let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { mem::zeroed() };
-        if let Some(r) = rate {
+        if let Some(r) = l.rate {
             cpu.ControlFlags =
                 JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
             cpu.Anonymous.CpuRate = r;
-        } else if let Some(w) = weight {
+        } else if let Some(w) = l.weight {
             cpu.ControlFlags =
                 JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
             cpu.Anonymous.Weight = w;
@@ -435,6 +471,38 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
             return Err(error("SetInformationJobObject(cpu)"));
         }
     }
+    Ok(())
+}
+
+/// Name of the container's Job Object, so that `update` can reach it.
+fn job_name(id: impl std::fmt::Display) -> Vec<u16> {
+    let mut v: Vec<u16> = format!(r"Local\elfo-job-{id}").encode_utf16().collect();
+    v.push(0);
+    v
+}
+
+/// `update`: applies new limits to the Job of a running container.
+pub fn update_job(id: impl std::fmt::Display, l: &JobLimits) -> Result<(), String> {
+    let name = job_name(id);
+    // SAFETY: `name` is a NUL-terminated wide string.
+    let job = unsafe {
+        OpenJobObjectW(
+            JOB_OBJECT_SET_ATTRIBUTES | JOB_OBJECT_QUERY,
+            0,
+            name.as_ptr(),
+        )
+    };
+    if job.is_null() {
+        return Err(error("OpenJobObjectW"));
+    }
+    let r = apply_limits(job, l);
+    // SAFETY: the handle opened above; the Job lives while its owner holds it.
+    unsafe { CloseHandle(job) };
+    r
+}
+
+fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
+    apply_limits(job, &JobLimits::from_env())?;
 
     // SAFETY: C data structure, zeroed and filled in field by field.
     let mut info: STARTUPINFOEXW = unsafe { mem::zeroed() };

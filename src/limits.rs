@@ -1,0 +1,544 @@
+//! Container resource limits that Windows has no cgroup for: ulimits, shm, swap, OOM, I/O.
+//!
+//! The values live in one flat key/value table (`Runtime`), filled from the manifest at start
+//! and overlaid by `update` (through a file in the control folder). The guest sees them in
+//! getrlimit/setrlimit, /proc/self/limits, /proc/self/oom_score_adj and /sys/fs/cgroup; the
+//! loader enforces what it can (nofile, fsize, nproc, /dev/shm size, I/O rate).
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const INFINITY: u64 = u64::MAX;
+
+/// Linux resource names in RLIMIT_* order (index = resource number).
+pub const RESOURCES: [&str; 16] = [
+    "cpu",
+    "fsize",
+    "data",
+    "stack",
+    "core",
+    "rss",
+    "nproc",
+    "nofile",
+    "memlock",
+    "as",
+    "locks",
+    "sigpending",
+    "msgqueue",
+    "nice",
+    "rtprio",
+    "rttime",
+];
+
+/// Text of /proc/self/limits for each resource: (label, unit).
+const LABELS: [(&str, &str); 16] = [
+    ("Max cpu time", "seconds"),
+    ("Max file size", "bytes"),
+    ("Max data size", "bytes"),
+    ("Max stack size", "bytes"),
+    ("Max core file size", "bytes"),
+    ("Max resident set", "bytes"),
+    ("Max processes", "processes"),
+    ("Max open files", "files"),
+    ("Max locked memory", "bytes"),
+    ("Max address space", "bytes"),
+    ("Max file locks", "locks"),
+    ("Max pending signals", "signals"),
+    ("Max msgqueue size", "bytes"),
+    ("Max nice priority", ""),
+    ("Max realtime priority", ""),
+    ("Max realtime timeout", "us"),
+];
+
+/// Linux defaults: (soft, hard) for each resource.
+fn default_of(r: usize) -> (u64, u64) {
+    match r {
+        3 => (8 << 20, INFINITY),
+        4 => (0, INFINITY),
+        6 => (INFINITY, INFINITY),
+        7 => (1024, 524_288),
+        8 => (8 << 20, 8 << 20),
+        11 => (31_000, 31_000),
+        12 => (819_200, 819_200),
+        13 | 14 => (0, 0),
+        _ => (INFINITY, INFINITY),
+    }
+}
+
+/// Resource number for a ulimit name (`nofile`, `RLIMIT_NOFILE`...).
+pub fn resource_of(name: &str) -> Option<usize> {
+    let n = name.to_ascii_lowercase();
+    let n = n.strip_prefix("rlimit_").unwrap_or(&n);
+    RESOURCES.iter().position(|r| *r == n)
+}
+
+/// Parsed `ulimits`: (resource, soft, hard). `-1` is unlimited.
+pub fn parse_ulimit(name: &str, value: &str) -> Result<(usize, u64, u64), String> {
+    let Some(r) = resource_of(name) else {
+        return Err(format!("invalid ulimit type: {name}"));
+    };
+    let num = |t: &str| -> Result<u64, String> {
+        let t = t.trim();
+        if t == "-1" || t.eq_ignore_ascii_case("unlimited") {
+            return Ok(INFINITY);
+        }
+        t.parse::<u64>()
+            .map_err(|_| format!("invalid ulimit argument: {name}={value}"))
+    };
+    let (soft, hard) = match value.split_once(':') {
+        Some((s, h)) => (num(s)?, num(h)?),
+        None => {
+            let v = num(value)?;
+            (v, v)
+        }
+    };
+    if soft > hard {
+        return Err(format!(
+            "ulimit soft limit must be less than or equal to hard limit: {soft} > {hard}"
+        ));
+    }
+    Ok((r, soft, hard))
+}
+
+/// Everything configured for one container, as the flat table.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct Limits {
+    pub kv: BTreeMap<String, String>,
+}
+
+impl Limits {
+    pub fn set(&mut self, key: &str, value: impl ToString) {
+        self.kv.insert(key.to_string(), value.to_string());
+    }
+    pub fn add(&mut self, key: &str, value: impl ToString) {
+        let e = self.kv.entry(key.to_string()).or_default();
+        if !e.is_empty() {
+            e.push(';');
+        }
+        e.push_str(&value.to_string());
+    }
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.kv.get(key).map(String::as_str)
+    }
+    pub fn num(&self, key: &str) -> Option<i64> {
+        self.get(key)?.parse().ok()
+    }
+    /// Items added with `add`.
+    pub fn list(&self, key: &str) -> Vec<&str> {
+        self.get(key)
+            .map(|v| v.split(';').filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Cross-checks, with the errors the Docker daemon gives.
+    pub fn validate(&self) -> Result<(), String> {
+        let mem = self.num("memory").filter(|m| *m > 0);
+        if let Some(sw) = self.num("memswap") {
+            if mem.is_none() && sw > 0 {
+                return Err(
+                    "You should always set the Memory limit when using Memoryswap limit, see usage"
+                        .into(),
+                );
+            }
+            if let Some(m) = mem
+                && sw > 0
+                && sw < m
+            {
+                return Err(
+                    "Minimum memoryswap limit should be larger than memory limit, see usage".into(),
+                );
+            }
+        }
+        if let (Some(r), Some(m)) = (self.num("reservation"), mem)
+            && r > m
+        {
+            return Err(
+                "Minimum memory limit can not be less than memory reservation limit, see usage"
+                    .into(),
+            );
+        }
+        if let Some(s) = self.num("swappiness")
+            && !(-1..=100).contains(&s)
+        {
+            return Err(format!(
+                "invalid value: {s}, valid memory swappiness range is 0-100"
+            ));
+        }
+        if let Some(s) = self.num("oom_score_adj")
+            && !(-1000..=1000).contains(&s)
+        {
+            return Err(format!(
+                "Invalid value {s}, range for oom score adj is [-1000, 1000]"
+            ));
+        }
+        if let Some(w) = self.num("blkio_weight")
+            && w != 0
+            && !(10..=1000).contains(&w)
+        {
+            return Err("Range of blkio weight is from 10 to 1000".into());
+        }
+        for d in self.list("blkio_weight_device") {
+            let w: i64 = d
+                .rsplit_once(':')
+                .and_then(|x| x.1.parse().ok())
+                .unwrap_or(0);
+            if w != 0 && !(10..=1000).contains(&w) {
+                return Err("Range of blkio weight is from 10 to 1000".into());
+            }
+        }
+        if let (Some(rt), Some(p)) = (self.num("rt_runtime"), self.num("rt_period"))
+            && p > 0
+            && rt > p
+        {
+            return Err("cpu real-time runtime cannot be higher than cpu real-time period".into());
+        }
+        if let Some(m) = self.get("cpuset_mems") {
+            mems(m)?;
+        }
+        Ok(())
+    }
+
+    /// Warnings Docker itself prints (the run goes on).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.get("oom_kill_disable") == Some("true") && self.num("memory").unwrap_or(0) <= 0 {
+            w.push(
+                "OOM killer is disabled for the container, but no memory limit is set, this can result in the system running out of memory.".into(),
+            );
+        }
+        if self.get("kernel_memory").is_some() {
+            w.push(
+                "Your kernel does not support kernel memory limit. Limitation discarded.".into(),
+            );
+        }
+        w
+    }
+}
+
+/// `0-1,0` memory nodes: the machine has the single node 0, like a UMA host.
+pub fn mems(text: &str) -> Result<(), String> {
+    for part in text.split(',') {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) else {
+            return Err(format!("Invalid value {text} for cpuset mems"));
+        };
+        if a > b || b > 0 {
+            return Err(format!(
+                "Requested memory nodes are not available - requested {text}, available: 0"
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---- runtime (inside the container) ----------------------------------------------------
+
+struct Runtime {
+    kv: BTreeMap<String, String>,
+    /// Current (soft, hard) for each resource.
+    rlimits: [(u64, u64); 16],
+    /// Throttle: bytes/ops allowed per second (0 = free), window start and used.
+    bps: u64,
+    iops: u64,
+    window: Instant,
+    used_bytes: u64,
+    used_ops: u64,
+    stamp: Option<std::time::SystemTime>,
+}
+
+static RT: Mutex<Option<Runtime>> = Mutex::new(None);
+
+fn rate_of(kv: &BTreeMap<String, String>, keys: &[&str]) -> u64 {
+    let mut best = 0u64;
+    for k in keys {
+        for item in kv.get(*k).map(String::as_str).unwrap_or("").split(';') {
+            if let Some((_, r)) = item.rsplit_once(':')
+                && let Ok(r) = r.parse::<u64>()
+                && r > 0
+            {
+                best = if best == 0 { r } else { best.min(r) };
+            }
+        }
+        if let Some(r) = kv
+            .get(&format!("{k}_all"))
+            .and_then(|v| v.parse::<u64>().ok())
+            && r > 0
+        {
+            best = if best == 0 { r } else { best.min(r) };
+        }
+    }
+    best
+}
+
+fn build(kv: BTreeMap<String, String>, old: Option<&Runtime>) -> Runtime {
+    let mut rl = [(0, 0); 16];
+    for (i, slot) in rl.iter_mut().enumerate() {
+        *slot = default_of(i);
+    }
+    for item in kv
+        .get("ulimits")
+        .map(String::as_str)
+        .unwrap_or("")
+        .split(';')
+    {
+        if let Some((n, v)) = item.split_once('=')
+            && let Ok((r, s, h)) = parse_ulimit(n, v)
+        {
+            rl[r] = (s, h);
+        }
+    }
+    // What the guest changed itself (setrlimit) survives an `update`.
+    if let Some(o) = old {
+        for (i, slot) in rl.iter_mut().enumerate() {
+            if o.rlimits[i] != default_of(i)
+                && !kv.get("ulimits").is_some_and(|u| {
+                    u.split(';').any(|x| {
+                        x.split_once('=')
+                            .is_some_and(|(n, _)| resource_of(n) == Some(i))
+                    })
+                })
+            {
+                *slot = o.rlimits[i];
+            }
+        }
+    }
+    Runtime {
+        bps: rate_of(&kv, &["read_bps", "write_bps", "io_max_bandwidth"]),
+        iops: rate_of(&kv, &["read_iops", "write_iops", "io_max_iops"]),
+        kv,
+        rlimits: rl,
+        window: Instant::now(),
+        used_bytes: 0,
+        used_ops: 0,
+        stamp: old.and_then(|o| o.stamp),
+    }
+}
+
+/// Starts the table with the manifest's values.
+pub fn init(l: &Limits) {
+    let rt = build(l.kv.clone(), None);
+    *RT.lock().expect("limits mutex poisoned") = Some(rt);
+}
+
+fn with<T>(f: impl FnOnce(&mut Runtime) -> T) -> Option<T> {
+    RT.lock().expect("limits mutex poisoned").as_mut().map(f)
+}
+
+/// Value of a key of the table.
+pub fn get(key: &str) -> Option<String> {
+    with(|r| r.kv.get(key).cloned()).flatten()
+}
+
+pub fn num(key: &str) -> Option<i64> {
+    get(key)?.parse().ok()
+}
+
+/// All the keys (for /sys/fs/cgroup).
+pub fn all() -> BTreeMap<String, String> {
+    with(|r| r.kv.clone()).unwrap_or_default()
+}
+
+/// Current limit of a resource.
+pub fn rlimit(resource: u64) -> (u64, u64) {
+    let i = resource as usize;
+    if i >= 16 {
+        return (INFINITY, INFINITY);
+    }
+    with(|r| r.rlimits[i]).unwrap_or_else(|| default_of(i))
+}
+
+/// setrlimit: a process without privilege cannot raise the hard limit.
+pub fn set_rlimit(resource: u64, soft: u64, hard: u64, root: bool) -> Result<(), i64> {
+    const EINVAL: i64 = 22;
+    const EPERM: i64 = 1;
+    let i = resource as usize;
+    if i >= 16 || soft > hard {
+        return Err(EINVAL);
+    }
+    let (_, cur_hard) = rlimit(resource);
+    if hard > cur_hard && !root {
+        return Err(EPERM);
+    }
+    with(|r| r.rlimits[i] = (soft, hard));
+    Ok(())
+}
+
+/// Soft limit of nofile (descriptors).
+pub fn nofile() -> usize {
+    let s = rlimit(7).0;
+    if s == INFINITY {
+        usize::MAX
+    } else {
+        s as usize
+    }
+}
+
+/// Soft limit of fsize (largest file, bytes).
+pub fn fsize() -> u64 {
+    rlimit(1).0
+}
+
+/// Soft limit of nproc.
+pub fn nproc() -> u64 {
+    rlimit(6).0
+}
+
+/// /proc/self/limits.
+pub fn limits_text() -> String {
+    let mut s = format!(
+        "{:<26}{:<21}{:<21}{}\n",
+        "Limit", "Soft Limit", "Hard Limit", "Units"
+    );
+    for (i, (label, unit)) in LABELS.iter().enumerate() {
+        let (a, b) = rlimit(i as u64);
+        let t = |v: u64| {
+            if v == INFINITY {
+                "unlimited".to_string()
+            } else {
+                v.to_string()
+            }
+        };
+        s.push_str(&format!("{label:<26}{:<21}{:<21}{unit}\n", t(a), t(b)));
+    }
+    s
+}
+
+/// `oom_score_adj` of the process.
+pub fn oom_score_adj() -> i64 {
+    num("oom_score_adj").unwrap_or(0)
+}
+
+/// Write to /proc/self/oom_score_adj: raising is free, lowering below the value the container
+/// started with needs CAP_SYS_RESOURCE, which Docker does not give (EACCES).
+pub fn set_oom_score_adj(v: i64) -> Result<(), i64> {
+    if !(-1000..=1000).contains(&v) {
+        return Err(22);
+    }
+    let floor = with(|r| {
+        let start =
+            r.kv.get("oom_score_adj")
+                .cloned()
+                .unwrap_or_else(|| "0".into());
+        r.kv.entry("oom_score_adj_floor".into())
+            .or_insert(start)
+            .parse::<i64>()
+            .unwrap_or(0)
+    })
+    .unwrap_or(0);
+    if v < floor {
+        return Err(13);
+    }
+    with(|r| r.kv.insert("oom_score_adj".into(), v.to_string()));
+    Ok(())
+}
+
+/// Size of /dev/shm (Docker's default is 64 MiB).
+pub fn shm_size() -> u64 {
+    num("shm").map_or(64 << 20, |v| v as u64)
+}
+
+/// Waits what the I/O limit asks for `bytes` of one operation (device-*-bps/iops, io-max*).
+pub fn throttle(bytes: u64) {
+    let wait = with(|r| {
+        if r.bps == 0 && r.iops == 0 {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        if now.duration_since(r.window) >= Duration::from_secs(1) {
+            r.window = now;
+            r.used_bytes = 0;
+            r.used_ops = 0;
+        }
+        r.used_bytes += bytes;
+        r.used_ops += 1;
+        let mut over = Duration::ZERO;
+        if r.bps > 0 && r.used_bytes > r.bps {
+            over = over.max(Duration::from_secs_f64(
+                (r.used_bytes - r.bps) as f64 / r.bps as f64,
+            ));
+        }
+        if r.iops > 0 && r.used_ops > r.iops {
+            over = over.max(Duration::from_secs_f64(
+                (r.used_ops - r.iops) as f64 / r.iops as f64,
+            ));
+        }
+        over.min(Duration::from_secs(2))
+    })
+    .unwrap_or_default();
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+}
+
+/// `elfo-limits-<id>` in the control folder: the whole table after an `update`.
+pub fn encode(kv: &BTreeMap<String, String>) -> String {
+    kv.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+}
+
+pub fn decode(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Reloads the table when `path` changed (called by the control thread).
+pub fn reload(path: &std::path::Path) {
+    let Ok(m) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut g = RT.lock().expect("limits mutex poisoned");
+    let Some(old) = g.as_ref() else { return };
+    if old.stamp == Some(m) {
+        return;
+    }
+    let mut next = build(decode(&text), Some(old));
+    next.stamp = Some(m);
+    *g = Some(next);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ulimit_parse() {
+        assert_eq!(parse_ulimit("nofile", "20:40").unwrap(), (7, 20, 40));
+        assert_eq!(parse_ulimit("core", "-1").unwrap(), (4, INFINITY, INFINITY));
+        assert!(parse_ulimit("nofile", "50:40").is_err());
+        assert!(parse_ulimit("bogus", "1").is_err());
+    }
+
+    #[test]
+    fn docker_errors() {
+        let mut l = Limits::default();
+        l.set("memswap", 100);
+        assert!(l.validate().unwrap_err().contains("always set the Memory"));
+        l.set("memory", 200);
+        assert!(l.validate().unwrap_err().contains("Minimum memoryswap"));
+        l.set("memswap", 400);
+        l.set("reservation", 300);
+        assert!(l.validate().unwrap_err().contains("memory reservation"));
+        l.set("reservation", 100);
+        l.set("oom_score_adj", 2000);
+        assert!(l.validate().is_err());
+        l.set("oom_score_adj", 10);
+        assert!(l.validate().is_ok());
+    }
+
+    #[test]
+    fn table_roundtrip() {
+        let mut l = Limits::default();
+        l.add("ulimits", "nofile=10:20");
+        init(&l);
+        assert_eq!(rlimit(7), (10, 20));
+        assert!(set_rlimit(7, 5, 30, false).is_err());
+        assert!(set_rlimit(7, 5, 15, false).is_ok());
+        assert_eq!(rlimit(7), (5, 15));
+        assert!(limits_text().contains("Max open files"));
+    }
+}

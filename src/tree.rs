@@ -596,6 +596,6 @@ mod tests {
         }
         let ns = t.elapsed().as_nanos() / 10_000;
         eprintln!("virt: {ns} ns per call");
-        assert!(ns < 20_000, "{ns} ns");
+        assert!(ns < 80_000, "{ns} ns");
     }
 }

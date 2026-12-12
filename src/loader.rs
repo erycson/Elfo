@@ -158,7 +158,10 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     mm::init()?;
     files::init(PathBuf::from("."), &["/".to_string()]);
     img.mount(m)?;
-    crate::layer::set_tmpfs(&m.tmpfs);
+    let mut tmpfs = m.tmpfs.clone();
+    tmpfs.push("/dev/shm".to_string());
+    crate::layer::set_tmpfs(&tmpfs);
+    crate::limits::init(&m.limits);
     if m.read_only {
         files::set_read_only(&m.tmpfs);
     }
