@@ -708,6 +708,20 @@ pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
         m.health = None;
     } else if m.health.is_none() {
         m.health.clone_from(&config.health);
+        if let (Some(h), Some(t)) = (m.health.as_mut(), m.health_tune.as_ref()) {
+            if m.tuned[0] {
+                h.interval = t.interval;
+            }
+            if m.tuned[1] {
+                h.time = t.time;
+            }
+            if m.tuned[2] {
+                h.start = t.start;
+            }
+            if m.tuned[3] {
+                h.attempts = t.attempts;
+            }
+        }
     }
     // `STOPSIGNAL` of the image, unless Compose chose another.
     if m.stop_signal.is_none() && !config.stop_signal.is_empty() {

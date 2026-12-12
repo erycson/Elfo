@@ -100,6 +100,9 @@ pub struct Manifest {
     pub health: Option<crate::health::Health>,
     /// `healthcheck: {disable: true}` or `test: [NONE]`: the image's does not apply.
     pub health_off: bool,
+    /// `healthcheck` without `test` (`run --health-interval`): adjusts the image's own check.
+    pub health_tune: Option<crate::health::Health>,
+    pub tuned: [bool; 4],
     pub restart: crate::health::Restart,
     /// `env_file` entries: (path, required). The files are read by the caller, which knows the folder.
     pub env_files: Vec<(String, bool)>,
@@ -647,6 +650,7 @@ fn health_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
     let m = v.map().ok_or("healthcheck: expected a map")?;
     let mut s = Health::new(Vec::new());
     let mut test = None;
+    let mut tuned = [false; 4];
     for (k, val) in m {
         let t = |location: &str| scalar(val, location).map(str::to_string);
         match k.as_str() {
@@ -661,9 +665,18 @@ fn health_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
                 };
                 test = Some(Health::test_of(&list)?);
             }
-            "interval" => s.interval = duration(&t("healthcheck.interval")?)?,
-            "timeout" => s.time = duration(&t("healthcheck.timeout")?)?,
-            "start_period" => s.start = duration(&t("healthcheck.start_period")?)?,
+            "interval" => {
+                s.interval = duration(&t("healthcheck.interval")?)?;
+                tuned[0] = true;
+            }
+            "timeout" => {
+                s.time = duration(&t("healthcheck.timeout")?)?;
+                tuned[1] = true;
+            }
+            "start_period" => {
+                s.start = duration(&t("healthcheck.start_period")?)?;
+                tuned[2] = true;
+            }
             "start_interval" => {
                 duration(&t("healthcheck.start_interval")?)?;
             }
@@ -671,6 +684,7 @@ fn health_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
                 s.attempts = t("healthcheck.retries")?
                     .parse()
                     .map_err(|_| "invalid healthcheck.retries".to_string())?;
+                tuned[3] = true;
             }
             "disable" => r.health_off = t("healthcheck.disable")? == "true",
             other => return Err(format!("healthcheck: unsupported key: {other}")),
@@ -681,6 +695,11 @@ fn health_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
         Some(Some(t)) if !r.health_off => {
             s.test = t;
             r.health = Some(s);
+        }
+        // Without `test`: only timings, applied over the image's check (`docker run --health-interval`).
+        None if !r.health_off && tuned.contains(&true) => {
+            r.health_tune = Some(s);
+            r.tuned = tuned;
         }
         None if !r.health_off => return Err("healthcheck: missing test".to_string()),
         _ => {}

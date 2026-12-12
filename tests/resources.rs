@@ -290,6 +290,12 @@ fn lifecycle_events_like_docker() {
     ok(&home, &["tag", "bb:2", "bb:3"]);
     ok(&home, &["create", "--name", "w", "bb:2", "sleep", "60"]);
     ok(&home, &["start", "w"]);
+    for _ in 0..50 {
+        if !ok(&home, &["ps", "-q"]).trim().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     ok(&home, &["pause", "w"]);
     ok(&home, &["unpause", "w"]);
     ok(&home, &["top", "w"]);

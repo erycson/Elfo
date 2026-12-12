@@ -106,6 +106,6 @@ Volumes, networks, system
 - `--parallel`, `--ansi`, `--compatibility`, `--all-resources` are accepted; output is always plain.
 - `config --no-interpolate/--no-normalize/--no-path-resolution/--no-consistency/--resolve-image-digests` are accepted with a warning: the model is always resolved.
 
-## Open items
+## Audit
 
-- Audit of every `run`/`create` flag against `docker run --help`.
+- Every flag of `docker run` / `docker create` is accepted; those that need kernel features (cgroup limits, devices, namespaces, fixed IPs) warn that they have no effect.

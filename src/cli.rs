@@ -95,7 +95,25 @@ fn restart(v: &str) -> String {
     v.to_string()
 }
 
-const WITHOUT_EFFECT: [&str; 22] = [
+const WITHOUT_EFFECT: [&str; 40] = [
+    "--ip",
+    "--ip6",
+    "--link-local-ip",
+    "--volume-driver",
+    "-c",
+    "--annotation",
+    "--blkio-weight-device",
+    "--cpu-rt-period",
+    "--cpu-rt-runtime",
+    "--device-cgroup-rule",
+    "--device-read-bps",
+    "--device-read-iops",
+    "--device-write-bps",
+    "--device-write-iops",
+    "--io-maxbandwidth",
+    "--io-maxiops",
+    "--kernel-memory",
+    "--storage-opt",
     "--cpu-shares",
     "--cpu-period",
     "--cpu-quota",
@@ -120,7 +138,8 @@ const WITHOUT_EFFECT: [&str; 22] = [
     "--platform",
 ];
 
-const WITHOUT_EFFECT_FLAGS: [&str; 5] = [
+const WITHOUT_EFFECT_FLAGS: [&str; 6] = [
+    "--use-api-socket",
     "--oom-kill-disable",
     "--sig-proxy",
     "--no-healthcheck-ignored",
@@ -348,11 +367,15 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
     let image = image.ok_or("`run` needs an image")?;
     if health.off {
         svc.insert("healthcheck".into(), json!({"disable": true}));
-    } else if health.cmd.is_some() || health.interval.is_some() || health.retries.is_some() {
+    } else if health.cmd.is_some()
+        || health.interval.is_some()
+        || health.retries.is_some()
+        || health.timeout.is_some()
+        || health.start.is_some()
+    {
         let mut h = Map::new();
-        h.insert("test".into(), json!(health.cmd.unwrap_or_default()));
-        if h["test"] == json!("") {
-            return Err("--health-* options need --health-cmd".to_string());
+        if let Some(c) = health.cmd {
+            h.insert("test".into(), json!(c));
         }
         for (k, v) in [
             ("interval", health.interval),
@@ -415,6 +438,20 @@ mod tests {
 
     fn p(a: &[&str]) -> Result<Request, String> {
         parse_run(&a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn flags_without_effect_and_health_tuning() {
+        for f in [
+            "--ip=10.0.0.5",
+            "--annotation=a=b",
+            "-c=512",
+            "--kernel-memory=10m",
+        ] {
+            assert!(p(&[f, "img"]).is_ok(), "{f}");
+        }
+        // Timings alone adjust the image's check.
+        assert!(p(&["--health-interval=1s", "--health-retries=2", "img"]).is_ok());
     }
 
     #[test]
