@@ -69,7 +69,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 与 Docker 的差异：
 
 - `cp`、`exec`、`diff`、`commit`、`top` 和 `attach` 需要正在运行的容器。
-- `exec -i` 在启动之前会读取全部 stdin。`exec -t` 被忽略。
+- `exec -i` 与 `exec -t` 的行为与 Docker 一致:`-i` 在命令运行期间持续传入 stdin,`-t` 为命令提供模拟终端(`-it` 要求输入是控制台,否则报 `the input device is not a TTY`)。
 - 匿名卷会随其容器一同消失。
 
 ## 相关命令

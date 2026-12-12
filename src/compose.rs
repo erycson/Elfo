@@ -129,6 +129,8 @@ pub struct Manifest {
     pub init: bool,
     /// `read_only`: the root is read-only (volumes and `tmpfs` keep their own mode).
     pub read_only: bool,
+    /// `tty`: the guest sees a terminal on descriptors 0, 1 and 2.
+    pub tty: bool,
     pub build: Option<Build>,
     pub profiles: Vec<String>,
     /// `scale` or `deploy.replicas` (None: one).
@@ -740,7 +742,6 @@ fn tmpfs_of(v: &Value, out: &mut Manifest) -> Result<(), String> {
 /// Compose keys that Elfo accepts but cannot apply, with the reason (no Linux kernel underneath).
 fn has_no_effect(key: &str) -> Option<&'static str> {
     Some(match key {
-        "tty" | "stdin_open" => "there is no terminal device",
         "privileged" | "cap_add" | "cap_drop" | "security_opt" | "group_add" | "sysctls" => {
             "the AppContainer is the security boundary"
         }
@@ -1160,6 +1161,10 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                 }
             }
             "read_only" => r.read_only = boolean(scalar(v, k)?)?,
+            "tty" => r.tty = boolean(scalar(v, k)?)?,
+            "stdin_open" => {
+                boolean(scalar(v, k)?)?;
+            }
             "build" => r.build = Some(build_of(v, &mut r.warnings)?),
             "profiles" => r.profiles = strings_of(v, k)?,
             "scale" => {

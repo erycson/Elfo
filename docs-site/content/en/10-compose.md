@@ -53,7 +53,6 @@ Keys that are valid but meaningless on Windows produce the warning `` `<key>` ha
 
 | Reason | Keys |
 | --- | --- |
-| No terminal device | `tty`, `stdin_open` |
 | The AppContainer is the security boundary | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` |
 | No cgroups | `ulimits`, `cpus`, `cpu_shares`, `cpu_period`, `cpu_quota`, `cpu_count`, `cpu_percent`, `cpu_rt_*`, `cpuset`, `memswap_limit`, `mem_reservation`, `mem_swappiness`, `oom_kill_disable`, `oom_score_adj`, `blkio_config`, `shm_size` |
 | No namespaces or devices | `ipc`, `pid`, `uts`, `cgroup`, `cgroup_parent`, `userns_mode`, `isolation`, `runtime`, `mac_address`, `gpus`, `devices`, `device_cgroup_rules`, `storage_opt`, `credential_spec`, `use_api_socket` |

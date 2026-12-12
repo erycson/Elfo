@@ -69,7 +69,7 @@ Los tipos de solicitud son `exec`, `cp-out`, `cp-in`, `diff` y `dump`. El conten
 Diferencias con Docker:
 
 - `cp`, `exec`, `diff`, `commit`, `top` y `attach` necesitan un contenedor en ejecución.
-- `exec -i` lee toda la entrada estándar antes de empezar. `exec -t` se ignora.
+- `exec -i` y `exec -t` funcionan como en Docker: `-i` transmite la entrada mientras el comando se ejecuta, `-t` le da un terminal simulado (con `-it` la entrada debe ser una consola, si no: `the input device is not a TTY`).
 - Los volúmenes anónimos desaparecen con su contenedor.
 
 ## Comandos relacionados

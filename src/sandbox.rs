@@ -449,6 +449,11 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         info.StartupInfo.hStdError = t.child[1];
     }
     let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    // Without a console of its own (detached container, tests) the child must not open a window.
+    // SAFETY: no preconditions.
+    if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null() {
+        flags |= 0x0800_0000; // CREATE_NO_WINDOW
+    }
 
     // The attribute list only exists with an AppContainer; without it the child is an ordinary process in the Job.
     // Like Docker's default network: outbound to the internet and the local network, and servers.

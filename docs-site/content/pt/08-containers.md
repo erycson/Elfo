@@ -69,7 +69,7 @@ Os tipos de requisição são `exec`, `cp-out`, `cp-in`, `diff` e `dump`. O cont
 Diferenças em relação ao Docker:
 
 - `cp`, `exec`, `diff`, `commit`, `top` e `attach` exigem um contêiner em execução.
-- `exec -i` lê toda a stdin antes de iniciar. `exec -t` é ignorado.
+- `exec -i` e `exec -t` funcionam como no Docker: `-i` transmite a stdin enquanto o comando roda, `-t` dá ao comando um terminal simulado (com `-it` a entrada precisa ser um console, senão: `the input device is not a TTY`).
 - Volumes anônimos desaparecem junto com o contêiner.
 
 ## Comandos relacionados

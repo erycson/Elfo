@@ -53,7 +53,6 @@ Chaves válidas, mas sem sentido no Windows, produzem o aviso `` `<key>` has no 
 
 | Motivo | Chaves |
 | --- | --- |
-| Sem dispositivo de terminal | `tty`, `stdin_open` |
 | O AppContainer é a fronteira de segurança | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` |
 | Sem cgroups | `ulimits`, `cpus`, `cpu_shares`, `cpu_period`, `cpu_quota`, `cpu_count`, `cpu_percent`, `cpu_rt_*`, `cpuset`, `memswap_limit`, `mem_reservation`, `mem_swappiness`, `oom_kill_disable`, `oom_score_adj`, `blkio_config`, `shm_size` |
 | Sem namespaces nem dispositivos | `ipc`, `pid`, `uts`, `cgroup`, `cgroup_parent`, `userns_mode`, `isolation`, `runtime`, `mac_address`, `gpus`, `devices`, `device_cgroup_rules`, `storage_opt`, `credential_spec`, `use_api_socket` |

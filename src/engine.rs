@@ -192,6 +192,9 @@ pub fn run_detached(args: &[String]) -> i32 {
 /// Foreground `run`: the record is created and the arguments become `run -f <file>`; the
 /// caller carries on in this process (so the terminal and signals reach the container).
 pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
+    if wants_terminal(args) && !crate::tty::stdin_is_console() {
+        return Err("the input device is not a TTY".into());
+    }
     let (name, _) = create_from(args)?;
     // SAFETY: still a single thread, before any loader work.
     unsafe {
@@ -203,6 +206,21 @@ pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
         "-f".into(),
         c::spec(&name).get("file").cloned().unwrap_or_default(),
     ])
+}
+
+/// `-t` together with `-i` (before the image): Docker needs its input to be a terminal.
+fn wants_terminal(args: &[String]) -> bool {
+    let (mut i, mut t) = (false, false);
+    for a in args {
+        match a.as_str() {
+            "-it" | "-ti" => (i, t) = (true, true),
+            "-i" | "--interactive" => i = true,
+            "-t" | "--tty" => t = true,
+            _ if !a.starts_with('-') => break,
+            _ => {}
+        }
+    }
+    i && t
 }
 
 /// Whether `run`'s arguments use Docker options (a flag before the image).
@@ -1288,7 +1306,9 @@ impl Pending {
     }
 
     fn clean(&self) {
-        for e in ["out", "err", "exit", "in", "req", "run", "tmp"] {
+        for e in [
+            "out", "err", "exit", "in", "ineof", "tty", "ttyt", "size", "sig", "req", "run", "tmp",
+        ] {
             let _ = std::fs::remove_file(self.path(e));
         }
     }
@@ -1420,30 +1440,123 @@ pub fn exec(args: &[String]) -> i32 {
         }
     }
     let detach = has(&flags, &["-d", "--detach"]);
-    let stdin_data = if has(&flags, &["-i", "--interactive"]) && !detach {
-        let mut d = Vec::new();
-        let _ = std::io::stdin().read_to_end(&mut d);
-        Some(d)
-    } else {
-        None
-    };
+    // `-i`: the input is streamed while the command runs (see `feed_stdin`).
+    let interactive = has(&flags, &["-i", "--interactive"]) && !detach;
+    let tty = has(&flags, &["-t", "--tty"]) && !detach;
+    if tty && interactive && !crate::tty::stdin_is_console() {
+        return fail("the input device is not a TTY");
+    }
     let req = json!({
         "kind": "exec",
         "argv": command,
         "env": env,
         "workdir": val(&flags, &["-w", "--workdir"]).unwrap_or(""),
         "user": val(&flags, &["-u", "--user"]).unwrap_or(""),
-        "stdin": stdin_data.is_some(),
+        "stdin": interactive,
+        "tty": tty,
         "detach": detach,
     });
-    let p = match ask(&name, req, stdin_data.as_deref()) {
+    let p = match ask(&name, req, interactive.then_some(&[][..])) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
     if detach {
         return 0;
     }
-    finish(&p, false).0
+    if tty {
+        crate::tty::grab_console();
+        crate::tty::publish_size(&p.path("size"));
+    }
+    if tty && interactive {
+        let base = p.path("in");
+        std::thread::spawn(move || feed_terminal(&base));
+    } else if interactive {
+        let base = p.path("in");
+        std::thread::spawn(move || feed_stdin(&base));
+    }
+    let code = finish(&p, false).0;
+    crate::tty::restore();
+    code
+}
+
+/// `exec -it`: the terminal driver lives here, in the client that owns the console. The keys go
+/// through the line discipline with the settings the guest published; what it hands over is
+/// appended to `in`, signals to `sig`, and `^D` on an empty line ends the input.
+fn feed_terminal(file: &std::path::Path) {
+    let mut f = match std::fs::OpenOptions::new().append(true).open(file) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let sig = file.with_extension("sig");
+    let mut sigs = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&sig)
+        .ok();
+    let mut disc = crate::tty::Discipline::default();
+    let mut buf = vec![0u8; 4096];
+    let mut stdin = std::io::stdin().lock();
+    let mut last_size = (0, 0);
+    loop {
+        let n = match stdin.read(&mut buf) {
+            Ok(0) | Err(_) => {
+                disc.flush();
+                0
+            }
+            Ok(n) => n,
+        };
+        let size = crate::tty::window_size();
+        if size != last_size {
+            last_size = size;
+            crate::tty::publish_size(&file.with_extension("size"));
+        }
+        let mut ended = n == 0;
+        if n > 0 {
+            let fed = disc.feed(&buf[..n], crate::tty::published(file));
+            crate::tty::show_bytes(&fed.echo);
+            if let Some(s) = sigs.as_mut() {
+                for g in fed.signals {
+                    let _ = s.write_all(&[g as u8]);
+                }
+            }
+        }
+        let mut data = vec![0u8; 8192];
+        while let Some(k) = disc.take(&mut data) {
+            if k == 0 {
+                ended = true;
+                break;
+            }
+            if f.write_all(&data[..k]).is_err() {
+                return;
+            }
+        }
+        if ended {
+            break;
+        }
+    }
+    let _ = std::fs::write(file.with_extension("ineof"), b"");
+}
+
+/// Copies our stdin to the container's `exec -i` as it arrives: chunks are appended to the `in`
+/// file and the end of the input is marked by `ineof`.
+fn feed_stdin(file: &std::path::Path) {
+    let mut f = match std::fs::OpenOptions::new().append(true).open(file) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let mut buf = vec![0u8; 16 << 10];
+    let mut stdin = std::io::stdin().lock();
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if f.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = std::fs::write(file.with_extension("ineof"), b"");
 }
 
 pub fn diff(args: &[String]) -> i32 {

@@ -270,3 +270,98 @@ fn cpu_limits_are_real() {
     );
     assert!(text(&o).contains("ok"), "{}", describe(&o));
 }
+
+#[test]
+fn exec_interactive_streams_stdin() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let (home, ctx) = (folder("home-engin"), folder("ctx-engin"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let o = elfo(&home, &["run", "-d", "--name", "s", "bb", "sleep", "60"]);
+    assert!(o.status.success(), "{}", describe(&o));
+    for _ in 0..40 {
+        if elfo(&home, &["exec", "s", "/bin/busybox", "true"])
+            .status
+            .success()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_loader"))
+        .args([
+            "exec",
+            "-i",
+            "s",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            "read a; echo first=$a; read b; echo second=$b",
+        ])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = child.stdout.take().expect("stdout");
+    stdin.write_all(b"one\n").expect("write");
+    stdin.flush().expect("flush");
+    // The command answers the first line while the input is still open.
+    let mut got = String::new();
+    let mut buf = [0u8; 64];
+    let start = std::time::Instant::now();
+    while !got.contains("first=one") {
+        assert!(start.elapsed().as_secs() < 20, "no streaming: {got:?}");
+        let n = stdout.read(&mut buf).expect("read");
+        assert!(n > 0, "closed early: {got:?}");
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    stdin.write_all(b"two\n").expect("write");
+    drop(stdin);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).expect("read");
+    assert!(rest.contains("second=two"), "{rest:?}");
+    assert!(child.wait().expect("wait").success());
+    let _ = elfo(&home, &["rm", "-f", "s"]);
+}
+
+#[test]
+fn terminal_is_simulated_only_with_t() {
+    let (home, ctx) = (folder("home-engtty"), folder("ctx-engtty"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let o = elfo(&home, &["run", "-d", "--name", "tt", "bb", "sleep", "60"]);
+    assert!(o.status.success(), "{}", describe(&o));
+    for _ in 0..40 {
+        if elfo(&home, &["exec", "tt", "/bin/busybox", "true"])
+            .status
+            .success()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let with = elfo(&home, &["exec", "-t", "tt", "/bin/busybox", "tty"]);
+    assert_eq!(String::from_utf8_lossy(&with.stdout).trim(), "/dev/pts/0");
+    let stty = elfo(&home, &["exec", "-t", "tt", "/bin/busybox", "stty", "-a"]);
+    let text = String::from_utf8_lossy(&stty.stdout).to_string();
+    assert!(
+        text.contains("intr = ^C") && text.contains("icanon"),
+        "{text}"
+    );
+    let without = elfo(&home, &["exec", "tt", "/bin/busybox", "tty"]);
+    assert!(!without.status.success());
+    // Docker: -it needs a terminal on the input.
+    let o = elfo(&home, &["exec", "-it", "tt", "/bin/busybox", "true"]);
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("the input device is not a TTY"),
+        "{}",
+        describe(&o)
+    );
+    let _ = elfo(&home, &["rm", "-f", "tt"]);
+}

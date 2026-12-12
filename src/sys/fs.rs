@@ -612,6 +612,9 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             -ENOTTY
         };
     }
+    if let Some(r) = crate::tty::ioctl(fd, request, arg) {
+        return r;
+    }
     if !matches!(request, FIONREAD | FIONBIO) {
         return -ENOTTY;
     }

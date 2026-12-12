@@ -51,6 +51,7 @@ mod template;
 mod threads;
 mod trace;
 mod tree;
+mod tty;
 mod veh;
 mod yaml;
 
@@ -143,6 +144,10 @@ fn main() {
     }
     if env::var_os("LOADER_TRACE").is_some() {
         trace::enable();
+    }
+    if env::var_os("ELFO_TTY").is_some_and(|v| v == "1") {
+        tty::enable();
+        tty::grab_console();
     }
     // `run` only returns on error (Ok carries Infallible), so the only case is Err.
     let Err(e) = match &image {
@@ -385,6 +390,9 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
         }
         if let Some(c) = compose.as_ref() {
             env::set_var(sandbox::VAR_NETWORK, sandbox::network_name(c.network));
+            if c.tty {
+                env::set_var("ELFO_TTY", "1");
+            }
         }
     }
     match sandbox::image_mode() {

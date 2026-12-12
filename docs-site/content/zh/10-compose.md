@@ -53,7 +53,6 @@ Elfo 不处理的键会被拒绝并报错，绝不会被静默忽略。顶层的
 
 | 原因 | 键 |
 | --- | --- |
-| 没有终端设备 | `tty`、`stdin_open` |
 | AppContainer 是安全边界 | `privileged`、`cap_add`、`cap_drop`、`security_opt`、`group_add`、`sysctls` |
 | 没有 cgroup | `ulimits`、`cpus`、`cpu_shares`、`cpu_period`、`cpu_quota`、`cpu_count`、`cpu_percent`、`cpu_rt_*`、`cpuset`、`memswap_limit`、`mem_reservation`、`mem_swappiness`、`oom_kill_disable`、`oom_score_adj`、`blkio_config`、`shm_size` |
 | 没有 namespace 或设备 | `ipc`、`pid`、`uts`、`cgroup`、`cgroup_parent`、`userns_mode`、`isolation`、`runtime`、`mac_address`、`gpus`、`devices`、`device_cgroup_rules`、`storage_opt`、`credential_spec`、`use_api_socket` |

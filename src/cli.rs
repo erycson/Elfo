@@ -217,7 +217,16 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 "-d" | "--detach" => detach = true,
                 "--rm" => rm = true,
                 "-dit" => detach = true,
-                "-i" | "--interactive" | "-t" | "--tty" | "-it" | "-ti" => {}
+                "-i" | "--interactive" => {
+                    svc.insert("stdin_open".into(), json!(true));
+                }
+                "-t" | "--tty" => {
+                    svc.insert("tty".into(), json!(true));
+                }
+                "-it" | "-ti" => {
+                    svc.insert("stdin_open".into(), json!(true));
+                    svc.insert("tty".into(), json!(true));
+                }
                 "--init" => {
                     svc.insert("init".into(), json!(true));
                 }

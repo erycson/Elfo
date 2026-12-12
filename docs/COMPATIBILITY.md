@@ -30,7 +30,8 @@ Identity and process
 - [x] pull_policy, platform, scale, deploy.replicas, attach (`up --attach/--no-attach`)
 - [x] depends_on (started, healthy, completed_successfully)
 - [x] lifecycle hooks: post_start, pre_stop
-- [n/a] tty, stdin_open (no terminal device yet: accepted, warned), runtime, gpus, use_api_socket
+- [x] tty, stdin_open (simulated terminal: `isatty`, termios, window size, line editing, echo, `^C`/`^D`)
+- [n/a] runtime, gpus, use_api_socket
 
 Networking
 - [x] ports (short/long), network_mode none|host|bridge, networks (internal)
@@ -105,7 +106,6 @@ through the Job Object.
 Still different:
 
 - `cp`, `exec`, `diff`, `commit`, `top`, `attach` work only on a running container (a stopped container has no writable layer on disk).
-- `exec -i` reads all of stdin before it starts the command; `exec -t` is ignored (no terminal device).
 - Networks share one table of published ports; UDP and `host_ip` are not told apart.
 - `volume update` has no meaning (`[n/a]`).
 - Memory limits are per process; the other cgroup keys (blkio, pids per cgroup, devices, namespaces, fixed IPs) have no Windows equivalent and are accepted with a warning.

@@ -218,6 +218,9 @@ pub fn ready_write(h: HANDLE) -> u32 {
 }
 
 pub fn ready_input() -> u32 {
+    if crate::tty::on() && crate::tty::ready() {
+        return READ;
+    }
     // SAFETY: GetStdHandle has no preconditions.
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     // SAFETY: an invalid handle only makes the query fail.
@@ -296,6 +299,13 @@ pub fn stat_default(id: STD_HANDLE, ino: u64) -> Stat {
 /// read of the stdin inherited from Windows, directly on the handle: a loader buffer would be copied by
 /// fork and the data would be read twice.
 pub fn read_input(buf: &mut [u8]) -> i64 {
+    if crate::tty::on() {
+        return crate::tty::read(buf, read_host_input);
+    }
+    read_host_input(buf)
+}
+
+fn read_host_input(buf: &mut [u8]) -> i64 {
     // SAFETY: GetStdHandle has no preconditions.
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     if h.is_null() || h as isize == -1 {

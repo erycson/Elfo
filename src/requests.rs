@@ -159,6 +159,10 @@ fn exec(req: &Value, base: &Path) -> i32 {
         return 1;
     };
     let (out_fd, err_fd) = (files::adopt(o, true), files::adopt(e, true));
+    let tty = req["tty"]
+        .as_bool()
+        .unwrap_or(false)
+        .then(|| base.to_path_buf());
     let stdin = if req["stdin"].as_bool().unwrap_or(false) {
         files::create_pipe(0).ok()
     } else {
@@ -167,7 +171,14 @@ fn exec(req: &Value, base: &Path) -> i32 {
     let mut h: HANDLE = std::ptr::null_mut();
     let pid = process::clone_hidden(&mut h);
     if pid == 0 {
-        child(&argv, &envp, &workdir, &user, stdin, out_fd, err_fd);
+        child(
+            &argv,
+            &envp,
+            (&workdir, &user),
+            stdin,
+            (out_fd, err_fd),
+            tty,
+        );
     }
     if pid < 0 {
         files::close(out_fd as u64);
@@ -179,19 +190,55 @@ fn exec(req: &Value, base: &Path) -> i32 {
     }
     files::close(out_fd as u64);
     files::close(err_fd as u64);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if req["tty"].as_bool().unwrap_or(false) {
+        // The client's terminal driver sends the signals (`^C`...) as bytes of `sig`.
+        let (base, done) = (base.to_path_buf(), done.clone());
+        let _ = std::thread::Builder::new()
+            .name("exec-sig".into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let mut seen = 0usize;
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let data = std::fs::read(base.with_extension("sig")).unwrap_or_default();
+                    for s in data.iter().skip(seen) {
+                        let _ = crate::signals::kill(pid as u64, u64::from(*s));
+                    }
+                    seen = seen.max(data.len());
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            });
+    }
     if let Some((r, w)) = stdin {
         files::close(r);
-        let data = std::fs::read(base.with_extension("in")).unwrap_or_default();
-        let mut off = 0;
-        while off < data.len() {
-            let n = files::write(w, &data[off..]);
-            if n <= 0 {
-                break;
-            }
-            off += n as usize;
-        }
-        files::close(w);
-        let _ = std::fs::remove_file(base.with_extension("in"));
+        // The client appends to `in` as its stdin delivers; `ineof` marks the end.
+        let (base, done) = (base.to_path_buf(), done.clone());
+        let _ = std::thread::Builder::new()
+            .name("exec-stdin".into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let mut off = 0usize;
+                loop {
+                    let ended = base.with_extension("ineof").exists();
+                    let data = std::fs::read(base.with_extension("in")).unwrap_or_default();
+                    while off < data.len() {
+                        let n = files::write(w, &data[off..]);
+                        if n <= 0 {
+                            off = usize::MAX;
+                            break;
+                        }
+                        off += n as usize;
+                    }
+                    if off == usize::MAX
+                        || (ended && off >= data.len())
+                        || done.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                files::close(w);
+            });
     }
     // SAFETY: handle of the child returned by the fork, only used by this thread.
     let code = unsafe {
@@ -201,6 +248,7 @@ fn exec(req: &Value, base: &Path) -> i32 {
         CloseHandle(h);
         process::guest_exit_code(code)
     };
+    done.store(true, std::sync::atomic::Ordering::Release);
     if req["detach"].as_bool().unwrap_or(false) {
         for x in ["out", "err", "exit"] {
             let _ = std::fs::remove_file(base.with_extension(x));
@@ -212,13 +260,15 @@ fn exec(req: &Value, base: &Path) -> i32 {
 fn child(
     argv: &[String],
     envp: &[String],
-    workdir: &str,
-    user: &str,
+    (workdir, user): (&str, &str),
     stdin: Option<(u64, u64)>,
-    out: i64,
-    err: i64,
+    (out, err): (i64, i64),
+    tty: Option<std::path::PathBuf>,
 ) -> ! {
     crate::threads::register_main();
+    if let Some(base) = tty {
+        crate::tty::enable_remote(base);
+    }
     match stdin {
         Some((r, w)) => {
             files::dup2(r, 0);

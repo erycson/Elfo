@@ -69,7 +69,7 @@ Request kinds are `exec`, `cp-out`, `cp-in`, `diff` and `dump`. The container re
 Differences from Docker:
 
 - `cp`, `exec`, `diff`, `commit`, `top` and `attach` need a running container.
-- `exec -i` reads all of stdin before starting. `exec -t` is ignored.
+- `exec -i` and `exec -t` work like Docker's: `-i` streams stdin while the command runs, `-t` gives the command a simulated terminal (with `-it` the input must be a console, otherwise: `the input device is not a TTY`).
 - Anonymous volumes disappear with their container.
 
 ## Related commands

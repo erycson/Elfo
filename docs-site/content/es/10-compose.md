@@ -53,7 +53,6 @@ Las claves que son válidas pero carecen de sentido en Windows producen la adver
 
 | Motivo | Claves |
 | --- | --- |
-| Sin dispositivo de terminal | `tty`, `stdin_open` |
 | El AppContainer es la frontera de seguridad | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` |
 | Sin cgroups | `ulimits`, `cpus`, `cpu_shares`, `cpu_period`, `cpu_quota`, `cpu_count`, `cpu_percent`, `cpu_rt_*`, `cpuset`, `memswap_limit`, `mem_reservation`, `mem_swappiness`, `oom_kill_disable`, `oom_score_adj`, `blkio_config`, `shm_size` |
 | Sin espacios de nombres ni dispositivos | `ipc`, `pid`, `uts`, `cgroup`, `cgroup_parent`, `userns_mode`, `isolation`, `runtime`, `mac_address`, `gpus`, `devices`, `device_cgroup_rules`, `storage_opt`, `credential_spec`, `use_api_socket` |

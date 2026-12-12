@@ -674,10 +674,25 @@ fn dev_stat(guest: &str) -> Option<Stat> {
         return Some(Stat::simple(S_IFDIR | 0o755, 4096, ident(Path::new(guest))));
     }
     let name = guest.strip_prefix("/dev/")?;
+    if crate::tty::on() {
+        if guest == "/dev/pts" {
+            return Some(Stat::simple(S_IFDIR | 0o755, 0, ident(Path::new(guest))));
+        }
+        if guest == "/dev/pts/0" || guest == "/dev/tty" {
+            return Some(tty_stat());
+        }
+    }
     let &(_, _, rdev) = DEVICES.iter().find(|d| d.0 == name)?;
     let mut s = Stat::simple(S_IFCHR | 0o666, 0, ident(Path::new(guest)));
     s.rdev = rdev;
     Some(s)
+}
+
+/// Metadata of the simulated terminal (pts 0: major 136); ttyname compares it with the descriptor's.
+pub fn tty_stat() -> Stat {
+    let mut s = Stat::simple(S_IFCHR | 0o620, 0, ident(Path::new("/dev/pts/0")));
+    s.rdev = 136 << 8;
+    s
 }
 
 fn open_device(guest: &str, flags: u64) -> Option<i64> {
@@ -699,6 +714,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             "stdin" => return Some(dup(0, 0)),
             "stdout" => return Some(dup(1, 0)),
             "stderr" => return Some(dup(2, 0)),
+            "tty" | "pts/0" if crate::tty::on() => return Some(dup(0, 0)),
             _ => {}
         }
         let &(_, dev, _) = DEVICES.iter().find(|d| d.0 == name)?;
@@ -1809,6 +1825,8 @@ fn name_guest(guest: &str) -> String {
 /// Guest name of an open descriptor (what readlink of /proc/<pid>/fd/N shows).
 fn name_of(e: &Fd) -> String {
     match e {
+        Fd::Stdin if crate::tty::on() => "/dev/pts/0".into(),
+        Fd::Stdout | Fd::Stderr if crate::tty::on() => "/dev/pts/0".into(),
         Fd::Stdin => "/dev/stdin".into(),
         Fd::Stdout => "/dev/stdout".into(),
         Fd::Stderr => "/dev/stderr".into(),
@@ -1828,6 +1846,7 @@ fn name_of(e: &Fd) -> String {
 /// Guest name of descriptor `n`; None if it is not open.
 pub fn fd_guest_name(n: u64) -> Option<String> {
     with(|t| match t.fds.get(n as usize) {
+        Some(Some(_)) if n <= 2 && crate::tty::on() => Some("/dev/pts/0".into()),
         Some(Some(e)) => Some(t.root_outside(&name_of(e))),
         _ => None,
     })
@@ -1923,6 +1942,9 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
 
 /// fstat: metadata of a descriptor.
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
+    if fd <= 2 && crate::tty::on() && with_fd(fd, |_| ()).is_ok() {
+        return Ok(tty_stat());
+    }
     enum Where {
         Ready(Stat),
         Path(String),
@@ -1946,6 +1968,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         Fd::Epoll(_) | Fd::Signals(..) | Fd::Object(_) => Where::Ready(Stat::simple(0o600, 0, 4)),
         Fd::Socket(s) => Where::Ready(Stat::simple(0o140_777, 0, s.ino)),
         Fd::Pipe { ino, .. } => Where::Ready(Stat::simple(S_IFIFO | 0o600, 0, *ino)),
+        Fd::Stdin | Fd::Stdout | Fd::Stderr if crate::tty::on() => Where::Ready(tty_stat()),
         Fd::Stdin => Where::Ready(pipe::stat_default(STD_INPUT_HANDLE, 1)),
         Fd::Stdout => Where::Ready(pipe::stat_default(STD_OUTPUT_HANDLE, 2)),
         Fd::Stderr => Where::Ready(pipe::stat_default(STD_ERROR_HANDLE, 3)),
