@@ -1,0 +1,131 @@
+---
+title: 存储
+section: 概念
+---
+
+# 存储
+
+Elfo 有两个数据世界：guest 自己的文件系统（对容器而言位于 RAM 中）和主机磁盘（卷和 bind mount）。本页解释它们各自如何工作以及如何连接。
+
+## 原则
+
+- guest 内存就是应用程序内存。RAM 中的文件及其上的 `mmap` 存在于加载器的内存中，并在进程结束时消失。其中没有任何内容会写入主机文件。
+- 对位于磁盘上的 guest 文件的写入会写到真实磁盘，行为与真实文件一致。
+- 与 Windows 一一对应的操作直接交给 Windows。只有 Windows 所缺少的部分才会被模拟。
+
+## 独立模式
+
+使用 `loader <program>` 时，guest 根目录是程序所在的文件夹，或 `ELFO_ROOT` 中指定的文件夹。除非你通过 `ELFO_TMPFS` 另行指定，否则所有内容都在磁盘上。`ELFO_TMPFS` 是以逗号分隔的、保留在 RAM 中的 guest 路径前缀列表：
+
+```powershell
+$env:ELFO_TMPFS = "/tmp,/run"
+loader fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
+```
+
+取值为 `/` 会把所有内容放入 RAM。如果没有设置 `ELFO_TMPFS`，所有内容都在磁盘上。
+
+## 容器模式
+
+在 `loader run <image>` 中，镜像的文件系统被加载到加载器的内存中。对它的写入会在容器退出时消失。要保留数据，请挂载卷或 bind mount。
+
+### 卷
+
+| 种类 | 语法 | 主机位置 |
+| --- | --- | --- |
+| 命名卷 | `name:/path` | `ELFO_HOME\volumes\<name>` |
+| Bind mount | `D:\data:/path`，或长格式 `type: bind` | 给定的主机文件夹 |
+| 匿名卷 | 镜像的 `VOLUME`，或 `-v /path` | `ELFO_HOME\containers\<name>\anon\<hash>` |
+| tmpfs | `tmpfs: /path`、`--tmpfs /path` | 仅 RAM |
+
+规则：
+
+- 命名卷的名称不能为空，不能包含 `/`、`\` 或 `:`，也不能以点开头。在简短语法中，不含斜杠或盘符的源是命名卷；带盘符的（如 `D:\data`）是路径。
+- 匿名卷的文件夹是 `anon\<16-hex FNV hash of the guest path>`。它需要一个有名称的容器，并随容器一同删除。
+- 除非该位置已经挂载了其他内容，否则镜像的 `VOLUME` 会成为匿名卷。
+- tmpfs 挂载会在 RAM 中以模式 1777 的目录初始化。`size` 和 `mode` 选项被接受并给出警告，无效果。
+- 只读挂载会被强制执行。
+
+### Copy-up
+
+当受管卷（位于 `ELFO_HOME\volumes` 下，或匿名卷）为空、非只读且没有缓存时，Elfo 会像 Docker 那样，用镜像中该挂载点的内容填充它。Bind mount 和只读卷永远不会被触及。
+
+## MAP_SHARED 与回写
+
+对磁盘文件的可写 `MAP_SHARED` 映射会在 `munmap`、`msync` 和进程退出时写回文件。私有映射从不回写。
+
+## RAM 文件
+
+`ELFO_TMPFS` 中的文件以及容器自己的文件系统都是 RAM 文件。RAM 文件是一个段列表。每个段是一个 `step` 字节的分页 section，预先使用 `SEC_RESERVE` 保留，并随文件增长而提交。段永远不会移动，因此共享映射为每个段放置一个视图。
+
+`ELFO_GROWS` 设置段的大小：
+
+| 值 | 含义 |
+| --- | --- |
+| `kb:N`、`mb:N`、`gb:N` | 段大小，向上取整为 64 KB 的倍数 |
+| 未设置 | `mb:2` |
+
+无效的值会打印 `[loader] ELFO_GROWS invalid (<value>); using mb:2`。
+
+内存如何归还：
+
+- 取消链接文件并关闭其最后一个描述符或映射，会关闭其 section。
+- 缩小文件的 `ftruncate` 会丢弃整个段。
+- 带 `PUNCH_HOLE` 的 `fallocate` 会丢弃整个段。
+- `madvise(DONTNEED)` 归还页面；`MADV_FREE` 和 `MADV_REMOVE` 分别映射到 `MEM_RESET` 和打孔操作。
+
+在项目笔记记录的一次测量中，对 256 MB 进行文件操作后，工作集从 262 MB 降到了 6 MB。内核对每个文件收取约 `step/256`（`mb:2` 时为 8 KB）。一个文件最多可以有 400 万个段（`mb:2` 时为 8 TB）。默认的 `mb:2` 是在这些测量中与最佳结果相差不超过 10% 的最小步长；反复映射非常大的文件时，更大的步长会有收益。
+
+RAM 文件的状态存放在由进程树共享的内存中，并由 `fork` 以相同地址继承，因此同一容器的各个进程看到的是相同的 RAM 文件。
+
+## cache 扩展
+
+`cache` 键是 Elfo 针对 bind mount 的扩展。它在主机文件夹前面增加一个回写缓存，使许多小写入以批量方式到达磁盘。它只在长格式的卷语法中被接受：
+
+```yaml
+services:
+  app:
+    image: app.tar
+    volumes:
+      - type: bind
+        source: D:\data
+        target: /data
+        cache: 8MB
+```
+
+| 形式 | 含义 |
+| --- | --- |
+| `cache: direct` | 不缓存 |
+| `cache: 8MB`（或 `1gb` 等） | 该大小的缓存，日志位于磁盘 |
+| `cache: {size: 8MB, storage: file, path: ...}` | 映射形式。`size` 必填。`storage` 为 `file` 或 `ram`。`path` 覆盖日志位置。未知的键会报错。 |
+
+其行为：
+
+- 回写日志默认是 `<volume>\.elfo\cache.bin`（魔数 `ELFOCAC1`），并且在目录列表中隐藏。
+- 写入一旦被记入日志即被确认。数据会在空闲时（200 ms）、记录超过 1 s 时、缓存已满时、`fsync` 时以及退出时，以合并后的批次写入文件。
+- 日志容量为 `max(size * 2, 256 KB)`。
+- 如果加载器意外终止，下一次挂载会重放有效记录并打印警告。
+- 使用 `storage: ram` 时日志保存在内存中，因此崩溃后无法恢复。
+- 用 `mmap` 映射文件会对该文件关闭缓存。`fork` 和硬链接会清空所有内容并关闭缓存。
+
+!!! note "不提供掉电保护"
+    日志使得加载器终止后可以恢复。它不能防止掉电。
+
+### 命名层
+
+在带缓存的卷上，由 `open(O_CREAT)` 创建的文件最初只存在于 RAM 中。它会在 1 s 后、缓存已满时、`fsync`、`mmap`、退出时，或基于路径的操作时到达磁盘。一个在此之前就被删除的临时文件永远不会触及 NTFS。
+
+## ELFO_HOME 布局
+
+`ELFO_HOME` 默认为 `%USERPROFILE%\.elfo`。
+
+| 路径 | 内容 |
+| --- | --- |
+| `images\<name:tag>.tar` | 已存储的镜像。文件名中不安全的字符写作 `+`。每个 tar 旁边有：`.name` 和 `.meta`（缓存的 ID 和大小）。 |
+| `volumes\<name>` | 命名卷数据 |
+| `meta\volumes\<name>.json`、`meta\networks\<name>.json` | 卷和网络的元数据 |
+| `containers\<name>\` | `spec`、`state`、`log`、`compose.json`，以及匿名卷的 `anon\<hash>` |
+| `run\<pid>` | 正在运行的容器的注册表 |
+| `projects\<project>\...` | Compose 为以 `content` 或 `environment` 给出的 config 和 secret 生成的文件 |
+| `events.jsonl` | 事件日志 |
+| `auth.json` | registry 凭据 |
+| `tmp\` | 构建用的临时空间 |

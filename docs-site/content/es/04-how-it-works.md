@@ -1,0 +1,129 @@
+---
+title: Cómo funciona
+section: Conceptos
+---
+
+# Cómo funciona
+
+Esta página describe lo que hace Elfo entre `loader program` y la primera instrucción del invitado, y cómo sigue funcionando después.
+
+## Panorama general
+
+```text
+  Linux ELF file
+       |
+       v
+  +-----------+   +-----------+   +----------+   +-------------+
+  | mm / files|-->| ELF image |-->| rewrite  |-->| stack, VEH, |--> guest code
+  | /proc     |   | (+ interp)|   | syscalls |   | entry       |    (native CPU)
+  +-----------+   +-----------+   +----------+   +-------------+
+                                                       |
+        guest executes `syscall`  ---->  int3 / jmp stub
+                                                       |
+                                                       v
+                                         vectored exception handler
+                                                       |
+                                                       v
+                                      sys::* (syscall table) -> Windows
+```
+
+El invitado se ejecuta en el mismo proceso de Windows que el cargador. Los punteros de Linux son punteros reales en ese proceso, así que leer la memoria del invitado no requiere copias.
+
+## Secuencia de carga
+
+`loader.rs` realiza estos pasos en orden:
+
+1. Inicia el administrador de memoria (`mm`).
+2. Inicia la capa de archivos y `/proc`.
+3. Mapea la imagen ELF, además de su intérprete cuando el archivo tiene `PT_INTERP`. Los intérpretes como `ld-musl` se leen desde la raíz del invitado.
+4. Reescribe el código ejecutable.
+5. Establece las protecciones de página.
+6. Instala el manejador de excepciones vectorizado (VEH).
+7. Construye la pila inicial: `argc`, `argv`, `envp` y el vector auxiliar.
+8. Salta al punto de entrada.
+
+Los archivos `ET_EXEC` se mapean en sus direcciones fijas. Los archivos `ET_DYN` (PIE y el enlazador dinámico) se ubican en la arena de memoria.
+
+## Intercepción de syscalls
+
+Los programas de Linux x86-64 llaman al kernel con la instrucción `syscall` (bytes `0F 05`). Windows no la entendería. Antes de que el invitado se ejecute, `rewrite.rs` desensambla el código ejecutable con `iced-x86` y reemplaza cada `syscall`:
+
+- El reemplazo por defecto es `int3` más un `nop`. El punto de interrupción lanza una excepción, y el VEH atiende la llamada y reanuda la ejecución después de ella.
+- Ruta rápida: cuando una ventana de al menos 5 bytes termina en el `syscall`, se reemplaza por un `jmp rel32` hacia un pequeño stub que llama directamente al traductor (`sys::fast`). Una ventana se usa solo si ninguna instrucción dentro de ella bifurca ni usa direccionamiento relativo a RIP, y ningún destino de salto cae dentro de ella. En caso contrario, Elfo recurre a `int3`.
+
+Definir `ELFO_NO_TRAMP` (con cualquier valor) desactiva los stubs de salto, lo que resulta útil para comparar las dos rutas.
+
+Solo se modifican los bytes en límites de instrucción. El código ejecutable es una copia privada, reescrita una vez y luego marcada como lectura-ejecución (W^X). Las regiones que el programa mapea como lectura-escritura-ejecución se tratan página por página.
+
+!!! note "Límite"
+    Los saltos indirectos no se verifican. El código generado (JIT) se reescribe cuando el programa hace ejecutable la región; la prueba `tests/jit.rs` cubre esto con y sin los stubs.
+
+### Almacenamiento local de hilo
+
+Los programas de Linux acceden a los datos locales de hilo mediante el segmento `fs`. Windows reserva `fs`/`gs` para su propio uso, así que Elfo lo resuelve por software. Los accesos absolutos `fs:[disp]` se reescriben para leer la base fs del invitado desde el TEB del hilo (el campo ArbitraryUserPointer), de modo que cada hilo tenga su propio valor. Las demás formas se dejan como `int3` y el VEH las emula (`fsemu.rs`, con operaciones ALU enteras en `alu.rs`).
+
+## Modelo de memoria
+
+`mm.rs` administra la memoria del invitado como un marcador de posición de NT (la arena) dividido en páginas de 4 KB, en dos capas:
+
+- Regiones (VMA): lo que el invitado pidió con `mmap`, `mprotect`, `brk` y similares.
+- Vistas: los mapeos reales de Windows, creados con `NtCreateSection`, `NtMapViewOfSection` y `NtUnmapViewOfSection` (`section.rs`), con los códigos de estado de NT convertidos a `errno`.
+
+Los mapeos privados son de copia en escritura. Un archivo que crece se resuelve cuando el acceso provoca el fallo. Un archivo que se reduce se resuelve después de la syscall. NTFS no trunca un archivo mientras algún proceso tenga una vista de él, así que `neighbors.rs` hace que los demás procesos de Elfo suelten sus vistas, deja que el truncamiento ocurra y vuelve a colocar las vistas.
+
+Los archivos que viven en RAM usan una estructura de bloques descrita en [Almacenamiento](storage.md#archivos-en-ram).
+
+### Diferencias con Linux
+
+- Un acceso más allá del final de un mapeo de archivo, o a un rango no mapeado, termina el proceso. En esos casos no se entrega `SIGSEGV` ni `SIGBUS` a un manejador del invitado.
+- Los fallos dentro del propio código del invitado (instrucción ilegal, error de división) sí se convierten en señales (`SIGILL`, `SIGFPE`, `SIGSEGV`).
+
+## Procesos
+
+- `fork`, `vfork` y `clone` usan `RtlCloneUserProcess`, la clonación nativa de procesos de NT, que ofrece semántica de copia en escritura. El hijo es un proceso nuevo de Windows.
+- `execve` reemplaza el programa dentro del mismo proceso de Windows (`exec.rs`).
+- El código de salida que ve el padre es el valor de `exit` del invitado enmascarado con `0xff`. La muerte por señal se informa como 128 más el número de la señal.
+- Una tabla en una sección compartida (`tree.rs`) registra el padre, el grupo de procesos, la sesión, el estado de detención y las señales pendientes de todo el árbol de procesos.
+- El estado compartido que debe sobrevivir a `fork` (archivos en RAM, IPC SysV, bloqueos) vive en memoria que se hereda en la misma dirección.
+
+## Hilos
+
+Cada hilo del invitado es un hilo de Windows. Su base fs vive en su TEB. Una compuerta hace que `fork` espere hasta que los demás hilos salgan del cargador, de modo que un clon nunca capture un hilo en medio del código del cargador.
+
+Las colas de espera de futex viven en la memoria del cargador (`futex.rs`). Tras un `fork`, cada proceso tiene su propia cola, por lo que los despertares de futex entre procesos pueden ser espurios.
+
+## Señales
+
+`signals.rs` y sus submódulos implementan las disposiciones, las máscaras, la entrega en la pila del invitado, `rt_sigreturn` y los temporizadores (`alarm`, `setitimer`, `timer_create`). La entrega construye un marco de señal en la pila del invitado y desvía el hilo hacia el manejador. Las señales enviadas a otros procesos usan la tabla del árbol de procesos.
+
+## Archivos, tuberías y sockets
+
+Las operaciones 1:1 van directamente a Windows. Las tuberías usan tuberías de NT. Los sockets usan Winsock; los sockets de datagramas `AF_UNIX` se transportan sobre UDP loopback, y `SOCK_SEQPACKET` es un flujo con prefijo de longitud. `poll`, `select` y `epoll` se implementan mediante sondeo. Los enlaces simbólicos son enlaces relativos nativos cuando es posible; en caso contrario, un punto de reanálisis al estilo WSL. Los permisos Unix se conservan en una tabla virtual indexada por el ID de archivo NTFS y la hora de creación, y `cred.rs` aplica las comprobaciones de usuario y grupo.
+
+Otros objetos simulados: FIFO, bloqueos `fcntl` y `flock` (en una sección con nombre compartida), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, memoria compartida, semáforos y colas SysV, y una vista `netlink` de los adaptadores de red.
+
+## /proc
+
+`procfs.rs` sirve un `/proc` virtual:
+
+- `/proc/self` y `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `status`, `task/`
+- `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+
+Algunos campos de `stat` se informan como cero.
+
+## Entorno del invitado
+
+El invitado no ve el entorno de Windows. El cargador elimina todas las variables `ELFO_*`, `LOADER_TRACE`, `PROCESSOR_*`, una lista de variables exclusivas de Windows y cualquier valor que sea una ruta de Windows. Luego completa valores por defecto cuando faltan:
+
+| Variable | Valor por defecto |
+| --- | --- |
+| `PATH` | `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` |
+| `HOME` | `/root` |
+| `USER` | `root` |
+| `LOGNAME` | `root` |
+| `SHELL` | `/bin/sh` |
+| `TERM` | `xterm-256color` |
+
+## Rastreo
+
+Define `LOADER_TRACE` para que las partes internas del cargador impriman líneas `[trace]` en stderr.

@@ -1,0 +1,75 @@
+---
+title: 配置
+section: 参考
+---
+
+# 配置
+
+## 环境变量
+
+### 可以设置的变量
+
+| 变量 | 含义 | 默认值 |
+| --- | --- | --- |
+| `ELFO_HOME` | 存放镜像、卷、容器、事件和凭据的文件夹 | `%USERPROFILE%\.elfo` |
+| `ELFO_ROOT` | 独立模式下的 guest 根目录 | 程序所在的文件夹 |
+| `ELFO_TMPFS` | 以逗号分隔的、保留在 RAM 中的 guest 路径前缀。`/` 表示全部。 | 未设置：全部在磁盘上 |
+| `ELFO_GROWS` | RAM 文件段大小：`kb:N`、`mb:N` 或 `gb:N`，向上取整到 64 KB | `mb:2` |
+| `ELFO_SANDBOX` | `0` 不隔离，`1` 仅 Job Object，其他情况下 `run <image>` 使用 AppContainer 加 Job | 未设置 |
+| `ELFO_LIMIT_MEMORY` | Job Object 的每进程内存限制，单位为字节 | 2 GiB |
+| `ELFO_LIMIT_PROCESSES` | Job Object 的最大活动进程数 | 256 |
+| `ELFO_NO_TRAMP` | 如果设置（任意值），禁用 `syscall` 和 `fs:` 访问的跳转 stub | 未设置 |
+| `ELFO_HUB` | `search` 的基础 URL | `https://hub.docker.com` |
+| `LOADER_TRACE` | 如果设置，向 stderr 打印 `[trace]` 行 | 未设置 |
+| `ELFO_DUMP` | 退出时把 RAM 文件系统作为层 tar 写入给定文件。由 Dockerfile `RUN` 使用。 | 未设置 |
+
+对于 `run <image>`，manifest（`mem_limit`、`pids_limit`、`deploy.resources.limits`）会设置这两个限制变量。参见[隔离](isolation.md)。
+
+### Compose 变量
+
+`COMPOSE_FILE`、`COMPOSE_PATH_SEPARATOR`、`COMPOSE_ENV_FILES`、`COMPOSE_DISABLE_ENV_FILE`、`COMPOSE_PROFILES` 和 `COMPOSE_PROJECT_NAME`。参见 [Compose](compose.md)。
+
+### 内部变量
+
+加载器会为其自己的子进程设置这些变量。请不要手动设置。
+
+| 变量 | 用途 |
+| --- | --- |
+| `ELFO_SANDBOX_CHILD` | 标记沙盒子进程 |
+| `ELFO_CHANNEL` | 代理的管道句柄（请求、回复、文件夹） |
+| `ELFO_PACKAGE` | 承载镜像和 manifest 的内存 section 的句柄 |
+| `ELFO_NETWORK` | 网络类型：`bridge`、`none`、`internal`、`host` |
+| `ELFO_CTL` | 容器的控制文件夹 |
+| `ELFO_ID` | 正在运行的容器在注册表中的 id |
+| `ELFO_NAME` | 容器名称（同时也是匿名卷的键） |
+| `ELFO_SERVICE`、`ELFO_PROJECT` | Compose 服务和项目 |
+| `ELFO_SUPERVISED` | 标记在重启 supervisor 之下的运行 |
+| `ELFO_TEE_LOG` | 使前台运行把其输出复制到容器日志 |
+
+所有 `ELFO_*` 变量和 `LOADER_TRACE` 都会从 guest 的环境中移除。
+
+## ELFO_HOME 布局
+
+文件和文件夹的表格请参见[存储](storage.md)。
+
+## 退出码
+
+| 代码 | 含义 |
+| --- | --- |
+| 0 到 255 | guest 的退出状态（`exit & 0xff`） |
+| 128 + n | guest 因信号 `n` 而终止 |
+| 137 | 进程在未报告的情况下消失的容器，或被健康检查 supervisor 杀死的容器 |
+| 1 | 加载器错误。消息会以 `[loader] <message>` 的形式打印到 stderr。 |
+| 2 | 用法错误 |
+
+## 命令概览
+
+| 形式 | 含义 |
+| --- | --- |
+| `loader <program> [args...]` | 运行 Linux ELF 文件 |
+| `loader build ...` | 构建镜像 |
+| `loader run ...` | 运行镜像 |
+| `loader compose ...` | Compose 命令 |
+| `loader <docker command> ...` | `exec`、`attach`、`diff`、`export`、`cp`、`create`、`start`、`stop`、`restart`、`kill`、`rm`、`ps`、`inspect`、`logs`、`wait`、`pause`、`unpause`、`top`、`stats`、`port`、`rename`、`update`、`events`、`volume`、`network`、`system`、`version`、`info`、`prune`、`images`、`tag`、`rmi`、`save`、`load`、`pull`、`import`、`history`、`commit`、`login`、`logout`、`push`、`search` |
+
+别名：`image ls` 和 `image list` 是 `images`，`image rm` 是 `rmi`，还有 `image inspect`、`image prune`、`container ls`（`ps`）、`container rm`（`rm`）、`buildx build` 和 `builder build`（`build`），以及 `builder prune`。

@@ -1,0 +1,99 @@
+---
+title: 镜像
+section: 指南
+---
+
+# 镜像
+
+Elfo 镜像是 OCI 或 `docker save` 的 tar 文件。本页介绍如何构建、存储、传输和运行镜像。
+
+## 存储
+
+镜像以 `<name:tag>.tar` 的形式存放在 `ELFO_HOME\images` 中。没有标签的名称会获得 `:latest`。每个 tar 都带有一个 `.name` 文件和一个缓存镜像 ID 与大小的 `.meta` 文件，因此列出镜像很快。
+
+## 从根文件系统构建
+
+```powershell
+loader build <rootfs> <compose.yml> -o <image.tar>
+```
+
+当恰好有两个独立参数时使用这种形式。该文件夹成为镜像文件系统。Compose 文件提供 entrypoint 或 command（二者必须有其一）。该命令会打印 `[loader] image <output>: <n> entries`。
+
+## 从 Dockerfile 构建
+
+```powershell
+loader build [OPTIONS] <context>
+```
+
+Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 stdin 读取。你需要 `-t name` 或 `-o output`，否则命令会以 "build needs -t name or -o output" 失败。构建成功会打印 `writing image sha256:<id>` 和 `naming to <name>`。
+
+上下文可以是：文件夹、tar 文件、`-`（stdin 上的 tar）、http(s) tarball，或 git URL（需要 `PATH` 中有 `git`；支持 `#ref:subdir`）。
+
+### 选项
+
+| 选项 | 含义 |
+| --- | --- |
+| `-t, --tag` | 为镜像命名 |
+| `-f, --file` | Dockerfile 路径 |
+| `-o, --output` | 输出；类型有 `tar`、`oci`、`local`、`docker`、`image` |
+| `--target` | 构建到哪个阶段为止 |
+| `--build-arg` | 构建参数。值为空时读取主机环境变量。 |
+| `--label` | 添加标签 |
+| `--platform` | 仅接受 `linux/amd64` 的变体；其他会报错 |
+| `--secret` | `id=`、`src=` 或 `source=`、`env=` |
+| `--build-context name=path` | 额外的具名上下文 |
+| `--iidfile` | 把镜像 ID 写入文件 |
+| `--no-cache`、`--pull`、`-q`、`--push`、`--progress` | 与 Docker 相同 |
+
+以下选项会被接受并给出警告，但被忽略：`--network`、`--add-host`、`--ssh`、`--cache-from`、`--cache-to`、`--shm-size`、`--ulimit`、`-m`、`--memory-swap`、`--cpu-*`、`--cpuset-*`、`--cgroup-parent`、`--isolation`、`--security-opt`、`--squash`、`--compress`、`--provenance`、`--sbom`、`--attest`、`--builder`、`--call` 和 `--no-cache-filter`。
+
+### 支持的指令
+
+`FROM`（支持阶段和 `--platform`）、`ARG`、`ENV`、`WORKDIR`、`USER`、`CMD`、`ENTRYPOINT`、`SHELL`、`RUN`（包括用于 secret 的 `--mount` 和 heredoc）、`COPY` 和 `ADD`（支持 `--chown`、`--chmod`、`--link`、`--exclude`、`--parents`；`ADD` 接受 URL 和 git 源）、`HEALTHCHECK`、`EXPOSE`、`LABEL`、`VOLUME`、`STOPSIGNAL`、`MAINTAINER` 和 `ONBUILD`。
+
+未知指令会以 `unknown instruction: X` 终止构建。`FROM scratch` 可用，其他基础镜像从存储中获取或拉取。
+
+`RUN` 会针对当前阶段执行 `loader run <image>`，并带有 `ELFO_SANDBOX=0`，因为构建以 root 身份进行。
+
+!!! note "单层"
+    每个阶段的文件系统都保存在内存中。结果始终是单层镜像。
+
+### .dockerignore
+
+支持 `.dockerignore`，包括否定模式和 `**`。如果 `COPY` 的源被忽略，会失败并给出说明它被 `.dockerignore` 忽略的错误。
+
+## 运行镜像
+
+```powershell
+loader run <image> [-f compose.yml] [args...]
+loader run -f compose.yml [args...]
+```
+
+已存在的文件路径会被原样使用；否则会在存储中查找该名称。`run` 从不拉取镜像。如果镜像既没有定义 `Entrypoint` 也没有定义 `Cmd`，并且你也没有传入参数，命令会失败。
+
+`run` 可以读取多层 OCI 和 `docker save` 镜像（包括 distroless 镜像），应用 `.wh.*` whiteout，并解压 gzip 和 zstd 层。
+
+### 有效配置
+
+Elfo 只从镜像配置中读取这些字段：`Entrypoint`、`Cmd`、`Env`、`WorkingDir`、`User`、`Healthcheck`、`Volumes` 和 `StopSignal`。端口和限制来自 Compose。
+
+Compose 优先于镜像：
+
+- 如果 Compose 设置了 `entrypoint`，镜像的 `Cmd` 会被丢弃。
+- 如果 Compose 两者都没有设置，则使用镜像的值。
+- 环境变量以镜像的变量为起点，Compose 的值会覆盖它们。
+
+构建 manifest 时发现的警告会以 `[loader] warning: ...` 的形式打印。
+
+## 传输镜像
+
+| 命令 | 行为 |
+| --- | --- |
+| `pull NAME[:TAG\|@DIGEST]` | 通过 Windows WinHTTP 下载（TLS 和代理由 Windows 提供）。从 index 中选取 `linux/amd64` manifest，校验每个 blob 的 SHA-256，并打印 `[loader] downloading <digest>`。结尾不会显示 digest 行。 |
+| `push NAME[:TAG]` | 推送到 registry。`-a` 推送仓库的所有标签。 |
+| `load [-i file] [-t name] [-q]` | 加载 tar。名称来自 `RepoTags` 或 OCI 的 `ref.name` 注解，或 `-t`。完全没有名称时会失败："the image carries no name: use load <tar> -t name[:tag]"。 |
+| `save`、`import`、`tag`、`rmi`、`history`、`commit`、`images`、`image inspect`、`image prune` | 与 Docker 相同 |
+| `login`、`logout` | 凭据存储在 `ELFO_HOME\auth.json` 中（base64 的 `auths`）。Docker Hub 的别名映射到 `registry-1.docker.io`。 |
+| `search` | 查询 Docker Hub。`ELFO_HUB` 覆盖基础 URL（测试中使用）。 |
+
+`builder prune` 会打印 `Total:	0B`，因为没有构建缓存。

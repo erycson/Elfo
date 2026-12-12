@@ -1,0 +1,87 @@
+---
+title: Install
+section: Getting started
+---
+
+# Install
+
+Elfo is built from source. There is no installer.
+
+## Requirements
+
+- A 64-bit Windows host. The isolation layer uses AppContainer and Job Objects, which are Windows 8 and later features; the project has been developed on Windows 11.
+- A Rust toolchain that supports the 2024 edition (`edition = "2024"` in `Cargo.toml`).
+- Optional, for the test fixtures: Python with the `ziglang` package, and network access to download Alpine packages.
+
+!!! note "Unverified"
+    The minimum Windows and Rust versions are not stated anywhere in the repository. The values above are inferred from the APIs and the Cargo edition.
+
+## Build from source
+
+The Cargo package is named `loader`, and the binary is `loader.exe`.
+
+```powershell
+cargo build --release
+```
+
+The result is `target\release\loader.exe`. Copy it anywhere or add its folder to `PATH`. The rest of this documentation writes `loader` for this executable.
+
+The crate depends on `flate2`, `iced-x86`, `ruzstd`, `saphyr`, `serde_json`, `tar` and `windows-sys`. Cargo downloads them.
+
+## Test fixtures
+
+The test suite runs real Linux binaries. Two kinds of fixtures exist.
+
+### Programs compiled from C
+
+Small C programs live in `fixtures\musl` (static, linked against musl) and `fixtures\nolibc` (freestanding, no libc). They are compiled with Zig acting as a C cross-compiler for the target `x86_64-linux-musl`. There is no `gcc` or `clang` requirement.
+
+```powershell
+python -m pip install ziglang
+.\fixtures\build.ps1
+```
+
+The script compiles each `.c` file in place and prints the size of each result.
+
+### Alpine binaries
+
+BusyBox, musl, PHP and Python come from Alpine Linux v3.21. They are downloaded on demand and are not committed to git.
+
+```powershell
+.\fixtures\alpine\fetch.ps1        # static busybox
+.\fixtures\alpine-dyn\fetch.ps1    # dynamic busybox and ld-musl
+python fixtures\alpine-php\fetch.py
+python fixtures\alpine-py\fetch.py
+```
+
+Tests that need these binaries are skipped, with a message, when the files are missing.
+
+## Verify the installation
+
+Run a static binary from the fixtures:
+
+```powershell
+.\target\release\loader.exe fixtures\alpine\busybox echo hi world
+```
+
+Expected output:
+
+```text
+hi world
+```
+
+Run the test suite and the lint check:
+
+```powershell
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+With no arguments, `loader` prints its usage:
+
+```text
+usage: loader <program> [args...] | build <rootfs> <compose.yml> -o <image> | run <image> [-f compose.yml] [args...]
+```
+
+!!! note "Git Bash"
+    In Git Bash, set `MSYS_NO_PATHCONV=1` when you pass arguments that start with `/`. Otherwise the shell rewrites them into Windows paths. See [Troubleshooting](troubleshooting.md).

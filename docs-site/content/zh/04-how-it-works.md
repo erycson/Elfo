@@ -1,0 +1,129 @@
+---
+title: 工作原理
+section: 概念
+---
+
+# 工作原理
+
+本页描述 Elfo 从 `loader program` 到 guest 第一条指令之间做了什么，以及之后如何持续运行。
+
+## 概览
+
+```text
+  Linux ELF file
+       |
+       v
+  +-----------+   +-----------+   +----------+   +-------------+
+  | mm / files|-->| ELF image |-->| rewrite  |-->| stack, VEH, |--> guest code
+  | /proc     |   | (+ interp)|   | syscalls |   | entry       |    (native CPU)
+  +-----------+   +-----------+   +----------+   +-------------+
+                                                       |
+        guest executes `syscall`  ---->  int3 / jmp stub
+                                                       |
+                                                       v
+                                         vectored exception handler
+                                                       |
+                                                       v
+                                      sys::* (syscall table) -> Windows
+```
+
+guest 与加载器运行在同一个 Windows 进程中。Linux 指针就是该进程中的真实指针，因此读取 guest 内存不需要拷贝。
+
+## 加载顺序
+
+`loader.rs` 按顺序执行以下步骤：
+
+1. 启动内存管理器（`mm`）。
+2. 启动文件层和 `/proc`。
+3. 映射 ELF 镜像；如果文件带有 `PT_INTERP`，还要映射其解释器。`ld-musl` 之类的解释器从 guest 根目录读取。
+4. 重写可执行代码。
+5. 设置页面保护。
+6. 安装向量化异常处理程序（VEH）。
+7. 构建初始栈：`argc`、`argv`、`envp` 和辅助向量。
+8. 跳转到入口点。
+
+`ET_EXEC` 文件被映射到其固定地址。`ET_DYN` 文件（PIE 和动态链接器）被放置在内存 arena 中。
+
+## Syscall 拦截
+
+x86-64 Linux 程序通过 `syscall` 指令（字节 `0F 05`）调用内核。Windows 无法理解它。在 guest 运行之前，`rewrite.rs` 使用 `iced-x86` 对可执行代码进行反汇编，并替换每一条 `syscall`：
+
+- 默认的替换是 `int3` 加一个 `nop`。断点会引发异常，由 VEH 处理该调用并在其后继续执行。
+- 更快的路径：当一个至少 5 字节的窗口以 `syscall` 结尾时，它会被替换为 `jmp rel32`，跳转到一个直接调用翻译器的小型 stub（`sys::fast`）。只有当窗口内没有任何指令发生分支或使用 RIP 相对寻址，并且没有跳转目标落在窗口内部时，才会使用窗口。否则 Elfo 会回退到 `int3`。
+
+设置 `ELFO_NO_TRAMP`（任意值）会禁用跳转 stub，这在比较两条路径时很有用。
+
+只有位于指令边界上的字节会被修改。可执行代码是一份私有拷贝，只重写一次，然后设为只读可执行（W^X）。程序映射为可读写可执行的区域则按页处理。
+
+!!! note "限制"
+    间接跳转不会被检查。生成的代码（JIT）会在程序把该区域设为可执行时被重写；测试 `tests/jit.rs` 在启用和不启用 stub 两种情况下都覆盖了这一点。
+
+### 线程局部存储
+
+Linux 程序通过 `fs` 段访问线程局部数据。Windows 把 `fs`/`gs` 留作自用，因此 Elfo 用软件方式处理。绝对的 `fs:[disp]` 访问被重写为从线程的 TEB（ArbitraryUserPointer 字段）读取 guest 的 fs base，这样每个线程都有自己的值。其他形式保持为 `int3`，由 VEH 模拟（`fsemu.rs`，整数 ALU 运算在 `alu.rs` 中）。
+
+## 内存模型
+
+`mm.rs` 把 guest 内存作为一个 NT 占位区（arena）来管理，并划分为 4 KB 页，分为两层：
+
+- 区域（VMA）：guest 通过 `mmap`、`mprotect`、`brk` 等请求的内容。
+- 视图（View）：实际的 Windows 映射，通过 `NtCreateSection`、`NtMapViewOfSection` 和 `NtUnmapViewOfSection` 创建（`section.rs`），NT 状态码被映射为 `errno`。
+
+私有映射是写时复制的。增长的文件在访问触发 fault 时处理。缩小的文件在 syscall 之后处理。只要有任何进程持有某个文件的视图，NTFS 就不会截断该文件，因此 `neighbors.rs` 会让其他 Elfo 进程放弃它们的视图，待截断完成后再把视图恢复。
+
+存放在 RAM 中的文件使用一种块结构，参见[存储](storage.md)。
+
+### 与 Linux 的差异
+
+- 访问文件映射末尾之后的位置，或访问未映射的范围，会终止进程。这些情况下不会向 guest 的处理程序投递 `SIGSEGV` 或 `SIGBUS`。
+- guest 自身代码内部的 fault（非法指令、除法错误）确实会变成信号（`SIGILL`、`SIGFPE`、`SIGSEGV`）。
+
+## 进程
+
+- `fork`、`vfork` 和 `clone` 使用 `RtlCloneUserProcess`，即原生的 NT 进程克隆，它提供写时复制语义。子进程是一个新的 Windows 进程。
+- `execve` 在同一个 Windows 进程内替换程序（`exec.rs`）。
+- 父进程看到的退出码是 guest 的 `exit` 值与 `0xff` 按位与的结果。因信号而死亡会报告为 128 加信号编号。
+- 一个位于共享 section 中的表（`tree.rs`）记录了整个进程树的父进程、进程组、会话、停止状态和待处理信号。
+- 必须在 `fork` 之后保留的共享状态（RAM 文件、SysV IPC、锁）存放在以相同地址继承的内存中。
+
+## 线程
+
+每个 guest 线程都是一个 Windows 线程。它的 fs base 存放在其 TEB 中。一个 gate 会让 `fork` 等待，直到其他线程离开加载器，这样克隆就不会捕获到正处于加载器代码中间的线程。
+
+Futex 等待队列存放在加载器的内存中（`futex.rs`）。跨越 `fork` 后每个进程有自己的队列，因此跨进程的 futex 唤醒可能是虚假的。
+
+## 信号
+
+`signals.rs` 及其子模块实现了处置方式、掩码、在 guest 栈上投递、`rt_sigreturn` 以及定时器（`alarm`、`setitimer`、`timer_create`）。投递时会在 guest 栈上构建信号帧，并把线程转向处理程序。发送给其他进程的信号使用进程树表。
+
+## 文件、管道和套接字
+
+1:1 的操作直接交给 Windows。管道使用 NT 管道。套接字使用 Winsock；`AF_UNIX` 数据报套接字通过 UDP loopback 承载，`SOCK_SEQPACKET` 是带长度前缀的流。`poll`、`select` 和 `epoll` 通过轮询实现。符号链接在可能时使用原生相对链接，否则使用 WSL 风格的重解析点。Unix 权限保存在一张虚拟表中，以 NTFS 文件 ID 和创建时间为键，并由 `cred.rs` 执行用户和组检查。
+
+其他被模拟的对象：FIFO、`fcntl` 和 `flock` 锁（位于共享的具名 section 中）、`inotify`、`SCM_RIGHTS`、`eventfd`、`timerfd`、`pidfd`、SysV 共享内存、信号量和队列，以及网络适配器的 `netlink` 视图。
+
+## /proc
+
+`procfs.rs` 提供一个虚拟的 `/proc`：
+
+- `/proc/self` 和 `/proc/<pid>`：`cmdline`、`comm`、`cwd`、`environ`、`exe`、`fd/`、`maps`、`mountinfo`、`root`、`stat`、`status`、`task/`
+- `/proc/meminfo`、`/proc/cpuinfo`、`/proc/uptime`
+
+部分 `stat` 字段会报告为零。
+
+## Guest 环境
+
+guest 看不到 Windows 环境。加载器会移除所有 `ELFO_*` 变量、`LOADER_TRACE`、`PROCESSOR_*`、一份仅限 Windows 的变量列表，以及任何值为 Windows 路径的变量。然后在缺失时填入默认值：
+
+| 变量 | 默认值 |
+| --- | --- |
+| `PATH` | `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` |
+| `HOME` | `/root` |
+| `USER` | `root` |
+| `LOGNAME` | `root` |
+| `SHELL` | `/bin/sh` |
+| `TERM` | `xterm-256color` |
+
+## 跟踪
+
+设置 `LOADER_TRACE` 后，加载器内部会向 stderr 打印 `[trace]` 行。

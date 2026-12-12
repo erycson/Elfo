@@ -1,0 +1,131 @@
+---
+title: Storage
+section: Concepts
+---
+
+# Storage
+
+Elfo has two worlds of data: the guest's own file system (in RAM for a container) and the host disk (volumes and bind mounts). This page explains how each works and how they connect.
+
+## Principles
+
+- Guest memory is application memory. An in-RAM file and a `mmap` over it live in the loader's memory and disappear when the process ends. None of it goes to a host file.
+- A write to a guest file that lives on disk writes to the real disk, with the behavior of a real file.
+- Operations that map 1:1 to Windows go straight to Windows. Only what Windows lacks is simulated.
+
+## Standalone mode
+
+With `loader <program>`, the guest root is the program's folder, or the folder in `ELFO_ROOT`. Everything is on disk unless you ask otherwise with `ELFO_TMPFS`, a comma-separated list of guest path prefixes kept in RAM:
+
+```powershell
+$env:ELFO_TMPFS = "/tmp,/run"
+loader fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
+```
+
+A value of `/` puts everything in RAM. If `ELFO_TMPFS` is absent, everything is on disk.
+
+## Container mode
+
+In `loader run <image>` the image's file system is loaded into the loader's memory. Writes to it vanish when the container exits. To keep data, mount a volume or a bind mount.
+
+### Volumes
+
+| Kind | Syntax | Host location |
+| --- | --- | --- |
+| Named volume | `name:/path` | `ELFO_HOME\volumes\<name>` |
+| Bind mount | `D:\data:/path`, or long form `type: bind` | The given host folder |
+| Anonymous volume | image `VOLUME`, or `-v /path` | `ELFO_HOME\containers\<name>\anon\<hash>` |
+| tmpfs | `tmpfs: /path`, `--tmpfs /path` | RAM only |
+
+Rules:
+
+- A named volume's name must not be empty, must not contain `/`, `\` or `:`, and must not start with a dot. In short syntax, a source with no slash or drive letter is a named volume; a drive letter such as `D:\data` is a path.
+- An anonymous volume's folder is `anon\<16-hex FNV hash of the guest path>`. It requires a named container and is removed with the container.
+- An image `VOLUME` becomes an anonymous volume unless something is already mounted there.
+- tmpfs mounts are seeded as directories with mode 1777 in RAM. The `size` and `mode` options are accepted with a warning and have no effect.
+- Read-only mounts are enforced.
+
+### Copy-up
+
+When a managed volume (under `ELFO_HOME\volumes`, or an anonymous one) is empty, not read-only and has no cache, Elfo fills it with the image's content for that mount point, as Docker does. Bind mounts and read-only volumes are never touched.
+
+## MAP_SHARED and write-back
+
+A writable `MAP_SHARED` mapping of a disk file is written back to the file on `munmap`, `msync` and process exit. Private mappings never write back.
+
+## RAM files
+
+Files in `ELFO_TMPFS` and the container's own file system are RAM files. A RAM file is a list of segments. Each segment is a paging section of `step` bytes, reserved up front with `SEC_RESERVE` and committed as the file grows. Segments never move, so a shared mapping places one view per segment.
+
+`ELFO_GROWS` sets the segment size:
+
+| Value | Meaning |
+| --- | --- |
+| `kb:N`, `mb:N`, `gb:N` | Segment size, rounded up to a multiple of 64 KB |
+| unset | `mb:2` |
+
+An invalid value prints `[loader] ELFO_GROWS invalid (<value>); using mb:2`.
+
+How memory is returned:
+
+- Unlinking a file and closing its last descriptor or mapping closes its sections.
+- `ftruncate` that shrinks drops whole segments.
+- `fallocate` with `PUNCH_HOLE` drops whole segments.
+- `madvise(DONTNEED)` returns pages; `MADV_FREE` and `MADV_REMOVE` map to `MEM_RESET` and a hole punch.
+
+In a measurement recorded in the project notes, the working set dropped from 262 MB to 6 MB after file operations on 256 MB. The kernel charges about `step/256` per file (8 KB with `mb:2`). A file may have up to 4 million segments (8 TB with `mb:2`). The default of `mb:2` was the smallest step within 10% of the best result in those measurements; repeatedly mapping very large files gains from a larger step.
+
+RAM file state lives in memory shared by the process tree and is inherited by `fork` at the same address, so the processes of one container see the same RAM files.
+
+## The cache extension
+
+The `cache` key is an Elfo extension for bind mounts. It adds a write-back cache in front of a host folder, so many small writes reach the disk in batches. It is accepted only in the long volume syntax:
+
+```yaml
+services:
+  app:
+    image: app.tar
+    volumes:
+      - type: bind
+        source: D:\data
+        target: /data
+        cache: 8MB
+```
+
+| Form | Meaning |
+| --- | --- |
+| `cache: direct` | No caching |
+| `cache: 8MB` (or `1gb`, etc.) | Cache of that size, log on disk |
+| `cache: {size: 8MB, storage: file, path: ...}` | Map form. `size` is required. `storage` is `file` or `ram`. `path` overrides the log location. Unknown keys are an error. |
+
+How it behaves:
+
+- The write-back log is `<volume>\.elfo\cache.bin` by default (magic `ELFOCAC1`) and is hidden from directory listings.
+- A write is acknowledged once it is logged. Data drains to the file in coalesced batches when idle (200 ms), when a record is older than 1 s, when the cache is full, on `fsync` and at exit.
+- Log capacity is `max(size * 2, 256 KB)`.
+- If the loader dies, the next mount replays the valid records and prints a warning.
+- With `storage: ram` the log lives in memory, so there is no recovery after a crash.
+- Mapping a file with `mmap` turns the cache off for that file. `fork` and hard links drain everything and turn the cache off.
+
+!!! note "Not power-loss protection"
+    The log makes recovery possible after the loader dies. It does not protect against power loss.
+
+### Naming layer
+
+On a cached volume, a file created by `open(O_CREAT)` is born only in RAM. It reaches the disk after 1 s, when the cache fills, on `fsync`, `mmap`, at exit, or on a path-based operation. A temporary file that is deleted first never touches NTFS.
+
+## ELFO_HOME layout
+
+`ELFO_HOME` defaults to `%USERPROFILE%\.elfo`.
+
+| Path | Content |
+| --- | --- |
+| `images\<name:tag>.tar` | Stored images. Characters unsafe in file names are written as `+`. Next to each tar: `.name` and `.meta` (cached ID and size). |
+| `volumes\<name>` | Named volume data |
+| `meta\volumes\<name>.json`, `meta\networks\<name>.json` | Volume and network metadata |
+| `containers\<name>\` | `spec`, `state`, `log`, `compose.json`, and `anon\<hash>` for anonymous volumes |
+| `run\<pid>` | Registry of running containers |
+| `projects\<project>\...` | Files that Compose materializes for configs and secrets given as `content` or `environment` |
+| `events.jsonl` | Event log |
+| `auth.json` | Registry credentials |
+| `tmp\` | Scratch space for builds |

@@ -1,0 +1,129 @@
+---
+title: How it works
+section: Concepts
+---
+
+# How it works
+
+This page describes what Elfo does between `loader program` and the guest's first instruction, and how it keeps running afterward.
+
+## Overview
+
+```text
+  Linux ELF file
+       |
+       v
+  +-----------+   +-----------+   +----------+   +-------------+
+  | mm / files|-->| ELF image |-->| rewrite  |-->| stack, VEH, |--> guest code
+  | /proc     |   | (+ interp)|   | syscalls |   | entry       |    (native CPU)
+  +-----------+   +-----------+   +----------+   +-------------+
+                                                       |
+        guest executes `syscall`  ---->  int3 / jmp stub
+                                                       |
+                                                       v
+                                         vectored exception handler
+                                                       |
+                                                       v
+                                      sys::* (syscall table) -> Windows
+```
+
+The guest runs in the same Windows process as the loader. Linux pointers are real pointers in that process, so reading guest memory needs no copy.
+
+## Load sequence
+
+`loader.rs` does these steps in order:
+
+1. Start the memory manager (`mm`).
+2. Start the file layer and `/proc`.
+3. Map the ELF image, plus its interpreter when the file has `PT_INTERP`. Interpreters such as `ld-musl` are read from the guest root.
+4. Rewrite the executable code.
+5. Set page protections.
+6. Install the vectored exception handler (VEH).
+7. Build the initial stack: `argc`, `argv`, `envp` and the auxiliary vector.
+8. Jump to the entry point.
+
+`ET_EXEC` files are mapped at their fixed addresses. `ET_DYN` files (PIE and the dynamic linker) are placed in the memory arena.
+
+## Syscall interception
+
+x86-64 Linux programs call the kernel with the `syscall` instruction (bytes `0F 05`). Windows would not understand it. Before the guest runs, `rewrite.rs` disassembles the executable code with `iced-x86` and replaces each `syscall`:
+
+- The default replacement is `int3` plus a `nop`. The breakpoint raises an exception, and the VEH handles the call and resumes after it.
+- Faster path: when a window of at least 5 bytes ends in the `syscall`, it is replaced by a `jmp rel32` to a small stub that calls the translator directly (`sys::fast`). A window is used only if no instruction in it branches or uses RIP-relative addressing, and no jump target lands inside it. Otherwise Elfo falls back to `int3`.
+
+Setting `ELFO_NO_TRAMP` (any value) disables the jump stubs, which is useful to compare the two paths.
+
+Only bytes on instruction boundaries are changed. Executable code is a private copy, rewritten once and then made read-execute (W^X). Regions that the program maps read-write-execute are handled page by page.
+
+!!! note "Limit"
+    Indirect jumps are not checked. Generated code (JIT) is rewritten when the program makes the region executable; the test `tests/jit.rs` covers this with and without the stubs.
+
+### Thread-local storage
+
+Linux programs address thread-local data through the `fs` segment. Windows reserves `fs`/`gs` for its own use, so Elfo handles it in software. Absolute `fs:[disp]` accesses are rewritten to read the guest's fs base from the thread's TEB (the ArbitraryUserPointer field) so each thread has its own value. Other forms stay as `int3` and are emulated by the VEH (`fsemu.rs`, with integer ALU operations in `alu.rs`).
+
+## Memory model
+
+`mm.rs` manages guest memory as an NT placeholder (the arena) sliced into 4 KB pages, in two layers:
+
+- Regions (VMAs): what the guest asked for with `mmap`, `mprotect`, `brk` and so on.
+- Views: the actual Windows mappings, created with `NtCreateSection`, `NtMapViewOfSection` and `NtUnmapViewOfSection` (`section.rs`), with NT status codes mapped to `errno`.
+
+Private mappings are copy-on-write. A file that grows is resolved when the access faults. A file that shrinks is resolved after the syscall. NTFS will not truncate a file while any process has a view of it, so `neighbors.rs` makes other Elfo processes drop their views, lets the truncation happen and puts the views back.
+
+Files that live in RAM use a block structure described in [Storage](storage.md#ram-files).
+
+### Differences from Linux
+
+- An access past the end of a file mapping, or to an unmapped range, ends the process. No `SIGSEGV` or `SIGBUS` is delivered to a guest handler for those cases.
+- Faults inside the guest's own code (illegal instruction, divide error) do become signals (`SIGILL`, `SIGFPE`, `SIGSEGV`).
+
+## Processes
+
+- `fork`, `vfork` and `clone` use `RtlCloneUserProcess`, the native NT process clone, which gives copy-on-write semantics. The child is a new Windows process.
+- `execve` replaces the program inside the same Windows process (`exec.rs`).
+- The exit code seen by the parent is the guest's `exit` value masked with `0xff`. Death by signal is reported as 128 plus the signal number.
+- A table in a shared section (`tree.rs`) records parent, process group, session, stop state and pending signals for the whole process tree.
+- Shared state that must survive `fork` (RAM files, SysV IPC, locks) lives in memory that is inherited at the same address.
+
+## Threads
+
+Each guest thread is a Windows thread. Its fs base lives in its TEB. A gate makes `fork` wait until the other threads leave the loader, so a clone never captures a thread in the middle of loader code.
+
+Futex wait queues live in the loader's memory (`futex.rs`). Across a `fork` each process has its own queue, so cross-process futex wake-ups can be spurious.
+
+## Signals
+
+`signals.rs` and its submodules implement dispositions, masks, delivery on the guest stack, `rt_sigreturn`, and timers (`alarm`, `setitimer`, `timer_create`). Delivery builds a signal frame on the guest stack and diverts the thread to the handler. Signals sent to other processes use the process-tree table.
+
+## Files, pipes and sockets
+
+1:1 operations go straight to Windows. Pipes use NT pipes. Sockets use Winsock; `AF_UNIX` datagram sockets are carried over UDP loopback, and `SOCK_SEQPACKET` is a stream with a length prefix. `poll`, `select` and `epoll` are implemented by polling. Symlinks are native relative links when possible, otherwise a WSL-style reparse point. Unix permissions are kept in a virtual table keyed by the NTFS file ID and creation time, and `cred.rs` enforces user and group checks.
+
+Other simulated objects: FIFOs, `fcntl` and `flock` locks (in a shared named section), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, SysV shared memory, semaphores and queues, and a `netlink` view of the network adapters.
+
+## /proc
+
+`procfs.rs` serves a virtual `/proc`:
+
+- `/proc/self` and `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `status`, `task/`
+- `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+
+Some `stat` fields are reported as zero.
+
+## Guest environment
+
+The guest does not see the Windows environment. The loader removes every `ELFO_*` variable, `LOADER_TRACE`, `PROCESSOR_*`, a list of Windows-only variables and any value that is a Windows path. It then fills defaults when missing:
+
+| Variable | Default |
+| --- | --- |
+| `PATH` | `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` |
+| `HOME` | `/root` |
+| `USER` | `root` |
+| `LOGNAME` | `root` |
+| `SHELL` | `/bin/sh` |
+| `TERM` | `xterm-256color` |
+
+## Tracing
+
+Set `LOADER_TRACE` to print `[trace]` lines to stderr from the loader's internals.

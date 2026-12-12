@@ -1,0 +1,78 @@
+---
+title: Rede
+section: Conceitos
+---
+
+# Rede
+
+O Elfo não cria adaptadores de rede virtuais. Os sockets do convidado são sockets Winsock reais. O loader traduz as portas e roteia o tráfego entre contêineres por meio de endereços de loopback virtuais.
+
+## Portas
+
+O convidado enxerga seus próprios números de porta, e o Elfo os mapeia para portas do host.
+
+- Uma porta publicada `8080:80` mapeia a porta 8080 do host para a porta 80 do convidado. O convidado escuta na 80, e `getsockname`, `accept` e `recvfrom` reportam todos 80.
+- Uma porta não publicada recebe uma porta livre escolhida pelo sistema. Ela só é alcançável pelo próprio contêiner, por meio do número de porta do convidado.
+- Com `network_mode: host`, o convidado usa diretamente os números de porta do host.
+
+A tabela de porta do convidado para porta real é mantida em arquivos em `%TEMP%\elfo-ports-<root>` e na memória. A tabela reversa fica apenas na memória.
+
+A sintaxe de portas aceita intervalos, um endereço na frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) e um sufixo de protocolo `tcp`, `udp` ou `sctp`. O protocolo e o endereço do host são aceitos, mas ignorados: a tradução não distingue TCP de UDP e não faz bind a um endereço específico do host. Na forma longa, as chaves `protocol`, `host_ip`, `mode`, `name` e `app_protocol` são ignoradas.
+
+## Modos de rede
+
+| Modo | Comportamento |
+| --- | --- |
+| padrão ou `bridge` | Rede normal via Winsock, com a rede do projeto descrita abaixo |
+| `host` | As portas do convidado são as portas do host |
+| `none` | Fechada: apenas loopback e o endereço não especificado funcionam; qualquer outro falha com `ENETUNREACH` |
+| rede `internal` | Mesmo comportamento fechado, apenas com a capacidade `privateNetworkClientServer` |
+
+Um serviço é tratado como `internal` quando todas as suas redes são internas. Um serviço que cita uma rede não declarada é um erro.
+
+## Redes de projeto e endereços virtuais
+
+Os serviços de um projeto Compose (e os contêineres que compartilham uma rede de usuário) se alcançam por meio de endereços no formato `127.77.0.n`.
+
+- Em um projeto Compose, `n` é a posição do serviço no arquivo, começando em 1. Um projeto pode ter no máximo 250 serviços.
+- Para contêineres de `run` em redes de usuário, cada contêiner recebe um índice de 1 a 250, salvo como `index` em seu spec. No máximo 250 contêineres podem estar em redes ao mesmo tempo.
+
+Uma conexão para `127.77.0.n:port` é roteada para a porta real do host que o serviço publicou. O mapeamento vive em uma seção compartilhada chamada `Local\elfo-net-<hash of the project>` com 2048 entradas. Se o serviço de destino não estiver escutando, a conexão vai para a porta 1 e é recusada, que é o que o chamador espera.
+
+## Resolução de nomes
+
+O Elfo gera `/etc/hosts` e `/etc/resolv.conf` quando a raiz do convidado não os fornece.
+
+- `/etc/hosts` mapeia estes nomes para `127.77.0.n` para serviços que compartilham uma rede (nunca para `network_mode: none`): o nome do serviço, seus `aliases` e `container_name`. Um serviço pode alcançar a si mesmo pelo nome. As entradas de `extra_hosts` são adicionadas.
+- Para contêineres de `run`, `hosts_of` calcula o nome do contêiner, o id de 12 caracteres e os aliases de rede dos pares em execução nas redes compartilhadas. A lista é gravada em `elfo-hosts-<pid>.txt` na pasta de controle do contêiner (linhas `ip<TAB>name`), e a thread de controle atualiza `/etc/hosts` enquanto o contêiner executa.
+- `/etc/resolv.conf` usa os servidores DNS do host (no máximo 3), a menos que `dns` ou `dns_search` esteja definido.
+
+## Exemplo de Compose
+
+```yaml
+services:
+  db:
+    image: db.tar
+    networks: [back]
+  web:
+    image: web.tar
+    ports: ["8080:80"]
+    networks:
+      back:
+        aliases: [site]
+networks:
+  back: {}
+```
+
+Aqui, `web` resolve `db` para um endereço `127.77.0.n` e se conecta a ele; o host alcança `web` na porta 8080.
+
+## Comandos de rede do Docker
+
+`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` e `prune` existem e armazenam metadados em `ELFO_HOME\meta\networks`. Opções como `--subnet` ou `--driver` são aceitas com o aviso de que não têm efeito, porque os endereços são sempre `127.77.0.n`.
+
+## Limites
+
+- UDP e `host_ip` não são distinguidos de TCP e do endereço curinga.
+- A porta 1 representa "não está escutando".
+- Os endereços de rede não são configuráveis.
+- O `netlink` mostra uma interface `lo` mais os adaptadores do host como `eth0`, `eth1` e assim por diante.

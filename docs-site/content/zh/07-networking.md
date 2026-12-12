@@ -1,0 +1,78 @@
+---
+title: 网络
+section: 概念
+---
+
+# 网络
+
+Elfo 不会创建虚拟网络适配器。guest 套接字就是真实的 Winsock 套接字。加载器负责翻译端口，并通过虚拟 loopback 地址在容器之间路由流量。
+
+## 端口
+
+guest 看到的是它自己的端口号，Elfo 会把它们映射到主机端口。
+
+- 发布端口 `8080:80` 把主机端口 8080 映射到 guest 端口 80。guest 在 80 上监听，`getsockname`、`accept` 和 `recvfrom` 都报告 80。
+- 未发布的端口会获得由系统选择的空闲端口。它只能由容器自身通过 guest 端口号访问。
+- 使用 `network_mode: host` 时，guest 直接使用主机端口号。
+
+guest 到真实端口的映射表保存在 `%TEMP%\elfo-ports-<root>` 下的文件中，同时也在内存中。反向映射表只在内存中。
+
+端口语法接受范围、前置的地址（`ip:host:guest`、`[::1]:host:guest`、`ip::guest`）以及协议后缀 `tcp`、`udp` 或 `sctp`。协议和主机地址会被接受但被忽略：翻译不区分 TCP 和 UDP，也不会绑定到特定的主机地址。在长格式中，键 `protocol`、`host_ip`、`mode`、`name` 和 `app_protocol` 会被忽略。
+
+## 网络模式
+
+| 模式 | 行为 |
+| --- | --- |
+| 默认或 `bridge` | 通过 Winsock 的常规网络，带有下文所述的项目网络 |
+| `host` | guest 端口就是主机端口 |
+| `none` | 封闭：只有 loopback 和未指定地址可用；其他任何访问都会以 `ENETUNREACH` 失败 |
+| `internal` 网络 | 相同的封闭行为，仅具有 `privateNetworkClientServer` capability |
+
+当服务的所有网络都是 internal 时，该服务被视为 `internal`。服务引用了未声明的网络会报错。
+
+## 项目网络与虚拟地址
+
+Compose 项目的服务（以及共享同一用户网络的容器）通过形如 `127.77.0.n` 的地址互相访问。
+
+- 在 Compose 项目中，`n` 是服务在文件中的位置，从 1 开始。一个项目最多可以有 250 个服务。
+- 对于位于用户网络上的 `run` 容器，每个容器会获得一个 1 到 250 的索引，保存在其 spec 的 `index` 中。同一时间最多可以有 250 个容器处于网络中。
+
+对 `127.77.0.n:port` 的连接会被路由到该服务所发布的真实主机端口。该映射位于一个名为 `Local\elfo-net-<hash of the project>`、包含 2048 个条目的共享 section 中。如果目标服务没有在监听，连接会指向端口 1 并被拒绝，这正是调用方所预期的。
+
+## 名称解析
+
+当 guest 根目录没有提供 `/etc/hosts` 和 `/etc/resolv.conf` 时，Elfo 会生成它们。
+
+- `/etc/hosts` 为共享网络的服务（`network_mode: none` 除外）把以下名称映射到 `127.77.0.n`：服务名、其 `aliases` 以及 `container_name`。服务可以通过名称访问自己。`extra_hosts` 条目会被加入。
+- 对于 `run` 容器，`hosts_of` 会计算共享网络上正在运行的对等方的容器名、12 个字符的 id 和网络别名。该列表被写入容器控制文件夹中的 `elfo-hosts-<pid>.txt`（`ip<TAB>name` 的行），并且控制线程会在容器运行期间刷新 `/etc/hosts`。
+- `/etc/resolv.conf` 使用主机的 DNS 服务器（最多 3 个），除非设置了 `dns` 或 `dns_search`。
+
+## Compose 示例
+
+```yaml
+services:
+  db:
+    image: db.tar
+    networks: [back]
+  web:
+    image: web.tar
+    ports: ["8080:80"]
+    networks:
+      back:
+        aliases: [site]
+networks:
+  back: {}
+```
+
+这里 `web` 把 `db` 解析为一个 `127.77.0.n` 地址并连接到它；主机通过 8080 端口访问 `web`。
+
+## Docker 网络命令
+
+`network create`、`ls`、`inspect`、`rm`、`connect`、`disconnect` 和 `prune` 均已提供，并在 `ELFO_HOME\meta\networks` 下存储元数据。诸如 `--subnet` 或 `--driver` 之类的选项会被接受，并给出它们没有效果的警告，因为地址始终是 `127.77.0.n`。
+
+## 限制
+
+- UDP 和 `host_ip` 与 TCP 和通配地址不做区分。
+- 端口 1 用来代表“未监听”。
+- 网络地址不可配置。
+- `netlink` 显示一个 `lo` 接口，以及主机的适配器（显示为 `eth0`、`eth1` 等）。

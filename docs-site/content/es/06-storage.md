@@ -1,0 +1,131 @@
+---
+title: Almacenamiento
+section: Conceptos
+---
+
+# Almacenamiento
+
+Elfo tiene dos mundos de datos: el sistema de archivos propio del invitado (en RAM para un contenedor) y el disco del host (volúmenes y bind mounts). Esta página explica cómo funciona cada uno y cómo se conectan.
+
+## Principios
+
+- La memoria del invitado es memoria de la aplicación. Un archivo en RAM y un `mmap` sobre él viven en la memoria del cargador y desaparecen cuando el proceso termina. Nada de eso va a un archivo del host.
+- Una escritura en un archivo del invitado que vive en disco escribe en el disco real, con el comportamiento de un archivo real.
+- Las operaciones que se corresponden 1:1 con Windows van directamente a Windows. Solo se simula lo que Windows no tiene.
+
+## Modo independiente
+
+Con `loader <program>`, la raíz del invitado es la carpeta del programa, o la carpeta indicada en `ELFO_ROOT`. Todo está en disco, a menos que indiques lo contrario con `ELFO_TMPFS`, una lista separada por comas de prefijos de rutas del invitado que se mantienen en RAM:
+
+```powershell
+$env:ELFO_TMPFS = "/tmp,/run"
+loader fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
+```
+
+Un valor de `/` pone todo en RAM. Si `ELFO_TMPFS` no está definida, todo está en disco.
+
+## Modo contenedor
+
+En `loader run <image>`, el sistema de archivos de la imagen se carga en la memoria del cargador. Las escrituras en él desaparecen cuando el contenedor termina. Para conservar datos, monta un volumen o un bind mount.
+
+### Volúmenes
+
+| Tipo | Sintaxis | Ubicación en el host |
+| --- | --- | --- |
+| Volumen con nombre | `name:/path` | `ELFO_HOME\volumes\<name>` |
+| Bind mount | `D:\data:/path`, o la forma larga `type: bind` | La carpeta del host indicada |
+| Volumen anónimo | `VOLUME` de la imagen, o `-v /path` | `ELFO_HOME\containers\<name>\anon\<hash>` |
+| tmpfs | `tmpfs: /path`, `--tmpfs /path` | Solo RAM |
+
+Reglas:
+
+- El nombre de un volumen con nombre no debe estar vacío, no debe contener `/`, `\` ni `:`, y no debe empezar con un punto. En la sintaxis corta, un origen sin barra ni letra de unidad es un volumen con nombre; una letra de unidad como `D:\data` indica una ruta.
+- La carpeta de un volumen anónimo es `anon\<16-hex FNV hash of the guest path>`. Requiere un contenedor con nombre y se elimina junto con el contenedor.
+- Un `VOLUME` de la imagen se convierte en un volumen anónimo a menos que ya haya algo montado en ese lugar.
+- Los montajes tmpfs se inicializan como directorios con modo 1777 en RAM. Las opciones `size` y `mode` se aceptan con una advertencia y no tienen efecto.
+- Los montajes de solo lectura se respetan.
+
+### Copy-up
+
+Cuando un volumen administrado (bajo `ELFO_HOME\volumes`, o uno anónimo) está vacío, no es de solo lectura y no tiene caché, Elfo lo llena con el contenido de la imagen para ese punto de montaje, como hace Docker. Los bind mounts y los volúmenes de solo lectura nunca se tocan.
+
+## MAP_SHARED y escritura diferida
+
+Un mapeo `MAP_SHARED` con permiso de escritura de un archivo en disco se vuelca al archivo en `munmap`, `msync` y al salir del proceso. Los mapeos privados nunca se vuelcan.
+
+## Archivos en RAM
+
+Los archivos en `ELFO_TMPFS` y el sistema de archivos propio del contenedor son archivos en RAM. Un archivo en RAM es una lista de segmentos. Cada segmento es una sección paginada de `step` bytes, reservada de antemano con `SEC_RESERVE` y confirmada a medida que el archivo crece. Los segmentos nunca se mueven, así que un mapeo compartido coloca una vista por segmento.
+
+`ELFO_GROWS` define el tamaño del segmento:
+
+| Valor | Significado |
+| --- | --- |
+| `kb:N`, `mb:N`, `gb:N` | Tamaño del segmento, redondeado hacia arriba a un múltiplo de 64 KB |
+| sin definir | `mb:2` |
+
+Un valor no válido imprime `[loader] ELFO_GROWS invalid (<value>); using mb:2`.
+
+Cómo se devuelve la memoria:
+
+- Eliminar un archivo y cerrar su último descriptor o mapeo cierra sus secciones.
+- Un `ftruncate` que reduce el archivo libera segmentos completos.
+- `fallocate` con `PUNCH_HOLE` libera segmentos completos.
+- `madvise(DONTNEED)` devuelve páginas; `MADV_FREE` y `MADV_REMOVE` se corresponden con `MEM_RESET` y una perforación de hueco.
+
+En una medición registrada en las notas del proyecto, el conjunto de trabajo bajó de 262 MB a 6 MB tras operaciones de archivo sobre 256 MB. El kernel cobra aproximadamente `step/256` por archivo (8 KB con `mb:2`). Un archivo puede tener hasta 4 millones de segmentos (8 TB con `mb:2`). El valor por defecto `mb:2` fue el paso más pequeño dentro del 10 % del mejor resultado en esas mediciones; mapear repetidamente archivos muy grandes se beneficia de un paso mayor.
+
+El estado de los archivos en RAM vive en memoria compartida por el árbol de procesos y `fork` lo hereda en la misma dirección, así que los procesos de un mismo contenedor ven los mismos archivos en RAM.
+
+## La extensión de caché
+
+La clave `cache` es una extensión de Elfo para los bind mounts. Agrega una caché de escritura diferida delante de una carpeta del host, de modo que muchas escrituras pequeñas lleguen al disco en lotes. Solo se acepta en la sintaxis larga de volúmenes:
+
+```yaml
+services:
+  app:
+    image: app.tar
+    volumes:
+      - type: bind
+        source: D:\data
+        target: /data
+        cache: 8MB
+```
+
+| Forma | Significado |
+| --- | --- |
+| `cache: direct` | Sin caché |
+| `cache: 8MB` (o `1gb`, etc.) | Caché de ese tamaño, con el log en disco |
+| `cache: {size: 8MB, storage: file, path: ...}` | Forma de mapa. `size` es obligatorio. `storage` es `file` o `ram`. `path` reemplaza la ubicación del log. Las claves desconocidas son un error. |
+
+Cómo se comporta:
+
+- El log de escritura diferida es `<volume>\.elfo\cache.bin` por defecto (magic `ELFOCAC1`) y se oculta de los listados de directorio.
+- Una escritura se confirma una vez que queda registrada en el log. Los datos se vuelcan al archivo en lotes combinados cuando hay inactividad (200 ms), cuando un registro tiene más de 1 s, cuando la caché está llena, en `fsync` y al salir.
+- La capacidad del log es `max(size * 2, 256 KB)`.
+- Si el cargador muere, el siguiente montaje reproduce los registros válidos e imprime una advertencia.
+- Con `storage: ram`, el log vive en memoria, por lo que no hay recuperación tras un fallo.
+- Mapear un archivo con `mmap` desactiva la caché para ese archivo. `fork` y los enlaces duros vuelcan todo y desactivan la caché.
+
+!!! note "No protege contra cortes de energía"
+    El log hace posible la recuperación después de que el cargador muere. No protege contra un corte de energía.
+
+### Capa de nombres
+
+En un volumen con caché, un archivo creado con `open(O_CREAT)` nace solo en RAM. Llega al disco después de 1 s, cuando la caché se llena, en `fsync`, en `mmap`, al salir o en una operación basada en rutas. Un archivo temporal que se elimina antes nunca toca NTFS.
+
+## Estructura de ELFO_HOME
+
+`ELFO_HOME` es por defecto `%USERPROFILE%\.elfo`.
+
+| Ruta | Contenido |
+| --- | --- |
+| `images\<name:tag>.tar` | Imágenes almacenadas. Los caracteres no seguros en nombres de archivo se escriben como `+`. Junto a cada tar: `.name` y `.meta` (ID y tamaño en caché). |
+| `volumes\<name>` | Datos de los volúmenes con nombre |
+| `meta\volumes\<name>.json`, `meta\networks\<name>.json` | Metadatos de volúmenes y redes |
+| `containers\<name>\` | `spec`, `state`, `log`, `compose.json` y `anon\<hash>` para los volúmenes anónimos |
+| `run\<pid>` | Registro de los contenedores en ejecución |
+| `projects\<project>\...` | Archivos que Compose materializa para configs y secrets dados como `content` o `environment` |
+| `events.jsonl` | Registro de eventos |
+| `auth.json` | Credenciales del registro |
+| `tmp\` | Espacio temporal para las compilaciones |

@@ -1,0 +1,78 @@
+---
+title: Networking
+section: Concepts
+---
+
+# Networking
+
+Elfo does not create virtual network adapters. Guest sockets are real Winsock sockets. The loader translates ports, and it routes traffic between containers through virtual loopback addresses.
+
+## Ports
+
+The guest sees its own port numbers, and Elfo maps them to host ports.
+
+- A published port `8080:80` maps host port 8080 to guest port 80. The guest listens on 80, and `getsockname`, `accept` and `recvfrom` all report 80.
+- An unpublished port gets a free port chosen by the system. It is reachable only by the container itself, through the guest port number.
+- With `network_mode: host`, the guest uses host port numbers directly.
+
+The guest-to-real table is kept in files under `%TEMP%\elfo-ports-<root>` and in memory. The reverse table is in memory only.
+
+Port syntax accepts ranges, an address in front (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) and a protocol suffix `tcp`, `udp` or `sctp`. The protocol and the host address are accepted but ignored: the translation does not tell TCP from UDP, and does not bind to a specific host address. In the long form, the keys `protocol`, `host_ip`, `mode`, `name` and `app_protocol` are ignored.
+
+## Network modes
+
+| Mode | Behavior |
+| --- | --- |
+| default or `bridge` | Normal networking through Winsock, with the project network described below |
+| `host` | Guest ports are the host ports |
+| `none` | Closed: only loopback and the unspecified address work; anything else fails with `ENETUNREACH` |
+| `internal` network | Same closed behavior, with only the `privateNetworkClientServer` capability |
+
+A service is treated as `internal` when all of its networks are internal. A service that names a network that is not declared is an error.
+
+## Project networks and virtual addresses
+
+Services of a Compose project (and containers that share a user network) reach each other through addresses of the form `127.77.0.n`.
+
+- In a Compose project, `n` is the service's position in the file, starting at 1. A project can have at most 250 services.
+- For `run` containers on user networks, each container receives an index from 1 to 250, saved as `index` in its spec. At most 250 containers can be on networks at once.
+
+A connection to `127.77.0.n:port` is routed to the real host port that the service published. The mapping lives in a shared section named `Local\elfo-net-<hash of the project>` with 2048 entries. If the target service is not listening, the connection goes to port 1 and is refused, which is what the caller expects.
+
+## Name resolution
+
+Elfo generates `/etc/hosts` and `/etc/resolv.conf` when the guest root does not provide them.
+
+- `/etc/hosts` maps these names to `127.77.0.n` for services sharing a network (never for `network_mode: none`): the service name, its `aliases`, and `container_name`. A service can reach itself by name. `extra_hosts` entries are added.
+- For `run` containers, `hosts_of` computes the container name, the 12-character id and the network aliases of the running peers on shared networks. The list is written to `elfo-hosts-<pid>.txt` in the container's control folder (lines of `ip<TAB>name`), and the control thread refreshes `/etc/hosts` while the container runs.
+- `/etc/resolv.conf` uses the host's DNS servers (at most 3), unless `dns` or `dns_search` is set.
+
+## Compose example
+
+```yaml
+services:
+  db:
+    image: db.tar
+    networks: [back]
+  web:
+    image: web.tar
+    ports: ["8080:80"]
+    networks:
+      back:
+        aliases: [site]
+networks:
+  back: {}
+```
+
+Here `web` resolves `db` to a `127.77.0.n` address and connects to it; the host reaches `web` on port 8080.
+
+## Docker network commands
+
+`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` and `prune` exist and store metadata under `ELFO_HOME\meta\networks`. Options such as `--subnet` or `--driver` are accepted with the warning that they have no effect, because addresses are always `127.77.0.n`.
+
+## Limits
+
+- UDP and `host_ip` are not told apart from TCP and the wildcard address.
+- Port 1 stands in for "not listening".
+- Network addresses are not configurable.
+- `netlink` shows a `lo` interface plus the host's adapters as `eth0`, `eth1` and so on.

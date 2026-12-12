@@ -94,15 +94,21 @@ Volumes, networks, system
 - [x] ADD URL / git, COPY --chown/--chmod/--link/--exclude, RUN --mount, heredocs, predefined ARGs (TARGETARCH, ...)
 - [x] ONBUILD effect, `.dockerignore` (negations, `**`), parser directives, `COPY --parents`, effective STOPSIGNAL, copy-up of image content into new volumes
 
-## Differences from Docker (by design)
+## Differences from Docker
 
-- `cp`, `exec`, `diff`, `commit`, `top`, `attach` work only on a running container (there is no stopped-container filesystem view).
+Closed (now behave like Docker): foreground `run` writes the container log; `pull` prints the Docker
+output and keeps the registry digest (`RepoDigests`); anonymous volumes are real volumes (listed by
+`volume ls`, kept by `rm`, removed by `rm -v` / `--rm`); CPU limits (`--cpus`, `--cpu-period/quota`,
+`--cpu-shares`, `--cpuset-cpus`, Compose `cpus`, `cpu_percent`, `cpu_shares`, `cpuset`) are applied
+through the Job Object.
+
+Still different:
+
+- `cp`, `exec`, `diff`, `commit`, `top`, `attach` work only on a running container (a stopped container has no writable layer on disk).
 - `exec -i` reads all of stdin before it starts the command; `exec -t` is ignored (no terminal device).
-- `run` in the foreground does not write the container log.
-- `pull` shows no digest line; a registry digest is not kept.
 - Networks share one table of published ports; UDP and `host_ip` are not told apart.
-- Anonymous volumes disappear with their container; `volume update` has no meaning (`[n/a]`).
-- `deploy.resources.limits.cpus` and the other cgroup keys are accepted with a warning (no cgroups on Windows).
+- `volume update` has no meaning (`[n/a]`).
+- Memory limits are per process; the other cgroup keys (blkio, pids per cgroup, devices, namespaces, fixed IPs) have no Windows equivalent and are accepted with a warning.
 - `--parallel`, `--ansi`, `--compatibility`, `--all-resources` are accepted; output is always plain.
 - `config --no-interpolate/--no-normalize/--no-path-resolution/--no-consistency/--resolve-image-digests` are accepted with a warning: the model is always resolved.
 

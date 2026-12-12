@@ -1,0 +1,107 @@
+---
+title: Desenvolvimento
+section: Referência
+---
+
+# Desenvolvimento
+
+## Build, testes e lint
+
+```powershell
+cargo build
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+`cargo clippy --all-targets -- -D warnings` deve passar antes de um commit. Os testes que precisam de binários do Alpine são ignorados quando os binários não existem (veja [Instalação](install.md#fixtures-de-teste)).
+
+Alguns arquivos-fonte usam fins de linha CRLF. Preserve os fins de linha de cada arquivo ao editá-lo com um script.
+
+## Testes
+
+Os testes unitários ficam junto do código. Os testes de integração ficam em `tests\`; eles executam o binário real `loader` (`env!("CARGO_BIN_EXE_loader")`) contra as fixtures e definem `ELFO_HOME` como uma pasta temporária. Os helpers compartilhados estão em `tests\common\mod.rs`: `fixture`, `run_loader` e `describe`.
+
+Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls` e `cut`.
+
+## Fixtures
+
+| Pasta | Conteúdo |
+| --- | --- |
+| `fixtures\musl` | Programas C compilados estaticamente contra o musl |
+| `fixtures\nolibc` | Programas C freestanding |
+| `fixtures\alpine`, `alpine-dyn` | BusyBox (estático e dinâmico) do Alpine v3.21 |
+| `fixtures\alpine-php`, `alpine-py` | PHP 8.3 e Python 3.12 com dependências |
+
+O `fixtures\build.ps1` compila os programas C com `python -m ziglang cc` para `x86_64-linux-musl`. Os arquivos do Alpine baixados não são versionados.
+
+## Estrutura do repositório
+
+Uma linha por módulo em `src\`.
+
+| Módulo | Finalidade |
+| --- | --- |
+| `alu` | Operações inteiras x86 com flags, para a emulação com prefixo `fs` |
+| `builder` | Opções, contextos e saídas do `docker build` |
+| `cli` | Traduz as opções de `docker run` e `create` para um arquivo Compose |
+| `compose` | Interpreta um manifesto Compose de um serviço |
+| `containers` | Registros, nomes e ids de contêineres |
+| `cred` | Verificações de usuário, grupo e permissão do convidado |
+| `dockerfile` | Motor de build de Dockerfile |
+| `elf`, `elf_image` | Cabeçalhos ELF; mapeamento dos segmentos `PT_LOAD` |
+| `engine` | Comandos de contêiner (`stop`, `kill`, `logs`, ...) |
+| `exec` | `execve` dentro do mesmo processo |
+| `files`, `files/*` | Tabela de descritores de arquivo; cache, disk, etc, fifo, inotify, locks, meta, netlink, objects, ops, overlay, permissions, pipe, scm_rights, socket, wait |
+| `fsemu` | Emulação de instruções com prefixo `fs` |
+| `futex` | Filas de espera de futex |
+| `health` | Health checks, políticas de reinício e supervisor |
+| `hostfs` | Acesso ao disco do host e broker de arquivos |
+| `image` | Leitura, build e execução de imagens OCI |
+| `images` | Comandos de imagem sobre o store |
+| `json` | Suporte mínimo a JSON |
+| `loader` | Sequência de carga e ambiente do convidado |
+| `main` | Despacho de argumentos |
+| `mem` | Acesso à memória do convidado |
+| `mm` | Gerenciador de memória do convidado |
+| `neighbors` | Views entre processos para truncamento |
+| `ports` | Mapeamento de portas e endereços virtuais |
+| `process` | `fork`, `clone`, wait e exit |
+| `procfs` | `/proc` virtual |
+| `procs` | Auxiliares da árvore de processos do contêiner |
+| `project` | Comandos do Compose |
+| `ram`, `ram/*` | Arquivos em RAM (common, cursor, space) |
+| `registry` | Pull, push, autenticação e busca via WinHTTP |
+| `regs` | Registradores de contexto da CPU |
+| `requests` | O canal de controle de `exec`, `cp` e `diff` |
+| `resolve` | Carregamento de projetos Compose |
+| `resources` | Volumes, redes, comandos de sistema e eventos |
+| `rewrite` | Desmontagem e patch de `syscall` |
+| `sandbox` | Job Object e AppContainer |
+| `section` | Seções NT |
+| `sha256` | SHA-256 via BCrypt |
+| `signals`, `signals/*` | Sinais, entrega e relógios |
+| `sites` | Tabela de pontos reescritos |
+| `stack` | Pilha inicial do convidado |
+| `status` | Registro dos contêineres em execução |
+| `store` | Store do `ELFO_HOME` |
+| `sys/*` | Tabela de syscalls: `fs`, `info`, `io`, `misc`, `network`, `proc`, `wait` |
+| `sysv` | IPC SysV |
+| `tar` | Leitura e escrita de tar |
+| `template` | Subconjunto de templates Go para `--format` |
+| `threads` | Threads do convidado |
+| `trace` | Log do `LOADER_TRACE` |
+| `tree` | Tabela da árvore de processos |
+| `veh` | Vectored exception handler |
+| `yaml` | Tipo de valor YAML sobre o `saphyr` |
+
+Outras pastas: `docs\` contém `COMPATIBILITY.md` e `ram-blocks.md`; `docs-site\` gera este site; `examples\` tem um programa de exemplo.
+
+## Regras de projeto
+
+- Simule internamente o que falta no Windows (mmap, `/proc`, fork, sinais); deixe a RAM controlar a simulação.
+- Prefira o NTDLL (chamadas `Nt*`, declaradas manualmente) quando ele tiver melhor desempenho que a camada Win32.
+- Envie as operações 1:1 direto para o Windows.
+- Conclua cada etapa com um teste, uma passagem do clippy e um commit.
+
+## Site de documentação
+
+O `docs-site\build.py` gera o site a partir de `docs-site\content\<lang>\NN-slug.md`. Ele exige `python -m pip install markdown`. Cada página começa com um bloco de front matter (`title`, `section`), e o prefixo numérico define a ordem.

@@ -9,3 +9,4 @@ fixtures/alpine/busybox
 # Alpine PHP: same rule as alpine-py
 /fixtures/alpine-php/*
 !/fixtures/alpine-php/fetch.py
+/docs-site/_site

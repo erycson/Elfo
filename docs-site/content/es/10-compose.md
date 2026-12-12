@@ -1,0 +1,106 @@
+---
+title: Compose
+section: Guías
+---
+
+# Compose
+
+`loader compose` implementa la línea de comandos de Docker Compose y el formato de archivo de Compose. Esta página cubre cómo Elfo lee los archivos, cómo nombra los recursos y qué agrega o rechaza.
+
+## Uso
+
+```powershell
+loader compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-directory D] [--dry-run] COMMAND
+```
+
+Comandos: `up`, `down`, `ps`, `logs`, `exec`, `run`, `config`, `ls`, `start`, `stop`, `restart`, `kill`, `rm`, `pause`, `unpause`, `top`, `port`, `events`, `images`, `cp`, `create`, `wait`, `version`, `build`, `pull`, `push`, `scale`, `watch`, `attach`, `commit`, `export`, `stats`, `volumes`.
+
+Opciones globales que reciben un valor: `-f/--file`, `-p/--project-name`, `--env-file`, `--profile`, `--project-directory`, `--ansi`, `--progress`, `--parallel`. Interruptores: `--dry-run`, `--compatibility`, `--all-resources`, `--verbose`, `--no-ansi`. `--parallel`, `--ansi`, `--compatibility` y `--all-resources` se aceptan, pero la salida es texto plano. Una opción desconocida falla con `unknown flag: X`.
+
+## Búsqueda de archivos
+
+Sin `-f`, Elfo busca en la carpeta actual y en sus carpetas padre `compose.yaml`, `compose.yml`, `docker-compose.yaml` o `docker-compose.yml`, además de un archivo de anulación (`compose.override.*` o `docker-compose.override.*`).
+
+| Variable | Significado |
+| --- | --- |
+| `COMPOSE_FILE` | Lista de archivos. El separador es `COMPOSE_PATH_SEPARATOR`, por defecto `;`. |
+| `COMPOSE_ENV_FILES` | Archivos env |
+| `COMPOSE_DISABLE_ENV_FILE` | `1` o `true` desactiva el `.env` por defecto |
+| `COMPOSE_PROFILES` | Perfiles activos |
+| `COMPOSE_PROJECT_NAME` | Nombre del proyecto |
+
+## Nombre del proyecto
+
+En orden de precedencia: `-p`, `COMPOSE_PROJECT_NAME`, el `name:` de nivel superior y, por último, un nombre derivado de la carpeta (en minúsculas, conservando `a-z`, `0-9`, `-` y `_`, y quitando los `-` o `_` iniciales; `elfo` si no queda nada). Un nombre válido empieza con una letra minúscula o un dígito y contiene solo letras minúsculas, dígitos, `-` y `_`.
+
+Los recursos se nombran como en Docker: contenedores `<project>-<service>-<n>`, redes `<project>_<name>` (por defecto `<project>_default`), volúmenes `<project>_<name>`. Se establecen las etiquetas estándar `com.docker.compose.*` (`project`, `service`, `container-number`, `config-hash`, `oneoff`, `project.working_dir`, `project.config_files`, `version`, `depends_on`). Un servicio cuyo hash de configuración cambió se vuelve a crear.
+
+## Claves de extensión de Elfo
+
+| Clave | Dónde | Significado |
+| --- | --- | --- |
+| `cache` | Volumen bind en forma larga | Caché de escritura diferida; consulta [Almacenamiento](storage.md#la-extension-de-cache) |
+| `x-elfo-index`, `x-elfo-project` | Servicio (interna) | Índice de red y proyecto, definidos por `run` y Compose |
+| `x-elfo-warnings` | Servicio (interna) | Transporta las advertencias de `run` |
+
+Las demás claves `x-*` se ignoran.
+
+## Rigor
+
+Una clave que Elfo no maneja se rechaza con un error. Nunca se ignora en silencio. El `version` de nivel superior se ignora. Cualquier otra clave desconocida de nivel superior es un error, y `models` y `provider` no se admiten.
+
+Las claves que son válidas pero carecen de sentido en Windows producen la advertencia `` `<key>` has no effect in Elfo (<reason>) ``:
+
+| Motivo | Claves |
+| --- | --- |
+| Sin dispositivo de terminal | `tty`, `stdin_open` |
+| El AppContainer es la frontera de seguridad | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` |
+| Sin cgroups | `ulimits`, `cpus`, `cpu_shares`, `cpu_period`, `cpu_quota`, `cpu_count`, `cpu_percent`, `cpu_rt_*`, `cpuset`, `memswap_limit`, `mem_reservation`, `mem_swappiness`, `oom_kill_disable`, `oom_score_adj`, `blkio_config`, `shm_size` |
+| Sin espacios de nombres ni dispositivos | `ipc`, `pid`, `uts`, `cgroup`, `cgroup_parent`, `userns_mode`, `isolation`, `runtime`, `mac_address`, `gpus`, `devices`, `device_cgroup_rules`, `storage_opt`, `credential_spec`, `use_api_socket` |
+| Solo tienen sentido con un registro | `annotations`, `attach` |
+| Opciones `build.*` | Sin BuildKit |
+
+Otras reglas:
+
+- `init: true` advierte que el primer proceso no se reemplaza.
+- `platform` debe ser `linux/amd64` o `linux/x86_64`.
+- Un `logging.driver` distinto de `json-file`, `local` o `none` produce una advertencia y recurre a `json-file`.
+- `working_dir` debe ser absoluta.
+- `pids_limit: -1` significa sin límite; de lo contrario, un entero positivo.
+- `deploy` respeta `replicas`, `resources.limits` (memoria y pids; cpus produce una advertencia) y `restart_policy`. Las claves exclusivas de Swarm se ignoran.
+- Las opciones de volumen `bind.propagation`, `bind.selinux`, `bind.recursive` y `volume.nocopy` producen advertencias. `bind.create_host_path: false` falla si la ruta no existe.
+- `pull_policy` acepta `always`, `never`, `missing`, `if_not_present`, `build`, `daily`, `weekly` y `every_*`.
+
+## depends_on y hooks
+
+`depends_on` admite `service_started`, `service_healthy` y `service_completed_successfully`, además de `required`. Los ciclos y los servicios no definidos o desactivados son errores. Los hooks `post_start` y `pre_stop` se admiten.
+
+## Perfiles
+
+Un servicio con `profiles` se ejecuta solo cuando hay un perfil activo: mediante `--profile`, `COMPOSE_PROFILES` o nombrando el servicio en la línea de comandos.
+
+## develop.watch
+
+`compose watch`, o `up --watch` (`-w`), vigila las rutas del `develop.watch` de cada servicio y aplica la acción de la regla.
+
+| Clave | Significado |
+| --- | --- |
+| `action` | `sync`, `rebuild`, `restart`, `sync+restart` o `sync+exec` |
+| `path` | Ruta vigilada |
+| `target` | Ruta absoluta en el contenedor. Obligatoria para las acciones `sync`. |
+| `ignore`, `include` | Globs relativos a la ruta vigilada |
+| `initial_sync` | Sincroniza una vez al inicio |
+| `exec` | Comando, obligatorio para `sync+exec` |
+
+El vigilante sondea cada 500 ms, comparando la hora de modificación y el tamaño, y no sigue enlaces simbólicos. Si ningún servicio seleccionado tiene reglas `develop.watch`, `watch` falla con "none of the selected services is configured for watch (develop.watch)". Al iniciar imprime "watch enabled".
+
+## Sesión de ejemplo
+
+```powershell
+loader compose -f compose.yml -p proj up -d
+loader compose -f compose.yml -p proj ps
+loader compose -f compose.yml -p proj logs
+loader compose -f compose.yml -p proj down
+```
+
+Para ver las diferencias con Docker Compose que no se cubren aquí, consulta [Compatibilidad](compatibility.md).

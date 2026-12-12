@@ -1,0 +1,69 @@
+---
+title: Solución de problemas
+section: Referencia
+---
+
+# Solución de problemas
+
+## Las rutas que empiezan con / se reescriben (Git Bash)
+
+Git Bash convierte argumentos como `/nonexistent` en `C:/Program Files/Git/nonexistent`. Desactiva la conversión:
+
+```bash
+export MSYS_NO_PATHCONV=1
+loader fixtures/alpine/busybox ls /nonexistent
+```
+
+PowerShell no hace esto.
+
+## Un contenedor no puede leer ni escribir una carpeta del host
+
+El invitado solo puede acceder a los archivos del host a través de los volúmenes y bind mounts declarados, que abre el intermediario de archivos. Una ruta fuera de ellos falla con un error de acceso. Comprueba que:
+
+- La carpeta figure en `volumes` (o en `--volume`, `--mount`).
+- La ruta sea absoluta y no use `..`.
+- Un enlace simbólico dentro del volumen no apunte hacia fuera de él.
+
+El AppContainer también necesita ejecutar el ejecutable del cargador desde un lugar que pueda leer. Elfo copia `loader.exe` en la carpeta del perfil del AppContainer para ello. Si ves un error de acceso al iniciar un contenedor, prueba con `ELFO_SANDBOX=1` (solo Job Object) para averiguar si el AppContainer es la causa.
+
+## Depuración con el aislamiento desactivado
+
+```powershell
+$env:ELFO_SANDBOX = "0"
+loader run app.tar
+```
+
+`ELFO_SANDBOX=0` quita el AppContainer y el Job Object. Úsalo para separar un problema de aislamiento de un problema de traducción y luego vuelve a activarlo.
+
+## Rastreo
+
+```powershell
+$env:LOADER_TRACE = "1"
+loader fixtures\alpine\busybox echo hi 2> trace.log
+```
+
+El cargador imprime líneas `[trace]` en stderr. Para comparar las dos rutas de intercepción, define `ELFO_NO_TRAMP=1`.
+
+## Una syscall no está implementada
+
+Elfo implementa una parte de la superficie de llamadas al sistema de Linux. Si un programa falla por una syscall o función que falta, consulta [Compatibilidad](compatibility.md). Usa `LOADER_TRACE` para ver la llamada que falla.
+
+## Procesos huérfanos y registros obsoletos
+
+- El Job Object termina todos los procesos de un contenedor cuando el job se cierra, así que los contenedores no deberían sobrevivir al cargador que los inició.
+- Los registros en `ELFO_HOME\run\<pid>` de procesos que ya no existen se limpian la siguiente vez que Elfo lista los contenedores, y esos contenedores se registran con el código de salida 137.
+- Si necesitas limpiar a mano, detén el contenedor con `loader kill <name>` o `loader rm -f <name>`.
+
+## Antivirus
+
+Elfo reescribe código máquina en memoria y ejecuta un manejador de excepciones vectorizado, lo que algunos productos de seguridad pueden marcar. Si un producto bloquea o ralentiza el cargador, agrega una exclusión para la carpeta que contiene `loader.exe`. Es una precaución general; el repositorio no documenta ningún producto específico.
+
+## Errores de memoria en el invitado
+
+Un invitado que accede a memoria más allá del final de un archivo mapeado o fuera de cualquier mapeo se termina. Elfo no entrega `SIGSEGV` ni `SIGBUS` a un manejador del invitado en estos casos. Ejecuta con `LOADER_TRACE` para encontrar el acceso.
+
+## Un contenedor no puede alcanzar otro servicio
+
+- Los servicios deben compartir una red, y ninguno puede usar `network_mode: none`.
+- Usa el nombre del servicio o un alias, no una IP: las direcciones son `127.77.0.n` y dependen de la posición del servicio en el archivo.
+- Un servicio que no está escuchando produce "connection refused".

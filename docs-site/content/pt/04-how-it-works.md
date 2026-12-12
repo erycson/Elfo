@@ -1,0 +1,129 @@
+---
+title: Como funciona
+section: Conceitos
+---
+
+# Como funciona
+
+Esta página descreve o que o Elfo faz entre `loader program` e a primeira instrução do convidado, e como ele continua funcionando depois.
+
+## Visão geral
+
+```text
+  Linux ELF file
+       |
+       v
+  +-----------+   +-----------+   +----------+   +-------------+
+  | mm / files|-->| ELF image |-->| rewrite  |-->| stack, VEH, |--> guest code
+  | /proc     |   | (+ interp)|   | syscalls |   | entry       |    (native CPU)
+  +-----------+   +-----------+   +----------+   +-------------+
+                                                       |
+        guest executes `syscall`  ---->  int3 / jmp stub
+                                                       |
+                                                       v
+                                         vectored exception handler
+                                                       |
+                                                       v
+                                      sys::* (syscall table) -> Windows
+```
+
+O convidado roda no mesmo processo Windows que o loader. Os ponteiros Linux são ponteiros reais nesse processo, então ler a memória do convidado não exige cópia.
+
+## Sequência de carga
+
+O `loader.rs` executa estes passos, em ordem:
+
+1. Iniciar o gerenciador de memória (`mm`).
+2. Iniciar a camada de arquivos e o `/proc`.
+3. Mapear a imagem ELF, mais seu interpretador quando o arquivo tem `PT_INTERP`. Interpretadores como o `ld-musl` são lidos a partir da raiz do convidado.
+4. Reescrever o código executável.
+5. Definir as proteções de página.
+6. Instalar o vectored exception handler (VEH).
+7. Montar a pilha inicial: `argc`, `argv`, `envp` e o vetor auxiliar.
+8. Saltar para o ponto de entrada.
+
+Arquivos `ET_EXEC` são mapeados em seus endereços fixos. Arquivos `ET_DYN` (PIE e o linker dinâmico) são colocados na arena de memória.
+
+## Interceptação de syscalls
+
+Programas Linux x86-64 chamam o kernel com a instrução `syscall` (bytes `0F 05`). O Windows não a entenderia. Antes de o convidado rodar, o `rewrite.rs` desmonta o código executável com o `iced-x86` e substitui cada `syscall`:
+
+- A substituição padrão é `int3` mais um `nop`. O breakpoint gera uma exceção, e o VEH trata a chamada e retoma a execução logo depois dela.
+- Caminho mais rápido: quando existe uma janela de pelo menos 5 bytes terminando na `syscall`, ela é substituída por um `jmp rel32` para um pequeno stub que chama o tradutor diretamente (`sys::fast`). Uma janela só é usada se nenhuma instrução nela desvia o fluxo ou usa endereçamento relativo a RIP, e se nenhum alvo de salto cai dentro dela. Caso contrário, o Elfo recorre ao `int3`.
+
+Definir `ELFO_NO_TRAMP` (com qualquer valor) desativa os stubs de salto, o que é útil para comparar os dois caminhos.
+
+Somente bytes em limites de instrução são alterados. O código executável é uma cópia privada, reescrita uma vez e depois tornada somente leitura e execução (W^X). Regiões que o programa mapeia como leitura-escrita-execução são tratadas página por página.
+
+!!! note "Limite"
+    Saltos indiretos não são verificados. Código gerado (JIT) é reescrito quando o programa torna a região executável; o teste `tests/jit.rs` cobre isso com e sem os stubs.
+
+### Armazenamento local de thread
+
+Programas Linux endereçam dados locais de thread por meio do segmento `fs`. O Windows reserva `fs`/`gs` para uso próprio, então o Elfo trata isso em software. Acessos absolutos `fs:[disp]` são reescritos para ler a base fs do convidado a partir do TEB da thread (o campo ArbitraryUserPointer), de modo que cada thread tenha seu próprio valor. As demais formas permanecem como `int3` e são emuladas pelo VEH (`fsemu.rs`, com operações aritméticas inteiras em `alu.rs`).
+
+## Modelo de memória
+
+O `mm.rs` gerencia a memória do convidado como um placeholder NT (a arena) dividido em páginas de 4 KB, em duas camadas:
+
+- Regiões (VMAs): o que o convidado pediu com `mmap`, `mprotect`, `brk` e similares.
+- Views: os mapeamentos reais do Windows, criados com `NtCreateSection`, `NtMapViewOfSection` e `NtUnmapViewOfSection` (`section.rs`), com os códigos de status NT convertidos em `errno`.
+
+Mapeamentos privados são copy-on-write. Um arquivo que cresce é resolvido quando o acesso gera falta. Um arquivo que encolhe é resolvido após a syscall. O NTFS não trunca um arquivo enquanto algum processo tiver uma view dele, então o `neighbors.rs` faz os outros processos Elfo soltarem suas views, deixa o truncamento acontecer e recoloca as views.
+
+Arquivos que vivem na RAM usam uma estrutura de blocos descrita em [Armazenamento](storage.md#arquivos-em-ram).
+
+### Diferenças em relação ao Linux
+
+- Um acesso além do fim de um mapeamento de arquivo, ou a um intervalo não mapeado, encerra o processo. Nenhum `SIGSEGV` ou `SIGBUS` é entregue a um handler do convidado nesses casos.
+- Faltas dentro do próprio código do convidado (instrução ilegal, erro de divisão) viram sinais (`SIGILL`, `SIGFPE`, `SIGSEGV`).
+
+## Processos
+
+- `fork`, `vfork` e `clone` usam `RtlCloneUserProcess`, o clone de processo nativo do NT, que fornece semântica de copy-on-write. O filho é um novo processo Windows.
+- `execve` substitui o programa dentro do mesmo processo Windows (`exec.rs`).
+- O código de saída visto pelo pai é o valor de `exit` do convidado mascarado com `0xff`. A morte por sinal é reportada como 128 mais o número do sinal.
+- Uma tabela em uma seção compartilhada (`tree.rs`) registra pai, grupo de processos, sessão, estado de parada e sinais pendentes de toda a árvore de processos.
+- O estado compartilhado que precisa sobreviver ao `fork` (arquivos em RAM, IPC SysV, locks) fica em memória herdada no mesmo endereço.
+
+## Threads
+
+Cada thread do convidado é uma thread do Windows. Sua base fs fica no TEB. Um portão faz o `fork` esperar até que as outras threads saiam do loader, de modo que um clone nunca capture uma thread no meio do código do loader.
+
+As filas de espera de futex ficam na memória do loader (`futex.rs`). Entre `fork`s, cada processo tem sua própria fila, então despertares de futex entre processos podem ser espúrios.
+
+## Sinais
+
+`signals.rs` e seus submódulos implementam disposições, máscaras, entrega na pilha do convidado, `rt_sigreturn` e timers (`alarm`, `setitimer`, `timer_create`). A entrega monta um frame de sinal na pilha do convidado e desvia a thread para o handler. Sinais enviados a outros processos usam a tabela da árvore de processos.
+
+## Arquivos, pipes e sockets
+
+Operações 1:1 vão direto para o Windows. Pipes usam pipes NT. Sockets usam Winsock; sockets de datagrama `AF_UNIX` são transportados por loopback UDP, e `SOCK_SEQPACKET` é um fluxo com prefixo de comprimento. `poll`, `select` e `epoll` são implementados por polling. Links simbólicos são links relativos nativos quando possível; caso contrário, um reparse point no estilo WSL. As permissões Unix são mantidas em uma tabela virtual indexada pelo ID de arquivo NTFS e pelo horário de criação, e o `cred.rs` impõe as verificações de usuário e grupo.
+
+Outros objetos simulados: FIFOs, locks de `fcntl` e `flock` (em uma seção nomeada compartilhada), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, memória compartilhada, semáforos e filas SysV, e uma visão `netlink` dos adaptadores de rede.
+
+## /proc
+
+O `procfs.rs` serve um `/proc` virtual:
+
+- `/proc/self` e `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `status`, `task/`
+- `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+
+Alguns campos de `stat` são reportados como zero.
+
+## Ambiente do convidado
+
+O convidado não enxerga o ambiente do Windows. O loader remove todas as variáveis `ELFO_*`, `LOADER_TRACE`, `PROCESSOR_*`, uma lista de variáveis exclusivas do Windows e qualquer valor que seja um caminho do Windows. Em seguida, preenche padrões quando ausentes:
+
+| Variável | Padrão |
+| --- | --- |
+| `PATH` | `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` |
+| `HOME` | `/root` |
+| `USER` | `root` |
+| `LOGNAME` | `root` |
+| `SHELL` | `/bin/sh` |
+| `TERM` | `xterm-256color` |
+
+## Rastreamento
+
+Defina `LOADER_TRACE` para imprimir linhas `[trace]` no stderr a partir das partes internas do loader.

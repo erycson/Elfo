@@ -1,0 +1,75 @@
+---
+title: Configuração
+section: Referência
+---
+
+# Configuração
+
+## Variáveis de ambiente
+
+### Variáveis que você pode definir
+
+| Variável | Significado | Padrão |
+| --- | --- | --- |
+| `ELFO_HOME` | Pasta para imagens, volumes, contêineres, eventos e credenciais | `%USERPROFILE%\.elfo` |
+| `ELFO_ROOT` | Raiz do convidado no modo standalone | A pasta do programa |
+| `ELFO_TMPFS` | Prefixos de caminho do convidado, separados por vírgula, mantidos na RAM. `/` significa tudo. | Não definido: tudo em disco |
+| `ELFO_GROWS` | Tamanho do segmento de arquivo em RAM: `kb:N`, `mb:N` ou `gb:N`, arredondado para cima até 64 KB | `mb:2` |
+| `ELFO_SANDBOX` | `0` sem isolamento, `1` apenas Job Object; caso contrário, AppContainer mais Job para `run <image>` | Não definido |
+| `ELFO_LIMIT_MEMORY` | Limite de memória por processo, em bytes, para o Job Object | 2 GiB |
+| `ELFO_LIMIT_PROCESSES` | Máximo de processos ativos, para o Job Object | 256 |
+| `ELFO_NO_TRAMP` | Se definida (qualquer valor), desativa os stubs de salto para `syscall` e acessos `fs:` | Não definido |
+| `ELFO_HUB` | URL base para `search` | `https://hub.docker.com` |
+| `LOADER_TRACE` | Se definida, imprime linhas `[trace]` no stderr | Não definido |
+| `ELFO_DUMP` | Na saída, grava o sistema de arquivos em RAM como um tar de camada no arquivo indicado. Usado pelo `RUN` do Dockerfile. | Não definido |
+
+Para `run <image>`, o manifesto (`mem_limit`, `pids_limit`, `deploy.resources.limits`) define as duas variáveis de limite. Veja [Isolamento](isolation.md).
+
+### Variáveis do Compose
+
+`COMPOSE_FILE`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`, `COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PROFILES` e `COMPOSE_PROJECT_NAME`. Veja [Compose](compose.md).
+
+### Variáveis internas
+
+O loader define estas para seus próprios processos filhos. Não as defina manualmente.
+
+| Variável | Usada para |
+| --- | --- |
+| `ELFO_SANDBOX_CHILD` | Marca o filho em sandbox |
+| `ELFO_CHANNEL` | Handles do pipe do broker (requisição, resposta, pasta) |
+| `ELFO_PACKAGE` | Handles das seções de memória que carregam a imagem e o manifesto |
+| `ELFO_NETWORK` | Tipo de rede: `bridge`, `none`, `internal`, `host` |
+| `ELFO_CTL` | A pasta de controle do contêiner |
+| `ELFO_ID` | Id de registro do contêiner em execução |
+| `ELFO_NAME` | Nome do contêiner (também é a chave dos volumes anônimos) |
+| `ELFO_SERVICE`, `ELFO_PROJECT` | Serviço e projeto do Compose |
+| `ELFO_SUPERVISED` | Marca uma execução sob o supervisor de reinício |
+| `ELFO_TEE_LOG` | Faz um `run` em primeiro plano copiar sua saída para o log do contêiner |
+
+Todas as variáveis `ELFO_*` e `LOADER_TRACE` são removidas do ambiente do convidado.
+
+## Estrutura de ELFO_HOME
+
+Veja [Armazenamento](storage.md#estrutura-de-elfo_home) para a tabela de arquivos e pastas.
+
+## Códigos de saída
+
+| Código | Significado |
+| --- | --- |
+| 0 a 255 | O status de saída do convidado (`exit & 0xff`) |
+| 128 + n | O convidado morreu pelo sinal `n` |
+| 137 | Um contêiner cujo processo desapareceu sem reportar, ou um morto pelo supervisor de saúde |
+| 1 | Um erro do loader. A mensagem é impressa como `[loader] <message>` no stderr. |
+| 2 | Erro de uso |
+
+## Resumo dos comandos
+
+| Forma | Significado |
+| --- | --- |
+| `loader <program> [args...]` | Executa um arquivo ELF Linux |
+| `loader build ...` | Constrói uma imagem |
+| `loader run ...` | Executa uma imagem |
+| `loader compose ...` | Comandos do Compose |
+| `loader <docker command> ...` | `exec`, `attach`, `diff`, `export`, `cp`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `ps`, `inspect`, `logs`, `wait`, `pause`, `unpause`, `top`, `stats`, `port`, `rename`, `update`, `events`, `volume`, `network`, `system`, `version`, `info`, `prune`, `images`, `tag`, `rmi`, `save`, `load`, `pull`, `import`, `history`, `commit`, `login`, `logout`, `push`, `search` |
+
+Aliases: `image ls` e `image list` são `images`, `image rm` é `rmi`, `image inspect`, `image prune`, `container ls` (`ps`), `container rm` (`rm`), `buildx build` e `builder build` (`build`), e `builder prune`.

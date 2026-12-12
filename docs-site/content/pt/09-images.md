@@ -1,0 +1,99 @@
+---
+title: Imagens
+section: Guias
+---
+
+# Imagens
+
+Uma imagem do Elfo é um tar OCI ou `docker save`. Esta página cobre como construir, armazenar, mover e executar imagens.
+
+## O store
+
+As imagens ficam em `ELFO_HOME\images` como `<name:tag>.tar`. Nomes sem tag recebem `:latest`. Cada tar tem um arquivo `.name` e um arquivo `.meta` que guarda em cache o ID e o tamanho da imagem, para que a listagem seja rápida.
+
+## Construir a partir de um sistema de arquivos raiz
+
+```powershell
+loader build <rootfs> <compose.yml> -o <image.tar>
+```
+
+Esta forma é usada quando há exatamente dois argumentos soltos. A pasta se torna o sistema de arquivos da imagem. O arquivo Compose fornece o entrypoint ou o comando (um dos dois é obrigatório). O comando imprime `[loader] image <output>: <n> entries`.
+
+## Construir a partir de um Dockerfile
+
+```powershell
+loader build [OPTIONS] <context>
+```
+
+O Dockerfile é `Dockerfile` ou `dockerfile` no contexto; `-f -` o lê da stdin. Você precisa de `-t name` ou `-o output`, caso contrário o comando falha com "build needs -t name or -o output". Um build bem-sucedido imprime `writing image sha256:<id>` e `naming to <name>`.
+
+Contextos: uma pasta, um arquivo tar, `-` (um tar na stdin), um tarball http(s) ou uma URL git (exige o `git` no `PATH`; `#ref:subdir` é suportado).
+
+### Opções
+
+| Opção | Significado |
+| --- | --- |
+| `-t, --tag` | Dá um nome à imagem |
+| `-f, --file` | Caminho do Dockerfile |
+| `-o, --output` | Saída; tipos `tar`, `oci`, `local`, `docker`, `image` |
+| `--target` | Estágio de build em que parar |
+| `--build-arg` | Argumento de build. Um valor vazio lê o ambiente do host. |
+| `--label` | Adiciona um rótulo |
+| `--platform` | Apenas variantes `linux/amd64` são aceitas; as demais são um erro |
+| `--secret` | `id=`, `src=` ou `source=`, `env=` |
+| `--build-context name=path` | Contextos nomeados adicionais |
+| `--iidfile` | Grava o ID da imagem em um arquivo |
+| `--no-cache`, `--pull`, `-q`, `--push`, `--progress` | Como no Docker |
+
+Estas são aceitas com um aviso e ignoradas: `--network`, `--add-host`, `--ssh`, `--cache-from`, `--cache-to`, `--shm-size`, `--ulimit`, `-m`, `--memory-swap`, `--cpu-*`, `--cpuset-*`, `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress`, `--provenance`, `--sbom`, `--attest`, `--builder`, `--call` e `--no-cache-filter`.
+
+### Instruções suportadas
+
+`FROM` (com estágios e `--platform`), `ARG`, `ENV`, `WORKDIR`, `USER`, `CMD`, `ENTRYPOINT`, `SHELL`, `RUN` (incluindo `--mount` para secrets e heredocs), `COPY` e `ADD` (com `--chown`, `--chmod`, `--link`, `--exclude`, `--parents`; `ADD` aceita URLs e fontes git), `HEALTHCHECK`, `EXPOSE`, `LABEL`, `VOLUME`, `STOPSIGNAL`, `MAINTAINER` e `ONBUILD`.
+
+Uma instrução desconhecida interrompe o build com `unknown instruction: X`. `FROM scratch` funciona, e as outras imagens base são obtidas do store ou baixadas.
+
+`RUN` executa `loader run <image>` para o estágio atual com `ELFO_SANDBOX=0`, porque o build atua como root.
+
+!!! note "Camada única"
+    O sistema de arquivos de cada estágio é mantido na memória. O resultado é sempre uma imagem de camada única.
+
+### .dockerignore
+
+O `.dockerignore` é suportado, incluindo negações e `**`. Um `COPY` cuja origem é ignorada falha com um erro que diz que ela é ignorada pelo `.dockerignore`.
+
+## Executar uma imagem
+
+```powershell
+loader run <image> [-f compose.yml] [args...]
+loader run -f compose.yml [args...]
+```
+
+Um caminho de arquivo existente é usado como está; caso contrário, o nome é procurado no store. O `run` nunca baixa imagens. Se a imagem não define nem `Entrypoint` nem `Cmd` e você não passa argumentos, o comando falha.
+
+O `run` lê imagens OCI e `docker save` com várias camadas (incluindo as distroless), aplica whiteouts `.wh.*` e descomprime camadas gzip e zstd.
+
+### Configuração efetiva
+
+O Elfo lê apenas estes campos da configuração da imagem: `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`, `Healthcheck`, `Volumes` e `StopSignal`. Portas e limites vêm do Compose.
+
+O Compose prevalece sobre a imagem:
+
+- Se o Compose define um `entrypoint`, o `Cmd` da imagem é descartado.
+- Se o Compose não define nenhum dos dois, os valores da imagem são usados.
+- O ambiente começa com as variáveis da imagem, e os valores do Compose as substituem.
+
+Os avisos encontrados ao montar o manifesto são impressos como `[loader] warning: ...`.
+
+## Mover imagens
+
+| Comando | Comportamento |
+| --- | --- |
+| `pull NAME[:TAG\|@DIGEST]` | Baixa pelo WinHTTP do Windows (TLS e proxy vêm do Windows). Escolhe o manifesto `linux/amd64` de um índice, verifica o SHA-256 de cada blob e imprime `[loader] downloading <digest>`. Não mostra uma linha de digest no final. |
+| `push NAME[:TAG]` | Envia para um registry. `-a` envia todas as tags de um repositório. |
+| `load [-i file] [-t name] [-q]` | Carrega um tar. Os nomes vêm de `RepoTags` ou da anotação OCI `ref.name`, ou de `-t`. Sem nenhum nome, falha: "the image carries no name: use load <tar> -t name[:tag]". |
+| `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | Como no Docker |
+| `login`, `logout` | As credenciais são armazenadas em `ELFO_HOME\auth.json` (`auths` em base64). Os aliases do Docker Hub mapeiam para `registry-1.docker.io`. |
+| `search` | Consulta o Docker Hub. `ELFO_HUB` substitui a URL base (usado pelos testes). |
+
+`builder prune` imprime `Total:	0B`, porque não há cache de build.

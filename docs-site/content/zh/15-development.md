@@ -1,0 +1,107 @@
+---
+title: 开发
+section: 参考
+---
+
+# 开发
+
+## 构建、测试、lint
+
+```powershell
+cargo build
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+提交之前，`cargo clippy --all-targets -- -D warnings` 必须通过。需要 Alpine 二进制文件的测试在这些二进制文件缺失时会被跳过（参见[安装](install.md)）。
+
+某些源文件使用 CRLF 换行符。用脚本编辑时，请保持每个文件原有的换行符。
+
+## 测试
+
+单元测试位于代码旁边。集成测试位于 `tests\`；它们针对 fixture 运行真实的 `loader` 二进制文件（`env!("CARGO_BIN_EXE_loader")`），并把 `ELFO_HOME` 设置为临时文件夹。共享的辅助函数位于 `tests\common\mod.rs`：`fixture`、`run_loader` 和 `describe`。
+
+测试文件涵盖主要领域：`busybox`、`busybox_dyn`、`musl`、`nolibc`、`php`、`python`、`jit`、`threads`、`signals`、`processes`、`tmpfork`、`pid`、`files`、`links`、`permissions`、`locks`、`fifo`、`inotify`、`sysv`、`scm`、`cache`、`overlay`、`chroot`、`network`、`network_if`、`ports`、`sandbox`、`image`、`images`、`registry`、`engine`、`compose`、`compose_keys`、`compose_project`、`health`、`resources`、`stores`、`proclinks`、`small_syscalls` 和 `cut`。
+
+## Fixture
+
+| 文件夹 | 内容 |
+| --- | --- |
+| `fixtures\musl` | 针对 musl 静态编译的 C 程序 |
+| `fixtures\nolibc` | 独立运行的 C 程序 |
+| `fixtures\alpine`、`alpine-dyn` | 来自 Alpine v3.21 的 BusyBox（静态和动态） |
+| `fixtures\alpine-php`、`alpine-py` | 带依赖的 PHP 8.3 和 Python 3.12 |
+
+`fixtures\build.ps1` 使用 `python -m ziglang cc` 为 `x86_64-linux-musl` 编译 C 程序。下载的 Alpine 文件不会提交。
+
+## 仓库布局
+
+`src\` 中每个模块一行。
+
+| 模块 | 用途 |
+| --- | --- |
+| `alu` | 带标志位的 x86 整数运算，用于带 `fs` 前缀的模拟 |
+| `builder` | `docker build` 的选项、上下文和输出 |
+| `cli` | 把 `docker run` 和 `create` 的选项翻译为 Compose 文件 |
+| `compose` | 解析单服务的 Compose manifest |
+| `containers` | 容器记录、名称和 id |
+| `cred` | guest 的用户、组和权限检查 |
+| `dockerfile` | Dockerfile 构建引擎 |
+| `elf`、`elf_image` | ELF 头；`PT_LOAD` 段的映射 |
+| `engine` | 容器命令（`stop`、`kill`、`logs` 等） |
+| `exec` | 在同一进程内的 `execve` |
+| `files`、`files/*` | 文件描述符表；cache、disk、etc、fifo、inotify、locks、meta、netlink、objects、ops、overlay、permissions、pipe、scm_rights、socket、wait |
+| `fsemu` | 带 `fs` 前缀指令的模拟 |
+| `futex` | Futex 等待队列 |
+| `health` | 健康检查、重启策略和 supervisor |
+| `hostfs` | 主机磁盘访问和文件代理 |
+| `image` | OCI 镜像的读取、构建和运行 |
+| `images` | 基于存储的镜像命令 |
+| `json` | 最小化的 JSON 支持 |
+| `loader` | 加载顺序和 guest 环境 |
+| `main` | 参数分发 |
+| `mem` | 访问 guest 内存 |
+| `mm` | guest 内存管理器 |
+| `neighbors` | 用于截断的跨进程视图 |
+| `ports` | 端口映射和虚拟地址 |
+| `process` | `fork`、`clone`、wait 和 exit |
+| `procfs` | 虚拟的 `/proc` |
+| `procs` | 容器进程树的辅助函数 |
+| `project` | Compose 命令 |
+| `ram`、`ram/*` | RAM 文件（common、cursor、space） |
+| `registry` | WinHTTP 的 pull、push、认证和搜索 |
+| `regs` | CPU 上下文寄存器 |
+| `requests` | `exec`、`cp` 和 `diff` 的控制通道 |
+| `resolve` | Compose 项目加载 |
+| `resources` | 卷、网络、system 命令和事件 |
+| `rewrite` | `syscall` 的反汇编和打补丁 |
+| `sandbox` | Job Object 和 AppContainer |
+| `section` | NT section |
+| `sha256` | 通过 BCrypt 实现的 SHA-256 |
+| `signals`、`signals/*` | 信号、投递和时钟 |
+| `sites` | 已重写位置的表 |
+| `stack` | guest 初始栈 |
+| `status` | 正在运行容器的注册表 |
+| `store` | `ELFO_HOME` 存储 |
+| `sys/*` | Syscall 表：`fs`、`info`、`io`、`misc`、`network`、`proc`、`wait` |
+| `sysv` | SysV IPC |
+| `tar` | tar 的读取和写入 |
+| `template` | 用于 `--format` 的 Go 模板子集 |
+| `threads` | guest 线程 |
+| `trace` | `LOADER_TRACE` 日志 |
+| `tree` | 进程树表 |
+| `veh` | 向量化异常处理程序 |
+| `yaml` | 基于 `saphyr` 的 YAML 值类型 |
+
+其他文件夹：`docs\` 存放 `COMPATIBILITY.md` 和 `ram-blocks.md`；`docs-site\` 用于构建本站点；`examples\` 中有一个示例程序。
+
+## 设计规则
+
+- 在内部模拟 Windows 所缺少的功能（mmap、`/proc`、fork、信号）；让 RAM 控制模拟。
+- 当 NTDLL（`Nt*` 调用，手动声明）的性能优于 Win32 层时，优先使用 NTDLL。
+- 把 1:1 的操作直接交给 Windows。
+- 每一步都以测试、一次 clippy 检查和一次提交收尾。
+
+## 文档站点
+
+`docs-site\build.py` 从 `docs-site\content\<lang>\NN-slug.md` 构建站点。它需要 `python -m pip install markdown`。每个页面以一个 front matter 块（`title`、`section`）开头，数字前缀决定顺序。
