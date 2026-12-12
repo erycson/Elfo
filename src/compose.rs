@@ -683,6 +683,10 @@ fn env_files_of(v: &Value) -> Result<Vec<(String, bool)>, String> {
 }
 
 /// Signal by name (`SIGTERM`, `TERM`) or number.
+pub fn signal_number(s: &str) -> Result<u32, String> {
+    signal_of(s)
+}
+
 fn signal_of(s: &str) -> Result<u32, String> {
     if let Ok(n) = s.parse::<u32>() {
         return if (1..=64).contains(&n) {

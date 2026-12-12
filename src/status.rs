@@ -83,7 +83,16 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
         f.insert("stop_grace".into(), g.to_string());
     }
     let service = std::env::var("ELFO_SERVICE").unwrap_or_default();
-    if !m.container_name.is_empty() {
+    if let Ok(n) = std::env::var("ELFO_NAME") {
+        if crate::containers::exists(&n) {
+            crate::containers::set(
+                &n,
+                "started",
+                &f.get("started").cloned().unwrap_or_default(),
+            );
+        }
+        f.insert("name".into(), n);
+    } else if !m.container_name.is_empty() {
         f.insert("name".into(), m.container_name.clone());
     } else if !m.project.is_empty() && !service.is_empty() {
         f.insert("name".into(), format!("{}-{service}-1", m.project));
@@ -92,10 +101,46 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
         f.insert("project".into(), m.project.clone());
         f.insert("service".into(), service);
     }
+    if !m.ports.is_empty() {
+        let p: Vec<String> = m.ports.iter().map(|(h, g)| format!("{h}:{g}")).collect();
+        f.insert("ports".into(), p.join(","));
+    }
+    if !m.hostname.is_empty() {
+        f.insert("hostname".into(), m.hostname.clone());
+    }
     for (k, v) in &m.labels {
         f.insert(format!("label.{k}"), v.clone());
     }
     write_fields(&file(id), &f);
+}
+
+pub fn unset(id: u32, key: &str) {
+    let mut f = read_fields(&file(id));
+    f.remove(key);
+    write_fields(&file(id), &f);
+}
+
+/// Every field of a container: the registry and the health the container wrote.
+pub fn all_fields(id: u32) -> Fields {
+    merged(id)
+}
+
+/// `docker kill`: SIGKILL ends the container at once; any other signal is handed to its first
+/// process like `stop` does, without the grace period and without marking it stopped.
+pub fn signal_id(id: u32, signal: u32) {
+    if signal == 9 {
+        set(id, "stopped", "1");
+        let target = get(id, "child")
+            .and_then(|c| c.parse::<u32>().ok())
+            .unwrap_or(id);
+        terminate(target);
+        terminate(id);
+    } else if let Some(d) = get(id, "ctl_dir") {
+        let _ = std::fs::write(
+            PathBuf::from(d).join(format!("elfo-ctl-{id}")),
+            signal.to_string(),
+        );
+    }
 }
 
 pub fn set(id: u32, key: &str, value: &str) {
@@ -113,13 +158,30 @@ pub fn get(id: u32, key: &str) -> Option<String> {
     read_fields(&file(id)).remove(key)
 }
 
-/// The owner of the file takes it away when the container ends.
-pub fn unregister() {
+/// The owner of the file takes it away when the container ends, and leaves the exit code in
+/// the container's record (a `--rm` container goes away altogether).
+pub fn finish(code: i32) {
     if let Some(id) = current_id()
         && id == std::process::id()
     {
+        let f = read_fields(&file(id));
+        if let Some(name) = f.get("name").filter(|n| crate::containers::exists(n)) {
+            crate::containers::set(name, "finished", &now().to_string());
+            crate::containers::set(name, "exit", &code.to_string());
+            if crate::containers::spec(name)
+                .get("rm")
+                .is_some_and(|r| r == "1")
+            {
+                crate::containers::remove(name);
+            }
+        }
         let _ = std::fs::remove_file(file(id));
     }
+}
+
+/// Whether the process is still running.
+pub fn is_running(pid: u32) -> bool {
+    alive(pid)
 }
 
 fn alive(pid: u32) -> bool {
@@ -165,11 +227,28 @@ pub fn list() -> Vec<(u32, Fields)> {
         if alive(id) {
             v.push((id, merged(id)));
         } else {
+            reap(&read_fields(&e.path()));
             let _ = std::fs::remove_file(e.path());
         }
     }
     v.sort_by_key(|(id, _)| *id);
     v
+}
+
+/// A container that died without saying so (killed): its record gets the exit code 137.
+fn reap(f: &Fields) {
+    if let Some(name) = f.get("name").filter(|n| crate::containers::exists(n))
+        && !crate::containers::read(name).contains_key("finished")
+    {
+        crate::containers::set(name, "finished", &now().to_string());
+        crate::containers::set(name, "exit", "137");
+        if crate::containers::spec(name)
+            .get("rm")
+            .is_some_and(|r| r == "1")
+        {
+            crate::containers::remove(name);
+        }
+    }
 }
 
 /// The registry fields plus the health state the container wrote.
@@ -182,7 +261,7 @@ fn merged(id: u32) -> Fields {
     f
 }
 
-fn since(started: u64) -> String {
+pub fn since(started: u64) -> String {
     let s = now().saturating_sub(started);
     match s {
         0..60 => format!("{s} seconds"),
@@ -190,45 +269,6 @@ fn since(started: u64) -> String {
         3600..86400 => format!("{} hours", s / 3600),
         _ => format!("{} days", s / 86400),
     }
-}
-
-pub fn ps() -> i32 {
-    println!("{:<10} {:<28} {:<28} STATUS", "CONTAINER", "NAME", "IMAGE");
-    for (id, f) in list() {
-        let up = f
-            .get("started")
-            .and_then(|s| s.parse().ok())
-            .map_or_else(String::new, since);
-        let health = f
-            .get("health")
-            .map_or_else(String::new, |h| format!(" ({h})"));
-        println!(
-            "{id:<10} {:<28} {:<28} Up {up}{health}",
-            f.get("name").map_or("", String::as_str),
-            f.get("image").map_or("", String::as_str)
-        );
-    }
-    0
-}
-
-pub fn inspect(id: &str) -> i32 {
-    let Some(id) = resolve(id) else {
-        eprintln!("[loader] no such container: {id}");
-        return 1;
-    };
-    for (k, v) in merged(id) {
-        println!("{k}={v}");
-    }
-    0
-}
-
-/// `docker stop`: SIGTERM, then SIGKILL after the grace period (10 s).
-pub fn stop(name: &str) -> i32 {
-    let Some(id) = resolve(name) else {
-        eprintln!("[loader] no such container: {name}");
-        return 1;
-    };
-    stop_id(id)
 }
 
 /// Id of a running container given its id or its name.

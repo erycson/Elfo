@@ -5,12 +5,13 @@
 //! Services reach each other by name through the project network (`ports`).
 
 use crate::compose::{self, Condition, Project};
+use crate::containers;
 use crate::status;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
@@ -123,11 +124,8 @@ fn default_name(file: &str) -> String {
     }
 }
 
-fn log_path(project: &str, service: &str) -> PathBuf {
-    crate::store::home()
-        .join("logs")
-        .join(project)
-        .join(format!("{service}.log"))
+fn log_path(p: &Project, service: &str) -> PathBuf {
+    containers::log_path(&record_name(p, service))
 }
 
 /// The wanted services and everything they depend on; all of them when none is named.
@@ -157,28 +155,16 @@ fn selection(p: &Project, wanted: &[String]) -> Result<BTreeSet<usize>, String> 
     Ok(set)
 }
 
+/// The record of service `index` (created on the first `up`), started detached.
 fn spawn(p: &Project, file: &str, index: usize, detach: bool) -> Result<Child, String> {
-    use std::os::windows::process::CommandExt;
     let s = &p.services[index];
-    let log = log_path(&p.name, &s.name);
-    std::fs::create_dir_all(log.parent().expect("log folder")).map_err(|e| e.to_string())?;
-    let out = File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
-    let err = out.try_clone().map_err(|e| e.to_string())?;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
-    const DETACHED_PROCESS: u32 = 0x8;
-    let flags = CREATE_NEW_PROCESS_GROUP | if detach { DETACHED_PROCESS } else { 0 };
-    Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-        .args(["run", "-f", file])
-        .env("ELFO_SERVICE", &s.name)
-        .env("ELFO_PROJECT", &p.name)
-        .env_remove(status::VAR_ID)
-        .env_remove(status::VAR_CTL)
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .creation_flags(flags)
-        .spawn()
-        .map_err(|e| format!("{}: {e}", s.name))
+    let name = record_name(p, &s.name);
+    if !containers::exists(&name) {
+        let abs = std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"))?;
+        let abs = abs.to_string_lossy().trim_start_matches(r"\?\").to_string();
+        containers::create(&name, &abs, &s.name, &p.name, &s.manifest.image, false)?;
+    }
+    containers::start(&name, detach)
 }
 
 /// Waits for what service `index` depends on, as its conditions say.
@@ -200,7 +186,7 @@ fn wait_dependencies(
             let (exited, id) = match child {
                 Some(c) => (c.try_wait().map_err(|e| e.to_string())?, Some(c.id())),
                 // Started by an earlier `up`: only the registry knows it.
-                None => (None, status::resolve(&container_name(&p.name, dep))),
+                None => (None, containers::running(&record_name(p, dep))),
             };
             if id.is_none() && exited.is_none() && !*required {
                 break;
@@ -252,7 +238,7 @@ fn up(o: &Options, args: &[String]) -> Result<i32, String> {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl_c), 1);
     }
     if detach {
-        not_inheritable();
+        containers::not_inheritable();
     }
     let mut children: Vec<Option<Child>> = (0..project.services.len()).map(|_| None).collect();
     for index in compose::order(&project) {
@@ -260,7 +246,7 @@ fn up(o: &Options, args: &[String]) -> Result<i32, String> {
             continue;
         }
         let service = &project.services[index];
-        if status::resolve(&container_name(&project.name, &service.name)).is_some() {
+        if containers::running(&record_name(&project, &service.name)).is_some() {
             eprintln!("[loader] {} is already running", service.name);
             continue;
         }
@@ -284,25 +270,14 @@ fn up(o: &Options, args: &[String]) -> Result<i32, String> {
     follow(&project, &mut children, abort)
 }
 
-/// Detached services must not keep the caller's pipes open (its `output()` would wait for them).
-fn not_inheritable() {
-    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-    use windows_sys::Win32::System::Console::{
-        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-    };
-    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: standard handles of this process; clearing the flag changes only inheritance.
-        unsafe {
-            let h = GetStdHandle(which);
-            if !h.is_null() {
-                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-            }
-        }
-    }
-}
-
-fn container_name(project: &str, service: &str) -> String {
-    format!("{project}-{service}-1")
+/// Name of the container record of a service: its `container_name`, or `<project>-<service>-1`.
+fn record_name(p: &Project, service: &str) -> String {
+    p.services
+        .iter()
+        .find(|s| s.name == service)
+        .map(|s| s.manifest.container_name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("{}-{service}-1", p.name))
 }
 
 /// Foreground: prints the services' output until they all end (or Ctrl+C).
@@ -312,7 +287,7 @@ fn follow(p: &Project, children: &mut [Option<Child>], abort: bool) -> Result<i3
     loop {
         for (i, s) in p.services.iter().enumerate() {
             if children[i].is_some() {
-                print_new(&p.name, &s.name, &mut offsets[i], width(p));
+                print_new(p, &s.name, &mut offsets[i], width(p));
             }
         }
         let mut running = false;
@@ -321,7 +296,7 @@ fn follow(p: &Project, children: &mut [Option<Child>], abort: bool) -> Result<i3
             match child.try_wait().map_err(|e| e.to_string())? {
                 None => running = true,
                 Some(status) => {
-                    print_new(&p.name, &p.services[i].name, &mut offsets[i], width(p));
+                    print_new(p, &p.services[i].name, &mut offsets[i], width(p));
                     eprintln!("[loader] {} exited with {status}", p.services[i].name);
                     if abort {
                         INTERRUPTED.store(true, SeqCst);
@@ -348,8 +323,8 @@ fn width(p: &Project) -> usize {
 }
 
 /// Prints what was added to a service's log since `offset`, one prefixed line at a time.
-fn print_new(project: &str, service: &str, offset: &mut u64, width: usize) {
-    let Ok(mut f) = File::open(log_path(project, service)) else {
+fn print_new(p: &Project, service: &str, offset: &mut u64, width: usize) {
+    let Ok(mut f) = File::open(log_path(p, service)) else {
         return;
     };
     if f.seek(SeekFrom::Start(*offset)).is_err() {
@@ -384,12 +359,14 @@ fn stop_all(ids: &[u32]) {
     });
 }
 
-/// The registry entries of a project (service name, container id).
-fn members(project: &str) -> Vec<(String, u32)> {
-    status::list()
-        .into_iter()
-        .filter(|(_, f)| f.get("project").is_some_and(|p| p == project))
-        .map(|(id, f)| (f.get("service").cloned().unwrap_or_default(), id))
+/// The running containers of a project (service name, pid).
+fn members(project: &Project) -> Vec<(String, u32)> {
+    project
+        .services
+        .iter()
+        .filter_map(|s| {
+            containers::running(&record_name(project, &s.name)).map(|id| (s.name.clone(), id))
+        })
         .collect()
 }
 
@@ -409,7 +386,7 @@ fn down(o: &Options, args: &[String], remove: bool) -> Result<i32, String> {
             .filter(|n| names.contains(n))
             .collect()
     };
-    let ids: Vec<u32> = members(&project.name)
+    let ids: Vec<u32> = members(&project)
         .into_iter()
         .filter(|(s, _)| chosen.contains(s))
         .map(|(_, id)| id)
@@ -418,7 +395,7 @@ fn down(o: &Options, args: &[String], remove: bool) -> Result<i32, String> {
     for n in &chosen {
         eprintln!("[loader] {n}: stopped");
         if remove {
-            let _ = std::fs::remove_file(log_path(&project.name, n));
+            containers::remove(&record_name(&project, n));
         }
     }
     Ok(0)
@@ -435,7 +412,7 @@ fn ps(o: &Options) -> Result<i32, String> {
     let (project, _) = load(o)?;
     println!("{:<28} {:<16} STATUS", "NAME", "SERVICE");
     for s in &project.services {
-        let line = members(&project.name)
+        let line = members(&project)
             .into_iter()
             .find(|(n, _)| n == &s.name)
             .map(|(_, id)| {
@@ -446,7 +423,7 @@ fn ps(o: &Options) -> Result<i32, String> {
             .unwrap_or_else(|| "exited".to_string());
         println!(
             "{:<28} {:<16} {line}",
-            container_name(&project.name, &s.name),
+            record_name(&project, &s.name),
             s.name
         );
     }
@@ -473,7 +450,7 @@ fn logs(o: &Options, args: &[String]) -> Result<i32, String> {
     for &i in &chosen {
         let s = &project.services[i];
         if let Some(n) = tail
-            && let Ok(text) = std::fs::read_to_string(log_path(&project.name, &s.name))
+            && let Ok(text) = std::fs::read_to_string(log_path(&project, &s.name))
         {
             let lines: Vec<&str> = text.lines().collect();
             for l in &lines[lines.len().saturating_sub(n)..] {
@@ -488,7 +465,7 @@ fn logs(o: &Options, args: &[String]) -> Result<i32, String> {
     }
     loop {
         for &i in &chosen {
-            print_new(&project.name, &project.services[i].name, &mut offsets[i], w);
+            print_new(&project, &project.services[i].name, &mut offsets[i], w);
         }
         if !follow || INTERRUPTED.load(SeqCst) {
             return Ok(0);

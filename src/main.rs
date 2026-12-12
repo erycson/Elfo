@@ -2,11 +2,14 @@
 //! Usage: `loader <program> [arguments...]`. Enable tracing with `LOADER_TRACE=1`.
 
 mod alu;
+mod cli;
 mod compose;
+mod containers;
 mod cred;
 mod dockerfile;
 mod elf;
 mod elf_image;
+mod engine;
 mod exec;
 mod files;
 mod fsemu;
@@ -22,6 +25,7 @@ mod neighbors;
 mod ports;
 mod process;
 mod procfs;
+mod procs;
 mod project;
 mod ram;
 mod registry;
@@ -49,7 +53,7 @@ use std::path::Path;
 use std::process::exit;
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
     let Some(program) = args.first() else {
         eprintln!(
             "usage: loader <program> [args...] | build <rootfs> <compose.yml> -o <image> | run <image> [-f compose.yml] [args...]"
@@ -63,17 +67,28 @@ fn main() {
     if program == "compose" && !Path::new(program).is_file() {
         exit(project::command(&args[1..]));
     }
-    if let ("ps" | "inspect" | "stop", false) = (program.as_str(), Path::new(program).is_file()) {
-        exit(match (program.as_str(), &args[1..]) {
-            ("ps", []) => status::ps(),
-            ("inspect", [id]) => status::inspect(id),
-            ("stop", [id]) => status::stop(id),
-            _ => {
-                eprintln!("usage: loader ps | inspect <id> | stop <id>");
-                2
-            }
-        });
+    let program = &args[0].clone();
+    if !Path::new(program).is_file()
+        && let Some(code) = engine_command(program, &args[1..])
+    {
+        exit(code);
     }
+    if program == "run" && !Path::new(program).is_file() && engine::docker_style(&args[1..]) {
+        if engine::detach_requested(&args[1..]) {
+            exit(engine::run_detached(&args[1..]));
+        }
+        match engine::run_foreground(&args[1..]) {
+            Ok(a) => {
+                sandbox::set_child_args(a.clone());
+                args = a;
+            }
+            Err(e) => {
+                eprintln!("[loader] {e}");
+                exit(1);
+            }
+        }
+    }
+    let program = &args[0].clone();
     if matches!(program.as_str(), "load" | "pull" | "images") && !Path::new(program).is_file() {
         exit(command_store(program, &args[1..]));
     }
@@ -90,7 +105,7 @@ fn main() {
             status::record(id, &c);
         }
         let code = health::supervise(&args[1..], c.restart);
-        status::unregister();
+        status::finish(code);
         exit(code);
     }
     let image = if program == "run" && !Path::new(program).is_file() {
@@ -131,6 +146,43 @@ fn main() {
 }
 
 /// `load <tar> [-t name]`, `pull <name>` e `images`.
+/// The container commands (`docker ps`, `docker stop`, ...). `None`: not one of them.
+fn engine_command(program: &str, a: &[String]) -> Option<i32> {
+    let (program, a): (&str, &[String]) = match (program, a.first()) {
+        ("container", Some(sub)) => (
+            match sub.as_str() {
+                "ls" | "list" => "ps",
+                "remove" => "rm",
+                s => s,
+            },
+            &a[1..],
+        ),
+        (p, _) => (p, a),
+    };
+    Some(match program {
+        "create" => engine::create(a),
+        "start" => engine::start(a),
+        "stop" => engine::stop(a),
+        "restart" => engine::restart(a),
+        "kill" => engine::kill(a),
+        "rm" => engine::rm(a),
+        "ps" => engine::ps(a),
+        "inspect" => engine::inspect(a),
+        "logs" => engine::logs(a),
+        "wait" => engine::wait(a),
+        "pause" => engine::pause(a, true),
+        "unpause" => engine::pause(a, false),
+        "top" => engine::top(a),
+        "stats" => engine::stats(a),
+        "port" => engine::port(a),
+        "rename" => engine::rename(a),
+        "update" => engine::update(a),
+        "events" => engine::events(a),
+        "prune" => engine::prune(),
+        _ => return None,
+    })
+}
+
 fn command_store(cmd: &str, a: &[String]) -> i32 {
     let r = match (cmd, a) {
         ("load", [tar]) => store::load(Path::new(tar), None),
@@ -307,7 +359,7 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     match sandbox::image_mode() {
         sandbox::Mode::AppContainer => match sandbox::run_appcontainer(&e, compose.as_ref()) {
             Ok(code) => {
-                status::unregister();
+                status::finish(code as i32);
                 exit(code as i32)
             }
             Err(m) => Err(m),

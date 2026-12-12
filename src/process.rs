@@ -460,7 +460,7 @@ impl Console {
 
 /// Ends the process with the Windows exit code already built.
 fn end(code: u32) -> ! {
-    crate::status::unregister();
+    crate::status::finish(guest_exit_code(code));
     tree::left();
     crate::files::close_sockets();
     crate::files::overlay::everything();

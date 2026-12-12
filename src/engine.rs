@@ -1,0 +1,1068 @@
+//! The container commands of `docker`: run, create, start, stop, restart, kill, rm, ps, logs,
+//! inspect, wait, pause, unpause, top, stats, port, rename, update, events and prune.
+
+use crate::containers as c;
+use crate::status;
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn on_ctrl_c(_: u32) -> i32 {
+    INTERRUPTED.store(true, SeqCst);
+    1
+}
+
+pub fn catch_ctrl_c() {
+    // SAFETY: the handler only sets a flag.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl_c), 1);
+    }
+}
+
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(SeqCst)
+}
+
+pub fn fail(msg: impl std::fmt::Display) -> i32 {
+    eprintln!("[loader] {msg}");
+    1
+}
+
+/// The record a user-given name, id or pid stands for.
+pub fn target(s: &str) -> Result<String, String> {
+    c::resolve(s).ok_or_else(|| format!("no such container: {s}"))
+}
+
+/// Runs `f` for each name; the exit status is 1 if any failed (as Docker does).
+fn each(names: &[String], mut f: impl FnMut(&str) -> Result<(), String>) -> i32 {
+    let mut code = 0;
+    for n in names {
+        match f(n) {
+            Ok(()) => println!("{n}"),
+            Err(e) => code = fail(e),
+        }
+    }
+    code
+}
+
+type Flags = Vec<(String, Option<String>)>;
+
+/// Splits options from operands; options in `with_value` take a value.
+pub fn split_flags(args: &[String], with_value: &[&str]) -> (Flags, Vec<String>) {
+    let (mut flags, mut rest) = (Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a.starts_with('-') && a.len() > 1 {
+            let (k, inline) = match a.split_once('=') {
+                Some((k, v)) if a.starts_with("--") => (k.to_string(), Some(v.to_string())),
+                _ => (a.clone(), None),
+            };
+            if with_value.contains(&k.as_str()) {
+                let v = inline.or_else(|| it.next().cloned());
+                flags.push((k, v));
+            } else {
+                flags.push((k, None));
+            }
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    (flags, rest)
+}
+
+pub fn has(flags: &Flags, names: &[&str]) -> bool {
+    flags.iter().any(|(k, _)| names.contains(&k.as_str()))
+}
+
+pub fn val<'a>(flags: &'a Flags, names: &[&str]) -> Option<&'a str> {
+    flags
+        .iter()
+        .find(|(k, _)| names.contains(&k.as_str()))
+        .and_then(|(_, v)| v.as_deref())
+}
+
+pub fn unknown(flags: &Flags, known: &[&str]) -> Result<(), String> {
+    match flags.iter().find(|(k, _)| !known.contains(&k.as_str())) {
+        Some((k, _)) => Err(format!("unknown option: {k}")),
+        None => Ok(()),
+    }
+}
+
+// ---- run / create ------------------------------------------------------------------------
+
+/// Writes the record of a container for `run`/`create` arguments.
+pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
+    let r = crate::cli::parse_run(args)?;
+    let name = if r.name.is_empty() {
+        c::generate_name()
+    } else {
+        r.name.clone()
+    };
+    let text = crate::cli::compose_text(&r, &name);
+    // Checked now, so that a mistake is reported by `run` and not by a later `start`.
+    crate::compose::parse(&text)?;
+    c::create(&name, "", "", "", &r.image, r.rm)?;
+    let file = c::dir(&name).join("compose.json");
+    std::fs::write(&file, text).map_err(|e| e.to_string())?;
+    c::set_spec(&name, "file", &file.to_string_lossy());
+    let shown: Vec<String> = r_command(args);
+    c::set(&name, "command", &shown.join(" "));
+    Ok((name, r.detach))
+}
+
+/// The command words after the image, for `ps`.
+fn r_command(args: &[String]) -> Vec<String> {
+    crate::cli::parse_run(args)
+        .ok()
+        .and_then(|r| {
+            r.service["command"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+pub fn create(args: &[String]) -> i32 {
+    match create_from(args) {
+        Ok((n, _)) => {
+            println!("{}", c::read(&n).get("id").cloned().unwrap_or(n));
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// `run -d`: creates and starts it detached; prints its id.
+pub fn run_detached(args: &[String]) -> i32 {
+    match create_from(args).and_then(|(n, _)| c::start(&n, true).map(|_| n)) {
+        Ok(n) => {
+            println!("{}", c::read(&n).get("id").cloned().unwrap_or(n));
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// Foreground `run`: the record is created and the arguments become `run -f <file>`; the
+/// caller carries on in this process (so the terminal and signals reach the container).
+pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
+    let (name, _) = create_from(args)?;
+    // SAFETY: still a single thread, before any loader work.
+    unsafe { std::env::set_var("ELFO_NAME", &name) };
+    Ok(vec![
+        "run".into(),
+        "-f".into(),
+        c::spec(&name).get("file").cloned().unwrap_or_default(),
+    ])
+}
+
+/// Whether `run`'s arguments use Docker options (a flag before the image).
+pub fn docker_style(args: &[String]) -> bool {
+    args.first()
+        .is_some_and(|a| a.starts_with('-') && a != "-f")
+}
+
+pub fn detach_requested(args: &[String]) -> bool {
+    crate::cli::parse_run(args).is_ok_and(|r| r.detach)
+}
+
+// ---- start / stop / ... --------------------------------------------------------------------
+
+pub fn start(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &[]);
+    if let Err(e) = unknown(&flags, &["-a", "--attach", "-i", "--interactive"]) {
+        return fail(e);
+    }
+    let attach = has(&flags, &["-a", "--attach"]);
+    let code = each(&names, |n| {
+        let n = target(n)?;
+        c::start(&n, true).map(|_| ())
+    });
+    if attach
+        && code == 0
+        && let Some(n) = names.first().and_then(|n| target(n).ok())
+    {
+        return follow_until_exit(&n);
+    }
+    code
+}
+
+pub fn follow_until_exit(name: &str) -> i32 {
+    catch_ctrl_c();
+    let mut off = 0u64;
+    loop {
+        print_log(name, &mut off, false);
+        if c::running(name).is_none() || interrupted() {
+            print_log(name, &mut off, false);
+            return c::read(name)
+                .get("exit")
+                .and_then(|e| e.parse().ok())
+                .unwrap_or(0);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn stop_one(n: &str, grace: Option<u64>, signal: Option<u32>) {
+    if let Some(pid) = c::running(n) {
+        if let Some(g) = grace {
+            status::set(pid, "stop_grace", &g.to_string());
+        }
+        if let Some(s) = signal {
+            status::set(pid, "stop_signal", &s.to_string());
+        }
+        status::stop_id(pid);
+    }
+}
+
+pub fn stop(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &["-t", "--time", "-s", "--signal"]);
+    if let Err(e) = unknown(&flags, &["-t", "--time", "-s", "--signal"]) {
+        return fail(e);
+    }
+    let grace = val(&flags, &["-t", "--time"]).and_then(|v| v.parse().ok());
+    let signal =
+        val(&flags, &["-s", "--signal"]).and_then(|v| crate::compose::signal_number(v).ok());
+    each(&names, |n| match c::resolve(n) {
+        Some(r) => {
+            stop_one(&r, grace, signal);
+            Ok(())
+        }
+        // A running container without a record: the registry knows it by pid or name.
+        None => status::resolve(n)
+            .map(|pid| {
+                status::stop_id(pid);
+            })
+            .ok_or_else(|| format!("no such container: {n}")),
+    })
+}
+
+pub fn kill(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &["-s", "--signal"]);
+    if let Err(e) = unknown(&flags, &["-s", "--signal"]) {
+        return fail(e);
+    }
+    let signal = match val(&flags, &["-s", "--signal"]) {
+        Some(s) => match crate::compose::signal_number(s) {
+            Ok(n) => n,
+            Err(e) => return fail(e),
+        },
+        None => 9,
+    };
+    each(&names, |n| {
+        let pid = match c::resolve(n) {
+            Some(r) => c::running(&r),
+            None => status::resolve(n),
+        }
+        .ok_or_else(|| format!("container {n} is not running"))?;
+        status::signal_id(pid, signal);
+        Ok(())
+    })
+}
+
+pub fn restart(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &["-t", "--time", "-s", "--signal"]);
+    if let Err(e) = unknown(&flags, &["-t", "--time", "-s", "--signal"]) {
+        return fail(e);
+    }
+    let grace = val(&flags, &["-t", "--time"]).and_then(|v| v.parse().ok());
+    each(&names, |n| {
+        let r = target(n)?;
+        stop_one(&r, grace, None);
+        c::start(&r, true).map(|_| ())
+    })
+}
+
+pub fn rm(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &[]);
+    if let Err(e) = unknown(
+        &flags,
+        &["-f", "--force", "-v", "--volumes", "-l", "--link"],
+    ) {
+        return fail(e);
+    }
+    let force = has(&flags, &["-f", "--force"]);
+    let mut code = 0;
+    for n in &names {
+        let r = match c::resolve(n) {
+            Some(r) => r,
+            None if force => continue,
+            None => {
+                code = fail(format!("no such container: {n}"));
+                continue;
+            }
+        };
+        if c::running(&r).is_some() {
+            if !force {
+                code = fail(format!(
+                    "cannot remove container \"{r}\": it is running (stop it or use -f)"
+                ));
+                continue;
+            }
+            stop_one(&r, Some(0), None);
+        }
+        c::remove(&r);
+        println!("{n}");
+    }
+    code
+}
+
+pub fn wait(args: &[String]) -> i32 {
+    let mut code = 0;
+    for n in args {
+        match target(n) {
+            Ok(r) => {
+                while c::running(&r).is_some() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                println!(
+                    "{}",
+                    c::read(&r)
+                        .get("exit")
+                        .cloned()
+                        .unwrap_or_else(|| "0".into())
+                );
+            }
+            Err(e) => code = fail(e),
+        }
+    }
+    code
+}
+
+pub fn pause(args: &[String], on: bool) -> i32 {
+    each(args, |n| {
+        let r = target(n)?;
+        let pid = c::running(&r).ok_or_else(|| format!("container {r} is not running"))?;
+        crate::procs::suspend_tree(pid, on);
+        if on {
+            status::set(pid, "paused", "1");
+        } else {
+            status::unset(pid, "paused");
+        }
+        Ok(())
+    })
+}
+
+pub fn rename(args: &[String]) -> i32 {
+    let [old, new] = args else {
+        return fail("usage: loader rename <container> <new name>");
+    };
+    let r = match target(old) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    if c::running(&r).is_some() {
+        return fail("cannot rename a running container (its name is held by the registry)");
+    }
+    if c::exists(new) {
+        return fail(format!("the container name \"{new}\" is already in use"));
+    }
+    match std::fs::rename(c::dir(&r), c::dir(new)) {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
+}
+
+/// `update`: restart policy and limits of a container made by `run`/`create`, applied at the next start.
+pub fn update(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(
+        args,
+        &[
+            "--restart",
+            "-m",
+            "--memory",
+            "--pids-limit",
+            "--cpus",
+            "--cpu-shares",
+            "--memory-swap",
+            "--memory-reservation",
+            "--blkio-weight",
+            "--cpu-period",
+            "--cpu-quota",
+            "--cpuset-cpus",
+            "--cpuset-mems",
+        ],
+    );
+    each(&names, |n| {
+        let r = target(n)?;
+        let file = PathBuf::from(c::spec(&r).get("file").cloned().unwrap_or_default());
+        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        let mut doc: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+            format!("container {r} belongs to a Compose file: edit the file instead")
+        })?;
+        let svc = &mut doc["services"]["app"];
+        for (k, v) in &flags {
+            let Some(v) = v else { continue };
+            match k.as_str() {
+                "--restart" => svc["restart"] = json!(v),
+                "-m" | "--memory" => svc["mem_limit"] = json!(v),
+                "--pids-limit" => svc["pids_limit"] = json!(v),
+                "--cpus" => svc["cpus"] = json!(v),
+                _ => {}
+            }
+        }
+        std::fs::write(
+            &file,
+            serde_json::to_string_pretty(&doc).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())
+    })
+}
+
+// ---- ps / inspect / logs -------------------------------------------------------------------
+
+struct Row {
+    id: String,
+    name: String,
+    image: String,
+    command: String,
+    created: u64,
+    status: String,
+    ports: String,
+    state: &'static str,
+    labels: Vec<(String, String)>,
+}
+
+fn rows() -> Vec<Row> {
+    let mut v = Vec::new();
+    let mut seen = BTreeSet::new();
+    for n in c::names() {
+        let st = c::read(&n);
+        let pid = c::running(&n);
+        let reg = pid.map(status::all_fields).unwrap_or_default();
+        let state = if pid.is_some() {
+            if reg.contains_key("paused") {
+                "paused"
+            } else {
+                "running"
+            }
+        } else if st.contains_key("finished") {
+            "exited"
+        } else {
+            "created"
+        };
+        if let Some(p) = pid {
+            seen.insert(p);
+        }
+        v.push(Row {
+            id: st.get("id").cloned().unwrap_or_default(),
+            name: n.clone(),
+            image: st.get("image").cloned().unwrap_or_default(),
+            command: st.get("command").cloned().unwrap_or_default(),
+            created: st.get("created").and_then(|x| x.parse().ok()).unwrap_or(0),
+            status: c::status_text(&n),
+            ports: ports_text(&reg),
+            state,
+            labels: labels_of(&reg),
+        });
+    }
+    // Running containers that have no record (`run -f file`).
+    for (pid, f) in status::list() {
+        if seen.contains(&pid) || f.get("name").is_some_and(|n| c::exists(n)) {
+            continue;
+        }
+        v.push(Row {
+            id: pid.to_string(),
+            name: f.get("name").cloned().unwrap_or_default(),
+            image: f.get("image").cloned().unwrap_or_default(),
+            command: String::new(),
+            created: f.get("started").and_then(|x| x.parse().ok()).unwrap_or(0),
+            status: format!(
+                "Up {}{}",
+                f.get("started")
+                    .and_then(|s| s.parse().ok())
+                    .map_or_else(String::new, status::since),
+                f.get("health")
+                    .map_or_else(String::new, |h| format!(" ({h})"))
+            ),
+            ports: ports_text(&f),
+            state: "running",
+            labels: labels_of(&f),
+        });
+    }
+    v
+}
+
+fn labels_of(f: &status::Fields) -> Vec<(String, String)> {
+    f.iter()
+        .filter_map(|(k, v)| k.strip_prefix("label.").map(|k| (k.to_string(), v.clone())))
+        .collect()
+}
+
+fn ports_text(f: &status::Fields) -> String {
+    f.get("ports")
+        .map(|p| {
+            p.split(',')
+                .filter_map(|x| x.split_once(':'))
+                .map(|(h, g)| format!("0.0.0.0:{h}->{g}/tcp"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+pub fn ps(args: &[String]) -> i32 {
+    let (flags, _) = split_flags(args, &["--format", "-f", "--filter", "-n", "--last"]);
+    if let Err(e) = unknown(
+        &flags,
+        &[
+            "-a",
+            "--all",
+            "-q",
+            "--quiet",
+            "--no-trunc",
+            "--format",
+            "-s",
+            "--size",
+            "-f",
+            "--filter",
+            "-n",
+            "--last",
+            "-l",
+            "--latest",
+        ],
+    ) {
+        return fail(e);
+    }
+    let all = has(&flags, &["-a", "--all"]);
+    let quiet = has(&flags, &["-q", "--quiet"]);
+    let trunc = !has(&flags, &["--no-trunc"]);
+    let format = val(&flags, &["--format"]);
+    let mut list: Vec<Row> = rows();
+    let mut by_status = false;
+    for (k, v) in &flags {
+        if matches!(k.as_str(), "-f" | "--filter") {
+            let Some(v) = v else { continue };
+            let (key, want) = v.split_once('=').unwrap_or((v, ""));
+            by_status |= key == "status";
+            list.retain(|r| match key {
+                "name" => r.name.contains(want),
+                "id" => r.id.starts_with(want),
+                "status" => r.state == want,
+                "ancestor" | "image" => r.image == want || r.image.starts_with(&format!("{want}:")),
+                "label" => match want.split_once('=') {
+                    Some((lk, lv)) => r.labels.iter().any(|(k, v)| k == lk && v == lv),
+                    None => r.labels.iter().any(|(k, _)| k == want),
+                },
+                "health" => r.status.contains(&format!("({want})")),
+                "exited" => r.status.starts_with(&format!("Exited ({want})")),
+                _ => true,
+            });
+        }
+    }
+    if !all && !by_status {
+        list.retain(|r| r.state == "running" || r.state == "paused");
+    }
+    list.sort_by_key(|r| std::cmp::Reverse(r.created));
+    if has(&flags, &["-l", "--latest"]) {
+        list.truncate(1);
+    }
+    if let Some(n) = val(&flags, &["-n", "--last"])
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+    {
+        list.truncate(n);
+    }
+    let short = |r: &Row| -> String {
+        if trunc {
+            r.id.chars().take(12).collect()
+        } else {
+            r.id.clone()
+        }
+    };
+    if quiet {
+        list.iter().for_each(|r| println!("{}", short(r)));
+        return 0;
+    }
+    if let Some(f) = format {
+        let (table, f) = match f.strip_prefix("table ") {
+            Some(t) => (true, t.to_string()),
+            None => (false, f.to_string()),
+        };
+        if f == "json" {
+            for r in &list {
+                println!("{}", row_json(r));
+            }
+            return 0;
+        }
+        if table {
+            println!("{}", render_template(&f, None));
+        }
+        for r in &list {
+            println!("{}", render_template(&f, Some(r)));
+        }
+        return 0;
+    }
+    println!(
+        "{:<13} {:<24} {:<14} {:<16} {:<24} {:<28} NAMES",
+        "CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "PORTS"
+    );
+    for r in &list {
+        println!(
+            "{:<13} {:<24} {:<14} {:<16} {:<24} {:<28} {}",
+            short(r),
+            r.image,
+            if r.command.is_empty() {
+                String::new()
+            } else {
+                format!("\"{}\"", r.command)
+            },
+            format!("{} ago", status::since(r.created)),
+            r.status,
+            r.ports,
+            r.name
+        );
+    }
+    0
+}
+
+fn row_json(r: &Row) -> String {
+    json!({"ID": r.id, "Names": r.name, "Image": r.image, "Command": r.command,
+        "CreatedAt": r.created, "Status": r.status, "State": r.state, "Ports": r.ports,
+        "Labels": r.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")})
+    .to_string()
+}
+
+/// Go-template subset: `{{.Field}}`; with `None`, the column names.
+fn render_template(t: &str, r: Option<&Row>) -> String {
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(i) = rest.find("{{") {
+        out.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find("}}") else { break };
+        let field = rest[i + 2..i + j].trim().trim_start_matches('.');
+        out.push_str(&match (r, field) {
+            (None, f) => f.to_uppercase(),
+            (Some(r), "ID") => r.id.chars().take(12).collect(),
+            (Some(r), "Names") => r.name.clone(),
+            (Some(r), "Image") => r.image.clone(),
+            (Some(r), "Command") => r.command.clone(),
+            (Some(r), "Status") => r.status.clone(),
+            (Some(r), "State") => r.state.to_string(),
+            (Some(r), "Ports") => r.ports.clone(),
+            (Some(r), "CreatedAt") => r.created.to_string(),
+            (Some(r), "RunningFor") => format!("{} ago", status::since(r.created)),
+            (Some(r), "Labels") => r
+                .labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            (Some(r), "json") | (Some(r), "json .") => row_json(r),
+            _ => String::new(),
+        });
+        rest = &rest[i + j + 2..];
+    }
+    out.push_str(rest);
+    out.replace("\\t", "\t")
+}
+
+pub fn iso8601(t: u64) -> String {
+    let (days, secs) = ((t / 86400) as i64, t % 86400);
+    // Civil date from days since 1970 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// Docker-shaped JSON for `inspect`.
+pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
+    let rec = c::resolve(name);
+    let (cname, st) = match &rec {
+        Some(n) => (n.clone(), c::read(n)),
+        None => {
+            let pid = status::resolve(name)?;
+            let f = status::all_fields(pid);
+            (
+                f.get("name").cloned().unwrap_or_default(),
+                status::Fields::new(),
+            )
+        }
+    };
+    let pid = rec
+        .as_deref()
+        .and_then(c::running)
+        .or_else(|| status::resolve(name));
+    let reg = pid.map(status::all_fields).unwrap_or_default();
+    let running = pid.is_some();
+    let ts = |k: &str, f: &status::Fields| {
+        f.get(k)
+            .and_then(|s| s.parse::<u64>().ok())
+            .map_or_else(|| "0001-01-01T00:00:00Z".to_string(), iso8601)
+    };
+    let spec = rec.as_deref().map(c::spec).unwrap_or_default();
+    let labels: serde_json::Map<String, serde_json::Value> = labels_of(&reg)
+        .into_iter()
+        .map(|(k, v)| (k, json!(v)))
+        .collect();
+    let status_word = if running {
+        if reg.contains_key("paused") {
+            "paused"
+        } else {
+            "running"
+        }
+    } else if st.contains_key("finished") {
+        "exited"
+    } else {
+        "created"
+    };
+    let mut state = json!({
+        "Status": status_word,
+        "Running": running,
+        "Paused": reg.contains_key("paused"),
+        "Pid": pid.unwrap_or(0),
+        "ExitCode": st.get("exit").and_then(|e| e.parse::<i64>().ok()).unwrap_or(0),
+        "StartedAt": if running { ts("started", &reg) } else { ts("started", &st) },
+        "FinishedAt": ts("finished", &st),
+    });
+    if let Some(h) = reg.get("health") {
+        state["Health"] = json!({
+            "Status": h,
+            "FailingStreak": reg.get("failing_streak").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+        });
+    }
+    let image = st
+        .get("image")
+        .or_else(|| reg.get("image"))
+        .cloned()
+        .unwrap_or_default();
+    let mut bindings = serde_json::Map::new();
+    for (h, g) in reg
+        .get("ports")
+        .map(String::as_str)
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|x| x.split_once(':'))
+    {
+        bindings.insert(
+            format!("{g}/tcp"),
+            json!([{"HostIp": "0.0.0.0", "HostPort": h}]),
+        );
+    }
+    Some(json!({
+        "Id": st.get("id").cloned().unwrap_or_else(|| pid.map(|p| p.to_string()).unwrap_or_default()),
+        "Created": ts("created", &st),
+        "Name": format!("/{cname}"),
+        "State": state,
+        "Image": image,
+        "LogPath": c::log_path(&cname).to_string_lossy(),
+        "RestartCount": 0,
+        "HostConfig": {
+            "RestartPolicy": {"Name": reg.get("restart").cloned().unwrap_or_else(|| "no".into())},
+            "AutoRemove": spec.get("rm").is_some_and(|r| r == "1"),
+            "PortBindings": bindings,
+        },
+        "Config": {
+            "Image": image,
+            "Labels": labels,
+            "Hostname": reg.get("hostname").cloned().unwrap_or_default(),
+        },
+        "NetworkSettings": {"Ports": {}},
+    }))
+}
+
+pub fn inspect(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &["-f", "--format", "--type"]);
+    let format = val(&flags, &["-f", "--format"]);
+    let mut out = Vec::new();
+    let mut code = 0;
+    for n in &names {
+        match inspect_json(n) {
+            Some(j) => out.push(j),
+            None => code = fail(format!("no such container: {n}")),
+        }
+    }
+    match format {
+        Some(f) => out
+            .iter()
+            .for_each(|j| println!("{}", template_value(f, j))),
+        None => println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default()),
+    }
+    code
+}
+
+/// `{{.State.Status}}`-style lookups over a JSON value (also `{{json .X}}`).
+pub fn template_value(t: &str, v: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(i) = rest.find("{{") {
+        out.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find("}}") else { break };
+        let expr = rest[i + 2..i + j].trim();
+        let (as_json, path) = match expr.strip_prefix("json ") {
+            Some(p) => (true, p.trim()),
+            None => (false, expr),
+        };
+        let mut cur = Some(v);
+        for part in path
+            .trim_start_matches('.')
+            .split('.')
+            .filter(|p| !p.is_empty())
+        {
+            cur = cur.and_then(|c| c.get(part));
+        }
+        out.push_str(&match cur {
+            Some(serde_json::Value::String(s)) if !as_json => s.clone(),
+            Some(x) => x.to_string(),
+            None => "<no value>".to_string(),
+        });
+        rest = &rest[i + j + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn print_log(name: &str, offset: &mut u64, stamps: bool) {
+    let Ok(mut f) = File::open(c::log_path(name)) else {
+        return;
+    };
+    if f.seek(SeekFrom::Start(*offset)).is_err() {
+        return;
+    }
+    let mut data = Vec::new();
+    if f.read_to_end(&mut data).is_err() {
+        return;
+    }
+    let end = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let stdout = std::io::stdout();
+    let mut o = stdout.lock();
+    let now = if stamps {
+        iso8601(c::now())
+    } else {
+        String::new()
+    };
+    for line in String::from_utf8_lossy(&data[..end]).lines() {
+        let _ = if stamps {
+            writeln!(o, "{now} {line}")
+        } else {
+            writeln!(o, "{line}")
+        };
+    }
+    let _ = o.flush();
+    *offset += end as u64;
+}
+
+pub fn logs(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &["--tail", "-n", "--since", "--until"]);
+    if let Err(e) = unknown(
+        &flags,
+        &[
+            "-f",
+            "--follow",
+            "--tail",
+            "-n",
+            "-t",
+            "--timestamps",
+            "--since",
+            "--until",
+            "--details",
+        ],
+    ) {
+        return fail(e);
+    }
+    let [n] = names.as_slice() else {
+        return fail("usage: loader logs [-f] [--tail N] [-t] <container>");
+    };
+    let name = match target(n) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    let stamps = has(&flags, &["-t", "--timestamps"]);
+    let mut off = 0u64;
+    if let Some(t) = val(&flags, &["--tail", "-n"]).filter(|t| *t != "all") {
+        let Ok(t) = t.parse::<usize>() else {
+            return fail(format!("invalid --tail: {t}"));
+        };
+        if let Ok(text) = std::fs::read_to_string(c::log_path(&name)) {
+            let lines: Vec<&str> = text.lines().collect();
+            for l in &lines[lines.len().saturating_sub(t)..] {
+                println!("{l}");
+            }
+            off = text.len() as u64;
+        }
+    }
+    if !has(&flags, &["-f", "--follow"]) {
+        print_log(&name, &mut off, stamps);
+        return 0;
+    }
+    catch_ctrl_c();
+    loop {
+        print_log(&name, &mut off, stamps);
+        if interrupted() || (c::running(&name).is_none() && !log_grew(&name, off)) {
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn log_grew(name: &str, off: u64) -> bool {
+    std::fs::metadata(c::log_path(name)).is_ok_and(|m| m.len() > off)
+}
+
+pub fn port(args: &[String]) -> i32 {
+    let Some(n) = args.first() else {
+        return fail("usage: loader port <container> [port]");
+    };
+    let Some(j) = inspect_json(n) else {
+        return fail(format!("no such container: {n}"));
+    };
+    let want = args
+        .get(1)
+        .map(|p| p.split('/').next().unwrap_or("").to_string());
+    let Some(map) = j["HostConfig"]["PortBindings"].as_object() else {
+        return 0;
+    };
+    let mut found = false;
+    for (k, v) in map {
+        let g = k.split('/').next().unwrap_or("");
+        if want.as_deref().is_none_or(|w| w == g) {
+            found = true;
+            let host = v[0]["HostPort"].as_str().unwrap_or("");
+            if want.is_some() {
+                println!("0.0.0.0:{host}");
+            } else {
+                println!("{k} -> 0.0.0.0:{host}");
+            }
+        }
+    }
+    if !found && let Some(w) = want {
+        return fail(format!("no public port '{w}' published for {n}"));
+    }
+    0
+}
+
+pub fn top(args: &[String]) -> i32 {
+    let Some(n) = args.first() else {
+        return fail("usage: loader top <container>");
+    };
+    let Ok(r) = target(n) else {
+        return fail(format!("no such container: {n}"));
+    };
+    let Some(pid) = c::running(&r) else {
+        return fail(format!("container {r} is not running"));
+    };
+    println!("{:<8} {:<8} {:<10} CMD", "PID", "PPID", "MEM(KB)");
+    for p in crate::procs::tree(pid) {
+        println!("{:<8} {:<8} {:<10} {}", p.pid, p.ppid, p.mem / 1024, p.exe);
+    }
+    0
+}
+
+pub fn stats(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &["--format"]);
+    let once = has(&flags, &["--no-stream"]);
+    catch_ctrl_c();
+    loop {
+        println!(
+            "{:<13} {:<24} {:<10} {:<12} PIDS",
+            "CONTAINER ID", "NAME", "CPU %", "MEM USAGE"
+        );
+        let mut targets: Vec<(String, u32)> = Vec::new();
+        if names.is_empty() {
+            for r in rows().iter().filter(|r| r.state == "running") {
+                if let Some(p) = c::running(&r.name).or_else(|| r.id.parse().ok()) {
+                    targets.push((r.name.clone(), p));
+                }
+            }
+        } else {
+            for n in &names {
+                match target(n).ok().and_then(|r| c::running(&r).map(|p| (r, p))) {
+                    Some(t) => targets.push(t),
+                    None => eprintln!("[loader] no running container: {n}"),
+                }
+            }
+        }
+        let t0: Vec<u64> = targets
+            .iter()
+            .map(|(_, p)| crate::procs::cpu_time(*p))
+            .collect();
+        let w = Instant::now();
+        std::thread::sleep(Duration::from_millis(500));
+        for (i, (n, p)) in targets.iter().enumerate() {
+            let dt = crate::procs::cpu_time(*p).saturating_sub(t0[i]) as f64 / 1e7;
+            let cpu = dt / w.elapsed().as_secs_f64() * 100.0;
+            let procs = crate::procs::tree(*p);
+            let mem: u64 = procs.iter().map(|x| x.mem).sum();
+            let id = c::read(n)
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| p.to_string());
+            println!(
+                "{:<13} {:<24} {:<10} {:<12} {}",
+                id,
+                n,
+                format!("{cpu:.2}%"),
+                format!("{:.1}MiB", mem as f64 / 1_048_576.0),
+                procs.len()
+            );
+        }
+        if once || interrupted() {
+            return 0;
+        }
+    }
+}
+
+pub fn events(_args: &[String]) -> i32 {
+    catch_ctrl_c();
+    let snapshot = || -> std::collections::BTreeMap<String, String> {
+        rows()
+            .into_iter()
+            .map(|r| (r.name, r.state.to_string()))
+            .collect()
+    };
+    let mut known = snapshot();
+    while !interrupted() {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = snapshot();
+        for (n, s) in &now {
+            if known.get(n) != Some(s) {
+                let ev = match s.as_str() {
+                    "running" => "start",
+                    "exited" => "die",
+                    "paused" => "pause",
+                    _ => "create",
+                };
+                println!("{} container {ev} {n}", iso8601(c::now()));
+            }
+        }
+        for n in known.keys().filter(|n| !now.contains_key(*n)) {
+            println!("{} container destroy {n}", iso8601(c::now()));
+        }
+        known = now;
+    }
+    0
+}
+
+pub fn prune() -> i32 {
+    let mut removed = 0;
+    for n in c::names() {
+        if c::running(&n).is_none() {
+            c::remove(&n);
+            println!("{n}");
+            removed += 1;
+        }
+    }
+    eprintln!("Total removed containers: {removed}");
+    0
+}

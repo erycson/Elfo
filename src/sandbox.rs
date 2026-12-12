@@ -102,6 +102,20 @@ pub fn image_mode() -> Mode {
     }
 }
 
+static ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Replaces the command line the sandboxed child receives (`run` with Docker options becomes `run -f file`).
+pub fn set_child_args(a: Vec<String>) {
+    let _ = ARGS.set(a);
+}
+
+fn child_args() -> Vec<OsString> {
+    match ARGS.get() {
+        Some(a) => a.iter().map(OsString::from).collect(),
+        None => env::args_os().skip(1).collect(),
+    }
+}
+
 /// True when the current process must relaunch itself inside the sandbox (standalone program).
 pub fn request() -> bool {
     env::var_os(VAR_SANDBOX).is_some_and(|v| v != "0") && env::var_os(VAR_CHILD).is_none()
@@ -115,7 +129,7 @@ pub fn is_child() -> bool {
 /// Relaunches the loader as a child in the Job and returns its exit code.
 pub fn run_child() -> Result<u32, String> {
     let exe = env::current_exe().map_err(|e| format!("sandbox: current exe: {e}"))?;
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let args = child_args();
     let l = Launch {
         line: command_line(&exe, &args),
         environment: environment_block(&[]),
@@ -196,7 +210,7 @@ pub fn run_appcontainer(
         ),
         ("TMP".to_string(), temp.display().to_string()),
     ];
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let args = child_args();
     let l = Launch {
         line: command_line(&exe, &args),
         environment: environment_block(&extra),

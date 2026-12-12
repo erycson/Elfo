@@ -1,0 +1,468 @@
+//! `docker run` / `docker create` options, turned into the one-service Compose file Elfo runs.
+//!
+//! The file is JSON (valid YAML) stored with the container record, so `start` and `restart`
+//! run exactly what was asked, and every option goes through the same checks as a Compose key.
+
+use serde_json::{Map, Value, json};
+
+/// What the command line asked for.
+pub struct Request {
+    pub name: String,
+    pub detach: bool,
+    pub rm: bool,
+    pub image: String,
+    /// The service, as a Compose map.
+    pub service: Value,
+    /// Top-level `networks` the service uses (declared by `network create`).
+    pub networks: Vec<String>,
+    pub aliases: Vec<String>,
+}
+
+fn absolute(p: &str) -> String {
+    let path = std::path::Path::new(p);
+    if path.is_absolute() || p.starts_with('/') {
+        return p.to_string();
+    }
+    std::env::current_dir()
+        .map(|d| d.join(path).to_string_lossy().into_owned())
+        .unwrap_or_else(|_| p.to_string())
+}
+
+fn push(map: &mut Map<String, Value>, key: &str, item: Value) {
+    let e = map.entry(key.to_string()).or_insert_with(|| json!([]));
+    if let Some(a) = e.as_array_mut() {
+        a.push(item);
+    }
+}
+
+/// `-v` source: a relative host path is made absolute (a name without a separator is a volume).
+fn volume(spec: &str) -> String {
+    let mut parts = spec.splitn(2, ':');
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next();
+    if let Some(rest) = rest
+        && (first.starts_with('.') || first.starts_with('~'))
+    {
+        return format!("{}:{rest}", absolute(first));
+    }
+    spec.to_string()
+}
+
+/// `--mount type=bind,source=/a,target=/b,readonly` as a Compose long volume.
+fn mount(spec: &str) -> Result<Value, String> {
+    let mut m = Map::new();
+    for kv in spec.split(',') {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, "true"));
+        match k {
+            "type" => {
+                m.insert("type".into(), json!(v));
+            }
+            "source" | "src" => {
+                let v = if m.get("type").and_then(Value::as_str) == Some("bind") {
+                    absolute(v)
+                } else {
+                    v.to_string()
+                };
+                m.insert("source".into(), json!(v));
+            }
+            "target" | "destination" | "dst" => {
+                m.insert("target".into(), json!(v));
+            }
+            "readonly" | "ro" => {
+                m.insert("read_only".into(), json!(v != "false"));
+            }
+            "tmpfs-size" | "volume-subpath" | "bind-propagation" | "volume-nocopy" => {}
+            other => return Err(format!("--mount: unsupported option: {other}")),
+        }
+    }
+    if !m.contains_key("type") {
+        m.insert("type".into(), json!("volume"));
+    }
+    Ok(Value::Object(m))
+}
+
+/// `--health-*` and `--no-healthcheck` values.
+struct HealthFlags {
+    cmd: Option<String>,
+    interval: Option<String>,
+    timeout: Option<String>,
+    retries: Option<String>,
+    start: Option<String>,
+    off: bool,
+}
+
+fn restart(v: &str) -> String {
+    v.to_string()
+}
+
+const WITHOUT_EFFECT: [&str; 22] = [
+    "--cpu-shares",
+    "--cpu-period",
+    "--cpu-quota",
+    "--cpuset-cpus",
+    "--cpuset-mems",
+    "--memory-swap",
+    "--memory-swappiness",
+    "--memory-reservation",
+    "--oom-score-adj",
+    "--blkio-weight",
+    "--device",
+    "--ipc",
+    "--pid",
+    "--uts",
+    "--userns",
+    "--cgroup-parent",
+    "--cgroupns",
+    "--runtime",
+    "--gpus",
+    "--mac-address",
+    "--isolation",
+    "--platform",
+];
+
+const WITHOUT_EFFECT_FLAGS: [&str; 5] = [
+    "--oom-kill-disable",
+    "--sig-proxy",
+    "--no-healthcheck-ignored",
+    "--publish-all-ignored",
+    "--disable-content-trust",
+];
+
+/// Parses `[OPTIONS] IMAGE [COMMAND] [ARG...]`.
+pub fn parse_run(args: &[String]) -> Result<Request, String> {
+    let mut svc = Map::new();
+    let mut name = String::new();
+    let (mut detach, mut rm) = (false, false);
+    let mut networks: Vec<String> = Vec::new();
+    let mut aliases: Vec<String> = Vec::new();
+    let mut health = HealthFlags {
+        cmd: None,
+        interval: None,
+        timeout: None,
+        retries: None,
+        start: None,
+        off: false,
+    };
+    let mut warnings: Vec<String> = Vec::new();
+    let mut i = 0;
+    let mut image = None;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !a.starts_with('-') || a == "-" {
+            image = Some(a.to_string());
+            i += 1;
+            break;
+        }
+        i += 1;
+        // `--flag=value` and `-fvalue`.
+        let (flag, mut inline): (String, Option<String>) = if let Some(rest) = a.strip_prefix("--")
+        {
+            match rest.split_once('=') {
+                Some((k, v)) => (format!("--{k}"), Some(v.to_string())),
+                None => (a.to_string(), None),
+            }
+        } else if a.len() > 2 && !a.chars().skip(1).all(|c| "itd".contains(c)) {
+            (a[..2].to_string(), Some(a[2..].to_string()))
+        } else {
+            (a.to_string(), None)
+        };
+        let boolean = matches!(
+            flag.as_str(),
+            "-d" | "--detach"
+                | "--rm"
+                | "-i"
+                | "--interactive"
+                | "-t"
+                | "--tty"
+                | "-it"
+                | "-ti"
+                | "-dit"
+                | "-P"
+                | "--publish-all"
+                | "--init"
+                | "--read-only"
+                | "--privileged"
+                | "--no-healthcheck"
+                | "--oom-kill-disable"
+                | "--sig-proxy"
+                | "--disable-content-trust"
+                | "-q"
+                | "--quiet"
+        );
+        let mut value = |inline: &mut Option<String>| -> Result<String, String> {
+            if let Some(v) = inline.take() {
+                return Ok(v);
+            }
+            i += 1;
+            args.get(i - 1)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        if boolean {
+            match flag.as_str() {
+                "-d" | "--detach" => detach = true,
+                "--rm" => rm = true,
+                "-dit" => detach = true,
+                "-i" | "--interactive" | "-t" | "--tty" | "-it" | "-ti" => {}
+                "--init" => {
+                    svc.insert("init".into(), json!(true));
+                }
+                "--read-only" => {
+                    svc.insert("read_only".into(), json!(true));
+                }
+                "--privileged" => {
+                    svc.insert("privileged".into(), json!(true));
+                }
+                "--no-healthcheck" => health.off = true,
+                "-P" | "--publish-all" => {
+                    warnings.push("-P: image ports are not published automatically".into());
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match flag.as_str() {
+            "--name" => name = value(&mut inline)?,
+            "-e" | "--env" => push(&mut svc, "environment", json!(value(&mut inline)?)),
+            "--env-file" => push(&mut svc, "env_file", json!(absolute(&value(&mut inline)?))),
+            "-p" | "--publish" => push(&mut svc, "ports", json!(value(&mut inline)?)),
+            "--expose" => push(&mut svc, "expose", json!(value(&mut inline)?)),
+            "-v" | "--volume" => push(&mut svc, "volumes", json!(volume(&value(&mut inline)?))),
+            "--mount" => push(&mut svc, "volumes", mount(&value(&mut inline)?)?),
+            "--tmpfs" => push(&mut svc, "tmpfs", json!(value(&mut inline)?)),
+            "--network" | "--net" => {
+                let n = value(&mut inline)?;
+                match n.as_str() {
+                    "none" | "host" | "bridge" | "default" => {
+                        svc.insert("network_mode".into(), json!(n));
+                    }
+                    _ => networks.push(n),
+                }
+            }
+            "--network-alias" => {
+                aliases.push(value(&mut inline)?);
+            }
+            "-h" | "--hostname" => {
+                svc.insert("hostname".into(), json!(value(&mut inline)?));
+            }
+            "--domainname" => {
+                svc.insert("domainname".into(), json!(value(&mut inline)?));
+            }
+            "-u" | "--user" => {
+                svc.insert("user".into(), json!(value(&mut inline)?));
+            }
+            "-w" | "--workdir" => {
+                svc.insert("working_dir".into(), json!(value(&mut inline)?));
+            }
+            "--entrypoint" => {
+                let e = value(&mut inline)?;
+                svc.insert("entrypoint".into(), json!(e));
+            }
+            "--restart" => {
+                svc.insert("restart".into(), json!(restart(&value(&mut inline)?)));
+            }
+            "--health-cmd" => health.cmd = Some(value(&mut inline)?),
+            "--health-interval" => health.interval = Some(value(&mut inline)?),
+            "--health-timeout" => health.timeout = Some(value(&mut inline)?),
+            "--health-retries" => health.retries = Some(value(&mut inline)?),
+            "--health-start-period" => health.start = Some(value(&mut inline)?),
+            "--health-start-interval" => {
+                value(&mut inline)?;
+            }
+            "-m" | "--memory" => {
+                svc.insert("mem_limit".into(), json!(value(&mut inline)?));
+            }
+            "--pids-limit" => {
+                svc.insert("pids_limit".into(), json!(value(&mut inline)?));
+            }
+            "--cpus" => {
+                svc.insert("cpus".into(), json!(value(&mut inline)?));
+            }
+            "--ulimit" => {
+                let v = value(&mut inline)?;
+                let m = svc.entry("ulimits").or_insert_with(|| json!({}));
+                if let Some((k, lim)) = v.split_once('=') {
+                    m[k] = json!(lim);
+                }
+            }
+            "--shm-size" => {
+                svc.insert("shm_size".into(), json!(value(&mut inline)?));
+            }
+            "--add-host" => push(
+                &mut svc,
+                "extra_hosts",
+                json!(value(&mut inline)?.replacen(':', "=", 1)),
+            ),
+            "--dns" => push(&mut svc, "dns", json!(value(&mut inline)?)),
+            "--dns-search" => push(&mut svc, "dns_search", json!(value(&mut inline)?)),
+            "--dns-option" | "--dns-opt" => push(&mut svc, "dns_opt", json!(value(&mut inline)?)),
+            "-l" | "--label" => push(&mut svc, "labels", json!(value(&mut inline)?)),
+            "--label-file" => {
+                let f = value(&mut inline)?;
+                let text = std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?;
+                for l in text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                {
+                    push(&mut svc, "labels", json!(l));
+                }
+            }
+            "--stop-signal" => {
+                svc.insert("stop_signal".into(), json!(value(&mut inline)?));
+            }
+            "--stop-timeout" => {
+                svc.insert(
+                    "stop_grace_period".into(),
+                    json!(format!("{}s", value(&mut inline)?)),
+                );
+            }
+            "--cap-add" => push(&mut svc, "cap_add", json!(value(&mut inline)?)),
+            "--cap-drop" => push(&mut svc, "cap_drop", json!(value(&mut inline)?)),
+            "--security-opt" => push(&mut svc, "security_opt", json!(value(&mut inline)?)),
+            "--group-add" => push(&mut svc, "group_add", json!(value(&mut inline)?)),
+            "--sysctl" => push(&mut svc, "sysctls", json!(value(&mut inline)?)),
+            "--link" => push(&mut svc, "links", json!(value(&mut inline)?)),
+            "--pull"
+            | "--log-driver"
+            | "--log-opt"
+            | "--detach-keys"
+            | "--cidfile"
+            | "--volumes-from-ignored" => {
+                value(&mut inline)?;
+            }
+            "--volumes-from" => push(&mut svc, "volumes_from", json!(value(&mut inline)?)),
+            "-a" | "--attach" => {
+                value(&mut inline)?;
+            }
+            x if WITHOUT_EFFECT.contains(&x) => {
+                value(&mut inline)?;
+                warnings.push(format!(
+                    "{x} has no effect in Elfo (no kernel namespaces, cgroups or devices)"
+                ));
+            }
+            x if WITHOUT_EFFECT_FLAGS.contains(&x) => {}
+            x => return Err(format!("unknown option: {x} (see `loader run --help`)")),
+        }
+    }
+    let image = image.ok_or("`run` needs an image")?;
+    if health.off {
+        svc.insert("healthcheck".into(), json!({"disable": true}));
+    } else if health.cmd.is_some() || health.interval.is_some() || health.retries.is_some() {
+        let mut h = Map::new();
+        h.insert("test".into(), json!(health.cmd.unwrap_or_default()));
+        if h["test"] == json!("") {
+            return Err("--health-* options need --health-cmd".to_string());
+        }
+        for (k, v) in [
+            ("interval", health.interval),
+            ("timeout", health.timeout),
+            ("retries", health.retries),
+            ("start_period", health.start),
+        ] {
+            if let Some(v) = v {
+                h.insert(k.into(), json!(v));
+            }
+        }
+        svc.insert("healthcheck".into(), Value::Object(h));
+    }
+    svc.insert("image".into(), json!(image));
+    if i < args.len() {
+        svc.insert("command".into(), json!(args[i..].to_vec()));
+    }
+    if !warnings.is_empty() {
+        svc.insert("x-elfo-warnings".into(), json!(warnings));
+    }
+    Ok(Request {
+        name,
+        detach,
+        rm,
+        image,
+        service: Value::Object(svc),
+        networks,
+        aliases,
+    })
+}
+
+/// The Compose text of the request: one service called `app`.
+pub fn compose_text(r: &Request, name: &str) -> String {
+    let mut svc = r.service.clone();
+    svc["container_name"] = json!(name);
+    if !r.networks.is_empty() {
+        let mut m = Map::new();
+        for n in &r.networks {
+            m.insert(n.clone(), json!({"aliases": r.aliases}));
+        }
+        svc["networks"] = Value::Object(m);
+    }
+    let mut doc = json!({"services": {"app": svc}});
+    if !r.networks.is_empty() {
+        let mut nets = Map::new();
+        for n in &r.networks {
+            nets.insert(n.clone(), json!({"external": true}));
+        }
+        doc["networks"] = Value::Object(nets);
+    }
+    // `docker run` takes its words literally: the Compose reader must not interpolate them.
+    serde_json::to_string_pretty(&doc)
+        .unwrap_or_default()
+        .replace('$', "$$")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(a: &[&str]) -> Result<Request, String> {
+        parse_run(&a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn options_become_compose_keys() {
+        let r = p(&[
+            "-d",
+            "--name",
+            "web",
+            "-e",
+            "A=1",
+            "-p",
+            "8080:80",
+            "--restart=always",
+            "-m",
+            "64m",
+            "img",
+            "sh",
+            "-c",
+            "echo hi",
+        ])
+        .expect("parse");
+        assert!(r.detach && r.name == "web" && r.image == "img");
+        assert_eq!(r.service["environment"], json!(["A=1"]));
+        assert_eq!(r.service["ports"], json!(["8080:80"]));
+        assert_eq!(r.service["restart"], json!("always"));
+        assert_eq!(r.service["mem_limit"], json!("64m"));
+        assert_eq!(r.service["command"], json!(["sh", "-c", "echo hi"]));
+    }
+
+    #[test]
+    fn unknown_options_and_missing_image_fail() {
+        assert!(p(&["--nonsense", "img"]).is_err());
+        assert!(p(&["-d"]).is_err());
+        assert!(p(&["-e"]).is_err());
+    }
+
+    #[test]
+    fn health_flags_and_combined_short_flags() {
+        let r = p(&[
+            "-it",
+            "--rm",
+            "--health-cmd",
+            "true",
+            "--health-interval=2s",
+            "img",
+        ])
+        .expect("parse");
+        assert!(r.rm && !r.detach);
+        assert_eq!(r.service["healthcheck"]["interval"], json!("2s"));
+    }
+}

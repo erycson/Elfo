@@ -216,7 +216,7 @@ fn unhealthy_without_restart_is_only_marked_and_stop_works() {
     std::thread::sleep(Duration::from_secs(2));
     assert!(child.try_wait().expect("wait").is_none());
     let i = elfo(&home, &["inspect", &id]);
-    assert!(String::from_utf8_lossy(&i.stdout).contains("health=unhealthy"));
+    assert!(String::from_utf8_lossy(&i.stdout).contains("\"unhealthy\""));
     assert!(elfo(&home, &["stop", &id]).status.success());
     assert!(child.wait().is_ok());
     assert!(!String::from_utf8_lossy(&elfo(&home, &["ps"]).stdout).contains("bb"));
