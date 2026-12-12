@@ -40,6 +40,8 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 
 `-P` avisa que as portas da imagem não são publicadas automaticamente. `--network` aceita `none`, `host`, `bridge` e `default`, ou o nome de uma rede de usuário existente.
 
+`-p` aceita `[ip:]host:container[/tcp|udp]`; TCP e UDP são tabelas separadas, e o `ip` limita o endereço em que a porta do host escuta.
+
 ## Parada
 
 `stop` grava uma marca `stopped` no registro e um arquivo de controle `elfo-ctl-<id>` contendo o número do sinal na pasta de controle do contêiner. Uma thread de controle no contêiner consulta essa pasta a cada 250 ms, pega o arquivo e envia o sinal a todos os processos do contêiner, com o primeiro processo (init) por último. O sinal é 15 por padrão, ou o `stop_signal` do contêiner. Após o período de tolerância, 10 s por padrão ou o valor de `stop_grace`, a árvore de processos é encerrada.

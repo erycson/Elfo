@@ -17,7 +17,6 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 ## 仍有差异(及原因)
 
 - `cp`、`exec`、`diff`、`commit`、`top`、`attach` 需要容器正在运行:已停止的容器在磁盘上没有可写层。
-- 网络共用一张已发布端口表;不区分 UDP 和 `host_ip`。
 - `volume update` 没有意义(`[n/a]`)。
 - 内存限制按进程计算。其他 cgroup 项(blkio、devices、namespaces、固定 IP)在 Windows 上没有对应机制,接受但会给出警告。
 - `--parallel`、`--ansi`、`--compatibility`、`--all-resources` 被接受;输出始终为纯文本。

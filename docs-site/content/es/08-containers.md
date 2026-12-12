@@ -40,6 +40,8 @@ Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 
 `-P` advierte que los puertos de la imagen no se publican automáticamente. `--network` acepta `none`, `host`, `bridge` y `default`, o el nombre de una red de usuario existente.
 
+`-p` acepta `[ip:]host:container[/tcp|udp]`; TCP y UDP son tablas separadas, y `ip` limita la dirección en la que escucha el puerto del host.
+
 ## Detención
 
 `stop` escribe una marca `stopped` en el registro y un archivo de control `elfo-ctl-<id>` con el número de señal en la carpeta de control del contenedor. Un hilo de control dentro del contenedor sondea esta carpeta cada 250 ms, toma el archivo y envía la señal a todos los procesos del contenedor, dejando al primer proceso (init) para el final. La señal es 15 por defecto, o el `stop_signal` del contenedor. Tras el período de gracia, 10 s por defecto o el valor de `stop_grace`, el árbol de procesos se termina.

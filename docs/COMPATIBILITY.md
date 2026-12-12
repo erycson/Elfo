@@ -106,7 +106,6 @@ through the Job Object.
 Still different:
 
 - `cp`, `exec`, `diff`, `commit`, `top`, `attach` work only on a running container (a stopped container has no writable layer on disk).
-- Networks share one table of published ports; UDP and `host_ip` are not told apart.
 - `volume update` has no meaning (`[n/a]`).
 - Memory limits are per process; the other cgroup keys (blkio, pids per cgroup, devices, namespaces, fixed IPs) have no Windows equivalent and are accepted with a warning.
 - `--parallel`, `--ansi`, `--compatibility`, `--all-resources` are accepted; output is always plain.

@@ -40,6 +40,8 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 
 `-P` warns that image ports are not published automatically. `--network` accepts `none`, `host`, `bridge` and `default`, or the name of an existing user network.
 
+`-p` takes `[ip:]host:container[/tcp|udp]`; TCP and UDP are separate tables, and the `ip` limits the address the host port listens on.
+
 ## Stopping
 
 `stop` writes a `stopped` mark in the registry and a control file `elfo-ctl-<id>` containing the signal number into the container's control folder. A control thread in the container polls this folder every 250 ms, picks the file up and signals every process in the container, the first process (init) last. The signal is 15 by default, or the container's `stop_signal`. After the grace period, 10 s by default or the `stop_grace` value, the process tree is terminated.
