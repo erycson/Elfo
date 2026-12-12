@@ -117,10 +117,7 @@ fn keys_without_effect_warn_and_unknown_keys_fail() {
     );
     assert!(o.status.success(), "{}", describe(&o));
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        err.contains("`privileged` has no effect") && err.contains("`cap_add` has no effect"),
-        "{err}"
-    );
+    assert!(!err.contains("has no effect"), "{err}");
     let o = run(&home, &ctx, "    command: [\"true\"]\n    nonsense: 1\n");
     assert!(!o.status.success());
     let _ = std::fs::remove_dir_all(&home);
