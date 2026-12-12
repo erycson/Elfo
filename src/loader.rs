@@ -158,6 +158,8 @@ pub fn run_imagem(img: &Imagem, m: &Manifesto, extra: &[String]) -> Result<Infal
     mm::init()?;
     files::init(PathBuf::from("."), &["/".to_string()]);
     img.monta(m)?;
+    crate::portas::inicia(&m.portas, m.rede == crate::compose::Rede::Host);
+    crate::cred::define_usuario(&m.user)?;
     files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
     let envp = ambiente_do_convidado(m.env.iter().cloned());
     let mut argv = m.argv(extra);

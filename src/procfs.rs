@@ -340,10 +340,19 @@ fn memoria() -> Option<(u64, u64)> {
 fn status(p: &Process) -> String {
     let pid = pid_text();
     let (vsize, rss) = memoria().unwrap_or((0, 0));
+    let i = crate::cred::ids();
     format!(
-        "Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
+        "Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
         comm(p),
         ppid(),
+        i[0],
+        i[1],
+        i[2],
+        i[0],
+        i[3],
+        i[4],
+        i[5],
+        i[3],
         vsize / 1024,
         rss / 1024,
         tids().len()

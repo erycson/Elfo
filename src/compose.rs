@@ -49,6 +49,25 @@ pub struct Manifesto {
     pub processos: Option<u32>,
     /// Avisos para o usuário (o que foi pedido e o Elfo não aplica).
     pub avisos: Vec<String>,
+    /// Portas publicadas: (porta do host, porta do convidado).
+    pub portas: Vec<(u16, u16)>,
+    pub rede: Rede,
+    /// Nomes de `networks` do serviço (resolvidos em `rede` por `parse`).
+    pub redes: Vec<String>,
+}
+
+/// O que o contêiner enxerga da rede (AppContainer: capacidades de rede).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Rede {
+    /// Saída para a internet e para a rede local, e servidores; portas do convidado traduzidas.
+    #[default]
+    Bridge,
+    /// `network_mode: none`: só o que é interno ao contêiner.
+    Nenhuma,
+    /// Só redes `internal: true`: sem internet, só a rede privada.
+    Interna,
+    /// `network_mode: host`: as portas do convidado são as do host.
+    Host,
 }
 
 impl Manifesto {
@@ -205,11 +224,12 @@ fn volume_curto(s: &str) -> Result<VolumeDecl, String> {
         [o, d, m] => (o, d, m.as_str()),
         _ => return Err(format!("volumes: formato invalido: {s}")),
     };
-    if !eh_caminho_do_host(origem) {
-        return Err(format!(
-            "volumes: {s}: volume nomeado ainda nao e suportado (use um caminho do host)"
-        ));
-    }
+    // Sem barra nem unidade, a origem é o nome de um volume gerenciado pelo Elfo.
+    let origem = if eh_caminho_do_host(origem) {
+        origem.clone()
+    } else {
+        crate::loja::volume(origem)?.to_string_lossy().into_owned()
+    };
     if !destino.starts_with('/') {
         return Err(format!("volumes: {s}: o destino precisa ser absoluto"));
     }
@@ -223,7 +243,7 @@ fn volume_curto(s: &str) -> Result<VolumeDecl, String> {
     }
     Ok(VolumeDecl {
         guest: destino.clone(),
-        host: origem.clone(),
+        host: origem,
         somente_leitura: ro,
         cache: Cache::Direct,
     })
@@ -292,17 +312,22 @@ fn volume_longo(m: &[(String, Valor)], m_out: &mut Manifesto) -> Result<(), Stri
         }
         "tmpfs" => m_out.tmpfs.push(destino),
         "volume" => {
-            return Err(
-                "volumes: volume nomeado ainda nao e suportado (use type: bind)".to_string(),
-            );
+            let nome = origem.ok_or("volumes: volume sem source")?;
+            m_out.volumes.push(VolumeDecl {
+                guest: destino,
+                host: crate::loja::volume(&nome)?.to_string_lossy().into_owned(),
+                somente_leitura: ro,
+                cache: c,
+            });
         }
         outro => return Err(format!("volumes: type nao suportado: {outro}")),
     }
     Ok(())
 }
 
-/// Porta publicada diferente da do convidado: sem namespace de rede, vale a do convidado.
-fn porta(v: &Valor, avisos: &mut Vec<String>) -> Result<(), String> {
+/// `ports`: (host, convidado). Sem porta publicada o Docker escolhe uma ao acaso; aqui a porta
+/// do convidado já vira uma porta livre do host (ver `portas.rs`), então nada a registrar.
+fn porta(v: &Valor, saida: &mut Vec<(u16, u16)>) -> Result<(), String> {
     let (publicada, alvo) = match v {
         Valor::Escalar(s) => {
             let s = s.split('/').next().unwrap_or("");
@@ -320,7 +345,7 @@ fn porta(v: &Valor, avisos: &mut Vec<String>) -> Result<(), String> {
                 match k.as_str() {
                     "target" => alvo = Some(escalar(val, "ports.target")?.to_string()),
                     "published" => publicada = Some(escalar(val, "ports.published")?.to_string()),
-                    "protocol" | "host_ip" | "mode" | "name" => {}
+                    "protocol" | "host_ip" | "mode" | "name" | "app_protocol" => {}
                     outra => return Err(format!("ports: chave nao suportada: {outra}")),
                 }
             }
@@ -328,12 +353,29 @@ fn porta(v: &Valor, avisos: &mut Vec<String>) -> Result<(), String> {
         }
         Valor::Lista(_) => return Err("ports: item invalido".to_string()),
     };
-    if let Some(p) = publicada.filter(|p| !p.is_empty() && *p != alvo) {
-        avisos.push(format!(
-            "ports {p}:{alvo}: o Elfo ainda nao mapeia portas; vale a porta do convidado ({alvo})"
-        ));
+    let numero = |t: &str| {
+        t.parse::<u16>()
+            .ok()
+            .filter(|&n| n != 0)
+            .ok_or_else(|| format!("ports: porta invalida ou intervalo nao suportado: {t}"))
+    };
+    let guest = numero(&alvo)?;
+    if let Some(p) = publicada.filter(|p| !p.is_empty()) {
+        saida.push((numero(&p)?, guest));
     }
     Ok(())
+}
+
+/// `networks` do serviço: lista de nomes ou mapa nome -> opções.
+fn redes_de(v: &Valor) -> Result<Vec<String>, String> {
+    match v {
+        Valor::Lista(l) => l
+            .iter()
+            .map(|x| escalar(x, "networks").map(str::to_string))
+            .collect(),
+        Valor::Mapa(m) => Ok(m.iter().map(|(k, _)| k.clone()).collect()),
+        Valor::Escalar(_) => Err("networks: esperava lista ou mapa".to_string()),
+    }
 }
 
 fn tmpfs_de(v: &Valor, out: &mut Manifesto) -> Result<(), String> {
@@ -405,7 +447,16 @@ fn servico(m: &[(String, Valor)]) -> Result<Manifesto, String> {
             }
             "ports" => {
                 for p in v.lista().ok_or("ports: esperava uma lista")? {
-                    porta(p, &mut r.avisos)?;
+                    porta(p, &mut r.portas)?;
+                }
+            }
+            "networks" => r.redes = redes_de(v)?,
+            "network_mode" => {
+                r.rede = match escalar(v, k)? {
+                    "none" => Rede::Nenhuma,
+                    "bridge" | "default" => Rede::Bridge,
+                    "host" => Rede::Host,
+                    outro => return Err(format!("network_mode: {outro} nao suportado")),
                 }
             }
             x if x.starts_with("x-") => {}
@@ -422,10 +473,25 @@ pub fn parse(texto: &str) -> Result<Manifesto, String> {
         return Err("compose: esperava um mapa no topo".to_string());
     };
     let mut servicos = None;
+    let mut internas: Vec<&str> = Vec::new();
+    let mut conhecidas: Vec<&str> = Vec::new();
     for (k, v) in topo {
         match k.as_str() {
             "services" => servicos = Some(v),
-            "version" | "name" => {}
+            "networks" => {
+                for (nome, o) in v.mapa().ok_or("networks: esperava um mapa")? {
+                    conhecidas.push(nome);
+                    let interna = o.mapa().is_some_and(|m| {
+                        m.iter().any(|(c, x)| {
+                            c == "internal" && matches!(x, Valor::Escalar(t) if t == "true")
+                        })
+                    });
+                    if interna {
+                        internas.push(nome);
+                    }
+                }
+            }
+            "version" | "name" | "volumes" => {}
             x if x.starts_with("x-") => {}
             outra => {
                 return Err(format!(
@@ -442,7 +508,24 @@ pub fn parse(texto: &str) -> Result<Manifesto, String> {
             let m = v
                 .mapa()
                 .ok_or_else(|| format!("compose: servico {nome}: esperava um mapa"))?;
-            servico(m).map_err(|e| format!("compose: servico {nome}: {e}"))
+            let mut r = servico(m).map_err(|e| format!("compose: servico {nome}: {e}"))?;
+            if let Some(x) = r
+                .redes
+                .iter()
+                .find(|x| *x != "default" && !conhecidas.contains(&x.as_str()))
+            {
+                return Err(format!(
+                    "compose: servico {nome}: a rede {x} nao foi declarada em networks"
+                ));
+            }
+            // Com mais de uma rede basta uma externa para o contêiner chegar à internet.
+            if r.rede == Rede::Bridge
+                && !r.redes.is_empty()
+                && r.redes.iter().all(|x| internas.contains(&x.as_str()))
+            {
+                r.rede = Rede::Interna;
+            }
+            Ok(r)
         }
         [] => Err("compose: nenhum servico".to_string()),
         _ => Err("compose: so um servico por vez e suportado".to_string()),
@@ -487,8 +570,8 @@ mod testes {
         assert_eq!(m.memoria, Some(512 << 20));
         assert_eq!(m.processos, Some(8));
         assert_eq!((m.imagem.as_str(), m.user.as_str()), ("app:1", "nonroot"));
-        assert_eq!(m.avisos.len(), 1, "{:?}", m.avisos);
-        assert!(m.avisos[0].contains("8080:80"));
+        assert!(m.avisos.is_empty(), "{:?}", m.avisos);
+        assert_eq!(m.portas, [(8080, 80), (90, 90)]);
         assert_eq!(m.argv(&[]), ["/bin/app", "--x", "a", "b c"]);
         assert_eq!(m.argv(&["z".into()]), ["/bin/app", "--x", "z"]);
     }
@@ -518,16 +601,58 @@ mod testes {
     }
 
     #[test]
+    fn volume_nomeado_vira_pasta_da_loja() {
+        let m = parse(
+            "services:
+  a:
+    command: x
+    volumes:
+      - dados_elfo_teste:/d
+      - type: volume
+        source: outro_elfo_teste
+        target: /o
+volumes:
+  dados_elfo_teste:
+  outro_elfo_teste:
+",
+        )
+        .unwrap();
+        assert!(m.volumes[0].host.ends_with("dados_elfo_teste"));
+        assert!(std::path::Path::new(&m.volumes[1].host).is_dir());
+    }
+
+    #[test]
+    fn redes_internas_e_modo_none() {
+        let t = |s: &str| parse(s).expect("parse").rede;
+        assert_eq!(t("services:\n  a:\n    command: x\n"), Rede::Bridge);
+        assert_eq!(
+            t("services:\n  a:\n    command: x\n    network_mode: none\n"),
+            Rede::Nenhuma
+        );
+        assert_eq!(
+            t("services:\n  a:\n    command: x\n    network_mode: host\n"),
+            Rede::Host
+        );
+        let base = "networks:\n  fora: {}\n  dentro:\n    internal: true\nservices:\n  a:\n    command: x\n    networks:\n";
+        assert_eq!(t(&format!("{base}      - dentro\n")), Rede::Interna);
+        assert_eq!(
+            t(&format!("{base}      - dentro\n      - fora\n")),
+            Rede::Bridge
+        );
+    }
+
+    #[test]
     fn compose_recusa_erros() {
         for ruim in [
             "services:\n  a:\n    command: x\n    user: 1\n    who: 1\n",
-            "services:\n  a:\n    command: x\n    volumes:\n      - dados:/d\n",
             "services:\n  a:\n    command: x\n    volumes:\n      - /h:rel\n",
             "services:\n  a:\n    command: x\n    mem_limit: 0\n",
             "services:\n  a:\n    command: x\n    working_dir: rel\n",
             "services:\n  a:\n    command: x\n  b:\n    command: y\n",
             "services:\n  a:\n    command: \"aberta\n",
-            "networks: {}\nservices:\n  a:\n    command: x\n",
+            "networks:\n  r: {}\nservices:\n  a:\n    command: x\n    networks: [outra]\n",
+            "services:\n  a:\n    command: x\n    network_mode: \"service:b\"\n",
+            "services:\n  a:\n    command: x\n    ports:\n      - \"8000-8010:80\"\n",
             "command: x\n",
             "services:\n  a:\n    command: x\n    tmpfs: /t:size=1m\n",
         ] {

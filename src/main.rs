@@ -4,6 +4,8 @@
 mod alu;
 mod arvore;
 mod compose;
+mod cred;
+mod dockerfile;
 mod elf;
 mod exec;
 mod files;
@@ -14,11 +16,14 @@ mod image;
 mod imagem;
 mod json;
 mod loader;
+mod loja;
 mod mem;
 mod mm;
+mod portas;
 mod processo;
 mod procfs;
 mod ram;
+mod registro;
 mod regs;
 mod rewrite;
 mod sandbox;
@@ -51,6 +56,9 @@ fn main() {
     // `build` e `run` são subcomandos só quando o primeiro argumento não é um arquivo.
     if program == "build" && !Path::new(program).is_file() {
         exit(comando_build(&args[1..]));
+    }
+    if matches!(program.as_str(), "load" | "pull" | "images") && !Path::new(program).is_file() {
+        exit(comando_loja(program, &args[1..]));
     }
     let imagem = if program == "run" && !Path::new(program).is_file() {
         match prepara_imagem(&args[1..]) {
@@ -89,8 +97,122 @@ fn main() {
     exit(1);
 }
 
+/// `load <tar> [-t nome]`, `pull <nome>` e `images`.
+fn comando_loja(cmd: &str, a: &[String]) -> i32 {
+    let r = match (cmd, a) {
+        ("load", [tar]) => loja::carrega(Path::new(tar), None),
+        ("load", [tar, t, nome]) if t == "-t" => loja::carrega(Path::new(tar), Some(nome)),
+        ("pull", [nome]) => registro::pull(nome).map(|n| vec![n]),
+        ("images", []) => loja::lista().map(|v| {
+            v.iter().for_each(|n| println!("{n}"));
+            Vec::new()
+        }),
+        _ => {
+            eprintln!("uso: loader load <tar> [-t nome] | pull <nome> | images");
+            return 2;
+        }
+    };
+    match r {
+        Ok(nomes) => {
+            nomes.iter().for_each(|n| eprintln!("[loader] imagem {n}"));
+            0
+        }
+        Err(e) => {
+            eprintln!("[loader] {e}");
+            1
+        }
+    }
+}
+
+/// `build -t nome [-f Dockerfile] [-o saida] [--build-arg K=V] [--target estagio] <contexto>`.
+fn comando_dockerfile(a: &[String]) -> i32 {
+    let (mut nome, mut arquivo, mut saida, mut alvo) = (None, None, None, None);
+    let mut args = Vec::new();
+    let mut contexto = None;
+    let mut it = a.iter();
+    while let Some(x) = it.next() {
+        let mut valor = |n: &str| it.next().cloned().ok_or(format!("{n} precisa de um valor"));
+        let r = match x.as_str() {
+            "-t" => valor("-t").map(|v| nome = Some(v)),
+            "-f" => valor("-f").map(|v| arquivo = Some(v)),
+            "-o" => valor("-o").map(|v| saida = Some(v)),
+            "--target" => valor("--target").map(|v| alvo = Some(v)),
+            "--build-arg" => valor("--build-arg").map(|v| {
+                let (k, val) = v.split_once('=').unwrap_or((&v, ""));
+                args.push((k.to_string(), val.to_string()));
+            }),
+            _ if contexto.is_none() => {
+                contexto = Some(x.clone());
+                Ok(())
+            }
+            _ => Err(format!("argumento inesperado: {x}")),
+        };
+        if let Err(e) = r {
+            eprintln!("[loader] {e}");
+            return 2;
+        }
+    }
+    let Some(contexto) = contexto else {
+        eprintln!(
+            "uso: loader build [-t nome] [-f Dockerfile] [-o saida.tar] [--build-arg K=V] [--target estagio] <contexto>"
+        );
+        return 2;
+    };
+    if nome.is_none() && saida.is_none() {
+        eprintln!("[loader] build precisa de -t nome ou -o saida.tar");
+        return 2;
+    }
+    let ctx = Path::new(&contexto);
+    let df = arquivo.map_or_else(|| ctx.join("Dockerfile"), std::path::PathBuf::from);
+    let feito = std::fs::read_to_string(&df)
+        .map_err(|e| format!("{}: {e}", df.display()))
+        .and_then(|texto| {
+            dockerfile::constroi(
+                &dockerfile::Pedido {
+                    texto: &texto,
+                    contexto: ctx,
+                    args,
+                    alvo,
+                },
+                nome.as_deref().map(loja::nome_completo).as_deref(),
+            )
+        })
+        .and_then(|tar| {
+            if let Some(n) = &nome {
+                loja::guarda(n, &tar)?;
+            }
+            if let Some(s) = &saida {
+                std::fs::write(s, &tar).map_err(|e| format!("{s}: {e}"))?;
+            }
+            Ok(())
+        });
+    match feito {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[loader] {e}");
+            1
+        }
+    }
+}
+
 /// `build <rootfs> <manifesto> -o <saida>`.
 fn comando_build(a: &[String]) -> i32 {
+    // Com dois argumentos soltos (rootfs e compose) vale a forma antiga; com um, é um Dockerfile.
+    let soltos = {
+        let mut n = 0;
+        let mut it = a.iter();
+        while let Some(x) = it.next() {
+            if matches!(x.as_str(), "-t" | "-f" | "-o" | "--target" | "--build-arg") {
+                it.next();
+            } else {
+                n += 1;
+            }
+        }
+        n
+    };
+    if soltos != 2 {
+        return comando_dockerfile(a);
+    }
     let [rootfs, manifesto, o, saida] = a else {
         eprintln!("uso: loader build <rootfs> <compose.yml> -o <imagem>");
         return 2;
@@ -136,6 +258,9 @@ fn prepara_imagem(
         }
         if let Some(n) = compose.as_ref().and_then(|c| c.processos) {
             env::set_var(sandbox::VAR_PROCESSOS, n.to_string());
+        }
+        if let Some(c) = compose.as_ref() {
+            env::set_var(sandbox::VAR_REDE, sandbox::nome_da_rede(c.rede));
         }
     }
     match sandbox::modo_da_imagem() {

@@ -89,8 +89,8 @@ impl Attr {
         let t = Tempo::agora();
         Attr {
             mode,
-            uid: 0,
-            gid: 0,
+            uid: crate::cred::euid(),
+            gid: crate::cred::egid(),
             nlink: 1,
             atime: t,
             mtime: t,

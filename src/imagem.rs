@@ -49,7 +49,7 @@ pub struct No {
 
 pub struct Imagem {
     pub config: Config,
-    entradas: Vec<No>,
+    pub entradas: Vec<No>,
 }
 
 /// Normaliza um caminho de tar para `/a/b`. `None` para a raiz; erro se sair dela (`..`).
@@ -126,21 +126,10 @@ fn digest(dados: &[u8]) -> String {
     sha256::hex(dados)
 }
 
-/// Empacota `rootfs` numa imagem OCI; `Entrypoint`, `Cmd`, `Env`, `WorkingDir` e `User` vêm do
-/// serviço do Compose. Devolve quantas entradas a camada tem.
-pub fn build(rootfs: &Path, compose: &str, saida: &Path) -> Result<usize, String> {
-    let m = crate::compose::parse(compose)?;
-    if m.entrypoint.is_empty() && m.cmd.is_empty() {
-        return Err("o Compose do build precisa de entrypoint ou command".to_string());
-    }
-    if !rootfs.is_dir() {
-        return Err(format!("{} nao e uma pasta", rootfs.display()));
-    }
-    let mut nos = Vec::new();
-    percorre(rootfs, "/", &mut nos)?;
-
+/// Empacota os nós numa camada tar (sem compressão).
+pub fn camada_de(nos: &[No]) -> Vec<u8> {
     let mut camada = tar::Escritor::default();
-    for n in &nos {
+    for n in nos {
         let (tipo, nome, alvo, dados) = match n.mode & S_IFMT {
             S_IFDIR => (
                 tar::DIR,
@@ -171,17 +160,21 @@ pub fn build(rootfs: &Path, compose: &str, saida: &Path) -> Result<usize, String
             dados,
         });
     }
-    let camada = camada.fecha();
-    let camada_hex = digest(&camada);
+    camada.fecha()
+}
 
-    let env: Vec<String> = m.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+/// A imagem OCI (e do `docker save`) com uma só camada; `nome` entra como `RepoTags`.
+pub fn empacota(camada: &[u8], cfg: &Config, nome: Option<&str>) -> Vec<u8> {
+    let camada_hex = digest(camada);
+
+    let env: Vec<String> = cfg.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let config = format!(
         "{{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Entrypoint\":{},\"Cmd\":{},\"Env\":{},\"WorkingDir\":{},\"User\":{}}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{camada_hex}\"]}},\"history\":[{{\"created_by\":\"elfo build\"}}]}}",
-        json::lista_de_textos(&m.entrypoint),
-        json::lista_de_textos(&m.cmd),
+        json::lista_de_textos(&cfg.entrypoint),
+        json::lista_de_textos(&cfg.cmd),
         json::lista_de_textos(&env),
-        json::aspas(&m.workdir),
-        json::aspas(&m.user),
+        json::aspas(&cfg.workdir),
+        json::aspas(&cfg.user),
     );
     let config_hex = digest(config.as_bytes());
     let manifesto = format!(
@@ -195,8 +188,9 @@ pub fn build(rootfs: &Path, compose: &str, saida: &Path) -> Result<usize, String
         manifesto.len()
     );
     // Formato do `docker save`: manifest.json aponta a configuração e as camadas.
+    let tags = nome.map_or_else(|| "null".to_string(), |n| format!("[{}]", json::aspas(n)));
     let docker = format!(
-        "[{{\"Config\":\"blobs/sha256/{config_hex}\",\"RepoTags\":null,\"Layers\":[\"blobs/sha256/{camada_hex}\"]}}]"
+        "[{{\"Config\":\"blobs/sha256/{config_hex}\",\"RepoTags\":{tags},\"Layers\":[\"blobs/sha256/{camada_hex}\"]}}]"
     );
 
     let mut tarball = tar::Escritor::default();
@@ -217,8 +211,32 @@ pub fn build(rootfs: &Path, compose: &str, saida: &Path) -> Result<usize, String
         format!("blobs/sha256/{manifesto_hex}"),
         manifesto.as_bytes(),
     );
-    poe(format!("blobs/sha256/{camada_hex}"), &camada);
-    let tarball = tarball.fecha();
+    poe(format!("blobs/sha256/{camada_hex}"), camada);
+    tarball.fecha()
+}
+
+/// Empacota `rootfs` numa imagem OCI; `Entrypoint`, `Cmd`, `Env`, `WorkingDir` e `User` vêm do
+/// serviço do Compose. Devolve quantas entradas a camada tem.
+pub fn build(rootfs: &Path, compose: &str, saida: &Path) -> Result<usize, String> {
+    let m = crate::compose::parse(compose)?;
+    if m.entrypoint.is_empty() && m.cmd.is_empty() {
+        return Err("o Compose do build precisa de entrypoint ou command".to_string());
+    }
+    if !rootfs.is_dir() {
+        return Err(format!("{} nao e uma pasta", rootfs.display()));
+    }
+    let mut nos = Vec::new();
+    percorre(rootfs, "/", &mut nos)?;
+
+    let camada = camada_de(&nos);
+    let cfg = Config {
+        entrypoint: m.entrypoint.clone(),
+        cmd: m.cmd.clone(),
+        env: m.env.clone(),
+        workdir: m.workdir.clone(),
+        user: m.user.clone(),
+    };
+    let tarball = empacota(&camada, &cfg, None);
     fs::write(saida, &tarball).map_err(|e| format!("{}: {e}", saida.display()))?;
     Ok(nos.len())
 }
@@ -270,7 +288,7 @@ fn config_de(j: &J) -> Config {
 
 /// Aplica uma camada sobre o que já existe: entradas novas substituem, `.wh.nome` remove e
 /// `.wh..wh..opq` esvazia a pasta (só o que veio de camadas anteriores).
-fn aplica_camada(itens: &[Item], mapa: &mut BTreeMap<String, No>) -> Result<(), String> {
+pub fn aplica_camada(itens: &[Item], mapa: &mut BTreeMap<String, No>) -> Result<(), String> {
     let remove_sob = |mapa: &mut BTreeMap<String, No>, c: &str| {
         let prefixo = format!("{c}/");
         mapa.retain(|k, _| k != c && !k.starts_with(&prefixo));
@@ -357,6 +375,25 @@ fn escolhe_manifesto(indice: &J) -> Result<String, String> {
 }
 
 /// Configuração e camadas (cada uma sem compressão), de um tar OCI ou do `docker save`.
+/// Camada em gzip ou zstd vira tar; tar puro passa como está (o formato vem dos primeiros bytes).
+pub fn descomprime(dados: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut saida = Vec::new();
+    if dados.starts_with(&[0x1f, 0x8b]) {
+        flate2::read::MultiGzDecoder::new(dados)
+            .read_to_end(&mut saida)
+            .map_err(|e| format!("gzip: {e}"))?;
+    } else if dados.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        ruzstd::decoding::StreamingDecoder::new(dados)
+            .map_err(|e| format!("zstd: {e}"))?
+            .read_to_end(&mut saida)
+            .map_err(|e| format!("zstd: {e}"))?;
+    } else {
+        return Ok(dados.to_vec());
+    }
+    Ok(saida)
+}
+
 fn partes(arquivos: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
     if let Some(idx) = arquivos.get("index.json") {
         let mut dig = escolhe_manifesto(&le_json(idx, "index.json")?)?;
@@ -384,12 +421,8 @@ fn partes(arquivos: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<u8>, Vec<Vec<u8>>
                 .ok_or("camada sem digest")?;
             let dados = blob(arquivos, d)?;
             let tipo = l.get("mediaType").and_then(J::texto).unwrap_or("");
-            if tipo.contains("gzip") || tipo.contains("zstd") || dados.starts_with(&[0x1f, 0x8b]) {
-                return Err(format!(
-                    "a camada {d} esta comprimida; o Elfo ainda le so camadas sem compressao (docker save, ou loader build)"
-                ));
-            }
-            camadas.push(dados.to_vec());
+            let _ = tipo;
+            camadas.push(descomprime(dados).map_err(|e| format!("camada {d}: {e}"))?);
         }
         Ok((cfg, camadas))
     } else if let Some(m) = arquivos.get("manifest.json") {
@@ -412,12 +445,7 @@ fn partes(arquivos: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<u8>, Vec<Vec<u8>>
         for l in primeiro.get("Layers").map(J::lista).unwrap_or_default() {
             let c = l.texto().ok_or("Layers invalido")?;
             let dados = pega(c)?;
-            if dados.starts_with(&[0x1f, 0x8b]) {
-                return Err(format!(
-                    "a camada {c} esta comprimida; o Elfo ainda le so camadas sem compressao"
-                ));
-            }
-            camadas.push(dados);
+            camadas.push(descomprime(&dados).map_err(|e| format!("camada {c}: {e}"))?);
         }
         Ok((cfg, camadas))
     } else {
@@ -492,15 +520,11 @@ pub fn efetivo(config: &Config, compose: Option<&Manifesto>) -> Manifesto {
         m.memoria = c.memoria;
         m.processos = c.processos;
         m.avisos = c.avisos.clone();
+        m.portas = c.portas.clone();
+        m.rede = c.rede;
     }
     if m.workdir.is_empty() {
         m.workdir = "/".to_string();
-    }
-    if !matches!(m.user.as_str(), "" | "root" | "0" | "0:0" | "root:root") {
-        m.avisos.push(format!(
-            "user {}: o Elfo roda o convidado como root (uid 0); o programa nao tera a barreira de permissao desse usuario",
-            m.user
-        ));
     }
     m
 }
@@ -559,11 +583,19 @@ impl Entrada {
 
     /// Arquivo da imagem: o da linha de comando ou o `image:` do Compose.
     pub fn caminho_imagem(&self, compose: Option<&Manifesto>) -> Result<PathBuf, String> {
+        // Arquivo existente vale como está; senão o nome é procurado na loja (`load`, `pull`, `build -t`).
+        let resolve = |nome: &str, base: Option<&Path>| {
+            let direto = base.map_or_else(|| PathBuf::from(nome), |d| d.join(nome));
+            if direto.is_file() {
+                return direto;
+            }
+            crate::loja::acha_imagem(nome).unwrap_or(direto)
+        };
         if let Some(i) = &self.imagem {
-            return Ok(PathBuf::from(i));
+            return Ok(resolve(i, None));
         }
         match (compose, &self.compose) {
-            (Some(m), Some((_, dir))) if !m.imagem.is_empty() => Ok(dir.join(&m.imagem)),
+            (Some(m), Some((_, dir))) if !m.imagem.is_empty() => Ok(resolve(&m.imagem, Some(dir))),
             (Some(_), _) => Err("o compose nao tem image: e nenhuma imagem foi dada".to_string()),
             _ => Err(
                 "uso: loader run <imagem> [-f compose.yml] [args...] | run -f compose.yml [args...]"
@@ -767,6 +799,16 @@ mod testes {
     }
 
     #[test]
+    fn camada_gzip_e_lida() {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(b"conteudo de uma camada").unwrap();
+        let gz = e.finish().unwrap();
+        assert_eq!(descomprime(&gz).unwrap(), b"conteudo de uma camada");
+        assert_eq!(descomprime(b"puro").unwrap(), b"puro");
+    }
+
+    #[test]
     fn efetivo_junta_imagem_e_compose() {
         let img = Config {
             entrypoint: vec!["/bin/app".into()],
@@ -778,7 +820,7 @@ mod testes {
         let sem = efetivo(&img, None);
         assert_eq!(sem.argv(&[]), ["/bin/app", "padrao"]);
         assert_eq!(sem.workdir, "/srv");
-        assert!(sem.avisos[0].contains("nonroot"));
+        assert_eq!(sem.user, "nonroot");
         let c = crate::compose::parse(
             "services:\n  a:\n    entrypoint: /bin/outro\n    environment:\n      B: 3\n    user: root\n    mem_limit: 1g\n",
         )

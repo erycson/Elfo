@@ -1,6 +1,6 @@
 //! Informações e controle do sistema: statfs, sysinfo, CPUs, prioridade, espera e identidade.
 
-use super::errno::{EFAULT, EINTR, EINVAL, ENOENT, EPERM, ESRCH};
+use super::errno::{EFAULT, EINTR, EINVAL, ENOENT, ESRCH};
 use super::fs::guest_path;
 use super::proc::getpid;
 use crate::arvore;
@@ -243,33 +243,6 @@ pub fn clock_nanosleep(clock: u64, flags: u64, req: u64, resto: u64) -> i64 {
         }
         crate::sinais::dorme(falta);
     }
-}
-
-/// getgroups: root sem grupos suplementares.
-pub fn getgroups(size: u64) -> i64 {
-    if (size as i64) < 0 { -EINVAL } else { 0 }
-}
-
-/// setuid, setgid e variantes: o convidado é sempre root (um só usuário no loader).
-pub fn set_ids(ids: &[u64]) -> i64 {
-    // 0 mantém root; -1 mantém o valor atual.
-    if ids.iter().all(|&i| i as u32 == 0 || i as u32 == u32::MAX) {
-        0
-    } else {
-        -EPERM
-    }
-}
-
-/// getresuid/getresgid.
-pub fn get_res_ids(ptrs: [u64; 3]) -> i64 {
-    for p in ptrs {
-        if p == 0 {
-            return -EFAULT;
-        }
-        // SAFETY: uid_t/gid_t do convidado.
-        unsafe { mem::write(p, 4, 0) };
-    }
-    0
 }
 
 /// getpgrp e getpgid (pid 0 = este).

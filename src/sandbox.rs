@@ -267,7 +267,7 @@ fn criar_no_job(job: HANDLE, l: Lancamento) -> Result<u32, String> {
     // Lista de atributos só existe com AppContainer; sem ele o filho é um processo comum no Job.
     // Como a rede padrão do Docker: saída para a internet e para a rede local, e servidores.
     let mut capacidades: Vec<SID_AND_ATTRIBUTES> = if l.sid.is_some() {
-        CAPACIDADES_DE_REDE
+        capacidades_da_rede()
             .iter()
             .filter_map(|n| capacidade(n))
             .map(|sid| SID_AND_ATTRIBUTES {
@@ -280,7 +280,11 @@ fn criar_no_job(job: HANDLE, l: Lancamento) -> Result<u32, String> {
     };
     let mut caps = l.sid.map(|sid| SECURITY_CAPABILITIES {
         AppContainerSid: sid,
-        Capabilities: capacidades.as_mut_ptr(),
+        Capabilities: if capacidades.is_empty() {
+            ptr::null_mut()
+        } else {
+            capacidades.as_mut_ptr()
+        },
         CapabilityCount: capacidades.len() as u32,
         Reserved: 0,
     });
@@ -415,6 +419,29 @@ const CAPACIDADES_DE_REDE: [&str; 3] = [
     "internetClientServer",
     "privateNetworkClientServer",
 ];
+
+/// Variável com o modo de rede pedido (`bridge`, `none`, `internal`, `host`).
+pub const VAR_REDE: &str = "ELFO_REDE";
+
+pub fn nome_da_rede(r: crate::compose::Rede) -> &'static str {
+    use crate::compose::Rede;
+    match r {
+        Rede::Bridge => "bridge",
+        Rede::Nenhuma => "none",
+        Rede::Interna => "internal",
+        Rede::Host => "host",
+    }
+}
+
+/// `none`: nenhuma capacidade, o convidado só alcança a si mesmo. `internal`: só a rede privada,
+/// sem a internet. Nos demais, a rede padrão do Docker.
+fn capacidades_da_rede() -> &'static [&'static str] {
+    match env::var(VAR_REDE).as_deref() {
+        Ok("none") => &[],
+        Ok("internal") => &["privateNetworkClientServer"],
+        _ => &CAPACIDADES_DE_REDE,
+    }
+}
 
 #[link(name = "kernelbase", kind = "raw-dylib")]
 unsafe extern "system" {

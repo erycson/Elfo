@@ -430,6 +430,15 @@ fn termina(codigo: u32) -> ! {
     crate::sysv::encerra();
     // Mapeamentos compartilhados com escrita precisam voltar para o arquivo antes de sair.
     crate::mm::flush_shared();
+    // `build` de um Dockerfile: o que o RUN deixou na RAM vira a camada seguinte.
+    if !CLONADO.load(Ordering::Relaxed)
+        && let Some(p) = std::env::var_os("ELFO_DUMP")
+    {
+        let camada = crate::imagem::camada_de(&crate::files::despeja());
+        if let Err(e) = std::fs::write(&p, camada) {
+            eprintln!("[loader] ELFO_DUMP: {e}");
+        }
+    }
     // SAFETY: encerra o processo inteiro; não há estado a preservar.
     unsafe {
         if CLONADO.load(Ordering::Relaxed) {

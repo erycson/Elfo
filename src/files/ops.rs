@@ -258,6 +258,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
         |g| inotify::evento(inotify::IN_CREATE, g, true),
         |g| {
             nao_virtual(g)?;
+            crate::cred::pasta(g)?;
             with(|t| {
                 let mode = mode & 0o7777 & !t.umask;
                 if let Some(key) = ram_key(t, g) {
@@ -273,6 +274,10 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                 crate::hostfs::create_dir(&p).map_err(|e| io_errno(&e))?;
                 if mode != 0o755 {
                     disco::muda_modo(&p, mode).map_err(|e| io_errno(&e))?;
+                }
+                if !crate::cred::raiz() {
+                    disco::muda_dono(&p, crate::cred::euid(), crate::cred::egid())
+                        .map_err(|e| io_errno(&e))?;
                 }
                 Ok(())
             })
@@ -294,6 +299,7 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
         |g| inotify::apagado(g, dir),
         |g| {
             nao_virtual(g)?;
+            crate::cred::apaga(g)?;
             with(|t| {
                 if let Some(key) = ram_key(t, g) {
                     if t.tmpfs.contains(&key) {
@@ -352,6 +358,8 @@ pub fn rename(
     let destino = absoluto_com_links(para_fd, para, false)?;
     nao_virtual(&origem)?;
     nao_virtual(&destino)?;
+    crate::cred::apaga(&origem)?;
+    crate::cred::pasta(&destino)?;
     if destino.starts_with(&format!("{origem}/")) {
         return Err(-EINVAL);
     }
@@ -435,6 +443,7 @@ pub fn link(de_fd: u64, de: &str, para_fd: u64, para: &str) -> Result<(), i64> {
     let destino = absoluto_com_links(para_fd, para, false)?;
     nao_virtual(&origem)?;
     nao_virtual(&destino)?;
+    crate::cred::pasta(&destino)?;
     // Dois nomes para o mesmo arquivo: o cache de volume não distingue os dois caminhos.
     crate::files::cache::desliga_global("link duro");
     let r = with(|t| match (ram_key(t, &origem), ram_key(t, &destino)) {
@@ -549,6 +558,15 @@ fn muda_guest(g: &str, muda: Muda) -> Result<(), i64> {
 
 fn muda_guest_sem_aviso(g: &str, muda: Muda) -> Result<(), i64> {
     nao_virtual(g)?;
+    crate::cred::muda(
+        g,
+        matches!(muda, Muda::Modo(_)),
+        if let Muda::Dono(u, gr) = muda {
+            Some((u, gr))
+        } else {
+            None
+        },
+    )?;
     if super::dev_stat(g).is_some() {
         return Ok(());
     }

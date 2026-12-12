@@ -220,6 +220,9 @@ pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
         if mode & X_OK != 0 && s.mode & S_IFMT == S_IFREG && s.mode & 0o111 == 0 {
             return Err(-EACCES);
         }
+        if !crate::cred::acessa(&s, (mode & 7) as u32) {
+            return Err(-EACCES);
+        }
         Ok(())
     })
 }

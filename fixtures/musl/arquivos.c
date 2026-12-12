@@ -134,7 +134,17 @@ static void sistema(void) {
     OK(setpriority(PRIO_PROCESS, 0, 5) == 0 && getpriority(PRIO_PROCESS, 0) == 5);
     OK(getgroups(0, 0) == 0);
     OK(setuid(0) == 0);
-    ERRO(setuid(1000), EPERM);
+    // Root pode virar outro usuário e não volta; um filho para não mudar o resto do teste.
+    pid_t f = fork();
+    if (f == 0) {
+        uid_t r, e, s;
+        int ok = setgid(1000) == 0 && setuid(1000) == 0 && getuid() == 1000 && geteuid() == 1000 &&
+                 getgid() == 1000 && getresuid(&r, &e, &s) == 0 && r == 1000 && e == 1000 &&
+                 s == 1000 && setuid(0) == -1 && errno == EPERM;
+        _exit(ok ? 0 : 1);
+    }
+    int st = -1;
+    OK(f > 0 && waitpid(f, &st, 0) == f && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     ERRO(waitpid(-1, 0, 0), ECHILD);
     OK(sched_yield() == 0);
 }

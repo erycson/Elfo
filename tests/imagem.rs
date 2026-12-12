@@ -33,7 +33,7 @@ fn build_e_run_com_volumes_env_e_workdir() {
     fs::write(
         &manifesto,
         "services:\n  app:\n    entrypoint: /bin/app\n    command: padrao\n    working_dir: /srv\n    \
-         environment:\n      APP: minha\n    user: nonroot\n",
+         environment:\n      APP: minha\n",
     )
     .unwrap();
     let execucao = tmp.join("run.yml");
@@ -78,11 +78,6 @@ fn build_e_run_com_volumes_env_e_workdir() {
         .unwrap();
     let out = String::from_utf8_lossy(&r.stdout).into_owned();
     assert_eq!(r.status.code(), Some(7), "{}", describe(&r));
-    assert!(
-        String::from_utf8_lossy(&r.stderr).contains("aviso: user nonroot"),
-        "{}",
-        describe(&r)
-    );
     for esperado in [
         "argc=2 [/bin/app] [a b]\n",
         "cwd=/srv\n",

@@ -45,7 +45,10 @@ fn interpretador(guest: &str) -> Result<(String, Vec<u8>, Elf), i64> {
 /// Bytes de um arquivo executável do convidado (disco, temp FS ou /proc).
 fn le_programa(dirfd: u64, caminho: &str, segue: bool) -> Result<Vec<u8>, i64> {
     let st = ops::stat_at(dirfd, caminho, segue)?;
-    if st.mode & S_IFMT != S_IFREG || st.mode & 0o111 == 0 {
+    if st.mode & S_IFMT != S_IFREG
+        || st.mode & 0o111 == 0
+        || !crate::cred::permite(&st, crate::cred::X)
+    {
         return Err(-EACCES);
     }
     files::le_tudo(dirfd, caminho)

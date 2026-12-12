@@ -11,6 +11,7 @@ pub fn fixture(rel: &str) -> PathBuf {
 }
 
 /// Executa `loader <program> <args...>` com variáveis extras e captura a saída.
+#[allow(dead_code)]
 pub fn run_loader(program: &PathBuf, args: &[&str], env: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_loader"))
         .arg(program)

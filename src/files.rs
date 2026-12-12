@@ -452,6 +452,44 @@ pub fn info_do_host(path: &Path) -> io::Result<(u32, Option<String>)> {
     Ok((st.mode, alvo))
 }
 
+/// A camada em RAM inteira (menos /dev e /proc), para o `build` guardar o que um `RUN` fez.
+pub fn despeja() -> Vec<crate::imagem::No> {
+    with(|t| {
+        let mut nos = Vec::new();
+        for c in t.ram.caminhos("/") {
+            if c == "/"
+                || c == "/dev"
+                || c == "/proc"
+                || c.starts_with("/dev/")
+                || c.starts_with("/proc/")
+            {
+                continue;
+            }
+            let Some(e) = t.ram.get(&c) else { continue };
+            let no = e.no();
+            let st = no.meta.stat(no.size());
+            let dados = match &e {
+                RamEntry::File(n) => {
+                    let mut v = vec![0u8; n.size() as usize];
+                    let lido = n.read_at(0, &mut v);
+                    v.truncate(lido);
+                    v
+                }
+                RamEntry::Link(_, alvo) => alvo.clone().into_bytes(),
+                RamEntry::Dir(_) => Vec::new(),
+            };
+            nos.push(crate::imagem::No {
+                caminho: c,
+                mode: st.mode,
+                uid: st.uid,
+                gid: st.gid,
+                dados,
+            });
+        }
+        nos
+    })
+}
+
 /// Põe uma entrada no espaço de nomes em RAM (a camada da imagem). Os pais já existem.
 pub fn semeia(
     caminho: &str,
@@ -628,6 +666,11 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
     if let Some(r) = abre_dispositivo(guest, flags) {
         return r;
     }
+    if !crate::cred::raiz()
+        && let Err(e) = crate::cred::abre(guest, flags, || ops::stat_guest(guest).ok())
+    {
+        return e;
+    }
     // Um FIFO espera a outra ponta fora da tabela.
     let mut fifo = None;
     let r = with(|t| {
@@ -722,7 +765,17 @@ fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     if flags & O_CREAT != 0 {
         match disco::cria_novo(path) {
             Ok(f) => {
-                let _ = disco::grava_modo(path, &f, S_IFREG | perm);
+                let _ = if crate::cred::raiz() {
+                    disco::grava_modo(path, &f, S_IFREG | perm)
+                } else {
+                    disco::grava_atributos(
+                        path,
+                        &f,
+                        S_IFREG | perm,
+                        crate::cred::euid(),
+                        crate::cred::egid(),
+                    )
+                };
                 if acc == O_WRONLY && flags & O_APPEND == 0 {
                     return Ok(f);
                 }

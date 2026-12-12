@@ -211,6 +211,12 @@ fn do_host(mut h: Vec<u8>) -> Endereco {
     if familia(&h) == ws::AF_INET6 {
         h[..2].copy_from_slice(&AF_INET6.to_le_bytes());
     }
+    if h.len() >= 4 && matches!(familia(&h), 2 | 10) {
+        let p = u16::from_be_bytes([h[2], h[3]]);
+        if p != 0 {
+            h[2..4].copy_from_slice(&crate::portas::do_real(p).to_be_bytes());
+        }
+    }
     h
 }
 
@@ -476,6 +482,11 @@ impl Soquete {
         Ok((a, b))
     }
 
+    /// TCP e UDP em IPv4/IPv6 passam pela tabela de portas do contêiner.
+    fn mapeia_portas(&self) -> bool {
+        matches!(self.dominio, AF_INET | AF_INET6) && matches!(self.tipo, SOCK_STREAM | SOCK_DGRAM)
+    }
+
     fn liga_host(&self, h: &[u8]) -> Result<(), i64> {
         // SAFETY: sockaddr do tamanho informado.
         let r = unsafe { ws::bind(self.s, h.as_ptr().cast(), h.len() as i32) };
@@ -652,7 +663,18 @@ impl Soquete {
             return Ok(());
         }
         if self.dominio != AF_UNIX {
-            return self.liga_host(&para_host(end, self.dominio)?);
+            let mut h = para_host(end, self.dominio)?;
+            let guest = u16::from_be_bytes([h[2], h[3]]);
+            let mapeia = self.mapeia_portas() && guest != 0;
+            if mapeia {
+                h[2..4].copy_from_slice(&crate::portas::para_bind(guest).to_be_bytes());
+            }
+            self.liga_host(&h)?;
+            if mapeia {
+                let n = self.nome_host()?;
+                crate::portas::registra(guest, u16::from_be_bytes([n[2], n[3]]));
+            }
+            return Ok(());
         }
         if familia(end) != AF_UNIX {
             return Err(-EINVAL);
@@ -698,7 +720,12 @@ impl Soquete {
     /// Endereço do host para onde mandar, a partir de um nome do convidado.
     fn destino(&self, end: &[u8]) -> Result<Vec<u8>, i64> {
         if self.dominio != AF_UNIX {
-            return para_host(end, self.dominio);
+            let mut h = para_host(end, self.dominio)?;
+            if self.mapeia_portas() && crate::portas::eh_local(&h) {
+                let p = u16::from_be_bytes([h[2], h[3]]);
+                h[2..4].copy_from_slice(&crate::portas::para_conexao(p).to_be_bytes());
+            }
+            return Ok(h);
         }
         if familia(end) != AF_UNIX || end.len() <= 2 {
             return Err(-EINVAL);
@@ -1369,7 +1396,8 @@ impl Soquete {
             // SO_PEERCRED: pid, uid, gid. O convidado é sempre root.
             (1, 17) if self.dominio == AF_UNIX => {
                 let mut v = self.pid_do_par().to_le_bytes().to_vec();
-                v.resize(12, 0);
+                v.extend(crate::cred::euid().to_le_bytes());
+                v.extend(crate::cred::egid().to_le_bytes());
                 return Ok(v);
             }
             (1, 20 | 21) => {

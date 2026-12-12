@@ -18,11 +18,6 @@ use windows_sys::Win32::System::Threading::{
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 
-/// getuid/getgid/geteuid/getegid: o convidado roda como root (sem modelo de usuários ainda).
-pub fn zero_id() -> i64 {
-    0
-}
-
 /// prctl(option, arg): nome da thread; PR_SET_VMA (nomes de regiões) é aceito sem efeito.
 pub fn prctl(option: u64, arg: u64) -> i64 {
     const PR_SET_NAME: u64 = 15;
