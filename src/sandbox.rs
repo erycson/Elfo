@@ -27,7 +27,9 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
 };
-use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_CAPABILITIES};
+use windows_sys::Win32::Security::{
+    FreeSid, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+};
 use windows_sys::Win32::Storage::FileSystem::GetFileSizeEx;
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -265,10 +267,23 @@ fn criar_no_job(job: HANDLE, l: Lancamento) -> Result<u32, String> {
     let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
 
     // Lista de atributos só existe com AppContainer; sem ele o filho é um processo comum no Job.
+    // Como a rede padrão do Docker: saída para a internet e para a rede local, e servidores.
+    let mut capacidades: Vec<SID_AND_ATTRIBUTES> = if l.sid.is_some() {
+        CAPACIDADES_DE_REDE
+            .iter()
+            .filter_map(|n| capacidade(n))
+            .map(|sid| SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: SE_GROUP_ENABLED,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut caps = l.sid.map(|sid| SECURITY_CAPABILITIES {
         AppContainerSid: sid,
-        Capabilities: ptr::null_mut(),
-        CapabilityCount: 0,
+        Capabilities: capacidades.as_mut_ptr(),
+        CapabilityCount: capacidades.len() as u32,
         Reserved: 0,
     });
     // Só herda o que foi listado: os handles padrão e os do canal e das seções.
@@ -392,6 +407,39 @@ fn criar_no_job(job: HANDLE, l: Lancamento) -> Result<u32, String> {
         CloseHandle(pi.hProcess);
         Ok(codigo)
     }
+}
+
+/// Capacidades de rede do AppContainer (nomes da plataforma), as que o Docker dá por padrão.
+/// SE_GROUP_ENABLED.
+const SE_GROUP_ENABLED: u32 = 4;
+const CAPACIDADES_DE_REDE: [&str; 3] = [
+    "internetClient",
+    "internetClientServer",
+    "privateNetworkClientServer",
+];
+
+#[link(name = "kernelbase", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn DeriveCapabilitySidsFromName(
+        nome: *const u16,
+        grupos: *mut *mut PSID,
+        n_grupos: *mut u32,
+        sids: *mut *mut PSID,
+        n_sids: *mut u32,
+    ) -> i32;
+}
+
+/// SID da capacidade `nome`. A memória fica alocada até o fim do processo (o pai só lança um).
+fn capacidade(nome: &str) -> Option<PSID> {
+    let n = utf16(nome);
+    let (mut grupos, mut n_grupos, mut sids, mut n_sids) =
+        (ptr::null_mut(), 0u32, ptr::null_mut(), 0u32);
+    // SAFETY: nome UTF-16 terminado em NUL; as saídas são alocadas pela API.
+    let ok = unsafe { DeriveCapabilitySidsFromName(n.as_ptr(), &mut grupos, &mut n_grupos, &mut sids, &mut n_sids) };
+    (ok != 0 && n_sids > 0 && !sids.is_null()).then(|| {
+        // SAFETY: `sids` tem `n_sids` ponteiros.
+        unsafe { *sids }
+    })
 }
 
 /// Handle padrão, tornado herdável para o filho.

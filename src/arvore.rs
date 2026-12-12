@@ -547,3 +547,30 @@ pub fn kill(pid: i32, sinal: u32) -> i64 {
     }
     r
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traducao_de_pid_e_barata() {
+        inicia();
+        assert_eq!(virt(eu()), 1);
+        assert_eq!(real(1), Some(eu()));
+        // Mil processos que nasceram e morreram: o histórico continua traduzindo os últimos.
+        for k in 0..1000u32 {
+            registra(100_000 + k, novo_id());
+        }
+        let ultimo = novo_id() - 1;
+        assert_eq!(virt(100_999), ultimo);
+        assert_eq!(real(ultimo), Some(100_999));
+        assert_eq!(virt(7), 0);
+        let t = std::time::Instant::now();
+        for _ in 0..10_000 {
+            std::hint::black_box(virt(std::hint::black_box(100_500)));
+        }
+        let ns = t.elapsed().as_nanos() / 10_000;
+        eprintln!("virt: {ns} ns por chamada");
+        assert!(ns < 20_000, "{ns} ns");
+    }
+}
