@@ -972,6 +972,18 @@ impl Image {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        self.seed_layer()?;
+        for t in &m.tmpfs {
+            files::seed(t, S_IFDIR | 0o1777, 0, 0, &[], None)?;
+        }
+        for v in &volumes {
+            self.copy_up(v);
+        }
+        files::mount_volumes(volumes)
+    }
+
+    /// Puts the image's files in the RAM file table.
+    pub fn seed_layer(&self) -> Result<(), String> {
         let mut done: BTreeSet<String> = BTreeSet::new();
         for e in &self.inputs {
             // Parents the layer did not declare (a tar may list only the files).
@@ -997,13 +1009,7 @@ impl Image {
                 _ => files::seed(&e.path, e.mode, e.uid, e.gid, &e.data, None)?,
             }
         }
-        for t in &m.tmpfs {
-            files::seed(t, S_IFDIR | 0o1777, 0, 0, &[], None)?;
-        }
-        for v in &volumes {
-            self.copy_up(v);
-        }
-        files::mount_volumes(volumes)
+        Ok(())
     }
 
     /// An empty named or anonymous volume gets the image's content of its mount point (as Docker

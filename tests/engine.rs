@@ -365,3 +365,104 @@ fn terminal_is_simulated_only_with_t() {
     );
     let _ = elfo(&home, &["rm", "-f", "tt"]);
 }
+
+#[test]
+fn stopped_container_keeps_its_layer() {
+    let (home, ctx) = (folder("home-englayer"), folder("ctx-englayer"));
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(ctx.join("gone"), "old\n").expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY gone /opt/gone\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    let o = elfo(&home, &["build", "-t", "bb", ctx.to_str().expect("utf8")]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "l",
+            "bb",
+            "sh",
+            "-c",
+            "/bin/busybox mkdir /data; echo kept > /data/f; /bin/busybox rm /opt/gone; /bin/busybox sleep 60",
+        ],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let mut ready = false;
+    for _ in 0..40 {
+        let o = elfo(&home, &["exec", "l", "/bin/busybox", "cat", "/data/f"]);
+        if text(&o).contains("kept") {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(ready, "the container never wrote the file");
+    assert!(elfo(&home, &["stop", "-t", "1", "l"]).status.success());
+    // Stopped: the layer is read from the record.
+    let diff = text(&elfo(&home, &["diff", "l"]));
+    assert!(diff.contains("A /data/f"), "{diff}");
+    assert!(diff.contains("D /opt/gone"), "{diff}");
+    let out = elfo(&home, &["cp", "l:/data/f", "-"]);
+    assert!(text(&out).contains("kept"), "{}", describe(&out));
+    let tar = elfo(&home, &["export", "l"]).stdout;
+    let all = String::from_utf8_lossy(&tar);
+    assert!(all.contains("data/f") && all.contains("bin/busybox"));
+    assert!(
+        !all.contains("opt/gone"),
+        "the deleted file is still exported"
+    );
+    // Written while stopped; kept for the next start.
+    let note = home.join("note.txt");
+    std::fs::write(&note, "inserted\n").expect("write");
+    let o = elfo(
+        &home,
+        &["cp", note.to_str().expect("utf8"), "l:/data/n.txt"],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    assert!(text(&elfo(&home, &["diff", "l"])).contains("A /data/n.txt"));
+    // `start` brings the files back.
+    assert!(elfo(&home, &["start", "l"]).status.success());
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let o = elfo(
+        &home,
+        &["exec", "l", "/bin/busybox", "cat", "/data/f", "/data/n.txt"],
+    );
+    let t = text(&o);
+    assert!(
+        t.contains("kept") && t.contains("inserted"),
+        "{}",
+        describe(&o)
+    );
+    let o = elfo(&home, &["exec", "l", "/bin/busybox", "ls", "/opt/gone"]);
+    assert!(!o.status.success(), "the deleted file came back");
+    // Killed without warning: what the container had written is still there.
+    assert!(
+        elfo(
+            &home,
+            &[
+                "exec",
+                "l",
+                "/bin/busybox",
+                "sh",
+                "-c",
+                "echo late > /data/late"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(elfo(&home, &["kill", "l"]).status.success());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let diff = text(&elfo(&home, &["diff", "l"]));
+    assert!(diff.contains("A /data/late"), "{diff}");
+    assert!(elfo(&home, &["rm", "-f", "l"]).status.success());
+}

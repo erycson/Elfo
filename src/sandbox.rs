@@ -604,10 +604,17 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         };
         broker.serve(req_r, rep_w, Some(dup));
     }
+    let id = crate::status::current_id();
+    if let Some(id) = id {
+        crate::layer::offer(id);
+    }
     // SAFETY: handles of the child created above.
     unsafe {
         ResumeThread(pi.hThread);
         WaitForSingleObject(pi.hProcess, INFINITE);
+        if let Some(id) = id {
+            crate::layer::collect(id);
+        }
         let mut code = 1u32;
         GetExitCodeProcess(pi.hProcess, &mut code);
         CloseHandle(pi.hThread);

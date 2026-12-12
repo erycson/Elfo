@@ -69,19 +69,28 @@ fn handle(base: &Path, run: &Path) {
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or(Value::Null);
     let _ = std::fs::remove_file(run);
-    let out = base.with_extension("out");
-    let err = base.with_extension("err");
     let code = match req["kind"].as_str().unwrap_or("") {
         "exec" => exec(&req, base),
-        "cp-out" => cp_out(&req, &out, &err),
-        "cp-in" => cp_in(&req, base, &err),
-        "diff" => diff(&out),
-        "dump" => dump(&out),
-        k => fail(&err, &format!("unknown request: {k}")),
+        _ => serve(&req, base),
     };
     let tmp = base.with_extension("tmp");
     if std::fs::write(&tmp, code.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, base.with_extension("exit"));
+    }
+}
+
+/// The requests that only look at the files (or change them): the answer goes to `.out`/`.err`.
+/// A container that is not running is served by the caller itself, over the saved layer.
+pub fn serve(req: &Value, base: &Path) -> i32 {
+    let out = base.with_extension("out");
+    let err = base.with_extension("err");
+    match req["kind"].as_str().unwrap_or("") {
+        "cp-out" => cp_out(req, &out, &err),
+        "cp-in" => cp_in(req, base, &err),
+        "diff" => diff(&out),
+        "dump" => dump(&out),
+        "save" => i32::from(!crate::layer::save()),
+        k => fail(&err, &format!("unknown request: {k}")),
     }
 }
 

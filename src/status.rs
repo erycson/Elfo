@@ -183,6 +183,7 @@ pub fn all_fields(id: u32) -> Fields {
 pub fn signal_id(id: u32, signal: u32) {
     if signal == 9 {
         set(id, "stopped", "1");
+        crate::layer::checkpoint(id);
         let target = get(id, "child")
             .and_then(|c| c.parse::<u32>().ok())
             .unwrap_or(id);
@@ -219,6 +220,7 @@ pub fn finish(code: i32) {
         && id == std::process::id()
     {
         let f = read_fields(&file(id));
+        crate::layer::collect(id);
         if let Some(name) = f.get("name").filter(|n| crate::containers::exists(n)) {
             crate::containers::set(name, "finished", &now().to_string());
             crate::containers::set(name, "exit", &code.to_string());
@@ -369,6 +371,7 @@ pub fn stop_id(id: u32) -> i32 {
         std::thread::sleep(Duration::from_millis(100));
     }
     if alive(target(id)) {
+        crate::layer::checkpoint(id);
         terminate(target(id));
     }
     // With a supervisor, the supervisor leaves by itself when it sees `stopped`.

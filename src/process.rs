@@ -483,6 +483,15 @@ fn end(code: u32) -> ! {
             eprintln!("[loader] ELFO_DUMP: {e}");
         }
     }
+    // The writable layer stays with the container record.
+    if !CLONED.load(Ordering::Relaxed) {
+        crate::layer::save();
+        if !crate::sandbox::is_child()
+            && let Some(id) = crate::status::current_id()
+        {
+            crate::layer::collect(id);
+        }
+    }
     // SAFETY: ends the whole process; there is no state to preserve.
     unsafe {
         if CLONED.load(Ordering::Relaxed) {

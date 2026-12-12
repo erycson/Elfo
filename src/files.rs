@@ -569,28 +569,92 @@ pub fn dump() -> Vec<crate::image::Node> {
                 continue;
             }
             let Some(e) = t.ram.get(&c) else { continue };
-            let no = e.no();
-            let st = no.meta.stat(no.size());
-            let data = match &e {
-                RamEntry::File(n) => {
-                    let mut v = vec![0u8; n.size() as usize];
-                    let read = n.read_at(0, &mut v);
-                    v.truncate(read);
-                    v
-                }
-                RamEntry::Link(_, target) => target.clone().into_bytes(),
-                RamEntry::Dir(_) => Vec::new(),
-            };
-            nodes.push(crate::image::Node {
-                path: c,
-                mode: st.mode,
-                uid: st.uid,
-                gid: st.gid,
-                data,
-            });
+            nodes.push(node_of(c, &e));
         }
         nodes
     })
+}
+
+fn node_of(path: String, e: &RamEntry) -> crate::image::Node {
+    let no = e.no();
+    let st = no.meta.stat(no.size());
+    let data = match e {
+        RamEntry::File(n) => {
+            let mut v = vec![0u8; n.size() as usize];
+            let read = n.read_at(0, &mut v);
+            v.truncate(read);
+            v
+        }
+        RamEntry::Link(_, target) => target.clone().into_bytes(),
+        RamEntry::Dir(_) => Vec::new(),
+    };
+    crate::image::Node {
+        path,
+        mode: st.mode,
+        uid: st.uid,
+        gid: st.gid,
+        data,
+    }
+}
+
+/// What the container changed against its image: the `docker diff` list without the entries
+/// `skip` refuses, and the content of the added and changed ones. This is the writable layer.
+pub fn export_changes(
+    skip: &dyn Fn(&str) -> bool,
+) -> (Vec<(char, String)>, Vec<crate::image::Node>) {
+    let list: Vec<(char, String)> = changes().into_iter().filter(|(_, p)| !skip(p)).collect();
+    let nodes = with(|t| {
+        list.iter()
+            .filter(|(k, _)| *k != 'D')
+            .filter_map(|(_, p)| t.ram.get(p).map(|e| node_of(p.clone(), &e)))
+            .collect()
+    });
+    (list, nodes)
+}
+
+/// A number that changes whenever the writable layer does (paths, sizes and times).
+pub fn changes_signature(skip: &dyn Fn(&str) -> bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let list: Vec<(char, String)> = changes().into_iter().filter(|(_, p)| !skip(p)).collect();
+    with(|t| {
+        for (k, p) in &list {
+            (k, p).hash(&mut h);
+            if let Some(e) = t.ram.get(p) {
+                let no = e.no();
+                let st = no.meta.stat(no.size());
+                (st.size, st.mtime.seg, st.mtime.nano, st.mode).hash(&mut h);
+            }
+        }
+    });
+    h.finish()
+}
+
+/// Applies a writable layer saved before on top of the image: the deleted entries go away, the
+/// added and changed ones come back. The parents come first, as the list is sorted.
+pub fn import_changes(list: &[(char, String)], nodes: &BTreeMap<String, crate::image::Node>) {
+    with(|t| {
+        for (k, p) in list {
+            if *k != 'D' {
+                continue;
+            }
+            let prefix = format!("{p}/");
+            for q in t.ram.paths(p) {
+                if q == *p || q.starts_with(&prefix) {
+                    t.ram.remove(&q);
+                }
+            }
+        }
+    });
+    for (k, p) in list {
+        if *k == 'D' {
+            continue;
+        }
+        if let Some(n) = nodes.get(p) {
+            let target = (n.mode & S_IFMT == S_IFLNK).then(|| String::from_utf8_lossy(&n.data));
+            let _ = seed(p, n.mode, n.uid, n.gid, &n.data, target.as_deref());
+        }
+    }
 }
 
 /// Puts an entry in the RAM namespace (the image layer). The parents already exist.

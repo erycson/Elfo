@@ -20,6 +20,7 @@ mod hostfs;
 mod image;
 mod images;
 mod json;
+mod layer;
 mod loader;
 mod mem;
 mod mm;

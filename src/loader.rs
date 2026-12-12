@@ -158,6 +158,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     mm::init()?;
     files::init(PathBuf::from("."), &["/".to_string()]);
     img.mount(m)?;
+    crate::layer::set_tmpfs(&m.tmpfs);
     if m.read_only {
         files::set_read_only(&m.tmpfs);
     }
@@ -179,6 +180,12 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     let data = files::read_everything(files::ops::AT_FDCWD, &path)
         .map_err(|e| format!("could not read {path} (errno {})", -e))?;
     files::mark_baseline();
+    if !crate::sandbox::is_child()
+        && let Some(id) = crate::status::current_id()
+    {
+        crate::layer::offer(id);
+    }
+    crate::layer::restore();
     crate::health::prepare(
         m.health.clone(),
         &envp,

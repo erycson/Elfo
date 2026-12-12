@@ -1583,9 +1583,8 @@ pub fn diff(args: &[String]) -> i32 {
         Ok(n) => n,
         Err(e) => return fail(e),
     };
-    match ask(&name, json!({"kind": "diff"}), None) {
-        Ok(p) => {
-            let (code, out) = finish(&p, true);
+    match request(&name, json!({"kind": "diff"}), None) {
+        Ok((code, out)) => {
             print!("{}", String::from_utf8_lossy(&out));
             code
         }
@@ -1593,10 +1592,29 @@ pub fn diff(args: &[String]) -> i32 {
     }
 }
 
+/// Asks for something about the files of a container. A running one answers by itself; a stopped
+/// one is read from its saved layer. The answer is returned, not shown.
+fn request(
+    name: &str,
+    req: serde_json::Value,
+    input: Option<&[u8]>,
+) -> Result<(i32, Vec<u8>), String> {
+    if c::running(name).is_some() {
+        let p = ask(name, req, input)?;
+        let (code, out) = finish(&p, true);
+        return Ok((code, out));
+    }
+    if !c::exists(name) {
+        return Err(format!("no such container: {name}"));
+    }
+    let (code, out, err) = crate::layer::serve_stopped(name, &req, input)?;
+    eprint!("{err}");
+    Ok((code, out))
+}
+
 /// The flat file system of a running container, as a tar.
 pub fn dump_of(name: &str) -> Result<Vec<u8>, String> {
-    let p = ask(name, json!({"kind": "dump"}), None)?;
-    let (code, out) = finish(&p, true);
+    let (code, out) = request(name, json!({"kind": "dump"}), None)?;
     if code == 0 {
         Ok(out)
     } else {
@@ -1735,9 +1753,8 @@ pub fn cp(args: &[String]) -> i32 {
                 Err(e) => return fail(e),
             };
             let req = json!({"kind": "cp-out", "path": p});
-            let tar = match ask(&name, req, None) {
-                Ok(pd) => {
-                    let (code, out) = finish(&pd, true);
+            let tar = match request(&name, req, None) {
+                Ok((code, out)) => {
                     if code != 0 {
                         return code;
                     }
@@ -1793,8 +1810,8 @@ pub fn cp(args: &[String]) -> i32 {
                 }
             };
             let req = json!({"kind": "cp-in", "path": p, "name": label});
-            match ask(&name, req, Some(&bytes)) {
-                Ok(pd) => finish(&pd, false).0,
+            match request(&name, req, Some(&bytes)) {
+                Ok((code, _)) => code,
                 Err(e) => fail(e),
             }
         }
