@@ -61,7 +61,11 @@ fn build_e_run_com_volumes_env_e_workdir() {
 
     // A imagem é um tar OCI: tem o layout e o índice.
     let nomes = String::from_utf8_lossy(&fs::read(&img).unwrap()).into_owned();
-    assert!(nomes.contains("oci-layout") && nomes.contains("index.json") && nomes.contains("blobs/sha256/"));
+    assert!(
+        nomes.contains("oci-layout")
+            && nomes.contains("index.json")
+            && nomes.contains("blobs/sha256/")
+    );
 
     let r = Command::new(LOADER)
         .arg("run")
@@ -74,7 +78,11 @@ fn build_e_run_com_volumes_env_e_workdir() {
         .unwrap();
     let out = String::from_utf8_lossy(&r.stdout).into_owned();
     assert_eq!(r.status.code(), Some(7), "{}", describe(&r));
-    assert!(String::from_utf8_lossy(&r.stderr).contains("aviso: user nonroot"), "{}", describe(&r));
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("aviso: user nonroot"),
+        "{}",
+        describe(&r)
+    );
     for esperado in [
         "argc=2 [/bin/app] [a b]\n",
         "cwd=/srv\n",
@@ -88,21 +96,50 @@ fn build_e_run_com_volumes_env_e_workdir() {
         "ro_mkdir=Read-only file system\n",
         "ro_unlink=Read-only file system\n",
     ] {
-        assert!(out.contains(esperado), "falta {esperado:?}\n{}", describe(&r));
+        assert!(
+            out.contains(esperado),
+            "falta {esperado:?}\n{}",
+            describe(&r)
+        );
     }
     // O volume gravou no host; a camada do rootfs não.
-    assert_eq!(fs::read_to_string(dados.join("saida.txt")).unwrap(), "do convidado");
+    assert_eq!(
+        fs::read_to_string(dados.join("saida.txt")).unwrap(),
+        "do convidado"
+    );
     assert!(!rootfs.join("etc/escrito").exists());
     assert!(!ro.join("novo.txt").exists() && ro.join("entrada.txt").exists());
 
     // Sem argumentos extras vale o Cmd da imagem; a imagem vem do `image:` do Compose.
-    let r = Command::new(LOADER).arg("run").arg("-f").arg(&execucao).output().unwrap();
-    assert!(String::from_utf8_lossy(&r.stdout).contains("argc=2 [/bin/app] [padrao]"), "{}", describe(&r));
+    let r = Command::new(LOADER)
+        .arg("run")
+        .arg("-f")
+        .arg(&execucao)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&r.stdout).contains("argc=2 [/bin/app] [padrao]"),
+        "{}",
+        describe(&r)
+    );
     // O `command` do Compose troca o Cmd da imagem.
     let outro = tmp.join("outro.yml");
-    fs::write(&outro, "services:\n  app:\n    image: app.tar\n    command: trocado\n").unwrap();
-    let r = Command::new(LOADER).arg("run").arg("-f").arg(&outro).output().unwrap();
-    assert!(String::from_utf8_lossy(&r.stdout).contains("argc=2 [/bin/app] [trocado]"), "{}", describe(&r));
+    fs::write(
+        &outro,
+        "services:\n  app:\n    image: app.tar\n    command: trocado\n",
+    )
+    .unwrap();
+    let r = Command::new(LOADER)
+        .arg("run")
+        .arg("-f")
+        .arg(&outro)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&r.stdout).contains("argc=2 [/bin/app] [trocado]"),
+        "{}",
+        describe(&r)
+    );
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -119,7 +156,14 @@ fn imagem_e_manifesto_invalidos_sao_recusados() {
     fs::create_dir_all(&rootfs).unwrap();
     let man = tmp.join("m");
     fs::write(&man, "services:\n  a:\n    command: /bin/x\n    bogus: 1\n").unwrap();
-    let b = Command::new(LOADER).arg("build").arg(&rootfs).arg(&man).arg("-o").arg(tmp.join("x.tar")).output().unwrap();
+    let b = Command::new(LOADER)
+        .arg("build")
+        .arg(&rootfs)
+        .arg(&man)
+        .arg("-o")
+        .arg(tmp.join("x.tar"))
+        .output()
+        .unwrap();
     assert_eq!(b.status.code(), Some(1), "{}", describe(&b));
     assert!(String::from_utf8_lossy(&b.stderr).contains("bogus"));
 
@@ -127,16 +171,30 @@ fn imagem_e_manifesto_invalidos_sao_recusados() {
     fs::write(rootfs.join("dado"), "conteudo-conferido").unwrap();
     let ok = tmp.join("ok.tar");
     fs::write(&man, "services:\n  a:\n    command: /bin/x\n").unwrap();
-    let b = Command::new(LOADER).arg("build").arg(&rootfs).arg(&man).arg("-o").arg(&ok).output().unwrap();
+    let b = Command::new(LOADER)
+        .arg("build")
+        .arg(&rootfs)
+        .arg(&man)
+        .arg("-o")
+        .arg(&ok)
+        .output()
+        .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     let mut bytes = fs::read(&ok).unwrap();
-    let pos = bytes.windows(18).position(|w| w == b"conteudo-conferido").unwrap();
+    let pos = bytes
+        .windows(18)
+        .position(|w| w == b"conteudo-conferido")
+        .unwrap();
     bytes[pos] ^= 1;
     let ruim = tmp.join("ruim.tar");
     fs::write(&ruim, &bytes).unwrap();
     let r = Command::new(LOADER).arg("run").arg(&ruim).output().unwrap();
     assert_eq!(r.status.code(), Some(1), "{}", describe(&r));
-    assert!(String::from_utf8_lossy(&r.stderr).contains("digest"), "{}", describe(&r));
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("digest"),
+        "{}",
+        describe(&r)
+    );
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -154,7 +212,11 @@ fn busybox_dinamico_na_imagem_com_subprocesso() {
     fs::create_dir_all(rootfs.join("bin")).unwrap();
     fs::create_dir_all(rootfs.join("lib")).unwrap();
     fs::copy(origem.join("busybox"), rootfs.join("bin/busybox")).unwrap();
-    fs::copy(origem.join("lib/ld-musl-x86_64.so.1"), rootfs.join("lib/ld-musl-x86_64.so.1")).unwrap();
+    fs::copy(
+        origem.join("lib/ld-musl-x86_64.so.1"),
+        rootfs.join("lib/ld-musl-x86_64.so.1"),
+    )
+    .unwrap();
     let dados = tmp.join("dados");
     let manifesto = tmp.join("m");
     fs::write(
@@ -163,13 +225,38 @@ fn busybox_dinamico_na_imagem_com_subprocesso() {
     )
     .unwrap();
     let execucao = tmp.join("run.yml");
-    fs::write(&execucao, format!("services:\n  a:\n    volumes:\n      - '{}:/dados'\n", dados.display())).unwrap();
+    fs::write(
+        &execucao,
+        format!(
+            "services:\n  a:\n    volumes:\n      - '{}:/dados'\n",
+            dados.display()
+        ),
+    )
+    .unwrap();
     let img = tmp.join("bb.tar");
-    let b = Command::new(LOADER).arg("build").arg(&rootfs).arg(&manifesto).arg("-o").arg(&img).output().unwrap();
+    let b = Command::new(LOADER)
+        .arg("build")
+        .arg(&rootfs)
+        .arg(&manifesto)
+        .arg("-o")
+        .arg(&img)
+        .output()
+        .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
-    let r = Command::new(LOADER).arg("run").arg(&img).arg("-f").arg(&execucao).output().unwrap();
+    let r = Command::new(LOADER)
+        .arg("run")
+        .arg(&img)
+        .arg("-f")
+        .arg(&execucao)
+        .output()
+        .unwrap();
     assert!(r.status.success(), "{}", describe(&r));
-    assert_eq!(String::from_utf8_lossy(&r.stdout), "ola\n", "{}", describe(&r));
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "ola\n",
+        "{}",
+        describe(&r)
+    );
     assert_eq!(fs::read_to_string(dados.join("a.txt")).unwrap(), "ola\n");
     assert!(!rootfs.join("tmp-camada").exists());
     let _ = fs::remove_dir_all(&tmp);

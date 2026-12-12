@@ -66,7 +66,9 @@ fn eu() -> u32 {
 }
 
 fn nome_evento(raiz: u32, pid: u32) -> Vec<u16> {
-    format!("Local\\elfo-{raiz}-{pid}\0").encode_utf16().collect()
+    format!("Local\\elfo-{raiz}-{pid}\0")
+        .encode_utf16()
+        .collect()
 }
 
 /// No processo inicial: cria a tabela com ele como líder do próprio grupo.
@@ -171,7 +173,11 @@ pub fn recebe() {
 fn vivo(pid: u32) -> bool {
     // SAFETY: abre só para consultar; handle fechado em seguida.
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
         if h.is_null() {
             return false;
         }
@@ -195,11 +201,7 @@ fn vaga(pid: u32) -> Option<&'static Vaga> {
 /// Antes do fork: uma vaga para o filho (marcada com `u32::MAX` até ele ter pid).
 pub fn reserva() -> Option<usize> {
     let t = tabela()?;
-    let livre = |v: &Vaga| {
-        v.pid
-            .compare_exchange(0, u32::MAX, SeqCst, SeqCst)
-            .is_ok()
-    };
+    let livre = |v: &Vaga| v.pid.compare_exchange(0, u32::MAX, SeqCst, SeqCst).is_ok();
     // Sinais deixados para quem usou a vaga antes não passam para o filho.
     let limpa = |i: usize| {
         t.vagas[i].pendentes.store(0, SeqCst);

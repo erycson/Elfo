@@ -475,9 +475,7 @@ pub fn semtimedop(id: u64, sops: u64, n: u64, ts: u64) -> i64 {
         if let Some(r) = tenta_ops(id, &ops) {
             return Some(r);
         }
-        prazo
-            .filter(|p| Instant::now() >= *p)
-            .map(|_| -EAGAIN)
+        prazo.filter(|p| Instant::now() >= *p).map(|_| -EAGAIN)
     });
     let _t = comum::trava();
     if let Some(e) = acha(SEM, id) {
@@ -572,16 +570,15 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             }
             // SAFETY: vetor de u16 com um valor por semáforo.
             let p = unsafe { mem::slice(arg, s.len() * 2) };
-            if p.chunks_exact(2).any(|c| u16::from_le_bytes([c[0], c[1]]) > 32767) {
+            if p.chunks_exact(2)
+                .any(|c| u16::from_le_bytes([c[0], c[1]]) > 32767)
+            {
                 return -ERANGE;
             }
             for (x, c) in s.iter_mut().zip(p.chunks_exact(2)) {
                 x.val = u32::from(u16::from_le_bytes([c[0], c[1]]));
             }
-            DESFAZ
-                .lock()
-                .expect("desfaz")
-                .retain(|d| d.0 != ec.id);
+            DESFAZ.lock().expect("desfaz").retain(|d| d.0 != ec.id);
             e.ctime = agora();
             0
         }
@@ -741,10 +738,8 @@ pub fn msgrcv(id: u64, msgp: u64, tam: u64, tipo: u64, flags: u64) -> i64 {
         // SAFETY: o convidado deu espaço para o tipo e `tam` bytes.
         unsafe {
             mem::write(msgp, 8, t as u64);
-            mem::slice_mut(msgp + 8, n as usize).copy_from_slice(mem::slice(
-                m + size_of::<Msg>() as u64,
-                n as usize,
-            ));
+            mem::slice_mut(msgp + 8, n as usize)
+                .copy_from_slice(mem::slice(m + size_of::<Msg>() as u64, n as usize));
         }
         f.msgs.remove::<u64>(i);
         f.bytes -= len;
@@ -1058,10 +1053,8 @@ impl FilaMq {
             // SAFETY: bloco de mensagem vivo; o convidado deu `tam >= msgsize` bytes.
             unsafe {
                 let (p, len) = ((*(b as *const Msg)).tipo, (*(b as *const Msg)).len);
-                mem::slice_mut(buf, len as usize).copy_from_slice(mem::slice(
-                    b + size_of::<Msg>() as u64,
-                    len as usize,
-                ));
+                mem::slice_mut(buf, len as usize)
+                    .copy_from_slice(mem::slice(b + size_of::<Msg>() as u64, len as usize));
                 if prio != 0 {
                     mem::write(prio, 4, p as u64);
                 }
@@ -1087,7 +1080,8 @@ impl FilaMq {
             return 0;
         }
         // SAFETY: struct sigevent do convidado: signo em 8 e notify em 12.
-        let (signo, como) = unsafe { (mem::read(sev + 8, 4) as u32, mem::read(sev + 12, 4) as u32) };
+        let (signo, como) =
+            unsafe { (mem::read(sev + 8, 4) as u32, mem::read(sev + 12, 4) as u32) };
         let sinal = match como {
             // SIGEV_SIGNAL e SIGEV_NONE.
             0 if signo == 0 || signo > 64 => return -EINVAL,
@@ -1104,7 +1098,12 @@ impl FilaMq {
     }
 
     /// `mq_getsetattr`: devolve os atributos em `velho`; só `mq_flags` muda.
-    pub fn atributos(&self, novo: u64, velho: u64, sem_espera: &std::sync::atomic::AtomicBool) -> i64 {
+    pub fn atributos(
+        &self,
+        novo: u64,
+        velho: u64,
+        sem_espera: &std::sync::atomic::AtomicBool,
+    ) -> i64 {
         use std::sync::atomic::Ordering::Relaxed;
         let _t = comum::trava();
         let m = mq(self.q);

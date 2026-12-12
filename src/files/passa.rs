@@ -5,9 +5,9 @@
 
 use super::soquete::Soquete;
 use super::{Dev, Fd, RamNode, travas};
+use crate::arvore;
 use crate::ram::{Cursor, comum, comum::Vetor};
 use crate::sys::errno::*;
-use crate::arvore;
 use std::cell::RefCell;
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -96,7 +96,9 @@ fn poe(donos: &mut Vetor, pid: u32) {
 
 fn tira(donos: &mut Vetor, pid: u32) -> bool {
     // SAFETY: vetor de u32.
-    let i = unsafe { donos.fatia::<u32>() }.iter().position(|&p| p == pid);
+    let i = unsafe { donos.fatia::<u32>() }
+        .iter()
+        .position(|&p| p == pid);
     i.inspect(|&i| donos.remove::<u32>(i)).is_some()
 }
 
@@ -153,8 +155,7 @@ fn limpa(c: u64) {
         // Canal de porta só tem a ponta 0; o que chega à porta some quando ela fecha.
         if k.donos[lado].len() == 0 && (porta == 0 || lado == 0) {
             descarta_onde(|p| {
-                p.chave == c && p.lado == lado as u64
-                    || porta != 0 && p.chave == DATAGRAMA | porta
+                p.chave == c && p.lado == lado as u64 || porta != 0 && p.chave == DATAGRAMA | porta
             });
         }
     }
@@ -418,7 +419,9 @@ fn grava(e: &Fd, s: &mut Saida, copias: &mut Vetor, k: &mut u32) -> Result<(), i
         }
         Fd::Dev { dev, name } => {
             s.n(DEV);
-            let i = DEVS.iter().position(|d| std::mem::discriminant(d) == std::mem::discriminant(dev));
+            let i = DEVS
+                .iter()
+                .position(|d| std::mem::discriminant(d) == std::mem::discriminant(dev));
             s.n(i.unwrap_or(0) as u64);
             s.s(name.as_bytes());
         }
@@ -639,7 +642,13 @@ pub fn envia(c: u64, lado: usize, manda: impl FnOnce() -> isize) -> isize {
 }
 
 /// Leitura num fluxo: não passa do começo do próximo pacote.
-pub fn recebe(c: u64, lado: usize, len: usize, espiando: bool, le: impl FnOnce(usize) -> isize) -> isize {
+pub fn recebe(
+    c: u64,
+    lado: usize,
+    len: usize,
+    espiando: bool,
+    le: impl FnOnce(usize) -> isize,
+) -> isize {
     let _t = comum::trava();
     let meu = |p: &Pendente| p.chave == c && p.lado == lado as u64;
     let lidos = canal(c).lidos[lado];
@@ -717,9 +726,5 @@ pub fn alcancou() -> bool {
 
 /// Os descritores alcançados pelas leituras desta thread.
 pub(super) fn colhe() -> Vec<Fd> {
-    CHEGOU
-        .take()
-        .into_iter()
-        .flat_map(abre)
-        .collect()
+    CHEGOU.take().into_iter().flat_map(abre).collect()
 }

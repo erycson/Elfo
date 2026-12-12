@@ -1,9 +1,7 @@
 //! Syscalls de socket: leem e escrevem as estruturas do convidado.
 
 use super::errno::*;
-use crate::files::soquete::{
-    AF_UNIX, MSG_TRUNC, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, Soquete,
-};
+use crate::files::soquete::{AF_UNIX, MSG_TRUNC, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, Soquete};
 use crate::{files, mem};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -333,8 +331,7 @@ fn grava_controle(s: &Soquete, controle: u64, len: u64, flags: u64) -> (u64, u64
         }
     }
     let cabem = espaco.saturating_sub(usado).saturating_sub(16) / 4;
-    let (fds, cortado) =
-        files::instala_recebidos(cabem as usize, flags & MSG_CMSG_CLOEXEC != 0);
+    let (fds, cortado) = files::instala_recebidos(cabem as usize, flags & MSG_CMSG_CLOEXEC != 0);
     if !fds.is_empty() {
         let fds: Vec<u32> = fds.iter().map(|&f| f as u32).collect();
         poe(SCM_RIGHTS, &fds, &mut usado);
@@ -378,11 +375,7 @@ fn recebe_msg(s: &Soquete, msg: u64, flags: u64) -> Result<(usize, usize), i64> 
             grava_endereco(&de, nome, msg + 8);
         }
     }
-    let marca = if total > n {
-        u64::from(MSG_TRUNC)
-    } else {
-        0
-    };
+    let marca = if total > n { u64::from(MSG_TRUNC) } else { 0 };
     let (usado, cortado) = grava_controle(s, controle, clen, flags);
     // SAFETY: msg_controllen e msg_flags.
     unsafe {

@@ -5,8 +5,8 @@
 
 use std::ffi::c_void;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+    IP_ADAPTER_ADDRESSES_LH,
 };
 
 const IFF_UP: u32 = 0x1;
@@ -29,7 +29,10 @@ pub struct Interface {
 }
 
 fn mascara(prefixo: u8) -> [u8; 4] {
-    (u32::MAX.checked_shl(32 - u32::from(prefixo.min(32))).unwrap_or(0)).to_be_bytes()
+    (u32::MAX
+        .checked_shl(32 - u32::from(prefixo.min(32)))
+        .unwrap_or(0))
+    .to_be_bytes()
 }
 
 fn difusao(a: [u8; 4], prefixo: u8) -> [u8; 4] {
@@ -46,10 +49,7 @@ pub fn interfaces() -> Vec<Interface> {
         mtu: 65536,
         flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING,
         v4: vec![([127, 0, 0, 1], 8)],
-        v6: vec![(
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            128,
-        )],
+        v6: vec![([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 128)],
     }];
     let mut tam = 16384u32;
     let mut buf: Vec<u64> = Vec::new();
@@ -175,7 +175,14 @@ fn novo_link(i: &Interface, seq: u32, pid: u32, flags: u16) -> Vec<u8> {
     mensagem(RTM_NEWLINK, flags, seq, pid, &c)
 }
 
-fn novo_endereco(i: &Interface, familia: u8, end: &[u8], prefixo: u8, seq: u32, pid: u32) -> Vec<u8> {
+fn novo_endereco(
+    i: &Interface,
+    familia: u8,
+    end: &[u8],
+    prefixo: u8,
+    seq: u32,
+    pid: u32,
+) -> Vec<u8> {
     let escopo = if i.indice == 1 { 254u8 } else { 0 };
     let mut c = vec![familia, prefixo, 0, escopo];
     c.extend_from_slice(&i.indice.to_le_bytes());
@@ -250,7 +257,9 @@ pub fn responde(pedido: &[u8], pid: u32) -> Vec<Vec<u8>> {
                 let nome = corpo
                     .get(16..)
                     .and_then(|a| procura_atributo(a, 3))
-                    .map(|n| String::from_utf8_lossy(n.strip_suffix(&[0]).unwrap_or(n)).into_owned());
+                    .map(|n| {
+                        String::from_utf8_lossy(n.strip_suffix(&[0]).unwrap_or(n)).into_owned()
+                    });
                 match todas
                     .iter()
                     .find(|i| i.indice as i32 == indice || nome.as_deref() == Some(i.nome.as_str()))
@@ -285,7 +294,13 @@ pub fn responde(pedido: &[u8], pid: u32) -> Vec<Vec<u8>> {
             }
         }
         if dump {
-            r.push(mensagem(NLMSG_DONE, NLM_F_MULTI, seq, pid, &0i32.to_le_bytes()));
+            r.push(mensagem(
+                NLMSG_DONE,
+                NLM_F_MULTI,
+                seq,
+                pid,
+                &0i32.to_le_bytes(),
+            ));
         }
         saida.extend(empacota(r));
     }
@@ -450,7 +465,10 @@ mod tests {
         let tudo: Vec<u8> = r.concat();
         // A última mensagem é o fim do despejo, com o mesmo seq.
         let n = tudo.len();
-        assert_eq!(u16::from_le_bytes([tudo[n - 20 + 4], tudo[n - 20 + 5]]), NLMSG_DONE);
+        assert_eq!(
+            u16::from_le_bytes([tudo[n - 20 + 4], tudo[n - 20 + 5]]),
+            NLMSG_DONE
+        );
         let pedido = mensagem(RTM_GETADDR, NLM_F_DUMP, 8, 0, &[0; 8]);
         assert!(!responde(&pedido, 99).is_empty());
         // Uma interface inexistente devolve NLMSG_ERROR.

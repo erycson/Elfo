@@ -1,6 +1,6 @@
 //! Informações e controle do sistema: statfs, sysinfo, CPUs, prioridade, espera e identidade.
 
-use super::errno::{EINTR, EFAULT, EINVAL, ENOENT, EPERM, ESRCH};
+use super::errno::{EFAULT, EINTR, EINVAL, ENOENT, EPERM, ESRCH};
 use super::fs::guest_path;
 use super::proc::getpid;
 use crate::arvore;
@@ -274,12 +274,16 @@ pub fn get_res_ids(ptrs: [u64; 3]) -> i64 {
 
 /// getpgrp e getpgid (pid 0 = este).
 pub fn grupo(pid: u64) -> i64 {
-    de_quem(pid).and_then(arvore::grupo).map_or(-ESRCH, i64::from)
+    de_quem(pid)
+        .and_then(arvore::grupo)
+        .map_or(-ESRCH, i64::from)
 }
 
 /// getsid.
 pub fn sessao(pid: u64) -> i64 {
-    de_quem(pid).and_then(arvore::sessao).map_or(-ESRCH, i64::from)
+    de_quem(pid)
+        .and_then(arvore::sessao)
+        .map_or(-ESRCH, i64::from)
 }
 
 fn de_quem(pid: u64) -> Option<u32> {

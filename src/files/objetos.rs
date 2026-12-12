@@ -3,10 +3,10 @@
 
 use super::fifo::{self, Fifo};
 use super::inotify::Inotify;
-use crate::sysv::FilaMq;
 use super::meta::{S_IFIFO, Stat};
 use crate::ram::{RamNode, comum};
 use crate::sys::errno::*;
+use crate::sysv::FilaMq;
 use crate::{sinais, sys, threads};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -176,14 +176,11 @@ impl Objeto {
     pub fn exporta(&self) -> ([u64; 3], Option<HANDLE>) {
         let esp = u64::from(self.sem_espera.load(Relaxed)) << 8;
         match &self.tipo {
-            Tipo::Evento { node, semaforo } => (
-                [EVENTO, esp | u64::from(*semaforo), node.em_voo()],
-                None,
-            ),
-            Tipo::Relogio { node, clock } => ([RELOGIO, esp | clock, node.em_voo()], None),
-            Tipo::Processo { pid, h } => {
-                ([PROCESSO, esp, u64::from(*pid)], Some(*h as HANDLE))
+            Tipo::Evento { node, semaforo } => {
+                ([EVENTO, esp | u64::from(*semaforo), node.em_voo()], None)
             }
+            Tipo::Relogio { node, clock } => ([RELOGIO, esp | clock, node.em_voo()], None),
+            Tipo::Processo { pid, h } => ([PROCESSO, esp, u64::from(*pid)], Some(*h as HANDLE)),
             Tipo::Fifo(f) => {
                 fifo::em_voo(f);
                 let modo = u64::from(f.le) | u64::from(f.escreve) << 1;
@@ -341,7 +338,9 @@ impl Objeto {
                 }
                 Some(grava(node, [depois, intervalo]).map_or_else(|e| e, |()| n as i64))
             }),
-            Tipo::Processo { .. } | Tipo::Fifo(_) | Tipo::Inotify(_) | Tipo::Mq(_) => return -EINVAL,
+            Tipo::Processo { .. } | Tipo::Fifo(_) | Tipo::Inotify(_) | Tipo::Mq(_) => {
+                return -EINVAL;
+            }
         };
         // Os contadores não passam de `CHEIO`; erros são negativos pequenos.
         if (-4095..0).contains(&v) {

@@ -3,7 +3,10 @@
 
 use super::inotify;
 use super::meta::{Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Tempo};
-use super::{Fd, RamEntry, Table, disco, io_errno, is_proc, ram_is_dir, ram_key, resolve, volume_ro, with};
+use super::{
+    Fd, RamEntry, Table, disco, io_errno, is_proc, ram_is_dir, ram_key, resolve, volume_de,
+    volume_ro, with,
+};
 use crate::procfs;
 use crate::ram::RamNode;
 use crate::sys::errno::{
@@ -242,27 +245,33 @@ fn nao_virtual(guest: &str) -> Result<(), i64> {
 }
 
 pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
-    com_aviso(dirfd, path, false, |g| inotify::evento(inotify::IN_CREATE, g, true), |g| {
-        nao_virtual(g)?;
-        with(|t| {
-            let mode = mode & 0o7777 & !t.umask;
-            if let Some(key) = ram_key(t, g) {
-                if t.ram.contains_key(&key) {
-                    return Err(-EEXIST);
+    com_aviso(
+        dirfd,
+        path,
+        false,
+        |g| inotify::evento(inotify::IN_CREATE, g, true),
+        |g| {
+            nao_virtual(g)?;
+            with(|t| {
+                let mode = mode & 0o7777 & !t.umask;
+                if let Some(key) = ram_key(t, g) {
+                    if t.ram.contains_key(&key) {
+                        return Err(-EEXIST);
+                    }
+                    exige_pai(t, &key)?;
+                    t.ram
+                        .insert(key, RamEntry::Dir(RamNode::novo(S_IFDIR | mode)));
+                    return Ok(());
                 }
-                exige_pai(t, &key)?;
-                t.ram
-                    .insert(key, RamEntry::Dir(RamNode::novo(S_IFDIR | mode)));
-                return Ok(());
-            }
-            let p = resolve(&t.root, g)?;
-            std::fs::create_dir(&p).map_err(|e| io_errno(&e))?;
-            if mode != 0o755 {
-                disco::muda_modo(&p, mode).map_err(|e| io_errno(&e))?;
-            }
-            Ok(())
-        })
-    })
+                let p = resolve(&t.root, g)?;
+                std::fs::create_dir(&p).map_err(|e| io_errno(&e))?;
+                if mode != 0o755 {
+                    disco::muda_modo(&p, mode).map_err(|e| io_errno(&e))?;
+                }
+                Ok(())
+            })
+        },
+    )
 }
 
 fn tem_filhos(t: &Table, key: &str) -> bool {
@@ -272,39 +281,52 @@ fn tem_filhos(t: &Table, key: &str) -> bool {
 
 /// unlink (`dir` falso) e rmdir (`dir` verdadeiro).
 pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
-    com_aviso(dirfd, path, false, |g| inotify::apagado(g, dir), |g| {
-        nao_virtual(g)?;
-        with(|t| {
-            if let Some(key) = ram_key(t, g) {
-                if t.tmpfs.contains(&key) {
-                    return Err(if dir { -EBUSY } else { -EISDIR });
-                }
-                return match t.ram.get(&key) {
-                    None => Err(-ENOENT),
-                    Some(RamEntry::Dir(_)) if !dir => Err(-EISDIR),
-                    Some(RamEntry::Dir(_)) if tem_filhos(t, &key) => Err(-ENOTEMPTY),
-                    Some(RamEntry::File(_) | RamEntry::Link(..)) if dir => Err(-ENOTDIR),
-                    Some(_) => {
-                        if let Some(RamEntry::File(n)) = t.ram.remove(&key) {
-                            n.meta.muda(|a| a.nlink = a.nlink.saturating_sub(1));
-                        }
-                        Ok(())
+    com_aviso(
+        dirfd,
+        path,
+        false,
+        |g| inotify::apagado(g, dir),
+        |g| {
+            nao_virtual(g)?;
+            with(|t| {
+                if let Some(key) = ram_key(t, g) {
+                    if t.tmpfs.contains(&key) {
+                        return Err(if dir { -EBUSY } else { -EISDIR });
                     }
+                    return match t.ram.get(&key) {
+                        None => Err(-ENOENT),
+                        Some(RamEntry::Dir(_)) if !dir => Err(-EISDIR),
+                        Some(RamEntry::Dir(_)) if tem_filhos(t, &key) => Err(-ENOTEMPTY),
+                        Some(RamEntry::File(_) | RamEntry::Link(..)) if dir => Err(-ENOTDIR),
+                        Some(_) => {
+                            if let Some(RamEntry::File(n)) = t.ram.remove(&key) {
+                                n.meta.muda(|a| a.nlink = a.nlink.saturating_sub(1));
+                            }
+                            Ok(())
+                        }
+                    };
+                }
+                let p = resolve(&t.root, g)?;
+                let s = disco::stat(&p).map_err(|e| io_errno(&e))?;
+                if s.eh_dir() != dir {
+                    return Err(if dir { -ENOTDIR } else { -EISDIR });
+                }
+                let r = if dir {
+                    std::fs::remove_dir(&p)
+                } else {
+                    // Link simbólico nativo para diretório: o Windows o remove como diretório.
+                    std::fs::remove_file(&p).or_else(|e| {
+                        if s.mode & S_IFMT == S_IFLNK {
+                            std::fs::remove_dir(&p)
+                        } else {
+                            Err(e)
+                        }
+                    })
                 };
-            }
-            let p = resolve(&t.root, g)?;
-            let s = disco::stat(&p).map_err(|e| io_errno(&e))?;
-            if s.eh_dir() != dir {
-                return Err(if dir { -ENOTDIR } else { -EISDIR });
-            }
-            let r = if dir {
-                std::fs::remove_dir(&p)
-            } else {
-                std::fs::remove_file(&p)
-            };
-            r.map_err(|e| io_errno(&e))
-        })
-    })
+                r.map_err(|e| io_errno(&e))
+            })
+        },
+    )
 }
 
 pub fn rename(
@@ -434,23 +456,30 @@ pub fn symlink(alvo: &str, dirfd: u64, path: &str) -> Result<(), i64> {
     if alvo.is_empty() {
         return Err(-ENOENT);
     }
-    com_aviso(dirfd, path, false, |g| inotify::evento(inotify::IN_CREATE, g, false), |g| {
-        nao_virtual(g)?;
-        with(|t| {
-            if let Some(key) = ram_key(t, g) {
-                if t.ram.contains_key(&key) {
-                    return Err(-EEXIST);
+    com_aviso(
+        dirfd,
+        path,
+        false,
+        |g| inotify::evento(inotify::IN_CREATE, g, false),
+        |g| {
+            nao_virtual(g)?;
+            with(|t| {
+                if let Some(key) = ram_key(t, g) {
+                    if t.ram.contains_key(&key) {
+                        return Err(-EEXIST);
+                    }
+                    exige_pai(t, &key)?;
+                    let m = RamNode::novo(S_IFLNK | 0o777);
+                    m.define_alvo(alvo);
+                    t.ram.insert(key, RamEntry::Link(m, alvo.to_string()));
+                    return Ok(());
                 }
-                exige_pai(t, &key)?;
-                let m = RamNode::novo(S_IFLNK | 0o777);
-                m.define_alvo(alvo);
-                t.ram.insert(key, RamEntry::Link(m, alvo.to_string()));
-                return Ok(());
-            }
-            let p = resolve(&t.root, g)?;
-            disco::cria_link(&p, alvo).map_err(|e| io_errno(&e))
-        })
-    })
+                let p = resolve(&t.root, g)?;
+                let limite = volume_de(g).map_or_else(|| t.root.clone(), |(v, _)| v.host.clone());
+                disco::cria_link(&p, alvo, &limite).map_err(|e| io_errno(&e))
+            })
+        },
+    )
 }
 
 pub fn readlink(dirfd: u64, path: &str) -> Result<String, i64> {
@@ -634,26 +663,32 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
         S_IFIFO => S_IFIFO,
         _ => return Err(-EPERM),
     };
-    com_aviso(dirfd, path, false, |g| inotify::evento(inotify::IN_CREATE, g, false), |g| {
-        nao_virtual(g)?;
-        with(|t| {
-            let perm = mode & 0o7777 & !t.umask;
-            if let Some(key) = ram_key(t, g) {
-                if t.ram.contains_key(&key) {
-                    return Err(-EEXIST);
+    com_aviso(
+        dirfd,
+        path,
+        false,
+        |g| inotify::evento(inotify::IN_CREATE, g, false),
+        |g| {
+            nao_virtual(g)?;
+            with(|t| {
+                let perm = mode & 0o7777 & !t.umask;
+                if let Some(key) = ram_key(t, g) {
+                    if t.ram.contains_key(&key) {
+                        return Err(-EEXIST);
+                    }
+                    exige_pai(t, &key)?;
+                    let n = RamNode::new();
+                    n.meta.muda(|a| a.mode = tipo | perm);
+                    t.ram.insert(key, RamEntry::File(n));
+                    return Ok(());
                 }
-                exige_pai(t, &key)?;
-                let n = RamNode::new();
-                n.meta.muda(|a| a.mode = tipo | perm);
-                t.ram.insert(key, RamEntry::File(n));
-                return Ok(());
-            }
-            let p = resolve(&t.root, g)?;
-            let f = super::disco::cria_novo(&p).map_err(|e| io_errno(&e))?;
-            if tipo != S_IFREG {
-                super::disco::grava_modo(&p, &f, tipo | perm).map_err(|e| io_errno(&e))?;
-            }
-            Ok(())
-        })
-    })
+                let p = resolve(&t.root, g)?;
+                let f = super::disco::cria_novo(&p).map_err(|e| io_errno(&e))?;
+                if tipo != S_IFREG {
+                    super::disco::grava_modo(&p, &f, tipo | perm).map_err(|e| io_errno(&e))?;
+                }
+                Ok(())
+            })
+        },
+    )
 }

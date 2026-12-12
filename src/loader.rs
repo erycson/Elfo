@@ -1,9 +1,9 @@
 //! Sequência de carga: mm -> arquivos/proc -> imagem (+ interpretador) -> reescrita
 //! -> proteção -> VEH -> pilha -> entry.
 
+use crate::compose::Manifesto;
 use crate::elf::{self, Elf, PF_R, PF_W, PF_X};
 use crate::exec::Programa;
-use crate::compose::Manifesto;
 use crate::imagem::Imagem;
 use crate::procfs;
 use crate::stack::{self, AT_BASE, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM};
@@ -35,7 +35,11 @@ fn caminho_no_convidado(program: &Path, root: &Path, nome: &str) -> String {
         std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
     };
     match absoluto(program).strip_prefix(absoluto(root)) {
-        Ok(rel) => format!("/{}", rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")),
+        Ok(rel) => format!(
+            "/{}",
+            rel.to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        ),
         Err(_) => format!("/{nome}"),
     }
 }
@@ -170,7 +174,10 @@ fn acha_programa(nome: &str, envp: &[String]) -> Result<String, String> {
     if nome.contains('/') {
         return Ok(nome.to_string());
     }
-    let path = envp.iter().find_map(|e| e.strip_prefix("PATH=")).unwrap_or("/usr/bin:/bin");
+    let path = envp
+        .iter()
+        .find_map(|e| e.strip_prefix("PATH="))
+        .unwrap_or("/usr/bin:/bin");
     path.split(':')
         .map(|d| format!("{}/{nome}", d.trim_end_matches('/')))
         .find(|c| files::ops::stat_guest(c).is_ok_and(|s| !s.eh_dir()))
@@ -339,7 +346,11 @@ mod tests {
             ("HOME", "/home/a"),
         ];
         let envp = ambiente_do_convidado(vars.iter().map(|(k, v)| ((*k).into(), (*v).into())));
-        for esperado in ["LANG=pt_BR.UTF-8", "URL=http://exemplo/a:/b", "HOME=/home/a"] {
+        for esperado in [
+            "LANG=pt_BR.UTF-8",
+            "URL=http://exemplo/a:/b",
+            "HOME=/home/a",
+        ] {
             assert!(envp.iter().any(|e| e == esperado), "{envp:?}");
         }
         assert!(envp.iter().any(|e| e.starts_with("PATH=/usr/local/sbin:")));

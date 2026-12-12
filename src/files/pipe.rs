@@ -1,22 +1,26 @@
 //! Pipes anônimos do NT. O fim de arquivo e o EPIPE saem do próprio Windows, que conta os
 //! handles abertos em todos os processos criados pelo fork.
 
+use super::disco::NtQueryInformationFile;
 use super::espera::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use super::meta::{S_IFCHR, S_IFIFO};
-use super::disco::NtQueryInformationFile;
 use super::{Fd, O_CLOEXEC, O_NONBLOCK, S_IFREG, Stat, install, io_errno, with};
+use crate::sys::errno::ERESTART;
 use crate::sys::errno::{EAGAIN, EINVAL, EPIPE};
+use crate::{sinais, threads};
 use std::fs::File;
 use std::io::{Read, Write};
-use crate::sys::errno::ERESTART;
-use crate::{sinais, threads};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_OPERATION_ABORTED, ERROR_NO_DATA, HANDLE};
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, ReadFile};
+use windows_sys::Win32::Foundation::{
+    ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, HANDLE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, ReadFile,
+};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, STD_HANDLE, STD_INPUT_HANDLE,
 };
@@ -61,8 +65,14 @@ pub fn cria_pipe(flags: u64) -> Result<(u64, u64), i64> {
     // interrompido por um sinal e não deixa um pedido pendente no objeto (que atrasaria as
     // outras threads).
     // SAFETY: handle do pipe recém-criado.
-    if unsafe { SetNamedPipeHandleState(r.as_raw_handle(), &PIPE_NOWAIT, std::ptr::null(), std::ptr::null()) }
-        == 0
+    if unsafe {
+        SetNamedPipeHandleState(
+            r.as_raw_handle(),
+            &PIPE_NOWAIT,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } == 0
     {
         return Err(io_errno(&std::io::Error::last_os_error()));
     }
@@ -260,8 +270,7 @@ pub fn stat_padrao(id: STD_HANDLE, ino: u64) -> Stat {
         FILE_TYPE_DISK => {
             // SAFETY: o handle é do processo; ManuallyDrop impede que seja fechado aqui.
             let f = ManuallyDrop::new(unsafe { File::from_raw_handle(h) });
-            super::disco::stat_handle(&f)
-                .unwrap_or_else(|_| Stat::simples(S_IFREG | 0o644, 0, ino))
+            super::disco::stat_handle(&f).unwrap_or_else(|_| Stat::simples(S_IFREG | 0o644, 0, ino))
         }
         _ => Stat::simples(S_IFCHR | 0o620, 0, ino),
     }

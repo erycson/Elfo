@@ -214,9 +214,8 @@ pub fn tids() -> Vec<u32> {
 
 /// Entrada da thread `tid` do convidado.
 pub fn procura(tid: u32) -> Option<usize> {
-    (0..MAX).find(|&i| {
-        !matches!(LINHAS[i].id.load(SeqCst), 0 | NASCENDO) && tid_de(&LINHAS[i]) == tid
-    })
+    (0..MAX)
+        .find(|&i| !matches!(LINHAS[i].id.load(SeqCst), 0 | NASCENDO) && tid_de(&LINHAS[i]) == tid)
 }
 
 // Sinais -----------------------------------------------------------------------
@@ -284,9 +283,8 @@ pub fn cutuca(i: usize) {
             }
             let mut r: Registros = std::mem::zeroed();
             r.0.ContextFlags = CONTEXT_COMPLETO;
-            let pronta = GetThreadContext(h, &mut r.0) != 0
-                && !l.dentro.load(SeqCst)
-                && !em_modulo(r.0.Rip);
+            let pronta =
+                GetThreadContext(h, &mut r.0) != 0 && !l.dentro.load(SeqCst) && !em_modulo(r.0.Rip);
             if pronta {
                 l.interrompida.store(true, SeqCst);
                 r.0.EFlags |= TRAP_FLAG;

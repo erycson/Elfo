@@ -21,8 +21,8 @@ mod ram;
 mod regs;
 mod rewrite;
 mod sandbox;
-mod sha256;
 mod section;
+mod sha256;
 mod sinais;
 mod sites;
 mod stack;
@@ -42,7 +42,9 @@ use std::process::exit;
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(program) = args.first() else {
-        eprintln!("uso: loader <programa> [args...] | build <rootfs> <compose.yml> -o <imagem> | run <imagem> [-f compose.yml] [args...]");
+        eprintln!(
+            "uso: loader <programa> [args...] | build <rootfs> <compose.yml> -o <imagem> | run <imagem> [-f compose.yml] [args...]"
+        );
         exit(2);
     };
     // `build` e `run` são subcomandos só quando o primeiro argumento não é um arquivo.

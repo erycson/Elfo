@@ -13,7 +13,11 @@ pub enum Cache {
     #[default]
     Direct,
     /// Write-back com esse limite de dados pendentes (extensão Elfo).
-    Bytes { bytes: u64, ram: bool, path: Option<String> },
+    Bytes {
+        bytes: u64,
+        ram: bool,
+        path: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,7 +55,11 @@ impl Manifesto {
     /// O que executar: `entrypoint` seguido dos argumentos dados, ou do `command` se não houver.
     pub fn argv(&self, extra: &[String]) -> Vec<String> {
         let mut v = self.entrypoint.clone();
-        v.extend(if extra.is_empty() { self.cmd.clone() } else { extra.to_vec() });
+        v.extend(if extra.is_empty() {
+            self.cmd.clone()
+        } else {
+            extra.to_vec()
+        });
         v
     }
 }
@@ -120,14 +128,18 @@ fn booleano(s: &str) -> Result<bool, String> {
 }
 
 fn escalar<'a>(v: &'a Valor, onde: &str) -> Result<&'a str, String> {
-    v.texto().ok_or_else(|| format!("{onde}: esperava um valor simples"))
+    v.texto()
+        .ok_or_else(|| format!("{onde}: esperava um valor simples"))
 }
 
 /// `command` e `entrypoint`: texto (dividido como o shell) ou lista.
 fn comando(v: &Valor, onde: &str) -> Result<Vec<String>, String> {
     match v {
         Valor::Escalar(s) => palavras(s).map_err(|e| format!("{onde}: {e}")),
-        Valor::Lista(l) => l.iter().map(|x| escalar(x, onde).map(str::to_string)).collect(),
+        Valor::Lista(l) => l
+            .iter()
+            .map(|x| escalar(x, onde).map(str::to_string))
+            .collect(),
         Valor::Mapa(_) => Err(format!("{onde}: esperava texto ou lista")),
     }
 }
@@ -209,14 +221,23 @@ fn volume_curto(s: &str) -> Result<VolumeDecl, String> {
             outro => return Err(format!("volumes: {s}: modo nao suportado: {outro}")),
         }
     }
-    Ok(VolumeDecl { guest: destino.clone(), host: origem.clone(), somente_leitura: ro, cache: Cache::Direct })
+    Ok(VolumeDecl {
+        guest: destino.clone(),
+        host: origem.clone(),
+        somente_leitura: ro,
+        cache: Cache::Direct,
+    })
 }
 
 /// `cache` do volume (extensão Elfo): `direct`, um tamanho, ou `{size, storage, path}`.
 fn cache(v: &Valor) -> Result<Cache, String> {
     match v {
         Valor::Escalar(s) if s == "direct" => Ok(Cache::Direct),
-        Valor::Escalar(s) => Ok(Cache::Bytes { bytes: tamanho(s).map_err(|e| format!("cache: {e}"))?, ram: false, path: None }),
+        Valor::Escalar(s) => Ok(Cache::Bytes {
+            bytes: tamanho(s).map_err(|e| format!("cache: {e}"))?,
+            ram: false,
+            path: None,
+        }),
         Valor::Mapa(m) => {
             let (mut bytes, mut ram, mut path) = (None, false, None);
             for (k, val) in m {
@@ -243,7 +264,8 @@ fn cache(v: &Valor) -> Result<Cache, String> {
 
 /// Forma longa de um volume.
 fn volume_longo(m: &[(String, Valor)], m_out: &mut Manifesto) -> Result<(), String> {
-    let (mut tipo, mut origem, mut destino, mut ro, mut c) = ("volume".to_string(), None, None, false, Cache::Direct);
+    let (mut tipo, mut origem, mut destino, mut ro, mut c) =
+        ("volume".to_string(), None, None, false, Cache::Direct);
     for (k, v) in m {
         match k.as_str() {
             "type" => tipo = escalar(v, "volumes.type")?.to_string(),
@@ -261,10 +283,19 @@ fn volume_longo(m: &[(String, Valor)], m_out: &mut Manifesto) -> Result<(), Stri
     match tipo.as_str() {
         "bind" => {
             let host = origem.ok_or("volumes: bind sem source")?;
-            m_out.volumes.push(VolumeDecl { guest: destino, host, somente_leitura: ro, cache: c });
+            m_out.volumes.push(VolumeDecl {
+                guest: destino,
+                host,
+                somente_leitura: ro,
+                cache: c,
+            });
         }
         "tmpfs" => m_out.tmpfs.push(destino),
-        "volume" => return Err("volumes: volume nomeado ainda nao e suportado (use type: bind)".to_string()),
+        "volume" => {
+            return Err(
+                "volumes: volume nomeado ainda nao e suportado (use type: bind)".to_string(),
+            );
+        }
         outro => return Err(format!("volumes: type nao suportado: {outro}")),
     }
     Ok(())
@@ -359,12 +390,16 @@ fn servico(m: &[(String, Valor)]) -> Result<Manifesto, String> {
                 }
             }
             "tmpfs" => tmpfs_de(v, &mut r)?,
-            "mem_limit" => r.memoria = Some(tamanho(escalar(v, k)?).map_err(|e| format!("mem_limit: {e}"))?),
+            "mem_limit" => {
+                r.memoria = Some(tamanho(escalar(v, k)?).map_err(|e| format!("mem_limit: {e}"))?)
+            }
             "pids_limit" => {
                 let t = escalar(v, k)?;
                 r.processos = match t.parse::<i64>() {
                     Ok(-1) => None,
-                    Ok(n) if n > 0 => Some(u32::try_from(n).map_err(|_| format!("pids_limit: {t}"))?),
+                    Ok(n) if n > 0 => {
+                        Some(u32::try_from(n).map_err(|_| format!("pids_limit: {t}"))?)
+                    }
                     _ => return Err(format!("pids_limit: numero invalido: {t}")),
                 };
             }
@@ -392,7 +427,11 @@ pub fn parse(texto: &str) -> Result<Manifesto, String> {
             "services" => servicos = Some(v),
             "version" | "name" => {}
             x if x.starts_with("x-") => {}
-            outra => return Err(format!("compose: chave do topo ainda nao suportada: {outra}")),
+            outra => {
+                return Err(format!(
+                    "compose: chave do topo ainda nao suportada: {outra}"
+                ));
+            }
         }
     }
     let servicos = servicos
@@ -400,7 +439,9 @@ pub fn parse(texto: &str) -> Result<Manifesto, String> {
         .ok_or("compose: falta a chave services")?;
     match servicos {
         [(nome, v)] => {
-            let m = v.mapa().ok_or_else(|| format!("compose: servico {nome}: esperava um mapa"))?;
+            let m = v
+                .mapa()
+                .ok_or_else(|| format!("compose: servico {nome}: esperava um mapa"))?;
             servico(m).map_err(|e| format!("compose: servico {nome}: {e}"))
         }
         [] => Err("compose: nenhum servico".to_string()),
@@ -425,13 +466,23 @@ mod testes {
         assert_eq!(m.entrypoint, ["/bin/app", "--x"]);
         assert_eq!(m.cmd, ["a", "b c"]);
         assert_eq!(m.workdir, "/srv");
-        assert_eq!(m.env, [("A".into(), "1".into()), ("B".into(), "dois=2".into())]);
+        assert_eq!(
+            m.env,
+            [("A".into(), "1".into()), ("B".into(), "dois=2".into())]
+        );
         assert_eq!(m.volumes[0].host, "C:\\meus dados");
         assert_eq!(m.volumes[0].guest, "/dados");
         assert!(m.volumes[0].somente_leitura && !m.volumes[1].somente_leitura);
         assert_eq!(m.volumes[1].host, "./out");
         assert!(m.volumes[2].somente_leitura);
-        assert_eq!(m.volumes[2].cache, Cache::Bytes { bytes: 256 << 20, ram: false, path: None });
+        assert_eq!(
+            m.volumes[2].cache,
+            Cache::Bytes {
+                bytes: 256 << 20,
+                ram: false,
+                path: None
+            }
+        );
         assert_eq!(m.tmpfs, ["/tmp"]);
         assert_eq!(m.memoria, Some(512 << 20));
         assert_eq!(m.processos, Some(8));
@@ -456,7 +507,14 @@ mod testes {
              cache: {size: 1gb, storage: ram}\n",
         )
         .unwrap();
-        assert_eq!(m.volumes[0].cache, Cache::Bytes { bytes: 1 << 30, ram: true, path: None });
+        assert_eq!(
+            m.volumes[0].cache,
+            Cache::Bytes {
+                bytes: 1 << 30,
+                ram: true,
+                path: None
+            }
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! eventfd, timerfd, memfd, pidfd, splice e outras syscalls miúdas.
 
 use super::errno::*;
-use crate::files::{self, Objeto, O_CLOEXEC, O_NONBLOCK, Stat, ops};
+use crate::files::{self, O_CLOEXEC, O_NONBLOCK, Objeto, Stat, ops};
 use crate::{arvore, mem, processo, sinais};
 use std::sync::Arc;
 
@@ -50,7 +50,13 @@ pub fn mq_unlink(nome: u64) -> i64 {
 pub fn mq_timedsend(fd: u64, msg: u64, len: u64, prio: u64, ts: u64) -> i64 {
     match fila_de(fd) {
         Ok(o) => o.fila_mq().map_or(-EBADF, |q| {
-            q.envia(msg, len, prio, ts, o.sem_espera.load(std::sync::atomic::Ordering::Relaxed))
+            q.envia(
+                msg,
+                len,
+                prio,
+                ts,
+                o.sem_espera.load(std::sync::atomic::Ordering::Relaxed),
+            )
         }),
         Err(e) => e,
     }
@@ -59,7 +65,13 @@ pub fn mq_timedsend(fd: u64, msg: u64, len: u64, prio: u64, ts: u64) -> i64 {
 pub fn mq_timedreceive(fd: u64, buf: u64, len: u64, prio: u64, ts: u64) -> i64 {
     match fila_de(fd) {
         Ok(o) => o.fila_mq().map_or(-EBADF, |q| {
-            q.recebe(buf, len, prio, ts, o.sem_espera.load(std::sync::atomic::Ordering::Relaxed))
+            q.recebe(
+                buf,
+                len,
+                prio,
+                ts,
+                o.sem_espera.load(std::sync::atomic::Ordering::Relaxed),
+            )
         }),
         Err(e) => e,
     }
@@ -119,9 +131,8 @@ pub fn inotify_rm_watch(fd: u64, wd: u64) -> i64 {
     let Some(o) = files::objeto(fd) else {
         return -EBADF;
     };
-    o.vigia().map_or(-EINVAL, |v| {
-        v.remove(wd as i32).map_or_else(|e| e, |()| 0)
-    })
+    o.vigia()
+        .map_or(-EINVAL, |v| v.remove(wd as i32).map_or_else(|e| e, |()| 0))
 }
 
 pub fn timerfd_create(clock: u64, flags: u64) -> i64 {

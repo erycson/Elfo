@@ -7,8 +7,8 @@
 //! caem com o último descritor. Processo morto não segura nada: a limpeza é feita por quem
 //! encontra o registro.
 
-use crate::sys::errno::{EAGAIN, EDEADLK, ENOLCK};
 use crate::section::{self, Section};
+use crate::sys::errno::{EAGAIN, EDEADLK, ENOLCK};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
@@ -205,7 +205,8 @@ fn vivo(quem: u64) -> bool {
         return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
     }
     // SAFETY: handle recém-aberto.
-    let r = criacao(h) == (quem >> 32) as u32 && unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
+    let r =
+        criacao(h) == (quem >> 32) as u32 && unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
     // SAFETY: idem.
     unsafe { CloseHandle(h) };
     r
@@ -487,7 +488,9 @@ impl Marca {
         let quem = eu();
         if p.classe == Classe::Posix {
             TEM_POSIX.store(true, SeqCst);
-            MEUS.lock().unwrap_or_else(|e| e.into_inner()).insert(p.chave);
+            MEUS.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p.chave);
         }
         com(|t| {
             // A conversão de `flock` solta a antiga antes de tentar.
@@ -529,7 +532,10 @@ impl Drop for Marca {
         // POSIX: fechar qualquer descritor do arquivo solta as travas do processo.
         if TEM_POSIX.load(SeqCst)
             && let Some(chave) = self.chave()
-            && MEUS.lock().unwrap_or_else(|e| e.into_inner()).remove(&chave)
+            && MEUS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&chave)
         {
             let quem = eu();
             com(|t| {
@@ -656,7 +662,9 @@ mod testes {
         assert_eq!(ofd(&a, 40, 59, None), Ok(()));
         assert_eq!(ofd(&b, 40, 59, Some(true)), Ok(()));
         assert_eq!(ofd(&b, 39, 39, Some(false)), Err(-EAGAIN));
-        let c = b.consulta(pedido(&b, Classe::Ofd, 0, FIM, Some(true))).unwrap();
+        let c = b
+            .consulta(pedido(&b, Classe::Ofd, 0, FIM, Some(true)))
+            .unwrap();
         assert_eq!((c.ini, c.fim, c.escrita, c.pid), (0, 39, true, None));
         // Rebaixar para leitura deixa outra leitura entrar.
         assert_eq!(ofd(&a, 0, 39, Some(false)), Ok(()));

@@ -41,7 +41,11 @@ fn modos_persistem_entre_execucoes_sem_ea() {
     let mut fluxo = raiz.clone().into_os_string();
     fluxo.push(":elfo.perms");
     let log = std::fs::read(&fluxo).expect("fluxo :elfo.perms");
-    assert!(!log.is_empty() && log.len().is_multiple_of(32), "{} bytes", log.len());
+    assert!(
+        !log.is_empty() && log.len().is_multiple_of(32),
+        "{} bytes",
+        log.len()
+    );
     let eas = std::process::Command::new("fsutil")
         .args(["file", "queryEA"])
         .arg(raiz.join("renomeado"))

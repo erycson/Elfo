@@ -108,7 +108,9 @@ pub fn consulta(id: u64, criacao: i64) -> Option<Reg> {
     }
     let _t = comum::trava();
     let r = regs();
-    r.binary_search_by_key(&(id, criacao), Reg::chave).ok().map(|i| r[i])
+    r.binary_search_by_key(&(id, criacao), Reg::chave)
+        .ok()
+        .map(|i| r[i])
 }
 
 struct Raiz {
@@ -123,7 +125,12 @@ struct Raiz {
 static RAIZES: Mutex<Vec<Raiz>> = Mutex::new(Vec::new());
 
 fn abre_log(fluxo: &Path) -> Option<File> {
-    OpenOptions::new().append(true).create(true).custom_flags(BACKUP_SEMANTICS).open(fluxo).ok()
+    OpenOptions::new()
+        .append(true)
+        .create(true)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(fluxo)
+        .ok()
 }
 
 /// Registra uma raiz do convidado e carrega o log dela para a tabela.
@@ -139,10 +146,18 @@ pub fn registra_raiz(dir: &Path) {
         if rs.iter().any(|r| r.prefixo == dir) {
             return;
         }
-        rs.push(Raiz { prefixo: dir.to_path_buf(), fluxo: fluxo.clone(), arq: None });
+        rs.push(Raiz {
+            prefixo: dir.to_path_buf(),
+            fluxo: fluxo.clone(),
+            arq: None,
+        });
     }
     let mut bytes = Vec::new();
-    if let Ok(mut f) = OpenOptions::new().read(true).custom_flags(BACKUP_SEMANTICS).open(&fluxo) {
+    if let Ok(mut f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(&fluxo)
+    {
         let _ = f.read_to_end(&mut bytes);
     }
     let lidos = bytes.len() / TAM;
@@ -160,8 +175,11 @@ pub fn registra_raiz(dir: &Path) {
     // Muito registro velho no log: reescreve só com o último de cada arquivo.
     if lidos > 4096 && lidos > 4 * unicos.len() {
         let novo: Vec<u8> = unicos.iter().flat_map(Reg::para_bytes).collect();
-        if let Ok(mut f) =
-            OpenOptions::new().write(true).truncate(true).custom_flags(BACKUP_SEMANTICS).open(&fluxo)
+        if let Ok(mut f) = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .custom_flags(BACKUP_SEMANTICS)
+            .open(&fluxo)
         {
             let _ = f.write_all(&novo);
         }
@@ -182,7 +200,14 @@ pub fn define(
         let _t = comum::trava();
         let mut r = match regs().binary_search_by_key(&(id, criacao), Reg::chave) {
             Ok(i) => regs()[i],
-            Err(_) => Reg { id, criacao, mode: 0, uid: 0, gid: 0, flags: 0 },
+            Err(_) => Reg {
+                id,
+                criacao,
+                mode: 0,
+                uid: 0,
+                gid: 0,
+                flags: 0,
+            },
         };
         if let Some(m) = mode {
             (r.mode, r.flags) = (m, r.flags | TEM_MODO);
@@ -220,7 +245,14 @@ mod testes {
 
     #[test]
     fn registro_vai_e_volta_em_bytes() {
-        let r = Reg { id: 7, criacao: -3, mode: 0o100644, uid: 1000, gid: 100, flags: TEM_MODO | TEM_UID };
+        let r = Reg {
+            id: 7,
+            criacao: -3,
+            mode: 0o100644,
+            uid: 1000,
+            gid: 100,
+            flags: TEM_MODO | TEM_UID,
+        };
         assert_eq!(Reg::de_bytes(&r.para_bytes()), Some(r));
         let mut ruim = r.para_bytes();
         ruim[31] = 0;

@@ -34,7 +34,12 @@ impl J {
     /// `get(chave)` como lista de textos.
     pub fn textos(&self, chave: &str) -> Vec<String> {
         self.get(chave)
-            .map(|v| v.lista().iter().filter_map(|x| x.texto().map(str::to_string)).collect())
+            .map(|v| {
+                v.lista()
+                    .iter()
+                    .filter_map(|x| x.texto().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -60,7 +65,10 @@ pub fn aspas(s: &str) -> String {
 
 /// Lista de textos em JSON.
 pub fn lista_de_textos(v: &[String]) -> String {
-    format!("[{}]", v.iter().map(|s| aspas(s)).collect::<Vec<_>>().join(","))
+    format!(
+        "[{}]",
+        v.iter().map(|s| aspas(s)).collect::<Vec<_>>().join(",")
+    )
 }
 
 pub fn parse(texto: &str) -> Result<J, String> {
@@ -135,7 +143,10 @@ fn valor(c: &[char], p: &mut usize, fundo: u32) -> Result<J, String> {
         Some('"') => Ok(J::Texto(texto(c, p)?)),
         Some(_) => {
             let ini = *p;
-            while c.get(*p).is_some_and(|x| !x.is_whitespace() && !",]}".contains(*x)) {
+            while c
+                .get(*p)
+                .is_some_and(|x| !x.is_whitespace() && !",]}".contains(*x))
+            {
                 *p += 1;
             }
             let t: String = c[ini..*p].iter().collect();
@@ -152,7 +163,11 @@ fn valor(c: &[char], p: &mut usize, fundo: u32) -> Result<J, String> {
 }
 
 fn hex4(c: &[char], p: &mut usize) -> Result<u32, String> {
-    let s: String = c.get(*p..*p + 4).ok_or("json: \\u incompleto")?.iter().collect();
+    let s: String = c
+        .get(*p..*p + 4)
+        .ok_or("json: \\u incompleto")?
+        .iter()
+        .collect();
     *p += 4;
     u32::from_str_radix(&s, 16).map_err(|_| "json: \\u invalido".to_string())
 }
@@ -176,7 +191,10 @@ fn texto(c: &[char], p: &mut usize) -> Result<String, String> {
                     '"' | '\\' | '/' => s.push(e),
                     'u' => {
                         let mut u = hex4(c, p)?;
-                        if (0xD800..0xDC00).contains(&u) && c.get(*p) == Some(&'\\') && c.get(*p + 1) == Some(&'u') {
+                        if (0xD800..0xDC00).contains(&u)
+                            && c.get(*p) == Some(&'\\')
+                            && c.get(*p + 1) == Some(&'u')
+                        {
                             *p += 2;
                             let baixo = hex4(c, p)?;
                             u = 0x10000 + ((u - 0xD800) << 10) + baixo.wrapping_sub(0xDC00);
@@ -203,7 +221,10 @@ mod testes {
         assert_eq!(j.get("a").unwrap().lista()[1].texto(), Some("x\né😀"));
         assert_eq!(j.get("b").unwrap().get("c").unwrap().texto(), Some("d"));
         assert!(j.get("n").unwrap().lista().is_empty());
-        assert_eq!(parse(&aspas("a\"b\\c\n\u{1}")).unwrap(), J::Texto("a\"b\\c\n\u{1}".to_string()));
+        assert_eq!(
+            parse(&aspas("a\"b\\c\n\u{1}")).unwrap(),
+            J::Texto("a\"b\\c\n\u{1}".to_string())
+        );
         for ruim in ["{", "[1,]x", "{\"a\" 1}", "\"abc", "nulo"] {
             assert!(parse(ruim).is_err(), "{ruim}");
         }

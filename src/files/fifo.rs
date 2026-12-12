@@ -94,11 +94,7 @@ fn conta(a: &mut Anel, pid: u32, l: i64, e: i64) -> Result<(), i64> {
     let i = match a.slots.iter().position(|s| s.chave == chave) {
         Some(i) => i,
         None => {
-            let i = a
-                .slots
-                .iter()
-                .position(|s| s.chave == 0)
-                .ok_or(-ENFILE)?;
+            let i = a.slots.iter().position(|s| s.chave == 0).ok_or(-ENFILE)?;
             a.slots[i] = Slot {
                 chave,
                 leitores: 0,
@@ -136,12 +132,7 @@ pub fn pro_filho(filho: u32) {
         let Some(&meu) = a.slots.iter().find(|s| s.chave == u64::from(eu()) + 1) else {
             continue;
         };
-        let _ = conta(
-            a,
-            filho,
-            i64::from(meu.leitores),
-            i64::from(meu.escritores),
-        );
+        let _ = conta(a, filho, i64::from(meu.leitores), i64::from(meu.escritores));
     }
 }
 
@@ -317,12 +308,7 @@ impl Drop for Fifo {
 /// Para `SCM_RIGHTS`: a ponta passa a constar como a caminho (pid 0) até alguém recebê-la.
 pub fn em_voo(f: &Fifo) {
     let _t = comum::trava();
-    let _ = conta(
-        anel(f.anel),
-        0,
-        i64::from(f.le),
-        i64::from(f.escreve),
-    );
+    let _ = conta(anel(f.anel), 0, i64::from(f.le), i64::from(f.escreve));
 }
 
 /// O descritor que chegou: a ponta deixa de estar a caminho.

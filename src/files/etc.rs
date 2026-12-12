@@ -59,9 +59,9 @@ fn resolv() -> Vec<u8> {
 /// Conteúdo de um arquivo gerado, se o caminho for um deles.
 pub fn gerado(guest: &str) -> Option<Vec<u8>> {
     match guest {
-        "/etc/hosts" => Some(
-            b"127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n".to_vec(),
-        ),
+        "/etc/hosts" => {
+            Some(b"127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n".to_vec())
+        }
         "/etc/resolv.conf" => Some(resolv()),
         _ => None,
     }

@@ -85,14 +85,21 @@ fn linhas(texto: &str) -> Result<Vec<Linha>, String> {
             }
             return Err(format!("linha {n}: só um documento é suportado"));
         }
-        out.push(Linha { indent, texto: t.to_string(), n });
+        out.push(Linha {
+            indent,
+            texto: t.to_string(),
+            n,
+        });
     }
     Ok(out)
 }
 
 /// Lê um documento YAML.
 pub fn parse(texto: &str) -> Result<Valor, String> {
-    let mut p = Parser { l: linhas(texto)?, i: 0 };
+    let mut p = Parser {
+        l: linhas(texto)?,
+        i: 0,
+    };
     if p.l.is_empty() {
         return Ok(Valor::Mapa(Vec::new()));
     }
@@ -191,7 +198,11 @@ impl Parser {
                 self.bloco(ni)
             }
             // Lista na mesma indentação da chave: `chave:\n- a`.
-            Some(l) if l.indent == indent && eh_item(&l.texto) && self.l[self.i - 1].texto.ends_with(':') => {
+            Some(l)
+                if l.indent == indent
+                    && eh_item(&l.texto)
+                    && self.l[self.i - 1].texto.ends_with(':') =>
+            {
                 self.lista(indent)
             }
             _ => {
@@ -247,7 +258,10 @@ fn escalar_ou_fluxo(t: &str) -> Result<Valor, String> {
     let v = fluxo(&c, &mut p, false)?;
     espacos(&c, &mut p);
     if p != c.len() {
-        return Err(format!("texto inesperado: {}", c[p..].iter().collect::<String>()));
+        return Err(format!(
+            "texto inesperado: {}",
+            c[p..].iter().collect::<String>()
+        ));
     }
     Ok(v)
 }
@@ -336,7 +350,9 @@ fn fluxo_chave(c: &[char], p: &mut usize) -> Result<Valor, String> {
             while *p < c.len() && c[*p] != ':' && c[*p] != ',' && c[*p] != '}' {
                 *p += 1;
             }
-            Ok(Valor::Escalar(c[ini..*p].iter().collect::<String>().trim().to_string()))
+            Ok(Valor::Escalar(
+                c[ini..*p].iter().collect::<String>().trim().to_string(),
+            ))
         }
     }
 }
@@ -433,7 +449,10 @@ mod testes {
         );
         assert_eq!(
             m[4].1,
-            Valor::Mapa(vec![("size".into(), e("256MB")), ("storage".into(), e("ram"))])
+            Valor::Mapa(vec![
+                ("size".into(), e("256MB")),
+                ("storage".into(), e("ram"))
+            ])
         );
     }
 

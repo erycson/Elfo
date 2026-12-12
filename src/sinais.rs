@@ -79,8 +79,8 @@ impl Info {
         let mut b = [0u8; 128];
         b[..4].copy_from_slice(&self.sinal.to_le_bytes());
         b[8..12].copy_from_slice(&self.codigo.to_le_bytes());
-        let falha = matches!(self.sinal, SIGILL | SIGTRAP | SIGBUS | SIGFPE | SIGSEGV)
-            && self.codigo > 0;
+        let falha =
+            matches!(self.sinal, SIGILL | SIGTRAP | SIGBUS | SIGFPE | SIGSEGV) && self.codigo > 0;
         if falha {
             b[16..24].copy_from_slice(&self.valor.to_le_bytes());
         } else {
@@ -295,10 +295,7 @@ pub fn envia_thread(indice: usize, info: Info) {
 
 /// rt_sigaction(sig, act, oact, sigsetsize).
 pub fn rt_sigaction(sinal: u64, act: u64, oact: u64) -> i64 {
-    if sinal == 0
-        || sinal > MAIOR
-        || (act != 0 && matches!(sinal as u32, SIGKILL | SIGSTOP))
-    {
+    if sinal == 0 || sinal > MAIOR || (act != 0 && matches!(sinal as u32, SIGKILL | SIGSTOP)) {
         return -EINVAL;
     }
     let nova: Option<Acao> = (act != 0).then(|| {

@@ -2,8 +2,8 @@
 //! executa a syscall ou o acesso fs: correspondente, depois retoma a execução.
 //! No x64 o Windows reporta `Rip` apontando para o próprio int3.
 
-use crate::sites::Sites;
 use crate::sinais::{self, Info, entrega};
+use crate::sites::Sites;
 use crate::{fsemu, processo, sys, threads, trace};
 use iced_x86::{Code, Instruction};
 use std::sync::{Once, RwLock};
@@ -43,7 +43,10 @@ pub fn add_sites(list: Vec<Instruction>) {
 
 /// Os bytes originais voltaram: o ponto deixa de existir.
 pub fn remove_site(ip: u64) {
-    SITES.write().expect("tabela de sites envenenada").remove(ip);
+    SITES
+        .write()
+        .expect("tabela de sites envenenada")
+        .remove(ip);
 }
 
 /// execve: os pontos da imagem antiga deixam de existir.
@@ -94,7 +97,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             (sinais::SIGBUS, 2)
         } else {
             // 1 = nada mapeado, 2 = sem permissão.
-            (sinais::SIGSEGV, if crate::mm::mapeado(addr) { 2 } else { 1 })
+            (
+                sinais::SIGSEGV,
+                if crate::mm::mapeado(addr) { 2 } else { 1 },
+            )
         };
         return falha(ctx, sinal, codigo, addr);
     }

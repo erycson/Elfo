@@ -49,7 +49,10 @@ const LIMITE_MEMORIA: usize = 2 << 30;
 const LIMITE_PROCESSOS: u32 = 256;
 
 fn limite<T: std::str::FromStr>(var: &str, padrao: T) -> T {
-    env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(padrao)
+    env::var(var)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(padrao)
 }
 /// Nome do perfil AppContainer (até 64 caracteres).
 const NOME_PERFIL: &str = "elfo.guest";

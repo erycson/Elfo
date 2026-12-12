@@ -5,12 +5,11 @@
 //! no loopback; SEQPACKET é stream com o tamanho na frente de cada mensagem. O nome do
 //! convidado é um nó de socket na raiz dele; o endereço do host sai da identidade desse nó.
 
+use super::espera::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use super::netlink::{self, AF_NETLINK};
 use super::passa;
-use crate::arvore;
-use windows_sys::Win32::Foundation::HANDLE;
-use super::espera::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use super::{ops, with};
+use crate::arvore;
 use crate::sinais;
 use crate::sys::errno::*;
 use std::collections::{BTreeMap, VecDeque};
@@ -18,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Networking::WinSock as ws;
 
 pub const AF_UNIX: u16 = 1;
@@ -173,8 +173,7 @@ fn relata_icmp(s: ws::SOCKET, sim: bool) {
 }
 
 fn familia(end: &[u8]) -> u16 {
-    end.get(..2)
-        .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
+    end.get(..2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
 }
 
 /// Endereço do Linux (AF_INET/AF_INET6) no formato do Windows.
@@ -253,9 +252,8 @@ fn chave(nome: &[u8], cria: bool) -> Result<u64, i64> {
         return Err(-ENOENT);
     }
     if cria {
-        ops::mknod(AT_FDCWD, caminho, S_IFSOCK | 0o777).map_err(|e| {
-            if e == -EEXIST { -EADDRINUSE } else { e }
-        })?;
+        ops::mknod(AT_FDCWD, caminho, S_IFSOCK | 0o777)
+            .map_err(|e| if e == -EEXIST { -EADDRINUSE } else { e })?;
     }
     let s = ops::stat_at(AT_FDCWD, caminho, true)?;
     if s.mode & super::S_IFMT != S_IFSOCK {
@@ -356,9 +354,8 @@ impl Soquete {
     /// Socket que chegou por `SCM_RIGHTS`.
     pub fn importa(s: usize, estado: &[u8]) -> Self {
         inicia();
-        let n = |i: usize| {
-            u64::from_le_bytes(estado[8 * i..8 * i + 8].try_into().expect("8 bytes"))
-        };
+        let n =
+            |i: usize| u64::from_le_bytes(estado[8 * i..8 * i + 8].try_into().expect("8 bytes"));
         let mut q = Self::de(s as ws::SOCKET, n(0) as u16, n(1) as u32, n(2) as u32);
         q.sem_espera.store(n(3) != 0, Ordering::Relaxed);
         q.prazo_rx.store(n(4), Ordering::Relaxed);
@@ -569,17 +566,18 @@ impl Soquete {
                 &self.prazo_rx
             }
             .load(Ordering::Relaxed);
-            self.aguarda(
-                escrita,
-                (prazo != 0).then(|| Duration::from_micros(prazo)),
-            )?;
+            self.aguarda(escrita, (prazo != 0).then(|| Duration::from_micros(prazo)))?;
         }
     }
 
     /// Eventos prontos, nos bits do Linux.
     pub fn pronto(&self) -> u32 {
         if self.dominio == AF_NETLINK {
-            let lendo = if trava(&self.fila_nl).is_empty() { 0 } else { POLLIN | 0x40 };
+            let lendo = if trava(&self.fila_nl).is_empty() {
+                0
+            } else {
+                POLLIN | 0x40
+            };
             return lendo | POLLOUT | 0x100;
         }
         if trava(&self.retida).is_some() {
@@ -616,8 +614,10 @@ impl Soquete {
                 return Err(-EINVAL);
             }
             let pid = u32::from_le_bytes(end[4..8].try_into().expect("4 bytes"));
-            self.pid_nl
-                .store(if pid == 0 { std::process::id() } else { pid }, Ordering::Relaxed);
+            self.pid_nl.store(
+                if pid == 0 { std::process::id() } else { pid },
+                Ordering::Relaxed,
+            );
             return Ok(());
         }
         if self.dominio != AF_UNIX {
@@ -692,16 +692,15 @@ impl Soquete {
         let arquivo = if self.tipo == SOCK_DGRAM && h.len() >= 4 {
             Some(pasta().join(format!("p{}.nome", u16::from_be_bytes([h[2], h[3]]))))
         } else {
-            let caminho: Vec<u8> = h
-                .iter()
-                .skip(2)
-                .copied()
-                .take_while(|&b| b != 0)
-                .collect();
+            let caminho: Vec<u8> = h.iter().skip(2).copied().take_while(|&b| b != 0).collect();
             (!caminho.is_empty())
                 .then(|| PathBuf::from(format!("{}.nome", String::from_utf8_lossy(&caminho))))
         };
-        unix_de(&arquivo.and_then(|a| std::fs::read(a).ok()).unwrap_or_default())
+        unix_de(
+            &arquivo
+                .and_then(|a| std::fs::read(a).ok())
+                .unwrap_or_default(),
+        )
     }
 
     pub fn listen(&self, fila: i32) -> Result<(), i64> {
@@ -741,9 +740,8 @@ impl Soquete {
             // Apresentação de quem conectou (ver `connect`).
             let mut b = [0u8; 24];
             if novo.exato(&mut b, 0)? {
-                let n = |i: usize| {
-                    u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes"))
-                };
+                let n =
+                    |i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes"));
                 // O canal é da memória comum: só vale dentro da mesma árvore.
                 if n(1) == u64::from(arvore::raiz()) {
                     passa::assume(n(2), 1);
@@ -1015,7 +1013,11 @@ impl Soquete {
         }
         h.truncate(hn as usize);
         if self.tipo == SOCK_DGRAM && self.dominio == AF_UNIX && flags & ws::MSG_PEEK == 0 {
-            passa::chegou_datagrama(self.porta(), porta_de(&h), &buf[..(r as usize).min(buf.len())]);
+            passa::chegou_datagrama(
+                self.porta(),
+                porta_de(&h),
+                &buf[..(r as usize).min(buf.len())],
+            );
         }
         Ok((r as usize, h))
     }
@@ -1051,9 +1053,7 @@ impl Soquete {
                 }
                 let mut feito = 0;
                 loop {
-                    match self
-                        .bloqueando(false, flags, || self.recebe(&mut buf[feito..], espiar))
-                    {
+                    match self.bloqueando(false, flags, || self.recebe(&mut buf[feito..], espiar)) {
                         Ok((0, _)) => break,
                         Ok((n, _)) => feito += n,
                         Err(e) if feito == 0 => return Err(e),

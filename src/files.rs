@@ -9,17 +9,17 @@ mod etc;
 pub mod fifo;
 pub mod inotify;
 mod meta;
-pub mod permissoes;
 pub mod netlink;
 mod objetos;
 pub mod ops;
 pub mod passa;
+pub mod permissoes;
 mod pipe;
 pub mod soquete;
 pub mod travas;
 
-pub use objetos::Objeto;
 pub use meta::{Attr, Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Tempo};
+pub use objetos::Objeto;
 pub use pipe::cria_pipe;
 
 use crate::procfs;
@@ -248,7 +248,8 @@ static VOLUMES: std::sync::OnceLock<Vec<Volume>> = std::sync::OnceLock::new();
 pub fn monta_volumes(volumes: Vec<Volume>) -> Result<(), String> {
     let mut vs = Vec::new();
     for v in volumes {
-        let guest = norm(&v.guest).ok_or_else(|| format!("volume {}: caminho invalido", v.guest))?;
+        let guest =
+            norm(&v.guest).ok_or_else(|| format!("volume {}: caminho invalido", v.guest))?;
         if guest == "/" {
             return Err("volume em / nao e suportado".to_string());
         }
@@ -261,13 +262,16 @@ pub fn monta_volumes(volumes: Vec<Volume>) -> Result<(), String> {
                 acc.push('/');
                 acc.push_str(comp);
                 if !t.ram.contains_key(&acc) {
-                    t.ram.insert(acc.clone(), RamEntry::Dir(RamNode::novo(S_IFDIR | 0o755)));
+                    t.ram
+                        .insert(acc.clone(), RamEntry::Dir(RamNode::novo(S_IFDIR | 0o755)));
                 }
             }
         });
         vs.push(Volume { guest, ..v });
     }
-    VOLUMES.set(vs).map_err(|_| "volumes ja montados".to_string())
+    VOLUMES
+        .set(vs)
+        .map_err(|_| "volumes ja montados".to_string())
 }
 
 /// Volume que contém `guest` (o de caminho mais longo) e o resto do caminho dentro dele.
@@ -277,7 +281,9 @@ fn volume_de(guest: &str) -> Option<(&'static Volume, String)> {
         .get()?
         .iter()
         .filter(|v| {
-            key == v.guest || (key.starts_with(v.guest.as_str()) && key.as_bytes().get(v.guest.len()) == Some(&b'/'))
+            key == v.guest
+                || (key.starts_with(v.guest.as_str())
+                    && key.as_bytes().get(v.guest.len()) == Some(&b'/'))
         })
         .max_by_key(|v| v.guest.len())
         .map(|v| (v, key[v.guest.len()..].to_string()))
@@ -380,7 +386,11 @@ pub fn nome_no_convidado(host: &str) -> String {
 /// Modo (com o tipo) e, se for link simbólico, o alvo de um caminho do host. Serve ao build.
 pub fn info_do_host(path: &Path) -> io::Result<(u32, Option<String>)> {
     let st = disco::stat(path)?;
-    let alvo = if st.mode & S_IFMT == S_IFLNK { Some(disco::le_link(path)?) } else { None };
+    let alvo = if st.mode & S_IFMT == S_IFLNK {
+        Some(disco::le_link(path)?)
+    } else {
+        None
+    };
     Ok((st.mode, alvo))
 }
 
@@ -408,7 +418,8 @@ pub fn semeia(
         }
         _ => {
             if !dados.is_empty() {
-                no.write_at(0, dados).map_err(|e| format!("{caminho}: errno {}", -e))?;
+                no.write_at(0, dados)
+                    .map_err(|e| format!("{caminho}: errno {}", -e))?;
             }
             RamEntry::File(no)
         }
@@ -570,6 +581,10 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
             Ok(p) => p,
             Err(e) => return e,
         };
+        // O link nativo do Windows seria seguido pela abertura; o Linux recusa com ELOOP.
+        if flags & O_NOFOLLOW != 0 && disco::stat(&path).is_ok_and(|s| s.mode & S_IFMT == S_IFLNK) {
+            return -ELOOP;
+        }
         match abre_disco(&path, flags, perm) {
             Ok(f) => {
                 if flags & O_DIRECTORY != 0 {
@@ -1085,7 +1100,12 @@ pub fn anexa_descritores(fds: &[u64]) -> Result<(), i64> {
     with(|t| {
         let entradas: Vec<&Fd> = fds
             .iter()
-            .map(|&fd| t.fds.get(fd as usize).and_then(Option::as_ref).ok_or(-EBADF))
+            .map(|&fd| {
+                t.fds
+                    .get(fd as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(-EBADF)
+            })
             .collect::<Result<_, _>>()?;
         passa::anexa(passa::empacota(&entradas)?);
         Ok(())

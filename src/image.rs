@@ -7,8 +7,8 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Mutex;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualFree, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
-    PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
 };
 
 /// VirtualAlloc reserva em blocos de 64 KB; o ELF usa páginas de 4 KB.
@@ -19,7 +19,10 @@ const PAGE: u64 = 0x1000;
 static FIXAS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 pub fn registra_fixa(base: u64) {
-    FIXAS.lock().expect("mutex de imagens envenenado").push(base);
+    FIXAS
+        .lock()
+        .expect("mutex de imagens envenenado")
+        .push(base);
 }
 
 /// execve: libera o que ficou fora da arena.

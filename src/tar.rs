@@ -51,7 +51,10 @@ fn pax(dados: &[u8]) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < dados.len() {
-        let esp = dados[i..].iter().position(|&b| b == b' ').ok_or("tar: registro pax invalido")?;
+        let esp = dados[i..]
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or("tar: registro pax invalido")?;
         let n: usize = std::str::from_utf8(&dados[i..i + esp])
             .ok()
             .and_then(|s| s.parse().ok())
@@ -60,7 +63,10 @@ fn pax(dados: &[u8]) -> Result<Vec<(String, String)>, String> {
             return Err("tar: registro pax truncado".to_string());
         }
         let corpo = &dados[i + esp + 1..i + n - 1];
-        let eq = corpo.iter().position(|&b| b == b'=').ok_or("tar: registro pax sem =")?;
+        let eq = corpo
+            .iter()
+            .position(|&b| b == b'=')
+            .ok_or("tar: registro pax sem =")?;
         out.push((
             String::from_utf8_lossy(&corpo[..eq]).into_owned(),
             String::from_utf8_lossy(&corpo[eq + 1..]).into_owned(),
@@ -85,7 +91,13 @@ pub fn le(b: &[u8]) -> Result<Vec<Item>, String> {
         let soma: u32 = h
             .iter()
             .enumerate()
-            .map(|(i, &x)| if (148..156).contains(&i) { 32 } else { u32::from(x) })
+            .map(|(i, &x)| {
+                if (148..156).contains(&i) {
+                    32
+                } else {
+                    u32::from(x)
+                }
+            })
             .sum();
         if u64::from(soma) != octal(&h[148..156])? {
             return Err("tar: soma de verificacao invalida".to_string());
@@ -122,7 +134,10 @@ pub fn le(b: &[u8]) -> Result<Vec<Item>, String> {
             item.alvo = a;
         }
         let tam = usize::try_from(tam).map_err(|_| "tar: entrada grande demais")?;
-        let fim = pos.checked_add(tam).filter(|&f| f <= b.len()).ok_or("tar: truncado")?;
+        let fim = pos
+            .checked_add(tam)
+            .filter(|&f| f <= b.len())
+            .ok_or("tar: truncado")?;
         let corpo = &b[pos..fim];
         pos = fim.next_multiple_of(512);
         match tipo {
@@ -147,7 +162,14 @@ fn poe_octal(h: &mut [u8], v: u64) {
 }
 
 fn cabecalho(out: &mut Vec<u8>, i: &Item, tam: u64) {
-    let (nome, tipo, mode, uid, gid, alvo) = (i.caminho.as_str(), i.tipo, i.mode, i.uid, i.gid, i.alvo.as_str());
+    let (nome, tipo, mode, uid, gid, alvo) = (
+        i.caminho.as_str(),
+        i.tipo,
+        i.mode,
+        i.uid,
+        i.gid,
+        i.alvo.as_str(),
+    );
     let mut h = [0u8; 512];
     let n = nome.len().min(100);
     h[..n].copy_from_slice(&nome.as_bytes()[..n]);
@@ -200,11 +222,20 @@ pub fn escreve(out: &mut Vec<u8>, i: &Item) {
         pax_dados.extend(registro_pax("gid", &i.gid.to_string()));
     }
     if !pax_dados.is_empty() {
-        let ph = Item { caminho: "PaxHeader".into(), tipo: b'x', mode: 0o644, ..Item::default() };
+        let ph = Item {
+            caminho: "PaxHeader".into(),
+            tipo: b'x',
+            mode: 0o644,
+            ..Item::default()
+        };
         cabecalho(out, &ph, pax_dados.len() as u64);
         bloco(out, &pax_dados);
     }
-    let tam = if matches!(i.tipo, ARQUIVO) { i.dados.len() as u64 } else { 0 };
+    let tam = if matches!(i.tipo, ARQUIVO) {
+        i.dados.len() as u64
+    } else {
+        0
+    };
     cabecalho(out, i, tam);
     if tam > 0 {
         bloco(out, &i.dados);
@@ -221,7 +252,15 @@ mod testes {
     use super::*;
 
     fn item(caminho: &str, tipo: u8, mode: u32, dados: &[u8], alvo: &str) -> Item {
-        Item { caminho: caminho.into(), tipo, mode, uid: 1000, gid: 100, alvo: alvo.into(), dados: dados.to_vec() }
+        Item {
+            caminho: caminho.into(),
+            tipo,
+            mode,
+            uid: 1000,
+            gid: 100,
+            alvo: alvo.into(),
+            dados: dados.to_vec(),
+        }
     }
 
     #[test]

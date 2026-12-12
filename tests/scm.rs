@@ -6,7 +6,10 @@ use common::{describe, fixture, run_loader};
 
 #[test]
 fn passa_descritores_por_socket() {
-    for (nome, extra) in [("normal", None), ("sem-tramp", Some(("ELFO_NO_TRAMP", "1")))] {
+    for (nome, extra) in [
+        ("normal", None),
+        ("sem-tramp", Some(("ELFO_NO_TRAMP", "1"))),
+    ] {
         let raiz = std::env::temp_dir().join(format!("elfo-scm-{nome}-{}", std::process::id()));
         std::fs::create_dir_all(raiz.join("tmp")).expect("raiz de teste");
         let mut env = vec![("ELFO_ROOT", raiz.to_str().expect("caminho em UTF-8"))];

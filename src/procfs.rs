@@ -7,8 +7,8 @@
 //! Campos de `stat` que o loader não modela (pgrp, session, tty, falhas de página, tempos de
 //! filhos, sinais, etc.) saem em zero, como um processo sem essas informações.
 
-use crate::threads;
 use crate::files::{DT_DIR, DT_LNK, DT_REG};
+use crate::threads;
 use crate::{files, mm};
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};
@@ -149,8 +149,13 @@ pub fn lookup(guest: &str) -> Option<Entry> {
                 "version" => "#1 elfo".into(),
                 _ => return None,
             };
-            Some(Entry::File(format!("{texto}
-").into_bytes()))
+            Some(Entry::File(
+                format!(
+                    "{texto}
+"
+                )
+                .into_bytes(),
+            ))
         }
         ["self"] => Some(Entry::Dir(process_entries(true))),
         ["self", rest @ ..] => {

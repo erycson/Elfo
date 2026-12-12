@@ -484,7 +484,10 @@ impl RamNode {
         // SAFETY: o nó vive enquanto alguém o mantém em voo.
         let donos = &unsafe { &*(no as *const No) }.donos;
         // SAFETY: vetor de u32.
-        unsafe { donos.fatia::<u32>() }.iter().filter(|&&p| p != 0).count()
+        unsafe { donos.fatia::<u32>() }
+            .iter()
+            .filter(|&&p| p != 0)
+            .count()
     }
 
     /// Abre o arquivo do endereço `no` sem tirar o que o mantém (o `em_voo`).

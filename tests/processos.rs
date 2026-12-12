@@ -46,7 +46,10 @@ fn com_tmpfs_em_ram() {
 
 #[test]
 fn esperas() {
-    for (nome, extra) in [("espera-tramp", None), ("espera-veh", Some(("ELFO_NO_TRAMP", "1")))] {
+    for (nome, extra) in [
+        ("espera-tramp", None),
+        ("espera-veh", Some(("ELFO_NO_TRAMP", "1"))),
+    ] {
         let (raiz, programa) = raiz_com(fixture("musl/esperas"), nome, "esperas");
         let mut env = vec![("ELFO_ROOT", raiz.to_str().expect("caminho em UTF-8"))];
         env.extend(extra);

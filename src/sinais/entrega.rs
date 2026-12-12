@@ -344,7 +344,10 @@ fn monta(
     poe(uc + 224, fp);
     poe(uc + 296, mascara_antiga);
     for (i, v) in info.bytes().chunks_exact(8).enumerate() {
-        poe(si + 8 * i as u64, u64::from_le_bytes(v.try_into().expect("8 bytes")));
+        poe(
+            si + 8 * i as u64,
+            u64::from_le_bytes(v.try_into().expect("8 bytes")),
+        );
     }
     // SAFETY: FltSave tem os 512 bytes do formato fxsave.
     let estado = unsafe {

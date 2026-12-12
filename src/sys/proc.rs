@@ -8,14 +8,11 @@ use crate::procfs;
 use crate::threads;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::System::Performance::{
-    QueryPerformanceCounter, QueryPerformanceFrequency,
-};
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 const RLIMIT_NOFILE: u64 = 7;
 const RLIMIT_STACK: u64 = 3;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetProcessTimes,
-    GetThreadTimes,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetProcessTimes, GetThreadTimes,
 };
 
 const ARCH_SET_FS: u64 = 0x1002;

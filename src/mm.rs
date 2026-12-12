@@ -22,7 +22,6 @@ use crate::ram::RamNode;
 use crate::section::{self, Section};
 use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, EPERM};
 use crate::{files, rewrite, trace, veh};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -30,11 +29,13 @@ use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::os::windows::io::AsRawHandle;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use windows_sys::Win32::Foundation::{ERROR_USER_MAPPED_FILE, HANDLE};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_DECOMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
-    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualAlloc, VirtualFree,
+    MEM_COMMIT, MEM_DECOMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualAlloc, VirtualFree,
+    VirtualQuery,
 };
 
 pub const PAGE: u64 = 4096;
@@ -456,12 +457,7 @@ fn divide_view(st: &mut State, at: u64) -> Result<(), i64> {
 }
 
 fn divide_vma(st: &mut State, at: u64) {
-    let Some((&s, _)) = st
-        .vmas
-        .range(..at)
-        .next_back()
-        .filter(|(_, v)| v.end > at)
-    else {
+    let Some((&s, _)) = st.vmas.range(..at).next_back().filter(|(_, v)| v.end > at) else {
         return;
     };
     let v = st.vmas.get_mut(&s).expect("regiao registrada");
@@ -1698,7 +1694,10 @@ pub(crate) mod tests {
     pub(crate) static TRAVA: Mutex<()> = Mutex::new(());
 
     /// Prepara um diretório raiz próprio e a arena; apaga o diretório no fim.
-    struct Raiz(std::path::PathBuf, #[allow(dead_code)] MutexGuard<'static, ()>);
+    struct Raiz(
+        std::path::PathBuf,
+        #[allow(dead_code)] MutexGuard<'static, ()>,
+    );
 
     impl Raiz {
         fn new(nome: &str) -> Raiz {
@@ -2063,10 +2062,7 @@ pub(crate) mod tests {
             .find_map(|_| {
                 let a = section::reserva_placeholder(None, 4 * GRAN).unwrap();
                 // SAFETY: libera o placeholder reservado na linha acima.
-                assert_ne!(
-                    unsafe { VirtualFree(a as *mut c_void, 0, MEM_RELEASE) },
-                    0
-                );
+                assert_ne!(unsafe { VirtualFree(a as *mut c_void, 0, MEM_RELEASE) }, 0);
                 let p = a + GRAN + PAGE;
                 if mmap(p, PAGE, RW, anon, 0, 0) != p as i64 {
                     return None;

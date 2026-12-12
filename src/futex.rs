@@ -245,9 +245,8 @@ pub fn futex(addr: u64, op: u64, val: u64, prazo: u64, addr2: u64, val3: u64) ->
     // Prazo absoluto vira o que falta a partir de agora.
     let absoluto = |relogio_id: u64| {
         // SAFETY: timespec do convidado.
-        unsafe { le_prazo(prazo) }.map(|p| {
-            p.map(|fim| fim.saturating_sub(relogio(relogio_id).unwrap_or_default()))
-        })
+        unsafe { le_prazo(prazo) }
+            .map(|p| p.map(|fim| fim.saturating_sub(relogio(relogio_id).unwrap_or_default())))
     };
     let relogio_id = if op & RELOGIO_REAL != 0 { 0 } else { 1 };
     let dois = || valida(addr2);

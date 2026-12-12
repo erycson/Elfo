@@ -85,11 +85,7 @@ fn consulta(fds: u64, n: u64, prazo: Option<Duration>) -> i64 {
 /// poll(fds, nfds, timeout_ms).
 pub fn poll(fds: u64, n: u64, ms: u64) -> i64 {
     let ms = ms as i32;
-    consulta(
-        fds,
-        n,
-        (ms >= 0).then(|| Duration::from_millis(ms as u64)),
-    )
+    consulta(fds, n, (ms >= 0).then(|| Duration::from_millis(ms as u64)))
 }
 
 /// ppoll(fds, nfds, timespec, sigmask).

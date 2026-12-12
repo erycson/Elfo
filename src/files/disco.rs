@@ -1,5 +1,8 @@
-//! Metadados e operações de arquivo do disco pelo NTDLL. Links simbólicos usam o reparse
-//! `LX_SYMLINK` do WSL, que o NTFS guarda sem exigir privilégio. Permissões e dono ficam na
+//! Metadados e operações de arquivo do disco pelo NTDLL. Links simbólicos relativos, dentro do
+//! mesmo volume e com alvo existente, viram links nativos do Windows (o `readlink` devolve o
+//! texto do Linux); sem permissão do Windows para isso o convidado recebe `EPERM`. Os demais
+//! (absolutos, alvo ainda inexistente, volume diferente) usam o reparse `LX_SYMLINK` do WSL, que
+//! o NTFS guarda sem exigir privilégio. Permissões e dono ficam na
 //! tabela virtual (`permissoes`); os EA do WSL (`$LXMOD`, `$LXUID`, `$LXGID`) só são lidos,
 //! para arquivos que já os tinham.
 
@@ -26,6 +29,7 @@ const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const ATTR_DIRECTORY: u32 = 0x10;
 const ATTR_REPARSE: u32 = 0x400;
 const TAG_LX_SYMLINK: u32 = 0xA000_001D;
+const TAG_SYMLINK: u32 = 0xA000_000C;
 const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
 const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
@@ -120,7 +124,7 @@ fn le_stat(f: &File) -> io::Result<(Stat, u64, i64)> {
             FILE_STAT_LX_INFORMATION,
         )
     })?;
-    let link = s.atributos & ATTR_REPARSE != 0 && s.tag == TAG_LX_SYMLINK;
+    let link = s.atributos & ATTR_REPARSE != 0 && matches!(s.tag, TAG_LX_SYMLINK | TAG_SYMLINK);
     let dir = !link && s.atributos & ATTR_DIRECTORY != 0;
     let (tipo, perm) = if link {
         (super::meta::S_IFLNK, 0o777)
@@ -276,7 +280,10 @@ fn controle(f: &File, code: u32, entrada: &[u8], saida: &mut [u8]) -> io::Result
 }
 
 /// Cria um link simbólico que aponta para `alvo` (caminho do convidado, guardado como está).
-pub fn cria_link(path: &Path, alvo: &str) -> io::Result<()> {
+pub fn cria_link(path: &Path, alvo: &str, limite: &Path) -> io::Result<()> {
+    if cria_link_nativo(path, alvo, limite)? {
+        return Ok(());
+    }
     let f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -298,9 +305,87 @@ pub fn cria_link(path: &Path, alvo: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Texto do alvo (do convidado) como o link nativo do Windows o guarda.
+fn para_windows(alvo: &str) -> String {
+    alvo.split('/')
+        .map(super::nome_host)
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+fn do_windows(alvo: &str) -> String {
+    alvo.split('\\')
+        .map(super::nome_do_host)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Tenta o link nativo. `Ok(false)` quer dizer "na dúvida, não": o chamador usa o formato LX.
+/// `limite` é a pasta que o convidado enxerga como raiz (ou o volume), de onde o alvo não sai.
+fn cria_link_nativo(path: &Path, alvo: &str, limite: &Path) -> io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateSymbolicLinkW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+        SYMBOLIC_LINK_FLAG_DIRECTORY,
+    };
+    if alvo.is_empty() || alvo.starts_with('/') || do_windows(&para_windows(alvo)) != alvo {
+        return Ok(false);
+    }
+    let Some(pai) = path.parent() else {
+        return Ok(false);
+    };
+    let win = para_windows(alvo);
+    let destino = pai.join(&win);
+    let (Ok(real), Ok(pai_real), Ok(lim)) = (
+        std::fs::canonicalize(&destino),
+        std::fs::canonicalize(pai),
+        std::fs::canonicalize(limite),
+    ) else {
+        return Ok(false);
+    };
+    // O Windows resolve o alvo no ato da criação; fora do volume ou da raiz fica o formato LX.
+    if !real.starts_with(&lim) || real.components().next() != pai_real.components().next() {
+        return Ok(false);
+    }
+    let dir = real.is_dir();
+    let mut link: Vec<u16> = path.as_os_str().encode_wide().collect();
+    link.push(0);
+    let mut alvo_w: Vec<u16> = std::ffi::OsStr::new(&win).encode_wide().collect();
+    alvo_w.push(0);
+    let flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+        | if dir { SYMBOLIC_LINK_FLAG_DIRECTORY } else { 0 };
+    // SAFETY: as duas cadeias são UTF-16 terminadas em zero.
+    if unsafe { CreateSymbolicLinkW(link.as_ptr(), alvo_w.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(true)
+}
+
+/// Nome de impressão (o texto) de um link nativo: o `readlink` do Linux.
+fn le_link_nativo(buf: &[u8]) -> Option<String> {
+    let u16_em = |i: usize| {
+        buf.get(i..i + 2)
+            .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
+    };
+    // Cabeçalho de 8 bytes + deslocamentos/tamanhos de 4 campos + flags; o texto vem depois.
+    let (so, sl, po, pl) = (u16_em(8)?, u16_em(10)?, u16_em(12)?, u16_em(14)?);
+    let base = 20;
+    let (off, len) = if pl > 0 { (po, pl) } else { (so, sl) };
+    let bytes = buf.get(base + off..base + off + len)?;
+    let unidades: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let t = String::from_utf16_lossy(&unidades);
+    Some(do_windows(t.strip_prefix(r"\??\").unwrap_or(&t)))
+}
+
 fn le_link_handle(f: &File) -> io::Result<String> {
     let mut buf = vec![0u8; 16 << 10];
     let n = controle(f, FSCTL_GET_REPARSE_POINT, &[], &mut buf)?;
+    if n >= 20 && buf[0..4] == TAG_SYMLINK.to_le_bytes() {
+        return le_link_nativo(&buf[..n]).ok_or_else(|| io::ErrorKind::InvalidData.into());
+    }
     if n < 12 || buf[0..4] != TAG_LX_SYMLINK.to_le_bytes() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
