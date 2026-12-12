@@ -16,6 +16,7 @@ pub mod ops;
 pub mod passa;
 pub mod permissoes;
 mod pipe;
+pub mod sobre;
 pub mod soquete;
 pub mod travas;
 
@@ -342,7 +343,9 @@ fn pontos() -> Vec<(String, u8)> {
 
 fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
     let mut g = TABLE.lock().expect("mutex de arquivos envenenado");
-    f(g.as_mut().expect("files::init nao foi chamado"))
+    let t = g.as_mut().expect("files::init nao foi chamado");
+    sobre::entrada(t);
+    f(t)
 }
 
 fn nome_host(nome: &str) -> String {
@@ -372,6 +375,8 @@ pub fn resolve(root: &Path, guest: &str) -> Result<PathBuf, i64> {
         Some((v, resto)) => junta(v.host.clone(), &resto)?,
         None => junta(root.to_path_buf(), guest)?,
     };
+    // O arquivo novo que só existe na RAM precisa estar no disco antes de olhar o caminho.
+    sobre::antes(&out)?;
     // O que o cache de volume ainda não gravou precisa estar no disco antes de olhar o caminho.
     if let Err(c) = cache::antes_de_caminho(&out) {
         return Err(io_errno(&io::Error::from_raw_os_error(c)));
@@ -629,6 +634,9 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
         if let Some(key) = ram_key(t, guest) {
             return open_ram(t, &key, flags, perm, &mut fifo);
         }
+        if let Some(r) = sobre::abre(t, guest, flags, perm) {
+            return r;
+        }
         let path = match resolve(&t.root, guest) {
             Ok(p) => p,
             Err(e) => return e,
@@ -848,6 +856,8 @@ fn ram_read(node: &Node, pos: &Cursor, buf: &mut [u8]) -> i64 {
 /// Lista um diretório do disco com "." e ".." primeiro (como o Linux), depois por nome. Os
 /// pontos de montagem virtuais aparecem mesmo que não existam no disco.
 fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>> {
+    // Os arquivos novos que só existem na RAM precisam aparecer.
+    sobre::antes_dir(path).map_err(|_| io::Error::other("camada sobreposta"))?;
     let mut names = BTreeMap::new();
     for e in std::fs::read_dir(path)? {
         let e = e?;
@@ -1153,6 +1163,8 @@ pub fn no_filho() {
 /// `SCM_RIGHTS`: o próximo envio desta thread leva os descritores `fds`.
 pub fn anexa_descritores(fds: &[u64]) -> Result<(), i64> {
     with(|t| {
+        // O outro processo só alcança o que está no disco.
+        sobre::tudo_na_tabela(t);
         let entradas: Vec<&Fd> = fds
             .iter()
             .map(|&fd| {
@@ -1562,6 +1574,10 @@ fn trunca_fd(fd: u64, len: u64) -> i64 {
 
 /// fsync/fdatasync.
 pub fn fsync(fd: u64) -> i64 {
+    // Arquivo novo ainda só na RAM: o fsync é o pedido para gravá-lo.
+    if let Err(e) = sobre::garante(fd) {
+        return e;
+    }
     with_fd(fd, |entry| match entry {
         Fd::File {
             f,
@@ -1780,6 +1796,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
                 disco::stat_handle(f).map_or_else(|_| Onde::Caminho(name.clone()), Onde::Pronto)
             }
         },
+        Fd::Ram { node, .. } if sobre::eh(node) => Onde::Pronto(sobre::stat(node)),
         Fd::Ram { node, .. } => Onde::Pronto(node.meta.stat(node.size())),
         Fd::Mem { data, name, .. } => Onde::Pronto(Stat::simples(
             S_IFREG | 0o444,
@@ -2017,6 +2034,7 @@ pub enum MapSrc {
 /// Fonte de mapeamento para um descritor aberto. Arquivo do disco fica com um handle próprio, que
 /// vale depois do `close` (`shared && writable` exige acesso de escrita, como no Linux: EACCES).
 pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> {
+    sobre::garante(fd)?;
     let raiz = with(|t| t.root.clone());
     with_fd(fd, |entry| match entry {
         Fd::File {

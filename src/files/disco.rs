@@ -225,6 +225,17 @@ pub fn grava_modo(path: &Path, f: &File, modo: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Como `grava_modo`, e também o dono e o grupo: o arquivo vindo da camada sobreposta.
+pub fn grava_atributos(path: &Path, f: &File, modo: u32, uid: u32, gid: u32) -> io::Result<()> {
+    let (_, id, criacao) = le_stat(f)?;
+    let m = (modo != super::meta::S_IFREG | 0o755).then_some(modo);
+    let (u, g) = ((uid != 0).then_some(uid), (gid != 0).then_some(gid));
+    if m.is_some() || u.is_some() || g.is_some() {
+        permissoes::define(path, id, criacao, m, u, g);
+    }
+    Ok(())
+}
+
 /// chmod: guarda o modo completo (com o tipo, como o WSL).
 pub fn muda_modo(path: &Path, perm: u32) -> io::Result<()> {
     let f = abre_identidade(path)?;

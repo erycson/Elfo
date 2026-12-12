@@ -29,6 +29,9 @@ fn alvo_do_link(t: &Table, guest: &str) -> Option<String> {
             _ => None,
         };
     }
+    if super::sobre::de(guest).is_some() {
+        return None;
+    }
     let path = resolve(&t.root, guest).ok()?;
     disco::le_link(&path).ok()
 }
@@ -169,6 +172,9 @@ pub fn stat_guest(guest: &str) -> Result<Stat, i64> {
                 None => Err(-ENOENT),
             };
         }
+        if let Some(n) = super::sobre::de(guest) {
+            return Ok(super::sobre::stat(&n));
+        }
         let path = resolve(&t.root, guest)?;
         disco::stat(&path).map_err(|e| io_errno(&e))
     });
@@ -306,7 +312,13 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                         }
                     };
                 }
+                if !dir && super::sobre::remove(g) {
+                    return Ok(());
+                }
                 let p = resolve(&t.root, g)?;
+                if dir {
+                    super::sobre::antes_dir(&p)?;
+                }
                 let s = disco::stat(&p).map_err(|e| io_errno(&e))?;
                 if s.eh_dir() != dir {
                     return Err(if dir { -ENOTDIR } else { -EISDIR });
@@ -347,8 +359,12 @@ pub fn rename(
     let r = with(|t| match (ram_key(t, &origem), ram_key(t, &destino)) {
         (Some(a), Some(b)) => rename_ram(t, &a, &b, sem_substituir),
         (None, None) => {
+            if let Some(r) = super::sobre::renomeia(&origem, &destino, sem_substituir) {
+                return r;
+            }
             let a = resolve(&t.root, &origem)?;
             let b = resolve(&t.root, &destino)?;
+            super::sobre::antes_dir(&a)?;
             let sa = disco::stat(&a).map_err(|e| io_errno(&e))?;
             if let Ok(sb) = disco::stat(&b) {
                 if sem_substituir {

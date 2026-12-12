@@ -107,6 +107,8 @@ fn coerencia_com_leitura_stat_rename_truncate_e_fsync() {
 #[test]
 fn recupera_o_que_a_execucao_morta_nao_gravou() {
     let a = prepara("morte", "8MB");
+    // O arquivo já existe no disco: um novo, ainda só na RAM, se perderia com a morte.
+    fs::write(a.dados().join("z.bin"), "").unwrap();
     let o = a.roda(&["grava", "/dados/z.bin", "200", "mata"]);
     assert_ne!(o.status.code(), Some(0), "{}", describe(&o));
     // Morreu antes de drenar: o destino está incompleto.

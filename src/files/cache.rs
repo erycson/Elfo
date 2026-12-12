@@ -82,6 +82,34 @@ enum Log {
     Ram,
 }
 
+/// Outro objeto de arquivo para o mesmo arquivo: a posição é própria. Com a cópia do handle
+/// (`try_clone`) a posição seria dividida, e a gravação em lote (que a mexe no Windows) deslocaria
+/// o `read` e o `write` do convidado. O handle que só acrescenta não depende de posição.
+fn reabre(f: &File, append: bool) -> io::Result<File> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_APPEND_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        ReOpenFile,
+    };
+    if append {
+        return f.try_clone();
+    }
+    // SAFETY: o handle é válido enquanto `f` existir; o resultado é um handle novo, só nosso.
+    let h = unsafe {
+        ReOpenFile(
+            f.as_raw_handle(),
+            FILE_WRITE_DATA | FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if h as isize == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: handle recém-criado que ninguém mais tem.
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(h) }))
+}
+
 /// Dados pendentes de um arquivo do host.
 struct Arq {
     h: File,
@@ -398,6 +426,7 @@ impl Cache {
                     loop {
                         std::thread::sleep(Duration::from_millis(50));
                         let Some(c) = fraco.upgrade() else { return };
+                        super::sobre::tique();
                         if c.desligado.load(Ordering::Relaxed) {
                             continue;
                         }
@@ -411,6 +440,11 @@ impl Cache {
                 .map_err(|e| format!("cache: {e}"))?;
         }
         Ok(c)
+    }
+
+    /// Bytes pendentes a partir dos quais o cache grava.
+    pub fn limite(&self) -> u64 {
+        self.trava().limite
     }
 
     fn trava(&self) -> std::sync::MutexGuard<'_, Estado> {
@@ -448,7 +482,7 @@ impl Cache {
             e.arqs.insert(
                 k.clone(),
                 Arq {
-                    h: f.try_clone()?,
+                    h: reabre(f, append)?,
                     append,
                     eof,
                     ext: BTreeMap::new(),
