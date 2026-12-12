@@ -13,7 +13,7 @@ pub const VAR_ID: &str = "ELFO_ID";
 /// container's own temp folder; `temp_dir()` there is the package one).
 pub const VAR_CTL: &str = "ELFO_CTL";
 
-fn ctl_dir() -> PathBuf {
+pub fn ctl_dir() -> PathBuf {
     std::env::var_os(VAR_CTL).map_or_else(std::env::temp_dir, PathBuf::from)
 }
 

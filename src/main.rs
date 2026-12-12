@@ -30,6 +30,7 @@ mod project;
 mod ram;
 mod registry;
 mod regs;
+mod requests;
 mod rewrite;
 mod sandbox;
 mod section;
@@ -160,6 +161,11 @@ fn engine_command(program: &str, a: &[String]) -> Option<i32> {
         (p, _) => (p, a),
     };
     Some(match program {
+        "exec" => engine::exec(a),
+        "attach" => engine::attach(a),
+        "diff" => engine::diff(a),
+        "export" => engine::export(a),
+        "cp" => engine::cp(a),
         "create" => engine::create(a),
         "start" => engine::start(a),
         "stop" => engine::stop(a),

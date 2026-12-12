@@ -121,3 +121,80 @@ fn detached_lifecycle_logs_kill_restart() {
     assert!(elfo(&home, &["rm", "-f", "d"]).status.success());
     assert!(!text(&elfo(&home, &["ps", "-a"])).contains(" d"));
 }
+
+#[test]
+fn exec_cp_diff_and_export() {
+    let (home, ctx) = (folder("home-eng3"), folder("ctx-eng3"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "x",
+            "bb",
+            "sh",
+            "-c",
+            "/bin/busybox mkdir /tmp; echo hi > /tmp/a; /bin/busybox sleep 60",
+        ],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let mut ready = false;
+    for _ in 0..40 {
+        let o = elfo(&home, &["exec", "x", "/bin/busybox", "cat", "/tmp/a"]);
+        if text(&o).contains("hi") {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(ready, "exec never saw the file the container wrote");
+    // exit code and environment of the command
+    let o = elfo(
+        &home,
+        &[
+            "exec",
+            "-e",
+            "K=7",
+            "x",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            "echo k=$K; exit 5",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(5), "{}", describe(&o));
+    assert!(text(&o).contains("k=7"));
+    // diff
+    let d = text(&elfo(&home, &["diff", "x"]));
+    assert!(d.contains("A /tmp/a"), "{d}");
+    // cp both ways
+    let host = ctx.join("up.txt");
+    std::fs::write(&host, "from-host").expect("write");
+    let o = elfo(
+        &home,
+        &["cp", host.to_str().expect("utf8"), "x:/tmp/up.txt"],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["exec", "x", "/bin/busybox", "cat", "/tmp/up.txt"]);
+    assert_eq!(text(&o).trim(), "from-host");
+    let out = ctx.join("down");
+    let o = elfo(&home, &["cp", "x:/tmp", out.to_str().expect("utf8")]);
+    assert!(o.status.success(), "{}", describe(&o));
+    assert_eq!(
+        std::fs::read_to_string(out.join("a"))
+            .expect("copied")
+            .trim(),
+        "hi"
+    );
+    // export is a tar with the file
+    let o = elfo(&home, &["export", "x"]);
+    assert!(
+        o.stdout.windows(5).any(|w| w == b"tmp/a"),
+        "export has no /tmp/a"
+    );
+    assert!(elfo(&home, &["rm", "-f", "x"]).status.success());
+}

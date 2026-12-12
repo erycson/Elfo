@@ -44,6 +44,23 @@ pub fn new_ino() -> u64 {
     u64::from(std::process::id()) << 32 | NUMBER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Puts a host file in a free descriptor as the end of a pipe (the control thread hands the output of
+/// a `docker exec` to the child this way). Returns the descriptor.
+pub fn adopt(f: File, write: bool) -> i64 {
+    let ino = new_ino();
+    with(|t| {
+        install(
+            &mut t.fds,
+            Fd::Pipe {
+                f: Arc::new(f),
+                write,
+                without_wait: Arc::new(AtomicBool::new(false)),
+                ino,
+            },
+        )
+    })
+}
+
 /// pipe2: returns (read descriptor, write descriptor).
 pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
     if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {

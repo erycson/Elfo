@@ -176,7 +176,14 @@ static PENDING: Mutex<Option<(Health, Vec<String>, bool)>> = Mutex::new(None);
 
 /// Holds the container's test and environment; `start` turns it on when the program starts.
 /// `kill_when_unhealthy`: there is a restart policy to bring the container back.
-pub fn prepare(health: Option<Health>, envp: &[String], kill_when_unhealthy: bool) {
+pub fn prepare(
+    health: Option<Health>,
+    envp: &[String],
+    kill_when_unhealthy: bool,
+    workdir: &str,
+    user: &str,
+) {
+    crate::requests::remember(envp, workdir, user);
     *PENDING.lock().expect("health mutex poisoned") =
         health.map(|s| (s, envp.to_vec(), kill_when_unhealthy));
 }
@@ -207,6 +214,7 @@ fn control() {
         if let Some(signal) = crate::status::take_signal() {
             signal_all(signal);
         }
+        crate::requests::poll();
     }
 }
 

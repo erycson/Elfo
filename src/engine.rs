@@ -66,6 +66,20 @@ pub fn split_flags(args: &[String], with_value: &[&str]) -> (Flags, Vec<String>)
             if with_value.contains(&k.as_str()) {
                 let v = inline.or_else(|| it.next().cloned());
                 flags.push((k, v));
+            } else if !a.starts_with("--")
+                && a.len() > 2
+                && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+            {
+                // `-aq`: each letter is an option; the last one may take the value.
+                let letters: Vec<char> = a[1..].chars().collect();
+                for (j, ch) in letters.iter().enumerate() {
+                    let f = format!("-{ch}");
+                    if j + 1 == letters.len() && with_value.contains(&f.as_str()) {
+                        flags.push((f, it.next().cloned()));
+                    } else {
+                        flags.push((f, None));
+                    }
+                }
             } else {
                 flags.push((k, None));
             }
@@ -1065,4 +1079,477 @@ pub fn prune() -> i32 {
     }
     eprintln!("Total removed containers: {removed}");
     0
+}
+
+// ---- requests to a running container: exec, cp, diff, export ------------------------------
+
+/// Like `split_flags`, but the first operand ends the options (`exec c sh -c ...`): everything after
+/// it belongs to the command. Grouped short flags (`-it`) are taken apart.
+pub fn split_leading(args: &[String], with_value: &[&str]) -> (Flags, Vec<String>) {
+    let mut flags = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if !(a.starts_with('-') && a.len() > 1) {
+            break;
+        }
+        i += 1;
+        let (k, inline) = match a.split_once('=') {
+            Some((k, v)) if a.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (a.clone(), None),
+        };
+        if with_value.contains(&k.as_str()) {
+            let v = inline.or_else(|| {
+                i += 1;
+                args.get(i - 1).cloned()
+            });
+            flags.push((k, v));
+        } else if !a.starts_with("--") && a.len() > 2 {
+            // `-it`: each letter is a flag, the last one may take the value.
+            let letters: Vec<char> = a[1..].chars().collect();
+            for (j, ch) in letters.iter().enumerate() {
+                let f = format!("-{ch}");
+                if j + 1 == letters.len() && with_value.contains(&f.as_str()) {
+                    flags.push((f, args.get(i).cloned()));
+                    i += 1;
+                } else {
+                    flags.push((f, None));
+                }
+            }
+        } else {
+            flags.push((k, None));
+        }
+    }
+    (flags, args[i..].to_vec())
+}
+
+fn vals(flags: &Flags, names: &[&str]) -> Vec<String> {
+    flags
+        .iter()
+        .filter(|(k, _)| names.contains(&k.as_str()))
+        .filter_map(|(_, v)| v.clone())
+        .collect()
+}
+
+/// A request in flight: the files the container answers in.
+struct Pending {
+    base: PathBuf,
+    pid: u32,
+    name: String,
+}
+
+impl Pending {
+    fn path(&self, ext: &str) -> PathBuf {
+        self.base.with_extension(ext)
+    }
+
+    fn code(&self) -> Option<i32> {
+        std::fs::read_to_string(self.path("exit"))
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+    }
+
+    fn clean(&self) {
+        for e in ["out", "err", "exit", "in", "req", "run", "tmp"] {
+            let _ = std::fs::remove_file(self.path(e));
+        }
+    }
+}
+
+/// Sends a request to the running container `name` (`input` goes in first, for `-i` and `cp`).
+fn ask(name: &str, req: serde_json::Value, input: Option<&[u8]>) -> Result<Pending, String> {
+    let pid = c::running(name).ok_or_else(|| format!("container {name} is not running"))?;
+    let dir = status::get(pid, "ctl_dir")
+        .map(PathBuf::from)
+        .ok_or("the container has no control channel")?;
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let base = dir.join(format!("elfo-op-{pid}-{n}"));
+    let p = Pending {
+        base,
+        pid,
+        name: name.to_string(),
+    };
+    if let Some(d) = input {
+        std::fs::write(p.path("in"), d).map_err(|e| e.to_string())?;
+    }
+    let tmp = p.path("tmp");
+    std::fs::write(&tmp, req.to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, p.path("req")).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+/// Streams the answer to our stdout/stderr until the container says it is done. `capture`: the
+/// standard output is not shown, it is returned.
+fn finish(p: &Pending, capture: bool) -> (i32, Vec<u8>) {
+    catch_ctrl_c();
+    let (mut oo, mut eo) = (0u64, 0u64);
+    let mut kept = Vec::new();
+    let mut drain = |kept: &mut Vec<u8>| {
+        for (ext, off, is_out) in [("out", &mut oo, true), ("err", &mut eo, false)] {
+            if let Ok(mut f) = File::open(p.path(ext))
+                && f.seek(SeekFrom::Start(*off)).is_ok()
+            {
+                let mut buf = Vec::new();
+                if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    *off += buf.len() as u64;
+                    if is_out {
+                        if capture {
+                            kept.extend_from_slice(&buf);
+                        } else {
+                            let _ = std::io::stdout().write_all(&buf);
+                            let _ = std::io::stdout().flush();
+                        }
+                    } else {
+                        let _ = std::io::stderr().write_all(&buf);
+                    }
+                }
+            }
+        }
+    };
+    let code = loop {
+        if let Some(code) = p.code() {
+            drain(&mut kept);
+            break code;
+        }
+        drain(&mut kept);
+        if c::running(&p.name) != Some(p.pid) {
+            break 137;
+        }
+        if interrupted() {
+            break 130;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    p.clean();
+    (code, kept)
+}
+
+pub fn exec(args: &[String]) -> i32 {
+    let with = [
+        "-e",
+        "--env",
+        "-w",
+        "--workdir",
+        "-u",
+        "--user",
+        "--env-file",
+        "--detach-keys",
+    ];
+    let (flags, rest) = split_leading(args, &with);
+    if let Err(e) = unknown(
+        &flags,
+        &[
+            "-d",
+            "--detach",
+            "-e",
+            "--env",
+            "-w",
+            "--workdir",
+            "-u",
+            "--user",
+            "-i",
+            "--interactive",
+            "-t",
+            "--tty",
+            "--env-file",
+            "--privileged",
+            "--detach-keys",
+        ],
+    ) {
+        return fail(e);
+    }
+    let [name, command @ ..] = rest.as_slice() else {
+        return fail("exec needs a container and a command");
+    };
+    if command.is_empty() {
+        return fail("exec needs a command");
+    }
+    let name = match target(name) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    let mut env = vals(&flags, &["-e", "--env"]);
+    for f in vals(&flags, &["--env-file"]) {
+        match std::fs::read_to_string(&f) {
+            Ok(t) => env.extend(
+                crate::compose::parse_env_file(&t)
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}")),
+            ),
+            Err(e) => return fail(format!("{f}: {e}")),
+        }
+    }
+    let detach = has(&flags, &["-d", "--detach"]);
+    let stdin_data = if has(&flags, &["-i", "--interactive"]) && !detach {
+        let mut d = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut d);
+        Some(d)
+    } else {
+        None
+    };
+    let req = json!({
+        "kind": "exec",
+        "argv": command,
+        "env": env,
+        "workdir": val(&flags, &["-w", "--workdir"]).unwrap_or(""),
+        "user": val(&flags, &["-u", "--user"]).unwrap_or(""),
+        "stdin": stdin_data.is_some(),
+        "detach": detach,
+    });
+    let p = match ask(&name, req, stdin_data.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    if detach {
+        return 0;
+    }
+    finish(&p, false).0
+}
+
+pub fn diff(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &[]);
+    if let Err(e) = unknown(&flags, &[]) {
+        return fail(e);
+    }
+    let [name] = names.as_slice() else {
+        return fail("diff needs a container");
+    };
+    let name = match target(name) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    match ask(&name, json!({"kind": "diff"}), None) {
+        Ok(p) => {
+            let (code, out) = finish(&p, true);
+            print!("{}", String::from_utf8_lossy(&out));
+            code
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// The flat file system of a running container, as a tar.
+fn dump_of(name: &str) -> Result<Vec<u8>, String> {
+    let p = ask(name, json!({"kind": "dump"}), None)?;
+    let (code, out) = finish(&p, true);
+    if code == 0 {
+        Ok(out)
+    } else {
+        Err(format!("could not read the file system of {name}"))
+    }
+}
+
+pub fn export(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &["-o", "--output"]);
+    if let Err(e) = unknown(&flags, &["-o", "--output"]) {
+        return fail(e);
+    }
+    let [name] = names.as_slice() else {
+        return fail("export needs a container");
+    };
+    let r = target(name).and_then(|n| dump_of(&n));
+    match r {
+        Ok(tar) => match val(&flags, &["-o", "--output"]) {
+            Some(f) => std::fs::write(f, tar).map_or_else(|e| fail(format!("{f}: {e}")), |()| 0),
+            None => std::io::stdout().write_all(&tar).map_or(1, |()| 0),
+        },
+        Err(e) => fail(e),
+    }
+}
+
+fn host_tar(path: &std::path::Path, name: &str, w: &mut crate::tar::Writer) -> std::io::Result<()> {
+    use crate::tar::{DIR, FILE, Item};
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        if !name.is_empty() {
+            w.write(&Item {
+                path: format!("{name}/"),
+                kind: DIR,
+                mode: 0o755,
+                ..Item::default()
+            });
+        }
+        for e in std::fs::read_dir(path)? {
+            let e = e?;
+            let n = e.file_name().to_string_lossy().to_string();
+            let child = if name.is_empty() {
+                n
+            } else {
+                format!("{name}/{n}")
+            };
+            host_tar(&e.path(), &child, w)?;
+        }
+    } else {
+        w.write(&Item {
+            path: name.to_string(),
+            kind: FILE,
+            mode: if meta.permissions().readonly() {
+                0o444
+            } else {
+                0o644
+            },
+            data: std::fs::read(path)?,
+            ..Item::default()
+        });
+    }
+    Ok(())
+}
+
+/// Unpacks tar `items` at `dest` on the host (an existing folder: inside it; otherwise `dest` is the
+/// new name of the root).
+fn unpack_host(items: &[crate::tar::Item], dest: &std::path::Path) -> Result<(), String> {
+    let into = dest.is_dir();
+    let root = items
+        .first()
+        .map(|i| {
+            i.path
+                .trim_end_matches('/')
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
+        .unwrap_or_default();
+    for it in items {
+        let rel = it.path.trim_end_matches('/');
+        let target = if into {
+            dest.join(rel)
+        } else {
+            match rel.strip_prefix(root.as_str()) {
+                Some(rest) => dest.join(rest.trim_start_matches('/')),
+                None => dest.join(rel),
+            }
+        };
+        let e = |x: std::io::Error| format!("{}: {x}", target.display());
+        match it.kind {
+            crate::tar::DIR => std::fs::create_dir_all(&target).map_err(e)?,
+            crate::tar::LINK => {
+                // A symbolic link on Windows needs a privilege most users lack: keep the target text.
+                if let Some(p) = target.parent() {
+                    std::fs::create_dir_all(p).map_err(e)?;
+                }
+                let _ = std::fs::remove_file(&target);
+                if std::os::windows::fs::symlink_file(&it.target, &target).is_err() {
+                    std::fs::write(&target, it.target.as_bytes()).map_err(e)?;
+                }
+            }
+            _ => {
+                if let Some(p) = target.parent() {
+                    std::fs::create_dir_all(p).map_err(e)?;
+                }
+                std::fs::write(&target, &it.data).map_err(e)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn cp(args: &[String]) -> i32 {
+    let (flags, ops) = split_flags(args, &[]);
+    if let Err(e) = unknown(
+        &flags,
+        &["-a", "--archive", "-L", "--follow-link", "-q", "--quiet"],
+    ) {
+        return fail(e);
+    }
+    let [src, dst] = ops.as_slice() else {
+        return fail("cp needs a source and a destination");
+    };
+    // `name:path`, but `C:\dir` is a host path.
+    let split = |s: &str| -> Option<(String, String)> {
+        let (n, p) = s.split_once(':')?;
+        (!n.contains(['/', '\\']) && (n.len() > 1 || c::resolve(n).is_some()))
+            .then(|| (n.to_string(), p.to_string()))
+    };
+    match (split(src), split(dst)) {
+        (Some(_), Some(_)) => fail("copying between containers is not supported"),
+        (None, None) => fail("one of the two sides must be CONTAINER:PATH"),
+        (Some((n, p)), None) => {
+            let name = match target(&n) {
+                Ok(n) => n,
+                Err(e) => return fail(e),
+            };
+            let req = json!({"kind": "cp-out", "path": p});
+            let tar = match ask(&name, req, None) {
+                Ok(pd) => {
+                    let (code, out) = finish(&pd, true);
+                    if code != 0 {
+                        return code;
+                    }
+                    out
+                }
+                Err(e) => return fail(e),
+            };
+            if dst == "-" {
+                return std::io::stdout().write_all(&tar).map_or(1, |()| 0);
+            }
+            match crate::tar::read(&tar).and_then(|i| unpack_host(&i, std::path::Path::new(dst))) {
+                Ok(()) => 0,
+                Err(e) => fail(e),
+            }
+        }
+        (None, Some((n, p))) => {
+            let name = match target(&n) {
+                Ok(n) => n,
+                Err(e) => return fail(e),
+            };
+            let mut w = crate::tar::Writer::default();
+            let (root, label) = if src == "-" {
+                (None, String::new())
+            } else {
+                let path = std::path::Path::new(src.as_str());
+                let contents = src.ends_with("/.") || src.ends_with("\\.");
+                let trimmed = src.trim_end_matches(['.', '/', '\\']);
+                let path = if contents {
+                    std::path::Path::new(trimmed)
+                } else {
+                    path
+                };
+                let label = if contents {
+                    String::new()
+                } else {
+                    path.file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                };
+                (Some(path.to_path_buf()), label)
+            };
+            let bytes = match root {
+                Some(path) => {
+                    if let Err(e) = host_tar(&path, &label, &mut w) {
+                        return fail(format!("{src}: {e}"));
+                    }
+                    w.close()
+                }
+                None => {
+                    let mut d = Vec::new();
+                    let _ = std::io::stdin().read_to_end(&mut d);
+                    d
+                }
+            };
+            let req = json!({"kind": "cp-in", "path": p, "name": label});
+            match ask(&name, req, Some(&bytes)) {
+                Ok(pd) => finish(&pd, false).0,
+                Err(e) => fail(e),
+            }
+        }
+    }
+}
+
+/// `docker attach`: the output of the container until it ends (there is no terminal to attach to).
+pub fn attach(args: &[String]) -> i32 {
+    let (flags, names) = split_flags(args, &["--detach-keys"]);
+    if let Err(e) = unknown(&flags, &["--no-stdin", "--sig-proxy", "--detach-keys"]) {
+        return fail(e);
+    }
+    let [name] = names.as_slice() else {
+        return fail("attach needs a container");
+    };
+    match target(name) {
+        Ok(n) if c::running(&n).is_some() => follow_until_exit(&n),
+        Ok(n) => fail(format!("container {n} is not running")),
+        Err(e) => fail(e),
+    }
 }

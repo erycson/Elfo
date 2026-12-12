@@ -1,0 +1,453 @@
+//! Requests that reach a running container from outside: `exec`, `cp`, `diff`, `export`, `commit`.
+//! The guest's files and processes live in the memory of the container, so only the container can serve
+//! them. The caller leaves `elfo-op-<id>-<n>.req` (JSON) in the control folder; the control thread picks it
+//! up and answers in `.out`, `.err` and, last, `.exit`.
+
+use crate::files::{self, ops};
+use crate::{process, status, tar};
+use serde_json::Value;
+use std::fs::OpenOptions;
+use std::path::Path;
+use std::sync::Mutex;
+
+struct Env {
+    envp: Vec<String>,
+    workdir: String,
+    user: String,
+}
+
+static ENV: Mutex<Option<Env>> = Mutex::new(None);
+
+/// What a new process of the container starts with (environment, working directory, user).
+pub fn remember(envp: &[String], workdir: &str, user: &str) {
+    *ENV.lock().expect("requests mutex poisoned") = Some(Env {
+        envp: envp.to_vec(),
+        workdir: workdir.to_string(),
+        user: user.to_string(),
+    });
+}
+
+const O_WRONLY_CREATE_TRUNC: u64 = 1 | 0o100 | 0o1000;
+const O_DIRECTORY: u64 = 0o200000;
+
+/// Called by the control thread: starts a thread for each new request.
+pub fn poll() {
+    let Some(id) = status::current_id() else {
+        return;
+    };
+    let dir = status::ctl_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let prefix = format!("elfo-op-{id}-");
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(n) = name
+            .strip_prefix(&prefix)
+            .and_then(|n| n.strip_suffix(".req"))
+        else {
+            continue;
+        };
+        let base = dir.join(format!("{prefix}{n}"));
+        let run = base.with_extension("run");
+        if std::fs::rename(e.path(), &run).is_err() {
+            continue;
+        }
+        let _ = std::thread::Builder::new()
+            .name("request".into())
+            .stack_size(256 << 10)
+            .spawn(move || handle(&base, &run));
+    }
+}
+
+fn handle(base: &Path, run: &Path) {
+    let req: Value = std::fs::read_to_string(run)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+    let _ = std::fs::remove_file(run);
+    let out = base.with_extension("out");
+    let err = base.with_extension("err");
+    let code = match req["kind"].as_str().unwrap_or("") {
+        "exec" => exec(&req, base),
+        "cp-out" => cp_out(&req, &out, &err),
+        "cp-in" => cp_in(&req, base, &err),
+        "diff" => diff(&out),
+        "dump" => dump(&out),
+        k => fail(&err, &format!("unknown request: {k}")),
+    };
+    let tmp = base.with_extension("tmp");
+    if std::fs::write(&tmp, code.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, base.with_extension("exit"));
+    }
+}
+
+fn fail(err: &Path, msg: &str) -> i32 {
+    let _ = std::fs::write(err, format!("{msg}\n"));
+    1
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn diff(out: &Path) -> i32 {
+    let text: String = files::changes()
+        .into_iter()
+        .map(|(k, p)| format!("{k} {p}\n"))
+        .collect();
+    std::fs::write(out, text).map_or(1, |()| 0)
+}
+
+fn dump(out: &Path) -> i32 {
+    let layer = crate::image::layer_of(&files::dump());
+    std::fs::write(out, layer).map_or(1, |()| 0)
+}
+
+// ---- exec ----
+
+fn exec(req: &Value, base: &Path) -> i32 {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    let (envp, workdir, user) = {
+        let g = ENV.lock().expect("requests mutex poisoned");
+        match g.as_ref() {
+            Some(e) => (e.envp.clone(), e.workdir.clone(), e.user.clone()),
+            None => (Vec::new(), String::new(), String::new()),
+        }
+    };
+    let argv = strings(&req["argv"]);
+    if argv.is_empty() {
+        return fail(&base.with_extension("err"), "exec: no command");
+    }
+    let mut envp = envp;
+    for kv in strings(&req["env"]) {
+        let key = kv.split('=').next().unwrap_or("").to_string();
+        if kv.contains('=') {
+            envp.retain(|e| e.split('=').next() != Some(key.as_str()));
+            envp.push(kv);
+        } else if let Some(v) = std::env::var_os(&key) {
+            envp.push(format!("{key}={}", v.to_string_lossy()));
+        }
+    }
+    let workdir = req["workdir"]
+        .as_str()
+        .filter(|w| !w.is_empty())
+        .map_or(workdir, str::to_string);
+    let user = req["user"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .map_or(user, str::to_string);
+    let open = |ext: &str| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(base.with_extension(ext))
+    };
+    let (Ok(o), Ok(e)) = (open("out"), open("err")) else {
+        return 1;
+    };
+    let (out_fd, err_fd) = (files::adopt(o, true), files::adopt(e, true));
+    let stdin = if req["stdin"].as_bool().unwrap_or(false) {
+        files::create_pipe(0).ok()
+    } else {
+        None
+    };
+    let mut h: HANDLE = std::ptr::null_mut();
+    let pid = process::clone_hidden(&mut h);
+    if pid == 0 {
+        child(&argv, &envp, &workdir, &user, stdin, out_fd, err_fd);
+    }
+    if pid < 0 {
+        files::close(out_fd as u64);
+        files::close(err_fd as u64);
+        return fail(
+            &base.with_extension("err"),
+            "exec: could not start the process",
+        );
+    }
+    files::close(out_fd as u64);
+    files::close(err_fd as u64);
+    if let Some((r, w)) = stdin {
+        files::close(r);
+        let data = std::fs::read(base.with_extension("in")).unwrap_or_default();
+        let mut off = 0;
+        while off < data.len() {
+            let n = files::write(w, &data[off..]);
+            if n <= 0 {
+                break;
+            }
+            off += n as usize;
+        }
+        files::close(w);
+        let _ = std::fs::remove_file(base.with_extension("in"));
+    }
+    // SAFETY: handle of the child returned by the fork, only used by this thread.
+    let code = unsafe {
+        WaitForSingleObject(h, INFINITE);
+        let mut code = 1;
+        GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+        process::guest_exit_code(code)
+    };
+    if req["detach"].as_bool().unwrap_or(false) {
+        for x in ["out", "err", "exit"] {
+            let _ = std::fs::remove_file(base.with_extension(x));
+        }
+    }
+    code
+}
+
+fn child(
+    argv: &[String],
+    envp: &[String],
+    workdir: &str,
+    user: &str,
+    stdin: Option<(u64, u64)>,
+    out: i64,
+    err: i64,
+) -> ! {
+    crate::threads::register_main();
+    match stdin {
+        Some((r, w)) => {
+            files::dup2(r, 0);
+            files::close(r);
+            // The write end stays with the parent: otherwise the child never sees the end of the input.
+            files::close(w);
+        }
+        None => {
+            if let Ok(null) = u64::try_from(files::open_at(ops::AT_FDCWD, "/dev/null", 2, 0)) {
+                files::dup2(null, 0);
+                files::close(null);
+            }
+        }
+    }
+    files::dup2(out as u64, 1);
+    files::dup2(err as u64, 2);
+    files::close(out as u64);
+    files::close(err as u64);
+    let say = |m: String| {
+        files::write(2, format!("{m}\n").as_bytes());
+        process::exit(126)
+    };
+    if let Err(e) = crate::cred::define_user(user) {
+        say(format!("exec: {e}"));
+    }
+    if !workdir.is_empty()
+        && let Err(e) = ops::chdir(workdir)
+    {
+        say(format!("exec: workdir {workdir}: errno {}", -e));
+    }
+    let program = crate::loader::find_program(&argv[0], envp).and_then(|path| {
+        let mut a = argv.to_vec();
+        a[0].clone_from(&path);
+        crate::exec::program(path, a, envp.to_vec())
+            .map_err(|e| format!("could not run {}: errno {}", argv[0], -e))
+    });
+    match program {
+        Ok(p) => crate::loader::replace(p),
+        Err(e) => {
+            files::write(2, format!("exec: {e}\n").as_bytes());
+            process::exit(127)
+        }
+    }
+}
+
+// ---- cp ----
+
+/// Entries of a guest directory.
+fn list(path: &str) -> Vec<String> {
+    let fd = files::open_at(ops::AT_FDCWD, path, O_DIRECTORY, 0);
+    if fd < 0 {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    let mut buf = vec![0u8; 16 << 10];
+    loop {
+        let n = files::getdents64(fd as u64, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off < n as usize {
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            let raw = &buf[off + 19..off + reclen];
+            let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            let name = String::from_utf8_lossy(&raw[..end]).to_string();
+            if name != "." && name != ".." {
+                names.push(name);
+            }
+            off += reclen;
+        }
+    }
+    files::close(fd as u64);
+    names
+}
+
+fn walk(path: &str, name: &str, w: &mut tar::Writer) -> Result<(), String> {
+    let st =
+        ops::stat_at(ops::AT_FDCWD, path, false).map_err(|e| format!("{path}: errno {}", -e))?;
+    let mode = st.mode & 0o7777;
+    match st.mode & files::S_IFMT {
+        files::S_IFDIR => {
+            w.write(&tar::Item {
+                path: format!("{name}/"),
+                kind: tar::DIR,
+                mode,
+                uid: st.uid,
+                gid: st.gid,
+                ..tar::Item::default()
+            });
+            for n in list(path) {
+                walk(
+                    &format!("{}/{n}", path.trim_end_matches('/')),
+                    &format!("{name}/{n}"),
+                    w,
+                )?;
+            }
+        }
+        files::S_IFLNK => {
+            let target =
+                ops::readlink(ops::AT_FDCWD, path).map_err(|e| format!("{path}: errno {}", -e))?;
+            w.write(&tar::Item {
+                path: name.to_string(),
+                kind: tar::LINK,
+                mode,
+                uid: st.uid,
+                gid: st.gid,
+                target,
+                data: Vec::new(),
+            });
+        }
+        _ => {
+            let data = files::read_everything(ops::AT_FDCWD, path)
+                .map_err(|e| format!("{path}: errno {}", -e))?;
+            w.write(&tar::Item {
+                path: name.to_string(),
+                kind: tar::FILE,
+                mode,
+                uid: st.uid,
+                gid: st.gid,
+                data,
+                ..tar::Item::default()
+            });
+        }
+    }
+    Ok(())
+}
+
+fn cp_out(req: &Value, out: &Path, err: &Path) -> i32 {
+    let path = req["path"].as_str().unwrap_or("/");
+    let trimmed = path.trim_end_matches('/');
+    let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
+    // `dir/.` copies the contents, as Docker does: the name of the root is then empty.
+    let (path, root) = match trimmed.strip_suffix("/.") {
+        Some(p) => (p.to_string(), String::new()),
+        None => (
+            trimmed.to_string(),
+            trimmed.rsplit('/').next().unwrap_or("").to_string(),
+        ),
+    };
+    let mut w = tar::Writer::default();
+    let r = if root.is_empty() {
+        let dir = if path.is_empty() { "/" } else { &path };
+        list(dir)
+            .into_iter()
+            .try_for_each(|n| walk(&format!("{}/{n}", dir.trim_end_matches('/')), &n, &mut w))
+    } else {
+        walk(&path, &root, &mut w)
+    };
+    match r {
+        Ok(()) => std::fs::write(out, w.close()).map_or(1, |()| 0),
+        Err(e) => fail(
+            err,
+            &format!("Could not find the file {path} in container: {e}"),
+        ),
+    }
+}
+
+fn make_dirs(path: &str) {
+    let mut cur = String::new();
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        cur.push('/');
+        cur.push_str(part);
+        let _ = ops::mkdir(ops::AT_FDCWD, &cur, 0o755);
+    }
+}
+
+fn cp_in(req: &Value, base: &Path, err: &Path) -> i32 {
+    let dest = req["path"].as_str().unwrap_or("/");
+    let src_name = req["name"].as_str().unwrap_or("");
+    let Ok(bytes) = std::fs::read(base.with_extension("in")) else {
+        return fail(err, "no data to copy");
+    };
+    let _ = std::fs::remove_file(base.with_extension("in"));
+    let items = match tar::read(&bytes) {
+        Ok(i) => i,
+        Err(e) => return fail(err, &e),
+    };
+    let dest_is_dir = ops::stat_at(ops::AT_FDCWD, dest, true).is_ok_and(|s| s.is_dir());
+    // Where the root of the copy lands: inside an existing directory, or under the new name.
+    let (parent, new_root) = if dest_is_dir || src_name.is_empty() {
+        (dest.trim_end_matches('/').to_string(), None)
+    } else {
+        let d = dest.trim_end_matches('/');
+        match d.rsplit_once('/') {
+            Some((p, n)) => (p.to_string(), Some(n.to_string())),
+            None => (String::new(), Some(d.to_string())),
+        }
+    };
+    make_dirs(&parent);
+    for it in items {
+        let rel = it.path.trim_end_matches('/');
+        let rel = match (&new_root, rel.split_once('/')) {
+            (Some(n), Some((first, rest))) if first == src_name => format!("{n}/{rest}"),
+            (Some(n), None) if rel == src_name => n.clone(),
+            _ => rel.to_string(),
+        };
+        let target = format!("{parent}/{rel}");
+        match it.kind {
+            tar::DIR => {
+                make_dirs(&target);
+            }
+            tar::LINK => {
+                let _ = ops::remove(ops::AT_FDCWD, &target, false);
+                if let Err(e) = ops::symlink(&it.target, ops::AT_FDCWD, &target) {
+                    return fail(err, &format!("{target}: errno {}", -e));
+                }
+            }
+            _ => {
+                if let Some((d, _)) = target.rsplit_once('/') {
+                    make_dirs(d);
+                }
+                let fd = files::open_at(
+                    ops::AT_FDCWD,
+                    &target,
+                    O_WRONLY_CREATE_TRUNC,
+                    it.mode & 0o7777,
+                );
+                if fd < 0 {
+                    return fail(err, &format!("{target}: errno {}", -fd));
+                }
+                let mut off = 0;
+                while off < it.data.len() {
+                    let n = files::write(fd as u64, &it.data[off..]);
+                    if n <= 0 {
+                        break;
+                    }
+                    off += n as usize;
+                }
+                files::close(fd as u64);
+            }
+        }
+    }
+    0
+}

@@ -172,10 +172,13 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     argv[0].clone_from(&path);
     let data = files::read_everything(files::ops::AT_FDCWD, &path)
         .map_err(|e| format!("could not read {path} (errno {})", -e))?;
+    files::mark_baseline();
     crate::health::prepare(
         m.health.clone(),
         &envp,
         m.restart != crate::health::Restart::Never,
+        &m.workdir,
+        &m.user,
     );
     part_final(path, name, data, argv, envp)
 }

@@ -22,7 +22,7 @@ pub mod wait;
 
 pub use meta::{Attr, Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Time};
 pub use objects::Object;
-pub use pipe::create_pipe;
+pub use pipe::{adopt, create_pipe};
 
 use crate::hostfs::Open as OpenOptions;
 use crate::procfs;
@@ -454,6 +454,67 @@ pub fn host_info(path: &Path) -> io::Result<(u32, Option<String>)> {
         None
     };
     Ok((st.mode, target))
+}
+
+type Baseline = (std::collections::BTreeSet<String>, (i64, i64));
+static BASELINE: Mutex<Option<Baseline>> = Mutex::new(None);
+
+fn shown(c: &str) -> bool {
+    !(c == "/" || c == "/dev" || c == "/proc" || c.starts_with("/dev/") || c.starts_with("/proc/"))
+}
+
+/// Remembers what the image put in RAM, so `docker diff` can tell what the container changed.
+pub fn mark_baseline() {
+    let set: std::collections::BTreeSet<String> =
+        with(|t| t.ram.paths("/").into_iter().filter(|c| shown(c)).collect());
+    *BASELINE.lock().expect("baseline mutex poisoned") = Some((set, {
+        let t = meta::Time::now();
+        (t.seg, t.nano)
+    }));
+}
+
+/// `docker diff`: `A` added, `C` changed, `D` deleted, against what the image brought.
+pub fn changes() -> Vec<(char, String)> {
+    let Some((base, since)) = BASELINE.lock().expect("baseline mutex poisoned").clone() else {
+        return Vec::new();
+    };
+    let mut out: Vec<(char, String)> = Vec::new();
+    let mut now = std::collections::BTreeSet::new();
+    with(|t| {
+        for c in t.ram.paths("/") {
+            if !shown(&c) {
+                continue;
+            }
+            let Some(e) = t.ram.get(&c) else { continue };
+            now.insert(c.clone());
+            if !base.contains(&c) {
+                out.push(('A', c));
+            } else {
+                let no = e.no();
+                let st = no.meta.stat(no.size());
+                if (st.mtime.seg, st.mtime.nano) > since || (st.ctime.seg, st.ctime.nano) > since {
+                    out.push(('C', c));
+                }
+            }
+        }
+    });
+    for c in base.iter().filter(|c| !now.contains(*c)) {
+        out.push(('D', c.clone()));
+    }
+    // A parent of something added or deleted shows up as changed, as Docker lists it.
+    let extra: Vec<String> = out
+        .iter()
+        .filter_map(|(_, p)| p.rsplit_once('/').map(|(d, _)| d.to_string()))
+        .filter(|d| !d.is_empty() && base.contains(d) && now.contains(d))
+        .filter(|d| !out.iter().any(|(_, p)| p == d))
+        .collect();
+    for d in extra {
+        if !out.iter().any(|(_, p)| *p == d) {
+            out.push(('C', d));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
 }
 
 /// The entire RAM layer (except /dev and /proc), so `build` keeps what a `RUN` did.
