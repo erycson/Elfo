@@ -27,9 +27,7 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
 };
-use windows_sys::Win32::Security::{
-    FreeSid, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-};
+use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::GetFileSizeEx;
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -435,7 +433,15 @@ fn capacidade(nome: &str) -> Option<PSID> {
     let (mut grupos, mut n_grupos, mut sids, mut n_sids) =
         (ptr::null_mut(), 0u32, ptr::null_mut(), 0u32);
     // SAFETY: nome UTF-16 terminado em NUL; as saídas são alocadas pela API.
-    let ok = unsafe { DeriveCapabilitySidsFromName(n.as_ptr(), &mut grupos, &mut n_grupos, &mut sids, &mut n_sids) };
+    let ok = unsafe {
+        DeriveCapabilitySidsFromName(
+            n.as_ptr(),
+            &mut grupos,
+            &mut n_grupos,
+            &mut sids,
+            &mut n_sids,
+        )
+    };
     (ok != 0 && n_sids > 0 && !sids.is_null()).then(|| {
         // SAFETY: `sids` tem `n_sids` ponteiros.
         unsafe { *sids }

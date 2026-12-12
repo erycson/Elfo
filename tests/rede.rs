@@ -51,3 +51,10 @@ fn pingpong_tcp_dentro_do_teto() {
         .unwrap_or_else(|| panic!("saida inesperada: {texto}"));
     assert!(us < 200.0, "ida e volta de {us} us: {texto}");
 }
+
+#[test]
+fn connect_nao_bloqueante_em_filho() {
+    let out = run_loader(&fixture("musl/connect_filho"), &[], &[]);
+    let saida = String::from_utf8_lossy(&out.stdout);
+    assert!(saida.ends_with("fim 0\n"), "{saida}\n{}", describe(&out));
+}

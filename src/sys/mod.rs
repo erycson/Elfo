@@ -261,6 +261,7 @@ const SYS_RT_SIGSUSPEND: u64 = 130;
 const SYS_TKILL: u64 = 200;
 const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_MEMBARRIER: u64 = 324;
+const SYS_PTRACE: u64 = 101;
 const SYS_RSEQ: u64 = 334;
 const SYS_TGKILL: u64 = 234;
 const SYS_ALARM: u64 = 37;
@@ -517,6 +518,8 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SET_ROBUST_LIST => threads::set_robust_list(a[0], a[1]),
         // O musl e a glibc têm caminho próprio quando estes não existem.
         SYS_MEMBARRIER | SYS_RSEQ => -errno::ENOSYS,
+        // Como um contêiner Docker sem CAP_SYS_PTRACE: a chamada existe e é negada.
+        SYS_PTRACE => -errno::EPERM,
         SYS_FUTEX => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         SYS_FLOCK => fs::flock(a[0], a[1]),
         SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => fs::fsync(a[0]),

@@ -117,14 +117,22 @@ fn rede_dentro_do_appcontainer() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
     std::fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();
-    std::fs::write(tmp.join("build.yml"), "services:
+    std::fs::write(
+        tmp.join("build.yml"),
+        "services:
   app:
     entrypoint: /bin/busybox
-").unwrap();
-    std::fs::write(tmp.join("run.yml"), "services:
+",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("run.yml"),
+        "services:
   app:
     image: app.tar
-").unwrap();
+",
+    )
+    .unwrap();
     let loader = env!("CARGO_BIN_EXE_loader");
     let b = std::process::Command::new(loader)
         .arg("build")
@@ -145,7 +153,12 @@ fn rede_dentro_do_appcontainer() {
         ])
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&r.stdout), "servidor-ok
-", "{}", describe(&r));
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "servidor-ok
+",
+        "{}",
+        describe(&r)
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

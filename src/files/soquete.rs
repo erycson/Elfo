@@ -14,7 +14,10 @@ use crate::sinais;
 use crate::sys::errno::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
+};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HANDLE;
@@ -42,12 +45,22 @@ const MAIOR_DATAGRAMA: usize = 65536;
 /// Endereço no formato do Linux: sockaddr completo, com a família.
 pub type Endereco = Vec<u8>;
 
+/// Estado de um `connect` não bloqueante.
+#[derive(Default)]
+struct Conexao {
+    estado: AtomicU8,
+    erro: AtomicI64,
+}
+
 pub struct Soquete {
     s: ws::SOCKET,
     pub dominio: u16,
     pub tipo: u32,
     pub protocolo: u32,
     pub sem_espera: AtomicBool,
+    /// `connect` não bloqueante: 0 nenhum, 1 em andamento (numa thread), 2 concluído com
+    /// `conexao_erro` (0 ou errno negativo, entregue uma vez por SO_ERROR).
+    conexao: Arc<Conexao>,
     /// SO_RCVTIMEO e SO_SNDTIMEO em microssegundos (0 = sem prazo).
     prazo_rx: AtomicU64,
     prazo_tx: AtomicU64,
@@ -280,6 +293,7 @@ impl Soquete {
             tipo,
             protocolo,
             sem_espera: AtomicBool::new(false),
+            conexao: Arc::new(Conexao::default()),
             prazo_rx: AtomicU64::new(0),
             prazo_tx: AtomicU64::new(0),
             escutando: AtomicBool::new(false),
@@ -583,6 +597,14 @@ impl Soquete {
         if trava(&self.retida).is_some() {
             return POLLIN | 0x40 | POLLOUT | 0x100;
         }
+        match self.conexao.estado.load(Ordering::SeqCst) {
+            // A conexão ainda corre na thread: nada está pronto.
+            1 => return 0,
+            2 if self.conexao.erro.load(Ordering::SeqCst) != 0 => {
+                return POLLOUT | 0x100 | POLLERR | POLLHUP;
+            }
+            _ => {}
+        }
         let r = self.sonda(ws::POLLRDNORM | ws::POLLWRNORM, 0);
         let mut e = 0;
         if r & ws::POLLRDNORM != 0 {
@@ -606,6 +628,15 @@ impl Soquete {
             }
         }
         e
+    }
+
+    /// Põe uma mensagem na fila de um soquete netlink (o aviso de `mq_notify` com `SIGEV_THREAD`).
+    pub fn injeta_netlink(&self, dados: &[u8]) -> bool {
+        if self.dominio != AF_NETLINK {
+            return false;
+        }
+        trava(&self.fila_nl).push_back(dados.to_vec());
+        true
     }
 
     pub fn bind(&self, end: &[u8]) -> Result<(), i64> {
@@ -770,8 +801,11 @@ impl Soquete {
             }
             relata_icmp(self.s, true);
         }
-        if !self.sem_espera.load(Ordering::Relaxed) && self.tipo != SOCK_DGRAM {
+        let sem_espera = self.sem_espera.load(Ordering::Relaxed);
+        if self.tipo != SOCK_DGRAM && (!sem_espera || self.dominio == AF_UNIX) {
             self.conecta_bloqueando(&h)?;
+        } else if self.tipo != SOCK_DGRAM {
+            return self.conecta_em_andamento(&h);
         } else {
             // SAFETY: sockaddr do tamanho informado.
             let r = unsafe { ws::connect(self.s, h.as_ptr().cast(), h.len() as i32) };
@@ -806,6 +840,37 @@ impl Soquete {
             }
         }
         Ok(())
+    }
+
+    /// `connect` não bloqueante: o Winsock não pode conectar sem bloquear num filho de fork, então
+    /// a conexão corre numa thread e `poll`/`SO_ERROR` olham o resultado, como no Linux.
+    fn conecta_em_andamento(&self, h: &[u8]) -> Result<(), i64> {
+        match self.conexao.estado.load(Ordering::SeqCst) {
+            1 => return Err(-EALREADY),
+            2 if self.conexao.erro.load(Ordering::SeqCst) != 0 => {
+                self.conexao.estado.store(0, Ordering::SeqCst);
+                return Err(self.conexao.erro.swap(0, Ordering::SeqCst));
+            }
+            2 => return Err(-106),
+            _ => {}
+        }
+        self.conexao.estado.store(1, Ordering::SeqCst);
+        let (s, h) = (self.s, h.to_vec());
+        let este = Arc::clone(&self.conexao);
+        std::thread::spawn(move || {
+            let mut nb = 0u32;
+            // SAFETY: argumento de FIONBIO; o descritor vive enquanto o convidado o tiver.
+            unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut nb) };
+            // SAFETY: sockaddr do tamanho informado.
+            let r = unsafe { ws::connect(s, h.as_ptr().cast(), h.len() as i32) };
+            let e = if r == 0 { 0 } else { erro() };
+            nb = 1;
+            // SAFETY: idem.
+            unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut nb) };
+            este.erro.store(e, Ordering::SeqCst);
+            este.estado.store(2, Ordering::SeqCst);
+        });
+        Err(-EINPROGRESS)
     }
 
     fn aguarda_conexao(&self) -> Result<(), i64> {
@@ -1122,7 +1187,7 @@ impl Soquete {
             if sinais::entrega() {
                 return Err(-ERESTART);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            crate::threads::bloqueia(|| std::thread::sleep(Duration::from_millis(1)));
         }
     }
 
@@ -1288,7 +1353,16 @@ impl Soquete {
         let int = |v: u32| Ok(v.to_le_bytes().to_vec());
         match (nivel, nome) {
             (1, 3) => return int(self.tipo),
-            (1, 4) => return int((-self.erro_pendente()) as u32),
+            (1, 4) => {
+                if self.conexao.estado.load(Ordering::SeqCst) == 2 {
+                    let e = self.conexao.erro.swap(0, Ordering::SeqCst);
+                    if e != 0 {
+                        self.conexao.estado.store(0, Ordering::SeqCst);
+                        return int((-e) as u32);
+                    }
+                }
+                return int((-self.erro_pendente()) as u32);
+            }
             (1, 30) => return int(u32::from(self.escutando.load(Ordering::Relaxed))),
             (1, 38) => return int(self.protocolo),
             (1, 39) => return int(u32::from(self.dominio)),

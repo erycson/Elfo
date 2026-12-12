@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 
 static int erros;
 static void confere(const char *nome, int ok) {
@@ -20,6 +21,10 @@ static void confere(const char *nome, int ok) {
     fflush(stdout);
     erros += !ok;
 }
+
+static volatile int avisos;
+static volatile long valor_visto;
+static void thread_aviso(union sigval v) { valor_visto = (long)v.sival_int; avisos++; }
 
 static volatile int sinais;
 static void trata(int s) { sinais++; }
@@ -137,6 +142,36 @@ int main(void) {
     confere("nome_reusado", novo != (mqd_t)-1 && mq_getattr(novo, &lido) == 0 && lido.mq_curmsgs == 0 && lido.mq_maxmsg == 10);
     mq_close(novo);
     mq_unlink("/elfo_mq");
+    // SIGEV_THREAD: a função roda numa thread nova, uma vez, com o valor do pedido.
+    mqd_t nt = mq_open("/elfo_mq_t", O_CREAT | O_RDWR, 0600, &at);
+    struct sigevent st = {.sigev_notify = SIGEV_THREAD, .sigev_notify_function = thread_aviso};
+    st.sigev_value.sival_int = 77;
+    confere("notify_thread", mq_notify(nt, &st) == 0);
+    mq_send(nt, "x", 2, 0);
+    for (int i = 0; i < 200 && !avisos; i++) usleep(10000);
+    confere("thread_chamada", avisos == 1 && valor_visto == 77);
+    mq_send(nt, "y", 2, 0);
+    usleep(50000);
+    confere("thread_uma_vez", avisos == 1);
+    // Outro processo manda a mensagem: o aviso chega ao registrante.
+    mq_receive(nt, b, 32, 0);
+    mq_receive(nt, b, 32, 0);
+    avisos = 0;
+    confere("notify_thread2", mq_notify(nt, &st) == 0);
+    pid_t filho_mq = fork();
+    if (filho_mq == 0) { mq_send(nt, "z", 2, 0); _exit(0); }
+    for (int i = 0; i < 300 && !avisos; i++) usleep(10000);
+    confere("thread_de_outro_processo", avisos == 1 && valor_visto == 77);
+    waitpid(filho_mq, 0, 0);
+    // Cancelar libera a thread sem chamar a função.
+    mq_receive(nt, b, 32, 0);
+    avisos = 0;
+    confere("notify_thread3", mq_notify(nt, &st) == 0);
+    confere("cancela", mq_notify(nt, 0) == 0);
+    usleep(50000);
+    confere("cancelada_sem_chamada", avisos == 0);
+    mq_close(nt);
+    mq_unlink("/elfo_mq_t");
     confere("close", mq_close(q) == 0);
     confere("close_de_novo", mq_close(q) == -1 && errno == EBADF);
     printf("fim %d\n", erros);

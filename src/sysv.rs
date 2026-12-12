@@ -812,6 +812,11 @@ struct Mq {
     /// Quem pediu `mq_notify` (pid 0 = ninguém) e o sinal (0 = `SIGEV_NONE`).
     avisa_pid: u32,
     avisa_sinal: u32,
+    /// `SIGEV_THREAD`: 1 registrado, 2 disparado e ainda não entregue (o aviso é uma mensagem de
+    /// 32 bytes num soquete netlink do convidado, como no kernel).
+    avisa_thread: u32,
+    avisa_fd: u32,
+    cookie: [u8; 32],
     /// Quantos processos esperam em `mq_receive`.
     esperando: u32,
     nome_len: u32,
@@ -945,11 +950,57 @@ fn prazo_abs(ts: u64) -> Result<Option<Instant>, i64> {
     Ok(Some(Instant::now() + alvo.saturating_sub(agora)))
 }
 
+/// Cancela o pedido de aviso; o thread do `SIGEV_THREAD` é liberado com o cookie "removido".
+fn desfaz_aviso(m: &mut Mq) {
+    if m.avisa_thread == 1 {
+        m.cookie[31] = NOTIFY_REMOVED;
+        entrega_cookie(m);
+    }
+    m.avisa_pid = 0;
+    m.avisa_sinal = 0;
+    m.avisa_thread = 0;
+}
+
+const NOTIFY_WOKENUP: u8 = 1;
+const NOTIFY_REMOVED: u8 = 2;
+
+/// Entrega o cookie de `SIGEV_THREAD` ao soquete netlink do convidado (neste processo).
+fn entrega_cookie(m: &mut Mq) {
+    m.avisa_thread = 0;
+    m.avisa_pid = 0;
+    m.avisa_sinal = 0;
+    if let Some(s) = crate::files::soquete(u64::from(m.avisa_fd)) {
+        s.injeta_netlink(&m.cookie);
+    }
+}
+
+/// Neste processo: entrega os avisos de `SIGEV_THREAD` que outro processo disparou.
+pub fn entrega_avisos_mq() {
+    let _t = comum::trava();
+    let locais: Vec<u64> = MQ_LOCAIS.lock().expect("mutex de filas").clone();
+    for q in locais {
+        let m = mq(q);
+        if m.avisa_thread == 2 && m.avisa_pid == eu() {
+            entrega_cookie(m);
+        }
+    }
+}
+
 fn avisa(m: &mut Mq) {
     if m.avisa_pid == 0 {
         return;
     }
     let (pid, sinal) = (m.avisa_pid, m.avisa_sinal);
+    if m.avisa_thread == 1 {
+        m.cookie[31] = NOTIFY_WOKENUP;
+        if pid == eu() {
+            entrega_cookie(m);
+        } else {
+            m.avisa_thread = 2;
+            crate::arvore::avisa_mq(pid);
+        }
+        return;
+    }
     m.avisa_pid = 0;
     m.avisa_sinal = 0;
     if sinal != 0 {
@@ -1074,8 +1125,7 @@ impl FilaMq {
         let m = mq(self.q);
         if sev == 0 {
             if m.avisa_pid == eu() {
-                m.avisa_pid = 0;
-                m.avisa_sinal = 0;
+                desfaz_aviso(m);
             }
             return 0;
         }
@@ -1087,10 +1137,28 @@ impl FilaMq {
             0 if signo == 0 || signo > 64 => return -EINVAL,
             0 => signo,
             1 => 0,
+            // SIGEV_THREAD: o signo é o descritor de um soquete netlink e o valor aponta para o
+            // cookie de 32 bytes que o aviso devolve.
+            2 => 0,
             _ => return -ENOSYS,
         };
         if m.avisa_pid != 0 && crate::arvore::pids().contains(&m.avisa_pid) {
             return -EBUSY;
+        }
+        m.avisa_thread = 0;
+        if como == 2 {
+            // SAFETY: sigev_value.sival_ptr no início do struct, apontando para 32 bytes.
+            let ptr = unsafe { mem::read(sev, 8) };
+            if crate::files::soquete(u64::from(signo)).is_none() {
+                return -EBADF;
+            }
+            if ptr == 0 {
+                return -EFAULT;
+            }
+            // SAFETY: cookie de 32 bytes do convidado.
+            m.cookie.copy_from_slice(unsafe { mem::slice(ptr, 32) });
+            m.avisa_thread = 1;
+            m.avisa_fd = signo;
         }
         m.avisa_pid = eu();
         m.avisa_sinal = sinal;
@@ -1149,6 +1217,7 @@ impl Drop for FilaMq {
         }
         let m = mq(self.q);
         if m.avisa_pid == eu() {
+            desfaz_aviso(m);
             m.avisa_pid = 0;
         }
         m.refs = m.refs.saturating_sub(1);

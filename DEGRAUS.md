@@ -281,9 +281,11 @@ Regra daqui em diante: migrar para `Nt*` o que a medição mostrar lento (como f
 - Desmontagem linear (iced-x86): dados dentro de seção de código podem ser decodificados errado.
 - A pilha de guest roda com o VEH no mesmo stack.
 - Arquivo mapeado não pode ser cortado por um processo de fora do loader enquanto a view existe (o Windows recusa a operação a quem tenta).
-- `ptrace` não existe (precisa de um protocolo de parada do tracee dentro do loader).
-- `mq_notify` com `SIGEV_THREAD` devolve `ENOSYS`; `unshare(CLONE_NEWPID | CLONE_NEWNET)` devolve `EPERM` (o contêiner inteiro já é um namespace de pids; não há um segundo nível).
-- `connect` não bloqueante em processo filho, futex com herança de prioridade (PI) e `SIGSTOP` durante o corte de arquivo mapeado (EBUSY após 2 s) seguem abertos.
+- `ptrace` devolve `EPERM`, como um contêiner Docker sem `CAP_SYS_PTRACE` (depuradores não funcionam, como lá).
+- `mq_notify` com `SIGEV_THREAD` funciona (protocolo do musl/glibc: soquete netlink + cookie, entregue também entre processos). `unshare(CLONE_NEWPID | CLONE_NEWNET)` devolve `EPERM` (o contêiner inteiro já é um namespace de pids; não há um segundo nível).
+- `connect` não bloqueante funciona em processo filho (a conexão corre numa thread; `poll`, `SO_ERROR` e `EISCONN` seguem o Linux).
+- Futex PI não eleva a prioridade do dono: sem escalonamento de tempo real (que o Docker também nega sem `CAP_SYS_NICE`) a herança não tem efeito observável. `SIGSTOP` durante o corte de arquivo mapeado ainda dá `EBUSY` após 2 s.
+- Rede do AppContainer: saída liberada por capacidades; o acesso ao próprio host (127.0.0.1 ou IP local) fica bloqueado pelo isolamento de loopback do Windows, a menos que o administrador rode `CheckNetIsolation LoopbackExempt`. Entre processos do próprio contêiner o loopback funciona.
 
 
 ### Benchmark de arquivo: disco x RAM x tmpfs (pós degrau 8b)

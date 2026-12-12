@@ -45,6 +45,8 @@ struct Vaga {
     sid: AtomicU32,
     /// Sinal que parou o processo (0 = rodando), `| 0x200` já informado ao pai, ou CONTINUOU.
     parada: AtomicU32,
+    /// Há aviso de fila de mensagens (`mq_notify` com thread) para este processo entregar.
+    aviso_mq: AtomicU32,
     pendentes: AtomicU64,
     remetente: [AtomicU32; 65],
     codigo: [AtomicU32; 65],
@@ -217,6 +219,29 @@ static RECEBENDO: Mutex<()> = Mutex::new(());
 /// contar o fim de um filho: o que ele mandou antes de sair chega antes, como no Linux.
 pub fn recebe() {
     let Some(t) = tabela() else { return };
+    recebe_sinais(t);
+    if t.vagas[MINHA.load(SeqCst)].aviso_mq.swap(0, SeqCst) != 0 {
+        crate::sysv::entrega_avisos_mq();
+    }
+}
+
+/// Acorda o processo `pid` para entregar os avisos de `mq_notify` dele.
+pub fn avisa_mq(pid: u32) {
+    let Some(t) = tabela() else { return };
+    let Some(v) = vaga(pid) else { return };
+    v.aviso_mq.store(1, SeqCst);
+    // SAFETY: abre o evento do destino, sinaliza e fecha.
+    unsafe {
+        let nome = nome_evento(t.raiz.load(SeqCst), pid);
+        let e = OpenEventW(EVENT_MODIFY_STATE, 0, nome.as_ptr());
+        if !e.is_null() {
+            SetEvent(e);
+            CloseHandle(e);
+        }
+    }
+}
+
+fn recebe_sinais(t: &Tabela) {
     let _um = RECEBENDO.lock().expect("mutex de recepção envenenado");
     let v = &t.vagas[MINHA.load(SeqCst)];
     let mut bits = v.pendentes.swap(0, SeqCst);
@@ -296,6 +321,7 @@ pub fn nasceu(i: usize, filho: u32, pai: u32) {
         v.pgid.store(p.pgid.load(SeqCst), SeqCst);
         v.sid.store(p.sid.load(SeqCst), SeqCst);
         v.parada.store(0, SeqCst);
+        v.aviso_mq.store(0, SeqCst);
         v.pid.store(filho, SeqCst);
     }
     registra(filho, v.vpid.load(SeqCst));
