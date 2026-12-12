@@ -215,22 +215,178 @@ struct Client {
     base: String,
     repo: String,
     token: Option<String>,
+    /// `Basic` credentials for registries that ask for them directly, and for the token request.
+    creds: Option<(String, String)>,
+    /// Token scope: `pull` or `pull,push`.
+    actions: &'static str,
+    basic: bool,
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for ch in data.chunks(3) {
+        let n = ch
+            .iter()
+            .enumerate()
+            .fold(0u32, |a, (i, &x)| a | u32::from(x) << (16 - 8 * i));
+        for k in 0..4 {
+            if k <= ch.len() {
+                out.push(T[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.bytes().filter(|&c| c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn auth_file() -> std::path::PathBuf {
+    store::home().join("auth.json")
+}
+
+/// The key under which a registry's credentials are kept (Docker Hub has several names).
+fn auth_key(server: &str) -> String {
+    let s = server
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let s = s.split('/').next().unwrap_or(s);
+    match s {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" | "registry.hub.docker.com" => {
+            "registry-1.docker.io".to_string()
+        }
+        s => s.to_string(),
+    }
+}
+
+/// User and password saved by `login` for a registry.
+pub fn credentials(server: &str) -> Option<(String, String)> {
+    let j: serde_json::Value = serde_json::from_slice(&std::fs::read(auth_file()).ok()?).ok()?;
+    let a = j["auths"][auth_key(server)]["auth"].as_str()?;
+    let raw = String::from_utf8(unbase64(a)?).ok()?;
+    let (u, p) = raw.split_once(':')?;
+    Some((u.to_string(), p.to_string()))
+}
+
+fn save_auth(server: &str, creds: Option<(&str, &str)>) -> Result<(), String> {
+    let mut j: serde_json::Value = std::fs::read(auth_file())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !j["auths"].is_object() {
+        j["auths"] = serde_json::json!({});
+    }
+    let key = auth_key(server);
+    match creds {
+        Some((u, p)) => {
+            j["auths"][&key] = serde_json::json!({"auth": base64(format!("{u}:{p}").as_bytes())})
+        }
+        None => {
+            j["auths"].as_object_mut().map(|o| o.remove(&key));
+        }
+    }
+    std::fs::create_dir_all(store::home()).map_err(|e| e.to_string())?;
+    std::fs::write(
+        auth_file(),
+        serde_json::to_string_pretty(&j).unwrap_or_default(),
+    )
+    .map_err(|e| format!("{}: {e}", auth_file().display()))
+}
+
+fn base_of(registry: &str) -> String {
+    let local = registry.starts_with("localhost") || registry.starts_with("127.0.0.1");
+    format!("{}://{registry}", if local { "http" } else { "https" })
 }
 
 impl Client {
-    fn get(&mut self, path: &str, accept: &str) -> Result<Response, String> {
-        let url = format!("{}/v2/{}/{path}", self.base, self.repo);
-        let mut h = vec![format!("Accept: {accept}")];
+    fn new(registry: &str, repo: &str, actions: &'static str) -> Client {
+        Client {
+            base: base_of(registry),
+            repo: repo.to_string(),
+            token: None,
+            creds: credentials(registry),
+            actions,
+            basic: false,
+        }
+    }
+
+    fn headers(&self, accept: &str) -> Vec<String> {
+        let mut h = Vec::new();
+        if !accept.is_empty() {
+            h.push(format!("Accept: {accept}"));
+        }
         if let Some(t) = &self.token {
             h.push(format!("Authorization: Bearer {t}"));
+        } else if self.basic
+            && let Some((u, p)) = &self.creds
+        {
+            h.push(format!(
+                "Authorization: Basic {}",
+                base64(format!("{u}:{p}").as_bytes())
+            ));
         }
-        let r = get(&url, &h)?;
-        if r.status == 401 && self.token.is_none() {
-            let challenge =
-                header(&r, "www-authenticate").ok_or("401 without authentication challenge")?;
-            self.token = Some(self.search_token(challenge)?);
-            return self.get(path, accept);
+        h
+    }
+
+    /// Any request; answers a 401 once with the credentials the registry asks for.
+    fn call(
+        &mut self,
+        method: &str,
+        url: &str,
+        accept: &str,
+        ctype: &str,
+        body: &[u8],
+    ) -> Result<Response, String> {
+        let mut tried = false;
+        loop {
+            let mut h = self.headers(accept);
+            if !ctype.is_empty() {
+                h.push(format!("Content-Type: {ctype}"));
+            }
+            let r = send(method, url, &h, body)?;
+            if r.status == 401 && !tried {
+                tried = true;
+                let challenge =
+                    header(&r, "www-authenticate").ok_or("401 without authentication challenge")?;
+                if challenge.to_ascii_lowercase().starts_with("basic") {
+                    if self.creds.is_none() {
+                        return Err(format!("{url}: unauthorized: log in first"));
+                    }
+                    self.basic = true;
+                } else {
+                    self.token = Some(self.search_token(challenge)?);
+                }
+                continue;
+            }
+            return Ok(r);
         }
+    }
+
+    fn get(&mut self, path: &str, accept: &str) -> Result<Response, String> {
+        let url = format!("{}/v2/{}/{path}", self.base, self.repo);
+        let r = self.call("GET", &url, accept, "", &[])?;
         if r.status != 200 {
             let body = String::from_utf8_lossy(&r.body)
                 .chars()
@@ -247,13 +403,31 @@ impl Client {
             Some(challenge[p..].split('"').next()?.to_string())
         };
         let realm = field("realm").ok_or("challenge without realm")?;
-        let mut url = format!("{realm}?scope=repository:{}:pull", self.repo);
-        if let Some(s) = field("service") {
-            url.push_str(&format!("&service={s}"));
+        let mut url = realm;
+        let mut sep = '?';
+        if !self.repo.is_empty() {
+            url.push_str(&format!(
+                "{sep}scope=repository:{}:{}",
+                self.repo, self.actions
+            ));
+            sep = '&';
         }
-        let r = get(&url, &[])?;
+        if let Some(s) = field("service") {
+            url.push_str(&format!("{sep}service={s}"));
+        }
+        let mut h = Vec::new();
+        if let Some((u, p)) = &self.creds {
+            h.push(format!(
+                "Authorization: Basic {}",
+                base64(format!("{u}:{p}").as_bytes())
+            ));
+        }
+        let r = get(&url, &h)?;
         if r.status != 200 {
-            return Err(format!("token: HTTP {}", r.status));
+            return Err(format!(
+                "unauthorized: authentication required (token: HTTP {})",
+                r.status
+            ));
         }
         let j: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
         j["token"]
@@ -264,15 +438,238 @@ impl Client {
     }
 }
 
+/// `login`: checks the credentials against the registry and saves them.
+pub fn login(server: &str, user: &str, pass: &str) -> Result<(), String> {
+    let registry = auth_key(server);
+    let mut c = Client::new(&registry, "", "pull");
+    c.creds = Some((user.to_string(), pass.to_string()));
+    let r = c.call("GET", &format!("{}/v2/", c.base), "", "", &[])?;
+    match r.status {
+        200 => save_auth(&registry, Some((user, pass))),
+        401 | 403 => Err("Error response from daemon: login attempt failed: unauthorized: incorrect username or password".into()),
+        s => Err(format!("{registry}: HTTP {s}")),
+    }
+}
+
+/// `logout`: forgets the credentials. False if there were none.
+pub fn logout(server: &str) -> Result<bool, String> {
+    let had = credentials(server).is_some();
+    if had {
+        save_auth(server, None)?;
+    }
+    Ok(had)
+}
+
+/// Docker Hub search (`ELFO_HUB` replaces its address, for tests): (name, description, stars, official).
+pub fn search(term: &str, limit: usize) -> Result<Vec<(String, String, u64, bool)>, String> {
+    let hub = std::env::var("ELFO_HUB").unwrap_or_else(|_| "https://hub.docker.com".to_string());
+    let enc: String = term
+        .bytes()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) {
+                (c as char).to_string()
+            } else {
+                format!("%{c:02X}")
+            }
+        })
+        .collect();
+    let r = get(
+        &format!("{hub}/v2/search/repositories/?query={enc}&page_size={limit}"),
+        &[],
+    )?;
+    if r.status != 200 {
+        return Err(format!("search: HTTP {}", r.status));
+    }
+    let j: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
+    Ok(j["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| {
+            (
+                x["repo_name"].as_str().unwrap_or("").to_string(),
+                x["short_description"].as_str().unwrap_or("").to_string(),
+                x["star_count"].as_u64().unwrap_or(0),
+                x["is_official"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect())
+}
+
+/// What a push sends: the manifest (and its media type) and each blob by digest.
+struct Upload {
+    manifest: Vec<u8>,
+    kind: String,
+    blobs: Vec<(String, Vec<u8>)>,
+}
+
+fn upload_of(bytes: &[u8]) -> Result<Upload, String> {
+    let items = tar::read(bytes).map_err(|e| format!("not an image ({e})"))?;
+    let files: std::collections::BTreeMap<String, Vec<u8>> = items
+        .into_iter()
+        .filter(|i| i.kind == tar::FILE)
+        .map(|i| (i.path.trim_start_matches("./").to_string(), i.data))
+        .collect();
+    let blob = |d: &str| {
+        files
+            .get(&format!("blobs/sha256/{}", d.trim_start_matches("sha256:")))
+            .cloned()
+    };
+    if let Some(idx) = files.get("index.json") {
+        let idx = json(idx)?;
+        let mut cur = idx["manifests"]
+            .as_array()
+            .and_then(|m| {
+                m.iter()
+                    .find(|x| x["platform"].is_null() || x["platform"]["architecture"] == "amd64")
+                    .or(m.first())
+            })
+            .and_then(|m| m["digest"].as_str().map(str::to_string))
+            .ok_or("index.json without manifests")?;
+        loop {
+            let raw = blob(&cur).ok_or("manifest missing in the image")?;
+            let m = json(&raw)?;
+            if let Some(list) = m["manifests"].as_array() {
+                cur = list
+                    .iter()
+                    .find(|x| x["platform"]["architecture"] == "amd64")
+                    .or(list.first())
+                    .and_then(|x| x["digest"].as_str().map(str::to_string))
+                    .ok_or("empty index")?;
+                continue;
+            }
+            let mut blobs = Vec::new();
+            let mut digests = vec![
+                m["config"]["digest"]
+                    .as_str()
+                    .ok_or("manifest without config")?
+                    .to_string(),
+            ];
+            for l in m["layers"].as_array().into_iter().flatten() {
+                digests.push(
+                    l["digest"]
+                        .as_str()
+                        .ok_or("layer without digest")?
+                        .to_string(),
+                );
+            }
+            for d in digests {
+                let data = blob(&d).ok_or_else(|| format!("blob {d} missing in the image"))?;
+                blobs.push((d, data));
+            }
+            let kind = m["mediaType"]
+                .as_str()
+                .unwrap_or("application/vnd.oci.image.manifest.v1+json")
+                .to_string();
+            return Ok(Upload {
+                manifest: raw,
+                kind,
+                blobs,
+            });
+        }
+    }
+    // `docker save` shape: config and plain layers; layers are compressed for the registry.
+    let (config, layers) = crate::image::blobs(bytes)?;
+    let cdig = format!("sha256:{}", sha256::hex(&config));
+    let mut blobs = vec![(cdig.clone(), config.clone())];
+    let mut descs = Vec::new();
+    for l in &layers {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(l).map_err(|e| e.to_string())?;
+        let gz = e.finish().map_err(|e| e.to_string())?;
+        let d = format!("sha256:{}", sha256::hex(&gz));
+        descs.push(format!(
+            "{{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"{d}\",\"size\":{}}}",
+            gz.len()
+        ));
+        blobs.push((d, gz));
+    }
+    let manifest = format!(
+        "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"{cdig}\",\"size\":{}}},\"layers\":[{}]}}",
+        config.len(),
+        descs.join(",")
+    );
+    Ok(Upload {
+        manifest: manifest.into_bytes(),
+        kind: "application/vnd.oci.image.manifest.v1+json".into(),
+        blobs,
+    })
+}
+
+/// Absolute URL of an upload `Location` (the registry may answer a path).
+fn absolute(base: &str, loc: &str) -> String {
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        loc.to_string()
+    } else {
+        format!("{base}{loc}")
+    }
+}
+
+/// `push`: sends the stored image to its registry. Returns the digest of the manifest.
+pub fn push(name: &str) -> Result<(String, usize), String> {
+    let r = reference(name)?;
+    let path = store::find_image(name)
+        .ok_or_else(|| format!("An image does not exist locally with the tag: {name}"))?;
+    let up = upload_of(&std::fs::read(&path).map_err(|e| e.to_string())?)?;
+    let mut c = Client::new(&r.registry, &r.repo, "pull,push");
+    for (d, data) in &up.blobs {
+        let url = format!("{}/v2/{}/blobs/{d}", c.base, c.repo);
+        let have = c.call("HEAD", &url, "", "", &[])?;
+        if have.status == 200 {
+            eprintln!("{}: Layer already exists", &d[7..19.min(d.len())]);
+            continue;
+        }
+        let start = c.call(
+            "POST",
+            &format!("{}/v2/{}/blobs/uploads/", c.base, c.repo),
+            "",
+            "",
+            &[],
+        )?;
+        if start.status != 202 {
+            return Err(format!(
+                "{url}: upload refused (HTTP {}: unauthorized or denied)",
+                start.status
+            ));
+        }
+        let loc = header(&start, "location").ok_or("upload without Location")?;
+        let target = absolute(&c.base, loc);
+        let sep = if target.contains('?') { '&' } else { '?' };
+        let put = c.call(
+            "PUT",
+            &format!("{target}{sep}digest={d}"),
+            "",
+            "application/octet-stream",
+            data,
+        )?;
+        if put.status != 201 && put.status != 200 {
+            return Err(format!("{url}: blob upload failed (HTTP {})", put.status));
+        }
+        eprintln!("{}: Pushed", &d[7..19.min(d.len())]);
+    }
+    let url = format!("{}/v2/{}/manifests/{}", c.base, c.repo, r.tag);
+    let put = c.call("PUT", &url, "", &up.kind, &up.manifest)?;
+    if put.status != 201 && put.status != 200 {
+        let body = String::from_utf8_lossy(&put.body)
+            .chars()
+            .take(200)
+            .collect::<String>();
+        return Err(format!(
+            "{url}: manifest refused (HTTP {}) {body}",
+            put.status
+        ));
+    }
+    Ok((
+        format!("sha256:{}", sha256::hex(&up.manifest)),
+        up.manifest.len(),
+    ))
+}
+
 /// Downloads `name` and stores it. Returns the full name written.
 pub fn pull(name: &str) -> Result<String, String> {
     let r = reference(name)?;
-    let https = !(r.registry.starts_with("localhost") || r.registry.starts_with("127.0.0.1"));
-    let mut c = Client {
-        base: format!("{}://{}", if https { "https" } else { "http" }, r.registry),
-        repo: r.repo.clone(),
-        token: None,
-    };
+    let mut c = Client::new(&r.registry, &r.repo, "pull");
     let mut resp = c.get(&format!("manifests/{}", r.tag), KINDS)?;
     let (mut m, mut raw) = (json(&resp.body)?, resp.body.clone());
     // Index (multi-architecture): descends to the linux/amd64 manifest.

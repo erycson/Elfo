@@ -892,6 +892,187 @@ pub fn commit(args: &[String]) -> i32 {
     }
 }
 
+// ---- registry: login, logout, push, search --------------------------------------------------------
+
+fn read_line() -> String {
+    let mut s = String::new();
+    let _ = std::io::stdin().read_line(&mut s);
+    s.trim_end_matches(['\r', '\n']).to_string()
+}
+
+pub fn login(args: &[String]) -> i32 {
+    let (flags, ops) = split_flags(args, &["-u", "--username", "-p", "--password"]);
+    if let Err(e) = unknown(
+        &flags,
+        &["-u", "--username", "-p", "--password", "--password-stdin"],
+    ) {
+        return fail(e);
+    }
+    let server = ops
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "docker.io".to_string());
+    let user = match val(&flags, &["-u", "--username"]) {
+        Some(u) => u.to_string(),
+        None => {
+            eprint!("Username: ");
+            read_line()
+        }
+    };
+    let pass = if has(&flags, &["--password-stdin"]) {
+        read_line()
+    } else if let Some(p) = val(&flags, &["-p", "--password"]) {
+        eprintln!("WARNING! Using --password via the CLI is insecure. Use --password-stdin.");
+        p.to_string()
+    } else {
+        eprint!("Password: ");
+        read_line()
+    };
+    if user.is_empty() || pass.is_empty() {
+        return fail("Error: Cannot perform an interactive login from a non TTY device");
+    }
+    match crate::registry::login(&server, &user, &pass) {
+        Ok(()) => {
+            println!("Login Succeeded");
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+pub fn logout(args: &[String]) -> i32 {
+    let server = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "docker.io".to_string());
+    match crate::registry::logout(&server) {
+        Ok(true) => {
+            println!("Removing login credentials for {server}");
+            0
+        }
+        Ok(false) => {
+            println!("Not logged in to {server}");
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+pub fn push(args: &[String]) -> i32 {
+    let (flags, ops) = split_flags(args, &["--platform"]);
+    if let Err(e) = unknown(
+        &flags,
+        &[
+            "-a",
+            "--all-tags",
+            "-q",
+            "--quiet",
+            "--disable-content-trust",
+            "--platform",
+        ],
+    ) {
+        return fail(e);
+    }
+    let names: Vec<String> = if has(&flags, &["-a", "--all-tags"]) {
+        let Some(repo) = ops.first() else {
+            return fail("push --all-tags needs a repository");
+        };
+        store::list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| split_name(n).0 == *repo)
+            .collect()
+    } else if let [one] = ops.as_slice() {
+        vec![store::name_full(one)]
+    } else {
+        return fail("usage: push [OPTIONS] NAME[:TAG]");
+    };
+    if names.is_empty() {
+        return fail("An image does not exist locally with the tag");
+    }
+    let quiet = has(&flags, &["-q", "--quiet"]);
+    for n in &names {
+        let (repo, tag) = split_name(n);
+        if !quiet {
+            println!("The push refers to repository [{repo}]");
+        }
+        match crate::registry::push(n) {
+            Ok((digest, size)) => println!("{tag}: digest: {digest} size: {size}"),
+            Err(e) => return fail(e),
+        }
+    }
+    0
+}
+
+pub fn search(args: &[String]) -> i32 {
+    let (flags, ops) = split_flags(args, &["--limit", "-f", "--filter", "--format"]);
+    if let Err(e) = unknown(
+        &flags,
+        &["--limit", "-f", "--filter", "--format", "--no-trunc"],
+    ) {
+        return fail(e);
+    }
+    let [term] = ops.as_slice() else {
+        return fail("usage: search [OPTIONS] TERM");
+    };
+    let limit = val(&flags, &["--limit"])
+        .and_then(|l| l.parse().ok())
+        .unwrap_or(25);
+    let found = match crate::registry::search(term, limit) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    let mut rows: Vec<Value> = found
+        .into_iter()
+        .map(|(n, d, s, o)| {
+            json!({"Name": n, "Description": d, "StarCount": s, "IsOfficial": if o { "[OK]" } else { "" }, "IsAutomated": ""})
+        })
+        .collect();
+    for (k, v) in &flags {
+        if matches!(k.as_str(), "-f" | "--filter") {
+            let f = v.clone().unwrap_or_default();
+            match f.split_once('=') {
+                Some(("is-official", x)) => {
+                    rows.retain(|r| (r["IsOfficial"] == "[OK]") == (x == "true"))
+                }
+                Some(("stars", x)) => {
+                    let min = x.parse::<u64>().unwrap_or(0);
+                    rows.retain(|r| r["StarCount"].as_u64().unwrap_or(0) >= min);
+                }
+                Some(("is-automated", x)) => rows.retain(|r| {
+                    (x == "true") == r["IsAutomated"].as_str().is_some_and(|s| !s.is_empty())
+                }),
+                _ => return fail(format!("invalid filter '{f}'")),
+            }
+        }
+    }
+    if !has(&flags, &["--no-trunc"]) {
+        for r in &mut rows {
+            let d = r["Description"].as_str().unwrap_or("").to_string();
+            if d.chars().count() > 45 {
+                r["Description"] = json!(format!("{}...", d.chars().take(42).collect::<String>()));
+            }
+        }
+    }
+    let fmt = val(&flags, &["--format"]).unwrap_or(
+        "table {{.Name}}	{{.Description}}	{{.StarCount}}	{{.IsOfficial}}	{{.IsAutomated}}",
+    );
+    let heads = [
+        ("Name", "NAME"),
+        ("Description", "DESCRIPTION"),
+        ("StarCount", "STARS"),
+        ("IsOfficial", "OFFICIAL"),
+        ("IsAutomated", "AUTOMATED"),
+    ];
+    match template::rows(fmt, &rows, &heads) {
+        Ok(t) => {
+            print!("{t}");
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
