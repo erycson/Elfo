@@ -89,6 +89,14 @@ pub struct Manifest {
     pub memory: Option<u64>,
     /// Maximum number of simultaneous processes.
     pub processes: Option<u32>,
+    /// CPU hard cap, in 1/100 of a percent of the whole machine (`cpus`, `cpu_quota`/`cpu_period`).
+    pub cpu_rate: Option<u32>,
+    /// Relative CPU weight 1..=9 for the Job Object (`cpu_shares`; 1024 is Docker's default).
+    pub cpu_weight: Option<u32>,
+    /// Processors the container may use, as an affinity mask (`cpuset`, `cpu_count`).
+    pub cpuset: Option<u64>,
+    /// `cpus` / `cpu_period` / `cpu_quota` as written, to be combined after the loop.
+    cpu_keys: Vec<(String, String)>,
     /// Warnings for the user (what was requested and Elfo does not apply).
     pub warnings: Vec<String>,
     /// Published ports: (host port, guest port).
@@ -736,10 +744,10 @@ fn has_no_effect(key: &str) -> Option<&'static str> {
         "privileged" | "cap_add" | "cap_drop" | "security_opt" | "group_add" | "sysctls" => {
             "the AppContainer is the security boundary"
         }
-        "ulimits" | "cpus" | "cpu_shares" | "cpu_period" | "cpu_quota" | "cpu_count"
-        | "cpu_percent" | "cpu_rt_runtime" | "cpu_rt_period" | "cpuset" | "memswap_limit"
-        | "mem_reservation" | "mem_swappiness" | "oom_kill_disable" | "oom_score_adj"
-        | "blkio_config" | "shm_size" => "no cgroups on Windows",
+        "ulimits" | "cpu_rt_runtime" | "cpu_rt_period" | "memswap_limit" | "mem_reservation"
+        | "mem_swappiness" | "oom_kill_disable" | "oom_score_adj" | "blkio_config" | "shm_size" => {
+            "no cgroups on Windows"
+        }
         "ipc"
         | "pid"
         | "uts"
@@ -758,6 +766,112 @@ fn has_no_effect(key: &str) -> Option<&'static str> {
         "annotations" | "attach" => "only meaningful with a registry",
         _ => return None,
     })
+}
+
+/// Number of processors of the machine (at most the 64 of one processor group).
+fn processors() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(64)
+}
+
+/// `0-3,5` as an affinity mask. Like Docker, a processor that does not exist is an error.
+pub fn cpuset_mask(text: &str) -> Result<u64, String> {
+    let n = processors();
+    let mut mask = 0u64;
+    for part in text.split(',') {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (a, b) = (
+            a.trim()
+                .parse::<usize>()
+                .map_err(|_| format!("cpuset: invalid value: {text}"))?,
+            b.trim()
+                .parse::<usize>()
+                .map_err(|_| format!("cpuset: invalid value: {text}"))?,
+        );
+        if a > b || b >= n {
+            return Err(format!(
+                "Requested CPUs are not available - requested {text}, available: 0-{}",
+                n - 1
+            ));
+        }
+        for i in a..=b {
+            mask |= 1u64 << i;
+        }
+    }
+    if mask == 0 {
+        return Err(format!("cpuset: invalid value: {text}"));
+    }
+    Ok(mask)
+}
+
+/// Turns the CPU keys into what the Job Object takes. Docker refuses `cpus` together with
+/// `cpu_period`/`cpu_quota`, and more CPUs than the machine has.
+fn apply_cpu(r: &mut Manifest) -> Result<(), String> {
+    let keys = std::mem::take(&mut r.cpu_keys);
+    let get = |k: &str| {
+        keys.iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    };
+    let n = processors() as f64;
+    let number = |k: &str, v: &str| {
+        v.parse::<f64>()
+            .map_err(|_| format!("{k}: invalid number: {v}"))
+    };
+    let mut cpus = None;
+    if let Some(v) = get("cpus") {
+        let c = number("cpus", v)?;
+        if c < 0.0 || c > n {
+            return Err(format!(
+                "Range of CPUs is from 0.01 to {n:.2}, as there are only {n} CPUs available"
+            ));
+        }
+        if c > 0.0 {
+            cpus = Some(c);
+        }
+    }
+    let (period, quota) = (get("cpu_period"), get("cpu_quota"));
+    if let Some(q) = quota {
+        if cpus.is_some() {
+            return Err("Conflicting options: Nano CPUs and CPU Period cannot both be set".into());
+        }
+        let q = number("cpu_quota", q)?;
+        let p = period.map_or(Ok(100_000.0), |p| number("cpu_period", p))?;
+        if q > 0.0 && p > 0.0 {
+            cpus = Some((q / p).min(n));
+        }
+    } else if period.is_some() && cpus.is_some() {
+        return Err("Conflicting options: Nano CPUs and CPU Period cannot both be set".into());
+    }
+    if let Some(v) = get("cpu_percent") {
+        let p = number("cpu_percent", v)?;
+        if p > 0.0 {
+            cpus = Some((p / 100.0 * n).min(n));
+        }
+    }
+    r.cpu_rate = cpus
+        .map(|c| ((c / n * 10_000.0).round() as u32).clamp(1, 10_000))
+        .filter(|rate| *rate < 10_000);
+    if let Some(v) = get("cpu_shares") {
+        let s = number("cpu_shares", v)?;
+        if s > 0.0 {
+            // Windows weights go from 1 to 9 (5 is the default): Docker's 1024 is the middle.
+            r.cpu_weight = Some(((s / 1024.0 * 5.0).round() as u32).clamp(1, 9));
+        }
+    }
+    if let Some(v) = get("cpuset") {
+        if !v.is_empty() {
+            r.cpuset = Some(cpuset_mask(v)?);
+        }
+    } else if let Some(v) = get("cpu_count") {
+        let c = number("cpu_count", v)? as usize;
+        if c > 0 && c < processors() {
+            r.cpuset = Some((1u64 << c) - 1);
+        }
+    }
+    Ok(())
 }
 
 /// RFC 1123 style name (container name, hostname, domain name).
@@ -1152,6 +1266,8 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                 }
             }
             "tmpfs" => tmpfs_of(v, &mut r)?,
+            "cpus" | "cpu_shares" | "cpu_period" | "cpu_quota" | "cpuset" | "cpu_count"
+            | "cpu_percent" => r.cpu_keys.push((k.to_string(), scalar(v, k)?.to_string())),
             "mem_limit" => {
                 r.memory = Some(size(scalar(v, k)?).map_err(|e| format!("mem_limit: {e}"))?)
             }
@@ -1196,6 +1312,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             other => return Err(format!("service key not supported yet: {other}")),
         }
     }
+    apply_cpu(&mut r)?;
     Ok(r)
 }
 
@@ -1361,6 +1478,9 @@ fn deploy_of(v: &Value, r: &mut Manifest, restart_set: bool) -> Result<(), Strin
                                 r.processes = t.parse().ok().filter(|n: &u32| *n > 0);
                             }
                             ("limits", "memory") => {}
+                            ("limits", "cpus") => {
+                                r.cpu_keys.push(("cpus".to_string(), t.to_string()))
+                            }
                             ("limits" | "reservations", "cpus" | "memory" | "devices") => r
                                 .warnings
                                 .push(format!(

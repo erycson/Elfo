@@ -373,6 +373,17 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             env::set_var(sandbox::VAR_PROCESSES, n.to_string());
         }
         if let Some(c) = compose.as_ref() {
+            for (var, v) in [
+                (sandbox::VAR_CPU_RATE, c.cpu_rate.map(u64::from)),
+                (sandbox::VAR_CPU_WEIGHT, c.cpu_weight.map(u64::from)),
+                (sandbox::VAR_CPUSET, c.cpuset),
+            ] {
+                if let Some(v) = v {
+                    env::set_var(var, v.to_string());
+                }
+            }
+        }
+        if let Some(c) = compose.as_ref() {
             env::set_var(sandbox::VAR_NETWORK, sandbox::network_name(c.network));
         }
     }

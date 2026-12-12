@@ -33,10 +33,12 @@ use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+    JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_AFFINITY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectCpuRateControlInformation,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY,
@@ -62,6 +64,10 @@ const VAR_PACKAGE: &str = "ELFO_PACKAGE";
 /// Variables with the limits requested by an image's manifest.
 pub const VAR_MEMORY: &str = "ELFO_LIMIT_MEMORY";
 pub const VAR_PROCESSES: &str = "ELFO_LIMIT_PROCESSES";
+/// CPU hard cap (1/100 of a percent of the machine), relative weight (1..=9) and affinity mask.
+pub const VAR_CPU_RATE: &str = "ELFO_LIMIT_CPU_RATE";
+pub const VAR_CPU_WEIGHT: &str = "ELFO_LIMIT_CPU_WEIGHT";
+pub const VAR_CPUSET: &str = "ELFO_LIMIT_CPUSET";
 /// Limit on the guest's committed memory (bytes), if nothing was requested.
 const LIMIT_MEMORY: usize = 2 << 30;
 /// Maximum number of guest processes (each fork is a Windows process), if nothing was requested.
@@ -384,6 +390,13 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     // Against fork bombs.
     limits.BasicLimitInformation.ActiveProcessLimit = limit(VAR_PROCESSES, LIMIT_PROCESSES);
+    if let Some(mask) = env::var(VAR_CPUSET)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
+        limits.BasicLimitInformation.Affinity = mask;
+    }
     limits.ProcessMemoryLimit = limit(VAR_MEMORY, LIMIT_MEMORY);
     // SAFETY: `limits` has the size and layout the API expects.
     let ok = unsafe {
@@ -396,6 +409,38 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     };
     if ok == 0 {
         return Err(error("SetInformationJobObject"));
+    }
+    // CPU: a hard cap (`cpus`, quota/period) or a weight (`cpu_shares`), never both.
+    let rate = env::var(VAR_CPU_RATE)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
+    let weight = env::var(VAR_CPU_WEIGHT)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
+    if rate.is_some() || weight.is_some() {
+        // SAFETY: plain C data, zeroed and then filled in.
+        let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { mem::zeroed() };
+        if let Some(r) = rate {
+            cpu.ControlFlags =
+                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+            cpu.Anonymous.CpuRate = r;
+        } else if let Some(w) = weight {
+            cpu.ControlFlags =
+                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
+            cpu.Anonymous.Weight = w;
+        }
+        // SAFETY: `cpu` has the layout the information class expects.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectCpuRateControlInformation,
+                (&cpu as *const JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast::<c_void>(),
+                mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(error("SetInformationJobObject(cpu)"));
+        }
     }
 
     // SAFETY: C data structure, zeroed and filled in field by field.

@@ -95,12 +95,11 @@ fn restart(v: &str) -> String {
     v.to_string()
 }
 
-const WITHOUT_EFFECT: [&str; 40] = [
+const WITHOUT_EFFECT: [&str; 35] = [
     "--ip",
     "--ip6",
     "--link-local-ip",
     "--volume-driver",
-    "-c",
     "--annotation",
     "--blkio-weight-device",
     "--cpu-rt-period",
@@ -114,10 +113,6 @@ const WITHOUT_EFFECT: [&str; 40] = [
     "--io-maxiops",
     "--kernel-memory",
     "--storage-opt",
-    "--cpu-shares",
-    "--cpu-period",
-    "--cpu-quota",
-    "--cpuset-cpus",
     "--cpuset-mems",
     "--memory-swap",
     "--memory-swappiness",
@@ -296,6 +291,18 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
             }
             "--cpus" => {
                 svc.insert("cpus".into(), json!(value(&mut inline)?));
+            }
+            "-c" | "--cpu-shares" => {
+                svc.insert("cpu_shares".into(), json!(value(&mut inline)?));
+            }
+            "--cpu-period" => {
+                svc.insert("cpu_period".into(), json!(value(&mut inline)?));
+            }
+            "--cpu-quota" => {
+                svc.insert("cpu_quota".into(), json!(value(&mut inline)?));
+            }
+            "--cpuset-cpus" => {
+                svc.insert("cpuset".into(), json!(value(&mut inline)?));
             }
             "--ulimit" => {
                 let v = value(&mut inline)?;

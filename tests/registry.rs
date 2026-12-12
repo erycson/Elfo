@@ -262,7 +262,11 @@ fn login_push_pull_and_search() {
     let o = run(&["image", "inspect", "-f", "{{.RepoDigests}}", &name]);
     assert!(out(&o).contains("@sha256:"), "{}", describe(&o));
     let o = run(&["pull", &name]);
-    assert!(out(&o).contains("Image is up to date for"), "{}", describe(&o));
+    assert!(
+        out(&o).contains("Image is up to date for"),
+        "{}",
+        describe(&o)
+    );
     let o = run(&["run", "--rm", &name, "echo", "from the registry"]);
     assert_eq!(out(&o).trim(), "from the registry", "{}", describe(&o));
     let o = run(&["image", "inspect", "-f", "{{json .Config.Labels}}", &name]);

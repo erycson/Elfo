@@ -201,3 +201,72 @@ fn exec_cp_diff_and_export() {
     );
     assert!(elfo(&home, &["rm", "-f", "x"]).status.success());
 }
+
+#[test]
+fn cpu_limits_are_real() {
+    let (home, ctx) = (folder("home-eng-cpu"), folder("ctx-eng-cpu"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    // Like Docker, CPUs that do not exist are refused.
+    let o = elfo(&home, &["run", "--cpus", "9999", "bb", "true"]);
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("Range of CPUs"),
+        "{}",
+        describe(&o)
+    );
+    let o = elfo(&home, &["run", "--cpuset-cpus", "9999", "bb", "true"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("Requested CPUs are not available"),
+        "{}",
+        describe(&o)
+    );
+    let o = elfo(
+        &home,
+        &["run", "--cpus", "1", "--cpu-quota", "5000", "bb", "true"],
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("Conflicting options"),
+        "{}",
+        describe(&o)
+    );
+    // The same work takes much longer under a hard cap.
+    let work = [
+        "bb",
+        "sh",
+        "-c",
+        "i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done; echo done",
+    ];
+    let time = |extra: &[&str]| {
+        let mut a = vec!["run", "--rm"];
+        a.extend_from_slice(extra);
+        a.extend_from_slice(&work);
+        let t = std::time::Instant::now();
+        let o = elfo(&home, &a);
+        assert!(text(&o).contains("done"), "{}", describe(&o));
+        t.elapsed()
+    };
+    let free = time(&[]);
+    let capped = time(&["--cpus", "0.25"]);
+    assert!(
+        capped > free * 3 / 2,
+        "a cap of 0.25 CPU should slow it down: free {free:?}, capped {capped:?}"
+    );
+    // Affinity and shares are accepted and the program still runs.
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--cpuset-cpus",
+            "0",
+            "--cpu-shares",
+            "512",
+            "bb",
+            "echo",
+            "ok",
+        ],
+    );
+    assert!(text(&o).contains("ok"), "{}", describe(&o));
+}
