@@ -38,9 +38,45 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Machine-wide lock around the read-modify-write of the registry files: two processes updating the
+/// same container (the one that started it and the container itself) would lose each other's fields.
+struct Lock(windows_sys::Win32::Foundation::HANDLE);
+
+impl Lock {
+    fn take() -> Lock {
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let name: Vec<u16> = "Local\\elfo-registry-lock\0".encode_utf16().collect();
+        // SAFETY: valid NUL-terminated name; the handle is closed in Drop.
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if !h.is_null() {
+            // SAFETY: handle just created.
+            unsafe { WaitForSingleObject(h, 10_000) };
+        }
+        Lock(h)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: owned handle, released and closed once.
+            unsafe {
+                windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 fn write_fields(path: &std::path::Path, f: &Fields) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let text: String = f.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-    let tmp = path.with_extension("tmp");
+    // A name of its own: two writers must not share the temporary file.
+    let tmp = path.with_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
@@ -75,6 +111,7 @@ pub fn register(image: &str, restart: &str) {
 
 /// What the manifest says about stopping and naming, kept for `stop`, `ps` and `inspect`.
 pub fn record(id: u32, m: &crate::compose::Manifest) {
+    let _lock = Lock::take();
     let mut f = read_fields(&file(id));
     if let Some(s) = m.stop_signal {
         f.insert("stop_signal".into(), s.to_string());
@@ -123,6 +160,7 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
 }
 
 pub fn unset(id: u32, key: &str) {
+    let _lock = Lock::take();
     let mut f = read_fields(&file(id));
     f.remove(key);
     write_fields(&file(id), &f);
@@ -152,6 +190,7 @@ pub fn signal_id(id: u32, signal: u32) {
 }
 
 pub fn set(id: u32, key: &str, value: &str) {
+    let _lock = Lock::take();
     let mut f = read_fields(&file(id));
     f.insert(key.to_string(), value.to_string());
     write_fields(&file(id), &f);

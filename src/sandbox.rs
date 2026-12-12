@@ -613,6 +613,16 @@ pub fn start_child_ac() -> Result<Option<(Input, &'static [u8])>, String> {
 
 /// SID of the guest's AppContainer profile; creates the profile the first time.
 fn profile_appcontainer() -> Result<PSID, String> {
+    // An existing profile is only derived: calling `CreateAppContainerProfile` again while other
+    // loaders are starting can recreate the profile folder under their feet (their `exec-<pid>`
+    // folder vanishes before the child is created: CreateProcessW error 267).
+    if let Some(sid) = derive_existing() {
+        return Ok(sid);
+    }
+    let _lock = ProfileLock::take();
+    if let Some(sid) = derive_existing() {
+        return Ok(sid);
+    }
     // Creating the profile from several loaders at once can fail with E_UNEXPECTED: try again.
     let mut last = Err(String::new());
     for _ in 0..6 {
@@ -623,6 +633,52 @@ fn profile_appcontainer() -> Result<PSID, String> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     last
+}
+
+/// The SID of the profile if its folder is already there.
+fn derive_existing() -> Option<PSID> {
+    let name = utf16(NAME_PROFILE);
+    let mut sid: PSID = ptr::null_mut();
+    // SAFETY: name is NUL-terminated UTF-16; sid receives a SID allocated by the API.
+    if unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) } != 0 {
+        return None;
+    }
+    if profile_folder(sid).is_ok_and(|f| f.is_dir()) {
+        Some(sid)
+    } else {
+        // SAFETY: allocated by the call above, not used afterwards.
+        unsafe { FreeSid(sid) };
+        None
+    }
+}
+
+/// Machine-wide lock around the creation of the profile (one loader at a time).
+struct ProfileLock(HANDLE);
+
+impl ProfileLock {
+    fn take() -> ProfileLock {
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name = utf16(r"Local\elfo-profile-lock");
+        // SAFETY: valid NUL-terminated name; the handle is closed in Drop.
+        let h = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+        if !h.is_null() {
+            // SAFETY: handle just created.
+            unsafe { WaitForSingleObject(h, 30_000) };
+        }
+        ProfileLock(h)
+    }
+}
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: owned handle; released only if it was acquired.
+            unsafe {
+                windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 fn create_profile() -> Result<PSID, String> {
