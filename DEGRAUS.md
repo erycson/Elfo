@@ -319,3 +319,21 @@ Leitura: em RAM, o Elfo fica na frente do Kiri em I/O. Em disco, o custo é o NT
 `getdents` de `/proc`, `/proc/self` e `/proc/self/fd` devolve `DT_LNK` para o que é link (`self`, `mounts`, `exe`, `cwd`, `root`, cada `fd/N`), `DT_DIR` para diretórios e `DT_REG` para o resto; `lstat` de `/proc/self` é link e `readlink` dá o pid. `/proc/self/exe` é sempre o caminho completo do executável no convidado (resolvido na carga e em cada `execve`, inclusive por caminho relativo). Teste: `tests/proclinks.rs`.
 
 - **Dependências no lugar de código próprio:** `tar` (leitura e escrita de camadas; nome longo sai como GNU `L`, não mais pax, então os digests de camadas geradas antes mudam), `serde_json` (manifestos) e `saphyr` (Compose). O SHA-256 continua no BCrypt do Windows (`src/sha256.rs`): já é a API do sistema, sem dependência, e vale a regra de ir direto ao nível do sistema.
+
+### Protótipo: o que funciona dentro de um AppContainer (`examples/ac_proto.rs`, 2026-12-11)
+
+Não faz parte do loader. O pai (sem sandbox) cria handles e os passa ao filho, lançado no AppContainer `elfo.proto`. Resultado medido, sem capacidades de rede:
+
+| Teste | Resultado |
+|---|---|
+| Abrir arquivo do host por caminho | negado (esperado) |
+| `ReadFile`/`WriteFile` em handle herdado do pai | funciona; grava no arquivo de verdade; seek + read de 4 B = 1,3 µs, o piso do Windows |
+| Criar arquivo novo na pasta do host, mesmo com handle da pasta herdado | negado (`0xC0000022`): o handle de pasta não dá direito de criar |
+| Seção compartilhada herdada e seção anônima própria | funcionam |
+| `RtlCloneUserProcess` (o fork do Elfo) dentro do AppContainer | funciona |
+| Pipe anônimo; TCP em loopback entre threads do mesmo AppContainer | funcionam, sem capacidade de rede |
+| `CreateProcess` de dentro do AppContainer | falhou com acesso negado; o loader não usa `CreateProcess` fora do `sandbox.rs` (fork é clone, exec é no mesmo processo), então não bloqueia |
+| Fila em memória compartilhada pai e filho, espera ativa | 0,06 a 0,10 µs por ida e volta (queima um núcleo) |
+| Mesma fila com eventos do Windows | 4,8 a 5,0 µs por ida e volta |
+
+Leitura: o desenho com broker é viável. O pai abre o arquivo e entrega o handle; depois disso `read` e `write` vão direto, sem IPC. Criar arquivo novo e abrir por caminho precisam passar pelo pai, e a fila custa de 0,1 µs (espera ativa) a 5 µs (eventos), bem abaixo dos ~90 µs que o NTFS cobra para criar um arquivo. **Ainda não testado:** conexão para fora da máquina (capacidade `internetClient`), AF_UNIX por arquivo, e o loader inteiro dentro do AppContainer. O AppContainer continua opt-in até a entrega do rootfs por memória e o broker de volumes estarem prontos.
