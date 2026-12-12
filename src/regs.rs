@@ -61,7 +61,7 @@ mod tests {
     }
 
     #[test]
-    fn escrita_32_bits_zera_metade_alta() {
+    fn write_32_bit_zeroes_the_high_half() {
         let mut c = ctx();
         c.Rax = u64::MAX;
         write(&mut c, Register::EAX, 0x1234_5678).unwrap();
@@ -69,7 +69,7 @@ mod tests {
     }
 
     #[test]
-    fn escrita_8_bits_preserva_resto() {
+    fn write_8_bit_preserves_the_rest() {
         let mut c = ctx();
         c.Rbx = 0xAABB_CCDD_EEFF_1122;
         write(&mut c, Register::BL, 0x99).unwrap();
@@ -77,7 +77,7 @@ mod tests {
     }
 
     #[test]
-    fn ah_le_e_escreve_byte_alto() {
+    fn ah_reads_and_writes_the_high_byte() {
         let mut c = ctx();
         c.Rax = 0x0000_0000_0000_AB00;
         assert_eq!(read(&mut c, Register::AH).unwrap(), 0xAB);

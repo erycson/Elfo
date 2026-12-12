@@ -1,13 +1,13 @@
 //! Sequência de carga: mm -> arquivos/proc -> imagem (+ interpretador) -> reescrita
 //! -> proteção -> VEH -> pilha -> entry.
 
-use crate::compose::Manifesto;
+use crate::compose::Manifest;
 use crate::elf::{self, Elf, PF_R, PF_W, PF_X};
-use crate::exec::Programa;
-use crate::imagem::Imagem;
+use crate::exec::Program;
+use crate::image::Image;
 use crate::procfs;
 use crate::stack::{self, AT_BASE, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM};
-use crate::{files, fsemu, image, mm, processo, rewrite, sinais, threads, trace, veh};
+use crate::{elf_image, files, fsemu, mm, process, rewrite, signals, threads, trace, veh};
 use std::convert::Infallible;
 use std::env;
 use std::fs;
@@ -17,7 +17,7 @@ const PAGE_SIZE: u64 = 4096;
 
 /// Raiz do convidado: a variável ELFO_ROOT, se definida (ex.: uma distro inteira com /usr e /lib),
 /// ou a pasta do programa.
-fn raiz_do_convidado(program: &Path) -> PathBuf {
+fn guest_root(program: &Path) -> PathBuf {
     match env::var_os("ELFO_ROOT") {
         Some(r) => PathBuf::from(r),
         None => program.parent().unwrap_or(Path::new(".")).to_path_buf(),
@@ -25,8 +25,8 @@ fn raiz_do_convidado(program: &Path) -> PathBuf {
 }
 
 /// Caminho do programa visto de dentro da raiz; fora dela, só o nome, na raiz.
-fn caminho_no_convidado(program: &Path, root: &Path, nome: &str) -> String {
-    let absoluto = |p: &Path| {
+fn path_in_guest(program: &Path, root: &Path, name: &str) -> String {
+    let absolute = |p: &Path| {
         let p = if p.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -34,18 +34,18 @@ fn caminho_no_convidado(program: &Path, root: &Path, nome: &str) -> String {
         };
         std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
     };
-    match absoluto(program).strip_prefix(absoluto(root)) {
+    match absolute(program).strip_prefix(absolute(root)) {
         Ok(rel) => format!(
             "/{}",
             rel.to_string_lossy()
                 .replace(std::path::MAIN_SEPARATOR, "/")
         ),
-        Err(_) => format!("/{nome}"),
+        Err(_) => format!("/{name}"),
     }
 }
 
 /// Variáveis que só existem por o hospedeiro ser Windows.
-const SO_DO_WINDOWS: &[&str] = &[
+const WINDOWS_ONLY: &[&str] = &[
     "ALLUSERSPROFILE",
     "APPDATA",
     "COMMONPROGRAMFILES",
@@ -78,7 +78,7 @@ const SO_DO_WINDOWS: &[&str] = &[
 ];
 
 /// O valor traz um caminho do Windows (`C:\...` ou `C:/...`)?
-fn caminho_do_windows(v: &str) -> bool {
+fn windows_path(v: &str) -> bool {
     let b = v.as_bytes();
     (0..b.len()).any(|i| {
         b[i].is_ascii_alphabetic()
@@ -90,7 +90,7 @@ fn caminho_do_windows(v: &str) -> bool {
 
 /// O ambiente de um Linux: o que o usuário definiu passa, o que é do Windows não, e o básico
 /// que um login do root daria é completado.
-fn ambiente_do_convidado(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
+fn guest_environment(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
     let mut envp: Vec<String> = vars
         .filter(|(k, v)| {
             let k = k.to_ascii_uppercase();
@@ -99,12 +99,12 @@ fn ambiente_do_convidado(vars: impl Iterator<Item = (String, String)>) -> Vec<St
                 && k != "LOADER_TRACE"
                 && !k.contains('(')
                 && !k.starts_with("PROCESSOR_")
-                && !SO_DO_WINDOWS.contains(&k.as_str())
-                && !caminho_do_windows(v)
+                && !WINDOWS_ONLY.contains(&k.as_str())
+                && !windows_path(v)
         })
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
-    for (nome, valor) in [
+    for (name, value) in [
         (
             "PATH",
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -115,11 +115,11 @@ fn ambiente_do_convidado(vars: impl Iterator<Item = (String, String)>) -> Vec<St
         ("SHELL", "/bin/sh"),
         ("TERM", "xterm-256color"),
     ] {
-        let tem = envp
+        let has = envp
             .iter()
-            .any(|e| e.split_once('=').is_some_and(|(k, _)| k == nome));
-        if !tem {
-            envp.push(format!("{nome}={valor}"));
+            .any(|e| e.split_once('=').is_some_and(|(k, _)| k == name));
+        if !has {
+            envp.push(format!("{name}={value}"));
         }
     }
     envp
@@ -132,139 +132,139 @@ const PHENT: u64 = 56;
 /// assume a entrada; ele então carrega as bibliotecas com mmap, como no Linux.
 pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> {
     mm::init()?;
-    let root = raiz_do_convidado(program);
-    let nome = program
+    let root = guest_root(program);
+    let name = program
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     files::init(root.clone(), &files::tmpfs_from_env());
-    let envp = ambiente_do_convidado(
+    let envp = guest_environment(
         env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
     );
-    let caminho = caminho_no_convidado(program, &root, &nome);
+    let path = path_in_guest(program, &root, &name);
     // O argv[0] é o caminho como o convidado o vê, nunca o do hospedeiro.
     let mut argv = guest_args.to_vec();
-    if let Some(primeiro) = argv.first_mut() {
-        primeiro.clone_from(&caminho);
+    if let Some(first) = argv.first_mut() {
+        first.clone_from(&path);
     }
 
-    let dados =
+    let data =
         fs::read(program).map_err(|e| format!("nao consegui ler {}: {e}", program.display()))?;
-    parte_final(caminho, nome, dados, argv, envp)
+    part_final(path, name, data, argv, envp)
 }
 
 /// Executa uma imagem (degrau 7): a camada do rootfs fica em RAM e os volumes apontam para o
 /// host. `extra` substitui o `cmd` do manifesto. Só retorna em erro.
-pub fn run_imagem(img: &Imagem, m: &Manifesto, extra: &[String]) -> Result<Infallible, String> {
+pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallible, String> {
     mm::init()?;
     files::init(PathBuf::from("."), &["/".to_string()]);
-    img.monta(m)?;
-    crate::portas::inicia(&m.portas, m.rede);
-    crate::cred::define_usuario(&m.user)?;
+    img.mount(m)?;
+    crate::ports::start(&m.ports, m.network);
+    crate::cred::define_user(&m.user)?;
     files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
-    let envp = ambiente_do_convidado(m.env.iter().cloned());
+    let envp = guest_environment(m.env.iter().cloned());
     let mut argv = m.argv(extra);
-    let caminho = acha_programa(&argv[0], &envp)?;
-    let nome = caminho.rsplit('/').next().unwrap_or("").to_string();
-    argv[0].clone_from(&caminho);
-    let dados = files::le_tudo(files::ops::AT_FDCWD, &caminho)
-        .map_err(|e| format!("nao consegui ler {caminho} (errno {})", -e))?;
-    crate::saude::prepara(
-        m.saude.clone(),
+    let path = find_program(&argv[0], &envp)?;
+    let name = path.rsplit('/').next().unwrap_or("").to_string();
+    argv[0].clone_from(&path);
+    let data = files::read_everything(files::ops::AT_FDCWD, &path)
+        .map_err(|e| format!("nao consegui ler {path} (errno {})", -e))?;
+    crate::health::prepare(
+        m.health.clone(),
         &envp,
-        m.reinicio != crate::saude::Reinicio::Nunca,
+        m.restart != crate::health::Restart::Never,
     );
-    parte_final(caminho, nome, dados, argv, envp)
+    part_final(path, name, data, argv, envp)
 }
 
 /// Caminho do programa dentro da imagem: o dado, se tem barra, ou o primeiro do PATH.
-pub fn acha_programa(nome: &str, envp: &[String]) -> Result<String, String> {
-    if nome.contains('/') {
-        return Ok(nome.to_string());
+pub fn find_program(name: &str, envp: &[String]) -> Result<String, String> {
+    if name.contains('/') {
+        return Ok(name.to_string());
     }
     let path = envp
         .iter()
         .find_map(|e| e.strip_prefix("PATH="))
         .unwrap_or("/usr/bin:/bin");
     path.split(':')
-        .map(|d| format!("{}/{nome}", d.trim_end_matches('/')))
-        .find(|c| files::ops::stat_guest(c).is_ok_and(|s| !s.eh_dir()))
-        .ok_or_else(|| format!("{nome}: nao encontrado no PATH da imagem"))
+        .map(|d| format!("{}/{name}", d.trim_end_matches('/')))
+        .find(|c| files::ops::stat_guest(c).is_ok_and(|s| !s.is_dir()))
+        .ok_or_else(|| format!("{name}: nao encontrado no PATH da imagem"))
 }
 
-fn parte_final(
-    caminho: String,
-    nome: String,
-    dados: Vec<u8>,
+fn part_final(
+    path: String,
+    name: String,
+    data: Vec<u8>,
     argv: Vec<String>,
     envp: Vec<String>,
 ) -> Result<Infallible, String> {
-    let elf = elf::parse(&dados)?;
+    let elf = elf::parse(&data)?;
     let interp = match &elf.interp {
         None => None,
-        Some(guest) => Some(le_interpretador(guest)?),
+        Some(guest) => Some(read_interpreter(guest)?),
     };
-    let programa = Programa {
-        caminho,
-        nome,
-        dados,
+    let program = Program {
+        path,
+        name,
+        data,
         elf,
         interp,
         argv,
         envp,
     };
-    threads::registra_principal();
-    crate::arvore::inicia();
+    threads::register_main();
+    crate::tree::start();
     veh::install();
-    let (entry, sp) = instala(programa)?;
-    crate::saude::start();
+    let (entry, sp) = install(program)?;
+    crate::health::start();
     // SAFETY: entry e sp pertencem à imagem e à pilha recém-mapeadas; o VEH já está instalado.
     unsafe { enter(entry, sp) }
 }
 
 /// execve: descarta o programa atual e salta para `p`. Já não há para onde voltar em erro.
-pub fn substituir(p: Programa) -> ! {
+pub fn replace(p: Program) -> ! {
     mm::flush_shared();
-    files::fecha_no_exec();
-    veh::limpa_sites();
-    image::libera();
-    stack::libera();
+    files::close_in_exec();
+    veh::clear_sites();
+    elf_image::release();
+    stack::release();
     fsemu::set_base(0);
-    sinais::no_exec();
-    match mm::reset().and_then(|()| instala(p)) {
+    signals::no_exec();
+    match mm::reset().and_then(|()| install(p)) {
         // SAFETY: como em `run`.
         Ok((entry, sp)) => unsafe { enter(entry, sp) },
         Err(e) => {
             eprintln!("[loader] execve: {e}");
-            processo::morrer_por_sinal(11)
+            process::die_by_signal(11)
         }
     }
 }
 
-fn le_interpretador(guest: &str) -> Result<(String, Vec<u8>, Elf), String> {
-    let dados = files::le_tudo(files::ops::AT_FDCWD, guest)
+fn read_interpreter(guest: &str) -> Result<(String, Vec<u8>, Elf), String> {
+    let data = files::read_everything(files::ops::AT_FDCWD, guest)
         .map_err(|e| format!("interpretador {guest}: errno {}", -e))?;
-    let elf = elf::parse(&dados).map_err(|e| format!("interpretador {guest}: {e}"))?;
+    let elf = elf::parse(&data).map_err(|e| format!("interpretador {guest}: {e}"))?;
     if !elf.is_dyn() {
         return Err(format!("interpretador {guest} precisa ser ET_DYN"));
     }
-    Ok((guest.to_string(), dados, elf))
+    Ok((guest.to_string(), data, elf))
 }
 
 /// Mapeia a imagem (e o interpretador), monta a pilha e devolve (entrada, rsp).
-fn instala(p: Programa) -> Result<(u64, u64), String> {
+fn install(p: Program) -> Result<(u64, u64), String> {
     let elf = &p.elf;
-    let base = image::load(elf, &p.dados)?;
+    let base = elf_image::load(elf, &p.data)?;
     veh::add_sites(rewrite::rewrite(elf, base)?);
-    image::protect(elf, base)?;
-    record_image(elf, base, &p.nome);
+    elf_image::protect(elf, base)?;
+    record_image(elf, base, &p.name);
     let main_entry = base + elf.entry;
 
     let (entry, interp_base) = match &p.interp {
         None => (main_entry, 0),
-        Some((guest, dados, elf)) => {
-            let base = image::load(elf, dados)?;
+        Some((guest, data, elf)) => {
+            let base = elf_image::load(elf, data)?;
             veh::add_sites(rewrite::rewrite(elf, base)?);
-            image::protect(elf, base)?;
+            elf_image::protect(elf, base)?;
             record_image(elf, base, guest);
             trace!("interpretador {guest} em 0x{base:x}");
             (base + elf.entry, base)
@@ -280,7 +280,7 @@ fn instala(p: Programa) -> Result<(u64, u64), String> {
     );
     let aux = auxv(elf, base, main_entry, interp_base);
     let sp = stack::fill(stack_region, stack_base, &p.argv, &p.envp, &aux);
-    procfs::set_process(p.dados, p.caminho, p.nome, p.argv, p.envp);
+    procfs::set_process(p.data, p.path, p.name, p.argv, p.envp);
     trace!("entry=0x{entry:x} sp=0x{sp:x}");
     Ok((entry, sp))
 }
@@ -322,7 +322,7 @@ unsafe fn enter(entry: u64, sp: u64) -> ! {
     let rsp: u64;
     // SAFETY: só lê o rsp.
     unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
-    threads::guarda_rsp(rsp);
+    threads::keep_rsp(rsp);
     // SAFETY: o trecho de assembly não retorna; os registradores de entrada são explícitos.
     unsafe {
         std::arch::asm!(
@@ -342,7 +342,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nada_do_windows_chega_ao_convidado() {
+    fn nothing_from_windows_reaches_the_guest() {
         let vars = [
             ("Path", r"C:\Windows;C:\x"),
             ("SystemRoot", r"C:\Windows"),
@@ -353,17 +353,17 @@ mod tests {
             ("URL", "http://exemplo/a:/b"),
             ("HOME", "/home/a"),
         ];
-        let envp = ambiente_do_convidado(vars.iter().map(|(k, v)| ((*k).into(), (*v).into())));
-        for esperado in [
+        let envp = guest_environment(vars.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        for expected in [
             "LANG=pt_BR.UTF-8",
             "URL=http://exemplo/a:/b",
             "HOME=/home/a",
         ] {
-            assert!(envp.iter().any(|e| e == esperado), "{envp:?}");
+            assert!(envp.iter().any(|e| e == expected), "{envp:?}");
         }
         assert!(envp.iter().any(|e| e.starts_with("PATH=/usr/local/sbin:")));
-        let vazou = |e: &String| e.contains(char::from(0x5C)) || e.starts_with("Path=");
-        assert!(!envp.iter().any(vazou), "{envp:?}");
+        let leaked = |e: &String| e.contains(char::from(0x5C)) || e.starts_with("Path=");
+        assert!(!envp.iter().any(leaked), "{envp:?}");
         assert_eq!(envp.iter().filter(|e| e.starts_with("HOME=")).count(), 1);
     }
 }

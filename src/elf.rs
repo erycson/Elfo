@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn aceita_et_exec_x86_64_com_pt_load() {
+    fn accepts_et_exec_x86_64_with_pt_load() {
         let elf = parse(&elf_with(2, 0x3e, PT_LOAD)).unwrap();
         assert_eq!(elf.entry, 0x40_1000);
         assert_eq!(elf.segments.len(), 1);
@@ -184,25 +184,25 @@ mod tests {
     }
 
     #[test]
-    fn rejeita_arquitetura_que_nao_e_x86_64() {
+    fn rejects_non_x86_64_architecture() {
         let err = parse(&elf_with(2, 0xB7, PT_LOAD)).err().unwrap();
         assert!(err.contains("x86-64"), "{err}");
     }
 
     #[test]
-    fn aceita_et_dyn_e_marca_como_dinamico() {
+    fn accepts_et_dyn_and_marks_it_dynamic() {
         let elf = parse(&elf_with(3, 0x3e, PT_LOAD)).unwrap();
         assert!(elf.is_dyn());
     }
 
     #[test]
-    fn rejeita_tipo_relocavel_sem_pt_load_util() {
+    fn rejects_relocatable_type_without_useful_pt_load() {
         let err = parse(&elf_with(1, 0x3e, PT_LOAD)).err().unwrap();
         assert!(err.contains("e_type"), "{err}");
     }
 
     #[test]
-    fn pt_interp_vira_caminho_do_interpretador() {
+    fn pt_interp_becomes_interpreter_path() {
         // Duas entradas: PT_LOAD (o proprio cabecalho) e PT_INTERP apontando para "/lib/x".
         let mut d = elf_with(3, 0x3e, PT_LOAD);
         d[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
@@ -218,12 +218,12 @@ mod tests {
     }
 
     #[test]
-    fn rejeita_arquivo_que_nao_e_elf() {
+    fn rejects_non_elf_file() {
         assert!(parse(b"MZ not elf at all, just some bytes padding padding padding padding padding padding padding").is_err());
     }
 
     #[test]
-    fn rejeita_segmento_alem_do_fim_do_arquivo() {
+    fn rejects_segment_beyond_end_of_file() {
         let mut d = elf_with(2, 0x3e, PT_LOAD);
         d[64 + 8..64 + 16].copy_from_slice(&10_000u64.to_le_bytes()); // p_offset
         assert!(parse(&d).is_err());

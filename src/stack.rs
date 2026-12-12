@@ -21,18 +21,18 @@ pub const AT_RANDOM: u64 = 25;
 pub const AT_EXECFN: u64 = 31;
 
 /// Pilha do programa atual.
-static ATUAL: AtomicU64 = AtomicU64::new(0);
+static CURRENT: AtomicU64 = AtomicU64::new(0);
 
 /// execve: devolve a pilha do programa antigo.
-pub fn libera() {
-    let p = ATUAL.swap(0, Ordering::Relaxed);
+pub fn release() {
+    let p = CURRENT.swap(0, Ordering::Relaxed);
     if p != 0 {
         // SAFETY: base devolvida por VirtualAlloc; ninguém mais roda nela.
         unsafe { VirtualFree(p as *mut std::ffi::c_void, 0, MEM_RELEASE) };
     }
 }
 
-/// Reserva a pilha. Devolve o endereço base e a fatia que a cobre (vale até `libera`).
+/// Reserva a pilha. Devolve o endereço base e a fatia que a cobre (vale até `release`).
 pub fn alloc() -> Result<(u64, &'static mut [u8]), String> {
     // SAFETY: pedido ao sistema de uma região nova, sem sobreposição com nada existente.
     let p = unsafe {
@@ -49,8 +49,8 @@ pub fn alloc() -> Result<(u64, &'static mut [u8]), String> {
             std::io::Error::last_os_error()
         ));
     }
-    ATUAL.store(p as u64, Ordering::Relaxed);
-    // SAFETY: a região foi commitada com STACK_SIZE bytes RW e só `libera` a devolve.
+    CURRENT.store(p as u64, Ordering::Relaxed);
+    // SAFETY: a região foi commitada com STACK_SIZE bytes RW e só `release` a devolve.
     let region = unsafe { slice::from_raw_parts_mut(p.cast::<u8>(), STACK_SIZE) };
     Ok((p as u64, region))
 }
@@ -79,7 +79,7 @@ impl Down<'_> {
 
 fn random16() -> [u8; 16] {
     let mut out = [0u8; 16];
-    crate::sys::aleatorio(&mut out);
+    crate::sys::random(&mut out);
     out
 }
 
@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn pilha_tem_argc_argv_envp_e_auxv_legiveis() {
+    fn stack_has_readable_argc_argv_envp_and_auxv() {
         const BASE: u64 = 0x10_0000;
         let mut region = vec![0u8; 4096];
         let argv = vec!["prog".to_string(), "x".to_string()];

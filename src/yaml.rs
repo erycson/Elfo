@@ -1,5 +1,5 @@
 //! YAML do Compose, lido pela crate `saphyr` (YAML 1.2 completo: âncoras, `<<`, escalares em
-//! bloco `|` e `>`, fluxo, aspas). Aqui o resultado vira `Valor`, com a ordem das chaves
+//! bloco `|` e `>`, fluxo, aspas). Aqui o resultado vira `Value`, com a ordem das chaves
 //! preservada. Todo escalar chega como o texto original (`1.0`, `0755`, `yes` ficam como
 //! escritos); quem consome decide se é número ou booleano. Só um documento é aceito.
 
@@ -7,39 +7,38 @@ use saphyr::{Mapping, ScalarStyle, Yaml, YamlLoader};
 use saphyr_parser::Parser;
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Valor {
-    Escalar(String),
-    Lista(Vec<Valor>),
-    Mapa(Vec<(String, Valor)>),
+pub enum Value {
+    Scalar(String),
+    List(Vec<Value>),
+    Map(Vec<(String, Value)>),
 }
 
-impl Valor {
-    pub fn texto(&self) -> Option<&str> {
+impl Value {
+    pub fn text(&self) -> Option<&str> {
         match self {
-            Valor::Escalar(s) => Some(s),
+            Value::Scalar(s) => Some(s),
             _ => None,
         }
     }
-    pub fn lista(&self) -> Option<&[Valor]> {
+    pub fn list(&self) -> Option<&[Value]> {
         match self {
-            Valor::Lista(l) => Some(l),
+            Value::List(l) => Some(l),
             _ => None,
         }
     }
-    pub fn mapa(&self) -> Option<&[(String, Valor)]> {
+    pub fn map(&self) -> Option<&[(String, Value)]> {
         match self {
-            Valor::Mapa(m) => Some(m),
+            Value::Map(m) => Some(m),
             _ => None,
         }
     }
 }
 
-fn escalar(y: &Yaml) -> Result<String, String> {
+fn scalar(y: &Yaml) -> Result<String, String> {
     match y {
-        Yaml::Representation(t, estilo, _) => {
+        Yaml::Representation(t, style, _) => {
             // `a:` e `a: ~` sem aspas são nulos: texto vazio, como o Compose trata.
-            if matches!(estilo, ScalarStyle::Plain)
-                && matches!(&**t, "~" | "null" | "Null" | "NULL")
+            if matches!(style, ScalarStyle::Plain) && matches!(&**t, "~" | "null" | "Null" | "NULL")
             {
                 Ok(String::new())
             } else {
@@ -52,92 +51,92 @@ fn escalar(y: &Yaml) -> Result<String, String> {
 
 /// Mapa em ordem. `<<` (mescla do YAML 1.1, usada pelo Compose) entra por último e nunca
 /// sobrescreve uma chave escrita no próprio mapa.
-fn mapa(m: &Mapping) -> Result<Vec<(String, Valor)>, String> {
-    let mut proprios: Vec<(String, Valor)> = Vec::new();
-    let mut mesclas: Vec<(String, Valor)> = Vec::new();
+fn map(m: &Mapping) -> Result<Vec<(String, Value)>, String> {
+    let mut own: Vec<(String, Value)> = Vec::new();
+    let mut merges: Vec<(String, Value)> = Vec::new();
     for (k, v) in m {
-        let k = escalar(k).map_err(|_| "chave que nao e texto".to_string())?;
+        let k = scalar(k).map_err(|_| "chave que nao e texto".to_string())?;
         if k == "<<" {
-            let fontes: Vec<&Yaml> = match v.as_sequence() {
+            let sources: Vec<&Yaml> = match v.as_sequence() {
                 Some(l) => l.iter().collect(),
                 None => vec![v],
             };
-            for f in fontes {
-                match valor(f)? {
-                    Valor::Mapa(mm) => mesclas.extend(mm),
+            for f in sources {
+                match value(f)? {
+                    Value::Map(mm) => merges.extend(mm),
                     _ => return Err("`<<` precisa de um mapa".to_string()),
                 }
             }
         } else {
-            proprios.push((k, valor(v)?));
+            own.push((k, value(v)?));
         }
     }
-    for (k, v) in mesclas {
-        if !proprios.iter().any(|(p, _)| *p == k) {
-            proprios.push((k, v));
+    for (k, v) in merges {
+        if !own.iter().any(|(p, _)| *p == k) {
+            own.push((k, v));
         }
     }
-    Ok(proprios)
+    Ok(own)
 }
 
-fn valor(y: &Yaml) -> Result<Valor, String> {
+fn value(y: &Yaml) -> Result<Value, String> {
     match y {
-        Yaml::Tagged(_, dentro) => valor(dentro),
-        Yaml::Sequence(l) => Ok(Valor::Lista(l.iter().map(valor).collect::<Result<_, _>>()?)),
-        Yaml::Mapping(m) => Ok(Valor::Mapa(mapa(m)?)),
+        Yaml::Tagged(_, inside) => value(inside),
+        Yaml::Sequence(l) => Ok(Value::List(l.iter().map(value).collect::<Result<_, _>>()?)),
+        Yaml::Mapping(m) => Ok(Value::Map(map(m)?)),
         Yaml::BadValue => Err("valor invalido".to_string()),
-        _ => Ok(Valor::Escalar(escalar(y)?)),
+        _ => Ok(Value::Scalar(scalar(y)?)),
     }
 }
 
 /// Lê um documento YAML.
-pub fn parse(texto: &str) -> Result<Valor, String> {
-    let mut carregador = YamlLoader::<Yaml>::default();
+pub fn parse(text: &str) -> Result<Value, String> {
+    let mut loader = YamlLoader::<Yaml>::default();
     // Sem interpretar os escalares: o texto escrito é o que chega.
-    carregador.early_parse(false);
-    Parser::new_from_str(texto)
-        .load(&mut carregador, true)
+    loader.early_parse(false);
+    Parser::new_from_str(text)
+        .load(&mut loader, true)
         .map_err(|e| e.to_string())?;
-    if let Some(e) = carregador.error() {
+    if let Some(e) = loader.error() {
         return Err(e.to_string());
     }
-    let mut docs = carregador.into_documents();
+    let mut docs = loader.into_documents();
     match docs.len() {
-        0 => Ok(Valor::Mapa(Vec::new())),
-        1 => valor(&docs.remove(0)),
+        0 => Ok(Value::Map(Vec::new())),
+        1 => value(&docs.remove(0)),
         _ => Err("so um documento e suportado".to_string()),
     }
 }
 
 #[cfg(test)]
-mod testes {
+mod tests {
     use super::*;
 
-    fn e(s: &str) -> Valor {
-        Valor::Escalar(s.to_string())
+    fn e(s: &str) -> Value {
+        Value::Scalar(s.to_string())
     }
 
     #[test]
-    fn mapa_lista_e_fluxo() {
+    fn map_list_and_stream() {
         let v = parse(
             "# topo\nservices:\n  app:\n    image: x:1  # comentario\n    command: [\"a b\", c]\n    \
              environment:\n      A: 1\n      B: 'dois: 2'\n    volumes:\n      - D:\\dados:/dados:ro\n      \
              - type: bind\n        source: /a\n        target: /b\n    cache: {size: 256MB, storage: ram}\n",
         )
         .unwrap();
-        let app = &v.mapa().unwrap()[0].1.mapa().unwrap()[0].1;
-        let m = app.mapa().unwrap();
+        let app = &v.map().unwrap()[0].1.map().unwrap()[0].1;
+        let m = app.map().unwrap();
         assert_eq!(m[0], ("image".into(), e("x:1")));
-        assert_eq!(m[1].1, Valor::Lista(vec![e("a b"), e("c")]));
+        assert_eq!(m[1].1, Value::List(vec![e("a b"), e("c")]));
         assert_eq!(
             m[2].1,
-            Valor::Mapa(vec![("A".into(), e("1")), ("B".into(), e("dois: 2"))])
+            Value::Map(vec![("A".into(), e("1")), ("B".into(), e("dois: 2"))])
         );
-        let vols = m[3].1.lista().unwrap();
+        let vols = m[3].1.list().unwrap();
         assert_eq!(vols[0], e("D:\\dados:/dados:ro"));
         assert_eq!(
             vols[1],
-            Valor::Mapa(vec![
+            Value::Map(vec![
                 ("type".into(), e("bind")),
                 ("source".into(), e("/a")),
                 ("target".into(), e("/b"))
@@ -145,7 +144,7 @@ mod testes {
         );
         assert_eq!(
             m[4].1,
-            Valor::Mapa(vec![
+            Value::Map(vec![
                 ("size".into(), e("256MB")),
                 ("storage".into(), e("ram"))
             ])
@@ -153,19 +152,19 @@ mod testes {
     }
 
     #[test]
-    fn lista_na_indentacao_da_chave_e_aninhada() {
+    fn list_at_key_indentation_is_nested() {
         let v = parse("a:\n- 1\n- - x\n  - y\n- k: v\n  w: z\nb: fim\n").unwrap();
-        let m = v.mapa().unwrap();
-        let l = m[0].1.lista().unwrap();
+        let m = v.map().unwrap();
+        let l = m[0].1.list().unwrap();
         assert_eq!(l[0], e("1"));
-        assert_eq!(l[1], Valor::Lista(vec![e("x"), e("y")]));
-        assert_eq!(l[2].mapa().unwrap().len(), 2);
+        assert_eq!(l[1], Value::List(vec![e("x"), e("y")]));
+        assert_eq!(l[2].map().unwrap().len(), 2);
         assert_eq!(m[1], ("b".into(), e("fim")));
     }
 
     #[test]
-    fn recusa_o_que_nao_suporta() {
-        for ruim in [
+    fn rejects_what_it_does_not_support() {
+        for bad in [
             "a: *x\n",
             "a: 1\na: 2\n",
             "a:\n\tb: 1\n",
@@ -174,12 +173,12 @@ mod testes {
             "a: 1\n---\nb: 2\n",
             "a: 1\n  b: 2\n",
         ] {
-            assert!(parse(ruim).is_err(), "{ruim:?}");
+            assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
-    fn ancoras_mescla_e_blocos() {
+    fn anchors_merge_and_blocks() {
         let v = parse(concat!(
             "x-base: &base\n",
             "  image: a:1\n",
@@ -198,26 +197,26 @@ mod testes {
             "    vazio:\n",
         ))
         .unwrap();
-        let app = v.mapa().unwrap()[1].1.mapa().unwrap()[0]
+        let app = v.map().unwrap()[1].1.map().unwrap()[0]
             .1
-            .mapa()
+            .map()
             .unwrap()
             .to_vec();
-        let pega = |k: &str| app.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-        assert_eq!(pega("image"), Some(e("a:1")));
-        assert_eq!(pega("user"), Some(e("7")));
+        let get = |k: &str| app.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("image"), Some(e("a:1")));
+        assert_eq!(get("user"), Some(e("7")));
         assert_eq!(
-            pega("command"),
+            get("command"),
             Some(e("sh -c
 ls
 "))
         );
         assert_eq!(
-            pega("nota"),
+            get("nota"),
             Some(e("um dois
 "))
         );
-        assert_eq!(pega("zero"), Some(e("0755")));
-        assert_eq!(pega("vazio"), Some(e("")));
+        assert_eq!(get("zero"), Some(e("0755")));
+        assert_eq!(get("vazio"), Some(e("")));
     }
 }

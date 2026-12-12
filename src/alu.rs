@@ -72,7 +72,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sub_igual_da_zero_e_marca_zf() {
+    fn sub_equal_gives_zero_and_sets_zf() {
         let (r, f) = apply(Op::Sub, 5, 5, 8);
         assert_eq!(r, 0);
         assert_eq!(f & ZF, ZF);
@@ -80,7 +80,7 @@ mod tests {
     }
 
     #[test]
-    fn sub_com_emprestimo_marca_cf_e_sf() {
+    fn sub_with_borrow_sets_cf_and_sf() {
         let (r, f) = apply(Op::Sub, 0, 1, 8);
         assert_eq!(r, u64::MAX);
         assert_eq!(f & CF, CF);
@@ -88,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn add_estouro_de_64_bits_marca_cf() {
+    fn add_64_bit_overflow_sets_cf() {
         let (r, f) = apply(Op::Add, u64::MAX, 1, 8);
         assert_eq!(r, 0);
         assert_eq!(f & CF, CF);
@@ -96,27 +96,27 @@ mod tests {
     }
 
     #[test]
-    fn add_32_bits_zera_o_resto_do_resultado() {
+    fn add_32_bits_zeroes_the_rest_of_the_result() {
         let (r, _) = apply(Op::Add, 0xFFFF_FFFF, 1, 4);
         assert_eq!(r, 0);
     }
 
     #[test]
-    fn overflow_com_sinal_marca_of() {
+    fn signed_overflow_sets_of() {
         // 0x7f + 1 em 8 bits: estoura o sinal
         let (_, f) = apply(Op::Add, 0x7F, 1, 1);
         assert_eq!(f & OF, OF);
     }
 
     #[test]
-    fn logicas_limpam_cf_e_of() {
+    fn logic_ops_clear_cf_and_of() {
         let (r, f) = apply(Op::Xor, 0xF0, 0xFF, 1);
         assert_eq!(r, 0x0F);
         assert_eq!(f & (CF | OF), 0);
     }
 
     #[test]
-    fn merge_preserva_bits_que_nao_sao_flags() {
+    fn merge_preserves_non_flag_bits() {
         assert_eq!(merge_flags(0x202 | ZF, SF), 0x202 | SF);
     }
 }

@@ -36,7 +36,7 @@ struct Process {
     /// Bytes do executável, para ler /proc/self/exe.
     exe: Vec<u8>,
     /// Caminho dele no convidado.
-    caminho: String,
+    path: String,
     guest_name: String,
     argv: Vec<String>,
     envp: Vec<String>,
@@ -51,20 +51,20 @@ fn lock() -> MutexGuard<'static, Option<Process>> {
 /// Registra o executável, o nome, o argv e o envp do convidado (na carga e a cada execve).
 pub fn set_process(
     exe: Vec<u8>,
-    caminho: String,
+    path: String,
     guest_name: String,
     argv: Vec<String>,
     envp: Vec<String>,
 ) {
     let mut g = lock();
     // execve de /proc/self/exe: o caminho continua sendo o do executável.
-    let caminho = match &*g {
-        Some(p) if caminho.starts_with("/proc/") => p.caminho.clone(),
-        _ => caminho,
+    let path = match &*g {
+        Some(p) if path.starts_with("/proc/") => p.path.clone(),
+        _ => path,
     };
     *g = Some(Process {
         exe,
-        caminho,
+        path,
         guest_name,
         argv,
         envp,
@@ -85,7 +85,7 @@ pub enum Entry {
 
 /// Pid real deste processo, em texto.
 fn pid_text() -> String {
-    crate::arvore::meu().to_string()
+    crate::tree::my().to_string()
 }
 
 /// Componentes depois de "/proc". O pid real vira "self" no primeiro componente e em task/<pid>.
@@ -139,7 +139,7 @@ pub fn lookup(guest: &str) -> Option<Entry> {
                 .collect(),
         )),
         ["sys", "kernel", f] => {
-            let texto = match *f {
+            let text = match *f {
                 "hostname" => crate::sysv::uts(false),
                 "domainname" => crate::sysv::uts(true),
                 "osrelease" => "6.1.0-elfo".into(),
@@ -149,7 +149,7 @@ pub fn lookup(guest: &str) -> Option<Entry> {
             };
             Some(Entry::File(
                 format!(
-                    "{texto}
+                    "{text}
 "
                 )
                 .into_bytes(),
@@ -174,7 +174,7 @@ pub fn link(guest: &str) -> Option<String> {
         ["self", "exe"] => {
             let g = lock();
             let proc_ = g.as_ref()?;
-            Some(proc_.caminho.clone())
+            Some(proc_.path.clone())
         }
         ["self", "cwd"] => Some(files::ops::cwd()),
         ["self", "root"] => Some("/".into()),
@@ -215,12 +215,12 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
     ]
     .iter()
     .map(|n| {
-        let tipo = match *n {
+        let kind = match *n {
             "fd" => DT_DIR,
             "cwd" | "exe" | "root" => DT_LNK,
             _ => DT_REG,
         };
-        ((*n).to_string(), tipo)
+        ((*n).to_string(), kind)
     })
     .collect();
     if leader {
@@ -313,14 +313,14 @@ fn times() -> Option<KERNEL_USER_TIMES> {
 
 /// Pai pelo que a árvore do convidado diz (1 para o processo inicial ou órfão).
 pub fn ppid() -> u32 {
-    crate::arvore::ppid(std::process::id())
+    crate::tree::ppid(std::process::id())
 }
 
 fn ft_para_i64(ft: FILETIME) -> i64 {
     (i64::from(ft.dwHighDateTime) << 32) | i64::from(ft.dwLowDateTime)
 }
 
-fn agora_ft() -> i64 {
+fn now_ft() -> i64 {
     let mut ft = FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -331,7 +331,7 @@ fn agora_ft() -> i64 {
 }
 
 /// Memória do processo: (memória virtual, memória residente) em bytes. None se a consulta falhar.
-fn memoria() -> Option<(u64, u64)> {
+fn memory() -> Option<(u64, u64)> {
     let vm = query::<VM_COUNTERS_EX>(ProcessVmCounters)?;
     Some((vm.VirtualSize as u64, vm.WorkingSetSize as u64))
 }
@@ -339,7 +339,7 @@ fn memoria() -> Option<(u64, u64)> {
 /// Conteúdo de /proc/self/status (sem tempos de CPU, que ficam em stat).
 fn status(p: &Process) -> String {
     let pid = pid_text();
-    let (vsize, rss) = memoria().unwrap_or((0, 0));
+    let (vsize, rss) = memory().unwrap_or((0, 0));
     let i = crate::cred::ids();
     format!(
         "Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
@@ -367,26 +367,30 @@ fn stat(p: &Process) -> String {
     set(&mut f, 2, format!("({})", comm(p)));
     set(&mut f, 3, "R".into());
     set(&mut f, 4, ppid().to_string());
-    let eu = std::process::id();
-    set(&mut f, 5, crate::arvore::grupo(eu).unwrap_or(0).to_string());
+    let self_pid = std::process::id();
+    set(
+        &mut f,
+        5,
+        crate::tree::group(self_pid).unwrap_or(0).to_string(),
+    );
     set(
         &mut f,
         6,
-        crate::arvore::sessao(eu).unwrap_or(0).to_string(),
+        crate::tree::session(self_pid).unwrap_or(0).to_string(),
     );
     if let Some(t) = times() {
         let ticks = |x: i64| (x / USER_HZ_100NS).to_string();
         set(&mut f, 14, ticks(t.UserTime));
         set(&mut f, 15, ticks(t.KernelTime));
         // starttime: ticks desde o boot. Idade = agora - criação; boot = agora_ms - idade.
-        let idade_ms = (agora_ft() - t.CreateTime).max(0) / 10_000;
-        let boot_ms = unsafe { GetTickCount64() } as i64 - idade_ms;
+        let age_ms = (now_ft() - t.CreateTime).max(0) / 10_000;
+        let boot_ms = unsafe { GetTickCount64() } as i64 - age_ms;
         set(&mut f, 22, (boot_ms.max(0) / 10).to_string());
     }
     set(&mut f, 18, "20".into()); // prioridade do nice 0 (PRI = 20 + nice)
     set(&mut f, 19, "0".into()); // nice: processo normal
     set(&mut f, 20, "1".into()); // uma thread
-    if let Some((vsize, rss)) = memoria() {
+    if let Some((vsize, rss)) = memory() {
         set(&mut f, 23, vsize.to_string());
         set(&mut f, 24, (rss / PAGE).to_string());
     }
@@ -398,16 +402,16 @@ fn stat(p: &Process) -> String {
 /// /proc/self/mountinfo: a raiz do convidado (pasta do host), /proc e os prefixos em RAM
 /// (ELFO_TMPFS, com o mesmo comportamento de tmpfs). Os ids são atribuídos pelo loader.
 fn mountinfo() -> String {
-    let raiz = files::guest_root_host();
-    let mut linhas = vec![
-        format!("1 0 0:1 / / rw - elfo {} rw", raiz.display()),
+    let root = files::guest_root_host();
+    let mut lines = vec![
+        format!("1 0 0:1 / / rw - elfo {} rw", root.display()),
         "2 1 0:2 / /proc rw - proc proc rw".to_string(),
     ];
-    for (i, prefixo) in files::tmpfs_prefixes().iter().enumerate() {
+    for (i, prefix) in files::tmpfs_prefixes().iter().enumerate() {
         let id = 3 + i;
-        linhas.push(format!("{id} 1 0:{id} / {prefixo} rw - tmpfs tmpfs rw"));
+        lines.push(format!("{id} 1 0:{id} / {prefix} rw - tmpfs tmpfs rw"));
     }
-    let mut s = linhas.join("\n");
+    let mut s = lines.join("\n");
     s.push('\n');
     s
 }
@@ -415,8 +419,8 @@ fn mountinfo() -> String {
 /// /proc/mounts: os mesmos pontos de montagem do mountinfo, no formato antigo.
 fn mounts() -> String {
     let mut s = String::from("elfo / elfo rw 0 0\nproc /proc proc rw 0 0\n");
-    for prefixo in files::tmpfs_prefixes() {
-        s.push_str(&format!("tmpfs {prefixo} tmpfs rw 0 0\n"));
+    for prefix in files::tmpfs_prefixes() {
+        s.push_str(&format!("tmpfs {prefix} tmpfs rw 0 0\n"));
     }
     s
 }
@@ -461,42 +465,42 @@ fn uptime() -> String {
 mod tests {
     use super::*;
 
-    fn processo(nome: &str) -> Process {
+    fn process(name: &str) -> Process {
         Process {
             exe: Vec::new(),
-            caminho: "/x".into(),
-            guest_name: nome.into(),
-            argv: vec![nome.into()],
+            path: "/x".into(),
+            guest_name: name.into(),
+            argv: vec![name.into()],
             envp: vec!["A=1".into()],
         }
     }
 
     #[test]
-    fn comm_trunca_em_quinze_bytes() {
-        assert_eq!(comm(&processo("programa-muito-longo")), "programa-muito-");
-        assert_eq!(comm(&processo("ls")), "ls");
+    fn comm_truncates_at_fifteen_bytes() {
+        assert_eq!(comm(&process("programa-muito-longo")), "programa-muito-");
+        assert_eq!(comm(&process("ls")), "ls");
     }
 
     #[test]
-    fn stat_tem_52_campos_com_nome_entre_parenteses() {
-        let s = stat(&processo("ls"));
-        let campos: Vec<&str> = s.split_whitespace().collect();
-        assert_eq!(campos[0], pid_text());
-        assert_eq!(campos[1], "(ls)");
-        assert_eq!(campos[2], "R");
-        assert_eq!(campos.len(), STAT_FIELDS);
+    fn stat_has_52_fields_with_name_in_parentheses() {
+        let s = stat(&process("ls"));
+        let fields: Vec<&str> = s.split_whitespace().collect();
+        assert_eq!(fields[0], pid_text());
+        assert_eq!(fields[1], "(ls)");
+        assert_eq!(fields[2], "R");
+        assert_eq!(fields.len(), STAT_FIELDS);
     }
 
     #[test]
-    fn raiz_lista_self_e_o_pid() {
-        let nomes: Vec<String> = root_entries().into_iter().map(|(n, _)| n).collect();
-        assert!(nomes.contains(&"self".to_string()));
-        assert!(nomes.contains(&pid_text()));
+    fn root_lists_self_and_the_pid() {
+        let names: Vec<String> = root_entries().into_iter().map(|(n, _)| n).collect();
+        assert!(names.contains(&"self".to_string()));
+        assert!(names.contains(&pid_text()));
     }
 
     #[test]
-    fn ambiente_sai_separado_por_nul() {
-        let p = processo("ls");
+    fn environment_is_nul_separated() {
+        let p = process("ls");
         match process_node(&p, &["environ"]) {
             Some(Entry::File(v)) => assert_eq!(v, b"A=1\0"),
             _ => panic!("environ deveria ser arquivo"),
@@ -504,8 +508,8 @@ mod tests {
     }
 
     #[test]
-    fn task_do_pid_aponta_para_as_mesmas_entradas() {
-        let p = processo("ls");
+    fn pid_task_points_to_same_entries() {
+        let p = process("ls");
         let t = pid_text();
         assert!(matches!(
             process_node(&p, &["task", &t, "status"]),

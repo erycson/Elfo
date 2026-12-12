@@ -4,7 +4,7 @@ mod common;
 use common::{describe, fixture, run_loader};
 
 #[test]
-fn hello_musl_imprime_e_sai_com_zero() {
+fn hello_musl_prints_and_exits_with_zero() {
     let out = run_loader(&fixture("musl/hello"), &[], &[]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -16,7 +16,7 @@ fn hello_musl_imprime_e_sai_com_zero() {
 }
 
 #[test]
-fn leitura_de_fs_0_retorna_self_pointer() {
+fn fs_0_read_returns_self_pointer() {
     let out = run_loader(&fixture("musl/fs"), &[], &[]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -28,7 +28,7 @@ fn leitura_de_fs_0_retorna_self_pointer() {
 }
 
 #[test]
-fn args_e_ambiente_chegam_ao_musl() {
+fn args_and_environment_reach_musl() {
     let out = run_loader(
         &fixture("musl/args"),
         &["x", "y"],

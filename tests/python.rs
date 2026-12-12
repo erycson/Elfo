@@ -22,7 +22,7 @@ fn stdout(out: &std::process::Output) -> String {
 }
 
 #[test]
-fn imprime_aritmetica() {
+fn prints_arithmetic() {
     let Some(py) = python() else { return };
     let out = run_loader(&py, &["-c", "print(1+1)"], &PY_ENV);
     assert_eq!(stdout(&out), "2\n", "{}", describe(&out));
@@ -30,9 +30,9 @@ fn imprime_aritmetica() {
 }
 
 #[test]
-fn modulos_nativos_e_stdlib_funcionam() {
+fn native_modules_and_stdlib_work() {
     let Some(py) = python() else { return };
-    let codigo = "import json,re,zlib,hashlib,sqlite3,decimal,math\n\
+    let code = "import json,re,zlib,hashlib,sqlite3,decimal,math\n\
         print(json.dumps({'a': [1, 2]}))\n\
         print(re.sub('o', '0', 'foo'))\n\
         print(zlib.crc32(b'abc'))\n\
@@ -40,28 +40,28 @@ fn modulos_nativos_e_stdlib_funcionam() {
         print(sqlite3.connect(':memory:').execute('select 6*7').fetchone()[0])\n\
         print(decimal.Decimal('0.1') + decimal.Decimal('0.2'))\n\
         print(round(math.pi, 4))\n";
-    let out = run_loader(&py, &["-c", codigo], &PY_ENV);
-    let esperado = "{\"a\": [1, 2]}\nf00\n891568578\nf6cf96cf6bd160cd\n42\n0.3\n3.1416\n";
-    assert_eq!(stdout(&out), esperado, "{}", describe(&out));
+    let out = run_loader(&py, &["-c", code], &PY_ENV);
+    let expected = "{\"a\": [1, 2]}\nf00\n891568578\nf6cf96cf6bd160cd\n42\n0.3\n3.1416\n";
+    assert_eq!(stdout(&out), expected, "{}", describe(&out));
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
 }
 
 #[test]
-fn escreve_arquivo_no_disco_do_host() {
+fn writes_file_to_host_disk() {
     let Some(py) = python() else { return };
-    let alvo = fixture("alpine-py/teste-escrita-python.txt");
-    let codigo = "open('/teste-escrita-python.txt', 'w').write('ola do python\\n')";
-    let out = run_loader(&py, &["-c", codigo], &PY_ENV);
+    let target = fixture("alpine-py/teste-escrita-python.txt");
+    let code = "open('/teste-escrita-python.txt', 'w').write('ola do python\\n')";
+    let out = run_loader(&py, &["-c", code], &PY_ENV);
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
-    let conteudo = std::fs::read_to_string(&alvo).unwrap_or_default();
-    let _ = std::fs::remove_file(&alvo);
-    assert_eq!(conteudo, "ola do python\n", "{}", describe(&out));
+    let content = std::fs::read_to_string(&target).unwrap_or_default();
+    let _ = std::fs::remove_file(&target);
+    assert_eq!(content, "ola do python\n", "{}", describe(&out));
 }
 
 #[test]
-fn threading_e_subprocesso_asyncio() {
+fn threading_and_subprocess_asyncio() {
     let Some(py) = python() else { return };
-    let codigo = "import asyncio,threading,queue,subprocess,sys\n\
+    let code = "import asyncio,threading,queue,subprocess,sys\n\
         from concurrent.futures import ThreadPoolExecutor\n\
         q = queue.Queue()\n\
         t = [threading.Thread(target=lambda n=n: q.put(n * n)) for n in range(20)]\n\
@@ -75,7 +75,7 @@ fn threading_e_subprocesso_asyncio() {
         \x20   o, _ = await p.communicate()\n\
         \x20   print(o.decode().strip(), p.returncode)\n\
         asyncio.run(roda())\n";
-    let out = run_loader(&py, &["-c", codigo], &PY_ENV);
+    let out = run_loader(&py, &["-c", code], &PY_ENV);
     assert_eq!(stdout(&out), "2470\n100\n7\n8 0\n", "{}", describe(&out));
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
 }

@@ -107,8 +107,8 @@ impl Drop for Section {
 impl Section {
     /// Dá a outro processo (ou a este) um handle herdável para a seção, que quem chama passa a
     /// contar: devolve o valor dele no destino. `None` se o processo já se foi.
-    pub fn entrega_a(&self, pid: u32) -> Option<u32> {
-        com_processo(pid, |p| {
+    pub fn delivery(&self, pid: u32) -> Option<u32> {
+        with_process(pid, |p| {
             let mut h: HANDLE = std::ptr::null_mut();
             // SAFETY: handles válidos; o destino recebe um handle herdável.
             let ok = unsafe {
@@ -129,15 +129,15 @@ impl Section {
 }
 
 /// Handle próprio para a seção que `h` (um handle deste processo) guarda.
-pub fn duplica_local(h: u32) -> Result<Section, i64> {
-    let mut novo: HANDLE = std::ptr::null_mut();
+pub fn duplicate_local(h: u32) -> Result<Section, i64> {
+    let mut new: HANDLE = std::ptr::null_mut();
     // SAFETY: `h` foi entregue a este processo e continua aberto.
     let ok = unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
             h as usize as HANDLE,
             GetCurrentProcess(),
-            &mut novo,
+            &mut new,
             0,
             1,
             DUPLICATE_SAME_ACCESS,
@@ -146,13 +146,13 @@ pub fn duplica_local(h: u32) -> Result<Section, i64> {
     if ok == 0 {
         Err(-ENOMEM)
     } else {
-        Ok(Section(novo))
+        Ok(Section(new))
     }
 }
 
-/// Fecha o handle `h` do processo `pid` (entregue por `entrega_a`).
-pub fn fecha_em(pid: u32, h: u32) {
-    com_processo(pid, |p| {
+/// Fecha o handle `h` do processo `pid` (entregue por `delivery`).
+pub fn close_in(pid: u32, h: u32) {
+    with_process(pid, |p| {
         // SAFETY: handle entregue a `p` e fechado só aqui.
         unsafe {
             DuplicateHandle(
@@ -168,7 +168,7 @@ pub fn fecha_em(pid: u32, h: u32) {
     });
 }
 
-fn com_processo<R>(pid: u32, f: impl FnOnce(HANDLE) -> R) -> Option<R> {
+fn with_process<R>(pid: u32, f: impl FnOnce(HANDLE) -> R) -> Option<R> {
     if pid == std::process::id() {
         // SAFETY: pseudo-handle.
         return Some(f(unsafe { GetCurrentProcess() }));
@@ -226,9 +226,9 @@ pub fn create_anon(size: u64) -> Result<Section, i64> {
 
 /// Seção de paginação com nome, de `size` bytes, e o mutex do mesmo nome: memória que todos os
 /// processos do Elfo dividem (a tabela de travas). Nasce zerada e some com o último processo.
-pub fn com_nome(nome: &str, size: u64) -> Option<(Section, HANDLE)> {
+pub fn with_name(name: &str, size: u64) -> Option<(Section, HANDLE)> {
     let wide = |s: String| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
-    let (secao, mutex) = (wide(nome.to_string()), wide(format!("{nome}-m")));
+    let (section, mutex) = (wide(name.to_string()), wide(format!("{name}-m")));
     // SAFETY: nomes terminados em zero; sem arquivo de origem.
     let h = unsafe {
         CreateFileMappingW(
@@ -237,7 +237,7 @@ pub fn com_nome(nome: &str, size: u64) -> Option<(Section, HANDLE)> {
             PAGE_READWRITE,
             (size >> 32) as u32,
             size as u32,
-            secao.as_ptr(),
+            section.as_ptr(),
         )
     };
     if h.is_null() {
@@ -289,15 +289,15 @@ pub fn commit(addr: u64, len: u64) -> Result<(), i64> {
 }
 
 /// Aplica `prot` (Win32) em [addr, addr+len), já commitado.
-pub fn protege(addr: u64, len: u64, prot: u32) -> Result<(), i64> {
-    let mut antes = 0u32;
+pub fn protect(addr: u64, len: u64, prot: u32) -> Result<(), i64> {
+    let mut before = 0u32;
     // SAFETY: o kernel valida o intervalo; falha sem efeito.
-    let ok = unsafe { VirtualProtect(addr as *const c_void, len as usize, prot, &mut antes) };
+    let ok = unsafe { VirtualProtect(addr as *const c_void, len as usize, prot, &mut before) };
     if ok == 0 { Err(-ENOMEM) } else { Ok(()) }
 }
 
 /// Percorre as regiões de [addr, addr+len): (início, bytes, informação do kernel).
-pub fn regioes(
+pub fn regions(
     addr: u64,
     len: u64,
     mut f: impl FnMut(u64, u64, &MEMORY_BASIC_INFORMATION) -> Result<(), i64>,
@@ -318,23 +318,23 @@ pub fn regioes(
         if n == 0 {
             return Err(-ENOMEM);
         }
-        let fim = (info.BaseAddress as u64 + info.RegionSize as u64).min(end);
-        f(a, fim - a, &info)?;
-        a = fim;
+        let end = (info.BaseAddress as u64 + info.RegionSize as u64).min(end);
+        f(a, end - a, &info)?;
+        a = end;
     }
     Ok(())
 }
 
 /// Avisa que o conteúdo de [addr, addr+len) não interessa mais (`MEM_RESET`): as páginas inteiras
 /// do intervalo podem sair da RAM sem ir para o arquivo de paginação.
-pub fn descarta(addr: u64, len: u64) {
+pub fn discard(addr: u64, len: u64) {
     let ini = addr.next_multiple_of(4096);
-    let fim = (addr + len) & !4095;
-    if ini >= fim {
+    let end = (addr + len) & !4095;
+    if ini >= end {
         return;
     }
     let mut base = ini as *mut c_void;
-    let mut size = (fim - ini) as usize;
+    let mut size = (end - ini) as usize;
     // SAFETY: intervalo commitado do chamador; MEM_RESET não muda proteção nem commit.
     unsafe {
         NtAllocateVirtualMemory(
@@ -346,12 +346,12 @@ pub fn descarta(addr: u64, len: u64) {
             PAGE_READWRITE,
         );
         // Destravar uma página não travada a retira do working set.
-        VirtualUnlock(ini as *const c_void, (fim - ini) as usize);
+        VirtualUnlock(ini as *const c_void, (end - ini) as usize);
     }
 }
 
 /// Mapeia `len` bytes de `sec` no placeholder que começa em `addr` (do mesmo tamanho).
-pub fn preenche(addr: u64, sec: &Section, off: u64, len: u64, prot: u32) -> Result<(), i64> {
+pub fn fill(addr: u64, sec: &Section, off: u64, len: u64, prot: u32) -> Result<(), i64> {
     let mut base = addr as *mut c_void;
     let mut off = off as i64;
     let mut size = len as usize;
@@ -373,7 +373,7 @@ pub fn preenche(addr: u64, sec: &Section, off: u64, len: u64, prot: u32) -> Resu
 }
 
 /// Desfaz a view em `addr` deixando um placeholder: o endereço continua reservado e o acesso falha.
-pub fn esvazia(addr: u64) {
+pub fn empty(addr: u64) {
     // SAFETY: `addr` é a base de uma view que substituiu um placeholder.
     unsafe {
         NtUnmapViewOfSectionEx(
@@ -385,7 +385,7 @@ pub fn esvazia(addr: u64) {
 }
 
 /// Reserva `len` bytes de endereço como um placeholder (`at`: endereço pedido, múltiplo de 64 KB).
-pub fn reserva_placeholder(at: Option<u64>, len: u64) -> Result<u64, i64> {
+pub fn reserve_placeholder(at: Option<u64>, len: u64) -> Result<u64, i64> {
     let mut base: *mut c_void = at.map_or(null_mut(), |a| a as *mut c_void);
     let mut size = len as usize;
     // SAFETY: reserva endereço sem memória; falha sem efeito.
@@ -403,18 +403,18 @@ pub fn reserva_placeholder(at: Option<u64>, len: u64) -> Result<u64, i64> {
     check(st).map(|()| base as u64)
 }
 
-/// Divide ou junta (`modo`) placeholders em [addr, addr+len).
-fn ajusta_placeholder(addr: u64, len: u64, modo: u32) -> Result<(), i64> {
+/// Divide ou junta (`mode`) placeholders em [addr, addr+len).
+fn adjust_placeholder(addr: u64, len: u64, mode: u32) -> Result<(), i64> {
     let mut b = addr as *mut c_void;
     let mut l = len as usize;
     // SAFETY: o kernel valida que o intervalo é feito de placeholders (ou parte de um só).
-    let st = unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut b, &mut l, MEM_RELEASE | modo) };
+    let st = unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut b, &mut l, MEM_RELEASE | mode) };
     check(st)
 }
 
 /// Alocação (reserva, placeholder ou view) que contém `addr`: (início, fim).
-fn alocacao(addr: u64) -> Result<(u64, u64), i64> {
-    let consulta = |a: u64| {
+fn allocation(addr: u64) -> Result<(u64, u64), i64> {
+    let query = |a: u64| {
         // SAFETY: a estrutura é só de inteiros e ponteiros; zerada é válida como saída.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: ponteiro e tamanho da estrutura de saída corretos.
@@ -432,38 +432,38 @@ fn alocacao(addr: u64) -> Result<(u64, u64), i64> {
             )
         })
     };
-    let (base, mut fim) = consulta(addr).ok_or(-ENOMEM)?;
-    while let Some((b, f)) = consulta(fim) {
+    let (base, mut end) = query(addr).ok_or(-ENOMEM)?;
+    while let Some((b, f)) = query(end) {
         if b != base {
             break;
         }
-        fim = f;
+        end = f;
     }
-    Ok((base, fim))
+    Ok((base, end))
 }
 
 /// Faz de [addr, addr+len), todo coberto por placeholders, um placeholder só.
-pub fn isola(addr: u64, len: u64) -> Result<(), i64> {
-    let fim = addr + len;
+pub fn isolate(addr: u64, len: u64) -> Result<(), i64> {
+    let end = addr + len;
     let mut a = addr;
-    let mut pedacos = 0;
-    while a < fim {
-        let (base, topo) = alocacao(a)?;
-        let b = topo.min(fim);
-        if base < a || topo > b {
-            ajusta_placeholder(a, b - a, MEM_PRESERVE_PLACEHOLDER)?;
+    let mut pieces = 0;
+    while a < end {
+        let (base, top) = allocation(a)?;
+        let b = top.min(end);
+        if base < a || top > b {
+            adjust_placeholder(a, b - a, MEM_PRESERVE_PLACEHOLDER)?;
         }
-        pedacos += 1;
+        pieces += 1;
         a = b;
     }
-    if pedacos > 1 {
-        ajusta_placeholder(addr, len, MEM_COALESCE_PLACEHOLDERS)?;
+    if pieces > 1 {
+        adjust_placeholder(addr, len, MEM_COALESCE_PLACEHOLDERS)?;
     }
     Ok(())
 }
 
 /// Troca o placeholder [addr, addr+len) por uma reserva privada, sem commit.
-pub fn aloca_privada(addr: u64, len: u64) -> Result<(), i64> {
+pub fn allocate_private(addr: u64, len: u64) -> Result<(), i64> {
     let mut base = addr as *mut c_void;
     let mut size = len as usize;
     // SAFETY: `addr` é um placeholder de exatamente `len` bytes.
@@ -483,13 +483,13 @@ pub fn aloca_privada(addr: u64, len: u64) -> Result<(), i64> {
 
 /// Devolve a placeholder o trecho [addr, addr+len) de reservas privadas. O NT permite soltar um
 /// pedaço do meio, e o resto mantém o conteúdo.
-pub fn devolve_privada(addr: u64, len: u64) -> Result<(), i64> {
-    let fim = addr + len;
+pub fn return_private(addr: u64, len: u64) -> Result<(), i64> {
+    let end = addr + len;
     let mut a = addr;
-    while a < fim {
-        let (_, topo) = alocacao(a)?;
-        let b = topo.min(fim);
-        ajusta_placeholder(a, b - a, MEM_PRESERVE_PLACEHOLDER)?;
+    while a < end {
+        let (_, top) = allocation(a)?;
+        let b = top.min(end);
+        adjust_placeholder(a, b - a, MEM_PRESERVE_PLACEHOLDER)?;
         a = b;
     }
     Ok(())
@@ -569,7 +569,7 @@ mod tests {
     use std::os::windows::io::AsRawHandle;
 
     #[test]
-    fn duas_views_da_mesma_secao_compartilham_a_memoria() {
+    fn two_views_of_the_same_section_share_memory() {
         let sec = create_anon(4096).expect("seção anônima");
         let a = map(&sec, 0, 4096, PAGE_READWRITE, None).expect("view A");
         let b = map(&sec, 0, 4096, PAGE_READWRITE, None).expect("view B");
@@ -583,17 +583,17 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_aceita_view_e_memoria_privada_em_4k() {
+    fn placeholder_accepts_view_and_private_memory_at_4k() {
         const P: u64 = 4096;
-        let base = reserva_placeholder(None, 0x20000).expect("placeholder");
+        let base = reserve_placeholder(None, 0x20000).expect("placeholder");
         let sec = create_anon(0x4000).expect("seção anônima");
         // Duas views do mesmo trecho em páginas vizinhas e memória privada ao lado.
         for a in [base + P, base + 2 * P] {
-            isola(a, P).expect("isola");
-            preenche(a, &sec, P, P, PAGE_READWRITE).expect("view de 4 KB");
+            isolate(a, P).expect("isola");
+            fill(a, &sec, P, P, PAGE_READWRITE).expect("view de 4 KB");
         }
-        isola(base + 3 * P, 2 * P).expect("isola");
-        aloca_privada(base + 3 * P, 2 * P).expect("privada");
+        isolate(base + 3 * P, 2 * P).expect("isola");
+        allocate_private(base + 3 * P, 2 * P).expect("privada");
         commit(base + 3 * P, 2 * P).expect("commit");
         // SAFETY: páginas mapeadas e commitadas acima.
         unsafe {
@@ -602,17 +602,17 @@ mod tests {
             *((base + 4 * P) as *mut u8) = 9;
         }
         // Soltar só a primeira página privada não mexe na vizinha; depois tudo se junta.
-        devolve_privada(base + 3 * P, P).expect("devolve");
+        return_private(base + 3 * P, P).expect("devolve");
         // SAFETY: a segunda página privada continua commitada.
         assert_eq!(unsafe { *((base + 4 * P) as *const u8) }, 9);
-        devolve_privada(base + 4 * P, P).expect("devolve");
-        esvazia(base + P);
-        esvazia(base + 2 * P);
-        isola(base, 0x20000).expect("tudo de volta num placeholder");
+        return_private(base + 4 * P, P).expect("devolve");
+        empty(base + P);
+        empty(base + 2 * P);
+        isolate(base, 0x20000).expect("tudo de volta num placeholder");
     }
 
     #[test]
-    fn view_de_arquivo_ve_escrita_feita_pelo_handle() {
+    fn file_view_sees_write_made_through_handle() {
         let dir = std::env::temp_dir().join(format!("elfo_sec_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("v.bin");
@@ -640,8 +640,8 @@ mod tests {
             f.seek_write(b"oi", 4096).unwrap();
         }
         // SAFETY: view de 4096 bytes viva.
-        let lido = unsafe { std::slice::from_raw_parts(v.user as *const u8, 2) }.to_vec();
-        assert_eq!(lido, b"oi");
+        let read = unsafe { std::slice::from_raw_parts(v.user as *const u8, 2) }.to_vec();
+        assert_eq!(read, b"oi");
         unmap(v.base);
         drop(sec);
         drop(f);
@@ -649,9 +649,9 @@ mod tests {
     }
 
     /// `NtMapViewOfSection` só põe view em endereço múltiplo de 64 KB. Dentro de um placeholder
-    /// (`preenche`) bastam 4 KB.
+    /// (`fill`) bastam 4 KB.
     #[test]
-    fn view_exige_enderecamento_de_64k() {
+    fn view_requires_64k_addressing() {
         let sec = create_anon(0x20000).expect("seção anônima");
         // Entre soltar um endereço e pedi-lo de novo, outro teste do mesmo processo pode ocupá-lo.
         let base = (0..32)

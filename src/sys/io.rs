@@ -50,13 +50,13 @@ fn write_handle(id: u32, data: &[u8]) -> i64 {
         };
         if ok == 0 || written == 0 {
             // SAFETY: sem pré-condições.
-            let sem_leitor = ok == 0
+            let without_reader = ok == 0
                 && matches!(
                     unsafe { GetLastError() },
                     Foundation::ERROR_BROKEN_PIPE | Foundation::ERROR_NO_DATA
                 );
-            let erro = if sem_leitor { -EPIPE } else { -EIO };
-            return if off == 0 { erro } else { off as i64 };
+            let error = if without_reader { -EPIPE } else { -EIO };
+            return if off == 0 { error } else { off as i64 };
         }
         off += written as usize;
     }
@@ -65,8 +65,8 @@ fn write_handle(id: u32, data: &[u8]) -> i64 {
 
 /// writev(fd, iov, iovcnt): iov é um array de { base: u64, len: u64 }.
 pub fn writev(fd: u64, iov: u64, cnt: u64) -> i64 {
-    if let Some(s) = files::soquete(fd) {
-        return super::rede::writev(&s, iov, cnt);
+    if let Some(s) = files::socket(fd) {
+        return super::network::writev(&s, iov, cnt);
     }
     let mut total = 0i64;
     for i in 0..cnt {

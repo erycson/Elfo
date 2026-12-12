@@ -21,10 +21,10 @@ static SUID: AtomicU32 = AtomicU32::new(0);
 static GID: AtomicU32 = AtomicU32::new(0);
 static EGID: AtomicU32 = AtomicU32::new(0);
 static SGID: AtomicU32 = AtomicU32::new(0);
-static GRUPOS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// Verdadeiro para o root: nenhuma verificação de permissão.
-pub fn raiz() -> bool {
+pub fn root() -> bool {
     EUID.load(Relaxed) == 0
 }
 
@@ -48,23 +48,23 @@ pub fn ids() -> [u32; 6] {
     ]
 }
 
-fn grupos() -> Vec<u32> {
-    GRUPOS.lock().expect("grupos").clone()
+fn groups() -> Vec<u32> {
+    GROUPS.lock().expect("grupos").clone()
 }
 
-fn linhas(arquivo: &str) -> Vec<Vec<String>> {
-    let Ok(dados) = files::le_tudo(files::ops::AT_FDCWD, arquivo) else {
+fn lines(file: &str) -> Vec<Vec<String>> {
+    let Ok(data) = files::read_everything(files::ops::AT_FDCWD, file) else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&dados)
+    String::from_utf8_lossy(&data)
         .lines()
         .map(|l| l.split(':').map(str::to_string).collect())
         .collect()
 }
 
-/// `user` do manifesto: `nome`, `uid`, `nome:grupo` ou `uid:gid`, resolvidos pelo /etc/passwd e
+/// `user` do manifesto: `name`, `uid`, `name:group` ou `uid:gid`, resolvidos pelo /etc/passwd e
 /// /etc/group da imagem. Um nome que não existe é erro, como no Docker.
-pub fn define_usuario(user: &str) -> Result<(), String> {
+pub fn define_user(user: &str) -> Result<(), String> {
     if user.is_empty() || user == "root" || user == "0" || user == "0:0" {
         return Ok(());
     }
@@ -72,9 +72,9 @@ pub fn define_usuario(user: &str) -> Result<(), String> {
         Some((u, g)) => (u, Some(g)),
         None => (user, None),
     };
-    let passwd = linhas("/etc/passwd");
-    let grupos_arq = linhas("/etc/group");
-    let (uid, gid_padrao, nome) = match u.parse::<u32>() {
+    let passwd = lines("/etc/passwd");
+    let groups_file = lines("/etc/group");
+    let (uid, gid_default, name) = match u.parse::<u32>() {
         Ok(n) => {
             let l = passwd
                 .iter()
@@ -102,25 +102,25 @@ pub fn define_usuario(user: &str) -> Result<(), String> {
         }
     };
     let gid = match g {
-        None => gid_padrao,
+        None => gid_default,
         Some(g) => match g.parse::<u32>() {
             Ok(n) => n,
-            Err(_) => grupos_arq
+            Err(_) => groups_file
                 .iter()
                 .find(|l| l.first().map(String::as_str) == Some(g))
                 .and_then(|l| l.get(2)?.parse().ok())
                 .ok_or_else(|| format!("user {user}: o grupo {g} nao existe em /etc/group"))?,
         },
     };
-    let mut suplementares = Vec::new();
+    let mut supplementary = Vec::new();
     if g.is_none()
-        && let Some(n) = &nome
+        && let Some(n) = &name
     {
-        for l in &grupos_arq {
+        for l in &groups_file {
             if l.get(3).is_some_and(|m| m.split(',').any(|x| x == n))
                 && let Some(id) = l.get(2).and_then(|x| x.parse().ok())
             {
-                suplementares.push(id);
+                supplementary.push(id);
             }
         }
     }
@@ -130,28 +130,28 @@ pub fn define_usuario(user: &str) -> Result<(), String> {
     for a in [&GID, &EGID, &SGID] {
         a.store(gid, Relaxed);
     }
-    *GRUPOS.lock().expect("grupos") = suplementares;
+    *GROUPS.lock().expect("grupos") = supplementary;
     Ok(())
 }
 
-/// O usuário pode fazer `quer` (bits R/W/X) num objeto com essa permissão?
-pub fn permite(st: &Stat, quer: u32) -> bool {
+/// O usuário pode fazer `wants` (bits R/W/X) num objeto com essa permissão?
+pub fn allow(st: &Stat, wants: u32) -> bool {
     let euid = EUID.load(Relaxed);
     if euid == 0 {
         // Executar um arquivo comum exige ao menos um bit x, mesmo do root.
-        return quer & X == 0 || st.mode & S_IFMT != S_IFREG || st.mode & 0o111 != 0;
+        return wants & X == 0 || st.mode & S_IFMT != S_IFREG || st.mode & 0o111 != 0;
     }
-    let classe = if st.uid == euid {
+    let class = if st.uid == euid {
         (st.mode >> 6) & 7
-    } else if st.gid == EGID.load(Relaxed) || GRUPOS.lock().expect("grupos").contains(&st.gid) {
+    } else if st.gid == EGID.load(Relaxed) || GROUPS.lock().expect("grupos").contains(&st.gid) {
         (st.mode >> 3) & 7
     } else {
         st.mode & 7
     };
-    classe & quer == quer
+    class & wants == wants
 }
 
-fn pai(g: &str) -> &str {
+fn parent(g: &str) -> &str {
     match g.trim_end_matches('/').rfind('/') {
         Some(0) | None => "/",
         Some(i) => &g[..i],
@@ -159,11 +159,11 @@ fn pai(g: &str) -> &str {
 }
 
 /// Todas as pastas do caminho (sem o último componente) precisam deixar passar (x).
-fn busca(g: &str) -> Result<(), i64> {
+fn search(g: &str) -> Result<(), i64> {
     let mut acc = String::new();
     let comps: Vec<&str> = g.split('/').filter(|c| !c.is_empty()).collect();
     if let Ok(s) = files::ops::stat_guest("/")
-        && !permite(&s, X)
+        && !allow(&s, X)
     {
         return Err(-EACCES);
     }
@@ -171,7 +171,7 @@ fn busca(g: &str) -> Result<(), i64> {
         acc.push('/');
         acc.push_str(c);
         match files::ops::stat_guest(&acc) {
-            Ok(s) if s.mode & S_IFMT == S_IFDIR && !permite(&s, X) => return Err(-EACCES),
+            Ok(s) if s.mode & S_IFMT == S_IFDIR && !allow(&s, X) => return Err(-EACCES),
             Ok(_) => {}
             // Quem não existe, o próprio sistema de arquivos reporta.
             Err(_) => return Ok(()),
@@ -181,52 +181,52 @@ fn busca(g: &str) -> Result<(), i64> {
 }
 
 /// Abrir/criar/truncar: permissão no arquivo (ou, se vai nascer, na pasta).
-pub fn abre(g: &str, flags: u64, existe: impl FnOnce() -> Option<Stat>) -> Result<(), i64> {
-    if raiz() {
+pub fn open(g: &str, flags: u64, exist: impl FnOnce() -> Option<Stat>) -> Result<(), i64> {
+    if root() {
         return Ok(());
     }
-    busca(g)?;
+    search(g)?;
     const O_ACCMODE: u64 = 3;
     const O_TRUNC: u64 = 0o1000;
-    match existe() {
+    match exist() {
         Some(s) => {
-            let mut quer = match flags & O_ACCMODE {
+            let mut wants = match flags & O_ACCMODE {
                 0 => R,
                 1 => W,
                 _ => R | W,
             };
             if flags & O_TRUNC != 0 {
-                quer |= W;
+                wants |= W;
             }
-            if permite(&s, quer) {
+            if allow(&s, wants) {
                 Ok(())
             } else {
                 Err(-EACCES)
             }
         }
-        None => pasta(g),
+        None => folder(g),
     }
 }
 
 /// Criar ou apagar um nome: a pasta do nome precisa de w e x.
-pub fn pasta(g: &str) -> Result<(), i64> {
-    if raiz() {
+pub fn folder(g: &str) -> Result<(), i64> {
+    if root() {
         return Ok(());
     }
-    busca(g)?;
-    match files::ops::stat_guest(pai(g)) {
-        Ok(s) if !permite(&s, W | X) => Err(-EACCES),
+    search(g)?;
+    match files::ops::stat_guest(parent(g)) {
+        Ok(s) if !allow(&s, W | X) => Err(-EACCES),
         _ => Ok(()),
     }
 }
 
 /// Apagar ou renomear: além de w+x na pasta, o bit sticky (`/tmp`) limita a quem é dono.
-pub fn apaga(g: &str) -> Result<(), i64> {
-    if raiz() {
+pub fn delete(g: &str) -> Result<(), i64> {
+    if root() {
         return Ok(());
     }
-    pasta(g)?;
-    if let (Ok(p), Ok(a)) = (files::ops::stat_guest(pai(g)), files::ops::stat_guest(g))
+    folder(g)?;
+    if let (Ok(p), Ok(a)) = (files::ops::stat_guest(parent(g)), files::ops::stat_guest(g))
         && p.mode & 0o1000 != 0
         && a.uid != euid()
         && p.uid != euid()
@@ -238,37 +238,38 @@ pub fn apaga(g: &str) -> Result<(), i64> {
 
 /// chmod/chown/utime: chmod e utime pedem ser o dono; trocar o dono pede root; trocar o grupo,
 /// ser o dono e pertencer ao grupo novo.
-pub fn muda(g: &str, modo: bool, novo_dono: Option<(u32, u32)>) -> Result<(), i64> {
-    if raiz() {
+pub fn change(g: &str, mode: bool, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
+    if root() {
         return Ok(());
     }
-    busca(g)?;
+    search(g)?;
     let Ok(s) = files::ops::stat_guest(g) else {
         return Ok(());
     };
     if s.uid != euid() {
         return Err(-EPERM);
     }
-    if let Some((u, gr)) = novo_dono {
+    if let Some((u, grp)) = new_owner {
         if u != u32::MAX && u != s.uid {
             return Err(-EPERM);
         }
-        if gr != u32::MAX && gr != s.gid && gr != EGID.load(Relaxed) && !grupos().contains(&gr) {
+        if grp != u32::MAX && grp != s.gid && grp != EGID.load(Relaxed) && !groups().contains(&grp)
+        {
             return Err(-EPERM);
         }
     }
-    let _ = modo;
+    let _ = mode;
     Ok(())
 }
 
 /// access/faccessat: vale o uid e o gid reais.
-pub fn acessa(st: &Stat, quer: u32) -> bool {
+pub fn access(st: &Stat, wants: u32) -> bool {
     let [uid, euid, _, gid, egid, _] = ids();
     if (uid, gid) == (euid, egid) {
-        return permite(st, quer);
+        return allow(st, wants);
     }
     let (se, sg) = (EUID.swap(uid, Relaxed), EGID.swap(gid, Relaxed));
-    let r = permite(st, quer);
+    let r = allow(st, wants);
     EUID.store(se, Relaxed);
     EGID.store(sg, Relaxed);
     r
@@ -290,12 +291,12 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
     };
     let v = |i: usize| (a[i] as u32 != u32::MAX).then_some(a[i] as u32);
     let (ur, ue, us) = (r.load(Relaxed), e.load(Relaxed), s.load(Relaxed));
-    let privilegiado = EUID.load(Relaxed) == 0;
-    let vale = |x: u32| privilegiado || x == ur || x == ue || x == us;
+    let privileged = EUID.load(Relaxed) == 0;
+    let holds = |x: u32| privileged || x == ur || x == ue || x == us;
     match nr {
         SETUID | SETGID => {
             let Some(x) = v(0) else { return -EINVAL };
-            if privilegiado {
+            if privileged {
                 r.store(x, Relaxed);
                 e.store(x, Relaxed);
                 s.store(x, Relaxed);
@@ -307,8 +308,8 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
         }
         SETREUID | SETREGID => {
             let (nr_, ne) = (v(0), v(1));
-            if nr_.is_some_and(|x| !(privilegiado || x == ur || x == ue))
-                || ne.is_some_and(|x| !vale(x))
+            if nr_.is_some_and(|x| !(privileged || x == ur || x == ue))
+                || ne.is_some_and(|x| !holds(x))
             {
                 return -EPERM;
             }
@@ -323,13 +324,13 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
             }
         }
         SETRESUID | SETRESGID => {
-            let novos = [v(0), v(1), v(2)];
-            if novos.iter().flatten().any(|&x| !vale(x)) {
+            let new = [v(0), v(1), v(2)];
+            if new.iter().flatten().any(|&x| !holds(x)) {
                 return -EPERM;
             }
-            for (alvo, n) in [r, e, s].into_iter().zip(novos) {
+            for (target, n) in [r, e, s].into_iter().zip(new) {
                 if let Some(x) = n {
-                    alvo.store(x, Relaxed);
+                    target.store(x, Relaxed);
                 }
             }
         }
@@ -339,7 +340,7 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
 }
 
 /// getresuid/getresgid.
-pub fn le_res(gid: bool, ptrs: [u64; 3]) -> i64 {
+pub fn read_res(gid: bool, ptrs: [u64; 3]) -> i64 {
     let i = ids();
     let base = if gid { 3 } else { 0 };
     for (k, p) in ptrs.into_iter().enumerate() {
@@ -352,8 +353,8 @@ pub fn le_res(gid: bool, ptrs: [u64; 3]) -> i64 {
     0
 }
 
-pub fn getgroups(size: u64, lista: u64) -> i64 {
-    let g = grupos();
+pub fn getgroups(size: u64, list: u64) -> i64 {
+    let g = groups();
     if size == 0 {
         return g.len() as i64;
     }
@@ -362,13 +363,13 @@ pub fn getgroups(size: u64, lista: u64) -> i64 {
     }
     for (i, x) in g.iter().enumerate() {
         // SAFETY: vetor de gid_t do convidado, com `size` posições.
-        unsafe { crate::mem::write(lista + 4 * i as u64, 4, u64::from(*x)) };
+        unsafe { crate::mem::write(list + 4 * i as u64, 4, u64::from(*x)) };
     }
     g.len() as i64
 }
 
-pub fn setgroups(n: u64, lista: u64) -> i64 {
-    if !raiz() {
+pub fn setgroups(n: u64, list: u64) -> i64 {
+    if !root() {
         return -EPERM;
     }
     if n > 65536 {
@@ -377,8 +378,8 @@ pub fn setgroups(n: u64, lista: u64) -> i64 {
     let mut v = Vec::new();
     for i in 0..n {
         // SAFETY: vetor de gid_t do convidado.
-        v.push(unsafe { crate::mem::read(lista + 4 * i, 4) } as u32);
+        v.push(unsafe { crate::mem::read(list + 4 * i, 4) } as u32);
     }
-    *GRUPOS.lock().expect("grupos") = v;
+    *GROUPS.lock().expect("grupos") = v;
     0
 }

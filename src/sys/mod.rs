@@ -1,18 +1,18 @@
 //! Tabela de syscalls Linux (x86-64) traduzidas para o Windows.
 //! Argumentos: rdi, rsi, rdx, r10, r8, r9. Retorno em rax (negativo = -errno).
 
-use crate::{arvore, exec, futex, mm, processo, sinais, threads};
+use crate::{exec, futex, mm, process, signals, threads, tree};
 
 use crate::files::ops::AT_FDCWD;
 
-mod diversos;
-mod espera;
 mod fs;
 mod info;
 mod io;
+mod misc;
 mod proc;
-pub use proc::relogio;
-mod rede;
+mod wait;
+pub use proc::clock;
+mod network;
 
 use crate::trace;
 use windows_sys::Win32::Security::Cryptography::{
@@ -277,7 +277,7 @@ const SYS_TIMER_DELETE: u64 = 226;
 const SYS_RT_TGSIGQUEUEINFO: u64 = 297;
 
 /// Preenche `dst` com bytes aleatórios do sistema (BCryptGenRandom).
-pub fn aleatorio(dst: &mut [u8]) {
+pub fn random(dst: &mut [u8]) {
     // SAFETY: dst é uma fatia válida; com BCRYPT_USE_SYSTEM_PREFERRED_RNG o handle é nulo.
     let st = unsafe {
         BCryptGenRandom(
@@ -291,111 +291,111 @@ pub fn aleatorio(dst: &mut [u8]) {
 }
 
 /// clone com CLONE_THREAD precisa de todos os registradores, então só existe no caminho do int3.
-pub fn clone_de_thread(c: &CONTEXT, retorno: u64) -> Option<i64> {
+pub fn thread_clone(c: &CONTEXT, result_value: u64) -> Option<i64> {
     const CLONE_THREAD: u64 = 0x0001_0000;
     (c.Rax == SYS_CLONE && c.Rdi & CLONE_THREAD != 0)
-        .then(|| threads::cria(c, retorno, c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8))
+        .then(|| threads::create(c, result_value, c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8))
 }
 
 /// Executa a syscall descrita pelo contexto (rax = número) e devolve o valor para rax.
 pub fn dispatch(c: &CONTEXT) -> i64 {
-    chama(c.Rax, [c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8, c.R9])
+    call(c.Rax, [c.Rdi, c.Rsi, c.Rdx, c.R10, c.R8, c.R9])
 }
 
 /// Entrada dos trampolins: os stubs chamam esta função com o número e os seis argumentos.
 /// ABI Win64 (é chamada de código gerado), por isso `extern "win64"`.
 pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
-    let ret = chama(nr, [a0, a1, a2, a3, a4, a5]);
-    if let Some(destino) = desvio(nr, ret) {
-        threads::vai_para_o_host(destino);
+    let ret = call(nr, [a0, a1, a2, a3, a4, a5]);
+    if let Some(destination) = detour(nr, ret) {
+        threads::goes_for_host(destination);
     }
     ret
 }
 
 /// A syscall mais os efeitos que o kernel faz na volta.
-fn chama(nr: u64, a: [u64; 6]) -> i64 {
+fn call(nr: u64, a: [u64; 6]) -> i64 {
     loop {
         let ret = {
-            let _d = threads::entra();
+            let _d = threads::enter();
             dispatch_nr(nr, a)
         };
         const MSG_NOSIGNAL: u64 = 0x4000;
-        let gera_sigpipe = match nr {
+        let generate_sigpipe = match nr {
             SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_SENDFILE => true,
             SYS_SENDTO | SYS_SENDMMSG => a[3] & MSG_NOSIGNAL == 0,
             SYS_SENDMSG => a[2] & MSG_NOSIGNAL == 0,
             _ => false,
         };
-        if ret == -errno::EPIPE && gera_sigpipe {
-            sinais::tkill(u64::from(threads::gettid()), u64::from(sinais::SIGPIPE));
+        if ret == -errno::EPIPE && generate_sigpipe {
+            signals::tkill(u64::from(threads::gettid()), u64::from(signals::SIGPIPE));
         }
-        if threads::termina_agora() {
+        if threads::end_now() {
             return ret;
         }
-        let entregar = {
-            let _d = threads::entra();
-            sinais::entrega()
+        let deliver = {
+            let _d = threads::enter();
+            signals::delivery()
         };
         // Sem handler para rodar, a syscall interrompida só recomeça.
-        if ret == -errno::ERESTART && !entregar {
+        if ret == -errno::ERESTART && !deliver {
             continue;
         }
         // A entrega precisa de todos os registradores: o int3 depois da syscall a faz.
-        if entregar {
-            sinais::interrompida(nr);
-            sinais::entrega::marca(true);
+        if deliver {
+            signals::interrupted(nr);
+            signals::delivery::mark(true);
         }
         return ret;
     }
 }
 
 /// A syscall não volta ao programa: um execve que deu certo, ou o fim da thread.
-pub fn desvio(nr: u64, ret: i64) -> Option<extern "win64" fn() -> !> {
-    if threads::termina_agora() {
-        Some(threads::fim)
+pub fn detour(nr: u64, ret: i64) -> Option<extern "win64" fn() -> !> {
+    if threads::end_now() {
+        Some(threads::end)
     } else if matches!(nr, SYS_EXECVE | SYS_EXECVEAT) && ret == 0 {
-        Some(exec::troca)
+        Some(exec::swap)
     } else {
         None
     }
 }
 
 fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
-    let r = executa(nr, a);
+    let r = run(nr, a);
     // Arquivo que encolhe leva junto as views dele (o que cresce é montado na falha de acesso).
     if matches!(
         nr,
         SYS_FALLOCATE | SYS_FTRUNCATE | SYS_TRUNCATE | SYS_OPEN | SYS_OPENAT | SYS_CREAT
     ) {
-        crate::mm::acompanha();
+        crate::mm::follow();
     }
     r
 }
 
-fn executa(nr: u64, a: [u64; 6]) -> i64 {
+fn run(nr: u64, a: [u64; 6]) -> i64 {
     trace!("syscall {nr} args={:x?}", &a[..3]);
     match nr {
         SYS_WRITE => io::write(a[0], a[1], a[2]),
         SYS_READ => fs::read(a[0], a[1], a[2]),
         SYS_STAT => fs::newfstatat(AT_FDCWD, a[0], a[1], 0),
         SYS_LSTAT => fs::newfstatat(AT_FDCWD, a[0], a[1], AT_SYMLINK_NOFOLLOW),
-        SYS_RT_SIGACTION => sinais::rt_sigaction(a[0], a[1], a[2]),
-        SYS_RT_SIGPENDING => sinais::rt_sigpending(a[0]),
-        SYS_RT_SIGSUSPEND => sinais::suspende(Some(a[0])),
-        SYS_PAUSE => sinais::suspende(None),
-        SYS_RT_SIGTIMEDWAIT => sinais::rt_sigtimedwait(a[0], a[1], a[2]),
-        SYS_RT_SIGQUEUEINFO => sinais::sigqueue(a[0], None, a[1], a[2]),
-        SYS_RT_TGSIGQUEUEINFO => sinais::sigqueue(a[0], Some(a[1]), a[2], a[3]),
-        SYS_ALARM => sinais::relogios::alarm(a[0]),
-        SYS_SETITIMER => sinais::relogios::setitimer(a[0], a[1], a[2]),
-        SYS_GETITIMER => sinais::relogios::getitimer(a[0], a[1]),
-        SYS_TIMER_CREATE => sinais::relogios::timer_create(a[0], a[1], a[2]),
-        SYS_TIMER_SETTIME => sinais::relogios::timer_settime(a[0], a[1], a[2], a[3]),
-        SYS_TIMER_GETTIME => sinais::relogios::timer_gettime(a[0], a[1]),
-        SYS_TIMER_GETOVERRUN => sinais::relogios::timer_getoverrun(a[0]),
-        SYS_TIMER_DELETE => sinais::relogios::timer_delete(a[0]),
-        SYS_SOCKET => rede::socket(a[0], a[1], a[2]),
-        SYS_SOCKETPAIR => rede::socketpair(a[0], a[1], a[2], a[3]),
+        SYS_RT_SIGACTION => signals::rt_sigaction(a[0], a[1], a[2]),
+        SYS_RT_SIGPENDING => signals::rt_sigpending(a[0]),
+        SYS_RT_SIGSUSPEND => signals::suspend(Some(a[0])),
+        SYS_PAUSE => signals::suspend(None),
+        SYS_RT_SIGTIMEDWAIT => signals::rt_sigtimedwait(a[0], a[1], a[2]),
+        SYS_RT_SIGQUEUEINFO => signals::sigqueue(a[0], None, a[1], a[2]),
+        SYS_RT_TGSIGQUEUEINFO => signals::sigqueue(a[0], Some(a[1]), a[2], a[3]),
+        SYS_ALARM => signals::clocks::alarm(a[0]),
+        SYS_SETITIMER => signals::clocks::setitimer(a[0], a[1], a[2]),
+        SYS_GETITIMER => signals::clocks::getitimer(a[0], a[1]),
+        SYS_TIMER_CREATE => signals::clocks::timer_create(a[0], a[1], a[2]),
+        SYS_TIMER_SETTIME => signals::clocks::timer_settime(a[0], a[1], a[2], a[3]),
+        SYS_TIMER_GETTIME => signals::clocks::timer_gettime(a[0], a[1]),
+        SYS_TIMER_GETOVERRUN => signals::clocks::timer_getoverrun(a[0]),
+        SYS_TIMER_DELETE => signals::clocks::timer_delete(a[0]),
+        SYS_SOCKET => network::socket(a[0], a[1], a[2]),
+        SYS_SOCKETPAIR => network::socketpair(a[0], a[1], a[2], a[3]),
         170 => crate::sysv::define_uts(false, a[0], a[1]),
         171 => crate::sysv::define_uts(true, a[0], a[1]),
         272 => crate::sysv::unshare(a[0]),
@@ -411,64 +411,64 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_MSGSND => crate::sysv::msgsnd(a[0], a[1], a[2], a[3]),
         SYS_MSGRCV => crate::sysv::msgrcv(a[0], a[1], a[2], a[3], a[4]),
         SYS_MSGCTL => crate::sysv::msgctl(a[0], a[1], a[2]),
-        SYS_BIND => rede::bind(a[0], a[1], a[2]),
-        SYS_CONNECT => rede::connect(a[0], a[1], a[2]),
-        SYS_LISTEN => rede::listen(a[0], a[1]),
-        SYS_ACCEPT => rede::accept(a[0], a[1], a[2], 0),
-        SYS_ACCEPT4 => rede::accept(a[0], a[1], a[2], a[3]),
-        SYS_SHUTDOWN => rede::shutdown(a[0], a[1]),
-        SYS_GETSOCKNAME => rede::getsockname(a[0], a[1], a[2]),
-        SYS_GETPEERNAME => rede::getpeername(a[0], a[1], a[2]),
-        SYS_SENDTO => rede::sendto(a[0], a[1], a[2], a[3], a[4], a[5]),
-        SYS_RECVFROM => rede::recvfrom(a[0], a[1], a[2], a[3], a[4], a[5]),
-        SYS_SENDMSG => rede::sendmsg(a[0], a[1], a[2]),
-        SYS_RECVMSG => rede::recvmsg(a[0], a[1], a[2]),
-        SYS_SENDMMSG => rede::sendmmsg(a[0], a[1], a[2], a[3]),
-        SYS_RECVMMSG => rede::recvmmsg(a[0], a[1], a[2], a[3]),
-        SYS_SETSOCKOPT => rede::setsockopt(a[0], a[1], a[2], a[3], a[4]),
-        SYS_GETSOCKOPT => rede::getsockopt(a[0], a[1], a[2], a[3], a[4]),
-        SYS_POLL => espera::poll(a[0], a[1], a[2]),
-        SYS_PPOLL => espera::ppoll(a[0], a[1], a[2], a[3]),
-        SYS_SELECT => espera::select(a[0], a[1], a[2], a[3], a[4]),
-        SYS_PSELECT6 => espera::pselect6(a[0], a[1], a[2], a[3], a[4], a[5]),
+        SYS_BIND => network::bind(a[0], a[1], a[2]),
+        SYS_CONNECT => network::connect(a[0], a[1], a[2]),
+        SYS_LISTEN => network::listen(a[0], a[1]),
+        SYS_ACCEPT => network::accept(a[0], a[1], a[2], 0),
+        SYS_ACCEPT4 => network::accept(a[0], a[1], a[2], a[3]),
+        SYS_SHUTDOWN => network::shutdown(a[0], a[1]),
+        SYS_GETSOCKNAME => network::getsockname(a[0], a[1], a[2]),
+        SYS_GETPEERNAME => network::getpeername(a[0], a[1], a[2]),
+        SYS_SENDTO => network::sendto(a[0], a[1], a[2], a[3], a[4], a[5]),
+        SYS_RECVFROM => network::recvfrom(a[0], a[1], a[2], a[3], a[4], a[5]),
+        SYS_SENDMSG => network::sendmsg(a[0], a[1], a[2]),
+        SYS_RECVMSG => network::recvmsg(a[0], a[1], a[2]),
+        SYS_SENDMMSG => network::sendmmsg(a[0], a[1], a[2], a[3]),
+        SYS_RECVMMSG => network::recvmmsg(a[0], a[1], a[2], a[3]),
+        SYS_SETSOCKOPT => network::setsockopt(a[0], a[1], a[2], a[3], a[4]),
+        SYS_GETSOCKOPT => network::getsockopt(a[0], a[1], a[2], a[3], a[4]),
+        SYS_POLL => wait::poll(a[0], a[1], a[2]),
+        SYS_PPOLL => wait::ppoll(a[0], a[1], a[2], a[3]),
+        SYS_SELECT => wait::select(a[0], a[1], a[2], a[3], a[4]),
+        SYS_PSELECT6 => wait::pselect6(a[0], a[1], a[2], a[3], a[4], a[5]),
         // signalfd(fd, máscara, tamanho[, flags]).
         SYS_SIGNALFD => crate::files::signalfd(a[0], a[1], 0),
         SYS_SIGNALFD4 => crate::files::signalfd(a[0], a[1], a[3]),
-        284 => diversos::eventfd(a[0], 0),
-        240 => diversos::mq_open(a[0], a[1], a[3]),
-        241 => diversos::mq_unlink(a[0]),
-        242 => diversos::mq_timedsend(a[0], a[1], a[2], a[3], a[4]),
-        243 => diversos::mq_timedreceive(a[0], a[1], a[2], a[3], a[4]),
-        244 => diversos::mq_notify(a[0], a[1]),
-        245 => diversos::mq_getsetattr(a[0], a[1], a[2]),
-        253 => diversos::inotify_init(0),
-        294 => diversos::inotify_init(a[0]),
-        254 => diversos::inotify_add_watch(a[0], a[1], a[2]),
-        255 => diversos::inotify_rm_watch(a[0], a[1]),
-        290 => diversos::eventfd(a[0], a[1]),
-        283 => diversos::timerfd_create(a[0], a[1]),
-        286 => diversos::timerfd_settime(a[0], a[1], a[2], a[3]),
-        287 => diversos::timerfd_gettime(a[0], a[1]),
-        319 => diversos::memfd_create(a[0], a[1]),
-        434 => diversos::pidfd_open(a[0], a[1]),
-        424 => diversos::pidfd_send_signal(a[0], a[1]),
-        436 => diversos::close_range(a[0], a[1], a[2]),
-        437 => diversos::openat2(a[0], a[1], a[2], a[3]),
-        332 => diversos::statx(a[0], a[1], a[2], a[4]),
-        275 => diversos::splice(a),
-        310 => diversos::process_vm(a, false),
-        311 => diversos::process_vm(a, true),
+        284 => misc::eventfd(a[0], 0),
+        240 => misc::mq_open(a[0], a[1], a[3]),
+        241 => misc::mq_unlink(a[0]),
+        242 => misc::mq_timedsend(a[0], a[1], a[2], a[3], a[4]),
+        243 => misc::mq_timedreceive(a[0], a[1], a[2], a[3], a[4]),
+        244 => misc::mq_notify(a[0], a[1]),
+        245 => misc::mq_getsetattr(a[0], a[1], a[2]),
+        253 => misc::inotify_init(0),
+        294 => misc::inotify_init(a[0]),
+        254 => misc::inotify_add_watch(a[0], a[1], a[2]),
+        255 => misc::inotify_rm_watch(a[0], a[1]),
+        290 => misc::eventfd(a[0], a[1]),
+        283 => misc::timerfd_create(a[0], a[1]),
+        286 => misc::timerfd_settime(a[0], a[1], a[2], a[3]),
+        287 => misc::timerfd_gettime(a[0], a[1]),
+        319 => misc::memfd_create(a[0], a[1]),
+        434 => misc::pidfd_open(a[0], a[1]),
+        424 => misc::pidfd_send_signal(a[0], a[1]),
+        436 => misc::close_range(a[0], a[1], a[2]),
+        437 => misc::openat2(a[0], a[1], a[2], a[3]),
+        332 => misc::statx(a[0], a[1], a[2], a[4]),
+        275 => misc::splice(a),
+        310 => misc::process_vm(a, false),
+        311 => misc::process_vm(a, true),
         // mlock, munlock, mlockall, munlockall e mlock2: nada sai da memória por causa deles.
         149..=152 | 325 => 0,
-        SYS_EPOLL_CREATE => crate::files::espera::cria(0),
-        SYS_EPOLL_CREATE1 => crate::files::espera::cria(a[0]),
-        SYS_EPOLL_CTL => espera::epoll_ctl(a[0], a[1], a[2], a[3]),
-        SYS_EPOLL_WAIT => espera::epoll_wait(a[0], a[1], a[2], a[3], 0),
-        SYS_EPOLL_PWAIT => espera::epoll_wait(a[0], a[1], a[2], a[3], a[4]),
-        SYS_KILL => sinais::kill(a[0], a[1]),
-        SYS_TKILL => sinais::tkill(a[0], a[1]),
-        SYS_TGKILL => sinais::tkill(a[1], a[2]),
-        SYS_RT_SIGPROCMASK => sinais::rt_sigprocmask(a[0], a[1], a[2]),
+        SYS_EPOLL_CREATE => crate::files::wait::create(0),
+        SYS_EPOLL_CREATE1 => crate::files::wait::create(a[0]),
+        SYS_EPOLL_CTL => wait::epoll_ctl(a[0], a[1], a[2], a[3]),
+        SYS_EPOLL_WAIT => wait::epoll_wait(a[0], a[1], a[2], a[3], 0),
+        SYS_EPOLL_PWAIT => wait::epoll_wait(a[0], a[1], a[2], a[3], a[4]),
+        SYS_KILL => signals::kill(a[0], a[1]),
+        SYS_TKILL => signals::tkill(a[0], a[1]),
+        SYS_TGKILL => signals::tkill(a[1], a[2]),
+        SYS_RT_SIGPROCMASK => signals::rt_sigprocmask(a[0], a[1], a[2]),
         SYS_GETDENTS64 => fs::getdents64(a[0], a[1], a[2]),
         SYS_GETTIMEOFDAY => proc::gettimeofday(a[0]),
         SYS_CLOCK_GETTIME => proc::clock_gettime(a[0], a[1]),
@@ -577,28 +577,28 @@ fn executa(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SETUID | SYS_SETGID | SYS_SETREUID | SYS_SETREGID | SYS_SETRESUID | SYS_SETRESGID => {
             crate::cred::define(nr, [a[0], a[1], a[2]])
         }
-        SYS_GETRESUID => crate::cred::le_res(false, [a[0], a[1], a[2]]),
-        SYS_GETRESGID => crate::cred::le_res(true, [a[0], a[1], a[2]]),
-        SYS_SETPGID => arvore::define_grupo(a[0] as u32, a[1] as u32),
-        SYS_SETSID => arvore::nova_sessao(),
-        SYS_GETPGRP => info::grupo(0),
-        SYS_GETPGID => info::grupo(a[0]),
-        SYS_GETSID => info::sessao(a[0]),
+        SYS_GETRESUID => crate::cred::read_res(false, [a[0], a[1], a[2]]),
+        SYS_GETRESGID => crate::cred::read_res(true, [a[0], a[1], a[2]]),
+        SYS_SETPGID => tree::define_group(a[0] as u32, a[1] as u32),
+        SYS_SETSID => tree::new_session(),
+        SYS_GETPGRP => info::group(0),
+        SYS_GETPGID => info::group(a[0]),
+        SYS_GETSID => info::session(a[0]),
         188..=199 => fs::xattr(nr, a[0]),
         SYS_COPY_FILE_RANGE => fs::copy_file_range(a),
         SYS_GETRUSAGE => info::getrusage(a[0], a[1]),
         SYS_PIPE => fs::pipe2(a[0], 0),
         SYS_PIPE2 => fs::pipe2(a[0], a[1]),
-        SYS_CLONE => processo::clone(a[0], a[1], a[2], a[3], a[4]),
-        SYS_FORK | SYS_VFORK => processo::clone(0, 0, 0, 0, 0),
+        SYS_CLONE => process::clone(a[0], a[1], a[2], a[3], a[4]),
+        SYS_FORK | SYS_VFORK => process::clone(0, 0, 0, 0, 0),
         // A glibc cai para o clone.
         SYS_CLONE3 => -errno::ENOSYS,
         SYS_EXECVE => exec::execve(AT_FDCWD, a[0], a[1], a[2], 0),
         SYS_EXECVEAT => exec::execve(a[0], a[1], a[2], a[3], a[4]),
-        SYS_WAIT4 => processo::wait4(a[0], a[1], a[2], a[3]),
-        SYS_WAITID => diversos::waitid(a[0], a[1], a[2], a[3], a[4]),
-        SYS_EXIT => threads::sair(a[0]),
-        SYS_EXIT_GROUP => processo::sair(a[0]),
+        SYS_WAIT4 => process::wait4(a[0], a[1], a[2], a[3]),
+        SYS_WAITID => misc::waitid(a[0], a[1], a[2], a[3], a[4]),
+        SYS_EXIT => threads::exit(a[0]),
+        SYS_EXIT_GROUP => process::exit(a[0]),
         _ => {
             eprintln!(
                 "[loader] syscall {nr} nao implementada, args={:x?}",

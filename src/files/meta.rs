@@ -1,6 +1,6 @@
 //! `stat` do convidado e os atributos de um nó em RAM.
 
-use crate::ram::comum;
+use crate::ram::common;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const S_IFMT: u32 = 0o170000;
@@ -15,23 +15,23 @@ pub const DEV_RAM: u64 = 2;
 pub const DEV_PROC: u64 = 3;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub struct Tempo {
+pub struct Time {
     pub seg: i64,
     pub nano: i64,
 }
 
-impl Tempo {
-    pub fn agora() -> Tempo {
+impl Time {
+    pub fn now() -> Time {
         let d = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        Tempo {
+        Time {
             seg: d.as_secs() as i64,
             nano: i64::from(d.subsec_nanos()),
         }
     }
 
-    pub fn para_sistema(self) -> SystemTime {
+    pub fn for_system(self) -> SystemTime {
         UNIX_EPOCH + Duration::new(self.seg.max(0) as u64, self.nano.max(0) as u32)
     }
 }
@@ -49,18 +49,18 @@ pub struct Stat {
     pub ino: u64,
     pub rdev: u64,
     pub blocks: u64,
-    pub atime: Tempo,
-    pub mtime: Tempo,
-    pub ctime: Tempo,
+    pub atime: Time,
+    pub mtime: Time,
+    pub ctime: Time,
 }
 
 impl Stat {
-    pub fn eh_dir(&self) -> bool {
+    pub fn is_dir(&self) -> bool {
         self.mode & S_IFMT == S_IFDIR
     }
 
     /// Objeto sintético (/proc, dispositivos, stdio).
-    pub fn simples(mode: u32, size: u64, ino: u64) -> Stat {
+    pub fn simple(mode: u32, size: u64, ino: u64) -> Stat {
         Stat {
             mode,
             nlink: 1,
@@ -78,15 +78,15 @@ pub struct Attr {
     pub uid: u32,
     pub gid: u32,
     pub nlink: u64,
-    pub atime: Tempo,
-    pub mtime: Tempo,
-    pub ctime: Tempo,
+    pub atime: Time,
+    pub mtime: Time,
+    pub ctime: Time,
 }
 
 impl Attr {
     /// `mode` com o tipo (`S_IFREG`, `S_IFDIR`...).
-    pub fn novo(mode: u32) -> Attr {
-        let t = Tempo::agora();
+    pub fn new(mode: u32) -> Attr {
+        let t = Time::now();
         Attr {
             mode,
             uid: crate::cred::euid(),
@@ -108,27 +108,27 @@ pub struct Meta {
 
 impl Meta {
     /// `a`: endereço do `Attr` na memória comum.
-    pub fn de(ino: u64, a: u64) -> Meta {
+    pub fn from(ino: u64, a: u64) -> Meta {
         Meta { ino, a }
     }
 
-    fn com<R>(&self, f: impl FnOnce(&mut Attr) -> R) -> R {
-        let _t = comum::trava();
+    fn with<R>(&self, f: impl FnOnce(&mut Attr) -> R) -> R {
+        let _t = common::lock();
         // SAFETY: o `Attr` vive com o nó, que o dono deste `Meta` segura.
         f(unsafe { &mut *(self.a as *mut Attr) })
     }
 
-    pub fn muda(&self, f: impl FnOnce(&mut Attr)) {
-        self.com(|a| {
+    pub fn change(&self, f: impl FnOnce(&mut Attr)) {
+        self.with(|a| {
             f(a);
-            a.ctime = Tempo::agora();
+            a.ctime = Time::now();
         });
     }
 
     /// Conteúdo alterado.
-    pub fn tocado(&self) {
-        let t = Tempo::agora();
-        self.com(|a| {
+    pub fn touched(&self) {
+        let t = Time::now();
+        self.with(|a| {
             a.mtime = t;
             a.ctime = t;
         });
@@ -136,7 +136,7 @@ impl Meta {
 
     /// `stat` de um objeto em RAM.
     pub fn stat(&self, size: u64) -> Stat {
-        let a = self.com(|a| *a);
+        let a = self.with(|a| *a);
         Stat {
             dev: DEV_RAM,
             mode: a.mode,

@@ -2,348 +2,348 @@
 //! ficam na memória comum da árvore, então qualquer processo que abra o nome chega ao mesmo
 //! pipe, tenha ou não nascido do mesmo fork. O Windows só tem pipe nomeado 1:1, que não serve.
 
-use crate::arvore;
-use crate::ram::{RamNode, comum};
+use crate::ram::{RamNode, common};
 use crate::sys::errno::*;
-use crate::{sinais, threads};
+use crate::tree;
+use crate::{signals, threads};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Capacidade do pipe do Linux (`F_GETPIPE_SZ`).
 const CAP: usize = 65536;
 /// Até aqui a escrita é atômica (`PIPE_BUF`).
-const ATOMICO: usize = 4096;
+const ATOMIC: usize = 4096;
 const SLOTS: usize = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Slot {
     /// pid + 1; 0 é livre. O pid 0 guarda os descritores a caminho por `SCM_RIGHTS`.
-    chave: u64,
-    leitores: u32,
-    escritores: u32,
+    key: u64,
+    readers: u32,
+    writers: u32,
 }
 
 #[repr(C)]
-struct Anel {
-    escrito: u64,
-    lido: u64,
+struct Ring {
+    written: u64,
+    read: u64,
     /// Quantas aberturas de leitura e de escrita já houve (o encontro do `open`).
-    aberturas_l: u64,
-    aberturas_e: u64,
+    openings_l: u64,
+    openings_and: u64,
     slots: [Slot; SLOTS],
-    dados: [u8; CAP],
+    data: [u8; CAP],
 }
 
-fn eu() -> u32 {
+fn self_pid() -> u32 {
     std::process::id()
 }
 
-fn registro() -> &'static mut comum::Vetor {
-    let p = comum::raiz_dos_fifos();
+fn registry() -> &'static mut common::Vector {
+    let p = common::fifos_root();
     // SAFETY: campo do cabeçalho; zero é "ainda não criado". Com a trava tomada.
     unsafe {
         if *p == 0 {
-            *p = comum::aloca(size_of::<comum::Vetor>()).expect("memoria comum");
+            *p = common::allocate(size_of::<common::Vector>()).expect("memoria comum");
         }
-        &mut *(*p as *mut comum::Vetor)
+        &mut *(*p as *mut common::Vector)
     }
 }
 
-/// O anel do FIFO `chave`, criado se ainda não existe. Com a trava tomada.
-fn anel_de(chave: u64) -> Result<u64, i64> {
+/// O anel do FIFO `key`, criado se ainda não existe. Com a trava tomada.
+fn ring_of(key: u64) -> Result<u64, i64> {
     // SAFETY: o registro é de (chave, anel).
-    if let Some(e) = unsafe { registro().fatia::<(u64, u64)>() }
+    if let Some(e) = unsafe { registry().slice::<(u64, u64)>() }
         .iter()
-        .find(|e| e.0 == chave)
+        .find(|e| e.0 == key)
     {
         return Ok(e.1);
     }
-    let a = comum::aloca(size_of::<Anel>()).ok_or(-ENOMEM)?;
-    registro().empurra((chave, a)).expect("memoria comum");
+    let a = common::allocate(size_of::<Ring>()).ok_or(-ENOMEM)?;
+    registry().push((key, a)).expect("memoria comum");
     Ok(a)
 }
 
-fn anel<'a>(a: u64) -> &'a mut Anel {
+fn ring<'a>(a: u64) -> &'a mut Ring {
     // SAFETY: o anel vive enquanto algum descritor o segura; com a trava tomada.
-    unsafe { &mut *(a as *mut Anel) }
+    unsafe { &mut *(a as *mut Ring) }
 }
 
-fn vivo(chave: u64) -> bool {
-    let pid = (chave - 1) as u32;
-    pid == 0 || pid == eu() || arvore::pids().contains(&pid)
+fn alive(key: u64) -> bool {
+    let pid = (key - 1) as u32;
+    pid == 0 || pid == self_pid() || tree::pids().contains(&pid)
 }
 
 /// Quantas pontas de leitura (ou de escrita) há em processos vivos.
-fn pontas(a: &Anel, escrita: bool) -> u32 {
-    let n = |s: &Slot| if escrita { s.escritores } else { s.leitores };
-    let meu = a.slots.iter().find(|s| s.chave == u64::from(eu()) + 1);
-    if meu.is_some_and(|s| n(s) > 0) {
+fn ends(a: &Ring, write: bool) -> u32 {
+    let n = |s: &Slot| if write { s.writers } else { s.readers };
+    let my = a.slots.iter().find(|s| s.key == u64::from(self_pid()) + 1);
+    if my.is_some_and(|s| n(s) > 0) {
         return 1;
     }
     a.slots
         .iter()
-        .filter(|s| s.chave != 0 && n(s) > 0 && vivo(s.chave))
+        .filter(|s| s.key != 0 && n(s) > 0 && alive(s.key))
         .map(n)
         .sum()
 }
 
 /// Soma `l` leitores e `e` escritores do processo `pid` (que pode ser 0). Com a trava tomada.
-fn conta(a: &mut Anel, pid: u32, l: i64, e: i64) -> Result<(), i64> {
-    let chave = u64::from(pid) + 1;
-    let i = match a.slots.iter().position(|s| s.chave == chave) {
+fn count(a: &mut Ring, pid: u32, l: i64, e: i64) -> Result<(), i64> {
+    let key = u64::from(pid) + 1;
+    let i = match a.slots.iter().position(|s| s.key == key) {
         Some(i) => i,
         None => {
-            let i = a.slots.iter().position(|s| s.chave == 0).ok_or(-ENFILE)?;
+            let i = a.slots.iter().position(|s| s.key == 0).ok_or(-ENFILE)?;
             a.slots[i] = Slot {
-                chave,
-                leitores: 0,
-                escritores: 0,
+                key,
+                readers: 0,
+                writers: 0,
             };
             i
         }
     };
     let s = &mut a.slots[i];
-    s.leitores = (i64::from(s.leitores) + l).max(0) as u32;
-    s.escritores = (i64::from(s.escritores) + e).max(0) as u32;
-    if s.leitores == 0 && s.escritores == 0 {
-        s.chave = 0;
+    s.readers = (i64::from(s.readers) + l).max(0) as u32;
+    s.writers = (i64::from(s.writers) + e).max(0) as u32;
+    if s.readers == 0 && s.writers == 0 {
+        s.key = 0;
     }
     Ok(())
 }
 
 /// Os FIFOs que este processo tem abertos: (chave, anel), um por ponta.
-static LOCAIS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static LOCAL: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// No pai, logo depois do fork e ainda na trava: o filho herda as pontas abertas.
-pub fn pro_filho(filho: u32) {
-    let _t = comum::trava();
-    let mut feitos: Vec<u64> = Vec::new();
-    for &(_, a) in LOCAIS.lock().expect("fifos locais").iter() {
-        if feitos.contains(&a) {
+pub fn to_child(child: u32) {
+    let _t = common::lock();
+    let mut done: Vec<u64> = Vec::new();
+    for &(_, a) in LOCAL.lock().expect("fifos locais").iter() {
+        if done.contains(&a) {
             continue;
         }
-        feitos.push(a);
-        let a = anel(a);
+        done.push(a);
+        let a = ring(a);
         // Um processo morto pode ter tido o mesmo pid.
-        if let Some(s) = a.slots.iter_mut().find(|s| s.chave == u64::from(filho) + 1) {
-            s.chave = 0;
+        if let Some(s) = a.slots.iter_mut().find(|s| s.key == u64::from(child) + 1) {
+            s.key = 0;
         }
-        let Some(&meu) = a.slots.iter().find(|s| s.chave == u64::from(eu()) + 1) else {
+        let Some(&my) = a.slots.iter().find(|s| s.key == u64::from(self_pid()) + 1) else {
             continue;
         };
-        let _ = conta(a, filho, i64::from(meu.leitores), i64::from(meu.escritores));
+        let _ = count(a, child, i64::from(my.readers), i64::from(my.writers));
     }
 }
 
 /// Uma abertura do FIFO: o que o descritor segura.
 pub struct Fifo {
-    chave: u64,
-    anel: u64,
-    pub le: bool,
-    pub escreve: bool,
-    nome: String,
+    key: u64,
+    ring: u64,
+    pub read: bool,
+    pub write: bool,
+    name: String,
     /// O arquivo em RAM que dá nome ao FIFO (os atributos vêm dele).
     pub no: Option<Arc<RamNode>>,
 }
 
 impl Fifo {
-    /// Abre. `acc` é `O_ACCMODE`. Sem `sem_espera`, só `espera_encontro` espera a outra ponta.
-    pub fn abre(
-        chave: u64,
+    /// Abre. `acc` é `O_ACCMODE`. Sem `without_wait`, só `wait_rendezvous` espera a outra ponta.
+    pub fn open(
+        key: u64,
         no: Option<Arc<RamNode>>,
-        nome: String,
+        name: String,
         acc: u64,
-        sem_espera: bool,
+        without_wait: bool,
     ) -> Result<(Fifo, [u64; 2]), i64> {
-        let (le, escreve) = match acc {
+        let (read, write) = match acc {
             0 => (true, false),
             1 => (false, true),
             _ => (true, true),
         };
-        let _t = comum::trava();
-        let a = anel_de(chave)?;
-        let r = anel(a);
-        if escreve && !le && sem_espera && pontas(r, false) == 0 {
-            talvez_solta(chave, a);
+        let _t = common::lock();
+        let a = ring_of(key)?;
+        let r = ring(a);
+        if write && !read && without_wait && ends(r, false) == 0 {
+            maybe_release(key, a);
             return Err(-ENXIO);
         }
-        let gens = [r.aberturas_l, r.aberturas_e];
-        if let Err(e) = conta(r, eu(), i64::from(le), i64::from(escreve)) {
-            talvez_solta(chave, a);
+        let gens = [r.openings_l, r.openings_and];
+        if let Err(e) = count(r, self_pid(), i64::from(read), i64::from(write)) {
+            maybe_release(key, a);
             return Err(e);
         }
-        r.aberturas_l += u64::from(le);
-        r.aberturas_e += u64::from(escreve);
-        LOCAIS.lock().expect("fifos locais").push((chave, a));
+        r.openings_l += u64::from(read);
+        r.openings_and += u64::from(write);
+        LOCAL.lock().expect("fifos locais").push((key, a));
         Ok((
             Fifo {
-                chave,
-                anel: a,
-                le,
-                escreve,
-                nome,
+                key,
+                ring: a,
+                read,
+                write,
+                name,
                 no,
             },
             gens,
         ))
     }
 
-    pub fn nome(&self) -> &str {
-        &self.nome
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
-    pub fn chave(&self) -> u64 {
-        self.chave
+    pub fn key(&self) -> u64 {
+        self.key
     }
 
     /// O `open` bloqueante de uma só ponta espera a outra aparecer.
-    pub fn encontro(&self, gens: [u64; 2]) -> Option<i64> {
-        let _t = comum::trava();
-        let a = anel(self.anel);
-        if self.le && self.escreve {
+    pub fn rendezvous(&self, gens: [u64; 2]) -> Option<i64> {
+        let _t = common::lock();
+        let a = ring(self.ring);
+        if self.read && self.write {
             return Some(0);
         }
-        let (aberturas, antes, outra) = if self.le {
-            (a.aberturas_e, gens[1], true)
+        let (openings, before, other) = if self.read {
+            (a.openings_and, gens[1], true)
         } else {
-            (a.aberturas_l, gens[0], false)
+            (a.openings_l, gens[0], false)
         };
-        (aberturas != antes || pontas(a, outra) > 0).then_some(0)
+        (openings != before || ends(a, other) > 0).then_some(0)
     }
 
     /// (leitura, escrita) para poll.
-    pub fn pronto(&self) -> (bool, bool) {
-        let _t = comum::trava();
-        let a = anel(self.anel);
-        let le = self.le && (a.escrito > a.lido || pontas(a, true) == 0);
-        let escreve = self.escreve
-            && (CAP - (a.escrito - a.lido) as usize >= ATOMICO || pontas(a, false) == 0);
-        (le, escreve)
+    pub fn ready(&self) -> (bool, bool) {
+        let _t = common::lock();
+        let a = ring(self.ring);
+        let read = self.read && (a.written > a.read || ends(a, true) == 0);
+        let write =
+            self.write && (CAP - (a.written - a.read) as usize >= ATOMIC || ends(a, false) == 0);
+        (read, write)
     }
 
     /// Uma tentativa de leitura; `None` se precisa esperar.
-    pub fn tenta_le(&self, buf: &mut [u8]) -> Option<i64> {
-        if !self.le {
+    pub fn try_le(&self, buf: &mut [u8]) -> Option<i64> {
+        if !self.read {
             return Some(-EBADF);
         }
-        let a = anel(self.anel);
-        let usado = (a.escrito - a.lido) as usize;
-        if usado == 0 {
-            return (pontas(a, true) == 0).then_some(0);
+        let a = ring(self.ring);
+        let used = (a.written - a.read) as usize;
+        if used == 0 {
+            return (ends(a, true) == 0).then_some(0);
         }
-        let n = usado.min(buf.len());
-        let ini = (a.lido % CAP as u64) as usize;
-        let ate_fim = n.min(CAP - ini);
-        buf[..ate_fim].copy_from_slice(&a.dados[ini..ini + ate_fim]);
-        buf[ate_fim..n].copy_from_slice(&a.dados[..n - ate_fim]);
-        a.lido += n as u64;
+        let n = used.min(buf.len());
+        let ini = (a.read % CAP as u64) as usize;
+        let until_end = n.min(CAP - ini);
+        buf[..until_end].copy_from_slice(&a.data[ini..ini + until_end]);
+        buf[until_end..n].copy_from_slice(&a.data[..n - until_end]);
+        a.read += n as u64;
         Some(n as i64)
     }
 
     /// Uma tentativa de escrita do que falta em `data`; `None` se precisa esperar.
-    pub fn tenta_escreve(&self, data: &[u8]) -> Option<i64> {
-        if !self.escreve {
+    pub fn try_write(&self, data: &[u8]) -> Option<i64> {
+        if !self.write {
             return Some(-EBADF);
         }
-        let a = anel(self.anel);
-        if pontas(a, false) == 0 {
+        let a = ring(self.ring);
+        if ends(a, false) == 0 {
             return Some(-EPIPE);
         }
-        let livre = CAP - (a.escrito - a.lido) as usize;
+        let free_slot = CAP - (a.written - a.read) as usize;
         // Até `PIPE_BUF` é tudo ou nada; o resto entra aos pedaços.
-        let precisa = if data.len() <= ATOMICO { data.len() } else { 1 };
-        if livre < precisa {
+        let need = if data.len() <= ATOMIC { data.len() } else { 1 };
+        if free_slot < need {
             return None;
         }
-        let n = livre.min(data.len());
-        let ini = (a.escrito % CAP as u64) as usize;
-        let ate_fim = n.min(CAP - ini);
-        a.dados[ini..ini + ate_fim].copy_from_slice(&data[..ate_fim]);
-        a.dados[..n - ate_fim].copy_from_slice(&data[ate_fim..n]);
-        a.escrito += n as u64;
+        let n = free_slot.min(data.len());
+        let ini = (a.written % CAP as u64) as usize;
+        let until_end = n.min(CAP - ini);
+        a.data[ini..ini + until_end].copy_from_slice(&data[..until_end]);
+        a.data[..n - until_end].copy_from_slice(&data[until_end..n]);
+        a.written += n as u64;
         Some(n as i64)
     }
 
     /// Bytes à espera de leitura (`FIONREAD`).
-    pub fn usado(&self) -> usize {
-        let _t = comum::trava();
-        let a = anel(self.anel);
-        (a.escrito - a.lido) as usize
+    pub fn used(&self) -> usize {
+        let _t = common::lock();
+        let a = ring(self.ring);
+        (a.written - a.read) as usize
     }
 }
 
 /// Apaga o anel se ninguém vivo o tem aberto: o pipe perde o que guardava. Com a trava tomada.
-fn talvez_solta(chave: u64, a: u64) {
-    let r = anel(a);
-    if pontas(r, false) + pontas(r, true) > 0 {
+fn maybe_release(key: u64, a: u64) {
+    let r = ring(a);
+    if ends(r, false) + ends(r, true) > 0 {
         return;
     }
-    let reg = registro();
+    let reg = registry();
     // SAFETY: o registro é de (chave, anel).
-    if let Some(i) = unsafe { reg.fatia::<(u64, u64)>() }
+    if let Some(i) = unsafe { reg.slice::<(u64, u64)>() }
         .iter()
-        .position(|e| e.0 == chave)
+        .position(|e| e.0 == key)
     {
         reg.remove::<(u64, u64)>(i);
     }
-    comum::solta(a, size_of::<Anel>());
+    common::release(a, size_of::<Ring>());
 }
 
 impl Drop for Fifo {
     fn drop(&mut self) {
-        let _t = comum::trava();
+        let _t = common::lock();
         {
-            let mut l = LOCAIS.lock().expect("fifos locais");
-            if let Some(i) = l.iter().position(|&(_, a)| a == self.anel) {
+            let mut l = LOCAL.lock().expect("fifos locais");
+            if let Some(i) = l.iter().position(|&(_, a)| a == self.ring) {
                 l.remove(i);
             }
         }
-        let a = anel(self.anel);
-        let _ = conta(a, eu(), -i64::from(self.le), -i64::from(self.escreve));
-        talvez_solta(self.chave, self.anel);
+        let a = ring(self.ring);
+        let _ = count(a, self_pid(), -i64::from(self.read), -i64::from(self.write));
+        maybe_release(self.key, self.ring);
     }
 }
 
 /// Para `SCM_RIGHTS`: a ponta passa a constar como a caminho (pid 0) até alguém recebê-la.
-pub fn em_voo(f: &Fifo) {
-    let _t = comum::trava();
-    let _ = conta(anel(f.anel), 0, i64::from(f.le), i64::from(f.escreve));
+pub fn in_flight(f: &Fifo) {
+    let _t = common::lock();
+    let _ = count(ring(f.ring), 0, i64::from(f.read), i64::from(f.write));
 }
 
 /// O descritor que chegou: a ponta deixa de estar a caminho.
-pub fn recebe(chave: u64, le: bool, escreve: bool, nome: String) -> Result<Fifo, i64> {
-    let _t = comum::trava();
-    let a = anel_de(chave)?;
-    let r = anel(a);
-    conta(r, eu(), i64::from(le), i64::from(escreve))?;
-    let _ = conta(r, 0, -i64::from(le), -i64::from(escreve));
-    LOCAIS.lock().expect("fifos locais").push((chave, a));
+pub fn receive(key: u64, read: bool, write: bool, name: String) -> Result<Fifo, i64> {
+    let _t = common::lock();
+    let a = ring_of(key)?;
+    let r = ring(a);
+    count(r, self_pid(), i64::from(read), i64::from(write))?;
+    let _ = count(r, 0, -i64::from(read), -i64::from(write));
+    LOCAL.lock().expect("fifos locais").push((key, a));
     Ok(Fifo {
-        chave,
-        anel: a,
-        le,
-        escreve,
-        nome,
+        key,
+        ring: a,
+        read,
+        write,
+        name,
         no: None,
     })
 }
 
-/// Espera até `tenta` dar resultado, ser interrompida ou o descritor não esperar.
-pub fn espera(sem_espera: bool, mut tenta: impl FnMut() -> Option<i64>) -> i64 {
+/// Espera até `attempt` dar resultado, ser interrompida ou o descritor não esperar.
+pub fn wait(without_wait: bool, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
     loop {
         {
-            let _t = comum::trava();
-            if let Some(r) = tenta() {
+            let _t = common::lock();
+            if let Some(r) = attempt() {
                 return r;
             }
         }
-        if sem_espera {
+        if without_wait {
             return -EAGAIN;
         }
-        if sinais::entrega() || threads::morrendo() {
+        if signals::delivery() || threads::dying() {
             return -ERESTART;
         }
-        sinais::dorme(Duration::from_millis(1));
+        signals::sleep(Duration::from_millis(1));
     }
 }

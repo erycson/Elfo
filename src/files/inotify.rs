@@ -3,9 +3,9 @@
 //! comum, então valem entre processos. Um processo só paga por isso depois de o primeiro
 //! `inotify_init` da árvore.
 
-use crate::arvore;
-use crate::ram::comum;
+use crate::ram::common;
 use crate::sys::errno::*;
+use crate::tree;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -29,124 +29,123 @@ const IN_MASK_ADD: u32 = 0x2000_0000;
 pub const IN_ISDIR: u32 = 0x4000_0000;
 const IN_ONESHOT: u32 = 0x8000_0000;
 /// Os bits que escolhem eventos (o resto são opções).
-const EVENTOS: u32 = 0xfff;
+const EVENTS: u32 = 0xfff;
 /// Eventos que também valem para o próprio objeto vigiado.
-const PROPRIOS: u32 =
-    IN_ACCESS | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_OPEN;
+const OWN: u32 = IN_ACCESS | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_OPEN;
 
-const FILA: usize = 65536;
-const DONOS: usize = 32;
-const CAMINHO: usize = 510;
-const CABECA: usize = 16;
+const QUEUE: usize = 65536;
+const OWNERS: usize = 32;
+const PATH: usize = 510;
+const HEAD: usize = 16;
 
 #[repr(C)]
-struct Fila {
-    escrito: u64,
-    lido: u64,
+struct Queue {
+    written: u64,
+    read: u64,
     /// Início e tamanho do último evento ainda não lido (para juntar repetidos).
-    ultimo: u64,
-    ultimo_len: u64,
-    proximo_wd: i32,
-    transbordou: u32,
+    last: u64,
+    last_len: u64,
+    next_wd: i32,
+    overflowed: u32,
     /// (pid + 1, quantos descritores); o pid 0 guarda os a caminho por `SCM_RIGHTS`.
-    donos: [(u64, u32); DONOS],
-    dados: [u8; FILA],
+    owners: [(u64, u32); OWNERS],
+    data: [u8; QUEUE],
 }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct Vigia {
-    fila: u64,
+struct Watch {
+    queue: u64,
     wd: i32,
     mask: u32,
     n: u16,
-    caminho: [u8; CAMINHO],
+    path: [u8; PATH],
 }
 
-impl Vigia {
-    fn caminho(&self) -> &[u8] {
-        &self.caminho[..self.n as usize]
+impl Watch {
+    fn path(&self) -> &[u8] {
+        &self.path[..self.n as usize]
     }
 }
 
-fn eu() -> u32 {
+fn self_pid() -> u32 {
     std::process::id()
 }
 
-fn raiz() -> *mut u64 {
-    comum::raiz_dos_vigias()
+fn root() -> *mut u64 {
+    common::watches_root()
 }
 
 /// Há alguma instância na árvore? Leitura sem a trava: só decide se vale olhar.
-pub fn ativo() -> bool {
+pub fn active() -> bool {
     // SAFETY: campo do cabeçalho, lido de relance.
-    unsafe { raiz().read_volatile() != 0 }
+    unsafe { root().read_volatile() != 0 }
 }
 
-fn vigias() -> &'static mut comum::Vetor {
-    let p = raiz();
+fn watches() -> &'static mut common::Vector {
+    let p = root();
     // SAFETY: campo do cabeçalho; zero é "ainda não criado". Com a trava tomada.
     unsafe {
         if *p == 0 {
-            *p = comum::aloca(size_of::<comum::Vetor>()).expect("memoria comum");
+            *p = common::allocate(size_of::<common::Vector>()).expect("memoria comum");
         }
-        &mut *(*p as *mut comum::Vetor)
+        &mut *(*p as *mut common::Vector)
     }
 }
 
-fn lista() -> &'static mut [Vigia] {
-    // SAFETY: o vetor é de `Vigia`. Com a trava tomada.
-    unsafe { vigias().fatia::<Vigia>() }
+fn list() -> &'static mut [Watch] {
+    // SAFETY: o vetor é de `Watch`. Com a trava tomada.
+    unsafe { watches().slice::<Watch>() }
 }
 
-fn fila<'a>(f: u64) -> &'a mut Fila {
+fn queue<'a>(f: u64) -> &'a mut Queue {
     // SAFETY: a fila vive enquanto algum descritor a segura; com a trava tomada.
-    unsafe { &mut *(f as *mut Fila) }
+    unsafe { &mut *(f as *mut Queue) }
 }
 
-fn vivo(chave: u64) -> bool {
-    let pid = (chave - 1) as u32;
-    pid == 0 || pid == eu() || arvore::pids().contains(&pid)
+fn alive(key: u64) -> bool {
+    let pid = (key - 1) as u32;
+    pid == 0 || pid == self_pid() || tree::pids().contains(&pid)
 }
 
-fn conta(f: &mut Fila, pid: u32, mais: bool) {
-    let chave = u64::from(pid) + 1;
+fn count(f: &mut Queue, pid: u32, more: bool) {
+    let key = u64::from(pid) + 1;
     let i = f
-        .donos
+        .owners
         .iter()
-        .position(|d| d.0 == chave)
-        .or_else(|| f.donos.iter().position(|d| d.0 == 0));
+        .position(|d| d.0 == key)
+        .or_else(|| f.owners.iter().position(|d| d.0 == 0));
     let Some(i) = i else { return };
-    let d = &mut f.donos[i];
-    d.0 = chave;
-    d.1 = if mais { d.1 + 1 } else { d.1.saturating_sub(1) };
+    let d = &mut f.owners[i];
+    d.0 = key;
+    d.1 = if more { d.1 + 1 } else { d.1.saturating_sub(1) };
     if d.1 == 0 {
         d.0 = 0;
     }
 }
 
-fn tem_donos(f: &Fila) -> bool {
-    f.donos.iter().any(|d| d.0 != 0 && d.1 > 0 && vivo(d.0))
+fn has_owners(f: &Queue) -> bool {
+    f.owners.iter().any(|d| d.0 != 0 && d.1 > 0 && alive(d.0))
 }
 
 /// As instâncias que este processo tem abertas, uma por descritor.
-static LOCAIS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static LOCAL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// No pai, logo depois do fork e ainda na trava: o filho herda os descritores.
-pub fn pro_filho(filho: u32) {
-    if !ativo() {
+pub fn to_child(child: u32) {
+    if !active() {
         return;
     }
-    let _t = comum::trava();
-    let locais = LOCAIS.lock().expect("inotify locais").clone();
-    for &f in &locais {
-        let q = fila(f);
-        for d in q.donos.iter_mut().filter(|d| d.0 == u64::from(filho) + 1) {
+    let _t = common::lock();
+    let local = LOCAL.lock().expect("inotify locais").clone();
+    for &f in &local {
+        let q = queue(f);
+        for d in q.owners.iter_mut().filter(|d| d.0 == u64::from(child) + 1) {
             d.0 = 0;
         }
     }
-    for &f in &locais {
-        conta(fila(f), filho, true);
+    for &f in &local {
+        count(queue(f), child, true);
     }
 }
 
@@ -156,45 +155,45 @@ pub struct Inotify {
 }
 
 impl Inotify {
-    pub fn novo() -> Result<Inotify, i64> {
-        let _t = comum::trava();
-        let f = comum::aloca(size_of::<Fila>()).ok_or(-ENOMEM)?;
-        let q = fila(f);
-        q.proximo_wd = 1;
-        conta(q, eu(), true);
-        vigias();
-        LOCAIS.lock().expect("inotify locais").push(f);
+    pub fn new() -> Result<Inotify, i64> {
+        let _t = common::lock();
+        let f = common::allocate(size_of::<Queue>()).ok_or(-ENOMEM)?;
+        let q = queue(f);
+        q.next_wd = 1;
+        count(q, self_pid(), true);
+        watches();
+        LOCAL.lock().expect("inotify locais").push(f);
         Ok(Inotify { f })
     }
 
     /// Para `SCM_RIGHTS`: o descritor fica a caminho (pid 0) até alguém recebê-lo.
-    pub fn em_voo(&self) -> u64 {
-        let _t = comum::trava();
-        conta(fila(self.f), 0, true);
+    pub fn in_flight(&self) -> u64 {
+        let _t = common::lock();
+        count(queue(self.f), 0, true);
         self.f
     }
 
-    pub fn recebe(f: u64) -> Inotify {
-        let _t = comum::trava();
-        let q = fila(f);
-        conta(q, eu(), true);
-        conta(q, 0, false);
-        LOCAIS.lock().expect("inotify locais").push(f);
+    pub fn receive(f: u64) -> Inotify {
+        let _t = common::lock();
+        let q = queue(f);
+        count(q, self_pid(), true);
+        count(q, 0, false);
+        LOCAL.lock().expect("inotify locais").push(f);
         Inotify { f }
     }
 
-    pub fn add(&self, caminho: &str, mask: u32) -> Result<i32, i64> {
-        if mask & EVENTOS == 0 {
+    pub fn add(&self, path: &str, mask: u32) -> Result<i32, i64> {
+        if mask & EVENTS == 0 {
             return Err(-EINVAL);
         }
-        if caminho.len() > CAMINHO {
+        if path.len() > PATH {
             return Err(-ENAMETOOLONG);
         }
-        let _t = comum::trava();
-        let q = fila(self.f);
-        if let Some(v) = lista()
+        let _t = common::lock();
+        let q = queue(self.f);
+        if let Some(v) = list()
             .iter_mut()
-            .find(|v| v.fila == self.f && v.caminho() == caminho.as_bytes())
+            .find(|v| v.queue == self.f && v.path() == path.as_bytes())
         {
             v.mask = if mask & IN_MASK_ADD != 0 {
                 v.mask | mask & !IN_MASK_ADD
@@ -203,247 +202,247 @@ impl Inotify {
             };
             return Ok(v.wd);
         }
-        let mut v = Vigia {
-            fila: self.f,
-            wd: q.proximo_wd,
+        let mut v = Watch {
+            queue: self.f,
+            wd: q.next_wd,
             mask: mask & !IN_MASK_ADD,
-            n: caminho.len() as u16,
-            caminho: [0; CAMINHO],
+            n: path.len() as u16,
+            path: [0; PATH],
         };
-        v.caminho[..caminho.len()].copy_from_slice(caminho.as_bytes());
-        vigias().empurra(v).ok_or(-ENOMEM)?;
-        q.proximo_wd += 1;
+        v.path[..path.len()].copy_from_slice(path.as_bytes());
+        watches().push(v).ok_or(-ENOMEM)?;
+        q.next_wd += 1;
         Ok(v.wd)
     }
 
     pub fn remove(&self, wd: i32) -> Result<(), i64> {
-        let _t = comum::trava();
-        let i = lista()
+        let _t = common::lock();
+        let i = list()
             .iter()
-            .position(|v| v.fila == self.f && v.wd == wd)
+            .position(|v| v.queue == self.f && v.wd == wd)
             .ok_or(-EINVAL)?;
-        vigias().remove::<Vigia>(i);
-        poe(fila(self.f), wd, IN_IGNORED, 0, b"");
+        watches().remove::<Watch>(i);
+        put(queue(self.f), wd, IN_IGNORED, 0, b"");
         Ok(())
     }
 
     /// Entrega os eventos inteiros que cabem em `buf`; 0 se não há nenhum.
-    pub fn tenta_le(&self, buf: &mut [u8]) -> Option<i64> {
-        let q = fila(self.f);
-        if q.escrito == q.lido {
+    pub fn try_le(&self, buf: &mut [u8]) -> Option<i64> {
+        let q = queue(self.f);
+        if q.written == q.read {
             return None;
         }
         let mut n = 0;
-        while q.escrito > q.lido {
-            let mut cab = [0u8; CABECA];
-            copia_de(q, q.lido, &mut cab);
-            let len = u32::from_le_bytes(cab[12..16].try_into().expect("4 bytes")) as usize;
-            if n + CABECA + len > buf.len() {
+        while q.written > q.read {
+            let mut hdr = [0u8; HEAD];
+            copy_of(q, q.read, &mut hdr);
+            let len = u32::from_le_bytes(hdr[12..16].try_into().expect("4 bytes")) as usize;
+            if n + HEAD + len > buf.len() {
                 break;
             }
-            copia_de(q, q.lido, &mut buf[n..n + CABECA + len]);
-            q.lido += (CABECA + len) as u64;
-            n += CABECA + len;
+            copy_of(q, q.read, &mut buf[n..n + HEAD + len]);
+            q.read += (HEAD + len) as u64;
+            n += HEAD + len;
         }
         if n == 0 {
             return Some(-EINVAL);
         }
-        if q.escrito == q.lido {
-            q.transbordou = 0;
+        if q.written == q.read {
+            q.overflowed = 0;
         }
         Some(n as i64)
     }
 
-    pub fn pronto(&self) -> bool {
-        let _t = comum::trava();
-        let q = fila(self.f);
-        q.escrito > q.lido
+    pub fn ready(&self) -> bool {
+        let _t = common::lock();
+        let q = queue(self.f);
+        q.written > q.read
     }
 
-    pub fn usado(&self) -> usize {
-        let _t = comum::trava();
-        let q = fila(self.f);
-        (q.escrito - q.lido) as usize
+    pub fn used(&self) -> usize {
+        let _t = common::lock();
+        let q = queue(self.f);
+        (q.written - q.read) as usize
     }
 }
 
 impl Drop for Inotify {
     fn drop(&mut self) {
-        let _t = comum::trava();
+        let _t = common::lock();
         {
-            let mut l = LOCAIS.lock().expect("inotify locais");
+            let mut l = LOCAL.lock().expect("inotify locais");
             if let Some(i) = l.iter().position(|&f| f == self.f) {
                 l.remove(i);
             }
         }
-        let q = fila(self.f);
-        conta(q, eu(), false);
-        if tem_donos(q) {
+        let q = queue(self.f);
+        count(q, self_pid(), false);
+        if has_owners(q) {
             return;
         }
-        let v = vigias();
+        let v = watches();
         let mut i = v.len();
         while i > 0 {
             i -= 1;
-            // SAFETY: o vetor é de `Vigia`.
-            if unsafe { v.fatia::<Vigia>() }[i].fila == self.f {
-                v.remove::<Vigia>(i);
+            // SAFETY: o vetor é de `Watch`.
+            if unsafe { v.slice::<Watch>() }[i].queue == self.f {
+                v.remove::<Watch>(i);
             }
         }
-        comum::solta(self.f, size_of::<Fila>());
+        common::release(self.f, size_of::<Queue>());
     }
 }
 
-fn copia_de(q: &Fila, de: u64, dest: &mut [u8]) {
-    let ini = (de % FILA as u64) as usize;
-    let a = dest.len().min(FILA - ini);
-    dest[..a].copy_from_slice(&q.dados[ini..ini + a]);
-    let resto = dest.len() - a;
-    dest[a..].copy_from_slice(&q.dados[..resto]);
+fn copy_of(q: &Queue, from: u64, dest: &mut [u8]) {
+    let ini = (from % QUEUE as u64) as usize;
+    let a = dest.len().min(QUEUE - ini);
+    dest[..a].copy_from_slice(&q.data[ini..ini + a]);
+    let rest = dest.len() - a;
+    dest[a..].copy_from_slice(&q.data[..rest]);
 }
 
-fn copia_para(q: &mut Fila, para: u64, src: &[u8]) {
-    let ini = (para % FILA as u64) as usize;
-    let a = src.len().min(FILA - ini);
-    q.dados[ini..ini + a].copy_from_slice(&src[..a]);
-    q.dados[..src.len() - a].copy_from_slice(&src[a..]);
+fn copy_for(q: &mut Queue, para: u64, src: &[u8]) {
+    let ini = (para % QUEUE as u64) as usize;
+    let a = src.len().min(QUEUE - ini);
+    q.data[ini..ini + a].copy_from_slice(&src[..a]);
+    q.data[..src.len() - a].copy_from_slice(&src[a..]);
 }
 
 /// Põe um evento na fila: repetidos seguidos se juntam e a fila cheia vira `IN_Q_OVERFLOW`.
-fn poe(q: &mut Fila, wd: i32, mask: u32, cookie: u32, nome: &[u8]) {
-    let len = if nome.is_empty() {
+fn put(q: &mut Queue, wd: i32, mask: u32, cookie: u32, name: &[u8]) {
+    let len = if name.is_empty() {
         0
     } else {
-        (nome.len() + 1).next_multiple_of(16)
+        (name.len() + 1).next_multiple_of(16)
     };
-    let mut bytes = vec![0u8; CABECA + len];
+    let mut bytes = vec![0u8; HEAD + len];
     bytes[0..4].copy_from_slice(&wd.to_le_bytes());
     bytes[4..8].copy_from_slice(&mask.to_le_bytes());
     bytes[8..12].copy_from_slice(&cookie.to_le_bytes());
     bytes[12..16].copy_from_slice(&(len as u32).to_le_bytes());
-    bytes[CABECA..CABECA + nome.len()].copy_from_slice(nome);
-    if q.escrito > q.lido && q.ultimo >= q.lido && q.ultimo_len == bytes.len() as u64 {
-        let mut antes = vec![0u8; bytes.len()];
-        copia_de(q, q.ultimo, &mut antes);
-        if antes == bytes {
+    bytes[HEAD..HEAD + name.len()].copy_from_slice(name);
+    if q.written > q.read && q.last >= q.read && q.last_len == bytes.len() as u64 {
+        let mut before = vec![0u8; bytes.len()];
+        copy_of(q, q.last, &mut before);
+        if before == bytes {
             return;
         }
     }
-    let livre = FILA - (q.escrito - q.lido) as usize;
-    if livre < bytes.len() + CABECA {
-        if q.transbordou == 0 && livre >= CABECA {
-            q.transbordou = 1;
-            let mut o = [0u8; CABECA];
+    let free_slot = QUEUE - (q.written - q.read) as usize;
+    if free_slot < bytes.len() + HEAD {
+        if q.overflowed == 0 && free_slot >= HEAD {
+            q.overflowed = 1;
+            let mut o = [0u8; HEAD];
             o[0..4].copy_from_slice(&(-1i32).to_le_bytes());
             o[4..8].copy_from_slice(&IN_Q_OVERFLOW.to_le_bytes());
-            copia_para(q, q.escrito, &o);
-            q.escrito += CABECA as u64;
+            copy_for(q, q.written, &o);
+            q.written += HEAD as u64;
         }
         return;
     }
-    q.ultimo = q.escrito;
-    q.ultimo_len = bytes.len() as u64;
-    copia_para(q, q.escrito, &bytes);
-    q.escrito += bytes.len() as u64;
+    q.last = q.written;
+    q.last_len = bytes.len() as u64;
+    copy_for(q, q.written, &bytes);
+    q.written += bytes.len() as u64;
 }
 
-fn pai_e_nome(caminho: &str) -> (&str, &str) {
-    match caminho.rfind('/') {
-        Some(0) => ("/", &caminho[1..]),
-        Some(i) => (&caminho[..i], &caminho[i + 1..]),
-        None => ("", caminho),
+fn parent_and_name(path: &str) -> (&str, &str) {
+    match path.rfind('/') {
+        Some(0) => ("/", &path[1..]),
+        Some(i) => (&path[..i], &path[i + 1..]),
+        None => ("", path),
     }
 }
 
 static COOKIE: AtomicU32 = AtomicU32::new(1);
 
-/// Entrega `bits` do objeto em `caminho` (`dir`: é um diretório) às vigias que o veem: as do
+/// Entrega `bits` do objeto em `path` (`dir`: é um diretório) às vigias que o veem: as do
 /// próprio caminho, para os eventos que valem para ele, e as do diretório que o contém.
-pub fn evento(bits: u32, caminho: &str, dir: bool) {
-    if !ativo() {
+pub fn event(bits: u32, path: &str, dir: bool) {
+    if !active() {
         return;
     }
-    let _t = comum::trava();
-    let (pai, nome) = pai_e_nome(caminho);
+    let _t = common::lock();
+    let (parent, name) = parent_and_name(path);
     let extra = if dir { IN_ISDIR } else { 0 };
     let mut i = 0;
-    while i < lista().len() {
-        let v = lista()[i];
-        let mut gasta = false;
+    while i < list().len() {
+        let v = list()[i];
+        let mut spend = false;
         if v.mask & bits != 0 {
-            if v.caminho() == caminho.as_bytes() && bits & PROPRIOS != 0 {
-                poe(fila(v.fila), v.wd, bits | extra, 0, b"");
-                gasta = true;
-            } else if v.caminho() == pai.as_bytes() && !nome.is_empty() {
-                poe(fila(v.fila), v.wd, bits | extra, 0, nome.as_bytes());
-                gasta = true;
+            if v.path() == path.as_bytes() && bits & OWN != 0 {
+                put(queue(v.queue), v.wd, bits | extra, 0, b"");
+                spend = true;
+            } else if v.path() == parent.as_bytes() && !name.is_empty() {
+                put(queue(v.queue), v.wd, bits | extra, 0, name.as_bytes());
+                spend = true;
             }
         }
-        if gasta && v.mask & IN_ONESHOT != 0 {
-            vigias().remove::<Vigia>(i);
-            poe(fila(v.fila), v.wd, IN_IGNORED, 0, b"");
+        if spend && v.mask & IN_ONESHOT != 0 {
+            watches().remove::<Watch>(i);
+            put(queue(v.queue), v.wd, IN_IGNORED, 0, b"");
             continue;
         }
         i += 1;
     }
 }
 
-/// O objeto em `caminho` foi apagado: `IN_DELETE` para o diretório, `IN_DELETE_SELF` e
+/// O objeto em `path` foi apagado: `IN_DELETE` para o diretório, `IN_DELETE_SELF` e
 /// `IN_IGNORED` para quem o vigiava (que deixa de vigiar).
-pub fn apagado(caminho: &str, dir: bool) {
-    if !ativo() {
+pub fn deleted(path: &str, dir: bool) {
+    if !active() {
         return;
     }
-    evento(IN_DELETE, caminho, dir);
-    let _t = comum::trava();
+    event(IN_DELETE, path, dir);
+    let _t = common::lock();
     let mut i = 0;
-    while i < lista().len() {
-        let v = lista()[i];
-        if v.caminho() == caminho.as_bytes() {
+    while i < list().len() {
+        let v = list()[i];
+        if v.path() == path.as_bytes() {
             if v.mask & IN_DELETE_SELF != 0 {
-                poe(fila(v.fila), v.wd, IN_DELETE_SELF, 0, b"");
+                put(queue(v.queue), v.wd, IN_DELETE_SELF, 0, b"");
             }
-            vigias().remove::<Vigia>(i);
-            poe(fila(v.fila), v.wd, IN_IGNORED, 0, b"");
+            watches().remove::<Watch>(i);
+            put(queue(v.queue), v.wd, IN_IGNORED, 0, b"");
         } else {
             i += 1;
         }
     }
 }
 
-/// `de` passou a se chamar `para`: `IN_MOVED_FROM` e `IN_MOVED_TO` com o mesmo cookie, e as
+/// `from` passou a se chamar `para`: `IN_MOVED_FROM` e `IN_MOVED_TO` com o mesmo cookie, e as
 /// vigias do objeto (e do que há dentro dele) o seguem.
-pub fn renomeado(de: &str, para: &str, dir: bool) {
-    if !ativo() {
+pub fn renamed(from: &str, para: &str, dir: bool) {
+    if !active() {
         return;
     }
-    let _t = comum::trava();
-    let cookie = (eu() << 16) ^ COOKIE.fetch_add(1, Ordering::Relaxed);
+    let _t = common::lock();
+    let cookie = (self_pid() << 16) ^ COOKIE.fetch_add(1, Ordering::Relaxed);
     let extra = if dir { IN_ISDIR } else { 0 };
-    for (caminho, bit) in [(de, IN_MOVED_FROM), (para, IN_MOVED_TO)] {
-        let (pai, nome) = pai_e_nome(caminho);
-        for v in lista().iter() {
-            if v.mask & bit != 0 && v.caminho() == pai.as_bytes() {
-                poe(fila(v.fila), v.wd, bit | extra, cookie, nome.as_bytes());
+    for (path, bit) in [(from, IN_MOVED_FROM), (para, IN_MOVED_TO)] {
+        let (parent, name) = parent_and_name(path);
+        for v in list().iter() {
+            if v.mask & bit != 0 && v.path() == parent.as_bytes() {
+                put(queue(v.queue), v.wd, bit | extra, cookie, name.as_bytes());
             }
         }
     }
-    for v in lista().iter_mut() {
-        let atual = v.caminho().to_vec();
-        let resto = match atual.strip_prefix(de.as_bytes()) {
+    for v in list().iter_mut() {
+        let current = v.path().to_vec();
+        let rest = match current.strip_prefix(from.as_bytes()) {
             Some([]) => Some(Vec::new()),
             Some(r) if r.first() == Some(&b'/') => Some(r.to_vec()),
             _ => None,
         };
-        let Some(resto) = resto else { continue };
-        if resto.is_empty() && v.mask & IN_MOVE_SELF != 0 {
-            poe(fila(v.fila), v.wd, IN_MOVE_SELF | extra, 0, b"");
+        let Some(rest) = rest else { continue };
+        if rest.is_empty() && v.mask & IN_MOVE_SELF != 0 {
+            put(queue(v.queue), v.wd, IN_MOVE_SELF | extra, 0, b"");
         }
-        let novo = [para.as_bytes(), &resto].concat();
-        if novo.len() <= CAMINHO {
-            v.caminho = [0; CAMINHO];
-            v.caminho[..novo.len()].copy_from_slice(&novo);
-            v.n = novo.len() as u16;
+        let new = [para.as_bytes(), &rest].concat();
+        if new.len() <= PATH {
+            v.path = [0; PATH];
+            v.path[..new.len()].copy_from_slice(&new);
+            v.n = new.len() as u16;
         }
     }
 }

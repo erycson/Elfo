@@ -14,11 +14,11 @@ fn threads(extra: &[(&str, &str)]) {
 }
 
 #[test]
-fn com_trampolins() {
+fn with_trampolines() {
     threads(&[]);
 }
 
 #[test]
-fn sem_trampolins() {
+fn without_trampolines() {
     threads(&[("ELFO_NO_TRAMP", "1")]);
 }

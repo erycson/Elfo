@@ -4,7 +4,7 @@ mod common;
 use common::{describe, fixture, run_loader};
 
 #[test]
-fn hello_sem_libc_escreve_e_sai_com_zero() {
+fn hello_without_libc_writes_and_exits_with_zero() {
     let out = run_loader(&fixture("nolibc/hello"), &[], &[]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -16,7 +16,7 @@ fn hello_sem_libc_escreve_e_sai_com_zero() {
 }
 
 #[test]
-fn exit_group_propaga_codigo_de_saida() {
+fn exit_group_propagates_exit_code() {
     let out = run_loader(&fixture("nolibc/exit_code"), &[], &[]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -28,7 +28,7 @@ fn exit_group_propaga_codigo_de_saida() {
 }
 
 #[test]
-fn argv_chega_intacto_ate_o_programa() {
+fn argv_reaches_the_program_intact() {
     let out = run_loader(&fixture("nolibc/argv"), &["primeiro", "segundo arg"], &[]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -41,25 +41,21 @@ fn argv_chega_intacto_ate_o_programa() {
 }
 
 #[test]
-fn memoria_de_arquivo_em_ram_some_e_volta_como_no_linux() {
+fn ram_file_memory_vanishes_and_returns_as_on_linux() {
     // 'o' roda todas as checagens; t, u, w e x fazem um acesso que no Linux mata o processo.
-    for passo in ["kb:64", "mb:2"] {
-        let env = [("ELFO_TMPFS", "/ram"), ("ELFO_CRESCE", passo)];
-        let out = run_loader(&fixture("nolibc/memoria"), &["o"], &env);
-        assert_eq!(out.status.code(), Some(0), "{passo} {}", describe(&out));
-        for modo in ["t", "u", "w", "x"] {
-            let out = run_loader(&fixture("nolibc/memoria"), &[modo], &env);
-            let texto = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                !texto.contains("FALHOU"),
-                "{passo} {modo} {}",
-                describe(&out)
-            );
+    for step in ["kb:64", "mb:2"] {
+        let env = [("ELFO_TMPFS", "/ram"), ("ELFO_CRESCE", step)];
+        let out = run_loader(&fixture("nolibc/memory"), &["o"], &env);
+        assert_eq!(out.status.code(), Some(0), "{step} {}", describe(&out));
+        for mode in ["t", "u", "w", "x"] {
+            let out = run_loader(&fixture("nolibc/memory"), &[mode], &env);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(!text.contains("FALHOU"), "{step} {mode} {}", describe(&out));
             // Além do fim do arquivo é SIGBUS (7); o resto é SIGSEGV (11), como no Linux.
             assert_eq!(
                 out.status.code(),
-                Some(128 + if modo == "t" { 7 } else { 11 }),
-                "{passo} {modo} {}",
+                Some(128 + if mode == "t" { 7 } else { 11 }),
+                "{step} {mode} {}",
                 describe(&out)
             );
         }

@@ -15,7 +15,7 @@ fn busybox() -> Option<PathBuf> {
 }
 
 #[test]
-fn job_object_roda_o_convidado_e_devolve_saida() {
+fn job_object_runs_the_guest_and_returns_output() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["echo", "ola-job"], &[("ELFO_SANDBOX", "1")]);
     assert_eq!(
@@ -28,14 +28,14 @@ fn job_object_roda_o_convidado_e_devolve_saida() {
 }
 
 #[test]
-fn job_object_propaga_codigo_de_saida() {
+fn job_object_propagates_exit_code() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["sh", "-c", "exit 7"], &[("ELFO_SANDBOX", "1")]);
     assert_eq!(out.status.code(), Some(7), "{}", describe(&out));
 }
 
 #[test]
-fn run_de_imagem_usa_appcontainer_por_padrao() {
+fn image_run_uses_appcontainer_by_default() {
     let bb = fixture("alpine/busybox");
     if !bb.exists() {
         eprintln!("pulando: rode fixtures/alpine/fetch.ps1");
@@ -107,7 +107,7 @@ fn run_de_imagem_usa_appcontainer_por_padrao() {
 
 /// Servidor e cliente TCP dentro do AppContainer (loopback do próprio contêiner).
 #[test]
-fn rede_dentro_do_appcontainer() {
+fn network_inside_appcontainer() {
     let bb = fixture("alpine/busybox");
     if !bb.exists() {
         eprintln!("pulando: rode fixtures/alpine/fetch.ps1");

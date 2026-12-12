@@ -26,12 +26,12 @@ pub fn prctl(option: u64, arg: u64) -> i64 {
     match option {
         PR_SET_NAME => {
             // SAFETY: string C do convidado.
-            threads::define_nome(&unsafe { mem::cstr(arg, 16) });
+            threads::define_name(&unsafe { mem::cstr(arg, 16) });
             0
         }
         PR_GET_NAME => {
             // SAFETY: buffer de 16 bytes do convidado.
-            unsafe { mem::slice_mut(arg, 16) }.copy_from_slice(&threads::nome());
+            unsafe { mem::slice_mut(arg, 16) }.copy_from_slice(&threads::name());
             0
         }
         PR_SET_VMA => 0,
@@ -40,7 +40,7 @@ pub fn prctl(option: u64, arg: u64) -> i64 {
 }
 
 /// Limites de recurso simulados: pilha de 8 MB, nofile de 1024 e o resto ilimitado.
-fn limite_de(resource: u64) -> (u64, u64) {
+fn limit_of(resource: u64) -> (u64, u64) {
     const RLIM_INFINITY: u64 = u64::MAX;
     match resource {
         RLIMIT_STACK => (8 << 20, RLIM_INFINITY),
@@ -54,7 +54,7 @@ pub fn getrlimit(resource: u64, buf: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    let (cur, max) = limite_de(resource);
+    let (cur, max) = limit_of(resource);
     // SAFETY: buf aponta para um struct rlimit de 16 bytes no convidado.
     let dst = unsafe { mem::slice_mut(buf, 16) };
     dst[0..8].copy_from_slice(&cur.to_le_bytes());
@@ -74,7 +74,7 @@ pub fn prlimit64(resource: u64, new: u64, old: u64) -> i64 {
 }
 
 pub fn getpid() -> i64 {
-    i64::from(crate::arvore::meu())
+    i64::from(crate::tree::my())
 }
 
 /// Pai real (ver `procfs::ppid`): o pai do processo no Windows, ou 1 se já terminou.
@@ -89,14 +89,14 @@ pub fn uname(buf: u64) -> i64 {
         return -EFAULT;
     }
     let host = crate::sysv::uts(false);
-    let dominio = crate::sysv::uts(true);
+    let domain = crate::sysv::uts(true);
     let fields = [
         "Linux",
         host.as_str(),
         "6.1.0-elfo",
         "#1 elfo",
         "x86_64",
-        dominio.as_str(),
+        domain.as_str(),
     ];
     // SAFETY: buf aponta para struct utsname de 6 * 65 bytes no convidado.
     let dst = unsafe { mem::slice_mut(buf, FIELD * fields.len()) };
@@ -114,16 +114,16 @@ fn now() -> Duration {
         .unwrap_or_default()
 }
 
-fn dos_tempos(partes: [FILETIME; 2]) -> Duration {
-    let cem_ns = partes
+fn from_times(parts: [FILETIME; 2]) -> Duration {
+    let hundred_ns = parts
         .iter()
         .map(|f| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime))
         .sum::<u64>();
-    Duration::from_nanos(cem_ns * 100)
+    Duration::from_nanos(hundred_ns * 100)
 }
 
 /// Valor do relógio `clk`; `None` se ele não existe.
-pub fn relogio(clk: u64) -> Option<Duration> {
+pub fn clock(clk: u64) -> Option<Duration> {
     match clk {
         // REALTIME e REALTIME_COARSE, REALTIME_ALARM, TAI.
         0 | 5 | 8 | 11 => Some(now()),
@@ -151,7 +151,7 @@ pub fn relogio(clk: u64) -> Option<Duration> {
                     GetThreadTimes(GetCurrentThread(), a, b, c, d);
                 }
             }
-            Some(dos_tempos([t[2], t[3]]))
+            Some(from_times([t[2], t[3]]))
         }
         _ => None,
     }
@@ -159,7 +159,7 @@ pub fn relogio(clk: u64) -> Option<Duration> {
 
 /// # Safety
 /// `ts` aponta para um struct timespec de 16 bytes no convidado.
-unsafe fn grava_tempo(ts: u64, d: Duration) {
+unsafe fn write_time(ts: u64, d: Duration) {
     // SAFETY: garantido por quem chama.
     unsafe {
         mem::write(ts, 8, d.as_secs());
@@ -169,20 +169,20 @@ unsafe fn grava_tempo(ts: u64, d: Duration) {
 
 /// clock_gettime(clk, timespec): grava { tv_sec, tv_nsec } em 16 bytes.
 pub fn clock_gettime(clk: u64, ts: u64) -> i64 {
-    let Some(d) = relogio(clk) else {
+    let Some(d) = clock(clk) else {
         return -EINVAL;
     };
     if ts == 0 {
         return -EFAULT;
     }
     // SAFETY: timespec do convidado.
-    unsafe { grava_tempo(ts, d) };
+    unsafe { write_time(ts, d) };
     0
 }
 
 /// clock_getres(clk, timespec): os relógios de tempo têm 100 ns; os de CPU, o tique do agendador.
 pub fn clock_getres(clk: u64, ts: u64) -> i64 {
-    if relogio(clk).is_none() {
+    if clock(clk).is_none() {
         return -EINVAL;
     }
     if ts != 0 {
@@ -192,7 +192,7 @@ pub fn clock_getres(clk: u64, ts: u64) -> i64 {
             Duration::from_nanos(100)
         };
         // SAFETY: timespec do convidado.
-        unsafe { grava_tempo(ts, res) };
+        unsafe { write_time(ts, res) };
     }
     0
 }
@@ -236,6 +236,6 @@ pub fn getrandom(buf: u64, len: u64) -> i64 {
     }
     // SAFETY: buf/len vêm do convidado, que deve passar um intervalo gravável.
     let dst = unsafe { mem::slice_mut(buf, len as usize) };
-    super::aleatorio(dst);
+    super::random(dst);
     len as i64
 }

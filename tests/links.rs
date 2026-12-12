@@ -5,7 +5,7 @@ mod common;
 use common::{describe, fixture, run_loader};
 
 /// A etiqueta do reparse point: `0xa000000c` é o link simbólico do Windows, `0xa000001d` o do WSL.
-fn nativo(p: &std::path::Path) -> bool {
+fn native(p: &std::path::Path) -> bool {
     let o = std::process::Command::new("fsutil")
         .args(["reparsepoint", "query"])
         .arg(p)
@@ -17,15 +17,15 @@ fn nativo(p: &std::path::Path) -> bool {
 }
 
 #[test]
-fn links_nativos_e_lx_no_disco() {
-    let raiz = std::env::temp_dir().join(format!("elfo-links-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&raiz);
-    std::fs::create_dir_all(&raiz).unwrap();
-    let r = raiz.to_str().unwrap();
+fn native_and_lx_links_on_disk() {
+    let root = std::env::temp_dir().join(format!("elfo-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let r = root.to_str().unwrap();
     let out = run_loader(&fixture("musl/links"), &[], &[("ELFO_ROOT", r)]);
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
-    let saida = String::from_utf8_lossy(&out.stdout).into_owned();
-    for esperado in [
+    let output = String::from_utf8_lossy(&out.stdout).into_owned();
+    for expected in [
         "s1=0\ns2=0\ns3=0\ns4=0\ns5=0\ns6=0\ns7=0\ns8=0\ns9=0\n",
         "l1=alvo.txt lnk=1 tam=8\n",
         "ld=sub lnk=1 tam=3\n",
@@ -50,22 +50,22 @@ fn links_nativos_e_lx_no_disco() {
         "le lp2=conteudo\n",
         "le alvo.txt=conteudo\n",
     ] {
-        assert!(saida.contains(esperado), "falta {esperado:?}\n{saida}");
+        assert!(output.contains(expected), "falta {expected:?}\n{output}");
     }
     // `unlink` do link não leva o alvo; os nativos são links do Windows, os outros não.
-    assert!(raiz.join("alvo.txt").exists() && raiz.join("sub").is_dir());
+    assert!(root.join("alvo.txt").exists() && root.join("sub").is_dir());
     assert!(
-        nativo(&raiz.join("sub/up"))
-            && nativo(&raiz.join("lc"))
-            && nativo(&raiz.join("lp2"))
-            && nativo(&raiz.join("ldup"))
+        native(&root.join("sub/up"))
+            && native(&root.join("lc"))
+            && native(&root.join("lp2"))
+            && native(&root.join("ldup"))
     );
     for lx in ["l2", "l3", "esc"] {
-        assert!(!nativo(&raiz.join(lx)), "{lx} deveria ser LX");
+        assert!(!native(&root.join(lx)), "{lx} deveria ser LX");
     }
     assert_eq!(
-        std::fs::read_to_string(raiz.join("lp2")).unwrap(),
+        std::fs::read_to_string(root.join("lp2")).unwrap(),
         "conteudo"
     );
-    let _ = std::fs::remove_dir_all(&raiz);
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -20,7 +20,7 @@ fn stdout(out: &std::process::Output) -> String {
 }
 
 #[test]
-fn echo_pelo_interpretador_ld_musl() {
+fn echo_through_ld_musl_interpreter() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["echo", "ola"], &[]);
     assert_eq!(stdout(&out), "ola\n", "{}", describe(&out));
@@ -28,7 +28,7 @@ fn echo_pelo_interpretador_ld_musl() {
 }
 
 #[test]
-fn sh_executa_comandos_com_ponto_e_virgula() {
+fn sh_runs_commands_with_semicolon() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["sh", "-c", "echo a; echo b"], &[]);
     assert_eq!(stdout(&out), "a\nb\n", "{}", describe(&out));
@@ -36,14 +36,14 @@ fn sh_executa_comandos_com_ponto_e_virgula() {
 }
 
 #[test]
-fn uname_reporta_linux_x86_64() {
+fn uname_reports_linux_x86_64() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["uname", "-m"], &[]);
     assert_eq!(stdout(&out), "x86_64\n", "{}", describe(&out));
 }
 
 #[test]
-fn ls_mostra_a_pasta_da_imagem_com_a_biblioteca() {
+fn ls_shows_image_dir_with_library() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["ls", "/"], &[]);
     let s = stdout(&out);
@@ -55,7 +55,7 @@ fn ls_mostra_a_pasta_da_imagem_com_a_biblioteca() {
 }
 
 #[test]
-fn proc_self_maps_mostra_o_interpretador_carregado() {
+fn proc_self_maps_shows_loaded_interpreter() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["cat", "/proc/self/maps"], &[]);
     assert!(stdout(&out).contains("busybox"), "{}", describe(&out));
@@ -63,17 +63,17 @@ fn proc_self_maps_mostra_o_interpretador_carregado() {
 }
 
 #[test]
-fn redirecao_grava_no_arquivo_do_host() {
+fn redirection_writes_to_host_file() {
     let Some(bb) = busybox() else { return };
-    let nome = format!("teste-escrita-{}.txt", std::process::id());
-    let alvo = fixture("alpine-dyn").join(&nome);
-    let script = format!("echo ola > {nome}; echo mundo >> {nome}");
+    let name = format!("teste-escrita-{}.txt", std::process::id());
+    let target = fixture("alpine-dyn").join(&name);
+    let script = format!("echo ola > {name}; echo mundo >> {name}");
     let out = run_loader(&bb, &["sh", "-c", &script], &[]);
-    let gravado = std::fs::read_to_string(&alvo);
-    std::fs::remove_file(&alvo).ok();
+    let written = std::fs::read_to_string(&target);
+    std::fs::remove_file(&target).ok();
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
     assert_eq!(
-        gravado.unwrap(),
+        written.unwrap(),
         "ola
 mundo
 ",

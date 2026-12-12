@@ -20,7 +20,7 @@ fn ctl_dir() -> PathBuf {
 pub type Fields = BTreeMap<String, String>;
 
 fn dir() -> PathBuf {
-    crate::loja::casa().join("run")
+    crate::store::home().join("run")
 }
 
 fn file(id: u32) -> PathBuf {

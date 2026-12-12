@@ -20,7 +20,7 @@ fn stdout(out: &std::process::Output) -> String {
 }
 
 #[test]
-fn echo_imprime_argumentos() {
+fn echo_prints_arguments() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["echo", "oi", "mundo"], &[]);
     assert_eq!(stdout(&out), "oi mundo\n", "{}", describe(&out));
@@ -28,14 +28,14 @@ fn echo_imprime_argumentos() {
 }
 
 #[test]
-fn printf_formata_inteiros_e_strings() {
+fn printf_formats_integers_and_strings() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["printf", "%s-%d\n", "x", "5"], &[]);
     assert_eq!(stdout(&out), "x-5\n", "{}", describe(&out));
 }
 
 #[test]
-fn sh_executa_comandos_com_ponto_e_virgula() {
+fn sh_runs_commands_with_semicolon() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["sh", "-c", "echo a; echo b"], &[]);
     assert_eq!(stdout(&out), "a\nb\n", "{}", describe(&out));
@@ -43,7 +43,7 @@ fn sh_executa_comandos_com_ponto_e_virgula() {
 }
 
 #[test]
-fn ls_lista_a_pasta_da_imagem_como_raiz() {
+fn ls_lists_image_dir_as_root() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["ls", "/"], &[]);
     assert!(stdout(&out).contains("busybox"), "{}", describe(&out));
@@ -51,14 +51,14 @@ fn ls_lista_a_pasta_da_imagem_como_raiz() {
 }
 
 #[test]
-fn uname_reporta_linux_x86_64() {
+fn uname_reports_linux_x86_64() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["uname", "-m"], &[]);
     assert_eq!(stdout(&out), "x86_64\n", "{}", describe(&out));
 }
 
 #[test]
-fn cat_de_arquivo_inexistente_falha_com_codigo_1() {
+fn cat_of_missing_file_fails_with_code_1() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["cat", "/nao_existe"], &[]);
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
@@ -70,7 +70,7 @@ fn cat_de_arquivo_inexistente_falha_com_codigo_1() {
 }
 
 #[test]
-fn caminho_com_dotdot_e_recusado() {
+fn path_with_dotdot_is_refused() {
     let Some(bb) = busybox() else { return };
     let out = run_loader(&bb, &["cat", "/../fora"], &[]);
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));

@@ -7,23 +7,23 @@
 use crate::elf::{self, Elf};
 use crate::files::{self, S_IFMT, S_IFREG, ops, ops::AT_FDCWD};
 use crate::sys::errno::{E2BIG, EACCES, EFAULT, EINVAL, ELOOP, ENOENT, ENOEXEC};
-use crate::{loader, mem, processo, threads};
+use crate::{loader, mem, process, threads};
 use std::sync::Mutex;
 
 const AT_EMPTY_PATH: u64 = 0x1000;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-const MAX_ARGUMENTOS: usize = 2 << 20;
+const MAX_ARGUMENTS: usize = 2 << 20;
 const MAX_SHEBANGS: usize = 4;
-const MAX_TEXTO: usize = 128 << 10;
-const LINHA_SHEBANG: usize = 256;
+const MAX_TEXT: usize = 128 << 10;
+const LINE_SHEBANG: usize = 256;
 
 /// Programa lido e conferido, pronto para substituir o atual.
-pub struct Programa {
+pub struct Program {
     /// Caminho do convidado, para /proc/self/exe.
-    pub caminho: String,
+    pub path: String,
     /// Nome do processo (comm).
-    pub nome: String,
-    pub dados: Vec<u8>,
+    pub name: String,
+    pub data: Vec<u8>,
     pub elf: Elf,
     /// Interpretador do PT_INTERP: (caminho, bytes, ELF).
     pub interp: Option<(String, Vec<u8>, Elf)>,
@@ -31,80 +31,80 @@ pub struct Programa {
     pub envp: Vec<String>,
 }
 
-static PENDENTE: Mutex<Option<Box<Programa>>> = Mutex::new(None);
-/// Lê o ELF de `caminho` (do convidado) e o interpretador dele.
-fn interpretador(guest: &str) -> Result<(String, Vec<u8>, Elf), i64> {
-    let dados = le_programa(AT_FDCWD, guest, true)?;
-    let elf = elf::parse(&dados).map_err(|_| -ENOEXEC)?;
+static PENDING: Mutex<Option<Box<Program>>> = Mutex::new(None);
+/// Lê o ELF de `path` (do convidado) e o interpretador dele.
+fn interpreter(guest: &str) -> Result<(String, Vec<u8>, Elf), i64> {
+    let data = read_program(AT_FDCWD, guest, true)?;
+    let elf = elf::parse(&data).map_err(|_| -ENOEXEC)?;
     if !elf.is_dyn() {
         return Err(-ENOEXEC);
     }
-    Ok((guest.to_string(), dados, elf))
+    Ok((guest.to_string(), data, elf))
 }
 
 /// Bytes de um arquivo executável do convidado (disco, temp FS ou /proc).
-fn le_programa(dirfd: u64, caminho: &str, segue: bool) -> Result<Vec<u8>, i64> {
-    let st = ops::stat_at(dirfd, caminho, segue)?;
+fn read_program(dirfd: u64, path: &str, follow: bool) -> Result<Vec<u8>, i64> {
+    let st = ops::stat_at(dirfd, path, follow)?;
     if st.mode & S_IFMT != S_IFREG
         || st.mode & 0o111 == 0
-        || !crate::cred::permite(&st, crate::cred::X)
+        || !crate::cred::allow(&st, crate::cred::X)
     {
         return Err(-EACCES);
     }
-    files::le_tudo(dirfd, caminho)
+    files::read_everything(dirfd, path)
 }
 
-/// `#!interpretador argumento`: o resto da linha é um argumento só, como no Linux.
-fn shebang(dados: &[u8]) -> Option<(String, Option<String>)> {
-    let linha = dados.strip_prefix(b"#!")?;
-    let linha = &linha[..linha.len().min(LINHA_SHEBANG)];
-    let linha = linha.split(|&b| b == b'\n').next()?;
-    let linha = String::from_utf8_lossy(linha);
-    let linha = linha.trim_matches([' ', '\t', '\r']);
-    let (interp, resto) = linha.split_once([' ', '\t']).unwrap_or((linha, ""));
-    let resto = resto.trim_matches([' ', '\t']);
+/// `#!interpreter argumento`: o resto da linha é um argumento só, como no Linux.
+fn shebang(data: &[u8]) -> Option<(String, Option<String>)> {
+    let line = data.strip_prefix(b"#!")?;
+    let line = &line[..line.len().min(LINE_SHEBANG)];
+    let line = line.split(|&b| b == b'\n').next()?;
+    let line = String::from_utf8_lossy(line);
+    let line = line.trim_matches([' ', '\t', '\r']);
+    let (interp, rest) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    let rest = rest.trim_matches([' ', '\t']);
     Some((
         interp.to_string(),
-        (!resto.is_empty()).then(|| resto.to_string()),
+        (!rest.is_empty()).then(|| rest.to_string()),
     ))
 }
 
-fn prepara(
+fn prepare(
     dirfd: u64,
-    caminho: String,
+    path: String,
     mut argv: Vec<String>,
     envp: Vec<String>,
-    segue: bool,
-) -> Result<Programa, i64> {
-    let mut atual = caminho;
+    follow: bool,
+) -> Result<Program, i64> {
+    let mut current = path;
     let mut dirfd = dirfd;
     for _ in 0..=MAX_SHEBANGS {
-        let dados = le_programa(dirfd, &atual, segue)?;
-        if let Some((interp, arg)) = shebang(&dados) {
+        let data = read_program(dirfd, &current, follow)?;
+        if let Some((interp, arg)) = shebang(&data) {
             if interp.is_empty() {
                 return Err(-ENOEXEC);
             }
-            let mut novo = vec![interp.clone()];
-            novo.extend(arg);
-            novo.push(atual.clone());
-            novo.extend(argv.into_iter().skip(1));
-            argv = novo;
-            atual = interp;
+            let mut new = vec![interp.clone()];
+            new.extend(arg);
+            new.push(current.clone());
+            new.extend(argv.into_iter().skip(1));
+            argv = new;
+            current = interp;
             dirfd = AT_FDCWD;
             continue;
         }
-        let elf = elf::parse(&dados).map_err(|_| -ENOEXEC)?;
+        let elf = elf::parse(&data).map_err(|_| -ENOEXEC)?;
         let interp = match &elf.interp {
-            Some(g) => Some(interpretador(g)?),
+            Some(g) => Some(interpreter(g)?),
             None => None,
         };
-        let nome = atual.rsplit('/').next().unwrap_or_default().to_string();
+        let name = current.rsplit('/').next().unwrap_or_default().to_string();
         // /proc/self/exe aponta para o executável de verdade, não para o próprio link.
-        let caminho = ops::absoluto_com_links(dirfd, &atual, true)?;
-        return Ok(Programa {
-            caminho,
-            nome,
-            dados,
+        let path = ops::absolute_with_links(dirfd, &current, true)?;
+        return Ok(Program {
+            path,
+            name,
+            data,
             elf,
             interp,
             argv,
@@ -115,12 +115,12 @@ fn prepara(
 }
 
 /// Programa do convidado já conferido, para um processo novo (HEALTHCHECK).
-pub fn program(caminho: String, argv: Vec<String>, envp: Vec<String>) -> Result<Programa, i64> {
-    prepara(AT_FDCWD, caminho, argv, envp, true)
+pub fn program(path: String, argv: Vec<String>, envp: Vec<String>) -> Result<Program, i64> {
+    prepare(AT_FDCWD, path, argv, envp, true)
 }
 
 /// Vetor de strings terminado em NULL. Ponteiro nulo vale vetor vazio, como no Linux.
-fn vetor(mut p: u64, total: &mut usize) -> Result<Vec<String>, i64> {
+fn vector(mut p: u64, total: &mut usize) -> Result<Vec<String>, i64> {
     let mut v = Vec::new();
     if p == 0 {
         return Ok(v);
@@ -132,9 +132,9 @@ fn vetor(mut p: u64, total: &mut usize) -> Result<Vec<String>, i64> {
             return Ok(v);
         }
         // SAFETY: string C do convidado.
-        let s = unsafe { mem::cstr(s, MAX_TEXTO) };
+        let s = unsafe { mem::cstr(s, MAX_TEXT) };
         *total += s.len() + 9;
-        if *total > MAX_ARGUMENTOS {
+        if *total > MAX_ARGUMENTS {
             return Err(-E2BIG);
         }
         v.push(s);
@@ -143,32 +143,32 @@ fn vetor(mut p: u64, total: &mut usize) -> Result<Vec<String>, i64> {
 }
 
 /// execve / execveat. Em sucesso devolve 0 e deixa a troca pendente.
-pub fn execve(dirfd: u64, caminho: u64, argv: u64, envp: u64, flags: u64) -> i64 {
+pub fn execve(dirfd: u64, path: u64, argv: u64, envp: u64, flags: u64) -> i64 {
     if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
         return -EINVAL;
     }
-    if caminho == 0 {
+    if path == 0 {
         return -EFAULT;
     }
     // SAFETY: string C do convidado.
-    let mut caminho = unsafe { mem::cstr(caminho, MAX_TEXTO) };
-    if caminho.is_empty() {
+    let mut path = unsafe { mem::cstr(path, MAX_TEXT) };
+    if path.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return -ENOENT;
         }
-        caminho = format!("/proc/self/fd/{dirfd}");
+        path = format!("/proc/self/fd/{dirfd}");
     }
     let mut total = 0;
-    let r = vetor(argv, &mut total).and_then(|mut a| {
-        let e = vetor(envp, &mut total)?;
+    let r = vector(argv, &mut total).and_then(|mut a| {
+        let e = vector(envp, &mut total)?;
         if a.is_empty() {
             a.push(String::new());
         }
-        prepara(dirfd, caminho, a, e, flags & AT_SYMLINK_NOFOLLOW == 0)
+        prepare(dirfd, path, a, e, flags & AT_SYMLINK_NOFOLLOW == 0)
     });
     match r {
         Ok(p) => {
-            *PENDENTE.lock().expect("mutex de exec envenenado") = Some(Box::new(p));
+            *PENDING.lock().expect("mutex de exec envenenado") = Some(Box::new(p));
             0
         }
         Err(e) => e,
@@ -176,17 +176,17 @@ pub fn execve(dirfd: u64, caminho: u64, argv: u64, envp: u64, flags: u64) -> i64
 }
 
 /// Faz a troca, já fora da pilha do convidado.
-pub extern "win64" fn troca() -> ! {
+pub extern "win64" fn swap() -> ! {
     let p = {
-        let _d = threads::entra();
+        let _d = threads::enter();
         // As outras threads do programa antigo deixam de existir.
-        threads::encerra_outras();
-        PENDENTE.lock().expect("mutex de exec envenenado").take()
+        threads::end_other();
+        PENDING.lock().expect("mutex de exec envenenado").take()
     };
     let Some(p) = p else {
-        processo::morrer_por_sinal(11)
+        process::die_by_signal(11)
     };
-    loader::substituir(*p)
+    loader::replace(*p)
 }
 
 #[cfg(test)]
@@ -194,7 +194,7 @@ mod tests {
     use super::shebang;
 
     #[test]
-    fn shebang_junta_o_resto_num_argumento() {
+    fn shebang_joins_the_rest_into_one_argument() {
         assert_eq!(shebang(b"\x7fELF"), None);
         assert_eq!(shebang(b"#!/bin/sh\necho"), Some(("/bin/sh".into(), None)));
         assert_eq!(

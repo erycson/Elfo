@@ -5,12 +5,12 @@ mod common;
 use common::{describe, fixture, run_loader};
 
 #[test]
-fn codigo_gerado() {
+fn generated_code() {
     for env in [&[][..], &[("ELFO_NO_TRAMP", "1")]] {
         let out = run_loader(&fixture("musl/jit"), &[], env);
-        let texto = String::from_utf8_lossy(&out.stdout);
+        let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            out.status.success() && !texto.contains("FALHOU") && texto.contains("threads ok"),
+            out.status.success() && !text.contains("FALHOU") && text.contains("threads ok"),
             "{}",
             describe(&out)
         );

@@ -2,8 +2,8 @@
 
 use super::errno::{EACCES, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE};
 use super::io;
-use crate::files::ops::{self, AT_FDCWD, Muda};
-use crate::files::{self, S_IFMT, S_IFREG, Stat, Tempo};
+use crate::files::ops::{self, AT_FDCWD, Change};
+use crate::files::{self, S_IFMT, S_IFREG, Stat, Time};
 use crate::mem;
 
 const CHUNK: usize = 64 << 10;
@@ -47,11 +47,11 @@ fn ret(r: Result<(), i64>) -> i64 {
     r.map_or_else(|e| e, |()| 0)
 }
 
-fn com_path(path: u64, f: impl FnOnce(&str) -> Result<(), i64>) -> i64 {
+fn with_path(path: u64, f: impl FnOnce(&str) -> Result<(), i64>) -> i64 {
     ret(guest_path(path).and_then(|p| f(&p)))
 }
 
-fn com_dois(a: u64, b: u64, f: impl FnOnce(&str, &str) -> Result<(), i64>) -> i64 {
+fn with_two(a: u64, b: u64, f: impl FnOnce(&str, &str) -> Result<(), i64>) -> i64 {
     ret(guest_path(a).and_then(|a| f(&a, &guest_path(b)?)))
 }
 
@@ -107,7 +107,7 @@ pub fn truncate(path: u64, len: u64) -> i64 {
     if (len as i64) < 0 {
         return -EINVAL;
     }
-    com_path(path, |p| ops::truncate_path(p, len))
+    with_path(path, |p| ops::truncate_path(p, len))
 }
 
 pub fn read(fd: u64, buf: u64, count: u64) -> i64 {
@@ -124,8 +124,8 @@ pub fn read(fd: u64, buf: u64, count: u64) -> i64 {
 
 /// readv(fd, iov, cnt): lê em cada bloco do vetor, parando na primeira leitura curta.
 pub fn readv(fd: u64, iov: u64, cnt: u64) -> i64 {
-    if let Some(s) = files::soquete(fd) {
-        return super::rede::readv(&s, iov, cnt);
+    if let Some(s) = files::socket(fd) {
+        return super::network::readv(&s, iov, cnt);
     }
     let mut total = 0i64;
     for i in 0..cnt {
@@ -195,19 +195,19 @@ fn write_stat(buf: u64, s: &Stat) -> i64 {
     // SAFETY: buf aponta para uma struct stat de 144 bytes no convidado.
     let dst = unsafe { mem::slice_mut(buf, STAT_SIZE) };
     dst.fill(0);
-    let mut poe = |off: usize, v: u64| dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
-    poe(0, s.dev.max(1)); // st_dev
-    poe(8, s.ino);
-    poe(16, s.nlink);
-    poe(24, u64::from(s.mode) | u64::from(s.uid) << 32);
-    poe(32, u64::from(s.gid));
-    poe(40, s.rdev);
-    poe(48, s.size);
-    poe(56, 4096); // st_blksize
-    poe(64, s.blocks);
+    let mut put = |off: usize, v: u64| dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    put(0, s.dev.max(1)); // st_dev
+    put(8, s.ino);
+    put(16, s.nlink);
+    put(24, u64::from(s.mode) | u64::from(s.uid) << 32);
+    put(32, u64::from(s.gid));
+    put(40, s.rdev);
+    put(48, s.size);
+    put(56, 4096); // st_blksize
+    put(64, s.blocks);
     for (off, t) in [(72, s.atime), (88, s.mtime), (104, s.ctime)] {
-        poe(off, t.seg as u64);
-        poe(off + 8, t.nano as u64);
+        put(off, t.seg as u64);
+        put(off + 8, t.nano as u64);
     }
     0
 }
@@ -215,12 +215,12 @@ fn write_stat(buf: u64, s: &Stat) -> i64 {
 /// access/faccessat: existência; X_OK em arquivo comum exige algum bit de execução (o convidado é
 /// root, que passa nas demais permissões).
 pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
-    com_path(path, |p| {
+    with_path(path, |p| {
         let s = ops::stat_at(dirfd, p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
         if mode & X_OK != 0 && s.mode & S_IFMT == S_IFREG && s.mode & 0o111 == 0 {
             return Err(-EACCES);
         }
-        if !crate::cred::acessa(&s, (mode & 7) as u32) {
+        if !crate::cred::access(&s, (mode & 7) as u32) {
             return Err(-EACCES);
         }
         Ok(())
@@ -228,11 +228,11 @@ pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
 }
 
 pub fn readlinkat(dirfd: u64, path: u64, buf: u64, size: u64) -> i64 {
-    let alvo = match guest_path(path).and_then(|p| ops::readlink(dirfd, &p)) {
+    let target = match guest_path(path).and_then(|p| ops::readlink(dirfd, &p)) {
         Ok(a) => a,
         Err(e) => return e,
     };
-    let n = alvo.len().min(size as usize);
+    let n = target.len().min(size as usize);
     if n == 0 {
         return -EINVAL;
     }
@@ -240,61 +240,61 @@ pub fn readlinkat(dirfd: u64, path: u64, buf: u64, size: u64) -> i64 {
         return -EFAULT;
     }
     // SAFETY: buf/size vêm do convidado, que deve passar um intervalo gravável.
-    unsafe { mem::slice_mut(buf, n) }.copy_from_slice(&alvo.as_bytes()[..n]);
+    unsafe { mem::slice_mut(buf, n) }.copy_from_slice(&target.as_bytes()[..n]);
     n as i64
 }
 
 pub fn mkdirat(dirfd: u64, path: u64, mode: u64) -> i64 {
-    com_path(path, |p| ops::mkdir(dirfd, p, mode as u32))
+    with_path(path, |p| ops::mkdir(dirfd, p, mode as u32))
 }
 
 pub fn rmdir(path: u64) -> i64 {
-    com_path(path, |p| ops::remove(AT_FDCWD, p, true))
+    with_path(path, |p| ops::remove(AT_FDCWD, p, true))
 }
 
 pub fn unlinkat(dirfd: u64, path: u64, flags: u64) -> i64 {
     if flags & !AT_REMOVEDIR != 0 {
         return -EINVAL;
     }
-    com_path(path, |p| ops::remove(dirfd, p, flags == AT_REMOVEDIR))
+    with_path(path, |p| ops::remove(dirfd, p, flags == AT_REMOVEDIR))
 }
 
-pub fn renameat2(de_fd: u64, de: u64, para_fd: u64, para: u64, flags: u64) -> i64 {
+pub fn renameat2(from_fd: u64, from: u64, para_fd: u64, para: u64, flags: u64) -> i64 {
     // RENAME_EXCHANGE e RENAME_WHITEOUT não são suportados (como em sistemas de arquivos que
     // não os implementam).
     if flags & !RENAME_NOREPLACE != 0 {
         return -EINVAL;
     }
-    com_dois(de, para, |a, b| {
-        ops::rename(de_fd, a, para_fd, b, flags == RENAME_NOREPLACE)
+    with_two(from, para, |a, b| {
+        ops::rename(from_fd, a, para_fd, b, flags == RENAME_NOREPLACE)
     })
 }
 
-pub fn linkat(de_fd: u64, de: u64, para_fd: u64, para: u64, flags: u64) -> i64 {
-    com_dois(de, para, |a, b| {
+pub fn linkat(from_fd: u64, from: u64, para_fd: u64, para: u64, flags: u64) -> i64 {
+    with_two(from, para, |a, b| {
         if flags & AT_SYMLINK_FOLLOW != 0 {
-            let real = ops::absoluto_com_links(de_fd, a, true)?;
+            let real = ops::absolute_with_links(from_fd, a, true)?;
             ops::link(AT_FDCWD, &real, para_fd, b)
         } else {
-            ops::link(de_fd, a, para_fd, b)
+            ops::link(from_fd, a, para_fd, b)
         }
     })
 }
 
-pub fn symlinkat(alvo: u64, dirfd: u64, path: u64) -> i64 {
-    com_dois(alvo, path, |a, p| ops::symlink(a, dirfd, p))
+pub fn symlinkat(target: u64, dirfd: u64, path: u64) -> i64 {
+    with_two(target, path, |a, p| ops::symlink(a, dirfd, p))
 }
 
 pub fn mknodat(dirfd: u64, path: u64, mode: u64) -> i64 {
-    com_path(path, |p| ops::mknod(dirfd, p, mode as u32))
+    with_path(path, |p| ops::mknod(dirfd, p, mode as u32))
 }
 
 pub fn chdir(path: u64) -> i64 {
-    com_path(path, ops::chdir)
+    with_path(path, ops::chdir)
 }
 
 pub fn chroot(path: u64) -> i64 {
-    com_path(path, ops::chroot)
+    with_path(path, ops::chroot)
 }
 
 pub fn fchdir(fd: u64) -> i64 {
@@ -316,43 +316,43 @@ pub fn getcwd(buf: u64, size: u64) -> i64 {
 }
 
 pub fn chmod_at(dirfd: u64, path: u64, mode: u64) -> i64 {
-    com_path(path, |p| {
-        ops::muda_at(dirfd, p, true, Muda::Modo(mode as u32))
+    with_path(path, |p| {
+        ops::change_at(dirfd, p, true, Change::Mode(mode as u32))
     })
 }
 
 pub fn fchmod(fd: u64, mode: u64) -> i64 {
-    ret(ops::muda_fd(fd, Muda::Modo(mode as u32)))
+    ret(ops::change_fd(fd, Change::Mode(mode as u32)))
 }
 
 pub fn chown_at(dirfd: u64, path: u64, uid: u64, gid: u64, flags: u64) -> i64 {
-    let muda = Muda::Dono(uid as u32, gid as u32);
+    let change = Change::Owner(uid as u32, gid as u32);
     let p = match guest_path(path) {
         Ok(p) => p,
         Err(e) => return e,
     };
     if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        return ret(ops::muda_fd(dirfd, muda));
+        return ret(ops::change_fd(dirfd, change));
     }
-    let segue = flags & AT_SYMLINK_NOFOLLOW == 0;
-    ret(ops::muda_at(dirfd, &p, segue, muda))
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    ret(ops::change_at(dirfd, &p, follow, change))
 }
 
 pub fn fchown(fd: u64, uid: u64, gid: u64) -> i64 {
-    ret(ops::muda_fd(fd, Muda::Dono(uid as u32, gid as u32)))
+    ret(ops::change_fd(fd, Change::Owner(uid as u32, gid as u32)))
 }
 
 /// Aplica tempos a (dirfd, path); `path` nulo age sobre o descritor, como no futimens.
-fn muda_tempos(dirfd: u64, path: u64, segue: bool, a: Option<Tempo>, m: Option<Tempo>) -> i64 {
-    let muda = Muda::Tempos(a, m);
+fn change_times(dirfd: u64, path: u64, follow: bool, a: Option<Time>, m: Option<Time>) -> i64 {
+    let change = Change::Times(a, m);
     if path == 0 {
-        return ret(ops::muda_fd(dirfd, muda));
+        return ret(ops::change_fd(dirfd, change));
     }
-    com_path(path, |p| ops::muda_at(dirfd, p, segue, muda))
+    with_path(path, |p| ops::change_at(dirfd, p, follow, change))
 }
 
 /// Dois pares (segundos, fração) no endereço dado.
-fn le_pares(addr: u64) -> [(i64, i64); 2] {
+fn read_pairs(addr: u64) -> [(i64, i64); 2] {
     let um = |a: u64| {
         // SAFETY: o convidado passa duas estruturas de 16 bytes.
         unsafe { (mem::read(a, 8) as i64, mem::read(a + 8, 8) as i64) }
@@ -362,55 +362,55 @@ fn le_pares(addr: u64) -> [(i64, i64); 2] {
 
 /// utimensat(dirfd, path, struct timespec[2], flags).
 pub fn utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
-    let agora = Tempo::agora();
+    let now = Time::now();
     let (a, m) = if times == 0 {
-        (Some(agora), Some(agora))
+        (Some(now), Some(now))
     } else {
-        let par = le_pares(times);
+        let pair = read_pairs(times);
         let um = |(seg, nano): (i64, i64)| match nano {
-            UTIME_NOW => Ok(Some(agora)),
+            UTIME_NOW => Ok(Some(now)),
             UTIME_OMIT => Ok(None),
-            0..1_000_000_000 => Ok(Some(Tempo { seg, nano })),
+            0..1_000_000_000 => Ok(Some(Time { seg, nano })),
             _ => Err(-EINVAL),
         };
-        match (um(par[0]), um(par[1])) {
+        match (um(pair[0]), um(pair[1])) {
             (Ok(a), Ok(m)) => (a, m),
             _ => return -EINVAL,
         }
     };
-    muda_tempos(dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0, a, m)
+    change_times(dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0, a, m)
 }
 
 /// utimes e futimesat: struct timeval[2] (microssegundos).
 pub fn futimesat(dirfd: u64, path: u64, times: u64) -> i64 {
     let (a, m) = if times == 0 {
-        let t = Tempo::agora();
+        let t = Time::now();
         (t, t)
     } else {
-        let p = le_pares(times);
+        let p = read_pairs(times);
         if p.iter().any(|(_, us)| !(0..1_000_000).contains(us)) {
             return -EINVAL;
         }
-        let t = |(seg, us): (i64, i64)| Tempo {
+        let t = |(seg, us): (i64, i64)| Time {
             seg,
             nano: us * 1000,
         };
         (t(p[0]), t(p[1]))
     };
-    muda_tempos(dirfd, path, true, Some(a), Some(m))
+    change_times(dirfd, path, true, Some(a), Some(m))
 }
 
 /// utime(path, struct utimbuf { actime, modtime }).
 pub fn utime(path: u64, times: u64) -> i64 {
     let (a, m) = if times == 0 {
-        let t = Tempo::agora();
+        let t = Time::now();
         (t, t)
     } else {
         // SAFETY: struct utimbuf do convidado, 16 bytes.
         let (a, m) = unsafe { (mem::read(times, 8) as i64, mem::read(times + 8, 8) as i64) };
-        (Tempo { seg: a, nano: 0 }, Tempo { seg: m, nano: 0 })
+        (Time { seg: a, nano: 0 }, Time { seg: m, nano: 0 })
     };
-    muda_tempos(AT_FDCWD, path, true, Some(a), Some(m))
+    change_times(AT_FDCWD, path, true, Some(a), Some(m))
 }
 
 pub fn umask(mask: u64) -> i64 {
@@ -427,16 +427,16 @@ pub fn fsync(fd: u64) -> i64 {
 
 /// Atributos estendidos: nenhum objeto os tem. Listar devolve vazio, ler devolve ENODATA e
 /// gravar devolve EOPNOTSUPP, como num sistema de arquivos sem suporte a eles.
-pub fn xattr(nr: u64, alvo: u64) -> i64 {
+pub fn xattr(nr: u64, target: u64) -> i64 {
     let (set, get) = (matches!(nr, 188..=190 | 197..=199), matches!(nr, 191..=193));
     // Variantes f* recebem descritor; l* não seguem o link final.
-    let existe = if matches!(nr, 190 | 193 | 196 | 199) {
-        files::fstat(alvo).map(drop)
+    let exist = if matches!(nr, 190 | 193 | 196 | 199) {
+        files::fstat(target).map(drop)
     } else {
-        let segue = !matches!(nr, 189 | 192 | 195 | 198);
-        guest_path(alvo).and_then(|p| ops::stat_at(AT_FDCWD, &p, segue).map(drop))
+        let follow = !matches!(nr, 189 | 192 | 195 | 198);
+        guest_path(target).and_then(|p| ops::stat_at(AT_FDCWD, &p, follow).map(drop))
     };
-    match existe {
+    match exist {
         Err(e) => e,
         Ok(()) if set => -EOPNOTSUPP,
         Ok(()) if get => -ENODATA,
@@ -450,29 +450,29 @@ pub fn copy_file_range(a: [u64; 6]) -> i64 {
     if flags != 0 {
         return -EINVAL;
     }
-    copia(in_fd, off_in, out_fd, off_out, count)
+    copy(in_fd, off_in, out_fd, off_out, count)
 }
 
 /// sendfile(out, in, offset, count).
 pub fn sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64 {
-    copia(in_fd, offset, out_fd, 0, count)
+    copy(in_fd, offset, out_fd, 0, count)
 }
 
 /// Posição apontada pelo convidado (off_t), se o ponteiro não for nulo.
-fn le_pos(addr: u64) -> Option<u64> {
+fn read_pos(addr: u64) -> Option<u64> {
     // SAFETY: off_t do convidado.
     (addr != 0).then(|| unsafe { mem::read(addr, 8) })
 }
 
 /// Copia entre descritores por um buffer no host. Com ponteiro de posição, a operação começa
 /// nela, não move o descritor e o novo valor é devolvido; sem ele, usa a posição do descritor.
-fn copia(in_fd: u64, off_in: u64, out_fd: u64, off_out: u64, count: u64) -> i64 {
-    let mut pos = le_pos(off_in);
-    let mut dest = le_pos(off_out);
+fn copy(in_fd: u64, off_in: u64, out_fd: u64, off_out: u64, count: u64) -> i64 {
+    let mut pos = read_pos(off_in);
+    let mut dest = read_pos(off_out);
     let mut buf = vec![0u8; (count as usize).min(CHUNK)];
     let mut total = 0i64;
     let mut left = count as usize;
-    let mut erro = None;
+    let mut error = None;
     while left > 0 {
         let want = left.min(buf.len());
         let n = match pos {
@@ -480,16 +480,16 @@ fn copia(in_fd: u64, off_in: u64, out_fd: u64, off_out: u64, count: u64) -> i64 
             None => files::read(in_fd, &mut buf[..want]),
         };
         if n <= 0 {
-            erro = (n < 0).then_some(n);
+            error = (n < 0).then_some(n);
             break;
         }
-        let lido = &buf[..n as usize];
+        let read = &buf[..n as usize];
         let w = match dest {
-            Some(p) => files::pwrite(out_fd, p, lido).map_or_else(|e| e, |n| n as i64),
-            None => io::write_bytes(out_fd, lido),
+            Some(p) => files::pwrite(out_fd, p, read).map_or_else(|e| e, |n| n as i64),
+            None => io::write_bytes(out_fd, read),
         };
         if w < 0 {
-            erro = Some(w);
+            error = Some(w);
             break;
         }
         pos = pos.map(|p| p + w as u64);
@@ -497,13 +497,13 @@ fn copia(in_fd: u64, off_in: u64, out_fd: u64, off_out: u64, count: u64) -> i64 
         total += w;
         left -= n as usize;
     }
-    for (addr, valor) in [(off_in, pos), (off_out, dest)] {
-        if let Some(p) = valor {
+    for (addr, value) in [(off_in, pos), (off_out, dest)] {
+        if let Some(p) = value {
             // SAFETY: o mesmo off_t do convidado.
             unsafe { mem::write(addr, 8, p) };
         }
     }
-    match erro {
+    match error {
         Some(e) if total == 0 => e,
         _ => total,
     }
@@ -526,22 +526,22 @@ pub fn dup3(old: u64, new: u64, flags: u64) -> i64 {
     }
     let r = files::dup2(old, new);
     if r >= 0 && flags != 0 {
-        files::marca_cloexec(new, true);
+        files::mark_cloexec(new, true);
     }
     r
 }
 
-/// pipe/pipe2: grava os dois descritores (leitura, escrita) em `saida`.
-pub fn pipe2(saida: u64, flags: u64) -> i64 {
-    if saida == 0 {
+/// pipe/pipe2: grava os dois descritores (leitura, escrita) em `output`.
+pub fn pipe2(output: u64, flags: u64) -> i64 {
+    if output == 0 {
         return -EFAULT;
     }
-    match files::cria_pipe(flags) {
+    match files::create_pipe(flags) {
         Ok((r, w)) => {
             // SAFETY: int pipefd[2] do convidado.
             unsafe {
-                mem::write(saida, 4, r);
-                mem::write(saida + 4, 4, w);
+                mem::write(output, 4, r);
+                mem::write(output + 4, 4, w);
             }
             0
         }
@@ -555,19 +555,19 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         Err(e) => return e,
     };
     match cmd {
-        F_ADD_SEALS => files::selos(fd, Some(arg)),
-        F_GET_SEALS => files::selos(fd, None),
+        F_ADD_SEALS => files::seals(fd, Some(arg)),
+        F_GET_SEALS => files::seals(fd, None),
         F_DUPFD => files::dup(fd, arg),
         F_DUPFD_CLOEXEC => {
-            let novo = files::dup(fd, arg);
-            if novo >= 0 {
-                files::marca_cloexec(novo as u64, true);
+            let new = files::dup(fd, arg);
+            if new >= 0 {
+                files::mark_cloexec(new as u64, true);
             }
-            novo
+            new
         }
         F_GETFD => files::cloexec(fd).map_or_else(|e| e, i64::from),
         F_SETFD => {
-            files::marca_cloexec(fd, arg & FD_CLOEXEC != 0);
+            files::mark_cloexec(fd, arg & FD_CLOEXEC != 0);
             0
         }
         F_SETFL => files::setfl(fd, arg),
@@ -581,15 +581,15 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             // SAFETY: struct flock do convidado.
             let mut f = unsafe { ptr.read_unaligned() };
             if cmd == F_GETLK || cmd == F_OFD_GETLK {
-                let r = files::consulta_registro(fd, &mut f, ofd);
+                let r = files::query_registry(fd, &mut f, ofd);
                 if r == 0 {
                     // SAFETY: mesma struct, que o convidado dá como saída.
                     unsafe { ptr.write_unaligned(f) };
                 }
                 r
             } else {
-                let bloqueia = cmd == F_SETLKW || cmd == F_OFD_SETLKW;
-                files::trava_registro(fd, f, ofd, bloqueia)
+                let run_blocking = cmd == F_SETLKW || cmd == F_OFD_SETLKW;
+                files::lock_record(fd, f, ofd, run_blocking)
             }
         }
         _ => -EINVAL,
@@ -597,34 +597,34 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
 }
 
 /// ioctl: nenhum descritor é um terminal por enquanto.
-pub fn ioctl(fd: u64, pedido: u64, arg: u64) -> i64 {
+pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     const FIONREAD: u64 = 0x541B;
     const FIONBIO: u64 = 0x5421;
     let flags = match files::getfl(fd) {
         Ok(f) => f,
         Err(e) => return e,
     };
-    if crate::files::netlink::e_pedido_de_interface(pedido) {
+    if crate::files::netlink::and_interface_request(request) {
         // Valem em qualquer socket; em outro descritor, não.
-        return if files::soquete(fd).is_some() {
-            crate::files::netlink::ioctl(pedido, arg)
+        return if files::socket(fd).is_some() {
+            crate::files::netlink::ioctl(request, arg)
         } else {
             -ENOTTY
         };
     }
-    if !matches!(pedido, FIONREAD | FIONBIO) {
+    if !matches!(request, FIONREAD | FIONBIO) {
         return -ENOTTY;
     }
     if arg == 0 {
         return -EFAULT;
     }
-    if pedido == FIONBIO {
+    if request == FIONBIO {
         // SAFETY: int do convidado.
-        let liga = unsafe { mem::read(arg, 4) } != 0;
-        let livre = if liga { files::O_NONBLOCK } else { 0 };
-        return files::setfl(fd, flags & !files::O_NONBLOCK | livre);
+        let link = unsafe { mem::read(arg, 4) } != 0;
+        let free_slot = if link { files::O_NONBLOCK } else { 0 };
+        return files::setfl(fd, flags & !files::O_NONBLOCK | free_slot);
     }
-    match files::disponivel(fd) {
+    match files::available(fd) {
         Ok(n) => {
             // SAFETY: int do convidado.
             unsafe { mem::write(arg, 4, u64::from(n)) };

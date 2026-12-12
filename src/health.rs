@@ -1,0 +1,351 @@
+//! HEALTHCHECK e política de reinício, como no Docker.
+//!
+//! O teste roda dentro do contêiner (como `docker exec`): um processo escondido nasce por fork
+//! do contêiner, vê a mesma RAM, as mesmas portas e os mesmos volumes, executa o comando e
+//! entrega o código de saída. Falhas seguidas, depois do período de partida, derrubam o
+//! contêiner com SIGKILL (137). Quem reinicia é a política `restart` (`supervisiona`).
+
+use crate::process;
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Health {
+    /// O que executar (já sem `CMD` / `CMD-SHELL`).
+    pub test: Vec<String>,
+    pub interval: Duration,
+    pub time: Duration,
+    pub start: Duration,
+    pub attempts: u32,
+}
+
+impl Health {
+    /// Padrões do Docker: 30 s, 30 s, sem período de partida, 3 tentativas.
+    pub fn new(test: Vec<String>) -> Health {
+        Health {
+            test,
+            interval: Duration::from_secs(30),
+            time: Duration::from_secs(30),
+            start: Duration::ZERO,
+            attempts: 3,
+        }
+    }
+
+    /// `["CMD", ...]`, `["CMD-SHELL", "text"]` ou texto (shell). `None` para `NONE`.
+    pub fn test_of(list: &[String]) -> Result<Option<Vec<String>>, String> {
+        match list.first().map(String::as_str) {
+            None => Ok(None),
+            Some("NONE") => Ok(None),
+            Some("CMD") if list.len() > 1 => Ok(Some(list[1..].to_vec())),
+            Some("CMD-SHELL") if list.len() == 2 => Ok(Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                list[1].clone(),
+            ])),
+            _ => Err(format!("healthcheck.test invalido: {list:?}")),
+        }
+    }
+}
+
+/// `30s`, `1m30s`, `500ms`, `1.5h`, ou só um número (segundos). Vazio ou `0` vale zero.
+pub fn duration(t: &str) -> Result<Duration, String> {
+    let bad = || format!("duracao invalida: {t}");
+    if let Ok(n) = t.parse::<f64>() {
+        return if n >= 0.0 {
+            Ok(Duration::from_secs_f64(n))
+        } else {
+            Err(bad())
+        };
+    }
+    let mut total = 0f64;
+    let mut rest = t.trim();
+    if rest.is_empty() {
+        return Err(bad());
+    }
+    while !rest.is_empty() {
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .ok_or_else(bad)?;
+        let n: f64 = rest[..end].parse().map_err(|_| bad())?;
+        let u = rest[end..]
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .map_or(rest.len(), |i| end + i);
+        let por = match &rest[end..u] {
+            "ns" => 1e-9,
+            "us" | "µs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return Err(bad()),
+        };
+        total += n * por;
+        rest = &rest[u..];
+    }
+    Ok(Duration::from_secs_f64(total))
+}
+
+/// `restart` do Compose.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    #[default]
+    Never,
+    /// `always` e `unless-stopped`.
+    Always,
+    /// `on-failure[:max]`.
+    InFail(Option<u32>),
+}
+
+impl Restart {
+    pub fn parse(t: &str) -> Result<Restart, String> {
+        match t {
+            "no" | "none" | "" => Ok(Restart::Never),
+            "always" | "unless-stopped" => Ok(Restart::Always),
+            "on-failure" => Ok(Restart::InFail(None)),
+            _ => t
+                .strip_prefix("on-failure:")
+                .and_then(|n| n.parse().ok())
+                .map(|n| Restart::InFail(Some(n)))
+                .ok_or_else(|| format!("restart: {t} nao suportado")),
+        }
+    }
+
+    fn restarts(self, code: i32, already: u32) -> bool {
+        match self {
+            Restart::Never => false,
+            Restart::Always => true,
+            Restart::InFail(max) => code != 0 && max.is_none_or(|m| already < m),
+        }
+    }
+}
+
+/// Ctrl+C / close in the supervisor mean "stop": the container goes away and does not come back.
+static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "system" fn console_handler(_: u32) -> i32 {
+    STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+    1
+}
+
+/// The outer container process: runs `loader run ...` and remakes it as the policy says. Waits
+/// 100 ms, doubling up to 1 min, and back to 100 ms after 10 s up, as Docker does.
+pub fn supervise(args: &[String], policy: Restart) -> i32 {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Ok(exe) = std::env::current_exe() else {
+        return 1;
+    };
+    // SAFETY: the handler only sets a flag.
+    unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(console_handler), 1) };
+    let id = crate::status::current_id();
+    let (mut wait, mut times) = (Duration::from_millis(100), 0u32);
+    loop {
+        let t = Instant::now();
+        let spawned = Command::new(&exe)
+            .arg("run")
+            .args(args)
+            .env(VAR_SUPERVISED, "1")
+            .spawn();
+        let code = match spawned {
+            Ok(mut c) => {
+                if let Some(id) = id {
+                    crate::status::set(id, "child", &c.id().to_string());
+                }
+                c.wait().map_or(1, |s| s.code().unwrap_or(1))
+            }
+            Err(_) => 1,
+        };
+        let stopped =
+            STOPPED.load(SeqCst) || id.is_some_and(|i| crate::status::get(i, "stopped").is_some());
+        if stopped || !policy.restarts(code, times) {
+            return code;
+        }
+        if t.elapsed() > Duration::from_secs(10) {
+            wait = Duration::from_millis(100);
+        }
+        eprintln!("[loader] container exited with {code}; restarting");
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(Duration::from_secs(60));
+        times += 1;
+    }
+}
+
+pub const VAR_SUPERVISED: &str = "ELFO_SUPERVISIONADO";
+
+static PENDING: Mutex<Option<(Health, Vec<String>, bool)>> = Mutex::new(None);
+
+/// Guarda o teste e o ambiente do contêiner; `start` o liga quando o programa começa.
+/// `kill_when_unhealthy`: there is a restart policy to bring the container back.
+pub fn prepare(health: Option<Health>, envp: &[String], kill_when_unhealthy: bool) {
+    *PENDING.lock().expect("mutex de saude envenenado") =
+        health.map(|s| (s, envp.to_vec(), kill_when_unhealthy));
+}
+
+/// Starts the health monitor (if there is a test) and the control thread (`docker stop`).
+/// Called with the loader ready to fork.
+pub fn start() {
+    let pending = PENDING.lock().expect("health mutex poisoned").take();
+    if crate::status::current_id().is_some() {
+        let _ = std::thread::Builder::new()
+            .name("control".into())
+            .stack_size(128 << 10)
+            .spawn(control);
+    }
+    if let Some((s, envp, kill)) = pending {
+        let _ = std::thread::Builder::new()
+            .name("health".into())
+            .stack_size(256 << 10)
+            .spawn(move || monitor(&s, &envp, kill));
+    }
+}
+
+/// `docker stop` leaves a file; the init process gets SIGTERM (it may ignore it, as on Linux,
+/// and then the stopper kills after the grace period).
+fn control() {
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        if crate::status::take_term() {
+            signal_all(crate::signals::SIGTERM);
+        }
+    }
+}
+
+fn monitor(s: &Health, envp: &[String], kill: bool) {
+    let begin = Instant::now();
+    let mut failures = 0u32;
+    let mut healthy = false;
+    crate::status::write_health("starting", 0, 0);
+    loop {
+        std::thread::sleep(s.interval);
+        let (ok, code) = run_check(s, envp);
+        if ok {
+            failures = 0;
+            healthy = true;
+        } else if begin.elapsed() >= s.start || healthy {
+            failures += 1;
+        }
+        let status = if failures >= s.attempts {
+            "unhealthy"
+        } else if healthy {
+            "healthy"
+        } else {
+            "starting"
+        };
+        crate::status::write_health(status, failures, code);
+        // Docker only marks it; with a restart policy the container is killed so it comes back.
+        if status == "unhealthy" && kill {
+            eprintln!("[loader] unhealthy after {failures} failed checks: killing the container");
+            signal_all(crate::signals::SIGKILL);
+            std::thread::sleep(Duration::from_secs(2));
+            // SAFETY: ends the process.
+            unsafe { windows_sys::Win32::System::Threading::ExitProcess(137) };
+        }
+    }
+}
+
+/// Runs the test in a process of the container. Success is exit 0 within the time limit.
+/// The code is -1 for a timeout or a failed fork.
+fn run_check(s: &Health, envp: &[String]) -> (bool, i32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    };
+    let mut h = std::ptr::null_mut();
+    match process::clone_hidden(&mut h) {
+        0 => child(&s.test, envp),
+        r if r < 0 => (false, -1),
+        _ => {
+            let ms = u32::try_from(s.time.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: handle of the child returned by the fork, only used by this thread.
+            unsafe {
+                let done = WaitForSingleObject(h, ms) == WAIT_OBJECT_0;
+                let mut code = 1;
+                if done {
+                    GetExitCodeProcess(h, &mut code);
+                } else {
+                    TerminateProcess(h, 1);
+                    WaitForSingleObject(h, 5000);
+                }
+                CloseHandle(h);
+                let guest = process::guest_exit_code(code);
+                (
+                    done && process::exited_ok(code),
+                    if done { guest } else { -1 },
+                )
+            }
+        }
+    }
+}
+
+/// In the forked child: silence the output (as `docker exec` does not show it) and become the test.
+fn child(test: &[String], envp: &[String]) -> ! {
+    crate::threads::register_main();
+    if let Ok(null) = u64::try_from(crate::files::open_at(
+        crate::files::ops::AT_FDCWD,
+        "/dev/null",
+        2,
+        0,
+    )) {
+        for fd in 0..3 {
+            crate::files::dup2(null, fd);
+        }
+    }
+    let program = test
+        .first()
+        .ok_or(-2)
+        .and_then(|p| crate::loader::find_program(p, envp).map_err(|_| -2))
+        .and_then(|path| {
+            let mut argv = test.to_vec();
+            argv[0].clone_from(&path);
+            crate::exec::program(path, argv, envp.to_vec())
+        });
+    match program {
+        Ok(p) => crate::loader::replace(p),
+        Err(_) => process::exit(127),
+    }
+}
+
+/// A signal for every process of the container, the init last.
+fn signal_all(signal: u32) {
+    let all = crate::tree::pids();
+    for p in all.iter().rev() {
+        crate::tree::kill(crate::tree::virt(*p) as i32, signal);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration("30s"), Ok(Duration::from_secs(30)));
+        assert_eq!(duration("1m30s"), Ok(Duration::from_secs(90)));
+        assert_eq!(duration("500ms"), Ok(Duration::from_millis(500)));
+        assert_eq!(duration("1.5s"), Ok(Duration::from_millis(1500)));
+        assert_eq!(duration("2"), Ok(Duration::from_secs(2)));
+        assert!(duration("10x").is_err());
+        assert!(duration("").is_err());
+    }
+
+    #[test]
+    fn tests_and_policies() {
+        let t = |v: &[&str]| Health::test_of(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(t(&["NONE"]), Ok(None));
+        assert_eq!(
+            t(&["CMD", "a", "b"]),
+            Ok(Some(vec!["a".into(), "b".into()]))
+        );
+        assert_eq!(
+            t(&["CMD-SHELL", "x y"]),
+            Ok(Some(vec!["/bin/sh".into(), "-c".into(), "x y".into()]))
+        );
+        assert!(t(&["XX", "a"]).is_err());
+        assert!(Restart::Always.restarts(0, 9));
+        assert!(!Restart::Never.restarts(1, 0));
+        assert!(Restart::InFail(Some(2)).restarts(1, 1));
+        assert!(!Restart::InFail(Some(2)).restarts(1, 2));
+        assert!(!Restart::InFail(None).restarts(0, 0));
+        assert_eq!(Restart::parse("on-failure:3"), Ok(Restart::InFail(Some(3))));
+    }
+}

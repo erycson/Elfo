@@ -6,7 +6,7 @@
 use crate::files::fifo;
 use crate::mem;
 use crate::mm;
-use crate::ram::{RamNode, comum};
+use crate::ram::{RamNode, common};
 use crate::sys::errno::*;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,25 +31,25 @@ const MSGMNB: u64 = 16384;
 const IDS_MAX: usize = 4096;
 
 const SHM: u32 = 0;
-const SEM: u32 = 1;
+const WITHOUT: u32 = 1;
 const MSG: u32 = 2;
 const MQ: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Ent {
-    tipo: u32,
+    kind: u32,
     id: u32,
-    chave: i64,
+    key: i64,
     /// Endereço do objeto: o arquivo em RAM, os semáforos ou a fila.
-    dado: u64,
+    data: u64,
     /// Tamanho do segmento ou quantidade de semáforos.
     n: u64,
     mode: u32,
     /// Removido com `IPC_RMID`, mas ainda com quem o usa (só a memória compartilhada).
     dest: u32,
-    criador: u32,
-    ultimo: u32,
+    creator: u32,
+    last: u32,
     ctime: u64,
     atime: u64,
     dtime: u64,
@@ -60,19 +60,19 @@ struct Ent {
 
 #[repr(C)]
 struct Reg {
-    prox: u32,
+    next: u32,
     /// Último espaço de nomes criado por `unshare`.
-    prox_ns: u32,
-    ents: comum::Vetor,
-    host: Nome,
-    dominio: Nome,
+    next_ns: u32,
+    entries: common::Vector,
+    host: Name,
+    domain: Name,
 }
 
-/// Nome do host ou do domínio; `definido == 0` é o padrão.
+/// Nome do host ou do domínio; `defined == 0` é o padrão.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Nome {
-    definido: u32,
+struct Name {
+    defined: u32,
     len: u32,
     b: [u8; 65],
 }
@@ -81,7 +81,7 @@ struct Nome {
 static IPC_NS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Hostname e domínio próprios deste processo, depois de `unshare(CLONE_NEWUTS)`.
-static UTS_LOCAL: Mutex<Option<[Nome; 2]>> = Mutex::new(None);
+static UTS_LOCAL: Mutex<Option<[Name; 2]>> = Mutex::new(None);
 
 fn ns() -> u32 {
     IPC_NS.load(std::sync::atomic::Ordering::Relaxed)
@@ -89,7 +89,7 @@ fn ns() -> u32 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Sem {
+struct Without {
     val: u32,
     pid: u32,
     ncnt: u32,
@@ -97,11 +97,11 @@ struct Sem {
 }
 
 #[repr(C)]
-struct Fila {
+struct Queue {
     bytes: u64,
     qbytes: u64,
     /// Endereços dos blocos de mensagem, do mais antigo ao mais novo.
-    msgs: comum::Vetor,
+    msgs: common::Vector,
     stime: u64,
     rtime: u64,
     ctime: u64,
@@ -112,112 +112,112 @@ struct Fila {
 /// Cabeçalho de uma mensagem; o texto vem logo depois.
 #[repr(C)]
 struct Msg {
-    tipo: i64,
+    kind: i64,
     len: u64,
 }
 
-fn agora() -> u64 {
+fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-fn eu() -> u32 {
+fn self_pid() -> u32 {
     std::process::id()
 }
 
 fn reg() -> &'static mut Reg {
-    let p = comum::raiz_do_sysv();
+    let p = common::sysv_root();
     // SAFETY: campo do cabeçalho; zero é "ainda não criado". Com a trava tomada.
     unsafe {
         if *p == 0 {
-            *p = comum::aloca(size_of::<Reg>()).expect("memoria comum");
+            *p = common::allocate(size_of::<Reg>()).expect("memoria comum");
         }
         &mut *(*p as *mut Reg)
     }
 }
 
-fn ents() -> &'static mut [Ent] {
+fn entries() -> &'static mut [Ent] {
     // SAFETY: o vetor é de Ent; vale até a próxima inserção ou remoção.
-    unsafe { reg().ents.fatia::<Ent>() }
+    unsafe { reg().entries.slice::<Ent>() }
 }
 
-fn acha(tipo: u32, id: u64) -> Option<&'static mut Ent> {
-    ents()
+fn find(kind: u32, id: u64) -> Option<&'static mut Ent> {
+    entries()
         .iter_mut()
-        .find(|e| e.tipo == tipo && u64::from(e.id) == id && e.ns == ns())
+        .find(|e| e.kind == kind && u64::from(e.id) == id && e.ns == ns())
 }
 
-fn tira(id: u32, tipo: u32) {
-    if let Some(i) = ents().iter().position(|e| e.tipo == tipo && e.id == id) {
-        reg().ents.remove::<Ent>(i);
+fn remove(id: u32, kind: u32) {
+    if let Some(i) = entries().iter().position(|e| e.kind == kind && e.id == id) {
+        reg().entries.remove::<Ent>(i);
     }
 }
 
 /// Memória compartilhada removida que ninguém mais usa vai embora.
-fn limpa() {
-    let mortos: Vec<(u32, u64)> = ents()
+fn clear() {
+    let dead: Vec<(u32, u64)> = entries()
         .iter()
-        .filter(|e| e.tipo == SHM && e.dest != 0 && RamNode::donos_externos(e.dado) == 0)
-        .map(|e| (e.id, e.dado))
+        .filter(|e| e.kind == SHM && e.dest != 0 && RamNode::owners_external(e.data) == 0)
+        .map(|e| (e.id, e.data))
         .collect();
-    for (id, no) in mortos {
-        tira(id, SHM);
-        RamNode::larga_em_voo(no);
+    for (id, no) in dead {
+        remove(id, SHM);
+        RamNode::release_in_flight(no);
     }
 }
 
 /// `shmget`, `semget`, `msgget`: acha ou cria o objeto da chave.
-fn pega(
-    tipo: u32,
-    chave: i32,
+fn get(
+    kind: u32,
+    key: i32,
     flags: u64,
-    confere: impl Fn(&Ent) -> Result<(), i64>,
-    cria: impl FnOnce() -> Result<(u64, u64), i64>,
+    check: impl Fn(&Ent) -> Result<(), i64>,
+    create: impl FnOnce() -> Result<(u64, u64), i64>,
 ) -> i64 {
-    let _t = comum::trava();
-    limpa();
-    if chave != 0 {
-        let achou = ents()
+    let _t = common::lock();
+    clear();
+    if key != 0 {
+        let found = entries()
             .iter()
-            .find(|e| e.tipo == tipo && e.chave == i64::from(chave) && e.dest == 0 && e.ns == ns());
-        if let Some(e) = achou {
+            .find(|e| e.kind == kind && e.key == i64::from(key) && e.dest == 0 && e.ns == ns());
+        if let Some(e) = found {
             if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
                 return -EEXIST;
             }
-            return confere(e).map_or_else(|e| e, |()| i64::from(e.id));
+            return check(e).map_or_else(|e| e, |()| i64::from(e.id));
         }
         if flags & IPC_CREAT == 0 {
             return -ENOENT;
         }
     }
-    if ents().len() >= IDS_MAX {
+    if entries().len() >= IDS_MAX {
         return -ENOSPC;
     }
-    let (dado, n) = match cria() {
+    let (data, n) = match create() {
         Ok(v) => v,
         Err(e) => return e,
     };
     let r = reg();
-    let id = r.prox;
-    r.prox += 1;
+    let id = r.next;
+    r.next += 1;
     let e = Ent {
-        tipo,
+        kind,
         id,
-        chave: i64::from(chave),
-        dado,
+        key: i64::from(key),
+        data,
         n,
         mode: (flags & 0o777) as u32,
         dest: 0,
-        criador: eu(),
-        ultimo: 0,
-        ctime: agora(),
+        creator: self_pid(),
+        last: 0,
+        ctime: now(),
         atime: 0,
         dtime: 0,
         ns: ns(),
         _p: 0,
     };
-    if r.ents.empurra(e).is_none() {
+    if r.entries.push(e).is_none() {
         return -ENOMEM;
     }
     i64::from(id)
@@ -225,74 +225,74 @@ fn pega(
 
 /// Escreve o `ipc_perm` (48 bytes) no começo de `p`.
 fn perm(p: &mut [u8], e: &Ent) {
-    p[0..4].copy_from_slice(&(e.chave as i32).to_le_bytes());
+    p[0..4].copy_from_slice(&(e.key as i32).to_le_bytes());
     // uid, gid, cuid e cgid: o convidado é root.
     p[20..24].copy_from_slice(&(e.mode | if e.dest != 0 { 0o1000 } else { 0 }).to_le_bytes());
     p[24..26].copy_from_slice(&(e.id as u16).to_le_bytes());
 }
 
-fn escreve_u64(p: &mut [u8], off: usize, v: u64) {
+fn write_u64(p: &mut [u8], off: usize, v: u64) {
     p[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-fn escreve_u32(p: &mut [u8], off: usize, v: u32) {
+fn write_u32(p: &mut [u8], off: usize, v: u32) {
     p[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
 // ---- memória compartilhada ----
 
-pub fn shmget(chave: u64, tam: u64, flags: u64) -> i64 {
-    pega(
+pub fn shmget(key: u64, size: u64, flags: u64) -> i64 {
+    get(
         SHM,
-        chave as i32,
+        key as i32,
         flags,
-        |e| if tam > e.n { Err(-EINVAL) } else { Ok(()) },
+        |e| if size > e.n { Err(-EINVAL) } else { Ok(()) },
         || {
-            if tam == 0 {
+            if size == 0 {
                 return Err(-EINVAL);
             }
-            let len = tam.div_ceil(PAGE) * PAGE;
+            let len = size.div_ceil(PAGE) * PAGE;
             let node = RamNode::new();
             node.set_len(len)?;
-            Ok((node.em_voo(), tam))
+            Ok((node.in_flight(), size))
         },
     )
 }
 
 pub fn shmat(id: u64, addr: u64, flags: u64) -> i64 {
-    let (no, tam) = {
-        let _t = comum::trava();
-        limpa();
-        let Some(e) = acha(SHM, id) else {
+    let (no, size) = {
+        let _t = common::lock();
+        clear();
+        let Some(e) = find(SHM, id) else {
             return -EINVAL;
         };
-        e.atime = agora();
-        e.ultimo = eu();
-        (e.dado, e.n)
+        e.atime = now();
+        e.last = self_pid();
+        (e.data, e.n)
     };
-    let dica = if flags & SHM_RND != 0 {
+    let hint = if flags & SHM_RND != 0 {
         addr & !(PAGE - 1)
     } else {
         addr
     };
     let prot = if flags & SHM_RDONLY != 0 { 1 } else { 3 };
-    let node = RamNode::segura(no);
-    mm::mapeia_ram(&node, tam, prot, dica).map_or_else(|e| e, |a| a as i64)
+    let node = RamNode::safe(no);
+    mm::map_ram(&node, size, prot, hint).map_or_else(|e| e, |a| a as i64)
 }
 
 pub fn shmdt(addr: u64) -> i64 {
-    let r = mm::desmapeia_shm(addr);
+    let r = mm::unmap_shm(addr);
     if r == 0 {
-        let _t = comum::trava();
-        limpa();
+        let _t = common::lock();
+        clear();
     }
     r
 }
 
 pub fn shmctl(id: u64, cmd: u64, buf: u64) -> i64 {
-    let _t = comum::trava();
-    limpa();
-    let Some(e) = acha(SHM, id) else {
+    let _t = common::lock();
+    clear();
+    let Some(e) = find(SHM, id) else {
         return -EINVAL;
     };
     match cmd & 0xff {
@@ -304,13 +304,13 @@ pub fn shmctl(id: u64, cmd: u64, buf: u64) -> i64 {
             let p = unsafe { mem::slice_mut(buf, 112) };
             p.fill(0);
             perm(p, e);
-            escreve_u64(p, 48, e.n);
-            escreve_u64(p, 56, e.atime);
-            escreve_u64(p, 64, e.dtime);
-            escreve_u64(p, 72, e.ctime);
-            escreve_u32(p, 80, e.criador);
-            escreve_u32(p, 84, e.ultimo);
-            escreve_u64(p, 88, RamNode::donos_externos(e.dado) as u64);
+            write_u64(p, 48, e.n);
+            write_u64(p, 56, e.atime);
+            write_u64(p, 64, e.dtime);
+            write_u64(p, 72, e.ctime);
+            write_u32(p, 80, e.creator);
+            write_u32(p, 84, e.last);
+            write_u64(p, 88, RamNode::owners_external(e.data) as u64);
             0
         }
         IPC_SET => {
@@ -319,13 +319,13 @@ pub fn shmctl(id: u64, cmd: u64, buf: u64) -> i64 {
             }
             // SAFETY: struct shmid64_ds do convidado; o modo fica em perm.mode.
             e.mode = (unsafe { mem::read(buf + 20, 4) } & 0o777) as u32;
-            e.ctime = agora();
+            e.ctime = now();
             0
         }
         IPC_RMID => {
             e.dest = 1;
-            e.dtime = agora();
-            limpa();
+            e.dtime = now();
+            clear();
             0
         }
         // SHM_LOCK e SHM_UNLOCK: a memória não vai para swap.
@@ -336,34 +336,34 @@ pub fn shmctl(id: u64, cmd: u64, buf: u64) -> i64 {
 
 // ---- semáforos ----
 
-fn sems(e: &Ent) -> &'static mut [Sem] {
+fn sems(e: &Ent) -> &'static mut [Without] {
     // SAFETY: bloco de `n` semáforos, alocado em `semget`.
-    unsafe { std::slice::from_raw_parts_mut(e.dado as *mut Sem, e.n as usize) }
+    unsafe { std::slice::from_raw_parts_mut(e.data as *mut Without, e.n as usize) }
 }
 
-pub fn semget(chave: u64, n: u64, flags: u64) -> i64 {
-    pega(
-        SEM,
-        chave as i32,
+pub fn semget(key: u64, n: u64, flags: u64) -> i64 {
+    get(
+        WITHOUT,
+        key as i32,
         flags,
         |e| if n > e.n { Err(-EINVAL) } else { Ok(()) },
         || {
             if n == 0 || n > SEMMSL {
                 return Err(-EINVAL);
             }
-            let a = comum::aloca(n as usize * size_of::<Sem>()).ok_or(-ENOMEM)?;
+            let a = common::allocate(n as usize * size_of::<Without>()).ok_or(-ENOMEM)?;
             Ok((a, n))
         },
     )
 }
 
-fn derruba_sem(e: Ent) {
-    comum::solta(e.dado, e.n as usize * size_of::<Sem>());
-    tira(e.id, SEM);
+fn bring_down_without(e: Ent) {
+    common::release(e.data, e.n as usize * size_of::<Without>());
+    remove(e.id, WITHOUT);
 }
 
 /// Os ajustes de `SEM_UNDO` deste processo: (id, semáforo, soma).
-static DESFAZ: Mutex<Vec<(u32, u16, i32)>> = Mutex::new(Vec::new());
+static UNDO: Mutex<Vec<(u32, u16, i32)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy)]
 struct Op {
@@ -372,7 +372,7 @@ struct Op {
     flg: i16,
 }
 
-fn le_ops(sops: u64, n: u64) -> Vec<Op> {
+fn read_ops(sops: u64, n: u64) -> Vec<Op> {
     // SAFETY: vetor de struct sembuf (6 bytes) do convidado.
     let b = unsafe { mem::slice(sops, n as usize * 6) };
     b.chunks_exact(6)
@@ -385,15 +385,15 @@ fn le_ops(sops: u64, n: u64) -> Vec<Op> {
 }
 
 /// Tenta o conjunto de operações de uma vez: `Some` com o resultado, ou `None` se precisa esperar.
-fn tenta_ops(id: u64, ops: &[Op]) -> Option<i64> {
-    let Some(e) = acha(SEM, id) else {
+fn try_ops(id: u64, ops: &[Op]) -> Option<i64> {
+    let Some(e) = find(WITHOUT, id) else {
         return Some(-EIDRM);
     };
     let s = sems(e);
-    let mut novo: Vec<i64> = s.iter().map(|x| i64::from(x.val)).collect();
-    let mut espera = false;
+    let mut new: Vec<i64> = s.iter().map(|x| i64::from(x.val)).collect();
+    let mut wait = false;
     for o in ops {
-        let v = &mut novo[usize::from(o.num)];
+        let v = &mut new[usize::from(o.num)];
         match o.op.cmp(&0) {
             std::cmp::Ordering::Greater => {
                 *v += i64::from(o.op);
@@ -401,34 +401,34 @@ fn tenta_ops(id: u64, ops: &[Op]) -> Option<i64> {
                     return Some(-ERANGE);
                 }
             }
-            std::cmp::Ordering::Equal => espera |= *v != 0,
+            std::cmp::Ordering::Equal => wait |= *v != 0,
             std::cmp::Ordering::Less => {
                 *v += i64::from(o.op);
-                espera |= *v < 0;
+                wait |= *v < 0;
             }
         }
     }
-    if espera {
+    if wait {
         if ops.iter().any(|o| o.flg & IPC_NOWAIT as i16 != 0) {
             return Some(-EAGAIN);
         }
         return None;
     }
-    for (x, v) in s.iter_mut().zip(novo) {
+    for (x, v) in s.iter_mut().zip(new) {
         x.val = v as u32;
     }
     for o in ops {
-        s[usize::from(o.num)].pid = eu();
+        s[usize::from(o.num)].pid = self_pid();
         if o.flg & SEM_UNDO != 0 {
-            let mut d = DESFAZ.lock().expect("desfaz");
-            let ajuste = -i32::from(o.op);
+            let mut d = UNDO.lock().expect("desfaz");
+            let adjustment = -i32::from(o.op);
             match d.iter_mut().find(|x| x.0 == e.id && x.1 == o.num) {
-                Some(x) => x.2 += ajuste,
-                None => d.push((e.id, o.num, ajuste)),
+                Some(x) => x.2 += adjustment,
+                None => d.push((e.id, o.num, adjustment)),
             }
         }
     }
-    e.atime = agora();
+    e.atime = now();
     Some(0)
 }
 
@@ -442,8 +442,8 @@ pub fn semtimedop(id: u64, sops: u64, n: u64, ts: u64) -> i64 {
     if sops == 0 {
         return -EFAULT;
     }
-    let ops = le_ops(sops, n);
-    let prazo = if ts == 0 {
+    let ops = read_ops(sops, n);
+    let deadline = if ts == 0 {
         None
     } else {
         // SAFETY: struct timespec do convidado.
@@ -454,8 +454,8 @@ pub fn semtimedop(id: u64, sops: u64, n: u64, ts: u64) -> i64 {
         Some(Instant::now() + Duration::new(s, ns as u32))
     };
     {
-        let _t = comum::trava();
-        let Some(e) = acha(SEM, id) else {
+        let _t = common::lock();
+        let Some(e) = find(WITHOUT, id) else {
             return -EINVAL;
         };
         if ops.iter().any(|o| u64::from(o.num) >= e.n) {
@@ -471,14 +471,14 @@ pub fn semtimedop(id: u64, sops: u64, n: u64, ts: u64) -> i64 {
             }
         }
     }
-    let r = fifo::espera(false, || {
-        if let Some(r) = tenta_ops(id, &ops) {
+    let r = fifo::wait(false, || {
+        if let Some(r) = try_ops(id, &ops) {
             return Some(r);
         }
-        prazo.filter(|p| Instant::now() >= *p).map(|_| -EAGAIN)
+        deadline.filter(|p| Instant::now() >= *p).map(|_| -EAGAIN)
     });
-    let _t = comum::trava();
-    if let Some(e) = acha(SEM, id) {
+    let _t = common::lock();
+    if let Some(e) = find(WITHOUT, id) {
         let s = sems(e);
         for o in &ops {
             let x = &mut s[usize::from(o.num)];
@@ -497,16 +497,16 @@ pub fn semop(id: u64, sops: u64, n: u64) -> i64 {
 }
 
 pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
-    let _t = comum::trava();
-    let Some(e) = acha(SEM, id) else {
+    let _t = common::lock();
+    let Some(e) = find(WITHOUT, id) else {
         return -EINVAL;
     };
     let ec = *e;
     let s = sems(e);
-    let item = |s: &'static mut [Sem]| s.get_mut(num as usize).ok_or(-EINVAL);
+    let item = |s: &'static mut [Without]| s.get_mut(num as usize).ok_or(-EINVAL);
     match cmd & 0xff {
         IPC_RMID => {
-            derruba_sem(ec);
+            bring_down_without(ec);
             0
         }
         IPC_STAT => {
@@ -517,9 +517,9 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             let p = unsafe { mem::slice_mut(arg, 104) };
             p.fill(0);
             perm(p, &ec);
-            escreve_u64(p, 48, ec.atime);
-            escreve_u64(p, 64, ec.ctime);
-            escreve_u64(p, 80, ec.n);
+            write_u64(p, 48, ec.atime);
+            write_u64(p, 64, ec.ctime);
+            write_u64(p, 80, ec.n);
             0
         }
         IPC_SET => {
@@ -528,10 +528,10 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             }
             // SAFETY: struct semid64_ds do convidado.
             e.mode = (unsafe { mem::read(arg + 20, 4) } & 0o777) as u32;
-            e.ctime = agora();
+            e.ctime = now();
             0
         }
-        11 => item(s).map_or_else(|e| e, |x| i64::from(crate::arvore::virt(x.pid))),
+        11 => item(s).map_or_else(|e| e, |x| i64::from(crate::tree::virt(x.pid))),
         12 => item(s).map_or_else(|e| e, |x| i64::from(x.val)),
         14 => item(s).map_or_else(|e| e, |x| i64::from(x.ncnt)),
         15 => item(s).map_or_else(|e| e, |x| i64::from(x.zcnt)),
@@ -554,11 +554,10 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
                 Ok(x) => {
                     x.val = arg as u32;
                     // O ajuste de SEM_UNDO deste semáforo deixa de valer.
-                    DESFAZ
-                        .lock()
+                    UNDO.lock()
                         .expect("desfaz")
                         .retain(|d| !(d.0 == ec.id && u64::from(d.1) == num));
-                    e.ctime = agora();
+                    e.ctime = now();
                     0
                 }
                 Err(e) => e,
@@ -578,8 +577,8 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             for (x, c) in s.iter_mut().zip(p.chunks_exact(2)) {
                 x.val = u32::from(u16::from_le_bytes([c[0], c[1]]));
             }
-            DESFAZ.lock().expect("desfaz").retain(|d| d.0 != ec.id);
-            e.ctime = agora();
+            UNDO.lock().expect("desfaz").retain(|d| d.0 != ec.id);
+            e.ctime = now();
             0
         }
         _ => -EINVAL,
@@ -587,155 +586,155 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
 }
 
 /// Na saída do processo: desfaz o que `SEM_UNDO` marcou.
-pub fn encerra() {
-    let d = std::mem::take(&mut *DESFAZ.lock().expect("desfaz"));
+pub fn end() {
+    let d = std::mem::take(&mut *UNDO.lock().expect("desfaz"));
     if d.is_empty() {
         return;
     }
-    let _t = comum::trava();
-    for (id, num, ajuste) in d {
-        if let Some(e) = acha(SEM, u64::from(id))
+    let _t = common::lock();
+    for (id, num, adjustment) in d {
+        if let Some(e) = find(WITHOUT, u64::from(id))
             && let Some(x) = sems(e).get_mut(usize::from(num))
         {
-            x.val = (i64::from(x.val) + i64::from(ajuste)).clamp(0, 32767) as u32;
+            x.val = (i64::from(x.val) + i64::from(adjustment)).clamp(0, 32767) as u32;
         }
     }
 }
 
 /// No filho do fork os ajustes do pai não valem.
-pub fn no_filho() {
-    DESFAZ.lock().expect("desfaz").clear();
+pub fn in_child() {
+    UNDO.lock().expect("desfaz").clear();
 }
 
 // ---- filas de mensagens ----
 
-fn fila(e: &Ent) -> &'static mut Fila {
+fn queue(e: &Ent) -> &'static mut Queue {
     // SAFETY: bloco alocado em `msgget`.
-    unsafe { &mut *(e.dado as *mut Fila) }
+    unsafe { &mut *(e.data as *mut Queue) }
 }
 
-pub fn msgget(chave: u64, flags: u64) -> i64 {
-    pega(
+pub fn msgget(key: u64, flags: u64) -> i64 {
+    get(
         MSG,
-        chave as i32,
+        key as i32,
         flags,
         |_| Ok(()),
         || {
-            let a = comum::aloca(size_of::<Fila>()).ok_or(-ENOMEM)?;
+            let a = common::allocate(size_of::<Queue>()).ok_or(-ENOMEM)?;
             // SAFETY: bloco zerado, recém-alocado.
-            let f = unsafe { &mut *(a as *mut Fila) };
+            let f = unsafe { &mut *(a as *mut Queue) };
             f.qbytes = MSGMNB;
-            f.ctime = agora();
+            f.ctime = now();
             Ok((a, 0))
         },
     )
 }
 
-fn derruba_fila(e: Ent) {
-    let f = fila(&e);
+fn bring_down_queue(e: Ent) {
+    let f = queue(&e);
     // SAFETY: o vetor é de endereços de mensagens.
-    for &m in unsafe { f.msgs.fatia::<u64>() }.iter() {
+    for &m in unsafe { f.msgs.slice::<u64>() }.iter() {
         // SAFETY: bloco de mensagem vivo.
         let len = unsafe { (*(m as *const Msg)).len } as usize;
-        comum::solta(m, size_of::<Msg>() + len);
+        common::release(m, size_of::<Msg>() + len);
     }
-    f.msgs.solta::<u64>();
-    comum::solta(e.dado, size_of::<Fila>());
-    tira(e.id, MSG);
+    f.msgs.release::<u64>();
+    common::release(e.data, size_of::<Queue>());
+    remove(e.id, MSG);
 }
 
-pub fn msgsnd(id: u64, msgp: u64, tam: u64, flags: u64) -> i64 {
-    if tam > MSGMAX {
+pub fn msgsnd(id: u64, msgp: u64, size: u64, flags: u64) -> i64 {
+    if size > MSGMAX {
         return -EINVAL;
     }
     if msgp == 0 {
         return -EFAULT;
     }
-    // SAFETY: struct msgbuf do convidado: tipo e `tam` bytes de texto.
-    let tipo = unsafe { mem::read(msgp, 8) } as i64;
-    if tipo <= 0 {
+    // SAFETY: struct msgbuf do convidado: tipo e `size` bytes de texto.
+    let kind = unsafe { mem::read(msgp, 8) } as i64;
+    if kind <= 0 {
         return -EINVAL;
     }
     // SAFETY: o texto vem logo depois do tipo.
-    let texto = unsafe { mem::slice(msgp + 8, tam as usize) };
-    fifo::espera(flags & IPC_NOWAIT != 0, || {
-        let Some(e) = acha(MSG, id) else {
+    let text = unsafe { mem::slice(msgp + 8, size as usize) };
+    fifo::wait(flags & IPC_NOWAIT != 0, || {
+        let Some(e) = find(MSG, id) else {
             return Some(-EIDRM);
         };
-        let f = fila(e);
-        if f.bytes + tam > f.qbytes {
+        let f = queue(e);
+        if f.bytes + size > f.qbytes {
             return None;
         }
-        let Some(m) = comum::aloca(size_of::<Msg>() + tam as usize) else {
+        let Some(m) = common::allocate(size_of::<Msg>() + size as usize) else {
             return Some(-ENOMEM);
         };
         // SAFETY: bloco recém-alocado com espaço para o cabeçalho e o texto.
         unsafe {
-            (*(m as *mut Msg)).tipo = tipo;
-            (*(m as *mut Msg)).len = tam;
-            mem::slice_mut(m + size_of::<Msg>() as u64, tam as usize).copy_from_slice(texto);
+            (*(m as *mut Msg)).kind = kind;
+            (*(m as *mut Msg)).len = size;
+            mem::slice_mut(m + size_of::<Msg>() as u64, size as usize).copy_from_slice(text);
         }
-        if f.msgs.empurra(m).is_none() {
-            comum::solta(m, size_of::<Msg>() + tam as usize);
+        if f.msgs.push(m).is_none() {
+            common::release(m, size_of::<Msg>() + size as usize);
             return Some(-ENOMEM);
         }
-        f.bytes += tam;
-        f.stime = agora();
-        f.lspid = eu();
+        f.bytes += size;
+        f.stime = now();
+        f.lspid = self_pid();
         Some(0)
     })
 }
 
-pub fn msgrcv(id: u64, msgp: u64, tam: u64, tipo: u64, flags: u64) -> i64 {
-    let tipo = tipo as i64;
+pub fn msgrcv(id: u64, msgp: u64, size: u64, kind: u64, flags: u64) -> i64 {
+    let kind = kind as i64;
     if msgp == 0 {
         return -EFAULT;
     }
-    fifo::espera(flags & IPC_NOWAIT != 0, || {
-        let Some(e) = acha(MSG, id) else {
+    fifo::wait(flags & IPC_NOWAIT != 0, || {
+        let Some(e) = find(MSG, id) else {
             return Some(-EIDRM);
         };
-        let f = fila(e);
+        let f = queue(e);
         // SAFETY: o vetor é de endereços de mensagens.
-        let lista = unsafe { f.msgs.fatia::<u64>() };
-        let tipo_de = |a: u64| {
+        let list = unsafe { f.msgs.slice::<u64>() };
+        let type_of = |a: u64| {
             // SAFETY: bloco de mensagem vivo.
-            unsafe { (*(a as *const Msg)).tipo }
+            unsafe { (*(a as *const Msg)).kind }
         };
-        let escolhida = if tipo == 0 {
-            (!lista.is_empty()).then_some(0)
-        } else if tipo > 0 {
+        let chosen = if kind == 0 {
+            (!list.is_empty()).then_some(0)
+        } else if kind > 0 {
             if flags & MSG_EXCEPT != 0 {
-                lista.iter().position(|&a| tipo_de(a) != tipo)
+                list.iter().position(|&a| type_of(a) != kind)
             } else {
-                lista.iter().position(|&a| tipo_de(a) == tipo)
+                list.iter().position(|&a| type_of(a) == kind)
             }
         } else {
             // O menor tipo que não passe de |tipo|; o mais antigo desempata.
-            let mut melhor: Option<usize> = None;
-            for (i, &a) in lista.iter().enumerate() {
-                let t = tipo_de(a);
-                if t <= -tipo && melhor.is_none_or(|m| t < tipo_de(lista[m])) {
-                    melhor = Some(i);
+            let mut best: Option<usize> = None;
+            for (i, &a) in list.iter().enumerate() {
+                let t = type_of(a);
+                if t <= -kind && best.is_none_or(|m| t < type_of(list[m])) {
+                    best = Some(i);
                 }
             }
-            melhor
+            best
         };
-        let Some(i) = escolhida else {
+        let Some(i) = chosen else {
             return if flags & IPC_NOWAIT != 0 {
                 Some(-ENOMSG)
             } else {
                 None
             };
         };
-        let m = lista[i];
+        let m = list[i];
         // SAFETY: bloco de mensagem vivo.
-        let (t, len) = unsafe { ((*(m as *const Msg)).tipo, (*(m as *const Msg)).len) };
-        if len > tam && flags & MSG_NOERROR == 0 {
+        let (t, len) = unsafe { ((*(m as *const Msg)).kind, (*(m as *const Msg)).len) };
+        if len > size && flags & MSG_NOERROR == 0 {
             return Some(-E2BIG);
         }
-        let n = len.min(tam);
-        // SAFETY: o convidado deu espaço para o tipo e `tam` bytes.
+        let n = len.min(size);
+        // SAFETY: o convidado deu espaço para o tipo e `size` bytes.
         unsafe {
             mem::write(msgp, 8, t as u64);
             mem::slice_mut(msgp + 8, n as usize)
@@ -743,23 +742,23 @@ pub fn msgrcv(id: u64, msgp: u64, tam: u64, tipo: u64, flags: u64) -> i64 {
         }
         f.msgs.remove::<u64>(i);
         f.bytes -= len;
-        f.rtime = agora();
-        f.lrpid = eu();
-        comum::solta(m, size_of::<Msg>() + len as usize);
+        f.rtime = now();
+        f.lrpid = self_pid();
+        common::release(m, size_of::<Msg>() + len as usize);
         Some(n as i64)
     })
 }
 
 pub fn msgctl(id: u64, cmd: u64, buf: u64) -> i64 {
-    let _t = comum::trava();
-    let Some(e) = acha(MSG, id) else {
+    let _t = common::lock();
+    let Some(e) = find(MSG, id) else {
         return -EINVAL;
     };
     let ec = *e;
-    let f = fila(&ec);
+    let f = queue(&ec);
     match cmd & 0xff {
         IPC_RMID => {
-            derruba_fila(ec);
+            bring_down_queue(ec);
             0
         }
         IPC_STAT => {
@@ -770,14 +769,14 @@ pub fn msgctl(id: u64, cmd: u64, buf: u64) -> i64 {
             let p = unsafe { mem::slice_mut(buf, 120) };
             p.fill(0);
             perm(p, &ec);
-            escreve_u64(p, 48, f.stime);
-            escreve_u64(p, 56, f.rtime);
-            escreve_u64(p, 64, f.ctime);
-            escreve_u64(p, 72, f.bytes);
-            escreve_u64(p, 80, f.msgs.len() as u64);
-            escreve_u64(p, 88, f.qbytes);
-            escreve_u32(p, 96, crate::arvore::virt(f.lspid));
-            escreve_u32(p, 100, crate::arvore::virt(f.lrpid));
+            write_u64(p, 48, f.stime);
+            write_u64(p, 56, f.rtime);
+            write_u64(p, 64, f.ctime);
+            write_u64(p, 72, f.bytes);
+            write_u64(p, 80, f.msgs.len() as u64);
+            write_u64(p, 88, f.qbytes);
+            write_u32(p, 96, crate::tree::virt(f.lspid));
+            write_u32(p, 100, crate::tree::virt(f.lrpid));
             0
         }
         IPC_SET => {
@@ -785,10 +784,10 @@ pub fn msgctl(id: u64, cmd: u64, buf: u64) -> i64 {
                 return -EFAULT;
             }
             // SAFETY: struct msqid64_ds do convidado.
-            let (modo, q) = unsafe { (mem::read(buf + 20, 4), mem::read(buf + 88, 8)) };
-            e.mode = (modo & 0o777) as u32;
+            let (mode, q) = unsafe { (mem::read(buf + 20, 4), mem::read(buf + 88, 8)) };
+            e.mode = (mode & 0o777) as u32;
             f.qbytes = q;
-            f.ctime = agora();
+            f.ctime = now();
             0
         }
         _ => -EINVAL,
@@ -797,7 +796,7 @@ pub fn msgctl(id: u64, cmd: u64, buf: u64) -> i64 {
 
 // ---- filas de mensagens POSIX ----
 
-const NOME_MQ: usize = 256;
+const NAME_MQ: usize = 256;
 
 #[repr(C)]
 struct Mq {
@@ -808,74 +807,74 @@ struct Mq {
     maxmsg: u64,
     msgsize: u64,
     /// Blocos de mensagem (prioridade no tipo), da maior prioridade para a menor.
-    msgs: comum::Vetor,
+    msgs: common::Vector,
     /// Quem pediu `mq_notify` (pid 0 = ninguém) e o sinal (0 = `SIGEV_NONE`).
-    avisa_pid: u32,
-    avisa_sinal: u32,
+    warn_pid: u32,
+    warn_signal: u32,
     /// `SIGEV_THREAD`: 1 registrado, 2 disparado e ainda não entregue (o aviso é uma mensagem de
     /// 32 bytes num soquete netlink do convidado, como no kernel).
-    avisa_thread: u32,
-    avisa_fd: u32,
+    warn_thread: u32,
+    warn_fd: u32,
     cookie: [u8; 32],
     /// Quantos processos esperam em `mq_receive`.
-    esperando: u32,
-    nome_len: u32,
-    nome: [u8; NOME_MQ],
+    waiting: u32,
+    name_len: u32,
+    name: [u8; NAME_MQ],
 }
 
 /// As filas que este processo tem abertas, uma entrada por descritor.
-static MQ_LOCAIS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static MQ_LOCAL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 fn mq(a: u64) -> &'static mut Mq {
-    // SAFETY: bloco alocado em `abre`, vivo enquanto `refs > 0` ou com nome.
+    // SAFETY: bloco alocado em `open`, vivo enquanto `refs > 0` ou com nome.
     unsafe { &mut *(a as *mut Mq) }
 }
 
-fn nome_mq(m: &Mq) -> &[u8] {
-    &m.nome[..m.nome_len as usize]
+fn name_mq(m: &Mq) -> &[u8] {
+    &m.name[..m.name_len as usize]
 }
 
-fn apaga_mq(a: u64) {
+fn delete_mq(a: u64) {
     let m = mq(a);
     // SAFETY: o vetor é de endereços de mensagens.
-    for &b in unsafe { m.msgs.fatia::<u64>() }.iter() {
+    for &b in unsafe { m.msgs.slice::<u64>() }.iter() {
         // SAFETY: bloco de mensagem vivo.
         let len = unsafe { (*(b as *const Msg)).len } as usize;
-        comum::solta(b, size_of::<Msg>() + len);
+        common::release(b, size_of::<Msg>() + len);
     }
-    m.msgs.solta::<u64>();
-    comum::solta(a, size_of::<Mq>());
+    m.msgs.release::<u64>();
+    common::release(a, size_of::<Mq>());
 }
 
 /// O descritor de uma fila POSIX: a fila fica na memória comum.
-pub struct FilaMq {
+pub struct QueueMq {
     q: u64,
-    pub le: bool,
-    pub escreve: bool,
+    pub read: bool,
+    pub write: bool,
 }
 
 /// `mq_open`: `attr` é o `struct mq_attr` do convidado (0 = padrão).
-pub fn mq_abre(nome: &str, oflag: u64, attr: u64) -> Result<FilaMq, i64> {
+pub fn mq_open(name: &str, oflag: u64, attr: u64) -> Result<QueueMq, i64> {
     const O_CREAT: u64 = 0o100;
     const O_EXCL: u64 = 0o200;
-    if nome.is_empty() || nome.contains('/') {
+    if name.is_empty() || name.contains('/') {
         return Err(-EINVAL);
     }
-    if nome.len() >= NOME_MQ {
+    if name.len() >= NAME_MQ {
         return Err(-ENAMETOOLONG);
     }
-    let _t = comum::trava();
-    let achada = ents().iter().find(|e| {
-        e.tipo == MQ
+    let _t = common::lock();
+    let found = entries().iter().find(|e| {
+        e.kind == MQ
             && e.ns == ns()
-            && nome_mq(mq(e.dado)) == nome.as_bytes()
-            && mq(e.dado).removida == 0
+            && name_mq(mq(e.data)) == name.as_bytes()
+            && mq(e.data).removida == 0
     });
-    let q = if let Some(e) = achada {
+    let q = if let Some(e) = found {
         if oflag & O_CREAT != 0 && oflag & O_EXCL != 0 {
             return Err(-EEXIST);
         }
-        e.dado
+        e.data
     } else {
         if oflag & O_CREAT == 0 {
             return Err(-ENOENT);
@@ -889,52 +888,52 @@ pub fn mq_abre(nome: &str, oflag: u64, attr: u64) -> Result<FilaMq, i64> {
         if maxmsg == 0 || maxmsg > 65536 || msgsize == 0 || msgsize > 1 << 24 {
             return Err(-EINVAL);
         }
-        if ents().len() >= IDS_MAX {
+        if entries().len() >= IDS_MAX {
             return Err(-ENOSPC);
         }
-        let q = comum::aloca(size_of::<Mq>()).ok_or(-ENOMEM)?;
+        let q = common::allocate(size_of::<Mq>()).ok_or(-ENOMEM)?;
         let m = mq(q);
         m.maxmsg = maxmsg;
         m.msgsize = msgsize;
-        m.nome_len = nome.len() as u32;
-        m.nome[..nome.len()].copy_from_slice(nome.as_bytes());
+        m.name_len = name.len() as u32;
+        m.name[..name.len()].copy_from_slice(name.as_bytes());
         let r = reg();
-        let id = r.prox;
-        r.prox += 1;
+        let id = r.next;
+        r.next += 1;
         let e = Ent {
-            tipo: MQ,
+            kind: MQ,
             id,
-            chave: 0,
-            dado: q,
+            key: 0,
+            data: q,
             n: 0,
             mode: 0o600,
             dest: 0,
-            criador: eu(),
-            ultimo: 0,
-            ctime: agora(),
+            creator: self_pid(),
+            last: 0,
+            ctime: now(),
             atime: 0,
             dtime: 0,
             ns: ns(),
             _p: 0,
         };
-        if r.ents.empurra(e).is_none() {
-            comum::solta(q, size_of::<Mq>());
+        if r.entries.push(e).is_none() {
+            common::release(q, size_of::<Mq>());
             return Err(-ENOMEM);
         }
         q
     };
     mq(q).refs += 1;
-    MQ_LOCAIS.lock().expect("mq locais").push(q);
+    MQ_LOCAL.lock().expect("mq locais").push(q);
     let acc = oflag & 3;
-    Ok(FilaMq {
+    Ok(QueueMq {
         q,
-        le: acc != 1,
-        escreve: acc != 0,
+        read: acc != 1,
+        write: acc != 0,
     })
 }
 
 /// O prazo absoluto (relógio de parede) de `mq_timed*`, como instante.
-fn prazo_abs(ts: u64) -> Result<Option<Instant>, i64> {
+fn deadline_abs(ts: u64) -> Result<Option<Instant>, i64> {
     if ts == 0 {
         return Ok(None);
     }
@@ -943,196 +942,196 @@ fn prazo_abs(ts: u64) -> Result<Option<Instant>, i64> {
     if ns >= 1_000_000_000 {
         return Err(-EINVAL);
     }
-    let alvo = Duration::new(s, ns as u32);
-    let agora = SystemTime::now()
+    let target = Duration::new(s, ns as u32);
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    Ok(Some(Instant::now() + alvo.saturating_sub(agora)))
+    Ok(Some(Instant::now() + target.saturating_sub(now)))
 }
 
 /// Cancela o pedido de aviso; o thread do `SIGEV_THREAD` é liberado com o cookie "removido".
-fn desfaz_aviso(m: &mut Mq) {
-    if m.avisa_thread == 1 {
+fn undo_warning(m: &mut Mq) {
+    if m.warn_thread == 1 {
         m.cookie[31] = NOTIFY_REMOVED;
-        entrega_cookie(m);
+        delivery_cookie(m);
     }
-    m.avisa_pid = 0;
-    m.avisa_sinal = 0;
-    m.avisa_thread = 0;
+    m.warn_pid = 0;
+    m.warn_signal = 0;
+    m.warn_thread = 0;
 }
 
 const NOTIFY_WOKENUP: u8 = 1;
 const NOTIFY_REMOVED: u8 = 2;
 
 /// Entrega o cookie de `SIGEV_THREAD` ao soquete netlink do convidado (neste processo).
-fn entrega_cookie(m: &mut Mq) {
-    m.avisa_thread = 0;
-    m.avisa_pid = 0;
-    m.avisa_sinal = 0;
-    if let Some(s) = crate::files::soquete(u64::from(m.avisa_fd)) {
-        s.injeta_netlink(&m.cookie);
+fn delivery_cookie(m: &mut Mq) {
+    m.warn_thread = 0;
+    m.warn_pid = 0;
+    m.warn_signal = 0;
+    if let Some(s) = crate::files::socket(u64::from(m.warn_fd)) {
+        s.inject_netlink(&m.cookie);
     }
 }
 
 /// Neste processo: entrega os avisos de `SIGEV_THREAD` que outro processo disparou.
-pub fn entrega_avisos_mq() {
-    let _t = comum::trava();
-    let locais: Vec<u64> = MQ_LOCAIS.lock().expect("mutex de filas").clone();
-    for q in locais {
+pub fn delivery_warnings_mq() {
+    let _t = common::lock();
+    let local: Vec<u64> = MQ_LOCAL.lock().expect("mutex de filas").clone();
+    for q in local {
         let m = mq(q);
-        if m.avisa_thread == 2 && m.avisa_pid == eu() {
-            entrega_cookie(m);
+        if m.warn_thread == 2 && m.warn_pid == self_pid() {
+            delivery_cookie(m);
         }
     }
 }
 
-fn avisa(m: &mut Mq) {
-    if m.avisa_pid == 0 {
+fn warn(m: &mut Mq) {
+    if m.warn_pid == 0 {
         return;
     }
-    let (pid, sinal) = (m.avisa_pid, m.avisa_sinal);
-    if m.avisa_thread == 1 {
+    let (pid, signal) = (m.warn_pid, m.warn_signal);
+    if m.warn_thread == 1 {
         m.cookie[31] = NOTIFY_WOKENUP;
-        if pid == eu() {
-            entrega_cookie(m);
+        if pid == self_pid() {
+            delivery_cookie(m);
         } else {
-            m.avisa_thread = 2;
-            crate::arvore::avisa_mq(pid);
+            m.warn_thread = 2;
+            crate::tree::warn_mq(pid);
         }
         return;
     }
-    m.avisa_pid = 0;
-    m.avisa_sinal = 0;
-    if sinal != 0 {
-        crate::arvore::kill(crate::arvore::virt(pid) as i32, sinal);
+    m.warn_pid = 0;
+    m.warn_signal = 0;
+    if signal != 0 {
+        crate::tree::kill(crate::tree::virt(pid) as i32, signal);
     }
 }
 
-impl FilaMq {
+impl QueueMq {
     /// (pode ler, pode escrever) para o poll.
-    pub fn pronto(&self) -> (bool, bool) {
-        let _t = comum::trava();
+    pub fn ready(&self) -> (bool, bool) {
+        let _t = common::lock();
         let m = mq(self.q);
         (m.msgs.len() > 0, (m.msgs.len() as u64) < m.maxmsg)
     }
 
-    pub fn envia(&self, msg: u64, len: u64, prio: u64, ts: u64, sem_espera: bool) -> i64 {
-        if !self.escreve {
+    pub fn send(&self, msg: u64, len: u64, prio: u64, ts: u64, without_wait: bool) -> i64 {
+        if !self.write {
             return -EBADF;
         }
         if prio >= 32768 {
             return -EINVAL;
         }
-        let prazo = match prazo_abs(ts) {
+        let deadline = match deadline_abs(ts) {
             Ok(p) => p,
             Err(e) => return e,
         };
         {
-            let _t = comum::trava();
+            let _t = common::lock();
             if len > mq(self.q).msgsize {
                 return -EMSGSIZE;
             }
         }
         // SAFETY: `len` bytes de mensagem do convidado.
-        let texto = unsafe { mem::slice(msg, len as usize) };
-        let mut primeira = true;
-        fifo::espera(sem_espera, || {
+        let text = unsafe { mem::slice(msg, len as usize) };
+        let mut first = true;
+        fifo::wait(without_wait, || {
             let m = mq(self.q);
             if (m.msgs.len() as u64) >= m.maxmsg {
-                if !primeira && prazo.is_some_and(|p| Instant::now() >= p) {
+                if !first && deadline.is_some_and(|p| Instant::now() >= p) {
                     return Some(-ETIMEDOUT);
                 }
-                primeira = false;
+                first = false;
                 return None;
             }
-            let Some(b) = comum::aloca(size_of::<Msg>() + len as usize) else {
+            let Some(b) = common::allocate(size_of::<Msg>() + len as usize) else {
                 return Some(-ENOMEM);
             };
             // SAFETY: bloco recém-alocado com espaço para o cabeçalho e o texto.
             unsafe {
-                (*(b as *mut Msg)).tipo = prio as i64;
+                (*(b as *mut Msg)).kind = prio as i64;
                 (*(b as *mut Msg)).len = len;
-                mem::slice_mut(b + size_of::<Msg>() as u64, len as usize).copy_from_slice(texto);
+                mem::slice_mut(b + size_of::<Msg>() as u64, len as usize).copy_from_slice(text);
             }
             // SAFETY: o vetor é de endereços de mensagens.
-            let lista = unsafe { m.msgs.fatia::<u64>() };
+            let list = unsafe { m.msgs.slice::<u64>() };
             // SAFETY: blocos de mensagem vivos.
-            let pos = lista
+            let pos = list
                 .iter()
-                .position(|&x| unsafe { (*(x as *const Msg)).tipo } < prio as i64)
-                .unwrap_or(lista.len());
-            let estava_vazia = lista.is_empty();
-            if m.msgs.insere(pos, b).is_none() {
-                comum::solta(b, size_of::<Msg>() + len as usize);
+                .position(|&x| unsafe { (*(x as *const Msg)).kind } < prio as i64)
+                .unwrap_or(list.len());
+            let was_empty = list.is_empty();
+            if m.msgs.insert(pos, b).is_none() {
+                common::release(b, size_of::<Msg>() + len as usize);
                 return Some(-ENOMEM);
             }
-            if estava_vazia && m.esperando == 0 {
-                avisa(m);
+            if was_empty && m.waiting == 0 {
+                warn(m);
             }
             Some(0)
         })
     }
 
-    pub fn recebe(&self, buf: u64, tam: u64, prio: u64, ts: u64, sem_espera: bool) -> i64 {
-        if !self.le {
+    pub fn receive(&self, buf: u64, size: u64, prio: u64, ts: u64, without_wait: bool) -> i64 {
+        if !self.read {
             return -EBADF;
         }
-        let prazo = match prazo_abs(ts) {
+        let deadline = match deadline_abs(ts) {
             Ok(p) => p,
             Err(e) => return e,
         };
         {
-            let _t = comum::trava();
-            if tam < mq(self.q).msgsize {
+            let _t = common::lock();
+            if size < mq(self.q).msgsize {
                 return -EMSGSIZE;
             }
-            mq(self.q).esperando += 1;
+            mq(self.q).waiting += 1;
         }
-        let mut primeira = true;
-        let r = fifo::espera(sem_espera, || {
+        let mut first = true;
+        let r = fifo::wait(without_wait, || {
             let m = mq(self.q);
             if m.msgs.len() == 0 {
-                if !primeira && prazo.is_some_and(|p| Instant::now() >= p) {
+                if !first && deadline.is_some_and(|p| Instant::now() >= p) {
                     return Some(-ETIMEDOUT);
                 }
-                primeira = false;
+                first = false;
                 return None;
             }
             // SAFETY: o vetor é de endereços de mensagens.
-            let b = unsafe { m.msgs.fatia::<u64>() }[0];
+            let b = unsafe { m.msgs.slice::<u64>() }[0];
             m.msgs.remove::<u64>(0);
-            // SAFETY: bloco de mensagem vivo; o convidado deu `tam >= msgsize` bytes.
+            // SAFETY: bloco de mensagem vivo; o convidado deu `size >= msgsize` bytes.
             unsafe {
-                let (p, len) = ((*(b as *const Msg)).tipo, (*(b as *const Msg)).len);
+                let (p, len) = ((*(b as *const Msg)).kind, (*(b as *const Msg)).len);
                 mem::slice_mut(buf, len as usize)
                     .copy_from_slice(mem::slice(b + size_of::<Msg>() as u64, len as usize));
                 if prio != 0 {
                     mem::write(prio, 4, p as u64);
                 }
-                comum::solta(b, size_of::<Msg>() + len as usize);
+                common::release(b, size_of::<Msg>() + len as usize);
                 Some(len as i64)
             }
         });
-        let _t = comum::trava();
+        let _t = common::lock();
         let m = mq(self.q);
-        m.esperando = m.esperando.saturating_sub(1);
+        m.waiting = m.waiting.saturating_sub(1);
         r
     }
 
     /// `mq_notify`: `sev` é o `struct sigevent` do convidado (0 desfaz o pedido).
-    pub fn notifica(&self, sev: u64) -> i64 {
-        let _t = comum::trava();
+    pub fn notify(&self, sev: u64) -> i64 {
+        let _t = common::lock();
         let m = mq(self.q);
         if sev == 0 {
-            if m.avisa_pid == eu() {
-                desfaz_aviso(m);
+            if m.warn_pid == self_pid() {
+                undo_warning(m);
             }
             return 0;
         }
         // SAFETY: struct sigevent do convidado: signo em 8 e notify em 12.
         let (signo, como) =
             unsafe { (mem::read(sev + 8, 4) as u32, mem::read(sev + 12, 4) as u32) };
-        let sinal = match como {
+        let signal = match como {
             // SIGEV_SIGNAL e SIGEV_NONE.
             0 if signo == 0 || signo > 64 => return -EINVAL,
             0 => signo,
@@ -1142,14 +1141,14 @@ impl FilaMq {
             2 => 0,
             _ => return -ENOSYS,
         };
-        if m.avisa_pid != 0 && crate::arvore::pids().contains(&m.avisa_pid) {
+        if m.warn_pid != 0 && crate::tree::pids().contains(&m.warn_pid) {
             return -EBUSY;
         }
-        m.avisa_thread = 0;
+        m.warn_thread = 0;
         if como == 2 {
             // SAFETY: sigev_value.sival_ptr no início do struct, apontando para 32 bytes.
             let ptr = unsafe { mem::read(sev, 8) };
-            if crate::files::soquete(u64::from(signo)).is_none() {
+            if crate::files::socket(u64::from(signo)).is_none() {
                 return -EBADF;
             }
             if ptr == 0 {
@@ -1157,101 +1156,109 @@ impl FilaMq {
             }
             // SAFETY: cookie de 32 bytes do convidado.
             m.cookie.copy_from_slice(unsafe { mem::slice(ptr, 32) });
-            m.avisa_thread = 1;
-            m.avisa_fd = signo;
+            m.warn_thread = 1;
+            m.warn_fd = signo;
         }
-        m.avisa_pid = eu();
-        m.avisa_sinal = sinal;
+        m.warn_pid = self_pid();
+        m.warn_signal = signal;
         0
     }
 
-    /// `mq_getsetattr`: devolve os atributos em `velho`; só `mq_flags` muda.
-    pub fn atributos(
+    /// `mq_getsetattr`: devolve os atributos em `stale`; só `mq_flags` muda.
+    pub fn attributes(
         &self,
-        novo: u64,
-        velho: u64,
-        sem_espera: &std::sync::atomic::AtomicBool,
+        new: u64,
+        stale: u64,
+        without_wait: &std::sync::atomic::AtomicBool,
     ) -> i64 {
         use std::sync::atomic::Ordering::Relaxed;
-        let _t = comum::trava();
+        let _t = common::lock();
         let m = mq(self.q);
-        if velho != 0 {
+        if stale != 0 {
             // SAFETY: struct mq_attr de 64 bytes do convidado.
-            let p = unsafe { mem::slice_mut(velho, 64) };
+            let p = unsafe { mem::slice_mut(stale, 64) };
             p.fill(0);
-            escreve_u64(p, 0, if sem_espera.load(Relaxed) { 0o4000 } else { 0 });
-            escreve_u64(p, 8, m.maxmsg);
-            escreve_u64(p, 16, m.msgsize);
-            escreve_u64(p, 24, m.msgs.len() as u64);
+            write_u64(
+                p,
+                0,
+                if without_wait.load(Relaxed) {
+                    0o4000
+                } else {
+                    0
+                },
+            );
+            write_u64(p, 8, m.maxmsg);
+            write_u64(p, 16, m.msgsize);
+            write_u64(p, 24, m.msgs.len() as u64);
         }
-        if novo != 0 {
+        if new != 0 {
             // SAFETY: struct mq_attr do convidado.
-            let flags = unsafe { mem::read(novo, 8) };
-            sem_espera.store(flags & 0o4000 != 0, Relaxed);
+            let flags = unsafe { mem::read(new, 8) };
+            without_wait.store(flags & 0o4000 != 0, Relaxed);
         }
         0
     }
 
     /// Para `SCM_RIGHTS`: o descritor a caminho segura a fila.
-    pub fn em_voo(&self) -> u64 {
-        let _t = comum::trava();
+    pub fn in_flight(&self) -> u64 {
+        let _t = common::lock();
         mq(self.q).refs += 1;
         self.q
     }
 
     /// O descritor que chegou: fica com a referência que estava a caminho.
-    pub fn chegou(q: u64, le: bool, escreve: bool) -> FilaMq {
-        MQ_LOCAIS.lock().expect("mq locais").push(q);
-        FilaMq { q, le, escreve }
+    pub fn arrived(q: u64, read: bool, write: bool) -> QueueMq {
+        MQ_LOCAL.lock().expect("mq locais").push(q);
+        QueueMq { q, read, write }
     }
 }
 
-impl Drop for FilaMq {
+impl Drop for QueueMq {
     fn drop(&mut self) {
-        let _t = comum::trava();
+        let _t = common::lock();
         {
-            let mut l = MQ_LOCAIS.lock().expect("mq locais");
+            let mut l = MQ_LOCAL.lock().expect("mq locais");
             if let Some(i) = l.iter().position(|&q| q == self.q) {
                 l.remove(i);
             }
         }
         let m = mq(self.q);
-        if m.avisa_pid == eu() {
-            desfaz_aviso(m);
-            m.avisa_pid = 0;
+        if m.warn_pid == self_pid() {
+            undo_warning(m);
+            m.warn_pid = 0;
         }
         m.refs = m.refs.saturating_sub(1);
         if m.refs == 0 && m.removida != 0 {
-            apaga_mq(self.q);
+            delete_mq(self.q);
         }
     }
 }
 
 /// `mq_unlink`: tira o nome; a fila some quando o último descritor fechar.
-pub fn mq_unlink(nome: &str) -> i64 {
-    let _t = comum::trava();
-    let Some(i) = ents().iter().position(|e| {
-        e.tipo == MQ
+pub fn mq_unlink(name: &str) -> i64 {
+    let _t = common::lock();
+    let Some(i) = entries().iter().position(|e| {
+        e.kind == MQ
             && e.ns == ns()
-            && nome_mq(mq(e.dado)) == nome.as_bytes()
-            && mq(e.dado).removida == 0
+            && name_mq(mq(e.data)) == name.as_bytes()
+            && mq(e.data).removida == 0
     }) else {
         return -ENOENT;
     };
-    let q = ents()[i].dado;
-    reg().ents.remove::<Ent>(i);
+    let q = entries()[i].data;
+    reg().entries.remove::<Ent>(i);
     let m = mq(q);
     m.removida = 1;
     if m.refs == 0 {
-        apaga_mq(q);
+        delete_mq(q);
     }
     0
 }
 
 /// No pai, logo depois do fork: o filho herda os descritores de fila abertos.
-pub fn pro_filho(_filho: u32) {
-    let _t = comum::trava();
-    for &q in MQ_LOCAIS.lock().expect("mq locais").iter() {
+pub fn to_child(_child: u32) {
+    let _t = common::lock();
+    for &q in MQ_LOCAL.lock().expect("mq locais").iter() {
         mq(q).refs += 1;
     }
 }
@@ -1269,54 +1276,54 @@ const CLONE_NEWUSER: u64 = 0x1000_0000;
 const CLONE_NEWPID: u64 = 0x2000_0000;
 const CLONE_NEWNET: u64 = 0x4000_0000;
 
-fn nome_de(n: &Nome, padrao: &str) -> String {
-    if n.definido == 0 {
-        return padrao.into();
+fn name_of(n: &Name, default: &str) -> String {
+    if n.defined == 0 {
+        return default.into();
     }
     String::from_utf8_lossy(&n.b[..n.len as usize]).into_owned()
 }
 
-/// O hostname (`dominio == false`) ou o nome de domínio, como o `uname` os mostra.
-pub fn uts(dominio: bool) -> String {
-    let i = usize::from(dominio);
-    let padrao = if dominio { "(none)" } else { "elfo" };
+/// O hostname (`domain == false`) ou o nome de domínio, como o `uname` os mostra.
+pub fn uts(domain: bool) -> String {
+    let i = usize::from(domain);
+    let default = if domain { "(none)" } else { "elfo" };
     if let Some(l) = UTS_LOCAL.lock().expect("uts").as_ref() {
-        return nome_de(&l[i], padrao);
+        return name_of(&l[i], default);
     }
-    let _t = comum::trava();
+    let _t = common::lock();
     let r = reg();
-    nome_de(if dominio { &r.dominio } else { &r.host }, padrao)
+    name_of(if domain { &r.domain } else { &r.host }, default)
 }
 
 /// `sethostname` e `setdomainname`.
-pub fn define_uts(dominio: bool, nome: u64, len: u64) -> i64 {
+pub fn define_uts(domain: bool, name: u64, len: u64) -> i64 {
     if len > 64 {
         return -EINVAL;
     }
-    if nome == 0 {
+    if name == 0 {
         return -EFAULT;
     }
-    let mut n = Nome {
-        definido: 1,
+    let mut n = Name {
+        defined: 1,
         len: len as u32,
         b: [0; 65],
     };
     // SAFETY: `len` bytes do convidado.
-    n.b[..len as usize].copy_from_slice(unsafe { mem::slice(nome, len as usize) });
-    let i = usize::from(dominio);
+    n.b[..len as usize].copy_from_slice(unsafe { mem::slice(name, len as usize) });
+    let i = usize::from(domain);
     if let Some(l) = UTS_LOCAL.lock().expect("uts").as_mut() {
         l[i] = n;
         return 0;
     }
-    let _t = comum::trava();
+    let _t = common::lock();
     let r = reg();
-    *(if dominio { &mut r.dominio } else { &mut r.host }) = n;
+    *(if domain { &mut r.domain } else { &mut r.host }) = n;
     0
 }
 
 /// `unshare`: o que o Windows não separa, o loader separa por conta própria.
 pub fn unshare(flags: u64) -> i64 {
-    let conhecidas = CLONE_FS
+    let known = CLONE_FS
         | CLONE_FILES
         | CLONE_NEWNS
         | CLONE_SYSVSEM
@@ -1326,7 +1333,7 @@ pub fn unshare(flags: u64) -> i64 {
         | CLONE_NEWUSER
         | CLONE_NEWPID
         | CLONE_NEWNET;
-    if flags & !conhecidas != 0 {
+    if flags & !known != 0 {
         return -EINVAL;
     }
     // Sem como dar ao processo uma numeração de pids ou uma pilha de rede só dele.
@@ -1334,23 +1341,23 @@ pub fn unshare(flags: u64) -> i64 {
         return -EPERM;
     }
     if flags & CLONE_NEWUTS != 0 {
-        let atual = [uts_nome(false), uts_nome(true)];
-        *UTS_LOCAL.lock().expect("uts") = Some(atual);
+        let current = [uts_name(false), uts_name(true)];
+        *UTS_LOCAL.lock().expect("uts") = Some(current);
     }
     if flags & CLONE_NEWIPC != 0 {
-        let _t = comum::trava();
+        let _t = common::lock();
         let r = reg();
-        r.prox_ns += 1;
-        IPC_NS.store(r.prox_ns, std::sync::atomic::Ordering::Relaxed);
-        DESFAZ.lock().expect("desfaz").clear();
+        r.next_ns += 1;
+        IPC_NS.store(r.next_ns, std::sync::atomic::Ordering::Relaxed);
+        UNDO.lock().expect("desfaz").clear();
     }
     0
 }
 
-fn uts_nome(dominio: bool) -> Nome {
-    let s = uts(dominio);
-    let mut n = Nome {
-        definido: 1,
+fn uts_name(domain: bool) -> Name {
+    let s = uts(domain);
+    let mut n = Name {
+        defined: 1,
         len: s.len() as u32,
         b: [0; 65],
     };

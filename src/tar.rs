@@ -4,45 +4,42 @@
 /// Uma entrada de tar.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Item {
-    pub caminho: String,
+    pub path: String,
     /// Tipo: `b'0'` arquivo, `b'5'` diretório, `b'2'` link simbólico, `b'1'` hardlink...
-    pub tipo: u8,
+    pub kind: u8,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
     /// Alvo do link (simbólico ou hardlink).
-    pub alvo: String,
-    pub dados: Vec<u8>,
+    pub target: String,
+    pub data: Vec<u8>,
 }
 
-pub const ARQUIVO: u8 = b'0';
+pub const FILE: u8 = b'0';
 pub const HARDLINK: u8 = b'1';
 pub const LINK: u8 = b'2';
 pub const DIR: u8 = b'5';
 
-fn texto_de(b: &[u8]) -> String {
+fn text_of(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
 /// Lê todas as entradas de um tar (ustar, pax e nomes longos do GNU).
-pub fn le(b: &[u8]) -> Result<Vec<Item>, String> {
-    let mut itens = Vec::new();
-    let mut arq = ::tar::Archive::new(b);
-    for e in arq.entries().map_err(|e| format!("tar: {e}"))? {
+pub fn read(b: &[u8]) -> Result<Vec<Item>, String> {
+    let mut items = Vec::new();
+    let mut file = ::tar::Archive::new(b);
+    for e in file.entries().map_err(|e| format!("tar: {e}"))? {
         let mut e = e.map_err(|e| format!("tar: {e}"))?;
         let h = e.header();
-        let tipo = h.entry_type().as_byte();
+        let kind = h.entry_type().as_byte();
         let mut item = Item {
-            caminho: texto_de(&e.path_bytes()),
-            tipo: if tipo == 0 { ARQUIVO } else { tipo },
+            path: text_of(&e.path_bytes()),
+            kind: if kind == 0 { FILE } else { kind },
             mode: h.mode().map_err(|e| format!("tar: {e}"))?,
             uid: h.uid().map_err(|e| format!("tar: {e}"))? as u32,
             gid: h.gid().map_err(|e| format!("tar: {e}"))? as u32,
-            alvo: e
-                .link_name_bytes()
-                .map(|a| texto_de(&a))
-                .unwrap_or_default(),
-            dados: Vec::new(),
+            target: e.link_name_bytes().map(|a| text_of(&a)).unwrap_or_default(),
+            data: Vec::new(),
         };
         // uid e gid grandes demais para o octal vêm no cabeçalho pax.
         if let Some(ext) = e.pax_extensions().map_err(|e| format!("tar: {e}"))? {
@@ -55,37 +52,37 @@ pub fn le(b: &[u8]) -> Result<Vec<Item>, String> {
                 }
             }
         }
-        std::io::Read::read_to_end(&mut e, &mut item.dados).map_err(|e| format!("tar: {e}"))?;
-        itens.push(item);
+        std::io::Read::read_to_end(&mut e, &mut item.data).map_err(|e| format!("tar: {e}"))?;
+        items.push(item);
     }
-    Ok(itens)
+    Ok(items)
 }
 
 /// Monta um tar em memória. O tempo de modificação é sempre zero: a mesma entrada gera os
 /// mesmos bytes (e o mesmo digest).
-pub struct Escritor(::tar::Builder<Vec<u8>>);
+pub struct Writer(::tar::Builder<Vec<u8>>);
 
-impl Default for Escritor {
+impl Default for Writer {
     fn default() -> Self {
         let mut b = ::tar::Builder::new(Vec::new());
         b.mode(::tar::HeaderMode::Deterministic);
-        Escritor(b)
+        Writer(b)
     }
 }
 
-impl Escritor {
-    pub fn escreve(&mut self, i: &Item) {
+impl Writer {
+    pub fn write(&mut self, i: &Item) {
         let mut h = ::tar::Header::new_ustar();
-        h.set_entry_type(::tar::EntryType::new(i.tipo));
+        h.set_entry_type(::tar::EntryType::new(i.kind));
         h.set_mode(i.mode & 0o7777);
         h.set_mtime(0);
-        let grande = |v: u32| v > 0o777_7777;
-        if grande(i.uid) || grande(i.gid) {
+        let big = |v: u32| v > 0o777_7777;
+        if big(i.uid) || big(i.gid) {
             let mut ext = Vec::new();
-            if grande(i.uid) {
+            if big(i.uid) {
                 ext.push(("uid", i.uid.to_string()));
             }
-            if grande(i.gid) {
+            if big(i.gid) {
                 ext.push(("gid", i.gid.to_string()));
             }
             self.0
@@ -94,68 +91,68 @@ impl Escritor {
         }
         h.set_uid(u64::from(i.uid.min(0o777_7777)));
         h.set_gid(u64::from(i.gid.min(0o777_7777)));
-        h.set_size(if i.tipo == ARQUIVO {
-            i.dados.len() as u64
+        h.set_size(if i.kind == FILE {
+            i.data.len() as u64
         } else {
             0
         });
-        match i.tipo {
-            LINK | HARDLINK => self.0.append_link(&mut h, &i.caminho, &i.alvo),
-            ARQUIVO => self.0.append_data(&mut h, &i.caminho, i.dados.as_slice()),
-            _ => self.0.append_data(&mut h, &i.caminho, std::io::empty()),
+        match i.kind {
+            LINK | HARDLINK => self.0.append_link(&mut h, &i.path, &i.target),
+            FILE => self.0.append_data(&mut h, &i.path, i.data.as_slice()),
+            _ => self.0.append_data(&mut h, &i.path, std::io::empty()),
         }
         .expect("escrever em memoria");
     }
 
     /// Fim do arquivo: dois blocos zerados.
-    pub fn fecha(self) -> Vec<u8> {
+    pub fn close(self) -> Vec<u8> {
         self.0.into_inner().expect("escrever em memoria")
     }
 }
 
 #[cfg(test)]
-mod testes {
+mod tests {
     use super::*;
 
-    fn item(caminho: &str, tipo: u8, mode: u32, dados: &[u8], alvo: &str) -> Item {
+    fn item(path: &str, kind: u8, mode: u32, data: &[u8], target: &str) -> Item {
         Item {
-            caminho: caminho.into(),
-            tipo,
+            path: path.into(),
+            kind,
             mode,
             uid: 1000,
             gid: 100,
-            alvo: alvo.into(),
-            dados: dados.to_vec(),
+            target: target.into(),
+            data: data.to_vec(),
         }
     }
 
-    fn monta(itens: &[Item]) -> Vec<u8> {
-        let mut e = Escritor::default();
-        for i in itens {
-            e.escreve(i);
+    fn mount(items: &[Item]) -> Vec<u8> {
+        let mut e = Writer::default();
+        for i in items {
+            e.write(i);
         }
-        e.fecha()
+        e.close()
     }
 
     #[test]
-    fn escreve_e_le_inclusive_nomes_longos() {
-        let longo = format!("{}/arquivo", "d".repeat(150));
-        let alvo_longo = "a".repeat(130);
-        let itens = vec![
+    fn writes_and_reads_including_long_names() {
+        let long = format!("{}/arquivo", "d".repeat(150));
+        let target_long = "a".repeat(130);
+        let items = vec![
             item("bin/", DIR, 0o755, b"", ""),
-            item("bin/app", ARQUIVO, 0o4755, &[7u8; 700], ""),
-            item("bin/vazio", ARQUIVO, 0o600, b"", ""),
+            item("bin/app", FILE, 0o4755, &[7u8; 700], ""),
+            item("bin/vazio", FILE, 0o600, b"", ""),
             item("bin/ln", LINK, 0o777, b"", "app"),
-            item(&longo, ARQUIVO, 0o644, b"x", ""),
-            item("bin/ln2", LINK, 0o777, b"", &alvo_longo),
+            item(&long, FILE, 0o644, b"x", ""),
+            item("bin/ln2", LINK, 0o777, b"", &target_long),
         ];
-        let mut t = monta(&itens);
+        let mut t = mount(&items);
         assert_eq!(t.len() % 512, 0);
-        assert_eq!(le(&t).unwrap(), itens);
+        assert_eq!(read(&t).unwrap(), items);
         // Igual de novo, byte a byte: o digest da camada é estável.
-        assert_eq!(t, monta(&itens));
+        assert_eq!(t, mount(&items));
         // Um bit trocado no cabeçalho quebra a soma.
         t[10] ^= 1;
-        assert!(le(&t).is_err());
+        assert!(read(&t).is_err());
     }
 }

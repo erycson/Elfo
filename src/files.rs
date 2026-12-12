@@ -4,32 +4,32 @@
 //! Arquivos são gravados no disco de verdade: a RAM só guarda o que o convidado mapeou.
 
 pub mod cache;
-mod disco;
-pub mod espera;
+mod disk;
 mod etc;
 pub mod fifo;
 pub mod inotify;
+pub mod locks;
 mod meta;
 pub mod netlink;
-mod objetos;
+mod objects;
 pub mod ops;
-pub mod passa;
-pub mod permissoes;
+pub mod overlay;
+pub mod permissions;
 mod pipe;
-pub mod sobre;
-pub mod soquete;
-pub mod travas;
+pub mod scm_rights;
+pub mod socket;
+pub mod wait;
 
-pub use meta::{Attr, Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Tempo};
-pub use objetos::Objeto;
-pub use pipe::cria_pipe;
+pub use meta::{Attr, Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Time};
+pub use objects::Object;
+pub use pipe::create_pipe;
 
-use crate::hostfs::Abre as OpenOptions;
+use crate::hostfs::Open as OpenOptions;
 use crate::procfs;
 pub use crate::ram::RamEntry;
-use crate::ram::{Cursor, Espaco, RamNode};
+use crate::ram::{Cursor, RamNode, Space};
 use crate::sys::errno::*;
-use crate::{sinais, threads};
+use crate::{signals, threads};
 use meta::{S_IFCHR, S_IFIFO};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -62,7 +62,7 @@ pub const DT_REG: u8 = 8;
 pub const DT_LNK: u8 = 10;
 
 /// Caracteres que o NTFS não aceita em nomes; no disco viram U+F000+c, como no WSL.
-const PROIBIDOS: &[char] = &['<', '>', ':', '"', '|', '?', '*', '\\'];
+const FORBIDDEN: &[char] = &['<', '>', ':', '"', '|', '?', '*', '\\'];
 
 /// Dispositivos de /dev que o loader simula.
 #[derive(Clone, Copy, PartialEq)]
@@ -73,7 +73,7 @@ pub enum Dev {
     Random,
 }
 
-const DISPOSITIVOS: &[(&str, Dev, u64)] = &[
+const DEVICES: &[(&str, Dev, u64)] = &[
     ("full", Dev::Full, 0x107),
     ("null", Dev::Null, 0x103),
     ("random", Dev::Random, 0x108),
@@ -82,27 +82,27 @@ const DISPOSITIVOS: &[(&str, Dev, u64)] = &[
 ];
 
 pub enum Fd {
-    /// Ponta de um pipe anônimo do NT. `sem_espera` (O_NONBLOCK) vale para as duplicatas.
+    /// Ponta de um pipe anônimo do NT. `without_wait` (O_NONBLOCK) vale para as duplicatas.
     Pipe {
         f: Arc<File>,
-        escrita: bool,
-        sem_espera: Arc<AtomicBool>,
+        write: bool,
+        without_wait: Arc<AtomicBool>,
         ino: u64,
     },
-    Soquete(Arc<soquete::Soquete>),
+    Socket(Arc<socket::Socket>),
     /// Conjunto de um epoll.
-    Epoll(espera::Conjunto),
+    Epoll(wait::Set),
     /// signalfd: máscara e O_NONBLOCK valem para as duplicatas.
-    Sinais(Arc<AtomicU64>, Arc<AtomicBool>),
+    Signals(Arc<AtomicU64>, Arc<AtomicBool>),
     /// eventfd, timerfd ou pidfd.
-    Objeto(Arc<Objeto>),
+    Object(Arc<Object>),
     Stdin,
     Stdout,
     Stderr,
     /// Arquivo do host.
     File {
         /// Antes de `f`: é solta enquanto o handle ainda vale.
-        marca: travas::Marca,
+        mark: locks::Mark,
         f: File,
         /// Caminho do convidado (normalizado) usado para /proc/<pid>/fd/N.
         name: String,
@@ -112,17 +112,17 @@ pub enum Fd {
     },
     /// Diretório: entradas (nome, d_type) listadas na abertura e posição do getdents64.
     Dir {
-        marca: travas::Marca,
+        mark: locks::Mark,
         entries: Vec<(String, u8)>,
         pos: usize,
         name: String,
     },
-    /// Arquivo em RAM (prefixo configurado em ELFO_TMPFS). `pos` e `marca` são compartilhados
+    /// Arquivo em RAM (prefixo configurado em ELFO_TMPFS). `pos` e `mark` são compartilhados
     /// entre duplicatas, como na descrição de arquivo aberto do Linux.
     Ram {
         node: Node,
         pos: Arc<Cursor>,
-        marca: travas::Marca,
+        mark: locks::Mark,
         readable: bool,
         writable: bool,
         append: bool,
@@ -150,7 +150,7 @@ struct Table {
     /// Prefixos do convidado (normalizados, ex.: "/tmp") servidos em RAM.
     tmpfs: Vec<String>,
     /// Temp FS, pela chave do caminho do convidado normalizado.
-    ram: Espaco,
+    ram: Space,
     cwd: String,
     /// Raiz do `chroot`, como caminho do convidado sem a barra final ("" = sem chroot). Os
     /// caminhos que circulam por dentro são sempre os completos; só o convidado os vê sem ela.
@@ -162,11 +162,14 @@ struct Table {
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
 
-fn nova_tabela(root: PathBuf, tmpfs: &[String]) -> Table {
+fn new_table(root: PathBuf, tmpfs: &[String]) -> Table {
     let tmpfs: Vec<String> = tmpfs.iter().filter_map(|p| norm(p)).collect();
-    let ram = Espaco::novo();
+    let ram = Space::new();
     for p in &tmpfs {
-        ram.insert(p.clone(), RamEntry::Dir(RamNode::novo(S_IFDIR | 0o1777)));
+        ram.insert(
+            p.clone(),
+            RamEntry::Dir(RamNode::with_mode(S_IFDIR | 0o1777)),
+        );
     }
     Table {
         root,
@@ -184,9 +187,9 @@ fn nova_tabela(root: PathBuf, tmpfs: &[String]) -> Table {
 pub fn init(root: PathBuf, tmpfs: &[String]) {
     // Com tudo em RAM não há arquivo do disco na raiz: nada de permissões a carregar.
     if !tmpfs.iter().any(|p| p == "/") {
-        permissoes::registra_raiz(&root);
+        permissions::register_root(&root);
     }
-    *TABLE.lock().expect("mutex de arquivos envenenado") = Some(nova_tabela(root, tmpfs));
+    *TABLE.lock().expect("mutex de arquivos envenenado") = Some(new_table(root, tmpfs));
 }
 
 /// Prefixos em RAM vindos de ELFO_TMPFS (separados por vírgula). Ausente = tudo no disco.
@@ -209,9 +212,9 @@ fn norm(guest: &str) -> Option<String> {
         match comp {
             "" | "." => {}
             ".." => return None,
-            nome => {
+            name => {
                 out.push('/');
-                out.push_str(nome);
+                out.push_str(name);
             }
         }
     }
@@ -223,13 +226,13 @@ fn norm(guest: &str) -> Option<String> {
 
 impl Table {
     /// O caminho como o convidado o vê: sem a raiz do `chroot`.
-    fn fora_da_raiz(&self, global: &str) -> String {
+    fn root_outside(&self, global: &str) -> String {
         if self.jail.is_empty() {
             return global.to_string();
         }
         match global.strip_prefix(self.jail.as_str()) {
             Some("") => "/".to_string(),
-            Some(resto) if resto.starts_with('/') => resto.to_string(),
+            Some(rest) if rest.starts_with('/') => rest.to_string(),
             // Fora da raiz (o diretório corrente de antes do chroot): como o Linux mostra.
             _ if global.starts_with('/') => format!("(unreachable){global}"),
             _ => global.to_string(),
@@ -241,7 +244,7 @@ impl Table {
 pub struct Volume {
     pub guest: String,
     pub host: PathBuf,
-    pub somente_leitura: bool,
+    pub only_read: bool,
     /// Cache de escrita do volume (extensão Elfo), se pedido.
     pub cache: Option<Arc<cache::Cache>>,
 }
@@ -250,7 +253,7 @@ static VOLUMES: std::sync::OnceLock<Vec<Volume>> = std::sync::OnceLock::new();
 
 /// Registra os volumes da execução. Cada ponto de montagem vira um diretório no espaço de
 /// nomes em RAM, para aparecer na listagem do pai. Só vale uma vez por processo.
-pub fn monta_volumes(volumes: Vec<Volume>) -> Result<(), String> {
+pub fn mount_volumes(volumes: Vec<Volume>) -> Result<(), String> {
     let mut vs = Vec::new();
     for v in volumes {
         let guest =
@@ -260,28 +263,30 @@ pub fn monta_volumes(volumes: Vec<Volume>) -> Result<(), String> {
         }
         crate::hostfs::create_dir_all(&v.host)
             .map_err(|e| format!("volume {guest}: {}: {e}", v.host.display()))?;
-        permissoes::registra_raiz(&v.host);
+        permissions::register_root(&v.host);
         with(|t| {
             let mut acc = String::new();
             for comp in guest.split('/').filter(|c| !c.is_empty()) {
                 acc.push('/');
                 acc.push_str(comp);
                 if !t.ram.contains_key(&acc) {
-                    t.ram
-                        .insert(acc.clone(), RamEntry::Dir(RamNode::novo(S_IFDIR | 0o755)));
+                    t.ram.insert(
+                        acc.clone(),
+                        RamEntry::Dir(RamNode::with_mode(S_IFDIR | 0o755)),
+                    );
                 }
             }
         });
         vs.push(Volume { guest, ..v });
     }
-    cache::registra(vs.iter().filter_map(|v| v.cache.clone()).collect());
+    cache::register(vs.iter().filter_map(|v| v.cache.clone()).collect());
     VOLUMES
         .set(vs)
         .map_err(|_| "volumes ja montados".to_string())
 }
 
 /// Volume que contém `guest` (o de caminho mais longo) e o resto do caminho dentro dele.
-fn volume_de(guest: &str) -> Option<(&'static Volume, String)> {
+fn volume_of(guest: &str) -> Option<(&'static Volume, String)> {
     let key = norm(guest)?;
     VOLUMES
         .get()?
@@ -297,13 +302,13 @@ fn volume_de(guest: &str) -> Option<(&'static Volume, String)> {
 
 /// O caminho está num volume montado como somente leitura?
 fn volume_ro(guest: &str) -> bool {
-    volume_de(guest).is_some_and(|(v, _)| v.somente_leitura)
+    volume_of(guest).is_some_and(|(v, _)| v.only_read)
 }
 
 /// Chave em RAM se `guest` está em um prefixo configurado; None se é do disco.
 fn ram_key(t: &Table, guest: &str) -> Option<String> {
     let key = norm(guest)?;
-    if volume_de(&key).is_some() {
+    if volume_of(&key).is_some() {
         return None;
     }
     let inside = t.tmpfs.iter().any(|pre| {
@@ -321,38 +326,38 @@ fn ram_is_dir(t: &Table, key: &str) -> bool {
 /// Entradas diretas de um diretório em RAM.
 fn ram_list(t: &Table, key: &str) -> Vec<(String, u8)> {
     let prefix = format!("{}/", key.trim_end_matches('/'));
-    let mut entries = pontos();
-    for k in t.ram.caminhos(&prefix) {
-        let nome = &k[prefix.len()..];
-        if nome.is_empty() || nome.contains('/') {
+    let mut entries = points();
+    for k in t.ram.paths(&prefix) {
+        let name = &k[prefix.len()..];
+        if name.is_empty() || name.contains('/') {
             continue;
         }
-        let tipo = match t.ram.get(&k) {
+        let kind = match t.ram.get(&k) {
             Some(RamEntry::File(_)) => DT_REG,
             Some(RamEntry::Dir(_)) => DT_DIR,
             Some(RamEntry::Link(..)) => DT_LNK,
             None => continue,
         };
-        entries.push((nome.to_string(), tipo));
+        entries.push((name.to_string(), kind));
     }
     entries
 }
 
-fn pontos() -> Vec<(String, u8)> {
+fn points() -> Vec<(String, u8)> {
     vec![(".".to_string(), DT_DIR), ("..".to_string(), DT_DIR)]
 }
 
 fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
     let mut g = TABLE.lock().expect("mutex de arquivos envenenado");
     let t = g.as_mut().expect("files::init nao foi chamado");
-    sobre::entrada(t);
+    overlay::input(t);
     f(t)
 }
 
-fn nome_host(nome: &str) -> String {
-    nome.chars()
+fn name_host(name: &str) -> String {
+    name.chars()
         .map(|c| {
-            if PROIBIDOS.contains(&c) {
+            if FORBIDDEN.contains(&c) {
                 char::from_u32(0xF000 + c as u32).unwrap_or(c)
             } else {
                 c
@@ -361,102 +366,102 @@ fn nome_host(nome: &str) -> String {
         .collect()
 }
 
-fn nome_do_host(nome: &str) -> String {
-    nome.chars()
+fn host_name(name: &str) -> String {
+    name.chars()
         .map(|c| {
-            let baixo = (c as u32).checked_sub(0xF000).and_then(char::from_u32);
-            baixo.filter(|b| PROIBIDOS.contains(b)).unwrap_or(c)
+            let low = (c as u32).checked_sub(0xF000).and_then(char::from_u32);
+            low.filter(|b| FORBIDDEN.contains(b)).unwrap_or(c)
         })
         .collect()
 }
 
 /// Converte um caminho do convidado, já sem "..", em caminho do Windows dentro da raiz.
 pub fn resolve(root: &Path, guest: &str) -> Result<PathBuf, i64> {
-    let out = match volume_de(guest) {
-        Some((v, resto)) => junta(v.host.clone(), &resto)?,
-        None => junta(root.to_path_buf(), guest)?,
+    let out = match volume_of(guest) {
+        Some((v, rest)) => join(v.host.clone(), &rest)?,
+        None => join(root.to_path_buf(), guest)?,
     };
     // O arquivo novo que só existe na RAM precisa estar no disco antes de olhar o caminho.
-    sobre::antes(&out)?;
+    overlay::before(&out)?;
     // O que o cache de volume ainda não gravou precisa estar no disco antes de olhar o caminho.
-    if let Err(c) = cache::antes_de_caminho(&out) {
+    if let Err(c) = cache::path_before(&out) {
         return Err(io_errno(&io::Error::from_raw_os_error(c)));
     }
     Ok(out)
 }
 
-fn junta(mut out: PathBuf, resto: &str) -> Result<PathBuf, i64> {
-    for comp in resto.split('/') {
+fn join(mut out: PathBuf, rest: &str) -> Result<PathBuf, i64> {
+    for comp in rest.split('/') {
         match comp {
             "" | "." => {}
             ".." => return Err(-EACCES),
-            nome => out.push(nome_host(nome)),
+            name => out.push(name_host(name)),
         }
     }
     Ok(out)
 }
 
 /// Cache de escrita do volume que contém o arquivo `guest`, com o caminho dele no host.
-fn cache_de(guest: &str) -> Option<(&'static Arc<cache::Cache>, PathBuf)> {
-    if !cache::ativo() {
+fn cache_of(guest: &str) -> Option<(&'static Arc<cache::Cache>, PathBuf)> {
+    if !cache::active() {
         return None;
     }
-    let (v, resto) = volume_de(guest)?;
+    let (v, rest) = volume_of(guest)?;
     let c = v.cache.as_ref()?;
-    Some((c, junta(v.host.clone(), &resto).ok()?))
+    Some((c, join(v.host.clone(), &rest).ok()?))
 }
 
 /// Grava pelo cache do volume, se o arquivo estiver num. `None`: grava direto.
-fn escreve_no_cache(
+fn write_in_cache(
     f: &File,
     guest: &str,
     append: bool,
     off: Option<u64>,
     data: &[u8],
 ) -> Option<io::Result<usize>> {
-    let (c, host) = cache_de(guest)?;
-    c.escreve(&host, f, append, off, data).transpose()
+    let (c, host) = cache_of(guest)?;
+    c.write(&host, f, append, off, data).transpose()
 }
 
 /// Antes de olhar os dados do arquivo `guest` no disco (leitura, tamanho, mapeamento...).
-fn cache_drena(guest: &str) -> Result<(), i64> {
-    match cache_de(guest) {
+fn cache_drain(guest: &str) -> Result<(), i64> {
+    match cache_of(guest) {
         Some((c, host)) => c
-            .antes_de(&host)
+            .before_of(&host)
             .map_err(|e| io_errno(&io::Error::from_raw_os_error(e))),
         None => Ok(()),
     }
 }
 
 /// O arquivo vai ser mapeado: dali em diante grava direto, para o mapeamento ver tudo.
-fn cache_solta(guest: &str) -> Result<(), i64> {
-    if let Some((c, host)) = cache_de(guest) {
-        c.solta(&host);
+fn cache_release(guest: &str) -> Result<(), i64> {
+    if let Some((c, host)) = cache_of(guest) {
+        c.release(&host);
     }
     Ok(())
 }
 
 /// Nome de um arquivo do host como o convidado o vê (desfaz a troca dos caracteres do Windows).
-pub fn nome_no_convidado(host: &str) -> String {
-    nome_do_host(host)
+pub fn name_in_guest(host: &str) -> String {
+    host_name(host)
 }
 
 /// Modo (com o tipo) e, se for link simbólico, o alvo de um caminho do host. Serve ao build.
-pub fn info_do_host(path: &Path) -> io::Result<(u32, Option<String>)> {
-    let st = disco::stat(path)?;
-    let alvo = if st.mode & S_IFMT == S_IFLNK {
-        Some(disco::le_link(path)?)
+pub fn host_info(path: &Path) -> io::Result<(u32, Option<String>)> {
+    let st = disk::stat(path)?;
+    let target = if st.mode & S_IFMT == S_IFLNK {
+        Some(disk::read_link(path)?)
     } else {
         None
     };
-    Ok((st.mode, alvo))
+    Ok((st.mode, target))
 }
 
 /// A camada em RAM inteira (menos /dev e /proc), para o `build` guardar o que um `RUN` fez.
-pub fn despeja() -> Vec<crate::imagem::No> {
+pub fn dump() -> Vec<crate::image::Node> {
     with(|t| {
-        let mut nos = Vec::new();
-        for c in t.ram.caminhos("/") {
+        let mut nodes = Vec::new();
+        for c in t.ram.paths("/") {
             if c == "/"
                 || c == "/dev"
                 || c == "/proc"
@@ -468,65 +473,65 @@ pub fn despeja() -> Vec<crate::imagem::No> {
             let Some(e) = t.ram.get(&c) else { continue };
             let no = e.no();
             let st = no.meta.stat(no.size());
-            let dados = match &e {
+            let data = match &e {
                 RamEntry::File(n) => {
                     let mut v = vec![0u8; n.size() as usize];
-                    let lido = n.read_at(0, &mut v);
-                    v.truncate(lido);
+                    let read = n.read_at(0, &mut v);
+                    v.truncate(read);
                     v
                 }
-                RamEntry::Link(_, alvo) => alvo.clone().into_bytes(),
+                RamEntry::Link(_, target) => target.clone().into_bytes(),
                 RamEntry::Dir(_) => Vec::new(),
             };
-            nos.push(crate::imagem::No {
-                caminho: c,
+            nodes.push(crate::image::Node {
+                path: c,
                 mode: st.mode,
                 uid: st.uid,
                 gid: st.gid,
-                dados,
+                data,
             });
         }
-        nos
+        nodes
     })
 }
 
 /// Põe uma entrada no espaço de nomes em RAM (a camada da imagem). Os pais já existem.
-pub fn semeia(
-    caminho: &str,
+pub fn seed(
+    path: &str,
     mode: u32,
     uid: u32,
     gid: u32,
-    dados: &[u8],
-    alvo: Option<&str>,
+    data: &[u8],
+    target: Option<&str>,
 ) -> Result<(), String> {
-    let key = norm(caminho).ok_or_else(|| format!("caminho invalido na imagem: {caminho}"))?;
-    let no = RamNode::novo(mode);
-    no.meta.muda(|a| {
+    let key = norm(path).ok_or_else(|| format!("caminho invalido na imagem: {path}"))?;
+    let no = RamNode::with_mode(mode);
+    no.meta.change(|a| {
         a.uid = uid;
         a.gid = gid;
     });
-    let entrada = match mode & S_IFMT {
+    let input = match mode & S_IFMT {
         S_IFDIR => RamEntry::Dir(no),
         S_IFLNK => {
-            let alvo = alvo.unwrap_or("");
-            no.define_alvo(alvo);
-            RamEntry::Link(no, alvo.to_string())
+            let target = target.unwrap_or("");
+            no.define_target(target);
+            RamEntry::Link(no, target.to_string())
         }
         _ => {
-            if !dados.is_empty() {
-                no.write_at(0, dados)
-                    .map_err(|e| format!("{caminho}: errno {}", -e))?;
+            if !data.is_empty() {
+                no.write_at(0, data)
+                    .map_err(|e| format!("{path}: errno {}", -e))?;
             }
             RamEntry::File(no)
         }
     };
-    with(|t| t.ram.insert(key, entrada));
+    with(|t| t.ram.insert(key, input));
     Ok(())
 }
 
 fn io_errno(e: &io::Error) -> i64 {
     // Códigos do Windows que `ErrorKind` não separa.
-    let codigo = match e.raw_os_error() {
+    let code = match e.raw_os_error() {
         Some(17) => Some(EXDEV),
         Some(32 | 33 | 1224) => Some(EBUSY),
         Some(39 | 112) => Some(ENOSPC),
@@ -539,7 +544,7 @@ fn io_errno(e: &io::Error) -> i64 {
         Some(1314) => Some(EPERM),
         _ => None,
     };
-    -codigo.unwrap_or(match e.kind() {
+    -code.unwrap_or(match e.kind() {
         io::ErrorKind::NotFound => ENOENT,
         io::ErrorKind::PermissionDenied => EACCES,
         io::ErrorKind::AlreadyExists => EEXIST,
@@ -568,41 +573,37 @@ pub fn ident(path: &Path) -> u64 {
 /// Metadados de /dev e dos dispositivos simulados.
 fn dev_stat(guest: &str) -> Option<Stat> {
     if guest == "/dev" {
-        return Some(Stat::simples(
-            S_IFDIR | 0o755,
-            4096,
-            ident(Path::new(guest)),
-        ));
+        return Some(Stat::simple(S_IFDIR | 0o755, 4096, ident(Path::new(guest))));
     }
-    let nome = guest.strip_prefix("/dev/")?;
-    let &(_, _, rdev) = DISPOSITIVOS.iter().find(|d| d.0 == nome)?;
-    let mut s = Stat::simples(S_IFCHR | 0o666, 0, ident(Path::new(guest)));
+    let name = guest.strip_prefix("/dev/")?;
+    let &(_, _, rdev) = DEVICES.iter().find(|d| d.0 == name)?;
+    let mut s = Stat::simple(S_IFCHR | 0o666, 0, ident(Path::new(guest)));
     s.rdev = rdev;
     Some(s)
 }
 
-fn abre_dispositivo(guest: &str, flags: u64) -> Option<i64> {
-    let entrada = if guest == "/dev" {
+fn open_device(guest: &str, flags: u64) -> Option<i64> {
+    let input = if guest == "/dev" {
         if flags & O_ACCMODE != 0 {
             return Some(-EISDIR);
         }
-        let mut entries = pontos();
-        entries.extend(DISPOSITIVOS.iter().map(|d| (d.0.to_string(), DT_CHR)));
+        let mut entries = points();
+        entries.extend(DEVICES.iter().map(|d| (d.0.to_string(), DT_CHR)));
         Fd::Dir {
-            marca: travas::Marca::nome(guest),
+            mark: locks::Mark::name(guest),
             entries,
             pos: 0,
             name: guest.to_string(),
         }
     } else {
-        let nome = guest.strip_prefix("/dev/")?;
-        match nome {
+        let name = guest.strip_prefix("/dev/")?;
+        match name {
             "stdin" => return Some(dup(0, 0)),
             "stdout" => return Some(dup(1, 0)),
             "stderr" => return Some(dup(2, 0)),
             _ => {}
         }
-        let &(_, dev, _) = DISPOSITIVOS.iter().find(|d| d.0 == nome)?;
+        let &(_, dev, _) = DEVICES.iter().find(|d| d.0 == name)?;
         if flags & O_DIRECTORY != 0 {
             return Some(-ENOTDIR);
         }
@@ -611,7 +612,7 @@ fn abre_dispositivo(guest: &str, flags: u64) -> Option<i64> {
             name: guest.to_string(),
         }
     };
-    Some(with(|t| install(&mut t.fds, entrada)))
+    Some(with(|t| install(&mut t.fds, input)))
 }
 
 /// true se `fd` é /dev/zero (mmap dele é memória anônima).
@@ -626,15 +627,15 @@ pub fn open(guest: &str, flags: u64) -> i64 {
 
 /// openat(dirfd, path, flags, mode).
 pub fn open_at(dirfd: u64, path: &str, flags: u64, mode: u32) -> i64 {
-    let exclusivo = flags & O_CREAT != 0 && flags & O_EXCL != 0;
-    let segue = flags & O_NOFOLLOW == 0 && !exclusivo;
-    let fd = ops::com_caminho(dirfd, path, segue, |g| match open_mode(g, flags, mode) {
+    let exclusive = flags & O_CREAT != 0 && flags & O_EXCL != 0;
+    let follow = flags & O_NOFOLLOW == 0 && !exclusive;
+    let fd = ops::with_path(dirfd, path, follow, |g| match open_mode(g, flags, mode) {
         r if r < 0 => Err(r),
         r => Ok(r),
     })
     .unwrap_or_else(|e| e);
     if fd >= 0 && flags & O_CLOEXEC != 0 {
-        marca_cloexec(fd as u64, true);
+        mark_cloexec(fd as u64, true);
     }
     fd
 }
@@ -642,32 +643,32 @@ pub fn open_at(dirfd: u64, path: &str, flags: u64, mode: u32) -> i64 {
 /// open de um caminho absoluto já resolvido: arquivo, diretório (só leitura), dispositivo ou
 /// arquivo de /proc.
 fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
-    if !inotify::ativo() {
-        return abre_caminho(guest, flags, mode);
+    if !inotify::active() {
+        return open_path(guest, flags, mode);
     }
-    let existia = flags & O_CREAT == 0 || ops::stat_guest(guest).is_ok();
-    let r = abre_caminho(guest, flags, mode);
+    let existed = flags & O_CREAT == 0 || ops::stat_guest(guest).is_ok();
+    let r = open_path(guest, flags, mode);
     if r >= 0 {
-        if !existia {
-            inotify::evento(inotify::IN_CREATE, guest, false);
+        if !existed {
+            inotify::event(inotify::IN_CREATE, guest, false);
         }
-        vigia_fd(r as u64, inotify::IN_OPEN);
+        watch_fd(r as u64, inotify::IN_OPEN);
     }
     r
 }
 
-fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
+fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
     if (flags & O_ACCMODE != 0 || flags & (O_CREAT | O_TRUNC) != 0) && volume_ro(guest) {
         return -EROFS;
     }
     if is_proc(guest) {
         return open_proc(guest, flags);
     }
-    if let Some(r) = abre_dispositivo(guest, flags) {
+    if let Some(r) = open_device(guest, flags) {
         return r;
     }
-    if !crate::cred::raiz()
-        && let Err(e) = crate::cred::abre(guest, flags, || ops::stat_guest(guest).ok())
+    if !crate::cred::root()
+        && let Err(e) = crate::cred::open(guest, flags, || ops::stat_guest(guest).ok())
     {
         return e;
     }
@@ -678,7 +679,7 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
         if let Some(key) = ram_key(t, guest) {
             return open_ram(t, &key, flags, perm, &mut fifo);
         }
-        if let Some(r) = sobre::abre(t, guest, flags, perm) {
+        if let Some(r) = overlay::open(t, guest, flags, perm) {
             return r;
         }
         let path = match resolve(&t.root, guest) {
@@ -686,27 +687,27 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
             Err(e) => return e,
         };
         // O link nativo do Windows seria seguido pela abertura; o Linux recusa com ELOOP.
-        if flags & O_NOFOLLOW != 0 && disco::stat(&path).is_ok_and(|s| s.mode & S_IFMT == S_IFLNK) {
+        if flags & O_NOFOLLOW != 0 && disk::stat(&path).is_ok_and(|s| s.mode & S_IFMT == S_IFLNK) {
             return -ELOOP;
         }
-        match abre_disco(&path, flags, perm) {
+        match open_disk(&path, flags, perm) {
             Ok(f) => {
                 if flags & O_DIRECTORY != 0 {
                     return -ENOTDIR;
                 }
                 let acc = flags & O_ACCMODE;
                 // Um handle só de escrita não deixa ler os atributos: aí se consulta pelo caminho.
-                if let Ok(st) = disco::stat_handle(&f).or_else(|_| disco::stat(&path))
+                if let Ok(st) = disk::stat_handle(&f).or_else(|_| disk::stat(&path))
                     && st.mode & S_IFMT == S_IFIFO
                 {
                     drop(f);
-                    return abre_fifo(t, st.ino, None, guest, flags, &mut fifo);
+                    return open_fifo(t, st.ino, None, guest, flags, &mut fifo);
                 }
-                let name = nome_guest(guest);
+                let name = name_guest(guest);
                 install(
                     &mut t.fds,
                     Fd::File {
-                        marca: travas::Marca::disco(&f),
+                        mark: locks::Mark::disk(&f),
                         f,
                         name,
                         append: flags & O_APPEND != 0,
@@ -717,7 +718,7 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
             }
             // Diretório não abre como arquivo no Windows: só se consulta is_dir após a falha,
             // para não pagar um stat extra em cada open de arquivo comum.
-            Err(_) if crate::hostfs::eh_dir(&path) => {
+            Err(_) if crate::hostfs::is_dir(&path) => {
                 if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
                     return -EISDIR;
                 }
@@ -725,10 +726,10 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
                     Ok(entries) => install(
                         &mut t.fds,
                         Fd::Dir {
-                            marca: travas::Marca::nome(&nome_guest(guest)),
+                            mark: locks::Mark::name(&name_guest(guest)),
                             entries,
                             pos: 0,
-                            name: nome_guest(guest),
+                            name: name_guest(guest),
                         },
                     ),
                     Err(e) => io_errno(&e),
@@ -739,19 +740,19 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
     });
     if let Some((o, gens)) = fifo
         && r >= 0
-        && let Err(e) = o.espera_encontro(gens)
+        && let Err(e) = o.wait_rendezvous(gens)
     {
         close(r as u64);
         return e;
     }
-    match etc::gerado(guest) {
+    match etc::generated(guest) {
         Some(data) if r == -crate::sys::errno::ENOENT && flags & O_ACCMODE == 0 => with(|t| {
             install(
                 &mut t.fds,
                 Fd::Mem {
                     data,
                     pos: 0,
-                    name: nome_guest(guest),
+                    name: name_guest(guest),
                 },
             )
         }),
@@ -760,15 +761,15 @@ fn abre_caminho(guest: &str, flags: u64, mode: u32) -> i64 {
 }
 
 /// Abre um arquivo do disco; o que for criado recebe o modo pedido.
-fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
+fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     let acc = flags & O_ACCMODE;
     if flags & O_CREAT != 0 {
-        match disco::cria_novo(path) {
+        match disk::create_new(path) {
             Ok(f) => {
-                let _ = if crate::cred::raiz() {
-                    disco::grava_modo(path, &f, S_IFREG | perm)
+                let _ = if crate::cred::root() {
+                    disk::write_mode(path, &f, S_IFREG | perm)
                 } else {
-                    disco::grava_atributos(
+                    disk::write_attributes(
                         path,
                         &f,
                         S_IFREG | perm,
@@ -786,7 +787,7 @@ fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     }
     if acc != 0 && flags & O_TRUNC != 0 && flags & O_APPEND != 0 {
         // A biblioteca padrão não aceita append com truncate numa só abertura.
-        crate::mm::com_disco_solto(|| OpenOptions::new().write(true).truncate(true).open(path))?;
+        crate::mm::with_disk_loose(|| OpenOptions::new().write(true).truncate(true).open(path))?;
     }
     let mut o = OpenOptions::new();
     o.read(acc != O_WRONLY);
@@ -797,29 +798,29 @@ fn abre_disco(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
             o.write(true).truncate(flags & O_TRUNC != 0);
         }
     }
-    crate::mm::com_disco_solto(|| o.open(path))
+    crate::mm::with_disk_loose(|| o.open(path))
 }
 
 /// Abertura de um caminho em RAM (ver `ram_key`).
 /// Instala o descritor de um FIFO; quem chama espera a outra ponta depois de soltar a tabela.
-fn abre_fifo(
+fn open_fifo(
     t: &mut Table,
-    chave: u64,
+    key: u64,
     no: Option<Node>,
-    nome: &str,
+    name: &str,
     flags: u64,
-    espera: &mut Option<(Arc<Objeto>, [u64; 2])>,
+    wait: &mut Option<(Arc<Object>, [u64; 2])>,
 ) -> i64 {
-    match Objeto::fifo(
-        chave,
+    match Object::fifo(
+        key,
         no,
-        nome.to_string(),
+        name.to_string(),
         flags & O_ACCMODE,
         flags & O_NONBLOCK != 0,
     ) {
         Ok((o, gens)) => {
-            *espera = Some((Arc::clone(&o), gens));
-            install(&mut t.fds, Fd::Objeto(o))
+            *wait = Some((Arc::clone(&o), gens));
+            install(&mut t.fds, Fd::Object(o))
         }
         Err(e) => e,
     }
@@ -830,7 +831,7 @@ fn open_ram(
     key: &str,
     flags: u64,
     perm: u32,
-    fifo: &mut Option<(Arc<Objeto>, [u64; 2])>,
+    fifo: &mut Option<(Arc<Object>, [u64; 2])>,
 ) -> i64 {
     let acc = flags & O_ACCMODE;
     let writing = acc != 0;
@@ -849,7 +850,7 @@ fn open_ram(
                     return install(
                         &mut t.fds,
                         Fd::Dir {
-                            marca: travas::Marca::nome(key),
+                            mark: locks::Mark::name(key),
                             entries,
                             pos: 0,
                             name: key.to_string(),
@@ -860,14 +861,14 @@ fn open_ram(
             }
         }
         None => {
-            if let Err(e) = ops::exige_pai(t, key) {
+            if let Err(e) = ops::require_parent(t, key) {
                 return e;
             }
             if flags & O_CREAT == 0 {
                 return -ENOENT;
             }
             let n: Node = RamNode::new();
-            n.meta.muda(|a| a.mode = S_IFREG | perm);
+            n.meta.change(|a| a.mode = S_IFREG | perm);
             t.ram
                 .insert(key.to_string(), RamEntry::File(Arc::clone(&n)));
             n
@@ -877,7 +878,7 @@ fn open_ram(
         return -ENOTDIR;
     }
     if node.meta.stat(0).mode & S_IFMT == S_IFIFO {
-        return abre_fifo(t, node.meta.ino, Some(Arc::clone(&node)), key, flags, fifo);
+        return open_fifo(t, node.meta.ino, Some(Arc::clone(&node)), key, flags, fifo);
     }
     if writing
         && flags & O_TRUNC != 0
@@ -888,7 +889,7 @@ fn open_ram(
     install(
         &mut t.fds,
         Fd::Ram {
-            marca: travas::Marca::ram(node.meta.ino),
+            mark: locks::Mark::ram(node.meta.ino),
             node,
             pos: Cursor::new(),
             readable: acc != O_WRONLY,
@@ -911,32 +912,32 @@ fn ram_read(node: &Node, pos: &Cursor, buf: &mut [u8]) -> i64 {
 /// pontos de montagem virtuais aparecem mesmo que não existam no disco.
 fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>> {
     // Os arquivos novos que só existem na RAM precisam aparecer.
-    sobre::antes_dir(path).map_err(|_| io::Error::other("camada sobreposta"))?;
+    overlay::before_dir(path).map_err(|_| io::Error::other("camada sobreposta"))?;
     let mut names = BTreeMap::new();
     for e in crate::hostfs::read_dir(path)? {
-        if cache::oculta(path, &e.nome.to_string_lossy()) {
+        if cache::hide(path, &e.name.to_string_lossy()) {
             continue;
         }
-        let tipo = if e.link {
+        let kind = if e.link {
             DT_LNK
         } else if e.dir {
             DT_DIR
         } else {
             DT_REG
         };
-        names.insert(nome_do_host(&e.nome.to_string_lossy()), tipo);
+        names.insert(host_name(&e.name.to_string_lossy()), kind);
     }
-    let pai = nome_guest(guest);
-    let montagens = t.tmpfs.iter().map(String::as_str).chain(["/dev", "/proc"]);
-    for m in montagens {
-        if let Some((dir, nome)) = m.rsplit_once('/')
-            && !nome.is_empty()
-            && (if dir.is_empty() { "/" } else { dir }) == pai
+    let parent = name_guest(guest);
+    let mounts = t.tmpfs.iter().map(String::as_str).chain(["/dev", "/proc"]);
+    for m in mounts {
+        if let Some((dir, name)) = m.rsplit_once('/')
+            && !name.is_empty()
+            && (if dir.is_empty() { "/" } else { dir }) == parent
         {
-            names.insert(nome.to_string(), DT_DIR);
+            names.insert(name.to_string(), DT_DIR);
         }
     }
-    let mut entries = pontos();
+    let mut entries = points();
     entries.extend(names);
     Ok(entries)
 }
@@ -960,7 +961,7 @@ pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
         Fd::Dir { entries, pos, .. } => {
             let mut off = 0usize;
             while *pos < entries.len() {
-                let (name, tipo) = &entries[*pos];
+                let (name, kind) = &entries[*pos];
                 let reclen = (19 + name.len() + 1 + 7) & !7;
                 if off + reclen > buf.len() {
                     // Nem o primeiro registro coube.
@@ -974,7 +975,7 @@ pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
                 rec[0..8].copy_from_slice(&((*pos + 1) as u64).to_le_bytes()); // d_ino
                 rec[8..16].copy_from_slice(&((*pos + 1) as i64).to_le_bytes()); // d_off
                 rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-                rec[18] = *tipo;
+                rec[18] = *kind;
                 rec[19..19 + name.len()].copy_from_slice(name.as_bytes());
                 off += reclen;
                 *pos += 1;
@@ -987,22 +988,22 @@ pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
 }
 
 /// Avisa o inotify de `bits` sobre o arquivo ou diretório aberto em `fd`.
-fn vigia_fd(fd: u64, bits: u32) {
-    if !inotify::ativo() {
+fn watch_fd(fd: u64, bits: u32) {
+    if !inotify::active() {
         return;
     }
-    let alvo = with_fd(fd, |e| match e {
+    let target = with_fd(fd, |e| match e {
         Fd::File { name, .. } | Fd::Ram { name, .. } => Some((name.clone(), false)),
         Fd::Dir { name, .. } => Some((name.clone(), true)),
         _ => None,
     });
-    if let Ok(Some((nome, dir))) = alvo {
-        inotify::evento(bits, &nome, dir);
+    if let Ok(Some((name, dir))) = target {
+        inotify::event(bits, &name, dir);
     }
 }
 
 pub fn close(fd: u64) -> i64 {
-    if inotify::ativo() {
+    if inotify::active() {
         let bits = with_fd(fd, |e| match e {
             Fd::File { writable, .. } | Fd::Ram { writable, .. } => Some(if *writable {
                 inotify::IN_CLOSE_WRITE
@@ -1013,14 +1014,14 @@ pub fn close(fd: u64) -> i64 {
             _ => None,
         });
         if let Ok(Some(bits)) = bits {
-            vigia_fd(fd, bits);
+            watch_fd(fd, bits);
         }
     }
     with(|t| match t.fds.get_mut(fd as usize) {
         Some(slot @ Some(_)) => {
             *slot = None;
             t.cloexec.remove(&(fd as usize));
-            espera::esquece(t, fd);
+            wait::forget(t, fd);
             0
         }
         _ => -EBADF,
@@ -1028,22 +1029,22 @@ pub fn close(fd: u64) -> i64 {
 }
 
 /// Conteúdo inteiro de um arquivo do convidado.
-pub fn le_tudo(dirfd: u64, path: &str) -> Result<Vec<u8>, i64> {
+pub fn read_everything(dirfd: u64, path: &str) -> Result<Vec<u8>, i64> {
     let fd = open_at(dirfd, path, 0, 0);
     if fd < 0 {
         return Err(fd);
     }
-    let mut tudo = Vec::new();
-    let mut bloco = vec![0; 1 << 20];
+    let mut everything = Vec::new();
+    let mut block = vec![0; 1 << 20];
     let r = loop {
-        match read(fd as u64, &mut bloco) {
+        match read(fd as u64, &mut block) {
             0 => break Ok(()),
             n if n < 0 => break Err(n),
-            n => tudo.extend_from_slice(&bloco[..n as usize]),
+            n => everything.extend_from_slice(&block[..n as usize]),
         }
     };
     close(fd as u64);
-    r.map(|()| tudo)
+    r.map(|()| everything)
 }
 
 /// FD_CLOEXEC do descritor.
@@ -1054,9 +1055,9 @@ pub fn cloexec(fd: u64) -> Result<bool, i64> {
     })
 }
 
-pub fn marca_cloexec(fd: u64, sim: bool) {
+pub fn mark_cloexec(fd: u64, yes: bool) {
     with(|t| {
-        if sim {
+        if yes {
             t.cloexec.insert(fd as usize);
         } else {
             t.cloexec.remove(&(fd as usize));
@@ -1065,7 +1066,7 @@ pub fn marca_cloexec(fd: u64, sim: bool) {
 }
 
 /// execve: fecha o que tem FD_CLOEXEC.
-pub fn fecha_no_exec() {
+pub fn close_in_exec() {
     with(|t| {
         for i in std::mem::take(&mut t.cloexec) {
             if let Some(slot) = t.fds.get_mut(i) {
@@ -1076,15 +1077,15 @@ pub fn fecha_no_exec() {
 }
 
 /// FIONREAD: bytes que uma leitura entrega sem esperar (pipes e sockets).
-pub fn disponivel(fd: u64) -> Result<u32, i64> {
-    if let Some(s) = soquete(fd) {
-        return s.disponivel();
+pub fn available(fd: u64) -> Result<u32, i64> {
+    if let Some(s) = socket(fd) {
+        return s.available();
     }
-    if let Some(n) = objeto(fd).and_then(|o| o.bytes_a_ler()) {
+    if let Some(n) = object(fd).and_then(|o| o.bytes_read()) {
         return Ok(n as u32);
     }
     with_fd(fd, |entry| match entry {
-        Fd::Pipe { f, .. } => Ok(pipe::disponivel(
+        Fd::Pipe { f, .. } => Ok(pipe::available(
             std::os::windows::io::AsRawHandle::as_raw_handle(&**f),
         )
         .unwrap_or(0)),
@@ -1095,15 +1096,15 @@ pub fn disponivel(fd: u64) -> Result<u32, i64> {
 /// F_SETFL: só O_APPEND e O_NONBLOCK mudam depois de aberto.
 pub fn setfl(fd: u64, flags: u64) -> i64 {
     with_fd(fd, |entry| match entry {
-        Fd::Pipe { sem_espera, .. } | Fd::Sinais(_, sem_espera) => {
-            sem_espera.store(flags & O_NONBLOCK != 0, Ordering::Relaxed);
+        Fd::Pipe { without_wait, .. } | Fd::Signals(_, without_wait) => {
+            without_wait.store(flags & O_NONBLOCK != 0, Ordering::Relaxed);
         }
-        Fd::Soquete(s) => s
-            .sem_espera
+        Fd::Socket(s) => s
+            .without_wait
             .store(flags & O_NONBLOCK != 0, Ordering::Relaxed),
         Fd::Ram { append, .. } => *append = flags & O_APPEND != 0,
-        Fd::Objeto(o) => o
-            .sem_espera
+        Fd::Object(o) => o
+            .without_wait
             .store(flags & O_NONBLOCK != 0, Ordering::Relaxed),
         _ => {}
     })
@@ -1119,18 +1120,18 @@ pub fn with_fd<T>(fd: u64, f: impl FnOnce(&mut Fd) -> T) -> Result<T, i64> {
 }
 
 /// O socket de `fd`, se for um. Quem o usa não segura a tabela de descritores enquanto espera.
-pub fn soquete(fd: u64) -> Option<Arc<soquete::Soquete>> {
+pub fn socket(fd: u64) -> Option<Arc<socket::Socket>> {
     with_fd(fd, |entry| match entry {
-        Fd::Soquete(s) => Some(Arc::clone(s)),
+        Fd::Socket(s) => Some(Arc::clone(s)),
         _ => None,
     })
     .ok()
     .flatten()
 }
 
-pub fn instala_soquete(s: Arc<soquete::Soquete>, cloexec: bool) -> i64 {
+pub fn install_socket(s: Arc<socket::Socket>, cloexec: bool) -> i64 {
     with(|t| {
-        let fd = install(&mut t.fds, Fd::Soquete(s));
+        let fd = install(&mut t.fds, Fd::Socket(s));
         if fd >= 0 {
             if cloexec {
                 t.cloexec.insert(fd as usize);
@@ -1143,35 +1144,35 @@ pub fn instala_soquete(s: Arc<soquete::Soquete>, cloexec: bool) -> i64 {
 }
 
 /// Na saída do processo: fecha os sockets, para o outro lado ver o fim e não uma queda.
-pub fn fecha_soquetes() {
-    passa::encerra();
+pub fn close_sockets() {
+    scm_rights::end();
     with(|t| {
         for slot in &mut t.fds {
-            if matches!(slot, Some(Fd::Soquete(_))) {
+            if matches!(slot, Some(Fd::Socket(_))) {
                 *slot = None;
             }
         }
     });
 }
 
-enum Ponta {
-    Entrada,
+enum End {
+    Input,
     /// Arquivo do pipe, ponta de escrita, O_NONBLOCK.
     Pipe(Arc<File>, bool, bool),
 }
 
-fn ponta_de_pipe(fd: u64) -> Option<Ponta> {
+fn pipe_end(fd: u64) -> Option<End> {
     with_fd(fd, |entry| match entry {
-        Fd::Stdin => Some(Ponta::Entrada),
+        Fd::Stdin => Some(End::Input),
         Fd::Pipe {
             f,
-            escrita,
-            sem_espera,
+            write,
+            without_wait,
             ..
-        } => Some(Ponta::Pipe(
+        } => Some(End::Pipe(
             Arc::clone(f),
-            *escrita,
-            sem_espera.load(Ordering::Relaxed),
+            *write,
+            without_wait.load(Ordering::Relaxed),
         )),
         _ => None,
     })
@@ -1181,17 +1182,17 @@ fn ponta_de_pipe(fd: u64) -> Option<Ponta> {
 
 /// No filho do fork só restam as referências da tabela: as que outras threads tinham em uso
 /// deixariam o pipe ou socket aberto para sempre.
-pub fn no_filho() {
-    fn acerta<T>(refs: Vec<&Arc<T>>) {
-        let mut vistas: Vec<*const T> = Vec::new();
+pub fn in_child() {
+    fn adjust<T>(refs: Vec<&Arc<T>>) {
+        let mut seen: Vec<*const T> = Vec::new();
         for r in &refs {
             let p = Arc::as_ptr(r);
-            if vistas.contains(&p) {
+            if seen.contains(&p) {
                 continue;
             }
-            vistas.push(p);
-            let na_tabela = refs.iter().filter(|x| Arc::as_ptr(x) == p).count();
-            for _ in na_tabela..Arc::strong_count(r) {
+            seen.push(p);
+            let in_table = refs.iter().filter(|x| Arc::as_ptr(x) == p).count();
+            for _ in in_table..Arc::strong_count(r) {
                 // SAFETY: referência de uma thread que não existe neste processo; as da
                 // tabela continuam contadas.
                 unsafe { Arc::decrement_strong_count(p) };
@@ -1203,21 +1204,21 @@ pub fn no_filho() {
             Some(Fd::Pipe { f, .. }) => Some(f),
             _ => None,
         });
-        acerta(pipes.collect());
-        let soquetes = t.fds.iter().filter_map(|e| match e {
-            Some(Fd::Soquete(s)) => Some(s),
+        adjust(pipes.collect());
+        let sockets = t.fds.iter().filter_map(|e| match e {
+            Some(Fd::Socket(s)) => Some(s),
             _ => None,
         });
-        acerta(soquetes.collect());
+        adjust(sockets.collect());
     });
 }
 
 /// `SCM_RIGHTS`: o próximo envio desta thread leva os descritores `fds`.
-pub fn anexa_descritores(fds: &[u64]) -> Result<(), i64> {
+pub fn attach_descriptors(fds: &[u64]) -> Result<(), i64> {
     with(|t| {
         // O outro processo só alcança o que está no disco.
-        sobre::tudo_na_tabela(t);
-        let entradas: Vec<&Fd> = fds
+        overlay::everything_in_table(t);
+        let inputs: Vec<&Fd> = fds
             .iter()
             .map(|&fd| {
                 t.fds
@@ -1226,51 +1227,51 @@ pub fn anexa_descritores(fds: &[u64]) -> Result<(), i64> {
                     .ok_or(-EBADF)
             })
             .collect::<Result<_, _>>()?;
-        passa::anexa(passa::empacota(&entradas)?);
+        scm_rights::attach(scm_rights::pack(&inputs)?);
         Ok(())
     })
 }
 
-/// Instala o que as leituras desta thread alcançaram, até `cabem` descritores; o resto é fechado,
+/// Instala o que as leituras desta thread alcançaram, até `fit` descritores; o resto é fechado,
 /// como no Linux. Devolve os números e se algum ficou de fora.
-pub fn instala_recebidos(cabem: usize, cloexec: bool) -> (Vec<u64>, bool) {
-    let mut novos = Vec::new();
-    let mut cortado = false;
-    for entry in passa::colhe() {
-        let fd = if novos.len() < cabem {
-            instala_com(entry, cloexec)
+pub fn install_received(fit: usize, cloexec: bool) -> (Vec<u64>, bool) {
+    let mut new = Vec::new();
+    let mut cut = false;
+    for entry in scm_rights::collect() {
+        let fd = if new.len() < fit {
+            install_with(entry, cloexec)
         } else {
             drop(entry);
             -1
         };
         match u64::try_from(fd) {
-            Ok(fd) => novos.push(fd),
-            Err(_) => cortado = true,
+            Ok(fd) => new.push(fd),
+            Err(_) => cut = true,
         }
     }
-    (novos, cortado)
+    (new, cut)
 }
 
 /// Uma leitura sem lugar para descritores fecha os que vieram.
-pub fn descarta_recebidos() {
-    drop(passa::colhe());
+pub fn discard_received() {
+    drop(scm_rights::collect());
 }
 
 /// O eventfd, timerfd ou pidfd de `fd`, se for um.
-pub fn objeto(fd: u64) -> Option<Arc<Objeto>> {
+pub fn object(fd: u64) -> Option<Arc<Object>> {
     with_fd(fd, |e| match e {
-        Fd::Objeto(o) => Some(Arc::clone(o)),
+        Fd::Object(o) => Some(Arc::clone(o)),
         _ => None,
     })
     .ok()
     .flatten()
 }
 
-pub fn instala_objeto(o: Arc<Objeto>, cloexec: bool) -> i64 {
-    instala_com(Fd::Objeto(o), cloexec)
+pub fn install_object(o: Arc<Object>, cloexec: bool) -> i64 {
+    install_with(Fd::Object(o), cloexec)
 }
 
-fn instala_com(entry: Fd, cloexec: bool) -> i64 {
+fn install_with(entry: Fd, cloexec: bool) -> i64 {
     with(|t| {
         let fd = install(&mut t.fds, entry);
         if fd >= 0 {
@@ -1285,58 +1286,58 @@ fn instala_com(entry: Fd, cloexec: bool) -> i64 {
 }
 
 /// memfd_create: um arquivo em RAM sem nome.
-pub fn memfd(nome: &str, cloexec: bool, selavel: bool) -> i64 {
+pub fn memfd(name: &str, cloexec: bool, sealable: bool) -> i64 {
     let node = RamNode::new();
-    node.meta.muda(|a| a.mode = S_IFREG | 0o777);
-    if selavel {
-        node.define_selos(0);
+    node.meta.change(|a| a.mode = S_IFREG | 0o777);
+    if sealable {
+        node.define_seals(0);
     }
     let entry = Fd::Ram {
-        marca: travas::Marca::ram(node.meta.ino),
+        mark: locks::Mark::ram(node.meta.ino),
         node,
         pos: Cursor::new(),
         readable: true,
         writable: true,
         append: false,
-        name: format!("/memfd:{nome} (deleted)"),
+        name: format!("/memfd:{name} (deleted)"),
     };
-    instala_com(entry, cloexec)
+    install_with(entry, cloexec)
 }
 
 /// fcntl F_ADD_SEALS e F_GET_SEALS: só em arquivo em RAM.
-pub fn selos(fd: u64, novos: Option<u64>) -> i64 {
-    const SELAR: u32 = 1;
+pub fn seals(fd: u64, new: Option<u64>) -> i64 {
+    const SEAL: u32 = 1;
     with_fd(fd, |e| {
         let Fd::Ram { node, writable, .. } = e else {
             return -EINVAL;
         };
-        let atuais = node.selos();
-        let Some(novos) = novos else {
-            return i64::from(atuais);
+        let current = node.seals();
+        let Some(new) = new else {
+            return i64::from(current);
         };
-        if novos & !0x1f != 0 {
+        if new & !0x1f != 0 {
             return -EINVAL;
         }
-        if !*writable || atuais & SELAR != 0 {
+        if !*writable || current & SEAL != 0 {
             return -EPERM;
         }
-        node.define_selos(atuais | novos as u32);
+        node.define_seals(current | new as u32);
         0
     })
     .unwrap_or_else(|e| e)
 }
 
 /// signalfd/signalfd4(fd, máscara, flags): `fd` -1 cria, senão troca a máscara.
-pub fn signalfd(fd: u64, mascara: u64, flags: u64) -> i64 {
+pub fn signalfd(fd: u64, mask: u64, flags: u64) -> i64 {
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return -EINVAL;
     }
     // SAFETY: sigset_t de 8 bytes do convidado.
-    let m = unsafe { crate::mem::read(mascara, 8) };
+    let m = unsafe { crate::mem::read(mask, 8) };
     if fd as i32 != -1 {
         return with_fd(fd, |e| match e {
-            Fd::Sinais(atual, _) => {
-                atual.store(m, Ordering::Relaxed);
+            Fd::Signals(current, _) => {
+                current.store(m, Ordering::Relaxed);
                 fd as i64
             }
             _ => -EINVAL,
@@ -1344,11 +1345,11 @@ pub fn signalfd(fd: u64, mascara: u64, flags: u64) -> i64 {
         .unwrap_or_else(|e| e);
     }
     with(|t| {
-        let novo = Fd::Sinais(
+        let new = Fd::Signals(
             Arc::new(AtomicU64::new(m)),
             Arc::new(AtomicBool::new(flags & O_NONBLOCK != 0)),
         );
-        let fd = install(&mut t.fds, novo);
+        let fd = install(&mut t.fds, new);
         if fd >= 0 {
             if flags & O_CLOEXEC != 0 {
                 t.cloexec.insert(fd as usize);
@@ -1361,80 +1362,80 @@ pub fn signalfd(fd: u64, mascara: u64, flags: u64) -> i64 {
 }
 
 /// Um struct signalfd_siginfo (128 bytes) por sinal pendente; sem nenhum, espera.
-fn le_sinais(mascara: &AtomicU64, sem_espera: bool, buf: &mut [u8]) -> i64 {
+fn read_signals(mask: &AtomicU64, without_wait: bool, buf: &mut [u8]) -> i64 {
     if buf.len() < 128 {
         return -EINVAL;
     }
     loop {
         let mut n = 0;
         while n + 128 <= buf.len() {
-            let Some(i) = sinais::consome(mascara.load(Ordering::Relaxed)) else {
+            let Some(i) = signals::consume(mask.load(Ordering::Relaxed)) else {
                 break;
             };
-            registro(&i, &mut buf[n..n + 128]);
+            registry(&i, &mut buf[n..n + 128]);
             n += 128;
         }
         if n > 0 {
             return n as i64;
         }
-        if sem_espera {
+        if without_wait {
             return -EAGAIN;
         }
-        if sinais::entrega() || threads::morrendo() {
+        if signals::delivery() || threads::dying() {
             return -ERESTART;
         }
-        sinais::dorme(Duration::from_millis(100));
+        signals::sleep(Duration::from_millis(100));
     }
 }
 
-fn registro(i: &sinais::Info, r: &mut [u8]) {
+fn registry(i: &signals::Info, r: &mut [u8]) {
     const SI_TIMER: i32 = -2;
     r.fill(0);
-    let mut poe = |off: usize, v: &[u8]| r[off..off + v.len()].copy_from_slice(v);
-    poe(0, &i.sinal.to_le_bytes());
-    poe(8, &i.codigo.to_le_bytes());
-    if i.codigo == SI_TIMER {
-        poe(24, &i.pid.to_le_bytes());
+    let mut put = |off: usize, v: &[u8]| r[off..off + v.len()].copy_from_slice(v);
+    put(0, &i.signal.to_le_bytes());
+    put(8, &i.code.to_le_bytes());
+    if i.code == SI_TIMER {
+        put(24, &i.pid.to_le_bytes());
     } else {
-        poe(12, &crate::arvore::virt(i.pid).to_le_bytes());
+        put(12, &crate::tree::virt(i.pid).to_le_bytes());
     }
-    if i.sinal == sinais::SIGCHLD {
-        poe(40, &(i.valor as i32).to_le_bytes());
+    if i.signal == signals::SIGCHLD {
+        put(40, &(i.value as i32).to_le_bytes());
     } else {
-        poe(44, &(i.valor as u32).to_le_bytes());
-        poe(48, &i.valor.to_le_bytes());
+        put(44, &(i.value as u32).to_le_bytes());
+        put(48, &i.value.to_le_bytes());
     }
 }
 
 /// read(fd, buf, n).
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
-    let r = le_fd(fd, buf);
+    let r = read_fd(fd, buf);
     if r > 0 {
-        vigia_fd(fd, inotify::IN_ACCESS);
+        watch_fd(fd, inotify::IN_ACCESS);
     }
     r
 }
 
-fn le_fd(fd: u64, buf: &mut [u8]) -> i64 {
-    let sinais_de = with_fd(fd, |e| match e {
-        Fd::Sinais(m, n) => Some((Arc::clone(m), n.load(Ordering::Relaxed))),
+fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
+    let signals_of = with_fd(fd, |e| match e {
+        Fd::Signals(m, n) => Some((Arc::clone(m), n.load(Ordering::Relaxed))),
         _ => None,
     });
-    if let Ok(Some((m, sem_espera))) = sinais_de {
-        return le_sinais(&m, sem_espera, buf);
+    if let Ok(Some((m, without_wait))) = signals_of {
+        return read_signals(&m, without_wait, buf);
     }
-    if let Some(o) = objeto(fd) {
-        return o.le(buf);
+    if let Some(o) = object(fd) {
+        return o.read(buf);
     }
-    if let Some(s) = soquete(fd) {
+    if let Some(s) = socket(fd) {
         let r = s.recv(buf, 0);
-        descarta_recebidos();
+        discard_received();
         return r.map_or_else(|e| e, |r| r.0 as i64);
     }
     // Pipes e a entrada do host podem esperar: sem a tabela travada.
-    match ponta_de_pipe(fd) {
-        Some(Ponta::Entrada) => return pipe::le_entrada(buf),
-        Some(Ponta::Pipe(f, false, sem_espera)) => return pipe::le(&f, sem_espera, buf),
+    match pipe_end(fd) {
+        Some(End::Input) => return pipe::read_input(buf),
+        Some(End::Pipe(f, false, without_wait)) => return pipe::read(&f, without_wait, buf),
         _ => {}
     }
     with_fd(fd, |entry| match entry {
@@ -1443,7 +1444,7 @@ fn le_fd(fd: u64, buf: &mut [u8]) -> i64 {
             name,
             readable: true,
             ..
-        } => match cache_drena(name) {
+        } => match cache_drain(name) {
             Err(e) => e,
             Ok(()) => f.read(buf).map_or_else(|e| io_errno(&e), |n| n as i64),
         },
@@ -1459,23 +1460,23 @@ fn le_fd(fd: u64, buf: &mut [u8]) -> i64 {
             readable: true,
             ..
         } => ram_read(node, pos, buf),
-        Fd::Dev { dev, .. } => le_dispositivo(*dev, buf) as i64,
+        Fd::Dev { dev, .. } => read_device(*dev, buf) as i64,
         Fd::Dir { .. } => -EISDIR,
         _ => -EBADF,
     })
     .unwrap_or_else(|e| e)
 }
 
-fn le_dispositivo(dev: Dev, buf: &mut [u8]) -> usize {
+fn read_device(dev: Dev, buf: &mut [u8]) -> usize {
     match dev {
         Dev::Null => return 0,
         Dev::Zero | Dev::Full => buf.fill(0),
-        Dev::Random => crate::sys::aleatorio(buf),
+        Dev::Random => crate::sys::random(buf),
     }
     buf.len()
 }
 
-fn escreve_dispositivo(dev: Dev, len: usize) -> Result<usize, i64> {
+fn write_device(dev: Dev, len: usize) -> Result<usize, i64> {
     if dev == Dev::Full {
         Err(-ENOSPC)
     } else {
@@ -1485,22 +1486,22 @@ fn escreve_dispositivo(dev: Dev, len: usize) -> Result<usize, i64> {
 
 /// write(fd, data) para arquivos (stdout/stderr são tratados em sys::io).
 pub fn write(fd: u64, data: &[u8]) -> i64 {
-    let r = escreve_fd(fd, data);
+    let r = write_fd(fd, data);
     if r > 0 {
-        vigia_fd(fd, inotify::IN_MODIFY);
+        watch_fd(fd, inotify::IN_MODIFY);
     }
     r
 }
 
-fn escreve_fd(fd: u64, data: &[u8]) -> i64 {
-    if let Some(o) = objeto(fd) {
-        return o.escreve(data);
+fn write_fd(fd: u64, data: &[u8]) -> i64 {
+    if let Some(o) = object(fd) {
+        return o.write(data);
     }
-    if let Some(s) = soquete(fd) {
+    if let Some(s) = socket(fd) {
         return s.send(data, 0, None).map_or_else(|e| e, |n| n as i64);
     }
-    if let Some(Ponta::Pipe(f, true, _)) = ponta_de_pipe(fd) {
-        return pipe::escreve(&f, data);
+    if let Some(End::Pipe(f, true, _)) = pipe_end(fd) {
+        return pipe::write(&f, data);
     }
     with_fd(fd, |entry| match entry {
         Fd::File {
@@ -1509,7 +1510,7 @@ fn escreve_fd(fd: u64, data: &[u8]) -> i64 {
             append,
             writable: true,
             ..
-        } => match escreve_no_cache(f, name, *append, None, data) {
+        } => match write_in_cache(f, name, *append, None, data) {
             Some(r) => r.map_or_else(|e| io_errno(&e), |n| n as i64),
             None => f.write(data).map_or_else(|e| io_errno(&e), |n| n as i64),
         },
@@ -1531,9 +1532,7 @@ fn escreve_fd(fd: u64, data: &[u8]) -> i64 {
             *p += n as u64;
             n as i64
         }
-        Fd::Dev { dev, .. } => {
-            escreve_dispositivo(*dev, data.len()).map_or_else(|e| e, |n| n as i64)
-        }
+        Fd::Dev { dev, .. } => write_device(*dev, data.len()).map_or_else(|e| e, |n| n as i64),
         _ => -EBADF,
     })
     .unwrap_or_else(|e| e)
@@ -1543,7 +1542,7 @@ fn escreve_fd(fd: u64, data: &[u8]) -> i64 {
 pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     let r = pwrite_fd(fd, off, data);
     if matches!(r, Ok(n) if n > 0) {
-        vigia_fd(fd, inotify::IN_MODIFY);
+        watch_fd(fd, inotify::IN_MODIFY);
     }
     r
 }
@@ -1557,7 +1556,7 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
             append,
             ..
         } => {
-            if let Some(r) = escreve_no_cache(f, name, *append, (!*append).then_some(off), data) {
+            if let Some(r) = write_in_cache(f, name, *append, (!*append).then_some(off), data) {
                 return r.map_err(|e| io_errno(&e));
             }
             // No Linux, pwrite com O_APPEND acrescenta no fim.
@@ -1565,9 +1564,9 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
                 f.write(data).map_err(|e| io_errno(&e))
             } else {
                 // seek_write move o cursor do arquivo; o pwrite não pode mover.
-                let antes = f.stream_position().map_err(|e| io_errno(&e))?;
+                let before = f.stream_position().map_err(|e| io_errno(&e))?;
                 let n = f.seek_write(data, off).map_err(|e| io_errno(&e))?;
-                f.seek(SeekFrom::Start(antes)).map_err(|e| io_errno(&e))?;
+                f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
                 Ok(n)
             }
         }
@@ -1576,22 +1575,22 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
             writable: true,
             ..
         } => node.write_at(off, data),
-        Fd::Dev { dev, .. } => escreve_dispositivo(*dev, data.len()),
+        Fd::Dev { dev, .. } => write_device(*dev, data.len()),
         _ => Err(-EBADF),
     })?
 }
 
 /// ftruncate: redimensiona um arquivo aberto para gravação.
 pub fn truncate(fd: u64, len: u64) -> i64 {
-    let r = trunca_fd(fd, len);
+    let r = truncate_fd(fd, len);
     if r == 0 {
-        vigia_fd(fd, inotify::IN_MODIFY);
+        watch_fd(fd, inotify::IN_MODIFY);
     }
     r
 }
 
-fn trunca_fd(fd: u64, len: u64) -> i64 {
-    let raiz = with(|t| t.root.clone());
+fn truncate_fd(fd: u64, len: u64) -> i64 {
+    let root = with(|t| t.root.clone());
     with_fd(fd, |entry| match entry {
         Fd::File {
             f,
@@ -1600,17 +1599,17 @@ fn trunca_fd(fd: u64, len: u64) -> i64 {
             append,
             ..
         } => {
-            if let Err(e) = cache_drena(name) {
+            if let Err(e) = cache_drain(name) {
                 return e;
             }
             // O handle de append não tem acesso para mudar o tamanho.
             let r = if *append {
-                resolve(&raiz, name)
+                resolve(&root, name)
                     .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
                     .and_then(|p| OpenOptions::new().write(true).open(p))
-                    .and_then(|f| crate::mm::com_disco_solto(|| f.set_len(len)))
+                    .and_then(|f| crate::mm::with_disk_loose(|| f.set_len(len)))
             } else {
-                crate::mm::com_disco_solto(|| f.set_len(len))
+                crate::mm::with_disk_loose(|| f.set_len(len))
             };
             r.map_or_else(|e| io_errno(&e), |()| 0)
         }
@@ -1627,7 +1626,7 @@ fn trunca_fd(fd: u64, len: u64) -> i64 {
 /// fsync/fdatasync.
 pub fn fsync(fd: u64) -> i64 {
     // Arquivo novo ainda só na RAM: o fsync é o pedido para gravá-lo.
-    if let Err(e) = sobre::garante(fd) {
+    if let Err(e) = overlay::ensure(fd) {
         return e;
     }
     with_fd(fd, |entry| match entry {
@@ -1636,7 +1635,7 @@ pub fn fsync(fd: u64) -> i64 {
             name,
             writable: true,
             ..
-        } => match cache_drena(name) {
+        } => match cache_drain(name) {
             Err(e) => e,
             Ok(()) => f.sync_all().map_or_else(|e| io_errno(&e), |()| 0),
         },
@@ -1657,22 +1656,22 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
     if (off as i64) < 0 || (len as i64) <= 0 {
         return -EINVAL;
     }
-    let fura = mode == FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE;
-    if !(fura || mode == 0 || mode == FALLOC_KEEP_SIZE) {
+    let punch = mode == FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE;
+    if !(punch || mode == 0 || mode == FALLOC_KEEP_SIZE) {
         return -EOPNOTSUPP;
     }
-    let fim = off.saturating_add(len);
-    let raiz = with(|t| t.root.clone());
+    let end = off.saturating_add(len);
+    let root = with(|t| t.root.clone());
     with_fd(fd, |entry| match entry {
         Fd::Ram {
             node,
             writable: true,
             ..
         } => {
-            let r = if fura {
-                node.fura(off, len)
-            } else if mode == 0 && fim > node.size() {
-                node.set_len(fim)
+            let r = if punch {
+                node.punch(off, len)
+            } else if mode == 0 && end > node.size() {
+                node.set_len(end)
             } else {
                 Ok(())
             };
@@ -1683,18 +1682,18 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
             name,
             writable: true,
             ..
-        } if fura => resolve(&raiz, name)
+        } if punch => resolve(&root, name)
             .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
-            .and_then(|p| crate::mm::com_disco_solto(|| disco::fura(&p, off, len)))
+            .and_then(|p| crate::mm::with_disk_loose(|| disk::punch(&p, off, len)))
             .map_or_else(|e| io_errno(&e), |()| 0),
         Fd::File {
             f,
             name,
             writable: true,
             ..
-        } => match cache_drena(name).and_then(|()| f.metadata().map_err(|e| io_errno(&e))) {
-            Ok(m) if mode == 0 && fim > m.len() => {
-                f.set_len(fim).map_or_else(|e| io_errno(&e), |()| 0)
+        } => match cache_drain(name).and_then(|()| f.metadata().map_err(|e| io_errno(&e))) {
+            Ok(m) if mode == 0 && end > m.len() => {
+                f.set_len(end).map_or_else(|e| io_errno(&e), |()| 0)
             }
             Ok(_) => 0,
             Err(e) => e,
@@ -1705,21 +1704,21 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
 }
 
 /// Nome do convidado normalizado (sem "." nem barras repetidas), para /proc/<pid>/fd.
-fn nome_guest(guest: &str) -> String {
+fn name_guest(guest: &str) -> String {
     norm(guest).unwrap_or_else(|| guest.to_string())
 }
 
 /// Nome do convidado de um descritor aberto (o que readlink de /proc/<pid>/fd/N mostra).
-fn nome_de(e: &Fd) -> String {
+fn name_of(e: &Fd) -> String {
     match e {
         Fd::Stdin => "/dev/stdin".into(),
         Fd::Stdout => "/dev/stdout".into(),
         Fd::Stderr => "/dev/stderr".into(),
         Fd::Pipe { ino, .. } => format!("pipe:[{ino}]"),
         Fd::Epoll(_) => "anon_inode:[eventpoll]".into(),
-        Fd::Sinais(..) => "anon_inode:[signalfd]".into(),
-        Fd::Objeto(o) => o.nome(),
-        Fd::Soquete(s) => format!("socket:[{}]", s.ino),
+        Fd::Signals(..) => "anon_inode:[signalfd]".into(),
+        Fd::Object(o) => o.name(),
+        Fd::Socket(s) => format!("socket:[{}]", s.ino),
         Fd::File { name, .. }
         | Fd::Dir { name, .. }
         | Fd::Ram { name, .. }
@@ -1731,7 +1730,7 @@ fn nome_de(e: &Fd) -> String {
 /// Nome do convidado do descritor `n`; None se ele não estiver aberto.
 pub fn fd_guest_name(n: u64) -> Option<String> {
     with(|t| match t.fds.get(n as usize) {
-        Some(Some(e)) => Some(t.fora_da_raiz(&nome_de(e))),
+        Some(Some(e)) => Some(t.root_outside(&name_of(e))),
         _ => None,
     })
 }
@@ -1763,7 +1762,7 @@ fn stat_proc(guest: &str) -> Result<Stat, i64> {
     let ino = ident(Path::new(guest));
     let proc = |mode, size| Stat {
         dev: meta::DEV_PROC,
-        ..Stat::simples(mode, size, ino)
+        ..Stat::simple(mode, size, ino)
     };
     match procfs::lookup(guest) {
         Some(procfs::Entry::File(d)) => {
@@ -1776,7 +1775,7 @@ fn stat_proc(guest: &str) -> Result<Stat, i64> {
             Ok(proc(S_IFREG | perm, d.len() as u64))
         }
         Some(procfs::Entry::Dir(_)) => Ok(proc(S_IFDIR | 0o555, 0)),
-        Some(procfs::Entry::Link(alvo)) if !is_proc(&alvo) => ops::stat_guest(&alvo),
+        Some(procfs::Entry::Link(target)) if !is_proc(&target) => ops::stat_guest(&target),
         Some(procfs::Entry::Fd(n)) => fstat(n),
         _ => Err(-ENOENT),
     }
@@ -1785,22 +1784,13 @@ fn stat_proc(guest: &str) -> Result<Stat, i64> {
 /// Abertura de um nó de /proc: arquivo gerado, diretório, alvo de link ou duplicata de
 /// /proc/<pid>/fd/N (o mesmo objeto do descritor original, como no Linux).
 fn open_proc(guest: &str, flags: u64) -> i64 {
-    let nome = nome_guest(guest);
+    let name = name_guest(guest);
     match procfs::lookup(guest) {
         Some(procfs::Entry::File(data)) => {
             if flags & O_ACCMODE != 0 {
                 return -EACCES;
             }
-            with(|t| {
-                install(
-                    &mut t.fds,
-                    Fd::Mem {
-                        data,
-                        pos: 0,
-                        name: nome,
-                    },
-                )
-            })
+            with(|t| install(&mut t.fds, Fd::Mem { data, pos: 0, name }))
         }
         Some(procfs::Entry::Dir(entries)) => {
             if flags & O_ACCMODE != 0 {
@@ -1810,24 +1800,24 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
                 install(
                     &mut t.fds,
                     Fd::Dir {
-                        marca: travas::Marca::nome(&nome),
+                        mark: locks::Mark::name(&name),
                         entries,
                         pos: 0,
-                        name: nome,
+                        name,
                     },
                 )
             })
         }
-        Some(procfs::Entry::Link(alvo)) if !is_proc(&alvo) => open(&alvo, flags),
+        Some(procfs::Entry::Link(target)) if !is_proc(&target) => open(&target, flags),
         Some(procfs::Entry::Fd(n)) => with(|t| {
-            let copia = match t.fds.get(n as usize) {
+            let copy = match t.fds.get(n as usize) {
                 Some(Some(e)) => match clone_entry(e) {
                     Ok(c) => c,
                     Err(err) => return io_errno(&err),
                 },
                 _ => return -EBADF,
             };
-            install(&mut t.fds, copia)
+            install(&mut t.fds, copy)
         }),
         _ => -ENOENT,
     }
@@ -1835,92 +1825,90 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
 
 /// fstat: metadados de um descritor.
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
-    enum Onde {
-        Pronto(Stat),
-        Caminho(String),
-        Erro(i64),
+    enum Where {
+        Ready(Stat),
+        Path(String),
+        Error(i64),
     }
-    let onde = with_fd(fd, |entry| match entry {
+    let location = with_fd(fd, |entry| match entry {
         // Arquivo aberto só para escrita pode não permitir a consulta pelo próprio handle.
-        Fd::File { f, name, .. } => match cache_drena(name) {
-            Err(e) => Onde::Erro(e),
-            Ok(()) => {
-                disco::stat_handle(f).map_or_else(|_| Onde::Caminho(name.clone()), Onde::Pronto)
-            }
+        Fd::File { f, name, .. } => match cache_drain(name) {
+            Err(e) => Where::Error(e),
+            Ok(()) => disk::stat_handle(f).map_or_else(|_| Where::Path(name.clone()), Where::Ready),
         },
-        Fd::Ram { node, .. } if sobre::eh(node) => Onde::Pronto(sobre::stat(node)),
-        Fd::Ram { node, .. } => Onde::Pronto(node.meta.stat(node.size())),
-        Fd::Mem { data, name, .. } => Onde::Pronto(Stat::simples(
+        Fd::Ram { node, .. } if overlay::eh(node) => Where::Ready(overlay::stat(node)),
+        Fd::Ram { node, .. } => Where::Ready(node.meta.stat(node.size())),
+        Fd::Mem { data, name, .. } => Where::Ready(Stat::simple(
             S_IFREG | 0o444,
             data.len() as u64,
             ident(Path::new(name)),
         )),
-        Fd::Dir { name, .. } | Fd::Dev { name, .. } => Onde::Caminho(name.clone()),
-        Fd::Objeto(o) if o.stat_fifo().is_some() => Onde::Pronto(o.stat_fifo().expect("fifo")),
-        Fd::Epoll(_) | Fd::Sinais(..) | Fd::Objeto(_) => Onde::Pronto(Stat::simples(0o600, 0, 4)),
-        Fd::Soquete(s) => Onde::Pronto(Stat::simples(0o140_777, 0, s.ino)),
-        Fd::Pipe { ino, .. } => Onde::Pronto(Stat::simples(S_IFIFO | 0o600, 0, *ino)),
-        Fd::Stdin => Onde::Pronto(pipe::stat_padrao(STD_INPUT_HANDLE, 1)),
-        Fd::Stdout => Onde::Pronto(pipe::stat_padrao(STD_OUTPUT_HANDLE, 2)),
-        Fd::Stderr => Onde::Pronto(pipe::stat_padrao(STD_ERROR_HANDLE, 3)),
+        Fd::Dir { name, .. } | Fd::Dev { name, .. } => Where::Path(name.clone()),
+        Fd::Object(o) if o.stat_fifo().is_some() => Where::Ready(o.stat_fifo().expect("fifo")),
+        Fd::Epoll(_) | Fd::Signals(..) | Fd::Object(_) => Where::Ready(Stat::simple(0o600, 0, 4)),
+        Fd::Socket(s) => Where::Ready(Stat::simple(0o140_777, 0, s.ino)),
+        Fd::Pipe { ino, .. } => Where::Ready(Stat::simple(S_IFIFO | 0o600, 0, *ino)),
+        Fd::Stdin => Where::Ready(pipe::stat_default(STD_INPUT_HANDLE, 1)),
+        Fd::Stdout => Where::Ready(pipe::stat_default(STD_OUTPUT_HANDLE, 2)),
+        Fd::Stderr => Where::Ready(pipe::stat_default(STD_ERROR_HANDLE, 3)),
     })?;
-    match onde {
-        Onde::Pronto(s) => Ok(s),
-        Onde::Caminho(c) => ops::stat_guest(&c),
-        Onde::Erro(e) => Err(e),
+    match location {
+        Where::Ready(s) => Ok(s),
+        Where::Path(c) => ops::stat_guest(&c),
+        Where::Error(e) => Err(e),
     }
 }
 
 /// A marca de travas de um descritor que aceita `flock`/`fcntl`, e o que ele permite.
-fn marcado(e: &Fd) -> Option<(&travas::Marca, bool, bool)> {
+fn marked(e: &Fd) -> Option<(&locks::Mark, bool, bool)> {
     match e {
         Fd::File {
-            marca,
+            mark,
             readable,
             writable,
             ..
         }
         | Fd::Ram {
-            marca,
+            mark,
             readable,
             writable,
             ..
-        } => Some((marca, *readable, *writable)),
-        Fd::Dir { marca, .. } => Some((marca, true, false)),
+        } => Some((mark, *readable, *writable)),
+        Fd::Dir { mark, .. } => Some((mark, true, false)),
         _ => None,
     }
 }
 
 /// Alguma descrição aberta já foi travada? (o fork passa as travas ao filho)
-pub fn tem_travas() -> bool {
+pub fn has_locks() -> bool {
     with(|t| {
-        let mut marcas = t.fds.iter().flatten().filter_map(marcado);
-        marcas.any(|m| travas::marcada(m.0))
+        let mut marks = t.fds.iter().flatten().filter_map(marked);
+        marks.any(|m| locks::marked(m.0))
     })
 }
 
 /// No filho do fork: assume as travas das descrições herdadas.
-pub fn herda_travas() {
+pub fn inherit_locks() {
     with(|t| {
-        let marcas = t
+        let marks = t
             .fds
             .iter()
             .flatten()
-            .filter_map(|e| marcado(e).map(|m| m.0));
-        travas::herda(marcas);
+            .filter_map(|e| marked(e).map(|m| m.0));
+        locks::inherit(marks);
     });
 }
 
-/// Insiste numa trava até conseguir, sem segurar a tabela. `monta` roda com o descritor.
-fn espera_trava(
+/// Insiste numa trava até conseguir, sem segurar a tabela. `mount` roda com o descritor.
+fn wait_lock(
     fd: u64,
-    bloqueia: bool,
-    monta: impl Fn(&Fd) -> Result<Option<travas::Pedido>, i64>,
+    run_blocking: bool,
+    mount: impl Fn(&Fd) -> Result<Option<locks::Request>, i64>,
 ) -> i64 {
     loop {
-        let r = with_fd(fd, |entry| match monta(entry)? {
-            Some(p) => match marcado(entry) {
-                Some((m, ..)) => m.tenta(p, bloqueia).map(|()| 0),
+        let r = with_fd(fd, |entry| match mount(entry)? {
+            Some(p) => match marked(entry) {
+                Some((m, ..)) => m.attempt(p, run_blocking).map(|()| 0),
                 None => Ok(0),
             },
             // Pipe, socket e console: não há quem dispute.
@@ -1928,18 +1916,18 @@ fn espera_trava(
         })
         .and_then(|r| r)
         .unwrap_or_else(|e| e);
-        if r != -EAGAIN || !bloqueia {
+        if r != -EAGAIN || !run_blocking {
             return r;
         }
-        if sinais::entrega() || threads::morrendo() {
+        if signals::delivery() || threads::dying() {
             break;
         }
-        sinais::dorme(Duration::from_millis(1));
+        signals::sleep(Duration::from_millis(1));
     }
     // Interrompido: este processo deixa de constar como quem espera.
     let _ = with_fd(fd, |entry| {
-        if let Some((m, ..)) = marcado(entry) {
-            m.desiste();
+        if let Some((m, ..)) = marked(entry) {
+            m.give_up();
         }
     });
     -ERESTART
@@ -1951,25 +1939,25 @@ pub fn flock(fd: u64, op: u64) -> i64 {
     const LOCK_EX: u64 = 2;
     const LOCK_NB: u64 = 4;
     const LOCK_UN: u64 = 8;
-    let escrita = match op & !LOCK_NB {
+    let write = match op & !LOCK_NB {
         LOCK_SH => Some(false),
         LOCK_EX => Some(true),
         LOCK_UN => None,
         _ => return -EINVAL,
     };
-    espera_trava(fd, op & LOCK_NB == 0, |entry| {
-        let Some((m, ..)) = marcado(entry) else {
+    wait_lock(fd, op & LOCK_NB == 0, |entry| {
+        let Some((m, ..)) = marked(entry) else {
             return Ok(None);
         };
-        let Some(chave) = m.chave() else {
+        let Some(key) = m.key() else {
             return Ok(None);
         };
-        let p = travas::Pedido {
-            classe: travas::Classe::Flock,
-            chave,
+        let p = locks::Request {
+            class: locks::Class::Flock,
+            key,
             ini: 0,
-            fim: travas::FIM,
-            escrita,
+            end: locks::END,
+            write,
         };
         Ok(Some(p))
     })
@@ -1979,10 +1967,10 @@ pub fn flock(fd: u64, op: u64) -> i64 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Flock {
-    pub tipo: i16,
-    pub de_onde: i16,
-    pub inicio: i64,
-    pub tamanho: i64,
+    pub kind: i16,
+    pub from_where: i16,
+    pub start: i64,
+    pub size: i64,
     pub pid: i32,
 }
 
@@ -1991,82 +1979,84 @@ const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
 
 /// Converte o pedido do convidado num trecho do arquivo.
-fn pedido_de(e: &Fd, f: &Flock, ofd: bool, consulta: bool) -> Result<travas::Pedido, i64> {
-    let Some((m, le, grava)) = marcado(e) else {
+fn request_of(e: &Fd, f: &Flock, ofd: bool, query: bool) -> Result<locks::Request, i64> {
+    let Some((m, read, may_write)) = marked(e) else {
         return Err(-EINVAL);
     };
-    let escrita = match f.tipo {
+    let write = match f.kind {
         F_RDLCK => Some(false),
         F_WRLCK => Some(true),
-        F_UNLCK if !consulta => None,
+        F_UNLCK if !query => None,
         _ => return Err(-EINVAL),
     };
-    if !consulta && (escrita == Some(false) && !le || escrita == Some(true) && !grava) {
+    if !query && (write == Some(false) && !read || write == Some(true) && !may_write) {
         return Err(-EBADF);
     }
     if ofd && f.pid != 0 {
         return Err(-EINVAL);
     }
-    let base = match (f.de_onde, e) {
+    let base = match (f.from_where, e) {
         (0, _) => 0,
-        (1, Fd::File { f: arq, .. }) => {
-            let mut arq = arq;
-            arq.stream_position().map_err(|e| io_errno(&e))? as i64
+        (1, Fd::File { f: file, .. }) => {
+            let mut file = file;
+            file.stream_position().map_err(|e| io_errno(&e))? as i64
         }
         (1, Fd::Ram { pos, .. }) => *pos.lock().expect("sem erro") as i64,
-        (2, Fd::File { f: arq, .. }) => arq.metadata().map_err(|e| io_errno(&e))?.len() as i64,
+        (2, Fd::File { f: file, .. }) => file.metadata().map_err(|e| io_errno(&e))?.len() as i64,
         (2, Fd::Ram { node, .. }) => node.size() as i64,
         (1 | 2, _) => 0,
         _ => return Err(-EINVAL),
     };
-    let ini = base.checked_add(f.inicio).ok_or(-EOVERFLOW)?;
+    let ini = base.checked_add(f.start).ok_or(-EOVERFLOW)?;
     // Tamanho 0 vai até o infinito; negativo é o trecho antes do início.
-    let (ini, fim) = match f.tamanho {
-        0 => (ini, travas::FIM),
+    let (ini, end) = match f.size {
+        0 => (ini, locks::END),
         n if n > 0 => (ini, ini.saturating_add(n - 1) as u64),
         n => (ini.checked_add(n).ok_or(-EINVAL)?, (ini - 1) as u64),
     };
     if ini < 0 {
         return Err(-EINVAL);
     }
-    Ok(travas::Pedido {
-        classe: if ofd {
-            travas::Classe::Ofd
+    Ok(locks::Request {
+        class: if ofd {
+            locks::Class::Ofd
         } else {
-            travas::Classe::Posix
+            locks::Class::Posix
         },
-        chave: m.chave().ok_or(-EINVAL)?,
+        key: m.key().ok_or(-EINVAL)?,
         ini: ini as u64,
-        fim,
-        escrita,
+        end,
+        write,
     })
 }
 
 /// `F_SETLK`, `F_SETLKW` e os de OFD.
-pub fn trava_registro(fd: u64, f: Flock, ofd: bool, bloqueia: bool) -> i64 {
-    espera_trava(fd, bloqueia, |e| pedido_de(e, &f, ofd, false).map(Some))
+pub fn lock_record(fd: u64, f: Flock, ofd: bool, run_blocking: bool) -> i64 {
+    wait_lock(fd, run_blocking, |e| {
+        request_of(e, &f, ofd, false).map(Some)
+    })
 }
 
 /// `F_GETLK`: preenche `f` com a trava que impediria o pedido, ou `F_UNLCK`.
-pub fn consulta_registro(fd: u64, f: &mut Flock, ofd: bool) -> i64 {
+pub fn query_registry(fd: u64, f: &mut Flock, ofd: bool) -> i64 {
     with_fd(fd, |e| {
-        let p = pedido_de(e, f, ofd, true)?;
-        let Some((m, ..)) = marcado(e) else {
+        let p = request_of(e, f, ofd, true)?;
+        let Some((m, ..)) = marked(e) else {
             return Err(-EINVAL);
         };
-        match m.consulta(p) {
-            None => f.tipo = F_UNLCK,
+        match m.query(p) {
+            None => f.kind = F_UNLCK,
             Some(c) => {
                 *f = Flock {
-                    tipo: if c.escrita { F_WRLCK } else { F_RDLCK },
-                    de_onde: 0,
-                    inicio: c.ini as i64,
-                    tamanho: if c.fim == travas::FIM {
+                    kind: if c.write { F_WRLCK } else { F_RDLCK },
+                    from_where: 0,
+                    start: c.ini as i64,
+                    size: if c.end == locks::END {
                         0
                     } else {
-                        (c.fim - c.ini + 1) as i64
+                        (c.end - c.ini + 1) as i64
                     },
-                    pid: c.pid.map_or(-1, |p| crate::arvore::virt(p) as i32),
+                    pid: c.pid.map_or(-1, |p| crate::tree::virt(p) as i32),
                 };
             }
         }
@@ -2086,40 +2076,39 @@ pub enum MapSrc {
 /// Fonte de mapeamento para um descritor aberto. Arquivo do disco fica com um handle próprio, que
 /// vale depois do `close` (`shared && writable` exige acesso de escrita, como no Linux: EACCES).
 pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> {
-    sobre::garante(fd)?;
-    let raiz = with(|t| t.root.clone());
+    overlay::ensure(fd)?;
+    let root = with(|t| t.root.clone());
     with_fd(fd, |entry| match entry {
         Fd::File {
             f,
             readable,
-            writable: pode,
+            writable: can,
             append,
             name,
             ..
         } => {
-            if !*readable || (shared && writable && !*pode) {
+            if !*readable || (shared && writable && !*can) {
                 return Err(-EACCES);
             }
-            cache_solta(name)?;
+            cache_release(name)?;
             // O handle de append não serve para uma seção com escrita.
-            let proprio = if *append && *pode {
-                resolve(&raiz, name)
+            let own = if *append && *can {
+                resolve(&root, name)
                     .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
                     .and_then(|p| OpenOptions::new().read(true).write(true).open(p))
             } else {
                 f.try_clone()
             };
-            proprio
-                .map(|f| MapSrc::File(Arc::new(f)))
+            own.map(|f| MapSrc::File(Arc::new(f)))
                 .map_err(|e| io_errno(&e))
         }
         Fd::Ram {
             node,
             readable,
-            writable: pode,
+            writable: can,
             ..
         } => {
-            if !*readable || (shared && writable && !*pode) {
+            if !*readable || (shared && writable && !*can) {
                 return Err(-EACCES);
             }
             Ok(MapSrc::Ram(Arc::clone(node)))
@@ -2129,60 +2118,60 @@ pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> 
 }
 
 /// `MADV_REMOVE` sobre arquivo do disco: devolve os blocos do trecho, que passa a ler zeros.
-pub fn fura_mapeado(f: &File, off: u64, n: u64) -> Result<(), i64> {
+pub fn punch_mapped(f: &File, off: u64, n: u64) -> Result<(), i64> {
     // Como no Linux, o buraco não aumenta o arquivo.
-    let tam = f.metadata().map_err(|e| io_errno(&e))?.len();
-    let n = n.min(tam.saturating_sub(off));
+    let size = f.metadata().map_err(|e| io_errno(&e))?.len();
+    let n = n.min(size.saturating_sub(off));
     if n == 0 {
         return Ok(());
     }
-    crate::mm::com_disco_solto(|| disco::fura_aberto(f, off, n)).map_err(|e| io_errno(&e))
+    crate::mm::with_disk_loose(|| disk::punch_open(f, off, n)).map_err(|e| io_errno(&e))
 }
 
 /// De onde veio uma cópia privada de arquivo. Vale depois do `close` do descritor, como o
 /// mapeamento no Linux, que segura o arquivo.
-pub enum Fonte {
-    Disco(File),
+pub enum Source {
+    Disk(File),
     Ram(Arc<RamNode>),
-    Gerado(Vec<u8>),
+    Generated(Vec<u8>),
 }
 
-impl Fonte {
+impl Source {
     /// Lê em `off` até encher `buf` ou o arquivo acabar; o resto de `buf` fica como estava.
-    pub fn le(&self, off: u64, buf: &mut [u8]) -> Result<(), i64> {
-        let mut feito = 0;
-        while feito < buf.len() {
-            let pos = off + feito as u64;
+    pub fn read(&self, off: u64, buf: &mut [u8]) -> Result<(), i64> {
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = off + done as u64;
             let n = match self {
-                Fonte::Disco(f) => {
+                Source::Disk(f) => {
                     // O cursor é o mesmo do descritor duplicado: devolve onde estava.
                     let mut f = f;
-                    let antes = f.stream_position().map_err(|e| io_errno(&e))?;
+                    let before = f.stream_position().map_err(|e| io_errno(&e))?;
                     let n = f
-                        .seek_read(&mut buf[feito..], pos)
+                        .seek_read(&mut buf[done..], pos)
                         .map_err(|e| io_errno(&e))?;
-                    f.seek(SeekFrom::Start(antes)).map_err(|e| io_errno(&e))?;
+                    f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
                     n
                 }
-                Fonte::Ram(node) => node.read_at(pos, &mut buf[feito..]),
-                Fonte::Gerado(data) => {
+                Source::Ram(node) => node.read_at(pos, &mut buf[done..]),
+                Source::Generated(data) => {
                     let ini = (pos as usize).min(data.len());
-                    let n = (buf.len() - feito).min(data.len() - ini);
-                    buf[feito..feito + n].copy_from_slice(&data[ini..ini + n]);
+                    let n = (buf.len() - done).min(data.len() - ini);
+                    buf[done..done + n].copy_from_slice(&data[ini..ini + n]);
                     n
                 }
             };
             if n == 0 {
                 break;
             }
-            feito += n;
+            done += n;
         }
         Ok(())
     }
 }
 
 /// Fonte de leitura de um descritor, para o mmap privado.
-pub fn fonte(fd: u64) -> Result<Fonte, i64> {
+pub fn source(fd: u64) -> Result<Source, i64> {
     with_fd(fd, |entry| match entry {
         Fd::File {
             f,
@@ -2190,15 +2179,15 @@ pub fn fonte(fd: u64) -> Result<Fonte, i64> {
             readable: true,
             ..
         } => {
-            cache_solta(name)?;
-            f.try_clone().map(Fonte::Disco).map_err(|e| io_errno(&e))
+            cache_release(name)?;
+            f.try_clone().map(Source::Disk).map_err(|e| io_errno(&e))
         }
         Fd::Ram {
             node,
             readable: true,
             ..
-        } => Ok(Fonte::Ram(Arc::clone(node))),
-        Fd::Mem { data, .. } => Ok(Fonte::Gerado(data.clone())),
+        } => Ok(Source::Ram(Arc::clone(node))),
+        Fd::Mem { data, .. } => Ok(Source::Generated(data.clone())),
         Fd::Dev { .. } => Err(-ENODEV),
         _ => Err(-EBADF),
     })?
@@ -2208,7 +2197,7 @@ pub fn fonte(fd: u64) -> Result<Fonte, i64> {
 pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
     let r = pread_fd(fd, off, buf);
     if matches!(r, Ok(n) if n > 0) {
-        vigia_fd(fd, inotify::IN_ACCESS);
+        watch_fd(fd, inotify::IN_ACCESS);
     }
     r
 }
@@ -2221,11 +2210,11 @@ fn pread_fd(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
             readable: true,
             ..
         } => {
-            cache_drena(name)?;
+            cache_drain(name)?;
             // seek_read move o cursor do arquivo; o pread não pode mover.
-            let antes = f.stream_position().map_err(|e| io_errno(&e))?;
+            let before = f.stream_position().map_err(|e| io_errno(&e))?;
             let n = f.seek_read(buf, off).map_err(|e| io_errno(&e))?;
-            f.seek(SeekFrom::Start(antes)).map_err(|e| io_errno(&e))?;
+            f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
             Ok(n)
         }
         Fd::Ram {
@@ -2233,7 +2222,7 @@ fn pread_fd(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
             readable: true,
             ..
         } => Ok(node.read_at(off, buf)),
-        Fd::Dev { dev, .. } => Ok(le_dispositivo(*dev, buf)),
+        Fd::Dev { dev, .. } => Ok(read_device(*dev, buf)),
         Fd::Mem { data, .. } => {
             let start = (off as usize).min(data.len());
             let n = buf.len().min(data.len() - start);
@@ -2251,7 +2240,7 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
                 0 => SeekFrom::Start(off.max(0) as u64),
                 1 => SeekFrom::Current(off),
                 2 => {
-                    if let Err(e) = cache_drena(name) {
+                    if let Err(e) = cache_drain(name) {
                         return e;
                     }
                     SeekFrom::End(off)
@@ -2313,20 +2302,20 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
     Ok(match e {
         Fd::Pipe {
             f,
-            escrita,
-            sem_espera,
+            write,
+            without_wait,
             ino,
         } => Fd::Pipe {
             f: Arc::clone(f),
-            escrita: *escrita,
-            sem_espera: Arc::clone(sem_espera),
+            write: *write,
+            without_wait: Arc::clone(without_wait),
             ino: *ino,
         },
         Fd::Stdin => Fd::Stdin,
         Fd::Stdout => Fd::Stdout,
         Fd::Stderr => Fd::Stderr,
         Fd::File {
-            marca,
+            mark,
             f,
             name,
             append,
@@ -2335,7 +2324,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         } => {
             let f = f.try_clone()?;
             Fd::File {
-                marca: marca.duplica(Some(&f)),
+                mark: mark.duplicate(Some(&f)),
                 f,
                 name: name.clone(),
                 append: *append,
@@ -2344,12 +2333,12 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             }
         }
         Fd::Dir {
-            marca,
+            mark,
             entries,
             pos,
             name,
         } => Fd::Dir {
-            marca: marca.duplica(None),
+            mark: mark.duplicate(None),
             entries: entries.clone(),
             pos: *pos,
             name: name.clone(),
@@ -2360,9 +2349,9 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             name: name.clone(),
         },
         Fd::Epoll(c) => Fd::Epoll(Arc::clone(c)),
-        Fd::Sinais(m, n) => Fd::Sinais(Arc::clone(m), Arc::clone(n)),
-        Fd::Soquete(s) => Fd::Soquete(Arc::clone(s)),
-        Fd::Objeto(o) => Fd::Objeto(Arc::clone(o)),
+        Fd::Signals(m, n) => Fd::Signals(Arc::clone(m), Arc::clone(n)),
+        Fd::Socket(s) => Fd::Socket(Arc::clone(s)),
+        Fd::Object(o) => Fd::Object(Arc::clone(o)),
         Fd::Dev { dev, name } => Fd::Dev {
             dev: *dev,
             name: name.clone(),
@@ -2370,7 +2359,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         Fd::Ram {
             node,
             pos,
-            marca,
+            mark,
             readable,
             writable,
             append,
@@ -2378,7 +2367,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         } => Fd::Ram {
             node: Arc::clone(node),
             pos: Arc::clone(pos),
-            marca: marca.duplica(None),
+            mark: mark.duplicate(None),
             readable: *readable,
             writable: *writable,
             append: *append,
@@ -2451,7 +2440,7 @@ pub fn console_of(fd: u64) -> Option<u32> {
 /// Flags de acesso para F_GETFL.
 pub fn getfl(fd: u64) -> Result<u64, i64> {
     with_fd(fd, |entry| {
-        let mut livre = false;
+        let mut free_slot = false;
         let (r, w, a) = match entry {
             Fd::File {
                 readable,
@@ -2466,25 +2455,25 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
                 ..
             } => (*readable, *writable, *append),
             Fd::Pipe {
-                escrita,
-                sem_espera,
+                write,
+                without_wait,
                 ..
             } => {
-                livre = sem_espera.load(Ordering::Relaxed);
-                (!*escrita, *escrita, false)
+                free_slot = without_wait.load(Ordering::Relaxed);
+                (!*write, *write, false)
             }
-            Fd::Soquete(s) => {
-                livre = s.sem_espera.load(Ordering::Relaxed);
+            Fd::Socket(s) => {
+                free_slot = s.without_wait.load(Ordering::Relaxed);
                 (true, true, false)
             }
-            Fd::Sinais(_, sem_espera) => {
-                livre = sem_espera.load(Ordering::Relaxed);
+            Fd::Signals(_, without_wait) => {
+                free_slot = without_wait.load(Ordering::Relaxed);
                 (true, true, false)
             }
-            Fd::Objeto(o) => {
-                livre = o.sem_espera.load(Ordering::Relaxed);
-                let (le, escreve) = o.acesso();
-                (le, escreve, false)
+            Fd::Object(o) => {
+                free_slot = o.without_wait.load(Ordering::Relaxed);
+                let (read, write) = o.access();
+                (read, write, false)
             }
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
             Fd::Stdout | Fd::Stderr | Fd::Dev { .. } | Fd::Epoll(_) => (true, true, false),
@@ -2494,7 +2483,7 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
             (false, true) => O_WRONLY,
             _ => 0,
         };
-        acc | if a { O_APPEND } else { 0 } | if livre { O_NONBLOCK } else { 0 }
+        acc | if a { O_APPEND } else { 0 } | if free_slot { O_NONBLOCK } else { 0 }
     })
 }
 
@@ -2502,21 +2491,21 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
 mod tests {
     use super::*;
 
-    fn tabela(prefixos: &[&str]) -> Table {
-        let lista: Vec<String> = prefixos.iter().map(|p| p.to_string()).collect();
-        nova_tabela(PathBuf::from("raiz"), &lista)
+    fn table(prefixes: &[&str]) -> Table {
+        let list: Vec<String> = prefixes.iter().map(|p| p.to_string()).collect();
+        new_table(PathBuf::from("raiz"), &list)
     }
 
     #[test]
-    fn norm_remove_ponto_e_barras_repetidas() {
+    fn norm_removes_dot_and_repeated_slashes() {
         assert_eq!(norm("/tmp//a/./b").as_deref(), Some("/tmp/a/b"));
         assert_eq!(norm("/").as_deref(), Some("/"));
         assert_eq!(norm("/tmp/../etc"), None);
     }
 
     #[test]
-    fn ram_so_pega_o_prefixo_inteiro() {
-        let t = tabela(&["/tmp"]);
+    fn ram_only_takes_the_whole_prefix() {
+        let t = table(&["/tmp"]);
         assert_eq!(ram_key(&t, "/tmp/x").as_deref(), Some("/tmp/x"));
         assert_eq!(ram_key(&t, "/tmp").as_deref(), Some("/tmp"));
         // "/tmpx" é outro nome, não está dentro de /tmp.
@@ -2526,9 +2515,9 @@ mod tests {
     }
 
     #[test]
-    fn diretorio_em_ram_lista_so_os_filhos_diretos() {
-        let t = tabela(&["/tmp"]);
-        let dir = RamEntry::Dir(RamNode::novo(S_IFDIR | 0o755));
+    fn ram_directory_lists_only_direct_children() {
+        let t = table(&["/tmp"]);
+        let dir = RamEntry::Dir(RamNode::with_mode(S_IFDIR | 0o755));
         t.ram.insert("/tmp/a".into(), dir);
         t.ram
             .insert("/tmp/a/b.txt".into(), RamEntry::File(RamNode::new()));
@@ -2537,20 +2526,20 @@ mod tests {
         assert!(ram_is_dir(&t, "/tmp"));
         assert!(ram_is_dir(&t, "/tmp/a"));
         assert!(!ram_is_dir(&t, "/tmp/c"));
-        let nomes: Vec<_> = ram_list(&t, "/tmp").into_iter().map(|e| e.0).collect();
-        assert_eq!(nomes, [".", "..", "a", "c"]);
+        let names: Vec<_> = ram_list(&t, "/tmp").into_iter().map(|e| e.0).collect();
+        assert_eq!(names, [".", "..", "a", "c"]);
     }
 
     #[test]
-    fn nomes_proibidos_no_ntfs_nao_saem_da_raiz() {
+    fn names_forbidden_on_ntfs_do_not_leave_the_root() {
         let p = resolve(Path::new("raiz"), "/C:/a\\..\\b").unwrap();
         assert!(p.starts_with("raiz"));
         assert_eq!(p.components().count(), 3);
-        assert_eq!(nome_do_host(&nome_host("12:30?")), "12:30?");
+        assert_eq!(host_name(&name_host("12:30?")), "12:30?");
     }
 
     #[test]
-    fn escrita_em_ram_estende_com_zeros_e_le_de_volta() {
+    fn ram_write_extends_with_zeros_and_reads_back() {
         let n = RamNode::new();
         assert_eq!(n.write_at(2, b"ab"), Ok(2));
         assert_eq!(n.size(), 4);

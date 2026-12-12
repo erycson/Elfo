@@ -3,63 +3,63 @@
 //! processo deixou na RAM volta como o novo estado. O resultado é uma imagem de uma só camada.
 
 use crate::files::{S_IFDIR, S_IFMT, S_IFREG};
-use crate::imagem::{self, Config, No};
-use crate::loja;
+use crate::image::{self, Config, Node};
+use crate::store;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-type Nos = BTreeMap<String, No>;
+type Nodes = BTreeMap<String, Node>;
 
 #[derive(Clone)]
-struct Estagio {
-    nome: Option<String>,
-    nos: Nos,
+struct Stage {
+    name: Option<String>,
+    nodes: Nodes,
     cfg: Config,
     shell: Vec<String>,
     /// ARG e ENV visíveis (ENV vence).
     args: BTreeMap<String, String>,
 }
 
-pub struct Pedido<'a> {
-    pub texto: &'a str,
-    pub contexto: &'a Path,
+pub struct Request<'a> {
+    pub text: &'a str,
+    pub context: &'a Path,
     pub args: Vec<(String, String)>,
-    pub alvo: Option<String>,
+    pub target: Option<String>,
 }
 
 /// Junta linhas com `\` no fim e descarta comentários e linhas vazias.
-fn instrucoes(texto: &str) -> Vec<(String, String)> {
-    let mut saida = Vec::new();
-    let mut atual = String::new();
-    for linha in texto.lines() {
-        let l = linha.trim_end();
-        if atual.is_empty() && (l.trim().is_empty() || l.trim_start().starts_with('#')) {
+fn instructions(text: &str) -> Vec<(String, String)> {
+    let mut output = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        let l = line.trim_end();
+        if current.is_empty() && (l.trim().is_empty() || l.trim_start().starts_with('#')) {
             continue;
         }
-        if !atual.is_empty() && l.trim_start().starts_with('#') {
+        if !current.is_empty() && l.trim_start().starts_with('#') {
             continue;
         }
-        if let Some(sem) = l.strip_suffix('\\') {
-            atual.push_str(sem);
-            atual.push(' ');
+        if let Some(without) = l.strip_suffix('\\') {
+            current.push_str(without);
+            current.push(' ');
             continue;
         }
-        atual.push_str(l);
-        let t = atual.trim().to_string();
-        atual.clear();
+        current.push_str(l);
+        let t = current.trim().to_string();
+        current.clear();
         let (p, r) = t.split_once(char::is_whitespace).unwrap_or((&t, ""));
-        saida.push((p.to_uppercase(), r.trim().to_string()));
+        output.push((p.to_uppercase(), r.trim().to_string()));
     }
-    if !atual.trim().is_empty() {
-        let t = atual.trim().to_string();
+    if !current.trim().is_empty() {
+        let t = current.trim().to_string();
         let (p, r) = t.split_once(char::is_whitespace).unwrap_or((&t, ""));
-        saida.push((p.to_uppercase(), r.trim().to_string()));
+        output.push((p.to_uppercase(), r.trim().to_string()));
     }
-    saida
+    output
 }
 
 /// Expande `$VAR`, `${VAR}`, `${VAR:-x}` e `${VAR:+x}`.
-fn expande(s: &str, vars: &BTreeMap<String, String>) -> String {
+fn expand(s: &str, vars: &BTreeMap<String, String>) -> String {
     let c: Vec<char> = s.chars().collect();
     let mut o = String::new();
     let mut i = 0;
@@ -73,18 +73,18 @@ fn expande(s: &str, vars: &BTreeMap<String, String>) -> String {
                 i += 1;
                 continue;
             };
-            let dentro: String = c[i + 2..i + f].iter().collect();
-            let (nome, modo, alt) = if let Some((n, a)) = dentro.split_once(":-") {
+            let inside: String = c[i + 2..i + f].iter().collect();
+            let (name, mode, alt) = if let Some((n, a)) = inside.split_once(":-") {
                 (n, 1, a)
-            } else if let Some((n, a)) = dentro.split_once(":+") {
+            } else if let Some((n, a)) = inside.split_once(":+") {
                 (n, 2, a)
             } else {
-                (dentro.as_str(), 0, "")
+                (inside.as_str(), 0, "")
             };
-            let v = vars.get(nome).filter(|v| !v.is_empty());
-            match (modo, v) {
-                (1, None) => o.push_str(&expande(alt, vars)),
-                (2, Some(_)) => o.push_str(&expande(alt, vars)),
+            let v = vars.get(name).filter(|v| !v.is_empty());
+            match (mode, v) {
+                (1, None) => o.push_str(&expand(alt, vars)),
+                (2, Some(_)) => o.push_str(&expand(alt, vars)),
                 (2, None) => {}
                 (_, Some(v)) => o.push_str(v),
                 _ => {}
@@ -95,8 +95,8 @@ fn expande(s: &str, vars: &BTreeMap<String, String>) -> String {
             while j < c.len() && (c[j].is_alphanumeric() || c[j] == '_') {
                 j += 1;
             }
-            let nome: String = c[i + 1..j].iter().collect();
-            o.push_str(vars.get(&nome).map_or("", String::as_str));
+            let name: String = c[i + 1..j].iter().collect();
+            o.push_str(vars.get(&name).map_or("", String::as_str));
             i = j;
         } else {
             o.push(c[i]);
@@ -110,40 +110,40 @@ fn expande(s: &str, vars: &BTreeMap<String, String>) -> String {
 fn divide(s: &str) -> Vec<String> {
     let mut v = Vec::new();
     let mut p = String::new();
-    let mut tem = false;
-    let mut aspa: Option<char> = None;
+    let mut has = false;
+    let mut quote: Option<char> = None;
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
-        match (aspa, c) {
+        match (quote, c) {
             (None, '\'' | '"') => {
-                aspa = Some(c);
-                tem = true;
+                quote = Some(c);
+                has = true;
             }
-            (Some(q), x) if x == q => aspa = None,
+            (Some(q), x) if x == q => quote = None,
             (Some('\''), x) => p.push(x),
             (_, '\\') => {
                 if let Some(n) = it.next() {
                     p.push(n);
                 }
-                tem = true;
+                has = true;
             }
             (None, x) if x.is_whitespace() => {
-                if tem || !p.is_empty() {
+                if has || !p.is_empty() {
                     v.push(std::mem::take(&mut p));
-                    tem = false;
+                    has = false;
                 }
             }
             (_, x) => p.push(x),
         }
     }
-    if tem || !p.is_empty() {
+    if has || !p.is_empty() {
         v.push(p);
     }
     v
 }
 
 /// Forma exec (`["a","b"]`) ou shell.
-fn comando(r: &str, shell: &[String]) -> Vec<String> {
+fn command(r: &str, shell: &[String]) -> Vec<String> {
     if r.starts_with('[')
         && let Ok(v) = serde_json::from_str::<Vec<String>>(r)
     {
@@ -155,31 +155,31 @@ fn comando(r: &str, shell: &[String]) -> Vec<String> {
 }
 
 /// `HEALTHCHECK [--interval=..] [--timeout=..] [--start-period=..] [--retries=N] CMD ...` ou `NONE`.
-fn healthcheck(resto: &str, shell: &[String]) -> Result<Option<crate::saude::Saude>, String> {
-    use crate::saude::{Saude, duracao};
-    let mut r = resto.trim();
+fn healthcheck(rest: &str, shell: &[String]) -> Result<Option<crate::health::Health>, String> {
+    use crate::health::{Health, duration};
+    let mut r = rest.trim();
     if r == "NONE" {
         return Ok(None);
     }
-    let mut s = Saude::novo(Vec::new());
+    let mut s = Health::new(Vec::new());
     while let Some(f) = r.strip_prefix("--") {
-        let (opcao, depois) = f
+        let (option, after) = f
             .split_once(char::is_whitespace)
             .ok_or("HEALTHCHECK sem CMD")?;
-        let (k, v) = opcao
+        let (k, v) = option
             .split_once('=')
             .ok_or("HEALTHCHECK: opcao sem valor")?;
         match k {
-            "interval" => s.intervalo = duracao(v)?,
-            "timeout" => s.tempo = duracao(v)?,
-            "start-period" => s.inicio = duracao(v)?,
+            "interval" => s.interval = duration(v)?,
+            "timeout" => s.time = duration(v)?,
+            "start-period" => s.start = duration(v)?,
             "start-interval" => {
-                duracao(v)?;
+                duration(v)?;
             }
-            "retries" => s.tentativas = v.parse().map_err(|_| "HEALTHCHECK: --retries invalido")?,
+            "retries" => s.attempts = v.parse().map_err(|_| "HEALTHCHECK: --retries invalido")?,
             _ => return Err(format!("HEALTHCHECK: opcao desconhecida: --{k}")),
         }
-        r = depois.trim_start();
+        r = after.trim_start();
     }
     let cmd = r
         .strip_prefix("CMD")
@@ -188,47 +188,47 @@ fn healthcheck(resto: &str, shell: &[String]) -> Result<Option<crate::saude::Sau
     if cmd.is_empty() {
         return Err("HEALTHCHECK CMD sem comando".to_string());
     }
-    s.teste = comando(cmd, shell);
+    s.test = command(cmd, shell);
     Ok(Some(s))
 }
 
-fn pai(c: &str) -> &str {
+fn parent(c: &str) -> &str {
     match c.rfind('/') {
         Some(0) | None => "/",
         Some(i) => &c[..i],
     }
 }
 
-fn dirs_ate(nos: &mut Nos, caminho: &str) {
+fn dirs_until(nodes: &mut Nodes, path: &str) {
     let mut acc = String::new();
-    for p in caminho.split('/').filter(|p| !p.is_empty()) {
+    for p in path.split('/').filter(|p| !p.is_empty()) {
         acc.push('/');
         acc.push_str(p);
-        nos.entry(acc.clone()).or_insert(No {
-            caminho: acc.clone(),
+        nodes.entry(acc.clone()).or_insert(Node {
+            path: acc.clone(),
             mode: S_IFDIR | 0o755,
             uid: 0,
             gid: 0,
-            dados: Vec::new(),
+            data: Vec::new(),
         });
     }
 }
 
-fn poe(nos: &mut Nos, caminho: &str, mode: u32, uid: u32, gid: u32, dados: Vec<u8>) {
-    dirs_ate(nos, pai(caminho));
-    nos.insert(
-        caminho.to_string(),
-        No {
-            caminho: caminho.to_string(),
+fn put(nodes: &mut Nodes, path: &str, mode: u32, uid: u32, gid: u32, data: Vec<u8>) {
+    dirs_until(nodes, parent(path));
+    nodes.insert(
+        path.to_string(),
+        Node {
+            path: path.to_string(),
             mode,
             uid,
             gid,
-            dados,
+            data,
         },
     );
 }
 
-fn normaliza(c: &str) -> String {
+fn normalize(c: &str) -> String {
     let mut p: Vec<&str> = Vec::new();
     for x in c.split('/') {
         match x {
@@ -243,38 +243,38 @@ fn normaliza(c: &str) -> String {
 }
 
 /// `*`, `?` e (com `**`) qualquer coisa; sem `**` o `*` não atravessa `/`.
-fn casa(pad: &[char], s: &[char]) -> bool {
+fn home(pad: &[char], s: &[char]) -> bool {
     match pad.first() {
         None => s.is_empty(),
         Some('*') if pad.get(1) == Some(&'*') => {
-            let resto = if pad.get(2) == Some(&'/') {
+            let rest = if pad.get(2) == Some(&'/') {
                 &pad[3..]
             } else {
                 &pad[2..]
             };
-            (0..=s.len()).any(|i| casa(resto, &s[i..]))
+            (0..=s.len()).any(|i| home(rest, &s[i..]))
         }
         Some('*') => (0..=s.len())
             .take_while(|&i| i == 0 || s[i - 1] != '/')
-            .any(|i| casa(&pad[1..], &s[i..])),
-        Some('?') => !s.is_empty() && s[0] != '/' && casa(&pad[1..], &s[1..]),
-        Some(c) => s.first() == Some(c) && casa(&pad[1..], &s[1..]),
+            .any(|i| home(&pad[1..], &s[i..])),
+        Some('?') => !s.is_empty() && s[0] != '/' && home(&pad[1..], &s[1..]),
+        Some(c) => s.first() == Some(c) && home(&pad[1..], &s[1..]),
     }
 }
 
-fn casa_texto(pad: &str, s: &str) -> bool {
-    casa(
+fn home_text(pad: &str, s: &str) -> bool {
+    home(
         &pad.chars().collect::<Vec<_>>(),
         &s.chars().collect::<Vec<_>>(),
     )
 }
 
-struct Ignora(Vec<(bool, String)>);
+struct Ignore(Vec<(bool, String)>);
 
-impl Ignora {
-    fn le(contexto: &Path) -> Ignora {
-        let t = std::fs::read_to_string(contexto.join(".dockerignore")).unwrap_or_default();
-        Ignora(
+impl Ignore {
+    fn read(context: &Path) -> Ignore {
+        let t = std::fs::read_to_string(context.join(".dockerignore")).unwrap_or_default();
+        Ignore(
             t.lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -287,13 +287,13 @@ impl Ignora {
     }
 
     /// O último padrão que casa com o caminho (ou com um de seus pais) decide.
-    fn vale(&self, rel: &str) -> bool {
-        let mut ignorado = false;
-        for (nega, pad) in &self.0 {
+    fn holds(&self, rel: &str) -> bool {
+        let mut ignored = false;
+        for (deny, pad) in &self.0 {
             let mut p = rel;
             loop {
-                if casa_texto(pad, p) {
-                    ignorado = !nega;
+                if home_text(pad, p) {
+                    ignored = !deny;
                     break;
                 }
                 match p.rfind('/') {
@@ -302,159 +302,159 @@ impl Ignora {
                 }
             }
         }
-        ignorado
+        ignored
     }
 }
 
-fn eh_executavel(dados: &[u8]) -> bool {
-    dados.starts_with(b"#!") || dados.starts_with(b"\x7fELF")
+fn is_executable(data: &[u8]) -> bool {
+    data.starts_with(b"#!") || data.starts_with(b"\x7fELF")
 }
 
 /// Copia a pasta ou o arquivo do host para o estágio. `dest_dir`: o destino é uma pasta.
-fn copia_do_host(
-    nos: &mut Nos,
-    origem: &Path,
+fn host_copy(
+    nodes: &mut Nodes,
+    origin: &Path,
     rel: &str,
     dest: &str,
-    dono: (u32, u32),
-    ign: &Ignora,
+    owner: (u32, u32),
+    ign: &Ignore,
 ) -> Result<(), String> {
-    let meta = std::fs::metadata(origem).map_err(|e| format!("{}: {e}", origem.display()))?;
+    let meta = std::fs::metadata(origin).map_err(|e| format!("{}: {e}", origin.display()))?;
     if meta.is_dir() {
-        dirs_ate(nos, dest);
-        if let Some(n) = nos.get_mut(dest) {
-            n.uid = dono.0;
-            n.gid = dono.1;
+        dirs_until(nodes, dest);
+        if let Some(n) = nodes.get_mut(dest) {
+            n.uid = owner.0;
+            n.gid = owner.1;
         }
-        let mut filhos: Vec<_> = std::fs::read_dir(origem)
-            .map_err(|e| format!("{}: {e}", origem.display()))?
+        let mut children: Vec<_> = std::fs::read_dir(origin)
+            .map_err(|e| format!("{}: {e}", origin.display()))?
             .filter_map(Result::ok)
             .collect();
-        filhos.sort_by_key(std::fs::DirEntry::file_name);
-        for f in filhos {
-            let nome = f.file_name().to_string_lossy().into_owned();
+        children.sort_by_key(std::fs::DirEntry::file_name);
+        for f in children {
+            let name = f.file_name().to_string_lossy().into_owned();
             let r = if rel.is_empty() {
-                nome.clone()
+                name.clone()
             } else {
-                format!("{rel}/{nome}")
+                format!("{rel}/{name}")
             };
-            if ign.vale(&r) {
+            if ign.holds(&r) {
                 continue;
             }
-            copia_do_host(
-                nos,
+            host_copy(
+                nodes,
                 &f.path(),
                 &r,
-                &format!("{}/{nome}", dest.trim_end_matches('/')),
-                dono,
+                &format!("{}/{name}", dest.trim_end_matches('/')),
+                owner,
                 ign,
             )?;
         }
     } else {
-        let dados = std::fs::read(origem).map_err(|e| format!("{}: {e}", origem.display()))?;
-        let modo = if eh_executavel(&dados) { 0o755 } else { 0o644 };
-        poe(nos, dest, S_IFREG | modo, dono.0, dono.1, dados);
+        let data = std::fs::read(origin).map_err(|e| format!("{}: {e}", origin.display()))?;
+        let mode = if is_executable(&data) { 0o755 } else { 0o644 };
+        put(nodes, dest, S_IFREG | mode, owner.0, owner.1, data);
     }
     Ok(())
 }
 
 /// Copia de outro estágio ou imagem: o nó e tudo o que está sob ele.
-fn copia_de_nos(
-    destino: &mut Nos,
-    de: &Nos,
+fn copy_of_nodes(
+    destination: &mut Nodes,
+    from: &Nodes,
     src: &str,
     dest: &str,
-    dono: Option<(u32, u32)>,
+    owner: Option<(u32, u32)>,
 ) -> Result<(), String> {
-    let src = normaliza(src);
-    let raiz = de.get(&src);
-    if raiz.is_none() && src != "/" {
+    let src = normalize(src);
+    let root = from.get(&src);
+    if root.is_none() && src != "/" {
         return Err(format!("COPY --from: {src} nao existe"));
     }
-    let eh_dir = src == "/" || raiz.is_some_and(|n| n.mode & S_IFMT == S_IFDIR);
-    if !eh_dir {
-        let n = raiz.expect("existe");
-        poe(
-            destino,
+    let is_dir = src == "/" || root.is_some_and(|n| n.mode & S_IFMT == S_IFDIR);
+    if !is_dir {
+        let n = root.expect("existe");
+        put(
+            destination,
             dest,
             n.mode,
-            dono.map_or(n.uid, |d| d.0),
-            dono.map_or(n.gid, |d| d.1),
-            n.dados.clone(),
+            owner.map_or(n.uid, |d| d.0),
+            owner.map_or(n.gid, |d| d.1),
+            n.data.clone(),
         );
         return Ok(());
     }
-    dirs_ate(destino, dest);
-    let prefixo = if src == "/" {
+    dirs_until(destination, dest);
+    let prefix = if src == "/" {
         "/".to_string()
     } else {
         format!("{src}/")
     };
-    for (c, n) in de.range(prefixo.clone()..) {
-        let Some(resto) = c.strip_prefix(&prefixo) else {
+    for (c, n) in from.range(prefix.clone()..) {
+        let Some(rest) = c.strip_prefix(&prefix) else {
             break;
         };
-        let novo = format!("{}/{resto}", dest.trim_end_matches('/'));
-        poe(
-            destino,
-            &novo,
+        let new = format!("{}/{rest}", dest.trim_end_matches('/'));
+        put(
+            destination,
+            &new,
             n.mode,
-            dono.map_or(n.uid, |d| d.0),
-            dono.map_or(n.gid, |d| d.1),
-            n.dados.clone(),
+            owner.map_or(n.uid, |d| d.0),
+            owner.map_or(n.gid, |d| d.1),
+            n.data.clone(),
         );
     }
     Ok(())
 }
 
-/// Resolve `--chown=usuario:grupo` (número ou nome do /etc/passwd e /etc/group do estágio).
-fn resolve_dono(nos: &Nos, s: &str) -> Result<(u32, u32), String> {
+/// Resolve `--chown=user:group` (número ou nome do /etc/passwd e /etc/group do estágio).
+fn resolve_owner(nodes: &Nodes, s: &str) -> Result<(u32, u32), String> {
     let (u, g) = s.split_once(':').unwrap_or((s, s));
-    let busca = |arq: &str, nome: &str| -> Result<u32, String> {
-        if let Ok(n) = nome.parse() {
+    let search = |file: &str, name: &str| -> Result<u32, String> {
+        if let Ok(n) = name.parse() {
             return Ok(n);
         }
-        let t = nos
-            .get(arq)
-            .map(|n| String::from_utf8_lossy(&n.dados).into_owned())
+        let t = nodes
+            .get(file)
+            .map(|n| String::from_utf8_lossy(&n.data).into_owned())
             .unwrap_or_default();
         t.lines()
             .filter_map(|l| {
                 let c: Vec<&str> = l.split(':').collect();
-                (c.first() == Some(&nome)).then(|| c.get(2)?.parse().ok())?
+                (c.first() == Some(&name)).then(|| c.get(2)?.parse().ok())?
             })
             .next()
-            .ok_or_else(|| format!("{nome}: nao existe em {arq}"))
+            .ok_or_else(|| format!("{name}: nao existe em {file}"))
     };
-    let uid = busca("/etc/passwd", u)?;
+    let uid = search("/etc/passwd", u)?;
     let gid = if s.contains(':') || u.parse::<u32>().is_err() {
-        busca("/etc/group", g).or(Ok::<u32, String>(uid))?
+        search("/etc/group", g).or(Ok::<u32, String>(uid))?
     } else {
         uid
     };
     Ok((uid, gid))
 }
 
-fn lista_com_glob(contexto: &Path, padrao: &str) -> Vec<String> {
-    let comps: Vec<&str> = padrao
+fn list_with_glob(context: &Path, default: &str) -> Vec<String> {
+    let comps: Vec<&str> = default
         .trim_start_matches("./")
         .split('/')
         .filter(|c| !c.is_empty())
         .collect();
-    let mut atuais = vec![String::new()];
+    let mut current = vec![String::new()];
     for c in comps {
-        let mut prox = Vec::new();
-        for base in &atuais {
+        let mut next = Vec::new();
+        for base in &current {
             if c.contains(['*', '?']) {
-                if let Ok(rd) = std::fs::read_dir(contexto.join(base)) {
-                    let mut nomes: Vec<String> = rd
+                if let Ok(rd) = std::fs::read_dir(context.join(base)) {
+                    let mut names: Vec<String> = rd
                         .filter_map(Result::ok)
                         .map(|e| e.file_name().to_string_lossy().into_owned())
                         .collect();
-                    nomes.sort();
-                    for n in nomes {
-                        if casa_texto(c, &n) {
-                            prox.push(if base.is_empty() {
+                    names.sort();
+                    for n in names {
+                        if home_text(c, &n) {
+                            next.push(if base.is_empty() {
                                 n
                             } else {
                                 format!("{base}/{n}")
@@ -463,46 +463,46 @@ fn lista_com_glob(contexto: &Path, padrao: &str) -> Vec<String> {
                     }
                 }
             } else {
-                prox.push(if base.is_empty() {
+                next.push(if base.is_empty() {
                     c.to_string()
                 } else {
                     format!("{base}/{c}")
                 });
             }
         }
-        atuais = prox;
+        current = next;
     }
-    atuais
+    current
 }
 
-fn carrega_imagem(nome: &str) -> Result<(Nos, Config), String> {
-    let caminho = match loja::acha_imagem(nome) {
+fn load_image(name: &str) -> Result<(Nodes, Config), String> {
+    let path = match store::find_image(name) {
         Some(p) => p,
         None => {
-            eprintln!("[loader] {nome} nao esta na loja: baixando");
-            crate::registro::pull(nome)?;
-            loja::acha_imagem(nome).ok_or("a imagem baixada sumiu da loja")?
+            eprintln!("[loader] {name} nao esta na loja: baixando");
+            crate::registry::pull(name)?;
+            store::find_image(name).ok_or("a imagem baixada sumiu da loja")?
         }
     };
-    let img = imagem::le(&caminho)?;
+    let img = image::read(&path)?;
     Ok((
-        img.entradas
+        img.inputs
             .into_iter()
-            .map(|n| (n.caminho.clone(), n))
+            .map(|n| (n.path.clone(), n))
             .collect(),
         img.config,
     ))
 }
 
-fn extrai_tar(nos: &mut Nos, dados: &[u8], dest: &str) -> Result<(), String> {
-    let bruto = imagem::descomprime(dados)?;
-    let itens = crate::tar::le(&bruto)?;
-    let mut mapa = Nos::new();
-    imagem::aplica_camada(&itens, &mut mapa)?;
-    dirs_ate(nos, dest);
-    for (c, n) in mapa {
-        let novo = format!("{}{}", dest.trim_end_matches('/'), c);
-        poe(nos, &novo, n.mode, n.uid, n.gid, n.dados);
+fn extract_tar(nodes: &mut Nodes, data: &[u8], dest: &str) -> Result<(), String> {
+    let raw = image::decompress(data)?;
+    let items = crate::tar::read(&raw)?;
+    let mut map = Nodes::new();
+    image::apply_layer(&items, &mut map)?;
+    dirs_until(nodes, dest);
+    for (c, n) in map {
+        let new = format!("{}{}", dest.trim_end_matches('/'), c);
+        put(nodes, &new, n.mode, n.uid, n.gid, n.data);
     }
     Ok(())
 }
@@ -510,9 +510,9 @@ fn extrai_tar(nos: &mut Nos, dados: &[u8], dest: &str) -> Result<(), String> {
 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// `RUN`: o Elfo roda o comando sobre o estágio e o que ficou na RAM vira o estado novo.
-fn roda(e: &mut Estagio, args: Vec<String>) -> Result<(), String> {
+fn run(e: &mut Stage, args: Vec<String>) -> Result<(), String> {
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = loja::casa()
+    let dir = store::home()
         .join("tmp")
         .join(format!("build-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|er| format!("{}: {er}", dir.display()))?;
@@ -524,133 +524,133 @@ fn roda(e: &mut Estagio, args: Vec<String>) -> Result<(), String> {
             cfg.env.push((k.clone(), v.clone()));
         }
     }
-    let nos: Vec<No> = e.nos.values().cloned().collect();
+    let nodes: Vec<Node> = e.nodes.values().cloned().collect();
     let img = dir.join("img.tar");
-    let saida = dir.join("camada.tar");
-    std::fs::write(&img, imagem::empacota(&imagem::camada_de(&nos), &cfg, None))
+    let output = dir.join("camada.tar");
+    std::fs::write(&img, image::pack(&image::layer_of(&nodes), &cfg, None))
         .map_err(|er| er.to_string())?;
     let exe = std::env::current_exe().map_err(|er| er.to_string())?;
     let status = std::process::Command::new(exe)
         .arg("run")
         .arg(&img)
         .env("ELFO_SANDBOX", "0")
-        .env("ELFO_DUMP", &saida)
+        .env("ELFO_DUMP", &output)
         .status()
         .map_err(|er| format!("RUN: {er}"))?;
-    let resultado = (|| {
+    let result = (|| {
         if !status.success() {
             return Err(format!(
                 "RUN: o comando terminou com {}",
                 status.code().unwrap_or(-1)
             ));
         }
-        let camada = std::fs::read(&saida).map_err(|er| format!("RUN: sem resultado ({er})"))?;
-        let itens = crate::tar::le(&camada)?;
-        let mut novo = Nos::new();
-        imagem::aplica_camada(&itens, &mut novo)?;
-        for (c, n) in &e.nos {
+        let layer = std::fs::read(&output).map_err(|er| format!("RUN: sem resultado ({er})"))?;
+        let items = crate::tar::read(&layer)?;
+        let mut new = Nodes::new();
+        image::apply_layer(&items, &mut new)?;
+        for (c, n) in &e.nodes {
             if c == "/dev" || c == "/proc" || c.starts_with("/dev/") || c.starts_with("/proc/") {
-                novo.insert(c.clone(), n.clone());
+                new.insert(c.clone(), n.clone());
             }
         }
-        e.nos = novo;
+        e.nodes = new;
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    resultado
+    result
 }
 
 /// Executa o Dockerfile e devolve a imagem (tar) do estágio final.
-pub fn constroi(p: &Pedido, nome: Option<&str>) -> Result<Vec<u8>, String> {
-    let ins = instrucoes(p.texto);
-    let ign = Ignora::le(p.contexto);
-    let mut globais: BTreeMap<String, String> = BTreeMap::new();
+pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
+    let ins = instructions(p.text);
+    let ign = Ignore::read(p.context);
+    let mut globals: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in &p.args {
-        globais.insert(k.clone(), v.clone());
+        globals.insert(k.clone(), v.clone());
     }
-    let mut estagios: Vec<Estagio> = Vec::new();
-    let mut atual: Option<Estagio> = None;
-    let mut parou = false;
-    let achado = |estagios: &[Estagio], atual: &Option<Estagio>, ref_: &str| -> Option<Nos> {
+    let mut stages: Vec<Stage> = Vec::new();
+    let mut current: Option<Stage> = None;
+    let mut stopped = false;
+    let found = |stages: &[Stage], current: &Option<Stage>, ref_: &str| -> Option<Nodes> {
         if let Ok(i) = ref_.parse::<usize>() {
-            return estagios.get(i).map(|s| s.nos.clone());
+            return stages.get(i).map(|s| s.nodes.clone());
         }
-        estagios
+        stages
             .iter()
-            .chain(atual.iter())
-            .find(|s| s.nome.as_deref() == Some(ref_))
-            .map(|s| s.nos.clone())
+            .chain(current.iter())
+            .find(|s| s.name.as_deref() == Some(ref_))
+            .map(|s| s.nodes.clone())
     };
-    for (num, (inst, resto)) in ins.iter().enumerate() {
+    for (num, (inst, rest)) in ins.iter().enumerate() {
         let ctx = |e: String| format!("Dockerfile, instrucao {} ({inst}): {e}", num + 1);
-        if inst == "ARG" && atual.is_none() {
-            let (k, d) = resto.split_once('=').unwrap_or((resto, ""));
-            globais
+        if inst == "ARG" && current.is_none() {
+            let (k, d) = rest.split_once('=').unwrap_or((rest, ""));
+            globals
                 .entry(k.trim().to_string())
                 .or_insert_with(|| d.trim().to_string());
             continue;
         }
         if inst == "FROM" {
-            if let Some(s) = atual.take() {
-                let alvo_ok = p
-                    .alvo
+            if let Some(s) = current.take() {
+                let target_ok = p
+                    .target
                     .as_deref()
-                    .is_some_and(|a| s.nome.as_deref() == Some(a));
-                estagios.push(s);
-                if alvo_ok {
-                    parou = true;
+                    .is_some_and(|a| s.name.as_deref() == Some(a));
+                stages.push(s);
+                if target_ok {
+                    stopped = true;
                     break;
                 }
             }
-            let ex = expande(resto, &globais);
+            let ex = expand(rest, &globals);
             let mut pal = divide(&ex);
             pal.retain(|x| !x.starts_with("--platform"));
-            let (base, nome_est) = match pal.as_slice() {
+            let (base, name_state) = match pal.as_slice() {
                 [b] => (b.clone(), None),
                 [b, a, n] if a.eq_ignore_ascii_case("as") => (b.clone(), Some(n.clone())),
                 _ => return Err(ctx("FROM invalido".into())),
             };
-            let (nos, cfg) = if base == "scratch" {
-                (Nos::new(), Config::default())
-            } else if let Some(n) = achado(&estagios, &None, &base) {
-                let c = estagios
+            let (nodes, cfg) = if base == "scratch" {
+                (Nodes::new(), Config::default())
+            } else if let Some(n) = found(&stages, &None, &base) {
+                let c = stages
                     .iter()
-                    .find(|s| s.nome.as_deref() == Some(&base))
+                    .find(|s| s.name.as_deref() == Some(&base))
                     .map(|s| s.cfg.clone())
                     .unwrap_or_default();
                 (n, c)
             } else {
-                carrega_imagem(&base).map_err(&ctx)?
+                load_image(&base).map_err(&ctx)?
             };
-            let mut args = globais.clone();
+            let mut args = globals.clone();
             for (k, v) in &cfg.env {
                 args.insert(k.clone(), v.clone());
             }
-            atual = Some(Estagio {
-                nome: nome_est,
-                nos,
+            current = Some(Stage {
+                name: name_state,
+                nodes,
                 cfg,
                 shell: vec!["/bin/sh".into(), "-c".into()],
                 args,
             });
             continue;
         }
-        let Some(e) = atual.as_mut() else {
+        let Some(e) = current.as_mut() else {
             return Err(ctx("a instrucao vem antes do primeiro FROM".into()));
         };
         match inst.as_str() {
             "ARG" => {
-                let (k, d) = resto.split_once('=').unwrap_or((resto, ""));
+                let (k, d) = rest.split_once('=').unwrap_or((rest, ""));
                 let k = k.trim().to_string();
-                let v = globais
+                let v = globals
                     .get(&k)
                     .cloned()
-                    .unwrap_or_else(|| expande(d.trim(), &e.args));
+                    .unwrap_or_else(|| expand(d.trim(), &e.args));
                 e.args.insert(k, v);
             }
             "ENV" => {
-                let ex = expande(resto, &e.args);
-                let pares: Vec<(String, String)> = if ex.contains('=')
+                let ex = expand(rest, &e.args);
+                let pairs: Vec<(String, String)> = if ex.contains('=')
                     && !ex
                         .split_whitespace()
                         .next()
@@ -669,18 +669,18 @@ pub fn constroi(p: &Pedido, nome: Option<&str>) -> Result<Vec<u8>, String> {
                         .ok_or_else(|| ctx("ENV sem valor".into()))?;
                     vec![(k.to_string(), v.trim().to_string())]
                 };
-                for (k, v) in pares {
+                for (k, v) in pairs {
                     e.cfg.env.retain(|(c, _)| *c != k);
                     e.cfg.env.push((k.clone(), v.clone()));
                     e.args.insert(k, v);
                 }
             }
             "WORKDIR" => {
-                let d = expande(resto, &e.args);
+                let d = expand(rest, &e.args);
                 let abs = if d.starts_with('/') {
-                    normaliza(&d)
+                    normalize(&d)
                 } else {
-                    normaliza(&format!(
+                    normalize(&format!(
                         "{}/{d}",
                         if e.cfg.workdir.is_empty() {
                             "/"
@@ -689,34 +689,34 @@ pub fn constroi(p: &Pedido, nome: Option<&str>) -> Result<Vec<u8>, String> {
                         }
                     ))
                 };
-                dirs_ate(&mut e.nos, &abs);
+                dirs_until(&mut e.nodes, &abs);
                 e.cfg.workdir = abs;
             }
-            "USER" => e.cfg.user = expande(resto, &e.args),
-            "CMD" => e.cfg.cmd = comando(resto, &e.shell),
+            "USER" => e.cfg.user = expand(rest, &e.args),
+            "CMD" => e.cfg.cmd = command(rest, &e.shell),
             "ENTRYPOINT" => {
-                e.cfg.entrypoint = comando(resto, &e.shell);
+                e.cfg.entrypoint = command(rest, &e.shell);
                 e.cfg.cmd = Vec::new();
             }
             "SHELL" => {
-                if let Ok(v) = serde_json::from_str::<Vec<String>>(resto) {
+                if let Ok(v) = serde_json::from_str::<Vec<String>>(rest) {
                     e.shell = v;
                 }
             }
             "RUN" => {
-                let args = comando(resto, &e.shell);
-                roda(e, args).map_err(&ctx)?;
+                let args = command(rest, &e.shell);
+                run(e, args).map_err(&ctx)?;
             }
             "COPY" | "ADD" => {
-                let ex = expande(resto, &e.args);
+                let ex = expand(rest, &e.args);
                 let mut pal = divide(&ex);
-                let (mut de, mut dono) = (None, None);
+                let (mut from, mut owner) = (None, None);
                 pal.retain(|x| {
                     if let Some(v) = x.strip_prefix("--from=") {
-                        de = Some(v.to_string());
+                        from = Some(v.to_string());
                         false
                     } else if let Some(v) = x.strip_prefix("--chown=") {
-                        dono = Some(v.to_string());
+                        owner = Some(v.to_string());
                         false
                     } else {
                         !x.starts_with("--chmod=") && !x.starts_with("--link")
@@ -726,8 +726,8 @@ pub fn constroi(p: &Pedido, nome: Option<&str>) -> Result<Vec<u8>, String> {
                     return Err(ctx("faltam origem e destino".into()));
                 }
                 let dest_txt = pal.pop().expect("tem destino");
-                let dono = dono
-                    .map(|d| resolve_dono(&e.nos, &d))
+                let owner = owner
+                    .map(|d| resolve_owner(&e.nodes, &d))
                     .transpose()
                     .map_err(&ctx)?;
                 let base = if e.cfg.workdir.is_empty() {
@@ -736,27 +736,29 @@ pub fn constroi(p: &Pedido, nome: Option<&str>) -> Result<Vec<u8>, String> {
                     &e.cfg.workdir
                 };
                 let dest = if dest_txt.starts_with('/') {
-                    normaliza(&dest_txt)
+                    normalize(&dest_txt)
                 } else {
-                    normaliza(&format!("{base}/{dest_txt}"))
+                    normalize(&format!("{base}/{dest_txt}"))
                 };
                 let dest_dir = dest_txt.ends_with('/')
-                    || e.nos.get(&dest).is_some_and(|n| n.mode & S_IFMT == S_IFDIR)
+                    || e.nodes
+                        .get(&dest)
+                        .is_some_and(|n| n.mode & S_IFMT == S_IFDIR)
                     || pal.len() > 1
                     || pal.iter().any(|s| s.contains(['*', '?']));
-                if let Some(ref_) = de {
-                    let fonte = match achado(&estagios, &atual_clone_nos(e), &ref_) {
+                if let Some(ref_) = from {
+                    let source = match found(&stages, &current_clone_nodes(e), &ref_) {
                         Some(n) => n,
-                        None => carrega_imagem(&ref_).map_err(&ctx)?.0,
+                        None => load_image(&ref_).map_err(&ctx)?.0,
                     };
                     for s in &pal {
-                        let nome = s.rsplit('/').next().unwrap_or(s);
-                        let alvo = if dest_dir {
-                            format!("{}/{nome}", dest.trim_end_matches('/'))
+                        let name = s.rsplit('/').next().unwrap_or(s);
+                        let target = if dest_dir {
+                            format!("{}/{name}", dest.trim_end_matches('/'))
                         } else {
                             dest.clone()
                         };
-                        copia_de_nos(&mut e.nos, &fonte, s, &alvo, dono).map_err(&ctx)?;
+                        copy_of_nodes(&mut e.nodes, &source, s, &target, owner).map_err(&ctx)?;
                     }
                 } else {
                     for s in &pal {
@@ -767,38 +769,38 @@ pub fn constroi(p: &Pedido, nome: Option<&str>) -> Result<Vec<u8>, String> {
                                     .into(),
                             ));
                         }
-                        let achados = lista_com_glob(p.contexto, s);
-                        if achados.is_empty() {
+                        let hits = list_with_glob(p.context, s);
+                        if hits.is_empty() {
                             return Err(ctx(format!("{s}: nao existe no contexto")));
                         }
-                        for rel in achados {
-                            if ign.vale(&rel) {
+                        for rel in hits {
+                            if ign.holds(&rel) {
                                 return Err(ctx(format!("{rel}: ignorado pelo .dockerignore")));
                             }
-                            let origem: PathBuf = p.contexto.join(&rel);
-                            let nome = rel.rsplit('/').next().unwrap_or(&rel);
-                            let eh_pasta = origem.is_dir();
-                            let alvo = if dest_dir && !eh_pasta {
-                                format!("{}/{nome}", dest.trim_end_matches('/'))
+                            let origin: PathBuf = p.context.join(&rel);
+                            let name = rel.rsplit('/').next().unwrap_or(&rel);
+                            let is_folder = origin.is_dir();
+                            let target = if dest_dir && !is_folder {
+                                format!("{}/{name}", dest.trim_end_matches('/'))
                             } else {
                                 dest.clone()
                             };
                             let tar_local = inst == "ADD"
-                                && !eh_pasta
+                                && !is_folder
                                 && [".tar", ".tar.gz", ".tgz"]
                                     .iter()
-                                    .any(|x| nome.ends_with(x));
+                                    .any(|x| name.ends_with(x));
                             if tar_local {
-                                let dados =
-                                    std::fs::read(&origem).map_err(|er| ctx(er.to_string()))?;
-                                extrai_tar(&mut e.nos, &dados, &dest).map_err(&ctx)?;
+                                let data =
+                                    std::fs::read(&origin).map_err(|er| ctx(er.to_string()))?;
+                                extract_tar(&mut e.nodes, &data, &dest).map_err(&ctx)?;
                             } else {
-                                copia_do_host(
-                                    &mut e.nos,
-                                    &origem,
+                                host_copy(
+                                    &mut e.nodes,
+                                    &origin,
                                     &rel,
-                                    &alvo,
-                                    dono.unwrap_or((0, 0)),
+                                    &target,
+                                    owner.unwrap_or((0, 0)),
                                     &ign,
                                 )
                                 .map_err(&ctx)?;
@@ -809,43 +811,39 @@ pub fn constroi(p: &Pedido, nome: Option<&str>) -> Result<Vec<u8>, String> {
             }
             // Metadados que só descrevem a imagem para quem a roda: aceitos, sem efeito aqui.
             "HEALTHCHECK" => {
-                e.cfg.saude = healthcheck(&expande(resto, &e.args), &e.shell).map_err(&ctx)?
+                e.cfg.health = healthcheck(&expand(rest, &e.args), &e.shell).map_err(&ctx)?
             }
             "EXPOSE" | "LABEL" | "VOLUME" | "STOPSIGNAL" | "MAINTAINER" | "ONBUILD" => {}
-            outra => return Err(ctx(format!("instrucao desconhecida: {outra}"))),
+            other => return Err(ctx(format!("instrucao desconhecida: {other}"))),
         }
     }
-    let final_ = if parou {
-        estagios.pop()
+    let final_ = if stopped {
+        stages.pop()
     } else {
-        atual.or_else(|| estagios.pop())
+        current.or_else(|| stages.pop())
     }
     .ok_or("o Dockerfile nao tem FROM")?;
-    if let Some(a) = &p.alvo
-        && !parou
-        && final_.nome.as_deref() != Some(a)
+    if let Some(a) = &p.target
+        && !stopped
+        && final_.name.as_deref() != Some(a)
     {
         return Err(format!("--target {a}: estagio inexistente"));
     }
-    let nos: Vec<No> = final_.nos.into_values().collect();
-    Ok(imagem::empacota(
-        &imagem::camada_de(&nos),
-        &final_.cfg,
-        nome,
-    ))
+    let nodes: Vec<Node> = final_.nodes.into_values().collect();
+    Ok(image::pack(&image::layer_of(&nodes), &final_.cfg, name))
 }
 
-fn atual_clone_nos(e: &Estagio) -> Option<Estagio> {
+fn current_clone_nodes(e: &Stage) -> Option<Stage> {
     Some(e.clone())
 }
 
 #[cfg(test)]
-mod testes {
+mod tests {
     use super::*;
 
     #[test]
-    fn junta_linhas_e_ignora_comentarios() {
-        let i = instrucoes("# c\nFROM a\nRUN x \\\n  # no meio\n  y\n\nCMD [\"z\"]\n");
+    fn joins_lines_and_ignores_comments() {
+        let i = instructions("# c\nFROM a\nRUN x \\\n  # no meio\n  y\n\nCMD [\"z\"]\n");
         assert_eq!(
             i,
             vec![
@@ -857,13 +855,13 @@ mod testes {
     }
 
     #[test]
-    fn expansao_de_variaveis() {
+    fn variable_expansion() {
         let v: BTreeMap<String, String> = [("A".to_string(), "1".to_string())].into();
-        assert_eq!(expande("$A-${A}-${B:-d}-${A:+s}-\\$A", &v), "1-1-d-s-$A");
+        assert_eq!(expand("$A-${A}-${B:-d}-${A:+s}-\\$A", &v), "1-1-d-s-$A");
     }
 
     #[test]
-    fn palavras_com_aspas() {
+    fn words_with_quotes() {
         assert_eq!(
             divide("a \"b c\" d\\ e 'f g'"),
             vec!["a", "b c", "d e", "f g"]
@@ -872,45 +870,45 @@ mod testes {
 
     #[test]
     fn dockerignore() {
-        let i = Ignora(vec![
+        let i = Ignore(vec![
             (false, "*.log".into()),
             (false, "node_modules".into()),
             (true, "keep.log".into()),
         ]);
         assert!(
-            i.vale("a.log")
-                && i.vale("node_modules/x/y")
-                && !i.vale("keep.log")
-                && !i.vale("src/a.rs")
+            i.holds("a.log")
+                && i.holds("node_modules/x/y")
+                && !i.holds("keep.log")
+                && !i.holds("src/a.rs")
         );
     }
 
     #[test]
-    fn constroi_de_scratch_com_copy() {
+    fn build_from_scratch_with_copy() {
         let dir = std::env::temp_dir().join(format!("elfo-df-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), "ola").unwrap();
         std::fs::write(dir.join("sub/b.txt"), "b").unwrap();
-        let p = Pedido {
-            texto: "FROM scratch\nARG V=7\nENV X=$V\nWORKDIR /app\nCOPY a.txt .\nCOPY sub/ /dados/\nENTRYPOINT [\"/bin/x\"]\nCMD [\"-v\"]\n",
-            contexto: &dir,
+        let p = Request {
+            text: "FROM scratch\nARG V=7\nENV X=$V\nWORKDIR /app\nCOPY a.txt .\nCOPY sub/ /dados/\nENTRYPOINT [\"/bin/x\"]\nCMD [\"-v\"]\n",
+            context: &dir,
             args: vec![],
-            alvo: None,
+            target: None,
         };
-        let tar = constroi(&p, Some("t:1")).unwrap();
-        let img = imagem::le_bytes(&tar).unwrap();
+        let tar = build(&p, Some("t:1")).unwrap();
+        let img = image::read_bytes(&tar).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(img.config.entrypoint, vec!["/bin/x"]);
         assert_eq!(img.config.cmd, vec!["-v"]);
         assert_eq!(img.config.workdir, "/app");
         assert_eq!(img.config.env, vec![("X".to_string(), "7".to_string())]);
-        let achei = |c: &str| {
-            img.entradas
+        let found = |c: &str| {
+            img.inputs
                 .iter()
-                .find(|n| n.caminho == c)
-                .map(|n| n.dados.clone())
+                .find(|n| n.path == c)
+                .map(|n| n.data.clone())
         };
-        assert_eq!(achei("/app/a.txt").unwrap(), b"ola");
-        assert_eq!(achei("/dados/b.txt").unwrap(), b"b");
+        assert_eq!(found("/app/a.txt").unwrap(), b"ola");
+        assert_eq!(found("/dados/b.txt").unwrap(), b"b");
     }
 }

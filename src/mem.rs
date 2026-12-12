@@ -42,7 +42,7 @@ pub unsafe fn write(addr: u64, size: usize, v: u64) {
 /// `addr..addr+len` deve ser memória legível, que fique válida pela vida de `'a`.
 pub unsafe fn slice<'a>(addr: u64, len: usize) -> &'a [u8] {
     // O kernel do Windows não passa pelo tratador de falhas: o mapeamento tem de estar montado.
-    crate::mm::toca(addr, len);
+    crate::mm::touch(addr, len);
     // SAFETY: o chamador garante validade e legibilidade do intervalo.
     unsafe { std::slice::from_raw_parts(addr as *const u8, len) }
 }
@@ -64,7 +64,7 @@ pub unsafe fn cstr(addr: u64, max: usize) -> String {
 /// `addr..addr+len` deve ser memória gravável do convidado, sem alias durante o uso.
 pub unsafe fn slice_mut<'a>(addr: u64, len: usize) -> &'a mut [u8] {
     // O kernel do Windows não passa pelo tratador de falhas: o mapeamento tem de estar montado.
-    crate::mm::toca(addr, len);
+    crate::mm::touch(addr, len);
     // SAFETY: o chamador garante validade, escrita e exclusividade do intervalo.
     unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) }
 }
