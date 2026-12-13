@@ -53,6 +53,12 @@ thread_local! {
     static EVENT: Cell<usize> = const { Cell::new(0) };
 }
 
+/// In a forked child: the event belongs to the parent's handle table, and the number kept here
+/// may name something else by now.
+pub fn in_child() {
+    EVENT.set(0);
+}
+
 /// An `AFD_POLL` request. The block the kernel reads and writes is `AFD_POLL_INFO`: the
 /// timeout, the number of handles, then two words for each (handle; events and status).
 struct Request {
