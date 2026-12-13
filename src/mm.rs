@@ -872,6 +872,12 @@ pub fn commit_rw(addr: u64, len: u64) -> Result<(), String> {
 
 /// VirtualProtect piece by piece; error if any stretch is not mapped.
 fn protect_regions(addr: u64, len: u64, prot: u32) -> Result<(), i64> {
+    // One call covers a range inside a single reservation, all committed; it changes nothing when
+    // it cannot. Querying first costs time in proportion to the whole run of equal pages after
+    // `addr`, which is huge in an arena that malloc opens bit by bit.
+    if section::protect(addr, len, prot).is_ok() {
+        return Ok(());
+    }
     section::regions(addr, len, |a, n, info| {
         if info.State != MEM_COMMIT {
             return Err(-ENOMEM);
