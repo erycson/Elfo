@@ -212,12 +212,13 @@ pub fn start() {
 /// `docker stop` leaves a file; the init process gets SIGTERM (it may ignore it, as on Linux,
 /// and then the stopper kills after the grace period).
 fn control() {
-    let mut tick = 0u32;
+    let watch = crate::status::DirWatch::new(&crate::status::ctl_dir());
+    let mut saved = Instant::now();
     loop {
-        std::thread::sleep(Duration::from_millis(250));
+        watch.wait(Duration::from_millis(250));
         let _p = crate::threads::port_host();
-        tick += 1;
-        if tick.is_multiple_of(20) {
+        if saved.elapsed() >= Duration::from_secs(5) {
+            saved = Instant::now();
             crate::layer::autosave();
         }
         if let Some(signal) = crate::status::take_signal() {

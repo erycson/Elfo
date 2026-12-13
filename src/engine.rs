@@ -1730,6 +1730,8 @@ fn finish(p: &Pending, capture: bool) -> (i32, Vec<u8>) {
             }
         }
     };
+    // The exit file wakes it at once; output is still looked at on the timer.
+    let watch = status::DirWatch::new(p.base.parent().unwrap_or(std::path::Path::new(".")));
     let code = loop {
         if let Some(code) = p.code() {
             drain(&mut kept);
@@ -1742,7 +1744,7 @@ fn finish(p: &Pending, capture: bool) -> (i32, Vec<u8>) {
         if interrupted() {
             break 130;
         }
-        std::thread::sleep(Duration::from_millis(30));
+        watch.wait(Duration::from_millis(30));
     };
     p.clean();
     (code, kept)

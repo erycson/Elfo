@@ -5,8 +5,15 @@
 //! folder, which the sandbox lets it write) and `ctl_dir` in the file says where.
 
 use std::collections::BTreeMap;
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_FILE_NAME, FindCloseChangeNotification, FindFirstChangeNotificationW,
+    FindNextChangeNotification,
+};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 pub const VAR_ID: &str = "ELFO_ID";
 /// Where the container writes its health and reads `stop` (inside the sandbox it is the
@@ -15,6 +22,43 @@ pub const VAR_CTL: &str = "ELFO_CTL";
 
 pub fn ctl_dir() -> PathBuf {
     std::env::var_os(VAR_CTL).map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// Wakes as soon as a file is created, renamed or removed in a folder. Requests and their answers
+/// are files, and looking for them on a timer alone made every `exec` take a quarter of a second.
+pub struct DirWatch(HANDLE);
+
+impl DirWatch {
+    pub fn new(dir: &std::path::Path) -> Self {
+        let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: NUL-terminated path; a folder that cannot be watched gives an invalid handle.
+        Self(unsafe {
+            FindFirstChangeNotificationW(path.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME)
+        })
+    }
+
+    /// Returns at the next change, or after `most` with none.
+    pub fn wait(&self, most: Duration) {
+        if self.0 == INVALID_HANDLE_VALUE {
+            return std::thread::sleep(most);
+        }
+        // SAFETY: the handle lives as long as `self`; re-arming comes before the caller looks, so
+        // a change made meanwhile signals it again.
+        unsafe {
+            if WaitForSingleObject(self.0, most.as_millis() as u32) == WAIT_OBJECT_0 {
+                FindNextChangeNotification(self.0);
+            }
+        }
+    }
+}
+
+impl Drop for DirWatch {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: opened in `new`, closed only here.
+            unsafe { FindCloseChangeNotification(self.0) };
+        }
+    }
 }
 
 pub type Fields = BTreeMap<String, String>;
