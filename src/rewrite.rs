@@ -27,7 +27,7 @@ use crate::signals::delivery;
 use crate::{elf_image, mem, mm, process, sys, trace};
 use iced_x86::{
     Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, InstructionInfoFactory,
-    MemoryOperand, OpKind, Register,
+    MemoryOperand, Mnemonic, OpKind, Register,
 };
 use std::{env, ptr, slice};
 use windows_sys::Win32::System::Memory::{
@@ -249,13 +249,8 @@ fn fs_tramp(ins: &Instruction, targets: &[u64], code: &[u8], ip0: u64) -> Option
     {
         return None;
     }
-    let used: Vec<Register> = InstructionInfoFactory::new()
-        .info(ins)
-        .used_registers()
-        .iter()
-        .map(|u| u.register().full_register())
-        .collect();
-    if used.contains(&Register::RSP) {
+    let used = registers(ins);
+    if used & bit(Register::RSP) != 0 {
         return None;
     }
     // The window: the access plus, if it is too short for the jmp, what follows it.
@@ -268,7 +263,7 @@ fn fs_tramp(ins: &Instruction, targets: &[u64], code: &[u8], ip0: u64) -> Option
     if lands_in(targets, begin + 1, ret - 1) {
         return None;
     }
-    let s = *SCRATCH.iter().find(|r| !used.contains(r))?;
+    let s = *SCRATCH.iter().find(|&&r| used & bit(r) == 0)?;
 
     let mut access = *ins;
     access.set_segment_prefix(Register::None);
@@ -289,12 +284,12 @@ fn fs_tramp(ins: &Instruction, targets: &[u64], code: &[u8], ip0: u64) -> Option
     enc.encode(&access, 0).ok()?;
     let redone = enc.take_buffer();
 
-    let mut body = Vec::with_capacity(48);
+    let mut body = Vec::with_capacity(64);
     body.extend_from_slice(&LEA_RED_ZONE_LOW);
-    body.extend(push_pop(s, false));
-    body.extend(load_base_fs(s));
-    body.extend(redone);
-    body.extend(push_pop(s, true));
+    push_pop(&mut body, s, false);
+    body.extend_from_slice(&load_base_fs(s));
+    body.extend_from_slice(&redone);
+    push_pop(&mut body, s, true);
     body.extend_from_slice(&LEA_RED_ZONE_TOP);
     body.extend_from_slice(&code[(ins.next_ip() - ip0) as usize..(ret - ip0) as usize]);
     Some(Tramp {
@@ -309,24 +304,51 @@ fn fs_tramp(ins: &Instruction, targets: &[u64], code: &[u8], ip0: u64) -> Option
 const LEA_RED_ZONE_LOW: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0x80];
 const LEA_RED_ZONE_TOP: [u8; 8] = [0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00];
 
-/// `push r` (or `pop r`) for a 64-bit register.
-fn push_pop(r: Register, pop: bool) -> Vec<u8> {
-    let n = r.number() as u8;
-    let mut v = Vec::with_capacity(2);
-    if n >= 8 {
-        v.push(0x41);
+/// Bit of a register's full 64-bit form, in a set of general registers (others: none).
+fn bit(r: Register) -> u32 {
+    let full = r.full_register();
+    if full.is_gpr64() {
+        1 << full.number()
+    } else {
+        0
     }
-    v.push(if pop { 0x58 } else { 0x50 } + (n & 7));
-    v
+}
+
+/// The general registers `ins` reads or writes. A program has thousands of `fs:` accesses (stack
+/// canaries), rewritten at every exec: the usual ones use only the registers they name.
+fn registers(ins: &Instruction) -> u32 {
+    use Mnemonic::{Add, And, Cmp, Mov, Or, Sub, Test, Xor};
+    if matches!(
+        ins.mnemonic(),
+        Mov | Add | Sub | And | Or | Xor | Cmp | Test
+    ) {
+        let named = (0..ins.op_count())
+            .filter(|&i| ins.op_kind(i) == OpKind::Register)
+            .fold(0, |set, i| set | bit(ins.op_register(i)));
+        return named | bit(ins.memory_base()) | bit(ins.memory_index());
+    }
+    InstructionInfoFactory::new()
+        .info(ins)
+        .used_registers()
+        .iter()
+        .fold(0, |set, u| set | bit(u.register()))
+}
+
+/// Appends `push r` (or `pop r`) for a 64-bit register.
+fn push_pop(body: &mut Vec<u8>, r: Register, pop: bool) {
+    let n = r.number() as u8;
+    if n >= 8 {
+        body.push(0x41);
+    }
+    body.push(if pop { 0x58 } else { 0x50 } + (n & 7));
 }
 
 /// `mov r, gs:[TEB_FS_OFF]`: reads the Linux fs base from the current thread's TEB.
-fn load_base_fs(r: Register) -> Vec<u8> {
+fn load_base_fs(r: Register) -> [u8; 9] {
     let n = r.number() as u8;
     let rex = 0x48 | if n >= 8 { 0x04 } else { 0 };
-    let mut v = vec![0x65, rex, 0x8B, ((n & 7) << 3) | 0x04, 0x25];
-    v.extend_from_slice(&TEB_FS_OFF.to_le_bytes());
-    v
+    let [a, b, c, d] = TEB_FS_OFF.to_le_bytes();
+    [0x65, rex, 0x8B, ((n & 7) << 3) | 0x04, 0x25, a, b, c, d]
 }
 
 /// Syscall stub body: the copy of the window, then the call to `sys::fast` in the Win64 ABI.
@@ -426,11 +448,11 @@ pub fn rewrite(elf: &Elf, base: u64) -> Result<Vec<Instruction>, String> {
 /// Rewrites `addr..addr+len` (RW memory already filled) and returns the int3 points.
 pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
     // SAFETY: the caller guarantees the range is readable and writable guest memory.
-    let code = unsafe { mem::slice(addr, len) }.to_vec();
+    // Borrowed only while scanning: what follows writes over it.
     let Scan {
         mut traps,
         mut tramps,
-    } = scan(&code, addr);
+    } = scan(unsafe { mem::slice(addr, len) }, addr);
     if !tramps.is_empty() && env::var_os(VAR_WITHOUT_TRAMP).is_none() {
         match install(&tramps, addr + len as u64) {
             Some(nos_stubs) => {
@@ -494,7 +516,17 @@ fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
         return None;
     }
     let ips: Vec<u64> = tramps.iter().map(|t| t.ip).collect();
-    let len = (tramps.len() as u64 * STUB_MAX as u64).next_multiple_of(GRAN);
+    // Packed, each on a 16-byte boundary: a program has thousands, and every page is a fault.
+    let mut size = 0;
+    let offsets: Vec<u64> = tramps
+        .iter()
+        .map(|t| {
+            let at = size;
+            size += ((t.body.len() + JMP_LEN as usize) as u64).next_multiple_of(16);
+            at
+        })
+        .collect();
+    let len = size.next_multiple_of(GRAN);
     let pool = allocate_block(len, &ips, end)?;
     if let Ok(mut b) = BLOCKS.write() {
         b.push((pool, pool + len));
@@ -502,7 +534,7 @@ fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
     let mut nos_stubs = Vec::new();
     // The block is RW while the stubs are written; afterwards it becomes RX (W^X).
     for (i, t) in tramps.iter().enumerate() {
-        let at = pool + (i * STUB_MAX) as u64;
+        let at = pool + offsets[i];
         let code = finish(&t.body, at, t.ret);
         if t.sys.code() == Code::Syscall {
             // The syscall is the last instruction of the window; before it comes what was relocated.
@@ -535,7 +567,7 @@ fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
         tramps.len()
     );
     for (i, t) in tramps.iter().enumerate() {
-        let target = pool + (i * STUB_MAX) as u64;
+        let target = pool + offsets[i];
         let rel = target as i64 - (t.ip as i64 + JMP_LEN as i64);
         let rel = i32::try_from(rel).expect("stub out of range (checked earlier)");
         let window = (t.ret - t.ip) as usize;

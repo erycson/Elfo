@@ -1422,16 +1422,23 @@ pub fn read_everything(dirfd: u64, path: &str) -> Result<Vec<u8>, i64> {
     if fd < 0 {
         return Err(fd);
     }
-    let mut everything = Vec::new();
-    let mut block = vec![0; 1 << 20];
+    // One allocation of the file's size (programs of megabytes are read on every exec); one byte
+    // more, so that the end is seen without growing. /proc files say 0 and grow as they are read.
+    let size = ops::stat_at(dirfd, path, true).map_or(0, |s| s.size as usize);
+    let mut everything = vec![0; if size == 0 { 4096 } else { size + 1 }];
+    let mut done = 0;
     let r = loop {
-        match read(fd as u64, &mut block) {
+        if done == everything.len() {
+            everything.resize(done * 2, 0);
+        }
+        match read(fd as u64, &mut everything[done..]) {
             0 => break Ok(()),
             n if n < 0 => break Err(n),
-            n => everything.extend_from_slice(&block[..n as usize]),
+            n => done += n as usize,
         }
     };
     close(fd as u64);
+    everything.truncate(done);
     r.map(|()| everything)
 }
 
