@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Builds the Elfo documentation site (static HTML, ready for GitHub Pages).
 
-    python docs-site/build.py            # writes docs-site/_site
+    python docs/build.py            # writes docs/_site
     python -m pip install markdown       # the only dependency
 
-Sources: docs-site/content/<lang>/<NN-slug>.md, one folder per language (en, pt, es, zh), the
+Sources: docs/content/<lang>/<NN-slug>.md, one folder per language (en, pt, es, zh), the
 same file names in every language. Each file starts with a front matter block:
 
     ---

@@ -93,7 +93,7 @@ One line per module in `src\`.
 | `veh` | Vectored exception handler |
 | `yaml` | YAML value type over `saphyr` |
 
-Other folders: `docs\` holds `COMPATIBILITY.md` and `ram-blocks.md`; `docs-site\` builds this site; `examples\` has an example program.
+Other folders: `docs\` builds this site; `examples\` has an example program.
 
 ## Design rules
 
@@ -104,4 +104,4 @@ Other folders: `docs\` holds `COMPATIBILITY.md` and `ram-blocks.md`; `docs-site\
 
 ## Docs site
 
-`docs-site\build.py` builds the site from `docs-site\content\<lang>\NN-slug.md`. It needs `python -m pip install markdown`. Each page starts with a front matter block (`title`, `section`), and the numeric prefix sets the order.
+`docs\build.py` builds the site from `docs\content\<lang>\NN-slug.md`. It needs `python -m pip install markdown`. Each page starts with a front matter block (`title`, `section`), and the numeric prefix sets the order.

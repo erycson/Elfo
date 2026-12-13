@@ -93,7 +93,7 @@ cargo clippy --all-targets -- -D warnings
 | `veh` | 向量化异常处理程序 |
 | `yaml` | 基于 `saphyr` 的 YAML 值类型 |
 
-其他文件夹：`docs\` 存放 `COMPATIBILITY.md` 和 `ram-blocks.md`；`docs-site\` 用于构建本站点；`examples\` 中有一个示例程序。
+其他文件夹：`docs\` 用于构建本站点；`examples\` 中有一个示例程序。
 
 ## 设计规则
 
@@ -104,4 +104,4 @@ cargo clippy --all-targets -- -D warnings
 
 ## 文档站点
 
-`docs-site\build.py` 从 `docs-site\content\<lang>\NN-slug.md` 构建站点。它需要 `python -m pip install markdown`。每个页面以一个 front matter 块（`title`、`section`）开头，数字前缀决定顺序。
+`docs\build.py` 从 `docs\content\<lang>\NN-slug.md` 构建站点。它需要 `python -m pip install markdown`。每个页面以一个 front matter 块（`title`、`section`）开头，数字前缀决定顺序。

@@ -93,7 +93,7 @@ Una línea por módulo en `src\`.
 | `veh` | Manejador de excepciones vectorizado |
 | `yaml` | Tipo de valor YAML sobre `saphyr` |
 
-Otras carpetas: `docs\` contiene `COMPATIBILITY.md` y `ram-blocks.md`; `docs-site\` genera este sitio; `examples\` tiene un programa de ejemplo.
+Otras carpetas: `docs\` genera este sitio; `examples\` tiene un programa de ejemplo.
 
 ## Reglas de diseño
 
@@ -104,4 +104,4 @@ Otras carpetas: `docs\` contiene `COMPATIBILITY.md` y `ram-blocks.md`; `docs-sit
 
 ## Sitio de documentación
 
-`docs-site\build.py` genera el sitio a partir de `docs-site\content\<lang>\NN-slug.md`. Requiere `python -m pip install markdown`. Cada página empieza con un bloque de front matter (`title`, `section`), y el prefijo numérico define el orden.
+`docs\build.py` genera el sitio a partir de `docs\content\<lang>\NN-slug.md`. Requiere `python -m pip install markdown`. Cada página empieza con un bloque de front matter (`title`, `section`), y el prefijo numérico define el orden.
