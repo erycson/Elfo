@@ -519,3 +519,138 @@ fn shared_pid_namespaces() {
     ok(&home, &["rm", "-f", "j", "t"]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shared_ipc_namespaces() {
+    let (busybox, ipc) = (fixture("alpine/busybox"), fixture("musl/ipc"));
+    if !busybox.is_file() || !ipc.is_file() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("elfo-ipcns-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::copy(&ipc, ctx.join("ipc")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY ipc /bin/ipc\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "ipc:1", ctx.to_str().expect("utf8")],
+    );
+
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "a",
+            "--ipc",
+            "shareable",
+            "--shm-size",
+            "1m",
+            "ipc:1",
+            "/bin/ipc",
+            "make",
+        ],
+    );
+    for _ in 0..100 {
+        if ok(&home, &["logs", "a"]).contains("ready") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // The joiner has the donor's /dev/shm, with its size.
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--ipc",
+            "container:a",
+            "ipc:1",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            "busybox stat -f -c blocks=%b /dev/shm; /bin/ipc use",
+        ],
+    );
+    assert!(out.contains("blocks=256"), "{out}");
+    assert!(
+        out.contains("from-sysv from-posix from-msg from-mq"),
+        "{out}"
+    );
+    assert_eq!(ok(&home, &["wait", "a"]).trim(), "0");
+    let answer = ok(&home, &["logs", "a"]);
+    assert!(answer.contains("answer back-sysv back-posix"), "{answer}");
+
+    // The namespace outlives its first container, and `host` is one for all who ask.
+    ok(
+        &home,
+        &[
+            "run", "-d", "--name", "h", "--ipc", "host", "ipc:1", "/bin/ipc", "make",
+        ],
+    );
+    for _ in 0..100 {
+        if ok(&home, &["logs", "h"]).contains("ready") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let out = ok(
+        &home,
+        &["run", "--rm", "--ipc", "host", "ipc:1", "/bin/ipc", "use"],
+    );
+    assert!(out.contains("from-sysv from-posix"), "{out}");
+    assert_eq!(ok(&home, &["wait", "h"]).trim(), "0");
+    ok(&home, &["rm", "h"]);
+
+    // `private`, the default, cannot be joined.
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "p",
+            "ipc:1",
+            "/bin/busybox",
+            "sleep",
+            "30",
+        ],
+    );
+    fails(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--ipc",
+            "container:p",
+            "ipc:1",
+            "/bin/ipc",
+            "use",
+        ],
+        "non-shareable IPC",
+    );
+    // `none` mounts no /dev/shm.
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--ipc",
+            "none",
+            "ipc:1",
+            "/bin/busybox",
+            "ls",
+            "/dev",
+        ],
+    );
+    assert!(!out.contains("shm"), "{out}");
+    ok(&home, &["rm", "-f", "a", "p"]);
+    let _ = std::fs::remove_dir_all(&root);
+}

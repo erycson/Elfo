@@ -570,6 +570,17 @@ pub fn pids() -> Vec<u32> {
     })
 }
 
+/// The processes of the container whose first process is `root`.
+pub fn pids_of(root: u32) -> Vec<u32> {
+    open_table(root).map_or_else(Vec::new, |t| {
+        t.slots
+            .iter()
+            .map(|v| v.pid.load(SeqCst))
+            .filter(|&p| p != 0 && p != u32::MAX && !gone(p))
+            .collect()
+    })
+}
+
 /// The processes the namespace shows: this container's and the peers'.
 pub fn visible() -> Vec<u32> {
     let mut all = pids();

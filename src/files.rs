@@ -200,6 +200,15 @@ pub fn init(root: PathBuf, tmpfs: &[String]) {
     *TABLE.lock().expect("files mutex poisoned") = Some(new_table(root, tmpfs));
 }
 
+/// Takes part in the IPC namespace the container asked to share (no-op for a private one). The
+/// limits are already loaded: the size of the namespace's /dev/shm comes from them.
+pub fn share_ipc() {
+    if crate::ram::common::join() {
+        with(|t| t.ram.share_shm(crate::limits::shm_size()));
+        crate::ram::adopt();
+    }
+}
+
 /// RAM prefixes from ELFO_TMPFS (comma-separated). Absent = everything on disk.
 pub fn tmpfs_from_env() -> Vec<String> {
     std::env::var("ELFO_TMPFS")
@@ -2210,7 +2219,8 @@ fn sized_tmpfs(name: &str) -> Option<(&str, u64)> {
             return Some((at, n as u64));
         }
         if at == "/dev/shm" {
-            return Some((at, crate::limits::shm_size()));
+            let size = crate::ram::shared_shm_size().unwrap_or_else(crate::limits::shm_size);
+            return Some((at, size));
         }
         at = &at[..at.rfind('/')?];
         if at.is_empty() {

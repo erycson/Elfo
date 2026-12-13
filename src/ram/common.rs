@@ -26,16 +26,32 @@ struct Head {
     nodes: u64,
     /// Descriptors in transit via `SCM_RIGHTS`.
     passage: u64,
-    /// The open FIFOs: (key, ring).
-    fifos: u64,
-    /// The inotify watches (0 = no instance yet).
-    watches: u64,
     /// The registry of SysV IPC and POSIX queues (0 = none yet).
     sysv: u64,
-    /// The pseudo-terminals (0 = none yet).
+    /// Root processes of the containers of a shared IPC namespace.
+    members: Vector,
+    /// The /dev/shm of the namespace's first container (0 = not set) and its size.
+    shm: u64,
+    shm_size: u64,
+}
+
+/// What stays each container's own even when the IPC namespace (and so this memory) is shared.
+#[repr(C)]
+struct Private {
+    fifos: u64,
+    watches: u64,
     ptys: u64,
-    /// The table of virtual permissions of disk files (0 = none yet).
     perm: u64,
+    uts: u64,
+}
+
+/// Where a shared namespace is mapped: the pointers inside are the same in every container.
+const SHARED_AT: u64 = 0x2100_0000_0000;
+
+fn namespace() -> Option<&'static str> {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| std::env::var(crate::ipcns::VAR_IPCNS).ok())
+        .as_deref()
 }
 
 struct Heap {
@@ -50,8 +66,19 @@ unsafe impl Sync for Heap {}
 fn heap() -> &'static Heap {
     static HEAP: OnceLock<Heap> = OnceLock::new();
     HEAP.get_or_init(|| {
-        let section = section::create_reserve(SIZE).expect("temp FS common memory");
-        let base = section::map(&section, 0, SIZE, PAGE_READWRITE, None)
+        let name = |kind: &str| {
+            namespace().map(|n| {
+                format!("Local\\elfo-{kind}-{n}\0")
+                    .encode_utf16()
+                    .collect::<Vec<u16>>()
+            })
+        };
+        let (section, at) = match name("ipc") {
+            Some(n) => (section::create_named(SIZE, &n), Some(SHARED_AT)),
+            None => (section::create_reserve(SIZE), None),
+        };
+        let section = section.expect("temp FS common memory");
+        let base = section::map(&section, 0, SIZE, PAGE_READWRITE, at)
             .expect("view of the common memory")
             .base;
         section::commit(base, GRAIN).expect("commit of the common memory");
@@ -60,16 +87,27 @@ fn heap() -> &'static Heap {
             lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: 1,
         };
-        // SAFETY: anonymous inheritable mutex.
-        let mutex = unsafe { CreateMutexW(&sa, 0, std::ptr::null()) };
+        let lock_name = name("lock");
+        let lock_name = lock_name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr());
+        // SAFETY: inheritable mutex; the name, if any, ends in zero.
+        let mutex = unsafe { CreateMutexW(&sa, 0, lock_name) };
         assert!(!mutex.is_null(), "common memory mutex");
-        // SAFETY: the first page was just committed and is zeroed.
+        // SAFETY: the first page is committed; a new one is zeroed. The mutex keeps two
+        // containers of a namespace from initializing it at once.
         unsafe {
+            WaitForSingleObject(mutex, u32::MAX);
             let c = base as *mut Head;
-            (*c).top = (size_of::<Head>() as u64).next_multiple_of(16);
-            (*c).with = GRAIN;
+            if (*c).top == 0 {
+                (*c).top = (size_of::<Head>() as u64).next_multiple_of(16);
+                (*c).with = GRAIN;
+            }
+            ReleaseMutex(mutex);
         }
         // The view keeps the section alive after the handle closes.
+        // A name lasts while a handle is open: a shared namespace keeps it.
+        if namespace().is_some() {
+            std::mem::forget(section);
+        }
         Heap { base, mutex }
     })
 }
@@ -154,16 +192,72 @@ pub fn passage_root() -> *mut u64 {
     unsafe { &raw mut (*head()).passage }
 }
 
+fn private() -> *mut Private {
+    static PRIVATE: OnceLock<u64> = OnceLock::new();
+    let a = *PRIVATE.get_or_init(|| {
+        let _t = lock();
+        allocate(size_of::<Private>()).expect("common memory")
+    });
+    a as *mut Private
+}
+
+/// Registers this container's root in the namespace and tells whether the namespace is shared.
+pub fn join() -> bool {
+    if namespace().is_none() {
+        return false;
+    }
+    let _t = lock();
+    // SAFETY: header field, with the lock held.
+    let members = unsafe { &mut (*head()).members };
+    members.push(std::process::id()).expect("common memory");
+    true
+}
+
+/// The processes that map this memory: the container's and those of the others of the namespace.
+pub fn processes() -> Vec<u32> {
+    let mut all = crate::tree::pids();
+    if namespace().is_some() {
+        let _t = lock();
+        // SAFETY: the vector is of u32, with the lock held.
+        for &root in unsafe { (*head()).members.slice::<u32>() }.iter() {
+            all.push(root);
+            all.extend(crate::tree::pids_of(root));
+        }
+        all.sort_unstable();
+        all.dedup();
+    }
+    all
+}
+
+/// The /dev/shm of the namespace: offers `own` (and its size) and gets the one that counts.
+pub fn shm(own: u64, size: u64) -> (u64, u64) {
+    let _t = lock();
+    // SAFETY: header fields, with the lock held.
+    unsafe {
+        let c = head();
+        if (*c).shm == 0 {
+            ((*c).shm, (*c).shm_size) = (own, size);
+        }
+        ((*c).shm, (*c).shm_size)
+    }
+}
+
 /// Where the open FIFOs are (0 = not created yet). With the lock held.
 pub fn fifos_root() -> *mut u64 {
-    // SAFETY: header field.
-    unsafe { &raw mut (*head()).fifos }
+    // SAFETY: field of the private block.
+    unsafe { &raw mut (*private()).fifos }
+}
+
+/// Where the hostname and domain are (0 = not created yet). With the lock held.
+pub fn uts_root() -> *mut u64 {
+    // SAFETY: field of the private block.
+    unsafe { &raw mut (*private()).uts }
 }
 
 /// Where the inotify watches are. With the lock held, or just to check whether they exist yet.
 pub fn watches_root() -> *mut u64 {
-    // SAFETY: header field.
-    unsafe { &raw mut (*head()).watches }
+    // SAFETY: field of the private block.
+    unsafe { &raw mut (*private()).watches }
 }
 
 /// Where the SysV IPC registry is. With the lock held.
@@ -174,14 +268,14 @@ pub fn sysv_root() -> *mut u64 {
 
 /// Where the pseudo-terminals are. With the lock held.
 pub fn ptys_root() -> *mut u64 {
-    // SAFETY: header field.
-    unsafe { &raw mut (*head()).ptys }
+    // SAFETY: field of the private block.
+    unsafe { &raw mut (*private()).ptys }
 }
 
 /// Where the virtual permissions table is. With the lock held, or just to check whether it exists.
 pub fn permissions_root() -> *mut u64 {
-    // SAFETY: header field.
-    unsafe { &raw mut (*head()).perm }
+    // SAFETY: field of the private block.
+    unsafe { &raw mut (*private()).perm }
 }
 
 /// Vector in the common memory. Zeroed is an empty vector. Only touched with the lock held.

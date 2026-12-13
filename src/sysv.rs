@@ -64,8 +64,6 @@ struct Reg {
     /// Last namespace created by `unshare`.
     next_ns: u32,
     entries: common::Vector,
-    host: Name,
-    domain: Name,
 }
 
 /// Host or domain name; `defined == 0` is the default.
@@ -1276,6 +1274,18 @@ const CLONE_NEWUSER: u64 = 0x1000_0000;
 const CLONE_NEWPID: u64 = 0x2000_0000;
 const CLONE_NEWNET: u64 = 0x4000_0000;
 
+/// The container's hostname and domain name. With the lock held.
+fn uts_names() -> &'static mut [Name; 2] {
+    let p = common::uts_root();
+    // SAFETY: field of the container's block; zero means "not created yet".
+    unsafe {
+        if *p == 0 {
+            *p = common::allocate(size_of::<[Name; 2]>()).expect("common memory");
+        }
+        &mut *(*p as *mut [Name; 2])
+    }
+}
+
 fn name_of(n: &Name, default: &str) -> String {
     if n.defined == 0 {
         return default.into();
@@ -1291,8 +1301,7 @@ pub fn uts(domain: bool) -> String {
         return name_of(&l[i], default);
     }
     let _t = common::lock();
-    let r = reg();
-    name_of(if domain { &r.domain } else { &r.host }, default)
+    name_of(&uts_names()[i], default)
 }
 
 /// Sets the hostname or domain name from the manifest, before the guest starts.
@@ -1312,8 +1321,7 @@ pub fn init_uts(domain: bool, text: &str) {
         return;
     }
     let _t = common::lock();
-    let r = reg();
-    *(if domain { &mut r.domain } else { &mut r.host }) = n;
+    uts_names()[i] = n;
 }
 
 /// `sethostname` and `setdomainname`.
@@ -1337,8 +1345,7 @@ pub fn define_uts(domain: bool, name: u64, len: u64) -> i64 {
         return 0;
     }
     let _t = common::lock();
-    let r = reg();
-    *(if domain { &mut r.domain } else { &mut r.host }) = n;
+    uts_names()[i] = n;
     0
 }
 

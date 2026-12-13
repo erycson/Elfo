@@ -20,6 +20,7 @@ mod health;
 mod hostfs;
 mod image;
 mod images;
+mod ipcns;
 mod json;
 mod layer;
 mod limits;
@@ -412,6 +413,7 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     }
     if let Some(c) = compose.as_ref() {
         pidns::prepare(c.limits.get("pid").unwrap_or(""))?;
+        ipcns::prepare(c.limits.get("ipc").unwrap_or(""))?;
     }
     // The manifest limits apply through the Job Object.
     // SAFETY: there is still only one thread, before any loader work.

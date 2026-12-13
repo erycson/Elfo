@@ -990,11 +990,13 @@ impl Image {
             let (mode, uid, gid) = (next(0o1777), next(0), next(0));
             files::seed(t, S_IFDIR | mode, uid, gid, &[], None)?;
         }
-        // Docker mounts a tmpfs of `shm_size` on /dev/shm in every container.
-        if !m
-            .tmpfs
-            .iter()
-            .any(|t| t.trim_end_matches('/') == "/dev/shm")
+        // Docker mounts a tmpfs of `shm_size` on /dev/shm in every container, unless the IPC
+        // mode is `none`.
+        if m.limits.get("ipc") != Some("none")
+            && !m
+                .tmpfs
+                .iter()
+                .any(|t| t.trim_end_matches('/') == "/dev/shm")
         {
             files::seed("/dev/shm", S_IFDIR | 0o1777, 0, 0, &[], None)?;
         }

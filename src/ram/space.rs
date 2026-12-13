@@ -4,6 +4,16 @@ use super::common::{self, Vector};
 use super::{Node, RamNode};
 use crate::files::{S_IFDIR, S_IFLNK, S_IFMT};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// In a shared IPC namespace: the list that holds /dev/shm, and its size.
+static SHM: AtomicU64 = AtomicU64::new(0);
+static SHM_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// The size of the /dev/shm that another container of the IPC namespace mounted.
+pub fn shared_shm_size() -> Option<u64> {
+    Some(SHM_SIZE.load(Ordering::Relaxed)).filter(|&n| n != 0)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,6 +69,22 @@ impl Space {
         Space(common::allocate(size_of::<Vector>()).expect("common memory"))
     }
 
+    /// Makes /dev/shm the IPC namespace's: the first container's is everyone's.
+    pub fn share_shm(self, size: u64) {
+        let (at, size) = common::shm(self.0, size);
+        SHM.store(at, Ordering::Relaxed);
+        SHM_SIZE.store(size, Ordering::Relaxed);
+    }
+
+    /// The list where `path` lives.
+    fn of(self, path: &str) -> Space {
+        match SHM.load(Ordering::Relaxed) {
+            0 => self,
+            at if path.starts_with("/dev/shm/") => Space(at),
+            _ => self,
+        }
+    }
+
     fn list<'a>(&self) -> &'a mut Vector {
         // SAFETY: block the size of a Vector, zeroed at birth; used with the lock held.
         unsafe { &mut *(self.0 as *mut Vector) }
@@ -77,13 +103,14 @@ impl Space {
 
     pub fn get(&self, path: &str) -> Option<RamEntry> {
         let _t = common::lock();
-        let i = self.search(path.as_bytes()).ok()?;
-        Some(input(self.name(i).no))
+        let space = self.of(path);
+        let i = space.search(path.as_bytes()).ok()?;
+        Some(input(space.name(i).no))
     }
 
     pub fn contains_key(&self, path: &str) -> bool {
         let _t = common::lock();
-        self.search(path.as_bytes()).is_ok()
+        self.of(path).search(path.as_bytes()).is_ok()
     }
 
     /// Gives the file the name `path` (taking it from whoever had it).
@@ -92,11 +119,12 @@ impl Space {
         let no = e.no();
         no.name(true);
         let b = path.as_bytes();
-        match self.search(b) {
+        let space = self.of(&path);
+        match space.search(b) {
             Ok(i) => {
-                let stale = self.name(i);
+                let stale = space.name(i);
                 // SAFETY: list of `Name`; `i` exists.
-                (unsafe { self.list().slice::<Name>() })[i].no = no.no;
+                (unsafe { space.list().slice::<Name>() })[i].no = no.no;
                 RamNode::open(stale.no).name(false);
             }
             Err(i) => {
@@ -108,7 +136,7 @@ impl Space {
                     len: b.len() as u64,
                     no: no.no,
                 };
-                self.list().insert(i, name).expect("common memory");
+                space.list().insert(i, name).expect("common memory");
             }
         }
     }
@@ -116,10 +144,11 @@ impl Space {
     /// Removes the name. The file lives as long as the returned one (or another open one) exists.
     pub fn remove(&self, path: &str) -> Option<RamEntry> {
         let _t = common::lock();
-        let i = self.search(path.as_bytes()).ok()?;
-        let name = self.name(i);
+        let space = self.of(path);
+        let i = space.search(path.as_bytes()).ok()?;
+        let name = space.name(i);
         let e = input(name.no);
-        self.list().remove::<Name>(i);
+        space.list().remove::<Name>(i);
         common::release(name.text, name.len as usize);
         e.no().name(false);
         Some(e)
@@ -129,9 +158,10 @@ impl Space {
     pub fn paths(&self, prefix: &str) -> Vec<String> {
         let _t = common::lock();
         let p = prefix.as_bytes();
-        let begin = self.search(p).unwrap_or_else(|i| i);
+        let space = self.of(prefix);
+        let begin = space.search(p).unwrap_or_else(|i| i);
         // SAFETY: list of `Name`.
-        (unsafe { self.list().slice::<Name>() })[begin..]
+        (unsafe { space.list().slice::<Name>() })[begin..]
             .iter()
             .map(Name::path)
             .take_while(|c| c.starts_with(p))

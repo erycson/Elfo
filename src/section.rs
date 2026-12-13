@@ -151,6 +151,27 @@ pub fn duplicate_local(h: u32) -> Result<Section, i64> {
 }
 
 /// Closes handle `h` of process `pid` (delivered by `delivery`).
+/// A handle of this process to the section that process `pid` holds as `h`.
+pub fn take_from(pid: u32, h: u32) -> Option<u32> {
+    with_process(pid, |p| {
+        let mut new: HANDLE = std::ptr::null_mut();
+        // SAFETY: the kernel validates both processes and the source handle.
+        let ok = unsafe {
+            DuplicateHandle(
+                p,
+                h as usize as HANDLE,
+                GetCurrentProcess(),
+                &mut new,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        (ok != 0).then_some(new as u32)
+    })
+    .flatten()
+}
+
 pub fn close_in(pid: u32, h: u32) {
     with_process(pid, |p| {
         // SAFETY: handle delivered to `p` and closed only here.
@@ -267,6 +288,26 @@ pub fn create_reserve(size: u64) -> Result<Section, i64> {
         )
     };
     check(st).map(|()| Section(h))
+}
+
+/// Creates or opens the reserve-only section called `name` (UTF-16, ending in zero).
+pub fn create_named(size: u64, name: &[u16]) -> Result<Section, i64> {
+    // SAFETY: valid pointers; no backing file.
+    let h = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | SEC_RESERVE,
+            (size >> 32) as u32,
+            size as u32,
+            name.as_ptr(),
+        )
+    };
+    if h.is_null() {
+        Err(-ENOMEM)
+    } else {
+        Ok(Section(h))
+    }
 }
 
 /// Commits [addr, addr+len) inside a view of a reserve-only section. Pages already committed are

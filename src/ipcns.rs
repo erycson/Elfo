@@ -1,0 +1,53 @@
+//! Shared IPC namespaces between containers (`ipc: shareable`, `container:x`, `host`). The
+//! containers of one namespace map the same common memory (`ram::common`), which holds the SysV
+//! objects, the POSIX queues and /dev/shm.
+
+use crate::{containers, status};
+
+/// The namespace the container's common memory belongs to; unset = its own.
+pub const VAR_IPCNS: &str = "ELFO_IPCNS";
+
+/// In the parent process, before the container starts.
+pub fn prepare(mode: &str) -> Result<(), String> {
+    let Some(id) = status::current_id() else {
+        return Ok(());
+    };
+    let key = match mode {
+        "" | "private" | "none" => None,
+        "host" => Some("host".to_string()),
+        "shareable" => Some(format!("s{id}")),
+        m => {
+            let target = m
+                .strip_prefix("container:")
+                .ok_or_else(|| format!("invalid IPC mode: {m}"))?;
+            let name = containers::resolve(target)
+                .ok_or_else(|| format!("No such container: {target}"))?;
+            let other = containers::running(&name)
+                .ok_or_else(|| format!("cannot join IPC of a non running container: {target}"))?;
+            let fields = status::all_fields(other);
+            Some(fields.get("ipc_key").cloned().ok_or_else(|| {
+                format!(
+                    "can't join IPC of container {target}: non-shareable IPC \
+                     (hint: use IpcMode:shareable for the donor container)"
+                )
+            })?)
+        }
+    };
+    if let Some(k) = &key {
+        status::set(id, "ipc_key", k);
+    }
+    // Another `ELFO_HOME` is another host: its namespaces are apart.
+    let home = std::env::var("ELFO_HOME").map_or(0, |h| {
+        h.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+            (h ^ u64::from(c.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
+        })
+    });
+    // SAFETY: there is still only one thread, before any loader work.
+    unsafe {
+        match key {
+            None => std::env::remove_var(VAR_IPCNS),
+            Some(k) => std::env::set_var(VAR_IPCNS, format!("{home:x}-{k}")),
+        }
+    }
+    Ok(())
+}

@@ -29,13 +29,12 @@ mod cursor;
 mod space;
 
 pub use cursor::Cursor;
-pub use space::{RamEntry, Space};
+pub use space::{RamEntry, Space, shared_shm_size};
 
 use crate::files::{Attr, Meta, S_IFREG};
 use crate::mm::PAGE;
 use crate::section::{self, GRAN, Section, View};
 use crate::sys::errno::{ENOMEM, EPERM};
-use crate::tree;
 use common::Vector;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -177,7 +176,7 @@ fn leave(owners: &mut Vector, holds: impl Fn(u32) -> bool) {
 
 /// Delivers the section to all processes of the tree.
 fn distribute(sec: &Section, copies: &mut Vector) {
-    let mut pids = tree::pids();
+    let mut pids = common::processes();
     if !pids.contains(&self_pid()) {
         pids.push(self_pid());
     }
@@ -193,7 +192,7 @@ fn release_seg(s: &mut Seg) {
     if s.id == 0 {
         return;
     }
-    let alive = tree::pids();
+    let alive = common::processes();
     // SAFETY: the copies vector is of (pid, handle).
     for &(pid, h) in unsafe { s.copies.slice::<(u32, u32)>() }.iter() {
         if pid == self_pid() || alive.contains(&pid) {
@@ -250,10 +249,42 @@ fn maybe_delete(no: u64) {
     common::release(no, size_of::<Node>());
 }
 
+/// A container that joins an IPC namespace takes its own handle to every segment there is, so
+/// that they last as long as it does.
+pub fn adopt() {
+    let _t = common::lock();
+    // SAFETY: the nodes vector is of u64.
+    for &no in unsafe { all().slice::<u64>() }.to_vec().iter() {
+        // SAFETY: node from the list.
+        let n = unsafe { &mut *(no as *mut Node) };
+        // SAFETY: vector of Seg.
+        for s in unsafe { n.segs.slice::<Seg>() } {
+            if s.id != 0 {
+                own_copy(&mut s.copies);
+            }
+        }
+    }
+}
+
+/// This process's handle to a segment, taken from a process that holds one if need be.
+fn own_copy(copies: &mut Vector) -> Option<u32> {
+    // SAFETY: vector of (pid, handle).
+    let held = unsafe { copies.slice::<(u32, u32)>() };
+    if let Some(c) = held.iter().find(|c| c.0 == self_pid()) {
+        return Some(c.1);
+    }
+    let h = held
+        .iter()
+        .copied()
+        .find_map(|(pid, h)| section::take_from(pid, h))?;
+    copies.push((self_pid(), h)).expect("common memory");
+    Some(h)
+}
+
 /// Removes the owners that died without notice (SIGKILL) and deletes what is left with nobody.
 pub fn scan() {
     let _t = common::lock();
-    let mut alive = tree::pids();
+    let mut alive = common::processes();
     alive.push(self_pid());
     // SAFETY: the nodes vector is of u64; the copy allows deleting during the loop.
     let list = unsafe { all().slice::<u64>() }.to_vec();
@@ -339,12 +370,8 @@ fn local<'a>(n: &mut Node, l: &'a mut Vec<Option<Local>>, i: usize) -> Result<&'
         l.resize_with(i + 1, || None);
     }
     if l[i].as_ref().is_none_or(|x| x.id != s.id) {
-        // SAFETY: vector of (pid, handle).
-        let h = unsafe { s.copies.slice::<(u32, u32)>() }
-            .iter()
-            .find(|c| c.0 == self_pid())
-            .ok_or(-ENOMEM)?
-            .1;
+        // SAFETY: vector of Seg; `i` exists.
+        let h = own_copy(&mut unsafe { n.segs.slice::<Seg>() }[i].copies).ok_or(-ENOMEM)?;
         let sec = section::duplicate_local(h)?;
         let View { base, .. } = section::map(&sec, 0, n.step, PAGE_READWRITE, None)?;
         l[i] = Some(Local {
