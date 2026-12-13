@@ -654,7 +654,8 @@ mod tests {
 
     #[test]
     fn file_view_sees_write_made_through_handle() {
-        let dir = std::env::temp_dir().join(format!("elfo_sec_{}", std::process::id()));
+        let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp"))
+            .join(format!("elfo_sec_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("v.bin");
         {

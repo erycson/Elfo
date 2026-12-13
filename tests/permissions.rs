@@ -6,7 +6,8 @@ use common::{describe, fixture, run_loader};
 use std::path::{Path, PathBuf};
 
 fn root_new(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("elfo-perm-{name}-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-perm-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create the test root");
     root

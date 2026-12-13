@@ -75,7 +75,8 @@ fn a_syscall_on_a_tiny_stack_leaves_the_memory_below_it() {
 
 #[test]
 fn a_script_runs_through_its_shebang_interpreter() {
-    let dir = std::env::temp_dir().join(format!("elfo-shebang-{}", std::process::id()));
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-shebang-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("script");
     // The program's folder is the guest root, so the interpreter goes next to the script.

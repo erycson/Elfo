@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 /// Own root: the test creates files in the guest's root.
 fn root_with(origin: PathBuf, name: &str, destination: &str) -> (PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!("elfo-{name}-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-{name}-{}", std::process::id()));
     let program = root.join(destination);
     std::fs::create_dir_all(program.parent().expect("program folder")).expect("create the root");
     std::fs::create_dir_all(root.join("tmp")).expect("create /tmp");

@@ -5,7 +5,8 @@ mod common;
 use common::{describe, fixture, run_loader};
 
 fn locks(tmpfs: &str, name: &str) {
-    let root = std::env::temp_dir().join(format!("elfo-locks-{}-{name}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-locks-{}-{name}", std::process::id()));
     std::fs::create_dir_all(root.join("tmp")).unwrap();
     let env = [("ELFO_ROOT", root.to_str().unwrap()), ("ELFO_TMPFS", tmpfs)];
     let out = run_loader(&fixture("musl/locks"), &["/tmp"], &env);
@@ -31,7 +32,8 @@ fn no_temp_fs() {
 
 #[test]
 fn across_separate_runs() {
-    let root = std::env::temp_dir().join(format!("elfo-locks-{}-two", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-locks-{}-two", std::process::id()));
     std::fs::create_dir_all(root.join("tmp")).unwrap();
     let env = [("ELFO_ROOT", root.to_str().unwrap())];
     let args = |mode: &'static str| [mode, "/tmp/a", "/tmp/ready", "/tmp/release"];

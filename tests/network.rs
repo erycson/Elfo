@@ -5,7 +5,8 @@ use common::{describe, fixture, run_loader};
 
 fn network(name: &str, extra: &[(&str, &str)]) {
     // Own root: AF_UNIX creates nodes in /tmp.
-    let root = std::env::temp_dir().join(format!("elfo-{name}-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-{name}-{}", std::process::id()));
     std::fs::create_dir_all(root.join("tmp")).expect("create the root");
     let program = root.join("network");
     std::fs::copy(fixture("musl/network"), &program).expect("copy the program");

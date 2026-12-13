@@ -1402,7 +1402,8 @@ mod tests {
 
     #[test]
     fn build_from_scratch_with_copy() {
-        let dir = std::env::temp_dir().join(format!("elfo-df-{}", std::process::id()));
+        let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp"))
+            .join(format!("elfo-df-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), "hi").unwrap();
         std::fs::write(dir.join("sub/b.txt"), "b").unwrap();
@@ -1435,7 +1436,8 @@ mod tests {
 
     #[test]
     fn copy_parents_keeps_the_path() {
-        let dir = std::env::temp_dir().join(format!("elfo-par-{}", std::process::id()));
+        let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp"))
+            .join(format!("elfo-par-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("a/b")).unwrap();
         std::fs::write(dir.join("a/b/c.txt"), "c").unwrap();
         let text = "FROM scratch

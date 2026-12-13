@@ -18,7 +18,8 @@ fn native(p: &std::path::Path) -> bool {
 
 #[test]
 fn native_and_lx_links_on_disk() {
-    let root = std::env::temp_dir().join(format!("elfo-links-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-links-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let r = root.to_str().unwrap();

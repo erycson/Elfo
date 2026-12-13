@@ -5,7 +5,8 @@ mod common;
 use common::{describe, fixture, run_loader};
 
 fn run(tmpfs: &str, name: &str) {
-    let root = std::env::temp_dir().join(format!("elfo-tmpfork-{}-{name}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-tmpfork-{}-{name}", std::process::id()));
     std::fs::create_dir_all(root.join("tmp")).unwrap();
     let env = [("ELFO_ROOT", root.to_str().unwrap()), ("ELFO_TMPFS", tmpfs)];
     let out = run_loader(&fixture("musl/tmpfork"), &["/tmp"], &env);

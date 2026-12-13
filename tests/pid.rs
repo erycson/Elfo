@@ -16,7 +16,8 @@ fn container_pids_start_at_1() {
         eprintln!("skipping: run fixtures/alpine/fetch.ps1");
         return;
     }
-    let tmp = std::env::temp_dir().join(format!("elfo-pid-{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-pid-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
     fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();

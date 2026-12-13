@@ -36,7 +36,8 @@ fn pull_cidfile_and_logging() {
     if !busybox.is_file() {
         return;
     }
-    let root = std::env::temp_dir().join(format!("elfo-run-flags-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-run-flags-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (home, ctx) = (root.join("home"), root.join("ctx"));
     std::fs::create_dir_all(&ctx).expect("create the folder");
@@ -206,7 +207,8 @@ fn tmpfs_options() {
     if !busybox.is_file() {
         return;
     }
-    let root = std::env::temp_dir().join(format!("elfo-tmpfs-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-tmpfs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (home, ctx) = (root.join("home"), root.join("ctx"));
     std::fs::create_dir_all(&ctx).expect("create the folder");
@@ -266,7 +268,8 @@ fn memory_limit_is_of_the_container() {
     if !hog.is_file() {
         return;
     }
-    let root = std::env::temp_dir().join(format!("elfo-oom-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-oom-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (home, ctx) = (root.join("home"), root.join("ctx"));
     std::fs::create_dir_all(&ctx).expect("create the folder");
@@ -323,7 +326,8 @@ fn hosts_files_and_fixed_address() {
     if !busybox.is_file() {
         return;
     }
-    let root = std::env::temp_dir().join(format!("elfo-hosts-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-hosts-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (home, ctx) = (root.join("home"), root.join("ctx"));
     std::fs::create_dir_all(&ctx).expect("create the folder");
@@ -425,7 +429,8 @@ fn shared_pid_namespaces() {
     if !busybox.is_file() {
         return;
     }
-    let root = std::env::temp_dir().join(format!("elfo-pidns-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-pidns-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (home, ctx) = (root.join("home"), root.join("ctx"));
     std::fs::create_dir_all(&ctx).expect("create the folder");
@@ -526,7 +531,8 @@ fn shared_ipc_namespaces() {
     if !busybox.is_file() || !ipc.is_file() {
         return;
     }
-    let root = std::env::temp_dir().join(format!("elfo-ipcns-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-ipcns-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (home, ctx) = (root.join("home"), root.join("ctx"));
     std::fs::create_dir_all(&ctx).expect("create the folder");
@@ -662,7 +668,8 @@ fn volume_case_and_cpus() {
     if !busybox.is_file() {
         return;
     }
-    let root = std::env::temp_dir().join(format!("elfo-case-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-case-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (home, ctx) = (root.join("home"), root.join("ctx"));
     std::fs::create_dir_all(&ctx).expect("create the folder");
@@ -709,7 +716,8 @@ fn image_files_volume_identity_and_exec_user() {
     if !busybox.is_file() {
         return;
     }
-    let root = std::env::temp_dir().join(format!("elfo-mapped-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-mapped-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (home, ctx) = (root.join("home"), root.join("ctx"));
     std::fs::create_dir_all(&ctx).expect("create the folder");

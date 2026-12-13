@@ -41,7 +41,8 @@ fn image_run_uses_appcontainer_by_default() {
         eprintln!("skipping: run fixtures/alpine/fetch.ps1");
         return;
     }
-    let tmp = std::env::temp_dir().join(format!("elfo-ac-{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-ac-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
     std::fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();
@@ -113,7 +114,8 @@ fn network_inside_appcontainer() {
         eprintln!("skipping: run fixtures/alpine/fetch.ps1");
         return;
     }
-    let tmp = std::env::temp_dir().join(format!("elfo-ac-network-{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-ac-network-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
     std::fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();

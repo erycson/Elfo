@@ -1709,7 +1709,8 @@ pub(crate) mod tests {
     impl Root {
         fn new(name: &str) -> Root {
             let t = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let dir = std::env::temp_dir().join(format!("elfo-{name}-{}", std::process::id()));
+            let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp"))
+                .join(format!("elfo-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             files::init(dir.clone(), &["/tmp".to_string()]);
             init().unwrap();

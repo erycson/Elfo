@@ -6,7 +6,8 @@ use common::{describe, fixture, run_loader};
 
 #[test]
 fn file_mapped_by_another_process() {
-    let root = std::env::temp_dir().join(format!("elfo-cut-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-cut-{}", std::process::id()));
     std::fs::create_dir_all(root.join("tmp")).unwrap();
     let env = [("ELFO_ROOT", root.to_str().unwrap())];
     let args = |mode: &'static str| [mode, "/tmp/a", "/tmp/ready", "/tmp/end"];

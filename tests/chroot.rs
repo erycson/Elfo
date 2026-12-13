@@ -4,7 +4,8 @@ mod common;
 use common::{describe, fixture, run_loader};
 
 fn run(name: &str, dir: &str, env: &[(&str, &str)]) {
-    let root = std::env::temp_dir().join(format!("elfo-{name}-{}", std::process::id()));
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-{name}-{}", std::process::id()));
     std::fs::create_dir_all(root.join("work")).expect("create the test root");
     let r = root.to_str().expect("path in UTF-8");
     let mut all = vec![("ELFO_ROOT", r), ("ELFO_TMPFS", "/ram")];

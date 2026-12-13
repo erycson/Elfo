@@ -9,7 +9,8 @@ use std::process::Command;
 const LOADER: &str = env!("CARGO_BIN_EXE_loader");
 
 fn folder(name: &str) -> std::path::PathBuf {
-    let p = std::env::temp_dir().join(format!("elfo-image-{name}-{}", std::process::id()));
+    let p = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-image-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -73,7 +74,7 @@ fn build_and_run_with_volumes_env_and_workdir() {
         .arg("-f")
         .arg(&execution)
         .arg("a b")
-        .env("USERPROFILE", "C:/x")
+        .env("USERPROFILE", env!("CARGO_TARGET_TMPDIR"))
         .output()
         .unwrap();
     let out = String::from_utf8_lossy(&r.stdout).into_owned();

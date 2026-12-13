@@ -17,7 +17,8 @@ struct Environment {
 }
 
 fn prepare(name: &str, cache: &str) -> Environment {
-    let tmp = std::env::temp_dir().join(format!("elfo-overlay-{name}-{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-overlay-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let rootfs = tmp.join("rootfs");
     fs::create_dir_all(rootfs.join("bin")).unwrap();

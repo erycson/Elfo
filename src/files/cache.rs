@@ -690,7 +690,8 @@ mod tests {
     use super::*;
 
     fn folder(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("elfo-cache-{name}-{}", std::process::id()));
+        let p = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp"))
+            .join(format!("elfo-cache-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).expect("create folder");
         p
