@@ -68,7 +68,7 @@ struct StatLx {
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    pub(super) fn NtQueryInformationFile(
+    pub(crate) fn NtQueryInformationFile(
         file: HANDLE,
         io: *mut IO_STATUS_BLOCK,
         info: *mut c_void,

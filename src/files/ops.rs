@@ -334,6 +334,10 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                     return Ok(());
                 }
                 let p = resolve(&t.root, g)?;
+                // Removing a file is one call when it works; what it is only matters to tell why not.
+                if !dir && crate::hostfs::remove_file(&p).is_ok() {
+                    return Ok(());
+                }
                 if dir {
                     super::overlay::before_dir(&p)?;
                 }

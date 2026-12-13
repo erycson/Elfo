@@ -327,9 +327,87 @@ struct BasicInformation {
     attributes: u32,
 }
 
+use crate::files::disk::NtQueryInformationFile;
+
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtQueryAttributesFile(object: *const OBJECT_ATTRIBUTES, info: *mut BasicInformation) -> i32;
+}
+
+const FILE_NORMALIZED_NAME_INFORMATION: u32 = 48;
+const FILE_ID_INFORMATION: u32 = 59;
+
+/// The volume (serial number) a file is on and its name from the volume's root, `\dir\file` in
+/// lowercase, with every link and short name resolved. It is what `GetFinalPathNameByHandleW`
+/// answers less the drive letter, which that call asks the mount manager for: four times the cost.
+fn volume_name(file: &File) -> Option<(u64, String)> {
+    let h = file.as_raw_handle() as HANDLE;
+    // SAFETY: an output structure; zero is valid.
+    let mut status = unsafe { std::mem::zeroed() };
+    let mut id = [0u64; 3];
+    // FILE_NAME_INFORMATION: the length in bytes, then the name.
+    let mut name = [0u32; 1 + 1024];
+    // SAFETY: valid handle; the outputs have the lengths given.
+    let ok = unsafe {
+        NtQueryInformationFile(
+            h,
+            &mut status,
+            id.as_mut_ptr().cast(),
+            24,
+            FILE_ID_INFORMATION,
+        ) >= 0
+            && NtQueryInformationFile(
+                h,
+                &mut status,
+                name.as_mut_ptr().cast(),
+                size_of_val(&name) as u32,
+                FILE_NORMALIZED_NAME_INFORMATION,
+            ) >= 0
+    };
+    if !ok {
+        return None;
+    }
+    // SAFETY: the kernel wrote `name[0]` bytes after the length, within the buffer.
+    let text = unsafe {
+        std::slice::from_raw_parts(name[1..].as_ptr().cast::<u16>(), name[0] as usize / 2)
+    };
+    Some((id[0], key(Path::new(&String::from_utf16_lossy(text)))))
+}
+
+/// A folder the guest may touch, as the volume knows it and as `D:\...`.
+#[derive(Clone)]
+struct Known {
+    serial: u64,
+    rel: String,
+    dos: String,
+}
+
+impl Known {
+    fn new(folder: &Path) -> Option<Known> {
+        let dir = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder)
+            .ok()?;
+        let (serial, rel) = volume_name(&dir)?;
+        let dos = key(Path::new(&final_name(&dir)?));
+        Some(Known { serial, rel, dos })
+    }
+}
+
+/// `GetFinalPathNameByHandleW`, as text.
+fn final_name(file: &File) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    // SAFETY: valid handle and buffer of the stated size.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle() as HANDLE,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            0,
+        )
+    } as usize;
+    (n != 0 && n < buf.len()).then(|| String::from_utf16_lossy(&buf[..n]))
 }
 
 /// Names of folders once resolved, `(folder, way of naming, name)`.
@@ -627,10 +705,21 @@ fn frame_write(f: &mut File, body: &[u8]) -> io::Result<()> {
 }
 
 fn frame_le(f: &mut File) -> io::Result<Vec<u8>> {
-    let mut n = [0u8; 4];
-    f.read_exact(&mut n)?;
-    let mut v = vec![0u8; u32::from_le_bytes(n) as usize];
-    f.read_exact(&mut v)?;
+    // A channel has one message at a time on its way, written whole: nearly always one read
+    // brings all of it.
+    let mut first = [0u8; 512];
+    let mut got = 0;
+    while got < 4 {
+        match f.read(&mut first[got..])? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => got += n,
+        }
+    }
+    let len = u32::from_le_bytes([first[0], first[1], first[2], first[3]]) as usize;
+    let mut v = first[4..got].to_vec();
+    let have = v.len();
+    v.resize(len, 0);
+    f.read_exact(&mut v[have..])?;
     Ok(v)
 }
 
@@ -639,6 +728,8 @@ fn frame_le(f: &mut File) -> io::Result<Vec<u8>> {
 /// What the broker lets the guest touch and who the guest is.
 pub struct Broker {
     roots: Vec<String>,
+    /// The roots (and the volumes folder) by their names inside their volumes.
+    known: Vec<Known>,
     job: AtomicUsize,
     /// The published ports `(host port, udp)` the guest may ask a socket for; `None` is every
     /// port (`network_mode: host`).
@@ -665,7 +756,7 @@ fn inside(p: &str, root: &str) -> bool {
 impl Broker {
     /// `roots`: the host folders the guest may touch (volumes and the cache's).
     pub fn new(roots: &[PathBuf], ports: Option<Vec<(u16, bool)>>) -> Arc<Broker> {
-        let roots = roots
+        let roots: Vec<String> = roots
             .iter()
             .filter_map(|r| {
                 let a = std::path::absolute(r).ok()?;
@@ -678,8 +769,14 @@ impl Broker {
             })
             .collect();
         let base = key(&crate::store::home().join("volumes"));
+        let known = roots
+            .iter()
+            .chain([&base])
+            .filter_map(|r| Known::new(Path::new(r)))
+            .collect();
         Arc::new(Broker {
             roots,
+            known,
             job: AtomicUsize::new(0),
             ports,
             anon: (base, Default::default()),
@@ -740,6 +837,24 @@ impl Broker {
         }
     }
 
+    /// The real `d:\...` name of an open file, in the form [`key`] gives. Under a folder the
+    /// guest may touch, which is where nearly all are, it is built from the name inside the
+    /// volume; elsewhere Windows is asked for the whole of it.
+    fn end_of(&self, file: &File) -> Option<String> {
+        if let Some((serial, rel)) = volume_name(file) {
+            let under = self
+                .known
+                .iter()
+                .filter(|k| k.serial == serial && inside(&rel, &k.rel))
+                .max_by_key(|k| k.rel.len());
+            if let Some(k) = under {
+                return Some([&k.dos, &rel[k.rel.len()..]].concat());
+            }
+        }
+        let name = final_name(file)?.to_lowercase();
+        Some(name.strip_prefix(r"\\?\").unwrap_or(&name).to_string())
+    }
+
     /// The innermost root containing `p`.
     fn root_of(&self, p: &str) -> Option<&str> {
         self.roots
@@ -790,14 +905,35 @@ impl Broker {
         Ok(())
     }
 
+    /// Whether one `NtQueryAttributesFile` can show that no link leads to `folder`, under a root.
+    fn free_of_links(&self, folder: &Path) -> bool {
+        let full = key(folder);
+        let Some(root) = self.root_of(&full).map(PathBuf::from) else {
+            return false;
+        };
+        let rest: PathBuf = folder
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .skip(root.components().count())
+            .collect();
+        root_name(&root, VOLUME_NAME_NT).is_some() && !query_crosses(&root, &rest, true)
+    }
+
     /// Checks the real target after resolving links: the path's parent (which must exist).
     fn check_real(&self, p: &Path) -> io::Result<()> {
         self.check(p)?;
         let parent = p
             .parent()
             .ok_or_else(|| io::Error::from_raw_os_error(ERROR_ACCESS))?;
-        let real = std::fs::canonicalize(parent)?;
-        if self.root_ok(&key(&real)) {
+        // With no link on the way, the real folder is the one named: nothing has to be opened.
+        if self.free_of_links(parent) {
+            return Ok(());
+        }
+        let dir = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(parent)?;
+        if self.end_of(&dir).is_some_and(|real| self.root_ok(&real)) {
             Ok(())
         } else {
             Err(io::Error::from_raw_os_error(ERROR_ACCESS))
@@ -895,21 +1031,8 @@ impl Broker {
                 };
                 let file = a.std().open(&p)?;
                 // The real target, after following links, must also be in a root.
-                let mut buf = [0u16; 1024];
-                // SAFETY: valid handle and buffer of the stated size.
-                let n = unsafe {
-                    GetFinalPathNameByHandleW(
-                        file.as_raw_handle() as HANDLE,
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
-                        0,
-                    )
-                } as usize;
-                if n == 0 || n >= buf.len() {
-                    return Err(denied());
-                }
-                let end = String::from_utf16_lossy(&buf[..n]).to_lowercase();
-                let end = end.strip_prefix(r"\\?\").unwrap_or(&end);
+                let end = self.end_of(&file).ok_or_else(denied)?;
+                let end = end.as_str();
                 // Cuts off the alternate stream name (`D:\folder:stream:$DATA`).
                 let end = match end.get(2..).and_then(|r| r.find(':')) {
                     Some(i) => &end[..i + 2],
@@ -1032,6 +1155,7 @@ impl Broker {
                 // This end stays with the broker.
                 let broker = Arc::new(Broker {
                     roots: self.roots.clone(),
+                    known: self.known.clone(),
                     ports: self.ports.clone(),
                     anon: (self.anon.0.clone(), Default::default()),
                     job: AtomicUsize::new(self.job.load(Ordering::Acquire)),
