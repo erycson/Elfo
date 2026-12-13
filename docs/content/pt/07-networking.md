@@ -17,7 +17,7 @@ O convidado enxerga seus próprios números de porta, e o Elfo os mapeia para po
 
 A tabela de porta do convidado para porta real é mantida em arquivos em `%TEMP%\elfo-ports-<root>` e na memória. A tabela reversa fica apenas na memória.
 
-A sintaxe de portas aceita intervalos, um endereço na frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) e um sufixo de protocolo `tcp`, `udp` ou `sctp`. O protocolo e o endereço do host são aceitos, mas ignorados: a tradução não distingue TCP de UDP e não faz bind a um endereço específico do host. Na forma longa, as chaves `protocol`, `host_ip`, `mode`, `name` e `app_protocol` são ignoradas.
+A sintaxe de portas aceita intervalos, um endereço na frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) e um sufixo de protocolo `tcp`, `udp` ou `sctp`. TCP e UDP são tabelas separadas, e o endereço limita onde a porta do host escuta (`host_ip` na forma longa). `sctp` é publicado como TCP. Na forma longa, `mode`, `name` e `app_protocol` são aceitos e ignorados. `-P` publica as portas `EXPOSE` da imagem e as de `expose` em portas livres do host.
 
 ## Modos de rede
 
@@ -72,7 +72,7 @@ Aqui, `web` resolve `db` para um endereço `127.77.0.n` e se conecta a ele; o ho
 
 ## Limites
 
-- UDP e `host_ip` não são distinguidos de TCP e do endereço curinga.
+- `sctp` é tratado como TCP.
 - A porta 1 representa "não está escutando".
 - Os endereços de rede não são configuráveis.
 - O `netlink` mostra uma interface `lo` mais os adaptadores do host como `eth0`, `eth1` e assim por diante.

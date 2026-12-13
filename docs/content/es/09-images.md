@@ -75,7 +75,7 @@ Una ruta de archivo existente se usa tal cual; de lo contrario, el nombre se bus
 
 ### Configuración efectiva
 
-Elfo lee solo estos campos de la configuración de la imagen: `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`, `Healthcheck`, `Volumes` y `StopSignal`. Los puertos y los límites provienen de Compose.
+Elfo lee solo estos campos de la configuración de la imagen: `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`, `Healthcheck`, `Volumes`, `StopSignal` y `ExposedPorts` (lo usa `-P`). Los límites provienen de Compose o de las opciones de `run`.
 
 Compose prevalece sobre la imagen:
 

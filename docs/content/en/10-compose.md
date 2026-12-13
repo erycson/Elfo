@@ -49,24 +49,27 @@ Other `x-*` keys are ignored.
 
 A key that Elfo does not handle is rejected with an error. It is never silently ignored. The top-level `version` is ignored. Any other unknown top-level key is an error, and `models` and `provider` are not supported.
 
-Keys that are valid but meaningless on Windows produce the warning `` `<key>` has no effect in Elfo (<reason>) ``:
+Most keys of the Compose specification behave as in Docker, simulated by the loader where Windows has nothing equivalent (see [Isolation](isolation.md) and [Containers](containers.md)). The ones that still have no effect print a warning:
 
-| Reason | Keys |
+| Key | Why |
 | --- | --- |
-| The AppContainer is the security boundary | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` |
-| No cgroups | `ulimits`, `cpus`, `cpu_shares`, `cpu_period`, `cpu_quota`, `cpu_count`, `cpu_percent`, `cpu_rt_*`, `cpuset`, `memswap_limit`, `mem_reservation`, `mem_swappiness`, `oom_kill_disable`, `oom_score_adj`, `blkio_config`, `shm_size` |
-| No namespaces or devices | `ipc`, `pid`, `uts`, `cgroup`, `cgroup_parent`, `userns_mode`, `isolation`, `runtime`, `mac_address`, `gpus`, `devices`, `device_cgroup_rules`, `storage_opt`, `credential_spec`, `use_api_socket` |
-| Meaningful only with a registry | `annotations`, `attach` |
-| `build.*` options | No BuildKit |
+| `use_api_socket` | Elfo has no Docker API socket |
+| `pid: host` | Windows processes are not Linux processes |
+| `ipc: host`, `ipc: container:x` | Each container has its own IPC |
+| `volumes.bind.*`, `volumes.tmpfs.size`/`mode`, `tmpfs` options | No mount namespaces; the folder lives in memory |
+| Network options such as `ipam` or `driver_opts` | Addresses are `127.77.0.n` |
+| `uid`, `gid`, `mode` of `secrets` and `configs` | Not applied |
+| `deploy.restart_policy.delay`/`window`, `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | Not applied |
+| Some `build.*` keys | No BuildKit |
 
 Other rules:
 
-- `init: true` warns that the first process is not replaced.
+- `init: true` runs the program as pid 2 under `docker-init`.
 - `platform` must be `linux/amd64` or `linux/x86_64`.
 - `logging.driver` other than `json-file`, `local` or `none` warns and falls back to `json-file`.
 - `working_dir` must be absolute.
 - `pids_limit: -1` means unlimited; otherwise a positive integer.
-- `deploy` honors `replicas`, `resources.limits` (memory and pids; cpus warns) and `restart_policy`. Swarm-only keys are ignored.
+- `deploy` honors `replicas`, `resources.limits` (memory, pids and cpus) and `restart_policy`. Swarm-only keys are ignored.
 - Volume options `bind.propagation`, `bind.selinux`, `bind.recursive` and `volume.nocopy` warn. `bind.create_host_path: false` fails if the path does not exist.
 - `pull_policy` accepts `always`, `never`, `missing`, `if_not_present`, `build`, `daily`, `weekly` and `every_*`.
 

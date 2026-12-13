@@ -18,7 +18,7 @@ Sobre o loader, o Elfo executa programas como contêineres leves e imita a CLI d
 
 ## O que o Elfo não é
 
-- Não é um kernel Linux. Não há namespaces de kernel, cgroups nem dispositivos. As opções que dependem deles são aceitas com um aviso e não têm efeito.
+- Não é um kernel Linux. Não há namespaces de kernel, cgroups nem dispositivos reais: o Elfo simula o que o programa enxerga deles (capacidades, `/sys/fs/cgroup`, `/dev`). As poucas opções sem equivalente estão em [Compatibilidade](compatibility.md).
 - Não é um hipervisor. Ele executa apenas binários Linux x86-64, em um host Windows x86-64.
 - Não converte programas. O convidado é o arquivo ELF original.
 - Não substitui diretamente a API do Docker Engine. Não há socket de daemon; os comandos são subcomandos do próprio loader.
@@ -52,7 +52,7 @@ Não é indicado para programas que precisam de recursos reais do kernel: dispos
 | Kernel Linux | Nenhum (syscalls traduzidas) | Kernel real em uma VM leve | Kernel real em uma VM |
 | Sobrecarga de memória | Apenas o processo do loader | Uma VM com memória própria | Uma VM com memória própria |
 | Recursos de kernel (namespaces, cgroups, dispositivos) | Não | Sim | Sim |
-| Limites de recursos | Memória por processo e número de processos via Job Object | cgroups | cgroups |
+| Limites de recursos | CPU, memória (por processo) e número de processos via Job Object; ulimits, tamanho de `/dev/shm` e taxa de E/S no loader | cgroups | cgroups |
 | Isolamento | AppContainer e Job Object | Fronteira da VM | Fronteira da VM |
 | Cobertura de syscalls | Parcial: o que o Elfo implementa | Completa | Completa |
 | API do Docker Engine | Não | Não por si só | Sim |

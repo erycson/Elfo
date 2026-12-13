@@ -17,7 +17,7 @@ guest 看到的是它自己的端口号，Elfo 会把它们映射到主机端口
 
 guest 到真实端口的映射表保存在 `%TEMP%\elfo-ports-<root>` 下的文件中，同时也在内存中。反向映射表只在内存中。
 
-端口语法接受范围、前置的地址（`ip:host:guest`、`[::1]:host:guest`、`ip::guest`）以及协议后缀 `tcp`、`udp` 或 `sctp`。协议和主机地址会被接受但被忽略：翻译不区分 TCP 和 UDP，也不会绑定到特定的主机地址。在长格式中，键 `protocol`、`host_ip`、`mode`、`name` 和 `app_protocol` 会被忽略。
+端口语法接受范围、前置的地址（`ip:host:guest`、`[::1]:host:guest`、`ip::guest`）以及协议后缀 `tcp`、`udp` 或 `sctp`。TCP 和 UDP 是两张独立的表，地址限定主机端口监听的位置（长格式中为 `host_ip`）。`sctp` 按 TCP 发布。长格式中的 `mode`、`name` 和 `app_protocol` 会被接受并忽略。`-P` 将镜像的 `EXPOSE` 端口和 `expose` 发布到主机的空闲端口。
 
 ## 网络模式
 
@@ -72,7 +72,7 @@ networks:
 
 ## 限制
 
-- UDP 和 `host_ip` 与 TCP 和通配地址不做区分。
+- `sctp` 按 TCP 处理。
 - 端口 1 用来代表“未监听”。
 - 网络地址不可配置。
 - `netlink` 显示一个 `lo` 接口，以及主机的适配器（显示为 `eth0`、`eth1` 等）。

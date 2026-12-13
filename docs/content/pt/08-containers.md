@@ -38,7 +38,7 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 - Aceitas silenciosamente: `--disable-content-trust` e algumas que recebem um valor e são ignoradas, como `--pull`, `--log-driver`, `--log-opt`, `--cidfile`.
 - Uma flag desconhecida interrompe com `unknown option: X (see `loader run --help`)`.
 
-`-P` avisa que as portas da imagem não são publicadas automaticamente. `--network` aceita `none`, `host`, `bridge` e `default`, ou o nome de uma rede de usuário existente.
+`-P` publica as portas expostas da imagem em portas livres do host. `--network` aceita `none`, `host`, `bridge` e `default`, ou o nome de uma rede de usuário existente.
 
 `-p` aceita `[ip:]host:container[/tcp|udp]`; TCP e UDP são tabelas separadas, e o `ip` limita o endereço em que a porta do host escuta.
 
@@ -55,8 +55,8 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 | `pause` / `unpause` | Suspendem e retomam toda a árvore de processos |
 | `rename` | Não permitido em um contêiner em execução |
 | `wait` | Consulta a cada 100 ms e imprime o código de saída |
-| `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`, `--details`. Com `-t`, o timestamp é o horário da impressão, não o da gravação. |
-| `update` | Apenas `--restart`, `-m/--memory`, `--pids-limit` e `--cpus`, aplicados na próxima inicialização. Um contêiner vindo de um arquivo Compose falha com "belongs to a Compose file: edit the file instead". |
+| `logs` | `-f`, `--tail/-n`, `-t`. Com `-t`, o timestamp é o horário da impressão, não o da gravação. `--since`, `--until` e `--details` são aceitos, mas ainda não filtram. |
+| `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. Um contêiner em execução recebe os novos limites na hora. Um contêiner vindo de um arquivo Compose falha com "belongs to a Compose file: edit the file instead". |
 
 ## O canal de controle
 

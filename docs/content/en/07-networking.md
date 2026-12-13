@@ -17,7 +17,7 @@ The guest sees its own port numbers, and Elfo maps them to host ports.
 
 The guest-to-real table is kept in files under `%TEMP%\elfo-ports-<root>` and in memory. The reverse table is in memory only.
 
-Port syntax accepts ranges, an address in front (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) and a protocol suffix `tcp`, `udp` or `sctp`. The protocol and the host address are accepted but ignored: the translation does not tell TCP from UDP, and does not bind to a specific host address. In the long form, the keys `protocol`, `host_ip`, `mode`, `name` and `app_protocol` are ignored.
+Port syntax accepts ranges, an address in front (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) and a protocol suffix `tcp`, `udp` or `sctp`. TCP and UDP are separate tables, and the address limits where the host port listens (`host_ip` in the long form). `sctp` is published as TCP. In the long form, `mode`, `name` and `app_protocol` are accepted and ignored. `-P` publishes the image's `EXPOSE` ports and `expose` on free host ports.
 
 ## Network modes
 
@@ -72,7 +72,7 @@ Here `web` resolves `db` to a `127.77.0.n` address and connects to it; the host 
 
 ## Limits
 
-- UDP and `host_ip` are not told apart from TCP and the wildcard address.
+- `sctp` is treated as TCP.
 - Port 1 stands in for "not listening".
 - Network addresses are not configurable.
 - `netlink` shows a `lo` interface plus the host's adapters as `eth0`, `eth1` and so on.

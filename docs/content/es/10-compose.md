@@ -49,24 +49,27 @@ Las demás claves `x-*` se ignoran.
 
 Una clave que Elfo no maneja se rechaza con un error. Nunca se ignora en silencio. El `version` de nivel superior se ignora. Cualquier otra clave desconocida de nivel superior es un error, y `models` y `provider` no se admiten.
 
-Las claves que son válidas pero carecen de sentido en Windows producen la advertencia `` `<key>` has no effect in Elfo (<reason>) ``:
+La mayoría de las claves de la especificación de Compose se comportan como en Docker, simuladas por el cargador donde Windows no tiene equivalente (véase [Aislamiento](isolation.md) y [Contenedores](containers.md)). Las que aún no tienen efecto imprimen una advertencia:
 
-| Motivo | Claves |
+| Clave | Motivo |
 | --- | --- |
-| El AppContainer es la frontera de seguridad | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` |
-| Sin cgroups | `ulimits`, `cpus`, `cpu_shares`, `cpu_period`, `cpu_quota`, `cpu_count`, `cpu_percent`, `cpu_rt_*`, `cpuset`, `memswap_limit`, `mem_reservation`, `mem_swappiness`, `oom_kill_disable`, `oom_score_adj`, `blkio_config`, `shm_size` |
-| Sin espacios de nombres ni dispositivos | `ipc`, `pid`, `uts`, `cgroup`, `cgroup_parent`, `userns_mode`, `isolation`, `runtime`, `mac_address`, `gpus`, `devices`, `device_cgroup_rules`, `storage_opt`, `credential_spec`, `use_api_socket` |
-| Solo tienen sentido con un registro | `annotations`, `attach` |
-| Opciones `build.*` | Sin BuildKit |
+| `use_api_socket` | Elfo no tiene socket de la API de Docker |
+| `pid: host` | Los procesos de Windows no son procesos Linux |
+| `ipc: host`, `ipc: container:x` | Cada contenedor tiene su propio IPC |
+| `volumes.bind.*`, `volumes.tmpfs.size`/`mode`, opciones de `tmpfs` | No hay espacios de nombres de montaje; la carpeta está en memoria |
+| Opciones de red como `ipam` o `driver_opts` | Las direcciones son `127.77.0.n` |
+| `uid`, `gid`, `mode` de `secrets` y `configs` | No se aplican |
+| `deploy.restart_policy.delay`/`window`, `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | No se aplican |
+| Algunas claves `build.*` | Sin BuildKit |
 
 Otras reglas:
 
-- `init: true` advierte que el primer proceso no se reemplaza.
+- `init: true` ejecuta el programa como pid 2 bajo `docker-init`.
 - `platform` debe ser `linux/amd64` o `linux/x86_64`.
 - Un `logging.driver` distinto de `json-file`, `local` o `none` produce una advertencia y recurre a `json-file`.
 - `working_dir` debe ser absoluta.
 - `pids_limit: -1` significa sin límite; de lo contrario, un entero positivo.
-- `deploy` respeta `replicas`, `resources.limits` (memoria y pids; cpus produce una advertencia) y `restart_policy`. Las claves exclusivas de Swarm se ignoran.
+- `deploy` respeta `replicas`, `resources.limits` (memoria, pids y cpus) y `restart_policy`. Las claves exclusivas de Swarm se ignoran.
 - Las opciones de volumen `bind.propagation`, `bind.selinux`, `bind.recursive` y `volume.nocopy` producen advertencias. `bind.create_host_path: false` falla si la ruta no existe.
 - `pull_policy` acepta `always`, `never`, `missing`, `if_not_present`, `build`, `daily`, `weekly` y `every_*`.
 

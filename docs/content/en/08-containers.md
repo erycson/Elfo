@@ -38,7 +38,7 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 - Accepted silently: `--disable-content-trust`, and a few that take a value and are ignored such as `--pull`, `--log-driver`, `--log-opt`, `--cidfile`.
 - An unknown flag stops with `unknown option: X (see `loader run --help`)`.
 
-`-P` warns that image ports are not published automatically. `--network` accepts `none`, `host`, `bridge` and `default`, or the name of an existing user network.
+`-P` publishes the image's exposed ports on free host ports. `--network` accepts `none`, `host`, `bridge` and `default`, or the name of an existing user network.
 
 `-p` takes `[ip:]host:container[/tcp|udp]`; TCP and UDP are separate tables, and the `ip` limits the address the host port listens on.
 
@@ -55,8 +55,8 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 | `pause` / `unpause` | Suspend and resume the whole process tree |
 | `rename` | Not allowed on a running container |
 | `wait` | Polls every 100 ms and prints the exit code |
-| `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`, `--details`. With `-t`, the timestamp is the time of printing, not the time of writing. |
-| `update` | Only `--restart`, `-m/--memory`, `--pids-limit` and `--cpus`, applied at the next start. A container that came from a Compose file fails with "belongs to a Compose file: edit the file instead". |
+| `logs` | `-f`, `--tail/-n`, `-t`. With `-t`, the timestamp is the time of printing, not the time of writing. `--since`, `--until` and `--details` are accepted but do not filter yet. |
+| `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. A running container takes the new limits at once. A container that came from a Compose file fails with "belongs to a Compose file: edit the file instead". |
 
 ## The control channel
 

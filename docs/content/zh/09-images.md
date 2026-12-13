@@ -75,7 +75,7 @@ loader run -f compose.yml [args...]
 
 ### 有效配置
 
-Elfo 只从镜像配置中读取这些字段：`Entrypoint`、`Cmd`、`Env`、`WorkingDir`、`User`、`Healthcheck`、`Volumes` 和 `StopSignal`。端口和限制来自 Compose。
+Elfo 只从镜像配置中读取这些字段：`Entrypoint`、`Cmd`、`Env`、`WorkingDir`、`User`、`Healthcheck`、`Volumes`、`StopSignal` 和 `ExposedPorts`（供 `-P` 使用）。限制来自 Compose 或 `run` 的标志。
 
 Compose 优先于镜像：
 

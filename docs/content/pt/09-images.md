@@ -75,7 +75,7 @@ O `run` lê imagens OCI e `docker save` com várias camadas (incluindo as distro
 
 ### Configuração efetiva
 
-O Elfo lê apenas estes campos da configuração da imagem: `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`, `Healthcheck`, `Volumes` e `StopSignal`. Portas e limites vêm do Compose.
+O Elfo lê apenas estes campos da configuração da imagem: `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`, `Healthcheck`, `Volumes`, `StopSignal` e `ExposedPorts` (usado pelo `-P`). Os limites vêm do Compose ou das flags do `run`.
 
 O Compose prevalece sobre a imagem:
 

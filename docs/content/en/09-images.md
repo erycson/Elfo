@@ -75,7 +75,7 @@ An existing file path is used as is; otherwise the name is looked up in the stor
 
 ### Effective configuration
 
-Elfo reads only these fields from the image config: `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`, `Healthcheck`, `Volumes` and `StopSignal`. Ports and limits come from Compose.
+Elfo reads only these fields from the image config: `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`, `Healthcheck`, `Volumes`, `StopSignal` and `ExposedPorts` (used by `-P`). Limits come from Compose or the `run` flags.
 
 Compose wins over the image:
 

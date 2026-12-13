@@ -18,7 +18,7 @@ Elfo 是一个用 Rust 编写的加载器，可以在 Windows 上直接运行未
 
 ## Elfo 不是什么
 
-- 它不是 Linux 内核。没有内核 namespace、没有 cgroup、也没有设备。依赖这些功能的选项会被接受并给出警告，但不会产生任何效果。
+- 它不是 Linux 内核。没有内核 namespace、没有 cgroup，也没有真实设备：Elfo 模拟程序所看到的部分（capability、`/sys/fs/cgroup`、`/dev`）。少数没有对应机制的选项列在[兼容性](compatibility.md)中。
 - 它不是 hypervisor。它只运行 x86-64 Linux 二进制文件，且只能在 x86-64 Windows 主机上运行。
 - 它不转换程序。guest 就是原始的 ELF 文件。
 - 它不是 Docker Engine API 的直接替代品。没有守护进程 socket，命令都是加载器自己的子命令。
@@ -52,7 +52,7 @@ Elfo 是一个用 Rust 编写的加载器，可以在 Windows 上直接运行未
 | Linux 内核 | 无（翻译 syscall） | 轻量级虚拟机中的真实内核 | 虚拟机中的真实内核 |
 | 内存开销 | 仅加载器进程 | 带有独立内存的虚拟机 | 带有独立内存的虚拟机 |
 | 内核功能（namespace、cgroup、设备） | 否 | 是 | 是 |
-| 资源限制 | 通过 Job Object 限制每个进程的内存和进程数 | cgroup | cgroup |
+| 资源限制 | 通过 Job Object 限制 CPU、内存（按进程）和进程数；ulimits、`/dev/shm` 大小和 I/O 速率由加载器限制 | cgroup | cgroup |
 | 隔离 | AppContainer 和 Job Object | 虚拟机边界 | 虚拟机边界 |
 | Syscall 覆盖范围 | 部分：Elfo 已实现的部分 | 完整 | 完整 |
 | Docker Engine API | 否 | 本身不提供 | 是 |

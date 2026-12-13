@@ -38,7 +38,7 @@ Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 - Aceptadas en silencio: `--disable-content-trust` y algunas que reciben un valor y se ignoran, como `--pull`, `--log-driver`, `--log-opt`, `--cidfile`.
 - Una opción desconocida se detiene con `unknown option: X (see `loader run --help`)`.
 
-`-P` advierte que los puertos de la imagen no se publican automáticamente. `--network` acepta `none`, `host`, `bridge` y `default`, o el nombre de una red de usuario existente.
+`-P` publica los puertos expuestos de la imagen en puertos libres del host. `--network` acepta `none`, `host`, `bridge` y `default`, o el nombre de una red de usuario existente.
 
 `-p` acepta `[ip:]host:container[/tcp|udp]`; TCP y UDP son tablas separadas, y `ip` limita la dirección en la que escucha el puerto del host.
 
@@ -55,8 +55,8 @@ Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 | `pause` / `unpause` | Suspenden y reanudan todo el árbol de procesos |
 | `rename` | No se permite en un contenedor en ejecución |
 | `wait` | Sondea cada 100 ms e imprime el código de salida |
-| `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`, `--details`. Con `-t`, la marca de tiempo es la hora de impresión, no la hora de escritura. |
-| `update` | Solo `--restart`, `-m/--memory`, `--pids-limit` y `--cpus`, aplicados en el siguiente inicio. Un contenedor que proviene de un archivo Compose falla con "belongs to a Compose file: edit the file instead". |
+| `logs` | `-f`, `--tail/-n`, `-t`. Con `-t`, la marca de tiempo es la hora de impresión, no la de escritura. `--since`, `--until` y `--details` se aceptan, pero todavía no filtran. |
+| `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. Un contenedor en ejecución recibe los nuevos límites al instante. Un contenedor que proviene de un archivo Compose falla con "belongs to a Compose file: edit the file instead". |
 
 ## El canal de control
 

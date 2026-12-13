@@ -16,14 +16,21 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 
 ## Também como o Docker
 
-- Limites de memória, CPU, pids, ulimits, memória compartilhada, swap, OOM e E/S de bloco são aplicados, e o `update` os altera com o contêiner rodando.
+- `-P` publica as portas expostas da imagem, e portas UDP e `host_ip` são respeitados.
+- Limites de memória, CPU, pids, ulimits, memória compartilhada e taxa de E/S são aplicados, e o `update` os altera com o contêiner rodando. Swap, OOM e pesos de E/S de bloco são validados e informados, não impostos (veja [Isolamento](isolation.md)).
 - Capacidades, grupos, sysctls, `init`, IP e MAC fixos, modos de namespace, dispositivos e `--sig-proxy`: veja [Contêineres](containers.md).
 - `--ansi`, `--compatibility`, `--all-resources`, `--parallel` e as flags `config --no-*` funcionam como descrito em [Contêineres](containers.md).
 
-## Ainda diferente (e por quê)
+## Ainda diferente
 
-- `volume update` não faz sentido (`[n/a]`).
-- `-P` não publica as portas da imagem automaticamente.
-- `pid: host` e o compartilhamento de IPC com o host ou com outro contêiner não têm efeito: processos do Windows não são processos Linux.
+- `pid: host` (ou `container:x`) e o compartilhamento de IPC com o host ou com outro contêiner não têm efeito.
 - `use_api_socket` não tem efeito: não existe socket da API do Docker.
-- `--parallel` nunca inicia serviços ao mesmo tempo; o resultado é o mesmo do Docker, só demora mais para subir.
+- `--parallel` nunca inicia serviços ao mesmo tempo; o resultado é o mesmo, só demora mais para subir.
+- O limite de memória é por processo, não para o contêiner inteiro.
+- Há um único terminal (`pts/0`): programas não conseguem criar pseudoterminais por `/dev/ptmx`.
+- Opções de montagem (`volumes.bind.*`, `size`/`mode` de tmpfs), opções de rede (`--subnet`, `ipam`) e `uid`/`gid`/`mode` de secrets e configs não são aplicadas.
+- `deploy.restart_policy.delay`/`window` e reservas de dispositivos não são aplicados.
+- O build não tem cache e ignora as flags de BuildKit, rede e recursos.
+- O `run` ignora `--pull`, `--log-driver`, `--log-opt`, `--cidfile`, `--detach-keys` e `--health-start-interval`.
+- `logs --since/--until` não filtram, e `logs -t` mostra o horário da impressão.
+- O `update` não altera contêineres criados pelo Compose, e `credential_spec` é rejeitado.

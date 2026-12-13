@@ -38,7 +38,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 - 被静默接受的:`--disable-content-trust`,以及少数带值但被忽略的标志,例如 `--pull`、`--log-driver`、`--log-opt`、`--cidfile`。
 - 未知标志会以 `unknown option: X (see `loader run --help`)` 终止。
 
-`-P` 会警告镜像端口不会被自动发布。`--network` 接受 `none`、`host`、`bridge` 和 `default`，或已存在的用户网络的名称。
+`-P` 将镜像暴露的端口发布到主机的空闲端口。`--network` 接受 `none`、`host`、`bridge` 和 `default`，或已存在的用户网络的名称。
 
 `-p` 接受 `[ip:]host:container[/tcp|udp]`;TCP 与 UDP 是各自独立的表,`ip` 限定主机端口监听的地址。
 
@@ -55,8 +55,8 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 | `pause` / `unpause` | 挂起和恢复整个进程树 |
 | `rename` | 不允许用于正在运行的容器 |
 | `wait` | 每 100 ms 轮询一次并打印退出码 |
-| `logs` | `-f`、`--tail/-n`、`-t`、`--since`、`--until`、`--details`。使用 `-t` 时，时间戳是打印的时间，而不是写入的时间。 |
-| `update` | 仅限 `--restart`、`-m/--memory`、`--pids-limit` 和 `--cpus`，在下次启动时生效。来自 Compose 文件的容器会失败，并提示 "belongs to a Compose file: edit the file instead"。 |
+| `logs` | `-f`、`--tail/-n`、`-t`。使用 `-t` 时，时间戳是打印的时间，而不是写入的时间。`--since`、`--until` 和 `--details` 会被接受，但尚不过滤。 |
+| `update` | `--restart`、`-m`、`--memory-swap`、`--memory-reservation`、`--kernel-memory`、`--pids-limit`、`--cpus`、`-c`、`--cpu-period`、`--cpu-quota`、`--cpu-rt-*`、`--cpuset-*`、`--blkio-weight`。运行中的容器立即采用新限制。来自 Compose 文件的容器会失败，并提示 "belongs to a Compose file: edit the file instead"。 |
 
 ## 控制通道
 

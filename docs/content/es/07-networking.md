@@ -17,7 +17,7 @@ El invitado ve sus propios números de puerto, y Elfo los asigna a puertos del h
 
 La tabla de puerto del invitado a puerto real se mantiene en archivos bajo `%TEMP%\elfo-ports-<root>` y en memoria. La tabla inversa está solo en memoria.
 
-La sintaxis de puertos admite rangos, una dirección al frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) y un sufijo de protocolo `tcp`, `udp` o `sctp`. El protocolo y la dirección del host se aceptan pero se ignoran: la traducción no distingue TCP de UDP y no enlaza a una dirección específica del host. En la forma larga, las claves `protocol`, `host_ip`, `mode`, `name` y `app_protocol` se ignoran.
+La sintaxis de puertos admite rangos, una dirección al frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) y un sufijo de protocolo `tcp`, `udp` o `sctp`. TCP y UDP son tablas separadas, y la dirección limita dónde escucha el puerto del host (`host_ip` en la forma larga). `sctp` se publica como TCP. En la forma larga, `mode`, `name` y `app_protocol` se aceptan y se ignoran. `-P` publica los puertos `EXPOSE` de la imagen y los de `expose` en puertos libres del host.
 
 ## Modos de red
 
@@ -72,7 +72,7 @@ Existen `network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` y `prun
 
 ## Límites
 
-- UDP y `host_ip` no se distinguen de TCP y de la dirección comodín.
+- `sctp` se trata como TCP.
 - El puerto 1 hace las veces de "no está escuchando".
 - Las direcciones de red no son configurables.
 - `netlink` muestra una interfaz `lo` más los adaptadores del host como `eth0`, `eth1`, etc.

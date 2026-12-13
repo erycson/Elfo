@@ -29,14 +29,14 @@ O filho em sandbox é executado a partir de uma cópia do executável do loader 
 
 ### Job Object
 
-O Job usa estes limites: `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` e `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+O Job usa estes limites: `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `JOB_OBJECT_LIMIT_AFFINITY` (`cpuset`) e o controle de taxa de CPU (`cpus`, `cpu_shares`).
 
 | Limite | Padrão | Substituição |
 | --- | --- | --- |
 | Memória | 2 GiB | `ELFO_LIMIT_MEMORY` (bytes) |
 | Processos | 256 | `ELFO_LIMIT_PROCESSES` |
 
-`run <image>` define ambos a partir do manifesto: `mem_limit`, `pids_limit` e `deploy.resources.limits`.
+`run <image>` os define a partir do manifesto (`mem_limit`, `pids_limit`, as chaves de CPU e `deploy.resources.limits`), e o `update` os altera com o contêiner rodando.
 
 !!! note "O limite de memória é por processo"
     `JOB_OBJECT_LIMIT_PROCESS_MEMORY` limita cada processo, não o Job inteiro. Um contêiner com muitos processos pode usar, no total, mais que o limite. O Elfo não tem um teto de memória para o Job como um todo.
@@ -47,15 +47,19 @@ A imagem e o manifesto do Compose chegam ao filho por meio de seções de memór
 
 Para volumes, o filho envia requisições por um canal de pipe (`ELFO_CHANNEL`). O pai verifica se o caminho é absoluto, não contém `..` e está dentro de uma raiz declarada; depois o abre e devolve o handle com `DuplicateHandle`. Para links, ele também verifica se o destino permanece dentro de uma raiz. Nenhuma ACL no host é alterada. As raízes do broker são as pastas do host dos volumes, os volumes anônimos em `containers\<name>\anon` e as pastas pai dos logs de cache. Cada processo convidado tem seu próprio canal; após um `fork`, um novo é solicitado.
 
-## Limites de recursos: reais e aceitos
+## Limites de recursos e quem os aplica
 
 | Configuração | Efeito |
 | --- | --- |
-| `mem_limit`, `deploy.resources.limits.memory`, `-m` | Real (limite do Job por processo) |
-| `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Real (limite de processos ativos) |
-| `cpus`, `cpu_shares`, `cpu_quota`, `cpuset`, `blkio_config`, `memswap_limit`, `ulimits`, `shm_size` e similares | Aceitos com um aviso, sem efeito |
-| `privileged`, `cap_add`, `cap_drop`, `security_opt`, `sysctls` | Aceitos com um aviso, sem efeito: o AppContainer é a fronteira |
-| `ipc`, `pid`, `uts`, `devices`, `gpus`, `runtime` e similares | Aceitos com um aviso, sem efeito: não há namespaces nem dispositivos |
+| `mem_limit`, `deploy.resources.limits.memory`, `-m` | Limite do Job, por processo. `memswap_limit` o aumenta (o Windows reserva RAM e swap juntos); `-1` o remove |
+| `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Limite do Job para processos ativos |
+| `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Teto rígido de CPU no Job |
+| `cpu_shares` | Peso de CPU no Job |
+| `cpuset`, `cpu_count` | Afinidade de CPU no Job |
+| `ulimits`, `shm_size`, taxas de `blkio_config` | Aplicados pelo loader: arquivos abertos, tamanho de arquivo, processos, tamanho de `/dev/shm`, taxa de E/S |
+| Pesos de `blkio_config`, `mem_swappiness`, `mem_reservation`, `oom_*`, `cpu_rt_*`, `cpuset_mems` | Validados como no Docker e visíveis ao convidado; o Windows não impõe nada |
+| `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` | Simulados pelo loader (veja [Contêineres](containers.md)); nunca afrouxam o AppContainer |
+| `pid: host`, IPC compartilhado com o host ou outro contêiner | Aviso, sem efeito |
 
 ## Modos de ELFO_SANDBOX
 
@@ -76,6 +80,6 @@ Seja realista quanto ao que isso protege.
 - O AppContainer e o broker restringem o que o convidado consegue alcançar no host: arquivos fora dos volumes e acesso à rede conforme a rede do contêiner.
 - O convidado e o loader compartilham um único processo Windows. O convidado pode executar código nativo arbitrário, portanto ele só é tão contido quanto o token do AppContainer que o envolve. Não há fronteira de máquina virtual.
 - Vulnerabilidades do kernel do Windows, ou fraquezas do próprio AppContainer, estão fora do controle do Elfo.
-- O limite de memória é por processo. Os limites de CPU, E/S de disco e swap não são aplicados.
+- O limite de memória é por processo. Os limites aplicados pelo loader (ulimits, taxa de E/S) vivem no próprio processo do convidado, então não são uma barreira contra código hostil.
 - Não trate o Elfo como uma sandbox para código hostil do modo como uma VM seria. Use-o para código que você executaria em um contêiner normal e mantenha `ELFO_SANDBOX` no padrão para `run`.
 - `exec` funciona apenas em contêineres em execução. `cp`, `diff`, `export` e `commit` funcionam também em contêineres parados: a camada gravável fica salva no registro do contêiner e o `start` a devolve.

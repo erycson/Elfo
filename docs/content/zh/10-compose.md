@@ -49,24 +49,27 @@ loader compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-di
 
 Elfo 不处理的键会被拒绝并报错，绝不会被静默忽略。顶层的 `version` 会被忽略。任何其他未知的顶层键都是错误，并且不支持 `models` 和 `provider`。
 
-有效但在 Windows 上没有意义的键会产生警告 `` `<key>` has no effect in Elfo (<reason>) ``：
+Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应机制时由加载器模拟（见[隔离](isolation.md)和[容器](containers.md)）。仍然没有效果的键会打印警告：
 
-| 原因 | 键 |
+| 键 | 原因 |
 | --- | --- |
-| AppContainer 是安全边界 | `privileged`、`cap_add`、`cap_drop`、`security_opt`、`group_add`、`sysctls` |
-| 没有 cgroup | `ulimits`、`cpus`、`cpu_shares`、`cpu_period`、`cpu_quota`、`cpu_count`、`cpu_percent`、`cpu_rt_*`、`cpuset`、`memswap_limit`、`mem_reservation`、`mem_swappiness`、`oom_kill_disable`、`oom_score_adj`、`blkio_config`、`shm_size` |
-| 没有 namespace 或设备 | `ipc`、`pid`、`uts`、`cgroup`、`cgroup_parent`、`userns_mode`、`isolation`、`runtime`、`mac_address`、`gpus`、`devices`、`device_cgroup_rules`、`storage_opt`、`credential_spec`、`use_api_socket` |
-| 仅在使用 registry 时才有意义 | `annotations`、`attach` |
-| `build.*` 选项 | 没有 BuildKit |
+| `use_api_socket` | Elfo 没有 Docker API socket |
+| `pid: host` | Windows 进程不是 Linux 进程 |
+| `ipc: host`、`ipc: container:x` | 每个容器有自己的 IPC |
+| `volumes.bind.*`、`volumes.tmpfs.size`/`mode`、`tmpfs` 选项 | 没有挂载 namespace；该目录位于内存中 |
+| `ipam`、`driver_opts` 等网络选项 | 地址为 `127.77.0.n` |
+| `secrets` 和 `configs` 的 `uid`、`gid`、`mode` | 不会应用 |
+| `deploy.restart_policy.delay`/`window`、`deploy.resources.limits.devices`、`reservations.cpus`/`devices` | 不会应用 |
+| 部分 `build.*` 键 | 没有 BuildKit |
 
 其他规则：
 
-- `init: true` 会警告第一个进程不会被替换。
+- `init: true` 让程序作为 pid 2 运行在 `docker-init` 之下。
 - `platform` 必须是 `linux/amd64` 或 `linux/x86_64`。
 - 不是 `json-file`、`local` 或 `none` 的 `logging.driver` 会发出警告并回退到 `json-file`。
 - `working_dir` 必须是绝对路径。
 - `pids_limit: -1` 表示不限制；否则必须是正整数。
-- `deploy` 支持 `replicas`、`resources.limits`（内存和 pids；cpus 会警告）以及 `restart_policy`。仅限 Swarm 的键会被忽略。
+- `deploy` 支持 `replicas`、`resources.limits`（内存、pids 和 cpus）以及 `restart_policy`。仅限 Swarm 的键会被忽略。
 - 卷选项 `bind.propagation`、`bind.selinux`、`bind.recursive` 和 `volume.nocopy` 会发出警告。`bind.create_host_path: false` 在路径不存在时会失败。
 - `pull_policy` 接受 `always`、`never`、`missing`、`if_not_present`、`build`、`daily`、`weekly` 和 `every_*`。
 
