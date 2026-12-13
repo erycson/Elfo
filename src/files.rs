@@ -56,6 +56,10 @@ const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
+/// Also set in `O_SYNC`: each write returns only after reaching the disk.
+const O_DSYNC: u64 = 0o10000;
+/// The Windows handle flag with that meaning.
+const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 const O_DIRECTORY: u64 = 0o200000;
 pub const O_NOFOLLOW: u64 = 0o400000;
 pub const O_NONBLOCK: u64 = 0o4000;
@@ -1067,7 +1071,10 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
         if let Some(key) = ram_key(t, guest) {
             return open_ram(t, &key, flags, perm, &mut fifo);
         }
-        if let Some(r) = overlay::open(t, guest, flags, perm) {
+        // A synchronous file goes straight to disk: it is neither born in the RAM layer nor cached
+        // (`resolve` writes out what is already pending).
+        let sync = flags & O_DSYNC != 0 && flags & O_ACCMODE != 0;
+        if !sync && let Some(r) = overlay::open(t, guest, flags, perm) {
             return r;
         }
         let path = match resolve(&t.root, guest) {
@@ -1077,6 +1084,9 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
         // The native Windows link would be followed by the open; Linux refuses with ELOOP.
         if flags & O_NOFOLLOW != 0 && disk::stat(&path).is_ok_and(|s| s.mode & S_IFMT == S_IFLNK) {
             return -ELOOP;
+        }
+        if sync && let Err(e) = cache_release(guest) {
+            return e;
         }
         match open_disk(&path, flags, perm) {
             Ok(f) => {
@@ -1165,7 +1175,7 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
                         crate::cred::egid(),
                     )
                 };
-                if acc == O_WRONLY && flags & O_APPEND == 0 {
+                if acc == O_WRONLY && flags & (O_APPEND | O_DSYNC) == 0 {
                     return Ok(f);
                 }
             }
@@ -1179,6 +1189,9 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     }
     let mut o = OpenOptions::new();
     o.read(acc != O_WRONLY);
+    if acc != 0 && flags & O_DSYNC != 0 {
+        o.custom_flags(FILE_FLAG_WRITE_THROUGH);
+    }
     if acc != 0 {
         if flags & O_APPEND != 0 {
             o.append(true);
@@ -3147,6 +3160,34 @@ mod tests {
     fn table(prefixes: &[&str]) -> Table {
         let list: Vec<String> = prefixes.iter().map(|p| p.to_string()).collect();
         new_table(PathBuf::from("root"), &list)
+    }
+
+    #[test]
+    fn a_synchronous_open_writes_through() {
+        use std::os::windows::io::AsRawHandle;
+        /// FILE_MODE_INFORMATION.
+        fn write_through(f: &File) -> bool {
+            let mut mode = 0u32;
+            // SAFETY: `mode` is the FILE_MODE_INFORMATION and lives during the call.
+            let status = unsafe {
+                let mut io = std::mem::zeroed();
+                disk::NtQueryInformationFile(
+                    f.as_raw_handle() as _,
+                    &mut io,
+                    (&raw mut mode).cast(),
+                    4,
+                    16,
+                )
+            };
+            status == 0 && mode & 2 != 0
+        }
+        let path = std::env::temp_dir().join(format!("elfo-dsync-{}", std::process::id()));
+        // The first open creates the file, the second finds it.
+        for flags in [O_WRONLY | O_CREAT | O_DSYNC, O_RDWR | O_DSYNC] {
+            assert!(write_through(&open_disk(&path, flags, 0o644).unwrap()));
+        }
+        assert!(!write_through(&open_disk(&path, O_WRONLY, 0o644).unwrap()));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
