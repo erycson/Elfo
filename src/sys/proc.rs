@@ -70,7 +70,7 @@ fn set_pdeath_signal(signal: u64) -> i64 {
 }
 
 /// prctl(option, arg): thread name; PR_SET_VMA (region names) is accepted with no effect.
-pub fn prctl(option: u64, arg: u64) -> i64 {
+pub fn prctl(option: u64, arg: u64, arg3: u64) -> i64 {
     const PR_SET_PDEATHSIG: u64 = 1;
     const PR_GET_PDEATHSIG: u64 = 2;
     const PR_GET_DUMPABLE: u64 = 3;
@@ -78,7 +78,7 @@ pub fn prctl(option: u64, arg: u64) -> i64 {
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
     const PR_SET_VMA: u64 = 0x5356_4d41;
-    if let Some(r) = crate::caps::prctl(option, arg) {
+    if let Some(r) = crate::caps::prctl(option, arg, arg3) {
         return r;
     }
     match option {

@@ -1403,13 +1403,23 @@ pub fn top(args: &[String]) -> i32 {
 
 pub fn stats(args: &[String]) -> i32 {
     let (flags, names) = split_flags(args, &["--format"]);
+    if let Err(e) = unknown(
+        &flags,
+        &["-a", "--all", "--no-stream", "--no-trunc", "--format"],
+    ) {
+        return fail(e);
+    }
     let once = has(&flags, &["--no-stream"]);
+    let format = val(&flags, &["--format"]);
+    let table = format.is_none_or(|f| f.starts_with("table"));
     catch_ctrl_c();
     loop {
-        println!(
-            "{:<13} {:<24} {:<10} {:<12} PIDS",
-            "CONTAINER ID", "NAME", "CPU %", "MEM USAGE"
-        );
+        if table && format.is_none() {
+            println!(
+                "{:<13} {:<20} {:<8} {:<22} {:<7} PIDS",
+                "CONTAINER ID", "NAME", "CPU %", "MEM USAGE / LIMIT", "MEM %"
+            );
+        }
         let mut targets: Vec<(String, u32)> = Vec::new();
         if names.is_empty() {
             for r in rows().iter().filter(|r| r.state == "running") {
@@ -1435,24 +1445,69 @@ pub fn stats(args: &[String]) -> i32 {
             let dt = crate::procs::cpu_time(*p).saturating_sub(t0[i]) as f64 / 1e7;
             let cpu = dt / w.elapsed().as_secs_f64() * 100.0;
             let procs = crate::procs::tree(*p);
-            let mem: u64 = procs.iter().map(|x| x.mem).sum();
-            let id = c::read(n)
-                .get("id")
-                .cloned()
-                .unwrap_or_else(|| p.to_string());
-            println!(
-                "{:<13} {:<24} {:<10} {:<12} {}",
-                id,
-                n,
-                format!("{cpu:.2}%"),
-                format!("{:.1}MiB", mem as f64 / 1_048_576.0),
-                procs.len()
-            );
+            // The same figure the container reads in `memory.current`.
+            let used = crate::oom::used(&procs.iter().map(|x| x.pid).collect::<Vec<_>>()) as f64;
+            let state = c::read(n);
+            let limit = memory_limit(n) as f64;
+            let id = state.get("id").cloned().unwrap_or_else(|| p.to_string());
+            let cpu = format!("{cpu:.2}%");
+            let usage = format!("{} / {}", binary_size(used), binary_size(limit));
+            let percent = format!("{:.2}%", used / limit.max(1.0) * 100.0);
+            match &format {
+                None => println!(
+                    "{id:<13} {n:<20} {cpu:<8} {usage:<22} {percent:<7} {}",
+                    procs.len()
+                ),
+                Some(f) => {
+                    let row = serde_json::json!({
+                        "Container": n, "Name": n, "ID": id, "CPUPerc": cpu, "MemUsage": usage,
+                        "MemPerc": percent, "NetIO": "--", "BlockIO": "--",
+                        "PIDs": procs.len().to_string(),
+                    });
+                    let f = f.strip_prefix("table").map_or(&f[..], str::trim);
+                    println!("{}", template_value(&f.replace("\\t", "\t"), &row));
+                }
+            }
         }
         if once || interrupted() {
             return 0;
         }
     }
+}
+
+/// The memory limit of a container: the one asked for, or the one every container gets.
+fn memory_limit(name: &str) -> u64 {
+    c::spec(name)
+        .get("file")
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| crate::compose::parse(&t).ok())
+        .and_then(|m| m.memory)
+        .filter(|&m| m > 0)
+        .unwrap_or_else(|| crate::sandbox::default_memory() as u64)
+}
+
+/// 1234567 as `1.18MiB`, the way `docker stats` writes sizes.
+fn binary_size(bytes: f64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let (mut v, mut i) = (bytes, 0);
+    while v >= 1024.0 && i + 1 < units.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    let decimals = if v >= 100.0 {
+        1
+    } else if v >= 10.0 {
+        2
+    } else {
+        3
+    };
+    let text = format!("{v:.decimals$}");
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &text
+    };
+    format!("{text}{}", units[i])
 }
 
 pub fn prune(args: &[String]) -> i32 {

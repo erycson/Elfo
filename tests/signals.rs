@@ -37,3 +37,15 @@ fn parent_death_signal_and_sync_file_range() {
         common::describe(&out)
     );
 }
+
+/// What `setpriv` and `gosu` do to leave root: the same answers as Linux.
+#[test]
+fn keepcaps_across_setresuid() {
+    let out = run_loader(&fixture("musl/keepcaps"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "keep 0 bits 16 uid 0 eff 0 prm 1\ngid -1 then 0 groups 0 ambient 0 uid 999\n",
+        "{}",
+        describe(&out)
+    );
+}

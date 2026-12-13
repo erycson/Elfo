@@ -430,7 +430,7 @@ impl JobLimits {
 
 /// The commit limit of each process when none was asked for. Docker sets none, but Docker
 /// Desktop's VM has half the machine's memory: the same bound protects the host.
-fn default_memory() -> usize {
+pub fn default_memory() -> usize {
     // SAFETY: the struct carries its size.
     unsafe {
         let mut m: MEMORYSTATUSEX = mem::zeroed();

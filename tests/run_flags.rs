@@ -770,6 +770,20 @@ fn image_files_volume_identity_and_exec_user() {
         ],
     );
     let out = ok(&home, &["exec", "who", "/bin/busybox", "id", "-u"]);
+    let stats = ok(
+        &home,
+        &[
+            "stats",
+            "--no-stream",
+            "--format",
+            "{{.Name}} {{.MemUsage}}",
+            "who",
+        ],
+    );
+    assert!(
+        stats.starts_with("who ") && stats.contains("iB / "),
+        "{stats}"
+    );
     ok(&home, &["rm", "-f", "who"]);
     assert_eq!(out, "0\n");
 

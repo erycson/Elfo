@@ -304,6 +304,8 @@ fn child(
     if let Err(e) = crate::cred::define_user(user) {
         say(format!("exec: {e}"));
     }
+    // The container's sets, not what the main process kept of them.
+    crate::caps::init();
     if !workdir.is_empty()
         && let Err(e) = ops::chdir(workdir)
     {

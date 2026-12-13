@@ -537,7 +537,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_GETGID => i64::from(crate::cred::ids()[3]),
         SYS_GETEGID => i64::from(crate::cred::ids()[4]),
         SYS_ARCH_PRCTL => proc::arch_prctl(a[0], a[1]),
-        SYS_PRCTL => proc::prctl(a[0], a[1]),
+        SYS_PRCTL => proc::prctl(a[0], a[1], a[2]),
         SYS_GETRLIMIT => proc::getrlimit(a[0], a[1]),
         SYS_SETRLIMIT => proc::setrlimit(a[0], a[1]),
         SYS_PRLIMIT64 => proc::prlimit64(a[1], a[2], a[3]),

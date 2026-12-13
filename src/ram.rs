@@ -701,6 +701,12 @@ impl RamNode {
         // SAFETY: `set_image` got a slice of this length that lasts as long as the process.
         let data = unsafe { std::slice::from_raw_parts(n.image as *const u8, n.len as usize) };
         Self::put(n, l, 0, data)?;
+        // The image's pages are no longer needed: unlocking what is not locked takes them out
+        // of the working set, so the bytes are not counted twice.
+        // SAFETY: a range of the read-only mapping; the call changes nothing in it.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualUnlock(data.as_ptr().cast(), data.len())
+        };
         n.image = 0;
         Ok(())
     }

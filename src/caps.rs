@@ -88,6 +88,10 @@ static EFFECTIVE: AtomicU64 = AtomicU64::new(DEFAULT);
 static PERMITTED: AtomicU64 = AtomicU64::new(DEFAULT);
 static INHERIT: AtomicU64 = AtomicU64::new(0);
 static NO_NEW_PRIVS: AtomicU64 = AtomicU64::new(0);
+static AMBIENT: AtomicU64 = AtomicU64::new(0);
+/// `securebits`; `PR_SET_KEEPCAPS` is one of them.
+static SECURE: AtomicU64 = AtomicU64::new(0);
+const KEEP_CAPS: u64 = 1 << 4;
 
 /// Starts the sets: root holds the whole bounding set; any other user, nothing.
 pub fn init() {
@@ -98,6 +102,9 @@ pub fn init() {
     let own = if crate::cred::euid() == 0 { b } else { 0 };
     EFFECTIVE.store(own, Relaxed);
     PERMITTED.store(own, Relaxed);
+    INHERIT.store(0, Relaxed);
+    AMBIENT.store(0, Relaxed);
+    SECURE.store(0, Relaxed);
     NO_NEW_PRIVS.store(u64::from(limits::get("no_new_privs").is_some()), Relaxed);
 }
 
@@ -109,7 +116,7 @@ pub fn status_lines() -> String {
         PERMITTED.load(Relaxed),
         EFFECTIVE.load(Relaxed),
         BOUND.load(Relaxed),
-        0,
+        AMBIENT.load(Relaxed),
         NO_NEW_PRIVS.load(Relaxed)
     )
 }
@@ -182,12 +189,69 @@ pub fn capset(header: u64, data: u64) -> i64 {
     EFFECTIVE.store(eff, Relaxed);
     PERMITTED.store(prm, Relaxed);
     INHERIT.store(inh, Relaxed);
+    AMBIENT.fetch_and(prm & inh, Relaxed);
     0
 }
 
-/// PR_CAPBSET_READ / PR_CAPBSET_DROP / PR_{GET,SET}_NO_NEW_PRIVS; None for other options.
-pub fn prctl(option: u64, arg: u64) -> Option<i64> {
+/// What a change of user ids does to the sets (capabilities(7)): leaving root for good drops
+/// them unless `keepcaps`; the effective set follows the effective uid.
+pub fn uids_changed(before: [u32; 3], after: [u32; 3]) {
+    if before.contains(&0) && !after.contains(&0) {
+        AMBIENT.store(0, Relaxed);
+        if SECURE.load(Relaxed) & KEEP_CAPS == 0 {
+            PERMITTED.store(0, Relaxed);
+        }
+        EFFECTIVE.store(0, Relaxed);
+    } else if before[1] == 0 && after[1] != 0 {
+        EFFECTIVE.store(0, Relaxed);
+    } else if before[1] != 0 && after[1] == 0 {
+        EFFECTIVE.store(PERMITTED.load(Relaxed), Relaxed);
+    }
+}
+
+/// The `prctl` options about capabilities; None for the others.
+pub fn prctl(option: u64, arg: u64, arg3: u64) -> Option<i64> {
     match option {
+        // PR_GET_KEEPCAPS, PR_SET_KEEPCAPS.
+        7 => Some(i64::from(SECURE.load(Relaxed) & KEEP_CAPS != 0)),
+        8 => Some(match arg {
+            0 => {
+                SECURE.fetch_and(!KEEP_CAPS, Relaxed);
+                0
+            }
+            1 => {
+                SECURE.fetch_or(KEEP_CAPS, Relaxed);
+                0
+            }
+            _ => -EINVAL,
+        }),
+        // PR_GET_SECUREBITS, PR_SET_SECUREBITS.
+        27 => Some(SECURE.load(Relaxed) as i64),
+        28 => Some(if !has(8) {
+            -EPERM
+        } else {
+            SECURE.store(arg, Relaxed);
+            0
+        }),
+        // PR_CAP_AMBIENT: is set, raise, lower, clear all.
+        47 => Some(match arg {
+            4 => {
+                AMBIENT.store(0, Relaxed);
+                0
+            }
+            _ if arg3 >= 41 => -EINVAL,
+            1 => (AMBIENT.load(Relaxed) >> arg3 & 1) as i64,
+            2 if PERMITTED.load(Relaxed) & INHERIT.load(Relaxed) & 1 << arg3 == 0 => -EPERM,
+            2 => {
+                AMBIENT.fetch_or(1 << arg3, Relaxed);
+                0
+            }
+            3 => {
+                AMBIENT.fetch_and(!(1 << arg3), Relaxed);
+                0
+            }
+            _ => -EINVAL,
+        }),
         23 => Some(if arg >= 41 {
             -EINVAL
         } else {

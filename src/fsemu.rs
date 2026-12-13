@@ -2,7 +2,8 @@
 //! in user mode. The Linux base lives in the current thread's TEB (`gs:[0x28]`, the
 //! ArbitraryUserPointer field), so each thread has its own. Absolute `fs:[disp]` accesses are
 //! rewritten to read that field (see rewrite.rs). The VEH only handles the forms that remain.
-//! Emulated: mov, add, sub, and, or, xor, cmp and test (with flags). Anything else yields an explicit error.
+//! Emulated: mov, add, sub, and, or, xor, cmp and test (with flags), and the SSE moves. Anything
+//! else yields an explicit error.
 
 use crate::alu::{self, Op};
 use crate::mem;
@@ -34,6 +35,16 @@ pub fn base() -> u64 {
 pub fn emulate(c: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     match ins.mnemonic() {
         Mnemonic::Mov => mov(c, ins),
+        Mnemonic::Movups
+        | Mnemonic::Movaps
+        | Mnemonic::Movupd
+        | Mnemonic::Movapd
+        | Mnemonic::Movdqu
+        | Mnemonic::Movdqa
+        | Mnemonic::Movq
+        | Mnemonic::Movd
+        | Mnemonic::Movss
+        | Mnemonic::Movsd => vector(c, ins),
         Mnemonic::Inc => step(c, ins, Op::Add),
         Mnemonic::Dec => step(c, ins, Op::Sub),
         Mnemonic::Movzx => extend(c, ins, false),
@@ -61,6 +72,32 @@ fn mov(c: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     let size = operand_size(ins);
     let v = read_operand(c, ins, 1, size)?;
     write_operand(c, ins, 0, size, v)
+}
+
+/// An SSE move between an XMM register and memory (4, 8 or 16 bytes; a narrow load clears the
+/// rest of the register).
+fn vector(c: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
+    let size = ins.memory_size().size();
+    let load = ins.op0_kind() == OpKind::Register;
+    let register = ins.op_register(if load { 0 } else { 1 });
+    // `movd`/`movq` with a general register.
+    if !register.is_xmm() {
+        return mov(c, ins);
+    }
+    let addr = effective_address(c, ins)?;
+    // SAFETY: the XMM area of the exception's context, saved and restored by Windows.
+    let xmm = unsafe { &mut c.Anonymous.FltSave.XmmRegisters[register.number()] };
+    let slot = (&raw mut *xmm).cast::<u8>();
+    // SAFETY: at most the 16 bytes of the register; the guest must point to valid memory.
+    unsafe {
+        if load {
+            std::ptr::write_bytes(slot, 0, 16);
+            std::ptr::copy_nonoverlapping(addr as *const u8, slot, size);
+        } else {
+            std::ptr::copy_nonoverlapping(slot, addr as *mut u8, size);
+        }
+    }
+    Ok(())
 }
 
 /// inc/dec: add or subtract one, leaving the carry flag alone.
@@ -209,6 +246,26 @@ mod tests {
             &mut memory,
         );
         assert_eq!(c.Rax, 1);
+    }
+
+    #[test]
+    fn sse_moves_go_through_the_fs_base() {
+        // SAFETY: as above.
+        let mut c: CONTEXT = unsafe { std::mem::zeroed() };
+        let mut memory = [0x1111u64, 0x2222];
+        // movups xmm3, fs:[0]
+        run(
+            &mut c,
+            &[0x64, 0x0F, 0x10, 0x1C, 0x25, 0, 0, 0, 0],
+            &mut memory[0],
+        );
+        // movq fs:[8], xmm3
+        run(
+            &mut c,
+            &[0x64, 0x66, 0x0F, 0xD6, 0x1C, 0x25, 8, 0, 0, 0],
+            &mut memory[0],
+        );
+        assert_eq!(memory, [0x1111, 0x1111]);
     }
 
     #[test]

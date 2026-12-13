@@ -357,7 +357,9 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
     };
     let v = |i: usize| (a[i] as u32 != u32::MAX).then_some(a[i] as u32);
     let (ur, ue, us) = (r.load(Relaxed), e.load(Relaxed), s.load(Relaxed));
-    let privileged = EUID.load(Relaxed) == 0;
+    let before = [UID.load(Relaxed), EUID.load(Relaxed), SUID.load(Relaxed)];
+    // CAP_SETGID or CAP_SETUID, which root has and `keepcaps` can keep after leaving root.
+    let privileged = crate::caps::has(if gid { 6 } else { 7 });
     let holds = |x: u32| privileged || x == ur || x == ue || x == us;
     match nr {
         SETUID | SETGID => {
@@ -402,6 +404,10 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
         }
         _ => return -EINVAL,
     }
+    if !gid {
+        let after = [UID.load(Relaxed), EUID.load(Relaxed), SUID.load(Relaxed)];
+        crate::caps::uids_changed(before, after);
+    }
     // /proc of the others shows the new ids.
     crate::procfs::publish();
     0
@@ -437,7 +443,7 @@ pub fn getgroups(size: u64, list: u64) -> i64 {
 }
 
 pub fn setgroups(n: u64, list: u64) -> i64 {
-    if !root() {
+    if !crate::caps::has(6) {
         return -EPERM;
     }
     if n > 65536 {
