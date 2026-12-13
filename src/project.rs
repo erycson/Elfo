@@ -57,6 +57,8 @@ struct Global {
     quiet: bool,
     /// `--all-resources`: networks and volumes nobody uses are also handled.
     all: bool,
+    /// `--parallel`: how many pulls at a time (`None` or -1: no limit).
+    parallel: Option<i64>,
 }
 
 struct Ctx {
@@ -135,9 +137,10 @@ pub fn command(args: &[String]) -> i32 {
                     }
                     g.quiet = v == "quiet";
                 }
-                "--parallel" if v.parse::<i32>().is_err() => {
-                    return fail(format!("invalid value for --parallel: {v}"));
-                }
+                "--parallel" => match v.parse::<i64>() {
+                    Ok(n) => g.parallel = Some(n),
+                    Err(_) => return fail(format!("invalid value for --parallel: {v}")),
+                },
                 _ => {}
             }
         } else {
@@ -916,6 +919,71 @@ fn build_service(ctx: &Ctx, svc: &str, extra: &[(String, String)]) -> Result<(),
 }
 
 /// Builds or pulls what a service needs, as `up --build/--no-build/--pull` and `pull_policy` say.
+/// The pull policy that applies to a service: `--pull` over its `pull_policy`.
+fn policy_of(s: &[(String, Value)], pull: &str) -> String {
+    if pull.is_empty() {
+        text_of(s, "pull_policy").unwrap_or("").to_string()
+    } else {
+        pull.to_string()
+    }
+}
+
+/// The image a service without `build` has to pull, if any.
+fn wanted_pull(ctx: &Ctx, svc: &str, pull: &str) -> Result<Option<String>, String> {
+    let s = service(ctx, svc)?;
+    if get(s, "build").is_some() {
+        return Ok(None);
+    }
+    let image = text_of(s, "image").unwrap_or("").to_string();
+    let policy = policy_of(s, pull);
+    let exists = image_exists(&image);
+    let want = match policy.as_str() {
+        "never" if exists => false,
+        "never" => return Err(format!("image {image} not found and pull_policy is never")),
+        "always" => true,
+        "" | "missing" | "if_not_present" | "daily" | "weekly" | "build" => !exists,
+        other if other.starts_with("every_") => !exists,
+        other => return Err(format!("service {svc}: invalid pull_policy: {other}")),
+    };
+    Ok(want.then_some(image))
+}
+
+/// Pulls the images at the same time, at most `--parallel` of them (no limit by default).
+fn pull_many(ctx: &Ctx, images: &[String], ignore: bool) -> Result<(), String> {
+    let mut todo: Vec<&String> = images.iter().collect();
+    todo.sort();
+    todo.dedup();
+    let limit = ctx
+        .g
+        .parallel
+        .or_else(|| std::env::var("COMPOSE_PARALLEL_LIMIT").ok()?.parse().ok())
+        .filter(|&n| n > 0)
+        .map_or(todo.len(), |n| n as usize)
+        .max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..limit.min(todo.len()) {
+            scope.spawn(|| {
+                while let Some(image) = todo.get(next.fetch_add(1, SeqCst)) {
+                    if let Err(e) = pull_image(ctx, image) {
+                        failed.lock().expect("pull errors").push(e);
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().expect("pull errors");
+    if ignore {
+        for e in &failed {
+            eprintln!("[loader] warning: {e}");
+        }
+        return Ok(());
+    }
+    failed.into_iter().next().map_or(Ok(()), Err)
+}
+
+/// Builds the image of a service with `build`; the others were pulled by `pull_many`.
 fn prepare_image(
     ctx: &Ctx,
     svc: &str,
@@ -926,11 +994,7 @@ fn prepare_image(
     let s = service(ctx, svc)?;
     let image = text_of(s, "image").unwrap_or("").to_string();
     let has_build = get(s, "build").is_some();
-    let policy = if pull.is_empty() {
-        text_of(s, "pull_policy").unwrap_or("").to_string()
-    } else {
-        pull.to_string()
-    };
+    let policy = policy_of(s, pull);
     let exists = image_exists(&image);
     if has_build {
         let want_build = policy == "build" || force_build || !exists;
@@ -943,25 +1007,6 @@ fn prepare_image(
             ));
         }
         return Ok(());
-    }
-    match policy.as_str() {
-        "never" => {
-            if !exists {
-                return Err(format!("image {image} not found and pull_policy is never"));
-            }
-        }
-        "always" => pull_image(ctx, &image)?,
-        "" | "missing" | "if_not_present" | "daily" | "weekly" | "build" => {
-            if !exists {
-                pull_image(ctx, &image)?;
-            }
-        }
-        other if other.starts_with("every_") => {
-            if !exists {
-                pull_image(ctx, &image)?;
-            }
-        }
-        other => return Err(format!("service {svc}: invalid pull_policy: {other}")),
     }
     Ok(())
 }
@@ -1227,6 +1272,11 @@ fn up(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     let force_build = has(&flags, &["--build"]);
     let no_build = has(&flags, &["--no-build"]);
     let renew = has(&flags, &["-V", "--renew-anon-volumes"]);
+    let mut images = Vec::new();
+    for svc in &order {
+        images.extend(wanted_pull(ctx, svc, &pull)?);
+    }
+    pull_many(ctx, &images, false)?;
     for svc in &order {
         prepare_image(ctx, svc, force_build, no_build, &pull)?;
         let want = replicas(ctx, svc)?;
@@ -2465,13 +2515,13 @@ fn run(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     let mut all = deps.clone();
     all.push(svc.clone());
     ensure_resources(ctx, &all)?;
-    prepare_image(
-        ctx,
-        svc,
-        has(&flags, &["--build"]),
-        false,
-        val(&flags, &["--pull"]).unwrap_or(""),
-    )?;
+    let pull = val(&flags, &["--pull"]).unwrap_or("");
+    let mut images = Vec::new();
+    for s in &all {
+        images.extend(wanted_pull(ctx, s, if s == svc { pull } else { "" })?);
+    }
+    pull_many(ctx, &images, false)?;
+    prepare_image(ctx, svc, has(&flags, &["--build"]), false, pull)?;
     engine::catch_ctrl_c();
     // The dependencies run as `up` would run them.
     let mut children: BTreeMap<String, Child> = BTreeMap::new();
@@ -2845,6 +2895,7 @@ fn pull(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         return Err(format!("invalid --policy: {policy}"));
     }
     let ignore = has(&flags, &["--ignore-pull-failures"]);
+    let mut images = Vec::new();
     for s in &order {
         let sv = service(ctx, s)?;
         if get(sv, "build").is_some() && has(&flags, &["--ignore-buildable"]) {
@@ -2856,14 +2907,9 @@ fn pull(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         if policy == "missing" && image_exists(image) {
             continue;
         }
-        if let Err(e) = pull_image(ctx, image) {
-            if ignore {
-                eprintln!("[loader] warning: {e}");
-            } else {
-                return Err(e);
-            }
-        }
+        images.push(image.to_string());
     }
+    pull_many(ctx, &images, ignore)?;
     Ok(0)
 }
 
