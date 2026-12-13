@@ -229,7 +229,7 @@ fn extract(items: &[tar::Item], dest: &Path) -> Result<(), String> {
         if rel.is_empty() || rel.split('/').any(|p| p == "..") {
             continue;
         }
-        let to = dest.join(rel);
+        let to = crate::files::host_join(dest, rel)?;
         match i.kind {
             tar::DIR => {
                 std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?
@@ -330,7 +330,10 @@ pub fn context_dir(ctx: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
 fn write_local(image_tar: &[u8], dest: &Path) -> Result<(), String> {
     let img = image::read_bytes(image_tar)?;
     for n in &img.inputs {
-        let to = dest.join(n.path.trim_start_matches('/'));
+        let to = crate::files::host_join(dest, &n.path)?;
+        if to.is_symlink() {
+            return Err(format!("{}: will not write through a link", to.display()));
+        }
         match n.mode & crate::files::S_IFMT {
             crate::files::S_IFDIR => {
                 std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?

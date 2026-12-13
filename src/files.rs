@@ -193,6 +193,7 @@ fn new_table(root: PathBuf, tmpfs: &[String]) -> Table {
 
 /// Initializes the table with stdin/stdout/stderr, the guest root and the RAM prefixes.
 pub fn init(root: PathBuf, tmpfs: &[String]) {
+    let _ = HOST_ROOT.set(root.clone());
     // With everything in RAM there is no disk file at the root: no permissions to load.
     if !tmpfs.iter().any(|p| p == "/") {
         permissions::register_root(&root);
@@ -408,10 +409,15 @@ fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
     f(t)
 }
 
+/// Windows also cuts dots and spaces off the end of a name ("..  " would even be ".."), so
+/// those are replaced too.
+const TRAILING: &[char] = &['.', ' '];
+
 fn name_host(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if FORBIDDEN.contains(&c) {
+    let last = name.char_indices().next_back().map(|(i, _)| i);
+    name.char_indices()
+        .map(|(i, c)| {
+            if FORBIDDEN.contains(&c) || (Some(i) == last && TRAILING.contains(&c)) {
                 char::from_u32(0xF000 + c as u32).unwrap_or(c)
             } else {
                 c
@@ -424,9 +430,84 @@ fn host_name(name: &str) -> String {
     name.chars()
         .map(|c| {
             let low = (c as u32).checked_sub(0xF000).and_then(char::from_u32);
-            low.filter(|b| FORBIDDEN.contains(b)).unwrap_or(c)
+            low.filter(|b| FORBIDDEN.contains(b) || TRAILING.contains(b))
+                .unwrap_or(c)
         })
         .collect()
+}
+
+/// The folder the guest sees as `/`, for [`guest_of_host`].
+static HOST_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Where an absolute Windows link target is for the guest: inside a volume or the root, its path
+/// there; anywhere else, `/mnt/host/<drive>/...` (which does not exist in the container, so the
+/// link is broken, as in Docker).
+pub fn guest_of_host(target: &str) -> String {
+    let fold = |s: &str| {
+        let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+        s.replace('\\', "/").trim_end_matches('/').to_string()
+    };
+    let target = fold(target);
+    let folders = VOLUMES
+        .get()
+        .into_iter()
+        .flatten()
+        .map(|v| (v.host.as_path(), v.guest.as_str()))
+        .chain(HOST_ROOT.get().map(|r| (r.as_path(), "")));
+    let inside = folders
+        .filter_map(|(host, guest)| {
+            let host = std::path::absolute(host).ok()?;
+            let host = fold(&host.to_string_lossy());
+            let head = target.get(..host.len())?;
+            let rest = &target[host.len()..];
+            (head.eq_ignore_ascii_case(&host) && (rest.is_empty() || rest.starts_with('/')))
+                .then(|| (host.len(), format!("{guest}{}", name_in_guest_path(rest))))
+        })
+        .max_by_key(|(len, _)| *len);
+    match inside {
+        Some((_, p)) if p.is_empty() => "/".to_string(),
+        Some((_, p)) => p,
+        None => format!(
+            "/mnt/host/{}",
+            name_in_guest_path(&target.replacen(':', "", 1))
+        ),
+    }
+}
+
+fn name_in_guest_path(p: &str) -> String {
+    p.split('/').map(host_name).collect::<Vec<_>>().join("/")
+}
+
+/// Whether the host path behind `guest` goes through a link that Windows would follow by itself.
+pub fn crosses_link(root: &Path, guest: &str, follow: bool) -> bool {
+    let Some(clean) = norm(guest) else {
+        return false;
+    };
+    let (base, rest) = match volume_of(&clean) {
+        Some((v, rest)) => (v.host.clone(), rest),
+        None => (root.to_path_buf(), clean.clone()),
+    };
+    join(PathBuf::new(), &rest).is_ok_and(|rest| crate::hostfs::crosses_link(&base, &rest, follow))
+}
+
+/// `dest` plus the names of `rel` (from an archive or an image), as they go to the host disk:
+/// never out of `dest`, neither by ".." or separators in a name nor through a link under it.
+pub fn host_join(dest: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut out = dest.to_path_buf();
+    let mut names = rel
+        .split('/')
+        .filter(|c| !matches!(*c, "" | "."))
+        .peekable();
+    while let Some(name) = names.next() {
+        if name == ".." {
+            return Err(format!("{rel}: the path leaves the destination"));
+        }
+        out.push(name_host(name));
+        if names.peek().is_some() && out.is_symlink() {
+            return Err(format!("{}: will not write through a link", out.display()));
+        }
+    }
+    Ok(out)
 }
 
 /// Converts a guest path, already free of "..", into a Windows path inside the root.
@@ -3097,6 +3178,22 @@ mod tests {
         assert!(p.starts_with("root"));
         assert_eq!(p.components().count(), 3);
         assert_eq!(host_name(&name_host("12:30?")), "12:30?");
+    }
+
+    #[test]
+    fn host_names_never_climb() {
+        let base = Path::new("base");
+        for rel in ["a/..\\x", "a/.. ", "a/.. .", "...", "C:\\x", "a/b. "] {
+            let p = host_join(base, rel).unwrap();
+            assert!(p.starts_with(base), "{rel}");
+            let last = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                !last.ends_with(['.', ' ']) && !last.contains('\\'),
+                "{rel}: {last}"
+            );
+            assert_eq!(host_name(&last), rel.rsplit('/').next().unwrap());
+        }
+        assert!(host_join(base, "a/../../x").is_err());
     }
 
     #[test]

@@ -1203,7 +1203,10 @@ impl Image {
         let prefix = format!("{mount}/");
         for e in &self.inputs {
             let target = match e.path.strip_prefix(&prefix) {
-                Some(rel) => v.host.join(rel),
+                Some(rel) => match crate::files::host_join(&v.host, rel) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                },
                 None if e.path == mount && e.mode & S_IFMT == S_IFDIR => v.host.clone(),
                 None => continue,
             };

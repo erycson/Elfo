@@ -133,12 +133,39 @@ impl Writer {
         } else {
             0
         });
+        // A backslash is part of a name in Linux, but the archive library takes it for a
+        // separator on Windows: such names go as they are, in the pax header.
+        if i.path.contains('\\') || i.target.contains('\\') {
+            return self.write_verbatim(h, i);
+        }
         match i.kind {
             LINK | HARDLINK => self.0.append_link(&mut h, &i.path, &i.target),
             FILE => self.0.append_data(&mut h, &i.path, i.data.as_slice()),
             _ => self.0.append_data(&mut h, &i.path, std::io::empty()),
         }
         .expect("write to memory");
+    }
+
+    fn write_verbatim(&mut self, mut h: ::tar::Header, i: &Item) {
+        let link = matches!(i.kind, LINK | HARDLINK);
+        let mut ext = vec![("path", i.path.as_bytes())];
+        if link {
+            ext.push(("linkpath", i.target.as_bytes()));
+        }
+        self.0.append_pax_extensions(ext).expect("write to memory");
+        // The names in the header are only for readers that ignore pax.
+        let short = |field: &mut [u8], s: &str| {
+            for (to, from) in field.iter_mut().zip(s.replace('\\', "_").bytes()) {
+                *to = from;
+            }
+        };
+        short(&mut h.as_old_mut().name, &i.path);
+        if link {
+            short(&mut h.as_old_mut().linkname, &i.target);
+        }
+        h.set_cksum();
+        let data: &[u8] = if i.kind == FILE { &i.data } else { &[] };
+        self.0.append(&h, data).expect("write to memory");
     }
 
     /// End of archive: two zeroed blocks.
@@ -181,6 +208,16 @@ mod tests {
         t[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
         let read = read(&t).unwrap();
         assert_eq!((read[0].uid, read[0].gid), (0, 0));
+    }
+
+    #[test]
+    fn backslashes_and_dots_stay_in_the_name() {
+        let items = vec![
+            item("o/..\\escaped", FILE, 0o644, b"x", ""),
+            item("o/unit\\x2d.slice", FILE, 0o644, b"yy", ""),
+            item("o/link", LINK, 0o777, b"", "..\\escaped"),
+        ];
+        assert_eq!(read(&mount(&items)).unwrap(), items);
     }
 
     #[test]

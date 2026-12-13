@@ -2047,14 +2047,18 @@ fn unpack_host(items: &[crate::tar::Item], dest: &std::path::Path) -> Result<(),
         .unwrap_or_default();
     for it in items {
         let rel = it.path.trim_end_matches('/');
-        let target = if into {
-            dest.join(rel)
-        } else {
-            match rel.strip_prefix(root.as_str()) {
-                Some(rest) => dest.join(rest.trim_start_matches('/')),
-                None => dest.join(rel),
-            }
+        let inside = match rel.strip_prefix(root.as_str()) {
+            Some(rest) if !into => rest,
+            _ => rel,
         };
+        let target = crate::files::host_join(dest, inside)?;
+        // Writing over a link would write wherever it points.
+        if it.kind != crate::tar::LINK && target.is_symlink() {
+            return Err(format!(
+                "{}: will not write through a link",
+                target.display()
+            ));
+        }
         let e = |x: std::io::Error| format!("{}: {x}", target.display());
         match it.kind {
             crate::tar::DIR => std::fs::create_dir_all(&target).map_err(e)?,

@@ -30,6 +30,9 @@ const ATTR_DIRECTORY: u32 = 0x10;
 const ATTR_REPARSE: u32 = 0x400;
 const TAG_LX_SYMLINK: u32 = 0xA000_001D;
 const TAG_SYMLINK: u32 = 0xA000_000C;
+/// A junction (or a volume mounted on a folder): a link made on the Windows side.
+const TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const SYMLINK_FLAG_RELATIVE: u32 = 1;
 const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
 const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
@@ -124,7 +127,8 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
             FILE_STAT_LX_INFORMATION,
         )
     })?;
-    let link = s.attributes & ATTR_REPARSE != 0 && matches!(s.tag, TAG_LX_SYMLINK | TAG_SYMLINK);
+    let link = s.attributes & ATTR_REPARSE != 0
+        && matches!(s.tag, TAG_LX_SYMLINK | TAG_SYMLINK | TAG_MOUNT_POINT);
     let dir = !link && s.attributes & ATTR_DIRECTORY != 0;
     let (kind, perm) = if link {
         (super::meta::S_IFLNK, 0o777)
@@ -361,14 +365,20 @@ fn create_link_native(path: &Path, target: &str, limit: &Path) -> io::Result<boo
 }
 
 /// Print name (the text) of a native link: Linux `readlink`.
+const SYMLINK_BASE: usize = 20;
+
 fn read_link_native(buf: &[u8]) -> Option<String> {
     let u16_em = |i: usize| {
         buf.get(i..i + 2)
             .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
     };
-    // 8-byte header + offsets/sizes of 4 fields + flags; the text comes after.
+    // 8-byte header + offsets/sizes of 4 fields (+ flags in a symlink); the text comes after.
     let (so, sl, po, pl) = (u16_em(8)?, u16_em(10)?, u16_em(12)?, u16_em(14)?);
-    let base = 20;
+    let base = if buf.starts_with(&TAG_MOUNT_POINT.to_le_bytes()) {
+        16
+    } else {
+        SYMLINK_BASE
+    };
     let (off, len) = if pl > 0 { (po, pl) } else { (so, sl) };
     let bytes = buf.get(base + off..base + off + len)?;
     let units: Vec<u16> = bytes
@@ -376,13 +386,22 @@ fn read_link_native(buf: &[u8]) -> Option<String> {
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     let t = String::from_utf16_lossy(&units);
-    Some(from_windows(t.strip_prefix(r"\??\").unwrap_or(&t)))
+    let t = t.strip_prefix(r"\??\").unwrap_or(&t);
+    let relative = base == SYMLINK_BASE
+        && u32::from_le_bytes(buf.get(16..20)?.try_into().ok()?) & SYMLINK_FLAG_RELATIVE != 0;
+    Some(if relative {
+        from_windows(t)
+    } else {
+        super::guest_of_host(t)
+    })
 }
 
 fn read_link_handle(f: &File) -> io::Result<String> {
     let mut buf = vec![0u8; 16 << 10];
     let n = control(f, FSCTL_GET_REPARSE_POINT, &[], &mut buf)?;
-    if n >= 20 && buf[0..4] == TAG_SYMLINK.to_le_bytes() {
+    if (n >= SYMLINK_BASE && buf[0..4] == TAG_SYMLINK.to_le_bytes())
+        || (n >= 16 && buf[0..4] == TAG_MOUNT_POINT.to_le_bytes())
+    {
         return read_link_native(&buf[..n]).ok_or_else(|| io::ErrorKind::InvalidData.into());
     }
     if n < 12 || buf[0..4] != TAG_LX_SYMLINK.to_le_bytes() {

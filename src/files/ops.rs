@@ -61,7 +61,11 @@ fn walk(
     } else {
         format!("{}/{path}", base.trim_end_matches('/'))
     };
-    let look_disk = everything || together.split('/').any(|c| c == "..");
+    // A link in the middle of the way (or at its end) is one the host would follow on its own,
+    // out of the root or the volume: then each component is looked at.
+    let look_disk = everything
+        || together.split('/').any(|c| c == "..")
+        || (!is_proc(&together) && super::crosses_link(&t.root, &together, follow_last));
     let mut queue: Vec<String> = together.split('/').rev().map(str::to_string).collect();
     let mut done: Vec<String> = if path.starts_with('/') {
         jail.clone()

@@ -17,9 +17,10 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
-    HANDLE_FLAG_INHERIT, SetHandleInformation,
+    HANDLE_FLAG_INHERIT, SetHandleInformation, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateSymbolicLinkW, GetFinalPathNameByHandleW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
@@ -308,6 +309,130 @@ pub fn remove_dir(p: &Path) -> io::Result<()> {
     } else {
         simple(OP_REMOVE_DIR, p)
     }
+}
+
+const VOLUME_NAME_NT: u32 = 2;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+const OBJ_DONT_REPARSE: u32 = 0x1000;
+const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = 0xC000_050Bu32 as i32;
+
+/// `FILE_BASIC_INFORMATION`.
+#[repr(C)]
+#[derive(Default)]
+struct BasicInformation {
+    times: [i64; 4],
+    attributes: u32,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryAttributesFile(object: *const OBJECT_ATTRIBUTES, info: *mut BasicInformation) -> i32;
+}
+
+/// Names of folders once resolved, `(folder, way of naming, name)`.
+type RootNames = Vec<(PathBuf, u32, Arc<[u16]>)>;
+static ROOT_NAMES: Mutex<RootNames> = Mutex::new(Vec::new());
+
+/// The name of a folder with no link left in it: as `D:\...` (`how` 0) or, for `VOLUME_NAME_NT`,
+/// as `\Device\HarddiskVolumeN\...` (`D:` itself is a link).
+fn root_name(root: &Path, how: u32) -> Option<Arc<[u16]>> {
+    let mut known = ROOT_NAMES.lock().expect("roots");
+    if let Some((.., n)) = known.iter().find(|(r, h, _)| r == root && *h == how) {
+        return Some(n.clone());
+    }
+    let dir = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)
+        .ok()?;
+    let mut buf = [0u16; 1024];
+    // SAFETY: valid handle and buffer of the given length.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            dir.as_raw_handle() as HANDLE,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            how,
+        )
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let name: Arc<[u16]> = buf[..n].into();
+    known.push((root.to_path_buf(), how, name.clone()));
+    Some(name)
+}
+
+/// The real `D:\...` name of a folder, in the form [`key`] gives.
+fn dos_root(root: &Path) -> Option<String> {
+    let name = root_name(root, 0)?;
+    Some(key(Path::new(&String::from_utf16_lossy(&name))))
+}
+
+/// One `NtQueryAttributesFile` that refuses to go through links.
+fn query_crosses(root: &Path, rest: &Path, follow: bool) -> bool {
+    let mut parts: Vec<_> = rest.components().map(|c| c.as_os_str()).collect();
+    if !follow {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    let Some(root) = root_name(root, VOLUME_NAME_NT) else {
+        return false;
+    };
+    let mut name = root.to_vec();
+    for p in parts {
+        if name.last() != Some(&u16::from(b'\\')) {
+            name.push(u16::from(b'\\'));
+        }
+        name.extend(p.encode_wide());
+    }
+    let Ok(bytes) = u16::try_from(name.len() * 2) else {
+        return false;
+    };
+    let text = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_mut_ptr(),
+    };
+    let object = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: std::ptr::null_mut(),
+        ObjectName: &text,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut info = BasicInformation::default();
+    // SAFETY: the name, the attributes and the output live across the call.
+    let status = unsafe { NtQueryAttributesFile(&object, &mut info) };
+    status == STATUS_REPARSE_POINT_ENCOUNTERED
+        // The last name asked about is followed, even when it is the parent of the one meant.
+        || (status >= 0 && info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+/// Folders only the loader and the guest fill (images, containers, named volumes): no link
+/// made on the Windows side can be in them, so they are not looked at.
+fn own(root: &Path) -> bool {
+    static HOME: OnceLock<Option<String>> = OnceLock::new();
+    HOME.get_or_init(|| {
+        std::path::absolute(crate::store::home())
+            .ok()
+            .map(|h| key(&h))
+    })
+    .as_deref()
+    .is_some_and(|home| inside(&key(root), home))
+}
+
+/// Whether reaching `rest` inside `root` goes through a link (with `follow`, the last name
+/// counts). Windows would follow it by itself, possibly out of the folder. Only answers for
+/// the folders this process opens itself: for the others the broker refuses (see `guard`).
+pub fn crosses_link(root: &Path, rest: &Path, follow: bool) -> bool {
+    local(root) && !own(root) && query_crosses(root, rest, follow)
 }
 
 fn two(op: u8, a: &Path, b: &Path) -> io::Result<()> {
@@ -615,6 +740,56 @@ impl Broker {
         }
     }
 
+    /// The innermost root containing `p`.
+    fn root_of(&self, p: &str) -> Option<&str> {
+        self.roots
+            .iter()
+            .filter(|r| inside(p, r))
+            .max_by_key(|r| r.len())
+            .map(String::as_str)
+    }
+
+    /// Whether the file opened for `p`, whose real name is `end`, is somewhere else: then a
+    /// link of the folder was followed on the way.
+    fn went_through_link(&self, p: &Path, end: &str) -> bool {
+        let full = key(p);
+        let Some(root) = self.root_of(&full) else {
+            return false;
+        };
+        let folder = Path::new(root);
+        if own(folder) {
+            return false;
+        }
+        let Some(real) = dos_root(folder) else {
+            return false;
+        };
+        // Without the name of an alternate stream, as `end`.
+        let rest = full[root.len()..].split(':').next().unwrap_or("");
+        let expected = [real.as_str(), rest].concat();
+        expected.trim_end_matches('\\') != end.trim_end_matches('\\')
+    }
+
+    /// Refuses a path that goes through a link inside its folder. The guest then walks it name by
+    /// name and follows the link as Linux does, without ever leaving its own tree.
+    fn guard(&self, p: &Path, follow: bool) -> io::Result<()> {
+        let full = key(p);
+        let Some(root) = self.root_of(&full) else {
+            return Ok(());
+        };
+        let root = Path::new(root);
+        // The names keep their case: a folder may be case-sensitive.
+        let skip = root.components().count();
+        let rest: PathBuf = p
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .skip(skip)
+            .collect();
+        if !own(root) && query_crosses(root, &rest, follow) {
+            return Err(io::Error::from_raw_os_error(ERROR_ACCESS));
+        }
+        Ok(())
+    }
+
     /// Checks the real target after resolving links: the path's parent (which must exist).
     fn check_real(&self, p: &Path) -> io::Result<()> {
         self.check(p)?;
@@ -701,6 +876,12 @@ impl Broker {
                 let (access, flags, share) = (l.u32(), l.u32(), l.u32());
                 let p = l.path();
                 self.check(&p)?;
+                // A truncation or a creation must not happen on the other side of a link, so it
+                // is asked before opening. Otherwise the name of what was opened tells, for free.
+                let changes = f & (8 | 16 | 32) != 0;
+                if changes {
+                    self.guard(&p, flags & FILE_FLAG_OPEN_REPARSE_POINT == 0)?;
+                }
                 let a = Open {
                     read: f & 1 != 0,
                     write: f & 2 != 0,
@@ -734,7 +915,7 @@ impl Broker {
                     Some(i) => &end[..i + 2],
                     None => end,
                 };
-                if !self.root_ok(end) {
+                if !self.root_ok(end) || (!changes && self.went_through_link(&p, end)) {
                     return Err(denied());
                 }
                 let h = file.as_raw_handle() as HANDLE;
@@ -760,27 +941,33 @@ impl Broker {
             OP_CREATE_DIR => {
                 let p = l.path();
                 self.check_real(&p)?;
+                self.guard(&p, false)?;
                 std::fs::create_dir(&p)?;
             }
             OP_CREATE_DIR_ALL => {
                 let p = l.path();
                 self.check(&p)?;
+                self.guard(&p, false)?;
                 std::fs::create_dir_all(&p)?;
             }
             OP_REMOVE_FILE => {
                 let p = l.path();
                 self.check_real(&p)?;
+                self.guard(&p, false)?;
                 std::fs::remove_file(&p)?;
             }
             OP_REMOVE_DIR => {
                 let p = l.path();
                 self.check_real(&p)?;
+                self.guard(&p, false)?;
                 std::fs::remove_dir(&p)?;
             }
             OP_RENAME | OP_LINK => {
                 let (a, b) = (l.path(), l.path());
                 self.check_real(&a)?;
                 self.check_real(&b)?;
+                self.guard(&a, false)?;
+                self.guard(&b, false)?;
                 if op == OP_LINK {
                     std::fs::hard_link(&a, &b)?;
                 } else {
@@ -791,6 +978,7 @@ impl Broker {
                 let dir = l.u8() != 0;
                 let (link, target_p) = (l.path(), l.path());
                 self.check_real(&link)?;
+                self.guard(&link, false)?;
                 // The link's target (relative to its parent) must stay inside a root.
                 let parent = link.parent().ok_or_else(denied)?;
                 let real = std::fs::canonicalize(parent.join(&target_p))?;
@@ -802,6 +990,7 @@ impl Broker {
             OP_LE_DIR => {
                 let p = l.path();
                 self.check_real(&p.join("x"))?;
+                self.guard(&p, true)?;
                 let items = std::fs::read_dir(&p)?
                     .map(|e| {
                         let e = e?;
@@ -827,6 +1016,7 @@ impl Broker {
             OP_INFO => {
                 let p = l.path();
                 self.check(&p)?;
+                self.guard(&p, true)?;
                 let m = std::fs::metadata(&p)?;
                 r.u8(u8::from(m.is_dir()));
                 r.u64(m.len());
