@@ -32,6 +32,8 @@ struct Head {
     watches: u64,
     /// The registry of SysV IPC and POSIX queues (0 = none yet).
     sysv: u64,
+    /// The pseudo-terminals (0 = none yet).
+    ptys: u64,
     /// The table of virtual permissions of disk files (0 = none yet).
     perm: u64,
 }
@@ -168,6 +170,12 @@ pub fn watches_root() -> *mut u64 {
 pub fn sysv_root() -> *mut u64 {
     // SAFETY: header field.
     unsafe { &raw mut (*head()).sysv }
+}
+
+/// Where the pseudo-terminals are. With the lock held.
+pub fn ptys_root() -> *mut u64 {
+    // SAFETY: header field.
+    unsafe { &raw mut (*head()).ptys }
 }
 
 /// Where the virtual permissions table is. With the lock held, or just to check whether it exists.

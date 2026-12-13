@@ -50,6 +50,7 @@ fn from(e: &Fd) -> u32 {
         Fd::Pipe { f, .. } => pipe::ready_write(f.as_raw_handle()),
         Fd::Stdin => pipe::ready_input(),
         Fd::Socket(s) => s.ready(),
+        Fd::Pty(p) => p.ready(),
         Fd::Stdout | Fd::Stderr => WRITE,
         // An epoll inside another: the inner set is not walked here.
         Fd::Epoll(_) => 0,

@@ -16,6 +16,7 @@ pub mod ops;
 pub mod overlay;
 pub mod permissions;
 mod pipe;
+pub mod pty;
 pub mod scm_rights;
 pub mod sigio;
 pub mod socket;
@@ -139,6 +140,8 @@ pub enum Fd {
         pos: usize,
         name: String,
     },
+    /// Either side of a pseudo-terminal.
+    Pty(Arc<pty::End>),
     /// /dev device.
     Dev {
         dev: Dev,
@@ -748,13 +751,18 @@ fn dev_stat(guest: &str) -> Option<Stat> {
         return Some(Stat::simple(S_IFDIR | 0o755, 4096, ident(Path::new(guest))));
     }
     let name = guest.strip_prefix("/dev/")?;
-    if crate::tty::on() {
-        if guest == "/dev/pts" {
-            return Some(Stat::simple(S_IFDIR | 0o755, 0, ident(Path::new(guest))));
-        }
-        if guest == "/dev/pts/0" || guest == "/dev/tty" {
-            return Some(tty_stat());
-        }
+    if guest == "/dev/pts" {
+        return Some(Stat::simple(S_IFDIR | 0o755, 0, ident(Path::new(guest))));
+    }
+    if crate::tty::on() && (guest == "/dev/pts/0" || guest == "/dev/tty") {
+        return Some(tty_stat());
+    }
+    if matches!(name, "ptmx" | "pts/ptmx") {
+        return Some(pty_stat(0, true));
+    }
+    if let Some(n) = name.strip_prefix("pts/") {
+        let n = n.parse().ok().filter(|&n| pty::exists(n))?;
+        return Some(pty_stat(n, false));
     }
     let rdev = match name {
         // Without a terminal it is there, but opening it answers ENXIO.
@@ -774,7 +782,23 @@ pub fn tty_stat() -> Stat {
 }
 
 fn open_device(guest: &str, flags: u64) -> Option<i64> {
-    let input = if guest == "/dev" {
+    let input = if guest == "/dev/pts" {
+        if flags & O_ACCMODE != 0 {
+            return Some(-EISDIR);
+        }
+        let mut entries = points();
+        entries.push(("ptmx".to_string(), DT_CHR));
+        let console = crate::tty::on().then_some(0);
+        for n in console.into_iter().chain(pty::numbers()) {
+            entries.push((n.to_string(), DT_CHR));
+        }
+        Fd::Dir {
+            mark: locks::Mark::name(guest),
+            entries,
+            pos: 0,
+            name: guest.to_string(),
+        }
+    } else if guest == "/dev" {
         if flags & O_ACCMODE != 0 {
             return Some(-EISDIR);
         }
@@ -782,6 +806,8 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
         let mut names: BTreeMap<String, u8> =
             DEVICES.iter().map(|d| (d.0.to_string(), DT_CHR)).collect();
         names.insert("tty".to_string(), DT_CHR);
+        names.insert("ptmx".to_string(), DT_CHR);
+        names.insert("pts".to_string(), DT_DIR);
         // What the container has in /dev besides the devices: shm and the links.
         with(|t| {
             for p in t.ram.paths("/dev/") {
@@ -873,6 +899,9 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
     }
     if is_proc(guest) {
         return open_proc(guest, flags);
+    }
+    if let Some(r) = open_pty(guest, flags) {
+        return r;
     }
     if let Some(r) = open_device(guest, flags) {
         return r;
@@ -1284,6 +1313,15 @@ pub fn close_in_exec() {
                 sigio::forget(i as u64);
             }
         }
+        let masters: Vec<u32> = t
+            .fds
+            .iter()
+            .filter_map(|e| match e {
+                Some(Fd::Pty(p)) if p.master => Some(p.n),
+                _ => None,
+            })
+            .collect();
+        pty::on_exec(&masters);
     });
 }
 
@@ -1320,6 +1358,9 @@ pub fn setfl(fd: u64, flags: u64) -> i64 {
             .without_wait
             .store(flags & O_NONBLOCK != 0, Ordering::Relaxed),
         Fd::Ram { append, .. } => *append = flags & O_APPEND != 0,
+        Fd::Pty(p) => p
+            .without_wait
+            .store(flags & O_NONBLOCK != 0, Ordering::Relaxed),
         Fd::Object(o) => o
             .without_wait
             .store(flags & O_NONBLOCK != 0, Ordering::Relaxed),
@@ -1333,6 +1374,63 @@ pub fn with_fd<T>(fd: u64, f: impl FnOnce(&mut Fd) -> T) -> Result<T, i64> {
     with(|t| match t.fds.get_mut(fd as usize) {
         Some(Some(entry)) => Ok(f(entry)),
         _ => Err(-EBADF),
+    })
+}
+
+/// The pseudo-terminal side of `fd`, if it is one.
+pub fn pty_of(fd: u64) -> Option<Arc<pty::End>> {
+    with_fd(fd, |entry| match entry {
+        Fd::Pty(p) => Some(Arc::clone(p)),
+        _ => None,
+    })
+    .ok()
+    .flatten()
+}
+
+/// The slave of pty `n` this process already has open.
+fn held_slave(n: u32) -> Option<Arc<pty::End>> {
+    with(|t| {
+        t.fds.iter().flatten().find_map(|e| match e {
+            Fd::Pty(p) if !p.master && p.n == n => Some(Arc::clone(p)),
+            _ => None,
+        })
+    })
+}
+
+fn pty_stat(n: u32, master: bool) -> Stat {
+    let (path, rdev) = if master {
+        ("/dev/ptmx".to_string(), 5 << 8 | 2)
+    } else {
+        (format!("/dev/pts/{n}"), 136 << 8 | u64::from(n))
+    };
+    let mut s = Stat::simple(S_IFCHR | 0o620, 0, ident(Path::new(&path)));
+    s.rdev = rdev;
+    s
+}
+
+/// `/dev/ptmx`, `/dev/pts/N` and the controlling terminal; `None` for other paths.
+fn open_pty(guest: &str, flags: u64) -> Option<i64> {
+    let slave = |n: u32| pty::open_slave(n, flags, held_slave(n));
+    let end = match guest {
+        "/dev/ptmx" | "/dev/pts/ptmx" => pty::open_master(flags & O_NONBLOCK != 0),
+        "/dev/tty" => slave(pty::controlling()?),
+        _ => {
+            let n: u32 = guest.strip_prefix("/dev/pts/")?.parse().ok()?;
+            if n == 0 && crate::tty::on() {
+                return None;
+            }
+            slave(n)
+        }
+    };
+    Some(match end {
+        Ok(end) => {
+            let fd = with(|t| install(&mut t.fds, Fd::Pty(end)));
+            if fd >= 0 {
+                mark_cloexec(fd as u64, flags & O_CLOEXEC != 0);
+            }
+            fd
+        }
+        Err(e) => e,
     })
 }
 
@@ -1365,7 +1463,8 @@ pub fn close_sockets() {
     scm_rights::end();
     with(|t| {
         for slot in &mut t.fds {
-            if matches!(slot, Some(Fd::Socket(_))) {
+            // And the terminals, so their numbers are free again.
+            if matches!(slot, Some(Fd::Socket(_) | Fd::Pty(_))) {
                 *slot = None;
             }
         }
@@ -1417,6 +1516,22 @@ pub fn in_child() {
         }
     }
     with(|t| {
+        let mut masters: Vec<&Arc<pty::End>> = Vec::new();
+        let ptys: Vec<&Arc<pty::End>> = t
+            .fds
+            .iter()
+            .filter_map(|e| match e {
+                Some(Fd::Pty(p)) => Some(p),
+                _ => None,
+            })
+            .collect();
+        for p in &ptys {
+            if !masters.iter().any(|m| Arc::ptr_eq(m, p)) {
+                masters.push(p);
+                pty::inherited(p);
+            }
+        }
+        adjust(ptys);
         let pipes = t.fds.iter().filter_map(|e| match e {
             Some(Fd::Pipe { f, .. }) => Some(f),
             _ => None,
@@ -1644,6 +1759,9 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
     if let Some(o) = object(fd) {
         return o.read(buf);
     }
+    if let Some(p) = pty_of(fd) {
+        return p.read(buf);
+    }
     if let Some(s) = socket(fd) {
         let r = s.recv(buf, 0);
         discard_received();
@@ -1743,6 +1861,9 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
     }
     if let Some(o) = object(fd) {
         return o.write(data);
+    }
+    if let Some(p) = pty_of(fd) {
+        return p.write(data);
     }
     if let Some(s) = socket(fd) {
         return s.send(data, 0, None).map_or_else(|e| e, |n| n as i64);
@@ -2004,6 +2125,8 @@ fn name_of(e: &Fd) -> String {
         Fd::Signals(..) => "anon_inode:[signalfd]".into(),
         Fd::Object(o) => o.name(),
         Fd::Socket(s) => format!("socket:[{}]", s.ino),
+        Fd::Pty(p) if p.master => "/dev/ptmx".into(),
+        Fd::Pty(p) => format!("/dev/pts/{}", p.n),
         Fd::File { name, .. }
         | Fd::Dir { name, .. }
         | Fd::Ram { name, .. }
@@ -2015,7 +2138,9 @@ fn name_of(e: &Fd) -> String {
 /// Guest name of descriptor `n`; None if it is not open.
 pub fn fd_guest_name(n: u64) -> Option<String> {
     with(|t| match t.fds.get(n as usize) {
-        Some(Some(_)) if n <= 2 && crate::tty::on() => Some("/dev/pts/0".into()),
+        Some(Some(e)) if n <= 2 && crate::tty::on() && !matches!(e, Fd::Pty(_)) => {
+            Some("/dev/pts/0".into())
+        }
         Some(Some(e)) => Some(t.root_outside(&name_of(e))),
         _ => None,
     })
@@ -2185,7 +2310,7 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
 
 /// fstat: metadata of a descriptor.
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
-    if fd <= 2 && crate::tty::on() && with_fd(fd, |_| ()).is_ok() {
+    if fd <= 2 && crate::tty::on() && with_fd(fd, |e| !matches!(e, Fd::Pty(_))) == Ok(true) {
         return Ok(tty_stat());
     }
     enum Where {
@@ -2210,6 +2335,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         Fd::Object(o) if o.stat_fifo().is_some() => Where::Ready(o.stat_fifo().expect("fifo")),
         Fd::Epoll(_) | Fd::Signals(..) | Fd::Object(_) => Where::Ready(Stat::simple(0o600, 0, 4)),
         Fd::Socket(s) => Where::Ready(Stat::simple(0o140_777, 0, s.ino)),
+        Fd::Pty(p) => Where::Ready(pty_stat(p.n, p.master)),
         Fd::Pipe { ino, .. } => Where::Ready(Stat::simple(S_IFIFO | 0o600, 0, *ino)),
         Fd::Stdin | Fd::Stdout | Fd::Stderr if crate::tty::on() => Where::Ready(tty_stat()),
         Fd::Stdin => Where::Ready(pipe::stat_default(STD_INPUT_HANDLE, 1)),
@@ -2715,6 +2841,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         Fd::Epoll(c) => Fd::Epoll(Arc::clone(c)),
         Fd::Signals(m, n) => Fd::Signals(Arc::clone(m), Arc::clone(n)),
         Fd::Socket(s) => Fd::Socket(Arc::clone(s)),
+        Fd::Pty(p) => Fd::Pty(Arc::clone(p)),
         Fd::Object(o) => Fd::Object(Arc::clone(o)),
         Fd::Dev { dev, name } => Fd::Dev {
             dev: *dev,
@@ -2838,6 +2965,10 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
                 free_slot = o.without_wait.load(Ordering::Relaxed);
                 let (read, write) = o.access();
                 (read, write, false)
+            }
+            Fd::Pty(p) => {
+                free_slot = p.without_wait.load(Ordering::Relaxed);
+                (true, true, false)
             }
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
             Fd::Stdout | Fd::Stderr | Fd::Dev { .. } | Fd::Epoll(_) => (true, true, false),

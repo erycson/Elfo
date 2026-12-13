@@ -702,6 +702,11 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         }
         return 0;
     }
+    if let Some(p) = files::pty_of(fd)
+        && let Some(r) = files::pty::ioctl(&p, request, arg)
+    {
+        return r;
+    }
     if let Some(r) = crate::tty::ioctl(fd, request, arg) {
         return r;
     }

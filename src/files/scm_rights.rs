@@ -318,6 +318,7 @@ const DIR: u64 = 9;
 const RAM: u64 = 10;
 const MEM: u64 = 11;
 const DEV: u64 = 12;
+const PTY: u64 = 13;
 
 const DEVS: [Dev; 4] = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random];
 
@@ -430,6 +431,15 @@ fn write(e: &Fd, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(),
             s.n(i.unwrap_or(0) as u64);
             s.s(name.as_bytes());
         }
+        Fd::Pty(p) => {
+            s.n(PTY);
+            let (rx, tx) = p.handles();
+            handle(s, copies, rx);
+            handle(s, copies, tx);
+            s.n(u64::from(p.n));
+            s.n(u64::from(p.master));
+            s.n(u64::from(p.without_wait.load(Relaxed)));
+        }
         // An epoll talks about the descriptor numbers of whoever created it.
         Fd::Epoll(_) => return Err(-EOPNOTSUPP),
     }
@@ -466,6 +476,11 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             let v = [e.n(), e.n(), e.n()];
             let p = (v[0] == super::objects::PROCESS).then(|| h(e.n()));
             Fd::Object(super::Object::import(v, p))
+        }
+        PTY => {
+            let (rx, tx) = (file(h(e.n())), file(h(e.n())));
+            let (n, master) = (e.n() as u32, yes(e.n()));
+            Fd::Pty(super::pty::End::received(n, master, rx, tx, yes(e.n())))
         }
         STDIN => Fd::Stdin,
         STDOUT => Fd::Stdout,

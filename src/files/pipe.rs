@@ -61,11 +61,10 @@ pub fn adopt(f: File, write: bool) -> i64 {
     })
 }
 
-/// pipe2: returns (read descriptor, write descriptor).
-pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
-    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
-        return Err(-EINVAL);
-    }
+/// An anonymous pipe `(read, write)` whose read end does not block: the loader does the waiting,
+/// so it can be interrupted by a signal and does not leave a pending request on the object (which
+/// would delay the other threads).
+pub fn raw_pipe() -> Result<(File, File), i64> {
     let (mut r, mut w): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: two valid output pointers; no security attributes.
     if unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), CAPACITY) } == 0 {
@@ -78,9 +77,6 @@ pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
             File::from(OwnedHandle::from_raw_handle(w)),
         )
     };
-    // The read end does not block on Windows: the loader does the waiting, so it can be
-    // interrupted by a signal and does not leave a pending request on the object (which would delay the
-    // other threads).
     // SAFETY: handle of the freshly created pipe.
     if unsafe {
         SetNamedPipeHandleState(
@@ -93,6 +89,15 @@ pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
     {
         return Err(io_errno(&std::io::Error::last_os_error()));
     }
+    Ok((r, w))
+}
+
+/// pipe2: returns (read descriptor, write descriptor).
+pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        return Err(-EINVAL);
+    }
+    let (r, w) = raw_pipe()?;
     // Pids differ between processes: the number is unique across the whole tree.
     let ino = new_ino();
     let end = |f, write| Fd::Pipe {
