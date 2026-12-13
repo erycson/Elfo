@@ -1,0 +1,192 @@
+//! Waiting on many sockets at once, through NTDLL: `IOCTL_AFD_POLL` (what `select` is built on)
+//! completes an event when any of them has something, so it can be waited for together with the
+//! signal event and the timer.
+
+use crate::signals;
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+#[repr(C)]
+struct IoStatus {
+    status: usize,
+    information: usize,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtDeviceIoControlFile(
+        file: HANDLE,
+        event: HANDLE,
+        apc: *const c_void,
+        context: *const c_void,
+        io: *mut IoStatus,
+        code: u32,
+        input: *const c_void,
+        input_len: u32,
+        output: *mut c_void,
+        output_len: u32,
+    ) -> i32;
+    fn NtCancelIoFileEx(file: HANDLE, request: *const IoStatus, io: *mut IoStatus) -> i32;
+}
+
+const IOCTL_AFD_POLL: u32 = 0x0001_2024;
+pub const RECEIVE: u32 = 0x1;
+pub const SEND: u32 = 0x4;
+pub const DISCONNECT: u32 = 0x8;
+pub const ABORT: u32 = 0x10;
+pub const ACCEPT: u32 = 0x80;
+pub const CONNECT_FAIL: u32 = 0x100;
+
+/// Most sockets in one request; the others are seen by the timer.
+const MOST: usize = 1024;
+
+/// One socket and the AFD events that should end the wait.
+pub struct Watch {
+    pub socket: usize,
+    pub events: u32,
+}
+
+thread_local! {
+    static EVENT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// An `AFD_POLL` request. The block the kernel reads and writes is `AFD_POLL_INFO`: the
+/// timeout, the number of handles, then two words for each (handle; events and status).
+struct Request {
+    block: Vec<u64>,
+    io: IoStatus,
+    pending: bool,
+}
+
+const HEAD: usize = 2;
+const STATUS_PENDING: i32 = 0x103;
+
+impl Request {
+    /// `timeout` in 100 ns units, negative = relative.
+    fn new(watches: &[Watch], timeout: i64) -> Self {
+        let watches = &watches[..watches.len().min(MOST)];
+        let mut block = Vec::with_capacity(HEAD + 2 * watches.len());
+        block.extend([timeout as u64, watches.len() as u64]);
+        for w in watches {
+            block.extend([w.socket as u64, u64::from(w.events)]);
+        }
+        let io = IoStatus {
+            status: 0,
+            information: 0,
+        };
+        Self {
+            block,
+            io,
+            pending: false,
+        }
+    }
+
+    fn file(&self) -> HANDLE {
+        self.block[HEAD] as usize as HANDLE
+    }
+
+    /// Issues the request, `event` being set when it ends. False if it was refused.
+    ///
+    /// # Safety
+    /// `self` must not move or be dropped before [`Request::finish`].
+    unsafe fn start(&mut self, event: HANDLE) -> bool {
+        let size = size_of_val(&self.block[..]) as u32;
+        let file = self.file();
+        let buffer = self.block.as_mut_ptr().cast::<c_void>();
+        // SAFETY: the block and the status outlive the request, as the caller guarantees.
+        let status = unsafe {
+            NtDeviceIoControlFile(
+                file,
+                event,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut self.io,
+                IOCTL_AFD_POLL,
+                buffer,
+                size,
+                buffer,
+                size,
+            )
+        };
+        self.pending = status == STATUS_PENDING;
+        status >= 0
+    }
+
+    /// Ends the request (cancelling it if still pending) and returns the sockets it reported.
+    fn finish(&mut self, event: HANDLE) -> impl Iterator<Item = usize> + '_ {
+        if self.pending {
+            let mut cancel = IoStatus {
+                status: 0,
+                information: 0,
+            };
+            // SAFETY: cancels the request above (a finished one is left alone) and waits for it.
+            unsafe {
+                NtCancelIoFileEx(self.file(), &self.io, &mut cancel);
+                WaitForSingleObject(event, INFINITE);
+            }
+        }
+        // SAFETY: the kernel is done with both.
+        let (status, count) = unsafe {
+            (
+                std::ptr::read_volatile(&self.io.status),
+                std::ptr::read_volatile(&self.block[1]) as u32 as usize,
+            )
+        };
+        let count = if status == 0 { count.min(MOST) } else { 0 };
+        self.block[HEAD..]
+            .chunks_exact(2)
+            .take(count)
+            .map(|h| h[0] as usize)
+    }
+}
+
+fn event() -> HANDLE {
+    EVENT.with(|e| {
+        if e.get() == 0 {
+            // SAFETY: anonymous manual-reset event, kept by the thread.
+            e.set(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) } as usize);
+        }
+        e.get() as HANDLE
+    })
+}
+
+/// Which of the watched sockets have something right now, in one system call however many they
+/// are. `None` if that cannot be asked (then each one has to be looked at).
+pub fn ready(watches: &[Watch]) -> Option<Vec<usize>> {
+    if watches.is_empty() || watches.len() > MOST {
+        return None;
+    }
+    let event = event();
+    let mut request = Request::new(watches, 0);
+    // SAFETY: `request` stays here until `finish`.
+    if !unsafe { request.start(event) } {
+        return None;
+    }
+    if request.pending {
+        // SAFETY: a zero timeout ends the request at once.
+        unsafe { WaitForSingleObject(event, INFINITE) };
+        request.pending = false;
+    }
+    Some(request.finish(event).collect())
+}
+
+/// Sleeps up to `how_much`, ending early on a signal or when a watched socket has something.
+/// True in the second case.
+pub fn wait(watches: &[Watch], how_much: Duration) -> bool {
+    if watches.is_empty() {
+        signals::sleep(how_much);
+        return false;
+    }
+    let event = event();
+    let mut request = Request::new(watches, i64::MAX);
+    // SAFETY: `request` stays here until `finish`.
+    if !unsafe { request.start(event) } {
+        signals::sleep(how_much);
+        return false;
+    }
+    signals::sleep_or(how_much, event);
+    request.finish(event).next().is_some()
+}

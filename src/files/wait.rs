@@ -2,8 +2,9 @@
 //! pipe, console and file: the loader polls each one without blocking.
 
 use super::{Fd, O_CLOEXEC, Table, install, pipe, with};
+use crate::afd;
 use crate::sys::errno::{EBADF, EEXIST, EINVAL, ENOENT, EPERM};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex};
 
@@ -81,6 +82,83 @@ fn from_fd(t: &Table, fd: u64) -> u32 {
 /// Ready events of `fd` (`POLLNVAL` if it is not open).
 pub fn readiness(fd: u64) -> u32 {
     with(|t| from_fd(t, fd))
+}
+
+/// The sockets behind `(fd, wanted events)` pairs, to sleep on.
+pub fn watch_fds(wanted: &[(u64, u32)]) -> Vec<afd::Watch> {
+    with(|t| {
+        let mut out = Vec::new();
+        for &(fd, wants) in wanted {
+            if let Some(Some(Fd::Socket(s))) = t.fds.get(fd as usize) {
+                s.watch(wants, &mut out);
+            }
+        }
+        out
+    })
+}
+
+/// Of these descriptors, the sockets that have nothing to report: found with a single call, so
+/// that only the others are looked at one by one.
+fn quiet(t: &Table, wanted: &[(u64, u32)]) -> HashSet<u64> {
+    let mut watches = Vec::new();
+    let mut sockets = Vec::new();
+    for &(fd, wants) in wanted {
+        if let Some(Some(Fd::Socket(s))) = t.fds.get(fd as usize) {
+            let first = watches.len();
+            s.watch(wants, &mut watches);
+            if watches.len() > first {
+                sockets.push((fd, first, watches.len()));
+            }
+        }
+    }
+    // With a few sockets the plain look costs the same.
+    if sockets.len() < 4 {
+        return HashSet::new();
+    }
+    let Some(ready) = afd::ready(&watches) else {
+        return HashSet::new();
+    };
+    let ready: HashSet<usize> = ready.into_iter().collect();
+    sockets
+        .into_iter()
+        .filter(|&(_, a, b)| !watches[a..b].iter().any(|w| ready.contains(&w.socket)))
+        .map(|(fd, ..)| fd)
+        .collect()
+}
+
+/// Ready events of several `(fd, wanted)` pairs at once, in the same order.
+pub fn readiness_of(wanted: &[(u64, u32)]) -> Vec<u32> {
+    with(|t| {
+        let quiet = quiet(t, wanted);
+        wanted
+            .iter()
+            .map(|&(fd, _)| {
+                if quiet.contains(&fd) {
+                    0
+                } else {
+                    from_fd(t, fd)
+                }
+            })
+            .collect()
+    })
+}
+
+/// The sockets of an epoll. An edge already reported is not waited for again.
+pub fn watch_set(epfd: u64) -> Vec<afd::Watch> {
+    let wanted: Vec<(u64, u32)> = with(|t| {
+        let Ok(c) = set(t, epfd) else {
+            return Vec::new();
+        };
+        lock(&c)
+            .iter()
+            .filter(|(_, i)| !i.stopped)
+            .map(|(&fd, i)| {
+                let seen = if i.events & EPOLLET != 0 { i.seen } else { 0 };
+                (fd, i.events & !seen)
+            })
+            .collect()
+    });
+    watch_fds(&wanted)
 }
 
 /// The descriptor was closed or reused: remove it from every set.
@@ -163,14 +241,25 @@ pub fn collect(epfd: u64, max: usize) -> Result<Vec<(u32, u64)>, i64> {
     with(|t| {
         let c = set(t, epfd)?;
         let mut output = Vec::new();
-        for (&fd, i) in lock(&c).iter_mut() {
+        let mut set = lock(&c);
+        let wanted: Vec<(u64, u32)> = set
+            .iter()
+            .filter(|(_, i)| !i.stopped)
+            .map(|(&fd, i)| (fd, i.events))
+            .collect();
+        let quiet = quiet(t, &wanted);
+        for (&fd, i) in set.iter_mut() {
             if output.len() == max {
                 break;
             }
             if i.stopped {
                 continue;
             }
-            let now = from_fd(t, fd) & (i.events | POLLERR | POLLHUP);
+            let now = if quiet.contains(&fd) {
+                0
+            } else {
+                from_fd(t, fd) & (i.events | POLLERR | POLLHUP)
+            };
             let new = if i.events & EPOLLET != 0 {
                 now & !i.seen
             } else {

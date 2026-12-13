@@ -2,18 +2,23 @@
 
 use super::errno::{EFAULT, EINTR, EINVAL};
 use crate::files::wait::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
-use crate::{mem, signals};
+use crate::{afd, mem, signals};
 use std::time::{Duration, Instant};
 
 const MAX_DESCRIPTORS: u64 = 4096;
 
-/// Repeats `check` until there is a result, the deadline passes (`None`) or a signal runs a handler.
+/// Repeats `check` until there is a result, the deadline passes (`None`) or a signal runs a
+/// handler. `watch` names the sockets whose traffic should wake it before the next timed look.
 fn until<T>(
     deadline: Option<Duration>,
+    watch: impl Fn() -> Vec<afd::Watch>,
     mut check: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, i64> {
     let start = Instant::now();
     let mut turns = 0u32;
+    // Wakes by a socket that brought no result: past a few, only the timer is trusted.
+    let mut false_wakes = 0u32;
+    let mut watches = None;
     loop {
         if let Some(r) = check() {
             return Ok(Some(r));
@@ -25,9 +30,14 @@ fn until<T>(
         if deadline.is_some_and(|p| passed >= p) {
             return Ok(None);
         }
-        // First it only yields (fast response in pipelines); then it sleeps.
+        // First it only yields (fast response in pipelines); then it sleeps. With sockets the
+        // sleep ends on traffic, so there is no reason to spend CPU quota spinning.
         turns += 1;
-        if turns < 64 {
+        if turns == 2 {
+            watches = Some(watch());
+        }
+        let watched = watches.as_deref().unwrap_or_default();
+        if turns < if watched.is_empty() { 64 } else { 2 } {
             std::thread::yield_now();
             continue;
         }
@@ -36,7 +46,12 @@ fn until<T>(
         } else {
             Duration::from_millis(10)
         };
-        signals::sleep(deadline.map_or(step, |p| step.min(p - passed)));
+        let step = deadline.map_or(step, |p| step.min(p - passed));
+        if false_wakes > 4 {
+            signals::sleep(step);
+        } else if afd::wait(watched, step) {
+            false_wakes += 1;
+        }
     }
 }
 
@@ -62,24 +77,35 @@ fn query(fds: u64, n: u64, deadline: Option<Duration>) -> i64 {
     if n != 0 && fds == 0 {
         return -EFAULT;
     }
+    // `(position, fd, wanted)` of the entries with a descriptor.
+    let entries = || -> Vec<(u64, u64, u32)> {
+        (0..n)
+            .filter_map(|i| {
+                let p = fds + 8 * i;
+                // SAFETY: the guest's struct pollfd.
+                let (fd, wants) = unsafe { (mem::read(p, 4) as i32, mem::read(p + 4, 2) as u32) };
+                (fd >= 0).then_some((i, fd as u64, wants))
+            })
+            .collect()
+    };
+    let wanted = || -> Vec<(u64, u32)> { entries().iter().map(|e| (e.1, e.2)).collect() };
     let passed = || {
-        let mut ready = 0i64;
         for i in 0..n {
-            let p = fds + 8 * i;
             // SAFETY: the guest's struct pollfd.
-            let (fd, wants) = unsafe { (mem::read(p, 4) as i32, mem::read(p + 4, 2) as u32) };
-            let came = if fd < 0 {
-                0
-            } else {
-                wait::readiness(fd as u64) & (wants | POLLERR | POLLHUP | POLLNVAL)
-            };
+            unsafe { mem::write(fds + 8 * i + 6, 2, 0) };
+        }
+        let mut ready = 0i64;
+        let came = wait::readiness_of(&wanted());
+        for ((i, _, wants), came) in entries().into_iter().zip(came) {
+            let came = came & (wants | POLLERR | POLLHUP | POLLNVAL);
             // SAFETY: same.
-            unsafe { mem::write(p + 6, 2, u64::from(came)) };
+            unsafe { mem::write(fds + 8 * i + 6, 2, u64::from(came)) };
             ready += i64::from(came != 0);
         }
         (ready > 0).then_some(ready)
     };
-    match until(deadline, passed) {
+    let watch = || wait::watch_fds(&wanted());
+    match until(deadline, watch, passed) {
         Ok(r) => r.unwrap_or(0),
         Err(e) => e,
     }
@@ -122,14 +148,25 @@ fn select_sets(n: u64, sets: [u64; 3], deadline: Option<Duration>) -> i64 {
     let marks = [POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, 0];
     let mut hits: [Vec<u64>; 3] = std::array::from_fn(|_| vec![0; words]);
     let mut bad = false;
-    let passed = || {
-        let mut total = 0i64;
-        for fd in 0..n {
+    let wanted: Vec<(u64, u32)> = (0..n)
+        .filter_map(|fd| {
             let (w, b) = ((fd / 64) as usize, 1u64 << (fd % 64));
             if requests.iter().all(|p| p[w] & b == 0) {
-                continue;
+                return None;
             }
-            let ready = wait::readiness(fd);
+            let mut wants = 0;
+            for (k, mark) in [POLLIN, POLLOUT].into_iter().enumerate() {
+                if requests[k][w] & b != 0 {
+                    wants |= mark;
+                }
+            }
+            Some((fd, wants))
+        })
+        .collect();
+    let passed = || {
+        let mut total = 0i64;
+        for (&(fd, _), ready) in wanted.iter().zip(wait::readiness_of(&wanted)) {
+            let (w, b) = ((fd / 64) as usize, 1u64 << (fd % 64));
             if ready & POLLNVAL != 0 {
                 bad = true;
                 return Some(0);
@@ -143,7 +180,8 @@ fn select_sets(n: u64, sets: [u64; 3], deadline: Option<Duration>) -> i64 {
         }
         (total > 0).then_some(total)
     };
-    let total = match until(deadline, passed) {
+    let watch = || wait::watch_fds(&wanted);
+    let total = match until(deadline, watch, passed) {
         Ok(r) => r.unwrap_or(0),
         Err(e) => return e,
     };
@@ -234,7 +272,7 @@ pub fn epoll_wait(epfd: u64, output: u64, max: u64, ms: u64, mask: u64) -> i64 {
             Ok(v) if v.is_empty() => None,
             r => Some(r),
         };
-        match until(deadline, passed) {
+        match until(deadline, || wait::watch_set(epfd), passed) {
             Ok(Some(Ok(v))) => {
                 for (i, (events, data)) in v.iter().enumerate() {
                     let p = output + 12 * i as u64;

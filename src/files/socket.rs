@@ -9,6 +9,7 @@ use super::netlink::{self, AF_NETLINK};
 use super::scm_rights;
 use super::wait::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use super::{ops, with};
+use crate::afd;
 use crate::signals;
 use crate::sys::errno::*;
 use crate::tree;
@@ -703,6 +704,27 @@ impl Socket {
                 write,
                 (deadline != 0).then(|| Duration::from_micros(deadline)),
             )?;
+        }
+    }
+
+    /// What to wait on for any of the `wants` (Linux bits) to show up: the socket, and its
+    /// published twin. Empty when readiness does not come from the host socket.
+    pub fn watch(&self, wants: u32, out: &mut Vec<afd::Watch>) {
+        if self.domain == AF_NETLINK
+            || lock(&self.retained).is_some()
+            || self.connection.state.load(Ordering::SeqCst) == 1
+        {
+            return;
+        }
+        let mut events = afd::ABORT;
+        if wants & (POLLIN | 0x40) != 0 {
+            events |= afd::RECEIVE | afd::DISCONNECT | afd::ACCEPT;
+        }
+        if wants & (POLLOUT | 0x100) != 0 {
+            events |= afd::SEND | afd::CONNECT_FAIL;
+        }
+        for socket in std::iter::once(self.s).chain(self.outer()) {
+            out.push(afd::Watch { socket, events });
         }
     }
 

@@ -1,6 +1,7 @@
 //! loader: runs a static Linux x86-64 ELF inside Windows (user mode).
 //! Usage: `loader <program> [arguments...]`. Enable tracing with `LOADER_TRACE=1`.
 
+mod afd;
 mod alu;
 mod builder;
 mod caps;

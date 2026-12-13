@@ -61,3 +61,16 @@ fn unix_stream_keeps_flowing_when_full() {
         describe(&out)
     );
 }
+
+/// epoll, poll and select over several sockets: the same answers as Linux.
+#[test]
+fn readiness_of_many_sockets() {
+    let out = run_loader(&fixture("musl/manysock"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "idle 0:\nwritten 3: 1=1 5=1 6=1\nagain 2: 1=1 6=1\nclosed 1: 3=11\n\
+         connect 1: 8=1\noutput 1: 2=4\npoll 2: 5=1 7=1\nselect 2: 5 7\n",
+        "{}",
+        describe(&out)
+    );
+}

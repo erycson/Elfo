@@ -413,6 +413,11 @@ pub fn rt_sigtimedwait(set: u64, info: u64, deadline: u64) -> i64 {
 /// Sleeps until `how_much`, or less if a signal arrives. Uses a high-resolution timer (the timeout
 /// of ordinary Windows waits rounds up to ~16 ms).
 pub fn sleep(how_much: Duration) {
+    sleep_or(how_much, std::ptr::null_mut());
+}
+
+/// [`sleep`] that also ends when `other` (an event, or null) is set.
+pub fn sleep_or(how_much: Duration, other: HANDLE) {
     let r = match CLOCK.get() {
         0 => {
             // SAFETY: anonymous timer.
@@ -432,12 +437,13 @@ pub fn sleep(how_much: Duration) {
     // 100 ns intervals, negative = relative.
     let deadline = -((how_much.as_nanos() / 100).max(1) as i64);
     let e = threads::event();
-    let targets = [e, r];
+    let targets = [e, r, other];
+    let count = if other.is_null() { 2 } else { 3 };
     threads::run_blocking(|| {
         // SAFETY: this thread's handles.
         unsafe {
             if SetWaitableTimer(r, &deadline, 0, None, std::ptr::null(), 0) != 0 {
-                WaitForMultipleObjects(2, targets.as_ptr(), 0, INFINITE);
+                WaitForMultipleObjects(count, targets.as_ptr(), 0, INFINITE);
             } else {
                 WaitForSingleObject(e, how_much.as_millis().max(1) as u32);
             }
