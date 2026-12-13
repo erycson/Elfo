@@ -114,6 +114,26 @@ fn pull_cidfile_and_logging() {
         "json-file"
     );
 
+    // `update` also reaches a container made by Compose.
+    let file = root.join("compose.yaml");
+    std::fs::write(
+        &file,
+        "name: upd\nservices:\n  web:\n    image: bb:1\n    command: sleep 30\n",
+    )
+    .expect("write");
+    let file = file.to_str().expect("utf8");
+    ok(&home, &["compose", "-f", file, "up", "-d"]);
+    ok(&home, &["update", "-m", "200m", "upd-web-1"]);
+    assert_eq!(
+        ok(
+            &home,
+            &["inspect", "-f", "{{.HostConfig.Memory}}", "upd-web-1"]
+        )
+        .trim(),
+        "209715200"
+    );
+    ok(&home, &["compose", "-f", file, "down", "-t", "1"]);
+
     // Detached, and without a log to read.
     ok(&home, &["run", "-d", "--name", "d", "bb:1", "echo", "um"]);
     ok(&home, &["wait", "d"]);

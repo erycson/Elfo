@@ -634,10 +634,13 @@ pub fn update(args: &[String]) -> i32 {
         let r = target(n)?;
         let file = PathBuf::from(c::spec(&r).get("file").cloned().unwrap_or_default());
         let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-        let mut doc: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
-            format!("container {r} belongs to a Compose file: edit the file instead")
-        })?;
-        let svc = &mut doc["services"]["app"];
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("container {r}: {e}"))?;
+        // `app` for a container of `run`, the service's name for one of Compose.
+        let svc = doc["services"]
+            .as_object_mut()
+            .and_then(|m| m.values_mut().next())
+            .ok_or_else(|| format!("container {r}: no service in its file"))?;
         for (k, v) in &flags {
             let Some(v) = v else { continue };
             let key = match k.as_str() {
