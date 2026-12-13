@@ -1421,7 +1421,9 @@ fn hosts_file_of(id: u32, ctl: Option<&str>) -> PathBuf {
 /// Writes, for each running container on user networks, the file its control thread reads to keep
 /// `/etc/hosts` current. Called when containers start, stop, connect or disconnect.
 pub fn publish_hosts() {
-    for (pid, f) in status::list() {
+    let running = status::list();
+    crate::pidns::publish(&running);
+    for (pid, f) in running {
         let Some(name) = f.get("name") else {
             continue;
         };

@@ -697,6 +697,9 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     let id = crate::status::current_id();
     if let Some(id) = id {
         crate::layer::offer(id);
+        // The guest's first process: what the containers that share its PID namespace open.
+        crate::status::set(id, "root", &pi.dwProcessId.to_string());
+        crate::resources::publish_hosts();
     }
     // SAFETY: handles of the child created above.
     unsafe {

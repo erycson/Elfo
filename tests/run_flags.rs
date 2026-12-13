@@ -418,3 +418,104 @@ networks:
     assert!(inspect.contains("172.28.0.10/16"), "{inspect}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shared_pid_namespaces() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("elfo-pidns-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    ok(&home, &["run", "-d", "--name", "t", "bb:1", "sleep", "60"]);
+
+    // The joiner sees the target's processes with their numbers, and the target sees the joiner's.
+    let script = "busybox cat /proc/1/cmdline; echo; echo me=$$";
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--pid",
+            "container:t",
+            "bb:1",
+            "sh",
+            "-c",
+            script,
+        ],
+    );
+    assert!(out.contains("sleep\x0060"), "{out:?}");
+    let me: u32 = out
+        .trim()
+        .rsplit('=')
+        .next()
+        .expect("me")
+        .parse()
+        .expect("pid");
+    assert!(me > 100_000, "{out}");
+
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "j",
+            "--pid",
+            "container:t",
+            "bb:1",
+            "sleep",
+            "61",
+        ],
+    );
+    // The host view numbers the others' processes by container.
+    let host = ok(
+        &home,
+        &[
+            "run", "--rm", "--pid", "host", "bb:1", "ps", "-o", "pid,args",
+        ],
+    );
+    assert!(
+        host.contains("sleep 60") && host.contains("sleep 61"),
+        "{host}"
+    );
+    let kill = "busybox sleep 1; for p in /proc/[0-9]*; do \
+                read -r a < $p/cmdline; case $a in *sleep61) kill -9 ${p#/proc/};; esac; done";
+    ok(&home, &["exec", "t", "sh", "-c", kill]);
+    assert_eq!(ok(&home, &["wait", "j"]).trim(), "137");
+
+    // The namespace ends with its first container.
+    ok(&home, &["rm", "-f", "j"]);
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "j",
+            "--pid",
+            "container:t",
+            "bb:1",
+            "sleep",
+            "62",
+        ],
+    );
+    ok(&home, &["stop", "-t", "1", "t"]);
+    assert_eq!(ok(&home, &["wait", "j"]).trim(), "137");
+    fails(
+        &home,
+        &["run", "--rm", "--pid", "container:t", "bb:1", "true"],
+        "cannot join PID of a non running container",
+    );
+    ok(&home, &["rm", "-f", "j", "t"]);
+    let _ = std::fs::remove_dir_all(&root);
+}

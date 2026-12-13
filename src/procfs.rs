@@ -351,7 +351,7 @@ fn root_entries() -> Vec<(String, u8)> {
     if crate::tree::has_init() {
         v.push(("1".into(), DT_DIR));
     }
-    for real in crate::tree::pids() {
+    for real in crate::tree::visible() {
         let pid = crate::tree::virt(real);
         if pid != 0 && real != std::process::id() {
             v.push((pid.to_string(), DT_DIR));

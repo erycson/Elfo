@@ -38,6 +38,7 @@ pub fn poll() {
     if let Some(p) = crate::resources::read_hosts(id) {
         files::etc::set_peers(p);
     }
+    crate::pidns::poll();
     let dir = status::ctl_dir();
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return;

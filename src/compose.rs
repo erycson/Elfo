@@ -1822,11 +1822,6 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                         .unwrap_or_default()
                         .to_ascii_lowercase();
                 }
-                if k == "pid" && t == "host" {
-                    r.warnings.push(
-                        "`pid: host` has no effect in Elfo (Windows processes are not Linux processes)".to_string(),
-                    );
-                }
                 if k == "ipc" && (t == "host" || t.starts_with("container:")) {
                     r.warnings.push(
                         "`ipc` sharing has no effect in Elfo (each container has its own IPC)"

@@ -1,18 +1,27 @@
 //! The guest's process tree: a table in a shared memory section, inherited
 //! by fork. Only those in it exist for the program. It holds parent, group, session, stop state and the
 //! signals sent from one process to another (each process has an event that announces them).
+//!
+//! Containers that share a PID namespace (`pid: container:x`, `pid: host`) each keep their own
+//! table, a named section: whoever shares opens the others' and finds their processes there.
+//! Every container has a number; a joiner counts its pids from `number * BASE`, so they do not
+//! collide with the target's, and `pid: host` shows the others' with their number in front.
 
 use crate::signals::{self, Info, SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGQUIT, SIGSTOP, SIGTERM};
 use crate::sys::errno::{EPERM, ESRCH};
 use crate::{process, threads};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, OpenEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -29,6 +38,12 @@ const RECORD_WORDS: usize = 512;
 const PID_MAX: u32 = 4_194_304;
 const SI_USER: i32 = 0;
 const EVENT_MODIFY_STATE: u32 = 2;
+/// Room for the other containers of a shared PID namespace.
+const PEERS: usize = 64;
+const BASE: u32 = 100_000;
+/// The number of this container and how it shares (`host`, `join`), set by the parent process.
+pub const VAR_PIDSLOT: &str = "ELFO_PIDSLOT";
+pub const VAR_PIDNS: &str = "ELFO_PIDNS";
 /// `stop` bit: it resumed running and the parent has not been told yet.
 const CONTINUED: u32 = 0x100;
 
@@ -60,6 +75,10 @@ struct Slot {
 #[repr(C)]
 struct Table {
     root: AtomicU32,
+    /// The number of the container (0 = none), its `pid: host` and the others' first processes.
+    number: AtomicU32,
+    host_view: AtomicU32,
+    peers: [AtomicU32; PEERS],
     /// Last virtual pid handed out (processes and threads).
     next: AtomicU32,
     /// Pairs (real pid << 32 | virtual pid) of the processes that were born, indexed by the virtual
@@ -81,6 +100,68 @@ fn table() -> Option<&'static Table> {
     unsafe { TABLE.load(SeqCst).as_ref() }
 }
 
+fn name_table(root: u32) -> Vec<u16> {
+    format!("Local\\elfo-tree-{root}\0")
+        .encode_utf16()
+        .collect()
+}
+
+/// The tables of other containers this process has opened (they are never unmapped).
+static OPENED: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
+
+fn open_table(root: u32) -> Option<&'static Table> {
+    let mut opened = OPENED.lock().expect("peer tables");
+    if let Some(&p) = opened.get(&root) {
+        // SAFETY: mapped below, never unmapped.
+        return unsafe { (p as *const Table).as_ref() };
+    }
+    // SAFETY: opens a named section of the size of the table; the handle closes, the view stays.
+    let p = unsafe {
+        let h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name_table(root).as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value;
+        CloseHandle(h);
+        p as *const Table
+    };
+    if p.is_null() {
+        return None;
+    }
+    opened.insert(root, p as usize);
+    // SAFETY: just mapped.
+    unsafe { p.as_ref() }
+}
+
+/// The tables of the containers that share the PID namespace.
+fn peers() -> Vec<&'static Table> {
+    let Some(t) = table() else { return Vec::new() };
+    t.peers
+        .iter()
+        .map(|p| p.load(SeqCst))
+        .filter(|&r| r != 0)
+        .filter_map(open_table)
+        .collect()
+}
+
+/// Which containers share the namespace from now on (their first processes).
+pub fn set_peers(roots: &[u32]) {
+    let Some(t) = table() else { return };
+    for (i, p) in t.peers.iter().enumerate() {
+        p.store(roots.get(i).copied().unwrap_or(0), SeqCst);
+    }
+}
+
+/// The pid this container shows for pid `vpid` of table `of`.
+fn shown(of: &Table, vpid: u32) -> u32 {
+    match table() {
+        Some(t) if t.host_view.load(SeqCst) == 1 && !std::ptr::eq(t, of) && vpid < BASE => {
+            of.number.load(SeqCst) * BASE + vpid
+        }
+        _ => vpid,
+    }
+}
+
 fn self_pid() -> u32 {
     std::process::id()
 }
@@ -94,35 +175,53 @@ fn name_event(root: u32, pid: u32) -> Vec<u16> {
 /// In the initial process: creates the table with it as leader of its own group.
 pub fn start() {
     // SAFETY: anonymous section the size of the table; zeroed pages are an empty table.
-    let base = unsafe {
+    let (base, used) = unsafe {
         let h = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
             PAGE_READWRITE,
             0,
             size_of::<Table>() as u32,
-            std::ptr::null(),
+            name_table(self_pid()).as_ptr(),
         );
         if h.is_null() {
             return;
         }
-        MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value
+        // The pid was that of an earlier container whose table someone still holds.
+        let used = GetLastError() == ERROR_ALREADY_EXISTS;
+        (MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value, used)
     };
     if base.is_null() {
         return;
     }
+    if used {
+        // SAFETY: the view has the size of the table, which is all atomics.
+        unsafe { base.cast::<u8>().write_bytes(0, size_of::<Table>()) };
+    }
     TABLE.store(base.cast(), SeqCst);
     let t = table().expect("freshly mapped table");
     t.root.store(self_pid(), SeqCst);
+    let number = std::env::var(VAR_PIDSLOT)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let mode = std::env::var(VAR_PIDNS).unwrap_or_default();
+    t.number.store(number, SeqCst);
+    t.host_view.store(u32::from(mode == "host"), SeqCst);
+    let first = if mode.is_empty() {
+        1
+    } else {
+        number * BASE + 1
+    };
     let v = &t.slots[0];
     v.pid.store(self_pid(), SeqCst);
-    v.vpid.store(1, SeqCst);
+    v.vpid.store(first, SeqCst);
     v.ppid.store(1, SeqCst);
-    v.pgid.store(1, SeqCst);
-    v.sid.store(1, SeqCst);
-    t.next.store(1, SeqCst);
-    register(self_pid(), 1);
-    MY_VIRTUAL.store(1, SeqCst);
+    v.pgid.store(first, SeqCst);
+    v.sid.store(first, SeqCst);
+    t.next.store(first, SeqCst);
+    register(self_pid(), first);
+    MY_VIRTUAL.store(first, SeqCst);
     listen();
 }
 
@@ -154,6 +253,12 @@ pub fn virt(real: u32) -> u32 {
         .filter(|&h| (h >> 32) as u32 == real)
         .map(|h| h as u32)
         .max()
+        .or_else(|| {
+            peers().into_iter().find_map(|p| {
+                let v = p.slots.iter().find(|v| v.pid.load(SeqCst) == real)?;
+                Some(shown(p, v.vpid.load(SeqCst)))
+            })
+        })
         .unwrap_or(0)
 }
 
@@ -161,7 +266,18 @@ pub fn virt(real: u32) -> u32 {
 pub fn real(virt: u32) -> Option<u32> {
     let Some(t) = table() else { return Some(virt) };
     let h = t.history[virt as usize % HISTORY].load(SeqCst);
-    (virt != 0 && h as u32 == virt).then_some((h >> 32) as u32)
+    if virt == 0 {
+        return None;
+    }
+    if h as u32 == virt {
+        return Some((h >> 32) as u32);
+    }
+    peers().into_iter().find_map(|p| {
+        p.slots.iter().find_map(|v| {
+            let pid = v.pid.load(SeqCst);
+            (pid != 0 && pid != u32::MAX && shown(p, v.vpid.load(SeqCst)) == virt).then_some(pid)
+        })
+    })
 }
 
 /// Puts an init in front of the program, as `docker run --init` does: it takes pid 1 (signals sent
@@ -297,15 +413,44 @@ fn alive(pid: u32) -> bool {
     }
 }
 
-fn slot(pid: u32) -> Option<&'static Slot> {
+/// The table that has process `pid` (this container's or a peer's) and its slot.
+fn find(pid: u32) -> Option<(&'static Table, &'static Slot)> {
     let t = table()?;
-    let v = t.slots.iter().find(|v| v.pid.load(SeqCst) == pid)?;
-    // Whoever fell without notice frees the slot here.
-    if pid != self_pid() && !alive(pid) {
-        v.pid.store(0, SeqCst);
-        return None;
+    let in_table = |t: &'static Table| {
+        let v = t.slots.iter().find(|v| v.pid.load(SeqCst) == pid)?;
+        Some((t, v))
+    };
+    if let Some((t, v)) = in_table(t) {
+        // Whoever fell without notice frees the slot here.
+        if pid != self_pid() && !alive(pid) {
+            v.pid.store(0, SeqCst);
+            return None;
+        }
+        return Some((t, v));
     }
-    Some(v)
+    // Of another container the slot is left alone: a refused query is not a dead process.
+    peers()
+        .into_iter()
+        .find_map(in_table)
+        .filter(|_| !gone(pid))
+}
+
+/// The process certainly does not exist (not merely closed to this one).
+fn gone(pid: u32) -> bool {
+    // SAFETY: opens only to query; handle closed right after.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let r = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+        CloseHandle(h);
+        r
+    }
+}
+
+fn slot(pid: u32) -> Option<&'static Slot> {
+    find(pid).map(|(_, v)| v)
 }
 
 /// Before the fork: a slot for the child (marked `u32::MAX` until it has a pid).
@@ -425,6 +570,20 @@ pub fn pids() -> Vec<u32> {
     })
 }
 
+/// The processes the namespace shows: this container's and the peers'.
+pub fn visible() -> Vec<u32> {
+    let mut all = pids();
+    for p in peers() {
+        all.extend(
+            p.slots
+                .iter()
+                .map(|v| v.pid.load(SeqCst))
+                .filter(|&pid| pid != 0 && pid != u32::MAX && !gone(pid)),
+        );
+    }
+    all
+}
+
 /// Parent of the process (real); 1 if it already ended.
 fn ppid_real(pid: u32) -> u32 {
     let p = slot(pid).map_or(1, |v| v.ppid.load(SeqCst));
@@ -435,7 +594,11 @@ fn ppid_real(pid: u32) -> u32 {
 /// container) and 1 when the parent already ended.
 pub fn ppid(pid: u32) -> u32 {
     if pid == root() {
-        return u32::from(has_init());
+        // The first process of a joiner has its parent outside the namespace.
+        return u32::from(has_init() && my() < BASE);
+    }
+    if find(pid).is_some_and(|(t, _)| t.root.load(SeqCst) == pid) {
+        return 0;
     }
     match ppid_real(pid) {
         1 => 1,
@@ -444,11 +607,11 @@ pub fn ppid(pid: u32) -> u32 {
 }
 
 pub fn group(pid: u32) -> Option<u32> {
-    slot(pid).map(|v| v.pgid.load(SeqCst))
+    find(pid).map(|(t, v)| shown(t, v.pgid.load(SeqCst)))
 }
 
 pub fn session(pid: u32) -> Option<u32> {
-    slot(pid).map(|v| v.sid.load(SeqCst))
+    find(pid).map(|(t, v)| shown(t, v.sid.load(SeqCst)))
 }
 
 /// setpgid(pid, pgid): the process itself or a child.
@@ -540,8 +703,9 @@ fn send_to(pid: u32, info: Info) -> i64 {
         }
         return 0;
     }
-    let Some(v) = slot(pid) else { return -ESRCH };
-    let Some(t) = table() else { return -ESRCH };
+    let Some((t, v)) = find(pid) else {
+        return -ESRCH;
+    };
     let i = info.signal as usize;
     v.code[i].store(info.code as u32, SeqCst);
     v.sender[i].store(info.pid, SeqCst);
@@ -576,9 +740,10 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
             unsafe {
                 let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
                 if h.is_null() {
-                    return -ESRCH;
+                    // Another container's process: it ends itself.
+                    return send_to(pid, info);
                 }
-                let root = table().is_some_and(|t| t.root.load(SeqCst) == pid);
+                let root = find(pid).is_some_and(|(t, _)| t.root.load(SeqCst) == pid);
                 TerminateProcess(h, process::code_by_signal(SIGKILL, root));
                 CloseHandle(h);
             }
@@ -602,7 +767,7 @@ pub fn kill(pid: i32, signal: u32) -> i64 {
     if pid > 0 {
         return real(pid as u32).map_or(-ESRCH, |r| send_signal(r, info));
     }
-    let mut targets = pids();
+    let mut targets = visible();
     if pid == -1 {
         // As on Linux, the caller is left out.
         targets.retain(|&p| p != self_pid());

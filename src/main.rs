@@ -28,6 +28,7 @@ mod mem;
 mod mm;
 mod neighbors;
 mod oom;
+mod pidns;
 mod ports;
 mod process;
 mod procfs;
@@ -408,6 +409,9 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
         && status::get(id, "hostname").is_none()
     {
         status::set(id, "hostname", short);
+    }
+    if let Some(c) = compose.as_ref() {
+        pidns::prepare(c.limits.get("pid").unwrap_or(""))?;
     }
     // The manifest limits apply through the Job Object.
     // SAFETY: there is still only one thread, before any loader work.

@@ -401,11 +401,13 @@ fn dependencies(ctx: &Ctx, name: &str) -> Vec<(String, String, bool)> {
             out.push((dep, cond, required));
         }
     }
-    // Sharing another service's network needs it to exist first.
-    if let Some(n) = text_of(s, "network_mode").and_then(|m| m.strip_prefix("service:"))
-        && !out.iter().any(|(d, _, _)| d == n)
-    {
-        out.push((n.to_string(), "service_started".into(), true));
+    // Sharing another service's network or PIDs needs it to run first.
+    for key in ["network_mode", "pid"] {
+        if let Some(n) = text_of(s, key).and_then(|m| m.strip_prefix("service:"))
+            && !out.iter().any(|(d, _, _)| d == n)
+        {
+            out.push((n.to_string(), "service_started".into(), true));
+        }
     }
     out
 }
@@ -746,6 +748,14 @@ fn create_unit(
         let mut m = s.clone();
         if share.is_some() {
             m.retain(|(k, _)| k != "network_mode");
+        }
+        // `pid: service:x` is the PID namespace of that service's first container.
+        if let Some(other) = text_of(&s, "pid").and_then(|p| p.strip_prefix("service:")) {
+            let first = units(ctx)
+                .into_iter()
+                .find(|u| u.service == other && !u.oneoff)
+                .ok_or_else(|| format!("service {svc}: pid: service:{other} is not created"))?;
+            set(&mut m, "pid", text(&format!("container:{}", first.name)));
         }
         resolve::to_typed_json(&Value::Map(m), "service")
     };

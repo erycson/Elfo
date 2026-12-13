@@ -307,6 +307,21 @@ fn terminate(pid: u32) {
     }
 }
 
+/// Gives the container `id` the lowest number no running container has (PID namespaces).
+pub fn take_number(id: u32) -> u32 {
+    let _lock = Lock::take();
+    let used: Vec<u32> = list()
+        .iter()
+        .filter(|(other, _)| *other != id)
+        .filter_map(|(_, f)| f.get("pidslot")?.parse().ok())
+        .collect();
+    let number = (1..).find(|n| !used.contains(n)).unwrap_or(1);
+    let mut f = read_fields(&file(id));
+    f.insert("pidslot".into(), number.to_string());
+    write_fields(&file(id), &f);
+    number
+}
+
 /// The running containers; files of dead ones are removed.
 pub fn list() -> Vec<(u32, Fields)> {
     let mut v = Vec::new();
