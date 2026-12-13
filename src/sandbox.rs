@@ -282,6 +282,10 @@ fn create_and_wait(l: Launch) -> Result<u32, String> {
 /// Variable with the container log: a foreground `run` copies the output there as well as to the
 /// terminal (Docker's `logs` works for it too).
 pub const VAR_TEE_LOG: &str = "ELFO_TEE_LOG";
+/// `size:files` of the rotation of that log.
+pub const VAR_TEE_ROTATE: &str = "ELFO_TEE_ROTATE";
+/// The output goes only to the log (a detached container, whose log is rotated).
+pub const VAR_TEE_QUIET: &str = "ELFO_TEE_QUIET";
 
 /// The child's standard output and error through pipes, copied to our own standard handles and
 /// appended to the container log.
@@ -295,13 +299,17 @@ impl Tee {
     fn new() -> Option<Tee> {
         use windows_sys::Win32::System::Pipes::CreatePipe;
         let log = env::var_os(VAR_TEE_LOG)?;
+        let rotate = env::var(VAR_TEE_ROTATE).unwrap_or_default();
+        let (max, files) = rotate.split_once(':').unwrap_or(("0", "1"));
         let log = std::sync::Arc::new(std::sync::Mutex::new(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log)
-                .ok()?,
+            crate::containers::LogFile::open(
+                log.into(),
+                max.parse().unwrap_or(0),
+                files.parse().unwrap_or(1),
+            )
+            .ok()?,
         ));
+        let quiet = env::var_os(VAR_TEE_QUIET).is_some();
         let mut child = [ptr::null_mut(); 2];
         let mut threads = Vec::new();
         for (i, which) in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
@@ -316,9 +324,9 @@ impl Tee {
             child[i] = w;
             // SAFETY: standard handle of this process (may be invalid: then only the log is written).
             let out = unsafe { GetStdHandle(which) } as usize;
+            let out = if quiet { 0 } else { out };
             let (r, log) = (r as usize, log.clone());
             threads.push(std::thread::spawn(move || {
-                use std::io::Write;
                 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
                 let mut buf = [0u8; 8192];
                 loop {
@@ -357,7 +365,7 @@ impl Tee {
                         }
                     }
                     if let Ok(mut f) = log.lock() {
-                        let _ = f.write_all(data);
+                        f.write(data);
                     }
                 }
                 // SAFETY: closes the read end opened above.

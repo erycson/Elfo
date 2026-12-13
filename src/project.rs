@@ -1501,30 +1501,34 @@ fn color_of(name: &str) -> usize {
 }
 
 fn print_prefixed(name: &str, offset: &mut u64, width: usize, prefix: bool, stamps: bool) {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    let Ok(mut f) = std::fs::File::open(c::log_path(name)) else {
-        return;
-    };
-    if f.seek(SeekFrom::Start(*offset)).is_err() {
-        return;
-    }
-    let mut data = Vec::new();
-    if f.read_to_end(&mut data).is_err() {
-        return;
-    }
-    let end = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    print_window(
+        name,
+        offset,
+        width,
+        prefix,
+        stamps,
+        engine::Window::default(),
+    );
+}
+
+fn print_window(
+    name: &str,
+    offset: &mut u64,
+    width: usize,
+    prefix: bool,
+    stamps: bool,
+    window: engine::Window,
+) {
+    use std::io::Write;
     let stdout = std::io::stdout();
     let mut o = stdout.lock();
-    let now = engine::iso8601(c::now());
-    for line in String::from_utf8_lossy(&data[..end]).lines() {
-        let line = if stamps {
-            format!("{now} {line}")
-        } else {
-            line.to_string()
+    for (at, text) in c::log_after(name, offset) {
+        let Some(line) = window.line(at, &text, stamps) else {
+            continue;
         };
         let _ = if prefix && colored() {
             let c = COLORS[color_of(name) % COLORS.len()];
-            writeln!(o, "[{c}m{name:<width$}  |[0m {line}")
+            writeln!(o, "\x1b[{c}m{name:<width$}  |\x1b[0m {line}")
         } else if prefix {
             writeln!(o, "{name:<width$}  | {line}")
         } else {
@@ -1532,7 +1536,6 @@ fn print_prefixed(name: &str, offset: &mut u64, width: usize, prefix: bool, stam
         };
     }
     let _ = o.flush();
-    *offset += end as u64;
 }
 
 // ───────────────────────────── down, stop, start ─────────────────────────────
@@ -1967,6 +1970,7 @@ fn logs(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     let follow_on = has(&flags, &["-f", "--follow"]);
     let prefix = !has(&flags, &["--no-log-prefix"]);
     let stamps = has(&flags, &["-t", "--timestamps"]);
+    let window = engine::Window::parse(val(&flags, &["--since"]), val(&flags, &["--until"]))?;
     let index: Option<u32> = val(&flags, &["--index"]).and_then(|v| v.parse().ok());
     let tail = match val(&flags, &["--tail", "-n"]) {
         Some("all") | None => None,
@@ -1979,25 +1983,25 @@ fn logs(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     let us: Vec<Unit> = units_of(ctx, &order)
         .into_iter()
         .filter(|u| index.is_none_or(|i| u.number == i))
+        .filter(|u| {
+            c::read(&u.name)
+                .get("logdriver")
+                .is_none_or(|d| d != "none")
+        })
         .collect();
     let width = us.iter().map(|u| u.name.len()).max().unwrap_or(0);
     let mut offsets: BTreeMap<String, u64> = BTreeMap::new();
     for u in &us {
         let off = offsets.entry(u.name.clone()).or_insert(0);
-        if let Some(n) = tail
-            && let Ok(t) = std::fs::read_to_string(c::log_path(&u.name))
-        {
-            // Only the last lines: the rest is skipped by moving the offset.
-            let lines: Vec<&str> = t.split_inclusive('\n').collect();
-            let skip = lines.len().saturating_sub(n);
-            *off = lines[..skip].iter().map(|l| l.len() as u64).sum();
+        if let Some(n) = tail {
+            *off = c::log_tail(&u.name, n);
         }
     }
     engine::catch_ctrl_c();
     loop {
         for u in &us {
             let off = offsets.entry(u.name.clone()).or_insert(0);
-            print_prefixed(&u.name, off, width, prefix, stamps);
+            print_window(&u.name, off, width, prefix, stamps, window);
         }
         if !follow_on || engine::interrupted() || us.iter().all(|u| !running(&u.name)) {
             return Ok(0);

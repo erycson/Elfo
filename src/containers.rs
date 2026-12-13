@@ -25,6 +25,200 @@ pub fn log_path(name: &str) -> PathBuf {
     dir(name).join("log")
 }
 
+/// The log of a container, rotated as `--log-opt max-size/max-file` say: `log` is the current
+/// file, `log.1`… the older ones, `log.base` how many bytes were already thrown away.
+pub struct LogFile {
+    path: PathBuf,
+    file: fs::File,
+    len: u64,
+    /// Position of the next byte in all that was ever written.
+    pos: u64,
+    max: u64,
+    files: u32,
+}
+
+fn rotated(path: &std::path::Path, n: u32) -> PathBuf {
+    path.with_extension(n.to_string())
+}
+
+impl LogFile {
+    /// `max` 0: never rotated.
+    pub fn open(path: PathBuf, max: u64, files: u32) -> std::io::Result<LogFile> {
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let len = file.metadata()?.len();
+        let (base, older) = older_of(&path);
+        let pos = base + older.iter().map(|d| d.len() as u64).sum::<u64>() + len;
+        Ok(LogFile {
+            path,
+            file,
+            len,
+            pos,
+            max,
+            files: files.max(1),
+        })
+    }
+
+    pub fn write(&mut self, data: &[u8]) {
+        use std::io::Write;
+        // When these bytes were written, for `logs -t/--since/--until`.
+        if let Ok(mut times) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path.with_extension("times"))
+        {
+            let _ = times.write_all(format!("{} {}\n", self.pos, now_nanos()).as_bytes());
+        }
+        for line in data.split_inclusive(|&b| b == b'\n') {
+            if self.max > 0 && self.len > 0 && self.len + line.len() as u64 > self.max {
+                self.rotate();
+            }
+            if self.file.write_all(line).is_ok() {
+                self.len += line.len() as u64;
+                self.pos += line.len() as u64;
+            }
+        }
+    }
+
+    /// Copies and truncates, so that other handles of the file stay valid.
+    fn rotate(&mut self) {
+        let size = |p: &std::path::Path| fs::metadata(p).map_or(0, |m| m.len());
+        let oldest = self.files - 1;
+        let dropped = if oldest == 0 {
+            size(&self.path)
+        } else {
+            let p = rotated(&self.path, oldest);
+            let n = size(&p);
+            let _ = fs::remove_file(p);
+            n
+        };
+        for n in (1..oldest).rev() {
+            let _ = fs::rename(rotated(&self.path, n), rotated(&self.path, n + 1));
+        }
+        if oldest > 0 {
+            let _ = fs::copy(&self.path, rotated(&self.path, 1));
+        }
+        let base = self.path.with_extension("base");
+        let old: u64 = fs::read_to_string(&base)
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0);
+        let _ = fs::write(&base, (old + dropped).to_string());
+        if let Ok(f) = OpenOptions::new().write(true).open(&self.path) {
+            let _ = f.set_len(0);
+        }
+        self.len = 0;
+        // The times of the bytes thrown away go with them.
+        let path = self.path.with_extension("times");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        // The last record at or before the new start still dates the bytes kept.
+        let first = lines
+            .partition_point(|l| parse_time_line(l).is_some_and(|(p, _)| p <= old + dropped))
+            .saturating_sub(1);
+        let kept: String = lines[first..].iter().map(|l| format!("{l}\n")).collect();
+        let _ = fs::write(path, kept);
+    }
+}
+
+fn now_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+fn parse_time_line(l: &str) -> Option<(u64, u64)> {
+    let (pos, nanos) = l.split_once(' ')?;
+    Some((pos.parse().ok()?, nanos.parse().ok()?))
+}
+
+/// What rotation left behind: the position of the first byte kept and the older files.
+fn older_of(path: &std::path::Path) -> (u64, Vec<Vec<u8>>) {
+    let base = fs::read_to_string(path.with_extension("base"))
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0);
+    let older = (1..).take_while(|&n| rotated(path, n).is_file()).count() as u32;
+    let files = (1..=older)
+        .rev()
+        .map(|n| fs::read(rotated(path, n)).unwrap_or_default())
+        .collect();
+    (base, files)
+}
+
+/// Everything still kept of a container's log, oldest first, and the position of its first byte
+/// in all that was ever written.
+pub fn log_contents(name: &str) -> (u64, Vec<u8>) {
+    let path = log_path(name);
+    let (base, older) = older_of(&path);
+    let mut data = older.concat();
+    data.extend(fs::read(&path).unwrap_or_default());
+    (base, data)
+}
+
+/// The whole lines written after position `offset`, which moves past them, each with the
+/// nanoseconds since 1970 at which it was written (when the writer recorded them).
+pub fn log_after(name: &str, offset: &mut u64) -> Vec<(Option<u64>, String)> {
+    let (base, data) = log_contents(name);
+    let start = (offset.saturating_sub(base) as usize).min(data.len());
+    let end = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let end = end.max(start);
+    *offset = base + end as u64;
+    let times: Vec<(u64, u64)> = fs::read_to_string(log_path(name).with_extension("times"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(parse_time_line)
+        .collect();
+    let mut at = base + start as u64;
+    data[start..end]
+        .split_inclusive(|&b| b == b'\n')
+        .map(|line| {
+            let i = times.partition_point(|&(p, _)| p <= at);
+            at += line.len() as u64;
+            let text = String::from_utf8_lossy(line);
+            (
+                i.checked_sub(1).map(|i| times[i].1),
+                text.trim_end_matches(['\n', '\r']).to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The position after the last `lines` lines: where `--tail` starts reading.
+pub fn log_tail(name: &str, lines: usize) -> u64 {
+    let (base, data) = log_contents(name);
+    let all: Vec<&[u8]> = data.split_inclusive(|&b| b == b'\n').collect();
+    let skipped: usize = all[..all.len().saturating_sub(lines)]
+        .iter()
+        .map(|l| l.len())
+        .sum();
+    base + skipped as u64
+}
+
+/// What `logging` of the service asks of the process that writes the log, before it starts it.
+pub fn prepare_log(c: Option<&crate::compose::Manifest>) {
+    let Ok(name) = std::env::var("ELFO_NAME") else {
+        return;
+    };
+    if !exists(&name) {
+        return;
+    }
+    let driver = c.map_or("", |c| c.logging.as_str());
+    set(&name, "logdriver", driver);
+    let (max, files) = match driver {
+        // Nothing can read the log: a little is kept, for the terminals attached to it.
+        "none" => (1 << 20, 1),
+        _ => c.map_or((0, 1), |c| (c.log_size, c.log_files)),
+    };
+    // SAFETY: there is still only one thread, before any loader work.
+    unsafe {
+        std::env::set_var(crate::sandbox::VAR_TEE_ROTATE, format!("{max}:{files}"));
+        if std::env::var_os(crate::sandbox::VAR_TEE_LOG).is_none() {
+            std::env::set_var(crate::sandbox::VAR_TEE_LOG, log_path(&name));
+            std::env::set_var(crate::sandbox::VAR_TEE_QUIET, "1");
+        }
+    }
+}
+
 pub fn exists(name: &str) -> bool {
     dir(name).join("spec").is_file()
 }
@@ -258,7 +452,18 @@ pub fn start(name: &str, hide_console: bool) -> Result<Child, String> {
     st.remove("exit");
     write(dir(name).join("state"), &st);
     not_inheritable();
-    c.spawn().map_err(|e| format!("{name}: {e}"))
+    let mut child = c.spawn().map_err(|e| format!("{name}: {e}"))?;
+    // Back only when it shows as running (or is already over), so that `wait`, `exec` and `stop`
+    // right after `run -d` find it.
+    let begin = std::time::Instant::now();
+    while running(name).is_none()
+        && !read(name).contains_key("finished")
+        && matches!(child.try_wait(), Ok(None))
+        && begin.elapsed() < std::time::Duration::from_secs(30)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(child)
 }
 
 /// Detached services must not keep the caller's pipes open (its `output()` would wait for them).

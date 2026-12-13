@@ -138,7 +138,7 @@ pub fn container_event(name: &str, action: &str) {
 
 /// Seconds (optionally fractional) since 1970 from `--since`/`--until`: a timestamp, an RFC 3339
 /// time or a duration (`10m`, `1h30m`) counted back from now.
-fn when(s: &str) -> Option<f64> {
+pub fn when(s: &str) -> Option<f64> {
     if let Ok(v) = s.parse::<f64>() {
         return Some(v);
     }

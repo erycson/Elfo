@@ -17,6 +17,8 @@ pub struct Health {
     pub interval: Duration,
     pub time: Duration,
     pub start: Duration,
+    /// Time between checks during the start period, until the first success.
+    pub start_interval: Duration,
     pub attempts: u32,
 }
 
@@ -28,6 +30,7 @@ impl Health {
             interval: Duration::from_secs(30),
             time: Duration::from_secs(30),
             start: Duration::ZERO,
+            start_interval: Duration::from_secs(5),
             attempts: 3,
         }
     }
@@ -232,7 +235,12 @@ fn monitor(s: &Health, envp: &[String], kill: bool) {
     let mut healthy = false;
     crate::status::write_health("starting", 0, 0);
     loop {
-        std::thread::sleep(s.interval);
+        let starting = !healthy && begin.elapsed() < s.start;
+        std::thread::sleep(if starting {
+            s.start_interval
+        } else {
+            s.interval
+        });
         let (ok, code) = run_check(s, envp);
         if ok {
             failures = 0;

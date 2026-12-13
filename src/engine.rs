@@ -128,6 +128,13 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     // SAFETY: still a single thread (the name is what anonymous volumes hang from).
     unsafe { std::env::set_var("ELFO_NAME", &name) };
     crate::compose::parse(&text)?;
+    if !r.cidfile.is_empty() && std::path::Path::new(&r.cidfile).exists() {
+        return Err(format!(
+            "container ID file found, make sure the other container isn't running or delete {}",
+            r.cidfile
+        ));
+    }
+    fetch_image(&r.image, &r.pull)?;
     c::create(&name, "", "", "", &r.image, r.rm)?;
     if !r.networks.is_empty() {
         let list: Vec<serde_json::Value> = r
@@ -150,7 +157,46 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     std::fs::write(&file, text).map_err(|e| e.to_string())?;
     c::set_spec(&name, "file", &file.to_string_lossy());
     c::set(&name, "command", &shown_command(&r.image, args));
+    if !r.cidfile.is_empty() {
+        let id = c::read(&name).get("id").cloned().unwrap_or_default();
+        std::fs::write(&r.cidfile, id)
+            .map_err(|e| format!("failed to create the container ID file: {e}"))?;
+    }
     Ok((name, r.detach))
+}
+
+/// `--pull`: an image that is a name and is not here is downloaded first, as Docker does.
+fn fetch_image(image: &str, policy: &str) -> Result<(), String> {
+    let here = crate::images::resolve(image).is_ok();
+    // A file or folder given in place of an image name is used as it is.
+    if std::path::Path::new(image).exists() || (here && policy != "always") {
+        return Ok(());
+    }
+    if policy == "never" {
+        return Err(format!("No such image: {image}"));
+    }
+    if !here {
+        let (repo, tag) = crate::images::split_name(image);
+        eprintln!("Unable to find image '{repo}:{tag}' locally");
+    }
+    crate::registry::pull(image, crate::registry::Show::Run).map(|_| ())
+}
+
+/// `--detach-keys`: a list of keys, `a`-`z` or `ctrl-` and a character.
+pub fn check_detach_keys(keys: &str) -> Result<(), String> {
+    for k in keys.split(',') {
+        let ctrl = k.strip_prefix("ctrl-").is_some_and(|c| {
+            c.len() == 1
+                && c.chars()
+                    .all(|c| c.is_ascii_lowercase() || "@^[\\]_".contains(c))
+        });
+        if k.chars().count() != 1 && !ctrl {
+            return Err(format!(
+                "invalid detach keys ({keys}): Unknown character: '{k}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The `COMMAND` column of `ps`: entrypoint and command, those of the run over the image's.
@@ -287,7 +333,7 @@ pub fn follow(name: &str, proxy: bool) -> i32 {
     catch_ctrl_c();
     let mut off = 0u64;
     loop {
-        print_log(name, &mut off, false);
+        print_log(name, &mut off, false, Window::default());
         if proxy
             && interrupted()
             && let Some(pid) = c::running(name)
@@ -299,7 +345,7 @@ pub fn follow(name: &str, proxy: bool) -> i32 {
             return 130;
         }
         if c::running(name).is_none() {
-            print_log(name, &mut off, false);
+            print_log(name, &mut off, false, Window::default());
             return c::read(name)
                 .get("exit")
                 .and_then(|e| e.parse().ok())
@@ -929,6 +975,16 @@ pub fn iso8601(t: u64) -> String {
 }
 
 /// Docker-shaped JSON for `inspect`.
+/// `HostConfig.LogConfig` of `inspect`.
+fn log_config(name: &str) -> serde_json::Value {
+    let text = std::fs::read_to_string(c::dir(name).join("compose.json")).unwrap_or_default();
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let logging = &doc["services"]["app"]["logging"];
+    let driver = logging["driver"].as_str().unwrap_or("json-file");
+    let options = logging["options"].as_object().cloned().unwrap_or_default();
+    serde_json::json!({"Type": driver, "Config": options})
+}
+
 pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
     let rec = c::resolve(name);
     let (cname, st) = match &rec {
@@ -1003,6 +1059,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         "RestartPolicy": {"Name": reg.get("restart").cloned().unwrap_or_else(|| "no".into())},
         "AutoRemove": spec.get("rm").is_some_and(|r| r == "1"),
         "PortBindings": bindings,
+        "LogConfig": log_config(name),
     });
     if let (Some(h), Some(r)) = (
         host.as_object_mut(),
@@ -1166,34 +1223,52 @@ pub fn template_value(t: &str, v: &serde_json::Value) -> String {
     crate::template::render(t, v).unwrap_or_else(|e| e.to_string())
 }
 
-pub fn print_log(name: &str, offset: &mut u64, stamps: bool) {
-    let Ok(mut f) = File::open(c::log_path(name)) else {
-        return;
-    };
-    if f.seek(SeekFrom::Start(*offset)).is_err() {
-        return;
+/// The `--since`/`--until` window of `logs`, in seconds since 1970.
+#[derive(Clone, Copy, Default)]
+pub struct Window {
+    since: Option<f64>,
+    until: Option<f64>,
+}
+
+impl Window {
+    pub fn parse(since: Option<&str>, until: Option<&str>) -> Result<Window, String> {
+        let at = |v: Option<&str>| match v {
+            None => Ok(None),
+            Some(s) => crate::resources::when(s)
+                .map(Some)
+                .ok_or_else(|| format!("failed to parse {s} as time")),
+        };
+        Ok(Window {
+            since: at(since)?,
+            until: at(until)?,
+        })
     }
-    let mut data = Vec::new();
-    if f.read_to_end(&mut data).is_err() {
-        return;
+
+    /// The text of a line of the log, with its time if asked; `None` if it is outside.
+    pub fn line(&self, at: Option<u64>, text: &str, stamps: bool) -> Option<String> {
+        let at = at.unwrap_or_else(|| c::now() * 1_000_000_000);
+        let secs = at as f64 / 1e9;
+        if self.since.is_some_and(|s| secs < s) || self.until.is_some_and(|u| secs > u) {
+            return None;
+        }
+        if !stamps {
+            return Some(text.to_string());
+        }
+        let whole = iso8601(at / 1_000_000_000);
+        let whole = whole.trim_end_matches('Z');
+        Some(format!("{whole}.{:09}Z {text}", at % 1_000_000_000))
     }
-    let end = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+}
+
+pub fn print_log(name: &str, offset: &mut u64, stamps: bool, window: Window) {
     let stdout = std::io::stdout();
     let mut o = stdout.lock();
-    let now = if stamps {
-        iso8601(c::now())
-    } else {
-        String::new()
-    };
-    for line in String::from_utf8_lossy(&data[..end]).lines() {
-        let _ = if stamps {
-            writeln!(o, "{now} {line}")
-        } else {
-            writeln!(o, "{line}")
-        };
+    for (at, text) in c::log_after(name, offset) {
+        if let Some(line) = window.line(at, &text, stamps) {
+            let _ = writeln!(o, "{line}");
+        }
     }
     let _ = o.flush();
-    *offset += end as u64;
 }
 
 pub fn logs(args: &[String]) -> i32 {
@@ -1221,27 +1296,30 @@ pub fn logs(args: &[String]) -> i32 {
         Ok(n) => n,
         Err(e) => return fail(e),
     };
+    if c::read(&name).get("logdriver").is_some_and(|d| d == "none") {
+        return fail(
+            "Error response from daemon: configured logging driver does not support reading",
+        );
+    }
     let stamps = has(&flags, &["-t", "--timestamps"]);
+    let window = match Window::parse(val(&flags, &["--since"]), val(&flags, &["--until"])) {
+        Ok(w) => w,
+        Err(e) => return fail(e),
+    };
     let mut off = 0u64;
     if let Some(t) = val(&flags, &["--tail", "-n"]).filter(|t| *t != "all") {
         let Ok(t) = t.parse::<usize>() else {
             return fail(format!("invalid --tail: {t}"));
         };
-        if let Ok(text) = std::fs::read_to_string(c::log_path(&name)) {
-            let lines: Vec<&str> = text.lines().collect();
-            for l in &lines[lines.len().saturating_sub(t)..] {
-                println!("{l}");
-            }
-            off = text.len() as u64;
-        }
+        off = c::log_tail(&name, t);
     }
     if !has(&flags, &["-f", "--follow"]) {
-        print_log(&name, &mut off, stamps);
+        print_log(&name, &mut off, stamps, window);
         return 0;
     }
     catch_ctrl_c();
     loop {
-        print_log(&name, &mut off, stamps);
+        print_log(&name, &mut off, stamps, window);
         if interrupted() || (c::running(&name).is_none() && !log_grew(&name, off)) {
             return 0;
         }
@@ -1250,7 +1328,8 @@ pub fn logs(args: &[String]) -> i32 {
 }
 
 fn log_grew(name: &str, off: u64) -> bool {
-    std::fs::metadata(c::log_path(name)).is_ok_and(|m| m.len() > off)
+    let (base, data) = c::log_contents(name);
+    base + data.len() as u64 > off
 }
 
 pub fn port(args: &[String]) -> i32 {

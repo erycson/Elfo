@@ -211,11 +211,12 @@ pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
     let mut extra = String::new();
     if let Some(s) = &cfg.health {
         extra.push_str(&format!(
-            ",\"Healthcheck\":{{\"Test\":{},\"Interval\":{},\"Timeout\":{},\"StartPeriod\":{},\"Retries\":{}}}",
+            ",\"Healthcheck\":{{\"Test\":{},\"Interval\":{},\"Timeout\":{},\"StartPeriod\":{},\"StartInterval\":{},\"Retries\":{}}}",
             json::texts_list(&[vec!["CMD".to_string()], s.test.clone()].concat()),
             s.interval.as_nanos(),
             s.time.as_nanos(),
             s.start.as_nanos(),
+            s.start_interval.as_nanos(),
             s.attempts
         ));
     }
@@ -459,6 +460,7 @@ fn image_health(c: &J) -> Option<crate::health::Health> {
     };
     s.interval = ns("Interval", s.interval);
     s.time = ns("Timeout", s.time);
+    s.start_interval = ns("StartInterval", s.start_interval);
     s.start = h
         .get("StartPeriod")
         .and_then(J::number)
@@ -720,6 +722,9 @@ pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
             }
             if m.tuned[3] {
                 h.attempts = t.attempts;
+            }
+            if m.tuned[4] {
+                h.start_interval = t.start_interval;
             }
         }
     }

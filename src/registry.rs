@@ -674,17 +674,26 @@ pub enum Show {
     All,
     Quiet,
     Nothing,
+    /// The pull `run` makes of an image it does not have: the same lines, on the error output.
+    Run,
 }
 
 pub fn pull(name: &str, show: Show) -> Result<String, String> {
     let r = reference(name)?;
+    let tell = |line: String| {
+        if show == Show::Run {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
     let mut c = Client::new(&r.registry, &r.repo, "pull");
     let mut resp = c.get(&format!("manifests/{}", r.tag), KINDS)?;
     let (mut m, mut raw) = (json(&resp.body)?, resp.body.clone());
     // What the registry calls the image (the index, if there is one): the `Digest:` line.
     let top = format!("sha256:{}", sha256::hex(&resp.body));
-    if show == Show::All {
-        println!("{}: Pulling from {}", r.tag, r.repo);
+    if matches!(show, Show::All | Show::Run) {
+        tell(format!("{}: Pulling from {}", r.tag, r.repo));
     }
     // Index (multi-architecture): descends to the linux/amd64 manifest.
     if let Some(list) = m["manifests"].as_array() {
@@ -722,8 +731,8 @@ pub fn pull(name: &str, show: Show) -> Result<String, String> {
             .ok_or("layer without digest")?
             .to_string();
         let blob = low(&mut c, &d)?;
-        if show == Show::All {
-            println!("{}: Pull complete", &d[7..19.min(d.len())]);
+        if matches!(show, Show::All | Show::Run) {
+            tell(format!("{}: Pull complete", &d[7..19.min(d.len())]));
         }
         layers.push((d.clone(), blob));
     }
@@ -774,19 +783,21 @@ pub fn pull(name: &str, show: Show) -> Result<String, String> {
     };
     if show == Show::Quiet {
         println!("{shown}");
-    } else if show == Show::All {
+    } else if matches!(show, Show::All | Show::Run) {
         let typed = if name.contains(':') || name.contains('@') {
             name.to_string()
         } else {
             format!("{name}:{}", r.tag)
         };
-        println!("Digest: {top}");
+        tell(format!("Digest: {top}"));
         if same {
-            println!("Status: Image is up to date for {typed}");
+            tell(format!("Status: Image is up to date for {typed}"));
         } else {
-            println!("Status: Downloaded newer image for {typed}");
+            tell(format!("Status: Downloaded newer image for {typed}"));
         }
-        println!("{shown}");
+        if show == Show::All {
+            println!("{shown}");
+        }
     }
     Ok(full)
 }

@@ -16,6 +16,10 @@ pub struct Request {
     /// Top-level `networks` the service uses (declared by `network create`).
     pub networks: Vec<String>,
     pub aliases: Vec<String>,
+    /// `--pull`: `always`, `missing` (the default) or `never`.
+    pub pull: String,
+    /// `--cidfile`.
+    pub cidfile: String,
 }
 
 fn absolute(p: &str) -> String {
@@ -88,6 +92,7 @@ struct HealthFlags {
     timeout: Option<String>,
     retries: Option<String>,
     start: Option<String>,
+    start_interval: Option<String>,
     off: bool,
 }
 
@@ -102,6 +107,9 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
     let mut svc = Map::new();
     let mut name = String::new();
     let (mut detach, mut rm) = (false, false);
+    let (mut pull, mut cidfile) = (String::from("missing"), String::new());
+    let mut log_driver = String::new();
+    let mut log_opts = Map::new();
     let mut networks: Vec<String> = Vec::new();
     let mut aliases: Vec<String> = Vec::new();
     let mut health = HealthFlags {
@@ -110,6 +118,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
         timeout: None,
         retries: None,
         start: None,
+        start_interval: None,
         off: false,
     };
     let warnings: Vec<String> = Vec::new();
@@ -256,9 +265,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
             "--health-timeout" => health.timeout = Some(value(&mut inline)?),
             "--health-retries" => health.retries = Some(value(&mut inline)?),
             "--health-start-period" => health.start = Some(value(&mut inline)?),
-            "--health-start-interval" => {
-                value(&mut inline)?;
-            }
+            "--health-start-interval" => health.start_interval = Some(value(&mut inline)?),
             "-m" | "--memory" => {
                 svc.insert("mem_limit".into(), json!(value(&mut inline)?));
             }
@@ -440,12 +447,23 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
             "--group-add" => push(&mut svc, "group_add", json!(value(&mut inline)?)),
             "--sysctl" => push(&mut svc, "sysctls", json!(value(&mut inline)?)),
             "--link" => push(&mut svc, "links", json!(value(&mut inline)?)),
-            "--pull"
-            | "--log-driver"
-            | "--log-opt"
-            | "--detach-keys"
-            | "--cidfile"
-            | "--volumes-from-ignored" => {
+            "--pull" => {
+                pull = value(&mut inline)?;
+                if !matches!(pull.as_str(), "always" | "missing" | "never") {
+                    return Err(format!(
+                        "invalid pull option: '{pull}': must be one of \"always\", \"missing\" or \"never\""
+                    ));
+                }
+            }
+            "--log-driver" => log_driver = value(&mut inline)?,
+            "--log-opt" => {
+                let o = value(&mut inline)?;
+                let (k, v) = o.split_once('=').unwrap_or((&o, ""));
+                log_opts.insert(k.to_string(), json!(v));
+            }
+            "--cidfile" => cidfile = value(&mut inline)?,
+            "--detach-keys" => crate::engine::check_detach_keys(&value(&mut inline)?)?,
+            "--volumes-from-ignored" => {
                 value(&mut inline)?;
             }
             "--volumes-from" => push(&mut svc, "volumes_from", json!(value(&mut inline)?)),
@@ -471,6 +489,7 @@ user specified IP address is supported on user defined networks only"
         || health.retries.is_some()
         || health.timeout.is_some()
         || health.start.is_some()
+        || health.start_interval.is_some()
     {
         let mut h = Map::new();
         if let Some(c) = health.cmd {
@@ -481,12 +500,23 @@ user specified IP address is supported on user defined networks only"
             ("timeout", health.timeout),
             ("retries", health.retries),
             ("start_period", health.start),
+            ("start_interval", health.start_interval),
         ] {
             if let Some(v) = v {
                 h.insert(k.into(), json!(v));
             }
         }
         svc.insert("healthcheck".into(), Value::Object(h));
+    }
+    if !log_driver.is_empty() || !log_opts.is_empty() {
+        let mut l = Map::new();
+        if !log_driver.is_empty() {
+            l.insert("driver".into(), json!(log_driver));
+        }
+        if !log_opts.is_empty() {
+            l.insert("options".into(), Value::Object(log_opts));
+        }
+        svc.insert("logging".into(), Value::Object(l));
     }
     svc.insert("image".into(), json!(image));
     if i < args.len() {
@@ -503,6 +533,8 @@ user specified IP address is supported on user defined networks only"
         service: Value::Object(svc),
         networks,
         aliases,
+        pull,
+        cidfile,
     })
 }
 

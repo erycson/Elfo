@@ -1,0 +1,180 @@
+//! `run` flags about the image, the id file and the log, as Docker treats them.
+
+mod common;
+use common::{describe, fixture};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn elfo(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_loader"))
+        .args(args)
+        .env("ELFO_HOME", home)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the loader")
+}
+
+fn ok(home: &Path, args: &[&str]) -> String {
+    let o = elfo(home, args);
+    assert!(o.status.success(), "{args:?}: {}", describe(&o));
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+fn fails(home: &Path, args: &[&str], message: &str) {
+    let o = elfo(home, args);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && err.contains(message),
+        "{args:?}: {}",
+        describe(&o)
+    );
+}
+
+#[test]
+fn pull_cidfile_and_logging() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("elfo-run-flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+
+    // The image that is not here is looked for; `never` does not.
+    fails(
+        &home,
+        &["run", "--rm", "--pull", "never", "nada:1", "true"],
+        "No such image: nada:1",
+    );
+    fails(
+        &home,
+        &["run", "--rm", "localhost:1/nada:1", "true"],
+        "Unable to find image 'localhost:1/nada:1' locally",
+    );
+    fails(
+        &home,
+        &["run", "--rm", "--pull", "sometimes", "bb:1", "true"],
+        "invalid pull option",
+    );
+
+    let cid = root.join("cid");
+    let cid = cid.to_str().expect("utf8");
+    ok(
+        &home,
+        &["run", "--name", "c", "--cidfile", cid, "bb:1", "true"],
+    );
+    let id = std::fs::read_to_string(cid).expect("cidfile");
+    let ps = ok(&home, &["ps", "-a", "-q"]);
+    assert_eq!(ps.trim(), id);
+    fails(
+        &home,
+        &["run", "--cidfile", cid, "bb:1", "true"],
+        "container ID file found",
+    );
+
+    // Rotation: only the newest lines are kept, and `logs` reads the older file too.
+    let lines = "i=1; while [ $i -le 100 ]; do echo line$i; i=$((i+1)); done";
+    ok(
+        &home,
+        &[
+            "run",
+            "--name",
+            "r",
+            "--log-opt",
+            "max-size=100b",
+            "--log-opt",
+            "max-file=2",
+            "bb:1",
+            "sh",
+            "-c",
+            lines,
+        ],
+    );
+    let log = ok(&home, &["logs", "r"]);
+    let kept: Vec<&str> = log.lines().collect();
+    assert!((12..25).contains(&kept.len()), "{log}");
+    assert_eq!(kept.last(), Some(&"line100"), "{log}");
+    let stamped = ok(&home, &["logs", "-t", "--tail", "1", "r"]);
+    assert!(stamped.trim_end().ends_with("Z line100"), "{stamped}");
+    assert_eq!(ok(&home, &["logs", "--until", "1h", "r"]), "");
+    assert_eq!(
+        ok(
+            &home,
+            &["inspect", "-f", "{{.HostConfig.LogConfig.Type}}", "r"]
+        )
+        .trim(),
+        "json-file"
+    );
+
+    // Detached, and without a log to read.
+    ok(&home, &["run", "-d", "--name", "d", "bb:1", "echo", "um"]);
+    ok(&home, &["wait", "d"]);
+    assert_eq!(ok(&home, &["logs", "d"]).trim(), "um");
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "n",
+            "--log-driver",
+            "none",
+            "bb:1",
+            "echo",
+            "um",
+        ],
+    );
+    ok(&home, &["wait", "n"]);
+    fails(
+        &home,
+        &["logs", "n"],
+        "configured logging driver does not support reading",
+    );
+    fails(
+        &home,
+        &["run", "--rm", "--log-opt", "foo=1", "bb:1", "true"],
+        "unknown log opt 'foo' for json-file log driver",
+    );
+    fails(
+        &home,
+        &["run", "--rm", "--log-driver", "nada", "bb:1", "true"],
+        "error looking up logging plugin nada",
+    );
+    // During the start period the check runs every `--health-start-interval`.
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "h",
+            "--health-cmd",
+            "true",
+            "--health-interval",
+            "10m",
+            "--health-start-period",
+            "1m",
+            "--health-start-interval",
+            "100ms",
+            "bb:1",
+            "sleep",
+            "30",
+        ],
+    );
+    let status = || ok(&home, &["inspect", "-f", "{{.State.Health.Status}}", "h"]);
+    let begin = std::time::Instant::now();
+    while status().trim() != "healthy" && begin.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(status().trim(), "healthy");
+    ok(&home, &["rm", "-f", "h"]);
+    let _ = std::fs::remove_dir_all(&root);
+}

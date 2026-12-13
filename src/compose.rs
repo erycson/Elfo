@@ -116,7 +116,7 @@ pub struct Manifest {
     pub health_off: bool,
     /// `healthcheck` without `test` (`run --health-interval`): adjusts the image's own check.
     pub health_tune: Option<crate::health::Health>,
-    pub tuned: [bool; 4],
+    pub tuned: [bool; 5],
     pub restart: crate::health::Restart,
     /// `env_file` entries: (path, required). The files are read by the caller, which knows the folder.
     pub env_files: Vec<(String, bool)>,
@@ -153,6 +153,9 @@ pub struct Manifest {
     pub share_network: String,
     /// `logging.driver` (empty: the default).
     pub logging: String,
+    /// `max-size` and `max-file` of the log (size 0: never rotated).
+    pub log_size: u64,
+    pub log_files: u32,
     pub pull_policy: String,
     /// `depends_on`: (service, condition, required).
     pub depends_on: Vec<(String, Condition, bool)>,
@@ -700,13 +703,63 @@ fn depends_of(v: &Value) -> Result<Vec<(String, Condition, bool)>, String> {
     }
 }
 
+/// Drivers Docker has that send the log elsewhere.
+const REMOTE_LOG_DRIVERS: [&str; 8] = [
+    "syslog", "journald", "gelf", "fluentd", "awslogs", "splunk", "etwlogs", "gcplogs",
+];
+
+/// `logging.driver` and `logging.options`, with the daemon's messages.
+fn log_options(r: &mut Manifest, options: &[(String, String)]) -> Result<(), String> {
+    let driver = r.logging.clone();
+    match driver.as_str() {
+        "" | "json-file" | "local" => {}
+        "none" if options.is_empty() => return Ok(()),
+        "none" => return Err("invalid logging opts for driver none".to_string()),
+        d if REMOTE_LOG_DRIVERS.contains(&d) => {
+            r.warnings.push(format!(
+                "`logging.driver: {d}` is not available in Elfo: json-file is used"
+            ));
+            r.logging.clear();
+            return Ok(());
+        }
+        d => {
+            return Err(format!(
+                "error looking up logging plugin {d}: plugin \"{d}\" not found"
+            ));
+        }
+    }
+    let local = driver == "local";
+    (r.log_size, r.log_files) = if local { (20_000_000, 5) } else { (0, 1) };
+    for (k, v) in options {
+        match k.as_str() {
+            "max-size" => r.log_size = size(v).map_err(|_| format!("invalid size: '{v}'"))?,
+            "max-file" => {
+                r.log_files = v
+                    .parse()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or("max-file cannot be less than 1")?;
+            }
+            "compress" | "mode" | "max-buffer-size" => {}
+            "labels" | "labels-regex" | "env" | "env-regex" | "tag" if !local => {}
+            other => {
+                return Err(format!(
+                    "unknown log opt '{other}' for {} log driver",
+                    if local { "local" } else { "json-file" }
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The service's `healthcheck`.
 fn health_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
     use crate::health::{Health, duration};
     let m = v.map().ok_or("healthcheck: expected a map")?;
     let mut s = Health::new(Vec::new());
     let mut test = None;
-    let mut tuned = [false; 4];
+    let mut tuned = [false; 5];
     for (k, val) in m {
         let t = |location: &str| scalar(val, location).map(str::to_string);
         match k.as_str() {
@@ -734,7 +787,12 @@ fn health_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
                 tuned[2] = true;
             }
             "start_interval" => {
-                duration(&t("healthcheck.start_interval")?)?;
+                let d = duration(&t("healthcheck.start_interval")?)?;
+                // Zero keeps the default, as in Docker.
+                if !d.is_zero() {
+                    s.start_interval = d;
+                    tuned[4] = true;
+                }
             }
             "retries" => {
                 s.attempts = t("healthcheck.retries")?
@@ -1504,20 +1562,19 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "develop" => develop_of(v, &mut r)?,
             "dns_opt" => r.dns_opt = strings_of(v, k)?,
             "logging" => {
+                let mut options: Vec<(String, String)> = Vec::new();
                 for (key, val) in v.map().ok_or("logging: expected a map")? {
                     match key.as_str() {
                         "driver" => r.logging = scalar(val, "logging.driver")?.to_string(),
-                        "options" => {}
+                        "options" => {
+                            for (name, o) in val.map().ok_or("logging.options: expected a map")? {
+                                options.push((name.clone(), scalar_or_empty(o).to_string()));
+                            }
+                        }
                         other => return Err(format!("logging: unsupported key: {other}")),
                     }
                 }
-                if !matches!(r.logging.as_str(), "" | "json-file" | "local" | "none") {
-                    r.warnings.push(format!(
-                        "`logging.driver: {}` is not available in Elfo: json-file is used",
-                        r.logging
-                    ));
-                    r.logging.clear();
-                }
+                log_options(&mut r, &options)?;
             }
             "platform" => {
                 let t = scalar(v, k)?;

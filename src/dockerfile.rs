@@ -296,9 +296,7 @@ fn healthcheck(rest: &str, shell: &[String]) -> Result<Option<crate::health::Hea
             "interval" => s.interval = duration(v)?,
             "timeout" => s.time = duration(v)?,
             "start-period" => s.start = duration(v)?,
-            "start-interval" => {
-                duration(v)?;
-            }
+            "start-interval" => s.start_interval = duration(v)?,
             "retries" => s.attempts = v.parse().map_err(|_| "HEALTHCHECK: invalid --retries")?,
             _ => return Err(format!("HEALTHCHECK: unknown option: --{k}")),
         }

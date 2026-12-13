@@ -389,6 +389,7 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     if let Some(c) = compose.as_mut() {
         fix_ports(&e, c)?;
     }
+    containers::prepare_log(compose.as_ref());
     if status::current_id().is_none() {
         let image = e
             .image
