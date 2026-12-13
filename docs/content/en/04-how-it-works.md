@@ -60,7 +60,7 @@ Only bytes on instruction boundaries are changed. Executable code is a private c
 
 ### Thread-local storage
 
-Linux programs address thread-local data through the `fs` segment. Windows reserves `fs`/`gs` for its own use, so Elfo handles it in software. Absolute `fs:[disp]` accesses are rewritten to read the guest's fs base from the thread's TEB (the ArbitraryUserPointer field) so each thread has its own value. Other forms stay as `int3` and are emulated by the VEH (`fsemu.rs`, with integer ALU operations in `alu.rs`).
+Linux programs address thread-local data through the `fs` segment. Windows reserves `fs`/`gs` for its own use, so Elfo handles it in software. Accesses such as `fs:[disp]` or `fs:[reg+disp]` are rewritten to read the guest's fs base from the thread's TEB (the ArbitraryUserPointer field) so each thread has its own value. When an instruction is shorter than the 5 bytes of the jump, the simple ones after it go into the stub too. What is left (a branch in the way, stack instructions) stays as `int3` and are emulated by the VEH (`fsemu.rs`, with integer ALU operations in `alu.rs`).
 
 ## Memory model
 

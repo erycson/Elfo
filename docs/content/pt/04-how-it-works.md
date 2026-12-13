@@ -60,7 +60,7 @@ Somente bytes em limites de instrução são alterados. O código executável é
 
 ### Armazenamento local de thread
 
-Programas Linux endereçam dados locais de thread por meio do segmento `fs`. O Windows reserva `fs`/`gs` para uso próprio, então o Elfo trata isso em software. Acessos absolutos `fs:[disp]` são reescritos para ler a base fs do convidado a partir do TEB da thread (o campo ArbitraryUserPointer), de modo que cada thread tenha seu próprio valor. As demais formas permanecem como `int3` e são emuladas pelo VEH (`fsemu.rs`, com operações aritméticas inteiras em `alu.rs`).
+Programas Linux endereçam dados locais de thread por meio do segmento `fs`. O Windows reserva `fs`/`gs` para uso próprio, então o Elfo trata isso em software. Acessos como `fs:[disp]` ou `fs:[reg+disp]` são reescritos para ler a base fs do convidado a partir do TEB da thread (o campo ArbitraryUserPointer), de modo que cada thread tenha seu próprio valor. Quando a instrução é menor que os 5 bytes do salto, as instruções simples seguintes vão junto para o stub. O que sobra (um desvio no meio, instruções de pilha) permanece como `int3` e são emuladas pelo VEH (`fsemu.rs`, com operações aritméticas inteiras em `alu.rs`).
 
 ## Modelo de memória
 

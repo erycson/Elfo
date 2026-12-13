@@ -60,7 +60,7 @@ Solo se modifican los bytes en límites de instrucción. El código ejecutable e
 
 ### Almacenamiento local de hilo
 
-Los programas de Linux acceden a los datos locales de hilo mediante el segmento `fs`. Windows reserva `fs`/`gs` para su propio uso, así que Elfo lo resuelve por software. Los accesos absolutos `fs:[disp]` se reescriben para leer la base fs del invitado desde el TEB del hilo (el campo ArbitraryUserPointer), de modo que cada hilo tenga su propio valor. Las demás formas se dejan como `int3` y el VEH las emula (`fsemu.rs`, con operaciones ALU enteras en `alu.rs`).
+Los programas de Linux acceden a los datos locales de hilo mediante el segmento `fs`. Windows reserva `fs`/`gs` para su propio uso, así que Elfo lo resuelve por software. Los accesos como `fs:[disp]` o `fs:[reg+disp]` se reescriben para leer la base fs del invitado desde el TEB del hilo (el campo ArbitraryUserPointer), de modo que cada hilo tenga su propio valor. Cuando la instrucción es más corta que los 5 bytes del salto, las instrucciones simples siguientes van también al stub. Lo que queda (un salto en medio, instrucciones de pila) se deja como `int3` y el VEH las emula (`fsemu.rs`, con operaciones ALU enteras en `alu.rs`).
 
 ## Modelo de memoria
 

@@ -60,7 +60,7 @@ body.menu{overflow:hidden}body.menu .scrim{display:block}body.menu .drawer{trans
 .app{padding:18px;border:1px solid var(--line);border-radius:8px;background:#fff;box-shadow:0 1px 3px #0f172a0f}
 .app h3{display:flex;justify-content:space-between;gap:8px;align-items:center;margin:0 0 4px;font-size:16px}
 .tag{padding:1px 8px;border:1px solid var(--line);border-radius:999px;background:var(--soft);color:var(--mut);font:500 11.5px var(--mono);white-space:nowrap}
-.app p{margin:0 0 10px;font-size:13.5px;line-height:1.55}.app code{display:block;overflow:auto;white-space:nowrap;padding:6px 9px;font-size:12px}
+.app p{margin:0 0 10px;font-size:13.5px;line-height:1.55}.app code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;padding:6px 9px;font-size:12px}
 .benches{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
 .bench{padding:22px;border:1px solid var(--line);border-radius:8px;background:#fff;box-shadow:0 1px 3px #0f172a0f}
 .bench h3{margin:0;font-size:16px}.bench p{margin:2px 0 16px;font-size:13px;color:var(--mut)}

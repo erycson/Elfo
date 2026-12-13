@@ -60,7 +60,7 @@ x86-64 Linux 程序通过 `syscall` 指令（字节 `0F 05`）调用内核。Win
 
 ### 线程局部存储
 
-Linux 程序通过 `fs` 段访问线程局部数据。Windows 把 `fs`/`gs` 留作自用，因此 Elfo 用软件方式处理。绝对的 `fs:[disp]` 访问被重写为从线程的 TEB（ArbitraryUserPointer 字段）读取 guest 的 fs base，这样每个线程都有自己的值。其他形式保持为 `int3`，由 VEH 模拟（`fsemu.rs`，整数 ALU 运算在 `alu.rs` 中）。
+Linux 程序通过 `fs` 段访问线程局部数据。Windows 把 `fs`/`gs` 留作自用，因此 Elfo 用软件方式处理。`fs:[disp]`、`fs:[reg+disp]` 这类访问被重写为从线程的 TEB（ArbitraryUserPointer 字段）读取 guest 的 fs base，这样每个线程都有自己的值。当指令短于跳转所需的 5 字节时，其后的简单指令一并放入 stub。其余情况（中间有分支、栈指令）保持为 `int3`，由 VEH 模拟（`fsemu.rs`，整数 ALU 运算在 `alu.rs` 中）。
 
 ## 内存模型
 

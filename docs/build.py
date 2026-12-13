@@ -190,13 +190,15 @@ def bench_section(lang, more):
     """Times measured on one PC (data.py); in every chart a shorter bar is better."""
     if not BENCHES:
         return ""
+    # Portuguese and Spanish write decimals with a comma.
+    local = (lambda t: t.replace(".", ",")) if lang in ("pt", "es") else str
     charts = []
     for bench in BENCHES:
         title, sub = bench["text"][lang]
         worst = max(value for _, value, _ in bench["rows"])
         rows = "".join(
             f'<div class="row{" us" if label.startswith("Elfo") else ""}"><span>{label}</span>'
-            f'<span class="track"><i style="width:{100 * value / worst:.1f}%"></i></span><em>{shown}</em></div>'
+            f'<span class="track"><i style="width:{100 * value / worst:.1f}%"></i></span><em>{local(shown)}</em></div>'
             for label, value, shown in bench["rows"])
         charts.append(f'<div class="bench"><h3>{title}</h3><p>{sub}</p>{rows}</div>')
     return (f'<section class="section" id="benchmarks"><div class="bar">{heading(*more["speed"])}'
