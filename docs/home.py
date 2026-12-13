@@ -5,10 +5,10 @@ The terminal block is real output of the commands it shows, run with a busybox i
 """
 
 NAV = {
-    "en": {"docs": "Docs", "arch": "Architecture", "compat": "Docker Compatibility", "install": "Install Docs"},
-    "pt": {"docs": "Docs", "arch": "Arquitetura", "compat": "Compatibilidade Docker", "install": "Instalação"},
-    "es": {"docs": "Docs", "arch": "Arquitectura", "compat": "Compatibilidad Docker", "install": "Instalación"},
-    "zh": {"docs": "文档", "arch": "架构", "compat": "Docker 兼容性", "install": "安装说明"},
+    "en": {"docs": "Docs", "arch": "Architecture", "bench": "Benchmarks", "compat": "Docker Compatibility", "install": "Install Docs"},
+    "pt": {"docs": "Docs", "arch": "Arquitetura", "bench": "Benchmarks", "compat": "Compatibilidade Docker", "install": "Instalação"},
+    "es": {"docs": "Docs", "arch": "Arquitectura", "bench": "Benchmarks", "compat": "Compatibilidad Docker", "install": "Instalación"},
+    "zh": {"docs": "文档", "arch": "架构", "bench": "性能测试", "compat": "Docker 兼容性", "install": "安装说明"},
 }
 
 HOME = {
@@ -108,10 +108,9 @@ Network shop_default  <i>Created</i>
 Container shop-api-1  <i>Started</i>
 Container shop-cache-1  <i>Started</i>
 
-<b>PS C:\&gt;</b> loader ps
-CONTAINER ID  IMAGE   STATUS        PORTS                   NAMES
-9827ba623178  alpine  Up 1 seconds  0.0.0.0:8080-&gt;8080/tcp  shop-api-1
-f5a5e3ca69fc  alpine  Up 1 seconds                          shop-cache-1"""
+<b>PS C:\&gt;</b> loader ps --format '{{.Names}}  {{.Image}}  {{.Ports}}'
+shop-api-1  alpine  0.0.0.0:8080-&gt;8080/tcp
+shop-cache-1  alpine"""
 
 LOGO = ('<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" '
         'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -127,3 +126,67 @@ ICONS = [
     '<rect x="15" y="16" width="7" height="6" rx="1"/><path d="M16.5 16v-1.5a2 2 0 0 1 4 0V16"/>',
     '<path d="M3 8h4V5h4v3h4v3H3zM3 14l9 4 9-4M3 18l9 4 9-4"/>',
 ]
+
+# Sections below the hero. Each item of "steps" is (title, text, command).
+MORE = {
+    "en": {
+        "run": ("What runs", "Real software, unmodified", "Official Linux images, run by Elfo on this machine. "
+                "Each command below was executed and answered."),
+        "speed": ("Benchmarks", "Measured, not promised", "Same binaries on both sides: Elfo on Windows and Docker on "
+                  "a WSL2 virtual machine, on the same PC."),
+        "start": ("How to start", "Three commands", [
+            ("Build", "Elfo is one Rust binary. No service, no driver, no virtual machine to turn on."),
+            ("Bring an image", "Pull from a registry or load what Docker saved."),
+            ("Run", "The same commands and Compose files you already use."),
+        ]),
+        "docker": ("Docker compatibility", "The workflow you already know",
+                   "Elfo follows Docker's behavior. What still differs is written down, with the reason.",
+                   "See what differs"),
+        "cta": ("Run your first container", "No virtual machine to install, configure or keep in memory."),
+        "foot": "Linux x86-64 containers on Windows, written in Rust.",
+    },
+    "pt": {
+        "run": ("O que roda", "Software de verdade, sem modificação", "Imagens Linux oficiais, executadas pelo Elfo "
+                "nesta máquina. Cada comando abaixo foi executado e respondeu."),
+        "speed": ("Benchmarks", "Medido, não prometido", "Os mesmos binários dos dois lados: Elfo no Windows e Docker "
+                  "numa máquina virtual WSL2, no mesmo PC."),
+        "start": ("Como começar", "Três comandos", [
+            ("Compile", "O Elfo é um único binário em Rust. Sem serviço, sem driver, sem máquina virtual para ligar."),
+            ("Traga uma imagem", "Baixe de um registro ou carregue o que o Docker salvou."),
+            ("Execute", "Os mesmos comandos e arquivos Compose que você já usa."),
+        ]),
+        "docker": ("Compatibilidade Docker", "O fluxo que você já conhece",
+                   "O Elfo segue o comportamento do Docker. O que ainda difere está escrito, com o motivo.",
+                   "Ver o que difere"),
+        "cta": ("Rode seu primeiro contêiner", "Sem máquina virtual para instalar, configurar ou manter na memória."),
+        "foot": "Contêineres Linux x86-64 no Windows, escrito em Rust.",
+    },
+    "es": {
+        "run": ("Qué se ejecuta", "Software real, sin modificar", "Imágenes Linux oficiales, ejecutadas por Elfo en "
+                "esta máquina. Cada comando de abajo se ejecutó y respondió."),
+        "speed": ("Benchmarks", "Medido, no prometido", "Los mismos binarios en ambos lados: Elfo en Windows y Docker "
+                  "en una máquina virtual WSL2, en el mismo PC."),
+        "start": ("Cómo empezar", "Tres comandos", [
+            ("Compile", "Elfo es un único binario en Rust. Sin servicio, sin controlador, sin máquina virtual."),
+            ("Traiga una imagen", "Descárguela de un registro o cargue lo que guardó Docker."),
+            ("Ejecute", "Los mismos comandos y archivos Compose que ya usa."),
+        ]),
+        "docker": ("Compatibilidad Docker", "El flujo que ya conoce",
+                   "Elfo sigue el comportamiento de Docker. Lo que aún difiere está escrito, con el motivo.",
+                   "Ver qué difiere"),
+        "cta": ("Ejecute su primer contenedor", "Sin máquina virtual que instalar, configurar o mantener en memoria."),
+        "foot": "Contenedores Linux x86-64 en Windows, escrito en Rust.",
+    },
+    "zh": {
+        "run": ("能运行什么", "真实软件，无需修改", "由 Elfo 在本机运行的官方 Linux 镜像。下面的每条命令都实际执行并得到了响应。"),
+        "speed": ("性能测试", "实测数据，不靠承诺", "两边使用相同的二进制文件：Windows 上的 Elfo 与 WSL2 虚拟机中的 Docker，在同一台电脑上。"),
+        "start": ("如何开始", "三条命令", [
+            ("编译", "Elfo 是一个 Rust 二进制文件。无需服务、驱动或虚拟机。"),
+            ("获取镜像", "从镜像仓库拉取，或加载 Docker 导出的文件。"),
+            ("运行", "沿用你现在的命令和 Compose 文件。"),
+        ]),
+        "docker": ("Docker 兼容性", "你熟悉的用法", "Elfo 遵循 Docker 的行为。仍然不同之处都写明了原因。", "查看差异"),
+        "cta": ("运行你的第一个容器", "无需安装、配置虚拟机，也不必让它常驻内存。"),
+        "foot": "Windows 上的 Linux x86-64 容器，用 Rust 编写。",
+    },
+}

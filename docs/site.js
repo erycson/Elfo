@@ -1,3 +1,18 @@
+// Side menu of narrow screens, and the language list of the header.
+(function () {
+  var burger = document.querySelector(".burger"), body = document.body;
+  var lang = document.querySelector(".lang");
+  function menu(open) {
+    body.classList.toggle("menu", open);
+    burger.setAttribute("aria-expanded", open);
+  }
+  burger.addEventListener("click", function () { menu(!body.classList.contains("menu")); });
+  document.querySelector(".scrim").addEventListener("click", function () { menu(false); });
+  document.querySelector(".drawer").addEventListener("click", function (e) { if (e.target.closest("a")) menu(false); });
+  document.addEventListener("click", function (e) { if (!lang.contains(e.target)) lang.open = false; });
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") { menu(false); lang.open = false; } });
+})();
+
 // Copy buttons of the landing page.
 document.querySelectorAll("[data-copy]").forEach(function (b) {
   b.addEventListener("click", function () {
