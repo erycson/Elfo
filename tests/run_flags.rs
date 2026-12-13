@@ -700,3 +700,84 @@ fn volume_case_and_cpus() {
     assert_eq!(out, "Cpus_allowed:\t1\nCpus_allowed_list:\t0\n");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The image files are read from the mapped image until they change; in a volume, neighbor files
+/// keep their own identity, and a rename over a freed name keeps owner and mode.
+#[test]
+fn image_files_volume_identity_and_exec_user() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("elfo-mapped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(ctx.join("text"), "abcdefgh\n").expect("write");
+    std::fs::write(
+        ctx.join("passwd"),
+        "root:x:0:0::/:/bin/sh\nu:x:999:999::/:/bin/sh\n",
+    )
+    .expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY text /text\nCOPY passwd /etc/passwd\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let run = |script: &str| {
+        ok(
+            &home,
+            &["run", "--rm", "-v", "/v", "bb:1", "/bin/sh", "-c", script],
+        )
+    };
+
+    // Read, partly overwritten (the rest stays), grown, and truncated; also from a child process.
+    let out = run(
+        "b=/bin/busybox; $b cat /text; echo -n XY | $b dd of=/text conv=notrunc 2>&-; \
+        ($b cat /text); $b truncate -s 4 /text; $b cat /text; echo; echo z >/text; $b cat /text",
+    );
+    assert_eq!(out, "abcdefgh\nXYcdefgh\nXYcd\nz\n");
+
+    let out = run(
+        "b=/bin/busybox; cd /v; for i in 1 2 3 4 5 6; do echo $i >f$i; done; \
+        $b stat -c %i f1 f2 f3 f4 f5 f6 | $b sort -u | $b wc -l; \
+        echo n >i; $b chown 999:999 i; echo m >s; $b chown 999:999 s; $b chmod 600 s; \
+        exec 6<i; $b rm i; $b mv s i; $b stat -c '%u:%g %a' i",
+    );
+    assert_eq!(out, "6\n999:999 600\n");
+
+    // `times` (the shell builtin) asks for the CPU time of the process.
+    assert!(run("times").starts_with("0m"));
+
+    // `exec` starts with the configured user, whatever the main process turned into.
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "who",
+            "bb:1",
+            "/bin/busybox",
+            "su",
+            "-s",
+            "/bin/sh",
+            "u",
+            "-c",
+            "exec /bin/busybox sleep 60",
+        ],
+    );
+    let out = ok(&home, &["exec", "who", "/bin/busybox", "id", "-u"]);
+    ok(&home, &["rm", "-f", "who"]);
+    assert_eq!(out, "0\n");
+
+    ok(&home, &["rmi", "-f", "bb:1"]);
+    let left = std::fs::read_dir(home.join("images"))
+        .expect("images")
+        .filter_map(Result::ok)
+        .any(|e| e.path().extension().is_some_and(|x| x == "flat"));
+    assert!(!left, "rmi leaves the unpacked image behind");
+    let _ = std::fs::remove_dir_all(&root);
+}

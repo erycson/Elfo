@@ -105,6 +105,9 @@ struct Node {
     target: Vector,
     /// `fcntl` seals (`F_SEAL_*`).
     seals: u32,
+    /// Where the content is while nothing changed or mapped it: in the image, mapped read-only at
+    /// the same address in every process of the tree. 0 = in the segments. `len` bytes long.
+    image: u64,
 }
 
 const SEAL_SEAL: u32 = 1;
@@ -611,6 +614,17 @@ impl RamNode {
                 return 0;
             }
             let n = buf.len().min((no.len - off) as usize);
+            if no.image != 0 {
+                // SAFETY: [off, off+n) is inside the image's bytes of this file (`set_image`).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (no.image + off) as *const u8,
+                        buf.as_mut_ptr(),
+                        n,
+                    )
+                };
+                return n;
+            }
             let mut done = 0usize;
             for (i, inside, take) in pieces(no.step, off, n as u64) {
                 let out = &mut buf[done..done + take as usize];
@@ -664,33 +678,62 @@ impl RamNode {
             {
                 return Err(-EPERM);
             }
-            if !data.is_empty() {
-                Self::reach(n, (end - 1) / n.step)?;
-                // All memory is obtained before writing: failure does not leave a half-done write.
-                for (i, inside, take) in pieces(n.step, off, data.len() as u64) {
-                    create_seg(n, i)?;
-                    // Commit in multiples of 64 KB (fewer calls); at the exact page when
-                    // mapped or at the start of the segment, so a small file is not charged 64 KB.
-                    let mapped = Arc::strong_count(&local(n, l, i)?.sec) > 1;
-                    let small = inside + take <= GRAN;
-                    let grain = if small || mapped { PAGE } else { GRAN };
-                    commit(n, l, i, (inside + take).next_multiple_of(grain).min(n.step))?;
-                }
-            }
-            let mut done = 0usize;
-            for (i, inside, take) in pieces(n.step, off, data.len() as u64) {
-                let src = &data[done..done + take as usize];
-                done += take as usize;
-                let v = local(n, l, i)?.view;
-                // SAFETY: [inside, inside+take) was committed above in the segment's view. `src`
-                // may be a mapping of the file itself, hence `copy`.
-                unsafe {
-                    std::ptr::copy(src.as_ptr(), (v + inside) as *mut u8, src.len());
-                }
-            }
-            n.len = n.len.max(end);
-            Ok(data.len())
+            Self::own(n, l)?;
+            Self::put(n, l, off, data)
         })
+    }
+
+    /// Makes the image's bytes the content of this new file, without copying them.
+    pub fn set_image(&self, data: &'static [u8]) {
+        if !data.is_empty() {
+            self.with(|n, _| {
+                n.image = data.as_ptr() as u64;
+                n.len = data.len() as u64;
+            });
+        }
+    }
+
+    /// Copies the content still in the image into the file's own memory, to change or map it.
+    fn own(n: &mut Node, l: &mut Vec<Option<Local>>) -> Result<(), i64> {
+        if n.image == 0 {
+            return Ok(());
+        }
+        // SAFETY: `set_image` got a slice of this length that lasts as long as the process.
+        let data = unsafe { std::slice::from_raw_parts(n.image as *const u8, n.len as usize) };
+        Self::put(n, l, 0, data)?;
+        n.image = 0;
+        Ok(())
+    }
+
+    /// The write itself, with the lock held.
+    fn put(n: &mut Node, l: &mut Vec<Option<Local>>, off: u64, data: &[u8]) -> Result<usize, i64> {
+        let end = off.checked_add(data.len() as u64).ok_or(-ENOMEM)?;
+        if !data.is_empty() {
+            Self::reach(n, (end - 1) / n.step)?;
+            // All memory is obtained before writing: failure does not leave a half-done write.
+            for (i, inside, take) in pieces(n.step, off, data.len() as u64) {
+                create_seg(n, i)?;
+                // Commit in multiples of 64 KB (fewer calls); at the exact page when
+                // mapped or at the start of the segment, so a small file is not charged 64 KB.
+                let mapped = Arc::strong_count(&local(n, l, i)?.sec) > 1;
+                let small = inside + take <= GRAN;
+                let grain = if small || mapped { PAGE } else { GRAN };
+                commit(n, l, i, (inside + take).next_multiple_of(grain).min(n.step))?;
+            }
+        }
+        let mut done = 0usize;
+        for (i, inside, take) in pieces(n.step, off, data.len() as u64) {
+            let src = &data[done..done + take as usize];
+            done += take as usize;
+            let v = local(n, l, i)?.view;
+            // SAFETY: [inside, inside+take) was committed above in the segment's view. `src`
+            // may be a mapping of the file itself, hence `copy`.
+            unsafe {
+                std::ptr::copy(src.as_ptr(), (v + inside) as *mut u8, src.len());
+            }
+        }
+        n.len = n.len.max(end);
+        Ok(data.len())
     }
 
     /// Sets the size: shrinks (returning the cut memory) or extends with zeros. As on
@@ -702,6 +745,11 @@ impl RamNode {
                 || new_len > n.len && n.seals & SEAL_GROW != 0
             {
                 return Err(-EPERM);
+            }
+            if new_len == 0 {
+                n.image = 0;
+            } else if new_len != n.len {
+                Self::own(n, l)?;
             }
             if new_len < n.len {
                 for i in (new_len / n.step) as usize..n.segs.len() {
@@ -737,6 +785,7 @@ impl RamNode {
     pub fn punch(&self, off: u64, n: u64) -> Result<(), i64> {
         self.meta.touched();
         self.with(|no, l| {
+            Self::own(no, l)?;
             let len = no.len;
             let end = off.saturating_add(n).min(len);
             if off >= end {
@@ -773,6 +822,7 @@ impl RamNode {
             if off >= n.len {
                 return Ok(None);
             }
+            Self::own(n, l)?;
             let (i, inside) = (off / n.step, off % n.step);
             Self::reach(n, i)?;
             let used = (n.len - i * n.step).min(n.step).next_multiple_of(PAGE);

@@ -380,6 +380,7 @@ pub fn rmi(args: &[String]) -> i32 {
             let p = store::image_path(t);
             let _ = fs::remove_file(meta_path(t));
             let _ = fs::remove_file(p.with_extension("name"));
+            let _ = fs::remove_file(p.with_extension("flat"));
             if let Err(e) = fs::remove_file(&p) {
                 code = fail(format!("{}: {e}", p.display()));
                 continue;
@@ -555,29 +556,31 @@ pub fn import(args: &[String]) -> i32 {
     } else {
         fs::read(src).map_err(|e| format!("{src}: {e}"))
     };
-    let result = raw.and_then(|b| image::decompress(&b)).and_then(|layer| {
-        tar::read(&layer).map_err(|e| format!("not a tar archive: {e}"))?;
-        let mut cfg = image::Config::default();
-        for (k, v) in &flags {
-            if matches!(k.as_str(), "-c" | "--change") {
-                apply_change(&mut cfg, v.as_deref().unwrap_or(""))?;
+    let result = raw
+        .and_then(|b| image::decompress(&b).map(std::borrow::Cow::into_owned))
+        .and_then(|layer| {
+            tar::read(&layer).map_err(|e| format!("not a tar archive: {e}"))?;
+            let mut cfg = image::Config::default();
+            for (k, v) in &flags {
+                if matches!(k.as_str(), "-c" | "--change") {
+                    apply_change(&mut cfg, v.as_deref().unwrap_or(""))?;
+                }
             }
-        }
-        cfg.history = vec![image::History {
-            created_by: "import".into(),
-            comment: val(&flags, &["-m", "--message"])
-                .unwrap_or("Imported from -")
-                .to_string(),
-            ..image::History::default()
-        }];
-        let name = ops
-            .get(1)
-            .cloned()
-            .unwrap_or_else(|| "import:latest".into());
-        let packed = image::pack(&layer, &cfg, Some(&store::name_full(&name)));
-        store::keep(&name, &packed)?;
-        Ok(image::read_bytes(&packed)?.id)
-    });
+            cfg.history = vec![image::History {
+                created_by: "import".into(),
+                comment: val(&flags, &["-m", "--message"])
+                    .unwrap_or("Imported from -")
+                    .to_string(),
+                ..image::History::default()
+            }];
+            let name = ops
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "import:latest".into());
+            let packed = image::pack(&layer, &cfg, Some(&store::name_full(&name)));
+            store::keep(&name, &packed)?;
+            Ok(image::read_bytes(&packed)?.id)
+        });
     match result {
         Ok(id) => {
             println!("sha256:{id}");
@@ -676,9 +679,7 @@ pub fn history(args: &[String]) -> i32 {
 /// Docker-shaped JSON of an image.
 /// What the stored image says about how to run it.
 pub fn config(arg: &str) -> Result<image::Config, String> {
-    let full = resolve(arg)?;
-    let bytes = fs::read(store::image_path(&full)).map_err(|e| e.to_string())?;
-    Ok(image::read_bytes(&bytes)?.config)
+    image::config_at(&store::image_path(&resolve(arg)?))
 }
 
 pub fn inspect_json(arg: &str) -> Result<Value, String> {
@@ -803,6 +804,7 @@ pub fn prune(args: &[String]) -> i32 {
                 .count();
             let _ = fs::remove_file(meta_path(&n));
             let _ = fs::remove_file(p.with_extension("name"));
+            let _ = fs::remove_file(p.with_extension("flat"));
             if fs::remove_file(&p).is_ok() {
                 println!("Untagged: {n}");
                 if siblings == 1 {

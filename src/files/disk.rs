@@ -106,11 +106,11 @@ fn time(t: i64) -> Time {
 
 /// `stat` of an already-open file, in a single kernel query.
 pub fn stat_handle(f: &File) -> io::Result<Stat> {
-    read_stat(f).map(|(s, _, _)| s)
+    read_stat(f).map(|(s, _)| s)
 }
 
-/// The `stat` with the NTFS identity (`FileId` and creation time) that keys the permissions.
-fn read_stat(f: &File) -> io::Result<(Stat, u64, i64)> {
+/// The `stat` with the NTFS identity (`FileId`) that keys the permissions.
+fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
     let mut s = StatLx::default();
     // SAFETY: the structure is only integers.
     let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
@@ -145,7 +145,7 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64, i64)> {
         perm
     };
     // The virtual table wins over the WSL EA.
-    let reg = super::permissions::query(s.file_id as u64, s.creation);
+    let reg = super::permissions::query(s.file_id as u64);
     let (kind, perm) = match reg.filter(|r| r.has(permissions::HAS_MODE)) {
         Some(r) => {
             let t = r.mode & super::meta::S_IFMT;
@@ -178,7 +178,8 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64, i64)> {
         uid,
         gid,
         size,
-        ino: (s.file_id as u64) | 1,
+        // The whole FileId: neighbor records differ only in the low bit.
+        ino: (s.file_id as u64).max(1),
         rdev: 0,
         blocks: if dir {
             8
@@ -189,7 +190,7 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64, i64)> {
         mtime: time(s.write),
         ctime: time(s.change),
     };
-    Ok((st, s.file_id as u64, s.creation))
+    Ok((st, s.file_id as u64))
 }
 
 /// `lstat` of a host path.
@@ -220,18 +221,18 @@ pub fn write_mode(path: &Path, f: &File, mode: u32) -> io::Result<()> {
     if mode == super::meta::S_IFREG | 0o755 {
         return Ok(());
     }
-    let (_, id, creation) = read_stat(f)?;
-    permissions::define(path, id, creation, Some(mode), None, None);
+    let (_, id) = read_stat(f)?;
+    permissions::define(path, id, Some(mode), None, None);
     Ok(())
 }
 
 /// Like `write_mode`, and also the owner and group: the file coming from the overlay layer.
 pub fn write_attributes(path: &Path, f: &File, mode: u32, uid: u32, gid: u32) -> io::Result<()> {
-    let (_, id, creation) = read_stat(f)?;
+    let (_, id) = read_stat(f)?;
     let m = (mode != super::meta::S_IFREG | 0o755).then_some(mode);
     let (u, g) = ((uid != 0).then_some(uid), (gid != 0).then_some(gid));
     if m.is_some() || u.is_some() || g.is_some() {
-        permissions::define(path, id, creation, m, u, g);
+        permissions::define(path, id, m, u, g);
     }
     Ok(())
 }
@@ -239,18 +240,18 @@ pub fn write_attributes(path: &Path, f: &File, mode: u32, uid: u32, gid: u32) ->
 /// chmod: stores the full mode (with the type, like WSL).
 pub fn change_mode(path: &Path, perm: u32) -> io::Result<()> {
     let f = open_identity(path)?;
-    let (current, id, creation) = read_stat(&f)?;
+    let (current, id) = read_stat(&f)?;
     let mode = (current.mode & super::meta::S_IFMT) | (perm & 0o7777);
-    permissions::define(path, id, creation, Some(mode), None, None);
+    permissions::define(path, id, Some(mode), None, None);
     Ok(())
 }
 
 /// chown: `u32::MAX` keeps the value.
 pub fn change_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     let f = open_identity(path)?;
-    let (_, id, creation) = read_stat(&f)?;
+    let (_, id) = read_stat(&f)?;
     let new = |v: u32| (v != u32::MAX).then_some(v);
-    permissions::define(path, id, creation, None, new(uid), new(gid));
+    permissions::define(path, id, None, new(uid), new(gid));
     Ok(())
 }
 

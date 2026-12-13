@@ -368,7 +368,7 @@ fn fix_ports(e: &image::Input, c: &mut compose::Manifest) -> Result<(), String> 
     }
     let mut exposed = c.expose.clone();
     if c.publish_all {
-        exposed.extend(image::read(&e.path_image(Some(c))?)?.config.exposed);
+        exposed.extend(image::config_at(&e.path_image(Some(c))?)?.exposed);
     }
     ports::assign(&mut c.ports, &exposed, c.publish_all)?;
     let list: Vec<String> = c.ports.iter().map(ports::Port::field).collect();

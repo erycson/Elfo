@@ -18,6 +18,7 @@ use crate::files::{self, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Volume};
 use crate::json::{self, J};
 use crate::sha256;
 use crate::tar::{self, Item};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,8 +68,8 @@ pub struct Node {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    /// File contents; for a link, the target.
-    pub data: Vec<u8>,
+    /// File contents; for a link, the target. Borrowed from the mapped image when it can be.
+    pub data: Cow<'static, [u8]>,
 }
 
 pub struct Image {
@@ -122,7 +123,7 @@ fn walk(dir: &Path, guest: &str, out: &mut Vec<Node>) -> Result<(), String> {
                     mode,
                     uid: 0,
                     gid: 0,
-                    data: Vec::new(),
+                    data: Cow::default(),
                 });
                 walk(&host, &path, out)?;
             }
@@ -131,7 +132,7 @@ fn walk(dir: &Path, guest: &str, out: &mut Vec<Node>) -> Result<(), String> {
                 mode,
                 uid: 0,
                 gid: 0,
-                data: target.unwrap_or_default().into_bytes(),
+                data: target.unwrap_or_default().into_bytes().into(),
             }),
             S_IFREG => {
                 let data = fs::read(&host).map_err(|e| format!("{}: {e}", host.display()))?;
@@ -140,7 +141,7 @@ fn walk(dir: &Path, guest: &str, out: &mut Vec<Node>) -> Result<(), String> {
                     mode,
                     uid: 0,
                     gid: 0,
-                    data,
+                    data: data.into(),
                 });
             }
             // Devices, FIFOs and sockets on disk are not part of an image.
@@ -175,7 +176,7 @@ pub fn layer_of(nodes: &[Node]) -> Vec<u8> {
                 tar::FILE,
                 n.path[1..].to_string(),
                 String::new(),
-                n.data.clone(),
+                n.data.to_vec(),
             ),
         };
         layer.write(&Item {
@@ -359,7 +360,7 @@ pub fn build(rootfs: &Path, compose: &str, output: &Path) -> Result<usize, Strin
 }
 
 /// Looks up a blob by digest (`sha256:...`) and checks its contents against it.
-fn blob<'a>(files: &'a BTreeMap<String, Vec<u8>>, dig: &str) -> Result<&'a [u8], String> {
+fn blob<'a>(files: &'a BTreeMap<String, Cow<'a, [u8]>>, dig: &str) -> Result<&'a [u8], String> {
     let hex = dig
         .strip_prefix("sha256:")
         .ok_or_else(|| format!("unsupported digest: {dig}"))?;
@@ -474,11 +475,20 @@ fn image_health(c: &J) -> Option<crate::health::Health> {
 /// Applies a layer on top of what already exists: new entries replace, `.wh.name` removes and
 /// `.wh..wh..opq` empties the folder (only what came from earlier layers).
 pub fn apply_layer(items: &[Item], map: &mut BTreeMap<String, Node>) -> Result<(), String> {
+    apply_layer_with(items, &|k| Cow::Owned(items[k].data.clone()), map)
+}
+
+/// The same, with the content of entry `k` coming from `content`.
+fn apply_layer_with(
+    items: &[Item],
+    content: &dyn Fn(usize) -> Cow<'static, [u8]>,
+    map: &mut BTreeMap<String, Node>,
+) -> Result<(), String> {
     let remove_under = |map: &mut BTreeMap<String, Node>, c: &str| {
         let prefix = format!("{c}/");
         map.retain(|k, _| k != c && !k.starts_with(&prefix));
     };
-    for i in items {
+    for (k, i) in items.iter().enumerate() {
         let Some(path) = normalize(&i.path)? else {
             continue;
         };
@@ -499,14 +509,14 @@ pub fn apply_layer(items: &[Item], map: &mut BTreeMap<String, Node>) -> Result<(
                 mode: S_IFDIR | perm,
                 uid: i.uid,
                 gid: i.gid,
-                data: Vec::new(),
+                data: Cow::default(),
             },
             tar::LINK => Node {
                 path: path.clone(),
                 mode: S_IFLNK | 0o777,
                 uid: i.uid,
                 gid: i.gid,
-                data: i.target.clone().into_bytes(),
+                data: i.target.clone().into_bytes().into(),
             },
             tar::HARDLINK => {
                 let origin = normalize(&i.target)?.and_then(|a| map.get(&a).cloned());
@@ -526,7 +536,7 @@ pub fn apply_layer(items: &[Item], map: &mut BTreeMap<String, Node>) -> Result<(
                 mode: S_IFREG | perm,
                 uid: i.uid,
                 gid: i.gid,
-                data: i.data.clone(),
+                data: content(k),
             },
             // Devices and FIFOs: they do not exist in an unprivileged image.
             _ => continue,
@@ -561,7 +571,7 @@ fn choose_manifest(index: &J) -> Result<String, String> {
 
 /// Layer data without compression, from an OCI tar or `docker save`.
 /// A gzip or zstd layer becomes a tar; a plain tar passes through as is (the format comes from the first bytes).
-pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn decompress(data: &[u8]) -> Result<Cow<'_, [u8]>, String> {
     use std::io::Read;
     let mut output = Vec::new();
     if data.starts_with(&[0x1f, 0x8b]) {
@@ -574,12 +584,15 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
             .read_to_end(&mut output)
             .map_err(|e| format!("zstd: {e}"))?;
     } else {
-        return Ok(data.to_vec());
+        return Ok(Cow::Borrowed(data));
     }
-    Ok(output)
+    Ok(Cow::Owned(output))
 }
 
-fn parts(files: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+/// The configuration and the layers, uncompressed.
+type Parts<'a> = (Vec<u8>, Vec<Cow<'a, [u8]>>);
+
+fn parts<'a>(files: &'a BTreeMap<String, Cow<'a, [u8]>>) -> Result<Parts<'a>, String> {
     if let Some(idx) = files.get("index.json") {
         let mut dig = choose_manifest(&read_json(idx, "index.json")?)?;
         // An index can point to another (multi-architecture): descend until the manifest is found.
@@ -613,22 +626,23 @@ fn parts(files: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<u8>, Vec<Vec<u8>>), S
     } else if let Some(m) = files.get("manifest.json") {
         let m = read_json(m, "manifest.json")?;
         let first = m.list().first().ok_or("empty manifest.json")?;
-        let get = |c: &str| -> Result<Vec<u8>, String> {
+        let get = |c: &str| -> Result<&[u8], String> {
             let n = normalize(c)?.ok_or("empty path in manifest.json")?;
             files
                 .get(&n[1..])
-                .cloned()
+                .map(|v| &v[..])
                 .ok_or_else(|| format!("missing {c} in the image"))
         };
         let cfg = get(first
             .get("Config")
             .and_then(J::text)
-            .ok_or("manifest.json without Config")?)?;
+            .ok_or("manifest.json without Config")?)?
+        .to_vec();
         let mut layers = Vec::new();
         for l in first.get("Layers").map(J::list).unwrap_or_default() {
             let c = l.text().ok_or("invalid Layers")?;
             let data = get(c)?;
-            layers.push(decompress(&data).map_err(|e| format!("layer {c}: {e}"))?);
+            layers.push(decompress(data).map_err(|e| format!("layer {c}: {e}"))?);
         }
         Ok((cfg, layers))
     } else {
@@ -642,37 +656,61 @@ pub fn read(path: &Path) -> Result<Image, String> {
     read_bytes(&bytes)
 }
 
-/// The configuration blob and the uncompressed layers of an image tar, as stored.
-pub fn blobs(bytes: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
-    let items = tar::read(bytes).map_err(|e| format!("not an image ({e})"))?;
+/// The files of the outer tar (the OCI layout or `docker save`), without copying them.
+fn files_of(bytes: &[u8]) -> Result<BTreeMap<String, Cow<'_, [u8]>>, String> {
     let mut files = BTreeMap::new();
-    for i in items {
+    for (i, data) in tar::entries(bytes).map_err(|e| format!("not an image ({e})"))? {
         if i.kind == tar::FILE
             && let Some(c) = normalize(&i.path)?
         {
-            files.insert(c[1..].to_string(), i.data);
+            let data = match data {
+                tar::Data::At(r) => Cow::Borrowed(&bytes[r]),
+                tar::Data::Own(v) => Cow::Owned(v),
+            };
+            files.insert(c[1..].to_string(), data);
         }
     }
-    parts(&files)
+    Ok(files)
+}
+
+/// The configuration blob and the uncompressed layers of an image tar, as stored.
+pub fn blobs(bytes: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+    let files = files_of(bytes)?;
+    let (config, layers) = parts(&files)?;
+    Ok((config, layers.into_iter().map(Cow::into_owned).collect()))
 }
 
 /// The image from the file's bytes.
 pub fn read_bytes(bytes: &[u8]) -> Result<Image, String> {
-    let items = tar::read(bytes).map_err(|e| format!("not an image ({e})"))?;
-    let mut files = BTreeMap::new();
-    for i in items {
-        if i.kind == tar::FILE
-            && let Some(c) = normalize(&i.path)?
-        {
-            files.insert(c[1..].to_string(), i.data);
+    assemble(bytes, &|b| Cow::Owned(b.to_vec()))
+}
+
+/// The same for bytes that stay for the whole process: the files' content is not copied.
+pub fn read_static(bytes: &'static [u8]) -> Result<Image, String> {
+    let whole = bytes.as_ptr_range();
+    assemble(bytes, &move |b| {
+        if !b.is_empty() && whole.contains(&b.as_ptr()) {
+            let at = b.as_ptr() as usize - whole.start as usize;
+            Cow::Borrowed(&bytes[at..at + b.len()])
+        } else {
+            Cow::Owned(b.to_vec())
         }
-    }
+    })
+}
+
+fn assemble(bytes: &[u8], keep: &dyn Fn(&[u8]) -> Cow<'static, [u8]>) -> Result<Image, String> {
+    let files = files_of(bytes)?;
     let (config_data, layers) = parts(&files)?;
     let config = config_of(&read_json(&config_data, "configuration")?);
     let mut map = BTreeMap::new();
-    for c in &layers {
-        let items = tar::read(c).map_err(|e| format!("layer: {e}"))?;
-        apply_layer(&items, &mut map)?;
+    for layer in &layers {
+        let entries = tar::entries(layer).map_err(|e| format!("layer: {e}"))?;
+        let (items, data): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        let content = |k: usize| match &data[k] {
+            tar::Data::At(r) => keep(&layer[r.clone()]),
+            tar::Data::Own(v) => Cow::Owned(v.clone()),
+        };
+        apply_layer_with(&items, &content, &mut map)?;
     }
     Ok(Image {
         id: digest(&config_data),
@@ -680,6 +718,94 @@ pub fn read_bytes(bytes: &[u8]) -> Result<Image, String> {
         config,
         inputs: map.into_values().collect(),
     })
+}
+
+/// The image with every layer uncompressed, next to the stored one (made once, shared by every
+/// container that runs it, as Docker's unpacked layers). A plain image is only linked.
+pub fn flat(path: &Path) -> Result<std::path::PathBuf, String> {
+    let flat = path.with_extension("flat");
+    let time = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    if time(&flat).is_some_and(|f| time(path).is_some_and(|p| f >= p)) {
+        return Ok(flat);
+    }
+    let fail = |e: std::io::Error| format!("{}: {e}", flat.display());
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let files = files_of(&bytes)?;
+    let (config, layers) = parts(&files)?;
+    let part = path.with_extension(format!("flat{}", std::process::id()));
+    if layers.iter().all(|l| matches!(l, Cow::Borrowed(_))) {
+        fs::hard_link(path, &part)
+            .or_else(|_| fs::copy(path, &part).map(drop))
+            .map_err(fail)?;
+    } else {
+        let mut out = ::tar::Builder::new(fs::File::create(&part).map_err(fail)?);
+        let mut put = |name: &str, data: &[u8]| {
+            let mut h = ::tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            out.append_data(&mut h, name, data)
+        };
+        let names: Vec<String> = (0..layers.len()).map(|i| format!("layer{i}.tar")).collect();
+        let manifest = serde_json::json!([{"Config": "config.json", "Layers": names}]);
+        put("manifest.json", manifest.to_string().as_bytes()).map_err(fail)?;
+        put("config.json", &config).map_err(fail)?;
+        for (name, layer) in names.iter().zip(&layers) {
+            put(name, layer).map_err(fail)?;
+        }
+        out.into_inner().map_err(fail)?;
+    }
+    // Another run may have finished first and have the file mapped: theirs is as good.
+    if let Err(e) = fs::rename(&part, &flat) {
+        let _ = fs::remove_file(&part);
+        if !flat.is_file() {
+            return Err(fail(e));
+        }
+    }
+    Ok(flat)
+}
+
+/// Only the configuration of the image at `path`: the layers are skipped, not read.
+pub fn config_at(path: &Path) -> Result<Config, String> {
+    use std::io::Read;
+    // Manifests and configurations are small; layers are not.
+    const SMALL: u64 = 4 << 20;
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut archive = ::tar::Archive::new(fs::File::open(path).map_err(fail)?);
+    let mut files: BTreeMap<String, Cow<'static, [u8]>> = BTreeMap::new();
+    for entry in archive.entries_with_seek().map_err(fail)? {
+        let mut entry = entry.map_err(fail)?;
+        if !entry.header().entry_type().is_file() || entry.size() > SMALL {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        if let Some(c) = normalize(&name)? {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).map_err(fail)?;
+            files.insert(c[1..].to_string(), data.into());
+        }
+    }
+    let blob_of = if let Some(idx) = files.get("index.json") {
+        let mut dig = choose_manifest(&read_json(idx, "index.json")?)?;
+        loop {
+            let j = read_json(blob(&files, &dig)?, "manifest")?;
+            if let Some(c) = j.get("config").and_then(|c| c.get("digest")) {
+                break blob(&files, c.text().ok_or("manifest without config")?)?;
+            }
+            dig = choose_manifest(&j)?;
+        }
+    } else {
+        let m = files.get("manifest.json").ok_or("not an image")?;
+        let m = read_json(m, "manifest.json")?;
+        let name = m
+            .list()
+            .first()
+            .and_then(|f| f.get("Config"))
+            .and_then(J::text);
+        let name = normalize(name.ok_or("manifest.json without Config")?)?;
+        let name = name.ok_or("empty path in manifest.json")?;
+        files.get(&name[1..]).ok_or("missing configuration")?
+    };
+    Ok(config_of(&read_json(blob_of, "configuration")?))
 }
 
 /// Merges what the image says with what Compose asks for (Compose wins, as in Docker). Replacing
@@ -862,7 +988,10 @@ impl Input {
             if direct.is_file() {
                 return direct;
             }
-            crate::store::find_image(name).unwrap_or(direct)
+            match crate::store::find_image(name) {
+                Some(p) => flat(&p).unwrap_or(p),
+                None => direct,
+            }
         };
         if let Some(i) = &self.image {
             return Ok(resolve(i, None));
@@ -929,12 +1058,12 @@ impl Input {
 /// child receives it from the parent); without it the file is read from disk.
 pub fn prepare_of(
     e: &Input,
-    bytes: Option<&[u8]>,
+    bytes: Option<&'static [u8]>,
 ) -> Result<(Image, Manifest, Vec<String>), String> {
     let compose = e.compose()?;
     let img = match bytes {
-        Some(b) => read_bytes(b)?,
-        None => read(&e.path_image(compose.as_ref())?)?,
+        Some(b) => read_static(b)?,
+        None => read_static(crate::sandbox::map_file(&e.path_image(compose.as_ref())?)?)?,
     };
     let mut m = effective(&img.config, compose.as_ref());
     if let Ok(v) = std::env::var(crate::ports::VAR_PORTS) {
@@ -1044,7 +1173,10 @@ impl Image {
                     let target = String::from_utf8_lossy(&e.data);
                     files::seed(&e.path, e.mode, e.uid, e.gid, &[], Some(&target))?;
                 }
-                _ => files::seed(&e.path, e.mode, e.uid, e.gid, &e.data, None)?,
+                _ => match e.data {
+                    Cow::Borrowed(b) => files::seed_mapped(&e.path, e.mode, e.uid, e.gid, b)?,
+                    Cow::Owned(ref v) => files::seed(&e.path, e.mode, e.uid, e.gid, v, None)?,
+                },
             }
         }
         Ok(())
@@ -1148,7 +1280,7 @@ mod tests {
                 mode: S_IFREG | 0o755,
                 uid: 0,
                 gid: 0,
-                data: b"bb".to_vec(),
+                data: b"bb".to_vec().into(),
             },
         );
         apply_layer(
@@ -1175,8 +1307,8 @@ mod tests {
                 "/usr/lib/w"
             ]
         );
-        assert_eq!(m["/etc/b"].data, b"new");
-        assert_eq!(m["/bin/bb2"].data, b"bb");
+        assert_eq!(m["/etc/b"].data.as_ref(), b"new");
+        assert_eq!(m["/bin/bb2"].data.as_ref(), b"bb");
         assert_eq!(m["/bin/sh"].mode & S_IFMT, S_IFLNK);
         // Escaping the root or a hardlink without a target is an error.
         assert!(apply_layer(&[f("../outside", tar::FILE, b"", "")], &mut m).is_err());
@@ -1189,8 +1321,8 @@ mod tests {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         e.write_all(b"contents of a layer").unwrap();
         let gz = e.finish().unwrap();
-        assert_eq!(decompress(&gz).unwrap(), b"contents of a layer");
-        assert_eq!(decompress(b"plain").unwrap(), b"plain");
+        assert_eq!(decompress(&gz).unwrap().as_ref(), b"contents of a layer");
+        assert_eq!(decompress(b"plain").unwrap().as_ref(), b"plain");
     }
 
     #[test]

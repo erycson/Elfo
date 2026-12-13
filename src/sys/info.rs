@@ -359,6 +359,37 @@ pub fn syslog(kind: u64) -> i64 {
     }
 }
 
+/// times: CPU time of the process in 100 Hz ticks; returns the ticks since boot.
+pub fn times(buf: u64) -> i64 {
+    if buf != 0 {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut left, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: pseudo-handle of the current process and four valid outputs.
+        unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut left,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        // tms_utime, tms_stime, tms_cutime, tms_cstime.
+        // SAFETY: 32-byte struct tms in the guest.
+        unsafe { mem::slice_mut(buf, 32) }.fill(0);
+        for (off, t) in [(0, user), (8, kernel)] {
+            let n = u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+            // SAFETY: within the 32 bytes.
+            unsafe { mem::write(buf + off, 8, n / 100_000) };
+        }
+    }
+    // SAFETY: GetTickCount64 has no preconditions.
+    (unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 10) as i64
+}
+
 /// getrusage: CPU times and peak memory of the process (it has a single thread and no children).
 pub fn getrusage(who: u64, buf: u64) -> i64 {
     const CHILDREN: i32 = -1;

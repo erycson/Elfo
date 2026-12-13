@@ -310,7 +310,8 @@ pub fn context_dir(ctx: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
     let p = PathBuf::from(ctx);
     if p.is_file() {
         // A tar file as the context.
-        let raw = image::decompress(&std::fs::read(&p).map_err(|e| format!("{ctx}: {e}"))?)?;
+        let stored = std::fs::read(&p).map_err(|e| format!("{ctx}: {e}"))?;
+        let raw = image::decompress(&stored)?;
         let items =
             tar::read(&raw).map_err(|e| format!("{ctx}: not a folder or a tar archive: {e}"))?;
         let dir = scratch("ctx")?;

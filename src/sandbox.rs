@@ -836,6 +836,18 @@ fn file_section(file: &File, size: usize) -> Result<HANDLE, String> {
     Ok(h)
 }
 
+/// Maps a file read-only until the process ends.
+pub fn map_file(path: &std::path::Path) -> Result<&'static [u8], String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = File::open(path).map_err(fail)?;
+    let size = file.metadata().map_err(fail)?.len() as usize;
+    let h = file_section(&file, size)?;
+    let view = map(h as usize, size);
+    // SAFETY: the view keeps the section alive.
+    unsafe { CloseHandle(h) };
+    view
+}
+
 /// Anonymous section with a copy of `data`.
 fn section_with(data: &[u8]) -> Result<HANDLE, String> {
     let n = data.len().max(1);

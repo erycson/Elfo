@@ -330,12 +330,19 @@ fn dirs_until(nodes: &mut Nodes, path: &str) {
             mode: S_IFDIR | 0o755,
             uid: 0,
             gid: 0,
-            data: Vec::new(),
+            data: Default::default(),
         });
     }
 }
 
-fn put(nodes: &mut Nodes, path: &str, mode: u32, uid: u32, gid: u32, data: Vec<u8>) {
+fn put(
+    nodes: &mut Nodes,
+    path: &str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    data: std::borrow::Cow<'static, [u8]>,
+) {
     dirs_until(nodes, parent(path));
     nodes.insert(
         path.to_string(),
@@ -495,7 +502,7 @@ fn host_copy(
     } else {
         let data = std::fs::read(origin).map_err(|e| format!("{}: {e}", origin.display()))?;
         let mode = if is_executable(&data) { 0o755 } else { 0o644 };
-        put(nodes, dest, S_IFREG | mode, owner.0, owner.1, data);
+        put(nodes, dest, S_IFREG | mode, owner.0, owner.1, data.into());
     }
     Ok(())
 }
@@ -657,11 +664,11 @@ fn named_context(value: &str, pull: bool) -> Result<(Nodes, Config), String> {
             let at = format!("{}/{name}", guest.trim_end_matches('/'));
             let ft = e.file_type().map_err(|e| e.to_string())?;
             if ft.is_dir() {
-                put(nodes, &at, S_IFDIR | 0o755, 0, 0, Vec::new());
+                put(nodes, &at, S_IFDIR | 0o755, 0, 0, Default::default());
                 walk(nodes, &e.path(), &at)?;
             } else if ft.is_file() {
                 let data = std::fs::read(e.path()).map_err(|er| format!("{at}: {er}"))?;
-                put(nodes, &at, S_IFREG | 0o644, 0, 0, data);
+                put(nodes, &at, S_IFREG | 0o644, 0, 0, data.into());
             }
         }
         Ok(())
@@ -974,7 +981,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                                 Some((_, f)) => {
                                     let data = std::fs::read(f)
                                         .map_err(|er| ctx(format!("{}: {er}", f.display())))?;
-                                    put(&mut e.nodes, &target, S_IFREG | 0o400, 0, 0, data);
+                                    put(&mut e.nodes, &target, S_IFREG | 0o400, 0, 0, data.into());
                                     targets.push(target);
                                 }
                                 None if required => {
@@ -1121,7 +1128,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                             S_IFREG | 0o644,
                             u,
                             g,
-                            text.into_bytes(),
+                            text.into_bytes().into(),
                         );
                     }
                     words.retain(|w| !w.starts_with("<<"));
@@ -1185,7 +1192,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                             } else {
                                 dest.clone()
                             };
-                            put(&mut e.nodes, &target, S_IFREG | 0o600, u, g, data);
+                            put(&mut e.nodes, &target, S_IFREG | 0o600, u, g, data.into());
                             continue;
                         }
                         let (clean, skip) = parents_split(s);
@@ -1422,8 +1429,8 @@ mod tests {
                 .find(|n| n.path == c)
                 .map(|n| n.data.clone())
         };
-        assert_eq!(found("/app/a.txt").unwrap(), b"hi");
-        assert_eq!(found("/data/b.txt").unwrap(), b"b");
+        assert_eq!(found("/app/a.txt").unwrap().as_ref(), b"hi");
+        assert_eq!(found("/data/b.txt").unwrap().as_ref(), b"b");
     }
 
     #[test]

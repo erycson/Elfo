@@ -149,6 +149,7 @@ const SYS_EXIT_GROUP: u64 = 231;
 const SYS_FUTEX: u64 = 202;
 const SYS_WAIT4: u64 = 61;
 const SYS_GETRUSAGE: u64 = 98;
+const SYS_TIMES: u64 = 100;
 const SYS_COPY_FILE_RANGE: u64 = 326;
 const SYS_WAITID: u64 = 247;
 const SYS_FLOCK: u64 = 73;
@@ -625,6 +626,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         188..=199 => fs::xattr(nr, a[0]),
         SYS_COPY_FILE_RANGE => fs::copy_file_range(a),
         SYS_GETRUSAGE => info::getrusage(a[0], a[1]),
+        SYS_TIMES => info::times(a[0]),
         SYS_PIPE => fs::pipe2(a[0], 0),
         SYS_PIPE2 => fs::pipe2(a[0], a[1]),
         SYS_CLONE => process::clone(a[0], a[1], a[2], a[3], a[4]),

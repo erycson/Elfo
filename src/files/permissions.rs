@@ -2,9 +2,10 @@
 //! in the tree's shared memory, and not in NTFS extended attributes (EA). Creating an EA costs
 //! 15 to 90 µs per file (measured); inserting into the table costs under 1 µs.
 //!
-//! The key is the NTFS identity (`FileId` + creation time), which survives `rename` and is
-//! the same across hard links; the creation time keeps a reused id from inheriting the mode of a
-//! deleted file. A record exists only for what departs from the Windows default (file 0755,
+//! The key is the NTFS identity (`FileId`), which survives `rename` and is the same across hard
+//! links; its sequence number keeps a reused record from inheriting the mode of a deleted file.
+//! The creation time must not be part of it: NTFS "tunneling" gives a file renamed to a name
+//! just freed the creation time of the old one. A record exists only for what departs from the Windows default (file 0755,
 //! directory 0755, uid and gid 0). Without a record, the WSL EA applies, if the file has one.
 //!
 //! Persistence: each guest root (the loader root and each volume) keeps a log of
@@ -34,7 +35,6 @@ const STREAM: &str = ":elfo.perms";
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reg {
     pub id: u64,
-    pub creation: i64,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -43,8 +43,8 @@ pub struct Reg {
 }
 
 impl Reg {
-    fn key(&self) -> (u64, i64) {
-        (self.id, self.creation)
+    fn key(&self) -> u64 {
+        self.id
     }
     pub fn has(&self, bit: u32) -> bool {
         self.flags & bit != 0
@@ -52,7 +52,6 @@ impl Reg {
     fn encode(&self) -> [u8; SIZE] {
         let mut b = [0u8; SIZE];
         b[0..8].copy_from_slice(&self.id.to_le_bytes());
-        b[8..16].copy_from_slice(&self.creation.to_le_bytes());
         b[16..20].copy_from_slice(&self.mode.to_le_bytes());
         b[20..24].copy_from_slice(&self.uid.to_le_bytes());
         b[24..28].copy_from_slice(&self.gid.to_le_bytes());
@@ -64,7 +63,6 @@ impl Reg {
         let flags = u32_(28);
         (flags >> 16 == MAGIC).then(|| Reg {
             id: u64::from_le_bytes(b[0..8].try_into().expect("8 bytes")),
-            creation: i64::from_le_bytes(b[8..16].try_into().expect("8 bytes")),
             mode: u32_(16),
             uid: u32_(20),
             gid: u32_(24),
@@ -100,7 +98,7 @@ fn put(r: Reg) {
 }
 
 /// A file's record, if the guest defined anything for it.
-pub fn query(id: u64, creation: i64) -> Option<Reg> {
+pub fn query(id: u64) -> Option<Reg> {
     // Read without the lock: if nobody defined anything, `stat` pays nothing.
     // SAFETY: header field, read at a glance.
     if unsafe { common::permissions_root().read_volatile() } == 0 {
@@ -108,9 +106,7 @@ pub fn query(id: u64, creation: i64) -> Option<Reg> {
     }
     let _t = common::lock();
     let r = regs();
-    r.binary_search_by_key(&(id, creation), Reg::key)
-        .ok()
-        .map(|i| r[i])
+    r.binary_search_by_key(&id, Reg::key).ok().map(|i| r[i])
 }
 
 struct Root {
@@ -186,23 +182,15 @@ pub fn register_root(dir: &Path) {
     }
 }
 
-/// Sets mode, owner and/or group of file `path` (with identity `id`/`creation`): updates the
+/// Sets mode, owner and/or group of file `path` (with identity `id`): updates the
 /// table and appends the record to the log of the root that contains the path.
-pub fn define(
-    path: &Path,
-    id: u64,
-    creation: i64,
-    mode: Option<u32>,
-    uid: Option<u32>,
-    gid: Option<u32>,
-) {
+pub fn define(path: &Path, id: u64, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>) {
     let reg = {
         let _t = common::lock();
-        let mut r = match regs().binary_search_by_key(&(id, creation), Reg::key) {
+        let mut r = match regs().binary_search_by_key(&id, Reg::key) {
             Ok(i) => regs()[i],
             Err(_) => Reg {
                 id,
-                creation,
                 mode: 0,
                 uid: 0,
                 gid: 0,
@@ -247,7 +235,6 @@ mod tests {
     fn record_round_trips_in_bytes() {
         let r = Reg {
             id: 7,
-            creation: -3,
             mode: 0o100644,
             uid: 1000,
             gid: 100,

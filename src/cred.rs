@@ -23,6 +23,8 @@ static GID: AtomicU32 = AtomicU32::new(0);
 static EGID: AtomicU32 = AtomicU32::new(0);
 static SGID: AtomicU32 = AtomicU32::new(0);
 static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The `group_add` ones, which every process the container is asked to run (`exec`) also has.
+static ADDED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// True for root: no permission checks.
 pub fn root() -> bool {
@@ -66,6 +68,7 @@ pub fn add_groups(list: &[&str]) -> Result<(), String> {
         };
         add.push(id);
     }
+    ADDED.lock().expect("groups").clone_from(&add);
     let mut cur = GROUPS.lock().expect("groups");
     for id in add {
         if !cur.contains(&id) {
@@ -101,7 +104,9 @@ fn lines(file: &str) -> Vec<Vec<String>> {
 /// `user` from the manifest: `name`, `uid`, `name:group` or `uid:gid`, resolved through the image's
 /// /etc/passwd and /etc/group. A name that does not exist is an error, as in Docker.
 pub fn define_user(user: &str) -> Result<(), String> {
+    // Always from scratch: the caller may have changed identity (`gosu`) before an `exec`.
     if user.is_empty() || user == "root" || user == "0" || user == "0:0" {
+        set_identity(0, 0, Vec::new());
         return Ok(());
     }
     let (u, g) = match user.split_once(':') {
@@ -160,14 +165,23 @@ pub fn define_user(user: &str) -> Result<(), String> {
             }
         }
     }
+    set_identity(uid, gid, supplementary);
+    Ok(())
+}
+
+fn set_identity(uid: u32, gid: u32, mut groups: Vec<u32>) {
     for a in [&UID, &EUID, &SUID] {
         a.store(uid, Relaxed);
     }
     for a in [&GID, &EGID, &SGID] {
         a.store(gid, Relaxed);
     }
-    *GROUPS.lock().expect("groups") = supplementary;
-    Ok(())
+    for id in ADDED.lock().expect("groups").iter() {
+        if !groups.contains(id) {
+            groups.push(*id);
+        }
+    }
+    *GROUPS.lock().expect("groups") = groups;
 }
 
 /// Can the user do `wants` (R/W/X bits) on an object with this permission?

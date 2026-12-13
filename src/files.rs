@@ -610,7 +610,7 @@ fn node_of(path: String, e: &RamEntry) -> crate::image::Node {
         mode: st.mode,
         uid: st.uid,
         gid: st.gid,
-        data,
+        data: data.into(),
     }
 }
 
@@ -672,6 +672,27 @@ pub fn import_changes(list: &[(char, String)], nodes: &BTreeMap<String, crate::i
             let _ = seed(p, n.mode, n.uid, n.gid, &n.data, target.as_deref());
         }
     }
+}
+
+/// A regular file of the image whose bytes stay mapped: nothing is copied until it changes.
+pub fn seed_mapped(
+    path: &str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    data: &'static [u8],
+) -> Result<(), String> {
+    seed(path, mode, uid, gid, &[], None)?;
+    // /dev/shm is shared with other containers, which do not have this image mapped.
+    match own_file(path) {
+        Some(no) if !path.starts_with("/dev/") => no.set_image(data),
+        Some(no) => drop(
+            no.write_at(0, data)
+                .map_err(|e| format!("{path}: errno {}", -e))?,
+        ),
+        None => {}
+    }
+    Ok(())
 }
 
 /// Puts an entry in the RAM namespace (the image layer). The parents already exist.

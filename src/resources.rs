@@ -1732,6 +1732,7 @@ fn system_prune(args: &[String]) -> i32 {
         if (dangling || all) && !in_use {
             reclaimed += crate::images::meta(&n).map_or(0, |m| m.size);
             let _ = fs::remove_file(store::image_path(&n));
+            let _ = fs::remove_file(store::image_path(&n).with_extension("flat"));
             let _ = fs::remove_file(store::image_path(&n).with_extension("meta"));
             println!("deleted: {n}");
         }

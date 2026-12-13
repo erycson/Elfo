@@ -34,9 +34,27 @@ fn owner(field: &[u8], read: impl FnOnce() -> std::io::Result<u64>) -> Result<u3
 
 /// Reads all entries of a tar (ustar, pax and GNU long names).
 pub fn read(b: &[u8]) -> Result<Vec<Item>, String> {
+    let filled = |(mut item, data): (Item, Data)| {
+        item.data = match data {
+            Data::At(r) => b[r].to_vec(),
+            Data::Own(v) => v,
+        };
+        item
+    };
+    Ok(entries(b)?.into_iter().map(filled).collect())
+}
+
+/// Where the content of an entry is: in the tar itself, or rebuilt (GNU sparse files).
+pub enum Data {
+    At(std::ops::Range<usize>),
+    Own(Vec<u8>),
+}
+
+/// The entries of a tar without copying their content (`Item::data` comes empty).
+pub fn entries(b: &[u8]) -> Result<Vec<(Item, Data)>, String> {
     let mut items = Vec::new();
-    let mut file = ::tar::Archive::new(b);
-    for e in file.entries().map_err(|e| format!("tar: {e}"))? {
+    let mut file = ::tar::Archive::new(std::io::Cursor::new(b));
+    for e in file.entries_with_seek().map_err(|e| format!("tar: {e}"))? {
         let mut e = e.map_err(|e| format!("tar: {e}"))?;
         let h = e.header();
         let kind = h.entry_type().as_byte();
@@ -60,8 +78,19 @@ pub fn read(b: &[u8]) -> Result<Vec<Item>, String> {
                 }
             }
         }
-        std::io::Read::read_to_end(&mut e, &mut item.data).map_err(|e| format!("tar: {e}"))?;
-        items.push(item);
+        let at = usize::try_from(e.raw_file_position()).map_err(|e| format!("tar: {e}"))?;
+        let end = usize::try_from(e.size())
+            .ok()
+            .and_then(|n| at.checked_add(n));
+        let data = match end.filter(|&end| end <= b.len()) {
+            Some(end) if kind != b'S' => Data::At(at..end),
+            _ => {
+                let mut v = Vec::new();
+                std::io::Read::read_to_end(&mut e, &mut v).map_err(|e| format!("tar: {e}"))?;
+                Data::Own(v)
+            }
+        };
+        items.push((item, data));
     }
     Ok(items)
 }
