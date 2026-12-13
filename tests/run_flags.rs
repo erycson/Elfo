@@ -178,3 +178,62 @@ fn pull_cidfile_and_logging() {
     ok(&home, &["rm", "-f", "h"]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `--memory` bounds the whole container: what `fork` shares counts once, and the excess is
+/// killed with SIGKILL.
+#[test]
+fn memory_limit_is_of_the_container() {
+    let hog = fixture("musl/memhog");
+    if !hog.is_file() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("elfo-oom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&hog, ctx.join("memhog")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY memhog /memhog\nENTRYPOINT [\"/memhog\"]\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "hog:1", ctx.to_str().expect("utf8")],
+    );
+
+    let shared = ok(
+        &home,
+        &["run", "--rm", "-m", "300m", "hog:1", "100", "5", "10"],
+    );
+    assert_eq!(shared.trim(), "ok=5 killed=0");
+
+    let over = ok(
+        &home,
+        &["run", "--name", "f", "-m", "300m", "hog:1", "10", "5", "80"],
+    );
+    assert!(
+        over.contains("killed=") && !over.contains("killed=0"),
+        "{over}"
+    );
+
+    let o = elfo(
+        &home,
+        &[
+            "run", "--name", "one", "-m", "100m", "hog:1", "200", "0", "0",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(137), "{}", describe(&o));
+    let state = ok(
+        &home,
+        &[
+            "inspect",
+            "-f",
+            "{{.State.OOMKilled}} {{.State.ExitCode}}",
+            "one",
+        ],
+    );
+    assert_eq!(state.trim(), "true 137");
+    ok(&home, &["rm", "f", "one"]);
+    let _ = std::fs::remove_dir_all(&root);
+}

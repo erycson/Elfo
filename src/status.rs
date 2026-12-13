@@ -217,6 +217,27 @@ pub fn get(id: u32, key: &str) -> Option<String> {
     read_fields(&file(id)).remove(key)
 }
 
+/// Records that the OOM killer took a process of this container (`State.OOMKilled`).
+pub fn oom_killed() {
+    let Some(name) = current_id()
+        .and_then(|id| get(id, "name"))
+        .filter(|n| crate::containers::exists(n))
+    else {
+        return;
+    };
+    crate::containers::set(&name, "oom", "1");
+    let st = crate::containers::read(&name);
+    crate::resources::emit(
+        "container",
+        "oom",
+        st.get("id").map_or("", String::as_str),
+        &[
+            ("image", st.get("image").map_or("", String::as_str)),
+            ("name", name.as_str()),
+        ],
+    );
+}
+
 /// The owner of the file takes it away when the container ends, and leaves the exit code in
 /// the container's record (a `--rm` container goes away altogether).
 pub fn finish(code: i32) {

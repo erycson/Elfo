@@ -63,6 +63,8 @@ const VAR_PACKAGE: &str = "ELFO_PACKAGE";
 
 /// Variables with the limits requested by an image's manifest.
 pub const VAR_MEMORY: &str = "ELFO_LIMIT_MEMORY";
+/// `--oom-kill-disable`.
+pub const VAR_OOM_OFF: &str = "ELFO_OOM_DISABLE";
 pub const VAR_PROCESSES: &str = "ELFO_LIMIT_PROCESSES";
 /// CPU hard cap (1/100 of a percent of the machine), relative weight (1..=9) and affinity mask.
 pub const VAR_CPU_RATE: &str = "ELFO_LIMIT_CPU_RATE";
@@ -450,7 +452,8 @@ fn apply_limits(job: HANDLE, l: &JobLimits) -> Result<(), String> {
     }
     if let Some(m) = l.memory {
         limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        limits.ProcessMemoryLimit = m;
+        // Above the limit, so that `malloc` succeeds and the OOM killer acts on what is used.
+        limits.ProcessMemoryLimit = m.saturating_add(crate::oom::SLACK);
     }
     // SAFETY: `limits` has the size and layout the API expects.
     let ok = unsafe {
@@ -698,7 +701,14 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     // SAFETY: handles of the child created above.
     unsafe {
         ResumeThread(pi.hThread);
-        WaitForSingleObject(pi.hProcess, INFINITE);
+        if env::var_os(VAR_OOM_OFF).is_some() {
+            WaitForSingleObject(pi.hProcess, INFINITE);
+        } else {
+            let asked = env::var(VAR_MEMORY).is_ok();
+            crate::oom::wait(job, pi.hProcess, asked, LIMIT_MEMORY, || {
+                crate::status::oom_killed()
+            });
+        }
         if let Some(id) = id {
             crate::layer::collect(id);
         }

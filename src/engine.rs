@@ -1033,6 +1033,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         "ExitCode": st.get("exit").and_then(|e| e.parse::<i64>().ok()).unwrap_or(0),
         "StartedAt": if running { ts("started", &reg) } else { ts("started", &st) },
         "FinishedAt": ts("finished", &st),
+        "OOMKilled": st.contains_key("oom"),
     });
     if let Some(h) = reg.get("health") {
         state["Health"] = json!({

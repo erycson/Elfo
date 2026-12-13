@@ -450,6 +450,7 @@ pub fn start(name: &str, hide_console: bool) -> Result<Child, String> {
     let mut st = read(name);
     st.remove("finished");
     st.remove("exit");
+    st.remove("oom");
     write(dir(name).join("state"), &st);
     not_inheritable();
     let mut child = c.spawn().map_err(|e| format!("{name}: {e}"))?;

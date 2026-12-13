@@ -180,6 +180,11 @@ pub fn exited_ok(code: u32) -> bool {
     decode(code) == (0, 0)
 }
 
+/// The Windows exit code with which a process killed by `signal` ends.
+pub fn killed_code(signal: u32) -> u32 {
+    BY_SIGNAL | signal
+}
+
 /// The exit status as a shell shows it: the code, or 128 + signal.
 pub fn guest_exit_code(code: u32) -> i32 {
     match decode(code) {

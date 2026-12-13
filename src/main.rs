@@ -27,6 +27,7 @@ mod loader;
 mod mem;
 mod mm;
 mod neighbors;
+mod oom;
 mod ports;
 mod process;
 mod procfs;
@@ -408,6 +409,12 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
         {
             env::set_var(sandbox::VAR_MEMORY, b.to_string());
         }
+        if compose
+            .as_ref()
+            .is_some_and(|c| c.limits.get("oom_kill_disable") == Some("true"))
+        {
+            env::set_var(sandbox::VAR_OOM_OFF, "1");
+        }
         if let Some(n) = compose.as_ref().and_then(|c| c.processes) {
             env::set_var(sandbox::VAR_PROCESSES, n.to_string());
         }
@@ -432,8 +439,10 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     match sandbox::image_mode() {
         sandbox::Mode::AppContainer => match sandbox::run_appcontainer(&e, compose.as_ref()) {
             Ok(code) => {
-                status::finish(code as i32);
-                exit(code as i32)
+                // A signal death (OOM kill, crash) is 128 + signal, as Docker shows it.
+                let code = process::guest_exit_code(code);
+                status::finish(code);
+                exit(code)
             }
             Err(m) => Err(m),
         },
