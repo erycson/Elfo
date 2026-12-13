@@ -692,13 +692,35 @@ fn memory() -> Option<(u64, u64)> {
     Some((vm.VirtualSize as u64, vm.WorkingSetSize as u64))
 }
 
+/// A CPU mask as the kernel writes it: `0-3,6`.
+fn cpu_list(mask: u64) -> String {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < 64 {
+        if mask >> i & 1 == 1 {
+            let from = i;
+            while i < 63 && mask >> (i + 1) & 1 == 1 {
+                i += 1;
+            }
+            out.push(if from == i {
+                from.to_string()
+            } else {
+                format!("{from}-{i}")
+            });
+        }
+        i += 1;
+    }
+    out.join(",")
+}
+
 /// Contents of /proc/self/status (without CPU times, which are in stat).
 fn status(p: &Process) -> String {
     let pid = pid_text();
     let (vsize, rss) = memory().unwrap_or((0, 0));
     let i = crate::cred::ids();
+    let cpus = crate::sys::info::thread_mask(crate::sys::info::current_thread());
     format!(
-        "Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nGroups:\t{}\n{}",
+        "Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nGroups:\t{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
         comm(p),
         ppid(),
         i[0],
@@ -713,7 +735,8 @@ fn status(p: &Process) -> String {
         rss / 1024,
         tids().len(),
         crate::cred::group_list(),
-        crate::caps::status_lines()
+        crate::caps::status_lines(),
+        cpu_list(cpus)
     )
 }
 

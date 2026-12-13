@@ -654,3 +654,49 @@ fn shared_ipc_namespaces() {
     ok(&home, &["rm", "-f", "a", "p"]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Volumes are case sensitive (ext4 in Docker), and the guest sees and sets its CPUs.
+#[test]
+fn volume_case_and_cpus() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("elfo-case-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+
+    let script = "b=/bin/busybox; echo 1 >/v/A; echo 2 >/v/a; $b mkdir /v/d; echo 3 >/v/d/X; \
+        echo 4 >/v/d/x; $b cat /v/A /v/a /v/d/X /v/d/x";
+    for volume in ["/v", "named:/v"] {
+        let out = ok(
+            &home,
+            &["run", "--rm", "-v", volume, "bb:1", "/bin/sh", "-c", script],
+        );
+        assert_eq!(out, "1\n2\n3\n4\n", "{volume}");
+    }
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--cpuset-cpus",
+            "0",
+            "bb:1",
+            "/bin/busybox",
+            "grep",
+            "Cpus",
+            "/proc/self/status",
+        ],
+    );
+    assert_eq!(out, "Cpus_allowed:\t1\nCpus_allowed_list:\t0\n");
+    let _ = std::fs::remove_dir_all(&root);
+}

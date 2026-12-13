@@ -217,6 +217,11 @@ pub fn tids() -> Vec<u32> {
         .collect()
 }
 
+/// Windows handle of guest thread `tid`.
+pub fn handle(tid: u32) -> Option<HANDLE> {
+    find(tid).map(|i| LINES[i].handle.load(SeqCst) as HANDLE)
+}
+
 /// Entry of guest thread `tid`.
 pub fn find(tid: u32) -> Option<usize> {
     (0..MAX)

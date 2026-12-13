@@ -8,7 +8,7 @@ use crate::mem;
 use crate::tree;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{
@@ -16,8 +16,9 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
-    GetProcessAffinityMask, GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, SetPriorityClass,
+    GetCurrentProcessorNumber, GetCurrentThread, GetProcessAffinityMask, GetProcessTimes,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+    SetThreadAffinityMask,
 };
 
 const PAGE: u64 = 4096;
@@ -147,10 +148,86 @@ fn process_mask() -> u64 {
     process.max(1) as u64
 }
 
-pub fn sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
-    if !is_this(pid) {
-        return -ESRCH;
+/// The thread a `sched_*affinity` call names (0 = the caller); only those of this process.
+fn affinity_thread(pid: u64) -> Option<HANDLE> {
+    match pid {
+        // SAFETY: pseudo-handle of the current thread.
+        0 => Some(unsafe { GetCurrentThread() }),
+        _ => u32::try_from(pid).ok().and_then(crate::threads::handle),
     }
+}
+
+/// THREAD_BASIC_INFORMATION.
+#[repr(C)]
+struct ThreadBasic {
+    exit: i32,
+    teb: usize,
+    ids: [usize; 2],
+    affinity: usize,
+    priority: [i32; 2],
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationThread(
+        thread: HANDLE,
+        class: i32,
+        info: *mut ThreadBasic,
+        len: u32,
+        written: *mut u32,
+    ) -> i32;
+}
+
+pub fn current_thread() -> HANDLE {
+    // SAFETY: pseudo-handle, no preconditions.
+    unsafe { GetCurrentThread() }
+}
+
+/// The CPUs a thread of this process may run on.
+pub fn thread_mask(h: HANDLE) -> u64 {
+    // SAFETY: plain C data, zeroed, with its size passed; class 0 is ThreadBasicInformation.
+    unsafe {
+        let mut b: ThreadBasic = std::mem::zeroed();
+        let size = size_of::<ThreadBasic>() as u32;
+        if NtQueryInformationThread(h, 0, &mut b, size, std::ptr::null_mut()) < 0 {
+            return process_mask();
+        }
+        b.affinity as u64
+    }
+}
+
+pub fn getcpu(cpu: u64, node: u64) -> i64 {
+    if cpu != 0 {
+        // SAFETY: no preconditions; the guest passed a u32.
+        unsafe { mem::write(cpu, 4, u64::from(GetCurrentProcessorNumber())) };
+    }
+    if node != 0 {
+        // SAFETY: the guest passed a u32.
+        unsafe { mem::write(node, 4, 0) };
+    }
+    0
+}
+
+pub fn sched_setaffinity(pid: u64, size: u64, mask: u64) -> i64 {
+    let Some(thread) = affinity_thread(pid) else {
+        return -ESRCH;
+    };
+    if mask == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: the guest passed `size` bytes; only the first 64 CPUs exist here.
+    let wanted = unsafe { mem::read(mask, size.min(8) as usize) } & process_mask();
+    // SAFETY: a live thread of this process.
+    if wanted == 0 || unsafe { SetThreadAffinityMask(thread, wanted as usize) } == 0 {
+        return -EINVAL;
+    }
+    0
+}
+
+pub fn sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
+    let Some(thread) = affinity_thread(pid) else {
+        return -ESRCH;
+    };
     if size < 8 || !size.is_multiple_of(8) {
         return -EINVAL;
     }
@@ -158,7 +235,7 @@ pub fn sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
         return -EFAULT;
     }
     // SAFETY: mask has at least 8 bytes.
-    unsafe { mem::write(mask, 8, process_mask()) };
+    unsafe { mem::write(mask, 8, thread_mask(thread)) };
     8
 }
 

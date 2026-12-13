@@ -7,7 +7,7 @@ use crate::files::ops::AT_FDCWD;
 
 mod aio;
 mod fs;
-mod info;
+pub(crate) mod info;
 mod io;
 mod misc;
 mod proc;
@@ -197,6 +197,8 @@ const SYS_SYNC: u64 = 162;
 const SYS_NANOSLEEP: u64 = 35;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_SCHED_GETAFFINITY: u64 = 204;
+const SYS_SCHED_SETAFFINITY: u64 = 203;
+const SYS_GETCPU: u64 = 309;
 const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_UTIMES: u64 = 235;
 const SYS_MKDIRAT: u64 = 258;
@@ -600,6 +602,8 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
             0
         }
         SYS_SCHED_GETAFFINITY => info::sched_getaffinity(a[0], a[1], a[2]),
+        SYS_SCHED_SETAFFINITY => info::sched_setaffinity(a[0], a[1], a[2]),
+        SYS_GETCPU => info::getcpu(a[0], a[1]),
         SYS_GETPRIORITY => info::getpriority(a[0], a[1]),
         SYS_SETPRIORITY => info::setpriority(a[0], a[1], a[2]),
         SYS_NANOSLEEP => info::nanosleep(a[0], a[1]),

@@ -1064,6 +1064,7 @@ impl Image {
         {
             return;
         }
+        crate::store::case_sensitive(&v.host);
         // The owner and the mode go to the volume's record of permissions.
         crate::files::permissions::register_root(&v.host);
         let mount = v.guest.trim_end_matches('/');

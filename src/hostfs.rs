@@ -544,7 +544,11 @@ impl Broker {
             .iter()
             .filter_map(|r| {
                 let a = std::path::absolute(r).ok()?;
+                let new_volume = !a.exists() && a.starts_with(crate::store::home().join("volumes"));
                 let _ = std::fs::create_dir_all(&a);
+                if new_volume {
+                    crate::store::case_sensitive(&a);
+                }
                 Some(key(&std::fs::canonicalize(&a).unwrap_or(a)))
             })
             .collect();
@@ -582,9 +586,15 @@ impl Broker {
         }
         if let Ok(mut seen) = self.anon.1.lock()
             && seen.insert(name.to_string())
-            && let Ok(n) = std::env::var("ELFO_NAME")
         {
-            crate::containers::note_anonymous(&n, name);
+            // Here, in the parent: the guest's process cannot set the folder's case sensitivity.
+            let dir = crate::store::home().join("volumes").join(name);
+            if std::fs::create_dir(&dir).is_ok() {
+                crate::store::case_sensitive(&dir);
+            }
+            if let Ok(n) = std::env::var("ELFO_NAME") {
+                crate::containers::note_anonymous(&n, name);
+            }
         }
         true
     }

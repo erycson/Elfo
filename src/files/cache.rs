@@ -37,7 +37,7 @@ const MIN_CAP: u64 = 256 * 1024;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    fn NtSetInformationFile(
+    pub(crate) fn NtSetInformationFile(
         file: HANDLE,
         io: *mut IO_STATUS_BLOCK,
         info: *mut std::ffi::c_void,
