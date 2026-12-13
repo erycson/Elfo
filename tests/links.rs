@@ -54,18 +54,20 @@ fn native_and_lx_links_on_disk() {
     }
     // `unlink` of the link does not take the target; the native ones are Windows links, the others are not.
     assert!(root.join("target.txt").exists() && root.join("sub").is_dir());
-    assert!(
-        native(&root.join("sub/up"))
-            && native(&root.join("lc"))
-            && native(&root.join("lp2"))
-            && native(&root.join("ldup"))
-    );
+    // Without the privilege (or Developer Mode) Windows refuses native links and all of them are LX.
+    let allowed = std::os::windows::fs::symlink_file("x", root.join("probe")).is_ok();
+    for n in ["sub/up", "lc", "lp2", "ldup"] {
+        assert_eq!(native(&root.join(n)), allowed, "{n}");
+    }
     for lx in ["l2", "l3", "esc"] {
         assert!(!native(&root.join(lx)), "{lx} should be LX");
     }
-    assert_eq!(
-        std::fs::read_to_string(root.join("lp2")).unwrap(),
-        "contents"
-    );
+    // Windows only follows the native ones.
+    if allowed {
+        assert_eq!(
+            std::fs::read_to_string(root.join("lp2")).unwrap(),
+            "contents"
+        );
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

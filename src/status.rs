@@ -97,6 +97,10 @@ pub fn register(image: &str, restart: &str) {
     // SAFETY: still a single thread, before any work of the loader.
     unsafe { std::env::set_var(VAR_ID, id.to_string()) };
     let _ = std::fs::create_dir_all(dir());
+    // Windows reuses process ids: a `stop` or health left by an earlier holder is not ours.
+    for kind in ["ctl", "health"] {
+        let _ = std::fs::remove_file(ctl_dir().join(format!("elfo-{kind}-{id}")));
+    }
     let mut f = Fields::new();
     f.insert("pid".into(), id.to_string());
     f.insert("image".into(), image.to_string());

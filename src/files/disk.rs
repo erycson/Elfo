@@ -355,8 +355,8 @@ fn create_link_native(path: &Path, target: &str, limit: &Path) -> io::Result<boo
     if !real.starts_with(&lim) || real.components().next() != parent_real.components().next() {
         return Ok(false);
     }
-    crate::hostfs::symlink_native(path, &win, crate::hostfs::is_dir(&real))?;
-    Ok(true)
+    // Refused without Developer Mode or the link privilege: the LX format needs neither.
+    Ok(crate::hostfs::symlink_native(path, &win, crate::hostfs::is_dir(&real)).is_ok())
 }
 
 /// Print name (the text) of a native link: Linux `readlink`.
