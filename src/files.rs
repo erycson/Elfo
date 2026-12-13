@@ -414,6 +414,10 @@ fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
 const TRAILING: &[char] = &['.', ' '];
 
 fn name_host(name: &str) -> String {
+    // "." and ".." are not names: they come in the targets of relative links.
+    if matches!(name, "." | "..") {
+        return name.to_string();
+    }
     let last = name.char_indices().next_back().map(|(i, _)| i);
     name.char_indices()
         .map(|(i, c)| {
@@ -3194,6 +3198,7 @@ mod tests {
             assert_eq!(host_name(&last), rel.rsplit('/').next().unwrap());
         }
         assert!(host_join(base, "a/../../x").is_err());
+        assert_eq!((name_host("."), name_host("..")), (".".into(), "..".into()));
     }
 
     #[test]
