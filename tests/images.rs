@@ -436,3 +436,27 @@ fn a_new_volume_takes_the_owner_and_mode_of_the_image() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&ctx);
 }
+
+/// A private mapping of an image file is a view of the unpacked image: it has to behave like any
+/// other private mapping, and nothing of the rest of the image may show past the end of the file.
+#[test]
+fn private_mapping_of_an_image_file() {
+    let (home, ctx) = (folder("home-map"), folder("ctx-map"));
+    std::fs::copy(fixture("musl/imagemap"), ctx.join("imagemap")).expect("copy");
+    let big: Vec<u8> = (0..200_123u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(ctx.join("big.bin"), big).expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY imagemap /imagemap\nCOPY big.bin /big.bin\nENTRYPOINT [\"/imagemap\"]\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "map:1", ctx.to_str().expect("utf8")],
+    );
+    let text = ok(&home, &["run", "--rm", "map:1"]);
+    assert!(
+        text.contains("after_write ok") && !text.contains("FAILED"),
+        "{text}"
+    );
+}

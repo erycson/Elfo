@@ -623,6 +623,17 @@ impl RamNode {
                         n,
                     )
                 };
+                // A whole segment copied elsewhere (the code of a program): the image's pages
+                // leave the working set, as clean file pages that Linux would not count.
+                if n >= 64 << 10 {
+                    // SAFETY: unlocking what is not locked changes no content.
+                    unsafe {
+                        windows_sys::Win32::System::Memory::VirtualUnlock(
+                            (no.image + off) as *const _,
+                            n,
+                        )
+                    };
+                }
                 return n;
             }
             let mut done = 0usize;
@@ -681,6 +692,11 @@ impl RamNode {
             Self::own(n, l)?;
             Self::put(n, l, off, data)
         })
+    }
+
+    /// Where the content is in the mapped image, `(address, bytes)`, while nothing changed it.
+    pub fn image_bytes(&self) -> Option<(u64, u64)> {
+        self.with(|n, _| (n.image != 0).then_some((n.image, n.len)))
     }
 
     /// Makes the image's bytes the content of this new file, without copying them.

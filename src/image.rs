@@ -16,6 +16,7 @@
 use crate::compose::{Manifest, VolumeDecl};
 use crate::files::{self, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Volume};
 use crate::json::{self, J};
+use crate::mm::PAGE;
 use crate::sha256;
 use crate::tar::{self, Item};
 use std::borrow::Cow;
@@ -720,8 +721,67 @@ fn assemble(bytes: &[u8], keep: &dyn Fn(&[u8]) -> Cow<'static, [u8]>) -> Result<
     })
 }
 
+/// Files of this size or more start on a page boundary in the unpacked image, so that a private
+/// mapping of one is a view of it.
+pub const PAGED: u64 = 64 << 10;
+
+/// `layer` with each large file's content on a page boundary, when the layer begins at `base` of
+/// the unpacked image: a global header before the file's own headers fills the gap.
+fn paged(layer: &[u8], base: u64) -> Result<Cow<'_, [u8]>, String> {
+    let fail = |e: std::io::Error| format!("layer: {e}");
+    let mut archive = ::tar::Archive::new(std::io::Cursor::new(layer));
+    let mut out = Vec::new();
+    // Copied so far, and where the previous entry ends (the next one's headers start there).
+    let (mut copied, mut end) = (0, 0);
+    for entry in archive.entries_with_seek().map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        let kind = entry.header().entry_type();
+        // A sparse file's headers do not add up like the others: leave such a layer as it is.
+        if kind.is_gnu_sparse() {
+            return Ok(Cow::Borrowed(layer));
+        }
+        let data = entry.raw_file_position() as usize;
+        let size = entry.size();
+        if kind.is_file() && size >= PAGED {
+            let at = base + (out.len() + data - copied) as u64;
+            let gap = (at.next_multiple_of(PAGE) - at) as usize;
+            if gap != 0 {
+                out.extend_from_slice(&layer[copied..end]);
+                out.extend_from_slice(&padding(gap));
+                copied = end;
+            }
+        }
+        end = data + (size as usize).next_multiple_of(512);
+    }
+    if out.is_empty() {
+        return Ok(Cow::Borrowed(layer));
+    }
+    out.extend_from_slice(&layer[copied..]);
+    Ok(Cow::Owned(out))
+}
+
+/// A global header taking `gap` bytes (a multiple of 512) in a tar.
+fn padding(gap: usize) -> Vec<u8> {
+    let body = gap - 512;
+    let mut h = ::tar::Header::new_ustar();
+    h.set_entry_type(::tar::EntryType::XGlobalHeader);
+    h.set_path("pax_global_header").expect("short name");
+    h.set_mode(0o644);
+    h.set_size(body as u64);
+    h.set_cksum();
+    let mut v = h.as_bytes().to_vec();
+    if body != 0 {
+        // One pax record of exactly `body` bytes: "<length> comment=<filler>\n".
+        let head = format!("{body} comment=");
+        v.extend_from_slice(head.as_bytes());
+        v.resize(gap - 1, b'0');
+        v.push(b'\n');
+    }
+    v
+}
+
 /// The image with every layer uncompressed, next to the stored one (made once, shared by every
-/// container that runs it, as Docker's unpacked layers). A plain image is only linked.
+/// container that runs it, as Docker's unpacked layers), large files aligned for mapping.
 pub fn flat(path: &Path) -> Result<std::path::PathBuf, String> {
     let flat = path.with_extension("flat");
     let time = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -733,11 +793,7 @@ pub fn flat(path: &Path) -> Result<std::path::PathBuf, String> {
     let files = files_of(&bytes)?;
     let (config, layers) = parts(&files)?;
     let part = path.with_extension(format!("flat{}", std::process::id()));
-    if layers.iter().all(|l| matches!(l, Cow::Borrowed(_))) {
-        fs::hard_link(path, &part)
-            .or_else(|_| fs::copy(path, &part).map(drop))
-            .map_err(fail)?;
-    } else {
+    {
         let mut out = ::tar::Builder::new(fs::File::create(&part).map_err(fail)?);
         let mut put = |name: &str, data: &[u8]| {
             let mut h = ::tar::Header::new_gnu();
@@ -749,8 +805,14 @@ pub fn flat(path: &Path) -> Result<std::path::PathBuf, String> {
         let manifest = serde_json::json!([{"Config": "config.json", "Layers": names}]);
         put("manifest.json", manifest.to_string().as_bytes()).map_err(fail)?;
         put("config.json", &config).map_err(fail)?;
+        let mut start = [manifest.to_string().len(), config.len()]
+            .iter()
+            .map(|&n| 512 + (n as u64).next_multiple_of(512))
+            .sum::<u64>();
         for (name, layer) in names.iter().zip(&layers) {
-            put(name, layer).map_err(fail)?;
+            let layer = paged(layer, start + 512)?;
+            put(name, &layer).map_err(fail)?;
+            start += 512 + (layer.len() as u64).next_multiple_of(512);
         }
         out.into_inner().map_err(fail)?;
     }

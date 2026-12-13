@@ -10,7 +10,7 @@ use windows_sys::Wdk::Storage::FileSystem::{NtCreateSection, NtFlushVirtualMemor
 use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
-    INVALID_HANDLE_VALUE, NTSTATUS,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, NTSTATUS, SetHandleInformation,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
@@ -222,6 +222,27 @@ pub fn create_for_file(file: HANDLE, prot: u32) -> Result<Section, i64> {
         )
     };
     check(st).map(|()| Section(h))
+}
+
+/// Image files mapped whole by the loader: (address, bytes, section over the file).
+static IMAGES: std::sync::Mutex<Vec<(u64, u64, std::sync::Arc<Section>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Registers the read-only view of `len` bytes at `base` over the image section `h`, which is
+/// kept open (and inheritable, for `fork`) so private mappings of its files can be views of it.
+pub fn keep_image(base: u64, len: u64, h: HANDLE) {
+    // SAFETY: a handle of this process, owned from here on.
+    unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+    let mut all = IMAGES.lock().expect("image sections mutex poisoned");
+    all.push((base, len, std::sync::Arc::new(Section(h))));
+}
+
+/// The image section holding the byte at `ptr`, and its offset there.
+pub fn image_at(ptr: u64) -> Option<(std::sync::Arc<Section>, u64)> {
+    let all = IMAGES.lock().expect("image sections mutex poisoned");
+    all.iter()
+        .find(|(base, len, _)| (*base..base + len).contains(&ptr))
+        .map(|(base, _, sec)| (std::sync::Arc::clone(sec), ptr - base))
 }
 
 /// Pagefile-backed memory section of `size` bytes (temp FS). The contents vanish when the last

@@ -64,6 +64,15 @@ enum Origin {
         prot: u32,
     },
     Ram(Arc<RamNode>),
+    /// A private mapping of a file of the image that nothing changed: views of the image file
+    /// itself, so pages are read when touched and shared by every process that has them.
+    Image {
+        node: Arc<RamNode>,
+        sec: Arc<Section>,
+        /// Where the file starts in the section (a page boundary), and its size.
+        at: u64,
+        len: u64,
+    },
 }
 
 /// Piece that can be mapped from a file offset.
@@ -113,6 +122,15 @@ impl Origin {
                 len: n.min(max),
                 visible: n.min(max),
             })),
+            Origin::Image { sec, at, len, .. } => Ok((off < *len).then(|| {
+                let visible = (*len - off).min(max);
+                Span {
+                    sec: Arc::clone(sec),
+                    sec_off: at + off,
+                    len: visible.next_multiple_of(PAGE),
+                    visible,
+                }
+            })),
         }
     }
 }
@@ -140,6 +158,8 @@ impl View {
                     && (self.visible == self.len || self.off + self.visible == size)
             }
             Origin::Ram(node) => node.show(self.off, self.len, &self.sec),
+            // Private, over a file that stays as it was.
+            Origin::Image { .. } => true,
         }
     }
 }
@@ -418,10 +438,16 @@ fn mount_view(st: &mut State, addr: u64, v: View, saved: &Saved) -> Result<(), i
         match &*v.origin {
             Origin::Disk { prot, .. } => *prot,
             Origin::Ram(_) => PAGE_READWRITE,
+            Origin::Image { .. } => PAGE_WRITECOPY,
         }
     };
     section::fill(addr, &v.sec, v.sec_off, v.visible, initial)?;
     let len = v.len;
+    if matches!(*v.origin, Origin::Image { .. }) && v.visible < len {
+        // What follows the file in its last page is the rest of the image: it reads as zeros.
+        // SAFETY: inside the page just mapped copy-on-write, with no one else looking yet.
+        unsafe { crate::mem::slice_mut(addr + v.visible, (len - v.visible) as usize) }.fill(0);
+    }
     st.views.insert(addr, v);
     protect_views(st, addr, addr + len)?;
     for (p, data) in saved {
@@ -1030,7 +1056,7 @@ fn map_of(fd: u64, off: u64, shared: bool, writable: bool) -> Result<Map, i64> {
                 }
                 write = false;
             }
-            Origin::Ram(node)
+            image_origin(&node, off, shared).unwrap_or(Origin::Ram(node))
         }
     };
     Ok(Map {
@@ -1038,6 +1064,22 @@ fn map_of(fd: u64, off: u64, shared: bool, writable: bool) -> Result<Map, i64> {
         off,
         shared,
         write,
+    })
+}
+
+/// The views of the image file for a private mapping of `node`, if its content is still there
+/// and starts on a page boundary. Small files are not worth a view of their own.
+fn image_origin(node: &Arc<RamNode>, off: u64, shared: bool) -> Option<Origin> {
+    let (ptr, len) = node.image_bytes()?;
+    if shared || len < crate::image::PAGED || off >= len {
+        return None;
+    }
+    let (sec, at) = section::image_at(ptr)?;
+    at.is_multiple_of(PAGE).then(|| Origin::Image {
+        node: Arc::clone(node),
+        sec,
+        at,
+        len,
     })
 }
 
@@ -1271,7 +1313,7 @@ fn materialize(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     }
     let source = match &*m.origin {
         Origin::Disk { f, .. } => Source::Disk(f.try_clone().map_err(|_| -ENOMEM)?),
-        Origin::Ram(node) => Source::Ram(Arc::clone(node)),
+        Origin::Ram(node) | Origin::Image { node, .. } => Source::Ram(Arc::clone(node)),
     };
     remove(st, a, b)?;
     allocate_anon(st, a, b - a)?;
@@ -1411,7 +1453,7 @@ pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
             Origin::Disk { f, prot, .. } if *prot == PAGE_READWRITE => {
                 files::punch_mapped(f, off, n)
             }
-            Origin::Disk { .. } => Err(-EOPNOTSUPP),
+            Origin::Disk { .. } | Origin::Image { .. } => Err(-EOPNOTSUPP),
         };
         if let Err(e) = r {
             return e;

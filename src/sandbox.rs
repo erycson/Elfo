@@ -842,10 +842,17 @@ pub fn map_file(path: &std::path::Path) -> Result<&'static [u8], String> {
     let file = File::open(path).map_err(fail)?;
     let size = file.metadata().map_err(fail)?.len() as usize;
     let h = file_section(&file, size)?;
-    let view = map(h as usize, size);
-    // SAFETY: the view keeps the section alive.
-    unsafe { CloseHandle(h) };
-    view
+    match map(h as usize, size) {
+        Ok(view) => {
+            crate::section::keep_image(view.as_ptr() as u64, size as u64, h);
+            Ok(view)
+        }
+        Err(e) => {
+            // SAFETY: created above and not handed out.
+            unsafe { CloseHandle(h) };
+            Err(e)
+        }
+    }
 }
 
 /// Anonymous section with a copy of `data`.
@@ -906,6 +913,8 @@ pub fn start_child_ac() -> Result<Option<(Input, &'static [u8])>, String> {
     };
     hostfs::link_remote(hex(req)?, hex(rep)?, PathBuf::from(folder));
     let bytes_img = map(hex(h_img)?, hex(t_img)?)?;
+    let h = hex(h_img)? as HANDLE;
+    crate::section::keep_image(bytes_img.as_ptr() as u64, bytes_img.len() as u64, h);
     let json = map(hex(h_pkt)?, hex(t_pkt)?)?;
     let e = Input::from_json(&String::from_utf8_lossy(json))?;
     Ok(Some((e, bytes_img)))

@@ -58,6 +58,10 @@ pub fn entries(b: &[u8]) -> Result<Vec<(Item, Data)>, String> {
         let mut e = e.map_err(|e| format!("tar: {e}"))?;
         let h = e.header();
         let kind = h.entry_type().as_byte();
+        // A global header names no file (the unpacked image uses them as padding).
+        if kind == b'g' {
+            continue;
+        }
         let mut item = Item {
             path: text_of(&e.path_bytes()),
             kind: if kind == 0 { FILE } else { kind },
