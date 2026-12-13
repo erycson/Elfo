@@ -24,6 +24,14 @@ fn text_of(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// A uid or gid field. `docker save` writes zero as an all-NUL field, which is not octal.
+fn owner(field: &[u8], read: impl FnOnce() -> std::io::Result<u64>) -> Result<u32, String> {
+    if field.iter().all(|&c| c == 0 || c == b' ') {
+        return Ok(0);
+    }
+    Ok(read().map_err(|e| format!("tar: {e}"))? as u32)
+}
+
 /// Reads all entries of a tar (ustar, pax and GNU long names).
 pub fn read(b: &[u8]) -> Result<Vec<Item>, String> {
     let mut items = Vec::new();
@@ -36,8 +44,8 @@ pub fn read(b: &[u8]) -> Result<Vec<Item>, String> {
             path: text_of(&e.path_bytes()),
             kind: if kind == 0 { FILE } else { kind },
             mode: h.mode().map_err(|e| format!("tar: {e}"))?,
-            uid: h.uid().map_err(|e| format!("tar: {e}"))? as u32,
-            gid: h.gid().map_err(|e| format!("tar: {e}"))? as u32,
+            uid: owner(&h.as_old().uid, || h.uid())?,
+            gid: owner(&h.as_old().gid, || h.gid())?,
             target: e.link_name_bytes().map(|a| text_of(&a)).unwrap_or_default(),
             data: Vec::new(),
         };
@@ -132,6 +140,18 @@ mod tests {
             e.write(i);
         }
         e.close()
+    }
+
+    #[test]
+    fn empty_owner_fields_are_zero() {
+        let mut t = mount(&[item("f", FILE, 0o644, b"x", "")]);
+        t[108..124].fill(0);
+        // The checksum counts its own field as spaces.
+        t[148..156].fill(b' ');
+        let sum: u32 = t[..512].iter().map(|&c| u32::from(c)).sum();
+        t[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let read = read(&t).unwrap();
+        assert_eq!((read[0].uid, read[0].gid), (0, 0));
     }
 
     #[test]

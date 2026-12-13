@@ -272,9 +272,12 @@ pub struct Conflict {
     owner: u64,
 }
 
+/// The blocking lock that starts first: `F_GETLK` must not depend on which slot of the table
+/// each record took.
 fn conflict(t: &mut Table, p: &Request, owner: u64) -> Option<Conflict> {
     let write = p.write?;
     let flock = p.class == Class::Flock;
+    let mut first: Option<Conflict> = None;
     for r in &mut t.records {
         if !r.matches_file(p.key)
             || r.flock() != flock
@@ -282,11 +285,12 @@ fn conflict(t: &mut Table, p: &Request, owner: u64) -> Option<Conflict> {
             || r.start > p.end
             || r.end < p.start
             || (!write && r.write == 0)
+            || first.as_ref().is_some_and(|c| c.start <= r.start)
             || !r.scan()
         {
             continue;
         }
-        return Some(Conflict {
+        first = Some(Conflict {
             write: r.write != 0,
             start: r.start,
             end: r.end,
@@ -294,7 +298,7 @@ fn conflict(t: &mut Table, p: &Request, owner: u64) -> Option<Conflict> {
             owner: r.owner,
         });
     }
-    None
+    first
 }
 
 /// Replaces what `owner` has in the range with the request, merging and splitting as Linux does.
