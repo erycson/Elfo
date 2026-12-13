@@ -452,9 +452,9 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
                         "create_host_path" => {
                             create_host = boolean(scalar(x, "volumes.bind.create_host_path")?)?;
                         }
-                        "propagation" | "selinux" | "recursive" => m_out.warnings.push(format!(
-                            "`volumes.bind.{key}` has no effect in Elfo (no mount namespaces)"
-                        )),
+                        // As Docker on a host without SELinux and without mounts under the
+                        // source: accepted, with nothing to change.
+                        "propagation" | "selinux" | "recursive" => {}
                         other => return Err(format!("volumes.bind: unsupported key: {other}")),
                     }
                 }

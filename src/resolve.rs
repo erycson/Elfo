@@ -36,6 +36,9 @@ pub struct Decl {
     pub internal: bool,
     pub labels: Vec<(String, String)>,
     pub driver_opts: Vec<(String, String)>,
+    /// Of a network: the first `ipam.config` entry.
+    pub subnet: String,
+    pub gateway: String,
     /// Used by some enabled service.
     pub used: bool,
 }
@@ -1297,6 +1300,8 @@ fn build(r: &mut Resolved, model: Map, o: &Options) -> Result<(), String> {
                     .collect(),
                 _ => Vec::new(),
             },
+            subnet: ipam_of(d, "subnet"),
+            gateway: ipam_of(d, "gateway"),
             used: false,
         }
     };
@@ -1306,13 +1311,6 @@ fn build(r: &mut Resolved, model: Map, o: &Options) -> Result<(), String> {
         .map(|(k, d)| decl(k, d, truthy(get(d, "internal"))))
         .collect();
     for (k, d) in &net_decls {
-        for key in ["ipam", "enable_ipv6", "enable_ipv4"] {
-            if get(d, key).is_some() {
-                r.warnings.push(format!(
-                    "network {k}: `{key}` has no effect in Elfo (addresses are 127.77.0.n)"
-                ));
-            }
-        }
         if let Some(drv) = get(d, "driver").and_then(Value::text)
             && !matches!(drv, "bridge" | "default" | "local")
         {
@@ -1609,25 +1607,34 @@ fn names_of_networks(svc: &str, s: &mut Map, r: &mut Resolved) -> Result<(), Str
         };
         r.networks[idx].used = true;
         let mut opts = opts.map().map(<[_]>::to_vec).unwrap_or_default();
-        for k in [
-            "ipv4_address",
-            "ipv6_address",
-            "link_local_ips",
-            "mac_address",
-            "driver_opts",
-            "interface_name",
-        ] {
-            if get(&opts, k).is_some() {
-                r.warnings.push(format!(
-                    "service {svc}: network {key}: `{k}` has no effect in Elfo (addresses are 127.77.0.n)"
-                ));
-                opts.retain(|(x, _)| x != k);
-            }
+        if get(&opts, "interface_name").is_some() {
+            r.warnings.push(format!(
+                "service {svc}: network {key}: `interface_name` has no effect in Elfo (the interface is eth0)"
+            ));
         }
+        // Options of the bridge driver: there is no bridge to hand them to.
+        opts.retain(|(x, _)| x != "driver_opts" && x != "interface_name");
         out.push((r.networks[idx].name.clone(), Value::Map(opts)));
     }
     set(s, "networks", Value::Map(out));
     Ok(())
+}
+
+/// `ipam.config[0].<key>` of a network declaration.
+fn ipam_of(d: &Map, key: &str) -> String {
+    let first = match get(d, "ipam")
+        .and_then(Value::map)
+        .and_then(|i| get(i, "config"))
+    {
+        Some(Value::List(l)) => l.first(),
+        _ => None,
+    };
+    first
+        .and_then(Value::map)
+        .and_then(|c| get(c, key))
+        .and_then(Value::text)
+        .unwrap_or("")
+        .to_string()
 }
 
 /// `secrets` / `configs` of a service become read-only bind mounts of the file.

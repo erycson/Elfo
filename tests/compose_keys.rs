@@ -92,7 +92,7 @@ fn hostname_extra_hosts_and_dns() {
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{}", describe(&o));
     for want in [
-        "127.0.0.1\tweb1",
+        "127.77.0.1\tweb1",
         "10.1.2.3\tdb.local",
         "nameserver 9.9.9.9",
         "search corp.test",

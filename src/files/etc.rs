@@ -50,13 +50,78 @@ struct Extra {
     hostname: String,
     /// Peers on the container's networks, kept current by the control thread.
     peers: Vec<(String, String)>,
+    /// Lines of the peers in the `/etc/hosts` of a container's own filesystem (`install`).
+    written: Option<String>,
 }
 
 /// Replaces the names of the container's network peers (`/etc/hosts` shows them from now on).
 pub fn set_peers(peers: Vec<(String, String)>) {
-    if let Some(x) = EXTRA.lock().expect("etc").as_mut() {
-        x.peers = peers;
+    let mut g = EXTRA.lock().expect("etc");
+    let Some(x) = g.as_mut() else {
+        return;
+    };
+    x.peers = peers;
+    let lines = lines_of(&x.peers);
+    let Some(old) = x.written.as_ref().filter(|old| **old != lines) else {
+        return;
+    };
+    // What the guest added to the file stays: only the block of the peers is replaced.
+    if let Some(data) = super::contents_of("/etc/hosts") {
+        let mut text = String::from_utf8_lossy(&data).into_owned();
+        if !old.is_empty() {
+            text = text.replacen(old.as_str(), "", 1);
+        }
+        text.push_str(&lines);
+        super::replace_contents("/etc/hosts", text.as_bytes());
     }
+    x.written = Some(lines);
+}
+
+/// `#<service>` entries are routes for fixed addresses, not names.
+fn lines_of(peers: &[(String, String)]) -> String {
+    peers
+        .iter()
+        .filter(|(h, _)| !h.starts_with('#'))
+        .map(|(h, ip)| format!("{ip}\t{h}\n"))
+        .collect()
+}
+
+/// A container engine mounts its own `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` over
+/// whatever the image brings. `ip` is the container's address, listed with its hostname.
+pub fn install(ip: &str) -> Result<(), String> {
+    let (hosts, hostname) = {
+        let mut g = EXTRA.lock().expect("etc");
+        let Some(x) = g.as_mut() else {
+            return Ok(());
+        };
+        let mut t =
+            String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+        for (h, ip) in &x.hosts {
+            t.push_str(&format!("{ip}\t{h}\n"));
+        }
+        let lines = lines_of(&x.peers);
+        // On a user network the peers already carry the container's own line.
+        let own = format!("{ip}\t{}\n", x.hostname);
+        if !x.hostname.is_empty() && !lines.contains(&own) {
+            t.push_str(&own);
+        }
+        t.push_str(&lines);
+        x.written = Some(lines);
+        (t, x.hostname.clone())
+    };
+    let name = if hostname.is_empty() {
+        "localhost"
+    } else {
+        &hostname
+    };
+    for (path, data) in [
+        ("/etc/hosts", hosts.into_bytes()),
+        ("/etc/hostname", format!("{name}\n").into_bytes()),
+        ("/etc/resolv.conf", resolv()),
+    ] {
+        super::mount_file(path, &data)?;
+    }
+    Ok(())
 }
 
 /// Service number behind a fixed address (`ip` in text), from the routes the peers file carries.
@@ -79,6 +144,7 @@ pub fn configure(hosts: &[(String, String)], dns: &[String], search: &[String], 
         search: search.to_vec(),
         hostname: hostname.to_string(),
         peers: Vec::new(),
+        written: None,
     });
 }
 

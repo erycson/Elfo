@@ -523,6 +523,20 @@ fn say(ctx: &Ctx, text: &str) {
 /// The Compose file of one container: its service, with what only the project handles removed.
 fn unit_doc(ctx: &Ctx, svc: &str, number: u32, name: &str, oneoff: bool) -> Result<Map, String> {
     let mut s: Map = service(ctx, svc)?.to_vec();
+    // The fixed addresses are the container's; `networks` itself is the project's. A one-off
+    // container leaves them to the service.
+    if !oneoff && let Some(Value::Map(nets)) = get(&s, "networks").cloned() {
+        for key in [
+            "ipv4_address",
+            "ipv6_address",
+            "mac_address",
+            "link_local_ips",
+        ] {
+            if let Some(v) = nets.iter().find_map(|(_, o)| get(o.map()?, key)) {
+                set(&mut s, key, v.clone());
+            }
+        }
+    }
     for k in [
         "depends_on",
         "networks",
@@ -682,7 +696,7 @@ fn ensure_resources(ctx: &Ctx, services: &[String]) -> Result<(), String> {
         let mut labels = d.labels.clone();
         labels.push((LABEL_PROJECT.into(), ctx.r.name.clone()));
         labels.push(("com.docker.compose.network".into(), d.key.clone()));
-        if resources::ensure_network(&n, &labels, d.internal)? {
+        if resources::ensure_network(&n, &labels, d.internal, (&d.subnet, &d.gateway))? {
             say(ctx, &format!("Network {n}  Created"));
         }
     }

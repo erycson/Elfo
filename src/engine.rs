@@ -1083,10 +1083,20 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         "Config": {
             "Image": image,
             "Labels": labels,
-            "Hostname": reg.get("hostname").cloned().unwrap_or_default(),
+            "Hostname": hostname_of(&spec, st.get("id")),
         },
         "NetworkSettings": network_settings(&spec),
     }))
+}
+
+/// The `hostname` of the container's file, or its id, as Docker names it.
+fn hostname_of(spec: &std::collections::BTreeMap<String, String>, id: Option<&String>) -> String {
+    spec.get("file")
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| crate::compose::parse(&t).ok())
+        .map(|m| m.hostname)
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| id.cloned().unwrap_or_default())
 }
 
 /// `IPAddress` and `MacAddress` as the container's `eth0` shows them.

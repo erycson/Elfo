@@ -855,6 +855,10 @@ fn network_row(name: &str) -> Value {
             .filter(|n| c::running(n).is_some())
             .collect()
     };
+    let prefix = m["subnet"]
+        .as_str()
+        .and_then(|s| s.split_once('/'))
+        .map_or("32", |(_, p)| p);
     for n in list {
         let st = c::read(&n);
         let id = st.get("id").cloned().unwrap_or_default();
@@ -863,7 +867,7 @@ fn network_row(name: &str) -> Value {
             id.clone(),
             json!({
                 "Name": n, "EndpointID": sha256::hex(format!("{name}/{id}").as_bytes()),
-                "MacAddress": "", "IPv4Address": if idx.is_empty() { String::new() } else { format!("{}/32", fixed_address(&n).unwrap_or_else(|| format!("127.77.0.{idx}"))) },
+                "MacAddress": "", "IPv4Address": if idx.is_empty() { String::new() } else { format!("{}/{prefix}", fixed_address(&n).unwrap_or_else(|| format!("127.77.0.{idx}"))) },
                 "IPv6Address": "",
             }),
         );
@@ -983,19 +987,6 @@ fn network_create(args: &[String]) -> i32 {
                 }
                 Err(e) => return fail(e),
             }
-        }
-    }
-    for k in [
-        "--ip-range",
-        "--aux-address",
-        "--ipam-opt",
-        "--ingress",
-        "--scope",
-    ] {
-        if has(&flags, &[k]) {
-            eprintln!(
-                "[loader] warning: network create {k}: accepted, it has no effect (addresses are 127.77.0.n)"
-            );
         }
     }
     let flag = |n: &str| val(&flags, &[n]).is_none_or(|v| v != "false") && has(&flags, &[n]);
@@ -1754,6 +1745,7 @@ pub fn ensure_network(
     name: &str,
     labels: &[(String, String)],
     internal: bool,
+    (subnet, gateway): (&str, &str),
 ) -> Result<bool, String> {
     if network_exists(name) {
         return Ok(false);
@@ -1765,7 +1757,7 @@ pub fn ensure_network(
         .collect();
     let meta = json!({
         "id": id, "driver": "bridge", "internal": internal, "attachable": false, "ipv6": false,
-        "labels": lab, "options": {}, "created": iso8601(c::now()), "subnet": "", "gateway": "",
+        "labels": lab, "options": {}, "created": iso8601(c::now()), "subnet": subnet, "gateway": gateway,
     });
     write_json(&meta_dir("networks").join(format!("{name}.json")), &meta)?;
     emit(

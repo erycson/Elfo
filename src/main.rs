@@ -401,9 +401,21 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             status::record(id, c);
         }
     }
+    let short_id = status::current_id()
+        .and_then(|id| status::get(id, "name"))
+        .and_then(|n| containers::read(&n).remove("id"));
+    if let (Some(short), Some(id)) = (&short_id, status::current_id())
+        && status::get(id, "hostname").is_none()
+    {
+        status::set(id, "hostname", short);
+    }
     // The manifest limits apply through the Job Object.
     // SAFETY: there is still only one thread, before any loader work.
     unsafe {
+        match short_id {
+            Some(short) => env::set_var(loader::VAR_HOSTNAME, short),
+            None => env::remove_var(loader::VAR_HOSTNAME),
+        }
         if let Some(c) = compose.as_ref()
             && let Some(b) = sandbox::memory_of(c.memory, c.limits.num("memswap"))
         {

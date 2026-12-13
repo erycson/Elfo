@@ -316,3 +316,105 @@ fn memory_limit_is_of_the_container() {
     ok(&home, &["rm", "f", "one"]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn hosts_files_and_fixed_address() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("elfo-hosts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(ctx.join("hosts"), "127.0.0.1 from-the-image\n").expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY hosts /etc/hosts\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+
+    // The engine's files take the place of the image's, and the name is the short id.
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--name",
+            "h",
+            "--add-host",
+            "x:1.2.3.4",
+            "bb:1",
+            "sh",
+            "-c",
+            "PATH=/bin; busybox hostname; echo $HOSTNAME; busybox cat /etc/hosts",
+        ],
+    );
+    let id = ok(&home, &["inspect", "h", "-f", "{{.Config.Hostname}}"]);
+    let id = id.trim();
+    assert_eq!(id.len(), 12, "{id}");
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some(id), "{out}");
+    assert_eq!(lines.next(), Some(id), "{out}");
+    assert!(out.contains("1.2.3.4\tx\n"), "{out}");
+    assert!(out.contains(&format!("\t{id}\n")), "{out}");
+    assert!(!out.contains("from-the-image"), "{out}");
+
+    let file = root.join("compose.yaml");
+    std::fs::write(
+        &file,
+        "name: fixedip
+services:
+  db:
+    image: bb:1
+    command: busybox nc -lk -p 5000 -e /bin/busybox echo pong
+    networks:
+      n:
+        ipv4_address: 172.28.0.10
+  web:
+    image: bb:1
+    command: busybox sleep 60
+    networks: [n]
+networks:
+  n:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+",
+    )
+    .expect("write");
+    let file = file.to_str().expect("utf8");
+    ok(&home, &["compose", "-f", file, "up", "-d"]);
+    let out = elfo(
+        &home,
+        &[
+            "compose",
+            "-f",
+            file,
+            "exec",
+            "-T",
+            "web",
+            "sh",
+            "-c",
+            "busybox sleep 2; busybox cat /etc/hosts; busybox nc 172.28.0.10 5000; busybox nc db 5000",
+        ],
+    );
+    let inspect = ok(
+        &home,
+        &[
+            "network",
+            "inspect",
+            "fixedip_n",
+            "-f",
+            "{{json .IPAM.Config}} {{range .Containers}}{{.IPv4Address}} {{end}}",
+        ],
+    );
+    ok(&home, &["compose", "-f", file, "down", "-t", "1"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("172.28.0.10\tdb\n"), "{}", describe(&out));
+    assert!(text.ends_with("pong\npong\n"), "{}", describe(&out));
+    assert!(inspect.contains("172.28.0.0/16"), "{inspect}");
+    assert!(inspect.contains("172.28.0.10/16"), "{inspect}");
+    let _ = std::fs::remove_dir_all(&root);
+}

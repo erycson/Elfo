@@ -699,6 +699,40 @@ pub fn seed(
     Ok(())
 }
 
+/// The file at `path` of the container's own filesystem, unless a volume took its place.
+fn own_file(path: &str) -> Option<std::sync::Arc<RamNode>> {
+    with(|t| {
+        let key = ram_key(t, path)?;
+        match t.ram.get(&key) {
+            Some(RamEntry::File(no)) => Some(no.clone()),
+            _ => None,
+        }
+    })
+}
+
+pub fn contents_of(path: &str) -> Option<Vec<u8>> {
+    let no = own_file(path)?;
+    let mut data = vec![0; no.size() as usize];
+    let n = no.read_at(0, &mut data);
+    data.truncate(n);
+    Some(data)
+}
+
+/// Rewrites a file in place (open descriptors see the new contents).
+pub fn replace_contents(path: &str, data: &[u8]) {
+    if let Some(no) = own_file(path) {
+        let _ = no.set_len(0).and_then(|()| no.write_at(0, data));
+    }
+}
+
+/// Puts a file of the container runtime over the image's (not over a volume).
+pub fn mount_file(path: &str, data: &[u8]) -> Result<(), String> {
+    if with(|t| ram_key(t, path).is_none()) {
+        return Ok(());
+    }
+    seed(path, S_IFREG | 0o644, 0, 0, data, None)
+}
+
 fn io_errno(e: &io::Error) -> i64 {
     // Windows codes that `ErrorKind` does not separate.
     let code = match e.raw_os_error() {
