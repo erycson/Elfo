@@ -4,7 +4,7 @@
 //! Files are written to the real disk: RAM only keeps what the guest mapped.
 
 pub mod cache;
-mod disk;
+pub(crate) mod disk;
 pub mod etc;
 pub mod fifo;
 pub mod inotify;
@@ -29,6 +29,7 @@ use crate::hostfs::Open as OpenOptions;
 use crate::procfs;
 pub use crate::ram::RamEntry;
 use crate::ram::{Cursor, RamNode, Space};
+use crate::sys::errno::ENXIO;
 use crate::sys::errno::*;
 use crate::{signals, threads};
 use meta::{S_IFCHR, S_IFIFO};
@@ -755,7 +756,11 @@ fn dev_stat(guest: &str) -> Option<Stat> {
             return Some(tty_stat());
         }
     }
-    let &(_, _, rdev) = DEVICES.iter().find(|d| d.0 == name)?;
+    let rdev = match name {
+        // Without a terminal it is there, but opening it answers ENXIO.
+        "tty" => 5 << 8,
+        _ => DEVICES.iter().find(|d| d.0 == name)?.2,
+    };
     let mut s = Stat::simple(S_IFCHR | 0o666, 0, ident(Path::new(guest)));
     s.rdev = rdev;
     Some(s)
@@ -774,7 +779,24 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             return Some(-EISDIR);
         }
         let mut entries = points();
-        entries.extend(DEVICES.iter().map(|d| (d.0.to_string(), DT_CHR)));
+        let mut names: BTreeMap<String, u8> =
+            DEVICES.iter().map(|d| (d.0.to_string(), DT_CHR)).collect();
+        names.insert("tty".to_string(), DT_CHR);
+        // What the container has in /dev besides the devices: shm and the links.
+        with(|t| {
+            for p in t.ram.paths("/dev/") {
+                let name = &p["/dev/".len()..];
+                if !name.contains('/') {
+                    let kind = match t.ram.get(&p) {
+                        Some(RamEntry::Dir(_)) => DT_DIR,
+                        Some(RamEntry::Link(..)) => DT_LNK,
+                        _ => DT_REG,
+                    };
+                    names.insert(name.to_string(), kind);
+                }
+            }
+        });
+        entries.extend(names);
         Fd::Dir {
             mark: locks::Mark::name(guest),
             entries,
@@ -788,6 +810,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             "stdout" => return Some(dup(1, 0)),
             "stderr" => return Some(dup(2, 0)),
             "tty" | "pts/0" if crate::tty::on() => return Some(dup(0, 0)),
+            "tty" => return Some(-ENXIO),
             _ => {}
         }
         let &(_, dev, _) = DEVICES.iter().find(|d| d.0 == name)?;

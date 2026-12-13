@@ -125,6 +125,10 @@ const SYS_OPENAT: u64 = 257;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_IOCTL: u64 = 16;
 const SYS_WRITEV: u64 = 20;
+const SYS_PREADV: u64 = 295;
+const SYS_PWRITEV: u64 = 296;
+const SYS_PREADV2: u64 = 327;
+const SYS_PWRITEV2: u64 = 328;
 const SYS_EXIT: u64 = 60;
 const SYS_GETPID: u64 = 39;
 const SYS_GETUID: u64 = 102;
@@ -333,7 +337,7 @@ fn call(nr: u64, a: [u64; 6]) -> i64 {
         };
         const MSG_NOSIGNAL: u64 = 0x4000;
         let generate_sigpipe = match nr {
-            SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_SENDFILE => true,
+            SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_PWRITEV2 | SYS_SENDFILE => true,
             SYS_SENDTO | SYS_SENDMMSG => a[3] & MSG_NOSIGNAL == 0,
             SYS_SENDMSG => a[2] & MSG_NOSIGNAL == 0,
             _ => false,
@@ -517,6 +521,10 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_UNLINKAT => fs::unlinkat(a[0], a[1], a[2]),
         SYS_MPROTECT => mm::mprotect(a[0], a[1], a[2]),
         SYS_WRITEV => io::writev(a[0], a[1], a[2]),
+        SYS_PREADV => fs::vector_at(a[0], a[1], a[2], a[3], 0, false, false),
+        SYS_PWRITEV => fs::vector_at(a[0], a[1], a[2], a[3], 0, true, false),
+        SYS_PREADV2 => fs::vector_at(a[0], a[1], a[2], a[3], a[5], false, true),
+        SYS_PWRITEV2 => fs::vector_at(a[0], a[1], a[2], a[3], a[5], true, true),
         SYS_IOCTL => fs::ioctl(a[0], a[1], a[2]),
         SYS_GETPID => proc::getpid(),
         SYS_GETPPID => proc::getppid(),

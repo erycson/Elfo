@@ -42,6 +42,9 @@ int main(int argc, char **argv) {
         printf("read=%d\n", r < 0 ? errno : 0);
         r = open("/etc/new", O_CREAT | O_WRONLY, 0644);
         printf("create=%d\n", r < 0 ? errno : 0);
+        // A folder that exists is EEXIST even where creating would not be allowed.
+        r = mkdir("/etc", 0755);
+        printf("mkdir=%d\n", r < 0 ? errno : 0);
     } else if (!strcmp(argv[1], "read")) {
         const char *l[] = {"/renamed", "/common", "/hard", "/exec", "/dir700", "/dir755", "/fifo", "/owner"};
         for (unsigned i = 0; i < sizeof l / sizeof *l; i++) show(l[i]);

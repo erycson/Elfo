@@ -3,6 +3,7 @@
 //! check starts with a test of one integer.
 
 use crate::files::{self, S_IFDIR, S_IFMT, S_IFREG, Stat};
+use crate::sys::errno::EEXIST;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -256,6 +257,19 @@ pub fn folder(g: &str) -> Result<(), i64> {
         Ok(s) if !allow(&s, W | X) => Err(-EACCES),
         _ => Ok(()),
     }
+}
+
+/// Creating a new name (mkdir, link): one that already exists is reported before any permission,
+/// as Linux does (`mkdir -p` counts on it). That includes root: Windows answers "access denied"
+/// for the folder a volume is mounted on.
+pub fn create(g: &str) -> Result<(), i64> {
+    if !root() {
+        search(g)?;
+    }
+    if files::ops::stat_at(0, g, false).is_ok() {
+        return Err(-EEXIST);
+    }
+    folder(g)
 }
 
 /// Removing or renaming: besides w+x on the folder, the sticky bit (`/tmp`) restricts it to the owner.

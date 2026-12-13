@@ -103,6 +103,67 @@ pub fn pwrite64(fd: u64, buf: u64, count: u64, off: u64) -> i64 {
     }
 }
 
+/// preadv, pwritev and their `2` forms: `off` -1 (only in the `2` forms) is the current position.
+pub fn vector_at(fd: u64, iov: u64, cnt: u64, off: u64, flags: u64, write: bool, two: bool) -> i64 {
+    const RWF_DSYNC: u64 = 2;
+    const RWF_SYNC: u64 = 4;
+    const RWF_APPEND: u64 = 0x10;
+    const RWF_ALL: u64 = 0x1f;
+    if flags & !RWF_ALL != 0 {
+        return -EOPNOTSUPP;
+    }
+    if cnt > 1024 {
+        return -EINVAL;
+    }
+    let total = if two && off as i64 == -1 {
+        if write {
+            super::io::writev(fd, iov, cnt)
+        } else {
+            readv(fd, iov, cnt)
+        }
+    } else if (off as i64) < 0 {
+        -EINVAL
+    } else {
+        let mut at = off;
+        if write && flags & RWF_APPEND != 0 {
+            match files::fstat(fd) {
+                Ok(s) => at = s.size,
+                Err(e) => return e,
+            }
+        }
+        let mut total = 0u64;
+        for i in 0..cnt {
+            // SAFETY: the guest's array of struct iovec.
+            let (base, len) =
+                unsafe { (mem::read(iov + 16 * i, 8), mem::read(iov + 16 * i + 8, 8)) };
+            let here = at.wrapping_add(total);
+            let r = if write {
+                pwrite64(fd, base, len, here)
+            } else {
+                pread64(fd, base, len, here)
+            };
+            if r < 0 {
+                if total == 0 {
+                    return r;
+                }
+                break;
+            }
+            total += r as u64;
+            if (r as u64) < len {
+                break;
+            }
+        }
+        total as i64
+    };
+    if write && total > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+        let r = files::fsync(fd);
+        if r < 0 {
+            return r;
+        }
+    }
+    total
+}
+
 pub fn ftruncate(fd: u64, len: u64) -> i64 {
     files::truncate(fd, len)
 }

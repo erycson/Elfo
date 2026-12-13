@@ -254,7 +254,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
         |g| inotify::event(inotify::IN_CREATE, g, true),
         |g| {
             not_virtual(g)?;
-            crate::cred::folder(g)?;
+            crate::cred::create(g)?;
             with(|t| {
                 let mode = mode & 0o7777 & !t.umask;
                 if let Some(key) = ram_key(t, g) {
@@ -439,7 +439,7 @@ pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     let destination = absolute_with_links(to_fd, to, false)?;
     not_virtual(&origin)?;
     not_virtual(&destination)?;
-    crate::cred::folder(&destination)?;
+    crate::cred::create(&destination)?;
     // Two names for the same file: the volume cache does not tell the two paths apart.
     crate::files::cache::turn_off_global("hard link");
     let r = with(|t| match (ram_key(t, &origin), ram_key(t, &destination)) {

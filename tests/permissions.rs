@@ -67,6 +67,6 @@ fn child_sees_and_sets_tree_permissions() {
 #[test]
 fn a_missing_file_is_not_a_permission_error() {
     let root = root_new("missing");
-    assert_eq!(run(&root, "missing"), "read=2\ncreate=13\n");
+    assert_eq!(run(&root, "missing"), "read=2\ncreate=13\nmkdir=17\n");
     let _ = std::fs::remove_dir_all(&root);
 }

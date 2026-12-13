@@ -402,3 +402,36 @@ SHELL [\"/bin/busybox\", \"sh\", \"-c\"]\nRUN --mount=type=secret,id=pw while re
         "the secret stayed in the image"
     );
 }
+
+#[test]
+fn a_new_volume_takes_the_owner_and_mode_of_the_image() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (home, ctx) = (folder("home-volown"), folder("ctx-volown"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(ctx.join("f"), "x").expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY --chown=70:71 --chmod=750 f /data/f\nVOLUME /data\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "own:1", ctx.to_str().expect("utf8")],
+    );
+    let shown = ok(
+        &home,
+        &["run", "--rm", "own:1", "stat", "-c", "%u:%g %a", "/data/f"],
+    );
+    assert_eq!(shown.trim(), "70:71 750");
+    // /dev is the runtime's, not the image's: the same names as in Docker, even from scratch.
+    let dev = ok(&home, &["run", "--rm", "own:1", "ls", "/dev"]);
+    assert_eq!(
+        dev.split_whitespace().collect::<Vec<_>>().join(" "),
+        "core fd full mqueue null ptmx pts random shm stderr stdin stdout tty urandom zero"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&ctx);
+}

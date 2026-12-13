@@ -140,6 +140,14 @@ int main(void) {
                      syscall(SYS_io_getevents, ctx, 2, 2, done, 0) == 2 && done[0].data == 1 && done[0].res == 4 &&
                      done[1].data == 2 && done[1].res == 4 && !strcmp(back, "aio") &&
                      syscall(SYS_io_destroy, ctx) == 0);
+    // Vectored I/O at an offset (and, with -1, at the current position).
+    int vf = memfd_create("vec", 0);
+    char ab[2] = {'a', 'b'}, cd[2] = {'c', 'd'}, got[5] = {0};
+    struct iovec two[2] = {{ab, 2}, {cd, 2}}, one = {got, 4};
+    check("pwritev", syscall(SYS_pwritev, vf, two, 2, 1L, 0L) == 4 &&
+                         syscall(SYS_pwritev2, vf, two, 1, -1L, 0L, 2) == 2 &&
+                         syscall(SYS_preadv, vf, &one, 1, 1L, 0L) == 4 && !strcmp(got, "bbcd") &&
+                         syscall(SYS_preadv2, vf, &one, 1, -1L, 0L, 0) == 3 && !memcmp(got, "bcd", 3));
     int on = 1, sp[2];
     signal(SIGIO, on_sigio);
     pipe(sp);

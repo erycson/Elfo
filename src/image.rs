@@ -987,6 +987,20 @@ impl Image {
         {
             files::seed("/dev/shm", S_IFDIR | 0o1777, 0, 0, &[], None)?;
         }
+        // What else the container runtime puts in /dev, whatever the image has.
+        files::seed("/dev/mqueue", S_IFDIR | 0o1777, 0, 0, &[], None)?;
+        files::seed("/dev/pts", S_IFDIR | 0o755, 0, 0, &[], None)?;
+        // `<(...)` of bash opens /dev/fd/N.
+        for (name, target) in [
+            ("/dev/core", "/proc/kcore"),
+            ("/dev/ptmx", "pts/ptmx"),
+            ("/dev/fd", "/proc/self/fd"),
+            ("/dev/stdin", "/proc/self/fd/0"),
+            ("/dev/stdout", "/proc/self/fd/1"),
+            ("/dev/stderr", "/proc/self/fd/2"),
+        ] {
+            files::seed(name, S_IFLNK | 0o777, 0, 0, &[], Some(target))?;
+        }
         for v in &volumes {
             self.copy_up(v);
         }
@@ -1037,12 +1051,16 @@ impl Image {
         {
             return;
         }
-        let prefix = format!("{}/", v.guest.trim_end_matches('/'));
+        // The owner and the mode go to the volume's record of permissions.
+        crate::files::permissions::register_root(&v.host);
+        let mount = v.guest.trim_end_matches('/');
+        let prefix = format!("{mount}/");
         for e in &self.inputs {
-            let Some(rel) = e.path.strip_prefix(&prefix) else {
-                continue;
+            let target = match e.path.strip_prefix(&prefix) {
+                Some(rel) => v.host.join(rel),
+                None if e.path == mount && e.mode & S_IFMT == S_IFDIR => v.host.clone(),
+                None => continue,
             };
-            let target = v.host.join(rel);
             match e.mode & S_IFMT {
                 S_IFDIR => {
                     let _ = crate::hostfs::create_dir_all(&target);
@@ -1060,8 +1078,15 @@ impl Image {
                         let _ = f.write_all(&e.data);
                     }
                 }
-                _ => {}
+                S_IFLNK => {
+                    let to = String::from_utf8_lossy(&e.data);
+                    let _ = crate::files::disk::create_link(&target, &to, &v.host);
+                    continue;
+                }
+                _ => continue,
             }
+            let _ = crate::files::disk::change_mode(&target, e.mode);
+            let _ = crate::files::disk::change_owner(&target, e.uid, e.gid);
         }
     }
 }
