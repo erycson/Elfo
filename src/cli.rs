@@ -75,7 +75,21 @@ fn mount(spec: &str) -> Result<Value, String> {
             "readonly" | "ro" => {
                 m.insert("read_only".into(), json!(v != "false"));
             }
-            "tmpfs-size" | "volume-subpath" | "bind-propagation" | "volume-nocopy" => {}
+            "tmpfs-size" | "tmpfs-mode" => {
+                let key = k.trim_start_matches("tmpfs-");
+                // Docker reads the mode as octal.
+                let v = if key == "mode" {
+                    format!("0o{v}")
+                } else {
+                    v.to_string()
+                };
+                m.entry("tmpfs")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or("--mount: tmpfs options")?
+                    .insert(key.to_string(), json!(v));
+            }
+            "volume-subpath" | "bind-propagation" | "volume-nocopy" => {}
             other => return Err(format!("--mount: unsupported option: {other}")),
         }
     }

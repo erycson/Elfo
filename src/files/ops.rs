@@ -159,14 +159,26 @@ pub fn stat_guest(guest: &str) -> Result<Stat, i64> {
     if let Some(s) = super::dev_stat(guest) {
         return Ok(s);
     }
+    // Each `tmpfs` mount is a device of its own: `df`, `find -xdev` and `du -x` go by it.
+    let mount = crate::limits::tmpfs_mounts().iter().position(|m| {
+        guest
+            .strip_prefix(m.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
     let r = with(|t| {
         if let Some(key) = ram_key(t, guest) {
-            return match t.ram.get(&key) {
+            let found = match t.ram.get(&key) {
                 Some(RamEntry::File(n)) => Ok(n.meta.stat(n.size())),
                 Some(RamEntry::Dir(m)) => Ok(m.meta.stat(4096)),
                 Some(RamEntry::Link(m, target)) => Ok(m.meta.stat(target.len() as u64)),
                 None => Err(-ENOENT),
             };
+            return found.map(|mut s| {
+                if let Some(i) = mount {
+                    s.dev = super::meta::DEV_TMPFS + i as u64;
+                }
+                s
+            });
         }
         if let Some(n) = super::overlay::from(guest) {
             return Ok(super::overlay::stat(&n));

@@ -2043,11 +2043,34 @@ pub fn tmpfs_prefixes() -> Vec<String> {
     with(|t| t.tmpfs.clone())
 }
 
-/// Bytes in use under /dev/shm (RAM files).
-fn shm_used() -> u64 {
+/// The sized `tmpfs` that holds `name`: its path and size. /dev/shm always has one.
+fn sized_tmpfs(name: &str) -> Option<(&str, u64)> {
+    let mut at = name;
+    loop {
+        if let Some(n) = crate::limits::num(&format!("tmpfs:{at}")) {
+            return Some((at, n as u64));
+        }
+        if at == "/dev/shm" {
+            return Some((at, crate::limits::shm_size()));
+        }
+        at = &at[..at.rfind('/')?];
+        if at.is_empty() {
+            return None;
+        }
+    }
+}
+
+/// Size and free space of the sized `tmpfs` that holds `name` (for `statfs`).
+pub fn tmpfs_space(name: &str) -> Option<(u64, u64)> {
+    let (root, size) = sized_tmpfs(name)?;
+    Some((size, size.saturating_sub(used_under(root))))
+}
+
+/// Bytes in use under a folder (RAM files).
+fn used_under(root: &str) -> u64 {
     with(|t| {
         t.ram
-            .paths("/dev/shm/")
+            .paths(&format!("{root}/"))
             .iter()
             .filter_map(|k| match t.ram.get(k) {
                 Some(RamEntry::File(n)) => Some(n.size()),
@@ -2058,16 +2081,16 @@ fn shm_used() -> u64 {
 }
 
 /// A write that ends at `end` in a file now `current` bytes long: `RLIMIT_FSIZE` and the
-/// size of /dev/shm (`shm_size`) apply.
+/// size of its `tmpfs` (`size=`, or `shm_size` for /dev/shm) apply.
 fn check_size(name: &str, end: u64, current: u64) -> Result<(), i64> {
     if end > crate::limits::fsize() {
         return Err(-EFBIG);
     }
-    if name.starts_with("/dev/shm/") && end > current {
-        let growth = end - current;
-        if shm_used().saturating_add(growth) > crate::limits::shm_size() {
-            return Err(-ENOSPC);
-        }
+    if end > current
+        && let Some((root, size)) = sized_tmpfs(name)
+        && used_under(root).saturating_add(end - current) > size
+    {
+        return Err(-ENOSPC);
     }
     Ok(())
 }

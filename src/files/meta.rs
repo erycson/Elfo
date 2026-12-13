@@ -13,6 +13,8 @@ pub const S_IFLNK: u32 = 0o120000;
 // A distinct `st_dev` per mount: df finds the mount point by comparing this number.
 pub const DEV_RAM: u64 = 2;
 pub const DEV_PROC: u64 = 3;
+/// The first `tmpfs` mount; the others follow.
+pub const DEV_TMPFS: u64 = 0x100;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Time {

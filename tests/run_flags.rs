@@ -179,6 +179,65 @@ fn pull_cidfile_and_logging() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `tmpfs` options: size, mode and owner are applied and `df` shows the size.
+#[test]
+fn tmpfs_options() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("elfo-tmpfs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+
+    let script = "b=/bin/busybox; $b stat -c '%a %u' /x; \
+        $b dd if=/dev/zero of=/x/a bs=64k count=32 2>/dev/null || echo full; \
+        $b stat -c %s /x/a; $b df -k /x | $b tail -1";
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--tmpfs",
+            "/x:size=1m,mode=750,uid=7",
+            "bb:1",
+            "/bin/sh",
+            "-c",
+            script,
+        ],
+    );
+    assert!(out.starts_with("750 7\nfull\n1048576\n"), "{out}");
+    assert!(
+        out.contains("1024") && out.trim_end().ends_with("/x"),
+        "{out}"
+    );
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--mount",
+            "type=tmpfs,target=/y,tmpfs-size=2m,tmpfs-mode=1700",
+            "bb:1",
+            "/bin/busybox",
+            "stat",
+            "-c",
+            "%a",
+            "/y",
+        ],
+    );
+    assert_eq!(out.trim(), "1700");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `--memory` bounds the whole container: what `fork` shares counts once, and the excess is
 /// killed with SIGKILL.
 #[test]

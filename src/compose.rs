@@ -438,6 +438,7 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
     let (mut kind, mut origin, mut destination, mut ro, mut c) =
         ("volume".to_string(), None, None, false, Cache::Direct);
     let (mut create_host, mut subpath) = (true, String::new());
+    let mut tmpfs_extra: Vec<String> = Vec::new();
     for (k, v) in m {
         match k.as_str() {
             "type" => kind = scalar(v, "volumes.type")?.to_string(),
@@ -469,12 +470,18 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
             }
             "tmpfs" => {
                 for (key, x) in v.map().ok_or("volumes.tmpfs: expected a map")? {
+                    let text = scalar(x, "volumes.tmpfs")?;
                     match key.as_str() {
-                        "size" | "mode" => {
-                            scalar(x, "volumes.tmpfs")?;
-                            m_out.warnings.push(format!(
-                                "`volumes.tmpfs.{key}` has no effect in Elfo (the folder lives in memory)"
-                            ));
+                        "size" => tmpfs_extra.push(format!("size={text}")),
+                        // YAML writes it `0o1770` or `01770` (octal) or as a plain number.
+                        "mode" => {
+                            let octal = text.strip_prefix("0o").or_else(|| text.strip_prefix('0'));
+                            let n = match octal {
+                                Some(o) => u32::from_str_radix(o, 8),
+                                None => text.parse(),
+                            }
+                            .map_err(|_| format!("volumes.tmpfs.mode: invalid: {text}"))?;
+                            tmpfs_extra.push(format!("mode={n:o}"));
                         }
                         other => return Err(format!("volumes.tmpfs: unsupported key: {other}")),
                     }
@@ -503,7 +510,10 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
                 cache: c,
             });
         }
-        "tmpfs" => m_out.tmpfs.push(destination),
+        "tmpfs" => {
+            tmpfs_options(&destination, &tmpfs_extra.join(","), m_out)?;
+            m_out.tmpfs.push(destination);
+        }
         "volume" => {
             let name = origin.ok_or("volumes: volume without source")?;
             let mut host = crate::store::volume(&name)?;
@@ -821,6 +831,32 @@ fn health_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
     Ok(())
 }
 
+/// The mount options of a `tmpfs`: `size`, `mode`, `uid` and `gid` are applied (to the limits
+/// table, which goes to the container); the other flags of the kernel change nothing here.
+fn tmpfs_options(path: &str, options: &str, out: &mut Manifest) -> Result<(), String> {
+    let path = path.trim_end_matches('/');
+    let (mut mode, mut uid, mut gid) = (0o1777u32, 0u32, 0u32);
+    for option in options.split(',').filter(|o| !o.is_empty()) {
+        let (k, v) = option.split_once('=').unwrap_or((option, ""));
+        let bad = || format!("tmpfs {path}: invalid option: {option}");
+        match k {
+            "size" => {
+                let n = size(v).map_err(|_| bad())?;
+                out.limits.set(&format!("tmpfs:{path}"), n);
+            }
+            "mode" => mode = u32::from_str_radix(v, 8).map_err(|_| bad())?,
+            "uid" => uid = v.parse().map_err(|_| bad())?,
+            "gid" => gid = v.parse().map_err(|_| bad())?,
+            "rw" | "noexec" | "nosuid" | "nodev" | "exec" | "suid" | "dev" | "relatime"
+            | "noatime" | "strictatime" | "sync" | "async" => {}
+            _ => return Err(bad()),
+        }
+    }
+    out.limits
+        .set(&format!("tmpfsown:{path}"), format!("{mode} {uid} {gid}"));
+    Ok(())
+}
+
 fn tmpfs_of(v: &Value, out: &mut Manifest) -> Result<(), String> {
     let items: Vec<&Value> = match v {
         Value::List(l) => l.iter().collect(),
@@ -833,11 +869,7 @@ fn tmpfs_of(v: &Value, out: &mut Manifest) -> Result<(), String> {
         if !path.starts_with('/') {
             return Err(format!("tmpfs {t}: must be absolute"));
         }
-        if !options.is_empty() {
-            out.warnings.push(format!(
-                "tmpfs {path}: the options `{options}` have no effect in Elfo (the folder lives in memory)"
-            ));
-        }
+        tmpfs_options(path, options, out)?;
         out.tmpfs.push(path.to_string());
     }
     Ok(())

@@ -751,7 +751,7 @@ fn mountinfo() -> String {
         format!("1 0 0:1 / / rw - elfo {} rw", root.display()),
         "2 1 0:2 / /proc rw - proc proc rw".to_string(),
     ];
-    for (i, prefix) in files::tmpfs_prefixes().iter().enumerate() {
+    for (i, prefix) in tmpfs_points().iter().enumerate() {
         let id = 3 + i;
         lines.push(format!("{id} 1 0:{id} / {prefix} rw - tmpfs tmpfs rw"));
     }
@@ -760,10 +760,22 @@ fn mountinfo() -> String {
     s
 }
 
+/// The RAM prefixes, the container's `tmpfs` mounts and /dev/shm.
+fn tmpfs_points() -> Vec<String> {
+    let mut points = files::tmpfs_prefixes();
+    let shm = std::iter::once("/dev/shm".to_string());
+    for p in crate::limits::tmpfs_mounts().into_iter().chain(shm) {
+        if !points.contains(&p) {
+            points.push(p);
+        }
+    }
+    points
+}
+
 /// /proc/mounts: the same mount points as mountinfo, in the old format.
 fn mounts() -> String {
     let mut s = String::from("elfo / elfo rw 0 0\nproc /proc proc rw 0 0\n");
-    for prefix in files::tmpfs_prefixes() {
+    for prefix in tmpfs_points() {
         s.push_str(&format!("tmpfs {prefix} tmpfs rw 0 0\n"));
     }
     s

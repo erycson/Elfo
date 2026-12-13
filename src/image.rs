@@ -982,7 +982,13 @@ impl Image {
             .collect::<Result<Vec<_>, String>>()?;
         self.seed_layer()?;
         for t in &m.tmpfs {
-            files::seed(t, S_IFDIR | 0o1777, 0, 0, &[], None)?;
+            let own = m
+                .limits
+                .get(&format!("tmpfsown:{}", t.trim_end_matches('/')));
+            let mut own = own.unwrap_or("").split(' ').map(|v| v.parse::<u32>().ok());
+            let mut next = |or| own.next().flatten().unwrap_or(or);
+            let (mode, uid, gid) = (next(0o1777), next(0), next(0));
+            files::seed(t, S_IFDIR | mode, uid, gid, &[], None)?;
         }
         // Docker mounts a tmpfs of `shm_size` on /dev/shm in every container.
         if !m

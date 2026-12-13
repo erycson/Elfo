@@ -438,6 +438,17 @@ pub fn set_oom_score_adj(v: i64) -> Result<(), i64> {
     Ok(())
 }
 
+/// Where the container's `tmpfs` mounts are (`tmpfs`, `--tmpfs`).
+pub fn tmpfs_mounts() -> Vec<String> {
+    with(|r| {
+        r.kv.keys()
+            .filter_map(|k| k.strip_prefix("tmpfsown:"))
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// Size of /dev/shm (Docker's default is 64 MiB).
 pub fn shm_size() -> u64 {
     num("shm").map_or(64 << 20, |v| v as u64)

@@ -49,6 +49,8 @@ fn write_statfs(guest: &str, buf: u64) -> i64 {
     });
     let (kind, total, free_slot) = if guest == "/proc" || guest.starts_with("/proc/") {
         (PROC_MAGIC, 0, 0)
+    } else if let Some((total, free)) = files::tmpfs_space(guest) {
+        (TMPFS_MAGIC, total, free)
     } else if em_ram {
         // As on Linux tmpfs: half of the physical memory.
         let m = memory();
