@@ -66,8 +66,21 @@ struct Tramp {
     ret: u64,
     /// Stub body, without the final jmp.
     body: Vec<u8>,
+    /// RIP-relative instructions copied into the body, whose displacement depends on where the
+    /// stub ends up.
+    relative: Vec<Relative>,
     /// The original instruction, to fall back to int3 if the trampoline cannot be installed.
     sys: Instruction,
+}
+
+/// A RIP-relative instruction inside a stub body.
+#[derive(Clone, Copy)]
+struct Relative {
+    /// Where its 32-bit displacement is, and where the instruction ends, in the body.
+    disp: usize,
+    end: usize,
+    /// The address it refers to.
+    target: u64,
 }
 
 /// Scan result: what becomes int3 and what becomes a trampoline.
@@ -122,10 +135,14 @@ fn restore(code: &[u8], ip0: u64, found: &[Found]) -> Scan {
                 ip: ip0 + u64::from(f.begin),
                 ret: ins.next_ip(),
                 body: body_sys(&code[f.begin as usize..at]),
+                relative: Vec::new(),
                 sys: ins,
             });
         } else {
-            out.tramps.extend(fs_tramp(&ins, &[], code, ip0));
+            let begin = f.begin as usize;
+            let before: Vec<Instruction> =
+                instructions(&code[begin..at], ip0 + u64::from(f.begin)).collect();
+            out.tramps.extend(fs_tramp(&ins, &before, &[], code, ip0));
         }
     }
     out
@@ -143,7 +160,7 @@ fn disassemble(code: &[u8], ip0: u64) -> Scan {
 
     // Only the last few instructions are kept: a large binary has tens of millions of them.
     let mut recent: Vec<Instruction> = Vec::with_capacity(LOOK_BACK + 1);
-    // End of the last fs window: the syscall window after it must not reach into it.
+    // End of the last fs window: the window after it must not reach into it.
     let mut claimed = 0;
     for ins in instructions(code, ip0) {
         if recent.len() == LOOK_BACK {
@@ -160,7 +177,11 @@ fn disassemble(code: &[u8], ip0: u64) -> Scan {
                 None => out.traps.push(ins),
             }
         } else if ins.segment_prefix() == Register::FS {
-            match fs_tramp(&ins, &targets, code, ip0) {
+            let found = fs_tramp(&ins, &[], &targets, code, ip0).or_else(|| {
+                let before = preceding(&recent, claimed)?;
+                fs_tramp(&ins, before, &targets, code, ip0)
+            });
+            match found {
                 Some(t) => {
                     claimed = t.ret;
                     out.tramps.push(t);
@@ -196,13 +217,36 @@ fn detour_direct(i: &Instruction) -> bool {
     )
 }
 
-/// Instruction that can be copied into the stub without changing its meaning.
-fn copyable(i: &Instruction) -> bool {
+/// The instructions before the last one of `recent` that a window can take along to reach the
+/// size of a jmp, none of them starting before `claimed`.
+fn preceding(recent: &[Instruction], claimed: u64) -> Option<&[Instruction]> {
+    let k = recent.len() - 1;
+    let end = recent[k].next_ip();
+    let mut j = k;
+    while end - recent[j].ip() < JMP_LEN {
+        j = j.checked_sub(1)?;
+        let i = &recent[j];
+        // Padding may sit just before the entry of a function called through a pointer.
+        if i.ip() < claimed || !movable(i) || matches!(i.mnemonic(), Mnemonic::Nop | Mnemonic::Int3)
+        {
+            return None;
+        }
+    }
+    (j < k).then(|| &recent[j..k])
+}
+
+/// Instruction that can run from another address once its RIP-relative displacement is redone.
+fn movable(i: &Instruction) -> bool {
     !i.is_invalid()
         && i.code() != Code::Syscall
         && i.segment_prefix() != Register::FS
         && i.flow_control() == FlowControl::Next
-        && !i.is_ip_rel_memory_operand()
+        && (!i.is_ip_rel_memory_operand() || i.memory_base() == Register::RIP)
+}
+
+/// Instruction that can be copied into the stub without changing its meaning.
+fn copyable(i: &Instruction) -> bool {
+    movable(i) && !i.is_ip_rel_memory_operand()
 }
 
 /// Window of at least 5 bytes ending at the syscall `all[k]`, or None if it is not possible.
@@ -230,14 +274,22 @@ fn window(all: &[Instruction], k: usize, targets: &[u64], code: &[u8], ip0: u64)
         ip: begin,
         ret,
         body: body_sys(&code[a..b]),
+        relative: Vec::new(),
         sys,
     })
 }
 
 /// Trampoline for an `fs:` access. Redoes the instruction with a free register as the base,
-/// holding the fs base loaded from the TEB just before (plus the original base, if any).
-fn fs_tramp(ins: &Instruction, targets: &[u64], code: &[u8], ip0: u64) -> Option<Tramp> {
-    let begin = ins.ip();
+/// holding the fs base loaded from the TEB just before (plus the original base, if any). The
+/// window starts at the first of `before`, instructions that move into the stub with it.
+fn fs_tramp(
+    ins: &Instruction,
+    before: &[Instruction],
+    targets: &[u64],
+    code: &[u8],
+    ip0: u64,
+) -> Option<Tramp> {
+    let begin = before.first().map_or(ins.ip(), Instruction::ip);
     let (base, index) = (ins.memory_base(), ins.memory_index());
     // rsp is moved by the stub, so neither the address nor the instruction may depend on it.
     let address = |r: Register| r == Register::None || (r.is_gpr64() && r != Register::RSP);
@@ -285,6 +337,22 @@ fn fs_tramp(ins: &Instruction, targets: &[u64], code: &[u8], ip0: u64) -> Option
     let redone = enc.take_buffer();
 
     let mut body = Vec::with_capacity(64);
+    let mut relative = Vec::new();
+    for b in before {
+        let bytes = &code[(b.ip() - ip0) as usize..(b.next_ip() - ip0) as usize];
+        let at = body.len();
+        body.extend_from_slice(bytes);
+        if b.is_ip_rel_memory_operand() {
+            let mut decoder = Decoder::with_ip(64, bytes, b.ip(), DecoderOptions::NONE);
+            let decoded = decoder.decode();
+            let offsets = decoder.get_constant_offsets(&decoded);
+            relative.push(Relative {
+                disp: at + offsets.displacement_offset(),
+                end: body.len(),
+                target: b.ip_rel_memory_address(),
+            });
+        }
+    }
     body.extend_from_slice(&LEA_RED_ZONE_LOW);
     push_pop(&mut body, s, false);
     body.extend_from_slice(&load_base_fs(s));
@@ -296,6 +364,7 @@ fn fs_tramp(ins: &Instruction, targets: &[u64], code: &[u8], ip0: u64) -> Option
         ip: begin,
         ret,
         body,
+        relative,
         sys: *ins,
     })
 }
@@ -426,9 +495,15 @@ fn stack_swap() -> Vec<u8> {
     c
 }
 
-/// Complete body: `body` followed by `jmp ret`, for a stub at `at`.
-fn finish(body: &[u8], at: u64, ret: u64) -> Vec<u8> {
-    let mut c = body.to_vec();
+/// Complete body: the body followed by `jmp ret`, for a stub at `at`.
+fn finish(t: &Tramp, at: u64) -> Vec<u8> {
+    let mut c = t.body.clone();
+    for r in &t.relative {
+        let rel = r.target.wrapping_sub(at + r.end as u64) as i64;
+        let rel = i32::try_from(rel).expect("target out of range (checked earlier)");
+        c[r.disp..r.disp + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    let ret = t.ret;
     let jmp_em = at + c.len() as u64;
     let rel = ret as i64 - (jmp_em as i64 + JMP_LEN as i64);
     c.push(0xE9);
@@ -515,7 +590,11 @@ fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
     {
         return None;
     }
-    let ips: Vec<u64> = tramps.iter().map(|t| t.ip).collect();
+    // The block must reach the code, and whatever the moved instructions refer to.
+    let ips: Vec<u64> = tramps
+        .iter()
+        .flat_map(|t| std::iter::once(t.ip).chain(t.relative.iter().map(|r| r.target)))
+        .collect();
     // Packed, each on a 16-byte boundary: a program has thousands, and every page is a fault.
     let mut size = 0;
     let offsets: Vec<u64> = tramps
@@ -535,7 +614,7 @@ fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
     // The block is RW while the stubs are written; afterwards it becomes RX (W^X).
     for (i, t) in tramps.iter().enumerate() {
         let at = pool + offsets[i];
-        let code = finish(&t.body, at, t.ret);
+        let code = finish(t, at);
         if t.sys.code() == Code::Syscall {
             // The syscall is the last instruction of the window; before it comes what was relocated.
             let reloc = t.ret - t.sys.len() as u64 - t.ip;
@@ -679,6 +758,35 @@ mod tests {
     }
 
     #[test]
+    fn short_fs_access_before_a_jump_takes_the_load_before_it() {
+        // mov rax, [rip+0x100] ; mov rbx, fs:[rax] ; ret
+        let code = [
+            0x48, 0x8B, 0x05, 0x00, 0x01, 0, 0, 0x64, 0x48, 0x8B, 0x18, 0xC3,
+        ];
+        let s = scan(&code, 0x6000);
+        assert!(s.traps.is_empty());
+        let t = &s.tramps[0];
+        assert_eq!((t.ip, t.ret), (0x6000, 0x600B));
+        // In a stub elsewhere the load still refers to the same address.
+        let c = finish(t, 0x9000);
+        let disp = i32::from_le_bytes(c[3..7].try_into().unwrap());
+        assert_eq!(0x9007u64.wrapping_add_signed(disp.into()), 0x6107);
+        // The same bytes again come from the cache, with the same stub.
+        assert_eq!(finish(&scan(&code, 0x6000).tramps[0], 0x9000), c);
+    }
+
+    #[test]
+    fn load_before_an_fs_access_that_is_jumped_to_stays_in_place() {
+        // jne +7 ; mov rax, [rip+0x100] ; mov rbx, fs:[rax] ; ret
+        let code = [
+            0x75, 0x07, 0x48, 0x8B, 0x05, 0x00, 0x01, 0, 0, 0x64, 0x48, 0x8B, 0x18, 0xC3,
+        ];
+        let s = scan(&code, 0x7000);
+        assert!(s.tramps.is_empty());
+        assert_eq!(s.traps.len(), 1);
+    }
+
+    #[test]
     fn fs_window_is_not_shared_with_the_syscall_after_it() {
         // mov ebx, fs:[rax] ; mov eax, 1 ; syscall
         let code = [0x64, 0x8B, 0x18, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05];
@@ -761,8 +869,14 @@ mod tests {
     fn stub_ends_in_jmp_to_the_return() {
         let ret = 0x4_0000u64 + 0x100;
         let at = 0x4_0000u64;
-        let body = body_sys(&[0xB8, 0x01, 0, 0, 0]);
-        let c = finish(&body, at, ret);
+        let t = Tramp {
+            ip: ret - 7,
+            ret,
+            body: body_sys(&[0xB8, 0x01, 0, 0, 0]),
+            relative: Vec::new(),
+            sys: Instruction::default(),
+        };
+        let c = finish(&t, at);
         assert!(c.len() <= STUB_MAX);
         assert_eq!(&c[..5], &[0xB8, 0x01, 0, 0, 0]);
         let n = c.len();
