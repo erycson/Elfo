@@ -1,5 +1,6 @@
 // eventfd, timerfd, memfd, pidfd, splice, statx, close_range and neighbors.
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,6 +23,13 @@
 
 static int errors;
 static volatile sig_atomic_t sigio;
+
+// Waits in another thread for a completion that has not arrived yet.
+static void *collect(void *ctx) {
+    struct io_event one;
+    long n = syscall(SYS_io_getevents, *(aio_context_t *)ctx, 1, 1, &one, 0);
+    return (void *)(long)(n == 1 && one.data == 7);
+}
 
 static void on_sigio(int s) {
     (void)s;
@@ -140,6 +148,18 @@ int main(void) {
                      syscall(SYS_io_getevents, ctx, 2, 2, done, 0) == 2 && done[0].data == 1 && done[0].res == 4 &&
                      done[1].data == 2 && done[1].res == 4 && !strcmp(back, "aio") &&
                      syscall(SYS_io_destroy, ctx) == 0);
+    // A completion submitted later wakes the thread that waits for it; with none, the time runs out.
+    ctx = 0;
+    struct iocb n1 = {.aio_data = 7, .aio_lio_opcode = IOCB_CMD_NOOP, .aio_fildes = mf};
+    struct iocb *late[] = {&n1};
+    struct timespec soon = {0, 30 * 1000 * 1000};
+    pthread_t waiter;
+    void *woken = 0;
+    check("aio_wait", syscall(SYS_io_setup, 4, &ctx) == 0 &&
+                          syscall(SYS_io_getevents, ctx, 1, 1, done, &soon) == 0 &&
+                          pthread_create(&waiter, 0, collect, &ctx) == 0 && usleep(50000) == 0 &&
+                          syscall(SYS_io_submit, ctx, 1, late) == 1 && pthread_join(waiter, &woken) == 0 &&
+                          woken && syscall(SYS_io_destroy, ctx) == 0);
     // Vectored I/O at an offset (and, with -1, at the current position).
     int vf = memfd_create("vec", 0);
     char ab[2] = {'a', 'b'}, cd[2] = {'c', 'd'}, got[5] = {0};

@@ -5,8 +5,10 @@ use super::errno::{EAGAIN, EBADF, EFAULT, EINTR, EINVAL};
 use super::{fs, io};
 use crate::{mem, signals, threads};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 const ESPIPE: i64 = 29;
 /// Completion ring the kernel maps; libaio reads its magic (zero here: it then uses the syscall).
@@ -26,10 +28,17 @@ struct Context {
     pid: u32,
     size: u64,
     done: VecDeque<Event>,
+    /// Set when a completion arrives (or the context ends). One per context: programs such as
+    /// InnoDB give each I/O thread its own, and a completion must not wake the others.
+    wake: Arc<OwnedHandle>,
+}
+
+fn set(wake: &OwnedHandle) {
+    // SAFETY: an open event.
+    unsafe { SetEvent(wake.as_raw_handle()) };
 }
 
 static CONTEXTS: Mutex<Option<HashMap<u64, Context>>> = Mutex::new(None);
-static DONE: Condvar = Condvar::new();
 
 fn lock() -> MutexGuard<'static, Option<HashMap<u64, Context>>> {
     CONTEXTS
@@ -61,14 +70,23 @@ pub fn setup(events: u64, out: u64) -> i64 {
     if id < 0 {
         return id;
     }
-    lock().get_or_insert_default().insert(
-        id as u64,
-        Context {
-            pid: std::process::id(),
-            size: events,
-            done: VecDeque::new(),
-        },
-    );
+    // SAFETY: anonymous manual-reset event.
+    let wake = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if wake.is_null() {
+        crate::mm::munmap(id as u64, RING);
+        return -EAGAIN;
+    }
+    let context = Context {
+        pid: std::process::id(),
+        size: events,
+        done: VecDeque::new(),
+        // SAFETY: just created; owned by the context alone.
+        wake: Arc::new(unsafe { OwnedHandle::from_raw_handle(wake) }),
+    };
+    if let Some(old) = lock().get_or_insert_default().insert(id as u64, context) {
+        // Inherited through a fork: its handle number means something else here.
+        std::mem::forget(old);
+    }
     // SAFETY: the guest's aio_context_t.
     unsafe { mem::write(out, 8, id as u64) };
     0
@@ -80,11 +98,10 @@ pub fn destroy(id: u64) -> i64 {
         if let Err(e) = mine(&mut list, id) {
             return e;
         }
-        if let Some(l) = list.as_mut() {
-            l.remove(&id);
+        if let Some(c) = list.as_mut().and_then(|l| l.remove(&id)) {
+            set(&c.wake);
         }
     }
-    DONE.notify_all();
     crate::mm::munmap(id, RING);
     0
 }
@@ -151,8 +168,8 @@ fn run(id: u64, iocb: u64) -> Result<(), i64> {
             obj: iocb,
             res,
         });
+        set(&c.wake);
     }
-    DONE.notify_all();
     if flags & RESFD != 0 {
         crate::files::write(notify, &1u64.to_le_bytes());
     }
@@ -204,7 +221,7 @@ pub fn get_events(id: u64, min: u64, max: u64, out: u64, timeout: u64) -> i64 {
     });
     let mut taken = 0;
     loop {
-        {
+        let (wake, step) = {
             let mut list = lock();
             let c = match mine(&mut list, id) {
                 Ok(c) => c,
@@ -222,12 +239,20 @@ pub fn get_events(id: u64, min: u64, max: u64, out: u64, timeout: u64) -> i64 {
                 }
                 taken += 1;
             }
-            let expired = deadline.is_some_and(|d| Instant::now() >= d);
-            if taken >= min || expired {
+            let now = Instant::now();
+            if taken >= min || deadline.is_some_and(|d| now >= d) {
                 return taken as i64;
             }
-            let _ = DONE.wait_timeout(list, Duration::from_millis(10));
-        }
+            // Reset with the lock held, so that no completion is lost.
+            // SAFETY: an open event.
+            unsafe { ResetEvent(c.wake.as_raw_handle()) };
+            let step = Duration::from_millis(10);
+            (
+                Arc::clone(&c.wake),
+                deadline.map_or(step, |d| step.min(d - now)),
+            )
+        };
+        signals::sleep_or(step, wake.as_raw_handle());
         if signals::delivery() || threads::dying() {
             return if taken > 0 { taken as i64 } else { -EINTR };
         }
