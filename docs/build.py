@@ -13,14 +13,18 @@ same file names in every language. Each file starts with a front matter block:
     ---
 
 The numeric prefix of the file name gives the order; the page URL is /<lang>/<slug>/.
+/<lang>/ is the landing page, whose texts are in home.py.
 """
 import html
+import os
 import re
 import shutil
 import sys
 from pathlib import Path
 
 import markdown
+
+from home import HOME, ICONS, LOGO, NAV, TERMINAL
 
 ROOT = Path(__file__).parent
 CONTENT = ROOT / "content"
@@ -109,6 +113,61 @@ def toc_html(tokens, label):
     return f'<div class="toc"><h5>{label}</h5>{walk(flat)}</div>'
 
 
+def version():
+    cargo = (ROOT.parent / "Cargo.toml").read_text(encoding="utf-8")
+    return re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M).group(1)
+
+
+# Set by GitHub Actions; the GitHub button and the `cargo install` command only exist with it,
+# so a local build never shows an address that may not exist.
+REPO = os.environ.get("GITHUB_REPOSITORY", "")
+
+
+def header(lang, pre, langs, search=None):
+    """Top bar shared by the landing page and the documentation. `pre` leads to /<lang>/."""
+    n = NAV[lang]
+    nav = "".join(f'<a href="{pre}{slug}/">{n[key]}</a>' for slug, key in
+                  [("overview", "docs"), ("how-it-works", "arch"), ("compatibility", "compat")])
+    box = f'<input id="q" type="search" placeholder="{search}" autocomplete="off">' if search else ""
+    github = f'<a class="btn" href="https://github.com/{REPO}">GitHub</a>' if REPO else ""
+    return (f'<header><div class="bar"><a class="brand" href="{pre or "./"}">{LOGO} Elfo</a><nav class="top">{nav}</nav>'
+            f'<div class="right">{box}<span class="langs">{langs}</span>{github}'
+            f'<a class="btn" href="{pre}install/">{n["install"]}</a><span class="ver">v{version()}</span></div></div></header>')
+
+
+def lang_links(current, path):
+    return " ".join(f'<a href="{path(c)}"{" class=on" if c == current else ""}>{html.escape(n)}</a>'
+                    for c, n, _, _ in LANGS)
+
+
+def landing(lang):
+    t = HOME[lang]
+    command = f"cargo install --git https://github.com/{REPO}" if REPO else "cargo build --release"
+    cards = "".join(
+        f'<div class="card"><svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" '
+        f'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{icon}</svg>'
+        f'<h3>{title}</h3><p>{text}</p></div>' for icon, (title, text) in zip(ICONS, t["cards"]))
+    facts = "".join(f"<span>{f}</span>" for f in t["facts"])
+    return f"""<!doctype html>
+<html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Elfo · {t["title"]}</title><meta name="description" content="{html.escape(t["lead"])}">
+<link rel="stylesheet" href="../style.css"></head>
+<body class="home">
+{header(lang, "", lang_links(lang, lambda c: f"../{c}/"))}
+<section class="hero"><div class="bar">
+<div><span class="badge"><b>[ Rust ]</b> {t["badge"]}</span>
+<h1>{t["h1"]}</h1>
+<p class="lead">{t["lead"]}</p>
+<div class="actions"><button class="install" data-copy="{command}" title="{t["copy"]}">{t["cargo"]} <code>{command}</code> <span>&#10697;</span></button>
+<a class="btn big" href="overview/">{t["read"]} &rarr;</a></div></div>
+<div class="term"><div class="tab"><span>Windows Terminal</span><em>&#8212; &#9633; &#10005;</em></div><pre>{TERMINAL}</pre></div>
+</div></section>
+<section class="cards"><div class="bar">{cards}</div></section>
+<footer><div class="facts">{facts}</div></footer>
+<script src="../site.js"></script>
+</body></html>"""
+
+
 def build():
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -125,15 +184,13 @@ def build():
         if got != base:
             sys.exit(f"{code}: pages differ from en: {set(base) ^ set(got)}")
     index = []
-    for code, name, doc, search in LANGS:
+    for code, _name, _doc, search in LANGS:
         plist = all_pages[code]
         ui = UI[code]
         for i, p in enumerate(plist):
             body, toks = render(p)
             body = fix_links(body, code)
-            langs = " ".join(
-                f'<a href="../../{c}/{p["slug"]}/"{" class=on" if c == code else ""}>{html.escape(n)}</a>'
-                for c, n, _, _ in LANGS)
+            langs = lang_links(code, lambda c: f'../../{c}/{p["slug"]}/')
             prev = plist[i - 1] if i else None
             nxt = plist[i + 1] if i + 1 < len(plist) else None
             nav = '<div class="pn">'
@@ -145,8 +202,7 @@ def build():
 <title>{html.escape(p["title"])} · Elfo</title>
 <link rel="stylesheet" href="../../style.css"></head>
 <body>
-<header><a class="brand" href="../{plist[0]["slug"]}/">Elfo <span>{doc}</span></a>
-<input id="q" type="search" placeholder="{search}" autocomplete="off"><div class="langs">{langs}</div></header>
+{header(code, "../", langs, search)}
 <div class="wrap"><nav class="side">{sidebar(code, plist, p)}</nav>
 <main><article>{body}</article>{nav}</main>
 <aside>{toc_html(toks, ui["toc"])}</aside></div>
@@ -159,8 +215,7 @@ def build():
             text = re.sub(r"<[^>]+>", " ", body)
             index.append({"l": code, "u": f"{code}/{p['slug']}/", "t": p["title"],
                           "x": re.sub(r"\s+", " ", html.unescape(text))[:6000]})
-        (OUT / code / "index.html").write_text(
-            f'<!doctype html><meta http-equiv="refresh" content="0;url={plist[0]["slug"]}/">', encoding="utf-8")
+        (OUT / code / "index.html").write_text(landing(code), encoding="utf-8")
     import json
     (OUT / "search.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
     (OUT / "index.html").write_text("""<!doctype html><meta charset="utf-8"><script>

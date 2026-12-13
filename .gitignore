@@ -10,3 +10,4 @@ fixtures/alpine/busybox
 /fixtures/alpine-php/*
 !/fixtures/alpine-php/fetch.py
 /docs/_site
+__pycache__/

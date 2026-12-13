@@ -1,6 +1,17 @@
+// Copy buttons of the landing page.
+document.querySelectorAll("[data-copy]").forEach(function (b) {
+  b.addEventListener("click", function () {
+    navigator.clipboard.writeText(b.dataset.copy).then(function () {
+      b.classList.add("done");
+      setTimeout(function () { b.classList.remove("done"); }, 1200);
+    });
+  });
+});
+
 // Client-side search over search.json (built together with the pages).
 (function () {
   var q = document.getElementById("q"), box = document.getElementById("results"), data = null;
+  if (!q) return;
   var root = location.pathname.replace(/\/(en|pt|es|zh)\/[^/]*\/?$/, "/");
   function load(cb) {
     if (data) return cb();
