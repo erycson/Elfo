@@ -43,6 +43,7 @@ mod resolve;
 mod resources;
 mod rewrite;
 mod sandbox;
+mod scans;
 mod section;
 mod sha256;
 mod signals;

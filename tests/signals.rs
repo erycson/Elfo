@@ -49,3 +49,15 @@ fn keepcaps_across_setresuid() {
         describe(&out)
     );
 }
+
+/// A non-blocking AF_UNIX stream that fills up gives EAGAIN, never a broken pipe.
+#[test]
+fn unix_stream_keeps_flowing_when_full() {
+    let out = run_loader(&fixture("musl/unixflow"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "got 4194304 bad -1 status 0\n",
+        "{}",
+        describe(&out)
+    );
+}

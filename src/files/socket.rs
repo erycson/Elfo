@@ -1156,8 +1156,13 @@ impl Socket {
             // Windows AF_UNIX accepts the first send to a peer that has already closed; an
             // empty send right after reports the broken connection. Linux answers EPIPE on the first.
             if self.domain == AF_UNIX && self.kind != SOCK_DGRAM {
-                // SAFETY: zero-byte send.
-                if unsafe { ws::send(self.s, data.as_ptr(), 0, 0) } < 0 {
+                // A full buffer makes this probe answer "try again": the peer is there.
+                // SAFETY: zero-byte send; the error is read right after it.
+                let broken = unsafe {
+                    ws::send(self.s, data.as_ptr(), 0, 0) < 0
+                        && ws::WSAGetLastError() != ws::WSAEWOULDBLOCK
+                };
+                if broken {
                     return Err(-EPIPE);
                 }
             }

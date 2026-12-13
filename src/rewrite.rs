@@ -21,6 +21,7 @@
 
 use crate::elf::{Elf, PF_X};
 use crate::fsemu::TEB_FS_OFF;
+use crate::scans::{self, Found};
 use crate::signals::delivery;
 use crate::{elf_image, mem, mm, process, sys, trace};
 use iced_x86::{
@@ -80,7 +81,55 @@ pub fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
     scan(code, ip0).traps
 }
 
+/// The disassembly of `code`, from the container's cache when these bytes were seen before.
 fn scan(code: &[u8], ip0: u64) -> Scan {
+    let hash = scans::hash(code);
+    if let Some(found) = scans::get(hash, code.len()) {
+        return restore(code, ip0, &found);
+    }
+    let out = disassemble(code, ip0);
+    let offset = |ip: u64| (ip - ip0) as u32;
+    let mut found: Vec<Found> = out
+        .traps
+        .iter()
+        .map(|i| Found {
+            at: offset(i.ip()),
+            begin: scans::TRAP,
+        })
+        .chain(out.tramps.iter().map(|t| Found {
+            at: offset(t.sys.ip()),
+            begin: offset(t.ip),
+        }))
+        .collect();
+    found.sort_unstable_by_key(|f| f.at);
+    scans::put(hash, code.len(), &found);
+    out
+}
+
+/// The same [`Scan`] from the positions alone: one instruction decoded per record.
+fn restore(code: &[u8], ip0: u64, found: &[Found]) -> Scan {
+    let mut out = Scan::default();
+    for f in found {
+        let at = f.at as usize;
+        let ins =
+            Decoder::with_ip(64, &code[at..], ip0 + u64::from(f.at), DecoderOptions::NONE).decode();
+        if f.begin == scans::TRAP {
+            out.traps.push(ins);
+        } else if ins.code() == Code::Syscall {
+            out.tramps.push(Tramp {
+                ip: ip0 + u64::from(f.begin),
+                ret: ins.next_ip(),
+                body: body_sys(&code[f.begin as usize..at]),
+                sys: ins,
+            });
+        } else {
+            out.tramps.extend(fs_tramp(&ins, &[]));
+        }
+    }
+    out
+}
+
+fn disassemble(code: &[u8], ip0: u64) -> Scan {
     let mut out = Scan::default();
     // Direct jump targets: no window may contain one of them after its start.
     let mut targets: Vec<u64> = instructions(code, ip0)

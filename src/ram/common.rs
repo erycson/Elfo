@@ -43,6 +43,7 @@ struct Private {
     ptys: u64,
     perm: u64,
     uts: u64,
+    scans: u64,
 }
 
 /// Where a shared namespace is mapped: the pointers inside are the same in every container.
@@ -276,6 +277,12 @@ pub fn ptys_root() -> *mut u64 {
 pub fn permissions_root() -> *mut u64 {
     // SAFETY: field of the private block.
     unsafe { &raw mut (*private()).perm }
+}
+
+/// Where the results of disassembly are (0 = none yet). With the lock held.
+pub fn scans_root() -> *mut u64 {
+    // SAFETY: field of the container's own roots.
+    unsafe { &raw mut (*private()).scans }
 }
 
 /// Vector in the common memory. Zeroed is an empty vector. Only touched with the lock held.
