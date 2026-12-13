@@ -46,6 +46,54 @@ impl Port {
     }
 }
 
+/// The ports the first process of the container picked, for the processes it starts.
+pub const VAR_PORTS: &str = "ELFO_PORTS";
+
+/// A host port that is free now (Docker's ephemeral port for `-p 80` and `-P`).
+fn free_port(ip: &str, udp: bool) -> Option<u16> {
+    let ip = if ip.is_empty() { "0.0.0.0" } else { ip };
+    let ip: std::net::IpAddr = ip.parse().ok()?;
+    let addr = if udp {
+        std::net::UdpSocket::bind((ip, 0)).ok()?.local_addr().ok()?
+    } else {
+        std::net::TcpListener::bind((ip, 0))
+            .ok()?
+            .local_addr()
+            .ok()?
+    };
+    Some(addr.port())
+}
+
+/// Gives every port without a host port a free one; with `all`, also publishes each entry of
+/// `exposed` (`80/tcp`, `53/udp`, `8000-8005`) that is not published yet.
+pub fn assign(ports: &mut Vec<Port>, exposed: &[String], all: bool) -> Result<(), String> {
+    if all {
+        for e in exposed {
+            let (range, proto) = e.split_once('/').unwrap_or((e, "tcp"));
+            let (a, z) = range.split_once('-').unwrap_or((range, range));
+            let bad = || format!("expose: invalid port: {e}");
+            let a: u16 = a.parse().map_err(|_| bad())?;
+            let z: u16 = z.parse().map_err(|_| bad())?;
+            let udp = proto == "udp";
+            for guest in a..=z {
+                if !ports.iter().any(|p| p.guest == guest && p.udp == udp) {
+                    ports.push(Port {
+                        host: 0,
+                        guest,
+                        udp,
+                        ip: String::new(),
+                    });
+                }
+            }
+        }
+    }
+    for p in ports.iter_mut().filter(|p| p.host == 0) {
+        p.host = free_port(&p.ip, p.udp)
+            .ok_or_else(|| format!("ports: no free host port for {}", p.guest))?;
+    }
+    Ok(())
+}
+
 /// The `ports` field of the process record.
 pub fn from_field(text: &str) -> Vec<Port> {
     text.split(',')
@@ -318,12 +366,34 @@ pub fn bind_address(h: &mut [u8], guest: u16, udp: bool) {
     }
 }
 
+/// The host port guest port `guest` is reachable on from outside, if it is.
+pub fn outside_port(guest: u16, udp: bool) -> Option<u16> {
+    if HOST.load(Relaxed) {
+        return Some(guest);
+    }
+    PUBLISHED
+        .lock()
+        .expect("ports")
+        .iter()
+        .find(|p| p.guest == guest && p.udp == udp)
+        .map(|p| p.host)
+}
+
+/// The port the container's own connections reach `guest` on, when something already listens.
+pub fn inside_port(guest: u16, udp: bool) -> Option<u16> {
+    real_known(guest, udp)
+}
+
+/// A second host port the guest sees as `guest` (the socket outside the AppContainer).
+pub fn alias(real: u16, guest: u16, udp: bool) {
+    BACK.lock()
+        .expect("ports")
+        .get_or_insert_with(HashMap::new)
+        .insert((real, udp), guest);
+}
+
 /// The `bind` succeeded: `real` is the host port the guest sees as `guest`.
 pub fn register(guest: u16, real: u16, udp: bool) {
-    if HOST.load(Relaxed) {
-        publish(guest, guest, udp);
-        return;
-    }
     publish(guest, real, udp);
     if guest == real {
         return;
@@ -350,9 +420,6 @@ pub fn register(guest: u16, real: u16, udp: bool) {
 
 /// Host port to look up when the guest connects to `guest` in its own container.
 pub fn for_connection(guest: u16, udp: bool) -> u16 {
-    if HOST.load(Relaxed) {
-        return guest;
-    }
     real_known(guest, udp).unwrap_or(guest)
 }
 

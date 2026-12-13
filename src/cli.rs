@@ -112,7 +112,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
         start: None,
         off: false,
     };
-    let mut warnings: Vec<String> = Vec::new();
+    let warnings: Vec<String> = Vec::new();
     let mut user_ip = false;
     let mut i = 0;
     let mut image = None;
@@ -205,7 +205,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 }
                 "--no-healthcheck" => health.off = true,
                 "-P" | "--publish-all" => {
-                    warnings.push("-P: image ports are not published automatically".into());
+                    svc.insert("x-elfo-publish-all".into(), json!(on));
                 }
                 _ => {}
             }
@@ -526,9 +526,7 @@ pub fn compose_text(r: &Request, name: &str) -> String {
         doc["networks"] = Value::Object(nets);
     }
     // `docker run` takes its words literally: the Compose reader must not interpolate them.
-    serde_json::to_string_pretty(&doc)
-        .unwrap_or_default()
-        .replace('$', "$$")
+    crate::compose::literal_text(&doc)
 }
 
 #[cfg(test)]

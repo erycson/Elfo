@@ -108,9 +108,13 @@ fn main() {
         && !Path::new(program).is_file()
         && env::var_os(health::VAR_SUPERVISED).is_none()
         && let Ok(e) = image::Input::parse(&args[1..])
-        && let Ok(Some(c)) = e.compose()
+        && let Ok(Some(mut c)) = e.compose()
         && c.restart != health::Restart::Never
     {
+        if let Err(m) = fix_ports(&e, &mut c) {
+            eprintln!("[loader] {m}");
+            exit(1);
+        }
         let image = e.image.clone().unwrap_or_else(|| c.image.clone());
         status::register(&image, &format!("{:?}", c.restart));
         if let Some(id) = status::current_id() {
@@ -349,6 +353,27 @@ fn command_build(a: &[String]) -> i32 {
     }
 }
 
+/// Chooses the host ports that were left open (`ports: ["80"]`, `-P`) once, in the first
+/// process of the container; the processes it starts get the same ones.
+fn fix_ports(e: &image::Input, c: &mut compose::Manifest) -> Result<(), String> {
+    if let Ok(v) = env::var(ports::VAR_PORTS) {
+        c.ports = ports::from_field(&v);
+        return Ok(());
+    }
+    if !c.publish_all && c.ports.iter().all(|p| p.host != 0) {
+        return Ok(());
+    }
+    let mut exposed = c.expose.clone();
+    if c.publish_all {
+        exposed.extend(image::read(&e.path_image(Some(c))?)?.config.exposed);
+    }
+    ports::assign(&mut c.ports, &exposed, c.publish_all)?;
+    let list: Vec<String> = c.ports.iter().map(ports::Port::field).collect();
+    // SAFETY: there is still only one thread, before any loader work.
+    unsafe { env::set_var(ports::VAR_PORTS, list.join(",")) };
+    Ok(())
+}
+
 /// `run`: in the AppContainer the parent only prepares isolation and the child receives the image through memory;
 /// in the other modes the image is read right here. Only returns in the process that will run the guest.
 fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<String>), String> {
@@ -360,7 +385,10 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     if sandbox::is_child() {
         return image::prepare_of(&e, None);
     }
-    let compose = e.compose()?;
+    let mut compose = e.compose()?;
+    if let Some(c) = compose.as_mut() {
+        fix_ports(&e, c)?;
+    }
     if status::current_id().is_none() {
         let image = e
             .image

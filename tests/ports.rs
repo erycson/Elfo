@@ -105,7 +105,6 @@ fn published_port_reaches_from_host() {
             "/bin/busybox echo published | /bin/busybox nc -l -p 80 -w 10",
         ])
         .env("ELFO_HOME", &home)
-        .env("ELFO_SANDBOX", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
@@ -235,7 +234,6 @@ fn udp_port_is_published_and_separate_from_tcp() {
             "10",
         ])
         .env("ELFO_HOME", &home)
-        .env("ELFO_SANDBOX", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
@@ -286,7 +284,6 @@ fn host_ip_limits_the_published_address() {
             "/bin/busybox echo bound | /bin/busybox nc -l -p 80 -w 10",
         ])
         .env("ELFO_HOME", &home)
-        .env("ELFO_SANDBOX", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
@@ -308,6 +305,114 @@ fn host_ip_limits_the_published_address() {
     let _ = child.wait();
     assert_eq!(text, "bound\n");
     assert!(!other, "127.0.0.1 reached a port published on 127.0.0.2");
+    for p in [home, ctx] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+/// The host ports `loader port` lists for container `name`.
+fn host_ports(home: &Path, name: &str) -> Vec<u16> {
+    let o = elfo(home, &[], &["port", name]);
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| l.rsplit(':').next()?.trim().parse().ok())
+        .collect()
+}
+
+/// Waits for the server behind `port` and returns what it says.
+fn fetch(port: u16) -> String {
+    use std::io::Read;
+    for _ in 0..200 {
+        if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            c.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .expect("timeout");
+            let mut text = String::new();
+            if c.read_to_string(&mut text).is_ok() && !text.is_empty() {
+                return text;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    String::new()
+}
+
+/// `-P` publishes every exposed port, and `-p 80` publishes one, on a free host port.
+#[test]
+fn ports_without_a_host_port_get_a_free_one() {
+    let home = folder("publish-all-home");
+    let ctx = folder("publish-all-ctx");
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nENTRYPOINT [\"/bin/busybox\"]\nEXPOSE 80\n",
+    )
+    .expect("Dockerfile");
+    let o = elfo(
+        &home,
+        &[],
+        &["build", "-t", "bbx", ctx.to_str().expect("path")],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let serve = "echo hello | /bin/busybox nc -l -p 80 -w 30";
+    for (name, flags) in [("all", &["-P"][..]), ("one", &["-p", "80"][..])] {
+        let mut args = vec!["run", "-d", "--name", name];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["bbx", "sh", "-c", serve]);
+        let o = elfo(&home, &[], &args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let mut ports = Vec::new();
+        for _ in 0..200 {
+            ports = host_ports(&home, name);
+            if !ports.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(ports.len(), 1, "{name}: {ports:?}");
+        assert!(ports[0] != 80 && ports[0] != 0, "{name}: {ports:?}");
+        assert_eq!(fetch(ports[0]), "hello\n", "{name}");
+        elfo(&home, &[], &["rm", "-f", name]);
+    }
+}
+
+/// The container reaches its own published port, and the host still does afterwards.
+#[test]
+fn published_port_is_also_reachable_from_inside() {
+    let home = folder("home-inside");
+    let ctx = folder("ctx-inside");
+    if !image(&home, &ctx) {
+        return;
+    }
+    // `$$` is one `$` for the guest, also in the file that `up` writes per container.
+    let c = ctx.join("inside.yml");
+    std::fs::write(
+        &c,
+        "name: inside\nservices:\n  a:\n    image: bb\n    ports: [\"80\"]\n    command: \
+         [\"sh\", \"-c\", \"(echo inside | /bin/busybox nc -l -p 80 -w 9 >/dev/null &); \
+         /bin/busybox sleep 1; /bin/busybox nc -w 3 127.0.0.1 80; echo rc=$$?; \
+         echo after | /bin/busybox nc -l -p 80 -w 30\"]\n",
+    )
+    .expect("compose");
+    let c = c.to_str().expect("utf8");
+    let o = elfo(&home, &[], &["compose", "-f", c, "up", "-d"]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let mut logs = String::new();
+    for _ in 0..100 {
+        let o = elfo(&home, &[], &["logs", "inside-a-1"]);
+        logs = String::from_utf8_lossy(&o.stdout).into_owned();
+        if logs.contains("rc=") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(logs, "inside\nrc=0\n");
+    let port = host_ports(&home, "inside-a-1");
+    assert_eq!(fetch(port[0]), "after\n");
+    elfo(&home, &[], &["compose", "-f", c, "down"]);
     for p in [home, ctx] {
         let _ = std::fs::remove_dir_all(p);
     }

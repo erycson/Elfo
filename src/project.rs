@@ -737,7 +737,7 @@ fn create_unit(
     // SAFETY: a single thread decides the name that anonymous volumes hang from.
     unsafe { std::env::set_var("ELFO_NAME", name) };
     // The check `create` does: a mistake is reported now and not by the start.
-    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    let text = crate::compose::literal_text(&doc);
     crate::compose::parse_service(&text, &ctx.r.name, svc)
         .map_err(|e| format!("service {svc}: {e}"))?;
     c::create(name, "", svc, &ctx.r.name, &image, false)?;
@@ -777,11 +777,7 @@ fn create_unit(
             doc["services"][svc]["x-elfo-project"] = serde_json::json!("elfo-net");
         }
         let file = c::dir(name).join("compose.json");
-        std::fs::write(
-            &file,
-            serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        std::fs::write(&file, crate::compose::literal_text(&doc)).map_err(|e| e.to_string())?;
         c::set_spec(name, "file", &file.to_string_lossy());
         c::set_spec(name, "number", &number.to_string());
         c::set_spec(name, "hash", &hash);
@@ -1047,7 +1043,7 @@ fn manifest_of(ctx: &Ctx, svc: &str) -> Result<crate::compose::Manifest, String>
     let s = unit_doc(ctx, svc, 1, "x", false)?;
     let mut doc = serde_json::json!({"services": {}});
     doc["services"][svc] = resolve::to_typed_json(&Value::Map(s), "service");
-    let t = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+    let t = crate::compose::literal_text(&doc);
     crate::compose::parse_service(&t, &ctx.r.name, svc).map_err(|e| format!("service {svc}: {e}"))
 }
 

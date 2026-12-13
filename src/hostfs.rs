@@ -46,6 +46,7 @@ const OP_LE_DIR: u8 = 10;
 const OP_CANONICAL: u8 = 11;
 const OP_INFO: u8 = 12;
 const OP_NEW_CHANNEL: u8 = 13;
+const OP_SOCKET: u8 = 14;
 
 // ───────────────────────────── guest side ─────────────────────────────
 
@@ -158,6 +159,18 @@ pub fn release_child_channel(new: Option<(usize, usize)>) {
             CloseHandle(b as HANDLE);
         }
     }
+}
+
+/// A published socket made by the broker outside the AppContainer (see
+/// [`crate::files::socket::socket_outside`]): a socket handle of this process.
+pub fn socket_outside(at: &[u8], udp: bool, v6only: bool) -> io::Result<usize> {
+    let mut m = Msg::new(OP_SOCKET);
+    m.u8(u8::from(udp) | u8::from(v6only) << 1);
+    for &b in at {
+        m.u8(b);
+    }
+    let r = call(&m)?;
+    Ok(Reader::new(&r).u64() as usize)
 }
 
 /// Like `OpenOptions` (with the Windows part), but opened by the broker when needed.
@@ -502,6 +515,9 @@ fn frame_le(f: &mut File) -> io::Result<Vec<u8>> {
 pub struct Broker {
     roots: Vec<String>,
     job: AtomicUsize,
+    /// The published ports `(host port, udp)` the guest may ask a socket for; `None` is every
+    /// port (`network_mode: host`).
+    ports: Option<Vec<(u16, bool)>>,
     /// Anonymous volumes (`volumes\<64 hex>`) the container may touch, as `(folder key, noted)`.
     anon: (String, std::sync::Mutex<std::collections::HashSet<String>>),
 }
@@ -523,7 +539,7 @@ fn inside(p: &str, root: &str) -> bool {
 
 impl Broker {
     /// `roots`: the host folders the guest may touch (volumes and the cache's).
-    pub fn new(roots: &[PathBuf]) -> Arc<Broker> {
+    pub fn new(roots: &[PathBuf], ports: Option<Vec<(u16, bool)>>) -> Arc<Broker> {
         let roots = roots
             .iter()
             .filter_map(|r| {
@@ -536,6 +552,7 @@ impl Broker {
         Arc::new(Broker {
             roots,
             job: AtomicUsize::new(0),
+            ports,
             anon: (base, Default::default()),
         })
     }
@@ -815,12 +832,34 @@ impl Broker {
                 // This end stays with the broker.
                 let broker = Arc::new(Broker {
                     roots: self.roots.clone(),
+                    ports: self.ports.clone(),
                     anon: (self.anon.0.clone(), Default::default()),
                     job: AtomicUsize::new(self.job.load(Ordering::Acquire)),
                 });
                 broker.serve(req_r, rep_w, None);
                 r.u64(a as usize as u64);
                 r.u64(b as usize as u64);
+            }
+            OP_SOCKET => {
+                let flags = l.u8();
+                let udp = flags & 1 != 0;
+                let at = q.get(2..).unwrap_or_default();
+                if !(16..=28).contains(&at.len()) {
+                    return Err(io::Error::from_raw_os_error(ERROR_INVALID));
+                }
+                let port = u16::from_be_bytes([at[2], at[3]]);
+                if self
+                    .ports
+                    .as_ref()
+                    .is_some_and(|p| !p.contains(&(port, udp)))
+                {
+                    return Err(denied());
+                }
+                let s = crate::files::socket::socket_outside(at, udp, flags & 2 != 0)?;
+                let h = duplicate_for(s as HANDLE, target);
+                // SAFETY: the guest has its own handle now; this one is ours to close.
+                unsafe { windows_sys::Win32::Networking::WinSock::closesocket(s) };
+                r.u64(h? as usize as u64);
             }
             _ => return Err(io::Error::from_raw_os_error(ERROR_INVALID)),
         }

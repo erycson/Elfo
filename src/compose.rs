@@ -103,6 +103,10 @@ pub struct Manifest {
     pub limits: crate::limits::Limits,
     /// Published ports.
     pub ports: Vec<crate::ports::Port>,
+    /// `expose` entries (`80`, `53/udp`, `8000-8005`), published by `-P`.
+    pub expose: Vec<String>,
+    /// `-P`: every exposed port gets a free host port.
+    pub publish_all: bool,
     pub network: Network,
     /// Service `networks` names (resolved into `network` by `parse`).
     pub networks: Vec<String>,
@@ -607,6 +611,9 @@ fn port(v: &Value, output: &mut Vec<crate::ports::Port>) -> Result<(), String> {
                 ));
             }
         }
+    } else {
+        // No host port: a free one is picked when the container starts.
+        output.extend(guest.into_iter().map(|g| mk(0, g)));
     }
     Ok(())
 }
@@ -1367,6 +1374,13 @@ pub fn parse_env_file(text: &str) -> Vec<(String, String)> {
 
 /// Compose interpolation: `$VAR`, `${VAR}`, `${VAR:-d}`, `${VAR-d}`, `${VAR:?e}`, `${VAR?e}`,
 /// `${VAR:+r}`, `${VAR+r}` and `$$`. `vars` gives the value of a variable.
+/// A document whose values are final, as Compose text: a `$` in them stays a `$` when read.
+pub fn literal_text(doc: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(doc)
+        .unwrap_or_default()
+        .replace('$', "$$")
+}
+
 pub fn interpolate(text: &str, vars: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
     let c: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -1545,9 +1559,8 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "stop_grace_period" => {
                 r.stop_grace = Some(crate::health::duration(scalar(v, k)?)?.as_secs());
             }
-            "expose" => {
-                strings_of(v, k)?;
-            }
+            "expose" => r.expose = strings_of(v, k)?,
+            "x-elfo-publish-all" => r.publish_all = scalar(v, k)? == "true",
             "ulimits" => ulimits_of(v, &mut r)?,
             "shm_size" => {
                 let n = size(scalar(v, k)?).map_err(|e| format!("shm_size: {e}"))?;

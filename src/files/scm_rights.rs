@@ -344,6 +344,11 @@ fn write(e: &Fd, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(),
             s.n(SOCKET);
             handle(s, copies, q.handle());
             s.s(&q.state());
+            let outer = q.outer_handle();
+            s.n(u64::from(outer.is_some()));
+            if let Some(o) = outer {
+                handle(s, copies, o);
+            }
         }
         Fd::Signals(m, n) => {
             s.n(SIGNALS);
@@ -447,7 +452,11 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
         }
         SOCKET => {
             let s = h(e.n());
-            Fd::Socket(Arc::new(Socket::import(s as usize, &e.s())))
+            let q = Socket::import(s as usize, &e.s());
+            if yes(e.n()) {
+                q.import_outer(h(e.n()));
+            }
+            Fd::Socket(Arc::new(q))
         }
         SIGNALS => Fd::Signals(
             Arc::new(AtomicU64::new(e.n())),

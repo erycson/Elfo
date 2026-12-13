@@ -931,7 +931,10 @@ pub fn prepare_of(
         Some(b) => read_bytes(b)?,
         None => read(&e.path_image(compose.as_ref())?)?,
     };
-    let m = effective(&img.config, compose.as_ref());
+    let mut m = effective(&img.config, compose.as_ref());
+    if let Ok(v) = std::env::var(crate::ports::VAR_PORTS) {
+        m.ports = crate::ports::from_field(&v);
+    }
     if m.entrypoint.is_empty() && m.cmd.is_empty() && e.rest.is_empty() {
         return Err(
             "the image defines neither Entrypoint nor Cmd: pass the program in the arguments"

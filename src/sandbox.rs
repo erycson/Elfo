@@ -170,6 +170,8 @@ pub fn run_appcontainer(
     // One folder per run: the guest's TEMP (AF_UNIX addresses etc.) belongs to no one else.
     let exec = folder.join(format!("exec-{}", std::process::id()));
     let temp = exec.join("tmp");
+    // Windows reuses process ids: what a killed run left here (a `stop` request) is not ours.
+    let _ = std::fs::remove_dir_all(&exec);
     std::fs::create_dir_all(&temp).map_err(|x| format!("sandbox: {}: {x}", temp.display()))?;
     if let Some(id) = crate::status::current_id() {
         crate::status::set(id, "ctl_dir", &temp.to_string_lossy());
@@ -224,7 +226,7 @@ pub fn run_appcontainer(
         cwd: Some(utf16(&exec.to_string_lossy())),
         sid: Some(sid),
         inherit: vec![h_req, h_rep, sec_img, sec_pkt],
-        broker: Some((Broker::new(&roots), req_r, rep_w)),
+        broker: Some((Broker::new(&roots, broker_ports(compose)), req_r, rep_w)),
     };
     let r = create_and_wait(l);
     // SAFETY: handles created above; the child has already exited.
@@ -236,6 +238,15 @@ pub fn run_appcontainer(
     drop((req_w, rep_r));
     let _ = std::fs::remove_dir_all(&exec);
     r
+}
+
+/// The published ports the broker makes sockets for (`None`: host network, any port).
+fn broker_ports(compose: Option<&crate::compose::Manifest>) -> Option<Vec<(u16, bool)>> {
+    match compose {
+        Some(c) if c.network == crate::compose::Network::Host => None,
+        Some(c) => Some(c.ports.iter().map(|p| (p.host, p.udp)).collect()),
+        None => Some(Vec::new()),
+    }
 }
 
 /// Everything `CreateProcessW` needs to know about the child.

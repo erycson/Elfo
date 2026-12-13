@@ -12,11 +12,11 @@ use super::{ops, with};
 use crate::signals;
 use crate::sys::errno::*;
 use crate::tree;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -65,6 +65,15 @@ pub struct Socket {
     deadline_rx: AtomicU64,
     deadline_tx: AtomicU64,
     listening: AtomicBool,
+    /// AppContainer: Windows refuses loopback into the box, so a published port has a second
+    /// socket that the parent creates outside (0 = none).
+    outer: AtomicUsize,
+    /// The address that socket will take when the guest listens.
+    outer_at: Mutex<Option<Vec<u8>>>,
+    /// Datagrams: who wrote to the outer socket, to answer through it.
+    outer_peers: Mutex<HashSet<Vec<u8>>>,
+    /// A datagram socket `connect`ed to one of them: it sends and receives outside.
+    outer_connected: AtomicBool,
     /// AF_UNIX: guest name (sun_path) of this side and of the other.
     local: Mutex<Vec<u8>>,
     pair: Mutex<Vec<u8>>,
@@ -88,8 +97,12 @@ impl Drop for Socket {
         if let Some((c, side)) = self.channel() {
             scm_rights::release(c, side);
         }
-        // SAFETY: the socket belongs to this structure alone.
+        // SAFETY: the sockets belong to this structure alone.
         unsafe { ws::closesocket(self.s) };
+        if let Some(o) = self.outer() {
+            // SAFETY: as above.
+            unsafe { ws::closesocket(o) };
+        }
     }
 }
 
@@ -155,6 +168,43 @@ fn raw(family: i32, kind: i32) -> Result<ws::SOCKET, i64> {
     let mut yes = 1u32;
     // SAFETY: open socket; 4-byte argument.
     unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut yes) };
+    Ok(s)
+}
+
+/// The published socket of a container in an AppContainer, made by the parent outside it:
+/// bound to `at` (a host `sockaddr`) and, for TCP, listening.
+pub fn socket_outside(at: &[u8], udp: bool, v6only: bool) -> std::io::Result<ws::SOCKET> {
+    start();
+    let last = || {
+        // SAFETY: no preconditions.
+        std::io::Error::from_raw_os_error(unsafe { ws::WSAGetLastError() })
+    };
+    let family = u16::from_le_bytes([at[0], at[1]]);
+    let kind = if udp { ws::SOCK_DGRAM } else { ws::SOCK_STREAM };
+    // SAFETY: plain socket creation.
+    let s = unsafe { ws::socket(i32::from(family), kind, 0) };
+    if s == ws::INVALID_SOCKET {
+        return Err(last());
+    }
+    if family == 23 {
+        option_host(
+            s,
+            ws::IPPROTO_IPV6,
+            ws::IPV6_V6ONLY,
+            &u32::from(v6only).to_le_bytes(),
+        );
+    }
+    // SAFETY: `at` is a sockaddr of the given size; `s` is open.
+    let ok = unsafe {
+        ws::bind(s, at.as_ptr().cast(), at.len() as i32) == 0
+            && (udp || ws::listen(s, ws::SOMAXCONN as i32) == 0)
+    };
+    if !ok {
+        let e = last();
+        // SAFETY: ours.
+        unsafe { ws::closesocket(s) };
+        return Err(e);
+    }
     Ok(s)
 }
 
@@ -303,6 +353,10 @@ impl Socket {
             deadline_rx: AtomicU64::new(0),
             deadline_tx: AtomicU64::new(0),
             listening: AtomicBool::new(false),
+            outer: AtomicUsize::new(0),
+            outer_at: Mutex::new(None),
+            outer_peers: Mutex::new(HashSet::new()),
+            outer_connected: AtomicBool::new(false),
             local: Mutex::new(Vec::new()),
             pair: Mutex::new(Vec::new()),
             stored: Mutex::new(BTreeMap::new()),
@@ -340,6 +394,15 @@ impl Socket {
 
     pub fn handle(&self) -> HANDLE {
         self.s as HANDLE
+    }
+
+    /// The second socket of a published port, which travels with this one.
+    pub fn outer_handle(&self) -> Option<HANDLE> {
+        self.outer().map(|o| o as HANDLE)
+    }
+
+    pub fn import_outer(&self, h: HANDLE) {
+        self.outer.store(h as usize, Ordering::Release);
     }
 
     /// What `SCM_RIGHTS` carries besides the handle.
@@ -534,17 +597,58 @@ impl Socket {
         // SAFETY: FIONBIO argument.
         unsafe { ws::ioctlsocket(self.s, ws::FIONBIO, &mut nb) };
     }
+    fn outer(&self) -> Option<ws::SOCKET> {
+        let o = self.outer.load(Ordering::Acquire);
+        (o != 0).then_some(o as ws::SOCKET)
+    }
+
     fn probe(&self, wants: i16, ms: i32) -> i16 {
-        let mut p = ws::WSAPOLLFD {
-            fd: self.s,
+        let one = |fd| ws::WSAPOLLFD {
+            fd,
             events: wants,
             revents: 0,
         };
-        // SAFETY: one descriptor.
-        if unsafe { ws::WSAPoll(&mut p, 1, ms) } < 0 {
+        let outer = self.outer();
+        let mut p = [one(self.s), one(outer.unwrap_or(self.s))];
+        let n = 1 + u32::from(outer.is_some());
+        // SAFETY: `n` descriptors of the array.
+        if unsafe { ws::WSAPoll(p.as_mut_ptr(), n, ms) } < 0 {
             return ws::POLLERR;
         }
-        p.revents
+        p[..n as usize].iter().fold(0, |a, x| a | x.revents)
+    }
+
+    /// Asks the parent for the published socket at `at` (a host `sockaddr`), with this socket's
+    /// options.
+    fn open_outer(&self, at: &[u8]) -> Result<(), i64> {
+        let option = |level: i32, name: i32| {
+            let mut v = [0u8; 4];
+            let mut n = 4;
+            // SAFETY: output int.
+            let r = unsafe { ws::getsockopt(self.s, level, name, v.as_mut_ptr(), &mut n) };
+            (r == 0).then_some(v)
+        };
+        let v6only =
+            at[0] == 23 && option(ws::IPPROTO_IPV6, ws::IPV6_V6ONLY).is_some_and(|v| v[0] != 0);
+        let o = crate::hostfs::socket_outside(at, self.kind == SOCK_DGRAM, v6only)
+            .map_err(|e| translate(e.raw_os_error().unwrap_or(0)))?;
+        for (level, name) in [
+            (ws::IPPROTO_TCP, ws::TCP_NODELAY),
+            (ws::SOL_SOCKET, ws::SO_KEEPALIVE),
+            (ws::SOL_SOCKET, ws::SO_RCVBUF),
+            (ws::SOL_SOCKET, ws::SO_SNDBUF),
+        ] {
+            if let Some(v) = option(level, name)
+                && v != [0; 4]
+            {
+                option_host(o as ws::SOCKET, level, name, &v);
+            }
+        }
+        let mut nb = 1u32;
+        // SAFETY: FIONBIO argument.
+        unsafe { ws::ioctlsocket(o as ws::SOCKET, ws::FIONBIO, &mut nb) };
+        self.outer.store(o, Ordering::Release);
+        Ok(())
     }
 
     /// Waits to become readable or writable. EINTR if a handler runs, EAGAIN at the deadline.
@@ -671,19 +775,38 @@ impl Socket {
             let mut h = to_host(end, self.domain)?;
             let guest = u16::from_be_bytes([h[2], h[3]]);
             let map = self.map_ports() && guest != 0;
+            let udp = self.kind == SOCK_DGRAM;
+            let mut outer = None;
             if map {
-                let udp = self.kind == SOCK_DGRAM;
-                h[2..4].copy_from_slice(&crate::ports::to_bind(guest, udp).to_be_bytes());
-                crate::ports::bind_address(&mut h, guest, udp);
+                match crate::ports::outside_port(guest, udp).filter(|_| crate::hostfs::remote()) {
+                    Some(port) => {
+                        let mut at = h.clone();
+                        at[2..4].copy_from_slice(&port.to_be_bytes());
+                        crate::ports::bind_address(&mut at, guest, udp);
+                        let inside = crate::ports::inside_port(guest, udp)
+                            .filter(|&p| p != port)
+                            .unwrap_or(0);
+                        h[2..4].copy_from_slice(&inside.to_be_bytes());
+                        outer = Some((at, port));
+                    }
+                    None => {
+                        h[2..4].copy_from_slice(&crate::ports::to_bind(guest, udp).to_be_bytes());
+                        crate::ports::bind_address(&mut h, guest, udp);
+                    }
+                }
             }
             self.link_host(&h)?;
             if map {
                 let n = self.name_host()?;
-                crate::ports::register(
-                    guest,
-                    u16::from_be_bytes([n[2], n[3]]),
-                    self.kind == SOCK_DGRAM,
-                );
+                if let Some((at, port)) = outer {
+                    crate::ports::alias(port, guest, udp);
+                    if udp {
+                        self.open_outer(&at)?;
+                    } else {
+                        *lock(&self.outer_at) = Some(at);
+                    }
+                }
+                crate::ports::register(guest, u16::from_be_bytes([n[2], n[3]]), udp);
             }
             return Ok(());
         }
@@ -782,6 +905,10 @@ impl Socket {
         if unsafe { ws::listen(self.s, queue.max(1)) } != 0 {
             return Err(error());
         }
+        let at = lock(&self.outer_at).take();
+        if let Some(at) = at {
+            self.open_outer(&at)?;
+        }
         self.listening.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -798,7 +925,15 @@ impl Socket {
             let mut h = vec![0u8; 128];
             let mut n = h.len() as i32;
             // SAFETY: buffer of `n` bytes.
-            let s = unsafe { ws::accept(self.s, h.as_mut_ptr().cast(), &mut n) };
+            let mut s = unsafe { ws::accept(self.s, h.as_mut_ptr().cast(), &mut n) };
+            if s == ws::INVALID_SOCKET
+                && error() == -EAGAIN
+                && let Some(o) = self.outer()
+            {
+                n = h.len() as i32;
+                // SAFETY: as above.
+                s = unsafe { ws::accept(o, h.as_mut_ptr().cast(), &mut n) };
+            }
             if s == ws::INVALID_SOCKET {
                 return Err(error());
             }
@@ -831,6 +966,12 @@ impl Socket {
             let zero = vec![0u8; if self.domain == AF_INET6 { 28 } else { 16 }];
             // SAFETY: zeroed address.
             unsafe { ws::connect(self.s, zero.as_ptr().cast(), zero.len() as i32) };
+            if self.outer_connected.swap(false, Ordering::Relaxed)
+                && let Some(o) = self.outer()
+            {
+                // SAFETY: as above.
+                unsafe { ws::connect(o, zero.as_ptr().cast(), zero.len() as i32) };
+            }
             lock(&self.pair).clear();
             return Ok(());
         }
@@ -847,8 +988,14 @@ impl Socket {
         } else if self.kind != SOCK_DGRAM {
             return self.connect_in_progress(&h);
         } else {
+            let outer = self
+                .outer()
+                .filter(|_| lock(&self.outer_peers).contains(&h));
+            self.outer_connected
+                .store(outer.is_some(), Ordering::Relaxed);
+            let s = outer.unwrap_or(self.s);
             // SAFETY: sockaddr of the given size.
-            let r = unsafe { ws::connect(self.s, h.as_ptr().cast(), h.len() as i32) };
+            let r = unsafe { ws::connect(s, h.as_ptr().cast(), h.len() as i32) };
             if r != 0 {
                 let mut e = error();
                 if e == -EAGAIN {
@@ -972,18 +1119,20 @@ impl Socket {
         let n = data.len().min(i32::MAX as usize) as i32;
         let mut fail = 0;
         let mut host = || {
+            let out = self
+                .outer()
+                .filter(|_| match destination {
+                    Some(h) => lock(&self.outer_peers).contains(h),
+                    None => self.outer_connected.load(Ordering::Relaxed),
+                })
+                .unwrap_or(self.s);
             // SAFETY: valid slice and address.
             let r = unsafe {
                 match destination {
-                    Some(h) => ws::sendto(
-                        self.s,
-                        data.as_ptr(),
-                        n,
-                        0,
-                        h.as_ptr().cast(),
-                        h.len() as i32,
-                    ),
-                    None => ws::send(self.s, data.as_ptr(), n, 0),
+                    Some(h) => {
+                        ws::sendto(out, data.as_ptr(), n, 0, h.as_ptr().cast(), h.len() as i32)
+                    }
+                    None => ws::send(out, data.as_ptr(), n, 0),
                 }
             };
             if r < 0 {
@@ -1086,14 +1235,36 @@ impl Socket {
             // SAFETY: buffers of the given sizes.
             let r = unsafe {
                 if self.kind == SOCK_DGRAM {
-                    ws::recvfrom(
-                        self.s,
+                    let first = self
+                        .outer()
+                        .filter(|_| self.outer_connected.load(Ordering::Relaxed))
+                        .unwrap_or(self.s);
+                    let mut r = ws::recvfrom(
+                        first,
                         buf.as_mut_ptr(),
                         n,
                         flags,
                         h.as_mut_ptr().cast(),
                         &mut hn,
-                    )
+                    );
+                    if r < 0
+                        && ws::WSAGetLastError() == ws::WSAEWOULDBLOCK
+                        && let Some(o) = self.outer()
+                    {
+                        hn = h.len() as i32;
+                        r = ws::recvfrom(
+                            o,
+                            buf.as_mut_ptr(),
+                            n,
+                            flags,
+                            h.as_mut_ptr().cast(),
+                            &mut hn,
+                        );
+                        if r >= 0 {
+                            lock(&self.outer_peers).insert(h[..hn as usize].to_vec());
+                        }
+                    }
+                    r
                 } else {
                     hn = 0;
                     ws::recv(self.s, buf.as_mut_ptr(), n, flags)
