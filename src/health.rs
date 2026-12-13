@@ -215,6 +215,7 @@ fn control() {
     let mut tick = 0u32;
     loop {
         std::thread::sleep(Duration::from_millis(250));
+        let _p = crate::threads::port_host();
         tick += 1;
         if tick.is_multiple_of(20) {
             crate::layer::autosave();
@@ -255,11 +256,17 @@ fn monitor(s: &Health, envp: &[String], kill: bool) {
         } else {
             "starting"
         };
-        crate::status::write_health(status, failures, code);
+        {
+            let _p = crate::threads::port_host();
+            crate::status::write_health(status, failures, code);
+        }
         // Docker only marks it; with a restart policy the container is killed so it comes back.
         if status == "unhealthy" && kill {
             eprintln!("[loader] unhealthy after {failures} failed checks: killing the container");
-            signal_all(crate::signals::SIGKILL);
+            {
+                let _p = crate::threads::port_host();
+                signal_all(crate::signals::SIGKILL);
+            }
             std::thread::sleep(Duration::from_secs(2));
             // SAFETY: ends the process.
             unsafe { windows_sys::Win32::System::Threading::ExitProcess(137) };

@@ -434,6 +434,7 @@ impl Cache {
                     loop {
                         std::thread::sleep(Duration::from_millis(50));
                         let Some(c) = weak.upgrade() else { return };
+                        let _p = crate::threads::port_host();
                         super::overlay::tick();
                         if c.disabled.load(Ordering::Relaxed) {
                             continue;

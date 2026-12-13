@@ -117,6 +117,7 @@ fn watch() {
             }
         };
         for fd in armed {
+            let _p = crate::threads::port_host();
             let ready = super::wait::readiness(fd) & EVENTS;
             let target = lock().as_mut().and_then(|s| {
                 let e = s.fds.get_mut(&fd)?;

@@ -79,8 +79,10 @@ fn readiness_of_many_sockets() {
 /// waits on a socket keeps its stack.
 #[test]
 fn unix_connect_under_signals_and_fork() {
-    let slow = [("ELFO_LIMIT_CPU_RATE", "50")];
-    let out = run_loader(&fixture("musl/unixintr"), &[], &slow);
+    let root = concat!(env!("CARGO_TARGET_TMPDIR"), "/unixintr");
+    std::fs::create_dir_all(root).unwrap();
+    let env = [("ELFO_LIMIT_CPU_RATE", "50"), ("ELFO_ROOT", root)];
+    let out = run_loader(&fixture("musl/unixintr"), &[], &env);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "bad=0\neintr=0\n",

@@ -71,8 +71,12 @@ fn handle(base: &Path, run: &Path) {
         .unwrap_or(Value::Null);
     let _ = std::fs::remove_file(run);
     let code = match req["kind"].as_str().unwrap_or("") {
+        // It forks: it takes the gate itself, around what comes before and after.
         "exec" => exec(&req, base),
-        _ => serve(&req, base),
+        _ => {
+            let _p = crate::threads::port_host();
+            serve(&req, base)
+        }
     };
     let tmp = base.with_extension("tmp");
     if std::fs::write(&tmp, code.to_string()).is_ok() {
@@ -130,6 +134,7 @@ fn exec(req: &Value, base: &Path) -> i32 {
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, INFINITE, WaitForSingleObject,
     };
+    let gate = crate::threads::port_host();
     let (envp, workdir, user) = {
         let g = ENV.lock().expect("requests mutex poisoned");
         match g.as_ref() {
@@ -179,6 +184,7 @@ fn exec(req: &Value, base: &Path) -> i32 {
         None
     };
     let mut h: HANDLE = std::ptr::null_mut();
+    drop(gate);
     let pid = process::clone_hidden(&mut h);
     if pid == 0 {
         child(
@@ -190,6 +196,7 @@ fn exec(req: &Value, base: &Path) -> i32 {
             tty,
         );
     }
+    let gate = crate::threads::port_host();
     if pid < 0 {
         files::close(out_fd as u64);
         files::close(err_fd as u64);
@@ -212,6 +219,7 @@ fn exec(req: &Value, base: &Path) -> i32 {
                 while !done.load(std::sync::atomic::Ordering::Acquire) {
                     let data = std::fs::read(base.with_extension("sig")).unwrap_or_default();
                     for s in data.iter().skip(seen) {
+                        let _p = crate::threads::port_host();
                         let _ = crate::signals::kill(pid as u64, u64::from(*s));
                     }
                     seen = seen.max(data.len());
@@ -232,6 +240,7 @@ fn exec(req: &Value, base: &Path) -> i32 {
                     let ended = base.with_extension("ineof").exists();
                     let data = std::fs::read(base.with_extension("in")).unwrap_or_default();
                     while off < data.len() {
+                        let _p = crate::threads::port_host();
                         let n = files::write(w, &data[off..]);
                         if n <= 0 {
                             off = usize::MAX;
@@ -247,9 +256,11 @@ fn exec(req: &Value, base: &Path) -> i32 {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
+                let _p = crate::threads::port_host();
                 files::close(w);
             });
     }
+    drop(gate);
     // SAFETY: handle of the child returned by the fork, only used by this thread.
     let code = unsafe {
         WaitForSingleObject(h, INFINITE);

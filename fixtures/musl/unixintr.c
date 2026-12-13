@@ -24,6 +24,11 @@ int main(void) {
         return perror("listen"), 1;
     if (fork() == 0) {
         int bad = 0;
+        /* A server gets signals too (SIGCHLD): with SA_RESTART, accept goes on unharmed. */
+        struct sigaction sa = {.sa_handler = tick, .sa_flags = SA_RESTART};
+        sigaction(SIGALRM, &sa, 0);
+        struct itimerval it = {{0, 700}, {0, 700}};
+        setitimer(ITIMER_REAL, &it, 0);
         for (int i = 0; i < ROUNDS; i++) {
             int c = accept(l, 0, 0);
             char b[sizeof MSG] = {0};

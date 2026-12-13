@@ -221,14 +221,15 @@ fn clone_process(
     take_stack_new();
     let base_fs = fsemu::base();
     let console = Console::current();
+    // Asked before the temp FS lock: the descriptor table is always taken first.
+    let locked = crate::files::has_locks()
+        .then(locks::Warning::new)
+        .flatten();
     // The temp FS lock covers the clone and the child's registration (memory is created before it).
     let temp_fs = crate::ram::common::lock();
     inherit_handles();
     let parent = std::process::id();
     let slot = tree::reserve();
-    let locked = crate::files::has_locks()
-        .then(locks::Warning::new)
-        .flatten();
 
     let mut info = InfoClone {
         len: size_of::<InfoClone>() as u32,

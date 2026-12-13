@@ -990,8 +990,7 @@ impl Socket {
         let from = self.origin(h);
         if self.domain == AF_UNIX {
             // Introduction of whoever connected (see `connect`).
-            let mut b = [0u8; 24];
-            if new.exact(&mut b, 0)? {
+            if let Some(b) = new.introduction() {
                 let n =
                     |i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes"));
                 // The channel is in common memory: it only holds within the same tree.
@@ -1004,6 +1003,26 @@ impl Socket {
         *lock(&new.local) = lock(&self.local).clone();
         *lock(&new.pair) = from.get(2..).unwrap_or_default().to_vec();
         Ok((new, from))
+    }
+
+    /// Reads the introduction of an accepted local connection; `None` if the peer left without
+    /// sending it. The connection is already taken, so no signal ends this wait: a server that
+    /// gets one (`SIGCHLD`) would otherwise drop the client.
+    fn introduction(&self) -> Option<[u8; 24]> {
+        let mut b = [0u8; 24];
+        let mut done = 0;
+        while done < b.len() {
+            if crate::threads::run_blocking(|| self.probe(ws::POLLRDNORM, 10)) == 0 {
+                continue;
+            }
+            match self.receive(&mut b[done..], 0) {
+                Ok((0, _)) => return None,
+                Ok((n, _)) => done += n,
+                Err(e) if e == -EAGAIN => {}
+                Err(_) => return None,
+            }
+        }
+        Some(b)
     }
 
     pub fn connect(&self, end: &[u8]) -> Result<(), i64> {

@@ -92,6 +92,8 @@ thread_local! {
     /// rsp of the Windows thread's stack, where to return when leaving the guest's.
     static RSP_HOST: Cell<u64> = const { Cell::new(0) };
     static CLEAR_TID: Cell<u64> = const { Cell::new(0) };
+    /// How many `port_host` guards this thread holds.
+    static HOSTED: Cell<usize> = const { Cell::new(0) };
     static ROBUST: Cell<u64> = const { Cell::new(0) };
     static LEAVING: Cell<bool> = const { Cell::new(false) };
     static NAME: Cell<[u8; 16]> = const { Cell::new([0; 16]) };
@@ -326,24 +328,45 @@ pub fn new_interrupt() {
     }
 }
 
-/// Gate for a loader thread that is going to use locks: fork waits for it.
+/// One step of a wait on the gate: spins a little, then sleeps. Under a CPU limit, spinning
+/// would take the quota from the very thread being waited for.
+fn pause(turns: &mut u32) {
+    if *turns < 64 {
+        *turns += 1;
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Gate for a loader thread that is going to use locks: fork waits for it. Every such thread
+/// needs it: a lock held while the process is cloned stays held forever in the child. It must
+/// be released before a fork by the same thread.
 pub struct Host(());
 
 pub fn port_host() -> Host {
+    come_in(1);
+    HOSTED.set(HOSTED.get() + 1);
+    Host(())
+}
+
+fn come_in(n: usize) {
+    let mut turns = 0;
     loop {
         while STOPPING.load(SeqCst) {
-            std::thread::yield_now();
+            pause(&mut turns);
         }
-        HOSTS.fetch_add(1, SeqCst);
+        HOSTS.fetch_add(n, SeqCst);
         if !STOPPING.load(SeqCst) {
-            return Host(());
+            return;
         }
-        HOSTS.fetch_sub(1, SeqCst);
+        HOSTS.fetch_sub(n, SeqCst);
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
+        HOSTED.set(HOSTED.get() - 1);
         HOSTS.fetch_sub(1, SeqCst);
     }
 }
@@ -351,9 +374,10 @@ impl Drop for Host {
 // Gate ---------------------------------------------------------------------
 
 fn close(l: &Line) {
+    let mut turns = 0;
     loop {
         while STOPPING.load(SeqCst) {
-            std::thread::yield_now();
+            pause(&mut turns);
         }
         l.inside.store(true, SeqCst);
         if !STOPPING.load(SeqCst) {
@@ -397,7 +421,15 @@ pub fn run_blocking<T>(f: impl FnOnce() -> T) -> T {
         l.waiting.store(true, SeqCst);
         l.inside.store(false, SeqCst);
     }
+    // A loader thread steps out of its gate too, so that a fork does not wait for this.
+    let hosted = HOSTED.get();
+    if hosted > 0 {
+        HOSTS.fetch_sub(hosted, SeqCst);
+    }
     let r = f();
+    if hosted > 0 {
+        come_in(hosted);
+    }
     if let Some(l) = l {
         close(l);
     }
@@ -413,13 +445,14 @@ pub fn for_world() {
     {
         run_blocking(std::thread::yield_now);
     }
+    let mut turns = 0;
     for (i, l) in LINES.iter().enumerate() {
         while i != EU.get() && l.inside.load(SeqCst) {
-            std::thread::yield_now();
+            pause(&mut turns);
         }
     }
     while HOSTS.load(SeqCst) != 0 {
-        std::thread::yield_now();
+        pause(&mut turns);
     }
 }
 
