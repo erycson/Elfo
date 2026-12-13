@@ -20,7 +20,7 @@ fn fs_0_read_returns_self_pointer() {
     let out = run_loader(&fixture("musl/fs"), &[], &[]);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "fs0 ok\n",
+        "fs0 ok\nforms ok\n",
         "{}",
         describe(&out)
     );

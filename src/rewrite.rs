@@ -5,10 +5,11 @@
 //! - Syscall trampoline: a window of linear instructions (>= 5 bytes) ending in the
 //!   `syscall` becomes `jmp rel32` to a stub. The stub runs the copy of the window (which leaves the
 //!   number in rax), calls `sys::fast` and returns. It works for any syscall number.
-//! - fs trampoline: an absolute `fs:[disp]` access becomes `jmp` to a stub. The stub saves a
-//!   free register, reads the fs base from the TEB (`gs:[0x28]`, per thread), redoes the access with
-//!   that base in place of the segment and restores the register. It does not touch the flags.
-//!   Other forms of fs: access stay as int3 (the VEH emulates them).
+//! - fs trampoline: an `fs:[base + index*scale + disp]` access becomes `jmp` to a stub. The stub
+//!   saves a free register, reads the fs base from the TEB (`gs:[0x28]`, per thread), redoes the
+//!   access with that base in place of the segment and restores the register. It does not touch the
+//!   flags. An access shorter than the `jmp` takes the linear instructions after it along. What is
+//!   left (branch targets in the way, stack instructions) stays as int3 (the VEH emulates them).
 //!
 //! A window is only used if none of its instructions branches or uses RIP-relative addressing, and if no
 //! jump target falls inside it after the start. Otherwise, int3.
@@ -25,7 +26,8 @@ use crate::scans::{self, Found};
 use crate::signals::delivery;
 use crate::{elf_image, mem, mm, process, sys, trace};
 use iced_x86::{
-    Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, OpKind, Register,
+    Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, InstructionInfoFactory,
+    MemoryOperand, OpKind, Register,
 };
 use std::{env, ptr, slice};
 use windows_sys::Win32::System::Memory::{
@@ -123,7 +125,7 @@ fn restore(code: &[u8], ip0: u64, found: &[Found]) -> Scan {
                 sys: ins,
             });
         } else {
-            out.tramps.extend(fs_tramp(&ins, &[]));
+            out.tramps.extend(fs_tramp(&ins, &[], code, ip0));
         }
     }
     out
@@ -141,6 +143,8 @@ fn disassemble(code: &[u8], ip0: u64) -> Scan {
 
     // Only the last few instructions are kept: a large binary has tens of millions of them.
     let mut recent: Vec<Instruction> = Vec::with_capacity(LOOK_BACK + 1);
+    // End of the last fs window: the syscall window after it must not reach into it.
+    let mut claimed = 0;
     for ins in instructions(code, ip0) {
         if recent.len() == LOOK_BACK {
             recent.remove(0);
@@ -150,13 +154,17 @@ fn disassemble(code: &[u8], ip0: u64) -> Scan {
             continue;
         }
         if ins.code() == Code::Syscall {
-            match window(&recent, recent.len() - 1, &targets, code, ip0) {
+            match window(&recent, recent.len() - 1, &targets, code, ip0).filter(|t| t.ip >= claimed)
+            {
                 Some(t) => out.tramps.push(t),
                 None => out.traps.push(ins),
             }
         } else if ins.segment_prefix() == Register::FS {
-            match fs_tramp(&ins, &targets) {
-                Some(t) => out.tramps.push(t),
+            match fs_tramp(&ins, &targets, code, ip0) {
+                Some(t) => {
+                    claimed = t.ret;
+                    out.tramps.push(t);
+                }
                 None => out.traps.push(ins),
             }
         }
@@ -226,34 +234,58 @@ fn window(all: &[Instruction], k: usize, targets: &[u64], code: &[u8], ip0: u64)
     })
 }
 
-/// Trampoline for an absolute `fs:[disp]` (no base or index). Redoes the instruction with a
-/// free register as the base, with the fs base loaded from the TEB just before.
-fn fs_tramp(ins: &Instruction, targets: &[u64]) -> Option<Tramp> {
+/// Trampoline for an `fs:` access. Redoes the instruction with a free register as the base,
+/// holding the fs base loaded from the TEB just before (plus the original base, if any).
+fn fs_tramp(ins: &Instruction, targets: &[u64], code: &[u8], ip0: u64) -> Option<Tramp> {
     let begin = ins.ip();
-    let ret = begin + ins.len() as u64;
+    let (base, index) = (ins.memory_base(), ins.memory_index());
+    // rsp is moved by the stub, so neither the address nor the instruction may depend on it.
+    let address = |r: Register| r == Register::None || (r.is_gpr64() && r != Register::RSP);
     if ins.segment_prefix() != Register::FS
-        || ins.memory_base() != Register::None
-        || ins.memory_index() != Register::None
         || ins.is_ip_rel_memory_operand()
-        || (ins.len() as u64) < JMP_LEN
+        || ins.flow_control() != FlowControl::Next
+        || !address(base)
+        || !address(index)
     {
         return None;
+    }
+    let used: Vec<Register> = InstructionInfoFactory::new()
+        .info(ins)
+        .used_registers()
+        .iter()
+        .map(|u| u.register().full_register())
+        .collect();
+    if used.contains(&Register::RSP) {
+        return None;
+    }
+    // The window: the access plus, if it is too short for the jmp, what follows it.
+    let mut ret = ins.next_ip();
+    let mut after = instructions(&code[(ret - ip0) as usize..], ret);
+    while ret - begin < JMP_LEN {
+        let next = after.next().filter(copyable)?;
+        ret = next.next_ip();
     }
     if lands_in(targets, begin + 1, ret - 1) {
         return None;
     }
-    let used: Vec<Register> = (0..ins.op_count())
-        .filter(|&i| ins.op_kind(i) == OpKind::Register)
-        .map(|i| ins.op_register(i).full_register())
-        .collect();
-    let s = *SCRATCH
-        .iter()
-        .find(|r| !used.contains(&r.full_register()))?;
+    let s = *SCRATCH.iter().find(|r| !used.contains(r))?;
 
     let mut access = *ins;
     access.set_segment_prefix(Register::None);
-    access.set_memory_base(s);
     let mut enc = Encoder::new(64);
+    if base != Register::None && index != Register::None {
+        // Three registers do not fit in one address: add the base first (lea keeps the flags).
+        let sum = MemoryOperand::with_base_index(s, base);
+        let lea = Instruction::with2(Code::Lea_r64_m, s, sum).ok()?;
+        enc.encode(&lea, 0).ok()?;
+        access.set_memory_base(s);
+    } else if base != Register::None {
+        access.set_memory_base(s);
+        access.set_memory_index(base);
+        access.set_memory_index_scale(1);
+    } else {
+        access.set_memory_base(s);
+    }
     enc.encode(&access, 0).ok()?;
     let redone = enc.take_buffer();
 
@@ -264,6 +296,7 @@ fn fs_tramp(ins: &Instruction, targets: &[u64]) -> Option<Tramp> {
     body.extend(redone);
     body.extend(push_pop(s, true));
     body.extend_from_slice(&LEA_RED_ZONE_TOP);
+    body.extend_from_slice(&code[(ins.next_ip() - ip0) as usize..(ret - ip0) as usize]);
     Some(Tramp {
         ip: begin,
         ret,
@@ -587,11 +620,40 @@ mod tests {
     }
 
     #[test]
-    fn fs_access_with_base_register_stays_a_site() {
-        // mov rax, fs:[rbx] : 64 48 8B 03 (variable base: stays as int3)
-        let sites = sites_in(&[0x64, 0x48, 0x8B, 0x03], 0x2000);
+    fn short_fs_access_with_nothing_to_take_along_stays_a_site() {
+        // mov rax, fs:[rbx] : 64 48 8B 03, then ret (a branch cannot go into the window)
+        let sites = sites_in(&[0x64, 0x48, 0x8B, 0x03, 0xC3], 0x2000);
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].len(), 4);
+    }
+
+    #[test]
+    fn short_fs_access_takes_the_next_instruction_along() {
+        // mov rax, fs:[rbx] ; test rdx, rdx ; ret
+        let code = [0x64, 0x48, 0x8B, 0x03, 0x48, 0x85, 0xD2, 0xC3];
+        let s = scan(&code, 0x3000);
+        assert!(s.traps.is_empty());
+        let t = &s.tramps[0];
+        assert_eq!((t.ip, t.ret), (0x3000, 0x3007));
+        // mov rax, [r11+rbx] in the stub, and the test copied at the end
+        assert!(t.body.windows(4).any(|w| w == [0x49, 0x8B, 0x04, 0x1B]));
+        assert!(t.body.ends_with(&[0x48, 0x85, 0xD2]));
+        // The same bytes again come from the cache, with the same stub.
+        let again = scan(&code, 0x3000);
+        assert_eq!(
+            (again.tramps[0].ret, &again.tramps[0].body),
+            (t.ret, &t.body)
+        );
+    }
+
+    #[test]
+    fn fs_window_is_not_shared_with_the_syscall_after_it() {
+        // mov ebx, fs:[rax] ; mov eax, 1 ; syscall
+        let code = [0x64, 0x8B, 0x18, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05];
+        let s = scan(&code, 0x4000);
+        assert_eq!(s.tramps.len(), 1);
+        assert_eq!(s.tramps[0].ret, 0x4008);
+        assert_eq!(s.traps.len(), 1);
     }
 
     #[test]
