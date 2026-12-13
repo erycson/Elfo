@@ -92,13 +92,50 @@ fn children() -> std::sync::MutexGuard<'static, Vec<Child>> {
 /// TEB offset of the stack requested by the clone: the trampoline swaps rsp when it is non-zero.
 pub fn teb_stack_new() -> u32 {
     static SLOT: OnceLock<u32> = OnceLock::new();
-    *SLOT.get_or_init(|| {
-        // SAFETY: no preconditions.
-        let i = unsafe { TlsAlloc() };
-        assert!(i < 64, "no TLS slot in the TEB");
-        // TEB64.TlsSlots
-        0x1480 + 8 * i
-    })
+    *SLOT.get_or_init(teb_slot)
+}
+
+/// TEB offset of the Windows stack pointer where the loader runs when the guest calls it.
+pub fn teb_stack_host() -> u32 {
+    static SLOT: OnceLock<u32> = OnceLock::new();
+    *SLOT.get_or_init(teb_slot)
+}
+
+/// TEB offset of the guest's rsp at the syscall in progress: the loader runs on another stack.
+pub fn teb_stack_guest() -> u32 {
+    static SLOT: OnceLock<u32> = OnceLock::new();
+    *SLOT.get_or_init(teb_slot)
+}
+
+/// Records the guest's rsp for a syscall that arrived by exception.
+pub fn keep_guest_rsp(rsp: u64) {
+    let off = u64::from(teb_stack_guest());
+    // SAFETY: the TLS slot belongs to the loader.
+    unsafe {
+        std::arch::asm!("mov qword ptr gs:[{o}], {v}", o = in(reg) off, v = in(reg) rsp,
+            options(nostack, preserves_flags));
+    }
+}
+
+/// The guest's rsp at the syscall in progress.
+pub fn guest_rsp() -> u64 {
+    let off = u64::from(teb_stack_guest());
+    let v: u64;
+    // SAFETY: the TLS slot belongs to the loader.
+    unsafe {
+        std::arch::asm!("mov {v}, qword ptr gs:[{o}]", v = out(reg) v, o = in(reg) off,
+            options(nostack, readonly, preserves_flags));
+    }
+    v
+}
+
+/// A TLS slot of the loader, as an offset into the TEB, so generated code reaches it with gs:.
+fn teb_slot() -> u32 {
+    // SAFETY: no preconditions.
+    let i = unsafe { TlsAlloc() };
+    assert!(i < 64, "no TLS slot in the TEB");
+    // TEB64.TlsSlots
+    0x1480 + 8 * i
 }
 
 /// Reads and clears the stack requested by the clone (used by the VEH path).

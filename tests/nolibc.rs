@@ -61,3 +61,28 @@ fn ram_file_memory_vanishes_and_returns_as_on_linux() {
         }
     }
 }
+
+#[test]
+fn a_syscall_on_a_tiny_stack_leaves_the_memory_below_it() {
+    let out = run_loader(&fixture("nolibc/smallstack"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{}\nstack intact\n", ".".repeat(100)),
+        "{}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn a_script_runs_through_its_shebang_interpreter() {
+    let dir = std::env::temp_dir().join(format!("elfo-shebang-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script");
+    // The program's folder is the guest root, so the interpreter goes next to the script.
+    std::fs::copy(fixture("nolibc/argv"), dir.join("argv")).unwrap();
+    std::fs::write(&script, "#!/argv -x\n").unwrap();
+    let out = run_loader(&script, &["last"], &[]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text == "-x\n/script\nlast\n", "{}", describe(&out));
+}

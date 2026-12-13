@@ -36,7 +36,7 @@ const INT3: u8 = 0xCC;
 const NOP: u8 = 0x90;
 const GRAN: u64 = 0x10000;
 /// Size reserved per stub (the body plus the jmp back fits with room to spare).
-const STUB_MAX: usize = 192;
+const STUB_MAX: usize = 256;
 /// Environment variable that turns the trampolines off (to compare against the VEH path).
 const VAR_WITHOUT_TRAMP: &str = "ELFO_NO_TRAMP";
 /// Minimum bytes to hold `jmp rel32`.
@@ -257,10 +257,16 @@ fn body_sys(reloc: &[u8]) -> Vec<u8> {
     c.extend_from_slice(&[
         0x53, 0x51, 0x41, 0x53, 0x57, 0x56, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52,
     ]);
-    // mov rbx, rsp ; and rsp, -16 ; sub rsp, 64
-    c.extend_from_slice(&[
-        0x48, 0x89, 0xE3, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x40,
-    ]);
+    // mov rbx, rsp ; mov gs:[guest], rbx
+    c.extend_from_slice(&[0x48, 0x89, 0xE3, 0x65, 0x48, 0x89, 0x1C, 0x25]);
+    c.extend_from_slice(&process::teb_stack_guest().to_le_bytes());
+    // The loader does not run on the guest's stack, which can be tiny (Go):
+    // mov rcx, gs:[host] ; test rcx, rcx ; cmovnz rsp, rcx
+    c.extend_from_slice(&[0x65, 0x48, 0x8B, 0x0C, 0x25]);
+    c.extend_from_slice(&process::teb_stack_host().to_le_bytes());
+    c.extend_from_slice(&[0x48, 0x85, 0xC9, 0x48, 0x0F, 0x45, 0xE1]);
+    // and rsp, -16 ; sub rsp, 64
+    c.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x40]);
     // args 5..7 on the stack (Win64): [rsp+32]=r10, [rsp+40]=r8, [rsp+48]=r9
     c.extend_from_slice(&[0x4C, 0x89, 0x54, 0x24, 0x20]);
     c.extend_from_slice(&[0x4C, 0x89, 0x44, 0x24, 0x28]);
@@ -476,21 +482,31 @@ fn allocate_block(len: u64, ips: &[u64], end: u64) -> Option<u64> {
     {
         return Some(at);
     }
-    // 2) ET_EXEC (outside the arena): asks for the address right after the image.
-    let hint = end.next_multiple_of(GRAN);
-    // SAFETY: reserve and commit of a new range; the result is checked.
-    let p = unsafe {
-        VirtualAlloc(
-            hint as *const _,
-            len as usize,
-            MEM_RESERVE | MEM_COMMIT,
-            PAGE_READWRITE,
-        )
-    } as u64;
-    if p != 0 {
-        elf_image::register_fixed(p);
+    // 2) ET_EXEC (outside the arena): below the image, or well past it (the gap after the
+    // image belongs to its other segments and to brk).
+    let step = 0x10_0000;
+    let first = ips.iter().min().copied().unwrap_or(end);
+    let below = (1..=256).map_while(|i| (first & !(GRAN - 1)).checked_sub(len + i * step));
+    let above = (0..256).map(|i| end.next_multiple_of(GRAN) + 0x1000_0000 + i * step);
+    for hint in below
+        .chain(above)
+        .filter(|&h| h >= GRAN && in_range(h, ips))
+    {
+        // SAFETY: reserve and commit of a new range; the result is checked.
+        let p = unsafe {
+            VirtualAlloc(
+                hint as *const _,
+                len as usize,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as u64;
+        if p == hint {
+            elf_image::register_fixed(p);
+            return Some(p);
+        }
     }
-    (p == hint && in_range(p, ips)).then_some(p)
+    None
 }
 
 /// JMP rel32 reaches -2 GB to +2 GB: every point must be within 2 GB of the block.

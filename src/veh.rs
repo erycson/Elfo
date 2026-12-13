@@ -6,6 +6,7 @@ use crate::signals::{self, Info, delivery};
 use crate::sites::Sites;
 use crate::{fsemu, process, sys, threads, trace};
 use iced_x86::{Code, Instruction};
+use std::arch::asm;
 use std::sync::{Once, RwLock};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS,
@@ -69,7 +70,33 @@ pub fn tolerate_invalid_handle<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The kernel writes the exception record on the stack in use, but the handler does not have
+/// to stay there: a guest stack can be a few KB (Go), and what is below it is guest memory.
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    let (rsp, base, limit, host): (u64, u64, u64, u64);
+    let slot = u64::from(crate::process::teb_stack_host());
+    // SAFETY: reads rsp, the Windows stack bounds of the TEB and the loader's TLS slot.
+    unsafe {
+        asm!("mov {}, rsp", "mov {}, gs:[0x8]", "mov {}, gs:[0x1478]", "mov {}, gs:[{s}]",
+            out(reg) rsp, out(reg) base, out(reg) limit, out(reg) host, s = in(reg) slot,
+            options(nostack, readonly, preserves_flags));
+    }
+    if host == 0 || (limit..base).contains(&rsp) {
+        // SAFETY: the same pointer Windows passed.
+        return unsafe { handle(info) };
+    }
+    let result: u64;
+    // SAFETY: `host` is an aligned address of this thread's Windows stack with nothing alive
+    // below it; r12 keeps the current rsp across the call.
+    unsafe {
+        asm!("mov r12, rsp", "mov rsp, {h}", "sub rsp, 32", "call {f}", "mov rsp, r12",
+            h = in(reg) host, f = in(reg) handle as *const () as u64, in("rcx") info,
+            lateout("rax") result, out("r12") _, clobber_abi("system"));
+    }
+    result as i32
+}
+
+unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid pointers for the duration of the handler call.
     let (code, ctx) = unsafe {
         (
@@ -235,6 +262,7 @@ fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
             }
             return Ok(());
         }
+        crate::process::keep_guest_rsp(ctx.Rsp);
         let ret = match sys::thread_clone(ctx, ins.ip() + 2) {
             Some(r) => r,
             // Needs the guest's rsp, which only the context has.

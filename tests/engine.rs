@@ -236,7 +236,7 @@ fn cpu_limits_are_real() {
         "bb",
         "sh",
         "-c",
-        "i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done; echo done",
+        "i=0; while [ $i -lt 600000 ]; do i=$((i+1)); done; echo done",
     ];
     let time = |extra: &[&str]| {
         let mut a = vec!["run", "--rm"];
@@ -250,7 +250,7 @@ fn cpu_limits_are_real() {
     let free = time(&[]);
     let capped = time(&["--cpus", "0.25"]);
     assert!(
-        capped > free * 3 / 2,
+        capped > free * 2,
         "a cap of 0.25 CPU should slow it down: free {free:?}, capped {capped:?}"
     );
     // Affinity and shares are accepted and the program still runs.

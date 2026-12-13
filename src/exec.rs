@@ -76,6 +76,8 @@ fn prepare(
     envp: Vec<String>,
     follow: bool,
 ) -> Result<Program, i64> {
+    // Linux names the process after what was asked for, a script included.
+    let name = path.rsplit('/').next().unwrap_or_default().to_string();
     let mut current = path;
     let mut dirfd = dirfd;
     for _ in 0..=MAX_SHEBANGS {
@@ -98,7 +100,6 @@ fn prepare(
             Some(g) => Some(interpreter(g)?),
             None => None,
         };
-        let name = current.rsplit('/').next().unwrap_or_default().to_string();
         // /proc/self/exe points to the real executable, not to the link itself.
         let path = ops::absolute_with_links(dirfd, &current, true)?;
         return Ok(Program {

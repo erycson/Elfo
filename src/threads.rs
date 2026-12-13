@@ -450,6 +450,14 @@ pub fn in_child() {
 pub fn keep_rsp(rsp: u64) {
     if RSP_HOST.get() == 0 {
         RSP_HOST.set(rsp);
+        let off = u64::from(process::teb_stack_host());
+        // Below anything alive here, and aligned: the trampolines and the VEH run from it.
+        let top = (rsp & !15) - 64;
+        // SAFETY: the TLS slot belongs to the loader.
+        unsafe {
+            std::arch::asm!("mov qword ptr gs:[{o}], {v}", o = in(reg) off, v = in(reg) top,
+                options(nostack, preserves_flags));
+        }
     }
 }
 
@@ -505,7 +513,7 @@ pub fn create(
     let (warn, was_born) = mpsc::channel();
     ALIVE.fetch_add(1, SeqCst);
     let r = std::thread::Builder::new()
-        .stack_size(1 << 20)
+        .stack_size(8 << 20)
         .spawn(move || {
             let context: Records = *r;
             drop(r);
@@ -680,9 +688,9 @@ pub fn name() -> [u8; 16] {
 
 /// munmap that can reach the stack in use (musl tears down its own stack before exiting).
 pub fn munmap(addr: u64, len: u64) -> i64 {
-    let mark = 0u8;
-    let here = std::ptr::from_ref(&mark) as u64;
-    if here >= addr && here < addr.saturating_add(len) && ALIVE.load(SeqCst) > 1 {
+    let here = process::guest_rsp();
+    // At the very top of its mapping rsp sits one past the range.
+    if here > addr && here <= addr.saturating_add(len) && ALIVE.load(SeqCst) > 1 {
         DEFERRED.with_borrow_mut(|a| a.push((addr, len)));
         return 0;
     }
