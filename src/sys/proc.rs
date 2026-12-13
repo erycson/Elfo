@@ -3,6 +3,7 @@
 use super::errno::{EFAULT, EINVAL};
 use crate::fsemu;
 use crate::mem;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::procfs;
 use crate::threads;
@@ -16,8 +17,12 @@ use windows_sys::Win32::System::Threading::{
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 
+static DUMPABLE: AtomicU64 = AtomicU64::new(1);
+
 /// prctl(option, arg): thread name; PR_SET_VMA (region names) is accepted with no effect.
 pub fn prctl(option: u64, arg: u64) -> i64 {
+    const PR_GET_DUMPABLE: u64 = 3;
+    const PR_SET_DUMPABLE: u64 = 4;
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
     const PR_SET_VMA: u64 = 0x5356_4d41;
@@ -36,6 +41,13 @@ pub fn prctl(option: u64, arg: u64) -> i64 {
             0
         }
         PR_SET_VMA => 0,
+        // There are no core dumps to control; only the flag is kept.
+        PR_GET_DUMPABLE => DUMPABLE.load(Relaxed) as i64,
+        PR_SET_DUMPABLE if arg > 1 => -EINVAL,
+        PR_SET_DUMPABLE => {
+            DUMPABLE.store(arg, Relaxed);
+            0
+        }
         _ => -EINVAL,
     }
 }
@@ -213,6 +225,16 @@ pub fn clock_getres(clk: u64, ts: u64) -> i64 {
 }
 
 /// gettimeofday(tv, tz): writes { tv_sec, tv_usec }; tz is ignored.
+/// time(2): seconds since the epoch, also stored in `out` if given.
+pub fn time(out: u64) -> i64 {
+    let secs = now().as_secs();
+    if out != 0 {
+        // SAFETY: the guest's time_t.
+        unsafe { mem::write(out, 8, secs) };
+    }
+    secs as i64
+}
+
 pub fn gettimeofday(tv: u64) -> i64 {
     if tv == 0 {
         return 0;

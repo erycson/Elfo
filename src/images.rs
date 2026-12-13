@@ -674,6 +674,13 @@ pub fn history(args: &[String]) -> i32 {
 }
 
 /// Docker-shaped JSON of an image.
+/// What the stored image says about how to run it.
+pub fn config(arg: &str) -> Result<image::Config, String> {
+    let full = resolve(arg)?;
+    let bytes = fs::read(store::image_path(&full)).map_err(|e| e.to_string())?;
+    Ok(image::read_bytes(&bytes)?.config)
+}
+
 pub fn inspect_json(arg: &str) -> Result<Value, String> {
     let full = resolve(arg)?;
     let bytes = fs::read(store::image_path(&full)).map_err(|e| e.to_string())?;

@@ -26,7 +26,6 @@ use crate::{elf_image, mem, mm, process, sys, trace};
 use iced_x86::{
     Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, OpKind, Register,
 };
-use std::collections::BTreeSet;
 use std::{env, ptr, slice};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
@@ -82,28 +81,27 @@ pub fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
 }
 
 fn scan(code: &[u8], ip0: u64) -> Scan {
-    let mut all: Vec<Instruction> = Vec::new();
-    let mut dec = Decoder::with_ip(64, code, ip0, DecoderOptions::NONE);
-    let mut ins = Instruction::default();
-    while dec.can_decode() {
-        dec.decode_out(&mut ins);
-        all.push(ins);
-    }
-    // Direct jump targets: no window may contain one of them after its start.
-    let targets: BTreeSet<u64> = all
-        .iter()
-        .filter(|i| !i.is_invalid() && detour_direct(i))
-        .map(Instruction::near_branch_target)
-        .collect();
-
     let mut out = Scan::default();
-    for k in 0..all.len() {
-        let ins = all[k];
+    // Direct jump targets: no window may contain one of them after its start.
+    let mut targets: Vec<u64> = instructions(code, ip0)
+        .filter(|i| !i.is_invalid() && detour_direct(i))
+        .map(|i| i.near_branch_target())
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+
+    // Only the last few instructions are kept: a large binary has tens of millions of them.
+    let mut recent: Vec<Instruction> = Vec::with_capacity(LOOK_BACK + 1);
+    for ins in instructions(code, ip0) {
+        if recent.len() == LOOK_BACK {
+            recent.remove(0);
+        }
+        recent.push(ins);
         if ins.is_invalid() {
             continue;
         }
         if ins.code() == Code::Syscall {
-            match window(&all, k, &targets, code, ip0) {
+            match window(&recent, recent.len() - 1, &targets, code, ip0) {
                 Some(t) => out.tramps.push(t),
                 None => out.traps.push(ins),
             }
@@ -115,6 +113,19 @@ fn scan(code: &[u8], ip0: u64) -> Scan {
         }
     }
     out
+}
+
+/// Instructions kept behind the current one: a window covers `JMP_LEN` bytes, at most one each.
+const LOOK_BACK: usize = JMP_LEN as usize + 1;
+
+fn instructions(code: &[u8], ip0: u64) -> impl Iterator<Item = Instruction> + '_ {
+    Decoder::with_ip(64, code, ip0, DecoderOptions::NONE).into_iter()
+}
+
+/// Is there a jump target in `from..=to`? (`targets` is sorted.)
+fn lands_in(targets: &[u64], from: u64, to: u64) -> bool {
+    let at = targets.partition_point(|&t| t < from);
+    targets.get(at).is_some_and(|&t| t <= to)
 }
 
 /// Direct branch (call, jmp or jcc with a fixed target in the code).
@@ -138,13 +149,7 @@ fn copyable(i: &Instruction) -> bool {
 }
 
 /// Window of at least 5 bytes ending at the syscall `all[k]`, or None if it is not possible.
-fn window(
-    all: &[Instruction],
-    k: usize,
-    targets: &BTreeSet<u64>,
-    code: &[u8],
-    ip0: u64,
-) -> Option<Tramp> {
+fn window(all: &[Instruction], k: usize, targets: &[u64], code: &[u8], ip0: u64) -> Option<Tramp> {
     let sys = all[k];
     let ret = sys.ip() + sys.len() as u64;
     let mut j = k;
@@ -159,7 +164,7 @@ fn window(
     }
     let begin = all[j].ip();
     // A jump target inside (begin, syscall] would make the stub be entered in the middle.
-    if targets.range(begin + 1..=sys.ip()).next().is_some() {
+    if lands_in(targets, begin + 1, sys.ip()) {
         return None;
     }
     let a = (begin - ip0) as usize;
@@ -174,7 +179,7 @@ fn window(
 
 /// Trampoline for an absolute `fs:[disp]` (no base or index). Redoes the instruction with a
 /// free register as the base, with the fs base loaded from the TEB just before.
-fn fs_tramp(ins: &Instruction, targets: &BTreeSet<u64>) -> Option<Tramp> {
+fn fs_tramp(ins: &Instruction, targets: &[u64]) -> Option<Tramp> {
     let begin = ins.ip();
     let ret = begin + ins.len() as u64;
     if ins.segment_prefix() != Register::FS
@@ -185,7 +190,7 @@ fn fs_tramp(ins: &Instruction, targets: &BTreeSet<u64>) -> Option<Tramp> {
     {
         return None;
     }
-    if targets.range(begin + 1..ret).next().is_some() {
+    if lands_in(targets, begin + 1, ret - 1) {
         return None;
     }
     let used: Vec<Register> = (0..ins.op_count())

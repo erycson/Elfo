@@ -5,6 +5,7 @@ use crate::{exec, futex, mm, process, signals, threads, tree};
 
 use crate::files::ops::AT_FDCWD;
 
+mod aio;
 mod fs;
 mod info;
 mod io;
@@ -263,6 +264,14 @@ const SYS_RT_SIGPENDING: u64 = 127;
 const SYS_RT_SIGSUSPEND: u64 = 130;
 const SYS_TKILL: u64 = 200;
 const SYS_SET_ROBUST_LIST: u64 = 273;
+const SYS_GET_ROBUST_LIST: u64 = 274;
+const SYS_TIME: u64 = 201;
+const SYS_IO_SETUP: u64 = 206;
+const SYS_IO_DESTROY: u64 = 207;
+const SYS_IO_GETEVENTS: u64 = 208;
+const SYS_IO_SUBMIT: u64 = 209;
+const SYS_IO_CANCEL: u64 = 210;
+const SYS_FADVISE64: u64 = 221;
 const SYS_MEMBARRIER: u64 = 324;
 const SYS_PTRACE: u64 = 101;
 const SYS_RSEQ: u64 = 334;
@@ -522,6 +531,15 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_PRLIMIT64 => proc::prlimit64(a[1], a[2], a[3]),
         SYS_ACCESS => fs::faccessat(AT_FDCWD, a[0], a[1], 0),
         SYS_SET_TID_ADDRESS => threads::set_tid_address(a[0]),
+        SYS_GET_ROBUST_LIST => threads::get_robust_list(a[0], a[1], a[2]),
+        SYS_TIME => proc::time(a[0]),
+        SYS_IO_SETUP => aio::setup(a[0], a[1]),
+        SYS_IO_DESTROY => aio::destroy(a[0]),
+        SYS_IO_GETEVENTS => aio::get_events(a[0], a[1], a[2], a[3], a[4]),
+        SYS_IO_SUBMIT => aio::submit(a[0], a[1], a[2]),
+        SYS_IO_CANCEL => aio::cancel(a[0]),
+        // The advice only tunes the kernel's page cache; the descriptor still has to exist.
+        SYS_FADVISE64 => crate::files::getfl(a[0]).map_or_else(|e| e, |_| 0),
         SYS_SET_ROBUST_LIST => threads::set_robust_list(a[0], a[1]),
         // musl and glibc have their own fallback path when these do not exist.
         SYS_MEMBARRIER | SYS_RSEQ => -errno::ENOSYS,

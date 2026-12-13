@@ -34,6 +34,10 @@ pub fn base() -> u64 {
 pub fn emulate(c: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     match ins.mnemonic() {
         Mnemonic::Mov => mov(c, ins),
+        Mnemonic::Inc => step(c, ins, Op::Add),
+        Mnemonic::Dec => step(c, ins, Op::Sub),
+        Mnemonic::Movzx => extend(c, ins, false),
+        Mnemonic::Movsx | Mnemonic::Movsxd => extend(c, ins, true),
         Mnemonic::Add => alu_op(c, ins, Op::Add, true),
         Mnemonic::Sub => alu_op(c, ins, Op::Sub, true),
         Mnemonic::And => alu_op(c, ins, Op::And, true),
@@ -57,6 +61,30 @@ fn mov(c: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     let size = operand_size(ins);
     let v = read_operand(c, ins, 1, size)?;
     write_operand(c, ins, 0, size, v)
+}
+
+/// inc/dec: add or subtract one, leaving the carry flag alone.
+fn step(c: &mut CONTEXT, ins: &Instruction, op: Op) -> Result<(), String> {
+    let size = operand_size(ins);
+    let a = read_operand(c, ins, 0, size)?;
+    let (res, flags) = alu::apply(op, a, 1, size);
+    let carry = c.EFlags & alu::CF;
+    c.EFlags = alu::merge_flags(c.EFlags, flags & !alu::CF | carry);
+    write_operand(c, ins, 0, size, res)
+}
+
+/// movzx/movsx/movsxd: a narrow memory operand widened into a register.
+fn extend(c: &mut CONTEXT, ins: &Instruction, signed: bool) -> Result<(), String> {
+    let from = ins.memory_size().size();
+    let v = read_operand(c, ins, 1, from)?;
+    let v = if signed { sign_extend(v, from) } else { v };
+    write_operand(c, ins, 0, operand_size(ins), v)
+}
+
+/// The low `size` bytes of `v` as a signed number.
+fn sign_extend(v: u64, size: usize) -> u64 {
+    let shift = 64 - 8 * size as u32;
+    (((v << shift) as i64) >> shift) as u64
 }
 
 /// Arithmetic/logic operation: dst = dst op src. `write` is false for cmp/test (flags only).
@@ -149,4 +177,44 @@ fn is_imm(k: OpKind) -> bool {
             | OpKind::Immediate32
             | OpKind::Immediate32to64
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs one `fs:` instruction with `memory` as the thread's fs base.
+    fn run(c: &mut CONTEXT, code: &[u8], memory: &mut u64) {
+        let ins = iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE).decode();
+        let before = base();
+        set_base(memory as *mut u64 as u64);
+        let r = emulate(c, &ins);
+        set_base(before);
+        r.unwrap();
+    }
+
+    #[test]
+    fn inc_keeps_the_carry_and_movzx_widens() {
+        // SAFETY: CONTEXT is a struct of integer fields; zero is a valid value.
+        let mut c: CONTEXT = unsafe { std::mem::zeroed() };
+        c.EFlags = alu::CF;
+        let mut memory = 0xFF;
+        // inc dword ptr fs:[0]
+        run(&mut c, &[0x64, 0xFF, 0x04, 0x25, 0, 0, 0, 0], &mut memory);
+        assert_eq!((memory, c.EFlags & alu::CF), (0x100, alu::CF));
+        // movzx eax, byte ptr fs:[1]
+        run(
+            &mut c,
+            &[0x64, 0x0F, 0xB6, 0x04, 0x25, 1, 0, 0, 0],
+            &mut memory,
+        );
+        assert_eq!(c.Rax, 1);
+    }
+
+    #[test]
+    fn narrow_operands_keep_their_sign() {
+        assert_eq!(sign_extend(0x80, 1), 0xFFFF_FFFF_FFFF_FF80);
+        assert_eq!(sign_extend(0x1_7F, 1), 0x7F);
+        assert_eq!(sign_extend(0x8000_0000, 4), 0xFFFF_FFFF_8000_0000);
+    }
 }

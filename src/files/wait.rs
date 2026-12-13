@@ -84,6 +84,7 @@ pub fn readiness(fd: u64) -> u32 {
 
 /// The descriptor was closed or reused: remove it from every set.
 pub(super) fn forget(t: &Table, fd: u64) {
+    super::sigio::forget(fd);
     for e in t.fds.iter().flatten() {
         if let Fd::Epoll(c) = e {
             lock(c).remove(&fd);

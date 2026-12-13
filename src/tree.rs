@@ -23,6 +23,8 @@ use windows_sys::core::BOOL;
 
 const SLOTS: usize = 1024;
 const HISTORY: usize = 4096;
+/// Room for a process's published record (name, ids, path and command line).
+const RECORD_WORDS: usize = 512;
 /// Like Linux's `pid_max`: virtual pids wrap around here.
 const PID_MAX: u32 = 4_194_304;
 const SI_USER: i32 = 0;
@@ -51,6 +53,8 @@ struct Slot {
     sender: [AtomicU32; 65],
     code: [AtomicU32; 65],
     value: [AtomicU64; 65],
+    /// What the other processes read in /proc: length, then the bytes (see `procfs::publish`).
+    record: [AtomicU64; RECORD_WORDS],
 }
 
 #[repr(C)]
@@ -359,6 +363,7 @@ pub fn in_child(i: usize) {
     if let Some(t) = table() {
         MY_VIRTUAL.store(t.slots[i].vpid.load(SeqCst), SeqCst);
     }
+    crate::procfs::publish();
     listen();
     // Signals that arrived before the event existed.
     receive();
@@ -379,6 +384,34 @@ pub fn root() -> u32 {
 
 pub fn exist(pid: u32) -> bool {
     slot(pid).is_some()
+}
+
+/// Stores this process's record for the others; what does not fit is cut.
+pub fn publish(data: &[u8]) {
+    let Some(t) = table() else { return };
+    let words = &t.slots[MY.load(SeqCst)].record;
+    let data = &data[..data.len().min((RECORD_WORDS - 1) * 8)];
+    words[0].store(0, SeqCst);
+    for (w, chunk) in words[1..].iter().zip(data.chunks(8)) {
+        let mut b = [0u8; 8];
+        b[..chunk.len()].copy_from_slice(chunk);
+        w.store(u64::from_le_bytes(b), SeqCst);
+    }
+    words[0].store(data.len() as u64, SeqCst);
+}
+
+/// The record published by process `pid`, and whether it is stopped.
+pub fn record(pid: u32) -> Option<(Vec<u8>, bool)> {
+    let v = slot(pid)?;
+    let len = (v.record[0].load(SeqCst) as usize).min((RECORD_WORDS - 1) * 8);
+    let mut data: Vec<u8> = v.record[1..]
+        .iter()
+        .take(len.div_ceil(8))
+        .flat_map(|w| w.load(SeqCst).to_le_bytes())
+        .collect();
+    data.truncate(len);
+    let stop = v.stop.load(SeqCst);
+    Some((data, stop != 0 && stop & CONTINUED == 0))
 }
 
 pub fn pids() -> Vec<u32> {

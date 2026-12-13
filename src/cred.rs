@@ -223,6 +223,7 @@ pub fn open(g: &str, flags: u64, exist: impl FnOnce() -> Option<Stat>) -> Result
     search(g)?;
     const O_ACCMODE: u64 = 3;
     const O_TRUNC: u64 = 0o1000;
+    const O_CREAT: u64 = 0o100;
     match exist() {
         Some(s) => {
             let mut wants = match flags & O_ACCMODE {
@@ -239,7 +240,9 @@ pub fn open(g: &str, flags: u64, exist: impl FnOnce() -> Option<Stat>) -> Result
                 Err(-EACCES)
             }
         }
-        None => folder(g),
+        None if flags & O_CREAT != 0 => folder(g),
+        // Nothing to open: the open itself answers ENOENT.
+        None => Ok(()),
     }
 }
 
@@ -371,6 +374,8 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
         }
         _ => return -EINVAL,
     }
+    // /proc of the others shows the new ids.
+    crate::procfs::publish();
     0
 }
 

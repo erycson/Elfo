@@ -1,5 +1,6 @@
 // Virtual permissions: "create" sets modes and owners; "read" shows what persisted; "fork" checks
 // that a child sees (and sets) permissions of the tree.
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -33,6 +34,14 @@ int main(int argc, char **argv) {
         rename("/private", "/renamed");
         link("/common", "/hard");
         chmod("/hard", 0444);
+    } else if (!strcmp(argv[1], "missing")) {
+        // As another user: what is not there is ENOENT; creating in a root folder is EACCES.
+        mkdir("/etc", 0755);
+        if (setgid(1000) || setuid(999)) return 3;
+        int r = open("/etc/nope", O_RDONLY);
+        printf("read=%d\n", r < 0 ? errno : 0);
+        r = open("/etc/new", O_CREAT | O_WRONLY, 0644);
+        printf("create=%d\n", r < 0 ? errno : 0);
     } else if (!strcmp(argv[1], "read")) {
         const char *l[] = {"/renamed", "/common", "/hard", "/exec", "/dir700", "/dir755", "/fifo", "/owner"};
         for (unsigned i = 0; i < sizeof l / sizeof *l; i++) show(l[i]);

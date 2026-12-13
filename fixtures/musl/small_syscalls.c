@@ -1,13 +1,18 @@
 // eventfd, timerfd, memfd, pidfd, splice, statx, close_range and neighbors.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/aio_abi.h>
 #include <poll.h>
+#include <sys/prctl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -16,6 +21,12 @@
 #include <unistd.h>
 
 static int errors;
+static volatile sig_atomic_t sigio;
+
+static void on_sigio(int s) {
+    (void)s;
+    sigio++;
+}
 
 static void check(const char *name, int ok) {
     printf("%s %s%s%s\n", name, ok ? "ok" : "FAILED", ok ? "" : ": ", ok ? "" : strerror(errno));
@@ -105,5 +116,66 @@ int main(void) {
     int high = fcntl(0, F_DUPFD, 600);
     check("high_fd", high == 600);
     check("close_range", syscall(SYS_close_range, 500, ~0u, 0) == 0 && fcntl(high, F_GETFD) == -1);
+    long secs = 0;
+    check("time", syscall(SYS_time, &secs) == secs && secs > 1000000000);
+    void *head = 0;
+    size_t size = 0;
+    check("robust_list", syscall(SYS_get_robust_list, 0, &head, &size) == 0 && size == 24);
+    check("fadvise", syscall(SYS_fadvise64, open("/dev/null", O_RDONLY), 0L, 0L, 2) == 0 &&
+                         syscall(SYS_fadvise64, 999, 0L, 0L, 2) == -1 && errno == EBADF);
+    check("dumpable", prctl(PR_GET_DUMPABLE) == 1 && prctl(PR_SET_DUMPABLE, 1) == 0);
+    // Native AIO: write then read back through a context, woken by an eventfd.
+    aio_context_t ctx = 0;
+    int mf = memfd_create("aio", 0), aio_fd = eventfd(0, 0);
+    char data[4] = "aio", back[4] = {0};
+    struct iocb w1 = {.aio_data = 1, .aio_lio_opcode = IOCB_CMD_PWRITE, .aio_fildes = mf,
+                      .aio_buf = (uint64_t)data, .aio_nbytes = 4};
+    struct iocb r1 = {.aio_data = 2, .aio_lio_opcode = IOCB_CMD_PREAD, .aio_fildes = mf,
+                      .aio_buf = (uint64_t)back, .aio_nbytes = 4, .aio_flags = IOCB_FLAG_RESFD, .aio_resfd = aio_fd};
+    struct iocb *list[] = {&w1, &r1};
+    struct io_event done[2];
+    uint64_t signalled = 0;
+    check("aio", syscall(SYS_io_setup, 4, &ctx) == 0 && syscall(SYS_io_submit, ctx, 2, list) == 2 &&
+                     read(aio_fd, &signalled, 8) == 8 && signalled == 1 &&
+                     syscall(SYS_io_getevents, ctx, 2, 2, done, 0) == 2 && done[0].data == 1 && done[0].res == 4 &&
+                     done[1].data == 2 && done[1].res == 4 && !strcmp(back, "aio") &&
+                     syscall(SYS_io_destroy, ctx) == 0);
+    int on = 1, sp[2];
+    signal(SIGIO, on_sigio);
+    pipe(sp);
+    check("fioasync", fcntl(sp[0], F_SETOWN, getpid()) == 0 && fcntl(sp[0], F_GETOWN) == getpid() &&
+                          ioctl(sp[0], FIOASYNC, &on) == 0 && (fcntl(sp[0], F_GETFL) & O_ASYNC));
+    write(sp[1], "x", 1);
+    for (int i = 0; i < 500 && !sigio; i++) usleep(10000);
+    check("sigio", sigio == 1);
+    // Another process of the tree shows in /proc: listed, with its name, parent and command line.
+    pid_t child = fork();
+    if (child == 0) {
+        prctl(PR_SET_NAME, "sleeper");
+        for (;;) pause();
+    }
+    char name[64], text[256] = {0};
+    int listed = 0, ppid = 0, n = 0;
+    for (int i = 0; i < 500; i++) {
+        snprintf(name, sizeof name, "/proc/%d/stat", child);
+        int fd = open(name, O_RDONLY);
+        n = read(fd, text, sizeof text - 1);
+        close(fd);
+        if (n > 0 && strstr(text, "(sleeper)")) break;
+        usleep(10000);
+    }
+    sscanf(strchr(text, ')') ? strchr(text, ')') + 4 : "0", "%d", &ppid);
+    char wanted[16];
+    snprintf(wanted, sizeof wanted, "%d", child);
+    DIR *d = opendir("/proc");
+    for (struct dirent *e; d && (e = readdir(d));) listed |= !strcmp(e->d_name, wanted);
+    if (d) closedir(d);
+    snprintf(name, sizeof name, "/proc/%d/cmdline", child);
+    int fd = open(name, O_RDONLY);
+    n = read(fd, text, sizeof text);
+    close(fd);
+    check("proc_other", listed && ppid == getpid() && n > 0 && strstr(text, "small_syscalls"));
+    kill(child, SIGKILL);
+    waitpid(child, 0, 0);
     return errors;
 }

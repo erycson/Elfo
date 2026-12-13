@@ -17,6 +17,7 @@ pub mod overlay;
 pub mod permissions;
 mod pipe;
 pub mod scm_rights;
+pub mod sigio;
 pub mod socket;
 pub mod wait;
 
@@ -56,6 +57,7 @@ const O_APPEND: u64 = 0o2000;
 const O_DIRECTORY: u64 = 0o200000;
 pub const O_NOFOLLOW: u64 = 0o400000;
 pub const O_NONBLOCK: u64 = 0o4000;
+pub const O_ASYNC: u64 = 0o20000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 
 const DT_CHR: u8 = 2;
@@ -1256,6 +1258,7 @@ pub fn close_in_exec() {
         for i in std::mem::take(&mut t.cloexec) {
             if let Some(slot) = t.fds.get_mut(i) {
                 *slot = None;
+                sigio::forget(i as u64);
             }
         }
     });
@@ -1278,8 +1281,14 @@ pub fn available(fd: u64) -> Result<u32, i64> {
     })?
 }
 
-/// F_SETFL: only O_APPEND and O_NONBLOCK change after opening.
+/// F_SETFL: only O_APPEND, O_NONBLOCK and O_ASYNC change after opening.
 pub fn setfl(fd: u64, flags: u64) -> i64 {
+    let signals = with_fd(fd, |entry| {
+        matches!(entry, Fd::Pipe { .. } | Fd::Socket(_) | Fd::Object(_))
+    });
+    if signals == Ok(true) {
+        sigio::set_async(fd, flags & O_ASYNC != 0);
+    }
     with_fd(fd, |entry| match entry {
         Fd::Pipe { without_wait, .. } | Fd::Signals(_, without_wait) => {
             without_wait.store(flags & O_NONBLOCK != 0, Ordering::Relaxed);
@@ -2792,7 +2801,8 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
             (false, true) => O_WRONLY,
             _ => 0,
         };
-        acc | if a { O_APPEND } else { 0 } | if free_slot { O_NONBLOCK } else { 0 }
+        let signals = if sigio::is_async(fd) { O_ASYNC } else { 0 };
+        acc | signals | if a { O_APPEND } else { 0 } | if free_slot { O_NONBLOCK } else { 0 }
     })
 }
 

@@ -18,6 +18,10 @@ const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
+const F_SETOWN: u64 = 8;
+const F_GETOWN: u64 = 9;
+const F_SETSIG: u64 = 10;
+const F_GETSIG: u64 = 11;
 const F_GETLK: u64 = 5;
 const F_SETLK: u64 = 6;
 const F_SETLKW: u64 = 7;
@@ -572,6 +576,17 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         }
         F_SETFL => files::setfl(fd, arg),
         F_GETFL => flags as i64,
+        F_SETOWN => {
+            files::sigio::set_owner(fd, arg as i32);
+            0
+        }
+        F_GETOWN => i64::from(files::sigio::owner(fd)),
+        F_SETSIG if arg > 64 => -EINVAL,
+        F_SETSIG => {
+            files::sigio::set_signal(fd, arg as u32);
+            0
+        }
+        F_GETSIG => i64::from(files::sigio::signal(fd)),
         F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW | F_GETLK | F_OFD_GETLK => {
             if arg == 0 {
                 return -EFAULT;
@@ -612,20 +627,44 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             -ENOTTY
         };
     }
+    if matches!(request, FIOSETOWN | SIOCSPGRP | FIOGETOWN | SIOCGPGRP) {
+        if arg == 0 {
+            return -EFAULT;
+        }
+        // SAFETY: the guest's pid_t.
+        unsafe {
+            if matches!(request, FIOSETOWN | SIOCSPGRP) {
+                files::sigio::set_owner(fd, mem::read(arg, 4) as i32);
+            } else {
+                mem::write(arg, 4, files::sigio::owner(fd) as u64);
+            }
+        }
+        return 0;
+    }
     if let Some(r) = crate::tty::ioctl(fd, request, arg) {
         return r;
     }
-    if !matches!(request, FIONREAD | FIONBIO) {
+    const FIOASYNC: u64 = 0x5452;
+    const FIOSETOWN: u64 = 0x8901;
+    const SIOCSPGRP: u64 = 0x8902;
+    const FIOGETOWN: u64 = 0x8903;
+    const SIOCGPGRP: u64 = 0x8904;
+    if !matches!(request, FIONREAD | FIONBIO | FIOASYNC) {
         return -ENOTTY;
     }
     if arg == 0 {
         return -EFAULT;
     }
-    if request == FIONBIO {
+    if matches!(request, FIONBIO | FIOASYNC) {
+        let bit = if request == FIONBIO {
+            files::O_NONBLOCK
+        } else {
+            files::O_ASYNC
+        };
         // SAFETY: the guest's int.
         let link = unsafe { mem::read(arg, 4) } != 0;
-        let free_slot = if link { files::O_NONBLOCK } else { 0 };
-        return files::setfl(fd, flags & !files::O_NONBLOCK | free_slot);
+        let free_slot = if link { bit } else { 0 };
+        return files::setfl(fd, flags & !bit | free_slot);
     }
     match files::available(fd) {
         Ok(n) => {

@@ -149,23 +149,35 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     let file = c::dir(&name).join("compose.json");
     std::fs::write(&file, text).map_err(|e| e.to_string())?;
     c::set_spec(&name, "file", &file.to_string_lossy());
-    let shown: Vec<String> = r_command(args);
-    c::set(&name, "command", &shown.join(" "));
+    c::set(&name, "command", &shown_command(&r.image, args));
     Ok((name, r.detach))
 }
 
-/// The command words after the image, for `ps`.
-fn r_command(args: &[String]) -> Vec<String> {
-    crate::cli::parse_run(args)
-        .ok()
-        .and_then(|r| {
-            r.service["command"].as_array().map(|a| {
+/// The `COMMAND` column of `ps`: entrypoint and command, those of the run over the image's.
+fn shown_command(image: &str, args: &[String]) -> String {
+    let Ok(r) = crate::cli::parse_run(args) else {
+        return String::new();
+    };
+    let words = |key: &str| -> Vec<String> {
+        r.service[key]
+            .as_array()
+            .map(|a| {
                 a.iter()
                     .filter_map(|x| x.as_str().map(str::to_string))
                     .collect()
             })
-        })
-        .unwrap_or_default()
+            .unwrap_or_default()
+    };
+    let config = crate::images::config(image).unwrap_or_default();
+    let (mut entry, mut cmd) = (words("entrypoint"), words("command"));
+    if entry.is_empty() {
+        entry = config.entrypoint;
+        if cmd.is_empty() {
+            cmd = config.cmd;
+        }
+    }
+    entry.extend(cmd);
+    entry.join(" ")
 }
 
 pub fn create(args: &[String]) -> i32 {
@@ -822,18 +834,18 @@ pub fn ps(args: &[String]) -> i32 {
         return 0;
     }
     println!(
-        "{:<13} {:<24} {:<14} {:<16} {:<24} {:<28} NAMES",
+        "{:<13} {:<24} {:<22} {:<16} {:<24} {:<28} NAMES",
         "CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "PORTS"
     );
     for r in &list {
         println!(
-            "{:<13} {:<24} {:<14} {:<16} {:<24} {:<28} {}",
+            "{:<13} {:<24} {:<22} {:<16} {:<24} {:<28} {}",
             short(r),
             r.image,
             if r.command.is_empty() {
                 String::new()
             } else {
-                format!("\"{}\"", r.command)
+                quoted(&r.command, trunc)
             },
             format!("{} ago", status::since(r.created)),
             r.status,
@@ -842,6 +854,16 @@ pub fn ps(args: &[String]) -> i32 {
         );
     }
     0
+}
+
+/// The command between quotes, cut at 20 characters as `docker ps` does.
+fn quoted(command: &str, trunc: bool) -> String {
+    if trunc && command.chars().count() > 20 {
+        let start: String = command.chars().take(19).collect();
+        format!("\"{start}…\"")
+    } else {
+        format!("\"{command}\"")
+    }
 }
 
 fn row_json(r: &Row) -> String {

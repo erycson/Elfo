@@ -16,10 +16,12 @@ use windows_sys::Wdk::System::SystemServices::{KERNEL_USER_TIMES, VM_COUNTERS_EX
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessTimes, ProcessVmCounters,
 };
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemTimeAsFileTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 /// Pseudo-handle of the current process (-1) for NT queries.
 const CURRENT_PROCESS: HANDLE = -1isize as HANDLE;
@@ -69,6 +71,143 @@ pub fn set_process(
         argv,
         envp,
     });
+    drop(g);
+    publish();
+}
+
+/// Makes this process visible in the /proc of the others: name, ids, path and command line,
+/// separated by NUL.
+pub fn publish() {
+    let data = {
+        let g = lock();
+        let Some(p) = g.as_ref() else { return };
+        let i = crate::cred::ids().map(|v| v.to_string()).join(" ");
+        let mut data = format!("{}\0{i}\0{}\0", comm(p), p.path).into_bytes();
+        for a in &p.argv {
+            data.extend_from_slice(a.as_bytes());
+            data.push(0);
+        }
+        data
+    };
+    crate::tree::publish(&data);
+}
+
+/// Another process of the container, as /proc shows it.
+struct Other {
+    pid: u32,
+    real: u32,
+    comm: String,
+    /// uid, euid, suid, gid, egid, sgid.
+    ids: Vec<String>,
+    path: String,
+    cmdline: Vec<u8>,
+    stopped: bool,
+}
+
+const OTHER_FILES: [&str; 5] = ["cmdline", "comm", "stat", "statm", "status"];
+
+fn other(pid: &str) -> Option<Other> {
+    let pid: u32 = pid.parse().ok()?;
+    let real = crate::tree::real(pid)?;
+    if real == std::process::id() {
+        return None;
+    }
+    let (data, stopped) = crate::tree::record(real)?;
+    let mut parts = data.splitn(4, |&b| b == 0);
+    let mut text = || Some(String::from_utf8_lossy(parts.next()?).into_owned());
+    let (comm, ids, path) = (text()?, text()?, text()?);
+    Some(Other {
+        pid,
+        real,
+        comm,
+        ids: ids.split(' ').map(String::from).collect(),
+        path,
+        cmdline: parts.next().unwrap_or_default().to_vec(),
+        stopped,
+    })
+}
+
+fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
+    let state = if o.stopped { "T" } else { "S" };
+    let ppid = crate::tree::ppid(o.real);
+    let (vsize, rss, times) = measure(o.real);
+    let text = match rest {
+        [] => {
+            let mut v: Vec<(String, u8)> = OTHER_FILES
+                .iter()
+                .map(|n| ((*n).to_string(), DT_REG))
+                .collect();
+            v.push(("exe".into(), DT_LNK));
+            return Some(Entry::Dir(v));
+        }
+        ["cmdline"] => return Some(Entry::File(o.cmdline.clone())),
+        ["comm"] => format!("{}\n", o.comm),
+        ["statm"] => format!("{} {} 0 0 0 0 0\n", vsize / PAGE, rss / PAGE),
+        ["status"] => {
+            let id = |i: usize| o.ids.get(i).map_or("0", String::as_str);
+            format!(
+                "Name:\t{}\nState:\t{state}\nTgid:\t{p}\nPid:\t{p}\nPPid:\t{ppid}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\n",
+                o.comm,
+                id(0),
+                id(1),
+                id(2),
+                id(1),
+                id(3),
+                id(4),
+                id(5),
+                id(4),
+                vsize / 1024,
+                rss / 1024,
+                p = o.pid,
+            )
+        }
+        ["stat"] => {
+            let mut f: Vec<String> = vec!["0".into(); STAT_FIELDS];
+            f[0] = o.pid.to_string();
+            f[1] = format!("({})", o.comm);
+            f[2] = state.into();
+            f[3] = ppid.to_string();
+            f[4] = crate::tree::group(o.real).unwrap_or(0).to_string();
+            f[5] = crate::tree::session(o.real).unwrap_or(0).to_string();
+            fill_usage(&mut f, times, vsize, rss);
+            format!("{}\n", f.join(" "))
+        }
+        _ => return None,
+    };
+    Some(Entry::File(text.into_bytes()))
+}
+
+/// Memory (virtual, resident) and times of another process of the container.
+fn measure(pid: u32) -> (u64, u64, Option<KERNEL_USER_TIMES>) {
+    // SAFETY: opened only to query; closed below.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return (0, 0, None);
+    }
+    let vm = query::<VM_COUNTERS_EX>(h, ProcessVmCounters);
+    let times = query::<KERNEL_USER_TIMES>(h, ProcessTimes);
+    // SAFETY: the handle opened above.
+    unsafe { CloseHandle(h) };
+    let (vsize, rss) = vm.map_or((0, 0), |v| (v.VirtualSize as u64, v.WorkingSetSize as u64));
+    (vsize, rss, times)
+}
+
+/// The fields of stat that come from the Windows process: CPU time, start and memory.
+fn fill_usage(f: &mut [String], times: Option<KERNEL_USER_TIMES>, vsize: u64, rss: u64) {
+    if let Some(t) = times {
+        let ticks = |x: i64| (x / USER_HZ_100NS).to_string();
+        f[13] = ticks(t.UserTime);
+        f[14] = ticks(t.KernelTime);
+        // starttime: ticks since boot. Age = now - creation; boot = now_ms - age.
+        let age_ms = (now_ft() - t.CreateTime).max(0) / 10_000;
+        let boot_ms = unsafe { GetTickCount64() } as i64 - age_ms;
+        f[21] = (boot_ms.max(0) / 10).to_string();
+    }
+    f[17] = "20".into(); // priority for nice 0 (PRI = 20 + nice)
+    f[18] = "0".into(); // nice: normal process
+    f[19] = "1".into(); // one thread
+    f[22] = vsize.to_string();
+    f[23] = (rss / PAGE).to_string();
 }
 
 /// Result of a /proc entry.
@@ -182,7 +321,7 @@ Gid:	0	0	0	0
             let proc_ = g.as_ref()?;
             process_node(proc_, rest)
         }
-        _ => None,
+        [pid, rest @ ..] => other_node(&other(pid)?, rest),
     }
 }
 
@@ -192,6 +331,7 @@ pub fn link(guest: &str) -> Option<String> {
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
         ["self"] => Some(pid_text()),
+        [pid, "exe"] if *pid != "self" => other(pid).map(|o| o.path),
         ["self", "exe"] => {
             let g = lock();
             let proc_ = g.as_ref()?;
@@ -210,6 +350,12 @@ fn root_entries() -> Vec<(String, u8)> {
     let mut v = vec![("self".into(), DT_LNK)];
     if crate::tree::has_init() {
         v.push(("1".into(), DT_DIR));
+    }
+    for real in crate::tree::pids() {
+        let pid = crate::tree::virt(real);
+        if pid != 0 && real != std::process::id() {
+            v.push((pid.to_string(), DT_DIR));
+        }
     }
     v.extend([
         (pid_text(), DT_DIR),
@@ -498,15 +644,15 @@ fn comm(p: &Process) -> &str {
     &p.guest_name[..end]
 }
 
-/// Query of NT structures of the process itself. None if the query fails.
-fn query<T>(class: i32) -> Option<T> {
+/// Query of NT structures of a process. None if the query fails.
+fn query<T>(process: HANDLE, class: i32) -> Option<T> {
     // SAFETY: the struct is filled in by the query; `len` is the exact size of T.
     let mut v: T = unsafe { std::mem::zeroed() };
     let mut len = 0u32;
     // SAFETY: pointer and size of struct T; the NT writes at most that size.
     let st = unsafe {
         NtQueryInformationProcess(
-            CURRENT_PROCESS,
+            process,
             class,
             (&mut v as *mut T).cast::<c_void>(),
             std::mem::size_of::<T>() as u32,
@@ -518,7 +664,7 @@ fn query<T>(class: i32) -> Option<T> {
 
 /// Process creation time (FILETIME) and CPU times in units of 100 ns.
 fn times() -> Option<KERNEL_USER_TIMES> {
-    query::<KERNEL_USER_TIMES>(ProcessTimes)
+    query::<KERNEL_USER_TIMES>(CURRENT_PROCESS, ProcessTimes)
 }
 
 /// Parent according to the guest's tree (1 for the initial or orphaned process).
@@ -542,7 +688,7 @@ fn now_ft() -> i64 {
 
 /// Process memory: (virtual memory, resident memory) in bytes. None if the query fails.
 fn memory() -> Option<(u64, u64)> {
-    let vm = query::<VM_COUNTERS_EX>(ProcessVmCounters)?;
+    let vm = query::<VM_COUNTERS_EX>(CURRENT_PROCESS, ProcessVmCounters)?;
     Some((vm.VirtualSize as u64, vm.WorkingSetSize as u64))
 }
 
@@ -590,22 +736,8 @@ fn stat(p: &Process) -> String {
         6,
         crate::tree::session(self_pid).unwrap_or(0).to_string(),
     );
-    if let Some(t) = times() {
-        let ticks = |x: i64| (x / USER_HZ_100NS).to_string();
-        set(&mut f, 14, ticks(t.UserTime));
-        set(&mut f, 15, ticks(t.KernelTime));
-        // starttime: ticks since boot. Age = now - creation; boot = now_ms - age.
-        let age_ms = (now_ft() - t.CreateTime).max(0) / 10_000;
-        let boot_ms = unsafe { GetTickCount64() } as i64 - age_ms;
-        set(&mut f, 22, (boot_ms.max(0) / 10).to_string());
-    }
-    set(&mut f, 18, "20".into()); // priority for nice 0 (PRI = 20 + nice)
-    set(&mut f, 19, "0".into()); // nice: normal process
-    set(&mut f, 20, "1".into()); // one thread
-    if let Some((vsize, rss)) = memory() {
-        set(&mut f, 23, vsize.to_string());
-        set(&mut f, 24, (rss / PAGE).to_string());
-    }
+    let (vsize, rss) = memory().unwrap_or((0, 0));
+    fill_usage(&mut f, times(), vsize, rss);
     let mut s = f.join(" ");
     s.push('\n');
     s

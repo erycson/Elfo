@@ -6,7 +6,7 @@
 //! The "gate" marks when a thread is inside the loader and may hold its locks. Fork
 //! waits for all the others to leave before cloning the process; blocking waits leave the gate.
 
-use crate::sys::errno::{EAGAIN, EINVAL};
+use crate::sys::errno::{EAGAIN, EFAULT, EINVAL, EPERM};
 use crate::{fsemu, mem, process, signals, trace, tree};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -672,6 +672,22 @@ pub fn set_robust_list(head: u64, size: u64) -> i64 {
         return -EINVAL;
     }
     ROBUST.set(head);
+    0
+}
+
+/// get_robust_list: only the calling thread's list (the one the loader tracks).
+pub fn get_robust_list(tid: u64, head: u64, size: u64) -> i64 {
+    if tid != 0 && tid != u64::from(gettid()) {
+        return -EPERM;
+    }
+    if head == 0 || size == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: the guest's out pointers.
+    unsafe {
+        mem::write(head, 8, ROBUST.get());
+        mem::write(size, 8, 24);
+    }
     0
 }
 
