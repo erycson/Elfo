@@ -33,7 +33,7 @@ O Job usa estes limites: `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_AC
 
 | Limite | Padrão | Substituição |
 | --- | --- | --- |
-| Memória | 2 GiB | `ELFO_LIMIT_MEMORY` (bytes) |
+| Memória | metade da RAM | `ELFO_LIMIT_MEMORY` (bytes) |
 | Processos | 256 | `ELFO_LIMIT_PROCESSES` |
 
 `run <image>` os define a partir do manifesto (`mem_limit`, `pids_limit`, as chaves de CPU e `deploy.resources.limits`), e o `update` os altera com o contêiner rodando.

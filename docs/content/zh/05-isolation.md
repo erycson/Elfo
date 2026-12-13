@@ -33,7 +33,7 @@ Job 使用以下限制：`JOB_OBJECT_LIMIT_PROCESS_MEMORY`、`JOB_OBJECT_LIMIT_A
 
 | 限制 | 默认值 | 覆盖方式 |
 | --- | --- | --- |
-| 内存 | 2 GiB | `ELFO_LIMIT_MEMORY`（字节） |
+| 内存 | 物理内存的一半 | `ELFO_LIMIT_MEMORY`（字节） |
 | 进程数 | 256 | `ELFO_LIMIT_PROCESSES` |
 
 `run <image>` 从 manifest 中设置它们（`mem_limit`、`pids_limit`、CPU 相关键和 `deploy.resources.limits`），`update` 可以在容器运行时修改。

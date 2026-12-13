@@ -16,7 +16,7 @@ section: 参考
 | `ELFO_TMPFS` | 以逗号分隔的、保留在 RAM 中的 guest 路径前缀。`/` 表示全部。 | 未设置：全部在磁盘上 |
 | `ELFO_GROWS` | RAM 文件段大小：`kb:N`、`mb:N` 或 `gb:N`，向上取整到 64 KB | `mb:2` |
 | `ELFO_SANDBOX` | `0` 不隔离，`1` 仅 Job Object，其他情况下 `run <image>` 使用 AppContainer 加 Job | 未设置 |
-| `ELFO_LIMIT_MEMORY` | Job Object 的每进程内存限制，单位为字节 | 2 GiB |
+| `ELFO_LIMIT_MEMORY` | Job Object 的每进程内存限制，单位为字节 | 物理内存的一半 |
 | `ELFO_LIMIT_PROCESSES` | Job Object 的最大活动进程数 | 256 |
 | `ELFO_NO_TRAMP` | 如果设置（任意值），禁用 `syscall` 和 `fs:` 访问的跳转 stub | 未设置 |
 | `ELFO_HUB` | `search` 的基础 URL | `https://hub.docker.com` |

@@ -44,6 +44,35 @@ fn limit_of(job: HANDLE) -> Option<usize> {
     }
 }
 
+/// Resident `(private, shared)` bytes of one process.
+pub fn resident(pid: u32) -> Option<(usize, usize)> {
+    // SAFETY: the handle is opened and closed here; the counters carry their size.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut c: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+        c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        let ok = K32GetProcessMemoryInfo(
+            h,
+            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        );
+        CloseHandle(h);
+        (ok != 0).then_some((
+            c.PrivateWorkingSetSize,
+            c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize),
+        ))
+    }
+}
+
+/// What processes use together, as a cgroup counts it: private pages add up, shared ones once.
+pub fn used(pids: &[u32]) -> usize {
+    let all: Vec<_> = pids.iter().filter_map(|&p| resident(p)).collect();
+    all.iter().map(|p| p.0).sum::<usize>() + all.iter().map(|p| p.1).max().unwrap_or(0)
+}
+
 /// `(pid, private resident bytes, shared resident bytes)` of each process of the Job.
 fn usage(job: HANDLE) -> Vec<(u32, usize, usize)> {
     let mut list = Box::new(Ids {
@@ -65,26 +94,8 @@ fn usage(job: HANDLE) -> Vec<(u32, usize, usize)> {
     list.ids[..count]
         .iter()
         .filter_map(|&pid| {
-            // SAFETY: the handle is opened and closed here; the counters carry their size.
-            unsafe {
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
-                if h.is_null() {
-                    return None;
-                }
-                let mut c: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
-                c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
-                let ok = K32GetProcessMemoryInfo(
-                    h,
-                    (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
-                    c.cb,
-                );
-                CloseHandle(h);
-                (ok != 0).then_some((
-                    pid as u32,
-                    c.PrivateWorkingSetSize,
-                    c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize),
-                ))
-            }
+            let (private, shared) = resident(pid as u32)?;
+            Some((pid as u32, private, shared))
         })
         .collect()
 }

@@ -44,6 +44,7 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY,
     PAGE_READWRITE, UnmapViewOfFile,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
@@ -70,8 +71,6 @@ pub const VAR_PROCESSES: &str = "ELFO_LIMIT_PROCESSES";
 pub const VAR_CPU_RATE: &str = "ELFO_LIMIT_CPU_RATE";
 pub const VAR_CPU_WEIGHT: &str = "ELFO_LIMIT_CPU_WEIGHT";
 pub const VAR_CPUSET: &str = "ELFO_LIMIT_CPUSET";
-/// Limit on the guest's committed memory (bytes), if nothing was requested.
-const LIMIT_MEMORY: usize = 2 << 30;
 /// Maximum number of guest processes (each fork is a Windows process), if nothing was requested.
 const LIMIT_PROCESSES: u32 = 256;
 
@@ -418,7 +417,7 @@ pub struct JobLimits {
 impl JobLimits {
     /// From the variables `main` leaves for the sandbox.
     fn from_env() -> JobLimits {
-        let memory: usize = limit(VAR_MEMORY, LIMIT_MEMORY);
+        let memory: usize = limit(VAR_MEMORY, default_memory());
         JobLimits {
             memory: (memory > 0).then_some(memory),
             processes: limit(VAR_PROCESSES, LIMIT_PROCESSES),
@@ -426,6 +425,20 @@ impl JobLimits {
             rate: env::var(VAR_CPU_RATE).ok().and_then(|v| v.parse().ok()),
             weight: env::var(VAR_CPU_WEIGHT).ok().and_then(|v| v.parse().ok()),
         }
+    }
+}
+
+/// The commit limit of each process when none was asked for. Docker sets none, but Docker
+/// Desktop's VM has half the machine's memory: the same bound protects the host.
+fn default_memory() -> usize {
+    // SAFETY: the struct carries its size.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut m) == 0 {
+            return 2 << 30;
+        }
+        usize::try_from(m.ullTotalPhys / 2).unwrap_or(usize::MAX)
     }
 }
 
@@ -708,7 +721,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
             WaitForSingleObject(pi.hProcess, INFINITE);
         } else {
             let asked = env::var(VAR_MEMORY).is_ok();
-            crate::oom::wait(job, pi.hProcess, asked, LIMIT_MEMORY, || {
+            crate::oom::wait(job, pi.hProcess, asked, default_memory(), || {
                 crate::status::oom_killed()
             });
         }

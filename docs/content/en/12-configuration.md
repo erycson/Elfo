@@ -16,7 +16,7 @@ section: Reference
 | `ELFO_TMPFS` | Comma-separated guest path prefixes kept in RAM. `/` means everything. | Unset: all on disk |
 | `ELFO_GROWS` | RAM file segment size: `kb:N`, `mb:N` or `gb:N`, rounded up to 64 KB | `mb:2` |
 | `ELFO_SANDBOX` | `0` no isolation, `1` Job Object only, otherwise AppContainer plus Job for `run <image>` | Unset |
-| `ELFO_LIMIT_MEMORY` | Per-process memory limit in bytes, for the Job Object | 2 GiB |
+| `ELFO_LIMIT_MEMORY` | Per-process memory limit in bytes, for the Job Object | half the RAM |
 | `ELFO_LIMIT_PROCESSES` | Maximum active processes, for the Job Object | 256 |
 | `ELFO_NO_TRAMP` | If set (any value), disables jump stubs for `syscall` and `fs:` accesses | Unset |
 | `ELFO_HUB` | Base URL for `search` | `https://hub.docker.com` |

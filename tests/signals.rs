@@ -26,3 +26,14 @@ fn with_trampolines() {
 fn without_trampolines() {
     signals(&[("ELFO_NO_TRAMP", "1")]);
 }
+
+#[test]
+fn parent_death_signal_and_sync_file_range() {
+    let out = run_loader(&fixture("musl/pdeath"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "asked 10 got 10\nsync 0 0 -1\n",
+        "{}",
+        common::describe(&out)
+    );
+}

@@ -16,7 +16,7 @@ section: Referência
 | `ELFO_TMPFS` | Prefixos de caminho do convidado, separados por vírgula, mantidos na RAM. `/` significa tudo. | Não definido: tudo em disco |
 | `ELFO_GROWS` | Tamanho do segmento de arquivo em RAM: `kb:N`, `mb:N` ou `gb:N`, arredondado para cima até 64 KB | `mb:2` |
 | `ELFO_SANDBOX` | `0` sem isolamento, `1` apenas Job Object; caso contrário, AppContainer mais Job para `run <image>` | Não definido |
-| `ELFO_LIMIT_MEMORY` | Limite de memória por processo, em bytes, para o Job Object | 2 GiB |
+| `ELFO_LIMIT_MEMORY` | Limite de memória por processo, em bytes, para o Job Object | metade da RAM |
 | `ELFO_LIMIT_PROCESSES` | Máximo de processos ativos, para o Job Object | 256 |
 | `ELFO_NO_TRAMP` | Se definida (qualquer valor), desativa os stubs de salto para `syscall` e acessos `fs:` | Não definido |
 | `ELFO_HUB` | URL base para `search` | `https://hub.docker.com` |

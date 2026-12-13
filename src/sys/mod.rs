@@ -276,6 +276,7 @@ const SYS_IO_GETEVENTS: u64 = 208;
 const SYS_IO_SUBMIT: u64 = 209;
 const SYS_IO_CANCEL: u64 = 210;
 const SYS_FADVISE64: u64 = 221;
+const SYS_SYNC_FILE_RANGE: u64 = 277;
 const SYS_MEMBARRIER: u64 = 324;
 const SYS_PTRACE: u64 = 101;
 const SYS_RSEQ: u64 = 334;
@@ -558,6 +559,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => fs::fsync(a[0]),
         // The data was already handed to the Windows cache on each write.
         SYS_SYNC => 0,
+        SYS_SYNC_FILE_RANGE => fs::sync_file_range(a[0], a[3]),
         SYS_TRUNCATE => fs::truncate(a[0], a[1]),
         SYS_CHDIR => fs::chdir(a[0]),
         SYS_CHROOT => fs::chroot(a[0]),

@@ -596,6 +596,11 @@ pub fn visible() -> Vec<u32> {
 }
 
 /// Parent of the process (real); 1 if it already ended.
+/// The Windows pid of the parent, while it is a process of the container.
+pub fn parent(pid: u32) -> Option<u32> {
+    Some(ppid_real(pid)).filter(|&p| p != 1)
+}
+
 fn ppid_real(pid: u32) -> u32 {
     let p = slot(pid).map_or(1, |v| v.ppid.load(SeqCst));
     if p != 1 && slot(p).is_none() { 1 } else { p }

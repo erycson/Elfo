@@ -33,7 +33,7 @@ The Job uses these limits: `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_
 
 | Limit | Default | Override |
 | --- | --- | --- |
-| Memory | 2 GiB | `ELFO_LIMIT_MEMORY` (bytes) |
+| Memory | half the RAM | `ELFO_LIMIT_MEMORY` (bytes) |
 | Processes | 256 | `ELFO_LIMIT_PROCESSES` |
 
 `run <image>` sets them from the manifest (`mem_limit`, `pids_limit`, the CPU keys and `deploy.resources.limits`), and `update` changes them while the container runs.

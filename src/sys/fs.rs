@@ -490,6 +490,19 @@ pub fn fsync(fd: u64) -> i64 {
     files::fsync(fd)
 }
 
+/// `sync_file_range`: starting the writeback is a hint (Windows does it on its own); waiting for
+/// it to finish is a flush.
+pub fn sync_file_range(fd: u64, flags: u64) -> i64 {
+    const WAIT_AFTER: u64 = 4;
+    if flags > 7 {
+        return -EINVAL;
+    }
+    if flags & WAIT_AFTER != 0 {
+        return files::fsync(fd);
+    }
+    files::getfl(fd).map_or_else(|e| e, |_| 0)
+}
+
 /// Extended attributes: no object has them. Listing returns empty, reading returns ENODATA and
 /// writing returns EOPNOTSUPP, as on a filesystem without support for them.
 pub fn xattr(nr: u64, target: u64) -> i64 {

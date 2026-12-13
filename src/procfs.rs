@@ -544,7 +544,7 @@ fn cgroup(rest: &str) -> Option<Entry> {
             }
             t
         }
-        "memory.current" => format!("{}\n", memory().map_or(0, |(rss, _)| rss)),
+        "memory.current" => format!("{}\n", crate::oom::used(&crate::tree::pids())),
         "memory.events" => "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n".into(),
         "memory.high" => "max\n".into(),
         "memory.low" => format!("{}\n", n("reservation").unwrap_or(0)),

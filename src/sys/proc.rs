@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::procfs;
 use crate::threads;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes, INFINITE, OpenProcess,
+    PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
 const ARCH_SET_FS: u64 = 0x1002;
@@ -19,8 +20,59 @@ const ARCH_GET_FS: u64 = 0x1003;
 
 static DUMPABLE: AtomicU64 = AtomicU64::new(1);
 
+/// `PR_SET_PDEATHSIG`: the signal (low half) and the process that asked (high half). A forked
+/// child finds its parent's pid there, so it starts without one.
+static PDEATH: AtomicU64 = AtomicU64::new(0);
+
+fn pdeath_signal() -> u32 {
+    let v = PDEATH.load(Relaxed);
+    if v >> 32 == u64::from(std::process::id()) {
+        v as u32
+    } else {
+        0
+    }
+}
+
+/// Asks for `signal` when the parent ends (0 cancels): a thread waits for the parent process,
+/// however it ends.
+fn set_pdeath_signal(signal: u64) -> i64 {
+    if signal > 64 {
+        return -EINVAL;
+    }
+    let me = std::process::id();
+    let watching = PDEATH.swap(u64::from(me) << 32 | signal, Relaxed) >> 32 == u64::from(me);
+    if signal == 0 || watching {
+        return 0;
+    }
+    let Some(parent) = crate::tree::parent(me) else {
+        return 0;
+    };
+    // SAFETY: opens only to wait; closed by the thread.
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent) } as usize;
+    if h == 0 {
+        return 0;
+    }
+    let _ = std::thread::Builder::new()
+        .stack_size(64 << 10)
+        .spawn(move || {
+            // SAFETY: handle exclusive to this thread.
+            unsafe {
+                WaitForSingleObject(h as HANDLE, INFINITE);
+                CloseHandle(h as HANDLE);
+            }
+            let signal = pdeath_signal();
+            if signal != 0 {
+                let _p = threads::port_host();
+                crate::tree::send_signal(me, crate::signals::Info::new(signal, 0, parent));
+            }
+        });
+    0
+}
+
 /// prctl(option, arg): thread name; PR_SET_VMA (region names) is accepted with no effect.
 pub fn prctl(option: u64, arg: u64) -> i64 {
+    const PR_SET_PDEATHSIG: u64 = 1;
+    const PR_GET_PDEATHSIG: u64 = 2;
     const PR_GET_DUMPABLE: u64 = 3;
     const PR_SET_DUMPABLE: u64 = 4;
     const PR_SET_NAME: u64 = 15;
@@ -41,6 +93,12 @@ pub fn prctl(option: u64, arg: u64) -> i64 {
             0
         }
         PR_SET_VMA => 0,
+        PR_SET_PDEATHSIG => set_pdeath_signal(arg),
+        PR_GET_PDEATHSIG => {
+            // SAFETY: the guest's int.
+            unsafe { mem::write(arg, 4, u64::from(pdeath_signal())) };
+            0
+        }
         // There are no core dumps to control; only the flag is kept.
         PR_GET_DUMPABLE => DUMPABLE.load(Relaxed) as i64,
         PR_SET_DUMPABLE if arg > 1 => -EINVAL,
