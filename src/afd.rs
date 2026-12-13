@@ -1,6 +1,10 @@
-//! Waiting on many sockets at once, through NTDLL: `IOCTL_AFD_POLL` (what `select` is built on)
-//! completes an event when any of them has something, so it can be waited for together with the
-//! signal event and the timer.
+//! Waiting on sockets through NTDLL: `IOCTL_AFD_POLL` (what `select` is built on) completes an
+//! event when any of them has something, so it can be waited for together with the signal event
+//! and the timer.
+//!
+//! `WSAPoll` is not used: Winsock waits for it on an event it keeps per thread, and in a forked
+//! child that handle no longer exists. The wait then returns at once and the kernel writes the
+//! answer later, over whatever is on the stack by then.
 
 use crate::signals;
 use std::cell::Cell;
@@ -39,6 +43,8 @@ pub const DISCONNECT: u32 = 0x8;
 pub const ABORT: u32 = 0x10;
 pub const ACCEPT: u32 = 0x80;
 pub const CONNECT_FAIL: u32 = 0x100;
+/// The socket was closed here.
+pub const LOCAL_CLOSE: u32 = 0x20;
 
 /// Most sockets in one request; the others are seen by the timer.
 const MOST: usize = 1024;
@@ -121,8 +127,9 @@ impl Request {
         status >= 0
     }
 
-    /// Ends the request (cancelling it if still pending) and returns the sockets it reported.
-    fn finish(&mut self, event: HANDLE) -> impl Iterator<Item = usize> + '_ {
+    /// Ends the request (cancelling it if still pending) and returns the sockets it reported,
+    /// each with its events.
+    fn finish(&mut self, event: HANDLE) -> impl Iterator<Item = (usize, u32)> + '_ {
         if self.pending {
             let mut cancel = IoStatus {
                 status: 0,
@@ -145,7 +152,7 @@ impl Request {
         self.block[HEAD..]
             .chunks_exact(2)
             .take(count)
-            .map(|h| h[0] as usize)
+            .map(|h| (h[0] as usize, h[1] as u32))
     }
 }
 
@@ -176,7 +183,24 @@ pub fn ready(watches: &[Watch]) -> Option<Vec<usize>> {
         unsafe { WaitForSingleObject(event, INFINITE) };
         request.pending = false;
     }
-    Some(request.finish(event).collect())
+    Some(request.finish(event).map(|(s, _)| s).collect())
+}
+
+/// The events of the watched sockets (all together), waiting up to `how_much` for one of them;
+/// signals do not end this wait. `None` if the request was refused.
+pub fn poll(watches: &[Watch], how_much: Duration) -> Option<u32> {
+    let event = event();
+    let mut request = Request::new(watches, -((how_much.as_nanos() / 100) as i64));
+    // SAFETY: `request` stays here until `finish`.
+    if !unsafe { request.start(event) } {
+        return None;
+    }
+    if request.pending {
+        // SAFETY: the kernel ends the request at its timeout.
+        unsafe { WaitForSingleObject(event, INFINITE) };
+        request.pending = false;
+    }
+    Some(request.finish(event).fold(0, |a, (_, e)| a | e))
 }
 
 /// Sleeps up to `how_much`, ending early on a signal or when a watched socket has something.

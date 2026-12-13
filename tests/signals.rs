@@ -74,3 +74,17 @@ fn readiness_of_many_sockets() {
         describe(&out)
     );
 }
+
+/// Little CPU and a timer firing: a local connect is not cut by it, and a forked child that
+/// waits on a socket keeps its stack.
+#[test]
+fn unix_connect_under_signals_and_fork() {
+    let slow = [("ELFO_LIMIT_CPU_RATE", "50")];
+    let out = run_loader(&fixture("musl/unixintr"), &[], &slow);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "bad=0\neintr=0\n",
+        "{}",
+        describe(&out)
+    );
+}

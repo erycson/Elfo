@@ -604,19 +604,43 @@ impl Socket {
     }
 
     fn probe(&self, wants: i16, ms: i32) -> i16 {
-        let one = |fd| ws::WSAPOLLFD {
-            fd,
-            events: wants,
-            revents: 0,
-        };
-        let outer = self.outer();
-        let mut p = [one(self.s), one(outer.unwrap_or(self.s))];
-        let n = 1 + u32::from(outer.is_some());
-        // SAFETY: `n` descriptors of the array.
-        if unsafe { ws::WSAPoll(p.as_mut_ptr(), n, ms) } < 0 {
-            return ws::POLLERR;
+        let read = wants & ws::POLLRDNORM != 0;
+        let write = wants & ws::POLLWRNORM != 0;
+        // The end of the connection is always asked for, as `WSAPoll` does.
+        let mut events = afd::DISCONNECT | afd::ABORT | afd::CONNECT_FAIL | afd::LOCAL_CLOSE;
+        if read {
+            events |= afd::RECEIVE | afd::ACCEPT;
         }
-        p[..n as usize].iter().fold(0, |a, x| a | x.revents)
+        if write {
+            events |= afd::SEND;
+        }
+        let one = |socket| afd::Watch { socket, events };
+        let outer = self.outer();
+        let watches = [one(self.s), one(outer.unwrap_or(self.s))];
+        let n = 1 + usize::from(outer.is_some());
+        let timeout = Duration::from_millis(ms.max(0) as u64);
+        let Some(seen) = afd::poll(&watches[..n], timeout) else {
+            return ws::POLLERR;
+        };
+        // The same answers `WSAPoll` gives for these events.
+        let failed = seen & (afd::ABORT | afd::CONNECT_FAIL) != 0;
+        let mut r = 0;
+        if read && seen & (afd::RECEIVE | afd::ACCEPT) != 0 {
+            r |= ws::POLLRDNORM;
+        }
+        if write && (seen & afd::SEND != 0 || failed) {
+            r |= ws::POLLWRNORM;
+        }
+        if failed {
+            r |= ws::POLLERR | ws::POLLHUP;
+        }
+        if seen & afd::DISCONNECT != 0 {
+            r |= ws::POLLHUP;
+        }
+        if seen & afd::LOCAL_CLOSE != 0 {
+            r |= ws::POLLNVAL;
+        }
+        r
     }
 
     /// Asks the parent for the published socket at `at` (a host `sockaddr`), with this socket's
@@ -1119,7 +1143,12 @@ impl Socket {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(-ECONNABORTED),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if signals::delivery() {
+            // A local connect is immediate on Linux and signals do not cut it: reporting EINTR
+            // for one that then succeeds would leave it without the introduction. Only a
+            // connect really stuck gives way.
+            if signals::delivery()
+                && (self.domain != AF_UNIX || start.elapsed() >= Duration::from_secs(1))
+            {
                 return Err(-EINTR);
             }
             if deadline != 0 && start.elapsed() >= Duration::from_micros(deadline) {
