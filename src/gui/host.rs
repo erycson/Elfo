@@ -938,7 +938,7 @@ fn buffer(
     } else if !popup {
         state(|s| s.focus = Some(id));
         emit(E_FOCUS, id, 1, 0, u32::from(clipboard_has_text()));
-        emit(E_ENTER, id, 0, 0, 0);
+        emit(E_ENTER, id, size.0 as i32 / 2, size.1 as i32 / 2, 0);
     }
 }
 

@@ -313,6 +313,9 @@ impl X11 {
             fonts: HashMap::new(),
         };
         x.create_root();
+        // As on Xorg, the pointer starts at the centre: at the corner it would be over a
+        // panel's button until the first move of the mouse.
+        x.input.root = (screen.0 / 2, screen.1 / 2);
         x
     }
 
