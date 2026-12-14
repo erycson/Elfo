@@ -7,7 +7,7 @@ Always answer the user in Portuguese.
 
 - **Simulate internally what Windows lacks:** mmap, /proc, fork, signals, etc. RAM controls the simulation, but the data lives in files with the same behavior. A write to a guest file writes to the real disk. A writable `MAP_SHARED` writes back to the file (munmap, msync, exit).
 - **No loose ends:** when a step or task finishes, test it, run clippy (`-D warnings`) and commit. Do not leave code uncommitted or untested.
-- **Commits and versions:** commit messages follow Conventional Commits 1.0.0 and versions follow SemVer. Releases are made with `scripts/release.ps1`.
+- **Commits and versions:** commit messages follow Conventional Commits 1.0.0 and versions follow SemVer. A release: set the version in Cargo.toml, commit (`chore(release): vX.Y.Z`), tag `vX.Y.Z` and push; `.github/workflows/release.yml` builds and publishes it.
 - **Roadmap closed:** the steps and the project/measurement notes live in the git history (`git show ea5afb4:DEGRAUS.md`); the file was removed because nothing was left open.
 
 ## Performance: go straight to the lowest level

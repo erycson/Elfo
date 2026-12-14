@@ -146,7 +146,7 @@ cargo clippy --all-targets -- -D warnings
 
 The C test programs are compiled with Zig (`python -m pip install ziglang`, then `fixtures\build.ps1`). Tests that need Alpine binaries are skipped until you download them with the `fetch` scripts in `fixtures\`.
 
-Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) and versions follow [SemVer](https://semver.org/); `scripts\release.ps1` makes a version and publishes it.
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) and versions follow [SemVer](https://semver.org/); pushing a tag `v*` publishes a release (GitHub Actions).
 
 ## License
 

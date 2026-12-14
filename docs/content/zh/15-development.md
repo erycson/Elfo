@@ -116,12 +116,17 @@ cargo clippy --all-targets -- -D warnings
 
 提交信息遵循 [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/)（`类型(范围): 描述`；`!` 或 `BREAKING CHANGE:` 脚注表示不兼容变更），版本号遵循 [SemVer](https://semver.org/)。版本号以 `0` 开头时，Elfo 处于 alpha 阶段，发布会标记为预发布。
 
+推送 `v*` 标签后，由 GitHub Actions（`.github/workflows/release.yml`）完成发布：在 Windows 上运行格式检查、clippy 和测试，用 `scripts/release.ps1` 构建，并发布 `elfo.exe`、zip、SHA-256 校验和，以及根据上一个标签以来的提交生成的说明。标签必须与 `Cargo.toml` 中的版本一致。
+
 ```powershell
-.\scripts\release.ps1 -DryRun   # 测试、构建和打包；不发布任何内容
-.\scripts\release.ps1           # 同上，然后提交、打标签、推送并创建 GitHub release
+# 1. 在 Cargo.toml 中设置版本号，然后:
+cargo update --workspace
+git commit -am "chore(release): v0.2.0"
+git tag v0.2.0
+git push origin main v0.2.0
 ```
 
-版本号由上一个标签以来的提交决定：`feat` 增加次版本号，`fix` 和 `perf` 增加修订号，不兼容变更增加主版本号（主版本号为 `0` 时增加次版本号）。也可以用 `patch`、`minor`、`major` 或确切的 `x.y.z` 指定版本。发布说明由同样的提交生成（`-Notes 文件.md` 可替换）。
+手动运行该工作流（Actions → release → Run workflow）会执行除发布以外的所有步骤；`.\scripts\release.ps1` 可在本地 `target\dist` 生成同样的文件。
 
 ## 文档站点
 

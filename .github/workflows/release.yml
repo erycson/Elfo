@@ -1,0 +1,90 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  # A manual run does everything but publish: the files stay as an artifact of the run.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # What the tests run: programs compiled with Zig and binaries of Alpine.
+      - name: Get the test fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install ziglang
+          ./fixtures/build.ps1
+          ./fixtures/alpine/fetch.ps1
+          ./fixtures/alpine-dyn/fetch.ps1
+          python fixtures/alpine-py/fetch.py
+          python fixtures/alpine-php/fetch.py
+          python fixtures/alpine-x11/fetch.py
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --release --no-fail-fast
+
+      - name: Build the package and the notes
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME }
+          ./scripts/release.ps1 -Tag $tag
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elfo-windows-x86_64
+          path: |
+            target/dist/elfo.exe
+            target/dist/*.zip
+            target/dist/SHA256SUMS.txt
+            target/dist/notes.md
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfo-windows-x86_64
+          path: dist
+      # A version that starts with 0 is alpha, published as a pre-release.
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          title="Elfo $TAG"
+          options=()
+          if [[ "$TAG" == v0.* ]]; then
+            title="$title (alpha)"
+            options+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/elfo.exe dist/*.zip dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file dist/notes.md \
+            --verify-tag "${options[@]}"

@@ -116,12 +116,17 @@ Other folders: `docs\` builds this site; `examples\` has an example program.
 
 Commit messages follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (`type(scope): description`; `!` or a `BREAKING CHANGE:` footer marks a breaking change) and versions follow [SemVer](https://semver.org/). While the version starts with `0` Elfo is alpha and releases are marked as pre-releases.
 
+A release is made by GitHub Actions (`.github/workflows/release.yml`) when a tag `v*` is pushed: it runs the format check, clippy and the tests on Windows, builds with `scripts/release.ps1` and publishes `elfo.exe`, the zip, the SHA-256 sums and notes made from the commits since the previous tag. The tag must match the version of `Cargo.toml`.
+
 ```powershell
-.\scripts\release.ps1 -DryRun   # tests, build and package; nothing is published
-.\scripts\release.ps1           # the same, then commit, tag, push and GitHub release
+# 1. set the version in Cargo.toml, then:
+cargo update --workspace
+git commit -am "chore(release): v0.2.0"
+git tag v0.2.0
+git push origin main v0.2.0
 ```
 
-The version follows from the commits since the last tag: `feat` raises the minor number, `fix` and `perf` the patch one, and a breaking change the major one (the minor one while it is `0`). `patch`, `minor`, `major` or an exact `x.y.z` ask for a version. The release notes are built from the same commits (`-Notes file.md` replaces them).
+Running the workflow by hand (Actions → release → Run workflow) does everything but publish, and `.\scripts\release.ps1` builds the same files locally in `target\dist`.
 
 ## Docs site
 
