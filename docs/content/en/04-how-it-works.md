@@ -55,14 +55,16 @@ As on Linux, a system call, `fork` included, leaves every register but `rax`, `r
 
 Setting `ELFO_NO_TRAMP` (any value) disables the jump stubs, which is useful to compare the two paths.
 
-Only bytes on instruction boundaries are changed. Executable code is a private copy, rewritten once and then made read-execute (W^X). Regions that the program maps read-write-execute are handled page by page.
+Only bytes on instruction boundaries are changed. Code is rewritten once and then made read-execute (W^X). A library of the image mapped with execute permission is a copy-on-write view of the image itself: only the pages with a `syscall` become private, the rest is shared by every process that runs it and stays out of memory until executed. The other executable code is a private copy. Regions that the program maps read-write-execute are handled page by page.
 
 !!! note "Limit"
     Indirect jumps are not checked. Generated code (JIT) is rewritten when the program makes the region executable; the test `tests/jit.rs` covers this with and without the stubs.
 
 ### Thread-local storage
 
-Linux programs address thread-local data through the `fs` segment. Windows reserves `fs`/`gs` for its own use, so Elfo handles it in software. Accesses such as `fs:[disp]` or `fs:[reg+disp]` are rewritten to read the guest's fs base from the thread's TEB (the ArbitraryUserPointer field) so each thread has its own value. When an instruction is shorter than the 5 bytes of the jump, the simple ones after it go into the stub too. What is left (a branch in the way, stack instructions) stays as `int3` and are emulated by the VEH (`fsemu.rs`, with integer ALU operations in `alu.rs`).
+Linux programs address thread-local data through the `fs` segment. With the FSGSBASE instructions (x86-64 processors since 2012, enabled by Windows 10 and later), each guest thread loads its base into the FS register itself and the accesses run untouched. Windows zeroes the register when it switches threads: the next access faults, because nothing is mapped near address 0, and the VEH puts the base back and repeats the instruction.
+
+Without those instructions, or with `ELFO_NO_FSGSBASE` set, accesses such as `fs:[disp]` or `fs:[reg+disp]` are rewritten to read the base from the thread's TEB (the ArbitraryUserPointer field). When an instruction is shorter than the 5 bytes of the jump, the simple ones after it go into the stub too. What is left (a branch in the way, stack instructions) stays as `int3` and is emulated by the VEH (`fsemu.rs`, with integer ALU operations in `alu.rs`).
 
 ## Memory model
 

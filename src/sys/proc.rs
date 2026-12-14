@@ -1,6 +1,6 @@
 //! Process/thread syscalls and the minimum terminal support musl requires.
 
-use super::errno::{EFAULT, EINVAL};
+use super::errno::{EFAULT, EINVAL, EPERM};
 use crate::fsemu;
 use crate::mem;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -309,6 +309,10 @@ pub fn gettimeofday(tv: u64) -> i64 {
 pub fn arch_prctl(code: u64, addr: u64) -> i64 {
     match code {
         ARCH_SET_FS => {
+            // Linux refuses an address outside user space.
+            if addr >= 0x0000_7FFF_FFFF_F000 {
+                return -EPERM;
+            }
             fsemu::set_base(addr);
             0
         }

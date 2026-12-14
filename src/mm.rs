@@ -34,8 +34,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use windows_sys::Win32::Foundation::{ERROR_USER_MAPPED_FILE, HANDLE};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_DECOMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualAlloc, VirtualFree,
-    VirtualQuery,
+    PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    VirtualAlloc, VirtualFree, VirtualQuery,
 };
 
 pub const PAGE: u64 = 4096;
@@ -460,13 +460,16 @@ fn protect_views(st: &State, a: u64, b: u64) -> Result<(), i64> {
 /// Maps `v` at `addr`, which must be empty, and puts the private pages back.
 fn mount_view(st: &mut State, addr: u64, v: View, saved: &Saved) -> Result<(), i64> {
     section::isolate(addr, v.len)?;
-    let initial = if v.private {
+    let initial = if matches!(*v.origin, Origin::Image { .. }) {
+        // Code is mapped from here too, and the view's first protection bounds the later ones.
+        PAGE_EXECUTE_WRITECOPY
+    } else if v.private {
         PAGE_WRITECOPY
     } else {
         match &*v.origin {
             Origin::Disk { prot, .. } => *prot,
             Origin::Ram(_) => PAGE_READWRITE,
-            Origin::Image { .. } => PAGE_WRITECOPY,
+            Origin::Image { .. } => PAGE_EXECUTE_WRITECOPY,
         }
     };
     section::fill(addr, &v.sec, v.sec_off, v.visible, initial)?;
@@ -587,6 +590,9 @@ fn release_range(st: &mut State, mut a: u64, mut b: u64) {
 
 /// First free address, a multiple of `grain`, with `len` bytes from `from`.
 fn find(st: &State, len: u64, from: u64, grain: u64) -> Option<u64> {
+    // Unasked, only the arena: what is free below it was taken for a fixed address, and the next
+    // program may be linked there.
+    let from = if from == 0 { st.heap_base } else { from };
     st.free
         .iter()
         .map(|(&s, &f)| (align_up(s.max(from), grain), f))
@@ -975,6 +981,28 @@ fn finish(addr: u64, len: u64, prot: u64) -> Result<(), i64> {
     protect_regions(addr, len, win_anon(prot))
 }
 
+/// Patches the code in the image views of `[a, b)`: only the pages with something to patch become
+/// private copies. Reading it all to find them brought it into the working set, which is then
+/// emptied, so that what never runs stays out, as on Linux.
+fn patch_views(a: u64, b: u64) -> Result<(), i64> {
+    let views: Vec<(u64, u64)> = state(|st| {
+        views_em(st, a, b)
+            .into_iter()
+            .map(|s| (s, st.views[&s].visible.next_multiple_of(PAGE)))
+            .collect()
+    });
+    for (at, n) in views {
+        section::protect(at, n, PAGE_EXECUTE_WRITECOPY)?;
+        veh::add_sites(rewrite::rewrite_range(at, n as usize));
+        state(|st| {
+            note_dirty(st, at, at + n);
+            protect_views(st, at, at + n)
+        })?;
+        section::trim(at, n);
+    }
+    Ok(())
+}
+
 /// Maps `len` bytes at `addr` or at a free address, anonymous or from a file. A file becomes a view
 /// of its section (shared, or copy-on-write when private). Executable and loader-generated
 /// files become a copy in private memory.
@@ -995,6 +1023,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
 
     // The source comes before touching the destination: an error must not destroy what MAP_FIXED would cover.
     let (mut map, mut copy) = (None, None);
+    let mut code = false;
     if anon && shared && prot & PROT_EXEC == 0 {
         let node = RamNode::new();
         if let Err(e) = node.set_len(len) {
@@ -1011,7 +1040,22 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
             Ok(f) => f,
             Err(e) => return e,
         };
-        if prot & PROT_EXEC != 0 || matches!(source, Source::Generated(_)) {
+        // Code of an image file: a view of the image, copied only where it has to be patched.
+        let view = match &source {
+            Source::Ram(node) if prot & PROT_EXEC != 0 && prot & PROT_WRITE == 0 && !shared => {
+                image_origin(node, off, shared)
+            }
+            _ => None,
+        };
+        if let Some(origin) = view {
+            code = true;
+            map = Some(Map {
+                origin: Arc::new(origin),
+                off,
+                shared,
+                write: true,
+            });
+        } else if prot & PROT_EXEC != 0 || matches!(source, Source::Generated(_)) {
             copy = Some(Copy {
                 source: Arc::new(source),
                 off,
@@ -1059,6 +1103,9 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         Err(e) => return e,
     };
     if por_view {
+        if code && let Err(e) = patch_views(target, target + len) {
+            return e;
+        }
         return target as i64;
     }
     if commit_rw(target, len).is_err() {
@@ -1505,7 +1552,8 @@ pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
                     give_back(a, b - a, advice == MADV_FREE)?
                 }
                 (MADV_FREE, _) => return Err(-EINVAL),
-                (MADV_DONTNEED, Obj::File(m)) if !m.shared => {
+                // Code in a view carries its patches, and the file has nothing else to show.
+                (MADV_DONTNEED, Obj::File(m)) if !m.shared && !runs(st, a) => {
                     divide_view(st, a)?;
                     divide_view(st, b)?;
                     for s in views_em(st, a, b) {
@@ -1540,6 +1588,13 @@ pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
         follow();
     }
     0
+}
+
+fn runs(st: &State, addr: u64) -> bool {
+    st.vmas
+        .range(..=addr)
+        .next_back()
+        .is_some_and(|(_, v)| v.prot & PROT_EXEC != 0)
 }
 
 /// Discards what was written to the private copy and reads the file again, keeping the protection.
@@ -2216,6 +2271,28 @@ pub(crate) mod tests {
         assert_eq!(map(p, PAGE, RW, anon, 0, 0), p);
         assert_eq!(byte(p), 0);
         assert_eq!(munmap(p, PAGE), 0);
+    }
+
+    #[test]
+    fn a_fixed_image_address_stays_free_for_the_next_program() {
+        let _root = Root::new("mmi");
+        let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+        // As when a program linked at a fixed address execs another one.
+        let at = (0..32)
+            .find_map(|_| {
+                let a = section::reserve_placeholder(None, 32 * GRAN).unwrap();
+                // SAFETY: releases the placeholder reserved on the line above.
+                assert_ne!(unsafe { VirtualFree(a as *mut c_void, 0, MEM_RELEASE) }, 0);
+                reserve_fixed(a, GRAN).ok().map(|()| a)
+            })
+            .expect("no free address outside the arena");
+        assert_eq!(munmap(at, GRAN), 0);
+        // A mapping nobody placed does not take what was left there, so a larger image fits.
+        let other = map(0, GRAN, RW, anon, 0, 0);
+        assert!(other >= state(|st| st.heap_base), "0x{other:x}");
+        assert_eq!(munmap(other, GRAN), 0);
+        reserve_fixed(at, 2 * GRAN).expect("the address is free again");
+        assert_eq!(munmap(at, 2 * GRAN), 0);
     }
 
     #[test]

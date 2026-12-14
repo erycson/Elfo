@@ -21,7 +21,7 @@
 //! so it is not checked. musl's code does not generate that pattern in the middle of a window.
 
 use crate::elf::{Elf, PF_X};
-use crate::fsemu::TEB_FS_OFF;
+use crate::fsemu::{self, TEB_FS_OFF};
 use crate::scans::{self, Found};
 use crate::signals::delivery;
 use crate::{elf_image, mem, mm, process, trace};
@@ -198,7 +198,7 @@ fn disassemble(code: &[u8], ip0: u64) -> Scan {
                 Some(t) => out.tramps.push(t),
                 None => out.traps.push(ins),
             }
-        } else if ins.segment_prefix() == Register::FS {
+        } else if ins.segment_prefix() == Register::FS && emulates_fs() {
             let found = fs_tramp(&ins, &[], &targets, code, ip0).or_else(|| {
                 let before = preceding(&recent, claimed)?;
                 fs_tramp(&ins, before, &targets, code, ip0)
@@ -213,6 +213,11 @@ fn disassemble(code: &[u8], ip0: u64) -> Scan {
         }
     }
     out
+}
+
+/// Do `fs:` accesses need rewriting? Not when the FS register holds the guest's base.
+fn emulates_fs() -> bool {
+    cfg!(test) || !fsemu::native()
 }
 
 /// Instructions kept behind the current one: a window covers `JMP_LEN` bytes, at most one each.

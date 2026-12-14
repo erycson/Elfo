@@ -1,24 +1,75 @@
-//! Emulation of instructions with the `fs:` prefix. On Windows the FS base cannot be switched
-//! in user mode. The Linux base lives in the current thread's TEB (`gs:[0x28]`, the
-//! ArbitraryUserPointer field), so each thread has its own. Absolute `fs:[disp]` accesses are
-//! rewritten to read that field (see rewrite.rs). The VEH only handles the forms that remain.
-//! Emulated: mov, add, sub, and, or, xor, cmp and test (with flags), and the SSE moves. Anything
-//! else yields an explicit error.
+//! The Linux FS base. Each thread keeps its own in the TEB (`gs:[0x28]`, the
+//! ArbitraryUserPointer field).
+//!
+//! With the FSGSBASE instructions (every x86-64 processor since 2012, enabled by Windows 10 and
+//! later) the base also goes into the FS register itself and guest code runs untouched. Windows
+//! zeroes the register when it switches threads: the next `fs:` access then faults, because
+//! nothing is mapped near address 0, and the VEH puts the base back and repeats the instruction.
+//!
+//! Without them, `fs:` accesses are rewritten to read the TEB field (see rewrite.rs) and the VEH
+//! emulates the forms that remain: mov, add, sub, and, or, xor, cmp and test (with flags), and
+//! the SSE moves. Anything else yields an explicit error.
 
 use crate::alu::{self, Op};
 use crate::mem;
 use crate::regs;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use std::arch::asm;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
+use windows_sys::Win32::System::Threading::IsProcessorFeaturePresent;
 
 /// Offset, within the TEB (gs:), of the field that holds the Linux fs base.
 pub const TEB_FS_OFF: u32 = 0x28;
 
-/// Stores the current thread's fs base in the TEB.
+/// `PF_RDWRFSGSBASE_AVAILABLE`.
+const PF_FSGSBASE: u32 = 22;
+
+/// Can this thread load the FS register itself? `ELFO_NO_FSGSBASE` forces the emulation.
+pub fn native() -> bool {
+    static NATIVE: AtomicU8 = AtomicU8::new(0);
+    match NATIVE.load(Relaxed) {
+        0 => {
+            // SAFETY: only queries the processor.
+            let yes = unsafe { IsProcessorFeaturePresent(PF_FSGSBASE) } != 0
+                && std::env::var_os("ELFO_NO_FSGSBASE").is_none();
+            NATIVE.store(1 + u8::from(yes), Relaxed);
+            yes
+        }
+        known => known == 2,
+    }
+}
+
+/// After a fault: puts the base back if Windows dropped it. True means the instruction is to be
+/// repeated, since it may have faulted only for that.
+pub fn restore_base() -> bool {
+    if !native() {
+        return false;
+    }
+    let want = base();
+    let has: u64;
+    // SAFETY: `native` says the instruction is available.
+    unsafe { asm!("rdfsbase {}", out(reg) has, options(nostack, preserves_flags, nomem)) };
+    if has == want {
+        return false;
+    }
+    load(want);
+    true
+}
+
+fn load(addr: u64) {
+    // SAFETY: only called when `native`; the FS register is the guest's, Windows x64 ignores it.
+    // A non-canonical address is rejected by `arch_prctl` before it gets here.
+    unsafe { asm!("wrfsbase {}", in(reg) addr, options(nostack, preserves_flags, nomem)) };
+}
+
+/// Stores the current thread's fs base in the TEB (and in the FS register when possible).
 pub fn set_base(addr: u64) {
     // SAFETY: gs points to the current thread's TEB; ArbitraryUserPointer is reserved for the user.
     unsafe { asm!("mov qword ptr gs:[0x28], {}", in(reg) addr, options(nostack, preserves_flags)) };
+    if native() {
+        load(addr);
+    }
 }
 
 /// The current thread's fs base (read from the TEB).

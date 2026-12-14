@@ -55,14 +55,16 @@ Como no Linux, uma syscall, inclusive o `fork`, não altera nenhum registrador a
 
 Definir `ELFO_NO_TRAMP` (com qualquer valor) desativa os stubs de salto, o que é útil para comparar os dois caminhos.
 
-Somente bytes em limites de instrução são alterados. O código executável é uma cópia privada, reescrita uma vez e depois tornada somente leitura e execução (W^X). Regiões que o programa mapeia como leitura-escrita-execução são tratadas página por página.
+Somente bytes em limites de instrução são alterados. O código é reescrito uma vez e depois tornado somente leitura e execução (W^X). Uma biblioteca da imagem mapeada com permissão de execução é uma visão copy-on-write da própria imagem: só as páginas com `syscall` ficam privadas, o restante é compartilhado por todos os processos que a executam e não ocupa memória até ser executado. O demais código executável é uma cópia privada. Regiões que o programa mapeia como leitura-escrita-execução são tratadas página por página.
 
 !!! note "Limite"
     Saltos indiretos não são verificados. Código gerado (JIT) é reescrito quando o programa torna a região executável; o teste `tests/jit.rs` cobre isso com e sem os stubs.
 
 ### Armazenamento local de thread
 
-Programas Linux endereçam dados locais de thread por meio do segmento `fs`. O Windows reserva `fs`/`gs` para uso próprio, então o Elfo trata isso em software. Acessos como `fs:[disp]` ou `fs:[reg+disp]` são reescritos para ler a base fs do convidado a partir do TEB da thread (o campo ArbitraryUserPointer), de modo que cada thread tenha seu próprio valor. Quando a instrução é menor que os 5 bytes do salto, as instruções simples seguintes vão junto para o stub. O que sobra (um desvio no meio, instruções de pilha) permanece como `int3` e são emuladas pelo VEH (`fsemu.rs`, com operações aritméticas inteiras em `alu.rs`).
+Programas Linux endereçam dados locais de thread por meio do segmento `fs`. Com as instruções FSGSBASE (processadores x86-64 desde 2012, habilitadas pelo Windows 10 em diante), cada thread do convidado carrega a própria base no registrador FS e os acessos rodam intocados. O Windows zera o registrador ao trocar de thread: o próximo acesso falha, porque nada está mapeado perto do endereço 0, e o VEH repõe a base e repete a instrução.
+
+Sem essas instruções, ou com `ELFO_NO_FSGSBASE` definida, acessos como `fs:[disp]` ou `fs:[reg+disp]` são reescritos para ler a base no TEB da thread (o campo ArbitraryUserPointer). Quando a instrução é menor que os 5 bytes do salto, as instruções simples seguintes vão junto para o stub. O que sobra (um desvio no meio, instruções de pilha) permanece como `int3` e é emulado pelo VEH (`fsemu.rs`, com operações aritméticas inteiras em `alu.rs`).
 
 ## Modelo de memória
 

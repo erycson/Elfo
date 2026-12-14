@@ -19,6 +19,7 @@ section: Reference
 | `ELFO_LIMIT_MEMORY` | Memory limit of the container, in bytes (see [Isolation](isolation.md)) | half the RAM, per process |
 | `ELFO_LIMIT_PROCESSES` | Maximum active processes, for the Job Object | 256 |
 | `ELFO_NO_TRAMP` | If set (any value), disables jump stubs for `syscall` and `fs:` accesses | Unset |
+| `ELFO_NO_FSGSBASE` | If set (any value), emulates `fs:` accesses instead of using the FS register | Unset |
 | `ELFO_HUB` | Base URL for `search` | `https://hub.docker.com` |
 | `LOADER_TRACE` | If set, prints `[trace]` lines to stderr | Unset |
 | `ELFO_DUMP` | At exit, writes the RAM file system as a layer tar to the given file. Used by Dockerfile `RUN`. | Unset |

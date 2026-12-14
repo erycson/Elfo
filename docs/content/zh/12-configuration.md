@@ -19,6 +19,7 @@ section: 参考
 | `ELFO_LIMIT_MEMORY` | 容器的内存限制，单位为字节（见[隔离](isolation.md)） | 物理内存的一半（按进程） |
 | `ELFO_LIMIT_PROCESSES` | Job Object 的最大活动进程数 | 256 |
 | `ELFO_NO_TRAMP` | 如果设置（任意值），禁用 `syscall` 和 `fs:` 访问的跳转 stub | 未设置 |
+| `ELFO_NO_FSGSBASE` | 如果设置（任意值），模拟 `fs:` 访问，而不使用 FS 寄存器 | 未设置 |
 | `ELFO_HUB` | `search` 的基础 URL | `https://hub.docker.com` |
 | `LOADER_TRACE` | 如果设置，向 stderr 打印 `[trace]` 行 | 未设置 |
 | `ELFO_DUMP` | 退出时把 RAM 文件系统作为层 tar 写入给定文件。由 Dockerfile `RUN` 使用。 | 未设置 |

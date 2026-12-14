@@ -387,6 +387,13 @@ pub fn regions(
     Ok(())
 }
 
+/// Takes [addr, addr+len) out of the working set: the pages come back when touched.
+pub fn trim(addr: u64, len: u64) {
+    // SAFETY: unlocking pages that are not locked only removes them from the working set; the
+    // "not locked" error it returns for that is expected.
+    unsafe { VirtualUnlock(addr as *const c_void, len as usize) };
+}
+
 /// Signals that the contents of [addr, addr+len) no longer matter (`MEM_RESET`): the whole pages
 /// of the range can leave RAM without going to the pagefile.
 pub fn discard(addr: u64, len: u64) {

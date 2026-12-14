@@ -73,6 +73,13 @@ pub fn tolerate_invalid_handle<R>(f: impl FnOnce() -> R) -> R {
 /// The kernel writes the exception record on the stack in use, but the handler does not have
 /// to stay there: a guest stack can be a few KB (Go), and what is below it is guest memory.
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // An `fs:` access right after a thread switch: Windows zeroed the FS register.
+    // SAFETY: Windows passes valid pointers for the duration of the handler call.
+    let fault =
+        unsafe { (*(*info).ExceptionRecord).ExceptionCode as u32 } == EXCEPTION_ACCESS_VIOLATION;
+    if fault && fsemu::restore_base() {
+        return CONTINUE_EXECUTION;
+    }
     let (rsp, base, limit, host): (u64, u64, u64, u64);
     let slot = u64::from(crate::process::teb_stack_host());
     // SAFETY: reads rsp, the Windows stack bounds of the TEB and the loader's TLS slot.

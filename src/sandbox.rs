@@ -14,8 +14,9 @@
 use crate::hostfs::{self, Broker};
 use crate::image::Input;
 use std::ffi::{OsStr, OsString, c_void};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
     LocalFree, SetHandleInformation,
 };
+use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
@@ -42,7 +44,7 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, OpenJobObjectW, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_EXECUTE_WRITECOPY,
     PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -155,7 +157,7 @@ pub fn run_appcontainer(
     compose: Option<&crate::compose::Manifest>,
 ) -> Result<u32, String> {
     let image = e.path_image(compose)?;
-    let file = File::open(&image).map_err(|x| format!("{}: {x}", image.display()))?;
+    let file = open_image(&image).map_err(|x| format!("{}: {x}", image.display()))?;
     let size_img = {
         let mut t = 0i64;
         // SAFETY: valid file handle.
@@ -826,7 +828,15 @@ fn handle_inheritable(which: u32) -> HANDLE {
     h
 }
 
-/// Read-only section over a file (the image): the child maps it without opening the file.
+/// The image file, opened so that a section over it may hold code.
+fn open_image(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .access_mode(GENERIC_READ | GENERIC_EXECUTE)
+        .open(path)
+}
+
+/// Section over a file (the image): the child maps it without opening the file. Views of it are
+/// read, or copied on write, and run.
 fn file_section(file: &File, size: usize) -> Result<HANDLE, String> {
     if size == 0 {
         return Err("sandbox: empty image".to_string());
@@ -836,7 +846,7 @@ fn file_section(file: &File, size: usize) -> Result<HANDLE, String> {
         CreateFileMappingW(
             file.as_raw_handle() as HANDLE,
             ptr::null(),
-            PAGE_READONLY,
+            PAGE_EXECUTE_WRITECOPY,
             0,
             0,
             ptr::null(),
@@ -851,7 +861,7 @@ fn file_section(file: &File, size: usize) -> Result<HANDLE, String> {
 /// Maps a file read-only until the process ends.
 pub fn map_file(path: &std::path::Path) -> Result<&'static [u8], String> {
     let fail = |e: std::io::Error| format!("{}: {e}", path.display());
-    let file = File::open(path).map_err(fail)?;
+    let file = open_image(path).map_err(fail)?;
     let size = file.metadata().map_err(fail)?.len() as usize;
     let h = file_section(&file, size)?;
     match map(h as usize, size) {

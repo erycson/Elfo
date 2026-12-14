@@ -55,14 +55,16 @@ Como en Linux, una syscall, `fork` incluido, no altera ningún registro aparte d
 
 Definir `ELFO_NO_TRAMP` (con cualquier valor) desactiva los stubs de salto, lo que resulta útil para comparar las dos rutas.
 
-Solo se modifican los bytes en límites de instrucción. El código ejecutable es una copia privada, reescrita una vez y luego marcada como lectura-ejecución (W^X). Las regiones que el programa mapea como lectura-escritura-ejecución se tratan página por página.
+Solo se modifican los bytes en límites de instrucción. El código se reescribe una vez y luego se marca como lectura-ejecución (W^X). Una biblioteca de la imagen mapeada con permiso de ejecución es una vista copy-on-write de la propia imagen: solo las páginas con `syscall` pasan a ser privadas, el resto lo comparten todos los procesos que la ejecutan y no ocupa memoria hasta que se ejecuta. El resto del código ejecutable es una copia privada. Las regiones que el programa mapea como lectura-escritura-ejecución se tratan página por página.
 
 !!! note "Límite"
     Los saltos indirectos no se verifican. El código generado (JIT) se reescribe cuando el programa hace ejecutable la región; la prueba `tests/jit.rs` cubre esto con y sin los stubs.
 
 ### Almacenamiento local de hilo
 
-Los programas de Linux acceden a los datos locales de hilo mediante el segmento `fs`. Windows reserva `fs`/`gs` para su propio uso, así que Elfo lo resuelve por software. Los accesos como `fs:[disp]` o `fs:[reg+disp]` se reescriben para leer la base fs del invitado desde el TEB del hilo (el campo ArbitraryUserPointer), de modo que cada hilo tenga su propio valor. Cuando la instrucción es más corta que los 5 bytes del salto, las instrucciones simples siguientes van también al stub. Lo que queda (un salto en medio, instrucciones de pila) se deja como `int3` y el VEH las emula (`fsemu.rs`, con operaciones ALU enteras en `alu.rs`).
+Los programas de Linux acceden a los datos locales de hilo mediante el segmento `fs`. Con las instrucciones FSGSBASE (procesadores x86-64 desde 2012, habilitadas por Windows 10 en adelante), cada hilo del invitado carga su propia base en el registro FS y los accesos se ejecutan sin cambios. Windows pone el registro a cero al cambiar de hilo: el siguiente acceso falla, porque no hay nada mapeado cerca de la dirección 0, y el VEH restaura la base y repite la instrucción.
+
+Sin esas instrucciones, o con `ELFO_NO_FSGSBASE` definida, los accesos como `fs:[disp]` o `fs:[reg+disp]` se reescriben para leer la base desde el TEB del hilo (el campo ArbitraryUserPointer). Cuando la instrucción es más corta que los 5 bytes del salto, las instrucciones simples siguientes van también al stub. Lo que queda (un salto en medio, instrucciones de pila) se deja como `int3` y el VEH lo emula (`fsemu.rs`, con operaciones ALU enteras en `alu.rs`).
 
 ## Modelo de memoria
 
