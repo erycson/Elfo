@@ -485,9 +485,20 @@ fn apply_layer_with(
     content: &dyn Fn(usize) -> Cow<'static, [u8]>,
     map: &mut BTreeMap<String, Node>,
 ) -> Result<(), String> {
+    // Only the keys under `c` are visited: an image has tens of thousands of entries, and each
+    // file asks this. '0' is the character after '/'.
+    let remove_below = |map: &mut BTreeMap<String, Node>, c: &str| {
+        let below: Vec<String> = map
+            .range(format!("{c}/")..format!("{c}0"))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in below {
+            map.remove(&k);
+        }
+    };
     let remove_under = |map: &mut BTreeMap<String, Node>, c: &str| {
-        let prefix = format!("{c}/");
-        map.retain(|k, _| k != c && !k.starts_with(&prefix));
+        map.remove(c);
+        remove_below(map, c);
     };
     for (k, i) in items.iter().enumerate() {
         let Some(path) = normalize(&i.path)? else {
@@ -495,8 +506,7 @@ fn apply_layer_with(
         };
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", &path));
         if name == ".wh..wh..opq" {
-            let prefix = format!("{parent}/");
-            map.retain(|k, _| !k.starts_with(&prefix));
+            remove_below(map, parent);
             continue;
         }
         if let Some(target) = name.strip_prefix(".wh.") {
