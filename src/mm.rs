@@ -1399,6 +1399,38 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, destination: u64
     r.map_or_else(|e| e, |a| a as i64)
 }
 
+/// mincore: whether each page of the range is in memory. Every mapped page is answered as
+/// resident (Windows' own paging is not looked at); a hole in the range is ENOMEM, which is how
+/// programs such as Mesa probe a pointer.
+pub fn mincore(addr: u64, len: u64, out: u64) -> i64 {
+    if !addr.is_multiple_of(PAGE) {
+        return -EINVAL;
+    }
+    let Some(end) = len
+        .checked_next_multiple_of(PAGE)
+        .and_then(|l| addr.checked_add(l))
+    else {
+        return -ENOMEM;
+    };
+    for (i, page) in (addr..end).step_by(PAGE as usize).enumerate() {
+        let known = state(|st| {
+            st.vmas
+                .range(..=page)
+                .next_back()
+                .is_some_and(|(_, v)| v.end > page)
+        });
+        if !known && !mapped(page) {
+            return -ENOMEM;
+        }
+        if out == 0 {
+            return -EFAULT;
+        }
+        // SAFETY: the guest's vector, one byte per page.
+        unsafe { crate::mem::write(out + i as u64, 1, 1) };
+    }
+    0
+}
+
 /// msync: writes to the file the range of the shared disk views.
 pub fn msync(addr: u64, len: u64) -> i64 {
     let end = addr.saturating_add(align_up(len, PAGE));

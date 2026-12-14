@@ -89,6 +89,7 @@ const SYS_MADVISE: u64 = 28;
 const SYS_FALLOCATE: u64 = 285;
 const SYS_PWRITE64: u64 = 18;
 const SYS_MSYNC: u64 = 26;
+const SYS_MINCORE: u64 = 27;
 const SYS_DUP: u64 = 32;
 const SYS_GETRANDOM: u64 = 318;
 const SYS_GETTID: u64 = 186;
@@ -201,6 +202,12 @@ const SYS_SETPRIORITY: u64 = 141;
 const SYS_SYNC: u64 = 162;
 const SYS_NANOSLEEP: u64 = 35;
 const SYS_SCHED_YIELD: u64 = 24;
+const SYS_SCHED_SETPARAM: u64 = 142;
+const SYS_SCHED_GETPARAM: u64 = 143;
+const SYS_SCHED_SETSCHEDULER: u64 = 144;
+const SYS_SCHED_GETSCHEDULER: u64 = 145;
+const SYS_SCHED_GET_PRIORITY_MAX: u64 = 146;
+const SYS_SCHED_GET_PRIORITY_MIN: u64 = 147;
 const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_SCHED_SETAFFINITY: u64 = 203;
 const SYS_GETCPU: u64 = 309;
@@ -506,6 +513,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_READLINKAT => fs::readlinkat(a[0], a[1], a[2], a[3]),
         SYS_MUNMAP => threads::munmap(a[0], a[1]),
         SYS_MSYNC => mm::msync(a[0], a[1]),
+        SYS_MINCORE => mm::mincore(a[0], a[1], a[2]),
         SYS_MADVISE => mm::madvise(a[0], a[1], a[2]),
         SYS_FALLOCATE => crate::files::fallocate(a[0], a[1], a[2], a[3]),
         SYS_PREAD64 => fs::pread64(a[0], a[1], a[2], a[3]),
@@ -596,6 +604,13 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SCHED_GETAFFINITY => info::sched_getaffinity(a[0], a[1], a[2]),
         SYS_SCHED_SETAFFINITY => info::sched_setaffinity(a[0], a[1], a[2]),
         SYS_GETCPU => info::getcpu(a[0], a[1]),
+        SYS_SCHED_SETPARAM => info::sched_setscheduler(a[0], None, a[1]),
+        SYS_SCHED_GETPARAM => info::sched_getparam(a[0], a[1]),
+        SYS_SCHED_SETSCHEDULER => info::sched_setscheduler(a[0], Some(a[1]), a[2]),
+        SYS_SCHED_GETSCHEDULER => info::sched_getscheduler(a[0]),
+        SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => {
+            info::sched_priority_limit(a[0], nr == SYS_SCHED_GET_PRIORITY_MAX)
+        }
         SYS_GETPRIORITY => info::getpriority(a[0], a[1]),
         SYS_SETPRIORITY => info::setpriority(a[0], a[1], a[2]),
         SYS_NANOSLEEP => info::nanosleep(a[0], a[1]),

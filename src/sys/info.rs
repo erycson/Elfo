@@ -1,11 +1,13 @@
 //! System information and control: statfs, sysinfo, CPUs, priority, waiting and identity.
 
-use super::errno::{EFAULT, EINTR, EINVAL, ENOENT, ESRCH};
+use super::errno::{EFAULT, EINTR, EINVAL, ENOENT, EPERM, ESRCH};
 use super::fs::guest_path;
 use super::proc::getpid;
 use crate::files::{self, ops};
 use crate::mem;
 use crate::tree;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
@@ -17,7 +19,7 @@ use windows_sys::Win32::System::SystemInformation::{
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
     GetCurrentProcessorNumber, GetCurrentThread, GetProcessAffinityMask, GetProcessTimes,
-    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+    GetThreadId, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass,
     SetThreadAffinityMask,
 };
 
@@ -206,6 +208,76 @@ pub fn getcpu(cpu: u64, node: u64) -> i64 {
         unsafe { mem::write(node, 4, 0) };
     }
     0
+}
+
+/// The policy (SCHED_OTHER, BATCH or IDLE) asked for each thread; Windows has no equivalent, and
+/// the priority of the thread does not change.
+static POLICIES: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+const SCHED_FIFO: u64 = 1;
+const SCHED_RR: u64 = 2;
+
+fn thread_key(pid: u64) -> Option<u64> {
+    // SAFETY: a handle of a thread of this process, or the pseudo-handle.
+    affinity_thread(pid).map(|h| u64::from(unsafe { GetThreadId(h) }))
+}
+
+/// `sched_setscheduler` (and `sched_setparam`, with no policy): the real-time ones need
+/// CAP_SYS_NICE, which a container does not have.
+pub fn sched_setscheduler(pid: u64, policy: Option<u64>, param: u64) -> i64 {
+    const RESET_ON_FORK: u64 = 0x4000_0000;
+    if param == 0 || pid > i32::MAX as u64 {
+        return -EINVAL;
+    }
+    let Some(key) = thread_key(pid) else {
+        return -ESRCH;
+    };
+    // SAFETY: the guest's `struct sched_param`, one int.
+    let priority = unsafe { mem::read(param, 4) };
+    let policy = policy.map(|p| p & !RESET_ON_FORK);
+    match policy {
+        Some(SCHED_FIFO | SCHED_RR) if (1..=99).contains(&priority) => -EPERM,
+        Some(0 | 3 | 5) | None if priority == 0 => {
+            if let Some(p) = policy {
+                POLICIES.lock().expect("sched").insert(key, p as u32);
+            }
+            0
+        }
+        _ => -EINVAL,
+    }
+}
+
+pub fn sched_getscheduler(pid: u64) -> i64 {
+    let Some(key) = thread_key(pid) else {
+        return -ESRCH;
+    };
+    i64::from(*POLICIES.lock().expect("sched").get(&key).unwrap_or(&0))
+}
+
+pub fn sched_getparam(pid: u64, param: u64) -> i64 {
+    if param == 0 {
+        return -EINVAL;
+    }
+    if thread_key(pid).is_none() {
+        return -ESRCH;
+    }
+    // SAFETY: the guest's `struct sched_param`, one int.
+    unsafe { mem::write(param, 4, 0) };
+    0
+}
+
+/// `sched_get_priority_max` and `_min`.
+pub fn sched_priority_limit(policy: u64, max: bool) -> i64 {
+    match policy {
+        SCHED_FIFO | SCHED_RR => {
+            if max {
+                99
+            } else {
+                1
+            }
+        }
+        0 | 3 | 5 | 6 => 0,
+        _ => -EINVAL,
+    }
 }
 
 pub fn sched_setaffinity(pid: u64, size: u64, mask: u64) -> i64 {

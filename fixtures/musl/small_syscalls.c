@@ -6,12 +6,14 @@
 #include <fcntl.h>
 #include <linux/aio_abi.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/prctl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/auxv.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -127,6 +129,19 @@ int main(void) {
     // setfsuid and setfsgid answer the previous id, also when they change nothing.
     check("fsuid", syscall(SYS_setfsuid, 7) == 0 && syscall(SYS_setfsuid, -1) == 7 &&
                        syscall(SYS_setfsuid, 0) == 7 && syscall(SYS_setfsgid, -1) == 0);
+    // The raw calls: musl's wrappers answer ENOSYS by themselves.
+    struct sched_param none = {0}, some = {1};
+    check("sched", syscall(SYS_sched_setscheduler, 0, SCHED_BATCH, &none) == 0 &&
+                       syscall(SYS_sched_getscheduler, 0) == SCHED_BATCH &&
+                       syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &some) == -1 && errno == EPERM &&
+                       syscall(SYS_sched_get_priority_max, SCHED_RR) == 99 &&
+                       syscall(SYS_sched_getparam, 0, &some) == 0 && some.sched_priority == 0 &&
+                       syscall(SYS_sched_setscheduler, 0, SCHED_OTHER, &none) == 0);
+    unsigned char resident = 0;
+    check("mincore", syscall(SYS_mincore, (long)source & ~4095L, 4096, &resident) == 0 && (resident & 1) &&
+                         syscall(SYS_mincore, 0, 4096, &resident) == -1 && errno == ENOMEM);
+    errno = 0;
+    check("auxv", getauxval(AT_SECURE) == 0 && getauxval(AT_EUID) == geteuid() && errno == 0);
     long secs = 0;
     check("time", syscall(SYS_time, &secs) == secs && secs > 1000000000);
     void *head = 0;

@@ -7,6 +7,7 @@ use crate::sites::Sites;
 use crate::{fsemu, process, sys, threads, trace};
 use iced_x86::{Code, Instruction};
 use std::arch::asm;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, RwLock};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS,
@@ -61,6 +62,15 @@ thread_local! {
     static TOLERATE_INVALID_HANDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The process is ending: its handles are closed while other threads may still be waiting on them.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// From here on the exception is ignored in every thread, which would otherwise end the process
+/// with it, and the parent would see it killed.
+pub fn tolerate_invalid_handle_from_now_on() {
+    ENDING.store(true, Ordering::Relaxed);
+}
+
 /// Runs `f` with the "invalid handle" exception (raised after a syscall on a handle another thread
 /// has just closed) ignored: the call then simply returns its error.
 pub fn tolerate_invalid_handle<R>(f: impl FnOnce() -> R) -> R {
@@ -111,7 +121,9 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
             &mut *(*info).ContextRecord,
         )
     };
-    if code == 0xC000_0008 && TOLERATE_INVALID_HANDLE.with(std::cell::Cell::get) {
+    if code == 0xC000_0008
+        && (TOLERATE_INVALID_HANDLE.with(std::cell::Cell::get) || ENDING.load(Ordering::Relaxed))
+    {
         return CONTINUE_EXECUTION;
     }
     if code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR {

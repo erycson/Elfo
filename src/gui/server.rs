@@ -54,8 +54,9 @@ const GLOBALS: [(&str, u32); 8] = [
 
 /// Creates the socket and forks the compositor. The caller is the guest's first process.
 pub fn start() -> Result<(), i64> {
-    for dir in ["/tmp", RUNTIME_DIR] {
-        let _ = files::ops::mkdir(AT_FDCWD, dir, 0o755);
+    // XDG_RUNTIME_DIR is the user's alone, as its specification asks (Qt warns otherwise).
+    for (dir, mode) in [("/tmp", 0o1777), (RUNTIME_DIR, 0o700)] {
+        let _ = files::ops::mkdir(AT_FDCWD, dir, mode);
     }
     let path = format!("{RUNTIME_DIR}/{DISPLAY}");
     let mut address = (AF_UNIX as u16).to_le_bytes().to_vec();
@@ -296,8 +297,10 @@ enum Object {
     Shm,
     Pool(Rc<Mapping>, u64),
     Buffer(Buffer),
-    Seat,
-    Pointer,
+    /// The version the client asked for, which its pointers and keyboards inherit: an event of a
+    /// newer one makes libwayland abort.
+    Seat(u32),
+    Pointer(u32),
     Keyboard,
     Output,
     Subcompositor,
@@ -934,20 +937,20 @@ impl Server {
                 2 => c.delete(id),
                 _ => {}
             },
-            Object::Seat => match op {
+            &mut Object::Seat(version) => match op {
                 0 | 1 => {
                     let new = a.u32();
                     if op == 0 {
-                        c.objects.insert(new, Object::Pointer);
+                        c.objects.insert(new, Object::Pointer(version));
                     } else {
                         c.objects.insert(new, Object::Keyboard);
-                        self.send_keymap(i, new);
+                        self.send_keymap(i, new, version);
                     }
                 }
                 3 => c.delete(id),
                 _ => {}
             },
-            Object::Pointer => match op {
+            Object::Pointer(_) => match op {
                 0 => {
                     let _serial = a.u32();
                     let surface = a.u32();
@@ -1181,7 +1184,7 @@ impl Server {
                 if version >= 2 {
                     drop(c.event(new, 1).string("seat0"));
                 }
-                Object::Seat
+                Object::Seat(version)
             }
             "wl_output" => {
                 let (w, h) = screen;
@@ -1217,7 +1220,7 @@ impl Server {
         c.objects.insert(new, object);
     }
 
-    fn send_keymap(&mut self, i: usize, keyboard: u32) {
+    fn send_keymap(&mut self, i: usize, keyboard: u32, version: u32) {
         let fd = files::memfd("keymap", true, false);
         let Some(c) = self.clients[i].as_mut() else {
             return;
@@ -1235,7 +1238,9 @@ impl Server {
                 .u32(self.keymap.len() as u32 + 1),
         );
         // repeat_info: rate and delay.
-        drop(c.event(keyboard, 5).i32(33).i32(500));
+        if version >= 4 {
+            drop(c.event(keyboard, 5).i32(33).i32(500));
+        }
         // The descriptor goes with the bytes that are queued now.
         self.flush(i);
     }
@@ -1732,7 +1737,9 @@ impl Server {
             .surface(surface)
             .and_then(|s| s.geometry)
             .map_or((0, 0), |g| (g.x, g.y));
-        let pointers = c.of_kind(|o| matches!(o, Object::Pointer));
+        let pointers = c.of_kind(|o| matches!(o, Object::Pointer(_)));
+        // Those that know wl_pointer.frame, which closes each group of events.
+        let framed = c.of_kind(|o| matches!(o, Object::Pointer(5..)));
         let keyboards = c.of_kind(|o| matches!(o, Object::Keyboard));
         match kind {
             E_CONFIGURE => {
@@ -1761,13 +1768,17 @@ impl Server {
                             .fixed(a + origin.0)
                             .fixed(b + origin.1),
                     );
-                    drop(c.event(p, 5));
+                    if framed.contains(&p) {
+                        drop(c.event(p, 5));
+                    }
                 }
             }
             E_LEAVE => {
                 for p in pointers {
                     drop(c.event(p, 1).u32(serial).u32(surface));
-                    drop(c.event(p, 5));
+                    if framed.contains(&p) {
+                        drop(c.event(p, 5));
+                    }
                 }
             }
             E_MOTION => {
@@ -1778,7 +1789,9 @@ impl Server {
                             .fixed(a + origin.0)
                             .fixed(b + origin.1),
                     );
-                    drop(c.event(p, 5));
+                    if framed.contains(&p) {
+                        drop(c.event(p, 5));
+                    }
                 }
             }
             E_BUTTON => {
@@ -1791,14 +1804,18 @@ impl Server {
                             .u32(a as u32)
                             .u32(b as u32),
                     );
-                    drop(c.event(p, 5));
+                    if framed.contains(&p) {
+                        drop(c.event(p, 5));
+                    }
                 }
             }
             E_AXIS => {
                 for p in pointers {
                     // Already in 24.8: 10 units per wheel notch, as other compositors.
                     drop(c.event(p, 4).u32(time).u32(a as u32).i32(b));
-                    drop(c.event(p, 5));
+                    if framed.contains(&p) {
+                        drop(c.event(p, 5));
+                    }
                 }
             }
             E_FOCUS => {

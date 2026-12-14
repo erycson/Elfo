@@ -107,7 +107,7 @@ elfo run --gui minha-imagem meu-programa
 - Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (ponteiro e teclado), `wl_output`, `wl_data_device_manager` (área de transferência), `xdg_wm_base`, `xdg-decoration`.
 - X11: o protocolo principal (janelas, desenho, pixmaps, eventos, seleções), as extensões MIT-SHM, RENDER e BIG-REQUESTS e as tarefas de um gerenciador de janelas, então nenhum outro é necessário. As fontes do núcleo X são desenhadas com a Consolas do Windows. Programas X também têm a área de transferência do Windows.
 - Não suportado: as extensões X XKB, XInput2, RandR, XFIXES, SHAPE e GLX, renderização pela GPU (o desenho é feito em software, na memória compartilhada), som, arrastar e soltar e imagens na área de transferência.
-- Testado com o terminal `foot`, o `xterm`, o `xclock` e o `xeyes` do Alpine e com os programas de teste do próprio Elfo (`fixtures/musl/wayland.c` e `x11.c`), ainda não com toolkits como GTK ou Qt. Não há a extensão SHAPE, então as janelas são retangulares (o `xeyes` aparece com fundo branco).
+- Testado com o terminal `foot`, o `xterm`, o `xclock` e o `xeyes` do Alpine e com os programas de teste do próprio Elfo (`fixtures/musl/wayland.c` e `x11.c`), e com programas GTK 3 (Wayland e X11), GTK 4 e Qt 6 (Wayland). Pelo X11, programas Qt desenham mas não recebem entrada e o GTK 4 não inicia, por falta do XInput2 e do XKB; com Qt, instale o plugin Wayland e defina `QT_QPA_PLATFORM=wayland`. Não há a extensão SHAPE, então as janelas são retangulares (o `xeyes` aparece com fundo branco).
 
 ## Opções globais do Compose
 

@@ -10,6 +10,6 @@ fixtures/alpine/busybox
 /fixtures/alpine-php/*
 !/fixtures/alpine-php/fetch.py
 # X11 programs: downloaded by fetch.py
-/fixtures/alpine-x11/root/
+/fixtures/alpine-x11/root*/
 /docs/_site
 __pycache__/

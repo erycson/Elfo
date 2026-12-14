@@ -206,6 +206,11 @@ pub fn poll(watches: &[Watch], how_much: Duration) -> Option<u32> {
 /// Sleeps up to `how_much`, ending early on a signal, when one of `bells` rings or when a
 /// watched socket has something. True in the last case.
 pub fn wait(watches: &[Watch], bells: &[HANDLE], how_much: Duration) -> bool {
+    // Another thread may close a watched socket or pipe at any moment, as Linux allows.
+    crate::veh::tolerate_invalid_handle(|| watch(watches, bells, how_much))
+}
+
+fn watch(watches: &[Watch], bells: &[HANDLE], how_much: Duration) -> bool {
     if watches.is_empty() {
         signals::sleep_or(how_much, bells);
         return false;

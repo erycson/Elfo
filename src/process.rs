@@ -618,6 +618,7 @@ impl Console {
 
 /// Ends the process with the Windows exit code already built.
 fn end(code: u32) -> ! {
+    crate::veh::tolerate_invalid_handle_from_now_on();
     if !CLONED.load(Ordering::Relaxed) {
         crate::tty::restore();
     }

@@ -6,7 +6,10 @@ use crate::elf::{self, Elf, PF_R, PF_W, PF_X};
 use crate::exec::Program;
 use crate::image::Image;
 use crate::procfs;
-use crate::stack::{self, AT_BASE, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM};
+use crate::stack::{
+    self, AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_GID, AT_PAGESZ, AT_PHDR, AT_PHENT,
+    AT_PHNUM, AT_SECURE, AT_UID,
+};
 use crate::{elf_image, exec, files, fsemu, mm, process, rewrite, signals, threads, trace, veh};
 use std::convert::Infallible;
 use std::env;
@@ -541,7 +544,10 @@ fn record_image(elf: &Elf, base: u64, name: &str) {
     }
 }
 
-fn auxv(elf: &Elf, base: u64, main_entry: u64, interp_base: u64) -> [(u64, u64); 6] {
+fn auxv(elf: &Elf, base: u64, main_entry: u64, interp_base: u64) -> [(u64, u64); 12] {
+    // Without the ids musl takes every program for a set-uid one, and its dynamic loader then
+    // ignores LD_LIBRARY_PATH and LD_PRELOAD.
+    let [uid, euid, _, gid, egid, _] = crate::cred::ids();
     [
         (AT_PHDR, base + elf.phdr_vaddr),
         (AT_PHENT, PHENT),
@@ -549,6 +555,12 @@ fn auxv(elf: &Elf, base: u64, main_entry: u64, interp_base: u64) -> [(u64, u64);
         (AT_PAGESZ, PAGE_SIZE),
         (AT_ENTRY, main_entry),
         (AT_BASE, interp_base),
+        (AT_UID, uid.into()),
+        (AT_EUID, euid.into()),
+        (AT_GID, gid.into()),
+        (AT_EGID, egid.into()),
+        (AT_CLKTCK, 100),
+        (AT_SECURE, 0),
     ]
 }
 

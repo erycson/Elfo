@@ -107,7 +107,7 @@ elfo run --gui my-image my-program
 - Protocols: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (pointer and keyboard), `wl_output`, `wl_data_device_manager` (clipboard), `xdg_wm_base`, `xdg-decoration`.
 - X11: the core protocol (windows, drawing, pixmaps, events, selections), the MIT-SHM, RENDER and BIG-REQUESTS extensions, and the duties of a window manager, so no other one is needed. Core fonts are drawn with the Consolas of Windows. X programs have the clipboard of Windows too.
 - Not supported: the X extensions XKB, XInput2, RandR, XFIXES, SHAPE and GLX, GPU rendering (drawing is done in software, in shared memory), sound, drag and drop, and images in the clipboard.
-- Tested with the `foot` terminal, `xterm`, `xclock` and `xeyes` of Alpine and with Elfo's own test programs (`fixtures/musl/wayland.c` and `x11.c`), not yet with toolkits such as GTK or Qt. There is no SHAPE extension, so windows are rectangles (`xeyes` shows a white background).
+- Tested with the `foot` terminal, `xterm`, `xclock` and `xeyes` of Alpine and with Elfo's own test programs (`fixtures/musl/wayland.c` and `x11.c`), and with GTK 3 (Wayland and X11), GTK 4 and Qt 6 (Wayland) programs. Over X11, Qt programs draw but receive no input and GTK 4 does not start, for lack of XInput2 and XKB; with Qt, install the Wayland plugin and set `QT_QPA_PLATFORM=wayland`. There is no SHAPE extension, so windows are rectangles (`xeyes` shows a white background).
 
 ## Compose global options
 
