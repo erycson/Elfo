@@ -517,10 +517,25 @@ fn link_free(t: &Table, guest: &str, follow: bool) -> bool {
         // which only the walk sorts out).
         Some((v, rest)) => {
             let above = v.guest.rsplit_once('/').map_or("", |(d, _)| d);
-            volume_of(above).is_none() && ask(&t.root, above, true) && ask(&v.host, &rest, follow)
+            volume_of(above).is_none()
+                && ram_link_free(t, above).unwrap_or_else(|| ask(&t.root, above, true))
+                && ask(&v.host, &rest, follow)
         }
         None => ask(&t.root, &clean, follow),
     }
+}
+
+/// Whether no name of the directory `dir` of the RAM layer is a link. `None`: the layer is not in
+/// RAM there, and only the disk can tell.
+fn ram_link_free(t: &Table, dir: &str) -> Option<bool> {
+    let ends = dir.match_indices('/').map(|(i, _)| i).chain([dir.len()]);
+    for end in ends.filter(|&end| end != 0) {
+        let key = ram_key(t, &dir[..end])?;
+        if matches!(t.ram.get(&key), Some(RamEntry::Link(..))) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// `dest` plus the names of `rel` (from an archive or an image), as they go to the host disk:
