@@ -142,7 +142,7 @@ pub fn register(image: &str, restart: &str) {
     unsafe { std::env::set_var(VAR_ID, id.to_string()) };
     let _ = std::fs::create_dir_all(dir());
     // Windows reuses process ids: a `stop` or health left by an earlier holder is not ours.
-    for kind in ["ctl", "health"] {
+    for kind in ["ctl", "health", "up"] {
         let _ = std::fs::remove_file(ctl_dir().join(format!("elfo-{kind}-{id}")));
     }
     let mut f = Fields::new();
@@ -482,6 +482,18 @@ pub fn write_health(status: &str, streak: u32, last_exit: i32) {
     f.insert("failing_streak".into(), streak.to_string());
     f.insert("last_exit".into(), last_exit.to_string());
     write_fields(&path, &f);
+}
+
+/// Written by the container once its program is in place: from here on the other containers that
+/// share a namespace with it find its first process.
+pub fn mark_up() {
+    if let Some(id) = current_id() {
+        let _ = std::fs::write(ctl_dir().join(format!("elfo-up-{id}")), "1");
+    }
+}
+
+pub fn is_up(id: u32) -> bool {
+    get(id, "ctl_dir").is_some_and(|d| PathBuf::from(d).join(format!("elfo-up-{id}")).is_file())
 }
 
 /// The signal the `stop` command left in the control file (a number); consumed here.

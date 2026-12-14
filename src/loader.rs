@@ -289,6 +289,7 @@ fn part_final(program: Program) -> Result<Infallible, String> {
     }
     veh::install();
     let (entry, sp) = install(program)?;
+    crate::status::mark_up();
     crate::health::start();
     // SAFETY: entry and sp belong to the freshly mapped image and stack; the VEH is already installed.
     unsafe { enter(entry, sp) }

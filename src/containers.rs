@@ -454,10 +454,12 @@ pub fn start(name: &str, hide_console: bool) -> Result<Child, String> {
     write(dir(name).join("state"), &st);
     not_inheritable();
     let mut child = c.spawn().map_err(|e| format!("{name}: {e}"))?;
-    // Back only when it shows as running (or is already over), so that `wait`, `exec` and `stop`
-    // right after `run -d` find it.
+    // Back only when its program is in place (or it is already over, or being restarted), as
+    // `docker run -d` does: `wait`, `exec`, `stop` and a container joining it find it.
     let begin = std::time::Instant::now();
-    while running(name).is_none()
+    let up =
+        || running(name).is_some_and(|p| status::is_up(p) || status::get(p, "restarted").is_some());
+    while !up()
         && !read(name).contains_key("finished")
         && matches!(child.try_wait(), Ok(None))
         && begin.elapsed() < std::time::Duration::from_secs(30)

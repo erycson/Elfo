@@ -167,6 +167,9 @@ pub fn supervise(args: &[String], policy: Restart) -> i32 {
             wait = Duration::from_millis(100);
         }
         eprintln!("[loader] container exited with {code}; restarting");
+        if let Some(i) = id {
+            crate::status::set(i, "restarted", "1");
+        }
         std::thread::sleep(wait);
         wait = (wait * 2).min(Duration::from_secs(60));
         times += 1;
