@@ -125,6 +125,7 @@ fn built(code: &[u8], ip0: u64, origin: Option<Origin>) -> (Arc<Scan>, bool) {
             let (scan, found) = scan_records(code, ip0);
             if let Some(o) = origin {
                 scans::put(o, code.len(), &found);
+                crate::hostfs::scanned(o[0], code.len() as u64);
             }
             scan
         }
@@ -148,6 +149,19 @@ fn scan_records(code: &[u8], ip0: u64) -> (Scan, Vec<Found>) {
         return (restore(code, ip0, &found), found);
     }
     let out = disassemble(code, ip0);
+    let found = found_in(&out, ip0);
+    scans::put(hash, code.len(), &found);
+    (out, found)
+}
+
+/// What a scan of `code` finds, without looking in or adding to any cache.
+pub fn records(code: &[u8]) -> Vec<Found> {
+    // Offsets alone are kept: where the code would be loaded does not change them.
+    const AT: u64 = 0x1_0000_0000;
+    found_in(&disassemble(code, AT), AT)
+}
+
+fn found_in(out: &Scan, ip0: u64) -> Vec<Found> {
     let offset = |ip: u64| (ip - ip0) as u32;
     let mut found: Vec<Found> = out
         .traps
@@ -162,8 +176,7 @@ fn scan_records(code: &[u8], ip0: u64) -> (Scan, Vec<Found>) {
         }))
         .collect();
     found.sort_unstable_by_key(|f| f.at);
-    scans::put(hash, code.len(), &found);
-    (out, found)
+    found
 }
 
 /// The same [`Scan`] from the positions alone: one instruction decoded per record.

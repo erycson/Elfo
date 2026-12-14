@@ -381,6 +381,7 @@ pub fn rmi(args: &[String]) -> i32 {
             let _ = fs::remove_file(meta_path(t));
             let _ = fs::remove_file(p.with_extension("name"));
             let _ = fs::remove_file(p.with_extension("flat"));
+            let _ = fs::remove_file(p.with_extension("scans"));
             if let Err(e) = fs::remove_file(&p) {
                 code = fail(format!("{}: {e}", p.display()));
                 continue;
@@ -805,6 +806,7 @@ pub fn prune(args: &[String]) -> i32 {
             let _ = fs::remove_file(meta_path(&n));
             let _ = fs::remove_file(p.with_extension("name"));
             let _ = fs::remove_file(p.with_extension("flat"));
+            let _ = fs::remove_file(p.with_extension("scans"));
             if fs::remove_file(&p).is_ok() {
                 println!("Untagged: {n}");
                 if siblings == 1 {

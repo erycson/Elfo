@@ -22,6 +22,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Win32::Foundation::{
@@ -55,6 +56,7 @@ const OP_INFO: u8 = 12;
 const OP_NEW_CHANNEL: u8 = 13;
 const OP_SOCKET: u8 = 14;
 const OP_GUI: u8 = 15;
+const OP_SCANNED: u8 = 16;
 
 // ───────────────────────────── guest side ─────────────────────────────
 
@@ -217,6 +219,17 @@ pub fn socket_outside(at: &[u8], udp: bool, v6only: bool) -> io::Result<usize> {
     }
     let r = call(&m)?;
     Ok(Reader::new(&r).u64() as usize)
+}
+
+/// Says that the code at `at` of the image had to be disassembled, for the loader outside to keep
+/// what is there ([`crate::scans::stored`]).
+pub fn scanned(at: u64, len: u64) {
+    if remote() {
+        let mut m = Msg::new(OP_SCANNED);
+        m.u64(at);
+        m.u64(len);
+        let _ = call(&m);
+    }
 }
 
 /// A request of the compositor to the window server (see [`crate::gui::host`]).
@@ -815,6 +828,9 @@ fn frame_le(f: &mut File) -> io::Result<Vec<u8>> {
 // ───────────────────────────── broker (parent side) ─────────────────────────────
 
 /// What the broker lets the guest touch and who the guest is.
+/// Where the image places a guest names are sent, shared by the brokers of its processes.
+type ScansTo = Arc<Mutex<Option<Sender<(u64, u64)>>>>;
+
 pub struct Broker {
     roots: Vec<String>,
     /// The roots (and the volumes folder) by their names inside their volumes.
@@ -829,6 +845,8 @@ pub struct Broker {
     container: Option<String>,
     /// Anonymous volumes (`volumes\<64 hex>`) the container may touch, as `(folder key, noted)`.
     anon: (String, std::sync::Mutex<std::collections::HashSet<String>>),
+    /// Where the places of the image the guest disassembled go.
+    scans: ScansTo,
 }
 
 /// `\?\D:\a\b` in lowercase, without the prefix, for comparing paths.
@@ -899,6 +917,7 @@ impl Broker {
             roots,
             known,
             job: AtomicUsize::new(0),
+            scans: Arc::default(),
             ports,
             grants,
             container,
@@ -1124,6 +1143,11 @@ impl Broker {
         }
     }
 
+    /// Sends where the guest disassembled the image to `to`, until called with `None`.
+    pub fn scans_to(&self, to: Option<Sender<(u64, u64)>>) {
+        *self.scans.lock().expect("scans") = to;
+    }
+
     /// Starts serving a channel. `proc` is the guest, if it is already known who it is.
     pub fn serve(self: &Arc<Broker>, req: File, rep: File, proc: Option<HANDLE>) {
         let b = self.clone();
@@ -1344,6 +1368,7 @@ impl Broker {
                     grants: self.grants.clone(),
                     container: self.container.clone(),
                     anon: (self.anon.0.clone(), Default::default()),
+                    scans: self.scans.clone(),
                     job: AtomicUsize::new(self.job.load(Ordering::Acquire)),
                 });
                 broker.serve(req_r, rep_w, None);
@@ -1370,6 +1395,12 @@ impl Broker {
                 // SAFETY: the guest has its own handle now; this one is ours to close.
                 unsafe { windows_sys::Win32::Networking::WinSock::closesocket(s) };
                 r.u64(h? as usize as u64);
+            }
+            OP_SCANNED => {
+                let at = (l.u64(), l.u64());
+                if let Some(to) = self.scans.lock().expect("scans").as_ref() {
+                    let _ = to.send(at);
+                }
             }
             OP_GUI => {
                 let give = |h: HANDLE| duplicate_for(h, target);

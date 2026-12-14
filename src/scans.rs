@@ -4,6 +4,8 @@
 
 use crate::ram::common::{self, Vector};
 
+pub mod stored;
+
 /// One instruction that needs attention, as offsets into the scanned bytes.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -72,6 +74,9 @@ fn entries() -> &'static mut Vector {
 
 /// What an earlier scan of the same bytes found.
 pub fn get(hash: [u64; 2], len: usize) -> Option<Vec<Found>> {
+    if let Some(found) = stored::find(hash, len) {
+        return Some(found);
+    }
     let _t = common::lock();
     // SAFETY: vector of Entry.
     let e = *unsafe { entries().slice::<Entry>() }

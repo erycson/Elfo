@@ -66,6 +66,8 @@ pub const VAR_CHILD: &str = "ELFO_SANDBOX_CHILD";
 const VAR_CHANNEL: &str = "ELFO_CHANNEL";
 /// In the AppContainer child: `image,size,package,size` (section handles in hex).
 const VAR_PACKAGE: &str = "ELFO_PACKAGE";
+/// The section with what is known of the image's code ([`crate::scans::stored`]).
+const VAR_SCANS: &str = "ELFO_SCANS";
 
 /// Variables with the limits requested by an image's manifest.
 pub const VAR_MEMORY: &str = "ELFO_LIMIT_MEMORY";
@@ -169,6 +171,12 @@ pub fn run_appcontainer(
     let sec_img = file_section(&file, size_img)?;
     let json = e.to_json();
     let sec_pkt = section_with(json.as_bytes())?;
+    let store = crate::scans::stored::Store::open(&image, &file);
+    let known = store.as_ref().map(|s| s.bytes()).unwrap_or_default();
+    let sec_scans = match known.len() {
+        0 => None,
+        n => Some((section_with(&known)?, n)),
+    };
 
     let sid = profile_appcontainer()?;
     let folder = profile_folder(sid)?;
@@ -206,7 +214,7 @@ pub fn run_appcontainer(
     let hex = |h: HANDLE| format!("{:x}", h as usize);
     let h_req = req_w.as_raw_handle() as HANDLE;
     let h_rep = rep_r.as_raw_handle() as HANDLE;
-    let extra = [
+    let mut extra = vec![
         (
             VAR_CHANNEL.to_string(),
             format!("{},{},{}", hex(h_req), hex(h_rep), folder.display()),
@@ -233,20 +241,39 @@ pub fn run_appcontainer(
         ),
         ("TMP".to_string(), temp.display().to_string()),
     ];
+    let mut inherit = vec![h_req, h_rep, sec_img, sec_pkt];
+    if let Some((h, n)) = sec_scans {
+        extra.push((VAR_SCANS.to_string(), format!("{},{n:x}", hex(h))));
+        inherit.push(h);
+    }
+    // Disassembles what the container had to, for the next ones.
+    let keeper = store.map(|s| {
+        let (to, asked) = std::sync::mpsc::channel();
+        broker.scans_to(Some(to));
+        std::thread::spawn(move || s.keep(&asked))
+    });
+    let serving = broker.clone();
     let args = child_args();
     let l = Launch {
         line: command_line(&exe, &args),
         environment: environment_block(&extra),
         cwd: Some(utf16(&exec.to_string_lossy())),
         sid: Some(sid),
-        inherit: vec![h_req, h_rep, sec_img, sec_pkt],
+        inherit,
         broker: Some((broker, req_r, rep_w)),
     };
     let r = create_and_wait(l);
+    serving.scans_to(None);
+    if let Some(keeper) = keeper {
+        let _ = keeper.join();
+    }
     // SAFETY: handles created above; the child has already exited.
     unsafe {
         CloseHandle(sec_img);
         CloseHandle(sec_pkt);
+        if let Some((h, _)) = sec_scans {
+            CloseHandle(h);
+        }
         FreeSid(sid);
     }
     drop((req_w, rep_r));
@@ -981,6 +1008,11 @@ pub fn start_child_ac() -> Result<Option<(Input, &'static [u8])>, String> {
     let h = hex(h_img)? as HANDLE;
     crate::section::keep_image(bytes_img.as_ptr() as u64, bytes_img.len() as u64, h);
     let json = map(hex(h_pkt)?, hex(t_pkt)?)?;
+    if let Ok(known) = env::var(VAR_SCANS)
+        && let Some((h, n)) = known.split_once(',')
+    {
+        crate::scans::stored::preload(map(hex(h)?, hex(n)?)?, bytes_img.len() as u64);
+    }
     let e = Input::from_json(&String::from_utf8_lossy(json))?;
     Ok(Some((e, bytes_img)))
 }

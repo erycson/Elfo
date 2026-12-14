@@ -57,6 +57,10 @@ Definir `ELFO_NO_TRAMP` (com qualquer valor) desativa os stubs de salto, o que �
 
 Somente bytes em limites de instrução são alterados. O código é reescrito uma vez e depois tornado somente leitura e execução (W^X). Uma biblioteca da imagem mapeada com permissão de execução é uma visão copy-on-write da própria imagem: só as páginas com `syscall` ficam privadas, o restante é compartilhado por todos os processos que a executam e não ocupa memória até ser executado. O demais código executável é uma cópia privada. Regiões que o programa mapeia como leitura-escrita-execução são tratadas página por página.
 
+O que a desmontagem encontra numa imagem do repositório local fica guardado ao lado dela (`<imagem>.scans`), então os contêineres seguintes da imagem não desmontam o mesmo código de novo (cerca de 0,2 s de uma subida do PostgreSQL, 0,3 s de uma do MySQL). O contêiner só informa em que ponto da imagem precisou olhar: o loader fora do sandbox lê esses bytes da própria imagem e grava o arquivo, então um contêiner não consegue mudar o que outro faz com o próprio código. O arquivo é refeito quando a imagem ou o Elfo mudam, e o `rmi` o remove.
+
+O que a desmontagem encontra no código mapeado de uma imagem do repositório local fica guardado ao lado dela (`<imagem>.scans`), então os contêineres seguintes da imagem não desmontam as mesmas bibliotecas de novo (cerca de 0,16 s de uma subida do PostgreSQL, 0,3 s de uma do MySQL). O contêiner só informa em que ponto da imagem precisou olhar: o loader fora do sandbox lê esses bytes da própria imagem e grava o arquivo, então um contêiner não consegue mudar o que outro faz com o próprio código. O arquivo é refeito quando a imagem ou o Elfo mudam, e o `rmi` o remove.
+
 !!! note "Limite"
     Saltos indiretos não são verificados. Código gerado (JIT) é reescrito quando o programa torna a região executável; o teste `tests/jit.rs` cobre isso com e sem os stubs.
 

@@ -57,6 +57,10 @@ Setting `ELFO_NO_TRAMP` (any value) disables the jump stubs, which is useful to 
 
 Only bytes on instruction boundaries are changed. Code is rewritten once and then made read-execute (W^X). A library of the image mapped with execute permission is a copy-on-write view of the image itself: only the pages with a `syscall` become private, the rest is shared by every process that runs it and stays out of memory until executed. The other executable code is a private copy. Regions that the program maps read-write-execute are handled page by page.
 
+What the disassembly found in an image of the store is kept next to it (`<image>.scans`), so later containers of the image do not disassemble the same code again (about 0.2 s of a PostgreSQL start, 0.3 s of a MySQL one). A container only says where in the image it had to look: the loader outside the sandbox reads those bytes from the image itself and writes the file, so a container cannot change what another one does to its code. The file is made again when the image or Elfo changes, and `rmi` removes it.
+
+What the disassembly found in code mapped from an image of the local store is kept next to the image (`<image>.scans`), so later containers of it do not disassemble the same libraries again (about 0.16 s of a PostgreSQL start, 0.3 s of a MySQL one). A container only says where in the image it had to look: the loader outside the sandbox reads those bytes from the image itself and writes the file, so a container cannot change what another one does to its code. The file is made again when the image or Elfo changes, and `rmi` removes it.
+
 !!! note "Limit"
     Indirect jumps are not checked. Generated code (JIT) is rewritten when the program makes the region executable; the test `tests/jit.rs` covers this with and without the stubs.
 

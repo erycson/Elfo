@@ -57,6 +57,10 @@ Definir `ELFO_NO_TRAMP` (con cualquier valor) desactiva los stubs de salto, lo q
 
 Solo se modifican los bytes en límites de instrucción. El código se reescribe una vez y luego se marca como lectura-ejecución (W^X). Una biblioteca de la imagen mapeada con permiso de ejecución es una vista copy-on-write de la propia imagen: solo las páginas con `syscall` pasan a ser privadas, el resto lo comparten todos los procesos que la ejecutan y no ocupa memoria hasta que se ejecuta. El resto del código ejecutable es una copia privada. Las regiones que el programa mapea como lectura-escritura-ejecución se tratan página por página.
 
+Lo que el desensamblado encuentra en una imagen del repositorio local se guarda junto a ella (`<imagen>.scans`), así que los siguientes contenedores de la imagen no vuelven a desensamblar el mismo código (unos 0,2 s de un arranque de PostgreSQL, 0,3 s de uno de MySQL). El contenedor solo indica en qué punto de la imagen tuvo que mirar: el loader fuera del sandbox lee esos bytes de la propia imagen y escribe el archivo, de modo que un contenedor no puede cambiar lo que otro hace con su código. El archivo se vuelve a crear cuando cambia la imagen o Elfo, y `rmi` lo elimina.
+
+Lo que el desensamblado encuentra en el código mapeado de una imagen del repositorio local se guarda junto a ella (`<imagen>.scans`), así que los siguientes contenedores de la imagen no vuelven a desensamblar las mismas bibliotecas (unos 0,16 s de un arranque de PostgreSQL, 0,3 s de uno de MySQL). El contenedor solo indica en qué punto de la imagen tuvo que mirar: el loader fuera del sandbox lee esos bytes de la propia imagen y escribe el archivo, de modo que un contenedor no puede cambiar lo que otro hace con su código. El archivo se vuelve a crear cuando cambia la imagen o Elfo, y `rmi` lo elimina.
+
 !!! note "Límite"
     Los saltos indirectos no se verifican. El código generado (JIT) se reescribe cuando el programa hace ejecutable la región; la prueba `tests/jit.rs` cubre esto con y sin los stubs.
 
