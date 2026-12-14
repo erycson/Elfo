@@ -38,11 +38,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 /// Descriptor table size: the `RLIMIT_NOFILE` soft limit (ulimits), at most this many.
 fn max_fds() -> usize {
@@ -2233,8 +2236,44 @@ fn truncate_fd(fd: u64, len: u64) -> i64 {
     .unwrap_or_else(|e| e)
 }
 
-/// fsync/fdatasync.
-pub fn fsync(fd: u64) -> i64 {
+/// `FLUSH_FLAGS_FILE_DATA_SYNC_ONLY`: the data and the metadata needed to read it back, then the
+/// drive's cache. What `fdatasync` promises.
+const FLUSH_DATA_ONLY: u32 = 4;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtFlushBuffersFileEx(
+        file: HANDLE,
+        flags: u32,
+        parameters: *mut std::ffi::c_void,
+        size: u32,
+        io: *mut IO_STATUS_BLOCK,
+    ) -> i32;
+}
+
+fn flush(f: &File, data_only: bool) -> io::Result<()> {
+    if data_only {
+        // SAFETY: open file; the status block lives during the call, which is synchronous.
+        let status = unsafe {
+            let mut done: IO_STATUS_BLOCK = std::mem::zeroed();
+            NtFlushBuffersFileEx(
+                f.as_raw_handle() as HANDLE,
+                FLUSH_DATA_ONLY,
+                std::ptr::null_mut(),
+                0,
+                &mut done,
+            )
+        };
+        // Only NTFS has it: anything else takes the full flush.
+        if status == 0 {
+            return Ok(());
+        }
+    }
+    f.sync_all()
+}
+
+/// fsync and, with `data_only`, fdatasync.
+pub fn fsync(fd: u64, data_only: bool) -> i64 {
     // A new file still only in RAM: fsync is the request to write it out.
     if let Err(e) = overlay::ensure(fd) {
         return e;
@@ -2247,7 +2286,7 @@ pub fn fsync(fd: u64) -> i64 {
             ..
         } => match cache_drain(name) {
             Err(e) => e,
-            Ok(()) => f.sync_all().map_or_else(|e| io_errno(&e), |()| 0),
+            Ok(()) => flush(f, data_only).map_or_else(|e| io_errno(&e), |()| 0),
         },
         // Without write access Windows does not flush; what there is to write went out through another
         // descriptor. RAM and devices have nothing to persist.

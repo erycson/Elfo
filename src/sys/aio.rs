@@ -158,7 +158,7 @@ fn run(id: u64, iocb: u64) -> Result<(), i64> {
         PWRITE => transfer(fd, buf, len, off, true),
         PREADV => vector(fd, buf, len, off, false),
         PWRITEV => vector(fd, buf, len, off, true),
-        FSYNC | FDSYNC => crate::files::fsync(fd),
+        FSYNC | FDSYNC => crate::files::fsync(fd, op == FDSYNC),
         NOOP => 0,
         _ => return Err(-EINVAL),
     };

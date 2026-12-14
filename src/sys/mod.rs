@@ -546,7 +546,8 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_PTRACE => -errno::EPERM,
         SYS_FUTEX => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         SYS_FLOCK => fs::flock(a[0], a[1]),
-        SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => fs::fsync(a[0]),
+        SYS_FSYNC | SYS_SYNCFS => fs::fsync(a[0], false),
+        SYS_FDATASYNC => fs::fsync(a[0], true),
         // The data was already handed to the Windows cache on each write.
         SYS_SYNC => 0,
         SYS_SYNC_FILE_RANGE => fs::sync_file_range(a[0], a[3]),

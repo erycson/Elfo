@@ -156,7 +156,7 @@ pub fn vector_at(fd: u64, iov: u64, cnt: u64, off: u64, flags: u64, write: bool,
         total as i64
     };
     if write && total > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 {
-        let r = files::fsync(fd);
+        let r = files::fsync(fd, flags & RWF_SYNC == 0);
         if r < 0 {
             return r;
         }
@@ -486,8 +486,8 @@ pub fn flock(fd: u64, op: u64) -> i64 {
     files::flock(fd, op)
 }
 
-pub fn fsync(fd: u64) -> i64 {
-    files::fsync(fd)
+pub fn fsync(fd: u64, data_only: bool) -> i64 {
+    files::fsync(fd, data_only)
 }
 
 /// `sync_file_range`: starting the writeback is a hint (Windows does it on its own); waiting for
@@ -498,7 +498,7 @@ pub fn sync_file_range(fd: u64, flags: u64) -> i64 {
         return -EINVAL;
     }
     if flags & WAIT_AFTER != 0 {
-        return files::fsync(fd);
+        return files::fsync(fd, true);
     }
     files::getfl(fd).map_or_else(|e| e, |_| 0)
 }
