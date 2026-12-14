@@ -406,9 +406,15 @@ pub fn resolve(s: &str) -> Option<String> {
 
 /// The pid of the container if it is running.
 pub fn running(name: &str) -> Option<u32> {
-    status::list()
+    let entries = status::list();
+    let record = read(name);
+    entries
         .into_iter()
-        .find(|(_, f)| f.get("name").is_some_and(|n| n == name))
+        // Not a container removed a moment ago that had this name and is still leaving.
+        .find(|(_, f)| {
+            f.get("name").is_some_and(|n| n == name)
+                && (record.is_empty() || status::same_container(f, &record))
+        })
         .map(|(id, _)| id)
 }
 

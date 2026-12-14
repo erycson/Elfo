@@ -150,6 +150,12 @@ pub fn register(image: &str, restart: &str) {
     f.insert("image".into(), image.to_string());
     f.insert("started".into(), now().to_string());
     f.insert("restart".into(), restart.to_string());
+    // Which record this entry is about: the name alone may be given to another container later.
+    if let Ok(n) = std::env::var("ELFO_NAME")
+        && let Some(cid) = crate::containers::read(&n).get("id")
+    {
+        f.insert("cid".into(), cid.clone());
+    }
     // Under the sandbox the folder is the guest's own and the sandbox publishes it; announcing
     // the host's one first would send an early `exec` or `stop` to a place nobody reads.
     if !matches!(
@@ -162,6 +168,22 @@ pub fn register(image: &str, restart: &str) {
         );
     }
     write_fields(&file(id), &f);
+}
+
+/// The container record a registry entry is about. A name is free again once its container is
+/// removed, and a loader that was killed, or is still leaving, must not touch the record of the
+/// container that has the name now.
+pub fn record_of(f: &Fields) -> Option<&str> {
+    let name = f.get("name")?;
+    (crate::containers::exists(name) && same_container(f, &crate::containers::read(name)))
+        .then_some(name)
+}
+
+/// Whether the entry's container id is the record's (entries of older builds carry none).
+pub fn same_container(entry: &Fields, record: &Fields) -> bool {
+    entry
+        .get("cid")
+        .is_none_or(|cid| record.get("id") == Some(cid))
 }
 
 /// What the manifest says about stopping and naming, kept for `stop`, `ps` and `inspect`.
@@ -177,14 +199,10 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
     let service = std::env::var("ELFO_SERVICE").unwrap_or_default();
     let mut started = false;
     if let Ok(n) = std::env::var("ELFO_NAME") {
-        if crate::containers::exists(&n) {
-            crate::containers::set(
-                &n,
-                "started",
-                &f.get("started").cloned().unwrap_or_default(),
-            );
-        }
         f.insert("name".into(), n);
+        if let Some(n) = record_of(&f) {
+            crate::containers::set(n, "started", &f.get("started").cloned().unwrap_or_default());
+        }
         started = true;
     } else if !m.container_name.is_empty() {
         f.insert("name".into(), m.container_name.clone());
@@ -206,7 +224,7 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
         f.insert(format!("label.{k}"), v.clone());
     }
     write_fields(&file(id), &f);
-    if let Some(n) = f.get("name").filter(|n| crate::containers::exists(n)) {
+    if let Some(n) = record_of(&f) {
         crate::resources::container_event(n, "start");
     }
     if started {
@@ -263,21 +281,21 @@ pub fn get(id: u32, key: &str) -> Option<String> {
 
 /// Records that the OOM killer took a process of this container (`State.OOMKilled`).
 pub fn oom_killed() {
-    let Some(name) = current_id()
-        .and_then(|id| get(id, "name"))
-        .filter(|n| crate::containers::exists(n))
-    else {
+    let Some(f) = current_id().map(|id| read_fields(&file(id))) else {
         return;
     };
-    crate::containers::set(&name, "oom", "1");
-    let st = crate::containers::read(&name);
+    let Some(name) = record_of(&f) else {
+        return;
+    };
+    crate::containers::set(name, "oom", "1");
+    let st = crate::containers::read(name);
     crate::resources::emit(
         "container",
         "oom",
         st.get("id").map_or("", String::as_str),
         &[
             ("image", st.get("image").map_or("", String::as_str)),
-            ("name", name.as_str()),
+            ("name", name),
         ],
     );
 }
@@ -290,7 +308,7 @@ pub fn finish(code: i32) {
     {
         let f = read_fields(&file(id));
         crate::layer::collect(id);
-        if let Some(name) = f.get("name").filter(|n| crate::containers::exists(n)) {
+        if let Some(name) = record_of(&f) {
             crate::containers::set(name, "finished", &now().to_string());
             crate::containers::set(name, "exit", &code.to_string());
             let st = crate::containers::read(name);
@@ -389,7 +407,7 @@ pub fn list() -> Vec<(u32, Fields)> {
 
 /// A container that died without saying so (killed): its record gets the exit code 137.
 fn reap(f: &Fields) {
-    if let Some(name) = f.get("name").filter(|n| crate::containers::exists(n))
+    if let Some(name) = record_of(f)
         && !crate::containers::read(name).contains_key("finished")
     {
         crate::containers::set(name, "finished", &now().to_string());
@@ -471,11 +489,10 @@ pub fn write_health(status: &str, streak: u32, last_exit: i32) {
         return;
     };
     let path = ctl_dir().join(format!("elfo-health-{id}"));
-    if read_fields(&path).get("health").map(String::as_str) != Some(status) {
-        let name = read_fields(&file(id)).get("name").cloned();
-        if let Some(n) = name.filter(|n| crate::containers::exists(n)) {
-            crate::resources::container_event(&n, &format!("health_status: {status}"));
-        }
+    if read_fields(&path).get("health").map(String::as_str) != Some(status)
+        && let Some(n) = record_of(&read_fields(&file(id)))
+    {
+        crate::resources::container_event(n, &format!("health_status: {status}"));
     }
     let mut f = Fields::new();
     f.insert("health".into(), status.to_string());

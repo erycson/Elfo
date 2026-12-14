@@ -903,3 +903,36 @@ fn namespace_and_device_options_follow_docker() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&ctx);
 }
+
+#[test]
+fn a_killed_container_does_not_take_the_next_one_of_its_name() {
+    let (home, ctx) = (folder("home-engstale"), folder("ctx-engstale"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let o = elfo(
+        &home,
+        &["create", "--rm", "--name", "x", "bb", "sleep", "60"],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    // What `rm -f` leaves behind when it kills a loader before it can clean up after itself:
+    // the entry of a dead process, under the name the new container has now.
+    let mut dead = Command::new("cmd")
+        .args(["/c", "exit"])
+        .spawn()
+        .expect("spawn");
+    let pid = dead.id();
+    dead.wait().expect("wait");
+    std::fs::create_dir_all(home.join("run")).expect("mkdir");
+    std::fs::write(
+        home.join("run").join(pid.to_string()),
+        format!("pid={pid}\nname=x\ncid=000000000000\n"),
+    )
+    .expect("write");
+    // The first listing is what comes across the dead entry; the second shows what it left.
+    let _ = elfo(&home, &["ps", "-a"]);
+    let all = text(&elfo(&home, &["ps", "-a"]));
+    assert!(all.lines().any(|l| l.ends_with(" x")), "{all}");
+    assert!(all.contains("Created"), "{all}");
+    let _ = elfo(&home, &["rm", "x"]);
+}
