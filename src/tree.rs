@@ -98,7 +98,15 @@ struct Table {
     /// Host port behind each guest port (see `ports`), TCP then UDP; 0 is none. Untouched pages
     /// cost nothing.
     ports: [AtomicU16; PORTS],
+    /// Slots ever taken: the searches stop there, so the pages of the others are never touched.
+    taken: AtomicUsize,
     slots: [Slot; SLOTS],
+}
+
+impl Table {
+    fn taken(&self) -> &[Slot] {
+        &self.slots[..self.taken.load(SeqCst).min(SLOTS)]
+    }
 }
 
 static TABLE: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
@@ -254,6 +262,7 @@ pub fn start() {
     } else {
         number * BASE + 1
     };
+    t.taken.store(1, SeqCst);
     let v = &t.slots[0];
     v.pid.store(self_pid(), SeqCst);
     v.vpid.store(first, SeqCst);
@@ -296,7 +305,7 @@ pub fn virt(real: u32) -> u32 {
         .max()
         .or_else(|| {
             peers().into_iter().find_map(|p| {
-                let v = p.slots.iter().find(|v| v.pid.load(SeqCst) == real)?;
+                let v = p.taken().iter().find(|v| v.pid.load(SeqCst) == real)?;
                 Some(shown(p, v.vpid.load(SeqCst)))
             })
         })
@@ -314,7 +323,7 @@ pub fn real(virt: u32) -> Option<u32> {
         return Some((h >> 32) as u32);
     }
     peers().into_iter().find_map(|p| {
-        p.slots.iter().find_map(|v| {
+        p.taken().iter().find_map(|v| {
             let pid = v.pid.load(SeqCst);
             (pid != 0 && pid != u32::MAX && shown(p, v.vpid.load(SeqCst)) == virt).then_some(pid)
         })
@@ -458,7 +467,7 @@ fn alive(pid: u32) -> bool {
 fn find(pid: u32) -> Option<(&'static Table, &'static Slot)> {
     let t = table()?;
     let in_table = |t: &'static Table| {
-        let v = t.slots.iter().find(|v| v.pid.load(SeqCst) == pid)?;
+        let v = t.taken().iter().find(|v| v.pid.load(SeqCst) == pid)?;
         Some((t, v))
     };
     if let Some((t, v)) = in_table(t) {
@@ -505,12 +514,13 @@ pub fn reserve() -> Option<usize> {
     };
     let number = |i: usize| {
         t.slots[i].vpid.store(new_id(), SeqCst);
+        t.taken.fetch_max(i + 1, SeqCst);
         i
     };
     if let Some(i) = t.slots.iter().position(free_slot) {
         return Some(number(clear(i)));
     }
-    for v in &t.slots {
+    for v in t.taken() {
         let pid = v.pid.load(SeqCst);
         if pid != u32::MAX && !alive(pid) {
             v.pid.store(0, SeqCst);
@@ -618,7 +628,7 @@ pub fn record(pid: u32) -> Option<(Vec<u8>, bool)> {
 
 pub fn pids() -> Vec<u32> {
     table().map_or_else(Vec::new, |t| {
-        t.slots
+        t.taken()
             .iter()
             .map(|v| v.pid.load(SeqCst))
             .filter(|&p| p != 0 && p != u32::MAX)
@@ -630,7 +640,7 @@ pub fn pids() -> Vec<u32> {
 /// The processes of the container whose first process is `root`.
 pub fn pids_of(root: u32) -> Vec<u32> {
     open_table(root).map_or_else(Vec::new, |t| {
-        t.slots
+        t.taken()
             .iter()
             .map(|v| v.pid.load(SeqCst))
             .filter(|&p| p != 0 && p != u32::MAX && !gone(p))
@@ -643,7 +653,7 @@ pub fn visible() -> Vec<u32> {
     let mut all = pids();
     for p in peers() {
         all.extend(
-            p.slots
+            p.taken()
                 .iter()
                 .map(|v| v.pid.load(SeqCst))
                 .filter(|&pid| pid != 0 && pid != u32::MAX && !gone(pid)),
