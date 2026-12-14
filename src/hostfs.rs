@@ -13,6 +13,7 @@
 //! Each guest process has its own channel (its threads take turns on it). On fork the parent
 //! asks the broker for a new channel before the clone and the child starts using it (`in_child`).
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -361,6 +362,7 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_DONT_REPARSE: u32 = 0x1000;
 const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = 0xC000_050Bu32 as i32;
+const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
 
 /// `FILE_BASIC_INFORMATION`.
 #[repr(C)]
@@ -531,6 +533,7 @@ fn query_crosses(root: &Path, rest: &Path, follow: bool) -> bool {
     let mut info = BasicInformation::default();
     // SAFETY: the name, the attributes and the output live across the call.
     let status = unsafe { NtQueryAttributesFile(&object, &mut info) };
+    ABSENT.set(status == STATUS_OBJECT_NAME_NOT_FOUND);
     status == STATUS_REPARSE_POINT_ENCOUNTERED
         // The last name asked about is followed, even when it is the parent of the one meant.
         || (status >= 0 && info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
@@ -552,6 +555,16 @@ fn own(root: &Path) -> bool {
 /// Whether reaching `rest` inside `root` goes through a link (with `follow`, the last name
 /// counts). Windows would follow it by itself, possibly out of the folder. Only answers for
 /// the folders this process opens itself: for the others the broker refuses (see `guard`).
+thread_local! {
+    static ABSENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Did the last [`crosses_link`] of this thread find no such name? Only a hint (it saves asking
+/// again before a creation): whoever trusts it must cope with the name being there after all.
+pub fn found_absent() -> bool {
+    ABSENT.replace(false)
+}
+
 pub fn crosses_link(root: &Path, rest: &Path, follow: bool) -> bool {
     reach(root) && !own(root) && query_crosses(root, rest, follow)
 }

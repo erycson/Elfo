@@ -1166,7 +1166,7 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     // A file that is already there takes one open; creating first would make it two. A failed open
     // costs as much as one, so a name that is not there goes straight to the creation.
     if flags & O_CREAT != 0 {
-        if flags & O_EXCL == 0 && !disk::missing(path) {
+        if flags & O_EXCL == 0 && !crate::hostfs::found_absent() && !disk::missing(path) {
             match open_existing(path, flags) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 r => return r,
