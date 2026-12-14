@@ -79,7 +79,7 @@ In short: plain CPU work and starting containers are on par or faster, while cre
 
 ## Documentation
 
-The documentation is in [docs/content](docs/content), in [English](docs/content/en), [Português](docs/content/pt), [Español](docs/content/es) and [中文](docs/content/zh). To build it as a site:
+The documentation is published at <https://erycson.github.io/Elfo/>. Its sources are in [docs/content](docs/content), in [English](docs/content/en), [Português](docs/content/pt), [Español](docs/content/es) and [中文](docs/content/zh). To build it as a site:
 
 ```powershell
 python -m pip install markdown
