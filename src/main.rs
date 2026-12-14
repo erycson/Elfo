@@ -23,6 +23,7 @@ mod fsemu;
 mod futex;
 mod gui;
 mod health;
+mod help;
 mod hostfs;
 mod image;
 mod images;
@@ -75,13 +76,20 @@ use std::process::exit;
 
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        eprintln!(
-            "usage: loader <program> [args...] | build <rootfs> <compose.yml> -o <image> | run <image> [-f compose.yml] [args...]"
-        );
-        exit(2);
+    if !args.is_empty() {
+        normalize(&mut args);
     }
-    normalize(&mut args);
+    // A file with the name of a command is a program to run, with its own `--help`.
+    if args.first().is_none_or(|a| !Path::new(a).is_file())
+        && let Some((text, code)) = help::answer(&args)
+    {
+        if code == 0 {
+            print!("{text}");
+        } else {
+            eprint!("{text}");
+        }
+        exit(code);
+    }
     let program = &args[0];
     // `build` and `run` are subcommands only when the first argument is not a file.
     if program == "build" && !Path::new(program).is_file() {
@@ -95,6 +103,11 @@ fn main() {
         && let Some(code) = engine_command(program, &args[1..])
     {
         exit(code);
+    }
+    // The child in the sandbox cannot see the program it was given.
+    if !help::is_command(program) && !sandbox::is_child() && !Path::new(program).exists() {
+        eprint!("{}", help::unknown(program));
+        exit(1);
     }
     // The sandboxed child gets the same arguments and cannot see the files they name: the parent
     // already did this.

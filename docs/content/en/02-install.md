@@ -78,11 +78,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-With no arguments, `elfo` prints its usage:
-
-```text
-usage: loader <program> [args...] | build <rootfs> <compose.yml> -o <image> | run <image> [-f compose.yml] [args...]
-```
+`elfo --help` lists the commands, `elfo COMMAND --help` shows the usage of one and `elfo --version` prints the version, as with Docker.
 
 !!! note "Git Bash"
     In Git Bash, set `MSYS_NO_PATHCONV=1` when you pass arguments that start with `/`. Otherwise the shell rewrites them into Windows paths. See [Troubleshooting](troubleshooting.md).
