@@ -69,7 +69,7 @@ loader run <image> [-f compose.yml] [args...]
 loader run -f compose.yml [args...]
 ```
 
-已存在的文件路径会被原样使用；否则会在存储中查找该名称。不带 `-f` 的 `run` 和 `create` 会拉取缺失的镜像（默认 `--pull missing`）；带 `-f` 的形式只使用本地存储。如果镜像既没有定义 `Entrypoint` 也没有定义 `Cmd`，并且你也没有传入参数，命令会失败。
+已存在的文件路径会被原样使用；否则会在存储中查找该名称。`run` 和 `create` 会拉取缺失的镜像（默认 `--pull missing`）；使用 `-f` 时以 Compose 文件的 `pull_policy` 为准。如果镜像既没有定义 `Entrypoint` 也没有定义 `Cmd`，并且你也没有传入参数，命令会失败。
 
 `run` 可以读取多层 OCI 和 `docker save` 镜像（包括 distroless 镜像），应用 `.wh.*` whiteout，并解压 gzip 和 zstd 层。
 

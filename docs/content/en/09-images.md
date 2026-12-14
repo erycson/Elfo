@@ -69,7 +69,7 @@ loader run <image> [-f compose.yml] [args...]
 loader run -f compose.yml [args...]
 ```
 
-An existing file path is used as is; otherwise the name is looked up in the store. `run` without `-f` and `create` pull a missing image (`--pull missing` by default); the forms with `-f` use only the local store. If the image defines neither `Entrypoint` nor `Cmd` and you pass no arguments, the command fails.
+An existing file path is used as is; otherwise the name is looked up in the store. `run` and `create` pull a missing image (`--pull missing` by default); with `-f`, the `pull_policy` of the Compose file applies. If the image defines neither `Entrypoint` nor `Cmd` and you pass no arguments, the command fails.
 
 `run` reads multi-layer OCI and `docker save` images (including distroless ones), applies `.wh.*` whiteouts, and decompresses gzip and zstd layers.
 

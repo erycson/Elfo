@@ -270,6 +270,33 @@ fn login_push_pull_and_search() {
     );
     let o = run(&["run", "--rm", &name, "echo", "from the registry"]);
     assert_eq!(out(&o).trim(), "from the registry", "{}", describe(&o));
+    // The forms with a Compose file download a missing image too.
+    let file = ctx.join("compose.yml");
+    let file = file.to_str().expect("utf8");
+    let compose = |policy: &str| {
+        let text = format!("services:\n  app:\n    image: {name}\n{policy}");
+        std::fs::write(file, text).expect("write");
+    };
+    for args in [
+        vec!["run", "-f", file, "echo", "from the file"],
+        vec!["run", &name, "-f", file, "echo", "from the file"],
+    ] {
+        compose("");
+        assert!(run(&["rmi", "-f", &name]).status.success());
+        let o = run(&args);
+        assert_eq!(out(&o).trim(), "from the file", "{}", describe(&o));
+    }
+    // `pull_policy: never` keeps the store as it is.
+    compose("    pull_policy: never\n");
+    assert!(run(&["rmi", "-f", &name]).status.success());
+    let o = run(&["run", "-f", file, "echo", "no"]);
+    assert!(!o.status.success(), "{}", describe(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("No such image"),
+        "{}",
+        describe(&o)
+    );
+    assert!(run(&["pull", &name]).status.success());
     let o = run(&["image", "inspect", "-f", "{{json .Config.Labels}}", &name]);
     assert_eq!(out(&o).trim(), "{\"k\":\"v\"}");
 

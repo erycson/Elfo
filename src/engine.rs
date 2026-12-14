@@ -165,6 +165,38 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     Ok((name, r.detach))
 }
 
+/// The forms with `-f` take the image from the command line or from the Compose file. A missing
+/// one is downloaded, as Docker does, following the file's `pull_policy`.
+pub fn fetch_for_file(args: &[String]) -> Result<(), String> {
+    // A mistake in the arguments or in the file is reported by `run` itself.
+    let Ok(input) = crate::image::Input::parse(args) else {
+        return Ok(());
+    };
+    let Ok(compose) = input.compose() else {
+        return Ok(());
+    };
+    let image = match (&input.image, &compose, &input.compose) {
+        (Some(i), ..) => i.clone(),
+        (None, Some(m), Some((_, dir))) if !dir.join(&m.image).is_file() => m.image.clone(),
+        _ => return Ok(()),
+    };
+    // Something written as a path is a file that is missing, not a name in a registry.
+    if image.is_empty()
+        || image.starts_with(['.', '/'])
+        || image.contains('\\')
+        || image.ends_with(".tar")
+    {
+        return Ok(());
+    }
+    let policy = match compose.as_ref().map(|c| c.pull_policy.as_str()) {
+        Some("never") => "never",
+        // A container that already exists (`start`) keeps the image it has.
+        Some("always") if crate::status::current_id().is_none() => "always",
+        _ => "missing",
+    };
+    fetch_image(&image, policy)
+}
+
 /// `--pull`: an image that is a name and is not here is downloaded first, as Docker does.
 fn fetch_image(image: &str, policy: &str) -> Result<(), String> {
     let here = crate::images::resolve(image).is_ok();

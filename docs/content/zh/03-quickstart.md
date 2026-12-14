@@ -68,7 +68,7 @@ loader wait a
 loader rm a
 ```
 
-`run` 和 `create` 会像 Docker 那样拉取缺失的镜像（默认 `--pull missing`，另有 `always` 和 `never`）。`run <image> -f compose.yml` 这种形式只使用本地存储：请先执行 `loader pull`。
+`run` 和 `create` 会像 Docker 那样拉取缺失的镜像（默认 `--pull missing`，另有 `always` 和 `never`）。带 `-f compose.yml` 的形式同样会下载缺失的镜像，并遵循文件中的 `pull_policy`。
 
 ## 4. 启动 Compose 项目
 

@@ -111,6 +111,17 @@ fn main() {
             }
         }
     }
+    // `compose` pulls for its services, and a supervised restart keeps the image it has.
+    if args[0] == "run"
+        && !Path::new(&args[0]).is_file()
+        && !sandbox::is_child()
+        && env::var_os(health::VAR_SUPERVISED).is_none()
+        && env::var_os("ELFO_SERVICE").is_none()
+        && let Err(e) = engine::fetch_for_file(&args[1..])
+    {
+        eprintln!("[loader] {e}");
+        exit(1);
+    }
     let program = &args[0].clone();
     if matches!(program.as_str(), "load" | "pull" | "images") && !Path::new(program).is_file() {
         exit(command_store(program, &args[1..]));

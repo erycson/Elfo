@@ -68,7 +68,7 @@ loader wait a
 loader rm a
 ```
 
-O `run` e o `create` baixam uma imagem que falta, como o Docker (`--pull missing` por padrão; também `always` e `never`). A forma `run <image> -f compose.yml` usa apenas o store local: execute `loader pull` antes.
+O `run` e o `create` baixam uma imagem que falta, como o Docker (`--pull missing` por padrão; também `always` e `never`). As formas com `-f compose.yml` também baixam a imagem que falta e seguem o `pull_policy` do arquivo.
 
 ## 4. Subir um projeto Compose
 
