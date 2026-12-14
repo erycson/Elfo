@@ -44,7 +44,7 @@ Com uma política de reinício, um contêiner `unhealthy` é morto: todos os pro
 
 ## Eventos
 
-Cada mudança de estado é anexada como uma linha JSON em `ELFO_HOME\events.jsonl`. Leia-os com `loader events` ou `loader system events`.
+Cada mudança de estado é anexada como uma linha JSON em `ELFO_HOME\events.jsonl`. Leia-os com `loader events` ou `elfo system events`.
 
 Campos: `status`, `id`, `Type` (`container`, `image`, `volume` ou `network`), `Action`, `Actor` (`ID`, `Attributes`), `scope` (sempre `local`), `time`, `timeNano` e `from` para contêineres.
 

@@ -54,7 +54,7 @@ fn image_run_uses_appcontainer_by_default() {
 ",
     )
     .unwrap();
-    let loader = env!("CARGO_BIN_EXE_loader");
+    let loader = env!("CARGO_BIN_EXE_elfo");
     let b = std::process::Command::new(loader)
         .arg("build")
         .arg(tmp.join("rootfs"))
@@ -135,7 +135,7 @@ fn network_inside_appcontainer() {
 ",
     )
     .unwrap();
-    let loader = env!("CARGO_BIN_EXE_loader");
+    let loader = env!("CARGO_BIN_EXE_elfo");
     let b = std::process::Command::new(loader)
         .arg("build")
         .arg(tmp.join("rootfs"))

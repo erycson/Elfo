@@ -5,7 +5,7 @@ section: Conceitos
 
 # Isolamento
 
-`loader run <image>` pode executar o convidado dentro de um AppContainer do Windows e de um Job Object. Esta página explica as camadas, o que os limites realmente fazem e onde a fronteira é fraca.
+`elfo run <image>` pode executar o convidado dentro de um AppContainer do Windows e de um Job Object. Esta página explica as camadas, o que os limites realmente fazem e onde a fronteira é fraca.
 
 ## As camadas
 
@@ -72,7 +72,7 @@ Para volumes, o filho envia requisições por um canal de pipe (`ELFO_CHANNEL`).
 
 O processo filho é marcado com a variável interna `ELFO_SANDBOX_CHILD=1`.
 
-Os passos `RUN` do Dockerfile executam `loader run` com `ELFO_SANDBOX=0`. Os builds do Docker rodam como root, e o build precisa gravar em seu sistema de arquivos.
+Os passos `RUN` do Dockerfile executam `elfo run` com `ELFO_SANDBOX=0`. Os builds do Docker rodam como root, e o build precisa gravar em seu sistema de arquivos.
 
 ## Fronteira de segurança
 

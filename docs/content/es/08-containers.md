@@ -25,10 +25,10 @@ Elfo no tiene daemon. El estado vive en archivos bajo `ELFO_HOME`:
 
 ## Inicio
 
-`loader run IMAGE [args]` con opciones de Docker (el primer argumento empieza con `-` y no es `-f`) crea el registro y un archivo Compose de un solo servicio (`compose.json`, nombre de servicio `app`), y luego lo ejecuta.
+`elfo run IMAGE [args]` con opciones de Docker (el primer argumento empieza con `-` y no es `-f`) crea el registro y un archivo Compose de un solo servicio (`compose.json`, nombre de servicio `app`), y luego lo ejecuta.
 
 - En primer plano, la salida va a la terminal y además se agrega al log del contenedor.
-- Con `-d`, y con `start`, Elfo lanza `loader run -f <compose.json>` como un proceso desacoplado (nuevo grupo de procesos, oculto cuando es posible), con stdout y stderr agregados al log. El log sigue acumulándose a lo largo de los reinicios.
+- Con `-d`, y con `start`, Elfo lanza `elfo run -f <compose.json>` como un proceso desacoplado (nuevo grupo de procesos, oculto cuando es posible), con stdout y stderr agregados al log. El log sigue acumulándose a lo largo de los reinicios.
 - `--rm` elimina el contenedor cuando termina.
 
 Cada opción de Docker se asigna, se acepta sin efecto o es un error:
@@ -36,7 +36,7 @@ Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 - Asignadas a claves de Compose: `-d`, `--name`, `-e/--env`, `--env-file`, `-p/--publish`, `--expose`, `-v/--volume`, `--mount`, `--tmpfs`, `--network/--net`, `--network-alias`, `-h/--hostname`, `--domainname`, `-u/--user`, `-w/--workdir`, `--entrypoint`, `--restart`, `--health-*`, `--no-healthcheck`, `-m/--memory`, `--pids-limit`, `--add-host`, `--dns*`, `-l/--label`, `--label-file`, `--stop-signal`, `--stop-timeout`, `--read-only`, `--privileged`, `--init`.
 - Implementadas o validadas como en Docker (véase "Opciones de seguridad, espacios de nombres y dispositivos" más abajo): `--cap-add/--cap-drop`, `--security-opt`, `--group-add`, `--sysctl`, `--init`, `--ip/--ip6/--link-local-ip/--mac-address`, `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation`, `--device`, `--device-cgroup-rule`, `--gpus`, `--storage-opt`, `--annotation`, `--volume-driver`, `--platform`, `--sig-proxy`.
 - Aceptadas sin efecto: `--disable-content-trust`; el valor de `-a`/`--attach` se ignora. `--pull` (`missing` por defecto, `always`, `never`) decide si la imagen se descarga antes, `--cidfile` escribe el id del contenedor en un archivo, `--log-driver` y `--log-opt` se asignan a `logging` (`max-size`, `max-file`; `none` no guarda log) y `--detach-keys` se valida.
-- Una opción desconocida se detiene con `unknown option: X (see `loader run --help`)`.
+- Una opción desconocida se detiene con `unknown option: X (see `elfo run --help`)`.
 
 `-P` publica los puertos expuestos de la imagen en puertos libres del host. `--network` acepta `none`, `host`, `bridge` y `default`, o el nombre de una red de usuario existente.
 
@@ -105,4 +105,4 @@ Elfo no tiene kernel, así que cada opción de abajo se simula dentro del loader
 
 `ps`, `inspect`, `top`, `stats`, `port`, `events`, `volume`, `network`, `system`, `version`, `info`, `images`, `tag`, `rmi`, `save`, `import`, `history`, `commit`, `login`, `logout`, `push`, `search`, `prune`, `image prune`, `builder prune` y `create` están todos implementados. `--format` acepta un subconjunto de las plantillas de Go (rutas de campos, `json`, `index`, `join`, `len`, `lower`, `upper`, `title`, `split`, comparaciones, `if`, `range`, `with` y el prefijo `table`).
 
-`loader version` y `loader info` informan la plataforma como `linux/amd64`, el controlador de almacenamiento como `elfo-ram` y el aislamiento como `appcontainer`.
+`elfo version` y `elfo info` informan la plataforma como `linux/amd64`, el controlador de almacenamiento como `elfo-ram` y el aislamiento como `appcontainer`.

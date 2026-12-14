@@ -131,7 +131,7 @@ unsafe extern "system" fn console_handler(_: u32) -> i32 {
     1
 }
 
-/// The outer container process: runs `loader run ...` and remakes it as the policy says. Waits
+/// The outer container process: runs `elfo run ...` and remakes it as the policy says. Waits
 /// 100 ms, doubling up to 1 min, and back to 100 ms after 10 s up, as Docker does.
 pub fn supervise(args: &[String], policy: Restart) -> i32 {
     use std::sync::atomic::Ordering::SeqCst;

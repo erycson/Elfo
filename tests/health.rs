@@ -32,7 +32,7 @@ fn image(home: &Path, ctx: &Path, extra: &str) -> bool {
 }
 
 fn elfo(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_loader"))
+    Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(args)
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())
@@ -166,7 +166,7 @@ fn unhealthy_restarts_by_restart_policy() {
 }
 
 fn spawn(home: &Path, args: &[&str]) -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_loader"))
+    Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(args)
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())

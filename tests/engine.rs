@@ -14,7 +14,7 @@ fn folder(name: &str) -> PathBuf {
 }
 
 fn elfo(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_loader"))
+    Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(args)
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())
@@ -291,7 +291,7 @@ fn exec_interactive_streams_stdin() {
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_loader"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args([
             "exec",
             "-i",

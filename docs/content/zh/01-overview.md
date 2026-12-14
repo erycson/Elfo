@@ -14,7 +14,7 @@ Elfo 是一个用 Rust 编写的加载器，可以在 Windows 上直接运行未
 - 一个 syscall 翻译器。guest 代码在 CPU 上原生运行，只有系统调用是被模拟的。
 - 对 Windows 所缺能力的模拟器：`mmap`、`/proc`、`fork`、信号、Unix 权限、伪终端、SysV IPC、FIFO、inotify 等。
 - 面向单台 Windows 机器的容器运行时。隔离使用 AppContainer 和 Job Object（参见[隔离](isolation.md)）。
-- 一个仿照 Docker 的命令行工具：`loader run`、`loader build`、`loader ps`、`loader compose up` 等。
+- 一个仿照 Docker 的命令行工具：`elfo run`、`elfo build`、`elfo ps`、`elfo compose up` 等。
 
 ## Elfo 不是什么
 

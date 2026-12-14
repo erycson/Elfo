@@ -19,14 +19,14 @@ With `loader <program>`, the guest root is the program's folder, or the folder i
 
 ```powershell
 $env:ELFO_TMPFS = "/tmp,/run"
-loader fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
+elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 ```
 
 A value of `/` puts everything in RAM. If `ELFO_TMPFS` is absent, everything is on disk.
 
 ## Container mode
 
-In `loader run <image>` the image's file system is loaded into the loader's memory. A container with a record (`run` with options, `create`, Compose) saves what it changes as a writable layer (`layer.tar` and `layer.changes`), so `stop` and `start` keep it; `rm` and `--rm` discard it. The short form `loader run <image>` keeps nothing. To share data or keep it after `rm`, mount a volume or a bind mount.
+In `elfo run <image>` the image's file system is loaded into the loader's memory. A container with a record (`run` with options, `create`, Compose) saves what it changes as a writable layer (`layer.tar` and `layer.changes`), so `stop` and `start` keep it; `rm` and `--rm` discard it. The short form `elfo run <image>` keeps nothing. To share data or keep it after `rm`, mount a volume or a bind mount.
 
 ### Volumes
 

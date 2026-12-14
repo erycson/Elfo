@@ -310,7 +310,7 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
             .map(|n| vec![n]),
             _ => Err("usage: pull [OPTIONS] NAME[:TAG|@DIGEST]".to_string()),
         },
-        _ => Err("usage: loader load <tar> | pull <name> | images".to_string()),
+        _ => Err("usage: elfo load <tar> | pull <name> | images".to_string()),
     };
     match r {
         Ok(names) => {
@@ -353,11 +353,11 @@ fn command_build(a: &[String]) -> i32 {
         return builder::command(a);
     }
     let [rootfs, manifest, o, output] = a else {
-        eprintln!("usage: loader build <rootfs> <compose.yml> -o <image>");
+        eprintln!("usage: elfo build <rootfs> <compose.yml> -o <image>");
         return 2;
     };
     if o != "-o" {
-        eprintln!("usage: loader build <rootfs> <compose.yml> -o <image>");
+        eprintln!("usage: elfo build <rootfs> <compose.yml> -o <image>");
         return 2;
     }
     let done = std::fs::read_to_string(manifest)

@@ -15,7 +15,7 @@ Elfo 需要从源码构建，没有安装程序。
 
 ## 从源码构建
 
-Cargo 包名为 `loader`，二进制文件为 `loader.exe`。
+Cargo 包名为 `elfo`，二进制文件为 `elfo.exe`。
 
 ```powershell
 git clone https://github.com/erycson/Elfo
@@ -23,7 +23,7 @@ cd Elfo
 cargo build --release
 ```
 
-构建结果是 `target\release\loader.exe`。可以把它复制到任意位置，或把它所在的文件夹加入 `PATH`。本文档其余部分用 `loader` 指代这个可执行文件。
+构建结果是 `target\release\elfo.exe`。可以把它复制到任意位置，或把它所在的文件夹加入 `PATH`。本文档其余部分用 `elfo` 指代这个可执行文件。
 
 该 crate 依赖 `flate2`、`iced-x86`、`ruzstd`、`saphyr`、`saphyr-parser`、`serde_json`、`tar` 和 `windows-sys`。Cargo 会下载它们。
 
@@ -62,7 +62,7 @@ python fixtures\alpine-py\fetch.py
 运行 fixture 中的一个静态二进制文件：
 
 ```powershell
-.\target\release\loader.exe fixtures\alpine\busybox echo hi world
+.\target\release\elfo.exe fixtures\alpine\busybox echo hi world
 ```
 
 预期输出：
@@ -78,7 +78,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-不带参数时，`loader` 会打印其用法：
+不带参数时，`elfo` 会打印其用法：
 
 ```text
 usage: loader <program> [args...] | build <rootfs> <compose.yml> -o <image> | run <image> [-f compose.yml] [args...]

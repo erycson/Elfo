@@ -5,12 +5,12 @@ section: Guias
 
 # Compose
 
-`loader compose` implementa a linha de comando do Docker Compose e o formato de arquivo Compose. Esta página cobre como o Elfo lê arquivos, dá nomes às coisas e o que ele adiciona ou rejeita.
+`elfo compose` implementa a linha de comando do Docker Compose e o formato de arquivo Compose. Esta página cobre como o Elfo lê arquivos, dá nomes às coisas e o que ele adiciona ou rejeita.
 
 ## Uso
 
 ```powershell
-loader compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-directory D] [--dry-run] COMMAND
+elfo compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-directory D] [--dry-run] COMMAND
 ```
 
 Comandos: `up`, `down`, `ps`, `logs`, `exec`, `run`, `config`, `ls`, `start`, `stop`, `restart`, `kill`, `rm`, `pause`, `unpause`, `top`, `port`, `events`, `images`, `cp`, `create`, `wait`, `version`, `build`, `pull`, `push`, `scale`, `watch`, `attach`, `commit`, `export`, `stats`, `volumes`.
@@ -99,10 +99,10 @@ O observador consulta a cada 500 ms, comparando horário de modificação e tama
 ## Sessão de exemplo
 
 ```powershell
-loader compose -f compose.yml -p proj up -d
-loader compose -f compose.yml -p proj ps
-loader compose -f compose.yml -p proj logs
-loader compose -f compose.yml -p proj down
+elfo compose -f compose.yml -p proj up -d
+elfo compose -f compose.yml -p proj ps
+elfo compose -f compose.yml -p proj logs
+elfo compose -f compose.yml -p proj down
 ```
 
 Para diferenças em relação ao Docker Compose que não são cobertas aqui, veja [Compatibilidade](compatibility.md).

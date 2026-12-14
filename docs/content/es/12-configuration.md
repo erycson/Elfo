@@ -72,9 +72,9 @@ Consulta [Almacenamiento](storage.md#estructura-de-elfo_home) para ver la tabla 
 | Forma | Significado |
 | --- | --- |
 | `loader <program> [args...]` | Ejecuta un archivo ELF de Linux |
-| `loader build ...` | Construye una imagen |
-| `loader run ...` | Ejecuta una imagen |
-| `loader compose ...` | Comandos de Compose |
+| `elfo build ...` | Construye una imagen |
+| `elfo run ...` | Ejecuta una imagen |
+| `elfo compose ...` | Comandos de Compose |
 | `loader <docker command> ...` | `exec`, `attach`, `diff`, `export`, `cp`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `ps`, `inspect`, `logs`, `wait`, `pause`, `unpause`, `top`, `stats`, `port`, `rename`, `update`, `events`, `volume`, `network`, `system`, `version`, `info`, `prune`, `images`, `tag`, `rmi`, `save`, `load`, `pull`, `import`, `history`, `commit`, `login`, `logout`, `push`, `search` |
 
 Alias: `image ls` e `image list` son `images`, `image rm` es `rmi`, `image inspect`, `image prune`, `container ls` (`ps`), `container rm` (`rm`), `buildx build` y `builder build` (`build`), y `builder prune`.

@@ -316,7 +316,7 @@ pub fn create(
     }
     if exists(name) {
         return Err(format!(
-            "the container name \"{name}\" is already in use (remove it with `loader rm {name}`)"
+            "the container name \"{name}\" is already in use (remove it with `elfo rm {name}`)"
         ));
     }
     fs::create_dir_all(dir(name)).map_err(|e| e.to_string())?;

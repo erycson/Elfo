@@ -44,7 +44,7 @@ section: 指南
 
 ## 事件
 
-每次状态变化都会以 JSON 行的形式追加到 `ELFO_HOME\events.jsonl`。使用 `loader events` 或 `loader system events` 读取。
+每次状态变化都会以 JSON 行的形式追加到 `ELFO_HOME\events.jsonl`。使用 `loader events` 或 `elfo system events` 读取。
 
 字段：`status`、`id`、`Type`（`container`、`image`、`volume` 或 `network`）、`Action`、`Actor`（`ID`、`Attributes`）、`scope`（始终为 `local`）、`time`、`timeNano`，以及容器的 `from`。
 

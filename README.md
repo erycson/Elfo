@@ -5,7 +5,7 @@
 Elfo is a loader written in Rust. It maps an unmodified Linux ELF into a Windows process, lets the code run natively on the CPU, intercepts its system calls and translates them to Windows. What Windows does not have (`mmap` semantics, `/proc`, `fork`, signals, Unix permissions, pseudo-terminals and more) is simulated by the loader. On top of that it offers light containers with a Docker-compatible command line and Compose support.
 
 ```powershell
-loader run --rm alpine uname -a
+elfo run --rm alpine uname -a
 # Linux d3f7b2f9fa0b 6.1.0-elfo #1 elfo x86_64 Linux
 ```
 
@@ -19,14 +19,14 @@ cd Elfo
 cargo build --release
 ```
 
-The executable is `target\release\loader.exe`. Put it on your `PATH` and use it like Docker:
+The executable is `target\release\elfo.exe`. Put it on your `PATH` and use it like Docker:
 
 ```powershell
-loader run --rm -it alpine sh
-loader run -d -p 6379:6379 redis:alpine
-loader run -d -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16
-loader ps
-loader compose up -d
+elfo run --rm -it alpine sh
+elfo run -d -p 6379:6379 redis:alpine
+elfo run -d -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16
+elfo ps
+elfo compose up -d
 ```
 
 Images are pulled from the registry when they are not stored yet. Data lives in `%USERPROFILE%\.elfo` (set `ELFO_HOME` to move it).
@@ -34,7 +34,7 @@ Images are pulled from the registry when they are not stored yet. Data lives in 
 A Linux program can also be run directly, without an image:
 
 ```powershell
-loader .\busybox echo hi
+elfo .\busybox echo hi
 ```
 
 ## What works

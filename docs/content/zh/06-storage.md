@@ -19,14 +19,14 @@ Elfo 有两个数据世界：guest 自己的文件系统（对容器而言位于
 
 ```powershell
 $env:ELFO_TMPFS = "/tmp,/run"
-loader fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
+elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 ```
 
 取值为 `/` 会把所有内容放入 RAM。如果没有设置 `ELFO_TMPFS`，所有内容都在磁盘上。
 
 ## 容器模式
 
-在 `loader run <image>` 中，镜像的文件系统被加载到加载器的内存中。有记录的容器（带选项的 `run`、`create`、Compose）会把它的更改保存为可写层（`layer.tar` 和 `layer.changes`），因此 `stop` 和 `start` 之后仍然保留；`rm` 和 `--rm` 会丢弃它。简短形式 `loader run <image>` 不保留任何内容。要共享数据或在 `rm` 之后保留数据，请挂载卷或 bind mount。
+在 `elfo run <image>` 中，镜像的文件系统被加载到加载器的内存中。有记录的容器（带选项的 `run`、`create`、Compose）会把它的更改保存为可写层（`layer.tar` 和 `layer.changes`），因此 `stop` 和 `start` 之后仍然保留；`rm` 和 `--rm` 会丢弃它。简短形式 `elfo run <image>` 不保留任何内容。要共享数据或在 `rm` 之后保留数据，请挂载卷或 bind mount。
 
 ### 卷
 

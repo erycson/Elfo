@@ -19,7 +19,7 @@ cargo clippy --all-targets -- -D warnings
 
 ## 测试
 
-单元测试位于代码旁边。集成测试位于 `tests\`；它们针对 fixture 运行真实的 `loader` 二进制文件（`env!("CARGO_BIN_EXE_loader")`），并把 `ELFO_HOME` 设置为临时文件夹。共享的辅助函数位于 `tests\common\mod.rs`：`fixture`、`run_loader` 和 `describe`。
+单元测试位于代码旁边。集成测试位于 `tests\`；它们针对 fixture 运行真实的 `elfo` 二进制文件（`env!("CARGO_BIN_EXE_elfo")`），并把 `ELFO_HOME` 设置为临时文件夹。共享的辅助函数位于 `tests\common\mod.rs`：`fixture`、`run_loader` 和 `describe`。
 
 测试文件涵盖主要领域：`busybox`、`busybox_dyn`、`musl`、`nolibc`、`php`、`python`、`jit`、`junction`、`threads`、`signals`、`processes`、`tmpfork`、`pid`、`pty`、`run_flags`、`files`、`links`、`permissions`、`locks`、`fifo`、`inotify`、`sysv`、`scm`、`cache`、`overlay`、`chroot`、`network`、`network_if`、`ports`、`sandbox`、`image`、`images`、`registry`、`engine`、`compose`、`compose_keys`、`compose_project`、`health`、`resources`、`stores`、`proclinks`、`small_syscalls` 和 `cut`。
 

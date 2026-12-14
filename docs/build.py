@@ -217,7 +217,7 @@ def landing(lang):
     eyebrow, title, steps = more["start"]
     steps = "".join(
         f'<div class="card"><h3>{name}</h3><p>{text}</p><pre><code>{html.escape(code)}</code></pre></div>'
-        for (name, text), code in zip(steps, [command, "loader pull redis:7-alpine", "loader compose up"]))
+        for (name, text), code in zip(steps, [command, "elfo pull redis:7-alpine", "elfo compose up"]))
     d_eyebrow, d_title, d_sub, d_link = more["docker"]
     checks = "".join(f"<li>{c}</li>" for c in DOCKER)
     cta_title, cta_sub = more["cta"]

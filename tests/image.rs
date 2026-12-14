@@ -6,7 +6,7 @@ use common::{describe, fixture};
 use std::fs;
 use std::process::Command;
 
-const LOADER: &str = env!("CARGO_BIN_EXE_loader");
+const LOADER: &str = env!("CARGO_BIN_EXE_elfo");
 
 fn folder(name: &str) -> std::path::PathBuf {
     let p = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

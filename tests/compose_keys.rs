@@ -14,7 +14,7 @@ fn folder(name: &str) -> PathBuf {
 }
 
 fn elfo(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_loader"))
+    Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(args)
         .env("ELFO_HOME", home)
         .env("ELFO_TEST_OUTSIDE", "from-host")

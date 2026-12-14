@@ -621,7 +621,7 @@ pub fn pause(args: &[String], on: bool) -> i32 {
 
 pub fn rename(args: &[String]) -> i32 {
     let [old, new] = args else {
-        return fail("usage: loader rename <container> <new name>");
+        return fail("usage: elfo rename <container> <new name>");
     };
     let r = match target(old) {
         Ok(r) => r,
@@ -1340,7 +1340,7 @@ pub fn logs(args: &[String]) -> i32 {
         return fail(e);
     }
     let [n] = names.as_slice() else {
-        return fail("usage: loader logs [-f] [--tail N] [-t] <container>");
+        return fail("usage: elfo logs [-f] [--tail N] [-t] <container>");
     };
     let name = match target(n) {
         Ok(n) => n,
@@ -1384,7 +1384,7 @@ fn log_grew(name: &str, off: u64) -> bool {
 
 pub fn port(args: &[String]) -> i32 {
     let Some(n) = args.first() else {
-        return fail("usage: loader port <container> [port]");
+        return fail("usage: elfo port <container> [port]");
     };
     let Some(j) = inspect_json(n) else {
         return fail(format!("no such container: {n}"));
@@ -1422,7 +1422,7 @@ pub fn port(args: &[String]) -> i32 {
 
 pub fn top(args: &[String]) -> i32 {
     let Some(n) = args.first() else {
-        return fail("usage: loader top <container>");
+        return fail("usage: elfo top <container>");
     };
     let Ok(r) = target(n) else {
         return fail(format!("no such container: {n}"));

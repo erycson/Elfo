@@ -5,7 +5,7 @@ section: 概念
 
 # 隔离
 
-`loader run <image>` 可以在 Windows AppContainer 和 Job Object 中运行 guest。本页解释各个层次、这些限制实际上做了什么，以及边界薄弱的地方。
+`elfo run <image>` 可以在 Windows AppContainer 和 Job Object 中运行 guest。本页解释各个层次、这些限制实际上做了什么，以及边界薄弱的地方。
 
 ## 分层
 
@@ -72,7 +72,7 @@ Job 使用以下限制：`JOB_OBJECT_LIMIT_PROCESS_MEMORY`、`JOB_OBJECT_LIMIT_A
 
 子进程会带有内部变量 `ELFO_SANDBOX_CHILD=1` 标记。
 
-Dockerfile 的 `RUN` 步骤使用 `ELFO_SANDBOX=0` 运行 `loader run`。Docker 构建以 root 身份运行，并且构建过程需要写入其文件系统。
+Dockerfile 的 `RUN` 步骤使用 `ELFO_SANDBOX=0` 运行 `elfo run`。Docker 构建以 root 身份运行，并且构建过程需要写入其文件系统。
 
 ## 安全边界
 

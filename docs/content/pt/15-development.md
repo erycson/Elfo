@@ -19,7 +19,7 @@ Alguns arquivos-fonte usam fins de linha CRLF. Preserve os fins de linha de cada
 
 ## Testes
 
-Os testes unitários ficam junto do código. Os testes de integração ficam em `tests\`; eles executam o binário real `loader` (`env!("CARGO_BIN_EXE_loader")`) contra as fixtures e definem `ELFO_HOME` como uma pasta temporária. Os helpers compartilhados estão em `tests\common\mod.rs`: `fixture`, `run_loader` e `describe`.
+Os testes unitários ficam junto do código. Os testes de integração ficam em `tests\`; eles executam o binário real `elfo` (`env!("CARGO_BIN_EXE_elfo")`) contra as fixtures e definem `ELFO_HOME` como uma pasta temporária. Os helpers compartilhados estão em `tests\common\mod.rs`: `fixture`, `run_loader` e `describe`.
 
 Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls` e `cut`.
 

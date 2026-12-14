@@ -14,7 +14,7 @@ On top of the loader, Elfo runs programs as light containers and mimics the Dock
 - A syscall translator. Guest code runs natively on the CPU; only the system calls are emulated.
 - A simulator of what Windows lacks: `mmap`, `/proc`, `fork`, signals, Unix permissions, pseudo-terminals, SysV IPC, FIFOs, inotify and more.
 - A container runtime for a single Windows machine. Isolation uses an AppContainer and a Job Object (see [Isolation](isolation.md)).
-- A command-line tool shaped like Docker: `loader run`, `loader build`, `loader ps`, `loader compose up` and the rest.
+- A command-line tool shaped like Docker: `elfo run`, `elfo build`, `elfo ps`, `elfo compose up` and the rest.
 
 ## What Elfo is not
 

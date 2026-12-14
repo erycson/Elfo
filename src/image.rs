@@ -1,6 +1,6 @@
 //! OCI image in a single file (step 7).
 //!
-//! `loader build <rootfs> <compose.yml> -o app.tar` packs; `loader run app.tar [-f compose.yml]
+//! `elfo build <rootfs> <compose.yml> -o app.tar` packs; `elfo run app.tar [-f compose.yml]
 //! [args]` runs. The file is a container image in OCI format (a tar with `oci-layout`,
 //! `index.json` and `blobs/sha256/*`) with a single uncompressed layer, plus the `docker save`
 //! `manifest.json`. `run` also reads `docker save` images and multi-layer OCI layouts (including
@@ -1063,7 +1063,7 @@ impl Input {
             (Some(m), Some((_, dir))) if !m.image.is_empty() => Ok(resolve(&m.image, Some(dir))),
             (Some(_), _) => Err("the compose file has no image: and no image was given".to_string()),
             _ => Err(
-                "usage: loader run <image> [-f compose.yml] [args...] | run -f compose.yml [args...]"
+                "usage: elfo run <image> [-f compose.yml] [args...] | run -f compose.yml [args...]"
                     .to_string(),
             ),
         }

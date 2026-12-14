@@ -7,7 +7,7 @@ use common::{describe, fixture};
 use std::fs;
 use std::process::Command;
 
-const LOADER: &str = env!("CARGO_BIN_EXE_loader");
+const LOADER: &str = env!("CARGO_BIN_EXE_elfo");
 
 #[test]
 fn container_pids_start_at_1() {

@@ -18,7 +18,7 @@ fn junction(link: &Path, target: &Path) {
 }
 
 fn loader(home: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_loader"))
+    Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(args)
         .env("ELFO_HOME", home)
         .envs(envs.iter().copied())

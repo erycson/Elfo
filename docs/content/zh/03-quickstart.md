@@ -5,14 +5,14 @@ section: 入门
 
 # 快速入门
 
-本页假设你已经构建了 `loader.exe`，并下载了静态 BusyBox fixture（参见[安装](install.md)）。命令均为 PowerShell。
+本页假设你已经构建了 `elfo.exe`，并下载了静态 BusyBox fixture（参见[安装](install.md)）。命令均为 PowerShell。
 
 ## 1. 运行静态二进制文件
 
 `loader <program> [args...]` 会加载一个 ELF 文件并运行它。只有当第一个参数不是已存在的文件时，`run` 或 `build` 这样的子命令名才会被识别。
 
 ```powershell
-loader fixtures\alpine\busybox echo hi world
+elfo fixtures\alpine\busybox echo hi world
 ```
 
 在这种独立模式下，guest 的根目录是程序所在的文件夹（或 `ELFO_ROOT`），程序写入的文件会写到真实磁盘。设置 `ELFO_TMPFS=/tmp` 则会把 `/tmp` 保留在 RAM 中。参见[存储](storage.md)。
@@ -29,7 +29,7 @@ services:
     entrypoint: /bin/busybox
 '@ | Set-Content build.yml
 
-loader build rootfs build.yml -o app.tar
+elfo build rootfs build.yml -o app.tar
 ```
 
 该命令会打印类似 `[loader] image app.tar: <n> entries` 的一行。运行它：
@@ -41,10 +41,10 @@ services:
     image: app.tar
 '@ | Set-Content run.yml
 
-loader run app.tar -f run.yml sh -c "echo hello; exit 3"
+elfo run app.tar -f run.yml sh -c "echo hello; exit 3"
 ```
 
-guest 的退出码就是 `loader` 的退出码（此处为 3）。
+guest 的退出码就是 `elfo` 的退出码（此处为 3）。
 
 ## 3. 从 Dockerfile 构建
 
@@ -59,13 +59,13 @@ ENTRYPOINT ["/bin/busybox"]
 构建它，在本地存储中给它起一个名字，然后像运行 Docker 容器一样运行它：
 
 ```powershell
-loader build -t bb .\context
-loader run --name a -e X=42 bb sh -c 'echo v=$X; exit 3'
-loader ps -a
-loader logs a
-loader inspect -f "{{.State.ExitCode}}" a
-loader wait a
-loader rm a
+elfo build -t bb .\context
+elfo run --name a -e X=42 bb sh -c 'echo v=$X; exit 3'
+elfo ps -a
+elfo logs a
+elfo inspect -f "{{.State.ExitCode}}" a
+elfo wait a
+elfo rm a
 ```
 
 `run` 和 `create` 会像 Docker 那样拉取缺失的镜像（默认 `--pull missing`，另有 `always` 和 `never`）。带 `-f compose.yml` 的形式同样会下载缺失的镜像，并遵循文件中的 `pull_policy`。
@@ -73,10 +73,10 @@ loader rm a
 ## 4. 启动 Compose 项目
 
 ```powershell
-loader compose -f compose.yml -p proj up -d
-loader compose -f compose.yml -p proj ps
-loader compose -f compose.yml -p proj logs
-loader compose -f compose.yml -p proj down
+elfo compose -f compose.yml -p proj up -d
+elfo compose -f compose.yml -p proj ps
+elfo compose -f compose.yml -p proj logs
+elfo compose -f compose.yml -p proj down
 ```
 
 假设有一个名为 `db` 的服务，`ps` 会列出一个名为 `proj-db-1`、状态为 `Up` 的容器。同一项目网络上的服务可以通过名称互相访问。参见 [Compose](compose.md) 和[网络](networking.md)。

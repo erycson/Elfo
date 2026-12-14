@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const LOADER: &str = env!("CARGO_BIN_EXE_loader");
+const LOADER: &str = env!("CARGO_BIN_EXE_elfo");
 
 struct Environment {
     tmp: PathBuf,

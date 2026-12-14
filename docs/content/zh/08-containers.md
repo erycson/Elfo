@@ -25,10 +25,10 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 
 ## 启动
 
-带有 Docker 选项的 `loader run IMAGE [args]`（第一个参数以 `-` 开头且不是 `-f`）会创建记录和一个单服务的 Compose 文件（`compose.json`，服务名为 `app`），然后运行它。
+带有 Docker 选项的 `elfo run IMAGE [args]`（第一个参数以 `-` 开头且不是 `-f`）会创建记录和一个单服务的 Compose 文件（`compose.json`，服务名为 `app`），然后运行它。
 
 - 在前台时，输出显示到终端，同时也追加到容器日志中。
-- 使用 `-d` 以及 `start` 时，Elfo 会把 `loader run -f <compose.json>` 作为分离的进程启动（新的进程组，尽可能隐藏），其 stdout 和 stderr 追加到日志中。日志会在多次重启之间持续累积。
+- 使用 `-d` 以及 `start` 时，Elfo 会把 `elfo run -f <compose.json>` 作为分离的进程启动（新的进程组，尽可能隐藏），其 stdout 和 stderr 追加到日志中。日志会在多次重启之间持续累积。
 - `--rm` 会在容器退出时将其删除。
 
 每个 Docker 标志要么被映射，要么被接受但无效果，要么报错：
@@ -36,7 +36,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 - 映射到 Compose 键：`-d`、`--name`、`-e/--env`、`--env-file`、`-p/--publish`、`--expose`、`-v/--volume`、`--mount`、`--tmpfs`、`--network/--net`、`--network-alias`、`-h/--hostname`、`--domainname`、`-u/--user`、`-w/--workdir`、`--entrypoint`、`--restart`、`--health-*`、`--no-healthcheck`、`-m/--memory`、`--pids-limit`、`--add-host`、`--dns*`、`-l/--label`、`--label-file`、`--stop-signal`、`--stop-timeout`、`--read-only`、`--privileged`、`--init`。
 - 与 Docker 一样实现或校验(见下文"安全、namespace 与设备选项"):`--cap-add/--cap-drop`、`--security-opt`、`--group-add`、`--sysctl`、`--init`、`--ip/--ip6/--link-local-ip/--mac-address`、`--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime`、`--isolation`、`--device`、`--device-cgroup-rule`、`--gpus`、`--storage-opt`、`--annotation`、`--volume-driver`、`--platform`、`--sig-proxy`。
 - 接受但无效果:`--disable-content-trust`;`-a`/`--attach` 的值会被忽略。`--pull`(默认 `missing`,另有 `always`、`never`)决定是否先下载镜像,`--cidfile` 把容器 id 写入文件,`--log-driver` 和 `--log-opt` 映射到 `logging`(`max-size`、`max-file`;`none` 不保留日志),`--detach-keys` 会被校验。
-- 未知标志会以 `unknown option: X (see `loader run --help`)` 终止。
+- 未知标志会以 `unknown option: X (see `elfo run --help`)` 终止。
 
 `-P` 将镜像暴露的端口发布到主机的空闲端口。`--network` 接受 `none`、`host`、`bridge` 和 `default`，或已存在的用户网络的名称。
 
@@ -105,4 +105,4 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 
 `ps`、`inspect`、`top`、`stats`、`port`、`events`、`volume`、`network`、`system`、`version`、`info`、`images`、`tag`、`rmi`、`save`、`import`、`history`、`commit`、`login`、`logout`、`push`、`search`、`prune`、`image prune`、`builder prune` 和 `create` 均已实现。`--format` 接受 Go 模板的一个子集（字段路径、`json`、`index`、`join`、`len`、`lower`、`upper`、`title`、`split`、比较、`if`、`range`、`with` 以及 `table` 前缀）。
 
-`loader version` 和 `loader info` 将平台报告为 `linux/amd64`，存储驱动为 `elfo-ram`，隔离为 `appcontainer`。
+`elfo version` 和 `elfo info` 将平台报告为 `linux/amd64`，存储驱动为 `elfo-ram`，隔离为 `appcontainer`。

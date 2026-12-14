@@ -5,12 +5,12 @@ section: 指南
 
 # Compose
 
-`loader compose` 实现了 Docker Compose 命令行和 Compose 文件格式。本页介绍 Elfo 如何读取文件、如何命名资源，以及它增加或拒绝了什么。
+`elfo compose` 实现了 Docker Compose 命令行和 Compose 文件格式。本页介绍 Elfo 如何读取文件、如何命名资源，以及它增加或拒绝了什么。
 
 ## 用法
 
 ```powershell
-loader compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-directory D] [--dry-run] COMMAND
+elfo compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-directory D] [--dry-run] COMMAND
 ```
 
 命令：`up`、`down`、`ps`、`logs`、`exec`、`run`、`config`、`ls`、`start`、`stop`、`restart`、`kill`、`rm`、`pause`、`unpause`、`top`、`port`、`events`、`images`、`cp`、`create`、`wait`、`version`、`build`、`pull`、`push`、`scale`、`watch`、`attach`、`commit`、`export`、`stats`、`volumes`。
@@ -99,10 +99,10 @@ Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应�
 ## 会话示例
 
 ```powershell
-loader compose -f compose.yml -p proj up -d
-loader compose -f compose.yml -p proj ps
-loader compose -f compose.yml -p proj logs
-loader compose -f compose.yml -p proj down
+elfo compose -f compose.yml -p proj up -d
+elfo compose -f compose.yml -p proj ps
+elfo compose -f compose.yml -p proj logs
+elfo compose -f compose.yml -p proj down
 ```
 
 此处未涵盖的与 Docker Compose 的差异，请参见[兼容性](compatibility.md)。

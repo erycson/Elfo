@@ -5,7 +5,7 @@ section: Conceptos
 
 # Aislamiento
 
-`loader run <image>` puede ejecutar el invitado dentro de un AppContainer de Windows y un Job Object. Esta página explica las capas, lo que hacen realmente los límites y dónde es débil la frontera.
+`elfo run <image>` puede ejecutar el invitado dentro de un AppContainer de Windows y un Job Object. Esta página explica las capas, lo que hacen realmente los límites y dónde es débil la frontera.
 
 ## Las capas
 
@@ -72,7 +72,7 @@ Para los volúmenes, el hijo envía solicitudes por un canal de tubería (`ELFO_
 
 El proceso hijo se marca con la variable interna `ELFO_SANDBOX_CHILD=1`.
 
-Los pasos `RUN` de un Dockerfile ejecutan `loader run` con `ELFO_SANDBOX=0`. Las compilaciones de Docker se ejecutan como root, y la compilación necesita escribir en su sistema de archivos.
+Los pasos `RUN` de un Dockerfile ejecutan `elfo run` con `ELFO_SANDBOX=0`. Las compilaciones de Docker se ejecutan como root, y la compilación necesita escribir en su sistema de archivos.
 
 ## Frontera de seguridad
 

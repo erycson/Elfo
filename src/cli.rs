@@ -492,7 +492,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 value(&mut inline)?;
             }
             x if WITHOUT_EFFECT_FLAGS.contains(&x) => {}
-            x => return Err(format!("unknown option: {x} (see `loader run --help`)")),
+            x => return Err(format!("unknown option: {x} (see `elfo run --help`)")),
         }
     }
     let image = image.ok_or("`run` needs an image")?;

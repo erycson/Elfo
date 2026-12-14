@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const LOADER: &str = env!("CARGO_BIN_EXE_loader");
+const LOADER: &str = env!("CARGO_BIN_EXE_elfo");
 
 struct Environment {
     tmp: PathBuf,

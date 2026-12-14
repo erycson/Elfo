@@ -15,7 +15,7 @@ O Elfo é compilado a partir do código-fonte. Não há instalador.
 
 ## Compilar a partir do código-fonte
 
-O pacote Cargo se chama `loader`, e o binário é `loader.exe`.
+O pacote Cargo se chama `elfo`, e o binário é `elfo.exe`.
 
 ```powershell
 git clone https://github.com/erycson/Elfo
@@ -23,7 +23,7 @@ cd Elfo
 cargo build --release
 ```
 
-O resultado é `target\release\loader.exe`. Copie-o para qualquer lugar ou adicione sua pasta ao `PATH`. No restante desta documentação, `loader` designa esse executável.
+O resultado é `target\release\elfo.exe`. Copie-o para qualquer lugar ou adicione sua pasta ao `PATH`. No restante desta documentação, `elfo` designa esse executável.
 
 O crate depende de `flate2`, `iced-x86`, `ruzstd`, `saphyr`, `saphyr-parser`, `serde_json`, `tar` e `windows-sys`. O Cargo os baixa.
 
@@ -62,7 +62,7 @@ Os testes que precisam desses binários são ignorados, com uma mensagem, quando
 Execute um binário estático das fixtures:
 
 ```powershell
-.\target\release\loader.exe fixtures\alpine\busybox echo hi world
+.\target\release\elfo.exe fixtures\alpine\busybox echo hi world
 ```
 
 Saída esperada:
@@ -78,7 +78,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Sem argumentos, o `loader` imprime seu modo de uso:
+Sem argumentos, o `elfo` imprime seu modo de uso:
 
 ```text
 usage: loader <program> [args...] | build <rootfs> <compose.yml> -o <image> | run <image> [-f compose.yml] [args...]

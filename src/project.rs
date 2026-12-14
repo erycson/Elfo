@@ -1,4 +1,4 @@
-//! `loader compose`: a project of several services, like `docker compose`.
+//! `elfo compose`: a project of several services, like `docker compose`.
 //!
 //! The model comes from `resolve` (files, `.env`, merge, profiles...). Each service becomes one or
 //! more containers (`<project>-<service>-<n>`), each with a record of its own, a one-service
@@ -94,7 +94,7 @@ const GLOBAL_VALUES: &[&str] = &[
     "--parallel",
 ];
 
-/// `loader compose [global options] <command> [args]`.
+/// `elfo compose [global options] <command> [args]`.
 pub fn command(args: &[String]) -> i32 {
     let mut g = Global::default();
     let mut i = 0;
@@ -172,7 +172,7 @@ pub fn command(args: &[String]) -> i32 {
 }
 
 fn usage(code: i32) -> i32 {
-    let text = "usage: loader compose [-f file]... [-p name] [--env-file f] [--profile p] [--project-directory d] [--dry-run] COMMAND\n\
+    let text = "usage: elfo compose [-f file]... [-p name] [--env-file f] [--profile p] [--project-directory d] [--dry-run] COMMAND\n\
 commands: up down ps logs exec run config ls start stop restart kill rm pause unpause top port events images cp create wait version build pull push scale watch attach commit export stats volumes";
     if code == 0 {
         println!("{text}");

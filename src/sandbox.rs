@@ -1,7 +1,7 @@
 //! Sandbox mode (step 5):
 //! - `ELFO_SANDBOX=1`: the loader relaunches itself as a child inside a Job Object with a limit on
 //!   memory and processes.
-//! - `loader run <image>`: the default is the AppContainer (token with no capabilities, no access to anything
+//! - `elfo run <image>`: the default is the AppContainer (token with no capabilities, no access to anything
 //!   of the user's) inside the Job. `ELFO_SANDBOX=0` turns off all isolation (for debugging only).
 //!   The child is the whole loader (runtime and guest in the same process): the image and the Compose file
 //!   arrive through inherited memory sections, volumes are opened by the broker (this process,
@@ -148,7 +148,7 @@ pub fn run_child() -> Result<u32, String> {
     create_and_wait(l)
 }
 
-/// Runs `loader run` in the AppContainer: the parent is the file broker and keeps waiting.
+/// Runs `elfo run` in the AppContainer: the parent is the file broker and keeps waiting.
 pub fn run_appcontainer(
     e: &Input,
     compose: Option<&crate::compose::Manifest>,

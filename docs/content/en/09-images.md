@@ -14,7 +14,7 @@ Images live in `ELFO_HOME\images` as `<name:tag>.tar`. Names without a tag get `
 ## Building from a root file system
 
 ```powershell
-loader build <rootfs> <compose.yml> -o <image.tar>
+elfo build <rootfs> <compose.yml> -o <image.tar>
 ```
 
 This form is used when there are exactly two loose arguments. The folder becomes the image file system. The Compose file supplies the entrypoint or command (one is required). The command prints `[loader] image <output>: <n> entries`.
@@ -22,7 +22,7 @@ This form is used when there are exactly two loose arguments. The folder becomes
 ## Building from a Dockerfile
 
 ```powershell
-loader build [OPTIONS] <context>
+elfo build [OPTIONS] <context>
 ```
 
 The Dockerfile is `Dockerfile` or `dockerfile` in the context; `-f -` reads it from stdin. You need `-t name` or `-o output`, otherwise the command fails with "build needs -t name or -o output". A successful build prints `writing image sha256:<id>` and `naming to <name>`.
@@ -53,7 +53,7 @@ These are accepted with a warning and ignored: `--network`, `--add-host`, `--ssh
 
 An unknown instruction stops the build with `unknown instruction: X`. `FROM scratch` works, and other base images are taken from the store or pulled.
 
-`RUN` executes `loader run <image>` for the current stage with `ELFO_SANDBOX=0`, because the build acts as root.
+`RUN` executes `elfo run <image>` for the current stage with `ELFO_SANDBOX=0`, because the build acts as root.
 
 !!! note "Single layer"
     Each stage's file system is held in memory. The result is always a single-layer image.
@@ -65,8 +65,8 @@ An unknown instruction stops the build with `unknown instruction: X`. `FROM scra
 ## Running an image
 
 ```powershell
-loader run <image> [-f compose.yml] [args...]
-loader run -f compose.yml [args...]
+elfo run <image> [-f compose.yml] [args...]
+elfo run -f compose.yml [args...]
 ```
 
 An existing file path is used as is; otherwise the name is looked up in the store. `run` and `create` pull a missing image (`--pull missing` by default); with `-f`, the `pull_policy` of the Compose file applies. If the image defines neither `Entrypoint` nor `Cmd` and you pass no arguments, the command fails.

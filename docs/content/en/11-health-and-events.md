@@ -44,7 +44,7 @@ With a restart policy, an `unhealthy` container is killed: all processes receive
 
 ## Events
 
-Every state change is appended as a JSON line to `ELFO_HOME\events.jsonl`. Read them with `loader events` or `loader system events`.
+Every state change is appended as a JSON line to `ELFO_HOME\events.jsonl`. Read them with `loader events` or `elfo system events`.
 
 Fields: `status`, `id`, `Type` (`container`, `image`, `volume` or `network`), `Action`, `Actor` (`ID`, `Attributes`), `scope` (always `local`), `time`, `timeNano`, and `from` for containers.
 

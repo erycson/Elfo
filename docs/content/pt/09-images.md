@@ -14,7 +14,7 @@ As imagens ficam em `ELFO_HOME\images` como `<name:tag>.tar`. Nomes sem tag rece
 ## Construir a partir de um sistema de arquivos raiz
 
 ```powershell
-loader build <rootfs> <compose.yml> -o <image.tar>
+elfo build <rootfs> <compose.yml> -o <image.tar>
 ```
 
 Esta forma é usada quando há exatamente dois argumentos soltos. A pasta se torna o sistema de arquivos da imagem. O arquivo Compose fornece o entrypoint ou o comando (um dos dois é obrigatório). O comando imprime `[loader] image <output>: <n> entries`.
@@ -22,7 +22,7 @@ Esta forma é usada quando há exatamente dois argumentos soltos. A pasta se tor
 ## Construir a partir de um Dockerfile
 
 ```powershell
-loader build [OPTIONS] <context>
+elfo build [OPTIONS] <context>
 ```
 
 O Dockerfile é `Dockerfile` ou `dockerfile` no contexto; `-f -` o lê da stdin. Você precisa de `-t name` ou `-o output`, caso contrário o comando falha com "build needs -t name or -o output". Um build bem-sucedido imprime `writing image sha256:<id>` e `naming to <name>`.
@@ -53,7 +53,7 @@ Estas são aceitas com um aviso e ignoradas: `--network`, `--add-host`, `--ssh`,
 
 Uma instrução desconhecida interrompe o build com `unknown instruction: X`. `FROM scratch` funciona, e as outras imagens base são obtidas do store ou baixadas.
 
-`RUN` executa `loader run <image>` para o estágio atual com `ELFO_SANDBOX=0`, porque o build atua como root.
+`RUN` executa `elfo run <image>` para o estágio atual com `ELFO_SANDBOX=0`, porque o build atua como root.
 
 !!! note "Camada única"
     O sistema de arquivos de cada estágio é mantido na memória. O resultado é sempre uma imagem de camada única.
@@ -65,8 +65,8 @@ O `.dockerignore` é suportado, incluindo negações e `**`. Um `COPY` cuja orig
 ## Executar uma imagem
 
 ```powershell
-loader run <image> [-f compose.yml] [args...]
-loader run -f compose.yml [args...]
+elfo run <image> [-f compose.yml] [args...]
+elfo run -f compose.yml [args...]
 ```
 
 Um caminho de arquivo existente é usado como está; caso contrário, o nome é procurado no store. O `run` e o `create` baixam uma imagem que falta (`--pull missing` por padrão); com `-f`, vale o `pull_policy` do arquivo Compose. Se a imagem não define nem `Entrypoint` nem `Cmd` e você não passa argumentos, o comando falha.

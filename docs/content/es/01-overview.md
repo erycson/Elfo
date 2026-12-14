@@ -14,7 +14,7 @@ Sobre el cargador, Elfo ejecuta programas como contenedores ligeros e imita la C
 - Un traductor de syscalls. El código del invitado se ejecuta de forma nativa en la CPU; solo se emulan las llamadas al sistema.
 - Un simulador de lo que Windows no tiene: `mmap`, `/proc`, `fork`, señales, permisos Unix, pseudoterminales, IPC SysV, FIFO, inotify y más.
 - Un entorno de ejecución de contenedores para una sola máquina Windows. El aislamiento usa un AppContainer y un Job Object (consulta [Aislamiento](isolation.md)).
-- Una herramienta de línea de comandos con la forma de Docker: `loader run`, `loader build`, `loader ps`, `loader compose up` y el resto.
+- Una herramienta de línea de comandos con la forma de Docker: `elfo run`, `elfo build`, `elfo ps`, `elfo compose up` y el resto.
 
 ## Qué no es Elfo
 

@@ -15,7 +15,7 @@ Elfo is built from source. There is no installer.
 
 ## Build from source
 
-The Cargo package is named `loader`, and the binary is `loader.exe`.
+The Cargo package is named `elfo`, and the binary is `elfo.exe`.
 
 ```powershell
 git clone https://github.com/erycson/Elfo
@@ -23,7 +23,7 @@ cd Elfo
 cargo build --release
 ```
 
-The result is `target\release\loader.exe`. Copy it anywhere or add its folder to `PATH`. The rest of this documentation writes `loader` for this executable.
+The result is `target\release\elfo.exe`. Copy it anywhere or add its folder to `PATH`. The rest of this documentation writes `elfo` for this executable.
 
 The crate depends on `flate2`, `iced-x86`, `ruzstd`, `saphyr`, `saphyr-parser`, `serde_json`, `tar` and `windows-sys`. Cargo downloads them.
 
@@ -62,7 +62,7 @@ Tests that need these binaries are skipped, with a message, when the files are m
 Run a static binary from the fixtures:
 
 ```powershell
-.\target\release\loader.exe fixtures\alpine\busybox echo hi world
+.\target\release\elfo.exe fixtures\alpine\busybox echo hi world
 ```
 
 Expected output:
@@ -78,7 +78,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-With no arguments, `loader` prints its usage:
+With no arguments, `elfo` prints its usage:
 
 ```text
 usage: loader <program> [args...] | build <rootfs> <compose.yml> -o <image> | run <image> [-f compose.yml] [args...]

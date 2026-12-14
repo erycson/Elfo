@@ -38,7 +38,7 @@ fn image(home: &Path, ctx: &Path) -> bool {
 }
 
 fn elfo(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_loader"))
+    Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(args)
         .env("ELFO_HOME", home)
         .envs(env.iter().copied())
@@ -96,7 +96,7 @@ fn published_port_reaches_from_host() {
         return;
     }
     let c = compose(&ctx, "    ports:\n      - \"18480:80\"\n");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_loader"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args([
             "run",
             "-f",
@@ -220,7 +220,7 @@ fn udp_port_is_published_and_separate_from_tcp() {
         &ctx,
         "    ports:\n      - \"127.0.0.1:18553:5353/udp\"\n      - \"127.0.0.1:18554:5353\"\n",
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_loader"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args([
             "run",
             "-f",
@@ -275,7 +275,7 @@ fn host_ip_limits_the_published_address() {
         return;
     }
     let c = compose(&ctx, "    ports:\n      - \"127.0.0.2:18556:80\"\n");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_loader"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args([
             "run",
             "-f",
@@ -311,7 +311,7 @@ fn host_ip_limits_the_published_address() {
     }
 }
 
-/// The host ports `loader port` lists for container `name`.
+/// The host ports `elfo port` lists for container `name`.
 fn host_ports(home: &Path, name: &str) -> Vec<u16> {
     let o = elfo(home, &[], &["port", name]);
     String::from_utf8_lossy(&o.stdout)

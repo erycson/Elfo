@@ -5,7 +5,7 @@ section: Concepts
 
 # Isolation
 
-`loader run <image>` can run the guest inside a Windows AppContainer and a Job Object. This page explains the layers, what the limits really do, and where the boundary is weak.
+`elfo run <image>` can run the guest inside a Windows AppContainer and a Job Object. This page explains the layers, what the limits really do, and where the boundary is weak.
 
 ## The layers
 
@@ -72,7 +72,7 @@ For volumes, the child sends requests over a pipe channel (`ELFO_CHANNEL`). The 
 
 The child process is marked with the internal variable `ELFO_SANDBOX_CHILD=1`.
 
-Dockerfile `RUN` steps run `loader run` with `ELFO_SANDBOX=0`. Docker builds run as root, and the build needs to write its file system.
+Dockerfile `RUN` steps run `elfo run` with `ELFO_SANDBOX=0`. Docker builds run as root, and the build needs to write its file system.
 
 ## Security boundary
 

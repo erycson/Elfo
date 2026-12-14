@@ -15,7 +15,7 @@ fn folder(name: &str) -> PathBuf {
 }
 
 fn elfo(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_loader"))
+    Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(args)
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())
@@ -64,7 +64,7 @@ impl Env {
         f.to_str().expect("utf8").to_string()
     }
 
-    /// `loader compose -p proj <args>`
+    /// `elfo compose -p proj <args>`
     fn c(&self, args: &[&str]) -> Output {
         let mut a = vec!["compose", "-p", "proj"];
         a.extend_from_slice(args);

@@ -100,15 +100,15 @@ HOME = {
     },
 }
 
-TERMINAL = r"""<b>PS C:\&gt;</b> loader run --rm alpine uname -a
+TERMINAL = r"""<b>PS C:\&gt;</b> elfo run --rm alpine uname -a
 Linux d3f7b2f9fa0b 6.1.0-elfo #1 elfo x86_64 Linux
 
-<b>PS C:\&gt;</b> loader compose up -d
+<b>PS C:\&gt;</b> elfo compose up -d
 Network shop_default  <i>Created</i>
 Container shop-api-1  <i>Started</i>
 Container shop-cache-1  <i>Started</i>
 
-<b>PS C:\&gt;</b> loader ps --format '{{.Names}}  {{.Image}}  {{.Ports}}'
+<b>PS C:\&gt;</b> elfo ps --format '{{.Names}}  {{.Image}}  {{.Ports}}'
 shop-api-1  alpine  0.0.0.0:8080-&gt;8080/tcp
 shop-cache-1  alpine"""
 

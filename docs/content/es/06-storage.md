@@ -19,14 +19,14 @@ Con `loader <program>`, la raíz del invitado es la carpeta del programa, o la c
 
 ```powershell
 $env:ELFO_TMPFS = "/tmp,/run"
-loader fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
+elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 ```
 
 Un valor de `/` pone todo en RAM. Si `ELFO_TMPFS` no está definida, todo está en disco.
 
 ## Modo contenedor
 
-En `loader run <image>`, el sistema de archivos de la imagen se carga en la memoria del cargador. Un contenedor con registro (`run` con opciones, `create`, Compose) guarda lo que cambia como capa escribible (`layer.tar` y `layer.changes`), así que `stop` y `start` lo conservan; `rm` y `--rm` la descartan. La forma corta `loader run <image>` no conserva nada. Para compartir datos o conservarlos tras `rm`, monta un volumen o un bind mount.
+En `elfo run <image>`, el sistema de archivos de la imagen se carga en la memoria del cargador. Un contenedor con registro (`run` con opciones, `create`, Compose) guarda lo que cambia como capa escribible (`layer.tar` y `layer.changes`), así que `stop` y `start` lo conservan; `rm` y `--rm` la descartan. La forma corta `elfo run <image>` no conserva nada. Para compartir datos o conservarlos tras `rm`, monta un volumen o un bind mount.
 
 ### Volúmenes
 

@@ -14,7 +14,7 @@ Las imágenes viven en `ELFO_HOME\images` como `<name:tag>.tar`. A los nombres s
 ## Construir desde un sistema de archivos raíz
 
 ```powershell
-loader build <rootfs> <compose.yml> -o <image.tar>
+elfo build <rootfs> <compose.yml> -o <image.tar>
 ```
 
 Esta forma se usa cuando hay exactamente dos argumentos sueltos. La carpeta se convierte en el sistema de archivos de la imagen. El archivo Compose aporta el punto de entrada o el comando (se requiere uno). El comando imprime `[loader] image <output>: <n> entries`.
@@ -22,7 +22,7 @@ Esta forma se usa cuando hay exactamente dos argumentos sueltos. La carpeta se c
 ## Construir desde un Dockerfile
 
 ```powershell
-loader build [OPTIONS] <context>
+elfo build [OPTIONS] <context>
 ```
 
 El Dockerfile es `Dockerfile` o `dockerfile` dentro del contexto; `-f -` lo lee desde la entrada estándar. Necesitas `-t name` o `-o output`; de lo contrario, el comando falla con "build needs -t name or -o output". Una compilación exitosa imprime `writing image sha256:<id>` y `naming to <name>`.
@@ -53,7 +53,7 @@ Se aceptan con una advertencia y se ignoran: `--network`, `--add-host`, `--ssh`,
 
 Una instrucción desconocida detiene la compilación con `unknown instruction: X`. `FROM scratch` funciona, y las demás imágenes base se toman del almacén o se descargan.
 
-`RUN` ejecuta `loader run <image>` para la etapa actual con `ELFO_SANDBOX=0`, porque la compilación actúa como root.
+`RUN` ejecuta `elfo run <image>` para la etapa actual con `ELFO_SANDBOX=0`, porque la compilación actúa como root.
 
 !!! note "Una sola capa"
     El sistema de archivos de cada etapa se mantiene en memoria. El resultado es siempre una imagen de una sola capa.
@@ -65,8 +65,8 @@ Se admite `.dockerignore`, incluidas las negaciones y `**`. Un `COPY` cuyo orige
 ## Ejecutar una imagen
 
 ```powershell
-loader run <image> [-f compose.yml] [args...]
-loader run -f compose.yml [args...]
+elfo run <image> [-f compose.yml] [args...]
+elfo run -f compose.yml [args...]
 ```
 
 Una ruta de archivo existente se usa tal cual; de lo contrario, el nombre se busca en el almacén. `run` y `create` descargan una imagen que falta (`--pull missing` por defecto); con `-f` se aplica el `pull_policy` del archivo Compose. Si la imagen no define `Entrypoint` ni `Cmd` y no pasas argumentos, el comando falla.

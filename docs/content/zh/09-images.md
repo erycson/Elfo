@@ -14,7 +14,7 @@ Elfo 镜像是 OCI 或 `docker save` 的 tar 文件。本页介绍如何构建�
 ## 从根文件系统构建
 
 ```powershell
-loader build <rootfs> <compose.yml> -o <image.tar>
+elfo build <rootfs> <compose.yml> -o <image.tar>
 ```
 
 当恰好有两个独立参数时使用这种形式。该文件夹成为镜像文件系统。Compose 文件提供 entrypoint 或 command（二者必须有其一）。该命令会打印 `[loader] image <output>: <n> entries`。
@@ -22,7 +22,7 @@ loader build <rootfs> <compose.yml> -o <image.tar>
 ## 从 Dockerfile 构建
 
 ```powershell
-loader build [OPTIONS] <context>
+elfo build [OPTIONS] <context>
 ```
 
 Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 stdin 读取。你需要 `-t name` 或 `-o output`，否则命令会以 "build needs -t name or -o output" 失败。构建成功会打印 `writing image sha256:<id>` 和 `naming to <name>`。
@@ -53,7 +53,7 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 
 未知指令会以 `unknown instruction: X` 终止构建。`FROM scratch` 可用，其他基础镜像从存储中获取或拉取。
 
-`RUN` 会针对当前阶段执行 `loader run <image>`，并带有 `ELFO_SANDBOX=0`，因为构建以 root 身份进行。
+`RUN` 会针对当前阶段执行 `elfo run <image>`，并带有 `ELFO_SANDBOX=0`，因为构建以 root 身份进行。
 
 !!! note "单层"
     每个阶段的文件系统都保存在内存中。结果始终是单层镜像。
@@ -65,8 +65,8 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 ## 运行镜像
 
 ```powershell
-loader run <image> [-f compose.yml] [args...]
-loader run -f compose.yml [args...]
+elfo run <image> [-f compose.yml] [args...]
+elfo run -f compose.yml [args...]
 ```
 
 已存在的文件路径会被原样使用；否则会在存储中查找该名称。`run` 和 `create` 会拉取缺失的镜像（默认 `--pull missing`）；使用 `-f` 时以 Compose 文件的 `pull_policy` 为准。如果镜像既没有定义 `Entrypoint` 也没有定义 `Cmd`，并且你也没有传入参数，命令会失败。

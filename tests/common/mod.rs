@@ -13,7 +13,7 @@ pub fn fixture(rel: &str) -> PathBuf {
 /// Runs `loader <program> <args...>` with extra variables and captures the output.
 #[allow(dead_code)]
 pub fn run_loader(program: &PathBuf, args: &[&str], env: &[(&str, &str)]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_loader"))
+    Command::new(env!("CARGO_BIN_EXE_elfo"))
         .arg(program)
         .args(args)
         .envs(env.iter().copied())

@@ -1645,7 +1645,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "pull_refresh_after" | "label_file" => {}
             "extends" | "secrets" | "configs" => {
                 return Err(format!(
-                    "{k}: must be resolved first (use `loader compose` or a resolved file)"
+                    "{k}: must be resolved first (use `elfo compose` or a resolved file)"
                 ));
             }
             "models" | "provider" => {

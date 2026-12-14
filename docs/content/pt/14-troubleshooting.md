@@ -11,7 +11,7 @@ O Git Bash converte argumentos como `/nonexistent` em `C:/Program Files/Git/none
 
 ```bash
 export MSYS_NO_PATHCONV=1
-loader fixtures/alpine/busybox ls /nonexistent
+elfo fixtures/alpine/busybox ls /nonexistent
 ```
 
 O PowerShell não faz isso.
@@ -24,13 +24,13 @@ O convidado só alcança arquivos do host por meio de volumes e bind mounts decl
 - O caminho é absoluto e não usa `..`.
 - Um link simbólico dentro do volume não aponta para fora dele.
 
-O AppContainer também precisa executar o executável do loader a partir de um local que ele consiga ler. Para isso, o Elfo copia o `loader.exe` para a pasta do perfil do AppContainer. Se você vir um erro de acesso ao iniciar um contêiner, tente `ELFO_SANDBOX=1` (apenas Job Object) para descobrir se o AppContainer é a causa.
+O AppContainer também precisa executar o executável do loader a partir de um local que ele consiga ler. Para isso, o Elfo copia o `elfo.exe` para a pasta do perfil do AppContainer. Se você vir um erro de acesso ao iniciar um contêiner, tente `ELFO_SANDBOX=1` (apenas Job Object) para descobrir se o AppContainer é a causa.
 
 ## Depuração com o isolamento desligado
 
 ```powershell
 $env:ELFO_SANDBOX = "0"
-loader run app.tar
+elfo run app.tar
 ```
 
 `ELFO_SANDBOX=0` remove o AppContainer e o Job Object. Use-o para separar um problema de isolamento de um problema de tradução e depois religue o isolamento.
@@ -39,7 +39,7 @@ loader run app.tar
 
 ```powershell
 $env:LOADER_TRACE = "1"
-loader fixtures\alpine\busybox echo hi 2> trace.log
+elfo fixtures\alpine\busybox echo hi 2> trace.log
 ```
 
 O loader imprime linhas `[trace]` no stderr. Para comparar os dois caminhos de interceptação, defina `ELFO_NO_TRAMP=1`.
@@ -52,11 +52,11 @@ O Elfo implementa parte da superfície de chamadas de sistema do Linux. Se um pr
 
 - O Job Object mata todos os processos de um contêiner quando o job é fechado, então os contêineres não devem sobreviver ao loader que os iniciou.
 - Os registros em `ELFO_HOME\run\<pid>` de processos que não existem mais são limpos na próxima vez que o Elfo listar contêineres, e esses contêineres são registrados com o código de saída 137.
-- Se precisar limpar manualmente, pare o contêiner com `loader kill <name>` ou `loader rm -f <name>`.
+- Se precisar limpar manualmente, pare o contêiner com `elfo kill <name>` ou `elfo rm -f <name>`.
 
 ## Antivírus
 
-O Elfo reescreve código de máquina na memória e executa um vectored exception handler, o que alguns produtos de segurança podem sinalizar. Se um produto bloquear ou deixar o loader lento, adicione uma exclusão para a pasta do `loader.exe`. Esta é uma precaução geral; o repositório não documenta um produto específico.
+O Elfo reescreve código de máquina na memória e executa um vectored exception handler, o que alguns produtos de segurança podem sinalizar. Se um produto bloquear ou deixar o loader lento, adicione uma exclusão para a pasta do `elfo.exe`. Esta é uma precaução geral; o repositório não documenta um produto específico.
 
 ## Erros de memória no convidado
 
