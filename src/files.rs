@@ -3009,6 +3009,23 @@ fn pread_fd(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
     })?
 }
 
+/// The size of `in_fd`, if it is a readable disk or memory file and `out_fd` is `/dev/null`:
+/// what `sendfile` moves between them needs no copy, as on Linux.
+pub fn discardable(out_fd: u64, in_fd: u64) -> Option<u64> {
+    let null = with_fd(out_fd, |e| matches!(e, Fd::Dev { dev: Dev::Null, .. }));
+    let file = with_fd(in_fd, |e| {
+        matches!(
+            e,
+            Fd::File { readable: true, .. } | Fd::Ram { readable: true, .. }
+        )
+    });
+    if null != Ok(true) || file != Ok(true) {
+        return None;
+    }
+    let st = fstat(in_fd).ok()?;
+    (st.mode & S_IFMT == S_IFREG).then_some(st.size)
+}
+
 pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
     with_fd(fd, |entry| match entry {
         Fd::File { f, name, .. } => {

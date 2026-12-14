@@ -533,8 +533,28 @@ pub fn copy_file_range(a: [u64; 6]) -> i64 {
 
 /// sendfile(out, in, offset, count).
 pub fn sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64 {
-    copy(in_fd, offset, out_fd, 0, count)
+    let Some(size) = files::discardable(out_fd, in_fd) else {
+        return copy(in_fd, offset, out_fd, 0, count);
+    };
+    let pos = match read_pos(offset) {
+        Some(p) => p as i64,
+        None => files::lseek(in_fd, 0, 1),
+    };
+    if pos < 0 {
+        return pos;
+    }
+    let n = count.min(MAX_RW).min(size.saturating_sub(pos as u64));
+    if offset == 0 {
+        files::lseek(in_fd, pos + n as i64, 0);
+    } else {
+        // SAFETY: the guest's off_t.
+        unsafe { mem::write(offset, 8, pos as u64 + n) };
+    }
+    n as i64
 }
+
+/// The most Linux moves in one call.
+const MAX_RW: u64 = 0x7fff_f000;
 
 /// Position pointed to by the guest (off_t), if the pointer is not null.
 fn read_pos(addr: u64) -> Option<u64> {
