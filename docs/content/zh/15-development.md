@@ -112,6 +112,17 @@ cargo clippy --all-targets -- -D warnings
 - 把 1:1 的操作直接交给 Windows。
 - 每一步都以测试、一次 clippy 检查和一次提交收尾。
 
+## 提交与发布
+
+提交信息遵循 [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/)（`类型(范围): 描述`；`!` 或 `BREAKING CHANGE:` 脚注表示不兼容变更），版本号遵循 [SemVer](https://semver.org/)。版本号以 `0` 开头时，Elfo 处于 alpha 阶段，发布会标记为预发布。
+
+```powershell
+.\scripts\release.ps1 -DryRun   # 测试、构建和打包；不发布任何内容
+.\scripts\release.ps1           # 同上，然后提交、打标签、推送并创建 GitHub release
+```
+
+版本号由上一个标签以来的提交决定：`feat` 增加次版本号，`fix` 和 `perf` 增加修订号，不兼容变更增加主版本号（主版本号为 `0` 时增加次版本号）。也可以用 `patch`、`minor`、`major` 或确切的 `x.y.z` 指定版本。发布说明由同样的提交生成（`-Notes 文件.md` 可替换）。
+
 ## 文档站点
 
 `docs\build.py` 从 `docs\content\<lang>\NN-slug.md` 构建站点。它需要 `python -m pip install markdown`。每个页面以一个 front matter 块（`title`、`section`）开头，数字前缀决定顺序。

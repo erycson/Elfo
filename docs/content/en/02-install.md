@@ -5,7 +5,7 @@ section: Getting started
 
 # Install
 
-Elfo is built from source. There is no installer.
+There is no installer. Published versions are on the [Releases page](https://github.com/erycson/Elfo/releases) (`elfo.exe`, or a zip, with SHA-256 sums); to build from source, see below.
 
 ## Requirements
 

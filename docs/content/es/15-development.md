@@ -112,6 +112,17 @@ Otras carpetas: `docs\` genera este sitio; `examples\` tiene un programa de ejem
 - Enviar las operaciones 1:1 directamente a Windows.
 - Terminar cada paso con una prueba, una pasada de clippy y un commit.
 
+## Commits y releases
+
+Los mensajes de commit siguen [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (`tipo(ámbito): descripción`; `!` o un pie `BREAKING CHANGE:` marca un cambio incompatible) y las versiones siguen [SemVer](https://semver.org/). Mientras la versión empiece por `0`, Elfo es alfa y los releases se marcan como pre-release.
+
+```powershell
+.\scripts\release.ps1 -DryRun   # pruebas, build y paquete; no se publica nada
+.\scripts\release.ps1           # lo mismo y después commit, tag, push y release en GitHub
+```
+
+La versión sale de los commits desde la última tag: `feat` sube el número minor, `fix` y `perf` el patch, y un cambio incompatible el major (el minor mientras sea `0`). `patch`, `minor`, `major` o un `x.y.z` exacto piden una versión. Las notas del release salen de los mismos commits (`-Notes archivo.md` las reemplaza).
+
 ## Sitio de documentación
 
 `docs\build.py` genera el sitio a partir de `docs\content\<lang>\NN-slug.md`. Requiere `python -m pip install markdown`. Cada página empieza con un bloque de front matter (`title`, `section`), y el prefijo numérico define el orden.

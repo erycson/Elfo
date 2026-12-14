@@ -5,7 +5,7 @@ section: 入门
 
 # 安装
 
-Elfo 需要从源码构建，没有安装程序。
+没有安装程序。已发布的版本在 [Releases 页面](https://github.com/erycson/Elfo/releases)（`elfo.exe` 或 zip，附 SHA-256 校验和）；从源码构建见下文。
 
 ## 要求
 

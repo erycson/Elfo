@@ -5,7 +5,7 @@ section: Primeiros passos
 
 # Instalação
 
-O Elfo é compilado a partir do código-fonte. Não há instalador.
+Não há instalador. As versões publicadas ficam na [página de Releases](https://github.com/erycson/Elfo/releases) (`elfo.exe` ou um zip, com somas SHA-256); para compilar a partir do código-fonte, veja abaixo.
 
 ## Requisitos
 
