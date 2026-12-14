@@ -684,6 +684,55 @@ fn files_of(bytes: &[u8]) -> Result<BTreeMap<String, Cow<'_, [u8]>>, String> {
     Ok(files)
 }
 
+/// An image of an archive that holds several: its names, and an archive of it alone.
+pub type Named = (Vec<String>, Vec<u8>);
+
+/// Splits a `docker save` archive of several images (`manifest.json` with several entries)
+/// into one archive each; `None` when it holds one image.
+pub fn split(bytes: &[u8]) -> Result<Option<Vec<Named>>, String> {
+    let files = files_of(bytes)?;
+    let Some(manifest) = files.get("manifest.json") else {
+        return Ok(None);
+    };
+    let manifest: serde_json::Value =
+        serde_json::from_slice(manifest).map_err(|e| format!("manifest.json: {e}"))?;
+    let Some(entries) = manifest.as_array().filter(|a| a.len() > 1) else {
+        return Ok(None);
+    };
+    let mut images = Vec::new();
+    for entry in entries {
+        let texts = |key: &str| entry[key].as_array().into_iter().flatten();
+        let tags = texts("RepoTags")
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect();
+        let mut paths: Vec<&str> = entry["Config"].as_str().into_iter().collect();
+        paths.extend(texts("Layers").filter_map(serde_json::Value::as_str));
+        paths.sort_unstable();
+        paths.dedup();
+        let mut w = tar::Writer::default();
+        let mut put = |path: &str, data: &[u8]| {
+            w.write(&Item {
+                path: path.to_string(),
+                kind: tar::FILE,
+                mode: 0o644,
+                data: data.to_vec(),
+                ..Item::default()
+            });
+        };
+        for path in paths {
+            let name = normalize(path)?.ok_or("empty path in manifest.json")?;
+            let data = files
+                .get(&name[1..])
+                .ok_or_else(|| format!("missing {path} in the image"))?;
+            put(path, data);
+        }
+        let own = serde_json::Value::Array(vec![entry.clone()]);
+        put("manifest.json", own.to_string().as_bytes());
+        images.push((tags, w.close()));
+    }
+    Ok(Some(images))
+}
+
 /// The configuration blob and the uncompressed layers of an image tar, as stored.
 pub fn blobs(bytes: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
     let files = files_of(bytes)?;

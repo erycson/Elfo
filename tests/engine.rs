@@ -936,3 +936,31 @@ fn a_killed_container_does_not_take_the_next_one_of_its_name() {
     assert!(all.contains("Created"), "{all}");
     let _ = elfo(&home, &["rm", "x"]);
 }
+
+#[test]
+fn an_archive_of_several_images_loads_each_one() {
+    let (home, ctx) = (folder("home-many"), folder("ctx-many"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/other\n",
+    )
+    .expect("write");
+    let ok = |home: &Path, args: &[&str]| {
+        let o = elfo(home, args);
+        assert!(o.status.success(), "{}", describe(&o));
+        text(&o)
+    };
+    ok(&home, &["build", "-t", "two", ctx.to_str().expect("utf8")]);
+    let ids = |home: &Path| ["bb", "two"].map(|n| ok(home, &["image-inspect", "-f", "{{.Id}}", n]));
+    let archive = ctx.join("both.tar");
+    let archive = archive.to_str().expect("utf8");
+    ok(&home, &["save", "-o", archive, "bb", "two"]);
+    let other = folder("home-many-loaded");
+    ok(&other, &["load", "-i", archive]);
+    let (saved, loaded) = (ids(&home), ids(&other));
+    assert_ne!(saved[0], saved[1]);
+    assert_eq!(saved, loaded);
+}
