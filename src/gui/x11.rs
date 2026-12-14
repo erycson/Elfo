@@ -149,6 +149,8 @@ struct Win {
     mapped: bool,
     override_redirect: bool,
     background: Background,
+    /// What a resize keeps of the content; 0 (Forget) is the protocol's default.
+    bit_gravity: u32,
     border_pixel: u32,
     cursor: u32,
     /// The events each client asked for.
@@ -168,7 +170,7 @@ impl Win {
         } else {
             Image::new(w, h, depth)?
         };
-        Some(Win {
+        let mut w = Win {
             parent,
             children: Vec::new(),
             x: 0,
@@ -182,6 +184,7 @@ impl Win {
             mapped: false,
             override_redirect: false,
             background: Background::None,
+            bit_gravity: 0,
             border_pixel: 0,
             cursor: 0,
             masks: Vec::new(),
@@ -189,7 +192,17 @@ impl Win {
             properties: HashMap::new(),
             host: None,
             placed: (0, 0),
-        })
+        };
+        w.discard();
+        Some(w)
+    }
+
+    /// Content the protocol leaves undefined (new, or dropped by a resize) is white, so that
+    /// what a program without a background draws in black, as xeyes does, can be seen.
+    fn discard(&mut self) {
+        if !self.input_only && self.visual != VISUAL_ARGB {
+            self.img.px.fill(0x00ff_ffff);
+        }
     }
 
     fn mask(&self) -> u32 {
@@ -529,7 +542,17 @@ impl X11 {
             min_keycode: 8,
             max_keycode: 255,
             vendor: b"Elfo".to_vec(),
-            pixmap_formats: vec![format(1, 1), format(8, 8), format(24, 32), format(32, 32)],
+            pixmap_formats: [
+                (1, 1),
+                (4, 8),
+                (8, 8),
+                (15, 16),
+                (16, 16),
+                (24, 32),
+                (32, 32),
+            ]
+            .map(|(depth, bits)| format(depth, bits))
+            .to_vec(),
             roots: vec![xproto::Screen {
                 root: ROOT,
                 default_colormap: COLORMAP,
@@ -561,6 +584,18 @@ impl X11 {
                     },
                     xproto::Depth {
                         depth: 8,
+                        visuals: Vec::new(),
+                    },
+                    xproto::Depth {
+                        depth: 4,
+                        visuals: Vec::new(),
+                    },
+                    xproto::Depth {
+                        depth: 15,
+                        visuals: Vec::new(),
+                    },
+                    xproto::Depth {
+                        depth: 16,
                         visuals: Vec::new(),
                     },
                 ],

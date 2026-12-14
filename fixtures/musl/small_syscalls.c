@@ -124,6 +124,9 @@ int main(void) {
     int high = fcntl(0, F_DUPFD, 600);
     check("high_fd", high == 600);
     check("close_range", syscall(SYS_close_range, 500, ~0u, 0) == 0 && fcntl(high, F_GETFD) == -1);
+    // setfsuid and setfsgid answer the previous id, also when they change nothing.
+    check("fsuid", syscall(SYS_setfsuid, 7) == 0 && syscall(SYS_setfsuid, -1) == 7 &&
+                       syscall(SYS_setfsuid, 0) == 7 && syscall(SYS_setfsgid, -1) == 0);
     long secs = 0;
     check("time", syscall(SYS_time, &secs) == secs && secs > 1000000000);
     void *head = 0;

@@ -293,7 +293,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                     disk::change_mode(&p, mode).map_err(|e| io_errno(&e))?;
                 }
                 if !crate::cred::root() {
-                    disk::change_owner(&p, crate::cred::euid(), crate::cred::egid())
+                    disk::change_owner(&p, crate::cred::fsuid(), crate::cred::fsgid())
                         .map_err(|e| io_errno(&e))?;
                 }
                 Ok(())

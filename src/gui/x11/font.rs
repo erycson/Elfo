@@ -128,10 +128,12 @@ fn names(pattern: &[u8], max: u16) -> Vec<String> {
     for size in SIZES {
         for (weight, slant) in [("medium", "r"), ("bold", "r"), ("medium", "i")] {
             let (points, width) = (size * 10 * 72 / 96, size * 11 / 2);
-            list.push(format!(
-                "-misc-fixed-{weight}-{slant}-normal--{size}-{points}-96-96-c-{}-iso10646-1",
-                width
-            ));
+            // Programs of a locale without UTF-8 ask for Latin-1, the first 256 characters.
+            for registry in ["iso10646-1", "iso8859-1"] {
+                list.push(format!(
+                    "-misc-fixed-{weight}-{slant}-normal--{size}-{points}-96-96-c-{width}-{registry}"
+                ));
+            }
         }
     }
     list.retain(|n| matches(pattern, n.as_bytes()));

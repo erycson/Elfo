@@ -176,7 +176,9 @@ pub fn open_slave(n: u32, flags: u64, held: Option<Arc<End>>) -> Result<Arc<End>
     if locked {
         return Err(-EIO);
     }
-    let kept = stash().remove(&n);
+    // Kept, so it can be opened again after being closed (xterm opens it, closes it and has the
+    // child open it again); the master lets it go with `release`.
+    let kept = stash().get(&n).cloned();
     let source = kept.or(held).ok_or(-EIO)?;
     let copy = |f: &File| f.try_clone().map_err(|e| super::io_errno(&e));
     let end = End::new(

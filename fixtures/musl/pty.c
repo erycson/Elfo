@@ -80,6 +80,10 @@ int main(void) {
     }
     char name[64];
     snprintf(name, sizeof name, "%s", ptsname(m));
+    // Through ioctl() the command arrives with its sign extended.
+    unsigned number = 99;
+    int asked = ioctl(m, TIOCGPTN, &number);
+    printf("number=%d/%u\n", asked, number);
     struct winsize w = {33, 101, 0, 0};
     ioctl(m, TIOCSWINSZ, &w);
     struct stat st;

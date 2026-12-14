@@ -22,17 +22,43 @@ static SUID: AtomicU32 = AtomicU32::new(0);
 static GID: AtomicU32 = AtomicU32::new(0);
 static EGID: AtomicU32 = AtomicU32::new(0);
 static SGID: AtomicU32 = AtomicU32::new(0);
+/// The ids of file access (`setfsuid`): the effective ones, until a program says otherwise.
+static FSUID: AtomicU32 = AtomicU32::new(0);
+static FSGID: AtomicU32 = AtomicU32::new(0);
 static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// The `group_add` ones, which every process the container is asked to run (`exec`) also has.
 static ADDED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// True for root: no permission checks.
 pub fn root() -> bool {
-    EUID.load(Relaxed) == 0 && crate::caps::has(1)
+    FSUID.load(Relaxed) == 0 && crate::caps::has(1)
 }
 
 pub fn euid() -> u32 {
     EUID.load(Relaxed)
+}
+
+pub fn fsuid() -> u32 {
+    FSUID.load(Relaxed)
+}
+
+pub fn fsgid() -> u32 {
+    FSGID.load(Relaxed)
+}
+
+/// `setfsuid`/`setfsgid`: always returns the previous id, changed or not.
+pub fn define_fs(gid: bool, value: u32) -> i64 {
+    let (fs, ids) = if gid {
+        (&FSGID, [&GID, &EGID, &SGID])
+    } else {
+        (&FSUID, [&UID, &EUID, &SUID])
+    };
+    let before = fs.load(Relaxed);
+    let held = ids.iter().any(|a| a.load(Relaxed) == value) || value == before;
+    if value != u32::MAX && (held || crate::caps::has(if gid { 6 } else { 7 })) {
+        fs.store(value, Relaxed);
+    }
+    i64::from(before)
 }
 
 pub fn egid() -> u32 {
@@ -170,10 +196,10 @@ pub fn define_user(user: &str) -> Result<(), String> {
 }
 
 fn set_identity(uid: u32, gid: u32, mut groups: Vec<u32>) {
-    for a in [&UID, &EUID, &SUID] {
+    for a in [&UID, &EUID, &SUID, &FSUID] {
         a.store(uid, Relaxed);
     }
-    for a in [&GID, &EGID, &SGID] {
+    for a in [&GID, &EGID, &SGID, &FSGID] {
         a.store(gid, Relaxed);
     }
     for id in ADDED.lock().expect("groups").iter() {
@@ -186,14 +212,14 @@ fn set_identity(uid: u32, gid: u32, mut groups: Vec<u32>) {
 
 /// Can the user do `wants` (R/W/X bits) on an object with this permission?
 pub fn allow(st: &Stat, wants: u32) -> bool {
-    let euid = EUID.load(Relaxed);
-    if euid == 0 {
+    let fsuid = FSUID.load(Relaxed);
+    if fsuid == 0 {
         // Executing a regular file requires at least one x bit, even for root.
         return wants & X == 0 || st.mode & S_IFMT != S_IFREG || st.mode & 0o111 != 0;
     }
-    let class = if st.uid == euid {
+    let class = if st.uid == fsuid {
         (st.mode >> 6) & 7
-    } else if st.gid == EGID.load(Relaxed) || GROUPS.lock().expect("groups").contains(&st.gid) {
+    } else if st.gid == FSGID.load(Relaxed) || GROUPS.lock().expect("groups").contains(&st.gid) {
         (st.mode >> 3) & 7
     } else {
         st.mode & 7
@@ -302,8 +328,8 @@ pub fn delete(g: &str) -> Result<(), i64> {
     folder(g)?;
     if let (Ok(p), Ok(a)) = (files::ops::stat_guest(parent(g)), files::ops::stat_guest(g))
         && p.mode & 0o1000 != 0
-        && a.uid != euid()
-        && p.uid != euid()
+        && a.uid != fsuid()
+        && p.uid != fsuid()
     {
         return Err(-EPERM);
     }
@@ -324,14 +350,14 @@ fn may_change(g: &str, mode: bool, new_owner: Option<(u32, u32)>) -> Result<(), 
     let Ok(s) = files::ops::stat_guest(g) else {
         return Ok(());
     };
-    if s.uid != euid() {
+    if s.uid != fsuid() {
         return Err(-EPERM);
     }
     if let Some((u, grp)) = new_owner {
         if u != u32::MAX && u != s.uid {
             return Err(-EPERM);
         }
-        if grp != u32::MAX && grp != s.gid && grp != EGID.load(Relaxed) && !groups().contains(&grp)
+        if grp != u32::MAX && grp != s.gid && grp != FSGID.load(Relaxed) && !groups().contains(&grp)
         {
             return Err(-EPERM);
         }
@@ -346,10 +372,10 @@ pub fn access(st: &Stat, wants: u32) -> bool {
     if (uid, gid) == (euid, egid) {
         return allow(st, wants);
     }
-    let (se, sg) = (EUID.swap(uid, Relaxed), EGID.swap(gid, Relaxed));
+    let (su, sg) = (FSUID.swap(uid, Relaxed), FSGID.swap(gid, Relaxed));
     let r = allow(st, wants);
-    EUID.store(se, Relaxed);
-    EGID.store(sg, Relaxed);
+    FSUID.store(su, Relaxed);
+    FSGID.store(sg, Relaxed);
     r
 }
 
@@ -416,6 +442,13 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
         }
         _ => return -EINVAL,
     }
+    // The ids of file access follow the effective ones.
+    let (fs, effective) = if gid {
+        (&FSGID, &EGID)
+    } else {
+        (&FSUID, &EUID)
+    };
+    fs.store(effective.load(Relaxed), Relaxed);
     if !gid {
         let after = [UID.load(Relaxed), EUID.load(Relaxed), SUID.load(Relaxed)];
         crate::caps::uids_changed(before, after);

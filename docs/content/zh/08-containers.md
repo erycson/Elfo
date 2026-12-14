@@ -107,7 +107,7 @@ elfo run --gui my-image my-program
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
 - X11：核心协议（窗口、绘图、pixmap、事件、selection）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
 - 不支持：X 扩展 XKB、XInput2、RandR、XFIXES、SHAPE 和 GLX，GPU 渲染（绘制由软件在共享内存中完成），声音，拖放，以及剪贴板中的图片。
-- 已用 Alpine 的 `foot` 终端和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，尚未用 xterm 等 X 程序或 GTK、Qt 等工具包测试。
+- 已用 Alpine 的 `foot` 终端、`xterm`、`xclock`、`xeyes` 和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，尚未用 GTK、Qt 等工具包测试。没有 SHAPE 扩展，因此窗口都是矩形（`xeyes` 显示为白色背景）。
 
 ## Compose 全局选项
 

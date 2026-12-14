@@ -91,8 +91,8 @@ impl Attr {
         let t = Time::now();
         Attr {
             mode,
-            uid: crate::cred::euid(),
-            gid: crate::cred::egid(),
+            uid: crate::cred::fsuid(),
+            gid: crate::cred::fsgid(),
             nlink: 1,
             atime: t,
             mtime: t,

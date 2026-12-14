@@ -1214,8 +1214,8 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
                         path,
                         &f,
                         S_IFREG | perm,
-                        crate::cred::euid(),
-                        crate::cred::egid(),
+                        crate::cred::fsuid(),
+                        crate::cred::fsgid(),
                     )
                 };
                 if flags & O_ACCMODE == O_WRONLY && flags & (O_APPEND | O_DSYNC) == 0 {

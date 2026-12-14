@@ -117,7 +117,7 @@ impl X11 {
                         } else {
                             xproto::WindowClass::INPUT_OUTPUT
                         },
-                        bit_gravity: 0u8.into(),
+                        bit_gravity: (w.bit_gravity as u8).into(),
                         win_gravity: 1u8.into(),
                         backing_planes: u32::MAX,
                         backing_pixel: 0,
@@ -434,7 +434,10 @@ impl X11 {
             }
             R::CreatePixmap(r) => {
                 self.free_id(i, r.pid)?;
-                if !matches!(r.depth, 1 | 8 | 24 | 32) || r.width == 0 || r.height == 0 {
+                if !matches!(r.depth, 1 | 4 | 8 | 15 | 16 | 24 | 32)
+                    || r.width == 0
+                    || r.height == 0
+                {
                     return Err(Error(VALUE, r.depth.into()));
                 }
                 let pixmap =
@@ -992,6 +995,7 @@ impl X11 {
                 background_pixel: r.value_list.background_pixel,
                 border_pixmap: r.value_list.border_pixmap,
                 border_pixel: r.value_list.border_pixel,
+                bit_gravity: r.value_list.bit_gravity,
                 override_redirect: r.value_list.override_redirect,
                 event_mask: r.value_list.event_mask,
                 do_not_propogate_mask: r.value_list.do_not_propogate_mask,
@@ -1054,6 +1058,9 @@ impl X11 {
         if let Some(b) = background {
             w.background = b;
         }
+        if let Some(g) = v.bit_gravity {
+            w.bit_gravity = u32::from(g);
+        }
         if let Some(p) = v.border_pixel {
             w.border_pixel = p;
         }
@@ -1115,6 +1122,43 @@ impl X11 {
         }
         if let Some(w) = self.window_mut(id) {
             Painter::new(&mut w.img, &gc).fill_rect(area);
+        }
+    }
+
+    /// Paints the background after the window went from the size `had` to its current one. A
+    /// program that asked for NorthWest (or Static) gravity keeps its content and gets only
+    /// the new strips painted; for the others it is discarded, as the protocol allows, so that
+    /// what is drawn again on the Expose does not land on top of the old picture.
+    pub(super) fn clear_resized(&mut self, id: u32, had: (i32, i32)) {
+        let Some(w) = self.window(id) else {
+            return;
+        };
+        let (width, height) = (w.w, w.h);
+        if !matches!(w.bit_gravity, 1 | 10) {
+            let all = w.rect();
+            if let Some(w) = self.window_mut(id) {
+                w.discard();
+            }
+            self.clear(id, all);
+            return;
+        }
+        for area in [
+            Rect {
+                x: had.0,
+                y: 0,
+                w: width - had.0,
+                h: height,
+            },
+            Rect {
+                x: 0,
+                y: had.1,
+                w: width.min(had.0),
+                h: height - had.1,
+            },
+        ] {
+            if area.w > 0 && area.h > 0 {
+                self.clear(id, area);
+            }
         }
     }
 
@@ -1339,25 +1383,7 @@ impl X11 {
             }
         }
         if resized {
-            // What is new gets the background.
-            for area in [
-                Rect {
-                    x: had.0,
-                    y: 0,
-                    w: width - had.0,
-                    h: height,
-                },
-                Rect {
-                    x: 0,
-                    y: had.1,
-                    w: width.min(had.0),
-                    h: height - had.1,
-                },
-            ] {
-                if area.w > 0 && area.h > 0 {
-                    self.clear(id, area);
-                }
-            }
+            self.clear_resized(id, had);
         }
         if managed {
             self.tell_position(id);

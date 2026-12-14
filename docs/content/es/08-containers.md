@@ -107,7 +107,7 @@ elfo run --gui mi-imagen mi-programa
 - Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (puntero y teclado), `wl_output`, `wl_data_device_manager` (portapapeles), `xdg_wm_base`, `xdg-decoration`.
 - X11: el protocolo principal (ventanas, dibujo, pixmaps, eventos, selecciones), las extensiones MIT-SHM, RENDER y BIG-REQUESTS y las tareas de un gestor de ventanas, así que no hace falta otro. Las fuentes del núcleo X se dibujan con la Consolas de Windows. Los programas X también tienen el portapapeles de Windows.
 - No soportado: las extensiones X XKB, XInput2, RandR, XFIXES, SHAPE y GLX, el renderizado por GPU (se dibuja por software, en memoria compartida), el sonido, arrastrar y soltar y las imágenes en el portapapeles.
-- Probado con el terminal `foot` de Alpine y con los programas de prueba del propio Elfo (`fixtures/musl/wayland.c` y `x11.c`), todavía no con programas X como xterm ni con toolkits como GTK o Qt.
+- Probado con el terminal `foot`, `xterm`, `xclock` y `xeyes` de Alpine y con los programas de prueba del propio Elfo (`fixtures/musl/wayland.c` y `x11.c`), todavía no con toolkits como GTK o Qt. No existe la extensión SHAPE, así que las ventanas son rectangulares (`xeyes` aparece con fondo blanco).
 
 ## Opciones globales de Compose
 

@@ -187,6 +187,8 @@ const SYS_SETRESUID: u64 = 117;
 const SYS_GETRESUID: u64 = 118;
 const SYS_SETRESGID: u64 = 119;
 const SYS_GETRESGID: u64 = 120;
+const SYS_SETFSUID: u64 = 122;
+const SYS_SETFSGID: u64 = 123;
 const SYS_GETPGID: u64 = 121;
 const SYS_GETSID: u64 = 124;
 const SYS_UTIME: u64 = 132;
@@ -604,6 +606,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SETUID | SYS_SETGID | SYS_SETREUID | SYS_SETREGID | SYS_SETRESUID | SYS_SETRESGID => {
             crate::cred::define(nr, [a[0], a[1], a[2]])
         }
+        SYS_SETFSUID | SYS_SETFSGID => crate::cred::define_fs(nr == SYS_SETFSGID, a[0] as u32),
         SYS_GETRESUID => crate::cred::read_res(false, [a[0], a[1], a[2]]),
         SYS_GETRESGID => crate::cred::read_res(true, [a[0], a[1], a[2]]),
         SYS_SETPGID => tree::define_group(a[0] as u32, a[1] as u32),

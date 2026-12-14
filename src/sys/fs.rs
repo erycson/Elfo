@@ -709,6 +709,8 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
 pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     const FIONREAD: u64 = 0x541B;
     const FIONBIO: u64 = 0x5421;
+    // The command is an unsigned int to the kernel: musl sends it with the sign extended.
+    let request = u64::from(request as u32);
     let flags = match files::getfl(fd) {
         Ok(f) => f,
         Err(e) => return e,

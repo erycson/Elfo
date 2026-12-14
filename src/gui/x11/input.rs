@@ -240,24 +240,7 @@ impl X11 {
         (w.w, w.h) = (width, height);
         w.img.resize(width, height);
         let area = w.rect();
-        for new in [
-            Rect {
-                x: had.0,
-                y: 0,
-                w: width - had.0,
-                h: height,
-            },
-            Rect {
-                x: 0,
-                y: had.1,
-                w: width.min(had.0),
-                h: height - had.1,
-            },
-        ] {
-            if new.w > 0 && new.h > 0 {
-                self.clear(window, new);
-            }
-        }
+        self.clear_resized(window, had);
         self.tell_position(window);
         self.expose(window, area);
         self.damage_all(window);
