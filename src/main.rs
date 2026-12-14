@@ -4,6 +4,7 @@
 mod acl;
 mod afd;
 mod alu;
+mod bell;
 mod builder;
 mod caps;
 mod cli;

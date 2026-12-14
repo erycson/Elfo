@@ -203,20 +203,23 @@ pub fn poll(watches: &[Watch], how_much: Duration) -> Option<u32> {
     Some(request.finish(event).fold(0, |a, (_, e)| a | e))
 }
 
-/// Sleeps up to `how_much`, ending early on a signal or when a watched socket has something.
-/// True in the second case.
-pub fn wait(watches: &[Watch], how_much: Duration) -> bool {
+/// Sleeps up to `how_much`, ending early on a signal, when one of `bells` rings or when a
+/// watched socket has something. True in the last case.
+pub fn wait(watches: &[Watch], bells: &[HANDLE], how_much: Duration) -> bool {
     if watches.is_empty() {
-        signals::sleep(how_much);
+        signals::sleep_or(how_much, bells);
         return false;
     }
     let event = event();
     let mut request = Request::new(watches, i64::MAX);
     // SAFETY: `request` stays here until `finish`.
     if !unsafe { request.start(event) } {
-        signals::sleep(how_much);
+        signals::sleep_or(how_much, bells);
         return false;
     }
-    signals::sleep_or(how_much, event);
+    let mut others = [event; 1 + crate::bell::BELLS];
+    let n = bells.len().min(crate::bell::BELLS);
+    others[1..1 + n].copy_from_slice(&bells[..n]);
+    signals::sleep_or(how_much, &others[..1 + n]);
     request.finish(event).next().is_some()
 }

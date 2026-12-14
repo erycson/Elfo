@@ -2,8 +2,8 @@
 //! pipe, console and file: the loader polls each one without blocking.
 
 use super::{Fd, O_CLOEXEC, Table, install, pipe, with};
-use crate::afd;
 use crate::sys::errno::{EBADF, EEXIST, EINVAL, ENOENT, EPERM};
+use crate::{afd, bell};
 use std::collections::{BTreeMap, HashMap};
 use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex};
@@ -84,16 +84,57 @@ pub fn readiness(fd: u64) -> u32 {
     with(|t| from_fd(t, fd))
 }
 
-/// The sockets behind `(fd, wanted events)` pairs, to sleep on.
-pub fn watch_fds(wanted: &[(u64, u32)]) -> Vec<afd::Watch> {
+/// What a wait on a set of descriptors can sleep on.
+#[derive(Default)]
+pub struct Watched {
+    pub sockets: Vec<afd::Watch>,
+    /// `(fd, wanted)` of the descriptors announced by a bell, and the bells.
+    pub belled: Vec<(u64, u32)>,
+    pub bells: u32,
+    /// Some descriptor wakes nobody: only looking at it again tells.
+    pub deaf: bool,
+}
+
+/// Sorts `(fd, wanted events)` pairs by what wakes a wait for them.
+pub fn watch_fds(wanted: &[(u64, u32)]) -> Watched {
     with(|t| {
-        let mut out = Vec::new();
+        let mut out = Watched::default();
         for &(fd, wants) in wanted {
-            if let Some(Some(Fd::Socket(s))) = t.fds.get(fd as usize) {
-                s.watch(wants, &mut out);
+            let bell = match t.fds.get(fd as usize) {
+                Some(Some(Fd::Socket(s))) => {
+                    let before = out.sockets.len();
+                    s.watch(wants, &mut out.sockets);
+                    out.deaf |= out.sockets.len() == before;
+                    None
+                }
+                Some(Some(Fd::Pipe { ino, .. })) => Some(*ino),
+                Some(Some(Fd::Object(o))) => {
+                    let key = o.bell();
+                    out.deaf |= key.is_none();
+                    key
+                }
+                // A signal ends any sleep.
+                Some(Some(Fd::Signals(..))) => None,
+                _ => {
+                    out.deaf = true;
+                    None
+                }
+            };
+            if let Some(key) = bell {
+                out.belled.push((fd, wants));
+                out.bells |= bell::of(key);
             }
         }
         out
+    })
+}
+
+/// Whether one of the descriptors announced by a bell already has what it is waited for.
+pub fn rang(belled: &[(u64, u32)]) -> bool {
+    with(|t| {
+        belled
+            .iter()
+            .any(|&(fd, wants)| from_fd(t, fd) & (wants | POLLERR | POLLHUP | POLLNVAL) != 0)
     })
 }
 
@@ -139,8 +180,8 @@ pub fn readiness_of(wanted: &[(u64, u32)]) -> Vec<u32> {
     })
 }
 
-/// The sockets of an epoll. An edge already reported is not waited for again.
-pub fn watch_set(epfd: u64) -> Vec<afd::Watch> {
+/// What an epoll can sleep on. An edge already reported is not waited for again.
+pub fn watch_set(epfd: u64) -> Watched {
     let wanted: Vec<(u64, u32)> = with(|t| {
         let Ok(c) = set(t, epfd) else {
             return Vec::new();

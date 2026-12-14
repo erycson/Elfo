@@ -3,6 +3,7 @@
 //! stream point (or the datagram) it belongs to. The handles are delivered to every process
 //! in the tree at send time: the sender may close and exit, and whoever receives closes the leftovers.
 
+use super::pipe::PipeFile;
 use super::socket::Socket;
 use super::{Dev, Fd, RamNode, locks};
 use crate::ram::{Cursor, common, common::Vector};
@@ -462,12 +463,13 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
     let file = |h: HANDLE| unsafe { File::from_raw_handle(h) };
     match e.n() {
         PIPE => {
-            let f = Arc::new(file(h(e.n())));
+            let f = file(h(e.n()));
+            let (write, without_wait, ino) = (yes(e.n()), yes(e.n()), e.n());
             Fd::Pipe {
-                f,
-                write: yes(e.n()),
-                without_wait: Arc::new(AtomicBool::new(yes(e.n()))),
-                ino: e.n(),
+                f: PipeFile::new(f, ino),
+                write,
+                without_wait: Arc::new(AtomicBool::new(without_wait)),
+                ino,
             }
         }
         SOCKET => {

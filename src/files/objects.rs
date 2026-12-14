@@ -7,7 +7,7 @@ use super::meta::{S_IFIFO, Stat};
 use crate::ram::{RamNode, common};
 use crate::sys::errno::*;
 use crate::sysv::QueueMq;
-use crate::{signals, sys, threads};
+use crate::{bell, signals, sys, threads};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
@@ -163,7 +163,7 @@ impl Object {
         if self.without_wait.load(Relaxed) {
             return Ok(());
         }
-        match fifo::wait(false, || f.rendezvous(gens)) {
+        match fifo::wait(false, None, || f.rendezvous(gens)) {
             r if r < 0 => Err(r),
             _ => Ok(()),
         }
@@ -286,12 +286,28 @@ impl Object {
         }
     }
 
+    /// The key of its bell, if whoever changes it rings one.
+    pub fn bell(&self) -> Option<u64> {
+        match &self.kind {
+            Kind::Event { node, .. } => Some(node.meta.ino),
+            Kind::Fifo(f) => Some(f.key()),
+            _ => None,
+        }
+    }
+
     /// Repeats `attempt` until it gives a result, the wait is interrupted or the descriptor does not wait.
     fn wait(&self, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
+        let bell = self.bell().map_or(0, bell::of);
+        let mut listening: Option<bell::Listening> = None;
         loop {
+            if let Some(l) = &listening {
+                l.reset();
+            }
             {
                 let _t = common::lock();
                 if let Some(r) = attempt() {
+                    drop(_t);
+                    self.ring();
                     return r;
                 }
             }
@@ -301,7 +317,18 @@ impl Object {
             if signals::delivery() || threads::dying() {
                 return -ERESTART;
             }
-            signals::sleep(Duration::from_millis(1));
+            if listening.is_none() {
+                listening = Some(bell::listen(bell));
+                continue;
+            }
+            let bells: Vec<_> = listening.iter().flat_map(|l| l.handles()).collect();
+            signals::sleep_or(Duration::from_millis(1), &bells);
+        }
+    }
+
+    fn ring(&self) {
+        if let Some(key) = self.bell() {
+            bell::ring(key);
         }
     }
 
@@ -310,10 +337,12 @@ impl Object {
             if buf.is_empty() {
                 return if f.read { 0 } else { -EBADF };
             }
-            return fifo::wait(self.without_wait.load(Relaxed), || f.try_le(buf));
+            return fifo::wait(self.without_wait.load(Relaxed), self.bell(), || {
+                f.try_le(buf)
+            });
         }
         if let Kind::Inotify(i) = &self.kind {
-            return fifo::wait(self.without_wait.load(Relaxed), || i.try_le(buf));
+            return fifo::wait(self.without_wait.load(Relaxed), None, || i.try_le(buf));
         }
         if buf.len() < 8 {
             return -EINVAL;
@@ -373,7 +402,7 @@ impl Object {
         }
         let mut done = 0;
         while done < data.len() {
-            let r = fifo::wait(self.without_wait.load(Relaxed), || {
+            let r = fifo::wait(self.without_wait.load(Relaxed), self.bell(), || {
                 f.try_write(&data[done..])
             });
             if r < 0 {

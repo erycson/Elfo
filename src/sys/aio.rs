@@ -252,7 +252,7 @@ pub fn get_events(id: u64, min: u64, max: u64, out: u64, timeout: u64) -> i64 {
                 deadline.map_or(step, |d| step.min(d - now)),
             )
         };
-        signals::sleep_or(step, wake.as_raw_handle());
+        signals::sleep_or(step, &[wake.as_raw_handle()]);
         if signals::delivery() || threads::dying() {
             return if taken > 0 { taken as i64 } else { -EINTR };
         }

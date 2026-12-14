@@ -7,10 +7,11 @@ use super::wait::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use super::{Fd, O_CLOEXEC, O_NONBLOCK, S_IFREG, Stat, install, io_errno, with};
 use crate::sys::errno::ERESTART;
 use crate::sys::errno::{EAGAIN, EINVAL, EPIPE};
-use crate::{signals, threads};
+use crate::{bell, signals, threads};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,8 +37,42 @@ const PIPE_CONNECTED: u32 = 3;
 
 /// Capacity of a pipe on Linux.
 const CAPACITY: u32 = 64 << 10;
+/// Largest write that is never split.
+const PIPE_BUF: usize = 4096;
 
 static NUMBER: AtomicU64 = AtomicU64::new(1);
+
+/// The host file of one end, shared by its duplicates. Closing the last one rings the pipe's
+/// bell, so that whoever waits on the other end sees the end of file at once.
+pub struct PipeFile {
+    file: Option<File>,
+    ino: u64,
+}
+
+impl PipeFile {
+    pub fn new(file: File, ino: u64) -> Arc<PipeFile> {
+        Arc::new(PipeFile {
+            file: Some(file),
+            ino,
+        })
+    }
+}
+
+impl Deref for PipeFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        self.file.as_ref().expect("open until drop")
+    }
+}
+
+impl Drop for PipeFile {
+    fn drop(&mut self) {
+        // Closed first: the one woken has to find it closed.
+        drop(self.file.take());
+        bell::ring(self.ino);
+    }
+}
 
 /// Inode number of pipes and sockets.
 pub fn new_ino() -> u64 {
@@ -52,7 +87,7 @@ pub fn adopt(f: File, write: bool) -> i64 {
         install(
             &mut t.fds,
             Fd::Pipe {
-                f: Arc::new(f),
+                f: PipeFile::new(f, ino),
                 write,
                 without_wait: Arc::new(AtomicBool::new(false)),
                 ino,
@@ -101,7 +136,7 @@ pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
     // Pids differ between processes: the number is unique across the whole tree.
     let ino = new_ino();
     let end = |f, write| Fd::Pipe {
-        f: Arc::new(f),
+        f: PipeFile::new(f, ino),
         write,
         without_wait: Arc::new(AtomicBool::new(flags & O_NONBLOCK != 0)),
         ino,
@@ -165,11 +200,22 @@ fn read_raw(f: &File, buf: &mut [u8]) -> std::io::Result<usize> {
     }
 }
 
-pub fn read(f: &File, without_wait: bool, buf: &mut [u8]) -> i64 {
+/// `ino` names the pipe's bell (0: nobody rings for this one).
+pub fn read(f: &File, ino: u64, without_wait: bool, buf: &mut [u8]) -> i64 {
     let mut turns = 0u32;
+    let mut listening: Option<bell::Listening> = None;
     loop {
+        if let Some(l) = &listening {
+            l.reset();
+        }
         match read_raw(f, buf) {
-            Ok(n) => return n as i64,
+            Ok(n) => {
+                // A writer or a poll may be waiting for room.
+                if ino != 0 {
+                    bell::ring(ino);
+                }
+                return n as i64;
+            }
             Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
                 if without_wait {
                     return -EAGAIN;
@@ -185,9 +231,12 @@ pub fn read(f: &File, without_wait: bool, buf: &mut [u8]) -> i64 {
         turns = turns.saturating_add(1);
         if turns < 64 {
             threads::run_blocking(std::thread::yield_now);
+        } else if ino != 0 && listening.is_none() {
+            listening = Some(bell::listen(bell::of(ino)));
         } else {
             let step = u64::from(turns - 63).min(100) * 10;
-            signals::sleep(Duration::from_micros(step));
+            let bells: Vec<_> = listening.iter().flat_map(|l| l.handles()).collect();
+            signals::sleep_or(Duration::from_micros(step), &bells);
         }
     }
 }
@@ -200,7 +249,8 @@ pub fn ready_read(h: HANDLE) -> u32 {
     }
 }
 
-pub fn ready_write(h: HANDLE) -> u32 {
+/// Bytes a write takes without waiting; None with the read end closed.
+fn room(h: HANDLE) -> Option<usize> {
     // FILE_PIPE_LOCAL_INFORMATION: ten ULONGs.
     let mut info = [0u32; 10];
     // SAFETY: output structure, all zeroes is valid.
@@ -215,11 +265,16 @@ pub fn ready_write(h: HANDLE) -> u32 {
             FILE_PIPE_LOCAL_INFORMATION,
         )
     };
-    if st < 0 || info[8] != PIPE_CONNECTED {
-        return POLLERR | WRITE;
+    (st >= 0 && info[8] == PIPE_CONNECTED).then(|| info[7] as usize)
+}
+
+pub fn ready_write(h: HANDLE) -> u32 {
+    match room(h) {
+        None => POLLERR | WRITE,
+        // Linux only says there is space when PIPE_BUF fits.
+        Some(n) if n >= PIPE_BUF => WRITE,
+        Some(_) => 0,
     }
-    // Linux only says there is space when PIPE_BUF fits.
-    if info[7] >= 4096 { WRITE } else { 0 }
 }
 
 pub fn ready_input() -> u32 {
@@ -252,8 +307,27 @@ pub fn ready_input() -> u32 {
     }
 }
 
-/// Writes; with no reader returns -EPIPE (the caller handles SIGPIPE).
-pub fn write(mut f: &File, data: &[u8]) -> i64 {
+/// Writes; with no reader returns -EPIPE (the caller handles SIGPIPE). `ino` as in [`read`].
+pub fn write(f: &File, ino: u64, without_wait: bool, mut data: &[u8]) -> i64 {
+    // O_NONBLOCK: only what there is room for, so the host call does not wait. Up to `PIPE_BUF`
+    // is all or nothing, as on Linux.
+    if without_wait
+        && !data.is_empty()
+        && let Some(room) = room(f.as_raw_handle())
+    {
+        if room == 0 || (data.len() <= PIPE_BUF && room < data.len()) {
+            return -EAGAIN;
+        }
+        data = &data[..data.len().min(room)];
+    }
+    let n = write_all(f, data);
+    if ino != 0 && n > 0 {
+        bell::ring(ino);
+    }
+    n
+}
+
+fn write_all(mut f: &File, data: &[u8]) -> i64 {
     let mut done = 0;
     loop {
         match threads::run_blocking(|| f.write(&data[done..])) {

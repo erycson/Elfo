@@ -413,11 +413,11 @@ pub fn rt_sigtimedwait(set: u64, info: u64, deadline: u64) -> i64 {
 /// Sleeps until `how_much`, or less if a signal arrives. Uses a high-resolution timer (the timeout
 /// of ordinary Windows waits rounds up to ~16 ms).
 pub fn sleep(how_much: Duration) {
-    sleep_or(how_much, std::ptr::null_mut());
+    sleep_or(how_much, &[]);
 }
 
-/// [`sleep`] that also ends when `other` (an event, or null) is set.
-pub fn sleep_or(how_much: Duration, other: HANDLE) {
+/// [`sleep`] that also ends when one of `others` (events) is set.
+pub fn sleep_or(how_much: Duration, others: &[HANDLE]) {
     let r = match CLOCK.get() {
         0 => {
             // SAFETY: anonymous timer.
@@ -437,8 +437,14 @@ pub fn sleep_or(how_much: Duration, other: HANDLE) {
     // 100 ns intervals, negative = relative.
     let deadline = -((how_much.as_nanos() / 100).max(1) as i64);
     let e = threads::event();
-    let targets = [e, r, other];
-    let count = if other.is_null() { 2 } else { 3 };
+    let mut targets = [std::ptr::null_mut(); 2 + 2 * crate::bell::BELLS];
+    targets[0] = e;
+    targets[1] = r;
+    let mut count = 2;
+    for (slot, &h) in targets[2..].iter_mut().zip(others) {
+        *slot = h;
+        count += 1;
+    }
     threads::run_blocking(|| {
         // SAFETY: this thread's handles.
         unsafe {

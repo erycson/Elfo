@@ -94,7 +94,7 @@ const DEVICES: &[(&str, Dev, u64)] = &[
 pub enum Fd {
     /// End of an anonymous NT pipe. `without_wait` (O_NONBLOCK) is shared by duplicates.
     Pipe {
-        f: Arc<File>,
+        f: Arc<pipe::PipeFile>,
         write: bool,
         without_wait: Arc<AtomicBool>,
         ino: u64,
@@ -1522,7 +1522,7 @@ pub fn available(fd: u64) -> Result<u32, i64> {
     }
     with_fd(fd, |entry| match entry {
         Fd::Pipe { f, .. } => Ok(pipe::available(
-            std::os::windows::io::AsRawHandle::as_raw_handle(&**f),
+            std::os::windows::io::AsRawHandle::as_raw_handle(&***f),
         )
         .unwrap_or(0)),
         _ => Err(-crate::sys::errno::ENOTTY),
@@ -1650,8 +1650,8 @@ pub fn close_sockets() {
     scm_rights::end();
     with(|t| {
         for slot in &mut t.fds {
-            // And the terminals, so their numbers are free again.
-            if matches!(slot, Some(Fd::Socket(_) | Fd::Pty(_))) {
+            // And the terminals, so their numbers are free again; the pipes, to ring their bells.
+            if matches!(slot, Some(Fd::Socket(_) | Fd::Pty(_) | Fd::Pipe { .. })) {
                 *slot = None;
             }
         }
@@ -1660,8 +1660,8 @@ pub fn close_sockets() {
 
 enum End {
     Input,
-    /// Pipe file, write end, O_NONBLOCK.
-    Pipe(Arc<File>, bool, bool),
+    /// Pipe file, write end, O_NONBLOCK, inode.
+    Pipe(Arc<pipe::PipeFile>, bool, bool, u64),
 }
 
 fn pipe_end(fd: u64) -> Option<End> {
@@ -1671,11 +1671,12 @@ fn pipe_end(fd: u64) -> Option<End> {
             f,
             write,
             without_wait,
-            ..
+            ino,
         } => Some(End::Pipe(
             Arc::clone(f),
             *write,
             without_wait.load(Ordering::Relaxed),
+            *ino,
         )),
         _ => None,
     })
@@ -1957,7 +1958,9 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
     // Pipes and host input can wait: without the table locked.
     match pipe_end(fd) {
         Some(End::Input) => return pipe::read_input(buf),
-        Some(End::Pipe(f, false, without_wait)) => return pipe::read(&f, without_wait, buf),
+        Some(End::Pipe(f, false, without_wait, ino)) => {
+            return pipe::read(&f, ino, without_wait, buf);
+        }
         _ => {}
     }
     with_fd(fd, |entry| match entry {
@@ -2055,8 +2058,8 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
     if let Some(s) = socket(fd) {
         return s.send(data, 0, None).map_or_else(|e| e, |n| n as i64);
     }
-    if let Some(End::Pipe(f, true, _)) = pipe_end(fd) {
-        return pipe::write(&f, data);
+    if let Some(End::Pipe(f, true, without_wait, ino)) = pipe_end(fd) {
+        return pipe::write(&f, ino, without_wait, data);
     }
     with_fd(fd, |entry| match entry {
         Fd::File {

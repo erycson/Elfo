@@ -268,6 +268,7 @@ fn clone_process(
         futex::in_child();
         crate::files::in_child();
         crate::afd::in_child();
+        crate::bell::in_child();
         crate::sysv::in_child();
         locks::in_child();
         if let Some(warning) = locked {

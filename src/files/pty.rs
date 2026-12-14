@@ -289,7 +289,7 @@ impl End {
             match pipe::available(self.rx.as_raw_handle()) {
                 None => return -EIO,
                 Some(0) => {}
-                Some(_) => return pipe::read(&self.rx, true, buf),
+                Some(_) => return pipe::read(&self.rx, 0, true, buf),
             }
             if self.without_wait.load(Ordering::Relaxed) {
                 return -EAGAIN;
@@ -323,7 +323,7 @@ impl End {
                     if canonical && let Some(line) = line_length(&self.rx, len) {
                         len = line;
                     }
-                    return pipe::read(&self.rx, true, &mut buf[..len]);
+                    return pipe::read(&self.rx, 0, true, &mut buf[..len]);
                 }
             }
             if self.without_wait.load(Ordering::Relaxed) {
@@ -369,7 +369,7 @@ impl End {
             (ready, eof, fed.signals)
         };
         if !ready.is_empty() {
-            let r = pipe::write(&self.tx, &ready);
+            let r = pipe::write(&self.tx, 0, false, &ready);
             if r < 0 {
                 return if r == -crate::sys::errno::EPIPE {
                     -EIO
@@ -403,7 +403,7 @@ impl End {
         } else {
             data
         };
-        let r = pipe::write(&self.tx, out);
+        let r = pipe::write(&self.tx, 0, false, out);
         match r {
             r if r == -crate::sys::errno::EPIPE => -EIO,
             r if r < 0 => r,
@@ -481,7 +481,7 @@ pub fn ioctl(end: &End, request: u64, arg: u64) -> Option<i64> {
         if arg != 1 {
             let mut chunk = [0u8; 4096];
             while pipe::available(end.rx.as_raw_handle()).is_some_and(|n| n > 0)
-                && pipe::read(&end.rx, true, &mut chunk) > 0
+                && pipe::read(&end.rx, 0, true, &mut chunk) > 0
             {}
         }
         return Some(0);

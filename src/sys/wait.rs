@@ -2,16 +2,25 @@
 
 use super::errno::{EFAULT, EINTR, EINVAL};
 use crate::files::wait::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
-use crate::{afd, mem, signals};
+use crate::{afd, bell, mem, signals};
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 const MAX_DESCRIPTORS: u64 = 4096;
 
+/// Yields before sleeping when nothing to sleep on would wake: pipes and the console say nothing.
+const SPINS: u32 = 64;
+
+thread_local! {
+    /// Waits left before spinning is tried again, after it found nothing.
+    static NO_SPIN: Cell<u32> = const { Cell::new(0) };
+}
+
 /// Repeats `check` until there is a result, the deadline passes (`None`) or a signal runs a
-/// handler. `watch` names the sockets whose traffic should wake it before the next timed look.
+/// handler. `watch` names what should wake it before the next timed look.
 fn until<T>(
     deadline: Option<Duration>,
-    watch: impl Fn() -> Vec<afd::Watch>,
+    watch: impl Fn() -> wait::Watched,
     mut check: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, i64> {
     let start = Instant::now();
@@ -19,8 +28,16 @@ fn until<T>(
     // Wakes by a socket that brought no result: past a few, only the timer is trusted.
     let mut false_wakes = 0u32;
     let mut watches = None;
+    let mut spins = 0;
+    let mut listening: Option<bell::Listening> = None;
     loop {
+        if let Some(l) = &listening {
+            l.reset();
+        }
         if let Some(r) = check() {
+            if (2..=spins).contains(&turns.saturating_add(1)) {
+                NO_SPIN.set(0);
+            }
             return Ok(Some(r));
         }
         if signals::delivery() {
@@ -30,16 +47,39 @@ fn until<T>(
         if deadline.is_some_and(|p| passed >= p) {
             return Ok(None);
         }
-        // First it only yields (fast response in pipelines); then it sleeps. With sockets the
-        // sleep ends on traffic, so there is no reason to spend CPU quota spinning.
+        // With sockets the sleep ends on traffic, and signals end any sleep: there is no
+        // reason to spend CPU quota spinning. Without sockets it first only yields, which
+        // answers fastest; when everything watched wakes a sleeper anyway, only as long as
+        // yielding has been finding something.
         turns += 1;
-        if turns == 2 {
-            watches = Some(watch());
+        let watched = &*watches.get_or_insert_with(&watch);
+        if watched.sockets.is_empty() {
+            if turns == 1 {
+                spins = SPINS;
+                if !watched.deaf {
+                    let skip = NO_SPIN.get();
+                    NO_SPIN.set(skip.saturating_sub(1));
+                    if skip != 0 {
+                        spins = 0;
+                    }
+                }
+            }
+            if turns < spins {
+                std::thread::yield_now();
+                continue;
+            }
+            if turns == spins && !watched.deaf {
+                NO_SPIN.set(15);
+            }
         }
-        let watched = watches.as_deref().unwrap_or_default();
-        if turns < if watched.is_empty() { 64 } else { 2 } {
-            std::thread::yield_now();
-            continue;
+        // Writers only ring for who is listening: after saying so, look once more, but only at
+        // what they write to.
+        if watched.bells != 0 && listening.is_none() {
+            let l = listening.insert(bell::listen(watched.bells));
+            l.reset();
+            if wait::rang(&watched.belled) {
+                continue;
+            }
         }
         let step = if passed < Duration::from_secs(1) {
             Duration::from_millis(1)
@@ -47,9 +87,10 @@ fn until<T>(
             Duration::from_millis(10)
         };
         let step = deadline.map_or(step, |p| step.min(p - passed));
+        let bells: Vec<_> = listening.iter().flat_map(|l| l.handles()).collect();
         if false_wakes > 4 {
-            signals::sleep(step);
-        } else if afd::wait(watched, step) {
+            signals::sleep_or(step, &bells);
+        } else if afd::wait(&watched.sockets, &bells, step) {
             false_wakes += 1;
         }
     }

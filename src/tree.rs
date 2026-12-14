@@ -90,6 +90,8 @@ struct Table {
     cache: crate::files::cache::Shared,
     /// New names on disk whose owner and mode are being recorded: started and finished.
     creations: [AtomicU32; 2],
+    /// Threads sleeping on each bell (see `bell`).
+    bells: [AtomicU32; crate::bell::BELLS],
     /// Host port behind each guest port (see `ports`), TCP then UDP; 0 is none. Untouched pages
     /// cost nothing.
     ports: [AtomicU16; PORTS],
@@ -103,6 +105,16 @@ static EVENT: AtomicUsize = AtomicUsize::new(0);
 static MY_VIRTUAL: AtomicU32 = AtomicU32::new(0);
 /// `--init`: pid 1 is the container's init and the program is its child (pid 2).
 static INIT: AtomicU32 = AtomicU32::new(0);
+
+/// How many threads of the container sleep on each bell; None before `start`.
+pub fn bells() -> Option<&'static [AtomicU32; crate::bell::BELLS]> {
+    table().map(|t| &t.bells)
+}
+
+/// Number that tells this container's named objects apart; None before `start`.
+pub fn root_id() -> Option<u32> {
+    table().map(|t| t.root.load(SeqCst))
+}
 
 /// The container's counters of creations started and finished; None before `start`.
 pub fn creations() -> Option<&'static [AtomicU32; 2]> {

@@ -2,6 +2,7 @@
 //! live in the tree's common memory, so any process that opens the name reaches the same
 //! pipe, whether or not it descends from the same fork. Windows only has 1:1 named pipes, which will not do.
 
+use crate::bell;
 use crate::ram::{RamNode, common};
 use crate::sys::errno::*;
 use crate::tree;
@@ -292,6 +293,8 @@ fn maybe_release(key: u64, a: u64) {
 
 impl Drop for Fifo {
     fn drop(&mut self) {
+        // Whoever sleeps on it sees the end of file or the broken pipe.
+        let key = self.key;
         let _t = common::lock();
         {
             let mut l = LOCAL.lock().expect("local fifos");
@@ -302,6 +305,8 @@ impl Drop for Fifo {
         let a = ring(self.ring);
         let _ = count(a, self_pid(), -i64::from(self.read), -i64::from(self.write));
         maybe_release(self.key, self.ring);
+        drop(_t);
+        bell::ring(key);
     }
 }
 
@@ -330,13 +335,23 @@ pub fn receive(key: u64, read: bool, write: bool, name: String) -> Result<Fifo, 
 }
 
 /// Waits until `attempt` yields a result, is interrupted, or the descriptor does not wait.
-pub fn wait(without_wait: bool, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
+/// With `key`, sleeps on its bell, and rings it once `attempt` succeeds.
+pub fn wait(without_wait: bool, key: Option<u64>, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
+    let mut listening: Option<bell::Listening> = None;
     loop {
-        {
+        if let Some(l) = &listening {
+            l.reset();
+        }
+        let result = {
             let _t = common::lock();
-            if let Some(r) = attempt() {
-                return r;
+            attempt()
+        };
+        if let Some(r) = result {
+            drop(listening);
+            if let Some(k) = key.filter(|_| r >= 0) {
+                bell::ring(k);
             }
+            return r;
         }
         if without_wait {
             return -EAGAIN;
@@ -344,6 +359,11 @@ pub fn wait(without_wait: bool, mut attempt: impl FnMut() -> Option<i64>) -> i64
         if signals::delivery() || threads::dying() {
             return -ERESTART;
         }
-        signals::sleep(Duration::from_millis(1));
+        if listening.is_none() {
+            listening = Some(bell::listen(key.map_or(0, bell::of)));
+            continue;
+        }
+        let bells: Vec<_> = listening.iter().flat_map(|l| l.handles()).collect();
+        signals::sleep_or(Duration::from_millis(1), &bells);
     }
 }

@@ -11,6 +11,11 @@ use crate::sys::errno::*;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Keys of the bells (see `bell`) of semaphore sets and message queues.
+const SEM_BELL: u64 = 1 << 56;
+const MSG_BELL: u64 = 2 << 56;
+const MQ_BELL: u64 = 3 << 56;
+
 const IPC_CREAT: u64 = 0o1000;
 const IPC_EXCL: u64 = 0o2000;
 const IPC_NOWAIT: u64 = 0o4000;
@@ -469,7 +474,7 @@ pub fn semtimedop(id: u64, sops: u64, n: u64, ts: u64) -> i64 {
             }
         }
     }
-    let r = fifo::wait(false, || {
+    let r = fifo::wait(false, Some(SEM_BELL | id), || {
         if let Some(r) = try_ops(id, &ops) {
             return Some(r);
         }
@@ -655,7 +660,7 @@ pub fn msgsnd(id: u64, msgp: u64, size: u64, flags: u64) -> i64 {
     }
     // SAFETY: the text follows right after the type.
     let text = unsafe { mem::slice(msgp + 8, size as usize) };
-    fifo::wait(flags & IPC_NOWAIT != 0, || {
+    fifo::wait(flags & IPC_NOWAIT != 0, Some(MSG_BELL | id), || {
         let Some(e) = find(MSG, id) else {
             return Some(-EIDRM);
         };
@@ -688,7 +693,7 @@ pub fn msgrcv(id: u64, msgp: u64, size: u64, kind: u64, flags: u64) -> i64 {
     if msgp == 0 {
         return -EFAULT;
     }
-    fifo::wait(flags & IPC_NOWAIT != 0, || {
+    fifo::wait(flags & IPC_NOWAIT != 0, Some(MSG_BELL | id), || {
         let Some(e) = find(MSG, id) else {
             return Some(-EIDRM);
         };
@@ -1033,7 +1038,7 @@ impl QueueMq {
         // SAFETY: `len` bytes of the guest's message.
         let text = unsafe { mem::slice(msg, len as usize) };
         let mut first = true;
-        fifo::wait(without_wait, || {
+        fifo::wait(without_wait, Some(MQ_BELL | self.q), || {
             let m = mq(self.q);
             if (m.msgs.len() as u64) >= m.maxmsg {
                 if !first && deadline.is_some_and(|p| Instant::now() >= p) {
@@ -1086,7 +1091,7 @@ impl QueueMq {
             mq(self.q).waiting += 1;
         }
         let mut first = true;
-        let r = fifo::wait(without_wait, || {
+        let r = fifo::wait(without_wait, Some(MQ_BELL | self.q), || {
             let m = mq(self.q);
             if m.msgs.len() == 0 {
                 if !first && deadline.is_some_and(|p| Instant::now() >= p) {
