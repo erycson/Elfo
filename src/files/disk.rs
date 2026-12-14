@@ -12,10 +12,12 @@ use crate::hostfs::Open as OpenOptions;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, RtlNtStatusToDosError};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING};
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -75,7 +77,25 @@ unsafe extern "system" {
         len: u32,
         class: u32,
     ) -> NTSTATUS;
+    fn NtQueryInformationByName(
+        object: *const OBJECT_ATTRIBUTES,
+        io: *mut IO_STATUS_BLOCK,
+        info: *mut c_void,
+        len: u32,
+        class: u32,
+    ) -> NTSTATUS;
+    fn RtlDosPathNameToNtPathName_U_WithStatus(
+        dos: *const u16,
+        nt: *mut UNICODE_STRING,
+        file_part: *mut c_void,
+        reserved: *mut c_void,
+    ) -> NTSTATUS;
+    fn RtlFreeUnicodeString(name: *mut UNICODE_STRING);
 }
+
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = 0xC000_0034_u32 as i32;
+const STATUS_OBJECT_PATH_NOT_FOUND: NTSTATUS = 0xC000_003A_u32 as i32;
 
 fn handle(f: &File) -> HANDLE {
     f.as_raw_handle() as HANDLE
@@ -127,6 +147,66 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
             FILE_STAT_LX_INFORMATION,
         )
     })?;
+    Ok(to_stat(&s, || {
+        read_link_handle(f).map_or(0, |t| t.len() as u64)
+    }))
+}
+
+/// `lstat` in one call, without opening the file (about eight times cheaper). `None`: a reparse
+/// point, or something this call does not answer, so take the long way.
+fn stat_by_name(path: &Path) -> Option<io::Result<Stat>> {
+    let dos: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut name = UNICODE_STRING {
+        Length: 0,
+        MaximumLength: 0,
+        Buffer: null_mut(),
+    };
+    // SAFETY: a terminated path; `name` receives a buffer that is freed below.
+    let made = unsafe {
+        RtlDosPathNameToNtPathName_U_WithStatus(dos.as_ptr(), &mut name, null_mut(), null_mut())
+    };
+    if made < 0 {
+        return None;
+    }
+    let object = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: null_mut(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut s = StatLx::default();
+    // SAFETY: the structure is only integers.
+    let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: the name and the buffers live across the call; the name is freed once, after it.
+    let status = unsafe {
+        let status = NtQueryInformationByName(
+            &object,
+            &mut io,
+            (&raw mut s).cast(),
+            size_of::<StatLx>() as u32,
+            FILE_STAT_LX_INFORMATION,
+        );
+        RtlFreeUnicodeString(&mut name);
+        status
+    };
+    match status {
+        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => {
+            Some(Err(nt(status).expect_err("a failure status")))
+        }
+        0.. if s.attributes & ATTR_REPARSE == 0 => Some(Ok(to_stat(&s, || 0).0)),
+        _ => None,
+    }
+}
+
+/// The name is certainly not there (asked in one cheap call).
+pub fn missing(path: &Path) -> bool {
+    matches!(stat_by_name(path), Some(Err(e)) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// The guest's `stat` of what Windows reports, and the `FileId`.
+fn to_stat(s: &StatLx, link_size: impl FnOnce() -> u64) -> (Stat, u64) {
     let link = s.attributes & ATTR_REPARSE != 0
         && matches!(s.tag, TAG_LX_SYMLINK | TAG_SYMLINK | TAG_MOUNT_POINT);
     let dir = !link && s.attributes & ATTR_DIRECTORY != 0;
@@ -159,7 +239,7 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
         None => (kind, perm),
     };
     let size = if link {
-        read_link_handle(f).map_or(0, |t| t.len() as u64)
+        link_size()
     } else if dir {
         4096
     } else {
@@ -194,11 +274,14 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
         mtime: time(s.write),
         ctime: time(s.change),
     };
-    Ok((st, s.file_id as u64))
+    (st, s.file_id as u64)
 }
 
 /// `lstat` of a host path.
 pub fn stat(path: &Path) -> io::Result<Stat> {
+    if let Some(r) = stat_by_name(path) {
+        return r;
+    }
     stat_handle(
         &open(path, FILE_READ_ATTRIBUTES | FILE_READ_EA)
             .or_else(|_| open(path, FILE_READ_ATTRIBUTES))?,
@@ -429,4 +512,31 @@ pub fn punch_open(f: &File, off: u64, n: u64) -> io::Result<()> {
     range[0..8].copy_from_slice(&off.to_le_bytes());
     range[8..16].copy_from_slice(&(off + n).to_le_bytes());
     control(f, FSCTL_SET_ZERO_DATA, &range, &mut []).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_one_call_stat_says_what_the_open_one_does() {
+        let dir = Path::new("target/tmp/stat-by-name");
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, b"1234").unwrap();
+        for path in [dir, &file] {
+            let path = std::path::absolute(path).unwrap();
+            let quick = stat_by_name(&path).expect("answered").unwrap();
+            let long =
+                stat_handle(&open(&path, FILE_READ_ATTRIBUTES | FILE_READ_EA).unwrap()).unwrap();
+            assert_eq!(
+                (quick.mode, quick.size, quick.ino, quick.nlink),
+                (long.mode, long.size, long.ino, long.nlink)
+            );
+        }
+        for gone in ["nothing", "nothing/inside"] {
+            assert!(missing(&std::path::absolute(dir.join(gone)).unwrap()));
+        }
+        assert!(!missing(&std::path::absolute(&file).unwrap()));
+    }
 }

@@ -90,7 +90,7 @@ BENCHES = [
               "pt": ("Criar 2 mil arquivos pequenos", "num volume"),
               "es": ("Crear 2.000 archivos pequeños", "en un volumen"),
               "zh": ("创建 2000 个小文件", "在卷中")},
-     "rows": [("Elfo", 0.6, "0.60 s"), ("Docker", 0.03, "0.03 s")]},
+     "rows": [("Elfo", 0.44, "0.44 s"), ("Docker", 0.03, "0.03 s")]},
     {"text": {"en": ("Read 2 GB already cached", "from a volume"),
               "pt": ("Ler 2 GB já em cache", "de um volume"),
               "es": ("Leer 2 GB ya en caché", "de un volumen"),

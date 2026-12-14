@@ -1163,8 +1163,15 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
 
 /// Opens a disk file; what gets created receives the requested mode.
 fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
-    let acc = flags & O_ACCMODE;
+    // A file that is already there takes one open; creating first would make it two. A failed open
+    // costs as much as one, so a name that is not there goes straight to the creation.
     if flags & O_CREAT != 0 {
+        if flags & O_EXCL == 0 && !disk::missing(path) {
+            match open_existing(path, flags) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                r => return r,
+            }
+        }
         match disk::create_new(path) {
             Ok(f) => {
                 let _ = if crate::cred::root() {
@@ -1178,14 +1185,20 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
                         crate::cred::egid(),
                     )
                 };
-                if acc == O_WRONLY && flags & (O_APPEND | O_DSYNC) == 0 {
+                if flags & O_ACCMODE == O_WRONLY && flags & (O_APPEND | O_DSYNC) == 0 {
                     return Ok(f);
                 }
             }
+            // Someone else created it in between.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && flags & O_EXCL == 0 => {}
             Err(e) => return Err(e),
         }
     }
+    open_existing(path, flags)
+}
+
+fn open_existing(path: &Path, flags: u64) -> io::Result<File> {
+    let acc = flags & O_ACCMODE;
     if acc != 0 && flags & O_TRUNC != 0 && flags & O_APPEND != 0 {
         // The standard library does not accept append with truncate in a single open.
         crate::mm::with_disk_loose(|| OpenOptions::new().write(true).truncate(true).open(path))?;
