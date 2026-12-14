@@ -443,6 +443,27 @@ fn undo_view(st: &mut State, s: u64) -> Result<(View, Saved), i64> {
     Ok((st.views.remove(&s).expect("view registered"), saved))
 }
 
+/// Is what `m` would map over `[a, b)` already there, untouched? So it is when a program loader
+/// maps a segment over its own mapping of the whole file: only the protection changes, and the view
+/// can stay.
+fn already_there(st: &mut State, a: u64, b: u64, m: &Map) -> bool {
+    let Origin::Image { node, .. } = &*m.origin else {
+        return false;
+    };
+    let same = st.views.range(..=a).next_back().is_some_and(|(&s, v)| {
+        s + v.len >= b
+            && v.private
+            && !m.shared
+            && v.off + (a - s) == m.off
+            && matches!(&*v.origin, Origin::Image { node: n, .. } if Arc::ptr_eq(n, node))
+    });
+    if !same || !points_in(st, a, b).is_empty() {
+        return false;
+    }
+    note_dirty(st, a, b);
+    st.dirty.range(a..b).next().is_none()
+}
+
 /// Applies the regions' protection to the views of [a, b).
 fn protect_views(st: &State, a: u64, b: u64) -> Result<(), i64> {
     for s in views_em(st, a, b) {
@@ -989,11 +1010,13 @@ fn patch_views(a: u64, b: u64) -> Result<(), i64> {
     let views: Vec<(u64, u64, Option<rewrite::Origin>)> = state(|st| {
         views_em(st, a, b)
             .into_iter()
-            .map(|s| {
+            .filter_map(|s| {
                 let v = &st.views[&s];
+                let (x, y) = (a.max(s), b.min(s + v.visible.next_multiple_of(PAGE)));
                 // Confused with a content hash only by a chance of 1 in 2^128.
-                let origin = section::image_size(&v.sec).map(|size| [v.sec_off, size << 1 | 1]);
-                (s, v.visible.next_multiple_of(PAGE), origin)
+                let origin =
+                    section::image_size(&v.sec).map(|size| [v.sec_off + (x - s), size << 1 | 1]);
+                (x < y).then(|| (x, y - x, origin))
             })
             .collect()
     });
@@ -1086,6 +1109,14 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
             ensure_managed(st, addr, end)?;
             if flags & MAP_FIXED_NOREPLACE != 0 && !is_free(st, addr, len) {
                 return Err(-EEXIST);
+            }
+            if let Some(m) = &map
+                && already_there(st, addr, end, m)
+            {
+                st.images.retain(|i| !i.overlaps(addr, end));
+                register(st, addr, len, prot, "[file]", Obj::File(m.clone()));
+                protect_views(st, addr, end)?;
+                return Ok(addr);
             }
             remove(st, addr, end)?;
             addr
@@ -1674,6 +1705,21 @@ pub fn brk(addr: u64) -> i64 {
 /// Registers a mapping for /proc/self/maps (image and stack, set up by the loader).
 pub fn record(addr: u64, len: u64, perms: u64, name: &str) {
     state(|st| register(st, addr, len, perms, name, Obj::Anon(None)));
+}
+
+/// Gives the mappings in `[addr, addr+len)` the name /proc/self/maps shows, whatever they are.
+pub fn set_name(addr: u64, len: u64, name: &str) {
+    state(|st| {
+        let end = addr + len;
+        divide_vma(st, addr);
+        divide_vma(st, end);
+        for s in vmas_em(st, addr, end) {
+            if let Some(v) = st.vmas.get_mut(&s).filter(|_| s >= addr) {
+                v.name = name.to_string();
+            }
+        }
+        join_vmas(st, addr, end);
+    });
 }
 
 /// Is there a view on page `p`?

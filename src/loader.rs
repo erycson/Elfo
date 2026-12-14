@@ -171,6 +171,7 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
         interp,
         argv,
         envp,
+        mapped: false,
     })
 }
 
@@ -410,8 +411,15 @@ fn read_interpreter(guest: &str) -> Result<(String, std::sync::Arc<Vec<u8>>, Elf
 /// Maps the image (and the interpreter), builds the stack and returns (entry, rsp).
 fn install(p: Program, mut kept: Vec<Loaded>) -> Result<(u64, u64), String> {
     let elf = &p.elf;
-    let base = map_image(elf, &p.data, &mut kept)?;
-    record_image(elf, base, &p.name);
+    let base = if p.mapped {
+        let base = map_file(elf, &p.path)?;
+        name_image(elf, base, &p.name);
+        base
+    } else {
+        let base = map_image(elf, &p.data, &mut kept)?;
+        record_image(elf, base, &p.name);
+        base
+    };
     let main_entry = base + elf.entry;
 
     let (entry, interp_base) = match &p.interp {
@@ -433,9 +441,93 @@ fn install(p: Program, mut kept: Vec<Loaded>) -> Result<(u64, u64), String> {
     );
     let aux = auxv(elf, base, main_entry, interp_base);
     let sp = stack::fill(stack_region, stack_base, &p.argv, &p.envp, &aux);
-    procfs::set_process(p.data, p.path, p.name, p.argv, p.envp);
+    let exe = (!p.mapped).then_some(p.data);
+    procfs::set_process(exe, p.path, p.name, p.argv, p.envp);
     trace!("entry=0x{entry:x} sp=0x{sp:x}");
     Ok((entry, sp))
+}
+
+/// Maps the segments of the executable at `path` from the file, as the kernel does: nothing is
+/// read until it is used, and only the code with something to patch is copied. Returns its base.
+fn map_file(elf: &Elf, path: &str) -> Result<u64, String> {
+    const MAP_PRIVATE_FIXED: u64 = 0x12;
+    const MAP_ANONYMOUS: u64 = 0x20;
+    let fd = files::open_at(files::ops::AT_FDCWD, path, 0, 0);
+    if fd < 0 {
+        return Err(format!("{path}: errno {}", -fd));
+    }
+    let (lo, hi) = elf_image::extent(elf, 0);
+    let base = if elf.is_dyn() {
+        mm::reserve(hi - lo)?.wrapping_sub(lo)
+    } else {
+        mm::reserve_fixed(lo, hi - lo)?;
+        0
+    };
+    let up = |a: u64| a.next_multiple_of(PAGE_SIZE);
+    let map = |at: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64| {
+        let r = mm::mmap(at, len, prot, flags, fd, off);
+        if r < 0 {
+            return Err(format!("{path}: mapping at 0x{at:x}: errno {}", -r));
+        }
+        Ok(())
+    };
+    let segments = elf.segments.iter().try_for_each(|s| {
+        let prot = protection(s.flags);
+        let start = base.wrapping_add(s.vaddr);
+        let (file_end, end) = (start + s.filesz, up(start + s.memsz));
+        let page = start & !(PAGE_SIZE - 1);
+        if s.filesz != 0 {
+            let off = s.offset & !(PAGE_SIZE - 1);
+            map(
+                page,
+                up(file_end) - page,
+                prot,
+                MAP_PRIVATE_FIXED,
+                fd as u64,
+                off,
+            )?;
+        }
+        let zeros = if s.filesz != 0 { up(file_end) } else { page };
+        // The rest of the last page of the file is the start of the zeros.
+        if s.memsz > s.filesz && s.filesz != 0 && s.flags & PF_W != 0 {
+            // SAFETY: inside the writable view mapped just above.
+            unsafe { std::ptr::write_bytes(file_end as *mut u8, 0, (zeros - file_end) as usize) };
+        }
+        if end > zeros {
+            map(
+                zeros,
+                end - zeros,
+                prot,
+                MAP_PRIVATE_FIXED | MAP_ANONYMOUS,
+                u64::MAX,
+                0,
+            )?;
+        }
+        Ok(())
+    });
+    files::close(fd as u64);
+    segments.map(|()| base)
+}
+
+/// The Linux protection of a segment.
+fn protection(flags: u32) -> u64 {
+    [
+        (PF_R, mm::PROT_READ),
+        (PF_W, mm::PROT_WRITE),
+        (PF_X, mm::PROT_EXEC),
+    ]
+    .iter()
+    .filter(|(pf, _)| flags & pf != 0)
+    .fold(0, |acc, (_, prot)| acc | prot)
+}
+
+/// Names the mapped segments of the executable in /proc/self/maps.
+fn name_image(elf: &Elf, base: u64, name: &str) {
+    for s in &elf.segments {
+        let start = (base + s.vaddr) & !(PAGE_SIZE - 1);
+        let end = (base + s.vaddr + s.memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        mm::set_name(start, end - start, name);
+    }
 }
 
 /// Registers each PT_LOAD segment in /proc/self/maps.
@@ -443,15 +535,7 @@ fn record_image(elf: &Elf, base: u64, name: &str) {
     for s in &elf.segments {
         let start = (base + s.vaddr) & !(PAGE_SIZE - 1);
         let end = (base + s.vaddr + s.memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let perms = [
-            (PF_R, mm::PROT_READ),
-            (PF_W, mm::PROT_WRITE),
-            (PF_X, mm::PROT_EXEC),
-        ]
-        .iter()
-        .filter(|(pf, _)| s.flags & pf != 0)
-        .fold(0, |acc, (_, prot)| acc | prot);
-        mm::record(start, end - start, perms, name);
+        mm::record(start, end - start, protection(s.flags), name);
     }
 }
 

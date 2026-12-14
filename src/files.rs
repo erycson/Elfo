@@ -1485,6 +1485,26 @@ pub fn close(fd: u64) -> i64 {
 }
 
 /// Entire contents of a guest file.
+/// The first `len` bytes of a file that can be mapped from the image, as it is there: what an
+/// executable too large to be copied on every execve needs read. `None` for any other file.
+pub fn mappable_head(dirfd: u64, path: &str, len: usize) -> Option<Vec<u8>> {
+    let fd = open_at(dirfd, path, 0, 0);
+    if fd < 0 {
+        return None;
+    }
+    let untouched =
+        matches!(source(fd as u64), Ok(Source::Ram(node)) if node.image_bytes().is_some());
+    let mut head = vec![0; len];
+    let n = if untouched {
+        read(fd as u64, &mut head)
+    } else {
+        0
+    };
+    close(fd as u64);
+    head.truncate(n.max(0) as usize);
+    (n > 0).then_some(head)
+}
+
 pub fn read_everything(dirfd: u64, path: &str) -> Result<Vec<u8>, i64> {
     let fd = open_at(dirfd, path, 0, 0);
     if fd < 0 {

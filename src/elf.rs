@@ -62,6 +62,12 @@ fn offset_of(d: &[u8], offset: u64, len: u64) -> Result<usize, String> {
 }
 
 pub fn parse(d: &[u8]) -> Result<Elf, String> {
+    parse_head(d, d.len() as u64)
+}
+
+/// The same from the first bytes of a file of `size` bytes: enough if the program headers and the
+/// interpreter's path are in them.
+pub fn parse_head(d: &[u8], size: u64) -> Result<Elf, String> {
     if d.len() < 64 || !d.starts_with(b"\x7fELF") {
         return Err("the file is not ELF".into());
     }
@@ -107,10 +113,7 @@ pub fn parse(d: &[u8]) -> Result<Elf, String> {
                 if filesz > memsz {
                     return Err(format!("segment at 0x{vaddr:x}: filesz > memsz"));
                 }
-                if offset
-                    .checked_add(filesz)
-                    .is_none_or(|e| e > d.len() as u64)
-                {
+                if offset.checked_add(filesz).is_none_or(|e| e > size) {
                     return Err(format!(
                         "segment at 0x{vaddr:x} runs past the end of the file"
                     ));

@@ -52,7 +52,7 @@ fn lock() -> MutexGuard<'static, Option<Process>> {
 
 /// Registers the guest's executable, name, argv and envp (at load and on each execve).
 pub fn set_process(
-    exe: std::sync::Arc<Vec<u8>>,
+    exe: Option<std::sync::Arc<Vec<u8>>>,
     path: String,
     guest_name: String,
     argv: Vec<String>,
@@ -64,7 +64,7 @@ pub fn set_process(
         Some(p) if path.starts_with("/proc/") => p.path.clone(),
         _ => path,
     };
-    let exe = (exe.len() <= crate::exec::LARGEST_KEPT).then_some(exe);
+    let exe = exe.filter(|e| e.len() <= crate::exec::LARGEST_KEPT);
     *g = Some(Process {
         exe,
         path,

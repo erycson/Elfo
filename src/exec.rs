@@ -29,6 +29,27 @@ pub struct Program {
     pub interp: Option<(String, Arc<Vec<u8>>, Elf)>,
     pub argv: Vec<String>,
     pub envp: Vec<String>,
+    /// The executable is mapped from its file, not copied: `data` only holds its first bytes.
+    pub mapped: bool,
+}
+
+/// What is read of an executable that is going to be mapped: the headers are in it.
+const HEAD: usize = 64 << 10;
+
+/// A large executable of the image, parsed from its first bytes: copying it whole would cost more
+/// than the rest of the execve, and the pages it does not run would be read for nothing.
+fn large(dirfd: u64, path: &str, follow: bool) -> Option<(Arc<Vec<u8>>, Elf)> {
+    let st = ops::stat_at(dirfd, path, follow).ok()?;
+    if st.size <= LARGEST_KEPT as u64
+        || st.mode & S_IFMT != S_IFREG
+        || st.mode & 0o111 == 0
+        || !crate::cred::allow(&st, crate::cred::X)
+    {
+        return None;
+    }
+    let head = files::mappable_head(dirfd, path, HEAD)?;
+    let elf = elf::parse_head(&head, st.size).ok()?;
+    Some((Arc::new(head), elf))
 }
 
 static PENDING: Mutex<Option<Box<Program>>> = Mutex::new(None);
@@ -146,7 +167,12 @@ fn prepare(
     let mut current = path;
     let mut dirfd = dirfd;
     for _ in 0..=MAX_SHEBANGS {
-        let data = read_program(dirfd, &current, follow)?;
+        let large = large(dirfd, &current, follow);
+        let mapped = large.is_some();
+        let (data, elf) = match large {
+            Some((data, elf)) => (data, Some(elf)),
+            None => (read_program(dirfd, &current, follow)?, None),
+        };
         if let Some((interp, arg)) = shebang(&data) {
             if interp.is_empty() {
                 return Err(-ENOEXEC);
@@ -160,7 +186,10 @@ fn prepare(
             dirfd = AT_FDCWD;
             continue;
         }
-        let elf = elf::parse(&data).map_err(|_| -ENOEXEC)?;
+        let elf = match elf {
+            Some(elf) => elf,
+            None => elf::parse(&data).map_err(|_| -ENOEXEC)?,
+        };
         let interp = match &elf.interp {
             Some(g) => Some(interpreter(g)?),
             None => None,
@@ -175,6 +204,7 @@ fn prepare(
             interp,
             argv,
             envp,
+            mapped,
         });
     }
     Err(-ELOOP)
