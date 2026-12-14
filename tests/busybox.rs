@@ -80,7 +80,7 @@ fn path_with_dotdot_is_refused() {
 fn cat_to_dev_null_still_moves_the_file_position() {
     let Some(bb) = busybox() else { return };
     // `sendfile` to /dev/null copies nothing, but consumes the file all the same.
-    let script = "echo 123456789 > /f; { cat >/dev/null; cat; echo end; } < /f";
+    let script = "{ cat >/dev/null; cat; echo end; } < /busybox";
     let out = run_loader(&bb, &["sh", "-c", script], &[]);
     assert_eq!(stdout(&out), "end\n", "{}", describe(&out));
 }
