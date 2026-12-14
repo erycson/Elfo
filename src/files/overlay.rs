@@ -15,6 +15,7 @@
 //!   thread) only touches the table with `try_lock`.
 
 use super::*;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
@@ -22,6 +23,8 @@ use std::time::Instant;
 const AGE: Duration = Duration::from_secs(1);
 /// New files in the layer at the same time.
 const MAX_INPUTS: usize = 4096;
+/// How often the layer is looked at for files old or big enough to go to disk.
+const SCAN: Duration = Duration::from_millis(50);
 
 struct Input {
     key: String,
@@ -36,14 +39,42 @@ struct Input {
 
 #[derive(Default)]
 struct Registry {
-    items: Vec<Input>,
-    /// Volume folder -> the same folder, canonical.
-    canonical: Vec<(PathBuf, String)>,
+    /// By guest path. Searches must not walk the list: thousands of files can be in it.
+    items: BTreeMap<String, Input>,
+    /// Host path in lower case -> guest path; what is inside a folder comes right after it.
+    hosts: BTreeMap<PathBuf, String>,
+    /// When the list was last looked at for what expired.
+    scanned: Option<Instant>,
+}
+
+impl Registry {
+    fn add(&mut self, e: Input) {
+        self.hosts.insert(low(&e.host), e.key.clone());
+        self.items.insert(e.key.clone(), e);
+        N.store(self.items.len(), Ordering::Relaxed);
+    }
+
+    fn take(&mut self, key: &str) -> Option<Input> {
+        let e = self.items.remove(key)?;
+        self.hosts.remove(&low(&e.host));
+        N.store(self.items.len(), Ordering::Relaxed);
+        Some(e)
+    }
+
+    /// The guest paths of the files whose host path is `target` or is inside it.
+    fn under(&self, target: &Path) -> Vec<String> {
+        self.hosts
+            .range(target.to_path_buf()..)
+            .take_while(|(host, _)| host.starts_with(target))
+            .map(|(_, key)| key.clone())
+            .collect()
+    }
 }
 
 static REG: Mutex<Registry> = Mutex::new(Registry {
-    items: Vec::new(),
-    canonical: Vec::new(),
+    items: BTreeMap::new(),
+    hosts: BTreeMap::new(),
+    scanned: None,
 });
 static N: AtomicUsize = AtomicUsize::new(0);
 /// There are written files whose descriptors are still `Fd::Ram`.
@@ -66,11 +97,7 @@ pub fn from(guest: &str) -> Option<Node> {
         return None;
     }
     let key = norm(guest)?;
-    reg()
-        .items
-        .iter()
-        .find(|e| e.key == key)
-        .map(|e| Arc::clone(&e.no))
+    reg().items.get(&key).map(|e| Arc::clone(&e.no))
 }
 
 /// `Stat` of a layer node: to the guest it is a disk file.
@@ -82,30 +109,7 @@ pub fn stat(no: &Node) -> Stat {
 
 /// Is the node of a file not yet written?
 pub fn eh(no: &Node) -> bool {
-    N.load(Ordering::Relaxed) != 0 && reg().items.iter().any(|e| Arc::ptr_eq(&e.no, no))
-}
-
-/// Is the volume's `parent` folder really the disk folder (no component is a link or junction)?
-fn parent_real(r: &mut Registry, volume: &Path, parent: &Path) -> bool {
-    let Ok(real) = crate::hostfs::canonicalize(parent) else {
-        return false;
-    };
-    let Ok(rel) = parent.strip_prefix(volume) else {
-        return false;
-    };
-    let vol = match r.canonical.iter().find(|(p, _)| p == volume) {
-        Some((_, v)) => v.clone(),
-        None => {
-            let Ok(c) = crate::hostfs::canonicalize(volume) else {
-                return false;
-            };
-            let v = c.to_string_lossy().to_lowercase();
-            r.canonical.push((volume.to_path_buf(), v.clone()));
-            v
-        }
-    };
-    let expected = PathBuf::from(&vol).join(rel);
-    low(&real) == low(&expected)
+    N.load(Ordering::Relaxed) != 0 && reg().items.values().any(|e| Arc::ptr_eq(&e.no, no))
 }
 
 fn not_exist(p: &Path) -> bool {
@@ -113,7 +117,7 @@ fn not_exist(p: &Path) -> bool {
 }
 
 /// Can the `guest` file be born in the layer? Returns the host path and the size limit.
-fn can_be_born(r: &mut Registry, guest: &str) -> Option<(PathBuf, u64)> {
+fn can_be_born(r: &Registry, guest: &str) -> Option<(PathBuf, u64)> {
     let (v, rest) = volume_of(guest)?;
     let c = v.cache.as_ref()?;
     if !cache::active() || v.only_read || r.items.len() >= MAX_INPUTS {
@@ -126,8 +130,9 @@ fn can_be_born(r: &mut Registry, guest: &str) -> Option<(PathBuf, u64)> {
     if !not_exist(&host) {
         return None;
     }
-    let parent = host.parent()?;
-    if !parent_real(r, &v.host, parent) {
+    // The parent is a folder, reached without any link in the way.
+    let parent = disk::stat(host.parent()?).ok()?;
+    if !parent.is_dir() || crate::files::crosses_link(Path::new(""), guest, false) {
         return None;
     }
     Some((host, c.limit()))
@@ -140,7 +145,7 @@ pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<
     let acc = flags & O_ACCMODE;
     let no = {
         let mut r = reg();
-        if let Some(e) = r.items.iter().find(|e| e.key == key) {
+        if let Some(e) = r.items.get(&key) {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                 return Some(-EEXIST);
             }
@@ -149,9 +154,9 @@ pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<
             if flags & O_CREAT == 0 || flags & O_DIRECTORY != 0 {
                 return None;
             }
-            let (host, limit) = can_be_born(&mut r, &key)?;
+            let (host, limit) = can_be_born(&r, &key)?;
             let no = RamNode::with_mode(S_IFREG | perm);
-            r.items.push(Input {
+            r.add(Input {
                 key,
                 host,
                 no: Arc::clone(&no),
@@ -159,7 +164,6 @@ pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<
                 limit,
                 failed: None,
             });
-            N.store(r.items.len(), Ordering::Relaxed);
             no
         }
     };
@@ -195,12 +199,10 @@ pub fn remove(guest: &str) -> bool {
         return false;
     };
     let mut r = reg();
-    let Some(i) = r.items.iter().position(|e| e.key == key) else {
+    let Some(e) = r.take(&key) else {
         return false;
     };
-    let e = r.items.remove(i);
     e.no.meta.change(|a| a.nlink = a.nlink.saturating_sub(1));
-    N.store(r.items.len(), Ordering::Relaxed);
     true
 }
 
@@ -212,12 +214,14 @@ pub fn rename(from: &str, to: &str, without_replace: bool) -> Option<Result<(), 
     }
     let (a, b) = (norm(from)?, norm(to)?);
     let mut r = reg();
-    r.items.iter().position(|e| e.key == a)?;
+    if !r.items.contains_key(&a) {
+        return None;
+    }
     if a == b {
         return Some(Ok(()));
     }
-    let j = r.items.iter().position(|e| e.key == b);
-    if j.is_some() && without_replace {
+    let taken = r.items.get(&b).map(|e| e.host.clone());
+    if taken.is_some() && without_replace {
         return Some(Err(-EEXIST));
     }
     let vol = |c: &str| volume_of(c).map(|(v, _)| v.guest.clone());
@@ -225,18 +229,16 @@ pub fn rename(from: &str, to: &str, without_replace: bool) -> Option<Result<(), 
         return None;
     }
     // A name already in the layer has a validated folder and path; a free one must be able to be born in it.
-    let host = match j {
-        Some(j) => r.items[j].host.clone(),
-        None => can_be_born(&mut r, &b)?.0,
+    let host = match taken {
+        Some(host) => host,
+        None => can_be_born(&r, &b)?.0,
     };
-    if let Some(j) = j {
-        let o = r.items.remove(j);
+    if let Some(o) = r.take(&b) {
         o.no.meta.change(|x| x.nlink = x.nlink.saturating_sub(1));
     }
-    let i = r.items.iter().position(|e| e.key == a)?;
-    r.items[i].key = b;
-    r.items[i].host = host;
-    N.store(r.items.len(), Ordering::Relaxed);
+    let mut e = r.take(&a)?;
+    (e.key, e.host) = (b, host);
+    r.add(e);
     Some(Ok(()))
 }
 
@@ -282,22 +284,24 @@ fn copy(no: &Node, f: &File) -> io::Result<()> {
     f.set_len(size)
 }
 
-/// Writes entry `i` and removes it from the layer.
-fn materialize(r: &mut Registry, i: usize) -> Result<(), i64> {
-    match write(&r.items[i]) {
+/// Writes the file of `key` and removes it from the layer.
+fn materialize(r: &mut Registry, key: &str) -> Result<(), i64> {
+    let Some(e) = r.items.get(key) else {
+        return Ok(());
+    };
+    match write(e) {
         Ok((size, mtime)) => {
-            let e = r.items.remove(i);
+            let e = r.take(key).expect("still there");
             ADOPTED
                 .lock()
                 .expect("adopted")
                 .push((e.no, e.host, size, mtime));
             PENDING.store(true, Ordering::SeqCst);
-            N.store(r.items.len(), Ordering::Relaxed);
             Ok(())
         }
         Err(x) => {
             let e = io_errno(&x);
-            r.items[i].failed = Some(e);
+            r.items.get_mut(key).expect("still there").failed = Some(e);
             Err(e)
         }
     }
@@ -305,27 +309,24 @@ fn materialize(r: &mut Registry, i: usize) -> Result<(), i64> {
 
 /// Writes to disk the file that is the `host` path itself. Called by `resolve`.
 pub fn before(host: &Path) -> Result<(), i64> {
-    write_if(host, |e, target| e == target)
+    if N.load(Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
+    let mut r = reg();
+    match r.hosts.get(&low(host)).cloned() {
+        Some(key) => materialize(&mut r, &key),
+        None => Ok(()),
+    }
 }
 
 /// Writes to disk whatever is inside the `host` folder (listing, `rmdir`, `rename` of the folder).
 pub fn before_dir(host: &Path) -> Result<(), i64> {
-    write_if(host, |e, target| e.starts_with(target))
-}
-
-fn write_if(host: &Path, serve: impl Fn(&Path, &Path) -> bool) -> Result<(), i64> {
     if N.load(Ordering::Relaxed) == 0 {
         return Ok(());
     }
-    let target = low(host);
     let mut r = reg();
-    let mut i = 0;
-    while i < r.items.len() {
-        if serve(&low(&r.items[i].host), &target) {
-            materialize(&mut r, i)?;
-        } else {
-            i += 1;
-        }
+    for key in r.under(&low(host)) {
+        materialize(&mut r, &key)?;
     }
     Ok(())
 }
@@ -334,6 +335,7 @@ fn write_if(host: &Path, serve: impl Fn(&Path, &Path) -> bool) -> Result<(), i64
 pub fn abandon() {
     let mut r = reg();
     r.items.clear();
+    r.hosts.clear();
     N.store(0, Ordering::Relaxed);
 }
 
@@ -346,14 +348,13 @@ pub fn everything_now() {
 /// Writes everything (exit, fork).
 pub fn everything() {
     let mut r = reg();
-    let mut i = 0;
-    while i < r.items.len() {
-        if materialize(&mut r, i).is_err() {
+    let keys: Vec<String> = r.items.keys().cloned().collect();
+    for key in keys {
+        if materialize(&mut r, &key).is_err() {
             eprintln!(
                 "[loader] warning: could not write {} to disk",
-                r.items[i].host.display()
+                r.items[&key].host.display()
             );
-            i += 1;
         }
     }
 }
@@ -361,8 +362,9 @@ pub fn everything() {
 /// Writes the file of `no`, if it belongs to the layer.
 fn write_in(no: &Node) -> Result<(), i64> {
     let mut r = reg();
-    match r.items.iter().position(|e| Arc::ptr_eq(&e.no, no)) {
-        Some(i) => materialize(&mut r, i),
+    let found = r.items.values().find(|e| Arc::ptr_eq(&e.no, no));
+    match found.map(|e| e.key.clone()) {
+        Some(key) => materialize(&mut r, &key),
         None => Ok(()),
     }
 }
@@ -398,14 +400,20 @@ pub(super) fn input(t: &mut Table) {
 
 fn win() {
     let mut r = reg();
-    let mut i = 0;
-    while i < r.items.len() {
-        let e = &r.items[i];
-        let expired = e.failed.is_none() && (e.created.elapsed() >= AGE || e.no.size() >= e.limit);
-        if expired && materialize(&mut r, i).is_ok() {
-            continue;
-        }
-        i += 1;
+    // Every syscall comes through here, and the list is long when many files were just created:
+    // looking at them all each time made creating them quadratic.
+    if r.scanned.is_some_and(|t| t.elapsed() < SCAN) {
+        return;
+    }
+    r.scanned = Some(Instant::now());
+    let expired: Vec<String> = r
+        .items
+        .values()
+        .filter(|e| e.failed.is_none() && (e.created.elapsed() >= AGE || e.no.size() >= e.limit))
+        .map(|e| e.key.clone())
+        .collect();
+    for key in expired {
+        let _ = materialize(&mut r, &key);
     }
 }
 
