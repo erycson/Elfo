@@ -237,6 +237,20 @@ pub fn keep_image(base: u64, len: u64, h: HANDLE) {
     all.push((base, len, std::sync::Arc::new(Section(h))));
 }
 
+/// Maps the image views again, at the same addresses, to drop their page tables: indexing the
+/// image touched pages all over it, and every fork would copy those tables (1.4 ms each for an
+/// 800 MB image). Called before the guest starts, while no other thread reads the views.
+pub fn refresh_images() {
+    for (base, len, sec) in IMAGES.lock().expect("image sections mutex poisoned").iter() {
+        unmap(*base);
+        // The slices handed out keep pointing here: without the view, nothing can go on.
+        if map(sec, 0, *len, PAGE_READONLY, Some(*base)).is_err() {
+            eprintln!("[loader] the image could not be mapped again");
+            std::process::abort();
+        }
+    }
+}
+
 /// The image section holding the byte at `ptr`, and its offset there.
 pub fn image_at(ptr: u64) -> Option<(std::sync::Arc<Section>, u64)> {
     let all = IMAGES.lock().expect("image sections mutex poisoned");

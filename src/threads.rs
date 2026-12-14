@@ -18,7 +18,7 @@ use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ExitThread, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
-    ResumeThread, SetEvent, SuspendThread, TerminateThread,
+    ResumeThread, SetEvent, SuspendThread, TerminateThread, WaitOnAddress, WakeByAddressAll,
 };
 
 const MAX: usize = 1024;
@@ -360,14 +360,22 @@ fn come_in(n: usize) {
         if !STOPPING.load(SeqCst) {
             return;
         }
-        HOSTS.fetch_sub(n, SeqCst);
+        step_out(n);
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
         HOSTED.set(HOSTED.get() - 1);
-        HOSTS.fetch_sub(1, SeqCst);
+        step_out(1);
+    }
+}
+
+/// Leaves the gate; the last one out wakes a fork that waits for it.
+fn step_out(n: usize) {
+    if HOSTS.fetch_sub(n, SeqCst) == n && STOPPING.load(SeqCst) {
+        // SAFETY: only wakes the threads waiting on this address.
+        unsafe { WakeByAddressAll(HOSTS.as_ptr() as *const c_void) };
     }
 }
 
@@ -424,7 +432,7 @@ pub fn run_blocking<T>(f: impl FnOnce() -> T) -> T {
     // A loader thread steps out of its gate too, so that a fork does not wait for this.
     let hosted = HOSTED.get();
     if hosted > 0 {
-        HOSTS.fetch_sub(hosted, SeqCst);
+        step_out(hosted);
     }
     let r = f();
     if hosted > 0 {
@@ -451,8 +459,21 @@ pub fn for_world() {
             pause(&mut turns);
         }
     }
-    while HOSTS.load(SeqCst) != 0 {
-        pause(&mut turns);
+    // Loader threads do short work: sleeping in `pause` would take a whole millisecond.
+    loop {
+        let inside = HOSTS.load(SeqCst);
+        if inside == 0 {
+            break;
+        }
+        // SAFETY: the address of a static, compared with a local of the same size.
+        unsafe {
+            WaitOnAddress(
+                HOSTS.as_ptr() as *const c_void,
+                (&raw const inside).cast(),
+                size_of::<usize>(),
+                1,
+            )
+        };
     }
 }
 

@@ -283,6 +283,7 @@ pub fn find_program(name: &str, envp: &[String]) -> Result<String, String> {
 }
 
 fn part_final(program: Program) -> Result<Infallible, String> {
+    crate::section::refresh_images();
     threads::register_main();
     crate::tree::start();
     // The containers that share the PID namespace, before the program looks.
