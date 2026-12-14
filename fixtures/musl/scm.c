@@ -111,7 +111,51 @@ static void round_trip(int type, const char *label) {
     close(s[1]);
 }
 
+// Descriptors sent in the middle of a busy stream arrive with their own bytes, not earlier or later.
+static void after_plain_traffic(void) {
+    enum { BEFORE = 4000, CHUNK = 100 };
+    int ok = 1;
+    for (int round = 0; round < 20 && ok; round++) {
+        int s[2], p[2], fds[8], n = 0, st = -1;
+        static char t[CHUNK * 4];
+        socketpair(AF_UNIX, SOCK_STREAM, 0, s);
+        pid_t f = fork();
+        if (f == 0) {
+            char plain[CHUNK + 1];
+            memset(plain, 'a', CHUNK);
+            plain[CHUNK] = 0;
+            pipe(p);
+            for (int i = 0; i < BEFORE / CHUNK; i++)
+                send(s[1], plain, CHUNK, 0);
+            int sent = send_msg(s[1], "FDS!", &p[1], 1);
+            for (int i = 0; i < BEFORE / CHUNK; i++)
+                send(s[1], plain, CHUNK, 0);
+            _exit(sent != 4);
+        }
+        int total = 0, at = -1, end = -1;
+        while (total < 2 * BEFORE + 4) {
+            int r = recv_msg(s[0], t, sizeof(t), fds, &n);
+            if (r <= 0)
+                break;
+            if (n == 1) {
+                at = total;
+                end = total + r;
+                close(fds[0]);
+            }
+            total += r;
+        }
+        waitpid(f, &st, 0);
+        ok = st == 0 && total == 2 * BEFORE + 4 && at >= 0 && at <= BEFORE && end > BEFORE && end <= BEFORE + 4;
+        if (!ok)
+            printf("round %d: total=%d at=%d end=%d\n", round, total, at, end);
+        close(s[0]);
+        close(s[1]);
+    }
+    check("after_plain_traffic", ok);
+}
+
 int main(void) {
+    after_plain_traffic();
     round_trip(SOCK_STREAM, "stream");
     round_trip(SOCK_DGRAM, "dgram");
     round_trip(SOCK_SEQPACKET, "seqpacket");

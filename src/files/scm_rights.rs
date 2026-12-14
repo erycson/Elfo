@@ -11,8 +11,12 @@ use crate::tree;
 use std::cell::RefCell;
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
 };
@@ -24,8 +28,14 @@ const DATAGRAM: u64 = 1 << 63;
 /// A pair of linked ends: byte count and who has each end open.
 #[repr(C)]
 struct Channel {
-    sent: [u64; 2],
-    nread_total: [u64; 2],
+    sent: [AtomicU64; 2],
+    nread_total: [AtomicU64; 2],
+    /// Until descriptors travel in a direction, its sends and reads take no lock: they only
+    /// count themselves as running, and the first `sendmsg` with descriptors waits for them.
+    rights: [AtomicU32; 2],
+    running: [AtomicU32; 2],
+    /// Marks left by processes killed in the middle of a call.
+    lost: [AtomicU32; 2],
     /// pids with the end open; 0 is an end in flight (accept or `SCM_RIGHTS`).
     owners: [Vector; 2],
     /// Datagram: this end's port.
@@ -652,15 +662,60 @@ fn register(key: u64, side: u64, mark: u64, end: u64) {
     }
 }
 
-/// Send on a stream: `send_to` runs under the lock, so the position and the packet match.
+/// A send or read without the lock, counted in its direction while it runs.
+struct Running<'a>(&'a AtomicU32);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
+/// None once descriptors have travelled in direction `d`: from then on the lock is needed.
+fn without_lock<'a>(k: &'a Channel, d: usize) -> Option<Running<'a>> {
+    k.running[d].fetch_add(1, SeqCst);
+    let running = Running(&k.running[d]);
+    (k.rights[d].load(SeqCst) == 0).then_some(running)
+}
+
+/// Makes direction `d` take the lock from now on, and waits for the calls that did not.
+fn require_lock(k: &Channel, d: usize) {
+    k.rights[d].store(1, SeqCst);
+    let since = Instant::now();
+    while k.running[d].load(SeqCst) > k.lost[d].load(SeqCst) {
+        if since.elapsed() > Duration::from_millis(100) {
+            k.lost[d].store(k.running[d].load(SeqCst), SeqCst);
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Send on a stream. With descriptors in play, `send_to` runs under the lock, so the position
+/// and the packet match.
 pub fn send(c: u64, side: usize, send_to: impl FnOnce() -> isize) -> isize {
+    let to = 1 - side;
+    let k: &Channel = channel(c);
+    let count = |r: isize| {
+        if r > 0 {
+            k.sent[to].fetch_add(r as u64, SeqCst);
+        }
+    };
+    if !attached()
+        && let Some(_running) = without_lock(k, to)
+    {
+        let r = send_to();
+        count(r);
+        return r;
+    }
     let _t = common::lock();
+    if attached() {
+        require_lock(k, to);
+    }
     let r = send_to();
     if r > 0 {
-        let to = 1 - side;
-        let start = channel(c).sent[to];
+        let start = k.sent[to].load(SeqCst);
         register(c, to as u64, start, start + r as u64);
-        channel(c).sent[to] += r as u64;
+        count(r);
     }
     r
 }
@@ -673,9 +728,17 @@ pub fn receive(
     peeking: bool,
     read: impl FnOnce(usize) -> isize,
 ) -> isize {
+    let k: &Channel = channel(c);
+    if let Some(_running) = without_lock(k, side) {
+        let r = read(len);
+        if r > 0 && !peeking {
+            k.nread_total[side].fetch_add(r as u64, SeqCst);
+        }
+        return r;
+    }
     let _t = common::lock();
     let my = |p: &Pending| p.key == c && p.side == side as u64;
-    let nread_total = channel(c).nread_total[side];
+    let nread_total = k.nread_total[side].load(SeqCst);
     // A read does not merge bytes from sends with descriptors with those of other sends.
     let ceiling = pending()
         .iter()
@@ -686,7 +749,7 @@ pub fn receive(
     let r = read(ceiling);
     if r > 0 && !peeking {
         let now = nread_total + r as u64;
-        channel(c).nread_total[side] = now;
+        k.nread_total[side].store(now, SeqCst);
         let mut i = 0;
         while i < pending().len() {
             let p = pending()[i];
@@ -713,6 +776,9 @@ fn summary(port: u16, data: &[u8]) -> u64 {
 
 /// Datagram from port `from` to port `to`.
 pub fn send_datagram(from: u16, to: u16, data: &[u8], send_to: impl FnOnce() -> isize) -> isize {
+    if !attached() {
+        return send_to();
+    }
     let _t = common::lock();
     let mark = summary(from, data);
     // Before it leaves: the other side may read right after.
@@ -725,8 +791,21 @@ pub fn send_datagram(from: u16, to: u16, data: &[u8], send_to: impl FnOnce() -> 
     r
 }
 
+fn any_pending() -> bool {
+    // SAFETY: header field, then the length of the vector in the block it points to.
+    unsafe {
+        let root = std::ptr::read_volatile(common::passage_root());
+        root != 0 && std::ptr::read_volatile(root as *const Root).pending.len() != 0
+    }
+}
+
 /// A datagram arrived at `port`, coming from `from`.
 pub fn arrived_datagram(port: u16, from: u16, data: &[u8]) {
+    // A packet is registered before its datagram leaves: with none in the whole container,
+    // there is nothing to look for.
+    if !any_pending() {
+        return;
+    }
     let _t = common::lock();
     if root().pending.len() == 0 {
         return;
