@@ -50,11 +50,12 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    ALL_PROCESSOR_GROUPS, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetActiveProcessorCount, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+    PROCESS_INFORMATION, PROCESS_SET_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// Variable that turns on sandbox mode in the parent.
@@ -437,6 +438,20 @@ impl JobLimits {
             weight: env::var(VAR_CPU_WEIGHT).ok().and_then(|v| v.parse().ok()),
         }
     }
+
+    /// The group of processors a quota keeps to (see `cpusets`), empty for none; `None` when
+    /// these limits do not speak of the CPU. An explicit `cpuset` is followed as it is.
+    fn processors(&self, seed: u32) -> Option<Vec<u32>> {
+        if self.cpuset.is_some() {
+            return Some(Vec::new());
+        }
+        // The rate is in hundredths of a percent of the machine.
+        // SAFETY: no preconditions.
+        let all = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+        let cpus = f64::from(self.rate?) * f64::from(all) / 10_000.0;
+        // Process ids are multiples of 4.
+        Some(crate::cpusets::pick(cpus, seed / 4))
+    }
 }
 
 /// The commit limit of each process when none was asked for. Docker sets none, but Docker
@@ -542,6 +557,22 @@ pub fn update_job(id: impl std::fmt::Display, l: &JobLimits) -> Result<(), Strin
         return Err(error("OpenJobObjectW"));
     }
     let r = apply_limits(job, l);
+    // The processes that are running change group too; their children follow them.
+    if r.is_ok() {
+        for pid in crate::oom::members(job) {
+            let Some(ids) = l.processors(pid) else {
+                break;
+            };
+            // SAFETY: the handle is opened and closed here.
+            unsafe {
+                let h = OpenProcess(PROCESS_SET_LIMITED_INFORMATION, 0, pid);
+                if !h.is_null() {
+                    crate::cpusets::set(h, &ids);
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
     // SAFETY: the handle opened above; the Job lives while its owner holds it.
     unsafe { CloseHandle(job) };
     r
@@ -732,6 +763,9 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         // The guest's first process: what the containers that share its PID namespace open.
         crate::status::set(id, "root", &pi.dwProcessId.to_string());
         crate::resources::publish_hosts();
+    }
+    if let Some(ids) = JobLimits::from_env().processors(pi.dwProcessId) {
+        crate::cpusets::set(pi.hProcess, &ids);
     }
     // SAFETY: handles of the child created above.
     unsafe {

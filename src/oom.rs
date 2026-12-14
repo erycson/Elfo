@@ -73,8 +73,8 @@ pub fn used(pids: &[u32]) -> usize {
     all.iter().map(|p| p.0).sum::<usize>() + all.iter().map(|p| p.1).max().unwrap_or(0)
 }
 
-/// `(pid, private resident bytes, shared resident bytes)` of each process of the Job.
-fn usage(job: HANDLE) -> Vec<(u32, usize, usize)> {
+/// The pids of the processes of the Job.
+pub fn members(job: HANDLE) -> Vec<u32> {
     let mut list = Box::new(Ids {
         assigned: 0,
         listed: 0,
@@ -91,11 +91,16 @@ fn usage(job: HANDLE) -> Vec<(u32, usize, usize)> {
         )
     };
     let count = (list.listed as usize).min(list.ids.len());
-    list.ids[..count]
-        .iter()
-        .filter_map(|&pid| {
-            let (private, shared) = resident(pid as u32)?;
-            Some((pid as u32, private, shared))
+    list.ids[..count].iter().map(|&pid| pid as u32).collect()
+}
+
+/// `(pid, private resident bytes, shared resident bytes)` of each process of the Job.
+fn usage(job: HANDLE) -> Vec<(u32, usize, usize)> {
+    members(job)
+        .into_iter()
+        .filter_map(|pid| {
+            let (private, shared) = resident(pid)?;
+            Some((pid, private, shared))
         })
         .collect()
 }

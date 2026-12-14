@@ -55,7 +55,7 @@ A file or folder **moved** into a volume keeps the permissions it had before. Wh
 | --- | --- |
 | `mem_limit`, `deploy.resources.limits.memory`, `-m` | Limit for the whole container: above it, the largest process is killed with `SIGKILL`. `memswap_limit` replaces it with the RAM plus swap total; `-1` removes it |
 | `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Job limit on active processes |
-| `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Job CPU hard cap |
+| `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Job CPU hard cap. Without `cpuset`, the processes also keep to a small group of performance processors (CPU Sets; `nproc` still shows them all), so that wakes do not cross the whole machine |
 | `cpu_shares` | Job CPU weight |
 | `cpuset`, `cpu_count` | Job CPU affinity |
 | `ulimits`, `shm_size`, `blkio_config` rates | Enforced by the loader: open files, file size, processes, `/dev/shm` size, I/O rate |

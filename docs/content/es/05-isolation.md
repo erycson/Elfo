@@ -55,7 +55,7 @@ Un archivo o carpeta **movido** dentro de un volumen conserva los permisos que t
 | --- | --- |
 | `mem_limit`, `deploy.resources.limits.memory`, `-m` | Límite de todo el contenedor: por encima de él, se mata el proceso más grande con `SIGKILL`. `memswap_limit` lo sustituye por el total de RAM más swap; `-1` lo quita |
 | `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Límite del Job para procesos activos |
-| `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Tope estricto de CPU en el Job |
+| `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Tope estricto de CPU en el Job. Sin `cpuset`, los procesos además se quedan en un grupo pequeño de procesadores de rendimiento (CPU Sets; `nproc` sigue mostrándolos todos), para que los despertares no crucen toda la máquina |
 | `cpu_shares` | Peso de CPU en el Job |
 | `cpuset`, `cpu_count` | Afinidad de CPU en el Job |
 | `ulimits`, `shm_size`, tasas de `blkio_config` | Los aplica el cargador: archivos abiertos, tamaño de archivo, procesos, tamaño de `/dev/shm`, tasa de E/S |

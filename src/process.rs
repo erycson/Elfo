@@ -321,6 +321,7 @@ fn clone_process(
         return 0;
     }
     if st >= 0 {
+        crate::cpusets::inherit(info.process);
         // Already in the tree before releasing the temp FS: whatever is created from here on reaches it.
         if let Some(v) = slot {
             tree::was_born(v, info.pid as u32, parent);

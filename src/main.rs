@@ -11,6 +11,7 @@ mod caps;
 mod cli;
 mod compose;
 mod containers;
+mod cpusets;
 mod cred;
 mod dockerfile;
 mod elf;

@@ -55,7 +55,7 @@ guest 自己打开其卷中的文件，速度与原生 Windows 程序相同。�
 | --- | --- |
 | `mem_limit`、`deploy.resources.limits.memory`、`-m` | 整个容器的限制：超过时用 `SIGKILL` 杀死最大的进程。`memswap_limit` 用 RAM 加 swap 的总量替换它；`-1` 取消限制 |
 | `pids_limit`、`deploy.resources.limits.pids`、`--pids-limit` | Job 的活动进程数限制 |
-| `cpus`、`cpu_quota`/`cpu_period`、`cpu_percent`、`deploy.resources.limits.cpus` | Job 的 CPU 硬上限 |
+| `cpus`、`cpu_quota`/`cpu_period`、`cpu_percent`、`deploy.resources.limits.cpus` | Job 的 CPU 硬上限。没有 `cpuset` 时，进程还会固定在一小组性能核心上（CPU Sets；`nproc` 仍显示全部处理器），让唤醒不必跨越整台机器 |
 | `cpu_shares` | Job 的 CPU 权重 |
 | `cpuset`、`cpu_count` | Job 的 CPU 亲和性 |
 | `ulimits`、`shm_size`、`blkio_config` 速率 | 由加载器执行：打开文件数、文件大小、进程数、`/dev/shm` 大小、I/O 速率 |
