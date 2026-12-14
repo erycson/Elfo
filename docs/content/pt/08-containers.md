@@ -101,11 +101,12 @@ O Elfo não tem kernel, então cada opção abaixo é simulada dentro do loader 
 elfo run --gui minha-imagem meu-programa-wayland
 ```
 
-- Cada janela do programa, e cada popup, é uma janela do Windows, com a barra de título do Windows. Mouse, roda, teclado (com o layout do Windows, inclusive AltGr), redimensionar, maximizar e fechar funcionam.
+- Cada janela do programa, e cada popup, é uma janela do Windows, com a barra de título do Windows. Mouse, roda, teclado (com o layout do Windows, inclusive AltGr), redimensionar, maximizar e fechar funcionam, assim como o cursor de mouse do próprio programa.
+- O texto copiado em um programa vai para a área de transferência do Windows, e o que for copiado no Windows pode ser colado no programa. Como no Linux, um programa só lê ou escreve a área de transferência enquanto uma de suas janelas está com o teclado.
 - O compositor roda dentro do sandbox; só os pixels prontos chegam ao processo dono das janelas, por memória compartilhada. Precisa do sandbox (com `ELFO_SANDBOX=0` não há janelas).
-- Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (ponteiro e teclado), `wl_output`, `xdg_wm_base`, `xdg-decoration`. `wl_data_device_manager` é aceito e ainda não faz nada.
-- Não suportado: programas que só falam X11, renderização por GPU (o desenho é feito em software, em memória compartilhada), som e área de transferência.
-- Até agora foi testado com o programa de teste do próprio Elfo (`fixtures/musl/wayland.c`), ainda não com toolkits como GTK ou Qt.
+- Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (ponteiro e teclado), `wl_output`, `wl_data_device_manager` (área de transferência), `xdg_wm_base`, `xdg-decoration`.
+- Não suportado: programas que só falam X11, renderização por GPU (o desenho é feito em software, em memória compartilhada), som, arrastar e soltar e imagens na área de transferência.
+- Testado com o terminal `foot` do Alpine e com o programa de teste do próprio Elfo (`fixtures/musl/wayland.c`), ainda não com toolkits como GTK ou Qt.
 
 ## Opções globais do Compose
 

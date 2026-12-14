@@ -1,6 +1,7 @@
 // A Wayland program with no libraries: it speaks the protocol itself, draws in shared memory
-// and reports what happens. `wayland [frames]` ends after that many frames; without the
-// argument it stays until the window is closed.
+// and reports what happens. `wayland [frames [copy TEXT | paste]]` ends after that many frames;
+// without the argument it stays until the window is closed. `copy` puts TEXT in the clipboard,
+// `paste` prints what is there.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdint.h>
@@ -75,6 +76,9 @@ static size_t pool_size;
 static uint32_t pool;
 static int frames, limit, busy;
 static int mouse_x = -100, mouse_y = -100;
+static uint32_t data_manager, data_device, data_source, data_offer;
+static const char *copy_text;
+static int paste, pasted;
 
 static void fill(int x, int y, int w, int h, uint32_t color) {
     for (int j = y < 0 ? 0 : y; j < y + h && j < height; j++)
@@ -126,6 +130,50 @@ static void say(const char *what, int a, int b) {
     fflush(stdout);
 }
 
+// A request with one string, after the words given.
+static void string_request(uint32_t object, int opcode, const char *s, int fd) {
+    uint32_t args[32] = {0};
+    uint32_t len = strlen(s) + 1;
+    args[0] = len;
+    memcpy(args + 1, s, len);
+    request(object, opcode, args, 1 + (len + 3) / 4, fd);
+}
+
+// A 24x24 square with its hot spot in the middle, as the cursor.
+static void set_cursor(uint32_t serial) {
+    int side = 24, size = side * side * 4;
+    int fd = memfd_create("cursor", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, size) < 0) die("memfd");
+    uint32_t *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) die("mmap");
+    for (int i = 0; i < side * side; i++) p[i] = 0xc0c04020u;
+    uint32_t cursor_pool = next_id++, cursor_buffer = next_id++, cursor = next_id++;
+    uint32_t a[] = {cursor_pool, (uint32_t)size};
+    request(shm, 0, a, 2, fd);
+    REQ(cursor_pool, 0, cursor_buffer, 0, (uint32_t)side, (uint32_t)side, (uint32_t)side * 4, 0);
+    REQ(compositor, 0, cursor);
+    REQ(cursor, 1, cursor_buffer, 0, 0);
+    REQ(cursor, 6);
+    REQ(pointer, 0, serial, cursor, (uint32_t)side / 2, (uint32_t)side / 2);
+    munmap(p, size);
+    close(fd);
+}
+
+static void paste_now(void) {
+    int ends[2];
+    if (pipe(ends) < 0) die("pipe");
+    string_request(data_offer, 1, "text/plain;charset=utf-8", ends[1]);
+    close(ends[1]);
+    char text[256] = {0};
+    size_t have = 0;
+    ssize_t n;
+    while (have < sizeof text - 1 && (n = read(ends[0], text + have, sizeof text - 1 - have)) > 0)
+        have += n;
+    close(ends[0]);
+    printf("pasted [%s]\n", text);
+    fflush(stdout);
+}
+
 static void event(uint32_t object, int op, const uint32_t *a) {
     if (object == 1 && op == 0) {
         printf("error %u %u %s\n", a[0], a[1], (const char *)(a + 3));
@@ -156,7 +204,22 @@ static void event(uint32_t object, int op, const uint32_t *a) {
         }
         draw();
     }
+    if (object == data_device && op == 0) data_offer = a[0];
+    if (object == data_device && op == 5 && a[0] && paste && !pasted) {
+        pasted = 1;
+        paste_now();
+    }
+    if (object == data_source && op == 1) {
+        extern int received_fd;
+        if (write(received_fd, copy_text, strlen(copy_text)) < 0) die("write");
+        close(received_fd);
+        say("sent", 0, 0);
+    }
     if (object == pointer) {
+        if (op == 0) {
+            say("enter", 0, 0);
+            set_cursor(a[0]);
+        }
         if (op == 0 || op == 2) {
             const uint32_t *p = a + (op == 0 ? 2 : 1);
             mouse_x = (int32_t)p[0] / 256;
@@ -174,7 +237,15 @@ static void event(uint32_t object, int op, const uint32_t *a) {
             if (map == MAP_FAILED) die("keymap");
             say("keymap", a[1] > 100, strncmp(map, "xkb_keymap", 10) == 0);
         }
-        if (op == 1) say("focus", 1, 0);
+        if (op == 1) {
+            say("focus", 1, 0);
+            if (copy_text && !data_source) {
+                data_source = next_id++;
+                REQ(data_manager, 0, data_source);
+                string_request(data_source, 0, "text/plain;charset=utf-8", -1);
+                REQ(data_device, 1, data_source, a[0]);
+            }
+        }
         if (op == 3) say("key", a[2], a[3]);
         if (op == 4) say("modifiers", a[1], a[3]);
     }
@@ -184,6 +255,8 @@ int received_fd = -1;
 
 int main(int argc, char **argv) {
     limit = argc > 1 ? atoi(argv[1]) : 0;
+    copy_text = argc > 3 && !strcmp(argv[2], "copy") ? argv[3] : NULL;
+    paste = argc > 2 && !strcmp(argv[2], "paste");
     const char *dir = getenv("XDG_RUNTIME_DIR"), *name = getenv("WAYLAND_DISPLAY");
     if (!dir || !name) {
         fputs("no WAYLAND_DISPLAY (run with --gui)\n", stderr);
@@ -244,6 +317,8 @@ int main(int argc, char **argv) {
                     wm_base = bind_global(registry, msg[2], interface, 2);
                 else if (!strcmp(interface, "zxdg_decoration_manager_v1"))
                     decorations = bind_global(registry, msg[2], interface, 1);
+                else if (!strcmp(interface, "wl_data_device_manager"))
+                    data_manager = bind_global(registry, msg[2], interface, 3);
             } else if (object == done && op == 0 && !ready) {
                 ready = 1;
                 if (!compositor || !shm || !wm_base || !seat) die("globals");
@@ -251,6 +326,10 @@ int main(int argc, char **argv) {
                 keyboard = next_id++;
                 REQ(seat, 0, pointer);
                 REQ(seat, 1, keyboard);
+                if (data_manager) {
+                    data_device = next_id++;
+                    REQ(data_manager, 1, data_device, seat);
+                }
                 surface = next_id++;
                 xdg_surface = next_id++;
                 toplevel = next_id++;

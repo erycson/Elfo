@@ -8,16 +8,24 @@ use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BLACK_BRUSH, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FillRect, GetStockObject,
-    InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject,
+    BI_RGB, BITMAPINFO, BLACK_BRUSH, BeginPaint, BitBlt, ClientToScreen, CreateBitmap,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
+    FillRect, GetStockObject, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject,
+};
+use windows_sys::Win32::System::DataExchange::{
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    PAGE_READWRITE,
+};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
@@ -43,6 +51,13 @@ enum Command<'a> {
     Title(u32, &'a str),
     Destroy(u32),
     Action(u32, u32),
+    Cursor {
+        id: u32,
+        size: (u32, u32),
+        hot: (u32, u32),
+        pixels: &'a [u8],
+    },
+    Copy(&'a str),
 }
 
 struct Window {
@@ -53,6 +68,8 @@ struct Window {
     flags: u32,
     /// Window style and place before going full screen.
     restore: Option<(u32, [i32; 4])>,
+    /// The program's cursor: none is the arrow, 0 hides it.
+    cursor: Option<usize>,
 }
 
 #[derive(Default)]
@@ -63,6 +80,8 @@ struct State {
     inside: Option<u32>,
     buttons: u32,
     modifiers: (u32, u32),
+    /// Window with the keyboard. The clipboard is only served while there is one.
+    focus: Option<u32>,
 }
 
 struct Server {
@@ -73,9 +92,22 @@ struct Server {
 }
 
 static SERVER: OnceLock<Server> = OnceLock::new();
+/// The control window, for code of the UI thread.
+static CONTROL: OnceLock<usize> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Where the event writer sends: the pipe of the compositor now running.
 static PIPE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+/// The clipboard of hidden windows: tests do not touch the user's.
+static PRIVATE_CLIPBOARD: Mutex<String> = Mutex::new(String::new());
+const CF_UNICODETEXT: u32 = 13;
+
+fn hidden() -> bool {
+    std::env::var_os("ELFO_GUI_HIDDEN").is_some()
+}
+
+fn private_clipboard() -> std::sync::MutexGuard<'static, String> {
+    PRIVATE_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -113,6 +145,7 @@ fn start_server() -> Option<&'static Server> {
             }
         }
     });
+    let _ = CONTROL.set(control.0);
     Some(SERVER.get_or_init(|| Server {
         control: control.0,
         events,
@@ -154,6 +187,9 @@ fn ui_thread(ready: Sender<(usize, String, bool)>) {
             instance,
             std::ptr::null(),
         );
+        if !hidden() {
+            AddClipboardFormatListener(control);
+        }
         let (keymap, altgr) = super::keymap::build();
         if ready.send((control as usize, keymap, altgr)).is_err() {
             return;
@@ -274,6 +310,43 @@ pub fn request(
         TITLE => send(server, &Command::Title(word(0)?, &text(1))),
         DESTROY => send(server, &Command::Destroy(word(0)?)),
         ACTION => send(server, &Command::Action(word(0)?, word(1)?)),
+        CURSOR => {
+            let (w, h) = (word(1)?, word(2)?);
+            let pixels = data.get(20..).ok_or_else(bad)?;
+            if w > MAX_CURSOR || h > MAX_CURSOR || pixels.len() != w as usize * h as usize * 4 {
+                return Err(bad());
+            }
+            send(
+                server,
+                &Command::Cursor {
+                    id: word(0)?,
+                    size: (w, h),
+                    hot: (word(3)?, word(4)?),
+                    pixels,
+                },
+            );
+        }
+        CLIPBOARD_SET => {
+            if data.len() > MAX_CLIPBOARD || state(|s| s.focus).is_none() {
+                return Err(bad());
+            }
+            let text = String::from_utf8_lossy(data);
+            if hidden() {
+                *private_clipboard() = text.into_owned();
+            } else {
+                send(server, &Command::Copy(&text));
+            }
+        }
+        CLIPBOARD_GET => {
+            if state(|s| s.focus).is_none() {
+                return Err(bad());
+            }
+            reply = if hidden() {
+                private_clipboard().clone().into_bytes()
+            } else {
+                clipboard_text().into_bytes()
+            };
+        }
         _ => return Err(bad()),
     }
     Ok(reply)
@@ -347,6 +420,9 @@ fn run(command: &Command<'_>) {
                 if s.inside == Some(id) {
                     s.inside = None;
                 }
+                if s.focus == Some(id) {
+                    s.focus = None;
+                }
                 Some(w)
             });
             if let Some(w) = window {
@@ -355,10 +431,182 @@ fn run(command: &Command<'_>) {
                     DestroyWindow(w.hwnd as HWND);
                     DeleteDC(w.dc as _);
                     DeleteObject(w.bitmap as _);
+                    if let Some(c) = w.cursor.filter(|&c| c != 0) {
+                        DestroyIcon(c as HICON);
+                    }
                 }
             }
         }
         Command::Action(id, action) => act(id, action),
+        Command::Cursor {
+            id,
+            size,
+            hot,
+            pixels,
+        } => set_cursor(id, size, hot, pixels),
+        Command::Copy(text) => {
+            if let Some(&control) = CONTROL.get() {
+                set_clipboard(control as HWND, text);
+            }
+        }
+    }
+}
+
+/// A cursor from premultiplied BGRA pixels.
+fn make_cursor(size: (u32, u32), hot: (u32, u32), pixels: &[u8]) -> Option<usize> {
+    // SAFETY: the bitmaps have the sizes given, and are only used to make the icon.
+    unsafe {
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = size_of_val(&info.bmiHeader) as u32;
+        info.bmiHeader.biWidth = size.0 as i32;
+        info.bmiHeader.biHeight = -(size.1 as i32);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits = std::ptr::null_mut();
+        let color = CreateDIBSection(
+            std::ptr::null_mut(),
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if color.is_null() {
+            return None;
+        }
+        let out = std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels.len());
+        // Windows wants the colours not multiplied by the alpha.
+        for (to, from) in out.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
+            let alpha = u32::from(from[3]);
+            for k in 0..3 {
+                to[k] = (u32::from(from[k]) * 255)
+                    .checked_div(alpha)
+                    .map_or(0, |v| v.min(255) as u8);
+            }
+            to[3] = from[3];
+        }
+        // The mask is not looked at when the colours have alpha.
+        let zeros = vec![0u8; (size.0 as usize).div_ceil(16) * 2 * size.1 as usize];
+        let mask = CreateBitmap(size.0 as i32, size.1 as i32, 1, 1, zeros.as_ptr().cast());
+        let icon = ICONINFO {
+            fIcon: 0,
+            xHotspot: hot.0.min(size.0.saturating_sub(1)),
+            yHotspot: hot.1.min(size.1.saturating_sub(1)),
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let cursor = CreateIconIndirect(&icon);
+        DeleteObject(mask as _);
+        DeleteObject(color as _);
+        (!cursor.is_null()).then_some(cursor as usize)
+    }
+}
+
+fn set_cursor(id: u32, size: (u32, u32), hot: (u32, u32), pixels: &[u8]) {
+    let cursor = if size.0 == 0 || size.1 == 0 {
+        0
+    } else {
+        let Some(cursor) = make_cursor(size, hot, pixels) else {
+            return;
+        };
+        cursor
+    };
+    let (old, inside) = state(|s| {
+        let inside = s.inside == Some(id);
+        match s.windows.get_mut(&id) {
+            Some(w) => (w.cursor.replace(cursor), inside),
+            None => (Some(cursor), false),
+        }
+    });
+    // SAFETY: a cursor made here, or 0 (hidden); the old one is not shown any more.
+    unsafe {
+        if inside {
+            SetCursor(cursor as HICON);
+        }
+        if let Some(old) = old.filter(|&c| c != 0) {
+            DestroyIcon(old as HICON);
+        }
+    }
+}
+
+/// Opens the clipboard, which another program may be holding for a moment.
+fn open_clipboard(owner: HWND) -> bool {
+    for _ in 0..20 {
+        // SAFETY: no preconditions.
+        if unsafe { OpenClipboard(owner) } != 0 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
+}
+
+fn clipboard_has_text() -> bool {
+    if hidden() {
+        return !private_clipboard().is_empty();
+    }
+    // SAFETY: no preconditions.
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
+}
+
+/// The text of the clipboard, with the line ends of Linux.
+fn clipboard_text() -> String {
+    if !open_clipboard(std::ptr::null_mut()) {
+        return String::new();
+    }
+    // SAFETY: the clipboard is open; the data is read while it stays so, up to its size.
+    let text = unsafe {
+        let data = GetClipboardData(CF_UNICODETEXT);
+        let at = if data.is_null() {
+            std::ptr::null_mut()
+        } else {
+            GlobalLock(data)
+        };
+        let text = if at.is_null() {
+            String::new()
+        } else {
+            let units = (GlobalSize(data) / 2).min(MAX_CLIPBOARD);
+            let units = std::slice::from_raw_parts(at.cast::<u16>(), units);
+            let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..end]);
+            GlobalUnlock(data);
+            text
+        };
+        CloseClipboard();
+        text
+    };
+    text.replace("\r\n", "\n")
+}
+
+/// `\n` alone becomes the line end of Windows.
+fn windows_lines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// `owner`, a window of this thread, becomes the owner of the clipboard.
+fn set_clipboard(owner: HWND, text: &str) {
+    if !open_clipboard(owner) {
+        return;
+    }
+    let units = wide(&windows_lines(text));
+    // SAFETY: movable memory of the size copied into it; the clipboard takes it over.
+    unsafe {
+        EmptyClipboard();
+        let data = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+        if !data.is_null() {
+            let at = GlobalLock(data);
+            if !at.is_null() {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), at.cast::<u16>(), units.len());
+                GlobalUnlock(data);
+                if SetClipboardData(CF_UNICODETEXT, data).is_null() {
+                    GlobalFree(data);
+                }
+            } else {
+                GlobalFree(data);
+            }
+        }
+        CloseClipboard();
     }
 }
 
@@ -487,11 +735,12 @@ fn buffer(
                 size,
                 flags,
                 restore: None,
+                cursor: None,
             },
         );
     });
     // Tests run with their windows hidden.
-    if std::env::var_os("ELFO_GUI_HIDDEN").is_none() {
+    if !hidden() {
         // SAFETY: the window just made.
         unsafe {
             ShowWindow(hwnd, if popup { SW_SHOWNOACTIVATE } else { SW_SHOW });
@@ -500,7 +749,9 @@ fn buffer(
             }
         }
     } else if !popup {
-        emit(E_FOCUS, id, 1, 0, 0);
+        state(|s| s.focus = Some(id));
+        emit(E_FOCUS, id, 1, 0, u32::from(clipboard_has_text()));
+        emit(E_ENTER, id, 0, 0, 0);
     }
 }
 
@@ -597,6 +848,16 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
     if msg == WM_COMMAND_GUI {
         // SAFETY: `send` passes a command it keeps alive until this returns.
         run(unsafe { &*(l as *const Command<'_>) });
+        return 0;
+    }
+    if msg == WM_CLIPBOARDUPDATE {
+        // Not for what was copied from a window of the container.
+        // SAFETY: no preconditions.
+        if unsafe { GetClipboardOwner() } != hwnd
+            && let Some(id) = state(|s| s.focus)
+        {
+            emit(E_CLIPBOARD, id, i32::from(clipboard_has_text()), 0, 0);
+        }
         return 0;
     }
     // SAFETY: the default handling.
@@ -816,17 +1077,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             0
         }
         WM_SETFOCUS => {
-            emit(E_FOCUS, id, 1, 0, 0);
+            state(|s| s.focus = Some(id));
+            emit(E_FOCUS, id, 1, 0, u32::from(clipboard_has_text()));
             send_modifiers(id, true);
             0
         }
         WM_KILLFOCUS => {
+            state(|s| {
+                if s.focus == Some(id) {
+                    s.focus = None;
+                }
+            });
             emit(E_FOCUS, id, 0, 0, 0);
             dismiss_popups(0);
             0
         }
         WM_MOUSEACTIVATE if state(|s| s.windows.get(&id).is_some_and(|w| w.flags & POPUP != 0)) => {
             MA_NOACTIVATE as LRESULT
+        }
+        // Over the program's part of the window: its cursor, when it set one.
+        WM_SETCURSOR if u32::from(l as u16) == HTCLIENT => {
+            match state(|s| s.windows.get(&id).and_then(|w| w.cursor)) {
+                Some(cursor) => {
+                    // SAFETY: a cursor made by `make_cursor`, or 0 (hidden).
+                    unsafe { SetCursor(cursor as HICON) };
+                    1
+                }
+                // SAFETY: the default handling.
+                None => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+            }
         }
         WM_SIZE => {
             if w as u32 != SIZE_MINIMIZED {
@@ -887,6 +1166,78 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clipboard_lines_and_cursors() {
+        assert_eq!(super::windows_lines("a\nb\r\nc"), "a\r\nb\r\nc");
+        let pixels = vec![0x40u8; 16 * 16 * 4];
+        let cursor = super::make_cursor((16, 16), (3, 40), &pixels).expect("a cursor");
+        // SAFETY: the cursor just made.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(cursor as _);
+        }
+    }
+
+    /// In a window station of its own, whose clipboard is not the user's: the test runs itself
+    /// again for that, as the station is one of the whole process.
+    #[test]
+    fn text_goes_through_the_clipboard() {
+        use windows_sys::Win32::System::StationsAndDesktops::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE,
+        };
+        const CHILD: &str = "ELFO_CLIPBOARD_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gui::host::tests::text_goes_through_the_clipboard",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        const ALL: u32 = 0x1000_0000;
+        // SAFETY: a new station and desktop for this process, and a window used here only.
+        unsafe {
+            let station = CreateWindowStationW(std::ptr::null(), 0, ALL, std::ptr::null());
+            assert!(!station.is_null());
+            assert!(SetProcessWindowStation(station) != 0);
+            let name = super::wide("elfo-test");
+            let desktop = CreateDesktopW(
+                name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                ALL,
+                std::ptr::null(),
+            );
+            assert!(!desktop.is_null());
+            assert!(SetThreadDesktop(desktop) != 0);
+            let class = super::wide("STATIC");
+            let owner = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!owner.is_null());
+            super::set_clipboard(owner, "first line\nação ✓");
+            assert!(super::clipboard_has_text());
+            assert_eq!(super::clipboard_text(), "first line\nação ✓");
+            DestroyWindow(owner);
+        }
+    }
+
     #[test]
     fn scancodes_become_evdev_codes() {
         assert_eq!(super::evdev(0x1e, false), Some(30));

@@ -101,11 +101,12 @@ Elfo has no kernel, so each option below is simulated inside the loader and beha
 elfo run --gui my-image my-wayland-program
 ```
 
-- Each program window, and each popup, is one Windows window, with the Windows title bar. Mouse, wheel, keyboard (with the Windows layout, AltGr included), resizing, maximizing and closing work.
+- Each program window, and each popup, is one Windows window, with the Windows title bar. Mouse, wheel, keyboard (with the Windows layout, AltGr included), resizing, maximizing and closing work, and so does the program's own mouse cursor.
+- Text copied in a program goes to the clipboard of Windows, and what is copied in Windows can be pasted in the program. As on Linux, a program only reads or writes the clipboard while one of its windows has the keyboard.
 - The compositor runs inside the sandbox; only the finished pixels reach the process that owns the windows, through shared memory. It needs the sandbox (`ELFO_SANDBOX=0` shows no windows).
-- Protocols: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (pointer and keyboard), `wl_output`, `xdg_wm_base`, `xdg-decoration`. `wl_data_device_manager` is accepted and does nothing yet.
-- Not supported: programs that only speak X11, GPU rendering (drawing is done in software, in shared memory), sound and the clipboard.
-- So far it was tested with Elfo's own test program (`fixtures/musl/wayland.c`), not yet with toolkits such as GTK or Qt.
+- Protocols: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (pointer and keyboard), `wl_output`, `wl_data_device_manager` (clipboard), `xdg_wm_base`, `xdg-decoration`.
+- Not supported: programs that only speak X11, GPU rendering (drawing is done in software, in shared memory), sound, drag and drop, and images in the clipboard.
+- Tested with the `foot` terminal of Alpine and with Elfo's own test program (`fixtures/musl/wayland.c`), not yet with toolkits such as GTK or Qt.
 
 ## Compose global options
 

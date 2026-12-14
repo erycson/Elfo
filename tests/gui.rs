@@ -45,7 +45,11 @@ fn a_wayland_program_gets_its_frames() {
         .env("ELFO_GUI_HIDDEN", "1")
         .args(["run", "-f"])
         .arg(tmp.join("run.yml"))
-        .args(["sh", "-c", "/bin/wayland 3; /bin/wayland 4; echo st=$?"])
+        .args([
+            "sh",
+            "-c",
+            "/bin/wayland 3; /bin/wayland 8 copy 'from one program'; /bin/wayland 8 paste; echo st=$?",
+        ])
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&r.stdout);
@@ -53,7 +57,10 @@ fn a_wayland_program_gets_its_frames() {
         "keymap 1 1",
         "shown 640 400",
         "frames 3 0",
-        "frames 4 0",
+        "frames 8 0",
+        "enter 0 0",
+        "sent 0 0",
+        "pasted [from one program]",
         "st=0",
     ] {
         assert!(text.contains(line), "{line}: {}", describe(&r));

@@ -19,6 +19,17 @@ pub const PRESENT: u8 = 2;
 pub const TITLE: u8 = 3;
 pub const DESTROY: u8 = 4;
 pub const ACTION: u8 = 5;
+/// Text to the clipboard of Windows, and from it. Only served while a window of the container
+/// has the focus.
+pub const CLIPBOARD_SET: u8 = 6;
+pub const CLIPBOARD_GET: u8 = 7;
+/// The mouse cursor over a window: window, width, height, hot spot, then the pixels.
+pub const CURSOR: u8 = 8;
+
+/// Largest text that goes through the clipboard.
+pub const MAX_CLIPBOARD: usize = 16 << 20;
+/// Largest cursor, on each side.
+pub const MAX_CURSOR: u32 = 256;
 
 /// `BUFFER` flags: the client chose this size (the window follows it).
 pub const FIT: u32 = 1;
@@ -49,6 +60,8 @@ pub const E_FOCUS: u32 = 8;
 pub const E_KEY: u32 = 9;
 pub const E_MODIFIERS: u32 = 10;
 pub const E_POPUP_DONE: u32 = 11;
+/// Another program of Windows changed the clipboard: `a` is 1 if it has text.
+pub const E_CLIPBOARD: u32 = 12;
 
 /// State bits of `E_CONFIGURE`.
 pub const MAXIMIZED: u32 = 1;

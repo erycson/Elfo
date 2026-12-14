@@ -101,11 +101,12 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 elfo run --gui my-image my-wayland-program
 ```
 
-- 程序的每个窗口和弹出窗口都是一个 Windows 窗口，带 Windows 标题栏。鼠标、滚轮、键盘（使用 Windows 键盘布局，包括 AltGr）、调整大小、最大化和关闭均可用。
+- 程序的每个窗口和弹出窗口都是一个 Windows 窗口，带 Windows 标题栏。鼠标、滚轮、键盘（使用 Windows 键盘布局，包括 AltGr）、调整大小、最大化和关闭均可用，程序自己的鼠标指针也可用。
+- 在程序中复制的文本会进入 Windows 剪贴板，在 Windows 中复制的内容也可以粘贴到程序里。与 Linux 一样，只有当程序的某个窗口拥有键盘焦点时，它才能读写剪贴板。
 - 合成器运行在沙箱内；只有绘制好的像素通过共享内存到达拥有窗口的进程。需要沙箱（`ELFO_SANDBOX=0` 时没有窗口）。
-- 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`xdg_wm_base`、`xdg-decoration`。`wl_data_device_manager` 会被接受，但目前不做任何事。
-- 不支持：只支持 X11 的程序、GPU 渲染（绘制由软件在共享内存中完成）、声音和剪贴板。
-- 目前仅用 Elfo 自带的测试程序（`fixtures/musl/wayland.c`）测试过，尚未用 GTK 或 Qt 等工具包测试。
+- 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
+- 不支持：只支持 X11 的程序、GPU 渲染（绘制由软件在共享内存中完成）、声音、拖放以及剪贴板中的图片。
+- 已用 Alpine 的 `foot` 终端和 Elfo 自带的测试程序（`fixtures/musl/wayland.c`）测试，尚未用 GTK 或 Qt 等工具包测试。
 
 ## Compose 全局选项
 

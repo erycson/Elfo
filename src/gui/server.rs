@@ -12,6 +12,18 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const EAGAIN: i64 = 11;
+const O_NONBLOCK: u64 = 0o4000;
+const O_CLOEXEC: u64 = 0o2000000;
+/// Ids of the objects the compositor creates start here.
+const SERVER_IDS: u32 = 0xff00_0000;
+/// The names of plain text, the preferred first.
+const TEXT_TYPES: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "TEXT",
+    "STRING",
+];
 const AF_UNIX: u64 = 1;
 const SOCK_STREAM: u64 = 1;
 const SOCK_NONBLOCK: u64 = 0o4000;
@@ -162,6 +174,14 @@ enum Role {
     Cursor,
 }
 
+/// The cursor a client set for its pointer.
+#[derive(Clone, Copy, Default)]
+struct Cursor {
+    /// 0: hidden.
+    surface: u32,
+    hot: (i32, i32),
+}
+
 struct Surface {
     /// `Some(None)`: a null buffer was attached.
     attached: Option<Option<u32>>,
@@ -263,8 +283,10 @@ enum Object {
     Subcompositor,
     Subsurface(u32),
     DataManager,
-    DataSource,
+    /// The types it offers.
+    DataSource(Vec<String>),
     DataDevice,
+    DataOffer,
     WmBase,
     Positioner(Positioner),
     XdgSurface(u32),
@@ -284,11 +306,24 @@ struct Client {
     out_fds: Vec<u64>,
     objects: HashMap<u32, Object>,
     dead: bool,
+    next_id: u32,
+    /// The source of its selection.
+    selection: u32,
+    /// The window under the pointer, and the cursor last asked for.
+    pointer_window: u32,
+    cursor: Option<Cursor>,
 }
 
 impl Client {
     fn event(&mut self, object: u32, opcode: u16) -> Event<'_> {
         Event::new(&mut self.out, object, opcode)
+    }
+
+    /// One of its surfaces has the keyboard.
+    fn focused(&self) -> bool {
+        self.objects
+            .values()
+            .any(|o| matches!(o, Object::Surface(s) if s.focused))
     }
 
     fn surface(&mut self, id: u32) -> Option<&mut Surface> {
@@ -308,7 +343,7 @@ impl Client {
 
     /// Forgets an object of the client's and tells it the id is free.
     fn delete(&mut self, id: u32) {
-        if self.objects.remove(&id).is_some() {
+        if self.objects.remove(&id).is_some() && id < SERVER_IDS {
             drop(self.event(1, 1).u32(id));
         }
     }
@@ -329,7 +364,25 @@ struct Window {
     size: (u32, u32),
 }
 
+/// Text on its way from a client to the clipboard.
+struct Incoming {
+    client: usize,
+    fd: u64,
+    data: Vec<u8>,
+}
+
+/// Text on its way from the clipboard to a client.
+struct Outgoing {
+    fd: u64,
+    data: Vec<u8>,
+    at: usize,
+}
+
 struct Server {
+    incoming: Vec<Incoming>,
+    outgoing: Vec<Outgoing>,
+    /// The clipboard of Windows has text.
+    has_text: bool,
     clients: Vec<Option<Client>>,
     windows: HashMap<u32, Window>,
     next_window: u32,
@@ -375,6 +428,9 @@ fn run(listener: u64) -> ! {
         crate::process::exit(1)
     };
     let mut server = Server {
+        incoming: Vec::new(),
+        outgoing: Vec::new(),
+        has_text: false,
         clients: Vec::new(),
         windows: HashMap::new(),
         next_window: 1,
@@ -400,6 +456,14 @@ fn run(listener: u64) -> ! {
                 polls.extend_from_slice(&poll_entry(c.fd, want));
                 owners.push(i);
             }
+        }
+        let transfers = polls.len() / 8;
+        let (incoming, outgoing) = (server.incoming.len(), server.outgoing.len());
+        for t in &server.incoming {
+            polls.extend_from_slice(&poll_entry(t.fd, POLLIN));
+        }
+        for t in &server.outgoing {
+            polls.extend_from_slice(&poll_entry(t.fd, POLLOUT));
         }
         // Until the next frame is due, else until something happens. (The loader looks at the
         // events pipe every millisecond, and every 10 once a second has passed in silence.)
@@ -437,6 +501,11 @@ fn run(listener: u64) -> ! {
         }
         input.drain(..whole);
 
+        // Before the clients, whose requests add and remove transfers.
+        let ready_transfers: Vec<bool> = (transfers..transfers + incoming + outgoing)
+            .map(|k| ready(k) != 0)
+            .collect();
+        server.transfer(&ready_transfers, incoming);
         for (at, &i) in owners.iter().enumerate() {
             if ready(at + 2) & !POLLOUT != 0 {
                 server.read_client(i);
@@ -488,6 +557,10 @@ impl Server {
             out_fds: Vec::new(),
             objects: HashMap::new(),
             dead: false,
+            next_id: SERVER_IDS,
+            selection: 0,
+            pointer_window: 0,
+            cursor: None,
         };
         match self.clients.iter_mut().find(|c| c.is_none()) {
             Some(slot) => *slot = Some(client),
@@ -506,6 +579,7 @@ impl Server {
             self.close_window(id);
         }
         self.callbacks.retain(|c| c.0 != i);
+        self.abandon_incoming(i);
         if let Some(c) = self.clients[i].take() {
             for fd in c.fds {
                 files::close(fd);
@@ -755,16 +829,33 @@ impl Server {
                 }
                 _ => {}
             },
-            Object::Buffer(_) | Object::Region | Object::DataSource => {
-                // destroy (region add and subtract, and offers, change nothing here).
-                let destroy = matches!(
-                    (object, op),
-                    (Object::Buffer(_) | Object::Region, 0) | (Object::DataSource, 1)
-                );
-                if destroy {
+            Object::Buffer(_) | Object::Region => {
+                // destroy (region add and subtract change nothing here).
+                if op == 0 {
                     c.delete(id);
                 }
             }
+            Object::DataSource(types) => match op {
+                0 => types.push(a.string().to_string()),
+                1 => {
+                    if c.selection == id {
+                        c.selection = 0;
+                    }
+                    c.delete(id);
+                }
+                _ => {}
+            },
+            Object::DataOffer => match op {
+                // receive
+                1 => {
+                    let _type = a.string();
+                    if let Some(fd) = c.fds.pop_front() {
+                        self.paste(fd);
+                    }
+                }
+                2 => c.delete(id),
+                _ => {}
+            },
             Object::Seat => match op {
                 0 | 1 => {
                     let new = a.u32();
@@ -782,9 +873,12 @@ impl Server {
                 0 => {
                     let _serial = a.u32();
                     let surface = a.u32();
+                    let hot = (a.i32(), a.i32());
                     if let Some(s) = c.surface(surface) {
                         s.role = Role::Cursor;
                     }
+                    c.cursor = Some(Cursor { surface, hot });
+                    self.show_cursor(i);
                 }
                 1 => c.delete(id),
                 _ => {}
@@ -828,18 +922,24 @@ impl Server {
             }
             Object::DataManager => {
                 let new = a.u32();
-                let object = if op == 0 {
-                    Object::DataSource
+                if op == 0 {
+                    c.objects.insert(new, Object::DataSource(Vec::new()));
                 } else {
-                    Object::DataDevice
-                };
-                c.objects.insert(new, object);
-            }
-            Object::DataDevice => {
-                if op == 2 {
-                    c.delete(id);
+                    c.objects.insert(new, Object::DataDevice);
+                    if c.focused() {
+                        offer(c, new, self.has_text);
+                    }
                 }
             }
+            Object::DataDevice => match op {
+                // set_selection
+                1 => {
+                    let source = a.u32();
+                    self.copy(i, source);
+                }
+                2 => c.delete(id),
+                _ => {}
+            },
             Object::WmBase => match op {
                 0 => c.delete(id),
                 1 => {
@@ -1129,6 +1229,129 @@ impl Server {
         unmap_view(w.view);
     }
 
+    /// Gives Windows the cursor of the client, over the window the pointer is on.
+    fn show_cursor(&mut self, i: usize) {
+        let Some(c) = self.clients[i].as_mut() else {
+            return;
+        };
+        let (window, Some(cursor)) = (c.pointer_window, c.cursor) else {
+            return;
+        };
+        if window == 0 {
+            return;
+        }
+        if cursor.surface == 0 {
+            request(CURSOR, &[window, 0, 0, 0, 0], &[]);
+            return;
+        }
+        if let Some(s) = c.surface(cursor.surface) {
+            let (w, h) = s.size;
+            if w > 0 && s.copy.len() == w as usize * h as usize * 4 {
+                let words = [window, w, h, cursor.hot.0 as u32, cursor.hot.1 as u32];
+                request(CURSOR, &words, &s.copy);
+            }
+        }
+    }
+
+    // ───────────── clipboard ─────────────
+
+    /// A client took the selection: its text is asked for at once and goes to Windows.
+    fn copy(&mut self, i: usize, source: u32) {
+        let Some(c) = self.clients[i].as_mut() else {
+            return;
+        };
+        let old = std::mem::replace(&mut c.selection, source);
+        if old != source && matches!(c.objects.get(&old), Some(Object::DataSource(_))) {
+            // cancelled
+            drop(c.event(old, 2));
+        }
+        let Some(Object::DataSource(types)) = c.objects.get(&source) else {
+            return;
+        };
+        let Some(&wanted) = TEXT_TYPES.iter().find(|&&t| types.iter().any(|o| o == t)) else {
+            return;
+        };
+        let Ok((read, write)) = files::create_pipe(O_CLOEXEC) else {
+            return;
+        };
+        files::setfl(read, O_NONBLOCK);
+        // send
+        drop(c.event(source, 1).string(wanted));
+        c.out_fds.push(write);
+        self.abandon_incoming(i);
+        self.incoming.push(Incoming {
+            client: i,
+            fd: read,
+            data: Vec::new(),
+        });
+        // The descriptor goes with the bytes that are queued now.
+        self.flush(i);
+    }
+
+    fn abandon_incoming(&mut self, client: usize) {
+        self.incoming.retain(|t| {
+            if t.client == client {
+                files::close(t.fd);
+            }
+            t.client != client
+        });
+    }
+
+    /// A client asked for the clipboard: it is written to the descriptor it gave.
+    fn paste(&mut self, fd: u64) {
+        let data = request(CLIPBOARD_GET, &[], &[]).unwrap_or_default();
+        files::setfl(fd, O_NONBLOCK);
+        self.outgoing.push(Outgoing { fd, data, at: 0 });
+    }
+
+    /// Moves what the ready transfers allow: `ready` has the first `incoming` of those read,
+    /// then those written.
+    fn transfer(&mut self, ready: &[bool], incoming: usize) {
+        let (from, to) = ready.split_at(incoming);
+        let mut finished = Vec::new();
+        for k in (0..from.len()).rev().filter(|&k| from[k]) {
+            let t = &mut self.incoming[k];
+            let mut chunk = [0u8; 65536];
+            let n = files::read(t.fd, &mut chunk);
+            if n > 0 && t.data.len() + n as usize <= MAX_CLIPBOARD {
+                t.data.extend_from_slice(&chunk[..n as usize]);
+                continue;
+            }
+            if n != -EAGAIN {
+                let t = self.incoming.remove(k);
+                files::close(t.fd);
+                // The end of the text (else too long, or an error).
+                if n == 0 {
+                    finished.push(t);
+                }
+            }
+        }
+        for k in (0..to.len()).rev().filter(|&k| to[k]) {
+            let t = &mut self.outgoing[k];
+            let n = files::write(t.fd, &t.data[t.at..]);
+            t.at += n.max(0) as usize;
+            if t.at == t.data.len() || (n < 0 && n != -EAGAIN) {
+                files::close(self.outgoing.remove(k).fd);
+            }
+        }
+        for t in finished {
+            if request(CLIPBOARD_SET, &[], &t.data).is_some() {
+                self.has_text = true;
+                self.offer_to_focused();
+            }
+        }
+    }
+
+    fn offer_to_focused(&mut self) {
+        for c in self.clients.iter_mut().flatten() {
+            if c.focused() {
+                for device in c.of_kind(|o| matches!(o, Object::DataDevice)) {
+                    offer(c, device, self.has_text);
+                }
+            }
+        }
+    }
+
     /// The surface stops being shown.
     fn unmap(&mut self, i: usize, id: u32) {
         let Some(c) = self.clients[i].as_mut() else {
@@ -1222,21 +1445,22 @@ impl Server {
                 let Some(s) = c.surface(id) else {
                     return;
                 };
-                if matches!(s.role, Role::Cursor) {
+                // A cursor, or a surface that may become one: its pixels are kept.
+                if matches!(s.role, Role::Cursor | Role::None) && s.xdg.is_none() {
+                    if b.width <= MAX_CURSOR && b.height <= MAX_CURSOR {
+                        s.size = (b.width, b.height);
+                        copy_pixels(&b, &mut s.copy);
+                    }
                     drop(c.event(buffer, 0));
+                    if c.cursor.is_some_and(|k| k.surface == id) {
+                        self.show_cursor(i);
+                    }
                     return;
                 }
                 let resized = s.size != (b.width, b.height);
                 s.size = (b.width, b.height);
                 if composed || id != root {
-                    s.copy.clear();
-                    for y in 0..b.height as usize {
-                        let row = b.map.bytes(b.offset + y * b.stride, b.width as usize * 4);
-                        s.copy.extend_from_slice(row.unwrap_or(&[]));
-                    }
-                    if !b.alpha {
-                        s.copy.chunks_exact_mut(4).for_each(|p| p[3] = 255);
-                    }
+                    copy_pixels(&b, &mut s.copy);
                     self.present(i, root, None);
                 } else {
                     let damage = (!resized).then_some(damage);
@@ -1419,6 +1643,9 @@ impl Server {
                 }
             }
             E_ENTER => {
+                // The client says which cursor it wants each time the pointer comes in.
+                c.pointer_window = window;
+                c.cursor = None;
                 for p in pointers {
                     drop(
                         c.event(p, 0)
@@ -1467,9 +1694,25 @@ impl Server {
                     drop(c.event(p, 5));
                 }
             }
+            E_CLIPBOARD => {
+                self.has_text = a != 0;
+                // What a client had selected is no longer the clipboard.
+                let old = std::mem::take(&mut c.selection);
+                if matches!(c.objects.get(&old), Some(Object::DataSource(_))) {
+                    drop(c.event(old, 2));
+                }
+                self.offer_to_focused();
+            }
             E_FOCUS => {
                 if let Some(s) = c.surface(surface) {
                     s.focused = a != 0;
+                }
+                if a != 0 {
+                    // Before the keyboard enters, as the protocol asks.
+                    self.has_text = states != 0;
+                    for device in c.of_kind(|o| matches!(o, Object::DataDevice)) {
+                        offer(c, device, self.has_text);
+                    }
                 }
                 for k in keyboards {
                     if a != 0 {
@@ -1516,6 +1759,34 @@ impl Server {
             }
             _ => {}
         }
+    }
+}
+
+/// Tells a data device what the selection is now.
+fn offer(c: &mut Client, device: u32, has_text: bool) {
+    if !has_text {
+        drop(c.event(device, 5).u32(0));
+        return;
+    }
+    let id = c.next_id;
+    c.next_id += 1;
+    c.objects.insert(id, Object::DataOffer);
+    drop(c.event(device, 0).u32(id));
+    for t in TEXT_TYPES {
+        drop(c.event(id, 0).string(t));
+    }
+    drop(c.event(device, 5).u32(id));
+}
+
+/// The content of a buffer as premultiplied BGRA rows without padding.
+fn copy_pixels(b: &Buffer, out: &mut Vec<u8>) {
+    out.clear();
+    for y in 0..b.height as usize {
+        let row = b.map.bytes(b.offset + y * b.stride, b.width as usize * 4);
+        out.extend_from_slice(row.unwrap_or(&[]));
+    }
+    if !b.alpha {
+        out.chunks_exact_mut(4).for_each(|p| p[3] = 255);
     }
 }
 
