@@ -101,13 +101,13 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 elfo run --gui my-image my-program
 ```
 
-- 程序的每个窗口和弹出窗口都是一个 Windows 窗口，带 Windows 标题栏。鼠标、滚轮、键盘（使用 Windows 键盘布局，包括 AltGr）、调整大小、最大化和关闭均可用，程序自己的鼠标指针也可用。
+- 程序的每个窗口和弹出窗口都是一个 Windows 窗口，带 Windows 标题栏。鼠标、滚轮、键盘（使用 Windows 键盘布局，包括 AltGr）、调整大小（限于程序要求的最小和最大尺寸之内）、最大化和关闭均可用，程序自己的鼠标指针也可用。
 - 在程序中复制的文本会进入 Windows 剪贴板，在 Windows 中复制的内容也可以粘贴到程序里。与 Linux 一样，只有当程序的某个窗口拥有键盘焦点时，它才能读写剪贴板。
 - 合成器运行在沙箱内；只有绘制好的像素通过共享内存到达拥有窗口的进程。需要沙箱（`ELFO_SANDBOX=0` 时没有窗口）。
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
-- X11：核心协议（窗口、绘图、pixmap、事件、selection）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
-- 不支持：X 扩展 XKB、XInput2、RandR、XFIXES、SHAPE 和 GLX，GPU 渲染（绘制由软件在共享内存中完成），声音，拖放，以及剪贴板中的图片。
-- 已用 Alpine 的 `foot` 终端、`xterm`、`xclock`、`xeyes` 和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，以及 GTK 3（Wayland 和 X11）、GTK 4 和 Qt 6（Wayland）程序测试。由于缺少 XInput2 和 XKB，Qt 程序在 X11 下能绘制但收不到输入，GTK 4 无法启动；使用 Qt 时请安装 Wayland 插件并设置 `QT_QPA_PLATFORM=wayland`。没有 SHAPE 扩展，因此窗口都是矩形（`xeyes` 显示为白色背景）。
+- X11：核心协议（窗口、绘图、pixmap、事件、selection）、XKEYBOARD、XInput2（支持平滑滚动）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
+- 不支持：X 扩展 RandR、XFIXES、SHAPE 和 GLX，GPU 渲染（绘制由软件在共享内存中完成），声音，拖放，以及剪贴板中的图片。
+- 已用 Alpine 的 `foot` 终端、`xterm`、`xclock`、`xeyes` 和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，并用 GTK 3、GTK 4、Qt 5（`keepassxc`，经 X11）和 Qt 6（`qterminal`）程序在 Wayland 和 X11 下测试。没有 SHAPE 扩展，因此窗口都是矩形（`xeyes` 显示为白色背景）。
 
 ## Compose 全局选项
 

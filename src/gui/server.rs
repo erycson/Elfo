@@ -219,6 +219,8 @@ struct Surface {
     children: Vec<u32>,
     window: Option<u32>,
     title: String,
+    /// The smallest and largest sizes of an xdg_toplevel (0: any).
+    limits: [u32; 4],
     /// The client asked for the Windows frame (xdg-decoration).
     decorated: bool,
     configured: (u32, u32),
@@ -241,6 +243,7 @@ impl Surface {
             children: Vec::new(),
             window: None,
             title: String::new(),
+            limits: [0; 4],
             decorated: false,
             configured: (0, 0),
             state: 0,
@@ -1129,6 +1132,16 @@ impl Server {
                         None
                     }
                     5 => Some(MOVE),
+                    // set_max_size, set_min_size
+                    7 | 8 => {
+                        let at = if op == 8 { 0 } else { 2 };
+                        s.limits[at] = a.u32();
+                        s.limits[at + 1] = a.u32();
+                        if let Some(w) = window {
+                            send_limits(w, s.limits);
+                        }
+                        None
+                    }
                     6 => {
                         let (_seat, _serial) = (a.u32(), a.u32());
                         Some(RESIZE + a.u32().min(10))
@@ -1646,6 +1659,9 @@ impl Server {
             let Some(handle) = r.get(..8).and_then(|b| b.try_into().ok()) else {
                 return;
             };
+            if s.limits != [0; 4] {
+                send_limits(window, s.limits);
+            }
             let Some((pixels, view_address)) = map_view(u64::from_le_bytes(handle), size.0, size.1)
             else {
                 return;
@@ -1965,6 +1981,12 @@ fn compose(
             depth + 1,
         );
     }
+}
+
+/// Tells the window server the sizes a window can be given.
+pub fn send_limits(window: u32, limits: [u32; 4]) {
+    let [a, b, c, d] = limits;
+    request(LIMITS, &[window, a, b, c, d], &[]);
 }
 
 /// Maps the section of a window: (pixels, view address).

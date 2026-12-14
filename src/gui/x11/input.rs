@@ -1,5 +1,6 @@
 //! Keyboard, pointer, focus, grabs and cursors: what Windows says, told as an X server does.
 
+use super::xinput::{Selection, Wire};
 use super::*;
 
 const KEY_PRESS: u32 = 1;
@@ -45,6 +46,8 @@ struct Grab {
     passive: bool,
     /// The key of a passive keyboard grab.
     key: u8,
+    /// Made through XInput 2: the events and the mask are of it.
+    xi: bool,
 }
 
 struct Passive {
@@ -80,7 +83,7 @@ pub struct State {
     /// The window of Windows the pointer is over.
     pointer: Option<u32>,
     /// Position of the pointer on the screen.
-    root: (i32, i32),
+    pub(super) root: (i32, i32),
     /// The deepest window under the pointer.
     under: u32,
     grab: Option<Grab>,
@@ -93,6 +96,12 @@ pub struct State {
     wheel: [i32; 2],
     /// The cursor each window of Windows was given.
     cursors: HashMap<u32, Option<Rc<Shape>>>,
+    /// The XInput 2 events each client asked for.
+    pub(super) xi: Vec<Selection>,
+    /// The clients told by XKB when the modifiers change.
+    pub(super) state_notice: Vec<usize>,
+    /// How far each axis of the wheel went, ever.
+    scroll: [i64; 2],
 }
 
 impl State {
@@ -115,7 +124,24 @@ impl State {
             revert: 1,
             wheel: [0; 2],
             cursors: HashMap::new(),
+            xi: Vec::new(),
+            state_notice: Vec::new(),
+            scroll: [0; 2],
         }
+    }
+
+    /// The modifiers held and locked, and the buttons down.
+    pub(super) fn modifiers(&self) -> (u32, u32, u16) {
+        (self.held, self.locked, self.buttons)
+    }
+
+    /// Where a scroll axis is, in notches, as XInput 2 writes a fraction.
+    pub(super) fn scrolled(&self, axis: usize) -> [u8; 8] {
+        let value = (i128::from(self.scroll[axis]) << 32) / i128::from(NOTCH);
+        let mut wire = [0; 8];
+        wire[..4].copy_from_slice(&((value >> 32) as i32).to_le_bytes());
+        wire[4..].copy_from_slice(&(value as u32).to_le_bytes());
+        wire
     }
 
     fn has_altgr(&self) -> bool {
@@ -183,6 +209,8 @@ impl X11 {
             }
             E_AXIS => {
                 let axis = usize::from(a != 0);
+                self.input.scroll[axis] = self.input.scroll[axis].saturating_add(b.into());
+                self.scroll_motion(axis);
                 self.input.wheel[axis] = self.input.wheel[axis].saturating_add(b);
                 while self.input.wheel[axis].abs() >= NOTCH {
                     let down = self.input.wheel[axis] > 0;
@@ -213,7 +241,13 @@ impl X11 {
                     self.key(keycode, b != 0);
                 }
             }
-            E_MODIFIERS => (self.input.held, self.input.locked) = (a as u32, b as u32),
+            E_MODIFIERS => {
+                let now = (a as u32, b as u32);
+                if now != (self.input.held, self.input.locked) {
+                    (self.input.held, self.input.locked) = now;
+                    self.xkb_state_changed();
+                }
+            }
             // Something else than the program got the click: a menu that grabbed the pointer
             // sees a click outside of it, and closes.
             E_POPUP_DONE if a == 0 && self.input.grab.as_ref().is_some_and(|g| !g.implicit) => {
@@ -367,15 +401,19 @@ impl X11 {
         ((self.input.held | self.input.locked) & 0xff) as u16 | self.input.buttons
     }
 
-    fn bytes(&self, event: &Device, window: u32, source: u32, state: u16) -> [u8; 32] {
-        let child = self
-            .ancestors(source)
+    /// The child of `window` on the way to `source`, or 0.
+    fn child_towards(&self, window: u32, source: u32) -> u32 {
+        self.ancestors(source)
             .iter()
             .take_while(|&&w| w != window)
             .last()
             .filter(|&&w| self.window(w).is_some_and(|w| w.parent == window))
             .copied()
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    fn bytes(&self, event: &Device, window: u32, source: u32, state: u16) -> [u8; 32] {
+        let child = self.child_towards(window, source);
         let (x, y) = self.origin(window);
         let (rx, ry) = self.input.root;
         let mut e = [0u8; 32];
@@ -408,21 +446,136 @@ impl X11 {
         None
     }
 
+    /// An XInput 2 event of `window`, with the state of the pointer and the keyboard.
+    fn wire(&self, evtype: u8, detail: u8, window: u32, source: u32, state: u16) -> Wire {
+        let (x, y) = self.origin(window);
+        let (rx, ry) = self.input.root;
+        let mods = u32::from(state & 0xff);
+        let locked = self.input.locked & 0xff;
+        Wire {
+            evtype,
+            detail,
+            time: self.now(),
+            event: window,
+            child: self.child_towards(window, source),
+            root: (rx, ry),
+            at: (rx - x, ry - y),
+            buttons: state,
+            mods: (mods & !locked, locked, mods),
+            focus: self.ancestors(window).contains(&self.input.focus),
+            // The buttons of the wheel stand for the scroll axes already told.
+            flags: if matches!(evtype, 4 | 5) && detail >= 4 {
+                1 << 16
+            } else {
+                0
+            },
+            scroll: None,
+        }
+    }
+
+    /// The clients that asked a window for an XInput 2 event, and their mask.
+    fn selectors(&self, window: u32, evtype: u8) -> Vec<(usize, u32)> {
+        self.input
+            .xi
+            .iter()
+            .filter(|s| s.window == window && s.takes(evtype))
+            .map(|s| (s.client, s.mask))
+            .collect()
+    }
+
+    /// The first window up where someone asks for the event, through XInput 2 (true) or
+    /// the core protocol: the one hides the other.
+    fn target(&self, source: u32, evtype: u8, want: u32) -> Option<(u32, bool)> {
+        for id in self.ancestors(source) {
+            let w = self.window(id)?;
+            if self
+                .input
+                .xi
+                .iter()
+                .any(|s| s.window == id && s.takes(evtype))
+            {
+                return Some((id, true));
+            }
+            if w.mask() & want != 0 {
+                return Some((id, false));
+            }
+            if w.dont_propagate & want != 0 {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Where the event of a grab made through XInput 2 goes, or of none at all.
+    fn xi_window(&self, source: u32, evtype: u8, want: u32, grab: &Grab) -> Option<u32> {
+        let own = self
+            .target(source, evtype, want)
+            .filter(|&(w, xi)| {
+                grab.owner_events
+                    && xi
+                    && self.selectors(w, evtype).iter().any(|s| s.0 == grab.client)
+            })
+            .map(|t| t.0);
+        own.or_else(|| (grab.mask & (1 << evtype) != 0).then_some(grab.window))
+    }
+
+    /// Tells XInput 2 where the wheel is now: programs that use it scroll by this.
+    fn scroll_motion(&mut self, axis: usize) {
+        const MOTION: u8 = 6;
+        let under = self.input.under;
+        let to: Vec<(usize, u32)> = match &self.input.grab {
+            Some(g) if g.xi => self
+                .xi_window(under, MOTION, POINTER_MOTION, g)
+                .map(|w| (g.client, w))
+                .into_iter()
+                .collect(),
+            Some(_) => return,
+            None => match self.target(under, MOTION, POINTER_MOTION) {
+                Some((w, true)) => self.selectors(w, MOTION).iter().map(|s| (s.0, w)).collect(),
+                _ => return,
+            },
+        };
+        for (client, window) in to {
+            let mut wire = self.wire(MOTION, 0, window, under, self.state_bits());
+            wire.scroll = Some((axis, self.input.scrolled(axis)));
+            self.long_event(client, &wire.bytes());
+        }
+    }
+
     /// Sends a button, key or motion event, as the grab in force says.
     fn send_device(&mut self, event: &Device, source: u32, want: u32, state: u16, key: bool) {
-        let normal = self.propagate(source, want);
+        // The codes of the core events are the types of XInput 2.
+        let (evtype, detail) = (event.code, event.detail);
         let grab = if key {
             &self.input.keyboard
         } else {
             &self.input.grab
         };
         let Some(g) = grab else {
-            if let Some(window) = normal {
-                let bytes = self.bytes(event, window, source, state);
-                self.deliver(window, want, bytes);
+            match self.target(source, evtype, want) {
+                Some((window, true)) => {
+                    let wire = self.wire(evtype, detail, window, source, state).bytes();
+                    for (client, _) in self.selectors(window, evtype) {
+                        self.long_event(client, &wire);
+                    }
+                }
+                Some((window, false)) => {
+                    let bytes = self.bytes(event, window, source, state);
+                    self.deliver(window, want, bytes);
+                }
+                None => {}
             }
             return;
         };
+        if g.xi {
+            let client = g.client;
+            if let Some(window) = self.xi_window(source, evtype, want, g) {
+                let wire = self.wire(evtype, detail, window, source, state).bytes();
+                self.long_event(client, &wire);
+            }
+            return;
+        }
+        let normal = self.propagate(source, want);
         let (client, grabbed, mask) = (g.client, g.window, g.mask);
         let own = normal.filter(|&w| {
             g.owner_events
@@ -513,25 +666,33 @@ impl X11 {
                 implicit: false,
                 passive: true,
                 key: 0,
+                xi: false,
             })
         } else {
-            self.propagate(under, BUTTON_PRESS).and_then(|window| {
-                let &(client, mask) = self
-                    .window(window)?
-                    .masks
-                    .iter()
-                    .find(|m| m.1 & BUTTON_PRESS != 0)?;
-                Some(Grab {
-                    client,
-                    window,
-                    owner_events: mask & OWNER_GRAB_BUTTON != 0,
-                    mask,
-                    cursor: 0,
-                    implicit: true,
-                    passive: false,
-                    key: 0,
+            let press = xproto::BUTTON_PRESS_EVENT;
+            self.target(under, press, BUTTON_PRESS)
+                .and_then(|(window, xi)| {
+                    let (client, mask) = if xi {
+                        *self.selectors(window, press).first()?
+                    } else {
+                        *self
+                            .window(window)?
+                            .masks
+                            .iter()
+                            .find(|m| m.1 & BUTTON_PRESS != 0)?
+                    };
+                    Some(Grab {
+                        client,
+                        window,
+                        owner_events: !xi && mask & OWNER_GRAB_BUTTON != 0,
+                        mask,
+                        cursor: 0,
+                        implicit: true,
+                        passive: false,
+                        key: 0,
+                        xi,
+                    })
                 })
-            })
         };
         self.input.grab = grab;
         self.update_cursor();
@@ -575,6 +736,7 @@ impl X11 {
                     implicit: false,
                     passive: true,
                     key: keycode,
+                    xi: false,
                 });
             }
         }
@@ -663,14 +825,28 @@ impl X11 {
             last: [0, 2 | focus],
         };
         let bytes = self.bytes(&event, window, window, self.state_bits());
+        let wire = self
+            .wire(code, detail, window, window, self.state_bits())
+            .bytes();
+        let selectors = self.selectors(window, code);
         match &self.input.grab {
             Some(g) if !g.owner_events => {
-                if g.window == window && g.mask & want != 0 {
-                    let client = g.client;
+                if g.window != window {
+                    return;
+                }
+                let (client, mask, xi) = (g.client, g.mask, g.xi);
+                if xi && mask & (1 << code) != 0 {
+                    self.long_event(client, &wire);
+                } else if !xi && mask & want != 0 {
                     self.event(client, bytes);
                 }
             }
-            _ => self.deliver(window, want, bytes),
+            _ => {
+                self.deliver(window, want, bytes);
+                for (client, _) in selectors {
+                    self.long_event(client, &wire);
+                }
+            }
         }
     }
 
@@ -703,6 +879,12 @@ impl X11 {
                 mode: xproto::NotifyMode::NORMAL,
             };
             self.deliver(window, FOCUS_CHANGE, event.into());
+            let wire = self
+                .wire(code, 3, window, window, self.state_bits())
+                .bytes();
+            for (client, _) in self.selectors(window, code) {
+                self.long_event(client, &wire);
+            }
         }
     }
 
@@ -736,6 +918,7 @@ impl X11 {
             implicit: false,
             passive: false,
             key: 0,
+            xi: false,
         });
         self.update_cursor();
         xproto::GrabStatus::SUCCESS
@@ -778,8 +961,38 @@ impl X11 {
             implicit: false,
             passive: false,
             key: 0,
+            xi: false,
         });
         xproto::GrabStatus::SUCCESS
+    }
+
+    /// XIGrabDevice: a grab of the pointer or the keyboard whose events are of XInput 2.
+    pub(super) fn xi_grab(
+        &mut self,
+        client: usize,
+        window: u32,
+        device: u16,
+        owner_events: bool,
+        mask: u32,
+        cursor: u32,
+    ) -> u8 {
+        let keyboard = matches!(device, 3 | 5);
+        let status = if keyboard {
+            self.grab_keyboard(client, window, owner_events)
+        } else {
+            self.grab_pointer(client, window, owner_events, mask, cursor)
+        };
+        let grab = if keyboard {
+            &mut self.input.keyboard
+        } else {
+            &mut self.input.grab
+        };
+        if status == xproto::GrabStatus::SUCCESS
+            && let Some(g) = grab
+        {
+            (g.xi, g.mask) = (true, mask);
+        }
+        status.into()
     }
 
     pub(super) fn ungrab_keyboard(&mut self, client: usize) {
@@ -882,6 +1095,7 @@ impl X11 {
     }
 
     pub(super) fn window_destroyed(&mut self, window: u32) {
+        self.input.xi.retain(|s| s.window != window);
         self.input.button_grabs.retain(|p| p.window != window);
         self.input.key_grabs.retain(|p| p.window != window);
         if self.input.under == window {
@@ -905,6 +1119,8 @@ impl X11 {
     pub(super) fn forget_client_input(&mut self, client: usize) {
         self.input.grab.take_if(|g| g.client == client);
         self.input.keyboard.take_if(|g| g.client == client);
+        self.input.xi.retain(|s| s.client != client);
+        self.input.state_notice.retain(|&c| c != client);
         self.input.button_grabs.retain(|p| p.client != client);
         self.input.key_grabs.retain(|p| p.client != client);
         self.pointer_moved_under();

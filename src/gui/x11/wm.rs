@@ -198,11 +198,44 @@ impl X11 {
             self.clipboard_part(property);
             return;
         }
+        if self.atom_name(property) == Some("WM_NORMAL_HINTS") {
+            self.tell_limits(window);
+            return;
+        }
         let title = matches!(self.atom_name(property), Some("WM_NAME" | "_NET_WM_NAME"));
         if title && let Some(host) = self.window(window).and_then(|w| w.host) {
             let title = self.title(window);
             server::request(TITLE, &[host], title.as_bytes());
         }
+    }
+
+    /// Gives its window of Windows the smallest and largest sizes of `WM_NORMAL_HINTS`.
+    pub(super) fn tell_limits(&mut self, window: u32) {
+        /// Which of the hints are set.
+        const MIN_SIZE: u32 = 1 << 4;
+        const MAX_SIZE: u32 = 1 << 5;
+        let Some(host) = self.window(window).and_then(|w| w.host) else {
+            return;
+        };
+        let words: Vec<u32> = self
+            .property(window, "WM_NORMAL_HINTS")
+            .map(|(_, data)| {
+                data.chunks_exact(4)
+                    .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let word = |at: usize| words.get(at).copied().unwrap_or(0);
+        let pair = |flag: u32, at: usize| {
+            if word(0) & flag != 0 {
+                [word(at), word(at + 1)]
+            } else {
+                [0; 2]
+            }
+        };
+        let [a, b] = pair(MIN_SIZE, 5);
+        let [c, d] = pair(MAX_SIZE, 7);
+        server::send_limits(host, [a, b, c, d]);
     }
 
     /// An override-redirect window moved: its window of Windows follows.

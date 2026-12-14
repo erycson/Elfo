@@ -10,6 +10,8 @@ mod render;
 mod requests;
 mod selection;
 mod wm;
+mod xinput;
+mod xkb;
 
 use super::server::{self, Rect};
 use super::*;
@@ -51,10 +53,17 @@ const SHM_EVENT: u8 = 65;
 const SHM_ERROR: u8 = 128;
 const RENDER: u8 = 130;
 const RENDER_ERROR: u8 = 140;
-const EXTENSIONS: [(&str, u8, u8, u8); 3] = [
+const EXTENSIONS: [(&str, u8, u8, u8); 5] = [
     ("BIG-REQUESTS", BIGREQ, 0, 0),
     ("MIT-SHM", SHM, SHM_EVENT, SHM_ERROR),
     ("RENDER", RENDER, 0, RENDER_ERROR),
+    ("XKEYBOARD", xkb::XKB, xkb::XKB_EVENT, xkb::XKB_ERROR),
+    (
+        "XInputExtension",
+        xinput::XINPUT,
+        xinput::XINPUT_EVENT,
+        xinput::XINPUT_ERROR,
+    ),
 ];
 
 /// Largest request, with BIG-REQUESTS.
@@ -473,9 +482,14 @@ impl X11 {
                 remaining_length: ((length - header) / 4) as u32,
             };
             let body = &rest[header..length];
-            let outcome = match Request::parse(head, body, &mut Vec::new(), &Extensions) {
-                Ok(request) => self.request(i, request),
-                Err(_) => Err(Error(LENGTH, 0)),
+            // The keyboard and input extensions read their own requests.
+            let outcome = match major {
+                xkb::XKB => self.xkb(i, minor, body),
+                xinput::XINPUT => self.xinput(i, minor, body),
+                _ => match Request::parse(head, body, &mut Vec::new(), &Extensions) {
+                    Ok(request) => self.request(i, request),
+                    Err(_) => Err(Error(LENGTH, 0)),
+                },
             };
             if let Err(Error(code, value)) = outcome {
                 let minor = if major >= 128 { u16::from(minor) } else { 0 };
@@ -628,6 +642,30 @@ impl X11 {
         c.out[start + 2..start + 4].copy_from_slice(&c.sequence.to_le_bytes());
         let units = ((length - 32) / 4) as u32;
         c.out[start + 4..start + 8].copy_from_slice(&units.to_le_bytes());
+    }
+
+    /// Sends a reply written by hand: its second byte, and what follows the length.
+    fn reply_bytes(&mut self, i: usize, data: u8, body: &[u8]) {
+        let Some(c) = self.clients[i].as_mut() else {
+            return;
+        };
+        let start = c.out.len();
+        c.out.extend_from_slice(&[1, data, 0, 0, 0, 0, 0, 0]);
+        c.out.extend_from_slice(body);
+        let length = (c.out.len() - start).max(32).next_multiple_of(4);
+        c.out.resize(start + length, 0);
+        c.out[start + 2..start + 4].copy_from_slice(&c.sequence.to_le_bytes());
+        let units = ((length - 32) / 4) as u32;
+        c.out[start + 4..start + 8].copy_from_slice(&units.to_le_bytes());
+    }
+
+    /// Queues an event of any length for a client, with its sequence number.
+    fn long_event(&mut self, i: usize, event: &[u8]) {
+        if let Some(c) = self.clients.get_mut(i).and_then(Option::as_mut) {
+            let start = c.out.len();
+            c.out.extend_from_slice(event);
+            c.out[start + 2..start + 4].copy_from_slice(&c.sequence.to_le_bytes());
+        }
     }
 
     fn error(&mut self, i: usize, code: u8, value: u32, major: u8, minor: u16) {
@@ -907,6 +945,7 @@ impl X11 {
                 w.host = Some(host);
                 w.placed = at;
             }
+            self.tell_limits(window);
             area = Rect {
                 x: 0,
                 y: 0,

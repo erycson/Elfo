@@ -54,6 +54,7 @@ enum Command<'a> {
         section: HANDLE,
     },
     Title(u32, &'a str),
+    Limits(u32, [u32; 4]),
     Destroy(u32),
     Action(u32, u32),
     Place(u32, (i32, i32)),
@@ -76,6 +77,8 @@ struct Window {
     restore: Option<(u32, [i32; 4])>,
     /// The program's cursor: none is the arrow, 0 hides it.
     cursor: Option<usize>,
+    /// Smallest and largest content the program takes (0: any).
+    limits: [u32; 4],
 }
 
 #[derive(Default)]
@@ -320,6 +323,10 @@ pub fn request(
             }
         }
         TITLE => send(server, &Command::Title(word(0)?, &text(1))),
+        LIMITS => send(
+            server,
+            &Command::Limits(word(0)?, [word(1)?, word(2)?, word(3)?, word(4)?]),
+        ),
         DESTROY => send(server, &Command::Destroy(word(0)?)),
         ACTION => send(server, &Command::Action(word(0)?, word(1)?)),
         CURSOR => {
@@ -430,6 +437,12 @@ fn run(command: &Command<'_>) {
                 unsafe { SetWindowTextW(hwnd as HWND, wide(title).as_ptr()) };
             }
         }
+        Command::Limits(id, limits) => state(|s| {
+            if let Some(w) = s.windows.get_mut(&id) {
+                // Past this, a window is no window.
+                w.limits = limits.map(|v| v.min(1 << 15));
+            }
+        }),
         Command::Destroy(id) => {
             let window = state(|s| {
                 let w = s.windows.remove(&id)?;
@@ -908,6 +921,7 @@ fn buffer(
                 flags,
                 restore: None,
                 cursor: None,
+                limits: [0; 4],
             },
         );
     });
@@ -1278,6 +1292,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 // SAFETY: the default handling.
                 None => unsafe { DefWindowProcW(hwnd, msg, w, l) },
             }
+        }
+        // The sizes the user can drag or maximise the window to.
+        WM_GETMINMAXINFO => {
+            // SAFETY: the default handling, which fills the structure in first.
+            let done = unsafe { DefWindowProcW(hwnd, msg, w, l) };
+            if let Some((flags, limits)) =
+                state(|s| s.windows.get(&id).map(|w| (w.flags, w.limits)))
+            {
+                // SAFETY: the structure the system passes with this message.
+                let info = unsafe { &mut *(l as *mut MINMAXINFO) };
+                let [min_w, min_h, max_w, max_h] = limits;
+                let least = outer(hwnd, flags, (min_w, min_h));
+                if min_w != 0 {
+                    info.ptMinTrackSize.x = least.0;
+                }
+                if min_h != 0 {
+                    info.ptMinTrackSize.y = least.1;
+                }
+                let most = outer(hwnd, flags, (max_w, max_h));
+                if max_w != 0 {
+                    info.ptMaxTrackSize.x = most.0;
+                    info.ptMaxSize.x = most.0;
+                }
+                if max_h != 0 {
+                    info.ptMaxTrackSize.y = most.1;
+                    info.ptMaxSize.y = most.1;
+                }
+            }
+            done
         }
         WM_MOVE => {
             moved(id, hwnd);

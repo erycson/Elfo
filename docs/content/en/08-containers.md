@@ -101,13 +101,13 @@ Elfo has no kernel, so each option below is simulated inside the loader and beha
 elfo run --gui my-image my-program
 ```
 
-- Each program window, and each popup, is one Windows window, with the Windows title bar. Mouse, wheel, keyboard (with the Windows layout, AltGr included), resizing, maximizing and closing work, and so does the program's own mouse cursor.
+- Each program window, and each popup, is one Windows window, with the Windows title bar. Mouse, wheel, keyboard (with the Windows layout, AltGr included), resizing (within the smallest and largest sizes the program asks for), maximizing and closing work, and so does the program's own mouse cursor.
 - Text copied in a program goes to the clipboard of Windows, and what is copied in Windows can be pasted in the program. As on Linux, a program only reads or writes the clipboard while one of its windows has the keyboard.
 - The compositor runs inside the sandbox; only the finished pixels reach the process that owns the windows, through shared memory. It needs the sandbox (`ELFO_SANDBOX=0` shows no windows).
 - Protocols: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (pointer and keyboard), `wl_output`, `wl_data_device_manager` (clipboard), `xdg_wm_base`, `xdg-decoration`.
-- X11: the core protocol (windows, drawing, pixmaps, events, selections), the MIT-SHM, RENDER and BIG-REQUESTS extensions, and the duties of a window manager, so no other one is needed. Core fonts are drawn with the Consolas of Windows. X programs have the clipboard of Windows too.
-- Not supported: the X extensions XKB, XInput2, RandR, XFIXES, SHAPE and GLX, GPU rendering (drawing is done in software, in shared memory), sound, drag and drop, and images in the clipboard.
-- Tested with the `foot` terminal, `xterm`, `xclock` and `xeyes` of Alpine and with Elfo's own test programs (`fixtures/musl/wayland.c` and `x11.c`), and with GTK 3 (Wayland and X11), GTK 4 and Qt 6 (Wayland) programs. Over X11, Qt programs draw but receive no input and GTK 4 does not start, for lack of XInput2 and XKB; with Qt, install the Wayland plugin and set `QT_QPA_PLATFORM=wayland`. There is no SHAPE extension, so windows are rectangles (`xeyes` shows a white background).
+- X11: the core protocol (windows, drawing, pixmaps, events, selections), the XKEYBOARD, XInput2 (with smooth scrolling), MIT-SHM, RENDER and BIG-REQUESTS extensions, and the duties of a window manager, so no other one is needed. Core fonts are drawn with the Consolas of Windows. X programs have the clipboard of Windows too.
+- Not supported: the X extensions RandR, XFIXES, SHAPE and GLX, GPU rendering (drawing is done in software, in shared memory), sound, drag and drop, and images in the clipboard.
+- Tested with the `foot` terminal, `xterm`, `xclock` and `xeyes` of Alpine and with Elfo's own test programs (`fixtures/musl/wayland.c` and `x11.c`), and with GTK 3, GTK 4, Qt 5 (`keepassxc`, over X11) and Qt 6 (`qterminal`) programs, over Wayland and over X11. There is no SHAPE extension, so windows are rectangles (`xeyes` shows a white background).
 
 ## Compose global options
 

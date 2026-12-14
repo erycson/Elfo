@@ -31,6 +31,8 @@ pub const CURSOR: u8 = 8;
 pub const PLACE: u8 = 9;
 /// The glyphs of a fixed font: height, width (0: the font's own), style (1 bold, 2 italic).
 pub const FONT: u8 = 10;
+/// The sizes a window can be given: window, smallest width and height, largest (0: none).
+pub const LIMITS: u8 = 11;
 
 /// Largest text that goes through the clipboard.
 pub const MAX_CLIPBOARD: usize = 16 << 20;
