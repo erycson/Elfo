@@ -9,22 +9,30 @@
 //! With `storage: ram` the log vanishes, and so does recovery.
 //!
 //! Coherence: every per-path operation (`resolve`) and every read, `fstat`, `ftruncate`, mapping
-//! etc. first drains the file involved; mapping a file turns the cache off for it. The cache
-//! belongs to the process: `fork` and hard links drain everything and turn it off (a documented limit), because
-//! another process would see the file without the pending data.
+//! etc. first drains the file involved; mapping a file turns the cache off for it.
+//!
+//! Across processes, one of the tree at a time holds pending data (the holder, a word in the tree's
+//! shared memory). Another process that is about to look at a cached volume asks for it and waits
+//! until the holder has written everything, so no process ever sees the disk without what another one
+//! wrote. `fork` writes everything and leaves the turn free: the first of the two that writes takes
+//! it. Processes that keep touching the volume at once write directly for a moment.
 
 use crate::hostfs::Open as OpenOptions;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, ResetEvent, SetEvent, WaitForSingleObject,
+};
 
 const HDR: u64 = 4096;
 const MAGIC_HDR: [u8; 8] = *b"ELFOCAC1";
@@ -34,6 +42,12 @@ const SIZE_REC: usize = 48;
 const IDLE: Duration = Duration::from_millis(200);
 const AGE_MAX: Duration = Duration::from_secs(1);
 const MIN_CAP: u64 = 256 * 1024;
+/// Time with no new turn after one process had to take it from another.
+const BACKOFF_MS: u64 = 200;
+/// Wait for a holder that does not answer (it is stuck or suspended from outside).
+const PATIENCE: Duration = Duration::from_secs(5);
+/// Mapped files the tree remembers; past that the caches are turned off.
+const MAPPED: usize = 256;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -137,7 +151,6 @@ struct State {
     limit: u64,
     pending: u64,
     files: HashMap<String, CacheFile>,
-    bypass: HashSet<String>,
     first: Option<Instant>,
     last: Instant,
     error: Option<i32>,
@@ -158,6 +171,214 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Is any cache turned on in this process? (cheap; guards the common path)
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+/// What the processes of the tree agree on; lives in the tree's shared memory.
+pub struct Shared {
+    /// Windows pid of the process that may have pending data (0: none).
+    holder: AtomicU32,
+    /// Something happened that the cache cannot follow (hard link...): everyone writes directly.
+    off: AtomicU32,
+    /// Tick count before which nobody takes a new turn.
+    quiet_until: AtomicU64,
+    /// Hashes of the mapped files, which are written directly by every process.
+    mapped: [AtomicU64; MAPPED],
+}
+
+impl Shared {
+    fn is_mapped(&self, hash: u64) -> bool {
+        self.mapped
+            .iter()
+            .map(|m| m.load(Ordering::SeqCst))
+            .take_while(|&m| m != 0)
+            .any(|m| m == hash)
+    }
+
+    fn add_mapped(&self, hash: u64) {
+        for m in &self.mapped {
+            match m.compare_exchange(0, hash, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(there) if there == hash => return,
+                Err(_) => {}
+            }
+        }
+        self.off.store(1, Ordering::SeqCst);
+    }
+}
+
+/// The tree's; a process with no tree (unit tests) has its own.
+fn shared() -> &'static Shared {
+    static ALONE: Shared = Shared {
+        holder: AtomicU32::new(0),
+        off: AtomicU32::new(0),
+        quiet_until: AtomicU64::new(0),
+        mapped: [const { AtomicU64::new(0) }; MAPPED],
+    };
+    crate::tree::cache_shared().unwrap_or(&ALONE)
+}
+
+/// Held while pending data is added and while the turn is given up.
+static GATE: Mutex<()> = Mutex::new(());
+/// The process that has the thread which drains on a timer and answers requests, and that thread.
+static KEEPER: Mutex<Option<(u32, std::thread::Thread)>> = Mutex::new(None);
+
+fn gate() -> MutexGuard<'static, ()> {
+    GATE.lock().expect("cache gate poisoned")
+}
+
+/// The event that asks the holder for its turn; the same for the whole tree.
+fn request() -> HANDLE {
+    static EVENT: OnceLock<usize> = OnceLock::new();
+    *EVENT.get_or_init(|| {
+        let name: Vec<u16> = format!("Local\\elfo-cache-{}\0", crate::tree::root())
+            .encode_utf16()
+            .collect();
+        // SAFETY: NUL-terminated name; manual-reset event, not set.
+        unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) as usize }
+    }) as HANDLE
+}
+
+fn tick_count() -> u64 {
+    // SAFETY: no preconditions.
+    unsafe { GetTickCount64() }
+}
+
+/// Before looking at a cached volume: if another process holds pending data, waits for it to write.
+fn settle() {
+    let holder = shared().holder.load(Ordering::SeqCst);
+    if holder != 0 && holder != std::process::id() {
+        take_from(holder);
+    }
+}
+
+/// Asks the holder, if it is `pid`, to write everything and give the turn up. Used before reading what
+/// it may have, and before it is killed or stopped.
+pub fn take_from(pid: u32) {
+    let s = shared();
+    if pid == std::process::id() {
+        give_up();
+        return;
+    }
+    if s.holder.load(Ordering::SeqCst) != pid {
+        return;
+    }
+    s.quiet_until
+        .store(tick_count() + BACKOFF_MS, Ordering::SeqCst);
+    let start = Instant::now();
+    let mut turns = 0u32;
+    while s.holder.load(Ordering::SeqCst) == pid {
+        // SAFETY: the tree's event.
+        unsafe { SetEvent(request()) };
+        turns += 1;
+        if turns < 200 {
+            std::thread::yield_now();
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        let late = start.elapsed() > PATIENCE;
+        if late || !crate::tree::exist(pid) {
+            if late {
+                eprintln!("[loader] warning: volume cache: process {pid} does not answer");
+            }
+            let _ = s
+                .holder
+                .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The turn to keep pending data, taken if it is free. `None`: write directly (another process had
+/// it, and has written everything by the time this returns).
+pub fn hold() -> Option<MutexGuard<'static, ()>> {
+    let s = shared();
+    if s.off.load(Ordering::SeqCst) != 0 {
+        settle();
+        return None;
+    }
+    let me = std::process::id();
+    let g = gate();
+    let holder = s.holder.load(Ordering::SeqCst);
+    if holder == me {
+        return Some(g);
+    }
+    if holder != 0
+        || tick_count() < s.quiet_until.load(Ordering::SeqCst)
+        || s.holder
+            .compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        drop(g);
+        settle();
+        return None;
+    }
+    // SAFETY: the tree's event; a request left over from the last holder is not for this one.
+    unsafe { ResetEvent(request()) };
+    for c in CACHES.get().into_iter().flatten() {
+        c.resume();
+    }
+    keep(me);
+    Some(g)
+}
+
+/// Writes everything and leaves the turn free (request, `fork`, exit).
+pub fn give_up() {
+    let s = shared();
+    let me = std::process::id();
+    if s.holder.load(Ordering::SeqCst) != me {
+        return;
+    }
+    let _g = gate();
+    crate::files::overlay::everything();
+    for c in CACHES.get().into_iter().flatten() {
+        if !c.disabled.load(Ordering::Relaxed) {
+            c.lock().drain_everything();
+        }
+    }
+    let _ = s
+        .holder
+        .compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+/// Wakes the thread of this process, starting it the first time it has the turn.
+fn keep(me: u32) {
+    let mut keeper = KEEPER.lock().expect("cache keeper poisoned");
+    if let Some((pid, thread)) = keeper.as_ref()
+        && *pid == me
+    {
+        thread.unpark();
+        return;
+    }
+    let r = std::thread::Builder::new()
+        .name("elfo-cache".into())
+        .spawn(move || {
+            loop {
+                if shared().holder.load(Ordering::SeqCst) != me {
+                    // Nothing pending here: asleep until the next turn.
+                    std::thread::park();
+                    continue;
+                }
+                // SAFETY: the tree's event.
+                let asked = unsafe { WaitForSingleObject(request(), 50) == 0 };
+                let _p = crate::threads::port_host();
+                if asked {
+                    give_up();
+                    // SAFETY: the tree's event.
+                    unsafe { ResetEvent(request()) };
+                }
+                crate::files::overlay::tick();
+                for c in CACHES.get().into_iter().flatten() {
+                    c.drain_idle();
+                }
+            }
+        });
+    match r {
+        Ok(t) => *keeper = Some((me, t.thread().clone())),
+        Err(e) => {
+            // Without the thread nobody would answer: no turns for anyone.
+            eprintln!("[loader] warning: volume cache: {e}");
+            shared().off.store(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Registers the caches of the volumes of this run (once per process).
@@ -362,8 +583,8 @@ impl State {
 }
 
 impl Cache {
-    /// Opens (and recovers) a volume's cache. `thread` turns on the thread that drains on a timer.
-    pub fn new(root: &Path, cfg: &Config, thread: bool) -> Result<Arc<Cache>, String> {
+    /// Opens (and recovers) a volume's cache.
+    pub fn new(root: &Path, cfg: &Config) -> Result<Arc<Cache>, String> {
         let cap = alinha8((cfg.bytes.saturating_mul(2)).max(MIN_CAP));
         let mut hidden = None;
         let log = if cfg.ram {
@@ -403,13 +624,12 @@ impl Cache {
             limit: cfg.bytes.max(1),
             pending: 0,
             files: HashMap::new(),
-            bypass: HashSet::new(),
             first: None,
             last: Instant::now(),
             error: None,
         };
         if let Log::CacheFile(f) = &state.log {
-            let n = recover(f, root);
+            let (n, _) = recover(f, root);
             if n > 0 {
                 eprintln!("[loader] cache: {n} records recovered from a previous shutdown");
             }
@@ -426,29 +646,36 @@ impl Cache {
             state: Mutex::new(state),
             disabled: AtomicBool::new(false),
         });
-        if thread {
-            let weak = Arc::downgrade(&c);
-            std::thread::Builder::new()
-                .name("elfo-cache".into())
-                .spawn(move || {
-                    loop {
-                        std::thread::sleep(Duration::from_millis(50));
-                        let Some(c) = weak.upgrade() else { return };
-                        let _p = crate::threads::port_host();
-                        super::overlay::tick();
-                        if c.disabled.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        let mut e = c.state.lock().expect("cache poisoned");
-                        let stale = e.first.is_some_and(|p| p.elapsed() >= AGE_MAX);
-                        if e.pending > 0 && (e.last.elapsed() >= IDLE || stale) {
-                            e.drain_everything();
-                        }
-                    }
-                })
-                .map_err(|e| format!("cache: {e}"))?;
-        }
         Ok(c)
+    }
+
+    /// Writes what has been idle or waiting for too long.
+    fn drain_idle(&self) {
+        if self.disabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut e = self.lock();
+        let stale = e.first.is_some_and(|p| p.elapsed() >= AGE_MAX);
+        if e.pending > 0 && (e.last.elapsed() >= IDLE || stale) {
+            e.drain_everything();
+        }
+    }
+
+    /// Taking the turn: the log goes on from where the last holder left it, and what a holder that
+    /// died did not write is written now.
+    fn resume(&self) {
+        let mut e = self.lock();
+        if !e.files.is_empty() {
+            return;
+        }
+        let Log::CacheFile(f) = &e.log else { return };
+        let (n, end) = recover(f, &self.root);
+        if end == 0 && n == 0 {
+            // Unreadable header or a log that never drained: it starts where this process knew it.
+            return;
+        }
+        (e.head, e.tail) = (end, end);
+        let _ = e.write_hdr();
     }
 
     /// Pending bytes from which the cache writes.
@@ -474,12 +701,15 @@ impl Cache {
         if self.disabled.load(Ordering::Relaxed) {
             return Ok(None);
         }
+        let Some(_turn) = hold() else {
+            return Ok(None);
+        };
         let mut e = self.lock();
         if let Some(code) = e.error.take() {
             return Err(io::Error::from_raw_os_error(code));
         }
         let k = key(host);
-        if e.bypass.contains(&k) {
+        if shared().is_mapped(fnv(&[k.as_bytes()]) | 1) {
             return Ok(None);
         }
         // An append-only handle does not write at a position: swap it for another when the type changes.
@@ -531,6 +761,7 @@ impl Cache {
     /// Drains file `host` and everything below it (if it is a folder), before an
     /// operation that looks at the disk. Returns the error of a deferred write, if any.
     pub fn before_of(&self, host: &Path) -> Result<(), i32> {
+        settle();
         if self.disabled.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -549,7 +780,7 @@ impl Cache {
     /// The file is from now on written directly (mapping): drain it and never use the cache again.
     pub fn release(&self, host: &Path) {
         let _ = self.before_of(host);
-        self.lock().bypass.insert(key(host));
+        shared().add_mapped(fnv(&[key(host).as_bytes()]) | 1);
     }
 
     /// Drains everything and stops using the cache.
@@ -567,18 +798,19 @@ impl Cache {
     }
 }
 
-/// Replays the valid records of the log into the host files. Returns how many there were.
-fn recover(f: &File, root: &Path) -> u64 {
+/// Replays the valid records of the log into the host files. Returns how many there were, and the
+/// position after the last one.
+fn recover(f: &File, root: &Path) -> (u64, u64) {
     let mut hdr = [0u8; 40];
     if read_in(f, 0, &mut hdr).is_err()
         || hdr[..8] != MAGIC_HDR
         || fnv(&[&hdr[..32]]) != read_u64(&hdr, 32)
     {
-        return 0;
+        return (0, 0);
     }
     let (cap, tail, epoch) = (read_u64(&hdr, 8), read_u64(&hdr, 16), read_u64(&hdr, 24));
     if cap < 8 {
-        return 0;
+        return (0, 0);
     }
     let mut pos = tail;
     let mut n = 0;
@@ -622,7 +854,7 @@ fn recover(f: &File, root: &Path) -> u64 {
             _ => break,
         }
     }
-    n
+    (n, pos)
 }
 
 /// Cache of the volume containing `host`, if any.
@@ -647,11 +879,14 @@ pub fn hide(folder: &Path, name: &str) -> bool {
         })
 }
 
-/// Drains everything and turns the caches off (fork, hard link, descriptor sent to another process).
+/// Drains everything and turns the caches off for the whole tree (hard link, descriptor sent to
+/// another process).
 pub fn turn_off_global(reason: &str) {
     if !active() {
         return;
     }
+    shared().off.store(1, Ordering::SeqCst);
+    settle();
     ACTIVE.store(false, Ordering::SeqCst);
     if let Some(v) = CACHES.get() {
         for c in v {
@@ -734,7 +969,7 @@ mod tests {
     #[test]
     fn drain_at_before_and_coalesce() {
         let root = folder("drain");
-        let c = Cache::new(&root, &cfg(1 << 20), false).expect("cache");
+        let c = Cache::new(&root, &cfg(1 << 20)).expect("cache");
         let target = root.join("a.txt");
         let mut f = open(&target);
         for _ in 0..100 {
@@ -761,7 +996,7 @@ mod tests {
         let root = folder("append");
         let target = root.join("log.txt");
         std::fs::write(&target, b"old").expect("create");
-        let c = Cache::new(&root, &cfg(1 << 20), false).expect("cache");
+        let c = Cache::new(&root, &cfg(1 << 20)).expect("cache");
         let f = OpenOptions::new().append(true).open(&target).expect("open");
         c.write(&target, &f, true, None, b"-a").expect("ok");
         c.write(&target, &f, true, None, b"-b").expect("ok");
@@ -777,7 +1012,7 @@ mod tests {
         let root = folder("death");
         let target = root.join("d.bin");
         {
-            let c = Cache::new(&root, &cfg(1 << 20), false).expect("cache");
+            let c = Cache::new(&root, &cfg(1 << 20)).expect("cache");
             let f = open(&target);
             c.write(&target, &f, false, None, b"AAAA").expect("ok");
             c.write(&target, &f, false, Some(10), b"BB").expect("ok");
@@ -785,14 +1020,14 @@ mod tests {
             assert_eq!(std::fs::metadata(&target).expect("meta").len(), 0);
             // Falls without draining: the Cache vanishes along with the process.
         }
-        let c = Cache::new(&root, &cfg(1 << 20), false).expect("recover");
+        let c = Cache::new(&root, &cfg(1 << 20)).expect("recover");
         let b = std::fs::read(&target).expect("read");
         assert_eq!(&b[..6], b"AAAACC");
         assert_eq!(&b[10..12], b"BB");
         // A second start replays nothing (the log was reset).
         std::fs::write(&target, b"new").expect("overwrite");
         drop(c);
-        let _c2 = Cache::new(&root, &cfg(1 << 20), false).expect("cache");
+        let _c2 = Cache::new(&root, &cfg(1 << 20)).expect("cache");
         assert_eq!(std::fs::read(&target).expect("read"), b"new");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -801,7 +1036,7 @@ mod tests {
     fn full_ring_drains_and_continues() {
         let root = folder("ring");
         let target = root.join("g.bin");
-        let c = Cache::new(&root, &cfg(300 * 1024), false).expect("cache");
+        let c = Cache::new(&root, &cfg(300 * 1024)).expect("cache");
         let f = open(&target);
         let block = vec![7u8; 4096];
         for _ in 0..600 {
@@ -817,8 +1052,8 @@ mod tests {
     #[test]
     fn exclusive_log() {
         let root = folder("excl");
-        let _c = Cache::new(&root, &cfg(1 << 20), false).expect("cache");
-        assert!(Cache::new(&root, &cfg(1 << 20), false).is_err());
+        let _c = Cache::new(&root, &cfg(1 << 20)).expect("cache");
+        assert!(Cache::new(&root, &cfg(1 << 20)).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -832,7 +1067,7 @@ mod tests {
             path: None,
         };
         {
-            let c = Cache::new(&root, &ram, false).expect("cache");
+            let c = Cache::new(&root, &ram).expect("cache");
             let f = open(&target);
             c.write(&target, &f, false, None, b"zz").expect("ok");
         }

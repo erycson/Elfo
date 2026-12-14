@@ -107,7 +107,9 @@ Como se comporta:
 - A capacidade do log é `max(size * 2, 256 KB)`.
 - Se o loader morrer, a próxima montagem reproduz os registros válidos e imprime um aviso.
 - Com `storage: ram`, o log fica na memória, então não há recuperação após uma falha.
-- Mapear um arquivo com `mmap` desativa o cache para aquele arquivo. `fork` e hard links descarregam tudo e desativam o cache.
+- Mapear um arquivo com `mmap` desativa o cache para aquele arquivo, em todos os processos do contêiner. Hard links e o envio de descritores por `SCM_RIGHTS` gravam tudo e desativam o cache.
+- Os processos enxergam as gravações uns dos outros, como no Linux. Um processo por vez guarda dados pendentes; outro que vá ler o volume pede a ele que grave antes. O `fork` grava tudo, e o próximo processo que escrever assume a vez. Enquanto vários processos usam o volume ao mesmo tempo, eles gravam direto.
+- Um processo morto ou parado por um sinal não perde nada do que escreveu. Só a morte do contêiner inteiro deixa dados para a recuperação.
 
 !!! note "Não protege contra queda de energia"
     O log torna possível a recuperação depois que o loader morre. Ele não protege contra perda de energia.

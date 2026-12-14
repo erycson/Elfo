@@ -107,7 +107,9 @@ Cómo se comporta:
 - La capacidad del log es `max(size * 2, 256 KB)`.
 - Si el cargador muere, el siguiente montaje reproduce los registros válidos e imprime una advertencia.
 - Con `storage: ram`, el log vive en memoria, por lo que no hay recuperación tras un fallo.
-- Mapear un archivo con `mmap` desactiva la caché para ese archivo. `fork` y los enlaces duros vuelcan todo y desactivan la caché.
+- Mapear un archivo con `mmap` desactiva la caché para ese archivo, en todos los procesos del contenedor. Los enlaces duros y el envío de descriptores con `SCM_RIGHTS` escriben todo y desactivan la caché.
+- Los procesos ven las escrituras de los demás, como en Linux. Un proceso a la vez retiene datos pendientes; otro que vaya a leer el volumen le pide que los escriba antes. `fork` escribe todo, y el siguiente proceso que escriba toma el turno. Mientras varios procesos usan el volumen a la vez, escriben directamente.
+- Un proceso matado o detenido por una señal no pierde nada de lo que escribió. Solo la muerte del contenedor entero deja datos para la recuperación.
 
 !!! note "No protege contra cortes de energía"
     El log hace posible la recuperación después de que el cargador muere. No protege contra un corte de energía.

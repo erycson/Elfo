@@ -107,7 +107,9 @@ How it behaves:
 - Log capacity is `max(size * 2, 256 KB)`.
 - If the loader dies, the next mount replays the valid records and prints a warning.
 - With `storage: ram` the log lives in memory, so there is no recovery after a crash.
-- Mapping a file with `mmap` turns the cache off for that file. `fork` and hard links drain everything and turn the cache off.
+- Mapping a file with `mmap` turns the cache off for that file, in every process of the container. Hard links and passing descriptors with `SCM_RIGHTS` write everything out and turn the cache off.
+- Processes see each other's writes, as on Linux. One process at a time holds pending data; another one that is about to read the volume asks it to write first. `fork` writes everything out, and the next process that writes takes the turn. While several processes keep using the volume at once, they write directly.
+- A process killed or stopped by a signal loses nothing that it wrote. Only the death of the whole container leaves data for recovery.
 
 !!! note "Not power-loss protection"
     The log makes recovery possible after the loader dies. It does not protect against power loss.

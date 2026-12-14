@@ -143,6 +143,13 @@ fn can_be_born(r: &Registry, guest: &str) -> Option<(PathBuf, u64)> {
 pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<i64> {
     let key = norm(guest)?;
     let acc = flags & O_ACCMODE;
+    volume_of(&key)?.0.cache.as_ref()?;
+    // Held until the new file is in the layer; an existing one is only looked up.
+    let _turn = if flags & O_CREAT != 0 {
+        Some(cache::hold()?)
+    } else {
+        None
+    };
     let no = {
         let mut r = reg();
         if let Some(e) = r.items.get(&key) {

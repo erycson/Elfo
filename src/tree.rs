@@ -84,6 +84,8 @@ struct Table {
     /// Pairs (real pid << 32 | virtual pid) of the processes that were born, indexed by the virtual
     /// pid: survives the slot, so the pid of an already dead child can still be translated.
     history: [AtomicU64; HISTORY],
+    /// Who holds the pending data of the volume caches.
+    cache: crate::files::cache::Shared,
     slots: [Slot; SLOTS],
 }
 
@@ -98,6 +100,10 @@ static INIT: AtomicU32 = AtomicU32::new(0);
 fn table() -> Option<&'static Table> {
     // SAFETY: view mapped in `start`, never undone; atomics only.
     unsafe { TABLE.load(SeqCst).as_ref() }
+}
+
+pub fn cache_shared() -> Option<&'static crate::files::cache::Shared> {
+    table().map(|t| &t.cache)
 }
 
 fn name_table(root: u32) -> Vec<u16> {
@@ -663,6 +669,8 @@ pub fn new_session() -> i64 {
 pub fn stop(pid: u32, signal: u32) {
     let Some(v) = slot(pid) else { return };
     v.stop.store(signal, SeqCst);
+    // Suspended, it could not answer for what it has not written.
+    crate::files::cache::take_from(pid);
     send_to(v.ppid.load(SeqCst), Info::new(signals::SIGCHLD, 5, pid));
     // SAFETY: handle opened and closed here.
     unsafe {
@@ -752,6 +760,8 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
             if pid == self_pid() {
                 process::die_by_signal(SIGKILL);
             }
+            // What it wrote survives it, as in the Linux page cache.
+            crate::files::cache::take_from(pid);
             // SAFETY: process in the tree; handle closed right after.
             unsafe {
                 let h = OpenProcess(PROCESS_TERMINATE, 0, pid);

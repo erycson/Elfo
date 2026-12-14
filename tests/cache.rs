@@ -179,3 +179,64 @@ fn second_loader_on_same_cache_fails_with_clear_error() {
     drop(stuck);
     let _ = fs::remove_dir_all(&a.tmp);
 }
+
+/// Each step must see what another process wrote while that one still had it pending.
+const ACROSS_PROCESSES: &str = r#"cd /data
+echo parent >a; sh -c 'cat a; echo child >b'; cat b
+# A writer in the background that has not exited: the reader asks it for what it holds.
+( echo back >r; echo ok >ready; sleep 1 ) & while [ ! -f ready ]; do sleep 0.02; done; cat r; wait
+# Concurrent writers on the same volume.
+for n in 1 2 3 4; do
+  ( i=0; while [ $i -lt 100 ]; do i=$((i+1)); echo $n-$i >s$n; read y <s$n; [ "$y" = $n-$i ] || echo BAD $n $i "$y"; done ) &
+done; wait; cat s1 s2 s3 s4
+# The holder is killed, or stopped: what it wrote is there.
+( echo survives >k; sleep 5 ) & p=$!; sleep 0.3; kill -9 $p; cat k
+( echo stopped >st; sleep 0.5 ) & p=$!; sleep 0.2; kill -STOP $p; cat st; kill -CONT $p; wait
+# Appends by two processes in turn.
+: >t; echo one >>t; sh -c 'echo two >>t'; echo three >>t; cat t
+"#;
+
+#[test]
+fn processes_see_what_each_other_has_pending() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.exists() {
+        eprintln!("skipping: run fixtures/alpine/fetch.ps1 to download busybox");
+        return;
+    }
+    let want = "parent\nchild\nback\n1-100\n2-100\n3-100\n4-100\nsurvives\nstopped\n\
+                one\ntwo\nthree\n";
+    for (i, cache) in ["{size: 8MB, storage: ram}", "{size: 8MB}"]
+        .iter()
+        .enumerate()
+    {
+        let a = prepare(&format!("procs{i}"), cache);
+        for applet in ["sh", "cat", "sleep"] {
+            fs::copy(&busybox, a.tmp.join("rootfs/bin").join(applet)).unwrap();
+        }
+        let img = a.tmp.join("shell.tar");
+        let b = Command::new(LOADER)
+            .arg("build")
+            .arg(a.tmp.join("rootfs"))
+            .arg(a.tmp.join("build.yml"))
+            .arg("-o")
+            .arg(&img)
+            .output()
+            .unwrap();
+        assert!(b.status.success(), "{}", describe(&b));
+        fs::write(a.data().join("x.sh"), ACROSS_PROCESSES).unwrap();
+        let yml = fs::read_to_string(a.tmp.join("run.yml"))
+            .unwrap()
+            .replace("image: app.tar", "image: shell.tar")
+            + "    entrypoint: /bin/sh\n";
+        fs::write(a.tmp.join("run.yml"), yml).unwrap();
+        let o = Command::new(LOADER)
+            .arg("run")
+            .arg(&img)
+            .arg("-f")
+            .arg(a.tmp.join("run.yml"))
+            .arg("/data/x.sh")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{}", describe(&o));
+    }
+}

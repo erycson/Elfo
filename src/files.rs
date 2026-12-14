@@ -1330,6 +1330,7 @@ fn ram_read(node: &Node, pos: &Cursor, buf: &mut [u8]) -> i64 {
 fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>> {
     // New files that exist only in RAM must show up.
     overlay::before_dir(path).map_err(|_| io::Error::other("overlay layer"))?;
+    cache::path_before(path).map_err(io::Error::from_raw_os_error)?;
     let mut names = BTreeMap::new();
     for e in crate::hostfs::read_dir(path)? {
         if cache::hide(path, &e.name.to_string_lossy()) {

@@ -216,7 +216,7 @@ fn clone_process(
     let channel = crate::hostfs::child_channel();
     // The child would see the file without what the volume cache has not yet written.
     crate::files::overlay::everything_now();
-    crate::files::cache::turn_off_global("fork");
+    crate::files::cache::give_up();
     // Clear the slot first: the child inherits the TEB as it is.
     take_stack_new();
     let base_fs = fsemu::base();
@@ -520,6 +520,7 @@ fn end(code: u32) -> ! {
     tree::left();
     crate::files::close_sockets();
     crate::files::overlay::everything();
+    crate::files::cache::give_up();
     crate::files::cache::on_exit();
     crate::sysv::end();
     // Shared writable mappings must go back to the file before exiting.
@@ -558,9 +559,10 @@ pub fn exit(code: u64) -> ! {
 
 /// Death by signal. The root process exits with 128+signal, as a shell would show.
 pub fn die_by_signal(signal: u32) -> ! {
-    // SIGKILL lets the process tidy nothing: the volume cache is left for recovery, and the
-    // new file that was still only in RAM is lost.
-    if signal == crate::signals::SIGKILL {
+    // SIGKILL of the first process takes the container down with nothing tidied: the volume cache is
+    // left for recovery, and the new file that was still only in RAM is lost. In the others what was
+    // written survives the process, as in the Linux page cache.
+    if signal == crate::signals::SIGKILL && !CLONED.load(Ordering::Relaxed) {
         crate::files::overlay::abandon();
         crate::files::cache::abandon();
     }

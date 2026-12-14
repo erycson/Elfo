@@ -1161,7 +1161,7 @@ impl Image {
                             path: path.as_ref().map(std::path::PathBuf::from),
                         };
                         Some(
-                            crate::files::cache::Cache::new(&host, &cfg, true)
+                            crate::files::cache::Cache::new(&host, &cfg)
                                 .map_err(|e| format!("volume {}: {e}", v.guest))?,
                         )
                     }
