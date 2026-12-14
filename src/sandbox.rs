@@ -173,6 +173,7 @@ pub fn run_appcontainer(
     let sid = profile_appcontainer()?;
     let folder = profile_folder(sid)?;
     let exe = exe_copy(&folder)?;
+    sweep_runs(&folder);
     // One folder per run: the guest's TEMP (AF_UNIX addresses etc.) belongs to no one else.
     let exec = folder.join(format!("exec-{}", std::process::id()));
     let temp = exec.join("tmp");
@@ -1132,7 +1133,67 @@ fn exe_copy(folder: &Path) -> Result<PathBuf, String> {
             return Err("sandbox: could not create the loader copy".to_string());
         }
     }
+    remove_old_copies(folder);
     Ok(destination)
+}
+
+/// Loader copies kept: the builds in use side by side (a release and a debug one, say).
+const COPIES: usize = 3;
+
+/// Each build of the loader leaves a copy in the profile folder: only the newest stay. A copy
+/// that is running cannot be deleted, and stays as well.
+fn remove_old_copies(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let mut copies: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("elfo-") && (name.ends_with(".exe") || name.ends_with(".tmp"))
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.created().ok()?, e.path())))
+        .collect();
+    copies.sort_by(|a, b| b.cmp(a));
+    for (_, path) in copies.into_iter().skip(COPIES) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// A run removes its folder when it ends; one that was killed could not, and the next one does.
+/// Nothing reads that folder once its process is gone.
+fn sweep_runs(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("exec-"))
+            .and_then(|n| n.parse::<u32>().ok());
+        if pid.is_some_and(|pid| !may_be_running(pid)) {
+            // Links the guest left in its TEMP are removed, never followed.
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Whether a process with this id exists. In doubt (one we may not open), it does.
+fn may_be_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    // SAFETY: the handle is opened and closed here.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        CloseHandle(h);
+        running
+    }
 }
 
 /// Command line: the exe itself and the arguments, with Windows quoting.
@@ -1202,4 +1263,36 @@ fn error(location: &str) -> String {
     // SAFETY: GetLastError only reads the thread's state.
     let code = unsafe { GetLastError() };
     format!("sandbox: {location} failed (error {code})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leftovers_of_killed_runs_and_old_builds_are_removed() {
+        let folder = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp"))
+            .join(format!("elfo-sweep-{}", std::process::id()));
+        // No process has an id that is not a multiple of four.
+        let dead = folder.join("exec-4294967293");
+        let ours = folder.join(format!("exec-{}", std::process::id()));
+        for d in [&dead.join("tmp"), &ours.join("tmp")] {
+            std::fs::create_dir_all(d).expect("folder");
+            std::fs::write(d.join("file"), b"x").expect("file");
+        }
+        for i in 0..COPIES + 2 {
+            std::fs::write(folder.join(format!("elfo-1-{i}.exe")), b"x").expect("copy");
+        }
+        sweep_runs(&folder);
+        remove_old_copies(&folder);
+        assert!(!dead.exists());
+        assert!(ours.join("tmp/file").exists());
+        let left = std::fs::read_dir(&folder)
+            .expect("read")
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "exe"))
+            .count();
+        assert_eq!(left, COPIES);
+        std::fs::remove_dir_all(&folder).expect("remove");
+    }
 }
