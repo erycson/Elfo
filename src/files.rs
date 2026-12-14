@@ -289,7 +289,7 @@ pub fn mount_volumes(volumes: Vec<Volume>) -> Result<(), String> {
         // mount point is not a directory.
         let single = crate::hostfs::size(&v.host).is_some() && !crate::hostfs::is_dir(&v.host);
         if !single {
-            crate::hostfs::create_dir_all(&v.host)
+            crate::hostfs::mount(&v.host)
                 .map_err(|e| format!("volume {guest}: {}: {e}", v.host.display()))?;
             permissions::register_root(&v.host);
         }

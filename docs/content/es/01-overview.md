@@ -43,7 +43,7 @@ No es adecuado para programas que necesitan funciones reales del kernel: disposi
 | Contenedores | Registro, logs, eventos, políticas de reinicio, comprobaciones de salud, `exec`, `cp`, `diff`, `commit` |
 | Imágenes | Compilación desde Dockerfile, compilación desde rootfs, imágenes OCI y `docker save`, pull y push |
 | Compose | Proyectos, redes, volúmenes, perfiles, `depends_on`, `develop.watch` |
-| Aislamiento | AppContainer, límites de Job Object, un intermediario de archivos para volúmenes |
+| Aislamiento | AppContainer, límites del Job Object, acceso a los volúmenes mediante permisos de Windows |
 
 ## Comparación con WSL2 y Docker Desktop
 

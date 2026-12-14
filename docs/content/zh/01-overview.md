@@ -43,7 +43,7 @@ Elfo 是一个用 Rust 编写的加载器，可以在 Windows 上直接运行未
 | 容器 | 注册表、日志、事件、重启策略、健康检查、`exec`、`cp`、`diff`、`commit` |
 | 镜像 | Dockerfile 构建、rootfs 构建、OCI 和 `docker save` 镜像、pull 和 push |
 | Compose | 项目、网络、卷、profile、`depends_on`、`develop.watch` |
-| 隔离 | AppContainer、Job Object 限制、用于卷的文件代理（file broker） |
+| 隔离 | AppContainer、Job Object 限制、通过 Windows 权限访问卷 |
 
 ## 与 WSL2 和 Docker Desktop 的比较
 

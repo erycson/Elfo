@@ -4,9 +4,10 @@
 //! - `elfo run <image>`: the default is the AppContainer (token with no capabilities, no access to anything
 //!   of the user's) inside the Job. `ELFO_SANDBOX=0` turns off all isolation (for debugging only).
 //!   The child is the whole loader (runtime and guest in the same process): the image and the Compose file
-//!   arrive through inherited memory sections, volumes are opened by the broker (this process,
-//!   outside the AppContainer, in `hostfs`) and the handle is handed to the child. No ACL is touched:
-//!   the executable runs from a copy in the profile's own folder, which the AppContainer already has access to.
+//!   arrive through inherited memory sections. It opens what is in its volumes itself, through an ACE
+//!   for a capability of each volume ([`crate::acl`]); the broker (this process, outside the
+//!   AppContainer, in `hostfs`) covers what has no ACE yet. The executable runs from a copy in the
+//!   profile's own folder, which the AppContainer already has access to.
 //!
 //! The child is marked by `ELFO_SANDBOX_CHILD=1` and runs the guest normally.
 
@@ -183,17 +184,19 @@ pub fn run_appcontainer(
     let (req_r, req_w) = hostfs::pipe().map_err(|x| format!("sandbox: pipe: {x}"))?;
     let (rep_r, rep_w) = hostfs::pipe().map_err(|x| format!("sandbox: pipe: {x}"))?;
 
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<(PathBuf, bool)> = Vec::new();
     if let Some(c) = compose {
         for v in &c.volumes {
-            roots.push(PathBuf::from(&v.host));
+            roots.push((PathBuf::from(&v.host), v.only_read));
             if let crate::compose::Cache::Bytes { path: Some(p), .. } = &v.cache
                 && let Some(parent) = Path::new(p).parent()
             {
-                roots.push(parent.to_path_buf());
+                roots.push((parent.to_path_buf(), false));
             }
         }
     }
+
+    let broker = Broker::new(&roots, broker_ports(compose));
 
     let hex = |h: HANDLE| format!("{:x}", h as usize);
     let h_req = req_w.as_raw_handle() as HANDLE;
@@ -214,6 +217,7 @@ pub fn run_appcontainer(
             ),
         ),
         ("TEMP".to_string(), temp.display().to_string()),
+        (hostfs::VAR_GRANTED.to_string(), broker.granted()),
         (
             crate::status::VAR_CTL.to_string(),
             temp.display().to_string(),
@@ -227,7 +231,7 @@ pub fn run_appcontainer(
         cwd: Some(utf16(&exec.to_string_lossy())),
         sid: Some(sid),
         inherit: vec![h_req, h_rep, sec_img, sec_pkt],
-        broker: Some((Broker::new(&roots, broker_ports(compose)), req_r, rep_w)),
+        broker: Some((broker, req_r, rep_w)),
     };
     let r = create_and_wait(l);
     // SAFETY: handles created above; the child has already exited.
@@ -561,9 +565,13 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     // The attribute list only exists with an AppContainer; without it the child is an ordinary process in the Job.
     // Like Docker's default network: outbound to the internet and the local network, and servers.
     let mut capabilities: Vec<SID_AND_ATTRIBUTES> = if l.sid.is_some() {
+        // The network's, and one for each volume the guest reaches by itself.
+        let volumes = l.broker.as_ref().map(|b| b.0.capabilities());
         network_capabilities()
             .iter()
-            .filter_map(|n| capacity(n))
+            .copied()
+            .chain(volumes.iter().flatten().map(String::as_str))
+            .filter_map(capacity)
             .map(|sid| SID_AND_ATTRIBUTES {
                 Sid: sid,
                 Attributes: SE_GROUP_ENABLED,
@@ -783,7 +791,7 @@ unsafe extern "system" {
 }
 
 /// SID of capability `name`. The memory stays allocated until the process ends (the parent only launches one).
-fn capacity(name: &str) -> Option<PSID> {
+pub(crate) fn capacity(name: &str) -> Option<PSID> {
     let n = utf16(name);
     let (mut groups, mut n_groups, mut sids, mut n_sids) =
         (ptr::null_mut(), 0u32, ptr::null_mut(), 0u32);

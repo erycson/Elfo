@@ -57,6 +57,7 @@ One line per module in `src\`.
 | `futex` | Futex wait queues |
 | `health` | Health checks, restart policies and supervisor |
 | `hostfs` | Host disk access and the file broker |
+| `acl` | The permissions that let the guest open its volumes itself |
 | `image` | OCI image read, build and run |
 | `images` | Image commands over the store |
 | `ipcns` | Shared IPC namespaces |

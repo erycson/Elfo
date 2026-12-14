@@ -164,3 +164,83 @@ fn network_inside_appcontainer() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// A volume is reached directly, through an ACE on its folder. What is moved into it from
+/// elsewhere has no ACE: the guest still reads it, and gets one for the next time.
+#[test]
+fn files_moved_into_a_volume_are_accessible() {
+    let bb = fixture("alpine/busybox");
+    if !bb.exists() {
+        eprintln!("skipping: run fixtures/alpine/fetch.ps1");
+        return;
+    }
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-ac-volume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    for folder in ["rootfs/bin", "vol", "outside/folder"] {
+        std::fs::create_dir_all(tmp.join(folder)).unwrap();
+    }
+    std::fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();
+    std::fs::write(tmp.join("outside/file"), "moved\n").unwrap();
+    std::fs::write(tmp.join("outside/folder/deep"), "deep\n").unwrap();
+    std::fs::write(
+        tmp.join("build.yml"),
+        "services:\n  app:\n    entrypoint: /bin/busybox\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("run.yml"),
+        "services:\n  app:\n    image: app.tar\n    volumes: [\"./vol:/data\"]\n",
+    )
+    .unwrap();
+    let loader = env!("CARGO_BIN_EXE_elfo");
+    let b = std::process::Command::new(loader)
+        .arg("build")
+        .arg(tmp.join("rootfs"))
+        .arg(tmp.join("build.yml"))
+        .arg("-o")
+        .arg(tmp.join("app.tar"))
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "{}", describe(&b));
+    let run = |script: &str| {
+        std::process::Command::new(loader)
+            .args(["run", "-f"])
+            .arg(tmp.join("run.yml"))
+            .args(["sh", "-c", script])
+            .output()
+            .unwrap()
+    };
+    // The first run puts the ACE on the volume; what arrives after it by a rename has none.
+    let r = run("B=/bin/busybox; echo made > /data/made");
+    assert_eq!(r.status.code(), Some(0), "{}", describe(&r));
+    std::fs::rename(tmp.join("outside/file"), tmp.join("vol/file")).unwrap();
+    std::fs::rename(tmp.join("outside/folder"), tmp.join("vol/folder")).unwrap();
+    let r = run(
+        "B=/bin/busybox; $B cat /data/made /data/file /data/folder/deep \
+         && echo more >> /data/file && $B mv /data/folder/deep /data/deep && $B rm /data/made",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "made\nmoved\ndeep\n",
+        "{}",
+        describe(&r)
+    );
+    assert_eq!(r.status.code(), Some(0), "{}", describe(&r));
+    assert_eq!(
+        std::fs::read_to_string(tmp.join("vol/file")).unwrap(),
+        "moved\nmore\n"
+    );
+    assert!(tmp.join("vol/deep").exists() && !tmp.join("vol/made").exists());
+    // The broker added what was missing: the capability's ACE is now on the moved file.
+    let acl = std::process::Command::new("icacls")
+        .arg(tmp.join("vol").join("file"))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&acl.stdout).contains("S-1-15-3-1024-"),
+        "{}",
+        describe(&acl)
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

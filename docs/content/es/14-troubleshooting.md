@@ -18,7 +18,7 @@ PowerShell no hace esto.
 
 ## Un contenedor no puede leer ni escribir una carpeta del host
 
-El invitado solo puede acceder a los archivos del host a través de los volúmenes y bind mounts declarados, que abre el intermediario de archivos. Una ruta fuera de ellos falla con un error de acceso. Comprueba que:
+El invitado solo puede alcanzar archivos del host a través de los volúmenes y bind mounts declarados (véase [Aislamiento](isolation.md)). Una ruta fuera de ellos falla con un error de acceso. Compruebe que:
 
 - La carpeta figure en `volumes` (o en `--volume`, `--mount`).
 - La ruta sea absoluta y no use `..`.

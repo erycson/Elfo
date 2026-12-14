@@ -13,7 +13,7 @@ section: 概念
 | --- | --- |
 | AppContainer | 低权限的 Windows 令牌。guest 无法打开未授予该 AppContainer 的文件、管道或网络端点。 |
 | Job Object | 限制内存和进程数，并在 Job 关闭时终止所有进程。 |
-| 文件代理（File broker） | 父进程代表 guest 打开主机路径，但仅限于已声明的卷根目录之内。 |
+| 卷权限 | 每个卷文件夹只授权给挂载它的容器所持有的 capability。权限无法覆盖的情况由父进程中的代理处理。 |
 
 ### AppContainer
 
@@ -41,11 +41,13 @@ Job 使用以下限制：`JOB_OBJECT_LIMIT_PROCESS_MEMORY`、`JOB_OBJECT_LIMIT_A
 !!! note "内存限制作用于整个容器"
     显式设置的限制（`-m`、`mem_limit`、`update`、`ELFO_LIMIT_MEMORY`）约束容器所有进程的物理内存总量：父进程监视它，并像 Linux 的 OOM killer 一样用 `SIGKILL` 杀死最大的进程（`--oom-kill-disable` 可关闭）。Job 本身的提交限制按进程计算，设为该值再加 1 GiB。没有显式限制时，只有 Job 的按进程限制生效。
 
-### 文件代理
+### 卷与文件代理
 
 镜像和 Compose manifest 通过继承的内存 section（`ELFO_PACKAGE`）传递给子进程。guest 的根文件系统保存在加载器的内存中，容器在其中所做的更改会作为可写层保存到它的记录中，因此 `stop` 和 `start` 之后仍然保留（见[容器](containers.md)）。要在 `rm` 之后保留数据或共享数据，请使用卷。
 
-对于卷，子进程通过管道通道（`ELFO_CHANNEL`）发送请求。父进程检查路径是绝对路径、不包含 `..` 并且位于某个已声明的根目录之内，然后打开它，并通过 `DuplicateHandle` 返回句柄。对于链接，它还会检查目标仍位于某个根目录之内。不会修改主机上的任何 ACL。代理的根目录包括卷的主机文件夹（包括位于 `ELFO_HOME\volumes` 下的匿名卷），以及缓存日志的父文件夹。每个 guest 进程都有自己的通道；`fork` 之后会请求一个新的通道。
+guest 自己打开其卷中的文件，速度与原生 Windows 程序相同。为此，在容器启动之前，Elfo 在每个卷文件夹的权限中添加一个可继承条目，授予由该文件夹派生的 AppContainer capability（`rw` 和 `ro` 各不相同），并且只把容器所挂载卷的 capability 放入其令牌。因此一个容器无法访问另一个容器的卷，`:ro` 卷对 Windows 来说也是只读的。这些条目保留在文件夹上，不会放行其他任何对象，可用 `icacls <文件夹> /remove:g *<SID>` 删除。首次挂载大文件夹耗时较长，因为 Windows 要把条目传递给其中的所有内容（每 10 万个文件约 5 秒，仅一次）。
+
+**移动**到卷中的文件或文件夹会保留原来的权限。当 Windows 拒绝 guest 时，请求通过管道通道（`ELFO_CHANNEL`）发送给父进程中的代理：它检查路径是绝对路径、不包含 `..` 并且位于已声明的卷之内，补上缺少的条目（绝不通过指向卷外的链接），然后应答。下一次访问即为直接访问。对于无法添加条目的整个卷，也由代理提供服务：没有权限机制的文件系统（FAT、exFAT、某些网络共享）、当前用户无权更改权限的文件夹，以及整个驱动器（保持原样）。每个 guest 进程都有自己的通道；`fork` 之后会请求一个新的通道。
 
 ## 资源限制及其执行者
 
@@ -78,7 +80,7 @@ Dockerfile 的 `RUN` 步骤使用 `ELFO_SANDBOX=0` 运行 `elfo run`。Docker �
 
 请务必实事求是地看待它能保护什么。
 
-- AppContainer 和代理限制了 guest 能够访问主机上的哪些内容：卷之外的文件，以及按容器网络划分的网络访问。
+- AppContainer、卷权限和代理限制了 guest 能够访问主机上的哪些内容：卷之外的文件，以及按容器网络划分的网络访问。
 - guest 和加载器共享同一个 Windows 进程。guest 可以运行任意原生代码，因此 guest 的受限程度仅取决于其外围的 AppContainer 令牌。这里没有虚拟机边界。
 - Windows 内核漏洞或 AppContainer 本身的弱点超出了 Elfo 的控制范围。
 - 内存限制由加载器执行（每 10 到 50 ms 检查一次物理内存），而不是由内核执行。在 guest 自己进程内执行的限制（ulimits、I/O 速率）无法阻挡恶意代码。

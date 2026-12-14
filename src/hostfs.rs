@@ -3,7 +3,12 @@
 //! whoever opens is the broker, the loader's parent process: the child asks over a pair of inherited pipes, the
 //! parent checks that the path is inside a declared volume, opens it and hands over the handle through
 //! `DuplicateHandle`. From then on `ReadFile`/`WriteFile`/mapping belong to the child, directly, without
-//! going through the parent. No ACL is changed.
+//! going through the parent.
+//!
+//! Volumes skip the broker: the parent gives each one an ACE for a capability in the guest's token
+//! ([`crate::acl`]), so the child opens what is in them itself. It still asks the broker when Windows
+//! says no (something moved into the volume, a file system without permissions); the broker then
+//! adds the missing ACE, so the next access is direct.
 //!
 //! Each guest process has its own channel (its threads take turns on it). On fork the parent
 //! asks the broker for a new channel before the clone and the child starts using it (`in_child`).
@@ -62,6 +67,11 @@ static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
 /// The AppContainer profile folder: the token itself has access to it, without going through the broker.
 static LOCAL: OnceLock<PathBuf> = OnceLock::new();
 
+/// The volumes the token reaches by itself: the folder of anonymous volumes (empty if the
+/// container has no capability for them), then the granted folders, separated by `|`.
+pub const VAR_GRANTED: &str = "ELFO_GRANTED";
+static GRANTED: OnceLock<(String, Vec<String>)> = OnceLock::new();
+
 /// Turns on remote mode in the AppContainer child, with the channel inherited from the broker.
 pub fn link_remote(req: usize, rep: usize, local: PathBuf) {
     // SAFETY: the handles were inherited from the broker into this process and are ours alone.
@@ -78,6 +88,11 @@ pub fn link_remote(req: usize, rep: usize, local: PathBuf) {
         SetHandleInformation(rep as HANDLE, HANDLE_FLAG_INHERIT, 0);
     }
     let _ = LOCAL.set(local);
+    let list = std::env::var(VAR_GRANTED).unwrap_or_default();
+    let mut list = list.split('|');
+    let anonymous = list.next().unwrap_or("").to_string();
+    let folders = list.filter(|f| !f.is_empty()).map(str::to_string).collect();
+    let _ = GRANTED.set((anonymous, folders));
     *CHANNEL.lock().expect("channel") = Some(c);
     REMOTE.store(true, Ordering::Release);
     let mut m = Msg::new(OP_OI);
@@ -91,6 +106,34 @@ pub fn remote() -> bool {
 
 fn local(p: &Path) -> bool {
     !remote() || LOCAL.get().is_some_and(|d| p.starts_with(d))
+}
+
+/// Whether the token itself may reach `p`: the profile folder or a granted volume.
+fn reach(p: &Path) -> bool {
+    if local(p) {
+        return true;
+    }
+    let Some((anonymous, folders)) = GRANTED.get() else {
+        return false;
+    };
+    // `..` would leave the folder that the prefix shows.
+    if p.components().any(|c| c == std::path::Component::ParentDir) {
+        return false;
+    }
+    let p = key(p);
+    folders.iter().any(|f| inside(&p, f))
+        || !anonymous.is_empty() && anonymous_name(&p, anonymous).is_some()
+}
+
+/// Runs `f` in this process if the token may reach the paths. `None`: ask the broker.
+fn direct<T>(reach: bool, f: impl FnOnce() -> io::Result<T>) -> Option<io::Result<T>> {
+    if !reach {
+        return None;
+    }
+    match f() {
+        Err(e) if remote() && e.raw_os_error() == Some(ERROR_ACCESS) => None,
+        r => Some(r),
+    }
 }
 
 /// One call to the broker: returns the response body or the Windows error.
@@ -250,8 +293,8 @@ impl Open {
 
     pub fn open<P: AsRef<Path>>(&self, p: P) -> io::Result<File> {
         let p = p.as_ref();
-        if local(p) {
-            return self.std().open(p);
+        if let Some(r) = direct(reach(p), || self.std().open(p)) {
+            return r;
         }
         let mut m = Msg::new(OP_OPEN);
         m.u8(u8::from(self.read)
@@ -280,35 +323,35 @@ fn simple(op: u8, p: &Path) -> io::Result<()> {
 }
 
 pub fn create_dir(p: &Path) -> io::Result<()> {
-    if local(p) {
-        std::fs::create_dir(p)
-    } else {
-        simple(OP_CREATE_DIR, p)
-    }
+    direct(reach(p), || std::fs::create_dir(p)).unwrap_or_else(|| simple(OP_CREATE_DIR, p))
 }
 
 pub fn create_dir_all(p: &Path) -> io::Result<()> {
-    if local(p) {
-        std::fs::create_dir_all(p)
-    } else {
-        simple(OP_CREATE_DIR_ALL, p)
+    if !remote() || local(p) {
+        return std::fs::create_dir_all(p);
     }
+    // Refused parents come back as other errors than "access denied".
+    if reach(p) && std::fs::create_dir_all(p).is_ok() {
+        return Ok(());
+    }
+    simple(OP_CREATE_DIR_ALL, p)
+}
+
+/// Makes the folder of a volume, always through the broker: it is where it learns that this
+/// container mounts an anonymous volume.
+pub fn mount(p: &Path) -> io::Result<()> {
+    if !remote() {
+        return std::fs::create_dir_all(p);
+    }
+    simple(OP_CREATE_DIR_ALL, p)
 }
 
 pub fn remove_file(p: &Path) -> io::Result<()> {
-    if local(p) {
-        std::fs::remove_file(p)
-    } else {
-        simple(OP_REMOVE_FILE, p)
-    }
+    direct(reach(p), || std::fs::remove_file(p)).unwrap_or_else(|| simple(OP_REMOVE_FILE, p))
 }
 
 pub fn remove_dir(p: &Path) -> io::Result<()> {
-    if local(p) {
-        std::fs::remove_dir(p)
-    } else {
-        simple(OP_REMOVE_DIR, p)
-    }
+    direct(reach(p), || std::fs::remove_dir(p)).unwrap_or_else(|| simple(OP_REMOVE_DIR, p))
 }
 
 const VOLUME_NAME_NT: u32 = 2;
@@ -510,7 +553,7 @@ fn own(root: &Path) -> bool {
 /// counts). Windows would follow it by itself, possibly out of the folder. Only answers for
 /// the folders this process opens itself: for the others the broker refuses (see `guard`).
 pub fn crosses_link(root: &Path, rest: &Path, follow: bool) -> bool {
-    local(root) && !own(root) && query_crosses(root, rest, follow)
+    reach(root) && !own(root) && query_crosses(root, rest, follow)
 }
 
 fn two(op: u8, a: &Path, b: &Path) -> io::Result<()> {
@@ -521,26 +564,22 @@ fn two(op: u8, a: &Path, b: &Path) -> io::Result<()> {
 }
 
 pub fn rename(a: &Path, b: &Path) -> io::Result<()> {
-    if local(a) && local(b) {
-        std::fs::rename(a, b)
-    } else {
-        two(OP_RENAME, a, b)
-    }
+    direct(reach(a) && reach(b), || std::fs::rename(a, b)).unwrap_or_else(|| two(OP_RENAME, a, b))
 }
 
 pub fn hard_link<A: AsRef<Path>, B: AsRef<Path>>(a: A, b: B) -> io::Result<()> {
     let (a, b) = (a.as_ref(), b.as_ref());
-    if local(a) && local(b) {
-        std::fs::hard_link(a, b)
-    } else {
-        two(OP_LINK, a, b)
-    }
+    direct(reach(a) && reach(b), || std::fs::hard_link(a, b)).unwrap_or_else(|| two(OP_LINK, a, b))
 }
 
 /// Native symbolic link (the target is Windows text, relative to the link).
 pub fn symlink_native(link: &Path, target: &str, dir: bool) -> io::Result<()> {
-    if local(link) {
-        return symbolic(link, target, dir);
+    if let Some(r) = direct(reach(link), || symbolic(link, target, dir))
+        && (!remote()
+            || r.as_ref()
+                .map_or_else(|e| e.kind() == io::ErrorKind::AlreadyExists, |()| true))
+    {
+        return r;
     }
     let mut m = Msg::new(OP_SYMBOLIC);
     m.u8(u8::from(dir));
@@ -567,19 +606,24 @@ pub struct Item {
     pub link: bool,
 }
 
+/// The entries of a folder, read by this process.
+fn list_here(p: &Path) -> io::Result<Vec<Item>> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(p)? {
+        let e = e?;
+        let t = e.file_type()?;
+        v.push(Item {
+            name: e.file_name(),
+            dir: t.is_dir(),
+            link: t.is_symlink(),
+        });
+    }
+    Ok(v)
+}
+
 pub fn read_dir(p: &Path) -> io::Result<Vec<Item>> {
-    if local(p) {
-        let mut v = Vec::new();
-        for e in std::fs::read_dir(p)? {
-            let e = e?;
-            let t = e.file_type()?;
-            v.push(Item {
-                name: e.file_name(),
-                dir: t.is_dir(),
-                link: t.is_symlink(),
-            });
-        }
-        return Ok(v);
+    if let Some(r) = direct(reach(p), || list_here(p)) {
+        return r;
     }
     let mut m = Msg::new(OP_LE_DIR);
     m.path(p);
@@ -599,8 +643,8 @@ pub fn read_dir(p: &Path) -> io::Result<Vec<Item>> {
 }
 
 pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
-    if local(p) {
-        return std::fs::canonicalize(p);
+    if let Some(r) = direct(reach(p), || std::fs::canonicalize(p)) {
+        return r;
     }
     let mut m = Msg::new(OP_CANONICAL);
     m.path(p);
@@ -610,8 +654,8 @@ pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
 
 /// `(exist, is directory, size)` following links, like `std::fs::metadata`.
 fn info(p: &Path) -> Option<(bool, u64)> {
-    if local(p) {
-        return std::fs::metadata(p).ok().map(|m| (m.is_dir(), m.len()));
+    if let Some(r) = direct(reach(p), || std::fs::metadata(p)) {
+        return r.ok().map(|m| (m.is_dir(), m.len()));
     }
     let mut m = Msg::new(OP_INFO);
     m.path(p);
@@ -734,6 +778,10 @@ pub struct Broker {
     /// The published ports `(host port, udp)` the guest may ask a socket for; `None` is every
     /// port (`network_mode: host`).
     ports: Option<Vec<(u16, bool)>>,
+    /// The folders that have the guest's ACE, as `(folder key, capability, read-only)`.
+    grants: Vec<(String, String, bool)>,
+    /// The capability of this container's anonymous volumes; `None` without a container name.
+    container: Option<String>,
     /// Anonymous volumes (`volumes\<64 hex>`) the container may touch, as `(folder key, noted)`.
     anon: (String, std::sync::Mutex<std::collections::HashSet<String>>),
 }
@@ -747,6 +795,13 @@ fn key(p: &Path) -> String {
         .to_string()
 }
 
+/// The name of the anonymous volume that `p` is in, if `p` is in one under `volumes`.
+fn anonymous_name<'a>(p: &'a str, volumes: &str) -> Option<&'a str> {
+    let rest = p.strip_prefix(volumes)?.strip_prefix('\\')?;
+    let name = rest.split(['\\', ':']).next().unwrap_or("");
+    (name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())).then_some(name)
+}
+
 /// `p` is in `root` (or is it); after the root only `\` or `:` is valid (alternate stream).
 fn inside(p: &str, root: &str) -> bool {
     p.strip_prefix(root)
@@ -754,20 +809,41 @@ fn inside(p: &str, root: &str) -> bool {
 }
 
 impl Broker {
-    /// `roots`: the host folders the guest may touch (volumes and the cache's).
-    pub fn new(roots: &[PathBuf], ports: Option<Vec<(u16, bool)>>) -> Arc<Broker> {
-        let roots: Vec<String> = roots
+    /// `folders`: the host folders the guest may touch (volumes and the cache's), and whether
+    /// each is read-only. Each one gets the guest's ACE, which may take a while the first time
+    /// on a large folder (Windows passes it on to everything inside).
+    pub fn new(folders: &[(PathBuf, bool)], ports: Option<Vec<(u16, bool)>>) -> Arc<Broker> {
+        let mut grants = Vec::new();
+        let roots: Vec<String> = folders
             .iter()
-            .filter_map(|r| {
+            .filter_map(|(r, only_read)| {
                 let a = std::path::absolute(r).ok()?;
                 let new_volume = !a.exists() && a.starts_with(crate::store::home().join("volumes"));
                 let _ = std::fs::create_dir_all(&a);
                 if new_volume {
                     crate::store::case_sensitive(&a);
                 }
-                Some(key(&std::fs::canonicalize(&a).unwrap_or(a)))
+                let real = std::fs::canonicalize(&a).unwrap_or_else(|_| a.clone());
+                let root = key(&real);
+                // Not a whole drive: that would rewrite the permissions of everything on it.
+                if real.parent().is_some() {
+                    let capability = crate::acl::volume_capability(&root, *only_read);
+                    if crate::acl::open(&real)
+                        .is_some_and(|f| crate::acl::grant(&f, &capability, *only_read))
+                    {
+                        // The guest may name the folder as it was given.
+                        if key(&a) != root {
+                            grants.push((key(&a), capability.clone(), *only_read));
+                        }
+                        grants.push((root.clone(), capability, *only_read));
+                    }
+                }
+                Some(root)
             })
             .collect();
+        let container = std::env::var("ELFO_NAME")
+            .ok()
+            .map(|n| crate::acl::container_capability(&n));
         let base = key(&crate::store::home().join("volumes"));
         let known = roots
             .iter()
@@ -779,8 +855,72 @@ impl Broker {
             known,
             job: AtomicUsize::new(0),
             ports,
+            grants,
+            container,
             anon: (base, Default::default()),
         })
+    }
+
+    /// The capabilities the guest's token needs to reach the granted folders.
+    pub fn capabilities(&self) -> Vec<String> {
+        let mut c: Vec<String> = self.grants.iter().map(|g| g.1.clone()).collect();
+        c.extend(self.container.clone());
+        c.sort_unstable();
+        c.dedup();
+        c
+    }
+
+    /// The value of [`VAR_GRANTED`].
+    pub fn granted(&self) -> String {
+        let anonymous = self.container.as_ref().map_or("", |_| self.anon.0.as_str());
+        let folders = self.grants.iter().map(|g| g.0.as_str());
+        [anonymous]
+            .into_iter()
+            .chain(folders)
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    /// The guest asks only when Windows refused it: puts the volume's ACE on whatever lacks it
+    /// on the way to `p` (moved in from elsewhere), so that the next time it gets there itself.
+    fn heal(&self, p: &Path) {
+        let full = key(p);
+        let volume = self
+            .grants
+            .iter()
+            .filter(|g| inside(&full, &g.0))
+            .max_by_key(|g| g.0.len());
+        let (root, capability, only_read) = match (volume, &self.container) {
+            (Some(g), _) => (g.0.clone(), g.1.as_str(), g.2),
+            (None, Some(c)) => {
+                let Some(name) = anonymous_name(&full, &self.anon.0) else {
+                    return;
+                };
+                (format!("{}\\{name}", self.anon.0), c.as_str(), false)
+            }
+            (None, None) => return,
+        };
+        let mut parts = p
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir));
+        let mut at: PathBuf = parts
+            .by_ref()
+            .take(Path::new(&root).components().count())
+            .collect();
+        for part in parts {
+            // Without the name of an alternate stream.
+            let name = part.as_os_str().to_string_lossy();
+            at.push(name.split(':').next().unwrap_or(""));
+            // A link is never followed out: the file that was opened has to be in the volume.
+            let Some(file) = crate::acl::open(&at) else {
+                break;
+            };
+            if !self.end_of(&file).is_some_and(|real| inside(&real, &root))
+                || !crate::acl::grant(&file, capability, only_read)
+            {
+                break;
+            }
+        }
     }
 
     /// The guest's Job: only its processes receive handles.
@@ -796,16 +936,9 @@ impl Broker {
     /// folders only exist once something is mounted. The first touch records the volume in the
     /// container, so that `rm -v` removes it.
     fn anonymous(&self, c: &str) -> bool {
-        let Some(rest) = c
-            .strip_prefix(self.anon.0.as_str())
-            .and_then(|r| r.strip_prefix('\\'))
-        else {
+        let Some(name) = anonymous_name(c, &self.anon.0) else {
             return false;
         };
-        let name = rest.split('\\').next().unwrap_or("");
-        if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return false;
-        }
         if let Ok(mut seen) = self.anon.1.lock()
             && seen.insert(name.to_string())
         {
@@ -813,6 +946,11 @@ impl Broker {
             let dir = crate::store::home().join("volumes").join(name);
             if std::fs::create_dir(&dir).is_ok() {
                 crate::store::case_sensitive(&dir);
+            }
+            if let Some(capability) = &self.container
+                && let Some(f) = crate::acl::open(&dir)
+            {
+                crate::acl::grant(&f, capability, false);
             }
             if let Ok(n) = std::env::var("ELFO_NAME") {
                 crate::containers::note_anonymous(&n, name);
@@ -831,6 +969,7 @@ impl Broker {
             return Err(denied());
         }
         if self.root_ok(&key(p)) {
+            self.heal(p);
             Ok(())
         } else {
             Err(denied())
@@ -1157,6 +1296,8 @@ impl Broker {
                     roots: self.roots.clone(),
                     known: self.known.clone(),
                     ports: self.ports.clone(),
+                    grants: self.grants.clone(),
+                    container: self.container.clone(),
                     anon: (self.anon.0.clone(), Default::default()),
                     job: AtomicUsize::new(self.job.load(Ordering::Acquire)),
                 });

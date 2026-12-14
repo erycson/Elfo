@@ -18,7 +18,7 @@ PowerShell does not do this.
 
 ## A container cannot read or write a host folder
 
-The guest can reach host files only through declared volumes and bind mounts, which the file broker opens. A path outside them fails with an access error. Check that:
+The guest can reach host files only through declared volumes and bind mounts (see [Isolation](isolation.md)). A path outside them fails with an access error. Check that:
 
 - The folder is listed in `volumes` (or `--volume`, `--mount`).
 - The path is absolute and does not use `..`.

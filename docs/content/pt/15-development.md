@@ -57,6 +57,7 @@ Uma linha por módulo em `src\`.
 | `futex` | Filas de espera de futex |
 | `health` | Health checks, políticas de reinício e supervisor |
 | `hostfs` | Acesso ao disco do host e broker de arquivos |
+| `acl` | As permissões que deixam o convidado abrir os próprios volumes |
 | `image` | Leitura, build e execução de imagens OCI |
 | `images` | Comandos de imagem sobre o store |
 | `ipcns` | Namespaces de IPC compartilhados |

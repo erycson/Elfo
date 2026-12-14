@@ -43,7 +43,7 @@ It is a poor fit for programs that need real kernel features: raw devices, kerne
 | Containers | Registry, logs, events, restart policies, health checks, `exec`, `cp`, `diff`, `commit` |
 | Images | Dockerfile build, rootfs build, OCI and `docker save` images, pull and push |
 | Compose | Projects, networks, volumes, profiles, `depends_on`, `develop.watch` |
-| Isolation | AppContainer, Job Object limits, a file broker for volumes |
+| Isolation | AppContainer, Job Object limits, volume access through Windows permissions |
 
 ## Comparison with WSL2 and Docker Desktop
 

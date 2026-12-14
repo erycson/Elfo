@@ -1061,7 +1061,9 @@ impl Input {
         }
         match (compose, &self.compose) {
             (Some(m), Some((_, dir))) if !m.image.is_empty() => Ok(resolve(&m.image, Some(dir))),
-            (Some(_), _) => Err("the compose file has no image: and no image was given".to_string()),
+            (Some(_), _) => {
+                Err("the compose file has no image: and no image was given".to_string())
+            }
             _ => Err(
                 "usage: elfo run <image> [-f compose.yml] [args...] | run -f compose.yml [args...]"
                     .to_string(),

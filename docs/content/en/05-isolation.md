@@ -13,7 +13,7 @@ section: Concepts
 | --- | --- |
 | AppContainer | A low-privilege Windows token. The guest cannot open files, pipes or network endpoints that the AppContainer is not granted. |
 | Job Object | Limits memory and process count, and kills every process when the Job closes. |
-| File broker | The parent process opens host paths on the guest's behalf, but only inside declared volume roots. |
+| Volume permissions | Each volume folder is granted to a capability that only the containers mounting it hold. A broker in the parent process covers what the permissions cannot. |
 
 ### AppContainer
 
@@ -41,11 +41,13 @@ The Job uses these limits: `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_
 !!! note "The memory limit covers the whole container"
     A limit you ask for (`-m`, `mem_limit`, `update`, `ELFO_LIMIT_MEMORY`) bounds the physical memory of all the container's processes: the parent watches it and kills the largest process with `SIGKILL`, like the Linux OOM killer (`--oom-kill-disable` turns this off). The Job's own commit limit is per process and set 1 GiB above it. Without a requested limit, only the per-process Job limit applies.
 
-### File broker
+### Volumes and the file broker
 
 The image and the Compose manifest reach the child through inherited memory sections (`ELFO_PACKAGE`). The guest's root file system is held in the loader's memory, and what a container changes there is saved as a writable layer in its record, so `stop` and `start` keep it (see [Containers](containers.md)). Volumes are the way to keep data after `rm` or to share it.
 
-For volumes, the child sends requests over a pipe channel (`ELFO_CHANNEL`). The parent checks that the path is absolute, contains no `..` and sits inside a declared root, then opens it and returns the handle with `DuplicateHandle`. For links it also checks that the target stays inside a root. No ACL on the host is changed. Broker roots are the volumes' host folders, anonymous ones included (under `ELFO_HOME\volumes`), and the parent folders of cache logs. Each guest process has its own channel; after `fork` a new one is requested.
+The guest opens the files of its volumes itself, at the speed of a native Windows program. For that, before the container starts, Elfo adds an inherited entry to the permissions of each volume folder, for an AppContainer capability derived from that folder (`rw` and `ro` have different ones), and puts in the container's token only the capabilities of the volumes it mounts. So a container cannot reach another container's volumes, and a `:ro` volume is read-only for Windows too. The entries stay on the folder; they let nothing else in, and `icacls <folder> /remove:g *<SID>` removes one. The first mount of a large folder takes longer, because Windows passes the entry on to everything in it (about 5 seconds per 100,000 files, once).
+
+A file or folder **moved** into a volume keeps the permissions it had before. When Windows refuses the guest, the request goes to a broker in the parent process over a pipe channel (`ELFO_CHANNEL`): it checks that the path is absolute, contains no `..` and sits inside a declared volume, adds the missing entry (never through a link that leaves the volume) and answers. The next access is direct. The broker also serves whole volumes where no entry can be added: file systems without permissions (FAT, exFAT, some network shares), folders whose permissions your user may not change, and whole drives, which are left untouched. Each guest process has its own channel; after `fork` a new one is requested.
 
 ## Resource limits and what enforces them
 
@@ -78,7 +80,7 @@ Dockerfile `RUN` steps run `elfo run` with `ELFO_SANDBOX=0`. Docker builds run a
 
 Be realistic about what this protects.
 
-- The AppContainer and the broker restrict what the guest can reach on the host: files outside volumes, and network access by container network.
+- The AppContainer, the volume permissions and the broker restrict what the guest can reach on the host: files outside volumes, and network access by container network.
 - The guest and the loader share one Windows process. The guest can run arbitrary native code, so the guest is only as contained as the AppContainer token around it. There is no virtual machine boundary.
 - Windows kernel vulnerabilities, or weaknesses in AppContainer itself, are outside Elfo's control.
 - The memory limit is enforced by the loader, which checks physical memory every 10 to 50 ms, not by the kernel. Limits enforced inside the guest's own process (ulimits, I/O rate) are not a barrier against hostile code.

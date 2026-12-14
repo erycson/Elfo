@@ -18,7 +18,7 @@ O PowerShell não faz isso.
 
 ## Um contêiner não consegue ler ou gravar em uma pasta do host
 
-O convidado só alcança arquivos do host por meio de volumes e bind mounts declarados, que o broker de arquivos abre. Um caminho fora deles falha com um erro de acesso. Verifique se:
+O convidado só alcança arquivos do host por meio de volumes e bind mounts declarados (veja [Isolamento](isolation.md)). Um caminho fora deles falha com um erro de acesso. Verifique se:
 
 - A pasta está listada em `volumes` (ou `--volume`, `--mount`).
 - O caminho é absoluto e não usa `..`.

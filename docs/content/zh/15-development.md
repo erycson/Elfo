@@ -57,6 +57,7 @@ cargo clippy --all-targets -- -D warnings
 | `futex` | Futex 等待队列 |
 | `health` | 健康检查、重启策略和 supervisor |
 | `hostfs` | 主机磁盘访问和文件代理 |
+| `acl` | 让 guest 自己打开其卷的权限 |
 | `image` | OCI 镜像的读取、构建和运行 |
 | `images` | 基于存储的镜像命令 |
 | `ipcns` | 共享的 IPC namespace |

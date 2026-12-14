@@ -13,7 +13,7 @@ section: Conceptos
 | --- | --- |
 | AppContainer | Un token de Windows de bajos privilegios. El invitado no puede abrir archivos, tuberías ni puntos de conexión de red que no se hayan concedido al AppContainer. |
 | Job Object | Limita la memoria y la cantidad de procesos, y termina todos los procesos cuando el Job se cierra. |
-| Intermediario de archivos | El proceso padre abre rutas del host en nombre del invitado, pero solo dentro de las raíces de volumen declaradas. |
+| Permisos de volúmenes | Cada carpeta de volumen se concede a una capability que solo tienen los contenedores que la montan. Un intermediario en el proceso padre cubre lo que los permisos no pueden. |
 
 ### AppContainer
 
@@ -41,11 +41,13 @@ El Job usa estos límites: `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_
 !!! note "El límite de memoria vale para todo el contenedor"
     Un límite que pidas (`-m`, `mem_limit`, `update`, `ELFO_LIMIT_MEMORY`) acota la memoria física de todos los procesos del contenedor: el proceso padre la vigila y mata el proceso más grande con `SIGKILL`, como el OOM killer de Linux (`--oom-kill-disable` lo desactiva). El límite de commit del propio Job es por proceso y se fija 1 GiB por encima. Sin un límite pedido, solo se aplica el límite por proceso del Job.
 
-### Intermediario de archivos
+### Volúmenes y el intermediario de archivos
 
 La imagen y el manifiesto de Compose llegan al hijo mediante secciones de memoria heredadas (`ELFO_PACKAGE`). El sistema de archivos raíz del invitado se mantiene en la memoria del cargador, y lo que un contenedor cambia en él se guarda como capa escribible en su registro, así que `stop` y `start` lo conservan (véase [Contenedores](containers.md)). Los volúmenes son la forma de conservar datos tras `rm` o de compartirlos.
 
-Para los volúmenes, el hijo envía solicitudes por un canal de tubería (`ELFO_CHANNEL`). El padre comprueba que la ruta sea absoluta, que no contenga `..` y que esté dentro de una raíz declarada; luego la abre y devuelve el identificador con `DuplicateHandle`. Para los enlaces, comprueba además que el destino permanezca dentro de una raíz. No se modifica ninguna ACL del host. Las raíces del intermediario son las carpetas del host de los volúmenes, incluidos los anónimos (en `ELFO_HOME\volumes`), y las carpetas padre de los logs de caché. Cada proceso invitado tiene su propio canal; tras `fork` se solicita uno nuevo.
+El invitado abre por sí mismo los archivos de sus volúmenes, a la velocidad de un programa nativo de Windows. Para ello, antes de que el contenedor arranque, Elfo añade una entrada heredable a los permisos de cada carpeta de volumen, para una capability de AppContainer derivada de esa carpeta (`rw` y `ro` tienen capabilities distintas), y pone en el token del contenedor solo las capabilities de los volúmenes que monta. Así un contenedor no alcanza los volúmenes de otro, y un volumen `:ro` es de solo lectura también para Windows. Las entradas permanecen en la carpeta; no permiten nada más, y `icacls <carpeta> /remove:g *<SID>` quita una. El primer montaje de una carpeta grande tarda más, porque Windows propaga la entrada a todo su contenido (unos 5 segundos por cada 100.000 archivos, una sola vez).
+
+Un archivo o carpeta **movido** dentro de un volumen conserva los permisos que tenía. Cuando Windows rechaza al invitado, la petición va a un intermediario en el proceso padre por un canal de tubería (`ELFO_CHANNEL`): comprueba que la ruta sea absoluta, que no contenga `..` y que esté dentro de un volumen declarado, añade la entrada que falta (nunca a través de un enlace que salga del volumen) y responde. El siguiente acceso es directo. El intermediario también atiende volúmenes enteros donde no se puede añadir la entrada: sistemas de archivos sin permisos (FAT, exFAT, algunos recursos de red), carpetas cuyos permisos su usuario no puede cambiar y unidades completas, que no se tocan. Cada proceso invitado tiene su propio canal; tras `fork` se solicita uno nuevo.
 
 ## Límites de recursos y quién los aplica
 
@@ -78,7 +80,7 @@ Los pasos `RUN` de un Dockerfile ejecutan `elfo run` con `ELFO_SANDBOX=0`. Las c
 
 Sé realista sobre lo que esto protege.
 
-- El AppContainer y el intermediario restringen lo que el invitado puede alcanzar en el host: archivos fuera de los volúmenes y acceso a la red según la red del contenedor.
+- El AppContainer, los permisos de los volúmenes y el intermediario restringen lo que el invitado puede alcanzar en el host: archivos fuera de los volúmenes y acceso a la red según la red del contenedor.
 - El invitado y el cargador comparten un único proceso de Windows. El invitado puede ejecutar código nativo arbitrario, así que está tan contenido como lo permita el token del AppContainer que lo rodea. No hay frontera de máquina virtual.
 - Las vulnerabilidades del kernel de Windows, o las debilidades del propio AppContainer, escapan al control de Elfo.
 - El límite de memoria lo aplica el cargador, que comprueba la memoria física cada 10 a 50 ms, no el kernel. Los límites aplicados dentro del propio proceso del invitado (ulimits, tasa de E/S) no son una barrera contra código hostil.
