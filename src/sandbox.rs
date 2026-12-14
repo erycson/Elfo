@@ -219,6 +219,10 @@ pub fn run_appcontainer(
         ("TEMP".to_string(), temp.display().to_string()),
         (hostfs::VAR_GRANTED.to_string(), broker.granted()),
         (
+            crate::files::etc::VAR_DNS.to_string(),
+            crate::files::etc::host_dns(),
+        ),
+        (
             crate::status::VAR_CTL.to_string(),
             temp.display().to_string(),
         ),

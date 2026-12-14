@@ -6,6 +6,15 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     FIXED_INFO_W2KSP1, GetNetworkParams, IP_ADDR_STRING,
 };
 
+/// The machine's DNS servers, handed to the sandboxed copy by the loader that starts it: asking
+/// Windows there would load `iphlpapi` and its dependencies into a process that is copied at each
+/// `fork`.
+pub const VAR_DNS: &str = "ELFO_DNS";
+
+pub fn host_dns() -> String {
+    servers().join(" ")
+}
+
 fn servers() -> Vec<String> {
     let mut size = 0u32;
     // SAFETY: with a null buffer, it only returns the required size.
@@ -207,9 +216,12 @@ fn hosts_file() -> Vec<u8> {
 fn resolv_host() -> Vec<u8> {
     static TEXT: OnceLock<Vec<u8>> = OnceLock::new();
     TEXT.get_or_init(|| {
+        let given = std::env::var(VAR_DNS).ok();
+        let list = given.map_or_else(servers, |v| {
+            v.split_whitespace().map(String::from).collect()
+        });
         // musl reads at most three.
-        servers()
-            .iter()
+        list.iter()
             .take(3)
             .map(|s| format!("nameserver {s}\n"))
             .collect::<String>()

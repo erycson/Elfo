@@ -321,7 +321,7 @@ pub fn arch_prctl(code: u64, addr: u64) -> i64 {
     }
 }
 
-/// getrandom(buf, len, flags): random bytes from the system (BCryptGenRandom). The flags are ignored.
+/// getrandom(buf, len, flags): random bytes from the system. The flags are ignored.
 pub fn getrandom(buf: u64, len: u64) -> i64 {
     if len == 0 {
         return 0;

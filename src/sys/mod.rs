@@ -16,9 +16,6 @@ pub use proc::clock;
 mod network;
 
 use crate::trace;
-use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 pub mod errno {
@@ -296,18 +293,17 @@ const SYS_TIMER_GETOVERRUN: u64 = 225;
 const SYS_TIMER_DELETE: u64 = 226;
 const SYS_RT_TGSIGQUEUEINFO: u64 = 297;
 
-/// Fills `dst` with random bytes from the system (BCryptGenRandom).
+// The system's generator, in a DLL every process already has: `bcrypt.dll` would be one more to
+// copy at each `fork`.
+#[link(name = "bcryptprimitives", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn ProcessPrng(data: *mut u8, len: usize) -> i32;
+}
+
+/// Fills `dst` with random bytes from the system (ProcessPrng, which never fails).
 pub fn random(dst: &mut [u8]) {
-    // SAFETY: dst is a valid slice; with BCRYPT_USE_SYSTEM_PREFERRED_RNG the handle is null.
-    let st = unsafe {
-        BCryptGenRandom(
-            std::ptr::null_mut(),
-            dst.as_mut_ptr(),
-            dst.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    assert_eq!(st, 0, "BCryptGenRandom failed");
+    // SAFETY: dst is a valid slice.
+    unsafe { ProcessPrng(dst.as_mut_ptr(), dst.len()) };
 }
 
 /// clone with CLONE_THREAD needs all the registers, so it only exists on the int3 path.
