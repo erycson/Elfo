@@ -59,12 +59,12 @@ One PC (Intel Core i9-13900K, 64 GB, Windows 11), same images, 1 CPU and 2 GiB p
 | --- | ---: | ---: |
 | Start a container (`run --rm alpine true`) | 91 ms | 122 ms |
 | SHA-256 of 1 GB | 3.02 s | 3.26 s |
-| Write 512 MB to a volume, with fsync | 0.25 s | 0.23 s |
+| Write 512 MB to a volume, with fsync | 0.25 s | 0.19 s |
 | MySQL: insert 300,000 rows | 1.92 s | 1.32 s |
 | PostgreSQL: pgbench transactions per second | 1,720 | 2,608 |
 | Redis: `SET` per second | 64,000 | 123,000 |
 | 500 new processes | 2.24 s | 0.13 s |
-| Create 2,000 small files in a volume | 0.44 s | 0.03 s |
+| Create 2,000 small files in a volume | 0.36 s | 0.02 s |
 | Redis memory at rest | 56 MiB | 5.2 MiB |
 
 In short: plain CPU work and starting containers are on par or faster, while creating processes, many small files and heavy loopback traffic are clearly slower, mostly because of what the Windows kernel charges for them.
