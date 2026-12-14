@@ -392,18 +392,13 @@ fn ram_is_dir(t: &Table, key: &str) -> bool {
 fn ram_list(t: &Table, key: &str) -> Vec<(String, u8)> {
     let prefix = format!("{}/", key.trim_end_matches('/'));
     let mut entries = points();
-    for k in t.ram.paths(&prefix) {
-        let name = &k[prefix.len()..];
-        if name.is_empty() || name.contains('/') {
-            continue;
-        }
-        let kind = match t.ram.get(&k) {
-            Some(RamEntry::File(_)) => DT_REG,
-            Some(RamEntry::Dir(_)) => DT_DIR,
-            Some(RamEntry::Link(..)) => DT_LNK,
-            None => continue,
+    for (name, entry) in t.ram.children(&prefix) {
+        let kind = match entry {
+            RamEntry::File(_) => DT_REG,
+            RamEntry::Dir(_) => DT_DIR,
+            RamEntry::Link(..) => DT_LNK,
         };
-        entries.push((name.to_string(), kind));
+        entries.push((name, kind));
     }
     entries
 }

@@ -155,6 +155,41 @@ impl Space {
     }
 
     /// Paths that start with `prefix`, in order.
+    /// What is directly in the directory `prefix` (ending in "/"): the names, without it, and the
+    /// entries. Costs by what is there, not by what is below: a subtree is jumped over.
+    pub fn children(&self, prefix: &str) -> Vec<(String, RamEntry)> {
+        let _t = common::lock();
+        let space = self.of(prefix);
+        // SAFETY: list of `Name`, not changed while the lock is held.
+        let names = unsafe { space.list().slice::<Name>() };
+        let at = |p: &[u8], from: usize| {
+            from + names[from..]
+                .binary_search_by(|n| n.path().cmp(p))
+                .unwrap_or_else(|i| i)
+        };
+        let p = prefix.as_bytes();
+        let mut i = at(p, 0);
+        let mut found = Vec::new();
+        while let Some(n) = names.get(i).filter(|n| n.path().starts_with(p)) {
+            let name = &n.path()[p.len()..];
+            match name.iter().position(|&b| b == b'/') {
+                // All of "child/..." is before "child0": '0' follows '/'.
+                Some(slash) => {
+                    let mut past = [p, &name[..slash]].concat();
+                    past.push(b'/' + 1);
+                    i = at(&past, i + 1);
+                }
+                None => {
+                    if !name.is_empty() {
+                        found.push((String::from_utf8_lossy(name).into_owned(), input(n.no)));
+                    }
+                    i += 1;
+                }
+            }
+        }
+        found
+    }
+
     pub fn paths(&self, prefix: &str) -> Vec<String> {
         let _t = common::lock();
         let p = prefix.as_bytes();
