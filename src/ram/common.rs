@@ -4,10 +4,16 @@
 use crate::section;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Memory::PAGE_READWRITE;
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, GetProcessIdOfThread,
+    OpenThread, ReleaseMutex, SetEvent, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE,
+    WaitForSingleObject,
+};
 
 /// Address reserved for the metadata; memory is charged as it is used.
 const SIZE: u64 = 1 << 30;
@@ -36,7 +42,15 @@ struct Head {
     shm_size: u64,
     /// Bytes ever added to the files of the temp FS (never goes down): see `growth`.
     grown: u64,
+    /// The lock: [`me`] of the owner, with [`CONTENDED`] when others may be waiting; 0 is free.
+    owner: u64,
+    /// Times the owner has taken it again.
+    again: u64,
 }
+
+const CONTENDED: u64 = 1 << 63;
+/// Tries before sleeping: the lock is held for well under a microsecond at a time.
+const SPINS: u32 = 100;
 
 /// What stays each container's own even when the IPC namespace (and so this memory) is shared.
 #[repr(C)]
@@ -60,7 +74,8 @@ fn namespace() -> Option<&'static str> {
 
 struct Heap {
     base: u64,
-    mutex: HANDLE,
+    /// Wakes one of those waiting for the lock.
+    free: HANDLE,
 }
 
 // SAFETY: the address and the handle are valid for the whole process; access is with the lock held.
@@ -91,11 +106,16 @@ fn heap() -> &'static Heap {
             lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: 1,
         };
-        let lock_name = name("lock");
-        let lock_name = lock_name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr());
-        // SAFETY: inheritable mutex; the name, if any, ends in zero.
-        let mutex = unsafe { CreateMutexW(&sa, 0, lock_name) };
-        assert!(!mutex.is_null(), "common memory mutex");
+        let (lock_name, event_name) = (name("lock"), name("free"));
+        let pointer = |n: &Option<Vec<u16>>| n.as_ref().map_or(std::ptr::null(), |n| n.as_ptr());
+        // SAFETY: inheritable mutex and event; the names, if any, end in zero.
+        let (mutex, free) = unsafe {
+            (
+                CreateMutexW(&sa, 0, pointer(&lock_name)),
+                CreateEventW(&sa, 0, 0, pointer(&event_name)),
+            )
+        };
+        assert!(!mutex.is_null() && !free.is_null(), "common memory lock");
         // SAFETY: the first page is committed; a new one is zeroed. The mutex keeps two
         // containers of a namespace from initializing it at once.
         unsafe {
@@ -112,8 +132,93 @@ fn heap() -> &'static Heap {
         if namespace().is_some() {
             std::mem::forget(section);
         }
-        Heap { base, mutex }
+        Heap { base, free }
     })
+}
+
+/// The calling thread, as written in the lock.
+fn me() -> u64 {
+    // SAFETY: no preconditions; both only read the thread's block.
+    unsafe { u64::from(GetCurrentProcessId()) << 32 | u64::from(GetCurrentThreadId()) }
+}
+
+/// Is the thread written in the lock gone, with its process killed while it held it?
+fn gone(owner: u64) -> bool {
+    let (pid, tid) = ((owner >> 32) as u32, owner as u32);
+    // SAFETY: the handle, if any, is closed below.
+    unsafe {
+        let h = OpenThread(
+            THREAD_SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            tid,
+        );
+        if h.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        // Ended, or its id is now another process's.
+        let dead = WaitForSingleObject(h, 0) != WAIT_TIMEOUT || GetProcessIdOfThread(h) != pid;
+        CloseHandle(h);
+        dead
+    }
+}
+
+fn wait_for_lock(word: &AtomicU64, me: u64) {
+    for _ in 0..SPINS {
+        std::hint::spin_loop();
+        if word.load(Ordering::Relaxed) == 0
+            && word
+                .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            return;
+        }
+    }
+    loop {
+        let now = word.load(Ordering::Relaxed);
+        // Taken as contended: whoever else is waiting is woken when this thread releases it.
+        if now == 0 {
+            if word
+                .compare_exchange(0, me | CONTENDED, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+            continue;
+        }
+        if now & CONTENDED == 0
+            && word
+                .compare_exchange(now, now | CONTENDED, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            continue;
+        }
+        // SAFETY: the event of the lock. The time limit is for an owner that was killed.
+        if unsafe { WaitForSingleObject(heap().free, 10) } == WAIT_TIMEOUT
+            && gone(now & !CONTENDED)
+            && word
+                .compare_exchange(
+                    now | CONTENDED,
+                    me | CONTENDED,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            // What the dead owner had taken again dies with it.
+            again().store(0, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+fn owner<'a>() -> &'a AtomicU64 {
+    // SAFETY: an aligned field of the header, only ever accessed atomically.
+    unsafe { AtomicU64::from_ptr(&raw mut (*head()).owner) }
+}
+
+fn again<'a>() -> &'a AtomicU64 {
+    // SAFETY: as above; only the owner of the lock touches it.
+    unsafe { AtomicU64::from_ptr(&raw mut (*head()).again) }
 }
 
 /// The tree lock (reentrant on the same thread). Everything in the common memory is read and
@@ -122,14 +227,26 @@ pub struct Lock(());
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        // SAFETY: taken in `lock`.
-        unsafe { ReleaseMutex(heap().mutex) };
+        let again = again();
+        let times = again.load(Ordering::Relaxed);
+        if times > 0 {
+            again.store(times - 1, Ordering::Relaxed);
+        } else if owner().swap(0, Ordering::Release) & CONTENDED != 0 {
+            // SAFETY: the event of the lock.
+            unsafe { SetEvent(heap().free) };
+        }
     }
 }
 
 pub fn lock() -> Lock {
-    // SAFETY: process mutex. Abandoned (the owner died) also becomes ours.
-    unsafe { WaitForSingleObject(heap().mutex, u32::MAX) };
+    let (word, me) = (owner(), me());
+    if let Err(now) = word.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
+        if now & !CONTENDED == me {
+            again().fetch_add(1, Ordering::Relaxed);
+        } else {
+            wait_for_lock(word, me);
+        }
+    }
     Lock(())
 }
 
