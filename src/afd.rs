@@ -14,14 +14,14 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
 #[repr(C)]
-struct IoStatus {
-    status: usize,
-    information: usize,
+pub(crate) struct IoStatus {
+    pub(crate) status: usize,
+    pub(crate) information: usize,
 }
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    fn NtDeviceIoControlFile(
+    pub(crate) fn NtDeviceIoControlFile(
         file: HANDLE,
         event: HANDLE,
         apc: *const c_void,

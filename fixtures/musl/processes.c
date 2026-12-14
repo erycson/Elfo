@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -55,6 +56,26 @@ static void memory(void) {
     OK(global == 1 && stack == 5 && local_tls == 7 && priv[0] == 10 && shared[0] == 21);
     OK(strcmp(heap, "parent") == 0);
     OK(waitpid(-1, &st, 0) == -1 && errno == ECHILD);
+}
+
+// Random bytes belong to each process: a fork copies the memory, not what will be drawn next.
+static void randomness(void) {
+    unsigned char mine[16], child[2][16];
+    OK(getrandom(mine, 16, 0) == 16);
+    for (int i = 0; i < 2; i++) {
+        int f[2];
+        OK(pipe(f) == 0);
+        pid_t p = fork();
+        if (p == 0) {
+            OK(getrandom(mine, 16, 0) == 16);
+            _exit(write(f[1], mine, 16) == 16 ? 0 : 1);
+        }
+        OK(read(f[0], child[i], 16) == 16);
+        OK(wait_for(p) == 0);
+        close(f[0]);
+        close(f[1]);
+    }
+    OK(memcmp(child[0], child[1], 16) != 0);
 }
 
 static void pipes(void) {
@@ -214,6 +235,7 @@ int main(int argc, char **argv) {
     char self[512];
     snprintf(self, sizeof self, "%s", argv[0][0] == '/' ? argv[0] : "/processes");
     memory();
+    randomness();
     pipes();
     waits();
     execs(self);

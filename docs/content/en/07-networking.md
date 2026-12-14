@@ -19,6 +19,8 @@ The guest-to-real table is kept in files under `%TEMP%\elfo-ports-<root>` and in
 
 Port syntax accepts ranges, an address in front (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) and a protocol suffix `tcp`, `udp` or `sctp`. TCP and UDP are separate tables, and the address limits where the host port listens (`host_ip` in the long form). `sctp` is published as TCP. In the long form, `mode`, `name` and `app_protocol` are accepted and ignored. `-P` publishes the image's `EXPOSE` ports and `expose` on free host ports.
 
+Connecting works after many short connections to one address, as on Linux: Windows picks local ports in order, does not skip one still in `TIME_WAIT`, and runs out after about 16 thousand. In that case Elfo opens a new socket, binds a random port below Windows' range and connects again.
+
 ## Network modes
 
 | Mode | Behavior |

@@ -19,6 +19,8 @@ La tabla de puerto del invitado a puerto real se mantiene en archivos bajo `%TEM
 
 La sintaxis de puertos admite rangos, una dirección al frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) y un sufijo de protocolo `tcp`, `udp` o `sctp`. TCP y UDP son tablas separadas, y la dirección limita dónde escucha el puerto del host (`host_ip` en la forma larga). `sctp` se publica como TCP. En la forma larga, `mode`, `name` y `app_protocol` se aceptan y se ignoran. `-P` publica los puertos `EXPOSE` de la imagen y los de `expose` en puertos libres del host.
 
+Conectar sigue funcionando tras muchas conexiones cortas a la misma dirección, como en Linux: Windows elige los puertos locales en orden, no salta uno que sigue en `TIME_WAIT` y se queda sin puertos tras unos 16 mil. En ese caso Elfo abre un socket nuevo, lo enlaza a un puerto aleatorio por debajo del rango de Windows y vuelve a conectar.
+
 ## Modos de red
 
 | Modo | Comportamiento |

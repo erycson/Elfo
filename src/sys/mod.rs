@@ -2,6 +2,7 @@
 //! Arguments: rdi, rsi, rdx, r10, r8, r9. Return value in rax (negative = -errno).
 
 use crate::{exec, futex, mm, process, signals, threads, tree};
+pub use random::random;
 
 use crate::files::ops::AT_FDCWD;
 
@@ -11,6 +12,7 @@ pub(crate) mod info;
 mod io;
 mod misc;
 mod proc;
+mod random;
 mod wait;
 pub use proc::clock;
 mod network;
@@ -70,6 +72,8 @@ pub mod errno {
     pub const EHOSTUNREACH: i64 = 113;
     pub const ECONNREFUSED: i64 = 111;
     pub const EADDRINUSE: i64 = 98;
+    pub const EADDRNOTAVAIL: i64 = 99;
+    pub const ENOTCONN: i64 = 107;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const ESOCKTNOSUPPORT: i64 = 94;
     pub const EPROTONOSUPPORT: i64 = 93;
@@ -292,19 +296,6 @@ const SYS_TIMER_GETTIME: u64 = 224;
 const SYS_TIMER_GETOVERRUN: u64 = 225;
 const SYS_TIMER_DELETE: u64 = 226;
 const SYS_RT_TGSIGQUEUEINFO: u64 = 297;
-
-// The system's generator, in a DLL every process already has: `bcrypt.dll` would be one more to
-// copy at each `fork`.
-#[link(name = "bcryptprimitives", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn ProcessPrng(data: *mut u8, len: usize) -> i32;
-}
-
-/// Fills `dst` with random bytes from the system (ProcessPrng, which never fails).
-pub fn random(dst: &mut [u8]) {
-    // SAFETY: dst is a valid slice.
-    unsafe { ProcessPrng(dst.as_mut_ptr(), dst.len()) };
-}
 
 /// clone with CLONE_THREAD needs all the registers, so it only exists on the int3 path.
 pub fn thread_clone(c: &CONTEXT, result_value: u64) -> Option<i64> {

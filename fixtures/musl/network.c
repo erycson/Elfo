@@ -139,6 +139,47 @@ static void joined(int fd[2]) {
     close(l);
 }
 
+/* What netcat does at the end of its input: it stops writing and goes on waiting for the answer,
+ * which arrives later from another process that then exits. */
+static void answered_after_shutdown(int delayed) {
+    int p[2];
+    joined(p);
+    pid_t child = fork();
+    if (child == 0) {
+        close(p[0]);
+        if (delayed)
+            usleep(100000);
+        _exit(write(p[1], "pong", 4) == 4 ? 0 : 1);
+    }
+    close(p[1]);
+    OK(shutdown(p[0], SHUT_WR) == 0);
+    if (!delayed)
+        usleep(100000);
+    struct pollfd w = {.fd = p[0], .events = POLLIN};
+    OK(poll(&w, 1, 10000) == 1 && (w.revents & POLLIN));
+    OK(read(p[0], b, 8) == 4);
+    OK(poll(&w, 1, 10000) == 1 && read(p[0], b, 8) == 0);
+    close(p[0]);
+    OK(waitpid(child, 0, 0) == child);
+}
+
+/* A connect in the background that nobody answers: the first write says why, later ones that
+ * the pipe is broken. */
+static void refused(void) {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t n = sizeof a;
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    OK(bind(l, (void *)&a, n) == 0 && getsockname(l, (void *)&a, &n) == 0);
+    close(l);
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    OK(connect(s, (void *)&a, n) == -1 && errno == EINPROGRESS);
+    struct pollfd w = {.fd = s, .events = POLLOUT};
+    OK(poll(&w, 1, 10000) == 1 && (w.revents & (POLLOUT | POLLERR)) == (POLLOUT | POLLERR));
+    OK(send(s, "x", 1, MSG_NOSIGNAL) == -1 && errno == ECONNREFUSED);
+    OK(send(s, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+    close(s);
+}
+
 static void half_close(void) {
     int in = POLLIN | POLLOUT | POLLRDHUP;
     int p[2];
@@ -245,6 +286,9 @@ int main(void) {
     tcp(AF_INET);
     tcp(AF_INET6);
     half_close();
+    refused();
+    answered_after_shutdown(1);
+    answered_after_shutdown(0);
     udp();
     local(SOCK_STREAM, "s.sock", 0);
     local(SOCK_STREAM, "elfo-abstract", 1);

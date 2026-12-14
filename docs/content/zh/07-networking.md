@@ -19,6 +19,8 @@ guest 到真实端口的映射表保存在 `%TEMP%\elfo-ports-<root>` 下的文�
 
 端口语法接受范围、前置的地址（`ip:host:guest`、`[::1]:host:guest`、`ip::guest`）以及协议后缀 `tcp`、`udp` 或 `sctp`。TCP 和 UDP 是两张独立的表，地址限定主机端口监听的位置（长格式中为 `host_ip`）。`sctp` 按 TCP 发布。长格式中的 `mode`、`name` 和 `app_protocol` 会被接受并忽略。`-P` 将镜像的 `EXPOSE` 端口和 `expose` 发布到主机的空闲端口。
 
+对同一地址进行大量短连接之后，连接仍然可用，与 Linux 一致：Windows 按顺序分配本地端口，不会跳过仍处于 `TIME_WAIT` 的端口，并且大约 1.6 万个之后就会用尽。这种情况下，Elfo 会新建一个套接字，绑定到 Windows 端口范围以下的随机端口，然后重新连接。
+
 ## 网络模式
 
 | 模式 | 行为 |

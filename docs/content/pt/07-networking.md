@@ -19,6 +19,8 @@ A tabela de porta do convidado para porta real é mantida em arquivos em `%TEMP%
 
 A sintaxe de portas aceita intervalos, um endereço na frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) e um sufixo de protocolo `tcp`, `udp` ou `sctp`. TCP e UDP são tabelas separadas, e o endereço limita onde a porta do host escuta (`host_ip` na forma longa). `sctp` é publicado como TCP. Na forma longa, `mode`, `name` e `app_protocol` são aceitos e ignorados. `-P` publica as portas `EXPOSE` da imagem e as de `expose` em portas livres do host.
 
+Conectar continua funcionando depois de muitas conexões curtas ao mesmo endereço, como no Linux: o Windows escolhe as portas locais em sequência, não pula uma que ainda está em `TIME_WAIT` e fica sem portas após cerca de 16 mil. Nesse caso o Elfo abre um socket novo, liga-o a uma porta aleatória abaixo da faixa do Windows e conecta de novo.
+
 ## Modos de rede
 
 | Modo | Comportamento |

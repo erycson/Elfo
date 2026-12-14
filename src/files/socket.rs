@@ -51,14 +51,138 @@ pub type Address = Vec<u8>;
 struct Connection {
     state: AtomicU8,
     error: AtomicI64,
+    /// The host socket. `connect` may replace it with a fresh one (see `host_connect`).
+    socket: AtomicUsize,
+    /// Host options set so far, to set again on a replacement.
+    options: Mutex<Vec<(i32, i32, Vec<u8>)>>,
+}
+
+impl Connection {
+    fn socket(&self) -> ws::SOCKET {
+        self.socket.load(Ordering::SeqCst) as ws::SOCKET
+    }
+
+    fn set_option(&self, level: i32, name: i32, value: &[u8]) -> i64 {
+        let mut options = lock(&self.options);
+        let r = option_host(self.socket(), level, name, value);
+        if r == 0 {
+            options.retain(|o| (o.0, o.1) != (level, name));
+            options.push((level, name, value.to_vec()));
+        }
+        r
+    }
+
+    /// Puts a fresh TCP socket with the same options in place, bound to a local port we choose.
+    fn replace(&self, family: i32) -> bool {
+        let options = lock(&self.options);
+        let Ok(new) = raw(family, ws::SOCK_STREAM) else {
+            return false;
+        };
+        for (level, name, value) in options.iter() {
+            option_host(new, *level, *name, value);
+        }
+        if !bind_elsewhere(new, family) {
+            // SAFETY: just made here.
+            unsafe { ws::closesocket(new) };
+            return false;
+        }
+        let old = self.socket.swap(new, Ordering::SeqCst);
+        // SAFETY: the old socket belonged to this structure alone.
+        unsafe { ws::closesocket(old as ws::SOCKET) };
+        true
+    }
+}
+
+/// Binds to a random port below Windows' own range (49152 up), so that it works even when
+/// Windows has none left to give.
+fn bind_elsewhere(s: ws::SOCKET, family: i32) -> bool {
+    const FIRST: u16 = 10000;
+    const COUNT: u16 = 49152 - FIRST;
+    // `sockaddr_in` (16 bytes) or `sockaddr_in6` (28): the family, the port, zeros (any address).
+    let mut address = [0u8; 28];
+    address[..2].copy_from_slice(&(family as u16).to_le_bytes());
+    let size = if family == i32::from(ws::AF_INET6) {
+        28
+    } else {
+        16
+    };
+    (0..16).any(|_| {
+        let mut random = [0u8; 2];
+        crate::sys::random(&mut random);
+        let port = FIRST + u16::from_le_bytes(random) % COUNT;
+        address[2..4].copy_from_slice(&port.to_be_bytes());
+        // SAFETY: an address of the given size.
+        unsafe { ws::bind(s, address.as_ptr().cast(), size) == 0 }
+    })
+}
+
+/// A blocking host `connect`; returns 0 or the Winsock error.
+///
+/// Windows hands out local ports in order without skipping one whose earlier connection to the
+/// same destination is still in TIME_WAIT, and the socket that got such a port stays unusable;
+/// it also runs out of them after about 16 thousand connections. Linux does neither on the
+/// loopback. With `family` (a TCP socket the guest did not bind) the socket is replaced.
+fn host_connect(connection: &Connection, family: Option<i32>, h: &[u8]) -> i32 {
+    let mut tries = 0;
+    loop {
+        let s = connection.socket();
+        let mut nb = 0u32;
+        // SAFETY: FIONBIO argument; the descriptor lives as long as the guest has it.
+        unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut nb) };
+        // SAFETY: sockaddr of the given size.
+        let r = unsafe { ws::connect(s, h.as_ptr().cast(), h.len() as i32) };
+        let e = match r {
+            // With nobody listening, the port Windows picks can be the destination's own, and
+            // the socket then connects to itself: as unusable as a port in use.
+            0 if family.is_some() && to_itself(s) => ws::WSAEADDRINUSE,
+            0 => 0,
+            // SAFETY: no preconditions.
+            _ => unsafe { ws::WSAGetLastError() },
+        };
+        nb = 1;
+        // SAFETY: same as above.
+        unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut nb) };
+        tries += 1;
+        match family {
+            Some(f) if no_port(e) && tries < 64 && connection.replace(f) => {}
+            _ => return e,
+        }
+    }
+}
+
+/// Both ends of a connected socket have the same address and port.
+fn to_itself(s: ws::SOCKET) -> bool {
+    let (mut here, mut there) = ([0u8; 28], [0u8; 28]);
+    let (mut n, mut m) = (28, 28);
+    // SAFETY: buffers of the sizes given.
+    let asked = unsafe {
+        ws::getsockname(s, here.as_mut_ptr().cast(), &mut n) == 0
+            && ws::getpeername(s, there.as_mut_ptr().cast(), &mut m) == 0
+    };
+    asked && here == there
+}
+
+/// Windows had no usable local port for the `connect`.
+fn no_port(wsa: i32) -> bool {
+    matches!(wsa, ws::WSAEADDRINUSE | ws::WSAENOBUFS)
+}
+
+/// What a `connect` error is on Linux: with no local port to use, "address not available".
+fn connect_error(wsa: i32) -> i64 {
+    match wsa {
+        0 => 0,
+        e if no_port(e) => -EADDRNOTAVAIL,
+        e => translate(e),
+    }
 }
 
 pub struct Socket {
-    s: ws::SOCKET,
     pub domain: u16,
     pub kind: u32,
     pub protocol: u32,
     pub without_wait: AtomicBool,
+    /// The guest called `bind`: the local address is its choice.
+    bound: AtomicBool,
     /// Non-blocking `connect`: 0 none, 1 in progress (on a thread), 2 finished with
     /// `error` (0 or negative errno, delivered once through SO_ERROR).
     connection: Arc<Connection>,
@@ -101,7 +225,7 @@ impl Drop for Socket {
             scm_rights::release(c, side);
         }
         // SAFETY: the sockets belong to this structure alone.
-        unsafe { ws::closesocket(self.s) };
+        unsafe { ws::closesocket(self.s()) };
         if let Some(o) = self.outer() {
             // SAFETY: as above.
             unsafe { ws::closesocket(o) };
@@ -347,12 +471,15 @@ fn unix_of(name: &[u8]) -> Address {
 impl Socket {
     fn from(s: ws::SOCKET, domain: u16, kind: u32, protocol: u32) -> Self {
         Socket {
-            s,
             domain,
             kind,
             protocol,
             without_wait: AtomicBool::new(false),
-            connection: Arc::new(Connection::default()),
+            bound: AtomicBool::new(false),
+            connection: Arc::new(Connection {
+                socket: AtomicUsize::new(s),
+                ..Connection::default()
+            }),
             deadline_rx: AtomicU64::new(0),
             deadline_tx: AtomicU64::new(0),
             listening: AtomicBool::new(false),
@@ -397,7 +524,7 @@ impl Socket {
     }
 
     pub fn handle(&self) -> HANDLE {
-        self.s as HANDLE
+        self.s() as HANDLE
     }
 
     /// The second socket of a published port, which travels with this one.
@@ -459,6 +586,23 @@ impl Socket {
         q
     }
 
+    fn datagram_errors(made: Self) -> Self {
+        if made.kind == SOCK_DGRAM {
+            report_icmp(made.s(), false);
+        }
+        made
+    }
+
+    fn s(&self) -> ws::SOCKET {
+        self.connection.socket()
+    }
+
+    /// The host family, when `connect` may swap the socket for a fresh one.
+    fn replaceable(&self) -> Option<i32> {
+        let tcp = self.kind == SOCK_STREAM && matches!(self.domain, AF_INET | AF_INET6);
+        (tcp && !self.bound.load(Ordering::Relaxed)).then(|| family_host(self.domain, self.kind))
+    }
+
     /// socket(2), without the SOCK_NONBLOCK and SOCK_CLOEXEC bits.
     pub fn new(domain: u16, kind: u32, protocol: u32) -> Result<Self, i64> {
         if domain == AF_NETLINK {
@@ -489,12 +633,12 @@ impl Socket {
         let s = raw(family_host(domain, kind), type_host)?;
         if domain == AF_INET6 {
             // On Linux, an IPv6 socket also serves IPv4.
-            option_host(s, ws::IPPROTO_IPV6, ws::IPV6_V6ONLY, &0u32.to_le_bytes());
+            let made = Self::from(s, domain, kind, protocol);
+            made.connection
+                .set_option(ws::IPPROTO_IPV6, ws::IPV6_V6ONLY, &0u32.to_le_bytes());
+            return Ok(Self::datagram_errors(made));
         }
-        if kind == SOCK_DGRAM {
-            report_icmp(s, false);
-        }
-        Ok(Self::from(s, domain, kind, protocol))
+        Ok(Self::datagram_errors(Self::from(s, domain, kind, protocol)))
     }
 
     /// socketpair(AF_UNIX).
@@ -523,7 +667,7 @@ impl Socket {
         let done = (|| {
             listen.link_host(&end)?;
             // SAFETY: bound socket.
-            if unsafe { ws::listen(listen.s, 1) } != 0 {
+            if unsafe { ws::listen(listen.s(), 1) } != 0 {
                 return Err(error());
             }
             // Non-blocking, Winsock's connect knocks down a fork child; with the listen
@@ -533,7 +677,7 @@ impl Socket {
             a.set_blocking(false);
             r?;
             // SAFETY: no output address.
-            let s = unsafe { ws::accept(listen.s, std::ptr::null_mut(), std::ptr::null_mut()) };
+            let s = unsafe { ws::accept(listen.s(), std::ptr::null_mut(), std::ptr::null_mut()) };
             if s == ws::INVALID_SOCKET {
                 return Err(error());
             }
@@ -555,24 +699,15 @@ impl Socket {
 
     fn link_host(&self, h: &[u8]) -> Result<(), i64> {
         // SAFETY: sockaddr of the given size.
-        let r = unsafe { ws::bind(self.s, h.as_ptr().cast(), h.len() as i32) };
+        let r = unsafe { ws::bind(self.s(), h.as_ptr().cast(), h.len() as i32) };
         if r == 0 { Ok(()) } else { Err(error()) }
     }
 
     /// Host connect on a local socket (loopback or AF_UNIX), waiting to finish.
     fn connect_host(&self, h: &[u8]) -> Result<(), i64> {
-        // SAFETY: sockaddr of the given size.
-        if unsafe { ws::connect(self.s, h.as_ptr().cast(), h.len() as i32) } == 0 {
-            return Ok(());
-        }
-        let e = error();
-        if e != -EAGAIN {
-            return Err(e);
-        }
-        self.wait(true, None)?;
-        match self.error_pending() {
+        match host_connect(&self.connection, self.replaceable(), h) {
             0 => Ok(()),
-            e => Err(e),
+            e => Err(connect_error(e)),
         }
     }
 
@@ -580,7 +715,7 @@ impl Socket {
         let mut h = vec![0u8; 128];
         let mut n = h.len() as i32;
         // SAFETY: buffer of `n` bytes.
-        if unsafe { ws::getsockname(self.s, h.as_mut_ptr().cast(), &mut n) } != 0 {
+        if unsafe { ws::getsockname(self.s(), h.as_mut_ptr().cast(), &mut n) } != 0 {
             return Err(error());
         }
         h.truncate(n as usize);
@@ -592,14 +727,22 @@ impl Socket {
         let mut v = [0u8; 4];
         let mut n = 4;
         // SAFETY: output int.
-        unsafe { ws::getsockopt(self.s, ws::SOL_SOCKET, ws::SO_ERROR, v.as_mut_ptr(), &mut n) };
+        unsafe {
+            ws::getsockopt(
+                self.s(),
+                ws::SOL_SOCKET,
+                ws::SO_ERROR,
+                v.as_mut_ptr(),
+                &mut n,
+            )
+        };
         translate(i32::from_le_bytes(v))
     }
 
     fn set_blocking(&self, yes: bool) {
         let mut nb = u32::from(!yes);
         // SAFETY: FIONBIO argument.
-        unsafe { ws::ioctlsocket(self.s, ws::FIONBIO, &mut nb) };
+        unsafe { ws::ioctlsocket(self.s(), ws::FIONBIO, &mut nb) };
     }
     fn outer(&self) -> Option<ws::SOCKET> {
         let o = self.outer.load(Ordering::Acquire);
@@ -612,7 +755,7 @@ impl Socket {
         let events = asked(read, write);
         let one = |socket| afd::Watch { socket, events };
         let outer = self.outer();
-        let watches = [one(self.s), one(outer.unwrap_or(self.s))];
+        let watches = [one(self.s()), one(outer.unwrap_or(self.s()))];
         let n = 1 + usize::from(outer.is_some());
         let timeout = Duration::from_millis(ms.max(0) as u64);
         let Some(seen) = afd::poll(&watches[..n], timeout) else {
@@ -628,7 +771,7 @@ impl Socket {
             let mut v = [0u8; 4];
             let mut n = 4;
             // SAFETY: output int.
-            let r = unsafe { ws::getsockopt(self.s, level, name, v.as_mut_ptr(), &mut n) };
+            let r = unsafe { ws::getsockopt(self.s(), level, name, v.as_mut_ptr(), &mut n) };
             (r == 0).then_some(v)
         };
         let v6only =
@@ -728,7 +871,7 @@ impl Socket {
         if wants & (POLLOUT | 0x100) != 0 {
             events |= afd::SEND | afd::CONNECT_FAIL;
         }
-        for socket in std::iter::once(self.s).chain(self.outer()) {
+        for socket in std::iter::once(self.s()).chain(self.outer()) {
             out.push(afd::Watch { socket, events });
         }
     }
@@ -745,7 +888,7 @@ impl Socket {
         if self.known().is_some() {
             return false;
         }
-        for socket in std::iter::once(self.s).chain(self.outer()) {
+        for socket in std::iter::once(self.s()).chain(self.outer()) {
             let events = asked(true, true);
             out.push(afd::Watch { socket, events });
         }
@@ -792,7 +935,7 @@ impl Socket {
         // SAFETY: buffers of the given sizes, and no overlapped structure.
         let r = unsafe {
             ws::WSAIoctl(
-                self.s,
+                self.s(),
                 SIO_TCP_INFO,
                 (&raw const version).cast(),
                 size_of_val(&version) as u32,
@@ -844,6 +987,7 @@ impl Socket {
     }
 
     pub fn bind(&self, end: &[u8]) -> Result<(), i64> {
+        self.bound.store(true, Ordering::Relaxed);
         if self.domain == AF_NETLINK {
             if family(end) != AF_NETLINK || end.len() < 12 {
                 return Err(-EINVAL);
@@ -984,7 +1128,7 @@ impl Socket {
             return Err(-EOPNOTSUPP);
         }
         // SAFETY: open socket.
-        if unsafe { ws::listen(self.s, queue.max(1)) } != 0 {
+        if unsafe { ws::listen(self.s(), queue.max(1)) } != 0 {
             return Err(error());
         }
         let at = lock(&self.outer_at).take();
@@ -1007,7 +1151,7 @@ impl Socket {
             let mut h = vec![0u8; 128];
             let mut n = h.len() as i32;
             // SAFETY: buffer of `n` bytes.
-            let mut s = unsafe { ws::accept(self.s, h.as_mut_ptr().cast(), &mut n) };
+            let mut s = unsafe { ws::accept(self.s(), h.as_mut_ptr().cast(), &mut n) };
             if s == ws::INVALID_SOCKET
                 && error() == -EAGAIN
                 && let Some(o) = self.outer()
@@ -1066,7 +1210,7 @@ impl Socket {
         if self.kind == SOCK_DGRAM && family(end) == 0 {
             let zero = vec![0u8; if self.domain == AF_INET6 { 28 } else { 16 }];
             // SAFETY: zeroed address.
-            unsafe { ws::connect(self.s, zero.as_ptr().cast(), zero.len() as i32) };
+            unsafe { ws::connect(self.s(), zero.as_ptr().cast(), zero.len() as i32) };
             if self.outer_connected.swap(false, Ordering::Relaxed)
                 && let Some(o) = self.outer()
             {
@@ -1081,7 +1225,7 @@ impl Socket {
             if self.domain == AF_UNIX {
                 self.ensure_port()?;
             }
-            report_icmp(self.s, true);
+            report_icmp(self.s(), true);
         }
         let without_wait = self.without_wait.load(Ordering::Relaxed);
         if self.kind != SOCK_DGRAM && (!without_wait || self.domain == AF_UNIX) {
@@ -1094,7 +1238,7 @@ impl Socket {
                 .filter(|_| lock(&self.outer_peers).contains(&h));
             self.outer_connected
                 .store(outer.is_some(), Ordering::Relaxed);
-            let s = outer.unwrap_or(self.s);
+            let s = outer.unwrap_or(self.s());
             // SAFETY: sockaddr of the given size.
             let r = unsafe { ws::connect(s, h.as_ptr().cast(), h.len() as i32) };
             if r != 0 {
@@ -1143,22 +1287,30 @@ impl Socket {
             _ => {}
         }
         self.connection.state.store(1, Ordering::SeqCst);
-        let (s, h) = (self.s, h.to_vec());
+        let (family, h) = (self.replaceable(), h.to_vec());
         let this = Arc::clone(&self.connection);
         std::thread::spawn(move || {
-            let mut nb = 0u32;
-            // SAFETY: FIONBIO argument; the descriptor lives as long as the guest has it.
-            unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut nb) };
-            // SAFETY: sockaddr of the given size.
-            let r = unsafe { ws::connect(s, h.as_ptr().cast(), h.len() as i32) };
-            let e = if r == 0 { 0 } else { error() };
-            nb = 1;
-            // SAFETY: same as above.
-            unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut nb) };
+            let e = connect_error(host_connect(&this, family, &h));
             this.error.store(e, Ordering::SeqCst);
             this.state.store(2, Ordering::SeqCst);
         });
         Err(-EINPROGRESS)
+    }
+
+    /// Reading or writing while the background `connect` runs is "try again"; after it failed,
+    /// the first call reports why, as on Linux.
+    fn unfinished_connect(&self) -> Result<(), i64> {
+        match self.connection.state.load(Ordering::SeqCst) {
+            1 => Err(-EAGAIN),
+            2 => match self.connection.error.swap(0, Ordering::SeqCst) {
+                0 => Ok(()),
+                e => {
+                    self.connection.state.store(0, Ordering::SeqCst);
+                    Err(e)
+                }
+            },
+            _ => Ok(()),
+        }
     }
 
     fn wait_connection(&self) -> Result<(), i64> {
@@ -1175,18 +1327,11 @@ impl Socket {
     /// process in a state that knocks down the first connect of a fork child; so the
     /// connection is made blocking, on a thread, while the caller stays alert to signals.
     fn connect_blocking(&self, h: &[u8]) -> Result<(), i64> {
-        let (s, h) = (self.s, h.to_vec());
+        let (family, h) = (self.replaceable(), h.to_vec());
+        let this = Arc::clone(&self.connection);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut nb = 0u32;
-            // SAFETY: FIONBIO argument; the descriptor lives as long as the guest has it.
-            unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut nb) };
-            // SAFETY: sockaddr of the given size.
-            let r = unsafe { ws::connect(s, h.as_ptr().cast(), h.len() as i32) };
-            let e = if r == 0 { 0 } else { error() };
-            nb = 1;
-            // SAFETY: same as above.
-            unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut nb) };
+            let e = connect_error(host_connect(&this, family, &h));
             let _ = tx.send(e);
         });
         let deadline = self.deadline_tx.load(Ordering::Relaxed);
@@ -1231,7 +1376,7 @@ impl Socket {
                     Some(h) => lock(&self.outer_peers).contains(h),
                     None => self.outer_connected.load(Ordering::Relaxed),
                 })
-                .unwrap_or(self.s);
+                .unwrap_or(self.s());
             // SAFETY: valid slice and address.
             let r = unsafe {
                 match destination {
@@ -1265,7 +1410,7 @@ impl Socket {
                 // A full buffer makes this probe answer "try again": the peer is there.
                 // SAFETY: zero-byte send; the error is read right after it.
                 let broken = unsafe {
-                    ws::send(self.s, data.as_ptr(), 0, 0) < 0
+                    ws::send(self.s(), data.as_ptr(), 0, 0) < 0
                         && ws::WSAGetLastError() != ws::WSAEWOULDBLOCK
                 };
                 if broken {
@@ -1278,6 +1423,8 @@ impl Socket {
         // as ECONNRESET.
         Err(match translate(fail) {
             e if e == -ECONNABORTED => -EPIPE,
+            // A stream that never connected: Linux says broken pipe on write.
+            e if e == -ENOTCONN && self.kind == SOCK_STREAM => -EPIPE,
             e if e == -ECONNRESET && self.domain == AF_UNIX => -EPIPE,
             // Windows AF_UNIX may answer "try again" to a peer that has already closed.
             e if e == -EAGAIN
@@ -1294,7 +1441,11 @@ impl Socket {
     fn send_everything(&self, data: &[u8], flags: u32) -> Result<usize, i64> {
         let mut done = 0;
         loop {
-            match self.blocking(true, flags, || self.send_to(&data[done..], None)) {
+            let sent = self.blocking(true, flags, || {
+                self.unfinished_connect()?;
+                self.send_to(&data[done..], None)
+            });
+            match sent {
                 Ok(n) => done += n,
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => return Ok(done),
@@ -1349,7 +1500,7 @@ impl Socket {
                     let first = self
                         .outer()
                         .filter(|_| self.outer_connected.load(Ordering::Relaxed))
-                        .unwrap_or(self.s);
+                        .unwrap_or(self.s());
                     let mut r = ws::recvfrom(
                         first,
                         buf.as_mut_ptr(),
@@ -1378,7 +1529,7 @@ impl Socket {
                     r
                 } else {
                     hn = 0;
-                    ws::recv(self.s, buf.as_mut_ptr(), n, flags)
+                    ws::recv(self.s(), buf.as_mut_ptr(), n, flags)
                 }
             };
             if r < 0 {
@@ -1443,7 +1594,11 @@ impl Socket {
                 }
                 let mut done = 0;
                 loop {
-                    match self.blocking(false, flags, || self.receive(&mut buf[done..], peek)) {
+                    let got = self.blocking(false, flags, || {
+                        self.unfinished_connect()?;
+                        self.receive(&mut buf[done..], peek)
+                    });
+                    match got {
                         Ok((0, _)) => break,
                         Ok((n, _)) => done += n,
                         Err(e) if done == 0 => return Err(e),
@@ -1521,7 +1676,7 @@ impl Socket {
             return Err(-EINVAL);
         }
         // SAFETY: SD_RECEIVE, SD_SEND and SD_BOTH have the Linux values.
-        if unsafe { ws::shutdown(self.s, como as i32) } != 0 {
+        if unsafe { ws::shutdown(self.s(), como as i32) } != 0 {
             return Err(error());
         }
         // SHUT_RD or SHUT_RDWR.
@@ -1554,7 +1709,7 @@ impl Socket {
         let mut h = vec![0u8; 128];
         let mut n = h.len() as i32;
         // SAFETY: buffer of `n` bytes.
-        if unsafe { ws::getpeername(self.s, h.as_mut_ptr().cast(), &mut n) } != 0 {
+        if unsafe { ws::getpeername(self.s(), h.as_mut_ptr().cast(), &mut n) } != 0 {
             return Err(error());
         }
         h.truncate(n as usize);
@@ -1583,7 +1738,7 @@ impl Socket {
         // SAFETY: SIO_AF_UNIX_GETPEERPID returns a ULONG.
         let r = unsafe {
             ws::WSAIoctl(
-                self.s,
+                self.s(),
                 ws::SIO_AF_UNIX_GETPEERPID,
                 std::ptr::null(),
                 0,
@@ -1607,7 +1762,7 @@ impl Socket {
         }
         let mut n = 0u32;
         // SAFETY: output u_long.
-        if unsafe { ws::ioctlsocket(self.s, ws::FIONREAD, &mut n) } != 0 {
+        if unsafe { ws::ioctlsocket(self.s(), ws::FIONREAD, &mut n) } != 0 {
             return Err(error());
         }
         Ok(n)
@@ -1645,7 +1800,10 @@ impl Socket {
             (1, 13) => {
                 let v = value.get(..8).ok_or(-EINVAL)?;
                 let l = [v[0], v[1], v[4], v[5]];
-                return match option_host(self.s, ws::SOL_SOCKET, ws::SO_LINGER, &l) {
+                return match self
+                    .connection
+                    .set_option(ws::SOL_SOCKET, ws::SO_LINGER, &l)
+                {
                     0 => Ok(()),
                     e => Err(e),
                 };
@@ -1668,7 +1826,7 @@ impl Socket {
                 .to_le_bytes()
                 .to_vec()
         };
-        match option_host(self.s, n, o, &v) {
+        match self.connection.set_option(n, o, &v) {
             0 => Ok(()),
             e => Err(e),
         }
@@ -1721,7 +1879,7 @@ impl Socket {
         let mut v = [0u8; 16];
         let mut len = 16;
         // SAFETY: buffer of `len` bytes.
-        if unsafe { ws::getsockopt(self.s, n, o, v.as_mut_ptr(), &mut len) } != 0 {
+        if unsafe { ws::getsockopt(self.s(), n, o, v.as_mut_ptr(), &mut len) } != 0 {
             return Err(error());
         }
         let mut v = v[..len as usize].to_vec();
