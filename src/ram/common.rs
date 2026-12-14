@@ -3,6 +3,7 @@
 
 use crate::section;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Memory::PAGE_READWRITE;
@@ -33,6 +34,8 @@ struct Head {
     /// The /dev/shm of the namespace's first container (0 = not set) and its size.
     shm: u64,
     shm_size: u64,
+    /// Bytes ever added to the files of the temp FS (never goes down): see `growth`.
+    grown: u64,
 }
 
 /// What stays each container's own even when the IPC namespace (and so this memory) is shared.
@@ -132,6 +135,20 @@ pub fn lock() -> Lock {
 
 fn head() -> *mut Head {
     heap().base as *mut Head
+}
+
+fn grown<'a>() -> &'a AtomicU64 {
+    // SAFETY: an aligned field of the header, only ever accessed atomically.
+    unsafe { AtomicU64::from_ptr(&raw mut (*head()).grown) }
+}
+
+/// Counts bytes added to the files of the temp FS, by any process that shares this memory.
+pub fn add_growth(bytes: u64) {
+    grown().fetch_add(bytes, Ordering::Relaxed);
+}
+
+pub fn growth() -> u64 {
+    grown().load(Ordering::Relaxed)
 }
 
 fn class(bytes: usize) -> u32 {

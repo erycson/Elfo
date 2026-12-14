@@ -163,6 +163,8 @@ struct Table {
     tmpfs: Vec<String>,
     /// Temp FS, keyed by the normalized guest path.
     ram: Space,
+    /// Per sized `tmpfs`: bytes in use when last added up, and `ram::growth` at that moment.
+    usage: BTreeMap<String, (u64, u64)>,
     cwd: String,
     /// Root of the `chroot`, as a guest path without the trailing slash ("" = no chroot). The
     /// paths circulating inside are always the full ones; only the guest sees them without it.
@@ -188,6 +190,7 @@ fn new_table(root: PathBuf, tmpfs: &[String]) -> Table {
         fds: vec![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr)],
         tmpfs,
         ram,
+        usage: BTreeMap::new(),
         cwd: "/".to_string(),
         jail: String::new(),
         umask: 0o022,
@@ -2375,6 +2378,22 @@ fn used_under(root: &str) -> u64 {
     })
 }
 
+/// Whether `more` bytes still fit in the `tmpfs` at `root`. Adding up every file on each write
+/// made creating files quadratic: the last sum plus everything added anywhere since is an upper
+/// bound, and the files are only added up again when that bound reaches the size.
+fn fits(root: &str, size: u64, more: u64) -> bool {
+    let now = crate::ram::growth();
+    let known = with(|t| t.usage.get(root).copied());
+    if let Some((sum, at)) = known
+        && sum.saturating_add(now - at).saturating_add(more) <= size
+    {
+        return true;
+    }
+    let sum = used_under(root);
+    with(|t| t.usage.insert(root.to_string(), (sum, now)));
+    sum.saturating_add(more) <= size
+}
+
 /// A write that ends at `end` in a file now `current` bytes long: `RLIMIT_FSIZE` and the
 /// size of its `tmpfs` (`size=`, or `shm_size` for /dev/shm) apply.
 fn check_size(name: &str, end: u64, current: u64) -> Result<(), i64> {
@@ -2383,7 +2402,7 @@ fn check_size(name: &str, end: u64, current: u64) -> Result<(), i64> {
     }
     if end > current
         && let Some((root, size)) = sized_tmpfs(name)
-        && used_under(root).saturating_add(end - current) > size
+        && !fits(root, size, end - current)
     {
         return Err(-ENOSPC);
     }

@@ -28,6 +28,7 @@ pub mod common;
 mod cursor;
 mod space;
 
+pub use common::growth;
 pub use cursor::Cursor;
 pub use space::{RamEntry, Space, shared_shm_size};
 
@@ -571,6 +572,9 @@ impl RamNode {
     /// One more or one less name (the namespace). With the lock held.
     fn name(&self, more: bool) {
         self.with(|n, _| {
+            if more {
+                common::add_growth(n.len);
+            }
             n.names = if more { n.names + 1 } else { n.names - 1 };
         });
     }
@@ -705,6 +709,7 @@ impl RamNode {
             self.with(|n, _| {
                 n.image = data.as_ptr() as u64;
                 n.len = data.len() as u64;
+                common::add_growth(n.len);
             });
         }
     }
@@ -754,6 +759,7 @@ impl RamNode {
                 std::ptr::copy(src.as_ptr(), (v + inside) as *mut u8, src.len());
             }
         }
+        common::add_growth(end.saturating_sub(n.len));
         n.len = n.len.max(end);
         Ok(data.len())
     }
@@ -798,6 +804,7 @@ impl RamNode {
                     n.segs.remove::<Seg>(n.segs.len() - 1);
                 }
             }
+            common::add_growth(new_len.saturating_sub(n.len));
             n.len = new_len;
             Ok(())
         })
