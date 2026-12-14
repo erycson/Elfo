@@ -2,6 +2,7 @@
 //! Wayland window, painted from the section the compositor writes. All windows belong to one
 //! thread; input is sent back as fixed-size records through a pipe.
 
+use super::keymap::Keymap;
 use super::*;
 use std::collections::HashMap;
 use std::io::Write;
@@ -11,6 +12,10 @@ use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    ANTIALIASED_QUALITY, CreateFontW, DEFAULT_CHARSET, ETO_OPAQUE, ExtTextOutW, FIXED_PITCH,
+    GdiFlush, GetTextMetricsW, SetBkColor, SetTextColor, TEXTMETRICW,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BLACK_BRUSH, BeginPaint, BitBlt, ClientToScreen, CreateBitmap,
@@ -51,6 +56,7 @@ enum Command<'a> {
     Title(u32, &'a str),
     Destroy(u32),
     Action(u32, u32),
+    Place(u32, (i32, i32)),
     Cursor {
         id: u32,
         size: (u32, u32),
@@ -89,6 +95,7 @@ struct Server {
     events: Sender<[u8; EVENT_SIZE]>,
     keymap: String,
     altgr: bool,
+    keysyms: Vec<u32>,
 }
 
 static SERVER: OnceLock<Server> = OnceLock::new();
@@ -135,7 +142,7 @@ fn start_server() -> Option<&'static Server> {
     }
     let (ready, control) = channel();
     std::thread::spawn(move || ui_thread(ready));
-    let control: (usize, String, bool) = control.recv().ok()?;
+    let (control, keymap): (usize, Keymap) = control.recv().ok()?;
     let (events, queue) = channel::<[u8; EVENT_SIZE]>();
     // A thread of its own: a compositor that is slow to read must not stop the windows.
     std::thread::spawn(move || {
@@ -145,16 +152,17 @@ fn start_server() -> Option<&'static Server> {
             }
         }
     });
-    let _ = CONTROL.set(control.0);
+    let _ = CONTROL.set(control);
     Some(SERVER.get_or_init(|| Server {
-        control: control.0,
+        control,
         events,
-        keymap: control.1,
-        altgr: control.2,
+        keymap: keymap.text,
+        altgr: keymap.altgr,
+        keysyms: keymap.keysyms,
     }))
 }
 
-fn ui_thread(ready: Sender<(usize, String, bool)>) {
+fn ui_thread(ready: Sender<(usize, Keymap)>) {
     // SAFETY: registration of two window classes and the message loop of this thread.
     unsafe {
         // One pixel of the program is one pixel of the screen.
@@ -190,8 +198,8 @@ fn ui_thread(ready: Sender<(usize, String, bool)>) {
         if !hidden() {
             AddClipboardFormatListener(control);
         }
-        let (keymap, altgr) = super::keymap::build();
-        if ready.send((control as usize, keymap, altgr)).is_err() {
+        let keymap = super::keymap::build();
+        if ready.send((control as usize, keymap)).is_err() {
             return;
         }
         let mut msg: MSG = std::mem::zeroed();
@@ -252,7 +260,11 @@ pub fn request(
             for v in screen {
                 reply.extend_from_slice(&(v.max(1) as u32).to_le_bytes());
             }
+            reply.extend_from_slice(&(server.keymap.len() as u32).to_le_bytes());
             reply.extend_from_slice(server.keymap.as_bytes());
+            for k in &server.keysyms {
+                reply.extend_from_slice(&k.to_le_bytes());
+            }
         }
         BUFFER => {
             let (id, w, h) = (word(0)?, word(1)?, word(2)?);
@@ -326,6 +338,11 @@ pub fn request(
                 },
             );
         }
+        PLACE => send(
+            server,
+            &Command::Place(word(0)?, (word(1)? as i32, word(2)? as i32)),
+        ),
+        FONT => reply = font(word(0)?, word(1)?, word(2)?).ok_or_else(bad)?,
         CLIPBOARD_SET => {
             if data.len() > MAX_CLIPBOARD || state(|s| s.focus).is_none() {
                 return Err(bad());
@@ -438,6 +455,7 @@ fn run(command: &Command<'_>) {
             }
         }
         Command::Action(id, action) => act(id, action),
+        Command::Place(id, at) => place(id, at),
         Command::Cursor {
             id,
             size,
@@ -503,8 +521,160 @@ fn make_cursor(size: (u32, u32), hot: (u32, u32), pixels: &[u8]) -> Option<usize
     }
 }
 
+/// Moves a window so that its content is at `at` on the screen.
+fn place(id: u32, at: (i32, i32)) {
+    let Some(hwnd) = state(|s| s.windows.get(&id).map(|w| w.hwnd as HWND)) else {
+        return;
+    };
+    // SAFETY: a window of this thread.
+    unsafe {
+        let mut outer: RECT = std::mem::zeroed();
+        let mut content = POINT { x: 0, y: 0 };
+        GetWindowRect(hwnd, &mut outer);
+        ClientToScreen(hwnd, &mut content);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            at.0.saturating_sub(content.x - outer.left),
+            at.1.saturating_sub(content.y - outer.top),
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Tells the compositor where the content of a window is.
+fn moved(id: u32, hwnd: HWND) {
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: a window of this thread.
+    if unsafe { IsIconic(hwnd) == 0 && ClientToScreen(hwnd, &mut at) != 0 } {
+        emit(E_MOVE, id, at.x, at.y, 0);
+    }
+}
+
+/// One of the cursors of Windows, for the cursor of X's cursor font a program asked for.
+fn system_cursor(glyph: u32) -> Option<usize> {
+    let name = match glyph {
+        152 => IDC_IBEAM,
+        58 | 60 => IDC_HAND,
+        26 | 150 => IDC_WAIT,
+        96 | 108 => IDC_SIZEWE,
+        112 | 116 => IDC_SIZENS,
+        12 | 14 => IDC_SIZENWSE,
+        134 | 136 => IDC_SIZENWSE,
+        52 => IDC_SIZEALL,
+        30 | 34 | 130 => IDC_CROSS,
+        0 => IDC_NO,
+        _ => IDC_ARROW,
+    };
+    // SAFETY: a cursor of the system, copied so that it is destroyed as the others are.
+    let cursor = unsafe { CopyIcon(LoadCursorW(std::ptr::null_mut(), name)) };
+    (!cursor.is_null()).then_some(cursor as usize)
+}
+
+/// The characters of the fonts given to X programs.
+const FONT_RANGES: &[(u32, u32)] = &[
+    (0x20, 0x7e),
+    (0xa0, 0x17f),
+    (0x2010, 0x2027),
+    (0x20ac, 0x20ac),
+    (0x2190, 0x2193),
+    (0x2500, 0x259f),
+];
+
+/// A fixed-width font drawn by Windows: ascent, descent, width, count, then for each
+/// character its code and coverage.
+fn font(height: u32, width: u32, style: u32) -> Option<Vec<u8>> {
+    if !(4..=128).contains(&height) || width > 128 {
+        return None;
+    }
+    let face = wide("Consolas");
+    // SAFETY: objects made and freed here; the bitmap has the size read below.
+    unsafe {
+        let font = CreateFontW(
+            height as i32,
+            width as i32,
+            0,
+            0,
+            if style & 1 != 0 { 700 } else { 400 },
+            u32::from(style & 2 != 0),
+            0,
+            0,
+            u32::from(DEFAULT_CHARSET),
+            0,
+            0,
+            u32::from(ANTIALIASED_QUALITY),
+            u32::from(FIXED_PITCH),
+            face.as_ptr(),
+        );
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if font.is_null() || dc.is_null() {
+            return None;
+        }
+        let old_font = SelectObject(dc, font);
+        let mut metrics: TEXTMETRICW = std::mem::zeroed();
+        GetTextMetricsW(dc, &mut metrics);
+        let ascent = metrics.tmAscent.clamp(1, 256) as usize;
+        let descent = metrics.tmDescent.clamp(0, 256) as usize;
+        let width = metrics.tmAveCharWidth.clamp(1, 256) as usize;
+        let rows = ascent + descent;
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = size_of_val(&info.bmiHeader) as u32;
+        info.bmiHeader.biWidth = width as i32;
+        info.bmiHeader.biHeight = -(rows as i32);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(
+            std::ptr::null_mut(),
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        let mut out = Vec::new();
+        if !bitmap.is_null() {
+            let old_bitmap = SelectObject(dc, bitmap);
+            SetTextColor(dc, 0x00ff_ffff);
+            SetBkColor(dc, 0);
+            let count: u32 = FONT_RANGES.iter().map(|r| r.1 - r.0 + 1).sum();
+            for v in [ascent as u32, descent as u32, width as u32, count] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            let cell = RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: rows as i32,
+            };
+            for code in FONT_RANGES.iter().flat_map(|r| r.0..=r.1) {
+                let unit = code as u16;
+                ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &cell, &unit, 1, std::ptr::null());
+                GdiFlush();
+                let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), width * rows);
+                out.extend_from_slice(&code.to_le_bytes());
+                out.extend(pixels.iter().map(|&p| (p >> 8) as u8));
+            }
+            SelectObject(dc, old_bitmap);
+            DeleteObject(bitmap);
+        }
+        SelectObject(dc, old_font);
+        DeleteObject(font);
+        DeleteDC(dc);
+        (!out.is_empty()).then_some(out)
+    }
+}
+
 fn set_cursor(id: u32, size: (u32, u32), hot: (u32, u32), pixels: &[u8]) {
-    let cursor = if size.0 == 0 || size.1 == 0 {
+    let cursor = if size == (0, 1) {
+        let Some(cursor) = system_cursor(hot.0) else {
+            return;
+        };
+        cursor
+    } else if size.0 == 0 || size.1 == 0 {
         0
     } else {
         let Some(cursor) = make_cursor(size, hot, pixels) else {
@@ -684,6 +854,8 @@ fn buffer(
             let mut point = POINT { x: at.0, y: at.1 };
             ClientToScreen(owner, &mut point);
             (x, y) = (point.x, point.y);
+        } else if flags & SCREEN != 0 {
+            (x, y) = at;
         } else if flags & BORDERLESS != 0 {
             (x, y) = (
                 (GetSystemMetrics(SM_CXSCREEN) - w).max(0) / 2,
@@ -739,6 +911,7 @@ fn buffer(
             },
         );
     });
+    moved(id, hwnd);
     // Tests run with their windows hidden.
     if !hidden() {
         // SAFETY: the window just made.
@@ -959,7 +1132,7 @@ fn dismiss_popups(clicked: u32) {
             .collect()
     });
     for id in popups {
-        emit(E_POPUP_DONE, id, 0, 0, 0);
+        emit(E_POPUP_DONE, id, clicked as i32, 0, 0);
     }
 }
 
@@ -1060,13 +1233,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
             let scan = (l >> 16) as u32 & 0xff;
             let extended = l & (1 << 24) != 0;
-            // Repeats are the program's job.
+            // Repeats are told apart: Wayland programs make their own.
             let repeat = pressed && l & (1 << 30) != 0;
-            if let Some(code) = evdev(scan, extended)
-                && !repeat
-            {
+            if let Some(code) = evdev(scan, extended) {
                 send_modifiers(id, false);
-                emit(E_KEY, id, code as i32, i32::from(pressed), 0);
+                let state = if repeat { 2 } else { i32::from(pressed) };
+                emit(E_KEY, id, code as i32, state, 0);
                 send_modifiers(id, false);
             }
             // Alt+F4 stays Windows'; other Alt keys do not open the window menu.
@@ -1106,6 +1278,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 // SAFETY: the default handling.
                 None => unsafe { DefWindowProcW(hwnd, msg, w, l) },
             }
+        }
+        WM_MOVE => {
+            moved(id, hwnd);
+            0
         }
         WM_SIZE => {
             if w as u32 != SIZE_MINIMIZED {

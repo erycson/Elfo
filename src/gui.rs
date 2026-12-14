@@ -4,12 +4,14 @@
 //! of the tree (`server`): it reads the clients' shared memory and copies each frame into a
 //! section it shares with the window server (`host`), which runs outside the AppContainer in
 //! the parent process and shows one Win32 window per Wayland window. Input goes back through a
-//! pipe. The guest's bytes are only parsed inside the sandbox.
+//! pipe. The guest's bytes are only parsed inside the sandbox. The same process is the X server
+//! (`x11`) of the programs that do not speak Wayland.
 
 pub mod host;
 mod keymap;
 mod server;
 mod wire;
+mod x11;
 
 /// Request to the window server (first byte).
 pub const OPEN: u8 = 0;
@@ -25,6 +27,10 @@ pub const CLIPBOARD_SET: u8 = 6;
 pub const CLIPBOARD_GET: u8 = 7;
 /// The mouse cursor over a window: window, width, height, hot spot, then the pixels.
 pub const CURSOR: u8 = 8;
+/// Moves a window: window, then the screen position of its content.
+pub const PLACE: u8 = 9;
+/// The glyphs of a fixed font: height, width (0: the font's own), style (1 bold, 2 italic).
+pub const FONT: u8 = 10;
 
 /// Largest text that goes through the clipboard.
 pub const MAX_CLIPBOARD: usize = 16 << 20;
@@ -37,6 +43,8 @@ pub const FIT: u32 = 1;
 pub const BORDERLESS: u32 = 2;
 /// A menu or tooltip over its parent.
 pub const POPUP: u32 = 4;
+/// The position given is on the screen, not inside the parent.
+pub const SCREEN: u32 = 8;
 
 /// `ACTION` codes.
 pub const MOVE: u32 = 1;
@@ -62,6 +70,8 @@ pub const E_MODIFIERS: u32 = 10;
 pub const E_POPUP_DONE: u32 = 11;
 /// Another program of Windows changed the clipboard: `a` is 1 if it has text.
 pub const E_CLIPBOARD: u32 = 12;
+/// A window moved: `a`, `b` are where its content is on the screen.
+pub const E_MOVE: u32 = 13;
 
 /// State bits of `E_CONFIGURE`.
 pub const MAXIMIZED: u32 = 1;
@@ -70,6 +80,8 @@ pub const FULL: u32 = 2;
 /// Directory of the Wayland socket (`XDG_RUNTIME_DIR`) and its name (`WAYLAND_DISPLAY`).
 pub const RUNTIME_DIR: &str = "/tmp/.elfo-gui";
 pub const DISPLAY: &str = "wayland-0";
+/// The X display (`DISPLAY=:0`).
+pub const X_DISPLAY_NUMBER: u32 = 0;
 
 /// Starts the compositor of this container. Called by the guest's first process before the
 /// program starts: the socket is listening when it looks for it.

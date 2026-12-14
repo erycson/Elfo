@@ -1,24 +1,27 @@
-//! `x-elfo-gui`: a Wayland program in the container draws in windows of Windows (kept hidden
-//! here, with `ELFO_GUI_HIDDEN`).
+//! `x-elfo-gui`: Wayland and X11 programs in the container draw in windows of Windows (kept
+//! hidden here, with `ELFO_GUI_HIDDEN`).
 
 mod common;
 
 use common::{describe, fixture};
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
-#[test]
-fn a_wayland_program_gets_its_frames() {
+/// An image with busybox and `program`, and the file that runs it with `--gui`. Returns the
+/// directory and that file; none without busybox.
+fn image(program: &str) -> Option<(PathBuf, PathBuf)> {
     let bb = fixture("alpine/busybox");
     if !bb.exists() {
         eprintln!("skipping: run fixtures/alpine/fetch.ps1");
-        return;
+        return None;
     }
-    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("elfo-gui-{}", std::process::id()));
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-gui-{program}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
     std::fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();
-    std::fs::copy(fixture("musl/wayland"), tmp.join("rootfs/bin/wayland")).unwrap();
+    let from = fixture(&format!("musl/{program}"));
+    std::fs::copy(from, tmp.join("rootfs/bin").join(program)).unwrap();
     std::fs::write(
         tmp.join("build.yml"),
         "services:\n  app:\n    entrypoint: /bin/busybox\n",
@@ -39,19 +42,32 @@ fn a_wayland_program_gets_its_frames() {
         .output()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
-    // Twice from a shell: the program is the child of a fork, where the DLLs of windows must
-    // not have been loaded.
-    let r = Command::new(loader)
+    let run = tmp.join("run.yml");
+    Some((tmp, run))
+}
+
+/// Runs a shell line in a container of the image, its windows hidden.
+fn run(compose: &Path, line: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_elfo"))
         .env("ELFO_GUI_HIDDEN", "1")
         .args(["run", "-f"])
-        .arg(tmp.join("run.yml"))
-        .args([
-            "sh",
-            "-c",
-            "/bin/wayland 3; /bin/wayland 8 copy 'from one program'; /bin/wayland 8 paste; echo st=$?",
-        ])
+        .arg(compose)
+        .args(["sh", "-c", line])
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn a_wayland_program_gets_its_frames() {
+    let Some((tmp, compose)) = image("wayland") else {
+        return;
+    };
+    // Twice from a shell: the program is the child of a fork, where the DLLs of windows must
+    // not have been loaded.
+    let r = run(
+        &compose,
+        "/bin/wayland 3; /bin/wayland 8 copy 'from one program'; /bin/wayland 8 paste; echo st=$?",
+    );
     let text = String::from_utf8_lossy(&r.stdout);
     for line in [
         "keymap 1 1",
@@ -61,6 +77,34 @@ fn a_wayland_program_gets_its_frames() {
         "enter 0 0",
         "sent 0 0",
         "pasted [from one program]",
+        "st=0",
+    ] {
+        assert!(text.contains(line), "{line}: {}", describe(&r));
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn an_x11_program_draws_and_uses_the_clipboard() {
+    let Some((tmp, compose)) = image("x11") else {
+        return;
+    };
+    let r = run(
+        &compose,
+        "/bin/x11 draw; /bin/x11 copy 'from an X program'; /bin/x11 paste; echo st=$?",
+    );
+    let text = String::from_utf8_lossy(&r.stdout);
+    for line in [
+        "mapped 200",
+        "fill 0000ff ffffff",
+        "text 1",
+        "shm 123456 ffffff",
+        "render 891aab",
+        "glyph ffffff 123456",
+        "triangle 000000 1",
+        "key 4 1",
+        "copied 0",
+        "pasted [from an X program]",
         "st=0",
     ] {
         assert!(text.contains(line), "{line}: {}", describe(&r));

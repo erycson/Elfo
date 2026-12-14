@@ -249,6 +249,8 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         for (name, value) in [
             ("XDG_RUNTIME_DIR", crate::gui::RUNTIME_DIR),
             ("WAYLAND_DISPLAY", crate::gui::DISPLAY),
+            // X_DISPLAY_NUMBER of the X server that goes with it.
+            ("DISPLAY", ":0"),
         ] {
             if !env.iter().any(|(k, _)| k == name) {
                 env.push((name.into(), value.into()));

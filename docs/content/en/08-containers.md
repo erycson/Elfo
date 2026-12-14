@@ -95,18 +95,19 @@ Elfo has no kernel, so each option below is simulated inside the loader and beha
 
 ## Graphical programs
 
-`run --gui` (Compose key `x-elfo-gui: true`) shows the windows of Linux programs as windows of Windows. There is no VNC, no X server and nothing to install: the container gets a Wayland compositor of its own, with `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` already set (also in `exec`).
+`run --gui` (Compose key `x-elfo-gui: true`) shows the windows of Linux programs, Wayland or X11, as windows of Windows. There is no VNC, no separate X server and nothing to install: the container gets a Wayland compositor and an X11 server that are part of Elfo, with `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` and `DISPLAY=:0` already set (also in `exec`).
 
 ```powershell
-elfo run --gui my-image my-wayland-program
+elfo run --gui my-image my-program
 ```
 
 - Each program window, and each popup, is one Windows window, with the Windows title bar. Mouse, wheel, keyboard (with the Windows layout, AltGr included), resizing, maximizing and closing work, and so does the program's own mouse cursor.
 - Text copied in a program goes to the clipboard of Windows, and what is copied in Windows can be pasted in the program. As on Linux, a program only reads or writes the clipboard while one of its windows has the keyboard.
 - The compositor runs inside the sandbox; only the finished pixels reach the process that owns the windows, through shared memory. It needs the sandbox (`ELFO_SANDBOX=0` shows no windows).
 - Protocols: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (pointer and keyboard), `wl_output`, `wl_data_device_manager` (clipboard), `xdg_wm_base`, `xdg-decoration`.
-- Not supported: programs that only speak X11, GPU rendering (drawing is done in software, in shared memory), sound, drag and drop, and images in the clipboard.
-- Tested with the `foot` terminal of Alpine and with Elfo's own test program (`fixtures/musl/wayland.c`), not yet with toolkits such as GTK or Qt.
+- X11: the core protocol (windows, drawing, pixmaps, events, selections), the MIT-SHM, RENDER and BIG-REQUESTS extensions, and the duties of a window manager, so no other one is needed. Core fonts are drawn with the Consolas of Windows. X programs have the clipboard of Windows too.
+- Not supported: the X extensions XKB, XInput2, RandR, XFIXES, SHAPE and GLX, GPU rendering (drawing is done in software, in shared memory), sound, drag and drop, and images in the clipboard.
+- Tested with the `foot` terminal of Alpine and with Elfo's own test programs (`fixtures/musl/wayland.c` and `x11.c`), not yet with X programs such as xterm or with toolkits such as GTK or Qt.
 
 ## Compose global options
 

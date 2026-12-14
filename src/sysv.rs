@@ -283,6 +283,13 @@ pub fn shmat(id: u64, addr: u64, flags: u64) -> i64 {
     mm::map_ram(&node, size, prot, hint).map_or_else(|e| e, |a| a as i64)
 }
 
+/// The size of a segment, for the X server's MIT-SHM.
+pub fn shm_size(id: u64) -> Option<u64> {
+    let _t = common::lock();
+    clear();
+    find(SHM, id).map(|e| e.n)
+}
+
 pub fn shmdt(addr: u64) -> i64 {
     let r = mm::unmap_shm(addr);
     if r == 0 {

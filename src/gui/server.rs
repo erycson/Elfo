@@ -3,6 +3,7 @@
 //! works as between two Linux processes.
 
 use super::wire::{Args, Event};
+use super::x11::{self, X11};
 use super::*;
 use crate::files;
 use crate::files::ops::AT_FDCWD;
@@ -73,11 +74,15 @@ pub fn start() -> Result<(), i64> {
         files::close(fd);
         return Err(r);
     }
+    let x = X11::listen();
+    if x.is_none() {
+        eprintln!("elfo: --gui: no X display");
+    }
     let mut process = std::ptr::null_mut();
     match crate::process::clone_hidden(&mut process) {
         0 => {
             crate::threads::register_main();
-            run(fd)
+            run(fd, x)
         }
         pid => {
             if pid > 0 {
@@ -85,6 +90,9 @@ pub fn start() -> Result<(), i64> {
                 unsafe { windows_sys::Win32::Foundation::CloseHandle(process) };
             }
             files::close(fd);
+            if let Some(x) = x {
+                files::close(x);
+            }
             if pid < 0 { Err(pid) } else { Ok(()) }
         }
     }
@@ -139,15 +147,27 @@ struct Buffer {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+pub(super) struct Rect {
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) w: i32,
+    pub(super) h: i32,
 }
 
 impl Rect {
-    fn union(self, o: Rect) -> Rect {
+    pub(super) fn intersect(self, o: Rect) -> Rect {
+        let (x, y) = (self.x.max(o.x), self.y.max(o.y));
+        let right = self.x.saturating_add(self.w).min(o.x.saturating_add(o.w));
+        let bottom = self.y.saturating_add(self.h).min(o.y.saturating_add(o.h));
+        Rect {
+            x,
+            y,
+            w: right.saturating_sub(x).max(0),
+            h: bottom.saturating_sub(y).max(0),
+        }
+    }
+
+    pub(super) fn union(self, o: Rect) -> Rect {
         if self.w <= 0 || self.h <= 0 {
             return o;
         }
@@ -379,6 +399,8 @@ struct Outgoing {
 }
 
 struct Server {
+    /// The X server, for the programs that do not speak Wayland.
+    x11: Option<X11>,
     incoming: Vec<Incoming>,
     outgoing: Vec<Outgoing>,
     /// The clipboard of Windows has text.
@@ -399,7 +421,7 @@ fn call(request: &[u8]) -> Option<Vec<u8>> {
     crate::hostfs::gui(request).ok()
 }
 
-fn request(code: u8, words: &[u32], tail: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn request(code: u8, words: &[u32], tail: &[u8]) -> Option<Vec<u8>> {
     let mut m = vec![code];
     for w in words {
         m.extend_from_slice(&w.to_le_bytes());
@@ -416,18 +438,25 @@ fn poll_entry(fd: u64, events: u16) -> [u8; 8] {
 }
 
 /// The compositor process. Ends with the container.
-fn run(listener: u64) -> ! {
+fn run(listener: u64, x_listener: Option<u64>) -> ! {
     // The program's standard input and output are not ours to keep open.
     let null = files::open_at(AT_FDCWD, "/dev/null", 2, 0);
     if let Ok(null) = u64::try_from(null) {
         files::dup2(null, 0);
         files::dup2(null, 1);
     }
-    let Some((events, screen, keymap)) = open_server() else {
+    let Some(Opened {
+        events,
+        screen,
+        keymap,
+        keysyms,
+    }) = open_server()
+    else {
         eprintln!("elfo: gui: no window server");
         crate::process::exit(1)
     };
     let mut server = Server {
+        x11: x_listener.map(|fd| X11::new(fd, screen, keysyms)),
         incoming: Vec::new(),
         outgoing: Vec::new(),
         has_text: false,
@@ -465,9 +494,20 @@ fn run(listener: u64) -> ! {
         for t in &server.outgoing {
             polls.extend_from_slice(&poll_entry(t.fd, POLLOUT));
         }
+        // The X server's socket and clients come last.
+        let x_from = polls.len() / 8;
+        let mut x_owners = Vec::new();
+        if let Some(x) = &server.x11 {
+            polls.extend_from_slice(&poll_entry(x.listener, POLLIN));
+            for (i, fd, writing) in x.descriptors() {
+                let want = if writing { POLLIN | POLLOUT } else { POLLIN };
+                polls.extend_from_slice(&poll_entry(fd, want));
+                x_owners.push(i);
+            }
+        }
         // Until the next frame is due, else until something happens. (The loader looks at the
         // events pipe every millisecond, and every 10 once a second has passed in silence.)
-        let wait_ms = if server.callbacks.is_empty() {
+        let mut wait_ms = if server.callbacks.is_empty() {
             u64::MAX
         } else {
             FRAME
@@ -475,6 +515,9 @@ fn run(listener: u64) -> ! {
                 .as_millis() as u64
                 + 1
         };
+        if let Some(due) = server.x11.as_ref().and_then(X11::due) {
+            wait_ms = wait_ms.min(due.as_millis() as u64 + 1);
+        }
         wait::poll(polls.as_mut_ptr() as u64, polls.len() as u64 / 8, wait_ms);
         let ready = |i: usize| u16::from_le_bytes([polls[i * 8 + 6], polls[i * 8 + 7]]);
 
@@ -511,6 +554,23 @@ fn run(listener: u64) -> ! {
                 server.read_client(i);
             }
         }
+        if let Some(x) = &mut server.x11 {
+            for (at, &i) in x_owners.iter().enumerate() {
+                if ready(x_from + 1 + at) & !POLLOUT != 0 {
+                    x.read(i);
+                }
+            }
+            if ready(x_from) != 0 {
+                x.accept();
+            }
+            x.present();
+            x.flush();
+            // What an X program copied is now the clipboard of Windows.
+            if x.take_copied() {
+                server.has_text = true;
+                server.offer_to_focused();
+            }
+        }
         if server.last_frame.elapsed() >= FRAME && !server.callbacks.is_empty() {
             server.frame();
         }
@@ -520,18 +580,36 @@ fn run(listener: u64) -> ! {
     }
 }
 
-/// Events pipe, screen size and keymap from the window server.
-fn open_server() -> Option<(u64, (u32, u32), Vec<u8>)> {
+/// What the window server gives at the start.
+struct Opened {
+    events: u64,
+    screen: (u32, u32),
+    keymap: Vec<u8>,
+    keysyms: Vec<u32>,
+}
+
+fn open_server() -> Option<Opened> {
     use std::os::windows::io::FromRawHandle;
     let r = request(OPEN, &[], &[])?;
     let handle = u64::from_le_bytes(r.get(..8)?.try_into().ok()?);
     let word = |at: usize| Some(u32::from_le_bytes(r.get(at..at + 4)?.try_into().ok()?));
     let screen = (word(8)?, word(12)?);
-    let keymap = r.get(16..)?.to_vec();
+    let end = 20 + word(16)? as usize;
+    let keymap = r.get(20..end)?.to_vec();
+    let keysyms = r
+        .get(end..)?
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
     // SAFETY: a pipe handle the broker duplicated into this process.
     let pipe = unsafe { std::fs::File::from_raw_handle(handle as usize as _) };
     let fd = u64::try_from(files::adopt(pipe, false)).ok()?;
-    Some((fd, screen, keymap))
+    Some(Opened {
+        events: fd,
+        screen,
+        keymap,
+        keysyms,
+    })
 }
 
 impl Server {
@@ -1337,9 +1415,28 @@ impl Server {
         for t in finished {
             if request(CLIPBOARD_SET, &[], &t.data).is_some() {
                 self.has_text = true;
+                if let Some(x) = &mut self.x11 {
+                    x.clipboard_changed(true);
+                }
                 self.offer_to_focused();
             }
         }
+    }
+
+    /// Another program of Windows changed the clipboard.
+    fn clipboard_changed(&mut self, has_text: bool) {
+        self.has_text = has_text;
+        if let Some(x) = &mut self.x11 {
+            x.clipboard_changed(has_text);
+        }
+        // What a client had selected is no longer the clipboard.
+        for c in self.clients.iter_mut().flatten() {
+            let old = std::mem::take(&mut c.selection);
+            if matches!(c.objects.get(&old), Some(Object::DataSource(_))) {
+                drop(c.event(old, 2));
+            }
+        }
+        self.offer_to_focused();
     }
 
     fn offer_to_focused(&mut self) {
@@ -1612,6 +1709,16 @@ impl Server {
     // ───────────── events of the windows ─────────────
 
     fn host_event(&mut self, kind: u32, window: u32, a: i32, b: i32, states: u32) {
+        if kind == E_CLIPBOARD {
+            self.clipboard_changed(a != 0);
+            return;
+        }
+        if window >= x11::HOST_IDS {
+            if let Some(x) = &mut self.x11 {
+                x.host_event(kind, window, a, b, states);
+            }
+            return;
+        }
         let Some(w) = self.windows.get(&window) else {
             return;
         };
@@ -1694,15 +1801,6 @@ impl Server {
                     drop(c.event(p, 5));
                 }
             }
-            E_CLIPBOARD => {
-                self.has_text = a != 0;
-                // What a client had selected is no longer the clipboard.
-                let old = std::mem::take(&mut c.selection);
-                if matches!(c.objects.get(&old), Some(Object::DataSource(_))) {
-                    drop(c.event(old, 2));
-                }
-                self.offer_to_focused();
-            }
             E_FOCUS => {
                 if let Some(s) = c.surface(surface) {
                     s.focused = a != 0;
@@ -1728,7 +1826,8 @@ impl Server {
                     self.configure(i, surface, size.0, size.1);
                 }
             }
-            E_KEY => {
+            // Repeats (`b` 2) are the program's job.
+            E_KEY if b != 2 => {
                 for k in keyboards {
                     drop(
                         c.event(k, 3)
@@ -1852,7 +1951,7 @@ fn compose(
 }
 
 /// Maps the section of a window: (pixels, view address).
-fn map_view(handle: u64, w: u32, h: u32) -> Option<(*mut u8, usize)> {
+pub(super) fn map_view(handle: u64, w: u32, h: u32) -> Option<(*mut u8, usize)> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Memory::{FILE_MAP_ALL_ACCESS, MapViewOfFile};
     let section = handle as usize as HANDLE;
@@ -1865,7 +1964,7 @@ fn map_view(handle: u64, w: u32, h: u32) -> Option<(*mut u8, usize)> {
     (!address.is_null()).then_some((address.cast(), address as usize))
 }
 
-fn unmap_view(address: usize) {
+pub(super) fn unmap_view(address: usize) {
     use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
     // SAFETY: a view made by `map_view` that nothing uses any more.
     unsafe {

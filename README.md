@@ -43,7 +43,7 @@ elfo .\busybox echo hi
 - **Docker workflow:** `run`, `exec`, `logs`, `ps`, `stats`, `cp`, `commit`, `build` (Dockerfile), `pull`, `push`, `save`, `load`, volumes, networks, port publishing, health checks and restart policies.
 - **Compose:** projects, `depends_on`, profiles, networks, volumes and `develop.watch`.
 - **Isolation and limits:** Windows AppContainer and Job Objects, with memory, CPU and process limits; volumes opened directly through per-volume permissions.
-- **Graphical programs:** `run --gui` shows Wayland programs as native Windows windows, with keyboard, mouse and clipboard. No VNC or X server.
+- **Graphical programs:** `run --gui` shows Wayland and X11 programs as native Windows windows, with keyboard, mouse and clipboard. No VNC and no X server to install: Elfo speaks both protocols itself.
 
 ## How it works
 

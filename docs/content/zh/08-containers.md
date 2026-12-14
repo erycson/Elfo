@@ -95,18 +95,19 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 
 ## 图形程序
 
-`run --gui`（Compose 键 `x-elfo-gui: true`）把 Linux 程序的窗口显示为 Windows 窗口。无需 VNC、X 服务器，也无需安装任何东西：容器自带一个 Wayland 合成器，`WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR` 已经设置好（`exec` 中同样如此）。
+`run --gui`（Compose 键 `x-elfo-gui: true`）把 Linux 程序（Wayland 或 X11）的窗口显示为 Windows 窗口。无需 VNC，无需单独的 X 服务器，也无需安装任何东西：容器自带 Wayland 合成器和 X11 服务器，二者都是 Elfo 的一部分，`WAYLAND_DISPLAY`、`XDG_RUNTIME_DIR` 和 `DISPLAY=:0` 已经设置好（`exec` 中同样如此）。
 
 ```powershell
-elfo run --gui my-image my-wayland-program
+elfo run --gui my-image my-program
 ```
 
 - 程序的每个窗口和弹出窗口都是一个 Windows 窗口，带 Windows 标题栏。鼠标、滚轮、键盘（使用 Windows 键盘布局，包括 AltGr）、调整大小、最大化和关闭均可用，程序自己的鼠标指针也可用。
 - 在程序中复制的文本会进入 Windows 剪贴板，在 Windows 中复制的内容也可以粘贴到程序里。与 Linux 一样，只有当程序的某个窗口拥有键盘焦点时，它才能读写剪贴板。
 - 合成器运行在沙箱内；只有绘制好的像素通过共享内存到达拥有窗口的进程。需要沙箱（`ELFO_SANDBOX=0` 时没有窗口）。
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
-- 不支持：只支持 X11 的程序、GPU 渲染（绘制由软件在共享内存中完成）、声音、拖放以及剪贴板中的图片。
-- 已用 Alpine 的 `foot` 终端和 Elfo 自带的测试程序（`fixtures/musl/wayland.c`）测试，尚未用 GTK 或 Qt 等工具包测试。
+- X11：核心协议（窗口、绘图、pixmap、事件、selection）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
+- 不支持：X 扩展 XKB、XInput2、RandR、XFIXES、SHAPE 和 GLX，GPU 渲染（绘制由软件在共享内存中完成），声音，拖放，以及剪贴板中的图片。
+- 已用 Alpine 的 `foot` 终端和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，尚未用 xterm 等 X 程序或 GTK、Qt 等工具包测试。
 
 ## Compose 全局选项
 

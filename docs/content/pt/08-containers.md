@@ -95,18 +95,19 @@ O Elfo não tem kernel, então cada opção abaixo é simulada dentro do loader 
 
 ## Programas gráficos
 
-`run --gui` (chave do Compose `x-elfo-gui: true`) mostra as janelas de programas Linux como janelas do Windows. Não há VNC, servidor X nem nada para instalar: o contêiner ganha um compositor Wayland próprio, com `WAYLAND_DISPLAY` e `XDG_RUNTIME_DIR` já definidos (também no `exec`).
+`run --gui` (chave do Compose `x-elfo-gui: true`) mostra as janelas de programas Linux, Wayland ou X11, como janelas do Windows. Não há VNC, servidor X à parte nem nada para instalar: o contêiner ganha um compositor Wayland e um servidor X11 que fazem parte do Elfo, com `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` e `DISPLAY=:0` já definidos (também no `exec`).
 
 ```powershell
-elfo run --gui minha-imagem meu-programa-wayland
+elfo run --gui minha-imagem meu-programa
 ```
 
 - Cada janela do programa, e cada popup, é uma janela do Windows, com a barra de título do Windows. Mouse, roda, teclado (com o layout do Windows, inclusive AltGr), redimensionar, maximizar e fechar funcionam, assim como o cursor de mouse do próprio programa.
 - O texto copiado em um programa vai para a área de transferência do Windows, e o que for copiado no Windows pode ser colado no programa. Como no Linux, um programa só lê ou escreve a área de transferência enquanto uma de suas janelas está com o teclado.
 - O compositor roda dentro do sandbox; só os pixels prontos chegam ao processo dono das janelas, por memória compartilhada. Precisa do sandbox (com `ELFO_SANDBOX=0` não há janelas).
 - Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (ponteiro e teclado), `wl_output`, `wl_data_device_manager` (área de transferência), `xdg_wm_base`, `xdg-decoration`.
-- Não suportado: programas que só falam X11, renderização por GPU (o desenho é feito em software, em memória compartilhada), som, arrastar e soltar e imagens na área de transferência.
-- Testado com o terminal `foot` do Alpine e com o programa de teste do próprio Elfo (`fixtures/musl/wayland.c`), ainda não com toolkits como GTK ou Qt.
+- X11: o protocolo principal (janelas, desenho, pixmaps, eventos, seleções), as extensões MIT-SHM, RENDER e BIG-REQUESTS e as tarefas de um gerenciador de janelas, então nenhum outro é necessário. As fontes do núcleo X são desenhadas com a Consolas do Windows. Programas X também têm a área de transferência do Windows.
+- Não suportado: as extensões X XKB, XInput2, RandR, XFIXES, SHAPE e GLX, renderização pela GPU (o desenho é feito em software, na memória compartilhada), som, arrastar e soltar e imagens na área de transferência.
+- Testado com o terminal `foot` do Alpine e com os programas de teste do próprio Elfo (`fixtures/musl/wayland.c` e `x11.c`), ainda não com programas X como o xterm nem com toolkits como GTK ou Qt.
 
 ## Opções globais do Compose
 
