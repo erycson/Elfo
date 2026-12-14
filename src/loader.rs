@@ -355,8 +355,9 @@ fn map_image(elf: &Elf, data: &Arc<Vec<u8>>, kept: &mut Vec<Loaded>) -> Result<u
     let loaded = match found {
         Some(i) => {
             let l = kept.swap_remove(i);
+            // Nothing is left to protect: the code is as it was (a program that had changed it would
+            // not have kept the image) and the data was just committed again, read and write.
             elf_image::refresh(elf, data, l.base, &l.writable)?;
-            elf_image::protect(elf, l.base)?;
             l
         }
         None => {
