@@ -65,7 +65,7 @@ One PC (Intel Core i9-13900K, 64 GB, Windows 11), same images, 1 CPU and 2 GiB p
 | Redis: `SET` per second | 64,000 | 123,000 |
 | 500 new processes | 2.24 s | 0.13 s |
 | Create 2,000 small files in a volume | 0.44 s | 0.03 s |
-| Redis memory at rest | 77 MiB | 5.3 MiB |
+| Redis memory at rest | 56 MiB | 5.2 MiB |
 
 In short: plain CPU work and starting containers are on par or faster, while creating processes, many small files and heavy loopback traffic are clearly slower, mostly because of what the Windows kernel charges for them.
 

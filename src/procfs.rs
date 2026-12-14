@@ -35,8 +35,8 @@ const STAT_FIELDS: usize = 52;
 const COMM_MAX: usize = 15;
 
 struct Process {
-    /// Executable bytes, for reading /proc/self/exe.
-    exe: std::sync::Arc<Vec<u8>>,
+    /// Executable bytes, for reading /proc/self/exe; a large one is read from its path again.
+    exe: Option<std::sync::Arc<Vec<u8>>>,
     /// Its path in the guest.
     path: String,
     guest_name: String,
@@ -64,6 +64,7 @@ pub fn set_process(
         Some(p) if path.starts_with("/proc/") => p.path.clone(),
         _ => path,
     };
+    let exe = (exe.len() <= crate::exec::LARGEST_KEPT).then_some(exe);
     *g = Some(Process {
         exe,
         path,
@@ -141,6 +142,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
             return Some(Entry::Dir(v));
         }
         ["cmdline"] => return Some(Entry::File(o.cmdline.clone())),
+        ["exe"] => return Some(Entry::Link(o.path.clone())),
         ["comm"] => format!("{}\n", o.comm),
         ["statm"] => format!("{} {} 0 0 0 0 0\n", vsize / PAGE, rss / PAGE),
         ["status"] => {
@@ -425,7 +427,10 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
             }
             Entry::File(v)
         }
-        ["exe"] => Entry::File(proc_.exe.to_vec()),
+        ["exe"] => match &proc_.exe {
+            Some(data) => Entry::File(data.to_vec()),
+            None => Entry::Link(proc_.path.clone()),
+        },
         ["maps"] => Entry::File(mm::maps_text().into_bytes()),
         ["mountinfo"] => Entry::File(mountinfo().into_bytes()),
         ["status"] => Entry::File(status(proc_).into_bytes()),

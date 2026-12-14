@@ -100,7 +100,7 @@ BENCHES = [
               "pt": ("Memória do Redis parado", "como o stats informa"),
               "es": ("Memoria de Redis en reposo", "según stats"),
               "zh": ("Redis 空闲内存", "以 stats 为准")},
-     "rows": [("Elfo", 77, "77 MiB"), ("Docker", 5.3, "5.3 MiB")]},
+     "rows": [("Elfo", 56, "56 MiB"), ("Docker", 5.2, "5.2 MiB")]},
 ]
 
 # How the benchmarks were taken, by language.

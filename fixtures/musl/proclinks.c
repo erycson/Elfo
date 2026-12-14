@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int errors;
@@ -30,11 +31,53 @@ static int type_in(const char *dir, const char *name) {
     return t;
 }
 
+// Bytes read from an executable that starts as ELF, or -1.
+static long elf_size(const char *path) {
+    char buf[65536];
+    int f = open(path, O_RDONLY);
+    if (f < 0) return -1;
+    long total = 0;
+    ssize_t k = read(f, buf, sizeof buf);
+    if (k < 4 || memcmp(buf, "\177ELF", 4)) return -1;
+    for (; k > 0; k = read(f, buf, sizeof buf)) total += k;
+    close(f);
+    return total;
+}
+
+// A copy of this program made larger than the loader keeps in memory, run from there.
+static int run_large(const char *exe) {
+    static char zeros[1 << 20];
+    char buf[65536];
+    const char *big = "/tmp/proclinks-large";
+    int in = open(exe, O_RDONLY), out = open(big, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    ssize_t k;
+    while ((k = read(in, buf, sizeof buf)) > 0)
+        if (write(out, buf, k) != k) return -1;
+    for (int i = 0; i < 6; i++)
+        if (write(out, zeros, sizeof zeros) != sizeof zeros) return -1;
+    close(in);
+    close(out);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(big, big, "large", (char *)0);
+        _exit(1);
+    }
+    int st = -1;
+    return waitpid(pid, &st, 0) == pid && st == 0 ? 0 : -1;
+}
+
 int main(int argc, char **argv) {
     char exe[PATH_MAX];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (n < 0) n = 0;
     exe[n] = 0;
+    if (argc > 1 && !strcmp(argv[1], "large")) {
+        struct stat st;
+        int ok = !strcmp(exe, "/tmp/proclinks-large") && stat("/proc/self/exe", &st) == 0 &&
+                 st.st_size > 6 << 20 && elf_size("/proc/self/exe") == st.st_size;
+        check("large_exe_readable", ok);
+        return !ok;
+    }
     if (argc > 1 && !strcmp(argv[1], "reexec")) {
         // Reached through a relative path: the link is still complete.
         check("exe_after_relative_exec", exe[0] == '/' && strstr(exe, "proclinks") && !strstr(exe, "./"));
@@ -79,6 +122,17 @@ int main(int argc, char **argv) {
     target[n > 0 ? n : 0] = 0;
     check("self_is_the_pid", n > 0 && atoi(target) == getpid());
     check("via_pid", access("/proc/self/exe", R_OK) == 0);
+
+    check("exe_readable", elf_size("/proc/self/exe") > 0);
+    pid_t child = fork();
+    if (child == 0) {
+        char path[64];
+        snprintf(path, sizeof path, "/proc/%d/exe", getppid());
+        _exit(elf_size(path) <= 0);
+    }
+    int status = -1;
+    check("parent_exe_readable", waitpid(child, &status, 0) == child && status == 0);
+    check("large_exe", run_large(exe) == 0);
 
     // Exec through a relative path after chdir to the executable's folder.
     char dir[PATH_MAX];

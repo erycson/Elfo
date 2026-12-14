@@ -5,7 +5,8 @@ use common::{describe, fixture, run_loader};
 
 #[test]
 fn proc_links() {
-    for env in [&[][..], &[("ELFO_NO_TRAMP", "1")][..]] {
+    let tmp = ("ELFO_TMPFS", "/tmp");
+    for env in [&[tmp][..], &[tmp, ("ELFO_NO_TRAMP", "1")][..]] {
         let out = run_loader(&fixture("musl/proclinks"), &[], env);
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(

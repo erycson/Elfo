@@ -46,6 +46,9 @@ fn interpreter(guest: &str) -> Result<(String, Arc<Vec<u8>>, Elf), i64> {
 /// `fork` + `exec` of the same program (a shell running a busybox applet) reads nothing again.
 static READ: Mutex<Vec<(Identity, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
 const READ_KEPT: usize = 4;
+/// Largest executable kept in memory after it is loaded: shells and tools run over and over are
+/// small, while a server's binary would sit there for the whole life of the container.
+pub const LARGEST_KEPT: usize = 4 << 20;
 
 /// Device, inode, size, modification and change times: a rewritten file does not match.
 type Identity = (u64, u64, u64, i64, i64, i64, i64);
@@ -77,7 +80,7 @@ fn read_program(dirfd: u64, path: &str, follow: bool) -> Result<Arc<Vec<u8>>, i6
         }
     }
     let data = Arc::new(files::read_everything(dirfd, path)?);
-    if known {
+    if known && data.len() <= LARGEST_KEPT {
         let mut read = READ.lock().expect("exec cache");
         if read.len() == READ_KEPT {
             read.remove(0);
@@ -89,7 +92,8 @@ fn read_program(dirfd: u64, path: &str, follow: bool) -> Result<Arc<Vec<u8>>, i6
 
 /// Keeps the program the loader itself read at startup, like any other one read here.
 pub fn remember(path: &str, data: &Arc<Vec<u8>>) {
-    if let Ok(st) = ops::stat_at(AT_FDCWD, path, true)
+    if data.len() <= LARGEST_KEPT
+        && let Ok(st) = ops::stat_at(AT_FDCWD, path, true)
         && st.ino != 0
         && st.size == data.len() as u64
     {
