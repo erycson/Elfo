@@ -552,9 +552,6 @@ fn own(root: &Path) -> bool {
     .is_some_and(|home| inside(&key(root), home))
 }
 
-/// Whether reaching `rest` inside `root` goes through a link (with `follow`, the last name
-/// counts). Windows would follow it by itself, possibly out of the folder. Only answers for
-/// the folders this process opens itself: for the others the broker refuses (see `guard`).
 thread_local! {
     static ABSENT: Cell<bool> = const { Cell::new(false) };
 }
@@ -565,6 +562,9 @@ pub fn found_absent() -> bool {
     ABSENT.replace(false)
 }
 
+/// Whether reaching `rest` inside `root` goes through a link (with `follow`, the last name
+/// counts). Windows would follow it by itself, possibly out of the folder. Only answers for
+/// the folders this process opens itself: for the others the broker refuses (see `guard`).
 pub fn crosses_link(root: &Path, rest: &Path, follow: bool) -> bool {
     reach(root) && !own(root) && query_crosses(root, rest, follow)
 }
