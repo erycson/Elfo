@@ -981,24 +981,33 @@ fn finish(addr: u64, len: u64, prot: u64) -> Result<(), i64> {
     protect_regions(addr, len, win_anon(prot))
 }
 
-/// Patches the code in the image views of `[a, b)`: only the pages with something to patch become
-/// private copies. Reading it all to find them brought it into the working set, which is then
-/// emptied, so that what never runs stays out, as on Linux.
+/// Patches the code in the image views of `[a, b)`, just mapped: only the pages with something to
+/// patch become private copies. The first process to map some code reads it all to find them, which
+/// brings it into the working set; that is then emptied, so that what never runs stays out, as on
+/// Linux. The others find them by where the code is in the image.
 fn patch_views(a: u64, b: u64) -> Result<(), i64> {
-    let views: Vec<(u64, u64)> = state(|st| {
+    let views: Vec<(u64, u64, Option<rewrite::Origin>)> = state(|st| {
         views_em(st, a, b)
             .into_iter()
-            .map(|s| (s, st.views[&s].visible.next_multiple_of(PAGE)))
+            .map(|s| {
+                let v = &st.views[&s];
+                // Confused with a content hash only by a chance of 1 in 2^128.
+                let origin = section::image_size(&v.sec).map(|size| [v.sec_off, size << 1 | 1]);
+                (s, v.visible.next_multiple_of(PAGE), origin)
+            })
             .collect()
     });
-    for (at, n) in views {
+    for (at, n, origin) in views {
         section::protect(at, n, PAGE_EXECUTE_WRITECOPY)?;
-        veh::add_sites(rewrite::rewrite_range(at, n as usize));
+        let (sites, read) = rewrite::rewrite_from(at, n as usize, origin);
+        veh::add_sites(sites);
         state(|st| {
             note_dirty(st, at, at + n);
             protect_views(st, at, at + n)
         })?;
-        section::trim(at, n);
+        if read {
+            section::trim(at, n);
+        }
     }
     Ok(())
 }

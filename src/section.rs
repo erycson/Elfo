@@ -259,6 +259,14 @@ pub fn image_at(ptr: u64) -> Option<(std::sync::Arc<Section>, u64)> {
         .map(|(base, _, sec)| (std::sync::Arc::clone(sec), ptr - base))
 }
 
+/// Size of the image file `sec` is over, or `None` if it is not an image section.
+pub fn image_size(sec: &std::sync::Arc<Section>) -> Option<u64> {
+    let all = IMAGES.lock().expect("image sections mutex poisoned");
+    all.iter()
+        .find(|(_, _, s)| std::sync::Arc::ptr_eq(s, sec))
+        .map(|&(_, len, _)| len)
+}
+
 /// Pagefile-backed memory section of `size` bytes (temp FS). The contents vanish when the last
 /// reference closes.
 #[cfg(test)]
