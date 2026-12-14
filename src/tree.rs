@@ -737,7 +737,10 @@ pub fn stop(pid: u32, signal: u32) {
     unsafe {
         let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
         if !h.is_null() {
+            // Suspended with the lock of the common memory, it would stop all the others.
+            let held = (pid != std::process::id()).then(crate::ram::common::lock);
             NtSuspendProcess(h);
+            drop(held);
             CloseHandle(h);
         }
     }

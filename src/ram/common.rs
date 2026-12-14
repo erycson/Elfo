@@ -227,6 +227,10 @@ pub struct Lock(());
 
 impl Drop for Lock {
     fn drop(&mut self) {
+        // A forked child also has its parent's guards, and they are not its own.
+        if owner().load(Ordering::Relaxed) & !CONTENDED != me() {
+            return;
+        }
         let again = again();
         let times = again.load(Ordering::Relaxed);
         if times > 0 {
