@@ -1,6 +1,28 @@
-# Elfo
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Elfo logo" width="96" height="96">
+</p>
 
-**Run Linux x86-64 binaries and Docker images on Windows, without a VM or WSL.**
+<h1 align="center">Elfo</h1>
+
+<p align="center"><b>Run Linux x86-64 binaries and Docker images on Windows, without a VM or WSL.</b></p>
+
+<p align="center">
+  <a href="https://erycson.github.io/Elfo/">Website</a> |
+  <a href="#performance">Benchmarks</a> |
+  <a href="https://erycson.github.io/Elfo/en/">Documentation</a> |
+  <a href="https://erycson.github.io/Elfo/en/how-it-works/">Architecture</a> |
+  <a href="https://github.com/erycson/Elfo/releases">Releases</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/erycson/Elfo/releases"><img src="https://img.shields.io/github/v/release/erycson/Elfo?include_prereleases&sort=semver" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/status-alpha-orange" alt="Status: alpha">
+  <a href="https://deps.rs/repo/github/erycson/Elfo"><img src="https://deps.rs/repo/github/erycson/Elfo/status.svg" alt="Dependency status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4" alt="Platform: Windows x64">
+  <img src="https://img.shields.io/badge/rust-1.85%2B-dea584" alt="Rust 1.85 or later">
+  <a href="https://www.conventionalcommits.org/en/v1.0.0/"><img src="https://img.shields.io/badge/Conventional%20Commits-1.0.0-fe5196" alt="Conventional Commits 1.0.0"></a>
+</p>
 
 Elfo is a loader written in Rust. It maps an unmodified Linux ELF into a Windows process, lets the code run natively on the CPU, intercepts its system calls and translates them to Windows. What Windows does not have (`mmap` semantics, `/proc`, `fork`, signals, Unix permissions, pseudo-terminals and more) is simulated by the loader. On top of that it offers light containers with a Docker-compatible command line and Compose support.
 
@@ -38,6 +60,8 @@ GTK 3, GTK 4, Qt 5 and Qt 6 programs have been run this way. Drawing is done in 
 ## Quick start
 
 Requirements: Windows 10 1803 or later (developed and tested on Windows 11), 64-bit, and Rust 1.85 or later.
+
+Published versions are on the [Releases page](https://github.com/erycson/Elfo/releases) (`elfo.exe`, or a zip). To build from source:
 
 ```powershell
 git clone https://github.com/erycson/Elfo
@@ -121,6 +145,8 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 The C test programs are compiled with Zig (`python -m pip install ziglang`, then `fixtures\build.ps1`). Tests that need Alpine binaries are skipped until you download them with the `fetch` scripts in `fixtures\`.
+
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) and versions follow [SemVer](https://semver.org/); `scripts\release.ps1` makes a version and publishes it.
 
 ## License
 
