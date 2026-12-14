@@ -85,7 +85,7 @@ BENCHES = [
               "pt": ("500 processos novos", "fork e exec de /bin/true"),
               "es": ("500 procesos nuevos", "fork y exec de /bin/true"),
               "zh": ("500 个新进程", "对 /bin/true 做 fork 和 exec")},
-     "rows": [("Elfo", 1.29, "1.29 s"), ("Docker", 0.13, "0.13 s")]},
+     "rows": [("Elfo", 0.95, "0.95 s"), ("Docker", 0.12, "0.12 s")]},
     {"text": {"en": ("Create 2,000 small files", "in a volume"),
               "pt": ("Criar 2 mil arquivos pequenos", "num volume"),
               "es": ("Crear 2.000 archivos pequeños", "en un volumen"),

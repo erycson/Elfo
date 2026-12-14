@@ -7,11 +7,12 @@ use crate::exec::Program;
 use crate::image::Image;
 use crate::procfs;
 use crate::stack::{self, AT_BASE, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM};
-use crate::{elf_image, files, fsemu, mm, process, rewrite, signals, threads, trace, veh};
+use crate::{elf_image, exec, files, fsemu, mm, process, rewrite, signals, threads, trace, veh};
 use std::convert::Infallible;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 const PAGE_SIZE: u64 = 4096;
 
@@ -290,7 +291,7 @@ fn part_final(program: Program) -> Result<Infallible, String> {
         crate::tree::enable_init();
     }
     veh::install();
-    let (entry, sp) = install(program)?;
+    let (entry, sp) = install(program, Vec::new())?;
     crate::status::mark_up();
     crate::health::start();
     // SAFETY: entry and sp belong to the freshly mapped image and stack; the VEH is already installed.
@@ -301,12 +302,23 @@ fn part_final(program: Program) -> Result<Infallible, String> {
 pub fn replace(p: Program) -> ! {
     mm::flush_shared();
     files::close_in_exec();
-    veh::clear_sites();
-    elf_image::release();
+    // What the new program loads and is already in memory can stay: its code is rewritten.
+    let mut wanted = vec![&p.data];
+    wanted.extend(p.interp.iter().map(|(_, data, _)| data));
+    let mut loaded = std::mem::take(&mut *LOADED.lock().expect("loaded images"));
+    loaded.retain(|l| wanted.iter().any(|w| Arc::ptr_eq(w, &l.data)));
+    let names: Vec<u64> = loaded.iter().map(Loaded::name).collect();
     stack::release();
     fsemu::set_base(0);
     signals::no_exec();
-    match mm::reset().and_then(|()| install(p)) {
+    let installed = mm::reset(&names).and_then(|kept| {
+        loaded.retain(|l| kept.contains(&l.name()));
+        let ranges: Vec<(u64, u64)> = loaded.iter().flat_map(|l| l.ranges.clone()).collect();
+        veh::keep_sites(&ranges);
+        elf_image::release(&ranges);
+        install(p, loaded)
+    });
+    match installed {
         // SAFETY: as in `run`.
         Ok((entry, sp)) => unsafe { enter(entry, sp) },
         Err(e) => {
@@ -316,26 +328,79 @@ pub fn replace(p: Program) -> ! {
     }
 }
 
+/// An image in memory, rewritten, that the next execve can take over.
+struct Loaded {
+    /// The file it was read from: the same bytes are the same allocation (`exec` keeps them).
+    data: Arc<Vec<u8>>,
+    base: u64,
+    /// The image and then its stubs.
+    ranges: Vec<(u64, u64)>,
+    /// The pages of its data.
+    writable: Vec<(u64, u64)>,
+}
+
+impl Loaded {
+    fn name(&self) -> u64 {
+        self.ranges[0].0
+    }
+}
+
+static LOADED: Mutex<Vec<Loaded>> = Mutex::new(Vec::new());
+
+/// Puts the image in memory, ready to run: the one already there, if `kept` has it, or a new
+/// one. Returns its base.
+fn map_image(elf: &Elf, data: &Arc<Vec<u8>>, kept: &mut Vec<Loaded>) -> Result<u64, String> {
+    let found = kept.iter().position(|l| Arc::ptr_eq(&l.data, data));
+    let loaded = match found {
+        Some(i) => {
+            let l = kept.swap_remove(i);
+            elf_image::refresh(elf, data, l.base, &l.writable)?;
+            elf_image::protect(elf, l.base)?;
+            l
+        }
+        None => {
+            let base = elf_image::load(elf, data)?;
+            let blocks = rewrite::block_count();
+            veh::add_sites(rewrite::rewrite(elf, base)?);
+            elf_image::protect(elf, base)?;
+            let mut ranges = vec![elf_image::extent(elf, base)];
+            ranges.extend(rewrite::blocks_from(blocks));
+            // A large file is not kept read, so no execve would find it again.
+            match elf_image::data_pages(elf, base) {
+                Some(writable) if data.len() <= exec::LARGEST_KEPT => {
+                    mm::watch(ranges.clone(), writable.clone());
+                    Loaded {
+                        data: data.clone(),
+                        base,
+                        ranges,
+                        writable,
+                    }
+                }
+                _ => return Ok(base),
+            }
+        }
+    };
+    let base = loaded.base;
+    LOADED.lock().expect("loaded images").push(loaded);
+    Ok(base)
+}
+
 fn read_interpreter(guest: &str) -> Result<(String, std::sync::Arc<Vec<u8>>, Elf), String> {
     crate::exec::startup_interpreter(guest)
         .map_err(|e| format!("interpreter {guest}: errno {}", -e))
 }
 
 /// Maps the image (and the interpreter), builds the stack and returns (entry, rsp).
-fn install(p: Program) -> Result<(u64, u64), String> {
+fn install(p: Program, mut kept: Vec<Loaded>) -> Result<(u64, u64), String> {
     let elf = &p.elf;
-    let base = elf_image::load(elf, &p.data)?;
-    veh::add_sites(rewrite::rewrite(elf, base)?);
-    elf_image::protect(elf, base)?;
+    let base = map_image(elf, &p.data, &mut kept)?;
     record_image(elf, base, &p.name);
     let main_entry = base + elf.entry;
 
     let (entry, interp_base) = match &p.interp {
         None => (main_entry, 0),
         Some((guest, data, elf)) => {
-            let base = elf_image::load(elf, data)?;
-            veh::add_sites(rewrite::rewrite(elf, base)?);
-            elf_image::protect(elf, base)?;
+            let base = map_image(elf, data, &mut kept)?;
             record_image(elf, base, guest);
             trace!("interpreter {guest} at 0x{base:x}");
             (base + elf.entry, base)

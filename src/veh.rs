@@ -44,9 +44,9 @@ pub fn remove_site(ip: u64) {
     SITES.write().expect("sites table poisoned").remove(ip);
 }
 
-/// execve: the old image's sites cease to exist.
-pub fn clear_sites() {
-    SITES.write().expect("sites table poisoned").clear();
+/// execve: the old program's sites cease to exist, except those of the images that stay.
+pub fn keep_sites(ranges: &[(u64, u64)]) {
+    SITES.write().expect("sites table poisoned").keep(ranges);
 }
 
 /// Installs the handler (once, before jumping into the guest).

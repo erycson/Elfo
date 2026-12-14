@@ -533,6 +533,18 @@ fn finish(t: &Tramp, at: u64) -> Vec<u8> {
     c
 }
 
+/// How many stub blocks there are: with `blocks_from`, what one image added.
+pub fn block_count() -> usize {
+    BLOCKS.read().map_or(0, |b| b.len())
+}
+
+/// The stub blocks made after the first `n`.
+pub fn blocks_from(n: usize) -> Vec<(u64, u64)> {
+    BLOCKS
+        .read()
+        .map_or_else(|_| Vec::new(), |b| b[n..].to_vec())
+}
+
 /// Rewrites the executable sections of an image loaded at `base` and returns the points.
 pub fn rewrite(elf: &Elf, base: u64) -> Result<Vec<Instruction>, String> {
     let mut found = Vec::new();

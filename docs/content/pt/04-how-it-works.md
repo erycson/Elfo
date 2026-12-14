@@ -85,6 +85,11 @@ Um acesso inválido (além do fim de um mapeamento de arquivo, a um intervalo n�
 
 - `fork`, `vfork` e `clone` usam `RtlCloneUserProcess`, o clone de processo nativo do NT, que fornece semântica de copy-on-write. O filho é um novo processo Windows.
 - `execve` substitui o programa dentro do mesmo processo Windows (`exec.rs`).
+- Uma imagem que o programa novo também carrega fica na memória: o mesmo programa, ou o mesmo
+  carregador dinâmico. O código dela já está reescrito, então só os dados são renovados a partir do
+  arquivo, e 500 `fork` + `exec` de um applet do busybox levam 0,95 s em vez de 1,29 s. Uma imagem
+  que o programa antigo desmapeou, sobrepôs ou tornou gravável onde fica o código é carregada de
+  novo (`loader.rs`).
 - O código de saída visto pelo pai é o valor de `exit` do convidado mascarado com `0xff`. A morte por sinal é reportada como 128 mais o número do sinal.
 - Uma tabela em uma seção compartilhada (`tree.rs`) registra pai, grupo de processos, sessão, estado de parada e sinais pendentes de toda a árvore de processos.
 - O estado compartilhado que precisa sobreviver ao `fork` (arquivos em RAM, IPC SysV, locks) fica em memória herdada no mesmo endereço.

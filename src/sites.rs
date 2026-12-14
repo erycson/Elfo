@@ -31,8 +31,10 @@ impl Sites {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
+    /// Keeps only the sites inside one of the ranges `[start, end)`.
+    pub fn keep(&mut self, ranges: &[(u64, u64)]) {
+        self.entries
+            .retain(|i| ranges.iter().any(|&(a, b)| (a..b).contains(&i.ip())));
     }
 
     pub fn get(&self, ip: u64) -> Option<&Instruction> {

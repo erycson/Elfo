@@ -63,7 +63,7 @@ One PC (Intel Core i9-13900K, 64 GB, Windows 11), same images, 1 CPU and 2 GiB p
 | MySQL: insert 300,000 rows | 1.92 s | 1.32 s |
 | PostgreSQL: pgbench transactions per second | 1,720 | 2,608 |
 | Redis: `SET` per second | 64,000 | 123,000 |
-| 500 new processes | 1.29 s | 0.13 s |
+| 500 new processes | 0.95 s | 0.12 s |
 | Create 2,000 small files in a volume | 0.36 s | 0.02 s |
 | Redis memory at rest | 56 MiB | 5.2 MiB |
 
