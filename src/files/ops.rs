@@ -7,6 +7,7 @@ use super::{
     Fd, RamEntry, Table, disk, io_errno, is_proc, ram_is_dir, ram_key, resolve, volume_of,
     volume_ro, with,
 };
+use crate::files::permissions;
 use crate::procfs;
 use crate::ram::RamNode;
 use crate::sys::errno::{
@@ -283,6 +284,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                     return Ok(());
                 }
                 let p = resolve(&t.root, g)?;
+                let _creation = permissions::Creation::start();
                 crate::hostfs::create_dir(&p).map_err(|e| io_errno(&e))?;
                 if mode != 0o755 {
                     disk::change_mode(&p, mode).map_err(|e| io_errno(&e))?;

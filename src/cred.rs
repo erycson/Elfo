@@ -231,10 +231,14 @@ fn search(g: &str) -> Result<(), i64> {
 }
 
 /// Open/create/truncate: permission on the file (or, if it is about to be created, on the folder).
-pub fn open(g: &str, flags: u64, exist: impl FnOnce() -> Option<Stat>) -> Result<(), i64> {
+pub fn open(g: &str, flags: u64, exist: impl Fn() -> Option<Stat>) -> Result<(), i64> {
     if root() {
         return Ok(());
     }
+    files::permissions::settled(|| may_open(g, flags, &exist))
+}
+
+fn may_open(g: &str, flags: u64, exist: &impl Fn() -> Option<Stat>) -> Result<(), i64> {
     search(g)?;
     const O_ACCMODE: u64 = 3;
     const O_TRUNC: u64 = 0o1000;
@@ -255,7 +259,7 @@ pub fn open(g: &str, flags: u64, exist: impl FnOnce() -> Option<Stat>) -> Result
                 Err(-EACCES)
             }
         }
-        None if flags & O_CREAT != 0 => folder(g),
+        None if flags & O_CREAT != 0 => may_write_folder(g),
         // Nothing to open: the open itself answers ENOENT.
         None => Ok(()),
     }
@@ -266,6 +270,10 @@ pub fn folder(g: &str) -> Result<(), i64> {
     if root() {
         return Ok(());
     }
+    files::permissions::settled(|| may_write_folder(g))
+}
+
+fn may_write_folder(g: &str) -> Result<(), i64> {
     search(g)?;
     match files::ops::stat_guest(parent(g)) {
         Ok(s) if !allow(&s, W | X) => Err(-EACCES),
@@ -278,7 +286,7 @@ pub fn folder(g: &str) -> Result<(), i64> {
 /// for the folder a volume is mounted on.
 pub fn create(g: &str) -> Result<(), i64> {
     if !root() {
-        search(g)?;
+        files::permissions::settled(|| search(g))?;
     }
     if files::ops::stat_at(0, g, false).is_ok() {
         return Err(-EEXIST);
@@ -308,6 +316,10 @@ pub fn change(g: &str, mode: bool, new_owner: Option<(u32, u32)>) -> Result<(), 
     if root() {
         return Ok(());
     }
+    files::permissions::settled(|| may_change(g, mode, new_owner))
+}
+
+fn may_change(g: &str, mode: bool, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
     search(g)?;
     let Ok(s) = files::ops::stat_guest(g) else {
         return Ok(());

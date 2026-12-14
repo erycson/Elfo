@@ -1,9 +1,12 @@
 // Virtual permissions: "create" sets modes and owners; "read" shows what persisted; "fork" checks
-// that a child sees (and sets) permissions of the tree.
+// that a child sees (and sets) permissions of the tree; "race" creates from two processes at once.
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -12,6 +15,43 @@ static void show(const char *p) {
     struct stat s;
     if (lstat(p, &s) < 0) { printf("%s=error\n", p); return; }
     printf("%s=%o %u %u\n", p, s.st_mode & 07777, s.st_uid, s.st_gid);
+}
+
+// Two processes of the same user create at once: what one just made is already theirs, never a
+// root folder or file that the other may not write (PostgreSQL's parallel workers depend on it).
+static int race(void) {
+    enum { N = 300 };
+    mkdir("/race", 0777);
+    chmod("/race", 0777);
+    if (setgid(1000) || setuid(999)) return 3;
+    _Atomic int *turn = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pid_t p = fork();
+    int me = p == 0, refused = 0;
+    char dir[64], sub[80], file[64];
+    for (int i = 0; i < N; i++) {
+        snprintf(dir, sizeof dir, "/race/d%d", i);
+        snprintf(sub, sizeof sub, "%s/%d", dir, me);
+        snprintf(file, sizeof file, "/race/f%d", i);
+        atomic_fetch_add(turn, 1);
+        while (atomic_load(turn) < 2 * i + 2) sched_yield();
+        if (mkdir(sub, 0700) < 0) {
+            mkdir(dir, 0700);
+            if (mkdir(sub, 0700) < 0 && errno != EEXIST) refused++;
+        }
+        if (me) {
+            close(open(file, O_CREAT | O_WRONLY, 0600));
+        } else {
+            int f;
+            while ((f = open(file, O_WRONLY)) < 0 && errno == ENOENT) sched_yield();
+            if (f < 0) refused++;
+            else close(f);
+        }
+    }
+    if (me) _exit(refused > 255 ? 255 : refused);
+    int st;
+    waitpid(p, &st, 0);
+    printf("refused=%d\n", refused + WEXITSTATUS(st));
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -48,6 +88,8 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "read")) {
         const char *l[] = {"/renamed", "/common", "/hard", "/exec", "/dir700", "/dir755", "/fifo", "/owner"};
         for (unsigned i = 0; i < sizeof l / sizeof *l; i++) show(l[i]);
+    } else if (!strcmp(argv[1], "race")) {
+        return race();
     } else if (!strcmp(argv[1], "fork")) {
         int fd = open("/f", O_CREAT | O_WRONLY, 0640);
         close(fd);

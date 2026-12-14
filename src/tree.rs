@@ -88,6 +88,8 @@ struct Table {
     history: [AtomicU64; HISTORY],
     /// Who holds the pending data of the volume caches.
     cache: crate::files::cache::Shared,
+    /// New names on disk whose owner and mode are being recorded: started and finished.
+    creations: [AtomicU32; 2],
     /// Host port behind each guest port (see `ports`), TCP then UDP; 0 is none. Untouched pages
     /// cost nothing.
     ports: [AtomicU16; PORTS],
@@ -101,6 +103,11 @@ static EVENT: AtomicUsize = AtomicUsize::new(0);
 static MY_VIRTUAL: AtomicU32 = AtomicU32::new(0);
 /// `--init`: pid 1 is the container's init and the program is its child (pid 2).
 static INIT: AtomicU32 = AtomicU32::new(0);
+
+/// The container's counters of creations started and finished; None before `start`.
+pub fn creations() -> Option<&'static [AtomicU32; 2]> {
+    table().map(|t| &t.creations)
+}
 
 /// One entry per port and protocol.
 pub const PORTS: usize = 2 << 16;

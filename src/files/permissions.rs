@@ -16,10 +16,13 @@
 
 use crate::hostfs::Open as OpenOptions;
 use crate::ram::common::{self, Vector};
+use crate::sys::errno::{EACCES, EPERM};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 pub const HAS_MODE: u32 = 1;
 pub const HAS_UID: u32 = 2;
@@ -94,6 +97,48 @@ fn put(r: Reg) {
         Err(i) => {
             table().insert(i, r).expect("shared memory");
         }
+    }
+}
+
+fn creations() -> &'static [AtomicU32; 2] {
+    static ALONE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    crate::tree::creations().unwrap_or(&ALONE)
+}
+
+/// Held from before a new name appears on disk until its owner and mode are in the table, so
+/// that others do not judge it by the defaults (see `settled`).
+pub struct Creation(());
+
+impl Creation {
+    pub fn start() -> Self {
+        creations()[0].fetch_add(1, SeqCst);
+        Creation(())
+    }
+}
+
+impl Drop for Creation {
+    fn drop(&mut self) {
+        creations()[1].fetch_add(1, SeqCst);
+    }
+}
+
+/// Runs a permission check. A refusal that may come from a name still being created is checked
+/// again: on Linux a name is born with its owner and mode.
+pub fn settled<T>(mut check: impl FnMut() -> Result<T, i64>) -> Result<T, i64> {
+    let [started, finished] = creations();
+    let since = Instant::now();
+    loop {
+        let before = finished.load(SeqCst);
+        let answer = check();
+        let refused = matches!(answer, Err(e) if e == -EACCES || e == -EPERM);
+        // The limit is for a process killed in the middle of a creation.
+        if !refused
+            || (started.load(SeqCst) == before && finished.load(SeqCst) == before)
+            || since.elapsed() >= Duration::from_millis(20)
+        {
+            return answer;
+        }
+        std::thread::yield_now();
     }
 }
 

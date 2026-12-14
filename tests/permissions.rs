@@ -71,3 +71,9 @@ fn a_missing_file_is_not_a_permission_error() {
     assert_eq!(run(&root, "missing"), "read=2\ncreate=13\nmkdir=17\n");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn what_another_process_just_created_is_already_its_users() {
+    let root = root_new("race");
+    assert_eq!(run(&root, "race"), "refused=0\n");
+}
