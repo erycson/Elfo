@@ -139,6 +139,8 @@ pub struct Manifest {
     pub read_only: bool,
     /// `tty`: the guest sees a terminal on descriptors 0, 1 and 2.
     pub tty: bool,
+    /// `x-elfo-gui` (`--gui`): graphical programs open windows on the Windows desktop.
+    pub gui: bool,
     pub build: Option<Build>,
     pub profiles: Vec<String>,
     /// `scale` or `deploy.replicas` (None: one).
@@ -1840,6 +1842,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                     ));
                 }
             }
+            "x-elfo-gui" => r.gui = boolean(scalar(v, k)?)?,
             "x-elfo-sig-proxy" => {
                 if !boolean(scalar(v, k)?)? {
                     r.limits.set("sig_proxy", "0");

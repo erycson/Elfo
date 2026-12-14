@@ -1,0 +1,897 @@
+//! The window server, in the parent process (outside the AppContainer): one Win32 window per
+//! Wayland window, painted from the section the compositor writes. All windows belong to one
+//! thread; input is sent back as fixed-size records through a pipe.
+
+use super::*;
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::windows::io::AsRawHandle;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BLACK_BRUSH, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FillRect, GetStockObject,
+    InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_CAPITAL, VK_CONTROL, VK_LMENU, VK_LWIN, VK_RMENU, VK_RWIN, VK_SHIFT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// Sent to the control window with a `&Command` in `lparam`.
+const WM_COMMAND_GUI: u32 = WM_APP + 1;
+
+enum Command<'a> {
+    Buffer {
+        id: u32,
+        size: (u32, u32),
+        flags: u32,
+        parent: u32,
+        at: (i32, i32),
+        title: &'a str,
+        section: HANDLE,
+    },
+    Title(u32, &'a str),
+    Destroy(u32),
+    Action(u32, u32),
+}
+
+struct Window {
+    hwnd: usize,
+    dc: usize,
+    bitmap: usize,
+    size: (u32, u32),
+    flags: u32,
+    /// Window style and place before going full screen.
+    restore: Option<(u32, [i32; 4])>,
+}
+
+#[derive(Default)]
+struct State {
+    windows: HashMap<u32, Window>,
+    ids: HashMap<usize, u32>,
+    /// Window under the mouse.
+    inside: Option<u32>,
+    buttons: u32,
+    modifiers: (u32, u32),
+}
+
+struct Server {
+    control: usize,
+    events: Sender<[u8; EVENT_SIZE]>,
+    keymap: String,
+    altgr: bool,
+}
+
+static SERVER: OnceLock<Server> = OnceLock::new();
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Where the event writer sends: the pipe of the compositor now running.
+static PIPE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(State::default))
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn emit(kind: u32, window: u32, a: i32, b: i32, c: u32) {
+    let Some(server) = SERVER.get() else {
+        return;
+    };
+    let mut record = [0u8; EVENT_SIZE];
+    for (k, v) in [kind, window, a as u32, b as u32, c, 0].iter().enumerate() {
+        record[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let _ = server.events.send(record);
+}
+
+fn start_server() -> Option<&'static Server> {
+    if let Some(s) = SERVER.get() {
+        return Some(s);
+    }
+    let (ready, control) = channel();
+    std::thread::spawn(move || ui_thread(ready));
+    let control: (usize, String, bool) = control.recv().ok()?;
+    let (events, queue) = channel::<[u8; EVENT_SIZE]>();
+    // A thread of its own: a compositor that is slow to read must not stop the windows.
+    std::thread::spawn(move || {
+        for record in queue {
+            if let Some(pipe) = PIPE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                let _ = pipe.write_all(&record);
+            }
+        }
+    });
+    Some(SERVER.get_or_init(|| Server {
+        control: control.0,
+        events,
+        keymap: control.1,
+        altgr: control.2,
+    }))
+}
+
+fn ui_thread(ready: Sender<(usize, String, bool)>) {
+    // SAFETY: registration of two window classes and the message loop of this thread.
+    unsafe {
+        // One pixel of the program is one pixel of the screen.
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(std::ptr::null());
+        let mut class: WNDCLASSEXW = std::mem::zeroed();
+        class.cbSize = size_of::<WNDCLASSEXW>() as u32;
+        class.hInstance = instance;
+        class.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+        class.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        let name = wide("ElfoWindow");
+        class.lpfnWndProc = Some(window_proc);
+        class.lpszClassName = name.as_ptr();
+        RegisterClassExW(&class);
+        let control_name = wide("ElfoControl");
+        class.lpfnWndProc = Some(control_proc);
+        class.lpszClassName = control_name.as_ptr();
+        RegisterClassExW(&class);
+        let control = CreateWindowExW(
+            0,
+            control_name.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        let (keymap, altgr) = super::keymap::build();
+        if ready.send((control as usize, keymap, altgr)).is_err() {
+            return;
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn send(server: &Server, command: &Command<'_>) {
+    // SAFETY: SendMessage returns only after the UI thread is done with the borrowed command.
+    unsafe {
+        SendMessageW(
+            server.control as HWND,
+            WM_COMMAND_GUI,
+            0,
+            std::ptr::from_ref(command) as LPARAM,
+        )
+    };
+}
+
+/// One request of the compositor. `give` puts a handle of this process into the compositor's,
+/// returning its value there.
+pub fn request(
+    data: &[u8],
+    give: &dyn Fn(HANDLE) -> std::io::Result<HANDLE>,
+) -> std::io::Result<Vec<u8>> {
+    let bad = || std::io::Error::from_raw_os_error(87);
+    let (&code, data) = data.split_first().ok_or_else(bad)?;
+    let word = |k: usize| {
+        data.get(k * 4..k * 4 + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(bad)
+    };
+    let text = |k: usize| String::from_utf8_lossy(data.get(k * 4..).unwrap_or_default());
+    let server = start_server().ok_or_else(bad)?;
+    let mut reply = Vec::new();
+    match code {
+        OPEN => {
+            let (read, write) = crate::hostfs::pipe()?;
+            // The compositor reads without blocking, as the loader reads every pipe.
+            let mode = windows_sys::Win32::System::Pipes::PIPE_NOWAIT;
+            // SAFETY: the read end made above.
+            unsafe {
+                windows_sys::Win32::System::Pipes::SetNamedPipeHandleState(
+                    read.as_raw_handle() as HANDLE,
+                    &mode,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            let theirs = give(read.as_raw_handle() as HANDLE)?;
+            *PIPE.lock().unwrap_or_else(|e| e.into_inner()) = Some(write);
+            reply.extend_from_slice(&(theirs as usize as u64).to_le_bytes());
+            // SAFETY: no preconditions.
+            let screen = unsafe { [GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)] };
+            for v in screen {
+                reply.extend_from_slice(&(v.max(1) as u32).to_le_bytes());
+            }
+            reply.extend_from_slice(server.keymap.as_bytes());
+        }
+        BUFFER => {
+            let (id, w, h) = (word(0)?, word(1)?, word(2)?);
+            if w == 0 || h == 0 || w > 16384 || h > 16384 {
+                return Err(bad());
+            }
+            // SAFETY: a paging-file section of the size of the window.
+            let section = unsafe {
+                CreateFileMappingW(
+                    -1isize as HANDLE,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    w * h * 4,
+                    std::ptr::null(),
+                )
+            };
+            if section.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let theirs = give(section);
+            if let Ok(theirs) = &theirs {
+                send(
+                    server,
+                    &Command::Buffer {
+                        id,
+                        size: (w, h),
+                        flags: word(3)?,
+                        parent: word(4)?,
+                        at: (word(5)? as i32, word(6)? as i32),
+                        title: &text(7),
+                        section,
+                    },
+                );
+                reply.extend_from_slice(&(*theirs as usize as u64).to_le_bytes());
+            }
+            // SAFETY: the bitmap and the compositor keep the section alive.
+            unsafe { CloseHandle(section) };
+            theirs?;
+        }
+        PRESENT => {
+            let id = word(0)?;
+            let (x, y) = (word(1)? as i32, word(2)? as i32);
+            let area = RECT {
+                left: x,
+                top: y,
+                right: x.saturating_add(word(3)? as i32),
+                bottom: y.saturating_add(word(4)? as i32),
+            };
+            if let Some(hwnd) = state(|s| s.windows.get(&id).map(|w| w.hwnd)) {
+                // SAFETY: a window handle; invalid ones are refused by the system.
+                unsafe { InvalidateRect(hwnd as HWND, &area, 0) };
+            }
+        }
+        TITLE => send(server, &Command::Title(word(0)?, &text(1))),
+        DESTROY => send(server, &Command::Destroy(word(0)?)),
+        ACTION => send(server, &Command::Action(word(0)?, word(1)?)),
+        _ => return Err(bad()),
+    }
+    Ok(reply)
+}
+
+/// Window style of a set of `BUFFER` flags.
+fn style(flags: u32) -> (u32, u32) {
+    if flags & POPUP != 0 {
+        (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+    } else if flags & BORDERLESS != 0 {
+        (WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU, WS_EX_APPWINDOW)
+    } else {
+        (WS_OVERLAPPEDWINDOW, WS_EX_APPWINDOW)
+    }
+}
+
+/// Outer size of a window whose client area is `size`.
+fn outer(hwnd: HWND, flags: u32, size: (u32, u32)) -> (i32, i32) {
+    let (style, extended) = style(flags);
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: size.0 as i32,
+        bottom: size.1 as i32,
+    };
+    // SAFETY: valid rectangle; the window may be null (then the system DPI is used).
+    unsafe {
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+        windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
+            &mut r,
+            style,
+            0,
+            extended,
+            if dpi == 0 { 96 } else { dpi },
+        );
+    }
+    (r.right - r.left, r.bottom - r.top)
+}
+
+fn client_size(hwnd: HWND) -> (u32, u32) {
+    // SAFETY: valid out pointer.
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut r);
+        ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
+    }
+}
+
+/// Runs a command on the UI thread.
+fn run(command: &Command<'_>) {
+    match *command {
+        Command::Buffer {
+            id,
+            size,
+            flags,
+            parent,
+            at,
+            title,
+            section,
+        } => buffer(id, size, flags, parent, at, title, section),
+        Command::Title(id, title) => {
+            if let Some(hwnd) = state(|s| s.windows.get(&id).map(|w| w.hwnd)) {
+                // SAFETY: a window of this thread.
+                unsafe { SetWindowTextW(hwnd as HWND, wide(title).as_ptr()) };
+            }
+        }
+        Command::Destroy(id) => {
+            let window = state(|s| {
+                let w = s.windows.remove(&id)?;
+                s.ids.remove(&w.hwnd);
+                if s.inside == Some(id) {
+                    s.inside = None;
+                }
+                Some(w)
+            });
+            if let Some(w) = window {
+                // SAFETY: objects of this window, used by nothing else.
+                unsafe {
+                    DestroyWindow(w.hwnd as HWND);
+                    DeleteDC(w.dc as _);
+                    DeleteObject(w.bitmap as _);
+                }
+            }
+        }
+        Command::Action(id, action) => act(id, action),
+    }
+}
+
+fn buffer(
+    id: u32,
+    size: (u32, u32),
+    flags: u32,
+    parent: u32,
+    at: (i32, i32),
+    title: &str,
+    section: HANDLE,
+) {
+    // SAFETY: a top-down 32-bit DIB over the section, which has w * h * 4 bytes.
+    let (dc, bitmap) = unsafe {
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = size_of_val(&info.bmiHeader) as u32;
+        info.bmiHeader.biWidth = size.0 as i32;
+        info.bmiHeader.biHeight = -(size.1 as i32);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(
+            std::ptr::null_mut(),
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            section,
+            0,
+        );
+        if bitmap.is_null() {
+            return;
+        }
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        SelectObject(dc, bitmap);
+        (dc as usize, bitmap as usize)
+    };
+    let existing = state(|s| {
+        let w = s.windows.get_mut(&id)?;
+        let old = (w.dc, w.bitmap);
+        (w.dc, w.bitmap, w.size) = (dc, bitmap, size);
+        Some((w.hwnd, old, w.flags))
+    });
+    if let Some((hwnd, old, flags)) = existing {
+        let hwnd = hwnd as HWND;
+        // SAFETY: the previous objects of this window.
+        unsafe {
+            DeleteDC(old.0 as _);
+            DeleteObject(old.1 as _);
+            // The program chose another size: the window follows, unless the user is holding it.
+            if client_size(hwnd) != size && IsZoomed(hwnd) == 0 && GetCapture() != hwnd {
+                let (w, h) = outer(hwnd, flags, size);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        return;
+    }
+    let owner = state(|s| s.windows.get(&parent).map(|w| w.hwnd)).unwrap_or(0) as HWND;
+    let popup = flags & POPUP != 0;
+    let (window_style, extended) = style(flags);
+    let (w, h) = outer(std::ptr::null_mut(), flags, size);
+    let (mut x, mut y) = (CW_USEDEFAULT, CW_USEDEFAULT);
+    // SAFETY: window creation on the UI thread.
+    let hwnd = unsafe {
+        if popup && !owner.is_null() {
+            let mut point = POINT { x: at.0, y: at.1 };
+            ClientToScreen(owner, &mut point);
+            (x, y) = (point.x, point.y);
+        } else if flags & BORDERLESS != 0 {
+            (x, y) = (
+                (GetSystemMetrics(SM_CXSCREEN) - w).max(0) / 2,
+                (GetSystemMetrics(SM_CYSCREEN) - h).max(0) / 2,
+            );
+        }
+        let class = wide("ElfoWindow");
+        let title = wide(title);
+        CreateWindowExW(
+            extended,
+            class.as_ptr(),
+            title.as_ptr(),
+            window_style,
+            x,
+            y,
+            w,
+            h,
+            if popup { owner } else { std::ptr::null_mut() },
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        )
+    };
+    // The frame of the monitor the window landed on may differ from the one assumed. Done
+    // before the window is known, so that the program is not told of a resize.
+    if client_size(hwnd) != size {
+        let (w, h) = outer(hwnd, flags, size);
+        // SAFETY: the window just made.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                w,
+                h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+    state(|s| {
+        s.ids.insert(hwnd as usize, id);
+        s.windows.insert(
+            id,
+            Window {
+                hwnd: hwnd as usize,
+                dc,
+                bitmap,
+                size,
+                flags,
+                restore: None,
+            },
+        );
+    });
+    // Tests run with their windows hidden.
+    if std::env::var_os("ELFO_GUI_HIDDEN").is_none() {
+        // SAFETY: the window just made.
+        unsafe {
+            ShowWindow(hwnd, if popup { SW_SHOWNOACTIVATE } else { SW_SHOW });
+            if !popup {
+                SetForegroundWindow(hwnd);
+            }
+        }
+    } else if !popup {
+        emit(E_FOCUS, id, 1, 0, 0);
+    }
+}
+
+fn act(id: u32, action: u32) {
+    let Some((hwnd, flags, restore)) =
+        state(|s| s.windows.get(&id).map(|w| (w.hwnd, w.flags, w.restore)))
+    else {
+        return;
+    };
+    let hwnd = hwnd as HWND;
+    // SAFETY: a window of this thread.
+    unsafe {
+        match action {
+            MINIMIZE => {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            MAXIMIZE => {
+                ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            FULLSCREEN if restore.is_none() => {
+                let mut r: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut r);
+                let previous = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                state(|s| {
+                    if let Some(w) = s.windows.get_mut(&id) {
+                        w.restore = Some((
+                            previous,
+                            [r.left, r.top, r.right - r.left, r.bottom - r.top],
+                        ));
+                    }
+                });
+                SetWindowLongW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as i32);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    GetSystemMetrics(SM_CXSCREEN),
+                    GetSystemMetrics(SM_CYSCREEN),
+                    SWP_FRAMECHANGED,
+                );
+            }
+            RESTORE => {
+                if let Some((previous, [x, y, w, h])) = restore {
+                    state(|s| {
+                        if let Some(w) = s.windows.get_mut(&id) {
+                            w.restore = None;
+                        }
+                    });
+                    SetWindowLongW(hwnd, GWL_STYLE, previous as i32);
+                    SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_FRAMECHANGED);
+                } else if IsZoomed(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+            }
+            MOVE => drag(hwnd, HTCAPTION),
+            a if a >= RESIZE && flags & POPUP == 0 => {
+                // xdg_toplevel edges: top 1, bottom 2, left 4, right 8.
+                let code = match a - RESIZE {
+                    1 => HTTOP,
+                    2 => HTBOTTOM,
+                    4 => HTLEFT,
+                    5 => HTTOPLEFT,
+                    6 => HTBOTTOMLEFT,
+                    8 => HTRIGHT,
+                    9 => HTTOPRIGHT,
+                    10 => HTBOTTOMRIGHT,
+                    _ => return,
+                };
+                drag(hwnd, code);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Lets Windows move or resize the window, as if its frame had been grabbed.
+fn drag(hwnd: HWND, part: u32) {
+    let held = state(|s| std::mem::take(&mut s.buttons));
+    // SAFETY: a window of this thread.
+    unsafe {
+        ReleaseCapture();
+        PostMessageW(hwnd, WM_NCLBUTTONDOWN, part as WPARAM, 0);
+    }
+    // The modal loop eats the release: the program gets it now.
+    if held & 1 != 0
+        && let Some(id) = state(|s| s.ids.get(&(hwnd as usize)).copied())
+    {
+        emit(E_BUTTON, id, 0x110, 0, 0);
+    }
+}
+
+unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_COMMAND_GUI {
+        // SAFETY: `send` passes a command it keeps alive until this returns.
+        run(unsafe { &*(l as *const Command<'_>) });
+        return 0;
+    }
+    // SAFETY: the default handling.
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+fn key_down(vk: u16) -> bool {
+    // SAFETY: no preconditions.
+    unsafe { GetKeyState(i32::from(vk)) < 0 }
+}
+
+/// XKB modifier masks: (held, locked).
+fn modifiers() -> (u32, u32) {
+    let altgr = SERVER.get().is_some_and(|s| s.altgr) && key_down(VK_RMENU);
+    let mut held = 0;
+    if key_down(VK_SHIFT) {
+        held |= 1;
+    }
+    if altgr {
+        held |= 128;
+    } else {
+        if key_down(VK_CONTROL) {
+            held |= 4;
+        }
+        if key_down(VK_LMENU) || key_down(VK_RMENU) {
+            held |= 8;
+        }
+    }
+    if key_down(VK_LWIN) || key_down(VK_RWIN) {
+        held |= 64;
+    }
+    // SAFETY: no preconditions.
+    let caps = unsafe { GetKeyState(i32::from(VK_CAPITAL)) } & 1 != 0;
+    (held, if caps { 2 } else { 0 })
+}
+
+fn send_modifiers(id: u32, always: bool) {
+    let now = modifiers();
+    if state(|s| std::mem::replace(&mut s.modifiers, now)) != now || always {
+        emit(E_MODIFIERS, id, now.0 as i32, now.1 as i32, 0);
+    }
+}
+
+/// evdev code of a key from its scancode.
+fn evdev(scan: u32, extended: bool) -> Option<u32> {
+    if !extended {
+        return match scan {
+            0x73 => Some(89),
+            0x7e => Some(121),
+            1..=0x58 => Some(scan),
+            _ => None,
+        };
+    }
+    Some(match scan {
+        0x1c => 96,
+        0x1d => 97,
+        0x35 => 98,
+        0x37 => 99,
+        0x38 => 100,
+        0x45 => 69,
+        0x47 => 102,
+        0x48 => 103,
+        0x49 => 104,
+        0x4b => 105,
+        0x4d => 106,
+        0x4f => 107,
+        0x50 => 108,
+        0x51 => 109,
+        0x52 => 110,
+        0x53 => 111,
+        0x5b => 125,
+        0x5c => 126,
+        0x5d => 127,
+        _ => return None,
+    })
+}
+
+/// The position in an `lparam` of a mouse message.
+fn position(l: LPARAM) -> (i32, i32) {
+    (
+        i32::from(l as u16 as i16),
+        i32::from((l >> 16) as u16 as i16),
+    )
+}
+
+/// Closes the menus when something else is clicked.
+fn dismiss_popups(clicked: u32) {
+    let popups: Vec<u32> = state(|s| {
+        if s.windows
+            .get(&clicked)
+            .is_some_and(|w| w.flags & POPUP != 0)
+        {
+            return Vec::new();
+        }
+        s.windows
+            .iter()
+            .filter(|(_, w)| w.flags & POPUP != 0)
+            .map(|(&id, _)| id)
+            .collect()
+    });
+    for id in popups {
+        emit(E_POPUP_DONE, id, 0, 0, 0);
+    }
+}
+
+fn configure(id: u32, hwnd: HWND) {
+    let size = client_size(hwnd);
+    // SAFETY: a window of this thread.
+    let maximized = unsafe { IsZoomed(hwnd) } != 0;
+    let known = state(|s| {
+        s.windows
+            .get(&id)
+            .map(|w| (w.size, w.restore.is_some(), w.flags))
+    });
+    let Some((current, full, flags)) = known else {
+        return;
+    };
+    if size.0 == 0 || size.1 == 0 || size == current || flags & POPUP != 0 {
+        return;
+    }
+    let states = if maximized { MAXIMIZED } else { 0 } | if full { FULL } else { 0 };
+    emit(E_CONFIGURE, id, size.0 as i32, size.1 as i32, states);
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let Some(id) = state(|s| s.ids.get(&(hwnd as usize)).copied()) else {
+        // SAFETY: the default handling.
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    };
+    let button = match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => Some((0x110, 1)),
+        WM_RBUTTONDOWN | WM_RBUTTONUP => Some((0x111, 2)),
+        WM_MBUTTONDOWN | WM_MBUTTONUP => Some((0x112, 4)),
+        _ => None,
+    };
+    if let Some((code, bit)) = button {
+        let pressed = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+        if pressed {
+            dismiss_popups(id);
+        }
+        let held = state(|s| {
+            s.buttons = if pressed {
+                s.buttons | bit
+            } else {
+                s.buttons & !bit
+            };
+            s.buttons
+        });
+        // SAFETY: keeps the release of a drag that leaves the window.
+        unsafe {
+            if pressed {
+                SetCapture(hwnd);
+            } else if held == 0 {
+                ReleaseCapture();
+            }
+        }
+        send_modifiers(id, false);
+        emit(E_BUTTON, id, code, i32::from(pressed), 0);
+        return 0;
+    }
+    match msg {
+        WM_MOUSEMOVE => {
+            let (x, y) = position(l);
+            if state(|s| s.inside.replace(id)) != Some(id) {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: valid structure.
+                unsafe { TrackMouseEvent(&mut track) };
+                emit(E_ENTER, id, x, y, 0);
+            }
+            emit(E_MOTION, id, x, y, 0);
+            0
+        }
+        // WM_MOUSELEAVE
+        0x02a3 => {
+            state(|s| {
+                if s.inside == Some(id) {
+                    s.inside = None;
+                }
+            });
+            emit(E_LEAVE, id, 0, 0, 0);
+            0
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let notches = i32::from((w >> 16) as u16 as i16);
+            // Wayland scrolls down with positive values: the opposite of Windows, vertically.
+            let (axis, sign) = if msg == WM_MOUSEWHEEL {
+                (0, -1)
+            } else {
+                (1, 1)
+            };
+            emit(E_AXIS, id, axis, sign * notches * 10 * 256 / 120, 0);
+            0
+        }
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let scan = (l >> 16) as u32 & 0xff;
+            let extended = l & (1 << 24) != 0;
+            // Repeats are the program's job.
+            let repeat = pressed && l & (1 << 30) != 0;
+            if let Some(code) = evdev(scan, extended)
+                && !repeat
+            {
+                send_modifiers(id, false);
+                emit(E_KEY, id, code as i32, i32::from(pressed), 0);
+                send_modifiers(id, false);
+            }
+            // Alt+F4 stays Windows'; other Alt keys do not open the window menu.
+            // SAFETY: the default handling.
+            if matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP) && scan == 0x3e {
+                return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+            }
+            0
+        }
+        WM_SETFOCUS => {
+            emit(E_FOCUS, id, 1, 0, 0);
+            send_modifiers(id, true);
+            0
+        }
+        WM_KILLFOCUS => {
+            emit(E_FOCUS, id, 0, 0, 0);
+            dismiss_popups(0);
+            0
+        }
+        WM_MOUSEACTIVATE if state(|s| s.windows.get(&id).is_some_and(|w| w.flags & POPUP != 0)) => {
+            MA_NOACTIVATE as LRESULT
+        }
+        WM_SIZE => {
+            if w as u32 != SIZE_MINIMIZED {
+                configure(id, hwnd);
+            }
+            0
+        }
+        WM_CLOSE => {
+            emit(E_CLOSE, id, 0, 0, 0);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let surface = state(|s| s.windows.get(&id).map(|w| (w.dc, w.size)));
+            // SAFETY: painting a window of this thread from its own memory DC.
+            unsafe {
+                let mut paint: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(hwnd, &mut paint);
+                if let Some((source, size)) = surface {
+                    let (width, height) = (size.0 as i32, size.1 as i32);
+                    let area = paint.rcPaint;
+                    BitBlt(
+                        dc,
+                        area.left,
+                        area.top,
+                        area.right.min(width) - area.left,
+                        area.bottom.min(height) - area.top,
+                        source as _,
+                        area.left,
+                        area.top,
+                        SRCCOPY,
+                    );
+                    // Where the program has not caught up with the window.
+                    let black = GetStockObject(BLACK_BRUSH) as _;
+                    if area.right > width {
+                        let r = RECT {
+                            left: width,
+                            ..area
+                        };
+                        FillRect(dc, &r, black);
+                    }
+                    if area.bottom > height {
+                        let r = RECT {
+                            top: height,
+                            ..area
+                        };
+                        FillRect(dc, &r, black);
+                    }
+                }
+                EndPaint(hwnd, &paint);
+            }
+            0
+        }
+        // SAFETY: the default handling.
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scancodes_become_evdev_codes() {
+        assert_eq!(super::evdev(0x1e, false), Some(30));
+        assert_eq!(super::evdev(0x48, true), Some(103));
+        assert_eq!(super::evdev(0x38, true), Some(100));
+        assert_eq!(super::evdev(0, false), None);
+    }
+}

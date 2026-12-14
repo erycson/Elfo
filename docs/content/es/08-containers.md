@@ -33,7 +33,7 @@ Elfo no tiene daemon. El estado vive en archivos bajo `ELFO_HOME`:
 
 Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 
-- Asignadas a claves de Compose: `-d`, `--name`, `-e/--env`, `--env-file`, `-p/--publish`, `--expose`, `-v/--volume`, `--mount`, `--tmpfs`, `--network/--net`, `--network-alias`, `-h/--hostname`, `--domainname`, `-u/--user`, `-w/--workdir`, `--entrypoint`, `--restart`, `--health-*`, `--no-healthcheck`, `-m/--memory`, `--pids-limit`, `--add-host`, `--dns*`, `-l/--label`, `--label-file`, `--stop-signal`, `--stop-timeout`, `--read-only`, `--privileged`, `--init`.
+- Asignadas a claves de Compose: `-d`, `--name`, `-e/--env`, `--env-file`, `-p/--publish`, `--expose`, `-v/--volume`, `--mount`, `--tmpfs`, `--network/--net`, `--network-alias`, `-h/--hostname`, `--domainname`, `-u/--user`, `-w/--workdir`, `--entrypoint`, `--restart`, `--health-*`, `--no-healthcheck`, `-m/--memory`, `--pids-limit`, `--add-host`, `--dns*`, `-l/--label`, `--label-file`, `--stop-signal`, `--stop-timeout`, `--read-only`, `--privileged`, `--init`, `--gui`.
 - Implementadas o validadas como en Docker (véase "Opciones de seguridad, espacios de nombres y dispositivos" más abajo): `--cap-add/--cap-drop`, `--security-opt`, `--group-add`, `--sysctl`, `--init`, `--ip/--ip6/--link-local-ip/--mac-address`, `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation`, `--device`, `--device-cgroup-rule`, `--gpus`, `--storage-opt`, `--annotation`, `--volume-driver`, `--platform`, `--sig-proxy`.
 - Aceptadas sin efecto: `--disable-content-trust`; el valor de `-a`/`--attach` se ignora. `--pull` (`missing` por defecto, `always`, `never`) decide si la imagen se descarga antes, `--cidfile` escribe el id del contenedor en un archivo, `--log-driver` y `--log-opt` se asignan a `logging` (`max-size`, `max-file`; `none` no guarda log) y `--detach-keys` se valida.
 - Una opción desconocida se detiene con `unknown option: X (see `elfo run --help`)`.
@@ -92,6 +92,20 @@ Elfo no tiene kernel, así que cada opción de abajo se simula dentro del loader
 | `--annotation`, `--volume-driver`, `--platform` | Las anotaciones se guardan y las muestra `inspect`. Solo existe el controlador de volúmenes `local`. La plataforma debe ser `linux/amd64`. |
 | `--sig-proxy` | Con `start -a` y `attach`, Ctrl+C llega al contenedor como `SIGINT` y el comando sigue esperando. Con `--sig-proxy=false` el comando se desacopla y sale con 130, dejando el contenedor en ejecución. |
 | `use_api_socket` | Advierte: Elfo no tiene un socket de la API de Docker que entregar. |
+
+## Programas gráficos
+
+`run --gui` (clave de Compose `x-elfo-gui: true`) muestra las ventanas de programas Linux como ventanas de Windows. No hay VNC, ni servidor X, ni nada que instalar: el contenedor recibe su propio compositor Wayland, con `WAYLAND_DISPLAY` y `XDG_RUNTIME_DIR` ya definidos (también en `exec`).
+
+```powershell
+elfo run --gui mi-imagen mi-programa-wayland
+```
+
+- Cada ventana del programa, y cada popup, es una ventana de Windows, con la barra de título de Windows. Funcionan el ratón, la rueda, el teclado (con la distribución de Windows, incluido AltGr), redimensionar, maximizar y cerrar.
+- El compositor se ejecuta dentro del sandbox; al proceso dueño de las ventanas solo llegan los píxeles terminados, por memoria compartida. Necesita el sandbox (con `ELFO_SANDBOX=0` no hay ventanas).
+- Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (puntero y teclado), `wl_output`, `xdg_wm_base`, `xdg-decoration`. `wl_data_device_manager` se acepta y todavía no hace nada.
+- No soportado: programas que solo hablan X11, renderizado por GPU (se dibuja por software, en memoria compartida), sonido y portapapeles.
+- Hasta ahora se probó con el programa de prueba del propio Elfo (`fixtures/musl/wayland.c`), todavía no con toolkits como GTK o Qt.
 
 ## Opciones globales de Compose
 

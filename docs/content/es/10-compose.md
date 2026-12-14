@@ -41,6 +41,7 @@ Los recursos se nombran como en Docker: contenedores `<project>-<service>-<n>`, 
 | --- | --- | --- |
 | `cache` | Volumen bind en forma larga | Caché de escritura diferida; consulta [Almacenamiento](storage.md#la-extension-de-cache) |
 | `x-elfo-index`, `x-elfo-project` | Servicio (interna) | Índice de red y proyecto, definidos por `run` y Compose |
+| `x-elfo-gui` | Servicio | Ventanas para programas gráficos; véase [Contenedores](containers.md#programas-graficos) |
 | `x-elfo-warnings` | Servicio (interna) | Transporta las advertencias de `run` |
 
 Las demás claves `x-*` se ignoran.

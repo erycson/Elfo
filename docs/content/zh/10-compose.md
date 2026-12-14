@@ -41,6 +41,7 @@ elfo compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-dire
 | --- | --- | --- |
 | `cache` | 长格式 bind 卷 | 回写缓存；参见[存储](storage.md) |
 | `x-elfo-index`、`x-elfo-project` | 服务（内部） | 网络索引和项目，由 `run` 和 Compose 设置 |
+| `x-elfo-gui` | 服务 | 为图形程序提供窗口；见[容器](containers.md) |
 | `x-elfo-warnings` | 服务（内部） | 携带来自 `run` 的警告 |
 
 其他 `x-*` 键会被忽略。

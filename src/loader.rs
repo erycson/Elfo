@@ -243,6 +243,17 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     if !hostname.is_empty() && !env.iter().any(|(k, _)| k == "HOSTNAME") {
         env.push(("HOSTNAME".into(), hostname));
     }
+    if m.gui {
+        crate::limits::put("gui", "1");
+        for (name, value) in [
+            ("XDG_RUNTIME_DIR", crate::gui::RUNTIME_DIR),
+            ("WAYLAND_DISPLAY", crate::gui::DISPLAY),
+        ] {
+            if !env.iter().any(|(k, _)| k == name) {
+                env.push((name.into(), value.into()));
+            }
+        }
+    }
     let envp = guest_environment(env.into_iter());
     let mut argv = m.argv(extra);
     let path = find_program(&argv[0], &envp)?;
@@ -292,6 +303,10 @@ fn part_final(program: Program) -> Result<Infallible, String> {
         crate::tree::enable_init();
     }
     veh::install();
+    // Before the program's image: the compositor is a fork and has no use for a copy of it.
+    if crate::limits::get("gui").is_some() {
+        crate::gui::start();
+    }
     let (entry, sp) = install(program, Vec::new())?;
     crate::status::mark_up();
     crate::health::start();

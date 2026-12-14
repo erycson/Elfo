@@ -54,6 +54,7 @@ const OP_CANONICAL: u8 = 11;
 const OP_INFO: u8 = 12;
 const OP_NEW_CHANNEL: u8 = 13;
 const OP_SOCKET: u8 = 14;
+const OP_GUI: u8 = 15;
 
 // ───────────────────────────── guest side ─────────────────────────────
 
@@ -216,6 +217,15 @@ pub fn socket_outside(at: &[u8], udp: bool, v6only: bool) -> io::Result<usize> {
     }
     let r = call(&m)?;
     Ok(Reader::new(&r).u64() as usize)
+}
+
+/// A request of the compositor to the window server (see [`crate::gui::host`]).
+pub fn gui(request: &[u8]) -> io::Result<Vec<u8>> {
+    let mut m = Msg::new(OP_GUI);
+    for &b in request {
+        m.u8(b);
+    }
+    call(&m)
 }
 
 /// Like `OpenOptions` (with the Windows part), but opened by the broker when needed.
@@ -1360,6 +1370,10 @@ impl Broker {
                 // SAFETY: the guest has its own handle now; this one is ours to close.
                 unsafe { windows_sys::Win32::Networking::WinSock::closesocket(s) };
                 r.u64(h? as usize as u64);
+            }
+            OP_GUI => {
+                let give = |h: HANDLE| duplicate_for(h, target);
+                return crate::gui::host::request(q.get(1..).unwrap_or_default(), &give);
             }
             _ => return Err(io::Error::from_raw_os_error(ERROR_INVALID)),
         }

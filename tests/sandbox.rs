@@ -34,6 +34,22 @@ fn job_object_propagates_exit_code() {
     assert_eq!(out.status.code(), Some(7), "{}", describe(&out));
 }
 
+/// As in Docker, the end of the first process ends the others at once, output pipes and all.
+#[test]
+fn leftover_processes_end_with_the_first() {
+    let Some(bb) = busybox() else { return };
+    let start = std::time::Instant::now();
+    let script = "busybox sleep 30 & echo ok";
+    let out = run_loader(&bb, &["sh", "-c", script], &[("ELFO_SANDBOX", "1")]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ok\n",
+        "{}",
+        describe(&out)
+    );
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
 #[test]
 fn image_run_uses_appcontainer_by_default() {
     let bb = fixture("alpine/busybox");

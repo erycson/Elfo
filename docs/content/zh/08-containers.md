@@ -33,7 +33,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 
 每个 Docker 标志要么被映射，要么被接受但无效果，要么报错：
 
-- 映射到 Compose 键：`-d`、`--name`、`-e/--env`、`--env-file`、`-p/--publish`、`--expose`、`-v/--volume`、`--mount`、`--tmpfs`、`--network/--net`、`--network-alias`、`-h/--hostname`、`--domainname`、`-u/--user`、`-w/--workdir`、`--entrypoint`、`--restart`、`--health-*`、`--no-healthcheck`、`-m/--memory`、`--pids-limit`、`--add-host`、`--dns*`、`-l/--label`、`--label-file`、`--stop-signal`、`--stop-timeout`、`--read-only`、`--privileged`、`--init`。
+- 映射到 Compose 键：`-d`、`--name`、`-e/--env`、`--env-file`、`-p/--publish`、`--expose`、`-v/--volume`、`--mount`、`--tmpfs`、`--network/--net`、`--network-alias`、`-h/--hostname`、`--domainname`、`-u/--user`、`-w/--workdir`、`--entrypoint`、`--restart`、`--health-*`、`--no-healthcheck`、`-m/--memory`、`--pids-limit`、`--add-host`、`--dns*`、`-l/--label`、`--label-file`、`--stop-signal`、`--stop-timeout`、`--read-only`、`--privileged`、`--init`、`--gui`。
 - 与 Docker 一样实现或校验(见下文"安全、namespace 与设备选项"):`--cap-add/--cap-drop`、`--security-opt`、`--group-add`、`--sysctl`、`--init`、`--ip/--ip6/--link-local-ip/--mac-address`、`--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime`、`--isolation`、`--device`、`--device-cgroup-rule`、`--gpus`、`--storage-opt`、`--annotation`、`--volume-driver`、`--platform`、`--sig-proxy`。
 - 接受但无效果:`--disable-content-trust`;`-a`/`--attach` 的值会被忽略。`--pull`(默认 `missing`,另有 `always`、`never`)决定是否先下载镜像,`--cidfile` 把容器 id 写入文件,`--log-driver` 和 `--log-opt` 映射到 `logging`(`max-size`、`max-file`;`none` 不保留日志),`--detach-keys` 会被校验。
 - 未知标志会以 `unknown option: X (see `elfo run --help`)` 终止。
@@ -92,6 +92,20 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 | `--annotation`、`--volume-driver`、`--platform` | 注解会被保存并由 `inspect` 显示。只有 `local` 卷驱动。平台必须是 `linux/amd64`。 |
 | `--sig-proxy` | 使用 `start -a` 和 `attach` 时,Ctrl+C 会以 `SIGINT` 发送给容器,命令继续等待。使用 `--sig-proxy=false` 时,命令分离并以 130 退出,容器继续运行。 |
 | `use_api_socket` | 给出警告:Elfo 没有可交出的 Docker API socket。 |
+
+## 图形程序
+
+`run --gui`（Compose 键 `x-elfo-gui: true`）把 Linux 程序的窗口显示为 Windows 窗口。无需 VNC、X 服务器，也无需安装任何东西：容器自带一个 Wayland 合成器，`WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR` 已经设置好（`exec` 中同样如此）。
+
+```powershell
+elfo run --gui my-image my-wayland-program
+```
+
+- 程序的每个窗口和弹出窗口都是一个 Windows 窗口，带 Windows 标题栏。鼠标、滚轮、键盘（使用 Windows 键盘布局，包括 AltGr）、调整大小、最大化和关闭均可用。
+- 合成器运行在沙箱内；只有绘制好的像素通过共享内存到达拥有窗口的进程。需要沙箱（`ELFO_SANDBOX=0` 时没有窗口）。
+- 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`xdg_wm_base`、`xdg-decoration`。`wl_data_device_manager` 会被接受，但目前不做任何事。
+- 不支持：只支持 X11 的程序、GPU 渲染（绘制由软件在共享内存中完成）、声音和剪贴板。
+- 目前仅用 Elfo 自带的测试程序（`fixtures/musl/wayland.c`）测试过，尚未用 GTK 或 Qt 等工具包测试。
 
 ## Compose 全局选项
 

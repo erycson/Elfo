@@ -13,9 +13,9 @@ mod io;
 mod misc;
 mod proc;
 mod random;
-mod wait;
+pub(crate) mod wait;
 pub use proc::clock;
-mod network;
+pub(crate) mod network;
 
 use crate::trace;
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;

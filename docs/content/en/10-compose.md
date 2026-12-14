@@ -41,6 +41,7 @@ Resources are named like Docker: containers `<project>-<service>-<n>`, networks 
 | --- | --- | --- |
 | `cache` | Long-form bind volume | Write-back cache; see [Storage](storage.md#the-cache-extension) |
 | `x-elfo-index`, `x-elfo-project` | Service (internal) | Network index and project, set by `run` and Compose |
+| `x-elfo-gui` | Service | Windows for graphical programs; see [Containers](containers.md#graphical-programs) |
 | `x-elfo-warnings` | Service (internal) | Carries warnings from `run` |
 
 Other `x-*` keys are ignored.

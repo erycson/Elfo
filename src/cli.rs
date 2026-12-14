@@ -182,6 +182,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 | "--init"
                 | "--read-only"
                 | "--privileged"
+                | "--gui"
                 | "--no-healthcheck"
                 | "--oom-kill-disable"
                 | "--sig-proxy"
@@ -220,6 +221,9 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 }
                 "--read-only" => {
                     svc.insert("read_only".into(), json!(on));
+                }
+                "--gui" => {
+                    svc.insert("x-elfo-gui".into(), json!(on));
                 }
                 "--privileged" => {
                     svc.insert("privileged".into(), json!(on));

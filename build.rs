@@ -7,7 +7,8 @@ fn main() {
         // down at each exit, and the guest uses none of these unless it asks for what they do.
         // Not `ws2_32`: Winsock first loaded in a forked child does not work fully.
         for dll in [
-            "winhttp", "userenv", "iphlpapi", "combase", "psapi", "advapi32", "bcrypt",
+            "winhttp", "userenv", "iphlpapi", "combase", "psapi", "advapi32", "bcrypt", "user32",
+            "gdi32",
         ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
         }

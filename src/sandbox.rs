@@ -41,7 +41,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_AFFINITY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectCpuRateControlInformation,
-    JobObjectExtendedLimitInformation, OpenJobObjectW, SetInformationJobObject,
+    JobObjectExtendedLimitInformation, OpenJobObjectW, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_EXECUTE_WRITECOPY,
@@ -739,11 +739,14 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
                 crate::status::oom_killed()
             });
         }
+        let mut code = 1u32;
+        GetExitCodeProcess(pi.hProcess, &mut code);
+        // As in Docker, the end of the first process ends the others, at once: left running they
+        // would also hold the output pipes open.
+        TerminateJobObject(job, code);
         if let Some(id) = id {
             crate::layer::collect(id);
         }
-        let mut code = 1u32;
-        GetExitCodeProcess(pi.hProcess, &mut code);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         if let Some(t) = tee.take() {

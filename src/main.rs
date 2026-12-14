@@ -20,6 +20,7 @@ mod exec;
 mod files;
 mod fsemu;
 mod futex;
+mod gui;
 mod health;
 mod hostfs;
 mod image;
