@@ -86,6 +86,9 @@ struct Table {
     /// Pairs (real pid << 32 | virtual pid) of the processes that were born, indexed by the virtual
     /// pid: survives the slot, so the pid of an already dead child can still be translated.
     history: [AtomicU64; HISTORY],
+    /// Exit codes (real pid << 32 | code) of the processes that reported their end, indexed like
+    /// `history`: the parent is told before Windows finishes taking the process down.
+    ends: [AtomicU64; HISTORY],
     /// Who holds the pending data of the volume caches.
     cache: crate::files::cache::Shared,
     /// New names on disk whose owner and mode are being recorded: started and finished.
@@ -550,6 +553,22 @@ pub fn in_child(i: usize) {
     listen();
     // Signals that arrived before the event existed.
     receive();
+}
+
+/// Records the exit code for the parent. False when there is no table to record it in.
+pub fn ended(code: u32) -> bool {
+    let Some(t) = table() else { return false };
+    let v = MY_VIRTUAL.load(SeqCst) as usize;
+    let entry = u64::from(self_pid()) << 32 | u64::from(code);
+    t.ends[v % HISTORY].store(entry, SeqCst);
+    true
+}
+
+/// The exit code `pid` recorded in `ended`.
+pub fn exit_of(pid: u32) -> Option<u32> {
+    let t = table()?;
+    let e = t.ends[virt(pid) as usize % HISTORY].load(SeqCst);
+    ((e >> 32) as u32 == pid).then_some(e as u32)
 }
 
 /// On process exit.

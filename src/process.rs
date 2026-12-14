@@ -9,13 +9,14 @@ use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, EPERM, ERESTART}
 use crate::{futex, mem, signals, threads, trace, tree};
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, GENERIC_READ, GENERIC_WRITE,
     HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -25,9 +26,9 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Threading::{
-    ExitProcess, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess,
-    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, TerminateProcess, TlsAlloc,
-    WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, ExitProcess, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE,
+    OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, SetEvent,
+    TerminateProcess, TlsAlloc, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -76,10 +77,18 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// A child not reaped yet. `done` is the event it sets when nothing of it is left but Windows taking
+/// the process down, which costs as much as the rest of its life.
 struct Child {
     pid: u32,
     process: usize,
+    done: usize,
 }
+
+/// In a forked process, its parent's `done` event.
+static DONE: AtomicUsize = AtomicUsize::new(0);
+/// Processes already reaped that Windows is still taking down: they count in the Job limits.
+static DYING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 static CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 /// This process was born from a fork. It is not registered with CSRSS, so it exits through the NT.
@@ -230,6 +239,7 @@ fn clone_process(
     inherit_handles();
     let parent = std::process::id();
     let slot = tree::reserve();
+    let done = inheritable_event();
 
     let mut info = InfoClone {
         len: size_of::<InfoClone>() as u32,
@@ -239,18 +249,26 @@ fn clone_process(
         tid: 0,
         image: [0; 128],
     };
-    // SAFETY: `info` has the layout of RTL_USER_PROCESS_INFORMATION.
-    let st = unsafe {
-        RtlCloneUserProcess(
-            INHERIT_HANDLES,
-            ptr::null(),
-            ptr::null(),
-            ptr::null_mut(),
-            &mut info,
-        )
+    let mut run = || {
+        // SAFETY: `info` has the layout of RTL_USER_PROCESS_INFORMATION.
+        unsafe {
+            RtlCloneUserProcess(
+                INHERIT_HANDLES,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                &mut info,
+            )
+        }
     };
+    let mut st = run();
+    // The limit may be taken by a child that was reaped and is not gone yet.
+    if st < 0 && wait_dying() {
+        st = run();
+    }
     if st == STATUS_PROCESS_CLONED {
         CLONED.store(true, Ordering::Relaxed);
+        DONE.store(done as usize, Ordering::Relaxed);
         crate::hostfs::in_child(channel);
         fsemu::set_base(if flags & CLONE_SETTLS != 0 {
             tls
@@ -283,7 +301,14 @@ fn clone_process(
         // The parent's children are siblings of this process, not children.
         for f in children().drain(..) {
             // SAFETY: inherited copy of the handle, only for this process.
-            unsafe { CloseHandle(f.process as HANDLE) };
+            unsafe {
+                CloseHandle(f.process as HANDLE);
+                CloseHandle(f.done as HANDLE);
+            }
+        }
+        for h in dying().drain(..) {
+            // SAFETY: inherited copy.
+            unsafe { CloseHandle(h as HANDLE) };
         }
         if hidden.is_some() {
             return 0;
@@ -314,6 +339,8 @@ fn clone_process(
         if let Some(v) = slot {
             tree::give_up(v);
         }
+        // SAFETY: nobody else has the event.
+        unsafe { CloseHandle(done) };
         return -ENOMEM;
     }
     // Before the guest runs here again: the child must have taken over the inherited locks.
@@ -324,16 +351,19 @@ fn clone_process(
     unsafe { CloseHandle(info.thread) };
     if let Some(h) = hidden {
         *h = info.process;
+        // SAFETY: hidden processes are waited on through their handle.
+        unsafe { CloseHandle(done) };
         return info.pid as i64;
     }
     let child_virtual = match tree::virt(info.pid as u32) {
         0 => info.pid as u32,
         v => v,
     };
-    watch(info.process, info.pid as u32);
+    watch(info.process, done, info.pid as u32);
     children().push(Child {
         pid: info.pid as u32,
         process: info.process as usize,
+        done: done as usize,
     });
     if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
         // SAFETY: guest int.
@@ -342,14 +372,23 @@ fn clone_process(
     i64::from(child_virtual)
 }
 
-/// Raises SIGCHLD when the child ends.
-fn watch(process: HANDLE, pid: u32) {
+fn inheritable_event() -> HANDLE {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: anonymous manual-reset event, unsignaled.
+    unsafe { CreateEventW(&sa, 1, 0, ptr::null()) }
+}
+
+fn duplicate(h: HANDLE) -> Option<HANDLE> {
     let mut copy: HANDLE = ptr::null_mut();
-    // SAFETY: duplicates the handle so the thread has its own, independent of whoever reaps the child.
+    // SAFETY: duplicates a live handle of this process.
     let ok = unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
-            process,
+            h,
             GetCurrentProcess(),
             &mut copy,
             0,
@@ -357,19 +396,82 @@ fn watch(process: HANDLE, pid: u32) {
             DUPLICATE_SAME_ACCESS,
         )
     };
-    if ok == 0 {
-        return;
+    (ok != 0).then_some(copy)
+}
+
+fn signaled(h: usize) -> bool {
+    // SAFETY: event or process handle of this process.
+    unsafe { WaitForSingleObject(h as HANDLE, 0) == WAIT_OBJECT_0 }
+}
+
+/// The exit code of a child that ended: what it reported, or what Windows has when it was killed.
+fn exit_code(f: &Child) -> Option<u32> {
+    if signaled(f.done) {
+        return tree::exit_of(f.pid);
     }
-    let h = copy as usize;
+    if !signaled(f.process) {
+        return None;
+    }
+    let mut code = 0;
+    // SAFETY: terminated process.
+    unsafe { GetExitCodeProcess(f.process as HANDLE, &mut code) };
+    Some(code)
+}
+
+/// The child left the list: its handle is kept while Windows still counts the process.
+fn retire(f: Child) {
+    let mut list = dying();
+    list.push(f.process);
+    list.retain(|&h| {
+        let gone = signaled(h);
+        if gone {
+            // SAFETY: handle from the list, closed once.
+            unsafe { CloseHandle(h as HANDLE) };
+        }
+        !gone
+    });
+    // SAFETY: the child's event, not waited on once it left the list.
+    unsafe { CloseHandle(f.done as HANDLE) };
+}
+
+fn dying() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    DYING.lock().expect("dying mutex poisoned")
+}
+
+/// Waits for the reaped processes to be gone. False if there was none.
+fn wait_dying() -> bool {
+    let list = std::mem::take(&mut *dying());
+    for &h in &list {
+        // SAFETY: handle from the list, closed once.
+        unsafe {
+            WaitForSingleObject(h as HANDLE, INFINITE);
+            CloseHandle(h as HANDLE);
+        }
+    }
+    !list.is_empty()
+}
+
+/// Raises SIGCHLD when the child ends.
+fn watch(process: HANDLE, done: HANDLE, pid: u32) {
+    // The thread has its own handles, independent of whoever reaps the child.
+    let (Some(process), Some(done)) = (duplicate(process), duplicate(done)) else {
+        return;
+    };
+    let child = Child {
+        pid,
+        process: process as usize,
+        done: done as usize,
+    };
     let r = std::thread::Builder::new()
         .stack_size(64 << 10)
         .spawn(move || {
-            // SAFETY: handle exclusive to this thread.
-            let mut code = 0;
-            unsafe {
-                WaitForSingleObject(h as HANDLE, INFINITE);
-                GetExitCodeProcess(h as HANDLE, &mut code);
-                CloseHandle(h as HANDLE);
+            let both = [child.done as HANDLE, child.process as HANDLE];
+            // SAFETY: handles exclusive to this thread.
+            unsafe { WaitForMultipleObjects(2, both.as_ptr(), 0, INFINITE) };
+            let code = exit_code(&child).unwrap_or_default();
+            for h in both {
+                // SAFETY: closed once, here.
+                unsafe { CloseHandle(h) };
             }
             let (signal, output) = decode(code);
             let (como, value) = if signal != 0 {
@@ -384,8 +486,9 @@ fn watch(process: HANDLE, pid: u32) {
             crate::ram::scan();
             if signals::collect_alone() {
                 collect_finished();
-                threads::wake_all();
             }
+            // `wait4` with too many children to watch their events.
+            threads::wake_all();
             signals::send(info);
         });
     if r.is_err() {
@@ -395,15 +498,15 @@ fn watch(process: HANDLE, pid: u32) {
 
 /// Removes from the list, without counting them for anyone, the children that already ended.
 fn collect_finished() {
-    children().retain(|f| {
-        let h = f.process as HANDLE;
-        // SAFETY: process handle from the list; closed once, when it leaves it.
-        let left = unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0;
-        if left {
-            unsafe { CloseHandle(h) };
+    let mut list = children();
+    let mut i = 0;
+    while i < list.len() {
+        if signaled(list[i].done) || signaled(list[i].process) {
+            retire(list.remove(i));
+        } else {
+            i += 1;
         }
-        !left
-    });
+    }
 }
 
 /// Is `pid` a child that has not been reaped yet?
@@ -526,6 +629,13 @@ fn end(code: u32) -> ! {
     crate::sysv::end();
     // Shared writable mappings must go back to the file before exiting.
     crate::mm::flush_shared();
+    // A forked process tells its parent it ended before Windows takes it down, so what the parent
+    // could notice is released here. With other threads still running, the parent waits for Windows.
+    let tell = CLONED.load(Ordering::Relaxed) && threads::alone();
+    if tell {
+        crate::mm::release_disk_views();
+        crate::files::close_all();
+    }
     // Dockerfile `build`: whatever the RUN left in RAM becomes the next layer.
     if !CLONED.load(Ordering::Relaxed)
         && let Some(p) = std::env::var_os("ELFO_DUMP")
@@ -547,6 +657,10 @@ fn end(code: u32) -> ! {
     // SAFETY: ends the whole process; there is no state to preserve.
     unsafe {
         if CLONED.load(Ordering::Relaxed) {
+            let done = DONE.load(Ordering::Relaxed);
+            if tell && done != 0 && tree::ended(code) {
+                SetEvent(done as HANDLE);
+            }
             TerminateProcess(GetCurrentProcess(), code);
         }
         ExitProcess(code)
@@ -624,14 +738,13 @@ fn wait(serve: impl Fn(u32) -> bool, q: Wants) -> Result<Option<Collected>, i64>
             for &i in &candidates {
                 let h = list[i].process as HANDLE;
                 let pid = list[i].pid;
-                // SAFETY: process handle from the list.
-                if q.finished && unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 {
+                if q.finished
+                    && let Some(code) = exit_code(&list[i])
+                {
                     tree::receive();
-                    let collected = collect(pid, h);
+                    let collected = collect(pid, h, code);
                     if q.collect {
-                        list.remove(i);
-                        // SAFETY: nobody else uses the handle.
-                        unsafe { CloseHandle(h) };
+                        retire(list.remove(i));
                     }
                     return Ok(Some(collected));
                 }
@@ -646,9 +759,13 @@ fn wait(serve: impl Fn(u32) -> bool, q: Wants) -> Result<Option<Collected>, i64>
                     }));
                 }
             }
+            // Up to 31 children, both ways of ending fit in one wait.
+            let events = candidates.len() <= 31;
             candidates
                 .iter()
-                .map(|&i| list[i].process as HANDLE)
+                .flat_map(|&i| [events.then_some(list[i].done), Some(list[i].process)])
+                .flatten()
+                .map(|h| h as HANDLE)
                 .collect()
         };
         if q.nohang {
@@ -692,16 +809,14 @@ struct Collected {
     times: (u64, u64),
 }
 
-fn collect(pid: u32, h: HANDLE) -> Collected {
-    let mut raw = 0;
+fn collect(pid: u32, h: HANDLE, raw: u32) -> Collected {
     let zero = FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
     };
     let (mut c, mut s, mut k, mut u) = (zero, zero, zero, zero);
-    // SAFETY: terminated process handle and valid output pointers.
+    // SAFETY: process handle and valid output pointers.
     unsafe {
-        GetExitCodeProcess(h, &mut raw);
         GetProcessTimes(h, &mut c, &mut s, &mut k, &mut u);
     }
     let t = |f: FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);

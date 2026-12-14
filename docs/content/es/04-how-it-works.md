@@ -88,6 +88,7 @@ Un acceso no válido (más allá del final de un mapeo de archivo, a un rango no
 - El código de salida que ve el padre es el valor de `exit` del invitado enmascarado con `0xff`. La muerte por señal se informa como 128 más el número de la señal.
 - Una tabla en una sección compartida (`tree.rs`) registra el padre, el grupo de procesos, la sesión, el estado de detención y las señales pendientes de todo el árbol de procesos.
 - El estado compartido que debe sobrevivir a `fork` (archivos en RAM, IPC SysV, bloqueos) vive en memoria que se hereda en la misma dirección.
+- El hijo avisa al padre de que terminó en cuanto ya no retiene nada que el padre pueda notar (descriptores, bloqueos, vistas de archivos en disco), sin esperar a que Windows desmonte el proceso. Un hijo con otros hilos aún en ejecución es informado por Windows.
 
 ## Hilos
 

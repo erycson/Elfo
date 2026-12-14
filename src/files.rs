@@ -1668,6 +1668,12 @@ pub fn close_sockets() {
     });
 }
 
+/// A forked process that ends closes what is left before its parent is told (`close_sockets` went
+/// first): pipes, files and locks must not outlive what `wait` reports.
+pub fn close_all() {
+    with(|t| t.fds.iter_mut().for_each(|slot| *slot = None));
+}
+
 enum End {
     Input,
     /// Pipe file, write end, O_NONBLOCK, inode.

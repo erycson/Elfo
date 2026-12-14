@@ -461,6 +461,11 @@ pub fn resume_world() {
 }
 
 /// In the fork's child only the thread that called it exists, and it becomes the leader.
+/// Only the calling thread runs guest code.
+pub fn alone() -> bool {
+    ALIVE.load(SeqCst) == 1
+}
+
 pub fn in_child() {
     for (i, l) in LINES.iter().enumerate() {
         if i != EU.get() && l.id.load(SeqCst) != 0 {

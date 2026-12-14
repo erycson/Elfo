@@ -1294,6 +1294,24 @@ pub fn flush_shared() {
     }
 }
 
+/// Unmaps the views of files on disk (already flushed), for a process with no thread left to use
+/// them: while one exists Windows refuses to truncate the file.
+pub fn release_disk_views() {
+    if let Some(st) = lock().as_mut() {
+        let views: Vec<(u64, u64)> = st
+            .views
+            .iter()
+            .filter(|(_, v)| matches!(*v.origin, Origin::Disk { .. }))
+            .map(|(&a, v)| (a, a + v.len))
+            .collect();
+        for (a, b) in views {
+            if let Err(e) = remove(st, a, b) {
+                eprintln!("[loader] unmapping the views at exit failed (errno {e})");
+            }
+        }
+    }
+}
+
 /// Replaces a file mapping in [a, b) with private memory with the same content.
 fn materialize(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     let Some(v) = st.vmas.get(&a) else {

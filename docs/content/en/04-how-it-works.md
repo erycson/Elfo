@@ -88,6 +88,7 @@ An invalid access (past the end of a file mapping, to an unmapped range or again
 - The exit code seen by the parent is the guest's `exit` value masked with `0xff`. Death by signal is reported as 128 plus the signal number.
 - A table in a shared section (`tree.rs`) records parent, process group, session, stop state and pending signals for the whole process tree.
 - Shared state that must survive `fork` (RAM files, SysV IPC, locks) lives in memory that is inherited at the same address.
+- A child tells its parent it ended as soon as it holds nothing the parent could notice (descriptors, locks, views of files on disk), without waiting for Windows to take the process down. A child with other threads still running is reported by Windows.
 
 ## Threads
 
