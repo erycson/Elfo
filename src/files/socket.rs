@@ -116,6 +116,60 @@ fn bind_elsewhere(s: ws::SOCKET, family: i32) -> bool {
     })
 }
 
+/// The host `sockaddr` is this machine's loopback.
+fn on_loopback(h: &[u8]) -> bool {
+    const MAPPED: [u8; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127];
+    let family = h
+        .get(..2)
+        .map(|f| i32::from(u16::from_le_bytes([f[0], f[1]])));
+    if family == Some(i32::from(ws::AF_INET)) {
+        h.get(4) == Some(&127)
+    } else if family == Some(i32::from(ws::AF_INET6)) {
+        h.get(8..24)
+            .is_some_and(|a| a.starts_with(&MAPPED) || (a[..15] == [0; 15] && a[15] == 1))
+    } else {
+        false
+    }
+}
+
+/// How many times Windows sends the SYN again. It does so even after a refusal, which makes one
+/// take 2 s; on the loopback nothing gets lost, and Linux answers at once.
+fn resend_syn(s: ws::SOCKET, yes: bool) {
+    const SIO_TCP_INITIAL_RTO: u32 = 0x9800_0011;
+    // `TCP_INITIAL_RTO_PARAMETERS`: round trip unspecified, then the retransmissions
+    // (0 is the system's default, 0xFE none).
+    let value: [u8; 4] = [0xff, 0xff, if yes { 0 } else { 0xfe }, 0];
+    let mut size = 0;
+    // SAFETY: input of the given size, no output, no overlapped structure.
+    unsafe {
+        ws::WSAIoctl(
+            s,
+            SIO_TCP_INITIAL_RTO,
+            value.as_ptr().cast(),
+            value.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut size,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+}
+
+/// Some socket holds the port of the host `sockaddr`, so a refusal from it may be only a full
+/// queue.
+fn taken(family: i32, h: &[u8]) -> bool {
+    let Ok(s) = raw(family, ws::SOCK_STREAM) else {
+        return true;
+    };
+    // SAFETY: a sockaddr of the given size; the socket is made and closed here.
+    unsafe {
+        let taken = ws::bind(s, h.as_ptr().cast(), h.len() as i32) != 0;
+        ws::closesocket(s);
+        taken
+    }
+}
+
 /// A blocking host `connect`; returns 0 or the Winsock error.
 ///
 /// Windows hands out local ports in order without skipping one whose earlier connection to the
@@ -124,8 +178,14 @@ fn bind_elsewhere(s: ws::SOCKET, family: i32) -> bool {
 /// loopback. With `family` (a TCP socket the guest did not bind to a port) the socket is replaced.
 fn host_connect(connection: &Connection, family: Option<i32>, h: &[u8]) -> i32 {
     let mut tries = 0;
+    // TCP to the loopback first goes without resending; a refusal from a port in use then asks
+    // once more the usual way.
+    let mut quick = on_loopback(h);
     loop {
         let s = connection.socket();
+        if on_loopback(h) {
+            resend_syn(s, !quick);
+        }
         let mut nb = 0u32;
         // SAFETY: FIONBIO argument; the descriptor lives as long as the guest has it.
         unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut nb) };
@@ -145,6 +205,12 @@ fn host_connect(connection: &Connection, family: Option<i32>, h: &[u8]) -> i32 {
         tries += 1;
         match family {
             Some(f) if no_port(e) && tries < 64 && connection.replace(f) => {}
+            _ if quick
+                && e == ws::WSAECONNREFUSED
+                && taken(i32::from(u16::from_le_bytes([h[0], h[1]])), h) =>
+            {
+                quick = false;
+            }
             _ => return e,
         }
     }
@@ -1290,6 +1356,13 @@ impl Socket {
             _ => {}
         }
         self.connection.state.store(1, Ordering::SeqCst);
+        // On the loopback the answer is immediate: no thread, and `poll` finds it right away.
+        if on_loopback(h) {
+            let e = self.connect_here(h);
+            self.connection.error.store(e, Ordering::SeqCst);
+            self.connection.state.store(2, Ordering::SeqCst);
+            return Err(-EINPROGRESS);
+        }
         let (family, h) = (self.replaceable(), h.to_vec());
         let this = Arc::clone(&self.connection);
         std::thread::spawn(move || {
@@ -1326,10 +1399,24 @@ impl Socket {
         .map_err(|e| if e == -ERESTART { -EINTR } else { e })
     }
 
+    /// A connect that ends at once (TCP on the loopback), on the calling thread.
+    fn connect_here(&self, h: &[u8]) -> i64 {
+        let family = self.replaceable();
+        connect_error(crate::threads::run_blocking(|| {
+            host_connect(&self.connection, family, h)
+        }))
+    }
+
     /// Blocking guest socket connect. Winsock's non-blocking connect leaves the
     /// process in a state that knocks down the first connect of a fork child; so the
     /// connection is made blocking, on a thread, while the caller stays alert to signals.
     fn connect_blocking(&self, h: &[u8]) -> Result<(), i64> {
+        if self.domain != AF_UNIX && on_loopback(h) {
+            return match self.connect_here(h) {
+                0 => Ok(()),
+                e => Err(e),
+            };
+        }
         let (family, h) = (self.replaceable(), h.to_vec());
         let this = Arc::clone(&self.connection);
         let (tx, rx) = std::sync::mpsc::channel();

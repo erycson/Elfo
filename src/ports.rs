@@ -4,17 +4,15 @@
 //! - published (`ports: "8080:80"`): guest port 80 is host port 8080;
 //! - unpublished: the system picks a free port, and only the container reaches it, through 80.
 //!
-//! The guest -> real table lives in files in the container's temp folder (the processes
-//! are Windows processes and do not share memory) and in memory, where only the right answers stay. The
-//! reverse (real -> guest) lives only in memory: `fork` inherits it, and the addresses the guest
+//! The guest -> real table is in the memory the container's processes share (`tree`). The
+//! reverse (real -> guest) lives in each process: `fork` inherits it, and the addresses the guest
 //! sees (getsockname, accept, recvfrom) show its own port.
 
 use crate::section;
 use crate::tree;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
 
 /// A published port (`-p [ip:]host:guest[/proto]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,13 +264,14 @@ pub fn identity() -> Option<([u8; 4], [u8; 6])> {
     *IDENTITY.lock().expect("ports")
 }
 
-static GOING: Mutex<Option<HashMap<(u16, bool), u16>>> = Mutex::new(None);
 static BACK: Mutex<Option<HashMap<(u16, bool), u16>>> = Mutex::new(None);
 
-fn folder() -> PathBuf {
-    let p = std::env::temp_dir().join(format!("elfo-ports-{}", tree::root()));
-    let _ = std::fs::create_dir_all(&p);
-    p
+/// Where the host port behind guest port `guest` is kept.
+fn cell(guest: u16, udp: bool) -> &'static AtomicU16 {
+    // Without a process table (unit tests) the process keeps its own.
+    static ALONE: [AtomicU16; tree::PORTS] = [const { AtomicU16::new(0) }; tree::PORTS];
+    let table = tree::port_table().unwrap_or(&ALONE);
+    &table[usize::from(udp) << 16 | usize::from(guest)]
 }
 
 /// Starts a container: (host port, guest port) pairs and the network mode.
@@ -285,38 +284,13 @@ pub fn start(published: &[Port], network: crate::compose::Network) {
         ),
         Relaxed,
     );
-    let _ =
-        std::fs::remove_dir_all(std::env::temp_dir().join(format!("elfo-ports-{}", tree::root())));
     *PUBLISHED.lock().expect("ports") = published.to_vec();
     HOST.store(host, Relaxed);
-    *GOING.lock().expect("ports") = None;
     *BACK.lock().expect("ports") = None;
 }
 
-fn file(guest: u16, udp: bool) -> PathBuf {
-    folder().join(format!("{}{guest}", if udp { 'u' } else { 'g' }))
-}
-
 fn real_known(guest: u16, udp: bool) -> Option<u16> {
-    if let Some(r) = GOING
-        .lock()
-        .expect("ports")
-        .as_ref()
-        .and_then(|m| m.get(&(guest, udp)))
-    {
-        return Some(*r);
-    }
-    let r: u16 = std::fs::read_to_string(file(guest, udp))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    GOING
-        .lock()
-        .expect("ports")
-        .get_or_insert_with(HashMap::new)
-        .insert((guest, udp), r);
-    Some(r)
+    Some(cell(guest, udp).load(Relaxed)).filter(|&real| real != 0)
 }
 
 /// Host port for a guest `bind` on port `guest` (0 = the system picks).
@@ -395,27 +369,13 @@ pub fn alias(real: u16, guest: u16, udp: bool) {
 /// The `bind` succeeded: `real` is the host port the guest sees as `guest`.
 pub fn register(guest: u16, real: u16, udp: bool) {
     publish(guest, real, udp);
-    if guest == real {
-        return;
-    }
-    if GOING
-        .lock()
-        .expect("ports")
-        .as_ref()
-        .and_then(|m| m.get(&(guest, udp)))
-        != Some(&real)
-    {
-        let _ = std::fs::write(file(guest, udp), real.to_string());
-        GOING
-            .lock()
+    cell(guest, udp).store(real, Relaxed);
+    if guest != real {
+        BACK.lock()
             .expect("ports")
             .get_or_insert_with(HashMap::new)
-            .insert((guest, udp), real);
+            .insert((real, udp), guest);
     }
-    BACK.lock()
-        .expect("ports")
-        .get_or_insert_with(HashMap::new)
-        .insert((real, udp), guest);
 }
 
 /// Host port to look up when the guest connects to `guest` in its own container.

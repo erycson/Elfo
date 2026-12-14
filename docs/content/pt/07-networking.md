@@ -15,11 +15,13 @@ O convidado enxerga seus próprios números de porta, e o Elfo os mapeia para po
 - Uma porta não publicada recebe uma porta livre escolhida pelo sistema. Ela só é alcançável pelo próprio contêiner, por meio do número de porta do convidado.
 - Com `network_mode: host`, o convidado usa diretamente os números de porta do host.
 
-A tabela de porta do convidado para porta real é mantida em arquivos em `%TEMP%\elfo-ports-<root>` e na memória. A tabela reversa fica apenas na memória.
+A tabela de porta do convidado para porta real fica na memória compartilhada pelos processos do contêiner. A tabela reversa fica em cada processo.
 
 A sintaxe de portas aceita intervalos, um endereço na frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) e um sufixo de protocolo `tcp`, `udp` ou `sctp`. TCP e UDP são tabelas separadas, e o endereço limita onde a porta do host escuta (`host_ip` na forma longa). `sctp` é publicado como TCP. Na forma longa, `mode`, `name` e `app_protocol` são aceitos e ignorados. `-P` publica as portas `EXPOSE` da imagem e as de `expose` em portas livres do host.
 
 Conectar continua funcionando depois de muitas conexões curtas ao mesmo endereço, como no Linux: o Windows escolhe as portas locais em sequência, não pula uma que ainda está em `TIME_WAIT` e fica sem portas após cerca de 16 mil. Nesse caso o Elfo abre um socket novo, liga-o a uma porta aleatória abaixo da faixa do Windows e conecta de novo.
+
+No loopback, o `connect` responde na hora: uma porta sem ninguém escutando é recusada em cerca de um milissegundo (o Windows reenviaria o SYN por 2 s), e um socket não bloqueante já está gravável quando a chamada retorna.
 
 ## Modos de rede
 

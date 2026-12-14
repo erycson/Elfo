@@ -12,7 +12,9 @@ use crate::sys::errno::{EPERM, ESRCH};
 use crate::{process, threads};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -86,6 +88,9 @@ struct Table {
     history: [AtomicU64; HISTORY],
     /// Who holds the pending data of the volume caches.
     cache: crate::files::cache::Shared,
+    /// Host port behind each guest port (see `ports`), TCP then UDP; 0 is none. Untouched pages
+    /// cost nothing.
+    ports: [AtomicU16; PORTS],
     slots: [Slot; SLOTS],
 }
 
@@ -96,6 +101,14 @@ static EVENT: AtomicUsize = AtomicUsize::new(0);
 static MY_VIRTUAL: AtomicU32 = AtomicU32::new(0);
 /// `--init`: pid 1 is the container's init and the program is its child (pid 2).
 static INIT: AtomicU32 = AtomicU32::new(0);
+
+/// One entry per port and protocol.
+pub const PORTS: usize = 2 << 16;
+
+/// The container's port table; None before `start`.
+pub fn port_table() -> Option<&'static [AtomicU16; PORTS]> {
+    table().map(|t| &t.ports)
+}
 
 fn table() -> Option<&'static Table> {
     // SAFETY: view mapped in `start`, never undone; atomics only.

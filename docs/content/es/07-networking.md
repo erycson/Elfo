@@ -15,11 +15,13 @@ El invitado ve sus propios números de puerto, y Elfo los asigna a puertos del h
 - Un puerto no publicado recibe un puerto libre elegido por el sistema. Solo es accesible para el propio contenedor, mediante el número de puerto del invitado.
 - Con `network_mode: host`, el invitado usa directamente los números de puerto del host.
 
-La tabla de puerto del invitado a puerto real se mantiene en archivos bajo `%TEMP%\elfo-ports-<root>` y en memoria. La tabla inversa está solo en memoria.
+La tabla de puerto del invitado a puerto real está en la memoria compartida por los procesos del contenedor. La tabla inversa la guarda cada proceso.
 
 La sintaxis de puertos admite rangos, una dirección al frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) y un sufijo de protocolo `tcp`, `udp` o `sctp`. TCP y UDP son tablas separadas, y la dirección limita dónde escucha el puerto del host (`host_ip` en la forma larga). `sctp` se publica como TCP. En la forma larga, `mode`, `name` y `app_protocol` se aceptan y se ignoran. `-P` publica los puertos `EXPOSE` de la imagen y los de `expose` en puertos libres del host.
 
 Conectar sigue funcionando tras muchas conexiones cortas a la misma dirección, como en Linux: Windows elige los puertos locales en orden, no salta uno que sigue en `TIME_WAIT` y se queda sin puertos tras unos 16 mil. En ese caso Elfo abre un socket nuevo, lo enlaza a un puerto aleatorio por debajo del rango de Windows y vuelve a conectar.
+
+En loopback, `connect` responde al instante: un puerto sin nadie escuchando se rechaza en cerca de un milisegundo (Windows reenviaría el SYN durante 2 s), y un socket no bloqueante ya se puede escribir cuando la llamada retorna.
 
 ## Modos de red
 

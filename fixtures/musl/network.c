@@ -18,6 +18,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures;
@@ -172,9 +173,14 @@ static void refused(void) {
     OK(bind(l, (void *)&a, n) == 0 && getsockname(l, (void *)&a, &n) == 0);
     close(l);
     int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct timespec before, after;
+    clock_gettime(CLOCK_MONOTONIC, &before);
     OK(connect(s, (void *)&a, n) == -1 && errno == EINPROGRESS);
     struct pollfd w = {.fd = s, .events = POLLOUT};
     OK(poll(&w, 1, 10000) == 1 && (w.revents & (POLLOUT | POLLERR)) == (POLLOUT | POLLERR));
+    // A refusal on the loopback is immediate: no SYN is sent again.
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    OK((after.tv_sec - before.tv_sec) * 1000 + (after.tv_nsec - before.tv_nsec) / 1000000 < 1000);
     OK(send(s, "x", 1, MSG_NOSIGNAL) == -1 && errno == ECONNREFUSED);
     OK(send(s, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
     close(s);

@@ -15,11 +15,13 @@ The guest sees its own port numbers, and Elfo maps them to host ports.
 - An unpublished port gets a free port chosen by the system. It is reachable only by the container itself, through the guest port number.
 - With `network_mode: host`, the guest uses host port numbers directly.
 
-The guest-to-real table is kept in files under `%TEMP%\elfo-ports-<root>` and in memory. The reverse table is in memory only.
+The guest-to-real table is kept in memory shared by the container's processes. The reverse table is kept by each process.
 
 Port syntax accepts ranges, an address in front (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) and a protocol suffix `tcp`, `udp` or `sctp`. TCP and UDP are separate tables, and the address limits where the host port listens (`host_ip` in the long form). `sctp` is published as TCP. In the long form, `mode`, `name` and `app_protocol` are accepted and ignored. `-P` publishes the image's `EXPOSE` ports and `expose` on free host ports.
 
 Connecting works after many short connections to one address, as on Linux: Windows picks local ports in order, does not skip one still in `TIME_WAIT`, and runs out after about 16 thousand. In that case Elfo opens a new socket, binds a random port below Windows' range and connects again.
+
+On the loopback, `connect` answers at once: a port with nobody listening is refused in about a millisecond (Windows would send the SYN again for 2 s), and a non-blocking socket is writable as soon as the call returns.
 
 ## Network modes
 
