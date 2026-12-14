@@ -65,6 +65,53 @@ fn tcp_over_loopback_as_on_linux() {
     );
 }
 
+/// The AF_UNIX twin of a listener leaves no file: not when a forked server ends, not when it is
+/// killed.
+#[test]
+fn twin_of_a_listener_leaves_no_file() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+    let serve = |how: &str| -> (Child, std::path::PathBuf) {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .arg(fixture("musl/loopback"))
+            .arg(how)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the server");
+        let mut port = String::new();
+        BufReader::new(server.stdout.take().expect("piped"))
+            .read_line(&mut port)
+            .expect("the port");
+        let file = std::env::temp_dir()
+            .join("elfo-unix")
+            .join(format!("t{}-4", port.trim()));
+        (server, file)
+    };
+    // `exists` would open the reparse point of a socket and fail.
+    let there = |file: &std::path::Path| std::fs::symlink_metadata(file).is_ok();
+    let gone = |file: &std::path::Path| {
+        let start = Instant::now();
+        while there(file) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !there(file)
+    };
+
+    let (mut server, file) = serve("fork");
+    assert!(there(&file), "the child holds the listener: {file:?}");
+    drop(server.stdin.take());
+    server.wait().expect("the server ends");
+    assert!(gone(&file), "left after the server ended: {file:?}");
+
+    let (mut server, file) = serve("stay");
+    assert!(there(&file), "no twin: {file:?}");
+    server.kill().expect("kill the server");
+    server.wait().expect("the server ends");
+    assert!(gone(&file), "left after the server was killed: {file:?}");
+}
+
 #[test]
 fn nonblocking_connect_in_child() {
     let out = run_loader(&fixture("musl/connect_child"), &[], &[]);

@@ -255,7 +255,32 @@ static void bulk(int l, int port) {
     wait(NULL);
 }
 
-int main(void) {
+// A server that stays up, for tests/network.rs to look at from outside. With "fork" the parent
+// closes its listener and a child keeps it until the standard input ends.
+static void serve(int forked) {
+    int port, l = listener(AF_INET, &port, 0);
+    char b;
+    if (forked) {
+        if (fork() == 0) {
+            while (read(0, &b, 1) > 0)
+                ;
+            _exit(0);
+        }
+        close(l);
+    }
+    printf("%d\n", port);
+    fflush(stdout);
+    if (forked)
+        wait(NULL);
+    else
+        pause();
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        serve(!strcmp(argv[1], "fork"));
+        return 0;
+    }
     int port, both, six;
     int l = listener(AF_INET, &port, 0);
     conversation(l, port, AF_INET, "IPv4", 0);

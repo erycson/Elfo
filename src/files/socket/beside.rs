@@ -5,8 +5,12 @@
 
 use super::{AF_INET, AF_INET6, SOCK_STREAM, Socket, folder, lock, port_of, raw, unix_host};
 use crate::ports;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::Networking::WinSock as ws;
 
 /// The listeners of a guest port that have a twin: IPv4, IPv6 only, and dual-stack.
@@ -17,11 +21,34 @@ const DUAL: u8 = 4;
 const MAPPED: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
 const LOCALHOST6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
-/// The twin's address. A port being listened on is one in the whole machine, as for TCP; naming
-/// by it also bounds the files left behind by processes that were killed.
+/// The twin's address. A port being listened on is one in the whole machine, as for TCP.
 fn path(real: u16, v6: bool) -> PathBuf {
     let family = if v6 { 6 } else { 4 };
     folder().join(format!("t{real}-{family}"))
+}
+
+/// A handle that deletes the twin's file when the last copy of it closes: with the socket, or
+/// by the kernel when the processes holding it are killed. Inherited by `fork`, like the socket.
+fn delete_with_us(file: &Path) -> Option<File> {
+    const DELETE: u32 = 0x0001_0000;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    /// The socket file is a reparse point: this handle is for the file itself.
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let held = OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(7)
+        .custom_flags(DELETE_ON_CLOSE | OPEN_REPARSE_POINT)
+        .open(file)
+        .ok()?;
+    // SAFETY: a handle just opened.
+    let inherited = unsafe {
+        SetHandleInformation(
+            held.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    };
+    (inherited != 0).then_some(held)
 }
 
 /// The address the guest sees on a socket of `domain`, for 127.0.0.1 or ::1.
@@ -89,12 +116,14 @@ impl Socket {
             ws::bind(s, address.as_ptr().cast(), address.len() as i32) == 0
                 && ws::listen(s, queue) == 0
         };
-        if ok {
+        if let Some(held) = ok.then(|| delete_with_us(&file)).flatten() {
+            *lock(&self.twin_file) = Some(held);
             self.twin.store(s, Ordering::Release);
             ports::beside(ports::from_real(real, false)).fetch_or(kind, Ordering::SeqCst);
         } else {
             // SAFETY: ours.
             unsafe { ws::closesocket(s) };
+            let _ = std::fs::remove_file(&file);
         }
     }
 
@@ -103,6 +132,7 @@ impl Socket {
         if s != 0 {
             // SAFETY: the handle belonged to this structure alone.
             unsafe { ws::closesocket(s as ws::SOCKET) };
+            *lock(&self.twin_file) = None;
         }
     }
 

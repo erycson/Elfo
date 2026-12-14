@@ -265,6 +265,8 @@ pub struct Socket {
     outer: AtomicUsize,
     /// A TCP listener's AF_UNIX twin, for the container's own connections (0 = none).
     twin: AtomicUsize,
+    /// Keeps the twin's file while this handle, or a copy of it in a forked process, is open.
+    twin_file: Mutex<Option<std::fs::File>>,
     /// A TCP connection that runs over AF_UNIX (see `beside`); `local` and `pair` then hold the
     /// whole addresses the guest sees.
     over_unix: AtomicBool,
@@ -560,6 +562,7 @@ impl Socket {
             shut_read: AtomicBool::new(false),
             outer: AtomicUsize::new(0),
             twin: AtomicUsize::new(0),
+            twin_file: Mutex::new(None),
             over_unix: AtomicBool::new(false),
             shut_write: AtomicBool::new(false),
             outer_at: Mutex::new(None),
