@@ -1257,7 +1257,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             // Alt+F4 stays Windows'; other Alt keys do not open the window menu.
             // SAFETY: the default handling.
-            if matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP) && scan == 0x3e {
+            // On a desktop Alt+F4 is the window manager's.
+            let desktop = state(|s| s.windows.get(&id).is_some_and(|w| w.flags & DESKTOP != 0));
+            if matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP) && scan == 0x3e && !desktop {
                 return unsafe { DefWindowProcW(hwnd, msg, w, l) };
             }
             0

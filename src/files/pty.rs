@@ -6,7 +6,7 @@
 use super::pipe;
 use super::wait::{POLLHUP, POLLIN, POLLOUT};
 use crate::ram::common;
-use crate::sys::errno::{EAGAIN, EFAULT, EINVAL, EIO, ERESTART, ESRCH};
+use crate::sys::errno::{EAGAIN, EFAULT, EINVAL, EIO, ENOTTY, ERESTART, ESRCH};
 use crate::tty::{self, Discipline, Term};
 use crate::{mem, signals, threads, tree};
 use std::collections::{BTreeMap, VecDeque};
@@ -40,6 +40,8 @@ struct Slot {
     rows: u16,
     cols: u16,
     term: [u8; 36],
+    /// `TIOCPKT`: every read of the master starts with a status byte.
+    packet: u32,
 }
 
 /// Runs `f` on slot `n` with the tree locked.
@@ -149,6 +151,7 @@ pub fn open_master(without_wait: bool) -> Result<Arc<End>, i64> {
                     rows: 0,
                     cols: 0,
                     term: tty::SANE.to_bytes(),
+                    packet: 0,
                 };
                 true
             })
@@ -274,7 +277,22 @@ impl End {
         }
     }
 
+    /// In packet mode the data comes after a byte that says it is data.
     fn read_master(&self, buf: &mut [u8]) -> i64 {
+        if buf.is_empty() || slot(self.n, |s| s.packet != 0) != Some(true) {
+            return self.read_output(buf);
+        }
+        let (status, data) = buf.split_at_mut(1);
+        let n = self.read_output(data);
+        // A buffer of one byte takes only the status.
+        if n < 0 {
+            return n;
+        }
+        status[0] = 0;
+        n + 1
+    }
+
+    fn read_output(&self, buf: &mut [u8]) -> i64 {
         let mut turns = 0;
         loop {
             release(self.n);
@@ -453,9 +471,11 @@ const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
 const FIONREAD: u64 = 0x541B;
 const TIOCNOTTY: u64 = 0x5422;
+const TIOCPKT: u64 = 0x5420;
 const TIOCGSID: u64 = 0x5429;
 const TIOCGPTN: u64 = 0x8004_5430;
 const TIOCSPTLCK: u64 = 0x4004_5431;
+const TIOCGPKT: u64 = 0x8004_5438;
 
 /// Terminal requests on a pty; `None` for the ones any descriptor answers.
 pub fn ioctl(end: &End, request: u64, arg: u64) -> Option<i64> {
@@ -502,6 +522,8 @@ pub fn ioctl(end: &End, request: u64, arg: u64) -> Option<i64> {
             | TIOCGSID
             | TIOCGPTN
             | TIOCSPTLCK
+            | TIOCPKT
+            | TIOCGPKT
     ) {
         return None;
     }
@@ -586,6 +608,16 @@ pub fn ioctl(end: &End, request: u64, arg: u64) -> Option<i64> {
                 -EINVAL
             }
         }
+        TIOCPKT if end.master => {
+            let packet = u32::from(int() != 0);
+            slot(n, |s| s.packet = packet);
+            0
+        }
+        TIOCGPKT if end.master => {
+            put(slot(n, |s| s.packet).unwrap_or(0));
+            0
+        }
+        TIOCPKT | TIOCGPKT => -ENOTTY,
         TIOCSPTLCK => {
             let locked = u32::from(int() != 0);
             slot(n, |s| s.locked = locked);

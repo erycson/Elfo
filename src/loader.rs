@@ -249,14 +249,26 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     }
     if m.gui {
         crate::limits::put("gui", "1");
+        // An image that says its session is X11, as desktop ones do, gets no Wayland: the
+        // toolkits are told so, since they try its socket even without `WAYLAND_DISPLAY`.
+        let x11 = env
+            .iter()
+            .any(|(k, v)| k == "XDG_SESSION_TYPE" && v == "x11");
         for (name, value) in [
             ("XDG_RUNTIME_DIR", crate::gui::RUNTIME_DIR),
             ("WAYLAND_DISPLAY", crate::gui::DISPLAY),
             // X_DISPLAY_NUMBER of the X server that goes with it.
             ("DISPLAY", ":0"),
         ] {
-            if !env.iter().any(|(k, _)| k == name) {
+            if !env.iter().any(|(k, _)| k == name) && !(x11 && name == "WAYLAND_DISPLAY") {
                 env.push((name.into(), value.into()));
+            }
+        }
+        if x11 {
+            for (name, value) in [("GDK_BACKEND", "x11"), ("QT_QPA_PLATFORM", "xcb")] {
+                if !env.iter().any(|(k, _)| k == name) {
+                    env.push((name.into(), value.into()));
+                }
             }
         }
     }

@@ -633,6 +633,11 @@ impl Server {
         if fd < 0 {
             return;
         }
+        // Programs of a desktop belong inside it: refused here, toolkits go to X11.
+        if self.x11.as_ref().is_some_and(X11::desktop) {
+            crate::files::close(fd as u64);
+            return;
+        }
         let client = Client {
             fd: fd as u64,
             input: Vec::new(),

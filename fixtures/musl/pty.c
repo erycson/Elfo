@@ -115,6 +115,17 @@ int main(void) {
         n = read(m, &c, 1);
     while (n > 0);
     printf("ok=%d exit=%d eio=%d\n", ok, WEXITSTATUS(status), n < 0 && errno == EIO);
+    // Packet mode, as terminal emulators read it: a status byte before the data.
+    int m2 = posix_openpt(O_RDWR | O_NOCTTY), on = 1, state = 0;
+    unlockpt(m2);
+    int s2 = open(ptsname(m2), O_RDWR | O_NOCTTY);
+    int set = ioctl(m2, TIOCPKT, &on);
+    ioctl(m2, TIOCGPKT, &state);
+    write(s2, "hi", 2);
+    char packet[8] = {9, 9, 9};
+    n = read(m2, packet, sizeof packet);
+    printf("packet=%d/%d read=%zd %d%c%c slave=%d\n", set, state, n, packet[0], packet[1],
+           packet[2], ioctl(s2, TIOCPKT, &on) == -1 && errno == ENOTTY);
     if (!ok)
         printf("got: %s\n", out);
     return !ok;

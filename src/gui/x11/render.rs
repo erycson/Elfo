@@ -543,7 +543,7 @@ impl X11 {
                     Some(Resource::Window(w)) => w.visual,
                     _ => 0,
                 };
-                let mut piece = self.image(r.drawable)?.crop(area).ok_or(Error(ALLOC, 0))?;
+                let mut piece = self.snapshot(r.drawable, area)?;
                 piece.px.iter_mut().for_each(|p| *p &= r.plane_mask);
                 let mut data = Vec::new();
                 draw::to_wire(&piece, &mut data);

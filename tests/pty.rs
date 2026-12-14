@@ -14,7 +14,8 @@ fn pseudo_terminal() {
             out.status.success()
                 && text.contains("isatty=1 name=/dev/pts/0 size=33x101 fg=1 tty=1")
                 && text.contains("number=0/0")
-                && text.contains("ok=1 exit=0 eio=1"),
+                && text.contains("ok=1 exit=0 eio=1")
+                && text.contains("packet=0/1 read=3 0hi slave=1"),
             "{name}: {}",
             describe(&out)
         );

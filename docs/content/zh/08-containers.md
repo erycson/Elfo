@@ -105,9 +105,33 @@ elfo run --gui my-image my-program
 - 在程序中复制的文本会进入 Windows 剪贴板，在 Windows 中复制的内容也可以粘贴到程序里。与 Linux 一样，只有当程序的某个窗口拥有键盘焦点时，它才能读写剪贴板。
 - 合成器运行在沙箱内；只有绘制好的像素通过共享内存到达拥有窗口的进程。需要沙箱（`ELFO_SANDBOX=0` 时没有窗口）。
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
-- X11：核心协议（窗口、绘图、pixmap、事件、selection）、XKEYBOARD、XInput2（支持平滑滚动）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
+- X11：核心协议（窗口、绘图、pixmap、事件、selection）、XKEYBOARD、XInput2（支持平滑滚动）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器（镜像也可以运行自己的窗口管理器，见下文）。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
 - 不支持：X 扩展 RandR、XFIXES、SHAPE 和 GLX，GPU 渲染（绘制由软件在共享内存中完成），声音，拖放，以及剪贴板中的图片。
 - 已用 Alpine 的 `foot` 终端、`xterm`、`xclock`、`xeyes` 和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，并用 GTK 3、GTK 4、Qt 5（`keepassxc`，经 X11）和 Qt 6（`qterminal`）程序在 Wayland 和 X11 下测试。没有 SHAPE 扩展，因此窗口都是矩形（`xeyes` 显示为白色背景）。
+
+### 完整的桌面环境
+
+当容器中的某个程序成为 X11 窗口管理器时（桌面环境就是如此），整个 X 屏幕会显示为一个无边框、与主屏幕同样大小的 Windows 窗口，由客户机的窗口管理器在其中放置、装饰和聚焦各个窗口。Alpine 的 XFCE 4 就是这样运行的：面板、菜单、桌面图标、终端、文件管理器，以及窗口的移动、最大化和关闭。
+
+```dockerfile
+FROM alpine:3.22
+RUN apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 font-dejavu adwaita-icon-theme
+RUN dbus-uuidgen --ensure=/etc/machine-id
+ENV XDG_SESSION_TYPE=x11
+CMD ["dbus-launch", "--exit-with-session", "startxfce4"]
+```
+
+```powershell
+elfo build -t my-desktop .
+```
+
+```powershell
+elfo run --gui my-desktop
+```
+
+- `ENV XDG_SESSION_TYPE=x11` 告诉 Elfo 这个镜像是一个桌面：各 toolkit 会指向 X11（`GDK_BACKEND=x11`、`QT_QPA_PLATFORM=xcb`），且不设置 `WAYLAND_DISPLAY`，这样不会有程序在桌面之外打开窗口。
+- Alt+F4 等按键交给桌面处理。用 Alt+Tab 或 Windows 任务栏切换到别处；在任务栏中关闭 "Elfo" 窗口会结束会话。
+- 由于没有 RandR 扩展，屏幕保持启动时的大小。没有系统 D-Bus，因此依赖它的功能（例如电源管理）不可用。
 
 ## Compose 全局选项
 

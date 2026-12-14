@@ -105,9 +105,33 @@ elfo run --gui minha-imagem meu-programa
 - O texto copiado em um programa vai para a área de transferência do Windows, e o que for copiado no Windows pode ser colado no programa. Como no Linux, um programa só lê ou escreve a área de transferência enquanto uma de suas janelas está com o teclado.
 - O compositor roda dentro do sandbox; só os pixels prontos chegam ao processo dono das janelas, por memória compartilhada. Precisa do sandbox (com `ELFO_SANDBOX=0` não há janelas).
 - Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (ponteiro e teclado), `wl_output`, `wl_data_device_manager` (área de transferência), `xdg_wm_base`, `xdg-decoration`.
-- X11: o protocolo principal (janelas, desenho, pixmaps, eventos, seleções), as extensões XKEYBOARD, XInput2 (com rolagem suave), MIT-SHM, RENDER e BIG-REQUESTS e as tarefas de um gerenciador de janelas, então nenhum outro é necessário. As fontes do núcleo X são desenhadas com a Consolas do Windows. Programas X também têm a área de transferência do Windows.
+- X11: o protocolo principal (janelas, desenho, pixmaps, eventos, seleções), as extensões XKEYBOARD, XInput2 (com rolagem suave), MIT-SHM, RENDER e BIG-REQUESTS e as tarefas de um gerenciador de janelas, então nenhum outro é necessário (uma imagem pode rodar o seu, veja abaixo). As fontes do núcleo X são desenhadas com a Consolas do Windows. Programas X também têm a área de transferência do Windows.
 - Não suportado: as extensões X RandR, XFIXES, SHAPE e GLX, renderização pela GPU (o desenho é feito em software, na memória compartilhada), som, arrastar e soltar e imagens na área de transferência.
 - Testado com o terminal `foot`, o `xterm`, o `xclock` e o `xeyes` do Alpine e com os programas de teste do próprio Elfo (`fixtures/musl/wayland.c` e `x11.c`), e com programas GTK 3, GTK 4, Qt 5 (`keepassxc`, pelo X11) e Qt 6 (`qterminal`), no Wayland e no X11. Não há a extensão SHAPE, então as janelas são retangulares (o `xeyes` aparece com fundo branco).
+
+### Áreas de trabalho completas
+
+Quando um programa do contêiner vira o gerenciador de janelas do X11, como faz um ambiente de área de trabalho, a tela X inteira aparece como uma única janela do Windows, sem bordas e do tamanho da tela principal, e o gerenciador de janelas do convidado posiciona, decora e dá foco às janelas lá dentro. O XFCE 4 do Alpine roda assim: painel, menus, ícones na área de trabalho, terminal, gerenciador de arquivos, mover, maximizar e fechar janelas.
+
+```dockerfile
+FROM alpine:3.22
+RUN apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 font-dejavu adwaita-icon-theme
+RUN dbus-uuidgen --ensure=/etc/machine-id
+ENV XDG_SESSION_TYPE=x11
+CMD ["dbus-launch", "--exit-with-session", "startxfce4"]
+```
+
+```powershell
+elfo build -t meu-desktop .
+```
+
+```powershell
+elfo run --gui meu-desktop
+```
+
+- `ENV XDG_SESSION_TYPE=x11` avisa ao Elfo que a imagem é uma área de trabalho: os toolkits são apontados para o X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`) e `WAYLAND_DISPLAY` não é definido, para nenhum programa abrir janela fora da área de trabalho.
+- Teclas como Alt+F4 vão para a área de trabalho. Saia dela com Alt+Tab ou pela barra de tarefas do Windows; fechar a janela "Elfo" pela barra de tarefas encerra a sessão.
+- A tela mantém o tamanho com que começou, pois não há a extensão RandR. Não há D-Bus de sistema, então o que depende dele, como o gerenciamento de energia, não está presente.
 
 ## Opções globais do Compose
 

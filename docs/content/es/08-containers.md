@@ -105,9 +105,33 @@ elfo run --gui mi-imagen mi-programa
 - El texto copiado en un programa pasa al portapapeles de Windows, y lo copiado en Windows se puede pegar en el programa. Como en Linux, un programa solo lee o escribe el portapapeles mientras una de sus ventanas tiene el teclado.
 - El compositor se ejecuta dentro del sandbox; al proceso dueño de las ventanas solo llegan los píxeles terminados, por memoria compartida. Necesita el sandbox (con `ELFO_SANDBOX=0` no hay ventanas).
 - Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (puntero y teclado), `wl_output`, `wl_data_device_manager` (portapapeles), `xdg_wm_base`, `xdg-decoration`.
-- X11: el protocolo principal (ventanas, dibujo, pixmaps, eventos, selecciones), las extensiones XKEYBOARD, XInput2 (con desplazamiento suave), MIT-SHM, RENDER y BIG-REQUESTS y las tareas de un gestor de ventanas, así que no hace falta otro. Las fuentes del núcleo X se dibujan con la Consolas de Windows. Los programas X también tienen el portapapeles de Windows.
+- X11: el protocolo principal (ventanas, dibujo, pixmaps, eventos, selecciones), las extensiones XKEYBOARD, XInput2 (con desplazamiento suave), MIT-SHM, RENDER y BIG-REQUESTS y las tareas de un gestor de ventanas, así que no hace falta otro (una imagen puede ejecutar el suyo, ver abajo). Las fuentes del núcleo X se dibujan con la Consolas de Windows. Los programas X también tienen el portapapeles de Windows.
 - No soportado: las extensiones X RandR, XFIXES, SHAPE y GLX, el renderizado por GPU (se dibuja por software, en memoria compartida), el sonido, arrastrar y soltar y las imágenes en el portapapeles.
 - Probado con el terminal `foot`, `xterm`, `xclock` y `xeyes` de Alpine y con los programas de prueba del propio Elfo (`fixtures/musl/wayland.c` y `x11.c`), y con programas GTK 3, GTK 4, Qt 5 (`keepassxc`, por X11) y Qt 6 (`qterminal`), en Wayland y en X11. No existe la extensión SHAPE, así que las ventanas son rectangulares (`xeyes` aparece con fondo blanco).
+
+### Escritorios completos
+
+Cuando un programa del contenedor se convierte en el gestor de ventanas de X11, como hace un entorno de escritorio, toda la pantalla X se muestra como una sola ventana de Windows, sin bordes y del tamaño de la pantalla principal, y el gestor de ventanas del invitado coloca, decora y enfoca las ventanas que hay dentro. XFCE 4 de Alpine funciona así: panel, menús, iconos del escritorio, terminal, gestor de archivos, mover, maximizar y cerrar ventanas.
+
+```dockerfile
+FROM alpine:3.22
+RUN apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 font-dejavu adwaita-icon-theme
+RUN dbus-uuidgen --ensure=/etc/machine-id
+ENV XDG_SESSION_TYPE=x11
+CMD ["dbus-launch", "--exit-with-session", "startxfce4"]
+```
+
+```powershell
+elfo build -t mi-escritorio .
+```
+
+```powershell
+elfo run --gui mi-escritorio
+```
+
+- `ENV XDG_SESSION_TYPE=x11` indica a Elfo que la imagen es un escritorio: los toolkits se dirigen a X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`) y no se define `WAYLAND_DISPLAY`, para que ningún programa abra una ventana fuera del escritorio.
+- Teclas como Alt+F4 van al escritorio. Salga de él con Alt+Tab o la barra de tareas de Windows; cerrar la ventana "Elfo" desde la barra de tareas termina la sesión.
+- La pantalla conserva el tamaño con el que empezó, ya que no hay extensión RandR. No hay D-Bus de sistema, así que lo que depende de él, como la gestión de energía, no está disponible.
 
 ## Opciones globales de Compose
 

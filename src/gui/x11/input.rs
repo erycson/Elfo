@@ -15,7 +15,7 @@ const BUTTON_MOTION: u32 = 1 << 13;
 const FOCUS_CHANGE: u32 = 1 << 21;
 const OWNER_GRAB_BUTTON: u32 = 1 << 24;
 /// Passive grabs: any button or key, any modifiers.
-const ANY_MODIFIER: u16 = 0x8000;
+pub(super) const ANY_MODIFIER: u16 = 0x8000;
 /// The glyph of the `cursor` font that is the arrow.
 const ARROW: u32 = 68;
 /// What a notch of the wheel adds to the values of `E_AXIS`.
@@ -48,6 +48,31 @@ struct Grab {
     key: u8,
     /// Made through XInput 2: the events and the mask are of it.
     xi: bool,
+    /// Holds the pointer's events after the press, until `AllowEvents`.
+    sync: bool,
+}
+
+/// The pointer while a synchronous grab holds it: the press that started the grab, which the
+/// grabbing program may have sent on to whom it was meant for, and what Windows told since.
+struct Frozen {
+    button: u8,
+    state: u16,
+    events: Vec<[u32; 5]>,
+}
+
+/// The most events a frozen pointer keeps.
+const MAX_FROZEN: usize = 4096;
+
+/// What XIPassiveGrabDevice asks for one set of modifiers.
+pub(super) struct XiPassive {
+    pub client: usize,
+    pub window: u32,
+    pub detail: u8,
+    pub modifiers: u16,
+    pub owner_events: bool,
+    pub mask: u32,
+    pub cursor: u32,
+    pub sync: bool,
 }
 
 struct Passive {
@@ -59,6 +84,8 @@ struct Passive {
     owner_events: bool,
     mask: u32,
     cursor: u32,
+    xi: bool,
+    sync: bool,
 }
 
 impl Passive {
@@ -98,6 +125,7 @@ pub struct State {
     cursors: HashMap<u32, Option<Rc<Shape>>>,
     /// The XInput 2 events each client asked for.
     pub(super) xi: Vec<Selection>,
+    frozen: Option<Frozen>,
     /// The clients told by XKB when the modifiers change.
     pub(super) state_notice: Vec<usize>,
     /// How far each axis of the wheel went, ever.
@@ -123,6 +151,7 @@ impl State {
             focus: 1,
             revert: 1,
             wheel: [0; 2],
+            frozen: None,
             cursors: HashMap::new(),
             xi: Vec::new(),
             state_notice: Vec::new(),
@@ -178,6 +207,28 @@ impl X11 {
         let Some(window) = self.hosted(host) else {
             return;
         };
+        if matches!(kind, E_ENTER | E_LEAVE | E_MOTION | E_BUTTON | E_AXIS)
+            && let Some(f) = &mut self.input.frozen
+        {
+            if f.events.len() < MAX_FROZEN {
+                f.events.push([kind, host, a as u32, b as u32, c]);
+            }
+            return;
+        }
+        if window == ROOT {
+            if self.desktop_event(kind) {
+                return;
+            }
+            // The window manager says which window has the focus.
+            if kind == E_FOCUS {
+                if a != 0 {
+                    self.selection.windows_text = c != 0;
+                } else {
+                    self.input.down = [0; 32];
+                }
+                return;
+            }
+        }
         match kind {
             E_CONFIGURE => self.resized_by_user(window, a, b, c),
             E_MOVE => self.moved_by_user(window, a, b),
@@ -189,7 +240,9 @@ impl X11 {
                 let moved = at != self.input.root;
                 self.input.root = at;
                 self.pointer_moved_under();
-                if moved && kind == E_MOTION {
+                // Entering at a new place moves the pointer too: the motion Windows
+                // tells next is at the same one.
+                if moved {
                     self.motion();
                 }
             }
@@ -622,7 +675,14 @@ impl X11 {
         }
         let under = self.input.under;
         if pressed && self.input.grab.is_none() {
-            self.start_button_grab(button, state);
+            self.start_button_grab(button, state, None);
+            if self.input.grab.as_ref().is_some_and(|g| g.sync) {
+                self.input.frozen = Some(Frozen {
+                    button,
+                    state,
+                    events: Vec::new(),
+                });
+            }
         }
         let (code, want) = if pressed {
             (xproto::BUTTON_PRESS_EVENT, BUTTON_PRESS)
@@ -647,10 +707,48 @@ impl X11 {
         }
     }
 
-    /// The grab a button press starts: one made beforehand, or the window that gets it.
-    fn start_button_grab(&mut self, button: u8, state: u16) {
+    /// `AllowEvents`: the pointer a synchronous grab of the client holds goes on. Replaying
+    /// (mode 2) ends the grab and gives the press again, past that grab's window.
+    pub(super) fn allow_events(&mut self, client: usize, mode: u8) {
+        let Some(g) = self.input.grab.as_ref().filter(|g| g.client == client) else {
+            return;
+        };
+        let window = g.window;
+        let Some(frozen) = self.input.frozen.take() else {
+            return;
+        };
+        if mode == 2 {
+            self.input.grab = None;
+            let (button, state) = (frozen.button, frozen.state);
+            self.start_button_grab(button, state, Some(window));
+            let event = Device {
+                code: xproto::BUTTON_PRESS_EVENT,
+                detail: button,
+                last: [1, 0],
+            };
+            let under = self.input.under;
+            self.send_device(&event, under, BUTTON_PRESS, state, false);
+            self.update_cursor();
+        }
+        self.thaw(frozen.events);
+    }
+
+    /// Takes what Windows told while the pointer was frozen.
+    fn thaw(&mut self, events: Vec<[u32; 5]>) {
+        for [kind, host, a, b, c] in events {
+            self.host_event(kind, host, a as i32, b as i32, c);
+        }
+    }
+
+    /// The grab a button press starts: one made beforehand, or the window that gets it. A
+    /// replayed press passes the grabs of `past` and of the windows above it.
+    fn start_button_grab(&mut self, button: u8, state: u16, past: Option<u32>) {
         let under = self.input.under;
+        let passed = past.map_or_else(Vec::new, |w| self.ancestors(w));
         let passive = self.ancestors(under).iter().rev().find_map(|&w| {
+            if passed.contains(&w) {
+                return None;
+            }
             self.input
                 .button_grabs
                 .iter()
@@ -666,7 +764,8 @@ impl X11 {
                 implicit: false,
                 passive: true,
                 key: 0,
-                xi: false,
+                xi: p.xi,
+                sync: p.sync,
             })
         } else {
             let press = xproto::BUTTON_PRESS_EVENT;
@@ -691,6 +790,7 @@ impl X11 {
                         passive: false,
                         key: 0,
                         xi,
+                        sync: false,
                     })
                 })
         };
@@ -736,7 +836,8 @@ impl X11 {
                     implicit: false,
                     passive: true,
                     key: keycode,
-                    xi: false,
+                    xi: p.xi,
+                    sync: false,
                 });
             }
         }
@@ -919,6 +1020,7 @@ impl X11 {
             passive: false,
             key: 0,
             xi: false,
+            sync: false,
         });
         self.update_cursor();
         xproto::GrabStatus::SUCCESS
@@ -928,6 +1030,9 @@ impl X11 {
         if self.input.grab.as_ref().is_some_and(|g| g.client == client) {
             self.input.grab = None;
             self.update_cursor();
+            if let Some(frozen) = self.input.frozen.take() {
+                self.thaw(frozen.events);
+            }
         }
     }
 
@@ -962,6 +1067,7 @@ impl X11 {
             passive: false,
             key: 0,
             xi: false,
+            sync: false,
         });
         xproto::GrabStatus::SUCCESS
     }
@@ -1016,6 +1122,7 @@ impl X11 {
         owner_events: bool,
         mask: u32,
         cursor: u32,
+        sync: bool,
     ) {
         self.ungrab_button(window, button, modifiers);
         self.input.button_grabs.push(Passive {
@@ -1026,6 +1133,8 @@ impl X11 {
             owner_events,
             mask,
             cursor,
+            xi: false,
+            sync,
         });
     }
 
@@ -1054,6 +1163,8 @@ impl X11 {
             owner_events,
             mask: KEY_PRESS | KEY_RELEASE,
             cursor: 0,
+            xi: false,
+            sync: false,
         });
     }
 
@@ -1063,6 +1174,43 @@ impl X11 {
                 && (key == 0 || p.detail == key)
                 && (modifiers == ANY_MODIFIER || p.modifiers == modifiers))
         });
+    }
+
+    /// XIPassiveGrabDevice of a button or a key: the grab of the core protocol, with events
+    /// of XInput 2.
+    pub(super) fn xi_passive_grab(&mut self, key: bool, grab: XiPassive) {
+        let XiPassive {
+            client,
+            window,
+            detail,
+            modifiers,
+            owner_events,
+            mask,
+            cursor,
+            sync,
+        } = grab;
+        if key {
+            self.grab_key(client, window, detail, modifiers, owner_events);
+        } else {
+            self.grab_button(
+                client,
+                window,
+                detail,
+                modifiers,
+                owner_events,
+                mask,
+                cursor,
+                sync,
+            );
+        }
+        let list = if key {
+            &mut self.input.key_grabs
+        } else {
+            &mut self.input.button_grabs
+        };
+        if let Some(p) = list.last_mut() {
+            (p.xi, p.mask) = (true, mask);
+        }
     }
 
     // ───────────── what changed around ─────────────
@@ -1117,7 +1265,9 @@ impl X11 {
     }
 
     pub(super) fn forget_client_input(&mut self, client: usize) {
-        self.input.grab.take_if(|g| g.client == client);
+        if self.input.grab.take_if(|g| g.client == client).is_some() {
+            self.input.frozen = None;
+        }
         self.input.keyboard.take_if(|g| g.client == client);
         self.input.xi.retain(|s| s.client != client);
         self.input.state_notice.retain(|&c| c != client);

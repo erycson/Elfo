@@ -105,9 +105,33 @@ elfo run --gui my-image my-program
 - Text copied in a program goes to the clipboard of Windows, and what is copied in Windows can be pasted in the program. As on Linux, a program only reads or writes the clipboard while one of its windows has the keyboard.
 - The compositor runs inside the sandbox; only the finished pixels reach the process that owns the windows, through shared memory. It needs the sandbox (`ELFO_SANDBOX=0` shows no windows).
 - Protocols: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (pointer and keyboard), `wl_output`, `wl_data_device_manager` (clipboard), `xdg_wm_base`, `xdg-decoration`.
-- X11: the core protocol (windows, drawing, pixmaps, events, selections), the XKEYBOARD, XInput2 (with smooth scrolling), MIT-SHM, RENDER and BIG-REQUESTS extensions, and the duties of a window manager, so no other one is needed. Core fonts are drawn with the Consolas of Windows. X programs have the clipboard of Windows too.
+- X11: the core protocol (windows, drawing, pixmaps, events, selections), the XKEYBOARD, XInput2 (with smooth scrolling), MIT-SHM, RENDER and BIG-REQUESTS extensions, and the duties of a window manager, so no other one is needed (an image may run its own, see below). Core fonts are drawn with the Consolas of Windows. X programs have the clipboard of Windows too.
 - Not supported: the X extensions RandR, XFIXES, SHAPE and GLX, GPU rendering (drawing is done in software, in shared memory), sound, drag and drop, and images in the clipboard.
 - Tested with the `foot` terminal, `xterm`, `xclock` and `xeyes` of Alpine and with Elfo's own test programs (`fixtures/musl/wayland.c` and `x11.c`), and with GTK 3, GTK 4, Qt 5 (`keepassxc`, over X11) and Qt 6 (`qterminal`) programs, over Wayland and over X11. There is no SHAPE extension, so windows are rectangles (`xeyes` shows a white background).
+
+### Whole desktops
+
+When a program in the container becomes the X11 window manager, as a desktop environment does, the whole X screen is shown as one borderless Windows window the size of the primary screen, and the guest's window manager places, decorates and focuses the windows inside it. XFCE 4 of Alpine runs this way: panel, menus, desktop icons, terminal, file manager, moving, maximizing and closing windows.
+
+```dockerfile
+FROM alpine:3.22
+RUN apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 font-dejavu adwaita-icon-theme
+RUN dbus-uuidgen --ensure=/etc/machine-id
+ENV XDG_SESSION_TYPE=x11
+CMD ["dbus-launch", "--exit-with-session", "startxfce4"]
+```
+
+```powershell
+elfo build -t my-desktop .
+```
+
+```powershell
+elfo run --gui my-desktop
+```
+
+- `ENV XDG_SESSION_TYPE=x11` tells Elfo the image is a desktop: toolkits are pointed at X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`) and no `WAYLAND_DISPLAY` is set, so no program opens a window outside the desktop.
+- Keys such as Alt+F4 go to the desktop. Switch away with Alt+Tab or the Windows taskbar; closing the "Elfo" window from the taskbar ends the session.
+- The screen keeps the size it started with, since there is no RandR extension. There is no system D-Bus, so features that need it, such as power management, are absent.
 
 ## Compose global options
 

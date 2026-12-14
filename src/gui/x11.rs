@@ -3,6 +3,7 @@
 //! a window of Windows. Requests are decoded by `x11rb-protocol`. Every window keeps its own
 //! pixels, so nothing has to be redrawn when windows cover each other.
 
+mod desktop;
 mod draw;
 mod font;
 mod input;
@@ -264,6 +265,8 @@ pub struct X11 {
     screen: (i32, i32),
     input: input::State,
     selection: selection::State,
+    /// A window manager of the container has the screen, see `desktop`.
+    desktop: bool,
     fonts: HashMap<(u32, u32), Rc<font::Font>>,
 }
 
@@ -306,6 +309,7 @@ impl X11 {
             screen,
             input: input::State::new(keysyms),
             selection: selection::State::default(),
+            desktop: false,
             fonts: HashMap::new(),
         };
         x.create_root();
@@ -371,6 +375,19 @@ impl X11 {
             );
             own.properties
                 .insert(name, property(utf8, 8, b"Elfo".to_vec()));
+        }
+    }
+
+    /// Takes back what `describe_window_manager` says: a window manager came to say it.
+    fn forget_window_manager(&mut self) {
+        for name in ["_NET_SUPPORTING_WM_CHECK", "_NET_SUPPORTED"] {
+            let atom = self.intern(name);
+            let removed = self
+                .window_mut(ROOT)
+                .is_some_and(|w| w.properties.remove(&atom).is_some());
+            if removed {
+                self.property_notify(ROOT, atom, true);
+            }
         }
     }
 
@@ -744,6 +761,7 @@ impl X11 {
             return;
         };
         files::close(c.fd);
+        self.save_windows(i);
         let mine = |id: u32| (id >> ID_SHIFT) as usize == i + 1;
         let windows: Vec<u32> = self
             .resources
@@ -762,6 +780,7 @@ impl X11 {
         }
         self.forget_client_input(i);
         self.forget_client_selections(i);
+        self.check_window_manager();
     }
 
     fn client_of(&self, id: u32) -> Option<usize> {
@@ -799,6 +818,27 @@ impl X11 {
             Some(Resource::Pixmap(p)) => Ok(p),
             _ => Err(Error(DRAWABLE, drawable)),
         }
+    }
+
+    /// What an area of a drawable shows: a window with the windows inside it, as
+    /// screenshots expect.
+    fn snapshot(&self, drawable: u32, area: Rect) -> Result<Image> {
+        let mut piece = self.image(drawable)?.crop(area).ok_or(Error(ALLOC, 0))?;
+        // The screen only has an image of its own on a desktop.
+        if self
+            .window(drawable)
+            .is_some_and(|w| !w.children.is_empty() && (drawable != ROOT || self.desktop))
+        {
+            let all = Rect {
+                x: 0,
+                y: 0,
+                w: area.w,
+                h: area.h,
+            };
+            let width = area.w as usize;
+            self.compose(drawable, (-area.x, -area.y), all, &mut piece.px, width, 0);
+        }
+        Ok(piece)
     }
 
     fn image_mut(&mut self, drawable: u32) -> Result<&mut Image> {
@@ -853,7 +893,18 @@ impl X11 {
         if area.w <= 0 || area.h <= 0 {
             return;
         }
-        if let Some((top, x, y)) = self.toplevel(window) {
+        // On a desktop the screen is the one window shown.
+        let shown = if !self.desktop {
+            self.toplevel(window)
+        } else if window == ROOT {
+            Some((ROOT, 0, 0))
+        } else {
+            self.toplevel(window).and_then(|(top, x, y)| {
+                let t = self.window(top)?;
+                Some((ROOT, x + t.x + t.border, y + t.y + t.border))
+            })
+        };
+        if let Some((top, x, y)) = shown {
             let area = Rect {
                 x: area.x + x,
                 y: area.y + y,
@@ -890,7 +941,8 @@ impl X11 {
         let Some(w) = self.window(window) else {
             return;
         };
-        if !w.mapped || w.input_only || w.parent != ROOT {
+        let screen = window == ROOT;
+        if !w.mapped || w.input_only || screen != self.desktop || !(screen || w.parent == ROOT) {
             return;
         }
         let size = (w.w.max(1), w.h.max(1));
@@ -904,7 +956,9 @@ impl X11 {
         };
         let mut area = area;
         if self.shown.get(&host).map(|s| s.size) != Some(size) {
-            let flags = if override_redirect {
+            let flags = if screen {
+                BORDERLESS | FIT | SCREEN | DESKTOP
+            } else if override_redirect {
                 POPUP | BORDERLESS | FIT | SCREEN
             } else if self.undecorated(window) {
                 BORDERLESS | FIT
@@ -920,7 +974,11 @@ impl X11 {
                 at.0 as u32,
                 at.1 as u32,
             ];
-            let title = self.title(window);
+            let title = if screen {
+                "Elfo".to_string()
+            } else {
+                self.title(window)
+            };
             let Some(r) = server::request(BUFFER, &words, title.as_bytes()) else {
                 return;
             };

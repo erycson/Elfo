@@ -2,6 +2,7 @@
 //! too). There is one master pointer and one master keyboard, each with the one device behind it, and the
 //! wheel comes as buttons 4 to 7.
 
+use super::input::{ANY_MODIFIER, XiPassive};
 use super::*;
 
 pub const XINPUT: u8 = 132;
@@ -16,6 +17,15 @@ const SLAVE_KEYBOARD: u16 = 5;
 /// Ids that stand for more than one device.
 const ALL_DEVICES: u16 = 0;
 const ALL_MASTERS: u16 = 1;
+
+/// A modifier set of XInput 2 as the core protocol writes it: bit 31 stands for any.
+fn core_modifiers(set: u32) -> u16 {
+    if set & 1 << 31 != 0 {
+        ANY_MODIFIER
+    } else {
+        (set & 0xff) as u16
+    }
+}
 
 /// What a client asked of one window for one device id: bit `n` is event type `n`.
 pub struct Selection {
@@ -137,9 +147,15 @@ impl X11 {
             2 => self.reply_bytes(i, 2, &[0; 24]),
             // XIQueryPointer
             40 => self.xi_query_pointer(i, whole(0)),
-            // XIWarpPointer, XIChangeHierarchy, XISetClientPointer, XIAllowEvents,
-            // XIPassiveUngrabDevice, XIChangeProperty, XIDeleteProperty, XIBarrierReleasePointer.
-            41 | 43 | 44 | 53 | 55 | 57 | 58 | 61 => {}
+            // SelectExtensionEvent (XInput 1), XIWarpPointer, XIChangeHierarchy,
+            // XISetClientPointer, XIChangeProperty, XIDeleteProperty, XIBarrierReleasePointer.
+            6 | 41 | 43 | 44 | 57 | 58 | 61 => {}
+            // XIAllowEvents: of the pointer, with the modes of the core protocol.
+            53 => {
+                if matches!(half(4), POINTER | SLAVE_POINTER) {
+                    self.allow_events(i, body.get(6).copied().unwrap_or(0));
+                }
+            }
             // XIChangeCursor
             42 => {
                 let (window, cursor) = (whole(0), whole(4));
@@ -210,7 +226,48 @@ impl X11 {
                 _ => self.ungrab_pointer(i),
             },
             // XIPassiveGrabDevice: none of the modifier sets failed.
-            54 => self.reply_bytes(i, 54, &[0; 24]),
+            54 => {
+                let (window, cursor, detail) = (whole(4), whole(8), whole(12));
+                let (modifiers, words) = (half(18), usize::from(half(20)));
+                let kind = body.get(22).copied().unwrap_or(0);
+                // Buttons and keys; grabs of the pointer entering a window are not made.
+                if let Ok(detail) = u8::try_from(detail)
+                    && kind < 2
+                {
+                    let mask = if words > 0 { whole(28) } else { 0 };
+                    for k in 0..usize::from(modifiers) {
+                        let set = whole(28 + 4 * words + 4 * k);
+                        self.xi_passive_grab(
+                            kind == 1,
+                            XiPassive {
+                                client: i,
+                                window,
+                                detail,
+                                modifiers: core_modifiers(set),
+                                owner_events: body.get(25) == Some(&1),
+                                mask,
+                                cursor,
+                                sync: body.get(23) == Some(&0),
+                            },
+                        );
+                    }
+                }
+                self.reply_bytes(i, 54, &[0; 24]);
+            }
+            // XIPassiveUngrabDevice
+            55 => {
+                let (window, detail, kind) = (whole(0), whole(4), body.get(12).copied());
+                if let Ok(detail) = u8::try_from(detail) {
+                    for k in 0..usize::from(half(10)) {
+                        let modifiers = core_modifiers(whole(16 + 4 * k));
+                        match kind {
+                            Some(0) => self.ungrab_button(window, detail, modifiers),
+                            Some(1) => self.ungrab_key(window, detail, modifiers),
+                            _ => {}
+                        }
+                    }
+                }
+            }
             // XIListProperties: none.
             56 => self.reply_bytes(i, 56, &[0; 24]),
             // XIGetProperty: there is none.

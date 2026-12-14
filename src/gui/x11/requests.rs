@@ -14,7 +14,7 @@ macro_rules! reply {
 
 const STRUCTURE_NOTIFY: u32 = 1 << 17;
 const SUBSTRUCTURE_NOTIFY: u32 = 1 << 19;
-const SUBSTRUCTURE_REDIRECT: u32 = 1 << 20;
+pub(super) const SUBSTRUCTURE_REDIRECT: u32 = 1 << 20;
 const EXPOSURE: u32 = 1 << 15;
 const VISIBILITY: u32 = 1 << 16;
 const PROPERTY_CHANGE: u32 = 1 << 22;
@@ -152,11 +152,15 @@ impl X11 {
             }
             R::MapWindow(r) => {
                 self.need_window(r.window)?;
-                self.map(r.window);
+                if !self.map_requested(i, r.window) {
+                    self.map(r.window);
+                }
             }
             R::MapSubwindows(r) => {
                 for child in self.need_window(r.window)?.children.clone() {
-                    self.map(child);
+                    if !self.map_requested(i, child) {
+                        self.map(child);
+                    }
                 }
             }
             R::UnmapWindow(r) => {
@@ -170,7 +174,9 @@ impl X11 {
             }
             R::ConfigureWindow(r) => {
                 self.need_window(r.window)?;
-                self.configure_window(r.window, &r.value_list);
+                if !self.configure_requested(i, r.window, &r.value_list) {
+                    self.configure_window(r.window, &r.value_list);
+                }
             }
             R::CirculateWindow(r) => {
                 let mut children = self.need_window(r.window)?.children.clone();
@@ -318,6 +324,7 @@ impl X11 {
                     r.owner_events,
                     u32::from(r.event_mask),
                     r.cursor,
+                    r.pointer_mode == xproto::GrabMode::SYNC,
                 );
             }
             R::UngrabButton(r) => {
@@ -343,7 +350,9 @@ impl X11 {
                 );
             }
             R::UngrabKey(r) => self.ungrab_key(r.grab_window, r.key, u16::from(r.modifiers)),
-            R::AllowEvents(_) | R::GrabServer(_) | R::UngrabServer(_) => {}
+            // Modes 0 to 2 are of the pointer: go on, go on to the next event, replay.
+            R::AllowEvents(r) => self.allow_events(i, u8::from(r.mode)),
+            R::GrabServer(_) | R::UngrabServer(_) => {}
             R::QueryPointer(r) => {
                 self.need_window(r.window)?;
                 self.query_pointer(i, r.window);
@@ -664,7 +673,7 @@ impl X11 {
                     _ => 0,
                 };
                 let area = rect(r.x, r.y, r.width, r.height);
-                let mut piece = self.image(r.drawable)?.crop(area).ok_or(Error(ALLOC, 0))?;
+                let mut piece = self.snapshot(r.drawable, area)?;
                 piece.px.iter_mut().for_each(|p| *p &= r.plane_mask);
                 let mut data = Vec::new();
                 draw::to_wire(&piece, &mut data);
@@ -1028,14 +1037,13 @@ impl X11 {
     ) -> Result {
         if let Some(mask) = v.event_mask {
             let mask = u32::from(mask);
-            // Only one window manager, and it is this server.
+            // One window manager for the children of a window.
             if mask & SUBSTRUCTURE_REDIRECT != 0
-                && (id == ROOT
-                    || self
-                        .need_window(id)?
-                        .masks
-                        .iter()
-                        .any(|m| m.0 != i && m.1 & SUBSTRUCTURE_REDIRECT != 0))
+                && self
+                    .need_window(id)?
+                    .masks
+                    .iter()
+                    .any(|m| m.0 != i && m.1 & SUBSTRUCTURE_REDIRECT != 0)
             {
                 return Err(Error(ACCESS, id));
             }
@@ -1080,6 +1088,9 @@ impl X11 {
         if let Some(c) = v.cursor {
             w.cursor = c;
             self.cursor_changed();
+        }
+        if id == ROOT {
+            self.check_window_manager();
         }
         Ok(())
     }
@@ -1227,7 +1238,9 @@ impl X11 {
         w.mapped = true;
         let (parent, override_redirect) = (w.parent, w.override_redirect);
         let toplevel = parent == ROOT;
-        if toplevel && !override_redirect {
+        // What a window manager does, when the server is the one.
+        let manage = toplevel && !override_redirect && !self.desktop;
+        if manage {
             self.set_wm_state(id, 1);
         }
         self.structure(id, |event| xproto::MapNotifyEvent {
@@ -1237,7 +1250,7 @@ impl X11 {
             window: id,
             override_redirect,
         });
-        if toplevel && !override_redirect {
+        if manage {
             self.tell_position(id);
         }
         if self.viewable(id) {
@@ -1261,7 +1274,7 @@ impl X11 {
             w: w.w + 2 * border,
             h: w.h + 2 * border,
         };
-        if parent == ROOT {
+        if parent == ROOT && !self.desktop {
             self.hide(id);
         } else {
             self.damage(parent, area);
@@ -1276,7 +1289,7 @@ impl X11 {
         if let Some(w) = self.window_mut(id) {
             w.mapped = false;
         }
-        if parent == ROOT {
+        if parent == ROOT && !self.desktop {
             self.set_wm_state(id, 0);
         }
         self.unviewable(id);
@@ -1307,7 +1320,7 @@ impl X11 {
         self.window_destroyed(id);
     }
 
-    fn reparent(&mut self, id: u32, parent: u32, x: i32, y: i32) -> Result {
+    pub(super) fn reparent(&mut self, id: u32, parent: u32, x: i32, y: i32) -> Result {
         let w = self.need_window(id)?;
         let (mapped, old, override_redirect) = (w.mapped, w.parent, w.override_redirect);
         // Not under itself.
@@ -1358,7 +1371,7 @@ impl X11 {
         };
         let (parent, mapped) = (w.parent, w.mapped);
         // A normal window of the screen is placed by the user.
-        let managed = parent == ROOT && !w.override_redirect;
+        let managed = parent == ROOT && !w.override_redirect && !self.desktop;
         let x = v.x.filter(|_| !managed).unwrap_or(w.x);
         let y = v.y.filter(|_| !managed).unwrap_or(w.y);
         let width = v.width.map_or(w.w, |v| v.clamp(1, 32767) as i32);
@@ -1391,7 +1404,7 @@ impl X11 {
             self.configure_notify(id, false);
         }
         if mapped {
-            if parent == ROOT {
+            if parent == ROOT && !self.desktop {
                 if moved {
                     self.moved_toplevel(id);
                 }
@@ -1539,7 +1552,7 @@ impl X11 {
         }
     }
 
-    fn property_notify(&mut self, window: u32, atom: u32, deleted: bool) {
+    pub(super) fn property_notify(&mut self, window: u32, atom: u32, deleted: bool) {
         let event = xproto::PropertyNotifyEvent {
             response_type: xproto::PROPERTY_NOTIFY_EVENT,
             sequence: 0,
@@ -1620,7 +1633,7 @@ impl X11 {
         }
         let code = event[0] & 0x7f;
         event[0] = code | 0x80;
-        if to == ROOT && code == xproto::CLIENT_MESSAGE_EVENT {
+        if to == ROOT && code == xproto::CLIENT_MESSAGE_EVENT && !self.desktop {
             self.message_to_manager(&event);
         }
         if to == CLIP_WINDOW && code == xproto::SELECTION_NOTIFY_EVENT {

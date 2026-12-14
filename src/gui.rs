@@ -47,6 +47,9 @@ pub const BORDERLESS: u32 = 2;
 pub const POPUP: u32 = 4;
 /// The position given is on the screen, not inside the parent.
 pub const SCREEN: u32 = 8;
+/// The whole screen of an X server with a window manager of its own: keys that close windows
+/// go to it, and closing the window of Windows ends the session.
+pub const DESKTOP: u32 = 16;
 
 /// `ACTION` codes.
 pub const MOVE: u32 = 1;
