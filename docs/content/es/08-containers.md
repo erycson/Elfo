@@ -113,6 +113,8 @@ elfo run --gui mi-imagen mi-programa
 
 Cuando un programa del contenedor se convierte en el gestor de ventanas de X11, como hace un entorno de escritorio, toda la pantalla X se muestra como una sola ventana de Windows, sin bordes y del tamaño de la pantalla principal, y el gestor de ventanas del invitado coloca, decora y enfoca las ventanas que hay dentro. XFCE 4 de Alpine funciona así: panel, menús, iconos del escritorio, terminal, gestor de archivos, mover, maximizar y cerrar ventanas.
 
+![XFCE de Alpine en un contenedor de Elfo en Windows](../../assets/xfce.jpg)
+
 ```dockerfile
 FROM alpine:3.22
 RUN apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 font-dejavu adwaita-icon-theme

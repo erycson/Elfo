@@ -9,6 +9,32 @@ elfo run --rm alpine uname -a
 # Linux d3f7b2f9fa0b 6.1.0-elfo #1 elfo x86_64 Linux
 ```
 
+## Linux desktop and graphical programs
+
+`elfo run --gui` shows Linux programs, Wayland or X11, as native Windows windows, with keyboard, mouse and clipboard. Whole desktops run too: this is XFCE of Alpine, in a container. No VNC, no X server to install and no virtual machine, because Elfo speaks both protocols itself.
+
+![XFCE of Alpine running in an Elfo container on Windows](docs/assets/xfce.jpg)
+
+Save this as `Dockerfile`:
+
+```dockerfile
+FROM alpine:3.22
+RUN apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 font-dejavu adwaita-icon-theme
+RUN dbus-uuidgen --ensure=/etc/machine-id
+ENV XDG_SESSION_TYPE=x11
+CMD ["dbus-launch", "--exit-with-session", "startxfce4"]
+```
+
+```powershell
+elfo build -t my-desktop .
+```
+
+```powershell
+elfo run --rm --gui my-desktop
+```
+
+GTK 3, GTK 4, Qt 5 and Qt 6 programs have been run this way. Drawing is done in software: there is no GPU or sound yet. Details in [Graphical programs](docs/content/en/08-containers.md#graphical-programs).
+
 ## Quick start
 
 Requirements: Windows 10 1803 or later (developed and tested on Windows 11), 64-bit, and Rust 1.85 or later.
@@ -43,7 +69,7 @@ elfo .\busybox echo hi
 - **Docker workflow:** `run`, `exec`, `logs`, `ps`, `stats`, `cp`, `commit`, `build` (Dockerfile), `pull`, `push`, `save`, `load`, volumes, networks, port publishing, health checks and restart policies.
 - **Compose:** projects, `depends_on`, profiles, networks, volumes and `develop.watch`.
 - **Isolation and limits:** Windows AppContainer and Job Objects, with memory, CPU and process limits; volumes opened directly through per-volume permissions.
-- **Graphical programs:** `run --gui` shows Wayland and X11 programs as native Windows windows, with keyboard, mouse and clipboard. Whole desktops run too: XFCE, with its panel, menus and window manager. No VNC and no X server to install: Elfo speaks both protocols itself.
+- **Graphical programs:** `run --gui`, up to whole desktops (see above).
 
 ## How it works
 
@@ -54,21 +80,21 @@ elfo .\busybox echo hi
 
 ## Performance
 
-One PC (Intel Core i9-13900K, 64 GB, Windows 11), same images, 1 CPU and 2 GiB per container, median of 5 rounds. Docker is Docker Desktop on WSL2.
+One PC (Intel Core i9-13900K, 64 GB, Windows 11), same images, 1 CPU and 2 GiB per container, median of 5 rounds. Docker is Docker Desktop on WSL2. The database clients (`redis-benchmark`, `pgbench`, `mysql`) run inside the container.
 
 | Test | Elfo | Docker |
 | --- | ---: | ---: |
-| Start a container (`run --rm alpine true`) | 50 ms | 132 ms |
-| SHA-256 of 1 GB | 2.94 s | 3.22 s |
-| Write 512 MB to a volume, with fsync | 0.24 s | 0.22 s |
-| MySQL: insert 300,000 rows | 1.77 s | 1.31 s |
-| PostgreSQL: pgbench transactions per second | 2,060 | 2,728 |
-| Redis: `SET` per second | 67,000 | 127,000 |
-| 500 new processes | 0.96 s | 0.13 s |
-| Create 2,000 small files in a volume | 0.36 s | 0.02 s |
-| Redis memory at rest | 32 MiB | 5.2 MiB |
+| Start a container (`run --rm alpine true`) | 90 ms | 133 ms |
+| SHA-256 of 1 GB | 3.00 s | 3.21 s |
+| Write 512 MB to a volume, with fsync | 0.25 s | 0.20 s |
+| MySQL: insert 300,000 rows | 1.61 s | 1.29 s |
+| PostgreSQL: pgbench transactions per second | 2,080 | 2,570 |
+| Redis: `SET` per second | 175,000 | 124,000 |
+| 500 new processes | 1.44 s | 0.15 s |
+| Create 2,000 small files in a volume | 0.46 s | 0.03 s |
+| Redis memory at rest | 28 MiB | 7.7 MiB |
 
-In short: plain CPU work is on par and starting containers is faster, while creating processes, many small files and heavy loopback traffic are clearly slower, mostly because of what the Windows kernel charges for them.
+In short: plain CPU work is on par, and starting containers and Redis requests are faster. Creating processes and many small files are clearly slower, largely because of what the Windows kernel charges for them, and PostgreSQL and memory use are behind too.
 
 ## Limitations
 

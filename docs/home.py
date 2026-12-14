@@ -130,6 +130,12 @@ ICONS = [
 # Sections below the hero. Each item of "steps" is (title, text, command).
 MORE = {
     "en": {
+        "desktop": ("Graphical programs", "A Linux desktop in a Windows window",
+                    "<code>run --gui</code> shows Linux programs as native Windows windows, with keyboard, mouse and "
+                    "clipboard, and runs whole desktops: below is XFCE of Alpine, in a container. No VNC, no X server "
+                    "to install, no virtual machine: Elfo speaks Wayland and X11 itself. Drawing is done in software; "
+                    "there is no GPU or sound yet.",
+                    "XFCE desktop running in an Elfo container on Windows", "How to build it"),
         "run": ("What runs", "Real software, unmodified", "Official Linux images, run by Elfo on this machine. "
                 "Each command below was executed and answered."),
         "speed": ("Benchmarks", "Measured, not promised", "Same binaries on both sides: Elfo on Windows and Docker on "
@@ -146,6 +152,12 @@ MORE = {
         "foot": "Linux x86-64 containers on Windows, written in Rust.",
     },
     "pt": {
+        "desktop": ("Programas gráficos", "Um desktop Linux numa janela do Windows",
+                    "<code>run --gui</code> mostra programas Linux como janelas nativas do Windows, com teclado, mouse "
+                    "e área de transferência, e roda desktops inteiros: abaixo está o XFCE do Alpine, num contêiner. "
+                    "Sem VNC, sem servidor X para instalar, sem máquina virtual: o próprio Elfo fala Wayland e X11. "
+                    "O desenho é feito por software; ainda não há GPU nem som.",
+                    "Desktop XFCE rodando num contêiner do Elfo no Windows", "Como montar"),
         "run": ("O que roda", "Software de verdade, sem modificação", "Imagens Linux oficiais, executadas pelo Elfo "
                 "nesta máquina. Cada comando abaixo foi executado e respondeu."),
         "speed": ("Benchmarks", "Medido, não prometido", "Os mesmos binários dos dois lados: Elfo no Windows e Docker "
@@ -162,6 +174,12 @@ MORE = {
         "foot": "Contêineres Linux x86-64 no Windows, escrito em Rust.",
     },
     "es": {
+        "desktop": ("Programas gráficos", "Un escritorio Linux en una ventana de Windows",
+                    "<code>run --gui</code> muestra programas Linux como ventanas nativas de Windows, con teclado, ratón "
+                    "y portapapeles, y ejecuta escritorios completos: abajo está XFCE de Alpine, en un contenedor. Sin "
+                    "VNC, sin servidor X que instalar, sin máquina virtual: el propio Elfo habla Wayland y X11. El "
+                    "dibujo se hace por software; todavía no hay GPU ni sonido.",
+                    "Escritorio XFCE en un contenedor de Elfo en Windows", "Cómo montarlo"),
         "run": ("Qué se ejecuta", "Software real, sin modificar", "Imágenes Linux oficiales, ejecutadas por Elfo en "
                 "esta máquina. Cada comando de abajo se ejecutó y respondió."),
         "speed": ("Benchmarks", "Medido, no prometido", "Los mismos binarios en ambos lados: Elfo en Windows y Docker "
@@ -178,6 +196,11 @@ MORE = {
         "foot": "Contenedores Linux x86-64 en Windows, escrito en Rust.",
     },
     "zh": {
+        "desktop": ("图形程序", "Windows 窗口里的 Linux 桌面",
+                    "<code>run --gui</code> 把 Linux 程序显示为原生 Windows 窗口，支持键盘、鼠标和剪贴板，还能运行整个桌面："
+                    "下图是容器里的 Alpine XFCE。不用 VNC，不用安装 X 服务器，也不用虚拟机：Elfo 自己实现了 Wayland 和 X11。"
+                    "画面由软件绘制，暂时没有 GPU 和声音。",
+                    "Windows 上 Elfo 容器中运行的 XFCE 桌面", "如何构建"),
         "run": ("能运行什么", "真实软件，无需修改", "由 Elfo 在本机运行的官方 Linux 镜像。下面的每条命令都实际执行并得到了响应。"),
         "speed": ("性能测试", "实测数据，不靠承诺", "两边使用相同的二进制文件：Windows 上的 Elfo 与 WSL2 虚拟机中的 Docker，在同一台电脑上。"),
         "start": ("如何开始", "三条命令", [

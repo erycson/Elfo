@@ -186,6 +186,16 @@ def apps_section(lang, more):
             f'<div class="grid">{items}</div></div></section>')
 
 
+def desktop_section(lang, more):
+    """Graphical programs, with a real screenshot of a desktop running in a container."""
+    eyebrow, title, sub, alt, link = more["desktop"]
+    commands = "elfo build -t my-desktop .\nelfo run --gui my-desktop"
+    return (f'<section class="section" id="desktop"><div class="bar">{heading(eyebrow, title, sub)}'
+            f'<img class="screen" src="../assets/xfce.jpg" alt="{alt}" loading="lazy" width="1920" height="804">'
+            f'<div class="under"><pre><code>{commands}</code></pre>'
+            f'<a class="btn big" href="containers/#graphical-programs">{link} &rarr;</a></div></div></section>')
+
+
 def bench_section(lang, more):
     """Times measured on one PC (data.py); in every chart a shorter bar is better."""
     if not BENCHES:
@@ -239,6 +249,7 @@ def landing(lang):
 </div></section>
 <section class="cards"><div class="bar">{cards}</div></section>
 <div class="strip"><div class="facts">{facts}</div></div>
+{desktop_section(lang, more)}
 {apps_section(lang, more)}
 {bench_section(lang, more)}
 <section class="section tint"><div class="bar">{heading(eyebrow, title)}<div class="steps">{steps}</div></div></section>
@@ -260,6 +271,7 @@ def build():
     (OUT / "style.css").write_text(css, encoding="utf-8")
     (OUT / "site.js").write_text(js, encoding="utf-8")
     (OUT / ".nojekyll").write_text("")
+    shutil.copytree(ROOT / "assets", OUT / "assets")
     all_pages = {l[0]: pages(l[0]) for l in LANGS}
     base = [p["slug"] for p in all_pages["en"]]
     for code, name, _doc, _s in LANGS:

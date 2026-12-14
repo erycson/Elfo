@@ -113,6 +113,8 @@ elfo run --gui my-image my-program
 
 当容器中的某个程序成为 X11 窗口管理器时（桌面环境就是如此），整个 X 屏幕会显示为一个无边框、与主屏幕同样大小的 Windows 窗口，由客户机的窗口管理器在其中放置、装饰和聚焦各个窗口。Alpine 的 XFCE 4 就是这样运行的：面板、菜单、桌面图标、终端、文件管理器，以及窗口的移动、最大化和关闭。
 
+![Windows 上 Elfo 容器中运行的 Alpine XFCE](../../assets/xfce.jpg)
+
 ```dockerfile
 FROM alpine:3.22
 RUN apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 font-dejavu adwaita-icon-theme

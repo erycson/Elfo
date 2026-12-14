@@ -113,6 +113,8 @@ elfo run --gui my-image my-program
 
 When a program in the container becomes the X11 window manager, as a desktop environment does, the whole X screen is shown as one borderless Windows window the size of the primary screen, and the guest's window manager places, decorates and focuses the windows inside it. XFCE 4 of Alpine runs this way: panel, menus, desktop icons, terminal, file manager, moving, maximizing and closing windows.
 
+![XFCE of Alpine running in an Elfo container on Windows](../../assets/xfce.jpg)
+
 ```dockerfile
 FROM alpine:3.22
 RUN apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 font-dejavu adwaita-icon-theme

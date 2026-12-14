@@ -113,6 +113,8 @@ elfo run --gui minha-imagem meu-programa
 
 Quando um programa do contêiner vira o gerenciador de janelas do X11, como faz um ambiente de área de trabalho, a tela X inteira aparece como uma única janela do Windows, sem bordas e do tamanho da tela principal, e o gerenciador de janelas do convidado posiciona, decora e dá foco às janelas lá dentro. O XFCE 4 do Alpine roda assim: painel, menus, ícones na área de trabalho, terminal, gerenciador de arquivos, mover, maximizar e fechar janelas.
 
+![XFCE do Alpine rodando num contêiner do Elfo no Windows](../../assets/xfce.jpg)
+
 ```dockerfile
 FROM alpine:3.22
 RUN apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 font-dejavu adwaita-icon-theme
