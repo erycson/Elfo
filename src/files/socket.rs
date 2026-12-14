@@ -121,7 +121,7 @@ fn bind_elsewhere(s: ws::SOCKET, family: i32) -> bool {
 /// Windows hands out local ports in order without skipping one whose earlier connection to the
 /// same destination is still in TIME_WAIT, and the socket that got such a port stays unusable;
 /// it also runs out of them after about 16 thousand connections. Linux does neither on the
-/// loopback. With `family` (a TCP socket the guest did not bind) the socket is replaced.
+/// loopback. With `family` (a TCP socket the guest did not bind to a port) the socket is replaced.
 fn host_connect(connection: &Connection, family: Option<i32>, h: &[u8]) -> i32 {
     let mut tries = 0;
     loop {
@@ -181,7 +181,7 @@ pub struct Socket {
     pub kind: u32,
     pub protocol: u32,
     pub without_wait: AtomicBool,
-    /// The guest called `bind`: the local address is its choice.
+    /// The guest called `bind` with a port: the local end is its choice.
     bound: AtomicBool,
     /// Non-blocking `connect`: 0 none, 1 in progress (on a thread), 2 finished with
     /// `error` (0 or negative errno, delivered once through SO_ERROR).
@@ -987,7 +987,10 @@ impl Socket {
     }
 
     pub fn bind(&self, end: &[u8]) -> Result<(), i64> {
-        self.bound.store(true, Ordering::Relaxed);
+        // Port 0 (netcat does this) leaves the choice to the system.
+        if end.get(2..4) != Some(&[0, 0]) {
+            self.bound.store(true, Ordering::Relaxed);
+        }
         if self.domain == AF_NETLINK {
             if family(end) != AF_NETLINK || end.len() < 12 {
                 return Err(-EINVAL);
