@@ -51,6 +51,8 @@ Programas Linux x86-64 chamam o kernel com a instrução `syscall` (bytes `0F 05
 - A substituição padrão é `int3` mais um `nop`. O breakpoint gera uma exceção, e o VEH trata a chamada e retoma a execução logo depois dela.
 - Caminho mais rápido: quando existe uma janela de pelo menos 5 bytes terminando na `syscall`, ela é substituída por um `jmp rel32` para um pequeno stub que chama o tradutor diretamente (`sys::fast`). Uma janela só é usada se nenhuma instrução nela desvia o fluxo ou usa endereçamento relativo a RIP, e se nenhum alvo de salto cai dentro dela. Caso contrário, o Elfo recorre ao `int3`.
 
+Como no Linux, uma syscall, inclusive o `fork`, não altera nenhum registrador além de `rax`, `rcx` e `r11`. Código do Windows pode alterar parte dos registradores SIMD, e um processo clonado começa sem os demais, por isso o stub guarda `xmm`, `ymm`, `zmm` e `mxcsr` na pilha durante a chamada (`simd.rs`).
+
 Definir `ELFO_NO_TRAMP` (com qualquer valor) desativa os stubs de salto, o que é útil para comparar os dois caminhos.
 
 Somente bytes em limites de instrução são alterados. O código executável é uma cópia privada, reescrita uma vez e depois tornada somente leitura e execução (W^X). Regiões que o programa mapeia como leitura-escrita-execução são tratadas página por página.

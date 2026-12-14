@@ -51,6 +51,7 @@ mod scans;
 mod section;
 mod sha256;
 mod signals;
+mod simd;
 mod sites;
 mod stack;
 mod status;

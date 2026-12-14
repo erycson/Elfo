@@ -24,7 +24,7 @@ use crate::elf::{Elf, PF_X};
 use crate::fsemu::TEB_FS_OFF;
 use crate::scans::{self, Found};
 use crate::signals::delivery;
-use crate::{elf_image, mem, mm, process, sys, trace};
+use crate::{elf_image, mem, mm, process, trace};
 use iced_x86::{
     Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, InstructionInfoFactory,
     MemoryOperand, Mnemonic, OpKind, Register,
@@ -447,7 +447,7 @@ fn load_base_fs(r: Register) -> [u8; 9] {
 const CLONE_INT3: usize = 25;
 
 fn body_sys(reloc: &[u8]) -> Vec<u8> {
-    let fast = sys::fast as *const () as usize as u64;
+    let fast = crate::simd::entry() as u64;
     let mut c: Vec<u8> = Vec::with_capacity(STUB_MAX);
     // 1) original instructions of the window (rax receives the syscall number here)
     c.extend_from_slice(reloc);

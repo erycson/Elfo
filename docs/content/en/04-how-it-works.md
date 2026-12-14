@@ -51,6 +51,8 @@ x86-64 Linux programs call the kernel with the `syscall` instruction (bytes `0F 
 - The default replacement is `int3` plus a `nop`. The breakpoint raises an exception, and the VEH handles the call and resumes after it.
 - Faster path: when a window of at least 5 bytes ends in the `syscall`, it is replaced by a `jmp rel32` to a small stub that calls the translator directly (`sys::fast`). A window is used only if no instruction in it branches or uses RIP-relative addressing, and no jump target lands inside it. Otherwise Elfo falls back to `int3`.
 
+As on Linux, a system call, `fork` included, leaves every register but `rax`, `rcx` and `r11` unchanged. Windows code may change some of the SIMD registers, and a cloned process starts without the others, so the stub keeps `xmm`, `ymm`, `zmm` and `mxcsr` on the stack around the call (`simd.rs`).
+
 Setting `ELFO_NO_TRAMP` (any value) disables the jump stubs, which is useful to compare the two paths.
 
 Only bytes on instruction boundaries are changed. Executable code is a private copy, rewritten once and then made read-execute (W^X). Regions that the program maps read-write-execute are handled page by page.
