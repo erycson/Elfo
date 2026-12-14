@@ -193,6 +193,48 @@ impl State {
     }
 }
 
+/// Who is told of a move from one window to another, in order, as the protocol lays out
+/// both crossings and focus changes: (window, entering, detail). Each window comes as its
+/// line up to the root, empty for no window.
+fn transitions(up_from: &[u32], up_to: &[u32]) -> Vec<(u32, bool, u8)> {
+    let (from, to) = (up_from.first(), up_to.first());
+    // Details: Ancestor 0, Virtual 1, Inferior 2, Nonlinear 3, NonlinearVirtual 4.
+    let inward = from.is_some_and(|w| up_to.contains(w));
+    let outward = to.is_some_and(|w| up_from.contains(w));
+    let (leave, leave_between, enter, enter_between) = if inward {
+        (2, 1, 0, 1)
+    } else if outward {
+        (0, 1, 2, 1)
+    } else {
+        (3, 4, 3, 4)
+    };
+    let common = up_from.iter().find(|w| up_to.contains(w));
+    let short = |w: &&u32| Some(*w) != common;
+    let mut told = Vec::new();
+    if let Some(&from) = from
+        && (Some(&from) != common || inward)
+    {
+        told.push((from, false, leave));
+        // Going inward there is nothing between: what is above `from` sees no change.
+        if !inward {
+            for &w in up_from.iter().skip(1).take_while(short) {
+                told.push((w, false, leave_between));
+            }
+        }
+    }
+    if let Some(&to) = to
+        && (Some(&to) != common || outward)
+    {
+        let above = up_to.iter().skip(1).take_while(short).filter(|_| !outward);
+        let between: Vec<u32> = above.copied().collect();
+        for &w in between.iter().rev() {
+            told.push((w, true, enter_between));
+        }
+        told.push((to, true, enter));
+    }
+    told
+}
+
 /// An input or crossing event: the two kinds have the same layout but for the last two bytes.
 struct Device {
     code: u8,
@@ -875,40 +917,14 @@ impl X11 {
     }
 
     fn crossing(&mut self, from: u32, to: u32) {
-        let up_from = self.ancestors(from);
-        let up_to = self.ancestors(to);
-        // Details: Ancestor 0, Virtual 1, Inferior 2, Nonlinear 3, NonlinearVirtual 4.
-        let inward = up_to.contains(&from);
-        let outward = up_from.contains(&to);
-        let (leave, leave_between, enter, enter_between) = if inward {
-            (2, 1, 0, 1)
-        } else if outward {
-            (0, 1, 2, 1)
-        } else {
-            (3, 4, 3, 4)
-        };
-        let common = up_from
-            .iter()
-            .find(|w| up_to.contains(w))
-            .copied()
-            .unwrap_or(ROOT);
-        if from != common || inward {
-            self.cross(from, xproto::LEAVE_NOTIFY_EVENT, leave);
-            for &w in up_from.iter().skip(1).take_while(|&&w| w != common) {
-                self.cross(w, xproto::LEAVE_NOTIFY_EVENT, leave_between);
-            }
-        }
-        if to != common || outward {
-            let between: Vec<u32> = up_to
-                .iter()
-                .skip(1)
-                .take_while(|&&w| w != common)
-                .copied()
-                .collect();
-            for &w in between.iter().rev() {
-                self.cross(w, xproto::ENTER_NOTIFY_EVENT, enter_between);
-            }
-            self.cross(to, xproto::ENTER_NOTIFY_EVENT, enter);
+        let (up_from, up_to) = (self.ancestors(from), self.ancestors(to));
+        for (window, entering, detail) in transitions(&up_from, &up_to) {
+            let code = if entering {
+                xproto::ENTER_NOTIFY_EVENT
+            } else {
+                xproto::LEAVE_NOTIFY_EVENT
+            };
+            self.cross(window, code, detail);
         }
     }
 
@@ -964,24 +980,29 @@ impl X11 {
             return;
         }
         self.input.focus = focus;
-        for (window, code) in [
-            (old, xproto::FOCUS_OUT_EVENT),
-            (focus, xproto::FOCUS_IN_EVENT),
-        ] {
-            if window <= 1 {
-                continue;
-            }
+        // A window whose own child takes the focus is told that it stays inside it: window
+        // managers would take it for lost otherwise (GTK focuses a child of its windows).
+        // `None` (0) and `PointerRoot` (1) are no window.
+        let line = |w: u32| {
+            if w > 1 { self.ancestors(w) } else { Vec::new() }
+        };
+        let (up_from, up_to) = (line(old), line(focus));
+        for (window, entering, detail) in transitions(&up_from, &up_to) {
+            let code = if entering {
+                xproto::FOCUS_IN_EVENT
+            } else {
+                xproto::FOCUS_OUT_EVENT
+            };
             let event = xproto::FocusInEvent {
                 response_type: code,
-                // Nonlinear.
-                detail: xproto::NotifyDetail::from(3u8),
+                detail: xproto::NotifyDetail::from(detail),
                 sequence: 0,
                 event: window,
                 mode: xproto::NotifyMode::NORMAL,
             };
             self.deliver(window, FOCUS_CHANGE, event.into());
             let wire = self
-                .wire(code, 3, window, window, self.state_bits())
+                .wire(code, detail, window, window, self.state_bits())
                 .bytes();
             for (client, _) in self.selectors(window, code) {
                 self.long_event(client, &wire);
@@ -1485,5 +1506,31 @@ impl X11 {
             }
         }
         self.input.cursors.insert(host, shape);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transitions;
+
+    #[test]
+    fn a_window_manager_keeps_the_focus_its_frame_hands_down() {
+        // Root 9, a frame 5 and the program's window 2 inside it, another window 7.
+        let (root, frame, client, other) = ([9], [5, 9], [2, 5, 9], [7, 9]);
+        // The frame is told the focus stays inside it.
+        assert_eq!(transitions(&frame, &client), [(5, false, 2), (2, true, 0)]);
+        assert_eq!(transitions(&client, &frame), [(2, false, 0), (5, true, 2)]);
+        assert_eq!(
+            transitions(&client, &other),
+            [(2, false, 3), (5, false, 4), (7, true, 3)]
+        );
+        assert_eq!(
+            transitions(&[], &client),
+            [(9, true, 4), (5, true, 4), (2, true, 3)]
+        );
+        assert_eq!(
+            transitions(&client, &root),
+            [(2, false, 0), (5, false, 1), (9, true, 2)]
+        );
     }
 }
