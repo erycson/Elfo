@@ -25,10 +25,12 @@ use windows_sys::Win32::System::Console::{
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, ExitProcess, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE,
-    OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, SetEvent,
-    TerminateProcess, TlsAlloc, WaitForMultipleObjects, WaitForSingleObject,
+    CRITICAL_SECTION, CreateEventW, ExitProcess, GetCurrentProcess, GetCurrentThreadId,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, SetEvent, TerminateProcess, TlsAlloc,
+    WaitForMultipleObjects, WaitForSingleObject, WakeByAddressAll,
 };
 
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -261,12 +263,17 @@ fn clone_process(
             )
         }
     };
+    // Threads that `for_world` does not see (one starting or ending, or one of Windows) also use
+    // these locks. The clone leaves them free in the child, but not their lists of waiters.
+    let locks = [heap_lock(), Some(peb_lock(0x38)), Some(peb_lock(0x110))];
     let mut st = run();
     // The limit may be taken by a child that was reaped and is not gone yet.
     if st < 0 && wait_dying() {
         st = run();
     }
     if st == STATUS_PROCESS_CLONED {
+        // First, while this process has only one thread.
+        locks.into_iter().flatten().for_each(forget_waiters);
         CLONED.store(true, Ordering::Relaxed);
         DONE.store(done as usize, Ordering::Relaxed);
         crate::hostfs::in_child(channel);
@@ -371,6 +378,58 @@ fn clone_process(
         unsafe { mem::write(ptid, 4, u64::from(child_virtual)) };
     }
     i64::from(child_virtual)
+}
+
+/// The critical section of the process heap (an NT heap): the pointer in the heap's header whose
+/// target names this thread as the owner while it holds the heap. Found once, as its place varies
+/// with the version of Windows.
+fn heap_lock() -> Option<usize> {
+    static LOCK: OnceLock<Option<usize>> = OnceLock::new();
+    *LOCK.get_or_init(|| {
+        // SAFETY: the default heap of the process.
+        let heap = unsafe { GetProcessHeap() };
+        // SAFETY: as above; unlocked below.
+        if unsafe { HeapLock(heap) } == 0 {
+            return None;
+        }
+        let base = heap as usize;
+        // SAFETY: the id of the calling thread.
+        let me = unsafe { GetCurrentThreadId() } as usize;
+        let found = (0..0x400).step_by(size_of::<usize>()).find_map(|at| {
+            // SAFETY: the first page of a heap is its header, always committed.
+            let p = unsafe { *((base + at) as *const usize) };
+            // SAFETY: inside that page: the owner of a CRITICAL_SECTION is at offset 16.
+            (p > base
+                && p < base + 0xFE0
+                && p % 8 == 0
+                && unsafe { *((p + 16) as *const usize) } == me)
+                .then_some(p)
+        });
+        // SAFETY: locked above.
+        unsafe { HeapUnlock(heap) };
+        found
+    })
+}
+
+/// A critical section that the PEB points to: `FastPebLock` (0x38) or `LoaderLock` (0x110).
+fn peb_lock(offset: usize) -> usize {
+    let lock: usize;
+    // SAFETY: the PEB is at gs:[0x60] and both fields are pointers, at fixed places on x64.
+    unsafe {
+        std::arch::asm!("mov {p}, qword ptr gs:[0x60]", "mov {p}, qword ptr [{p} + {o}]",
+            p = out(reg) lock, o = in(reg) offset, options(nostack, readonly, preserves_flags));
+    }
+    lock
+}
+
+/// Who waits for a lock does so in a list of the process, which the clone copies: threads of the
+/// parent stay in it, and the next release would wake one of them instead of a thread that exists
+/// here. Waking all of them empties the list.
+fn forget_waiters(lock: usize) {
+    for field in (0..size_of::<CRITICAL_SECTION>()).step_by(4) {
+        // SAFETY: only wakes whoever waits on the address.
+        unsafe { WakeByAddressAll((lock + field) as *const c_void) };
+    }
 }
 
 fn inheritable_event() -> HANDLE {
