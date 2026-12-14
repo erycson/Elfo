@@ -66,6 +66,8 @@ pub struct Socket {
     deadline_rx: AtomicU64,
     deadline_tx: AtomicU64,
     listening: AtomicBool,
+    /// `shutdown(SHUT_RD)`: Linux then reports the end of the stream, Windows says nothing.
+    shut_read: AtomicBool,
     /// AppContainer: Windows refuses loopback into the box, so a published port has a second
     /// socket that the parent creates outside (0 = none).
     outer: AtomicUsize,
@@ -354,6 +356,7 @@ impl Socket {
             deadline_rx: AtomicU64::new(0),
             deadline_tx: AtomicU64::new(0),
             listening: AtomicBool::new(false),
+            shut_read: AtomicBool::new(false),
             outer: AtomicUsize::new(0),
             outer_at: Mutex::new(None),
             outer_peers: Mutex::new(HashSet::new()),
@@ -606,14 +609,7 @@ impl Socket {
     fn probe(&self, wants: i16, ms: i32) -> i16 {
         let read = wants & ws::POLLRDNORM != 0;
         let write = wants & ws::POLLWRNORM != 0;
-        // The end of the connection is always asked for, as `WSAPoll` does.
-        let mut events = afd::DISCONNECT | afd::ABORT | afd::CONNECT_FAIL | afd::LOCAL_CLOSE;
-        if read {
-            events |= afd::RECEIVE | afd::ACCEPT;
-        }
-        if write {
-            events |= afd::SEND;
-        }
+        let events = asked(read, write);
         let one = |socket| afd::Watch { socket, events };
         let outer = self.outer();
         let watches = [one(self.s), one(outer.unwrap_or(self.s))];
@@ -622,25 +618,7 @@ impl Socket {
         let Some(seen) = afd::poll(&watches[..n], timeout) else {
             return ws::POLLERR;
         };
-        // The same answers `WSAPoll` gives for these events.
-        let failed = seen & (afd::ABORT | afd::CONNECT_FAIL) != 0;
-        let mut r = 0;
-        if read && seen & (afd::RECEIVE | afd::ACCEPT) != 0 {
-            r |= ws::POLLRDNORM;
-        }
-        if write && (seen & afd::SEND != 0 || failed) {
-            r |= ws::POLLWRNORM;
-        }
-        if failed {
-            r |= ws::POLLERR | ws::POLLHUP;
-        }
-        if seen & afd::DISCONNECT != 0 {
-            r |= ws::POLLHUP;
-        }
-        if seen & afd::LOCAL_CLOSE != 0 {
-            r |= ws::POLLNVAL;
-        }
-        r
+        answers(seen, read, write)
     }
 
     /// Asks the parent for the published socket at `at` (a host `sockaddr`), with this socket's
@@ -744,6 +722,9 @@ impl Socket {
         if wants & (POLLIN | 0x40) != 0 {
             events |= afd::RECEIVE | afd::DISCONNECT | afd::ACCEPT;
         }
+        if wants & POLLRDHUP != 0 {
+            events |= afd::DISCONNECT;
+        }
         if wants & (POLLOUT | 0x100) != 0 {
             events |= afd::SEND | afd::CONNECT_FAIL;
         }
@@ -754,26 +735,79 @@ impl Socket {
 
     /// Events ready, in Linux bits.
     pub fn ready(&self) -> u32 {
+        self.known()
+            .unwrap_or_else(|| self.linux(self.probe(ws::POLLRDNORM | ws::POLLWRNORM, 0)))
+    }
+
+    /// Adds to `out` what to ask the host, to learn the readiness of many sockets at once; then
+    /// `ready_from` gives it. False if the answer does not come from the host.
+    pub fn ask(&self, out: &mut Vec<afd::Watch>) -> bool {
+        if self.known().is_some() {
+            return false;
+        }
+        for socket in std::iter::once(self.s).chain(self.outer()) {
+            let events = asked(true, true);
+            out.push(afd::Watch { socket, events });
+        }
+        true
+    }
+
+    /// Events ready, in Linux bits, from the AFD events that `ask` asked for.
+    pub fn ready_from(&self, seen: u32) -> u32 {
+        self.linux(answers(seen, true, true))
+    }
+
+    /// The readiness that is known without asking the host.
+    fn known(&self) -> Option<u32> {
         if self.domain == AF_NETLINK {
             let reading = if lock(&self.queue_nl).is_empty() {
                 0
             } else {
                 POLLIN | 0x40
             };
-            return reading | POLLOUT | 0x100;
+            return Some(reading | POLLOUT | 0x100);
         }
         if lock(&self.retained).is_some() {
-            return POLLIN | 0x40 | POLLOUT | 0x100;
+            return Some(POLLIN | 0x40 | POLLOUT | 0x100);
         }
         match self.connection.state.load(Ordering::SeqCst) {
             // The connection is still running on the thread: nothing is ready.
-            1 => return 0,
+            1 => Some(0),
             2 if self.connection.error.load(Ordering::SeqCst) != 0 => {
-                return POLLOUT | 0x100 | POLLERR | POLLHUP;
+                Some(POLLOUT | 0x100 | POLLERR | POLLHUP)
             }
-            _ => {}
+            _ => None,
         }
-        let r = self.probe(ws::POLLRDNORM | ws::POLLWRNORM, 0);
+    }
+
+    /// Only the other side ended its writing: the connection is still open one way. Asked to the
+    /// stack because the descriptor may be shared with processes that shut it down.
+    fn half_closed(&self) -> bool {
+        const SIO_TCP_INFO: u32 = 0xD800_0027;
+        const CLOSE_WAIT: u32 = 7;
+        let version = 0u32;
+        // `TCP_INFO_v0`, which starts with the state.
+        let mut info = [0u32; 24];
+        let mut size = 0;
+        // SAFETY: buffers of the given sizes, and no overlapped structure.
+        let r = unsafe {
+            ws::WSAIoctl(
+                self.s,
+                SIO_TCP_INFO,
+                (&raw const version).cast(),
+                size_of_val(&version) as u32,
+                info.as_mut_ptr().cast(),
+                size_of_val(&info) as u32,
+                &mut size,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        r == 0 && info[0] == CLOSE_WAIT
+    }
+
+    /// The host's answer (`WSAPoll` bits) in Linux bits.
+    fn linux(&self, r: i16) -> u32 {
         let mut e = 0;
         if r & ws::POLLRDNORM != 0 {
             e |= POLLIN | 0x40;
@@ -784,16 +818,18 @@ impl Socket {
         if r & ws::POLLERR != 0 {
             e |= POLLERR;
         }
-        if r & ws::POLLHUP != 0 {
-            e |= POLLHUP | POLLIN;
-        }
-        // The other side shut down writing: there is a read ready that returns zero.
-        if e & POLLIN != 0 && self.kind == SOCK_STREAM && !self.listening.load(Ordering::Relaxed) {
-            let mut b = 0u8;
-            // SAFETY: one byte, without consuming.
-            if unsafe { ws::recv(self.s, &mut b, 1, ws::MSG_PEEK) } == 0 {
-                e |= POLLRDHUP;
+        // A failure ends both directions; an orderly end of the other side only one, unless
+        // this side had already ended its own.
+        if r & ws::POLLERR != 0 {
+            e |= POLLHUP | POLLIN | POLLRDHUP;
+        } else if r & ws::POLLHUP != 0 {
+            e |= POLLIN | 0x40 | POLLRDHUP;
+            if !self.half_closed() {
+                e |= POLLHUP;
             }
+        }
+        if self.shut_read.load(Ordering::Relaxed) {
+            e |= POLLIN | 0x40 | POLLRDHUP;
         }
         e
     }
@@ -1488,6 +1524,10 @@ impl Socket {
         if unsafe { ws::shutdown(self.s, como as i32) } != 0 {
             return Err(error());
         }
+        // SHUT_RD or SHUT_RDWR.
+        if como != 1 {
+            self.shut_read.store(true, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -1742,4 +1782,39 @@ fn option(level: u32, name: u32) -> Option<(i32, i32)> {
         _ => return None,
     };
     Some((n, o))
+}
+
+/// The AFD events that answer "can it be read" and "can it be written".
+fn asked(read: bool, write: bool) -> u32 {
+    // The end of the connection is always asked for, as `WSAPoll` does.
+    let mut events = afd::DISCONNECT | afd::ABORT | afd::CONNECT_FAIL | afd::LOCAL_CLOSE;
+    if read {
+        events |= afd::RECEIVE | afd::ACCEPT;
+    }
+    if write {
+        events |= afd::SEND;
+    }
+    events
+}
+
+/// The same answers `WSAPoll` gives for these events.
+fn answers(seen: u32, read: bool, write: bool) -> i16 {
+    let failed = seen & (afd::ABORT | afd::CONNECT_FAIL) != 0;
+    let mut r = 0;
+    if read && seen & (afd::RECEIVE | afd::ACCEPT) != 0 {
+        r |= ws::POLLRDNORM;
+    }
+    if write && (seen & afd::SEND != 0 || failed) {
+        r |= ws::POLLWRNORM;
+    }
+    if failed {
+        r |= ws::POLLERR | ws::POLLHUP;
+    }
+    if seen & afd::DISCONNECT != 0 {
+        r |= ws::POLLHUP;
+    }
+    if seen & afd::LOCAL_CLOSE != 0 {
+        r |= ws::POLLNVAL;
+    }
+    r
 }

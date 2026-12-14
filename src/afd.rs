@@ -166,9 +166,9 @@ fn event() -> HANDLE {
     })
 }
 
-/// Which of the watched sockets have something right now, in one system call however many they
-/// are. `None` if that cannot be asked (then each one has to be looked at).
-pub fn ready(watches: &[Watch]) -> Option<Vec<usize>> {
+/// The watched sockets that have something right now, each with its events, in one system call
+/// however many they are. `None` if that cannot be asked (then each one has to be looked at).
+pub fn ready(watches: &[Watch]) -> Option<Vec<(usize, u32)>> {
     if watches.is_empty() || watches.len() > MOST {
         return None;
     }
@@ -183,7 +183,7 @@ pub fn ready(watches: &[Watch]) -> Option<Vec<usize>> {
         unsafe { WaitForSingleObject(event, INFINITE) };
         request.pending = false;
     }
-    Some(request.finish(event).map(|(s, _)| s).collect())
+    Some(request.finish(event).collect())
 }
 
 /// The events of the watched sockets (all together), waiting up to `how_much` for one of them;

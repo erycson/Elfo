@@ -120,6 +120,57 @@ static void tcp(int family) {
     close(c);
 }
 
+/* What a TCP connection reports as each side ends, as Linux does. */
+static int events(int fd) {
+    struct pollfd q = {fd, POLLIN | POLLOUT | POLLRDHUP, 0};
+    usleep(50000);
+    return poll(&q, 1, 0) < 0 ? -1 : q.revents;
+}
+
+static void joined(int fd[2]) {
+    struct sockaddr_in end = {AF_INET, 0, {htonl(INADDR_LOOPBACK)}};
+    socklen_t len = sizeof end;
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    OK(bind(l, (void *)&end, len) == 0 && listen(l, 1) == 0);
+    OK(getsockname(l, (void *)&end, &len) == 0);
+    fd[0] = socket(AF_INET, SOCK_STREAM, 0);
+    OK(connect(fd[0], (void *)&end, len) == 0);
+    fd[1] = accept(l, 0, 0);
+    close(l);
+}
+
+static void half_close(void) {
+    int in = POLLIN | POLLOUT | POLLRDHUP;
+    int p[2];
+    joined(p);
+    OK(events(p[1]) == POLLOUT);
+    OK(write(p[0], "x", 1) == 1 && shutdown(p[0], SHUT_WR) == 0);
+    OK(events(p[1]) == in);
+    OK(events(p[0]) == POLLOUT);
+    OK(read(p[1], b, 1) == 1 && events(p[1]) == in);
+    OK(shutdown(p[1], SHUT_WR) == 0);
+    OK(events(p[1]) == (in | POLLHUP) && events(p[0]) == (in | POLLHUP));
+    close(p[0]);
+    close(p[1]);
+
+    joined(p);
+    close(p[0]);
+    OK(events(p[1]) == in);
+    close(p[1]);
+
+    joined(p);
+    struct linger now = {1, 0};
+    OK(setsockopt(p[0], SOL_SOCKET, SO_LINGER, &now, sizeof now) == 0);
+    close(p[0]);
+    OK(events(p[1]) == (in | POLLHUP | POLLERR));
+    close(p[1]);
+
+    joined(p);
+    OK(shutdown(p[1], SHUT_RD) == 0 && events(p[1]) == in);
+    close(p[0]);
+    close(p[1]);
+}
+
 static void udp(void) {
     struct sockaddr_in end = {AF_INET, 0, {htonl(INADDR_LOOPBACK)}}, from;
     socklen_t len = sizeof end, dl = sizeof from;
@@ -193,6 +244,7 @@ int main(void) {
     pairs();
     tcp(AF_INET);
     tcp(AF_INET6);
+    half_close();
     udp();
     local(SOCK_STREAM, "s.sock", 0);
     local(SOCK_STREAM, "elfo-abstract", 1);

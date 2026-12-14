@@ -4,7 +4,7 @@
 use super::{Fd, O_CLOEXEC, Table, install, pipe, with};
 use crate::afd;
 use crate::sys::errno::{EBADF, EEXIST, EINVAL, ENOENT, EPERM};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex};
 
@@ -97,48 +97,44 @@ pub fn watch_fds(wanted: &[(u64, u32)]) -> Vec<afd::Watch> {
     })
 }
 
-/// Of these descriptors, the sockets that have nothing to report: found with a single call, so
-/// that only the others are looked at one by one.
-fn quiet(t: &Table, wanted: &[(u64, u32)]) -> HashSet<u64> {
+/// The readiness of the sockets among these descriptors, asked from the host with a single
+/// request however many they are. The descriptors left out are looked at one by one.
+fn sockets_of(t: &Table, wanted: &[(u64, u32)]) -> HashMap<u64, u32> {
     let mut watches = Vec::new();
     let mut sockets = Vec::new();
-    for &(fd, wants) in wanted {
+    for &(fd, _) in wanted {
         if let Some(Some(Fd::Socket(s))) = t.fds.get(fd as usize) {
             let first = watches.len();
-            s.watch(wants, &mut watches);
-            if watches.len() > first {
-                sockets.push((fd, first, watches.len()));
+            if s.ask(&mut watches) {
+                sockets.push((fd, s, first, watches.len()));
             }
         }
     }
-    // With a few sockets the plain look costs the same.
-    if sockets.len() < 4 {
-        return HashSet::new();
-    }
     let Some(ready) = afd::ready(&watches) else {
-        return HashSet::new();
+        return HashMap::new();
     };
-    let ready: HashSet<usize> = ready.into_iter().collect();
+    let mut seen: HashMap<usize, u32> = HashMap::new();
+    for (socket, events) in ready {
+        *seen.entry(socket).or_default() |= events;
+    }
     sockets
         .into_iter()
-        .filter(|&(_, a, b)| !watches[a..b].iter().any(|w| ready.contains(&w.socket)))
-        .map(|(fd, ..)| fd)
+        .map(|(fd, s, a, b)| {
+            let events = watches[a..b].iter().fold(0, |e, w| {
+                e | seen.get(&w.socket).map_or(0, |x| x & w.events)
+            });
+            (fd, s.ready_from(events))
+        })
         .collect()
 }
 
 /// Ready events of several `(fd, wanted)` pairs at once, in the same order.
 pub fn readiness_of(wanted: &[(u64, u32)]) -> Vec<u32> {
     with(|t| {
-        let quiet = quiet(t, wanted);
+        let sockets = sockets_of(t, wanted);
         wanted
             .iter()
-            .map(|&(fd, _)| {
-                if quiet.contains(&fd) {
-                    0
-                } else {
-                    from_fd(t, fd)
-                }
-            })
+            .map(|&(fd, _)| sockets.get(&fd).copied().unwrap_or_else(|| from_fd(t, fd)))
             .collect()
     })
 }
@@ -247,7 +243,7 @@ pub fn collect(epfd: u64, max: usize) -> Result<Vec<(u32, u64)>, i64> {
             .filter(|(_, i)| !i.stopped)
             .map(|(&fd, i)| (fd, i.events))
             .collect();
-        let quiet = quiet(t, &wanted);
+        let sockets = sockets_of(t, &wanted);
         for (&fd, i) in set.iter_mut() {
             if output.len() == max {
                 break;
@@ -255,11 +251,8 @@ pub fn collect(epfd: u64, max: usize) -> Result<Vec<(u32, u64)>, i64> {
             if i.stopped {
                 continue;
             }
-            let now = if quiet.contains(&fd) {
-                0
-            } else {
-                from_fd(t, fd) & (i.events | POLLERR | POLLHUP)
-            };
+            let ready = sockets.get(&fd).copied().unwrap_or_else(|| from_fd(t, fd));
+            let now = ready & (i.events | POLLERR | POLLHUP);
             let new = if i.events & EPOLLET != 0 {
                 now & !i.seen
             } else {
