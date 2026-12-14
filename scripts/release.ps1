@@ -56,13 +56,13 @@ if ($previous) {
     $log = (Invoke-Tool git log --no-merges '--format=%s%x1f%b%x1e' "$previous..HEAD") -join "`n"
     $commits = foreach ($entry in $log.Split([char]0x1e)) {
         if (-not $entry.Trim()) { continue }
-        $subject, $text = $entry.Trim().Split([char]0x1f)
+        $subject, $message = $entry.Trim().Split([char]0x1f)
         $type, $scope, $summary, $breaking = 'other', '', $subject, $false
         if ($subject -match '^(?<type>[A-Za-z]+)(\((?<scope>[^)]+)\))?(?<bang>!)?: (?<summary>.+)$') {
             $type, $scope, $summary = $Matches.type.ToLower(), $Matches.scope, $Matches.summary
             $breaking = [bool]$Matches.bang
         }
-        if ($text -cmatch '(?m)^BREAKING[ -]CHANGE: ') { $breaking = $true }
+        if ($message -cmatch '(?m)^BREAKING[ -]CHANGE: ') { $breaking = $true }
         [pscustomobject]@{ Type = $type; Scope = $scope; Summary = $summary; Breaking = $breaking }
     }
 }
