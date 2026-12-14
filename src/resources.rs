@@ -365,7 +365,7 @@ pub fn detach_volume(name: &str) {
 
 /// Deletes a volume's folder and its record.
 pub fn remove_volume_files(name: &str) {
-    let _ = fs::remove_dir_all(store::home().join("volumes").join(name));
+    let _ = crate::bulk::remove_tree(&store::home().join("volumes").join(name));
     let _ = fs::remove_file(meta_dir("volumes").join(format!("{name}.json")));
 }
 
@@ -726,7 +726,7 @@ fn prune_volumes(all: bool, filters: &[(String, String)]) -> Result<(Vec<String>
         }
         let dir = store::home().join("volumes").join(&n);
         bytes += size_of(&dir);
-        fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        crate::bulk::remove_tree(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let _ = fs::remove_file(meta_dir("volumes").join(format!("{n}.json")));
         emit("volume", "destroy", &n, &[("driver", "local")]);
         deleted.push(n);
@@ -1823,7 +1823,7 @@ pub fn drop_volume(name: &str) -> Result<bool, String> {
     if !volume_users(name).is_empty() {
         return Err(format!("volume {name} is in use"));
     }
-    let _ = fs::remove_dir_all(store::home().join("volumes").join(name));
+    let _ = crate::bulk::remove_tree(&store::home().join("volumes").join(name));
     let _ = fs::remove_file(meta_dir("volumes").join(format!("{name}.json")));
     emit("volume", "destroy", name, &[("driver", "local")]);
     Ok(true)

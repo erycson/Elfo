@@ -6,6 +6,7 @@ mod afd;
 mod alu;
 mod bell;
 mod builder;
+mod bulk;
 mod caps;
 mod cli;
 mod compose;

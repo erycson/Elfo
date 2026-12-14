@@ -1266,6 +1266,12 @@ impl Image {
         crate::files::permissions::register_root(&v.host);
         let mount = v.guest.trim_end_matches('/');
         let prefix = format!("{mount}/");
+        let give = |e: &Node, target: &Path| {
+            let _ = crate::files::disk::change_mode(target, e.mode);
+            let _ = crate::files::disk::change_owner(target, e.uid, e.gid);
+        };
+        // Folders and links first; the files then go by folder, several folders at once.
+        let mut files: BTreeMap<PathBuf, Vec<(&Node, PathBuf)>> = BTreeMap::new();
         for e in &self.inputs {
             let target = match e.path.strip_prefix(&prefix) {
                 Some(rel) => match crate::files::host_join(&v.host, rel) {
@@ -1282,15 +1288,9 @@ impl Image {
                 S_IFREG => {
                     if let Some(d) = target.parent() {
                         let _ = crate::hostfs::create_dir_all(d);
+                        files.entry(d.into()).or_default().push((e, target));
                     }
-                    if let Ok(mut f) = crate::hostfs::Open::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&target)
-                    {
-                        let _ = f.write_all(&e.data);
-                    }
+                    continue;
                 }
                 S_IFLNK => {
                     let to = String::from_utf8_lossy(&e.data);
@@ -1299,9 +1299,20 @@ impl Image {
                 }
                 _ => continue,
             }
-            let _ = crate::files::disk::change_mode(&target, e.mode);
-            let _ = crate::files::disk::change_owner(&target, e.uid, e.gid);
+            give(e, &target);
         }
+        let jobs: Vec<_> = files.into_values().collect();
+        crate::bulk::each(&jobs, |(e, target)| {
+            if let Ok(mut f) = crate::hostfs::Open::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(target)
+            {
+                let _ = f.write_all(&e.data);
+            }
+            give(e, target);
+        });
     }
 }
 
