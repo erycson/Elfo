@@ -504,6 +504,30 @@ pub fn crosses_link(root: &Path, guest: &str, follow: bool) -> bool {
     join(PathBuf::new(), &rest).is_ok_and(|rest| crate::hostfs::crosses_link(&base, &rest, follow))
 }
 
+/// Whether it is certain that `guest`, an absolute path without "..", has no link in it: then
+/// looking for one name at a time would end at the same path. `false` also when only that walk
+/// can tell.
+fn link_free(t: &Table, guest: &str, follow: bool) -> bool {
+    if is_proc(guest) || ram_key(t, guest).is_some() {
+        return false;
+    }
+    let Some(clean) = norm(guest) else {
+        return false;
+    };
+    let ask = |base: &Path, rest: &str, follow| {
+        join(PathBuf::new(), rest).is_ok_and(|r| crate::hostfs::link_free(base, &r, follow))
+    };
+    match volume_of(&clean) {
+        // The names above the mount point are in the container's layer (or in an outer volume,
+        // which only the walk sorts out).
+        Some((v, rest)) => {
+            let above = v.guest.rsplit_once('/').map_or("", |(d, _)| d);
+            volume_of(above).is_none() && ask(&t.root, above, true) && ask(&v.host, &rest, follow)
+        }
+        None => ask(&t.root, &clean, follow),
+    }
+}
+
 /// `dest` plus the names of `rel` (from an archive or an image), as they go to the host disk:
 /// never out of `dest`, neither by ".." or separators in a name nor through a link under it.
 pub fn host_join(dest: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -1122,7 +1146,7 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
             }
             // A directory does not open as a file on Windows: is_dir is only queried after the failure,
             // to avoid paying an extra stat on every regular-file open.
-            Err(_) if crate::hostfs::is_dir(&path) => {
+            Err(e) if e.kind() != io::ErrorKind::NotFound && crate::hostfs::is_dir(&path) => {
                 if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
                     return -EISDIR;
                 }

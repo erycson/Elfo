@@ -363,6 +363,7 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_DONT_REPARSE: u32 = 0x1000;
 const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = 0xC000_050Bu32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
+const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003Au32 as i32;
 
 /// `FILE_BASIC_INFORMATION`.
 #[repr(C)]
@@ -495,18 +496,17 @@ fn dos_root(root: &Path) -> Option<String> {
     Some(key(Path::new(&String::from_utf16_lossy(&name))))
 }
 
-/// One `NtQueryAttributesFile` that refuses to go through links.
-fn query_crosses(root: &Path, rest: &Path, follow: bool) -> bool {
+/// One `NtQueryAttributesFile` that refuses to go through links: the status and the attributes
+/// of the last name asked about. `None`: there is no name to ask about, or the folder is unknown.
+fn query_links(root: &Path, rest: &Path, follow: bool) -> Option<(i32, u32)> {
     let mut parts: Vec<_> = rest.components().map(|c| c.as_os_str()).collect();
     if !follow {
         parts.pop();
     }
     if parts.is_empty() {
-        return false;
+        return None;
     }
-    let Some(root) = root_name(root, VOLUME_NAME_NT) else {
-        return false;
-    };
+    let root = root_name(root, VOLUME_NAME_NT)?;
     let mut name = root.to_vec();
     for p in parts {
         if name.last() != Some(&u16::from(b'\\')) {
@@ -514,9 +514,7 @@ fn query_crosses(root: &Path, rest: &Path, follow: bool) -> bool {
         }
         name.extend(p.encode_wide());
     }
-    let Ok(bytes) = u16::try_from(name.len() * 2) else {
-        return false;
-    };
+    let bytes = u16::try_from(name.len() * 2).ok()?;
     let text = UNICODE_STRING {
         Length: bytes,
         MaximumLength: bytes,
@@ -534,9 +532,33 @@ fn query_crosses(root: &Path, rest: &Path, follow: bool) -> bool {
     // SAFETY: the name, the attributes and the output live across the call.
     let status = unsafe { NtQueryAttributesFile(&object, &mut info) };
     ABSENT.set(status == STATUS_OBJECT_NAME_NOT_FOUND);
-    status == STATUS_REPARSE_POINT_ENCOUNTERED
-        // The last name asked about is followed, even when it is the parent of the one meant.
-        || (status >= 0 && info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    Some((status, info.attributes))
+}
+
+fn query_crosses(root: &Path, rest: &Path, follow: bool) -> bool {
+    query_links(root, rest, follow).is_some_and(|(status, attributes)| {
+        status == STATUS_REPARSE_POINT_ENCOUNTERED
+            // The last name asked about is followed, even when it is the parent of the one meant.
+            || (status >= 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    })
+}
+
+/// Whether it is certain that no name of `rest` inside `root` is a link (with `follow`, the last
+/// one counts). `false` also when this process cannot tell. Unlike [`crosses_link`] it looks at
+/// the loader's own folders too, where the guest makes links.
+pub fn link_free(root: &Path, rest: &Path, follow: bool) -> bool {
+    if rest.components().count() < if follow { 1 } else { 2 } {
+        return true;
+    }
+    if !reach(root) {
+        return false;
+    }
+    query_links(root, rest, follow).is_some_and(|(status, attributes)| {
+        matches!(
+            status,
+            STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND
+        ) || (status >= 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    })
 }
 
 /// Folders only the loader and the guest fill (images, containers, named volumes): no link

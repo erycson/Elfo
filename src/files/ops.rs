@@ -148,6 +148,9 @@ pub fn with_path<T>(
 ) -> Result<T, i64> {
     let first = absolute(dirfd, path, follow)?;
     match f(&first) {
+        // A program that asks for names that are not there (most do, all the time) must not pay
+        // a walk for each: one query says there is no link to follow.
+        Err(e) if e == -ENOENT && with(|t| super::link_free(t, &first, follow)) => Err(e),
         Err(e) if e == -ENOENT || e == -ENOTDIR || e == -ELOOP || e == -EACCES => {
             let second = absolute_with_links(dirfd, path, follow)?;
             if second == first { Err(e) } else { f(&second) }
