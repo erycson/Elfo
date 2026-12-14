@@ -35,9 +35,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install ziglang
-          ./fixtures/build.ps1
-          ./fixtures/alpine/fetch.ps1
-          ./fixtures/alpine-dyn/fetch.ps1
+          pwsh -NoProfile -File fixtures/build.ps1
+          pwsh -NoProfile -File fixtures/alpine/fetch.ps1
+          pwsh -NoProfile -File fixtures/alpine-dyn/fetch.ps1
           python fixtures/alpine-py/fetch.py
           python fixtures/alpine-php/fetch.py
           python fixtures/alpine-x11/fetch.py
