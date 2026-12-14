@@ -32,6 +32,7 @@ use windows_sys::Win32::Security::Isolation::{
 };
 use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::GetFileSizeEx;
+use windows_sys::Win32::System::Console::{GetConsoleCP, GetConsoleWindow};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -49,11 +50,11 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// Variable that turns on sandbox mode in the parent.
@@ -562,9 +563,13 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         info.StartupInfo.hStdError = t.child[1];
     }
     let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
-    // Without a console of its own (detached container, tests) the child must not open a window.
+    // With no console (detached container) the child gets none: CREATE_NO_WINDOW would start a
+    // conhost.exe for it, about 7 MB in the container and time at each start. With a console that
+    // has no window (tests) the child must not open one.
     // SAFETY: no preconditions.
-    if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null() {
+    if unsafe { GetConsoleCP() } == 0 {
+        flags |= DETACHED_PROCESS;
+    } else if unsafe { GetConsoleWindow() }.is_null() {
         flags |= 0x0800_0000; // CREATE_NO_WINDOW
     }
 
