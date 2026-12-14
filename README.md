@@ -68,7 +68,7 @@ elfo .\busybox echo hi
 - **Programs:** static and dynamic x86-64 ELF, built against musl or glibc. PostgreSQL 16, MySQL 8.4, Redis, Memcached and Alpine run from their official images.
 - **Docker workflow:** `run`, `exec`, `logs`, `ps`, `stats`, `cp`, `commit`, `build` (Dockerfile), `pull`, `push`, `save`, `load`, volumes, networks, port publishing, health checks and restart policies.
 - **Compose:** projects, `depends_on`, profiles, networks, volumes and `develop.watch`.
-- **Isolation and limits:** Windows AppContainer and Job Objects, with memory, CPU and process limits; volumes opened directly through per-volume permissions.
+- **Isolation and limits:** a less privileged AppContainer (LPAC; `--isolation compat` for the ordinary one) and Job Objects, with memory, CPU and process limits; volumes opened directly through per-volume permissions.
 - **Graphical programs:** `run --gui`, up to whole desktops (see above).
 
 ## How it works

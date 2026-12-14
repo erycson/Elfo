@@ -17,7 +17,7 @@ HOME = {
         "badge": "Native Linux Runtime — No VM, no CPU emulation",
         "h1": "Native Linux Containers<br>on Windows. Zero VM.",
         "lead": "Run unmodified Linux x86-64 ELF binaries directly on Windows with Rust. "
-                "No WSL, no virtualization: direct CPU execution, syscall translation and AppContainer isolation.",
+                "No WSL, no virtualization: direct CPU execution, syscall translation and isolation in a less privileged AppContainer.",
         "cargo": "Install with Cargo:",
         "read": "Read the Docs",
         "copy": "Copy",
@@ -39,7 +39,7 @@ HOME = {
         "badge": "Runtime Linux nativo — sem VM, sem emulação de CPU",
         "h1": "Contêineres Linux nativos<br>no Windows. Zero VM.",
         "lead": "Execute binários ELF Linux x86-64 sem modificações direto no Windows, com Rust. "
-                "Sem WSL e sem virtualização: execução direta na CPU, tradução de syscalls e isolamento por AppContainer.",
+                "Sem WSL e sem virtualização: execução direta na CPU, tradução de syscalls e isolamento em AppContainer menos privilegiado.",
         "cargo": "Instale com o Cargo:",
         "read": "Ler a documentação",
         "copy": "Copiar",
@@ -61,7 +61,7 @@ HOME = {
         "badge": "Runtime Linux nativo — sin VM, sin emulación de CPU",
         "h1": "Contenedores Linux nativos<br>en Windows. Cero VM.",
         "lead": "Ejecute binarios ELF Linux x86-64 sin modificaciones directamente en Windows, con Rust. "
-                "Sin WSL ni virtualización: ejecución directa en la CPU, traducción de syscalls y aislamiento con AppContainer.",
+                "Sin WSL ni virtualización: ejecución directa en la CPU, traducción de syscalls y aislamiento en un AppContainer con menos privilegios.",
         "cargo": "Instale con Cargo:",
         "read": "Leer la documentación",
         "copy": "Copiar",
@@ -83,7 +83,7 @@ HOME = {
         "badge": "原生 Linux 运行时——无虚拟机，无 CPU 模拟",
         "h1": "Windows 上的原生<br>Linux 容器。零虚拟机。",
         "lead": "用 Rust 直接在 Windows 上运行未经修改的 Linux x86-64 ELF 二进制文件。"
-                "无需 WSL，无需虚拟化：CPU 直接执行、系统调用转换和 AppContainer 隔离。",
+                "无需 WSL，无需虚拟化：CPU 直接执行、系统调用转换和低特权 AppContainer 隔离。",
         "cargo": "用 Cargo 安装：",
         "read": "阅读文档",
         "copy": "复制",

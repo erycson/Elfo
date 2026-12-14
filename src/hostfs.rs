@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,6 +32,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateSymbolicLinkW, GetFinalPathNameByHandleW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
@@ -57,6 +58,18 @@ const OP_NEW_CHANNEL: u8 = 13;
 const OP_SOCKET: u8 = 14;
 const OP_GUI: u8 = 15;
 const OP_SCANNED: u8 = 16;
+const OP_CONTROL: u8 = 17;
+
+/// The file system controls the broker does for a guest, which a less privileged AppContainer
+/// is refused: reading and writing a link, marking a file sparse and freeing a range of it.
+const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
+/// The only reparse point the broker writes: a WSL link, which Windows never follows.
+const TAG_LX_SYMLINK: u32 = 0xA000_001D;
+const ERROR_NOT_REPARSE: i32 = 4390;
+const CONTROL_MAX: usize = 64 << 10;
 
 // ───────────────────────────── guest side ─────────────────────────────
 
@@ -338,6 +351,25 @@ impl Open {
         // SAFETY: the broker duplicated the handle into this process; it is ours alone.
         Ok(unsafe { File::from_raw_handle(h as usize as _) })
     }
+}
+
+/// Has the broker run a file system control on a file this process has open.
+pub fn control(f: &File, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+    // Asked of every name on the way to a file: a plain one is answered here.
+    if code == FSCTL_GET_REPARSE_POINT
+        && f.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    {
+        return Err(io::Error::from_raw_os_error(ERROR_NOT_REPARSE));
+    }
+    let mut m = Msg::new(OP_CONTROL);
+    m.u64(f.as_raw_handle() as usize as u64);
+    m.u32(code);
+    m.u32(output.len().min(CONTROL_MAX) as u32);
+    m.0.extend_from_slice(input);
+    let r = call(&m)?;
+    let n = r.len().min(output.len());
+    output[..n].copy_from_slice(&r[..n]);
+    Ok(n)
 }
 
 fn simple(op: u8, p: &Path) -> io::Result<()> {
@@ -1395,6 +1427,65 @@ impl Broker {
                 // SAFETY: the guest has its own handle now; this one is ours to close.
                 unsafe { windows_sys::Win32::Networking::WinSock::closesocket(s) };
                 r.u64(h? as usize as u64);
+            }
+            OP_CONTROL => {
+                let (handle, code, room) = (l.u64(), l.u32(), l.u32() as usize);
+                let input = q.get(17..).unwrap_or_default();
+                let allowed = match code {
+                    FSCTL_GET_REPARSE_POINT | FSCTL_SET_SPARSE | FSCTL_SET_ZERO_DATA => true,
+                    FSCTL_SET_REPARSE_POINT => input.starts_with(&TAG_LX_SYMLINK.to_le_bytes()),
+                    _ => false,
+                };
+                if !allowed || input.len() > CONTROL_MAX {
+                    return Err(denied());
+                }
+                let mut own: HANDLE = std::ptr::null_mut();
+                // SAFETY: the source is a handle of the verified guest; the access is the one
+                // it already has.
+                let ok = unsafe {
+                    DuplicateHandle(
+                        target,
+                        handle as usize as HANDLE,
+                        GetCurrentProcess(),
+                        &mut own,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: a new handle of this process, owned from here on.
+                let file = unsafe { File::from_raw_handle(own.cast()) };
+                let end = self.end_of(&file).ok_or_else(denied)?;
+                let end = match end.get(2..).and_then(|r| r.find(':')) {
+                    Some(i) => &end[..i + 2],
+                    None => end.as_str(),
+                };
+                if !self.root_ok(end) {
+                    return Err(denied());
+                }
+                let mut output = vec![0u8; room.min(CONTROL_MAX)];
+                let mut n = 0u32;
+                // SAFETY: a synchronous handle and buffers of the sizes passed.
+                let ok = unsafe {
+                    DeviceIoControl(
+                        file.as_raw_handle() as HANDLE,
+                        code,
+                        input.as_ptr().cast(),
+                        input.len() as u32,
+                        output.as_mut_ptr().cast(),
+                        output.len() as u32,
+                        &mut n,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                output.truncate(n as usize);
+                return Ok(output);
             }
             OP_SCANNED => {
                 let at = (l.u64(), l.u64());

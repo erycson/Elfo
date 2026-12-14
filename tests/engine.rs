@@ -964,3 +964,133 @@ fn an_archive_of_several_images_loads_each_one() {
     assert_ne!(saved[0], saved[1]);
     assert_eq!(saved, loaded);
 }
+
+const LINKS: &str = "cd /v; echo content > data; /bin/busybox ln -s data rel; \
+    /bin/busybox ln -s /v/data abs; /bin/busybox readlink rel; /bin/busybox readlink abs; \
+    /bin/busybox cat rel abs; /bin/busybox dd if=/dev/zero of=holes bs=1 count=1 seek=1000000 2>/dev/null; \
+    /bin/busybox stat -c %s holes";
+
+/// Whether the sandboxed child of the loader `parent` is a less privileged AppContainer.
+fn less_privileged(parent: u32) -> Option<bool> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenSecurityAttributes};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: a new handle, owned from here on; the structure carries its own size.
+    let (list, mut e) = unsafe {
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        (OwnedHandle::from_raw_handle(h.cast()), e)
+    };
+    let mut child = None;
+    // SAFETY: valid snapshot and entry.
+    let mut more = unsafe { Process32FirstW(list.as_raw_handle().cast(), &mut e) };
+    while more != 0 {
+        // The guest runs from the loader copy in the AppContainer folder (`elfo-<stamp>.exe`).
+        if e.th32ParentProcessID == parent
+            && String::from_utf16_lossy(&e.szExeFile).starts_with("elfo-")
+        {
+            child = Some(e.th32ProcessID);
+        }
+        // SAFETY: the same snapshot and entry.
+        more = unsafe { Process32NextW(list.as_raw_handle().cast(), &mut e) };
+    }
+    // SAFETY: handles checked by the calls that use them and closed when dropped; `buffer`
+    // has the size given.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, child?);
+        if process.is_null() {
+            return None;
+        }
+        let process = OwnedHandle::from_raw_handle(process.cast());
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(process.as_raw_handle().cast(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let token = OwnedHandle::from_raw_handle(token.cast());
+        let mut buffer = vec![0u64; 8192];
+        let mut used = 0;
+        if GetTokenInformation(
+            token.as_raw_handle().cast(),
+            TokenSecurityAttributes,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * 8) as u32,
+            &mut used,
+        ) == 0
+        {
+            return None;
+        }
+        let units: Vec<u16> = buffer
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<u8>>()
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&units).contains("WIN://NOALLAPPPKG"))
+    }
+}
+
+#[test]
+fn containers_are_less_privileged_unless_compat() {
+    let (home, ctx) = (folder("home-englp"), folder("ctx-englp"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    for (name, options, want) in [
+        ("lp", &[][..], true),
+        ("old", &["--isolation", "compat"][..], false),
+        // Without any network capability Winsock makes no socket in an LPAC.
+        ("off", &["--network", "none"][..], false),
+    ] {
+        let mut a = vec!["run", "-d", "--name", name];
+        a.extend_from_slice(options);
+        a.extend_from_slice(&["bb", "sleep", "30"]);
+        let o = elfo(&home, &a);
+        assert!(o.status.success(), "{}", describe(&o));
+        let pid = text(&elfo(&home, &["inspect", "-f", "{{.State.Pid}}", name]));
+        let pid = pid.trim().parse().expect("pid");
+        let mut got = None;
+        for _ in 0..40 {
+            got = less_privileged(pid);
+            if got.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(got, Some(want), "{name}");
+        // Loopback sockets work in all of them.
+        let o = elfo(
+            &home,
+            &[
+                "exec",
+                name,
+                "/bin/busybox",
+                "sh",
+                "-c",
+                "(echo hi | /bin/busybox nc -l -p 7000) & /bin/busybox sleep 1; /bin/busybox nc 127.0.0.1 7000 </dev/null",
+            ],
+        );
+        assert!(text(&o).contains("hi"), "{name}: {}", describe(&o));
+        assert!(elfo(&home, &["rm", "-f", name]).status.success());
+        // Links and holes in a volume: the broker does for an LPAC what Windows refuses it.
+        let volume = folder(&format!("vol-englp-{name}"));
+        let mount = format!("{}:/v", volume.display());
+        let mut a = vec!["run", "--rm", "-v", &mount];
+        a.extend_from_slice(options);
+        a.extend_from_slice(&["bb", "sh", "-c", LINKS]);
+        let o = elfo(&home, &a);
+        assert_eq!(
+            text(&o),
+            "data\n/v/data\ncontent\ncontent\n1000001\n",
+            "{name}: {}",
+            describe(&o)
+        );
+    }
+}

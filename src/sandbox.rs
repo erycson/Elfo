@@ -89,6 +89,10 @@ fn limit<T: std::str::FromStr>(var: &str, default: T) -> T {
 }
 /// Name of the AppContainer profile (up to 64 characters).
 const NAME_PROFILE: &str = "elfo.guest";
+/// PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY and the value that leaves them.
+const ATTRIBUTE_PACKAGES_POLICY: usize = 0x0002_000F;
+static PACKAGES_OPT_OUT: u32 = 1;
+
 /// PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES.
 const ATTRIBUTE_CAPABILITIES: usize = 0x0002_0009;
 /// PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
@@ -640,6 +644,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         network_capabilities()
             .iter()
             .copied()
+            .chain(less_privileged().then_some("registryRead"))
             .chain(volumes.iter().flatten().map(String::as_str))
             .filter_map(capacity)
             .map(|sid| SID_AND_ATTRIBUTES {
@@ -681,12 +686,12 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     if let Some(caps) = caps.as_mut() {
         let mut size = 0usize;
         // SAFETY: the first call only queries the size of the attribute buffer.
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut size) };
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 3, 0, &mut size) };
         buffer.resize(size, 0);
         list = buffer.as_mut_ptr().cast::<c_void>() as LPPROC_THREAD_ATTRIBUTE_LIST;
         // SAFETY: `buffer` has the requested size and lives until DeleteProcThreadAttributeList.
         unsafe {
-            if InitializeProcThreadAttributeList(list, 2, 0, &mut size) == 0 {
+            if InitializeProcThreadAttributeList(list, 3, 0, &mut size) == 0 {
                 return Err(error("InitializeProcThreadAttributeList"));
             }
             let ok = UpdateProcThreadAttribute(
@@ -707,7 +712,20 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
                 ptr::null_mut(),
                 ptr::null_mut(),
             );
-            if ok == 0 || ok2 == 0 {
+            let ok3 = if less_privileged() {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    ATTRIBUTE_PACKAGES_POLICY,
+                    (&raw const PACKAGES_OPT_OUT).cast::<c_void>(),
+                    mem::size_of::<u32>(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            } else {
+                1
+            };
+            if ok == 0 || ok2 == 0 || ok3 == 0 {
                 DeleteProcThreadAttributeList(list);
                 return Err(error("UpdateProcThreadAttribute"));
             }
@@ -834,6 +852,17 @@ const NETWORK_CAPABILITIES: [&str; 3] = [
 
 /// Variable with the requested network mode (`bridge`, `none`, `internal`, `host`).
 pub const VAR_NETWORK: &str = "ELFO_NETWORK";
+
+/// Set to `compat` by `run --isolation compat`: the ordinary AppContainer instead of the
+/// less privileged one.
+pub const VAR_ISOLATION: &str = "ELFO_ISOLATION";
+
+/// A less privileged AppContainer (LPAC) does not get what Windows opens to every application
+/// package. Winsock needs `registryRead` to work in one. Without any network capability it
+/// makes no socket at all, so a container without network stays an ordinary AppContainer.
+fn less_privileged() -> bool {
+    env::var(VAR_ISOLATION).as_deref() != Ok("compat") && !network_capabilities().is_empty()
+}
 
 pub fn network_name(r: crate::compose::Network) -> &'static str {
     use crate::compose::Network;

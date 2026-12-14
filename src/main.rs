@@ -472,6 +472,11 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
                 }
             }
         }
+        // Never what the caller's environment happens to have.
+        match compose.as_ref().and_then(|c| c.limits.get("isolation")) {
+            Some("compat") => env::set_var(sandbox::VAR_ISOLATION, "compat"),
+            _ => env::remove_var(sandbox::VAR_ISOLATION),
+        }
         if let Some(c) = compose.as_ref() {
             env::set_var(sandbox::VAR_NETWORK, sandbox::network_name(c.network));
             if c.tty {

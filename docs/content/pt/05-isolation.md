@@ -17,6 +17,10 @@ section: Conceitos
 
 ### AppContainer
 
+Um contêiner roda num **AppContainer menos privilegiado** (LPAC): ele não recebe nem o que o Windows libera para todo pacote de aplicativo (arquivos, chaves de registro e objetos concedidos a `ALL APPLICATION PACKAGES`), só o que as próprias capabilities nomeiam. Ele também tem `registryRead`, que o Windows exige para abrir sockets num LPAC.
+
+`--isolation compat` (Compose: `isolation: compat`) roda o contêiner num AppContainer comum, para um caso em que o mais restrito atrapalhe. Contêineres com `--network none` sempre rodam assim: o Windows não abre socket nenhum, nem loopback, num LPAC sem capability de rede.
+
 O perfil se chama `elfo.guest`. O acesso à rede depende da rede do contêiner:
 
 | Rede | Capacidades do AppContainer |
@@ -47,7 +51,7 @@ A imagem e o manifesto do Compose chegam ao filho por meio de seções de memór
 
 O convidado abre os arquivos dos seus volumes por conta própria, na velocidade de um programa nativo do Windows. Para isso, antes de o contêiner iniciar, o Elfo acrescenta uma entrada herdável às permissões de cada pasta de volume, para uma capability de AppContainer derivada daquela pasta (`rw` e `ro` têm capabilities diferentes), e coloca no token do contêiner apenas as capabilities dos volumes que ele monta. Assim um contêiner não alcança os volumes de outro, e um volume `:ro` é somente leitura também para o Windows. As entradas ficam na pasta; elas não liberam mais nada, e `icacls <pasta> /remove:g *<SID>` remove uma delas. A primeira montagem de uma pasta grande demora mais, porque o Windows repassa a entrada a tudo o que há nela (cerca de 5 segundos por 100.000 arquivos, uma única vez).
 
-Um arquivo ou pasta **movido** para dentro de um volume mantém as permissões que tinha antes. Quando o Windows recusa o acesso ao convidado, o pedido vai para um broker no processo pai por um canal de pipe (`ELFO_CHANNEL`): ele verifica se o caminho é absoluto, não contém `..` e está dentro de um volume declarado, acrescenta a entrada que falta (nunca através de um link que sai do volume) e responde. O acesso seguinte é direto. O broker também atende volumes inteiros onde não dá para acrescentar a entrada: sistemas de arquivos sem permissões (FAT, exFAT, alguns compartilhamentos de rede), pastas cujas permissões o seu usuário não pode alterar e unidades inteiras, que ficam intocadas. Cada processo convidado tem seu próprio canal; após um `fork`, um novo é solicitado.
+Um arquivo ou pasta **movido** para dentro de um volume mantém as permissões que tinha antes. Quando o Windows recusa o acesso ao convidado, o pedido vai para um broker no processo pai por um canal de pipe (`ELFO_CHANNEL`): ele verifica se o caminho é absoluto, não contém `..` e está dentro de um volume declarado, acrescenta a entrada que falta (nunca através de um link que sai do volume) e responde. O acesso seguinte é direto. O broker também atende volumes inteiros onde não dá para acrescentar a entrada: sistemas de arquivos sem permissões (FAT, exFAT, alguns compartilhamentos de rede), pastas cujas permissões o seu usuário não pode alterar e unidades inteiras, que ficam intocadas. Cada processo convidado tem seu próprio canal; após um `fork`, um novo é solicitado. No AppContainer padrão (menos privilegiado) o Windows também recusa os controles que leem e criam links e abrem buracos em arquivos; o broker faz isso pelo contêiner, então um link num volume custa uma mensagem a ele.
 
 ## Limites de recursos e quem os aplica
 

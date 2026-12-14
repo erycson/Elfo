@@ -17,6 +17,10 @@ section: Concepts
 
 ### AppContainer
 
+A container runs in a **less privileged AppContainer** (LPAC): it does not even get what Windows opens to every application package (files, registry keys and objects granted to `ALL APPLICATION PACKAGES`), only what its own capabilities name. It also holds `registryRead`, which Windows needs to open sockets in an LPAC.
+
+`--isolation compat` (Compose: `isolation: compat`) runs the container in an ordinary AppContainer instead, for a case where the stricter one gets in the way. `--network none` containers always do: Windows opens no socket, not even loopback, in an LPAC without a network capability.
+
 The profile is named `elfo.guest`. Network access depends on the container's network:
 
 | Network | AppContainer capabilities |
@@ -47,7 +51,7 @@ The image and the Compose manifest reach the child through inherited memory sect
 
 The guest opens the files of its volumes itself, at the speed of a native Windows program. For that, before the container starts, Elfo adds an inherited entry to the permissions of each volume folder, for an AppContainer capability derived from that folder (`rw` and `ro` have different ones), and puts in the container's token only the capabilities of the volumes it mounts. So a container cannot reach another container's volumes, and a `:ro` volume is read-only for Windows too. The entries stay on the folder; they let nothing else in, and `icacls <folder> /remove:g *<SID>` removes one. The first mount of a large folder takes longer, because Windows passes the entry on to everything in it (about 5 seconds per 100,000 files, once).
 
-A file or folder **moved** into a volume keeps the permissions it had before. When Windows refuses the guest, the request goes to a broker in the parent process over a pipe channel (`ELFO_CHANNEL`): it checks that the path is absolute, contains no `..` and sits inside a declared volume, adds the missing entry (never through a link that leaves the volume) and answers. The next access is direct. The broker also serves whole volumes where no entry can be added: file systems without permissions (FAT, exFAT, some network shares), folders whose permissions your user may not change, and whole drives, which are left untouched. Each guest process has its own channel; after `fork` a new one is requested.
+A file or folder **moved** into a volume keeps the permissions it had before. When Windows refuses the guest, the request goes to a broker in the parent process over a pipe channel (`ELFO_CHANNEL`): it checks that the path is absolute, contains no `..` and sits inside a declared volume, adds the missing entry (never through a link that leaves the volume) and answers. The next access is direct. The broker also serves whole volumes where no entry can be added: file systems without permissions (FAT, exFAT, some network shares), folders whose permissions your user may not change, and whole drives, which are left untouched. Each guest process has its own channel; after `fork` a new one is requested. In the default (less privileged) AppContainer Windows also refuses the controls that read and write links and make holes in files; the broker does those for the container, so a link in a volume costs one message to it.
 
 ## Resource limits and what enforces them
 

@@ -372,7 +372,12 @@ fn control(f: &File, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<u
         )
     };
     if ok == 0 {
-        Err(io::Error::last_os_error())
+        let e = io::Error::last_os_error();
+        // A less privileged AppContainer is refused every file system control.
+        if e.kind() == io::ErrorKind::PermissionDenied && crate::hostfs::remote() {
+            return crate::hostfs::control(f, code, input, output);
+        }
+        Err(e)
     } else {
         Ok(n as usize)
     }

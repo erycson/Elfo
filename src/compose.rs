@@ -1811,7 +1811,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                     "uts" | "userns_mode" => matches!(t, "" | "host"),
                     "cgroup" => matches!(t, "" | "host" | "private"),
                     "runtime" => matches!(t, "" | "runc" | "io.containerd.runc.v2"),
-                    "isolation" => matches!(t, "" | "default"),
+                    "isolation" => matches!(t, "" | "default" | "compat"),
                     _ => true,
                 };
                 if !ok {

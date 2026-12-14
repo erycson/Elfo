@@ -17,6 +17,10 @@ section: 概念
 
 ### AppContainer
 
+容器运行在**低特权 AppContainer**（LPAC）中：连 Windows 向所有应用包开放的内容（授予 `ALL APPLICATION PACKAGES` 的文件、注册表项和对象）它也拿不到，只能访问它自己的 capability 指明的内容。它还持有 `registryRead`，Windows 要求有它才能在 LPAC 中打开套接字。
+
+`--isolation compat`（Compose：`isolation: compat`）让容器改在普通 AppContainer 中运行，用于更严格的模式造成妨碍的情况。`--network none` 的容器总是如此：没有网络 capability 的 LPAC 中，Windows 不允许打开任何套接字，连回环也不行。
+
 配置文件名为 `elfo.guest`。网络访问取决于容器的网络：
 
 | 网络 | AppContainer capability |
@@ -47,7 +51,7 @@ Job 使用以下限制：`JOB_OBJECT_LIMIT_PROCESS_MEMORY`、`JOB_OBJECT_LIMIT_A
 
 guest 自己打开其卷中的文件，速度与原生 Windows 程序相同。为此，在容器启动之前，Elfo 在每个卷文件夹的权限中添加一个可继承条目，授予由该文件夹派生的 AppContainer capability（`rw` 和 `ro` 各不相同），并且只把容器所挂载卷的 capability 放入其令牌。因此一个容器无法访问另一个容器的卷，`:ro` 卷对 Windows 来说也是只读的。这些条目保留在文件夹上，不会放行其他任何对象，可用 `icacls <文件夹> /remove:g *<SID>` 删除。首次挂载大文件夹耗时较长，因为 Windows 要把条目传递给其中的所有内容（每 10 万个文件约 5 秒，仅一次）。
 
-**移动**到卷中的文件或文件夹会保留原来的权限。当 Windows 拒绝 guest 时，请求通过管道通道（`ELFO_CHANNEL`）发送给父进程中的代理：它检查路径是绝对路径、不包含 `..` 并且位于已声明的卷之内，补上缺少的条目（绝不通过指向卷外的链接），然后应答。下一次访问即为直接访问。对于无法添加条目的整个卷，也由代理提供服务：没有权限机制的文件系统（FAT、exFAT、某些网络共享）、当前用户无权更改权限的文件夹，以及整个驱动器（保持原样）。每个 guest 进程都有自己的通道；`fork` 之后会请求一个新的通道。
+**移动**到卷中的文件或文件夹会保留原来的权限。当 Windows 拒绝 guest 时，请求通过管道通道（`ELFO_CHANNEL`）发送给父进程中的代理：它检查路径是绝对路径、不包含 `..` 并且位于已声明的卷之内，补上缺少的条目（绝不通过指向卷外的链接），然后应答。下一次访问即为直接访问。对于无法添加条目的整个卷，也由代理提供服务：没有权限机制的文件系统（FAT、exFAT、某些网络共享）、当前用户无权更改权限的文件夹，以及整个驱动器（保持原样）。每个 guest 进程都有自己的通道；`fork` 之后会请求一个新的通道。在默认的（低特权）AppContainer 中，Windows 还会拒绝读写链接以及在文件中打洞的控制请求；由代理替容器完成，因此卷中的一个链接要多发一条消息给它。
 
 ## 资源限制及其执行者
 
