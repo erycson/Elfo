@@ -147,8 +147,9 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
         first.clone_from(&path);
     }
 
-    let data =
-        fs::read(program).map_err(|e| format!("could not read {}: {e}", program.display()))?;
+    let data = std::sync::Arc::new(
+        fs::read(program).map_err(|e| format!("could not read {}: {e}", program.display()))?,
+    );
     // A script runs its interpreter, resolved inside the guest like any execve.
     if data.starts_with(b"#!") {
         let program = crate::exec::program(path.clone(), argv, envp)
@@ -160,6 +161,7 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
         None => None,
         Some(guest) => Some(read_interpreter(guest)?),
     };
+    crate::exec::remember(&path, &data);
     part_final(Program {
         path,
         name,
@@ -314,14 +316,9 @@ pub fn replace(p: Program) -> ! {
     }
 }
 
-fn read_interpreter(guest: &str) -> Result<(String, Vec<u8>, Elf), String> {
-    let data = files::read_everything(files::ops::AT_FDCWD, guest)
-        .map_err(|e| format!("interpreter {guest}: errno {}", -e))?;
-    let elf = elf::parse(&data).map_err(|e| format!("interpreter {guest}: {e}"))?;
-    if !elf.is_dyn() {
-        return Err(format!("interpreter {guest} must be ET_DYN"));
-    }
-    Ok((guest.to_string(), data, elf))
+fn read_interpreter(guest: &str) -> Result<(String, std::sync::Arc<Vec<u8>>, Elf), String> {
+    crate::exec::startup_interpreter(guest)
+        .map_err(|e| format!("interpreter {guest}: errno {}", -e))
 }
 
 /// Maps the image (and the interpreter), builds the stack and returns (entry, rsp).

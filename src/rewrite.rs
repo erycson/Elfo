@@ -29,6 +29,7 @@ use iced_x86::{
     Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, InstructionInfoFactory,
     MemoryOperand, Mnemonic, OpKind, Register,
 };
+use std::sync::{Arc, Mutex};
 use std::{env, ptr, slice};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
@@ -94,6 +95,27 @@ struct Scan {
 #[cfg(test)]
 pub fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
     scan(code, ip0).traps
+}
+
+/// The last scans of this process, ready to install: what a `fork` child `exec`ing the same
+/// program at the same address needs, without decoding or building anything.
+static BUILT: Mutex<Vec<(Key, Arc<Scan>)>> = Mutex::new(Vec::new());
+const BUILT_KEPT: usize = 4;
+/// Hash and length of the code, and where it is loaded.
+type Key = ([u64; 2], usize, u64);
+
+fn built(code: &[u8], ip0: u64) -> Arc<Scan> {
+    let key = (scans::hash(code), code.len(), ip0);
+    let mut kept = BUILT.lock().expect("scan cache");
+    if let Some((_, scan)) = kept.iter().find(|(k, _)| *k == key) {
+        return scan.clone();
+    }
+    let scan = Arc::new(scan(code, ip0));
+    if kept.len() == BUILT_KEPT {
+        kept.remove(0);
+    }
+    kept.push((key, scan.clone()));
+    scan
 }
 
 /// The disassembly of `code`, from the container's cache when these bytes were seen before.
@@ -524,12 +546,11 @@ pub fn rewrite(elf: &Elf, base: u64) -> Result<Vec<Instruction>, String> {
 pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
     // SAFETY: the caller guarantees the range is readable and writable guest memory.
     // Borrowed only while scanning: what follows writes over it.
-    let Scan {
-        mut traps,
-        mut tramps,
-    } = scan(unsafe { mem::slice(addr, len) }, addr);
+    let scan = built(unsafe { mem::slice(addr, len) }, addr);
+    let mut traps = scan.traps.clone();
+    let tramps = &scan.tramps;
     if !tramps.is_empty() && env::var_os(VAR_WITHOUT_TRAMP).is_none() {
-        match install(&tramps, addr + len as u64) {
+        match install(tramps, addr + len as u64) {
             Some(nos_stubs) => {
                 for ins in &traps {
                     trap_in_place(ins.ip(), ins.len());
@@ -541,7 +562,6 @@ pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
             // No room near the code: those points go back to using int3.
             None => {
                 traps.extend(tramps.iter().map(|t| t.sys));
-                tramps.clear();
             }
         }
     } else {

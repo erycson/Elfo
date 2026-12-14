@@ -803,3 +803,32 @@ fn image_files_volume_identity_and_exec_user() {
     assert!(!left, "rmi leaves the unpacked image behind");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// An executable rewritten in place, keeping its size, is read again by the next `exec`.
+#[test]
+fn rewritten_executables_are_reread() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-reread-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nENTRYPOINT [\"/bin/sh\"]\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "bbr:1", ctx.to_str().expect("utf8")],
+    );
+    let script = "for i in 1 2 3 4 5 6; do echo \"#!/bin/sh\necho $i\" > /s; \
+                  busybox chmod +x /s; /s; done";
+    let out = ok(&home, &["run", "--rm", "bbr:1", "-c", script]);
+    assert_eq!(out, "1\n2\n3\n4\n5\n6\n");
+    let _ = std::fs::remove_dir_all(&root);
+}

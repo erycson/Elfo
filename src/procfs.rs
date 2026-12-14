@@ -36,7 +36,7 @@ const COMM_MAX: usize = 15;
 
 struct Process {
     /// Executable bytes, for reading /proc/self/exe.
-    exe: Vec<u8>,
+    exe: std::sync::Arc<Vec<u8>>,
     /// Its path in the guest.
     path: String,
     guest_name: String,
@@ -52,7 +52,7 @@ fn lock() -> MutexGuard<'static, Option<Process>> {
 
 /// Registers the guest's executable, name, argv and envp (at load and on each execve).
 pub fn set_process(
-    exe: Vec<u8>,
+    exe: std::sync::Arc<Vec<u8>>,
     path: String,
     guest_name: String,
     argv: Vec<String>,
@@ -425,7 +425,7 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
             }
             Entry::File(v)
         }
-        ["exe"] => Entry::File(proc_.exe.clone()),
+        ["exe"] => Entry::File(proc_.exe.to_vec()),
         ["maps"] => Entry::File(mm::maps_text().into_bytes()),
         ["mountinfo"] => Entry::File(mountinfo().into_bytes()),
         ["status"] => Entry::File(status(proc_).into_bytes()),
@@ -989,7 +989,7 @@ mod tests {
 
     fn process(name: &str) -> Process {
         Process {
-            exe: Vec::new(),
+            exe: Default::default(),
             path: "/x".into(),
             guest_name: name.into(),
             argv: vec![name.into()],

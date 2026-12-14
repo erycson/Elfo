@@ -8,7 +8,7 @@ use crate::elf::{self, Elf};
 use crate::files::{self, S_IFMT, S_IFREG, ops, ops::AT_FDCWD};
 use crate::sys::errno::{E2BIG, EACCES, EFAULT, EINVAL, ELOOP, ENOENT, ENOEXEC};
 use crate::{loader, mem, process, threads};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const AT_EMPTY_PATH: u64 = 0x1000;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -23,17 +23,17 @@ pub struct Program {
     pub path: String,
     /// Process name (comm).
     pub name: String,
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
     pub elf: Elf,
     /// PT_INTERP interpreter: (path, bytes, ELF).
-    pub interp: Option<(String, Vec<u8>, Elf)>,
+    pub interp: Option<(String, Arc<Vec<u8>>, Elf)>,
     pub argv: Vec<String>,
     pub envp: Vec<String>,
 }
 
 static PENDING: Mutex<Option<Box<Program>>> = Mutex::new(None);
 /// Reads the ELF at `path` (a guest path) and its interpreter.
-fn interpreter(guest: &str) -> Result<(String, Vec<u8>, Elf), i64> {
+fn interpreter(guest: &str) -> Result<(String, Arc<Vec<u8>>, Elf), i64> {
     let data = read_program(AT_FDCWD, guest, true)?;
     let elf = elf::parse(&data).map_err(|_| -ENOEXEC)?;
     if !elf.is_dyn() {
@@ -42,8 +42,16 @@ fn interpreter(guest: &str) -> Result<(String, Vec<u8>, Elf), i64> {
     Ok((guest.to_string(), data, elf))
 }
 
+/// The last executables read, by file identity. A `fork` child inherits them, so the usual
+/// `fork` + `exec` of the same program (a shell running a busybox applet) reads nothing again.
+static READ: Mutex<Vec<(Identity, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+const READ_KEPT: usize = 4;
+
+/// Device, inode, size, modification and change times: a rewritten file does not match.
+type Identity = (u64, u64, u64, i64, i64, i64, i64);
+
 /// Bytes of a guest executable file (disk, temp FS or /proc).
-fn read_program(dirfd: u64, path: &str, follow: bool) -> Result<Vec<u8>, i64> {
+fn read_program(dirfd: u64, path: &str, follow: bool) -> Result<Arc<Vec<u8>>, i64> {
     let st = ops::stat_at(dirfd, path, follow)?;
     if st.mode & S_IFMT != S_IFREG
         || st.mode & 0o111 == 0
@@ -51,7 +59,60 @@ fn read_program(dirfd: u64, path: &str, follow: bool) -> Result<Vec<u8>, i64> {
     {
         return Err(-EACCES);
     }
-    files::read_everything(dirfd, path)
+    let identity = (
+        st.dev,
+        st.ino,
+        st.size,
+        st.mtime.seg,
+        st.mtime.nano,
+        st.ctime.seg,
+        st.ctime.nano,
+    );
+    // Without an inode or a size (/proc) there is nothing to tell one content from another.
+    let known = st.ino != 0 && st.size != 0;
+    if known {
+        let read = READ.lock().expect("exec cache");
+        if let Some((_, data)) = read.iter().find(|(i, _)| *i == identity) {
+            return Ok(data.clone());
+        }
+    }
+    let data = Arc::new(files::read_everything(dirfd, path)?);
+    if known {
+        let mut read = READ.lock().expect("exec cache");
+        if read.len() == READ_KEPT {
+            read.remove(0);
+        }
+        read.push((identity, data.clone()));
+    }
+    Ok(data)
+}
+
+/// Keeps the program the loader itself read at startup, like any other one read here.
+pub fn remember(path: &str, data: &Arc<Vec<u8>>) {
+    if let Ok(st) = ops::stat_at(AT_FDCWD, path, true)
+        && st.ino != 0
+        && st.size == data.len() as u64
+    {
+        let identity = (
+            st.dev,
+            st.ino,
+            st.size,
+            st.mtime.seg,
+            st.mtime.nano,
+            st.ctime.seg,
+            st.ctime.nano,
+        );
+        let mut read = READ.lock().expect("exec cache");
+        if read.len() == READ_KEPT {
+            read.remove(0);
+        }
+        read.push((identity, data.clone()));
+    }
+}
+
+/// An interpreter for the program the loader itself starts.
+pub fn startup_interpreter(guest: &str) -> Result<(String, Arc<Vec<u8>>, Elf), i64> {
+    interpreter(guest)
 }
 
 /// `#!interpreter argument`: the rest of the line is a single argument, as on Linux.
