@@ -204,7 +204,7 @@ pub fn register_root(dir: &Path) {
     let read = bytes.len() / SIZE;
     let _t = common::lock();
     let mut unique: Vec<Reg> = Vec::new();
-    for c in bytes.chunks_exact(SIZE) {
+    for c in bytes.as_chunks::<SIZE>().0 {
         if let Some(r) = Reg::from_bytes(c) {
             put(r);
             match unique.binary_search_by_key(&r.key(), Reg::key) {

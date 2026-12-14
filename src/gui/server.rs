@@ -541,9 +541,11 @@ fn run(listener: u64, x_listener: Option<u64>) -> ! {
             input.extend_from_slice(&chunk[..n as usize]);
         }
         let whole = input.len() / EVENT_SIZE * EVENT_SIZE;
-        for record in input[..whole].chunks_exact(EVENT_SIZE) {
+        for record in input[..whole].as_chunks::<EVENT_SIZE>().0 {
             let w: Vec<u32> = record
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
             server.host_event(w[0], w[1], w[2] as i32, w[3] as i32, w[4]);
@@ -604,7 +606,9 @@ fn open_server() -> Option<Opened> {
     let keymap = r.get(20..end)?.to_vec();
     let keysyms = r
         .get(end..)?
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     // SAFETY: a pipe handle the broker duplicated into this process.
@@ -1923,7 +1927,10 @@ fn copy_pixels(b: &Buffer, out: &mut Vec<u8>) {
         out.extend_from_slice(row.unwrap_or(&[]));
     }
     if !b.alpha {
-        out.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        out.as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|p| p[3] = 255);
     }
 }
 

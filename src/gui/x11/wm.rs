@@ -13,7 +13,9 @@ impl X11 {
     fn words(&mut self, window: u32, name: &str) -> Vec<u32> {
         self.property(window, name)
             .map(|(_, data)| {
-                data.chunks_exact(4)
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                     .collect()
             })
@@ -220,7 +222,9 @@ impl X11 {
         let words: Vec<u32> = self
             .property(window, "WM_NORMAL_HINTS")
             .map(|(_, data)| {
-                data.chunks_exact(4)
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
                     .collect()
             })

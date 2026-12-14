@@ -821,7 +821,9 @@ impl<'a> Reader<'a> {
         let n = self.u32() as usize;
         let b = self.get(n * 2);
         let w: Vec<u16> = b
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         OsString::from_wide(&w)

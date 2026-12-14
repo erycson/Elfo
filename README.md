@@ -20,7 +20,7 @@
   <a href="https://deps.rs/repo/github/erycson/Elfo"><img src="https://deps.rs/repo/github/erycson/Elfo/status.svg" alt="Dependency status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4" alt="Platform: Windows x64">
-  <img src="https://img.shields.io/badge/rust-1.85%2B-dea584" alt="Rust 1.85 or later">
+  <img src="https://img.shields.io/badge/rust-1.88%2B-dea584" alt="Rust 1.88 or later">
   <a href="https://www.conventionalcommits.org/en/v1.0.0/"><img src="https://img.shields.io/badge/Conventional%20Commits-1.0.0-fe5196" alt="Conventional Commits 1.0.0"></a>
 </p>
 
@@ -59,7 +59,7 @@ GTK 3, GTK 4, Qt 5 and Qt 6 programs have been run this way. Drawing is done in 
 
 ## Quick start
 
-Requirements: Windows 10 1803 or later (developed and tested on Windows 11), 64-bit, and Rust 1.85 or later.
+Requirements: Windows 10 1803 or later (developed and tested on Windows 11), 64-bit, and Rust 1.88 or later.
 
 Published versions are on the [Releases page](https://github.com/erycson/Elfo/releases) (`elfo.exe`, or a zip). To build from source:
 

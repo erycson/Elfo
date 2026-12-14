@@ -974,8 +974,8 @@ impl X11 {
                 let row = (y - at.1) as usize * stride + (sx + (area.x - at.0) as usize) * 4;
                 let out = &mut image.row_mut(y)[area.x as usize..(area.x + area.w) as usize];
                 let bytes = &rows[row..row + out.len() * 4];
-                for (to, from) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-                    *to = u32::from_le_bytes([from[0], from[1], from[2], from[3]]);
+                for (to, from) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                    *to = u32::from_le_bytes(*from);
                 }
             }
             self.damage(r.drawable, area);

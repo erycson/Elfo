@@ -508,7 +508,12 @@ fn make_cursor(size: (u32, u32), hot: (u32, u32), pixels: &[u8]) -> Option<usize
         }
         let out = std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels.len());
         // Windows wants the colours not multiplied by the alpha.
-        for (to, from) in out.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
+        for (to, from) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(pixels.as_chunks::<4>().0)
+        {
             let alpha = u32::from(from[3]);
             for k in 0..3 {
                 to[k] = (u32::from(from[k]) * 255)

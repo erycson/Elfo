@@ -528,14 +528,14 @@ pub fn from_wire(data: &[u8], w: usize, h: usize, depth: u8, left_pad: usize) ->
                 }
             }
             15 | 16 => {
-                for (p, b) in to.iter_mut().zip(from.chunks_exact(2)) {
-                    *p = u32::from(u16::from_le_bytes([b[0], b[1]]));
+                for (p, b) in to.iter_mut().zip(from.as_chunks::<2>().0) {
+                    *p = u32::from(u16::from_le_bytes(*b));
                 }
             }
             _ => {
                 let mask = Image::mask(depth);
-                for (p, b) in to.iter_mut().zip(from.chunks_exact(4)) {
-                    *p = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & mask;
+                for (p, b) in to.iter_mut().zip(from.as_chunks::<4>().0) {
+                    *p = u32::from_le_bytes(*b) & mask;
                 }
             }
         }

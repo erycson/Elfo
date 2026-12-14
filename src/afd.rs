@@ -150,7 +150,9 @@ impl Request {
         };
         let count = if status == 0 { count.min(MOST) } else { 0 };
         self.block[HEAD..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take(count)
             .map(|h| (h[0] as usize, h[1] as u32))
     }

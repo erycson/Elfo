@@ -336,11 +336,8 @@ fn mount(ctx: &mut CONTEXT, info: Info, handler: u64, flags: u64, restorer: u64,
     }
     put(uc + 224, fp);
     put(uc + 296, mask_old);
-    for (i, v) in info.bytes().chunks_exact(8).enumerate() {
-        put(
-            si + 8 * i as u64,
-            u64::from_le_bytes(v.try_into().expect("8 bytes")),
-        );
+    for (i, v) in info.bytes().as_chunks::<8>().0.iter().enumerate() {
+        put(si + 8 * i as u64, u64::from_le_bytes(*v));
     }
     // SAFETY: FltSave has the 512 bytes of the fxsave format.
     let state = unsafe {

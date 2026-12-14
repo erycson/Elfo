@@ -385,7 +385,9 @@ struct Op {
 fn read_ops(sops: u64, n: u64) -> Vec<Op> {
     // SAFETY: the guest's vector of struct sembuf (6 bytes).
     let b = unsafe { mem::slice(sops, n as usize * 6) };
-    b.chunks_exact(6)
+    b.as_chunks::<6>()
+        .0
+        .iter()
         .map(|c| Op {
             num: u16::from_le_bytes([c[0], c[1]]),
             op: i16::from_le_bytes([c[2], c[3]]),
@@ -551,8 +553,8 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             }
             // SAFETY: vector of u16 with one value per semaphore.
             let p = unsafe { mem::slice_mut(arg, s.len() * 2) };
-            for (x, c) in s.iter().zip(p.chunks_exact_mut(2)) {
-                c.copy_from_slice(&(x.val as u16).to_le_bytes());
+            for (x, c) in s.iter().zip(p.as_chunks_mut::<2>().0) {
+                *c = (x.val as u16).to_le_bytes();
             }
             0
         }
@@ -579,13 +581,15 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
             }
             // SAFETY: vector of u16 with one value per semaphore.
             let p = unsafe { mem::slice(arg, s.len() * 2) };
-            if p.chunks_exact(2)
+            if p.as_chunks::<2>()
+                .0
+                .iter()
                 .any(|c| u16::from_le_bytes([c[0], c[1]]) > 32767)
             {
                 return -ERANGE;
             }
-            for (x, c) in s.iter_mut().zip(p.chunks_exact(2)) {
-                x.val = u32::from(u16::from_le_bytes([c[0], c[1]]));
+            for (x, c) in s.iter_mut().zip(p.as_chunks::<2>().0) {
+                x.val = u32::from(u16::from_le_bytes(*c));
             }
             UNDO.lock().expect("undo").retain(|d| d.0 != ec.id);
             e.ctime = now();

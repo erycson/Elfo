@@ -162,9 +162,9 @@ pub fn release(c: u64, side: usize) {
 fn clear(c: u64) {
     let k = channel(c);
     let port = k.port;
-    for side in 0..2 {
+    for (side, owners) in k.owners.iter().enumerate() {
         // A port channel only has end 0; what arrives at the port vanishes when it closes.
-        if k.owners[side].len() == 0 && (port == 0 || side == 0) {
+        if owners.len() == 0 && (port == 0 || side == 0) {
             discard_where(|p| {
                 p.key == c && p.side == side as u64 || port != 0 && p.key == DATAGRAM | port
             });

@@ -152,8 +152,10 @@ fn encode(identity: [u64; 4], table: &Table) -> Vec<u8> {
 fn decode(bytes: &[u8]) -> Option<([u64; 4], Table)> {
     let mut words = bytes
         .strip_prefix(&MAGIC)?
-        .chunks_exact(8)
-        .map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes")));
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|w| u64::from_le_bytes(*w));
     let identity = [words.next()?, words.next()?, words.next()?, words.next()?];
     let mut table = Table::new();
     while let (Some(at), Some(len), Some(count)) = (words.next(), words.next(), words.next()) {

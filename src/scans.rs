@@ -39,18 +39,18 @@ pub fn hash(code: &[u8]) -> [u64; 2] {
         0x85EB_CA77_C2B2_AE63,
     ];
     let mut lanes = [K[1], K[2], K[3], K[0]];
-    let mut chunks = code.chunks_exact(32);
+    let (blocks, rest) = code.as_chunks::<32>();
     let mix = |lanes: &mut [u64; 4], block: &[u8]| {
         for (i, lane) in lanes.iter_mut().enumerate() {
             let word = u64::from_le_bytes(block[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
             *lane = (*lane ^ word).wrapping_mul(K[i]).rotate_left(29);
         }
     };
-    for block in &mut chunks {
+    for block in blocks {
         mix(&mut lanes, block);
     }
     let mut last = [0u8; 32];
-    last[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+    last[..rest.len()].copy_from_slice(rest);
     mix(&mut lanes, &last);
     let fold = |a: u64, b: u64| {
         let x = (a ^ b.rotate_left(32)).wrapping_mul(K[0]);
