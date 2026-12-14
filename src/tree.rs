@@ -13,7 +13,7 @@ use crate::{process, threads};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{
-    AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
+    AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE,
@@ -98,6 +98,8 @@ struct Table {
     /// Host port behind each guest port (see `ports`), TCP then UDP; 0 is none. Untouched pages
     /// cost nothing.
     ports: [AtomicU16; PORTS],
+    /// TCP guest ports also served over AF_UNIX (see `files::socket::beside`).
+    beside: [AtomicU8; 1 << 16],
     /// Slots ever taken: the searches stop there, so the pages of the others are never touched.
     taken: AtomicUsize,
     slots: [Slot; SLOTS],
@@ -134,6 +136,11 @@ pub fn creations() -> Option<&'static [AtomicU32; 2]> {
 
 /// One entry per port and protocol.
 pub const PORTS: usize = 2 << 16;
+
+/// Which TCP guest ports a listener also serves over AF_UNIX; None before `start`.
+pub fn beside_table() -> Option<&'static [AtomicU8; 1 << 16]> {
+    table().map(|t| &t.beside)
+}
 
 /// The container's port table; None before `start`.
 pub fn port_table() -> Option<&'static [AtomicU16; PORTS]> {

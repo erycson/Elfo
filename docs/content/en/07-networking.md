@@ -23,6 +23,8 @@ Connecting works after many short connections to one address, as on Linux: Windo
 
 On the loopback, `connect` answers at once: a port with nobody listening is refused in about a millisecond (Windows would send the SYN again for 2 s), and a non-blocking socket is writable as soon as the call returns.
 
+A TCP connection from a container to its own `127.0.0.1` or `::1` is carried over an `AF_UNIX` socket, which Windows moves several times faster than its TCP loopback. The program still sees TCP: the same addresses, options, `poll` events and resets. Published ports, other containers and the container's other addresses use TCP as usual.
+
 ## Network modes
 
 | Mode | Behavior |

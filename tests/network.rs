@@ -53,6 +53,18 @@ fn pingpong_tcp_within_ceiling() {
     assert!(us < 200.0, "round trip of {us} us: {text}");
 }
 
+/// TCP over loopback answers as on Linux; `loopback.out` is what Linux prints.
+#[test]
+fn tcp_over_loopback_as_on_linux() {
+    let out = run_loader(&fixture("musl/loopback"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        include_str!("../fixtures/musl/loopback.out").replace("\r\n", "\n"),
+        "{}",
+        describe(&out)
+    );
+}
+
 #[test]
 fn nonblocking_connect_in_child() {
     let out = run_loader(&fixture("musl/connect_child"), &[], &[]);

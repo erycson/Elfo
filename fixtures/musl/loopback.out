@@ -1,0 +1,138 @@
+== IPv4
+server accept 127.0.0.1 other-port
+client name 127.0.0.1 other-port
+client peer 127.0.0.1 listen-port
+server name 127.0.0.1 listen-port
+server peer 127.0.0.1 other-port
+nodelay 1
+set keepalive 0
+keepalive 1 sndbuf 1
+set nodelay 0
+idle: out
+with data: in out
+fionread 5
+peek 3 hel
+read 5 hello
+dontwait EAGAIN
+connect again EISCONN
+shutdown 0
+after their shutdown: in out rdhup
+read 0
+answer 3
+client reads 3
+after both ended: in out rdhup hup
+== IPv4, non-blocking
+nonblocking connect: EINPROGRESS
+after nonblocking connect: out
+so_error 0
+server accept 127.0.0.1 other-port
+client name 127.0.0.1 other-port
+client peer 127.0.0.1 listen-port
+server name 127.0.0.1 listen-port
+server peer 127.0.0.1 other-port
+nodelay 1
+set keepalive 0
+keepalive 1 sndbuf 1
+set nodelay 0
+idle: out
+with data: in out
+fionread 5
+peek 3 hel
+read 5 hello
+dontwait EAGAIN
+shutdown 0
+after their shutdown: in out rdhup
+read 0
+answer 3
+client reads 3
+after both ended: in out rdhup hup
+== the other side closes
+after close: in out rdhup
+read 0
+send 1
+send EPIPE
+== epoll
+listener ready 1
+nothing yet 0
+data 1
+same edge 0
+== 16 MB through a forked server
+received 16000000 sum 0
+== resets
+closed with data unread: in out rdhup hup err
+read ECONNRESET
+linger 0
+closed with no linger: in out rdhup hup err
+read ECONNRESET
+listener gone before accepting: in out rdhup hup err
+read ECONNRESET
+== IPv4 client, dual-stack server
+server accept ::ffff:127.0.0.1 other-port
+client name 127.0.0.1 other-port
+client peer 127.0.0.1 listen-port
+server name ::ffff:127.0.0.1 listen-port
+server peer ::ffff:127.0.0.1 other-port
+nodelay 1
+set keepalive 0
+keepalive 1 sndbuf 1
+set nodelay 0
+idle: out
+with data: in out
+fionread 5
+peek 3 hel
+read 5 hello
+dontwait EAGAIN
+connect again EISCONN
+shutdown 0
+after their shutdown: in out rdhup
+read 0
+answer 3
+client reads 3
+after both ended: in out rdhup hup
+== IPv6 client, dual-stack server
+server accept ::1 other-port
+client name ::1 other-port
+client peer ::1 listen-port
+server name ::1 listen-port
+server peer ::1 other-port
+nodelay 1
+set keepalive 0
+keepalive 1 sndbuf 1
+set nodelay 0
+idle: out
+with data: in out
+fionread 5
+peek 3 hel
+read 5 hello
+dontwait EAGAIN
+shutdown 0
+after their shutdown: in out rdhup
+read 0
+answer 3
+client reads 3
+after both ended: in out rdhup hup
+== IPv6 only server
+server accept ::1 other-port
+client name ::1 other-port
+client peer ::1 listen-port
+server name ::1 listen-port
+server peer ::1 other-port
+nodelay 1
+set keepalive 0
+keepalive 1 sndbuf 1
+set nodelay 0
+idle: out
+with data: in out
+fionread 5
+peek 3 hel
+read 5 hello
+dontwait EAGAIN
+shutdown 0
+after their shutdown: in out rdhup
+read 0
+answer 3
+client reads 3
+after both ended: in out rdhup hup
+== refused
+connect: ECONNREFUSED
+connect: ECONNREFUSED

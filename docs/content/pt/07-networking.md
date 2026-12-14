@@ -23,6 +23,8 @@ Conectar continua funcionando depois de muitas conexões curtas ao mesmo endere�
 
 No loopback, o `connect` responde na hora: uma porta sem ninguém escutando é recusada em cerca de um milissegundo (o Windows reenviaria o SYN por 2 s), e um socket não bloqueante já está gravável quando a chamada retorna.
 
+Uma conexão TCP de um contêiner para o próprio `127.0.0.1` ou `::1` trafega por um socket `AF_UNIX`, que o Windows move várias vezes mais rápido que o loopback TCP. O programa continua vendo TCP: os mesmos endereços, opções, eventos de `poll` e resets. Portas publicadas, outros contêineres e os demais endereços do contêiner usam TCP como de costume.
+
 ## Modos de rede
 
 | Modo | Comportamento |

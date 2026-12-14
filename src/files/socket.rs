@@ -5,6 +5,8 @@
 //! on loopback; SEQPACKET is a stream with the size in front of each message. The guest's
 //! name is a socket node at its root; the host address comes from that node's identity.
 
+mod beside;
+
 use super::netlink::{self, AF_NETLINK};
 use super::scm_rights;
 use super::wait::{POLLERR, POLLHUP, POLLIN, POLLOUT};
@@ -261,6 +263,12 @@ pub struct Socket {
     /// AppContainer: Windows refuses loopback into the box, so a published port has a second
     /// socket that the parent creates outside (0 = none).
     outer: AtomicUsize,
+    /// A TCP listener's AF_UNIX twin, for the container's own connections (0 = none).
+    twin: AtomicUsize,
+    /// A TCP connection that runs over AF_UNIX (see `beside`); `local` and `pair` then hold the
+    /// whole addresses the guest sees.
+    over_unix: AtomicBool,
+    shut_write: AtomicBool,
     /// The address that socket will take when the guest listens.
     outer_at: Mutex<Option<Vec<u8>>>,
     /// Datagrams: who wrote to the outer socket, to answer through it.
@@ -292,9 +300,9 @@ impl Drop for Socket {
         }
         // SAFETY: the sockets belong to this structure alone.
         unsafe { ws::closesocket(self.s()) };
-        if let Some(o) = self.outer() {
+        for other in self.others().into_iter().flatten() {
             // SAFETY: as above.
-            unsafe { ws::closesocket(o) };
+            unsafe { ws::closesocket(other) };
         }
     }
 }
@@ -551,6 +559,9 @@ impl Socket {
             listening: AtomicBool::new(false),
             shut_read: AtomicBool::new(false),
             outer: AtomicUsize::new(0),
+            twin: AtomicUsize::new(0),
+            over_unix: AtomicBool::new(false),
+            shut_write: AtomicBool::new(false),
             outer_at: Mutex::new(None),
             outer_peers: Mutex::new(HashSet::new()),
             outer_connected: AtomicBool::new(false),
@@ -608,6 +619,8 @@ impl Socket {
         if channel != 0 {
             scm_rights::in_flight(channel, side);
         }
+        // The twin does not travel: whoever receives the listener accepts over TCP only.
+        self.close_twin();
         let mut v = Vec::new();
         let mut n = |x: u64| v.extend_from_slice(&x.to_le_bytes());
         for x in [
@@ -621,6 +634,7 @@ impl Socket {
             self.ino,
             channel,
             side as u64,
+            u64::from(self.over_unix.load(Ordering::Relaxed)),
         ] {
             n(x);
         }
@@ -645,8 +659,9 @@ impl Socket {
             scm_rights::assume(n(8), n(9) as usize);
             q.link_channel(n(8), n(9) as usize);
         }
-        let names = &state[88..];
-        let (local, pair) = names.split_at(n(10) as usize);
+        q.over_unix.store(n(10) != 0, Ordering::Relaxed);
+        let names = &state[96..];
+        let (local, pair) = names.split_at(n(11) as usize);
         *lock(&q.local) = local.to_vec();
         *lock(&q.pair) = pair.to_vec();
         q
@@ -815,14 +830,23 @@ impl Socket {
         (o != 0).then_some(o as ws::SOCKET)
     }
 
+    /// The host sockets besides the main one.
+    fn others(&self) -> [Option<ws::SOCKET>; 2] {
+        let twin = self.twin.load(Ordering::Acquire);
+        [self.outer(), (twin != 0).then_some(twin as ws::SOCKET)]
+    }
+
     fn probe(&self, wants: i16, ms: i32) -> i16 {
         let read = wants & ws::POLLRDNORM != 0;
         let write = wants & ws::POLLWRNORM != 0;
         let events = asked(read, write);
         let one = |socket| afd::Watch { socket, events };
-        let outer = self.outer();
-        let watches = [one(self.s()), one(outer.unwrap_or(self.s()))];
-        let n = 1 + usize::from(outer.is_some());
+        let mut watches = [one(self.s()), one(self.s()), one(self.s())];
+        let mut n = 1;
+        for other in self.others().into_iter().flatten() {
+            watches[n] = one(other);
+            n += 1;
+        }
         let timeout = Duration::from_millis(ms.max(0) as u64);
         let Some(seen) = afd::poll(&watches[..n], timeout) else {
             return ws::POLLERR;
@@ -937,7 +961,7 @@ impl Socket {
         if wants & (POLLOUT | 0x100) != 0 {
             events |= afd::SEND | afd::CONNECT_FAIL;
         }
-        for socket in std::iter::once(self.s()).chain(self.outer()) {
+        for socket in std::iter::once(self.s()).chain(self.others().into_iter().flatten()) {
             out.push(afd::Watch { socket, events });
         }
     }
@@ -954,7 +978,7 @@ impl Socket {
         if self.known().is_some() {
             return false;
         }
-        for socket in std::iter::once(self.s()).chain(self.outer()) {
+        for socket in std::iter::once(self.s()).chain(self.others().into_iter().flatten()) {
             let events = asked(true, true);
             out.push(afd::Watch { socket, events });
         }
@@ -994,6 +1018,9 @@ impl Socket {
     fn half_closed(&self) -> bool {
         const SIO_TCP_INFO: u32 = 0xD800_0027;
         const CLOSE_WAIT: u32 = 7;
+        if self.over_unix.load(Ordering::Relaxed) {
+            return !self.shut_write.load(Ordering::Relaxed);
+        }
         let version = 0u32;
         // `TCP_INFO_v0`, which starts with the state.
         let mut info = [0u32; 24];
@@ -1204,6 +1231,7 @@ impl Socket {
         if let Some(at) = at {
             self.open_outer(&at)?;
         }
+        self.listen_beside(queue.max(1));
         self.listening.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -1216,6 +1244,7 @@ impl Socket {
         if !self.listening.load(Ordering::Relaxed) {
             return Err(-EINVAL);
         }
+        let mut unix = false;
         let (s, h) = self.blocking(false, 0, || {
             let mut h = vec![0u8; 128];
             let mut n = h.len() as i32;
@@ -1229,6 +1258,13 @@ impl Socket {
                 // SAFETY: as above.
                 s = unsafe { ws::accept(o, h.as_mut_ptr().cast(), &mut n) };
             }
+            let twin = self.twin.load(Ordering::Acquire) as ws::SOCKET;
+            if s == ws::INVALID_SOCKET && error() == -EAGAIN && twin != 0 {
+                n = h.len() as i32;
+                // SAFETY: as above.
+                s = unsafe { ws::accept(twin, h.as_mut_ptr().cast(), &mut n) };
+                unix = s != ws::INVALID_SOCKET;
+            }
             if s == ws::INVALID_SOCKET {
                 return Err(error());
             }
@@ -1236,10 +1272,14 @@ impl Socket {
             Ok((s, h))
         })?;
         let new = Self::from(s, self.domain, self.kind, self.protocol);
+        if unix {
+            let from = self.accepted_beside(&new)?;
+            return Ok((new, from));
+        }
         let from = self.origin(h);
         if self.domain == AF_UNIX {
             // Introduction of whoever connected (see `connect`).
-            if let Some(b) = new.introduction() {
+            if let Some(b) = new.introduction::<24>() {
                 let n =
                     |i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes"));
                 // The channel is in common memory: it only holds within the same tree.
@@ -1257,8 +1297,8 @@ impl Socket {
     /// Reads the introduction of an accepted local connection; `None` if the peer left without
     /// sending it. The connection is already taken, so no signal ends this wait: a server that
     /// gets one (`SIGCHLD`) would otherwise drop the client.
-    fn introduction(&self) -> Option<[u8; 24]> {
-        let mut b = [0u8; 24];
+    fn introduction<const N: usize>(&self) -> Option<[u8; N]> {
+        let mut b = [0u8; N];
         let mut done = 0;
         while done < b.len() {
             if crate::threads::run_blocking(|| self.probe(ws::POLLRDNORM, 10)) == 0 {
@@ -1290,6 +1330,17 @@ impl Socket {
             return Ok(());
         }
         let h = self.destination(end)?;
+        if self.over_unix.load(Ordering::Relaxed) {
+            return Err(-EISCONN);
+        }
+        if self.connect_beside(end) {
+            if !self.without_wait.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            self.connection.error.store(0, Ordering::SeqCst);
+            self.connection.state.store(2, Ordering::SeqCst);
+            return Err(-EINPROGRESS);
+        }
         if self.kind == SOCK_DGRAM {
             if self.domain == AF_UNIX {
                 self.ensure_port()?;
@@ -1352,7 +1403,7 @@ impl Socket {
                 self.connection.state.store(0, Ordering::SeqCst);
                 return Err(self.connection.error.swap(0, Ordering::SeqCst));
             }
-            2 => return Err(-106),
+            2 => return Err(-EISCONN),
             _ => {}
         }
         self.connection.state.store(1, Ordering::SeqCst);
@@ -1515,7 +1566,11 @@ impl Socket {
             e if e == -ECONNABORTED => -EPIPE,
             // A stream that never connected: Linux says broken pipe on write.
             e if e == -ENOTCONN && self.kind == SOCK_STREAM => -EPIPE,
-            e if e == -ECONNRESET && self.domain == AF_UNIX => -EPIPE,
+            e if e == -ECONNRESET
+                && (self.domain == AF_UNIX || self.over_unix.load(Ordering::Relaxed)) =>
+            {
+                -EPIPE
+            }
             // Windows AF_UNIX may answer "try again" to a peer that has already closed.
             e if e == -EAGAIN
                 && self.kind != SOCK_DGRAM
@@ -1769,6 +1824,9 @@ impl Socket {
         if unsafe { ws::shutdown(self.s(), como as i32) } != 0 {
             return Err(error());
         }
+        if como != 0 {
+            self.shut_write.store(true, Ordering::Relaxed);
+        }
         // SHUT_RD or SHUT_RDWR.
         if como != 1 {
             self.shut_read.store(true, Ordering::Relaxed);
@@ -1782,6 +1840,9 @@ impl Socket {
         }
         if self.domain == AF_UNIX {
             return Ok(unix_of(&lock(&self.local)));
+        }
+        if self.over_unix.load(Ordering::Relaxed) {
+            return Ok(lock(&self.local).clone());
         }
         match self.name_host() {
             Ok(h) => Ok(from_host(h, self.kind == SOCK_DGRAM)),
@@ -1810,6 +1871,9 @@ impl Socket {
         let h = self.name_pair_host()?;
         if self.domain == AF_UNIX {
             return Ok(unix_of(&lock(&self.pair)));
+        }
+        if self.over_unix.load(Ordering::Relaxed) {
+            return Ok(lock(&self.pair).clone());
         }
         Ok(from_host(h, self.kind == SOCK_DGRAM))
     }
@@ -1890,13 +1954,7 @@ impl Socket {
             (1, 13) => {
                 let v = value.get(..8).ok_or(-EINVAL)?;
                 let l = [v[0], v[1], v[4], v[5]];
-                return match self
-                    .connection
-                    .set_option(ws::SOL_SOCKET, ws::SO_LINGER, &l)
-                {
-                    0 => Ok(()),
-                    e => Err(e),
-                };
+                return self.host_option(ws::SOL_SOCKET, ws::SO_LINGER, &l);
             }
             _ => {}
         }
@@ -1916,10 +1974,7 @@ impl Socket {
                 .to_le_bytes()
                 .to_vec()
         };
-        match self.connection.set_option(n, o, &v) {
-            0 => Ok(()),
-            e => Err(e),
-        }
+        self.host_option(n, o, &v)
     }
 
     pub fn getsockopt(&self, level: u32, name: u32) -> Result<Vec<u8>, i64> {
@@ -1966,6 +2021,9 @@ impl Socket {
                 .unwrap_or_else(|| vec![0; 4]));
         }
         let (n, o) = option(level, name).ok_or(-ENOPROTOOPT)?;
+        if self.over_unix.load(Ordering::Relaxed) {
+            return Ok(self.option_beside(n, o));
+        }
         let mut v = [0u8; 16];
         let mut len = 16;
         // SAFETY: buffer of `len` bytes.

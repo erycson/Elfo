@@ -12,7 +12,7 @@ use crate::section;
 use crate::tree;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering::Relaxed};
 
 /// A published port (`-p [ip:]host:guest[/proto]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,6 +272,12 @@ fn cell(guest: u16, udp: bool) -> &'static AtomicU16 {
     static ALONE: [AtomicU16; tree::PORTS] = [const { AtomicU16::new(0) }; tree::PORTS];
     let table = tree::port_table().unwrap_or(&ALONE);
     &table[usize::from(udp) << 16 | usize::from(guest)]
+}
+
+/// The kinds of listener serving TCP guest port `guest` over AF_UNIX (`files::socket::beside`).
+pub fn beside(guest: u16) -> &'static AtomicU8 {
+    static ALONE: [AtomicU8; 1 << 16] = [const { AtomicU8::new(0) }; 1 << 16];
+    &tree::beside_table().unwrap_or(&ALONE)[usize::from(guest)]
 }
 
 /// Starts a container: (host port, guest port) pairs and the network mode.
