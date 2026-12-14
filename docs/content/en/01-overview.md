@@ -12,7 +12,7 @@ On top of the loader, Elfo runs programs as light containers and mimics the Dock
 ## What Elfo is
 
 - A syscall translator. Guest code runs natively on the CPU; only the system calls are emulated.
-- A simulator of what Windows lacks: `mmap`, `/proc`, `fork`, signals, Unix permissions, SysV IPC, FIFOs, inotify and more.
+- A simulator of what Windows lacks: `mmap`, `/proc`, `fork`, signals, Unix permissions, pseudo-terminals, SysV IPC, FIFOs, inotify and more.
 - A container runtime for a single Windows machine. Isolation uses an AppContainer and a Job Object (see [Isolation](isolation.md)).
 - A command-line tool shaped like Docker: `loader run`, `loader build`, `loader ps`, `loader compose up` and the rest.
 
@@ -35,10 +35,10 @@ It is a poor fit for programs that need real kernel features: raw devices, kerne
 
 | Area | What Elfo provides |
 | --- | --- |
-| Execution | Static and dynamic (musl) x86-64 ELF, PIE, `PT_INTERP` interpreters, `execve`, threads, `fork`/`vfork`/`clone` |
+| Execution | Static and dynamic x86-64 ELF (musl and glibc), PIE, `PT_INTERP` interpreters, `execve`, threads, `fork`/`vfork`/`clone` |
 | Memory | Simulated `mmap` (private copy-on-write, shared with write-back), RAM-backed files |
 | Files | Real disk by default, optional in-RAM file system, virtual `/proc`, `/dev`, `/etc/hosts`, Unix permissions |
-| Processes | Process tree, signals, timers, SysV IPC, futexes, pipes, FIFOs, `inotify`, `eventfd`, `timerfd` |
+| Processes | Process tree, signals, timers, SysV IPC, futexes, pipes, FIFOs, pseudo-terminals, `inotify`, `eventfd`, `timerfd` |
 | Network | Winsock sockets, guest-visible ports, virtual addresses `127.77.0.n`, closed networks |
 | Containers | Registry, logs, events, restart policies, health checks, `exec`, `cp`, `diff`, `commit` |
 | Images | Dockerfile build, rootfs build, OCI and `docker save` images, pull and push |
@@ -52,7 +52,7 @@ It is a poor fit for programs that need real kernel features: raw devices, kerne
 | Linux kernel | None (syscalls translated) | Real kernel in a lightweight VM | Real kernel in a VM |
 | Memory overhead | The loader process only | A VM with its own memory | A VM with its own memory |
 | Kernel features (namespaces, cgroups, devices) | No | Yes | Yes |
-| Resource limits | CPU, memory (per process) and process count through a Job Object; ulimits, `/dev/shm` size and I/O rate in the loader | cgroups | cgroups |
+| Resource limits | CPU and process count through a Job Object; memory, for the whole container, through the loader's OOM killer; ulimits, `/dev/shm` size and I/O rate in the loader | cgroups | cgroups |
 | Isolation | AppContainer and Job Object | VM boundary | VM boundary |
 | Syscall coverage | Partial: what Elfo implements | Complete | Complete |
 | Docker Engine API | No | Not by itself | Yes |

@@ -73,10 +73,11 @@ Private mappings are copy-on-write. A file that grows is resolved when the acces
 
 Files that live in RAM use a block structure described in [Storage](storage.md#ram-files).
 
-### Differences from Linux
+A container does not copy the image into RAM: a file of the image is read from the mapped image until something changes it. Large files (64 KB or more) sit on page boundaries in the unpacked `<image>.flat`, so a private `mmap` of an unchanged one is a view of that file and its pages are read on demand.
 
-- An access past the end of a file mapping, or to an unmapped range, ends the process. No `SIGSEGV` or `SIGBUS` is delivered to a guest handler for those cases.
-- Faults inside the guest's own code (illegal instruction, divide error) do become signals (`SIGILL`, `SIGFPE`, `SIGSEGV`).
+### Faults
+
+An invalid access (past the end of a file mapping, to an unmapped range or against the page protection) becomes `SIGBUS` or `SIGSEGV`, delivered to the guest's handler, and illegal instructions and divide errors become `SIGILL` and `SIGFPE`. Without a handler the process dies, as on Linux.
 
 ## Processes
 
@@ -98,9 +99,9 @@ Futex wait queues live in the loader's memory (`futex.rs`). Across a `fork` each
 
 ## Files, pipes and sockets
 
-1:1 operations go straight to Windows. Pipes use NT pipes. Sockets use Winsock; `AF_UNIX` datagram sockets are carried over UDP loopback, and `SOCK_SEQPACKET` is a stream with a length prefix. `poll`, `select` and `epoll` are implemented by polling. Symlinks are native relative links when possible, otherwise a WSL-style reparse point. Unix permissions are kept in a virtual table keyed by the NTFS file ID and creation time, and `cred.rs` enforces user and group checks.
+1:1 operations go straight to Windows. Pipes use NT pipes. Sockets use Winsock; `AF_UNIX` datagram sockets are carried over UDP loopback, and `SOCK_SEQPACKET` is a stream with a length prefix. `poll`, `select` and `epoll` sleep on sockets through NTDLL's AFD poll (`afd.rs`) and wake as soon as there is traffic; Windows has no single wait that also covers pipes, the console and files, so those are checked periodically. Linux native AIO runs each request when it is submitted. A file opened with `O_SYNC` or `O_DSYNC` is written through to the disk. Symlinks are native relative links when possible, otherwise a WSL-style reparse point. Unix permissions are kept in a virtual table keyed by the NTFS file ID and creation time, and `cred.rs` enforces user and group checks.
 
-Other simulated objects: FIFOs, `fcntl` and `flock` locks (in a shared named section), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, SysV shared memory, semaphores and queues, and a `netlink` view of the network adapters.
+Other simulated objects: FIFOs, `fcntl` and `flock` locks (in a shared named section), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, SysV shared memory, semaphores and queues, a `netlink` view of the network adapters, and pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`) with the line discipline in the loader.
 
 ## /proc
 
@@ -108,6 +109,7 @@ Other simulated objects: FIFOs, `fcntl` and `flock` locks (in a shared named sec
 
 - `/proc/self` and `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+- `mounts`, `limits`, `oom_score` and `oom_score_adj` of a process, `/proc/sys`, and also `/sys/class/net` and `/sys/fs/cgroup`
 
 Some `stat` fields are reported as zero.
 
@@ -123,6 +125,7 @@ The guest does not see the Windows environment. The loader removes every `ELFO_*
 | `LOGNAME` | `root` |
 | `SHELL` | `/bin/sh` |
 | `TERM` | `xterm-256color` |
+| `HOSTNAME` | the container's hostname (containers only) |
 
 ## Tracing
 

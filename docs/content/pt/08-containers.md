@@ -35,7 +35,7 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 
 - Mapeadas para chaves do Compose: `-d`, `--name`, `-e/--env`, `--env-file`, `-p/--publish`, `--expose`, `-v/--volume`, `--mount`, `--tmpfs`, `--network/--net`, `--network-alias`, `-h/--hostname`, `--domainname`, `-u/--user`, `-w/--workdir`, `--entrypoint`, `--restart`, `--health-*`, `--no-healthcheck`, `-m/--memory`, `--pids-limit`, `--add-host`, `--dns*`, `-l/--label`, `--label-file`, `--stop-signal`, `--stop-timeout`, `--read-only`, `--privileged`, `--init`.
 - Implementadas ou validadas como no Docker (veja "Opções de segurança, namespaces e dispositivos" abaixo): `--cap-add/--cap-drop`, `--security-opt`, `--group-add`, `--sysctl`, `--init`, `--ip/--ip6/--link-local-ip/--mac-address`, `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation`, `--device`, `--device-cgroup-rule`, `--gpus`, `--storage-opt`, `--annotation`, `--volume-driver`, `--platform`, `--sig-proxy`.
-- Aceitas silenciosamente: `--disable-content-trust` e algumas que recebem um valor e são ignoradas, como `--pull`, `--log-driver`, `--log-opt`, `--cidfile`.
+- Aceitas sem efeito: `--disable-content-trust`; o valor de `-a`/`--attach` é ignorado. `--pull` (`missing` por padrão, `always`, `never`) decide se a imagem é baixada antes, `--cidfile` grava o id do contêiner em um arquivo, `--log-driver` e `--log-opt` são mapeadas para `logging` (`max-size`, `max-file`; `none` não guarda log) e `--detach-keys` é validada.
 - Uma flag desconhecida interrompe com `unknown option: X (see `loader run --help`)`.
 
 `-P` publica as portas expostas da imagem em portas livres do host. `--network` aceita `none`, `host`, `bridge` e `default`, ou o nome de uma rede de usuário existente.
@@ -44,7 +44,7 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 
 ## Parada
 
-`stop` grava uma marca `stopped` no registro e um arquivo de controle `elfo-ctl-<id>` contendo o número do sinal na pasta de controle do contêiner. Uma thread de controle no contêiner consulta essa pasta a cada 250 ms, pega o arquivo e envia o sinal a todos os processos do contêiner, com o primeiro processo (init) por último. O sinal é 15 por padrão, ou o `stop_signal` do contêiner. Após o período de tolerância, 10 s por padrão ou o valor de `stop_grace`, a árvore de processos é encerrada.
+`stop` grava uma marca `stopped` no registro e um arquivo de controle `elfo-ctl-<id>` contendo o número do sinal na pasta de controle do contêiner. Uma thread de controle no contêiner acorda quando a pasta muda (e olha pelo menos a cada 250 ms), pega o arquivo e envia o sinal a todos os processos do contêiner, com o primeiro processo (init) por último. O sinal é 15 por padrão, ou o `stop_signal` do contêiner. Após o período de tolerância, 10 s por padrão ou o valor de `stop_grace`, a árvore de processos é encerrada.
 
 | Comando | Observações |
 | --- | --- |
@@ -55,8 +55,8 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 | `pause` / `unpause` | Suspendem e retomam toda a árvore de processos |
 | `rename` | Não permitido em um contêiner em execução |
 | `wait` | Consulta a cada 100 ms e imprime o código de saída |
-| `logs` | `-f`, `--tail/-n`, `-t`. Com `-t`, o timestamp é o horário da impressão, não o da gravação. `--since`, `--until` e `--details` são aceitos, mas ainda não filtram. |
-| `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. Um contêiner em execução recebe os novos limites na hora. Um contêiner vindo de um arquivo Compose falha com "belongs to a Compose file: edit the file instead". |
+| `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. O Elfo registra quando cada linha é gravada, e `-t` e os filtros de tempo usam esse horário. `--details` é aceita e não tem efeito. |
+| `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. Um contêiner em execução recebe os novos limites na hora. Isso também vale para contêineres criados pelo Compose. |
 
 ## O canal de controle
 
@@ -72,7 +72,7 @@ Diferenças em relação ao Docker:
 
 - `top` e `attach` exigem um contêiner em execução, como no Docker. A camada gravável fica no registro do contêiner (`layer.tar` e `layer.changes`): é salva quando o contêiner termina, a cada poucos segundos enquanto roda e antes de `stop` ou `kill` o encerrar à força.
 - `exec -i` e `exec -t` funcionam como no Docker: `-i` transmite a stdin enquanto o comando roda, `-t` dá ao comando um terminal simulado (com `-it` a entrada precisa ser um console, senão: `the input device is not a TTY`).
-- Volumes anônimos desaparecem junto com o contêiner.
+- O `rm` mantém os volumes anônimos; `rm -v` e `--rm` os removem.
 
 ## Opções de segurança, namespaces e dispositivos
 
@@ -86,7 +86,7 @@ O Elfo não tem kernel, então cada opção abaixo é simulada dentro do loader 
 | `--sysctl` (`sysctls`) | Só as chaves que o Docker permite (`net.*`, `fs.mqueue.*`, `kernel.msg*`, `kernel.sem`, `kernel.shm*`); as outras falham com `sysctl "X" is not whitelisted`. Os valores aparecem em `/proc/sys`. Escrever em `/proc/sys` falha com `EROFS`, a menos que o contêiner seja privilegiado. |
 | `--init` (`init`) | O programa roda como pid 2 sob um pid 1 chamado `docker-init`. `/proc/1` existe, o pai do programa é 1 e `kill 1` chega ao programa. |
 | `--ip`, `--ip6`, `--link-local-ip`, `--mac-address` (`ipv4_address`, `ipv6_address`, `link_local_ips`, `mac_address`) | Endereço fixo em uma rede definida pelo usuário (na rede padrão o `run` falha com `user specified IP address is supported on user defined networks only`). Os outros contêineres da rede o alcançam, o contêiner vê `eth0` (`/proc/net`, `/sys/class/net/eth0`) com esse IP e MAC, e o `inspect` os mostra. Sem `--mac-address`, o MAC é `02:42:` mais o IP. |
-| `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation` | Validadas com as mensagens do Docker (`invalid IPC mode`, `invalid PID mode`, `unknown or invalid runtime name`, ...) e mostradas pelo `inspect`. `--uts host` usa o nome da máquina Windows. `pid: host` e compartilhar o namespace de IPC com `host` ou com outro contêiner geram aviso, porque processos do Windows não são processos Linux. |
+| `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation` | Validadas com as mensagens do Docker (`invalid IPC mode`, `invalid PID mode`, `unknown or invalid runtime name`, ...) e mostradas pelo `inspect`. `--uts host` usa o nome da máquina Windows. `pid: host` e `container:x` compartilham o namespace de processos entre contêineres, e os modos de `ipc` `shareable`, `host` e `container:x` compartilham IPC SysV, filas POSIX e `/dev/shm`. |
 | `--device`, `--device-cgroup-rule` | Dispositivos que o convidado tem (`/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`) são aceitos. Um arquivo ou pasta do Windows é montado no caminho do contêiner. Qualquer outro dispositivo falha com `error gathering device information while adding custom device`. As regras são conferidas no formato do Docker. |
 | `--gpus`, `--storage-opt` | Falham com o erro que o Docker dá em uma máquina sem esse suporte (`could not select device driver ... with capabilities: [[gpu]]`, `--storage-opt is supported only for overlay over xfs with 'pquota' mount option`). |
 | `--annotation`, `--volume-driver`, `--platform` | As anotações são guardadas e mostradas pelo `inspect`. Só existe o driver de volume `local`. A plataforma precisa ser `linux/amd64`. |
@@ -98,7 +98,7 @@ O Elfo não tem kernel, então cada opção abaixo é simulada dentro do loader 
 - `--ansi always|never|auto` e `--no-ansi` controlam o prefixo colorido dos serviços em `up` e `logs` (uma cor por serviço, como o Compose faz).
 - `--compatibility` nomeia os contêineres `<projeto>_<serviço>_<n>`, como o Compose v1.
 - `--all-resources` também cria e lista as redes e os volumes que nenhum serviço usa.
-- `--parallel N` é validado. O Elfo inicia os serviços um após o outro, na ordem das dependências, então nunca roda mais de `N` ao mesmo tempo.
+- `--parallel N` (ou `COMPOSE_PARALLEL_LIMIT`) limita quantas imagens são baixadas ao mesmo tempo; por padrão não há limite. Os serviços continuam sendo iniciados um após o outro, na ordem das dependências.
 - `config --no-interpolate` deixa `${VAR}` como escrito; `--no-normalize` mostra os arquivos mesclados, sem normalizar; `--no-path-resolution` mantém os caminhos relativos; `--no-consistency` pula as verificações de serviços, redes e volumes não definidos; `--resolve-image-digests` e `--lock-image-digests` fixam cada imagem no digest gravado quando ela foi baixada (uma imagem construída localmente falha, como uma imagem sem registro no Docker).
 
 ## Comandos relacionados

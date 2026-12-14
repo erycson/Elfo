@@ -9,7 +9,7 @@ O Elfo tem dois mundos de dados: o sistema de arquivos do próprio convidado (na
 
 ## Princípios
 
-- A memória do convidado é memória da aplicação. Um arquivo em RAM e um `mmap` sobre ele vivem na memória do loader e desaparecem quando o processo termina. Nada disso vai para um arquivo do host.
+- A memória do convidado é memória da aplicação. Um arquivo em RAM e um `mmap` sobre ele vivem na memória do loader e desaparecem quando o processo termina. Nada disso vai para um arquivo do host, exceto a camada gravável de um contêiner, salva para que `stop` e `start` a mantenham.
 - Uma gravação em um arquivo do convidado que vive em disco grava no disco real, com o comportamento de um arquivo real.
 - Operações que correspondem 1:1 ao Windows vão direto para o Windows. Apenas o que falta no Windows é simulado.
 
@@ -26,7 +26,7 @@ Um valor `/` coloca tudo na RAM. Se `ELFO_TMPFS` estiver ausente, tudo fica em d
 
 ## Modo contêiner
 
-Em `loader run <image>`, o sistema de arquivos da imagem é carregado na memória do loader. As gravações nele desaparecem quando o contêiner termina. Para manter dados, monte um volume ou um bind mount.
+Em `loader run <image>`, o sistema de arquivos da imagem é carregado na memória do loader. Um contêiner com registro (`run` com opções, `create`, Compose) salva o que altera como camada gravável (`layer.tar` e `layer.changes`), então `stop` e `start` o mantêm; `rm` e `--rm` a descartam. A forma curta `loader run <image>` não guarda nada. Para compartilhar dados ou mantê-los após o `rm`, monte um volume ou um bind mount.
 
 ### Volumes
 
@@ -34,20 +34,20 @@ Em `loader run <image>`, o sistema de arquivos da imagem é carregado na memóri
 | --- | --- | --- |
 | Volume nomeado | `name:/path` | `ELFO_HOME\volumes\<name>` |
 | Bind mount | `D:\data:/path`, ou a forma longa `type: bind` | A pasta do host indicada |
-| Volume anônimo | `VOLUME` da imagem, ou `-v /path` | `ELFO_HOME\containers\<name>\anon\<hash>` |
+| Volume anônimo | `VOLUME` da imagem, ou `-v /path` | `ELFO_HOME\volumes\<nome de 64 hex>` |
 | tmpfs | `tmpfs: /path`, `--tmpfs /path` | Somente RAM |
 
 Regras:
 
 - O nome de um volume nomeado não pode ser vazio, não pode conter `/`, `\` ou `:` e não pode começar com ponto. Na sintaxe curta, uma origem sem barra nem letra de unidade é um volume nomeado; uma letra de unidade como `D:\data` indica um caminho.
-- A pasta de um volume anônimo é `anon\<16-hex FNV hash of the guest path>`. Ele exige um contêiner nomeado e é removido junto com o contêiner.
+- Um volume anônimo é um volume comum com um nome de 64 dígitos hexadecimais, listado por `volume ls`. Ele exige um contêiner nomeado. O `rm` o mantém; `rm -v` ou `--rm` o remove.
 - Um `VOLUME` de imagem vira um volume anônimo, a menos que já exista algo montado ali.
-- Montagens tmpfs são criadas como diretórios com modo 1777 na RAM. As opções `size` e `mode` são aceitas com um aviso e não têm efeito.
+- Montagens tmpfs são diretórios na RAM, com modo 1777 por padrão. As opções `size`, `mode`, `uid` e `gid` são aplicadas; as outras flags de montagem não mudam nada. O conteúdo delas não entra na camada gravável.
 - Montagens somente leitura são respeitadas.
 
 ### Copy-up
 
-Quando um volume gerenciado (em `ELFO_HOME\volumes`, ou um anônimo) está vazio, não é somente leitura e não tem cache, o Elfo o preenche com o conteúdo da imagem para aquele ponto de montagem, como o Docker faz. Bind mounts e volumes somente leitura nunca são tocados.
+Quando um volume nomeado ou anônimo (em `ELFO_HOME\volumes`) está vazio, não é somente leitura e não tem cache, o Elfo o preenche com o conteúdo da imagem para aquele ponto de montagem, como o Docker faz. Bind mounts e volumes somente leitura nunca são tocados.
 
 ## MAP_SHARED e write-back
 
@@ -56,6 +56,8 @@ Um mapeamento `MAP_SHARED` gravável de um arquivo em disco é gravado de volta 
 ## Arquivos em RAM
 
 Arquivos em `ELFO_TMPFS` e o sistema de arquivos do próprio contêiner são arquivos em RAM. Um arquivo em RAM é uma lista de segmentos. Cada segmento é uma seção de paginação de `step` bytes, reservada antecipadamente com `SEC_RESERVE` e confirmada conforme o arquivo cresce. Os segmentos nunca se movem, então um mapeamento compartilhado coloca uma view por segmento.
+
+Um arquivo que vem da imagem não é copiado para esses segmentos: ele é lido da imagem mapeada até que algo o altere.
 
 `ELFO_GROWS` define o tamanho do segmento:
 
@@ -120,10 +122,10 @@ Em um volume com cache, um arquivo criado por `open(O_CREAT)` nasce apenas na RA
 
 | Caminho | Conteúdo |
 | --- | --- |
-| `images\<name:tag>.tar` | Imagens armazenadas. Caracteres inseguros em nomes de arquivo são gravados como `+`. Ao lado de cada tar: `.name` e `.meta` (ID e tamanho em cache). |
+| `images\<name:tag>.tar` | Imagens armazenadas. Caracteres inseguros em nomes de arquivo são gravados como `+`. Ao lado de cada tar: `.name` e `.meta` (ID e tamanho em cache). `<name:tag>.flat` é a cópia descompactada criada quando a imagem é executada. |
 | `volumes\<name>` | Dados do volume nomeado |
 | `meta\volumes\<name>.json`, `meta\networks\<name>.json` | Metadados de volumes e redes |
-| `containers\<name>\` | `spec`, `state`, `log`, `compose.json` e `anon\<hash>` para volumes anônimos |
+| `containers\<name>\` | `spec`, `state`, `log` (e `log.times`), `compose.json`, `layer.tar` e `layer.changes` (a camada gravável), `anon-volumes` (a lista dos seus volumes anônimos) |
 | `run\<pid>` | Registro dos contêineres em execução |
 | `projects\<project>\...` | Arquivos que o Compose materializa para configs e secrets fornecidos como `content` ou `environment` |
 | `events.jsonl` | Log de eventos |

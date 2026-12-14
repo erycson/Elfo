@@ -15,8 +15,9 @@ A health check comes from a Dockerfile `HEALTHCHECK`, a Compose `healthcheck` or
 | `timeout` | 30 s |
 | `start_period` | 0 |
 | `retries` | 3 |
+| `start_interval` | 5 s |
 
-`test` forms: `NONE`, `CMD` and `CMD-SHELL` (run as `/bin/sh -c`). Durations accept `30s`, `1m30s`, `500ms`, `1.5h`, or a bare number meaning seconds. `--health-start-interval` is accepted and ignored.
+`test` forms: `NONE`, `CMD` and `CMD-SHELL` (run as `/bin/sh -c`). Durations accept `30s`, `1m30s`, `500ms`, `1.5h`, or a bare number meaning seconds. `start_interval` (`--health-start-interval`) is the interval between checks during the start period.
 
 Each check runs in a hidden fork of the container, with its output sent to `/dev/null`. The exit code is reported. A timeout terminates the check, and a timeout or a failed fork counts as code -1.
 

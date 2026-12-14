@@ -15,8 +15,9 @@ section: 指南
 | `timeout` | 30 s |
 | `start_period` | 0 |
 | `retries` | 3 |
+| `start_interval` | 5 s |
 
-`test` 的形式：`NONE`、`CMD` 和 `CMD-SHELL`（以 `/bin/sh -c` 运行）。时长接受 `30s`、`1m30s`、`500ms`、`1.5h`，或者表示秒的纯数字。`--health-start-interval` 会被接受并忽略。
+`test` 的形式：`NONE`、`CMD` 和 `CMD-SHELL`（以 `/bin/sh -c` 运行）。时长接受 `30s`、`1m30s`、`500ms`、`1.5h`，或者表示秒的纯数字。`start_interval`（`--health-start-interval`）是启动期内两次检查之间的间隔。
 
 每次检查都在容器的一个隐藏 fork 中运行，其输出被发送到 `/dev/null`。退出码会被报告。超时会终止该检查，超时或 fork 失败都计为代码 -1。
 

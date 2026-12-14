@@ -21,7 +21,7 @@ cargo clippy --all-targets -- -D warnings
 
 单元测试位于代码旁边。集成测试位于 `tests\`；它们针对 fixture 运行真实的 `loader` 二进制文件（`env!("CARGO_BIN_EXE_loader")`），并把 `ELFO_HOME` 设置为临时文件夹。共享的辅助函数位于 `tests\common\mod.rs`：`fixture`、`run_loader` 和 `describe`。
 
-测试文件涵盖主要领域：`busybox`、`busybox_dyn`、`musl`、`nolibc`、`php`、`python`、`jit`、`threads`、`signals`、`processes`、`tmpfork`、`pid`、`files`、`links`、`permissions`、`locks`、`fifo`、`inotify`、`sysv`、`scm`、`cache`、`overlay`、`chroot`、`network`、`network_if`、`ports`、`sandbox`、`image`、`images`、`registry`、`engine`、`compose`、`compose_keys`、`compose_project`、`health`、`resources`、`stores`、`proclinks`、`small_syscalls` 和 `cut`。
+测试文件涵盖主要领域：`busybox`、`busybox_dyn`、`musl`、`nolibc`、`php`、`python`、`jit`、`junction`、`threads`、`signals`、`processes`、`tmpfork`、`pid`、`pty`、`run_flags`、`files`、`links`、`permissions`、`locks`、`fifo`、`inotify`、`sysv`、`scm`、`cache`、`overlay`、`chroot`、`network`、`network_if`、`ports`、`sandbox`、`image`、`images`、`registry`、`engine`、`compose`、`compose_keys`、`compose_project`、`health`、`resources`、`stores`、`proclinks`、`small_syscalls` 和 `cut`。
 
 ## Fixture
 
@@ -40,8 +40,10 @@ cargo clippy --all-targets -- -D warnings
 
 | 模块 | 用途 |
 | --- | --- |
+| `afd` | 通过 NTDLL 的 AFD poll 等待套接字 |
 | `alu` | 带标志位的 x86 整数运算，用于带 `fs` 前缀的模拟 |
 | `builder` | `docker build` 的选项、上下文和输出 |
+| `caps` | 容器的 Linux capability |
 | `cli` | 把 `docker run` 和 `create` 的选项翻译为 Compose 文件 |
 | `compose` | 解析单服务的 Compose manifest |
 | `containers` | 容器记录、名称和 id |
@@ -50,19 +52,24 @@ cargo clippy --all-targets -- -D warnings
 | `elf`、`elf_image` | ELF 头；`PT_LOAD` 段的映射 |
 | `engine` | 容器命令（`stop`、`kill`、`logs` 等） |
 | `exec` | 在同一进程内的 `execve` |
-| `files`、`files/*` | 文件描述符表；cache、disk、etc、fifo、inotify、locks、meta、netlink、objects、ops、overlay、permissions、pipe、scm_rights、socket、wait |
+| `files`、`files/*` | 文件描述符表；cache、disk、etc、fifo、inotify、locks、meta、netlink、objects、ops、overlay、permissions、pipe、pty、scm_rights、sigio、socket、wait |
 | `fsemu` | 带 `fs` 前缀指令的模拟 |
 | `futex` | Futex 等待队列 |
 | `health` | 健康检查、重启策略和 supervisor |
 | `hostfs` | 主机磁盘访问和文件代理 |
 | `image` | OCI 镜像的读取、构建和运行 |
 | `images` | 基于存储的镜像命令 |
+| `ipcns` | 共享的 IPC namespace |
 | `json` | 最小化的 JSON 支持 |
+| `layer` | 在容器进程结束后仍保留的可写层 |
+| `limits` | 不依赖 cgroup 的资源限制 |
 | `loader` | 加载顺序和 guest 环境 |
 | `main` | 参数分发 |
 | `mem` | 访问 guest 内存 |
 | `mm` | guest 内存管理器 |
 | `neighbors` | 用于截断的跨进程视图 |
+| `oom` | 容器的 OOM killer |
+| `pidns` | 共享的 PID namespace |
 | `ports` | 端口映射和虚拟地址 |
 | `process` | `fork`、`clone`、wait 和 exit |
 | `procfs` | 虚拟的 `/proc` |
@@ -76,6 +83,7 @@ cargo clippy --all-targets -- -D warnings
 | `resources` | 卷、网络、system 命令和事件 |
 | `rewrite` | `syscall` 的反汇编和打补丁 |
 | `sandbox` | Job Object 和 AppContainer |
+| `scans` | 共享内存中的反汇编结果缓存 |
 | `section` | NT section |
 | `sha256` | 通过 BCrypt 实现的 SHA-256 |
 | `signals`、`signals/*` | 信号、投递和时钟 |
@@ -83,13 +91,14 @@ cargo clippy --all-targets -- -D warnings
 | `stack` | guest 初始栈 |
 | `status` | 正在运行容器的注册表 |
 | `store` | `ELFO_HOME` 存储 |
-| `sys/*` | Syscall 表：`fs`、`info`、`io`、`misc`、`network`、`proc`、`wait` |
+| `sys/*` | Syscall 表：`aio`、`fs`、`info`、`io`、`misc`、`network`、`proc`、`wait` |
 | `sysv` | SysV IPC |
 | `tar` | tar 的读取和写入 |
 | `template` | 用于 `--format` 的 Go 模板子集 |
 | `threads` | guest 线程 |
 | `trace` | `LOADER_TRACE` 日志 |
 | `tree` | 进程树表 |
+| `tty` | 模拟终端（`-t`）和行规程 |
 | `veh` | 向量化异常处理程序 |
 | `yaml` | 基于 `saphyr` 的 YAML 值类型 |
 

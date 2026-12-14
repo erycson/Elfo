@@ -21,7 +21,7 @@ Alguns arquivos-fonte usam fins de linha CRLF. Preserve os fins de linha de cada
 
 Os testes unitários ficam junto do código. Os testes de integração ficam em `tests\`; eles executam o binário real `loader` (`env!("CARGO_BIN_EXE_loader")`) contra as fixtures e definem `ELFO_HOME` como uma pasta temporária. Os helpers compartilhados estão em `tests\common\mod.rs`: `fixture`, `run_loader` e `describe`.
 
-Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls` e `cut`.
+Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls` e `cut`.
 
 ## Fixtures
 
@@ -40,8 +40,10 @@ Uma linha por módulo em `src\`.
 
 | Módulo | Finalidade |
 | --- | --- |
+| `afd` | Espera em sockets pelo AFD poll do NTDLL |
 | `alu` | Operações inteiras x86 com flags, para a emulação com prefixo `fs` |
 | `builder` | Opções, contextos e saídas do `docker build` |
+| `caps` | Capacidades Linux do contêiner |
 | `cli` | Traduz as opções de `docker run` e `create` para um arquivo Compose |
 | `compose` | Interpreta um manifesto Compose de um serviço |
 | `containers` | Registros, nomes e ids de contêineres |
@@ -50,19 +52,24 @@ Uma linha por módulo em `src\`.
 | `elf`, `elf_image` | Cabeçalhos ELF; mapeamento dos segmentos `PT_LOAD` |
 | `engine` | Comandos de contêiner (`stop`, `kill`, `logs`, ...) |
 | `exec` | `execve` dentro do mesmo processo |
-| `files`, `files/*` | Tabela de descritores de arquivo; cache, disk, etc, fifo, inotify, locks, meta, netlink, objects, ops, overlay, permissions, pipe, scm_rights, socket, wait |
+| `files`, `files/*` | Tabela de descritores de arquivo; cache, disk, etc, fifo, inotify, locks, meta, netlink, objects, ops, overlay, permissions, pipe, pty, scm_rights, sigio, socket, wait |
 | `fsemu` | Emulação de instruções com prefixo `fs` |
 | `futex` | Filas de espera de futex |
 | `health` | Health checks, políticas de reinício e supervisor |
 | `hostfs` | Acesso ao disco do host e broker de arquivos |
 | `image` | Leitura, build e execução de imagens OCI |
 | `images` | Comandos de imagem sobre o store |
+| `ipcns` | Namespaces de IPC compartilhados |
 | `json` | Suporte mínimo a JSON |
+| `layer` | Camada gravável que sobrevive ao processo do contêiner |
+| `limits` | Limites de recursos sem cgroups |
 | `loader` | Sequência de carga e ambiente do convidado |
 | `main` | Despacho de argumentos |
 | `mem` | Acesso à memória do convidado |
 | `mm` | Gerenciador de memória do convidado |
 | `neighbors` | Views entre processos para truncamento |
+| `oom` | OOM killer de um contêiner |
+| `pidns` | Namespaces de PID compartilhados |
 | `ports` | Mapeamento de portas e endereços virtuais |
 | `process` | `fork`, `clone`, wait e exit |
 | `procfs` | `/proc` virtual |
@@ -76,6 +83,7 @@ Uma linha por módulo em `src\`.
 | `resources` | Volumes, redes, comandos de sistema e eventos |
 | `rewrite` | Desmontagem e patch de `syscall` |
 | `sandbox` | Job Object e AppContainer |
+| `scans` | Cache dos resultados de desmontagem em memória compartilhada |
 | `section` | Seções NT |
 | `sha256` | SHA-256 via BCrypt |
 | `signals`, `signals/*` | Sinais, entrega e relógios |
@@ -83,13 +91,14 @@ Uma linha por módulo em `src\`.
 | `stack` | Pilha inicial do convidado |
 | `status` | Registro dos contêineres em execução |
 | `store` | Store do `ELFO_HOME` |
-| `sys/*` | Tabela de syscalls: `fs`, `info`, `io`, `misc`, `network`, `proc`, `wait` |
+| `sys/*` | Tabela de syscalls: `aio`, `fs`, `info`, `io`, `misc`, `network`, `proc`, `wait` |
 | `sysv` | IPC SysV |
 | `tar` | Leitura e escrita de tar |
 | `template` | Subconjunto de templates Go para `--format` |
 | `threads` | Threads do convidado |
 | `trace` | Log do `LOADER_TRACE` |
 | `tree` | Tabela da árvore de processos |
+| `tty` | Terminal simulado (`-t`) e disciplina de linha |
 | `veh` | Vectored exception handler |
 | `yaml` | Tipo de valor YAML sobre o `saphyr` |
 

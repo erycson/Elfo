@@ -73,10 +73,11 @@ Mapeamentos privados são copy-on-write. Um arquivo que cresce é resolvido quan
 
 Arquivos que vivem na RAM usam uma estrutura de blocos descrita em [Armazenamento](storage.md#arquivos-em-ram).
 
-### Diferenças em relação ao Linux
+Um contêiner não copia a imagem para a RAM: um arquivo da imagem é lido da imagem mapeada até que algo o altere. Os arquivos grandes (64 KB ou mais) ficam alinhados a páginas no `<image>.flat` descompactado, então um `mmap` privado de um arquivo inalterado é uma view desse arquivo, com as páginas lidas sob demanda.
 
-- Um acesso além do fim de um mapeamento de arquivo, ou a um intervalo não mapeado, encerra o processo. Nenhum `SIGSEGV` ou `SIGBUS` é entregue a um handler do convidado nesses casos.
-- Faltas dentro do próprio código do convidado (instrução ilegal, erro de divisão) viram sinais (`SIGILL`, `SIGFPE`, `SIGSEGV`).
+### Faltas
+
+Um acesso inválido (além do fim de um mapeamento de arquivo, a um intervalo não mapeado ou contrário à proteção da página) vira `SIGBUS` ou `SIGSEGV`, entregue ao handler do convidado, e instruções ilegais e erros de divisão viram `SIGILL` e `SIGFPE`. Sem handler, o processo morre, como no Linux.
 
 ## Processos
 
@@ -98,9 +99,9 @@ As filas de espera de futex ficam na memória do loader (`futex.rs`). Entre `for
 
 ## Arquivos, pipes e sockets
 
-Operações 1:1 vão direto para o Windows. Pipes usam pipes NT. Sockets usam Winsock; sockets de datagrama `AF_UNIX` são transportados por loopback UDP, e `SOCK_SEQPACKET` é um fluxo com prefixo de comprimento. `poll`, `select` e `epoll` são implementados por polling. Links simbólicos são links relativos nativos quando possível; caso contrário, um reparse point no estilo WSL. As permissões Unix são mantidas em uma tabela virtual indexada pelo ID de arquivo NTFS e pelo horário de criação, e o `cred.rs` impõe as verificações de usuário e grupo.
+Operações 1:1 vão direto para o Windows. Pipes usam pipes NT. Sockets usam Winsock; sockets de datagrama `AF_UNIX` são transportados por loopback UDP, e `SOCK_SEQPACKET` é um fluxo com prefixo de comprimento. `poll`, `select` e `epoll` esperam os sockets pelo AFD poll do NTDLL (`afd.rs`) e acordam assim que há tráfego; o Windows não tem uma espera única que inclua também pipes, console e arquivos, então esses são verificados periodicamente. O AIO nativo do Linux executa cada requisição no momento do envio. Um arquivo aberto com `O_SYNC` ou `O_DSYNC` é gravado direto no disco (write-through). Links simbólicos são links relativos nativos quando possível; caso contrário, um reparse point no estilo WSL. As permissões Unix são mantidas em uma tabela virtual indexada pelo ID de arquivo NTFS e pelo horário de criação, e o `cred.rs` impõe as verificações de usuário e grupo.
 
-Outros objetos simulados: FIFOs, locks de `fcntl` e `flock` (em uma seção nomeada compartilhada), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, memória compartilhada, semáforos e filas SysV, e uma visão `netlink` dos adaptadores de rede.
+Outros objetos simulados: FIFOs, locks de `fcntl` e `flock` (em uma seção nomeada compartilhada), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, memória compartilhada, semáforos e filas SysV, uma visão `netlink` dos adaptadores de rede e pseudoterminais (`/dev/ptmx`, `/dev/pts/N`), com a disciplina de linha no loader.
 
 ## /proc
 
@@ -108,6 +109,7 @@ O `procfs.rs` serve um `/proc` virtual:
 
 - `/proc/self` e `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+- `mounts`, `limits`, `oom_score` e `oom_score_adj` de um processo, `/proc/sys` e também `/sys/class/net` e `/sys/fs/cgroup`
 
 Alguns campos de `stat` são reportados como zero.
 
@@ -123,6 +125,7 @@ O convidado não enxerga o ambiente do Windows. O loader remove todas as variáv
 | `LOGNAME` | `root` |
 | `SHELL` | `/bin/sh` |
 | `TERM` | `xterm-256color` |
+| `HOSTNAME` | o hostname do contêiner (só em contêineres) |
 
 ## Rastreamento
 

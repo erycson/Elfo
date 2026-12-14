@@ -9,7 +9,7 @@ Elfo 有两个数据世界：guest 自己的文件系统（对容器而言位于
 
 ## 原则
 
-- guest 内存就是应用程序内存。RAM 中的文件及其上的 `mmap` 存在于加载器的内存中，并在进程结束时消失。其中没有任何内容会写入主机文件。
+- guest 内存就是应用程序内存。RAM 中的文件及其上的 `mmap` 存在于加载器的内存中，并在进程结束时消失。其中没有任何内容会写入主机文件，唯一例外是容器的可写层，它会被保存以便 `stop` 和 `start` 之后仍然保留。
 - 对位于磁盘上的 guest 文件的写入会写到真实磁盘，行为与真实文件一致。
 - 与 Windows 一一对应的操作直接交给 Windows。只有 Windows 所缺少的部分才会被模拟。
 
@@ -26,7 +26,7 @@ loader fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 
 ## 容器模式
 
-在 `loader run <image>` 中，镜像的文件系统被加载到加载器的内存中。对它的写入会在容器退出时消失。要保留数据，请挂载卷或 bind mount。
+在 `loader run <image>` 中，镜像的文件系统被加载到加载器的内存中。有记录的容器（带选项的 `run`、`create`、Compose）会把它的更改保存为可写层（`layer.tar` 和 `layer.changes`），因此 `stop` 和 `start` 之后仍然保留；`rm` 和 `--rm` 会丢弃它。简短形式 `loader run <image>` 不保留任何内容。要共享数据或在 `rm` 之后保留数据，请挂载卷或 bind mount。
 
 ### 卷
 
@@ -34,20 +34,20 @@ loader fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 | --- | --- | --- |
 | 命名卷 | `name:/path` | `ELFO_HOME\volumes\<name>` |
 | Bind mount | `D:\data:/path`，或长格式 `type: bind` | 给定的主机文件夹 |
-| 匿名卷 | 镜像的 `VOLUME`，或 `-v /path` | `ELFO_HOME\containers\<name>\anon\<hash>` |
+| 匿名卷 | 镜像的 `VOLUME`，或 `-v /path` | `ELFO_HOME\volumes\<64 位十六进制名称>` |
 | tmpfs | `tmpfs: /path`、`--tmpfs /path` | 仅 RAM |
 
 规则：
 
 - 命名卷的名称不能为空，不能包含 `/`、`\` 或 `:`，也不能以点开头。在简短语法中，不含斜杠或盘符的源是命名卷；带盘符的（如 `D:\data`）是路径。
-- 匿名卷的文件夹是 `anon\<16-hex FNV hash of the guest path>`。它需要一个有名称的容器，并随容器一同删除。
+- 匿名卷是名称为 64 位十六进制的普通卷，会出现在 `volume ls` 中。它需要一个有名称的容器。`rm` 会保留它；`rm -v` 或 `--rm` 会删除它。
 - 除非该位置已经挂载了其他内容，否则镜像的 `VOLUME` 会成为匿名卷。
-- tmpfs 挂载会在 RAM 中以模式 1777 的目录初始化。`size` 和 `mode` 选项被接受并给出警告，无效果。
+- tmpfs 挂载是 RAM 中的目录，默认模式 1777。`size`、`mode`、`uid` 和 `gid` 选项会生效；其他挂载标志不改变任何东西。其内容不属于可写层。
 - 只读挂载会被强制执行。
 
 ### Copy-up
 
-当受管卷（位于 `ELFO_HOME\volumes` 下，或匿名卷）为空、非只读且没有缓存时，Elfo 会像 Docker 那样，用镜像中该挂载点的内容填充它。Bind mount 和只读卷永远不会被触及。
+当具名卷或匿名卷（位于 `ELFO_HOME\volumes` 下）为空、非只读且没有缓存时，Elfo 会像 Docker 那样，用镜像中该挂载点的内容填充它。Bind mount 和只读卷永远不会被触及。
 
 ## MAP_SHARED 与回写
 
@@ -56,6 +56,8 @@ loader fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 ## RAM 文件
 
 `ELFO_TMPFS` 中的文件以及容器自己的文件系统都是 RAM 文件。RAM 文件是一个段列表。每个段是一个 `step` 字节的分页 section，预先使用 `SEC_RESERVE` 保留，并随文件增长而提交。段永远不会移动，因此共享映射为每个段放置一个视图。
+
+来自镜像的文件不会复制到这些段中：在被修改之前一直从映射的镜像读取。
 
 `ELFO_GROWS` 设置段的大小：
 
@@ -120,10 +122,10 @@ services:
 
 | 路径 | 内容 |
 | --- | --- |
-| `images\<name:tag>.tar` | 已存储的镜像。文件名中不安全的字符写作 `+`。每个 tar 旁边有：`.name` 和 `.meta`（缓存的 ID 和大小）。 |
+| `images\<name:tag>.tar` | 已存储的镜像。文件名中不安全的字符写作 `+`。每个 tar 旁边有：`.name` 和 `.meta`（缓存的 ID 和大小）。`<name:tag>.flat` 是运行镜像时生成的解包副本。 |
 | `volumes\<name>` | 命名卷数据 |
 | `meta\volumes\<name>.json`、`meta\networks\<name>.json` | 卷和网络的元数据 |
-| `containers\<name>\` | `spec`、`state`、`log`、`compose.json`，以及匿名卷的 `anon\<hash>` |
+| `containers\<name>\` | `spec`、`state`、`log`（及 `log.times`）、`compose.json`、`layer.tar` 和 `layer.changes`（可写层）、`anon-volumes`（其匿名卷列表） |
 | `run\<pid>` | 正在运行的容器的注册表 |
 | `projects\<project>\...` | Compose 为以 `content` 或 `environment` 给出的 config 和 secret 生成的文件 |
 | `events.jsonl` | 事件日志 |

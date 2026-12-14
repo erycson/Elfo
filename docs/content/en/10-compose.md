@@ -15,7 +15,7 @@ loader compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-di
 
 Commands: `up`, `down`, `ps`, `logs`, `exec`, `run`, `config`, `ls`, `start`, `stop`, `restart`, `kill`, `rm`, `pause`, `unpause`, `top`, `port`, `events`, `images`, `cp`, `create`, `wait`, `version`, `build`, `pull`, `push`, `scale`, `watch`, `attach`, `commit`, `export`, `stats`, `volumes`.
 
-Global flags that take a value: `-f/--file`, `-p/--project-name`, `--env-file`, `--profile`, `--project-directory`, `--ansi`, `--progress`, `--parallel`. Switches: `--dry-run`, `--compatibility`, `--all-resources`, `--verbose`, `--no-ansi`. `--parallel`, `--ansi`, `--compatibility` and `--all-resources` are accepted but output is plain text. An unknown flag fails with `unknown flag: X`.
+Global flags that take a value: `-f/--file`, `-p/--project-name`, `--env-file`, `--profile`, `--project-directory`, `--ansi`, `--progress`, `--parallel`. Switches: `--dry-run`, `--compatibility`, `--all-resources`, `--verbose`, `--no-ansi`. `--ansi` colors the service prefix of `up` and `logs`, `--compatibility` names containers with `_`, `--parallel` limits how many images are pulled at once and `--all-resources` includes unused networks and volumes (see [Containers](containers.md)). An unknown flag fails with `unknown flag: X`.
 
 ## Finding files
 
@@ -49,15 +49,14 @@ Other `x-*` keys are ignored.
 
 A key that Elfo does not handle is rejected with an error. It is never silently ignored. The top-level `version` is ignored. Any other unknown top-level key is an error, and `models` and `provider` are not supported.
 
-Most keys of the Compose specification behave as in Docker, simulated by the loader where Windows has nothing equivalent (see [Isolation](isolation.md) and [Containers](containers.md)). The ones that still have no effect print a warning:
+Most keys of the Compose specification behave as in Docker, simulated by the loader where Windows has nothing equivalent (see [Isolation](isolation.md) and [Containers](containers.md)). The ones that still have no effect print a warning (see also the other rules below):
 
 | Key | Why |
 | --- | --- |
 | `use_api_socket` | Elfo has no Docker API socket |
-| `pid: host` | Windows processes are not Linux processes |
-| `ipc: host`, `ipc: container:x` | Each container has its own IPC |
-| `volumes.bind.*`, `volumes.tmpfs.size`/`mode`, `tmpfs` options | No mount namespaces; the folder lives in memory |
-| Network options such as `ipam` or `driver_opts` | Addresses are `127.77.0.n` |
+| A remote `logging.driver` (`syslog`, `fluentd`, ...) | `json-file` is used instead |
+| Volume `driver_opts` other than `o: bind` with a `device` | Only the local driver exists |
+| `interface_name` of a service network | The interface is always `eth0` |
 | `uid`, `gid`, `mode` of `secrets` and `configs` | Not applied |
 | `deploy.restart_policy.delay`/`window`, `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | Not applied |
 | Some `build.*` keys | No BuildKit |
@@ -66,11 +65,12 @@ Other rules:
 
 - `init: true` runs the program as pid 2 under `docker-init`.
 - `platform` must be `linux/amd64` or `linux/x86_64`.
-- `logging.driver` other than `json-file`, `local` or `none` warns and falls back to `json-file`.
+- An unknown `logging.driver` is an error.
+- The `driver_opts` of a service network are dropped.
 - `working_dir` must be absolute.
 - `pids_limit: -1` means unlimited; otherwise a positive integer.
 - `deploy` honors `replicas`, `resources.limits` (memory, pids and cpus) and `restart_policy`. Swarm-only keys are ignored.
-- Volume options `bind.propagation`, `bind.selinux`, `bind.recursive` and `volume.nocopy` warn. `bind.create_host_path: false` fails if the path does not exist.
+- Volume options `bind.propagation`, `bind.selinux` and `bind.recursive` are accepted and change nothing. With `volume.nocopy`, an empty volume does not get the image content. `bind.create_host_path: false` fails if the path does not exist.
 - `pull_policy` accepts `always`, `never`, `missing`, `if_not_present`, `build`, `daily`, `weekly` and `every_*`.
 
 ## depends_on and hooks

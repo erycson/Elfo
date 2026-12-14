@@ -41,7 +41,7 @@ A connection to `127.77.0.n:port` is routed to the real host port that the servi
 
 ## Name resolution
 
-Elfo generates `/etc/hosts` and `/etc/resolv.conf` when the guest root does not provide them.
+In a container, Elfo mounts its own `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` over whatever the image brings, as Docker does. Without `hostname`, a container's hostname is its short id.
 
 - `/etc/hosts` maps these names to `127.77.0.n` for services sharing a network (never for `network_mode: none`): the service name, its `aliases`, and `container_name`. A service can reach itself by name. `extra_hosts` entries are added.
 - For `run` containers, `hosts_of` computes the container name, the 12-character id and the network aliases of the running peers on shared networks. The list is written to `elfo-hosts-<pid>.txt` in the container's control folder (lines of `ip<TAB>name`), and the control thread refreshes `/etc/hosts` while the container runs.
@@ -68,11 +68,11 @@ Here `web` resolves `db` to a `127.77.0.n` address and connects to it; the host 
 
 ## Docker network commands
 
-`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` and `prune` exist and store metadata under `ELFO_HOME\meta\networks`. Options such as `--subnet` or `--driver` are accepted with the warning that they have no effect, because addresses are always `127.77.0.n`.
+`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` and `prune` exist and store metadata under `ELFO_HOME\meta\networks`. `--subnet` and `--gateway` (Compose `ipam.config`) are stored and shown by `inspect`. Only the `bridge` driver exists (`local` is also accepted); other drivers are an error. `network connect --ip` and similar options warn that they have no effect.
 
 ## Limits
 
 - `sctp` is treated as TCP.
 - Port 1 stands in for "not listening".
-- Network addresses are not configurable.
-- `netlink` shows a `lo` interface plus the host's adapters as `eth0`, `eth1` and so on.
+- A fixed address (`--ip`, `ipv4_address`) on a user-defined network is honored; without one, containers reach each other at `127.77.0.n`. Subnets are not enforced.
+- `netlink` shows `lo` and the container's own `eth0`, with its address and MAC; with `network_mode: host`, it shows the host's adapters.

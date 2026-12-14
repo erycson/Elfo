@@ -73,10 +73,11 @@ Linux 程序通过 `fs` 段访问线程局部数据。Windows 把 `fs`/`gs` 留�
 
 存放在 RAM 中的文件使用一种块结构，参见[存储](storage.md)。
 
-### 与 Linux 的差异
+容器不会把镜像复制到 RAM：镜像中的文件在被修改之前一直从映射的镜像中读取。大文件（64 KB 及以上）在解包后的 `<image>.flat` 中按页对齐，因此对未修改文件的私有 `mmap` 就是该文件的视图，页面按需读取。
 
-- 访问文件映射末尾之后的位置，或访问未映射的范围，会终止进程。这些情况下不会向 guest 的处理程序投递 `SIGSEGV` 或 `SIGBUS`。
-- guest 自身代码内部的 fault（非法指令、除法错误）确实会变成信号（`SIGILL`、`SIGFPE`、`SIGSEGV`）。
+### fault
+
+非法访问（越过文件映射末尾、访问未映射范围或违反页面保护）会变成 `SIGBUS` 或 `SIGSEGV` 并投递给 guest 的处理程序，非法指令和除法错误会变成 `SIGILL` 和 `SIGFPE`。没有处理程序时进程终止，与 Linux 相同。
 
 ## 进程
 
@@ -98,9 +99,9 @@ Futex 等待队列存放在加载器的内存中（`futex.rs`）。跨越 `fork`
 
 ## 文件、管道和套接字
 
-1:1 的操作直接交给 Windows。管道使用 NT 管道。套接字使用 Winsock；`AF_UNIX` 数据报套接字通过 UDP loopback 承载，`SOCK_SEQPACKET` 是带长度前缀的流。`poll`、`select` 和 `epoll` 通过轮询实现。符号链接在可能时使用原生相对链接，否则使用 WSL 风格的重解析点。Unix 权限保存在一张虚拟表中，以 NTFS 文件 ID 和创建时间为键，并由 `cred.rs` 执行用户和组检查。
+1:1 的操作直接交给 Windows。管道使用 NT 管道。套接字使用 Winsock；`AF_UNIX` 数据报套接字通过 UDP loopback 承载，`SOCK_SEQPACKET` 是带长度前缀的流。`poll`、`select` 和 `epoll` 通过 NTDLL 的 AFD poll（`afd.rs`）在套接字上睡眠，一有流量即被唤醒；Windows 没有能同时涵盖管道、控制台和文件的统一等待，因此这些会定期检查。Linux 原生 AIO 在提交时执行每个请求。以 `O_SYNC` 或 `O_DSYNC` 打开的文件会直写（write-through）到磁盘。符号链接在可能时使用原生相对链接，否则使用 WSL 风格的重解析点。Unix 权限保存在一张虚拟表中，以 NTFS 文件 ID 和创建时间为键，并由 `cred.rs` 执行用户和组检查。
 
-其他被模拟的对象：FIFO、`fcntl` 和 `flock` 锁（位于共享的具名 section 中）、`inotify`、`SCM_RIGHTS`、`eventfd`、`timerfd`、`pidfd`、SysV 共享内存、信号量和队列，以及网络适配器的 `netlink` 视图。
+其他被模拟的对象：FIFO、`fcntl` 和 `flock` 锁（位于共享的具名 section 中）、`inotify`、`SCM_RIGHTS`、`eventfd`、`timerfd`、`pidfd`、SysV 共享内存、信号量和队列、网络适配器的 `netlink` 视图，以及伪终端（`/dev/ptmx`、`/dev/pts/N`），行规程由加载器实现。
 
 ## /proc
 
@@ -108,6 +109,7 @@ Futex 等待队列存放在加载器的内存中（`futex.rs`）。跨越 `fork`
 
 - `/proc/self` 和 `/proc/<pid>`：`cmdline`、`comm`、`cwd`、`environ`、`exe`、`fd/`、`maps`、`mountinfo`、`root`、`stat`、`status`、`task/`
 - `/proc/meminfo`、`/proc/cpuinfo`、`/proc/uptime`
+- 进程的 `mounts`、`limits`、`oom_score` 和 `oom_score_adj`，`/proc/sys`，以及 `/sys/class/net` 和 `/sys/fs/cgroup`
 
 部分 `stat` 字段会报告为零。
 
@@ -123,6 +125,7 @@ guest 看不到 Windows 环境。加载器会移除所有 `ELFO_*` 变量、`LOA
 | `LOGNAME` | `root` |
 | `SHELL` | `/bin/sh` |
 | `TERM` | `xterm-256color` |
+| `HOSTNAME` | 容器的主机名（仅限容器） |
 
 ## 跟踪
 

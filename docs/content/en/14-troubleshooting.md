@@ -60,10 +60,10 @@ Elfo rewrites machine code in memory and runs a vectored exception handler, whic
 
 ## Memory errors in the guest
 
-A guest that touches memory past the end of a mapped file or outside any mapping is terminated. Elfo does not deliver `SIGSEGV` or `SIGBUS` to a guest handler for these cases. Run with `LOADER_TRACE` to find the access.
+A guest that touches memory past the end of a mapped file or outside any mapping receives `SIGBUS` or `SIGSEGV`, as on Linux; without a handler it dies with exit code 135 or 139. Run with `LOADER_TRACE` to find the access. In a container with a memory limit, a process that dies with 137 was killed by the OOM killer.
 
 ## Container cannot reach another service
 
 - Services must share a network, and none of them may use `network_mode: none`.
-- Use the service name or an alias, not an IP: addresses are `127.77.0.n` and depend on the service's position in the file.
+- Use the service name or an alias, not an IP: unless `ipv4_address` is set, addresses are `127.77.0.n` and depend on the service's position in the file.
 - A service that is not listening produces "connection refused".

@@ -15,8 +15,9 @@ Una comprobación de salud proviene de un `HEALTHCHECK` de Dockerfile, de un `he
 | `timeout` | 30 s |
 | `start_period` | 0 |
 | `retries` | 3 |
+| `start_interval` | 5 s |
 
-Formas de `test`: `NONE`, `CMD` y `CMD-SHELL` (se ejecuta como `/bin/sh -c`). Las duraciones aceptan `30s`, `1m30s`, `500ms`, `1.5h` o un número sin unidad que significa segundos. `--health-start-interval` se acepta y se ignora.
+Formas de `test`: `NONE`, `CMD` y `CMD-SHELL` (se ejecuta como `/bin/sh -c`). Las duraciones aceptan `30s`, `1m30s`, `500ms`, `1.5h` o un número sin unidad que significa segundos. `start_interval` (`--health-start-interval`) es el intervalo entre comprobaciones durante el período de inicio.
 
 Cada comprobación se ejecuta en un fork oculto del contenedor, con su salida enviada a `/dev/null`. Se informa el código de salida. Un tiempo de espera agotado termina la comprobación, y un tiempo agotado o un fork fallido cuenta como código -1.
 

@@ -9,7 +9,7 @@ An Elfo image is an OCI or `docker save` tar. This page covers how to build, sto
 
 ## The store
 
-Images live in `ELFO_HOME\images` as `<name:tag>.tar`. Names without a tag get `:latest`. Each tar has a `.name` file and a `.meta` file that caches the image ID and size, so listing is quick.
+Images live in `ELFO_HOME\images` as `<name:tag>.tar`. Names without a tag get `:latest`. Each tar has a `.name` file and a `.meta` file that caches the image ID and size, so listing is quick. Running an image also creates `<name:tag>.flat`, a copy with the layers uncompressed, which containers map.
 
 ## Building from a root file system
 
@@ -69,7 +69,7 @@ loader run <image> [-f compose.yml] [args...]
 loader run -f compose.yml [args...]
 ```
 
-An existing file path is used as is; otherwise the name is looked up in the store. `run` never pulls. If the image defines neither `Entrypoint` nor `Cmd` and you pass no arguments, the command fails.
+An existing file path is used as is; otherwise the name is looked up in the store. `run` without `-f` and `create` pull a missing image (`--pull missing` by default); the forms with `-f` use only the local store. If the image defines neither `Entrypoint` nor `Cmd` and you pass no arguments, the command fails.
 
 `run` reads multi-layer OCI and `docker save` images (including distroless ones), applies `.wh.*` whiteouts, and decompresses gzip and zstd layers.
 
@@ -89,7 +89,7 @@ Warnings found while building the manifest are printed as `[loader] warning: ...
 
 | Command | Behavior |
 | --- | --- |
-| `pull NAME[:TAG\|@DIGEST]` | Downloads through Windows WinHTTP (TLS and proxy come from Windows). Picks the `linux/amd64` manifest from an index, verifies the SHA-256 of each blob and prints `[loader] downloading <digest>`. It shows no digest line at the end. |
+| `pull NAME[:TAG\|@DIGEST]` | Downloads through Windows WinHTTP (TLS and proxy come from Windows). Picks the `linux/amd64` manifest from an index, verifies the SHA-256 of each blob and prints Docker's output, ending with the `Digest:` and `Status:` lines. With `-q` it prints only the reference. |
 | `push NAME[:TAG]` | Pushes to a registry. `-a` pushes all tags of a repository. |
 | `load [-i file] [-t name] [-q]` | Loads a tar. Names come from `RepoTags` or the OCI `ref.name` annotation, or `-t`. With no name at all it fails: "the image carries no name: use load <tar> -t name[:tag]". |
 | `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | As in Docker |

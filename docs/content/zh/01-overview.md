@@ -12,7 +12,7 @@ Elfo 是一个用 Rust 编写的加载器，可以在 Windows 上直接运行未
 ## Elfo 是什么
 
 - 一个 syscall 翻译器。guest 代码在 CPU 上原生运行，只有系统调用是被模拟的。
-- 对 Windows 所缺能力的模拟器：`mmap`、`/proc`、`fork`、信号、Unix 权限、SysV IPC、FIFO、inotify 等。
+- 对 Windows 所缺能力的模拟器：`mmap`、`/proc`、`fork`、信号、Unix 权限、伪终端、SysV IPC、FIFO、inotify 等。
 - 面向单台 Windows 机器的容器运行时。隔离使用 AppContainer 和 Job Object（参见[隔离](isolation.md)）。
 - 一个仿照 Docker 的命令行工具：`loader run`、`loader build`、`loader ps`、`loader compose up` 等。
 
@@ -35,10 +35,10 @@ Elfo 是一个用 Rust 编写的加载器，可以在 Windows 上直接运行未
 
 | 领域 | Elfo 提供的能力 |
 | --- | --- |
-| 执行 | 静态和动态（musl）x86-64 ELF、PIE、`PT_INTERP` 解释器、`execve`、线程、`fork`/`vfork`/`clone` |
+| 执行 | 静态和动态 x86-64 ELF（musl 和 glibc）、PIE、`PT_INTERP` 解释器、`execve`、线程、`fork`/`vfork`/`clone` |
 | 内存 | 模拟的 `mmap`（私有写时复制、带回写的共享映射）、基于 RAM 的文件 |
 | 文件 | 默认使用真实磁盘，可选的 RAM 文件系统，虚拟的 `/proc`、`/dev`、`/etc/hosts`，Unix 权限 |
-| 进程 | 进程树、信号、定时器、SysV IPC、futex、管道、FIFO、`inotify`、`eventfd`、`timerfd` |
+| 进程 | 进程树、信号、定时器、SysV IPC、futex、管道、FIFO、伪终端、`inotify`、`eventfd`、`timerfd` |
 | 网络 | Winsock 套接字、guest 可见端口、虚拟地址 `127.77.0.n`、封闭网络 |
 | 容器 | 注册表、日志、事件、重启策略、健康检查、`exec`、`cp`、`diff`、`commit` |
 | 镜像 | Dockerfile 构建、rootfs 构建、OCI 和 `docker save` 镜像、pull 和 push |
@@ -52,7 +52,7 @@ Elfo 是一个用 Rust 编写的加载器，可以在 Windows 上直接运行未
 | Linux 内核 | 无（翻译 syscall） | 轻量级虚拟机中的真实内核 | 虚拟机中的真实内核 |
 | 内存开销 | 仅加载器进程 | 带有独立内存的虚拟机 | 带有独立内存的虚拟机 |
 | 内核功能（namespace、cgroup、设备） | 否 | 是 | 是 |
-| 资源限制 | 通过 Job Object 限制 CPU、内存（按进程）和进程数；ulimits、`/dev/shm` 大小和 I/O 速率由加载器限制 | cgroup | cgroup |
+| 资源限制 | 通过 Job Object 限制 CPU 和进程数；整个容器的内存由加载器的 OOM killer 限制；ulimits、`/dev/shm` 大小和 I/O 速率由加载器限制 | cgroup | cgroup |
 | 隔离 | AppContainer 和 Job Object | 虚拟机边界 | 虚拟机边界 |
 | Syscall 覆盖范围 | 部分：Elfo 已实现的部分 | 完整 | 完整 |
 | Docker Engine API | 否 | 本身不提供 | 是 |

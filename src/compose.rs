@@ -22,6 +22,8 @@ pub enum Cache {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VolumeDecl {
+    /// `nocopy`: an empty volume stays empty instead of getting the image's content.
+    pub nocopy: bool,
     pub guest: String,
     pub host: String,
     pub only_read: bool,
@@ -367,6 +369,7 @@ fn volume_short(s: &str) -> Result<VolumeDecl, String> {
             guest: d.clone(),
             host: crate::store::anonymous(d)?.to_string_lossy().into_owned(),
             only_read: false,
+            nocopy: false,
             cache: Cache::Direct,
         });
     }
@@ -384,11 +387,12 @@ fn volume_short(s: &str) -> Result<VolumeDecl, String> {
     if !destination.starts_with('/') {
         return Err(format!("volumes: {s}: the destination must be absolute"));
     }
-    let mut ro = false;
+    let (mut ro, mut nocopy) = (false, false);
     for m in mode.split(',').filter(|m| !m.is_empty()) {
         match m {
             "ro" => ro = true,
             "rw" => ro = false,
+            "nocopy" => nocopy = true,
             other => return Err(format!("volumes: {s}: unsupported mode: {other}")),
         }
     }
@@ -396,6 +400,7 @@ fn volume_short(s: &str) -> Result<VolumeDecl, String> {
         guest: destination.clone(),
         host: origin,
         only_read: ro,
+        nocopy,
         cache: Cache::Direct,
     })
 }
@@ -438,6 +443,7 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
     let (mut kind, mut origin, mut destination, mut ro, mut c) =
         ("volume".to_string(), None, None, false, Cache::Direct);
     let (mut create_host, mut subpath) = (true, String::new());
+    let mut nocopy = false;
     let mut tmpfs_extra: Vec<String> = Vec::new();
     for (k, v) in m {
         match k.as_str() {
@@ -462,7 +468,8 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
             "volume" => {
                 for (key, x) in v.map().ok_or("volumes.volume: expected a map")? {
                     match key.as_str() {
-                        "nocopy" | "labels" => {}
+                        "nocopy" => nocopy = boolean(scalar(x, "volumes.volume.nocopy")?)?,
+                        "labels" => {}
                         "subpath" => subpath = scalar(x, "volumes.volume.subpath")?.to_string(),
                         other => return Err(format!("volumes.volume: unsupported key: {other}")),
                     }
@@ -507,6 +514,7 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
                 guest: destination,
                 host,
                 only_read: ro,
+                nocopy,
                 cache: c,
             });
         }
@@ -524,6 +532,7 @@ fn volume_long(m: &[(String, Value)], m_out: &mut Manifest) -> Result<(), String
                 guest: destination,
                 host: host.to_string_lossy().into_owned(),
                 only_read: ro,
+                nocopy,
                 cache: c,
             });
         }

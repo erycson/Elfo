@@ -12,7 +12,7 @@ Sobre el cargador, Elfo ejecuta programas como contenedores ligeros e imita la C
 ## Qué es Elfo
 
 - Un traductor de syscalls. El código del invitado se ejecuta de forma nativa en la CPU; solo se emulan las llamadas al sistema.
-- Un simulador de lo que Windows no tiene: `mmap`, `/proc`, `fork`, señales, permisos Unix, IPC SysV, FIFO, inotify y más.
+- Un simulador de lo que Windows no tiene: `mmap`, `/proc`, `fork`, señales, permisos Unix, pseudoterminales, IPC SysV, FIFO, inotify y más.
 - Un entorno de ejecución de contenedores para una sola máquina Windows. El aislamiento usa un AppContainer y un Job Object (consulta [Aislamiento](isolation.md)).
 - Una herramienta de línea de comandos con la forma de Docker: `loader run`, `loader build`, `loader ps`, `loader compose up` y el resto.
 
@@ -35,10 +35,10 @@ No es adecuado para programas que necesitan funciones reales del kernel: disposi
 
 | Área | Qué ofrece Elfo |
 | --- | --- |
-| Ejecución | ELF x86-64 estáticos y dinámicos (musl), PIE, intérpretes `PT_INTERP`, `execve`, hilos, `fork`/`vfork`/`clone` |
+| Ejecución | ELF x86-64 estáticos y dinámicos (musl y glibc), PIE, intérpretes `PT_INTERP`, `execve`, hilos, `fork`/`vfork`/`clone` |
 | Memoria | `mmap` simulado (privado con copia en escritura, compartido con escritura diferida), archivos respaldados por RAM |
 | Archivos | Disco real por defecto, sistema de archivos en RAM opcional, `/proc`, `/dev` y `/etc/hosts` virtuales, permisos Unix |
-| Procesos | Árbol de procesos, señales, temporizadores, IPC SysV, futexes, tuberías, FIFO, `inotify`, `eventfd`, `timerfd` |
+| Procesos | Árbol de procesos, señales, temporizadores, IPC SysV, futexes, tuberías, FIFO, pseudoterminales, `inotify`, `eventfd`, `timerfd` |
 | Red | Sockets Winsock, puertos visibles para el invitado, direcciones virtuales `127.77.0.n`, redes cerradas |
 | Contenedores | Registro, logs, eventos, políticas de reinicio, comprobaciones de salud, `exec`, `cp`, `diff`, `commit` |
 | Imágenes | Compilación desde Dockerfile, compilación desde rootfs, imágenes OCI y `docker save`, pull y push |
@@ -52,7 +52,7 @@ No es adecuado para programas que necesitan funciones reales del kernel: disposi
 | Kernel de Linux | Ninguno (syscalls traducidas) | Kernel real en una VM ligera | Kernel real en una VM |
 | Sobrecarga de memoria | Solo el proceso del cargador | Una VM con su propia memoria | Una VM con su propia memoria |
 | Funciones del kernel (espacios de nombres, cgroups, dispositivos) | No | Sí | Sí |
-| Límites de recursos | CPU, memoria (por proceso) y cantidad de procesos mediante un Job Object; ulimits, tamaño de `/dev/shm` y tasa de E/S en el cargador | cgroups | cgroups |
+| Límites de recursos | CPU y cantidad de procesos mediante un Job Object; memoria, de todo el contenedor, mediante el OOM killer del cargador; ulimits, tamaño de `/dev/shm` y tasa de E/S en el cargador | cgroups | cgroups |
 | Aislamiento | AppContainer y Job Object | Frontera de la VM | Frontera de la VM |
 | Cobertura de syscalls | Parcial: lo que Elfo implementa | Completa | Completa |
 | API de Docker Engine | No | No por sí solo | Sí |

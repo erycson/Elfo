@@ -41,7 +41,7 @@ Uma conexão para `127.77.0.n:port` é roteada para a porta real do host que o s
 
 ## Resolução de nomes
 
-O Elfo gera `/etc/hosts` e `/etc/resolv.conf` quando a raiz do convidado não os fornece.
+Em um contêiner, o Elfo monta os próprios `/etc/hosts`, `/etc/hostname` e `/etc/resolv.conf` por cima do que a imagem trouxer, como o Docker. Sem `hostname`, o nome de host do contêiner é o id curto.
 
 - `/etc/hosts` mapeia estes nomes para `127.77.0.n` para serviços que compartilham uma rede (nunca para `network_mode: none`): o nome do serviço, seus `aliases` e `container_name`. Um serviço pode alcançar a si mesmo pelo nome. As entradas de `extra_hosts` são adicionadas.
 - Para contêineres de `run`, `hosts_of` calcula o nome do contêiner, o id de 12 caracteres e os aliases de rede dos pares em execução nas redes compartilhadas. A lista é gravada em `elfo-hosts-<pid>.txt` na pasta de controle do contêiner (linhas `ip<TAB>name`), e a thread de controle atualiza `/etc/hosts` enquanto o contêiner executa.
@@ -68,11 +68,11 @@ Aqui, `web` resolve `db` para um endereço `127.77.0.n` e se conecta a ele; o ho
 
 ## Comandos de rede do Docker
 
-`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` e `prune` existem e armazenam metadados em `ELFO_HOME\meta\networks`. Opções como `--subnet` ou `--driver` são aceitas com o aviso de que não têm efeito, porque os endereços são sempre `127.77.0.n`.
+`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` e `prune` existem e armazenam metadados em `ELFO_HOME\meta\networks`. `--subnet` e `--gateway` (`ipam.config` no Compose) são armazenados e mostrados pelo `inspect`. Só existe o driver `bridge` (`local` também é aceito); outros drivers são um erro. `network connect --ip` e opções semelhantes avisam que não têm efeito.
 
 ## Limites
 
 - `sctp` é tratado como TCP.
 - A porta 1 representa "não está escutando".
-- Os endereços de rede não são configuráveis.
-- O `netlink` mostra uma interface `lo` mais os adaptadores do host como `eth0`, `eth1` e assim por diante.
+- Um endereço fixo (`--ip`, `ipv4_address`) em uma rede definida pelo usuário é respeitado; sem ele, os contêineres se alcançam em `127.77.0.n`. Sub-redes não são impostas.
+- O `netlink` mostra `lo` e a `eth0` do próprio contêiner, com seu endereço e MAC; com `network_mode: host`, mostra os adaptadores do host.

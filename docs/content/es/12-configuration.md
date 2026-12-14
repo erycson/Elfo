@@ -16,7 +16,7 @@ section: Referencia
 | `ELFO_TMPFS` | Prefijos de rutas del invitado separados por comas que se mantienen en RAM. `/` significa todo. | Sin definir: todo en disco |
 | `ELFO_GROWS` | Tamaño del segmento de los archivos en RAM: `kb:N`, `mb:N` o `gb:N`, redondeado hacia arriba a 64 KB | `mb:2` |
 | `ELFO_SANDBOX` | `0` sin aislamiento, `1` solo Job Object, en otro caso AppContainer más Job para `run <image>` | Sin definir |
-| `ELFO_LIMIT_MEMORY` | Límite de memoria por proceso en bytes, para el Job Object | la mitad de la RAM |
+| `ELFO_LIMIT_MEMORY` | Límite de memoria del contenedor, en bytes (véase [Aislamiento](isolation.md)) | la mitad de la RAM, por proceso |
 | `ELFO_LIMIT_PROCESSES` | Máximo de procesos activos, para el Job Object | 256 |
 | `ELFO_NO_TRAMP` | Si está definida (con cualquier valor), desactiva los stubs de salto para `syscall` y los accesos `fs:` | Sin definir |
 | `ELFO_HUB` | URL base para `search` | `https://hub.docker.com` |
@@ -27,7 +27,7 @@ Para `run <image>`, el manifiesto (`mem_limit`, `pids_limit`, `deploy.resources.
 
 ### Variables de Compose
 
-`COMPOSE_FILE`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`, `COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PROFILES` y `COMPOSE_PROJECT_NAME`. Consulta [Compose](compose.md).
+`COMPOSE_FILE`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`, `COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PROFILES`, `COMPOSE_PROJECT_NAME` y `COMPOSE_PARALLEL_LIMIT`. Consulta [Compose](compose.md).
 
 ### Variables internas
 
@@ -45,6 +45,11 @@ El cargador define estas variables para sus propios procesos hijos. No las defin
 | `ELFO_SERVICE`, `ELFO_PROJECT` | Servicio y proyecto de Compose |
 | `ELFO_SUPERVISED` | Marca una ejecución bajo el supervisor de reinicio |
 | `ELFO_TEE_LOG` | Hace que una ejecución en primer plano copie su salida al log del contenedor |
+| `ELFO_LIMIT_CPU_RATE`, `ELFO_LIMIT_CPU_WEIGHT`, `ELFO_LIMIT_CPUSET`, `ELFO_OOM_DISABLE` | Límites de CPU y de OOM tomados del manifiesto |
+| `ELFO_TEE_ROTATE`, `ELFO_TEE_QUIET` | Rotación del log; salida solo al log (contenedor desacoplado) |
+| `ELFO_PIDSLOT`, `ELFO_PIDNS`, `ELFO_IPCNS` | Número del proceso y espacios de PID e IPC compartidos |
+| `ELFO_HOSTNAME`, `ELFO_PORTS` | Hostname por defecto; puertos elegidos por el primer proceso |
+| `ELFO_TTY` | El contenedor tiene un terminal simulado (`-t`) |
 
 Todas las variables `ELFO_*` y `LOADER_TRACE` se eliminan del entorno del invitado.
 
@@ -58,7 +63,7 @@ Consulta [Almacenamiento](storage.md#estructura-de-elfo_home) para ver la tabla 
 | --- | --- |
 | 0 a 255 | El estado de salida del invitado (`exit & 0xff`) |
 | 128 + n | El invitado murió por la señal `n` |
-| 137 | Un contenedor cuyo proceso desapareció sin informar, o uno terminado por el supervisor de salud |
+| 137 | Un contenedor cuyo proceso desapareció sin informar, uno terminado por el supervisor de salud, o un proceso terminado por el OOM killer (128 + 9) |
 | 1 | Un error del cargador. El mensaje se imprime como `[loader] <message>` en stderr. |
 | 2 | Error de uso |
 

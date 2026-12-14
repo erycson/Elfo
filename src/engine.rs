@@ -281,10 +281,14 @@ fn wants_terminal(args: &[String]) -> bool {
     i && t
 }
 
-/// Whether `run`'s arguments use Docker options (a flag before the image).
+/// Whether `run`'s arguments are Docker's: options before the image, or an image by name, as in
+/// `run alpine sh`. A file given in place of the image, or followed by `-f`, is Elfo's own form.
 pub fn docker_style(args: &[String]) -> bool {
-    args.first()
-        .is_some_and(|a| a.starts_with('-') && a != "-f")
+    match args.first() {
+        Some(a) if a.starts_with('-') => a != "-f",
+        Some(a) => !std::path::Path::new(a).is_file() && args.get(1).is_none_or(|s| s != "-f"),
+        None => false,
+    }
 }
 
 pub fn detach_requested(args: &[String]) -> bool {

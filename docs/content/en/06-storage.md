@@ -9,7 +9,7 @@ Elfo has two worlds of data: the guest's own file system (in RAM for a container
 
 ## Principles
 
-- Guest memory is application memory. An in-RAM file and a `mmap` over it live in the loader's memory and disappear when the process ends. None of it goes to a host file.
+- Guest memory is application memory. An in-RAM file and a `mmap` over it live in the loader's memory and disappear when the process ends. None of it goes to a host file, except the writable layer of a container, saved so that `stop` and `start` keep it.
 - A write to a guest file that lives on disk writes to the real disk, with the behavior of a real file.
 - Operations that map 1:1 to Windows go straight to Windows. Only what Windows lacks is simulated.
 
@@ -26,7 +26,7 @@ A value of `/` puts everything in RAM. If `ELFO_TMPFS` is absent, everything is 
 
 ## Container mode
 
-In `loader run <image>` the image's file system is loaded into the loader's memory. Writes to it vanish when the container exits. To keep data, mount a volume or a bind mount.
+In `loader run <image>` the image's file system is loaded into the loader's memory. A container with a record (`run` with options, `create`, Compose) saves what it changes as a writable layer (`layer.tar` and `layer.changes`), so `stop` and `start` keep it; `rm` and `--rm` discard it. The short form `loader run <image>` keeps nothing. To share data or keep it after `rm`, mount a volume or a bind mount.
 
 ### Volumes
 
@@ -34,20 +34,20 @@ In `loader run <image>` the image's file system is loaded into the loader's memo
 | --- | --- | --- |
 | Named volume | `name:/path` | `ELFO_HOME\volumes\<name>` |
 | Bind mount | `D:\data:/path`, or long form `type: bind` | The given host folder |
-| Anonymous volume | image `VOLUME`, or `-v /path` | `ELFO_HOME\containers\<name>\anon\<hash>` |
+| Anonymous volume | image `VOLUME`, or `-v /path` | `ELFO_HOME\volumes\<64-hex name>` |
 | tmpfs | `tmpfs: /path`, `--tmpfs /path` | RAM only |
 
 Rules:
 
 - A named volume's name must not be empty, must not contain `/`, `\` or `:`, and must not start with a dot. In short syntax, a source with no slash or drive letter is a named volume; a drive letter such as `D:\data` is a path.
-- An anonymous volume's folder is `anon\<16-hex FNV hash of the guest path>`. It requires a named container and is removed with the container.
+- An anonymous volume is an ordinary volume with a 64-hex name, listed by `volume ls`. It requires a named container. `rm` keeps it; `rm -v` or `--rm` removes it.
 - An image `VOLUME` becomes an anonymous volume unless something is already mounted there.
-- tmpfs mounts are seeded as directories with mode 1777 in RAM. The `size` and `mode` options are accepted with a warning and have no effect.
+- tmpfs mounts are directories in RAM, mode 1777 by default. The `size`, `mode`, `uid` and `gid` options are applied; the other mount flags change nothing. Their content is not part of the writable layer.
 - Read-only mounts are enforced.
 
 ### Copy-up
 
-When a managed volume (under `ELFO_HOME\volumes`, or an anonymous one) is empty, not read-only and has no cache, Elfo fills it with the image's content for that mount point, as Docker does. Bind mounts and read-only volumes are never touched.
+When a named or anonymous volume (under `ELFO_HOME\volumes`) is empty, not read-only and has no cache, Elfo fills it with the image's content for that mount point, as Docker does. Bind mounts and read-only volumes are never touched.
 
 ## MAP_SHARED and write-back
 
@@ -56,6 +56,8 @@ A writable `MAP_SHARED` mapping of a disk file is written back to the file on `m
 ## RAM files
 
 Files in `ELFO_TMPFS` and the container's own file system are RAM files. A RAM file is a list of segments. Each segment is a paging section of `step` bytes, reserved up front with `SEC_RESERVE` and committed as the file grows. Segments never move, so a shared mapping places one view per segment.
+
+A file that comes from the image is not copied into these segments: it is read from the mapped image until something changes it.
 
 `ELFO_GROWS` sets the segment size:
 
@@ -120,10 +122,10 @@ On a cached volume, a file created by `open(O_CREAT)` is born only in RAM. It re
 
 | Path | Content |
 | --- | --- |
-| `images\<name:tag>.tar` | Stored images. Characters unsafe in file names are written as `+`. Next to each tar: `.name` and `.meta` (cached ID and size). |
+| `images\<name:tag>.tar` | Stored images. Characters unsafe in file names are written as `+`. Next to each tar: `.name` and `.meta` (cached ID and size). `<name:tag>.flat` is the unpacked copy made when the image is run. |
 | `volumes\<name>` | Named volume data |
 | `meta\volumes\<name>.json`, `meta\networks\<name>.json` | Volume and network metadata |
-| `containers\<name>\` | `spec`, `state`, `log`, `compose.json`, and `anon\<hash>` for anonymous volumes |
+| `containers\<name>\` | `spec`, `state`, `log` (and `log.times`), `compose.json`, `layer.tar` and `layer.changes` (the writable layer), `anon-volumes` (the list of its anonymous volumes) |
 | `run\<pid>` | Registry of running containers |
 | `projects\<project>\...` | Files that Compose materializes for configs and secrets given as `content` or `environment` |
 | `events.jsonl` | Event log |

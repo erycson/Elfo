@@ -9,7 +9,7 @@ Elfo 镜像是 OCI 或 `docker save` 的 tar 文件。本页介绍如何构建�
 
 ## 存储
 
-镜像以 `<name:tag>.tar` 的形式存放在 `ELFO_HOME\images` 中。没有标签的名称会获得 `:latest`。每个 tar 都带有一个 `.name` 文件和一个缓存镜像 ID 与大小的 `.meta` 文件，因此列出镜像很快。
+镜像以 `<name:tag>.tar` 的形式存放在 `ELFO_HOME\images` 中。没有标签的名称会获得 `:latest`。每个 tar 都带有一个 `.name` 文件和一个缓存镜像 ID 与大小的 `.meta` 文件，因此列出镜像很快。运行镜像时还会生成 `<name:tag>.flat`，即各层解压后的副本，供容器映射。
 
 ## 从根文件系统构建
 
@@ -69,7 +69,7 @@ loader run <image> [-f compose.yml] [args...]
 loader run -f compose.yml [args...]
 ```
 
-已存在的文件路径会被原样使用；否则会在存储中查找该名称。`run` 从不拉取镜像。如果镜像既没有定义 `Entrypoint` 也没有定义 `Cmd`，并且你也没有传入参数，命令会失败。
+已存在的文件路径会被原样使用；否则会在存储中查找该名称。不带 `-f` 的 `run` 和 `create` 会拉取缺失的镜像（默认 `--pull missing`）；带 `-f` 的形式只使用本地存储。如果镜像既没有定义 `Entrypoint` 也没有定义 `Cmd`，并且你也没有传入参数，命令会失败。
 
 `run` 可以读取多层 OCI 和 `docker save` 镜像（包括 distroless 镜像），应用 `.wh.*` whiteout，并解压 gzip 和 zstd 层。
 
@@ -89,7 +89,7 @@ Compose 优先于镜像：
 
 | 命令 | 行为 |
 | --- | --- |
-| `pull NAME[:TAG\|@DIGEST]` | 通过 Windows WinHTTP 下载（TLS 和代理由 Windows 提供）。从 index 中选取 `linux/amd64` manifest，校验每个 blob 的 SHA-256，并打印 `[loader] downloading <digest>`。结尾不会显示 digest 行。 |
+| `pull NAME[:TAG\|@DIGEST]` | 通过 Windows WinHTTP 下载（TLS 和代理由 Windows 提供）。从 index 中选取 `linux/amd64` manifest，校验每个 blob 的 SHA-256，并打印与 Docker 相同的输出，以 `Digest:` 和 `Status:` 行结束。使用 `-q` 时只打印引用。 |
 | `push NAME[:TAG]` | 推送到 registry。`-a` 推送仓库的所有标签。 |
 | `load [-i file] [-t name] [-q]` | 加载 tar。名称来自 `RepoTags` 或 OCI 的 `ref.name` 注解，或 `-t`。完全没有名称时会失败："the image carries no name: use load <tar> -t name[:tag]"。 |
 | `save`、`import`、`tag`、`rmi`、`history`、`commit`、`images`、`image inspect`、`image prune` | 与 Docker 相同 |

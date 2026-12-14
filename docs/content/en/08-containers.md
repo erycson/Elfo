@@ -35,7 +35,7 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 
 - Mapped to Compose keys: `-d`, `--name`, `-e/--env`, `--env-file`, `-p/--publish`, `--expose`, `-v/--volume`, `--mount`, `--tmpfs`, `--network/--net`, `--network-alias`, `-h/--hostname`, `--domainname`, `-u/--user`, `-w/--workdir`, `--entrypoint`, `--restart`, `--health-*`, `--no-healthcheck`, `-m/--memory`, `--pids-limit`, `--add-host`, `--dns*`, `-l/--label`, `--label-file`, `--stop-signal`, `--stop-timeout`, `--read-only`, `--privileged`, `--init`.
 - Implemented or validated like Docker (see "Security, namespace and device options" below): `--cap-add/--cap-drop`, `--security-opt`, `--group-add`, `--sysctl`, `--init`, `--ip/--ip6/--link-local-ip/--mac-address`, `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation`, `--device`, `--device-cgroup-rule`, `--gpus`, `--storage-opt`, `--annotation`, `--volume-driver`, `--platform`, `--sig-proxy`.
-- Accepted silently: `--disable-content-trust`, and a few that take a value and are ignored such as `--pull`, `--log-driver`, `--log-opt`, `--cidfile`.
+- Accepted with no effect: `--disable-content-trust`; the value of `-a`/`--attach` is ignored. `--pull` (`missing` by default, `always`, `never`) decides whether the image is downloaded first, `--cidfile` writes the container id to a file, `--log-driver` and `--log-opt` map to `logging` (`max-size`, `max-file`; `none` keeps no log) and `--detach-keys` is validated.
 - An unknown flag stops with `unknown option: X (see `loader run --help`)`.
 
 `-P` publishes the image's exposed ports on free host ports. `--network` accepts `none`, `host`, `bridge` and `default`, or the name of an existing user network.
@@ -44,7 +44,7 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 
 ## Stopping
 
-`stop` writes a `stopped` mark in the registry and a control file `elfo-ctl-<id>` containing the signal number into the container's control folder. A control thread in the container polls this folder every 250 ms, picks the file up and signals every process in the container, the first process (init) last. The signal is 15 by default, or the container's `stop_signal`. After the grace period, 10 s by default or the `stop_grace` value, the process tree is terminated.
+`stop` writes a `stopped` mark in the registry and a control file `elfo-ctl-<id>` containing the signal number into the container's control folder. A control thread in the container wakes when the folder changes (and looks at least every 250 ms), picks the file up and signals every process in the container, the first process (init) last. The signal is 15 by default, or the container's `stop_signal`. After the grace period, 10 s by default or the `stop_grace` value, the process tree is terminated.
 
 | Command | Notes |
 | --- | --- |
@@ -55,8 +55,8 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 | `pause` / `unpause` | Suspend and resume the whole process tree |
 | `rename` | Not allowed on a running container |
 | `wait` | Polls every 100 ms and prints the exit code |
-| `logs` | `-f`, `--tail/-n`, `-t`. With `-t`, the timestamp is the time of printing, not the time of writing. `--since`, `--until` and `--details` are accepted but do not filter yet. |
-| `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. A running container takes the new limits at once. A container that came from a Compose file fails with "belongs to a Compose file: edit the file instead". |
+| `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. Elfo records when each line is written, and `-t` and the time filters use that time. `--details` is accepted and has no effect. |
+| `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. A running container takes the new limits at once. This also works for containers created by Compose. |
 
 ## The control channel
 
@@ -72,7 +72,7 @@ Differences from Docker:
 
 - `top` and `attach` need a running container, as in Docker. The writable layer is kept with the container record (`layer.tar` and `layer.changes`): it is saved when the container ends, every few seconds while it runs, and before `stop` or `kill` ends it by force.
 - `exec -i` and `exec -t` work like Docker's: `-i` streams stdin while the command runs, `-t` gives the command a simulated terminal (with `-it` the input must be a console, otherwise: `the input device is not a TTY`).
-- Anonymous volumes disappear with their container.
+- Anonymous volumes are kept by `rm`; `rm -v` and `--rm` remove them.
 
 ## Security, namespace and device options
 
@@ -86,7 +86,7 @@ Elfo has no kernel, so each option below is simulated inside the loader and beha
 | `--sysctl` (`sysctls`) | Only the keys Docker allows (`net.*`, `fs.mqueue.*`, `kernel.msg*`, `kernel.sem`, `kernel.shm*`); others fail with `sysctl "X" is not whitelisted`. Values show in `/proc/sys`. Writing to `/proc/sys` fails with `EROFS` unless the container is privileged. |
 | `--init` (`init`) | The program runs as pid 2 under a pid 1 named `docker-init`. `/proc/1` exists, the parent of the program is 1, and `kill 1` reaches the program. |
 | `--ip`, `--ip6`, `--link-local-ip`, `--mac-address` (`ipv4_address`, `ipv6_address`, `link_local_ips`, `mac_address`) | A fixed address on a user-defined network (on the default network `run` fails with `user specified IP address is supported on user defined networks only`). Other containers of the network reach it, the container sees `eth0` (`/proc/net`, `/sys/class/net/eth0`) with that IP and MAC, and `inspect` shows them. Without `--mac-address` the MAC is `02:42:` plus the IP. |
-| `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation` | Validated with Docker's messages (`invalid IPC mode`, `invalid PID mode`, `unknown or invalid runtime name`, ...) and shown by `inspect`. `--uts host` uses the Windows host name. `pid: host` and sharing an IPC namespace with `host` or another container warn, because Windows processes are not Linux processes. |
+| `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime`, `--isolation` | Validated with Docker's messages (`invalid IPC mode`, `invalid PID mode`, `unknown or invalid runtime name`, ...) and shown by `inspect`. `--uts host` uses the Windows host name. `pid: host` and `container:x` share the process namespace between containers, and the `ipc` modes `shareable`, `host` and `container:x` share SysV IPC, POSIX queues and `/dev/shm`. |
 | `--device`, `--device-cgroup-rule` | Devices the guest has (`/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`) are accepted. A Windows file or folder is mounted at the container path. Any other device fails with `error gathering device information while adding custom device`. Rules are checked against Docker's format. |
 | `--gpus`, `--storage-opt` | Fail with the error Docker gives on a host without that support (`could not select device driver ... with capabilities: [[gpu]]`, `--storage-opt is supported only for overlay over xfs with 'pquota' mount option`). |
 | `--annotation`, `--volume-driver`, `--platform` | Annotations are stored and shown by `inspect`. Only the `local` volume driver exists. The platform must be `linux/amd64`. |
@@ -98,7 +98,7 @@ Elfo has no kernel, so each option below is simulated inside the loader and beha
 - `--ansi always|never|auto` and `--no-ansi` control the colored service prefix of `up` and `logs` (one color per service, as Compose does).
 - `--compatibility` names containers `<project>_<service>_<n>` as Compose v1 did.
 - `--all-resources` also creates and lists the networks and volumes that no service uses.
-- `--parallel N` is validated. Elfo starts services one after another in dependency order, so it never runs more than `N` at once.
+- `--parallel N` (or `COMPOSE_PARALLEL_LIMIT`) limits how many images are pulled at the same time; there is no limit by default. Services still start one after another, in dependency order.
 - `config --no-interpolate` leaves `${VAR}` as written; `--no-normalize` prints the files as merged, without normalizing; `--no-path-resolution` keeps relative paths; `--no-consistency` skips the checks for undefined services, networks and volumes; `--resolve-image-digests` and `--lock-image-digests` pin each image to the digest recorded when it was pulled (a locally built image fails, as an image with no registry does in Docker).
 
 ## Related commands

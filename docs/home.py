@@ -101,7 +101,7 @@ HOME = {
 }
 
 TERMINAL = r"""<b>PS C:\&gt;</b> loader run --rm alpine uname -a
-Linux elfo 6.1.0-elfo #1 elfo x86_64 Linux
+Linux d3f7b2f9fa0b 6.1.0-elfo #1 elfo x86_64 Linux
 
 <b>PS C:\&gt;</b> loader compose up -d
 Network shop_default  <i>Created</i>

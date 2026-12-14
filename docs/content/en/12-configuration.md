@@ -16,7 +16,7 @@ section: Reference
 | `ELFO_TMPFS` | Comma-separated guest path prefixes kept in RAM. `/` means everything. | Unset: all on disk |
 | `ELFO_GROWS` | RAM file segment size: `kb:N`, `mb:N` or `gb:N`, rounded up to 64 KB | `mb:2` |
 | `ELFO_SANDBOX` | `0` no isolation, `1` Job Object only, otherwise AppContainer plus Job for `run <image>` | Unset |
-| `ELFO_LIMIT_MEMORY` | Per-process memory limit in bytes, for the Job Object | half the RAM |
+| `ELFO_LIMIT_MEMORY` | Memory limit of the container, in bytes (see [Isolation](isolation.md)) | half the RAM, per process |
 | `ELFO_LIMIT_PROCESSES` | Maximum active processes, for the Job Object | 256 |
 | `ELFO_NO_TRAMP` | If set (any value), disables jump stubs for `syscall` and `fs:` accesses | Unset |
 | `ELFO_HUB` | Base URL for `search` | `https://hub.docker.com` |
@@ -27,7 +27,7 @@ For `run <image>`, the manifest (`mem_limit`, `pids_limit`, `deploy.resources.li
 
 ### Compose variables
 
-`COMPOSE_FILE`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`, `COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PROFILES` and `COMPOSE_PROJECT_NAME`. See [Compose](compose.md).
+`COMPOSE_FILE`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`, `COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PROFILES`, `COMPOSE_PROJECT_NAME` and `COMPOSE_PARALLEL_LIMIT`. See [Compose](compose.md).
 
 ### Internal variables
 
@@ -45,6 +45,11 @@ The loader sets these for its own child processes. Do not set them by hand.
 | `ELFO_SERVICE`, `ELFO_PROJECT` | Compose service and project |
 | `ELFO_SUPERVISED` | Marks a run under the restart supervisor |
 | `ELFO_TEE_LOG` | Makes a foreground run copy its output to the container log |
+| `ELFO_LIMIT_CPU_RATE`, `ELFO_LIMIT_CPU_WEIGHT`, `ELFO_LIMIT_CPUSET`, `ELFO_OOM_DISABLE` | CPU and OOM limits taken from the manifest |
+| `ELFO_TEE_ROTATE`, `ELFO_TEE_QUIET` | Log rotation; output only to the log (detached container) |
+| `ELFO_PIDSLOT`, `ELFO_PIDNS`, `ELFO_IPCNS` | Process number and shared PID and IPC namespaces |
+| `ELFO_HOSTNAME`, `ELFO_PORTS` | Default hostname; ports picked by the first process |
+| `ELFO_TTY` | The container has a simulated terminal (`-t`) |
 
 All `ELFO_*` variables and `LOADER_TRACE` are removed from the guest's environment.
 
@@ -58,7 +63,7 @@ See [Storage](storage.md#elfo_home-layout) for the table of files and folders.
 | --- | --- |
 | 0 to 255 | The guest's exit status (`exit & 0xff`) |
 | 128 + n | The guest died from signal `n` |
-| 137 | A container whose process disappeared without reporting, or one killed by the health supervisor |
+| 137 | A container whose process disappeared without reporting, one killed by the health supervisor, or a process killed by the OOM killer (128 + 9) |
 | 1 | A loader error. The message is printed as `[loader] <message>` on stderr. |
 | 2 | Usage error |
 

@@ -41,7 +41,7 @@ Compose 项目的服务（以及共享同一用户网络的容器）通过形如
 
 ## 名称解析
 
-当 guest 根目录没有提供 `/etc/hosts` 和 `/etc/resolv.conf` 时，Elfo 会生成它们。
+在容器中，Elfo 像 Docker 一样，用自己的 `/etc/hosts`、`/etc/hostname` 和 `/etc/resolv.conf` 覆盖镜像自带的文件。未设置 `hostname` 时，容器主机名是其短 id。
 
 - `/etc/hosts` 为共享网络的服务（`network_mode: none` 除外）把以下名称映射到 `127.77.0.n`：服务名、其 `aliases` 以及 `container_name`。服务可以通过名称访问自己。`extra_hosts` 条目会被加入。
 - 对于 `run` 容器，`hosts_of` 会计算共享网络上正在运行的对等方的容器名、12 个字符的 id 和网络别名。该列表被写入容器控制文件夹中的 `elfo-hosts-<pid>.txt`（`ip<TAB>name` 的行），并且控制线程会在容器运行期间刷新 `/etc/hosts`。
@@ -68,11 +68,11 @@ networks:
 
 ## Docker 网络命令
 
-`network create`、`ls`、`inspect`、`rm`、`connect`、`disconnect` 和 `prune` 均已提供，并在 `ELFO_HOME\meta\networks` 下存储元数据。诸如 `--subnet` 或 `--driver` 之类的选项会被接受，并给出它们没有效果的警告，因为地址始终是 `127.77.0.n`。
+`network create`、`ls`、`inspect`、`rm`、`connect`、`disconnect` 和 `prune` 均已提供，并在 `ELFO_HOME\meta\networks` 下存储元数据。`--subnet` 和 `--gateway`（Compose 的 `ipam.config`）会被保存并由 `inspect` 显示。只有 `bridge` 驱动（也接受 `local`），其他驱动报错。`network connect --ip` 等选项会警告它们没有效果。
 
 ## 限制
 
 - `sctp` 按 TCP 处理。
 - 端口 1 用来代表“未监听”。
-- 网络地址不可配置。
-- `netlink` 显示一个 `lo` 接口，以及主机的适配器（显示为 `eth0`、`eth1` 等）。
+- 用户定义网络上的固定地址（`--ip`、`ipv4_address`）会生效；未指定时，容器之间通过 `127.77.0.n` 访问。子网不做强制。
+- `netlink` 显示 `lo` 和容器自己的 `eth0`（含其地址和 MAC）；使用 `network_mode: host` 时显示主机的适配器。

@@ -68,7 +68,7 @@ loader wait a
 loader rm a
 ```
 
-`run` no descarga imágenes automáticamente. Usa `loader pull` antes para las imágenes de un registro.
+`run` y `create` descargan una imagen que falta, como Docker (`--pull missing` por defecto; también `always` y `never`). La forma `run <image> -f compose.yml` usa solo el almacén local: ejecuta antes `loader pull`.
 
 ## 4. Levantar un proyecto de Compose
 

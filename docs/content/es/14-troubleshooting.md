@@ -60,10 +60,10 @@ Elfo reescribe código máquina en memoria y ejecuta un manejador de excepciones
 
 ## Errores de memoria en el invitado
 
-Un invitado que accede a memoria más allá del final de un archivo mapeado o fuera de cualquier mapeo se termina. Elfo no entrega `SIGSEGV` ni `SIGBUS` a un manejador del invitado en estos casos. Ejecuta con `LOADER_TRACE` para encontrar el acceso.
+Un invitado que accede a memoria más allá del final de un archivo mapeado o fuera de cualquier mapeo recibe `SIGBUS` o `SIGSEGV`, como en Linux; sin manejador, muere con código de salida 135 o 139. Ejecuta con `LOADER_TRACE` para encontrar el acceso. En un contenedor con límite de memoria, un proceso que muere con 137 fue terminado por el OOM killer.
 
 ## Un contenedor no puede alcanzar otro servicio
 
 - Los servicios deben compartir una red, y ninguno puede usar `network_mode: none`.
-- Usa el nombre del servicio o un alias, no una IP: las direcciones son `127.77.0.n` y dependen de la posición del servicio en el archivo.
+- Usa el nombre del servicio o un alias, no una IP: sin `ipv4_address`, las direcciones son `127.77.0.n` y dependen de la posición del servicio en el archivo.
 - Un servicio que no está escuchando produce "connection refused".

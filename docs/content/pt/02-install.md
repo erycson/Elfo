@@ -9,24 +9,25 @@ O Elfo é compilado a partir do código-fonte. Não há instalador.
 
 ## Requisitos
 
-- Um host Windows de 64 bits. A camada de isolamento usa AppContainer e Job Objects, recursos do Windows 8 em diante; o projeto foi desenvolvido no Windows 11.
-- Uma toolchain Rust compatível com a edição 2024 (`edition = "2024"` no `Cargo.toml`).
+- Um host Windows de 64 bits: Windows 10 1803 ou posterior (desenvolvido e testado no Windows 11). O gerenciador de memória usa placeholders de memória do NT, que surgiram nessa versão.
+- Rust 1.85 ou posterior (edição 2024).
 - Opcional, para as fixtures de teste: Python com o pacote `ziglang` e acesso à rede para baixar pacotes do Alpine.
-
-!!! note "Não verificado"
-    As versões mínimas do Windows e do Rust não estão declaradas em nenhum lugar do repositório. Os valores acima são inferidos a partir das APIs e da edição do Cargo.
 
 ## Compilar a partir do código-fonte
 
 O pacote Cargo se chama `loader`, e o binário é `loader.exe`.
 
 ```powershell
+git clone https://github.com/erycson/Elfo
+cd Elfo
 cargo build --release
 ```
 
 O resultado é `target\release\loader.exe`. Copie-o para qualquer lugar ou adicione sua pasta ao `PATH`. No restante desta documentação, `loader` designa esse executável.
 
-O crate depende de `flate2`, `iced-x86`, `ruzstd`, `saphyr`, `serde_json`, `tar` e `windows-sys`. O Cargo os baixa.
+O crate depende de `flate2`, `iced-x86`, `ruzstd`, `saphyr`, `saphyr-parser`, `serde_json`, `tar` e `windows-sys`. O Cargo os baixa.
+
+O Elfo é distribuído sob a licença MIT (veja o arquivo `LICENSE`).
 
 ## Fixtures de teste
 

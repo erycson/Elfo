@@ -90,7 +90,13 @@ fn main() {
     {
         exit(code);
     }
-    if program == "run" && !Path::new(program).is_file() && engine::docker_style(&args[1..]) {
+    // The sandboxed child gets the same arguments and cannot see the files they name: the parent
+    // already did this.
+    if program == "run"
+        && !Path::new(program).is_file()
+        && !sandbox::is_child()
+        && engine::docker_style(&args[1..])
+    {
         if engine::detach_requested(&args[1..]) {
             exit(engine::run_detached(&args[1..]));
         }

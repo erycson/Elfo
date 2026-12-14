@@ -21,7 +21,7 @@ Some source files use CRLF line endings. Keep each file's line endings when you 
 
 Unit tests live next to the code. Integration tests live in `tests\`; they run the real `loader` binary (`env!("CARGO_BIN_EXE_loader")`) against fixtures and set `ELFO_HOME` to a temporary folder. Shared helpers are in `tests\common\mod.rs`: `fixture`, `run_loader` and `describe`.
 
-Test files cover the main areas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls` and `cut`.
+Test files cover the main areas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls` and `cut`.
 
 ## Fixtures
 
@@ -40,8 +40,10 @@ One line per module in `src\`.
 
 | Module | Purpose |
 | --- | --- |
+| `afd` | Waiting on sockets through NTDLL's AFD poll |
 | `alu` | x86 integer operations with flags, for `fs`-prefixed emulation |
 | `builder` | `docker build` options, contexts and outputs |
+| `caps` | Linux capabilities of the container |
 | `cli` | Translates `docker run` and `create` options into a Compose file |
 | `compose` | Parses a one-service Compose manifest |
 | `containers` | Container records, names and ids |
@@ -50,19 +52,24 @@ One line per module in `src\`.
 | `elf`, `elf_image` | ELF headers; mapping of `PT_LOAD` segments |
 | `engine` | Container commands (`stop`, `kill`, `logs`, ...) |
 | `exec` | `execve` within the same process |
-| `files`, `files/*` | File descriptor table; cache, disk, etc, fifo, inotify, locks, meta, netlink, objects, ops, overlay, permissions, pipe, scm_rights, socket, wait |
+| `files`, `files/*` | File descriptor table; cache, disk, etc, fifo, inotify, locks, meta, netlink, objects, ops, overlay, permissions, pipe, pty, scm_rights, sigio, socket, wait |
 | `fsemu` | Emulation of `fs`-prefixed instructions |
 | `futex` | Futex wait queues |
 | `health` | Health checks, restart policies and supervisor |
 | `hostfs` | Host disk access and the file broker |
 | `image` | OCI image read, build and run |
 | `images` | Image commands over the store |
+| `ipcns` | Shared IPC namespaces |
 | `json` | Minimal JSON support |
+| `layer` | Writable layer that outlives the container's process |
+| `limits` | Resource limits without cgroups |
 | `loader` | Load sequence and guest environment |
 | `main` | Argument dispatch |
 | `mem` | Access to guest memory |
 | `mm` | Guest memory manager |
 | `neighbors` | Cross-process views for truncation |
+| `oom` | OOM killer of a container |
+| `pidns` | Shared PID namespaces |
 | `ports` | Port mapping and virtual addresses |
 | `process` | `fork`, `clone`, wait and exit |
 | `procfs` | Virtual `/proc` |
@@ -76,6 +83,7 @@ One line per module in `src\`.
 | `resources` | Volumes, networks, system commands and events |
 | `rewrite` | Disassembly and patching of `syscall` |
 | `sandbox` | Job Object and AppContainer |
+| `scans` | Cache of disassembly results in shared memory |
 | `section` | NT sections |
 | `sha256` | SHA-256 through BCrypt |
 | `signals`, `signals/*` | Signals, delivery and clocks |
@@ -83,13 +91,14 @@ One line per module in `src\`.
 | `stack` | Initial guest stack |
 | `status` | Registry of running containers |
 | `store` | `ELFO_HOME` store |
-| `sys/*` | Syscall table: `fs`, `info`, `io`, `misc`, `network`, `proc`, `wait` |
+| `sys/*` | Syscall table: `aio`, `fs`, `info`, `io`, `misc`, `network`, `proc`, `wait` |
 | `sysv` | SysV IPC |
 | `tar` | Tar reading and writing |
 | `template` | Subset of Go templates for `--format` |
 | `threads` | Guest threads |
 | `trace` | `LOADER_TRACE` logging |
 | `tree` | Process-tree table |
+| `tty` | Simulated terminal (`-t`) and line discipline |
 | `veh` | Vectored exception handler |
 | `yaml` | YAML value type over `saphyr` |
 

@@ -73,10 +73,11 @@ Los mapeos privados son de copia en escritura. Un archivo que crece se resuelve 
 
 Los archivos que viven en RAM usan una estructura de bloques descrita en [Almacenamiento](storage.md#archivos-en-ram).
 
-### Diferencias con Linux
+Un contenedor no copia la imagen a la RAM: un archivo de la imagen se lee de la imagen mapeada hasta que algo lo modifica. Los archivos grandes (64 KB o más) quedan alineados a página en el `<image>.flat` descomprimido, así que un `mmap` privado de un archivo sin cambios es una vista de ese archivo y sus páginas se leen bajo demanda.
 
-- Un acceso más allá del final de un mapeo de archivo, o a un rango no mapeado, termina el proceso. En esos casos no se entrega `SIGSEGV` ni `SIGBUS` a un manejador del invitado.
-- Los fallos dentro del propio código del invitado (instrucción ilegal, error de división) sí se convierten en señales (`SIGILL`, `SIGFPE`, `SIGSEGV`).
+### Fallos
+
+Un acceso no válido (más allá del final de un mapeo de archivo, a un rango no mapeado o contra la protección de la página) se convierte en `SIGBUS` o `SIGSEGV`, entregado al manejador del invitado, y las instrucciones ilegales y los errores de división se convierten en `SIGILL` y `SIGFPE`. Sin manejador, el proceso muere, como en Linux.
 
 ## Procesos
 
@@ -98,9 +99,9 @@ Las colas de espera de futex viven en la memoria del cargador (`futex.rs`). Tras
 
 ## Archivos, tuberías y sockets
 
-Las operaciones 1:1 van directamente a Windows. Las tuberías usan tuberías de NT. Los sockets usan Winsock; los sockets de datagramas `AF_UNIX` se transportan sobre UDP loopback, y `SOCK_SEQPACKET` es un flujo con prefijo de longitud. `poll`, `select` y `epoll` se implementan mediante sondeo. Los enlaces simbólicos son enlaces relativos nativos cuando es posible; en caso contrario, un punto de reanálisis al estilo WSL. Los permisos Unix se conservan en una tabla virtual indexada por el ID de archivo NTFS y la hora de creación, y `cred.rs` aplica las comprobaciones de usuario y grupo.
+Las operaciones 1:1 van directamente a Windows. Las tuberías usan tuberías de NT. Los sockets usan Winsock; los sockets de datagramas `AF_UNIX` se transportan sobre UDP loopback, y `SOCK_SEQPACKET` es un flujo con prefijo de longitud. `poll`, `select` y `epoll` esperan los sockets mediante el AFD poll de NTDLL (`afd.rs`) y despiertan en cuanto hay tráfico; Windows no tiene una espera única que abarque también tuberías, consola y archivos, así que esos se comprueban periódicamente. El AIO nativo de Linux ejecuta cada solicitud en el momento de enviarla. Un archivo abierto con `O_SYNC` u `O_DSYNC` se escribe directamente en el disco (write-through). Los enlaces simbólicos son enlaces relativos nativos cuando es posible; en caso contrario, un punto de reanálisis al estilo WSL. Los permisos Unix se conservan en una tabla virtual indexada por el ID de archivo NTFS y la hora de creación, y `cred.rs` aplica las comprobaciones de usuario y grupo.
 
-Otros objetos simulados: FIFO, bloqueos `fcntl` y `flock` (en una sección con nombre compartida), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, memoria compartida, semáforos y colas SysV, y una vista `netlink` de los adaptadores de red.
+Otros objetos simulados: FIFO, bloqueos `fcntl` y `flock` (en una sección con nombre compartida), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, memoria compartida, semáforos y colas SysV, una vista `netlink` de los adaptadores de red y pseudoterminales (`/dev/ptmx`, `/dev/pts/N`), con la disciplina de línea en el cargador.
 
 ## /proc
 
@@ -108,6 +109,7 @@ Otros objetos simulados: FIFO, bloqueos `fcntl` y `flock` (en una sección con n
 
 - `/proc/self` y `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+- `mounts`, `limits`, `oom_score` y `oom_score_adj` de un proceso, `/proc/sys` y también `/sys/class/net` y `/sys/fs/cgroup`
 
 Algunos campos de `stat` se informan como cero.
 
@@ -123,6 +125,7 @@ El invitado no ve el entorno de Windows. El cargador elimina todas las variables
 | `LOGNAME` | `root` |
 | `SHELL` | `/bin/sh` |
 | `TERM` | `xterm-256color` |
+| `HOSTNAME` | el hostname del contenedor (solo en contenedores) |
 
 ## Rastreo
 

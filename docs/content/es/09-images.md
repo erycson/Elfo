@@ -9,7 +9,7 @@ Una imagen de Elfo es un tar OCI o de `docker save`. Esta página cubre cómo co
 
 ## El almacén
 
-Las imágenes viven en `ELFO_HOME\images` como `<name:tag>.tar`. A los nombres sin etiqueta se les asigna `:latest`. Cada tar tiene un archivo `.name` y un archivo `.meta` que guarda en caché el ID y el tamaño de la imagen, de modo que el listado es rápido.
+Las imágenes viven en `ELFO_HOME\images` como `<name:tag>.tar`. A los nombres sin etiqueta se les asigna `:latest`. Cada tar tiene un archivo `.name` y un archivo `.meta` que guarda en caché el ID y el tamaño de la imagen, de modo que el listado es rápido. Al ejecutar una imagen se crea además `<name:tag>.flat`, una copia con las capas descomprimidas, que los contenedores mapean.
 
 ## Construir desde un sistema de archivos raíz
 
@@ -69,7 +69,7 @@ loader run <image> [-f compose.yml] [args...]
 loader run -f compose.yml [args...]
 ```
 
-Una ruta de archivo existente se usa tal cual; de lo contrario, el nombre se busca en el almacén. `run` nunca descarga imágenes. Si la imagen no define `Entrypoint` ni `Cmd` y no pasas argumentos, el comando falla.
+Una ruta de archivo existente se usa tal cual; de lo contrario, el nombre se busca en el almacén. `run` sin `-f` y `create` descargan una imagen que falta (`--pull missing` por defecto); las formas con `-f` usan solo el almacén local. Si la imagen no define `Entrypoint` ni `Cmd` y no pasas argumentos, el comando falla.
 
 `run` lee imágenes OCI de varias capas y de `docker save` (incluidas las distroless), aplica los whiteouts `.wh.*` y descomprime capas gzip y zstd.
 
@@ -89,7 +89,7 @@ Las advertencias encontradas al construir el manifiesto se imprimen como `[loade
 
 | Comando | Comportamiento |
 | --- | --- |
-| `pull NAME[:TAG\|@DIGEST]` | Descarga mediante WinHTTP de Windows (TLS y proxy provienen de Windows). Elige el manifiesto `linux/amd64` de un índice, verifica el SHA-256 de cada blob e imprime `[loader] downloading <digest>`. No muestra una línea con el digest al final. |
+| `pull NAME[:TAG\|@DIGEST]` | Descarga mediante WinHTTP de Windows (TLS y proxy provienen de Windows). Elige el manifiesto `linux/amd64` de un índice, verifica el SHA-256 de cada blob e imprime la salida de Docker, que termina con las líneas `Digest:` y `Status:`. Con `-q` imprime solo la referencia. |
 | `push NAME[:TAG]` | Envía a un registro. `-a` envía todas las etiquetas de un repositorio. |
 | `load [-i file] [-t name] [-q]` | Carga un tar. Los nombres provienen de `RepoTags` o de la anotación OCI `ref.name`, o de `-t`. Sin ningún nombre, falla: "the image carries no name: use load <tar> -t name[:tag]". |
 | `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | Igual que en Docker |

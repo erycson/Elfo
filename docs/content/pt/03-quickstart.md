@@ -68,7 +68,7 @@ loader wait a
 loader rm a
 ```
 
-O `run` não baixa imagens automaticamente. Use `loader pull` antes para imagens de um registry.
+O `run` e o `create` baixam uma imagem que falta, como o Docker (`--pull missing` por padrão; também `always` e `never`). A forma `run <image> -f compose.yml` usa apenas o store local: execute `loader pull` antes.
 
 ## 4. Subir um projeto Compose
 

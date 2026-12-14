@@ -60,10 +60,10 @@ O Elfo reescreve código de máquina na memória e executa um vectored exception
 
 ## Erros de memória no convidado
 
-Um convidado que acessa memória além do fim de um arquivo mapeado ou fora de qualquer mapeamento é encerrado. O Elfo não entrega `SIGSEGV` ou `SIGBUS` a um handler do convidado nesses casos. Execute com `LOADER_TRACE` para encontrar o acesso.
+Um convidado que acessa memória além do fim de um arquivo mapeado ou fora de qualquer mapeamento recebe `SIGBUS` ou `SIGSEGV`, como no Linux; sem handler, morre com código de saída 135 ou 139. Execute com `LOADER_TRACE` para encontrar o acesso. Em um contêiner com limite de memória, um processo que morre com 137 foi morto pelo OOM killer.
 
 ## O contêiner não alcança outro serviço
 
 - Os serviços devem compartilhar uma rede, e nenhum deles pode usar `network_mode: none`.
-- Use o nome do serviço ou um alias, não um IP: os endereços são `127.77.0.n` e dependem da posição do serviço no arquivo.
+- Use o nome do serviço ou um alias, não um IP: sem `ipv4_address`, os endereços são `127.77.0.n` e dependem da posição do serviço no arquivo.
 - Um serviço que não está escutando produz "connection refused".

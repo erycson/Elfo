@@ -15,7 +15,7 @@ loader compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-di
 
 命令：`up`、`down`、`ps`、`logs`、`exec`、`run`、`config`、`ls`、`start`、`stop`、`restart`、`kill`、`rm`、`pause`、`unpause`、`top`、`port`、`events`、`images`、`cp`、`create`、`wait`、`version`、`build`、`pull`、`push`、`scale`、`watch`、`attach`、`commit`、`export`、`stats`、`volumes`。
 
-带值的全局标志：`-f/--file`、`-p/--project-name`、`--env-file`、`--profile`、`--project-directory`、`--ansi`、`--progress`、`--parallel`。开关：`--dry-run`、`--compatibility`、`--all-resources`、`--verbose`、`--no-ansi`。`--parallel`、`--ansi`、`--compatibility` 和 `--all-resources` 会被接受，但输出为纯文本。未知标志会以 `unknown flag: X` 失败。
+带值的全局标志：`-f/--file`、`-p/--project-name`、`--env-file`、`--profile`、`--project-directory`、`--ansi`、`--progress`、`--parallel`。开关：`--dry-run`、`--compatibility`、`--all-resources`、`--verbose`、`--no-ansi`。`--ansi` 为 `up` 和 `logs` 的服务前缀着色，`--compatibility` 用 `_` 命名容器，`--parallel` 限制同时拉取的镜像数量，`--all-resources` 包含未使用的网络和卷（见[容器](containers.md)）。未知标志会以 `unknown flag: X` 失败。
 
 ## 查找文件
 
@@ -49,15 +49,14 @@ loader compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-di
 
 Elfo 不处理的键会被拒绝并报错，绝不会被静默忽略。顶层的 `version` 会被忽略。任何其他未知的顶层键都是错误，并且不支持 `models` 和 `provider`。
 
-Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应机制时由加载器模拟（见[隔离](isolation.md)和[容器](containers.md)）。仍然没有效果的键会打印警告：
+Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应机制时由加载器模拟（见[隔离](isolation.md)和[容器](containers.md)）。仍然没有效果的键会打印警告（另见下面的其他规则）：
 
 | 键 | 原因 |
 | --- | --- |
 | `use_api_socket` | Elfo 没有 Docker API socket |
-| `pid: host` | Windows 进程不是 Linux 进程 |
-| `ipc: host`、`ipc: container:x` | 每个容器有自己的 IPC |
-| `volumes.bind.*`、`volumes.tmpfs.size`/`mode`、`tmpfs` 选项 | 没有挂载 namespace；该目录位于内存中 |
-| `ipam`、`driver_opts` 等网络选项 | 地址为 `127.77.0.n` |
+| 远程 `logging.driver`（`syslog`、`fluentd` 等） | 改用 `json-file` |
+| 除带 `device` 的 `o: bind` 之外的卷 `driver_opts` | 只有 local 驱动 |
+| 服务网络的 `interface_name` | 接口始终是 `eth0` |
 | `secrets` 和 `configs` 的 `uid`、`gid`、`mode` | 不会应用 |
 | `deploy.restart_policy.delay`/`window`、`deploy.resources.limits.devices`、`reservations.cpus`/`devices` | 不会应用 |
 | 部分 `build.*` 键 | 没有 BuildKit |
@@ -66,11 +65,12 @@ Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应�
 
 - `init: true` 让程序作为 pid 2 运行在 `docker-init` 之下。
 - `platform` 必须是 `linux/amd64` 或 `linux/x86_64`。
-- 不是 `json-file`、`local` 或 `none` 的 `logging.driver` 会发出警告并回退到 `json-file`。
+- 未知的 `logging.driver` 是错误。
+- 服务网络的 `driver_opts` 会被丢弃。
 - `working_dir` 必须是绝对路径。
 - `pids_limit: -1` 表示不限制；否则必须是正整数。
 - `deploy` 支持 `replicas`、`resources.limits`（内存、pids 和 cpus）以及 `restart_policy`。仅限 Swarm 的键会被忽略。
-- 卷选项 `bind.propagation`、`bind.selinux`、`bind.recursive` 和 `volume.nocopy` 会发出警告。`bind.create_host_path: false` 在路径不存在时会失败。
+- 卷选项 `bind.propagation`、`bind.selinux` 和 `bind.recursive` 会被接受但不改变任何东西。设置 `volume.nocopy` 时，空卷不会得到镜像内容。`bind.create_host_path: false` 在路径不存在时会失败。
 - `pull_policy` 接受 `always`、`never`、`missing`、`if_not_present`、`build`、`daily`、`weekly` 和 `every_*`。
 
 ## depends_on 和 hook

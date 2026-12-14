@@ -15,8 +15,9 @@ Um health check vem de um `HEALTHCHECK` do Dockerfile, de um `healthcheck` do Co
 | `timeout` | 30 s |
 | `start_period` | 0 |
 | `retries` | 3 |
+| `start_interval` | 5 s |
 
-Formas de `test`: `NONE`, `CMD` e `CMD-SHELL` (executado como `/bin/sh -c`). As durações aceitam `30s`, `1m30s`, `500ms`, `1.5h` ou um número puro, que significa segundos. `--health-start-interval` é aceita e ignorada.
+Formas de `test`: `NONE`, `CMD` e `CMD-SHELL` (executado como `/bin/sh -c`). As durações aceitam `30s`, `1m30s`, `500ms`, `1.5h` ou um número puro, que significa segundos. `start_interval` (`--health-start-interval`) é o intervalo entre verificações durante o período inicial.
 
 Cada verificação roda em um fork oculto do contêiner, com a saída enviada para `/dev/null`. O código de saída é reportado. Um timeout encerra a verificação, e um timeout ou um fork com falha conta como código -1.
 

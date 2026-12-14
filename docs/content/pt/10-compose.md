@@ -15,7 +15,7 @@ loader compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-di
 
 Comandos: `up`, `down`, `ps`, `logs`, `exec`, `run`, `config`, `ls`, `start`, `stop`, `restart`, `kill`, `rm`, `pause`, `unpause`, `top`, `port`, `events`, `images`, `cp`, `create`, `wait`, `version`, `build`, `pull`, `push`, `scale`, `watch`, `attach`, `commit`, `export`, `stats`, `volumes`.
 
-Flags globais que recebem um valor: `-f/--file`, `-p/--project-name`, `--env-file`, `--profile`, `--project-directory`, `--ansi`, `--progress`, `--parallel`. Chaves sem valor: `--dry-run`, `--compatibility`, `--all-resources`, `--verbose`, `--no-ansi`. `--parallel`, `--ansi`, `--compatibility` e `--all-resources` são aceitas, mas a saída é texto simples. Uma flag desconhecida falha com `unknown flag: X`.
+Flags globais que recebem um valor: `-f/--file`, `-p/--project-name`, `--env-file`, `--profile`, `--project-directory`, `--ansi`, `--progress`, `--parallel`. Chaves sem valor: `--dry-run`, `--compatibility`, `--all-resources`, `--verbose`, `--no-ansi`. `--ansi` colore o prefixo do serviço em `up` e `logs`, `--compatibility` nomeia os contêineres com `_`, `--parallel` limita quantas imagens são baixadas de uma vez e `--all-resources` inclui redes e volumes sem uso (veja [Contêineres](containers.md)). Uma flag desconhecida falha com `unknown flag: X`.
 
 ## Localização de arquivos
 
@@ -49,15 +49,14 @@ Outras chaves `x-*` são ignoradas.
 
 Uma chave que o Elfo não trata é rejeitada com um erro. Ela nunca é ignorada silenciosamente. O `version` de nível superior é ignorado. Qualquer outra chave de nível superior desconhecida é um erro, e `models` e `provider` não são suportados.
 
-A maioria das chaves da especificação do Compose se comporta como no Docker, simulada pelo loader onde o Windows não tem equivalente (veja [Isolamento](isolation.md) e [Contêineres](containers.md)). As que ainda não têm efeito imprimem um aviso:
+A maioria das chaves da especificação do Compose se comporta como no Docker, simulada pelo loader onde o Windows não tem equivalente (veja [Isolamento](isolation.md) e [Contêineres](containers.md)). As que ainda não têm efeito imprimem um aviso (veja também as outras regras abaixo):
 
 | Chave | Motivo |
 | --- | --- |
 | `use_api_socket` | O Elfo não tem socket da API do Docker |
-| `pid: host` | Processos do Windows não são processos Linux |
-| `ipc: host`, `ipc: container:x` | Cada contêiner tem seu próprio IPC |
-| `volumes.bind.*`, `volumes.tmpfs.size`/`mode`, opções de `tmpfs` | Não há namespaces de montagem; a pasta fica na memória |
-| Opções de rede como `ipam` ou `driver_opts` | Os endereços são `127.77.0.n` |
+| Um `logging.driver` remoto (`syslog`, `fluentd`, ...) | O `json-file` é usado no lugar |
+| `driver_opts` de volume que não sejam `o: bind` com um `device` | Só existe o driver local |
+| `interface_name` de uma rede de serviço | A interface é sempre `eth0` |
 | `uid`, `gid`, `mode` de `secrets` e `configs` | Não são aplicados |
 | `deploy.restart_policy.delay`/`window`, `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | Não são aplicados |
 | Algumas chaves `build.*` | Sem BuildKit |
@@ -66,11 +65,12 @@ Outras regras:
 
 - `init: true` executa o programa como pid 2 sob o `docker-init`.
 - `platform` deve ser `linux/amd64` ou `linux/x86_64`.
-- `logging.driver` diferente de `json-file`, `local` ou `none` avisa e volta para `json-file`.
+- Um `logging.driver` desconhecido é um erro.
+- Os `driver_opts` de uma rede de serviço são descartados.
 - `working_dir` deve ser absoluto.
 - `pids_limit: -1` significa ilimitado; caso contrário, um inteiro positivo.
 - `deploy` respeita `replicas`, `resources.limits` (memória, pids e cpus) e `restart_policy`. Chaves exclusivas do Swarm são ignoradas.
-- As opções de volume `bind.propagation`, `bind.selinux`, `bind.recursive` e `volume.nocopy` avisam. `bind.create_host_path: false` falha se o caminho não existir.
+- As opções de volume `bind.propagation`, `bind.selinux` e `bind.recursive` são aceitas e não mudam nada. Com `volume.nocopy`, um volume vazio não recebe o conteúdo da imagem. `bind.create_host_path: false` falha se o caminho não existir.
 - `pull_policy` aceita `always`, `never`, `missing`, `if_not_present`, `build`, `daily`, `weekly` e `every_*`.
 
 ## depends_on e hooks

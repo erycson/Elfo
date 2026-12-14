@@ -9,24 +9,25 @@ Elfo 需要从源码构建，没有安装程序。
 
 ## 要求
 
-- 64 位 Windows 主机。隔离层使用 AppContainer 和 Job Object，它们是 Windows 8 及更高版本的功能；该项目是在 Windows 11 上开发的。
-- 支持 2024 edition 的 Rust 工具链（`Cargo.toml` 中的 `edition = "2024"`）。
+- 64 位 Windows 主机：Windows 10 1803 或更高版本（在 Windows 11 上开发和测试）。内存管理器使用该版本引入的 NT 内存占位符（placeholder）。
+- Rust 1.85 或更高版本（2024 edition）。
 - 可选，用于测试 fixture：安装了 `ziglang` 包的 Python，以及用于下载 Alpine 软件包的网络访问。
-
-!!! note "未经验证"
-    仓库中没有任何地方声明最低 Windows 和 Rust 版本。上面的取值是根据 API 和 Cargo edition 推断出来的。
 
 ## 从源码构建
 
 Cargo 包名为 `loader`，二进制文件为 `loader.exe`。
 
 ```powershell
+git clone https://github.com/erycson/Elfo
+cd Elfo
 cargo build --release
 ```
 
 构建结果是 `target\release\loader.exe`。可以把它复制到任意位置，或把它所在的文件夹加入 `PATH`。本文档其余部分用 `loader` 指代这个可执行文件。
 
-该 crate 依赖 `flate2`、`iced-x86`、`ruzstd`、`saphyr`、`serde_json`、`tar` 和 `windows-sys`。Cargo 会下载它们。
+该 crate 依赖 `flate2`、`iced-x86`、`ruzstd`、`saphyr`、`saphyr-parser`、`serde_json`、`tar` 和 `windows-sys`。Cargo 会下载它们。
+
+Elfo 以 MIT 许可证发布（见 `LICENSE` 文件）。
 
 ## 测试 fixture
 

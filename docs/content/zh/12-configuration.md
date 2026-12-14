@@ -16,7 +16,7 @@ section: 参考
 | `ELFO_TMPFS` | 以逗号分隔的、保留在 RAM 中的 guest 路径前缀。`/` 表示全部。 | 未设置：全部在磁盘上 |
 | `ELFO_GROWS` | RAM 文件段大小：`kb:N`、`mb:N` 或 `gb:N`，向上取整到 64 KB | `mb:2` |
 | `ELFO_SANDBOX` | `0` 不隔离，`1` 仅 Job Object，其他情况下 `run <image>` 使用 AppContainer 加 Job | 未设置 |
-| `ELFO_LIMIT_MEMORY` | Job Object 的每进程内存限制，单位为字节 | 物理内存的一半 |
+| `ELFO_LIMIT_MEMORY` | 容器的内存限制，单位为字节（见[隔离](isolation.md)） | 物理内存的一半（按进程） |
 | `ELFO_LIMIT_PROCESSES` | Job Object 的最大活动进程数 | 256 |
 | `ELFO_NO_TRAMP` | 如果设置（任意值），禁用 `syscall` 和 `fs:` 访问的跳转 stub | 未设置 |
 | `ELFO_HUB` | `search` 的基础 URL | `https://hub.docker.com` |
@@ -27,7 +27,7 @@ section: 参考
 
 ### Compose 变量
 
-`COMPOSE_FILE`、`COMPOSE_PATH_SEPARATOR`、`COMPOSE_ENV_FILES`、`COMPOSE_DISABLE_ENV_FILE`、`COMPOSE_PROFILES` 和 `COMPOSE_PROJECT_NAME`。参见 [Compose](compose.md)。
+`COMPOSE_FILE`、`COMPOSE_PATH_SEPARATOR`、`COMPOSE_ENV_FILES`、`COMPOSE_DISABLE_ENV_FILE`、`COMPOSE_PROFILES`、`COMPOSE_PROJECT_NAME` 和 `COMPOSE_PARALLEL_LIMIT`。参见 [Compose](compose.md)。
 
 ### 内部变量
 
@@ -45,6 +45,11 @@ section: 参考
 | `ELFO_SERVICE`、`ELFO_PROJECT` | Compose 服务和项目 |
 | `ELFO_SUPERVISED` | 标记在重启 supervisor 之下的运行 |
 | `ELFO_TEE_LOG` | 使前台运行把其输出复制到容器日志 |
+| `ELFO_LIMIT_CPU_RATE`、`ELFO_LIMIT_CPU_WEIGHT`、`ELFO_LIMIT_CPUSET`、`ELFO_OOM_DISABLE` | 来自 manifest 的 CPU 和 OOM 限制 |
+| `ELFO_TEE_ROTATE`、`ELFO_TEE_QUIET` | 日志轮转；输出只写入日志（分离运行的容器） |
+| `ELFO_PIDSLOT`、`ELFO_PIDNS`、`ELFO_IPCNS` | 进程编号以及共享的 PID 和 IPC namespace |
+| `ELFO_HOSTNAME`、`ELFO_PORTS` | 默认主机名；第一个进程选定的端口 |
+| `ELFO_TTY` | 容器带有模拟终端（`-t`） |
 
 所有 `ELFO_*` 变量和 `LOADER_TRACE` 都会从 guest 的环境中移除。
 
@@ -58,7 +63,7 @@ section: 参考
 | --- | --- |
 | 0 到 255 | guest 的退出状态（`exit & 0xff`） |
 | 128 + n | guest 因信号 `n` 而终止 |
-| 137 | 进程在未报告的情况下消失的容器，或被健康检查 supervisor 杀死的容器 |
+| 137 | 进程在未报告的情况下消失的容器，被健康检查 supervisor 杀死的容器，或被 OOM killer 杀死的进程（128 + 9） |
 | 1 | 加载器错误。消息会以 `[loader] <message>` 的形式打印到 stderr。 |
 | 2 | 用法错误 |
 

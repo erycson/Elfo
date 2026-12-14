@@ -9,7 +9,7 @@ Uma imagem do Elfo é um tar OCI ou `docker save`. Esta página cobre como const
 
 ## O store
 
-As imagens ficam em `ELFO_HOME\images` como `<name:tag>.tar`. Nomes sem tag recebem `:latest`. Cada tar tem um arquivo `.name` e um arquivo `.meta` que guarda em cache o ID e o tamanho da imagem, para que a listagem seja rápida.
+As imagens ficam em `ELFO_HOME\images` como `<name:tag>.tar`. Nomes sem tag recebem `:latest`. Cada tar tem um arquivo `.name` e um arquivo `.meta` que guarda em cache o ID e o tamanho da imagem, para que a listagem seja rápida. Executar uma imagem também cria `<name:tag>.flat`, uma cópia com as camadas descompactadas, que os contêineres mapeiam.
 
 ## Construir a partir de um sistema de arquivos raiz
 
@@ -69,7 +69,7 @@ loader run <image> [-f compose.yml] [args...]
 loader run -f compose.yml [args...]
 ```
 
-Um caminho de arquivo existente é usado como está; caso contrário, o nome é procurado no store. O `run` nunca baixa imagens. Se a imagem não define nem `Entrypoint` nem `Cmd` e você não passa argumentos, o comando falha.
+Um caminho de arquivo existente é usado como está; caso contrário, o nome é procurado no store. O `run` sem `-f` e o `create` baixam uma imagem que falta (`--pull missing` por padrão); as formas com `-f` usam apenas o store local. Se a imagem não define nem `Entrypoint` nem `Cmd` e você não passa argumentos, o comando falha.
 
 O `run` lê imagens OCI e `docker save` com várias camadas (incluindo as distroless), aplica whiteouts `.wh.*` e descomprime camadas gzip e zstd.
 
@@ -89,7 +89,7 @@ Os avisos encontrados ao montar o manifesto são impressos como `[loader] warnin
 
 | Comando | Comportamento |
 | --- | --- |
-| `pull NAME[:TAG\|@DIGEST]` | Baixa pelo WinHTTP do Windows (TLS e proxy vêm do Windows). Escolhe o manifesto `linux/amd64` de um índice, verifica o SHA-256 de cada blob e imprime `[loader] downloading <digest>`. Não mostra uma linha de digest no final. |
+| `pull NAME[:TAG\|@DIGEST]` | Baixa pelo WinHTTP do Windows (TLS e proxy vêm do Windows). Escolhe o manifesto `linux/amd64` de um índice, verifica o SHA-256 de cada blob e imprime a saída do Docker, terminando com as linhas `Digest:` e `Status:`. Com `-q`, imprime só a referência. |
 | `push NAME[:TAG]` | Envia para um registry. `-a` envia todas as tags de um repositório. |
 | `load [-i file] [-t name] [-q]` | Carrega um tar. Os nomes vêm de `RepoTags` ou da anotação OCI `ref.name`, ou de `-t`. Sem nenhum nome, falha: "the image carries no name: use load <tar> -t name[:tag]". |
 | `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | Como no Docker |

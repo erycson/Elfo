@@ -68,7 +68,7 @@ loader wait a
 loader rm a
 ```
 
-`run` does not pull images automatically. Use `loader pull` first for images from a registry.
+`run` and `create` pull an image that is missing, as Docker does (`--pull missing` by default; also `always` and `never`). The form `run <image> -f compose.yml` uses only the local store: run `loader pull` first.
 
 ## 4. Bring up a Compose project
 

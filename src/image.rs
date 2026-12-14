@@ -929,6 +929,7 @@ pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
                 guest: v.clone(),
                 host: p.to_string_lossy().into_owned(),
                 only_read: false,
+                nocopy: false,
                 cache: crate::compose::Cache::Direct,
             });
         }
@@ -1205,7 +1206,7 @@ impl Image {
         ] {
             files::seed(name, S_IFLNK | 0o777, 0, 0, &[], Some(target))?;
         }
-        for v in &volumes {
+        for (v, _) in volumes.iter().zip(&m.volumes).filter(|(_, d)| !d.nocopy) {
             self.copy_up(v);
         }
         files::mount_volumes(volumes)

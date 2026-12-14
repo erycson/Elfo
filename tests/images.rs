@@ -460,3 +460,45 @@ fn private_mapping_of_an_image_file() {
         "{text}"
     );
 }
+
+/// As in Docker: `run <image>` without options also leaves a container behind, and a volume
+/// mounted with `nocopy` does not get the image's content.
+#[test]
+fn plain_run_and_nocopy() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (home, ctx) = (folder("home-plain"), folder("ctx-plain"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /data/file\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "plain:1", ctx.to_str().expect("utf8")],
+    );
+    assert_eq!(ok(&home, &["run", "plain:1", "echo", "hi"]), "hi\n");
+    assert_eq!(
+        ok(&home, &["ps", "-a", "--format", "{{.Image}}"]),
+        "plain:1\n"
+    );
+    let ls = |volume: &str| {
+        ok(
+            &home,
+            &["run", "--rm", "-v", volume, "plain:1", "ls", "/data"],
+        )
+    };
+    assert_eq!(ls("copied:/data"), "file\n");
+    assert_eq!(ls("empty:/data:nocopy"), "");
+    let mount = "type=volume,source=empty2,target=/data,volume-nocopy";
+    assert_eq!(
+        ok(
+            &home,
+            &["run", "--rm", "--mount", mount, "plain:1", "ls", "/data"]
+        ),
+        ""
+    );
+}

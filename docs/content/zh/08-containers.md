@@ -35,7 +35,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 
 - 映射到 Compose 键：`-d`、`--name`、`-e/--env`、`--env-file`、`-p/--publish`、`--expose`、`-v/--volume`、`--mount`、`--tmpfs`、`--network/--net`、`--network-alias`、`-h/--hostname`、`--domainname`、`-u/--user`、`-w/--workdir`、`--entrypoint`、`--restart`、`--health-*`、`--no-healthcheck`、`-m/--memory`、`--pids-limit`、`--add-host`、`--dns*`、`-l/--label`、`--label-file`、`--stop-signal`、`--stop-timeout`、`--read-only`、`--privileged`、`--init`。
 - 与 Docker 一样实现或校验(见下文"安全、namespace 与设备选项"):`--cap-add/--cap-drop`、`--security-opt`、`--group-add`、`--sysctl`、`--init`、`--ip/--ip6/--link-local-ip/--mac-address`、`--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime`、`--isolation`、`--device`、`--device-cgroup-rule`、`--gpus`、`--storage-opt`、`--annotation`、`--volume-driver`、`--platform`、`--sig-proxy`。
-- 被静默接受的:`--disable-content-trust`,以及少数带值但被忽略的标志,例如 `--pull`、`--log-driver`、`--log-opt`、`--cidfile`。
+- 接受但无效果:`--disable-content-trust`;`-a`/`--attach` 的值会被忽略。`--pull`(默认 `missing`,另有 `always`、`never`)决定是否先下载镜像,`--cidfile` 把容器 id 写入文件,`--log-driver` 和 `--log-opt` 映射到 `logging`(`max-size`、`max-file`;`none` 不保留日志),`--detach-keys` 会被校验。
 - 未知标志会以 `unknown option: X (see `loader run --help`)` 终止。
 
 `-P` 将镜像暴露的端口发布到主机的空闲端口。`--network` 接受 `none`、`host`、`bridge` 和 `default`，或已存在的用户网络的名称。
@@ -44,7 +44,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 
 ## 停止
 
-`stop` 会在注册表中写入一个 `stopped` 标记，并在容器的控制文件夹中写入一个包含信号编号的控制文件 `elfo-ctl-<id>`。容器中的控制线程每 250 ms 轮询该文件夹，取到该文件后向容器中的每个进程发送信号，第一个进程（init）最后。信号默认为 15，或为容器的 `stop_signal`。在宽限期（默认 10 s，或 `stop_grace` 的值）之后，进程树会被终止。
+`stop` 会在注册表中写入一个 `stopped` 标记，并在容器的控制文件夹中写入一个包含信号编号的控制文件 `elfo-ctl-<id>`。容器中的控制线程在该文件夹发生变化时被唤醒（并且至少每 250 ms 检查一次），取到该文件后向容器中的每个进程发送信号，第一个进程（init）最后。信号默认为 15，或为容器的 `stop_signal`。在宽限期（默认 10 s，或 `stop_grace` 的值）之后，进程树会被终止。
 
 | 命令 | 说明 |
 | --- | --- |
@@ -55,8 +55,8 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 | `pause` / `unpause` | 挂起和恢复整个进程树 |
 | `rename` | 不允许用于正在运行的容器 |
 | `wait` | 每 100 ms 轮询一次并打印退出码 |
-| `logs` | `-f`、`--tail/-n`、`-t`。使用 `-t` 时，时间戳是打印的时间，而不是写入的时间。`--since`、`--until` 和 `--details` 会被接受，但尚不过滤。 |
-| `update` | `--restart`、`-m`、`--memory-swap`、`--memory-reservation`、`--kernel-memory`、`--pids-limit`、`--cpus`、`-c`、`--cpu-period`、`--cpu-quota`、`--cpu-rt-*`、`--cpuset-*`、`--blkio-weight`。运行中的容器立即采用新限制。来自 Compose 文件的容器会失败，并提示 "belongs to a Compose file: edit the file instead"。 |
+| `logs` | `-f`、`--tail/-n`、`-t`、`--since`、`--until`。Elfo 记录每一行的写入时间，`-t` 和时间过滤使用该时间。`--details` 会被接受但没有效果。 |
+| `update` | `--restart`、`-m`、`--memory-swap`、`--memory-reservation`、`--kernel-memory`、`--pids-limit`、`--cpus`、`-c`、`--cpu-period`、`--cpu-quota`、`--cpu-rt-*`、`--cpuset-*`、`--blkio-weight`。运行中的容器立即采用新限制。由 Compose 创建的容器同样适用。 |
 
 ## 控制通道
 
@@ -72,7 +72,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 
 - 与 Docker 一样,`top` 和 `attach` 需要正在运行的容器。可写层保存在容器记录中(`layer.tar` 与 `layer.changes`):容器结束时、运行期间每隔几秒、以及 `stop` 或 `kill` 强制结束之前都会保存。
 - `exec -i` 与 `exec -t` 的行为与 Docker 一致:`-i` 在命令运行期间持续传入 stdin,`-t` 为命令提供模拟终端(`-it` 要求输入是控制台,否则报 `the input device is not a TTY`)。
-- 匿名卷会随其容器一同消失。
+- `rm` 保留匿名卷；`rm -v` 和 `--rm` 删除它们。
 
 ## 安全、namespace 与设备选项
 
@@ -86,7 +86,7 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 | `--sysctl`(`sysctls`) | 只允许 Docker 允许的键(`net.*`、`fs.mqueue.*`、`kernel.msg*`、`kernel.sem`、`kernel.shm*`);其他键报错 `sysctl "X" is not whitelisted`。值显示在 `/proc/sys` 中。除非容器是特权容器,否则写入 `/proc/sys` 会返回 `EROFS`。 |
 | `--init`(`init`) | 程序作为 pid 2 运行在名为 `docker-init` 的 pid 1 之下。`/proc/1` 存在,程序的父进程是 1,`kill 1` 会送达程序。 |
 | `--ip`、`--ip6`、`--link-local-ip`、`--mac-address`(`ipv4_address`、`ipv6_address`、`link_local_ips`、`mac_address`) | 在用户自定义网络上使用固定地址(在默认网络上 `run` 会报错 `user specified IP address is supported on user defined networks only`)。同一网络的其他容器可以访问它,容器能看到带有该 IP 和 MAC 的 `eth0`(`/proc/net`、`/sys/class/net/eth0`),`inspect` 也会显示。未指定 `--mac-address` 时,MAC 为 `02:42:` 加 IP。 |
-| `--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime`、`--isolation` | 使用 Docker 的消息校验(`invalid IPC mode`、`invalid PID mode`、`unknown or invalid runtime name` 等),并由 `inspect` 显示。`--uts host` 使用 Windows 主机名。`pid: host` 以及与 `host` 或其他容器共享 IPC namespace 会给出警告,因为 Windows 进程不是 Linux 进程。 |
+| `--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime`、`--isolation` | 使用 Docker 的消息校验(`invalid IPC mode`、`invalid PID mode`、`unknown or invalid runtime name` 等),并由 `inspect` 显示。`--uts host` 使用 Windows 主机名。`pid: host` 和 `container:x` 在容器之间共享进程 namespace,`ipc` 模式 `shareable`、`host` 和 `container:x` 共享 SysV IPC、POSIX 队列和 `/dev/shm`。 |
 | `--device`、`--device-cgroup-rule` | 接受来宾已有的设备(`/dev/null`、`zero`、`full`、`random`、`urandom`、`tty`、`console`、`ptmx`)。Windows 文件或文件夹会挂载到容器路径。其他设备报错 `error gathering device information while adding custom device`。规则按 Docker 的格式检查。 |
 | `--gpus`、`--storage-opt` | 与 Docker 在不支持的主机上一样报错(`could not select device driver ... with capabilities: [[gpu]]`、`--storage-opt is supported only for overlay over xfs with 'pquota' mount option`)。 |
 | `--annotation`、`--volume-driver`、`--platform` | 注解会被保存并由 `inspect` 显示。只有 `local` 卷驱动。平台必须是 `linux/amd64`。 |
@@ -98,7 +98,7 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 - `--ansi always|never|auto` 和 `--no-ansi` 控制 `up` 与 `logs` 中服务前缀的颜色(每个服务一种颜色,与 Compose 一致)。
 - `--compatibility` 将容器命名为 `<项目>_<服务>_<n>`,与 Compose v1 相同。
 - `--all-resources` 还会创建并列出没有服务使用的网络和卷。
-- `--parallel N` 会被校验。Elfo 按依赖顺序逐个启动服务,因此同时运行的数量不会超过 `N`。
+- `--parallel N`（或 `COMPOSE_PARALLEL_LIMIT`）限制同时拉取的镜像数量；默认不限制。服务仍按依赖顺序逐个启动。
 - `config --no-interpolate` 保持 `${VAR}` 原样;`--no-normalize` 输出合并后但未规范化的文件;`--no-path-resolution` 保留相对路径;`--no-consistency` 跳过对未定义服务、网络和卷的检查;`--resolve-image-digests` 和 `--lock-image-digests` 将每个镜像固定到拉取时记录的 digest(本地构建的镜像会失败,与 Docker 中没有注册表的镜像一样)。
 
 ## 相关命令

@@ -12,7 +12,7 @@ Sobre o loader, o Elfo executa programas como contêineres leves e imita a CLI d
 ## O que o Elfo é
 
 - Um tradutor de syscalls. O código do convidado roda nativamente na CPU; apenas as chamadas de sistema são emuladas.
-- Um simulador do que falta no Windows: `mmap`, `/proc`, `fork`, sinais, permissões Unix, IPC SysV, FIFOs, inotify e mais.
+- Um simulador do que falta no Windows: `mmap`, `/proc`, `fork`, sinais, permissões Unix, pseudoterminais, IPC SysV, FIFOs, inotify e mais.
 - Um runtime de contêineres para uma única máquina Windows. O isolamento usa um AppContainer e um Job Object (veja [Isolamento](isolation.md)).
 - Uma ferramenta de linha de comando no formato do Docker: `loader run`, `loader build`, `loader ps`, `loader compose up` e os demais.
 
@@ -35,10 +35,10 @@ Não é indicado para programas que precisam de recursos reais do kernel: dispos
 
 | Área | O que o Elfo oferece |
 | --- | --- |
-| Execução | ELF x86-64 estático e dinâmico (musl), PIE, interpretadores `PT_INTERP`, `execve`, threads, `fork`/`vfork`/`clone` |
+| Execução | ELF x86-64 estático e dinâmico (musl e glibc), PIE, interpretadores `PT_INTERP`, `execve`, threads, `fork`/`vfork`/`clone` |
 | Memória | `mmap` simulado (privado com copy-on-write, compartilhado com write-back), arquivos em RAM |
 | Arquivos | Disco real por padrão, sistema de arquivos opcional em RAM, `/proc`, `/dev` e `/etc/hosts` virtuais, permissões Unix |
-| Processos | Árvore de processos, sinais, timers, IPC SysV, futexes, pipes, FIFOs, `inotify`, `eventfd`, `timerfd` |
+| Processos | Árvore de processos, sinais, timers, IPC SysV, futexes, pipes, FIFOs, pseudoterminais, `inotify`, `eventfd`, `timerfd` |
 | Rede | Sockets Winsock, portas visíveis ao convidado, endereços virtuais `127.77.0.n`, redes fechadas |
 | Contêineres | Registro, logs, eventos, políticas de reinício, health checks, `exec`, `cp`, `diff`, `commit` |
 | Imagens | Build de Dockerfile, build de rootfs, imagens OCI e `docker save`, pull e push |
@@ -52,7 +52,7 @@ Não é indicado para programas que precisam de recursos reais do kernel: dispos
 | Kernel Linux | Nenhum (syscalls traduzidas) | Kernel real em uma VM leve | Kernel real em uma VM |
 | Sobrecarga de memória | Apenas o processo do loader | Uma VM com memória própria | Uma VM com memória própria |
 | Recursos de kernel (namespaces, cgroups, dispositivos) | Não | Sim | Sim |
-| Limites de recursos | CPU, memória (por processo) e número de processos via Job Object; ulimits, tamanho de `/dev/shm` e taxa de E/S no loader | cgroups | cgroups |
+| Limites de recursos | CPU e número de processos via Job Object; memória, do contêiner inteiro, pelo OOM killer do loader; ulimits, tamanho de `/dev/shm` e taxa de E/S no loader | cgroups | cgroups |
 | Isolamento | AppContainer e Job Object | Fronteira da VM | Fronteira da VM |
 | Cobertura de syscalls | Parcial: o que o Elfo implementa | Completa | Completa |
 | API do Docker Engine | Não | Não por si só | Sim |

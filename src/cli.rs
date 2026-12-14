@@ -89,7 +89,14 @@ fn mount(spec: &str) -> Result<Value, String> {
                     .ok_or("--mount: tmpfs options")?
                     .insert(key.to_string(), json!(v));
             }
-            "volume-subpath" | "bind-propagation" | "volume-nocopy" => {}
+            "volume-nocopy" => {
+                m.entry("volume")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or("--mount: volume options")?
+                    .insert("nocopy".into(), json!(v != "false"));
+            }
+            "volume-subpath" | "bind-propagation" => {}
             other => return Err(format!("--mount: unsupported option: {other}")),
         }
     }

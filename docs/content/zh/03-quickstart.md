@@ -68,7 +68,7 @@ loader wait a
 loader rm a
 ```
 
-`run` 不会自动拉取镜像。对于来自 registry 的镜像，请先使用 `loader pull`。
+`run` 和 `create` 会像 Docker 那样拉取缺失的镜像（默认 `--pull missing`，另有 `always` 和 `never`）。`run <image> -f compose.yml` 这种形式只使用本地存储：请先执行 `loader pull`。
 
 ## 4. 启动 Compose 项目
 
