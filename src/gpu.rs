@@ -6,7 +6,9 @@
 //! sides, and mapped memory of the card is already in the program's address space. A sandboxed
 //! container needs the `lpacMedia` capability for the driver of the card to load.
 
+pub mod dxg;
 mod nvidia;
+mod wsl;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -287,7 +289,11 @@ pub fn install() -> Result<(), String> {
         "/usr/share/vulkan",
         "/usr/share/vulkan/icd.d",
     ])?;
-    nvidia::install()?;
+    if wsl::install()? {
+        dxg::preload();
+    } else {
+        nvidia::install()?;
+    }
     crate::files::seed_mapped(DRIVER_PATH, 0o100755, 0, 0, DRIVER)?;
     crate::files::seed(MANIFEST_PATH, 0o100644, 0, 0, MANIFEST.as_bytes(), None)
 }

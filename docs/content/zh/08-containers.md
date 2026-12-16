@@ -152,9 +152,10 @@ elfo run --gui --gpus all my-image vkcube
 - Vulkan：Elfo 在容器中加入一个驱动(`/usr/share/vulkan/icd.d/elfo.json`)，把每个调用交给 Windows 的 Vulkan。镜像需要 Vulkan 加载器(Alpine 上为 `vulkan-loader`，Debian 上为 `libvulkan1`)。使用 `--gui` 时，程序可呈现到 Wayland 和 X11 窗口。
 - OpenGL 与 OpenGL ES：由 Mesa 经 Vulkan(Zink)绘制。当镜像带有 Vulkan 加载器且 `GALLIUM_DRIVER`、`MESA_LOADER_DRIVER_OVERRIDE`、`LIBGL_ALWAYS_SOFTWARE` 均未设置时，Elfo 设置 `GALLIUM_DRIVER=zink`。Mesa 的安装方式与不使用显卡时相同。
 - 每个完成的帧都要复制回内存再交给合成器，因此很大的窗口比在 Linux 上开销更高。
-- 使用 NVIDIA 显卡时，与 NVIDIA container toolkit 一样提供 CUDA、NVML 和 `nvidia-smi`：`libcuda.so.1` 和 `libnvidia-ml.so.1` 把每个调用交给 Windows 的 `nvcuda.dll` 和 `nvml.dll`，`nvidia-smi` 运行 Windows 的那一个。使用驱动 API 的程序无需在 Windows 上安装 CUDA 即可运行。使用 NVIDIA 运行时库(`libcudart`，因此也包括 PyTorch)的程序目前还用不了显卡：该库会对驱动做完整性校验，转发库无法通过，程序得到 `Error 103: integrity checks failed`。与在容器中一样，不列出任何 Windows 进程，改变显卡设置的选项以 `Insufficient Permissions` 被拒绝。不会出现 `/dev/dri` 或 `/dev/nvidia*` 节点。启动过 CUDA 的进程经 `fork` 产生的子进程得到 `CUDA_ERROR_NOT_INITIALIZED`，与 Linux 相同。
-- 已经使用过显卡、之后又 `fork` 子进程的程序(例如启动所运行游戏的编辑器)，其子进程没有显卡：它们用处理器绘制 OpenGL，也看不到 Vulkan 显卡。Windows 的驱动无法带进 `fork` 出的进程。
-- 已在 NVIDIA RTX 3090 上测试(Debian 上的 `nvidia-smi`、CUDA 内核与回调，Alpine 的 `vulkaninfo`、Wayland、XCB 和 Xlib 上的 `vkcube`、`glxgears` 和 `es2gears`)。
+- 使用 NVIDIA 显卡时，与 Docker 加 NVIDIA container toolkit 一样提供 CUDA、NVML 和 `nvidia-smi`。在带 glibc 的镜像(Debian、Ubuntu)中，且 Windows 装有 WSL 时，容器得到与 WSL2 上的 Docker 相同的内容：`/dev/dxg`(Elfo 把其调用交给 Windows 的图形内核)，以及 NVIDIA 与 Microsoft 的 Linux 库(`libcuda`、`libnvidia-ml`、`libdxcore`、`nvidia-smi`)，这些库在容器启动时从本机读取，从不复制。使用驱动 API、NVIDIA 运行时库(`libcudart`)或 PyTorch 的程序都能在显卡上运行。与 WSL2 一样，没有 `/dev/dri` 或 `/dev/nvidia*` 节点。
+- 在不带 glibc 的镜像(Alpine)中，或 Windows 未装 WSL 时，Elfo 的 `libcuda.so.1` 和 `libnvidia-ml.so.1` 把每个调用交给 Windows 的 `nvcuda.dll` 和 `nvml.dll`，`nvidia-smi` 运行 Windows 的那一个。这种方式只支持驱动 API 和 NVML：`libcudart` 会对驱动做完整性校验，转发库无法通过(`Error 103: integrity checks failed`)。不列出任何 Windows 进程，改变显卡设置的选项以 `Insufficient Permissions` 被拒绝。
+- 使用过显卡的进程经 `fork` 产生的子进程没有显卡：在 CUDA 中得到 `CUDA_ERROR_NOT_INITIALIZED`，与 Linux 相同。该子进程随后执行的程序可经 `/dev/dxg` 使用 CUDA，但没有 Vulkan：它用处理器绘制 OpenGL，看不到 Vulkan 显卡(例如启动所运行游戏的编辑器)，经转发库也用不了 CUDA。Windows 的图形驱动留在 `fork` 出的进程内存中，却没有了它的线程和连接，无法在那里重新启动。
+- 已在 NVIDIA RTX 3090 上测试(`nvidia-smi`、`libcudart` 11 和 12、Debian 上的 PyTorch 2.15 训练、CUDA 内核与回调，Alpine 的 `vulkaninfo`、Wayland、XCB 和 Xlib 上的 `vkcube`、`glxgears` 和 `es2gears`)。
 
 ## 声音
 

@@ -84,6 +84,8 @@ pub enum Dev {
     Zero,
     Full,
     Random,
+    /// `/dev/dxg`, in a container with the card of a host that has its Linux libraries.
+    Dxg,
 }
 
 const DEVICES: &[(&str, Dev, u64)] = &[
@@ -92,7 +94,15 @@ const DEVICES: &[(&str, Dev, u64)] = &[
     ("random", Dev::Random, 0x108),
     ("urandom", Dev::Random, 0x109),
     ("zero", Dev::Zero, 0x105),
+    ("dxg", Dev::Dxg, 10 << 8 | 125),
 ];
+
+/// The devices this container has.
+fn devices() -> impl Iterator<Item = &'static (&'static str, Dev, u64)> {
+    DEVICES
+        .iter()
+        .filter(|d| d.1 != Dev::Dxg || crate::limits::get("dxg").is_some())
+}
 
 pub enum Fd {
     /// End of an anonymous NT pipe. `without_wait` (O_NONBLOCK) is shared by duplicates.
@@ -967,7 +977,7 @@ fn dev_stat(guest: &str) -> Option<Stat> {
         _ if crate::input::device(guest).is_some() => input_rdev(crate::input::device(guest)?),
         // Without a terminal it is there, but opening it answers ENXIO.
         "tty" => 5 << 8,
-        _ => DEVICES.iter().find(|d| d.0 == name)?.2,
+        _ => devices().find(|d| d.0 == name)?.2,
     };
     let mut s = Stat::simple(S_IFCHR | 0o666, 0, ident(Path::new(guest)));
     s.rdev = rdev;
@@ -1023,7 +1033,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
         }
         let mut entries = points();
         let mut names: BTreeMap<String, u8> =
-            DEVICES.iter().map(|d| (d.0.to_string(), DT_CHR)).collect();
+            devices().map(|d| (d.0.to_string(), DT_CHR)).collect();
         names.insert("tty".to_string(), DT_CHR);
         names.insert("ptmx".to_string(), DT_CHR);
         names.insert("pts".to_string(), DT_DIR);
@@ -1058,7 +1068,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             "tty" => return Some(-ENXIO),
             _ => {}
         }
-        let &(_, dev, _) = DEVICES.iter().find(|d| d.0 == name)?;
+        let &(_, dev, _) = devices().find(|d| d.0 == name)?;
         if flags & O_DIRECTORY != 0 {
             return Some(-ENOTDIR);
         }
@@ -1068,6 +1078,10 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
         }
     };
     Some(with(|t| install(&mut t.fds, input)))
+}
+
+pub fn is_dxg(fd: u64) -> bool {
+    with_fd(fd, |e| matches!(e, Fd::Dev { dev: Dev::Dxg, .. })).unwrap_or(false)
 }
 
 /// true if `fd` is /dev/zero (its mmap is anonymous memory).
@@ -2106,6 +2120,8 @@ fn read_device(dev: Dev, buf: &mut [u8]) -> usize {
         Dev::Null => return 0,
         Dev::Zero | Dev::Full => buf.fill(0),
         Dev::Random => crate::sys::random(buf),
+        // Only ioctls.
+        Dev::Dxg => return 0,
     }
     buf.len()
 }

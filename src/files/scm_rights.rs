@@ -331,7 +331,7 @@ const MEM: u64 = 11;
 const DEV: u64 = 12;
 const PTY: u64 = 13;
 
-const DEVS: [Dev; 4] = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random];
+const DEVS: [Dev; 5] = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random, Dev::Dxg];
 
 fn write(e: &Fd, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(), i64> {
     let mut handle = |s: &mut Output, copies: &mut Vector, h: HANDLE| {
