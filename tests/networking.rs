@@ -342,9 +342,15 @@ fn containers_reach_the_machine() {
         });
         port
     };
-    let every = serve("0.0.0.0", 0);
-    for ip in ["0.0.0.0", "::"] {
-        let udp = UdpSocket::bind((ip, every)).expect("bind");
+    // Windows keeps ranges of ports from one protocol only: take a port that UDP has as well.
+    let (every, udps) = (0..50)
+        .find_map(|_| {
+            let port = serve("0.0.0.0", 0);
+            let bound = ["0.0.0.0", "::"].map(|ip| UdpSocket::bind((ip, port)).ok());
+            Some((port, bound.into_iter().collect::<Option<Vec<_>>>()?))
+        })
+        .expect("a port free for TCP and UDP");
+    for udp in udps {
         std::thread::spawn(move || {
             let mut buf = [0; 100];
             while let Ok((n, from)) = udp.recv_from(&mut buf) {

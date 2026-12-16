@@ -1,0 +1,96 @@
+# Changelog
+
+All notable changes to this project are written here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - 2026-12-16
+
+This release closes the gaps with Docker that were listed in the compatibility pages, and adds
+sound, game controllers, the graphics card and a much larger GUI.
+
+### Upgrade notes
+
+- `elfo build -o <path>` with a plain path now writes a folder, as `docker buildx` does. Use
+  `-o type=docker,dest=file.tar` for a tar archive.
+- A Dockerfile with `# syntax=docker/dockerfile:...` now runs that frontend image, which is
+  downloaded once. Before, the built-in builder was used and no download was needed.
+- `--privileged` now also gives the graphics card, the sound devices (the microphone included)
+  and the game controllers.
+- `amixer sset` in a container with a sound card changes the volume of Windows.
+- `--gpus` with a driver that is not there is now refused, as Docker refuses it.
+
+### Added
+
+- **API and CLI:** the Docker Engine API (`elfo api`) and `use_api_socket`; a BuildKit service,
+  so `docker build`, `docker buildx` and `docker compose build` work with their defaults;
+  renaming of running containers; untagged (`<none>`) images.
+- **Build:** a build cache that can live in a folder, a registry, an image, S3, Azure Blob or
+  GitHub Actions; SSH agent forwarding and key files; provenance and SBOM attestations;
+  `# syntax=` frontends; `--check` and `--call`; entitlements; `RUN --device`;
+  `oci-layout://` contexts; `buildx du`, `prune` and `history`.
+- **Compose:** provider services and models; `uid`, `gid` and `mode` of secrets and configs;
+  `delay` and `window` of the restart policy; services start and stop in parallel.
+- **Networks:** addresses from the configured subnets, IPv6, the embedded DNS server over UDP and
+  TCP, `macvlan`, `ipvlan`, `host`, `none` and `overlay` drivers, SCTP, `ping` and `ping6`,
+  access to programs of the host, and socket tables for `ss` and `netstat`.
+- **Logging:** the `syslog`, `gelf`, `fluentd`, `splunk` and `awslogs` drivers.
+- **Volumes and storage:** `tmpfs`, `bind`, `cifs` and NFS volumes (NFS through a client of
+  Elfo's own); volumes shared between running containers, with FIFOs, UNIX sockets, `inotify`
+  and descriptor passing; `inotify` events for changes made by Windows programs, so file
+  watchers reload.
+- **Resources:** memory limits enforced with kernel working set limits; block I/O weights;
+  CDI devices.
+- **Sound:** a PulseAudio server that plays and records through Windows, with modules, D-Bus,
+  LADSPA and echo cancellation; ALSA devices (`--device /dev/snd`), with sequencer and MIDI.
+- **Game controllers:** `--device /dev/input` with XInput and HID pads, hotplug, rumble, force
+  feedback, and the motion sensors, touchpad, lights and battery of PlayStation and Switch pads.
+- **Graphics card:** `--gpus` and `/dev/dri` give Vulkan and OpenGL; on NVIDIA cards also CUDA,
+  NVML and `nvidia-smi` (glibc images with WSL installed get `/dev/dxg`, so PyTorch works).
+- **GUI:** drag and drop between programs and with Windows, copy and paste of images, mouse
+  capture for games, scaling, and the X SHAPE, XFIXES, RandR and GLX extensions.
+
+### Fixed
+
+- `rm` on a single file mounted with `-v` deleted the file on Windows; it now fails with
+  `EBUSY`, as on Linux.
+- `apt-get` on Debian and Ubuntu images stopped with "stack smashing detected".
+- Programs that shrink and grow their heap could find old data in it, and `mmap` failed after
+  8 GiB.
+- Layers larger than 4 GiB had a wrong digest.
+- Several hangs after `fork`, in sockets, signals and threads.
+- Parallel builds or versions of Elfo could remove each other's loader copy.
+- Datagram sockets now keep their replies apart for each destination.
+
+### Still different from Docker
+
+The compatibility page of the documentation has the full list. The largest items: the build
+cache cannot be exchanged with BuildKit's; `macvlan` and `ipvlan` cannot reach the physical
+network without administrator rights; NFS `sec=krb5` is not supported; a program that fills new
+memory with zeros can slip past the memory limit.
+
+## [0.1.2] - 2026-12-15
+
+### Added
+
+- The help of each command and subcommand lists and describes its options.
+
+### Fixed
+
+- Hangs after `fork` while threads of the loader held locks.
+
+## [0.1.1] - 2026-12-14
+
+### Added
+
+- `--help`, `--version` and the usage of each command, as Docker has.
+
+## [0.1.0] - 2026-12-14
+
+First release: Linux x86-64 binaries and Docker images run on Windows without a virtual machine,
+with a Docker and Compose compatible command line and a GUI for Wayland and X11 programs.
+
+[0.2.0]: https://github.com/erycson/Elfo/compare/v0.1.2...v0.2.0
+[0.1.2]: https://github.com/erycson/Elfo/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/erycson/Elfo/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/erycson/Elfo/releases/tag/v0.1.0
