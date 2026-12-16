@@ -2038,6 +2038,13 @@ fn registry(i: &signals::Info, r: &mut [u8]) {
 }
 
 /// read(fd, buf, n).
+/// The I/O limits of what was read from the disk.
+fn disk_read(n: usize) {
+    if n > 0 {
+        crate::limits::throttle(n as u64, false);
+    }
+}
+
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     let r = read_fd(fd, buf);
     if r > 0 {
@@ -2081,7 +2088,13 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
             ..
         } => match cache_drain(name) {
             Err(e) => e,
-            Ok(()) => f.read(buf).map_or_else(|e| io_errno(&e), |n| n as i64),
+            Ok(()) => f.read(buf).map_or_else(
+                |e| io_errno(&e),
+                |n| {
+                    disk_read(n);
+                    n as i64
+                },
+            ),
         },
         Fd::Mem { data, pos, .. } => {
             let n = buf.len().min(data.len().saturating_sub(*pos));
@@ -2093,8 +2106,15 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
             node,
             pos,
             readable: true,
+            name,
             ..
-        } => ram_read(node, pos, buf),
+        } => {
+            let n = ram_read(node, pos, buf);
+            if sized_tmpfs(name).is_none() {
+                disk_read(n.max(0) as usize);
+            }
+            n
+        }
         Fd::Dev { dev, .. } => read_device(*dev, buf) as i64,
         Fd::Dir { .. } => -EISDIR,
         _ => -EBADF,
@@ -2202,7 +2222,7 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
             if *append {
                 *p = node.size();
             }
-            crate::limits::throttle(data.len() as u64);
+            crate::limits::throttle(data.len() as u64, true);
             let n = match node.write_at(*p, data) {
                 Ok(n) => n,
                 Err(e) => return e,
@@ -2280,7 +2300,7 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
             writable: true,
             ..
         } => {
-            crate::limits::throttle(data.len() as u64);
+            crate::limits::throttle(data.len() as u64, true);
             node.write_at(off, data)
         }
         Fd::Dev { dev, .. } => write_device(*dev, data.len()),
@@ -2626,7 +2646,7 @@ fn disk_gate(f: &mut File, append: bool, off: Option<u64>, len: usize) -> Result
             return Err(-EFBIG);
         }
     }
-    crate::limits::throttle(len as u64);
+    crate::limits::throttle(len as u64, true);
     Ok(())
 }
 
@@ -3126,13 +3146,21 @@ fn pread_fd(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
             let before = f.stream_position().map_err(|e| io_errno(&e))?;
             let n = f.seek_read(buf, off).map_err(|e| io_errno(&e))?;
             f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
+            disk_read(n);
             Ok(n)
         }
         Fd::Ram {
             node,
             readable: true,
+            name,
             ..
-        } => Ok(node.read_at(off, buf)),
+        } => {
+            let n = node.read_at(off, buf);
+            if sized_tmpfs(name).is_none() {
+                disk_read(n);
+            }
+            Ok(n)
+        }
         Fd::Dev { dev, .. } => Ok(read_device(*dev, buf)),
         Fd::Mem { data, .. } => {
             let start = (off as usize).min(data.len());

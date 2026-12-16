@@ -14,10 +14,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_COMMIT, MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
-    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET,
-    MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-    SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery, VirtualUnlock,
+    CreateFileMappingW, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE, MEM_PRESERVE_PLACEHOLDER,
+    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET,
+    MEMORY_BASIC_INFORMATION, MemExtendedParameterNumaNode, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect,
+    VirtualQuery, VirtualUnlock,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE,
@@ -557,7 +558,19 @@ pub fn isolate(addr: u64, len: u64) -> Result<(), i64> {
 pub fn allocate_private(addr: u64, len: u64) -> Result<(), i64> {
     let mut base = addr as *mut c_void;
     let mut size = len as usize;
-    // SAFETY: `addr` is a placeholder of exactly `len` bytes.
+    // `cpuset_mems` on a machine with several memory nodes: the pages come from these.
+    let node = crate::limits::memory_node();
+    let mut preferred = node.map(|n| {
+        // SAFETY: plain data.
+        let mut p: MEM_EXTENDED_PARAMETER = unsafe { std::mem::zeroed() };
+        p.Anonymous1._bitfield = MemExtendedParameterNumaNode as u64;
+        p.Anonymous2.ULong = n;
+        p
+    });
+    let (parameters, count) = preferred
+        .as_mut()
+        .map_or((null_mut(), 0), |p| (std::ptr::from_mut(p), 1));
+    // SAFETY: `addr` is a placeholder of exactly `len` bytes; `parameters` holds `count`.
     let st = unsafe {
         NtAllocateVirtualMemoryEx(
             CURRENT_PROCESS,
@@ -565,8 +578,8 @@ pub fn allocate_private(addr: u64, len: u64) -> Result<(), i64> {
             &mut size,
             MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
             PAGE_NOACCESS,
-            null_mut(),
-            0,
+            parameters.cast(),
+            count,
         )
     };
     check(st)

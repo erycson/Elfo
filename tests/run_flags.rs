@@ -1059,3 +1059,59 @@ fn volume_driver_types() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `--blkio-weight` shares the disk between containers in proportion, and the entry of the disk
+/// in `--blkio-weight-device` replaces it.
+#[test]
+fn block_io_weights_are_proportions() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-blkio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx, volume) = (root.join("home"), root.join("ctx"), root.join("volume"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::create_dir_all(&volume).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    std::fs::write(
+        volume.join("run.sh"),
+        "B=/bin/busybox\n$B dd if=/dev/zero of=/v/f$1 bs=1M count=32 2>/dev/null\n\
+         end=$(($($B date +%s)+6)); n=0\n\
+         while [ $($B date +%s) -lt $end ]; do $B dd if=/v/f$1 of=/dev/null bs=64k 2>/dev/null; n=$((n+1)); done\n\
+         echo $n\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let mount = format!("{}:/v", volume.display());
+    let passes = |name: &str, flags: &[&str]| -> u64 {
+        let mut args = vec!["run", "--rm", "-v", &mount];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["bb:1", "/bin/sh", "/v/run.sh", name]);
+        ok(&home, &args).trim().parse().expect("passes")
+    };
+    let (light, heavy) = std::thread::scope(|s| {
+        let light = s.spawn(|| passes("light", &["--blkio-weight", "100"]));
+        let heavy = s.spawn(|| {
+            passes(
+                "heavy",
+                &[
+                    "--blkio-weight",
+                    "10",
+                    "--blkio-weight-device",
+                    "/dev/sda:800",
+                ],
+            )
+        });
+        (light.join().expect("light"), heavy.join().expect("heavy"))
+    });
+    // Eight to one while both run; they do not start at the same instant.
+    assert!(heavy > light * 3, "light {light}, heavy {heavy}");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -10,8 +10,8 @@
 //!   Windows forgets a trimmed page of zeros. Above the bound the OOM killer ends the process with
 //!   the highest badness with SIGKILL (`--oom-kill-disable` suspends it instead, until the limit
 //!   is raised).
-//! * `--memory-reservation` is a hard working set minimum, `mem_swappiness` the memory priority
-//!   of the pages and the block I/O weight the I/O priority of the processes.
+//! * `--memory-reservation` is a hard working set minimum and `mem_swappiness` the memory priority
+//!   of the pages. Block I/O weights are shared out by the processes themselves (`blkio`).
 
 use crate::charge::{Account, EVENTS, FREE};
 use std::collections::BTreeMap;
@@ -49,7 +49,6 @@ use windows_sys::Win32::System::Threading::{
 unsafe extern "system" {
     fn NtSuspendProcess(process: HANDLE) -> i32;
     fn NtResumeProcess(process: HANDLE) -> i32;
-    fn NtSetInformationProcess(process: HANDLE, class: u32, info: *const c_void, len: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -61,7 +60,6 @@ const HARDWS_MIN_ENABLE: u32 = 1;
 const HARDWS_MIN_DISABLE: u32 = 2;
 const HARDWS_MAX_ENABLE: u32 = 4;
 const HARDWS_MAX_DISABLE: u32 = 8;
-const PROCESS_IO_PRIORITY: u32 = 33;
 const MSG_EXIT_PROCESS: u32 = 7;
 const MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
 const PAGE: usize = 4096;
@@ -89,8 +87,6 @@ pub struct Cgroup {
     pub total: Option<usize>,
     pub reservation: usize,
     pub swappiness: Option<u8>,
-    /// Block I/O weight (10 to 1000).
-    pub weight: Option<u16>,
     pub no_kill: bool,
     pub oom_score_adj: i64,
 }
@@ -108,11 +104,6 @@ impl Cgroup {
             // Docker's default: as much swap as memory.
             _ => Some(memory.saturating_mul(2)),
         };
-        let weight = positive("blkio_weight").or_else(|| {
-            kv.get("blkio_weight_device")?
-                .split(';')
-                .find_map(|d| d.rsplit_once(':')?.1.parse().ok())
-        });
         Cgroup {
             memory,
             total,
@@ -120,7 +111,6 @@ impl Cgroup {
             swappiness: num("swappiness")
                 .filter(|s| (0..=100).contains(s))
                 .map(|s| s as u8),
-            weight: weight.map(|w| w.min(1000) as u16),
             no_kill: kv.get("oom_kill_disable").is_some_and(|v| v == "true"),
             oom_score_adj: num("oom_score_adj").unwrap_or(0),
         }
@@ -128,24 +118,12 @@ impl Cgroup {
 
     /// Nothing for the monitor to do.
     fn idle(&self) -> bool {
-        self.memory == 0
-            && self.reservation == 0
-            && self.swappiness.is_none()
-            && self.weight.is_none()
+        self.memory == 0 && self.reservation == 0 && self.swappiness.is_none()
     }
 
     /// The memory priority of the pages: the more swappiness, the sooner they are paged out.
     fn memory_priority(&self) -> Option<u32> {
         self.swappiness.map(|s| 5 - u32::from(s) * 4 / 100)
-    }
-
-    /// The I/O priority hint of the weight (Docker's default weight is 500).
-    fn io_priority(&self) -> Option<u32> {
-        self.weight.map(|w| match w {
-            0..100 => 0,
-            100..500 => 1,
-            _ => 2,
-        })
     }
 }
 
@@ -498,10 +476,6 @@ impl Monitor {
             unsafe {
                 SetProcessInformation(h, ProcessMemoryPriority, (&raw const m).cast(), 4);
             }
-        }
-        if let Some(io) = self.group.io_priority() {
-            // SAFETY: the I/O priority is one u32.
-            unsafe { NtSetInformationProcess(h, PROCESS_IO_PRIORITY, (&raw const io).cast(), 4) };
         }
     }
 
@@ -936,11 +910,11 @@ mod tests {
     }
 
     #[test]
-    fn hints_of_swappiness_and_weight() {
-        let g = group(&[("swappiness", "0"), ("blkio_weight", "10")]);
-        assert_eq!((g.memory_priority(), g.io_priority()), (Some(5), Some(0)));
-        let g = group(&[("swappiness", "100"), ("blkio_weight", "900")]);
-        assert_eq!((g.memory_priority(), g.io_priority()), (Some(1), Some(2)));
+    fn hints_of_swappiness() {
+        let g = group(&[("swappiness", "0")]);
+        assert_eq!(g.memory_priority(), Some(5));
+        let g = group(&[("swappiness", "100")]);
+        assert_eq!(g.memory_priority(), Some(1));
         assert!(group(&[]).idle());
     }
 }

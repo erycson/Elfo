@@ -63,8 +63,10 @@ Um arquivo ou pasta **movido** para dentro de um volume mantém as permissões q
 | `cpu_shares` | Peso de CPU no Job |
 | `cpuset`, `cpu_count` | Afinidade de CPU no Job |
 | `ulimits`, `shm_size`, taxas de `blkio_config` | Aplicados pelo loader: arquivos abertos, tamanho de arquivo, processos, tamanho de `/dev/shm`, taxa de E/S |
-| `mem_reservation`, `mem_swappiness`, peso de `blkio_config` | A reserva é um mínimo rígido de working set; o swappiness define a prioridade de memória das páginas; o peso escolhe uma das classes de prioridade de E/S do Windows (abaixo de 100, abaixo de 500, o resto) |
-| `cpu_rt_*`, `cpuset_mems`, pesos por dispositivo de `blkio_config` | Validados como no Docker e visíveis ao convidado; o Windows não impõe nada |
+| `mem_reservation`, `mem_swappiness` | A reserva é um mínimo rígido de working set; o swappiness define a prioridade de memória das páginas |
+| Peso e peso por dispositivo de `blkio_config`, `--blkio-weight`, `--blkio-weight-device` | Contêineres que fazem E/S de disco ao mesmo tempo o dividem na proporção dos pesos (100 sem peso), escalonados pelo loader. Eles enxergam um único disco, então a entrada por dispositivo dele substitui o peso |
+| `cpuset_mems` | A memória anônima é alocada nesses nós NUMA; um nó que a máquina não tem é recusado |
+| `cpu_rt_*` | Descartados com um aviso, como o Docker faz num host com cgroup v2 |
 | `oom_kill_disable`, `oom_score_adj` | `oom_kill_disable` suspende em vez de matar; `oom_score_adj` aparece em `/proc` e pesa na escolha do processo a matar (-1000 nunca é escolhido) |
 | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` | Simulados pelo loader (veja [Contêineres](containers.md)); nunca afrouxam o AppContainer |
 | `pid`, `ipc` | `pid: host` e `container:x` compartilham o namespace de PIDs (`/proc`, sinais); `ipc: shareable`, `host` e `container:x` compartilham IPC SysV, filas POSIX e `/dev/shm` |

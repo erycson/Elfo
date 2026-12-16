@@ -1258,8 +1258,9 @@ fn resources_json(file: Option<&str>) -> serde_json::Value {
         "CpuQuota": cpus.2,
         "CpusetCpus": m.cpuset.map(crate::compose::mask_text).unwrap_or_default(),
         "CpusetMems": l.get("cpuset_mems").unwrap_or(""),
-        "CpuRealtimePeriod": n("rt_period"),
-        "CpuRealtimeRuntime": n("rt_runtime"),
+        // Discarded, as on a cgroup v2 host.
+        "CpuRealtimePeriod": 0,
+        "CpuRealtimeRuntime": 0,
         "ShmSize": l.num("shm").unwrap_or(64 << 20),
         "Ulimits": ulimits,
         "BlkioWeight": n("blkio_weight"),

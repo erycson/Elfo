@@ -7,6 +7,7 @@ mod alu;
 mod api;
 mod audio;
 mod bell;
+mod blkio;
 mod build_cache;
 mod builder;
 mod bulk;

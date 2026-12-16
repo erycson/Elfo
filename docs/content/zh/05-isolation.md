@@ -63,8 +63,10 @@ guest 自己打开其卷中的文件，速度与原生 Windows 程序相同。�
 | `cpu_shares` | Job 的 CPU 权重 |
 | `cpuset`、`cpu_count` | Job 的 CPU 亲和性 |
 | `ulimits`、`shm_size`、`blkio_config` 速率 | 由加载器执行：打开文件数、文件大小、进程数、`/dev/shm` 大小、I/O 速率 |
-| `mem_reservation`、`mem_swappiness`、`blkio_config` 权重 | 预留值是工作集的硬性下限；swappiness 设置页面的内存优先级；权重从 Windows 的 I/O 优先级类别中选一个（低于 100、低于 500、其余） |
-| `cpu_rt_*`、`cpuset_mems`、`blkio_config` 按设备权重 | 像 Docker 一样校验，guest 可见；Windows 不做强制 |
+| `mem_reservation`、`mem_swappiness` | 预留值是工作集的硬性下限；swappiness 设置页面的内存优先级 |
+| `blkio_config` 权重与按设备权重、`--blkio-weight`、`--blkio-weight-device` | 同时做磁盘 I/O 的容器按权重比例分享磁盘（未设置时为 100），由加载器调度。容器只看到一块磁盘，因此该磁盘的按设备条目会取代权重 |
+| `cpuset_mems` | 匿名内存分配在这些 NUMA 节点上；机器没有的节点会被拒绝 |
+| `cpu_rt_*` | 丢弃并给出警告，与 Docker 在 cgroup v2 主机上一致 |
 | `oom_kill_disable`、`oom_score_adj` | `oom_kill_disable` 改为挂起而不是杀死；`oom_score_adj` 在 `/proc` 中可见，并影响选择杀死哪个进程（-1000 永远不会被选中） |
 | `privileged`、`cap_add`、`cap_drop`、`security_opt`、`group_add`、`sysctls` | 由加载器模拟（见[容器](containers.md)）；绝不会放宽 AppContainer |
 | `pid`、`ipc` | `pid: host` 和 `container:x` 共享 PID namespace（`/proc`、信号）；`ipc: shareable`、`host` 和 `container:x` 共享 SysV IPC、POSIX 队列和 `/dev/shm` |

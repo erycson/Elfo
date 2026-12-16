@@ -19,7 +19,7 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 ## 同样与 Docker 一致
 
 - `-P` 发布镜像暴露的端口，UDP 端口和 `host_ip` 也会生效。
-- 内存、CPU、pids、ulimits、共享内存和 I/O 速率限制都会生效，`update` 可以在容器运行时修改它们。内存限制是整个容器的 cgroup，由 Windows 内核维持，带有 swap（`--memory-swap`）、OOM killer 和 `--oom-kill-disable`。`mem_reservation`、`mem_swappiness` 和块 I/O 权重分别作为工作集下限、内存优先级和 I/O 优先级类别生效（见[隔离](isolation.md)）。
+- 内存、CPU、pids、ulimits、共享内存和 I/O 速率限制都会生效，`update` 可以在容器运行时修改它们。内存限制是整个容器的 cgroup，由 Windows 内核维持，带有 swap（`--memory-swap`）、OOM killer 和 `--oom-kill-disable`。`mem_reservation` 和 `mem_swappiness` 分别作为工作集下限和内存优先级生效，块 I/O 权重是容器之间的比例（见[隔离](isolation.md)）。
 - capability、组、sysctl、`init`、固定 IP 与 MAC、namespace 模式、设备和 `--sig-proxy`:见[容器](containers.md)。
 - `--ansi`、`--compatibility`、`--all-resources`、`--parallel` 和 `config --no-*` 标志按[容器](containers.md)中的说明工作。
 - GPU 设备预留(`deploy.resources.reservations.devices`、`gpus`)会把显卡交给容器(见[显卡](containers.md#显卡))；`credential_spec` 会被拒绝，与 Docker 运行 Linux 容器时相同。bind 的 `propagation`、`selinux` 和 `recursive` 不改变任何东西，与没有 SELinux 和子挂载的主机一样。
@@ -28,7 +28,6 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 
 - Docker API（`elfo api`）没有 BuildKit 服务：`docker build` 需要 `DOCKER_BUILDKIT=0`。对运行中的容器执行 `docker rename` 会被拒绝。
 - 内存加 swap 会计入有内容的页面和每次 `read` 写入的数据。程序用自身指令清零的页面（对新内存做 `memset`），如果在 loader 查看之前就被 Windows 换出，会被系统直接回收，因而不计入。
-- 块 I/O 权重是优先级类别，而不是比例。
 - `type: tmpfs` 卷不在同时运行的容器之间共享，并且不支持 `type: nfs` 卷：Windows 只以需要管理员的可选功能提供 NFS 客户端。
 - 容器的 IPv6 地址（`--ip6`、`ipv6_address`）会显示，但不做路由。
 - 构建不转发 SSH agent，不生成证明（attestation），缓存只保存在文件夹中，而不是 registry 中。

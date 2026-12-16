@@ -63,8 +63,10 @@ A file or folder **moved** into a volume keeps the permissions it had before. Wh
 | `cpu_shares` | Job CPU weight |
 | `cpuset`, `cpu_count` | Job CPU affinity |
 | `ulimits`, `shm_size`, `blkio_config` rates | Enforced by the loader: open files, file size, processes, `/dev/shm` size, I/O rate |
-| `mem_reservation`, `mem_swappiness`, `blkio_config` weight | The reservation is a hard working set minimum; swappiness sets the memory priority of the pages; the weight picks one of the Windows I/O priority classes (below 100, below 500, the rest) |
-| `cpu_rt_*`, `cpuset_mems`, `blkio_config` per-device weights | Validated like Docker and visible to the guest; Windows enforces nothing |
+| `mem_reservation`, `mem_swappiness` | The reservation is a hard working set minimum; swappiness sets the memory priority of the pages |
+| `blkio_config` weight and per-device weight, `--blkio-weight`, `--blkio-weight-device` | Containers doing disk I/O at the same time share it in proportion to their weights (100 without one), scheduled by the loader. They see one disk, so its per-device entry replaces the weight |
+| `cpuset_mems` | Anonymous memory is allocated on those NUMA nodes; a node the machine does not have is refused |
+| `cpu_rt_*` | Discarded with a warning, as by Docker on a cgroup v2 host |
 | `oom_kill_disable`, `oom_score_adj` | `oom_kill_disable` suspends instead of killing; `oom_score_adj` shows in `/proc` and weighs in the choice of the process to kill (-1000 is never chosen) |
 | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` | Simulated by the loader (see [Containers](containers.md)); they never loosen the AppContainer |
 | `pid`, `ipc` | `pid: host` and `container:x` share the PID namespace (`/proc`, signals); `ipc: shareable`, `host` and `container:x` share SysV IPC, POSIX queues and `/dev/shm` |
