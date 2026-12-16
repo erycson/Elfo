@@ -65,5 +65,5 @@ Um convidado que acessa memória além do fim de um arquivo mapeado ou fora de q
 ## O contêiner não alcança outro serviço
 
 - Os serviços devem compartilhar uma rede, e nenhum deles pode usar `network_mode: none`.
-- Use o nome do serviço ou um alias, não um IP: sem `ipv4_address`, os endereços são `127.77.0.n` e dependem da posição do serviço no arquivo.
+- Use o nome do serviço ou um alias, não um IP: sem `ipv4_address`, o contêiner recebe um endereço livre da sub-rede, que pode mudar.
 - Um serviço que não está escutando produz "connection refused".

@@ -39,7 +39,7 @@ It is a poor fit for programs that need real kernel features: raw devices, kerne
 | Memory | Simulated `mmap` (private copy-on-write, shared with write-back), RAM-backed files |
 | Files | Real disk by default, optional in-RAM file system, virtual `/proc`, `/dev`, `/etc/hosts`, Unix permissions |
 | Processes | Process tree, signals, timers, SysV IPC, futexes, pipes, FIFOs, pseudo-terminals, `inotify`, `eventfd`, `timerfd` |
-| Network | Winsock sockets, guest-visible ports, virtual addresses `127.77.0.n`, closed networks |
+| Network | Winsock sockets, guest-visible ports, addresses from the subnets (IPv4 and IPv6), embedded DNS, closed networks |
 | Containers | Registry, logs, events, restart policies, health checks, `exec`, `cp`, `diff`, `commit` |
 | Images | Dockerfile build, rootfs build, OCI and `docker save` images, pull and push |
 | Compose | Projects, networks, volumes, profiles, `depends_on`, `develop.watch` |

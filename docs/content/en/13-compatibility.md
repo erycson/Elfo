@@ -28,5 +28,4 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 
 - The Docker API (`elfo api`) has no BuildKit service: `docker build` needs `DOCKER_BUILDKIT=0`. `docker rename` of a running container is refused.
 - The memory limit is enforced by the loader instead of the kernel: it checks every 1 to 50 ms, more often near the limit, so use can briefly exceed it.
-- IPv6 addresses of containers (`--ip6`, `ipv6_address`) are shown but not routed.
 - The build forwards no SSH agent, makes no attestations and keeps its cache only in folders, not in a registry.

@@ -39,7 +39,7 @@ No es adecuado para programas que necesitan funciones reales del kernel: disposi
 | Memoria | `mmap` simulado (privado con copia en escritura, compartido con escritura diferida), archivos respaldados por RAM |
 | Archivos | Disco real por defecto, sistema de archivos en RAM opcional, `/proc`, `/dev` y `/etc/hosts` virtuales, permisos Unix |
 | Procesos | Árbol de procesos, señales, temporizadores, IPC SysV, futexes, tuberías, FIFO, pseudoterminales, `inotify`, `eventfd`, `timerfd` |
-| Red | Sockets Winsock, puertos visibles para el invitado, direcciones virtuales `127.77.0.n`, redes cerradas |
+| Red | Sockets Winsock, puertos visibles para el invitado, direcciones de las subredes (IPv4 e IPv6), DNS integrado, redes cerradas |
 | Contenedores | Registro, logs, eventos, políticas de reinicio, comprobaciones de salud, `exec`, `cp`, `diff`, `commit` |
 | Imágenes | Compilación desde Dockerfile, compilación desde rootfs, imágenes OCI y `docker save`, pull y push |
 | Compose | Proyectos, redes, volúmenes, perfiles, `depends_on`, `develop.watch` |

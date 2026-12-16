@@ -5,7 +5,7 @@ section: 概念
 
 # 网络
 
-Elfo 不会创建虚拟网络适配器。guest 套接字就是真实的 Winsock 套接字。加载器负责翻译端口，并通过虚拟 loopback 地址在容器之间路由流量。
+Elfo 不创建虚拟网络适配器。guest 的套接字是真正的 Winsock 套接字。加载器转换端口和地址，并经由 loopback 传输容器之间的流量：容器看到自己的接口、地址和路由，也看到与它通信的一方的地址。
 
 ## 端口
 
@@ -29,29 +29,32 @@ guest 到真实端口的映射表保存在容器各进程共享的内存中。�
 
 | 模式 | 行为 |
 | --- | --- |
-| 默认或 `bridge` | 通过 Winsock 的常规网络，带有下文所述的项目网络 |
+| 默认或 `bridge` | 每个网络一个接口及其地址；默认的 `bridge` 网络是 `172.17.0.0/16` |
 | `host` | guest 端口就是主机端口 |
-| `none` | 封闭：只有 loopback 和未指定地址可用；其他任何访问都会以 `ENETUNREACH` 失败 |
+| `none` | 只有 `lo`：loopback 和未指定地址可用；其他一律以 `ENETUNREACH` 失败 |
 | `internal` 网络 | 相同的封闭行为，仅具有 `privateNetworkClientServer` capability |
 
 当服务的所有网络都是 internal 时，该服务被视为 `internal`。服务引用了未声明的网络会报错。
 
-## 项目网络与虚拟地址
+## 地址与网络
 
-Compose 项目的服务（以及共享同一用户网络的容器）通过形如 `127.77.0.n` 的地址互相访问。
+每个容器至少在一个网络上，并从该网络的子网取得地址，与 Docker 一样。
 
-- 在 Compose 项目中，`n` 是服务在文件中的位置，从 1 开始。一个项目最多可以有 250 个服务。
-- 对于位于用户网络上的 `run` 容器，每个容器会获得一个 1 到 250 的索引，保存在其 spec 的 `index` 中。同一时间最多可以有 250 个容器处于网络中。
+- 不带 `--network` 的 `docker run` 使用默认的 `bridge`（`172.17.0.0/16`，网关 `.1`）。没有 `--subnet` 的用户网络取得下一个空闲地址段（`172.18.0.0/16` 等），没有子网的 `--ipv6` 取得一个 `fd00::/8` 子网。
+- 没有固定地址时，容器取子网中最小的空闲地址（`ip_range` 缩小范围；网关和 `aux_addresses` 不会分配）。`--ip`、`--ip6`、`ipv4_address` 和 `ipv6_address` 要求网络创建时指定了子网，已被使用的地址会被拒绝。
+- IPv6 地址与 IPv4 地址一样工作：容器通过它们互相访问，`accept` 和 `recvfrom` 报告它们，DNS 为它们回答 `AAAA`。
+- 每个网络是一个接口（`eth0`、`eth1` 等，或 `interface_name`、`com.docker.network.endpoint.ifname` 指定的名称），带有 MAC、MTU 和链路本地地址。`ip addr`、`ip route`、`/proc/net/route`、`/proc/net/dev`、`/proc/net/if_inet6`、`/proc/net/ipv6_route` 和 `/sys/class/net` 都会显示它们。
+- 宿主机通过发布的端口访问容器，容器看到的调用方是网关。
 
-对 `127.77.0.n:port` 的连接会被路由到该服务所发布的真实主机端口。该映射位于一个名为 `Local\elfo-net-<hash of the project>`、包含 2048 个条目的共享 section 中。如果目标服务没有在监听，连接会指向端口 1 并被拒绝，这正是调用方所预期的。
+到某个容器地址的连接会被路由到它实际监听的宿主机端口。映射保存在名为 `Local\elfo-net-<hash>` 的共享内存段中。无人监听的端口会拒绝连接，子网中未使用的地址不可达（`EHOSTUNREACH`），没有共同网络的容器互相访问不到。
 
 ## 名称解析
 
-在容器中，Elfo 像 Docker 一样，用自己的 `/etc/hosts`、`/etc/hostname` 和 `/etc/resolv.conf` 覆盖镜像自带的文件。未设置 `hostname` 时，容器主机名是其短 id。
+在容器中，Elfo 像 Docker 一样用自己的 `/etc/hosts`、`/etc/hostname` 和 `/etc/resolv.conf` 覆盖镜像自带的文件。没有 `hostname` 时，容器的主机名是它的短 id。
 
-- `/etc/hosts` 为共享网络的服务（`network_mode: none` 除外）把以下名称映射到 `127.77.0.n`：服务名、其 `aliases` 以及 `container_name`。服务可以通过名称访问自己。`extra_hosts` 条目会被加入。
-- 对于 `run` 容器，`hosts_of` 会计算共享网络上正在运行的对等方的容器名、12 个字符的 id 和网络别名。该列表被写入容器控制文件夹中的 `elfo-hosts-<pid>.txt`（`ip<TAB>name` 的行），并且控制线程会在容器运行期间刷新 `/etc/hosts`。
-- `/etc/resolv.conf` 使用主机的 DNS 服务器（最多 3 个），除非设置了 `dns` 或 `dns_search`。
+- 在用户网络上，`/etc/resolv.conf` 指向内置 DNS 服务器 `127.0.0.11`。它为共享网络上对端的容器名、服务名、别名和 id 回答 `A`、`AAAA` 和 `PTR`，其他名称转发给 `dns` 指定的或宿主机的服务器。它通过 UDP 应答。
+- 同样的名称也写入 `/etc/hosts`，并随容器的启动和停止更新。`extra_hosts` 条目会加入其中。
+- 默认的 `bridge` 网络上没有名称，与 Docker 一样：只有 `--link` 会添加。
 
 ## Compose 示例
 
@@ -70,17 +73,23 @@ networks:
   back: {}
 ```
 
-这里 `web` 把 `db` 解析为一个 `127.77.0.n` 地址并连接到它；主机通过 8080 端口访问 `web`。
+这里 `web` 把 `db` 解析为它在 `back` 上的地址并连接；宿主机通过 8080 端口访问 `web`。
 
 ## Docker 网络命令
 
-`network create`、`ls`、`inspect`、`rm`、`connect`、`disconnect` 和 `prune` 均已提供，并在 `ELFO_HOME\meta\networks` 下存储元数据。`--subnet` 和 `--gateway`（Compose 的 `ipam.config`）会被保存并由 `inspect` 显示。只有 `bridge` 驱动（也接受 `local`），其他驱动报错。
+`network create`、`ls`、`inspect`、`rm`、`connect`、`disconnect` 和 `prune` 可用，数据保存在 `ELFO_HOME\meta\networks`。`create` 支持 `--driver`、`--subnet`、`--gateway`、`--ip-range`、`--aux-address`、`--ipv6`、`--ipv4=false`、`--internal`、`--attachable`、`--label` 和 `-o`；Compose 的 `ipam.config` 和 `enable_ipv6` 作用相同。重叠的子网会被拒绝。
 
-`network connect` 支持 `--ip`、`--link-local-ip`、`--link` 和 `--alias`；与 Docker 一样，`--ip` 需要用 `--subnet` 创建的网络。在 bridge 选项（`-o`、Compose 的 `driver_opts`）中，`enable_icc=false` 使容器之间无法互访，`enable_ip_masquerade=false` 禁止访问外部，`host_binding_ipv4` 指定未写地址的端口监听在哪里；其余选项仅记录。`--ip6` 会在 `inspect` 中显示，但不做路由。
+| 驱动 | 行为 |
+| --- | --- |
+| `bridge` | 默认 |
+| `macvlan`、`ipvlan` | 容器有自己的地址，不发布端口。检查 `parent`、`macvlan_mode`、`ipvlan_mode` 和 `ipvlan_flag`；`private` 和 `vepa` 模式使容器互相隔离 |
+| `host`、`null` | 只有预定义的 `host` 和 `none` 网络 |
+| `overlay` | 返回 Docker 在非 swarm 管理节点上的错误 |
+
+`network connect` 支持 `--ip`、`--ip6`、`--link-local-ip`、`--link`、`--alias` 和 `--driver-opt`。驱动选项（`-o`、Compose `driver_opts`）中，`enable_icc=false` 阻止容器互相访问，`enable_ip_masquerade=false` 阻止访问外部，`host_binding_ipv4` 设置未指定地址的端口监听在哪里，`com.docker.network.driver.mtu` 设置 MTU，`com.docker.network.container_iface_prefix` 设置接口名称。按端点生效的有 `com.docker.network.endpoint.ifname` 和 `com.docker.network.endpoint.sysctls`。其他选项仅记录。
 
 ## 限制
 
 - `sctp` 按 TCP 处理。
-- 端口 1 用来代表“未监听”。
-- 用户定义网络上的固定地址（`--ip`、`ipv4_address`）会生效；未指定时，容器之间通过 `127.77.0.n` 访问。子网不做强制。
-- `netlink` 显示 `lo` 和容器自己的 `eth0`（含其地址和 MAC）；使用 `network_mode: host` 时显示主机的适配器。
+- `macvlan` 和 `ipvlan` 容器只能被本机的容器访问：要让它们出现在物理网络上，需要在 Windows 中安装网络适配器驱动。
+- 使用 `network_mode: host` 时，`netlink` 和 `/proc/net` 显示宿主机的适配器。

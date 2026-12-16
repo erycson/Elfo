@@ -274,6 +274,7 @@ pub fn lookup(guest: &str) -> Option<Entry> {
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
         [] => Some(Entry::Dir(root_entries())),
+        ["net", rest @ ..] | ["self", "net", rest @ ..] => net(rest),
         ["meminfo"] => Some(Entry::File(meminfo().into_bytes())),
         ["cpuinfo"] => Some(Entry::File(cpuinfo().into_bytes())),
         ["uptime"] => Some(Entry::File(uptime().into_bytes())),
@@ -365,6 +366,7 @@ fn root_entries() -> Vec<(String, u8)> {
         ("cpuinfo".into(), DT_REG),
         ("uptime".into(), DT_REG),
         ("mounts".into(), DT_LNK),
+        ("net".into(), DT_DIR),
         ("sys".into(), DT_DIR),
     ]);
     v
@@ -382,6 +384,7 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
         "maps",
         "mountinfo",
         "mounts",
+        "net",
         "limits",
         "oom_adj",
         "oom_score",
@@ -393,7 +396,7 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
     .iter()
     .map(|n| {
         let kind = match *n {
-            "fd" => DT_DIR,
+            "fd" | "net" => DT_DIR,
             "cwd" | "exe" | "root" => DT_LNK,
             _ => DT_REG,
         };
@@ -843,6 +846,105 @@ fn uptime() -> String {
     // SAFETY: GetTickCount64 has no preconditions.
     let ms = unsafe { GetTickCount64() };
     format!("{}.{:02} 0.00\n", ms / 1000, (ms % 1000) / 10)
+}
+
+/// The network tables of /proc/net: interfaces, routes and IPv6 addresses.
+fn net(rest: &[&str]) -> Option<Entry> {
+    const FILES: [&str; 4] = ["dev", "if_inet6", "ipv6_route", "route"];
+    let [file] = rest else {
+        return rest
+            .is_empty()
+            .then(|| Entry::Dir(FILES.iter().map(|n| ((*n).to_string(), DT_REG)).collect()));
+    };
+    let interfaces = crate::files::netlink::interfaces();
+    let routes = crate::files::netlink::routes();
+    let text = match *file {
+        "dev" => {
+            let mut t = String::from(
+                "Inter-|   Receive                                                |  Transmit\n \
+                 face |bytes    packets errs drop fifo frame compressed multicast|bytes    \
+                 packets errs drop fifo colls carrier compressed\n",
+            );
+            for i in &interfaces {
+                t.push_str(&format!(
+                    "{:>6}: {:>7} {:>7}    0    0    0     0          0         0 {:>8} {:>7}    \
+                     0    0    0     0       0          0\n",
+                    i.name, 0, 0, 0, 0
+                ));
+            }
+            t
+        }
+        "route" => {
+            let mut t = String::from(
+                "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n",
+            );
+            // The kernel prints the address as the machine reads it from memory.
+            let hex = |a: std::net::IpAddr| match a {
+                std::net::IpAddr::V4(a) => format!("{:08X}", u32::from_le_bytes(a.octets())),
+                std::net::IpAddr::V6(_) => String::new(),
+            };
+            for r in routes.iter().filter(|r| r.destination.is_ipv4()) {
+                let mask = u32::MAX.checked_shl(32 - u32::from(r.prefix)).unwrap_or(0);
+                // Up, and through a gateway.
+                let flags = if r.gateway.is_unspecified() { 1 } else { 3 };
+                t.push_str(&format!(
+                    "{}\t{}\t{}\t{flags:04X}\t0\t0\t0\t{:08X}\t0\t0\t0\n",
+                    r.interface,
+                    hex(r.destination),
+                    hex(r.gateway),
+                    mask.swap_bytes(),
+                ));
+            }
+            t
+        }
+        "if_inet6" => {
+            let mut t = String::new();
+            for i in &interfaces {
+                for (a, prefix) in &i.v6 {
+                    // Host, link or universe scope; a permanent address.
+                    let scope = if i.index == 1 {
+                        0x10
+                    } else if a.starts_with(&[0xfe, 0x80]) {
+                        0x20
+                    } else {
+                        0
+                    };
+                    t.push_str(&format!(
+                        "{} {:02x} {prefix:02x} {scope:02x} 80 {:>8}\n",
+                        hex128(*a),
+                        i.index,
+                        i.name
+                    ));
+                }
+            }
+            t
+        }
+        "ipv6_route" => {
+            let mut t = String::new();
+            let six = |a: std::net::IpAddr| match a {
+                std::net::IpAddr::V6(a) => hex128(a.octets()),
+                std::net::IpAddr::V4(_) => String::new(),
+            };
+            for r in routes.iter().filter(|r| r.destination.is_ipv6()) {
+                let flags = if r.gateway.is_unspecified() { 1 } else { 3 };
+                t.push_str(&format!(
+                    "{} {:02x} {:032} 00 {} 00000400 00000001 00000000 {flags:08x} {:>8}\n",
+                    six(r.destination),
+                    r.prefix,
+                    0,
+                    six(r.gateway),
+                    r.interface
+                ));
+            }
+            t
+        }
+        _ => return None,
+    };
+    Some(Entry::File(text.into_bytes()))
+}
+
+fn hex128(a: [u8; 16]) -> String {
+    format!("{:032x}", u128::from_be_bytes(a))
 }
 
 /// /sys/class/net: one folder per interface, with the files programs read.

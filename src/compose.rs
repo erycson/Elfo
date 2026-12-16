@@ -697,7 +697,8 @@ fn networks_of(
                         "ipv6_address" => fixed[1] = scalar(x, key)?.to_string(),
                         "mac_address" => fixed[2] = scalar(x, key)?.to_string(),
                         "link_local_ips" => link_local.extend(strings_of(x, key)?),
-                        "use_service_name_alias" | "priority" | "gw_priority" => {}
+                        // `driver_opts` of an endpoint are applied by the project.
+                        "use_service_name_alias" | "priority" | "gw_priority" | "driver_opts" => {}
                         "interface_name" => fixed[3] = scalar(x, key)?.to_string(),
                         other => {
                             return Err(format!("networks.{k}: unsupported key: {other}"));

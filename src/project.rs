@@ -520,6 +520,51 @@ fn say(ctx: &Ctx, text: &str) {
 
 // ───────────────────────────── per-container model ─────────────────────────────
 
+/// One `driver_opts` value of a service's network.
+fn endpoint_option(o: &Value, key: &str) -> Option<String> {
+    let value = get(get(o.map()?, "driver_opts")?.map()?, key)?;
+    value.text().map(str::to_string)
+}
+
+/// `com.docker.network.endpoint.sysctls` of the service's networks join its `sysctls`, with
+/// `IFNAME` replaced by the interface of that network.
+fn endpoint_sysctls(s: &mut Map) -> Result<(), String> {
+    let Some(Value::Map(nets)) = get(s, "networks") else {
+        return Ok(());
+    };
+    let mut more: Vec<String> = Vec::new();
+    for (i, (_, o)) in nets.iter().enumerate() {
+        let Some(list) = endpoint_option(o, "com.docker.network.endpoint.sysctls") else {
+            continue;
+        };
+        let interface = endpoint_option(o, "com.docker.network.endpoint.ifname")
+            .unwrap_or_else(|| format!("eth{i}"));
+        for item in list.split(',') {
+            if !item.starts_with("net.") || !item.contains(".IFNAME.") {
+                return Err(format!(
+                    "unrecognised network interface in sysctl \"{item}\"; represent the \
+                     interface name with the string IFNAME"
+                ));
+            }
+            more.push(item.replace(".IFNAME.", &format!(".{interface}.")));
+        }
+    }
+    if more.is_empty() {
+        return Ok(());
+    }
+    let mut all: Vec<Value> = match get(s, "sysctls") {
+        Some(Value::List(l)) => l.clone(),
+        Some(Value::Map(m)) => m
+            .iter()
+            .map(|(k, v)| text(&format!("{k}={}", v.text().unwrap_or(""))))
+            .collect(),
+        _ => Vec::new(),
+    };
+    all.extend(more.iter().map(|x| text(x)));
+    set(s, "sysctls", Value::List(all));
+    Ok(())
+}
+
 /// The Compose file of one container: its service, with what only the project handles removed.
 fn unit_doc(ctx: &Ctx, svc: &str, number: u32, name: &str, oneoff: bool) -> Result<Map, String> {
     let mut s: Map = service(ctx, svc)?.to_vec();
@@ -538,6 +583,7 @@ fn unit_doc(ctx: &Ctx, svc: &str, number: u32, name: &str, oneoff: bool) -> Resu
             }
         }
     }
+    endpoint_sysctls(&mut s)?;
     for k in [
         "depends_on",
         "networks",
@@ -697,8 +743,7 @@ fn ensure_resources(ctx: &Ctx, services: &[String]) -> Result<(), String> {
         let mut labels = d.labels.clone();
         labels.push((LABEL_PROJECT.into(), ctx.r.name.clone()));
         labels.push(("com.docker.compose.network".into(), d.key.clone()));
-        let ipam = (d.subnet.as_str(), d.gateway.as_str());
-        if resources::ensure_network(&n, &labels, d.internal, ipam, &d.driver_opts)? {
+        if resources::ensure_network(&n, &labels, &d.create)? {
             say(ctx, &format!("Network {n}  Created"));
         }
     }
@@ -742,7 +787,10 @@ fn create_unit(
         f(&mut s);
     }
     let hash = config_hash(ctx, svc)?;
-    let nets = networks_of(ctx, svc)?;
+    let mut nets = networks_of(ctx, svc)?;
+    if text_of(&s, "network_mode") == Some("bridge") {
+        nets = vec![("bridge".to_string(), Vec::new())];
+    }
     let share: Option<String> = text_of(&s, "network_mode")
         .and_then(|m| m.strip_prefix("service:"))
         .map(str::to_string);
@@ -786,6 +834,13 @@ fn create_unit(
                 "networks",
                 &serde_json::Value::Array(list).to_string(),
             );
+            if let Some(Value::Map(m)) = get(&s, "networks") {
+                for (net, o) in m {
+                    if let Some(v) = endpoint_option(o, "com.docker.network.endpoint.ifname") {
+                        c::set_spec(name, &format!("ifname:{net}"), &v);
+                    }
+                }
+            }
         }
         let mut index = None;
         if let Some(other) = &share {

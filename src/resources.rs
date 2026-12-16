@@ -744,7 +744,7 @@ fn prune_volumes(all: bool, filters: &[(String, String)]) -> Result<(Vec<String>
 
 const BUILTIN: [&str; 3] = ["bridge", "host", "none"];
 
-fn network_names() -> Vec<String> {
+pub(crate) fn network_names() -> Vec<String> {
     let mut v: Vec<String> = BUILTIN.iter().map(|s| (*s).to_string()).collect();
     let mut user: Vec<String> = fs::read_dir(meta_dir("networks"))
         .into_iter()
@@ -764,7 +764,11 @@ pub fn network_exists(name: &str) -> bool {
         || meta_dir("networks").join(format!("{name}.json")).is_file()
 }
 
-fn network_meta(name: &str) -> Value {
+pub(crate) fn save_network(name: &str, meta: &Value) -> Result<(), String> {
+    write_json(&meta_dir("networks").join(format!("{name}.json")), meta)
+}
+
+pub(crate) fn network_meta(name: &str) -> Value {
     if let Some(m) = read_json(&meta_dir("networks").join(format!("{name}.json"))) {
         return m;
     }
@@ -776,7 +780,10 @@ fn network_meta(name: &str) -> Value {
     json!({
         "id": sha256::hex(format!("elfo-builtin-network/{name}").as_bytes()),
         "driver": driver, "internal": false, "attachable": false, "ipv6": false,
-        "labels": {}, "options": {}, "created": iso8601(created), "subnet": "", "gateway": "",
+        "labels": {}, "options": {}, "created": iso8601(created),
+        "subnet": if name == "bridge" { crate::ipam::BRIDGE } else { "" },
+        "gateway": if name == "bridge" { "172.17.0.1" } else { "" },
+        "auto": true,
     })
 }
 
@@ -817,7 +824,8 @@ fn save_container_networks(name: &str, list: &[(String, Vec<String>)]) {
     c::set_spec(name, "networks", &Value::Array(v).to_string());
 }
 
-/// The index (address `127.77.0.<n>`) of the container on user networks; given on first use.
+/// The number of the container on the networks, which its ports are published under; given on
+/// first use.
 pub fn container_index(name: &str) -> Result<u32, String> {
     if let Some(n) = c::spec(name)
         .get("index")
@@ -829,9 +837,9 @@ pub fn container_index(name: &str) -> Result<u32, String> {
         .iter()
         .filter_map(|n| c::spec(n).get("index").and_then(|i| i.parse().ok()))
         .collect();
-    let free = (1..=250)
+    let free = (1..=16000)
         .find(|i| !used.contains(i))
-        .ok_or("at most 250 containers on networks")?;
+        .ok_or("at most 16000 containers on networks")?;
     c::set_spec(name, "index", &free.to_string());
     Ok(free)
 }
@@ -847,42 +855,60 @@ fn members(net: &str) -> Vec<String> {
 fn network_row(name: &str) -> Value {
     let m = network_meta(name);
     let mut containers = Map::new();
-    let list: Vec<String> = if name == "bridge" {
-        c::names()
-            .into_iter()
-            .filter(|n| container_networks(n).is_empty())
-            .filter(|n| crate::containers::running(n).is_some())
-            .collect()
-    } else if BUILTIN.contains(&name) {
-        Vec::new()
-    } else {
-        members(name)
-            .into_iter()
-            .filter(|n| c::running(n).is_some())
-            .collect()
+    let list: Vec<String> = members(name)
+        .into_iter()
+        .filter(|n| c::running(n).is_some())
+        .collect();
+    let (four, six) = crate::endpoints::pools(name);
+    let with_prefix = |a: Option<std::net::IpAddr>, p: Option<crate::endpoints::Pool>| {
+        a.zip(p)
+            .map_or_else(String::new, |(a, p)| format!("{a}/{}", p.subnet.prefix))
     };
-    let prefix = m["subnet"]
-        .as_str()
-        .and_then(|s| s.split_once('/'))
-        .map_or("32", |(_, p)| p);
     for n in list {
-        let st = c::read(&n);
-        let id = st.get("id").cloned().unwrap_or_default();
-        let idx = c::spec(&n).get("index").cloned().unwrap_or_default();
+        let id = c::read(&n).get("id").cloned().unwrap_or_default();
+        let v4 = crate::endpoints::address(&n, name, false);
+        let v6 = crate::endpoints::address(&n, name, true);
+        let mac = crate::endpoints::nics(&n)
+            .into_iter()
+            .zip(container_networks(&n))
+            .find(|(_, (net, _))| net == name)
+            .map_or_else(String::new, |(nic, _)| {
+                nic.mac.map(|b| format!("{b:02x}")).join(":")
+            });
         containers.insert(
             id.clone(),
             json!({
                 "Name": n, "EndpointID": sha256::hex(format!("{name}/{id}").as_bytes()),
-                "MacAddress": "", "IPv4Address": if idx.is_empty() { String::new() } else { format!("{}/{prefix}", fixed_address(&n).unwrap_or_else(|| format!("127.77.0.{idx}"))) },
-                "IPv6Address": "",
+                "MacAddress": mac, "IPv4Address": with_prefix(v4, four),
+                "IPv6Address": with_prefix(v6, six),
             }),
         );
     }
-    let config = if m["subnet"].as_str().is_some_and(|s| !s.is_empty()) {
-        json!([{"Subnet": m["subnet"], "Gateway": m["gateway"]}])
-    } else {
-        json!([])
-    };
+    let mut config = Vec::new();
+    for suffix in ["", "6"] {
+        let field = |k: &str| m[format!("{k}{suffix}")].as_str().unwrap_or("");
+        if field("subnet").is_empty() || suffix == "6" && m["ipv6"] != true {
+            continue;
+        }
+        let mut c = json!({"Subnet": field("subnet"), "Gateway": field("gateway")});
+        if !field("ip_range").is_empty() {
+            c["IPRange"] = json!(field("ip_range"));
+        }
+        let aux: Map<String, Value> = m["aux"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, a)| {
+                a.as_str()
+                    .is_some_and(|a| a.contains(':') == (suffix == "6"))
+            })
+            .map(|(k, a)| (k.clone(), a.clone()))
+            .collect();
+        if !aux.is_empty() {
+            c["AuxiliaryAddresses"] = Value::Object(aux);
+        }
+        config.push(c);
+    }
     json!({
         "Name": name,
         "Id": m["id"],
@@ -964,56 +990,225 @@ fn network_create(args: &[String]) -> i32 {
     let [name] = ops.as_slice() else {
         return fail("network create: requires exactly 1 argument");
     };
-    let driver = val(&flags, &["-d", "--driver"]).unwrap_or("bridge");
-    if !matches!(driver, "bridge" | "local") {
-        return fail(format!(
-            "Error response from daemon: only the bridge driver exists here (not {driver}): the network is virtual, between containers of this host"
+    match make_network(name, &flags, &Map::new()) {
+        Ok(id) => {
+            println!("{id}");
+            0
+        }
+        Err(e) => fail(format!("Error response from daemon: {e}")),
+    }
+}
+
+/// The options of a macvlan or ipvlan network that must hold one of a few words.
+fn check_driver_options(driver: &str, options: &Map<String, Value>) -> Result<(), String> {
+    let get = |k: &str| options.get(k).and_then(Value::as_str);
+    let one_of = |key: &str, words: &[&str], what: &str, default: &str| match get(key) {
+        Some(v) if !words.contains(&v) => Err(format!(
+            "requested {driver} {what} '{v}' is not valid, '{default}' mode is the {driver} driver default"
+        )),
+        _ => Ok(()),
+    };
+    match driver {
+        "macvlan" => one_of(
+            "macvlan_mode",
+            &["bridge", "private", "vepa", "passthru"],
+            "mode",
+            "bridge",
+        )?,
+        "ipvlan" => {
+            one_of("ipvlan_mode", &["l2", "l3", "l3s"], "mode", "l2")?;
+            one_of(
+                "ipvlan_flag",
+                &["bridge", "private", "vepa"],
+                "flag",
+                "bridge",
+            )?;
+        }
+        _ => return Ok(()),
+    }
+    let Some(parent) = get("parent").filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let (base, vlan) = parent
+        .split_once('.')
+        .map_or((parent, None), |(b, v)| (b, Some(v)));
+    let known = crate::files::netlink::interfaces()
+        .iter()
+        .any(|i| i.name == base && i.name != "lo");
+    if !known || vlan.is_some_and(|v| !v.parse::<u16>().is_ok_and(|v| (1..=4094).contains(&v))) {
+        return Err(format!(
+            "invalid subinterface vlan name {parent}, example formatting is eth0.10"
         ));
     }
-    if network_exists(name) || name == "default" {
-        return fail(format!(
-            "Error response from daemon: network with name {name} already exists"
+    Ok(())
+}
+
+/// The address fields of a network from `--subnet`, `--gateway`, `--ip-range` and
+/// `--aux-address`, checked as Docker's default IPAM driver does.
+fn address_fields(
+    flags: &[(String, Option<String>)],
+    ipv6: bool,
+    ipv4: bool,
+) -> Result<Map<String, Value>, String> {
+    use crate::ipam::Cidr;
+    let all = |name: &str| -> Vec<&str> {
+        flags
+            .iter()
+            .filter(|f| f.0 == name)
+            .filter_map(|f| f.1.as_deref())
+            .filter(|v| !v.is_empty())
+            .collect()
+    };
+    let parse = |s: &str| Cidr::parse(s).ok_or_else(|| format!("invalid CIDR address: {s}"));
+    let mut used = crate::endpoints::subnets(&network_names());
+    // The default bridge's own subnet is as taken as any other.
+    let mut fields = Map::new();
+    let mut mine: Vec<Cidr> = Vec::new();
+    for s in all("--subnet") {
+        let subnet = parse(s)?;
+        let suffix = if subnet.addr.is_ipv4() { "" } else { "6" };
+        if used.iter().any(|u| u.overlaps(subnet)) {
+            return Err(
+                "invalid pool request: Pool overlaps with other one on this address space"
+                    .to_string(),
+            );
+        }
+        if fields
+            .insert(format!("subnet{suffix}"), json!(subnet.to_string()))
+            .is_some()
+        {
+            return Err("bridge driver doesn't support multiple subnets".to_string());
+        }
+        fields.insert(
+            format!("gateway{suffix}"),
+            json!(subnet.first().to_string()),
+        );
+        used.push(subnet);
+        mine.push(subnet);
+    }
+    let suffix_of = |a: std::net::IpAddr| if a.is_ipv4() { "" } else { "6" };
+    for g in all("--gateway") {
+        let a: std::net::IpAddr = g.parse().map_err(|_| format!("invalid gateway: {g}"))?;
+        if !mine.iter().any(|s| s.contains(a)) {
+            return Err(format!("no matching subnet for gateway {g}"));
+        }
+        fields.insert(format!("gateway{}", suffix_of(a)), json!(a.to_string()));
+    }
+    for r in all("--ip-range") {
+        let range = parse(r)?;
+        if !mine
+            .iter()
+            .any(|s| s.contains(range.addr) && s.prefix <= range.prefix)
+        {
+            return Err(format!("no matching subnet for range {r}"));
+        }
+        fields.insert(
+            format!("ip_range{}", suffix_of(range.addr)),
+            json!(range.to_string()),
+        );
+    }
+    let mut aux = Map::new();
+    for x in all("--aux-address") {
+        let (k, v) = x.split_once('=').unwrap_or((x, ""));
+        let a: std::net::IpAddr = v.parse().map_err(|_| format!("invalid aux-address: {x}"))?;
+        if !mine.iter().any(|s| s.contains(a)) {
+            return Err(format!("no matching subnet for aux-address {v}"));
+        }
+        aux.insert(k.to_string(), json!(v));
+    }
+    fields.insert("aux".into(), Value::Object(aux));
+    fields.insert("auto".into(), json!(!mine.iter().any(|s| s.addr.is_ipv4())));
+    if ipv4 && !mine.iter().any(|s| s.addr.is_ipv4()) {
+        let p = crate::ipam::pool(&used).ok_or(
+            "could not find an available, non-overlapping IPv4 address pool among the defaults \
+             to assign to the network",
+        )?;
+        fields.insert("subnet".into(), json!(p.to_string()));
+        fields.insert("gateway".into(), json!(p.first().to_string()));
+    }
+    if !ipv4 {
+        fields.insert("no_ipv4".into(), json!(true));
+        fields.remove("subnet");
+        fields.remove("gateway");
+    }
+    if ipv6 && !fields.contains_key("subnet6") {
+        let mut seed = [0u8; 8];
+        crate::sys::random(&mut seed);
+        let p = crate::ipam::ula(u64::from_le_bytes(seed));
+        fields.insert("subnet6".into(), json!(p.to_string()));
+        fields.insert("gateway6".into(), json!(p.first().to_string()));
+    }
+    Ok(fields)
+}
+
+/// Creates a network from the flags of `network create`; returns its id.
+fn make_network(
+    name: &str,
+    flags: &[(String, Option<String>)],
+    labels: &Map<String, Value>,
+) -> Result<String, String> {
+    let driver = val(flags, &["-d", "--driver"]).unwrap_or("bridge");
+    if BUILTIN.contains(&name) {
+        return Err(format!(
+            "operation is not permitted on predefined {name} network "
         ));
+    }
+    match driver {
+        "bridge" | "macvlan" | "ipvlan" => {}
+        "host" | "null" => {
+            return Err(format!(
+                "only one instance of \"{driver}\" network is allowed"
+            ));
+        }
+        "overlay" => {
+            return Err(
+                "This node is not a swarm manager. Use \"docker swarm init\" or \
+                        \"docker swarm join\" to connect this node to swarm and try again."
+                    .to_string(),
+            );
+        }
+        other => return Err(format!("plugin \"{other}\" not found")),
+    }
+    if network_exists(name) {
+        return Err(format!("network with name {name} already exists"));
     }
     if name.is_empty() || name.contains(['/', '\\', ':']) {
-        return fail(format!(
-            "Error response from daemon: invalid network name: {name}"
-        ));
+        return Err(format!("invalid network name: {name}"));
     }
-    let labels = match labels_of(&flags, &["--label"]) {
-        Ok(l) => l,
-        Err(e) => return fail(e),
-    };
+    let mut all_labels = labels.clone();
+    for (k, v) in labels_of(flags, &["--label"])? {
+        all_labels.insert(k, v);
+    }
     let mut options = Map::new();
-    for (k, v) in &flags {
+    for (k, v) in flags {
         if matches!(k.as_str(), "-o" | "--opt") {
-            match is_label(v.as_deref().unwrap_or("")) {
-                Ok((a, b)) => {
-                    options.insert(a, Value::String(b));
-                }
-                Err(e) => return fail(e),
-            }
+            let (a, b) = is_label(v.as_deref().unwrap_or(""))?;
+            options.insert(a, Value::String(b));
         }
     }
-    let flag = |n: &str| val(&flags, &[n]).is_none_or(|v| v != "false") && has(&flags, &[n]);
+    check_driver_options(driver, &options)?;
+    let flag = |n: &str| val(flags, &[n]).is_none_or(|v| v != "false") && has(flags, &[n]);
+    let ipv6 = flag("--ipv6");
+    let ipv4 = val(flags, &["--ipv4"]) != Some("false");
     let id = random_id(&format!("network/{name}"));
-    let meta = json!({
-        "id": id, "driver": "bridge", "internal": flag("--internal"),
-        "attachable": flag("--attachable"), "ipv6": flag("--ipv6"),
-        "labels": labels, "options": options, "created": iso8601(c::now()),
-        "subnet": val(&flags, &["--subnet"]).unwrap_or(""), "gateway": val(&flags, &["--gateway"]).unwrap_or(""),
-    });
-    if let Err(e) = write_json(&meta_dir("networks").join(format!("{name}.json")), &meta) {
-        return fail(e);
-    }
+    crate::endpoints::locked(|| {
+        let mut meta = json!({
+            "id": id, "driver": driver, "internal": flag("--internal"),
+            "attachable": flag("--attachable"), "ipv6": ipv6,
+            "labels": all_labels, "options": options, "created": iso8601(c::now()),
+        });
+        for (k, v) in address_fields(flags, ipv6, ipv4)? {
+            meta[k] = v;
+        }
+        save_network(name, &meta)
+    })?;
     emit(
         "network",
         "create",
         &id,
-        &[("name", name.as_str()), ("type", "bridge")],
+        &[("name", name), ("type", driver)],
     );
-    println!("{id}");
-    0
+    Ok(id)
 }
 
 /// A network by name, full id or prefix of the id.
@@ -1245,6 +1440,7 @@ fn network_connect(args: &[String]) -> i32 {
         "--link",
         "--link-local-ip",
         "--driver-opt",
+        "--gw-priority",
     ];
     let (flags, ops) = split_flags(args, &known);
     if let Err(e) = unknown(&flags, &known) {
@@ -1263,7 +1459,7 @@ fn network_connect(args: &[String]) -> i32 {
             "Error response from daemon: No such container: {ctr}"
         ));
     };
-    if BUILTIN.contains(&n.as_str()) {
+    if n == "host" || n == "none" {
         return fail(format!(
             "Error response from daemon: container cannot be connected to the {n} network after it was created (use --network when running it)"
         ));
@@ -1302,6 +1498,15 @@ fn network_connect(args: &[String]) -> i32 {
         ("ip6", ip6.to_string()),
         ("linklocal", many("--link-local-ip")),
         ("links", many("--link")),
+        (
+            "ifname",
+            flags
+                .iter()
+                .filter(|f| f.0 == "--driver-opt")
+                .filter_map(|f| f.1.as_deref()?.split_once('='))
+                .find(|(k, _)| *k == "com.docker.network.endpoint.ifname")
+                .map_or_else(String::new, |(_, v)| v.to_string()),
+        ),
     ] {
         c::set_spec(&cn, &format!("{key}:{n}"), &value);
     }
@@ -1328,38 +1533,28 @@ fn check_address(net: &str, ip: &str, ip6: &str) -> Result<(), String> {
     if ip.is_empty() && ip6.is_empty() {
         return Ok(());
     }
-    let subnet = network_meta(net)["subnet"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    if subnet.is_empty() {
+    if network_meta(net)["auto"] == true {
         return Err(
             "user specified IP address is supported only when connecting to networks with user \
              configured subnets"
                 .to_string(),
         );
     }
-    if !ip6.is_empty() && ip6.parse::<std::net::Ipv6Addr>().is_err() {
-        return Err(format!("invalid IPv6 address: {ip6}"));
+    let (four, six) = crate::endpoints::pools(net);
+    for (text, pool, family) in [(ip, four, "IPv4"), (ip6, six, "IPv6")] {
+        if text.is_empty() {
+            continue;
+        }
+        let address: std::net::IpAddr = text
+            .parse()
+            .ok()
+            .filter(|a: &std::net::IpAddr| a.is_ipv4() == (family == "IPv4"))
+            .ok_or_else(|| format!("invalid {family} address: {text}"))?;
+        if !pool.is_some_and(|p| p.subnet.contains(address)) {
+            return Err(format!("no configured subnet contains IP address {text}"));
+        }
     }
-    if ip.is_empty() {
-        return Ok(());
-    }
-    let address: std::net::Ipv4Addr = ip
-        .parse()
-        .map_err(|_| format!("invalid IPv4 address: {ip}"))?;
-    let inside = subnet.split_once('/').is_some_and(|(base, bits)| {
-        let (Ok(base), Ok(bits)) = (base.parse::<std::net::Ipv4Addr>(), bits.parse::<u32>()) else {
-            return false;
-        };
-        let mask = u32::MAX.checked_shl(32 - bits.min(32)).unwrap_or(0);
-        u32::from(base) & mask == u32::from(address) & mask
-    });
-    if inside {
-        Ok(())
-    } else {
-        Err(format!("no configured subnet contains IP address {ip}"))
-    }
+    Ok(())
 }
 
 fn network_disconnect(args: &[String]) -> i32 {
@@ -1388,6 +1583,9 @@ fn network_disconnect(args: &[String]) -> i32 {
     }
     let rest: Vec<_> = list.into_iter().filter(|(x, _)| *x != n).collect();
     save_container_networks(&cn, &rest);
+    for key in ["ip", "ip6", "addr", "addr6"] {
+        c::set_spec(&cn, &format!("{key}:{n}"), "");
+    }
     let id = network_meta(&n)["id"].as_str().unwrap_or("").to_string();
     emit(
         "network",
@@ -1412,20 +1610,22 @@ pub fn check_networks(name: &str) -> Result<(), String> {
         if !network_exists(&n) {
             return Err(format!("network {n} not found"));
         }
+        for six in [false, true] {
+            let Some(want) = crate::endpoints::fixed(name, &n, six) else {
+                continue;
+            };
+            let taken = members(&n).iter().any(|other| {
+                other != name
+                    && c::running(other).is_some()
+                    && c::spec(other).get("index") != c::spec(name).get("index")
+                    && crate::endpoints::address(other, &n, six) == Some(want)
+            });
+            if taken {
+                return Err("Address already in use".to_string());
+            }
+        }
     }
     Ok(())
-}
-
-/// The address the container asked for: `network connect --ip` on one of its networks, or the
-/// `ipv4_address` of its manifest.
-pub fn fixed_address(name: &str) -> Option<String> {
-    let spec = c::spec(name);
-    let connected = container_networks(name).iter().find_map(|(net, _)| {
-        spec.get(&format!("ip:{net}"))
-            .filter(|a| !a.is_empty())
-            .cloned()
-    });
-    connected.or_else(|| manifest_of(&spec).and_then(|m| (!m.ipv4.is_empty()).then_some(m.ipv4)))
 }
 
 fn manifest_of(spec: &crate::status::Fields) -> Option<crate::compose::Manifest> {
@@ -1455,6 +1655,9 @@ pub struct Rules {
     pub closed: bool,
     /// `com.docker.network.bridge.host_binding_ipv4`: where ports without an address listen.
     pub host_ip: Option<String>,
+    /// Every network is macvlan or ipvlan: the container has its own address on the wire and
+    /// publishes no ports.
+    pub no_publish: bool,
 }
 
 fn option(net: &str, key: &str) -> Option<String> {
@@ -1473,16 +1676,32 @@ pub fn network_rules(name: &str) -> Rules {
     let host_ip = nets
         .iter()
         .find_map(|(n, _)| option(n, "com.docker.network.bridge.host_binding_ipv4"));
-    Rules { closed, host_ip }
+    let no_publish = !nets.is_empty()
+        && nets.iter().all(|(n, _)| {
+            matches!(
+                network_meta(n)["driver"].as_str(),
+                Some("macvlan" | "ipvlan")
+            )
+        });
+    Rules {
+        closed,
+        host_ip,
+        no_publish,
+    }
 }
 
-/// Whether containers of this network talk to each other (`enable_icc`).
+/// Whether containers of this network talk to each other: not without `enable_icc`, nor in
+/// the isolated modes of macvlan and ipvlan.
 fn talks(net: &str) -> bool {
+    let isolated = |key: &str| matches!(option(net, key).as_deref(), Some("private" | "vepa"));
     option(net, "com.docker.network.bridge.enable_icc").as_deref() != Some("false")
+        && !isolated("macvlan_mode")
+        && !isolated("ipvlan_flag")
 }
 
-/// The names the container sees: for each running peer on a shared network, its name, id prefix and
-/// aliases, at `127.77.0.<index>`.
+/// What the container knows of the others: for each running peer on a shared network its
+/// addresses (`#<number>` entries, which the loader routes to it) and, on user-defined
+/// networks, its name, id prefix and aliases; then its own interfaces (`@if` entries).
 pub fn hosts_of(name: &str) -> Vec<(String, String)> {
     let mine = container_networks(name);
     let mut out: Vec<(String, String)> = Vec::new();
@@ -1496,36 +1715,36 @@ pub fn hosts_of(name: &str) -> Vec<(String, String)> {
         else {
             continue;
         };
-        let theirs = container_networks(&peer);
-        let mut names: Vec<String> = Vec::new();
-        for (n, aliases) in &theirs {
-            if mine.iter().any(|(x, _)| x == n) {
-                names.extend(aliases.iter().cloned());
+        let id: String = c::read(&peer)
+            .get("id")
+            .map_or_else(String::new, |i| i.chars().take(12).collect());
+        for (net, aliases) in container_networks(&peer) {
+            if !mine.iter().any(|(x, _)| *x == net) || (peer != name && !talks(&net)) {
+                continue;
             }
-        }
-        let shared = peer == name
-            || theirs
-                .iter()
-                .any(|(n, _)| talks(n) && mine.iter().any(|(x, _)| x == n));
-        if !shared {
-            continue;
-        }
-        names.push(peer.clone());
-        if let Some(id) = c::read(&peer).get("id") {
-            names.push(id.chars().take(12).collect());
-        }
-        let fixed = fixed_address(&peer);
-        let address = fixed.clone().unwrap_or_else(|| format!("127.77.0.{idx}"));
-        // `#<index>` lines are the addresses the loader routes to the container.
-        if fixed.is_some() {
-            out.push((format!("#{idx}"), address.clone()));
-        }
-        for other in link_local_addresses(&peer) {
-            out.push((format!("#{idx}"), other));
-        }
-        for n in names {
-            if !out.iter().any(|(h, _)| *h == n) {
-                out.push((n, address.clone()));
+            let addresses: Vec<String> = [false, true]
+                .into_iter()
+                .filter_map(|six| crate::endpoints::address(&peer, &net, six))
+                .map(|a| a.to_string())
+                .collect();
+            if addresses.is_empty() {
+                continue;
+            }
+            let route = format!("#{idx}");
+            for a in addresses.iter().cloned().chain(link_local_addresses(&peer)) {
+                out.push((route.clone(), a));
+            }
+            // The default bridge has no names.
+            if net == "bridge" {
+                continue;
+            }
+            for n in aliases.iter().chain([&peer, &id]) {
+                for a in &addresses {
+                    let entry = (n.clone(), a.clone());
+                    if !n.is_empty() && !out.contains(&entry) {
+                        out.push(entry);
+                    }
+                }
             }
         }
     }
@@ -1546,6 +1765,12 @@ pub fn hosts_of(name: &str) -> Vec<(String, String)> {
             out.push((alias, address));
         }
     }
+    let nics = crate::endpoints::nics(name);
+    // An entry even without interfaces, so that a container disconnected from all learns it.
+    if nics.is_empty() {
+        out.push(("@if".into(), "-".into()));
+    }
+    out.extend(nics.iter().map(|n| ("@if".into(), n.field())));
     out
 }
 
@@ -1564,11 +1789,16 @@ fn hosts_file_of(id: u32, ctl: Option<&str>) -> PathBuf {
 pub fn publish_hosts() {
     let running = status::list();
     crate::pidns::publish(&running);
+    let names: Vec<String> = running
+        .iter()
+        .filter_map(|(_, f)| f.get("name").cloned())
+        .collect();
+    crate::endpoints::locked(|| crate::endpoints::allocate(&names));
     for (pid, f) in running {
         let Some(name) = f.get("name") else {
             continue;
         };
-        if container_networks(name).is_empty() {
+        if !c::spec(name).contains_key("networks") {
             continue;
         }
         let text: String = hosts_of(name)
@@ -1949,33 +2179,16 @@ pub fn builder_prune(args: &[String]) -> i32 {
 pub fn ensure_network(
     name: &str,
     labels: &[(String, String)],
-    internal: bool,
-    (subnet, gateway): (&str, &str),
-    options: &[(String, String)],
+    flags: &[(String, Option<String>)],
 ) -> Result<bool, String> {
     if network_exists(name) {
         return Ok(false);
     }
-    let id = random_id(&format!("network/{name}"));
-    let lab: serde_json::Map<String, Value> = labels
+    let labels: Map<String, Value> = labels
         .iter()
         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
         .collect();
-    let options: serde_json::Map<String, Value> = options
-        .iter()
-        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-        .collect();
-    let meta = json!({
-        "id": id, "driver": "bridge", "internal": internal, "attachable": false, "ipv6": false,
-        "labels": lab, "options": options, "created": iso8601(c::now()), "subnet": subnet, "gateway": gateway,
-    });
-    write_json(&meta_dir("networks").join(format!("{name}.json")), &meta)?;
-    emit(
-        "network",
-        "create",
-        &id,
-        &[("name", name), ("type", "bridge")],
-    );
+    make_network(name, flags, &labels)?;
     Ok(true)
 }
 

@@ -39,7 +39,7 @@ Elfo 是一个用 Rust 编写的加载器，可以在 Windows 上直接运行未
 | 内存 | 模拟的 `mmap`（私有写时复制、带回写的共享映射）、基于 RAM 的文件 |
 | 文件 | 默认使用真实磁盘，可选的 RAM 文件系统，虚拟的 `/proc`、`/dev`、`/etc/hosts`，Unix 权限 |
 | 进程 | 进程树、信号、定时器、SysV IPC、futex、管道、FIFO、伪终端、`inotify`、`eventfd`、`timerfd` |
-| 网络 | Winsock 套接字、guest 可见端口、虚拟地址 `127.77.0.n`、封闭网络 |
+| 网络 | Winsock 套接字、guest 可见端口、来自子网的地址（IPv4 和 IPv6）、内置 DNS、封闭网络 |
 | 容器 | 注册表、日志、事件、重启策略、健康检查、`exec`、`cp`、`diff`、`commit` |
 | 镜像 | Dockerfile 构建、rootfs 构建、OCI 和 `docker save` 镜像、pull 和 push |
 | Compose | 项目、网络、卷、profile、`depends_on`、`develop.watch` |

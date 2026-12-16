@@ -5,7 +5,7 @@ section: Concepts
 
 # Networking
 
-Elfo does not create virtual network adapters. Guest sockets are real Winsock sockets. The loader translates ports, and it routes traffic between containers through virtual loopback addresses.
+Elfo does not create virtual network adapters. Guest sockets are real Winsock sockets. The loader translates ports and addresses, and carries the traffic between containers over the loopback: a container sees its own interfaces, addresses and routes, and the address of whoever talks to it.
 
 ## Ports
 
@@ -29,29 +29,32 @@ A TCP connection from a container to its own `127.0.0.1` or `::1` is carried ove
 
 | Mode | Behavior |
 | --- | --- |
-| default or `bridge` | Normal networking through Winsock, with the project network described below |
+| default or `bridge` | An interface per network, with its address; the default `bridge` network is `172.17.0.0/16` |
 | `host` | Guest ports are the host ports |
-| `none` | Closed: only loopback and the unspecified address work; anything else fails with `ENETUNREACH` |
+| `none` | Only `lo`: the loopback and the unspecified address work; anything else fails with `ENETUNREACH` |
 | `internal` network | Same closed behavior, with only the `privateNetworkClientServer` capability |
 
 A service is treated as `internal` when all of its networks are internal. A service that names a network that is not declared is an error.
 
-## Project networks and virtual addresses
+## Addresses and networks
 
-Services of a Compose project (and containers that share a user network) reach each other through addresses of the form `127.77.0.n`.
+Every container is on at least one network and takes an address from its subnet, as with Docker.
 
-- In a Compose project, `n` is the service's position in the file, starting at 1. A project can have at most 250 services.
-- For `run` containers on user networks, each container receives an index from 1 to 250, saved as `index` in its spec. At most 250 containers can be on networks at once.
+- `docker run` without `--network` uses the default `bridge` (`172.17.0.0/16`, gateway `.1`). A user-defined network without `--subnet` gets the next free pool (`172.18.0.0/16`, ...), and `--ipv6` without a subnet gets a `fd00::/8` one.
+- Without a fixed address, a container takes the lowest free one of the subnet (`ip_range` narrows it; the gateway and `aux_addresses` are left alone). `--ip`, `--ip6`, `ipv4_address` and `ipv6_address` need a network created with a subnet, and an address in use is refused.
+- IPv6 addresses work like IPv4 ones: containers reach each other through them, `accept` and `recvfrom` report them, and DNS answers `AAAA` for them.
+- Each network is an interface (`eth0`, `eth1`, ..., or the name given with `interface_name` or `com.docker.network.endpoint.ifname`) with its MAC, MTU and link-local address. `ip addr`, `ip route`, `/proc/net/route`, `/proc/net/dev`, `/proc/net/if_inet6`, `/proc/net/ipv6_route` and `/sys/class/net` show them.
+- The host reaches a container through its published ports, and the container sees the gateway as the caller.
 
-A connection to `127.77.0.n:port` is routed to the real host port that the service published. The mapping lives in a shared section named `Local\elfo-net-<hash of the project>` with 2048 entries. If the target service is not listening, the connection goes to port 1 and is refused, which is what the caller expects.
+A connection to a container's address is routed to the real host port that it listens on. The mapping lives in a shared section named `Local\elfo-net-<hash>`. A port with nobody listening is refused, an unused address of the subnet is unreachable (`EHOSTUNREACH`), and containers that share no network do not reach each other.
 
 ## Name resolution
 
 In a container, Elfo mounts its own `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` over whatever the image brings, as Docker does. Without `hostname`, a container's hostname is its short id.
 
-- `/etc/hosts` maps these names to `127.77.0.n` for services sharing a network (never for `network_mode: none`): the service name, its `aliases`, and `container_name`. A service can reach itself by name. `extra_hosts` entries are added.
-- For `run` containers, `hosts_of` computes the container name, the 12-character id and the network aliases of the running peers on shared networks. The list is written to `elfo-hosts-<pid>.txt` in the container's control folder (lines of `ip<TAB>name`), and the control thread refreshes `/etc/hosts` while the container runs.
-- `/etc/resolv.conf` uses the host's DNS servers (at most 3), unless `dns` or `dns_search` is set.
+- On user-defined networks, `/etc/resolv.conf` points to the embedded DNS server, `127.0.0.11`. It answers `A`, `AAAA` and `PTR` for container names, service names, aliases and ids of the peers on shared networks, and passes other names to the `dns` servers or the host's. It answers over UDP.
+- The same names are also written to `/etc/hosts`, which follows containers as they start and stop. `extra_hosts` entries are added.
+- On the default `bridge` there are no names, as in Docker: only `--link` adds them.
 
 ## Compose example
 
@@ -70,17 +73,23 @@ networks:
   back: {}
 ```
 
-Here `web` resolves `db` to a `127.77.0.n` address and connects to it; the host reaches `web` on port 8080.
+Here `web` resolves `db` to its address on `back` and connects to it; the host reaches `web` on port 8080.
 
 ## Docker network commands
 
-`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` and `prune` exist and store metadata under `ELFO_HOME\meta\networks`. `--subnet` and `--gateway` (Compose `ipam.config`) are stored and shown by `inspect`. Only the `bridge` driver exists (`local` is also accepted); other drivers are an error.
+`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` and `prune` work and keep their data under `ELFO_HOME\meta\networks`. `create` takes `--driver`, `--subnet`, `--gateway`, `--ip-range`, `--aux-address`, `--ipv6`, `--ipv4=false`, `--internal`, `--attachable`, `--label` and `-o`; Compose `ipam.config` and `enable_ipv6` do the same. Overlapping subnets are refused.
 
-`network connect` takes `--ip`, `--link-local-ip`, `--link` and `--alias`; as with Docker, `--ip` needs a network created with `--subnet`. Of the bridge options (`-o`, Compose `driver_opts`), `enable_icc=false` keeps the containers from reaching each other, `enable_ip_masquerade=false` keeps them from the outside and `host_binding_ipv4` sets where ports without an address listen; the others are only recorded. `--ip6` is shown by `inspect` but not routed.
+| Driver | Behavior |
+| --- | --- |
+| `bridge` | The default |
+| `macvlan`, `ipvlan` | Containers have their own addresses and publish no ports. `parent`, `macvlan_mode`, `ipvlan_mode` and `ipvlan_flag` are checked; the `private` and `vepa` modes keep the containers from each other |
+| `host`, `null` | Only the predefined `host` and `none` networks |
+| `overlay` | Docker's error for a node that is not a swarm manager |
+
+`network connect` takes `--ip`, `--ip6`, `--link-local-ip`, `--link`, `--alias` and `--driver-opt`. Of the driver options (`-o`, Compose `driver_opts`), `enable_icc=false` keeps the containers from reaching each other, `enable_ip_masquerade=false` keeps them from the outside, `host_binding_ipv4` sets where ports without an address listen, `com.docker.network.driver.mtu` sets the MTU and `com.docker.network.container_iface_prefix` the interface name. Per endpoint, `com.docker.network.endpoint.ifname` and `com.docker.network.endpoint.sysctls` work. The others are only recorded.
 
 ## Limits
 
 - `sctp` is treated as TCP.
-- Port 1 stands in for "not listening".
-- A fixed address (`--ip`, `ipv4_address`) on a user-defined network is honored; without one, containers reach each other at `127.77.0.n`. Subnets are not enforced.
-- `netlink` shows `lo` and the container's own `eth0`, with its address and MAC; with `network_mode: host`, it shows the host's adapters.
+- `macvlan` and `ipvlan` containers are reached only by containers of this computer: putting them on the physical network would need a network adapter driver in Windows.
+- With `network_mode: host`, `netlink` and `/proc/net` show the host's adapters.

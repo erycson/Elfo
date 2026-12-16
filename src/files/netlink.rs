@@ -4,6 +4,7 @@
 //! `eth0`, `eth1`... The Windows names and indices do not appear.
 
 use std::ffi::c_void;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
     IP_ADAPTER_ADDRESSES_LH,
@@ -55,17 +56,31 @@ pub fn interfaces() -> Vec<Interface> {
     if crate::ports::isolated() {
         return v;
     }
-    // A container has its own `eth0`, with the address and MAC Docker would give it.
-    if let Some((ip, mac)) = crate::ports::identity() {
-        v.push(Interface {
-            name: crate::ports::interface_name(),
-            index: 2,
-            mac,
-            mtu: 1500,
-            flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST,
-            v4: vec![(ip, 16)],
-            v6: Vec::new(),
-        });
+    // A container has its own interfaces, one per network.
+    let nics = crate::ports::nics();
+    if !nics.is_empty() {
+        for (n, nic) in (2..).zip(nics) {
+            let v4 = nic.v4.and_then(|c| match c.addr {
+                IpAddr::V4(a) => Some((a.octets(), c.prefix)),
+                IpAddr::V6(_) => None,
+            });
+            let mut v6 = Vec::new();
+            if let Some(c) = nic.v6
+                && let IpAddr::V6(a) = c.addr
+            {
+                v6.push((a.octets(), c.prefix));
+                v6.push((crate::ipam::link_local(nic.mac).octets(), 64));
+            }
+            v.push(Interface {
+                name: nic.name,
+                index: n,
+                mac: nic.mac,
+                mtu: nic.mtu,
+                flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST,
+                v4: v4.into_iter().collect(),
+                v6,
+            });
+        }
         return v;
     }
     let mut size = 16384u32;
@@ -134,6 +149,57 @@ pub fn interfaces() -> Vec<Interface> {
     v
 }
 
+/// An entry of the main routing table.
+pub struct Route {
+    pub interface: String,
+    pub index: u32,
+    pub destination: IpAddr,
+    pub prefix: u8,
+    /// Unspecified for the subnet of the interface itself.
+    pub gateway: IpAddr,
+}
+
+impl Route {
+    fn family(&self) -> u8 {
+        if self.destination.is_ipv4() { 2 } else { 10 }
+    }
+}
+
+/// The main routing table of a container: each subnet on its interface, and a default route
+/// per family through the first network that reaches outside. None with the host's network.
+pub fn routes() -> Vec<Route> {
+    let mut out: Vec<Route> = Vec::new();
+    let closed = crate::ports::is_closed();
+    let zero4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let zero6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    let (mut default4, mut default6) = (false, false);
+    for (index, n) in (2..).zip(crate::ports::nics()) {
+        for (subnet, gateway, zero, done) in [
+            (n.v4, n.gw4.map(IpAddr::V4), zero4, &mut default4),
+            (n.v6, n.gw6.map(IpAddr::V6), zero6, &mut default6),
+        ] {
+            let Some(subnet) = subnet else { continue };
+            let mut add = |destination, prefix, gateway| {
+                out.push(Route {
+                    interface: n.name.clone(),
+                    index,
+                    destination,
+                    prefix,
+                    gateway,
+                });
+            };
+            if let Some(gateway) = gateway.filter(|_| !closed && !*done) {
+                add(zero, 0, gateway);
+                *done = true;
+            }
+            add(subnet.network(), subnet.prefix, zero);
+        }
+    }
+    // As the kernel lists them: the default first.
+    out.sort_by_key(|r| (r.family(), r.prefix != 0));
+    out
+}
+
 // ----------------------------------------------------------------------------------------------
 // Netlink
 
@@ -143,6 +209,7 @@ const RTM_NEWLINK: u16 = 16;
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
+const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_DUMP: u16 = 0x300;
@@ -193,8 +260,16 @@ fn new_link(i: &Interface, seq: u32, pid: u32, flags: u16) -> Vec<u8> {
 }
 
 fn new_address(i: &Interface, family: u8, end: &[u8], prefix: u8, seq: u32, pid: u32) -> Vec<u8> {
-    let scope = if i.index == 1 { 254u8 } else { 0 };
-    let mut c = vec![family, prefix, 0, scope];
+    // Host, link or universe.
+    let scope = if i.index == 1 {
+        254u8
+    } else if family == 10 && end.starts_with(&[0xfe, 0x80]) {
+        253
+    } else {
+        0
+    };
+    // IFA_F_PERMANENT: not an address that was leased.
+    let mut c = vec![family, prefix, 0x80, scope];
     c.extend_from_slice(&i.index.to_le_bytes());
     attribute(&mut c, 1, end);
     attribute(&mut c, 2, end);
@@ -204,6 +279,39 @@ fn new_address(i: &Interface, family: u8, end: &[u8], prefix: u8, seq: u32, pid:
         attribute(&mut c, 4, &broadcast(a, prefix));
     }
     message(RTM_NEWADDR, NLM_F_MULTI, seq, pid, &c)
+}
+
+fn new_route(r: &Route, seq: u32, pid: u32) -> Vec<u8> {
+    let bytes = |a: IpAddr| match a {
+        IpAddr::V4(a) => a.octets().to_vec(),
+        IpAddr::V6(a) => a.octets().to_vec(),
+    };
+    let direct = r.gateway.is_unspecified();
+    // Main table; set at boot (3) or by the kernel (2); link or universe scope; unicast.
+    let (protocol, scope) = if direct { (2u8, 253u8) } else { (3, 0) };
+    let mut c = vec![
+        r.family(),
+        r.prefix,
+        0,
+        0,
+        254,
+        protocol,
+        scope,
+        1,
+        0,
+        0,
+        0,
+        0,
+    ];
+    attribute(&mut c, 15, &254u32.to_le_bytes());
+    if r.prefix != 0 {
+        attribute(&mut c, 1, &bytes(r.destination));
+    }
+    if !direct {
+        attribute(&mut c, 5, &bytes(r.gateway));
+    }
+    attribute(&mut c, 4, &r.index.to_le_bytes());
+    message(RTM_NEWROUTE, NLM_F_MULTI, seq, pid, &c)
 }
 
 /// Packs messages into datagrams that fit in the reader's buffer.
@@ -293,8 +401,15 @@ pub fn reply(request: &[u8], pid: u32) -> Vec<Vec<u8>> {
                     }
                 }
             }
-            // No routing table: the dump comes back empty.
-            RTM_GETROUTE if dump => {}
+            RTM_GETROUTE if dump => {
+                let family = body.first().copied().unwrap_or(0);
+                r.extend(
+                    routes()
+                        .iter()
+                        .filter(|x| family == 0 || family == x.family())
+                        .map(|x| new_route(x, seq, pid)),
+                );
+            }
             _ => {
                 output.push(error(seq, pid, 95, m));
                 continue;

@@ -65,5 +65,5 @@ Un invitado que accede a memoria más allá del final de un archivo mapeado o fu
 ## Un contenedor no puede alcanzar otro servicio
 
 - Los servicios deben compartir una red, y ninguno puede usar `network_mode: none`.
-- Usa el nombre del servicio o un alias, no una IP: sin `ipv4_address`, las direcciones son `127.77.0.n` y dependen de la posición del servicio en el archivo.
+- Usa el nombre del servicio o un alias, no una IP: sin `ipv4_address`, el contenedor toma una dirección libre de la subred, que puede cambiar.
 - Un servicio que no está escuchando produce "connection refused".

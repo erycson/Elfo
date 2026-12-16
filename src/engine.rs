@@ -136,9 +136,19 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     }
     fetch_image(&r.image, &r.pull)?;
     c::create(&name, "", "", "", &r.image, r.rm)?;
-    if !r.networks.is_empty() {
-        let list: Vec<serde_json::Value> = r
-            .networks
+    let mut doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    // Without `--network`, the container is on the default bridge.
+    let networks = if r.networks.is_empty()
+        && matches!(
+            doc["services"]["app"]["network_mode"].as_str(),
+            None | Some("bridge" | "default")
+        ) {
+        vec!["bridge".to_string()]
+    } else {
+        r.networks.clone()
+    };
+    if !networks.is_empty() {
+        let list: Vec<serde_json::Value> = networks
             .iter()
             .map(|n| serde_json::json!({"name": n, "aliases": r.aliases}))
             .collect();
@@ -148,7 +158,6 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
             &serde_json::Value::Array(list).to_string(),
         );
         let index = crate::resources::container_index(&name)?;
-        let mut doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         doc["services"]["app"]["x-elfo-index"] = serde_json::json!(index.to_string());
         doc["services"]["app"]["x-elfo-project"] = serde_json::json!("elfo-net");
         text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
@@ -1176,7 +1185,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
             "Labels": labels,
             "Hostname": hostname_of(&spec, st.get("id")),
         },
-        "NetworkSettings": network_settings(&spec),
+        "NetworkSettings": network_settings(&cname, &spec),
     }))
 }
 
@@ -1190,29 +1199,56 @@ fn hostname_of(spec: &std::collections::BTreeMap<String, String>, id: Option<&St
         .unwrap_or_else(|| id.cloned().unwrap_or_default())
 }
 
-/// `IPAddress` and `MacAddress` as the container's `eth0` shows them.
-fn network_settings(spec: &std::collections::BTreeMap<String, String>) -> serde_json::Value {
+/// The addresses of a running container on its networks; the top-level ones are those of
+/// its first network.
+fn network_settings(
+    name: &str,
+    spec: &std::collections::BTreeMap<String, String>,
+) -> serde_json::Value {
     let m = spec
         .get("file")
         .and_then(|f| std::fs::read_to_string(f).ok())
         .and_then(|t| crate::compose::parse(&t).ok());
-    let Some(m) = m else {
-        return json!({"Ports": {}});
+    let running = c::running(name).is_some();
+    let nics = if running {
+        crate::endpoints::nics(name)
+    } else {
+        Vec::new()
     };
-    let index = spec.get("index").and_then(|i| i.parse::<u8>().ok());
-    let ip: std::net::Ipv4Addr = m.ipv4.parse().unwrap_or_else(|_| match index {
-        Some(i) => std::net::Ipv4Addr::new(127, 77, 0, i),
-        None => std::net::Ipv4Addr::new(172, 17, 0, 2),
+    let mut networks = serde_json::Map::new();
+    let mut first = None;
+    for (i, (net, aliases)) in crate::resources::container_networks(name)
+        .into_iter()
+        .enumerate()
+    {
+        let nic = nics.get(i);
+        let text = |x: Option<String>| x.unwrap_or_default();
+        let entry = json!({
+            "Aliases": aliases,
+            "IPAddress": text(nic.and_then(|n| n.v4).map(|c| c.addr.to_string())),
+            "IPPrefixLen": nic.and_then(|n| n.v4).map_or(0, |c| c.prefix),
+            "Gateway": text(nic.and_then(|n| n.gw4).map(|g| g.to_string())),
+            "GlobalIPv6Address": text(nic.and_then(|n| n.v6).map(|c| c.addr.to_string())),
+            "GlobalIPv6PrefixLen": nic.and_then(|n| n.v6).map_or(0, |c| c.prefix),
+            "IPv6Gateway": text(nic.and_then(|n| n.gw6).map(|g| g.to_string())),
+            "MacAddress": text(nic.map(|n| n.mac.map(|b| format!("{b:02x}")).join(":"))),
+        });
+        first.get_or_insert_with(|| entry.clone());
+        networks.insert(net, entry);
+    }
+    let mut out = first.unwrap_or_else(|| {
+        json!({
+            "IPAddress": "", "IPPrefixLen": 0, "Gateway": "", "MacAddress": "",
+            "GlobalIPv6Address": "",
+        })
     });
-    json!({
-        "Ports": {},
-        "IPAddress": ip.to_string(),
-        "IPPrefixLen": 16,
-        "Gateway": "",
-        "MacAddress": crate::compose::mac_of(&m, ip.octets()),
-        "GlobalIPv6Address": m.ipv6,
-        "LinkLocalIPv4Addresses": m.link_local,
-    })
+    if let Some(entry) = out.as_object_mut() {
+        entry.remove("Aliases");
+    }
+    out["Ports"] = json!({});
+    out["LinkLocalIPv4Addresses"] = json!(m.map(|m| m.link_local).unwrap_or_default());
+    out["Networks"] = serde_json::Value::Object(networks);
+    out
 }
 
 /// `HostConfig` resource fields (what `docker inspect` shows), from the container's manifest.

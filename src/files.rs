@@ -5,6 +5,7 @@
 
 pub mod cache;
 pub(crate) mod disk;
+mod dns;
 pub mod etc;
 pub mod fifo;
 pub mod inotify;

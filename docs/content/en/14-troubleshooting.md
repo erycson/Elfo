@@ -65,5 +65,5 @@ A guest that touches memory past the end of a mapped file or outside any mapping
 ## Container cannot reach another service
 
 - Services must share a network, and none of them may use `network_mode: none`.
-- Use the service name or an alias, not an IP: unless `ipv4_address` is set, addresses are `127.77.0.n` and depend on the service's position in the file.
+- Use the service name or an alias, not an IP: unless `ipv4_address` is set, a container takes a free address of the subnet, which may change.
 - A service that is not listening produces "connection refused".

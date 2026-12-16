@@ -8,11 +8,14 @@
 //! reverse (real -> guest) lives in each process: `fork` inherits it, and the addresses the guest
 //! sees (getsockname, accept, recvfrom) show its own port.
 
+use crate::ipam::Cidr;
 use crate::section;
+use crate::sys::errno::{EHOSTUNREACH, ENETUNREACH};
 use crate::tree;
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering::Relaxed};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 /// A published port (`-p [ip:]host:guest[/proto]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +122,14 @@ static CLOSED: AtomicBool = AtomicBool::new(false);
 /// that the service published in a table every container of the project can read.
 const ENTRIES: usize = 2048;
 
+/// The source ports of the connections between containers: which container made each one, per
+/// protocol (TCP, then UDP). The server's side shows that container's address instead of the
+/// loopback the bytes really come from.
+const SOURCES: usize = 2 << 16;
+
+/// Flag of a source: the container connected to its own loopback.
+pub const OWN_LOOPBACK: u16 = 0x8000;
+
 #[repr(C)]
 struct Entry {
     /// `service << 16 | guest port`; 0 is a free entry. Claimed first, then `real` is set.
@@ -149,7 +160,7 @@ pub fn join_project(project: &str, service: u32) {
         *NETWORK.lock().expect("ports") = None;
         return;
     }
-    let size = (ENTRIES * size_of::<Entry>()) as u64;
+    let size = (ENTRIES * size_of::<Entry>() + SOURCES * size_of::<AtomicU16>()) as u64;
     let name = format!(r"Local\elfo-net-{:016x}", project_name_hash(project));
     let Some((sec, _)) = section::with_name(&name, size) else {
         return;
@@ -171,6 +182,11 @@ pub fn join_project(project: &str, service: u32) {
     });
 }
 
+fn sources(n: &Network) -> &[AtomicU16] {
+    // SAFETY: the view holds SOURCES counters after the entries and is never unmapped.
+    unsafe { std::slice::from_raw_parts(n.frame.add(ENTRIES).cast::<AtomicU16>(), SOURCES) }
+}
+
 fn entries(n: &Network) -> &[Entry] {
     // SAFETY: the view holds ENTRIES entries and is never unmapped.
     unsafe { std::slice::from_raw_parts(n.frame, ENTRIES) }
@@ -180,30 +196,26 @@ fn entries(n: &Network) -> &[Entry] {
 fn publish(guest: u16, real: u16, udp: bool) {
     let guard = NETWORK.lock().expect("ports");
     let Some(n) = guard.as_ref() else { return };
+    // A server's port is nobody's source port.
+    sources(n)[usize::from(udp) << 16 | usize::from(real)].store(0, Ordering::SeqCst);
     let key = table_key(n.service, guest, udp);
     for e in entries(n) {
-        let k = e.key.load(std::sync::atomic::Ordering::SeqCst);
+        let k = e.key.load(Ordering::SeqCst);
         if k == key
             || (k == 0
                 && e.key
-                    .compare_exchange(
-                        0,
-                        key,
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
-                    )
+                    .compare_exchange(0, key, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok())
         {
-            e.real
-                .store(u32::from(real), std::sync::atomic::Ordering::SeqCst);
+            e.real.store(u32::from(real), Ordering::SeqCst);
             return;
         }
     }
 }
 
-/// Entry of the shared table: UDP and TCP have separate ports (bit 31 marks UDP).
+/// Entry of the shared table: UDP and TCP have separate ports (bit 30 marks UDP).
 fn table_key(service: u32, guest: u16, udp: bool) -> u32 {
-    u32::from(udp) << 31 | service << 16 | u32::from(guest)
+    u32::from(udp) << 30 | service << 16 | u32::from(guest)
 }
 
 /// Host port of service `service`'s guest port, if it is listening.
@@ -213,51 +225,331 @@ fn lookup(service: u32, guest: u16, udp: bool) -> Option<u16> {
     let key = table_key(service, guest, udp);
     entries(n)
         .iter()
-        .find(|e| e.key.load(std::sync::atomic::Ordering::SeqCst) == key)
-        .map(|e| e.real.load(std::sync::atomic::Ordering::SeqCst))
+        .find(|e| e.key.load(Ordering::SeqCst) == key)
+        .map(|e| e.real.load(Ordering::SeqCst))
         .filter(|&r| r != 0)
         .map(|r| r as u16)
 }
 
-/// A connect to a service's address (`h` is a Windows `sockaddr_in`): the real address to use.
-/// A service that is not listening gets a port nobody listens on, so the connect is refused.
-pub fn route_to_service(h: &mut [u8], udp: bool) -> bool {
-    if h.len() < 16 || h[0..2] != [2, 0] {
-        return false;
-    }
-    let dest = [h[4], h[5], h[6], h[7]];
-    let service = if dest[0..3] == [127, 77, 0] && dest[3] != 0 {
-        u32::from(dest[3])
-    } else if let Some(s) =
-        crate::files::etc::route_of(&format!("{}.{}.{}.{}", dest[0], dest[1], dest[2], dest[3]))
-    {
-        s
-    } else {
-        // The container's own address is the machine itself.
-        if IDENTITY
-            .lock()
-            .expect("ports")
-            .is_some_and(|(ip, _)| ip == dest)
-        {
-            h[4..8].copy_from_slice(&[127, 0, 0, 1]);
+/// The container and guest port that listen on the host port `real`.
+fn served_by(real: u16, udp: bool) -> Option<(u32, u16)> {
+    let guard = NETWORK.lock().expect("ports");
+    let n = guard.as_ref()?;
+    entries(n).iter().find_map(|e| {
+        let key = e.key.load(Ordering::SeqCst);
+        let same = key != 0
+            && (key >> 30 & 1 != 0) == udp
+            && e.real.load(Ordering::SeqCst) == u32::from(real);
+        same.then_some((key >> 16 & 0x3fff, key as u16))
+    })
+}
+
+/// This container's number on the networks; 0 is none.
+pub fn my_service() -> u32 {
+    NETWORK
+        .lock()
+        .expect("ports")
+        .as_ref()
+        .map_or(0, |n| n.service)
+}
+
+/// Records that the connection from host port `real` comes from this container. `flags` is
+/// `OWN_LOOPBACK` or 0.
+pub fn source(real: u16, udp: bool, flags: u16) {
+    let guard = NETWORK.lock().expect("ports");
+    let Some(n) = guard.as_ref() else { return };
+    sources(n)[usize::from(udp) << 16 | usize::from(real)]
+        .store(n.service as u16 | flags, Ordering::SeqCst);
+    // A server that had this port is gone.
+    for e in entries(n) {
+        let key = e.key.load(Ordering::SeqCst);
+        if key != 0 && (key >> 30 & 1 != 0) == udp {
+            let _ = e
+                .real
+                .compare_exchange(u32::from(real), 0, Ordering::SeqCst, Ordering::SeqCst);
         }
-        return false;
-    };
-    if NETWORK.lock().expect("ports").is_none() {
-        return false;
     }
-    let guest = u16::from_be_bytes([h[2], h[3]]);
-    let real = lookup(service, guest, udp).unwrap_or(1);
-    h[2..4].copy_from_slice(&real.to_be_bytes());
-    h[4..8].copy_from_slice(&[127, 0, 0, 1]);
+}
+
+/// The container that connected from host port `real`, with its flags. A TCP record is
+/// consumed: the port may be anybody's next.
+fn source_of(real: u16, udp: bool) -> Option<u16> {
+    let guard = NETWORK.lock().expect("ports");
+    let n = guard.as_ref()?;
+    let cell = &sources(n)[usize::from(udp) << 16 | usize::from(real)];
+    let v = if udp {
+        cell.load(Ordering::SeqCst)
+    } else {
+        cell.swap(0, Ordering::SeqCst)
+    };
+    (v != 0).then_some(v)
+}
+
+/// Where Docker's embedded DNS server answers on user-defined networks.
+pub const DNS: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 11);
+
+/// What a destination is to the container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Beyond the container networks.
+    Outside,
+    /// The container's own loopback.
+    Loopback,
+    /// The container's own address on a network.
+    Own,
+    /// Another container.
+    Peer,
+    /// The gateway of a network: the machine that runs the containers.
+    Gateway,
+    /// The embedded DNS server.
+    Dns,
+}
+
+/// The address and port of a Windows `sockaddr_in`/`sockaddr_in6`; a mapped IPv4 address is
+/// given as IPv4.
+pub fn address_of(h: &[u8]) -> Option<(IpAddr, u16)> {
+    let port = u16::from_be_bytes([*h.get(2)?, *h.get(3)?]);
+    let ip = match u16::from_le_bytes([h[0], h[1]]) {
+        2 if h.len() >= 8 => IpAddr::V4(Ipv4Addr::new(h[4], h[5], h[6], h[7])),
+        10 | 23 if h.len() >= 24 => {
+            let a = Ipv6Addr::from(<[u8; 16]>::try_from(&h[8..24]).expect("16 bytes"));
+            a.to_ipv4_mapped().map_or(IpAddr::V6(a), IpAddr::V4)
+        }
+        _ => return None,
+    };
+    Some((ip, port))
+}
+
+/// Writes `ip` into a sockaddr of either family; an IPv6 one takes IPv4 in the mapped form.
+pub fn set_address(h: &mut [u8], ip: IpAddr) -> bool {
+    let six = matches!(h.first(), Some(10 | 23)) && h.len() >= 24;
+    match ip {
+        IpAddr::V4(a) if six => h[8..24].copy_from_slice(&a.to_ipv6_mapped().octets()),
+        IpAddr::V4(a) if h.len() >= 8 => h[4..8].copy_from_slice(&a.octets()),
+        IpAddr::V6(a) if six => h[8..24].copy_from_slice(&a.octets()),
+        _ => return false,
+    }
     true
 }
 
-/// The container's own address and MAC (what `eth0` shows); None with the host's network.
-static IDENTITY: Mutex<Option<([u8; 4], [u8; 6])>> = Mutex::new(None);
+fn loopback_like(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    }
+}
 
-pub fn identify(ip: [u8; 4], mac: [u8; 6]) {
-    *IDENTITY.lock().expect("ports") = Some((ip, mac));
+/// A host port where nothing listens, held so that nothing can: what reaches it is refused.
+fn dead_port(udp: bool) -> u16 {
+    static DEAD: [OnceLock<u16>; 2] = [const { OnceLock::new() }; 2];
+    *DEAD[usize::from(udp)].get_or_init(|| crate::files::socket::hold_port(udp))
+}
+
+/// A refusal from this TCP host port is certain: no need to ask again.
+pub fn is_dead(real: u16) -> bool {
+    real == dead_port(false)
+}
+
+/// Where a `connect` or `sendto` goes: rewrites the Windows sockaddr `h` to the real address,
+/// or says why Linux would fail.
+pub fn route(h: &mut [u8], udp: bool) -> Result<Route, i64> {
+    let Some((ip, port)) = address_of(h) else {
+        return Ok(Route::Outside);
+    };
+    if ip == IpAddr::V4(DNS) && port == 53 && nics().iter().any(|n| n.dns) {
+        // Answered inside the loader; over TCP nobody listens.
+        if !udp {
+            h[2..4].copy_from_slice(&dead_port(false).to_be_bytes());
+        }
+        return Ok(Route::Dns);
+    }
+    let own = is_own(ip);
+    // 127.77.0.<n>: the address of service <n> of a project without address records.
+    let numbered = match ip {
+        IpAddr::V4(a) if a.octets()[..3] == [127, 77, 0] && a.octets()[3] != 0 => {
+            Some(u32::from(a.octets()[3]))
+        }
+        _ => None,
+    };
+    if let Some(service) = numbered.or_else(|| crate::files::etc::peer_at(ip))
+        && !own
+        && my_service() != 0
+    {
+        // A published port, or the port a peer used to write to us.
+        let real = lookup(service, port, udp).unwrap_or_else(|| {
+            let wrote = udp && source_peek(port, true) == Some(service as u16);
+            if wrote { port } else { dead_port(udp) }
+        });
+        h[2..4].copy_from_slice(&real.to_be_bytes());
+        set_address(h, loopback_like(ip));
+        return Ok(Route::Peer);
+    }
+    if ip.is_loopback() || ip.is_unspecified() {
+        h[2..4].copy_from_slice(&for_connection(port, udp).to_be_bytes());
+        return Ok(Route::Loopback);
+    }
+    if own {
+        h[2..4].copy_from_slice(&for_connection(port, udp).to_be_bytes());
+        set_address(h, loopback_like(ip));
+        return Ok(Route::Own);
+    }
+    let nics = nics();
+    let gateway = nics.iter().any(|n| {
+        n.gw4.is_some_and(|g| IpAddr::V4(g) == ip) || n.gw6.is_some_and(|g| IpAddr::V6(g) == ip)
+    });
+    if CLOSED.load(Relaxed) {
+        // An internal network reaches its gateway, and nothing beyond.
+        if !gateway {
+            return Err(-ENETUNREACH);
+        }
+    }
+    if gateway {
+        set_address(h, loopback_like(ip));
+        return Ok(Route::Gateway);
+    }
+    // An address of one of our subnets that nobody has does not answer ARP.
+    if nics
+        .iter()
+        .any(|n| n.v4.is_some_and(|c| c.contains(ip)) || n.v6.is_some_and(|c| c.contains(ip)))
+    {
+        return Err(-EHOSTUNREACH);
+    }
+    // Without IPv6 the container has no route for it.
+    if ip.is_ipv6() && !nics.is_empty() && nics.iter().all(|n| n.v6.is_none()) {
+        return Err(-ENETUNREACH);
+    }
+    Ok(Route::Outside)
+}
+
+fn source_peek(real: u16, udp: bool) -> Option<u16> {
+    let guard = NETWORK.lock().expect("ports");
+    let n = guard.as_ref()?;
+    let v = sources(n)[usize::from(udp) << 16 | usize::from(real)].load(Ordering::SeqCst);
+    (v != 0).then_some(v & !OWN_LOOPBACK)
+}
+
+/// `ip` is one of the container's addresses on its networks.
+pub fn is_own(ip: IpAddr) -> bool {
+    nics()
+        .iter()
+        .any(|n| n.v4.is_some_and(|c| c.addr == ip) || n.v6.is_some_and(|c| c.addr == ip))
+}
+
+/// The address of this container of the family of `like`.
+pub fn own_address(like: IpAddr) -> Option<IpAddr> {
+    let nics = nics();
+    match like {
+        IpAddr::V4(_) => nics.iter().find_map(|n| n.v4.map(|c| c.addr)),
+        IpAddr::V6(_) => nics.iter().find_map(|n| n.v6.map(|c| c.addr)),
+    }
+}
+
+/// What the guest must see for data that really came from `h` over the loopback: the sender's
+/// address and port, and this container's address it wrote to. `local` is our guest port.
+/// `None`: the sender is what `h` says.
+pub fn seen(h: &[u8], local: u16, udp: bool) -> Option<(IpAddr, u16, Option<IpAddr>)> {
+    let (ip, port) = address_of(h)?;
+    let mine = my_service();
+    if !ip.is_loopback() || mine == 0 {
+        return None;
+    }
+    let of = |service: u32, like: IpAddr| {
+        if service == mine {
+            own_address(like)
+        } else {
+            crate::files::etc::address_of_peer(service, like.is_ipv6())
+        }
+    };
+    // A reply from a server: its real port is one of the table's.
+    if udp && let Some((service, guest)) = served_by(port, true) {
+        if service == mine {
+            return None;
+        }
+        return Some((of(service, ip)?, guest, own_address(ip)));
+    }
+    match source_of(port, udp) {
+        Some(v) if v & OWN_LOOPBACK != 0 => None,
+        Some(v) => Some((of(u32::from(v), ip)?, port, own_address(ip))),
+        // Nobody of ours: the machine itself, through a published port, which a container
+        // sees as its gateway.
+        None => {
+            let published = PUBLISHED
+                .lock()
+                .expect("ports")
+                .iter()
+                .any(|p| p.guest == local && p.udp == udp);
+            let nics = nics();
+            let gateway = match ip {
+                IpAddr::V4(_) => nics.iter().find_map(|n| n.gw4.map(IpAddr::V4)),
+                IpAddr::V6(_) => nics.iter().find_map(|n| n.gw6.map(IpAddr::V6)),
+            };
+            published
+                .then(|| gateway.map(|g| (g, port, own_address(ip))))
+                .flatten()
+        }
+    }
+}
+
+/// An interface of the container besides the loopback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nic {
+    pub name: String,
+    pub mac: [u8; 6],
+    pub mtu: u32,
+    pub v4: Option<Cidr>,
+    pub gw4: Option<Ipv4Addr>,
+    pub v6: Option<Cidr>,
+    pub gw6: Option<Ipv6Addr>,
+    /// A user-defined network: the embedded DNS server answers.
+    pub dns: bool,
+}
+
+impl Nic {
+    /// The form of the peers file, which updates a running container's interfaces.
+    pub fn field(&self) -> String {
+        let text = |x: Option<String>| x.unwrap_or_default();
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            self.name,
+            self.mac.map(|b| format!("{b:02x}")).join(":"),
+            self.mtu,
+            text(self.v4.map(|c| c.to_string())),
+            text(self.gw4.map(|c| c.to_string())),
+            text(self.v6.map(|c| c.to_string())),
+            text(self.gw6.map(|c| c.to_string())),
+            u8::from(self.dns),
+        )
+    }
+
+    pub fn from_field(t: &str) -> Option<Nic> {
+        let mut f = t.split('|');
+        let name = f.next()?.to_string();
+        let mut mac = [0; 6];
+        for (m, x) in mac.iter_mut().zip(f.next()?.split(':')) {
+            *m = u8::from_str_radix(x, 16).ok()?;
+        }
+        Some(Nic {
+            name,
+            mac,
+            mtu: f.next()?.parse().ok()?,
+            v4: Cidr::parse(f.next()?),
+            gw4: f.next()?.parse().ok(),
+            v6: Cidr::parse(f.next()?),
+            gw6: f.next()?.parse().ok(),
+            dns: f.next()? == "1",
+        })
+    }
+}
+
+/// The container's interfaces; empty with the host's network.
+static NICS: Mutex<Vec<Nic>> = Mutex::new(Vec::new());
+
+pub fn set_nics(nics: Vec<Nic>) {
+    *NICS.lock().expect("ports") = nics;
+}
+
+pub fn nics() -> Vec<Nic> {
+    NICS.lock().expect("ports").clone()
 }
 
 static ISOLATED: AtomicBool = AtomicBool::new(false);
@@ -267,24 +559,13 @@ pub fn isolate() {
     ISOLATED.store(true, Relaxed);
 }
 
+/// The network reaches nothing beyond the containers (`none`, `internal`).
+pub fn is_closed() -> bool {
+    CLOSED.load(Relaxed)
+}
+
 pub fn isolated() -> bool {
     ISOLATED.load(Relaxed)
-}
-
-static INTERFACE: Mutex<String> = Mutex::new(String::new());
-
-/// `interface_name`: another name for `eth0`.
-pub fn name_interface(name: &str) {
-    *INTERFACE.lock().expect("ports") = name.to_string();
-}
-
-pub fn interface_name() -> String {
-    let name = INTERFACE.lock().expect("ports").clone();
-    if name.is_empty() { "eth0".into() } else { name }
-}
-
-pub fn identity() -> Option<([u8; 4], [u8; 6])> {
-    *IDENTITY.lock().expect("ports")
 }
 
 static BACK: Mutex<Option<HashMap<(u16, bool), u16>>> = Mutex::new(None);
@@ -325,6 +606,15 @@ pub fn close() {
 
 fn real_known(guest: u16, udp: bool) -> Option<u16> {
     Some(cell(guest, udp).load(Relaxed)).filter(|&real| real != 0)
+}
+
+/// Host port for a guest `bind` to its own loopback: never the published one.
+pub fn to_bind_private(guest: u16, udp: bool) -> u16 {
+    if HOST.load(Relaxed) {
+        guest
+    } else {
+        real_known(guest, udp).unwrap_or(0)
+    }
 }
 
 /// Host port for a guest `bind` on port `guest` (0 = the system picks).
@@ -401,8 +691,11 @@ pub fn alias(real: u16, guest: u16, udp: bool) {
 }
 
 /// The `bind` succeeded: `real` is the host port the guest sees as `guest`.
-pub fn register(guest: u16, real: u16, udp: bool) {
-    publish(guest, real, udp);
+pub fn register(guest: u16, real: u16, udp: bool, private: bool) {
+    // A server bound to the loopback is not reached by the other containers.
+    if !private {
+        publish(guest, real, udp);
+    }
     cell(guest, udp).store(real, Relaxed);
     if guest != real {
         BACK.lock()
@@ -424,30 +717,6 @@ pub fn from_real(real: u16, udp: bool) -> u16 {
         .as_ref()
         .and_then(|m| m.get(&(real, udp)).copied())
         .unwrap_or(real)
-}
-
-/// Closed network (`none`, `internal`): only loopback and the unspecified address; the rest is
-/// `ENETUNREACH`, as on an interface with no route. Applies to every connect and sendto, and the guest
-/// has no other path to the network: every syscall goes through here.
-pub fn allow_destination(h: &[u8]) -> Result<(), i64> {
-    if !CLOSED.load(Relaxed) || is_local(h) {
-        return Ok(());
-    }
-    Err(-101)
-}
-
-/// Address of the container itself (loopback or any): only these go through the table.
-pub fn is_local(h: &[u8]) -> bool {
-    match (
-        h.len(),
-        h.get(..2).map(|f| u16::from_le_bytes([f[0], f[1]])),
-    ) {
-        (16.., Some(2)) => h[4] == 127 || h[4..8] == [0; 4],
-        (28.., Some(23)) => {
-            h[8..24] == [0; 16] || h[8..24] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-        }
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -484,8 +753,8 @@ mod tests {
         let mut h = vec![0u8; 16];
         bind_address(&mut h, 80, false);
         assert_eq!(h[4..8], [0; 4]);
-        register(80, 18080, false);
-        register(9000, 51234, false);
+        register(80, 18080, false, false);
+        register(9000, 51234, false, false);
         assert_eq!(to_bind(9000, false), 51234);
         assert_eq!(to_bind(9000, true), 0);
         assert_eq!(for_connection(9000, false), 51234);
@@ -504,29 +773,43 @@ mod tests {
         assert_eq!(from_field(&p.field()), [p]);
     }
 
-    #[test]
-    fn closed_network_rejects_non_local() {
-        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ext = vec![0u8; 16];
-        ext[..2].copy_from_slice(&2u16.to_le_bytes());
-        ext[4..8].copy_from_slice(&[8, 8, 8, 8]);
-        let mut lo = ext.clone();
-        lo[4..8].copy_from_slice(&[127, 0, 0, 1]);
-        start(&[], crate::compose::Network::Internal);
-        assert_eq!(allow_destination(&ext), Err(-101));
-        assert_eq!(allow_destination(&lo), Ok(()));
-        start(&[], crate::compose::Network::Bridge);
-        assert_eq!(allow_destination(&ext), Ok(()));
+    fn host(ip: [u8; 4]) -> Vec<u8> {
+        let mut h = vec![0u8; 16];
+        h[..2].copy_from_slice(&2u16.to_le_bytes());
+        h[2..4].copy_from_slice(&80u16.to_be_bytes());
+        h[4..8].copy_from_slice(&ip);
+        h
     }
 
     #[test]
-    fn only_local_goes_through_the_table() {
+    fn closed_network_rejects_non_local() {
         let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let mut h = vec![0u8; 16];
-        h[..2].copy_from_slice(&2u16.to_le_bytes());
-        h[4..8].copy_from_slice(&[127, 0, 0, 1]);
-        assert!(is_local(&h));
-        h[4..8].copy_from_slice(&[8, 8, 8, 8]);
-        assert!(!is_local(&h));
+        start(&[], crate::compose::Network::Internal);
+        assert_eq!(route(&mut host([8, 8, 8, 8]), false), Err(-101));
+        assert_eq!(route(&mut host([127, 0, 0, 1]), false), Ok(Route::Loopback));
+        start(&[], crate::compose::Network::Bridge);
+        assert_eq!(route(&mut host([8, 8, 8, 8]), false), Ok(Route::Outside));
+    }
+
+    #[test]
+    fn subnet_addresses() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        start(&[], crate::compose::Network::Bridge);
+        let nic = Nic::from_field(
+            "eth0|02:42:ac:12:00:02|1500|172.18.0.2/16|172.18.0.1|fd00::2/64|fd00::1|1",
+        )
+        .expect("interface");
+        assert_eq!(Nic::from_field(&nic.field()), Some(nic.clone()));
+        set_nics(vec![nic]);
+        let mut h = host([172, 18, 0, 2]);
+        assert_eq!(route(&mut h, false), Ok(Route::Own));
+        assert_eq!(h[4..8], [127, 0, 0, 1]);
+        assert_eq!(route(&mut host([172, 18, 0, 1]), false), Ok(Route::Gateway));
+        assert_eq!(route(&mut host([172, 18, 9, 9]), false), Err(-113));
+        assert_eq!(
+            route(&mut host([127, 0, 0, 11]), false),
+            Ok(Route::Loopback)
+        );
+        set_nics(Vec::new());
     }
 }

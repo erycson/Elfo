@@ -36,9 +36,8 @@ pub struct Decl {
     pub internal: bool,
     pub labels: Vec<(String, String)>,
     pub driver_opts: Vec<(String, String)>,
-    /// Of a network: the first `ipam.config` entry.
-    pub subnet: String,
-    pub gateway: String,
+    /// Of a network: the flags of the `network create` that makes it.
+    pub create: Vec<(String, Option<String>)>,
     /// Used by some enabled service.
     pub used: bool,
 }
@@ -1303,25 +1302,19 @@ fn build(r: &mut Resolved, model: Map, o: &Options) -> Result<(), String> {
                     .collect(),
                 _ => Vec::new(),
             },
-            subnet: ipam_of(d, "subnet"),
-            gateway: ipam_of(d, "gateway"),
+            create: Vec::new(),
             used: false,
         }
     };
     r.volumes = vol_decls.iter().map(|(k, d)| decl(k, d, false)).collect();
     r.networks = net_decls
         .iter()
-        .map(|(k, d)| decl(k, d, truthy(get(d, "internal"))))
+        .map(|(k, d)| {
+            let mut n = decl(k, d, truthy(get(d, "internal")));
+            n.create = network_flags(d, &n);
+            n
+        })
         .collect();
-    for (k, d) in &net_decls {
-        if let Some(drv) = get(d, "driver").and_then(Value::text)
-            && !matches!(drv, "bridge" | "default" | "local")
-        {
-            return Err(format!(
-                "network {k}: driver \"{drv}\" is not available (the network is virtual, between containers of this host)"
-            ));
-        }
-    }
     for (k, d) in &vol_decls {
         if let Some(drv) = get(d, "driver").and_then(Value::text)
             && drv != "local"
@@ -1618,21 +1611,57 @@ fn names_of_networks(svc: &str, s: &mut Map, r: &mut Resolved) -> Result<(), Str
     Ok(())
 }
 
-/// `ipam.config[0].<key>` of a network declaration.
-fn ipam_of(d: &Map, key: &str) -> String {
-    let first = match get(d, "ipam")
+/// The `network create` flags of a network declaration.
+fn network_flags(d: &Map, n: &Decl) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    let mut flag = |name: &str, value: String| out.push((name.to_string(), Some(value)));
+    if let Some(driver) = get(d, "driver").and_then(Value::text)
+        && driver != "default"
+        && !driver.is_empty()
+    {
+        flag("--driver", driver.to_string());
+    }
+    for (key, name) in [("internal", "--internal"), ("attachable", "--attachable")] {
+        if truthy(get(d, key)) {
+            flag(name, "true".to_string());
+        }
+    }
+    if truthy(get(d, "enable_ipv6")) {
+        flag("--ipv6", "true".to_string());
+    }
+    if get(d, "enable_ipv4").is_some() && !truthy(get(d, "enable_ipv4")) {
+        flag("--ipv4", "false".to_string());
+    }
+    for (k, v) in &n.driver_opts {
+        flag("--opt", format!("{k}={v}"));
+    }
+    let config = match get(d, "ipam")
         .and_then(Value::map)
         .and_then(|i| get(i, "config"))
     {
-        Some(Value::List(l)) => l.first(),
-        _ => None,
+        Some(Value::List(l)) => l.iter().filter_map(Value::map).collect(),
+        _ => Vec::new(),
     };
-    first
-        .and_then(Value::map)
-        .and_then(|c| get(c, key))
-        .and_then(Value::text)
-        .unwrap_or("")
-        .to_string()
+    for c in config {
+        for (key, name) in [
+            ("subnet", "--subnet"),
+            ("gateway", "--gateway"),
+            ("ip_range", "--ip-range"),
+        ] {
+            if let Some(v) = get(c, key).and_then(Value::text) {
+                flag(name, v.to_string());
+            }
+        }
+        if let Some(aux) = get(c, "aux_addresses").and_then(Value::map) {
+            for (host, address) in aux {
+                flag(
+                    "--aux-address",
+                    format!("{host}={}", address.text().unwrap_or("")),
+                );
+            }
+        }
+    }
+    out
 }
 
 /// `secrets` / `configs` of a service become read-only bind mounts of the file.

@@ -1,6 +1,7 @@
 //! `/etc/hosts` and `/etc/resolv.conf` generated when the guest's root lacks them, as a
 //! container engine does: the guest resolves names with the machine's DNS servers.
 
+use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FIXED_INFO_W2KSP1, GetNetworkParams, IP_ADDR_STRING,
@@ -64,7 +65,16 @@ struct Extra {
 }
 
 /// Replaces the names of the container's network peers (`/etc/hosts` shows them from now on).
+/// The `@` entries are the container's own interfaces.
 pub fn set_peers(peers: Vec<(String, String)>) {
+    let (own, peers): (Vec<_>, Vec<_>) = peers.into_iter().partition(|(h, _)| h.starts_with('@'));
+    if !own.is_empty() {
+        crate::ports::set_nics(
+            own.iter()
+                .filter_map(|(_, field)| crate::ports::Nic::from_field(field))
+                .collect(),
+        );
+    }
     let mut g = EXTRA.lock().expect("etc");
     let Some(x) = g.as_mut() else {
         return;
@@ -86,7 +96,7 @@ pub fn set_peers(peers: Vec<(String, String)>) {
     x.written = Some(lines);
 }
 
-/// `#<service>` entries are routes for fixed addresses, not names.
+/// `#<service>` entries are routes, not names.
 fn lines_of(peers: &[(String, String)]) -> String {
     peers
         .iter()
@@ -133,14 +143,83 @@ pub fn install(ip: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Service number behind a fixed address (`ip` in text), from the routes the peers file carries.
-pub fn route_of(ip: &str) -> Option<u32> {
+/// The container behind an address, from the `#<service>` entries of the peers file.
+pub fn peer_at(ip: IpAddr) -> Option<u32> {
+    or_reload(|| known_at(ip))
+}
+
+/// Looks again after reading the peers anew: a container that just started may talk before
+/// the periodic reload tells of it.
+fn or_reload<T>(find: impl Fn() -> Option<T>) -> Option<T> {
+    find().or_else(|| {
+        reload();
+        find()
+    })
+}
+
+/// Reads what the engine last published for this container.
+pub fn reload() {
+    if let Some(p) = crate::status::current_id().and_then(crate::resources::read_hosts) {
+        set_peers(p);
+    }
+}
+
+fn known_at(ip: IpAddr) -> Option<u32> {
     let g = EXTRA.lock().expect("etc");
     g.as_ref()?
         .peers
         .iter()
-        .find(|(h, a)| a == ip && h.starts_with('#'))
+        .filter(|(h, _)| h.starts_with('#'))
+        .find(|(_, a)| a.parse() == Ok(ip))
         .and_then(|(h, _)| h[1..].parse().ok())
+}
+
+/// The address of container `service` in one family.
+pub fn address_of_peer(service: u32, six: bool) -> Option<IpAddr> {
+    or_reload(|| known_address(service, six))
+}
+
+fn known_address(service: u32, six: bool) -> Option<IpAddr> {
+    let route = format!("#{service}");
+    let g = EXTRA.lock().expect("etc");
+    g.as_ref()?
+        .peers
+        .iter()
+        .filter(|(h, _)| *h == route)
+        .filter_map(|(_, a)| a.parse::<IpAddr>().ok())
+        .find(|a| a.is_ipv6() == six)
+}
+
+/// The names the embedded DNS server knows: the peers on the user-defined networks and the
+/// container itself.
+pub fn names() -> Vec<(String, IpAddr)> {
+    let g = EXTRA.lock().expect("etc");
+    let Some(x) = g.as_ref() else {
+        return Vec::new();
+    };
+    x.peers
+        .iter()
+        .filter(|(h, _)| !h.starts_with('#'))
+        .filter_map(|(h, a)| Some((h.clone(), a.parse().ok()?)))
+        .collect()
+}
+
+/// The DNS servers that names outside the networks are asked to.
+pub fn forwarders() -> Vec<IpAddr> {
+    let given: Vec<String> = EXTRA
+        .lock()
+        .expect("etc")
+        .as_ref()
+        .map_or_else(Vec::new, |x| x.dns.clone());
+    let list = if given.is_empty() {
+        std::env::var(VAR_DNS).map_or_else(
+            |_| servers(),
+            |v| v.split_whitespace().map(String::from).collect(),
+        )
+    } else {
+        given
+    };
+    list.iter().filter_map(|s| s.parse().ok()).collect()
 }
 
 static EXTRA: Mutex<Option<Extra>> = Mutex::new(None);
@@ -158,6 +237,21 @@ pub fn configure(hosts: &[(String, String)], dns: &[String], search: &[String], 
 }
 
 fn resolv() -> Vec<u8> {
+    // On a user-defined network the container asks Docker's embedded server.
+    if crate::ports::nics().iter().any(|n| n.dns) {
+        let search = EXTRA
+            .lock()
+            .expect("etc")
+            .as_ref()
+            .map_or_else(String::new, |x| x.search.join(" "));
+        let search = if search.is_empty() {
+            search
+        } else {
+            format!("search {search}\n")
+        };
+        let server = crate::ports::DNS;
+        return format!("{search}nameserver {server}\noptions ndots:0\n").into_bytes();
+    }
     if let Some(x) = EXTRA.lock().expect("etc").as_ref()
         && (!x.dns.is_empty() || !x.search.is_empty())
     {
@@ -200,7 +294,7 @@ fn hosts_file() -> Vec<u8> {
             ));
         }
         for (h, ip) in x.hosts.iter().chain(&x.peers) {
-            // `#<service>` lines are routes for fixed addresses, not names.
+            // `#<service>` lines are routes, not names.
             if h.starts_with('#') {
                 continue;
             }

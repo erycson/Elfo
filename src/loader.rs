@@ -178,6 +178,37 @@ pub fn run(program: &Path, guest_args: &[String]) -> Result<Infallible, String> 
     })
 }
 
+fn default_nic(m: &Manifest) -> crate::ports::Nic {
+    let ip: std::net::Ipv4Addr =
+        m.ipv4
+            .parse()
+            .unwrap_or_else(|_| match u8::try_from(m.service_index) {
+                Ok(i) if i > 0 => std::net::Ipv4Addr::new(127, 77, 0, i),
+                _ => std::net::Ipv4Addr::new(172, 17, 0, 2),
+            });
+    let mac: Vec<u8> = crate::compose::mac_of(m, ip.octets())
+        .split(':')
+        .filter_map(|p| u8::from_str_radix(p, 16).ok())
+        .collect();
+    crate::ports::Nic {
+        name: if m.interface.is_empty() {
+            "eth0".to_string()
+        } else {
+            m.interface.clone()
+        },
+        mac: mac.try_into().unwrap_or([2, 0x42, 0, 0, 0, 0]),
+        mtu: 1500,
+        v4: Some(crate::ipam::Cidr {
+            addr: ip.into(),
+            prefix: 16,
+        }),
+        gw4: (ip.octets()[0] == 172).then_some(std::net::Ipv4Addr::new(172, 17, 0, 1)),
+        v6: None,
+        gw6: None,
+        dns: false,
+    }
+}
+
 /// The hostname the container gets when none is given (set by the parent process).
 pub const VAR_HOSTNAME: &str = "ELFO_HOSTNAME";
 
@@ -206,6 +237,9 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
             p.ip.clone_from(host_ip);
         }
     }
+    if rules.no_publish {
+        ports.clear();
+    }
     crate::ports::start(&ports, m.network);
     if rules.closed {
         crate::ports::close();
@@ -233,33 +267,18 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     crate::cred::define_user(&m.user)?;
     crate::cred::add_groups(&m.limits.list("group_add"))?;
     crate::caps::init();
-    let mut address = [127, 0, 0, 1];
     if m.network == crate::compose::Network::None {
         crate::ports::isolate();
-    } else if m.network != crate::compose::Network::Host {
-        let ip = container
-            .as_deref()
-            .and_then(crate::resources::fixed_address)
-            .unwrap_or_else(|| m.ipv4.clone())
-            .parse::<std::net::Ipv4Addr>()
-            .map(|a| a.octets())
-            .unwrap_or_else(|_| {
-                if m.service_index > 0 && m.service_index < 256 {
-                    [127, 77, 0, m.service_index as u8]
-                } else {
-                    [172, 17, 0, 2]
-                }
-            });
-        let mac: Vec<u8> = crate::compose::mac_of(m, ip)
-            .split(':')
-            .filter_map(|p| u8::from_str_radix(p, 16).ok())
-            .collect();
-        crate::ports::identify(ip, mac.try_into().unwrap_or([2, 0x42, 0, 0, 0, 0]));
-        crate::ports::name_interface(&m.interface);
-        address = ip;
+        crate::ports::set_nics(Vec::new());
+    } else if m.network != crate::compose::Network::Host && crate::ports::nics().is_empty() {
+        // Not on a network of the engine: the interface Docker's default bridge would give.
+        crate::ports::set_nics(vec![default_nic(m)]);
     }
-    let [a, b, c, d] = address;
-    files::etc::install(&format!("{a}.{b}.{c}.{d}"))?;
+    let address = crate::ports::nics()
+        .iter()
+        .find_map(|n| n.v4.map(|c| c.addr.to_string()))
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    files::etc::install(&address)?;
     if m.init {
         let cmd = std::iter::once("/sbin/docker-init".to_string())
             .chain(std::iter::once("--".to_string()))

@@ -5,7 +5,7 @@ section: Conceitos
 
 # Rede
 
-O Elfo não cria adaptadores de rede virtuais. Os sockets do convidado são sockets Winsock reais. O loader traduz as portas e roteia o tráfego entre contêineres por meio de endereços de loopback virtuais.
+O Elfo não cria adaptadores de rede virtuais. Os sockets do convidado são sockets Winsock de verdade. O carregador traduz portas e endereços e leva o tráfego entre contêineres pelo loopback: o contêiner vê as próprias interfaces, endereços e rotas, e o endereço de quem fala com ele.
 
 ## Portas
 
@@ -29,29 +29,32 @@ Uma conexão TCP de um contêiner para o próprio `127.0.0.1` ou `::1` trafega p
 
 | Modo | Comportamento |
 | --- | --- |
-| padrão ou `bridge` | Rede normal via Winsock, com a rede do projeto descrita abaixo |
+| padrão ou `bridge` | Uma interface por rede, com o seu endereço; a rede `bridge` padrão é `172.17.0.0/16` |
 | `host` | As portas do convidado são as portas do host |
-| `none` | Fechada: apenas loopback e o endereço não especificado funcionam; qualquer outro falha com `ENETUNREACH` |
+| `none` | Só `lo`: o loopback e o endereço não especificado funcionam; o resto falha com `ENETUNREACH` |
 | rede `internal` | Mesmo comportamento fechado, apenas com a capacidade `privateNetworkClientServer` |
 
 Um serviço é tratado como `internal` quando todas as suas redes são internas. Um serviço que cita uma rede não declarada é um erro.
 
-## Redes de projeto e endereços virtuais
+## Endereços e redes
 
-Os serviços de um projeto Compose (e os contêineres que compartilham uma rede de usuário) se alcançam por meio de endereços no formato `127.77.0.n`.
+Todo contêiner está em pelo menos uma rede e recebe um endereço da sub-rede dela, como no Docker.
 
-- Em um projeto Compose, `n` é a posição do serviço no arquivo, começando em 1. Um projeto pode ter no máximo 250 serviços.
-- Para contêineres de `run` em redes de usuário, cada contêiner recebe um índice de 1 a 250, salvo como `index` em seu spec. No máximo 250 contêineres podem estar em redes ao mesmo tempo.
+- `docker run` sem `--network` usa a `bridge` padrão (`172.17.0.0/16`, gateway `.1`). Uma rede do usuário sem `--subnet` recebe o próximo bloco livre (`172.18.0.0/16`, ...), e `--ipv6` sem sub-rede recebe uma de `fd00::/8`.
+- Sem endereço fixo, o contêiner recebe o menor livre da sub-rede (`ip_range` restringe; o gateway e os `aux_addresses` ficam de fora). `--ip`, `--ip6`, `ipv4_address` e `ipv6_address` exigem uma rede criada com sub-rede, e um endereço em uso é recusado.
+- Endereços IPv6 funcionam como os IPv4: os contêineres se alcançam por eles, `accept` e `recvfrom` os informam e o DNS responde `AAAA`.
+- Cada rede é uma interface (`eth0`, `eth1`, ..., ou o nome dado por `interface_name` ou `com.docker.network.endpoint.ifname`) com MAC, MTU e endereço link-local. `ip addr`, `ip route`, `/proc/net/route`, `/proc/net/dev`, `/proc/net/if_inet6`, `/proc/net/ipv6_route` e `/sys/class/net` as mostram.
+- O host alcança o contêiner pelas portas publicadas, e o contêiner vê o gateway como quem chamou.
 
-Uma conexão para `127.77.0.n:port` é roteada para a porta real do host que o serviço publicou. O mapeamento vive em uma seção compartilhada chamada `Local\elfo-net-<hash of the project>` com 2048 entradas. Se o serviço de destino não estiver escutando, a conexão vai para a porta 1 e é recusada, que é o que o chamador espera.
+Uma conexão para o endereço de um contêiner é levada à porta real do host em que ele escuta. O mapa fica numa seção compartilhada chamada `Local\elfo-net-<hash>`. Uma porta sem ninguém escutando é recusada, um endereço sem uso da sub-rede é inalcançável (`EHOSTUNREACH`) e contêineres sem rede em comum não se alcançam.
 
 ## Resolução de nomes
 
-Em um contêiner, o Elfo monta os próprios `/etc/hosts`, `/etc/hostname` e `/etc/resolv.conf` por cima do que a imagem trouxer, como o Docker. Sem `hostname`, o nome de host do contêiner é o id curto.
+No contêiner, o Elfo monta o próprio `/etc/hosts`, `/etc/hostname` e `/etc/resolv.conf` por cima do que a imagem traz, como o Docker. Sem `hostname`, o nome do contêiner é o id curto.
 
-- `/etc/hosts` mapeia estes nomes para `127.77.0.n` para serviços que compartilham uma rede (nunca para `network_mode: none`): o nome do serviço, seus `aliases` e `container_name`. Um serviço pode alcançar a si mesmo pelo nome. As entradas de `extra_hosts` são adicionadas.
-- Para contêineres de `run`, `hosts_of` calcula o nome do contêiner, o id de 12 caracteres e os aliases de rede dos pares em execução nas redes compartilhadas. A lista é gravada em `elfo-hosts-<pid>.txt` na pasta de controle do contêiner (linhas `ip<TAB>name`), e a thread de controle atualiza `/etc/hosts` enquanto o contêiner executa.
-- `/etc/resolv.conf` usa os servidores DNS do host (no máximo 3), a menos que `dns` ou `dns_search` esteja definido.
+- Nas redes do usuário, `/etc/resolv.conf` aponta para o servidor DNS embutido, `127.0.0.11`. Ele responde `A`, `AAAA` e `PTR` para nomes de contêineres, de serviços, aliases e ids dos pares em redes compartilhadas, e repassa os outros nomes aos servidores de `dns` ou aos do host. Responde por UDP.
+- Os mesmos nomes também vão para `/etc/hosts`, que acompanha os contêineres que sobem e descem. As entradas de `extra_hosts` são acrescentadas.
+- Na `bridge` padrão não há nomes, como no Docker: só `--link` os acrescenta.
 
 ## Exemplo de Compose
 
@@ -70,17 +73,23 @@ networks:
   back: {}
 ```
 
-Aqui, `web` resolve `db` para um endereço `127.77.0.n` e se conecta a ele; o host alcança `web` na porta 8080.
+Aqui `web` resolve `db` para o endereço dele em `back` e se conecta; o host alcança `web` na porta 8080.
 
 ## Comandos de rede do Docker
 
-`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` e `prune` existem e armazenam metadados em `ELFO_HOME\meta\networks`. `--subnet` e `--gateway` (`ipam.config` no Compose) são armazenados e mostrados pelo `inspect`. Só existe o driver `bridge` (`local` também é aceito); outros drivers são um erro.
+`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` e `prune` funcionam e guardam os dados em `ELFO_HOME\meta\networks`. `create` aceita `--driver`, `--subnet`, `--gateway`, `--ip-range`, `--aux-address`, `--ipv6`, `--ipv4=false`, `--internal`, `--attachable`, `--label` e `-o`; `ipam.config` e `enable_ipv6` do Compose fazem o mesmo. Sub-redes sobrepostas são recusadas.
 
-`network connect` aceita `--ip`, `--link-local-ip`, `--link` e `--alias`; como no Docker, `--ip` exige uma rede criada com `--subnet`. Das opções de bridge (`-o`, `driver_opts` do Compose), `enable_icc=false` impede que os contêineres se alcancem, `enable_ip_masquerade=false` impede o acesso ao exterior e `host_binding_ipv4` define onde escutam as portas sem endereço; as demais só são registradas. `--ip6` aparece no `inspect`, mas não é roteado.
+| Driver | Comportamento |
+| --- | --- |
+| `bridge` | O padrão |
+| `macvlan`, `ipvlan` | Os contêineres têm endereços próprios e não publicam portas. `parent`, `macvlan_mode`, `ipvlan_mode` e `ipvlan_flag` são verificados; os modos `private` e `vepa` isolam os contêineres entre si |
+| `host`, `null` | Só as redes predefinidas `host` e `none` |
+| `overlay` | O erro do Docker para um nó que não é gerente de swarm |
+
+`network connect` aceita `--ip`, `--ip6`, `--link-local-ip`, `--link`, `--alias` e `--driver-opt`. Das opções de driver (`-o`, `driver_opts` do Compose), `enable_icc=false` impede os contêineres de se alcançarem, `enable_ip_masquerade=false` os impede de sair, `host_binding_ipv4` define onde escutam as portas sem endereço, `com.docker.network.driver.mtu` define o MTU e `com.docker.network.container_iface_prefix` o nome das interfaces. Por endpoint, `com.docker.network.endpoint.ifname` e `com.docker.network.endpoint.sysctls` funcionam. As outras só são registradas.
 
 ## Limites
 
 - `sctp` é tratado como TCP.
-- A porta 1 representa "não está escutando".
-- Um endereço fixo (`--ip`, `ipv4_address`) em uma rede definida pelo usuário é respeitado; sem ele, os contêineres se alcançam em `127.77.0.n`. Sub-redes não são impostas.
-- O `netlink` mostra `lo` e a `eth0` do próprio contêiner, com seu endereço e MAC; com `network_mode: host`, mostra os adaptadores do host.
+- Contêineres `macvlan` e `ipvlan` só são alcançados por contêineres deste computador: colocá-los na rede física exigiria um driver de adaptador de rede no Windows.
+- Com `network_mode: host`, `netlink` e `/proc/net` mostram os adaptadores do host.

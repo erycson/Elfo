@@ -12,10 +12,12 @@ use super::scm_rights;
 use super::wait::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use super::{ops, with};
 use crate::afd;
+use crate::ports::Route;
 use crate::signals;
 use crate::sys::errno::*;
 use crate::tree;
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -61,6 +63,9 @@ struct Connection {
     shared: OnceLock<&'static Outcome>,
     /// The host socket. `connect` may replace it with a fresh one (see `host_connect`).
     socket: AtomicUsize,
+    /// The socket connects within the container networks: 1 plus the flags of the record that
+    /// tells the server which container this is (see `ports::source`); 0 otherwise.
+    source: AtomicU32,
     /// Host options set so far, to set again on a replacement.
     options: Mutex<Vec<(i32, i32, Vec<u8>)>>,
     /// Threads inside a blocking host `connect` of this socket. A forked child copies the count
@@ -257,6 +262,13 @@ fn host_connect(connection: &Connection, family: Option<i32>, h: &[u8]) -> i32 {
         let s = connection.socket();
         if on_loopback(h) {
             resend_syn(s, !quick);
+            // Before the SYN: the server may accept the connection at once.
+            let flags = connection.source.load(Ordering::SeqCst);
+            if flags != 0
+                && let Some(port) = local_port(s)
+            {
+                crate::ports::source(port, false, flags as u16 - 1);
+            }
         }
         let mut nb = 0u32;
         // SAFETY: FIONBIO argument; the descriptor lives as long as the guest has it.
@@ -279,6 +291,7 @@ fn host_connect(connection: &Connection, family: Option<i32>, h: &[u8]) -> i32 {
             Some(f) if no_port(e) && tries < 64 && connection.replace(f) => {}
             _ if quick
                 && e == ws::WSAECONNREFUSED
+                && !crate::ports::is_dead(port_of(h))
                 && taken(i32::from(u16::from_le_bytes([h[0], h[1]])), h) =>
             {
                 quick = false;
@@ -286,6 +299,48 @@ fn host_connect(connection: &Connection, family: Option<i32>, h: &[u8]) -> i32 {
             _ => return e,
         }
     }
+}
+
+fn local_port(s: ws::SOCKET) -> Option<u16> {
+    let mut h = [0u8; 28];
+    let mut n = 28;
+    // SAFETY: a buffer of the size given.
+    (unsafe { ws::getsockname(s, h.as_mut_ptr().cast(), &mut n) } == 0).then(|| port_of(&h))
+}
+
+/// A host port that refuses connections (or datagrams) for as long as this process lives: a
+/// socket holds it and never listens.
+pub fn hold_port(udp: bool) -> u16 {
+    let kind = if udp { ws::SOCK_DGRAM } else { ws::SOCK_STREAM };
+    let Ok(s) = raw(i32::from(ws::AF_INET), kind) else {
+        return 1;
+    };
+    // Datagrams go to 127.0.0.1: holding the number elsewhere keeps it out of use.
+    let mut h = loopback(0);
+    if udp {
+        h[7] = 2;
+    } else {
+        option_host(
+            s,
+            ws::SOL_SOCKET,
+            ws::SO_EXCLUSIVEADDRUSE,
+            &1u32.to_le_bytes(),
+        );
+    }
+    // SAFETY: a sockaddr of the given size; the socket stays open on purpose.
+    if unsafe { ws::bind(s, h.as_ptr().cast(), h.len() as i32) } != 0 {
+        return 1;
+    }
+    local_port(s).unwrap_or(1)
+}
+
+/// An address in Linux format, of the family of `domain`.
+fn guest_address(domain: u16, ip: IpAddr, port: u16) -> Address {
+    let mut h = vec![0u8; if domain == AF_INET6 { 28 } else { 16 }];
+    h[..2].copy_from_slice(&domain.to_le_bytes());
+    h[2..4].copy_from_slice(&port.to_be_bytes());
+    crate::ports::set_address(&mut h, ip);
+    h
 }
 
 /// Both ends of a connected socket have the same address and port.
@@ -360,6 +415,9 @@ pub struct Socket {
     /// AF_UNIX: what ties this end to the other for `SCM_RIGHTS` (0 = nothing).
     channel: AtomicU64,
     side: AtomicU32,
+    /// It queried the embedded DNS server: replies from it or from the servers it forwards to
+    /// show its address.
+    asked_dns: AtomicBool,
     /// AF_NETLINK: the socket's pid and the replies waiting to be read.
     pid_nl: AtomicU32,
     queue_nl: Mutex<VecDeque<Vec<u8>>>,
@@ -676,6 +734,7 @@ impl Socket {
             ownership: Mutex::new(None),
             channel: AtomicU64::new(0),
             side: AtomicU32::new(0),
+            asked_dns: AtomicBool::new(false),
             pid_nl: AtomicU32::new(0),
             queue_nl: Mutex::new(VecDeque::new()),
         }
@@ -1202,7 +1261,24 @@ impl Socket {
             let map = self.map_ports() && guest != 0;
             let udp = self.kind == SOCK_DGRAM;
             let mut outer = None;
-            if map {
+            // A server on the loopback is the container's own; one on an address of the
+            // container listens on every address, and shows the one asked for.
+            let (mut private, mut shown) = (false, None);
+            if let Some((ip, _)) = crate::ports::address_of(&h) {
+                if ip.is_loopback() {
+                    private = !crate::ports::nics().is_empty();
+                } else if crate::ports::is_own(ip) {
+                    shown = Some(ip);
+                    if h.len() >= 24 {
+                        h[8..24].fill(0);
+                    } else {
+                        h[4..8].fill(0);
+                    }
+                }
+            }
+            if map && private {
+                h[2..4].copy_from_slice(&crate::ports::to_bind_private(guest, udp).to_be_bytes());
+            } else if map {
                 match crate::ports::outside_port(guest, udp).filter(|_| crate::hostfs::remote()) {
                     Some(port) => {
                         let mut at = h.clone();
@@ -1231,7 +1307,11 @@ impl Socket {
                         *lock(&self.outer_at) = Some(at);
                     }
                 }
-                crate::ports::register(guest, u16::from_be_bytes([n[2], n[3]]), udp);
+                crate::ports::register(guest, u16::from_be_bytes([n[2], n[3]]), udp, private);
+            }
+            if let Some(ip) = shown {
+                let port = crate::ports::from_real(self.port(), udp);
+                *lock(&self.local) = guest_address(self.domain, ip, port);
             }
             return Ok(());
         }
@@ -1276,21 +1356,12 @@ impl Socket {
         Ok(())
     }
 
-    /// Host address to send to, from a guest name.
-    fn destination(&self, end: &[u8]) -> Result<Vec<u8>, i64> {
+    /// Host address to send to, from a guest name, and what it is to the container.
+    fn destination(&self, end: &[u8]) -> Result<(Vec<u8>, Route), i64> {
         if self.domain != AF_UNIX {
             let mut h = to_host(end, self.domain)?;
-            crate::ports::allow_destination(&h)?;
-            if self.map_ports() && crate::ports::route_to_service(&mut h, self.kind == SOCK_DGRAM) {
-                return Ok(h);
-            }
-            if self.map_ports() && crate::ports::is_local(&h) {
-                let p = u16::from_be_bytes([h[2], h[3]]);
-                h[2..4].copy_from_slice(
-                    &crate::ports::for_connection(p, self.kind == SOCK_DGRAM).to_be_bytes(),
-                );
-            }
-            return Ok(h);
+            let route = crate::ports::route(&mut h, self.kind == SOCK_DGRAM)?;
+            return Ok((h, route));
         }
         if family(end) != AF_UNIX || end.len() <= 2 {
             return Err(-EINVAL);
@@ -1300,23 +1371,140 @@ impl Socket {
             && let Some((node, host)) = API.get()
             && *node == k
         {
-            return unix_host(host);
+            return unix_host(host).map(|h| (h, Route::Outside));
         }
-        if self.kind == SOCK_DGRAM {
+        let host = if self.kind == SOCK_DGRAM {
             let port = std::fs::read_to_string(folder().join(format!("d{k:016x}")))
                 .ok()
                 .and_then(|p| p.parse().ok())
                 .ok_or(-ECONNREFUSED)?;
-            Ok(loopback(port))
+            loopback(port)
         } else {
-            unix_host(&folder().join(format!("s{k:016x}")))
+            unix_host(&folder().join(format!("s{k:016x}")))?
+        };
+        Ok((host, Route::Outside))
+    }
+
+    /// Before a `connect` or a datagram within the container networks: takes a local port and
+    /// records that it is this container's, so that the other side sees its address.
+    fn record_source(&self, route: Route) -> Result<(), i64> {
+        if self.domain == AF_UNIX
+            || matches!(route, Route::Outside | Route::Dns)
+            || crate::ports::my_service() == 0
+        {
+            return Ok(());
         }
+        let flags = if route == Route::Loopback {
+            crate::ports::OWN_LOOPBACK
+        } else {
+            0
+        };
+        if self.kind == SOCK_STREAM {
+            self.ensure_bound()?;
+            self.connection
+                .source
+                .store(u32::from(flags) + 1, Ordering::SeqCst);
+        } else if !self.bound.load(Ordering::Relaxed) {
+            // A bound datagram socket is known by the port table already.
+            self.ensure_bound()?;
+            crate::ports::source(self.port(), true, flags);
+        }
+        Ok(())
+    }
+
+    /// Takes a local port, if the socket has none yet, without it counting as the guest's choice.
+    fn ensure_bound(&self) -> Result<(), i64> {
+        if self.name_host().is_ok_and(|h| port_of(&h) != 0) {
+            return Ok(());
+        }
+        let family = family_host(self.domain, self.kind);
+        let mut h = vec![0u8; if self.domain == AF_INET6 { 28 } else { 16 }];
+        h[..2].copy_from_slice(&(family as u16).to_le_bytes());
+        self.link_host(&h)
+    }
+
+    /// The names a connected socket shows: the guest's destination, and its own address.
+    fn name_ends(&self, end: &[u8], route: Route) {
+        if self.domain == AF_UNIX {
+            return;
+        }
+        let Ok(h) = to_host(end, self.domain) else {
+            return;
+        };
+        let Some((ip, port)) = crate::ports::address_of(&h) else {
+            return;
+        };
+        let udp = self.kind == SOCK_DGRAM;
+        let mine = match route {
+            Route::Loopback if udp => Some(ip).filter(|i| !i.is_unspecified()),
+            Route::Loopback => None,
+            _ => crate::ports::own_address(ip),
+        };
+        if let Some(mine) = mine {
+            *lock(&self.local) = guest_address(self.domain, mine, self.port());
+        }
+        if route != Route::Loopback {
+            *lock(&self.pair) = guest_address(self.domain, ip, port);
+        }
+    }
+
+    /// A datagram socket `connect`ed to the embedded DNS server.
+    fn connected_to_dns(&self) -> bool {
+        self.domain != AF_UNIX
+            && self.kind == SOCK_DGRAM
+            && crate::ports::address_of(&lock(&self.pair))
+                == Some((IpAddr::V4(crate::ports::DNS), 53))
+    }
+
+    /// A query to the embedded DNS server: a name of the networks is answered here, any other
+    /// goes on to the machine's servers.
+    fn ask_dns(&self, query: &[u8]) -> Result<usize, i64> {
+        self.ensure_bound()?;
+        self.asked_dns.store(true, Ordering::Relaxed);
+        let six = self.domain == AF_INET6;
+        match super::dns::answer(query, six) {
+            super::dns::Answer::Reply(reply) => {
+                let from = std::net::UdpSocket::bind((crate::ports::DNS, 0)).map_err(|_| -EIO)?;
+                from.send_to(&reply, ("127.0.0.1", self.port()))
+                    .map_err(|_| -EIO)?;
+            }
+            super::dns::Answer::Forward(server) => {
+                let mut h = vec![0u8; if six { 28 } else { 16 }];
+                h[..2].copy_from_slice(&(family_host(self.domain, self.kind) as u16).to_le_bytes());
+                h[2..4].copy_from_slice(&53u16.to_be_bytes());
+                crate::ports::set_address(&mut h, server);
+                self.blocking(true, 0, || self.send_to(query, Some(&h)))?;
+            }
+        }
+        Ok(query.len())
+    }
+
+    /// What the guest sees as the sender of a datagram or the caller of a connection that
+    /// really came from `h`, and the address of this container it wrote to.
+    fn seen(&self, h: &[u8]) -> Option<(Address, Option<Address>)> {
+        let udp = self.kind == SOCK_DGRAM;
+        if self.asked_dns.load(Ordering::Relaxed)
+            && let Some((ip, port)) = crate::ports::address_of(h)
+            && (ip == IpAddr::V4(crate::ports::DNS) || port == 53 && super::dns::is_forwarder(ip))
+        {
+            let dns = guest_address(self.domain, IpAddr::V4(crate::ports::DNS), 53);
+            return Some((dns, None));
+        }
+        let mine = crate::ports::from_real(self.port(), udp);
+        let (ip, port, to) = crate::ports::seen(h, mine, udp)?;
+        Some((
+            guest_address(self.domain, ip, port),
+            to.map(|to| guest_address(self.domain, to, mine)),
+        ))
     }
 
     /// Linux address of whoever is at `h` (host).
     fn origin(&self, h: Vec<u8>) -> Address {
         if self.domain != AF_UNIX {
-            return from_host(h, self.kind == SOCK_DGRAM);
+            return match self.seen(&h) {
+                Some((from, _)) => from,
+                None => from_host(h, self.kind == SOCK_DGRAM),
+            };
         }
         let file = if self.kind == SOCK_DGRAM && h.len() >= 4 {
             Some(folder().join(format!("p{}.name", u16::from_be_bytes([h[2], h[3]]))))
@@ -1385,6 +1573,15 @@ impl Socket {
             let from = self.accepted_beside(&new)?;
             return Ok((new, from));
         }
+        if self.domain != AF_UNIX
+            && let Some((from, to)) = self.seen(&h)
+        {
+            *lock(&new.pair) = from.clone();
+            if let Some(to) = to {
+                *lock(&new.local) = to;
+            }
+            return Ok((new, from));
+        }
         let from = self.origin(h);
         if self.domain == AF_UNIX {
             // Introduction of whoever connected (see `connect`).
@@ -1398,8 +1595,10 @@ impl Socket {
                 }
             }
         }
-        *lock(&new.local) = lock(&self.local).clone();
-        *lock(&new.pair) = from.get(2..).unwrap_or_default().to_vec();
+        if self.domain == AF_UNIX {
+            *lock(&new.local) = lock(&self.local).clone();
+            *lock(&new.pair) = from.get(2..).unwrap_or_default().to_vec();
+        }
         Ok((new, from))
     }
 
@@ -1436,9 +1635,18 @@ impl Socket {
                 unsafe { ws::connect(o, zero.as_ptr().cast(), zero.len() as i32) };
             }
             lock(&self.pair).clear();
+            if self.domain != AF_UNIX {
+                lock(&self.local).clear();
+            }
             return Ok(());
         }
-        let h = self.destination(end)?;
+        let (h, route) = self.destination(end)?;
+        if route == Route::Dns && self.kind == SOCK_DGRAM {
+            // Nothing is connected on the host: the queries go on from here.
+            self.ensure_bound()?;
+            self.name_ends(end, route);
+            return Ok(());
+        }
         if self.over_unix.load(Ordering::Relaxed) {
             return Err(-EISCONN);
         }
@@ -1456,11 +1664,14 @@ impl Socket {
             }
             report_icmp(self.s(), true);
         }
+        self.record_source(route)?;
         let without_wait = self.without_wait.load(Ordering::Relaxed);
         if self.kind != SOCK_DGRAM && (!without_wait || self.domain == AF_UNIX) {
             self.connect_blocking(&h)?;
         } else if self.kind != SOCK_DGRAM {
-            return self.connect_in_progress(&h);
+            let r = self.connect_in_progress(&h);
+            self.name_ends(end, route);
+            return r;
         } else {
             let outer = self
                 .outer()
@@ -1486,6 +1697,7 @@ impl Socket {
                 }
             }
         }
+        self.name_ends(end, route);
         if self.domain == AF_UNIX {
             *lock(&self.pair) = end[2..].to_vec();
             // The API server is not a guest: it gets no greeting.
@@ -1744,7 +1956,18 @@ impl Socket {
                 Ok(data.len())
             }
             _ => {
-                let h = destination.map(|d| self.destination(d)).transpose()?;
+                let to = destination.map(|d| self.destination(d)).transpose()?;
+                let dns = match &to {
+                    Some((_, route)) => *route == Route::Dns,
+                    None => self.connected_to_dns(),
+                };
+                if dns {
+                    return self.ask_dns(data);
+                }
+                if let Some((_, route)) = &to {
+                    self.record_source(*route)?;
+                }
+                let h = to.map(|(h, _)| h);
                 if self.domain == AF_UNIX {
                     self.ensure_port()?;
                 }
@@ -1962,8 +2185,12 @@ impl Socket {
         if self.domain == AF_UNIX {
             return Ok(unix_of(&lock(&self.local)));
         }
-        if self.over_unix.load(Ordering::Relaxed) {
-            return Ok(lock(&self.local).clone());
+        {
+            // Set when what the guest sees is not what the host has.
+            let local = lock(&self.local);
+            if !local.is_empty() {
+                return Ok(local.clone());
+            }
         }
         match self.name_host() {
             Ok(h) => Ok(from_host(h, self.kind == SOCK_DGRAM)),
@@ -1989,12 +2216,18 @@ impl Socket {
     }
 
     pub fn name_pair(&self) -> Result<Address, i64> {
+        if self.connected_to_dns() {
+            return Ok(lock(&self.pair).clone());
+        }
         let h = self.name_pair_host()?;
         if self.domain == AF_UNIX {
             return Ok(unix_of(&lock(&self.pair)));
         }
-        if self.over_unix.load(Ordering::Relaxed) {
-            return Ok(lock(&self.pair).clone());
+        {
+            let pair = lock(&self.pair);
+            if !pair.is_empty() {
+                return Ok(pair.clone());
+            }
         }
         Ok(from_host(h, self.kind == SOCK_DGRAM))
     }

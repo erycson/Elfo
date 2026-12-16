@@ -74,6 +74,7 @@ pub mod errno {
     pub const EINPROGRESS: i64 = 115;
     pub const EALREADY: i64 = 114;
     pub const EHOSTUNREACH: i64 = 113;
+    pub const ENETUNREACH: i64 = 101;
     pub const ECONNREFUSED: i64 = 111;
     pub const EADDRINUSE: i64 = 98;
     pub const EADDRNOTAVAIL: i64 = 99;
