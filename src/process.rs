@@ -302,6 +302,7 @@ fn clone_process(
         std::mem::forget(temp_fs);
         threads::in_child();
         crate::neighbors::in_child();
+        crate::gpu::in_child();
         futex::in_child();
         crate::files::in_child();
         crate::afd::in_child();

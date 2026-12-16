@@ -256,7 +256,8 @@ pub fn execve(dirfd: u64, path: u64, argv: u64, envp: u64, flags: u64) -> i64 {
     }
     let mut total = 0;
     let r = vector(argv, &mut total).and_then(|mut a| {
-        let e = vector(envp, &mut total)?;
+        let mut e = vector(envp, &mut total)?;
+        crate::gpu::inherited_environment(&mut e);
         if a.is_empty() {
             a.push(String::new());
         }

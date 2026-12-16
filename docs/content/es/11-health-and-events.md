@@ -40,7 +40,7 @@ Con una política de reinicio, un contenedor `unhealthy` se termina: todos los p
 
 ## Detención
 
-`stop` envía la señal de detención del contenedor (por defecto `SIGTERM`, o `STOPSIGNAL` / `stop_signal` / `--stop-signal`) a todos los procesos, con init al final. El período de gracia es de 10 s, a menos que `stop_grace_period` o `--stop-timeout` establezcan otro; después, el árbol se termina. Consulta [Contenedores](containers.md#detencion).
+`stop` envía la señal de detención del contenedor (por defecto `SIGTERM`, o `STOPSIGNAL` / `stop_signal` / `--stop-signal`) a todos los procesos, con init al final. El período de gracia es de 10 s, a menos que `stop_grace_period` o `--stop-timeout` establezcan otro; después, el árbol se termina. Consulta [Contenedores](containers.md#detención).
 
 ## Eventos
 

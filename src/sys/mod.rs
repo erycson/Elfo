@@ -396,6 +396,7 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
 fn run(nr: u64, a: [u64; 6]) -> i64 {
     trace!("syscall {nr} args={:x?}", &a[..3]);
     match nr {
+        crate::gpu::SYS_ELFO_VULKAN => crate::gpu::syscall(a[0], a[1], a[2]),
         SYS_WRITE => io::write(a[0], a[1], a[2]),
         SYS_READ => fs::read(a[0], a[1], a[2]),
         SYS_STAT => fs::newfstatat(AT_FDCWD, a[0], a[1], 0),

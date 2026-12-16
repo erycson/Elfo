@@ -863,7 +863,10 @@ fn namespace_and_device_options_follow_docker() {
         &["--device-cgroup-rule", "x 1:2 rwm"],
         "invalid device cgroup rule format: 'x 1:2 rwm'",
     );
-    fails(&["--gpus", "all"], "could not select device driver");
+    fails(
+        &["--gpus", "driver=amd,count=1"],
+        "could not select device driver",
+    );
     fails(
         &["--storage-opt", "size=1G"],
         "supported only for overlay over xfs",
@@ -1245,4 +1248,37 @@ echo done"#;
         "{}",
         describe(&o)
     );
+}
+
+/// `--gpus` reaches the card of the host, and a process forked after using it gets none instead
+/// of faulting in what it inherited of the driver of Windows.
+#[test]
+fn gpus_reach_the_card_and_forks_stay_alive() {
+    let (home, ctx) = (folder("home-gpu"), folder("ctx-gpu"));
+    std::fs::copy(fixture("musl/gpu"), ctx.join("gpu")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY gpu /gpu\nENTRYPOINT [\"/gpu\"]\n",
+    )
+    .expect("write");
+    let o = elfo(&home, &["build", "-t", "gpu", ctx.to_str().expect("utf8")]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["run", "--rm", "--gpus", "all", "gpu"]);
+    // A host without Vulkan, or with no card it can use.
+    if !text(&o).starts_with("instance 0\n") {
+        eprintln!("skipping: no card to use: {}", describe(&o));
+        return;
+    }
+    // Also in a process whose parent never used the card: it has it, and its own child does not.
+    for o in [
+        o,
+        elfo(&home, &["run", "--rm", "--gpus", "all", "gpu", "forked"]),
+    ] {
+        assert_eq!(
+            text(&o),
+            "instance 0\nchild -3 0 0\nstatus 0\n",
+            "{}",
+            describe(&o)
+        );
+    }
 }

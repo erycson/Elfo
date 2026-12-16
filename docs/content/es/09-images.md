@@ -103,4 +103,4 @@ Las advertencias encontradas al construir el manifiesto se imprimen como `[loade
 | `login`, `logout` | Las credenciales se guardan en `ELFO_HOME\auth.json` (`auths` en base64). Los alias de Docker Hub se asignan a `registry-1.docker.io`. |
 | `search` | Consulta Docker Hub. `ELFO_HUB` reemplaza la URL base (lo usan las pruebas). |
 
-`builder prune` elimina la [caché de compilación](#cache-de-compilacion).
+`builder prune` elimina la [caché de compilación](#caché-de-compilación).

@@ -859,6 +859,11 @@ pub fn seed(
     Ok(())
 }
 
+/// Whether the container's filesystem has something at `path` itself (a link is not followed).
+pub fn present(path: &str) -> bool {
+    with(|t| ram_key(t, path).is_none_or(|key| t.ram.get(&key).is_some()))
+}
+
 /// The file at `path` of the container's own filesystem, unless a volume took its place.
 fn own_file(path: &str) -> Option<std::sync::Arc<RamNode>> {
     with(|t| {

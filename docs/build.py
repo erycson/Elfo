@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 import markdown
+from markdown.extensions.toc import slugify_unicode
 
 from data import APPS, BENCHES, DOCKER, METHOD
 from home import HOME, ICONS, LOGO, MORE, NAV, TERMINAL
@@ -68,7 +69,8 @@ def pages(lang):
 
 def render(page):
     md = markdown.Markdown(extensions=["tables", "fenced_code", "toc", "admonition", "attr_list"],
-                           extension_configs={"toc": {"toc_depth": "2-3", "permalink": False}})
+                           extension_configs={"toc": {"toc_depth": "2-3", "permalink": False,
+                                                "slugify": slugify_unicode}})
     body = md.convert(page["body"])
     return body, md.toc_tokens
 
@@ -186,6 +188,10 @@ def apps_section(lang, more):
             f'<div class="grid">{items}</div></div></section>')
 
 
+GUI_ANCHOR = {"en": "graphical-programs", "pt": "programas-gráficos", "es": "programas-gráficos",
+              "zh": "图形程序"}
+
+
 def desktop_section(lang, more):
     """Graphical programs, with a real screenshot of a desktop running in a container."""
     eyebrow, title, sub, alt, link = more["desktop"]
@@ -193,7 +199,7 @@ def desktop_section(lang, more):
     return (f'<section class="section" id="desktop"><div class="bar">{heading(eyebrow, title, sub)}'
             f'<img class="screen" src="../assets/xfce.jpg" alt="{alt}" loading="lazy" width="1920" height="804">'
             f'<div class="under"><pre><code>{commands}</code></pre>'
-            f'<a class="btn big" href="containers/#graphical-programs">{link} &rarr;</a></div></div></section>')
+            f'<a class="btn big" href="containers/#{GUI_ANCHOR[lang]}">{link} &rarr;</a></div></div></section>')
 
 
 def bench_section(lang, more):

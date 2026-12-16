@@ -55,7 +55,7 @@ elfo build -t my-desktop .
 elfo run --rm --gui my-desktop
 ```
 
-GTK 3, GTK 4, Qt 5 and Qt 6 programs have been run this way. Drawing is done in software: there is no GPU yet. Details in [Graphical programs](docs/content/en/08-containers.md#graphical-programs).
+GTK 3, GTK 4, Qt 5 and Qt 6 programs have been run this way. With `--gpus all` they draw with the graphics card, through Vulkan and OpenGL. Details in [Graphical programs](docs/content/en/08-containers.md#graphical-programs) and [Graphics card](docs/content/en/08-containers.md#graphics-card).
 
 ## Quick start
 
@@ -97,6 +97,7 @@ elfo .\busybox echo hi
 - **Graphical programs:** `run --gui`, up to whole desktops (see above).
 - **Sound:** a built-in PulseAudio server plays through Windows with `--gui`; `--device /dev/snd` adds the microphone.
 - **Game controllers:** `--device /dev/input` hands the XInput controllers of Windows to the container, with rumble.
+- **Graphics card:** `--gpus all` runs Vulkan and OpenGL on the card of Windows.
 
 ## How it works
 

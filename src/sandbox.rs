@@ -155,6 +155,7 @@ pub fn run_child() -> Result<u32, String> {
         sid: None,
         inherit: Vec::new(),
         broker: None,
+        gpu: false,
     };
     create_and_wait(l)
 }
@@ -277,6 +278,7 @@ pub fn run_appcontainer(
         sid: Some(sid),
         inherit,
         broker: Some((broker, req_r, rep_w)),
+        gpu: compose.is_some_and(|c| c.gpu),
     };
     let r = create_and_wait(l);
     serving.scans_to(None);
@@ -315,6 +317,8 @@ struct Launch {
     /// Handles inherited by the child (besides the standard ones); only valid with `sid`.
     inherit: Vec<HANDLE>,
     broker: Option<(Arc<Broker>, File, File)>,
+    /// The graphics card was asked for.
+    gpu: bool,
 }
 
 fn create_and_wait(l: Launch) -> Result<u32, String> {
@@ -657,6 +661,8 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
             .iter()
             .copied()
             .chain(less_privileged().then_some("registryRead"))
+            // The driver of the graphics card does not load in an LPAC without it.
+            .chain((less_privileged() && l.gpu).then_some("lpacMedia"))
             .chain(volumes.iter().flatten().map(String::as_str))
             .filter_map(capacity)
             .map(|sid| SID_AND_ATTRIBUTES {

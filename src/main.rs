@@ -24,6 +24,7 @@ mod exec;
 mod files;
 mod fsemu;
 mod futex;
+mod gpu;
 mod gui;
 mod health;
 mod help;

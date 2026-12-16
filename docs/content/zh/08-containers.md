@@ -88,8 +88,9 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 | `--ip`、`--ip6`、`--link-local-ip`、`--mac-address`(`ipv4_address`、`ipv6_address`、`link_local_ips`、`mac_address`) | 在用户自定义网络上使用固定地址(在默认网络上 `run` 会报错 `user specified IP address is supported on user defined networks only`)。同一网络的其他容器可以访问它,容器能看到带有该 IP 和 MAC 的 `eth0`(`/proc/net`、`/sys/class/net/eth0`),`inspect` 也会显示。未指定 `--mac-address` 时,MAC 为 `02:42:` 加 IP。 |
 | `--isolation`（`isolation`） | `default`：低特权 AppContainer（LPAC）。`compat`：普通 AppContainer（见[隔离](isolation.md)）。Docker 在 Windows 上的取值会被拒绝，与 Linux 上的 Docker 一致。 |
 | `--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime` | 使用 Docker 的消息校验(`invalid IPC mode`、`invalid PID mode`、`unknown or invalid runtime name` 等),并由 `inspect` 显示。`--uts host` 使用 Windows 主机名。`pid: host` 和 `container:x` 在容器之间共享进程 namespace,`ipc` 模式 `shareable`、`host` 和 `container:x` 共享 SysV IPC、POSIX 队列和 `/dev/shm`。 |
-| `--device`、`--device-cgroup-rule` | 接受来宾已有的设备(`/dev/null`、`zero`、`full`、`random`、`urandom`、`tty`、`console`、`ptmx`)。`/dev/snd` 让容器使用 Windows 的声音，包括麦克风(见[声音](#声音))。`/dev/input` 让容器使用游戏手柄(见[图形程序](#图形程序))。Windows 文件或文件夹会挂载到容器路径。其他设备报错 `error gathering device information while adding custom device`。规则按 Docker 的格式检查。 |
-| `--gpus`、`--storage-opt` | 与 Docker 在不支持的主机上一样报错(`could not select device driver ... with capabilities: [[gpu]]`、`--storage-opt is supported only for overlay over xfs with 'pquota' mount option`)。 |
+| `--device`、`--device-cgroup-rule` | 接受来宾已有的设备(`/dev/null`、`zero`、`full`、`random`、`urandom`、`tty`、`console`、`ptmx`)。`/dev/snd` 让容器使用 Windows 的声音，包括麦克风(见[声音](#声音))。`/dev/input` 让容器使用游戏手柄(见[图形程序](#图形程序))。`/dev/dri` 把显卡交给它(见[显卡](#显卡))。Windows 文件或文件夹会挂载到容器路径。其他设备报错 `error gathering device information while adding custom device`。规则按 Docker 的格式检查。 |
+| `--gpus` | 把 Windows 的显卡交给容器(见[显卡](#显卡))。驱动可省略或为 `nvidia`；其他驱动，或没有 Vulkan 的主机，会像 Docker 一样报 `could not select device driver ... with capabilities: [[gpu]]`。 |
+| `--storage-opt` | 与 Docker 在不支持的主机上一样报错(`--storage-opt is supported only for overlay over xfs with 'pquota' mount option`)。 |
 | `--annotation`、`--volume-driver`、`--platform` | 注解会被保存并由 `inspect` 显示。只有 `local` 卷驱动。平台必须是 `linux/amd64`。 |
 | `--sig-proxy` | 使用 `start -a` 和 `attach` 时,Ctrl+C 会以 `SIGINT` 发送给容器,命令继续等待。使用 `--sig-proxy=false` 时,命令分离并以 130 退出,容器继续运行。 |
 | `use_api_socket` | 把 Docker API socket 交给容器(见 [Docker API](#docker-api))。 |
@@ -111,7 +112,7 @@ elfo run --gui my-image my-program
 - 游戏可以捕获鼠标：锁定或限制指针并读取相对移动（Wayland 的 `zwp_pointer_constraints_v1` 和 `zwp_relative_pointer_manager_v1`；X11 的 grab 和 XInput 2 原始移动）。切换到其他窗口（Alt+Tab）时 Windows 会释放鼠标。也支持以较低分辨率全屏显示（`wp_viewporter`、`xdg_output`）。
 - 游戏手柄：使用 `--device /dev/input` 时，Windows 通过 XInput 识别的手柄（Xbox 及兼容手柄）会成为 `/dev/input` 中的 evdev 设备，每个都表现为 Xbox 360 手柄，支持震动。容器启动时已连接的每个手柄各有一个设备，且至少有一个，因此第一个手柄可以稍后再插入。不加 `--gui` 也可使用。
 - OpenGL（最高 4.5）在 Wayland、X11（GLX）和 EGL 上可用：Mesa 在容器内用处理器绘制（Alpine 安装 `mesa-dri-gallium`，Debian 安装 `libgl1-mesa-dri`）。
-- 不支持：GPU 渲染（绘制由软件在共享内存中完成）。
+- 除非容器拥有[显卡](#显卡)，否则由处理器在共享内存中完成绘制。
 - 已用 Alpine 的 `foot` 终端、`xterm`、`xclock`、`xeyes` 和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，并用 GTK 3、GTK 4、Qt 5（`keepassxc`，经 X11）和 Qt 6（`qterminal`）程序在 Wayland 和 X11 下测试。借助 SHAPE 扩展，非矩形窗口在 Windows 上保持其形状（`xeyes` 只显示眼睛），窗口不接收指针的地方，点击会落到它下面的内容上。
 
 ### 完整的桌面环境
@@ -139,6 +140,21 @@ elfo run --gui my-desktop
 - `ENV XDG_SESSION_TYPE=x11` 告诉 Elfo 这个镜像是一个桌面：各 toolkit 会指向 X11（`GDK_BACKEND=x11`、`QT_QPA_PLATFORM=xcb`），且不设置 `WAYLAND_DISPLAY`，这样不会有程序在桌面之外打开窗口。
 - Alt+F4 等按键交给桌面处理。用 Alt+Tab 或 Windows 任务栏切换到别处；在任务栏中关闭 "Elfo" 窗口会结束会话。
 - 屏幕以主显示器的大小启动，并跟随其分辨率变化；`xrandr` 可列出常见尺寸、切换到其中之一，也接受新的模式。没有系统 D-Bus，因此依赖它的功能（例如电源管理）不可用。
+
+## 显卡
+
+使用 `--gpus all`(Compose 中为 `gpus` 或设备预留)、`--device /dev/dri` 或 `-v /dev/dri:/dev/dri` 时，容器使用 Windows 的显卡。除显卡自身的驱动外，Windows 上无需安装任何东西。
+
+```powershell
+elfo run --gui --gpus all my-image vkcube
+```
+
+- Vulkan：Elfo 在容器中加入一个驱动(`/usr/share/vulkan/icd.d/elfo.json`)，把每个调用交给 Windows 的 Vulkan。镜像需要 Vulkan 加载器(Alpine 上为 `vulkan-loader`，Debian 上为 `libvulkan1`)。使用 `--gui` 时，程序可呈现到 Wayland 和 X11 窗口。
+- OpenGL 与 OpenGL ES：由 Mesa 经 Vulkan(Zink)绘制。当镜像带有 Vulkan 加载器且 `GALLIUM_DRIVER`、`MESA_LOADER_DRIVER_OVERRIDE`、`LIBGL_ALWAYS_SOFTWARE` 均未设置时，Elfo 设置 `GALLIUM_DRIVER=zink`。Mesa 的安装方式与不使用显卡时相同。
+- 每个完成的帧都要复制回内存再交给合成器，因此很大的窗口比在 Linux 上开销更高。
+- 没有 CUDA，也没有 `nvidia-smi`：只能通过 Vulkan 使用显卡，也不会出现 `/dev/dri` 或 `/dev/nvidia*` 节点。
+- 已经使用过显卡、之后又 `fork` 子进程的程序(例如启动所运行游戏的编辑器)，其子进程没有显卡：它们用处理器绘制 OpenGL，也看不到 Vulkan 显卡。Windows 的驱动无法带进 `fork` 出的进程。
+- 已在 NVIDIA RTX 3090 上测试(Alpine 的 `vulkaninfo`、Wayland、XCB 和 Xlib 上的 `vkcube`、`glxgears` 和 `es2gears`)。
 
 ## 声音
 

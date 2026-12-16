@@ -88,8 +88,9 @@ Elfo no tiene kernel, así que cada opción de abajo se simula dentro del loader
 | `--ip`, `--ip6`, `--link-local-ip`, `--mac-address` (`ipv4_address`, `ipv6_address`, `link_local_ips`, `mac_address`) | Dirección fija en una red definida por el usuario (en la red predeterminada `run` falla con `user specified IP address is supported on user defined networks only`). Los demás contenedores de la red la alcanzan, el contenedor ve `eth0` (`/proc/net`, `/sys/class/net/eth0`) con esa IP y MAC, e `inspect` las muestra. Sin `--mac-address`, la MAC es `02:42:` más la IP. |
 | `--isolation` (`isolation`) | `default`: AppContainer con menos privilegios (LPAC). `compat`: AppContainer normal (vea [Aislamiento](isolation.md)). Los valores de Docker en Windows se rechazan, como en Docker sobre Linux. |
 | `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime` | Validadas con los mensajes de Docker (`invalid IPC mode`, `invalid PID mode`, `unknown or invalid runtime name`, ...) y mostradas por `inspect`. `--uts host` usa el nombre de la máquina Windows. `pid: host` y `container:x` comparten el espacio de procesos entre contenedores, y los modos de `ipc` `shareable`, `host` y `container:x` comparten IPC SysV, colas POSIX y `/dev/shm`. |
-| `--device`, `--device-cgroup-rule` | Se aceptan los dispositivos que el invitado tiene (`/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`). `/dev/snd` da al contenedor el sonido de Windows, con el micrófono (véase [Sonido](#sonido)). `/dev/input` le da los mandos de juego (véase [Programas gráficos](#programas-gráficos)). Un archivo o carpeta de Windows se monta en la ruta del contenedor. Cualquier otro dispositivo falla con `error gathering device information while adding custom device`. Las reglas se comprueban con el formato de Docker. |
-| `--gpus`, `--storage-opt` | Fallan con el error que da Docker en un equipo sin ese soporte (`could not select device driver ... with capabilities: [[gpu]]`, `--storage-opt is supported only for overlay over xfs with 'pquota' mount option`). |
+| `--device`, `--device-cgroup-rule` | Se aceptan los dispositivos que el invitado tiene (`/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`). `/dev/snd` da al contenedor el sonido de Windows, con el micrófono (véase [Sonido](#sonido)). `/dev/input` le da los mandos de juego (véase [Programas gráficos](#programas-gráficos)). `/dev/dri` le da la tarjeta gráfica (véase [Tarjeta gráfica](#tarjeta-gráfica)). Un archivo o carpeta de Windows se monta en la ruta del contenedor. Cualquier otro dispositivo falla con `error gathering device information while adding custom device`. Las reglas se comprueban con el formato de Docker. |
+| `--gpus` | Da al contenedor la tarjeta gráfica de Windows (véase [Tarjeta gráfica](#tarjeta-gráfica)). El controlador puede omitirse o ser `nvidia`; otro controlador, o un equipo sin Vulkan, falla con el `could not select device driver ... with capabilities: [[gpu]]` de Docker. |
+| `--storage-opt` | Falla con el error que da Docker en un equipo sin ese soporte (`--storage-opt is supported only for overlay over xfs with 'pquota' mount option`). |
 | `--annotation`, `--volume-driver`, `--platform` | Las anotaciones se guardan y las muestra `inspect`. Solo existe el controlador de volúmenes `local`. La plataforma debe ser `linux/amd64`. |
 | `--sig-proxy` | Con `start -a` y `attach`, Ctrl+C llega al contenedor como `SIGINT` y el comando sigue esperando. Con `--sig-proxy=false` el comando se desacopla y sale con 130, dejando el contenedor en ejecución. |
 | `use_api_socket` | Entrega al contenedor el socket de la API de Docker (véase [API de Docker](#api-de-docker)). |
@@ -111,7 +112,7 @@ elfo run --gui mi-imagen mi-programa
 - Un juego puede retener el ratón: puntero bloqueado o confinado y movimiento relativo (Wayland `zwp_pointer_constraints_v1` y `zwp_relative_pointer_manager_v1`; en X11, grabs y el movimiento en bruto de XInput 2). Windows lo suelta al cambiar a otra ventana (Alt+Tab). La pantalla completa a menor resolución también funciona (`wp_viewporter`, `xdg_output`).
 - Mandos de juego: con `--device /dev/input`, los mandos que Windows ve por XInput (Xbox y compatibles) son dispositivos evdev en `/dev/input`, cada uno como un mando de Xbox 360, con vibración. Hay un dispositivo por cada mando conectado al arrancar el contenedor, y siempre al menos uno, así que el primero puede conectarse después. Funciona también sin `--gui`.
 - OpenGL (hasta 4.5) funciona en Wayland, en X11 con GLX y con EGL: Mesa dibuja con el procesador dentro del contenedor (instala `mesa-dri-gallium` en Alpine, `libgl1-mesa-dri` en Debian).
-- No soportado: renderizado por GPU (se dibuja por software, en memoria compartida).
+- El dibujo lo hace el procesador, en memoria compartida, salvo que el contenedor tenga la [tarjeta gráfica](#tarjeta-gráfica).
 - Probado con el terminal `foot`, `xterm`, `xclock` y `xeyes` de Alpine y con los programas de prueba del propio Elfo (`fixtures/musl/wayland.c` y `x11.c`), y con programas GTK 3, GTK 4, Qt 5 (`keepassxc`, por X11) y Qt 6 (`qterminal`), en Wayland y en X11. Con la extensión SHAPE, las ventanas no rectangulares conservan su forma en Windows (`xeyes` muestra solo los ojos), y donde una ventana no recibe el puntero el clic va a lo que hay debajo.
 
 ### Escritorios completos
@@ -139,6 +140,21 @@ elfo run --gui mi-escritorio
 - `ENV XDG_SESSION_TYPE=x11` indica a Elfo que la imagen es un escritorio: los toolkits se dirigen a X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`) y no se define `WAYLAND_DISPLAY`, para que ningún programa abra una ventana fuera del escritorio.
 - Teclas como Alt+F4 van al escritorio. Salga de él con Alt+Tab o la barra de tareas de Windows; cerrar la ventana "Elfo" desde la barra de tareas termina la sesión.
 - La pantalla empieza con el tamaño del monitor principal y sigue su resolución; `xrandr` lista los tamaños comunes, cambia a uno de ellos y acepta modos nuevos. No hay D-Bus de sistema, así que lo que depende de él, como la gestión de energía, no está disponible.
+
+## Tarjeta gráfica
+
+Con `--gpus all` (en Compose, `gpus` o una reserva de dispositivo), `--device /dev/dri` o `-v /dev/dri:/dev/dri`, el contenedor usa la tarjeta gráfica de Windows. No hay que instalar nada en Windows aparte del controlador de la propia tarjeta.
+
+```powershell
+elfo run --gui --gpus all my-image vkcube
+```
+
+- Vulkan: Elfo añade al contenedor un controlador (`/usr/share/vulkan/icd.d/elfo.json`) que pasa cada llamada a la Vulkan de Windows. La imagen necesita el cargador Vulkan (`vulkan-loader` en Alpine, `libvulkan1` en Debian). Con `--gui`, los programas presentan en ventanas Wayland y X11.
+- OpenGL y OpenGL ES: Mesa los dibuja sobre Vulkan (Zink). Elfo define `GALLIUM_DRIVER=zink` cuando la imagen tiene el cargador Vulkan y ninguna de `GALLIUM_DRIVER`, `MESA_LOADER_DRIVER_OVERRIDE` y `LIBGL_ALWAYS_SOFTWARE` está definida. Instale Mesa como para dibujar sin la tarjeta.
+- Cada fotograma terminado se copia de vuelta a memoria y se entrega al compositor, por lo que las ventanas muy grandes cuestan más que en Linux.
+- No hay CUDA ni `nvidia-smi`: solo se llega a la tarjeta por Vulkan, y no aparecen nodos `/dev/dri` ni `/dev/nvidia*`.
+- Un programa que usó la tarjeta y luego crea hijos con `fork` (un editor que abre el juego que ejecuta, por ejemplo) los deja sin ella: dibujan OpenGL con el procesador y no ven ninguna tarjeta Vulkan. El controlador de Windows no puede llevarse a un proceso creado con `fork`.
+- Probado con una NVIDIA RTX 3090 (`vulkaninfo`, `vkcube` en Wayland, XCB y Xlib, `glxgears` y `es2gears` de Alpine).
 
 ## Sonido
 

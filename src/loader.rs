@@ -294,6 +294,26 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
             env.push(("SDL_JOYSTICK_DISABLE_UDEV".into(), "1".into()));
         }
     }
+    if m.gpu {
+        crate::gpu::install()?;
+        // Mesa has no driver of its own for the card here: its OpenGL goes over Vulkan (Zink).
+        // An image without the Vulkan loader keeps drawing on the CPU.
+        let loader = [
+            "/usr/lib/libvulkan.so.1",
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib64/libvulkan.so.1",
+        ];
+        let chosen = [
+            "GALLIUM_DRIVER",
+            "MESA_LOADER_DRIVER_OVERRIDE",
+            "LIBGL_ALWAYS_SOFTWARE",
+        ];
+        if loader.iter().any(|p| files::present(p))
+            && !env.iter().any(|(k, _)| chosen.contains(&k.as_str()))
+        {
+            env.push(("GALLIUM_DRIVER".into(), "zink".into()));
+        }
+    }
     if m.gui {
         crate::limits::put("gui", "1");
         // An image that says its session is X11, as desktop ones do, gets no Wayland: the

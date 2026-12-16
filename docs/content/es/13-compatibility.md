@@ -22,7 +22,7 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 - Los límites de memoria, CPU, pids, ulimits, memoria compartida y tasa de E/S se aplican, y `update` los cambia con el contenedor en ejecución. El límite de memoria vale para todo el contenedor, con un OOM killer, y `--memory-swap` fija el total de RAM más swap. `mem_swappiness`, `mem_reservation` y los pesos de E/S de bloque se validan y se informan, pero no se imponen (véase [Aislamiento](isolation.md)).
 - Capacidades, grupos, sysctls, `init`, IP y MAC fijas, modos de espacio de nombres, dispositivos y `--sig-proxy`: véase [Contenedores](containers.md).
 - `--ansi`, `--compatibility`, `--all-resources`, `--parallel` y las opciones `config --no-*` funcionan como se describe en [Contenedores](containers.md).
-- Las reservas de GPU y `credential_spec` se rechazan como en Docker para contenedores Linux sin controlador de GPU. `propagation`, `selinux` y `recursive` de un bind no cambian nada, como en un host sin SELinux ni submontajes.
+- Las reservas de GPU (`deploy.resources.reservations.devices`, `gpus`) dan al contenedor la tarjeta (véase [Tarjeta gráfica](containers.md#tarjeta-gráfica)); `credential_spec` se rechaza como en Docker para contenedores Linux. `propagation`, `selinux` y `recursive` de un bind no cambian nada, como en un host sin SELinux ni submontajes.
 
 ## Aún diferente
 

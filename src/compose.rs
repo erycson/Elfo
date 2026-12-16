@@ -155,6 +155,8 @@ pub struct Manifest {
     pub sound: bool,
     /// The game controllers of the host were asked for (`/dev/input`).
     pub input: bool,
+    /// The graphics card was asked for (`--gpus`, `/dev/dri`).
+    pub gpu: bool,
     /// Where the guest finds a PulseAudio socket of the host that was mounted.
     pub sound_sockets: Vec<String>,
     pub build: Option<Build>,
@@ -993,6 +995,13 @@ fn device_of(spec: &str, r: &mut Manifest) -> Result<(), String> {
         r.input = true;
         return Ok(());
     }
+    if host == "/dev/dri" || host.starts_with("/dev/dri/") {
+        if !crate::gpu::available() {
+            return Err(missing(&host));
+        }
+        r.gpu = true;
+        return Ok(());
+    }
     if let Some(name) = host.strip_prefix("/dev/") {
         return if KNOWN.contains(&name) {
             Ok(())
@@ -1016,11 +1025,17 @@ fn device_of(spec: &str, r: &mut Manifest) -> Result<(), String> {
     Ok(())
 }
 
-/// `gpus`: Docker with no NVIDIA runtime installed refuses with this error, and so does Elfo.
-fn gpus_of(v: &Value) -> Result<(), String> {
+/// `gpus`: the card of the host, whichever it is, is given by the default driver and by `nvidia`.
+/// Another driver, or a host with no Vulkan, is refused as Docker refuses it.
+fn gpus_of(v: &Value) -> Result<bool, String> {
     let mut driver = String::new();
     let mut caps = "gpu".to_string();
-    match v {
+    // The command line gives its `--gpus` values as a list of strings.
+    let request = match v {
+        Value::List(l) if matches!(l.first(), Some(Value::Scalar(_))) => &l[0],
+        v => v,
+    };
+    match request {
         Value::Scalar(t) => {
             for part in t.split(',') {
                 if let Some(d) = part.strip_prefix("driver=") {
@@ -1048,6 +1063,9 @@ fn gpus_of(v: &Value) -> Result<(), String> {
             }
         }
         Value::Map(_) => {}
+    }
+    if matches!(driver.as_str(), "" | "nvidia") && crate::gpu::available() {
+        return Ok(true);
     }
     Err(format!(
         "could not select device driver \"{driver}\" with capabilities: [[{caps}]]"
@@ -1845,7 +1863,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                     r.limits.add("device_rules", d);
                 }
             }
-            "gpus" => gpus_of(v)?,
+            "gpus" => r.gpu |= gpus_of(v)?,
             "storage_opt" => {
                 if !strings_of(v, k).map(|l| l.is_empty()).unwrap_or(false) {
                     return Err("--storage-opt is supported only for overlay over xfs with 'pquota' mount option".to_string());
@@ -1951,6 +1969,8 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                         r.sound = true;
                     } else if d.host.trim_end_matches('/') == "/dev/input" {
                         r.input = true;
+                    } else if d.host.trim_end_matches('/') == "/dev/dri" {
+                        r.gpu = true;
                     } else if let Some(socket) = pulse_socket(&d.host, &d.guest) {
                         r.sound_sockets.push(socket);
                     } else {
@@ -2217,8 +2237,8 @@ fn deploy_of(v: &Value, r: &mut Manifest, restart_set: bool) -> Result<(), Strin
                                     .map_err(|e| format!("deploy.resources.reservations: {e}"))?;
                                 r.limits.set("reservation", n);
                             }
-                            // GPUs: the same refusal as `gpus`.
-                            ("reservations", "devices") => gpus_of(val)?,
+                            // GPUs, as in `gpus`.
+                            ("reservations", "devices") => r.gpu |= gpus_of(val)?,
                             // Compose applies neither outside Swarm.
                             ("limits", "devices") | ("reservations", "cpus") => {}
                             _ => {
