@@ -28,3 +28,9 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 
 - La memoria más swap cuenta las páginas con contenido y los datos de todo `read`. Una página que el programa llena de ceros con sus propias instrucciones (`memset` en memoria nueva) la devuelve Windows si la pagina antes de que el loader mire, y entonces no se cuenta.
 - La caché del build no se comparte con BuildKit: las claves son propias de Elfo.
+- Las redes `macvlan` e `ipvlan` no alcanzan la red física: una MAC separada o una dirección nueva en la tarjeta requiere un controlador o derechos de administrador.
+- SCTP no tiene multihoming, así que un par muestra una sola dirección, y los programas de Windows no alcanzan un puerto SCTP.
+- Los volúmenes NFS con `sec=krb5` se rechazan.
+- Un archivo del sistema de archivos en memoria privado de un contenedor (`tmpfs`, `/dev/shm`) no puede pasarse a otro contenedor por `SCM_RIGHTS`.
+- Una especificación CDI con `hooks` se rechaza: son programas Linux del host.
+- Los programas CUDA construidos sobre `libcudart`, incluido PyTorch, necesitan una imagen glibc y un host con WSL.

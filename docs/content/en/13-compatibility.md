@@ -28,3 +28,9 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 
 - Memory plus swap counts the pages with content and the data of every `read`. A page a program fills with zeros by its own instructions (`memset` on new memory) is given back by Windows if it pages it out before the loader looks, and is then not counted.
 - The build cache is not shared with BuildKit: the keys are Elfo's own.
+- `macvlan` and `ipvlan` networks do not reach the physical network: a separate MAC or a new address on the card needs a driver or administrator rights.
+- SCTP has no multihoming, so a peer shows one address, and Windows programs cannot reach an SCTP port.
+- NFS volumes with `sec=krb5` are refused.
+- A file of a container's private in-memory file system (`tmpfs`, `/dev/shm`) cannot be passed to another container over `SCM_RIGHTS`.
+- A CDI spec with `hooks` is refused: they are Linux programs of the host.
+- CUDA programs built on `libcudart`, PyTorch included, need a glibc image and a host with WSL.
