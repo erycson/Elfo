@@ -171,6 +171,27 @@ CMD /bin/busybox cat hello tok bound inline
         "{}",
         describe(&o)
     );
+    // The labs frontend asks for CDI devices: the service has to say it takes them.
+    let images = elfo(&home, &["images"]);
+    if String::from_utf8_lossy(&images.stdout).contains("1-labs") {
+        for (required, ok) in [("false", true), ("true", false)] {
+            std::fs::write(
+                app.join("Dockerfile"),
+                format!(
+                    "# syntax=docker/dockerfile:1-labs\nFROM bb\n\
+                     RUN --device=vendor.com/thing=1,required={required} [\"/bin/busybox\",\"true\"]\n"
+                ),
+            )
+            .expect("write");
+            let o = build(&["--no-cache"]);
+            assert_eq!(o.status.success(), ok, "{}", describe(&o));
+            assert!(
+                ok || String::from_utf8_lossy(&o.stderr).contains("unresolvable CDI devices"),
+                "{}",
+                describe(&o)
+            );
+        }
+    }
     for folder in [home, base, app] {
         let _ = std::fs::remove_dir_all(folder);
     }

@@ -566,11 +566,11 @@ impl<'a, 'b> Solver<'a, 'b> {
             flags.push(format!("--ulimit={name}={soft}:{hard}"));
         }
         for device in proto::all(exec, 6) {
-            if !self.p.allow.iter().any(|a| a == "device") {
-                return Err("a device needs the device entitlement".into());
-            }
             let name = proto::string(device, 1);
             if name.starts_with("nvidia.com/gpu") {
+                if !self.p.allow.iter().any(|a| a == "device") {
+                    return Err("a device needs the device entitlement".into());
+                }
                 flags.push("--gpus=all".into());
             } else if proto::uint(device, 2) == 0 {
                 return Err(format!("unresolvable CDI devices {name}"));

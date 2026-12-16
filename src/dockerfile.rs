@@ -1326,11 +1326,12 @@ impl Builder<'_> {
                     let mut parts = v.split(',');
                     let device = parts.next().unwrap_or_default();
                     let required = parts.any(|x| x == "required" || x == "required=true");
-                    if !p.allow.iter().any(|a| a == "device") {
-                        return Err("RUN --device needs the device entitlement".into());
-                    }
-                    // The only CDI devices a host of Elfo has are its GPUs.
+                    // The only CDI devices a host of Elfo has are its GPUs: one it has not is
+                    // left out unless required, and only using one takes the entitlement.
                     if device.starts_with("nvidia.com/gpu") {
+                        if !p.allow.iter().any(|a| a == "device") {
+                            return Err("RUN --device needs the device entitlement".into());
+                        }
                         flags.push("--gpus=all".into());
                     } else if required {
                         return Err(format!("unresolvable CDI devices {device}"));
