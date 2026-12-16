@@ -61,6 +61,10 @@ sound, game controllers, the graphics card and a much larger GUI.
 - Several hangs after `fork`, in sockets, signals and threads.
 - Parallel builds or versions of Elfo could remove each other's loader copy.
 - Datagram sockets now keep their replies apart for each destination.
+- NFS volumes against a real server: with version 4, locks were lost when the server restarted,
+  files of `root` showed as belonging to nobody, and a volume idle for longer than the lease gave
+  I/O errors; with version 3, a lock manager that did not answer failed a `hard` mount and a
+  refusal for lack of resources looked like a lock held elsewhere.
 
 ### Still different from Docker
 
