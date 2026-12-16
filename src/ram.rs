@@ -198,7 +198,7 @@ fn copy_vector<T: Copy>(from: &Vector, to: &mut Vector) {
 }
 
 /// Whether some process of the containers of roots `homes` still runs.
-fn any_alive(homes: &Vector) -> bool {
+pub(crate) fn any_alive(homes: &Vector) -> bool {
     // SAFETY: the vector is of u32.
     unsafe { homes.slice::<u32>() }
         .iter()

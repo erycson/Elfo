@@ -420,14 +420,22 @@ pub fn receive() {
     }
 }
 
-/// Wakes process `pid` to deliver its `mq_notify` notices.
-pub fn warn_mq(pid: u32) {
-    let Some(t) = table() else { return };
-    let Some(v) = slot(pid) else { return };
+/// Wakes process `pid`, of the container of root `root`, to deliver its `mq_notify` notices.
+pub fn warn_mq(root: u32, pid: u32) {
+    let Some(mine) = table() else { return };
+    let t = if mine.root.load(SeqCst) == root {
+        Some(mine)
+    } else {
+        open_table(root)
+    };
+    let Some(t) = t else { return };
+    let Some(v) = t.taken().iter().find(|v| v.pid.load(SeqCst) == pid) else {
+        return;
+    };
     v.warning_mq.store(1, SeqCst);
     // SAFETY: opens the target's event, signals it and closes it.
     unsafe {
-        let name = name_event(t.root.load(SeqCst), pid);
+        let name = name_event(root, pid);
         let e = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
         if !e.is_null() {
             SetEvent(e);

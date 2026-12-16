@@ -1391,8 +1391,8 @@ fn containers_meet_in_a_volume() {
         assert_eq!(
             client,
             format!(
-                "abstract refused\nreply world\nthrough a pipe\nthrough a file\n{}{}eventfd 5\n\
-                 mapped answered\ngrown\ndatagram pong\n",
+                "abstract refused\nreply world\nthrough a pipe\nthrough a file\n{}{}told, code -3\nqueue from the server\n\
+                 watched\neventfd 5\nmapped answered\ngrown\ndatagram pong\n",
                 given("/dev/shm"),
                 given("/scratch")
             ),
@@ -1402,7 +1402,8 @@ fn containers_meet_in_a_volume() {
         assert_eq!(
             String::from_utf8_lossy(&server.stdout),
             "fifo written\npeer uid 0\nstream hello\nepoll 7\nmine, , mode 600, size 6\n\
-             mine, , mode 600, size 6\nmemfd in memory\ntimer 1\nclosed memfd kept\n\
+             mine, , mode 600, size 6\nqueue from the client, priority 1\nwatch 1: one\n\
+             watch 1: ignored\nagain Invalid argument\nwatch 3: theirs\nthen quiet\nmemfd in memory\ntimer 1\nclosed memfd kept\n\
              datagram ping\ninotify\n",
             "{volume}: {}",
             describe(&server)

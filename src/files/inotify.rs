@@ -40,6 +40,8 @@ const QUEUE: usize = 65536;
 const OWNERS: usize = 32;
 const PATH: usize = 1022;
 const HEAD: usize = 16;
+/// Watch descriptors whose removal is remembered.
+const REMOVED: usize = 65536;
 
 #[repr(C)]
 struct Queue {
@@ -54,6 +56,11 @@ struct Queue {
     owners: [(u64, u32); OWNERS],
     /// The process that tells this instance what Windows changes (0 = none yet).
     watcher: u32,
+    /// Tells this instance from whatever takes its memory later; 0 once it is gone.
+    born: u64,
+    /// The watches that ended, by descriptor: a container that received the instance over
+    /// `SCM_RIGHTS` does not see where the sender keeps its watches.
+    removed: [u64; REMOVED / 64],
     data: [u8; QUEUE],
 }
 
@@ -61,6 +68,8 @@ struct Queue {
 #[repr(C)]
 struct Watch {
     queue: u64,
+    /// The instance's `born`.
+    born: u64,
     wd: i32,
     mask: u32,
     n: u16,
@@ -138,6 +147,27 @@ fn watches(scope: Scope) -> &'static mut common::Vector {
 fn list(scope: Scope) -> &'static mut [Watch] {
     // SAFETY: the vector is of `Watch`. With the lock held.
     unsafe { watches(scope).slice::<Watch>() }
+}
+
+impl Watch {
+    /// Whether neither its instance nor itself has ended.
+    fn holds(&self) -> bool {
+        let q = queue(self.queue);
+        let wd = self.wd as usize;
+        q.born == self.born && (wd >= REMOVED || q.removed[wd / 64] & 1 << (wd % 64) == 0)
+    }
+}
+
+fn ended(q: &mut Queue, wd: i32) {
+    let wd = wd as usize;
+    if wd < REMOVED {
+        q.removed[wd / 64] |= 1 << (wd % 64);
+    }
+}
+
+/// Drops the watches that an instance held by another container ended, or outlived.
+fn prune() {
+    unwatch(Scope::Own, |v| !v.holds());
 }
 
 /// Removes the watches `gone` picks. With the lock held.
@@ -221,6 +251,8 @@ impl Inotify {
         let f = common::allocate_by(common::bus_base(), size_of::<Queue>()).ok_or(-ENOMEM)?;
         let q = queue(f);
         q.next_wd = 1;
+        static SERIAL: AtomicU32 = AtomicU32::new(1);
+        q.born = u64::from(self_pid()) << 32 | u64::from(SERIAL.fetch_add(1, Ordering::Relaxed));
         count(q, self_pid(), true);
         watches(Scope::Own);
         q.watcher = 0;
@@ -240,6 +272,7 @@ impl Inotify {
         let q = queue(f);
         count(q, self_pid(), true);
         count(q, 0, false);
+        watches(Scope::Own);
         LOCAL.lock().expect("local inotify").push(f);
         drop(_t);
         follow_host();
@@ -255,6 +288,7 @@ impl Inotify {
             return Err(-ENAMETOOLONG);
         }
         let _t = lock();
+        prune();
         let q = queue(self.f);
         if let Some(v) = list(scope)
             .iter_mut()
@@ -269,6 +303,7 @@ impl Inotify {
         }
         let mut v = Watch {
             queue: self.f,
+            born: q.born,
             wd: q.next_wd,
             mask: mask & !IN_MASK_ADD,
             n: path.len() as u16,
@@ -288,13 +323,23 @@ impl Inotify {
 
     pub fn remove(&self, wd: i32) -> Result<(), i64> {
         let _t = lock();
+        prune();
+        let q = queue(self.f);
         let mine = |v: &Watch| v.queue == self.f && v.wd == wd;
-        let scope = [Scope::Own, Scope::Shared]
+        match [Scope::Own, Scope::Shared]
             .into_iter()
             .find(|&s| list(s).iter().any(mine))
-            .ok_or(-EINVAL)?;
-        unwatch(scope, mine);
-        put(queue(self.f), wd, IN_IGNORED, 0, b"");
+        {
+            Some(scope) => unwatch(scope, mine),
+            // One the container that sent the instance here keeps: it drops it when it sees.
+            None if wd > 0
+                && wd < q.next_wd
+                && (wd as usize) < REMOVED
+                && q.removed[wd as usize / 64] & 1 << (wd % 64) == 0 => {}
+            None => return Err(-EINVAL),
+        }
+        ended(q, wd);
+        put(q, wd, IN_IGNORED, 0, b"");
         Ok(())
     }
 
@@ -355,6 +400,7 @@ impl Drop for Inotify {
         }
         unwatch(Scope::Own, |v| v.queue == self.f);
         unwatch(Scope::Shared, |v| v.queue == self.f);
+        q.born = 0;
         common::release(self.f, size_of::<Queue>());
     }
 }
@@ -430,6 +476,7 @@ pub fn event(bits: u32, path: &str, dir: bool) {
     }
     let (scope, path) = named(path);
     let _t = lock();
+    prune();
     if bits & IN_CREATE != 0 {
         note(&path, CREATED);
     } else if bits & (IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB) != 0 {
@@ -469,6 +516,8 @@ fn deliver(scope: Scope, bits: u32, path: &str, dir: bool, by: Option<u32>) {
 }
 
 fn drop_watch(scope: Scope, i: usize) {
+    let v = list(scope)[i];
+    ended(queue(v.queue), v.wd);
     watches(scope).remove::<Watch>(i);
     if scope == Scope::Shared {
         shared_watches().fetch_sub(1, Ordering::Relaxed);
@@ -483,6 +532,7 @@ pub fn deleted(path: &str, dir: bool) {
     }
     let (scope, path) = named(path);
     let _t = lock();
+    prune();
     note(&path, GONE);
     remove_path(scope, &path, dir, None);
 }
@@ -512,6 +562,7 @@ pub fn renamed(from: &str, to: &str, dir: bool) {
     }
     let ((scope, from), (other, to)) = (named(from), named(to));
     let _t = lock();
+    prune();
     note(&from, GONE);
     note(&to, CREATED);
     move_path((scope, &from), (other, &to), dir, None);

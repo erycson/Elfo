@@ -456,7 +456,6 @@ fn passable(e: &Fd, table: &[Option<Fd>], to: u32, depth: u32) -> Result<(), i64
     let crosses = match e {
         // A file of memory goes to the bus when sent; a server's stays where its client is.
         Fd::Ram { node, .. } => node.remote() == 0 || node.reached_by(to),
-        // Queues and watches are in the memory of one container.
         Fd::Object(o) => o.crosses_containers(),
         Fd::Epoll(set) => {
             if depth == DEPTH {

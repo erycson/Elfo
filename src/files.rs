@@ -230,6 +230,7 @@ pub fn share_ipc() {
     if crate::ram::common::join() {
         with(|t| t.ram.share_shm(crate::limits::shm_size()));
         crate::ram::adopt(crate::ram::common::bases()[0]);
+        crate::sysv::adopt_queues();
     }
 }
 

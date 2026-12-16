@@ -69,6 +69,8 @@ pub struct Bus {
     /// The mode and owner the guests gave to files on disk (see `files::permissions`).
     pub permissions: u64,
     pub listeners: Vector,
+    /// The POSIX message queues (their addresses), which containers may pass to each other.
+    pub mqueues: Vector,
     /// The addresses of the `tmpfs` volumes' heaps: a [`Vector`] of [`Slot`].
     slots: Vector,
     /// inotify watches on what other containers may see, so that they know to report changes.
