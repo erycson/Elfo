@@ -96,6 +96,9 @@ Un acceso no válido (más allá del final de un mapeo de archivo, a un rango no
   archivo, y 500 `fork` + `exec` de un applet de busybox tardan 0,95 s en vez de 1,29 s. Una imagen
   que el programa anterior desmapeó, cubrió con otra memoria o hizo escribible donde está el código
   se carga de nuevo (`loader.rs`).
+- Las bibliotecas mapeadas otra vez no se decodifican otra vez: el código parcheado y sus stubs se
+  guardan, en forma relativa, en la memoria que hereda el hijo de un `fork`, y se escriben sobre
+  el nuevo mapeo (`rewrite.rs`).
 - El código de salida que ve el padre es el valor de `exit` del invitado enmascarado con `0xff`. La muerte por señal se informa como 128 más el número de la señal.
 - Una tabla en una sección compartida (`tree.rs`) registra el padre, el grupo de procesos, la sesión, el estado de detención y las señales pendientes de todo el árbol de procesos.
 - El estado compartido que debe sobrevivir a `fork` (archivos en RAM, IPC SysV, bloqueos) vive en memoria que se hereda en la misma dirección.

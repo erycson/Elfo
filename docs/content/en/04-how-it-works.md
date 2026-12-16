@@ -95,6 +95,9 @@ An invalid access (past the end of a file mapping, to an unmapped range or again
   loader. Its code is already rewritten, so only its data is renewed from the file, which makes
   500 `fork` + `exec` of a busybox applet take 0.95 s instead of 1.29 s. An image the old program
   unmapped, mapped over or made writable where the code is, is loaded again (`loader.rs`).
+- Libraries mapped again are not decoded again: the patched code and its stubs are kept, in
+  relative form, in the memory a `fork` child inherits, and written over the new mapping
+  (`rewrite.rs`).
 - The exit code seen by the parent is the guest's `exit` value masked with `0xff`. Death by signal is reported as 128 plus the signal number.
 - A table in a shared section (`tree.rs`) records parent, process group, session, stop state and pending signals for the whole process tree.
 - Shared state that must survive `fork` (RAM files, SysV IPC, locks) lives in memory that is inherited at the same address.

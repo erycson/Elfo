@@ -687,8 +687,15 @@ fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     divide_view(st, b)?;
     divide_vma(st, a);
     divide_vma(st, b);
+    // Their private pages go with them: nothing to save.
     for s in views_em(st, a, b) {
-        undo_view(st, s)?;
+        section::empty(s);
+        if let Some(v) = st.views.remove(&s) {
+            let gone: Vec<u64> = st.dirty.range(s..s + v.len).copied().collect();
+            for p in gone {
+                st.dirty.remove(&p);
+            }
+        }
     }
     for (gi, gf) in st.managed.clone() {
         let (x, y) = (a.max(gi), b.min(gf));
@@ -987,6 +994,12 @@ pub fn reserve_fixed(addr: u64, len: u64) -> Result<(), String> {
     commit_rw(addr, len)
 }
 
+/// Reserves `[addr, addr+len)` (still without commit) if it is free in the arena.
+pub fn reserve_at(addr: u64, len: u64) -> bool {
+    // Rewrite done with the lock held (mremap, madvise): no new block.
+    !WITH_LOCK.get() && state(|st| is_free(st, addr, len) && allocate_anon(st, addr, len).is_ok())
+}
+
 /// RW commit of `addr..addr+len`, which must be inside private reservations.
 pub fn commit_rw(addr: u64, len: u64) -> Result<(), String> {
     // The range may join more than one reservation, and VirtualAlloc does not cross the seam.
@@ -1089,6 +1102,13 @@ fn patch_views(a: u64, b: u64) -> Result<(), i64> {
         };
         let code = source.as_ref().and_then(code_of);
         let functions = || source.as_ref().and_then(functions_of);
+        // Cut off while still clean, so that a later mapping over what follows the code (the
+        // loader's `bss`) does not copy every patched page out and back.
+        state(|st| {
+            let end = (at + n).next_multiple_of(PAGE);
+            divide_view(st, at & !(PAGE - 1))?;
+            divide_view(st, end)
+        })?;
         section::protect(at, n, PAGE_EXECUTE_WRITECOPY)?;
         let (sites, read) =
             rewrite::rewrite_code(at, n, offset, code.as_deref(), origin, &functions);

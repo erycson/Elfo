@@ -98,12 +98,73 @@ pub fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
     scan(code, ip0).traps
 }
 
-/// The last scans of this process, ready to install: what a `fork` child `exec`ing the same
-/// program at the same address needs, without decoding or building anything.
-static BUILT: Mutex<Vec<(Key, Arc<Scan>)>> = Mutex::new(Vec::new());
-const BUILT_KEPT: usize = 8;
-/// Hash (or [`Origin`]) and length of the code, and where it is loaded.
-type Key = ([u64; 2], usize, u64);
+/// Code already patched in this process or in one it was forked from: what a `fork` child `exec`ing
+/// a program with the same libraries needs, without decoding the code or building the stubs again.
+/// Everything in it is relative, so it serves at any address where the stubs keep their distance.
+static BUILT: Mutex<Vec<(Key, Arc<Patched>)>> = Mutex::new(Vec::new());
+const BUILT_KEPT: usize = 12;
+/// Hash (or [`Origin`]) and length of the code.
+type Key = ([u64; 2], usize);
+
+struct Patched {
+    /// Where the code was when it was patched.
+    addr: u64,
+    /// The stub block, as a distance from the code, and its bytes.
+    delta: u64,
+    stubs: Vec<u8>,
+    /// The bytes written over the code: (offset, length), and all of them in a row.
+    writes: Vec<(u32, u32)>,
+    bytes: Vec<u8>,
+    /// The int3 points, at the addresses of `addr`.
+    sites: Vec<Instruction>,
+}
+
+impl Patched {
+    /// Patches the code at `addr`, the same bytes this was built from. `None`, with nothing
+    /// changed, if the place of the stubs is taken.
+    fn apply(&self, addr: u64) -> Option<Vec<Instruction>> {
+        let pool = addr.wrapping_add(self.delta);
+        let len = self.stubs.len() as u64;
+        if !mm::reserve_at(pool, len) {
+            return None;
+        }
+        mm::commit_rw(pool, len).ok()?;
+        // SAFETY: the block just committed RW.
+        unsafe { mem::slice_mut(pool, self.stubs.len()) }.copy_from_slice(&self.stubs);
+        let mut old = 0u32;
+        // SAFETY: the same block.
+        let ok =
+            unsafe { VirtualProtect(pool as *const _, len as usize, PAGE_EXECUTE_READ, &mut old) };
+        if ok == 0 {
+            return None;
+        }
+        if let Ok(mut b) = BLOCKS.write() {
+            b.push((pool, pool + len));
+        }
+        let mut from = 0;
+        for &(at, n) in &self.writes {
+            let n = n as usize;
+            // SAFETY: inside the code, which the caller keeps writable.
+            unsafe { mem::slice_mut(addr + u64::from(at), n) }
+                .copy_from_slice(&self.bytes[from..from + n]);
+            from += n;
+        }
+        let shift = addr.wrapping_sub(self.addr);
+        Some(self.sites.iter().map(|i| moved(*i, shift)).collect())
+    }
+}
+
+/// The instruction as decoded `shift` bytes further on.
+fn moved(mut i: Instruction, shift: u64) -> Instruction {
+    if i.is_ip_rel_memory_operand() {
+        i.set_memory_displacement64(i.memory_displacement64().wrapping_add(shift));
+    }
+    if i.op_count() > 0 && i.op0_kind() == OpKind::NearBranch64 {
+        i.set_near_branch64(i.near_branch64().wrapping_add(shift));
+    }
+    i.set_ip(i.ip().wrapping_add(shift));
+    i
+}
 
 /// Names bytes that never change (a place in the image file), in the space of the content hashes:
 /// what was found in them is looked up without reading them all.
@@ -112,40 +173,24 @@ pub type Origin = [u64; 2];
 /// Where functions start in the code at hand, as offsets into it: asked only to disassemble.
 type Starts<'a> = &'a dyn Fn() -> Vec<u64>;
 
-/// Also says whether all of `code` was read to tell which it is. `offset` is where the code is in
-/// its file.
-fn built(
+/// The scan of `code`. Also says whether all of `code` was read.
+/// `offset` is where the code is in its file.
+fn scan_at(
     code: &[u8],
     ip0: u64,
     origin: Option<Origin>,
     offset: u64,
     starts: Starts,
-) -> (Arc<Scan>, bool) {
-    let name = origin.unwrap_or_else(|| scans::hash(code));
-    let key = (name, code.len(), ip0);
-    let mut read = origin.is_none();
-    let mut kept = BUILT.lock().expect("scan cache");
-    if let Some((_, scan)) = kept.iter().find(|(k, _)| *k == key) {
-        return (scan.clone(), read);
+) -> (Scan, bool) {
+    if let Some(found) = origin.and_then(|o| scans::get(o, code.len())) {
+        return (restore(code, ip0, &found), false);
     }
-    let known = origin.and_then(|o| scans::get(o, code.len()));
-    let scan = Arc::new(match known {
-        Some(found) => restore(code, ip0, &found),
-        None => {
-            read = true;
-            let (scan, found) = scan_records(code, ip0, starts);
-            if let Some(o) = origin {
-                scans::put(o, code.len(), &found);
-                crate::hostfs::scanned(o[0], code.len() as u64, o[0].wrapping_sub(offset));
-            }
-            scan
-        }
-    });
-    if kept.len() == BUILT_KEPT {
-        kept.remove(0);
+    let (scan, found) = scan_records(code, ip0, starts);
+    if let Some(o) = origin {
+        scans::put(o, code.len(), &found);
+        crate::hostfs::scanned(o[0], code.len() as u64, o[0].wrapping_sub(offset));
     }
-    kept.push((key, scan.clone()));
-    (scan, read)
+    (scan, true)
 }
 
 /// The disassembly of `code`, from the container's cache when these bytes were seen before.
@@ -782,18 +827,28 @@ fn rewrite_from(
     // SAFETY: the caller guarantees the range is readable and writable guest memory.
     // Borrowed only while scanning: what follows writes over it.
     let code = unsafe { mem::slice(addr, len) };
-    let (scan, read) = built(code, addr, origin, offset, starts);
-    let mut traps = scan.traps.clone();
-    let tramps = &scan.tramps;
-    if !tramps.is_empty() && env::var_os(VAR_WITHOUT_TRAMP).is_none() {
-        match install(tramps, addr + len as u64) {
-            Some(nos_stubs) => {
-                for ins in &traps {
-                    trap_in_place(ins.ip(), ins.len());
-                }
-                // Those in the stubs are born with the int3 already written.
-                traps.extend(nos_stubs);
-                return (traps, read);
+    let name = origin.unwrap_or_else(|| scans::hash(code));
+    let mut read = origin.is_none();
+    let key = (name, len);
+    let trampolines = env::var_os(VAR_WITHOUT_TRAMP).is_none();
+    let known = BUILT
+        .lock()
+        .expect("patch cache")
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, p)| p.clone());
+    if let Some(sites) = known.and_then(|p| p.apply(addr)) {
+        return (sites, read);
+    }
+    let (scan, all) = scan_at(code, addr, origin, offset, starts);
+    read |= all;
+    let mut traps = scan.traps;
+    let tramps = scan.tramps;
+    let mut block = None;
+    if !tramps.is_empty() && trampolines {
+        match install(&tramps, addr + len as u64) {
+            Some((nos_stubs, pool, size)) => {
+                block = Some((pool, size, nos_stubs));
             }
             // No room near the code: those points go back to using int3.
             None => {
@@ -805,6 +860,33 @@ fn rewrite_from(
     }
     for ins in &traps {
         trap_in_place(ins.ip(), ins.len());
+    }
+    if let Some((pool, size, nos_stubs)) = block {
+        let windows = tramps.iter().map(|t| (t.ip, (t.ret - t.ip) as usize));
+        let trapped = traps.iter().map(|i| (i.ip(), i.len()));
+        let (mut writes, mut bytes) = (Vec::new(), Vec::new());
+        for (ip, n) in windows.chain(trapped) {
+            writes.push(((ip - addr) as u32, n as u32));
+            // SAFETY: just written, inside the code.
+            bytes.extend_from_slice(unsafe { mem::slice(ip, n) });
+        }
+        // Those in the stubs are born with the int3 already written.
+        traps.extend(nos_stubs);
+        let patched = Arc::new(Patched {
+            addr,
+            delta: pool.wrapping_sub(addr),
+            // SAFETY: the stub block, readable.
+            stubs: unsafe { mem::slice(pool, size as usize) }.to_vec(),
+            writes,
+            bytes,
+            sites: traps.clone(),
+        });
+        let mut kept = BUILT.lock().expect("patch cache");
+        kept.retain(|(k, _)| *k != key);
+        if kept.len() == BUILT_KEPT {
+            kept.remove(0);
+        }
+        kept.push((key, patched));
     }
     (traps, read)
 }
@@ -842,9 +924,9 @@ fn trap_in_place(ip: u64, len: usize) {
 }
 
 /// Builds the stubs in an RX block near `end` and replaces each window with `jmp stub`.
-/// Returns the int3 points that exist inside the stubs, or None (without altering code) if there
-/// is no block within reach of all the points.
-fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
+/// Returns the int3 points that exist inside the stubs and the block, or None (without altering
+/// code) if there is no block within reach of all the points.
+fn install(tramps: &[Tramp], end: u64) -> Option<(Vec<Instruction>, u64, u64)> {
     if tramps
         .iter()
         .any(|t| t.body.len() + JMP_LEN as usize > STUB_MAX)
@@ -919,7 +1001,7 @@ fn install(tramps: &[Tramp], end: u64) -> Option<Vec<Instruction>> {
             dst[5..].fill(NOP);
         }
     }
-    Some(nos_stubs)
+    Some((nos_stubs, pool, len))
 }
 
 /// Stub blocks: loader code outside any module.
