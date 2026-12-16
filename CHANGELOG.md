@@ -113,11 +113,11 @@ sound, game controllers, the graphics card and a much larger GUI.
 
 ### Still different from Docker
 
-The compatibility page of the documentation has the full list. The largest items: the
-Vulkan and OpenGL get no card in a program executed
-after `fork` when the parent had used it; `macvlan` and `ipvlan` cannot reach the physical
-network without administrator rights; a program that fills new memory with zeros can slip past
-the memory limit.
+The compatibility page of the documentation has the full list. The largest items: Vulkan and
+OpenGL get no card in a program executed after `fork` when the parent had used it, and CUDA in
+images without glibc or on hosts without WSL has the same limit; `macvlan` and `ipvlan` cannot
+reach the physical network without administrator rights; a program that fills new memory with
+zeros can slip past the memory limit.
 
 ## [0.1.2] - 2026-12-15
 
