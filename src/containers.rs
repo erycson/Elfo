@@ -597,6 +597,7 @@ pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child,
     st.remove("finished");
     st.remove("exit");
     st.remove("oom");
+    st.remove("error");
     write(dir(name).join("state"), &st);
     not_inheritable();
     let mut child = c.spawn().map_err(|e| format!("{name}: {e}"))?;
@@ -611,6 +612,10 @@ pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child,
         && begin.elapsed() < std::time::Duration::from_secs(30)
     {
         std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // A hook that failed is the error of `start`, as in Docker.
+    if let Some(error) = read(name).remove("error") {
+        return Err(error);
     }
     Ok(child)
 }

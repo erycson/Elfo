@@ -97,7 +97,15 @@ Elfo has no kernel, so each option below is simulated inside the loader and beha
 
 ### CDI devices
 
-As in Docker, `--device vendor.com/class=name` (also in `devices` of Compose and in `RUN --device`) adds what a [CDI](https://github.com/cncf-tags/container-device-interface) spec lists: environment variables, mounts, device nodes and groups. The specs are the `.json` and `.yaml` files of `ELFO_HOME\etc\cdi` and `ELFO_HOME\var\run\cdi` (the latter wins), and `docker info` lists their devices. The `hostPath` of a mount is a Windows path; a device node is one `--device` accepts. A spec with `hooks` is refused, since its hooks are programs of a Linux host. Without a spec, `nvidia.com/gpu` is the card of `--gpus`. In a build, a device needs `--allow device` unless the spec annotates it with `org.mobyproject.buildkit.device.autoallow`, and one nobody has is left out unless `required`.
+As in Docker, `--device vendor.com/class=name` (also in `devices` of Compose and in `RUN --device`) adds what a [CDI](https://github.com/cncf-tags/container-device-interface) spec lists: environment variables, mounts, device nodes, groups and [hooks](#cdi-hooks). The specs are the `.json` and `.yaml` files of `ELFO_HOME\etc\cdi` and `ELFO_HOME\var\run\cdi` (the latter wins), and `docker info` lists their devices. The `hostPath` of a mount is a Windows path; a device node is one `--device` accepts. Without a spec, `nvidia.com/gpu` is the card of `--gpus`. In a build, a device needs `--allow device` unless the spec annotates it with `org.mobyproject.buildkit.device.autoallow`, and one nobody has is left out unless `required`.
+
+#### CDI hooks
+
+The `hooks` of a spec run at the OCI lifecycle points, as `runc` runs them for Docker: `prestart`, `createRuntime`, `createContainer`, `startContainer`, `poststart` and `poststop`, each with its `args`, `env` and `timeout`, and the container's state as JSON on its input. The bundle folder has a `config.json` with `root.path`, the process, the hostname and the annotations. A hook that fails before or right after the start fails `run` and `start` with exit status 128 and what the hook wrote; a failing `poststop` is only a warning. The `path` is one of the host, except in `startContainer`, where it is one of the container; a path starting with `/` is under `ELFO_HOME`.
+
+- A **Linux** program (ELF or `#!`) runs inside the container, where `root.path` is `/`, so it changes the rootfs directly (as `nvidia-ctk` does with links, the linker cache and permissions).
+- A **Windows** program runs on the host. The rootfs lives in memory, so it gets a copy of it in the folder `root.path` points to, and what it changes there goes back into the container. Without `env` it inherits Elfo's. Names Windows refuses use the same substitute characters as WSL, and links of the rootfs are not copied.
+- `poststop` runs after the container's memory is gone, so it sees the bundle and no rootfs.
 
 ## Graphical programs
 

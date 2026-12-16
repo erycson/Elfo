@@ -313,6 +313,7 @@ pub fn finish(code: i32) {
     {
         let f = read_fields(&file(id));
         crate::layer::collect(id);
+        crate::oci_hooks::ended();
         if let Some(name) = record_of(&f) {
             crate::containers::set(name, "finished", &now().to_string());
             crate::containers::set(name, "exit", &code.to_string());

@@ -32,6 +32,6 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 - SCTP 不支持多宿主，因此对端只显示一个地址，Windows 程序也无法访问 SCTP 端口。
 - 带 `sec=krb5` 的 NFS 卷会被拒绝。
 - 容器私有的内存文件系统（`tmpfs`、`/dev/shm`）中的文件无法通过 `SCM_RIGHTS` 传给另一个容器。
-- 带 `hooks` 的 CDI 规范会被拒绝：它们是宿主机上的 Linux 程序。
+- [CDI hook](08-containers.md#cdi-hook)：Linux hook 在容器内而不是宿主机上运行，Windows hook 操作 rootfs 的副本，`poststop` 看不到 rootfs。
 - 基于 `libcudart` 的 CUDA 程序（包括 PyTorch）需要 glibc 镜像和安装了 WSL 的宿主机。
 - 当父进程已经使用过显卡时，`fork` 之后执行的程序无法通过 Vulkan 和 OpenGL 使用显卡（OpenGL 改在 CPU 上运行）：Windows 驱动无法在复制后存活。没有 glibc 的镜像或没有 WSL 的宿主机上的 CUDA 也是如此。

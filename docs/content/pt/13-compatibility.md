@@ -32,6 +32,6 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 - O SCTP não tem multihoming, então um par mostra um só endereço, e programas do Windows não alcançam uma porta SCTP.
 - Volumes NFS com `sec=krb5` são recusados.
 - Um arquivo do sistema de arquivos em memória privado de um contêiner (`tmpfs`, `/dev/shm`) não pode ser passado a outro contêiner por `SCM_RIGHTS`.
-- Uma especificação CDI com `hooks` é recusada: eles são programas Linux do host.
+- [Hooks de CDI](08-containers.md#hooks-de-cdi): um hook Linux roda dentro do contêiner em vez de no host, um hook Windows trabalha em uma cópia do rootfs e o `poststop` não vê o rootfs.
 - Programas CUDA feitos sobre a `libcudart`, incluindo o PyTorch, precisam de uma imagem glibc e de um host com WSL.
 - Vulkan e OpenGL não chegam à placa em um programa executado depois de um `fork` quando o processo pai já a tinha usado (o OpenGL roda na CPU): o driver do Windows não sobrevive à cópia. O mesmo vale para CUDA em imagens sem glibc ou em hosts sem WSL.

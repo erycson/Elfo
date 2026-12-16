@@ -97,7 +97,15 @@ Elfo no tiene kernel, así que cada opción de abajo se simula dentro del loader
 
 ### Dispositivos CDI
 
-Como en Docker, `--device proveedor.com/clase=nombre` (también en `devices` de Compose y en `RUN --device`) añade lo que enumera una especificación [CDI](https://github.com/cncf-tags/container-device-interface): variables de entorno, montajes, nodos de dispositivo y grupos. Las especificaciones son los archivos `.json` y `.yaml` de `ELFO_HOME\etc\cdi` y `ELFO_HOME\var\run\cdi` (el segundo prevalece), y `docker info` enumera sus dispositivos. El `hostPath` de un montaje es una ruta de Windows; un nodo de dispositivo es uno que `--device` acepta. Una especificación con `hooks` se rechaza, porque sus hooks son programas de un host Linux. Sin especificación, `nvidia.com/gpu` es la tarjeta de `--gpus`. En una compilación, un dispositivo exige `--allow device`, salvo que la especificación lo anote con `org.mobyproject.buildkit.device.autoallow`, y uno que nadie tiene se omite, salvo que sea `required`.
+Como en Docker, `--device proveedor.com/clase=nombre` (también en `devices` de Compose y en `RUN --device`) añade lo que enumera una especificación [CDI](https://github.com/cncf-tags/container-device-interface): variables de entorno, montajes, nodos de dispositivo, grupos y [hooks](#hooks-de-cdi). Las especificaciones son los archivos `.json` y `.yaml` de `ELFO_HOME\etc\cdi` y `ELFO_HOME\var\run\cdi` (el segundo prevalece), y `docker info` enumera sus dispositivos. El `hostPath` de un montaje es una ruta de Windows; un nodo de dispositivo es uno que `--device` acepta. Sin especificación, `nvidia.com/gpu` es la tarjeta de `--gpus`. En una compilación, un dispositivo exige `--allow device`, salvo que la especificación lo anote con `org.mobyproject.buildkit.device.autoallow`, y uno que nadie tiene se omite, salvo que sea `required`.
+
+#### Hooks de CDI
+
+Los `hooks` de una especificación se ejecutan en los puntos del ciclo de vida de OCI, como los ejecuta `runc` para Docker: `prestart`, `createRuntime`, `createContainer`, `startContainer`, `poststart` y `poststop`, cada uno con sus `args`, `env` y `timeout`, y el estado del contenedor en JSON por la entrada. La carpeta del bundle tiene un `config.json` con `root.path`, el proceso, el hostname y las anotaciones. Un hook que falla antes o justo después del arranque hace que `run` y `start` fallen con estado 128 y lo que el hook escribió; un `poststop` que falla es solo un aviso. El `path` es del host, salvo en `startContainer`, donde es del contenedor; una ruta que empieza por `/` queda dentro de `ELFO_HOME`.
+
+- Un programa **Linux** (ELF o `#!`) se ejecuta dentro del contenedor, donde `root.path` es `/`, así que cambia el rootfs directamente (como hace `nvidia-ctk` con los enlaces, la caché del enlazador y los permisos).
+- Un programa **Windows** se ejecuta en el host. Como el rootfs vive en memoria, recibe una copia en la carpeta que indica `root.path`, y lo que cambia allí vuelve al contenedor. Sin `env`, hereda el de Elfo. Los nombres que Windows rechaza usan los mismos caracteres sustitutos que WSL, y los enlaces del rootfs no se copian.
+- `poststop` se ejecuta cuando la memoria del contenedor ya no existe, así que ve el bundle y no el rootfs.
 
 ## Programas gráficos
 

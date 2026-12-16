@@ -225,9 +225,6 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     crate::limits::publish_to_oom_killer();
     files::share_ipc();
     files::share_volumes(&m.shared_tmpfs, &m.nfs)?;
-    if m.read_only {
-        files::set_read_only(&m.tmpfs);
-    }
     let container = crate::status::current_id().and_then(|id| crate::status::field(id, "name"));
     let rules = container
         .as_deref()
@@ -287,6 +284,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         crate::limits::put("init_cmd", &format!("{cmd} "));
     }
     files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
+    let hostname_used = hostname.clone();
     let mut env = m.env.clone();
     if !hostname.is_empty() && !env.iter().any(|(k, _)| k == "HOSTNAME") {
         env.push(("HOSTNAME".into(), hostname));
@@ -391,6 +389,14 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         crate::layer::offer(id);
     }
     crate::layer::restore();
+    crate::oci_hooks::prepare_guest(m, &program.argv, &envp, &hostname_used);
+    if m.read_only {
+        // With hooks, only after them: they may change a read-only rootfs.
+        match m.hooks.is_empty() {
+            true => files::set_read_only(&m.tmpfs),
+            false => *READ_ONLY.lock().expect("read-only") = Some(m.tmpfs.clone()),
+        }
+    }
     crate::health::prepare(
         m.health.clone(),
         &envp,
@@ -426,6 +432,10 @@ fn part_final(program: Program) -> Result<Infallible, String> {
         crate::tree::enable_init();
     }
     veh::install();
+    crate::oci_hooks::before_start()?;
+    if let Some(tmpfs) = READ_ONLY.lock().expect("read-only").take() {
+        files::set_read_only(&tmpfs);
+    }
     // Before the program's image: the compositor is a fork and has no use for a copy of it.
     if crate::limits::get("gui").is_some() {
         crate::gui::start();
@@ -433,7 +443,9 @@ fn part_final(program: Program) -> Result<Infallible, String> {
     crate::audio::start_from_limits();
     crate::input::start();
     let (entry, sp) = install(program, Vec::new())?;
-    crate::status::mark_up();
+    if !crate::oci_hooks::after_start(crate::status::mark_up) {
+        crate::status::mark_up();
+    }
     crate::health::start();
     // SAFETY: entry and sp belong to the freshly mapped image and stack; the VEH is already installed.
     unsafe { enter(entry, sp) }
@@ -485,6 +497,9 @@ impl Loaded {
         self.ranges[0].0
     }
 }
+
+/// The `tmpfs` mounts of a read-only rootfs, until the hooks that may change it have run.
+static READ_ONLY: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
 static LOADED: Mutex<Vec<Loaded>> = Mutex::new(Vec::new());
 

@@ -102,6 +102,10 @@ pub struct Watch {
 pub struct Manifest {
     /// What the CDI devices set, applied after the rest of the service was read.
     cdi_env: Vec<(String, String)>,
+    /// The OCI hooks of the CDI devices, in the order of the devices.
+    pub hooks: Vec<crate::oci_hooks::Hook>,
+    /// The specs whose common edits were already applied.
+    cdi_kinds: Vec<String>,
     /// Where the guest finds the Docker API socket (`use_api_socket`, or a volume of the
     /// host's `/var/run/docker.sock`).
     pub api_socket: Option<String>,
@@ -1018,10 +1022,22 @@ fn cdi_device(name: &str, r: &mut Manifest) -> Result<(), String> {
             "CDI device injection failed: unresolvable CDI devices {name}"
         ));
     }
-    for edits in found.into_iter().flat_map(|d| d.edits) {
-        if edits.hooks {
-            return Err(format!("CDI device {name}: hooks of a spec are not run"));
+    let mut all = Vec::new();
+    for device in found {
+        let kind = device.name.split_once('=').map_or("", |(k, _)| k);
+        let mut edits = device.edits;
+        // The hooks of the whole spec run once, however many of its devices are asked for.
+        if r.cdi_kinds.iter().any(|k| k == kind) {
+            if let Some(common) = edits.first_mut() {
+                common.hooks.clear();
+            }
+        } else {
+            r.cdi_kinds.push(kind.to_string());
         }
+        all.extend(edits);
+    }
+    for edits in all {
+        r.hooks.extend(edits.hooks);
         r.cdi_env.extend(edits.env);
         for (host, container, read_only) in edits.mounts {
             let mode = if read_only { ":ro" } else { "" };

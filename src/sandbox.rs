@@ -290,6 +290,7 @@ pub fn run_appcontainer(
         gpu: compose.is_some_and(|c| c.gpu),
     };
     let r = create_and_wait(l);
+    crate::oci_hooks::ended();
     drop(held);
     serving.scans_to(None);
     if let Some(keeper) = keeper {

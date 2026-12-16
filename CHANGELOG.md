@@ -40,7 +40,7 @@ sound, game controllers, the graphics card and a much larger GUI.
   and descriptor passing; `inotify` events for changes made by Windows programs, so file
   watchers reload.
 - **Resources:** memory limits enforced with kernel working set limits; block I/O weights;
-  CDI devices.
+  CDI devices, with the hooks of their specs.
 - **Sound:** a PulseAudio server that plays and records through Windows, with modules, D-Bus,
   LADSPA and echo cancellation; ALSA devices (`--device /dev/snd`), with sequencer and MIDI.
 - **Game controllers:** `--device /dev/input` with XInput and HID pads, hotplug, rumble, force

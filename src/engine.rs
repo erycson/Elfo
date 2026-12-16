@@ -297,6 +297,11 @@ pub fn run_detached(args: &[String]) -> i32 {
             println!("{}", c::read(&n).get("id").cloned().unwrap_or(n));
             0
         }
+        // As `docker run -d`, whose status is 128 when a hook fails.
+        Err(e) if crate::oci_hooks::is_failure(&e) => {
+            fail(e);
+            128
+        }
         Err(e) => fail(e),
     }
 }

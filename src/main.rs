@@ -49,6 +49,7 @@ mod mem;
 mod mm;
 mod neighbors;
 mod nfs;
+mod oci_hooks;
 mod oom;
 mod pidns;
 mod plugins;
@@ -233,7 +234,10 @@ fn main() {
     };
     eprintln!("[loader] {e}");
     // As Docker: 127 when there is no such command, 126 when it cannot run.
-    exit(if e.ends_with("not found in the image PATH") {
+    exit(if oci_hooks::is_failure(&e) {
+        oci_hooks::record_error(&e);
+        128
+    } else if e.ends_with("not found in the image PATH") {
         127
     } else if e.starts_with("could not execute ") {
         126
@@ -559,6 +563,13 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
                 env::set_var("ELFO_TTY", "1");
             }
         }
+    }
+    if let Some(c) = compose.as_ref() {
+        let id = status::current_id()
+            .and_then(|id| status::get(id, "name"))
+            .and_then(|n| containers::read(&n).remove("id"));
+        // SAFETY: there is still only one thread, before any loader work.
+        unsafe { oci_hooks::prepare_host(c, &id.unwrap_or_default()) };
     }
     let mode = sandbox::image_mode();
     if !matches!(mode, sandbox::Mode::AppContainer)

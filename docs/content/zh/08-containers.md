@@ -97,7 +97,15 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 
 ### CDI 设备
 
-与 Docker 一样，`--device vendor.com/class=name`（Compose 的 `devices` 和 `RUN --device` 中也可使用）会加入 [CDI](https://github.com/cncf-tags/container-device-interface) 规范列出的内容：环境变量、挂载、设备节点和用户组。规范是 `ELFO_HOME\etc\cdi` 和 `ELFO_HOME\var\run\cdi`（后者优先）中的 `.json` 和 `.yaml` 文件，`docker info` 会列出其中的设备。挂载的 `hostPath` 是 Windows 路径；设备节点须是 `--device` 接受的设备。带 `hooks` 的规范会被拒绝，因为这些 hook 是 Linux 主机上的程序。没有规范时，`nvidia.com/gpu` 就是 `--gpus` 的显卡。构建中使用设备需要 `--allow device`，除非规范用 `org.mobyproject.buildkit.device.autoallow` 注解了它；没有提供者的设备会被忽略，除非标记为 `required`。
+与 Docker 一样，`--device vendor.com/class=name`（Compose 的 `devices` 和 `RUN --device` 中也可使用）会加入 [CDI](https://github.com/cncf-tags/container-device-interface) 规范列出的内容：环境变量、挂载、设备节点、用户组和 [hook](#cdi-hook)。规范是 `ELFO_HOME\etc\cdi` 和 `ELFO_HOME\var\run\cdi`（后者优先）中的 `.json` 和 `.yaml` 文件，`docker info` 会列出其中的设备。挂载的 `hostPath` 是 Windows 路径；设备节点须是 `--device` 接受的设备。没有规范时，`nvidia.com/gpu` 就是 `--gpus` 的显卡。构建中使用设备需要 `--allow device`，除非规范用 `org.mobyproject.buildkit.device.autoallow` 注解了它；没有提供者的设备会被忽略，除非标记为 `required`。
+
+#### CDI hook
+
+规范中的 `hooks` 会在 OCI 生命周期的各个节点运行，方式与 `runc` 为 Docker 运行它们一样：`prestart`、`createRuntime`、`createContainer`、`startContainer`、`poststart` 和 `poststop`，各自带有 `args`、`env` 和 `timeout`，并从输入读到 JSON 格式的容器状态。bundle 目录中有 `config.json`，包含 `root.path`、进程、主机名和注解。在启动前或刚启动后失败的 hook 会使 `run` 和 `start` 以状态 128 失败，并给出 hook 写出的内容；`poststop` 失败只是警告。除 `startContainer` 的 `path` 指容器内路径外，其余都指宿主机路径；以 `/` 开头的路径位于 `ELFO_HOME` 之下。
+
+- **Linux** 程序(ELF 或 `#!`)在容器内运行，此时 `root.path` 为 `/`，因此直接修改 rootfs(如 `nvidia-ctk` 处理链接、链接器缓存和权限)。
+- **Windows** 程序在宿主机上运行。rootfs 位于内存中，所以它拿到 `root.path` 所指目录里的一份副本，它在那里所做的修改会写回容器。未声明 `env` 时继承 Elfo 的环境变量。Windows 不接受的文件名使用与 WSL 相同的替代字符，rootfs 中的链接不会复制。
+- `poststop` 在容器内存已释放后运行，因此只能看到 bundle，看不到 rootfs。
 
 ## 图形程序
 
