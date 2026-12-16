@@ -62,8 +62,8 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 
 `RUN` 会针对当前阶段执行 `elfo run <image>`，并带有 `ELFO_SANDBOX=0`，因为构建以 root 身份进行。
 
-!!! note "单层"
-    每个阶段的文件系统都保存在内存中。结果始终是单层镜像。
+!!! note "分层"
+    与 Docker 一样，每条修改文件系统的指令生成一层。只构建目标所需的阶段。`RUN --mount` 支持 `bind`、`cache`（在构建之间保留，支持 `sharing`）、`secret`（还支持 `env=`、`required`、`mode`、`uid`、`gid`）和 `tmpfs` 类型。
 
 ### .dockerignore
 

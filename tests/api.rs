@@ -317,3 +317,105 @@ fn containers_over_the_api() {
         );
     }
 }
+
+/// `docker` with a configuration of its own, so the user's is neither read for its context nor
+/// changed; `None` when the CLI or its buildx plugin is missing.
+fn docker_config(folder: &Path) -> Option<PathBuf> {
+    let user = std::env::var("USERPROFILE").ok()?.replace('\\', "/");
+    std::fs::write(
+        folder.join("config.json"),
+        format!(r#"{{"cliPluginsExtraDirs":["{user}/.docker/cli-plugins"]}}"#),
+    )
+    .expect("write");
+    Command::new("docker")
+        .args(["buildx", "version"])
+        .env("DOCKER_CONFIG", folder)
+        .output()
+        .is_ok_and(|o| o.status.success())
+        .then(|| folder.to_path_buf())
+}
+
+#[test]
+fn docker_build_with_buildkit() {
+    let (home, ctx) = (folder("home-api2"), folder("ctx-api2"));
+    let Some(config) = docker_config(&folder("cli-api2")) else {
+        return;
+    };
+    if !image(&home, &ctx) {
+        return;
+    }
+    let pipe = format!("elfo_test_{}", std::process::id());
+    let child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["api", "-H", &format!("npipe:////./pipe/{pipe}")])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("start the server");
+    let _server = Server {
+        child,
+        address: String::new(),
+    };
+    let begin = Instant::now();
+    while std::fs::metadata(format!(r"\\.\pipe\{pipe}")).is_err() {
+        assert!(begin.elapsed() < Duration::from_secs(20), "no server");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (more, out) = (folder("more-api2"), folder("out-api2"));
+    std::fs::write(more.join("extra"), "from a named context\n").expect("write");
+    std::fs::write(ctx.join("token"), "s3cret\n").expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM bb\nCOPY --from=more extra /extra\n\
+         RUN --mount=type=secret,id=tok [\"/bin/busybox\", \"cp\", \"/run/secrets/tok\", \"/seen\"]\n",
+    )
+    .expect("write");
+    let docker = |args: &[&str]| {
+        Command::new("docker")
+            .args(["-H", &format!("npipe:////./pipe/{pipe}")])
+            .args(args)
+            .current_dir(&ctx)
+            .env("DOCKER_CONFIG", &config)
+            .env("BUILDX_CONFIG", config.join("buildx"))
+            .env_remove("DOCKER_HOST")
+            .env_remove("DOCKER_CONTEXT")
+            .env_remove("DOCKER_BUILDKIT")
+            .output()
+            .expect("docker")
+    };
+    let context = format!("more={}", more.display());
+    let secret = "id=tok,src=token";
+    let built = docker(&[
+        "build",
+        "--build-context",
+        &context,
+        "--secret",
+        secret,
+        "-t",
+        "bk",
+        ".",
+    ]);
+    assert!(built.status.success(), "{}", describe(&built));
+    let out_arg = format!("type=local,dest={}", out.display());
+    let built = docker(&[
+        "build",
+        "--build-context",
+        &context,
+        "--secret",
+        secret,
+        "-o",
+        &out_arg,
+        ".",
+    ]);
+    assert!(built.status.success(), "{}", describe(&built));
+    let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
+    assert_eq!(read("extra"), "from a named context\n");
+    assert_eq!(read("seen"), "s3cret\n");
+    let history = docker(&["history", "--format", "{{.CreatedBy}}", "bk"]);
+    assert!(history.status.success(), "{}", describe(&history));
+    assert!(
+        String::from_utf8_lossy(&history.stdout).contains("COPY"),
+        "{}",
+        describe(&history)
+    );
+}

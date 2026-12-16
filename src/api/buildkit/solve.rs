@@ -1,0 +1,753 @@
+//! A solve: the client's frontend asks for the Dockerfile to be built (`LLBBridge/Solve`), hands
+//! back a result (`LLBBridge/Return`), and `Control/Solve` exports it where the client wants.
+//! The build itself is `elfo build`, run with its progress on stdout.
+
+use super::job::Job;
+use super::session::Session;
+use super::{Build, Vertex, build_of, reply, session_of, worker};
+use crate::api::grpc::{self, Call};
+use crate::api::proto::{self, Writer};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+/// An image a solve made, in a scratch folder that goes away with it.
+pub struct Built {
+    dir: Scratch,
+    names: Vec<String>,
+}
+
+impl Built {
+    fn image(&self) -> PathBuf {
+        self.dir.0.join("image.tar")
+    }
+}
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn number() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_add(1, Relaxed)
+}
+
+/// What the frontend may count on.
+pub fn pong() -> Writer {
+    const FRONTEND: &[&str] = &[
+        "solve.base",
+        "solve.inlinereturn",
+        "resolveimage",
+        "resolveimage.resolvemode",
+        "readfile",
+        "return",
+        "returnmap",
+        "readdir",
+        "statfile",
+        "cache.importmultiple",
+        "proto.refarray",
+        "reference.output",
+        "frontend.inputs",
+        "gateway.solve.metadata",
+        "frontend.caps",
+        "gateway.solve.evaluate",
+        "gateway.warnings",
+        "frontend.sourcepolicy",
+    ];
+    const LLB: &[&str] = &[
+        "source.image",
+        "source.local",
+        "source.local.unique",
+        "source.local.sessionid",
+        "source.local.includepatterns",
+        "source.local.followpaths",
+        "source.local.excludepatterns",
+        "source.local.sharedkeyhint",
+        "source.git",
+        "source.http",
+        "file.base",
+        "exec.mount.bind",
+        "exec.mount.cache",
+        "exec.mount.cache.sharing",
+        "exec.mount.secret",
+        "exec.mount.ssh",
+        "exec.mount.tmpfs",
+    ];
+    let cap = |name: &str| {
+        let mut c = Writer::new();
+        c.string(1, name).uint(2, 1);
+        c
+    };
+    let mut r = Writer::new();
+    for c in FRONTEND {
+        r.message(1, &cap(c));
+    }
+    for c in LLB {
+        r.message(2, &cap(c));
+    }
+    r.message(3, &worker());
+    r
+}
+
+/// The options of one solve: `filename`, `target`, `build-arg:K` and so on.
+type Attrs = BTreeMap<String, String>;
+
+struct Cache {
+    imports: Vec<String>,
+    exports: Vec<String>,
+}
+
+/// `CacheOptionsEntry` as the `--cache-from` / `--cache-to` text.
+fn cache_entry(data: &[u8]) -> String {
+    let mut out = format!("type={}", proto::string(data, 1));
+    for (k, v) in proto::map(data, 2) {
+        out.push_str(&format!(",{k}={v}"));
+    }
+    out
+}
+
+/// `LLBBridge/Solve`: builds, and answers with a reference to the result.
+pub fn frontend(call: Call, id: &str, request: &[u8]) -> io::Result<()> {
+    let build = build_of(id);
+    let attrs: Attrs = proto::map(request, 3).into_iter().collect();
+    let cache = Cache {
+        imports: proto::all(request, 12).map(cache_entry).collect(),
+        exports: Vec::new(),
+    };
+    match dockerfile(&build, &attrs, &cache, &[]) {
+        Ok(built) => {
+            let reference = format!("elfo-{}", number());
+            let config = config_of(&built.image()).unwrap_or_default();
+            build.update(|s| s.results.insert(reference.clone(), built));
+            let mut r = Writer::new();
+            r.string(1, &reference);
+            let mut result = Writer::new();
+            result
+                .message(3, &r)
+                .entry(10, "containerimage.config", &config);
+            let mut response = Writer::new();
+            response.message(3, &result);
+            reply(call, &response)
+        }
+        Err(e) => call.end(grpc::UNKNOWN, &e),
+    }
+}
+
+fn config_of(image: &Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(image).map_err(|e| e.to_string())?;
+    Ok(crate::image::blobs(&bytes)?.0)
+}
+
+/// `LLBBridge/Return`: what the client's frontend ended with.
+pub fn returned(build: &Arc<Build>, request: &[u8]) {
+    let error = proto::bytes(request, 2);
+    let value = if error.is_empty() {
+        Ok(proto::bytes(request, 1).to_vec())
+    } else {
+        Err(proto::string(error, 2))
+    };
+    build.update(|s| s.returned = Some(value));
+}
+
+/// The reference a returned result names (of the linux/amd64 platform when there are several).
+fn reference_of(result: &[u8]) -> Option<String> {
+    let single = proto::bytes(result, 3);
+    if !single.is_empty() {
+        return Some(proto::string(single, 1));
+    }
+    let many = proto::bytes(result, 4);
+    proto::all(many, 1)
+        .next()
+        .map(|entry| proto::string(proto::bytes(entry, 2), 1))
+}
+
+/// `Control/Solve`: waits for the result and exports it.
+pub fn control(call: Call, request: &[u8]) -> io::Result<()> {
+    let build = build_of(&proto::string(request, 1));
+    let session = proto::string(request, 5);
+    if !session.is_empty()
+        && let Some(s) = session_of(&session)
+    {
+        build.update(|b| b.session = Some(s));
+    }
+    // The client cancels by resetting the call or dropping the connection.
+    let watched = call.exchange.another();
+    let watch = build.clone();
+    std::thread::spawn(move || {
+        watched.wait_gone();
+        watch.update(|s| s.cancelled = true);
+    });
+    let result = solve(&build, request);
+    build.update(|s| {
+        s.done = true;
+        s.results.clear();
+        s.session = None;
+    });
+    match result {
+        Ok(response) => {
+            let mut r = Writer::new();
+            for (k, v) in response {
+                r.entry(1, &k, v.as_bytes());
+            }
+            reply(call, &r)
+        }
+        Err(e) => call.end(grpc::UNKNOWN, &e),
+    }
+}
+
+fn solve(build: &Arc<Build>, request: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let frontend = proto::string(request, 6);
+    let options = proto::bytes(request, 8);
+    let cache = Cache {
+        imports: proto::all(options, 5).map(cache_entry).collect(),
+        exports: proto::all(options, 4).map(cache_entry).collect(),
+    };
+    let mut exporters: Vec<(String, Attrs)> = proto::all(request, 13)
+        .map(|e| (proto::string(e, 1), proto::map(e, 2).into_iter().collect()))
+        .collect();
+    if exporters.is_empty() {
+        let kind = proto::string(request, 3);
+        if !kind.is_empty() {
+            exporters.push((kind, proto::map(request, 4).into_iter().collect()));
+        }
+    }
+    let names: Vec<String> = exporters
+        .iter()
+        .filter_map(|(_, a)| a.get("name"))
+        .flat_map(|n| n.split(','))
+        .map(str::to_string)
+        .collect();
+    let built = if frontend.is_empty() {
+        let result = build
+            .wait(None, |s| s.returned.clone())
+            .ok_or("canceled")??;
+        let Some(reference) = reference_of(&result) else {
+            return Ok(Vec::new());
+        };
+        build
+            .update(|s| s.results.remove(&reference))
+            .ok_or("the result names no build of this solve")?
+    } else if frontend.starts_with("dockerfile") {
+        let attrs: Attrs = proto::map(request, 7).into_iter().collect();
+        dockerfile(build, &attrs, &cache, &names)?
+    } else {
+        return Err(format!(
+            "frontend {frontend}: only dockerfile.v0 is built in"
+        ));
+    };
+    export(build, &built, &exporters, &names)
+}
+
+fn export(
+    build: &Arc<Build>,
+    built: &Built,
+    exporters: &[(String, Attrs)],
+    names: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    let mut image = std::fs::read(built.image()).map_err(|e| format!("export: {e}"))?;
+    let (config, _) = crate::image::blobs(&image)?;
+    let id = format!("sha256:{}", crate::sha256::hex(&config));
+    let mut response = Vec::new();
+    for (kind, attrs) in exporters {
+        let step = Vertex::new(build, &format!("exporting to {}", exporter_name(kind)));
+        let result = (|| -> Result<(), String> {
+            match kind.as_str() {
+                "moby" | "image" => {
+                    step.status("exporting layers", 0);
+                    step.status(&format!("writing image {id}"), 0);
+                    for n in names {
+                        crate::store::keep(n, &image)?;
+                        step.status(&format!("naming to {n}"), 0);
+                    }
+                    if attrs.get("push").is_some_and(|v| v == "true") {
+                        for n in names {
+                            push(build, n)?;
+                            step.status(&format!("pushing {n}"), 0);
+                        }
+                    }
+                }
+                "docker" | "oci" => {
+                    if names != built.names {
+                        image = rename(&image, names.first())?;
+                    }
+                    build.session()?.send_stream(&image, &[])?;
+                    step.status("sending tarball", image.len() as u64);
+                }
+                "tar" | "local" => {
+                    let files = crate::image::read_bytes(&image)?.inputs;
+                    if kind == "tar" {
+                        let tar = crate::image::layer_of(&files);
+                        build.session()?.send_stream(&tar, &[])?;
+                        step.status("sending tarball", tar.len() as u64);
+                    } else {
+                        build.session()?.send_folder(&files, &[])?;
+                        step.status("copying files", 0);
+                    }
+                }
+                "cacheonly" => {}
+                other => return Err(format!("exporter \"{other}\" could not be found")),
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => step.done(),
+            Err(e) => {
+                step.failed(&e);
+                return Err(e);
+            }
+        }
+    }
+    if !exporters.is_empty() {
+        response.push(("containerimage.config.digest".to_string(), id.clone()));
+        response.push(("containerimage.digest".to_string(), id));
+        if !names.is_empty() {
+            response.push(("image.name".to_string(), names.join(",")));
+        }
+    }
+    Ok(response)
+}
+
+fn exporter_name(kind: &str) -> &str {
+    match kind {
+        "moby" | "image" => "image",
+        "oci" => "oci image format",
+        "docker" => "docker image format",
+        "tar" => "client tarball",
+        "local" => "client directory",
+        other => other,
+    }
+}
+
+/// The same image with this name in it.
+fn rename(image: &[u8], name: Option<&String>) -> Result<Vec<u8>, String> {
+    let (_, layers) = crate::image::blobs(image)?;
+    let config = crate::image::read_bytes(image)?.config;
+    let layers: Vec<&[u8]> = layers.iter().map(Vec::as_slice).collect();
+    let name = name.map(|n| crate::store::name_full(n));
+    Ok(crate::image::pack_layers(&layers, &config, name.as_deref()))
+}
+
+fn push(build: &Arc<Build>, name: &str) -> Result<(), String> {
+    let mut cmd = elfo(&["push", name])?;
+    cmd.env("ELFO_REGISTRY_AUTHS", lent(&*build.session()?, &[name]));
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// The client's credentials for the registries of these images.
+fn lent(session: &Session, images: &[&str]) -> String {
+    let mut hosts = Vec::new();
+    for i in images {
+        if let Ok(r) = crate::registry::reference(i) {
+            hosts.push(r.registry);
+        }
+    }
+    hosts.sort();
+    hosts.dedup();
+    let mut out = String::new();
+    for h in hosts {
+        let asked = if h == "registry-1.docker.io" {
+            "https://index.docker.io/v1/"
+        } else {
+            &h
+        };
+        if let Some((u, p)) = session.credentials(asked) {
+            out.push_str(&format!("{h} {u}:{p}\n"));
+        }
+    }
+    out
+}
+
+fn elfo(args: &[&str]) -> Result<Command, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut c = Command::new(exe);
+    c.args(args).stdin(Stdio::null());
+    Ok(c)
+}
+
+/// The images a Dockerfile starts from or copies from, and the ids of the secrets it mounts.
+fn needs(text: &str) -> (Vec<String>, Vec<String>) {
+    let (mut images, mut secrets) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("from"))
+            && let Some(image) = words.find(|w| !w.starts_with("--"))
+        {
+            images.push(image.to_string());
+        }
+        for w in line.split_whitespace() {
+            if let Some(from) = w.strip_prefix("--from=") {
+                images.push(from.to_string());
+            }
+            let Some(mount) = w.strip_prefix("--mount=") else {
+                continue;
+            };
+            let field = |names: &[&str]| {
+                mount
+                    .split(',')
+                    .filter_map(|kv| kv.split_once('='))
+                    .find(|(k, _)| names.contains(k))
+                    .map(|(_, v)| v)
+            };
+            if field(&["type"]) != Some("secret") {
+                continue;
+            }
+            let id = field(&["id"]).or_else(|| {
+                field(&["target", "dst", "destination"]).and_then(|t| t.rsplit('/').next())
+            });
+            secrets.extend(id.map(str::to_string));
+        }
+    }
+    secrets.sort();
+    secrets.dedup();
+    (images, secrets)
+}
+
+fn local_patterns<'a>(key: &'a str, values: &'a [String]) -> Vec<(&'a str, &'a str)> {
+    values.iter().map(|v| (key, v.as_str())).collect()
+}
+
+/// The client's `dockerfile` folder: the Dockerfile and its own ignore file.
+fn definition(
+    build: &Arc<Build>,
+    session: &Session,
+    file: &str,
+    to: &Path,
+) -> Result<String, String> {
+    let step = Vertex::new(
+        build,
+        &format!("[internal] load build definition from {file}"),
+    );
+    let mut follow = vec![file.to_string(), format!("{file}.dockerignore")];
+    if file == "Dockerfile" {
+        follow.push("dockerfile".into());
+    }
+    let r = session
+        .receive_folder(
+            "dockerfile",
+            &local_patterns("followpaths", &follow),
+            to,
+            &|| build.cancelled(),
+        )
+        .and_then(|bytes| {
+            step.status("transferring dockerfile:", bytes);
+            let mut path = crate::files::host_join(to, file)?;
+            if !path.is_file() && file == "Dockerfile" {
+                path = to.join("dockerfile");
+            }
+            std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read dockerfile: open {file}: {e}"))
+        });
+    match &r {
+        Ok(_) => step.done(),
+        Err(e) => step.failed(e),
+    }
+    r
+}
+
+/// The client's context folder, without what `.dockerignore` leaves out.
+fn context(
+    build: &Arc<Build>,
+    session: &Session,
+    name: &str,
+    ignore: Option<&Path>,
+    scratch: &Path,
+) -> Result<PathBuf, String> {
+    let step = Vertex::new(build, "[internal] load .dockerignore");
+    let text = match ignore {
+        Some(p) => std::fs::read_to_string(p).map_err(|e| e.to_string())?,
+        None => {
+            let dir = scratch.join(format!("ignore-{}", number()));
+            let follow = [".dockerignore".to_string()];
+            let mut patterns = local_patterns("followpaths", &follow);
+            patterns.push(("include-patterns", ".dockerignore"));
+            session.receive_folder(name, &patterns, &dir, &|| build.cancelled())?;
+            std::fs::read_to_string(dir.join(".dockerignore")).unwrap_or_default()
+        }
+    };
+    step.status("transferring context:", text.len() as u64);
+    step.done();
+    let excluded: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    let to = scratch.join(format!("context-{}", number()));
+    let step = Vertex::new(build, "[internal] load build context");
+    let r = session.receive_folder(
+        name,
+        &local_patterns("exclude-patterns", &excluded),
+        &to,
+        &|| build.cancelled(),
+    );
+    match r {
+        Ok(bytes) => {
+            step.status("transferring context:", bytes);
+            step.done();
+        }
+        Err(e) => {
+            step.failed(&e);
+            return Err(e);
+        }
+    }
+    if !text.is_empty() {
+        std::fs::write(to.join(".dockerignore"), text).map_err(|e| e.to_string())?;
+    }
+    Ok(to)
+}
+
+/// The `elfo build` options these attributes stand for.
+fn options(attrs: &Attrs) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut add = |flag: &str, value: String| args.extend([flag.to_string(), value]);
+    for (k, v) in attrs {
+        if let Some(name) = k.strip_prefix("build-arg:") {
+            add("--build-arg", format!("{name}={v}"));
+        } else if let Some(name) = k.strip_prefix("label:") {
+            add("--label", format!("{name}={v}"));
+        } else {
+            match k.as_str() {
+                "target" => add("--target", v.clone()),
+                "platform" => add("--platform", v.clone()),
+                "shm-size" => add("--shm-size", v.clone()),
+                "force-network-mode" => add("--network", v.clone()),
+                "add-hosts" => {
+                    for h in v.split(',') {
+                        add("--add-host", h.replacen('=', ":", 1));
+                    }
+                }
+                "ulimit" => {
+                    for u in v.split(',') {
+                        add("--ulimit", u.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(stages) = attrs.get("no-cache") {
+        if stages.is_empty() {
+            args.push("--no-cache".into());
+        } else {
+            args.extend(["--no-cache-filter".to_string(), stages.clone()]);
+        }
+    }
+    if attrs.get("image-resolve-mode").is_some_and(|m| m == "pull") {
+        args.push("--pull".into());
+    }
+    args
+}
+
+fn is_remote(context: &str) -> bool {
+    [
+        "http://",
+        "https://",
+        "git://",
+        "git@",
+        "ssh://",
+        "github.com/",
+    ]
+    .iter()
+    .any(|p| context.starts_with(p))
+}
+
+/// Builds a Dockerfile with these options, reporting every step.
+fn dockerfile(
+    build: &Arc<Build>,
+    attrs: &Attrs,
+    cache: &Cache,
+    names: &[String],
+) -> Result<Built, String> {
+    if let Some(request) = attrs.get("requestid") {
+        return Err(format!("unsupported frontend request: {request}"));
+    }
+    let session = build.session()?;
+    let dir =
+        crate::store::home()
+            .join("tmp")
+            .join(format!("bk-{}-{}", std::process::id(), number()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let scratch = Scratch(dir);
+    let dir = scratch.0.as_path();
+    let file = attrs.get("filename").map_or("Dockerfile", String::as_str);
+    let mut args = options(attrs);
+    let mut text = String::new();
+    let remote = attrs.get("context").map(String::as_str);
+    let context_arg = match remote {
+        // `docker build -`: the client uploads its standard input.
+        Some(url) if url.starts_with("http://buildkit-session/") => {
+            let tar = dir.join("upload.tar");
+            std::fs::write(&tar, session.upload(url)?).map_err(|e| e.to_string())?;
+            args.extend(["-f".to_string(), file.to_string()]);
+            tar.to_string_lossy().into_owned()
+        }
+        Some(url) if is_remote(url) => {
+            args.extend(["-f".to_string(), file.to_string()]);
+            url.to_string()
+        }
+        _ => {
+            let definition_dir = dir.join("definition");
+            text = definition(build, &session, file, &definition_dir)?;
+            let own = definition_dir.join(format!("{file}.dockerignore"));
+            let context = context(
+                build,
+                &session,
+                "context",
+                own.is_file().then_some(own.as_path()),
+                dir,
+            )?;
+            let stored = dir.join("Dockerfile");
+            std::fs::write(&stored, &text).map_err(|e| e.to_string())?;
+            args.extend(["-f".to_string(), stored.to_string_lossy().into_owned()]);
+            context.to_string_lossy().into_owned()
+        }
+    };
+    for (k, v) in attrs {
+        let Some(name) = k.strip_prefix("context:") else {
+            continue;
+        };
+        let value = match v.strip_prefix("local:") {
+            Some(local) => context(build, &session, local, None, dir)?
+                .to_string_lossy()
+                .into_owned(),
+            None => v.clone(),
+        };
+        args.extend(["--build-context".to_string(), format!("{name}={value}")]);
+    }
+    let (images, secrets) = needs(&text);
+    for id in secrets {
+        if let Some(value) = session.secret(&id)? {
+            let at = dir.join(format!("secret-{}", number()));
+            std::fs::write(&at, value).map_err(|e| e.to_string())?;
+            args.extend([
+                "--secret".to_string(),
+                format!("id={id},src={}", at.display()),
+            ]);
+        }
+    }
+    for c in &cache.imports {
+        args.extend(["--cache-from".to_string(), c.clone()]);
+    }
+    for c in &cache.exports {
+        args.extend(["--cache-to".to_string(), c.clone()]);
+    }
+    for n in names {
+        args.extend(["-t".to_string(), n.clone()]);
+    }
+    args.extend([
+        "--output".to_string(),
+        format!("type=oci,dest={}", dir.join("image.tar").display()),
+        context_arg,
+    ]);
+    let mut command = elfo(&["build"])?;
+    command.args(&args);
+    let images: Vec<&str> = images.iter().map(String::as_str).collect();
+    command.env("ELFO_REGISTRY_AUTHS", lent(&session, &images));
+    run(build, command)?;
+    Ok(Built {
+        dir: scratch,
+        names: names.to_vec(),
+    })
+}
+
+/// Runs the builder, turning its events into the steps of the build.
+fn run(build: &Arc<Build>, mut command: Command) -> Result<(), String> {
+    let mut child = command
+        .env(crate::progress::VAR, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let job = Arc::new(Job::of(&child));
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (watch, ended, job2) = (build.clone(), finished.clone(), job.clone());
+    let watcher = std::thread::spawn(move || {
+        while !ended.load(Relaxed) {
+            if watch.cancelled() {
+                job2.end();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let kept = errors.clone();
+    let stderr = child.stderr.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            kept.lock().expect("errors").push(line);
+        }
+    });
+    let mut steps: HashMap<u64, Vertex> = HashMap::new();
+    // The builder's own account of what failed, which may have several lines.
+    let mut failure = None;
+    for line in BufReader::new(child.stdout.take().expect("piped"))
+        .split(b'\n')
+        .map_while(Result::ok)
+    {
+        let Ok(event) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let id = event["v"].as_u64().unwrap_or(0);
+        if let Some(name) = event["name"].as_str() {
+            steps.insert(id, Vertex::new(build, name));
+        } else if event["done"] == true {
+            if let Some(e) = event["error"].as_str() {
+                failure = Some(e.to_string());
+            }
+            if let Some(step) = steps.remove(&id) {
+                match event["error"].as_str() {
+                    Some(e) => step.failed(e),
+                    None => step.done(),
+                }
+            }
+        } else if event["cached"] == true {
+            if let Some(step) = steps.get_mut(&id) {
+                step.cached();
+            }
+        } else if let Some(data) = event["log"].as_str().and_then(crate::registry::unbase64)
+            && let Some(step) = steps.get(&id)
+        {
+            step.log(event["s"].as_u64().unwrap_or(1), &data);
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = reader.join();
+    finished.store(true, Relaxed);
+    let _ = watcher.join();
+    let errors = errors.lock().expect("errors");
+    let message = failure
+        .or_else(|| {
+            errors
+                .last()
+                .map(|l| l.trim_start_matches("[loader] ").to_string())
+        })
+        .unwrap_or_else(|| "the build failed".into());
+    for step in steps.into_values() {
+        if status.success() {
+            step.done();
+        } else {
+            step.failed(&message);
+        }
+    }
+    if status.success() {
+        Ok(())
+    } else if build.cancelled() {
+        Err("canceled".into())
+    } else {
+        Err(message)
+    }
+}

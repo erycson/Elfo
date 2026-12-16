@@ -2,10 +2,15 @@
 //! Testcontainers, Portainer, IDEs). Actions run the same `elfo` commands the terminal does, so
 //! both behave alike; the server only translates.
 
+mod buildkit;
 mod containers;
+mod grpc;
+mod h2;
+mod hpack;
 mod http;
 mod net;
 mod objects;
+mod proto;
 
 use crate::engine::{fail, split_flags, unknown};
 use http::{Connection, Request};
@@ -188,10 +193,22 @@ fn route(
             )?;
             Ok(true)
         }
+        ["grpc"] if upgrades(req) => {
+            buildkit::control(c, s)?;
+            Ok(true)
+        }
+        ["session"] if upgrades(req) => {
+            buildkit::session(req, c, s)?;
+            Ok(true)
+        }
         ["containers", rest @ ..] => done(containers::route(state, req, c, s, rest)),
         ["exec", id, what] => done(containers::exec_route(state, req, c, s, id, what)),
         _ => done(objects::route(req, c, s, &parts)),
     }
+}
+
+fn upgrades(req: &Request) -> bool {
+    req.method == "POST" && req.header("upgrade").is_some_and(|u| u == "h2c")
 }
 
 fn serve(state: Arc<State>, stream: Stream) {

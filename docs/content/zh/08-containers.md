@@ -199,7 +199,7 @@ docker -H npipe:////./pipe/elfo_engine ps
 
 不带 `-H` 时监听命名管道 `npipe:////./pipe/elfo_engine`，只有你的 Windows 用户可以打开。`-H` 也接受 `tcp://127.0.0.1:2375` 和 `unix://<路径>`，可以重复使用。TCP 地址没有身份验证：能访问它的人就能控制 Elfo。`DOCKER_HOST` 可让整个终端中的客户端指向该服务器。
 
-`docker build` 默认使用 BuildKit，而该 API 不提供 BuildKit：请设置 `DOCKER_BUILDKIT=0`，或使用 `elfo build`。
+`docker build`、`docker buildx build` 和 `docker compose build` 按默认设置即可使用：该 API 提供 BuildKit 控制服务和客户端会话（构建上下文、命名上下文、secret、registry 凭据和 `-o` 输出）。`DOCKER_BUILDKIT=0` 仍然选择经典构建器。
 
 容器可以通过 `-v /var/run/docker.sock:/var/run/docker.sock`、`--use-api-socket` 或 Compose 的 `use_api_socket` 获得该 socket；此时 Elfo 会为它提供 API，无需运行 `elfo api`。和 Docker 一样，这样的容器可以控制镜像、容器和卷，并能挂载你的用户可读的任何文件夹。
 

@@ -199,7 +199,7 @@ docker -H npipe:////./pipe/elfo_engine ps
 
 Sin `-H` escucha en el named pipe `npipe:////./pipe/elfo_engine`, que solo su usuario de Windows puede abrir. `-H` también acepta `tcp://127.0.0.1:2375` y `unix://<ruta>`, y se puede repetir. Una dirección TCP no tiene autenticación: quien la alcance controla Elfo. `DOCKER_HOST` apunta un cliente al servidor para todo un terminal.
 
-`docker build` usa BuildKit por defecto, que la API no sirve: defina `DOCKER_BUILDKIT=0` o use `elfo build`.
+`docker build`, `docker buildx build` y `docker compose build` funcionan con su configuración por defecto: la API sirve el servicio de control de BuildKit y la sesión del cliente (contexto, contextos con nombre, secretos, credenciales de registro y salidas `-o`). `DOCKER_BUILDKIT=0` sigue seleccionando el builder clásico.
 
 Un contenedor recibe el socket con `-v /var/run/docker.sock:/var/run/docker.sock`, `--use-api-socket` o `use_api_socket` en Compose; entonces Elfo le sirve la API, sin que `elfo api` esté en marcha. Como en Docker, ese contenedor controla las imágenes, los contenedores y los volúmenes, y puede montar cualquier carpeta que su usuario pueda leer.
 

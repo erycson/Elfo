@@ -26,7 +26,7 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 
 ## Aún diferente
 
-- La API de Docker (`elfo api`) no tiene el servicio de BuildKit: `docker build` necesita `DOCKER_BUILDKIT=0`. Se rechaza `docker rename` de un contenedor en ejecución.
+- Se rechaza `docker rename` de un contenedor en ejecución. La API rechaza `docker build --check` y `--call`.
 - El límite de memoria lo aplica el loader, no el kernel: comprueba cada 1 a 50 ms, más a menudo cerca del límite, así que el uso puede superarlo un instante.
 - Las direcciones IPv6 de los contenedores (`--ip6`, `ipv6_address`) se muestran, pero no se enrutan.
 - El build no reenvía el agente SSH, no genera atestaciones y guarda su caché solo en carpetas, no en un registro.

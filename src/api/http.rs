@@ -23,6 +23,14 @@ impl Request {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Every value of a header that comes more than once.
+    pub fn headers_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
     pub fn param(&self, name: &str) -> Option<&str> {
         self.query
             .iter()
@@ -241,7 +249,7 @@ fn reason(status: u16) -> &'static str {
 
 fn head(status: u16, extra: &str) -> String {
     format!(
-        "HTTP/1.1 {status} {}\r\nApi-Version: {API_VERSION}\r\nBuilder-Version: 1\r\nOstype: linux\r\nDocker-Experimental: false\r\nServer: Elfo/{}\r\n{extra}\r\n",
+        "HTTP/1.1 {status} {}\r\nApi-Version: {API_VERSION}\r\nBuilder-Version: 2\r\nOstype: linux\r\nDocker-Experimental: false\r\nServer: Elfo/{}\r\n{extra}\r\n",
         reason(status),
         env!("CARGO_PKG_VERSION"),
     )

@@ -62,8 +62,8 @@ An unknown instruction stops the build with `unknown instruction: X`. `FROM scra
 
 `RUN` executes `elfo run <image>` for the current stage with `ELFO_SANDBOX=0`, because the build acts as root.
 
-!!! note "Single layer"
-    Each stage's file system is held in memory. The result is always a single-layer image.
+!!! note "Layers"
+    Each instruction that changes the file system makes a layer, as in Docker. Only the stages the target needs are built. `RUN --mount` takes the types `bind`, `cache` (kept between builds, with `sharing`), `secret` (also `env=`, `required`, `mode`, `uid`, `gid`) and `tmpfs`.
 
 ### .dockerignore
 

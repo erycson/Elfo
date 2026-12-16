@@ -62,8 +62,8 @@ Uma instrução desconhecida interrompe o build com `unknown instruction: X`. `F
 
 `RUN` executa `elfo run <image>` para o estágio atual com `ELFO_SANDBOX=0`, porque o build atua como root.
 
-!!! note "Camada única"
-    O sistema de arquivos de cada estágio é mantido na memória. O resultado é sempre uma imagem de camada única.
+!!! note "Camadas"
+    Cada instrução que altera o sistema de arquivos gera uma camada, como no Docker. Só os estágios que o alvo precisa são construídos. O `RUN --mount` aceita os tipos `bind`, `cache` (mantido entre builds, com `sharing`), `secret` (também `env=`, `required`, `mode`, `uid`, `gid`) e `tmpfs`.
 
 ### .dockerignore
 

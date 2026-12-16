@@ -292,6 +292,16 @@ pub fn credentials(server: &str) -> Option<(String, String)> {
     {
         return Some((u.to_string(), p.to_string()));
     }
+    // What the client of a build lent for the registries it reads: `host user:password` lines.
+    if let Ok(lent) = std::env::var("ELFO_REGISTRY_AUTHS")
+        && let Some((u, p)) = lent
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .find(|(h, _)| auth_key(h) == auth_key(server))
+            .and_then(|(_, c)| c.split_once(':'))
+    {
+        return Some((u.to_string(), p.to_string()));
+    }
     let j: serde_json::Value = serde_json::from_slice(&std::fs::read(auth_file()).ok()?).ok()?;
     let a = j["auths"][auth_key(server)]["auth"].as_str()?;
     let raw = String::from_utf8(unbase64(a)?).ok()?;

@@ -433,7 +433,14 @@ fn image_route(req: &Request, conn: &mut Connection, s: &Stream, rest: &[&str]) 
 }
 
 fn history(s: &Stream, name: &str) -> Reply {
-    let text = run(&["history", "--no-trunc", "--format", "{{json .}}", name])?;
+    let text = run(&[
+        "history",
+        "--no-trunc",
+        "--human=false",
+        "--format",
+        "{{json .}}",
+        name,
+    ])?;
     let created = created_seconds(name);
     let rows: Vec<Value> = text
         .lines()
@@ -444,7 +451,7 @@ fn history(s: &Stream, name: &str) -> Reply {
                 "Created": created,
                 "CreatedBy": r["CreatedBy"],
                 "Tags": Value::Null,
-                "Size": 0,
+                "Size": r["Size"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
                 "Comment": r["Comment"],
             })
         })

@@ -195,7 +195,12 @@ pub fn layer_of(nodes: &[Node]) -> Vec<u8> {
 
 /// The OCI (and `docker save`) image with a single layer; `name` goes in as `RepoTags`.
 pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
-    let layer_hex = digest(layer);
+    pack_layers(&[layer], cfg, name)
+}
+
+/// The same with several layers, the lowest first.
+pub fn pack_layers(layers: &[&[u8]], cfg: &Config, name: Option<&str>) -> Vec<u8> {
+    let hexes: Vec<String> = layers.iter().map(|l| digest(l)).collect();
 
     let env: Vec<String> = cfg.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let set = |names: &[String]| -> String {
@@ -252,22 +257,23 @@ pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
     } else {
         cfg.created.clone()
     };
-    // One flattened layer: the last instruction that wrote files owns it, the others are metadata.
+    // The history says which instruction made each layer. When its count does not agree with
+    // the layers, the last instruction owns a single layer, or every layer gets an entry.
     let mut history: Vec<History> = cfg.history.clone();
-    if history.is_empty() {
-        history.push(History {
-            created_by: "elfo build".into(),
-            ..History::default()
-        });
+    let made = history.iter().filter(|h| !h.empty_layer).count();
+    if made != layers.len() {
+        history.iter_mut().for_each(|h| h.empty_layer = true);
+        match history.last_mut() {
+            Some(last) if layers.len() == 1 => last.empty_layer = false,
+            _ => history.extend(layers.iter().map(|_| History {
+                created_by: "elfo build".into(),
+                ..History::default()
+            })),
+        }
     }
-    let owner = history
-        .iter()
-        .rposition(|h| !h.empty_layer)
-        .unwrap_or(history.len() - 1);
     let history: Vec<serde_json::Value> = history
         .iter()
-        .enumerate()
-        .map(|(i, h)| {
+        .map(|h| {
             let mut v = serde_json::json!({
                 "created": if h.created.is_empty() { &created } else { &h.created },
                 "created_by": h.created_by,
@@ -275,7 +281,7 @@ pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
             if !h.comment.is_empty() {
                 v["comment"] = serde_json::Value::String(h.comment.clone());
             }
-            if i != owner {
+            if h.empty_layer {
                 v["empty_layer"] = serde_json::Value::Bool(true);
             }
             v
@@ -287,20 +293,34 @@ pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
         format!("\"author\":{},", json::quotes(&cfg.author))
     };
     let config = format!(
-        "{{\"created\":{},{author}\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Entrypoint\":{},\"Cmd\":{},\"Env\":{},\"WorkingDir\":{},\"User\":{}{extra}}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{layer_hex}\"]}},\"history\":{}}}",
+        "{{\"created\":{},{author}\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Entrypoint\":{},\"Cmd\":{},\"Env\":{},\"WorkingDir\":{},\"User\":{}{extra}}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":{}}},\"history\":{}}}",
         json::quotes(&created),
         json::texts_list(&cfg.entrypoint),
         json::texts_list(&cfg.cmd),
         json::texts_list(&env),
         json::quotes(&cfg.workdir),
         json::quotes(&cfg.user),
+        json::texts_list(
+            &hexes
+                .iter()
+                .map(|h| format!("sha256:{h}"))
+                .collect::<Vec<_>>()
+        ),
         serde_json::Value::Array(history),
     );
     let config_hex = digest(config.as_bytes());
     let manifest = format!(
-        "{{\"schemaVersion\":2,\"mediaType\":\"{TYPE_MANIFEST}\",\"config\":{{\"mediaType\":\"{TYPE_CONFIG}\",\"digest\":\"sha256:{config_hex}\",\"size\":{}}},\"layers\":[{{\"mediaType\":\"{TYPE_LAYER}\",\"digest\":\"sha256:{layer_hex}\",\"size\":{}}}]}}",
+        "{{\"schemaVersion\":2,\"mediaType\":\"{TYPE_MANIFEST}\",\"config\":{{\"mediaType\":\"{TYPE_CONFIG}\",\"digest\":\"sha256:{config_hex}\",\"size\":{}}},\"layers\":[{}]}}",
         config.len(),
-        layer.len()
+        hexes
+            .iter()
+            .zip(layers)
+            .map(|(h, l)| format!(
+                "{{\"mediaType\":\"{TYPE_LAYER}\",\"digest\":\"sha256:{h}\",\"size\":{}}}",
+                l.len()
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
     );
     let manifest_hex = digest(manifest.as_bytes());
     let index = format!(
@@ -310,7 +330,13 @@ pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
     // `docker save` format: manifest.json points at the configuration and the layers.
     let tags = name.map_or_else(|| "null".to_string(), |n| format!("[{}]", json::quotes(n)));
     let docker = format!(
-        "[{{\"Config\":\"blobs/sha256/{config_hex}\",\"RepoTags\":{tags},\"Layers\":[\"blobs/sha256/{layer_hex}\"]}}]"
+        "[{{\"Config\":\"blobs/sha256/{config_hex}\",\"RepoTags\":{tags},\"Layers\":{}}}]",
+        json::texts_list(
+            &hexes
+                .iter()
+                .map(|h| format!("blobs/sha256/{h}"))
+                .collect::<Vec<_>>()
+        )
     );
 
     let mut tarball = tar::Writer::default();
@@ -328,7 +354,12 @@ pub fn pack(layer: &[u8], cfg: &Config, name: Option<&str>) -> Vec<u8> {
     put("manifest.json".into(), docker.as_bytes());
     put(format!("blobs/sha256/{config_hex}"), config.as_bytes());
     put(format!("blobs/sha256/{manifest_hex}"), manifest.as_bytes());
-    put(format!("blobs/sha256/{layer_hex}"), layer);
+    for (i, (h, l)) in hexes.iter().zip(layers).enumerate() {
+        // Equal layers are one blob.
+        if !hexes[..i].contains(h) {
+            put(format!("blobs/sha256/{h}"), l);
+        }
+    }
     tarball.close()
 }
 

@@ -262,6 +262,13 @@ fn extract(items: &[tar::Item], dest: &Path) -> Result<(), String> {
                 }
                 std::fs::write(&to, &i.data).map_err(|e| format!("{}: {e}", to.display()))?;
             }
+            tar::LINK => {
+                if let Some(p) = to.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+                crate::files::disk::create_link(&to, &i.target, dest)
+                    .map_err(|e| format!("{}: {e}", to.display()))?;
+            }
             _ => {}
         }
     }
@@ -278,40 +285,151 @@ fn scratch(tag: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// Whether a context or an `ADD` source is a git repository.
+pub fn is_git(s: &str) -> bool {
+    let repository = s.split(['#', '?']).next().unwrap_or(s);
+    ["git@", "git://", "ssh://", "github.com/"]
+        .iter()
+        .any(|p| s.starts_with(p))
+        || ((s.starts_with("http://") || s.starts_with("https://")) && repository.ends_with(".git"))
+}
+
+/// `url#ref:subdir` or `url?ref=..&subdir=..&checksum=..&keep-git-dir=..`.
+#[derive(Debug, Default, PartialEq)]
+pub struct GitSource {
+    url: String,
+    reference: String,
+    subdir: String,
+    checksum: String,
+    keep: bool,
+}
+
+impl GitSource {
+    pub fn parse(text: &str) -> GitSource {
+        let (text, fragment) = text.split_once('#').unwrap_or((text, ""));
+        let (url, query) = text.split_once('?').unwrap_or((text, ""));
+        let (reference, subdir) = fragment.split_once(':').unwrap_or((fragment, ""));
+        let mut git = GitSource {
+            url: if url.starts_with("github.com/") {
+                format!("https://{url}")
+            } else {
+                url.to_string()
+            },
+            reference: reference.to_string(),
+            subdir: subdir.to_string(),
+            ..GitSource::default()
+        };
+        for (k, v) in query.split('&').filter_map(|p| p.split_once('=')) {
+            match k {
+                "ref" => git.reference = v.to_string(),
+                "branch" => git.reference = format!("refs/heads/{v}"),
+                "tag" => git.reference = format!("refs/tags/{v}"),
+                "subdir" => git.subdir = v.to_string(),
+                "checksum" | "commit" => git.checksum = v.to_string(),
+                "keep-git-dir" => git.keep = v != "false",
+                _ => {}
+            }
+        }
+        git
+    }
+
+    #[must_use]
+    pub fn keep(mut self, keep: bool) -> GitSource {
+        self.keep |= keep;
+        self
+    }
+
+    #[must_use]
+    pub fn check(mut self, commit: Option<&str>) -> GitSource {
+        if let Some(c) = commit {
+            self.checksum = c.to_string();
+        }
+        self
+    }
+
+    /// Clones into a scratch folder. Returns the folder asked for and the one to remove.
+    /// `token` is the file of the `GIT_AUTH_TOKEN` secret.
+    pub fn fetch(&self, token: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = scratch(&format!("git{n}"))?;
+        let mut auth = Vec::new();
+        if let Some(t) = token {
+            let t = std::fs::read_to_string(t).map_err(|e| e.to_string())?;
+            let basic = crate::registry::base64(format!("x-access-token:{}", t.trim()).as_bytes());
+            auth = vec![
+                "-c".to_string(),
+                format!("http.extraheader=Authorization: basic {basic}"),
+            ];
+        }
+        let git = |args: &[&str]| -> Result<String, String> {
+            let out = std::process::Command::new("git")
+                .args(&auth)
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .map_err(|e| format!("git is needed for a git context: {e}"))?;
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                Err(format!(
+                    "git {}: {}",
+                    args.first().unwrap_or(&""),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        };
+        // The files keep the line endings of the repository.
+        git(&["init", "-q"])?;
+        git(&["config", "core.autocrlf", "false"])?;
+        git(&["remote", "add", "origin", &self.url])?;
+        let reference = if self.reference.is_empty() {
+            "HEAD"
+        } else {
+            &self.reference
+        };
+        if git(&["fetch", "-q", "--depth", "1", "origin", reference]).is_ok() {
+            git(&["checkout", "-q", "FETCH_HEAD"])?;
+        } else {
+            // A short commit id is not something a server hands out by itself.
+            git(&["fetch", "-q", "--tags", "origin"])?;
+            git(&["checkout", "-q", reference])?;
+        }
+        if !self.checksum.is_empty() {
+            let head = git(&["rev-parse", "HEAD"])?;
+            if !head.starts_with(&self.checksum) {
+                return Err(format!("expected checksum {}, got {head}", self.checksum));
+            }
+        }
+        git(&[
+            "submodule",
+            "update",
+            "-q",
+            "--init",
+            "--recursive",
+            "--depth",
+            "1",
+        ])?;
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(dir.join(".git"));
+        }
+        let root = if self.subdir.is_empty() {
+            dir.clone()
+        } else {
+            crate::files::host_join(&dir, &self.subdir)?
+        };
+        Ok((root, dir))
+    }
+}
+
 /// The folder a context stands for: a path, `-` (tar on stdin), an http(s) tarball or a git URL.
 /// The second value is a scratch folder to remove afterwards.
 pub fn context_dir(ctx: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
-    let is_git = ctx.starts_with("git@")
-        || ctx.starts_with("git://")
-        || ctx.starts_with("github.com/")
-        || ((ctx.starts_with("http://") || ctx.starts_with("https://")) && (ctx.contains(".git")));
-    if is_git {
-        let (url, branch) = ctx.split_once('#').unwrap_or((ctx, ""));
-        let url = if url.starts_with("github.com/") {
-            format!("https://{url}")
-        } else {
-            url.to_string()
-        };
-        let dir = scratch("git")?;
-        let mut cmd = std::process::Command::new("git");
-        cmd.args(["clone", "--depth", "1"]);
-        let (rev, sub) = branch.split_once(':').unwrap_or((branch, ""));
-        if !rev.is_empty() {
-            cmd.args(["--branch", rev]);
-        }
-        let st = cmd
-            .arg(&url)
-            .arg(&dir)
-            .status()
-            .map_err(|e| format!("git is needed for a git context: {e}"))?;
-        if !st.success() {
-            return Err(format!("git clone {url} failed"));
-        }
-        let root = if sub.is_empty() {
-            dir.clone()
-        } else {
-            dir.join(sub)
-        };
+    if is_git(ctx) {
+        let token = std::env::var_os("ELFO_BUILD_GIT_TOKEN").map(PathBuf::from);
+        let (root, dir) = GitSource::parse(ctx).fetch(token.as_deref())?;
         return Ok((root, Some(dir)));
     }
     if ctx == "-" || ctx.starts_with("http://") || ctx.starts_with("https://") {
@@ -454,6 +572,21 @@ fn run(a: &[String]) -> Result<(), String> {
                 secrets.push((id.clone(), src.clone()));
             }
         }
+        // `<Dockerfile>.dockerignore` beside the Dockerfile replaces the context's rules.
+        let file = o
+            .file
+            .as_deref()
+            .filter(|f| *f != "-")
+            .unwrap_or("Dockerfile");
+        let ignore = [Path::new(file).to_path_buf(), ctx.join(file)]
+            .iter()
+            .find(|p| p.is_file())
+            .map(|p| {
+                let mut name = p.clone().into_os_string();
+                name.push(".dockerignore");
+                PathBuf::from(name)
+            })
+            .filter(|p| p.is_file());
         let main_name = o.tags.first().map(|t| store::name_full(t));
         let cache = dockerfile::Cache {
             off: o.no_cache,
@@ -471,6 +604,7 @@ fn run(a: &[String]) -> Result<(), String> {
                 pull: o.pull,
                 secrets,
                 contexts: o.contexts.clone(),
+                ignore,
                 cache: &cache,
                 run_flags: o.run_flags.clone(),
                 quiet: o.quiet,

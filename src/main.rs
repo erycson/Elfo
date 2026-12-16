@@ -46,6 +46,7 @@ mod ports;
 mod process;
 mod procfs;
 mod procs;
+mod progress;
 mod project;
 mod ram;
 mod registry;

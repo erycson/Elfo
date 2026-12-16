@@ -594,7 +594,14 @@ pub fn import(args: &[String]) -> i32 {
 // ---- history, inspect, prune --------------------------------------------------------------------
 
 pub fn history(args: &[String]) -> i32 {
-    let (flags, ops) = split_flags(args, &["--format"]);
+    // `--human=false`: sizes in bytes.
+    let bytes = args.iter().any(|a| a == "--human=false" || a == "-H=false");
+    let args: Vec<String> = args
+        .iter()
+        .filter(|a| !a.starts_with("--human=") && !a.starts_with("-H="))
+        .cloned()
+        .collect();
+    let (flags, ops) = split_flags(&args, &["--format"]);
     if let Err(e) = unknown(
         &flags,
         &["-H", "--human", "--no-trunc", "-q", "--quiet", "--format"],
@@ -605,10 +612,16 @@ pub fn history(args: &[String]) -> i32 {
         return fail("history needs one image");
     };
     let r = resolve(arg).and_then(|full| {
-        let img = image::read(&store::image_path(&full))?;
-        Ok((full, img))
+        let path = store::image_path(&full);
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let sizes: Vec<u64> = image::blobs(&bytes)?
+            .1
+            .iter()
+            .map(|l| l.len() as u64)
+            .collect();
+        Ok((sizes, image::read_bytes(&bytes)?))
     });
-    let (_, img) = match r {
+    let (sizes, img) = match r {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
@@ -622,11 +635,18 @@ pub fn history(args: &[String]) -> i32 {
     } else {
         img.config.history.clone()
     };
-    let owner = hist
-        .iter()
-        .rposition(|h| !h.empty_layer)
-        .unwrap_or(hist.len() - 1);
+    // Each entry that made a layer has that layer's size. A history that does not say which
+    // entries those are gives the whole image to one of them.
     let n = hist.len();
+    let mut of_entry = vec![0; n];
+    let made: Vec<usize> = (0..n).filter(|&i| !hist[i].empty_layer).collect();
+    if made.len() == sizes.len() {
+        for (&i, size) in made.iter().zip(sizes) {
+            of_entry[i] = size;
+        }
+    } else {
+        of_entry[made.last().copied().unwrap_or(n - 1)] = img.size;
+    }
     let mut out = Vec::new();
     for (i, h) in hist.iter().enumerate().rev() {
         let id = if i + 1 == n {
@@ -649,7 +669,7 @@ pub fn history(args: &[String]) -> i32 {
             "CreatedSince": ago(created),
             "CreatedAt": created,
             "CreatedBy": by,
-            "Size": human(if i == owner { img.size } else { 0 }),
+            "Size": if bytes { of_entry[i].to_string() } else { human(of_entry[i]) },
             "Comment": h.comment,
         }));
     }

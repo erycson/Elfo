@@ -62,8 +62,8 @@ Una instrucción desconocida detiene la compilación con `unknown instruction: X
 
 `RUN` ejecuta `elfo run <image>` para la etapa actual con `ELFO_SANDBOX=0`, porque la compilación actúa como root.
 
-!!! note "Una sola capa"
-    El sistema de archivos de cada etapa se mantiene en memoria. El resultado es siempre una imagen de una sola capa.
+!!! note "Capas"
+    Cada instrucción que cambia el sistema de archivos genera una capa, como en Docker. Solo se construyen las etapas que el objetivo necesita. `RUN --mount` admite los tipos `bind`, `cache` (conservado entre builds, con `sharing`), `secret` (también `env=`, `required`, `mode`, `uid`, `gid`) y `tmpfs`.
 
 ### .dockerignore
 

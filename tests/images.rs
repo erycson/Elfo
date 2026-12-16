@@ -363,7 +363,7 @@ fn dockerfile_heredoc_secret_chmod_exclude() {
     .expect("write");
     std::fs::write(
         ctx.join("Dockerfile"),
-        "# syntax=docker/dockerfile:1\nFROM scratch\nCOPY --chmod=755 busybox /bin/busybox\nCOPY --exclude=*.log d /d\nCOPY <<EOF /hello.txt\nhi $TARGETARCH\nEOF\nARG TARGETARCH
+        "# syntax=docker/dockerfile:1\nFROM scratch\nCOPY --chmod=755 busybox /bin/busybox\nCOPY --exclude=*.log d /d\nARG TARGETARCH\nCOPY <<EOF /hello.txt\nhi $TARGETARCH\nEOF
 SHELL [\"/bin/busybox\", \"sh\", \"-c\"]\nRUN --mount=type=secret,id=pw while read l; do echo $l; done < /run/secrets/pw > /seen.txt\nRUN <<EOF\necho one > /one.txt\necho two >> /one.txt\nEOF\nENTRYPOINT [\"/bin/busybox\"]\n",
     )
     .expect("write");
