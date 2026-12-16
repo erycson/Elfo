@@ -93,6 +93,6 @@ Here `web` resolves `db` to its address on `back` and connects to it; the host r
 
 ## Limits
 
-- SCTP (one-to-one and one-to-many sockets, with message boundaries, streams and payload protocol, shared with forked processes) works between processes and containers. `sctp_getpaddrs`, `sctp_getladdrs`, `SCTP_STATUS` and the peer address options answer as on Linux, but each association has one path: there is no multihoming, so the peer has one address.
+- SCTP (one-to-one and one-to-many sockets, with message boundaries, streams and payload protocol, shared with forked processes) works between processes and containers. `sctp_getpaddrs`, `sctp_getladdrs`, `SCTP_STATUS` and the peer address options answer as on Linux, and an association between endpoints on several networks has one path per address: heartbeats watch them, data moves to another when one is lost, and `sctp_bindx`, `sctp_connectx` and the notifications of address changes work.
 - `macvlan` and `ipvlan` containers are reached only by containers of this computer: putting them on the physical network would need a network adapter driver in Windows.
 - With `network_mode: host`, `netlink` and `/proc/net` show the host's adapters; Windows' own sockets are listed without their owners or queues. `/proc/<pid>/fd` of another process lists only its sockets. Windows does not say how many connections wait to be accepted, so a listener with any shows 1.

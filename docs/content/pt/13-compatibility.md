@@ -29,9 +29,10 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 - Memória mais swap conta as páginas com conteúdo e os dados de todo `read`. Uma página que o programa enche de zeros com as próprias instruções (`memset` em memória nova) é devolvida pelo Windows se ele a paginar antes de o loader olhar, e então não é contada.
 - O cache do build é o do BuildKit (registry, local, inline, S3, Azure Blob, GitHub Actions). Os passos sobre uma imagem base que só o Elfo tem (construída e não enviada) ficam em cache só para o Elfo.
 - Redes `macvlan` e `ipvlan` não alcançam a rede física: um MAC separado ou um novo endereço na placa exige um driver ou direitos de administrador.
-- O SCTP não tem multihoming, então um par mostra um só endereço, e programas do Windows não alcançam uma porta SCTP.
+- Programas do Windows não alcançam uma porta SCTP.
 - Volumes NFS com `sec=krb5` são recusados.
-- Um arquivo do sistema de arquivos em memória privado de um contêiner (`tmpfs`, `/dev/shm`) não pode ser passado a outro contêiner por `SCM_RIGHTS`.
+- Um arquivo de um volume NFS, ou um dispositivo de som, não pode ser passado a outro contêiner por `SCM_RIGHTS`.
 - [Hooks de CDI](08-containers.md#hooks-de-cdi): um hook Linux roda dentro do contêiner em vez de no host, um hook Windows trabalha em uma cópia do rootfs e o `poststop` não vê o rootfs.
+- Um epoll recebido por `SCM_RIGHTS` é uma cópia do epoll do remetente: um `epoll_ctl` posterior em um lado não é visto pelo outro, e a cópia mantém abertos os arquivos que observa até ser fechada.
 - Programas CUDA feitos sobre a `libcudart`, incluindo o PyTorch, precisam de uma imagem glibc e de um host com WSL.
 - Vulkan e OpenGL não chegam à placa em um programa executado depois de um `fork` quando o processo pai já a tinha usado (o OpenGL roda na CPU): o driver do Windows não sobrevive à cópia. O mesmo vale para CUDA em imagens sem glibc ou em hosts sem WSL.

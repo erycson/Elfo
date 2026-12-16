@@ -42,7 +42,8 @@ sound, game controllers, the graphics card and a much larger GUI.
 - **Compose:** provider services and models; `uid`, `gid` and `mode` of secrets and configs;
   `delay` and `window` of the restart policy; services start and stop in parallel.
 - **Networks:** addresses from the configured subnets, IPv6, the embedded DNS server over UDP and
-  TCP, `macvlan`, `ipvlan`, `host`, `none` and `overlay` drivers, SCTP, `ping` and `ping6`,
+  TCP, `macvlan`, `ipvlan`, `host`, `none` and `overlay` drivers, SCTP with multihoming
+  (`sctp_bindx`, `sctp_connectx`, failover between networks), `ping` and `ping6`,
   access to programs of the host, and socket tables for `ss` and `netstat`.
 - **Logging:** the `syslog`, `gelf`, `fluentd`, `splunk` and `awslogs` drivers.
 - **Volumes and storage:** `tmpfs`, `bind`, `cifs` and NFS volumes (NFS through a client of
@@ -88,6 +89,12 @@ sound, game controllers, the graphics card and a much larger GUI.
 - Programs that shrink and grow their heap could find old data in it, and `mmap` failed after
   8 GiB.
 - Layers larger than 4 GiB had a wrong digest.
+- Passing a file of a container's private `tmpfs` or `/dev/shm` to another container over
+  `SCM_RIGHTS` failed with `EOPNOTSUPP`; both now share the file.
+- `inotify` and POSIX message queue descriptors could not be passed to another container over
+  `SCM_RIGHTS`.
+- Passing an epoll descriptor over `SCM_RIGHTS` failed with `EOPNOTSUPP`; it now arrives with
+  the files it watches, also in another container.
 - Several hangs after `fork`, in sockets, signals and threads.
 - Parallel builds or versions of Elfo could remove each other's loader copy.
 - Datagram sockets now keep their replies apart for each destination.

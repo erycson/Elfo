@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -23,7 +24,7 @@ static void check(const char *name, int ok) {
 }
 
 static int send_msg(int s, const char *text, const int *fds, int n) {
-    char ctl[CMSG_SPACE(sizeof(int) * 8)] = {0};
+    char ctl[CMSG_SPACE(sizeof(int) * 16)] = {0};
     struct iovec v = {(void *)text, strlen(text)};
     struct msghdr m = {0};
     m.msg_iov = &v;
@@ -41,7 +42,7 @@ static int send_msg(int s, const char *text, const int *fds, int n) {
 }
 
 static int recv_msg(int s, char *text, int cap, int *fds, int *nfds) {
-    char ctl[CMSG_SPACE(sizeof(int) * 8)] = {0};
+    char ctl[CMSG_SPACE(sizeof(int) * 16)] = {0};
     struct iovec v = {text, cap - 1};
     struct msghdr m = {0};
     m.msg_iov = &v;
@@ -154,8 +155,90 @@ static void after_plain_traffic(void) {
     check("after_plain_traffic", ok);
 }
 
+static int watch(int set, int op, int fd, uint32_t events, uint64_t data) {
+    struct epoll_event e = {.events = events, .data.u64 = data};
+    return epoll_ctl(set, op, fd, &e);
+}
+
+// The bits of the registrations (data 1, 2, 4...) that `set` reports within `ms`.
+static unsigned reported(int set, int ms) {
+    struct epoll_event e[8];
+    unsigned all = 0;
+    int n = epoll_wait(set, e, 8, ms);
+    for (int i = 0; i < n; i++)
+        all |= (unsigned)e[i].data.u64;
+    return all;
+}
+
+// An epoll passes with what it watches: the sender closes every file and exits. The files go
+// along too, as Linux forgets the registration of a file that no descriptor refers to.
+static void passed_epoll(void) {
+    int s[2], fds[16], n = 0, st = -1;
+    char t[64] = {0};
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s);
+    pid_t f = fork();
+    if (f == 0) {
+        int full[2], quiet[2], pair[2], inner_pipe[2];
+        pipe(full);
+        pipe(quiet);
+        pipe(inner_pipe);
+        socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+        write(full[1], "x", 1);
+        write(pair[1], "y", 1);
+        int event = eventfd(3, 0), set = epoll_create1(0), inner = epoll_create1(0);
+        watch(inner, EPOLL_CTL_ADD, inner_pipe[0], EPOLLIN, 64);
+        watch(set, EPOLL_CTL_ADD, full[0], EPOLLIN, 1);
+        watch(set, EPOLL_CTL_ADD, event, EPOLLIN | EPOLLET, 2);
+        watch(set, EPOLL_CTL_ADD, pair[0], EPOLLIN, 4);
+        watch(set, EPOLL_CTL_ADD, quiet[0], EPOLLIN, 8);
+        watch(set, EPOLL_CTL_ADD, inner, EPOLLIN, 16);
+        int v[9] = {set, full[0], quiet[1], quiet[0], pair[0], event, inner, inner_pipe[0],
+                    inner_pipe[1]};
+        snprintf(t, sizeof(t), "%d", full[0]);
+        _exit(send_msg(s[1], t, v, 9) < 0);
+    }
+    waitpid(f, &st, 0);
+    int r = recv_msg(s[0], t, sizeof(t), fds, &n);
+    check("epoll_arrived", st == 0 && r > 0 && n == 9);
+    if (n != 9)
+        return;
+    // Out of the way of the numbers the sender used.
+    for (int i = 0; i < 9; i++) {
+        int high = fcntl(fds[i], F_DUPFD, 100);
+        close(fds[i]);
+        fds[i] = high;
+    }
+    int set = fds[0];
+    check("epoll_events", reported(set, 2000) == 7);
+    check("epoll_edge", reported(set, 0) == 5);
+    // A write after the epoll arrived wakes a wait on it.
+    pid_t late = fork();
+    if (late == 0) {
+        usleep(100000);
+        _exit(write(fds[2], "z", 1) != 1);
+    }
+    char b[8];
+    read(fds[1], b, 1);
+    unsigned got = 0;
+    for (int i = 0; i < 100 && !(got & 8); i++, usleep(10000))
+        got = reported(set, -1);
+    check("epoll_wakes", (got & 8) != 0);
+    waitpid(late, &st, 0);
+    // With the file back on the number it had, the registration is changed as usual.
+    int number = atoi(t);
+    int moved = fds[1] == number ? number : dup2(fds[1], number);
+    write(fds[2], "w", 1);
+    check("epoll_del", moved == number && watch(set, EPOLL_CTL_DEL, number, 0, 0) == 0);
+    check("epoll_left", reported(set, 0) == (4 | 8));
+    for (int i = 0; i < 9; i++)
+        close(fds[i]);
+    close(s[0]);
+    close(s[1]);
+}
+
 int main(void) {
     after_plain_traffic();
+    passed_epoll();
     round_trip(SOCK_STREAM, "stream");
     round_trip(SOCK_DGRAM, "dgram");
     round_trip(SOCK_SEQPACKET, "seqpacket");

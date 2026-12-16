@@ -21,8 +21,13 @@
 //! The name, the size and the index live in the memory common to the process tree (`common`): fork's
 //! parent and child see the same file. Each section has its handle delivered to all processes.
 //!
-//! Lock order: file TABLE -> mm STATE -> tree (`common`) -> this node. This node never
+//! Lock order: file TABLE -> mm STATE -> tree (`common`) -> bus -> this node. This node never
 //! calls mm.
+//!
+//! A file of memory only one container reaches (its `tmpfs`, `/dev/shm`) moves to the bus when a
+//! descriptor of it goes to another container ([`RamNode::migrate`]). The node left behind only
+//! says where it went and is never freed: names, open files and attributes that point to it go on
+//! from there.
 
 pub mod common;
 mod cursor;
@@ -116,6 +121,12 @@ struct Node {
     /// A descriptor of it went to another container, and the file is now guarded by the lock
     /// of the bus too.
     crossed: u32,
+    /// The node in the bus the file moved to; 0 = the file is here.
+    moved: AtomicU64,
+    /// For a file moved to the bus: where it was, and the roots of the containers that reach it
+    /// by name, whose processes must hold its segments too. The names end with the last one.
+    origin: u64,
+    homes: Vector,
 }
 
 const SEAL_SEAL: u32 = 1;
@@ -150,9 +161,54 @@ impl Drop for Local {
     }
 }
 
+/// Where the node at `no` is now. `no` is a node, or what one left behind when it moved.
+fn follow(no: u64) -> u64 {
+    // SAFETY: a live node or a forwarder, which is never freed.
+    let moved = unsafe { &(*(no as *const Node)).moved }.load(Ordering::Acquire);
+    if moved == 0 {
+        return no;
+    }
+    // Maps the bus if this process has not.
+    common::in_bus(moved);
+    moved
+}
+
+/// The locks that guard the file that is or was at `no`, and its address now.
+fn locked_at(no: u64) -> (common::Lock, Option<common::BusLock>, u64) {
+    let own = common::lock();
+    // Under the lock: a file does not move while it is held.
+    let no = follow(no);
+    (own, common::in_bus(no).then(common::bus_lock), no)
+}
+
+/// The attributes at `a`, an address inside a node, with the locks that guard them now.
+pub(crate) fn attributes(a: u64) -> ((common::Lock, Option<common::BusLock>), *mut Attr) {
+    let offset = std::mem::offset_of!(Node, attr) as u64;
+    let (own, bus, no) = locked_at(a - offset);
+    ((own, bus), (no + offset) as *mut Attr)
+}
+
+/// Copies the vector `from` into `to`, which is empty and already where it will stay.
+fn copy_vector<T: Copy>(from: &Vector, to: &mut Vector) {
+    *to = Vector::EMPTY;
+    // SAFETY: `from` was filled with `T`.
+    for &x in unsafe { from.slice::<T>() }.iter() {
+        to.push(x).expect("common memory");
+    }
+}
+
+/// Whether some process of the containers of roots `homes` still runs.
+pub(crate) fn any_alive(homes: &Vector) -> bool {
+    // SAFETY: the vector is of u32.
+    unsafe { homes.slice::<u32>() }
+        .iter()
+        .any(|&root| !crate::tree::gone(root) || !crate::tree::pids_of(root).is_empty())
+}
+
 /// A file in RAM, as seen by this process. There is only one per file.
 pub struct RamNode {
-    no: u64,
+    /// Its address, or that of what it left behind: see [`RamNode::no`].
+    no: AtomicU64,
     pub meta: Meta,
     local: Mutex<Vec<Option<Local>>>,
 }
@@ -186,12 +242,21 @@ fn leave(owners: &mut Vector, mut holds: impl FnMut(u32) -> bool) {
 }
 
 /// Delivers the section to all processes of the tree.
-fn distribute(sec: &Section, copies: &mut Vector, owners: &mut Vector) {
+fn distribute(sec: &Section, copies: &mut Vector, owners: &mut Vector, homes: &Vector) {
     let mut pids = common::processes(copies.home());
     // What is in the bus is held by processes of other containers too.
     let holders = if common::in_bus(copies.home()) {
         // SAFETY: the owners vector is of u32.
-        unsafe { owners.slice::<u32>() }.to_vec()
+        let mut all = unsafe { owners.slice::<u32>() }.to_vec();
+        // And by name in the containers it was moved from.
+        // SAFETY: the homes vector is of u32.
+        for &root in unsafe { homes.slice::<u32>() }.iter() {
+            if !crate::tree::gone(root) {
+                all.push(root);
+            }
+            all.extend(crate::tree::pids_of(root));
+        }
+        all
     } else {
         Vec::new()
     };
@@ -254,7 +319,10 @@ fn zero(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, a: u64, b: u64) -> R
 fn maybe_delete(no: u64) {
     // SAFETY: live node (it is in `all`).
     let n = unsafe { &mut *(no as *mut Node) };
-    if n.names != 0 || n.owners.len() != 0 {
+    if n.owners.len() != 0 {
+        return;
+    }
+    if n.names != 0 && (n.origin == 0 || any_alive(&n.homes)) {
         return;
     }
     crate::nfs::client::forget(n.remote);
@@ -265,6 +333,7 @@ fn maybe_delete(no: u64) {
     n.segs.release::<Seg>();
     n.owners.release::<u32>();
     n.target.release::<u8>();
+    n.homes.release::<u32>();
     let t = all(no);
     // SAFETY: the nodes vector is of u64.
     if let Some(i) = unsafe { t.slice::<u64>() }.iter().position(|&x| x == no) {
@@ -286,8 +355,21 @@ fn listed() -> Vec<u64> {
 /// every segment there is in what it shares (`heap`), so that they last as long as it does.
 pub fn adopt(heap: u64) {
     let _t = common::lock();
+    let _b = common::bus_lock();
     // SAFETY: the nodes vector is of u64.
-    for &no in unsafe { all(heap).slice::<u64>() }.to_vec().iter() {
+    let mut nodes = unsafe { all(heap).slice::<u64>() }.to_vec();
+    // And the files moved from there to the bus, which the container reaches by name. A heap
+    // fills a gigabyte of addresses of its own.
+    // SAFETY: the nodes vector is of u64.
+    for &no in unsafe { all(common::bus_base()).slice::<u64>() }.iter() {
+        // SAFETY: node from the list.
+        let n = unsafe { &mut *(no as *mut Node) };
+        if n.origin != 0 && n.origin >> 30 == heap >> 30 && any_alive(&n.homes) {
+            n.homes.push(crate::tree::root()).expect("common memory");
+            nodes.push(no);
+        }
+    }
+    for no in nodes {
         // SAFETY: node from the list.
         let n = unsafe { &mut *(no as *mut Node) };
         // SAFETY: vector of Seg.
@@ -345,12 +427,13 @@ pub fn scan() {
 /// files, sections and positions). The inherited handles have the same value in the child as they have here.
 pub fn to_child(child: u32) {
     let _t = common::lock();
-    let _b = common::mapped_bus().map(|_| common::bus_lock());
+    // Following the files that moved maps the bus, before it is locked and listed.
     let open: Vec<u64> = nodes()
         .iter()
         .filter(|(_, w)| w.strong_count() > 0)
-        .map(|(&no, _)| no)
+        .map(|(&no, _)| follow(no))
         .collect();
+    let _b = common::mapped_bus().map(|_| common::bus_lock());
     for no in listed() {
         // SAFETY: node from the list.
         let n = unsafe { &mut *(no as *mut Node) };
@@ -434,7 +517,7 @@ fn create_seg(n: &mut Node, i: usize) -> Result<(), i64> {
         return Ok(());
     }
     let sec = section::create_reserve(n.step)?;
-    distribute(&sec, &mut s.copies, &mut n.owners);
+    distribute(&sec, &mut s.copies, &mut n.owners, &n.homes);
     s.id = new_id();
     s.with = 0;
     Ok(())
@@ -495,13 +578,85 @@ impl RamNode {
     /// Whether the container of root `root` reaches this file: it is in a volume it mounts, or
     /// it has no name and is in the memory all containers have.
     pub fn reached_by(&self, root: u32) -> bool {
-        common::in_bus(self.no) || common::volume_of(self.no, root)
+        let no = self.no();
+        common::in_bus(no) || common::volume_of(no, root)
+    }
+
+    /// The address of the file now: it changes once, if the file moves to the bus.
+    fn no(&self) -> u64 {
+        follow(self.no.load(Ordering::Relaxed))
+    }
+
+    /// The locks that guard the file where it is now, and its address.
+    fn locked(&self) -> (common::Lock, Option<common::BusLock>, u64) {
+        locked_at(self.no.load(Ordering::Relaxed))
+    }
+
+    /// Moves the file to the memory all containers have, before a descriptor of it goes to a
+    /// container that does not reach it. The descriptors, mappings and names of this container
+    /// follow it.
+    pub fn migrate(&self) -> Result<(), i64> {
+        let _t = common::lock();
+        let _b = common::bus_lock();
+        let old = self.no();
+        if common::in_bus(old) {
+            return Ok(());
+        }
+        // The image is only mapped in this container.
+        self.with(Self::own)?;
+        let new = common::allocate_by(common::bus_base(), size_of::<Node>()).ok_or(-ENOMEM)?;
+        // SAFETY: two distinct nodes; the old one is live and the new block is this call's.
+        let (n, m) = unsafe {
+            std::ptr::copy_nonoverlapping(old as *const u8, new as *mut u8, size_of::<Node>());
+            (&mut *(old as *mut Node), &mut *(new as *mut Node))
+        };
+        copy_vector::<u32>(&n.owners, &mut m.owners);
+        copy_vector::<u8>(&n.target, &mut m.target);
+        m.segs = Vector::EMPTY;
+        // SAFETY: vector of Seg.
+        for (i, s) in unsafe { n.segs.slice::<Seg>() }.iter_mut().enumerate() {
+            let copy = Seg {
+                copies: Vector::EMPTY,
+                ..*s
+            };
+            m.segs.push(copy).ok_or(-ENOMEM)?;
+            // SAFETY: the element just pushed, where its copies stay.
+            let to = &mut unsafe { m.segs.slice::<Seg>() }[i].copies;
+            copy_vector::<(u32, u32)>(&s.copies, to);
+            s.copies.release::<(u32, u32)>();
+        }
+        let private = common::ipc_namespace().is_none() && common::heap_base(old).is_none();
+        let homes = if private {
+            vec![crate::tree::root()]
+        } else {
+            common::members(old)
+        };
+        m.homes = Vector::EMPTY;
+        for root in homes {
+            m.homes.push(root).ok_or(-ENOMEM)?;
+        }
+        m.origin = old;
+        m.crossed = 1;
+        all(new).push(new).ok_or(-ENOMEM)?;
+        let list = all(old);
+        // SAFETY: the nodes vector is of u64.
+        if let Some(i) = unsafe { list.slice::<u64>() }
+            .iter()
+            .position(|&x| x == old)
+        {
+            list.remove::<u64>(i);
+        }
+        n.owners.release::<u32>();
+        n.target.release::<u8>();
+        n.segs.release::<Seg>();
+        n.moved.store(new, Ordering::Release);
+        Ok(())
     }
 
     /// The position of a new open description of the file, where every container that reaches
     /// the file can use it.
     pub fn cursor(&self) -> Arc<Cursor> {
-        Cursor::near(self.no)
+        Cursor::near(self.no())
     }
 
     pub fn new() -> Arc<RamNode> {
@@ -533,13 +688,14 @@ impl RamNode {
     /// and the bus's only once another container has it. The bus lock is one for all
     /// containers, so taking it for the others would make them wait for each other.
     pub fn held_lock(&self) -> (common::Lock, Option<common::BusLock>) {
-        if !common::in_bus(self.no) {
-            return common::lock_at(self.no);
-        }
         let own = common::lock();
+        let no = self.no();
+        if !common::in_bus(no) {
+            return (own, None);
+        }
         // SAFETY: a live node; `crossed` is set with this lock held, or before the other
         // container has the file.
-        let crossed = unsafe { (*(self.no as *const Node)).crossed } != 0;
+        let crossed = unsafe { (*(no as *const Node)).crossed } != 0;
         (own, crossed.then(common::bus_lock))
     }
 
@@ -550,7 +706,7 @@ impl RamNode {
         let local = self.local.lock().expect("RAM file mutex poisoned");
         // SAFETY: a live node, whose segments stay where they are: it was written when made and
         // never grows.
-        let n = unsafe { &mut *(self.no as *mut Node) };
+        let n = unsafe { &mut *(self.no() as *mut Node) };
         // SAFETY: vector of Seg.
         let seg = unsafe { n.segs.slice::<Seg>() }.first().copied();
         match (seg, local.first().and_then(Option::as_ref)) {
@@ -587,7 +743,7 @@ impl RamNode {
     /// Before a descriptor goes to the container of root `root`: that process holds the content
     /// too, which lasts even if the sender ends before it arrives.
     pub fn deliver_to(&self, root: u32) {
-        if !common::in_bus(self.no) {
+        if !common::in_bus(self.no()) {
             return;
         }
         self.with(|n, l| {
@@ -636,7 +792,7 @@ impl RamNode {
         // SAFETY: live node; the caller holds the lock.
         enter(&mut unsafe { &mut *(no as *mut Node) }.owners, self_pid());
         let r = Arc::new(RamNode {
-            no,
+            no: AtomicU64::new(no),
             meta: Meta::from(ino, no + std::mem::offset_of!(Node, attr) as u64),
             local: Mutex::default(),
         });
@@ -646,20 +802,36 @@ impl RamNode {
 
     /// The file at address `no`, which the namespace holds. With the lock held.
     fn open(no: u64) -> Arc<RamNode> {
-        let open = nodes().get(&no).and_then(Weak::upgrade);
+        let no = follow(no);
         // SAFETY: the node is in the namespace.
-        open.unwrap_or_else(|| RamNode::local(no, unsafe { (*(no as *const Node)).ino }))
+        let (ino, origin) = unsafe {
+            let n = &*(no as *const Node);
+            (n.ino, n.origin)
+        };
+        let mut map = nodes();
+        let mut open = map.get(&no).and_then(Weak::upgrade);
+        // Opened before it moved.
+        if open.is_none()
+            && origin != 0
+            && let Some(old) = map.remove(&origin)
+        {
+            open = old.upgrade();
+            map.insert(no, old);
+        }
+        drop(map);
+        open.unwrap_or_else(|| RamNode::local(no, ino))
     }
 
     /// A descriptor on its way to another process (`SCM_RIGHTS`) keeps the file.
     pub fn in_flight(&self) -> u64 {
+        let _t = self.locked();
         self.with(|n, _| n.owners.push(0u32).expect("common memory"));
-        self.no
+        self.no()
     }
 
     /// How many processes have the file open or mapped (`in_flight` does not count).
     pub fn owners_external(no: u64) -> usize {
-        let _t = common::lock_at(no);
+        let (_t, _b, no) = locked_at(no);
         // SAFETY: the node lives while someone keeps it in flight.
         let owners = &unsafe { &*(no as *const Node) }.owners;
         // SAFETY: u32 vector.
@@ -671,7 +843,7 @@ impl RamNode {
 
     /// Opens the file at address `no` without removing what keeps it (`in_flight`).
     pub fn safe(no: u64) -> Arc<RamNode> {
-        let _t = common::lock_at(no);
+        let (_t, _b, no) = locked_at(no);
         // SAFETY: the node lives while someone keeps it in flight.
         enter(&mut unsafe { &mut *(no as *mut Node) }.owners, self_pid());
         RamNode::open(no)
@@ -679,7 +851,7 @@ impl RamNode {
 
     /// Releases what `in_flight` held; the file disappears when nobody has it anymore.
     pub fn release_in_flight(no: u64) {
-        let _t = common::lock_at(no);
+        let (_t, _b, no) = locked_at(no);
         // SAFETY: the node lives while someone keeps it in flight.
         let owners = &mut unsafe { &mut *(no as *mut Node) }.owners;
         // SAFETY: u32 vector.
@@ -694,7 +866,7 @@ impl RamNode {
 
     /// The address of the file, which other processes of the tree can open it by.
     pub fn number(&self) -> u64 {
-        self.no
+        self.no()
     }
 
     /// Whether no other process, nor a descriptor in transit, holds the file.
@@ -705,7 +877,7 @@ impl RamNode {
     /// Whether the file numbered `no`, of inode `ino`, is still held by a live process or a
     /// descriptor in transit.
     pub fn kept_open(no: u64, ino: u64) -> bool {
-        let _t = common::lock_at(no);
+        let (_t, _b, no) = locked_at(no);
         // SAFETY: the nodes vector is of u64.
         if !unsafe { all(no).slice::<u64>() }.contains(&no) {
             return false;
@@ -724,7 +896,8 @@ impl RamNode {
 
     /// The file of a descriptor that arrived.
     pub fn receive(no: u64) -> Arc<RamNode> {
-        let _t = common::lock_at(no);
+        // It may have moved since it was sent to a process of its own container.
+        let (_t, _b, no) = locked_at(no);
         // SAFETY: the node lives while the descriptor in transit is listed among the owners.
         let owners = &mut unsafe { &mut *(no as *mut Node) }.owners;
         enter(owners, self_pid());
@@ -750,17 +923,17 @@ impl RamNode {
 
     /// Runs `f` with the node and this process's segments, under the tree lock.
     fn with<R>(&self, f: impl FnOnce(&mut Node, &mut Vec<Option<Local>>) -> R) -> R {
-        let _t = common::lock_at(self.no);
+        let (_t, _b, no) = self.locked();
         let mut local = self.local.lock().expect("RAM file mutex poisoned");
         // SAFETY: the node lives while this process is listed among the owners.
-        f(unsafe { &mut *(self.no as *mut Node) }, &mut local)
+        f(unsafe { &mut *(no as *mut Node) }, &mut local)
     }
 
     /// One more or one less name (the namespace). With the lock held.
     fn name(&self, more: bool) {
         self.with(|n, _| {
             if more {
-                common::add_growth(self.no, n.len);
+                common::add_growth(self.no(), n.len);
             }
             n.names = if more { n.names + 1 } else { n.names - 1 };
         });
@@ -796,7 +969,7 @@ impl RamNode {
     /// The server's file this is, or 0.
     pub fn remote(&self) -> u64 {
         // SAFETY: a live node; the field is set before the file has a name.
-        unsafe { (*(self.no as *const Node)).remote }
+        unsafe { (*(self.no() as *const Node)).remote }
     }
 
     pub fn define_remote(&self, file: u64) {
@@ -812,14 +985,14 @@ impl RamNode {
 
     /// The same number in every process that maps the file.
     pub fn address(&self) -> u64 {
-        self.no
+        self.no()
     }
 
     /// Whether someone still has this file open or mapped, besides the one asking.
     pub fn held(self: &Arc<Self>) -> bool {
-        let _t = common::lock_at(self.no);
+        let (_t, _b, no) = self.locked();
         // SAFETY: a live node; the owners vector is of u32.
-        let owners = unsafe { &*(self.no as *const Node) }.owners;
+        let owners = unsafe { &*(no as *const Node) }.owners;
         // SAFETY: same.
         let others = unsafe { owners.slice::<u32>() }
             .iter()
@@ -974,7 +1147,7 @@ impl RamNode {
             self.with(|n, _| {
                 n.image = data.as_ptr() as u64;
                 n.len = data.len() as u64;
-                common::add_growth(self.no, n.len);
+                common::add_growth(self.no(), n.len);
             });
         }
     }
@@ -1073,7 +1246,7 @@ impl RamNode {
                     n.segs.remove::<Seg>(n.segs.len() - 1);
                 }
             }
-            common::add_growth(self.no, new_len.saturating_sub(n.len));
+            common::add_growth(self.no(), new_len.saturating_sub(n.len));
             n.len = new_len;
             Ok(())
         })
@@ -1160,19 +1333,22 @@ impl RamNode {
 
 impl Drop for RamNode {
     fn drop(&mut self) {
-        let _t = common::lock_at(self.no);
+        let (_t, _b, no) = self.locked();
+        let was = self.no.load(Ordering::Relaxed);
         let mut map = nodes();
         // Another `RamNode` of the same file may have been born while this one died.
-        if map.get(&self.no).is_some_and(|w| w.strong_count() > 0) {
+        let another = |k| map.get(&k).is_some_and(|w| w.strong_count() > 0);
+        if another(no) || another(was) {
             return;
         }
-        map.remove(&self.no);
+        map.remove(&no);
+        map.remove(&was);
         drop(map);
         // SAFETY: live node: this process is still listed among the owners.
-        leave(&mut unsafe { &mut *(self.no as *mut Node) }.owners, |p| {
+        leave(&mut unsafe { &mut *(no as *mut Node) }.owners, |p| {
             p != self_pid()
         });
-        maybe_delete(self.no);
+        maybe_delete(no);
     }
 }
 

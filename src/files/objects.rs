@@ -184,15 +184,12 @@ impl Object {
         }
     }
 
-    /// For `SCM_RIGHTS`: kind, two data words and the handle, if any.
     /// Whether it can go to a process of another container over `SCM_RIGHTS`.
     pub fn crosses_containers(&self) -> bool {
-        matches!(
-            self.kind,
-            Kind::Process { .. } | Kind::Fifo(_) | Kind::Event { .. } | Kind::Clock { .. }
-        )
+        !matches!(self.kind, Kind::Sound(_))
     }
 
+    /// For `SCM_RIGHTS`: kind, two data words and the handle, if any.
     pub fn export(&self) -> ([u64; 3], Option<HANDLE>) {
         let esp = u64::from(self.without_wait.load(Relaxed)) << 8;
         match &self.kind {

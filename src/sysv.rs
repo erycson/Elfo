@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const SEM_BELL: u64 = 1 << 56;
 const MSG_BELL: u64 = 2 << 56;
 const MQ_BELL: u64 = 3 << 56;
+/// `si_code` of the signal `mq_notify` asked for.
+const SI_MESGQ: i32 = -3;
 
 const IPC_CREAT: u64 = 0o1000;
 const IPC_EXCL: u64 = 0o2000;
@@ -809,22 +811,33 @@ pub fn msgctl(id: u64, cmd: u64, buf: u64) -> i64 {
 }
 
 // ---- POSIX message queues ----
+//
+// The queues are in the bus, as a descriptor of one may go to another container (`SCM_RIGHTS`);
+// the names stay in the IPC namespace's registry.
 
 const NAME_MQ: usize = 256;
 
 #[repr(C)]
 struct Mq {
-    /// Descriptors open in all processes (and in flight via `SCM_RIGHTS`).
-    refs: u32,
+    /// The process of each descriptor open, in any container; 0 = in flight via `SCM_RIGHTS`.
+    owners: common::Vector,
+    /// The roots of the containers that have the name, and the IPC namespace they share (0 = the
+    /// container's own).
+    homes: common::Vector,
+    space: u64,
     /// Nameless: goes away when the last descriptor closes.
     removida: u32,
     maxmsg: u64,
     msgsize: u64,
     /// Message blocks (priority in the type), from highest priority to lowest.
     msgs: common::Vector,
-    /// Whoever requested `mq_notify` (pid 0 = nobody) and the signal (0 = `SIGEV_NONE`).
+    /// Whoever requested `mq_notify` (pid 0 = nobody), its container and the signal
+    /// (0 = `SIGEV_NONE`).
     warn_pid: u32,
+    warn_root: u32,
     warn_signal: u32,
+    /// The signal is due, and the process that asked raises it: it is of another container.
+    fired: u32,
     /// `SIGEV_THREAD`: 1 registered, 2 fired and not yet delivered (the notification is a message of
     /// 32 bytes on a guest netlink socket, as in the kernel).
     warn_thread: u32,
@@ -840,8 +853,73 @@ struct Mq {
 static MQ_LOCAL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 fn mq(a: u64) -> &'static mut Mq {
-    // SAFETY: block allocated in `open`, alive while `refs > 0` or named.
+    // SAFETY: block allocated in `open`, alive while held or named.
     unsafe { &mut *(a as *mut Mq) }
+}
+
+/// The tree's lock and that of the bus, where the queues are.
+fn lock_mq() -> (common::Lock, common::BusLock) {
+    (common::lock(), common::bus_lock())
+}
+
+fn queues() -> &'static mut common::Vector {
+    // SAFETY: field of the bus; access with the lock.
+    unsafe { &mut (*common::bus()).mqueues }
+}
+
+/// The number of the IPC namespace the container shares; 0 for its own.
+fn space() -> u64 {
+    common::ipc_namespace().map_or(0, |n| {
+        n.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+            (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3)
+        })
+    })
+}
+
+/// Removes one entry `pid` of the owners; whether there was one.
+fn disown(m: &mut Mq, pid: u32) -> bool {
+    // SAFETY: the vector is of u32.
+    let i = unsafe { m.owners.slice::<u32>() }
+        .iter()
+        .position(|&p| p == pid);
+    i.inspect(|&i| m.owners.remove::<u32>(i)).is_some()
+}
+
+/// Whether a descriptor of the queue is left, after dropping those of processes that died.
+fn held(m: &mut Mq) -> bool {
+    let mut i = m.owners.len();
+    while i > 0 {
+        i -= 1;
+        // SAFETY: the vector is of u32, `i` within it.
+        let p = unsafe { m.owners.slice::<u32>() }[i];
+        if p != 0 && p != self_pid() && crate::tree::gone(p) {
+            m.owners.remove::<u32>(i);
+        }
+    }
+    m.owners.len() > 0
+}
+
+/// Frees the queues whose containers ended without removing them.
+fn sweep() {
+    // SAFETY: the vector is of queue addresses.
+    for q in unsafe { queues().slice::<u64>() }.to_vec() {
+        let m = mq(q);
+        if !held(m) && (m.removida != 0 || !crate::ram::any_alive(&m.homes)) {
+            delete_mq(q);
+        }
+    }
+}
+
+/// A container that joins an IPC namespace has the names of the queues there too.
+pub fn adopt_queues() {
+    let _t = lock_mq();
+    // SAFETY: the vector is of queue addresses.
+    for &q in unsafe { queues().slice::<u64>() }.iter() {
+        let m = mq(q);
+        if m.space == space() && crate::ram::any_alive(&m.homes) {
+            m.homes.push(crate::tree::root()).expect("common memory");
+        }
+    }
 }
 
 fn name_mq(m: &Mq) -> &[u8] {
@@ -857,10 +935,17 @@ fn delete_mq(a: u64) {
         common::release(b, size_of::<Msg>() + len);
     }
     m.msgs.release::<u64>();
+    m.owners.release::<u32>();
+    m.homes.release::<u32>();
+    let list = queues();
+    // SAFETY: the vector is of queue addresses.
+    if let Some(i) = unsafe { list.slice::<u64>() }.iter().position(|&x| x == a) {
+        list.remove::<u64>(i);
+    }
     common::release(a, size_of::<Mq>());
 }
 
-/// The descriptor of a POSIX queue: the queue lives in common memory.
+/// The descriptor of a POSIX queue: the queue lives in the bus.
 pub struct QueueMq {
     q: u64,
     pub read: bool,
@@ -877,7 +962,7 @@ pub fn mq_open(name: &str, oflag: u64, attr: u64) -> Result<QueueMq, i64> {
     if name.len() >= NAME_MQ {
         return Err(-ENAMETOOLONG);
     }
-    let _t = common::lock();
+    let _t = lock_mq();
     let found = entries().iter().find(|e| {
         e.kind == MQ
             && e.ns == ns()
@@ -905,8 +990,20 @@ pub fn mq_open(name: &str, oflag: u64, attr: u64) -> Result<QueueMq, i64> {
         if entries().len() >= IDS_MAX {
             return Err(-ENOSPC);
         }
-        let q = common::allocate(size_of::<Mq>()).ok_or(-ENOMEM)?;
+        sweep();
+        let q = common::allocate_by(common::bus_base(), size_of::<Mq>()).ok_or(-ENOMEM)?;
         let m = mq(q);
+        m.space = space();
+        let homes = if m.space == 0 {
+            vec![crate::tree::root()]
+        } else {
+            // The containers that share the namespace's memory.
+            common::members(0)
+        };
+        for root in homes {
+            m.homes.push(root).ok_or(-ENOMEM)?;
+        }
+        queues().push(q).ok_or(-ENOMEM)?;
         m.maxmsg = maxmsg;
         m.msgsize = msgsize;
         m.name_len = name.len() as u32;
@@ -931,12 +1028,12 @@ pub fn mq_open(name: &str, oflag: u64, attr: u64) -> Result<QueueMq, i64> {
             _p: 0,
         };
         if r.entries.push(e).is_none() {
-            common::release(q, size_of::<Mq>());
+            delete_mq(q);
             return Err(-ENOMEM);
         }
         q
     };
-    mq(q).refs += 1;
+    mq(q).owners.push(self_pid()).ok_or(-ENOMEM)?;
     MQ_LOCAL.lock().expect("local mqs").push(q);
     let acc = oflag & 3;
     Ok(QueueMq {
@@ -972,6 +1069,7 @@ fn undo_warning(m: &mut Mq) {
     m.warn_pid = 0;
     m.warn_signal = 0;
     m.warn_thread = 0;
+    m.fired = 0;
 }
 
 const NOTIFY_WOKENUP: u8 = 1;
@@ -989,13 +1087,30 @@ fn delivery_cookie(m: &mut Mq) {
 
 /// In this process: delivers the `SIGEV_THREAD` notifications that another process fired.
 pub fn delivery_warnings_mq() {
-    let _t = common::lock();
     let local: Vec<u64> = MQ_LOCAL.lock().expect("queue mutex").clone();
-    for q in local {
-        let m = mq(q);
-        if m.warn_thread == 2 && m.warn_pid == self_pid() {
-            delivery_cookie(m);
+    if local.is_empty() {
+        return;
+    }
+    let mut signals = Vec::new();
+    {
+        let _t = lock_mq();
+        for q in local {
+            let m = mq(q);
+            if m.warn_pid != self_pid() {
+                continue;
+            }
+            if m.warn_thread == 2 {
+                delivery_cookie(m);
+            } else if m.fired != 0 {
+                signals.push(std::mem::take(&mut m.fired));
+                m.warn_pid = 0;
+                m.warn_signal = 0;
+            }
         }
+    }
+    for signal in signals {
+        let info = crate::signals::Info::new(signal, SI_MESGQ, 0);
+        crate::tree::send_signal(self_pid(), info);
     }
 }
 
@@ -1010,8 +1125,13 @@ fn warn(m: &mut Mq) {
             delivery_cookie(m);
         } else {
             m.warn_thread = 2;
-            crate::tree::warn_mq(pid);
+            crate::tree::warn_mq(m.warn_root, pid);
         }
+        return;
+    }
+    if signal != 0 && !crate::tree::exist(pid) {
+        m.fired = signal;
+        crate::tree::warn_mq(m.warn_root, pid);
         return;
     }
     m.warn_pid = 0;
@@ -1024,7 +1144,7 @@ fn warn(m: &mut Mq) {
 impl QueueMq {
     /// (can read, can write) for poll.
     pub fn ready(&self) -> (bool, bool) {
-        let _t = common::lock();
+        let _t = lock_mq();
         let m = mq(self.q);
         (m.msgs.len() > 0, (m.msgs.len() as u64) < m.maxmsg)
     }
@@ -1041,7 +1161,7 @@ impl QueueMq {
             Err(e) => return e,
         };
         {
-            let _t = common::lock();
+            let _t = lock_mq();
             if len > mq(self.q).msgsize {
                 return -EMSGSIZE;
             }
@@ -1058,7 +1178,8 @@ impl QueueMq {
                 first = false;
                 return None;
             }
-            let Some(b) = common::allocate(size_of::<Msg>() + len as usize) else {
+            let Some(b) = common::allocate_by(common::bus_base(), size_of::<Msg>() + len as usize)
+            else {
                 return Some(-ENOMEM);
             };
             // SAFETY: freshly allocated block with room for the header and the text.
@@ -1095,7 +1216,7 @@ impl QueueMq {
             Err(e) => return e,
         };
         {
-            let _t = common::lock();
+            let _t = lock_mq();
             if size < mq(self.q).msgsize {
                 return -EMSGSIZE;
             }
@@ -1126,7 +1247,7 @@ impl QueueMq {
                 Some(len as i64)
             }
         });
-        let _t = common::lock();
+        let _t = lock_mq();
         let m = mq(self.q);
         m.waiting = m.waiting.saturating_sub(1);
         r
@@ -1134,7 +1255,7 @@ impl QueueMq {
 
     /// `mq_notify`: `sev` is the guest's `struct sigevent` (0 cancels the request).
     pub fn notify(&self, sev: u64) -> i64 {
-        let _t = common::lock();
+        let _t = lock_mq();
         let m = mq(self.q);
         if sev == 0 {
             if m.warn_pid == self_pid() {
@@ -1155,7 +1276,7 @@ impl QueueMq {
             2 => 0,
             _ => return -ENOSYS,
         };
-        if m.warn_pid != 0 && crate::tree::pids().contains(&m.warn_pid) {
+        if m.warn_pid != 0 && !crate::tree::gone(m.warn_pid) {
             return -EBUSY;
         }
         m.warn_thread = 0;
@@ -1174,6 +1295,7 @@ impl QueueMq {
             m.warn_fd = signo;
         }
         m.warn_pid = self_pid();
+        m.warn_root = crate::tree::root();
         m.warn_signal = signal;
         0
     }
@@ -1186,7 +1308,7 @@ impl QueueMq {
         without_wait: &std::sync::atomic::AtomicBool,
     ) -> i64 {
         use std::sync::atomic::Ordering::Relaxed;
-        let _t = common::lock();
+        let _t = lock_mq();
         let m = mq(self.q);
         if stale != 0 {
             // SAFETY: the guest's 64-byte struct mq_attr.
@@ -1215,13 +1337,17 @@ impl QueueMq {
 
     /// For `SCM_RIGHTS`: the descriptor in flight holds the queue.
     pub fn in_flight(&self) -> u64 {
-        let _t = common::lock();
-        mq(self.q).refs += 1;
+        let _t = lock_mq();
+        mq(self.q).owners.push(0u32).expect("common memory");
         self.q
     }
 
     /// The descriptor that arrived: takes over the reference that was in flight.
     pub fn arrived(q: u64, read: bool, write: bool) -> QueueMq {
+        let _t = lock_mq();
+        let m = mq(q);
+        m.owners.push(self_pid()).expect("common memory");
+        disown(m, 0);
         MQ_LOCAL.lock().expect("local mqs").push(q);
         QueueMq { q, read, write }
     }
@@ -1229,7 +1355,7 @@ impl QueueMq {
 
 impl Drop for QueueMq {
     fn drop(&mut self) {
-        let _t = common::lock();
+        let _t = lock_mq();
         {
             let mut l = MQ_LOCAL.lock().expect("local mqs");
             if let Some(i) = l.iter().position(|&q| q == self.q) {
@@ -1241,8 +1367,8 @@ impl Drop for QueueMq {
             undo_warning(m);
             m.warn_pid = 0;
         }
-        m.refs = m.refs.saturating_sub(1);
-        if m.refs == 0 && m.removida != 0 {
+        disown(m, self_pid());
+        if !held(m) && m.removida != 0 {
             delete_mq(self.q);
         }
     }
@@ -1250,7 +1376,7 @@ impl Drop for QueueMq {
 
 /// `mq_unlink`: removes the name; the queue goes away when the last descriptor closes.
 pub fn mq_unlink(name: &str) -> i64 {
-    let _t = common::lock();
+    let _t = lock_mq();
     let Some(i) = entries().iter().position(|e| {
         e.kind == MQ
             && e.ns == ns()
@@ -1263,17 +1389,21 @@ pub fn mq_unlink(name: &str) -> i64 {
     reg().entries.remove::<Ent>(i);
     let m = mq(q);
     m.removida = 1;
-    if m.refs == 0 {
+    if !held(m) {
         delete_mq(q);
     }
     0
 }
 
 /// In the parent, right after the fork: the child inherits the open queue descriptors.
-pub fn to_child(_child: u32) {
-    let _t = common::lock();
-    for &q in MQ_LOCAL.lock().expect("local mqs").iter() {
-        mq(q).refs += 1;
+pub fn to_child(child: u32) {
+    let local = MQ_LOCAL.lock().expect("local mqs").clone();
+    if local.is_empty() {
+        return;
+    }
+    let _t = lock_mq();
+    for q in local {
+        mq(q).owners.push(child).expect("common memory");
     }
 }
 

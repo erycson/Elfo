@@ -9,14 +9,15 @@
 //! memory that both see, with a handle for each process: whoever makes one gives it to the
 //! others, and each message is read by one of them.
 
-use super::{Address, SOCK_SEQPACKET, SOCK_STREAM, Socket, lock};
+use super::multihoming::{self, Link};
+use super::{Address, SOCK_SEQPACKET, SOCK_STREAM, Socket, guest_address, lock, port_of};
 use crate::sys::errno::*;
 use std::cell::Cell;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::windows::io::IntoRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -56,6 +57,7 @@ const ABORT: u16 = 4;
 const EOF: u16 = 0x200;
 
 const ASSOC_CHANGE: u16 = 0x8001;
+const PEER_ADDR_CHANGE: u16 = 0x8002;
 const COMM_UP: u16 = 0;
 const SHUTDOWN_COMP: u16 = 3;
 
@@ -119,8 +121,110 @@ pub(super) struct State {
     /// A message not yet read to the end.
     pending: Mutex<Option<Message>>,
     hub: OnceLock<Arc<Hub>>,
-    /// The address `bind` was given.
-    bound: Mutex<Address>,
+    /// The addresses `bind` and `sctp_bindx` were given.
+    bound: Mutex<Vec<Address>>,
+    /// The real ports of a one-to-one connection, this end's and the peer's.
+    ends: Mutex<Option<(u16, u16)>>,
+    /// The association of a one-to-one socket.
+    connection: Mutex<Option<Arc<Connection>>>,
+}
+
+/// A one-to-one association as the thread that watches its addresses sees it.
+pub(super) struct Connection {
+    link: Link,
+    /// The socket, 0 once closed. Held while a message is written.
+    wire: Mutex<ws::SOCKET>,
+}
+
+/// The connections of the process, and the process whose thread watches them.
+static WATCHED: Mutex<Vec<Weak<Connection>>> = Mutex::new(Vec::new());
+static WATCHER: AtomicU32 = AtomicU32::new(0);
+
+/// How often the addresses of the associations are looked at.
+const WATCH: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn watch(connection: &Arc<Connection>) {
+    let mut watched = lock(&WATCHED);
+    watched.retain(|c| c.strong_count() > 0);
+    watched.push(Arc::downgrade(connection));
+    let me = std::process::id();
+    if WATCHER.swap(me, Ordering::SeqCst) == me {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(WATCH);
+            let all: Vec<Arc<Connection>> =
+                lock(&WATCHED).iter().filter_map(Weak::upgrade).collect();
+            for c in all {
+                // A connection a message is being written to waits for the next look.
+                let Ok(wire) = c.wire.try_lock() else {
+                    continue;
+                };
+                for change in c.link.changes() {
+                    let mut message = header(change.len(), 0, NOTIFICATION, 0);
+                    message.extend_from_slice(&change);
+                    send_whole(*wire, &message);
+                }
+            }
+        }
+    });
+}
+
+/// All of `data` to the open socket `s`, or nothing more after an error.
+fn send_whole(s: ws::SOCKET, data: &[u8]) {
+    let mut done = 0;
+    while s != 0 && done < data.len() {
+        let rest = &data[done..];
+        // SAFETY: buffer of the given length.
+        let n = unsafe { ws::send(s, rest.as_ptr(), rest.len() as i32, 0) };
+        if n >= 0 {
+            done += n as usize;
+            continue;
+        }
+        // SAFETY: no preconditions.
+        if unsafe { ws::WSAGetLastError() } != ws::WSAEWOULDBLOCK {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// `struct sctp_paddr_change` from the message of the wire, for a socket of `domain` whose
+/// peer is on `port`.
+fn path_change(wire: &[u8], domain: u16, port: u16, assoc: u32) -> Vec<u8> {
+    let Some(wire) = wire.get(..20) else {
+        return Vec::new();
+    };
+    let octets: [u8; 16] = wire[..16].try_into().expect("16 bytes");
+    let ip = Ipv6Addr::from(octets).to_canonical();
+    let mut n = PEER_ADDR_CHANGE.to_le_bytes().to_vec();
+    n.extend_from_slice(&0u16.to_le_bytes());
+    n.extend_from_slice(&148u32.to_le_bytes());
+    n.extend_from_slice(&storage(&guest_address(domain, ip, port)));
+    // `spc_state` and `spc_error`.
+    n.extend_from_slice(&wire[16..]);
+    n.extend_from_slice(&0u32.to_le_bytes());
+    n.extend_from_slice(&assoc.to_le_bytes());
+    n
+}
+
+/// The `struct sockaddr`s packed one after the other in `value`.
+fn sockaddrs(mut value: &[u8]) -> Result<Vec<&[u8]>, i64> {
+    let mut all = Vec::new();
+    while !value.is_empty() {
+        let length = match value.get(..2) {
+            Some([2, 0]) => 16,
+            Some([10, 0]) => 28,
+            _ => return Err(-EINVAL),
+        };
+        all.push(value.get(..length).ok_or(-EINVAL)?);
+        value = &value[length..];
+    }
+    if all.is_empty() {
+        return Err(-EINVAL);
+    }
+    Ok(all)
 }
 
 impl Drop for State {
@@ -273,6 +377,8 @@ struct Shared {
     listening: AtomicBool,
     /// `sctp_association_event`.
     notify: AtomicBool,
+    /// `sctp_address_event`.
+    addresses: AtomicBool,
     next: AtomicU32,
     sharers: [AtomicU32; SHARERS],
     records: [Record; ASSOCIATIONS],
@@ -324,6 +430,23 @@ struct Association {
     id: u32,
     record: usize,
     peer: Address,
+    link: OnceLock<Link>,
+}
+
+impl Association {
+    fn link(&self) -> &Link {
+        self.link.get_or_init(|| self.socket.new_link(&self.peer))
+    }
+
+    /// The address of the peer that data comes from.
+    fn source(&self, domain: u16) -> Address {
+        guest_address(domain, self.link().active(), peer_port(&self.peer))
+    }
+}
+
+fn peer_port(peer: &[u8]) -> u16 {
+    peer.get(2..4)
+        .map_or(0, |p| u16::from_be_bytes([p[0], p[1]]))
 }
 
 pub struct Hub {
@@ -373,6 +496,7 @@ impl Hub {
                     .iter()
                     .map(|b| b.load(Ordering::SeqCst))
                     .collect(),
+                link: OnceLock::new(),
             }));
         }
     }
@@ -421,7 +545,13 @@ impl Hub {
             id,
             record: i,
             peer,
+            link: OnceLock::new(),
         });
+        multihoming::set_wants(
+            association.socket.ino,
+            self.shared.addresses.load(Ordering::SeqCst),
+        );
+        association.link();
         r.id.store(id, Ordering::SeqCst);
         lock(&self.associations).push(association.clone());
         drop(table);
@@ -538,6 +668,75 @@ impl Socket {
         Ok(me)
     }
 
+    /// The addresses of this end: those bound, or for the wildcard those of the interfaces,
+    /// the loopback's among them.
+    fn own_ips(&self) -> Vec<IpAddr> {
+        let specific: Vec<IpAddr> = lock(&self.sctp.bound)
+            .iter()
+            .filter_map(|b| ip_of(b))
+            .filter(|ip| !ip.is_unspecified())
+            .collect();
+        if !specific.is_empty() {
+            return specific;
+        }
+        let v6 = self.domain == super::AF_INET6;
+        let mut all = vec![IpAddr::from(Ipv4Addr::LOCALHOST)];
+        for nic in crate::ports::nics() {
+            all.extend(nic.v4.map(|c| c.addr));
+            all.extend(nic.v6.filter(|_| v6).map(|c| c.addr));
+        }
+        if v6 {
+            all.push(Ipv6Addr::LOCALHOST.into());
+        }
+        all
+    }
+
+    /// Lists this end's addresses for the peer, under its real ports.
+    pub(super) fn sctp_register(&self, local: u16, remote: u16) {
+        if remote != 0 {
+            *lock(&self.sctp.ends) = Some((local, remote));
+        }
+        // The list holds while the socket is known to be open.
+        self.hold();
+        let wants = self.wants(EVENTS, 2);
+        multihoming::list(self.ino, local, remote, &self.own_ips(), wants);
+    }
+
+    /// What this end of a connection knows of the addresses, with `peer` as the guest knows it.
+    fn new_link(&self, peer: &[u8]) -> Link {
+        let (local, remote) = lock(&self.sctp.ends).unwrap_or_else(|| {
+            let port = |h: Result<Vec<u8>, i64>| h.map_or(0, |h| port_of(&h));
+            (port(self.name_host()), port(self.name_pair_host()))
+        });
+        let ip = ip_of(peer).map_or(Ipv4Addr::UNSPECIFIED.into(), |a| a.to_canonical());
+        Link::new(self.ino, local, remote, ip)
+    }
+
+    /// The association of a connected one-to-one socket, watched from the first call on.
+    pub(super) fn sctp_link(&self) -> Option<Arc<Connection>> {
+        if self.sctp.hub.get().is_some() {
+            return None;
+        }
+        let mut connection = lock(&self.sctp.connection);
+        if connection.is_none() {
+            let peer = self.name_pair().ok()?;
+            let new = Arc::new(Connection {
+                link: self.new_link(&peer),
+                wire: Mutex::new(self.s()),
+            });
+            watch(&new);
+            *connection = Some(new);
+        }
+        connection.clone()
+    }
+
+    /// The socket is about to be closed.
+    pub(super) fn sctp_closing(&self) {
+        if let Some(c) = lock(&self.sctp.connection).as_ref() {
+            *lock(&c.wire) = 0;
+        }
+    }
+
     pub fn sctp_hub(&self) -> Option<&Arc<Hub>> {
         self.sctp.hub.get()
     }
@@ -593,12 +792,15 @@ impl Socket {
         let mut message = header(
             data.len(),
             info.stream,
-            info.flags & !(EOF | ABORT),
+            info.flags & !(EOF | ABORT | NOTIFICATION),
             info.ppid,
         );
         message.extend_from_slice(data);
         let Some(hub) = self.sctp.hub.get() else {
             // Only the start may answer "try again".
+            // Nothing else goes between the parts of a message.
+            let connection = self.sctp_link();
+            let _wire = connection.as_ref().map(|c| lock(&c.wire));
             let first = self.blocking(true, flags, || {
                 self.unfinished_connect()?;
                 self.send_to(&message, None)
@@ -679,6 +881,26 @@ impl Socket {
             .is_some_and(|v| v.get(byte).is_some_and(|&b| b != 0))
     }
 
+    /// The next message of a one-to-one socket; changes of address nobody asked for are
+    /// dropped.
+    fn read_own(&self, flags: u32) -> Result<Option<Message>, i64> {
+        loop {
+            let Some(mut m) = self.read_message(flags)? else {
+                return Ok(None);
+            };
+            m.from = self.name_pair().unwrap_or_default();
+            if m.flags & NOTIFICATION == 0 {
+                return Ok(Some(m));
+            }
+            if self.wants(EVENTS, 2) {
+                // The peer may have seen the networks change before this container did.
+                crate::files::etc::reload();
+                m.data = path_change(&m.data, self.domain, peer_port(&m.from), 0);
+                return Ok(Some(m));
+            }
+        }
+    }
+
     pub(super) fn sctp_recv(
         &self,
         buf: &mut [u8],
@@ -688,19 +910,22 @@ impl Socket {
         let mut pending = lock(&self.sctp.pending);
         let mut message = match pending.take() {
             Some(m) => m,
-            None => {
+            None if self.sctp.hub.get().is_some() => {
                 let Some(mut m) = self.read_message(flags)? else {
                     return Ok((0, 0, Vec::new()));
                 };
-                if self.sctp.hub.get().is_some() {
-                    // Association and peer go before the data.
-                    let length = usize::from(half(&m.data, 4));
-                    m.assoc = word(&m.data, 0);
-                    m.from = m.data[6..6 + length].to_vec();
-                    m.data.drain(..6 + length);
-                } else {
-                    m.from = self.name_pair().unwrap_or_default();
-                }
+                // Association and peer go before the data.
+                let length = usize::from(half(&m.data, 4));
+                m.assoc = word(&m.data, 0);
+                m.from = m.data[6..6 + length].to_vec();
+                m.data.drain(..6 + length);
+                m
+            }
+            None => {
+                self.sctp_link();
+                let Some(m) = self.read_own(flags)? else {
+                    return Ok((0, 0, Vec::new()));
+                };
                 m
             }
         };
@@ -732,27 +957,19 @@ impl Socket {
 
     /// The options of level `IPPROTO_SCTP`.
     pub(super) fn sctp_setsockopt(&self, name: u32, value: &[u8]) -> Result<(), i64> {
-        // A list of addresses, of which the first is used.
-        let first = || {
-            let length = match value.get(..2) {
-                Some([2, 0]) => 16,
-                Some([10, 0]) => 28,
-                _ => return Err(-EINVAL),
-            };
-            value.get(..length).ok_or(-EINVAL)
-        };
         match name {
             // Needs ASCONF, which Linux has off.
             SET_PEER_PRIMARY_ADDR => return Err(-EPERM),
             PRIMARY_ADDR => {
                 let id = value.get(..4).ok_or(-EINVAL)?;
                 let asked = value.get(4..).ok_or(-EINVAL)?;
-                let (peer, _) =
-                    self.ends_of(u32::from_le_bytes(id.try_into().expect("4 bytes")))?;
-                if ip_of(asked) != ip_of(&peer) {
-                    return Err(-EINVAL);
-                }
-                return Ok(());
+                let id = u32::from_le_bytes(id.try_into().expect("4 bytes"));
+                let ip = ip_of(asked).ok_or(-EINVAL)?.to_canonical();
+                return if self.with_link(id, |link, _| link.set_primary(ip))? {
+                    Ok(())
+                } else {
+                    Err(-EINVAL)
+                };
             }
             NODELAY => {
                 let on = u32::from(value.first().is_some_and(|&b| b != 0));
@@ -760,29 +977,33 @@ impl Socket {
                     self.host_option(ws::IPPROTO_TCP, ws::TCP_NODELAY, &on.to_le_bytes())?;
                 }
             }
-            BINDX_ADD => {
-                let bound = self.name().is_ok_and(|a| a.get(2..4) != Some(&[0, 0]));
-                return if bound { Ok(()) } else { self.bind(first()?) };
-            }
-            BINDX_REM => return Ok(()),
-            CONNECTX => return self.connect(first()?),
+            BINDX_ADD | BINDX_REM => return self.bindx(&sockaddrs(value)?, name == BINDX_ADD),
+            CONNECTX => return self.connectx(&sockaddrs(value)?),
             EVENT => {
                 let v = value.get(..7).ok_or(-EINVAL)?;
-                if half(v, 4) == ASSOC_CHANGE {
+                let kind = half(v, 4);
+                if kind == ASSOC_CHANGE || kind == PEER_ADDR_CHANGE {
                     let mut events = lock(&self.stored)
                         .get(&(SOL_SCTP, EVENTS))
                         .cloned()
                         .unwrap_or_default();
-                    events.resize(events.len().max(2), 0);
-                    events[1] = v[6];
+                    events.resize(events.len().max(3), 0);
+                    events[usize::from(kind - ASSOC_CHANGE) + 1] = v[6];
                     return self.sctp_setsockopt(EVENTS, &events);
                 }
                 return Ok(());
             }
             EVENTS => {
+                let on = |at: usize| value.get(at).is_some_and(|&b| b != 0);
                 if let Some(h) = self.sctp.hub.get() {
-                    let on = value.get(1).is_some_and(|&b| b != 0);
-                    h.shared.notify.store(on, Ordering::Relaxed);
+                    h.shared.notify.store(on(1), Ordering::Relaxed);
+                    h.shared.addresses.store(on(2), Ordering::SeqCst);
+                    h.adopt();
+                    for a in lock(&h.associations).iter() {
+                        multihoming::set_wants(a.socket.ino, on(2));
+                    }
+                } else {
+                    multihoming::set_wants(self.ino, on(2));
                 }
             }
             _ => {}
@@ -793,13 +1014,110 @@ impl Socket {
 
     /// `bind` of an SCTP socket, for the local addresses of its associations.
     pub(super) fn sctp_bound(&self, end: &[u8]) {
-        *lock(&self.sctp.bound) = end.to_vec();
+        *lock(&self.sctp.bound) = vec![end.to_vec()];
     }
 
-    /// An accepted socket has what its listener was bound to.
+    /// An accepted socket has what its listener was bound to and subscribed to.
     pub(super) fn sctp_inherit(&self, listener: &Self) {
         let bound = lock(&listener.sctp.bound).clone();
         *lock(&self.sctp.bound) = bound;
+        let events = lock(&listener.stored).get(&(SOL_SCTP, EVENTS)).cloned();
+        if let Some(events) = events {
+            lock(&self.stored).insert((SOL_SCTP, EVENTS), events);
+        }
+        let port = |h: Result<Vec<u8>, i64>| h.map_or(0, |h| port_of(&h));
+        self.sctp_register(port(self.name_host()), port(self.name_pair_host()));
+        self.sctp_link();
+    }
+
+    /// `sctp_bindx`: adds addresses to those the endpoint is bound to, or removes some.
+    fn bindx(&self, addresses: &[&[u8]], add: bool) -> Result<(), i64> {
+        let endpoint = self.sctp_listener().unwrap_or(self);
+        let port = peer_port(&endpoint.name()?);
+        let ip = |a: &[u8]| ip_of(a).map(|ip| ip.to_canonical());
+        if port == 0 {
+            if !add {
+                return Err(-EINVAL);
+            }
+            // The other containers reach an address of an interface, not the loopback.
+            let first = addresses
+                .iter()
+                .find(|a| ip(a).is_some_and(|ip| !ip.is_loopback()))
+                .unwrap_or(&addresses[0]);
+            self.bind(first)?;
+        } else if addresses.iter().any(|a| ![0, port].contains(&peer_port(a))) {
+            return Err(-EINVAL);
+        }
+        {
+            let mut bound = lock(&endpoint.sctp.bound);
+            if port == 0 {
+                bound.clear();
+            } else if bound
+                .iter()
+                .any(|b| ip(b).is_none_or(|ip| ip.is_unspecified()))
+            {
+                return Err(-EINVAL);
+            }
+            let has = |bound: &[Address], a: &[u8]| bound.iter().any(|b| ip(b) == ip(a));
+            if add {
+                for a in addresses {
+                    if !has(&bound, a) {
+                        bound.push(a.to_vec());
+                    }
+                }
+            } else {
+                let mut left = bound.clone();
+                for a in addresses {
+                    // The last one stays, whatever is asked to go.
+                    if left.len() == 1 {
+                        return Err(-EBUSY);
+                    }
+                    let at = left.iter().position(|b| ip(b) == ip(a));
+                    left.remove(at.ok_or(-EADDRNOTAVAIL)?);
+                }
+                *bound = left;
+            }
+        }
+        if endpoint.listening.load(Ordering::Relaxed) {
+            endpoint.sctp_register(port_of(&endpoint.name_host()?), 0);
+        }
+        Ok(())
+    }
+
+    /// `sctp_connectx`: the first address that answers is the peer's.
+    fn connectx(&self, addresses: &[&[u8]]) -> Result<(), i64> {
+        let mut refused = -EINVAL;
+        for a in addresses {
+            match self.connect(a) {
+                Err(e) if e == -ENETUNREACH || e == -EHOSTUNREACH => refused = e,
+                done => return done,
+            }
+        }
+        Err(refused)
+    }
+
+    /// What `of` finds in the association `id` (the only one of a one-to-one socket), with
+    /// the peer as the guest knows it.
+    fn with_link<T>(&self, id: u32, of: impl FnOnce(&Link, &[u8]) -> T) -> Result<T, i64> {
+        let Some(hub) = self.sctp.hub.get() else {
+            let peer = self.name_pair().map_err(|_| -EINVAL)?;
+            let connection = self.sctp_link().ok_or(-EINVAL)?;
+            return Ok(of(&connection.link, &peer));
+        };
+        hub.adopt();
+        let found = lock(&hub.associations)
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+            .ok_or(-EINVAL)?;
+        Ok(of(found.link(), &found.peer))
+    }
+
+    /// The primary address of the peer.
+    fn primary_of(&self, id: u32) -> Result<Address, i64> {
+        self.with_link(id, |link, peer| {
+            guest_address(self.domain, link.primary(), peer_port(peer))
+        })
     }
 
     /// The peer and the local end of an association: the one of a one-to-one socket, or the
@@ -818,69 +1136,26 @@ impl Socket {
         Ok((found.peer.clone(), found.socket.name()?))
     }
 
-    /// The local addresses, of an association (`peer`) or of the endpoint: the one bound, or
-    /// for the wildcard those of the interfaces.
-    fn local_addresses(&self, peer: Option<&[u8]>) -> Result<Vec<Address>, i64> {
-        let listener = self.sctp_listener();
-        let endpoint = listener.map_or(self, |l| l);
-        let name = endpoint.name()?;
-        let port = [name[2], name[3]];
-        let bound = lock(&endpoint.sctp.bound).clone();
-        let specific = bound
-            .get(2..)
-            .and_then(|_| ip_of(&bound))
-            .filter(|ip| !ip.is_unspecified());
-        let v6 = endpoint.domain == super::AF_INET6;
-        let address = |ip: IpAddr| -> Address {
-            let ip = match ip {
-                IpAddr::V4(a) if v6 => IpAddr::V6(a.to_ipv6_mapped()),
-                other => other,
-            };
-            let mut a = vec![0u8; if v6 { 28 } else { 16 }];
-            a[..2].copy_from_slice(&endpoint.domain.to_le_bytes());
-            a[2..4].copy_from_slice(&port);
-            match ip {
-                IpAddr::V4(ip) => a[4..8].copy_from_slice(&ip.octets()),
-                IpAddr::V6(ip) => a[8..24].copy_from_slice(&ip.octets()),
-            }
-            a
-        };
-        if let Some(ip) = specific {
-            return Ok(vec![address(ip)]);
-        }
-        let mut all = Vec::new();
-        // A peer on the loopback is reached from every address, the loopback's too.
-        let loopback = peer.is_none()
-            || peer.and_then(ip_of).is_some_and(|ip| match ip {
-                IpAddr::V6(a) => a
-                    .to_ipv4_mapped()
-                    .map_or(a.is_loopback(), |a| a.is_loopback()),
-                IpAddr::V4(a) => a.is_loopback(),
-            });
-        if loopback {
-            all.push(address(Ipv4Addr::LOCALHOST.into()));
-        }
-        for nic in crate::ports::nics() {
-            if let Some(c) = nic.v4 {
-                all.push(address(c.addr));
-            }
-            if v6 && let Some(c) = nic.v6 {
-                all.push(address(c.addr));
-            }
-        }
-        if v6 && loopback {
-            all.push(address(Ipv6Addr::LOCALHOST.into()));
-        }
-        Ok(all)
+    /// The local addresses of an association or of the endpoint.
+    fn local_addresses(&self) -> Result<Vec<Address>, i64> {
+        let endpoint = self.sctp_listener().unwrap_or(self);
+        let port = peer_port(&endpoint.name()?);
+        Ok(endpoint
+            .own_ips()
+            .into_iter()
+            .map(|ip| guest_address(endpoint.domain, ip, port))
+            .collect())
     }
 
     /// `struct sctp_paddrinfo` of the peer of association `id`.
     fn peer_information(&self, id: u32, peer: &[u8]) -> Vec<u8> {
+        // SCTP_ACTIVE or SCTP_INACTIVE.
+        let up = ip_of(peer).is_some_and(|ip| multihoming::reached(ip.to_canonical()));
         let mut v = id.to_le_bytes().to_vec();
         v.extend_from_slice(&storage(peer));
-        // SCTP_ACTIVE, the initial congestion window, no round trip measured, the initial
+        // The state, the initial congestion window, no round trip measured, the initial
         // retransmission timeout of Linux and the MTU.
-        for field in [2, 4380, 0, 3000, self.path_mtu()] {
+        for field in [if up { 2 } else { 0 }, 4380, 0, 3000, self.path_mtu()] {
             v.extend_from_slice(&u32::to_le_bytes(field));
         }
         v
@@ -904,12 +1179,18 @@ impl Socket {
         match name {
             GET_PEER_ADDRS | GET_LOCAL_ADDRS => {
                 let list = if name == GET_PEER_ADDRS {
-                    vec![self.ends_of(id)?.0]
-                } else if id == 0 && (self.sctp.hub.get().is_some() || self.name_pair().is_err()) {
-                    self.local_addresses(None)?
+                    self.with_link(id, |link, peer| {
+                        let port = peer_port(peer);
+                        link.peer
+                            .iter()
+                            .map(|&ip| guest_address(self.domain, ip, port))
+                            .collect()
+                    })?
                 } else {
-                    let (peer, _) = self.ends_of(id)?;
-                    self.local_addresses(Some(&peer))?
+                    if id != 0 || self.sctp.hub.get().is_none() && self.name_pair().is_ok() {
+                        self.ends_of(id)?;
+                    }
+                    self.local_addresses()?
                 };
                 let mut v = id.to_le_bytes().to_vec();
                 v.extend_from_slice(&(list.len() as u32).to_le_bytes());
@@ -922,21 +1203,23 @@ impl Socket {
                 Ok(v)
             }
             PRIMARY_ADDR => {
-                let (peer, _) = self.ends_of(id)?;
+                let peer = self.primary_of(id)?;
                 let mut v = id.to_le_bytes().to_vec();
                 v.extend_from_slice(&storage(&peer));
                 Ok(v)
             }
             GET_PEER_ADDR_INFO => {
-                let (peer, _) = self.ends_of(id)?;
                 let asked = input.get(4..).ok_or(-EINVAL)?;
-                if ip_of(asked) != ip_of(&peer) || asked.get(2..4) != peer.get(2..4) {
-                    return Err(-EINVAL);
-                }
-                Ok(self.peer_information(id, &peer))
+                let ip = ip_of(asked).ok_or(-EINVAL)?.to_canonical();
+                let peer = self.with_link(id, |link, peer| {
+                    let port = peer_port(peer);
+                    (link.peer.contains(&ip) && peer_port(asked) == port)
+                        .then(|| guest_address(self.domain, ip, port))
+                })?;
+                Ok(self.peer_information(id, &peer.ok_or(-EINVAL)?))
             }
             STATUS => {
-                let (peer, _) = self.ends_of(id)?;
+                let peer = self.primary_of(id)?;
                 // `sinit_num_ostreams`, if the guest asked for a number of them.
                 let streams = lock(&self.stored)
                     .get(&(SOL_SCTP, INITMSG))
@@ -1000,13 +1283,17 @@ fn ip_of(address: &[u8]) -> Option<IpAddr> {
 /// The association with the peer at `end`, made now if there is none.
 fn associate(hub: &Hub, end: &[u8]) -> Result<Arc<Association>, i64> {
     let wanted = named(end);
-    if let Some(a) = lock(&hub.associations)
-        .iter()
-        .find(|a| named(&a.peer) == wanted)
-    {
+    let ip = ip_of(end).map(|ip| ip.to_canonical());
+    if let Some(a) = lock(&hub.associations).iter().find(|a| {
+        named(&a.peer) == wanted
+            || peer_port(&a.peer) == peer_port(end)
+                && ip.is_some_and(|ip| a.link().peer.contains(&ip))
+    }) {
         return Ok(a.clone());
     }
     let socket = Socket::new(hub.listener.domain, SOCK_STREAM, IPPROTO_SCTP)?;
+    let bound = lock(&hub.listener.sctp.bound).clone();
+    *lock(&socket.sctp.bound) = bound;
     socket.connect(end)?;
     hub.record(socket, end.to_vec())
 }
@@ -1014,8 +1301,9 @@ fn associate(hub: &Hub, end: &[u8]) -> Result<Arc<Association>, i64> {
 /// Puts a message of an association in the connection the guest reads.
 fn deliver(hub: &Hub, a: &Association, stream: u16, flags: u16, ppid: u32, data: &[u8]) {
     let mut inside = a.id.to_le_bytes().to_vec();
-    inside.extend_from_slice(&(a.peer.len() as u16).to_le_bytes());
-    inside.extend_from_slice(&a.peer);
+    let from = a.source(hub.listener.domain);
+    inside.extend_from_slice(&(from.len() as u16).to_le_bytes());
+    inside.extend_from_slice(&from);
     inside.extend_from_slice(data);
     let mut message = header(inside.len(), stream, flags, ppid);
     message.extend_from_slice(&inside);
@@ -1057,13 +1345,37 @@ fn read(hub: &Hub, a: &Association) {
         return;
     }
     match a.socket.read_message(0) {
-        Ok(Some(m)) => deliver(hub, a, m.stream, m.flags, m.ppid, &m.data),
+        Ok(Some(m)) if m.flags & NOTIFICATION == 0 => {
+            deliver(hub, a, m.stream, m.flags, m.ppid, &m.data);
+        }
+        Ok(Some(m)) => {
+            if hub.shared.addresses.load(Ordering::SeqCst) {
+                crate::files::etc::reload();
+                let port = peer_port(&a.peer);
+                let n = path_change(&m.data, hub.listener.domain, port, a.id);
+                deliver(hub, a, 0, NOTIFICATION, 0, &n);
+            }
+        }
         Err(e) if e == -EAGAIN => {}
         _ => {
             if hub.forget(a) {
                 notify(hub, a, SHUTDOWN_COMP);
             }
         }
+    }
+}
+
+/// Tells the peer of `a` which addresses of this end it lost or has again.
+fn tell(hub: &Hub, a: &Association) {
+    let changes = a.link().changes();
+    if changes.is_empty() {
+        return;
+    }
+    let _writing = hub.shared.records[a.record].writing.lock();
+    for change in changes {
+        let mut message = header(change.len(), 0, NOTIFICATION, 0);
+        message.extend_from_slice(&change);
+        send_whole(a.socket.s(), &message);
     }
 }
 
@@ -1078,9 +1390,16 @@ fn accept(hub: &Hub) {
 
 /// Accepts and reads for this process while its socket is open.
 fn pump(hub: &Arc<Hub>) {
+    let mut looked = std::time::Instant::now();
     while !hub.closed.load(Ordering::Relaxed) {
         hub.adopt();
         let associations = lock(&hub.associations).clone();
+        if looked.elapsed() >= WATCH {
+            looked = std::time::Instant::now();
+            for a in &associations {
+                tell(hub, a);
+            }
+        }
         let mut watched: Vec<ws::WSAPOLLFD> = associations
             .iter()
             .map(|a| a.socket.s())

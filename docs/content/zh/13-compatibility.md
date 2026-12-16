@@ -29,9 +29,10 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 - 内存加 swap 会计入有内容的页面和每次 `read` 写入的数据。程序用自身指令清零的页面（对新内存做 `memset`），如果在 loader 查看之前就被 Windows 换出，会被系统直接回收，因而不计入。
 - 构建缓存采用 BuildKit 的格式（registry、local、inline、S3、Azure Blob、GitHub Actions）。基于只有 Elfo 拥有的基础镜像（本地构建且未推送）的步骤，其缓存只有 Elfo 能使用。
 - `macvlan` 和 `ipvlan` 网络无法到达物理网络：独立的 MAC 或在网卡上增加地址需要驱动程序或管理员权限。
-- SCTP 不支持多宿主，因此对端只显示一个地址，Windows 程序也无法访问 SCTP 端口。
+- Windows 程序无法访问 SCTP 端口。
 - 带 `sec=krb5` 的 NFS 卷会被拒绝。
-- 容器私有的内存文件系统（`tmpfs`、`/dev/shm`）中的文件无法通过 `SCM_RIGHTS` 传给另一个容器。
+- NFS 卷中的文件和声音设备无法通过 `SCM_RIGHTS` 传给另一个容器。
 - [CDI hook](08-containers.md#cdi-hook)：Linux hook 在容器内而不是宿主机上运行，Windows hook 操作 rootfs 的副本，`poststop` 看不到 rootfs。
+- 通过 `SCM_RIGHTS` 接收的 epoll 是发送方 epoll 的副本：一方之后的 `epoll_ctl` 对另一方不可见，并且副本在关闭之前会一直保持它监视的文件处于打开状态。
 - 基于 `libcudart` 的 CUDA 程序（包括 PyTorch）需要 glibc 镜像和安装了 WSL 的宿主机。
 - 当父进程已经使用过显卡时，`fork` 之后执行的程序无法通过 Vulkan 和 OpenGL 使用显卡（OpenGL 改在 CPU 上运行）：Windows 驱动无法在复制后存活。没有 glibc 的镜像或没有 WSL 的宿主机上的 CUDA 也是如此。

@@ -29,9 +29,10 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 - Memory plus swap counts the pages with content and the data of every `read`. A page a program fills with zeros by its own instructions (`memset` on new memory) is given back by Windows if it pages it out before the loader looks, and is then not counted.
 - The build cache is BuildKit's (registry, local, inline, S3, Azure Blob, GitHub Actions). The steps on a base image that only Elfo has (built and not pushed) are cached for Elfo alone.
 - `macvlan` and `ipvlan` networks do not reach the physical network: a separate MAC or a new address on the card needs a driver or administrator rights.
-- SCTP has no multihoming, so a peer shows one address, and Windows programs cannot reach an SCTP port.
+- Windows programs cannot reach an SCTP port.
 - NFS volumes with `sec=krb5` are refused.
-- A file of a container's private in-memory file system (`tmpfs`, `/dev/shm`) cannot be passed to another container over `SCM_RIGHTS`.
+- A file of an NFS volume, or a sound device, cannot be passed to another container over `SCM_RIGHTS`.
 - [CDI hooks](08-containers.md#cdi-hooks): a Linux hook runs inside the container instead of on the host, a Windows one works on a copy of the rootfs, and `poststop` sees no rootfs.
+- An epoll received over `SCM_RIGHTS` is a copy of the sender's: a later `epoll_ctl` on one side is not seen by the other, and it keeps the files it watches open until it is closed.
 - CUDA programs built on `libcudart`, PyTorch included, need a glibc image and a host with WSL.
 - Vulkan and OpenGL do not reach the card in a program executed after `fork` when the parent had already used it (OpenGL runs on the CPU): the Windows driver does not survive the copy. The same holds for CUDA in images without glibc or on hosts without WSL.

@@ -69,6 +69,8 @@ pub struct Bus {
     /// The mode and owner the guests gave to files on disk (see `files::permissions`).
     pub permissions: u64,
     pub listeners: Vector,
+    /// The POSIX message queues (their addresses), which containers may pass to each other.
+    pub mqueues: Vector,
     /// The addresses of the `tmpfs` volumes' heaps: a [`Vector`] of [`Slot`].
     slots: Vector,
     /// inotify watches on what other containers may see, so that they know to report changes.
@@ -618,6 +620,18 @@ pub fn join() -> bool {
     let members = unsafe { &mut (*head()).members };
     join_members(members);
     true
+}
+
+/// The roots of the containers that share the heap of `addr`.
+pub fn members(addr: u64) -> Vec<u32> {
+    let _t = lock();
+    // SAFETY: the vector is of u32, with the lock held.
+    unsafe {
+        (*(heap_of(addr).base as *mut Head))
+            .members
+            .slice::<u32>()
+            .to_vec()
+    }
 }
 
 /// Whether the container of root `root` maps the `tmpfs` volume that holds `addr`.

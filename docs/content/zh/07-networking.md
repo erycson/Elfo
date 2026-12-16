@@ -93,6 +93,6 @@ networks:
 
 ## 限制
 
-- SCTP（一对一和一对多套接字，保留消息边界、流和载荷协议，可与 fork 出的进程共享）可在进程和容器之间使用。`sctp_getpaddrs`、`sctp_getladdrs`、`SCTP_STATUS` 和对端地址选项的结果与 Linux 一致，但每个关联只有一条路径：不支持多宿主，因此对端只有一个地址。
+- SCTP（一对一和一对多套接字，保留消息边界、流和载荷协议，可与 fork 出的进程共享）可在进程和容器之间使用。`sctp_getpaddrs`、`sctp_getladdrs`、`SCTP_STATUS` 和对端地址选项的结果与 Linux 一致，位于多个网络的两端之间的关联，每个地址对应一条路径：通过心跳监视各路径，某条丢失时数据改走另一条；`sctp_bindx`、`sctp_connectx` 和地址变更通知均可用。
 - `macvlan` 和 `ipvlan` 容器只能被本机的容器访问：要让它们出现在物理网络上，需要在 Windows 中安装网络适配器驱动。
 - 使用 `network_mode: host` 时，`netlink` 和 `/proc/net` 显示宿主机的适配器；Windows 自身的套接字不带所属进程和队列。其他进程的 `/proc/<pid>/fd` 只列出它的套接字。Windows 不会给出等待接受的连接数，因此有连接等待的监听套接字显示 1。

@@ -4,6 +4,7 @@
 use super::common::{self, Vector};
 use std::convert::Infallible;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 #[repr(C)]
@@ -11,15 +12,30 @@ struct Position {
     pos: u64,
     /// pids that have the description open.
     owners: Vector,
+    /// Where it moved to in the bus, with its file; 0 = it is here.
+    moved: AtomicU64,
 }
 
-pub struct Cursor(u64);
+/// The address of the position, or of what it left behind.
+pub struct Cursor(AtomicU64);
 
 static OPEN: Mutex<Vec<Weak<Cursor>>> = Mutex::new(Vec::new());
 
 fn position<'a>(p: u64) -> &'a mut Position {
     // SAFETY: block from `Cursor::new`, alive while there is an owner; access with the lock held.
     unsafe { &mut *(p as *mut Position) }
+}
+
+/// Where the position at `p` is now.
+fn follow(p: u64) -> u64 {
+    // SAFETY: a position or what one left behind, which is never freed.
+    let moved = unsafe { &(*(p as *const Position)).moved }.load(Ordering::Acquire);
+    if moved == 0 {
+        return p;
+    }
+    // Maps the bus if this process has not.
+    common::in_bus(moved);
+    moved
 }
 
 /// The position, with the tree lock.
@@ -58,29 +74,59 @@ impl Cursor {
         let _t = common::lock_at(near);
         let p = common::allocate_by(near, size_of::<Position>()).expect("common memory");
         enter(&mut position(p).owners, std::process::id());
-        let c = Arc::new(Cursor(p));
+        let c = Arc::new(Cursor(AtomicU64::new(p)));
         let mut a = OPEN.lock().expect("cursors mutex poisoned");
         a.retain(|w| w.strong_count() > 0);
         a.push(Arc::downgrade(&c));
         c
     }
 
+    /// The locks that guard the position where it is now, and its address.
+    fn locked(&self) -> (common::Lock, Option<common::BusLock>, u64) {
+        let own = common::lock();
+        let p = follow(self.0.load(Ordering::Relaxed));
+        (own, common::in_bus(p).then(common::bus_lock), p)
+    }
+
+    /// Moves the position to the bus if the container of root `root` does not reach it, as its
+    /// file did.
+    pub fn migrate_for(&self, root: u32) {
+        let _t = common::lock();
+        let _b = common::bus_lock();
+        let old = follow(self.0.load(Ordering::Relaxed));
+        if common::in_bus(old) || common::volume_of(old, root) {
+            return;
+        }
+        let new =
+            common::allocate_by(common::bus_base(), size_of::<Position>()).expect("common memory");
+        let (from, to) = (position(old), position(new));
+        to.pos = from.pos;
+        // SAFETY: u32 vector.
+        for &pid in unsafe { from.owners.slice::<u32>() }.iter() {
+            to.owners.push(pid).expect("common memory");
+        }
+        from.owners.release::<u32>();
+        from.moved.store(new, Ordering::Release);
+    }
+
     /// A description on its way to another process (`SCM_RIGHTS`): counts as an owner.
     pub fn in_flight(&self) -> u64 {
-        let _t = common::lock_at(self.0);
-        position(self.0).owners.push(0u32).expect("common memory");
-        self.0
+        let (_t, _b, p) = self.locked();
+        position(p).owners.push(0u32).expect("common memory");
+        p
     }
 
     pub fn receive(p: u64) -> Arc<Cursor> {
         let _t = common::lock_at(p);
+        let p = follow(p);
+        let _b = common::in_bus(p).then(common::bus_lock);
         let d = &mut position(p).owners;
         // SAFETY: u32 vector.
         if let Some(i) = unsafe { d.slice::<u32>() }.iter().position(|&x| x == 0) {
             d.remove::<u32>(i);
         }
         enter(d, std::process::id());
-        let c = Arc::new(Cursor(p));
+        let c = Arc::new(Cursor(AtomicU64::new(p)));
         OPEN.lock()
             .expect("cursors mutex poisoned")
             .push(Arc::downgrade(&c));
@@ -88,17 +134,15 @@ impl Cursor {
     }
 
     pub fn lock(&self) -> Result<Keep, Infallible> {
-        Ok(Keep {
-            _t: common::lock_at(self.0),
-            p: self.0,
-        })
+        let (own, bus, p) = self.locked();
+        Ok(Keep { _t: (own, bus), p })
     }
 }
 
 impl Drop for Cursor {
     fn drop(&mut self) {
-        let _t = common::lock_at(self.0);
-        let d = &mut position(self.0).owners;
+        let (_t, _b, p) = self.locked();
+        let d = &mut position(p).owners;
         let self_pid = std::process::id();
         // SAFETY: u32 vector.
         if let Some(i) = unsafe { d.slice::<u32>() }
@@ -110,7 +154,7 @@ impl Drop for Cursor {
         // Leftovers from dead processes only cost these bytes until the tree ends.
         if d.len() == 0 {
             d.release::<u32>();
-            common::release(self.0, size_of::<Position>());
+            common::release(p, size_of::<Position>());
         }
     }
 }
@@ -124,6 +168,7 @@ pub fn to_child(child: u32) {
         .filter_map(Weak::upgrade)
         .collect();
     for c in &open {
-        enter(&mut position(c.0).owners, child);
+        let (_t, _b, p) = c.locked();
+        enter(&mut position(p).owners, child);
     }
 }

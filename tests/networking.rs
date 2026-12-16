@@ -269,6 +269,96 @@ fn sctp_sockets() {
             + &described("server", "client")
             + "done\n"
     );
+    // `sctp_bindx` and `sctp_connectx` with several addresses; the last cannot be removed.
+    assert_eq!(
+        run(&["bindx"]),
+        "add two: done\n\
+         bound 2: 127.0.0.1:server 127.0.0.2:server length=40\n\
+         peer 2: 127.0.0.1:server 127.0.0.2:server length=40\n\
+         primary: done\n\
+         primary is 127.0.0.2\n\
+         over two\n\
+         remove one: done\n\
+         bound 1: 127.0.0.1:server length=24\n\
+         remove the last: Resource busy\n\
+         remove it again: Resource busy\n\
+         done\n"
+    );
+}
+
+/// An association between endpoints with two addresses each moves to the other network when one
+/// is disconnected, and takes the first back when it returns.
+#[test]
+fn sctp_multihoming() {
+    let home = folder("home-paths");
+    if !image(&home, "paths") {
+        return;
+    }
+    for (name, subnet) in [("one", "10.41.0.0/24"), ("two", "10.42.0.0/24")] {
+        ok(&home, &["network", "create", "--subnet", subnet, name]);
+    }
+    let _cleanup = Cleanup(&home, &["cli", "srv"]);
+    let both = |name: &str, last: &str, command: &[&str]| {
+        let ip = format!("10.41.0.{last}");
+        let mut create = vec![
+            "create",
+            "--name",
+            name,
+            "--network",
+            "one",
+            "--ip",
+            &ip,
+            "na",
+        ];
+        create.extend_from_slice(command);
+        ok(&home, &create);
+        let ip = format!("10.42.0.{last}");
+        ok(&home, &["network", "connect", "--ip", &ip, "two", name]);
+        ok(&home, &["start", name]);
+    };
+    both("srv", "10", &["sctp", "serve-both"]);
+    wait_log(&home, "srv", "listening");
+    both(
+        "cli",
+        "20",
+        &[
+            "sctp",
+            "call-both",
+            "10.41.0.10",
+            "10.41.0.10",
+            "10.42.0.10",
+        ],
+    );
+    wait_log(&home, "cli", "ready");
+    ok(&home, &["network", "disconnect", "one", "cli"]);
+    wait_log(&home, "cli", "lost\n");
+    ok(
+        &home,
+        &["network", "connect", "--ip", "10.41.0.20", "one", "cli"],
+    );
+    assert_eq!(
+        ok(&home, &["wait", "cli"]).trim(),
+        "0",
+        "{}",
+        ok(&home, &["logs", "cli"])
+    );
+    let log = ok(&home, &["logs", "cli"]);
+    let said: Vec<&str> = log.lines().collect();
+    // Both addresses of the server, and both of its own.
+    for line in &said[..2] {
+        assert!(
+            line.contains("10.41.0.") && line.contains("10.42.0."),
+            "{log}"
+        );
+    }
+    for expected in [
+        "client: 10.41.0.10 is unreachable",
+        "client got 'two too'",
+        "client got 'three too'",
+        "paths 2 2",
+    ] {
+        assert!(log.contains(expected), "no {expected:?} in {log}");
+    }
 }
 
 #[test]

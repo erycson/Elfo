@@ -4,11 +4,14 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <mqueue.h>
 #include <poll.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
@@ -16,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(x) \
@@ -80,6 +84,178 @@ static int receive_fd(int s) {
     return fd;
 }
 
+// A file of memory of the other container: writes in it, which the other sees.
+static void take(int s) {
+    char b[64] = {0};
+    int fd = receive_fd(s);
+    CHECK(fd);
+    CHECK(read(fd, b, 6));
+    struct stat st;
+    CHECK(fstat(fd, &st));
+    printf("%s, mode %o, size %ld\n", b, st.st_mode & 0777, (long)st.st_size);
+    // The position is shared: this goes on from where the read stopped.
+    CHECK(write(fd, "and theirs", 10));
+    char *map = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK((long)map);
+    map[0] = 'M';
+    // Past the first segment, which the sender never saw.
+    CHECK(ftruncate(fd, 9 << 20));
+    CHECK(pwrite(fd, "far", 3, 8 << 20));
+    CHECK(fchmod(fd, 0640));
+    close(fd);
+    CHECK(write(s, "done", 4));
+}
+
+// A file of memory that only this container reaches: `dir` is /dev/shm or a tmpfs.
+static void give(int s, const char *dir) {
+    char path[64], b[64] = {0};
+    snprintf(path, sizeof path, "%s/passed", dir);
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd);
+    CHECK(write(fd, "mine, ", 6));
+    CHECK(lseek(fd, 0, SEEK_SET));
+    char *map = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK((long)map);
+    // A process born before the file is passed follows it too.
+    int go[2];
+    CHECK(pipe(go));
+    pid_t child = fork();
+    CHECK(child);
+    if (child == 0) {
+        CHECK(read(go[0], b, 1));
+        int again = open(path, O_RDONLY);
+        CHECK(again);
+        CHECK(read(again, b, sizeof b - 1));
+        printf("child reads %s\n", b);
+        memset(b, 0, sizeof b);
+        CHECK(pread(fd, b, 3, 8 << 20));
+        printf("child reads %s\n", b);
+        exit(0);
+    }
+    send_fd(s, fd);
+    CHECK(read(s, b, 4));
+    struct stat st, by_name;
+    CHECK(fstat(fd, &st));
+    CHECK(stat(path, &by_name));
+    printf("%s: %s, mode %o, size %ld %ld, position %ld\n", dir, map, by_name.st_mode & 0777,
+           (long)st.st_size, (long)by_name.st_size, (long)lseek(fd, 0, SEEK_CUR));
+    CHECK(write(go[1], "g", 1));
+    int status;
+    CHECK(waitpid(child, &status, 0));
+    CHECK(unlink(path));
+    memset(b, 0, sizeof b);
+    CHECK(pread(fd, b, 3, 8 << 20));
+    printf("unlinked %s, %s\n", b, access(path, F_OK) ? "gone" : "there");
+    close(go[0]);
+    close(go[1]);
+    close(fd);
+}
+
+// A message queue of the other container: the reply raises the signal it asked for.
+static void take_queue(int s) {
+    char b[32] = {0};
+    int q = receive_fd(s);
+    CHECK(q);
+    unsigned prio = 0;
+    CHECK(mq_receive(q, b, sizeof b, &prio));
+    printf("queue %s, priority %u\n", b, prio);
+    // The reply waits until the other side asked to be told of it.
+    CHECK(write(s, "go", 2));
+    CHECK(read(s, b, 2));
+    CHECK(mq_send(q, "from the server", 16, 2));
+    CHECK(mq_close(q));
+}
+
+static void give_queue(int s) {
+    struct mq_attr attr = {.mq_maxmsg = 4, .mq_msgsize = 32};
+    mqd_t q = mq_open("/passed", O_CREAT | O_EXCL | O_RDWR, 0600, &attr);
+    CHECK(q);
+    CHECK(mq_send(q, "from the client", 16, 1));
+    send_fd(s, q);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    CHECK(sigprocmask(SIG_BLOCK, &set, 0));
+    char b[32] = {0};
+    CHECK(read(s, b, 2));
+    struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1};
+    CHECK(mq_notify(q, &event));
+    CHECK(write(s, "go", 2));
+    siginfo_t info = {0};
+    struct timespec long_enough = {5, 0};
+    CHECK(sigtimedwait(&set, &info, &long_enough));
+    printf("told, code %d\n", info.si_code);
+    CHECK(mq_receive(q, b, sizeof b, 0));
+    printf("queue %s\n", b);
+    CHECK(mq_unlink("/passed"));
+    CHECK(mq_close(q));
+}
+
+// The next event of the instance, or "quiet".
+static int event_of(int in, int ms, char *name) {
+    static char events[4096];
+    static ssize_t got, at_byte;
+    if (at_byte >= got) {
+        struct pollfd p = {in, POLLIN, 0};
+        if (poll(&p, 1, ms) <= 0) {
+            strcpy(name, "quiet");
+            return 0;
+        }
+        got = read(in, events, sizeof events);
+        CHECK(got);
+        at_byte = 0;
+    }
+    struct inotify_event *v = (struct inotify_event *)(events + at_byte);
+    at_byte += sizeof *v + v->len;
+    strcpy(name, v->len ? v->name : v->mask & IN_IGNORED ? "ignored" : "");
+    return v->wd;
+}
+
+// An inotify instance of the other container, watching its own folders.
+static void take_watches(int s) {
+    char b[8] = {0}, name[64];
+    int in = receive_fd(s);
+    CHECK(in);
+    CHECK(write(s, "go", 2));
+    int wd = event_of(in, 5000, name);
+    printf("watch %d: %s\n", wd, name);
+    CHECK(inotify_rm_watch(in, wd));
+    int gone = event_of(in, 5000, name);
+    printf("watch %d: %s\n", gone, name);
+    printf("again %s\n", inotify_rm_watch(in, wd) ? strerror(errno) : "removed");
+    int mine = inotify_add_watch(in, "/scratch", IN_CREATE);
+    CHECK(mine);
+    CHECK(close(open("/scratch/theirs", O_CREAT | O_WRONLY, 0600)));
+    int got = event_of(in, 5000, name);
+    printf("watch %d: %s\n", got, name);
+    CHECK(write(s, "go", 2));
+    CHECK(read(s, b, 2));
+    event_of(in, 200, name);
+    printf("then %s\n", name);
+    close(in);
+    CHECK(write(s, "go", 2));
+}
+
+static void give_watches(int s) {
+    char b[8] = {0};
+    int in = inotify_init1(0);
+    CHECK(in);
+    CHECK(inotify_add_watch(in, "/scratch", IN_CREATE));
+    CHECK(inotify_add_watch(in, "/dev/shm", IN_CREATE));
+    send_fd(s, in);
+    close(in);
+    CHECK(read(s, b, 2));
+    CHECK(close(open("/scratch/one", O_CREAT | O_WRONLY, 0600)));
+    CHECK(read(s, b, 2));
+    // Its watch here is gone.
+    CHECK(close(open("/scratch/two", O_CREAT | O_WRONLY, 0600)));
+    CHECK(write(s, "go", 2));
+    CHECK(read(s, b, 2));
+    // And the instance too, with one watch left.
+    CHECK(close(open("/dev/shm/after", O_CREAT | O_WRONLY, 0600)));
+    printf("watched\n");
+}
+
 static void serve(void) {
     char b[64] = {0};
     CHECK(mkfifo(at("fifo"), 0600));
@@ -116,6 +292,19 @@ static void serve(void) {
     CHECK(write(file, "through a file", 14));
     close(file);
     CHECK(write(peer, "done", 4));
+
+    // An epoll of the other container, with the pipe it watches.
+    int set = receive_fd(peer);
+    CHECK(set);
+    struct epoll_event e = {0};
+    CHECK(epoll_wait(set, &e, 1, 5000));
+    printf("epoll %llu\n", (unsigned long long)e.data.u64);
+    close(set);
+
+    take(peer);
+    take(peer);
+    take_queue(peer);
+    take_watches(peer);
 
     int memory = receive_fd(peer), event = receive_fd(peer), timer = receive_fd(peer);
     int kept = receive_fd(peer);
@@ -210,6 +399,19 @@ static void connect_to(void) {
     memset(b, 0, sizeof b);
     CHECK(pread(file, b, sizeof b - 1, 0));
     printf("%s\n", b);
+
+    int watched[2], set = epoll_create1(0);
+    CHECK(set);
+    CHECK(pipe(watched));
+    CHECK(write(watched[1], "x", 1));
+    struct epoll_event e = {.events = EPOLLIN, .data.u64 = 7};
+    CHECK(epoll_ctl(set, EPOLL_CTL_ADD, watched[0], &e));
+    send_fd(s, set);
+
+    give(s, "/dev/shm");
+    give(s, "/scratch");
+    give_queue(s);
+    give_watches(s);
 
     int memory = memfd_create("passed", 0), event = eventfd(0, 0);
     int timer = timerfd_create(CLOCK_MONOTONIC, 0), kept = memfd_create("kept", 0);

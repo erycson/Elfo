@@ -93,6 +93,6 @@ Aquí `web` resuelve `db` a su dirección en `back` y se conecta; el host llega 
 
 ## Límites
 
-- SCTP (sockets uno a uno y uno a muchos, con límites de mensaje, flujos y protocolo de carga, compartidos con los procesos creados por fork) funciona entre procesos y contenedores. `sctp_getpaddrs`, `sctp_getladdrs`, `SCTP_STATUS` y las opciones de dirección del par responden como en Linux, pero cada asociación tiene un solo camino: no hay multihoming, así que el par tiene una sola dirección.
+- SCTP (sockets uno a uno y uno a muchos, con límites de mensaje, flujos y protocolo de carga, compartidos con los procesos creados por fork) funciona entre procesos y contenedores. `sctp_getpaddrs`, `sctp_getladdrs`, `SCTP_STATUS` y las opciones de dirección del par responden como en Linux, y una asociación entre extremos en varias redes tiene un camino por dirección: los heartbeats los vigilan, los datos pasan a otro cuando uno se pierde, y `sctp_bindx`, `sctp_connectx` y las notificaciones de cambio de dirección funcionan.
 - A los contenedores `macvlan` e `ipvlan` solo llegan los contenedores de este equipo: ponerlos en la red física necesitaría un controlador de adaptador de red en Windows.
 - Con `network_mode: host`, `netlink` y `/proc/net` muestran los adaptadores del host; los sockets del propio Windows aparecen sin dueño ni colas. `/proc/<pid>/fd` de otro proceso lista solo sus sockets. Windows no dice cuántas conexiones esperan ser aceptadas, así que un socket en escucha con alguna muestra 1.
