@@ -50,6 +50,18 @@ Rules:
 
 When a named or anonymous volume (under `ELFO_HOME\volumes`) is empty, not read-only and has no cache, Elfo fills it with the image's content for that mount point, as Docker does. Bind mounts and read-only volumes are never touched.
 
+### Volume driver options
+
+`docker volume create --opt` and Compose `driver_opts` take what the `local` driver of Docker takes:
+
+| Options | Mount |
+| --- | --- |
+| `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memory. Each container that mounts the volume has its own content, gone when it stops |
+| `type=none`, `o=bind`, `device=<folder>` | The folder of the host |
+| `type=cifs`, `device=//server/share[/dir]`, `o=username=,password=,domain=,addr=` | The Windows share, through the Windows SMB client; without `username`, the credentials of your session. `vers` and `port` are chosen by Windows |
+
+`type=nfs` is refused when the container starts, and an option the driver does not know is refused at creation.
+
 ## MAP_SHARED and write-back
 
 A writable `MAP_SHARED` mapping of a disk file is written back to the file on `munmap`, `msync` and process exit. Private mappings never write back.

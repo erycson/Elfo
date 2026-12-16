@@ -17,7 +17,11 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+};
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -138,7 +142,7 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
     // SAFETY: the structure is only integers.
     let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
     // SAFETY: valid handle and a buffer of the size of the requested class.
-    nt(unsafe {
+    let status = unsafe {
         NtQueryInformationFile(
             handle(f),
             &mut io,
@@ -146,10 +150,39 @@ fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
             size_of::<StatLx>() as u32,
             FILE_STAT_LX_INFORMATION,
         )
-    })?;
+    };
+    if let Err(e) = nt(status) {
+        // A share does not know this class: the plain query of every file system.
+        s = plain_stat(f).ok_or(e)?;
+    }
     Ok(to_stat(&s, || {
         read_link_handle(f).map_or(0, |t| t.len() as u64)
     }))
+}
+
+/// What any file system answers, without the WSL attributes.
+fn plain_stat(f: &File) -> Option<StatLx> {
+    // SAFETY: a structure of integers only.
+    let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid handle and output.
+    if unsafe { GetFileInformationByHandle(handle(f), &mut i) } == 0 {
+        return None;
+    }
+    let time = |t: FILETIME| (i64::from(t.dwHighDateTime) << 32) | i64::from(t.dwLowDateTime);
+    let join = |high: u32, low: u32| (i64::from(high) << 32) | i64::from(low);
+    let size = join(i.nFileSizeHigh, i.nFileSizeLow);
+    Some(StatLx {
+        file_id: join(i.nFileIndexHigh, i.nFileIndexLow),
+        creation: time(i.ftCreationTime),
+        access: time(i.ftLastAccessTime),
+        write: time(i.ftLastWriteTime),
+        change: time(i.ftLastWriteTime),
+        allocated: (size + 4095) & !4095,
+        size,
+        attributes: i.dwFileAttributes,
+        links: i.nNumberOfLinks,
+        ..StatLx::default()
+    })
 }
 
 /// `lstat` in one call, without opening the file (about eight times cheaper). `None`: a reparse

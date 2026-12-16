@@ -950,3 +950,78 @@ fn mounts_show_as_on_docker() {
     assert_eq!((df[1][0], df[1][1]), ("tmpfs", "1024"), "{out}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `docker volume create --opt` of the `local` driver: memory, a bind and a share.
+#[test]
+fn volume_driver_types() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-volume-types-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    let (bound, shared) = (root.join("bound"), root.join("shared"));
+    for dir in [&ctx, &bound, &shared] {
+        std::fs::create_dir_all(dir).expect("create the folder");
+    }
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let create = |name: &str, options: &[&str]| {
+        let mut args = vec!["volume", "create"];
+        for o in options {
+            args.extend_from_slice(&["--opt", o]);
+        }
+        args.push(name);
+        ok(&home, &args);
+    };
+    create("vt", &["type=tmpfs", "device=tmpfs", "o=size=1m,uid=7"]);
+    let device = format!("device={}", bound.to_str().expect("utf8"));
+    create("vb", &["type=none", "o=bind", &device]);
+    fails(
+        &home,
+        &["volume", "create", "--opt", "bogus=1", "x"],
+        "invalid option",
+    );
+    let mut script = "B=/bin/busybox; $B grep ' /t ' /proc/mounts; $B stat -c 'uid %u' /t; \
+                      echo kept >/b/f"
+        .to_string();
+    let mut args = vec!["run", "--rm", "-v", "vt:/t", "-v", "vb:/b"];
+    // The share of the drive, where this account reaches it.
+    let text = shared.to_string_lossy().to_string();
+    let (drive, rest) = text.split_once(':').expect("a drive");
+    let share = format!("//localhost/{drive}${}", rest.replace('\\', "/"));
+    let reachable = std::path::Path::new(&share.replace('/', "\\")).is_dir();
+    if reachable {
+        create("vc", &["type=cifs", &format!("device={share}"), "o=ro=0"]);
+        args.extend_from_slice(&["-v", "vc:/c"]);
+        script.push_str(
+            "; $B mkdir /c/d; echo over >/c/d/f; $B mv /c/d/f /c/d/g; $B cat /c/d/g; $B ls /c/d; \
+             $B grep ' /c ' /proc/mounts",
+        );
+    }
+    args.extend_from_slice(&["bb:1", "/bin/sh", "-c", &script]);
+    let out = ok(&home, &args);
+    assert!(out.contains("tmpfs /t tmpfs") && out.contains("size=1024k") && out.contains("uid 7"));
+    assert_eq!(
+        std::fs::read_to_string(bound.join("f")).expect("written to the folder"),
+        "kept\n"
+    );
+    if reachable {
+        assert!(
+            out.contains("over\ng\n") && out.contains(" /c cifs "),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared.join("d").join("g")).expect("written to the share"),
+            "over\n"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

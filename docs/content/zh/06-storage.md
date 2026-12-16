@@ -50,6 +50,18 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 
 当具名卷或匿名卷（位于 `ELFO_HOME\volumes` 下）为空、非只读且没有缓存时，Elfo 会像 Docker 那样，用镜像中该挂载点的内容填充它。Bind mount 和只读卷永远不会被触及。
 
+### 卷驱动选项
+
+`docker volume create --opt` 和 Compose 的 `driver_opts` 接受 Docker `local` 驱动接受的选项：
+
+| 选项 | 挂载 |
+| --- | --- |
+| `type=tmpfs`、`o=size=,mode=,uid=,gid=` | 内存。每个挂载该卷的容器有自己的内容，容器停止时消失 |
+| `type=none`、`o=bind`、`device=<文件夹>` | 主机上的文件夹 |
+| `type=cifs`、`device=//server/share[/dir]`、`o=username=,password=,domain=,addr=` | Windows 共享，通过 Windows SMB 客户端访问；未给出 `username` 时使用你当前会话的凭据。`vers` 和 `port` 由 Windows 决定 |
+
+`type=nfs` 在容器启动时被拒绝，驱动不认识的选项在创建卷时被拒绝。
+
 ## MAP_SHARED 与回写
 
 对磁盘文件的可写 `MAP_SHARED` 映射会在 `munmap`、`msync` 和进程退出时写回文件。私有映射从不回写。

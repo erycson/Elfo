@@ -1556,11 +1556,6 @@ fn names_of_volumes(
             }
             _ => {}
         }
-        if !d.driver_opts.is_empty() && !is_bind {
-            r.warnings.push(format!(
-                "volume {key}: `driver_opts` have no effect in Elfo (only `o: bind` with a `device`)"
-            ));
-        }
     }
     Ok(())
 }

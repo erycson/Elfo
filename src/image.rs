@@ -1190,6 +1190,7 @@ pub fn prepare_of(
         None => read_static(crate::sandbox::map_file(&e.path_image(compose.as_ref())?)?)?,
     };
     let mut m = effective(&img.config, compose.as_ref());
+    crate::volume_driver::apply(&mut m)?;
     if let Ok(v) = std::env::var(crate::ports::VAR_PORTS) {
         m.ports = crate::ports::from_field(&v);
     }
@@ -1311,7 +1312,8 @@ impl Image {
     fn copy_up(&self, v: &Volume) {
         use std::io::Write;
         let managed = v.host.starts_with(crate::store::home().join("volumes"))
-            || v.host.components().any(|c| c.as_os_str() == "anon");
+            || v.host.components().any(|c| c.as_os_str() == "anon")
+            || crate::volume_driver::moved(&v.host);
         if !managed || v.only_read || v.cache.is_some() {
             return;
         }

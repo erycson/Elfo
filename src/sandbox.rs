@@ -205,7 +205,10 @@ pub fn run_appcontainer(
     let mut roots: Vec<(PathBuf, bool)> = Vec::new();
     if let Some(c) = compose {
         for v in &c.volumes {
-            roots.push((PathBuf::from(&v.host), v.only_read));
+            // A volume of the `local` driver may live elsewhere, or in memory.
+            if let Some(host) = crate::volume_driver::source(Path::new(&v.host), true)? {
+                roots.push((host, v.only_read));
+            }
             if let crate::compose::Cache::Bytes { path: Some(p), .. } = &v.cache
                 && let Some(parent) = Path::new(p).parent()
             {
@@ -239,6 +242,10 @@ pub fn run_appcontainer(
         ),
         ("TEMP".to_string(), temp.display().to_string()),
         (hostfs::VAR_GRANTED.to_string(), broker.granted()),
+        (
+            crate::volume_driver::VAR_OPTIONS.to_string(),
+            compose.map_or_else(String::new, crate::volume_driver::for_child),
+        ),
         (
             crate::files::etc::VAR_DNS.to_string(),
             crate::files::etc::host_dns(),

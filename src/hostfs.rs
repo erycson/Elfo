@@ -908,10 +908,11 @@ pub struct Broker {
 /// `\?\D:\a\b` in lowercase, without the prefix, for comparing paths.
 fn key(p: &Path) -> String {
     let s = p.to_string_lossy().to_lowercase().replace('/', "\\");
-    s.strip_prefix(r"\\?\")
-        .unwrap_or(&s)
-        .trim_end_matches('\\')
-        .to_string()
+    let s = match s.strip_prefix(r"\\?\unc\") {
+        Some(share) => format!(r"\\{share}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    };
+    s.trim_end_matches('\\').to_string()
 }
 
 /// The name of the anonymous volume that `p` is in, if `p` is in one under `volumes`.
@@ -945,7 +946,8 @@ impl Broker {
                 let real = std::fs::canonicalize(&a).unwrap_or_else(|_| a.clone());
                 let root = key(&real);
                 // Not a whole drive: that would rewrite the permissions of everything on it.
-                if real.parent().is_some() {
+                // Nor the permissions of a share: the broker opens what is on it.
+                if real.parent().is_some() && !root.starts_with(r"\\") {
                     let capability = crate::acl::volume_capability(&root, *only_read);
                     if crate::acl::open(&real)
                         .is_some_and(|f| crate::acl::grant(&f, &capability, *only_read))

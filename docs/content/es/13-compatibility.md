@@ -28,5 +28,6 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 
 - La API de Docker (`elfo api`) no tiene el servicio de BuildKit: `docker build` necesita `DOCKER_BUILDKIT=0`. Se rechaza `docker rename` de un contenedor en ejecución.
 - La memoria más swap la mide el loader, no el kernel: las páginas de ceros que un proceso descarta, o con las que termina, en milisegundos pueden no contarse. Los pesos de E/S de bloque son clases de prioridad, no proporciones.
+- Un volumen `type: tmpfs` no se comparte entre contenedores que se ejecutan a la vez, y los volúmenes `type: nfs` no se admiten: Windows solo tiene cliente NFS como característica opcional que exige un administrador.
 - Las direcciones IPv6 de los contenedores (`--ip6`, `ipv6_address`) se muestran, pero no se enrutan.
 - El build no reenvía el agente SSH, no genera atestaciones y guarda su caché solo en carpetas, no en un registro.

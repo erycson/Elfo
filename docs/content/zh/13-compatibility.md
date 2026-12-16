@@ -28,5 +28,6 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 
 - Docker API（`elfo api`）没有 BuildKit 服务：`docker build` 需要 `DOCKER_BUILDKIT=0`。对运行中的容器执行 `docker rename` 会被拒绝。
 - 内存加 swap 由 loader 而不是内核测量：进程在几毫秒内丢弃或带着退出的全零页面可能不被计入。块 I/O 权重是优先级类别，而不是比例。
+- `type: tmpfs` 卷不在同时运行的容器之间共享，并且不支持 `type: nfs` 卷：Windows 只以需要管理员的可选功能提供 NFS 客户端。
 - 容器的 IPv6 地址（`--ip6`、`ipv6_address`）会显示，但不做路由。
 - 构建不转发 SSH agent，不生成证明（attestation），缓存只保存在文件夹中，而不是 registry 中。

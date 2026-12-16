@@ -872,7 +872,7 @@ fn health_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
 
 /// The mount options of a `tmpfs`: `size`, `mode`, `uid` and `gid` are applied (to the limits
 /// table, which goes to the container); the other flags of the kernel change nothing here.
-fn tmpfs_options(path: &str, options: &str, out: &mut Manifest) -> Result<(), String> {
+pub(crate) fn tmpfs_options(path: &str, options: &str, out: &mut Manifest) -> Result<(), String> {
     let path = path.trim_end_matches('/');
     let (mut mode, mut uid, mut gid) = (0o1777u32, 0u32, 0u32);
     for option in options.split(',').filter(|o| !o.is_empty()) {

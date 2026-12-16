@@ -718,7 +718,7 @@ fn ensure_resources(ctx: &Ctx, services: &[String]) -> Result<(), String> {
             labels.push((LABEL_PROJECT.into(), ctx.r.name.clone()));
             labels.push(("com.docker.compose.volume".into(), d.key.clone()));
         }
-        if resources::ensure_volume(&v, &labels)? {
+        if resources::ensure_volume(&v, &labels, &d.driver_opts)? {
             say(ctx, &format!("Volume {v}  Created"));
         }
     }

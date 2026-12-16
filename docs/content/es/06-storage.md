@@ -50,6 +50,18 @@ Reglas:
 
 Cuando un volumen con nombre o anónimo (bajo `ELFO_HOME\volumes`) está vacío, no es de solo lectura y no tiene caché, Elfo lo llena con el contenido de la imagen para ese punto de montaje, como hace Docker. Los bind mounts y los volúmenes de solo lectura nunca se tocan.
 
+### Opciones del controlador de volumen
+
+`docker volume create --opt` y el `driver_opts` de Compose aceptan lo que acepta el controlador `local` de Docker:
+
+| Opciones | Montaje |
+| --- | --- |
+| `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memoria. Cada contenedor que monta el volumen tiene su propio contenido, que desaparece cuando se detiene |
+| `type=none`, `o=bind`, `device=<carpeta>` | La carpeta del host |
+| `type=cifs`, `device=//servidor/recurso[/dir]`, `o=username=,password=,domain=,addr=` | El recurso compartido de Windows, mediante el cliente SMB de Windows; sin `username`, las credenciales de su sesión. `vers` y `port` los elige Windows |
+
+`type=nfs` se rechaza al iniciar el contenedor, y una opción que el controlador no conoce se rechaza al crear el volumen.
+
 ## MAP_SHARED y escritura diferida
 
 Un mapeo `MAP_SHARED` con permiso de escritura de un archivo en disco se vuelca al archivo en `munmap`, `msync` y al salir del proceso. Los mapeos privados nunca se vuelcan.

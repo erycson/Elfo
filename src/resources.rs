@@ -457,9 +457,11 @@ fn volume_create(args: &[String]) -> i32 {
                 Ok(x) => x,
                 Err(e) => return fail(e),
             };
-            eprintln!("[loader] warning: volume option {a} is recorded, not applied");
             options.insert(a, Value::String(b));
         }
+    }
+    if let Err(e) = crate::volume_driver::check(&options) {
+        return fail(e);
     }
     let name = ops.first().cloned().unwrap_or_else(|| random_id("volume"));
     if volume_names().contains(&name) {
@@ -2005,18 +2007,32 @@ pub fn drop_network(name: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The `local` driver options of a volume.
+pub fn volume_options(name: &str) -> Value {
+    volume_meta(name)["options"].clone()
+}
+
 /// Creates the named volume if it is missing (true when it did).
-pub fn ensure_volume(name: &str, labels: &[(String, String)]) -> Result<bool, String> {
+pub fn ensure_volume(
+    name: &str,
+    labels: &[(String, String)],
+    options: &[(String, String)],
+) -> Result<bool, String> {
     if volume_names().contains(&name.to_string()) {
         return Ok(false);
     }
+    let options: serde_json::Map<String, Value> = options
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    crate::volume_driver::check(&options)?;
     store::volume(name)?;
     let lab: serde_json::Map<String, Value> = labels
         .iter()
         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
         .collect();
     let meta =
-        json!({"driver": "local", "labels": lab, "options": {}, "created": iso8601(c::now())});
+        json!({"driver": "local", "labels": lab, "options": options, "created": iso8601(c::now())});
     write_json(&meta_dir("volumes").join(format!("{name}.json")), &meta)?;
     emit("volume", "create", name, &[("driver", "local")]);
     Ok(true)

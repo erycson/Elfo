@@ -211,16 +211,26 @@ fn build() -> Vec<Mount> {
             );
         }
     }
-    for v in super::VOLUMES.get().into_iter().flatten() {
+    for (i, v) in super::VOLUMES.get().into_iter().flatten().enumerate() {
         let mode = if v.only_read { "ro" } else { "rw" };
+        let host = v.host.to_string_lossy();
+        // A volume on a share is a cifs mount of its own.
+        let (source, kind, dev) = match host.strip_prefix(r"\\").filter(|h| !h.starts_with('?')) {
+            Some(share) => (
+                format!("//{}", share.replace('\\', "/")),
+                "cifs",
+                0x300 + i as u64,
+            ),
+            None => ("/dev/sda1".to_string(), "ext4", DEV_DISK),
+        };
         add(
             &mut all,
             mount(
-                "/dev/sda1",
+                &source,
                 &v.guest,
-                "ext4",
+                kind,
                 &format!("{mode},relatime"),
-                DEV_DISK,
+                dev,
                 Space::Disk(v.host.clone()),
             ),
         );
@@ -299,6 +309,7 @@ pub fn statfs(path: &str) -> Option<Statfs> {
         "cgroup2" => 0x6367_7270,
         "mqueue" => 0x1980_0202,
         "ext4" => 0xef53,
+        "cifs" => 0xff53_4d42,
         _ => 0x5346_544e,
     };
     let (total, free) = match &m.space {
