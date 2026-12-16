@@ -26,7 +26,6 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 ## Aún diferente
 
 - `use_api_socket` no tiene efecto: no existe un socket de la API de Docker.
-- `--parallel` solo limita la descarga de imágenes: los servicios se inician uno tras otro.
 - El límite de memoria se comprueba cada 10 a 50 ms en lugar de hacerlo el kernel, así que el uso puede superarlo un instante.
 - `volumes.bind.propagation`/`selinux`/`recursive` se aceptan y no cambian nada.
 - Los `driver_opts` de red no se aplican, y `network connect --ip` y opciones similares no tienen efecto.

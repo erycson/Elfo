@@ -141,7 +141,7 @@ elfo run --gui mi-escritorio
 - `--ansi always|never|auto` y `--no-ansi` controlan el prefijo de color de los servicios en `up` y `logs` (un color por servicio, como hace Compose).
 - `--compatibility` nombra los contenedores `<proyecto>_<servicio>_<n>`, como Compose v1.
 - `--all-resources` también crea y lista las redes y los volúmenes que ningún servicio usa.
-- `--parallel N` (o `COMPOSE_PARALLEL_LIMIT`) limita cuántas imágenes se descargan a la vez; por defecto no hay límite. Los servicios se siguen iniciando uno tras otro, en el orden de las dependencias.
+- Los servicios que no dependen unos de otros se inician y se detienen a la vez. `--parallel N` (o `COMPOSE_PARALLEL_LIMIT`) limita cuántas imágenes se descargan, y cuántos contenedores se inician o detienen, a la vez; por defecto no hay límite.
 - `config --no-interpolate` deja `${VAR}` como está escrito; `--no-normalize` muestra los archivos combinados, sin normalizar; `--no-path-resolution` mantiene las rutas relativas; `--no-consistency` omite las comprobaciones de servicios, redes y volúmenes no definidos; `--resolve-image-digests` y `--lock-image-digests` fijan cada imagen al digest guardado al descargarla (una imagen construida localmente falla, como una imagen sin registro en Docker).
 
 ## Comandos relacionados

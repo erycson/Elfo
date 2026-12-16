@@ -141,7 +141,7 @@ elfo run --gui my-desktop
 - `--ansi always|never|auto` and `--no-ansi` control the colored service prefix of `up` and `logs` (one color per service, as Compose does).
 - `--compatibility` names containers `<project>_<service>_<n>` as Compose v1 did.
 - `--all-resources` also creates and lists the networks and volumes that no service uses.
-- `--parallel N` (or `COMPOSE_PARALLEL_LIMIT`) limits how many images are pulled at the same time; there is no limit by default. Services still start one after another, in dependency order.
+- Services that do not depend on each other are started and stopped at the same time. `--parallel N` (or `COMPOSE_PARALLEL_LIMIT`) limits how many images are pulled, and containers started or stopped, at once; there is no limit by default.
 - `config --no-interpolate` leaves `${VAR}` as written; `--no-normalize` prints the files as merged, without normalizing; `--no-path-resolution` keeps relative paths; `--no-consistency` skips the checks for undefined services, networks and volumes; `--resolve-image-digests` and `--lock-image-digests` pin each image to the digest recorded when it was pulled (a locally built image fails, as an image with no registry does in Docker).
 
 ## Related commands

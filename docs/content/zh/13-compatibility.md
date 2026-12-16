@@ -26,7 +26,6 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 ## 仍有差异
 
 - `use_api_socket` 没有效果：不存在 Docker API socket。
-- `--parallel` 只限制镜像拉取：服务逐个启动。
 - 内存限制每 10 到 50 ms 检查一次，而不是由内核执行，因此用量可能短暂超出。
 - `volumes.bind.propagation`/`selinux`/`recursive` 会被接受，但不改变任何东西。
 - 网络 `driver_opts` 不会应用，`network connect --ip` 等选项没有效果。

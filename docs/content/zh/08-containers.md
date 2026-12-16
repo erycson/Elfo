@@ -141,7 +141,7 @@ elfo run --gui my-desktop
 - `--ansi always|never|auto` 和 `--no-ansi` 控制 `up` 与 `logs` 中服务前缀的颜色(每个服务一种颜色,与 Compose 一致)。
 - `--compatibility` 将容器命名为 `<项目>_<服务>_<n>`,与 Compose v1 相同。
 - `--all-resources` 还会创建并列出没有服务使用的网络和卷。
-- `--parallel N`（或 `COMPOSE_PARALLEL_LIMIT`）限制同时拉取的镜像数量；默认不限制。服务仍按依赖顺序逐个启动。
+- 互不依赖的服务会同时启动和停止。`--parallel N`（或 `COMPOSE_PARALLEL_LIMIT`）限制同时拉取的镜像数量以及同时启动或停止的容器数量；默认不限制。
 - `config --no-interpolate` 保持 `${VAR}` 原样;`--no-normalize` 输出合并后但未规范化的文件;`--no-path-resolution` 保留相对路径;`--no-consistency` 跳过对未定义服务、网络和卷的检查;`--resolve-image-digests` 和 `--lock-image-digests` 将每个镜像固定到拉取时记录的 digest(本地构建的镜像会失败,与 Docker 中没有注册表的镜像一样)。
 
 ## 相关命令

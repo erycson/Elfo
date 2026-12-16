@@ -470,6 +470,14 @@ pub fn with_event(action: &str, args: &[String], f: fn(&[String]) -> i32) -> i32
     code
 }
 
+/// `stop` of one container, without the name that the command prints.
+pub fn stop_quietly(name: &str, grace: Option<u64>) {
+    if let Some(r) = c::resolve(name) {
+        stop_one(&r, grace, None);
+        crate::resources::container_event(&r, "stop");
+    }
+}
+
 pub fn stop(args: &[String]) -> i32 {
     let (flags, names) = split_flags(args, &["-t", "--time", "-s", "--signal"]);
     if let Err(e) = unknown(&flags, &["-t", "--time", "-s", "--signal"]) {

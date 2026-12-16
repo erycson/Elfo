@@ -982,13 +982,7 @@ fn pull_many(ctx: &Ctx, images: &[String], ignore: bool) -> Result<(), String> {
     let mut todo: Vec<&String> = images.iter().collect();
     todo.sort();
     todo.dedup();
-    let limit = ctx
-        .g
-        .parallel
-        .or_else(|| std::env::var("COMPOSE_PARALLEL_LIMIT").ok()?.parse().ok())
-        .filter(|&n| n > 0)
-        .map_or(todo.len(), |n| n as usize)
-        .max(1);
+    let limit = parallel(ctx).min(todo.len()).max(1);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -1051,65 +1045,152 @@ fn pull_image(ctx: &Ctx, image: &str) -> Result<(), String> {
 
 // ───────────────────────────── start and wait ─────────────────────────────
 
-/// Waits for the containers of `dep` as the condition says.
-fn wait_condition(
+/// Whether the containers of `dep` meet the condition; an error if they never will.
+fn condition_met(
     ctx: &Ctx,
     svc: &str,
     dep: &str,
     cond: &str,
     required: bool,
     children: &mut BTreeMap<String, Child>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let members: Vec<Unit> = units_of(ctx, &[dep.to_string()]);
     if members.is_empty() {
         return if required {
             Err(format!("service {svc}: dependency {dep} has no container"))
         } else {
-            Ok(())
+            Ok(true)
         };
     }
-    let limit = Instant::now() + Duration::from_secs(600);
     for u in members {
-        loop {
-            if engine::interrupted() {
-                return Err("interrupted".to_string());
-            }
-            let exited: Option<i32> = match children.get_mut(&u.name) {
-                Some(ch) => ch.try_wait().ok().flatten().map(|s| s.code().unwrap_or(1)),
-                None if !running(&u.name) => {
-                    c::read(&u.name).get("exit").and_then(|e| e.parse().ok())
+        let exited: Option<i32> = match children.get_mut(&u.name) {
+            Some(ch) => ch.try_wait().ok().flatten().map(|s| s.code().unwrap_or(1)),
+            None if !running(&u.name) => c::read(&u.name).get("exit").and_then(|e| e.parse().ok()),
+            None => None,
+        };
+        let pid = c::running(&u.name);
+        let met = match cond {
+            "service_healthy" => match pid {
+                Some(p) => status::field(p, "health").as_deref() == Some("healthy"),
+                None if exited.is_some() => {
+                    return Err(format!(
+                        "dependency {dep} failed to start (exit {})",
+                        exited.unwrap_or(1)
+                    ));
                 }
-                None => None,
-            };
-            let pid = c::running(&u.name);
-            let ok = match cond {
-                "service_healthy" => match pid {
-                    Some(p) => status::field(p, "health").as_deref() == Some("healthy"),
-                    None if exited.is_some() => {
-                        return Err(format!(
-                            "dependency {dep} failed to start (exit {})",
-                            exited.unwrap_or(1)
-                        ));
-                    }
-                    None => false,
-                },
-                "service_completed_successfully" => match exited {
-                    Some(0) => true,
-                    Some(code) => return Err(format!("dependency {dep} failed (exit {code})")),
-                    None => false,
-                },
-                _ => pid.is_some() || exited.is_some(),
-            };
-            if ok {
-                break;
+                None => false,
+            },
+            "service_completed_successfully" => match exited {
+                Some(0) => true,
+                Some(code) => return Err(format!("dependency {dep} failed (exit {code})")),
+                None => false,
+            },
+            _ => pid.is_some() || exited.is_some(),
+        };
+        if !met {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Starts the containers of each service of `plan` as soon as what it depends on (within
+/// `plan`) is ready, so that services that do not depend on each other start together.
+fn start_services(
+    ctx: &Ctx,
+    mut plan: Vec<(String, Vec<String>)>,
+    children: &mut BTreeMap<String, Child>,
+) -> Result<(), String> {
+    let all: Vec<String> = plan.iter().map(|p| p.0.clone()).collect();
+    let at_a_time = parallel(ctx);
+    let limit = Instant::now() + Duration::from_secs(600);
+    while !plan.is_empty() {
+        if engine::interrupted() {
+            return Err("interrupted".to_string());
+        }
+        let mut ready: Vec<(String, String)> = Vec::new();
+        let mut at = 0;
+        'services: while at < plan.len() && ready.len() < at_a_time {
+            let svc = plan[at].0.clone();
+            for (dep, cond, required) in dependencies(ctx, &svc) {
+                let pending = plan.iter().any(|p| p.0 == dep) || ready.iter().any(|r| r.0 == dep);
+                if all.contains(&dep)
+                    && (pending
+                        || !condition_met(ctx, &svc, &dep, &cond, required, children)
+                            .map_err(|e| format!("{svc}: {e}"))?)
+                {
+                    at += 1;
+                    continue 'services;
+                }
             }
+            let (svc, names) = plan.remove(at);
+            ready.extend(names.into_iter().map(|n| (svc.clone(), n)));
+        }
+        if ready.is_empty() {
             if Instant::now() > limit {
-                return Err(format!("dependency {dep} did not become ready in time"));
+                return Err(format!(
+                    "{}: dependencies did not become ready in time",
+                    plan[0].0
+                ));
             }
             std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let mut started = Vec::new();
+        for (svc, name) in ready {
+            if running(&name) {
+                say(ctx, &format!("Container {name}  Running"));
+                continue;
+            }
+            children.insert(name.clone(), c::start(&name, true)?);
+            started.push((svc, name));
+        }
+        for (svc, name) in started {
+            wait_registered(&name);
+            run_hooks(ctx, &svc, &name, "post_start")?;
+            say(ctx, &format!("Container {name}  Started"));
         }
     }
     Ok(())
+}
+
+/// Stops the containers, those that nothing left depends on first, each wave at the same time.
+fn stop_units(ctx: &Ctx, units: &[Unit], grace: Option<u64>) {
+    let mut left: Vec<&Unit> = units.iter().collect();
+    while !left.is_empty() {
+        let needed: Vec<String> = left
+            .iter()
+            .flat_map(|u| {
+                dependencies(ctx, &u.service)
+                    .into_iter()
+                    .map(|d| d.0)
+                    .filter(move |d| *d != u.service)
+            })
+            .collect();
+        let (mut wave, rest): (Vec<&Unit>, Vec<&Unit>) =
+            left.iter().partition(|u| !needed.contains(&u.service));
+        left = rest;
+        // A cycle: all that is left goes.
+        if wave.is_empty() {
+            wave = std::mem::take(&mut left);
+        }
+        for some in wave.chunks(parallel(ctx)) {
+            std::thread::scope(|scope| {
+                for u in some {
+                    scope.spawn(move || stop_unit(ctx, u, grace));
+                }
+            });
+        }
+    }
+}
+
+/// `--parallel` or `COMPOSE_PARALLEL_LIMIT`: how many at a time (no limit by default).
+fn parallel(ctx: &Ctx) -> usize {
+    ctx.g
+        .parallel
+        .or_else(|| std::env::var("COMPOSE_PARALLEL_LIMIT").ok()?.parse().ok())
+        .filter(|&n| n > 0)
+        .map_or(usize::MAX, |n| n as usize)
 }
 
 /// The service as the one-service parser reads it (hooks, watch rules).
@@ -1171,12 +1252,7 @@ fn wait_registered(name: &str) {
 fn stop_unit(ctx: &Ctx, u: &Unit, grace: Option<u64>) {
     if running(&u.name) {
         let _ = run_hooks(ctx, &u.service, &u.name, "pre_stop");
-        let mut a = vec![];
-        if let Some(g) = grace {
-            a.extend(["-t".to_string(), g.to_string()]);
-        }
-        a.push(u.name.clone());
-        let _ = engine::stop(&a);
+        engine::stop_quietly(&u.name, grace);
         let limit = Instant::now() + Duration::from_secs(30);
         while running(&u.name) && Instant::now() < limit {
             std::thread::sleep(Duration::from_millis(50));
@@ -1306,6 +1382,7 @@ fn up(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         images.extend(wanted_pull(ctx, svc, &pull)?);
     }
     pull_many(ctx, &images, false)?;
+    let mut plan = Vec::new();
     for svc in &order {
         prepare_image(ctx, svc, force_build, no_build, &pull)?;
         let want = replicas(ctx, svc)?;
@@ -1320,14 +1397,7 @@ fn up(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
             }
             say(ctx, &format!("Container {}  Removed", u.name));
         }
-        if !no_start {
-            for (dep, cond, required) in dependencies(ctx, svc) {
-                if order.contains(&dep) {
-                    wait_condition(ctx, svc, &dep, &cond, required, &mut children)
-                        .map_err(|e| format!("{svc}: {e}"))?;
-                }
-            }
-        }
+        let mut names_to_start = Vec::new();
         for n in 1..=want {
             let name = unit_name(ctx, svc, n)?;
             let mine = current.iter().find(|u| u.number == n).cloned();
@@ -1366,21 +1436,17 @@ fn up(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
             if no_start {
                 continue;
             }
-            if running(&name) {
-                say(ctx, &format!("Container {name}  Running"));
-                continue;
-            }
             if ctx.g.dry {
                 say(ctx, &format!("Container {name}  Started (dry run)"));
                 continue;
             }
-            let child = c::start(&name, true)?;
-            children.insert(name.clone(), child);
-            wait_registered(&name);
-            run_hooks(ctx, svc, &name, "post_start")?;
-            say(ctx, &format!("Container {name}  Started"));
+            names_to_start.push(name);
+        }
+        if !names_to_start.is_empty() {
+            plan.push((svc.clone(), names_to_start));
         }
     }
+    start_services(ctx, plan, &mut children)?;
     if no_start || ctx.g.dry {
         return Ok(0);
     }
@@ -1554,9 +1620,7 @@ fn follow(
             stopping = true;
         }
         if stopping {
-            for u in attach {
-                stop_unit(ctx, u, o.grace);
-            }
+            stop_units(ctx, attach, o.grace);
             for u in attach {
                 if let Some(ch) = children.get_mut(&u.name) {
                     let _ = ch.wait();
@@ -1681,8 +1745,8 @@ fn down(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     });
     for u in &all {
         say(ctx, &format!("Container {}  Stopping", u.name));
-        stop_unit(ctx, u, grace);
     }
+    stop_units(ctx, &all, grace);
     for u in &all {
         remove_unit(u);
         say(ctx, &format!("Container {}  Removed", u.name));
@@ -1728,13 +1792,17 @@ fn stop(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     let order = ordered(ctx, &names, false)?;
     let mut us = units_of(ctx, &order);
     us.sort_by_key(|u| std::cmp::Reverse(order.iter().position(|s| *s == u.service)));
-    for u in &us {
-        if ctx.g.dry {
+    if ctx.g.dry {
+        for u in &us {
             say(ctx, &format!("Container {}  Stopped (dry run)", u.name));
-            continue;
         }
+        return Ok(0);
+    }
+    for u in &us {
         say(ctx, &format!("Container {}  Stopping", u.name));
-        stop_unit(ctx, u, grace);
+    }
+    stop_units(ctx, &us, grace);
+    for u in &us {
         say(ctx, &format!("Container {}  Stopped", u.name));
     }
     Ok(0)
@@ -1745,27 +1813,17 @@ fn start(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     unknown(&flags, &["--wait", "--wait-timeout"])?;
     let order = ordered(ctx, &names, true)?;
     let mut children: BTreeMap<String, Child> = BTreeMap::new();
+    let mut plan = Vec::new();
     for svc in &order {
         let us = units_of(ctx, std::slice::from_ref(svc));
         if us.is_empty() {
             return Err(format!("service {svc}: no container (use `compose up`)"));
         }
-        for (dep, cond, required) in dependencies(ctx, svc) {
-            if order.contains(&dep) {
-                wait_condition(ctx, svc, &dep, &cond, required, &mut children)?;
-            }
-        }
-        for u in us {
-            if running(&u.name) || ctx.g.dry {
-                continue;
-            }
-            let ch = c::start(&u.name, true)?;
-            children.insert(u.name.clone(), ch);
-            wait_registered(&u.name);
-            run_hooks(ctx, svc, &u.name, "post_start")?;
-            say(ctx, &format!("Container {}  Started", u.name));
+        if !ctx.g.dry {
+            plan.push((svc.clone(), us.into_iter().map(|u| u.name).collect()));
         }
     }
+    start_services(ctx, plan, &mut children)?;
     if has(&flags, &["--wait"]) {
         wait_running(ctx, &order, &mut children, &flags)?;
     }
@@ -1777,19 +1835,22 @@ fn restart(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     unknown(&flags, &["-t", "--timeout", "--no-deps"])?;
     let grace: Option<u64> = val(&flags, &["-t", "--timeout"]).and_then(|v| v.parse().ok());
     let order = ordered(ctx, &names, false)?;
-    for svc in &order {
-        for u in units_of(ctx, std::slice::from_ref(svc)) {
-            if ctx.g.dry {
-                continue;
-            }
-            say(ctx, &format!("Container {}  Restarting", u.name));
-            stop_unit(ctx, &u, grace);
-            c::start(&u.name, true)?;
-            wait_registered(&u.name);
-            run_hooks(ctx, svc, &u.name, "post_start")?;
-            say(ctx, &format!("Container {}  Started", u.name));
-        }
+    if ctx.g.dry {
+        return Ok(0);
     }
+    let units = units_of(ctx, &order);
+    for u in &units {
+        say(ctx, &format!("Container {}  Restarting", u.name));
+    }
+    stop_units(ctx, &units, grace);
+    let plan = order
+        .iter()
+        .map(|svc| {
+            let mine = units.iter().filter(|u| &u.service == svc);
+            (svc.clone(), mine.map(|u| u.name.clone()).collect())
+        })
+        .collect();
+    start_services(ctx, plan, &mut BTreeMap::new())?;
     Ok(0)
 }
 
@@ -2563,29 +2624,29 @@ fn run(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     engine::catch_ctrl_c();
     // The dependencies run as `up` would run them.
     let mut children: BTreeMap<String, Child> = BTreeMap::new();
+    let mut plan = Vec::new();
     for d in &deps {
         prepare_image(ctx, d, false, false, "")?;
-        for (dep, cond, req) in dependencies(ctx, d) {
-            if deps.contains(&dep) {
-                wait_condition(ctx, d, &dep, &cond, req, &mut children)?;
-            }
-        }
+        let mut names = Vec::new();
         for n in 1..=replicas(ctx, d)? {
             let name = unit_name(ctx, d, n)?;
             if !c::exists(&name) {
                 create_unit(ctx, d, n, &name, None, false)?;
             }
             if !running(&name) {
-                let ch = c::start(&name, true)?;
-                children.insert(name.clone(), ch);
-                wait_registered(&name);
-                run_hooks(ctx, d, &name, "post_start")?;
+                names.push(name);
             }
         }
+        plan.push((d.clone(), names));
     }
+    start_services(ctx, plan, &mut children)?;
+    let limit = Instant::now() + Duration::from_secs(600);
     for (dep, cond, req) in dependencies(ctx, svc) {
-        if deps.contains(&dep) {
-            wait_condition(ctx, svc, &dep, &cond, req, &mut children)?;
+        while deps.contains(&dep) && !condition_met(ctx, svc, &dep, &cond, req, &mut children)? {
+            if engine::interrupted() || Instant::now() > limit {
+                return Err(format!("dependency {dep} did not become ready in time"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
     let name = match val(&flags, &["--name"]) {
