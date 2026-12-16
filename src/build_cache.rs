@@ -129,15 +129,63 @@ pub fn entries() -> Vec<(PathBuf, u64, SystemTime)> {
         .collect()
 }
 
+/// `(id, type, description)` of an entry, as `docker buildx du` shows it.
+pub fn record(path: &Path) -> (String, &'static str, &'static str) {
+    let id = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if id.starts_with("mount-") {
+        (id, "exec.cachemount", "cache mount of a RUN")
+    } else {
+        (id, "regular", "layer of a RUN")
+    }
+}
+
+/// Whether an entry passes the `--filter`s of `du` and `prune`: any of the filters, each a list
+/// of conditions that must all hold (`id=`, `type==`, `description~=`, `!=`).
+pub fn matches(path: &Path, filters: &[String]) -> bool {
+    let (id, kind, description) = record(path);
+    let holds = |condition: &str| {
+        let Some(at) = condition.find(['=', '!', '~']) else {
+            // `inuse`, `shared`, `mutable`: nothing kept here is any of them.
+            return false;
+        };
+        let (field, rest) = condition.split_at(at);
+        let value = rest.trim_start_matches(['=', '!', '~']);
+        let value = value.trim_matches('"');
+        let have = match field {
+            "id" => id.as_str(),
+            "type" => kind,
+            "description" => description,
+            _ => return false,
+        };
+        match &rest[..rest.len().min(2)] {
+            "!=" => have != value,
+            "~=" => have.contains(value),
+            _ => have == value,
+        }
+    };
+    // `buildx du` sends an empty filter when it was given none.
+    let mut given = filters.iter().filter(|f| !f.is_empty()).peekable();
+    given.peek().is_none() || given.any(|f| f.split(',').all(holds))
+}
+
 /// Removes the entries unused for `idle`, the least recently used first, until what is left fits
 /// in `keep` bytes. Returns how many and how much went.
 pub fn prune(idle: Duration, keep: u64) -> (usize, u64) {
+    prune_matching(idle, keep, &[])
+}
+
+/// [`prune`], of the entries that pass `filters` only.
+pub fn prune_matching(idle: Duration, keep: u64, filters: &[String]) -> (usize, u64) {
     let mut all = entries();
     all.sort_by_key(|e| e.2);
     let mut total: u64 = all.iter().map(|e| e.1).sum();
     let (mut count, mut bytes) = (0, 0);
     for (path, size, used) in all {
-        if total <= keep || used.elapsed().is_ok_and(|age| age < idle) {
+        if total <= keep || used.elapsed().is_ok_and(|age| age < idle) || !matches(&path, filters) {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -153,6 +201,21 @@ pub fn prune(idle: Duration, keep: u64) -> (usize, u64) {
 mod tests {
     use super::*;
     use crate::files::{S_IFDIR, S_IFREG};
+
+    #[test]
+    fn filters_of_du_and_prune() {
+        let is = |file: &str, filters: &[&str]| {
+            let filters: Vec<String> = filters.iter().map(|f| f.to_string()).collect();
+            matches(Path::new(file), &filters)
+        };
+        assert!(is("abc.tar", &[]));
+        assert!(is("abc.tar", &[""]));
+        assert!(is("abc.tar", &["id==abc", "type==exec.cachemount"]));
+        assert!(is("mount-1.tar", &["type=exec.cachemount"]));
+        assert!(is("abc.tar", &["type!=exec.cachemount,id~=b"]));
+        assert!(!is("abc.tar", &["type==regular,id==abd"]));
+        assert!(!is("abc.tar", &["inuse"]));
+    }
 
     fn node(path: &str, mode: u32, data: &str) -> (String, Node) {
         let n = Node {

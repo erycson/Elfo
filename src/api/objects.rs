@@ -19,11 +19,30 @@ pub fn route(req: &Request, conn: &mut Connection, s: &Stream, parts: &[&str]) -
         ("GET", ["events"]) => events(req, s),
         ("POST", ["build"]) => build(req, conn, s),
         ("POST", ["build", "prune"]) => {
-            run(&["builder", "prune", "-f"])?;
+            let mut idle = std::time::Duration::ZERO;
+            let mut filters = Vec::new();
+            for (k, v) in req.filters() {
+                match k.as_str() {
+                    "until" | "unused-for" => idle = crate::health::duration(&v)?,
+                    _ => filters.push(format!("{k}=={v}")),
+                }
+            }
+            let keep = ["keep-storage", "reserved-space", "max-used-space"]
+                .iter()
+                .filter_map(|k| req.param(k)?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0);
+            let before = crate::build_cache::entries();
+            let (_, bytes) = crate::build_cache::prune_matching(idle, keep, &filters);
+            let gone: Vec<String> = before
+                .iter()
+                .filter(|e| !e.0.exists())
+                .filter_map(|e| Some(e.0.file_stem()?.to_string_lossy().into_owned()))
+                .collect();
             Ok(http::respond_json(
                 s,
                 200,
-                &json!({"CachesDeleted": [], "SpaceReclaimed": 0}),
+                &json!({"CachesDeleted": gone, "SpaceReclaimed": bytes}),
             )?)
         }
         ("POST", ["commit"]) => commit(req, s),
@@ -85,6 +104,30 @@ fn info() -> Value {
     v
 }
 
+/// The build cache as `docker system df` lists it.
+fn build_cache() -> Vec<Value> {
+    crate::build_cache::entries()
+        .iter()
+        .map(|(path, size, used)| {
+            let used = used
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let used = crate::engine::iso8601(used);
+            json!({
+                "ID": path.file_stem().unwrap_or_default().to_string_lossy(),
+                "Type": "regular",
+                "Description": "layer of a RUN",
+                "InUse": false,
+                "Shared": false,
+                "Size": size,
+                "CreatedAt": used,
+                "LastUsedAt": used,
+                "UsageCount": 1,
+            })
+        })
+        .collect()
+}
+
 fn disk_usage(s: &Stream) -> Reply {
     let images: Vec<Value> = image_list(&[]);
     let layers: u64 = images.iter().filter_map(|i| i["Size"].as_u64()).sum();
@@ -101,7 +144,7 @@ fn disk_usage(s: &Stream) -> Reply {
             "Images": images,
             "Containers": containers,
             "Volumes": volumes,
-            "BuildCache": [],
+            "BuildCache": build_cache(),
         }),
     )?)
 }

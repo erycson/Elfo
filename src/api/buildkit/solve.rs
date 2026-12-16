@@ -4,6 +4,7 @@
 
 use super::ARRIVAL;
 use super::job::Job;
+use super::records;
 use super::session::Session;
 use super::{Build, Vertex, build_of, reply, session_of, worker};
 use crate::api::grpc::{self, Call};
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// An image a solve made, in a scratch folder that goes away with it.
 pub struct Built {
@@ -278,7 +280,23 @@ pub fn control(call: Call, request: &[u8]) -> io::Result<()> {
         watched.wait_gone();
         watch.update(|s| s.cancelled = true);
     });
+    let (id, started) = (proto::string(request, 1), SystemTime::now());
+    let history = |finished, status: &[Vec<u8>]| {
+        records::keep(&records::Record {
+            id: &id,
+            request,
+            started,
+            finished,
+            status,
+        });
+    };
+    history(None, &[]);
     let result = solve(&build, request);
+    let status = build.status();
+    history(
+        Some(result.as_ref().map(drop).map_err(String::clone)),
+        &status,
+    );
     build.update(|s| {
         s.done = true;
         s.results.clear();

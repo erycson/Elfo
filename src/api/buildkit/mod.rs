@@ -2,6 +2,7 @@
 //! `/session`, through which the daemon asks the client for files, secrets and keys.
 
 mod job;
+mod records;
 mod session;
 mod solve;
 
@@ -139,6 +140,10 @@ impl Build {
     fn session(&self) -> Result<Arc<Session>, String> {
         self.wait(Some(ARRIVAL), |s| s.session.clone())
             .ok_or_else(|| "the build has no session".to_string())
+    }
+
+    fn status(&self) -> Vec<Vec<u8>> {
+        self.state.lock().expect("build").status.clone()
     }
 
     fn cancelled(&self) -> bool {
@@ -314,6 +319,10 @@ fn answer(mut call: Call) -> io::Result<()> {
             solve::returned(&build_of(&id), &request);
             reply(call, &Writer::new())
         }
+        "/moby.buildkit.v1.Control/DiskUsage" => records::disk_usage(call, &request),
+        "/moby.buildkit.v1.Control/Prune" => records::prune(call, &request),
+        "/moby.buildkit.v1.Control/ListenBuildHistory" => records::listen(call, &request),
+        "/moby.buildkit.v1.Control/UpdateBuildHistory" => records::update(call, &request),
         "/opentelemetry.proto.collector.trace.v1.TraceService/Export" => {
             reply(call, &Writer::new())
         }
@@ -323,6 +332,14 @@ fn answer(mut call: Call) -> io::Result<()> {
 
 /// `Control/Status`: the progress of a build, from its start to its end.
 fn status(mut call: Call, id: &str) -> io::Result<()> {
+    // A build of the history: what it said then.
+    let live = BUILDS.lock().expect("builds").contains_key(id);
+    if !live && let Some(messages) = records::progress(id) {
+        for m in messages {
+            call.send(&m)?;
+        }
+        return call.end(0, "");
+    }
     let build = build_of(id);
     let mut sent = 0;
     loop {

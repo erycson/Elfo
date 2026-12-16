@@ -56,7 +56,7 @@ The memory and CPU options (`-m`, `--cpu-*`, `--cpuset-*`) are ignored silently,
 
 ### Build cache
 
-What each `RUN` changes is kept in `ELFO_HOME\buildcache` and reused while everything before it is the same: the base image, the instructions, the content of the copied files, the build arguments and the `run` options. Secrets are not part of it, as in Docker. `builder prune` (`--filter until=24h`, `--keep-storage 1GB`) and `system prune` remove it, and `system df` shows its size.
+What each `RUN` changes is kept in `ELFO_HOME\buildcache` and reused while everything before it is the same: the base image, the instructions, the content of the copied files, the build arguments and the `run` options. Secrets are not part of it, as in Docker. `builder prune` (`--filter until=24h`, `--filter id=`, `--filter type=`, `--keep-storage 1GB`) and `system prune` remove it, and `system df` shows its size.
 
 The same cache travels with `--cache-to` and `--cache-from`: to a registry, to a folder or inside the image (`inline`). As in Docker, `mode=min` (the default) carries the steps whose layer is in the image and `mode=max` every step. The entries are Elfo's own: a cache written by BuildKit is not read, and BuildKit does not read Elfo's.
 

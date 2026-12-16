@@ -501,6 +501,48 @@ fn docker_build_with_buildkit() {
         }
     }
     assert!(cache.join("index.json").is_file());
+    // The builder's cache and history.
+    let said = |args: &[&str]| {
+        let o = docker(args);
+        assert!(o.status.success(), "{}", describe(&o));
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    said(&[
+        "build",
+        "--build-context",
+        &context,
+        "--secret",
+        secret,
+        "--ssh",
+        &agent_key,
+        ".",
+    ]);
+    let used = said(&["buildx", "du"]);
+    assert!(!used.contains("Total:\t\t0B"), "{used}");
+    assert!(
+        !said(&["system", "df", "--format", "{{.Type}} {{.TotalCount}}"]).contains("Build Cache 0")
+    );
+    let format = ["buildx", "history", "ls", "--format", "{{.Ref}}"];
+    let kept = said(&format);
+    let last = kept.lines().next().expect("a build in the history");
+    let last = last.rsplit('/').next().expect("its id");
+    let logs = docker(&["buildx", "history", "logs", last]);
+    assert!(
+        String::from_utf8_lossy(&logs.stderr).contains("exporting"),
+        "{}",
+        describe(&logs)
+    );
+    said(&["buildx", "history", "rm", last]);
+    assert!(!said(&format).contains(last));
+    // A filter that matches nothing keeps everything.
+    said(&["builder", "prune", "-f", "--filter", "id=nothing"]);
+    assert_eq!(
+        said(&["buildx", "du"]).lines().count(),
+        used.lines().count()
+    );
+    said(&["builder", "prune", "-f"]);
+    let used = said(&["buildx", "du"]);
+    assert!(used.contains("Total:\t\t0B"), "{used}");
     let history = docker(&["history", "--format", "{{.CreatedBy}}", "bk"]);
     assert!(history.status.success(), "{}", describe(&history));
     assert!(

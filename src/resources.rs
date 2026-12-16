@@ -1892,6 +1892,7 @@ fn system_prune(args: &[String]) -> i32 {
 pub fn builder_prune(args: &[String]) -> i32 {
     let mut idle = std::time::Duration::ZERO;
     let (mut keep, mut confirmed) = (0, false);
+    let mut filters = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let (key, inline) = match a.split_once('=') {
@@ -1921,7 +1922,8 @@ pub fn builder_prune(args: &[String]) -> i32 {
                     .strip_prefix("until=")
                     .or_else(|| v.strip_prefix("unused-for="))
                 else {
-                    return fail(format!("--filter {v}: only until= is supported"));
+                    filters.push(v);
+                    continue;
                 };
                 match crate::health::duration(t) {
                     Ok(d) => idle = d,
@@ -1938,7 +1940,7 @@ pub fn builder_prune(args: &[String]) -> i32 {
     if !confirm(&flags, "This will remove the build cache.") {
         return 0;
     }
-    let (_, bytes) = crate::build_cache::prune(idle, keep);
+    let (_, bytes) = crate::build_cache::prune_matching(idle, keep, &filters);
     println!("Total:\t{}", human(bytes));
     0
 }
