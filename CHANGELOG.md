@@ -52,6 +52,8 @@ sound, game controllers, the graphics card and a much larger GUI.
 
 ### Fixed
 
+- `--cache-to` replaced a cache that BuildKit had written under the same name, which lost it; it
+  is now refused.
 - `rm` on a single file mounted with `-v` deleted the file on Windows; it now fails with
   `EBUSY`, as on Linux.
 - `apt-get` on Debian and Ubuntu images stopped with "stack smashing detected".

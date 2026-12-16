@@ -113,6 +113,33 @@ fn pack(entries: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, Blobs), String> {
     Ok((manifest.to_string().into_bytes(), blobs))
 }
 
+/// The media type of BuildKit's cache config: what marks a manifest as one of its caches.
+const BUILDKIT_CONFIG: &str = "application/vnd.buildkit.cacheconfig.v0";
+
+/// Whether `data` is a cache BuildKit wrote: an image manifest or an index naming a cache
+/// config, or the config itself, as the object stores keep it.
+fn is_buildkit(data: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(data) else {
+        return false;
+    };
+    let is_config = |d: &Value| d["mediaType"] == BUILDKIT_CONFIG;
+    is_config(&v["config"])
+        || v["manifests"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(is_config))
+        || (v["schemaVersion"].is_null() && v["records"].is_array())
+}
+
+/// Elfo's format replaces only Elfo's: a BuildKit cache under the same name is left alone.
+fn refuse_foreign(at: &str, there: Option<Vec<u8>>) -> Result<(), String> {
+    match there {
+        Some(data) if is_buildkit(&data) => Err(format!(
+            "{at} holds a BuildKit cache, which would be lost: use another name"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Keeps the entries of a manifest the local cache does not have; `blob` reads by digest.
 /// An image with `inline` cache names its layers in the config.
 fn keep(
@@ -167,6 +194,21 @@ fn read_index(folder: &Path) -> Result<Vec<Value>, String> {
 }
 
 const TAG: &str = "org.opencontainers.image.ref.name";
+
+/// The manifest a layout has under `tag`, if any.
+fn tagged(folder: &Path, tag: &str) -> Result<Option<Vec<u8>>, String> {
+    if !folder.join("index.json").is_file() {
+        return Ok(None);
+    }
+    let digest = read_index(folder)?
+        .iter()
+        .find(|m| m["annotations"][TAG] == tag)
+        .and_then(|m| m["digest"].as_str().map(str::to_string));
+    let Some(digest) = digest else {
+        return Ok(None);
+    };
+    Ok(std::fs::read(blob_file(folder, &digest)?).ok())
+}
 
 /// Writes a manifest and its blobs as an OCI image layout, under `tag`.
 fn write_layout(
@@ -251,6 +293,8 @@ fn import_store(store: &dyn cloud::Store) -> Result<usize, String> {
 }
 
 fn export_store(store: &dyn cloud::Store, entries: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let name = store.manifest();
+    refuse_foreign(&name, store.get(&name)?)?;
     let (manifest, blobs) = pack(entries)?;
     for (digest, data) in &blobs {
         let at = object(digest);
@@ -311,7 +355,9 @@ pub fn export(spec: &Spec, entries: &[(String, Vec<u8>)]) -> Result<(), String> 
     match spec.kind.as_str() {
         "registry" => {
             let (manifest, blobs) = pack(entries)?;
-            let mut remote = registry::Repository::open(spec.reference()?, "pull,push")?;
+            let reference = spec.reference()?;
+            let mut remote = registry::Repository::open(reference, "pull,push")?;
+            refuse_foreign(reference, remote.tagged()?)?;
             for (digest, data) in &blobs {
                 remote.upload(digest, data)?;
             }
@@ -320,8 +366,11 @@ pub fn export(spec: &Spec, entries: &[(String, Vec<u8>)]) -> Result<(), String> 
         "local" => {
             let folder = spec.folder(["dest", "destination"])?;
             let (manifest, blobs) = pack(entries)?;
-            let tag = Some(spec.get("tag")).filter(|t| !t.is_empty());
-            write_layout(folder, tag.unwrap_or("latest"), &manifest, &blobs)
+            let tag = Some(spec.get("tag"))
+                .filter(|t| !t.is_empty())
+                .unwrap_or("latest");
+            refuse_foreign(&folder.display().to_string(), tagged(folder, tag)?)?;
+            write_layout(folder, tag, &manifest, &blobs)
         }
         // The builder writes it into the image's config.
         "inline" => Ok(()),
@@ -356,6 +405,20 @@ mod tests {
         let m: Value = serde_json::from_slice(&manifest).expect("json");
         assert_eq!(m["layers"][0]["annotations"][KEY], "a".repeat(64));
         std::fs::remove_dir_all(&folder).expect("remove");
+    }
+
+    #[test]
+    fn a_buildkit_cache_is_recognised() {
+        let config = r#"{"mediaType":"application/vnd.buildkit.cacheconfig.v0"}"#;
+        assert!(is_buildkit(
+            format!(r#"{{"schemaVersion":2,"config":{config}}}"#).as_bytes()
+        ));
+        assert!(is_buildkit(
+            format!(r#"{{"schemaVersion":2,"manifests":[{config}]}}"#).as_bytes()
+        ));
+        assert!(is_buildkit(br#"{"layers":[],"records":[]}"#));
+        let entries = [("a".repeat(64), b"layer".to_vec())];
+        assert!(!is_buildkit(&pack(&entries).expect("pack").0));
     }
 
     #[test]

@@ -737,6 +737,20 @@ impl Repository {
         Ok(m)
     }
 
+    /// What the tag holds, as it is (an index is not followed); `None` when there is no tag.
+    pub fn tagged(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let url = format!(
+            "{}/v2/{}/manifests/{}",
+            self.client.base, self.client.repo, self.tag
+        );
+        let r = self.client.call("GET", &url, KINDS, "", &[])?;
+        match r.status {
+            200 => Ok(Some(r.body)),
+            404 => Ok(None),
+            status => Err(format!("{url}: HTTP {status}")),
+        }
+    }
+
     pub fn blob(&mut self, digest: &str) -> Result<Vec<u8>, String> {
         let body = self.client.get(&format!("blobs/{digest}"), "*/*")?.body;
         if digest.strip_prefix("sha256:") != Some(&sha256::hex(&body)) {
