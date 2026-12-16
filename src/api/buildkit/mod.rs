@@ -92,6 +92,8 @@ struct State {
     results: HashMap<String, solve::Built>,
     /// What the client's frontend returned: a result or an error.
     returned: Option<Result<Vec<u8>, String>>,
+    /// The lines of the Dockerfile a step failed at (`errdefs.Source`).
+    source: Option<Vec<u8>>,
 }
 
 #[derive(Default)]

@@ -561,26 +561,15 @@ pub fn check(
 
 /// The lines of one warning, as `docker build --check` shows them.
 pub fn show(w: &Warning, file: &str, text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut s = format!(
-        "\nWARNING: {} - {}\n{} (line {})\n{file}:{}\n--------------------\n",
+    format!(
+        "\nWARNING: {} - {}\n{} (line {})\n{file}:{}\n{}",
         w.rule,
         w.url(),
         w.detail,
         w.start,
-        w.start
-    );
-    let first = w.start.saturating_sub(3).max(1);
-    for n in first..=(w.end + 2).min(lines.len()) {
-        let mark = if n >= w.start && n <= w.end {
-            ">>>"
-        } else {
-            "   "
-        };
-        s.push_str(&format!("{n:>4} | {mark} {}\n", lines[n - 1]));
-    }
-    s.push_str("--------------------\n");
-    s
+        w.start,
+        crate::progress::excerpt(text, w.start, w.end)
+    )
 }
 
 fn location(start: usize, end: usize) -> Value {

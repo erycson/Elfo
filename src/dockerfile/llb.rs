@@ -196,6 +196,10 @@ pub struct Solver<'a, 'b> {
     /// The names a frontend gave the operations (`llb.customname`): what the progress shows.
     names: HashMap<String, String>,
     solved: HashMap<String, Vec<Out>>,
+    /// Where in its source each operation comes from: file, text and lines.
+    lines: HashMap<String, (String, String, usize, usize)>,
+    /// The failure was already placed: the innermost operation is the one that says where.
+    placed: bool,
 }
 
 impl<'a, 'b> Solver<'a, 'b> {
@@ -207,6 +211,8 @@ impl<'a, 'b> Solver<'a, 'b> {
             uncached: HashMap::new(),
             names: HashMap::new(),
             solved: HashMap::new(),
+            lines: HashMap::new(),
+            placed: false,
         }
     }
 
@@ -230,6 +236,9 @@ impl<'a, 'b> Solver<'a, 'b> {
                 self.names.insert(proto::string(entry, 1), name);
             }
         }
+        if let Some(source) = message(definition, 3) {
+            self.map_lines(source);
+        }
         let Some(last) = last else {
             return Ok(Out::default());
         };
@@ -240,6 +249,39 @@ impl<'a, 'b> Solver<'a, 'b> {
         }
     }
 
+    /// `pb.Source`: the files the definition was made from and the lines of each operation.
+    fn map_lines(&mut self, source: &[u8]) {
+        let infos: Vec<(String, String)> = proto::all(source, 2)
+            .map(|i| {
+                let text = String::from_utf8_lossy(proto::bytes(i, 2)).into_owned();
+                (proto::string(i, 1), text)
+            })
+            .collect();
+        for entry in proto::all(source, 1) {
+            let found = proto::all(proto::bytes(entry, 2), 1).find_map(|location| {
+                let (file, text) = infos.get(proto::uint(location, 1) as usize)?;
+                let ranges: Vec<&[u8]> = proto::all(location, 2).collect();
+                let line =
+                    |range: &[u8], end: u32| proto::uint(proto::bytes(range, end), 1) as usize;
+                let start = ranges.iter().map(|r| line(r, 1)).min()?;
+                let end = ranges.iter().map(|r| line(r, 2)).max()?;
+                Some((file.clone(), text.clone(), start, end.max(start)))
+            });
+            if let Some(found) = found {
+                self.lines.insert(proto::string(entry, 1), found);
+            }
+        }
+    }
+
+    fn place(&mut self, digest: &str) {
+        if !self.placed
+            && let Some((file, text, start, end)) = self.lines.get(digest)
+        {
+            self.placed = true;
+            crate::progress::failed_at(Some(file), text, *start, *end);
+        }
+    }
+
     fn output(&mut self, digest: &str, index: i64) -> Result<Out, String> {
         if !self.solved.contains_key(digest) {
             let op = self
@@ -247,7 +289,7 @@ impl<'a, 'b> Solver<'a, 'b> {
                 .get(digest)
                 .cloned()
                 .ok_or_else(|| format!("unknown operation {digest}"))?;
-            let outputs = self.op(digest, &op)?;
+            let outputs = self.op(digest, &op).inspect_err(|_| self.place(digest))?;
             self.solved.insert(digest.to_string(), outputs);
         }
         usize::try_from(index)
@@ -1030,7 +1072,10 @@ fn copy_action(copy: &[u8], nodes: &mut Nodes, from: &Nodes) -> Result<(), Strin
         exclude: strings(copy, 13),
     };
     let source = normalize(&source);
-    let sources: Vec<String> = if wildcard && source.contains(['*', '?', '[']) {
+    // Every copy of the Dockerfile frontend allows wildcards: only a source that has one may
+    // match nothing.
+    let wildcard = wildcard && source.contains(['*', '?', '[']);
+    let sources: Vec<String> = if wildcard {
         from.keys()
             .filter(|p| super::glob_match_text(&source, p))
             .cloned()

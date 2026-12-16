@@ -845,6 +845,7 @@ fn run(a: &[String]) -> Result<u8, String> {
             wanted.flag(flag, value)?;
         }
         let started = now();
+        crate::progress::dockerfile(o.file.as_deref().unwrap_or("Dockerfile"));
         let request = dockerfile::Request {
             text: &text,
             context: &ctx,

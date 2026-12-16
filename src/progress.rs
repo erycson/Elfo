@@ -47,3 +47,37 @@ pub fn cached() {
 pub fn log(stream: u8, data: &[u8]) {
     emit(&json!({"v": CURRENT.load(Relaxed), "s": stream, "log": crate::registry::base64(data)}));
 }
+
+/// The name of the Dockerfile of this build, as an error shows it.
+static DOCKERFILE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn dockerfile(path: &str) {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let name = if name == "-" { "Dockerfile" } else { name };
+    *DOCKERFILE.lock().expect("name") = name.to_string();
+}
+
+/// The lines `start..=end` (from 1) of `text` with those around them, as BuildKit marks them.
+pub fn excerpt(text: &str, start: usize, end: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut s = String::from("--------------------\n");
+    for n in start.saturating_sub(3).max(1)..=(end + 2).min(lines.len()) {
+        let mark = if n >= start && n <= end { ">>>" } else { "   " };
+        s.push_str(&format!("{n:>4} | {mark} {}\n", lines[n - 1]));
+    }
+    s.push_str("--------------------\n");
+    s
+}
+
+/// Where in a Dockerfile the build failed: shown, or told to the service that runs the build.
+/// `file` is the one a definition names; without it, the build's own.
+pub fn failed_at(file: Option<&str>, text: &str, start: usize, end: usize) {
+    let own = || DOCKERFILE.lock().expect("name").clone();
+    let file = file.map_or_else(own, str::to_string);
+    if enabled() {
+        let data = crate::registry::base64(text.as_bytes());
+        emit(&json!({"source": {"file": file, "data": data, "start": start, "end": end}}));
+    } else {
+        eprint!("{file}:{start}\n{}", excerpt(text, start, end));
+    }
+}

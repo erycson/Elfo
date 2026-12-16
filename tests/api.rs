@@ -544,6 +544,21 @@ fn docker_build_with_buildkit() {
         }
     }
     assert!(cache.join("index.json").is_file());
+    // A failure shows the lines of the Dockerfile it happened at.
+    std::fs::write(
+        ctx.join("Failing.Dockerfile"),
+        "FROM bb\n# why\nRUN [\"/bin/busybox\", \"false\"]\n",
+    )
+    .expect("write");
+    let failed = docker(&["build", "-f", "Failing.Dockerfile", "."]);
+    let text = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success()
+            && text.contains("Failing.Dockerfile:3")
+            && text.contains("   3 | >>> RUN"),
+        "{}",
+        describe(&failed)
+    );
     // The builder's cache and history.
     let said = |args: &[&str]| {
         let o = docker(args);

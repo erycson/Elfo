@@ -1955,8 +1955,12 @@ fn stages(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
         .map(|(n, (i, r))| (first + n + 1, i.clone(), r.clone()))
         .collect();
     let (mut stage, mut step, mut seen) = (0, 0, 0);
+    let lines = located(p.text);
     while let Some((num, inst, rest)) = queue.pop_front() {
         let context = |e: String| {
+            if let Some(i) = lines.get(num - 1) {
+                crate::progress::failed_at(None, p.text, i.start, i.end);
+            }
             if e.starts_with("process \"") {
                 e
             } else {

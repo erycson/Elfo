@@ -158,13 +158,22 @@ impl Call {
     }
 
     /// Ends the answer.
-    pub fn end(mut self, code: u32, message: &str) -> io::Result<()> {
+    pub fn end(self, code: u32, message: &str) -> io::Result<()> {
+        self.end_with(code, message, None)
+    }
+
+    /// Ends the answer with the details of an error (a `google.rpc.Status`).
+    pub fn end_with(mut self, code: u32, message: &str, details: Option<&[u8]>) -> io::Result<()> {
         self.respond_head()?;
         let code = code.to_string();
         let message = encode_message(message);
         let mut trailers = vec![("grpc-status", code.as_str())];
         if !message.is_empty() {
             trailers.push(("grpc-message", message.as_str()));
+        }
+        let details = details.map(crate::registry::base64);
+        if let Some(details) = &details {
+            trailers.push(("grpc-status-details-bin", details.as_str()));
         }
         self.exchange.send_headers(&trailers, true)
     }

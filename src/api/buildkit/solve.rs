@@ -207,8 +207,33 @@ pub fn frontend(call: Call, id: &str, request: &[u8]) -> io::Result<()> {
             response.message(3, &result);
             reply(call, &response)
         }
-        Err(e) => call.end(grpc::UNKNOWN, &e),
+        Err(e) => refuse(call, &build, &e),
     }
+}
+
+/// Ends a solve that failed, saying where in the Dockerfile when that is known.
+fn refuse(call: Call, build: &Build, message: &str) -> io::Result<()> {
+    let details = build.update(|s| s.source.clone()).map(|source| {
+        let mut any = Writer::new();
+        any.string(1, "github.com/moby/buildkit/errdefs.Source+json")
+            .bytes(2, &source);
+        let mut status = Writer::new();
+        status.uint(1, u64::from(grpc::UNKNOWN)).string(2, message);
+        status.message(3, &any);
+        status.0
+    });
+    call.end_with(grpc::UNKNOWN, message, details.as_deref())
+}
+
+/// `errdefs.Source` of the event a build tells where it failed with. It travels as the JSON of
+/// the Go structure, as its type URL says.
+fn source_of(event: &Value) -> Vec<u8> {
+    serde_json::json!({
+        "info": {"filename": event["file"], "data": event["data"], "language": "Dockerfile"},
+        "ranges": [{"start": {"line": event["start"]}, "end": {"line": event["end"]}}],
+    })
+    .to_string()
+    .into_bytes()
 }
 
 fn config_of(image: &Path) -> Result<Vec<u8>, String> {
@@ -354,7 +379,7 @@ pub fn control(call: Call, request: &[u8]) -> io::Result<()> {
             }
             reply(call, &r)
         }
-        Err(e) => call.end(grpc::UNKNOWN, &e),
+        Err(e) => refuse(call, &build, &e),
     }
 }
 
@@ -816,7 +841,10 @@ fn dockerfile(
                 own.is_file().then_some(own.as_path()),
                 dir,
             )?;
-            let stored = dir.join("Dockerfile");
+            // Under the name the client knows it by, which errors and warnings show.
+            let stored = dir.join("stored");
+            std::fs::create_dir_all(&stored).map_err(|e| e.to_string())?;
+            let stored = stored.join(Path::new(file).file_name().unwrap_or("Dockerfile".as_ref()));
             std::fs::write(&stored, &text).map_err(|e| e.to_string())?;
             args.extend(["-f".to_string(), stored.to_string_lossy().into_owned()]);
             context.to_string_lossy().into_owned()
@@ -1073,6 +1101,11 @@ fn run(build: &Arc<Build>, mut command: Command) -> Result<(), String> {
         let Ok(event) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
+        if !event["source"].is_null() {
+            let source = source_of(&event["source"]);
+            build.update(|s| s.source = Some(source));
+            continue;
+        }
         let id = event["v"].as_u64().unwrap_or(0);
         if let Some(name) = event["name"].as_str() {
             steps.insert(id, Vertex::new(build, name));
