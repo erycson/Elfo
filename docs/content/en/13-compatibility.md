@@ -28,6 +28,6 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 
 - The Docker API (`elfo api`) has no BuildKit service: `docker build` needs `DOCKER_BUILDKIT=0`. `docker rename` of a running container is refused.
 - Memory plus swap counts the pages with content and the data of every `read`. A page a program fills with zeros by its own instructions (`memset` on new memory) is given back by Windows if it pages it out before the loader looks, and is then not counted.
-- A `type: tmpfs` volume is not shared between containers running at the same time, and `type: nfs` volumes are not supported: Windows only has an NFS client as an optional feature that needs an administrator.
+- `type: nfs` volumes are not supported: Windows only has an NFS client as an optional feature that needs an administrator.
 - IPv6 addresses of containers (`--ip6`, `ipv6_address`) are shown but not routed.
 - The build forwards no SSH agent, makes no attestations and keeps its cache only in folders, not in a registry.

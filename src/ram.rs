@@ -118,12 +118,12 @@ const SEAL_WRITE: u32 = 8;
 const SEAL_WRITE_FUTURE: u32 = 0x10;
 
 /// All the files that exist (fork and the sweep need them). With the lock held.
-fn all() -> &'static mut Vector {
-    let p = common::nodes_root();
+fn all(near: u64) -> &'static mut Vector {
+    let p = common::nodes_root(near);
     // SAFETY: header field; zero means "not created yet".
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<Vector>()).expect("common memory");
+            *p = common::allocate_by(near, size_of::<Vector>()).expect("common memory");
         }
         &mut *(*p as *mut Vector)
     }
@@ -180,7 +180,7 @@ fn leave(owners: &mut Vector, holds: impl Fn(u32) -> bool) {
 
 /// Delivers the section to all processes of the tree.
 fn distribute(sec: &Section, copies: &mut Vector) {
-    let mut pids = common::processes();
+    let mut pids = common::processes(copies.home());
     if !pids.contains(&self_pid()) {
         pids.push(self_pid());
     }
@@ -196,7 +196,7 @@ fn release_seg(s: &mut Seg) {
     if s.id == 0 {
         return;
     }
-    let alive = common::processes();
+    let alive = common::processes(s.copies.home());
     // SAFETY: the copies vector is of (pid, handle).
     for &(pid, h) in unsafe { s.copies.slice::<(u32, u32)>() }.iter() {
         if pid == self_pid() || alive.contains(&pid) {
@@ -245,7 +245,7 @@ fn maybe_delete(no: u64) {
     n.segs.release::<Seg>();
     n.owners.release::<u32>();
     n.target.release::<u8>();
-    let t = all();
+    let t = all(no);
     // SAFETY: the nodes vector is of u64.
     if let Some(i) = unsafe { t.slice::<u64>() }.iter().position(|&x| x == no) {
         t.remove::<u64>(i);
@@ -253,12 +253,21 @@ fn maybe_delete(no: u64) {
     common::release(no, size_of::<Node>());
 }
 
-/// A container that joins an IPC namespace takes its own handle to every segment there is, so
-/// that they last as long as it does.
-pub fn adopt() {
+/// The files of every heap this process maps.
+fn listed() -> Vec<u64> {
+    common::bases()
+        .into_iter()
+        // SAFETY: the nodes vector is of u64.
+        .flat_map(|h| unsafe { all(h).slice::<u64>() }.to_vec())
+        .collect()
+}
+
+/// A container that joins an IPC namespace or mounts a `tmpfs` volume takes its own handle to
+/// every segment there is in what it shares (`heap`), so that they last as long as it does.
+pub fn adopt(heap: u64) {
     let _t = common::lock();
     // SAFETY: the nodes vector is of u64.
-    for &no in unsafe { all().slice::<u64>() }.to_vec().iter() {
+    for &no in unsafe { all(heap).slice::<u64>() }.to_vec().iter() {
         // SAFETY: node from the list.
         let n = unsafe { &mut *(no as *mut Node) };
         // SAFETY: vector of Seg.
@@ -288,11 +297,10 @@ fn own_copy(copies: &mut Vector) -> Option<u32> {
 /// Removes the owners that died without notice (SIGKILL) and deletes what is left with nobody.
 pub fn scan() {
     let _t = common::lock();
-    let mut alive = common::processes();
-    alive.push(self_pid());
-    // SAFETY: the nodes vector is of u64; the copy allows deleting during the loop.
-    let list = unsafe { all().slice::<u64>() }.to_vec();
-    for no in list {
+    // The copy allows deleting during the loop.
+    for no in listed() {
+        let mut alive = common::processes(no);
+        alive.push(self_pid());
         // SAFETY: node from the list.
         leave(&mut unsafe { &mut *(no as *mut Node) }.owners, |p| {
             // 0: a descriptor on its way via `SCM_RIGHTS`.
@@ -311,8 +319,7 @@ pub fn to_child(child: u32) {
         .filter(|(_, w)| w.strong_count() > 0)
         .map(|(&no, _)| no)
         .collect();
-    // SAFETY: the nodes vector is of u64.
-    for &no in unsafe { all().slice::<u64>() }.iter() {
+    for no in listed() {
         // SAFETY: node from the list.
         let n = unsafe { &mut *(no as *mut Node) };
         // A dead process may have had the same pid.
@@ -454,22 +461,28 @@ fn cut_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) ->
 
 impl RamNode {
     pub fn new() -> Arc<RamNode> {
-        RamNode::create(S_IFREG | 0o644, step_configured())
+        RamNode::create(0, S_IFREG | 0o644, step_configured())
     }
 
     /// File, directory or link, depending on the type in `mode`. No name yet.
     pub fn with_mode(mode: u32) -> Arc<RamNode> {
-        RamNode::create(mode, step_configured())
+        RamNode::create(0, mode, step_configured())
+    }
+
+    /// The same, in the memory that holds `near` (that of a `tmpfs` volume).
+    fn near(near: u64, mode: u32) -> Arc<RamNode> {
+        RamNode::create(near, mode, step_configured())
     }
 
     #[cfg(test)]
     fn with_step(step: u64) -> Arc<RamNode> {
-        RamNode::create(S_IFREG | 0o644, step)
+        RamNode::create(0, S_IFREG | 0o644, step)
     }
 
-    fn create(mode: u32, step: u64) -> Arc<RamNode> {
+    fn create(near: u64, mode: u32, step: u64) -> Arc<RamNode> {
         let _t = common::lock();
-        let no = common::allocate(size_of::<Node>()).expect("temp FS common memory exhausted");
+        let no =
+            common::allocate_by(near, size_of::<Node>()).expect("temp FS common memory exhausted");
         let ino = new_id();
         // SAFETY: new block, zeroed (empty vectors).
         unsafe {
@@ -480,7 +493,7 @@ impl RamNode {
             // Only a memfd that asks accepts seals.
             n.seals = SEAL_SEAL;
         }
-        all().push(no).expect("common memory");
+        all(no).push(no).expect("common memory");
         RamNode::local(no, ino)
     }
 
@@ -573,7 +586,7 @@ impl RamNode {
     fn name(&self, more: bool) {
         self.with(|n, _| {
             if more {
-                common::add_growth(n.len);
+                common::add_growth(self.no, n.len);
             }
             n.names = if more { n.names + 1 } else { n.names - 1 };
         });
@@ -709,7 +722,7 @@ impl RamNode {
             self.with(|n, _| {
                 n.image = data.as_ptr() as u64;
                 n.len = data.len() as u64;
-                common::add_growth(n.len);
+                common::add_growth(self.no, n.len);
             });
         }
     }
@@ -759,7 +772,7 @@ impl RamNode {
                 std::ptr::copy(src.as_ptr(), (v + inside) as *mut u8, src.len());
             }
         }
-        common::add_growth(end.saturating_sub(n.len));
+        common::add_growth(n.segs.home(), end.saturating_sub(n.len));
         n.len = n.len.max(end);
         Ok(data.len())
     }
@@ -804,7 +817,7 @@ impl RamNode {
                     n.segs.remove::<Seg>(n.segs.len() - 1);
                 }
             }
-            common::add_growth(new_len.saturating_sub(n.len));
+            common::add_growth(self.no, new_len.saturating_sub(n.len));
             n.len = new_len;
             Ok(())
         })

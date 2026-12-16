@@ -1242,6 +1242,12 @@ impl Image {
             let mut own = own.unwrap_or("").split(' ').map(|v| v.parse::<u32>().ok());
             let mut next = |or| own.next().flatten().unwrap_or(or);
             let (mode, uid, gid) = (next(0o1777), next(0), next(0));
+            // The folders above the mount point exist, as Docker makes them.
+            for (slash, _) in t.match_indices('/').skip(1) {
+                if !files::present(&t[..slash]) {
+                    files::seed(&t[..slash], S_IFDIR | 0o755, 0, 0, &[], None)?;
+                }
+            }
             files::seed(t, S_IFDIR | mode, uid, gid, &[], None)?;
         }
         // Docker mounts a tmpfs of `shm_size` on /dev/shm in every container, unless the IPC

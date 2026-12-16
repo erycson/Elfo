@@ -217,7 +217,103 @@ pub fn init(root: PathBuf, tmpfs: &[String]) {
 pub fn share_ipc() {
     if crate::ram::common::join() {
         with(|t| t.ram.share_shm(crate::limits::shm_size()));
-        crate::ram::adopt();
+        crate::ram::adopt(crate::ram::common::bases()[0]);
+    }
+}
+
+/// Mounts the `tmpfs` volumes `(mount point, volume, nocopy)`: the memory of each is the one the
+/// other running containers that use it have. The first of them fills it with what the image
+/// has there.
+pub fn share_volumes(volumes: &[(String, String, bool)]) -> Result<(), String> {
+    if volumes.is_empty() {
+        return Ok(());
+    }
+    // Another `ELFO_HOME` is another host: its volumes are apart.
+    let home = std::env::var("ELFO_HOME")
+        .unwrap_or_default()
+        .to_lowercase();
+    let keys: Vec<u64> = volumes
+        .iter()
+        .map(|(_, name, _)| {
+            format!("{home}\n{name}")
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+                    (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3)
+                })
+        })
+        .collect();
+    let bases = crate::ram::common::attach(&keys)?;
+    let _t = crate::ram::common::lock();
+    let mut mounted = Vec::new();
+    for ((guest, _, nocopy), base) in volumes.iter().zip(bases) {
+        let Some(guest) = norm(guest) else { continue };
+        let (volume, fresh) = Space::volume(base);
+        with(|t| fill_volume(t, &guest, volume, fresh, *nocopy));
+        crate::ram::adopt(base);
+        mounted.push((guest, volume));
+    }
+    Space::mount(mounted);
+    Ok(())
+}
+
+/// Moves what the image has at `guest` into the volume if it is new, and hides it otherwise.
+fn fill_volume(t: &mut Table, guest: &str, volume: Space, fresh: bool, nocopy: bool) {
+    let prefix = format!("{guest}/");
+    let inside = t.ram.paths(&prefix);
+    if fresh {
+        // The files copied so far, so that two names of one stay two names of one.
+        let mut copies: BTreeMap<u64, Node> = BTreeMap::new();
+        for path in std::iter::once(guest.to_string()).chain(inside.iter().cloned()) {
+            if nocopy && path != guest {
+                break;
+            }
+            let Some(entry) = t.ram.get(&path) else {
+                continue;
+            };
+            let key = match &path[guest.len()..] {
+                "" => "/".to_string(),
+                rest => rest.to_string(),
+            };
+            let old = entry.no();
+            let new = copies.entry(old.meta.ino).or_insert_with(|| {
+                let attr = old.meta.attr();
+                let new = volume.file(attr.mode);
+                if let RamEntry::File(_) = entry {
+                    copy_contents(old, &new);
+                }
+                if let RamEntry::Link(_, target) = &entry {
+                    new.define_target(target);
+                }
+                new.meta.change(|a| {
+                    let nlink = a.nlink;
+                    *a = attr;
+                    a.nlink = nlink;
+                });
+                new
+            });
+            let new = Arc::clone(new);
+            let entry = match entry {
+                RamEntry::Dir(_) => RamEntry::Dir(new),
+                RamEntry::Link(_, target) => RamEntry::Link(new, target),
+                RamEntry::File(_) => RamEntry::File(new),
+            };
+            volume.insert(key, entry);
+        }
+    }
+    for path in inside {
+        t.ram.remove(&path);
+    }
+}
+
+fn copy_contents(from: &RamNode, to: &RamNode) {
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut at = 0;
+    loop {
+        let n = from.read_at(at, &mut buffer);
+        if n == 0 || to.write_at(at, &buffer[..n]).is_err() {
+            return;
+        }
+        at += n as u64;
     }
 }
 
@@ -1359,8 +1455,7 @@ fn open_ram(
             if flags & O_CREAT == 0 {
                 return -ENOENT;
             }
-            let n: Node = RamNode::new();
-            n.meta.change(|a| a.mode = S_IFREG | perm);
+            let n: Node = t.ram.node(key, S_IFREG | perm);
             t.ram
                 .insert(key.to_string(), RamEntry::File(Arc::clone(&n)));
             n

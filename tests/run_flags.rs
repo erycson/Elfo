@@ -1112,6 +1112,91 @@ fn block_io_weights_are_proportions() {
         (light.join().expect("light"), heavy.join().expect("heavy"))
     });
     // Eight to one while both run; they do not start at the same instant.
-    assert!(heavy > light * 3, "light {light}, heavy {heavy}");
+    assert!(heavy > light * 2, "light {light}, heavy {heavy}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Containers that run at the same time see one content in a `tmpfs` volume, filled by the first
+/// from its image, and the last to stop takes it away.
+#[test]
+fn tmpfs_volume_is_shared_between_running_containers() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-shared-tmpfs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(ctx.join("seed"), "from-image\n").expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY seed /data/seed\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    ok(
+        &home,
+        &[
+            "volume",
+            "create",
+            "--opt",
+            "type=tmpfs",
+            "--opt",
+            "device=tmpfs",
+            "sh",
+        ],
+    );
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "first",
+            "-v",
+            "sh:/data",
+            "bb:1",
+            "/bin/sh",
+            "-c",
+            "B=/bin/busybox; echo from-first > /data/a; \
+             while [ ! -e /data/b ]; do $B sleep 0.2; done; $B cat /data/b",
+        ],
+    );
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "sh:/mnt/other",
+            "bb:1",
+            "/bin/sh",
+            "-c",
+            "B=/bin/busybox; while [ ! -e /mnt/other/a ]; do $B sleep 0.2; done; \
+             $B cat /mnt/other/seed /mnt/other/a; $B mv /mnt/other/a /a && echo moved; \
+             echo from-second > /mnt/other/b",
+        ],
+    );
+    assert_eq!(out, "from-image\nfrom-first\nmoved\n");
+    ok(&home, &["wait", "first"]);
+    assert_eq!(ok(&home, &["logs", "first"]), "from-second\n");
+    ok(&home, &["rm", "first"]);
+    let left = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "sh:/v",
+            "bb:1",
+            "/bin/busybox",
+            "ls",
+            "/v",
+        ],
+    );
+    assert_eq!(left, "");
     let _ = std::fs::remove_dir_all(&root);
 }

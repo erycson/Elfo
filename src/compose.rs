@@ -96,6 +96,8 @@ pub struct Manifest {
     pub volumes: Vec<VolumeDecl>,
     /// Memory-only folders (`tmpfs`).
     pub tmpfs: Vec<String>,
+    /// Those of them that are volumes: the mount point, the volume and `nocopy`.
+    pub shared_tmpfs: Vec<(String, String, bool)>,
     /// Per-process committed-memory limit, in bytes.
     pub memory: Option<u64>,
     /// Maximum number of simultaneous processes.

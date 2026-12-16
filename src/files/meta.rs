@@ -120,6 +120,10 @@ impl Meta {
         f(unsafe { &mut *(self.a as *mut Attr) })
     }
 
+    pub fn attr(&self) -> Attr {
+        self.with(|a| *a)
+    }
+
     pub fn change(&self, f: impl FnOnce(&mut Attr)) {
         self.with(|a| {
             f(a);

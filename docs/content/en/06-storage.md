@@ -56,7 +56,7 @@ When a named or anonymous volume (under `ELFO_HOME\volumes`) is empty, not read-
 
 | Options | Mount |
 | --- | --- |
-| `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memory. Each container that mounts the volume has its own content, gone when it stops |
+| `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memory, shared by the containers that mount the volume at the same time (the first fills it with what its image has there); gone when the last one stops |
 | `type=none`, `o=bind`, `device=<folder>` | The folder of the host |
 | `type=cifs`, `device=//server/share[/dir]`, `o=username=,password=,domain=,addr=` | The Windows share, through the Windows SMB client; without `username`, the credentials of your session. `vers` and `port` are chosen by Windows |
 

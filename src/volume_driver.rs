@@ -210,6 +210,7 @@ pub fn apply(m: &mut Manifest) -> Result<(), String> {
                 let name = named(&host).map(|x| x.0).unwrap_or_default();
                 if let Backing::Tmpfs(o) = backing(&options_of(&name))? {
                     crate::compose::tmpfs_options(&v.guest, &o, m)?;
+                    m.shared_tmpfs.push((v.guest.clone(), name, v.nocopy));
                     m.tmpfs.push(v.guest);
                 }
             }

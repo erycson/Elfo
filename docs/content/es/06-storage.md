@@ -56,7 +56,7 @@ Cuando un volumen con nombre o anónimo (bajo `ELFO_HOME\volumes`) está vacío,
 
 | Opciones | Montaje |
 | --- | --- |
-| `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memoria. Cada contenedor que monta el volumen tiene su propio contenido, que desaparece cuando se detiene |
+| `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memoria, compartida por los contenedores que montan el volumen a la vez (el primero lo llena con lo que su imagen tiene ahí); desaparece cuando se detiene el último |
 | `type=none`, `o=bind`, `device=<carpeta>` | La carpeta del host |
 | `type=cifs`, `device=//servidor/recurso[/dir]`, `o=username=,password=,domain=,addr=` | El recurso compartido de Windows, mediante el cliente SMB de Windows; sin `username`, las credenciales de su sesión. `vers` y `port` los elige Windows |
 

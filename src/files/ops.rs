@@ -10,6 +10,7 @@ use super::{
 use crate::files::permissions;
 use crate::procfs;
 use crate::ram::RamNode;
+use crate::ram::Space;
 use crate::sys::errno::{
     EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, EROFS,
     EXDEV,
@@ -292,7 +293,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                     }
                     require_parent(t, &key)?;
                     t.ram
-                        .insert(key, RamEntry::Dir(RamNode::with_mode(S_IFDIR | mode)));
+                        .insert(key.clone(), RamEntry::Dir(t.ram.node(&key, S_IFDIR | mode)));
                     return Ok(());
                 }
                 let p = resolve(&t.root, g)?;
@@ -328,7 +329,7 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
             crate::cred::delete(g)?;
             with(|t| {
                 if let Some(key) = ram_key(t, g) {
-                    if t.tmpfs.contains(&key) {
+                    if t.tmpfs.contains(&key) || Space::is_mount(&key) {
                         return Err(if dir { -EBUSY } else { -EISDIR });
                     }
                     return match t.ram.get(&key) {
@@ -430,8 +431,11 @@ pub fn rename(
 }
 
 fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<(), i64> {
-    if t.tmpfs.iter().any(|p| p == a || p == b) {
+    if t.tmpfs.iter().any(|p| p == a || p == b) || Space::is_mount(a) || Space::is_mount(b) {
         return Err(-EBUSY);
+    }
+    if !Space::same_mount(a, b) {
+        return Err(-EXDEV);
     }
     let origin_dir = match t.ram.get(a) {
         None => return Err(-ENOENT),
@@ -478,6 +482,9 @@ pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     crate::files::cache::turn_off_global("hard link");
     let r = with(|t| match (ram_key(t, &origin), ram_key(t, &destination)) {
         (Some(a), Some(b)) => {
+            if !Space::same_mount(&a, &b) {
+                return Err(-EXDEV);
+            }
             let n = match t.ram.get(&a) {
                 Some(RamEntry::File(n)) => n,
                 Some(RamEntry::Dir(_)) => return Err(-EPERM),
@@ -526,7 +533,7 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
                         return Err(-EEXIST);
                     }
                     require_parent(t, &key)?;
-                    let m = RamNode::with_mode(S_IFLNK | 0o777);
+                    let m = t.ram.node(&key, S_IFLNK | 0o777);
                     m.define_target(target);
                     t.ram.insert(key, RamEntry::Link(m, target.to_string()));
                     return Ok(());
@@ -743,7 +750,7 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                         return Err(-EEXIST);
                     }
                     require_parent(t, &key)?;
-                    let n = RamNode::new();
+                    let n = t.ram.node(&key, S_IFREG | 0o644);
                     n.meta.change(|a| a.mode = kind | perm);
                     t.ram.insert(key, RamEntry::File(n));
                     return Ok(());

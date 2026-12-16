@@ -56,7 +56,7 @@ Quando um volume nomeado ou anônimo (em `ELFO_HOME\volumes`) está vazio, não 
 
 | Opções | Montagem |
 | --- | --- |
-| `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memória. Cada contêiner que monta o volume tem o seu próprio conteúdo, que some quando ele para |
+| `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memória, compartilhada pelos contêineres que montam o volume ao mesmo tempo (o primeiro o preenche com o que a imagem dele tem ali); some quando o último para |
 | `type=none`, `o=bind`, `device=<pasta>` | A pasta do host |
 | `type=cifs`, `device=//servidor/compartilhamento[/dir]`, `o=username=,password=,domain=,addr=` | O compartilhamento do Windows, pelo cliente SMB do Windows; sem `username`, as credenciais da sua sessão. `vers` e `port` são escolhidos pelo Windows |
 

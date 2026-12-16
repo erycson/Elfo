@@ -453,7 +453,7 @@ fn receive_signals(t: &Table) {
     }
 }
 
-fn alive(pid: u32) -> bool {
+pub fn alive(pid: u32) -> bool {
     // SAFETY: opens only to query; handle closed right after.
     unsafe {
         let h = OpenProcess(

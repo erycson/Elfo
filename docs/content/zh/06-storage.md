@@ -56,7 +56,7 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 
 | 选项 | 挂载 |
 | --- | --- |
-| `type=tmpfs`、`o=size=,mode=,uid=,gid=` | 内存。每个挂载该卷的容器有自己的内容，容器停止时消失 |
+| `type=tmpfs`、`o=size=,mode=,uid=,gid=` | 内存，由同时挂载该卷的容器共享（第一个容器用其镜像中该路径的内容填充）；最后一个停止时消失 |
 | `type=none`、`o=bind`、`device=<文件夹>` | 主机上的文件夹 |
 | `type=cifs`、`device=//server/share[/dir]`、`o=username=,password=,domain=,addr=` | Windows 共享，通过 Windows SMB 客户端访问；未给出 `username` 时使用你当前会话的凭据。`vers` 和 `port` 由 Windows 决定 |
 
