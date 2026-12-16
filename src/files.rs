@@ -288,6 +288,11 @@ pub fn share_volumes(
         crate::nfs::client::register_mount(&guest, &v.source, version, v.read_only, &v.address);
     }
     Space::mount(mounted);
+    let _ = NFS_SOURCES.set(
+        nfs.iter()
+            .filter_map(|v| Some((norm(&v.guest)?, format!("{}{}", v.address, v.source))))
+            .collect(),
+    );
     let points: Vec<String> = remote.iter().map(|m| m.guest.clone()).collect();
     crate::nfs::client::register(remote);
     for point in points {
@@ -637,6 +642,45 @@ fn host_name(name: &str) -> String {
 }
 
 /// The folder the guest sees as `/`, for [`guest_of_host`].
+/// The mount points of the NFS volumes and what each mounts.
+static NFS_SOURCES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+/// The name other containers give the file at `guest` too, if they can see it: in a volume, a
+/// bind, or the /dev/shm of a shared IPC namespace. None for what only this container sees.
+pub fn shared_name(guest: &str) -> Option<String> {
+    let key = norm(guest)?;
+    let under = |point: &str| {
+        let rest = key.strip_prefix(point)?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| rest.to_string())
+    };
+    if let Some((v, rest)) = volume_of(&key) {
+        let host = std::path::absolute(&v.host).unwrap_or_else(|_| v.host.clone());
+        let host = host.to_string_lossy().replace('\\', "/");
+        return Some(format!("d{}{rest}", host.trim_end_matches('/')));
+    }
+    if let Some((base, rest)) = Space::shared(&key) {
+        return Some(format!("v{base:x}{rest}"));
+    }
+    let nfs = NFS_SOURCES.get().map_or(&[][..], Vec::as_slice);
+    if let Some((source, rest)) = nfs.iter().find_map(|(p, s)| Some((s, under(p)?))) {
+        return Some(format!("n{source}{rest}"));
+    }
+    let namespace = crate::ram::common::ipc_namespace()?;
+    under("/dev/shm").map(|rest| format!("s{namespace}{rest}"))
+}
+
+/// What tells the file at `guest`, of inode `ino`, apart from any other, the same in every
+/// container that sees it: what a FIFO or a socket there meets at.
+pub fn identity(guest: &str, ino: u64) -> u64 {
+    // Each container mirrors an NFS volume with inodes of its own: the name is what they share.
+    match shared_name(guest).filter(|n| n.starts_with('n')) {
+        Some(name) => name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+            (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3)
+        }),
+        None => ino,
+    }
+}
+
 static HOST_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Where an absolute Windows link target is for the guest: inside a volume or the root, its path
@@ -1567,7 +1611,8 @@ fn open_ram(
         return -ENOTDIR;
     }
     if node.meta.stat(0).mode & S_IFMT == S_IFIFO {
-        return open_fifo(t, node.meta.ino, Some(Arc::clone(&node)), key, flags, fifo);
+        let id = identity(key, node.meta.ino);
+        return open_fifo(t, id, Some(Arc::clone(&node)), key, flags, fifo);
     }
     if writing
         && flags & O_TRUNC != 0
@@ -1579,8 +1624,8 @@ fn open_ram(
         &mut t.fds,
         Fd::Ram {
             mark: locks::Mark::ram(node.meta.ino),
+            pos: node.cursor(),
             node,
-            pos: Cursor::new(),
             readable: acc != O_WRONLY,
             writable: writing,
             append: flags & O_APPEND != 0,
@@ -2055,7 +2100,7 @@ pub fn in_child() {
 }
 
 /// `SCM_RIGHTS`: this thread's next send carries descriptors `fds`.
-pub fn attach_descriptors(fds: &[u64]) -> Result<(), i64> {
+pub fn attach_descriptors(fds: &[u64], to: u32) -> Result<(), i64> {
     with(|t| {
         // The other process only reaches what is on disk.
         overlay::everything_in_table(t);
@@ -2068,7 +2113,7 @@ pub fn attach_descriptors(fds: &[u64]) -> Result<(), i64> {
                     .ok_or(-EBADF)
             })
             .collect::<Result<_, _>>()?;
-        scm_rights::attach(scm_rights::pack(&inputs)?);
+        scm_rights::attach(scm_rights::pack(&inputs, to)?);
         Ok(())
     })
 }

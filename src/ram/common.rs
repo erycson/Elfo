@@ -4,10 +4,14 @@
 //! A `tmpfs` volume has a heap of its own, a named section at an address its name decides, which
 //! every running container that mounts it maps: its files are the same in all of them, and are
 //! gone with the last one. The lock takes every heap of the process, its own first.
+//!
+//! The bus is one more heap, with a lock of its own ([`bus_lock`]), that every container of the
+//! store maps: what Linux keeps in the kernel and containers that share a volume meet through
+//! (FIFOs, inotify) and the addresses of the volumes' heaps.
 
 use crate::section;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, WAIT_TIMEOUT,
 };
@@ -35,8 +39,6 @@ struct Head {
     free: [u64; CLASSES],
     /// List of all files.
     nodes: u64,
-    /// Descriptors in transit via `SCM_RIGHTS`.
-    passage: u64,
     /// The registry of SysV IPC and POSIX queues (0 = none yet).
     sysv: u64,
     /// Root processes of the containers of a shared IPC namespace.
@@ -50,6 +52,36 @@ struct Head {
     owner: u64,
     /// Times the owner has taken it again.
     again: u64,
+    /// The rest is only used in the bus.
+    bus: Bus,
+}
+
+/// What the containers of one store share (zeroed is empty).
+#[repr(C)]
+pub struct Bus {
+    /// Where the open FIFOs and the inotify state are (0 = not created yet). Under [`bus_lock`].
+    pub fifos: u64,
+    pub watches: u64,
+    /// Descriptors in transit over `SCM_RIGHTS`, and `(pid, root)` of whoever listens.
+    pub passage: u64,
+    /// The mode and owner the guests gave to files on disk (see `files::permissions`).
+    pub permissions: u64,
+    pub listeners: Vector,
+    /// The addresses of the `tmpfs` volumes' heaps: a [`Vector`] of [`Slot`].
+    slots: Vector,
+    /// inotify watches on what other containers may see, so that they know to report changes.
+    pub shared_watches: AtomicU32,
+    /// Processes sleeping on each of the shared bells (see `bell`).
+    pub bells: [AtomicU32; crate::bell::SHARED],
+}
+
+/// The address a `tmpfs` volume has while some container uses it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Slot {
+    key: u64,
+    index: u64,
+    members: Vector,
 }
 
 const CONTENDED: u64 = 1 << 63;
@@ -59,7 +91,6 @@ const SPINS: u32 = 100;
 /// What stays each container's own even when the IPC namespace (and so this memory) is shared.
 #[repr(C)]
 struct Private {
-    fifos: u64,
     watches: u64,
     ptys: u64,
     perm: u64,
@@ -96,6 +127,52 @@ fn heap() -> &'static Heap {
 
 /// Where the heaps of the `tmpfs` volumes go, one per gigabyte.
 const VOLUMES_AT: u64 = 0x2200_0000_0000;
+const BUS_AT: u64 = 0x2000_0000_0000;
+
+static BUS: OnceLock<Heap> = OnceLock::new();
+
+/// A hash that tells this store (`ELFO_HOME`) apart: another one is another host.
+pub fn home_hash() -> u64 {
+    static HOME: OnceLock<u64> = OnceLock::new();
+    *HOME.get_or_init(|| {
+        std::env::var("ELFO_HOME")
+            .unwrap_or_default()
+            .to_lowercase()
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+                (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3)
+            })
+    })
+}
+
+fn bus_heap() -> &'static Heap {
+    BUS.get_or_init(|| open(Some(&format!("bus-{:016x}", home_hash())), Some(BUS_AT)))
+}
+
+/// The containers' shared state, mapped on first use.
+pub fn bus() -> *mut Bus {
+    // SAFETY: field of the bus heap's header.
+    unsafe { &raw mut (*(bus_heap().base as *mut Head)).bus }
+}
+
+/// An address in the bus, for [`allocate_by`].
+pub fn bus_base() -> u64 {
+    bus_heap().base
+}
+
+/// The bus lock (reentrant on the same thread). Taken after [`lock`], never before it.
+pub struct BusLock(());
+
+impl Drop for BusLock {
+    fn drop(&mut self) {
+        unlock(bus_heap(), me());
+    }
+}
+
+pub fn bus_lock() -> BusLock {
+    take(bus_heap(), me());
+    BusLock(())
+}
 
 /// The heaps of the `tmpfs` volumes this container mounts, in address order.
 static VOLUMES: OnceLock<Vec<Heap>> = OnceLock::new();
@@ -105,8 +182,22 @@ fn heaps() -> impl DoubleEndedIterator<Item = &'static Heap> {
     std::iter::once(heap()).chain(volumes.iter())
 }
 
+/// The IPC namespace, when the container shares one.
+pub fn ipc_namespace() -> Option<&'static str> {
+    namespace()
+}
+
+/// The base of the volume's heap that holds `addr`; None for this process's own.
+pub fn heap_base(addr: u64) -> Option<u64> {
+    let base = heap_of(addr).base;
+    (base != heap().base).then_some(base)
+}
+
 /// The heap that holds `addr`; this process's own for any other address.
 fn heap_of(addr: u64) -> &'static Heap {
+    if let Some(bus) = BUS.get().filter(|h| addr.wrapping_sub(h.base) < SIZE) {
+        return bus;
+    }
     VOLUMES
         .get()
         .and_then(|v| v.iter().find(|h| addr.wrapping_sub(h.base) < SIZE))
@@ -167,18 +258,26 @@ fn open(tag: Option<&str>, at: Option<u64>) -> Heap {
 
 /// Maps the heaps of the volumes named by `keys` and joins their users. The result is the base
 /// of each, in the order given. Before the guest starts, and only once.
+///
+/// The bus keeps the address of each volume in use: the containers that mount one agree on it,
+/// and two volumes never fall on the same.
 pub fn attach(keys: &[u64]) -> Result<Vec<u64>, String> {
-    let at = |k: u64| VOLUMES_AT + (k % (1 << 16)) * SIZE;
     let mut distinct = keys.to_vec();
-    distinct.sort_unstable_by_key(|&k| (at(k), k));
+    distinct.sort_unstable();
     distinct.dedup();
-    if distinct.windows(2).any(|w| at(w[0]) == at(w[1])) {
-        return Err("two tmpfs volumes fall on the same address: rename one".to_string());
+    let _b = bus_lock();
+    let mut at = Vec::new();
+    let mut heaps = Vec::new();
+    for &k in &distinct {
+        let base = VOLUMES_AT + slot(k)? * SIZE;
+        heaps.push(open(
+            Some(&format!("vol-{:016x}-{k:016x}", home_hash())),
+            Some(base),
+        ));
+        at.push((k, base));
     }
-    let heaps = distinct
-        .iter()
-        .map(|&k| open(Some(&format!("vol-{k:016x}")), Some(at(k))))
-        .collect();
+    // The lock takes them in address order, the same in every container.
+    heaps.sort_unstable_by_key(|h| h.base);
     VOLUMES
         .set(heaps)
         .map_err(|_| "tmpfs volumes already mounted".to_string())?;
@@ -187,19 +286,67 @@ pub fn attach(keys: &[u64]) -> Result<Vec<u64>, String> {
         // SAFETY: header field, with the lock held.
         join_members(unsafe { &mut (*(h.base as *mut Head)).members });
     }
-    Ok(keys.iter().map(|&k| at(k)).collect())
+    Ok(keys
+        .iter()
+        .map(|k| at.iter().find(|(key, _)| key == k).expect("attached").1)
+        .collect())
 }
 
-/// Adds this container's root to the users of a heap, dropping those that ended.
-fn join_members(members: &mut Vector) {
+/// The index of the address of volume `key`: the one its users have, or a free one. Joins them.
+/// With the bus lock held.
+fn slot(key: u64) -> Result<u64, String> {
+    // SAFETY: the bus header, with its lock held; the vector is of `Slot`.
+    let slots = unsafe { &mut (*bus()).slots };
+    let mut i = slots.len();
+    while i > 0 {
+        i -= 1;
+        // SAFETY: as above.
+        let s = &mut unsafe { slots.slice::<Slot>() }[i];
+        prune(&mut s.members);
+        if s.members.len() == 0 {
+            s.members.release::<u32>();
+            slots.remove::<Slot>(i);
+        }
+    }
+    // SAFETY: as above.
+    let all = unsafe { slots.slice::<Slot>() };
+    let full = || "out of memory for the shared state of the containers".to_string();
+    if let Some(s) = all.iter_mut().find(|s| s.key == key) {
+        s.members.push(std::process::id()).ok_or_else(full)?;
+        return Ok(s.index);
+    }
+    let index = (0..1 << 16)
+        .find(|i| all.iter().all(|s| s.index != *i))
+        .ok_or("too many tmpfs volumes in use")?;
+    slots
+        .push(Slot {
+            key,
+            index,
+            members: Vector::EMPTY,
+        })
+        .ok_or_else(full)?;
+    // SAFETY: as above; the slot just pushed is the last.
+    let new = unsafe { slots.slice::<Slot>() }.last_mut().expect("pushed");
+    // The address of the field, in the bus: its elements are allocated there.
+    new.members.push(std::process::id()).ok_or_else(full)?;
+    Ok(index)
+}
+
+/// Drops the processes that ended from a vector of pids. With the lock held.
+fn prune(members: &mut Vector) {
     let mut i = members.len();
     while i > 0 {
         i -= 1;
         // SAFETY: the vector is of u32; `i` within it.
-        if !crate::tree::alive((unsafe { members.slice::<u32>() })[i]) {
+        if crate::tree::gone((unsafe { members.slice::<u32>() })[i]) {
             members.remove::<u32>(i);
         }
     }
+}
+
+/// Adds this container's root to the users of a heap, dropping those that ended.
+fn join_members(members: &mut Vector) {
+    prune(members);
     members.push(std::process::id()).expect("common memory");
 }
 
@@ -303,18 +450,32 @@ impl Drop for Lock {
     fn drop(&mut self) {
         let me = me();
         for h in heaps().rev() {
-            // A forked child also has its parent's guards, and they are not its own.
-            if owner(h).load(Ordering::Relaxed) & !CONTENDED != me {
-                continue;
-            }
-            let again = again(h);
-            let times = again.load(Ordering::Relaxed);
-            if times > 0 {
-                again.store(times - 1, Ordering::Relaxed);
-            } else if owner(h).swap(0, Ordering::Release) & CONTENDED != 0 {
-                // SAFETY: the event of the lock.
-                unsafe { SetEvent(h.free) };
-            }
+            unlock(h, me);
+        }
+    }
+}
+
+fn unlock(h: &Heap, me: u64) {
+    // A forked child also has its parent's guards, and they are not its own.
+    if owner(h).load(Ordering::Relaxed) & !CONTENDED != me {
+        return;
+    }
+    let again = again(h);
+    let times = again.load(Ordering::Relaxed);
+    if times > 0 {
+        again.store(times - 1, Ordering::Relaxed);
+    } else if owner(h).swap(0, Ordering::Release) & CONTENDED != 0 {
+        // SAFETY: the event of the lock.
+        unsafe { SetEvent(h.free) };
+    }
+}
+
+fn take(h: &Heap, me: u64) {
+    if let Err(now) = owner(h).compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
+        if now & !CONTENDED == me {
+            again(h).fetch_add(1, Ordering::Relaxed);
+        } else {
+            wait_for_lock(h, me);
         }
     }
 }
@@ -322,13 +483,7 @@ impl Drop for Lock {
 pub fn lock() -> Lock {
     let me = me();
     for h in heaps() {
-        if let Err(now) = owner(h).compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
-            if now & !CONTENDED == me {
-                again(h).fetch_add(1, Ordering::Relaxed);
-            } else {
-                wait_for_lock(h, me);
-            }
-        }
+        take(h, me);
     }
     Lock(())
 }
@@ -417,12 +572,6 @@ pub fn bases() -> Vec<u64> {
     heaps().map(|h| h.base).collect()
 }
 
-/// Where what is in transit is (0 = not created yet). With the lock held.
-pub fn passage_root() -> *mut u64 {
-    // SAFETY: header field.
-    unsafe { &raw mut (*head()).passage }
-}
-
 fn private() -> *mut Private {
     static PRIVATE: OnceLock<u64> = OnceLock::new();
     let a = *PRIVATE.get_or_init(|| {
@@ -442,6 +591,15 @@ pub fn join() -> bool {
     let members = unsafe { &mut (*head()).members };
     join_members(members);
     true
+}
+
+/// Whether the container of root `root` maps the `tmpfs` volume that holds `addr`.
+pub fn volume_of(addr: u64, root: u32) -> bool {
+    heap_base(addr).is_some_and(|base| {
+        let _t = lock();
+        // SAFETY: the vector is of u32, with the lock held.
+        unsafe { (*(base as *mut Head)).members.slice::<u32>() }.contains(&root)
+    })
 }
 
 /// The processes that map the heap of `near`: the container's and those of the others that
@@ -475,19 +633,14 @@ pub fn shm(own: u64, size: u64) -> (u64, u64) {
     }
 }
 
-/// Where the open FIFOs are (0 = not created yet). With the lock held.
-pub fn fifos_root() -> *mut u64 {
-    // SAFETY: field of the private block.
-    unsafe { &raw mut (*private()).fifos }
-}
-
 /// Where the hostname and domain are (0 = not created yet). With the lock held.
 pub fn uts_root() -> *mut u64 {
     // SAFETY: field of the private block.
     unsafe { &raw mut (*private()).uts }
 }
 
-/// Where the inotify watches are. With the lock held, or just to check whether they exist yet.
+/// Where the watches on what only this container sees are. With the lock held, or just to check
+/// whether there was ever an inotify instance here.
 pub fn watches_root() -> *mut u64 {
     // SAFETY: field of the private block.
     unsafe { &raw mut (*private()).watches }
@@ -503,12 +656,6 @@ pub fn sysv_root() -> *mut u64 {
 pub fn ptys_root() -> *mut u64 {
     // SAFETY: field of the private block.
     unsafe { &raw mut (*private()).ptys }
-}
-
-/// Where the virtual permissions table is. With the lock held, or just to check whether it exists.
-pub fn permissions_root() -> *mut u64 {
-    // SAFETY: field of the private block.
-    unsafe { &raw mut (*private()).perm }
 }
 
 /// Where the results of disassembly are (0 = none yet). With the lock held.

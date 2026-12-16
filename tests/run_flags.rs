@@ -1329,3 +1329,68 @@ fn cifs_volume_options() {
     net(&["use", &format!(r"\\127.0.0.1\{drive}$"), "/delete", "/y"]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// FIFOs, Unix sockets (with `SCM_RIGHTS`) and inotify between two containers that share a
+/// volume, on disk or in memory; abstract socket names stay in each network namespace.
+#[test]
+fn containers_meet_in_a_volume() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-meet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(fixture("musl/share"), ctx.join("share")).expect("copy");
+    std::fs::write(ctx.join("Dockerfile"), "FROM scratch\nCOPY share /share\n").expect("write");
+    ok(
+        &home,
+        &["build", "-t", "meet:1", ctx.to_str().expect("utf8")],
+    );
+    ok(&home, &["volume", "create", "disk"]);
+    ok(
+        &home,
+        &[
+            "volume",
+            "create",
+            "--opt",
+            "type=tmpfs",
+            "--opt",
+            "device=tmpfs",
+            "memory",
+        ],
+    );
+    for volume in ["disk:/v", "memory:/v"] {
+        let server = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args([
+                "run", "--rm", "-v", volume, "meet:1", "/share", "serve", "/v",
+            ])
+            .env("ELFO_HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run the loader");
+        let client = ok(
+            &home,
+            &[
+                "run", "--rm", "-v", volume, "meet:1", "/share", "connect", "/v",
+            ],
+        );
+        assert_eq!(
+            client,
+            "abstract refused\nreply world\nthrough a pipe\nthrough a file\ndatagram pong\n",
+            "{volume}"
+        );
+        let server = server.wait_with_output().expect("wait for the server");
+        assert_eq!(
+            String::from_utf8_lossy(&server.stdout),
+            "fifo written\npeer uid 0\nstream hello\ndatagram ping\ninotify\n",
+            "{volume}: {}",
+            describe(&server)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

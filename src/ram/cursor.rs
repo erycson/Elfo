@@ -50,8 +50,13 @@ fn enter(owners: &mut Vector, pid: u32) {
 
 impl Cursor {
     pub fn new() -> Arc<Cursor> {
+        Cursor::near(0)
+    }
+
+    /// A position in the same memory as `near` (0: the container's).
+    pub fn near(near: u64) -> Arc<Cursor> {
         let _t = common::lock();
-        let p = common::allocate(size_of::<Position>()).expect("common memory");
+        let p = common::allocate_by(near, size_of::<Position>()).expect("common memory");
         enter(&mut position(p).owners, std::process::id());
         let c = Arc::new(Cursor(p));
         let mut a = OPEN.lock().expect("cursors mutex poisoned");

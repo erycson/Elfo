@@ -114,6 +114,14 @@ impl Space {
         let _ = MOUNTS.set(volumes.into_iter().map(|(p, s)| (p, s.0)).collect());
     }
 
+    /// Where `path` is in a volume that other containers can mount: the address of its heap and
+    /// the path inside it ("" for its folder).
+    pub fn shared(path: &str) -> Option<(u64, &str)> {
+        let (volume, rest) = mounted(path)?;
+        let base = common::heap_base(volume.1)?;
+        Some((base, if rest == "/" { "" } else { rest }))
+    }
+
     /// The list of a volume whose heap is at `base`, and whether it was just created, empty.
     pub fn volume(base: u64) -> (Space, bool) {
         let _t = common::lock();

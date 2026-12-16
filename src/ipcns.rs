@@ -51,3 +51,27 @@ pub fn prepare(mode: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The network namespace of the container, which abstract AF_UNIX names belong to.
+pub const VAR_NETNS: &str = "ELFO_NETNS";
+
+/// In the parent process: `host`, the network of another container (`share`, its `network_mode`)
+/// or the container's own.
+pub fn prepare_network(host: bool, share: &str, project: &str) {
+    let Some(id) = status::current_id() else {
+        return;
+    };
+    let target = share.split_once(':').and_then(|(_, t)| {
+        let name =
+            containers::resolve(t).or_else(|| containers::resolve(&format!("{project}-{t}-1")))?;
+        containers::running(&name)
+    });
+    let netns = if host {
+        "host".to_string()
+    } else {
+        target.unwrap_or(id).to_string()
+    };
+    let home = crate::ram::common::home_hash();
+    // SAFETY: there is still only one thread, before any loader work.
+    unsafe { std::env::set_var(VAR_NETNS, format!("{home:x}-{netns}")) };
+}

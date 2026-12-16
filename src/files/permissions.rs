@@ -1,5 +1,5 @@
 //! Virtual permissions for disk files: mode, owner and group live in a loader table,
-//! in the tree's shared memory, and not in NTFS extended attributes (EA). Creating an EA costs
+//! in the memory all containers share, and not in NTFS extended attributes (EA). Creating an EA costs
 //! 15 to 90 µs per file (measured); inserting into the table costs under 1 µs.
 //!
 //! The key is the NTFS identity (`FileId`), which survives `rename` and is the same across hard
@@ -74,12 +74,25 @@ impl Reg {
     }
 }
 
+/// Containers that share a volume see each other's `chmod` and `chown`.
+fn lock() -> (common::Lock, common::BusLock) {
+    (common::lock(), common::bus_lock())
+}
+
+/// Where the table is (0 = not created yet). With the lock held, or just to check whether it
+/// exists.
+fn place() -> *mut u64 {
+    // SAFETY: field of the shared block.
+    unsafe { &raw mut (*common::bus()).permissions }
+}
+
 fn table() -> &'static mut Vector {
-    let p = common::permissions_root();
+    let p = place();
     // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<Vector>()).expect("shared memory");
+            *p = common::allocate_by(common::bus_base(), size_of::<Vector>())
+                .expect("shared memory");
         }
         &mut *(*p as *mut Vector)
     }
@@ -146,10 +159,10 @@ pub fn settled<T>(mut check: impl FnMut() -> Result<T, i64>) -> Result<T, i64> {
 pub fn query(id: u64) -> Option<Reg> {
     // Read without the lock: if nobody defined anything, `stat` pays nothing.
     // SAFETY: header field, read at a glance.
-    if unsafe { common::permissions_root().read_volatile() } == 0 {
+    if unsafe { place().read_volatile() } == 0 {
         return None;
     }
-    let _t = common::lock();
+    let _t = lock();
     let r = regs();
     r.binary_search_by_key(&id, Reg::key).ok().map(|i| r[i])
 }
@@ -202,7 +215,7 @@ pub fn register_root(dir: &Path) {
         let _ = f.read_to_end(&mut bytes);
     }
     let read = bytes.len() / SIZE;
-    let _t = common::lock();
+    let _t = lock();
     let mut unique: Vec<Reg> = Vec::new();
     for c in bytes.as_chunks::<SIZE>().0 {
         if let Some(r) = Reg::from_bytes(c) {
@@ -231,7 +244,7 @@ pub fn register_root(dir: &Path) {
 /// table and appends the record to the log of the root that contains the path.
 pub fn define(path: &Path, id: u64, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>) {
     let reg = {
-        let _t = common::lock();
+        let _t = lock();
         let mut r = match regs().binary_search_by_key(&id, Reg::key) {
             Ok(i) => regs()[i],
             Err(_) => Reg {

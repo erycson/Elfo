@@ -488,6 +488,11 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     if let Some(c) = compose.as_ref() {
         pidns::prepare(c.limits.get("pid").unwrap_or(""))?;
         ipcns::prepare(c.limits.get("ipc").unwrap_or(""))?;
+        ipcns::prepare_network(
+            c.network == compose::Network::Host,
+            &c.share_network,
+            &c.project,
+        );
     }
     // The manifest limits apply through the Job Object.
     // SAFETY: there is still only one thread, before any loader work.

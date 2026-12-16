@@ -50,6 +50,8 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 
 当具名卷或匿名卷（位于 `ELFO_HOME\volumes` 下）为空、非只读且没有缓存时，Elfo 会像 Docker 那样，用镜像中该挂载点的内容填充它。Bind mount 和只读卷永远不会被触及。
 
+同时运行并挂载同一个卷或文件夹的容器像在 Linux 上一样在那里互通：FIFO、Unix 套接字（包括 `SO_PEERCRED` 和通过 `SCM_RIGHTS` 传递的描述符）、`inotify` 监视，以及用 `chmod` 和 `chown` 设置的权限和属主。抽象套接字名称属于网络命名空间，因此只有共享网络命名空间的容器才能访问。仅存在于某个容器内存中的描述符（其自身文件系统中的文件、`memfd`、`eventfd`、`timerfd`）不能传给另一个容器：`sendmsg` 返回 `EOPNOTSUPP`。
+
 ### 卷驱动选项
 
 `docker volume create --opt` 和 Compose 的 `driver_opts` 接受 Docker `local` 驱动接受的选项：

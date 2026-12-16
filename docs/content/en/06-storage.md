@@ -50,6 +50,8 @@ Rules:
 
 When a named or anonymous volume (under `ELFO_HOME\volumes`) is empty, not read-only and has no cache, Elfo fills it with the image's content for that mount point, as Docker does. Bind mounts and read-only volumes are never touched.
 
+Containers that run at the same time and mount the same volume or folder meet there as on Linux: FIFOs, Unix sockets (including `SO_PEERCRED` and descriptors passed with `SCM_RIGHTS`), `inotify` watches, and the mode and owner set with `chmod` and `chown`. An abstract socket name belongs to the network namespace, so only containers that share one reach it. Descriptors that live in one container's memory (a file of its own file system, `memfd`, `eventfd`, `timerfd`) cannot be passed to another container: `sendmsg` answers `EOPNOTSUPP`.
+
 ### Volume driver options
 
 `docker volume create --opt` and Compose `driver_opts` take what the `local` driver of Docker takes:

@@ -1,7 +1,9 @@
-//! inotify: whoever changes files in this loader (any process in the tree) reports here, and the notice
-//! goes to the queue of each instance watching the path. The watches and queues live in common
-//! memory, so they hold across processes. A process only pays for this after the first
-//! `inotify_init` in the tree.
+//! inotify: whoever changes files in this loader reports here, and the notice goes to the queue of
+//! each instance watching the path. The queues live in the bus. The watches on what only this
+//! container sees are in its common memory; those on what other containers also mount (volumes,
+//! binds) are in the bus, under a name they all agree on, so that their changes are seen too.
+//! A process only pays for this after the first `inotify_init` in the tree, or while another
+//! container watches something shared.
 
 use crate::ram::common;
 use crate::sys::errno::*;
@@ -35,7 +37,7 @@ const OWN: u32 = IN_ACCESS | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CLOSE_N
 
 const QUEUE: usize = 65536;
 const OWNERS: usize = 32;
-const PATH: usize = 510;
+const PATH: usize = 1022;
 const HEAD: usize = 16;
 
 #[repr(C)]
@@ -72,30 +74,83 @@ fn self_pid() -> u32 {
     std::process::id()
 }
 
-fn root() -> *mut u64 {
-    common::watches_root()
+/// Both locks: the tree's and then the bus's, where the queues are.
+fn lock() -> (common::Lock, common::BusLock) {
+    let tree = common::lock();
+    (tree, common::bus_lock())
 }
 
-/// Is there any instance in the tree? Read without the lock: it only decides whether it is worth looking.
+/// Which watches: those on what only this container sees, or on what others see too.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    Own,
+    Shared,
+}
+
+fn root(scope: Scope) -> *mut u64 {
+    match scope {
+        Scope::Own => common::watches_root(),
+        // SAFETY: field of the bus.
+        Scope::Shared => unsafe { &raw mut (*common::bus()).watches },
+    }
+}
+
+/// How many watches there are on what is shared.
+fn shared_watches() -> &'static AtomicU32 {
+    // SAFETY: atomic of the bus, mapped for the life of the process.
+    unsafe { &(*common::bus()).shared_watches }
+}
+
+/// Is there any instance that may care? Read without the lock: it only decides whether it is
+/// worth looking.
 pub fn active() -> bool {
     // SAFETY: header field, read in passing.
-    unsafe { root().read_volatile() != 0 }
+    let own = unsafe { root(Scope::Own).read_volatile() } != 0;
+    own || shared_watches().load(Ordering::Relaxed) != 0
 }
 
-fn watches() -> &'static mut common::Vector {
-    let p = root();
+/// The name of `path` in the watches, and which of them.
+fn named(path: &str) -> (Scope, String) {
+    match super::shared_name(path) {
+        Some(n) => (Scope::Shared, n),
+        None => (Scope::Own, path.to_string()),
+    }
+}
+
+fn watches(scope: Scope) -> &'static mut common::Vector {
+    let p = root(scope);
     // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<common::Vector>()).expect("common memory");
+            let near = match scope {
+                Scope::Own => 0,
+                Scope::Shared => common::bus_base(),
+            };
+            *p = common::allocate_by(near, size_of::<common::Vector>()).expect("common memory");
         }
         &mut *(*p as *mut common::Vector)
     }
 }
 
-fn list() -> &'static mut [Watch] {
+fn list(scope: Scope) -> &'static mut [Watch] {
     // SAFETY: the vector is of `Watch`. With the lock held.
-    unsafe { watches().slice::<Watch>() }
+    unsafe { watches(scope).slice::<Watch>() }
+}
+
+/// Removes the watches `gone` picks. With the lock held.
+fn unwatch(scope: Scope, mut gone: impl FnMut(&Watch) -> bool) {
+    let v = watches(scope);
+    let mut i = v.len();
+    while i > 0 {
+        i -= 1;
+        // SAFETY: the vector is of `Watch`.
+        if gone(&unsafe { v.slice::<Watch>() }[i]) {
+            v.remove::<Watch>(i);
+        }
+    }
+    if scope == Scope::Shared {
+        shared_watches().store(v.len() as u32, Ordering::Relaxed);
+    }
 }
 
 fn queue<'a>(f: u64) -> &'a mut Queue {
@@ -103,9 +158,10 @@ fn queue<'a>(f: u64) -> &'a mut Queue {
     unsafe { &mut *(f as *mut Queue) }
 }
 
+/// The owners may be in another container: any process of the host counts.
 fn alive(key: u64) -> bool {
     let pid = (key - 1) as u32;
-    pid == 0 || pid == self_pid() || tree::pids().contains(&pid)
+    pid == 0 || pid == self_pid() || !tree::gone(pid)
 }
 
 fn count(f: &mut Queue, pid: u32, more: bool) {
@@ -136,7 +192,7 @@ pub fn to_child(child: u32) {
     if !active() {
         return;
     }
-    let _t = common::lock();
+    let _t = lock();
     let local = LOCAL.lock().expect("local inotify").clone();
     for &f in &local {
         let q = queue(f);
@@ -156,25 +212,27 @@ pub struct Inotify {
 
 impl Inotify {
     pub fn new() -> Result<Inotify, i64> {
-        let _t = common::lock();
-        let f = common::allocate(size_of::<Queue>()).ok_or(-ENOMEM)?;
+        let _t = lock();
+        // Watches whose instance died with its container go.
+        unwatch(Scope::Shared, |v| !has_owners(queue(v.queue)));
+        let f = common::allocate_by(common::bus_base(), size_of::<Queue>()).ok_or(-ENOMEM)?;
         let q = queue(f);
         q.next_wd = 1;
         count(q, self_pid(), true);
-        watches();
+        watches(Scope::Own);
         LOCAL.lock().expect("local inotify").push(f);
         Ok(Inotify { f })
     }
 
     /// For `SCM_RIGHTS`: the descriptor is in flight (pid 0) until someone receives it.
     pub fn in_flight(&self) -> u64 {
-        let _t = common::lock();
+        let _t = lock();
         count(queue(self.f), 0, true);
         self.f
     }
 
     pub fn receive(f: u64) -> Inotify {
-        let _t = common::lock();
+        let _t = lock();
         let q = queue(f);
         count(q, self_pid(), true);
         count(q, 0, false);
@@ -186,12 +244,13 @@ impl Inotify {
         if mask & EVENTS == 0 {
             return Err(-EINVAL);
         }
+        let (scope, path) = named(path);
         if path.len() > PATH {
             return Err(-ENAMETOOLONG);
         }
-        let _t = common::lock();
+        let _t = lock();
         let q = queue(self.f);
-        if let Some(v) = list()
+        if let Some(v) = list(scope)
             .iter_mut()
             .find(|v| v.queue == self.f && v.path() == path.as_bytes())
         {
@@ -210,24 +269,29 @@ impl Inotify {
             path: [0; PATH],
         };
         v.path[..path.len()].copy_from_slice(path.as_bytes());
-        watches().push(v).ok_or(-ENOMEM)?;
+        watches(scope).push(v).ok_or(-ENOMEM)?;
+        if scope == Scope::Shared {
+            shared_watches().fetch_add(1, Ordering::Relaxed);
+        }
         q.next_wd += 1;
         Ok(v.wd)
     }
 
     pub fn remove(&self, wd: i32) -> Result<(), i64> {
-        let _t = common::lock();
-        let i = list()
-            .iter()
-            .position(|v| v.queue == self.f && v.wd == wd)
+        let _t = lock();
+        let mine = |v: &Watch| v.queue == self.f && v.wd == wd;
+        let scope = [Scope::Own, Scope::Shared]
+            .into_iter()
+            .find(|&s| list(s).iter().any(mine))
             .ok_or(-EINVAL)?;
-        watches().remove::<Watch>(i);
+        unwatch(scope, mine);
         put(queue(self.f), wd, IN_IGNORED, 0, b"");
         Ok(())
     }
 
     /// Delivers the whole events that fit in `buf`; 0 if there are none.
     pub fn try_le(&self, buf: &mut [u8]) -> Option<i64> {
+        let _b = common::bus_lock();
         let q = queue(self.f);
         if q.written == q.read {
             return None;
@@ -254,13 +318,13 @@ impl Inotify {
     }
 
     pub fn ready(&self) -> bool {
-        let _t = common::lock();
+        let _t = lock();
         let q = queue(self.f);
         q.written > q.read
     }
 
     pub fn used(&self) -> usize {
-        let _t = common::lock();
+        let _t = lock();
         let q = queue(self.f);
         (q.written - q.read) as usize
     }
@@ -268,7 +332,7 @@ impl Inotify {
 
 impl Drop for Inotify {
     fn drop(&mut self) {
-        let _t = common::lock();
+        let _t = lock();
         {
             let mut l = LOCAL.lock().expect("local inotify");
             if let Some(i) = l.iter().position(|&f| f == self.f) {
@@ -280,15 +344,8 @@ impl Drop for Inotify {
         if has_owners(q) {
             return;
         }
-        let v = watches();
-        let mut i = v.len();
-        while i > 0 {
-            i -= 1;
-            // SAFETY: the vector is of `Watch`.
-            if unsafe { v.slice::<Watch>() }[i].queue == self.f {
-                v.remove::<Watch>(i);
-            }
-        }
+        unwatch(Scope::Own, |v| v.queue == self.f);
+        unwatch(Scope::Shared, |v| v.queue == self.f);
         common::release(self.f, size_of::<Queue>());
     }
 }
@@ -362,12 +419,17 @@ pub fn event(bits: u32, path: &str, dir: bool) {
     if !active() {
         return;
     }
-    let _t = common::lock();
+    let (scope, path) = named(path);
+    let _t = lock();
+    deliver(scope, bits, &path, dir);
+}
+
+fn deliver(scope: Scope, bits: u32, path: &str, dir: bool) {
     let (parent, name) = parent_and_name(path);
     let extra = if dir { IN_ISDIR } else { 0 };
     let mut i = 0;
-    while i < list().len() {
-        let v = list()[i];
+    while i < list(scope).len() {
+        let v = list(scope)[i];
         let mut spend = false;
         if v.mask & bits != 0 {
             if v.path() == path.as_bytes() && bits & OWN != 0 {
@@ -379,11 +441,18 @@ pub fn event(bits: u32, path: &str, dir: bool) {
             }
         }
         if spend && v.mask & IN_ONESHOT != 0 {
-            watches().remove::<Watch>(i);
+            drop_watch(scope, i);
             put(queue(v.queue), v.wd, IN_IGNORED, 0, b"");
             continue;
         }
         i += 1;
+    }
+}
+
+fn drop_watch(scope: Scope, i: usize) {
+    watches(scope).remove::<Watch>(i);
+    if scope == Scope::Shared {
+        shared_watches().fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -393,16 +462,17 @@ pub fn deleted(path: &str, dir: bool) {
     if !active() {
         return;
     }
-    event(IN_DELETE, path, dir);
-    let _t = common::lock();
+    let (scope, path) = named(path);
+    let _t = lock();
+    deliver(scope, IN_DELETE, &path, dir);
     let mut i = 0;
-    while i < list().len() {
-        let v = list()[i];
+    while i < list(scope).len() {
+        let v = list(scope)[i];
         if v.path() == path.as_bytes() {
             if v.mask & IN_DELETE_SELF != 0 {
                 put(queue(v.queue), v.wd, IN_DELETE_SELF, 0, b"");
             }
-            watches().remove::<Watch>(i);
+            drop_watch(scope, i);
             put(queue(v.queue), v.wd, IN_IGNORED, 0, b"");
         } else {
             i += 1;
@@ -416,18 +486,19 @@ pub fn renamed(from: &str, to: &str, dir: bool) {
     if !active() {
         return;
     }
-    let _t = common::lock();
+    let ((scope, from), (other, to)) = (named(from), named(to));
+    let _t = lock();
     let cookie = (self_pid() << 16) ^ COOKIE.fetch_add(1, Ordering::Relaxed);
     let extra = if dir { IN_ISDIR } else { 0 };
-    for (path, bit) in [(from, IN_MOVED_FROM), (to, IN_MOVED_TO)] {
+    for (scope, path, bit) in [(scope, &from, IN_MOVED_FROM), (other, &to, IN_MOVED_TO)] {
         let (parent, name) = parent_and_name(path);
-        for v in list().iter() {
+        for v in list(scope).iter() {
             if v.mask & bit != 0 && v.path() == parent.as_bytes() {
                 put(queue(v.queue), v.wd, bit | extra, cookie, name.as_bytes());
             }
         }
     }
-    for v in list().iter_mut() {
+    for v in list(scope).iter_mut() {
         let current = v.path().to_vec();
         let rest = match current.strip_prefix(from.as_bytes()) {
             Some([]) => Some(Vec::new()),

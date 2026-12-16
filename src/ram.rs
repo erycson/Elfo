@@ -465,6 +465,17 @@ fn cut_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) ->
 }
 
 impl RamNode {
+    /// Whether the container of root `root` reaches this file: it is in a volume it mounts.
+    pub fn reached_by(&self, root: u32) -> bool {
+        common::volume_of(self.no, root)
+    }
+
+    /// The position of a new open description of the file, where every container that reaches
+    /// the file can use it.
+    pub fn cursor(&self) -> Arc<Cursor> {
+        Cursor::near(self.no)
+    }
+
     pub fn new() -> Arc<RamNode> {
         RamNode::create(0, S_IFREG | 0o644, step_configured())
     }

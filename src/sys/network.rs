@@ -354,7 +354,7 @@ fn send_msg(s: &Socket, msg: u64, flags: u64) -> Result<usize, i64> {
         if s.kind == SOCK_STREAM && data.is_empty() {
             return Ok(0);
         }
-        files::attach_descriptors(&fds)?;
+        files::attach_descriptors(&fds, s.peer_root(destination.as_deref()))?;
     }
     let r = s.send(&data, flags as u32, destination.as_deref());
     files::scm_rights::leftover();

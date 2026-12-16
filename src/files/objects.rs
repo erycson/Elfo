@@ -170,6 +170,11 @@ impl Object {
     }
 
     /// For `SCM_RIGHTS`: kind, two data words and the handle, if any.
+    /// Whether it can go to a process of another container over `SCM_RIGHTS`.
+    pub fn crosses_containers(&self) -> bool {
+        matches!(self.kind, Kind::Process { .. } | Kind::Fifo(_))
+    }
+
     pub fn export(&self) -> ([u64; 3], Option<HANDLE>) {
         let esp = u64::from(self.without_wait.load(Relaxed)) << 8;
         match &self.kind {
@@ -286,18 +291,18 @@ impl Object {
         }
     }
 
-    /// The key of its bell, if whoever changes it rings one.
-    pub fn bell(&self) -> Option<u64> {
+    /// The bell of who changes it, if they ring one (0: none). See `bell`.
+    pub fn bell(&self) -> u32 {
         match &self.kind {
-            Kind::Event { node, .. } => Some(node.meta.ino),
-            Kind::Fifo(f) => Some(f.key()),
-            _ => None,
+            Kind::Event { node, .. } => bell::of(node.meta.ino),
+            Kind::Fifo(f) => bell::shared(f.key()),
+            _ => 0,
         }
     }
 
     /// Repeats `attempt` until it gives a result, the wait is interrupted or the descriptor does not wait.
     fn wait(&self, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
-        let bell = self.bell().map_or(0, bell::of);
+        let bell = self.bell();
         let mut listening: Option<bell::Listening> = None;
         loop {
             if let Some(l) = &listening {
@@ -327,9 +332,7 @@ impl Object {
     }
 
     fn ring(&self) {
-        if let Some(key) = self.bell() {
-            bell::ring(key);
-        }
+        bell::sound(self.bell());
     }
 
     pub fn read(&self, buf: &mut [u8]) -> i64 {
@@ -337,7 +340,7 @@ impl Object {
             if buf.is_empty() {
                 return if f.read { 0 } else { -EBADF };
             }
-            return fifo::wait(self.without_wait.load(Relaxed), self.bell(), || {
+            return fifo::wait_on(self.without_wait.load(Relaxed), self.bell(), || {
                 f.try_le(buf)
             });
         }
@@ -402,7 +405,7 @@ impl Object {
         }
         let mut done = 0;
         while done < data.len() {
-            let r = fifo::wait(self.without_wait.load(Relaxed), self.bell(), || {
+            let r = fifo::wait_on(self.without_wait.load(Relaxed), self.bell(), || {
                 f.try_write(&data[done..])
             });
             if r < 0 {

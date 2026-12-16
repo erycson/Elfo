@@ -1,0 +1,211 @@
+// Two containers that share the folder argv[2]: `share serve DIR` and `share connect DIR` talk
+// through a FIFO, stream and datagram sockets (with SCM_RIGHTS) and inotify.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#define CHECK(x) \
+    do { \
+        if ((x) < 0) { \
+            printf("line %d: %s\n", __LINE__, strerror(errno)); \
+            exit(1); \
+        } \
+    } while (0)
+
+static char dir[64];
+
+static const char *at(const char *name) {
+    static char path[128];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    return path;
+}
+
+static socklen_t address(struct sockaddr_un *a, const char *path) {
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    if (path[0] == '@') {
+        strcpy(a->sun_path + 1, path + 1);
+        return offsetof(struct sockaddr_un, sun_path) + strlen(path);
+    }
+    strcpy(a->sun_path, path);
+    return sizeof *a;
+}
+
+static int bound(int type, const char *path) {
+    struct sockaddr_un a;
+    socklen_t n = address(&a, path);
+    int s = socket(AF_UNIX, type, 0);
+    CHECK(s);
+    CHECK(bind(s, (struct sockaddr *)&a, n));
+    return s;
+}
+
+static void send_fd(int s, int fd) {
+    char byte = 'f', control[CMSG_SPACE(sizeof(int))] = {0};
+    struct iovec iov = {&byte, 1};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+                       .msg_controllen = sizeof control};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof fd);
+    CHECK(sendmsg(s, &m, 0));
+}
+
+static int receive_fd(int s) {
+    char byte, control[CMSG_SPACE(sizeof(int))];
+    struct iovec iov = {&byte, 1};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+                       .msg_controllen = sizeof control};
+    CHECK(recvmsg(s, &m, 0));
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    int fd = -1;
+    if (c && c->cmsg_type == SCM_RIGHTS)
+        memcpy(&fd, CMSG_DATA(c), sizeof fd);
+    return fd;
+}
+
+static void serve(void) {
+    char b[64] = {0};
+    CHECK(mkfifo(at("fifo"), 0600));
+    int in = inotify_init1(0);
+    CHECK(in);
+    CHECK(inotify_add_watch(in, dir, IN_CREATE | IN_CLOSE_WRITE));
+    int stream = bound(SOCK_STREAM, at("stream"));
+    CHECK(listen(stream, 4));
+    int datagram = bound(SOCK_DGRAM, at("datagram"));
+    CHECK(listen(bound(SOCK_STREAM, "@elfo-share"), 1));
+    CHECK(close(open(at("ready"), O_CREAT | O_WRONLY, 0600)));
+
+    int fifo = open(at("fifo"), O_RDONLY);
+    CHECK(fifo);
+    CHECK(read(fifo, b, sizeof b - 1));
+    printf("fifo %s\n", b);
+
+    int peer = accept(stream, 0, 0);
+    CHECK(peer);
+    struct ucred cred;
+    socklen_t n = sizeof cred;
+    CHECK(getsockopt(peer, SOL_SOCKET, SO_PEERCRED, &cred, &n));
+    printf("peer uid %u\n", cred.uid);
+    memset(b, 0, sizeof b);
+    CHECK(read(peer, b, 5));
+    printf("stream %s\n", b);
+    CHECK(write(peer, "world", 5));
+    int pipe_end = receive_fd(peer);
+    CHECK(pipe_end);
+    CHECK(write(pipe_end, "through a pipe", 14));
+    close(pipe_end);
+    int file = receive_fd(peer);
+    CHECK(file);
+    CHECK(write(file, "through a file", 14));
+    close(file);
+    CHECK(write(peer, "done", 4));
+
+    struct sockaddr_un from;
+    socklen_t length = sizeof from;
+    memset(b, 0, sizeof b);
+    CHECK(recvfrom(datagram, b, sizeof b - 1, 0, (struct sockaddr *)&from, &length));
+    printf("datagram %s\n", b);
+    CHECK(sendto(datagram, "pong", 4, 0, (struct sockaddr *)&from, length));
+
+    char events[4096];
+    int seen = 0;
+    while (seen != 3) {
+        struct pollfd p = {in, POLLIN, 0};
+        if (poll(&p, 1, 10000) <= 0) {
+            printf("no event\n");
+            exit(1);
+        }
+        ssize_t got = read(in, events, sizeof events);
+        CHECK(got);
+        for (char *e = events; e < events + got;) {
+            struct inotify_event *v = (struct inotify_event *)e;
+            if (v->len && !strcmp(v->name, "seen")) {
+                if (v->mask & IN_CREATE)
+                    seen |= 1;
+                if (v->mask & IN_CLOSE_WRITE)
+                    seen |= 2;
+            }
+            e += sizeof *v + v->len;
+        }
+    }
+    printf("inotify\n");
+}
+
+static void connect_to(void) {
+    char b[64] = {0};
+    for (int i = 0; access(at("ready"), F_OK); i++) {
+        if (i > 1000) {
+            printf("nobody there\n");
+            exit(1);
+        }
+        usleep(10000);
+    }
+    int fifo = open(at("fifo"), O_WRONLY);
+    CHECK(fifo);
+    CHECK(write(fifo, "written", 7));
+    close(fifo);
+
+    struct sockaddr_un a;
+    socklen_t n = address(&a, "@elfo-share");
+    int abstract = socket(AF_UNIX, SOCK_STREAM, 0);
+    int r = connect(abstract, (struct sockaddr *)&a, n);
+    printf("abstract %s\n", r == 0 ? "reached" : errno == ECONNREFUSED ? "refused" : strerror(errno));
+
+    n = address(&a, at("stream"));
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(connect(s, (struct sockaddr *)&a, n));
+    CHECK(write(s, "hello", 5));
+    CHECK(read(s, b, 5));
+    printf("reply %s\n", b);
+    int ends[2];
+    CHECK(pipe(ends));
+    send_fd(s, ends[1]);
+    close(ends[1]);
+    memset(b, 0, sizeof b);
+    CHECK(read(ends[0], b, sizeof b - 1));
+    printf("%s\n", b);
+    int file = open(at("passed"), O_CREAT | O_RDWR, 0600);
+    CHECK(file);
+    send_fd(s, file);
+    memset(b, 0, sizeof b);
+    CHECK(read(s, b, 4));
+    memset(b, 0, sizeof b);
+    CHECK(pread(file, b, sizeof b - 1, 0));
+    printf("%s\n", b);
+
+    int d = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct sockaddr_un mine;
+    socklen_t m = address(&mine, at("client"));
+    CHECK(bind(d, (struct sockaddr *)&mine, m));
+    n = address(&a, at("datagram"));
+    CHECK(sendto(d, "ping", 4, 0, (struct sockaddr *)&a, n));
+    memset(b, 0, sizeof b);
+    CHECK(recv(d, b, sizeof b - 1, 0));
+    printf("datagram %s\n", b);
+    CHECK(close(open(at("seen"), O_CREAT | O_WRONLY, 0600)));
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3)
+        return 2;
+    setvbuf(stdout, 0, _IOLBF, 0);
+    snprintf(dir, sizeof dir, "%s", argv[2]);
+    if (!strcmp(argv[1], "serve"))
+        serve();
+    else
+        connect_to();
+    return 0;
+}

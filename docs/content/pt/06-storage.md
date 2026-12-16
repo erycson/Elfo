@@ -50,6 +50,8 @@ Regras:
 
 Quando um volume nomeado ou anônimo (em `ELFO_HOME\volumes`) está vazio, não é somente leitura e não tem cache, o Elfo o preenche com o conteúdo da imagem para aquele ponto de montagem, como o Docker faz. Bind mounts e volumes somente leitura nunca são tocados.
 
+Contêineres que rodam ao mesmo tempo e montam o mesmo volume ou pasta se encontram ali como no Linux: FIFOs, sockets Unix (inclusive `SO_PEERCRED` e descritores passados com `SCM_RIGHTS`), observações `inotify` e o modo e o dono definidos com `chmod` e `chown`. Um nome de socket abstrato pertence ao namespace de rede, então só os contêineres que compartilham um o alcançam. Descritores que vivem na memória de um contêiner (um arquivo do próprio sistema de arquivos, `memfd`, `eventfd`, `timerfd`) não podem ser passados a outro contêiner: o `sendmsg` responde `EOPNOTSUPP`.
+
 ### Opções do driver de volume
 
 `docker volume create --opt` e o `driver_opts` do Compose aceitam o que o driver `local` do Docker aceita:

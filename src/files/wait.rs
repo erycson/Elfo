@@ -107,11 +107,11 @@ pub fn watch_fds(wanted: &[(u64, u32)]) -> Watched {
                     out.deaf |= out.sockets.len() == before;
                     None
                 }
-                Some(Some(Fd::Pipe { ino, .. })) => Some(*ino),
+                Some(Some(Fd::Pipe { ino, .. })) => Some(bell::of(*ino)),
                 Some(Some(Fd::Object(o))) => {
-                    let key = o.bell();
-                    out.deaf |= key.is_none();
-                    key
+                    let mask = o.bell();
+                    out.deaf |= mask == 0;
+                    Some(mask).filter(|&m| m != 0)
                 }
                 // A signal ends any sleep.
                 Some(Some(Fd::Signals(..))) => None,
@@ -120,9 +120,9 @@ pub fn watch_fds(wanted: &[(u64, u32)]) -> Watched {
                     None
                 }
             };
-            if let Some(key) = bell {
+            if let Some(mask) = bell {
                 out.belled.push((fd, wants));
-                out.bells |= bell::of(key);
+                out.bells |= mask;
             }
         }
         out

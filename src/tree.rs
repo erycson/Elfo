@@ -493,7 +493,7 @@ fn find(pid: u32) -> Option<(&'static Table, &'static Slot)> {
 }
 
 /// The process certainly does not exist (not merely closed to this one).
-fn gone(pid: u32) -> bool {
+pub fn gone(pid: u32) -> bool {
     // SAFETY: opens only to query; handle closed right after.
     unsafe {
         let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
