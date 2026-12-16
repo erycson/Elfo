@@ -286,7 +286,7 @@ fn export_cache(spec: &remote::Spec, cache: &dockerfile::Cache) -> Result<(), St
 }
 
 /// The named pipe of the agent `--ssh id[=from]` means: the given one, else `SSH_AUTH_SOCK`, else
-/// that of the OpenSSH agent of Windows.
+/// that of the OpenSSH agent of Windows. Key files (`a,b`) get an agent of their own.
 fn agent_pipe(id: &str, from: &str) -> Result<String, String> {
     let from = match from {
         "" => std::env::var("SSH_AUTH_SOCK")
@@ -297,10 +297,8 @@ fn agent_pipe(id: &str, from: &str) -> Result<String, String> {
     };
     let pipe = from.replace('/', "\\");
     if !pipe.starts_with(r"\\.\pipe\") {
-        return Err(format!(
-            "--ssh {id}={from}: only an agent's named pipe can be forwarded; add a key file to the \
-             agent with ssh-add"
-        ));
+        let files: Vec<&Path> = from.split(',').map(Path::new).collect();
+        return crate::ssh_agent::serve(&files).map_err(|e| format!("--ssh {id}: {e}"));
     }
     if std::fs::metadata(&pipe).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Err(format!("--ssh {id}: no SSH agent listens at {pipe}"));

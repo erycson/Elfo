@@ -64,6 +64,7 @@ mod sha256;
 mod signals;
 mod simd;
 mod sites;
+mod ssh_agent;
 mod stack;
 mod status;
 mod store;

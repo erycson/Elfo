@@ -472,6 +472,29 @@ fn docker_build_with_buildkit() {
         .expect("build");
     assert!(built.status.success(), "{}", describe(&built));
     assert!(read("agent").contains("200 OK"), "{:?}", read("agent"));
+    // And it serves an agent of its own with a key file.
+    std::fs::write(
+        ctx.join("Key.Dockerfile"),
+        "FROM bb\n\
+         RUN --mount=type=ssh,required [\"/bin/busybox\", \"sh\", \"-c\", \
+         \"(printf '\\\\0\\\\0\\\\0\\\\001\\\\013'; /bin/busybox sleep 1) \
+         | /bin/busybox nc local:$SSH_AUTH_SOCK > /agent\"]\n",
+    )
+    .expect("write");
+    let built = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["build", "-f", "Key.Dockerfile", "--ssh", &agent_key])
+        .args(["-o", &out_arg, "."])
+        .current_dir(&ctx)
+        .env("ELFO_HOME", &home)
+        .output()
+        .expect("build");
+    assert!(built.status.success(), "{}", describe(&built));
+    let answer = std::fs::read(out.join("agent")).unwrap_or_default();
+    assert!(
+        answer.windows(9).any(|w| w == b"elfo-test") || answer.windows(3).any(|w| w == b"key"),
+        "{answer:?} {}",
+        describe(&built)
+    );
     // A cache in a folder of the client: it goes and comes back through the session.
     let cache = folder("cache-api2").join("c");
     let to = format!("type=local,dest={}", cache.display());

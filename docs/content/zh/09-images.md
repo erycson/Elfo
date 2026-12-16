@@ -41,7 +41,7 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 | `--label` | 添加标签 |
 | `--platform` | 仅接受 `linux/amd64` 的变体；其他会报错 |
 | `--secret` | `id=`、`src=` 或 `source=`、`env=` |
-| `--ssh id[=pipe]` | `RUN --mount=type=ssh` 使用的 SSH agent：它的命名管道；不指定时使用 `SSH_AUTH_SOCK` 或 Windows 的 OpenSSH agent。密钥文件需用 `ssh-add` 加入 agent（`docker build` 也接受密钥文件） |
+| `--ssh id[=pipe\|密钥,...]` | `RUN --mount=type=ssh` 使用的 SSH agent：它的命名管道；不指定时使用 `SSH_AUTH_SOCK` 或 Windows 的 OpenSSH agent。密钥文件（RSA、ECDSA 或 Ed25519，与 Docker 一样不带口令）由构建自带的 agent 提供 |
 | `--build-context name=value` | 命名上下文：文件夹、git 仓库或 tarball URL、`docker-image://ref` 或 `oci-layout://文件夹[:tag][@digest]` |
 | `--allow` | `security.insecure`（`RUN --security=insecure` 以特权方式运行）、`device`（`RUN --device=nvidia.com/gpu=all`）和 `network.host` |
 | `--iidfile` | 把镜像 ID 写入文件 |

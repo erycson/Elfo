@@ -41,7 +41,7 @@ Contextos: uma pasta, um arquivo tar, `-` (um tar na stdin), um tarball http(s) 
 | `--label` | Adiciona um rótulo |
 | `--platform` | Apenas variantes `linux/amd64` são aceitas; as demais são um erro |
 | `--secret` | `id=`, `src=` ou `source=`, `env=` |
-| `--ssh id[=pipe]` | O agente SSH de `RUN --mount=type=ssh`: o named pipe dele; sem isso, `SSH_AUTH_SOCK` ou o agente OpenSSH do Windows. Um arquivo de chave é adicionado ao agente com `ssh-add` (o `docker build` também aceita arquivos de chave) |
+| `--ssh id[=pipe\|chave,...]` | O agente SSH de `RUN --mount=type=ssh`: o named pipe dele; sem isso, `SSH_AUTH_SOCK` ou o agente OpenSSH do Windows. Arquivos de chave (RSA, ECDSA ou Ed25519, sem senha, como no Docker) são servidos por um agente do próprio build |
 | `--build-context name=value` | Um contexto nomeado: uma pasta, um repositório git ou URL de tarball, `docker-image://ref` ou `oci-layout://pasta[:tag][@digest]` |
 | `--allow` | `security.insecure` (`RUN --security=insecure` roda privilegiado), `device` (`RUN --device=nvidia.com/gpu=all`) e `network.host` |
 | `--iidfile` | Grava o ID da imagem em um arquivo |
