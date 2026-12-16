@@ -1199,6 +1199,10 @@ fn a_run_is_reused_until_what_it_came_from_changes() {
     let first = build("a\n", &[]);
     assert_eq!(first.0, 0);
     assert_eq!(build("a\n", &[]), (2, first.1.clone()));
+    // Options of the RUN steps leave no container behind.
+    build("c\n", &["--add-host", "h:10.0.0.1", "--shm-size", "32m"]);
+    assert_eq!(text(&elfo(&home, &["ps", "-aq"])), "");
+    assert_eq!(build("a\n", &[]), (2, first.1.clone()));
     // The changed file runs what comes after it, not what came before.
     let changed = build("b\n", &[]);
     assert_eq!(changed.0, 1);

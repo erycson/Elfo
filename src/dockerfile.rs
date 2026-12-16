@@ -739,6 +739,8 @@ fn run(e: &mut Stage, args: Vec<String>, flags: &[String]) -> Result<(), String>
     let exe = std::env::current_exe().map_err(|er| er.to_string())?;
     let status = std::process::Command::new(exe)
         .arg("run")
+        // With run options a container is recorded; a build keeps none.
+        .arg("--rm")
         .args(flags)
         .arg(&img)
         .env("ELFO_SANDBOX", "0")
