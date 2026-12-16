@@ -58,7 +58,7 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 | --- | --- |
 | `type=tmpfs`、`o=size=,mode=,uid=,gid=` | 内存，由同时挂载该卷的容器共享（第一个容器用其镜像中该路径的内容填充）；最后一个停止时消失 |
 | `type=none`、`o=bind`、`device=<文件夹>` | 主机上的文件夹 |
-| `type=cifs`、`device=//server/share[/dir]`、`o=username=,password=,domain=,addr=` | Windows 共享，通过 Windows SMB 客户端访问；未给出 `username` 时使用你当前会话的凭据。`vers` 和 `port` 由 Windows 决定 |
+| `type=cifs`、`device=//server/share[/dir]`、`o=username=,password=,domain=,addr=,vers=,port=` | Windows 共享，通过 Windows SMB 客户端访问；未给出 `username` 时使用你当前会话的凭据。445 以外的 `port` 需要 Windows 11 24H2 或 Server 2025。Windows 会协商双方都支持的最新方言：`vers` 高于服务器所支持版本时挂载失败 |
 
 `type=nfs` 在容器启动时被拒绝，驱动不认识的选项在创建卷时被拒绝。
 

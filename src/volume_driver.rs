@@ -3,9 +3,17 @@
 
 use crate::compose::Manifest;
 use serde_json::{Map, Value};
+use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use windows_sys::Win32::NetworkManagement::WNet::{
     NETRESOURCEW, RESOURCETYPE_DISK, WNetAddConnection2W,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_REMOTE_PROTOCOL_INFO, FileRemoteProtocolInfo,
+    GetFileInformationByHandleEx,
 };
 
 /// The options of the volumes a sandboxed loader mounts: it may not read the store's metadata.
@@ -145,6 +153,19 @@ fn connect(share: &Path, o: &str) -> Result<(), String> {
         .or_else(|| setting(o, "pass"))
         .or_else(|| o.split(',').any(|x| x == "guest").then_some(""))
         .map(wide);
+    let port = match setting(o, "port") {
+        None => 445,
+        Some(p) => p
+            .parse::<u16>()
+            .map_err(|_| format!("cifs: invalid port \"{p}\""))?,
+    };
+    let fail = |e: String| format!("error while mounting volume: cifs {text}: {e}");
+    if port != 445 {
+        let user = user.as_deref().map(narrow);
+        let password = password.as_deref().map(narrow);
+        connect_on_port(&narrow(&remote), port, user, password).map_err(fail)?;
+        return dialect(share, o).map_err(fail);
+    }
     let resource = NETRESOURCEW {
         dwType: RESOURCETYPE_DISK,
         lpRemoteName: remote.as_mut_ptr(),
@@ -155,9 +176,93 @@ fn connect(share: &Path, o: &str) -> Result<(), String> {
     // SAFETY: zero-terminated strings that live across the call.
     let status = unsafe { WNetAddConnection2W(&resource, pointer(&password), pointer(&user), 0) };
     if status != 0 {
+        return Err(fail(
+            std::io::Error::from_raw_os_error(status as i32).to_string(),
+        ));
+    }
+    dialect(share, o).map_err(fail)
+}
+
+/// The text of a zero-terminated wide string.
+fn narrow(wide: &[u16]) -> String {
+    String::from_utf16_lossy(wide.strip_suffix(&[0]).unwrap_or(wide))
+}
+
+/// A server on another port: only `net use` asks Windows for one (Windows 11 24H2 and Server
+/// 2025 on). The password goes through its input, not the command line.
+fn connect_on_port(
+    remote: &str,
+    port: u16,
+    user: Option<String>,
+    password: Option<String>,
+) -> Result<(), String> {
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let mut net = Command::new(Path::new(&system).join("System32").join("net.exe"));
+    net.arg("use").arg(remote);
+    if password.is_some() {
+        net.arg("*");
+    }
+    if let Some(u) = &user {
+        net.arg(format!("/user:{u}"));
+    }
+    net.arg(format!("/TCPPORT:{port}")).arg("/PERSISTENT:NO");
+    let mut child = net
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("port {port}: net use: {e}"))?;
+    if let Some(mut input) = child.stdin.take() {
+        // Ends the input, so that nothing is waited for when the server asks for more.
+        let _ = writeln!(input, "{}", password.unwrap_or_default());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("port {port}: net use: {e}"))?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said: Vec<&str> = said.split_whitespace().collect();
+        return Err(format!("port {port}: {}", said.join(" ")));
+    }
+    Ok(())
+}
+
+/// Windows negotiates the newest SMB dialect both sides have; `vers` is met when that is it or
+/// newer, and fails as a mount of an absent dialect does when the server's is older.
+fn dialect(share: &Path, o: &str) -> Result<(), String> {
+    let Some(vers) = setting(o, "vers").filter(|v| *v != "default") else {
+        return Ok(());
+    };
+    let mut parts = vers.split('.').map(|p| p.parse::<u16>());
+    let major = parts.next().and_then(Result::ok);
+    let minor = parts.next().and_then(Result::ok).unwrap_or(0);
+    let Some(major @ 1..=3) = major else {
+        return Err(format!("unknown vers= value \"{vers}\""));
+    };
+    let folder = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(share)
+        .map_err(|e| e.to_string())?;
+    // SAFETY: a plain structure of integers, filled by the call below.
+    let mut info: FILE_REMOTE_PROTOCOL_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: an open handle and a buffer of the size given.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            folder.as_raw_handle(),
+            FileRemoteProtocolInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let has = (info.ProtocolMajorVersion, info.ProtocolMinorVersion);
+    if has < (major, minor) {
         return Err(format!(
-            "error while mounting volume: cifs {text}: {}",
-            std::io::Error::from_raw_os_error(status as i32)
+            "operation not supported: vers={vers}, the server speaks SMB {}.{}",
+            has.0, has.1
         ));
     }
     Ok(())

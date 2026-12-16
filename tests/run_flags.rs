@@ -1200,3 +1200,132 @@ fn tmpfs_volume_is_shared_between_running_containers() {
     assert_eq!(left, "");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `vers`, `port` and `username`/`password` of a `cifs` volume, against this machine's own
+/// server, reached also through another port of the loopback.
+#[test]
+fn cifs_volume_options() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-cifs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx, shared) = (root.join("home"), root.join("ctx"), root.join("shared"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::create_dir_all(&shared).expect("create the folder");
+    // The share of the drive, where this account reaches it.
+    let text = shared.to_string_lossy().to_string();
+    let (drive, rest) = text.split_once(':').expect("a drive");
+    let inside = format!("{drive}${}", rest.replace('\\', "/"));
+    if !Path::new(&format!(r"\\localhost\{}", inside.replace('/', "\\"))).is_dir() {
+        return;
+    }
+    std::fs::write(shared.join("f"), "from-share\n").expect("write");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let create = |name: &str, server: &str, o: &str| {
+        let device = format!("device=//{server}/{inside}");
+        let o = format!("o={o}");
+        ok(
+            &home,
+            &[
+                "volume",
+                "create",
+                "--opt",
+                "type=cifs",
+                "--opt",
+                &device,
+                "--opt",
+                &o,
+                name,
+            ],
+        );
+    };
+    let cat = |volume: &str| {
+        let mount = format!("{volume}:/c");
+        elfo(
+            &home,
+            &[
+                "run",
+                "--rm",
+                "-v",
+                &mount,
+                "bb:1",
+                "/bin/busybox",
+                "cat",
+                "/c/f",
+            ],
+        )
+    };
+    let reads = |volume: &str| {
+        let o = cat(volume);
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "from-share\n",
+            "{}",
+            describe(&o)
+        );
+    };
+    let refused = |volume: &str, message: &str| {
+        let o = cat(volume);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            !o.status.success() && err.contains(message),
+            "{}",
+            describe(&o)
+        );
+    };
+    create("v30", "localhost", "vers=3.0");
+    reads("v30");
+    create("vbad", "localhost", "vers=9.0");
+    refused("vbad", "unknown vers= value");
+    let net = |args: &[&str]| {
+        Command::new("net")
+            .args(args)
+            .output()
+            .expect("run net")
+            .stdout
+    };
+    // Another port is something Windows 11 24H2 brought.
+    if !String::from_utf8_lossy(&net(&["help", "use"])).contains("/TCPPORT") {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    let port = listener.local_addr().expect("address").port();
+    let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = std::sync::Arc::clone(&used);
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            let Ok(server) = std::net::TcpStream::connect("127.0.0.1:445") else {
+                continue;
+            };
+            let pair = (client.try_clone(), server.try_clone());
+            let (Ok(mut from), Ok(mut to)) = pair else {
+                continue;
+            };
+            let (mut client, mut server) = (client, server);
+            std::thread::spawn(move || std::io::copy(&mut from, &mut server));
+            std::thread::spawn(move || std::io::copy(&mut to, &mut client));
+        }
+    });
+    // Credentials that are no one's: the server must refuse them.
+    create(
+        "vwho",
+        "127.0.0.2",
+        &format!("port={port},username=elfo-no-such-user,password=elfo-wrong"),
+    );
+    refused("vwho", "error while mounting volume");
+    create("vport", "127.0.0.1", &format!("port={port},vers=3.1.1"));
+    reads("vport");
+    assert!(used.load(std::sync::atomic::Ordering::SeqCst));
+    net(&["use", &format!(r"\\127.0.0.1\{drive}$"), "/delete", "/y"]);
+    let _ = std::fs::remove_dir_all(&root);
+}

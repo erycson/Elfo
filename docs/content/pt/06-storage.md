@@ -58,7 +58,7 @@ Quando um volume nomeado ou anônimo (em `ELFO_HOME\volumes`) está vazio, não 
 | --- | --- |
 | `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memória, compartilhada pelos contêineres que montam o volume ao mesmo tempo (o primeiro o preenche com o que a imagem dele tem ali); some quando o último para |
 | `type=none`, `o=bind`, `device=<pasta>` | A pasta do host |
-| `type=cifs`, `device=//servidor/compartilhamento[/dir]`, `o=username=,password=,domain=,addr=` | O compartilhamento do Windows, pelo cliente SMB do Windows; sem `username`, as credenciais da sua sessão. `vers` e `port` são escolhidos pelo Windows |
+| `type=cifs`, `device=//servidor/compartilhamento[/dir]`, `o=username=,password=,domain=,addr=,vers=,port=` | O compartilhamento do Windows, pelo cliente SMB do Windows; sem `username`, as credenciais da sua sessão. Um `port` diferente de 445 exige Windows 11 24H2 ou Server 2025. O Windows negocia o dialeto mais novo que os dois lados têm: um `vers` mais novo que o do servidor faz a montagem falhar |
 
 `type=nfs` é recusado quando o contêiner inicia, e uma opção que o driver não conhece é recusada na criação.
 
