@@ -626,6 +626,22 @@ fn summary(parts: &[&[u8]]) -> u64 {
     h
 }
 
+/// Connecting or sending to a socket with a path takes write permission on its node, as on Linux.
+fn may_connect(name: &[u8]) -> Result<(), i64> {
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let Ok(path) = std::str::from_utf8(&name[..end]) else {
+        return Ok(());
+    };
+    // An abstract name has no node; a missing one is for `key` to report.
+    if !path.is_empty()
+        && let Ok(s) = ops::stat_at(AT_FDCWD, path, true)
+        && !crate::cred::allow(&s, 2)
+    {
+        return Err(-EACCES);
+    }
+    Ok(())
+}
+
 /// Host key for an AF_UNIX name. `create`: bind (creates the node); otherwise, the node must exist.
 /// An abstract name (starts with NUL) has no node.
 fn key(name: &[u8], create: bool) -> Result<u64, i64> {
@@ -1310,6 +1326,7 @@ impl Socket {
         if family(end) != AF_UNIX || end.len() <= 2 {
             return Err(-EINVAL);
         }
+        may_connect(&end[2..])?;
         let k = key(&end[2..], false)?;
         if self.kind != SOCK_DGRAM
             && let Some((_, host)) = lock(&SERVED).iter().find(|(node, _)| *node == k)

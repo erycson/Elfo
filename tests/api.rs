@@ -257,7 +257,9 @@ fn containers_over_the_api() {
     assert_eq!(api.call("POST", "/containers/c/rename?name=d", b"").0, 204);
     let (_, v) = api.json("GET", "/containers/d/json", "");
     assert_eq!(v["State"]["Running"], true, "{v}");
-    assert_eq!(api.json("GET", "/containers/c/json", "").0, 404);
+    // Not by `inspect`: "c" may also be the start of another container's ID.
+    let (_, v) = api.json("GET", "/containers/json?all=1", "");
+    assert!(!v.to_string().contains("\"/c\""), "{v}");
     let (status, v) = api.json("POST", "/containers/create?name=c", r#"{"Image":"bb"}"#);
     assert_eq!(status, 201, "{v}");
     assert_eq!(api.call("DELETE", "/containers/c", b"").0, 204);

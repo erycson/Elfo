@@ -77,3 +77,11 @@ fn what_another_process_just_created_is_already_its_users() {
     let root = root_new("race");
     assert_eq!(run(&root, "race"), "refused=0\n");
 }
+
+#[test]
+fn connecting_to_a_socket_takes_write_permission() {
+    let root = root_new("socket");
+    // EACCES, then accepted.
+    assert_eq!(run(&root, "socket"), "connect=13\nconnect=0\n");
+    let _ = std::fs::remove_dir_all(&root);
+}

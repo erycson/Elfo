@@ -7,7 +7,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -54,6 +56,27 @@ static int race(void) {
     return 0;
 }
 
+// Connecting to a socket takes write permission on its file.
+static int connecting(void) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = "/sock"};
+    int l = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (bind(l, (struct sockaddr *)&a, sizeof a) || listen(l, 8)) return 3;
+    const int modes[] = {0755, 0757};
+    for (int i = 0; i < 2; i++) {
+        chmod("/sock", modes[i]);
+        pid_t p = fork();
+        if (p == 0) {
+            if (setgid(1000) || setuid(999)) _exit(255);
+            int s = socket(AF_UNIX, SOCK_STREAM, 0);
+            _exit(connect(s, (struct sockaddr *)&a, sizeof a) ? errno : 0);
+        }
+        int st;
+        waitpid(p, &st, 0);
+        printf("connect=%d\n", WEXITSTATUS(st));
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     umask(022);
@@ -88,6 +111,8 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "read")) {
         const char *l[] = {"/renamed", "/common", "/hard", "/exec", "/dir700", "/dir755", "/fifo", "/owner"};
         for (unsigned i = 0; i < sizeof l / sizeof *l; i++) show(l[i]);
+    } else if (!strcmp(argv[1], "socket")) {
+        return connecting();
     } else if (!strcmp(argv[1], "race")) {
         return race();
     } else if (!strcmp(argv[1], "fork")) {
