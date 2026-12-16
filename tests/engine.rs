@@ -1786,3 +1786,49 @@ fn memory_grows_and_is_given_back_as_on_linux() {
     let o = elfo(&home, &["run", "--rm", "memory"]);
     assert_eq!(text(&o), "heap 0\nmapped 5\n", "{}", describe(&o));
 }
+
+/// What a container changed is back before its program is looked up on the next start.
+#[test]
+fn a_second_start_runs_the_entrypoint_the_container_left() {
+    let (home, ctx) = (folder("home-entrypoint"), folder("ctx-entrypoint"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let state = |name: &str| {
+        let format = "{{.State.Status}} {{.State.ExitCode}}";
+        text(&elfo(&home, &["inspect", "-f", format, name]))
+    };
+    let script = "/bin/busybox rm /bin/busybox";
+    let args = ["run", "--name", "deleted", "bb", "sh", "-c", script];
+    let o = elfo(&home, &args);
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
+    let o = elfo(&home, &["start", "deleted"]);
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+    assert_eq!(state("deleted"), "exited 127\n");
+    // A script that rewrites itself: the second start runs what it wrote.
+    let script = "#!/bin/busybox sh\necho first\n\
+        echo '#!/bin/busybox sh' > /entry\necho 'echo replaced' >> /entry\n";
+    std::fs::write(ctx.join("entry"), script).expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM bb\nCOPY --chmod=755 entry /entry\nENTRYPOINT [\"/entry\"]\n",
+    )
+    .expect("write");
+    let o = elfo(
+        &home,
+        &["build", "-t", "entry", ctx.to_str().expect("utf8")],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["run", "--name", "rewrite", "entry"]);
+    assert_eq!(text(&o), "first\n", "{}", describe(&o));
+    for args in [["start", "rewrite"], ["wait", "rewrite"]] {
+        let o = elfo(&home, &args);
+        assert!(o.status.success(), "{}", describe(&o));
+    }
+    assert_eq!(
+        text(&elfo(&home, &["logs", "rewrite"])),
+        "first\nreplaced\n"
+    );
+    let changes = text(&elfo(&home, &["diff", "rewrite"]));
+    assert!(changes.contains("C /entry"), "{changes}");
+}

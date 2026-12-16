@@ -55,6 +55,8 @@ sound, game controllers, the graphics card and a much larger GUI.
 - A container that fails to start is left as Docker leaves it (`Created`, with the status of the
   failure), `run -d` prints its id, and `run` exits with 125, 126 or 127. A restart policy does
   not retry it.
+- A second `start` ran the image's copy of an entrypoint that the container had deleted or
+  replaced.
 - `events` showed `start` before the start was known to work, so also for a failed one; a start
   over the Engine API showed it twice.
 - `rm` on a single file mounted with `-v` deleted the file on Windows; it now fails with

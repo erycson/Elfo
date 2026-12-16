@@ -369,13 +369,21 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         }
     }
     let envp = guest_environment(env.into_iter());
+    // The saved layer comes back before the program is looked up: it may have deleted or
+    // replaced it.
+    files::mark_baseline();
+    if !crate::sandbox::is_child()
+        && let Some(id) = crate::status::current_id()
+    {
+        crate::layer::offer(id);
+    }
+    crate::layer::restore();
     let mut argv = m.argv(extra);
     let path = find_program(&argv[0], &envp)?;
     argv[0].clone_from(&path);
     // The same reading as `execve`: an entrypoint script (`#!`) runs under its interpreter.
     let program = crate::exec::program(path.clone(), argv, envp.clone())
         .map_err(|e| format!("could not execute {path} (errno {})", -e))?;
-    files::mark_baseline();
     if let Some(guest) = &m.api_socket
         && let Some(host) = std::env::var_os(crate::api::VAR_SOCKET)
     {
@@ -383,12 +391,6 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
             .map_err(|e| format!("{guest}: could not hand over the API socket (errno {})", -e))?;
     }
     crate::forward::hand()?;
-    if !crate::sandbox::is_child()
-        && let Some(id) = crate::status::current_id()
-    {
-        crate::layer::offer(id);
-    }
-    crate::layer::restore();
     crate::oci_hooks::prepare_guest(m, &program.argv, &envp, &hostname_used);
     if m.read_only {
         // With hooks, only after them: they may change a read-only rootfs.
