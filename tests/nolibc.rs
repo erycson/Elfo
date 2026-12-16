@@ -87,3 +87,15 @@ fn a_script_runs_through_its_shebang_interpreter() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text == "-x\n/script\nlast\n", "{}", describe(&out));
 }
+
+/// Constants in the same segment as the code stay as they are, whatever bytes they have.
+#[test]
+fn constants_in_the_code_segment_are_not_rewritten() {
+    let out = run_loader(&fixture("nolibc/rodata"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "9090909090909090909090900f05900f05c3\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

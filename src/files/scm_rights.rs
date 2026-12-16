@@ -430,7 +430,7 @@ const MEM: u64 = 11;
 const DEV: u64 = 12;
 const PTY: u64 = 13;
 
-const DEVS: [Dev; 4] = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random];
+const DEVS: [Dev; 5] = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random, Dev::Dxg];
 
 /// Whether what describes `e` is all in the descriptor's handle and in the memory every
 /// container shares.

@@ -276,7 +276,32 @@ fn emulates_fs() -> bool {
 const LOOK_BACK: usize = JMP_LEN as usize + 1;
 
 fn instructions(code: &[u8], ip0: u64) -> impl Iterator<Item = Instruction> + '_ {
-    Decoder::with_ip(64, code, ip0, DecoderOptions::NONE).into_iter()
+    let mut decoder = Decoder::with_ip(64, code, ip0, DecoderOptions::NONE);
+    std::iter::from_fn(move || {
+        while ignored_rex(&code[decoder.position()..]) {
+            let next = decoder.position() + 1;
+            decoder.set_position(next).expect("inside the code");
+            decoder.set_ip(ip0 + next as u64);
+        }
+        decoder.can_decode().then(|| decoder.decode())
+    })
+}
+
+/// Does `code` start with a REX prefix that another prefix follows? The processor ignores it and no
+/// assembler writes it: the decoding is out of step, after constants kept among the code, and this
+/// byte ends the instruction before. Libgcrypt has such a table before a function: the `0x48` of its
+/// `sub rsp, 0x48` read as the start of the `fs:` load that follows, which a trampoline there would
+/// have cut in two.
+fn ignored_rex(code: &[u8]) -> bool {
+    matches!(
+        code,
+        [
+            0x40..=0x4F,
+            0x26 | 0x2E | 0x36 | 0x3E | 0x40
+                ..=0x4F | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3,
+            ..
+        ]
+    )
 }
 
 /// Is there a jump target in `from..=to`? (`targets` is sorted.)
@@ -639,13 +664,48 @@ pub fn blocks_from(n: usize) -> Vec<(u64, u64)> {
         .map_or_else(|_| Vec::new(), |b| b[n..].to_vec())
 }
 
-/// Rewrites the executable sections of an image loaded at `base` and returns the points.
-pub fn rewrite(elf: &Elf, base: u64) -> Result<Vec<Instruction>, String> {
+/// Rewrites the executable sections of an image loaded at `base`, read from `file`, and returns
+/// the points.
+pub fn rewrite(elf: &Elf, base: u64, file: &[u8]) -> Result<Vec<Instruction>, String> {
+    let code = crate::elf::code_ranges(|at, out| {
+        let bytes = usize::try_from(at)
+            .ok()
+            .and_then(|at| file.get(at..at.checked_add(out.len())?));
+        bytes.map(|b| out.copy_from_slice(b)).is_some()
+    });
     let mut found = Vec::new();
     for seg in elf.segments.iter().filter(|s| s.flags & PF_X != 0) {
-        found.extend(rewrite_range(base + seg.vaddr, seg.filesz as usize));
+        let at = base + seg.vaddr;
+        found.extend(rewrite_code(at, seg.filesz, seg.offset, code.as_deref(), None).0);
     }
     Ok(found)
+}
+
+/// [`rewrite_from`] of the parts of `addr..addr+len`, which shows the file from `offset` on, that
+/// are in `code` (see [`crate::elf::code_ranges`]); all of it when the file does not say.
+pub fn rewrite_code(
+    addr: u64,
+    len: u64,
+    offset: u64,
+    code: Option<&[(u64, u64)]>,
+    origin: Option<Origin>,
+) -> (Vec<Instruction>, bool) {
+    let Some(code) = code else {
+        return rewrite_from(addr, len as usize, origin);
+    };
+    let (mut sites, mut read) = (Vec::new(), false);
+    for &(from, to) in code {
+        let (from, to) = (from.max(offset), to.min(offset + len));
+        if from >= to {
+            continue;
+        }
+        let skip = from - offset;
+        let origin = origin.map(|[at, size]| [at + skip, size]);
+        let (found, all) = rewrite_from(addr + skip, (to - from) as usize, origin);
+        sites.extend(found);
+        read |= all;
+    }
+    (sites, read)
 }
 
 /// Rewrites `addr..addr+len` (RW memory already filled) and returns the int3 points.
@@ -858,6 +918,20 @@ mod tests {
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].ip(), 0x1000);
         assert_eq!(sites[0].len(), 2);
+    }
+
+    #[test]
+    fn a_table_before_a_function_does_not_move_its_fs_load() {
+        // The end of a table, `sub rsp, 0x48` (which the table's last byte swallows), then
+        // `mov rax, fs:[0x28]`.
+        let code = [
+            0x0B, 0x48, 0x83, 0xEC, 0x48, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0, 0xC3,
+        ];
+        let fs: Vec<u64> = instructions(&code, 0x1000)
+            .filter(|i| i.segment_prefix() == Register::FS)
+            .map(|i| i.ip())
+            .collect();
+        assert_eq!(fs, [0x1005]);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! pixels, so nothing has to be redrawn when windows cover each other.
 
 mod desktop;
-mod dnd;
+pub mod dnd;
 mod draw;
 mod font;
 mod glx;
@@ -294,6 +294,7 @@ pub struct X11 {
     screen: (i32, i32),
     input: input::State,
     selection: selection::State,
+    dnd: dnd::State,
     fixes: xfixes::State,
     randr: randr::State,
     glx: glx::State,
@@ -341,6 +342,7 @@ impl X11 {
             screen,
             input: input::State::new(keysyms),
             selection: selection::State::default(),
+            dnd: dnd::State::default(),
             fixes: xfixes::State::default(),
             randr: randr::State::new(screen),
             glx: glx::State::default(),
@@ -972,6 +974,12 @@ impl X11 {
         if self.dirty.is_empty() || self.presented.elapsed() < FRAME {
             return;
         }
+        self.present_now();
+    }
+
+    /// Shows what changed without waiting for the next frame: what the host is asked next needs
+    /// the windows to be there.
+    fn present_now(&mut self) {
         self.presented = Instant::now();
         for (window, area) in std::mem::take(&mut self.dirty) {
             self.present_window(window, area);

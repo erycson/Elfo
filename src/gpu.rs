@@ -6,6 +6,10 @@
 //! sides, and mapped memory of the card is already in the program's address space. A sandboxed
 //! container needs the `lpacMedia` capability for the driver of the card to load.
 
+pub mod dxg;
+mod nvidia;
+mod wsl;
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -39,8 +43,7 @@ const MANIFEST_PATH: &str = "/usr/share/vulkan/icd.d/elfo.json";
 fn entry() -> usize {
     static ENTRY: OnceLock<usize> = OnceLock::new();
     *ENTRY.get_or_init(|| {
-        BEFORE.get_or_init(|| modules().collect());
-        LOADED.store(std::process::id(), Ordering::Release);
+        mark_loaded();
         let name: Vec<u16> = "vulkan-1.dll\0".encode_utf16().collect();
         // SAFETY: a NUL-terminated name, looked for only in System32.
         let library = unsafe {
@@ -57,6 +60,12 @@ fn entry() -> usize {
         unsafe { GetProcAddress(library, c"vkGetInstanceProcAddr".as_ptr().cast()) }
             .map_or(0, |f| f as usize)
     })
+}
+
+/// Before a library of the card is loaded: which modules the process had, and that it has it.
+fn mark_loaded() {
+    BEFORE.get_or_init(|| modules().collect());
+    LOADED.store(std::process::id(), Ordering::Release);
 }
 
 /// Whether this is a forked child of a process that used the card. The driver of Windows it
@@ -99,7 +108,7 @@ pub fn inherited_environment(envp: &mut Vec<String>) {
     }
 }
 
-/// Whether the host can give its card to a container. The library is not loaded here: a process
+/// Whether the host can give its card to a container. Nothing of the card is loaded here: a process
 /// that has it counts as one that used the card, and its forked children get none.
 pub fn available() -> bool {
     std::env::var_os("SystemRoot").is_some_and(|windows| {
@@ -144,25 +153,29 @@ unsafe fn call(function: usize, args: &[u64; 16]) -> u64 {
     }
 }
 
-/// The system call: operation 0 gives `vkGetInstanceProcAddr`, 1 calls a function.
-pub fn syscall(operation: u64, function: u64, args: u64) -> i64 {
+/// The system call: operation 0 gives `vkGetInstanceProcAddr`, 1 calls a function, the others
+/// are of the NVIDIA libraries (see `nvidia`).
+pub fn syscall(operation: u64, a: u64, b: u64) -> i64 {
     if crate::limits::get("gpu").is_none() {
         return ENOSYS;
     }
-    if stale() {
-        return match operation {
-            0 => 0,
-            _ => NO_DRIVER,
-        };
+    let stale = stale();
+    if stale && operation == 0 {
+        return 0;
     }
-    if !csr::ready() {
+    if stale && operation == 1 {
+        return nvidia::stale_answer(a as usize).unwrap_or(NO_DRIVER);
+    }
+    // Loading and calling the driver, and starting `nvidia-smi` (8), need the connection to the
+    // Windows subsystem.
+    if (operation < 3 && !stale || operation == 8) && !csr::ready() {
         return ENOSYS;
     }
     match operation {
         0 => entry() as i64,
-        // SAFETY: the driver passes a function it got from the loader and its 16 arguments.
-        1 => unsafe { call(function as usize, &*(args as *const [u64; 16])) as i64 },
-        _ => ENOSYS,
+        // SAFETY: the guest passes a function it got from Windows and 16 words of arguments.
+        1 => unsafe { call(a as usize, &*(b as *const [u64; 16])) as i64 },
+        _ => nvidia::syscall(operation, a, b, stale),
     }
 }
 
@@ -268,18 +281,28 @@ mod csr {
 pub fn install() -> Result<(), String> {
     crate::limits::put("gpu", "1");
     csr::started();
-    for folder in [
+    seed_folders(&[
         "/usr",
         "/usr/lib",
         "/usr/lib/elfo",
         "/usr/share",
         "/usr/share/vulkan",
         "/usr/share/vulkan/icd.d",
-    ] {
+    ])?;
+    if wsl::install()? {
+        dxg::preload();
+    } else {
+        nvidia::install()?;
+    }
+    crate::files::seed_mapped(DRIVER_PATH, 0o100755, 0, 0, DRIVER)?;
+    crate::files::seed(MANIFEST_PATH, 0o100644, 0, 0, MANIFEST.as_bytes(), None)
+}
+
+fn seed_folders(folders: &[&str]) -> Result<(), String> {
+    for folder in folders {
         if !crate::files::present(folder) {
             crate::files::seed(folder, 0o040755, 0, 0, &[], None)?;
         }
     }
-    crate::files::seed_mapped(DRIVER_PATH, 0o100755, 0, 0, DRIVER)?;
-    crate::files::seed(MANIFEST_PATH, 0o100644, 0, 0, MANIFEST.as_bytes(), None)
+    Ok(())
 }

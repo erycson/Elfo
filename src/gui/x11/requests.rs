@@ -14,7 +14,7 @@ macro_rules! reply {
 pub(super) use reply;
 
 const STRUCTURE_NOTIFY: u32 = 1 << 17;
-const SUBSTRUCTURE_NOTIFY: u32 = 1 << 19;
+pub(super) const SUBSTRUCTURE_NOTIFY: u32 = 1 << 19;
 pub(super) const SUBSTRUCTURE_REDIRECT: u32 = 1 << 20;
 const EXPOSURE: u32 = 1 << 15;
 const VISIBILITY: u32 = 1 << 16;
@@ -1763,6 +1763,10 @@ impl X11 {
         }
         if to == CLIP_WINDOW && code == xproto::CLIENT_MESSAGE_EVENT {
             self.drag_answer(&event);
+            return Ok(());
+        }
+        if to == dnd::PROXY && code == xproto::CLIENT_MESSAGE_EVENT {
+            self.proxy_message(&event);
             return Ok(());
         }
         if mask == 0 {

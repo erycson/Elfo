@@ -1,6 +1,6 @@
 // An X11 program with no libraries: it speaks the protocol itself, draws with the core
 // requests, MIT-SHM and RENDER, reads the pixels back and reports what happens.
-// `x11 [draw | shape | fixes | randr | copy TEXT [IMAGE] | paste [TARGET] | drop [TARGET] | dragout URI | bench FRAMES]`.
+// `x11 [draw | shape | fixes | randr | copy TEXT [IMAGE] | paste [TARGET] | drop [TARGET] | drag TEXT | dragout URI | bench FRAMES]`.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -575,6 +575,80 @@ static void take_drop(const char *kind) {
     reply(m);
 }
 
+static void client_message(uint32_t to, const char *type, uint32_t d0, uint32_t d1, uint32_t d2,
+                           uint32_t d3, uint32_t d4) {
+    uint32_t send[10] = {to, 0};
+    uint32_t message_[8] = {33 | 32 << 8, to, atom(type), d0, d1, d2, d3, d4};
+    memcpy(send + 2, message_, 32);
+    request(25, 0, send, 10, NULL, 0);
+}
+
+// Drags `text` to the window under the pointer that takes drops, as XDND lays out.
+static void drag(const char *text) {
+    uint8_t m[32];
+    uint32_t w = window("x11 source");
+    uint32_t selection = atom("XdndSelection"), utf8 = atom("UTF8_STRING"),
+             aware = atom("XdndAware"), status = atom("XdndStatus"),
+             finished = atom("XdndFinished");
+    // Button release and motion, asynchronous.
+    REQ(26, 0, root, 1 << 3 | 1 << 6 | 1 << 16 | 1 << 24, 0, 0, 0);
+    reply(m);
+    REQ(22, 0, w, selection, 0);
+    uint32_t target = 0;
+    int accepted = 0;
+    for (;;) {
+        int kind;
+        if (queued) {
+            memcpy(m, events[0], 32);
+            memmove(events[0], events[1], (size_t)--queued * 32);
+            kind = m[0] & 0x7f;
+        } else {
+            kind = message(m);
+        }
+        if (kind == 0) die("error");
+        if (kind == 6 && !target) {
+            REQ(38, 0, root);
+            reply(m);
+            uint32_t child = at32(m + 12), place = at32(m + 16);
+            if (!child) continue;
+            REQ(20, 0, child, aware, 0, 0, 1);
+            reply(m);
+            if (!at32(m + 16)) continue;
+            target = child;
+            client_message(target, "XdndEnter", w, 5u << 24, utf8, 0, 0);
+            client_message(target, "XdndPosition", w, 0, place << 16 | place >> 16, 0,
+                           atom("XdndActionCopy"));
+        }
+        if (kind == 33 && at32(m + 8) == status && (at32(m + 16) & 1)) accepted = 1;
+        if (kind == 5) {
+            REQ(27, 0, 0);
+            if (!accepted) {
+                printf("refused\n");
+                client_message(target, "XdndLeave", w, 0, 0, 0, 0);
+                break;
+            }
+            printf("accepted\n");
+            client_message(target, "XdndDrop", w, 0, 0, 0, 0);
+        }
+        if (kind == 30) {
+            uint32_t requestor = at32(m + 12), sel = at32(m + 16), wanted = at32(m + 20),
+                     property = at32(m + 24);
+            uint32_t change[] = {requestor, property, wanted, 8, (uint32_t)strlen(text)};
+            request(18, 0, change, 5, text, strlen(text));
+            uint32_t send[10] = {requestor, 0};
+            uint32_t notify[8] = {31, 0, requestor, sel, wanted, property};
+            memcpy(send + 2, notify, 32);
+            request(25, 0, send, 10, NULL, 0);
+        }
+        if (kind == 33 && at32(m + 8) == finished) {
+            printf("finished\n");
+            break;
+        }
+    }
+    REQ(43, 0);
+    reply(m);
+}
+
 // Drags `uri` out of the windows: owns XdndSelection, as a drag does, and gives the address.
 static void drag_out(const char *uri) {
     uint8_t m[32];
@@ -603,6 +677,8 @@ int main(int argc, char **argv) {
         copy(argv[2], argc > 3 ? argv[3] : NULL);
     else if (argc > 1 && !strcmp(argv[1], "drop"))
         take_drop(argc > 2 ? argv[2] : "text/uri-list");
+    else if (argc > 2 && !strcmp(argv[1], "drag"))
+        drag(argv[2]);
     else if (argc > 2 && !strcmp(argv[1], "dragout"))
         drag_out(argv[2]);
     else if (argc > 1 && !strcmp(argv[1], "paste"))

@@ -61,6 +61,53 @@ fn offset_of(d: &[u8], offset: u64, len: u64) -> Result<usize, String> {
     }
 }
 
+/// Where the code of an ELF file is: the offsets of its executable sections, in order. An
+/// executable segment may also hold the headers and the symbol tables (files linked without a
+/// separate code segment), where bytes that look like a `syscall` are not one. `None`, for a file
+/// that says nothing of its sections, is that all of it may be code. `read` fills the buffer with
+/// the bytes at an offset.
+pub fn code_ranges(read: impl Fn(u64, &mut [u8]) -> bool) -> Option<Vec<(u64, u64)>> {
+    const SHT_NOBITS: u32 = 8;
+    const SHF_ALLOC: u64 = 2;
+    const SHF_EXECINSTR: u64 = 4;
+    let mut head = [0u8; 64];
+    if !read(0, &mut head) || !head.starts_with(b"\x7fELF\x02\x01") {
+        return None;
+    }
+    let shoff = u64at(&head, 40).ok()?;
+    let entry = u16at(&head, 58).ok()?;
+    let count = u16at(&head, 60).ok()?;
+    if shoff == 0 || entry != 64 || count == 0 {
+        return None;
+    }
+    let mut table = vec![0u8; 64 * usize::from(count)];
+    if !read(shoff, &mut table) {
+        return None;
+    }
+    let mut ranges: Vec<(u64, u64)> = table
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .filter_map(|s| {
+            let flags = u64at(s, 8).ok()?;
+            let code = SHF_ALLOC | SHF_EXECINSTR;
+            (flags & code == code && u32at(s, 4).ok()? != SHT_NOBITS).then_some(())?;
+            let at = u64at(s, 24).ok()?;
+            Some((at, at.checked_add(u64at(s, 32).ok()?)?))
+        })
+        .collect();
+    ranges.sort_unstable();
+    // Sections that follow one another are scanned as one.
+    ranges.dedup_by(|next, last| {
+        let joined = next.0 <= last.1 + 64;
+        if joined {
+            last.1 = last.1.max(next.1);
+        }
+        joined
+    });
+    (!ranges.is_empty()).then_some(ranges)
+}
+
 pub fn parse(d: &[u8]) -> Result<Elf, String> {
     parse_head(d, d.len() as u64)
 }
@@ -236,5 +283,36 @@ mod tests {
         let mut d = elf_with(2, 0x3e, PT_LOAD);
         d[64 + 8..64 + 16].copy_from_slice(&10_000u64.to_le_bytes()); // p_offset
         assert!(parse(&d).is_err());
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    #[test]
+    fn code_is_where_the_executable_sections_are() {
+        // A header and three sections: two of code that follow one another, one of data.
+        let mut f = vec![0u8; 64 + 3 * 64];
+        f[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        f[40] = 64;
+        f[58] = 64;
+        f[60] = 3;
+        for (i, (flags, at, len)) in [(6, 0x1000u64, 0x20u64), (6, 0x1020, 0x100), (2, 0x200, 8)]
+            .into_iter()
+            .enumerate()
+        {
+            let s = 64 + 64 * i;
+            f[s + 4] = 1;
+            f[s + 8] = flags;
+            f[s + 24..s + 32].copy_from_slice(&at.to_le_bytes());
+            f[s + 32..s + 40].copy_from_slice(&len.to_le_bytes());
+        }
+        let read = |at: u64, out: &mut [u8]| {
+            let at = at as usize;
+            f.get(at..at + out.len())
+                .map(|b| out.copy_from_slice(b))
+                .is_some()
+        };
+        assert_eq!(super::code_ranges(read), Some(vec![(0x1000, 0x1120)]));
+        assert_eq!(super::code_ranges(|_, _| false), None);
     }
 }

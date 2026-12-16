@@ -105,7 +105,7 @@ elfo run --gui my-image my-program
 
 - 程序的每个窗口和弹出窗口都是一个 Windows 窗口，带 Windows 标题栏。鼠标、滚轮、键盘（使用 Windows 键盘布局，包括 AltGr）、调整大小（限于程序要求的最小和最大尺寸之内）、最大化和关闭均可用，程序自己的鼠标指针也可用。
 - 在程序中复制的文本和图片会进入 Windows 剪贴板（图片为 `image/png`），在 Windows 中复制的内容也可以粘贴到程序里。与 Linux 一样，只有当程序的某个窗口拥有键盘焦点时，它才能读写剪贴板。
-- 程序可以像在 Linux 上一样在自己的窗口之间拖放（XDND 和 `wl_data_device`）。从 Windows 拖来的文件、文件夹和文本可以放到程序上。文件会复制到容器内的 `/tmp/.elfo-drop`，程序得到它们的 `file://` 地址。拖出程序窗口的拖动会变成 Windows 的拖动：文件复制到 `%USERPROFILE%\.elfo\drag`，可以放到桌面或任何 Windows 程序上。
+- 程序可以像在 Linux 上一样在自己的窗口之间拖放（XDND 和 `wl_data_device`），同一容器中的 Wayland 程序和 X11 程序之间也可以双向拖放。从 Windows 拖来的文件、文件夹和文本可以放到程序上。文件会复制到容器内的 `/tmp/.elfo-drop`，程序得到它们的 `file://` 地址。拖出程序窗口的拖动会变成 Windows 的拖动：文件复制到 `%USERPROFILE%\.elfo\drag`，可以放到桌面或任何 Windows 程序上。
 - 合成器运行在沙箱内；只有绘制好的像素通过共享内存到达拥有窗口的进程。需要沙箱（`ELFO_SANDBOX=0` 时没有窗口）。
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
 - X11：核心协议（窗口、绘图、pixmap、事件、selection）、XKEYBOARD、XInput2（支持平滑滚动）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器（镜像也可以运行自己的窗口管理器，见下文）。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
@@ -152,9 +152,10 @@ elfo run --gui --gpus all my-image vkcube
 - Vulkan：Elfo 在容器中加入一个驱动(`/usr/share/vulkan/icd.d/elfo.json`)，把每个调用交给 Windows 的 Vulkan。镜像需要 Vulkan 加载器(Alpine 上为 `vulkan-loader`，Debian 上为 `libvulkan1`)。使用 `--gui` 时，程序可呈现到 Wayland 和 X11 窗口。
 - OpenGL 与 OpenGL ES：由 Mesa 经 Vulkan(Zink)绘制。当镜像带有 Vulkan 加载器且 `GALLIUM_DRIVER`、`MESA_LOADER_DRIVER_OVERRIDE`、`LIBGL_ALWAYS_SOFTWARE` 均未设置时，Elfo 设置 `GALLIUM_DRIVER=zink`。Mesa 的安装方式与不使用显卡时相同。
 - 每个完成的帧都要复制回内存再交给合成器，因此很大的窗口比在 Linux 上开销更高。
-- 没有 CUDA，也没有 `nvidia-smi`：只能通过 Vulkan 使用显卡，也不会出现 `/dev/dri` 或 `/dev/nvidia*` 节点。
-- 已经使用过显卡、之后又 `fork` 子进程的程序(例如启动所运行游戏的编辑器)，其子进程没有显卡：它们用处理器绘制 OpenGL，也看不到 Vulkan 显卡。Windows 的驱动无法带进 `fork` 出的进程。
-- 已在 NVIDIA RTX 3090 上测试(Alpine 的 `vulkaninfo`、Wayland、XCB 和 Xlib 上的 `vkcube`、`glxgears` 和 `es2gears`)。
+- 使用 NVIDIA 显卡时，与 Docker 加 NVIDIA container toolkit 一样提供 CUDA、NVML 和 `nvidia-smi`。在带 glibc 的镜像(Debian、Ubuntu)中，且 Windows 装有 WSL 时，容器得到与 WSL2 上的 Docker 相同的内容：`/dev/dxg`(Elfo 把其调用交给 Windows 的图形内核)，以及 NVIDIA 与 Microsoft 的 Linux 库(`libcuda`、`libnvidia-ml`、`libdxcore`、`nvidia-smi`)，这些库在容器启动时从本机读取，从不复制。使用驱动 API、NVIDIA 运行时库(`libcudart`)或 PyTorch 的程序都能在显卡上运行。与 WSL2 一样，没有 `/dev/dri` 或 `/dev/nvidia*` 节点。
+- 在不带 glibc 的镜像(Alpine)中，或 Windows 未装 WSL 时，Elfo 的 `libcuda.so.1` 和 `libnvidia-ml.so.1` 把每个调用交给 Windows 的 `nvcuda.dll` 和 `nvml.dll`，`nvidia-smi` 运行 Windows 的那一个。这种方式只支持驱动 API 和 NVML：`libcudart` 会对驱动做完整性校验，转发库无法通过(`Error 103: integrity checks failed`)。不列出任何 Windows 进程，改变显卡设置的选项以 `Insufficient Permissions` 被拒绝。
+- 使用过显卡的进程经 `fork` 产生的子进程没有显卡：在 CUDA 中得到 `CUDA_ERROR_NOT_INITIALIZED`，与 Linux 相同。该子进程随后执行的程序可经 `/dev/dxg` 使用 CUDA，但没有 Vulkan：它用处理器绘制 OpenGL，看不到 Vulkan 显卡(例如启动所运行游戏的编辑器)，经转发库也用不了 CUDA。Windows 的图形驱动留在 `fork` 出的进程内存中，却没有了它的线程和连接，无法在那里重新启动。
+- 已在 NVIDIA RTX 3090 上测试(`nvidia-smi`、`libcudart` 11 和 12、Debian 上的 PyTorch 2.15 训练、CUDA 内核与回调，Alpine 的 `vulkaninfo`、Wayland、XCB 和 Xlib 上的 `vkcube`、`glxgears` 和 `es2gears`)。
 
 ## 声音
 

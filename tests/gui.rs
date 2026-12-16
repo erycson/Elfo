@@ -209,6 +209,58 @@ fn files_and_text_are_dropped_on_programs() {
     }
 }
 
+/// A drag goes from a program of one protocol to one of the other, both ways.
+#[test]
+fn drags_cross_between_wayland_and_x11() {
+    let Some((tmp, compose)) = image("wayland") else {
+        return;
+    };
+    std::fs::copy(fixture("musl/x11"), tmp.join("rootfs/bin/x11")).unwrap();
+    let b = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .arg("build")
+        .arg(tmp.join("rootfs"))
+        .arg(tmp.join("build.yml"))
+        .arg("-o")
+        .arg(tmp.join("app.tar"))
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "{}", describe(&b));
+    let go = |over: &str, line: &str| {
+        let r = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .env("ELFO_GUI_HIDDEN", "1")
+            .env("ELFO_GUI_DRAG_OVER", over)
+            .args(["run", "-f"])
+            .arg(&compose)
+            .args(["sh", "-c", line])
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&r.stdout).into_owned(),
+            describe(&r),
+        )
+    };
+    let (text, all) = go(
+        "any",
+        "/bin/x11 drop UTF8_STRING & busybox sleep 2; /bin/wayland 0 drag 'from Wayland to X'; wait",
+    );
+    for line in [
+        "action 1 0",
+        "performed 0 0",
+        "dropped [from Wayland to X]",
+        "finished 0 0",
+    ] {
+        assert!(text.contains(line), "{line}: {all}");
+    }
+    let (text, all) = go(
+        "wayland",
+        "/bin/wayland 0 take text/plain & busybox sleep 2; /bin/x11 drag 'from X to Wayland'; wait",
+    );
+    for line in ["accepted", "dropped [from X to Wayland]", "finished"] {
+        assert!(text.contains(line), "{line}: {all}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// What a program drags out of the windows is copied to Windows: a folder with what it holds.
 #[test]
 fn files_are_dragged_out_of_programs() {

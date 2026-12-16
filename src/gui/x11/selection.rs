@@ -107,11 +107,21 @@ struct Taking {
     next: Vec<u32>,
     /// The parts of data coming in increments.
     parts: Option<Vec<u8>>,
-    /// The selection asked: the clipboard, or that of a drag which left the windows.
+    /// The selection asked: the clipboard, or that of a drag.
     selection: u32,
-    outside: bool,
+    purpose: Purpose,
     text: Vec<u8>,
     png: Vec<u8>,
+}
+
+/// What the data is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Clipboard,
+    /// A drag that left the windows.
+    Outside,
+    /// The request `u32` of the Wayland target of a drag.
+    Wayland(u32),
 }
 
 #[derive(Default)]
@@ -121,6 +131,8 @@ pub struct State {
     pub windows: u32,
     /// The data being taken from the owner of the clipboard.
     taking: Option<Taking>,
+    /// Requests of a Wayland target waiting for the one above.
+    wanted: Vec<(u32, String)>,
     /// A program's data went to the clipboard of Windows.
     copied: bool,
 }
@@ -146,6 +158,11 @@ impl X11 {
             Some(o) => o.window,
             None if self.selection.windows != 0
                 && self.atom_name(selection) == Some("CLIPBOARD") =>
+            {
+                CLIP_WINDOW
+            }
+            None if self.dnd.drag.is_some()
+                && self.atom_name(selection) == Some("XdndSelection") =>
             {
                 CLIP_WINDOW
             }
@@ -191,27 +208,21 @@ impl X11 {
         );
         self.selection_changed(selection, window, time, SET_OWNER);
         // A drag of a program begins: the window under the pointer is reported while it lasts.
-        if self.atom_name(selection) == Some("XdndSelection") && self.input.drag.is_none() {
+        if self.atom_name(selection) == Some("XdndSelection") && self.dnd.drag.is_none() {
+            self.dnd.source = true;
+            // The window it drags from may still wait for its first frame.
+            self.present_now();
             server::request(crate::gui::DRAG, &[1], &[]);
         }
         if self.atom_name(selection) == Some("CLIPBOARD") {
             // Ask for the data now: the program may be gone when Windows wants it.
             let targets = self.intern("TARGETS");
-            self.selection.taking = Some(Taking {
-                owner: Owner {
-                    client,
-                    window,
-                    time,
-                },
-                target: targets,
-                next: Vec::new(),
-                parts: None,
-                selection,
-                outside: false,
-                text: Vec::new(),
-                png: Vec::new(),
-            });
-            self.take_target(targets);
+            let owner = Owner {
+                client,
+                window,
+                time,
+            };
+            self.start_taking(owner, selection, targets, Purpose::Clipboard);
         }
         Ok(())
     }
@@ -260,9 +271,9 @@ impl X11 {
         property: u32,
         time: u32,
     ) {
-        // What Windows dropped has the server as its source.
+        // What Windows dropped, or Wayland drags, has the server as its source.
         let dropped = self.atom_name(selection) == Some("XdndSelection")
-            && self.input.drag.as_ref().is_some_and(|d| d.client == client);
+            && self.dnd.drag.as_ref().is_some_and(|d| d.client == client);
         if !dropped && let Some(&o) = self.selection.owners.get(&selection) {
             self.ask_owner(
                 o.client, o.window, requestor, selection, target, property, time,
@@ -270,8 +281,14 @@ impl X11 {
             return;
         }
         let mut answered = 0;
-        if dropped && self.give_drop(requestor, target, property) {
-            answered = property;
+        if dropped {
+            let (given, later) = self.give_drop(requestor, selection, target, property, time);
+            if later {
+                return;
+            }
+            if given {
+                answered = property;
+            }
         }
         if self.atom_name(selection) == Some("CLIPBOARD") && self.selection.windows != 0 {
             // Old programs give no property: the target names it.
@@ -280,6 +297,18 @@ impl X11 {
                 answered = property;
             }
         }
+        self.selection_notify(client, requestor, selection, target, answered, time);
+    }
+
+    pub(super) fn selection_notify(
+        &mut self,
+        client: usize,
+        requestor: u32,
+        selection: u32,
+        target: u32,
+        property: u32,
+        time: u32,
+    ) {
         let event = xproto::SelectionNotifyEvent {
             response_type: xproto::SELECTION_NOTIFY_EVENT,
             sequence: 0,
@@ -287,7 +316,7 @@ impl X11 {
             requestor,
             selection,
             target,
-            property: answered,
+            property,
         };
         self.event(client, event.into());
     }
@@ -366,17 +395,49 @@ impl X11 {
             return;
         };
         let target = self.intern(crate::gui::drag::URI_TYPE);
+        self.start_taking(owner, selection, target, Purpose::Outside);
+    }
+
+    fn start_taking(&mut self, owner: Owner, selection: u32, target: u32, purpose: Purpose) {
+        // A request that is cut short still gets an answer.
+        if let Some(Purpose::Wayland(token)) = self.selection.taking.as_ref().map(|t| t.purpose) {
+            self.dnd.out.push(dnd::Bridge::Data { token, data: None });
+        }
         self.selection.taking = Some(Taking {
             owner,
             target,
             next: Vec::new(),
             parts: None,
             selection,
-            outside: true,
+            purpose,
             text: Vec::new(),
             png: Vec::new(),
         });
         self.take_target(target);
+    }
+
+    /// The Wayland target of an X drag asks for a type: the source is asked for it.
+    pub fn source_read(&mut self, token: u32, mime: String) {
+        self.selection.wanted.push((token, mime));
+        self.next_wanted();
+    }
+
+    fn next_wanted(&mut self) {
+        while self.selection.taking.is_none() && !self.selection.wanted.is_empty() {
+            let (token, mime) = self.selection.wanted.remove(0);
+            let selection = self.intern("XdndSelection");
+            let Some(&owner) = self.selection.owners.get(&selection) else {
+                self.dnd.out.push(dnd::Bridge::Data { token, data: None });
+                continue;
+            };
+            // Text of an X source is often only said as `UTF8_STRING`.
+            let target = if mime.starts_with("text/plain") && !self.source_lists(&mime) {
+                self.intern("UTF8_STRING")
+            } else {
+                self.intern(&mime)
+            };
+            self.start_taking(owner, selection, target, Purpose::Wayland(token));
+        }
     }
 
     /// The owner of the clipboard answered the server's request: a `SelectionNotify`.
@@ -416,17 +477,27 @@ impl X11 {
         let Some(taking) = self.selection.taking.as_mut() else {
             return;
         };
-        if taking.outside {
-            match value {
-                Some((_, data)) => {
-                    self.selection.taking = None;
-                    crate::gui::drag::export(&data);
+        match taking.purpose {
+            Purpose::Clipboard => {}
+            Purpose::Outside => {
+                match value {
+                    Some((_, data)) => {
+                        self.selection.taking = None;
+                        crate::gui::drag::export(&data);
+                    }
+                    // No files: the text.
+                    None if taking.target != utf8 => self.take_target(utf8),
+                    None => self.selection.taking = None,
                 }
-                // No files: the text.
-                None if taking.target != utf8 => self.take_target(utf8),
-                None => self.selection.taking = None,
+                return;
             }
-            return;
+            Purpose::Wayland(token) => {
+                self.selection.taking = None;
+                let data = value.map(|v| v.1);
+                self.dnd.out.push(dnd::Bridge::Data { token, data });
+                self.next_wanted();
+                return;
+            }
         }
         if taking.target == targets {
             let offered: Vec<u32> = match &value {
@@ -554,6 +625,9 @@ impl X11 {
             .map(|o| *o.0)
             .collect();
         for selection in lost {
+            if self.atom_name(selection) == Some("XdndSelection") {
+                self.source_gone();
+            }
             if let Some(old) = self.selection.owners.remove(&selection) {
                 self.selection_changed(selection, 0, old.time, why);
             }

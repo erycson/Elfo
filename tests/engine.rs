@@ -1282,3 +1282,98 @@ fn gpus_reach_the_card_and_forks_stay_alive() {
         );
     }
 }
+
+/// `--gpus` also gives CUDA, NVML and `nvidia-smi`, on a host with an NVIDIA card.
+#[test]
+fn gpus_give_cuda_nvml_and_nvidia_smi() {
+    let ld = fixture("alpine-dyn/lib/ld-musl-x86_64.so.1");
+    if !ld.is_file() {
+        eprintln!("skipping: run fixtures/alpine-dyn/fetch.ps1");
+        return;
+    }
+    let (home, ctx) = (folder("home-cuda"), folder("ctx-cuda"));
+    std::fs::copy(fixture("musl/cuda"), ctx.join("cuda")).expect("copy");
+    std::fs::copy(ld, ctx.join("ld-musl-x86_64.so.1")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY ld-musl-x86_64.so.1 /lib/\nCOPY cuda /cuda\nENTRYPOINT [\"/cuda\"]\n",
+    )
+    .expect("write");
+    let o = elfo(&home, &["build", "-t", "cuda", ctx.to_str().expect("utf8")]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["run", "--rm", "--gpus", "all", "cuda"]);
+    if text(&o).starts_with("no library\n") || text(&o).starts_with("cuInit ") {
+        eprintln!("skipping: no CUDA card to use: {}", describe(&o));
+        return;
+    }
+    assert_eq!(
+        text(&o),
+        "card 1 named\nkernel 42 callbacks 13\nby name 0 1\nnvml 0 1 0 0 named\nchild 3\nstatus 0\n",
+        "{}",
+        describe(&o)
+    );
+    let smi = ["run", "--rm", "--gpus", "all", "--entrypoint"];
+    let o = elfo(
+        &home,
+        &[&smi[..], &["/usr/bin/nvidia-smi", "cuda", "-L"]].concat(),
+    );
+    assert!(text(&o).starts_with("GPU 0: "), "{}", describe(&o));
+    let o = elfo(
+        &home,
+        &[&smi[..], &["/usr/bin/nvidia-smi", "cuda", "-pl", "100"]].concat(),
+    );
+    assert_eq!(o.status.code(), Some(4), "{}", describe(&o));
+}
+
+/// On a host with NVIDIA's Linux libraries (WSL), `--gpus` gives an image with glibc `/dev/dxg`
+/// and those libraries, and the card also to a program executed after a `fork`.
+#[test]
+fn gpus_give_dxg_and_the_libraries_of_wsl() {
+    let wsl =
+        std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("WSL/lib/libdxcore.so"));
+    let driver = std::env::var_os("SystemRoot")
+        .map(|p| PathBuf::from(p).join("System32/lxss/lib/libcuda.so.1"));
+    if !wsl.is_some_and(|p| p.is_file()) || !driver.is_some_and(|p| p.is_file()) {
+        eprintln!("skipping: no NVIDIA libraries for WSL on this host");
+        return;
+    }
+    let (home, ctx) = (folder("home-dxg"), folder("ctx-dxg"));
+    std::fs::copy(fixture("musl/dxg"), ctx.join("dxg")).expect("copy");
+    // Only its name matters: it is how an image with glibc is known.
+    std::fs::write(ctx.join("ld"), "").expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY ld /lib64/ld-linux-x86-64.so.2\nCOPY dxg /dxg\nENTRYPOINT [\"/dxg\"]\n",
+    )
+    .expect("write");
+    let o = elfo(&home, &["build", "-t", "dxg", ctx.to_str().expect("utf8")]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["run", "--rm", "--gpus", "all", "dxg"]);
+    assert_eq!(
+        text(&o),
+        "adapters 1 libraries 1\nexecuted 1\nstatus 0\n",
+        "{}",
+        describe(&o)
+    );
+    let o = elfo(&home, &["run", "--rm", "dxg"]);
+    assert_eq!(text(&o), "no dxg\n", "{}", describe(&o));
+}
+
+/// The heap grown again holds zeros, and mappings go on past the loader's first arena.
+#[test]
+fn memory_grows_and_is_given_back_as_on_linux() {
+    let (home, ctx) = (folder("home-memory"), folder("ctx-memory"));
+    std::fs::copy(fixture("musl/memory"), ctx.join("memory")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY memory /memory\nENTRYPOINT [\"/memory\"]\n",
+    )
+    .expect("write");
+    let o = elfo(
+        &home,
+        &["build", "-t", "memory", ctx.to_str().expect("utf8")],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["run", "--rm", "memory"]);
+    assert_eq!(text(&o), "heap 0\nmapped 5\n", "{}", describe(&o));
+}

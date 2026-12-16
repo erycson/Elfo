@@ -4,10 +4,14 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $target = @('-target', 'x86_64-linux-musl', '-static', '-O2', '-s')
-foreach ($src in Get-ChildItem musl/*.c) {
+foreach ($src in Get-ChildItem musl/*.c -Exclude cuda.c) {
     python -m ziglang cc @target $src.FullName -o (Join-Path $src.DirectoryName $src.BaseName)
 }
-foreach ($src in Get-ChildItem nolibc/*.c) {
+# Loads libcuda.so.1 with dlopen, so it needs a dynamic loader (alpine-dyn's ld-musl).
+python -m ziglang cc -target x86_64-linux-musl -dynamic -O2 -s musl/cuda.c -o musl/cuda
+# One segment for code and constants.
+python -m ziglang cc @target -ffreestanding -nostdlib '-Wl,-T,nolibc/rodata.ld' nolibc/rodata.c -o nolibc/rodata
+foreach ($src in Get-ChildItem nolibc/*.c -Exclude rodata.c) {
     python -m ziglang cc @target -ffreestanding -nostdlib $src.FullName -o (Join-Path $src.DirectoryName $src.BaseName)
 }
 # ladspa/amp.c: a plugin for each C library.

@@ -742,6 +742,9 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     {
         return r;
     }
+    if files::is_dxg(fd) {
+        return crate::gpu::dxg::ioctl(request, arg);
+    }
     if let Some(o) = files::object(fd)
         && let Some(device) = o.device()
         && !matches!(request, FIONBIO | FIONREAD)
