@@ -56,7 +56,6 @@ Most keys of the Compose specification behave as in Docker, simulated by the loa
 
 | Key | Why |
 | --- | --- |
-| `use_api_socket` | Elfo has no Docker API socket |
 | A remote `logging.driver` (`syslog`, `fluentd`, ...) | `json-file` is used instead |
 | Volume `driver_opts` other than `o: bind` with a `device` | Only the local driver exists |
 | `build.ssh`, `build.provenance`, `build.sbom` | No SSH agent forwarding or attestations |

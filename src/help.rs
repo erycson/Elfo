@@ -527,6 +527,12 @@ const SUBCOMMANDS: &[(&str, &str, &str, &str)] = &[
         "-f|--format= --short",
     ),
     ("builder prune", "", "Remove the build cache", ""),
+    (
+        "api",
+        "[OPTIONS]",
+        "Serve the Docker Engine API to other tools",
+        "-H|--host=",
+    ),
 ];
 
 /// What each option does, by its long name.
@@ -888,6 +894,11 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
 
 /// Where an option does something else in one command.
 const IN_COMMAND: &[(&str, &str, &str)] = &[
+    (
+        "api",
+        "host",
+        "Address to listen on (npipe://, tcp:// or unix://)",
+    ),
     ("build", "file", "Dockerfile to use"),
     ("build", "tag", "Name and tag of the image (NAME:TAG)"),
     ("build", "output", "Where to export the result"),
@@ -1145,6 +1156,7 @@ mod tests {
             include_str!("builder.rs"),
             include_str!("main.rs"),
             include_str!("project.rs"),
+            include_str!("api/mod.rs"),
         ];
         let lists = OPTIONS
             .iter()

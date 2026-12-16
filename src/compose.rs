@@ -81,6 +81,9 @@ pub struct Watch {
 /// Run parameters of a service.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Manifest {
+    /// Where the guest finds the Docker API socket (`use_api_socket`, or a volume of the
+    /// host's `/var/run/docker.sock`).
+    pub api_socket: Option<String>,
     /// Compose `image` (image file, relative to the Compose folder), empty if not set.
     pub image: String,
     pub entrypoint: Vec<String>,
@@ -893,12 +896,17 @@ fn tmpfs_of(v: &Value, out: &mut Manifest) -> Result<(), String> {
     Ok(())
 }
 
-/// Compose keys that Elfo accepts but cannot apply, with the reason (no Linux kernel underneath).
-fn has_no_effect(key: &str) -> Option<&'static str> {
-    Some(match key {
-        "use_api_socket" => "Elfo has no Docker API socket to hand over",
-        _ => return None,
-    })
+/// Whether a volume source names the socket of the Docker daemon, however Windows wrote it.
+fn is_api_socket(source: &str) -> bool {
+    let s = source.replace('\\', "/");
+    let s = match s.as_bytes() {
+        [_, b':', ..] => &s[2..],
+        _ => &s,
+    };
+    matches!(
+        s.trim_start_matches('/'),
+        "var/run/docker.sock" | "run/docker.sock" | "./pipe/docker_engine" | "./pipe/elfo_engine"
+    )
 }
 
 /// A device of `devices`/`--device`: `host[:container[:rwm]]`. A host device that guests know is
@@ -1850,16 +1858,17 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                 }
             }
             "x-elfo-gui" => r.gui = boolean(scalar(v, k)?)?,
+            "use_api_socket" => {
+                if boolean(scalar(v, k)?)? && r.api_socket.is_none() {
+                    r.api_socket = Some("/var/run/docker.sock".to_string());
+                }
+            }
             "x-elfo-sig-proxy" => {
                 if !boolean(scalar(v, k)?)? {
                     r.limits.set("sig_proxy", "0");
                 }
             }
             "attach" => r.no_attach = !boolean(scalar(v, k)?)?,
-            x if let Some(why) = has_no_effect(x) => {
-                r.warnings
-                    .push(format!("`{x}` has no effect in Elfo ({why})"));
-            }
             "entrypoint" => r.entrypoint = command(v, k)?,
             "command" => r.cmd = command(v, k)?,
             "working_dir" => {
@@ -1884,6 +1893,10 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                         Value::Map(mm) => volume_long(mm, &mut r)?,
                         Value::List(_) => return Err("volumes: invalid item".to_string()),
                     }
+                }
+                // The daemon's socket is not a file of the host: Elfo serves it itself.
+                if let Some(i) = r.volumes.iter().position(|d| is_api_socket(&d.host)) {
+                    r.api_socket = Some(r.volumes.remove(i).guest);
                 }
             }
             "tmpfs" => tmpfs_of(v, &mut r)?,

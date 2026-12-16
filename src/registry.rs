@@ -191,7 +191,10 @@ pub fn reference(s: &str) -> Result<Reference, String> {
     };
     let (first, rest) = body.split_once('/').unwrap_or(("", body));
     let is_record = !rest.is_empty() && (first.contains(['.', ':']) || first == "localhost");
-    let (registry, repo) = if is_record {
+    // `docker.io` and its other names are Docker Hub.
+    let hub = matches!(first, "docker.io" | "index.docker.io");
+    let body = if hub { rest } else { body };
+    let (registry, repo) = if is_record && !hub {
         (first.to_string(), rest.to_string())
     } else if body.contains('/') {
         ("registry-1.docker.io".to_string(), body.to_string())
@@ -222,7 +225,7 @@ struct Client {
     basic: bool,
 }
 
-fn base64(data: &[u8]) -> String {
+pub fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for ch in data.chunks(3) {
@@ -241,7 +244,7 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-fn unbase64(s: &str) -> Option<Vec<u8>> {
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0);
     for c in s.bytes().filter(|&c| c != b'=') {
@@ -283,6 +286,12 @@ fn auth_key(server: &str) -> String {
 
 /// User and password saved by `login` for a registry.
 pub fn credentials(server: &str) -> Option<(String, String)> {
+    // What an API client sent with its request wins.
+    if let Ok(sent) = std::env::var("ELFO_REGISTRY_AUTH")
+        && let Some((u, p)) = sent.split_once(':')
+    {
+        return Some((u.to_string(), p.to_string()));
+    }
     let j: serde_json::Value = serde_json::from_slice(&std::fs::read(auth_file()).ok()?).ok()?;
     let a = j["auths"][auth_key(server)]["auth"].as_str()?;
     let raw = String::from_utf8(unbase64(a)?).ok()?;
@@ -812,6 +821,13 @@ mod tests {
 
     #[test]
     fn references_follow_docker() {
+        for name in ["docker.io/library/alpine", "index.docker.io/alpine"] {
+            let r = reference(name).unwrap();
+            assert_eq!(
+                (r.registry.as_str(), r.repo.as_str()),
+                ("registry-1.docker.io", "library/alpine")
+            );
+        }
         let r = reference("alpine").unwrap();
         assert_eq!(
             (r.registry.as_str(), r.repo.as_str(), r.tag.as_str()),

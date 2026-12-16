@@ -288,16 +288,7 @@ pub fn oom_killed() {
         return;
     };
     crate::containers::set(name, "oom", "1");
-    let st = crate::containers::read(name);
-    crate::resources::emit(
-        "container",
-        "oom",
-        st.get("id").map_or("", String::as_str),
-        &[
-            ("image", st.get("image").map_or("", String::as_str)),
-            ("name", name),
-        ],
-    );
+    crate::resources::container_event(name, "oom");
 }
 
 /// The owner of the file takes it away when the container ends, and leaves the exit code in
@@ -311,16 +302,10 @@ pub fn finish(code: i32) {
         if let Some(name) = record_of(&f) {
             crate::containers::set(name, "finished", &now().to_string());
             crate::containers::set(name, "exit", &code.to_string());
-            let st = crate::containers::read(name);
-            crate::resources::emit(
-                "container",
+            crate::resources::container_event_with(
+                name,
                 "die",
-                st.get("id").map_or("", String::as_str),
-                &[
-                    ("exitCode", code.to_string().as_str()),
-                    ("image", st.get("image").map_or("", String::as_str)),
-                    ("name", name),
-                ],
+                &[("exitCode", code.to_string().as_str())],
             );
             if crate::containers::spec(name)
                 .get("rm")

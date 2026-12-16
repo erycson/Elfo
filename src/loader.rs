@@ -306,6 +306,12 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     let program = crate::exec::program(path.clone(), argv, envp.clone())
         .map_err(|e| format!("could not execute {path} (errno {})", -e))?;
     files::mark_baseline();
+    if let Some(guest) = &m.api_socket
+        && let Some(host) = std::env::var_os(crate::api::VAR_SOCKET)
+    {
+        files::socket::hand_api(guest, host.into())
+            .map_err(|e| format!("{guest}: could not hand over the API socket (errno {})", -e))?;
+    }
     if !crate::sandbox::is_child()
         && let Some(id) = crate::status::current_id()
     {

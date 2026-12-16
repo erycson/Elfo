@@ -75,6 +75,7 @@ Veja [Armazenamento](storage.md#estrutura-de-elfo_home) para a tabela de arquivo
 | `loader <program> [args...]` | Executa um arquivo ELF Linux |
 | `elfo build ...` | Constrói uma imagem |
 | `elfo run ...` | Executa uma imagem |
+| `elfo api` | Serve a Docker Engine API |
 | `elfo compose ...` | Comandos do Compose |
 | `loader <docker command> ...` | `exec`, `attach`, `diff`, `export`, `cp`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `ps`, `inspect`, `logs`, `wait`, `pause`, `unpause`, `top`, `stats`, `port`, `rename`, `update`, `events`, `volume`, `network`, `system`, `version`, `info`, `prune`, `images`, `tag`, `rmi`, `save`, `load`, `pull`, `import`, `history`, `commit`, `login`, `logout`, `push`, `search` |
 

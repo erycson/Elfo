@@ -430,6 +430,23 @@ pub fn ready() -> bool {
         .is_some_and(Discipline::has_data)
 }
 
+/// What the guest of an `exec -t` wrote, as a remote terminal must get it: `\n` becomes
+/// `\r\n` while the guest asks for it (`ONLCR`).
+pub fn output_bytes(base: &std::path::Path, data: &[u8]) -> Vec<u8> {
+    let t = published(base);
+    if t.o & OPOST == 0 || t.o & ONLCR == 0 {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(data.len() + 8);
+    for &b in data {
+        if b == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    out
+}
+
 /// The echo goes to the screen the guest writes to.
 pub fn show_bytes(bytes: &[u8]) {
     show(bytes);

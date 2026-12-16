@@ -146,6 +146,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
     let mut user_ip = false;
     let mut i = 0;
     let mut image = None;
+    let mut exact = Map::new();
     while i < args.len() {
         let a = args[i].as_str();
         if !a.starts_with('-') || a == "-" {
@@ -277,6 +278,10 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
             }
             "-w" | "--workdir" => {
                 svc.insert("working_dir".into(), json!(value(&mut inline)?));
+            }
+            // Exact values from the API, merged over the options.
+            "--x-elfo-service" => {
+                exact = serde_json::from_str(&value(&mut inline)?).map_err(|e| e.to_string())?;
             }
             "--entrypoint" => {
                 let e = value(&mut inline)?;
@@ -550,6 +555,7 @@ user specified IP address is supported on user defined networks only"
     if !warnings.is_empty() {
         svc.insert("x-elfo-warnings".into(), json!(warnings));
     }
+    svc.extend(exact);
     Ok(Request {
         name,
         detach,

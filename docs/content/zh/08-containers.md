@@ -144,6 +144,24 @@ elfo run --gui my-desktop
 - 互不依赖的服务会同时启动和停止。`--parallel N`（或 `COMPOSE_PARALLEL_LIMIT`）限制同时拉取的镜像数量以及同时启动或停止的容器数量；默认不限制。
 - `config --no-interpolate` 保持 `${VAR}` 原样;`--no-normalize` 输出合并后但未规范化的文件;`--no-path-resolution` 保留相对路径;`--no-consistency` 跳过对未定义服务、网络和卷的检查;`--resolve-image-digests` 和 `--lock-image-digests` 将每个镜像固定到拉取时记录的 digest(本地构建的镜像会失败,与 Docker 中没有注册表的镜像一样)。
 
+## Docker API
+
+`elfo api` 提供 Docker Engine API（版本 1.47），让 `docker` CLI、`docker compose`、各种 SDK 和 IDE 可以直接使用 Elfo。
+
+```powershell
+elfo api
+```
+
+```powershell
+docker -H npipe:////./pipe/elfo_engine ps
+```
+
+不带 `-H` 时监听命名管道 `npipe:////./pipe/elfo_engine`，只有你的 Windows 用户可以打开。`-H` 也接受 `tcp://127.0.0.1:2375` 和 `unix://<路径>`，可以重复使用。TCP 地址没有身份验证：能访问它的人就能控制 Elfo。`DOCKER_HOST` 可让整个终端中的客户端指向该服务器。
+
+`docker build` 默认使用 BuildKit，而该 API 不提供 BuildKit：请设置 `DOCKER_BUILDKIT=0`，或使用 `elfo build`。
+
+容器可以通过 `-v /var/run/docker.sock:/var/run/docker.sock`、`--use-api-socket` 或 Compose 的 `use_api_socket` 获得该 socket；此时 Elfo 会为它提供 API，无需运行 `elfo api`。和 Docker 一样，这样的容器可以控制镜像、容器和卷，并能挂载你的用户可读的任何文件夹。
+
 ## 相关命令
 
 `ps`、`inspect`、`top`、`stats`、`port`、`events`、`volume`、`network`、`system`、`version`、`info`、`images`、`tag`、`rmi`、`save`、`import`、`history`、`commit`、`login`、`logout`、`push`、`search`、`prune`、`image prune`、`builder prune` 和 `create` 均已实现。`--format` 接受 Go 模板的一个子集（字段路径、`json`、`index`、`join`、`len`、`lower`、`upper`、`title`、`split`、比较、`if`、`range`、`with` 以及 `table` 前缀）。

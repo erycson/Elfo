@@ -246,6 +246,15 @@ pub fn run_appcontainer(
         ("TMP".to_string(), temp.display().to_string()),
     ];
     let mut inherit = vec![h_req, h_rep, sec_img, sec_pkt];
+    // This process answers the Docker API for the guest that asked for it.
+    if compose.is_some_and(|c| c.api_socket.is_some()) {
+        let socket = temp.join("elfo-unix").join("api");
+        crate::api::serve_guest(&socket)?;
+        extra.push((
+            crate::api::VAR_SOCKET.to_string(),
+            socket.display().to_string(),
+        ));
+    }
     if let Some((h, n)) = sec_scans {
         extra.push((VAR_SCANS.to_string(), format!("{},{n:x}", hex(h))));
         inherit.push(h);

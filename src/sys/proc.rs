@@ -178,7 +178,7 @@ pub fn uname(buf: u64) -> i64 {
     let fields = [
         "Linux",
         host.as_str(),
-        "6.1.0-elfo",
+        super::KERNEL_RELEASE,
         "#1 elfo",
         "x86_64",
         domain.as_str(),

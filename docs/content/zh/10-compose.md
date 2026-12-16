@@ -56,7 +56,6 @@ Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应�
 
 | 键 | 原因 |
 | --- | --- |
-| `use_api_socket` | Elfo 没有 Docker API socket |
 | 远程 `logging.driver`（`syslog`、`fluentd` 等） | 改用 `json-file` |
 | 除带 `device` 的 `o: bind` 之外的卷 `driver_opts` | 只有 local 驱动 |
 | 服务网络的 `interface_name` | 接口始终是 `eth0` |

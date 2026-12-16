@@ -125,15 +125,21 @@ pub fn emit(kind: &str, action: &str, id: &str, attrs: &[(&str, &str)]) {
 
 /// An event of a container, with its image and name as attributes.
 pub fn container_event(name: &str, action: &str) {
+    container_event_with(name, action, &[]);
+}
+
+/// The attributes of a container event are its image, name and labels, as in Docker.
+pub fn container_event_with(name: &str, action: &str, extra: &[(&str, &str)]) {
     let st = c::read(name);
     let id = st.get("id").cloned().unwrap_or_default();
-    let image = st.get("image").cloned().unwrap_or_default();
-    emit(
-        "container",
-        action,
-        &id,
-        &[("image", image.as_str()), ("name", name)],
-    );
+    let labels = crate::engine::pairs(&crate::engine::service_doc(name)["labels"]);
+    let mut attrs: Vec<(&str, &str)> = vec![
+        ("image", st.get("image").map_or("", String::as_str)),
+        ("name", name),
+    ];
+    attrs.extend(labels.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    attrs.extend_from_slice(extra);
+    emit("container", action, &id, &attrs);
 }
 
 /// Seconds (optionally fractional) since 1970 from `--since`/`--until`: a timestamp, an RFC 3339
@@ -1639,7 +1645,7 @@ fn counts() -> (usize, usize, usize, usize) {
     (all.len(), running, 0, all.len() - running)
 }
 
-fn info_json() -> Value {
+pub fn info_json() -> Value {
     let (total, running, paused, stopped) = counts();
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     json!({

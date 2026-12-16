@@ -12,6 +12,9 @@ pub(crate) mod info;
 mod io;
 mod misc;
 mod proc;
+
+/// What `uname` reports.
+pub const KERNEL_RELEASE: &str = "6.1.0-elfo";
 mod random;
 pub(crate) mod wait;
 pub use proc::clock;

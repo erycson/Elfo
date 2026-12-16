@@ -42,6 +42,7 @@ cargo clippy --all-targets -- -D warnings
 | --- | --- |
 | `afd` | 通过 NTDLL 的 AFD poll 等待套接字 |
 | `alu` | 带标志位的 x86 整数运算，用于带 `fs` 前缀的模拟 |
+| `api`, `api/*` | Docker Engine API 服务器 |
 | `build_cache` | 按内容键保存的 `RUN` 结果、`--cache-to`/`--cache-from` 文件夹和清理 |
 | `builder` | `docker build` 的选项、上下文和输出 |
 | `caps` | 容器的 Linux capability |

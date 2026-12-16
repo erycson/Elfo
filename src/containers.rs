@@ -420,6 +420,11 @@ pub fn running(name: &str) -> Option<u32> {
 
 /// Starts a detached container (its output goes to the log). The caller keeps the `Child`.
 pub fn start(name: &str, hide_console: bool) -> Result<Child, String> {
+    start_with(name, hide_console, Stdio::null())
+}
+
+/// `start` with the container's input connected to `stdin`.
+pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child, String> {
     use std::os::windows::process::CommandExt;
     let s = spec(name);
     let file = s.get("file").ok_or("container has no spec")?;
@@ -443,7 +448,7 @@ pub fn start(name: &str, hide_console: bool) -> Result<Child, String> {
         .env_remove("ELFO_SERVICE")
         .env_remove("ELFO_PROJECT")
         .env("ELFO_NAME", name)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(log)
         .stderr(err)
         .creation_flags(flags);

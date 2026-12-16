@@ -75,6 +75,7 @@ section: 参考
 | `loader <program> [args...]` | 运行 Linux ELF 文件 |
 | `elfo build ...` | 构建镜像 |
 | `elfo run ...` | 运行镜像 |
+| `elfo api` | 提供 Docker Engine API |
 | `elfo compose ...` | Compose 命令 |
 | `loader <docker command> ...` | `exec`、`attach`、`diff`、`export`、`cp`、`create`、`start`、`stop`、`restart`、`kill`、`rm`、`ps`、`inspect`、`logs`、`wait`、`pause`、`unpause`、`top`、`stats`、`port`、`rename`、`update`、`events`、`volume`、`network`、`system`、`version`、`info`、`prune`、`images`、`tag`、`rmi`、`save`、`load`、`pull`、`import`、`history`、`commit`、`login`、`logout`、`push`、`search` |
 

@@ -144,6 +144,24 @@ elfo run --gui my-desktop
 - Services that do not depend on each other are started and stopped at the same time. `--parallel N` (or `COMPOSE_PARALLEL_LIMIT`) limits how many images are pulled, and containers started or stopped, at once; there is no limit by default.
 - `config --no-interpolate` leaves `${VAR}` as written; `--no-normalize` prints the files as merged, without normalizing; `--no-path-resolution` keeps relative paths; `--no-consistency` skips the checks for undefined services, networks and volumes; `--resolve-image-digests` and `--lock-image-digests` pin each image to the digest recorded when it was pulled (a locally built image fails, as an image with no registry does in Docker).
 
+## Docker API
+
+`elfo api` serves the Docker Engine API (version 1.47), so that the `docker` CLI, `docker compose`, SDKs and IDEs work against Elfo.
+
+```powershell
+elfo api
+```
+
+```powershell
+docker -H npipe:////./pipe/elfo_engine ps
+```
+
+Without `-H` it listens on the named pipe `npipe:////./pipe/elfo_engine`, which only your Windows user can open. `-H` also takes `tcp://127.0.0.1:2375` and `unix://<path>`, and can be repeated. A TCP address has no authentication: whoever reaches it controls Elfo. `DOCKER_HOST` points a client at the server for a whole terminal.
+
+`docker build` uses BuildKit by default, which the API does not serve: set `DOCKER_BUILDKIT=0`, or use `elfo build`.
+
+A container gets the socket with `-v /var/run/docker.sock:/var/run/docker.sock`, `--use-api-socket` or Compose `use_api_socket`; Elfo then serves the API for it, without `elfo api` running. As with Docker, such a container controls the images, containers and volumes, and can mount any folder your user can read.
+
 ## Related commands
 
 `ps`, `inspect`, `top`, `stats`, `port`, `events`, `volume`, `network`, `system`, `version`, `info`, `images`, `tag`, `rmi`, `save`, `import`, `history`, `commit`, `login`, `logout`, `push`, `search`, `prune`, `image prune`, `builder prune` and `create` are all implemented. `--format` accepts a subset of Go templates (field paths, `json`, `index`, `join`, `len`, `lower`, `upper`, `title`, `split`, comparisons, `if`, `range`, `with`, and the `table` prefix).

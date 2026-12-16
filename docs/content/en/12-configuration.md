@@ -75,6 +75,7 @@ See [Storage](storage.md#elfo_home-layout) for the table of files and folders.
 | `loader <program> [args...]` | Run a Linux ELF file |
 | `elfo build ...` | Build an image |
 | `elfo run ...` | Run an image |
+| `elfo api` | Serve the Docker Engine API |
 | `elfo compose ...` | Compose commands |
 | `loader <docker command> ...` | `exec`, `attach`, `diff`, `export`, `cp`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `ps`, `inspect`, `logs`, `wait`, `pause`, `unpause`, `top`, `stats`, `port`, `rename`, `update`, `events`, `volume`, `network`, `system`, `version`, `info`, `prune`, `images`, `tag`, `rmi`, `save`, `load`, `pull`, `import`, `history`, `commit`, `login`, `logout`, `push`, `search` |
 

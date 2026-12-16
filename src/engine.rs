@@ -445,19 +445,9 @@ pub fn announce(name: Option<&str>, action: &str) {
 }
 
 pub fn announce_with(name: Option<&str>, action: &str, extra: &[(&str, &str)]) {
-    let Some(n) = name else { return };
-    let st = c::read(n);
-    let mut attrs: Vec<(&str, &str)> = vec![
-        ("image", st.get("image").map_or("", String::as_str)),
-        ("name", n),
-    ];
-    attrs.extend_from_slice(extra);
-    crate::resources::emit(
-        "container",
-        action,
-        st.get("id").map_or("", String::as_str),
-        &attrs,
-    );
+    if let Some(n) = name {
+        crate::resources::container_event_with(n, action, extra);
+    }
 }
 
 /// Runs a command and, if it ended well, emits its event on the container it touched.
@@ -521,17 +511,7 @@ pub fn kill(args: &[String]) -> i32 {
         .ok_or_else(|| format!("container {n} is not running"))?;
         status::signal_id(pid, signal);
         if let Some(r) = c::resolve(n) {
-            let st = c::read(&r);
-            crate::resources::emit(
-                "container",
-                "kill",
-                st.get("id").map_or("", String::as_str),
-                &[
-                    ("image", st.get("image").map_or("", String::as_str)),
-                    ("name", r.as_str()),
-                    ("signal", signal.to_string().as_str()),
-                ],
-            );
+            announce_with(Some(&r), "kill", &[("signal", &signal.to_string())]);
         }
         Ok(())
     })
@@ -786,7 +766,7 @@ fn rows() -> Vec<Row> {
             status: c::status_text(&n),
             ports: ports_text(&reg),
             state,
-            labels: labels_of(&reg),
+            labels: labels_or_file(&reg, &n),
         });
     }
     // Running containers that have no record (`run -f file`).
@@ -1021,6 +1001,69 @@ pub fn iso8601(t: u64) -> String {
     )
 }
 
+/// An RFC 3339 time with nanoseconds, from nanoseconds since 1970.
+pub fn rfc3339_nanos(nanos: u64) -> String {
+    let whole = iso8601(nanos / 1_000_000_000);
+    format!(
+        "{}.{:09}Z",
+        whole.trim_end_matches('Z'),
+        nanos % 1_000_000_000
+    )
+}
+
+/// The service a container runs, as written in its file (`null` without one).
+pub fn service_doc(name: &str) -> serde_json::Value {
+    let spec = c::spec(name);
+    let Some(text) = spec
+        .get("file")
+        .and_then(|f| std::fs::read_to_string(f).ok())
+    else {
+        return serde_json::Value::Null;
+    };
+    // The file escapes `$` so that it is not interpolated.
+    let doc: serde_json::Value = serde_json::from_str(&text.replace("$$", "$")).unwrap_or_default();
+    let services = &doc["services"];
+    match spec.get("service").filter(|s| !s.is_empty()) {
+        Some(s) => services[s.as_str()].clone(),
+        None => services
+            .as_object()
+            .and_then(|m| m.values().next())
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
+/// A Compose mapping written as a map or as a list of `KEY=VALUE`.
+pub fn pairs(v: &serde_json::Value) -> Vec<(String, String)> {
+    let text = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        v => v.to_string(),
+    };
+    match v {
+        serde_json::Value::Object(m) => m.iter().map(|(k, v)| (k.clone(), text(v))).collect(),
+        serde_json::Value::Array(l) => l
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|x| {
+                let (k, v) = x.split_once('=').unwrap_or((x, ""));
+                (k.to_string(), v.to_string())
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A stopped container keeps the labels of its file.
+fn labels_or_file(f: &status::Fields, name: &str) -> Vec<(String, String)> {
+    let labels = labels_of(f);
+    if labels.is_empty() {
+        pairs(&service_doc(name)["labels"])
+    } else {
+        labels
+    }
+}
+
 /// Docker-shaped JSON for `inspect`.
 /// `HostConfig.LogConfig` of `inspect`.
 fn log_config(name: &str) -> serde_json::Value {
@@ -1057,7 +1100,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
             .map_or_else(|| "0001-01-01T00:00:00Z".to_string(), iso8601)
     };
     let spec = rec.as_deref().map(c::spec).unwrap_or_default();
-    let labels: serde_json::Map<String, serde_json::Value> = labels_of(&reg)
+    let labels: serde_json::Map<String, serde_json::Value> = labels_or_file(&reg, &cname)
         .into_iter()
         .map(|(k, v)| (k, json!(v)))
         .collect();
@@ -1520,7 +1563,7 @@ pub fn stats(args: &[String]) -> i32 {
 }
 
 /// The memory limit of a container: the one asked for, or the one every container gets.
-fn memory_limit(name: &str) -> u64 {
+pub fn memory_limit(name: &str) -> u64 {
     c::spec(name)
         .get("file")
         .and_then(|f| std::fs::read_to_string(f).ok())
@@ -1687,14 +1730,19 @@ fn vals(flags: &Flags, names: &[&str]) -> Vec<String> {
 }
 
 /// A request in flight: the files the container answers in.
-struct Pending {
+pub struct Pending {
     base: PathBuf,
     pid: u32,
     name: String,
 }
 
 impl Pending {
-    fn path(&self, ext: &str) -> PathBuf {
+    /// The container's process when the request was sent.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn path(&self, ext: &str) -> PathBuf {
         self.base.with_extension(ext)
     }
 
@@ -1704,7 +1752,7 @@ impl Pending {
             .and_then(|t| t.trim().parse().ok())
     }
 
-    fn clean(&self) {
+    pub fn clean(&self) {
         for e in [
             "out", "err", "exit", "in", "ineof", "tty", "ttyt", "size", "sig", "req", "run", "tmp",
         ] {
@@ -1714,7 +1762,7 @@ impl Pending {
 }
 
 /// Sends a request to the running container `name` (`input` goes in first, for `-i` and `cp`).
-fn ask(name: &str, req: serde_json::Value, input: Option<&[u8]>) -> Result<Pending, String> {
+pub fn ask(name: &str, req: serde_json::Value, input: Option<&[u8]>) -> Result<Pending, String> {
     let pid = c::running(name).ok_or_else(|| format!("container {name} is not running"))?;
     // The container publishes its control folder a moment after it is registered.
     let mut dir = status::get(pid, "ctl_dir");
@@ -1889,57 +1937,77 @@ pub fn exec(args: &[String]) -> i32 {
     code
 }
 
-/// `exec -it`: the terminal driver lives here, in the client that owns the console. The keys go
-/// through the line discipline with the settings the guest published; what it hands over is
-/// appended to `in`, signals to `sig`, and `^D` on an empty line ends the input.
-fn feed_terminal(file: &std::path::Path) {
-    let mut f = match std::fs::OpenOptions::new().append(true).open(file) {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-    let sig = file.with_extension("sig");
-    let mut sigs = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&sig)
-        .ok();
-    let mut disc = crate::tty::Discipline::default();
-    let mut buf = vec![0u8; 4096];
-    let mut stdin = std::io::stdin().lock();
-    let mut last_size = (0, 0);
-    loop {
-        let n = match stdin.read(&mut buf) {
-            Ok(0) | Err(_) => {
-                disc.flush();
-                0
-            }
-            Ok(n) => n,
+/// The line discipline of an `exec -t`, on the side that has the keys: what is typed goes
+/// through it with the settings the guest published; what it hands over is appended to `in`,
+/// signals to `sig`.
+pub struct Terminal {
+    base: PathBuf,
+    input: File,
+    signals: Option<File>,
+    discipline: crate::tty::Discipline,
+}
+
+impl Terminal {
+    pub fn open(base: &std::path::Path) -> Option<Terminal> {
+        let append = || {
+            let mut o = std::fs::OpenOptions::new();
+            o.append(true);
+            o
         };
-        let size = crate::tty::window_size();
-        if size != last_size {
-            last_size = size;
-            crate::tty::publish_size(&file.with_extension("size"));
-        }
-        let mut ended = n == 0;
-        if n > 0 {
-            let fed = disc.feed(&buf[..n], crate::tty::published(file));
-            crate::tty::show_bytes(&fed.echo);
-            if let Some(s) = sigs.as_mut() {
+        Some(Terminal {
+            base: base.to_path_buf(),
+            input: append().open(base).ok()?,
+            signals: append().create(true).open(base.with_extension("sig")).ok(),
+            discipline: crate::tty::Discipline::default(),
+        })
+    }
+
+    /// Takes keys (none: the input is over). Returns what to echo and whether it ended
+    /// (`^D` on an empty line does it too).
+    pub fn feed(&mut self, keys: &[u8]) -> (Vec<u8>, bool) {
+        let mut echo = Vec::new();
+        if keys.is_empty() {
+            self.discipline.flush();
+        } else {
+            let fed = self
+                .discipline
+                .feed(keys, crate::tty::published(&self.base));
+            echo = fed.echo;
+            if let Some(s) = self.signals.as_mut() {
                 for g in fed.signals {
                     let _ = s.write_all(&[g as u8]);
                 }
             }
         }
+        let mut ended = keys.is_empty();
         let mut data = vec![0u8; 8192];
-        while let Some(k) = disc.take(&mut data) {
-            if k == 0 {
+        while let Some(k) = self.discipline.take(&mut data) {
+            if k == 0 || self.input.write_all(&data[..k]).is_err() {
                 ended = true;
                 break;
             }
-            if f.write_all(&data[..k]).is_err() {
-                return;
-            }
         }
+        (echo, ended)
+    }
+}
+
+/// `exec -it`: the keys come from this console, which the client owns.
+fn feed_terminal(file: &std::path::Path) {
+    let Some(mut terminal) = Terminal::open(file) else {
+        return;
+    };
+    let mut buf = vec![0u8; 4096];
+    let mut stdin = std::io::stdin().lock();
+    let mut last_size = (0, 0);
+    loop {
+        let n = stdin.read(&mut buf).unwrap_or(0);
+        let size = crate::tty::window_size();
+        if size != last_size {
+            last_size = size;
+            crate::tty::publish_size(&file.with_extension("size"));
+        }
+        let (echo, ended) = terminal.feed(&buf[..n]);
+        crate::tty::show_bytes(&echo);
         if ended {
             break;
         }

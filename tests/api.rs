@@ -1,0 +1,319 @@
+//! The Docker Engine API of `elfo api`, spoken over HTTP as a Docker client does.
+
+mod common;
+use common::{describe, fixture};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn folder(name: &str) -> PathBuf {
+    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).expect("create the folder");
+    p
+}
+
+/// An image `bb` with busybox; `false` when the fixture was not downloaded.
+fn image(home: &Path, ctx: &Path) -> bool {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return false;
+    }
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nENTRYPOINT [\"/bin/busybox\"]\n",
+    )
+    .expect("write");
+    let built = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["build", "-t", "bb", ctx.to_str().expect("utf8")])
+        .env("ELFO_HOME", home)
+        .output()
+        .expect("build");
+    assert!(built.status.success(), "{}", describe(&built));
+    true
+}
+
+struct Server {
+    child: Child,
+    address: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Server {
+    fn start(home: &Path) -> Server {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("a free port")
+            .port();
+        let address = format!("127.0.0.1:{port}");
+        let child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(["api", "-H", &format!("tcp://{address}")])
+            .env("ELFO_HOME", home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start the server");
+        let server = Server { child, address };
+        let begin = Instant::now();
+        while TcpStream::connect(&server.address).is_err() {
+            assert!(begin.elapsed() < Duration::from_secs(20), "no server");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        server
+    }
+
+    fn send(&self, head: &str, body: &[u8]) -> TcpStream {
+        let mut s = TcpStream::connect(&self.address).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("timeout");
+        let head = format!(
+            "{head} HTTP/1.1\r\nHost: elfo\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).expect("send");
+        s
+    }
+
+    /// Status and body of one request.
+    fn call(&self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let mut s = self.send(&format!("{method} /v1.47{path}"), body);
+        s.write_all(b"Connection: close\r\n\r\n").expect("send");
+        s.write_all(body).expect("send");
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).expect("answer");
+        let end = find(&all, b"\r\n\r\n").expect("headers");
+        let head = String::from_utf8_lossy(&all[..end]).to_lowercase();
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|n| n.parse().ok())
+            .expect("status");
+        let mut body = all[end + 4..].to_vec();
+        if head.contains("transfer-encoding: chunked") {
+            body = dechunk(&body);
+        }
+        (status, body)
+    }
+
+    fn json(&self, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+        let (status, body) = self.call(method, path, body.as_bytes());
+        let v = serde_json::from_slice(&body).unwrap_or_default();
+        (status, v)
+    }
+
+    /// A hijacked request: sends `input`, then ends it, and returns what the other side sent.
+    fn hijack(&self, path: &str, body: &str, input: &[u8]) -> Vec<u8> {
+        let mut s = self.send(&format!("POST /v1.47{path}"), body.as_bytes());
+        s.write_all(b"Connection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+            .expect("send");
+        s.write_all(body.as_bytes()).expect("send");
+        let mut seen = Vec::new();
+        let mut byte = [0u8; 1];
+        while !seen.ends_with(b"\r\n\r\n") {
+            assert_eq!(s.read(&mut byte).expect("headers"), 1);
+            seen.push(byte[0]);
+        }
+        assert!(
+            seen.starts_with(b"HTTP/1.1 101"),
+            "{}",
+            String::from_utf8_lossy(&seen)
+        );
+        s.write_all(input).expect("input");
+        s.shutdown(std::net::Shutdown::Write).expect("end of input");
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).expect("output");
+        out
+    }
+}
+
+fn find(data: &[u8], what: &[u8]) -> Option<usize> {
+    data.windows(what.len()).position(|w| w == what)
+}
+
+fn dechunk(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(end) = find(data, b"\r\n") {
+        let size = usize::from_str_radix(String::from_utf8_lossy(&data[..end]).trim(), 16)
+            .expect("chunk size");
+        if size == 0 {
+            break;
+        }
+        out.extend_from_slice(&data[end + 2..end + 2 + size]);
+        data = &data[end + 2 + size + 2..];
+    }
+    out
+}
+
+/// The `(stream, data)` frames of a container without a terminal, joined per stream.
+fn frames(mut data: &[u8]) -> (String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    while data.len() >= 8 {
+        let n = u32::from_be_bytes(data[4..8].try_into().expect("size")) as usize;
+        let piece = &data[8..8 + n];
+        match data[0] {
+            2 => err.extend_from_slice(piece),
+            _ => out.extend_from_slice(piece),
+        }
+        data = &data[8 + n..];
+    }
+    (
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    )
+}
+
+#[test]
+fn containers_over_the_api() {
+    let (home, ctx) = (folder("home-api1"), folder("ctx-api1"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let api = Server::start(&home);
+    assert_eq!(api.call("GET", "/_ping", b""), (200, b"OK".to_vec()));
+    let (_, v) = api.json("GET", "/version", "");
+    assert_eq!(v["ApiVersion"], "1.47");
+    let (status, v) = api.json("POST", "/containers/create", r#"{"Image":"nothing"}"#);
+    assert_eq!(status, 404, "{v}");
+
+    // Values arrive as they are: `$` is not interpolated and arguments keep their spaces.
+    let (status, v) = api.json(
+        "POST",
+        "/containers/create?name=a",
+        r#"{"Image":"bb","Cmd":["sh","-c","echo \"$A\"; echo bad >&2; exit 3"],
+           "Env":["A=x$y  z"],"Labels":{"team":"a"}}"#,
+    );
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(api.call("POST", "/containers/a/start", b"").0, 204);
+    let (_, v) = api.json("POST", "/containers/a/wait", "");
+    assert_eq!(v["StatusCode"], 3, "{v}");
+    let (status, body) = api.call("GET", "/containers/a/logs?stdout=1&stderr=1", b"");
+    assert_eq!(status, 200);
+    let (out, err) = frames(&body);
+    assert!(
+        out.contains("x$y  z\n") && (out + &err).contains("bad"),
+        "logs"
+    );
+    let (_, v) = api.json("GET", "/containers/a/json", "");
+    assert_eq!(v["Config"]["Env"][0], "A=x$y  z", "{v}");
+    assert_eq!(v["State"]["ExitCode"], 3, "{v}");
+    let (_, v) = api.json(
+        "GET",
+        "/containers/json?all=1&filters=%7B%22label%22%3A%5B%22team%3Da%22%5D%7D",
+        "",
+    );
+    assert_eq!(v[0]["Names"][0], "/a", "{v}");
+    assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(api.call("DELETE", "/containers/a", b"").0, 204);
+    assert_eq!(api.json("GET", "/containers/a/json", "").0, 404);
+
+    // Attach before start: the input reaches the program and `--rm` loses no output.
+    let (status, v) = api.json(
+        "POST",
+        "/containers/create?name=b",
+        r#"{"Image":"bb","Cmd":["cat"],"OpenStdin":true,"HostConfig":{"AutoRemove":true}}"#,
+    );
+    assert_eq!(status, 201, "{v}");
+    let address = api.address.clone();
+    let attached = std::thread::spawn(move || {
+        let server = Server {
+            // Only used to talk; the real server is the other one.
+            child: Command::new("cmd")
+                .args(["/c", "exit"])
+                .spawn()
+                .expect("a placeholder"),
+            address,
+        };
+        server.hijack(
+            "/containers/b/attach?stream=1&stdin=1&stdout=1&stderr=1",
+            "",
+            b"through the pipe\n",
+        )
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(api.call("POST", "/containers/b/start", b"").0, 204);
+    let (out, _) = frames(&attached.join().expect("attach"));
+    assert_eq!(out, "through the pipe\n");
+
+    // Exec and files of a running container.
+    let (status, v) = api.json(
+        "POST",
+        "/containers/create?name=c",
+        r#"{"Image":"bb","Cmd":["sleep","60"]}"#,
+    );
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(api.call("POST", "/containers/c/start", b"").0, 204);
+    assert_eq!(api.call("POST", "/containers/c/start", b"").0, 304);
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(5);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "note", &b"sent\n"[..])
+        .expect("tar");
+    let tar = tar.into_inner().expect("tar");
+    let (status, body) = api.call("PUT", "/containers/c/archive?path=/", &tar);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (_, v) = api.json(
+        "POST",
+        "/containers/c/exec",
+        r#"{"Cmd":["busybox","sh","-c","/bin/busybox cat /note; exit 7"],"AttachStdout":true,"AttachStderr":true}"#,
+    );
+    let id = v["Id"].as_str().expect("exec id").to_string();
+    let out = api.hijack(&format!("/exec/{id}/start"), "{}", b"");
+    assert_eq!(frames(&out).0, "sent\n", "{out:?} {:?}", frames(&out).1);
+    let (_, v) = api.json("GET", &format!("/exec/{id}/json"), "");
+    assert_eq!(v["ExitCode"], 7, "{v}");
+    let (status, body) = api.call("GET", "/containers/c/archive?path=/note", b"");
+    assert_eq!(status, 200);
+    assert!(find(&body, b"sent\n").is_some());
+    let (status, _) = api.call("POST", "/containers/c/kill", b"");
+    assert_eq!(status, 204);
+    let (_, v) = api.json("POST", "/containers/c/wait", "");
+    assert_eq!(v["StatusCode"], 137, "{v}");
+    assert_eq!(api.call("DELETE", "/containers/c", b"").0, 204);
+
+    // Volumes, networks and images.
+    let (status, v) = api.json("POST", "/volumes/create", r#"{"Name":"data"}"#);
+    assert_eq!(status, 201, "{v}");
+    let (_, v) = api.json("GET", "/volumes", "");
+    assert_eq!(v["Volumes"][0]["Name"], "data", "{v}");
+    assert_eq!(api.call("DELETE", "/volumes/data", b"").0, 204);
+    let (status, v) = api.json("POST", "/networks/create", r#"{"Name":"net"}"#);
+    assert_eq!(status, 201, "{v}");
+    let (_, v) = api.json("GET", "/networks/net", "");
+    assert_eq!(v["Name"], "net", "{v}");
+    assert_eq!(api.call("DELETE", "/networks/net", b"").0, 204);
+    let (_, v) = api.json("GET", "/images/json", "");
+    assert_eq!(v[0]["RepoTags"][0], "bb:latest", "{v}");
+
+    // A container that asked for the socket reaches the API from inside.
+    let request = "printf 'GET /_ping HTTP/1.1\\r\\nHost: d\\r\\nConnection: close\\r\\n\\r\\n' \
+        | /bin/busybox nc local:/var/run/docker.sock";
+    for option in [
+        &["--use-api-socket"][..],
+        &["-v", "/var/run/docker.sock:/var/run/docker.sock"],
+    ] {
+        let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(["run", "--rm"])
+            .args(option)
+            .args(["bb", "sh", "-c", request])
+            .env("ELFO_HOME", &home)
+            .output()
+            .expect("run");
+        assert!(
+            find(&o.stdout, b"200 OK").is_some(),
+            "{option:?}: {}",
+            describe(&o)
+        );
+    }
+}

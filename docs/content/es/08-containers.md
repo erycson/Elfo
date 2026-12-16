@@ -144,6 +144,24 @@ elfo run --gui mi-escritorio
 - Los servicios que no dependen unos de otros se inician y se detienen a la vez. `--parallel N` (o `COMPOSE_PARALLEL_LIMIT`) limita cuántas imágenes se descargan, y cuántos contenedores se inician o detienen, a la vez; por defecto no hay límite.
 - `config --no-interpolate` deja `${VAR}` como está escrito; `--no-normalize` muestra los archivos combinados, sin normalizar; `--no-path-resolution` mantiene las rutas relativas; `--no-consistency` omite las comprobaciones de servicios, redes y volúmenes no definidos; `--resolve-image-digests` y `--lock-image-digests` fijan cada imagen al digest guardado al descargarla (una imagen construida localmente falla, como una imagen sin registro en Docker).
 
+## API de Docker
+
+`elfo api` sirve la Docker Engine API (versión 1.47), para que la CLI `docker`, `docker compose`, los SDK y los IDE funcionen con Elfo.
+
+```powershell
+elfo api
+```
+
+```powershell
+docker -H npipe:////./pipe/elfo_engine ps
+```
+
+Sin `-H` escucha en el named pipe `npipe:////./pipe/elfo_engine`, que solo su usuario de Windows puede abrir. `-H` también acepta `tcp://127.0.0.1:2375` y `unix://<ruta>`, y se puede repetir. Una dirección TCP no tiene autenticación: quien la alcance controla Elfo. `DOCKER_HOST` apunta un cliente al servidor para todo un terminal.
+
+`docker build` usa BuildKit por defecto, que la API no sirve: defina `DOCKER_BUILDKIT=0` o use `elfo build`.
+
+Un contenedor recibe el socket con `-v /var/run/docker.sock:/var/run/docker.sock`, `--use-api-socket` o `use_api_socket` en Compose; entonces Elfo le sirve la API, sin que `elfo api` esté en marcha. Como en Docker, ese contenedor controla las imágenes, los contenedores y los volúmenes, y puede montar cualquier carpeta que su usuario pueda leer.
+
 ## Comandos relacionados
 
 `ps`, `inspect`, `top`, `stats`, `port`, `events`, `volume`, `network`, `system`, `version`, `info`, `images`, `tag`, `rmi`, `save`, `import`, `history`, `commit`, `login`, `logout`, `push`, `search`, `prune`, `image prune`, `builder prune` y `create` están todos implementados. `--format` acepta un subconjunto de las plantillas de Go (rutas de campos, `json`, `index`, `join`, `len`, `lower`, `upper`, `title`, `split`, comparaciones, `if`, `range`, `with` y el prefijo `table`).

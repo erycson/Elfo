@@ -558,6 +558,28 @@ fn unix_host(path: &std::path::Path) -> Result<Vec<u8>, i64> {
     Ok(h)
 }
 
+/// The guest node of the Docker API socket and the host socket that answers it.
+static API: std::sync::OnceLock<(u64, PathBuf)> = std::sync::OnceLock::new();
+
+/// Creates the node `guest` whose connections go to the server listening at `host`.
+pub fn hand_api(guest: &str, host: PathBuf) -> Result<(), i64> {
+    if let Some((folder, _)) = guest.rsplit_once('/') {
+        let mut at = String::new();
+        for part in folder.split('/').filter(|p| !p.is_empty()) {
+            at = format!("{at}/{part}");
+            // It may exist, or be a link to a folder (`/var/run`).
+            let _ = ops::mkdir(AT_FDCWD, &at, 0o755);
+        }
+    }
+    let node = match key(guest.as_bytes(), true) {
+        Ok(k) => k,
+        // Left in the layer by an earlier run.
+        Err(_) => key(guest.as_bytes(), false)?,
+    };
+    let _ = API.set((node, host));
+    Ok(())
+}
+
 /// Host folder with the AF_UNIX addresses.
 fn folder() -> PathBuf {
     let p = std::env::temp_dir().join("elfo-unix");
@@ -1262,6 +1284,12 @@ impl Socket {
             return Err(-EINVAL);
         }
         let k = key(&end[2..], false)?;
+        if self.kind != SOCK_DGRAM
+            && let Some((node, host)) = API.get()
+            && *node == k
+        {
+            return unix_host(host);
+        }
         if self.kind == SOCK_DGRAM {
             let port = std::fs::read_to_string(folder().join(format!("d{k:016x}")))
                 .ok()
@@ -1448,7 +1476,11 @@ impl Socket {
         }
         if self.domain == AF_UNIX {
             *lock(&self.pair) = end[2..].to_vec();
-            if self.kind != SOCK_DGRAM {
+            // The API server is not a guest: it gets no greeting.
+            let api = API
+                .get()
+                .is_some_and(|(_, host)| unix_host(host).ok() == Some(h));
+            if self.kind != SOCK_DGRAM && !api {
                 let c = scm_rights::new_channel();
                 let mut b = *b"elfoUNIX";
                 let mut m = Vec::new();

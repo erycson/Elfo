@@ -4,6 +4,7 @@
 mod acl;
 mod afd;
 mod alu;
+mod api;
 mod bell;
 mod build_cache;
 mod builder;
@@ -76,6 +77,7 @@ use std::path::Path;
 use std::process::exit;
 
 fn main() {
+    api::remember_environment();
     let mut args: Vec<String> = env::args().skip(1).collect();
     if !args.is_empty() {
         normalize(&mut args);
@@ -204,7 +206,32 @@ fn main() {
         None => loader::run(Path::new(program), &args),
     };
     eprintln!("[loader] {e}");
-    exit(1);
+    // As Docker: 127 when there is no such command, 126 when it cannot run.
+    exit(if e.ends_with("not found in the image PATH") {
+        127
+    } else if e.starts_with("could not execute ") {
+        126
+    } else {
+        1
+    });
+}
+
+/// `docker load < image.tar`: the archive arrives on the input.
+fn load_stdin(name: Option<&str>) -> Result<Vec<String>, String> {
+    use std::io::IsTerminal;
+    let mut input = std::io::stdin().lock();
+    if input.is_terminal() {
+        return Err("requested load from stdin, but stdin is empty".into());
+    }
+    let dir = store::home().join("tmp");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("load-{}.tar", std::process::id()));
+    let result = std::fs::File::create(&file)
+        .and_then(|mut f| std::io::copy(&mut input, &mut f))
+        .map_err(|e| e.to_string())
+        .and_then(|_| store::load(&file, name));
+    let _ = std::fs::remove_file(&file);
+    result
 }
 
 /// `load <tar> [-t name]`, `pull <name>` e `images`.
@@ -299,6 +326,7 @@ fn engine_command(program: &str, a: &[String]) -> Option<i32> {
         "image-inspect" => images::inspect(a),
         "image-prune" => images::prune(a),
         "builder-prune" => resources::builder_prune(a),
+        "api" => api::main(a),
         _ => return None,
     })
 }
@@ -312,9 +340,9 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
                 .map(str::to_string)
                 .or_else(|| ops.first().cloned());
             let name = engine::val(&flags, &["-t"]).map(str::to_string);
-            match file {
+            match file.filter(|f| f != "-") {
                 Some(f) => store::load(Path::new(&f), name.as_deref()),
-                None => Err("usage: load [-i file] [-q]".to_string()),
+                None => load_stdin(name.as_deref()),
             }
         }
         "pull" => match ops.as_slice() {
@@ -497,7 +525,21 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             }
         }
     }
-    match sandbox::image_mode() {
+    let mode = sandbox::image_mode();
+    if !matches!(mode, sandbox::Mode::AppContainer)
+        && compose.as_ref().is_some_and(|c| c.api_socket.is_some())
+    {
+        let socket = env::temp_dir()
+            .join("elfo-unix")
+            .join(format!("api{}", std::process::id()));
+        if let Err(e) = api::serve_guest(&socket) {
+            eprintln!("[loader] {e}");
+            exit(1);
+        }
+        // SAFETY: the server thread only reads the environment saved at start.
+        unsafe { env::set_var(api::VAR_SOCKET, &socket) };
+    }
+    match mode {
         sandbox::Mode::AppContainer => match sandbox::run_appcontainer(&e, compose.as_ref()) {
             Ok(code) => {
                 // A signal death (OOM kill, crash) is 128 + signal, as Docker shows it.
