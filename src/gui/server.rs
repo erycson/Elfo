@@ -17,6 +17,8 @@ const O_NONBLOCK: u64 = 0o4000;
 const O_CLOEXEC: u64 = 0o2000000;
 /// Ids of the objects the compositor creates start here.
 const SERVER_IDS: u32 = 0xff00_0000;
+/// The type of an image, the only kind that goes through.
+const IMAGE_TYPE: &str = "image/png";
 /// The names of plain text, the preferred first.
 const TEXT_TYPES: [&str; 5] = [
     "text/plain;charset=utf-8",
@@ -390,14 +392,15 @@ struct Window {
     size: (u32, u32),
 }
 
-/// Text on its way from a client to the clipboard.
+/// Data on its way from a client to the clipboard.
 struct Incoming {
     client: usize,
     fd: u64,
+    image: bool,
     data: Vec<u8>,
 }
 
-/// Text on its way from the clipboard to a client.
+/// Data on its way from the clipboard to a client.
 struct Outgoing {
     fd: u64,
     data: Vec<u8>,
@@ -409,8 +412,10 @@ struct Server {
     x11: Option<X11>,
     incoming: Vec<Incoming>,
     outgoing: Vec<Outgoing>,
-    /// The clipboard of Windows has text.
-    has_text: bool,
+    /// What the clipboard of Windows holds: `CLIP_TEXT` and `CLIP_IMAGE`.
+    clipboard: u32,
+    /// The text and the image already taken from the client that copies.
+    taken: (Vec<u8>, Vec<u8>),
     clients: Vec<Option<Client>>,
     windows: HashMap<u32, Window>,
     next_window: u32,
@@ -465,7 +470,8 @@ fn run(listener: u64, x_listener: Option<u64>) -> ! {
         x11: x_listener.map(|fd| X11::new(fd, screen, keysyms)),
         incoming: Vec::new(),
         outgoing: Vec::new(),
-        has_text: false,
+        clipboard: 0,
+        taken: Default::default(),
         clients: Vec::new(),
         windows: HashMap::new(),
         next_window: 1,
@@ -575,7 +581,8 @@ fn run(listener: u64, x_listener: Option<u64>) -> ! {
             x.flush();
             // What an X program copied is now the clipboard of Windows.
             if x.take_copied() {
-                server.has_text = true;
+                // What it holds comes with the notice of the change.
+                server.clipboard = x.clipboard_kinds();
                 server.offer_to_focused();
             }
         }
@@ -941,9 +948,9 @@ impl Server {
             Object::DataOffer => match op {
                 // receive
                 1 => {
-                    let _type = a.string();
+                    let image = a.string() == IMAGE_TYPE;
                     if let Some(fd) = c.fds.pop_front() {
-                        self.paste(fd);
+                        self.paste(fd, image);
                     }
                 }
                 2 => c.delete(id),
@@ -1020,7 +1027,7 @@ impl Server {
                 } else {
                     c.objects.insert(new, Object::DataDevice);
                     if c.focused() {
-                        offer(c, new, self.has_text);
+                        offer(c, new, self.clipboard);
                     }
                 }
             }
@@ -1360,7 +1367,8 @@ impl Server {
 
     // ───────────── clipboard ─────────────
 
-    /// A client took the selection: its text is asked for at once and goes to Windows.
+    /// A client took the selection: its text and its image are asked for at once and go to
+    /// Windows.
     fn copy(&mut self, i: usize, source: u32) {
         let Some(c) = self.clients[i].as_mut() else {
             return;
@@ -1373,24 +1381,35 @@ impl Server {
         let Some(Object::DataSource(types)) = c.objects.get(&source) else {
             return;
         };
-        let Some(&wanted) = TEXT_TYPES.iter().find(|&&t| types.iter().any(|o| o == t)) else {
-            return;
-        };
-        let Ok((read, write)) = files::create_pipe(O_CLOEXEC) else {
-            return;
-        };
-        files::setfl(read, O_NONBLOCK);
-        // send
-        drop(c.event(source, 1).string(wanted));
-        c.out_fds.push(write);
+        let text = TEXT_TYPES.iter().find(|&&t| types.iter().any(|o| o == t));
+        let image = types.iter().any(|o| o == IMAGE_TYPE);
+        let wanted: Vec<(&str, bool)> = text
+            .map(|&t| (t, false))
+            .into_iter()
+            .chain(image.then_some((IMAGE_TYPE, true)))
+            .collect();
         self.abandon_incoming(i);
-        self.incoming.push(Incoming {
-            client: i,
-            fd: read,
-            data: Vec::new(),
-        });
-        // The descriptor goes with the bytes that are queued now.
-        self.flush(i);
+        self.taken = Default::default();
+        for (kind, image) in wanted {
+            let Some(c) = self.clients[i].as_mut() else {
+                return;
+            };
+            let Ok((read, write)) = files::create_pipe(O_CLOEXEC) else {
+                return;
+            };
+            files::setfl(read, O_NONBLOCK);
+            // send
+            drop(c.event(source, 1).string(kind));
+            c.out_fds.push(write);
+            self.incoming.push(Incoming {
+                client: i,
+                fd: read,
+                image,
+                data: Vec::new(),
+            });
+            // The descriptor goes with the bytes that are queued now.
+            self.flush(i);
+        }
     }
 
     fn abandon_incoming(&mut self, client: usize) {
@@ -1403,8 +1422,8 @@ impl Server {
     }
 
     /// A client asked for the clipboard: it is written to the descriptor it gave.
-    fn paste(&mut self, fd: u64) {
-        let data = request(CLIPBOARD_GET, &[], &[]).unwrap_or_default();
+    fn paste(&mut self, fd: u64, image: bool) {
+        let data = request(CLIPBOARD_GET, &[u32::from(image)], &[]).unwrap_or_default();
         files::setfl(fd, O_NONBLOCK);
         self.outgoing.push(Outgoing { fd, data, at: 0 });
     }
@@ -1425,7 +1444,7 @@ impl Server {
             if n != -EAGAIN {
                 let t = self.incoming.remove(k);
                 files::close(t.fd);
-                // The end of the text (else too long, or an error).
+                // The end of the data (else too long, or an error).
                 if n == 0 {
                     finished.push(t);
                 }
@@ -1439,11 +1458,27 @@ impl Server {
                 files::close(self.outgoing.remove(k).fd);
             }
         }
+        let mut ended = None;
         for t in finished {
-            if request(CLIPBOARD_SET, &[], &t.data).is_some() {
-                self.has_text = true;
+            ended = Some(t.client);
+            if t.image {
+                self.taken.1 = t.data;
+            } else {
+                self.taken.0 = t.data;
+            }
+        }
+        // Set at once, when the client that copies has sent all its kinds.
+        if let Some(client) = ended
+            && !self.incoming.iter().any(|o| o.client == client)
+        {
+            let (text, png) = std::mem::take(&mut self.taken);
+            let data = [text.as_slice(), &png].concat();
+            if !data.is_empty() && request(CLIPBOARD_SET, &[text.len() as u32], &data).is_some() {
+                let kinds = u32::from(!text.is_empty()) * CLIP_TEXT
+                    + u32::from(!png.is_empty()) * CLIP_IMAGE;
+                self.clipboard = kinds;
                 if let Some(x) = &mut self.x11 {
-                    x.clipboard_changed(true);
+                    x.clipboard_changed(kinds);
                 }
                 self.offer_to_focused();
             }
@@ -1451,10 +1486,10 @@ impl Server {
     }
 
     /// Another program of Windows changed the clipboard.
-    fn clipboard_changed(&mut self, has_text: bool) {
-        self.has_text = has_text;
+    fn clipboard_changed(&mut self, kinds: u32) {
+        self.clipboard = kinds;
         if let Some(x) = &mut self.x11 {
-            x.clipboard_changed(has_text);
+            x.clipboard_changed(kinds);
         }
         // What a client had selected is no longer the clipboard.
         for c in self.clients.iter_mut().flatten() {
@@ -1470,7 +1505,7 @@ impl Server {
         for c in self.clients.iter_mut().flatten() {
             if c.focused() {
                 for device in c.of_kind(|o| matches!(o, Object::DataDevice)) {
-                    offer(c, device, self.has_text);
+                    offer(c, device, self.clipboard);
                 }
             }
         }
@@ -1768,7 +1803,7 @@ impl Server {
 
     fn host_event(&mut self, kind: u32, window: u32, a: i32, b: i32, states: u32) {
         if kind == E_CLIPBOARD {
-            self.clipboard_changed(a != 0);
+            self.clipboard_changed(a as u32);
             return;
         }
         // Every window of Windows tells it: all but the first change nothing.
@@ -1882,9 +1917,9 @@ impl Server {
                 }
                 if a != 0 {
                     // Before the keyboard enters, as the protocol asks.
-                    self.has_text = states != 0;
+                    self.clipboard = states;
                     for device in c.of_kind(|o| matches!(o, Object::DataDevice)) {
-                        offer(c, device, self.has_text);
+                        offer(c, device, self.clipboard);
                     }
                 }
                 for k in keyboards {
@@ -1937,8 +1972,8 @@ impl Server {
 }
 
 /// Tells a data device what the selection is now.
-fn offer(c: &mut Client, device: u32, has_text: bool) {
-    if !has_text {
+fn offer(c: &mut Client, device: u32, kinds: u32) {
+    if kinds == 0 {
         drop(c.event(device, 5).u32(0));
         return;
     }
@@ -1946,7 +1981,13 @@ fn offer(c: &mut Client, device: u32, has_text: bool) {
     c.next_id += 1;
     c.objects.insert(id, Object::DataOffer);
     drop(c.event(device, 0).u32(id));
-    for t in TEXT_TYPES {
+    let text: &[&str] = if kinds & CLIP_TEXT != 0 {
+        &TEXT_TYPES
+    } else {
+        &[]
+    };
+    let image = (kinds & CLIP_IMAGE != 0).then_some(&IMAGE_TYPE);
+    for t in text.iter().chain(image) {
         drop(c.event(id, 0).string(t));
     }
     drop(c.event(device, 5).u32(id));

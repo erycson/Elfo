@@ -1,5 +1,5 @@
 // A Wayland program with no libraries: it speaks the protocol itself, draws in shared memory
-// and reports what happens. `wayland [frames [copy TEXT | paste]]` ends after that many frames;
+// and reports what happens. `wayland [frames [copy TEXT [IMAGE] | paste [TYPE]]]` ends after that many frames;
 // without the argument it stays until the window is closed. `copy` puts TEXT in the clipboard,
 // `paste` prints what is there.
 #define _GNU_SOURCE
@@ -77,7 +77,7 @@ static uint32_t pool;
 static int frames, limit, busy;
 static int mouse_x = -100, mouse_y = -100;
 static uint32_t data_manager, data_device, data_source, data_offer;
-static const char *copy_text;
+static const char *copy_text, *copy_image, *paste_type = "text/plain;charset=utf-8";
 static int paste, pasted;
 
 static void fill(int x, int y, int w, int h, uint32_t color) {
@@ -159,10 +159,17 @@ static void set_cursor(uint32_t serial) {
     close(fd);
 }
 
+// The descriptors received, in the order of the events they go with.
+static int fds[16], fd_in, fd_out;
+
+static int next_fd(void) {
+    return fd_out < fd_in ? fds[fd_out++ % 16] : -1;
+}
+
 static void paste_now(void) {
     int ends[2];
     if (pipe(ends) < 0) die("pipe");
-    string_request(data_offer, 1, "text/plain;charset=utf-8", ends[1]);
+    string_request(data_offer, 1, paste_type, ends[1]);
     close(ends[1]);
     char text[256] = {0};
     size_t have = 0;
@@ -210,9 +217,10 @@ static void event(uint32_t object, int op, const uint32_t *a) {
         paste_now();
     }
     if (object == data_source && op == 1) {
-        extern int received_fd;
-        if (write(received_fd, copy_text, strlen(copy_text)) < 0) die("write");
-        close(received_fd);
+        const char *data = !strcmp((const char *)(a + 1), "image/png") ? copy_image : copy_text;
+        int to = next_fd();
+        if (write(to, data, strlen(data)) < 0) die("write");
+        close(to);
         say("sent", 0, 0);
     }
     if (object == pointer) {
@@ -230,9 +238,7 @@ static void event(uint32_t object, int op, const uint32_t *a) {
     }
     if (object == keyboard) {
         if (op == 0) {
-            int fd = -1;
-            extern int received_fd;
-            fd = received_fd;
+            int fd = next_fd();
             char *map = fd < 0 ? MAP_FAILED : mmap(NULL, a[1], PROT_READ, MAP_PRIVATE, fd, 0);
             if (map == MAP_FAILED) die("keymap");
             say("keymap", a[1] > 100, strncmp(map, "xkb_keymap", 10) == 0);
@@ -243,6 +249,7 @@ static void event(uint32_t object, int op, const uint32_t *a) {
                 data_source = next_id++;
                 REQ(data_manager, 0, data_source);
                 string_request(data_source, 0, "text/plain;charset=utf-8", -1);
+                if (copy_image) string_request(data_source, 0, "image/png", -1);
                 REQ(data_device, 1, data_source, a[0]);
             }
         }
@@ -251,12 +258,12 @@ static void event(uint32_t object, int op, const uint32_t *a) {
     }
 }
 
-int received_fd = -1;
-
 int main(int argc, char **argv) {
     limit = argc > 1 ? atoi(argv[1]) : 0;
     copy_text = argc > 3 && !strcmp(argv[2], "copy") ? argv[3] : NULL;
+    copy_image = copy_text && argc > 4 ? argv[4] : NULL;
     paste = argc > 2 && !strcmp(argv[2], "paste");
+    if (paste && argc > 3) paste_type = argv[3];
     const char *dir = getenv("XDG_RUNTIME_DIR"), *name = getenv("WAYLAND_DISPLAY");
     if (!dir || !name) {
         fputs("no WAYLAND_DISPLAY (run with --gui)\n", stderr);
@@ -292,7 +299,8 @@ int main(int argc, char **argv) {
         }
         for (struct cmsghdr *c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c))
             if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
-                memcpy(&received_fd, CMSG_DATA(c), sizeof(int));
+                for (size_t k = 0; k < (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); k++)
+                    memcpy(&fds[fd_in++ % 16], CMSG_DATA(c) + k * sizeof(int), sizeof(int));
         have += n;
         size_t at = 0;
         while (have - at >= 8) {

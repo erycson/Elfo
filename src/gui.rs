@@ -21,7 +21,8 @@ pub const PRESENT: u8 = 2;
 pub const TITLE: u8 = 3;
 pub const DESTROY: u8 = 4;
 pub const ACTION: u8 = 5;
-/// Text to the clipboard of Windows, and from it. Only served while a window of the container
+/// Data to the clipboard of Windows (the length of the text, then the text and the PNG image),
+/// and from it (0 for the text, 1 for the image). Only served while a window of the container
 /// has the focus.
 pub const CLIPBOARD_SET: u8 = 6;
 pub const CLIPBOARD_GET: u8 = 7;
@@ -42,7 +43,10 @@ pub const WARP: u8 = 13;
 pub const MAX_SHAPE: usize = 1 << 14;
 
 /// Largest text that goes through the clipboard.
-pub const MAX_CLIPBOARD: usize = 16 << 20;
+pub const MAX_CLIPBOARD: usize = 64 << 20;
+/// What the clipboard of Windows holds.
+pub const CLIP_TEXT: u32 = 1;
+pub const CLIP_IMAGE: u32 = 2;
 /// Largest cursor, on each side.
 pub const MAX_CURSOR: u32 = 256;
 

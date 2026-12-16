@@ -272,7 +272,7 @@ impl X11 {
             // The window manager says which window has the focus.
             if kind == E_FOCUS {
                 if a != 0 {
-                    self.selection.windows_text = c != 0;
+                    self.selection.windows = c;
                 } else {
                     self.input.down = [0; 32];
                 }
@@ -330,7 +330,7 @@ impl X11 {
             }
             E_FOCUS => {
                 if a != 0 {
-                    self.selection.windows_text = c != 0;
+                    self.selection.windows = c;
                     self.focused_by_user(window);
                 } else if self.focus_top() == Some(window) {
                     self.input.keyboard = None;

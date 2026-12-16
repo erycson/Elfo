@@ -2,6 +2,7 @@
 //! Wayland window, painted from the section the compositor writes. All windows belong to one
 //! thread; input is sent back as fixed-size records through a pipe.
 
+mod clipboard;
 mod shape;
 
 use super::keymap::Keymap;
@@ -11,7 +12,6 @@ use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -24,15 +24,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
     FillRect, GetStockObject, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject,
 };
-use windows_sys::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
-};
+use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardOwner};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-    PAGE_READWRITE,
-};
+use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
@@ -67,7 +61,7 @@ enum Command<'a> {
         hot: (u32, u32),
         pixels: &'a [u8],
     },
-    Copy(&'a str),
+    Copy(&'a str, &'a [u8]),
 }
 
 struct Window {
@@ -115,16 +109,9 @@ static CONTROL: OnceLock<usize> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Where the event writer sends: the pipe of the compositor now running.
 static PIPE: Mutex<Option<std::fs::File>> = Mutex::new(None);
-/// The clipboard of hidden windows: tests do not touch the user's.
-static PRIVATE_CLIPBOARD: Mutex<String> = Mutex::new(String::new());
-const CF_UNICODETEXT: u32 = 13;
 
 fn hidden() -> bool {
     std::env::var_os("ELFO_GUI_HIDDEN").is_some()
-}
-
-fn private_clipboard() -> std::sync::MutexGuard<'static, String> {
-    PRIVATE_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -384,21 +371,26 @@ pub fn request(
             if data.len() > MAX_CLIPBOARD || state(|s| s.focus).is_none() {
                 return Err(bad());
             }
-            let text = String::from_utf8_lossy(data);
+            // The length of the text, the text, then the image.
+            let length = word(0)? as usize;
+            let (text, png) = data
+                .get(4..)
+                .and_then(|d| d.split_at_checked(length))
+                .ok_or_else(bad)?;
+            let text = String::from_utf8_lossy(text);
             if hidden() {
-                *private_clipboard() = text.into_owned();
+                clipboard::set(std::ptr::null_mut(), &text, png);
             } else {
-                send(server, &Command::Copy(&text));
+                send(server, &Command::Copy(&text, png));
             }
         }
         CLIPBOARD_GET => {
             if state(|s| s.focus).is_none() {
                 return Err(bad());
             }
-            reply = if hidden() {
-                private_clipboard().clone().into_bytes()
-            } else {
-                clipboard_text().into_bytes()
+            reply = match word(0)? {
+                0 => clipboard::text().into_bytes(),
+                _ => clipboard::png(),
             };
         }
         _ => return Err(bad()),
@@ -506,9 +498,9 @@ fn run(command: &Command<'_>) {
             hot,
             pixels,
         } => set_cursor(id, size, hot, pixels),
-        Command::Copy(text) => {
+        Command::Copy(text, png) => {
             if let Some(&control) = CONTROL.get() {
-                set_clipboard(control as HWND, text);
+                clipboard::set(control as HWND, text, png);
             }
         }
     }
@@ -749,86 +741,6 @@ fn set_cursor(id: u32, size: (u32, u32), hot: (u32, u32), pixels: &[u8]) {
     }
 }
 
-/// Opens the clipboard, which another program may be holding for a moment.
-fn open_clipboard(owner: HWND) -> bool {
-    for _ in 0..20 {
-        // SAFETY: no preconditions.
-        if unsafe { OpenClipboard(owner) } != 0 {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    false
-}
-
-fn clipboard_has_text() -> bool {
-    if hidden() {
-        return !private_clipboard().is_empty();
-    }
-    // SAFETY: no preconditions.
-    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
-}
-
-/// The text of the clipboard, with the line ends of Linux.
-fn clipboard_text() -> String {
-    if !open_clipboard(std::ptr::null_mut()) {
-        return String::new();
-    }
-    // SAFETY: the clipboard is open; the data is read while it stays so, up to its size.
-    let text = unsafe {
-        let data = GetClipboardData(CF_UNICODETEXT);
-        let at = if data.is_null() {
-            std::ptr::null_mut()
-        } else {
-            GlobalLock(data)
-        };
-        let text = if at.is_null() {
-            String::new()
-        } else {
-            let units = (GlobalSize(data) / 2).min(MAX_CLIPBOARD);
-            let units = std::slice::from_raw_parts(at.cast::<u16>(), units);
-            let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-            let text = String::from_utf16_lossy(&units[..end]);
-            GlobalUnlock(data);
-            text
-        };
-        CloseClipboard();
-        text
-    };
-    text.replace("\r\n", "\n")
-}
-
-/// `\n` alone becomes the line end of Windows.
-fn windows_lines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\n', "\r\n")
-}
-
-/// `owner`, a window of this thread, becomes the owner of the clipboard.
-fn set_clipboard(owner: HWND, text: &str) {
-    if !open_clipboard(owner) {
-        return;
-    }
-    let units = wide(&windows_lines(text));
-    // SAFETY: movable memory of the size copied into it; the clipboard takes it over.
-    unsafe {
-        EmptyClipboard();
-        let data = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
-        if !data.is_null() {
-            let at = GlobalLock(data);
-            if !at.is_null() {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), at.cast::<u16>(), units.len());
-                GlobalUnlock(data);
-                if SetClipboardData(CF_UNICODETEXT, data).is_null() {
-                    GlobalFree(data);
-                }
-            } else {
-                GlobalFree(data);
-            }
-        }
-        CloseClipboard();
-    }
-}
-
 fn buffer(
     id: u32,
     size: (u32, u32),
@@ -976,7 +888,7 @@ fn buffer(
         }
     } else if !popup {
         state(|s| s.focus = Some(id));
-        emit(E_FOCUS, id, 1, 0, u32::from(clipboard_has_text()));
+        emit(E_FOCUS, id, 1, 0, clipboard::kinds());
         emit(E_ENTER, id, size.0 as i32 / 2, size.1 as i32 / 2, 0);
     }
 }
@@ -1082,7 +994,7 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
         if unsafe { GetClipboardOwner() } != hwnd
             && let Some(id) = state(|s| s.focus)
         {
-            emit(E_CLIPBOARD, id, i32::from(clipboard_has_text()), 0, 0);
+            emit(E_CLIPBOARD, id, clipboard::kinds() as i32, 0, 0);
         }
         return 0;
     }
@@ -1309,7 +1221,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_SETFOCUS => {
             state(|s| s.focus = Some(id));
-            emit(E_FOCUS, id, 1, 0, u32::from(clipboard_has_text()));
+            emit(E_FOCUS, id, 1, 0, clipboard::kinds());
             send_modifiers(id, true);
             0
         }
@@ -1448,74 +1360,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 #[cfg(test)]
 mod tests {
     #[test]
-    fn clipboard_lines_and_cursors() {
-        assert_eq!(super::windows_lines("a\nb\r\nc"), "a\r\nb\r\nc");
+    fn cursors_are_made() {
         let pixels = vec![0x40u8; 16 * 16 * 4];
         let cursor = super::make_cursor((16, 16), (3, 40), &pixels).expect("a cursor");
         // SAFETY: the cursor just made.
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(cursor as _);
-        }
-    }
-
-    /// In a window station of its own, whose clipboard is not the user's: the test runs itself
-    /// again for that, as the station is one of the whole process.
-    #[test]
-    fn text_goes_through_the_clipboard() {
-        use windows_sys::Win32::System::StationsAndDesktops::*;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, HWND_MESSAGE,
-        };
-        const CHILD: &str = "ELFO_CLIPBOARD_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "gui::host::tests::text_goes_through_the_clipboard",
-                ])
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
-        const ALL: u32 = 0x1000_0000;
-        // SAFETY: a new station and desktop for this process, and a window used here only.
-        unsafe {
-            let station = CreateWindowStationW(std::ptr::null(), 0, ALL, std::ptr::null());
-            assert!(!station.is_null());
-            assert!(SetProcessWindowStation(station) != 0);
-            let name = super::wide("elfo-test");
-            let desktop = CreateDesktopW(
-                name.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                ALL,
-                std::ptr::null(),
-            );
-            assert!(!desktop.is_null());
-            assert!(SetThreadDesktop(desktop) != 0);
-            let class = super::wide("STATIC");
-            let owner = CreateWindowExW(
-                0,
-                class.as_ptr(),
-                std::ptr::null(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            );
-            assert!(!owner.is_null());
-            super::set_clipboard(owner, "first line\nação ✓");
-            assert!(super::clipboard_has_text());
-            assert_eq!(super::clipboard_text(), "first line\nação ✓");
-            DestroyWindow(owner);
         }
     }
 

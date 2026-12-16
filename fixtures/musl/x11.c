@@ -1,6 +1,6 @@
 // An X11 program with no libraries: it speaks the protocol itself, draws with the core
 // requests, MIT-SHM and RENDER, reads the pixels back and reports what happens.
-// `x11 [draw | shape | fixes | randr | copy TEXT | paste | bench FRAMES]`.
+// `x11 [draw | shape | fixes | randr | copy TEXT [IMAGE] | paste [TARGET] | bench FRAMES]`.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -410,21 +410,33 @@ static void randr(void) {
     event(notify, m);
 }
 
-// Puts `text` in the clipboard as programs do: owns CLIPBOARD and answers requests.
-static void copy(const char *text) {
+// Puts `text`, and `image` as image/png, in the clipboard as programs do: owns CLIPBOARD, lists
+// what it has and answers for each.
+static void copy(const char *text, const char *image) {
     uint8_t m[32];
     uint32_t w = window("x11 copy");
     event(9 /* FocusIn */, m);
-    uint32_t clipboard = atom("CLIPBOARD");
+    uint32_t clipboard = atom("CLIPBOARD"), targets = atom("TARGETS"),
+             utf8 = atom("UTF8_STRING"), png = atom("image/png");
     REQ(22, 0, w, clipboard, 0);
-    event(30 /* SelectionRequest */, m);
-    uint32_t requestor = at32(m + 12), selection = at32(m + 16), target = at32(m + 20),
-             property = at32(m + 24);
-    uint32_t change[] = {requestor, property, target, 8, (uint32_t)strlen(text)};
-    request(18, 0, change, 5, text, strlen(text));
-    uint32_t send[11] = {requestor, 0, 31, 0, requestor, selection, target, property};
-    request(25, 0, send, 10, NULL, 0);
-    // Answered once the server has taken the text.
+    for (int left = image ? 3 : 2; left; left--) {
+        event(30 /* SelectionRequest */, m);
+        uint32_t requestor = at32(m + 12), selection = at32(m + 16), target = at32(m + 20),
+                 property = at32(m + 24);
+        if (target == targets) {
+            uint32_t list[] = {utf8, png};
+            uint32_t n = image ? 2 : 1;
+            uint32_t change[] = {requestor, property, 4 /* ATOM */, 32, n};
+            request(18, 0, change, 5, list, 4 * n);
+        } else {
+            const char *data = target == png ? image : text;
+            uint32_t change[] = {requestor, property, target, 8, (uint32_t)strlen(data)};
+            request(18, 0, change, 5, data, strlen(data));
+        }
+        uint32_t send[11] = {requestor, 0, 31, 0, requestor, selection, target, property};
+        request(25, 0, send, 10, NULL, 0);
+    }
+    // Answered once the server has taken the last.
     REQ(43, 0);
     reply(m);
     REQ(43, 0);
@@ -461,15 +473,15 @@ static void bench(int frames) {
     printf("bench %d frames, %.0f per second\n", frames, frames / s);
 }
 
-static void paste(void) {
+static void paste(const char *kind) {
     uint8_t m[32];
     uint32_t w = window("x11 paste");
     event(9, m);
-    uint32_t clipboard = atom("CLIPBOARD"), utf8 = atom("UTF8_STRING"), to = atom("PASTE");
+    uint32_t clipboard = atom("CLIPBOARD"), utf8 = atom(kind), to = atom("PASTE");
     REQ(24, 0, w, clipboard, utf8, to, 0);
     event(31 /* SelectionNotify */, m);
     if (!at32(m + 20)) {
-        printf("pasted nothing\n");
+        printf("pasted no %s\n", kind);
         return;
     }
     REQ(20, 0, w, to, 0, 0, 1000);
@@ -481,9 +493,9 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     connect_display();
     if (argc > 2 && !strcmp(argv[1], "copy"))
-        copy(argv[2]);
+        copy(argv[2], argc > 3 ? argv[3] : NULL);
     else if (argc > 1 && !strcmp(argv[1], "paste"))
-        paste();
+        paste(argc > 2 ? argv[2] : "UTF8_STRING");
     else if (argc > 2 && !strcmp(argv[1], "bench"))
         bench(atoi(argv[2]));
     else if (argc > 1 && !strcmp(argv[1], "shape"))

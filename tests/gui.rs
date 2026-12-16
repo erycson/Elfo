@@ -66,7 +66,7 @@ fn a_wayland_program_gets_its_frames() {
     // not have been loaded.
     let r = run(
         &compose,
-        "/bin/wayland 3; /bin/wayland 8 copy 'from one program'; /bin/wayland 8 paste; echo st=$?",
+        "/bin/wayland 3; /bin/wayland 8 copy 'from one program'; /bin/wayland 8 paste; /bin/wayland 8 copy words 'a picture'; /bin/wayland 8 paste image/png; echo st=$?",
     );
     let text = String::from_utf8_lossy(&r.stdout);
     for line in [
@@ -77,6 +77,7 @@ fn a_wayland_program_gets_its_frames() {
         "enter 0 0",
         "sent 0 0",
         "pasted [from one program]",
+        "pasted [a picture]",
         "st=0",
     ] {
         assert!(text.contains(line), "{line}: {}", describe(&r));
@@ -91,7 +92,7 @@ fn an_x11_program_draws_and_uses_the_clipboard() {
     };
     let r = run(
         &compose,
-        "/bin/x11 draw; /bin/x11 shape; /bin/x11 fixes; /bin/x11 randr; /bin/x11 copy 'from an X program'; /bin/x11 paste; echo st=$?",
+        "/bin/x11 draw; /bin/x11 shape; /bin/x11 fixes; /bin/x11 randr; /bin/x11 copy 'from an X program'; /bin/x11 paste; /bin/x11 copy 'other words' 'a drawing'; /bin/x11 paste image/png; /bin/x11 paste; echo st=$?",
     );
     let text = String::from_utf8_lossy(&r.stdout);
     for line in [
@@ -124,6 +125,8 @@ fn an_x11_program_draws_and_uses_the_clipboard() {
         "geometry 800 600",
         "copied 0",
         "pasted [from an X program]",
+        "pasted [a drawing]",
+        "pasted [other words]",
         "st=0",
     ] {
         assert!(text.contains(line), "{line}: {}", describe(&r));

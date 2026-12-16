@@ -1,6 +1,6 @@
 //! Atoms, selections, colour names, and the bridge between the `CLIPBOARD` selection and the
-//! clipboard of Windows: the server takes the text of a program that claims the selection, and
-//! owns it itself while the text comes from Windows.
+//! clipboard of Windows: the server takes the text and the image of a program that claims the
+//! selection, and owns it itself while they come from Windows.
 
 use super::xfixes::{OWNER_CLOSED, OWNER_DESTROYED, SET_OWNER};
 use super::*;
@@ -77,7 +77,10 @@ pub const PREDEFINED: [&str; 68] = [
     "WM_TRANSIENT_FOR",
 ];
 
-/// The property of the server's window that receives a program's text.
+/// The names of the target of an image, the only kind that goes through.
+const IMAGE_TARGET: &str = "image/png";
+
+/// The property of the server's window that receives a program's data.
 const TEXT_PROPERTY: &str = "_ELFO_CLIPBOARD";
 
 /// The names of the targets that are the text of the clipboard.
@@ -95,14 +98,27 @@ struct Owner {
     time: u32,
 }
 
+/// What is asked of the owner of the clipboard, one target after the other.
+struct Taking {
+    owner: Owner,
+    /// The target being asked: `TARGETS`, a text one or the image one.
+    target: u32,
+    /// Those to ask after it.
+    next: Vec<u32>,
+    /// The parts of data coming in increments.
+    parts: Option<Vec<u8>>,
+    text: Vec<u8>,
+    png: Vec<u8>,
+}
+
 #[derive(Default)]
 pub struct State {
     owners: HashMap<u32, Owner>,
-    /// The clipboard of Windows has text.
-    pub windows_text: bool,
-    /// The parts of a text coming in increments.
-    parts: Option<Vec<u8>>,
-    /// A program's text went to the clipboard of Windows.
+    /// What the clipboard of Windows holds: `CLIP_TEXT` and `CLIP_IMAGE`.
+    pub windows: u32,
+    /// The data being taken from the owner of the clipboard.
+    taking: Option<Taking>,
+    /// A program's data went to the clipboard of Windows.
     copied: bool,
 }
 
@@ -125,7 +141,7 @@ impl X11 {
     pub(super) fn selection_owner(&mut self, selection: u32) -> u32 {
         match self.selection.owners.get(&selection) {
             Some(o) => o.window,
-            None if self.selection.windows_text
+            None if self.selection.windows != 0
                 && self.atom_name(selection) == Some("CLIPBOARD") =>
             {
                 CLIP_WINDOW
@@ -172,19 +188,21 @@ impl X11 {
         );
         self.selection_changed(selection, window, time, SET_OWNER);
         if self.atom_name(selection) == Some("CLIPBOARD") {
-            // Ask for the text now: the program may be gone when Windows wants it.
-            self.selection.parts = None;
-            let target = self.intern("UTF8_STRING");
-            let property = self.intern(TEXT_PROPERTY);
-            self.ask_owner(
-                client,
-                window,
-                CLIP_WINDOW,
-                selection,
-                target,
-                property,
-                time,
-            );
+            // Ask for the data now: the program may be gone when Windows wants it.
+            let targets = self.intern("TARGETS");
+            self.selection.taking = Some(Taking {
+                owner: Owner {
+                    client,
+                    window,
+                    time,
+                },
+                target: targets,
+                next: Vec::new(),
+                parts: None,
+                text: Vec::new(),
+                png: Vec::new(),
+            });
+            self.take_target(targets);
         }
         Ok(())
     }
@@ -240,10 +258,10 @@ impl X11 {
             return;
         }
         let mut answered = 0;
-        if self.atom_name(selection) == Some("CLIPBOARD") && self.selection.windows_text {
+        if self.atom_name(selection) == Some("CLIPBOARD") && self.selection.windows != 0 {
             // Old programs give no property: the target names it.
             let property = if property == 0 { target } else { property };
-            if self.give_windows_text(requestor, target, property) {
+            if self.give_windows(requestor, target, property) {
                 answered = property;
             }
         }
@@ -259,14 +277,22 @@ impl X11 {
         self.event(client, event.into());
     }
 
-    fn give_windows_text(&mut self, requestor: u32, target: u32, property: u32) -> bool {
+    fn give_windows(&mut self, requestor: u32, target: u32, property: u32) -> bool {
         let Some(name) = self.atom_name(target).map(str::to_string) else {
             return false;
         };
+        let kinds = self.selection.windows;
         if name == "TARGETS" {
-            let data: Vec<u8> = ["TARGETS", "STRING"]
+            let mut targets = vec!["TARGETS"];
+            if kinds & CLIP_TEXT != 0 {
+                targets.push("STRING");
+                targets.extend(TEXT_TARGETS);
+            }
+            if kinds & CLIP_IMAGE != 0 {
+                targets.push(IMAGE_TARGET);
+            }
+            let data: Vec<u8> = targets
                 .iter()
-                .chain(&TEXT_TARGETS)
                 .flat_map(|n| self.intern(n).to_le_bytes())
                 .collect();
             let kind = self.intern("ATOM");
@@ -275,87 +301,176 @@ impl X11 {
                 .is_ok();
         }
         let latin = name == "STRING";
-        if !latin && !TEXT_TARGETS.contains(&name.as_str()) {
+        let image = name == IMAGE_TARGET;
+        let wanted = if image { CLIP_IMAGE } else { CLIP_TEXT };
+        if kinds & wanted == 0 || !(image || latin || TEXT_TARGETS.contains(&name.as_str())) {
             return false;
         }
-        let Some(text) = server::request(CLIPBOARD_GET, &[], &[]) else {
+        let Some(data) = server::request(CLIPBOARD_GET, &[u32::from(image)], &[]) else {
             return false;
         };
         let (kind, data) = if latin {
-            let data = String::from_utf8_lossy(&text)
+            let data = String::from_utf8_lossy(&data)
                 .chars()
                 .map(|c| u8::try_from(c).unwrap_or(b'?'))
                 .collect();
             (target, data)
         } else if name == "TEXT" {
-            (self.intern("UTF8_STRING"), text)
+            (self.intern("UTF8_STRING"), data)
         } else {
-            (target, text)
+            (target, data)
         };
         self.change_property(requestor, property, kind, 8, 0, &data)
             .is_ok()
     }
 
+    /// Asks the owner of the clipboard for one of its targets.
+    fn take_target(&mut self, target: u32) {
+        let property = self.intern(TEXT_PROPERTY);
+        let selection = self.intern("CLIPBOARD");
+        let Some(taking) = self.selection.taking.as_mut() else {
+            return;
+        };
+        taking.target = target;
+        let o = taking.owner;
+        self.ask_owner(
+            o.client,
+            o.window,
+            CLIP_WINDOW,
+            selection,
+            target,
+            property,
+            o.time,
+        );
+    }
+
     /// The owner of the clipboard answered the server's request: a `SelectionNotify`.
     pub(super) fn selection_arrived(&mut self, event: &[u8; 32]) {
         let property = u32::from_le_bytes([event[20], event[21], event[22], event[23]]);
-        if property == 0 {
+        if self.selection.taking.is_none() {
             return;
         }
         let incremental = self.intern("INCR");
-        let Some(p) = self
+        let value = self
             .window_mut(CLIP_WINDOW)
             .and_then(|w| w.properties.get(&property))
-        else {
+            .map(|p| (p.kind, p.data.clone()));
+        let Some((kind, data)) = value else {
+            // Refused.
+            self.took(None);
             return;
         };
-        if p.kind == incremental {
+        if kind == incremental {
             // Each part comes as the property again, after it is deleted.
-            self.selection.parts = Some(Vec::new());
+            if let Some(taking) = self.selection.taking.as_mut() {
+                taking.parts = Some(Vec::new());
+            }
         } else {
-            let data = p.data.clone();
-            self.copy_to_windows(&data);
+            self.took(Some((kind, data)));
         }
         self.delete_property(CLIP_WINDOW, property);
     }
 
-    /// A property of the server's window changed: a part of an incremental text.
+    /// The answer to the target being asked: asks the next, or gives Windows what there is.
+    fn took(&mut self, value: Option<(u32, Vec<u8>)>) {
+        let atoms = self.intern("ATOM");
+        let targets = self.intern("TARGETS");
+        let image = self.intern(IMAGE_TARGET);
+        let utf8 = self.intern("UTF8_STRING");
+        let texts: Vec<u32> = TEXT_TARGETS.iter().map(|n| self.intern(n)).collect();
+        let Some(taking) = self.selection.taking.as_mut() else {
+            return;
+        };
+        if taking.target == targets {
+            let offered: Vec<u32> = match &value {
+                Some((kind, data)) if *kind == atoms => data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&a| u32::from_le_bytes(a))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let text = texts.iter().find(|t| offered.contains(t)).copied();
+            taking.next = text.into_iter().collect();
+            if offered.contains(&image) {
+                taking.next.push(image);
+            }
+            // An owner that does not list what it has is asked for text.
+            if taking.next.is_empty() {
+                taking.next.push(utf8);
+            }
+        } else if let Some((_, data)) = value {
+            if taking.target == image {
+                taking.png = data;
+            } else {
+                taking.text = data;
+            }
+        }
+        if !taking.next.is_empty() {
+            let next = taking.next.remove(0);
+            self.take_target(next);
+        } else if let Some(taking) = self.selection.taking.take() {
+            self.copy_to_windows(&taking.text, &taking.png);
+        }
+    }
+
+    /// A property of the server's window changed: a part of incremental data.
     pub(super) fn clipboard_part(&mut self, property: u32) {
-        if self.selection.parts.is_none() || self.atom_name(property) != Some(TEXT_PROPERTY) {
+        let waiting = self
+            .selection
+            .taking
+            .as_ref()
+            .is_some_and(|t| t.parts.is_some());
+        if !waiting || self.atom_name(property) != Some(TEXT_PROPERTY) {
             return;
         }
-        let Some(data) = self
+        let Some((kind, data)) = self
             .window(CLIP_WINDOW)
             .and_then(|w| w.properties.get(&property))
-            .map(|p| p.data.clone())
+            .map(|p| (p.kind, p.data.clone()))
         else {
             return;
         };
-        let Some(parts) = self.selection.parts.as_mut() else {
+        let Some(parts) = self
+            .selection
+            .taking
+            .as_mut()
+            .and_then(|t| t.parts.as_mut())
+        else {
             return;
         };
         if data.is_empty() {
-            // An empty part ends the text.
-            let text = std::mem::take(parts);
-            self.selection.parts = None;
-            self.copy_to_windows(&text);
+            // An empty part ends the data.
+            let whole = std::mem::take(parts);
+            if let Some(taking) = self.selection.taking.as_mut() {
+                taking.parts = None;
+            }
+            self.took(Some((kind, whole)));
         } else if parts.len() + data.len() <= MAX_CLIPBOARD {
             parts.extend_from_slice(&data);
         } else {
-            self.selection.parts = None;
+            self.selection.taking = None;
         }
         self.delete_property(CLIP_WINDOW, property);
     }
 
-    fn copy_to_windows(&mut self, text: &[u8]) {
+    fn copy_to_windows(&mut self, text: &[u8], png: &[u8]) {
+        let length = text.len() + png.len();
         // Refused when no window of the container has the focus.
-        if !text.is_empty()
-            && text.len() <= MAX_CLIPBOARD
-            && server::request(CLIPBOARD_SET, &[], text).is_some()
+        if length != 0
+            && length <= MAX_CLIPBOARD
+            && server::request(CLIPBOARD_SET, &[text.len() as u32], &[text, png].concat()).is_some()
         {
-            self.selection.windows_text = true;
+            self.selection.windows =
+                u32::from(!text.is_empty()) * CLIP_TEXT + u32::from(!png.is_empty()) * CLIP_IMAGE;
             self.selection.copied = true;
         }
+    }
+
+    /// What the clipboard of Windows holds, as far as the X server knows.
+    pub fn clipboard_kinds(&self) -> u32 {
+        self.selection.windows
     }
 
     /// Whether a program copied text since the last call.
@@ -364,14 +479,14 @@ impl X11 {
     }
 
     /// Another program, of Windows or of Wayland, changed the clipboard.
-    pub fn clipboard_changed(&mut self, has_text: bool) {
-        self.selection.windows_text = has_text;
+    pub fn clipboard_changed(&mut self, kinds: u32) {
+        self.selection.windows = kinds;
         let atom = self.intern("CLIPBOARD");
         let time = self.now();
         if let Some(old) = self.selection.owners.remove(&atom) {
             self.selection_clear(old, atom, time);
         }
-        let owner = if has_text { CLIP_WINDOW } else { 0 };
+        let owner = if kinds != 0 { CLIP_WINDOW } else { 0 };
         self.selection_changed(atom, owner, time, SET_OWNER);
     }
 
