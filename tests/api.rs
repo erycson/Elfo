@@ -1,5 +1,9 @@
 //! The Docker Engine API of `elfo api`, spoken over HTTP as a Docker client does.
 
+use std::os::windows::process::CommandExt;
+
+/// Children that must never put a console window on the screen.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 mod common;
 use common::{describe, fixture};
 use std::io::{Read, Write};
@@ -269,6 +273,7 @@ fn containers_over_the_api() {
         let server = Server {
             // Only used to talk; the real server is the other one.
             child: Command::new("cmd")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args(["/c", "exit"])
                 .spawn()
                 .expect("a placeholder"),
@@ -398,6 +403,7 @@ fn docker_config(folder: &Path) -> Option<PathBuf> {
     )
     .expect("write");
     Command::new("docker")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["buildx", "version"])
         .env("DOCKER_CONFIG", folder)
         .output()
@@ -445,6 +451,7 @@ fn docker_build_with_buildkit() {
     .expect("write");
     let docker = |args: &[&str]| {
         Command::new("docker")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["-H", &format!("npipe:////./pipe/{pipe}")])
             .args(args)
             .current_dir(&ctx)
@@ -461,6 +468,7 @@ fn docker_build_with_buildkit() {
     // `docker` serves an agent of its own with this key.
     let keys = folder("key-api2");
     let made = Command::new("ssh-keygen")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["-q", "-t", "ed25519", "-N", "", "-C", "elfo-test", "-f"])
         .arg(keys.join("key"))
         .status();

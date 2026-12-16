@@ -1,5 +1,9 @@
 //! Docker-style container commands: run flags, create/start/stop/kill/rm, ps -a, inspect, logs, wait.
 
+use std::os::windows::process::CommandExt;
+
+/// Children that must never put a console window on the screen.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 mod common;
 use common::{describe, fixture};
 use std::path::{Path, PathBuf};
@@ -935,6 +939,7 @@ fn a_killed_container_does_not_take_the_next_one_of_its_name() {
     // What `rm -f` leaves behind when it kills a loader before it can clean up after itself:
     // the entry of a dead process, under the name the new container has now.
     let mut dead = Command::new("cmd")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["/c", "exit"])
         .spawn()
         .expect("spawn");

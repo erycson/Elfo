@@ -1,6 +1,10 @@
 //! A junction made on the Windows side must never take the guest out of its root or volume.
 //! Pointing inside, it works as a link; pointing outside, it is broken, as in Docker.
 
+use std::os::windows::process::CommandExt;
+
+/// Children that must never put a console window on the screen.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 mod common;
 use common::{describe, fixture};
 use std::path::Path;
@@ -8,6 +12,7 @@ use std::process::{Command, Output, Stdio};
 
 fn junction(link: &Path, target: &Path) {
     let status = Command::new("cmd")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["/c", "mklink", "/J"])
         .arg(link)
         .arg(target)
