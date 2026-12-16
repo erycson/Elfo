@@ -120,7 +120,9 @@ pub fn route(
         ("GET", [id, "logs"]) => logs(req, &find(id)?, s),
         ("POST", [id, "attach"]) => attach(state, req, conn, s, &find(id)?),
         ("POST", [id, "resize"]) => {
-            find(id)?;
+            let (h, w) = (req.param("h").unwrap_or("0"), req.param("w").unwrap_or("0"));
+            let (rows, cols) = (h.parse().unwrap_or(0), w.parse().unwrap_or(0));
+            engine::resize(&find(id)?, rows, cols);
             done(s, 200)
         }
         ("GET", [id, "top"]) => top(req, &find(id)?, s),
@@ -282,6 +284,16 @@ fn options(body: &Value) -> Result<(Vec<String>, Map<String, Value>), Failure> {
             d["PathInContainer"].as_str().unwrap_or(""),
             d["CgroupPermissions"].as_str().unwrap_or("rwm")
         ));
+    }
+    // `--gpus` and the CDI names of `--device`.
+    for request in host["DeviceRequests"].as_array().into_iter().flatten() {
+        if request["Driver"] == "cdi" {
+            for id in request["DeviceIDs"].as_array().into_iter().flatten() {
+                args.push(format!("--device={}", id.as_str().unwrap_or("")));
+            }
+        } else {
+            args.push("--gpus=all".to_string());
+        }
     }
     for u in host["Ulimits"].as_array().into_iter().flatten() {
         args.push(format!(

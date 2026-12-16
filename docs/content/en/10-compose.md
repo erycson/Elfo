@@ -56,7 +56,6 @@ Most keys of the Compose specification behave as in Docker, simulated by the loa
 
 | Key | Why |
 | --- | --- |
-| `build.ssh`, `build.provenance`, `build.sbom` | No SSH agent forwarding or attestations |
 
 Other rules:
 

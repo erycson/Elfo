@@ -45,7 +45,8 @@ fn dockerfile_scratch_load_and_run_by_name() {
             "-o",
             "type=image",
             "-o",
-            tar.to_str().expect("utf8"),
+            // A bare path is a folder, as in buildx.
+            &format!("type=docker,dest={}", tar.display()),
             ctx.to_str().expect("utf8"),
         ],
     );

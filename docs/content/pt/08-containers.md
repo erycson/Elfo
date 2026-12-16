@@ -53,7 +53,7 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 | `restart` | `stop` seguido de `start` |
 | `rm [-f] [-v] [-l]` | Um contêiner em execução exige `-f`, que o para com período de tolerância 0 |
 | `pause` / `unpause` | Suspendem e retomam toda a árvore de processos |
-| `rename` | Não permitido em um contêiner em execução |
+| `rename` | Também um contêiner em execução; os outros o encontram pelo nome novo |
 | `wait` | Consulta a cada 100 ms e imprime o código de saída |
 | `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. O Elfo registra quando cada linha é gravada, e `-t` e os filtros de tempo usam esse horário. `--details` é aceita e não tem efeito. |
 | `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. Um contêiner em execução recebe os novos limites na hora. Isso também vale para contêineres criados pelo Compose. |
@@ -94,6 +94,10 @@ O Elfo não tem kernel, então cada opção abaixo é simulada dentro do loader 
 | `--annotation`, `--volume-driver`, `--platform` | As anotações são guardadas e mostradas pelo `inspect`. Só existe o driver de volume `local`. A plataforma precisa ser `linux/amd64`. |
 | `--sig-proxy` | Com `start -a` e `attach`, o Ctrl+C vai ao contêiner como `SIGINT` e o comando continua esperando. Com `--sig-proxy=false` o comando se desanexa e sai com 130, deixando o contêiner rodando. |
 | `use_api_socket` | Entrega ao contêiner o socket da API do Docker (veja [API do Docker](#api-do-docker)). |
+
+### Dispositivos CDI
+
+Como no Docker, `--device fabricante.com/classe=nome` (também em `devices` do Compose e em `RUN --device`) acrescenta o que uma especificação [CDI](https://github.com/cncf-tags/container-device-interface) lista: variáveis de ambiente, montagens, nós de dispositivo e grupos. As especificações são os arquivos `.json` e `.yaml` de `ELFO_HOME\etc\cdi` e `ELFO_HOME\var\run\cdi` (o segundo prevalece), e `docker info` lista os dispositivos. O `hostPath` de uma montagem é um caminho do Windows; um nó de dispositivo é um que `--device` aceita. Uma especificação com `hooks` é recusada, pois os hooks são programas de um host Linux. Sem especificação, `nvidia.com/gpu` é a placa de `--gpus`. Em um build, um dispositivo exige `--allow device`, a menos que a especificação o anote com `org.mobyproject.buildkit.device.autoallow`, e um que ninguém tem fica de fora, a menos que seja `required`.
 
 ## Programas gráficos
 
@@ -218,7 +222,9 @@ docker -H npipe:////./pipe/elfo_engine ps
 
 Sem `-H`, ele escuta no named pipe `npipe:////./pipe/elfo_engine`, que só o seu usuário do Windows consegue abrir. O `-H` também aceita `tcp://127.0.0.1:2375` e `unix://<caminho>`, e pode ser repetido. Um endereço TCP não tem autenticação: quem o alcança controla o Elfo. A variável `DOCKER_HOST` aponta um cliente para o servidor no terminal inteiro.
 
-O `docker build` usa o BuildKit por padrão, que a API não serve: defina `DOCKER_BUILDKIT=0` ou use `elfo build`.
+O `docker build`, o `docker buildx build` e o `docker compose build` funcionam com as configurações padrão: a API serve o serviço de controle do BuildKit e a sessão do cliente (contexto, contextos nomeados, segredos, credenciais de registry e saídas `-o`). `DOCKER_BUILDKIT=0` continua selecionando o builder clássico. `docker buildx du`, `docker builder prune` e `docker buildx history` (`ls`, `inspect`, `logs`, `rm`) leem o mesmo cache e os últimos 50 builds (`ELFO_HOME\buildhistory`).
+
+O tamanho da janela de um terminal acompanha o cliente (`resize` de contêineres e execs), e o programa é avisado com `SIGWINCH`.
 
 Um contêiner recebe o socket com `-v /var/run/docker.sock:/var/run/docker.sock`, `--use-api-socket` ou `use_api_socket` no Compose; nesse caso o Elfo serve a API para ele, sem o `elfo api` rodando. Como no Docker, esse contêiner controla as imagens, os contêineres e os volumes, e pode montar qualquer pasta que o seu usuário consiga ler.
 

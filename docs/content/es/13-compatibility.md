@@ -26,6 +26,5 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 
 ## Aún diferente
 
-- La API de Docker (`elfo api`) no tiene el servicio de BuildKit: `docker build` necesita `DOCKER_BUILDKIT=0`. Se rechaza `docker rename` de un contenedor en ejecución.
 - La memoria más swap cuenta las páginas con contenido y los datos de todo `read`. Una página que el programa llena de ceros con sus propias instrucciones (`memset` en memoria nueva) la devuelve Windows si la pagina antes de que el loader mire, y entonces no se cuenta.
-- El build no reenvía el agente SSH, no genera atestaciones y guarda su caché solo en carpetas, no en un registro.
+- La caché del build no se comparte con BuildKit: las claves son propias de Elfo.

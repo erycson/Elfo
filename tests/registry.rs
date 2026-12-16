@@ -322,3 +322,129 @@ fn login_push_pull_and_search() {
     ]);
     assert_eq!(out(&o).trim(), "library/nginx");
 }
+
+#[test]
+fn the_build_cache_travels_by_registry_folder_and_image() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (addr, st) = registry();
+    let hub = format!("http://{addr}");
+    let (home, ctx) = (folder("home-cache"), folder("ctx-cache"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nRUN [\"/bin/busybox\",\"sh\",\"-c\",\"echo 1 > /one\"]\n",
+    )
+    .expect("write");
+    let run = |args: &[&str]| elfo(&home, &hub, args);
+    let o = run(&["login", "-u", "ana", "-p", "pw", &addr]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let context = ctx.to_str().expect("utf8");
+    let cache = ctx.join("cache");
+    let dest = format!("type=local,dest={}", cache.display());
+    let src = format!("type=local,src={}", cache.display());
+    let by_registry = format!("type=registry,ref={addr}/team/cache:1");
+    let image = format!("{addr}/team/inline:1");
+    for (to, from) in [
+        (by_registry.as_str(), by_registry.as_str()),
+        (&dest, &src),
+        ("type=inline", &image),
+    ] {
+        assert!(run(&["builder", "prune", "-f"]).status.success());
+        let o = run(&["build", "-t", &image, "--cache-to", to, context]);
+        assert!(o.status.success(), "{}", describe(&o));
+        if to == "type=inline" {
+            let o = run(&["push", &image]);
+            assert!(o.status.success(), "{}", describe(&o));
+        }
+        assert!(run(&["builder", "prune", "-f"]).status.success());
+        let o = run(&["build", "-t", "again", "--cache-from", from, context]);
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("CACHED RUN"),
+            "{to}: {}",
+            describe(&o)
+        );
+    }
+    assert!(st.lock().unwrap().manifests.contains_key("team/cache:1"));
+    assert!(cache.join("index.json").is_file());
+}
+
+#[test]
+fn a_pushed_image_carries_its_attestations() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (addr, st) = registry();
+    let hub = format!("http://{addr}");
+    let (home, ctx) = (folder("home-att"), folder("ctx-att"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    // A scanner of BuildKit's protocol: it lists what it was given.
+    std::fs::write(
+        ctx.join("Scanner"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nENTRYPOINT [\"/bin/busybox\",\"sh\",\"-c\",\
+         \"printf '{\\\"predicate\\\":{\\\"name\\\":\\\"%s\\\"}}' $(/bin/busybox ls $BUILDKIT_SCAN_SOURCE/bin) \
+         > $BUILDKIT_SCAN_DESTINATION/core.spdx.json\"]\n",
+    )
+    .expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\n",
+    )
+    .expect("write");
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .current_dir(&ctx)
+            .env("ELFO_HOME", &home)
+            .env("ELFO_HUB", &hub)
+            .output()
+            .expect("run the loader");
+        assert!(o.status.success(), "{}", describe(&o));
+        o
+    };
+    run(&["login", "-u", "ana", "-p", "pw", &addr]);
+    run(&["build", "-t", "scanner", "-f", "Scanner", "."]);
+    let name = format!("{addr}/team/att:1");
+    run(&[
+        "build",
+        "-t",
+        &name,
+        "--sbom",
+        "generator=scanner",
+        "--push",
+        ".",
+    ]);
+    {
+        let store = st.lock().unwrap();
+        let index = String::from_utf8_lossy(&store.manifests["team/att:1"].1).to_string();
+        assert!(index.contains("attestation-manifest"), "{index}");
+        let all: Vec<String> = store
+            .blobs
+            .values()
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .collect();
+        assert!(all.iter().any(|b| b.contains("\"name\":\"busybox\"")));
+        assert!(
+            all.iter()
+                .any(|b| b.contains("https://slsa.dev/provenance/v1"))
+        );
+    }
+    // The image itself is as any other, after a save and a load too.
+    run(&["save", "-o", "att.tar", &name]);
+    run(&["rmi", &name]);
+    run(&["load", "-i", "att.tar"]);
+    run(&["run", "--rm", &name, "/bin/busybox", "true"]);
+    run(&[
+        "build",
+        "-o",
+        "type=local,dest=out",
+        "--provenance",
+        "mode=max",
+        ".",
+    ]);
+    let provenance = std::fs::read_to_string(ctx.join("out/provenance.json")).expect("read");
+    assert!(provenance.contains("COPY busybox"), "{provenance}");
+}

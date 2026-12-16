@@ -1206,11 +1206,11 @@ fn a_run_is_reused_until_what_it_came_from_changes() {
     };
     let first = build("a\n", &[]);
     assert_eq!(first.0, 0);
-    assert_eq!(build("a\n", &[]), (2, first.1.clone()));
+    assert_eq!(build("a\n", &[]), (3, first.1.clone()));
     // Options of the RUN steps leave no container behind.
     build("c\n", &["--add-host", "h:10.0.0.1", "--shm-size", "32m"]);
     assert_eq!(text(&elfo(&home, &["ps", "-aq"])), "");
-    assert_eq!(build("a\n", &[]), (2, first.1.clone()));
+    assert_eq!(build("a\n", &[]), (3, first.1.clone()));
     // The changed file runs what comes after it, not what came before.
     let changed = build("b\n", &[]);
     assert_eq!(changed.0, 1);
@@ -1221,6 +1221,91 @@ fn a_run_is_reused_until_what_it_came_from_changes() {
     let o = elfo(&home, &["builder", "prune", "-f"]);
     assert!(text(&o).starts_with("Total:"), "{}", describe(&o));
     assert_eq!(build("a\n", &[]).0, 0);
+}
+
+#[test]
+fn an_image_is_as_old_as_the_step_that_made_it() {
+    let (home, ctx) = (folder("home-created"), folder("ctx-created"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM bb\nWORKDIR /w\nCOPY busybox f\nENV A=1\n",
+    )
+    .expect("write");
+    let build = |extra: &[&str]| {
+        let mut args = vec!["build", "-t", "c"];
+        args.extend_from_slice(extra);
+        args.push(ctx.to_str().expect("utf8"));
+        let o = elfo(&home, &args);
+        assert!(o.status.success(), "{}", describe(&o));
+        let cached = String::from_utf8_lossy(&o.stderr).matches("CACHED").count();
+        let o = elfo(&home, &["inspect", "c", "-f", "{{.Id}} {{.Created}}"]);
+        let shown = text(&o);
+        let (id, created) = shown.trim().split_once(' ').expect("id and created");
+        (cached, id.to_string(), created.to_string())
+    };
+    let first = build(&[]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // From the cache it is the same image; done again, a newer one.
+    assert_eq!(build(&[]), (2, first.1.clone(), first.2.clone()));
+    let again = build(&["--no-cache"]);
+    assert_eq!(again.0, 0);
+    assert!(again.2 > first.2, "{} {}", again.2, first.2);
+}
+
+#[test]
+fn cdi_devices_of_the_spec_folders_reach_containers_and_builds() {
+    let (home, ctx) = (folder("home-cdi"), folder("ctx-cdi"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let data = ctx.join("data");
+    let specs = home.join("etc").join("cdi");
+    std::fs::create_dir_all(&data).expect("data");
+    std::fs::create_dir_all(&specs).expect("specs");
+    std::fs::write(data.join("f"), "from the host\n").expect("write");
+    let spec = format!(
+        "cdiVersion: \"0.6.0\"\nkind: elfo.test/dev\ndevices:\n  - name: a\n    \
+         containerEdits:\n      env: [CDI_A=2]\n      mounts:\n        \
+         - hostPath: '{}'\n          containerPath: /cdi\n          options: [ro]\n",
+        data.display()
+    );
+    std::fs::write(specs.join("test.yaml"), spec).expect("spec");
+    let script = "echo $CDI_A; /bin/busybox cat /cdi/f";
+    let run = |device: &str| {
+        let flag = format!("--device={device}");
+        let args = [
+            "run", "--rm", "-e", "CDI_A=1", &flag, "bb", "sh", "-c", script,
+        ];
+        elfo(&home, &args)
+    };
+    let o = run("elfo.test/dev=a");
+    assert_eq!(text(&o), "2\nfrom the host\n", "{}", describe(&o));
+    let o = run("elfo.test/dev=none");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("unresolvable CDI devices"),
+        "{}",
+        describe(&o)
+    );
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        format!(
+            "FROM bb\nRUN --device=elfo.test/dev=a,required [\"/bin/busybox\",\"sh\",\"-c\",\"{script}\"]\n"
+        ),
+    )
+    .expect("write");
+    let dir = ctx.to_str().expect("utf8");
+    let o = elfo(&home, &["build", "-t", "c", dir]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("needs the device entitlement"),
+        "{}",
+        describe(&o)
+    );
+    let o = elfo(&home, &["build", "--allow", "device", "-t", "c", dir]);
+    let out = format!("{}{}", text(&o), String::from_utf8_lossy(&o.stderr));
+    assert!(out.contains("from the host"), "{}", describe(&o));
 }
 
 /// A process that ends while its parent sweeps the RAM files (another child just ended) keeps

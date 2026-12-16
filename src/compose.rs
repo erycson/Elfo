@@ -68,6 +68,11 @@ pub struct Build {
     /// `secrets`: (id, file or `env:NAME`).
     pub secrets: Vec<(String, String)>,
     pub contexts: Vec<(String, String)>,
+    /// `provenance` and `sbom`, as the values of the flags (empty: not said).
+    pub provenance: String,
+    pub sbom: String,
+    /// `ssh`: (id, agent socket; empty: the default agent).
+    pub ssh: Vec<(String, String)>,
 }
 
 /// A `post_start` / `pre_stop` command, run inside the container.
@@ -95,6 +100,8 @@ pub struct Watch {
 /// Run parameters of a service.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Manifest {
+    /// What the CDI devices set, applied after the rest of the service was read.
+    cdi_env: Vec<(String, String)>,
     /// Where the guest finds the Docker API socket (`use_api_socket`, or a volume of the
     /// host's `/var/run/docker.sock`).
     pub api_socket: Option<String>,
@@ -998,6 +1005,41 @@ fn pulse_socket(source: &str, guest: &str) -> Option<String> {
     .then(|| guest.to_string())
 }
 
+/// A CDI device: what its spec lists is added to the service. A GPU no spec names is the
+/// one `--gpus` gives.
+fn cdi_device(name: &str, r: &mut Manifest) -> Result<(), String> {
+    let found = crate::cdi::matching(crate::cdi::devices(), name);
+    if found.is_empty() {
+        if name.starts_with("nvidia.com/gpu") && crate::gpu::available() {
+            r.gpu = true;
+            return Ok(());
+        }
+        return Err(format!(
+            "CDI device injection failed: unresolvable CDI devices {name}"
+        ));
+    }
+    for edits in found.into_iter().flat_map(|d| d.edits) {
+        if edits.hooks {
+            return Err(format!("CDI device {name}: hooks of a spec are not run"));
+        }
+        r.cdi_env.extend(edits.env);
+        for (host, container, read_only) in edits.mounts {
+            let mode = if read_only { ":ro" } else { "" };
+            let volume = volume_short(&format!("{host}:{container}{mode}"))?;
+            if !r.volumes.contains(&volume) {
+                r.volumes.push(volume);
+            }
+        }
+        for node in edits.devices {
+            device_of(&node, r)?;
+        }
+        for group in edits.groups {
+            r.limits.add("group_add", group);
+        }
+    }
+    Ok(())
+}
+
 /// A device of `devices`/`--device`: `host[:container[:rwm]]`. A host device that guests know is
 /// already in /dev; a Windows file or folder is mounted at the container path; anything else is
 /// the daemon's error.
@@ -1010,6 +1052,9 @@ fn device_of(spec: &str, r: &mut Manifest) -> Result<(), String> {
             "error gathering device information while adding custom device \"{p}\": no such file or directory"
         )
     };
+    if crate::cdi::is_name(spec) {
+        return cdi_device(spec, r);
+    }
     let mut parts: Vec<String> = Vec::new();
     for p in spec.split(':') {
         let single = parts.len() == 1;
@@ -1716,7 +1761,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "stdin_open" => {
                 boolean(scalar(v, k)?)?;
             }
-            "build" => r.build = Some(build_of(v, &mut r.warnings)?),
+            "build" => r.build = Some(build_of(v)?),
             "profiles" => r.profiles = strings_of(v, k)?,
             "scale" => {
                 let t = scalar(v, k)?;
@@ -2093,13 +2138,18 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             other => return Err(format!("service key not supported yet: {other}")),
         }
     }
+    // The environment of a CDI device goes over the one of the service, as in Docker.
+    for (name, value) in std::mem::take(&mut r.cdi_env) {
+        r.env.retain(|(k, _)| *k != name);
+        r.env.push((name, value));
+    }
     apply_cpu(&mut r)?;
     finish_limits(&mut r)?;
     Ok(r)
 }
 
 /// `build:`: a context (text) or a map.
-pub fn build_of(v: &Value, warnings: &mut Vec<String>) -> Result<Build, String> {
+pub fn build_of(v: &Value) -> Result<Build, String> {
     let mut b = Build::default();
     let m = match v {
         Value::Scalar(s) => {
@@ -2173,9 +2223,9 @@ pub fn build_of(v: &Value, warnings: &mut Vec<String>) -> Result<Build, String> 
             }
             // What BuildKit would grant or add: a `RUN` here already runs as the builder.
             "entitlements" | "privileged" | "isolation" | "tags_extra" => {}
-            "ssh" | "provenance" | "sbom" => {
-                warnings.push(format!("`build.{k}` has no effect in Elfo (no BuildKit)"));
-            }
+            "ssh" => b.ssh = pairs_of(x, "build.ssh")?,
+            "provenance" => b.provenance = t("provenance")?,
+            "sbom" => b.sbom = t("sbom")?,
             other => return Err(format!("build: unsupported key: {other}")),
         }
     }
@@ -2717,6 +2767,36 @@ volumes:
             "command: x\n",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    #[test]
+    fn build_attestations_are_values_of_the_flags() {
+        let text = "services:\n  a:\n    build:\n      context: .\n      sbom: true\n      provenance: mode=max\n";
+        let b = parse(text).expect("manifest").build.expect("build");
+        assert_eq!(
+            (b.sbom.as_str(), b.provenance.as_str()),
+            ("true", "mode=max")
+        );
+    }
+
+    #[test]
+    fn build_ssh_is_a_list_or_a_map() {
+        for text in [
+            "services:\n  a:\n    build:\n      context: .\n      ssh: [default, \"k=/x\"]\n",
+            "services:\n  a:\n    build:\n      context: .\n      ssh:\n        default:\n        k: /x\n",
+        ] {
+            let m = parse(text).expect("manifest");
+            let ssh = m.build.expect("build").ssh;
+            assert_eq!(
+                ssh,
+                [("default", ""), ("k", "/x")].map(|(a, b)| (a.to_string(), b.to_string()))
+            );
         }
     }
 }

@@ -19,11 +19,30 @@ pub fn route(req: &Request, conn: &mut Connection, s: &Stream, parts: &[&str]) -
         ("GET", ["events"]) => events(req, s),
         ("POST", ["build"]) => build(req, conn, s),
         ("POST", ["build", "prune"]) => {
-            run(&["builder", "prune", "-f"])?;
+            let mut idle = std::time::Duration::ZERO;
+            let mut filters = Vec::new();
+            for (k, v) in req.filters() {
+                match k.as_str() {
+                    "until" | "unused-for" => idle = crate::health::duration(&v)?,
+                    _ => filters.push(format!("{k}=={v}")),
+                }
+            }
+            let keep = ["keep-storage", "reserved-space", "max-used-space"]
+                .iter()
+                .filter_map(|k| req.param(k)?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0);
+            let before = crate::build_cache::entries();
+            let (_, bytes) = crate::build_cache::prune_matching(idle, keep, &filters);
+            let gone: Vec<String> = before
+                .iter()
+                .filter(|e| !e.0.exists())
+                .filter_map(|e| Some(e.0.file_stem()?.to_string_lossy().into_owned()))
+                .collect();
             Ok(http::respond_json(
                 s,
                 200,
-                &json!({"CachesDeleted": [], "SpaceReclaimed": 0}),
+                &json!({"CachesDeleted": gone, "SpaceReclaimed": bytes}),
             )?)
         }
         ("POST", ["commit"]) => commit(req, s),
@@ -78,11 +97,45 @@ fn info() -> Value {
         ("OperatingSystem", json!("Elfo")),
         ("ServerVersion", json!(env!("CARGO_PKG_VERSION"))),
         ("DockerRootDir", json!(store::home().to_string_lossy())),
+        ("CDISpecDirs", json!(crate::cdi::spec_dirs())),
+        (
+            "DiscoveredDevices",
+            json!(
+                crate::cdi::devices()
+                    .into_iter()
+                    .map(|d| json!({"Source": "cdi", "ID": d.name}))
+                    .collect::<Vec<_>>()
+            ),
+        ),
         ("Driver", json!("elfo-ram")),
     ] {
         v[key] = value;
     }
     v
+}
+
+/// The build cache as `docker system df` lists it.
+fn build_cache() -> Vec<Value> {
+    crate::build_cache::entries()
+        .iter()
+        .map(|(path, size, used)| {
+            let used = used
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let used = crate::engine::iso8601(used);
+            json!({
+                "ID": path.file_stem().unwrap_or_default().to_string_lossy(),
+                "Type": "regular",
+                "Description": "layer of a build step",
+                "InUse": false,
+                "Shared": false,
+                "Size": size,
+                "CreatedAt": used,
+                "LastUsedAt": used,
+                "UsageCount": 1,
+            })
+        })
+        .collect()
 }
 
 fn disk_usage(s: &Stream) -> Reply {
@@ -101,7 +154,7 @@ fn disk_usage(s: &Stream) -> Reply {
             "Images": images,
             "Containers": containers,
             "Volumes": volumes,
-            "BuildCache": [],
+            "BuildCache": build_cache(),
         }),
     )?)
 }
@@ -242,7 +295,10 @@ fn image_list(filters: &[(String, String)]) -> Vec<Value> {
                 Some((key, value)) => image["Labels"][key] == value,
                 None => !image["Labels"][want.as_str()].is_null(),
             },
-            "dangling" => want != "true",
+            "dangling" => {
+                let none = image["RepoTags"].as_array().is_none_or(Vec::is_empty);
+                none == matches!(want.as_str(), "true" | "1")
+            }
             _ => true,
         });
         if !keeps {
@@ -310,6 +366,16 @@ fn progress(s: &Stream, args: &[String], auth: Option<String>, key: &str) -> Rep
     Ok(out.end()?)
 }
 
+/// What `rmi` and `image prune` said they removed, as the API lists it.
+fn removed(said: &str) -> Vec<Value> {
+    said.lines()
+        .filter_map(|l| {
+            let (what, value) = l.split_once(": ")?;
+            matches!(what, "Untagged" | "Deleted").then(|| json!({what: value}))
+        })
+        .collect()
+}
+
 fn image_route(req: &Request, conn: &mut Connection, s: &Stream, rest: &[&str]) -> Reply {
     let method = req.method.as_str();
     // Names may hold slashes: the action is the last part.
@@ -374,11 +440,23 @@ fn image_route(req: &Request, conn: &mut Connection, s: &Stream, rest: &[&str]) 
             if all {
                 args.push("-a");
             }
-            run(&args)?;
+            let sizes = || -> std::collections::HashMap<String, u64> {
+                let size = |n: String| images::meta(&n).ok().map(|m| (m.id, m.size));
+                let names = store::list().unwrap_or_default();
+                names.into_iter().filter_map(size).collect()
+            };
+            let before = sizes();
+            let deleted = removed(&run(&args)?);
+            let after = sizes();
+            let freed: u64 = before
+                .iter()
+                .filter(|(id, _)| !after.contains_key(*id))
+                .map(|(_, size)| size)
+                .sum();
             Ok(http::respond_json(
                 s,
                 200,
-                &json!({"ImagesDeleted": [], "SpaceReclaimed": 0}),
+                &json!({"ImagesDeleted": deleted, "SpaceReclaimed": freed}),
             )?)
         }
         ("DELETE", _) => {
@@ -388,13 +466,7 @@ fn image_route(req: &Request, conn: &mut Connection, s: &Stream, rest: &[&str]) 
                 args.push("-f");
             }
             args.push(&name);
-            let done: Vec<Value> = run(&args)?
-                .lines()
-                .filter_map(|l| {
-                    let (what, value) = l.split_once(": ")?;
-                    matches!(what, "Untagged" | "Deleted").then(|| json!({what: value}))
-                })
-                .collect();
+            let done = removed(&run(&args)?);
             Ok(http::respond_json(s, 200, &Value::Array(done))?)
         }
         _ => {
@@ -433,7 +505,14 @@ fn image_route(req: &Request, conn: &mut Connection, s: &Stream, rest: &[&str]) 
 }
 
 fn history(s: &Stream, name: &str) -> Reply {
-    let text = run(&["history", "--no-trunc", "--format", "{{json .}}", name])?;
+    let text = run(&[
+        "history",
+        "--no-trunc",
+        "--human=false",
+        "--format",
+        "{{json .}}",
+        name,
+    ])?;
     let created = created_seconds(name);
     let rows: Vec<Value> = text
         .lines()
@@ -444,7 +523,7 @@ fn history(s: &Stream, name: &str) -> Reply {
                 "Created": created,
                 "CreatedBy": r["CreatedBy"],
                 "Tags": Value::Null,
-                "Size": 0,
+                "Size": r["Size"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
                 "Comment": r["Comment"],
             })
         })

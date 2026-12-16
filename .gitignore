@@ -5,6 +5,8 @@ fixtures/alpine/busybox
 /fixtures/alpine-dyn/lib/
 /fixtures/debian-dyn/*
 !/fixtures/debian-dyn/fetch.ps1
+# Docker's Dockerfile frontend, saved by fixtures/frontend/fetch.ps1
+/fixtures/frontend/*.tar
 # Alpine Python: binaries and libraries downloaded by fetch.py (the script stays versioned)
 /fixtures/alpine-py/*
 !/fixtures/alpine-py/fetch.py

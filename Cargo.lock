@@ -64,6 +64,7 @@ dependencies = [
  "flate2",
  "iced-x86",
  "png",
+ "ring",
  "rustls",
  "ruzstd",
  "saphyr",

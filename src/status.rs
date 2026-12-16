@@ -199,7 +199,10 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
     let service = std::env::var("ELFO_SERVICE").unwrap_or_default();
     let mut started = false;
     if let Ok(n) = std::env::var("ELFO_NAME") {
-        f.insert("name".into(), n);
+        // A container renamed while it runs keeps its new name across restarts.
+        if record_of(&f).is_none() {
+            f.insert("name".into(), n);
+        }
         if let Some(n) = record_of(&f) {
             crate::containers::set(n, "started", &f.get("started").cloned().unwrap_or_default());
         }

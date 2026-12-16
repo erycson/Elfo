@@ -10,7 +10,7 @@ There is no installer. Published versions are on the [Releases page](https://git
 ## Requirements
 
 - A 64-bit Windows host: Windows 10 1803 or later (developed and tested on Windows 11). The memory manager uses NT memory placeholders, which appeared in that version.
-- Rust 1.88 or later (edition 2024).
+- Rust 1.89 or later (edition 2024).
 - Optional, for the test fixtures: Python with the `ziglang` package, and network access to download Alpine packages.
 
 ## Build from source

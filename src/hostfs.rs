@@ -1147,7 +1147,11 @@ impl Broker {
             {
                 crate::acl::grant(&f, capability, false);
             }
-            if let Ok(n) = std::env::var("ELFO_NAME") {
+            // The registry has the name a renamed container goes by now.
+            let container = crate::status::current_id()
+                .and_then(|id| crate::status::get(id, "name"))
+                .or_else(|| std::env::var("ELFO_NAME").ok());
+            if let Some(n) = container {
                 crate::containers::note_anonymous(&n, name);
             }
         }

@@ -34,7 +34,7 @@ const SIGTSTP: u32 = 20;
 const SIGTTIN: u32 = 21;
 const SIGTTOU: u32 = 22;
 const SIGURG: u32 = 23;
-const SIGWINCH: u32 = 28;
+pub const SIGWINCH: u32 = 28;
 const MAX: u64 = 64;
 /// From here on signals are queued, one per send.
 const TIME_REAL: u32 = 32;

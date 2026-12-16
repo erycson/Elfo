@@ -35,6 +35,16 @@ impl Health {
         }
     }
 
+    /// The `Test` list of the image config and of inspect: a shell command is `CMD-SHELL`.
+    pub fn listed(&self) -> Vec<String> {
+        match self.test.as_slice() {
+            [sh, c, text] if sh == "/bin/sh" && c == "-c" => {
+                vec!["CMD-SHELL".to_string(), text.clone()]
+            }
+            test => [&["CMD".to_string()], test].concat(),
+        }
+    }
+
     /// `["CMD", ...]`, `["CMD-SHELL", "text"]` or text (shell). `None` for `NONE`.
     pub fn test_of(list: &[String]) -> Result<Option<Vec<String>>, String> {
         match list.first().map(String::as_str) {
@@ -172,11 +182,15 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
     let (mut wait, mut times) = (Duration::ZERO, 0u32);
     loop {
         let t = Instant::now();
-        let spawned = Command::new(&exe)
-            .arg("run")
-            .args(args)
-            .env(VAR_SUPERVISED, "1")
-            .spawn();
+        let mut command = Command::new(&exe);
+        command.arg("run").args(args).env(VAR_SUPERVISED, "1");
+        // The name it has now: it may have been renamed since it started.
+        if std::env::var_os("ELFO_NAME").is_some()
+            && let Some(name) = id.and_then(|i| crate::status::get(i, "name"))
+        {
+            command.env("ELFO_NAME", name);
+        }
+        let spawned = command.spawn();
         let code = match spawned {
             Ok(mut c) => {
                 if let Some(id) = id {

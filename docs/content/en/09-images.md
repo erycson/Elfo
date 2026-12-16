@@ -25,7 +25,7 @@ This form is used when there are exactly two loose arguments. The folder becomes
 elfo build [OPTIONS] <context>
 ```
 
-The Dockerfile is `Dockerfile` or `dockerfile` in the context; `-f -` reads it from stdin. You need `-t name` or `-o output`, otherwise the command fails with "build needs -t name or -o output". A successful build prints `writing image sha256:<id>` and `naming to <name>`.
+The Dockerfile is `Dockerfile` or `dockerfile` in the context; `-f -` reads it from stdin. Without `-t` or `-o` the image stays with no name (`<none>`), as in Docker. A successful build prints `writing image sha256:<id>` and `naming to <name>`.
 
 Contexts: a folder, a tar file, `-` (a tar on stdin), an http(s) tarball, or a git URL (needs `git` on the `PATH`; `#ref:subdir` is supported).
 
@@ -35,24 +35,30 @@ Contexts: a folder, a tar file, `-` (a tar on stdin), an http(s) tarball, or a g
 | --- | --- |
 | `-t, --tag` | Name the image |
 | `-f, --file` | Dockerfile path |
-| `-o, --output` | Output; types `tar`, `oci`, `local`, `docker`, `image` |
+| `-o, --output` | `type=local` (also a bare folder: the files), `type=tar` (the files in a tar; `-` is stdout), `type=oci` and `type=docker` with `dest=` (the image in a tar), `type=image` and `type=registry` (`name=`, `push=true`), `type=cacheonly` |
 | `--target` | Build stage to stop at |
 | `--build-arg` | Build argument. An empty value reads the host environment. |
 | `--label` | Add a label |
 | `--platform` | Only `linux/amd64` variants are accepted; others are an error |
 | `--secret` | `id=`, `src=` or `source=`, `env=` |
-| `--build-context name=path` | Additional named contexts |
+| `--ssh id[=pipe\|key,...]` | The SSH agent of `RUN --mount=type=ssh`: its named pipe; without one, `SSH_AUTH_SOCK` or the Windows OpenSSH agent. Key files (RSA, ECDSA or Ed25519, without a passphrase, as in Docker) are served by an agent of the build's own |
+| `--build-context name=value` | A named context: a folder, a git repository or tarball URL, `docker-image://ref` or `oci-layout://folder[:tag][@digest]` |
+| `--allow` | `security.insecure` (`RUN --security=insecure` runs privileged), `device` (`RUN --device`, see [CDI devices](08-containers.md#cdi-devices)) and `network.host` |
 | `--iidfile` | Write the image ID to a file |
 | `--no-cache`, `--no-cache-filter stage` | Run every `RUN` again, or those of the named stages |
-| `--cache-from`, `--cache-to` | `type=local` folders (`src=`, `dest=`); `type=inline` needs nothing |
+| `--check`, `--call=check\|outline\|targets` | The build checks of BuildKit (same rule names and `# check=skip=...;error=true`), the arguments, secrets and agents of the target, or the stages, without building; a build lists the warnings at its end |
+| `--cache-from`, `--cache-to` | `type=registry` (`ref=`), `type=local` (`src=`, `dest=`, an OCI image layout), `type=s3` (`bucket=`, `region=`, `endpoint_url=`), `type=azblob` (`account_url=`, `secret_access_key=`), `type=gha` (inside GitHub Actions), `type=inline` (also `--build-arg BUILDKIT_INLINE_CACHE=1`); `mode=max`, `tag=`, `ignore-error=true` |
+| `--provenance`, `--sbom`, `--attest` | Attestations in the image index, as BuildKit makes them: SLSA provenance (`mode=min` by default for an image kept or pushed, `mode=max`, `version=v0.2`) and the SBOM of a scanner image (`docker/buildkit-syft-scanner`, or `generator=`); a `local` output gets `provenance.json` and `sbom.spdx.json` |
 | `--network`, `--add-host`, `--shm-size`, `--ulimit` | Apply to each `RUN`; `RUN --network=none` too |
 | `--pull`, `-q`, `--push`, `--progress` | As in Docker |
 
-These are accepted with a warning and ignored: `--ssh`, `--provenance`, `--sbom`, `--attest` and `--call`. The memory and CPU options (`-m`, `--cpu-*`, `--cpuset-*`) are ignored silently, as BuildKit ignores them, and so are `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` and `--builder`.
+The memory and CPU options (`-m`, `--cpu-*`, `--cpuset-*`) are ignored silently, as BuildKit ignores them, and so are `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` and `--builder`.
 
 ### Build cache
 
-What each `RUN` changes is kept in `ELFO_HOME\buildcache` and reused while everything before it is the same: the base image, the instructions, the content of the copied files, the build arguments and the `run` options. Secrets are not part of it, as in Docker. `builder prune` (`--filter until=24h`, `--keep-storage 1GB`) and `system prune` remove it, and `system df` shows its size.
+What each `RUN`, `COPY`, `ADD`, `WORKDIR` and `VOLUME` changes is kept in `ELFO_HOME\buildcache` and reused while everything before it is the same: the base image, the instructions, the content of the copied files, the build arguments and the `run` options; a reused step shows `CACHED`. Secrets are not part of it, as in Docker. The image is as old as its last step that was done, so a build that comes entirely from the cache gives the same image and `--no-cache` a newer one. `builder prune` (`--filter until=24h`, `--filter id=`, `--filter type=`, `--keep-storage 1GB`) and `system prune` remove it, and `system df` shows its size.
+
+The same cache travels with `--cache-to` and `--cache-from`: to a registry, to a folder or inside the image (`inline`). As in Docker, `mode=min` (the default) carries the steps whose layer is in the image and `mode=max` every step. The entries are Elfo's own: a cache written by BuildKit is not read, and BuildKit does not read Elfo's.
 
 ### Supported instructions
 
@@ -62,8 +68,10 @@ An unknown instruction stops the build with `unknown instruction: X`. `FROM scra
 
 `RUN` executes `elfo run <image>` for the current stage with `ELFO_SANDBOX=0`, because the build acts as root.
 
-!!! note "Single layer"
-    Each stage's file system is held in memory. The result is always a single-layer image.
+!!! note "Layers"
+    Each instruction that changes the file system makes a layer, as in Docker. Only the stages the target needs are built. `RUN --mount` takes the types `bind`, `cache` (kept between builds, with `sharing`), `secret` (also `env=`, `required`, `mode`, `uid`, `gid`), `ssh` (also `required`, `mode`, `uid`, `gid`) and `tmpfs`.
+
+    A `# syntax=` line (or the `BUILDKIT_SYNTAX` build argument) naming another frontend works as in BuildKit: the image runs as a container, asks the gateway API (`moby.buildkit.v1.frontend.LLBBridge`) over its standard input and output, and what it asks for in LLB is solved here: images, client folders, git and HTTP sources, commands with their mounts, file actions, merges, diffs, nested definitions, and the containers it starts to run processes in (`NewContainer`, `ExecProcess`, with secrets as variables, terminals and their resizing). That includes the Dockerfile frontend of Docker (`# syntax=docker/dockerfile:1`, `:1-labs`): the image is pulled once and runs; a Dockerfile without the line is built by the builder of Elfo.
 
 ### .dockerignore
 
@@ -98,9 +106,11 @@ Warnings found while building the manifest are printed as `[loader] warning: ...
 | --- | --- |
 | `pull NAME[:TAG\|@DIGEST]` | Downloads through Windows WinHTTP (TLS and proxy come from Windows). Picks the `linux/amd64` manifest from an index, verifies the SHA-256 of each blob and prints Docker's output, ending with the `Digest:` and `Status:` lines. With `-q` it prints only the reference. |
 | `push NAME[:TAG]` | Pushes to a registry. `-a` pushes all tags of a repository. |
-| `load [-i file] [-t name] [-q]` | Loads a tar. Names come from `RepoTags` or the OCI `ref.name` annotation, or `-t`. With no name at all it fails: "the image carries no name: use load <tar> -t name[:tag]". |
-| `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | As in Docker |
+| `load [-i file] [-t name] [-q]` | Loads a tar. Names come from `RepoTags` or the OCI `ref.name` annotation, or `-t`; an image with none stays untagged and prints `Loaded image ID: sha256:<id>`. |
+| `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | As in Docker; `save` writes the archive of Docker 25 (an OCI image layout with `manifest.json`) |
 | `login`, `logout` | Credentials are stored in `ELFO_HOME\auth.json` (base64 `auths`). Docker Hub aliases map to `registry-1.docker.io`. |
 | `search` | Queries Docker Hub. `ELFO_HUB` overrides the base URL (used by the tests). |
+
+An image with no name (`<none>`) is left by a `build`, `load`, `import` or `commit` without one, and by a name that moves to another image; `images -f dangling=true` lists them, they are run and removed by ID, and `image prune` deletes those no container uses (`-a`: every image no container uses).
 
 `builder prune` removes the [build cache](#build-cache).

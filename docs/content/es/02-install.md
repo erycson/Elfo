@@ -10,7 +10,7 @@ No hay instalador. Las versiones publicadas están en la [página de Releases](h
 ## Requisitos
 
 - Un host Windows de 64 bits: Windows 10 1803 o posterior (desarrollado y probado en Windows 11). El gestor de memoria usa los placeholders de memoria de NT, que aparecieron en esa versión.
-- Rust 1.88 o posterior (edición 2024).
+- Rust 1.89 o posterior (edición 2024).
 - Opcional, para los fixtures de prueba: Python con el paquete `ziglang` y acceso a la red para descargar paquetes de Alpine.
 
 ## Compilar desde el código fuente

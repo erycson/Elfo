@@ -53,7 +53,7 @@ Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 | `restart` | `stop` seguido de `start` |
 | `rm [-f] [-v] [-l]` | Un contenedor en ejecución necesita `-f`, que lo detiene con un período de gracia de 0 |
 | `pause` / `unpause` | Suspenden y reanudan todo el árbol de procesos |
-| `rename` | No se permite en un contenedor en ejecución |
+| `rename` | También un contenedor en ejecución; los demás lo encuentran por el nombre nuevo |
 | `wait` | Sondea cada 100 ms e imprime el código de salida |
 | `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. Elfo registra cuándo se escribe cada línea, y `-t` y los filtros de tiempo usan esa hora. `--details` se acepta y no tiene efecto. |
 | `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. Un contenedor en ejecución recibe los nuevos límites al instante. Esto también vale para los contenedores creados por Compose. |
@@ -94,6 +94,10 @@ Elfo no tiene kernel, así que cada opción de abajo se simula dentro del loader
 | `--annotation`, `--volume-driver`, `--platform` | Las anotaciones se guardan y las muestra `inspect`. Solo existe el controlador de volúmenes `local`. La plataforma debe ser `linux/amd64`. |
 | `--sig-proxy` | Con `start -a` y `attach`, Ctrl+C llega al contenedor como `SIGINT` y el comando sigue esperando. Con `--sig-proxy=false` el comando se desacopla y sale con 130, dejando el contenedor en ejecución. |
 | `use_api_socket` | Entrega al contenedor el socket de la API de Docker (véase [API de Docker](#api-de-docker)). |
+
+### Dispositivos CDI
+
+Como en Docker, `--device proveedor.com/clase=nombre` (también en `devices` de Compose y en `RUN --device`) añade lo que enumera una especificación [CDI](https://github.com/cncf-tags/container-device-interface): variables de entorno, montajes, nodos de dispositivo y grupos. Las especificaciones son los archivos `.json` y `.yaml` de `ELFO_HOME\etc\cdi` y `ELFO_HOME\var\run\cdi` (el segundo prevalece), y `docker info` enumera sus dispositivos. El `hostPath` de un montaje es una ruta de Windows; un nodo de dispositivo es uno que `--device` acepta. Una especificación con `hooks` se rechaza, porque sus hooks son programas de un host Linux. Sin especificación, `nvidia.com/gpu` es la tarjeta de `--gpus`. En una compilación, un dispositivo exige `--allow device`, salvo que la especificación lo anote con `org.mobyproject.buildkit.device.autoallow`, y uno que nadie tiene se omite, salvo que sea `required`.
 
 ## Programas gráficos
 
@@ -218,7 +222,9 @@ docker -H npipe:////./pipe/elfo_engine ps
 
 Sin `-H` escucha en el named pipe `npipe:////./pipe/elfo_engine`, que solo su usuario de Windows puede abrir. `-H` también acepta `tcp://127.0.0.1:2375` y `unix://<ruta>`, y se puede repetir. Una dirección TCP no tiene autenticación: quien la alcance controla Elfo. `DOCKER_HOST` apunta un cliente al servidor para todo un terminal.
 
-`docker build` usa BuildKit por defecto, que la API no sirve: defina `DOCKER_BUILDKIT=0` o use `elfo build`.
+`docker build`, `docker buildx build` y `docker compose build` funcionan con su configuración por defecto: la API sirve el servicio de control de BuildKit y la sesión del cliente (contexto, contextos con nombre, secretos, credenciales de registro y salidas `-o`). `DOCKER_BUILDKIT=0` sigue seleccionando el builder clásico. `docker buildx du`, `docker builder prune` y `docker buildx history` (`ls`, `inspect`, `logs`, `rm`) leen la misma caché y las últimas 50 compilaciones (`ELFO_HOME\buildhistory`).
+
+El tamaño de ventana de una terminal sigue al cliente (`resize` de contenedores y execs), y el programa recibe `SIGWINCH`.
 
 Un contenedor recibe el socket con `-v /var/run/docker.sock:/var/run/docker.sock`, `--use-api-socket` o `use_api_socket` en Compose; entonces Elfo le sirve la API, sin que `elfo api` esté en marcha. Como en Docker, ese contenedor controla las imágenes, los contenedores y los volúmenes, y puede montar cualquier carpeta que su usuario pueda leer.
 

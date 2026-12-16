@@ -53,7 +53,7 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 | `restart` | `stop` followed by `start` |
 | `rm [-f] [-v] [-l]` | A running container needs `-f`, which stops it with a grace period of 0 |
 | `pause` / `unpause` | Suspend and resume the whole process tree |
-| `rename` | Not allowed on a running container |
+| `rename` | Also a running container; other containers find it by the new name |
 | `wait` | Polls every 100 ms and prints the exit code |
 | `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. Elfo records when each line is written, and `-t` and the time filters use that time. `--details` is accepted and has no effect. |
 | `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. A running container takes the new limits at once. This also works for containers created by Compose. |
@@ -94,6 +94,10 @@ Elfo has no kernel, so each option below is simulated inside the loader and beha
 | `--annotation`, `--volume-driver`, `--platform` | Annotations are stored and shown by `inspect`. Only the `local` volume driver exists. The platform must be `linux/amd64`. |
 | `--sig-proxy` | With `start -a` and `attach`, Ctrl+C is sent to the container as `SIGINT` and the command keeps waiting. With `--sig-proxy=false` the command detaches and exits with 130, leaving the container running. |
 | `use_api_socket` | Gives the container the Docker API socket (see [Docker API](#docker-api)). |
+
+### CDI devices
+
+As in Docker, `--device vendor.com/class=name` (also in `devices` of Compose and in `RUN --device`) adds what a [CDI](https://github.com/cncf-tags/container-device-interface) spec lists: environment variables, mounts, device nodes and groups. The specs are the `.json` and `.yaml` files of `ELFO_HOME\etc\cdi` and `ELFO_HOME\var\run\cdi` (the latter wins), and `docker info` lists their devices. The `hostPath` of a mount is a Windows path; a device node is one `--device` accepts. A spec with `hooks` is refused, since its hooks are programs of a Linux host. Without a spec, `nvidia.com/gpu` is the card of `--gpus`. In a build, a device needs `--allow device` unless the spec annotates it with `org.mobyproject.buildkit.device.autoallow`, and one nobody has is left out unless `required`.
 
 ## Graphical programs
 
@@ -218,7 +222,9 @@ docker -H npipe:////./pipe/elfo_engine ps
 
 Without `-H` it listens on the named pipe `npipe:////./pipe/elfo_engine`, which only your Windows user can open. `-H` also takes `tcp://127.0.0.1:2375` and `unix://<path>`, and can be repeated. A TCP address has no authentication: whoever reaches it controls Elfo. `DOCKER_HOST` points a client at the server for a whole terminal.
 
-`docker build` uses BuildKit by default, which the API does not serve: set `DOCKER_BUILDKIT=0`, or use `elfo build`.
+`docker build`, `docker buildx build` and `docker compose build` work with their default settings: the API serves the BuildKit control service and the client's session (context, named contexts, secrets, registry credentials and `-o` outputs). `DOCKER_BUILDKIT=0` still selects the classic builder. `docker buildx du`, `docker builder prune` and `docker buildx history` (`ls`, `inspect`, `logs`, `rm`) read the same cache and the last 50 builds (`ELFO_HOME\buildhistory`).
+
+The window size of a terminal follows the client (`resize` of containers and execs), and the program is told with `SIGWINCH`.
 
 A container gets the socket with `-v /var/run/docker.sock:/var/run/docker.sock`, `--use-api-socket` or Compose `use_api_socket`; Elfo then serves the API for it, without `elfo api` running. As with Docker, such a container controls the images, containers and volumes, and can mount any folder your user can read.
 

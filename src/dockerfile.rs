@@ -1,6 +1,12 @@
 //! `build` of a Dockerfile. Each stage's file system lives in memory; `RUN` runs Elfo itself on
 //! top of it (without AppContainer, as the Docker build runs as root) and whatever the process
-//! left in RAM comes back as the new state. The result is a single-layer image.
+//! left in RAM comes back as the new state. Each instruction that changes files is a layer.
+
+mod exec;
+pub mod gateway;
+pub mod lint;
+mod llb;
+mod mounts;
 
 use crate::files::{S_IFDIR, S_IFMT, S_IFREG};
 use crate::image::{self, Config, Node};
@@ -18,8 +24,12 @@ struct Stage {
     shell: Vec<String>,
     /// Visible ARG and ENV (ENV wins).
     args: BTreeMap<String, String>,
+    /// The layers of the image so far: the base image's, then one per instruction.
+    layers: Vec<std::rc::Rc<Vec<u8>>>,
     /// Stands for everything the stage is made of so far: the build cache is found by it.
     key: String,
+    /// When the layer of the instruction just done was made.
+    made: Option<u64>,
 }
 
 /// Where the results of `RUN` are looked for and kept.
@@ -29,10 +39,13 @@ pub struct Cache {
     pub off: bool,
     /// `--no-cache-filter`: stages whose `RUN`s run again.
     pub off_stages: Vec<String>,
-    /// `--cache-from type=local` folders.
-    pub from: Vec<PathBuf>,
-    /// The entries used or made, for `--cache-to`.
+    /// `--cache-to type=inline`.
+    pub inline: bool,
     pub used: std::cell::RefCell<Vec<String>>,
+    /// The base images: (name, image id), for the provenance.
+    pub materials: std::cell::RefCell<Vec<(String, String)>>,
+    /// Those of `used` whose layer is in the image.
+    pub shipped: std::cell::RefCell<Vec<String>>,
 }
 
 pub struct Request<'a> {
@@ -46,11 +59,17 @@ pub struct Request<'a> {
     pub pull: bool,
     /// `--secret id=..,src=..`: (id, file) for `RUN --mount=type=secret`.
     pub secrets: Vec<(String, PathBuf)>,
+    /// `--ssh id`: (id, named pipe of an agent) for `RUN --mount=type=ssh`.
+    pub ssh: Vec<(String, String)>,
     /// `--build-context name=path|docker-image://ref`: extra sources for `COPY --from=name` and `FROM name`.
     pub contexts: Vec<(String, String)>,
+    /// `<Dockerfile>.dockerignore`, when there is one beside the Dockerfile.
+    pub ignore: Option<PathBuf>,
     pub cache: &'a Cache,
     /// `run` options of each `RUN`: `--network`, `--add-host`, `--shm-size`, `--ulimit`.
     pub run_flags: Vec<String>,
+    /// `--allow`: `security.insecure`, `network.host`, `device`.
+    pub allow: Vec<String>,
     pub quiet: bool,
 }
 
@@ -132,6 +151,25 @@ fn heredocs(rest: &str) -> (String, Vec<Heredoc>) {
 /// Joins lines ending in the escape character and discards comments and blank lines. Honors the
 /// parser directive `# escape=` and takes the here-documents of RUN, COPY and ADD along.
 fn instructions(text: &str) -> Vec<(String, String)> {
+    located(text)
+        .into_iter()
+        .map(|i| (i.name, i.rest))
+        .collect()
+}
+
+/// One instruction and where it stands: its keyword as written and its first and last lines,
+/// from 1.
+struct Located {
+    name: String,
+    rest: String,
+    keyword: String,
+    start: usize,
+    end: usize,
+    /// The first empty line inside its continuations.
+    blank: Option<usize>,
+}
+
+fn located(text: &str) -> Vec<Located> {
     let lines: Vec<&str> = text.lines().collect();
     let mut escape = '\\';
     let mut at = 0;
@@ -153,6 +191,7 @@ fn instructions(text: &str) -> Vec<(String, String)> {
     }
     let mut output = Vec::new();
     let mut current = String::new();
+    let (mut start, mut blank) = (0, None);
     while at < lines.len() {
         let l = lines[at].trim_end();
         at += 1;
@@ -160,6 +199,14 @@ fn instructions(text: &str) -> Vec<(String, String)> {
             continue;
         }
         if !current.is_empty() && l.trim_start().starts_with('#') {
+            continue;
+        }
+        if current.is_empty() {
+            start = at;
+        } else if l.trim().is_empty() {
+            blank = blank.or(Some(at));
+        }
+        if !current.is_empty() && l.trim().is_empty() {
             continue;
         }
         if let Some(without) = l.strip_suffix(escape) {
@@ -190,49 +237,67 @@ fn instructions(text: &str) -> Vec<(String, String)> {
                 rest.pop();
             }
         }
-        output.push((inst, rest));
+        output.push(Located {
+            name: inst,
+            rest,
+            keyword: p.to_string(),
+            start,
+            end: at,
+            blank: blank.take(),
+        });
     }
     if !current.trim().is_empty() {
         let t = current.trim().to_string();
         let (p, r) = t.split_once(char::is_whitespace).unwrap_or((&t, ""));
-        output.push((p.to_uppercase(), r.trim().to_string()));
+        output.push(Located {
+            name: p.to_uppercase(),
+            rest: r.trim().to_string(),
+            keyword: p.to_string(),
+            start,
+            end: at,
+            blank,
+        });
     }
     output
 }
 
-/// Expande `$VAR`, `${VAR}`, `${VAR:-x}` e `${VAR:+x}`.
-fn expand(s: &str, vars: &BTreeMap<String, String>) -> String {
+/// Expands `$VAR` and the `${VAR...}` forms of the Dockerfile. With `quotes`, nothing is
+/// expanded between single quotes.
+fn expand_with(s: &str, vars: &BTreeMap<String, String>, quotes: bool) -> Result<String, String> {
     let c: Vec<char> = s.chars().collect();
     let mut o = String::new();
+    let mut quote: Option<char> = None;
     let mut i = 0;
     while i < c.len() {
-        if c[i] == '\\' && c.get(i + 1) == Some(&'$') {
+        let x = c[i];
+        if x == '\\' && c.get(i + 1) == Some(&'$') {
             o.push('$');
             i += 2;
-        } else if c[i] == '$' && c.get(i + 1) == Some(&'{') {
-            let Some(f) = c[i..].iter().position(|&x| x == '}') else {
-                o.push(c[i]);
-                i += 1;
-                continue;
-            };
-            let inside: String = c[i + 2..i + f].iter().collect();
-            let (name, mode, alt) = if let Some((n, a)) = inside.split_once(":-") {
-                (n, 1, a)
-            } else if let Some((n, a)) = inside.split_once(":+") {
-                (n, 2, a)
-            } else {
-                (inside.as_str(), 0, "")
-            };
-            let v = vars.get(name).filter(|v| !v.is_empty());
-            match (mode, v) {
-                (1, None) => o.push_str(&expand(alt, vars)),
-                (2, Some(_)) => o.push_str(&expand(alt, vars)),
-                (2, None) => {}
-                (_, Some(v)) => o.push_str(v),
+            continue;
+        }
+        if quotes && matches!(x, '\'' | '"') {
+            match quote {
+                None => quote = Some(x),
+                Some(q) if q == x => quote = None,
                 _ => {}
             }
-            i += f + 1;
-        } else if c[i] == '$' && c.get(i + 1).is_some_and(|x| x.is_alphabetic() || *x == '_') {
+        }
+        if x != '$' || quote == Some('\'') {
+            o.push(x);
+            i += 1;
+        } else if c.get(i + 1) == Some(&'{') {
+            let mut depth = 0;
+            let end = c[i + 1..].iter().position(|&x| {
+                depth += i32::from(x == '{') - i32::from(x == '}');
+                depth == 0
+            });
+            let Some(end) = end else {
+                return Err(format!("unterminated variable in \"{s}\""));
+            };
+            let inside: String = c[i + 2..i + 1 + end].iter().collect();
+            o.push_str(&variable(&inside, vars)?);
+            i += end + 2;
+        } else if c.get(i + 1).is_some_and(|x| x.is_alphabetic() || *x == '_') {
             let mut j = i + 1;
             while j < c.len() && (c[j].is_alphanumeric() || c[j] == '_') {
                 j += 1;
@@ -241,11 +306,129 @@ fn expand(s: &str, vars: &BTreeMap<String, String>) -> String {
             o.push_str(vars.get(&name).map_or("", String::as_str));
             i = j;
         } else {
-            o.push(c[i]);
+            o.push(x);
             i += 1;
         }
     }
-    o
+    Ok(o)
+}
+
+/// Whether a `${...}` pattern matches: unlike a path pattern, `*` and `?` take any character.
+fn shell_match(pattern: &str, s: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (pattern.chars().collect(), s.chars().collect());
+    let (mut i, mut j) = (0, 0);
+    // Where to start over after the last `*`: in the pattern and in the text.
+    let mut star = None;
+    while j < s.len() {
+        match p.get(i) {
+            Some('*') => {
+                star = Some((i + 1, j));
+                i += 1;
+            }
+            Some(&c) if c == '?' || c == s[j] => (i, j) = (i + 1, j + 1),
+            _ => match star {
+                Some((after, from)) => {
+                    (i, j) = (after, from + 1);
+                    star = Some((after, from + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    p[i..].iter().all(|c| *c == '*')
+}
+
+/// The inside of `${...}`.
+fn variable(inside: &str, vars: &BTreeMap<String, String>) -> Result<String, String> {
+    let end = inside
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(inside.len());
+    let (name, rest) = inside.split_at(end);
+    let value = vars.get(name);
+    let text = value.cloned().unwrap_or_default();
+    if rest.is_empty() {
+        return Ok(text);
+    }
+    // With `:`, an empty value counts as unset.
+    let colon = rest.starts_with(':');
+    let op = &rest[usize::from(colon)..];
+    let set = value.is_some_and(|v| !colon || !v.is_empty());
+    let word = |w: &str| expand_with(w, vars, false);
+    if let Some(w) = op.strip_prefix('-') {
+        return if set { Ok(text) } else { word(w) };
+    }
+    if let Some(w) = op.strip_prefix('+') {
+        return if set { word(w) } else { Ok(String::new()) };
+    }
+    if let Some(w) = op.strip_prefix('?') {
+        return if set {
+            Ok(text)
+        } else if w.is_empty() {
+            Err(format!("{name}: is not allowed to be unset"))
+        } else {
+            Err(format!("{name}: {}", word(w)?))
+        };
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let part = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
+    if let Some(p) = op.strip_prefix('#') {
+        let longest = p.starts_with('#');
+        let p = word(p.strip_prefix('#').unwrap_or(p))?;
+        let matches = |i: &usize| shell_match(&p, &part(0, *i));
+        let cut = if longest {
+            (0..=len).rev().find(matches)
+        } else {
+            (0..=len).find(matches)
+        };
+        return Ok(part(cut.unwrap_or(0), len));
+    }
+    if let Some(p) = op.strip_prefix('%') {
+        let longest = p.starts_with('%');
+        let p = word(p.strip_prefix('%').unwrap_or(p))?;
+        let matches = |i: &usize| shell_match(&p, &part(*i, len));
+        let cut = if longest {
+            (0..=len).find(matches)
+        } else {
+            (0..=len).rev().find(matches)
+        };
+        return Ok(part(0, cut.unwrap_or(len)));
+    }
+    if let Some(p) = op.strip_prefix('/') {
+        let all = p.starts_with('/');
+        let p = p.strip_prefix('/').unwrap_or(p);
+        // The first `/` that is not escaped ends the pattern.
+        let mut escaped = false;
+        let cut = p.find(|c| {
+            let ends = c == '/' && !escaped;
+            escaped = c == '\\' && !escaped;
+            ends
+        });
+        let (from, to) = cut.map_or((p, ""), |i| (&p[..i], &p[i + 1..]));
+        let (from, to) = (word(&from.replace("\\/", "/"))?, word(to)?);
+        let mut out = String::new();
+        let mut i = 0;
+        let mut done = false;
+        while i < len {
+            let hit = (!done && !from.is_empty())
+                .then(|| {
+                    (i + 1..=len)
+                        .rev()
+                        .find(|j| shell_match(&from, &part(i, *j)))
+                })
+                .flatten();
+            if let Some(j) = hit {
+                out.push_str(&to);
+                i = j;
+                done = !all;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        return Ok(out);
+    }
+    Err(format!("unsupported variable substitution: ${{{inside}}}"))
 }
 
 /// Splits into words honoring single quotes, double quotes and backslash.
@@ -419,8 +602,10 @@ fn glob_match_text(pattern: &str, s: &str) -> bool {
 struct Ignore(Vec<(bool, String)>);
 
 impl Ignore {
-    fn read(context: &Path) -> Ignore {
-        let t = std::fs::read_to_string(context.join(".dockerignore")).unwrap_or_default();
+    /// The rules of the context; `own` is the `<Dockerfile>.dockerignore` that replaces them.
+    fn read(context: &Path, own: Option<&Path>) -> Ignore {
+        let file = own.map_or_else(|| context.join(".dockerignore"), Path::to_path_buf);
+        let t = std::fs::read_to_string(file).unwrap_or_default();
         Ignore(
             t.lines()
                 .map(str::trim)
@@ -509,14 +694,23 @@ fn host_copy(
             if ign.is_ignored(&r) {
                 continue;
             }
-            host_copy(
-                nodes,
-                &f.path(),
-                &r,
-                &format!("{}/{name}", dest.trim_end_matches('/')),
-                owner,
-                ign,
-            )?;
+            let at = format!(
+                "{}/{}",
+                dest.trim_end_matches('/'),
+                crate::files::name_in_guest(&name)
+            );
+            if let Ok((mode, Some(target))) = crate::files::host_info(&f.path()) {
+                put(
+                    nodes,
+                    &at,
+                    mode,
+                    owner.0,
+                    owner.1,
+                    target.into_bytes().into(),
+                );
+                continue;
+            }
+            host_copy(nodes, &f.path(), &r, &at, owner, ign)?;
         }
     } else {
         let data = std::fs::read(origin).map_err(|e| format!("{}: {e}", origin.display()))?;
@@ -643,62 +837,165 @@ fn list_with_glob(context: &Path, default: &str) -> Vec<String> {
     current
 }
 
-/// A base image: its files, configuration and id.
-fn load_image(name: &str, pull: bool) -> Result<(Nodes, Config, String), String> {
-    if pull && name != "scratch" {
+/// What a stage starts from.
+struct Base {
+    nodes: Nodes,
+    cfg: Config,
+    layers: Vec<std::rc::Rc<Vec<u8>>>,
+    /// The `ARG`s a stage built on this one sees.
+    args: BTreeMap<String, String>,
+    /// Stands for its content in the build cache.
+    key: String,
+}
+
+/// A base image: its files, configuration, layers and id.
+/// The stored image `name` stands for: also `name@digest` for one kept without the digest, when
+/// it is the image of that digest (a frontend pins what it has resolved).
+fn stored(name: &str) -> Option<std::path::PathBuf> {
+    store::find_image(name).or_else(|| {
+        let (tagged, digest) = name.split_once('@')?;
+        let file = store::find_image(tagged)?;
+        let id = || {
+            let bytes = std::fs::read(&file).ok()?;
+            Some(format!("sha256:{}", image::read_bytes(&bytes).ok()?.id))
+        };
+        let same = crate::images::repo_digest(tagged).as_deref() == Some(digest)
+            || id().as_deref() == Some(digest);
+        same.then_some(file)
+    })
+}
+
+fn load_image(name: &str, pull: bool) -> Result<Base, String> {
+    if name == "scratch" {
+        return Ok(Base {
+            nodes: Nodes::new(),
+            cfg: Config::default(),
+            layers: Vec::new(),
+            args: BTreeMap::new(),
+            key: "scratch".into(),
+        });
+    }
+    if pull {
         eprintln!("[loader] {name}: pulling");
         // A failed pull is not fatal when the image is stored.
         if let Err(e) = crate::registry::pull(name, crate::registry::Show::Nothing)
-            && store::find_image(name).is_none()
+            && stored(name).is_none()
         {
             return Err(e);
         }
     }
-    let path = match store::find_image(name) {
+    let path = match stored(name) {
         Some(p) => p,
         None => {
             eprintln!("[loader] {name} is not in the store: pulling");
             crate::registry::pull(name, crate::registry::Show::Nothing)?;
-            store::find_image(name).ok_or("the pulled image vanished from the store")?
+            stored(name).ok_or("the pulled image vanished from the store")?
         }
     };
-    let img = image::read(&path)?;
-    Ok((
-        img.inputs
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    base_of(&bytes)
+}
+
+/// `oci-layout://folder[:tag][@digest]`: an image of an OCI image layout.
+fn layout_image(reference: &str) -> Result<Base, String> {
+    let (rest, digest) = match reference.split_once('@') {
+        Some((r, d)) => (r, Some(d)),
+        None => (reference, None),
+    };
+    // A colon of the drive letter is not the one of a tag.
+    let (folder, tag) = match rest.rsplit_once(':') {
+        Some((f, t)) if f.len() > 1 && !t.contains(['/', '\\']) => (f, Some(t)),
+        _ => (rest, None),
+    };
+    let root = Path::new(folder);
+    let index = root.join("index.json");
+    let text = std::fs::read(&index).map_err(|e| format!("{}: {e}", index.display()))?;
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&text).map_err(|e| format!("oci-layout index.json: {e}"))?;
+    let entry = index["manifests"]
+        .as_array()
+        .and_then(|list| {
+            list.iter().find(|m| match (digest, tag) {
+                (Some(d), _) => m["digest"] == d,
+                (None, Some(t)) => m["annotations"]["org.opencontainers.image.ref.name"] == t,
+                (None, None) => true,
+            })
+        })
+        .cloned()
+        .or_else(|| digest.map(|d| serde_json::json!({"digest": d})))
+        .ok_or(format!(
+            "oci-layout://{reference}: no such image in index.json"
+        ))?;
+    index["manifests"] = serde_json::json!([entry]);
+    let mut tar = crate::tar::Writer::default();
+    let mut add = |path: &str, data: Vec<u8>| {
+        tar.write(&crate::tar::Item {
+            path: path.to_string(),
+            kind: crate::tar::FILE,
+            mode: 0o644,
+            data,
+            ..crate::tar::Item::default()
+        });
+    };
+    add("index.json", index.to_string().into_bytes());
+    let blobs = root.join("blobs").join("sha256");
+    for file in std::fs::read_dir(&blobs).map_err(|e| format!("{}: {e}", blobs.display()))? {
+        let file = file.map_err(|e| e.to_string())?;
+        let name = file.file_name().to_string_lossy().into_owned();
+        let data = std::fs::read(file.path()).map_err(|e| format!("{name}: {e}"))?;
+        add(&format!("blobs/sha256/{name}"), data);
+    }
+    base_of(&tar.close())
+}
+
+fn base_of(bytes: &[u8]) -> Result<Base, String> {
+    let img = image::read_bytes(bytes)?;
+    let (_, layers) = image::blobs(bytes)?;
+    Ok(Base {
+        nodes: img
+            .inputs
             .into_iter()
             .map(|n| (n.path.clone(), n))
             .collect(),
-        img.config,
-        img.id,
-    ))
+        cfg: img.config,
+        layers: layers.into_iter().map(std::rc::Rc::new).collect(),
+        args: BTreeMap::new(),
+        key: img.id,
+    })
 }
 
 /// What `--build-context name=value` stands for: an image (`docker-image://ref`) or a folder.
-fn named_context(value: &str, pull: bool) -> Result<(Nodes, Config, String), String> {
+fn named_context(value: &str, pull: bool) -> Result<Base, String> {
     if let Some(r) = value.strip_prefix("docker-image://") {
         return load_image(r, pull);
     }
-    fn walk(nodes: &mut Nodes, dir: &Path, guest: &str) -> Result<(), String> {
-        for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-            let e = e.map_err(|e| e.to_string())?;
-            let name = e.file_name().to_string_lossy().to_string();
-            let at = format!("{}/{name}", guest.trim_end_matches('/'));
-            let ft = e.file_type().map_err(|e| e.to_string())?;
-            if ft.is_dir() {
-                put(nodes, &at, S_IFDIR | 0o755, 0, 0, Default::default());
-                walk(nodes, &e.path(), &at)?;
-            } else if ft.is_file() {
-                let data = std::fs::read(e.path()).map_err(|er| format!("{at}: {er}"))?;
-                put(nodes, &at, S_IFREG | 0o644, 0, 0, data.into());
-            }
-        }
-        Ok(())
+    if let Some(layout) = value.strip_prefix("oci-layout://") {
+        return layout_image(layout);
     }
+    let folder = if crate::builder::is_git(value) || value.starts_with("http") {
+        Some(crate::builder::context_dir(value)?)
+    } else {
+        None
+    };
+    let dir = folder
+        .as_ref()
+        .map_or_else(|| PathBuf::from(value), |f| f.0.clone());
     let mut nodes = Nodes::new();
-    walk(&mut nodes, Path::new(value), "")?;
+    let copied = host_copy(&mut nodes, &dir, "", "/", (0, 0), &Ignore::read(&dir, None));
+    if let Some((_, Some(scratch))) = folder {
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+    copied?;
+    nodes.remove("/");
     let all: Vec<Node> = nodes.values().cloned().collect();
-    let id = crate::build_cache::digest(&all);
-    Ok((nodes, Config::default(), id))
+    let key = crate::build_cache::digest(&all);
+    Ok(Base {
+        layers: vec![std::rc::Rc::new(image::layer_of(&all))],
+        nodes,
+        cfg: Config::default(),
+        args: BTreeMap::new(),
+        key,
+    })
 }
 
 fn extract_tar(nodes: &mut Nodes, data: &[u8], dest: &str) -> Result<(), String> {
@@ -717,7 +1014,15 @@ fn extract_tar(nodes: &mut Nodes, data: &[u8], dest: &str) -> Result<(), String>
 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// `RUN`: Elfo runs the command on the stage and what was left in RAM becomes the new state.
-fn run(e: &mut Stage, args: Vec<String>, flags: &[String]) -> Result<(), String> {
+fn run(
+    e: &mut Stage,
+    args: Vec<String>,
+    flags: &[String],
+    env: &[(String, String)],
+    forward: &[(String, String)],
+    valid_codes: &[i32],
+) -> Result<(), String> {
+    let shown = args.join(" ");
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = store::home()
         .join("tmp")
@@ -731,13 +1036,18 @@ fn run(e: &mut Stage, args: Vec<String>, flags: &[String]) -> Result<(), String>
             cfg.env.push((k.clone(), v.clone()));
         }
     }
+    for (k, v) in env {
+        cfg.env.retain(|(c, _)| c != k);
+        cfg.env.push((k.clone(), v.clone()));
+    }
     let nodes: Vec<Node> = e.nodes.values().cloned().collect();
     let img = dir.join("img.tar");
     let output = dir.join("layer.tar");
     std::fs::write(&img, image::pack(&image::layer_of(&nodes), &cfg, None))
         .map_err(|er| er.to_string())?;
     let exe = std::env::current_exe().map_err(|er| er.to_string())?;
-    let status = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .arg("run")
         // With run options a container is recorded; a build keeps none.
         .arg("--rm")
@@ -745,13 +1055,22 @@ fn run(e: &mut Stage, args: Vec<String>, flags: &[String]) -> Result<(), String>
         .arg(&img)
         .env("ELFO_SANDBOX", "0")
         .env("ELFO_DUMP", &output)
-        .status()
-        .map_err(|er| format!("RUN: {er}"))?;
+        .env_remove(crate::progress::VAR);
+    let lines: String = forward
+        .iter()
+        .map(|(guest, host)| format!("{host}\t{guest}\n"))
+        .collect();
+    command.env(crate::forward::VAR, lines);
+    let status = run_status(command).map_err(|er| format!("RUN: {er}"))?;
     let result = (|| {
-        if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        let valid = match valid_codes {
+            [] => status.success(),
+            codes => codes.contains(&code),
+        };
+        if !valid {
             return Err(format!(
-                "RUN: the command exited with {}",
-                status.code().unwrap_or(-1)
+                "process \"{shown}\" did not complete successfully: exit code: {code}"
             ));
         }
         let layer = std::fs::read(&output).map_err(|er| format!("RUN: no result ({er})"))?;
@@ -763,6 +1082,14 @@ fn run(e: &mut Stage, args: Vec<String>, flags: &[String]) -> Result<(), String>
                 new.insert(c.clone(), n.clone());
             }
         }
+        // Docker mounts these over the image for the command: what it sees or writes there
+        // does not become part of the layer.
+        for c in ["/etc/hostname", "/etc/hosts", "/etc/resolv.conf"] {
+            match e.nodes.get(c) {
+                Some(n) => new.insert(c.to_string(), n.clone()),
+                None => new.remove(c),
+            };
+        }
         e.nodes = new;
         Ok(())
     })();
@@ -770,144 +1097,604 @@ fn run(e: &mut Stage, args: Vec<String>, flags: &[String]) -> Result<(), String>
     result
 }
 
-/// Executes the Dockerfile and returns the final stage's image (tar).
-pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
-    let ins = instructions(p.text);
-    let ign = Ignore::read(p.context);
-    let mut globals: BTreeMap<String, String> = BTreeMap::new();
-    for (k, v) in [
-        ("TARGETPLATFORM", "linux/amd64"),
-        ("TARGETOS", "linux"),
-        ("TARGETARCH", "amd64"),
-        ("TARGETVARIANT", ""),
-        ("BUILDPLATFORM", "linux/amd64"),
-        ("BUILDOS", "linux"),
-        ("BUILDARCH", "amd64"),
-        ("BUILDVARIANT", ""),
-    ] {
-        globals.insert(k.to_string(), v.to_string());
+/// Waits for a `RUN`; its output is part of the progress when somebody follows it.
+fn run_status(mut command: std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+    use std::process::Stdio;
+    if !crate::progress::enabled() {
+        return command.status();
     }
-    for (k, v) in &p.args {
-        globals.insert(k.clone(), v.clone());
-    }
-    let mut stages: Vec<Stage> = Vec::new();
-    let mut current: Option<Stage> = None;
-    let mut stopped = false;
-    let found = |stages: &[Stage], current: &Option<Stage>, ref_: &str| -> Option<Nodes> {
-        if let Ok(i) = ref_.parse::<usize>() {
-            return stages.get(i).map(|s| s.nodes.clone());
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    fn follow(stream: u8, mut from: impl std::io::Read) {
+        let mut buf = [0u8; 8192];
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            crate::progress::log(stream, &buf[..n]);
         }
-        stages
-            .iter()
-            .chain(current.iter())
-            .find(|s| s.name.as_deref() == Some(ref_))
-            .map(|s| s.nodes.clone())
-    };
-    let mut queue: std::collections::VecDeque<(String, String)> = ins.into();
-    let mut num = 0usize;
-    while let Some((inst, rest)) = queue.pop_front() {
-        let (inst, rest) = (&inst, &rest);
-        num += 1;
-        let num = num - 1;
-        let ctx = |e: String| format!("Dockerfile, instruction {} ({inst}): {e}", num + 1);
-        if inst == "ARG" && current.is_none() {
-            for w in split_words(rest) {
-                let (k, d) = w.split_once('=').unwrap_or((&w, ""));
-                if !w.contains('=') && globals.contains_key(k) {
+    }
+    let out = child.stdout.take().expect("piped");
+    let err = child.stderr.take().expect("piped");
+    std::thread::scope(|s| {
+        s.spawn(move || follow(1, out));
+        s.spawn(move || follow(2, err));
+    });
+    child.wait()
+}
+
+/// What a `FROM` line says.
+fn from_of(
+    rest: &str,
+    globals: &BTreeMap<String, String>,
+) -> Result<(String, Option<String>), String> {
+    let ex = expand_with(rest, globals, true)?;
+    let mut words = split_words(&ex);
+    words.retain(|x| !x.starts_with("--platform"));
+    match words.as_slice() {
+        [b] => Ok((b.clone(), None)),
+        [b, a, n] if a.eq_ignore_ascii_case("as") => Ok((b.clone(), Some(n.to_lowercase()))),
+        _ => Err("invalid FROM".into()),
+    }
+}
+
+/// The stages of a Dockerfile: which ones the target needs, and how many steps each shows.
+struct Plan {
+    names: Vec<Option<String>>,
+    needed: Vec<bool>,
+    steps: Vec<usize>,
+    target: usize,
+}
+
+/// Whether the instruction is a step of its stage in the progress.
+fn is_step(inst: &str) -> bool {
+    matches!(inst, "FROM" | "RUN" | "COPY" | "ADD" | "WORKDIR")
+}
+
+impl Plan {
+    fn stage(names: &[Option<String>], reference: &str) -> Option<usize> {
+        if let Ok(i) = reference.parse::<usize>() {
+            return (i < names.len()).then_some(i);
+        }
+        let wanted = reference.to_lowercase();
+        names.iter().position(|n| n.as_deref() == Some(&wanted))
+    }
+
+    fn of(
+        ins: &[(String, String)],
+        globals: &BTreeMap<String, String>,
+        target: Option<&str>,
+    ) -> Result<Plan, String> {
+        let mut names: Vec<Option<String>> = Vec::new();
+        let mut deps: Vec<Vec<usize>> = Vec::new();
+        let mut steps = Vec::new();
+        for (inst, rest) in ins {
+            if inst == "FROM" {
+                let (base, name) = from_of(rest, globals)?;
+                deps.push(Plan::stage(&names, &base).into_iter().collect());
+                names.push(name);
+                steps.push(1);
+                continue;
+            }
+            if names.is_empty() {
+                continue;
+            }
+            let last = names.len() - 1;
+            steps[last] += usize::from(is_step(inst));
+            if !matches!(inst.as_str(), "COPY" | "RUN") {
+                continue;
+            }
+            let first = rest.split('\n').next().unwrap_or("");
+            for word in first.split_whitespace() {
+                let from = word.strip_prefix("--from=").or_else(|| {
+                    word.strip_prefix("--mount=")?
+                        .split(',')
+                        .find_map(|kv| kv.strip_prefix("from="))
+                });
+                if let Some(from) = from {
+                    let from = expand_with(from, globals, true)?;
+                    let found = Plan::stage(&names[..last], &from);
+                    deps[last].extend(found);
+                }
+            }
+        }
+        if names.is_empty() {
+            return Err("the Dockerfile has no FROM".into());
+        }
+        let target = match target {
+            Some(t) => Plan::stage(&names, t)
+                .ok_or_else(|| format!("target stage \"{t}\" could not be found"))?,
+            None => names.len() - 1,
+        };
+        let mut needed = vec![false; names.len()];
+        needed[target] = true;
+        for i in (0..=target).rev() {
+            if needed[i] {
+                for &d in &deps[i] {
+                    needed[d] = true;
+                }
+            }
+        }
+        Ok(Plan {
+            names,
+            needed,
+            steps,
+            target,
+        })
+    }
+
+    /// `[build 2/5]`, as BuildKit names a step.
+    fn label(&self, stage: usize, step: usize) -> String {
+        let steps = self.steps[stage];
+        match &self.names[stage] {
+            Some(n) => format!("[{n} {step}/{steps}]"),
+            None if self.names.len() == 1 => format!("[{step}/{steps}]"),
+            None => format!("[stage-{stage} {step}/{steps}]"),
+        }
+    }
+}
+
+/// The variables a build may use without declaring them; they stay out of the image and its history.
+const PROXIES: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "FTP_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+];
+
+struct Builder<'a> {
+    p: &'a Request<'a>,
+    globals: BTreeMap<String, String>,
+    plan: Plan,
+    stages: Vec<Option<Stage>>,
+    ignore: Ignore,
+}
+
+impl Builder<'_> {
+    /// The files a `from=` names: an earlier stage, a named context or an image.
+    fn tree(&self, reference: &str) -> Result<Nodes, String> {
+        if let Some(i) = Plan::stage(&self.plan.names[..self.stages.len()], reference) {
+            return self.stages[i]
+                .as_ref()
+                .map(|s| s.nodes.clone())
+                .ok_or_else(|| format!("stage {reference} was not built"));
+        }
+        match self.p.contexts.iter().find(|(k, _)| k == reference) {
+            Some((_, v)) => Ok(named_context(v, self.p.pull)?.nodes),
+            None => Ok(load_image(reference, self.p.pull)?.nodes),
+        }
+    }
+
+    /// The files a mount takes: from a `from=`, or else from the context.
+    fn source(&self, from: &str, source: &str) -> Result<Nodes, String> {
+        if !from.is_empty() {
+            return self.tree(from);
+        }
+        let mut nodes = Nodes::new();
+        let rel = normalize(source);
+        let rel = &rel[1..];
+        let origin = self.p.context.join(rel);
+        let at = if rel.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{rel}")
+        };
+        host_copy(&mut nodes, &origin, rel, &at, (0, 0), &self.ignore)?;
+        Ok(nodes)
+    }
+
+    fn base(&self, name: &str) -> Result<Base, String> {
+        if let Some(i) = Plan::stage(&self.plan.names[..self.stages.len()], name) {
+            let s = self.stages[i]
+                .as_ref()
+                .ok_or_else(|| format!("stage {name} was not built"))?;
+            return Ok(Base {
+                nodes: s.nodes.clone(),
+                cfg: s.cfg.clone(),
+                layers: s.layers.clone(),
+                args: s.args.clone(),
+                key: s.key.clone(),
+            });
+        }
+        match self.p.contexts.iter().find(|(k, _)| k == name) {
+            Some((_, v)) => named_context(v, self.p.pull),
+            None => load_image(name, self.p.pull),
+        }
+        .inspect(|b| {
+            let mut all = self.p.cache.materials.borrow_mut();
+            if name != "scratch" && all.iter().all(|(n, _)| n != name) {
+                all.push((name.to_string(), b.key.clone()));
+            }
+        })
+    }
+
+    fn run(&self, e: &mut Stage, rest: &str, parent: &str) -> Result<(), String> {
+        let p = self.p;
+        let mut text = rest;
+        let mut mounts = Vec::new();
+        let mut flags = p.run_flags.clone();
+        while let Some(f) = text.strip_prefix("--") {
+            let (flag, after) = f.split_once(char::is_whitespace).unwrap_or((f, ""));
+            match flag.split_once('=') {
+                Some(("mount", v)) => {
+                    let v = expand_with(v, &e.args, true)?;
+                    mounts.push(mounts::Mount::parse(&v)?);
+                }
+                Some(("network", "none")) => flags.push("--network=none".into()),
+                Some(("network", "default" | "host")) => {}
+                Some(("security", "sandbox")) => {}
+                Some(("security", "insecure")) => {
+                    if !p.allow.iter().any(|a| a == "security.insecure") {
+                        return Err(
+                            "RUN --security=insecure needs the security.insecure entitlement"
+                                .into(),
+                        );
+                    }
+                    flags.push("--privileged".into());
+                }
+                Some(("device", v)) => {
+                    let mut parts = v.split(',');
+                    let device = parts.next().unwrap_or_default();
+                    let required = parts.any(|x| x == "required" || x == "required=true");
+                    if !build_device(device, required, &p.allow, &mut flags)? {
+                        return Err("RUN --device needs the device entitlement".into());
+                    }
+                }
+                _ => return Err(format!("unknown flag: --{flag}")),
+            }
+            text = after.trim_start();
+        }
+        let (first, docs) = heredocs(text);
+        let args = if let (true, [d]) = (first.trim().starts_with("<<"), docs.as_slice()) {
+            // `RUN <<EOF`: the body is the script.
+            let mut a = e.shell.clone();
+            a.push(d.body.clone());
+            a
+        } else if text.starts_with('[') {
+            command(text, &e.shell)
+        } else {
+            let mut a = e.shell.clone();
+            a.push(text.to_string());
+            a
+        };
+        let before = e.nodes.clone();
+        let mut mounted = mounts::Mounted::default();
+        let workdir = if e.cfg.workdir.is_empty() {
+            "/".to_string()
+        } else {
+            e.cfg.workdir.clone()
+        };
+        for m in &mounts {
+            mounted.add(&mut e.nodes, m, &workdir, p, &mut |from, source| {
+                self.source(from, source)
+            })?;
+        }
+        // The command, its environment and what is mounted on it. Secrets and cache folders are
+        // left out, as in Docker: a new value does not run it again.
+        let seen: Vec<_> = crate::build_cache::diff(&before, &e.nodes)
+            .into_iter()
+            .filter(|n| {
+                !mounted.unkeyed.iter().any(|t| {
+                    n.path == *t || n.path.strip_prefix(t).is_some_and(|r| r.starts_with('/'))
+                })
+            })
+            .collect();
+        let key = crate::build_cache::key(&[
+            parent,
+            rest,
+            &format!("{args:?} {:?} {:?} {flags:?}", e.args, e.cfg.env),
+            &format!("{} {}", e.cfg.user, e.cfg.workdir),
+            &crate::build_cache::digest(&seen),
+        ]);
+        let fresh = p.fresh(e);
+        let cached = (!fresh)
+            .then(|| crate::build_cache::get(&key))
+            .flatten()
+            .and_then(|layer| crate::tar::read(&layer).ok().map(|items| (items, layer)));
+        let layer = if let Some((items, layer)) = cached {
+            crate::progress::cached();
+            if !p.quiet && !crate::progress::enabled() {
+                eprintln!("[loader] CACHED RUN {rest}");
+            }
+            e.nodes = before.clone();
+            image::apply_layer(&items, &mut e.nodes)?;
+            layer
+        } else {
+            // The proxies given to the build reach the command without being declared.
+            let mut env: Vec<(String, String)> = p
+                .args
+                .iter()
+                .filter(|(k, _)| PROXIES.iter().any(|x| x.eq_ignore_ascii_case(k)))
+                .cloned()
+                .collect();
+            env.extend(mounted.env.iter().cloned());
+            if let Some((guest, _)) = mounted.forward.first()
+                && !e.cfg.env.iter().any(|(k, _)| k == "SSH_AUTH_SOCK")
+            {
+                let path = guest.split('\t').next().unwrap_or_default();
+                env.push(("SSH_AUTH_SOCK".to_string(), path.to_string()));
+            }
+            run(e, args, &flags, &env, &mounted.forward, &[])?;
+            mounted.save_caches(&e.nodes);
+            mounted.remove(&mut e.nodes, &before);
+            let layer = crate::build_cache::layer(&crate::build_cache::diff(&before, &e.nodes));
+            if let Err(er) = crate::build_cache::put(&key, &layer) {
+                eprintln!("[loader] warning: build cache: {er}");
+            }
+            layer
+        };
+        // What it left decides whether the next steps can be reused.
+        e.key = crate::build_cache::key(&[&key, &crate::sha256::hex(&layer)]);
+        e.made = crate::build_cache::created(&key);
+        p.cache.used.borrow_mut().push(key);
+        Ok(())
+    }
+
+    fn copy(&self, e: &mut Stage, inst: &str, rest: &str) -> Result<(), String> {
+        let p = self.p;
+        let (first, docs) = heredocs(rest);
+        let ex = expand_with(&first, &e.args, true)?;
+        let mut words = split_words(&ex);
+        let (mut from, mut owner, mut chmod, mut checksum) = (None, None, None, None);
+        let mut exclude: Vec<String> = Vec::new();
+        let (mut parents, mut keep_git, mut unpack) = (false, false, None);
+        let mut flag_error = None;
+        words.retain(|x| {
+            let Some(flag) = x.strip_prefix("--") else {
+                return true;
+            };
+            if flag.is_empty() {
+                return true;
+            }
+            let (k, v) = flag.split_once('=').unwrap_or((flag, "true"));
+            match k {
+                "parents" => parents = v != "false",
+                "from" => from = Some(v.to_string()),
+                "chown" => owner = Some(v.to_string()),
+                "chmod" => chmod = Some(v.to_string()),
+                "checksum" => checksum = Some(v.to_string()),
+                "keep-git-dir" => keep_git = v != "false",
+                "unpack" => unpack = Some(v != "false"),
+                "exclude" => exclude.push(v.trim_matches('/').to_string()),
+                // A layer of its own either way: nothing else to do.
+                "link" => {}
+                _ => flag_error = Some(format!("unknown flag: {x}")),
+            }
+            false
+        });
+        if let Some(er) = flag_error {
+            return Err(er);
+        }
+        if let Some(m) = &chmod {
+            chmod_of(m, 0)?;
+        }
+        let start = e.nodes.clone();
+        let ign = {
+            let mut v = self.ignore.0.clone();
+            for x in exclude {
+                v.push((false, format!("**/{x}")));
+                v.push((false, x));
+            }
+            Ignore(v)
+        };
+        if words.len() < 2 {
+            return Err("missing source and destination".into());
+        }
+        let dest_txt = words.pop().expect("has a destination");
+        let owner = owner.map(|d| resolve_owner(&e.nodes, &d)).transpose()?;
+        let base = if e.cfg.workdir.is_empty() {
+            "/"
+        } else {
+            &e.cfg.workdir
+        };
+        let dest = if dest_txt.starts_with('/') {
+            normalize(&dest_txt)
+        } else {
+            normalize(&format!("{base}/{dest_txt}"))
+        };
+        let dest_dir = dest_txt.ends_with('/')
+            || dest_txt == "."
+            || e.nodes
+                .get(&dest)
+                .is_some_and(|n| n.mode & S_IFMT == S_IFDIR)
+            || words.len() > 1
+            || words.iter().any(|s| s.contains(['*', '?']));
+        let below = |name: &str| format!("{}/{name}", dest.trim_end_matches('/'));
+        if !docs.is_empty() {
+            for s in words.iter().filter(|w| w.starts_with("<<")) {
+                let key = s
+                    .trim_start_matches('<')
+                    .trim_start_matches('-')
+                    .trim_matches(['"', '\'']);
+                let d = docs
+                    .iter()
+                    .find(|d| d.name == key)
+                    .ok_or_else(|| format!("{s}: here-document not found"))?;
+                let text = if d.quoted {
+                    d.body.clone()
+                } else {
+                    expand_with(&d.body, &e.args, false)?
+                };
+                let target = if dest_dir {
+                    below(&d.name)
+                } else {
+                    dest.clone()
+                };
+                let (u, g) = owner.unwrap_or((0, 0));
+                put(
+                    &mut e.nodes,
+                    &target,
+                    S_IFREG | 0o644,
+                    u,
+                    g,
+                    text.into_bytes().into(),
+                );
+            }
+            words.retain(|w| !w.starts_with("<<"));
+        }
+        if let Some(reference) = from {
+            let source = self.tree(&reference)?;
+            for s in &words {
+                let (s, skip) = parents_split(s);
+                let hits = if s.contains(['*', '?']) {
+                    let pattern = normalize(&s);
+                    source
+                        .keys()
+                        .filter(|c| glob_match_text(&pattern, c))
+                        .cloned()
+                        .collect()
+                } else {
+                    vec![s.clone()]
+                };
+                if hits.is_empty() {
+                    return Err(format!("{s}: not found"));
+                }
+                for s in hits {
+                    // The content of a folder goes into the destination; a file keeps its name.
+                    let is_folder = source
+                        .get(&normalize(&s))
+                        .is_none_or(|n| n.mode & S_IFMT == S_IFDIR);
+                    let target = if parents {
+                        below(&parents_tail(&s, skip))
+                    } else if dest_dir && !is_folder {
+                        below(s.rsplit('/').next().unwrap_or(&s))
+                    } else {
+                        dest.clone()
+                    };
+                    copy_of_nodes(&mut e.nodes, &source, &s, &target, owner)?;
+                }
+            }
+        } else {
+            for s in &words {
+                if inst == "ADD" && (crate::builder::is_git(s) || s.starts_with("http")) {
+                    let (u, g) = owner.unwrap_or((0, 0));
+                    if crate::builder::is_git(s) {
+                        let git = crate::builder::GitSource::parse(s)
+                            .keep(keep_git)
+                            .check(checksum.as_deref());
+                        let token = p.secrets.iter().find(|(k, _)| k == "GIT_AUTH_TOKEN");
+                        let (dir, scratch) = git.fetch(token.map(|t| t.1.as_path()))?;
+                        let copied =
+                            host_copy(&mut e.nodes, &dir, "", &dest, (u, g), &Ignore(Vec::new()));
+                        let _ = std::fs::remove_dir_all(scratch);
+                        copied?;
+                        continue;
+                    }
+                    let data = crate::registry::fetch(s)?;
+                    if let Some(want) = &checksum {
+                        let got = format!("sha256:{}", crate::sha256::hex(&data));
+                        if *want != got {
+                            return Err(format!("digest mismatch {got}: {want}"));
+                        }
+                    }
+                    let name = s
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or(s)
+                        .rsplit('/')
+                        .next()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or("index.html");
+                    let target = if dest_dir { below(name) } else { dest.clone() };
+                    // A download is only unpacked when asked to.
+                    if unpack == Some(true) && is_tar(&data) {
+                        extract_tar(&mut e.nodes, &data, &dest)?;
+                    } else {
+                        put(&mut e.nodes, &target, S_IFREG | 0o600, u, g, data.into());
+                    }
                     continue;
                 }
-                globals
-                    .entry(k.to_string())
-                    .or_insert_with(|| d.to_string());
-                if w.contains('=') && !p.args.iter().any(|(a, _)| a == k) {
-                    globals.insert(k.to_string(), d.to_string());
+                let (clean, skip) = parents_split(s);
+                let hits = list_with_glob(p.context, &clean);
+                let missing = |path: &str| {
+                    format!(
+                        "failed to compute cache key: \"/{}\": not found",
+                        normalize(path).trim_start_matches('/')
+                    )
+                };
+                if hits.is_empty() {
+                    return Err(missing(&clean));
+                }
+                for rel in hits {
+                    let rel = normalize(&rel)[1..].to_string();
+                    if !rel.is_empty() && ign.is_ignored(&rel) {
+                        return Err(format!("{rel}: excluded by .dockerignore"));
+                    }
+                    let origin: PathBuf = p.context.join(&rel);
+                    if origin.symlink_metadata().is_err() {
+                        return Err(missing(&rel));
+                    }
+                    let name = rel.rsplit('/').next().unwrap_or(&rel);
+                    let is_folder = origin.is_dir();
+                    let target = if parents {
+                        below(&parents_tail(&rel, skip))
+                    } else if dest_dir && !is_folder {
+                        below(name)
+                    } else {
+                        dest.clone()
+                    };
+                    // A local archive is unpacked by `ADD`, whatever it is called.
+                    if inst == "ADD" && !is_folder && unpack != Some(false) {
+                        let data = std::fs::read(&origin).map_err(|er| er.to_string())?;
+                        if is_tar(&data) {
+                            extract_tar(&mut e.nodes, &data, &dest)?;
+                            continue;
+                        }
+                    }
+                    host_copy(
+                        &mut e.nodes,
+                        &origin,
+                        &rel,
+                        &target,
+                        owner.unwrap_or((0, 0)),
+                        &ign,
+                    )?;
                 }
             }
-            continue;
         }
-        if inst == "FROM" {
-            if let Some(s) = current.take() {
-                let target_ok = p
-                    .target
-                    .as_deref()
-                    .is_some_and(|a| s.name.as_deref() == Some(a));
-                stages.push(s);
-                if target_ok {
-                    stopped = true;
-                    break;
+        if let Some(mode) = chmod {
+            for (c, n) in e.nodes.iter_mut() {
+                let changed = start
+                    .get(c)
+                    .is_none_or(|o| o.data != n.data || o.mode != n.mode);
+                if changed {
+                    n.mode = (n.mode & S_IFMT) | chmod_of(&mode, n.mode)?;
                 }
             }
-            let ex = expand(rest, &globals);
-            let mut words = split_words(&ex);
-            words.retain(|x| !x.starts_with("--platform"));
-            let (base, name_state) = match words.as_slice() {
-                [b] => (b.clone(), None),
-                [b, a, n] if a.eq_ignore_ascii_case("as") => (b.clone(), Some(n.clone())),
-                _ => return Err(ctx("invalid FROM".into())),
-            };
-            let (nodes, cfg, key) = if base == "scratch" {
-                (Nodes::new(), Config::default(), "scratch".to_string())
-            } else if let Some(n) = found(&stages, &None, &base) {
-                let of = base.parse::<usize>().ok();
-                let s = stages
-                    .iter()
-                    .enumerate()
-                    .find(|(i, s)| of == Some(*i) || s.name.as_deref() == Some(&base))
-                    .map(|(_, s)| s);
-                let c = s.map(|s| s.cfg.clone()).unwrap_or_default();
-                (n, c, s.map(|s| s.key.clone()).unwrap_or_default())
-            } else if let Some((_, v)) = p.contexts.iter().find(|(k, _)| *k == base) {
-                named_context(v, p.pull).map_err(&ctx)?
-            } else {
-                load_image(&base, p.pull).map_err(&ctx)?
-            };
-            let mut args = globals.clone();
-            for (k, v) in &cfg.env {
-                args.insert(k.clone(), v.clone());
-            }
-            current = Some(Stage {
-                name: name_state,
-                nodes,
-                cfg,
-                shell: vec!["/bin/sh".into(), "-c".into()],
-                args,
-                key,
-            });
-            // What the base image asked to run when something is built on it (ONBUILD).
-            if let Some(s) = current.as_mut() {
-                let triggers = std::mem::take(&mut s.cfg.onbuild);
-                for t in triggers.iter().rev() {
-                    let (i, r) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
-                    queue.push_front((i.to_ascii_uppercase(), r.trim().to_string()));
-                }
-            }
-            continue;
         }
-        let Some(e) = current.as_mut() else {
-            return Err(ctx("the instruction comes before the first FROM".into()));
-        };
-        e.cfg.history.push(image::History {
-            created_by: format!("{inst} {rest}"),
-            empty_layer: !matches!(inst.as_str(), "RUN" | "COPY" | "ADD"),
-            ..image::History::default()
-        });
-        // Every instruction is part of what comes after it.
-        let parent = e.key.clone();
-        e.key = crate::build_cache::key(&[&parent, inst, rest]);
-        match inst.as_str() {
+        // By content, so that a changed file runs the steps after it again.
+        let copied = crate::build_cache::diff(&start, &e.nodes);
+        e.key = crate::build_cache::key(&[&e.key, &crate::build_cache::digest(&copied)]);
+        Ok(())
+    }
+
+    /// Every instruction but `FROM`.
+    fn instruction(
+        &self,
+        e: &mut Stage,
+        inst: &str,
+        rest: &str,
+        parent: &str,
+    ) -> Result<(), String> {
+        let expand = |s: &str, vars: &BTreeMap<String, String>| expand_with(s, vars, true);
+        match inst {
             "ARG" => {
                 for w in split_words(rest) {
                     let (k, d) = w.split_once('=').unwrap_or((&w, ""));
-                    let k = k.to_string();
-                    let v = globals
-                        .get(&k)
-                        .cloned()
-                        .unwrap_or_else(|| expand(d, &e.args));
-                    e.args.insert(k, v);
+                    let value = match self.p.args.iter().find(|(a, _)| a == k) {
+                        Some((_, v)) => Some(v.clone()),
+                        None if w.contains('=') => Some(expand(d, &e.args)?),
+                        None => self.globals.get(k).cloned(),
+                    };
+                    if let Some(value) = value
+                        && !e.cfg.env.iter().any(|(c, _)| c == k)
+                    {
+                        e.args.insert(k.to_string(), value);
+                    }
                 }
             }
             "ENV" => {
-                let ex = expand(rest, &e.args);
+                let ex = expand(rest, &e.args)?;
                 let pairs: Vec<(String, String)> = if ex.contains('=')
                     && !ex
                         .split_whitespace()
@@ -924,7 +1711,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 } else {
                     let (k, v) = ex
                         .split_once(char::is_whitespace)
-                        .ok_or_else(|| ctx("ENV without a value".into()))?;
+                        .ok_or("ENV without a value")?;
                     vec![(k.to_string(), v.trim().to_string())]
                 };
                 for (k, v) in pairs {
@@ -934,7 +1721,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 }
             }
             "WORKDIR" => {
-                let d = expand(rest, &e.args);
+                let d = expand(rest, &e.args)?;
                 let abs = if d.starts_with('/') {
                     normalize(&d)
                 } else {
@@ -950,7 +1737,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 dirs_until(&mut e.nodes, &abs);
                 e.cfg.workdir = abs;
             }
-            "USER" => e.cfg.user = expand(rest, &e.args),
+            "USER" => e.cfg.user = expand(rest, &e.args)?,
             "CMD" => e.cfg.cmd = command(rest, &e.shell),
             "ENTRYPOINT" => {
                 e.cfg.entrypoint = command(rest, &e.shell);
@@ -961,390 +1748,20 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                     e.shell = v;
                 }
             }
-            "RUN" => {
-                let mut text = rest.as_str();
-                let mut mounts: Vec<String> = Vec::new();
-                let mut flags = p.run_flags.clone();
-                while let Some(f) = text.strip_prefix("--") {
-                    let (flag, after) = f.split_once(char::is_whitespace).unwrap_or((f, ""));
-                    match flag.split_once('=') {
-                        Some(("mount", v)) => mounts.push(v.to_string()),
-                        Some(("network", v)) => {
-                            if v == "none" {
-                                flags.push("--network=none".into());
-                            }
-                        }
-                        Some(("security", _)) => {}
-                        _ => return Err(ctx(format!("RUN: unknown flag: --{flag}"))),
-                    }
-                    text = after.trim_start();
-                }
-                let (first, docs) = heredocs(text);
-                let args = if let (true, [d]) = (first.trim().starts_with("<<"), docs.as_slice()) {
-                    // `RUN <<EOF`: the body is the script.
-                    let mut a = e.shell.clone();
-                    a.push(d.body.clone());
-                    a
-                } else if text.starts_with('[') {
-                    command(text, &e.shell)
-                } else {
-                    let mut a = e.shell.clone();
-                    a.push(text.to_string());
-                    a
-                };
-                let before = e.nodes.clone();
-                let mut targets: Vec<String> = Vec::new();
-                for m in &mounts {
-                    let mut kind = "bind".to_string();
-                    let (mut id, mut target, mut source, mut required) =
-                        (String::new(), String::new(), String::new(), false);
-                    for kv in m.split(',') {
-                        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-                        match k {
-                            "type" => kind = v.to_string(),
-                            "id" => id = v.to_string(),
-                            "target" | "dst" | "destination" => target = v.to_string(),
-                            "source" | "src" | "from" => source = v.to_string(),
-                            "required" => required = v != "false",
-                            _ => {}
-                        }
-                    }
-                    match kind.as_str() {
-                        "secret" => {
-                            if target.is_empty() {
-                                target = format!("/run/secrets/{id}");
-                            }
-                            let target = normalize(&target);
-                            match p.secrets.iter().find(|(k, _)| *k == id) {
-                                Some((_, f)) => {
-                                    let data = std::fs::read(f)
-                                        .map_err(|er| ctx(format!("{}: {er}", f.display())))?;
-                                    put(&mut e.nodes, &target, S_IFREG | 0o400, 0, 0, data.into());
-                                    targets.push(target);
-                                }
-                                None if required => {
-                                    return Err(ctx(format!("secret {id} not found")));
-                                }
-                                None => {}
-                            }
-                        }
-                        "cache" | "tmpfs" => {
-                            let target = normalize(&target);
-                            dirs_until(&mut e.nodes, &target);
-                            targets.push(target);
-                        }
-                        "bind" => {
-                            let target = normalize(&target);
-                            let src = p.context.join(source.trim_start_matches('/'));
-                            host_copy(&mut e.nodes, &src, "", &target, (0, 0), &Ignore(Vec::new()))
-                                .map_err(&ctx)?;
-                            targets.push(target);
-                        }
-                        "ssh" => {
-                            eprintln!("[loader] RUN --mount=type=ssh: no ssh agent here, ignored")
-                        }
-                        other => return Err(ctx(format!("unknown mount type: {other}"))),
-                    }
-                }
-                // The command, its environment and what is mounted on it. Secrets are left out,
-                // as in Docker: a new value does not run it again.
-                let mounted: Vec<_> = crate::build_cache::diff(&before, &e.nodes)
-                    .into_iter()
-                    .filter(|n| !n.path.starts_with("/run/secrets/"))
-                    .collect();
-                let key = crate::build_cache::key(&[
-                    &parent,
-                    rest,
-                    &format!("{args:?} {:?} {:?} {flags:?}", e.args, e.cfg.env),
-                    &format!("{} {}", e.cfg.user, e.cfg.workdir),
-                    &crate::build_cache::digest(&mounted),
-                ]);
-                let fresh = p.cache.off
-                    || e.name
-                        .as_ref()
-                        .is_some_and(|n| p.cache.off_stages.contains(n));
-                let cached = (!fresh)
-                    .then(|| crate::build_cache::get(&key, &p.cache.from))
-                    .flatten()
-                    .and_then(|layer| crate::tar::read(&layer).ok().map(|items| (items, layer)));
-                let layer = if let Some((items, layer)) = cached {
-                    if !p.quiet {
-                        eprintln!("[loader] CACHED RUN {rest}");
-                    }
-                    e.nodes = before.clone();
-                    image::apply_layer(&items, &mut e.nodes).map_err(&ctx)?;
-                    Ok(layer)
-                } else {
-                    run(e, args, &flags).map_err(&ctx).map(|()| Vec::new())
-                };
-                for t in &targets {
-                    let sub = format!("{t}/");
-                    e.nodes.retain(|c, _| c != t && !c.starts_with(&sub));
-                    for (c, n) in &before {
-                        if c == t || c.starts_with(&sub) {
-                            e.nodes.insert(c.clone(), n.clone());
-                        }
-                    }
-                }
-                let mut layer = layer?;
-                if layer.is_empty() {
-                    layer = crate::build_cache::layer(&crate::build_cache::diff(&before, &e.nodes));
-                    if let Err(er) = crate::build_cache::put(&key, &layer) {
-                        eprintln!("[loader] warning: build cache: {er}");
-                    }
-                }
-                // What it left decides whether the next steps can be reused.
-                e.key = crate::build_cache::key(&[&key, &crate::sha256::hex(&layer)]);
-                p.cache.used.borrow_mut().push(key);
-            }
-            "COPY" | "ADD" => {
-                let (first, docs) = heredocs(rest);
-                let ex = expand(&first, &e.args);
-                let mut words = split_words(&ex);
-                let (mut from, mut owner, mut chmod) = (None, None, None);
-                let mut exclude: Vec<String> = Vec::new();
-                let mut parents = false;
-                let mut flag_error = None;
-                words.retain(|x| {
-                    if x == "--parents" || x == "--parents=true" {
-                        parents = true;
-                        false
-                    } else if let Some(v) = x.strip_prefix("--from=") {
-                        from = Some(v.to_string());
-                        false
-                    } else if let Some(v) = x.strip_prefix("--chown=") {
-                        owner = Some(v.to_string());
-                        false
-                    } else if let Some(v) = x.strip_prefix("--chmod=") {
-                        match u32::from_str_radix(v, 8) {
-                            Ok(m) => chmod = Some(m & 0o7777),
-                            Err(_) => flag_error = Some(format!("invalid --chmod: {v}")),
-                        }
-                        false
-                    } else if let Some(v) = x.strip_prefix("--exclude=") {
-                        exclude.push(v.trim_matches('/').to_string());
-                        false
-                    } else if x == "--link"
-                        || x.starts_with("--link=")
-                        || x.starts_with("--checksum=")
-                        || x == "--keep-git-dir"
-                        || x.starts_with("--keep-git-dir=")
-                    {
-                        false
-                    } else if x.starts_with("--") && x.len() > 2 {
-                        flag_error = Some(format!("unknown flag: {x}"));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if let Some(er) = flag_error {
-                    return Err(ctx(er));
-                }
-                let start = e.nodes.clone();
-                let before = chmod.map(|_| e.nodes.clone());
-                let ign = {
-                    let mut v = ign.0.clone();
-                    for x in exclude {
-                        v.push((false, format!("**/{x}")));
-                        v.push((false, x));
-                    }
-                    Ignore(v)
-                };
-                if words.len() < 2 {
-                    return Err(ctx("missing source and destination".into()));
-                }
-                let dest_txt = words.pop().expect("has a destination");
-                let owner = owner
-                    .map(|d| resolve_owner(&e.nodes, &d))
-                    .transpose()
-                    .map_err(&ctx)?;
-                let base = if e.cfg.workdir.is_empty() {
-                    "/"
-                } else {
-                    &e.cfg.workdir
-                };
-                let dest = if dest_txt.starts_with('/') {
-                    normalize(&dest_txt)
-                } else {
-                    normalize(&format!("{base}/{dest_txt}"))
-                };
-                let dest_dir = dest_txt.ends_with('/')
-                    || e.nodes
-                        .get(&dest)
-                        .is_some_and(|n| n.mode & S_IFMT == S_IFDIR)
-                    || words.len() > 1
-                    || words.iter().any(|s| s.contains(['*', '?']));
-                if !docs.is_empty() {
-                    let sources: Vec<String> = words
-                        .iter()
-                        .filter(|w| w.starts_with("<<"))
-                        .cloned()
-                        .collect();
-                    for s in &sources {
-                        let key = s
-                            .trim_start_matches('<')
-                            .trim_start_matches('-')
-                            .trim_matches(['"', '\'']);
-                        let Some(d) = docs.iter().find(|d| d.name == key) else {
-                            return Err(ctx(format!("{s}: here-document not found")));
-                        };
-                        let text = if d.quoted {
-                            d.body.clone()
-                        } else {
-                            expand(&d.body, &e.args)
-                        };
-                        let target = if dest_dir {
-                            format!("{}/{}", dest.trim_end_matches('/'), d.name)
-                        } else {
-                            dest.clone()
-                        };
-                        let (u, g) = owner.unwrap_or((0, 0));
-                        put(
-                            &mut e.nodes,
-                            &target,
-                            S_IFREG | 0o644,
-                            u,
-                            g,
-                            text.into_bytes().into(),
-                        );
-                    }
-                    words.retain(|w| !w.starts_with("<<"));
-                }
-                if let Some(ref_) = from {
-                    let source = match found(&stages, &current_clone_nodes(e), &ref_) {
-                        Some(n) => n,
-                        None => match p.contexts.iter().find(|(k, _)| *k == ref_) {
-                            Some((_, v)) => named_context(v, p.pull).map_err(&ctx)?.0,
-                            None => load_image(&ref_, p.pull).map_err(&ctx)?.0,
-                        },
-                    };
-                    for s in &words {
-                        let (s, skip) = parents_split(s);
-                        let s = &s;
-                        let name = if parents {
-                            parents_tail(s, skip)
-                        } else {
-                            s.rsplit('/').next().unwrap_or(s).to_string()
-                        };
-                        let target = if dest_dir || parents {
-                            format!("{}/{name}", dest.trim_end_matches('/'))
-                        } else {
-                            dest.clone()
-                        };
-                        copy_of_nodes(&mut e.nodes, &source, s, &target, owner).map_err(&ctx)?;
-                    }
-                } else {
-                    for s in &words {
-                        if inst == "ADD" && (s.starts_with("http://") || s.starts_with("https://"))
-                        {
-                            let (u, g) = owner.unwrap_or((0, 0));
-                            if s.contains(".git") {
-                                let (dir, scratch) =
-                                    crate::builder::context_dir(s).map_err(&ctx)?;
-                                let r = host_copy(
-                                    &mut e.nodes,
-                                    &dir,
-                                    "",
-                                    &dest,
-                                    (u, g),
-                                    &Ignore(vec![(false, ".git".to_string())]),
-                                );
-                                if let Some(d) = scratch {
-                                    let _ = std::fs::remove_dir_all(d);
-                                }
-                                r.map_err(&ctx)?;
-                                continue;
-                            }
-                            let data = crate::registry::fetch(s).map_err(&ctx)?;
-                            let name = s
-                                .split(['?', '#'])
-                                .next()
-                                .unwrap_or(s)
-                                .rsplit('/')
-                                .next()
-                                .filter(|n| !n.is_empty())
-                                .unwrap_or("index.html");
-                            let target = if dest_dir {
-                                format!("{}/{name}", dest.trim_end_matches('/'))
-                            } else {
-                                dest.clone()
-                            };
-                            put(&mut e.nodes, &target, S_IFREG | 0o600, u, g, data.into());
-                            continue;
-                        }
-                        let (clean, skip) = parents_split(s);
-                        let hits = list_with_glob(p.context, &clean);
-                        if hits.is_empty() {
-                            return Err(ctx(format!("{s}: does not exist in the context")));
-                        }
-                        for rel in hits {
-                            if ign.is_ignored(&rel) {
-                                return Err(ctx(format!("{rel}: ignored by .dockerignore")));
-                            }
-                            let origin: PathBuf = p.context.join(&rel);
-                            let name = rel.rsplit('/').next().unwrap_or(&rel);
-                            let is_folder = origin.is_dir();
-                            let target = if parents {
-                                format!(
-                                    "{}/{}",
-                                    dest.trim_end_matches('/'),
-                                    parents_tail(&rel, skip)
-                                )
-                            } else if dest_dir && !is_folder {
-                                format!("{}/{name}", dest.trim_end_matches('/'))
-                            } else {
-                                dest.clone()
-                            };
-                            let tar_local = inst == "ADD"
-                                && !is_folder
-                                && [".tar", ".tar.gz", ".tgz"]
-                                    .iter()
-                                    .any(|x| name.ends_with(x));
-                            if tar_local {
-                                let data =
-                                    std::fs::read(&origin).map_err(|er| ctx(er.to_string()))?;
-                                extract_tar(&mut e.nodes, &data, &dest).map_err(&ctx)?;
-                            } else {
-                                host_copy(
-                                    &mut e.nodes,
-                                    &origin,
-                                    &rel,
-                                    &target,
-                                    owner.unwrap_or((0, 0)),
-                                    &ign,
-                                )
-                                .map_err(&ctx)?;
-                            }
-                        }
-                    }
-                }
-                if let (Some(m), Some(prev)) = (chmod, before) {
-                    for (c, n) in e.nodes.iter_mut() {
-                        let changed = prev
-                            .get(c)
-                            .is_none_or(|o| o.data != n.data || o.mode != n.mode);
-                        if changed {
-                            n.mode = (n.mode & S_IFMT) | m;
-                        }
-                    }
-                }
-                // By content, so that a changed file runs the steps after it again.
-                let copied = crate::build_cache::diff(&start, &e.nodes);
-                e.key = crate::build_cache::key(&[&e.key, &crate::build_cache::digest(&copied)]);
-            }
-            // Metadata that only describes the image to whoever runs it: accepted, no effect here.
+            "RUN" => self.run(e, rest, parent)?,
+            "COPY" | "ADD" => self.copy(e, inst, rest)?,
+            // Metadata that only describes the image to whoever runs it.
             "HEALTHCHECK" => {
-                e.cfg.health = healthcheck(&expand(rest, &e.args), &e.shell).map_err(&ctx)?
+                e.cfg.health = healthcheck(&expand(rest, &e.args)?, &e.shell)?;
             }
             "EXPOSE" => {
-                for w in split_words(&expand(rest, &e.args)) {
+                for w in split_words(&expand(rest, &e.args)?) {
                     let (port, proto) = w.split_once('/').unwrap_or((&w, "tcp"));
                     let ok = !port.is_empty()
                         && port.split('-').all(|n| n.parse::<u16>().is_ok())
                         && ["tcp", "udp", "sctp"].contains(&proto);
                     if !ok {
-                        return Err(ctx(format!("invalid EXPOSE: {w}")));
+                        return Err(format!("invalid EXPOSE: {w}"));
                     }
                     let entry = format!("{port}/{proto}");
                     if !e.cfg.exposed.contains(&entry) {
@@ -1353,7 +1770,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 }
             }
             "LABEL" => {
-                let ex = expand(rest, &e.args);
+                let ex = expand(rest, &e.args)?;
                 let words = split_words(&ex);
                 let pairs: Vec<(String, String)> = if words.iter().all(|w| w.contains('=')) {
                     words
@@ -1367,7 +1784,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                     // Old form: `LABEL key value with spaces`.
                     let (k, v) = ex
                         .split_once(char::is_whitespace)
-                        .ok_or_else(|| ctx("LABEL without a value".into()))?;
+                        .ok_or("LABEL without a value")?;
                     vec![(k.to_string(), v.trim().to_string())]
                 };
                 for (k, v) in pairs {
@@ -1376,7 +1793,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 }
             }
             "VOLUME" => {
-                let ex = expand(rest, &e.args);
+                let ex = expand(rest, &e.args)?;
                 let list =
                     serde_json::from_str::<Vec<String>>(&ex).unwrap_or_else(|_| split_words(&ex));
                 for v in list {
@@ -1392,47 +1809,361 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 }
             }
             "STOPSIGNAL" => {
-                let s = expand(rest, &e.args);
-                crate::compose::signal_number(&s).map_err(&ctx)?;
+                let s = expand(rest, &e.args)?;
+                crate::compose::signal_number(&s)?;
                 e.cfg.stop_signal = s;
             }
-            "MAINTAINER" => e.cfg.author = expand(rest, &e.args),
+            "MAINTAINER" => e.cfg.author = expand(rest, &e.args)?,
             "ONBUILD" => {
                 let (i, _) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                 if matches!(
                     i.to_ascii_uppercase().as_str(),
                     "FROM" | "ONBUILD" | "MAINTAINER"
                 ) {
-                    return Err(ctx(format!("ONBUILD {i} is not allowed")));
+                    return Err(format!("ONBUILD {i} is not allowed"));
                 }
-                e.cfg.onbuild.push(rest.clone());
+                e.cfg.onbuild.push(rest.to_string());
             }
-            other => return Err(ctx(format!("unknown instruction: {other}"))),
+            other => return Err(format!("unknown instruction: {other}")),
+        }
+        Ok(())
+    }
+}
+
+/// Whether `ADD` unpacks this: a tar archive, compressed or not.
+fn is_tar(data: &[u8]) -> bool {
+    image::decompress(data)
+        .is_ok_and(|raw| raw.len() >= 512 && crate::tar::read(&raw).is_ok_and(|e| !e.is_empty()))
+}
+
+/// `--chmod`: octal (`755`) or symbolic (`u+x,go=r`) over the mode the entry has.
+fn chmod_of(text: &str, mode: u32) -> Result<u32, String> {
+    let invalid = || format!("invalid chmod parameter: '{text}'");
+    if let Ok(m) = u32::from_str_radix(text, 8) {
+        return Ok(m & 0o7777);
+    }
+    let mut out = mode & 0o7777;
+    for clause in text.split(',') {
+        let at = clause.find(['+', '-', '=']).ok_or_else(invalid)?;
+        let (who, rest) = clause.split_at(at);
+        let mut mask = 0;
+        for w in who.chars() {
+            mask |= match w {
+                'u' => 0o4700,
+                'g' => 0o2070,
+                'o' => 0o1007,
+                'a' => 0o7777,
+                _ => return Err(invalid()),
+            };
+        }
+        if mask == 0 {
+            mask = 0o7777;
+        }
+        let mut bits = 0;
+        for p in rest[1..].chars() {
+            bits |= match p {
+                'r' => 0o444,
+                'w' => 0o222,
+                'x' => 0o111,
+                'X' if mode & S_IFMT == S_IFDIR || mode & 0o111 != 0 => 0o111,
+                'X' => 0,
+                's' => 0o6000,
+                't' => 0o1000,
+                _ => return Err(invalid()),
+            };
+        }
+        match &rest[..1] {
+            "+" => out |= bits & mask,
+            "-" => out &= !(bits & mask),
+            _ => out = (out & !mask) | (bits & mask),
         }
     }
-    let final_ = if stopped {
-        stages.pop()
-    } else {
-        current.or_else(|| stages.pop())
+    Ok(out)
+}
+
+/// A device of `RUN --device`, as BuildKit resolves it: the flags of the CDI devices the
+/// request names. A GPU no spec names is the one `--gpus` gives; any other device nobody has
+/// is left out unless required. False: using it needs the `device` entitlement.
+pub fn build_device(
+    request: &str,
+    required: bool,
+    allow: &[String],
+    flags: &mut Vec<String>,
+) -> Result<bool, String> {
+    let allowed = allow.iter().any(|a| a == "device");
+    let found = crate::cdi::matching(crate::cdi::devices(), request);
+    if found.is_empty() {
+        if request.starts_with("nvidia.com/gpu") {
+            flags.push("--gpus=all".into());
+            return Ok(allowed);
+        }
+        return match required {
+            true => Err(format!("unresolvable CDI devices {request}")),
+            false => Ok(true),
+        };
     }
-    .ok_or("the Dockerfile has no FROM")?;
-    if let Some(a) = &p.target
-        && !stopped
-        && final_.name.as_deref() != Some(a)
+    for device in found {
+        if !allowed && !device.auto_allow {
+            return Ok(false);
+        }
+        flags.push(format!("--device={}", device.name));
+    }
+    Ok(true)
+}
+
+/// The stage a build ends in, by name, and the text with that name: a frontend takes a number
+/// after `--mount`'s `from=` for an image, so a last stage without a name is given one.
+pub fn named_target(p: &Request) -> Result<(String, String), String> {
+    if let Some(t) = &p.target {
+        return Ok((t.clone(), p.text.to_string()));
+    }
+    let last = located(p.text)
+        .into_iter()
+        .rfind(|i| i.name == "FROM")
+        .ok_or("the Dockerfile has no FROM")?;
+    let words = split_words(&last.rest);
+    if let Some(at) = words.iter().position(|w| w.eq_ignore_ascii_case("as"))
+        && let Some(name) = words.get(at + 1)
     {
-        return Err(format!("--target {a}: no such stage"));
+        return Ok((name.clone(), p.text.to_string()));
     }
-    let nodes: Vec<Node> = final_.nodes.into_values().collect();
-    let mut cfg = final_.cfg;
+    let mut text = String::new();
+    for (n, line) in p.text.lines().enumerate() {
+        text.push_str(line);
+        if n + 1 == last.end {
+            text.push_str(" AS elfo-target");
+        }
+        text.push('\n');
+    }
+    Ok(("elfo-target".to_string(), text))
+}
+
+/// Records the steps whose layer is among `layers`, those of the image: what `inline` and
+/// `mode=min` caches carry. An `inline` one goes into the configuration.
+fn ship(p: &Request, layers: &[&[u8]], config: &mut image::Config) {
+    let in_image: Vec<String> = p
+        .cache
+        .used
+        .borrow()
+        .iter()
+        .filter(|k| {
+            crate::build_cache::get(k).is_some_and(|layer| layers.iter().any(|l| *l == &layer[..]))
+        })
+        .cloned()
+        .collect();
+    if p.cache.inline {
+        let entries: Vec<(String, Vec<u8>)> = in_image
+            .iter()
+            .filter_map(|k| Some((k.clone(), crate::build_cache::get(k)?)))
+            .collect();
+        config.inline_cache = crate::build_cache::remote::inline_field(&entries);
+    }
+    *p.cache.shipped.borrow_mut() = in_image;
+}
+
+impl Request<'_> {
+    /// Whether the steps of this stage are done again.
+    fn fresh(&self, e: &Stage) -> bool {
+        self.cache.off
+            || e.name
+                .as_ref()
+                .is_some_and(|n| self.cache.off_stages.contains(n))
+    }
+}
+
+/// Executes the Dockerfile and returns the target stage's image (tar).
+pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
+    match gateway::frontend_of(p.text, &p.args) {
+        Some(frontend) => gateway::build(p, &frontend, name),
+        None => stages(p, name),
+    }
+    .inspect_err(|e| crate::progress::done(Some(e)))
+}
+
+fn stages(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
+    let ins = instructions(p.text);
+    let mut globals: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in [
+        ("TARGETPLATFORM", "linux/amd64"),
+        ("TARGETOS", "linux"),
+        ("TARGETARCH", "amd64"),
+        ("TARGETVARIANT", ""),
+        ("BUILDPLATFORM", "linux/amd64"),
+        ("BUILDOS", "linux"),
+        ("BUILDARCH", "amd64"),
+        ("BUILDVARIANT", ""),
+    ] {
+        globals.insert(k.to_string(), v.to_string());
+    }
+    // `ARG` before the first `FROM`.
+    let given = |k: &str| p.args.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+    let first = ins
+        .iter()
+        .position(|(i, _)| i == "FROM")
+        .unwrap_or(ins.len());
+    for (inst, rest) in &ins[..first] {
+        if inst != "ARG" {
+            return Err(format!(
+                "{inst}: the instruction comes before the first FROM"
+            ));
+        }
+        for w in split_words(rest) {
+            let (k, d) = w.split_once('=').unwrap_or((&w, ""));
+            let value = match given(k) {
+                Some(v) => v,
+                None if w.contains('=') => expand_with(d, &globals, true)?,
+                None => continue,
+            };
+            globals.insert(k.to_string(), value);
+        }
+    }
+    let plan = Plan::of(&ins[first..], &globals, p.target.as_deref())?;
+    let mut b = Builder {
+        p,
+        globals,
+        plan,
+        stages: Vec::new(),
+        ignore: Ignore::read(p.context, p.ignore.as_deref()),
+    };
+    let mut current: Option<Stage> = None;
+    let mut queue: std::collections::VecDeque<(usize, String, String)> = ins[first..]
+        .iter()
+        .enumerate()
+        .map(|(n, (i, r))| (first + n + 1, i.clone(), r.clone()))
+        .collect();
+    let (mut stage, mut step, mut seen) = (0, 0, 0);
+    let lines = located(p.text);
+    while let Some((num, inst, rest)) = queue.pop_front() {
+        let context = |e: String| {
+            if let Some(i) = lines.get(num - 1) {
+                crate::progress::failed_at(None, p.text, i.start, i.end);
+            }
+            if e.starts_with("process \"") {
+                e
+            } else {
+                format!("Dockerfile, instruction {num} ({inst}): {e}")
+            }
+        };
+        if inst == "FROM" {
+            if let Some(s) = current.take() {
+                b.stages.push(Some(s));
+            }
+            stage = seen;
+            seen += 1;
+            step = 0;
+            if stage > b.plan.target {
+                break;
+            }
+            if !b.plan.needed[stage] {
+                // Nothing the target uses comes from this stage: skip it.
+                b.stages.push(None);
+                while queue.front().is_some_and(|(_, i, _)| i != "FROM") {
+                    queue.pop_front();
+                }
+                continue;
+            }
+        }
+        if is_step(&inst) {
+            step += 1;
+            crate::progress::start(&format!("{} {inst} {rest}", b.plan.label(stage, step)));
+        }
+        if inst == "FROM" {
+            let (base, stage_name) = from_of(&rest, &b.globals).map_err(context)?;
+            let base = b.base(&base).map_err(context)?;
+            let mut args = base.args.clone();
+            for (k, v) in &base.cfg.env {
+                args.insert(k.clone(), v.clone());
+            }
+            let mut s = Stage {
+                name: stage_name,
+                nodes: base.nodes,
+                cfg: base.cfg,
+                layers: base.layers,
+                shell: vec!["/bin/sh".into(), "-c".into()],
+                args,
+                key: base.key,
+                made: None,
+            };
+            // What the base says without a time is as old as the base.
+            for h in s.cfg.history.iter_mut().filter(|h| h.created.is_empty()) {
+                h.created = s.cfg.created.clone();
+            }
+            // What the base image asked to run when something is built on it (ONBUILD).
+            let triggers = std::mem::take(&mut s.cfg.onbuild);
+            for t in triggers.iter().rev() {
+                let (i, r) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+                queue.push_front((num, i.to_ascii_uppercase(), r.trim().to_string()));
+            }
+            current = Some(s);
+            continue;
+        }
+        let e = current.as_mut().expect("a stage after FROM");
+        // Every instruction is part of what comes after it.
+        let parent = e.key.clone();
+        e.key = crate::build_cache::key(&[&parent, &inst, &rest]);
+        let before = matches!(inst.as_str(), "RUN" | "COPY" | "ADD" | "WORKDIR" | "VOLUME")
+            .then(|| e.nodes.clone());
+        b.instruction(e, &inst, &rest, &parent).map_err(context)?;
+        // What it changed is a layer of its own.
+        let mut empty = true;
+        if let Some(before) = before {
+            let changed = crate::build_cache::diff(&before, &e.nodes);
+            let layer = image::layer_of(&changed);
+            // A `RUN` asked the cache before running; the others are cheap to do again, and
+            // the cache tells that they are what they were, and since when.
+            if inst != "RUN" {
+                let key = crate::build_cache::key(&["layer", &e.key]);
+                if !b.p.fresh(e) && crate::build_cache::get(&key).is_some_and(|old| old == layer) {
+                    crate::progress::cached();
+                    if !p.quiet && !crate::progress::enabled() {
+                        eprintln!("[loader] CACHED {inst} {rest}");
+                    }
+                } else if let Err(er) = crate::build_cache::put(&key, &layer) {
+                    eprintln!("[loader] warning: build cache: {er}");
+                }
+                e.made = crate::build_cache::created(&key);
+                p.cache.used.borrow_mut().push(key);
+            }
+            if !changed.is_empty() {
+                empty = false;
+                e.layers.push(std::rc::Rc::new(layer));
+            }
+        }
+        // Steps have the time of their layer; the rest, that of what is before them.
+        if let Some(at) = e.made.take() {
+            e.cfg.created = crate::engine::iso8601(at);
+        }
+        e.cfg.history.push(image::History {
+            created_by: format!("{inst} {rest}"),
+            empty_layer: empty,
+            created: e.cfg.created.clone(),
+            ..image::History::default()
+        });
+    }
+    crate::progress::done(None);
+    if let Some(s) = current.take() {
+        b.stages.push(Some(s));
+    }
+    let target = b.plan.target;
+    let last = b
+        .stages
+        .get_mut(target)
+        .and_then(Option::take)
+        .ok_or("the target stage was not built")?;
+    let mut cfg = last.cfg;
     for (k, v) in &p.labels {
         cfg.labels.retain(|(c, _)| c != k);
         cfg.labels.push((k.clone(), v.clone()));
     }
-    Ok(image::pack(&image::layer_of(&nodes), &cfg, name))
-}
-
-fn current_clone_nodes(e: &Stage) -> Option<Stage> {
-    Some(e.clone())
+    let layers: Vec<&[u8]> = last.layers.iter().map(|l| l.as_slice()).collect();
+    ship(p, &layers, &mut cfg);
+    // An image needs a layer, if only an empty one.
+    let mut layers = layers;
+    let nothing = image::layer_of(&[]);
+    if layers.is_empty() {
+        layers.push(&nothing);
+    }
+    Ok(image::pack_layers(&layers, &cfg, name))
 }
 
 #[cfg(test)]
@@ -1455,7 +2186,19 @@ mod tests {
     #[test]
     fn variable_expansion() {
         let v: BTreeMap<String, String> = [("A".to_string(), "1".to_string())].into();
-        assert_eq!(expand("$A-${A}-${B:-d}-${A:+s}-\\$A", &v), "1-1-d-s-$A");
+        let e = |s, v| expand_with(s, v, true).unwrap();
+        assert_eq!(e("$A-${A}-${B:-d}-${A:+s}-\\$A", &v), "1-1-d-s-$A");
+        assert_eq!(e("'$A' \"it's $A\"", &v), "'$A' \"it's 1\"");
+        let v: BTreeMap<String, String> = [("P".to_string(), "a/b/c.tar.gz".to_string())].into();
+        assert_eq!(
+            e("${P##*/} ${P#*/} ${P%.*} ${P%%.*}", &v),
+            "c.tar.gz b/c.tar.gz a/b/c.tar a/b/c"
+        );
+        assert_eq!(
+            e("${P/b/x} ${P//\\//-} ${N-d}${P+s}", &v),
+            "a/x/c.tar.gz a-b-c.tar.gz ds"
+        );
+        assert!(expand_with("${N?missing}", &v, true).is_err());
     }
 
     #[test]
@@ -1497,8 +2240,11 @@ mod tests {
             pull: false,
             secrets: vec![],
             contexts: vec![],
+            ignore: None,
             cache: &Cache::default(),
+            ssh: vec![],
             run_flags: vec![],
+            allow: vec![],
             quiet: true,
         };
         let tar = build(&p, Some("t:1")).unwrap();
@@ -1538,8 +2284,11 @@ STOPSIGNAL SIGINT
             pull: false,
             secrets: vec![],
             contexts: vec![],
+            ignore: None,
             cache: &Cache::default(),
+            ssh: vec![],
             run_flags: vec![],
+            allow: vec![],
             quiet: true,
         };
         let tar = build(&p, Some("t:2")).unwrap();

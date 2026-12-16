@@ -56,7 +56,6 @@ A maioria das chaves da especificação do Compose se comporta como no Docker, s
 
 | Chave | Motivo |
 | --- | --- |
-| `build.ssh`, `build.provenance`, `build.sbom` | Sem repasse de agente SSH nem atestados |
 
 Outras regras:
 

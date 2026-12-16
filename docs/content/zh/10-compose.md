@@ -56,7 +56,6 @@ Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应�
 
 | 键 | 原因 |
 | --- | --- |
-| `build.ssh`、`build.provenance`、`build.sbom` | 不转发 SSH agent，也不生成证明 |
 
 其他规则：
 

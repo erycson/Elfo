@@ -18,7 +18,45 @@ pub fn root() -> PathBuf {
 }
 
 pub fn dir(name: &str) -> PathBuf {
-    root().join(name)
+    let root = root();
+    match fs::read_to_string(alias(name)) {
+        Ok(folder) => root.join(folder),
+        Err(_) => root.join(name),
+    }
+}
+
+// A rename keeps the folder of the record, which a running container has open (Windows does not
+// rename such a folder): `.names\<name>` says which folder it is, and `name` in it what the
+// container is called now.
+fn alias(name: &str) -> PathBuf {
+    root().join(".names").join(name)
+}
+
+/// What the record kept in `folder` is called.
+fn name_in(folder: &std::path::Path, otherwise: &str) -> String {
+    fs::read_to_string(folder.join("name")).unwrap_or_else(|_| otherwise.to_string())
+}
+
+/// Gives the container `old` the name `new`, which must be free.
+pub fn rename(old: &str, new: &str) -> Result<(), String> {
+    if new.is_empty() || new.starts_with('.') || new.contains(['/', '\\', ':', '~']) {
+        return Err(format!("invalid container name: {new}"));
+    }
+    if exists(new) {
+        return Err(format!("the container name \"{new}\" is already in use"));
+    }
+    let folder = dir(old);
+    let io = |e: std::io::Error| format!("rename {old}: {e}");
+    fs::create_dir_all(root().join(".names")).map_err(io)?;
+    if folder.file_name().is_some_and(|f| f == new) {
+        let _ = fs::remove_file(alias(new));
+    } else {
+        let target = folder.file_name().unwrap_or_default().to_string_lossy();
+        fs::write(alias(new), target.as_bytes()).map_err(io)?;
+    }
+    fs::write(folder.join("name"), new).map_err(io)?;
+    let _ = fs::remove_file(alias(old));
+    Ok(())
 }
 
 pub fn log_path(name: &str) -> PathBuf {
@@ -293,7 +331,8 @@ fn driver_config(name: &str, c: &crate::compose::Manifest) -> serde_json::Value 
 }
 
 pub fn exists(name: &str) -> bool {
-    dir(name).join("spec").is_file()
+    let folder = dir(name);
+    folder.join("spec").is_file() && name_in(&folder, name) == name
 }
 
 /// `logs` cannot read what this container writes (`none`, or no cache of a remote driver).
@@ -307,7 +346,10 @@ pub fn names() -> Vec<String> {
         .flatten()
         .flatten()
         .filter(|e| e.path().join("spec").is_file())
-        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|e| {
+            let folder = e.file_name().into_string().ok()?;
+            Some(name_in(&e.path(), &folder))
+        })
         .collect();
     v.sort_by_key(|n| {
         (
@@ -398,6 +440,16 @@ pub fn create(
     if exists(name) {
         return Err(taken());
     }
+    // The folder of this name may still hold a container that was renamed.
+    let _ = fs::remove_file(alias(name));
+    if root().join(name).join("spec").is_file() {
+        let folder = (1..)
+            .map(|n| format!("{name}~{n}"))
+            .find(|f| !root().join(f).join("spec").is_file())
+            .expect("a free folder");
+        fs::create_dir_all(root().join(".names")).map_err(|e| e.to_string())?;
+        fs::write(alias(name), &folder).map_err(|e| e.to_string())?;
+    }
     fs::create_dir_all(dir(name)).map_err(|e| e.to_string())?;
     // Of two creations at once, one gets the name.
     fs::File::create_new(dir(name).join("spec")).map_err(|_| taken())?;
@@ -464,6 +516,7 @@ pub fn remove_keeping_volumes(name: &str) {
         crate::resources::container_event(name, "destroy");
     }
     let _ = fs::remove_dir_all(dir(name));
+    let _ = fs::remove_file(alias(name));
 }
 
 /// The record named `s`, by name, by id (or a prefix of it) or by the pid of a running container.

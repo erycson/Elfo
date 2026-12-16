@@ -244,6 +244,24 @@ fn containers_over_the_api() {
     let (out, _) = frames(&attached.join().expect("attach"));
     assert_eq!(out, "through the pipe\n");
 
+    // The size of a terminal follows `resize`.
+    let (status, v) = api.json(
+        "POST",
+        "/containers/create?name=t",
+        r#"{"Image":"bb","Tty":true,"Cmd":["sh","-c","/bin/busybox sleep 2; /bin/busybox stty size"]}"#,
+    );
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(api.call("POST", "/containers/t/start", b"").0, 204);
+    assert_eq!(
+        api.call("POST", "/containers/t/resize?h=41&w=123", b"").0,
+        200
+    );
+    api.json("POST", "/containers/t/wait", "");
+    let (_, body) = api.call("GET", "/containers/t/logs?stdout=1", b"");
+    let out = String::from_utf8_lossy(&body);
+    assert!(out.contains("41 123"), "{out}");
+    assert_eq!(api.call("DELETE", "/containers/t", b"").0, 204);
+
     // Exec and files of a running container.
     let (status, v) = api.json(
         "POST",
@@ -253,6 +271,17 @@ fn containers_over_the_api() {
     assert_eq!(status, 201, "{v}");
     assert_eq!(api.call("POST", "/containers/c/start", b"").0, 204);
     assert_eq!(api.call("POST", "/containers/c/start", b"").0, 304);
+    // A running container takes a new name, and its old one is free for another.
+    assert_eq!(api.call("POST", "/containers/c/rename?name=d", b"").0, 204);
+    let (_, v) = api.json("GET", "/containers/d/json", "");
+    assert_eq!(v["State"]["Running"], true, "{v}");
+    // Not by `inspect`: "c" may also be the start of another container's ID.
+    let (_, v) = api.json("GET", "/containers/json?all=1", "");
+    assert!(!v.to_string().contains("\"/c\""), "{v}");
+    let (status, v) = api.json("POST", "/containers/create?name=c", r#"{"Image":"bb"}"#);
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(api.call("DELETE", "/containers/c", b"").0, 204);
+    assert_eq!(api.call("POST", "/containers/d/rename?name=c", b"").0, 204);
     let mut tar = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
     header.set_size(5);
@@ -316,4 +345,304 @@ fn containers_over_the_api() {
             describe(&o)
         );
     }
+}
+
+/// `docker` with a configuration of its own, so the user's is neither read for its context nor
+/// changed; `None` when the CLI or its buildx plugin is missing.
+fn docker_config(folder: &Path) -> Option<PathBuf> {
+    let user = std::env::var("USERPROFILE").ok()?.replace('\\', "/");
+    std::fs::write(
+        folder.join("config.json"),
+        format!(r#"{{"cliPluginsExtraDirs":["{user}/.docker/cli-plugins"]}}"#),
+    )
+    .expect("write");
+    Command::new("docker")
+        .args(["buildx", "version"])
+        .env("DOCKER_CONFIG", folder)
+        .output()
+        .is_ok_and(|o| o.status.success())
+        .then(|| folder.to_path_buf())
+}
+
+#[test]
+fn docker_build_with_buildkit() {
+    let (home, ctx) = (folder("home-api2"), folder("ctx-api2"));
+    let Some(config) = docker_config(&folder("cli-api2")) else {
+        return;
+    };
+    if !image(&home, &ctx) {
+        return;
+    }
+    let pipe = format!("elfo_test_{}", std::process::id());
+    let child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["api", "-H", &format!("npipe:////./pipe/{pipe}")])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("start the server");
+    let _server = Server {
+        child,
+        address: String::new(),
+    };
+    let begin = Instant::now();
+    while std::fs::metadata(format!(r"\\.\pipe\{pipe}")).is_err() {
+        assert!(begin.elapsed() < Duration::from_secs(20), "no server");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (more, out) = (folder("more-api2"), folder("out-api2"));
+    std::fs::write(more.join("extra"), "from a named context\n").expect("write");
+    std::fs::write(ctx.join("token"), "s3cret\n").expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM bb\nCOPY --from=more extra /extra\n\
+         RUN --mount=type=secret,id=tok [\"/bin/busybox\", \"cp\", \"/run/secrets/tok\", \"/seen\"]\n\
+         RUN --mount=type=ssh,required [\"/bin/busybox\", \"sh\", \"-c\", \
+         \"(printf '\\\\0\\\\0\\\\0\\\\001\\\\013'; /bin/busybox sleep 1) \
+         | /bin/busybox nc local:$SSH_AUTH_SOCK > /agent\"]\n",
+    )
+    .expect("write");
+    let docker = |args: &[&str]| {
+        Command::new("docker")
+            .args(["-H", &format!("npipe:////./pipe/{pipe}")])
+            .args(args)
+            .current_dir(&ctx)
+            .env("DOCKER_CONFIG", &config)
+            .env("BUILDX_CONFIG", config.join("buildx"))
+            .env_remove("DOCKER_HOST")
+            .env_remove("DOCKER_CONTEXT")
+            .env_remove("DOCKER_BUILDKIT")
+            .output()
+            .expect("docker")
+    };
+    let context = format!("more={}", more.display());
+    let secret = "id=tok,src=token";
+    // `docker` serves an agent of its own with this key.
+    let keys = folder("key-api2");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "elfo-test", "-f"])
+        .arg(keys.join("key"))
+        .status();
+    assert!(made.is_ok_and(|s| s.success()), "ssh-keygen");
+    let agent = format!("default={}", keys.join("key").display());
+    let agent_key = agent.clone();
+    let built = docker(&[
+        "build",
+        "--build-context",
+        &context,
+        "--secret",
+        secret,
+        "--ssh",
+        &agent,
+        "-t",
+        "bk",
+        ".",
+    ]);
+    assert!(built.status.success(), "{}", describe(&built));
+    let out_arg = format!("type=local,dest={}", out.display());
+    let built = docker(&[
+        "build",
+        "--build-context",
+        &context,
+        "--secret",
+        secret,
+        "--ssh",
+        &agent,
+        "-o",
+        &out_arg,
+        ".",
+    ]);
+    assert!(built.status.success(), "{}", describe(&built));
+    let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
+    assert_eq!(read("extra"), "from a named context\n");
+    assert_eq!(read("seen"), "s3cret\n");
+    // The agent's answer to "list your keys".
+    let answer = std::fs::read(out.join("agent")).unwrap_or_default();
+    assert!(
+        answer.windows(11).any(|w| w == b"ssh-ed25519"),
+        "{answer:?} {}",
+        describe(&built)
+    );
+    // `elfo build` carries the bytes to the agent's pipe; the server's own stands for one.
+    let agent = format!(r"default=\\.\pipe\{pipe}");
+    std::fs::write(
+        ctx.join("Agent.Dockerfile"),
+        "FROM bb\n\
+         RUN --mount=type=ssh,required [\"/bin/busybox\", \"sh\", \"-c\", \
+         \"(printf 'GET /_ping HTTP/1.1\\\\r\\\\nHost: d\\\\r\\\\nConnection: close\\\\r\\\\n\\\\r\\\\n'; \
+         /bin/busybox sleep 1) | /bin/busybox nc local:$SSH_AUTH_SOCK > /agent\"]\n",
+    )
+    .expect("write");
+    let built = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args([
+            "build",
+            "-f",
+            "Agent.Dockerfile",
+            "--ssh",
+            &agent,
+            "-o",
+            &out_arg,
+            ".",
+        ])
+        .current_dir(&ctx)
+        .env("ELFO_HOME", &home)
+        .output()
+        .expect("build");
+    assert!(built.status.success(), "{}", describe(&built));
+    assert!(read("agent").contains("200 OK"), "{:?}", read("agent"));
+    // And it serves an agent of its own with a key file.
+    std::fs::write(
+        ctx.join("Key.Dockerfile"),
+        "FROM bb\n\
+         RUN --mount=type=ssh,required [\"/bin/busybox\", \"sh\", \"-c\", \
+         \"(printf '\\\\0\\\\0\\\\0\\\\001\\\\013'; /bin/busybox sleep 1) \
+         | /bin/busybox nc local:$SSH_AUTH_SOCK > /agent\"]\n",
+    )
+    .expect("write");
+    let built = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["build", "-f", "Key.Dockerfile", "--ssh", &agent_key])
+        .args(["-o", &out_arg, "."])
+        .current_dir(&ctx)
+        .env("ELFO_HOME", &home)
+        .output()
+        .expect("build");
+    assert!(built.status.success(), "{}", describe(&built));
+    let answer = std::fs::read(out.join("agent")).unwrap_or_default();
+    assert!(
+        answer.windows(9).any(|w| w == b"elfo-test") || answer.windows(3).any(|w| w == b"key"),
+        "{answer:?} {}",
+        describe(&built)
+    );
+    // A cache in a folder of the client: it goes and comes back through the session.
+    let cache = folder("cache-api2").join("c");
+    let to = format!("type=local,dest={}", cache.display());
+    let from = format!("type=local,src={}", cache.display());
+    for (flag, value) in [("--cache-to", &to), ("--cache-from", &from)] {
+        let built = docker(&[
+            "build",
+            "--progress=plain",
+            "--build-context",
+            &context,
+            "--secret",
+            secret,
+            "--ssh",
+            &agent_key,
+            flag,
+            value,
+            ".",
+        ]);
+        assert!(built.status.success(), "{}", describe(&built));
+        let pruned = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(["builder", "prune", "-f"])
+            .env("ELFO_HOME", &home)
+            .output()
+            .expect("prune");
+        assert!(pruned.status.success(), "{}", describe(&pruned));
+        if flag == "--cache-from" {
+            let text = String::from_utf8_lossy(&built.stderr).to_string();
+            assert!(text.contains("CACHED"), "{}", describe(&built));
+            assert!(
+                text.contains("importing cache manifest from"),
+                "{}",
+                describe(&built)
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&built.stderr)
+                    .contains("exporting cache to client directory"),
+                "{}",
+                describe(&built)
+            );
+        }
+    }
+    // `docker run --device` with a CDI name, which the client sends as a device request.
+    let specs = home.join("var").join("run").join("cdi");
+    std::fs::create_dir_all(&specs).expect("specs");
+    std::fs::write(
+        specs.join("test.json"),
+        r#"{"cdiVersion":"0.6.0","kind":"elfo.test/dev",
+            "devices":[{"name":"a","containerEdits":{"env":["FROM_CDI=yes"]}}]}"#,
+    )
+    .expect("spec");
+    let ran = docker(&[
+        "run",
+        "--rm",
+        "--device",
+        "elfo.test/dev=a",
+        "bb",
+        "sh",
+        "-c",
+        "echo $FROM_CDI",
+    ]);
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "yes\n",
+        "{}",
+        describe(&ran)
+    );
+    assert!(cache.join("index.json").is_file());
+    // A failure shows the lines of the Dockerfile it happened at.
+    std::fs::write(
+        ctx.join("Failing.Dockerfile"),
+        "FROM bb\n# why\nRUN [\"/bin/busybox\", \"false\"]\n",
+    )
+    .expect("write");
+    let failed = docker(&["build", "-f", "Failing.Dockerfile", "."]);
+    let text = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success()
+            && text.contains("Failing.Dockerfile:3")
+            && text.contains("   3 | >>> RUN"),
+        "{}",
+        describe(&failed)
+    );
+    // The builder's cache and history.
+    let said = |args: &[&str]| {
+        let o = docker(args);
+        assert!(o.status.success(), "{}", describe(&o));
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    said(&[
+        "build",
+        "--build-context",
+        &context,
+        "--secret",
+        secret,
+        "--ssh",
+        &agent_key,
+        ".",
+    ]);
+    let used = said(&["buildx", "du"]);
+    assert!(!used.contains("Total:\t\t0B"), "{used}");
+    assert!(
+        !said(&["system", "df", "--format", "{{.Type}} {{.TotalCount}}"]).contains("Build Cache 0")
+    );
+    let format = ["buildx", "history", "ls", "--format", "{{.Ref}}"];
+    let kept = said(&format);
+    let last = kept.lines().next().expect("a build in the history");
+    let last = last.rsplit('/').next().expect("its id");
+    let logs = docker(&["buildx", "history", "logs", last]);
+    assert!(
+        String::from_utf8_lossy(&logs.stderr).contains("exporting"),
+        "{}",
+        describe(&logs)
+    );
+    said(&["buildx", "history", "rm", last]);
+    assert!(!said(&format).contains(last));
+    // A filter that matches nothing keeps everything.
+    said(&["builder", "prune", "-f", "--filter", "id=nothing"]);
+    assert_eq!(
+        said(&["buildx", "du"]).lines().count(),
+        used.lines().count()
+    );
+    said(&["builder", "prune", "-f"]);
+    let used = said(&["buildx", "du"]);
+    assert!(used.contains("Total:\t\t0B"), "{used}");
+    let history = docker(&["history", "--format", "{{.CreatedBy}}", "bk"]);
+    assert!(history.status.success(), "{}", describe(&history));
+    assert!(
+        String::from_utf8_lossy(&history.stdout).contains("COPY"),
+        "{}",
+        describe(&history)
+    );
 }

@@ -1,10 +1,14 @@
-//! The build cache: what each `RUN` changed, under a key made of everything it started from.
-//! An entry is a layer with whiteouts, `<key>.tar`, in `ELFO_HOME\buildcache`; the folders of
-//! `--cache-to type=local` hold the same files.
+//! The build cache: what each step changed, under a key made of everything it started from.
+//! An entry is a layer with whiteouts, `<key>.tar`, in `ELFO_HOME\buildcache`; [`remote`]
+//! carries them elsewhere.
+
+mod cloud;
+pub mod remote;
 
 use crate::image::{self, Node};
 use crate::{sha256, store};
 use std::collections::BTreeMap;
+use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -80,19 +84,16 @@ fn touch(path: &Path) {
     }
 }
 
-/// The entry of `key`, here or in a `--cache-from` folder.
-pub fn get(key: &str, from: &[PathBuf]) -> Option<Vec<u8>> {
-    let name = format!("{key}.tar");
-    let local = dir().join(&name);
-    if let Ok(data) = std::fs::read(&local) {
-        touch(&local);
-        return Some(data);
-    }
-    let data = from
-        .iter()
-        .find_map(|d| std::fs::read(d.join(&name)).ok())?;
-    let _ = write(&dir(), &name, &data);
+/// The layer kept under `key`.
+pub fn get(key: &str) -> Option<Vec<u8>> {
+    let local = dir().join(format!("{key}.tar"));
+    let data = std::fs::read(&local).ok()?;
+    touch(&local);
     Some(data)
+}
+
+pub fn has(key: &str) -> bool {
+    dir().join(format!("{key}.tar")).is_file()
 }
 
 /// Written under another name first: a build running at the same time never reads half of it.
@@ -108,18 +109,25 @@ fn write(folder: &Path, name: &str, data: &[u8]) -> Result<(), String> {
 }
 
 pub fn put(key: &str, layer: &[u8]) -> Result<(), String> {
-    write(&dir(), &format!("{key}.tar"), layer)
+    let name = format!("{key}.tar");
+    write(&dir(), &name, layer)?;
+    // The creation time of the file is when the step ran. NTFS may hand a file the one of the
+    // file it replaced (tunneling), so it is set.
+    let now = SystemTime::now();
+    let times = std::fs::FileTimes::new().set_modified(now).set_created(now);
+    std::fs::File::options()
+        .write(true)
+        .open(dir().join(name))
+        .and_then(|f| f.set_times(times))
+        .map_err(|e| format!("{}: {e}", dir().display()))
 }
 
-/// `--cache-to type=local`: every entry the build used or made.
-pub fn export(keys: &[String], to: &Path) -> Result<(), String> {
-    for k in keys {
-        let name = format!("{k}.tar");
-        if let Ok(data) = std::fs::read(dir().join(&name)) {
-            write(to, &name, &data)?;
-        }
-    }
-    Ok(())
+/// When the entry under `key` was made, in seconds since 1970: the time of its step in the
+/// images built from it.
+pub fn created(key: &str) -> Option<u64> {
+    let meta = std::fs::metadata(dir().join(format!("{key}.tar"))).ok()?;
+    let at = meta.created().ok()?;
+    Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
 }
 
 pub fn layer(diff: &[Node]) -> Vec<u8> {
@@ -140,15 +148,63 @@ pub fn entries() -> Vec<(PathBuf, u64, SystemTime)> {
         .collect()
 }
 
+/// `(id, type, description)` of an entry, as `docker buildx du` shows it.
+pub fn record(path: &Path) -> (String, &'static str, &'static str) {
+    let id = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if id.starts_with("mount-") {
+        (id, "exec.cachemount", "cache mount of a RUN")
+    } else {
+        (id, "regular", "layer of a build step")
+    }
+}
+
+/// Whether an entry passes the `--filter`s of `du` and `prune`: any of the filters, each a list
+/// of conditions that must all hold (`id=`, `type==`, `description~=`, `!=`).
+pub fn matches(path: &Path, filters: &[String]) -> bool {
+    let (id, kind, description) = record(path);
+    let holds = |condition: &str| {
+        let Some(at) = condition.find(['=', '!', '~']) else {
+            // `inuse`, `shared`, `mutable`: nothing kept here is any of them.
+            return false;
+        };
+        let (field, rest) = condition.split_at(at);
+        let value = rest.trim_start_matches(['=', '!', '~']);
+        let value = value.trim_matches('"');
+        let have = match field {
+            "id" => id.as_str(),
+            "type" => kind,
+            "description" => description,
+            _ => return false,
+        };
+        match &rest[..rest.len().min(2)] {
+            "!=" => have != value,
+            "~=" => have.contains(value),
+            _ => have == value,
+        }
+    };
+    // `buildx du` sends an empty filter when it was given none.
+    let mut given = filters.iter().filter(|f| !f.is_empty()).peekable();
+    given.peek().is_none() || given.any(|f| f.split(',').all(holds))
+}
+
 /// Removes the entries unused for `idle`, the least recently used first, until what is left fits
 /// in `keep` bytes. Returns how many and how much went.
 pub fn prune(idle: Duration, keep: u64) -> (usize, u64) {
+    prune_matching(idle, keep, &[])
+}
+
+/// [`prune`], of the entries that pass `filters` only.
+pub fn prune_matching(idle: Duration, keep: u64, filters: &[String]) -> (usize, u64) {
     let mut all = entries();
     all.sort_by_key(|e| e.2);
     let mut total: u64 = all.iter().map(|e| e.1).sum();
     let (mut count, mut bytes) = (0, 0);
     for (path, size, used) in all {
-        if total <= keep || used.elapsed().is_ok_and(|age| age < idle) {
+        if total <= keep || used.elapsed().is_ok_and(|age| age < idle) || !matches(&path, filters) {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -164,6 +220,21 @@ pub fn prune(idle: Duration, keep: u64) -> (usize, u64) {
 mod tests {
     use super::*;
     use crate::files::{S_IFDIR, S_IFREG};
+
+    #[test]
+    fn filters_of_du_and_prune() {
+        let is = |file: &str, filters: &[&str]| {
+            let filters: Vec<String> = filters.iter().map(|f| f.to_string()).collect();
+            matches(Path::new(file), &filters)
+        };
+        assert!(is("abc.tar", &[]));
+        assert!(is("abc.tar", &[""]));
+        assert!(is("abc.tar", &["id==abc", "type==exec.cachemount"]));
+        assert!(is("mount-1.tar", &["type=exec.cachemount"]));
+        assert!(is("abc.tar", &["type!=exec.cachemount,id~=b"]));
+        assert!(!is("abc.tar", &["type==regular,id==abd"]));
+        assert!(!is("abc.tar", &["inuse"]));
+    }
 
     fn node(path: &str, mode: u32, data: &str) -> (String, Node) {
         let n = Node {

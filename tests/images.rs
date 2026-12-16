@@ -99,6 +99,18 @@ fn image_commands_round_trip() {
         &home,
         &["save", "-o", tarfile.to_str().expect("utf8"), "bb:1"],
     );
+    // The archive is an OCI image layout as well, as Docker 25 writes it.
+    let archive = std::fs::read(&tarfile).expect("read the archive");
+    let text = String::from_utf8_lossy(&archive);
+    for part in [
+        "oci-layout",
+        "index.json",
+        "manifest.json",
+        "repositories",
+        "\"io.containerd.image.name\":\"docker.io/library/bb:1\"",
+    ] {
+        assert!(text.contains(part), "no {part} in the archive");
+    }
     let home2 = folder("home-img2");
     let loaded = ok(&home2, &["load", "-i", tarfile.to_str().expect("utf8")]);
     assert!(loaded.contains("Loaded image: bb:1"), "{loaded}");
@@ -291,13 +303,30 @@ fn build_flags_labels_tags_output_and_contexts() {
             "image",
             "build",
             "-o",
-            t.to_str().expect("utf8"),
+            &format!("type=tar,dest={}", t.display()),
             "--build-context",
             &format!("extra={}", extra.display()),
             c,
         ],
     );
-    assert!(t.is_file());
+    // `type=tar` is the files of the image, not the image.
+    let mut files = tar::Archive::new(std::fs::File::open(&t).expect("o.tar"));
+    let names: Vec<String> = files
+        .entries()
+        .expect("entries")
+        .map(|e| {
+            e.expect("entry")
+                .path()
+                .expect("path")
+                .display()
+                .to_string()
+        })
+        .collect();
+    assert!(names.iter().any(|n| n.ends_with("note.txt")), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.ends_with("manifest.json")),
+        "{names:?}"
+    );
     let dir = ctx.join("rootfs");
     ok(
         &home,
@@ -363,7 +392,7 @@ fn dockerfile_heredoc_secret_chmod_exclude() {
     .expect("write");
     std::fs::write(
         ctx.join("Dockerfile"),
-        "# syntax=docker/dockerfile:1\nFROM scratch\nCOPY --chmod=755 busybox /bin/busybox\nCOPY --exclude=*.log d /d\nCOPY <<EOF /hello.txt\nhi $TARGETARCH\nEOF\nARG TARGETARCH
+        "FROM scratch\nCOPY --chmod=755 busybox /bin/busybox\nCOPY --exclude=*.log d /d\nARG TARGETARCH\nCOPY <<EOF /hello.txt\nhi $TARGETARCH\nEOF
 SHELL [\"/bin/busybox\", \"sh\", \"-c\"]\nRUN --mount=type=secret,id=pw while read l; do echo $l; done < /run/secrets/pw > /seen.txt\nRUN <<EOF\necho one > /one.txt\necho two >> /one.txt\nEOF\nENTRYPOINT [\"/bin/busybox\"]\n",
     )
     .expect("write");
@@ -501,4 +530,152 @@ fn plain_run_and_nocopy() {
         ),
         ""
     );
+}
+
+#[test]
+fn check_and_call_answer_without_building() {
+    let (home, ctx) = (folder("home-ck"), folder("ctx-ck"));
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "ARG V=1\n# App the only one\nFROM scratch as App\nMAINTAINER me\n",
+    )
+    .expect("write");
+    let c = ctx.to_str().expect("utf8");
+    let o = elfo(&home, &["build", "--check", c]);
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+    for rule in ["FromAsCasing", "StageNameCasing", "MaintainerDeprecated"] {
+        assert!(out(&o).contains(rule), "{}", describe(&o));
+    }
+    assert!(ok(&home, &["build", "--call=targets", c]).contains("the only one"));
+    assert!(ok(&home, &["build", "--call=outline", c]).contains("BUILD ARG"));
+    assert_eq!(ok(&home, &["images", "-q"]), "");
+    // The same checks end a build when the directive says so.
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "# check=error=true\nFROM scratch\nMAINTAINER me\n",
+    )
+    .expect("write");
+    let o = elfo(&home, &["build", "-t", "x", c]);
+    assert!(!o.status.success(), "{}", describe(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("lint violation"));
+}
+
+#[test]
+fn entitlements_devices_and_an_oci_layout_context() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (home, ctx) = (folder("home-al"), folder("ctx-al"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\n\
+         RUN --security=insecure --device=vendor.com/none [\"/bin/busybox\",\"true\"]\n",
+    )
+    .expect("write");
+    let c = ctx.to_str().expect("utf8");
+    let o = elfo(&home, &["build", "-t", "x", c]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("security.insecure"));
+    let layout = ctx.join("layout.tar");
+    ok(
+        &home,
+        &[
+            "build",
+            "-t",
+            "base:1",
+            "--allow",
+            "security.insecure",
+            "--allow",
+            "device",
+            c,
+        ],
+    );
+    let oci = format!("type=oci,dest={}", layout.display());
+    ok(
+        &home,
+        &[
+            "build",
+            "-o",
+            &oci,
+            "--allow",
+            "security.insecure",
+            "--allow",
+            "device",
+            c,
+        ],
+    );
+    let dir = folder("layout-al");
+    tar::Archive::new(std::fs::File::open(&layout).expect("open"))
+        .unpack(&dir)
+        .expect("unpack");
+    ok(&home, &["rmi", "base:1"]);
+    let user = folder("user-al");
+    std::fs::write(
+        user.join("Dockerfile"),
+        "FROM base\nRUN [\"/bin/busybox\",\"true\"]\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &[
+            "build",
+            "-t",
+            "over:1",
+            "--build-context",
+            &format!("base=oci-layout://{}", dir.display()),
+            user.to_str().expect("utf8"),
+        ],
+    );
+}
+
+#[test]
+fn an_image_with_no_name_is_kept_as_docker_keeps_it() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (home, ctx) = (folder("home-none"), folder("ctx-none"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    let write = |word: &str| {
+        let text = format!(
+            "FROM scratch\nCOPY busybox /bin/busybox\nCMD [\"/bin/busybox\",\"echo\",\"{word}\"]\n"
+        );
+        std::fs::write(ctx.join("Dockerfile"), text).expect("write");
+    };
+    let context = ctx.to_str().expect("utf8");
+    let dangling = || ok(&home, &["images", "-q", "-f", "dangling=true"]);
+    // Built without -t: no name, run by ID.
+    write("one");
+    ok(&home, &["build", "-q", context]);
+    let one = dangling().trim().to_string();
+    assert!(ok(&home, &["images"]).contains("<none>"));
+    assert_eq!(ok(&home, &["run", "--rm", &one]).trim(), "one");
+    // A name given to it takes the place of having none.
+    ok(&home, &["tag", &one, "named:1"]);
+    assert_eq!(dangling(), "");
+    // A name that moves to another image leaves the one it had.
+    write("two");
+    ok(&home, &["build", "-q", "-t", "named:1", context]);
+    assert_eq!(dangling().trim(), one);
+    let pruned = ok(&home, &["image", "prune", "-f"]);
+    assert!(pruned.contains("Deleted: sha256:"), "{pruned}");
+    assert_eq!(dangling(), "");
+    assert_eq!(ok(&home, &["run", "--rm", "named:1"]).trim(), "two");
+    // Saved and loaded without a name, then removed by ID.
+    write("three");
+    ok(&home, &["build", "-q", context]);
+    let three = dangling().trim().to_string();
+    let tar = ctx.join("none.tar");
+    let tar = tar.to_str().expect("utf8");
+    ok(&home, &["save", "-o", tar, &three]);
+    let removed = ok(&home, &["rmi", &three]);
+    assert!(
+        removed.starts_with("Deleted: sha256:") && !removed.contains("Untagged"),
+        "{removed}"
+    );
+    assert!(ok(&home, &["load", "-i", tar]).starts_with("Loaded image ID: sha256:"));
+    assert_eq!(dangling().trim(), three);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&ctx);
 }

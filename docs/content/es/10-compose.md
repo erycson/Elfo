@@ -56,7 +56,6 @@ La mayoría de las claves de la especificación de Compose se comportan como en 
 
 | Clave | Motivo |
 | --- | --- |
-| `build.ssh`, `build.provenance`, `build.sbom` | Sin reenvío de agente SSH ni atestaciones |
 
 Otras reglas:
 

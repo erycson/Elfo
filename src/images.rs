@@ -161,7 +161,11 @@ pub fn rows() -> Vec<Value> {
         .iter()
         .filter_map(|n| {
             let m = meta(n).ok()?;
-            let (repo, tag) = split_name(n);
+            let (repo, tag) = if store::is_untagged(n) {
+                ("<none>".to_string(), "<none>".to_string())
+            } else {
+                split_name(n)
+            };
             Some(json!({
                 "Repository": repo,
                 "Tag": tag,
@@ -192,8 +196,11 @@ fn filter_matches(f: &str, row: &Value) -> Result<bool, String> {
             .unwrap_or(0)
     };
     Ok(match k {
-        "reference" => glob(v, name) || glob(v, row["Repository"].as_str().unwrap_or("")),
-        "dangling" => v != "true",
+        "reference" => {
+            !store::is_untagged(name)
+                && (glob(v, name) || glob(v, row["Repository"].as_str().unwrap_or("")))
+        }
+        "dangling" => store::is_untagged(name) == (v == "true"),
         "before" => created < when(v),
         "since" => created > when(v),
         "label" => {
@@ -377,16 +384,13 @@ pub fn rmi(args: &[String]) -> i32 {
             continue;
         }
         for t in &targets {
-            let p = store::image_path(t);
-            let _ = fs::remove_file(meta_path(t));
-            let _ = fs::remove_file(p.with_extension("name"));
-            let _ = fs::remove_file(p.with_extension("flat"));
-            let _ = fs::remove_file(p.with_extension("scans"));
-            if let Err(e) = fs::remove_file(&p) {
-                code = fail(format!("{}: {e}", p.display()));
+            if let Err(e) = store::remove(t) {
+                code = fail(e);
                 continue;
             }
-            println!("Untagged: {t}");
+            if !store::is_untagged(t) {
+                println!("Untagged: {t}");
+            }
         }
         if targets.len() == siblings.len() {
             println!("Deleted: sha256:{}", m.id);
@@ -397,10 +401,10 @@ pub fn rmi(args: &[String]) -> i32 {
 
 // ---- save, import ----------------------------------------------------------------------------
 
-/// A `docker save` archive of the images (one entry in `manifest.json` per name).
+/// A `docker save` archive of the images as Docker 25 writes it: an OCI image layout
+/// (`index.json`, `blobs/sha256`) with the `manifest.json` and `repositories` of older Docker.
 pub fn save_tar(names: &[String]) -> Result<Vec<u8>, String> {
     let mut w = tar::Writer::default();
-    let mut manifest = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut put = |w: &mut tar::Writer, path: String, data: &[u8]| {
         if !seen.contains(&path) {
@@ -414,18 +418,17 @@ pub fn save_tar(names: &[String]) -> Result<Vec<u8>, String> {
             });
         }
     };
+    put(
+        &mut w,
+        "oci-layout".into(),
+        br#"{"imageLayoutVersion":"1.0.0"}"#,
+    );
+    // Each image once, with every name it was asked by.
+    let mut saved: Vec<Saved> = Vec::new();
     for n in names {
         let full = resolve(n)?;
         let bytes = fs::read(store::image_path(&full)).map_err(|e| e.to_string())?;
         let (config, layers) = image::blobs(&bytes)?;
-        let cfg_name = format!("{}.json", sha256::hex(&config));
-        put(&mut w, cfg_name.clone(), &config);
-        let mut paths = Vec::new();
-        for l in &layers {
-            let p = format!("{}/layer.tar", sha256::hex(l));
-            put(&mut w, p.clone(), l);
-            paths.push(p);
-        }
         // Asked by name: that name only. Asked by ID: every name the image has.
         let tags: Vec<String> = if store::name_full(n) == full {
             vec![full.clone()]
@@ -434,17 +437,121 @@ pub fn save_tar(names: &[String]) -> Result<Vec<u8>, String> {
             store::list()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|t| meta(t).is_ok_and(|m| m.id == id))
+                .filter(|t| !store::is_untagged(t) && meta(t).is_ok_and(|m| m.id == id))
                 .collect()
         };
-        manifest.push(json!({"Config": cfg_name, "RepoTags": tags, "Layers": paths}));
+        let mut blob = |w: &mut tar::Writer, data: &[u8]| {
+            let hex = sha256::hex(data);
+            put(w, format!("blobs/sha256/{hex}"), data);
+            (hex, data.len())
+        };
+        let config = blob(&mut w, &config);
+        let layers = layers.iter().map(|l| blob(&mut w, l)).collect::<Vec<_>>();
+        let manifest = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": descriptor("application/vnd.oci.image.config.v1+json", &config),
+            "layers": layers
+                .iter()
+                .map(|l| descriptor("application/vnd.oci.image.layer.v1.tar", l))
+                .collect::<Vec<_>>(),
+        });
+        let manifest = blob(&mut w, manifest.to_string().as_bytes());
+        match saved.iter_mut().find(|s| s.manifest == manifest) {
+            Some(s) => {
+                for t in tags {
+                    if !s.tags.contains(&t) {
+                        s.tags.push(t);
+                    }
+                }
+            }
+            None => saved.push(Saved {
+                manifest,
+                config,
+                layers,
+                tags,
+            }),
+        }
     }
+    let mut index = Vec::new();
+    let mut repositories = serde_json::Map::new();
+    for image in &saved {
+        let mut entry = descriptor(
+            "application/vnd.oci.image.manifest.v1+json",
+            &image.manifest,
+        );
+        if image.tags.is_empty() {
+            index.push(entry.clone());
+        }
+        for tag in &image.tags {
+            let (name, version) = tag_of(tag);
+            entry["annotations"] = json!({
+                "io.containerd.image.name": canonical(tag),
+                "org.opencontainers.image.ref.name": version,
+            });
+            index.push(entry.clone());
+            let last = image.layers.last().map_or("", |l| l.0.as_str());
+            let versions = repositories.entry(name).or_insert_with(|| json!({}));
+            versions[version] = json!(last);
+        }
+    }
+    let index = json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": index,
+    });
+    put(&mut w, "index.json".into(), index.to_string().as_bytes());
+    let blob = |hex: &str| format!("blobs/sha256/{hex}");
+    let manifest: Vec<Value> = saved
+        .iter()
+        .map(|i| {
+            json!({
+                "Config": blob(&i.config.0),
+                "RepoTags": i.tags,
+                "Layers": i.layers.iter().map(|l| blob(&l.0)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     put(
         &mut w,
         "manifest.json".into(),
         Value::Array(manifest).to_string().as_bytes(),
     );
+    put(
+        &mut w,
+        "repositories".into(),
+        Value::Object(repositories).to_string().as_bytes(),
+    );
     Ok(w.close())
+}
+
+/// An image being saved; each blob as `(sha256, size)`.
+struct Saved {
+    manifest: (String, usize),
+    config: (String, usize),
+    layers: Vec<(String, usize)>,
+    tags: Vec<String>,
+}
+
+fn descriptor(kind: &str, blob: &(String, usize)) -> Value {
+    json!({"mediaType": kind, "digest": format!("sha256:{}", blob.0), "size": blob.1})
+}
+
+/// `name:tag` apart; the port of a registry is not a tag.
+fn tag_of(full: &str) -> (&str, &str) {
+    match full.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => (name, tag),
+        _ => (full, "latest"),
+    }
+}
+
+/// The name with its registry, as containerd writes it (`docker.io/library/name:tag`).
+fn canonical(name: &str) -> String {
+    match name.split_once('/') {
+        Some((host, _)) if host.contains(['.', ':']) || host == "localhost" => name.to_string(),
+        Some(_) => format!("docker.io/{name}"),
+        None => format!("docker.io/library/{name}"),
+    }
 }
 
 pub fn save(args: &[String]) -> i32 {
@@ -574,13 +681,11 @@ pub fn import(args: &[String]) -> i32 {
                     .to_string(),
                 ..image::History::default()
             }];
-            let name = ops
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| "import:latest".into());
-            let packed = image::pack(&layer, &cfg, Some(&store::name_full(&name)));
-            store::keep(&name, &packed)?;
-            Ok(image::read_bytes(&packed)?.id)
+            let name = ops.get(1).map(|n| store::name_full(n));
+            let packed = image::pack(&layer, &cfg, name.as_deref());
+            let id = image::read_bytes(&packed)?.id;
+            store::keep(&name.unwrap_or_else(|| store::untagged(&id)), &packed)?;
+            Ok(id)
         });
     match result {
         Ok(id) => {
@@ -594,7 +699,14 @@ pub fn import(args: &[String]) -> i32 {
 // ---- history, inspect, prune --------------------------------------------------------------------
 
 pub fn history(args: &[String]) -> i32 {
-    let (flags, ops) = split_flags(args, &["--format"]);
+    // `--human=false`: sizes in bytes.
+    let bytes = args.iter().any(|a| a == "--human=false" || a == "-H=false");
+    let args: Vec<String> = args
+        .iter()
+        .filter(|a| !a.starts_with("--human=") && !a.starts_with("-H="))
+        .cloned()
+        .collect();
+    let (flags, ops) = split_flags(&args, &["--format"]);
     if let Err(e) = unknown(
         &flags,
         &["-H", "--human", "--no-trunc", "-q", "--quiet", "--format"],
@@ -605,10 +717,16 @@ pub fn history(args: &[String]) -> i32 {
         return fail("history needs one image");
     };
     let r = resolve(arg).and_then(|full| {
-        let img = image::read(&store::image_path(&full))?;
-        Ok((full, img))
+        let path = store::image_path(&full);
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let sizes: Vec<u64> = image::blobs(&bytes)?
+            .1
+            .iter()
+            .map(|l| l.len() as u64)
+            .collect();
+        Ok((sizes, image::read_bytes(&bytes)?))
     });
-    let (_, img) = match r {
+    let (sizes, img) = match r {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
@@ -622,11 +740,18 @@ pub fn history(args: &[String]) -> i32 {
     } else {
         img.config.history.clone()
     };
-    let owner = hist
-        .iter()
-        .rposition(|h| !h.empty_layer)
-        .unwrap_or(hist.len() - 1);
+    // Each entry that made a layer has that layer's size. A history that does not say which
+    // entries those are gives the whole image to one of them.
     let n = hist.len();
+    let mut of_entry = vec![0; n];
+    let made: Vec<usize> = (0..n).filter(|&i| !hist[i].empty_layer).collect();
+    if made.len() == sizes.len() {
+        for (&i, size) in made.iter().zip(sizes) {
+            of_entry[i] = size;
+        }
+    } else {
+        of_entry[made.last().copied().unwrap_or(n - 1)] = img.size;
+    }
     let mut out = Vec::new();
     for (i, h) in hist.iter().enumerate().rev() {
         let id = if i + 1 == n {
@@ -649,7 +774,7 @@ pub fn history(args: &[String]) -> i32 {
             "CreatedSince": ago(created),
             "CreatedAt": created,
             "CreatedBy": by,
-            "Size": human(if i == owner { img.size } else { 0 }),
+            "Size": if bytes { of_entry[i].to_string() } else { human(of_entry[i]) },
             "Comment": h.comment,
         }));
     }
@@ -709,7 +834,7 @@ pub fn inspect_json(arg: &str) -> Result<Value, String> {
     let tags: Vec<String> = store::list()
         .unwrap_or_default()
         .into_iter()
-        .filter(|n| meta(n).is_ok_and(|m| m.id == img.id))
+        .filter(|n| !store::is_untagged(n) && meta(n).is_ok_and(|m| m.id == img.id))
         .collect();
     let mut config = json!({
         "Cmd": cfg.cmd,
@@ -726,11 +851,8 @@ pub fn inspect_json(arg: &str) -> Result<Value, String> {
         config["StopSignal"] = json!(cfg.stop_signal);
     }
     if let Some(h) = &cfg.health {
-        let test: Vec<String> = std::iter::once("CMD".to_string())
-            .chain(h.test.clone())
-            .collect();
         config["Healthcheck"] = json!({
-            "Test": test,
+            "Test": h.listed(),
             "Interval": h.interval.as_nanos() as u64,
             "Timeout": h.time.as_nanos() as u64,
             "StartPeriod": h.start.as_nanos() as u64,
@@ -740,7 +862,9 @@ pub fn inspect_json(arg: &str) -> Result<Value, String> {
     Ok(json!({
         "Id": format!("sha256:{}", img.id),
         "RepoTags": tags,
-        "RepoDigests": repo_digest(&full).map_or_else(Vec::new, |d| vec![format!("{}@{d}", split_name(&full).0)]),
+        "RepoDigests": repo_digest(&full)
+            .filter(|_| !store::is_untagged(&full))
+            .map_or_else(Vec::new, |d| vec![format!("{}@{d}", split_name(&full).0)]),
         "Parent": "",
         "Comment": "",
         "Created": cfg.created,
@@ -783,36 +907,32 @@ pub fn inspect(args: &[String]) -> i32 {
     code
 }
 
-/// `image prune [-a] [-f]`: images no container uses (every name here is a tag, so without `-a`
-/// only those with no name at all would go: none).
+/// `image prune [-a] [-f]`: the images with no name that no container uses; with `-a`, every
+/// image no container uses.
 pub fn prune(args: &[String]) -> i32 {
     let (flags, _) = split_flags(args, &["--filter"]);
     if let Err(e) = unknown(&flags, &["-a", "--all", "-f", "--force", "--filter"]) {
         return fail(e);
     }
+    let all = has(&flags, &["-a", "--all"]);
     let mut freed = 0u64;
-    if has(&flags, &["-a", "--all"]) {
-        for n in store::list().unwrap_or_default() {
-            let Ok(m) = meta(&n) else { continue };
-            if used_by(&n, &m.id).is_some() {
-                continue;
-            }
-            let p = store::image_path(&n);
-            let siblings = store::list()
-                .unwrap_or_default()
-                .iter()
-                .filter(|x| meta(x).is_ok_and(|y| y.id == m.id))
-                .count();
-            let _ = fs::remove_file(meta_path(&n));
-            let _ = fs::remove_file(p.with_extension("name"));
-            let _ = fs::remove_file(p.with_extension("flat"));
-            let _ = fs::remove_file(p.with_extension("scans"));
-            if fs::remove_file(&p).is_ok() {
+    for n in store::list().unwrap_or_default() {
+        let Ok(m) = meta(&n) else { continue };
+        if !(all || store::is_untagged(&n)) || used_by(&n, &m.id).is_some() {
+            continue;
+        }
+        let siblings = store::list()
+            .unwrap_or_default()
+            .iter()
+            .filter(|x| meta(x).is_ok_and(|y| y.id == m.id))
+            .count();
+        if store::remove(&n).is_ok() {
+            if !store::is_untagged(&n) {
                 println!("Untagged: {n}");
-                if siblings == 1 {
-                    println!("Deleted: sha256:{}", m.id);
-                    freed += m.size;
-                }
+            }
+            if siblings == 1 {
+                println!("Deleted: sha256:{}", m.id);
+                freed += m.size;
             }
         }
     }
@@ -892,12 +1012,8 @@ pub fn commit(args: &[String]) -> i32 {
             name_out.as_deref().map(store::name_full).as_deref(),
         );
         let img = image::read_bytes(&packed)?;
-        if let Some(n) = &name_out {
-            store::keep(n, &packed)?;
-        } else {
-            // Docker keeps an unnamed image; the store keeps names only, so the ID is the name.
-            store::keep(&format!("sha256:{}", img.id), &packed)?;
-        }
+        let kept = name_out.unwrap_or_else(|| store::untagged(&img.id));
+        store::keep(&kept, &packed)?;
         Ok(img.id)
     });
     match r {

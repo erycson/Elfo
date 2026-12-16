@@ -10,7 +10,7 @@ section: 入门
 ## 要求
 
 - 64 位 Windows 主机：Windows 10 1803 或更高版本（在 Windows 11 上开发和测试）。内存管理器使用该版本引入的 NT 内存占位符（placeholder）。
-- Rust 1.88 或更高版本（2024 edition）。
+- Rust 1.89 或更高版本（2024 edition）。
 - 可选，用于测试 fixture：安装了 `ziglang` 包的 Python，以及用于下载 Alpine 软件包的网络访问。
 
 ## 从源码构建

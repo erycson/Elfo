@@ -217,6 +217,7 @@ fn exec(req: &Value, base: &Path) -> i32 {
             .stack_size(256 << 10)
             .spawn(move || {
                 let mut seen = 0usize;
+                let mut size = None;
                 while !done.load(std::sync::atomic::Ordering::Acquire) {
                     let data = std::fs::read(base.with_extension("sig")).unwrap_or_default();
                     for s in data.iter().skip(seen) {
@@ -224,6 +225,14 @@ fn exec(req: &Value, base: &Path) -> i32 {
                         let _ = crate::signals::kill(pid as u64, u64::from(*s));
                     }
                     seen = seen.max(data.len());
+                    // A new window size is told as a terminal does.
+                    let now = std::fs::read(base.with_extension("size")).ok();
+                    if now != size {
+                        size = now;
+                        let _p = crate::threads::port_host();
+                        let winch = u64::from(crate::signals::SIGWINCH);
+                        let _ = crate::signals::kill(pid as u64, winch);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
             });

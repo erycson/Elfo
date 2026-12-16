@@ -5,6 +5,7 @@ mod acl;
 mod afd;
 mod alu;
 mod api;
+mod attest;
 mod audio;
 mod bell;
 mod blkio;
@@ -12,6 +13,7 @@ mod build_cache;
 mod builder;
 mod bulk;
 mod caps;
+mod cdi;
 mod charge;
 mod cli;
 mod compose;
@@ -25,6 +27,7 @@ mod endpoints;
 mod engine;
 mod exec;
 mod files;
+mod forward;
 mod fsemu;
 mod futex;
 mod gpu;
@@ -53,6 +56,7 @@ mod ports;
 mod process;
 mod procfs;
 mod procs;
+mod progress;
 mod project;
 mod ram;
 mod registry;
@@ -68,6 +72,7 @@ mod sha256;
 mod signals;
 mod simd;
 mod sites;
+mod ssh_agent;
 mod stack;
 mod status;
 mod store;
@@ -215,6 +220,11 @@ fn main() {
     if env::var_os("ELFO_TTY").is_some_and(|v| v == "1") {
         tty::enable();
         tty::grab_console();
+        tty::watch_size(|| {
+            let _p = threads::port_host();
+            let group = -i64::from(tty::foreground());
+            let _ = signals::kill(group as u64, u64::from(signals::SIGWINCH));
+        });
     }
     // `run` only returns on error (Ok carries Infallible), so the only case is Err.
     let Err(e) = match &image {
@@ -384,7 +394,11 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
             if !quiet {
                 names.iter().for_each(|n| {
                     if cmd == "load" {
-                        println!("Loaded image: {n}");
+                        if store::is_untagged(n) {
+                            println!("Loaded image ID: {n}");
+                        } else {
+                            println!("Loaded image: {n}");
+                        }
                     }
                 });
             }
@@ -471,6 +485,8 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
         return image::prepare_of(&e, None);
     }
     let mut compose = e.compose()?;
+    // SAFETY: there is still only one thread, before any loader work.
+    unsafe { cdi::hand_over() };
     if let Some(c) = compose.as_mut() {
         fix_ports(&e, c)?;
     }
@@ -557,6 +573,12 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
         }
         // SAFETY: the server thread only reads the environment saved at start.
         unsafe { env::set_var(api::VAR_SOCKET, &socket) };
+    }
+    if !matches!(mode, sandbox::Mode::AppContainer)
+        && let Err(e) = forward::serve()
+    {
+        eprintln!("[loader] {e}");
+        exit(1);
     }
     match mode {
         sandbox::Mode::AppContainer => match sandbox::run_appcontainer(&e, compose.as_ref()) {

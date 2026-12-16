@@ -26,6 +26,5 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 
 ## 仍有差异
 
-- Docker API（`elfo api`）没有 BuildKit 服务：`docker build` 需要 `DOCKER_BUILDKIT=0`。对运行中的容器执行 `docker rename` 会被拒绝。
 - 内存加 swap 会计入有内容的页面和每次 `read` 写入的数据。程序用自身指令清零的页面（对新内存做 `memset`），如果在 loader 查看之前就被 Windows 换出，会被系统直接回收，因而不计入。
-- 构建不转发 SSH agent，不生成证明（attestation），缓存只保存在文件夹中，而不是 registry 中。
+- 构建缓存不与 BuildKit 共享：缓存键是 Elfo 自己的。

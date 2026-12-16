@@ -53,7 +53,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 | `restart` | `stop` 之后执行 `start` |
 | `rm [-f] [-v] [-l]` | 正在运行的容器需要 `-f`，它会以 0 的宽限期停止容器 |
 | `pause` / `unpause` | 挂起和恢复整个进程树 |
-| `rename` | 不允许用于正在运行的容器 |
+| `rename` | 运行中的容器也可以；其他容器按新名称找到它 |
 | `wait` | 每 100 ms 轮询一次并打印退出码 |
 | `logs` | `-f`、`--tail/-n`、`-t`、`--since`、`--until`。Elfo 记录每一行的写入时间，`-t` 和时间过滤使用该时间。`--details` 会被接受但没有效果。 |
 | `update` | `--restart`、`-m`、`--memory-swap`、`--memory-reservation`、`--kernel-memory`、`--pids-limit`、`--cpus`、`-c`、`--cpu-period`、`--cpu-quota`、`--cpu-rt-*`、`--cpuset-*`、`--blkio-weight`。运行中的容器立即采用新限制。由 Compose 创建的容器同样适用。 |
@@ -94,6 +94,10 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 | `--annotation`、`--volume-driver`、`--platform` | 注解会被保存并由 `inspect` 显示。只有 `local` 卷驱动。平台必须是 `linux/amd64`。 |
 | `--sig-proxy` | 使用 `start -a` 和 `attach` 时,Ctrl+C 会以 `SIGINT` 发送给容器,命令继续等待。使用 `--sig-proxy=false` 时,命令分离并以 130 退出,容器继续运行。 |
 | `use_api_socket` | 把 Docker API socket 交给容器(见 [Docker API](#docker-api))。 |
+
+### CDI 设备
+
+与 Docker 一样，`--device vendor.com/class=name`（Compose 的 `devices` 和 `RUN --device` 中也可使用）会加入 [CDI](https://github.com/cncf-tags/container-device-interface) 规范列出的内容：环境变量、挂载、设备节点和用户组。规范是 `ELFO_HOME\etc\cdi` 和 `ELFO_HOME\var\run\cdi`（后者优先）中的 `.json` 和 `.yaml` 文件，`docker info` 会列出其中的设备。挂载的 `hostPath` 是 Windows 路径；设备节点须是 `--device` 接受的设备。带 `hooks` 的规范会被拒绝，因为这些 hook 是 Linux 主机上的程序。没有规范时，`nvidia.com/gpu` 就是 `--gpus` 的显卡。构建中使用设备需要 `--allow device`，除非规范用 `org.mobyproject.buildkit.device.autoallow` 注解了它；没有提供者的设备会被忽略，除非标记为 `required`。
 
 ## 图形程序
 
@@ -218,7 +222,9 @@ docker -H npipe:////./pipe/elfo_engine ps
 
 不带 `-H` 时监听命名管道 `npipe:////./pipe/elfo_engine`，只有你的 Windows 用户可以打开。`-H` 也接受 `tcp://127.0.0.1:2375` 和 `unix://<路径>`，可以重复使用。TCP 地址没有身份验证：能访问它的人就能控制 Elfo。`DOCKER_HOST` 可让整个终端中的客户端指向该服务器。
 
-`docker build` 默认使用 BuildKit，而该 API 不提供 BuildKit：请设置 `DOCKER_BUILDKIT=0`，或使用 `elfo build`。
+`docker build`、`docker buildx build` 和 `docker compose build` 按默认设置即可使用：该 API 提供 BuildKit 控制服务和客户端会话（构建上下文、命名上下文、secret、registry 凭据和 `-o` 输出）。`DOCKER_BUILDKIT=0` 仍然选择经典构建器。`docker buildx du`、`docker builder prune` 和 `docker buildx history`（`ls`、`inspect`、`logs`、`rm`）读取同一份缓存以及最近 50 次构建（`ELFO_HOME\buildhistory`）。
+
+终端窗口大小随客户端变化（容器与 exec 的 `resize`），程序会收到 `SIGWINCH`。
 
 容器可以通过 `-v /var/run/docker.sock:/var/run/docker.sock`、`--use-api-socket` 或 Compose 的 `use_api_socket` 获得该 socket；此时 Elfo 会为它提供 API，无需运行 `elfo api`。和 Docker 一样，这样的容器可以控制镜像、容器和卷，并能挂载你的用户可读的任何文件夹。
 
