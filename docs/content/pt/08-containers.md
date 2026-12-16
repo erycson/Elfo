@@ -107,7 +107,7 @@ elfo run --gui minha-imagem meu-programa
 - O compositor roda dentro do sandbox; só os pixels prontos chegam ao processo dono das janelas, por memória compartilhada. Precisa do sandbox (com `ELFO_SANDBOX=0` não há janelas).
 - Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (ponteiro e teclado), `wl_output`, `wl_data_device_manager` (área de transferência), `xdg_wm_base`, `xdg-decoration`.
 - X11: o protocolo principal (janelas, desenho, pixmaps, eventos, seleções), as extensões XKEYBOARD, XInput2 (com rolagem suave), MIT-SHM, RENDER e BIG-REQUESTS e as tarefas de um gerenciador de janelas, então nenhum outro é necessário (uma imagem pode rodar o seu, veja abaixo). As fontes do núcleo X são desenhadas com a Consolas do Windows. Programas X também têm a área de transferência do Windows.
-- Não suportado: as extensões X RandR e GLX, renderização pela GPU (o desenho é feito em software, na memória compartilhada), arrastar e soltar e imagens na área de transferência.
+- Não suportado: a extensão X GLX, renderização pela GPU (o desenho é feito em software, na memória compartilhada), arrastar e soltar e imagens na área de transferência.
 - Testado com o terminal `foot`, o `xterm`, o `xclock` e o `xeyes` do Alpine e com os programas de teste do próprio Elfo (`fixtures/musl/wayland.c` e `x11.c`), e com programas GTK 3, GTK 4, Qt 5 (`keepassxc`, pelo X11) e Qt 6 (`qterminal`), no Wayland e no X11. Com a extensão SHAPE, janelas não retangulares mantêm o formato no Windows (o `xeyes` mostra só os olhos), e onde a janela não recebe o ponteiro o clique vai para o que está embaixo.
 
 ### Áreas de trabalho completas
@@ -134,7 +134,7 @@ elfo run --gui meu-desktop
 
 - `ENV XDG_SESSION_TYPE=x11` avisa ao Elfo que a imagem é uma área de trabalho: os toolkits são apontados para o X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`) e `WAYLAND_DISPLAY` não é definido, para nenhum programa abrir janela fora da área de trabalho.
 - Teclas como Alt+F4 vão para a área de trabalho. Saia dela com Alt+Tab ou pela barra de tarefas do Windows; fechar a janela "Elfo" pela barra de tarefas encerra a sessão.
-- A tela mantém o tamanho com que começou, pois não há a extensão RandR. Não há D-Bus de sistema, então o que depende dele, como o gerenciamento de energia, não está presente.
+- A tela começa com o tamanho do monitor principal e acompanha a resolução dele; o `xrandr` lista os tamanhos comuns, troca para um deles e aceita modos novos. Não há D-Bus de sistema, então o que depende dele, como o gerenciamento de energia, não está presente.
 
 ## Som
 

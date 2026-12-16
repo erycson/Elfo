@@ -1,6 +1,6 @@
 // An X11 program with no libraries: it speaks the protocol itself, draws with the core
 // requests, MIT-SHM and RENDER, reads the pixels back and reports what happens.
-// `x11 [draw | shape | fixes | copy TEXT | paste | bench FRAMES]`.
+// `x11 [draw | shape | fixes | randr | copy TEXT | paste | bench FRAMES]`.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -370,6 +370,46 @@ static void fixes(void) {
     printf("warp %d %d\n", m[20], m[22]);
 }
 
+// RandR: the output, its mode, and a smaller screen for a while.
+static void randr(void) {
+    uint8_t m[32];
+    int notify;
+    int major = extension("RANDR", &notify);
+    uint32_t root;
+    REQ(major, 0, 1, 6);
+    reply(m);
+    printf("randr %u.%u\n", at32(m + 8), at32(m + 12));
+    REQ(14 /* GetGeometry */, 0, 0x26);
+    reply(m);
+    root = 0x26;
+    uint16_t width = m[16] | m[17] << 8, height = m[18] | m[19] << 8;
+    REQ(major, 25, root);
+    reply(m);
+    int modes = m[20];
+    uint32_t crtc, output;
+    memcpy(&crtc, extra, 4);
+    memcpy(&output, extra + 4, 4);
+    printf("resources %d %d %d\n", m[16], m[18], modes > 0);
+    REQ(major, 9, output, 0);
+    reply(m);
+    // Past the 32 bytes read: the clones and name lengths, the CRTCs, modes, clones, name.
+    uint16_t length;
+    memcpy(&length, extra + 2, 2);
+    printf("output %d %.*s\n", m[24], length, extra + 4 + 4 * (m[26] + m[28] + extra[0]));
+    REQ(major, 20, crtc, 0);
+    reply(m);
+    printf("crtc %d\n", (m[16] | m[17] << 8) == width && (m[18] | m[19] << 8) == height);
+    REQ(major, 4, root, 1);
+    REQ(major, 7, root, 800 | 600 << 16, 200, 150);
+    event(notify, m);
+    printf("changed %d %d\n", m[24] | m[25] << 8, m[26] | m[27] << 8);
+    REQ(14, 0, root);
+    reply(m);
+    printf("geometry %d %d\n", m[16] | m[17] << 8, m[18] | m[19] << 8);
+    REQ(major, 7, root, width | height << 16, 200, 150);
+    event(notify, m);
+}
+
 // Puts `text` in the clipboard as programs do: owns CLIPBOARD and answers requests.
 static void copy(const char *text) {
     uint8_t m[32];
@@ -450,6 +490,8 @@ int main(int argc, char **argv) {
         shape();
     else if (argc > 1 && !strcmp(argv[1], "fixes"))
         fixes();
+    else if (argc > 1 && !strcmp(argv[1], "randr"))
+        randr();
     else
         draw();
     return 0;

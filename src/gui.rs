@@ -84,6 +84,8 @@ pub const E_POPUP_DONE: u32 = 11;
 pub const E_CLIPBOARD: u32 = 12;
 /// A window moved: `a`, `b` are where its content is on the screen.
 pub const E_MOVE: u32 = 13;
+/// The monitor of Windows has another resolution: `a`, `b` are its size.
+pub const E_SCREEN: u32 = 14;
 
 /// State bits of `E_CONFIGURE`.
 pub const MAXIMIZED: u32 = 1;

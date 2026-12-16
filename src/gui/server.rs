@@ -305,7 +305,7 @@ enum Object {
     Seat(u32),
     Pointer(u32),
     Keyboard,
-    Output,
+    Output(u32),
     Subcompositor,
     Subsurface(u32),
     DataManager,
@@ -976,7 +976,7 @@ impl Server {
                 1 => c.delete(id),
                 _ => {}
             },
-            Object::Keyboard | Object::Output => c.delete(id),
+            Object::Keyboard | Object::Output(_) => c.delete(id),
             Object::Subcompositor => match op {
                 0 => c.delete(id),
                 _ => {
@@ -1228,7 +1228,7 @@ impl Server {
                     drop(c.event(new, 3).u32(1));
                     drop(c.event(new, 2));
                 }
-                Object::Output
+                Object::Output(version)
             }
             "wl_subcompositor" => Object::Subcompositor,
             "wl_data_device_manager" => Object::DataManager,
@@ -1738,9 +1738,42 @@ impl Server {
 
     // ───────────── events of the windows ─────────────
 
+    fn screen_changed(&mut self, w: i32, h: i32) {
+        if let Some(x) = &mut self.x11 {
+            x.screen_of_windows(w, h);
+        }
+        let size = (w.max(1) as u32, h.max(1) as u32);
+        if self.screen == size {
+            return;
+        }
+        self.screen = size;
+        for c in self.clients.iter_mut().flatten() {
+            for output in c.of_kind(|o| matches!(o, Object::Output(_))) {
+                drop(
+                    c.event(output, 1)
+                        .u32(3)
+                        .u32(size.0)
+                        .u32(size.1)
+                        .u32(60_000),
+                );
+                // Version 2 closes a group of changes with `done`.
+                if c.of_kind(|o| matches!(o, Object::Output(2..)))
+                    .contains(&output)
+                {
+                    drop(c.event(output, 2));
+                }
+            }
+        }
+    }
+
     fn host_event(&mut self, kind: u32, window: u32, a: i32, b: i32, states: u32) {
         if kind == E_CLIPBOARD {
             self.clipboard_changed(a != 0);
+            return;
+        }
+        // Every window of Windows tells it: all but the first change nothing.
+        if kind == E_SCREEN {
+            self.screen_changed(a, b);
             return;
         }
         if window >= x11::HOST_IDS {

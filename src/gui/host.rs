@@ -1213,6 +1213,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         // SAFETY: the default handling.
         return unsafe { DefWindowProcW(hwnd, msg, w, l) };
     };
+    if msg == WM_DISPLAYCHANGE {
+        let size = (l as u32 & 0xffff, l as u32 >> 16);
+        emit(E_SCREEN, id, size.0 as i32, size.1 as i32, 0);
+    }
     let button = match msg {
         WM_LBUTTONDOWN | WM_LBUTTONUP => Some((0x110, 1)),
         WM_RBUTTONDOWN | WM_RBUTTONUP => Some((0x111, 2)),

@@ -1287,6 +1287,7 @@ impl X11 {
         }
         self.forget_window_selections(window);
         self.fixes.forget_window(window);
+        self.randr.forget_window(window);
     }
 
     pub(super) fn host_window_gone(&mut self, host: u32) {

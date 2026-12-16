@@ -7,6 +7,7 @@ mod desktop;
 mod draw;
 mod font;
 mod input;
+mod randr;
 mod region;
 mod render;
 mod requests;
@@ -57,7 +58,13 @@ const SHM_EVENT: u8 = 65;
 const SHM_ERROR: u8 = 128;
 const RENDER: u8 = 130;
 const RENDER_ERROR: u8 = 140;
-const EXTENSIONS: [(&str, u8, u8, u8); 7] = [
+const EXTENSIONS: [(&str, u8, u8, u8); 8] = [
+    (
+        "RANDR",
+        randr::RANDR,
+        randr::RANDR_EVENT,
+        randr::RANDR_ERROR,
+    ),
     (
         "XFIXES",
         xfixes::XFIXES,
@@ -285,6 +292,7 @@ pub struct X11 {
     input: input::State,
     selection: selection::State,
     fixes: xfixes::State,
+    randr: randr::State,
     /// A window manager of the container has the screen, see `desktop`.
     desktop: bool,
     fonts: HashMap<(u32, u32), Rc<font::Font>>,
@@ -330,6 +338,7 @@ impl X11 {
             input: input::State::new(keysyms),
             selection: selection::State::default(),
             fixes: xfixes::State::default(),
+            randr: randr::State::new(screen),
             desktop: false,
             fonts: HashMap::new(),
         };
@@ -579,7 +588,6 @@ impl X11 {
             bits_per_pixel,
             scanline_pad: 32,
         };
-        let millimeters = |pixels: i32| (pixels * 254 / 960) as u16;
         let setup = Setup {
             status: 1,
             protocol_major_version: 11,
@@ -806,6 +814,7 @@ impl X11 {
         self.forget_client_input(i);
         self.forget_client_selections(i);
         self.fixes.forget_client(i, mine);
+        self.randr.forget_client(i);
         self.check_window_manager();
     }
 
@@ -1208,4 +1217,9 @@ impl X11 {
     fn hosted(&self, host: u32) -> Option<u32> {
         self.shown.get(&host).map(|s| s.window)
     }
+}
+
+/// The size of so many pixels at 96 to the inch.
+fn millimeters(pixels: i32) -> u16 {
+    (pixels * 254 / 960) as u16
 }
