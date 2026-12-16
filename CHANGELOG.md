@@ -29,7 +29,8 @@ sound, game controllers, the graphics card and a much larger GUI.
 ### Added
 
 - NFS volumes with `sec=krb5`, `krb5i` and `krb5p`, through a Kerberos client of Elfo's own: the
-  machine's `krb5.keytab`, a credential cache per user and `krb5.conf`, in `ELFO_HOME`.
+  machine's `krb5.keytab`, a credential cache per user and `krb5.conf`, in `ELFO_HOME`. The AES
+  and Camellia enctypes are spoken, and referrals between realms are followed.
 - **API and CLI:** the Docker Engine API (`elfo api`) and `use_api_socket`; a BuildKit service,
   so `docker build`, `docker buildx` and `docker compose build` work with their defaults;
   renaming of running containers; untagged (`<none>`) images.
