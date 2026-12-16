@@ -334,6 +334,14 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
         |g| {
             not_virtual(g)?;
             crate::cred::delete(g)?;
+            if super::is_volume_target(g) {
+                // A file cannot be unlinked as a folder, nor a folder as a file.
+                return Err(match (stat_guest(g)?.is_dir(), dir) {
+                    (true, false) => -EISDIR,
+                    (false, true) => -ENOTDIR,
+                    _ => -EBUSY,
+                });
+            }
             with(|t| {
                 if let Some(key) = ram_key(t, g) {
                     if t.tmpfs.contains(&key) || Space::is_mount(&key) {
@@ -407,6 +415,9 @@ pub fn rename(
     crate::cred::folder(&destination)?;
     if destination.starts_with(&format!("{origin}/")) {
         return Err(-EINVAL);
+    }
+    if super::is_volume_target(&origin) || super::is_volume_target(&destination) {
+        return Err(-EBUSY);
     }
     let dir = inotify::active() && stat_guest(&origin).is_ok_and(|s| s.is_dir());
     let r = with(|t| match (ram_key(t, &origin), ram_key(t, &destination)) {

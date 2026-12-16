@@ -248,6 +248,8 @@ fn clone_process(
     let locked = crate::files::has_locks()
         .then(locks::Warning::new)
         .flatten();
+    // Also before it: the child holds what is open, and the last to close it is told apart.
+    let open = crate::files::share_descriptions();
     // The temp FS lock covers the clone and the child's registration (memory is created before it).
     let temp_fs = crate::ram::common::lock();
     inherit_handles();
@@ -305,6 +307,9 @@ fn clone_process(
         crate::gpu::in_child();
         crate::limits::publish_to_oom_killer();
         futex::in_child();
+        // By the child itself: it may close before its parent learns its pid.
+        open.iter()
+            .for_each(|&at| locks::handed(at, std::process::id()));
         crate::files::in_child();
         crate::afd::in_child();
         crate::bell::in_child();
@@ -352,6 +357,9 @@ fn clone_process(
         crate::files::fifo::to_child(info.pid as u32);
         crate::files::inotify::to_child(info.pid as u32);
         crate::sysv::to_child(info.pid as u32);
+    }
+    if st < 0 {
+        open.iter().for_each(|&at| locks::handed(at, 0));
     }
     drop(temp_fs);
     // A guest thread holds back the next fork by itself; a loader one (health check, `docker
@@ -711,6 +719,8 @@ fn end(code: u32) -> ! {
     // Shared writable mappings must go back to the file before exiting.
     crate::nfs::client::finish();
     crate::mm::flush_shared();
+    // Before the parent hears of the end, as on Linux.
+    crate::files::report_closed();
     // A forked process tells its parent it ended before Windows takes it down, so what the parent
     // could notice is released here. With other threads still running, the parent waits for Windows.
     let tell = CLONED.load(Ordering::Relaxed) && threads::alone();

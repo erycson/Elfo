@@ -508,11 +508,16 @@ fn write(e: &Fd, to: u32, s: &mut Output, copies: &mut Vector, k: &mut u32) -> R
                 s.n(u64::from(b));
             }
             s.n(mark.id());
+            s.n(mark.hand());
         }
         Fd::Dir {
-            entries, pos, name, ..
+            mark,
+            entries,
+            pos,
+            name,
         } => {
             s.n(DIR);
+            s.n(mark.hand());
             s.s(name.as_bytes());
             s.n(*pos as u64);
             s.n(entries.len() as u64);
@@ -535,6 +540,7 @@ fn write(e: &Fd, to: u32, s: &mut Output, copies: &mut Vector, k: &mut u32) -> R
             s.n(node.in_flight());
             s.n(pos.in_flight());
             s.n(mark.id());
+            s.n(mark.hand());
             for b in [*readable, *writable, *append] {
                 s.n(u64::from(b));
             }
@@ -615,6 +621,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             let (append, readable, writable) = (yes(e.n()), yes(e.n()), yes(e.n()));
             let mark = locks::Mark::disk(&f);
             mark.define_id(e.n());
+            mark.arrived(e.n());
             Fd::File {
                 mark,
                 f,
@@ -625,11 +632,14 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             }
         }
         DIR => {
+            let holders = e.n();
             let name = e.text();
             let pos = e.n() as usize;
             let entries = (0..e.n()).map(|_| (e.text(), e.n() as u8)).collect();
+            let mark = locks::Mark::name(&name);
+            mark.arrived(holders);
             Fd::Dir {
-                mark: locks::Mark::name(&name),
+                mark,
                 entries,
                 pos,
                 name,
@@ -640,6 +650,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             let pos = Cursor::receive(e.n());
             let mark = locks::Mark::ram(node.meta.ino);
             mark.define_id(e.n());
+            mark.arrived(e.n());
             Fd::Ram {
                 node,
                 pos,

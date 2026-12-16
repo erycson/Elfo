@@ -1489,3 +1489,200 @@ fn host_writes_in_a_bind_raise_inotify() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// As on Linux, a file is closed only when the last descriptor of its open description is:
+/// duplicates and the descriptors a forked child holds count.
+#[test]
+fn inotify_tells_a_close_by_the_last_descriptor() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-lastclose-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("close.sh"),
+        "B=/bin/busybox\n\
+         $B mkdir /t /t/d\n\
+         $B inotifyd - /t/d:nw >/t/ev & W=$!\n\
+         $B sleep 1\n\
+         exec 3>/t/d/f 4>&3\n\
+         exec 3>&-\n\
+         $B touch /t/d/one-left\n\
+         exec 4>&-\n\
+         exec 3>/t/d/g\n\
+         ($B sleep 1; $B touch /t/d/child-ends) &\n\
+         exec 3>&-\n\
+         wait $!\n\
+         exec 3>/t/d/h\n\
+         $B true 3>&-\n\
+         $B touch /t/d/child-gone\n\
+         exec 3>&-\n\
+         $B sleep 1\n\
+         $B kill $W\n\
+         $B cat /t/ev\n",
+    )
+    .expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY close.sh /close.sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let out = ok(
+        &home,
+        &["run", "--rm", "bb:1", "/bin/busybox", "sh", "/close.sh"],
+    );
+    // The close events of the files, among the creations.
+    let order: Vec<&str> = out
+        .lines()
+        .filter_map(|l| {
+            let mut field = l.split('\t');
+            let (event, name) = (field.next()?, field.nth(1)?);
+            match (event, name) {
+                ("w", "f" | "g" | "h") => Some(name),
+                ("n", "one-left" | "child-ends" | "child-gone") => Some(name),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        order,
+        ["one-left", "f", "child-ends", "g", "child-gone", "h"],
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `docker cp` into a running container's own files is seen by its watchers, as new files that
+/// take the place of the old ones; a volume's mount point cannot be removed or replaced.
+#[test]
+fn cp_raises_inotify_and_a_mount_point_is_busy() {
+    use std::io::{BufRead, BufReader, Read};
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-cpwatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    let (single, from) = (root.join("single"), root.join("one"));
+    std::fs::write(&single, "keep\n").expect("write");
+    std::fs::write(&from, "copied\n").expect("write");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("watch.sh"),
+        "B=/bin/busybox\n\
+         $B rm /single 2>&1; $B mv /single /moved 2>&1\n\
+         $B mkdir /t /t/d\n\
+         $B inotifyd - /t/d:nwyd & P=$!\n\
+         $B sleep 1\n\
+         echo ready\n\
+         until [ -f /t/stop ]; do $B sleep 0.2; done\n\
+         $B kill $P\n",
+    )
+    .expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY watch.sh /watch.sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let name = format!("cpwatch-{}", std::process::id());
+    let mut run = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["run", "--rm", "--name", &name, "-v"])
+        .arg(format!("{}:/single", single.display()))
+        .args(["bb:1", "/bin/busybox", "sh", "/watch.sh"])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+    let mut out = BufReader::new(run.stdout.take().expect("piped"));
+    let mut before = String::new();
+    while !before.ends_with("ready\n") {
+        assert!(out.read_line(&mut before).expect("read") > 0, "{before}");
+    }
+    assert_eq!(before.matches("Resource busy").count(), 2, "{before}");
+    let from = from.to_str().expect("utf8");
+    ok(&home, &["cp", from, &format!("{name}:/t/d/one")]);
+    ok(&home, &["cp", from, &format!("{name}:/t/d/one")]);
+    fails(&home, &["cp", from, &format!("{name}:/single")], "busy");
+    ok(&home, &["cp", from, &format!("{name}:/t/stop")]);
+    let mut after = String::new();
+    out.read_to_string(&mut after).expect("read");
+    assert!(run.wait().expect("wait").success());
+    let mut lines: Vec<&str> = after.lines().collect();
+    lines.dedup();
+    assert_eq!(
+        lines,
+        [
+            "n\t/t/d\tone",
+            "w\t/t/d\tone",
+            "d\t/t/d\tone",
+            "n\t/t/d\tone",
+            "w\t/t/d\tone",
+        ],
+        "{after}"
+    );
+    assert_eq!(std::fs::read(&single).expect("read"), b"keep\n");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The process that was following the host's changes for a watch exits: a forked child that
+/// holds the same inotify instance goes on being told.
+#[test]
+fn a_forked_child_takes_over_the_host_changes() {
+    use std::io::{BufRead, BufReader, Read};
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-heir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx, data) = (root.join("home"), root.join("ctx"), root.join("data"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::create_dir_all(&data).expect("create the folder");
+    std::fs::copy(fixture("musl/inotify"), ctx.join("inotify")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY inotify /inotify\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "heir:1", ctx.to_str().expect("utf8")],
+    );
+    let mut run = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["run", "--rm", "-v"])
+        .arg(format!("{}:/data", data.display()))
+        .args(["heir:1", "/inotify", "heir", "/data"])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+    let mut out = BufReader::new(run.stdout.take().expect("piped"));
+    let mut before = String::new();
+    while !before.ends_with("parent gone 0\n") {
+        assert!(out.read_line(&mut before).expect("read") > 0, "{before}");
+    }
+    // The child takes over when it finds its parent gone.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    for name in ["host", "end"] {
+        std::fs::write(data.join(name), "x").expect("write");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let mut after = String::new();
+    out.read_to_string(&mut after).expect("read");
+    assert!(run.wait().expect("wait").success());
+    assert_eq!(after, "heir host\nheir end\n");
+    let _ = std::fs::remove_dir_all(&root);
+}

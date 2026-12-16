@@ -54,13 +54,12 @@ pub struct Object {
 
 fn state<const N: usize>(node: &RamNode) -> [u64; N] {
     let mut b = [[0u8; 8]; N];
-    node.read_at(0, b.as_flattened_mut());
+    node.load(b.as_flattened_mut());
     b.map(u64::from_le_bytes)
 }
 
 fn write<const N: usize>(node: &RamNode, v: [u64; N]) -> Result<(), i64> {
-    node.write_at(0, v.map(u64::to_le_bytes).as_flattened())
-        .map(drop)
+    node.store(v.map(u64::to_le_bytes).as_flattened())
 }
 
 fn now(clock: u64) -> u64 {

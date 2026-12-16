@@ -536,6 +536,12 @@ fn volume_of(guest: &str) -> Option<(&'static Volume, String)> {
         .map(|v| (v, key[v.guest.len()..].to_string()))
 }
 
+/// Whether a volume is mounted exactly at `guest`: Linux answers EBUSY to removing or moving
+/// the mount point itself.
+fn is_volume_target(guest: &str) -> bool {
+    volume_of(guest).is_some_and(|(_, rest)| rest.is_empty())
+}
+
 /// With `read_only: true` the root is read-only except for these prefixes (the `tmpfs` mounts).
 static READ_ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
@@ -1753,35 +1759,93 @@ fn watch_fd(fd: u64, bits: u32) {
     }
 }
 
-pub fn close(fd: u64) -> i64 {
-    if inotify::active() {
-        let bits = with_fd(fd, |e| match e {
-            Fd::File { writable, .. } | Fd::Ram { writable, .. } => Some(if *writable {
+/// The mark of the open file description of a file or folder.
+fn description(e: &Fd) -> Option<&locks::Mark> {
+    match e {
+        Fd::File { mark, .. } | Fd::Ram { mark, .. } | Fd::Dir { mark, .. } => Some(mark),
+        _ => None,
+    }
+}
+
+/// The close event of `e`, if the `here` descriptors of this process that share its
+/// description are all that is left of it.
+fn closing(e: &Fd, here: usize) -> Option<(u32, String, bool)> {
+    let (bits, name, dir) = match e {
+        Fd::File { writable, name, .. } | Fd::Ram { writable, name, .. } => {
+            let bits = if *writable {
                 inotify::IN_CLOSE_WRITE
             } else {
                 inotify::IN_CLOSE_NOWRITE
-            }),
-            Fd::Dir { .. } => Some(inotify::IN_CLOSE_NOWRITE),
-            _ => None,
-        });
-        if let Ok(Some(bits)) = bits {
-            watch_fd(fd, bits);
+            };
+            (bits, name, false)
+        }
+        Fd::Dir { name, .. } => (inotify::IN_CLOSE_NOWRITE, name, true),
+        _ => return None,
+    };
+    (description(e)?.closing(here) && inotify::active()).then(|| (bits, name.clone(), dir))
+}
+
+/// Lets go of descriptors taken out of the table, telling inotify of those that were the last.
+fn released(entries: impl IntoIterator<Item = Fd>) {
+    for e in entries {
+        let event = closing(&e, 1);
+        drop(e);
+        if let Some((bits, name, dir)) = event {
+            inotify::event(bits, &name, dir);
         }
     }
+}
+
+/// The process is ending, and with it its descriptors.
+pub fn report_closed() {
+    if !inotify::active() {
+        return;
+    }
+    let events: Vec<_> = with(|t| {
+        let mut here = BTreeMap::new();
+        for e in t.fds.iter().flatten() {
+            if let Some(m) = description(e) {
+                here.entry(m.local_id()).or_insert((e, 0)).1 += 1;
+            }
+        }
+        here.values().filter_map(|&(e, n)| closing(e, n)).collect()
+    });
+    for (bits, name, dir) in events {
+        inotify::event(bits, &name, dir);
+    }
+}
+
+/// Before a fork: the child will hold the descriptions of the table too.
+pub fn share_descriptions() -> Vec<u64> {
+    with(|t| {
+        let mut seen = BTreeSet::new();
+        t.fds
+            .iter()
+            .flatten()
+            .filter_map(description)
+            .filter(|m| seen.insert(m.local_id()))
+            .map(locks::Mark::hand)
+            .collect()
+    })
+}
+
+pub fn close(fd: u64) -> i64 {
     let flushed = with_fd(fd, |e| match e {
         Fd::Ram { node, .. } if node.remote() != 0 => crate::nfs::client::flush_node(node),
         _ => Ok(()),
     })
     .and_then(|r| r);
-    let closed = with(|t| match t.fds.get_mut(fd as usize) {
+    let gone = with(|t| match t.fds.get_mut(fd as usize) {
         Some(slot @ Some(_)) => {
-            *slot = None;
+            let e = slot.take();
             t.cloexec.remove(&(fd as usize));
             wait::forget(t, fd);
-            0
+            e
         }
-        _ => -EBADF,
+        _ => None,
     });
+    let closed = if gone.is_some() { 0 } else { -EBADF };
+    released(gone);
     match flushed {
         Err(e) if closed == 0 => e,
         _ => closed,
@@ -1854,10 +1918,11 @@ pub fn mark_cloexec(fd: u64, yes: bool) {
 
 /// execve: closes what has FD_CLOEXEC.
 pub fn close_in_exec() {
-    with(|t| {
+    let gone = with(|t| {
+        let mut gone = Vec::new();
         for i in std::mem::take(&mut t.cloexec) {
             if let Some(slot) = t.fds.get_mut(i) {
-                *slot = None;
+                gone.extend(slot.take());
                 sigio::forget(i as u64);
             }
         }
@@ -1870,7 +1935,9 @@ pub fn close_in_exec() {
             })
             .collect();
         pty::on_exec(&masters);
+        gone
     });
+    released(gone);
 }
 
 /// FIONREAD: bytes a read delivers without waiting (pipes and sockets).
@@ -3667,7 +3734,8 @@ pub fn dup(fd: u64, min: u64) -> i64 {
 
 /// dup2(old, new): copies `old` to `new`, closing what was at `new`.
 pub fn dup2(old: u64, new: u64) -> i64 {
-    with(|t| {
+    let mut replaced = None;
+    let r = with(|t| {
         let copy = match t.fds.get(old as usize) {
             Some(Some(e)) => match clone_entry(e) {
                 Ok(c) => c,
@@ -3682,10 +3750,12 @@ pub fn dup2(old: u64, new: u64) -> i64 {
         if t.fds.len() <= n {
             t.fds.resize_with(n + 1, || None);
         }
-        t.fds[n] = Some(copy);
+        replaced = t.fds[n].replace(copy);
         t.cloexec.remove(&n);
         n as i64
-    })
+    });
+    released(replaced);
+    r
 }
 
 /// If `fd` is the guest's console (stdout=1 or stderr=2 in the table), returns the handle number.

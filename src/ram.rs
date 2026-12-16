@@ -113,6 +113,9 @@ struct Node {
     remote: u64,
     /// The server's mark of the content last seen.
     change: u64,
+    /// A descriptor of it went to another container, and the file is now guarded by the lock
+    /// of the bus too.
+    crossed: u32,
 }
 
 const SEAL_SEAL: u32 = 1;
@@ -521,9 +524,59 @@ impl RamNode {
         RamNode::near(common::bus_base(), S_IFREG | 0o644)
     }
 
-    /// The locks that guard the file.
+    /// The locks that guard a counter kept in the file (eventfd, timerfd): the container's,
+    /// and the bus's only once another container has it. The bus lock is one for all
+    /// containers, so taking it for the others would make them wait for each other.
     pub fn held_lock(&self) -> (common::Lock, Option<common::BusLock>) {
-        common::lock_at(self.no)
+        if !common::in_bus(self.no) {
+            return common::lock_at(self.no);
+        }
+        let own = common::lock();
+        // SAFETY: a live node; `crossed` is set with this lock held, or before the other
+        // container has the file.
+        let crossed = unsafe { (*(self.no as *const Node)).crossed } != 0;
+        (own, crossed.then(common::bus_lock))
+    }
+
+    /// Copies the counter out of, or into, the memory this process already mapped, under
+    /// [`Self::held_lock`]. `false`: it has not yet, and must go the whole way.
+    fn counter(&self, len: usize, copy: impl FnOnce(*mut u8)) -> bool {
+        let _t = self.held_lock();
+        let local = self.local.lock().expect("RAM file mutex poisoned");
+        // SAFETY: a live node, whose segments stay where they are: it was written when made and
+        // never grows.
+        let n = unsafe { &mut *(self.no as *mut Node) };
+        // SAFETY: vector of Seg.
+        let seg = unsafe { n.segs.slice::<Seg>() }.first().copied();
+        match (seg, local.first().and_then(Option::as_ref)) {
+            (Some(s), Some(l)) if s.id == l.id && s.with >= len as u64 => {
+                copy(l.view as *mut u8);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn load(&self, buf: &mut [u8]) {
+        let len = buf.len();
+        // SAFETY: `len` bytes are committed in the view.
+        let done = self.counter(len, |v| unsafe {
+            std::ptr::copy_nonoverlapping(v, buf.as_mut_ptr(), len)
+        });
+        if !done {
+            self.read_at(0, buf);
+        }
+    }
+
+    pub fn store(&self, data: &[u8]) -> Result<(), i64> {
+        // SAFETY: as in `load`.
+        let done = self.counter(data.len(), |v| unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), v, data.len())
+        });
+        if done {
+            return Ok(());
+        }
+        self.write_at(0, data).map(drop)
     }
 
     /// Before a descriptor goes to the container of root `root`: that process holds the content
@@ -533,6 +586,9 @@ impl RamNode {
             return;
         }
         self.with(|n, l| {
+            if root != crate::tree::root() {
+                n.crossed = 1;
+            }
             for i in 0..n.segs.len() {
                 // SAFETY: vector of Seg; `i` within it.
                 let held = unsafe { n.segs.slice::<Seg>() }[i];

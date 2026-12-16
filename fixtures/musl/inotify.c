@@ -52,7 +52,49 @@ static void write_file(const char *path, const char *t) {
     close(fd);
 }
 
+// `heir DIR`: a process watches DIR, forks and exits; its child goes on reading the events of
+// what the host does there.
+static int heir(const char *dir) {
+    int done[2];
+    if (pipe(done))
+        return 1;
+    pid_t a = fork();
+    if (a == 0) {
+        int ino = inotify_init1(0);
+        if (inotify_add_watch(ino, dir, IN_CREATE) < 0)
+            _exit(1);
+        if (fork() != 0)
+            _exit(0);
+        close(done[0]);
+        for (;;) {
+            char buf[4096] __attribute__((aligned(8)));
+            int n = read(ino, buf, sizeof buf);
+            if (n <= 0)
+                _exit(1);
+            for (char *p = buf; p < buf + n;) {
+                struct inotify_event *ev = (void *)p;
+                printf("heir %s\n", ev->name);
+                fflush(stdout);
+                if (!strcmp(ev->name, "end"))
+                    _exit(0);
+                p += sizeof *ev + ev->len;
+            }
+        }
+    }
+    close(done[1]);
+    int status = 1;
+    waitpid(a, &status, 0);
+    printf("parent gone %d\n", status);
+    fflush(stdout);
+    char c;
+    while (read(done[0], &c, 1) > 0) {
+    }
+    return status;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 2 && !strcmp(argv[1], "heir"))
+        return heir(argv[2]);
     char dir[200], f[256], g[256], d[256];
     snprintf(dir, sizeof dir, "%s/w", argc > 1 ? argv[1] : "/tmp");
     mkdir(dir, 0755);
