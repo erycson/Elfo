@@ -169,13 +169,9 @@ fn context(name: &str) -> PathBuf {
 }
 
 impl Daemon {
-    /// The context as `/ctx`.
+    /// The context as `/ctx`, with the modes a `docker` client on Windows gives the files.
     fn take_context(&self, ctx: &Path) {
         self.copy_in(ctx, "/ctx");
-        // The modes the files have for Elfo: `docker cp` keeps those Windows gives them.
-        let o = self
-            .sh("find /ctx -type f -exec chmod 644 {} + && find /ctx -type d -exec chmod 755 {} +");
-        assert!(o.status.success(), "{}", describe(&o));
     }
 }
 
@@ -415,8 +411,12 @@ fn http_and_git_sources_have_the_keys_of_buildkit() {
     std::fs::create_dir_all(work.join("sub")).expect("create");
     std::fs::write(work.join("r.txt"), "first\n").expect("write");
     std::fs::write(work.join("sub/s.txt"), "below\n").expect("write");
+    // The modes are those git records, whatever the files look like.
+    std::fs::write(work.join("sub/run.txt"), "set\n").expect("write");
+    std::fs::write(work.join("sub/plain.sh"), "#!/bin/sh\n").expect("write");
     git(&work, &["init", "-q", "-b", "main"]);
     git(&work, &["add", "."]);
+    git(&work, &["update-index", "--chmod=+x", "sub/run.txt"]);
     git(&work, &["commit", "-q", "-m", "one"]);
     git(&work, &["tag", "-a", "-m", "v1", "v1"]);
     git(&site, &["clone", "-q", "--bare", "work", "repo.git"]);

@@ -488,15 +488,21 @@ fn extract(items: &[tar::Item], dest: &Path) -> Result<(), String> {
             continue;
         }
         let to = crate::files::host_join(dest, rel)?;
+        let chmod = || {
+            crate::files::disk::change_mode(&to, i.mode & 0o7777)
+                .map_err(|e| format!("{}: {e}", to.display()))
+        };
         match i.kind {
             tar::DIR => {
-                std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?
+                std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+                chmod()?;
             }
             tar::FILE => {
                 if let Some(p) = to.parent() {
                     std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
                 }
                 std::fs::write(&to, &i.data).map_err(|e| format!("{}: {e}", to.display()))?;
+                chmod()?;
             }
             tar::LINK => {
                 if let Some(p) = to.parent() {
@@ -658,7 +664,18 @@ impl GitSource {
             "--depth",
             "1",
         ])?;
-        if !self.keep {
+        // Windows has no executable bit: git's index says which files have it.
+        let staged = git(&["ls-files", "-s", "-z", "--recurse-submodules"])?;
+        for entry in staged.split('\0') {
+            if let Some((stage, path)) = entry.split_once('\t')
+                && stage.starts_with("100644")
+            {
+                set_mode(&crate::files::host_join(&dir, path)?, 0o644)?;
+            }
+        }
+        if self.keep {
+            git_folder_modes(&dir.join(".git"))?;
+        } else {
             let _ = std::fs::remove_dir_all(dir.join(".git"));
         }
         let root = if self.subdir.is_empty() {
@@ -668,6 +685,27 @@ impl GitSource {
         };
         Ok((root, dir))
     }
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
+    crate::files::disk::change_mode(path, mode).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The files of a `.git` folder are 0644, except the hooks, which are scripts.
+fn git_folder_modes(folder: &Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            git_folder_modes(&path)?;
+        } else if !std::fs::read(&path)
+            .map_err(|e| e.to_string())?
+            .starts_with(b"#!")
+        {
+            set_mode(&path, 0o644)?;
+        }
+    }
+    Ok(())
 }
 
 /// The object and the reference `wanted` stands for in the output of `git ls-remote`: a

@@ -686,10 +686,6 @@ fn parents_tail(rel: &str, skip: usize) -> String {
         .join("/")
 }
 
-fn is_executable(data: &[u8]) -> bool {
-    data.starts_with(b"#!") || data.starts_with(b"\x7fELF")
-}
-
 /// Copies the host folder or file into the stage. `dest_dir`: the destination is a folder.
 fn host_copy(
     nodes: &mut Nodes,
@@ -702,7 +698,9 @@ fn host_copy(
     let meta = std::fs::metadata(origin).map_err(|e| format!("{}: {e}", origin.display()))?;
     if meta.is_dir() {
         dirs_until(nodes, dest);
+        let (mode, _) = crate::files::host_info(origin).map_err(|e| e.to_string())?;
         if let Some(n) = nodes.get_mut(dest) {
+            n.mode = S_IFDIR | (mode & 0o7777);
             n.uid = owner.0;
             n.gid = owner.1;
         }
@@ -741,8 +739,9 @@ fn host_copy(
         }
     } else {
         let data = std::fs::read(origin).map_err(|e| format!("{}: {e}", origin.display()))?;
-        let mode = if is_executable(&data) { 0o755 } else { 0o644 };
-        put(nodes, dest, S_IFREG | mode, owner.0, owner.1, data.into());
+        // As a `docker` client on Windows: 0755, unless the file has a mode recorded on it.
+        let (mode, _) = crate::files::host_info(origin).map_err(|e| e.to_string())?;
+        put(nodes, dest, mode, owner.0, owner.1, data.into());
     }
     Ok(())
 }

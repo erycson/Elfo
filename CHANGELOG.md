@@ -11,6 +11,9 @@ sound, game controllers, the graphics card and a much larger GUI.
 
 ### Upgrade notes
 
+- Files copied from a Windows folder into an image now have mode `0755`, as with a `docker`
+  client on Windows (before: `0644`, and `0755` for programs). Use `COPY --chmod` for another
+  mode. The modes of a tar context and of a git repository are kept.
 - `elfo build -o <path>` with a plain path now writes a folder, as `docker buildx` does. Use
   `-o type=docker,dest=file.tar` for a tar archive.
 - A Dockerfile with `# syntax=docker/dockerfile:...` now runs that frontend image, which is
