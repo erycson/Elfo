@@ -33,6 +33,11 @@ pub const PLACE: u8 = 9;
 pub const FONT: u8 = 10;
 /// The sizes a window can be given: window, smallest width and height, largest (0: none).
 pub const LIMITS: u8 = 11;
+/// The shape of a window: window, 0 for what exists and 1 for what takes the pointer, 1 if
+/// shaped, then left, top, right and bottom of each rectangle.
+pub const SHAPE: u8 = 12;
+/// Most rectangles of a shape.
+pub const MAX_SHAPE: usize = 1 << 14;
 
 /// Largest text that goes through the clipboard.
 pub const MAX_CLIPBOARD: usize = 16 << 20;

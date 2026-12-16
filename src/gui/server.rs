@@ -147,7 +147,7 @@ struct Buffer {
     alpha: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Rect {
     pub(super) x: i32,
     pub(super) y: i32,

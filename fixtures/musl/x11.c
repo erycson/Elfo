@@ -1,6 +1,6 @@
 // An X11 program with no libraries: it speaks the protocol itself, draws with the core
 // requests, MIT-SHM and RENDER, reads the pixels back and reports what happens.
-// `x11 [draw | copy TEXT | paste | bench FRAMES]`.
+// `x11 [draw | shape | copy TEXT | paste | bench FRAMES]`.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -274,6 +274,56 @@ static void draw(void) {
     printf("key %d %d\n", m[1], at32(extra) - at32(extra + 4) == 0x20);
 }
 
+// SHAPE: a child window cut by rectangles and by a bitmap shows its parent where it is not.
+static void shape(void) {
+    uint8_t m[32];
+    int notify;
+    int major = extension("SHAPE", &notify);
+    uint32_t w = window("x11 shape");
+    uint32_t child = new_id();
+    // 40 x 40 at 10,10, black.
+    uint32_t create[] = {child, w, 10 | 10 << 16, 40 | 40 << 16, 0 | 1 << 16, visual, 1 << 1, 0};
+    request(1, 24, create, 8, NULL, 0);
+    REQ(8, 0, child);
+    REQ(major, 6, child, 1);
+    // Set the bounding shape to two squares of 10.
+    uint32_t set[] = {0, child, 0, 0 | 0, 10 | 10 << 16, 20 | 20 << 16, 10 | 10 << 16};
+    request(major, 1, set, 7, NULL, 0);
+    event(notify, m);
+    printf("notify %d %d %d %d %d\n", at32(m + 4) == child, m[1], m[8] | m[9] << 8,
+           m[12] | m[13] << 8, m[20]);
+    printf("cut %06x %06x %06x\n", pixel(w, 15, 15), pixel(w, 25, 25), pixel(w, 35, 35));
+    REQ(major, 5, child);
+    reply(m);
+    printf("extents %d %d %d %d\n", m[8], m[9], m[16], m[18]);
+    // Take one square away with a subtraction, then ask what is left.
+    uint32_t cut[] = {3, child, 0, 0 | 0, 10 | 10 << 16};
+    request(major, 1, cut, 5, NULL, 0);
+    REQ(major, 8, child, 0);
+    reply(m);
+    printf("left %u %d %d %d\n", at32(m + 8), extra[0], extra[2], extra[4]);
+    // A bitmap: only its set pixels stay.
+    uint32_t bitmap = new_id(), gc = new_id();
+    REQ(53, 1, bitmap, w, 40 | 40 << 16);
+    REQ(55, 0, gc, bitmap, 1 << 2, 0);
+    REQ(70, 0, bitmap, gc, 0, 40 | 40 << 16);
+    REQ(56, 0, gc, 1 << 2, 1);
+    REQ(70, 0, bitmap, gc, 0, 40 | 20 << 16);
+    REQ(major, 2, 0, child, 0, bitmap);
+    printf("mask %06x %06x\n", pixel(w, 45, 15), pixel(w, 45, 45));
+    // The window itself, and where it takes the pointer.
+    uint32_t round[] = {0, w, 0, 0, 100 | 50 << 16};
+    request(major, 1, round, 5, NULL, 0);
+    uint32_t input[] = {0 | 2 << 8, w, 0};
+    request(major, 1, input, 3, NULL, 0);
+    REQ(major, 8, w, 2);
+    reply(m);
+    printf("input %u\n", at32(m + 8));
+    // No mask: the whole window again.
+    REQ(major, 2, 0, child, 0, 0);
+    printf("whole %06x\n", pixel(w, 45, 45));
+}
+
 // Puts `text` in the clipboard as programs do: owns CLIPBOARD and answers requests.
 static void copy(const char *text) {
     uint8_t m[32];
@@ -350,6 +400,8 @@ int main(int argc, char **argv) {
         paste();
     else if (argc > 2 && !strcmp(argv[1], "bench"))
         bench(atoi(argv[2]));
+    else if (argc > 1 && !strcmp(argv[1], "shape"))
+        shape();
     else
         draw();
     return 0;

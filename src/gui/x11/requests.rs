@@ -11,6 +11,7 @@ macro_rules! reply {
         $self.reply($i, &$($kind)::+ { sequence: 0, length: 0, $($field)* })
     };
 }
+pub(super) use reply;
 
 const STRUCTURE_NOTIFY: u32 = 1 << 17;
 const SUBSTRUCTURE_NOTIFY: u32 = 1 << 19;
@@ -920,6 +921,15 @@ impl X11 {
             }
             R::SetScreenSaver(_) | R::ForceScreenSaver(_) | R::ChangeHosts(_) => {}
             R::SetAccessControl(_) | R::SetCloseDownMode(_) | R::NoOperation(_) => {}
+            r @ (R::ShapeQueryVersion(_)
+            | R::ShapeRectangles(_)
+            | R::ShapeMask(_)
+            | R::ShapeCombine(_)
+            | R::ShapeOffset(_)
+            | R::ShapeQueryExtents(_)
+            | R::ShapeSelectInput(_)
+            | R::ShapeInputSelected(_)
+            | R::ShapeGetRectangles(_)) => self.shape_request(i, r)?,
             R::ListHosts(_) => {
                 reply!(
                     self,

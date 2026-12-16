@@ -741,6 +741,10 @@ fn rows() -> Vec<Row> {
     let mut seen = BTreeSet::new();
     for n in c::names() {
         let st = c::read(&n);
+        // Being removed as it was listed.
+        if st.is_empty() {
+            continue;
+        }
         let pid = c::running(&n);
         let reg = pid.map(status::all_fields).unwrap_or_default();
         let state = if pid.is_some() {

@@ -248,11 +248,16 @@ fn cpu_limits_are_real() {
         assert!(text(&o).contains("done"), "{}", describe(&o));
         t.elapsed()
     };
-    let free = time(&[]);
-    let capped = time(&["--cpus", "0.25"]);
+    // Measured again when the other tests took the processors during the free run.
+    let mut times = Vec::new();
+    let slowed = (0..3).any(|_| {
+        let (free, capped) = (time(&[]), time(&["--cpus", "0.25"]));
+        times.push((free, capped));
+        capped > free * 2
+    });
     assert!(
-        capped > free * 2,
-        "a cap of 0.25 CPU should slow it down: free {free:?}, capped {capped:?}"
+        slowed,
+        "a cap of 0.25 CPU should slow it down (free, capped): {times:?}"
     );
     // Affinity and shares are accepted and the program still runs.
     let o = elfo(

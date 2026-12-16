@@ -7,9 +7,11 @@ mod desktop;
 mod draw;
 mod font;
 mod input;
+mod region;
 mod render;
 mod requests;
 mod selection;
+mod shape;
 mod wm;
 mod xinput;
 mod xkb;
@@ -54,8 +56,9 @@ const SHM_EVENT: u8 = 65;
 const SHM_ERROR: u8 = 128;
 const RENDER: u8 = 130;
 const RENDER_ERROR: u8 = 140;
-const EXTENSIONS: [(&str, u8, u8, u8); 5] = [
+const EXTENSIONS: [(&str, u8, u8, u8); 6] = [
     ("BIG-REQUESTS", BIGREQ, 0, 0),
+    ("SHAPE", shape::SHAPE, shape::SHAPE_EVENT, 0),
     ("MIT-SHM", SHM, SHM_EVENT, SHM_ERROR),
     ("RENDER", RENDER, 0, RENDER_ERROR),
     ("XKEYBOARD", xkb::XKB, xkb::XKB_EVENT, xkb::XKB_ERROR),
@@ -171,6 +174,10 @@ struct Win {
     host: Option<u32>,
     /// Where its window of Windows was last asked to be.
     placed: (i32, i32),
+    /// Bounding, clip and input regions (none: all of the window), see `shape`.
+    shape: [Option<region::Region>; 3],
+    /// The clients told when they change.
+    shape_watchers: Vec<usize>,
 }
 
 impl Win {
@@ -202,6 +209,8 @@ impl Win {
             properties: HashMap::new(),
             host: None,
             placed: (0, 0),
+            shape: [None, None, None],
+            shape_watchers: Vec::new(),
         };
         w.discard();
         Some(w)
@@ -247,6 +256,8 @@ struct Shown {
     pixels: *mut u8,
     view: usize,
     size: (i32, i32),
+    /// What the window server was told of the bounding and input regions.
+    shape: [Option<region::Region>; 2],
 }
 
 pub struct X11 {
@@ -779,6 +790,7 @@ impl X11 {
         for r in self.resources.values_mut() {
             if let Resource::Window(w) = r {
                 w.masks.retain(|m| m.0 != i);
+                w.shape_watchers.retain(|&c| c != i);
             }
         }
         self.forget_client_input(i);
@@ -993,15 +1005,18 @@ impl X11 {
             else {
                 return;
             };
-            let shown = Shown {
+            let mut shown = Shown {
                 window,
                 pixels,
                 view,
                 size,
+                shape: [None, None],
             };
-            if let Some(old) = self.shown.insert(host, shown) {
+            if let Some(old) = self.shown.remove(&host) {
                 server::unmap_view(old.view);
+                shown.shape = old.shape;
             }
+            self.shown.insert(host, shown);
             if let Some(w) = self.window_mut(window) {
                 w.host = Some(host);
                 w.placed = at;
@@ -1014,6 +1029,7 @@ impl X11 {
                 h: size.1,
             };
         }
+        self.tell_shape(window, host);
         let area = area.intersect(Rect {
             x: 0,
             y: 0,
@@ -1044,6 +1060,30 @@ impl X11 {
         server::request(PRESENT, &words, &[]);
     }
 
+    /// Tells the window server the shape of a window, when it changed.
+    fn tell_shape(&mut self, window: u32, host: u32) {
+        for (slot, kind) in [shape::BOUNDING, shape::INPUT].into_iter().enumerate() {
+            let Some(w) = self.window(window) else {
+                return;
+            };
+            let now = &w.shape[kind];
+            if self.shown.get(&host).is_none_or(|s| s.shape[slot] == *now) {
+                continue;
+            }
+            let now = now.clone();
+            let mut data = Vec::new();
+            for r in now.iter().flat_map(|r| r.rects()).take(MAX_SHAPE) {
+                for v in [r.x, r.y, r.x.saturating_add(r.w), r.y.saturating_add(r.h)] {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            server::request(SHAPE, &[host, slot as u32, u32::from(now.is_some())], &data);
+            if let Some(s) = self.shown.get_mut(&host) {
+                s.shape[slot] = now;
+            }
+        }
+    }
+
     /// Draws a window and its children over `out`, inside `clip` (both in toplevel
     /// coordinates).
     fn compose(
@@ -1067,6 +1107,30 @@ impl X11 {
         if inside.w <= 0 || inside.h <= 0 {
             return;
         }
+        // A shaped window and its children show only inside its shape.
+        match w.visible() {
+            Some(visible) => {
+                for &r in visible.offset(at.0, at.1).rects() {
+                    let part = inside.intersect(r);
+                    if part.w > 0 && part.h > 0 {
+                        self.compose_part(w, at, part, out, width, depth);
+                    }
+                }
+            }
+            None => self.compose_part(w, at, inside, out, width, depth),
+        }
+    }
+
+    /// Draws the part of a window that is inside `inside`.
+    fn compose_part(
+        &self,
+        w: &Win,
+        at: (i32, i32),
+        inside: Rect,
+        out: &mut [u32],
+        width: usize,
+        depth: u32,
+    ) {
         if !w.input_only {
             let translucent = depth > 0 && w.img.depth == 32;
             for y in inside.y..inside.y + inside.h {
@@ -1102,7 +1166,11 @@ impl X11 {
                 let edge = outer.intersect(inside);
                 for y in edge.y..edge.y + edge.h {
                     for x in edge.x..edge.x + edge.w {
-                        if x < inner.0 || y < inner.1 || x >= inner.0 + c.w || y >= inner.1 + c.h {
+                        if (x < inner.0 || y < inner.1 || x >= inner.0 + c.w || y >= inner.1 + c.h)
+                            && c.shape[shape::BOUNDING]
+                                .as_ref()
+                                .is_none_or(|r| r.contains(x - inner.0, y - inner.1))
+                        {
                             out[y as usize * width + x as usize] = c.border_pixel;
                         }
                     }

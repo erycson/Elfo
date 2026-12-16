@@ -2,6 +2,8 @@
 //! Wayland window, painted from the section the compositor writes. All windows belong to one
 //! thread; input is sent back as fixed-size records through a pipe.
 
+mod shape;
+
 use super::keymap::Keymap;
 use super::*;
 use std::collections::HashMap;
@@ -55,6 +57,7 @@ enum Command<'a> {
     },
     Title(u32, &'a str),
     Limits(u32, [u32; 4]),
+    Shape(u32, u32, Option<Vec<[i32; 4]>>),
     Destroy(u32),
     Action(u32, u32),
     Place(u32, (i32, i32)),
@@ -79,6 +82,11 @@ struct Window {
     cursor: Option<usize>,
     /// Smallest and largest content the program takes (0: any).
     limits: [u32; 4],
+    /// Rectangles of the shape and of where the pointer is taken (none: everywhere).
+    shape: Option<Vec<[i32; 4]>>,
+    input: Option<Vec<[i32; 4]>>,
+    /// The window has a region now.
+    region: bool,
 }
 
 #[derive(Default)]
@@ -327,6 +335,20 @@ pub fn request(
             server,
             &Command::Limits(word(0)?, [word(1)?, word(2)?, word(3)?, word(4)?]),
         ),
+        SHAPE => {
+            let rects = data.get(12..).ok_or_else(bad)?;
+            if rects.len() % 16 != 0 || rects.len() / 16 > MAX_SHAPE {
+                return Err(bad());
+            }
+            let rects = rects.as_chunks::<16>().0.iter().map(|r| {
+                std::array::from_fn(|k| {
+                    let v = i32::from_le_bytes(std::array::from_fn(|b| r[k * 4 + b]));
+                    v.clamp(-(1 << 16), 1 << 16)
+                })
+            });
+            let rects = (word(2)? != 0).then(|| rects.collect());
+            send(server, &Command::Shape(word(0)?, word(1)?, rects));
+        }
         DESTROY => send(server, &Command::Destroy(word(0)?)),
         ACTION => send(server, &Command::Action(word(0)?, word(1)?)),
         CURSOR => {
@@ -443,6 +465,7 @@ fn run(command: &Command<'_>) {
                 w.limits = limits.map(|v| v.min(1 << 15));
             }
         }),
+        Command::Shape(id, kind, ref rects) => shape::set(id, kind, rects.clone()),
         Command::Destroy(id) => {
             let window = state(|s| {
                 let w = s.windows.remove(&id)?;
@@ -927,6 +950,9 @@ fn buffer(
                 restore: None,
                 cursor: None,
                 limits: [0; 4],
+                shape: None,
+                input: None,
+                region: false,
             },
         );
     });
@@ -1329,6 +1355,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             done
         }
+        WM_NCHITTEST => {
+            let at = POINT {
+                x: i32::from(l as u16 as i16),
+                y: i32::from((l >> 16) as u16 as i16),
+            };
+            if shape::takes(id, hwnd, at) == Some(false) {
+                HTTRANSPARENT as LRESULT
+            } else {
+                // SAFETY: the default handling.
+                unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            }
+        }
+        WM_TIMER if w == shape::TIMER => {
+            shape::follow(id, hwnd);
+            0
+        }
         WM_MOVE => {
             moved(id, hwnd);
             0
@@ -1336,6 +1378,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_SIZE => {
             if w as u32 != SIZE_MINIMIZED {
                 configure(id, hwnd);
+                shape::apply(id, hwnd);
             }
             0
         }

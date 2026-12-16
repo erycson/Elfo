@@ -447,6 +447,7 @@ impl X11 {
                             && y >= c.y
                             && x < c.x + c.w + 2 * c.border
                             && y < c.y + c.h + 2 * c.border
+                            && c.takes_input(x - c.x - c.border, y - c.y - c.border)
                     })
             })
             .copied()
@@ -461,10 +462,9 @@ impl X11 {
         };
         let (rx, ry) = self.input.root;
         let (x, y) = self.origin(at);
-        if !self
-            .window(at)
-            .is_some_and(|w| rx >= x && ry >= y && rx < x + w.w && ry < y + w.h)
-        {
+        if !self.window(at).is_some_and(|w| {
+            rx >= x && ry >= y && rx < x + w.w && ry < y + w.h && w.takes_input(rx - x, ry - y)
+        }) {
             return ROOT;
         }
         for _ in 0..64 {
