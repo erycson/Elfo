@@ -19,7 +19,8 @@
 //!   access, as on Linux.
 //!
 //! The name, the size and the index live in the memory common to the process tree (`common`): fork's
-//! parent and child see the same file. Each section has its handle delivered to all processes.
+//! parent and child see the same file. In the sandbox the first process of
+//! the container keeps each section's handle and the others take theirs when they open the file.
 //!
 //! Lock order: file TABLE -> mm STATE -> tree (`common`) -> bus -> this node. This node never
 //! calls mm.
@@ -88,8 +89,10 @@ struct Seg {
     id: u64,
     /// Bytes committed from the start of the segment.
     with: u64,
-    /// `(pid, handle)`: the section handle delivered to each process of the tree. It is what keeps the
-    /// section alive while the file exists; only whoever releases the segment closes it.
+    /// `(pid, handle)`: the section handles that keep the section alive while the file exists; only
+    /// whoever releases the segment closes them. In the sandbox the first process of each container
+    /// that reaches the file holds one, and the others take theirs from it when they open it (see
+    /// [`lazy`]); otherwise every process of the tree holds one.
     copies: Vector,
 }
 
@@ -241,8 +244,42 @@ fn leave(owners: &mut Vector, mut holds: impl FnMut(u32) -> bool) {
     }
 }
 
-/// Delivers the section to all processes of the tree.
+/// Whether only the first process of each container holds the handles of the file at `near`. It
+/// takes the sandbox, where the end of the first process ends the others; handing every section
+/// to every process makes `fork` slower with each file. Files in the memory of all containers
+/// keep the handles in the processes that have them.
+fn lazy(near: u64) -> bool {
+    static SANDBOXED: OnceLock<bool> = OnceLock::new();
+    *SANDBOXED.get_or_init(crate::sandbox::is_child) && !common::in_bus(near)
+}
+
+/// A handle of this process to a segment, from one of the processes that hold it.
+fn open_held(copies: &Vector) -> Option<Section> {
+    // SAFETY: vector of (pid, handle).
+    let held = unsafe { copies.slice::<(u32, u32)>() };
+    match held.iter().find(|c| c.0 == self_pid()) {
+        Some(c) => section::duplicate_local(c.1).ok(),
+        None => held
+            .iter()
+            .find_map(|&(pid, h)| section::take_from(pid, h))
+            .map(Section::owned),
+    }
+}
+
+/// Delivers the section to the processes that keep it.
 fn distribute(sec: &Section, copies: &mut Vector, owners: &mut Vector, homes: &Vector) {
+    if lazy(copies.home()) {
+        let mut roots = common::members(copies.home());
+        roots.push(crate::tree::root());
+        roots.sort_unstable();
+        roots.dedup();
+        for pid in roots {
+            if let Some(h) = sec.keep_in(pid) {
+                copies.push((pid, h)).expect("common memory");
+            }
+        }
+        return;
+    }
     let mut pids = common::processes(copies.home());
     // What is in the bus is held by processes of other containers too.
     let holders = if common::in_bus(copies.home()) {
@@ -374,8 +411,22 @@ pub fn adopt(heap: u64) {
         let n = unsafe { &mut *(no as *mut Node) };
         // SAFETY: vector of Seg.
         for s in unsafe { n.segs.slice::<Seg>() } {
-            if s.id != 0 {
+            if s.id == 0 {
+                continue;
+            }
+            if !lazy(no) {
                 own_copy(&mut s.copies);
+                continue;
+            }
+            // SAFETY: vector of (pid, handle).
+            if unsafe { s.copies.slice::<(u32, u32)>() }
+                .iter()
+                .any(|c| c.0 == self_pid())
+            {
+                continue;
+            }
+            if let Some(h) = open_held(&s.copies).and_then(|sec| sec.keep_in(self_pid())) {
+                s.copies.push((self_pid(), h)).expect("common memory");
             }
         }
     }
@@ -442,6 +493,9 @@ pub fn to_child(child: u32) {
         if open.contains(&no) {
             enter(&mut n.owners, child);
         }
+        if lazy(no) {
+            continue;
+        }
         // SAFETY: vector of Seg.
         for s in unsafe { n.segs.slice::<Seg>() } {
             let mut i = s.copies.len();
@@ -457,7 +511,7 @@ pub fn to_child(child: u32) {
                 .iter()
                 .find(|c| c.0 == self_pid())
                 .map(|c| c.1);
-            if let Some(h) = my {
+            if let Some(h) = my.filter(|&h| section::inherited(h)) {
                 s.copies.push((child, h)).expect("common memory");
             }
         }
@@ -497,8 +551,12 @@ fn local<'a>(n: &mut Node, l: &'a mut Vec<Option<Local>>, i: usize) -> Result<&'
     }
     if l[i].as_ref().is_none_or(|x| x.id != s.id) {
         // SAFETY: vector of Seg; `i` exists.
-        let h = own_copy(&mut unsafe { n.segs.slice::<Seg>() }[i].copies).ok_or(-ENOMEM)?;
-        let sec = section::duplicate_local(h)?;
+        let copies = &mut unsafe { n.segs.slice::<Seg>() }[i].copies;
+        let sec = if lazy(copies.home()) {
+            open_held(copies).ok_or(-ENOMEM)?
+        } else {
+            section::duplicate_local(own_copy(copies).ok_or(-ENOMEM)?)?
+        };
         let View { base, .. } = section::map(&sec, 0, n.step, PAGE_READWRITE, None)?;
         l[i] = Some(Local {
             id: s.id,

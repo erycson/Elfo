@@ -9,8 +9,9 @@ use windows_sys::Wdk::Foundation::NtClose;
 use windows_sys::Wdk::Storage::FileSystem::{NtCreateSection, NtFlushVirtualMemory};
 use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
-    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, NTSTATUS, SetHandleInformation,
+    CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle,
+    GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, NTSTATUS,
+    SetHandleInformation,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
@@ -128,6 +129,40 @@ impl Section {
         })
         .flatten()
     }
+}
+
+/// What a handle that only keeps a section alive is granted: enough to open and map it (query,
+/// write, read, execute) and `READ_CONTROL`, which tells it apart from every other handle, so
+/// that [`fork`](crate::process) does not give the clone a copy of it.
+pub const KEPT_ACCESS: u32 = 0x0002_000F;
+
+impl Section {
+    /// Like [`Section::delivery`], but the handle only keeps the section alive: it is not
+    /// inherited by the processes `pid` starts.
+    pub fn keep_in(&self, pid: u32) -> Option<u32> {
+        with_process(pid, |p| {
+            let mut h: HANDLE = std::ptr::null_mut();
+            // SAFETY: valid handles; the access is a subset of the source's.
+            let ok = unsafe {
+                DuplicateHandle(GetCurrentProcess(), self.0, p, &mut h, KEPT_ACCESS, 0, 0)
+            };
+            (ok != 0).then_some(h as u32)
+        })
+        .flatten()
+    }
+
+    /// Takes ownership of handle `h` of this process.
+    pub fn owned(h: u32) -> Section {
+        Section(h as usize as HANDLE)
+    }
+}
+
+/// Whether a clone of this process got handle `h`.
+pub fn inherited(h: u32) -> bool {
+    let mut flags = 0;
+    // SAFETY: any value; fails if it is not a handle.
+    let ok = unsafe { GetHandleInformation(h as usize as HANDLE, &mut flags) };
+    ok != 0 && flags & HANDLE_FLAG_INHERIT != 0
 }
 
 /// Own handle for the section that `h` (a handle of this process) refers to.

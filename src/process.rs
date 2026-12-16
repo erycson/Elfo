@@ -647,7 +647,10 @@ fn inherit_handles() {
     const OBJ_INHERIT: u64 = 2;
     for i in 0..buf[0] as usize {
         // Most were already made inheritable by an earlier fork.
-        if buf[2 + 5 * i + 4] & OBJ_INHERIT != 0 {
+        // And those that only keep a section alive (see `section::KEPT_ACCESS`) stay here.
+        if buf[2 + 5 * i + 4] & OBJ_INHERIT != 0
+            || buf[2 + 5 * i + 3] as u32 == crate::section::KEPT_ACCESS
+        {
             continue;
         }
         let h = buf[2 + 5 * i] as usize as HANDLE;
