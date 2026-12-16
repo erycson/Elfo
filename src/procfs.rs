@@ -270,6 +270,11 @@ pub fn lookup(guest: &str) -> Option<Entry> {
     if guest == "/sys/class/net" || guest.starts_with("/sys/class/net/") {
         return net_class(guest.strip_prefix("/sys/class/net")?.trim_matches('/'));
     }
+    if crate::input::enabled()
+        && (guest == "/sys/class/input" || guest.starts_with("/sys/class/input/"))
+    {
+        return input_class(guest.strip_prefix("/sys/class/input")?.trim_matches('/'));
+    }
     let p = parts(guest)?;
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
@@ -897,6 +902,48 @@ fn net_class(rest: &str) -> Option<Entry> {
         )
         .into_bytes(),
     ))
+}
+
+/// /sys/class/input: the controllers plugged in.
+fn input_class(rest: &str) -> Option<Entry> {
+    let nodes = crate::input::nodes();
+    let dir = |names: &[(&str, u8)]| {
+        Some(Entry::Dir(
+            names.iter().map(|n| (n.0.to_string(), n.1)).collect(),
+        ))
+    };
+    if rest.is_empty() {
+        return Some(Entry::Dir(
+            nodes.iter().map(|n| (n.name(), DT_DIR)).collect(),
+        ));
+    }
+    let (name, file) = rest.split_once('/').unwrap_or((rest, ""));
+    let node = *nodes.iter().find(|n| n.name() == name)?;
+    let text = match file {
+        "" => return dir(&[("dev", DT_REG), ("uevent", DT_REG), ("device", DT_DIR)]),
+        "device" => return dir(&[("name", DT_REG), ("id", DT_DIR)]),
+        "device/id" => {
+            return dir(&[
+                ("bustype", DT_REG),
+                ("vendor", DT_REG),
+                ("product", DT_REG),
+                ("version", DT_REG),
+            ]);
+        }
+        "dev" => format!("13:{}", node.minor()),
+        "uevent" => format!(
+            "MAJOR=13\nMINOR={}\nDEVNAME=input/{}",
+            node.minor(),
+            node.name()
+        ),
+        "device/name" => "Microsoft X-Box 360 pad".into(),
+        "device/id/bustype" => "0003".into(),
+        "device/id/vendor" => "045e".into(),
+        "device/id/product" => "028e".into(),
+        "device/id/version" => "0110".into(),
+        _ => return None,
+    };
+    Some(Entry::File(format!("{text}\n").into_bytes()))
 }
 
 /// Kernel parameters a container sees, with Docker's values (and what `sysctls` changed).

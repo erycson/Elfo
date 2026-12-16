@@ -1,5 +1,7 @@
 //! The side of `elfo.exe`: reads the controllers with XInput and writes what changed to the
-//! pipe of each open device. `ELFO_GAMEPAD_TEST` stands one made-up controller in for them.
+//! pipe of each open device, closing it when the controller is unplugged. `ELFO_GAMEPAD_TEST`
+//! stands made-up controllers in for them: `1` for one that stays, or the path of a file whose
+//! content is the mask of those plugged in.
 
 use std::fs::File;
 use std::io::Write;
@@ -11,6 +13,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState};
 
+use super::joy::Joystick;
 use super::{AXES, BUTTONS, EV_ABS, EV_KEY, EV_SYN, Pad};
 
 /// How often the controllers are read.
@@ -20,6 +23,8 @@ const USERS: u32 = 4;
 struct Reader {
     ino: u64,
     slot: u32,
+    /// Set for a `/dev/input/js*` device.
+    joy: Option<Joystick>,
     clock: u64,
     pipe: File,
     last: Pad,
@@ -31,9 +36,20 @@ static RUMBLING: Mutex<[Option<Instant>; 4]> = Mutex::new([None; 4]);
 /// Strength of the strong motor of the made-up controller, shown as its right trigger.
 static MADE_UP: Mutex<u8> = Mutex::new(0);
 
-fn made_up() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ELFO_GAMEPAD_TEST").is_some())
+/// The mask of made-up controllers, when `ELFO_GAMEPAD_TEST` is set.
+fn made_up() -> Option<u32> {
+    static ON: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+    let value = ON
+        .get_or_init(|| std::env::var_os("ELFO_GAMEPAD_TEST"))
+        .as_ref()?;
+    Some(if value == "1" {
+        1
+    } else {
+        std::fs::read_to_string(value)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 #[repr(C)]
@@ -68,8 +84,8 @@ fn xinput() -> Option<(Get, Set)> {
 }
 
 fn read(user: u32) -> Option<Pad> {
-    if made_up() {
-        return (user == 0).then(|| Pad {
+    if let Some(mask) = made_up() {
+        return (user < USERS && mask & 1 << user != 0).then(|| Pad {
             buttons: 0x1000,
             triggers: [0, *MADE_UP.lock().unwrap_or_else(|e| e.into_inner())],
             sticks: [1000, 0, 0, 0],
@@ -81,17 +97,16 @@ fn read(user: u32) -> Option<Pad> {
     (unsafe { get(user, &mut state) } == 0).then_some(state.pad)
 }
 
-fn connected() -> Vec<u32> {
-    (0..USERS).filter(|&u| read(u).is_some()).collect()
-}
-
-/// The XInput user behind device `slot`: the controllers in order, whatever their numbers.
-fn user_of(slot: u32, connected: &[u32]) -> u32 {
-    connected.get(slot as usize).copied().unwrap_or(slot)
+/// The controllers plugged in, one bit each. Each keeps its XInput number while connected, as a
+/// Linux device keeps its number.
+fn connected() -> u32 {
+    (0..USERS)
+        .filter(|&u| read(u).is_some())
+        .fold(0, |mask, u| mask | 1 << u)
 }
 
 fn vibrate(user: u32, strong: u16, weak: u16) {
-    if made_up() {
+    if made_up().is_some() {
         *MADE_UP.lock().unwrap_or_else(|e| e.into_inner()) = (strong >> 8) as u8;
     } else if let Some((_, set)) = xinput() {
         // SAFETY: XINPUT_VIBRATION is the two motor speeds.
@@ -133,17 +148,20 @@ fn run() {
     loop {
         std::thread::sleep(PERIOD);
         let mut readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
-        if !readers.is_empty() {
-            let plugged = connected();
-            readers.retain_mut(|r| {
-                let pad = read(user_of(r.slot, &plugged)).unwrap_or_default();
-                let bytes = changes(&r.last, &pad, r.clock);
-                r.last = pad;
-                // A full pipe drops the events, as a full evdev buffer does; a closed one
-                // ends the reader.
-                bytes.is_empty() || r.pipe.write(&bytes).is_ok()
-            });
-        }
+        readers.retain_mut(|r| {
+            // Unplugged: dropping the pipe tells the reader.
+            let Some(pad) = read(r.slot) else {
+                return false;
+            };
+            let bytes = match &r.joy {
+                Some(joy) => joy.changes(&r.last, &pad),
+                None => changes(&r.last, &pad, r.clock),
+            };
+            r.last = pad;
+            // A full pipe drops the events, as a full evdev buffer does; a closed one ends the
+            // reader.
+            bytes.is_empty() || r.pipe.write(&bytes).is_ok()
+        });
         drop(readers);
         let mut rumbling = RUMBLING.lock().unwrap_or_else(|e| e.into_inner());
         for (user, until) in rumbling.iter_mut().enumerate() {
@@ -169,14 +187,13 @@ pub fn request(
     };
     let ino = || Ok::<_, std::io::Error>(u64::from(word(0)?) | u64::from(word(1)?) << 32);
     Ok(match code {
-        super::COUNT => {
-            // One more than plugged in would look like a second player: only when none is.
-            (connected().len().max(1) as u32).to_le_bytes().to_vec()
-        }
+        super::PRESENT => connected().to_le_bytes().to_vec(),
         super::OPEN => {
             let slot = word(0)?;
             let ino = u64::from(word(1)?) | u64::from(word(2)?) << 32;
-            let (ours, theirs) = {
+            let joy = (word(3)? != 0).then(Joystick::default);
+            let now = read(slot).ok_or_else(bad)?;
+            let (mut ours, theirs) = {
                 let (read_end, write_end) = crate::hostfs::pipe()?;
                 for end in [&read_end, &write_end] {
                     // SAFETY: an end of the pipe made above; neither end waits.
@@ -191,14 +208,19 @@ pub fn request(
                 }
                 (write_end, give(read_end.as_raw_handle() as HANDLE)?)
             };
+            // joydev begins with the state of every button and axis.
+            if let Some(joy) = &joy {
+                ours.write_all(&joy.initial(&now))?;
+            }
             static FEEDER: Once = Once::new();
             FEEDER.call_once(|| {
                 std::thread::spawn(run);
             });
-            let last = if made_up() {
+            // The made-up controller reports what it holds once it is read.
+            let last = if made_up().is_some() && joy.is_none() {
                 Pad::default()
             } else {
-                read(user_of(slot, &connected())).unwrap_or_default()
+                now
             };
             READERS
                 .lock()
@@ -206,16 +228,14 @@ pub fn request(
                 .push(Reader {
                     ino,
                     slot,
+                    joy,
                     clock: 0,
                     pipe: ours,
                     last,
                 });
             (theirs as usize as u64).to_le_bytes().to_vec()
         }
-        super::STATE => {
-            let user = user_of(word(0)?, &connected());
-            read(user).unwrap_or_default().bytes().to_vec()
-        }
+        super::STATE => read(word(0)?).ok_or_else(bad)?.bytes().to_vec(),
         super::CLOCK => {
             let (ino, clock) = (ino()?, word(2)?);
             let mut readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -224,8 +244,19 @@ pub fn request(
             }
             Vec::new()
         }
+        super::JOY => {
+            let ino = ino()?;
+            let mut readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
+            let joy = readers
+                .iter_mut()
+                .find(|r| r.ino == ino)
+                .and_then(|r| r.joy.as_mut())
+                .ok_or_else(bad)?;
+            joy.command(data.get(8..).unwrap_or_default())
+                .ok_or_else(bad)?
+        }
         super::RUMBLE => {
-            let user = user_of(word(0)?, &connected());
+            let user = word(0)?;
             let (strong, weak, ms) = (word(1)? as u16, word(2)? as u16, word(3)?);
             if user < USERS {
                 vibrate(user, strong, weak);

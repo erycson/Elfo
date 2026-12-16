@@ -1,12 +1,15 @@
 // Reads a game controller through evdev. With ELFO_GAMEPAD_TEST the controller is made up:
-// A held, the left stick at x=1000, and the right trigger following the strong motor.
+// A held, the left stick at x=1000, and the right trigger following the strong motor. It is
+// plugged and unplugged by writing the mask of the controllers to /pad/mask.
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <linux/joystick.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -31,6 +34,105 @@ static void report(int fd) {
         if (e.type == EV_SYN) return;
         printf("event %d %d %d\n", e.type, e.code, e.value);
     }
+}
+
+// The same controller through joydev.
+static void joystick(void) {
+    int fd = open("/dev/input/js0", O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+        printf("open js0 %d\n", errno);
+        return;
+    }
+    struct stat s;
+    fstat(fd, &s);
+    unsigned version = 0;
+    unsigned char axes = 0, buttons = 0;
+    char name[64] = {0};
+    ioctl(fd, JSIOCGVERSION, &version);
+    ioctl(fd, JSIOCGAXES, &axes);
+    ioctl(fd, JSIOCGBUTTONS, &buttons);
+    ioctl(fd, JSIOCGNAME(sizeof name), name);
+    printf("js %u:%u %x %d %d [%s]\n", major(s.st_rdev), minor(s.st_rdev), version, axes,
+           buttons, name);
+    unsigned char axmap[ABS_CNT];
+    unsigned short btnmap[KEY_MAX - BTN_MISC + 1];
+    ioctl(fd, JSIOCGAXMAP, axmap);
+    ioctl(fd, JSIOCGBTNMAP, btnmap);
+    printf("maps %d %d %x %x\n", axmap[0], axmap[7], btnmap[0], btnmap[10]);
+    struct js_event e;
+    int count = 0, held = 0, x = 0;
+    while (read(fd, &e, sizeof e) == sizeof e && e.type & JS_EVENT_INIT) {
+        count++;
+        if (e.type == (JS_EVENT_BUTTON | JS_EVENT_INIT) && e.number == 0) held = e.value;
+        if (e.type == (JS_EVENT_AXIS | JS_EVENT_INIT) && e.number == 0) x = e.value;
+    }
+    printf("init %d %d %d\n", count, held, x);
+    struct js_corr corr[8];
+    ioctl(fd, JSIOCGCORR, corr);
+    printf("corr %d %d %d %d\n", corr[0].type, corr[0].coef[0], corr[0].coef[1], corr[0].coef[2]);
+    close(fd);
+}
+
+// Unplugs the controller and plugs it back, watching as udev-less programs do.
+static void plug(const char *mask) {
+    int fd = open("/pad/mask", O_WRONLY | O_TRUNC);
+    if (fd < 0 || write(fd, mask, strlen(mask)) != (ssize_t)strlen(mask)) puts("no mask");
+    close(fd);
+}
+
+static void changes(int watch) {
+    int seen = 0;
+    while (seen < 2) {
+        struct pollfd p = {watch, POLLIN, 0};
+        if (poll(&p, 1, 5000) != 1) {
+            puts("no change");
+            return;
+        }
+        char buf[512];
+        int n = read(watch, buf, sizeof buf);
+        for (int at = 0; at < n;) {
+            struct inotify_event *e = (void *)(buf + at);
+            if (e->mask & (IN_CREATE | IN_DELETE)) {
+                printf("%s %s\n", e->mask & IN_CREATE ? "added" : "removed", e->name);
+                seen++;
+            }
+            at += sizeof *e + e->len;
+        }
+    }
+}
+
+static void hotplug(void) {
+    int watch = inotify_init1(IN_CLOEXEC);
+    inotify_add_watch(watch, "/dev/input", IN_CREATE | IN_DELETE | IN_ATTRIB);
+    int fd = open("/dev/input/event0", O_RDONLY);
+    int js = open("/dev/input/js0", O_RDONLY | O_NONBLOCK);
+    struct js_event j;
+    while (read(js, &j, sizeof j) == sizeof j) {
+    }
+    plug("0");
+    changes(watch);
+    struct pollfd p = {fd, POLLIN, 0};
+    struct input_event e;
+    int gone = 0;
+    // What was queued is still read.
+    while (poll(&p, 1, 5000) == 1) {
+        if (read(fd, &e, sizeof e) < 0) {
+            gone = errno == ENODEV;
+            break;
+        }
+    }
+    char name[8];
+    int r = ioctl(fd, EVIOCGNAME(sizeof name), name);
+    printf("unplugged %d %d %d\n", gone, !!(p.revents & POLLHUP), r < 0 && errno == ENODEV);
+    printf("missing %d\n", open("/dev/input/js0", O_RDONLY) < 0 && errno == ENOENT);
+    plug("1");
+    changes(watch);
+    int again = open("/dev/input/event0", O_RDONLY);
+    printf("back %d %d\n", again >= 0, access("/sys/class/input/js0/dev", R_OK) == 0);
+    close(again);
+    close(js);
+    close(fd);
+    close(watch);
 }
 
 int main(void) {
@@ -95,5 +197,8 @@ int main(void) {
     }
     wait(NULL);
     close(fd);
+    joystick();
+    fflush(stdout);
+    hotplug();
     return 0;
 }

@@ -1,5 +1,5 @@
-//! Game controllers: `--device /dev/input` gives the container evdev devices (a made-up one
-//! here, with `ELFO_GAMEPAD_TEST`).
+//! Game controllers: `--device /dev/input` gives the container evdev and joydev devices (a made-up
+//! one, plugged by a file,, with `ELFO_GAMEPAD_TEST`).
 
 mod common;
 
@@ -35,6 +35,8 @@ fn a_controller_is_read_and_rumbled() {
         .output()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
+    std::fs::create_dir(tmp.join("pad")).unwrap();
+    std::fs::write(tmp.join("pad/mask"), "1").unwrap();
     let run = |devices: &str| {
         let compose = tmp.join("run.yml");
         std::fs::write(
@@ -43,7 +45,7 @@ fn a_controller_is_read_and_rumbled() {
         )
         .unwrap();
         Command::new(loader)
-            .env("ELFO_GAMEPAD_TEST", "1")
+            .env("ELFO_GAMEPAD_TEST", tmp.join("pad/mask"))
             .args(["run", "-f"])
             .arg(&compose)
             .args([
@@ -54,9 +56,10 @@ fn a_controller_is_read_and_rumbled() {
             .output()
             .unwrap()
     };
-    let r = run("    devices: [/dev/input]\n");
+    let r = run("    devices: [/dev/input]\n    volumes: [./pad:/pad]\n");
     let text = String::from_utf8_lossy(&r.stdout).replace('\r', "");
     let expected = "node event0\n\
+        node js0\n\
         char 1 13:64\n\
         name 1 [Microsoft X-Box 360 pad] 045e:028e\n\
         bits 1 1 1 0 1\n\
@@ -72,6 +75,17 @@ fn a_controller_is_read_and_rumbled() {
         empty 1\n\
         event 1 304 1\n\
         event 3 0 1000\n\
+        js 13:0 20100 8 11 [Microsoft X-Box 360 pad]\n\
+        maps 0 17 130 13e\n\
+        init 19 1 878\n\
+        corr 1 -128 128 16513\n\
+        removed event0\n\
+        removed js0\n\
+        unplugged 1 1 1\n\
+        missing 1\n\
+        added event0\n\
+        added js0\n\
+        back 1 1\n\
         st=0 1\n";
     assert_eq!(text, expected, "{}", describe(&r));
 

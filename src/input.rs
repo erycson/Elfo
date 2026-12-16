@@ -1,21 +1,27 @@
-//! Game controllers: Windows' XInput seen as Linux evdev devices (`/dev/input/event*`), each an
-//! Xbox 360 pad as the `xpad` driver reports it. An open device is the read end of a pipe the
-//! parent `elfo.exe` writes `input_event` records to, so read, poll and epoll need nothing more.
+//! Game controllers: Windows' XInput seen as Linux evdev (`/dev/input/event*`) and joydev
+//! (`/dev/input/js*`) devices, each an Xbox 360 pad as the `xpad` driver reports it. An open
+//! device is the read end of a pipe the parent `elfo.exe` writes the events to, so read, poll and
+//! epoll need nothing more. A device is there while its controller is plugged in: the pipe is
+//! closed when it is unplugged, and a hidden process of the tree tells inotify (`watch`).
 
 pub mod host;
+mod joy;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::files;
-use crate::sys::errno::{EACCES, EFAULT, EINVAL, ENODEV, ENOTTY};
+use crate::files::inotify;
+use crate::sys::errno::{EFAULT, EINVAL, ENODEV, ENOTTY};
 
 /// Requests to the parent; each is the code followed by 32-bit words.
-const COUNT: u8 = 1;
+const PRESENT: u8 = 1;
 const OPEN: u8 = 2;
 const STATE: u8 = 3;
 const CLOCK: u8 = 4;
 const RUMBLE: u8 = 5;
+/// The correction and maps of a joystick device.
+const JOY: u8 = 6;
 
 pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
@@ -103,15 +109,48 @@ impl Pad {
     }
 }
 
-/// The inode of an open device: the mark, the controller and a number of its own.
+/// The inode of an open device: the mark, the controller, the interface and a number of its own.
 const MARK: u64 = 0xe7;
+const JOYSTICK: u64 = 1 << 51;
 
-pub fn slot_of(ino: u64) -> Option<u32> {
-    (ino >> 56 == MARK).then_some(((ino >> 52) & 0xf) as u32)
+/// One device node: the controller (the XInput user) and the interface.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Node {
+    pub slot: u32,
+    pub joy: bool,
 }
 
-fn ino_of(slot: u32) -> u64 {
-    MARK << 56 | u64::from(slot) << 52 | (files::pipe::new_ino() & ((1 << 52) - 1))
+impl Node {
+    pub fn name(self) -> String {
+        let kind = if self.joy { "js" } else { "event" };
+        format!("{kind}{}", self.slot)
+    }
+
+    /// Device numbers: joydev is 13:n, evdev 13:64+n.
+    pub fn minor(self) -> u32 {
+        if self.joy { self.slot } else { 64 + self.slot }
+    }
+
+    fn parse(name: &str) -> Option<Node> {
+        let (joy, n) = match name.strip_prefix("js") {
+            Some(n) => (true, n),
+            None => (false, name.strip_prefix("event")?),
+        };
+        let slot: u32 = n.parse().ok().filter(|&s| s < 4)?;
+        (n == slot.to_string()).then_some(Node { slot, joy })
+    }
+
+    pub fn of_ino(ino: u64) -> Option<Node> {
+        (ino >> 56 == MARK).then_some(Node {
+            slot: ((ino >> 52) & 0xf) as u32,
+            joy: ino & JOYSTICK != 0,
+        })
+    }
+
+    fn ino(self) -> u64 {
+        let joy = if self.joy { JOYSTICK } else { 0 };
+        MARK << 56 | u64::from(self.slot) << 52 | joy | (files::pipe::new_ino() & (JOYSTICK - 1))
+    }
 }
 
 fn call(code: u8, words: &[u32]) -> Result<Vec<u8>, i64> {
@@ -120,38 +159,100 @@ fn call(code: u8, words: &[u32]) -> Result<Vec<u8>, i64> {
     crate::hostfs::input(&m).map_err(|_| -ENODEV)
 }
 
-/// How many devices the container has: zero without `--device /dev/input`.
-pub fn count() -> u32 {
-    crate::limits::get("input")
-        .and_then(|n| n.parse().ok())
+/// Whether the container was given the controllers (`--device /dev/input`).
+pub fn enabled() -> bool {
+    crate::limits::get("input").is_some()
+}
+
+/// The controllers plugged in now, one bit each.
+fn present() -> u32 {
+    call(PRESENT, &[])
+        .ok()
+        .and_then(|r| Some(u32::from_le_bytes(r.try_into().ok()?)))
         .unwrap_or(0)
 }
 
-/// Asked once, when the container starts: a device for each controller plugged in, and one
-/// for a controller plugged in later.
-pub fn plugged() -> u32 {
-    call(COUNT, &[])
-        .ok()
-        .and_then(|r| Some(u32::from_le_bytes(r.try_into().ok()?)))
-        .unwrap_or(1)
+/// The device nodes there are now.
+pub fn nodes() -> Vec<Node> {
+    if !enabled() {
+        return Vec::new();
+    }
+    let mask = present();
+    (0..4)
+        .filter(|s| mask & 1 << s != 0)
+        .flat_map(|slot| [false, true].map(|joy| Node { slot, joy }))
+        .collect()
 }
 
-/// The number of `/dev/input/eventN`, if the container has that device.
-pub fn device(guest: &str) -> Option<u32> {
-    let n: u32 = guest.strip_prefix("/dev/input/event")?.parse().ok()?;
-    (n < count()).then_some(n)
+/// The device at `/dev/input/...`, if the container has it now.
+pub fn device(guest: &str) -> Option<Node> {
+    let node = Node::parse(guest.strip_prefix("/dev/input/")?)?;
+    (enabled() && present() & 1 << node.slot != 0).then_some(node)
+}
+
+/// Starts the hidden process that turns controllers plugged and unplugged into inotify events.
+/// Called by the guest's first process before the program starts.
+pub fn start() {
+    if !enabled() || !crate::hostfs::remote() {
+        return;
+    }
+    let mut process = std::ptr::null_mut();
+    match crate::process::clone_hidden(&mut process) {
+        0 => {
+            crate::threads::register_main();
+            watch()
+        }
+        pid if pid > 0 => {
+            // SAFETY: the child's handle, which nobody waits on.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(process) };
+        }
+        _ => eprintln!("elfo: the controllers are not watched for plugging"),
+    }
+}
+
+fn watch() -> ! {
+    // The program's standard streams are not ours to keep open.
+    if let Ok(null) = u64::try_from(files::open_at(files::ops::AT_FDCWD, "/dev/null", 2, 0)) {
+        for fd in 0..3 {
+            files::dup2(null, fd);
+        }
+    }
+    let mut before = present();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let now = present();
+        for slot in (0..4).filter(|s| (now ^ before) & 1 << s != 0) {
+            for joy in [false, true] {
+                let path = format!("/dev/input/{}", Node { slot, joy }.name());
+                if now & 1 << slot != 0 {
+                    inotify::event(inotify::IN_CREATE, &path, false);
+                    // udev sets the permissions next, which programs wait for.
+                    inotify::event(inotify::IN_ATTRIB, &path, false);
+                } else {
+                    inotify::deleted(&path, false);
+                }
+            }
+        }
+        before = now;
+    }
 }
 
 /// open(2) of a device.
-pub fn open(slot: u32, flags: u64) -> i64 {
-    let ino = ino_of(slot);
-    let reply = match call(OPEN, &[slot, ino as u32, (ino >> 32) as u32]) {
+pub fn open(node: Node, flags: u64) -> i64 {
+    let ino = node.ino();
+    let words = [
+        node.slot,
+        ino as u32,
+        (ino >> 32) as u32,
+        u32::from(node.joy),
+    ];
+    let reply = match call(OPEN, &words) {
         Ok(r) => r,
         Err(e) => return e,
     };
     match <[u8; 8]>::try_from(reply.as_slice()) {
         Ok(h) => files::pipe::device(u64::from_le_bytes(h) as usize, ino, flags),
-        Err(_) => -EACCES,
+        Err(_) => -ENODEV,
     }
 }
 
@@ -160,7 +261,7 @@ static UPLOADED: Mutex<BTreeMap<(u64, i16), [u32; 3]>> = Mutex::new(BTreeMap::ne
 
 /// write(2) to a device: `EV_FF` plays and stops the uploaded effects.
 pub fn write(ino: u64, data: &[u8]) -> i64 {
-    let Some(slot) = slot_of(ino) else {
+    let Some(Node { slot, joy: false }) = Node::of_ino(ino) else {
         return -EINVAL;
     };
     if !data.len().is_multiple_of(24) {
@@ -204,14 +305,28 @@ fn state(slot: u32) -> Result<Pad, i64> {
     Pad::from_bytes(&reply).ok_or(-ENODEV)
 }
 
-/// The evdev ioctls (type `E`) of an open device; `None` for other descriptors and requests.
+/// The ioctls of an open device, evdev (type `E`) or joydev (type `j`); `None` for other
+/// descriptors and requests.
 pub fn ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
-    if (request >> 8) & 0xff != u64::from(b'E') {
+    let kind = (request >> 8) & 0xff;
+    if kind != u64::from(b'E') && kind != u64::from(b'j') {
         return None;
     }
     let ino = files::pipe_ino(fd)?;
-    let slot = slot_of(ino)?;
-    Some(evdev(ino, slot, request, arg).unwrap_or_else(|e| e))
+    let node = Node::of_ino(ino)?;
+    if node.joy != (kind == u64::from(b'j')) {
+        return Some(-ENOTTY);
+    }
+    // Unplugged, the parent has closed the other end.
+    if files::pipe_broken(fd) {
+        return Some(-ENODEV);
+    }
+    let answer = if node.joy {
+        joy::ioctl(ino, request, arg)
+    } else {
+        evdev(ino, node.slot, request, arg)
+    };
+    Some(answer.unwrap_or_else(|e| e))
 }
 
 fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
