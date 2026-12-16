@@ -293,7 +293,11 @@ impl Bridge<'_, '_> {
         };
         let (config, _) = image::blobs(&tar)?;
         let base = base_of(&tar)?;
+        let time = serde_json::from_slice::<serde_json::Value>(&config)
+            .ok()
+            .and_then(|c| crate::images::parse_time(c["created"].as_str()?));
         let out = Out {
+            time,
             nodes: Arc::new(base.nodes),
             layers: base.layers.iter().map(|l| Arc::new(l.to_vec())).collect(),
             key: base.key,
@@ -568,8 +572,13 @@ pub fn build(p: &Request, line: &str, name: Option<&str>) -> Result<Vec<u8>, Str
         }
         None => image::Config::default(),
     };
-    // A frontend leaves the time to the builder: the last one its history knows keeps a build
-    // made from the cache the same image.
+    // A frontend leaves the time to the builder: that of the last step, which the cache keeps,
+    // so that a build made from it is the same image; else the last one the history knows.
+    if config.created.is_empty()
+        && let Some(at) = returned.out.time
+    {
+        config.created = crate::engine::iso8601(at);
+    }
     if config.created.is_empty() {
         let known = config.history.iter().rev().find(|h| !h.created.is_empty());
         config.created = known.map(|h| h.created.clone()).unwrap_or_default();

@@ -1,4 +1,4 @@
-//! The build cache: what each `RUN` changed, under a key made of everything it started from.
+//! The build cache: what each step changed, under a key made of everything it started from.
 //! An entry is a layer with whiteouts, `<key>.tar`, in `ELFO_HOME\buildcache`; [`remote`]
 //! carries them elsewhere.
 
@@ -8,6 +8,7 @@ pub mod remote;
 use crate::image::{self, Node};
 use crate::{sha256, store};
 use std::collections::BTreeMap;
+use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -108,7 +109,25 @@ fn write(folder: &Path, name: &str, data: &[u8]) -> Result<(), String> {
 }
 
 pub fn put(key: &str, layer: &[u8]) -> Result<(), String> {
-    write(&dir(), &format!("{key}.tar"), layer)
+    let name = format!("{key}.tar");
+    write(&dir(), &name, layer)?;
+    // The creation time of the file is when the step ran. NTFS may hand a file the one of the
+    // file it replaced (tunneling), so it is set.
+    let now = SystemTime::now();
+    let times = std::fs::FileTimes::new().set_modified(now).set_created(now);
+    std::fs::File::options()
+        .write(true)
+        .open(dir().join(name))
+        .and_then(|f| f.set_times(times))
+        .map_err(|e| format!("{}: {e}", dir().display()))
+}
+
+/// When the entry under `key` was made, in seconds since 1970: the time of its step in the
+/// images built from it.
+pub fn created(key: &str) -> Option<u64> {
+    let meta = std::fs::metadata(dir().join(format!("{key}.tar"))).ok()?;
+    let at = meta.created().ok()?;
+    Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
 }
 
 pub fn layer(diff: &[Node]) -> Vec<u8> {
@@ -139,7 +158,7 @@ pub fn record(path: &Path) -> (String, &'static str, &'static str) {
     if id.starts_with("mount-") {
         (id, "exec.cachemount", "cache mount of a RUN")
     } else {
-        (id, "regular", "layer of a RUN")
+        (id, "regular", "layer of a build step")
     }
 }
 

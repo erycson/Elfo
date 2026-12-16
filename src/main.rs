@@ -12,6 +12,7 @@ mod build_cache;
 mod builder;
 mod bulk;
 mod caps;
+mod cdi;
 mod cli;
 mod compose;
 mod containers;
@@ -471,6 +472,8 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
         return image::prepare_of(&e, None);
     }
     let mut compose = e.compose()?;
+    // SAFETY: there is still only one thread, before any loader work.
+    unsafe { cdi::hand_over() };
     if let Some(c) = compose.as_mut() {
         fix_ports(&e, c)?;
     }

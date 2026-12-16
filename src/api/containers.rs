@@ -285,6 +285,16 @@ fn options(body: &Value) -> Result<(Vec<String>, Map<String, Value>), Failure> {
             d["CgroupPermissions"].as_str().unwrap_or("rwm")
         ));
     }
+    // `--gpus` and the CDI names of `--device`.
+    for request in host["DeviceRequests"].as_array().into_iter().flatten() {
+        if request["Driver"] == "cdi" {
+            for id in request["DeviceIDs"].as_array().into_iter().flatten() {
+                args.push(format!("--device={}", id.as_str().unwrap_or("")));
+            }
+        } else {
+            args.push("--gpus=all".to_string());
+        }
+    }
     for u in host["Ulimits"].as_array().into_iter().flatten() {
         args.push(format!(
             "--ulimit={}={}:{}",

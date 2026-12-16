@@ -28,6 +28,8 @@ struct Stage {
     layers: Vec<std::rc::Rc<Vec<u8>>>,
     /// Stands for everything the stage is made of so far: the build cache is found by it.
     key: String,
+    /// When the layer of the instruction just done was made.
+    made: Option<u64>,
 }
 
 /// Where the results of `RUN` are looked for and kept.
@@ -1334,15 +1336,8 @@ impl Builder<'_> {
                     let mut parts = v.split(',');
                     let device = parts.next().unwrap_or_default();
                     let required = parts.any(|x| x == "required" || x == "required=true");
-                    // The only CDI devices a host of Elfo has are its GPUs: one it has not is
-                    // left out unless required, and only using one takes the entitlement.
-                    if device.starts_with("nvidia.com/gpu") {
-                        if !p.allow.iter().any(|a| a == "device") {
-                            return Err("RUN --device needs the device entitlement".into());
-                        }
-                        flags.push("--gpus=all".into());
-                    } else if required {
-                        return Err(format!("unresolvable CDI devices {device}"));
+                    if !build_device(device, required, &p.allow, &mut flags)? {
+                        return Err("RUN --device needs the device entitlement".into());
                     }
                 }
                 _ => return Err(format!("unknown flag: --{flag}")),
@@ -1391,10 +1386,7 @@ impl Builder<'_> {
             &format!("{} {}", e.cfg.user, e.cfg.workdir),
             &crate::build_cache::digest(&seen),
         ]);
-        let fresh = p.cache.off
-            || e.name
-                .as_ref()
-                .is_some_and(|n| p.cache.off_stages.contains(n));
+        let fresh = p.fresh(e);
         let cached = (!fresh)
             .then(|| crate::build_cache::get(&key))
             .flatten()
@@ -1433,6 +1425,7 @@ impl Builder<'_> {
         };
         // What it left decides whether the next steps can be reused.
         e.key = crate::build_cache::key(&[&key, &crate::sha256::hex(&layer)]);
+        e.made = crate::build_cache::created(&key);
         p.cache.used.borrow_mut().push(key);
         Ok(())
     }
@@ -1888,6 +1881,36 @@ fn chmod_of(text: &str, mode: u32) -> Result<u32, String> {
     Ok(out)
 }
 
+/// A device of `RUN --device`, as BuildKit resolves it: the flags of the CDI devices the
+/// request names. A GPU no spec names is the one `--gpus` gives; any other device nobody has
+/// is left out unless required. False: using it needs the `device` entitlement.
+pub fn build_device(
+    request: &str,
+    required: bool,
+    allow: &[String],
+    flags: &mut Vec<String>,
+) -> Result<bool, String> {
+    let allowed = allow.iter().any(|a| a == "device");
+    let found = crate::cdi::matching(crate::cdi::devices(), request);
+    if found.is_empty() {
+        if request.starts_with("nvidia.com/gpu") {
+            flags.push("--gpus=all".into());
+            return Ok(allowed);
+        }
+        return match required {
+            true => Err(format!("unresolvable CDI devices {request}")),
+            false => Ok(true),
+        };
+    }
+    for device in found {
+        if !allowed && !device.auto_allow {
+            return Ok(false);
+        }
+        flags.push(format!("--device={}", device.name));
+    }
+    Ok(true)
+}
+
 /// The stage a build ends in, by name, and the text with that name: a frontend takes a number
 /// after `--mount`'s `from=` for an image, so a last stage without a name is given one.
 pub fn named_target(p: &Request) -> Result<(String, String), String> {
@@ -1936,6 +1959,16 @@ fn ship(p: &Request, layers: &[&[u8]], config: &mut image::Config) {
         config.inline_cache = crate::build_cache::remote::inline_field(&entries);
     }
     *p.cache.shipped.borrow_mut() = in_image;
+}
+
+impl Request<'_> {
+    /// Whether the steps of this stage are done again.
+    fn fresh(&self, e: &Stage) -> bool {
+        self.cache.off
+            || e.name
+                .as_ref()
+                .is_some_and(|n| self.cache.off_stages.contains(n))
+    }
 }
 
 /// Executes the Dockerfile and returns the target stage's image (tar).
@@ -2049,7 +2082,12 @@ fn stages(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 shell: vec!["/bin/sh".into(), "-c".into()],
                 args,
                 key: base.key,
+                made: None,
             };
+            // What the base says without a time is as old as the base.
+            for h in s.cfg.history.iter_mut().filter(|h| h.created.is_empty()) {
+                h.created = s.cfg.created.clone();
+            }
             // What the base image asked to run when something is built on it (ONBUILD).
             let triggers = std::mem::take(&mut s.cfg.onbuild);
             for t in triggers.iter().rev() {
@@ -2070,14 +2108,35 @@ fn stages(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
         let mut empty = true;
         if let Some(before) = before {
             let changed = crate::build_cache::diff(&before, &e.nodes);
+            let layer = image::layer_of(&changed);
+            // A `RUN` asked the cache before running; the others are cheap to do again, and
+            // the cache tells that they are what they were, and since when.
+            if inst != "RUN" {
+                let key = crate::build_cache::key(&["layer", &e.key]);
+                if !b.p.fresh(e) && crate::build_cache::get(&key).is_some_and(|old| old == layer) {
+                    crate::progress::cached();
+                    if !p.quiet && !crate::progress::enabled() {
+                        eprintln!("[loader] CACHED {inst} {rest}");
+                    }
+                } else if let Err(er) = crate::build_cache::put(&key, &layer) {
+                    eprintln!("[loader] warning: build cache: {er}");
+                }
+                e.made = crate::build_cache::created(&key);
+                p.cache.used.borrow_mut().push(key);
+            }
             if !changed.is_empty() {
                 empty = false;
-                e.layers.push(std::rc::Rc::new(image::layer_of(&changed)));
+                e.layers.push(std::rc::Rc::new(layer));
             }
+        }
+        // Steps have the time of their layer; the rest, that of what is before them.
+        if let Some(at) = e.made.take() {
+            e.cfg.created = crate::engine::iso8601(at);
         }
         e.cfg.history.push(image::History {
             created_by: format!("{inst} {rest}"),
             empty_layer: empty,
+            created: e.cfg.created.clone(),
             ..image::History::default()
         });
     }

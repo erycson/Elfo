@@ -20,6 +20,8 @@ pub struct Out {
     pub layers: Vec<Arc<Vec<u8>>>,
     /// Stands for its content in the build cache.
     pub key: String,
+    /// When the last of the steps it comes from was made; `None` for what no step made.
+    pub time: Option<u64>,
 }
 
 impl Out {
@@ -39,6 +41,7 @@ impl Out {
             nodes: Arc::new(after),
             layers,
             key,
+            time: self.time,
         }
     }
 }
@@ -316,8 +319,9 @@ impl<'a, 'b> Solver<'a, 'b> {
             if let Some(name) = self.names.get(digest) {
                 crate::progress::start(name);
             }
+            let fresh = self.p.cache.off || self.uncached.contains_key(digest);
             return self
-                .file(file, &inputs)
+                .file(file, &inputs, fresh)
                 .inspect(|_| crate::progress::done(None))
                 .inspect_err(|e| crate::progress::done(Some(e)));
         }
@@ -337,11 +341,13 @@ impl<'a, 'b> Solver<'a, 'b> {
             let mut nodes = Nodes::new();
             let mut layers = Vec::new();
             let mut keys = vec!["merge".to_string()];
+            let mut time = None;
             for m in proto::all(merge, 1) {
                 let from = input(signed(m, 1))?;
                 for layer in &from.layers {
                     image::apply_layer(&crate::tar::read(layer)?, &mut nodes)?;
                 }
+                time = time.max(from.time);
                 layers.extend(from.layers);
                 keys.push(from.key);
             }
@@ -350,6 +356,7 @@ impl<'a, 'b> Solver<'a, 'b> {
                 nodes: Arc::new(nodes),
                 layers,
                 key: crate::build_cache::key(&keys),
+                time,
             }]);
         }
         if let Some(diff) = message(op, 7) {
@@ -365,6 +372,7 @@ impl<'a, 'b> Solver<'a, 'b> {
             return Ok(vec![Out {
                 nodes: Arc::new(nodes),
                 key: crate::build_cache::key(&["diff", &lower.key, &upper.key]),
+                time: upper.time,
                 layers: vec![Arc::new(layer)],
             }]);
         }
@@ -567,13 +575,9 @@ impl<'a, 'b> Solver<'a, 'b> {
         }
         for device in proto::all(exec, 6) {
             let name = proto::string(device, 1);
-            if name.starts_with("nvidia.com/gpu") {
-                if !self.p.allow.iter().any(|a| a == "device") {
-                    return Err("a device needs the device entitlement".into());
-                }
-                flags.push("--gpus=all".into());
-            } else if proto::uint(device, 2) == 0 {
-                return Err(format!("unresolvable CDI devices {name}"));
+            let required = proto::uint(device, 2) == 0;
+            if !super::build_device(&name, required, &self.p.allow, &mut flags)? {
+                return Err("a device needs the device entitlement".into());
             }
         }
         let env: Vec<(String, String)> = strings(meta, 2)
@@ -738,6 +742,7 @@ impl<'a, 'b> Solver<'a, 'b> {
                 key: crate::build_cache::key(&[&entry(i), &crate::sha256::hex(&layers[i])]),
                 nodes: Arc::new(nodes),
                 layers: stack,
+                time: crate::build_cache::created(&entry(i)),
             };
         }
         Ok(results)
@@ -759,6 +764,7 @@ impl<'a, 'b> Solver<'a, 'b> {
             args: BTreeMap::new(),
             layers: Vec::new(),
             key: String::new(),
+            made: None,
         };
         let mut mounted = mounts::Mounted::default();
         for m in mounts {
@@ -846,11 +852,12 @@ impl<'a, 'b> Solver<'a, 'b> {
 
     // ---- file actions ----
 
-    fn file(&mut self, file: &[u8], inputs: &[Out]) -> Result<Vec<Out>, String> {
+    fn file(&mut self, file: &[u8], inputs: &[Out], fresh: bool) -> Result<Vec<Out>, String> {
         let actions = messages(file, 2);
         // Indices past the inputs name the results of earlier actions.
         let mut made: Vec<Out> = inputs.to_vec();
         let mut results: Vec<(usize, Out)> = Vec::new();
+        let mut all_kept = true;
         for (n, action) in actions.iter().enumerate() {
             let pick = |i: i64| -> Result<Out, String> {
                 if i < 0 {
@@ -866,11 +873,26 @@ impl<'a, 'b> Solver<'a, 'b> {
             apply(action, &mut nodes, &other.nodes)?;
             let done = crate::sha256::hex(action);
             let key = crate::build_cache::key(&[&done, &n.to_string(), &base.key, &other.key]);
-            let out = base.changed(nodes, key);
+            let mut out = base.changed(nodes, key);
             if let Ok(i) = usize::try_from(signed(action, 3)) {
+                // An output whose layer the cache has is that of a build before this one.
+                let diff = crate::build_cache::diff(&base.nodes, &out.nodes);
+                let layer = image::layer_of(&diff);
+                let kept = !fresh && crate::build_cache::get(&out.key).is_some_and(|o| o == layer);
+                if !kept {
+                    all_kept = false;
+                    if let Err(e) = crate::build_cache::put(&out.key, &layer) {
+                        eprintln!("[loader] warning: build cache: {e}");
+                    }
+                }
+                out.time = crate::build_cache::created(&out.key).max(out.time);
+                self.p.cache.used.borrow_mut().push(out.key.clone());
                 results.push((i, out.clone()));
             }
             made.push(out);
+        }
+        if all_kept && !results.is_empty() {
+            crate::progress::cached();
         }
         results.sort_by_key(|(i, _)| *i);
         Ok(results.into_iter().map(|(_, o)| o).collect())
@@ -882,6 +904,7 @@ fn from_base(base: super::Base) -> Out {
         nodes: Arc::new(base.nodes),
         layers: base.layers.iter().map(|l| Arc::new(l.to_vec())).collect(),
         key: base.key,
+        time: None,
     }
 }
 
@@ -894,6 +917,7 @@ fn fresh(nodes: Nodes) -> Out {
         key: crate::build_cache::digest(&all),
         layers: vec![Arc::new(image::layer_of(&all))],
         nodes: Arc::new(nodes),
+        time: None,
     }
 }
 

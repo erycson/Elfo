@@ -541,8 +541,45 @@ fn docker_build_with_buildkit() {
         if flag == "--cache-from" {
             let text = String::from_utf8_lossy(&built.stderr).to_string();
             assert!(text.contains("CACHED"), "{}", describe(&built));
+            assert!(
+                text.contains("importing cache manifest from"),
+                "{}",
+                describe(&built)
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&built.stderr)
+                    .contains("exporting cache to client directory"),
+                "{}",
+                describe(&built)
+            );
         }
     }
+    // `docker run --device` with a CDI name, which the client sends as a device request.
+    let specs = home.join("var").join("run").join("cdi");
+    std::fs::create_dir_all(&specs).expect("specs");
+    std::fs::write(
+        specs.join("test.json"),
+        r#"{"cdiVersion":"0.6.0","kind":"elfo.test/dev",
+            "devices":[{"name":"a","containerEdits":{"env":["FROM_CDI=yes"]}}]}"#,
+    )
+    .expect("spec");
+    let ran = docker(&[
+        "run",
+        "--rm",
+        "--device",
+        "elfo.test/dev=a",
+        "bb",
+        "sh",
+        "-c",
+        "echo $FROM_CDI",
+    ]);
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "yes\n",
+        "{}",
+        describe(&ran)
+    );
     assert!(cache.join("index.json").is_file());
     // A failure shows the lines of the Dockerfile it happened at.
     std::fs::write(

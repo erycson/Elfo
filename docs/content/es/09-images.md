@@ -43,7 +43,7 @@ Contextos: una carpeta, un archivo tar, `-` (un tar por la entrada estándar), u
 | `--secret` | `id=`, `src=` o `source=`, `env=` |
 | `--ssh id[=pipe\|clave,...]` | El agente SSH de `RUN --mount=type=ssh`: su named pipe; sin él, `SSH_AUTH_SOCK` o el agente OpenSSH de Windows. Los archivos de clave (RSA, ECDSA o Ed25519, sin frase de paso, como en Docker) los sirve un agente propio de la compilación |
 | `--build-context name=value` | Un contexto con nombre: una carpeta, un repositorio git o URL de tarball, `docker-image://ref` u `oci-layout://carpeta[:tag][@digest]` |
-| `--allow` | `security.insecure` (`RUN --security=insecure` se ejecuta con privilegios), `device` (`RUN --device=nvidia.com/gpu=all`) y `network.host` |
+| `--allow` | `security.insecure` (`RUN --security=insecure` se ejecuta con privilegios), `device` (`RUN --device`, ver [Dispositivos CDI](08-containers.md#dispositivos-cdi)) y `network.host` |
 | `--iidfile` | Escribe el ID de la imagen en un archivo |
 | `--no-cache`, `--no-cache-filter etapa` | Ejecutan de nuevo todos los `RUN`, o los de las etapas indicadas |
 | `--check`, `--call=check\|outline\|targets` | Las comprobaciones de build de BuildKit (los mismos nombres de regla y `# check=skip=...;error=true`), los argumentos, secretos y agentes del objetivo, o las etapas, sin construir; un build lista las advertencias al final |
@@ -56,7 +56,7 @@ Las opciones de memoria y CPU (`-m`, `--cpu-*`, `--cpuset-*`) se ignoran en sile
 
 ### Caché de compilación
 
-Lo que cambia cada `RUN` se guarda en `ELFO_HOME\buildcache` y se reutiliza mientras todo lo anterior sea igual: la imagen base, las instrucciones, el contenido de los archivos copiados, los argumentos de compilación y las opciones de `run`. Los secretos no forman parte, como en Docker. `builder prune` (`--filter until=24h`, `--filter id=`, `--filter type=`, `--keep-storage 1GB`) y `system prune` la eliminan, y `system df` muestra su tamaño.
+Lo que cambia cada `RUN`, `COPY`, `ADD`, `WORKDIR` y `VOLUME` se guarda en `ELFO_HOME\buildcache` y se reutiliza mientras todo lo anterior sea igual: la imagen base, las instrucciones, el contenido de los archivos copiados, los argumentos de compilación y las opciones de `run`; un paso reutilizado aparece como `CACHED`. Los secretos no forman parte, como en Docker. La imagen tiene la edad del último paso ejecutado: una compilación que sale entera de la caché da la misma imagen, y `--no-cache` una más nueva. `builder prune` (`--filter until=24h`, `--filter id=`, `--filter type=`, `--keep-storage 1GB`) y `system prune` la eliminan, y `system df` muestra su tamaño.
 
 La misma caché viaja con `--cache-to` y `--cache-from`: a un registro, a una carpeta o dentro de la imagen (`inline`). Como en Docker, `mode=min` (el predeterminado) lleva los pasos cuya capa está en la imagen y `mode=max` todos. Las entradas son propias de Elfo: no se lee una caché escrita por BuildKit, ni BuildKit lee la de Elfo.
 

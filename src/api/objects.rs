@@ -97,6 +97,16 @@ fn info() -> Value {
         ("OperatingSystem", json!("Elfo")),
         ("ServerVersion", json!(env!("CARGO_PKG_VERSION"))),
         ("DockerRootDir", json!(store::home().to_string_lossy())),
+        ("CDISpecDirs", json!(crate::cdi::spec_dirs())),
+        (
+            "DiscoveredDevices",
+            json!(
+                crate::cdi::devices()
+                    .into_iter()
+                    .map(|d| json!({"Source": "cdi", "ID": d.name}))
+                    .collect::<Vec<_>>()
+            ),
+        ),
         ("Driver", json!("elfo-ram")),
     ] {
         v[key] = value;
@@ -116,7 +126,7 @@ fn build_cache() -> Vec<Value> {
             json!({
                 "ID": path.file_stem().unwrap_or_default().to_string_lossy(),
                 "Type": "regular",
-                "Description": "layer of a RUN",
+                "Description": "layer of a build step",
                 "InUse": false,
                 "Shared": false,
                 "Size": size,

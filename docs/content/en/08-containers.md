@@ -95,6 +95,10 @@ Elfo has no kernel, so each option below is simulated inside the loader and beha
 | `--sig-proxy` | With `start -a` and `attach`, Ctrl+C is sent to the container as `SIGINT` and the command keeps waiting. With `--sig-proxy=false` the command detaches and exits with 130, leaving the container running. |
 | `use_api_socket` | Gives the container the Docker API socket (see [Docker API](#docker-api)). |
 
+### CDI devices
+
+As in Docker, `--device vendor.com/class=name` (also in `devices` of Compose and in `RUN --device`) adds what a [CDI](https://github.com/cncf-tags/container-device-interface) spec lists: environment variables, mounts, device nodes and groups. The specs are the `.json` and `.yaml` files of `ELFO_HOME\etc\cdi` and `ELFO_HOME\var\run\cdi` (the latter wins), and `docker info` lists their devices. The `hostPath` of a mount is a Windows path; a device node is one `--device` accepts. A spec with `hooks` is refused, since its hooks are programs of a Linux host. Without a spec, `nvidia.com/gpu` is the card of `--gpus`. In a build, a device needs `--allow device` unless the spec annotates it with `org.mobyproject.buildkit.device.autoallow`, and one nobody has is left out unless `required`.
+
 ## Graphical programs
 
 `run --gui` (Compose key `x-elfo-gui: true`) shows the windows of Linux programs, Wayland or X11, as windows of Windows. There is no VNC, no separate X server and nothing to install: the container gets a Wayland compositor and an X11 server that are part of Elfo, with `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` and `DISPLAY=:0` already set (also in `exec`).

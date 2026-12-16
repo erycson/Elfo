@@ -95,6 +95,10 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 | `--sig-proxy` | 使用 `start -a` 和 `attach` 时,Ctrl+C 会以 `SIGINT` 发送给容器,命令继续等待。使用 `--sig-proxy=false` 时,命令分离并以 130 退出,容器继续运行。 |
 | `use_api_socket` | 把 Docker API socket 交给容器(见 [Docker API](#docker-api))。 |
 
+### CDI 设备
+
+与 Docker 一样，`--device vendor.com/class=name`（Compose 的 `devices` 和 `RUN --device` 中也可使用）会加入 [CDI](https://github.com/cncf-tags/container-device-interface) 规范列出的内容：环境变量、挂载、设备节点和用户组。规范是 `ELFO_HOME\etc\cdi` 和 `ELFO_HOME\var\run\cdi`（后者优先）中的 `.json` 和 `.yaml` 文件，`docker info` 会列出其中的设备。挂载的 `hostPath` 是 Windows 路径；设备节点须是 `--device` 接受的设备。带 `hooks` 的规范会被拒绝，因为这些 hook 是 Linux 主机上的程序。没有规范时，`nvidia.com/gpu` 就是 `--gpus` 的显卡。构建中使用设备需要 `--allow device`，除非规范用 `org.mobyproject.buildkit.device.autoallow` 注解了它；没有提供者的设备会被忽略，除非标记为 `required`。
+
 ## 图形程序
 
 `run --gui`（Compose 键 `x-elfo-gui: true`）把 Linux 程序（Wayland 或 X11）的窗口显示为 Windows 窗口。无需 VNC，无需单独的 X 服务器，也无需安装任何东西：容器自带 Wayland 合成器和 X11 服务器，二者都是 Elfo 的一部分，`WAYLAND_DISPLAY`、`XDG_RUNTIME_DIR` 和 `DISPLAY=:0` 已经设置好（`exec` 中同样如此）。

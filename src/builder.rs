@@ -260,9 +260,12 @@ fn import_cache(spec: &remote::Spec) {
         .find(|v| !v.is_empty())
         .unwrap_or_default();
     eprintln!("[loader] importing cache manifest from {name}");
-    if let Err(e) = remote::import(spec) {
+    crate::progress::start(&format!("importing cache manifest from {name}"));
+    let result = remote::import(spec);
+    if let Err(e) = &result {
         eprintln!("[loader] warning: importing cache from {name}: {e}");
     }
+    crate::progress::done(result.err().as_deref());
 }
 
 /// `--cache-to`: the entries of the steps in the image (`mode=max`: of all those used).
@@ -276,7 +279,18 @@ fn export_cache(spec: &remote::Spec, cache: &dockerfile::Cache) -> Result<(), St
         .iter()
         .filter_map(|k| Some((k.clone(), crate::build_cache::get(k)?)))
         .collect();
-    match remote::export(spec, &entries) {
+    // The step, as BuildKit names it; `inline` goes with the image.
+    crate::progress::start(&match spec.kind.as_str() {
+        "inline" => "preparing layers for inline cache".to_string(),
+        "local" => "exporting cache to client directory".to_string(),
+        "s3" => "exporting cache to Amazon S3".to_string(),
+        "azblob" => "exporting cache to Azure".to_string(),
+        "gha" => "exporting cache to GitHub Actions Cache".to_string(),
+        kind => format!("exporting cache to {kind}"),
+    });
+    let result = remote::export(spec, &entries);
+    crate::progress::done(result.as_ref().err().map(String::as_str));
+    match result {
         Err(e) if spec.ignores_errors() => {
             eprintln!("[loader] warning: exporting cache: {e}");
             Ok(())

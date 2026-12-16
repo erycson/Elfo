@@ -86,6 +86,8 @@ pub struct Watch {
 /// Run parameters of a service.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Manifest {
+    /// What the CDI devices set, applied after the rest of the service was read.
+    cdi_env: Vec<(String, String)>,
     /// Where the guest finds the Docker API socket (`use_api_socket`, or a volume of the
     /// host's `/var/run/docker.sock`).
     pub api_socket: Option<String>,
@@ -955,6 +957,41 @@ fn pulse_socket(source: &str, guest: &str) -> Option<String> {
     .then(|| guest.to_string())
 }
 
+/// A CDI device: what its spec lists is added to the service. A GPU no spec names is the
+/// one `--gpus` gives.
+fn cdi_device(name: &str, r: &mut Manifest) -> Result<(), String> {
+    let found = crate::cdi::matching(crate::cdi::devices(), name);
+    if found.is_empty() {
+        if name.starts_with("nvidia.com/gpu") && crate::gpu::available() {
+            r.gpu = true;
+            return Ok(());
+        }
+        return Err(format!(
+            "CDI device injection failed: unresolvable CDI devices {name}"
+        ));
+    }
+    for edits in found.into_iter().flat_map(|d| d.edits) {
+        if edits.hooks {
+            return Err(format!("CDI device {name}: hooks of a spec are not run"));
+        }
+        r.cdi_env.extend(edits.env);
+        for (host, container, read_only) in edits.mounts {
+            let mode = if read_only { ":ro" } else { "" };
+            let volume = volume_short(&format!("{host}:{container}{mode}"))?;
+            if !r.volumes.contains(&volume) {
+                r.volumes.push(volume);
+            }
+        }
+        for node in edits.devices {
+            device_of(&node, r)?;
+        }
+        for group in edits.groups {
+            r.limits.add("group_add", group);
+        }
+    }
+    Ok(())
+}
+
 /// A device of `devices`/`--device`: `host[:container[:rwm]]`. A host device that guests know is
 /// already in /dev; a Windows file or folder is mounted at the container path; anything else is
 /// the daemon's error.
@@ -967,6 +1004,9 @@ fn device_of(spec: &str, r: &mut Manifest) -> Result<(), String> {
             "error gathering device information while adding custom device \"{p}\": no such file or directory"
         )
     };
+    if crate::cdi::is_name(spec) {
+        return cdi_device(spec, r);
+    }
     let mut parts: Vec<String> = Vec::new();
     for p in spec.split(':') {
         let single = parts.len() == 1;
@@ -2044,6 +2084,11 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             x if x.starts_with("x-") => {}
             other => return Err(format!("service key not supported yet: {other}")),
         }
+    }
+    // The environment of a CDI device goes over the one of the service, as in Docker.
+    for (name, value) in std::mem::take(&mut r.cdi_env) {
+        r.env.retain(|(k, _)| *k != name);
+        r.env.push((name, value));
     }
     apply_cpu(&mut r)?;
     finish_limits(&mut r)?;
