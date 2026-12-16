@@ -33,10 +33,11 @@ pub struct Cache {
     pub off: bool,
     /// `--no-cache-filter`: stages whose `RUN`s run again.
     pub off_stages: Vec<String>,
-    /// `--cache-from type=local` folders.
-    pub from: Vec<PathBuf>,
-    /// The entries used or made, for `--cache-to`.
+    /// `--cache-to type=inline`.
+    pub inline: bool,
     pub used: std::cell::RefCell<Vec<String>>,
+    /// Those of `used` whose layer is in the image.
+    pub shipped: std::cell::RefCell<Vec<String>>,
 }
 
 pub struct Request<'a> {
@@ -1232,7 +1233,7 @@ impl Builder<'_> {
                 .as_ref()
                 .is_some_and(|n| p.cache.off_stages.contains(n));
         let cached = (!fresh)
-            .then(|| crate::build_cache::get(&key, &p.cache.from))
+            .then(|| crate::build_cache::get(&key))
             .flatten()
             .and_then(|layer| crate::tar::read(&layer).ok().map(|items| (items, layer)));
         let layer = if let Some((items, layer)) = cached {
@@ -1874,6 +1875,25 @@ fn stages(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
         cfg.labels.retain(|(c, _)| c != k);
         cfg.labels.push((k.clone(), v.clone()));
     }
+    // The steps whose layer went into the image: what `inline` and `mode=min` caches carry.
+    let in_image: Vec<String> = p
+        .cache
+        .used
+        .borrow()
+        .iter()
+        .filter(|k| {
+            crate::build_cache::get(k).is_some_and(|layer| last.layers.iter().any(|l| **l == layer))
+        })
+        .cloned()
+        .collect();
+    if p.cache.inline {
+        let entries: Vec<(String, Vec<u8>)> = in_image
+            .iter()
+            .filter_map(|k| Some((k.clone(), crate::build_cache::get(k)?)))
+            .collect();
+        cfg.inline_cache = crate::build_cache::remote::inline_field(&entries);
+    }
+    *p.cache.shipped.borrow_mut() = in_image;
     // An image needs a layer, if only an empty one.
     let mut layers: Vec<&[u8]> = last.layers.iter().map(|l| l.as_slice()).collect();
     let nothing = image::layer_of(&[]);

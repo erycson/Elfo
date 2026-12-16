@@ -1,6 +1,8 @@
 //! The build cache: what each `RUN` changed, under a key made of everything it started from.
-//! An entry is a layer with whiteouts, `<key>.tar`, in `ELFO_HOME\buildcache`; the folders of
-//! `--cache-to type=local` hold the same files.
+//! An entry is a layer with whiteouts, `<key>.tar`, in `ELFO_HOME\buildcache`; [`remote`]
+//! carries them elsewhere.
+
+pub mod remote;
 
 use crate::image::{self, Node};
 use crate::{sha256, store};
@@ -80,19 +82,16 @@ fn touch(path: &Path) {
     }
 }
 
-/// The entry of `key`, here or in a `--cache-from` folder.
-pub fn get(key: &str, from: &[PathBuf]) -> Option<Vec<u8>> {
-    let name = format!("{key}.tar");
-    let local = dir().join(&name);
-    if let Ok(data) = std::fs::read(&local) {
-        touch(&local);
-        return Some(data);
-    }
-    let data = from
-        .iter()
-        .find_map(|d| std::fs::read(d.join(&name)).ok())?;
-    let _ = write(&dir(), &name, &data);
+/// The layer kept under `key`.
+pub fn get(key: &str) -> Option<Vec<u8>> {
+    let local = dir().join(format!("{key}.tar"));
+    let data = std::fs::read(&local).ok()?;
+    touch(&local);
     Some(data)
+}
+
+pub fn has(key: &str) -> bool {
+    dir().join(format!("{key}.tar")).is_file()
 }
 
 /// Written under another name first: a build running at the same time never reads half of it.
@@ -109,17 +108,6 @@ fn write(folder: &Path, name: &str, data: &[u8]) -> Result<(), String> {
 
 pub fn put(key: &str, layer: &[u8]) -> Result<(), String> {
     write(&dir(), &format!("{key}.tar"), layer)
-}
-
-/// `--cache-to type=local`: every entry the build used or made.
-pub fn export(keys: &[String], to: &Path) -> Result<(), String> {
-    for k in keys {
-        let name = format!("{k}.tar");
-        if let Ok(data) = std::fs::read(dir().join(&name)) {
-            write(to, &name, &data)?;
-        }
-    }
-    Ok(())
 }
 
 pub fn layer(diff: &[Node]) -> Vec<u8> {

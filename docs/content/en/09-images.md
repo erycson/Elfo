@@ -45,7 +45,7 @@ Contexts: a folder, a tar file, `-` (a tar on stdin), an http(s) tarball, or a g
 | `--build-context name=path` | Additional named contexts |
 | `--iidfile` | Write the image ID to a file |
 | `--no-cache`, `--no-cache-filter stage` | Run every `RUN` again, or those of the named stages |
-| `--cache-from`, `--cache-to` | `type=local` folders (`src=`, `dest=`); `type=inline` needs nothing |
+| `--cache-from`, `--cache-to` | `type=registry` (`ref=`), `type=local` (`src=`, `dest=`, an OCI image layout), `type=inline` (also `--build-arg BUILDKIT_INLINE_CACHE=1`); `mode=max`, `tag=`, `ignore-error=true` |
 | `--network`, `--add-host`, `--shm-size`, `--ulimit` | Apply to each `RUN`; `RUN --network=none` too |
 | `--pull`, `-q`, `--push`, `--progress` | As in Docker |
 
@@ -54,6 +54,8 @@ These are accepted with a warning and ignored: `--provenance`, `--sbom`, `--atte
 ### Build cache
 
 What each `RUN` changes is kept in `ELFO_HOME\buildcache` and reused while everything before it is the same: the base image, the instructions, the content of the copied files, the build arguments and the `run` options. Secrets are not part of it, as in Docker. `builder prune` (`--filter until=24h`, `--keep-storage 1GB`) and `system prune` remove it, and `system df` shows its size.
+
+The same cache travels with `--cache-to` and `--cache-from`: to a registry, to a folder or inside the image (`inline`). As in Docker, `mode=min` (the default) carries the steps whose layer is in the image and `mode=max` every step. The entries are Elfo's own: a cache written by BuildKit is not read, and BuildKit does not read Elfo's.
 
 ### Supported instructions
 

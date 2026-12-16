@@ -1,6 +1,7 @@
 //! `docker build` (and `image build`, `buildx build`): flags, contexts (folder, tar from a file,
 //! `-` or a URL, git repository), and where the result goes.
 
+use crate::build_cache::remote;
 use crate::{dockerfile, image, store, tar};
 use std::path::{Path, PathBuf};
 
@@ -88,9 +89,45 @@ struct Options {
     context: Option<String>,
     no_cache: bool,
     no_cache_stages: Vec<String>,
-    cache_from: Vec<PathBuf>,
-    cache_to: Vec<PathBuf>,
+    cache_from: Vec<String>,
+    cache_to: Vec<String>,
     run_flags: Vec<String>,
+}
+
+/// A source of cache that cannot be read leaves the build without it, as in Docker.
+fn import_cache(spec: &remote::Spec) {
+    if spec.kind == "inline" {
+        return;
+    }
+    let name = ["ref", "src", "source"]
+        .iter()
+        .map(|k| spec.get(k))
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    eprintln!("[loader] importing cache manifest from {name}");
+    if let Err(e) = remote::import(spec) {
+        eprintln!("[loader] warning: importing cache from {name}: {e}");
+    }
+}
+
+/// `--cache-to`: the entries of the steps in the image (`mode=max`: of all those used).
+fn export_cache(spec: &remote::Spec, cache: &dockerfile::Cache) -> Result<(), String> {
+    let keys = if spec.all_steps() {
+        cache.used.borrow()
+    } else {
+        cache.shipped.borrow()
+    };
+    let entries: Vec<(String, Vec<u8>)> = keys
+        .iter()
+        .filter_map(|k| Some((k.clone(), crate::build_cache::get(k)?)))
+        .collect();
+    match remote::export(spec, &entries) {
+        Err(e) if spec.ignores_errors() => {
+            eprintln!("[loader] warning: exporting cache: {e}");
+            Ok(())
+        }
+        other => other.map_err(|e| format!("exporting cache: {e}")),
+    }
 }
 
 /// The named pipe of the agent `--ssh id[=from]` means: the given one, else `SSH_AUTH_SOCK`, else
@@ -114,30 +151,6 @@ fn agent_pipe(id: &str, from: &str) -> Result<String, String> {
         return Err(format!("--ssh {id}: no SSH agent listens at {pipe}"));
     }
     Ok(pipe)
-}
-
-/// The folder of a `type=local` cache option. The other kinds live in a registry or in the image
-/// (`inline`, which needs nothing here: the local cache already has every step).
-fn cache_folder(flag: &str, v: &str, key: &[&str]) -> Option<PathBuf> {
-    let mut kind = "registry";
-    let mut folder = None;
-    for part in v.split(',') {
-        match part.split_once('=') {
-            Some(("type", t)) => kind = t,
-            Some((k, f)) if key.contains(&k) => folder = Some(PathBuf::from(f)),
-            _ => {}
-        }
-    }
-    match (kind, folder) {
-        ("local", Some(f)) => Some(f),
-        ("inline", _) => None,
-        _ => {
-            eprintln!(
-                "[loader] warning: {flag} {v}: only type=local and type=inline are supported"
-            );
-            None
-        }
-    }
 }
 
 fn parse(a: &[String]) -> Result<Options, String> {
@@ -221,14 +234,8 @@ fn parse(a: &[String]) -> Result<Options, String> {
                 "--no-cache-filter" => {
                     o.no_cache_stages.extend(v.split(',').map(str::to_string));
                 }
-                "--cache-from" => {
-                    o.cache_from
-                        .extend(cache_folder(key, &v, &["src", "source"]));
-                }
-                "--cache-to" => {
-                    o.cache_to
-                        .extend(cache_folder(key, &v, &["dest", "destination"]));
-                }
+                "--cache-from" => o.cache_from.push(v),
+                "--cache-to" => o.cache_to.push(v),
                 "--build-context" => {
                     let (k, val) = v
                         .split_once('=')
@@ -621,11 +628,24 @@ fn run(a: &[String]) -> Result<(), String> {
             })
             .filter(|p| p.is_file());
         let main_name = o.tags.first().map(|t| store::name_full(t));
+        let mut to: Vec<remote::Spec> = o.cache_to.iter().map(|s| remote::Spec::parse(s)).collect();
+        if o.args
+            .iter()
+            .any(|(k, v)| k == "BUILDKIT_INLINE_CACHE" && v != "0")
+        {
+            to.push(remote::Spec::parse("type=inline"));
+        }
+        if !o.no_cache {
+            for spec in o.cache_from.iter().map(|s| remote::Spec::parse(s)) {
+                import_cache(&spec);
+            }
+        }
         let cache = dockerfile::Cache {
             off: o.no_cache,
             off_stages: o.no_cache_stages.clone(),
-            from: o.cache_from.clone(),
+            inline: to.iter().any(|s| s.kind == "inline"),
             used: Default::default(),
+            shipped: Default::default(),
         };
         let tar = dockerfile::build(
             &dockerfile::Request {
@@ -645,8 +665,8 @@ fn run(a: &[String]) -> Result<(), String> {
             },
             main_name.as_deref(),
         )?;
-        for to in &o.cache_to {
-            crate::build_cache::export(&cache.used.borrow(), to)?;
+        for spec in &to {
+            export_cache(spec, &cache)?;
         }
         let id = image::read_bytes(&tar)?.id;
         if to_store {

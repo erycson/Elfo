@@ -72,6 +72,8 @@ fn session_of(id: &str) -> Option<Arc<Session>> {
 
 #[derive(Default)]
 struct State {
+    /// The cache options of `Control/Solve`, known before the client's frontend builds.
+    cache: Option<solve::Cache>,
     session: Option<Arc<Session>>,
     /// `StatusResponse` messages, all of them since the start.
     status: Vec<Vec<u8>>,

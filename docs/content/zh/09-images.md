@@ -45,7 +45,7 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 | `--build-context name=path` | 额外的具名上下文 |
 | `--iidfile` | 把镜像 ID 写入文件 |
 | `--no-cache`、`--no-cache-filter 阶段` | 重新执行所有 `RUN`，或指定阶段的 `RUN` |
-| `--cache-from`、`--cache-to` | `type=local` 文件夹（`src=`、`dest=`）；`type=inline` 无需任何处理 |
+| `--cache-from`、`--cache-to` | `type=registry`（`ref=`）、`type=local`（`src=`、`dest=`，OCI image layout）、`type=inline`（也可用 `--build-arg BUILDKIT_INLINE_CACHE=1`）；`mode=max`、`tag=`、`ignore-error=true` |
 | `--network`、`--add-host`、`--shm-size`、`--ulimit` | 作用于每个 `RUN`；`RUN --network=none` 也一样 |
 | `--pull`、`-q`、`--push`、`--progress` | 与 Docker 相同 |
 
@@ -54,6 +54,8 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 ### 构建缓存
 
 每个 `RUN` 所做的改动保存在 `ELFO_HOME\buildcache` 中，只要它之前的一切相同就会复用：基础镜像、指令、所复制文件的内容、构建参数和 `run` 选项。与 Docker 一样，密钥不参与其中。`builder prune`（`--filter until=24h`、`--keep-storage 1GB`）和 `system prune` 会删除它，`system df` 显示其大小。
+
+同一份缓存可通过 `--cache-to` 和 `--cache-from` 传递：到 registry、到文件夹或放在镜像内（`inline`）。与 Docker 一样，`mode=min`（默认）携带其层位于镜像中的步骤，`mode=max` 携带全部步骤。缓存条目是 Elfo 自己的格式：不读取 BuildKit 写入的缓存，BuildKit 也不读取 Elfo 的缓存。
 
 ### 支持的指令
 

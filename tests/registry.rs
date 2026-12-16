@@ -322,3 +322,51 @@ fn login_push_pull_and_search() {
     ]);
     assert_eq!(out(&o).trim(), "library/nginx");
 }
+
+#[test]
+fn the_build_cache_travels_by_registry_folder_and_image() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (addr, st) = registry();
+    let hub = format!("http://{addr}");
+    let (home, ctx) = (folder("home-cache"), folder("ctx-cache"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nRUN [\"/bin/busybox\",\"sh\",\"-c\",\"echo 1 > /one\"]\n",
+    )
+    .expect("write");
+    let run = |args: &[&str]| elfo(&home, &hub, args);
+    let o = run(&["login", "-u", "ana", "-p", "pw", &addr]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let context = ctx.to_str().expect("utf8");
+    let cache = ctx.join("cache");
+    let dest = format!("type=local,dest={}", cache.display());
+    let src = format!("type=local,src={}", cache.display());
+    let by_registry = format!("type=registry,ref={addr}/team/cache:1");
+    let image = format!("{addr}/team/inline:1");
+    for (to, from) in [
+        (by_registry.as_str(), by_registry.as_str()),
+        (&dest, &src),
+        ("type=inline", &image),
+    ] {
+        assert!(run(&["builder", "prune", "-f"]).status.success());
+        let o = run(&["build", "-t", &image, "--cache-to", to, context]);
+        assert!(o.status.success(), "{}", describe(&o));
+        if to == "type=inline" {
+            let o = run(&["push", &image]);
+            assert!(o.status.success(), "{}", describe(&o));
+        }
+        assert!(run(&["builder", "prune", "-f"]).status.success());
+        let o = run(&["build", "-t", "again", "--cache-from", from, context]);
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("CACHED RUN"),
+            "{to}: {}",
+            describe(&o)
+        );
+    }
+    assert!(st.lock().unwrap().manifests.contains_key("team/cache:1"));
+    assert!(cache.join("index.json").is_file());
+}

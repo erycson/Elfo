@@ -625,27 +625,58 @@ fn absolute(base: &str, loc: &str) -> String {
     }
 }
 
-/// `push`: sends the stored image to its registry. Returns the digest of the manifest.
-pub fn push(name: &str) -> Result<(String, usize), String> {
-    let r = reference(name)?;
-    let path = store::find_image(name)
-        .ok_or_else(|| format!("An image does not exist locally with the tag: {name}"))?;
-    let up = upload_of(&std::fs::read(&path).map_err(|e| e.to_string())?)?;
-    let mut c = Client::new(&r.registry, &r.repo, "pull,push");
-    for (d, data) in &up.blobs {
-        let url = format!("{}/v2/{}/blobs/{d}", c.base, c.repo);
-        let have = c.call("HEAD", &url, "", "", &[])?;
-        if have.status == 200 {
-            eprintln!("{}: Layer already exists", &d[7..19.min(d.len())]);
-            continue;
-        }
-        let start = c.call(
-            "POST",
-            &format!("{}/v2/{}/blobs/uploads/", c.base, c.repo),
-            "",
-            "",
-            &[],
+/// One repository of a registry, at the tag of a reference.
+pub struct Repository {
+    client: Client,
+    tag: String,
+}
+
+impl Repository {
+    pub fn open(name: &str, actions: &'static str) -> Result<Repository, String> {
+        let r = reference(name)?;
+        Ok(Repository {
+            client: Client::new(&r.registry, &r.repo, actions),
+            tag: r.tag,
+        })
+    }
+
+    /// The linux/amd64 manifest of the tag.
+    pub fn manifest(&mut self) -> Result<serde_json::Value, String> {
+        let mut m = json(
+            &self
+                .client
+                .get(&format!("manifests/{}", self.tag), KINDS)?
+                .body,
         )?;
+        if let Some(list) = m["manifests"].as_array() {
+            let digest = list
+                .iter()
+                .find(|x| x["platform"]["architecture"] == "amd64")
+                .and_then(|x| x["digest"].as_str())
+                .ok_or("no linux/amd64 manifest")?
+                .to_string();
+            m = json(&self.client.get(&format!("manifests/{digest}"), KINDS)?.body)?;
+        }
+        Ok(m)
+    }
+
+    pub fn blob(&mut self, digest: &str) -> Result<Vec<u8>, String> {
+        let body = self.client.get(&format!("blobs/{digest}"), "*/*")?.body;
+        if digest.strip_prefix("sha256:") != Some(&sha256::hex(&body)) {
+            return Err(format!("blob {digest} arrived corrupted"));
+        }
+        Ok(body)
+    }
+
+    /// Sends a blob; `false` when the registry already had it.
+    pub fn upload(&mut self, digest: &str, data: &[u8]) -> Result<bool, String> {
+        let c = &mut self.client;
+        let url = format!("{}/v2/{}/blobs/{digest}", c.base, c.repo);
+        if c.call("HEAD", &url, "", "", &[])?.status == 200 {
+            return Ok(false);
+        }
+        let uploads = format!("{}/v2/{}/blobs/uploads/", c.base, c.repo);
+        let start = c.call("POST", &uploads, "", "", &[])?;
         if start.status != 202 {
             return Err(format!(
                 "{url}: upload refused (HTTP {}: unauthorized or denied)",
@@ -657,7 +688,7 @@ pub fn push(name: &str) -> Result<(String, usize), String> {
         let sep = if target.contains('?') { '&' } else { '?' };
         let put = c.call(
             "PUT",
-            &format!("{target}{sep}digest={d}"),
+            &format!("{target}{sep}digest={digest}"),
             "",
             "application/octet-stream",
             data,
@@ -665,20 +696,42 @@ pub fn push(name: &str) -> Result<(String, usize), String> {
         if put.status != 201 && put.status != 200 {
             return Err(format!("{url}: blob upload failed (HTTP {})", put.status));
         }
-        eprintln!("{}: Pushed", &d[7..19.min(d.len())]);
+        Ok(true)
     }
-    let url = format!("{}/v2/{}/manifests/{}", c.base, c.repo, r.tag);
-    let put = c.call("PUT", &url, "", &up.kind, &up.manifest)?;
-    if put.status != 201 && put.status != 200 {
-        let body = String::from_utf8_lossy(&put.body)
-            .chars()
-            .take(200)
-            .collect::<String>();
-        return Err(format!(
-            "{url}: manifest refused (HTTP {}) {body}",
-            put.status
-        ));
+
+    pub fn put_manifest(&mut self, kind: &str, manifest: &[u8]) -> Result<(), String> {
+        let c = &mut self.client;
+        let url = format!("{}/v2/{}/manifests/{}", c.base, c.repo, self.tag);
+        let put = c.call("PUT", &url, "", kind, manifest)?;
+        if put.status != 201 && put.status != 200 {
+            let body = String::from_utf8_lossy(&put.body)
+                .chars()
+                .take(200)
+                .collect::<String>();
+            return Err(format!(
+                "{url}: manifest refused (HTTP {}) {body}",
+                put.status
+            ));
+        }
+        Ok(())
     }
+}
+
+/// `push`: sends the stored image to its registry. Returns the digest of the manifest.
+pub fn push(name: &str) -> Result<(String, usize), String> {
+    let path = store::find_image(name)
+        .ok_or_else(|| format!("An image does not exist locally with the tag: {name}"))?;
+    let up = upload_of(&std::fs::read(&path).map_err(|e| e.to_string())?)?;
+    let mut remote = Repository::open(name, "pull,push")?;
+    for (d, data) in &up.blobs {
+        let short = &d[7..19.min(d.len())];
+        if remote.upload(d, data)? {
+            eprintln!("{short}: Pushed");
+        } else {
+            eprintln!("{short}: Layer already exists");
+        }
+    }
+    remote.put_manifest(&up.kind, &up.manifest)?;
     Ok((
         format!("sha256:{}", sha256::hex(&up.manifest)),
         up.manifest.len(),

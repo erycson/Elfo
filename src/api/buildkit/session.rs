@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+const CONTENT: &str = "/containerd.services.content.v1.Content";
+const STORE_HEADER: &str = "buildkit-attachable-store-id";
+
 pub struct Session {
     h2: Arc<H2>,
     /// The `/package.Service/Method` names the client serves.
@@ -154,6 +157,60 @@ impl Session {
             .ok()?;
         let (user, secret) = (proto::string(&answer, 1), proto::string(&answer, 2));
         (!secret.is_empty()).then_some((user, secret))
+    }
+
+    /// A blob of a content store the client shares (`type=local` caches).
+    pub fn read_blob(&self, store: &str, digest: &str) -> Result<Vec<u8>, String> {
+        let mut r = Writer::new();
+        r.string(1, digest);
+        let path = format!("{CONTENT}/Read");
+        let mut c = self.call(&path, &[(STORE_HEADER, store)])?;
+        let io = |e: io::Error| failed("cache", e);
+        c.send(&r.0).map_err(io)?;
+        c.close_send().map_err(io)?;
+        let mut all = Vec::new();
+        while let Some(m) = c.recv().map_err(io)? {
+            all.extend_from_slice(proto::bytes(&m, 2));
+        }
+        c.status()?;
+        Ok(all)
+    }
+
+    /// Puts a blob in that store.
+    pub fn write_blob(&self, store: &str, digest: &str, data: &[u8]) -> Result<(), String> {
+        const COMMIT: u64 = 2;
+        const WRITE: u64 = 1;
+        let path = format!("{CONTENT}/Write");
+        let mut c = self.call(&path, &[(STORE_HEADER, store)])?;
+        let io = |e: io::Error| failed("cache", e);
+        let reference = format!("ref-{digest}");
+        let mut chunks: Vec<&[u8]> = data.chunks(1 << 20).collect();
+        if chunks.is_empty() {
+            chunks.push(&[]);
+        }
+        let mut offset = 0;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let last = i + 1 == chunks.len();
+            let mut r = Writer::new();
+            r.uint(1, if last { COMMIT } else { WRITE })
+                .string(2, &reference)
+                .uint(3, data.len() as u64)
+                .string(4, digest)
+                .uint(5, offset)
+                .bytes(6, chunk);
+            c.send(&r.0).map_err(io)?;
+            if c.recv().map_err(io)?.is_none() {
+                break;
+            }
+            offset += chunk.len() as u64;
+        }
+        // A server that committed may have ended the call already.
+        let _ = c.close_send();
+        while c.recv().is_ok_and(|m| m.is_some()) {}
+        match c.status() {
+            Err(e) if e.contains("already exists") => Ok(()),
+            other => other,
+        }
     }
 
     /// A named pipe that reaches the client's SSH agent `id`, for as long as the guard lives;

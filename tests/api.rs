@@ -405,6 +405,7 @@ fn docker_build_with_buildkit() {
         .status();
     assert!(made.is_ok_and(|s| s.success()), "ssh-keygen");
     let agent = format!("default={}", keys.join("key").display());
+    let agent_key = agent.clone();
     let built = docker(&[
         "build",
         "--build-context",
@@ -469,6 +470,37 @@ fn docker_build_with_buildkit() {
         .expect("build");
     assert!(built.status.success(), "{}", describe(&built));
     assert!(read("agent").contains("200 OK"), "{:?}", read("agent"));
+    // A cache in a folder of the client: it goes and comes back through the session.
+    let cache = folder("cache-api2").join("c");
+    let to = format!("type=local,dest={}", cache.display());
+    let from = format!("type=local,src={}", cache.display());
+    for (flag, value) in [("--cache-to", &to), ("--cache-from", &from)] {
+        let built = docker(&[
+            "build",
+            "--progress=plain",
+            "--build-context",
+            &context,
+            "--secret",
+            secret,
+            "--ssh",
+            &agent_key,
+            flag,
+            value,
+            ".",
+        ]);
+        assert!(built.status.success(), "{}", describe(&built));
+        let pruned = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(["builder", "prune", "-f"])
+            .env("ELFO_HOME", &home)
+            .output()
+            .expect("prune");
+        assert!(pruned.status.success(), "{}", describe(&pruned));
+        if flag == "--cache-from" {
+            let text = String::from_utf8_lossy(&built.stderr).to_string();
+            assert!(text.contains("CACHED"), "{}", describe(&built));
+        }
+    }
+    assert!(cache.join("index.json").is_file());
     let history = docker(&["history", "--format", "{{.CreatedBy}}", "bk"]);
     assert!(history.status.success(), "{}", describe(&history));
     assert!(

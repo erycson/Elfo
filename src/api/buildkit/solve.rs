@@ -2,11 +2,13 @@
 //! back a result (`LLBBridge/Return`), and `Control/Solve` exports it where the client wants.
 //! The build itself is `elfo build`, run with its progress on stdout.
 
+use super::ARRIVAL;
 use super::job::Job;
 use super::session::Session;
 use super::{Build, Vertex, build_of, reply, session_of, worker};
 use crate::api::grpc::{self, Call};
 use crate::api::proto::{self, Writer};
+use crate::build_cache::remote::{self, Spec};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader};
@@ -19,6 +21,8 @@ use std::sync::{Arc, Mutex};
 pub struct Built {
     dir: Scratch,
     names: Vec<String>,
+    /// The descriptor of the cache put in the client's folder, which it writes in its index.
+    cache_manifest: Option<String>,
 }
 
 impl Built {
@@ -100,7 +104,8 @@ pub fn pong() -> Writer {
 /// The options of one solve: `filename`, `target`, `build-arg:K` and so on.
 type Attrs = BTreeMap<String, String>;
 
-struct Cache {
+#[derive(Clone, Default)]
+pub struct Cache {
     imports: Vec<String>,
     exports: Vec<String>,
 }
@@ -118,11 +123,8 @@ fn cache_entry(data: &[u8]) -> String {
 pub fn frontend(call: Call, id: &str, request: &[u8]) -> io::Result<()> {
     let build = build_of(id);
     let attrs: Attrs = proto::map(request, 3).into_iter().collect();
-    let cache = Cache {
-        imports: proto::all(request, 12).map(cache_entry).collect(),
-        exports: Vec::new(),
-    };
-    match dockerfile(&build, &attrs, &cache, &[]) {
+    let imports: Vec<String> = proto::all(request, 12).map(cache_entry).collect();
+    match dockerfile(&build, &attrs, &imports, &[]) {
         Ok(built) => {
             let reference = format!("elfo-{}", number());
             let config = config_of(&built.image()).unwrap_or_default();
@@ -172,6 +174,12 @@ fn reference_of(result: &[u8]) -> Option<String> {
 /// `Control/Solve`: waits for the result and exports it.
 pub fn control(call: Call, request: &[u8]) -> io::Result<()> {
     let build = build_of(&proto::string(request, 1));
+    let options = proto::bytes(request, 8);
+    let cache = Cache {
+        imports: proto::all(options, 5).map(cache_entry).collect(),
+        exports: proto::all(options, 4).map(cache_entry).collect(),
+    };
+    build.update(|b| b.cache = Some(cache));
     let session = proto::string(request, 5);
     if !session.is_empty()
         && let Some(s) = session_of(&session)
@@ -205,11 +213,6 @@ pub fn control(call: Call, request: &[u8]) -> io::Result<()> {
 
 fn solve(build: &Arc<Build>, request: &[u8]) -> Result<Vec<(String, String)>, String> {
     let frontend = proto::string(request, 6);
-    let options = proto::bytes(request, 8);
-    let cache = Cache {
-        imports: proto::all(options, 5).map(cache_entry).collect(),
-        exports: proto::all(options, 4).map(cache_entry).collect(),
-    };
     let mut exporters: Vec<(String, Attrs)> = proto::all(request, 13)
         .map(|e| (proto::string(e, 1), proto::map(e, 2).into_iter().collect()))
         .collect();
@@ -237,7 +240,7 @@ fn solve(build: &Arc<Build>, request: &[u8]) -> Result<Vec<(String, String)>, St
             .ok_or("the result names no build of this solve")?
     } else if frontend.starts_with("dockerfile") {
         let attrs: Attrs = proto::map(request, 7).into_iter().collect();
-        dockerfile(build, &attrs, &cache, &names)?
+        dockerfile(build, &attrs, &[], &names)?
     } else {
         return Err(format!(
             "frontend {frontend}: only dockerfile.v0 is built in"
@@ -304,6 +307,9 @@ fn export(
                 return Err(e);
             }
         }
+    }
+    if let Some(descriptor) = &built.cache_manifest {
+        response.push(("cache.manifest".to_string(), descriptor.clone()));
     }
     if !exporters.is_empty() {
         response.push(("containerimage.config.digest".to_string(), id.clone()));
@@ -587,7 +593,7 @@ fn is_remote(context: &str) -> bool {
 fn dockerfile(
     build: &Arc<Build>,
     attrs: &Attrs,
-    cache: &Cache,
+    imports: &[String],
     names: &[String],
 ) -> Result<Built, String> {
     if let Some(request) = attrs.get("requestid") {
@@ -668,11 +674,48 @@ fn dockerfile(
             ]);
         }
     }
-    for c in &cache.imports {
-        args.extend(["--cache-from".to_string(), c.clone()]);
+    let mut cache = build
+        .wait(Some(ARRIVAL), |s| s.cache.clone())
+        .unwrap_or_default();
+    for more in imports {
+        if !cache.imports.contains(more) {
+            cache.imports.push(more.clone());
+        }
     }
-    for c in &cache.exports {
-        args.extend(["--cache-to".to_string(), c.clone()]);
+    let mut registries = Vec::new();
+    let mut folders = Vec::new();
+    for (i, entry) in cache.imports.iter().enumerate() {
+        let spec = Spec::parse(entry);
+        let mut entry = entry.clone();
+        if spec.kind == "registry" {
+            registries.push(spec.get("ref").to_string());
+        } else if spec.kind == "local" {
+            let at = dir.join(format!("cache-in-{i}"));
+            match fetch_cache(&session, &spec, &at) {
+                Ok(()) => {
+                    let digest = spec.get("digest");
+                    entry = format!("type=local,src={},digest={digest}", at.display());
+                }
+                Err(e) => {
+                    eprintln!("[buildkit] warning: importing cache: {e}");
+                    continue;
+                }
+            }
+        }
+        args.extend(["--cache-from".to_string(), entry]);
+    }
+    for (i, entry) in cache.exports.iter().enumerate() {
+        let spec = Spec::parse(entry);
+        let mut entry = entry.clone();
+        if spec.kind == "registry" {
+            registries.push(spec.get("ref").to_string());
+        } else if spec.kind == "local" {
+            let at = dir.join(format!("cache-out-{i}"));
+            let mode = spec.get("mode");
+            entry = format!("type=local,dest={},mode={mode}", at.display());
+            folders.push((at, spec.get("dest").to_string()));
+        }
+        args.extend(["--cache-to".to_string(), entry]);
     }
     for n in names {
         args.extend(["-t".to_string(), n.clone()]);
@@ -684,13 +727,52 @@ fn dockerfile(
     ]);
     let mut command = elfo(&["build"])?;
     command.args(&args);
-    let images: Vec<&str> = images.iter().map(String::as_str).collect();
+    let images: Vec<&str> = images
+        .iter()
+        .chain(&registries)
+        .map(String::as_str)
+        .collect();
     command.env("ELFO_REGISTRY_AUTHS", lent(&session, &images));
     run(build, command)?;
+    let mut cache_manifest = None;
+    for (folder, name) in folders {
+        let step = Vertex::new(build, "exporting cache to client directory");
+        match send_cache(&session, &folder, &name) {
+            Ok(descriptor) => {
+                cache_manifest = Some(descriptor);
+                step.done();
+            }
+            Err(e) => {
+                step.failed(&e);
+                return Err(e);
+            }
+        }
+    }
     Ok(Built {
         dir: scratch,
         names: names.to_vec(),
+        cache_manifest,
     })
+}
+
+/// Copies the cache of the client's folder, which it shares as a content store, to `at`.
+fn fetch_cache(session: &Session, spec: &Spec, at: &Path) -> Result<(), String> {
+    let store = format!("local:{}", spec.get("src"));
+    let digest = spec.get("digest");
+    if digest.is_empty() {
+        return Err("the folder has no cache yet".to_string());
+    }
+    remote::fetch_layout(at, digest, &mut |d| session.read_blob(&store, d))
+}
+
+/// Puts the cache the builder wrote at `folder` in the client's store; returns its descriptor.
+fn send_cache(session: &Session, folder: &Path, name: &str) -> Result<String, String> {
+    let store = format!("local:{name}");
+    let (descriptor, blobs) = remote::layout_blobs(folder)?;
+    for (digest, data) in blobs {
+        session.write_blob(&store, &digest, &data)?;
+    }
+    Ok(descriptor)
 }
 
 /// Runs the builder, turning its events into the steps of the build.

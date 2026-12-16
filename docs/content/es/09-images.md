@@ -45,7 +45,7 @@ Contextos: una carpeta, un archivo tar, `-` (un tar por la entrada estándar), u
 | `--build-context name=path` | Contextos con nombre adicionales |
 | `--iidfile` | Escribe el ID de la imagen en un archivo |
 | `--no-cache`, `--no-cache-filter etapa` | Ejecutan de nuevo todos los `RUN`, o los de las etapas indicadas |
-| `--cache-from`, `--cache-to` | Carpetas `type=local` (`src=`, `dest=`); `type=inline` no necesita nada |
+| `--cache-from`, `--cache-to` | `type=registry` (`ref=`), `type=local` (`src=`, `dest=`, un OCI image layout), `type=inline` (también `--build-arg BUILDKIT_INLINE_CACHE=1`); `mode=max`, `tag=`, `ignore-error=true` |
 | `--network`, `--add-host`, `--shm-size`, `--ulimit` | Se aplican a cada `RUN`; `RUN --network=none` también |
 | `--pull`, `-q`, `--push`, `--progress` | Igual que en Docker |
 
@@ -54,6 +54,8 @@ Se aceptan con una advertencia y se ignoran: `--provenance`, `--sbom`, `--attest
 ### Caché de compilación
 
 Lo que cambia cada `RUN` se guarda en `ELFO_HOME\buildcache` y se reutiliza mientras todo lo anterior sea igual: la imagen base, las instrucciones, el contenido de los archivos copiados, los argumentos de compilación y las opciones de `run`. Los secretos no forman parte, como en Docker. `builder prune` (`--filter until=24h`, `--keep-storage 1GB`) y `system prune` la eliminan, y `system df` muestra su tamaño.
+
+La misma caché viaja con `--cache-to` y `--cache-from`: a un registro, a una carpeta o dentro de la imagen (`inline`). Como en Docker, `mode=min` (el predeterminado) lleva los pasos cuya capa está en la imagen y `mode=max` todos. Las entradas son propias de Elfo: no se lee una caché escrita por BuildKit, ni BuildKit lee la de Elfo.
 
 ### Instrucciones admitidas
 

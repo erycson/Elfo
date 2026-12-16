@@ -49,6 +49,8 @@ pub struct Config {
     /// RFC 3339 time of creation.
     pub created: String,
     pub history: Vec<History>,
+    /// `inline` build cache (the builder's, not the base image's).
+    pub inline_cache: String,
 }
 
 /// An entry of the image history (`docker history`).
@@ -292,8 +294,14 @@ pub fn pack_layers(layers: &[&[u8]], cfg: &Config, name: Option<&str>) -> Vec<u8
     } else {
         format!("\"author\":{},", json::quotes(&cfg.author))
     };
+    let cache = if cfg.inline_cache.is_empty() {
+        String::new()
+    } else {
+        let field = crate::build_cache::remote::INLINE;
+        format!("\"{field}\":{},", cfg.inline_cache)
+    };
     let config = format!(
-        "{{\"created\":{},{author}\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Entrypoint\":{},\"Cmd\":{},\"Env\":{},\"WorkingDir\":{},\"User\":{}{extra}}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":{}}},\"history\":{}}}",
+        "{{{cache}\"created\":{},{author}\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Entrypoint\":{},\"Cmd\":{},\"Env\":{},\"WorkingDir\":{},\"User\":{}{extra}}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":{}}},\"history\":{}}}",
         json::quotes(&created),
         json::texts_list(&cfg.entrypoint),
         json::texts_list(&cfg.cmd),
@@ -424,6 +432,7 @@ fn config_of(j: &J) -> Config {
         })
         .collect();
     Config {
+        inline_cache: String::new(),
         entrypoint: c.texts("Entrypoint"),
         cmd: c.texts("Cmd"),
         env,
