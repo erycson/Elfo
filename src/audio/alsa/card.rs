@@ -14,6 +14,8 @@ struct Card {
     /// Per direction: the pid of the process changing the state of the stream.
     lock: [u64; 2],
     linked: u64,
+    /// Per direction: whether the substream was claimed against the other containers.
+    claimed: [u64; 2],
     /// The open descriptors of the sequencer and raw MIDI: number, file and inode.
     midi: [[u64; 3]; 64],
 }
@@ -37,23 +39,50 @@ pub fn holder(capture: bool) -> Option<u64> {
     (c.holder[i] != 0 && RamNode::held(c.holder[i], c.ino[i])).then(|| c.holder[i])
 }
 
-/// Takes the substream for the stream whose file is `pages`, if it is free.
+/// Takes the substream for the stream whose file is `pages`, if it is free here and in the
+/// other containers.
 pub fn claim(capture: bool, pages: &RamNode) -> bool {
+    if holder(capture).is_some() || !super::midi::claim(capture) {
+        return false;
+    }
     let _t = common::lock();
     if holder(capture).is_some() {
         return false;
     }
     let (c, i) = (card(), usize::from(capture));
     (c.holder[i], c.ino[i]) = (pages.number(), pages.meta.ino);
-    c.linked = 0;
+    (c.linked, c.claimed[i]) = (0, 1);
     true
 }
 
 pub fn release(capture: bool, pages: &RamNode) {
-    let _t = common::lock();
-    let (c, i) = (card(), usize::from(capture));
-    if c.ino[i] == pages.meta.ino {
-        (c.holder[i], c.ino[i], c.linked) = (0, 0, 0);
+    {
+        let _t = common::lock();
+        let (c, i) = (card(), usize::from(capture));
+        if c.ino[i] != pages.meta.ino {
+            return;
+        }
+        (c.holder[i], c.ino[i], c.linked, c.claimed[i]) = (0, 0, 0, 0);
+    }
+    super::midi::unclaim(capture);
+}
+
+/// Gives back to the other containers the substreams of programs that ended without closing
+/// them.
+pub fn release_abandoned() {
+    for capture in [false, true] {
+        let abandoned = {
+            let _t = common::lock();
+            let (c, i) = (card(), usize::from(capture));
+            let gone = c.claimed[i] != 0 && holder(capture).is_none();
+            if gone {
+                c.claimed[i] = 0;
+            }
+            gone
+        };
+        if abandoned {
+            super::midi::unclaim(capture);
+        }
     }
 }
 

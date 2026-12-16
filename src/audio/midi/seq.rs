@@ -4,7 +4,7 @@
 
 use super::events::{self, Decoder, Event};
 use super::ports::{self, Message, Port as Device};
-use super::{CLOSE, IOCTL, OPEN_RAW, OPEN_SEQ, POLL, PROC, RAW_INFO, READ, WRITE};
+use super::{CLAIM, CLOSE, IOCTL, OPEN_RAW, OPEN_SEQ, POLL, PROC, RAW_INFO, READ, UNCLAIM, WRITE};
 use crate::sys::errno::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -202,6 +202,8 @@ struct Sequencer {
     arriving: Sender<Message>,
     next_raw: u32,
     next_event: u64,
+    /// The connection whose container holds the playback and the capture substream.
+    holders: [Option<u32>; 2],
 }
 
 fn word(b: &[u8], at: usize) -> u32 {
@@ -276,6 +278,7 @@ impl Sequencer {
             arriving,
             next_raw: RAW,
             next_event: 0,
+            holders: [None; 2],
         }
     }
 
@@ -1222,6 +1225,9 @@ impl Sequencer {
             self.remove_client(n);
         }
         self.raw.retain(|_, r| r.owner != owner);
+        for holder in &mut self.holders {
+            holder.take_if(|h| *h == owner);
+        }
         self.devices_in_use();
     }
 
@@ -1348,6 +1354,19 @@ impl Sequencer {
                 let room = OUTPUT_POOL.saturating_sub(self.scheduled(id));
                 i64::from(!c.fifo.is_empty()) | i64::from(room >= c.pool_room as usize) << 1
             }
+            // Within one container its own processes settle who holds the substream.
+            CLAIM => {
+                let holder = &mut self.holders[(id & 1) as usize];
+                if holder.is_some_and(|h| h != owner) {
+                    return -EBUSY;
+                }
+                *holder = Some(owner);
+                0
+            }
+            UNCLAIM => {
+                self.holders[(id & 1) as usize].take_if(|h| *h == owner);
+                0
+            }
             RAW_INFO => {
                 out.extend_from_slice(body);
                 self.raw_info(out)
@@ -1468,7 +1487,12 @@ mod tests {
             (events::NOTEON, events::NOTEOFF)
         );
 
+        let ask =
+            |s: &mut Sequencer, owner, op| s.request(owner, &[op, 0, 0, 0, 0], &mut Vec::new());
+        assert_eq!(ask(&mut s, 1, CLAIM), 0);
+        assert_eq!(ask(&mut s, 2, CLAIM), -EBUSY);
         s.gone(1);
+        assert_eq!(ask(&mut s, 2, CLAIM), 0);
         assert!(s.subscriptions.is_empty() && !s.clients.contains_key(&a));
         assert!(s.queues.is_empty());
     }

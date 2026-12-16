@@ -2,7 +2,7 @@
 //! device, served by the process that holds the sequencer (see [`crate::audio::midi`]).
 
 use super::super::midi::{
-    CLOSE, IOCTL, OPEN_RAW, OPEN_SEQ, POLL, PORTS, PROC, RAW_INFO, READ, WRITE,
+    CLAIM, CLOSE, IOCTL, OPEN_RAW, OPEN_SEQ, POLL, PORTS, PROC, RAW_INFO, READ, UNCLAIM, WRITE,
 };
 use super::card;
 use crate::ram::RamNode;
@@ -30,6 +30,15 @@ fn ask(op: u8, id: u32, words: &[u32], bytes: &[u8]) -> (i64, Vec<u8>) {
     }
     let result = i32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]]);
     (result.into(), reply.split_off(5))
+}
+
+/// Takes the substream of a direction for this container; `false` when another has it.
+pub fn claim(capture: bool) -> bool {
+    ask(CLAIM, capture.into(), &[], &[]).0 != -EBUSY
+}
+
+pub fn unclaim(capture: bool) {
+    ask(UNCLAIM, capture.into(), &[], &[]);
 }
 
 /// Whether Windows has MIDI devices: the card has a raw MIDI device when it does.

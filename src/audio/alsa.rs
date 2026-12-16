@@ -10,6 +10,7 @@ mod pump;
 mod refine;
 mod timer;
 
+pub use card::release_abandoned;
 pub use ctl::Ctl;
 pub use midi::Midi;
 pub use pcm::Pcm;

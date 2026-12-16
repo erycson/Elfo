@@ -1,7 +1,7 @@
-//! MIDI for a container given `/dev/snd`: the ALSA sequencer and the raw MIDI device of the
-//! card, over the MIDI devices of Windows. Linux has one sequencer for the whole machine, so
-//! one process of Windows holds it (the hub) for every container: the parent of each container
-//! passes the requests of its programs on through a named pipe.
+//! What the containers given `/dev/snd` share of the sound card, as they would the kernel of one
+//! Linux host: the ALSA sequencer and the raw MIDI device, over the MIDI devices of Windows,
+//! and who holds each PCM substream. One process of Windows has it all (the hub): the parent of
+//! each container passes the requests of its programs on through a named pipe.
 
 pub mod events;
 mod ports;
@@ -32,6 +32,9 @@ pub const POLL: u8 = 7;
 pub const RAW_INFO: u8 = 8;
 pub const PORTS: u8 = 9;
 pub const PROC: u8 = 10;
+/// The PCM substreams of the card, which the containers share.
+pub const CLAIM: u8 = 11;
+pub const UNCLAIM: u8 = 12;
 
 /// The command line of the hub.
 pub const HUB: &str = "__midi-hub";

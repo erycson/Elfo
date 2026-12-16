@@ -727,7 +727,9 @@ fn run(access: Access, listeners: &[u64]) -> ! {
             let writing = if p.output.is_empty() { 0 } else { POLLOUT };
             polls.push(entry(p.fd, POLLIN | writing));
         }
-        wait::poll(polls.as_mut_ptr() as u64, polls.len() as u64, server.wait());
+        // A program killed with a PCM device open is seen here, for the other containers.
+        let wait = server.wait().min(500);
+        wait::poll(polls.as_mut_ptr() as u64, polls.len() as u64, wait);
         let ready = |i: usize| u16::from_le_bytes([polls[i][6], polls[i][7]]);
         // From the last, as one that ends is taken out.
         for at in (0..polls.len() - first_peer).rev() {
@@ -752,6 +754,7 @@ fn run(access: Access, listeners: &[u64]) -> ! {
             server.flush(i);
         }
         server.flush_peers();
+        crate::audio::alsa::release_abandoned();
     }
 }
 
