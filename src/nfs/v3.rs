@@ -1,33 +1,64 @@
 //! NFS version 3 (RFC 1813), with the portmapper, the mount protocol and the lock manager.
 
 use super::xdr::{Cred, In, Out, Rpc};
-use super::{Entry, Fh, Kind, Lock, New, Protocol, Set, Stat, Time, Usage, errno};
+use super::{
+    Entry, Fh, Kind, Lock, New, Protocol, Ranges, Set, Stat, Time, Usage, errno, give_back,
+};
 use crate::sys::errno::{EIO, ENOENT};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
 
 const NFS: u32 = 100_003;
 const MOUNT: u32 = 100_005;
 const NLM: u32 = 100_021;
 const PORTMAP: u32 = 100_000;
 /// Bytes of one read or write.
+/// The server's answer while it only takes locks back.
+const NLM_GRACE: u32 = 4;
 const CHUNK: u32 = 1 << 17;
 
 pub struct V3 {
-    host: Ipv4Addr,
+    host: IpAddr,
+    udp: bool,
     nfs: Rpc,
     nlm: Option<Rpc>,
     root: Fh,
+    /// The locks granted, to take back from a server that restarted.
+    held: HashMap<(Fh, u64), (Cred, Ranges)>,
+    /// The server's mark of its current run (the write verifier), while locks are held.
+    booted: Option<[u8; 8]>,
+    checked: Instant,
 }
 
-fn port_of(host: Ipv4Addr, program: u32, version: u32) -> Result<u16, i64> {
+fn port_of(host: IpAddr, udp: bool, program: u32, version: u32) -> Result<u16, i64> {
+    let mut rpc = Rpc::new(SocketAddr::new(host, 111), udp);
     let mut args = Out::default();
-    args.u32(program).u32(version).u32(6).u32(0);
-    let reply =
-        Rpc::new(SocketAddrV4::new(host, 111)).call(PORTMAP, 2, 3, Cred::default(), &args.0)?;
-    match In(&reply).u32()? {
+    args.u32(program).u32(version);
+    let port = if host.is_ipv4() {
+        // PMAPPROC_GETPORT, which only knows IPv4.
+        args.u32(if udp { 17 } else { 6 }).u32(0);
+        let reply = rpc.call(PORTMAP, 2, 3, Cred::default(), &args.0)?;
+        In(&reply).u32()?
+    } else {
+        // RPCBPROC_GETADDR: a universal address, which ends in the two bytes of the port.
+        args.bytes(if udp { b"udp6" } else { b"tcp6" })
+            .bytes(b"")
+            .bytes(b"");
+        let reply = rpc.call(PORTMAP, 4, 3, Cred::default(), &args.0)?;
+        universal_port(In(&reply).bytes()?).unwrap_or(0)
+    };
+    match port {
         0 => Err(-EIO),
         p => Ok(p as u16),
     }
+}
+
+fn universal_port(address: &[u8]) -> Option<u32> {
+    let mut parts = std::str::from_utf8(address).ok()?.rsplit('.');
+    let low: u32 = parts.next()?.parse().ok()?;
+    let high: u32 = parts.next()?.parse().ok()?;
+    Some(high << 8 | low)
 }
 
 /// The attributes of an object (`fattr3`).
@@ -110,23 +141,24 @@ fn status(r: &mut In) -> Result<(), i64> {
 impl V3 {
     /// Asks the mount daemon for the handle of `path`.
     pub fn mount(
-        host: Ipv4Addr,
+        host: IpAddr,
         path: &str,
         port: Option<u16>,
         mount_port: Option<u16>,
         hard: bool,
+        udp: bool,
     ) -> Result<V3, i64> {
         let port = match port {
             Some(p) => p,
-            None => port_of(host, NFS, 3).unwrap_or(2049),
+            None => port_of(host, udp, NFS, 3).unwrap_or(2049),
         };
         let mount_port = match mount_port {
             Some(p) => p,
-            None => port_of(host, MOUNT, 3)?,
+            None => port_of(host, udp, MOUNT, 3)?,
         };
         let mut args = Out::default();
         args.bytes(path.as_bytes());
-        let reply = Rpc::new(SocketAddrV4::new(host, mount_port)).call(
+        let reply = Rpc::new(SocketAddr::new(host, mount_port), udp).call(
             MOUNT,
             3,
             1,
@@ -135,14 +167,36 @@ impl V3 {
         )?;
         let mut r = In(&reply);
         status(&mut r)?;
-        let mut nfs = Rpc::new(SocketAddrV4::new(host, port));
+        let mut nfs = Rpc::new(SocketAddr::new(host, port), udp);
         nfs.persist = hard;
         Ok(V3 {
             host,
+            udp,
             nfs,
             nlm: None,
             root: r.bytes()?.to_vec(),
+            held: HashMap::new(),
+            booted: None,
+            checked: Instant::now(),
         })
+    }
+
+    /// Bytes of one read or write: a datagram holds less.
+    fn chunk(&self) -> u32 {
+        if self.udp { 32 << 10 } else { CHUNK }
+    }
+
+    /// The server's write verifier, which changes when it restarts.
+    fn verifier(&mut self, cred: Cred, fh: &[u8]) -> Result<[u8; 8], i64> {
+        let mut m = Out::default();
+        // COMMIT of the whole file.
+        m.bytes(fh).u64(0).u32(0);
+        let reply = self.call(21, cred, &m)?;
+        let mut r = In(&reply);
+        skip_wcc(&mut r)?;
+        let mut v = [0; 8];
+        v.copy_from_slice(r.fixed(8)?);
+        Ok(v)
     }
 
     /// Calls a procedure and checks its status, leaving the rest of the results.
@@ -158,10 +212,17 @@ impl V3 {
         m
     }
 
-    fn lock_call(&mut self, procedure: u32, cred: Cred, fh: &[u8], l: &Lock) -> Result<u32, i64> {
+    fn lock_call(
+        &mut self,
+        procedure: u32,
+        cred: Cred,
+        fh: &[u8],
+        l: &Lock,
+        reclaim: bool,
+    ) -> Result<u32, i64> {
         if self.nlm.is_none() {
-            let port = port_of(self.host, NLM, 4)?;
-            self.nlm = Some(Rpc::new(SocketAddrV4::new(self.host, port)));
+            let port = port_of(self.host, self.udp, NLM, 4)?;
+            self.nlm = Some(Rpc::new(SocketAddr::new(self.host, port), self.udp));
         }
         let mut m = Out::default();
         // The cookie.
@@ -179,8 +240,8 @@ impl V3 {
         let len = if l.len == u64::MAX { 0 } else { l.len };
         m.u32(l.owner as u32).u64(l.start).u64(len);
         if procedure == 2 {
-            // Not reclaimed; the state of this client.
-            m.flag(false).u32(1);
+            // Whether it was held before the server restarted; the state of this client.
+            m.flag(reclaim).u32(1);
         }
         let nlm = self.nlm.as_mut().expect("opened above");
         let reply = nlm.call(NLM, 4, procedure, cred, &m.0)?;
@@ -235,7 +296,7 @@ impl Protocol for V3 {
 
     fn read(&mut self, cred: Cred, fh: &[u8], off: u64, len: u32) -> Result<(Vec<u8>, bool), i64> {
         let mut m = Out::default();
-        m.bytes(fh).u64(off).u32(len.min(CHUNK));
+        m.bytes(fh).u64(off).u32(len.min(self.chunk()));
         let reply = self.call(6, cred, &m)?;
         let mut r = In(&reply);
         maybe_attributes(&mut r)?;
@@ -245,7 +306,7 @@ impl Protocol for V3 {
     }
 
     fn write(&mut self, cred: Cred, fh: &[u8], off: u64, data: &[u8]) -> Result<usize, i64> {
-        let part = &data[..data.len().min(CHUNK as usize)];
+        let part = &data[..data.len().min(self.chunk() as usize)];
         let mut m = Out::default();
         // FILE_SYNC: written means on the server's disk.
         m.bytes(fh).u64(off).u32(part.len() as u32).u32(2);
@@ -325,7 +386,8 @@ impl Protocol for V3 {
         loop {
             let mut m = Out::default();
             m.bytes(dir).u64(cookie).fixed(&verifier);
-            m.u32(32 << 10).u32(128 << 10);
+            m.u32(32 << 10)
+                .u32(if self.udp { 32 << 10 } else { 128 << 10 });
             // READDIRPLUS: the names with their attributes and handles.
             let reply = self.call(17, cred, &m)?;
             let mut r = In(&reply);
@@ -377,11 +439,75 @@ impl Protocol for V3 {
     }
 
     fn lock(&mut self, cred: Cred, fh: &[u8], l: &Lock) -> Result<bool, i64> {
-        Ok(self.lock_call(2, cred, fh, l)? == 0)
+        // A server that restarted only takes back for a while; asked again, as Linux does.
+        let mut waited = 0;
+        loop {
+            match self.lock_call(2, cred, fh, l, false)? {
+                0 => break,
+                NLM_GRACE if waited < 120 => {
+                    waited += 1;
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                _ => return Ok(false),
+            }
+        }
+        let held = self
+            .held
+            .entry((fh.to_vec(), l.owner))
+            .or_insert_with(|| (cred, Vec::new()));
+        give_back(&mut held.1, l.start, l.len);
+        held.1
+            .push((l.start, l.start.saturating_add(l.len), l.write));
+        if self.booted.is_none() {
+            self.booted = self.verifier(cred, fh).ok();
+        }
+        Ok(true)
     }
 
     fn unlock(&mut self, cred: Cred, fh: &[u8], l: &Lock) -> Result<(), i64> {
-        self.lock_call(4, cred, fh, l).map(|_| ())
+        self.lock_call(4, cred, fh, l, false)?;
+        let key = (fh.to_vec(), l.owner);
+        if let Some(held) = self.held.get_mut(&key) {
+            give_back(&mut held.1, l.start, l.len);
+            if held.1.is_empty() {
+                self.held.remove(&key);
+            }
+        }
+        if self.held.is_empty() {
+            self.booted = None;
+        }
+        Ok(())
+    }
+
+    fn renew(&mut self) {
+        if self.checked.elapsed().as_secs() < 5 {
+            return;
+        }
+        self.checked = Instant::now();
+        let Some(((fh, _), (cred, _))) = self.held.iter().next() else {
+            return;
+        };
+        let (fh, cred) = (fh.clone(), *cred);
+        let Ok(now) = self.verifier(cred, &fh) else {
+            return;
+        };
+        if self.booted.replace(now).is_none_or(|before| before == now) {
+            return;
+        }
+        // It restarted and forgot the locks: taken back while it still allows that.
+        for ((fh, owner), (cred, ranges)) in self.held.clone() {
+            for (start, end, write) in ranges {
+                let lock = Lock {
+                    owner,
+                    start,
+                    len: if end == u64::MAX { end } else { end - start },
+                    write,
+                    parent: Vec::new(),
+                    name: Vec::new(),
+                };
+                let _ = self.lock_call(2, cred, &fh, &lock, true);
+            }
+        }
     }
 
     fn reset(&mut self) {

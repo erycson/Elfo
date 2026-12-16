@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 const EXPORT: u64 = 2;
 const REG: u32 = 1;
@@ -17,6 +18,10 @@ const NOTDIR: u32 = 20;
 const NOTEMPTY: u32 = 66;
 const STALE: u32 = 70;
 const DENIED: u32 = 10010;
+const GRACE: u32 = 10013;
+const STALE_CLIENTID: u32 = 10022;
+const STALE_STATEID: u32 = 10023;
+const BADSESSION: u32 = 10052;
 const MINOR_MISMATCH: u32 = 10021;
 
 #[derive(Default, Clone)]
@@ -54,6 +59,14 @@ pub struct State {
     pub version3: bool,
     /// The newest minor version of 4 answered.
     pub newest: u32,
+    /// Requests that came in datagrams.
+    pub datagrams: u64,
+    /// Which run of the server this is, from 1; it names clients and states.
+    boot: u64,
+    /// Until when only locks of the run before are taken.
+    grace: Option<Instant>,
+    /// Locks taken back after a restart.
+    pub reclaimed: u32,
 }
 
 impl State {
@@ -180,6 +193,34 @@ impl State {
         })
     }
 
+    /// Forgets every lock and every client, as a server that restarts, and then takes locks
+    /// back for some seconds.
+    pub fn restart(&mut self) {
+        self.locks.clear();
+        self.boot += 1;
+        self.grace = Some(Instant::now() + Duration::from_secs(12));
+    }
+
+    fn in_grace(&self) -> bool {
+        self.grace.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// A state of this run that carries `name`.
+    fn stateid(&self, name: [u8; 8]) -> [u8; 16] {
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&self.boot.to_be_bytes());
+        id[8..].copy_from_slice(&name);
+        id
+    }
+
+    fn current(&self, id: &[u8]) -> Result<(), u32> {
+        if id[..8] == self.boot.to_be_bytes() {
+            Ok(())
+        } else {
+            Err(STALE_STATEID)
+        }
+    }
+
     /// Takes or converts a range of `owner`.
     fn lock(&mut self, file: u64, owner: &[u8], start: u64, end: u64, write: bool) -> bool {
         if self.conflict(file, owner, start, end, write) {
@@ -259,12 +300,14 @@ pub struct Server {
 
 impl Server {
     /// Listens on `address`; with `portmap`, also on port 111 of it.
-    pub fn start(address: Ipv4Addr, portmap: bool) -> Option<Server> {
+    pub fn start(address: impl Into<IpAddr>, portmap: bool) -> Option<Server> {
+        let address = address.into();
         let listener = TcpListener::bind((address, 0)).expect("listen");
         let port = listener.local_addr().expect("address").port();
         let mut state = State {
             next: EXPORT,
             newest: 2,
+            boot: 1,
             ..State::default()
         };
         let root = |mode| Node {
@@ -282,8 +325,14 @@ impl Server {
             port,
         };
         let mut listeners = vec![listener];
+        let mut sockets = vec![UdpSocket::bind((address, port)).ok()?];
         if portmap {
             listeners.push(TcpListener::bind((address, 111)).ok()?);
+            sockets.push(UdpSocket::bind((address, 111)).ok()?);
+        }
+        for socket in sockets {
+            let s = server.clone();
+            std::thread::spawn(move || s.datagrams(socket));
         }
         for l in listeners {
             let s = server.clone();
@@ -299,6 +348,20 @@ impl Server {
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn datagrams(&self, socket: UdpSocket) {
+        let mut message = vec![0; 1 << 16];
+        loop {
+            let Ok((n, from)) = socket.recv_from(&mut message) else {
+                continue;
+            };
+            self.state().datagrams += 1;
+            if let Some(reply) = self.answer(&message[..n]) {
+                // A reply that does not fit a datagram is lost, as on a real server.
+                let _ = socket.send_to(&reply, from);
+            }
+        }
     }
 
     fn serve(&self, mut stream: TcpStream) {
@@ -343,8 +406,13 @@ impl Server {
         m.u32(xid).u32(1).u32(0).u32(0).u32(0).u32(0);
         let mut state = self.state();
         match program {
-            100_000 => {
+            // PMAPPROC_GETPORT, or RPCBPROC_GETADDR with a universal address.
+            100_000 if version == 2 => {
                 m.u32(u32::from(self.port));
+            }
+            100_000 => {
+                let address = format!("::.{}.{}", self.port >> 8, self.port & 255);
+                m.bytes(address.as_bytes());
             }
             100_005 => {
                 let path = r.bytes()?;
@@ -572,6 +640,10 @@ fn v3(state: &mut State, procedure: u32, r: &mut Xdr, m: &mut Out) -> Option<()>
                 Err(e) => done(m, Err(e)),
             }
         }
+        // COMMIT: no change data, then the verifier of this run.
+        21 => {
+            m.u32(0).u32(0).u32(0).u64(state.boot);
+        }
         // REMOVE, RMDIR
         12 | 13 => {
             let result = state.unlink(id, r.bytes()?);
@@ -635,8 +707,21 @@ fn nlm(state: &mut State, procedure: u32, r: &mut Xdr, m: &mut Out) -> Option<()
     r.u32()?;
     let (start, len) = (r.u64()?, r.u64()?);
     let end = if len == 0 { u64::MAX } else { start + len };
+    let reclaim = procedure == 2 && r.u32()? != 0;
     let status = match procedure {
-        2 => u32::from(!state.lock(file, &owner, start, end, write)),
+        // NLM4_DENIED_GRACE_PERIOD for a new lock, and for a reclaim after the period.
+        2 if state.in_grace() != reclaim => {
+            if reclaim {
+                1
+            } else {
+                4
+            }
+        }
+        2 => {
+            let taken = state.lock(file, &owner, start, end, write);
+            state.reclaimed += u32::from(taken && reclaim);
+            u32::from(!taken)
+        }
         4 => {
             state.unlock(file, &owner, start, end);
             0
@@ -733,7 +818,7 @@ fn set4(state: &mut State, r: &mut Xdr, id: u64) -> Option<()> {
     Some(())
 }
 
-const STATEID: [u8; 16] = [7; 16];
+const STATE: [u8; 8] = [7; 8];
 
 /// One operation: its results after the status, or the status of its failure.
 fn operation(
@@ -750,9 +835,9 @@ fn operation(
         // CLOSE
         4 => {
             r.u32()?;
-            r.fixed(16)?;
-            m.fixed(&STATEID);
-            Ok(())
+            state.current(r.fixed(16)?).map(|()| {
+                m.fixed(&state.stateid(STATE));
+            })
         }
         // CREATE
         6 => {
@@ -787,25 +872,28 @@ fn operation(
         // LOCK
         12 => {
             let kind = r.u32()?;
-            r.u32()?;
+            let reclaim = r.u32()? != 0;
             let (start, len) = (r.u64()?, r.u64()?);
-            let owner = if r.u32()? == 1 {
+            let (from, owner) = if r.u32()? == 1 {
                 r.u32()?;
-                r.fixed(16)?;
+                let open = r.fixed(16)?;
                 r.u32()?;
                 r.u64()?;
-                r.bytes()?.to_vec()
+                (open, r.bytes()?.to_vec())
             } else {
                 // The stateid of an existing lock owner carries its name.
                 let id = r.fixed(16)?;
                 r.u32()?;
-                id[8..].to_vec()
+                (id, id[8..].to_vec())
             };
             let end = start.saturating_add(len);
-            if state.lock(here, &owner, start, end, kind == 2) {
-                let mut id = [0; 16];
-                id[8..].copy_from_slice(&owner);
-                m.fixed(&id);
+            if let Err(e) = state.current(from) {
+                Err(e)
+            } else if state.in_grace() != reclaim {
+                Err(GRACE)
+            } else if state.lock(here, &owner, start, end, kind == 2) {
+                state.reclaimed += u32::from(reclaim);
+                m.fixed(&state.stateid(owner.as_slice().try_into().ok()?));
                 Ok(())
             } else {
                 m.u64(0).u64(1).u32(2).u64(0).bytes(b"other");
@@ -818,9 +906,10 @@ fn operation(
             r.u32()?;
             let id = r.fixed(16)?;
             let (start, len) = (r.u64()?, r.u64()?);
-            state.unlock(here, &id[8..], start, start.saturating_add(len));
-            m.fixed(id);
-            Ok(())
+            state.current(id).map(|()| {
+                state.unlock(here, &id[8..], start, start.saturating_add(len));
+                m.fixed(id);
+            })
         }
         // LOOKUP
         15 => {
@@ -832,7 +921,7 @@ fn operation(
             r.u32()?;
             r.u32()?;
             r.u32()?;
-            r.u64()?;
+            let client = r.u64()?;
             r.bytes()?;
             let create = r.u32()? == 1;
             let mut made = None;
@@ -846,9 +935,23 @@ fn operation(
                 r.bytes()?;
                 Some(start)
             });
-            r.u32()?;
-            let name = r.bytes()?;
+            // By name, or the file held before a restart.
+            let previous = r.u32()? == 1;
+            let name = if previous {
+                r.u32()?;
+                &[]
+            } else {
+                r.bytes()?
+            };
+            // With sessions the client is the session's.
+            let refused = if minor == 0 && client != state.boot {
+                Some(STALE_CLIENTID)
+            } else {
+                (state.in_grace() != previous).then_some(GRACE)
+            };
             let found = match attributes {
+                _ if refused.is_some() => Err(refused?),
+                _ if previous => Ok(here),
                 Some(a) => state.add(here, name, REG, 0o644).inspect(|&id| {
                     made = a.map(|a| (a, id));
                 }),
@@ -860,16 +963,17 @@ fn operation(
             found.map(|id| {
                 *at = id;
                 // The state, the change of the directory, confirm (4.0), no delegation.
-                m.fixed(&STATEID).u32(1).u64(0).u64(0);
+                m.fixed(&state.stateid(STATE)).u32(1).u64(0).u64(0);
                 m.u32(if minor == 0 { 2 } else { 0 }).u32(0).u32(0);
             })
         }
         // OPEN_CONFIRM
         20 => {
-            r.fixed(16)?;
+            let id = r.fixed(16)?;
             r.u32()?;
-            m.fixed(&STATEID);
-            Ok(())
+            state.current(id).map(|()| {
+                m.fixed(&state.stateid(STATE));
+            })
         }
         // PUTFH
         22 => {
@@ -932,8 +1036,11 @@ fn operation(
         }
         // RENEW
         30 => {
-            r.u64()?;
-            Ok(())
+            if r.u64()? == state.boot {
+                Ok(())
+            } else {
+                Err(STALE_CLIENTID)
+            }
         }
         // SAVEFH
         32 => {
@@ -955,7 +1062,7 @@ fn operation(
             r.bytes()?;
             r.bytes()?;
             r.u32()?;
-            m.u64(1).u64(2);
+            m.u64(state.boot).u64(2);
             Ok(())
         }
         // SETCLIENTID_CONFIRM
@@ -982,7 +1089,7 @@ fn operation(
             r.u32()?;
             r.u32()?;
             // Client, sequence, flags, no protection, owner, scope, no implementation id.
-            m.u64(1)
+            m.u64(state.boot)
                 .u32(1)
                 .u32(0)
                 .u32(0)
@@ -996,7 +1103,8 @@ fn operation(
         43 => {
             r.u64()?;
             let sequence = r.u32()?;
-            m.fixed(&[3; 16]).u32(sequence).u32(0);
+            let session = state.stateid([3; 8]);
+            m.fixed(&session).u32(sequence).u32(0);
             for _ in 0..2 {
                 for v in [0, 1 << 20, 1 << 20, 4096, 64, 1, 0] {
                     m.u32(v);
@@ -1010,8 +1118,12 @@ fn operation(
             let (sequence, slot) = (r.u32()?, r.u32()?);
             r.u32()?;
             r.u32()?;
-            m.fixed(id).u32(sequence).u32(slot).u32(0).u32(0).u32(0);
-            Ok(())
+            if state.current(id).is_err() {
+                Err(BADSESSION)
+            } else {
+                m.fixed(id).u32(sequence).u32(slot).u32(0).u32(0).u32(0);
+                Ok(())
+            }
         }
         // RECLAIM_COMPLETE
         58 => {

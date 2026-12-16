@@ -262,7 +262,7 @@ pub fn share_volumes(
         let Some(guest) = norm(&v.guest) else {
             continue;
         };
-        let (index, version) = crate::nfs::client::index_of(&v.name)
+        let (index, version, transport) = crate::nfs::client::index_of(&v.name)
             .map_err(|_| format!("nfs volume {}: not mounted", v.name))?;
         let space = Space::new();
         let prefix = format!("{guest}/");
@@ -285,7 +285,13 @@ pub fn share_volumes(
             space,
             read_only: v.read_only,
         });
-        crate::nfs::client::register_mount(&guest, &v.source, version, v.read_only, &v.address);
+        crate::nfs::client::register_mount(
+            &guest,
+            &v.source,
+            (version, transport),
+            v.read_only,
+            &v.address,
+        );
     }
     Space::mount(mounted);
     let _ = NFS_SOURCES.set(

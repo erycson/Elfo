@@ -2,11 +2,13 @@
 //! created files and locks.
 
 use super::xdr::{Cred, In, Out, Rpc};
-use super::{Entry, Fh, Kind, Lock, New, Protocol, Set, Stat, Time, Usage, errno};
-use crate::sys::errno::{EIO, ENOENT};
+use super::{
+    Entry, Fh, Kind, Lock, New, Protocol, Ranges, Set, Stat, Time, Usage, errno, give_back,
+};
+use crate::sys::errno::{EAGAIN, EIO, ENOENT};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::time::Instant;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 const NFS: u32 = 100_003;
 const CHUNK: u32 = 1 << 17;
@@ -40,6 +42,13 @@ const SEQUENCE: u32 = 53;
 const RECLAIM_COMPLETE: u32 = 58;
 
 const ERR_DENIED: u32 = 10010;
+/// Seconds a call waits for a server in its grace period, which lasts 90 by default.
+const GRACE_WAIT: u32 = 120;
+/// The server restarted and only takes locks back for now.
+const ERR_GRACE: u32 = 10013;
+/// The server no longer knows the client or the state: it restarted or the lease ran out.
+const ERR_STALE_CLIENTID: u32 = 10022;
+const ERR_STALE_STATEID: u32 = 10023;
 /// The server no longer knows the session: it restarted or the lease ran out.
 const ERR_BADSESSION: u32 = 10052;
 const ERR_DEADSESSION: u32 = 10078;
@@ -54,12 +63,14 @@ const FILESYSTEM: [u32; 5] = [22, 23, 42, 43, 44];
 type StateId = [u8; 16];
 
 /// What the server knows of one lock owner of one file.
+#[derive(Clone)]
 struct Held {
     open: StateId,
     lock: Option<StateId>,
     open_seq: u32,
     lock_seq: u32,
-    ranges: usize,
+    ranges: Ranges,
+    cred: Cred,
 }
 
 pub struct V4 {
@@ -75,12 +86,17 @@ pub struct V4 {
     held: HashMap<(Fh, u64), Held>,
     /// Makes each open owner of a creation its own.
     creations: u64,
+    /// Times the state was taken back from a server that had forgotten it.
+    recoveries: u64,
+    recovering: bool,
 }
 
 /// A compound request under construction.
 struct Compound {
     ops: Out,
     count: u32,
+    /// It names state the server holds (an open or a lock), with its sequence numbers.
+    stateful: bool,
 }
 
 impl Compound {
@@ -88,11 +104,13 @@ impl Compound {
         Compound {
             ops: Out::default(),
             count: 0,
+            stateful: false,
         }
     }
 
     fn op(&mut self, number: u32) -> &mut Out {
         self.count += 1;
+        self.stateful |= matches!(number, OPEN | OPEN_CONFIRM | CLOSE | LOCK | LOCKU);
         self.ops.u32(number)
     }
 
@@ -237,14 +255,14 @@ impl<'a> Results<'a> {
 
 impl V4 {
     pub fn mount(
-        host: Ipv4Addr,
+        host: IpAddr,
         path: &str,
         port: Option<u16>,
         hard: bool,
         minor: Option<u32>,
     ) -> Result<V4, i64> {
         let mut v = V4 {
-            rpc: Rpc::new(SocketAddrV4::new(host, port.unwrap_or(2049))),
+            rpc: Rpc::new(SocketAddr::new(host, port.unwrap_or(2049)), false),
             root: Vec::new(),
             client: 0,
             minor: 0,
@@ -252,6 +270,8 @@ impl V4 {
             renewed: Instant::now(),
             held: HashMap::new(),
             creations: 0,
+            recoveries: 0,
+            recovering: false,
         };
         let cred = Cred::default();
         // Without one asked for, the newest the server speaks, as Linux negotiates.
@@ -259,7 +279,7 @@ impl V4 {
         let mut failed = -EIO;
         for m in minors {
             v.minor = m;
-            match v.identify() {
+            match v.identify().and_then(|()| v.complete()) {
                 Ok(()) => {
                     failed = 0;
                     break;
@@ -289,7 +309,8 @@ impl V4 {
 
     /// Sends a compound and returns the results of its operations.
     fn send(&mut self, cred: Cred, c: Compound) -> Result<Vec<u8>, i64> {
-        for again in [false, true] {
+        let (mut recovered, mut waited) = (false, 0);
+        loop {
             let mut m = Out::default();
             // The tag, the minor version and the operations.
             m.bytes(b"").u32(self.minor);
@@ -308,10 +329,30 @@ impl V4 {
             let mut r = In(&reply);
             let status = r.u32()?;
             let _tag = r.bytes()?;
+            let forgotten = matches!(
+                status,
+                ERR_STALE_CLIENTID | ERR_STALE_STATEID | ERR_BADSESSION | ERR_DEADSESSION
+            );
+            if forgotten && !recovered && !self.recovering {
+                self.recover()?;
+                recovered = true;
+                // What names state of before has to be built again.
+                if c.stateful {
+                    return Err(-EAGAIN);
+                }
+                continue;
+            }
             if r.u32()? == 0 && status != 0 {
                 return Err(errno(status));
             }
+            // A server that restarted waits for locks to be taken back; so does the guest.
+            let again = status == ERR_GRACE && !c.stateful && waited < GRACE_WAIT;
+            waited += u32::from(again);
             if self.session.is_none() {
+                if again {
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
                 return Ok(r.0.to_vec());
             }
             let mut results = Results { r };
@@ -322,16 +363,15 @@ impl V4 {
                     if let Some((_, seq)) = &mut self.session {
                         *seq += 1;
                     }
+                    if again {
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
                     return Ok(results.r.0.to_vec());
-                }
-                ERR_BADSESSION | ERR_DEADSESSION if !again => {
-                    self.held.clear();
-                    self.identify()?;
                 }
                 e => return Err(errno(e)),
             }
         }
-        Err(-EIO)
     }
 
     /// Sends a compound that starts with `PUTFH` and has one more operation; returns what
@@ -403,7 +443,16 @@ impl V4 {
         session.copy_from_slice(results.ok(CREATE_SESSION)?.fixed(16)?);
         self.client = client;
         self.session = Some((session, 1));
-        // Nothing to take back from before: without saying so the server refuses new opens.
+        Ok(())
+    }
+
+    /// Says that there is nothing left to take back: until then a server with sessions refuses
+    /// new opens.
+    fn complete(&mut self) -> Result<(), i64> {
+        if self.minor == 0 {
+            return Ok(());
+        }
+        let cred = Cred::default();
         let mut c = Compound::new();
         c.op(RECLAIM_COMPLETE).flag(false);
         let reply = self.send(cred, c)?;
@@ -421,29 +470,44 @@ impl V4 {
         mode: Option<u32>,
         owner: &[u8],
     ) -> Result<(Fh, StateId, u32), i64> {
-        let mut c = Compound::at(dir);
-        let m = c.op(OPEN);
-        // Sequence 0, access both, no deny; the owner.
-        m.u32(0).u32(3).u32(0).u64(self.client).bytes(owner);
-        match mode {
-            Some(mode) => {
-                // Create, guarded.
-                m.u32(1).u32(1);
-                settable(
-                    m,
-                    &Set {
-                        mode: Some(mode),
-                        gid: Some(cred.gid),
-                        ..Set::default()
-                    },
-                );
+        let mut waited = 0;
+        loop {
+            let mut c = Compound::at(dir);
+            let m = c.op(OPEN);
+            // Sequence 0, access both, no deny; the owner.
+            m.u32(0).u32(3).u32(0).u64(self.client).bytes(owner);
+            match mode {
+                Some(mode) => {
+                    // Create, guarded.
+                    m.u32(1).u32(1);
+                    settable(
+                        m,
+                        &Set {
+                            mode: Some(mode),
+                            gid: Some(cred.gid),
+                            ..Set::default()
+                        },
+                    );
+                }
+                None => {
+                    m.u32(0);
+                }
             }
-            None => {
-                m.u32(0);
+            // By name.
+            m.u32(0).bytes(name);
+            match self.opened(cred, c) {
+                // Refused while the server restarts, or the client had to register again.
+                Err(e) if e == -EAGAIN && waited < GRACE_WAIT => {
+                    waited += 1;
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                done => return done,
             }
         }
-        // By name.
-        m.u32(0).bytes(name);
+    }
+
+    /// Sends an `OPEN` and confirms it.
+    fn opened(&mut self, cred: Cred, mut c: Compound) -> Result<(Fh, StateId, u32), i64> {
         c.op(GETFH);
         let reply = self.send(cred, c)?;
         let mut results = Results { r: In(&reply) };
@@ -476,6 +540,92 @@ impl V4 {
         self.one(cred, c, CLOSE).map(|_| ())
     }
 
+    /// Asks for one range for `owner`; `reclaim`: held before the server restarted.
+    fn lock_range(
+        &mut self,
+        held: &mut Held,
+        fh: &[u8],
+        owner: u64,
+        (start, end, write): (u64, u64, bool),
+        reclaim: bool,
+    ) -> Result<bool, i64> {
+        let len = if end == u64::MAX { end } else { end - start };
+        let mut c = Compound::at(fh);
+        let client = self.client;
+        let m = c.op(LOCK);
+        // READ_LT or WRITE_LT.
+        m.u32(if write { 2 } else { 1 })
+            .flag(reclaim)
+            .u64(start)
+            .u64(len);
+        match held.lock {
+            None => {
+                // A new lock owner, from the open state.
+                m.flag(true).u32(held.open_seq).fixed(&held.open);
+                m.u32(held.lock_seq).u64(client);
+                m.bytes(&owner.to_be_bytes());
+            }
+            Some(id) => {
+                m.flag(false).fixed(&id).u32(held.lock_seq);
+            }
+        }
+        let reply = self.send(held.cred, c)?;
+        let mut results = Results { r: In(&reply) };
+        results.ok(PUTFH)?;
+        let status = results.next(LOCK)?;
+        if held.lock.is_none() {
+            held.open_seq += 1;
+        }
+        held.lock_seq += 1;
+        match status {
+            0 => {
+                held.lock = Some(state(&mut results.r)?);
+                give_back(&mut held.ranges, start, len);
+                held.ranges.push((start, end, write));
+                Ok(true)
+            }
+            ERR_DENIED => Ok(false),
+            e => Err(errno(e)),
+        }
+    }
+
+    /// Registers again with a server that forgot this client and takes the locks back.
+    fn recover(&mut self) -> Result<(), i64> {
+        self.recovering = true;
+        let done = self.take_back();
+        self.recovering = false;
+        done
+    }
+
+    fn take_back(&mut self) -> Result<(), i64> {
+        self.identify()?;
+        self.recoveries += 1;
+        for ((fh, owner), old) in std::mem::take(&mut self.held) {
+            let mut c = Compound::at(&fh);
+            let m = c.op(OPEN);
+            m.u32(0).u32(3).u32(0).u64(self.client);
+            // No creation; the file open before the restart, without a delegation.
+            m.bytes(&owner.to_be_bytes()).u32(0).u32(1).u32(0);
+            // Too late for it (the grace period is over): the locks are lost, as on Linux.
+            let Ok((_, open, open_seq)) = self.opened(old.cred, c) else {
+                continue;
+            };
+            let mut held = Held {
+                open,
+                lock: None,
+                open_seq,
+                lock_seq: 0,
+                ranges: Vec::new(),
+                cred: old.cred,
+            };
+            for range in old.ranges {
+                let _ = self.lock_range(&mut held, &fh, owner, range, true);
+            }
+            self.held.insert((fh, owner), held);
+        }
+        self.complete()
+    }
+
     /// The directory and name of an open file, for a lock: version 4 opens by name.
     fn open_for_lock(&mut self, cred: Cred, l: &Lock) -> Result<Held, i64> {
         let (_, open, seq) = self.open(cred, &l.parent, &l.name, None, &l.owner.to_be_bytes())?;
@@ -484,7 +634,8 @@ impl V4 {
             lock: None,
             open_seq: seq,
             lock_seq: 0,
-            ranges: 0,
+            ranges: Vec::new(),
+            cred,
         })
     }
 }
@@ -672,74 +823,68 @@ impl Protocol for V4 {
 
     fn lock(&mut self, cred: Cred, fh: &[u8], l: &Lock) -> Result<bool, i64> {
         let key = (fh.to_vec(), l.owner);
-        let mut held = match self.held.remove(&key) {
-            Some(h) => h,
-            None => self.open_for_lock(cred, l)?,
-        };
-        let mut c = Compound::at(fh);
-        let client = self.client;
-        let m = c.op(LOCK);
-        // READ_LT or WRITE_LT, not a reclaim.
-        m.u32(if l.write { 2 } else { 1 })
-            .flag(false)
-            .u64(l.start)
-            .u64(l.len);
-        match held.lock {
-            None => {
-                // A new lock owner, from the open state.
-                m.flag(true).u32(held.open_seq).fixed(&held.open);
-                m.u32(held.lock_seq).u64(client);
-                m.bytes(&l.owner.to_be_bytes());
+        let range = (l.start, l.start.saturating_add(l.len), l.write);
+        let mut waited = 0;
+        loop {
+            // A copy: the one in the table is what a recovery takes back.
+            let mut held = match self.held.get(&key) {
+                Some(h) => h.clone(),
+                None => match self.open_for_lock(cred, l) {
+                    Ok(h) => h,
+                    Err(e) if e == -EAGAIN => return Ok(false),
+                    Err(e) => return Err(e),
+                },
+            };
+            let recoveries = self.recoveries;
+            let result = self.lock_range(&mut held, fh, l.owner, range, false);
+            // A recovery while asking made this state old: again with the new one.
+            if self.recoveries == recoveries {
+                self.held.insert(key.clone(), held);
             }
-            Some(id) => {
-                m.flag(false).fixed(&id).u32(held.lock_seq);
+            match result {
+                Err(e) if e == -EAGAIN && waited < GRACE_WAIT => {
+                    waited += 1;
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                done => return done,
             }
         }
-        let reply = self.send(cred, c)?;
-        let mut results = Results { r: In(&reply) };
-        results.ok(PUTFH)?;
-        let status = results.next(LOCK)?;
-        if held.lock.is_none() {
-            held.open_seq += 1;
-        }
-        held.lock_seq += 1;
-        let result = match status {
-            0 => {
-                held.lock = Some(state(&mut results.r)?);
-                held.ranges += 1;
-                Ok(true)
-            }
-            ERR_DENIED => Ok(false),
-            e => Err(errno(e)),
-        };
-        self.held.insert(key, held);
-        result
     }
 
     fn unlock(&mut self, cred: Cred, fh: &[u8], l: &Lock) -> Result<(), i64> {
         let key = (fh.to_vec(), l.owner);
-        let Some(mut held) = self.held.remove(&key) else {
+        let mut again = false;
+        loop {
+            let Some(mut held) = self.held.get(&key).cloned() else {
+                return Ok(());
+            };
+            if let Some(id) = held.lock {
+                let mut c = Compound::at(fh);
+                c.op(LOCKU)
+                    .u32(2)
+                    .u32(held.lock_seq)
+                    .fixed(&id)
+                    .u64(l.start)
+                    .u64(l.len);
+                let reply = match self.one(cred, c, LOCKU) {
+                    Err(e) if e == -EAGAIN && !again => {
+                        again = true;
+                        continue;
+                    }
+                    r => r?,
+                };
+                held.lock = Some(state(&mut In(&reply))?);
+                held.lock_seq += 1;
+            }
+            give_back(&mut held.ranges, l.start, l.len);
+            // The whole range given back ends the open; a part keeps it.
+            if l.start == 0 && l.len == u64::MAX {
+                self.held.remove(&key);
+                return self.close(cred, fh, &held.open, held.open_seq);
+            }
+            self.held.insert(key, held);
             return Ok(());
-        };
-        if let Some(id) = held.lock {
-            let mut c = Compound::at(fh);
-            c.op(LOCKU)
-                .u32(2)
-                .u32(held.lock_seq)
-                .fixed(&id)
-                .u64(l.start)
-                .u64(l.len);
-            let reply = self.one(cred, c, LOCKU)?;
-            held.lock = Some(state(&mut In(&reply))?);
-            held.lock_seq += 1;
         }
-        // The whole range given back ends the open; a part keeps it.
-        if l.start == 0 && l.len == u64::MAX {
-            let (open, seq) = (held.open, held.open_seq);
-            return self.close(cred, fh, &open, seq);
-        }
-        self.held.insert(key, held);
-        Ok(())
     }
 
     fn reset(&mut self) {
@@ -753,7 +898,7 @@ impl Protocol for V4 {
     fn renew(&mut self) {
         // The lease of the state is 90 seconds by default.
         let wanted = self.minor > 0 || !self.held.is_empty();
-        if wanted && self.renewed.elapsed().as_secs() >= 20 {
+        if wanted && self.renewed.elapsed().as_secs() >= 5 {
             let mut c = Compound::new();
             // In a session the sequence operation alone keeps the lease.
             if self.minor == 0 {

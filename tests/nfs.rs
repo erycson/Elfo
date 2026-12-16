@@ -6,7 +6,7 @@ mod nfs_server;
 
 use common::{describe, fixture};
 use nfs_server::{Lock, Server};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -327,5 +327,123 @@ fn locks_seen_by_the_server() {
         assert_eq!(lock(), "locked\n", "{vers}");
         // Given back when the process ended.
         assert!(server.state().locks.is_empty(), "{vers}");
+    }
+}
+
+/// A volume on a server at `address`, its ports given.
+fn volume_at(home: &Path, name: &str, address: &str, port: u16, options: &str) {
+    let o = format!("o=addr={address},port={port},mountport={port},{options}");
+    ok(
+        home,
+        &[
+            "volume",
+            "create",
+            "--opt",
+            "type=nfs",
+            "--opt",
+            &o,
+            "--opt",
+            "device=:/export",
+            name,
+        ],
+    );
+}
+
+#[test]
+fn datagrams_and_ipv6() {
+    let Some(home) = image("transport") else {
+        return;
+    };
+    let Some(four) = Server::start(Ipv4Addr::new(127, 0, 0, 79), true) else {
+        return;
+    };
+    let six = Server::start(Ipv6Addr::LOCALHOST, true);
+    let mut cases = vec![(
+        "udp",
+        &four,
+        "127.0.0.79",
+        "proto=udp",
+        "proto=udp,",
+        "addr=127.0.0.79",
+    )];
+    // Port 111 of ::1 may belong to someone else.
+    if let Some(six) = &six {
+        cases.push(("tcp6", six, "::1", "vers=4.2", "proto=tcp6,", "addr=::1"));
+        cases.push(("three6", six, "::1", "vers=3", "proto=tcp6,", "addr=::1"));
+        cases.push(("udp6", six, "::1", "proto=udp6", "proto=udp6,", "addr=::1"));
+    }
+    for (name, server, address, options, proto, addr) in cases {
+        server.state().put("hello", b"over-the-wire\n");
+        volume_at(&home, name, address, server.port, options);
+        let mount = format!("{name}:/n");
+        // More than a datagram holds, and a lock, whose port only the portmapper knows.
+        let script = "cd /n; cat hello; dd if=/dev/urandom of=/tmp.bin bs=1000 count=200 \
+                      2>/dev/null; cp /tmp.bin b; cmp /tmp.bin b && echo same; nfsmm lock hello; \
+                      rm b; grep ' /n ' /proc/mounts";
+        let out = ok(
+            &home,
+            &["run", "--rm", "-v", &mount, "bb:1", "sh", "-c", script],
+        );
+        assert!(
+            out.starts_with("over-the-wire\nsame\nlocked\n"),
+            "{name}: {out}"
+        );
+        assert!(out.contains(proto) && out.contains(addr), "{name}: {out}");
+    }
+    assert!(four.state().datagrams > 10);
+}
+
+#[test]
+fn locks_taken_back_from_a_restarted_server() {
+    let Some(home) = image("reclaim") else { return };
+    let Some(server) = Server::start(Ipv4Addr::new(127, 0, 0, 80), true) else {
+        return;
+    };
+    for (name, vers) in [
+        ("three", "vers=3"),
+        ("four", "vers=4.0"),
+        ("one", "vers=4.1"),
+    ] {
+        server.state().put("l", b"locked\n");
+        volume_at(&home, name, "127.0.0.80", server.port, vers);
+        let mount = format!("{name}:/n");
+        ok(
+            &home,
+            &[
+                "run",
+                "-d",
+                "--name",
+                name,
+                "-v",
+                &mount,
+                "bb:1",
+                "sh",
+                "-c",
+                "exec flock -x /n/l sleep 600",
+            ],
+        );
+        let held = |what: &str| {
+            let start = Instant::now();
+            while server.state().locks.is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(40), "{vers}: {what}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        held("never locked");
+        // The write verifier is read right after the lock is granted.
+        std::thread::sleep(Duration::from_secs(1));
+        let before = server.state().reclaimed;
+        server.state().restart();
+        held("never taken back");
+        assert!(server.state().reclaimed > before, "{vers}");
+        ok(&home, &["rm", "-f", name]);
+        let start = Instant::now();
+        while !server.state().locks.is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(40),
+                "{vers}: never given back"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }

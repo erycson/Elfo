@@ -2,7 +2,7 @@
 
 use crate::sys::errno::{EACCES, EIO};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::Duration;
 
 /// Bytes being encoded.
@@ -87,7 +87,9 @@ const MAX_REPLY: usize = 4 << 20;
 
 /// A connection to one RPC service.
 pub struct Rpc {
-    to: SocketAddrV4,
+    to: SocketAddr,
+    udp: bool,
+    socket: Option<UdpSocket>,
     stream: Option<TcpStream>,
     xid: u32,
     /// Retry until the server answers (a `hard` mount).
@@ -95,25 +97,46 @@ pub struct Rpc {
 }
 
 /// Connects from a reserved port when one is free: servers require it by default.
-fn connect(to: SocketAddrV4) -> std::io::Result<TcpStream> {
+fn connect(to: SocketAddr) -> std::io::Result<TcpStream> {
     for port in (665..1024).rev().step_by(7) {
-        let from = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        let from = any(to, port);
         match crate::nfs::bind::connect(from, to) {
             Ok(s) => return Ok(s),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
             Err(e) => return Err(e),
         }
     }
-    TcpStream::connect_timeout(&to.into(), Duration::from_secs(10))
+    TcpStream::connect_timeout(&to, Duration::from_secs(10))
+}
+
+/// The unspecified address of the family of `to`, at `port`.
+fn any(to: SocketAddr, port: u16) -> SocketAddr {
+    match to {
+        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, port).into(),
+        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, port).into(),
+    }
+}
+
+/// A datagram socket to `to`, from a reserved port when one is free.
+fn datagrams(to: SocketAddr) -> std::io::Result<UdpSocket> {
+    let s = (665..1024)
+        .rev()
+        .step_by(7)
+        .find_map(|port| UdpSocket::bind(any(to, port)).ok())
+        .map_or_else(|| UdpSocket::bind(any(to, 0)), Ok)?;
+    s.connect(to)?;
+    Ok(s)
 }
 
 impl Rpc {
-    pub fn new(to: SocketAddrV4) -> Rpc {
+    pub fn new(to: SocketAddr, udp: bool) -> Rpc {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.subsec_nanos());
         Rpc {
             to,
+            udp,
+            socket: None,
             stream: None,
             xid: seed ^ std::process::id() << 16,
             persist: false,
@@ -146,7 +169,7 @@ impl Rpc {
         loop {
             match self.exchange(&m.0) {
                 Ok(reply) => return body(&reply),
-                Err(_) => self.stream = None,
+                Err(_) => (self.stream, self.socket) = (None, None),
             }
             tries += 1;
             if tries > 1 {
@@ -161,9 +184,46 @@ impl Rpc {
     /// A fork child leaves the parent's connection alone and makes its own.
     pub fn abandon(&mut self) {
         std::mem::forget(self.stream.take());
+        std::mem::forget(self.socket.take());
+    }
+
+    /// A call in a datagram, sent again while no answer comes.
+    fn datagram(&mut self, message: &[u8]) -> std::io::Result<Vec<u8>> {
+        if self.socket.is_none() {
+            self.socket = Some(datagrams(self.to)?);
+        }
+        let s = self.socket.as_ref().expect("opened above");
+        let mut reply = vec![0; 1 << 16];
+        for wait in [1100, 2200, 4400] {
+            // The record mark is only for streams.
+            s.send(&message[4..])?;
+            s.set_read_timeout(Some(Duration::from_millis(wait)))?;
+            loop {
+                match s.recv(&mut reply) {
+                    Ok(n) if reply[..n].get(..4) == Some(&self.xid.to_be_bytes()[..]) => {
+                        reply.truncate(n);
+                        return Ok(reply);
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(std::io::ErrorKind::TimedOut.into())
     }
 
     fn exchange(&mut self, message: &[u8]) -> std::io::Result<Vec<u8>> {
+        if self.udp {
+            return self.datagram(message);
+        }
         if self.stream.is_none() {
             let s = connect(self.to)?;
             s.set_read_timeout(Some(Duration::from_secs(60)))?;

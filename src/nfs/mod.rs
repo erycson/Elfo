@@ -11,8 +11,8 @@ mod v4;
 mod xdr;
 
 use crate::sys::errno::{
-    EACCES, EEXIST, EINVAL, EIO, EISDIR, EMLINK, ENAMETOOLONG, ENODEV, ENOENT, ENOSPC, ENOTDIR,
-    ENOTEMPTY, EOPNOTSUPP, EPERM, EROFS, ESTALE, EXDEV,
+    EACCES, EAGAIN, EEXIST, EINVAL, EIO, EISDIR, EMLINK, ENAMETOOLONG, ENODEV, ENOENT, ENOSPC,
+    ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EPERM, EROFS, ESTALE, EXDEV,
 };
 use xdr::Cred;
 
@@ -126,6 +126,21 @@ struct Lock {
     name: Vec<u8>,
 }
 
+/// The ranges one owner holds in a file: `(start, end, exclusive)`, `u64::MAX` to the end.
+type Ranges = Vec<(u64, u64, bool)>;
+
+/// Takes `[start, start + len)` out of `ranges`.
+fn give_back(ranges: &mut Ranges, start: u64, len: u64) {
+    let end = start.saturating_add(len);
+    for (a, b, write) in std::mem::take(ranges) {
+        for (a, b) in [(a, b.min(start)), (a.max(end), b)] {
+            if a < b {
+                ranges.push((a, b, write));
+            }
+        }
+    }
+}
+
 /// What a version of the protocol does.
 trait Protocol: Send {
     fn root(&self) -> Fh;
@@ -170,6 +185,7 @@ fn errno(status: u32) -> i64 {
         2 => ENOENT,
         5 => EIO,
         13 => EACCES,
+        10013 => EAGAIN,
         17 => EEXIST,
         18 => EXDEV,
         19 => ENODEV,

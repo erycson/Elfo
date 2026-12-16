@@ -67,7 +67,7 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 
 #### NFS
 
-Elfo 支持 NFSv3（含挂载协议，锁使用 NLM）以及 NFSv4.0、4.1 和 4.2，基于 TCP 和 `AUTH_SYS`；未指定 `vers` 时先尝试版本 4，再尝试版本 3。除非指定 `soft`，挂载均为 `hard`。来宾在每次查找、列目录和读取时看到服务器上文件的当前状态，因此其他客户端的修改立即可见；空的导出目录会收到镜像在挂载点上的文件（指定 `nocopy` 时除外）；打开状态下被删除的文件以 `.nfs…` 名称保留到最后一次关闭；`fcntl` 和 `flock` 锁也会向服务器申请。程序通过共享映射写入的内容在 `msync`、`munmap`、`close` 和退出时送达服务器，并且每 5 秒写回一次。`sec=krb5` 和 `proto=udp` 被拒绝。
+Elfo 支持 NFSv3（含挂载协议，锁使用 NLM）以及 NFSv4.0、4.1 和 4.2，基于 TCP（NFSv3 也支持 UDP，即 `proto=udp`），支持 IPv4 和 IPv6（`addr=fd00::1`、`proto=tcp6`），使用 `AUTH_SYS`；未指定 `vers` 时先尝试版本 4，再尝试版本 3。除非指定 `soft`，挂载均为 `hard`。来宾在每次查找、列目录和读取时看到服务器上文件的当前状态，因此其他客户端的修改立即可见；空的导出目录会收到镜像在挂载点上的文件（指定 `nocopy` 时除外）；打开状态下被删除的文件以 `.nfs…` 名称保留到最后一次关闭；`fcntl` 和 `flock` 锁也会向服务器申请。程序通过共享映射写入的内容在 `msync`、`munmap`、`close` 和退出时送达服务器，并且每 5 秒写回一次。服务器重启后，已持有的锁会在其宽限期内重新取回（版本 4 使用 `CLAIM_PREVIOUS` 和 reclaim 锁，版本 3 使用 NLM reclaim，通过写入验证值的变化发现重启）。`sec=krb5` 被拒绝；与 Linux 一样，基于 UDP 的版本 4 也被拒绝。
 
 ## MAP_SHARED 与回写
 

@@ -70,12 +70,12 @@ fn on(code: u32, file: u64) -> Out {
 }
 
 /// The broker's number of a mounted volume, and the protocol version it speaks.
-pub fn index_of(volume: &str) -> Result<(u32, u32), i64> {
+pub fn index_of(volume: &str) -> Result<(u32, u32, u32), i64> {
     let mut m = request(op::MOUNTED);
     m.bytes(volume.as_bytes());
     let reply = call(&m.0)?;
     let mut r = In(&reply);
-    Ok((r.u32()?, r.u32()?))
+    Ok((r.u32()?, r.u32()?, r.u32()?))
 }
 
 /// Makes the mounts known to this process and those it forks, once.
@@ -625,13 +625,20 @@ pub fn usage(point: &str) -> Option<Usage> {
 }
 
 /// The line of a mounted volume in the guest's mount table.
-pub fn register_mount(point: &str, source: &str, version: u32, read_only: bool, address: &str) {
+pub fn register_mount(
+    point: &str,
+    source: &str,
+    (version, transport): (u32, u32),
+    read_only: bool,
+    address: &str,
+) {
+    let proto = ["tcp", "udp", "tcp6", "udp6"][transport as usize & 3];
     let rw = if read_only { "ro" } else { "rw" };
     let kind = if version >= 40 { "nfs4" } else { "nfs" };
     let vers = match version {
         40.. => format!("4.{}", version - 40),
         v => v.to_string(),
     };
-    let options = format!("{rw},relatime,vers={vers},proto=tcp,sec=sys,addr={address}");
+    let options = format!("{rw},relatime,vers={vers},proto={proto},sec=sys,addr={address}");
     mounts::add_nfs(point, source, kind, &options);
 }

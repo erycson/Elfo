@@ -6,7 +6,7 @@ use super::xdr::{Cred, In, Out};
 use super::{Fh, Kind, Lock, New, Protocol, Set, Stat, Time, v3::V3, v4::V4};
 use crate::sys::errno::{EINVAL, ENOENT, EPERM, EROFS, ESTALE};
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
 pub(super) mod op {
@@ -43,6 +43,8 @@ pub struct Options {
     /// A request is retried until the server answers (the default).
     pub hard: bool,
     pub locks: bool,
+    /// NFSv3 over UDP (`proto=udp`).
+    pub udp: bool,
 }
 
 /// Reads `type`, `device` and `o` of an NFS volume.
@@ -60,7 +62,9 @@ pub fn options(kind: &str, device: &str, o: &str) -> Result<Options, String> {
         read_only: false,
         hard: true,
         locks: true,
+        udp: false,
     };
+    let mut six = false;
     for one in o.split(',').filter(|x| !x.is_empty()) {
         let (name, value) = one.split_once('=').unwrap_or((one, ""));
         let number = || {
@@ -88,8 +92,16 @@ pub fn options(kind: &str, device: &str, o: &str) -> Result<Options, String> {
             "soft" => r.hard = false,
             "hard" => r.hard = true,
             "nolock" => r.locks = false,
-            "proto" if value != "tcp" => {
-                return Err(format!("nfs: transport \"{value}\" not supported"));
+            "udp" => r.udp = true,
+            "tcp" => r.udp = false,
+            "proto" => {
+                (r.udp, six) = match value {
+                    "tcp" => (false, false),
+                    "tcp6" => (false, true),
+                    "udp" => (true, false),
+                    "udp6" => (true, true),
+                    _ => return Err(format!("nfs: transport \"{value}\" not supported")),
+                }
             }
             "sec" if value != "sys" => {
                 return Err(format!("nfs: security flavor \"{value}\" not supported"));
@@ -97,6 +109,17 @@ pub fn options(kind: &str, device: &str, o: &str) -> Result<Options, String> {
             // Sizes, timeouts and caching hints: nothing here depends on them.
             _ => {}
         }
+    }
+    if r.udp {
+        // Version 4 runs over streams only.
+        if r.version >= 40 || kind == "nfs4" {
+            return Err("nfs: version 4 needs proto=tcp".to_string());
+        }
+        r.version = 3;
+    }
+    // `proto=tcp6` with a name picks its IPv6 address.
+    if six && !r.address.contains(':') {
+        r.address = format!("{}%6", r.address);
     }
     if r.address.is_empty() {
         return Err("nfs: the server's address is missing (o: addr=...)".to_string());
@@ -120,6 +143,8 @@ struct Mounted {
     read_only: bool,
     locks: bool,
     version: u32,
+    /// 1 = UDP, 2 = IPv6.
+    transport: u32,
 }
 
 struct Named {
@@ -129,15 +154,22 @@ struct Named {
 
 static MOUNTS: Mutex<Vec<Named>> = Mutex::new(Vec::new());
 
-fn resolve(address: &str) -> Result<Ipv4Addr, String> {
-    (address, 0u16)
+fn resolve(address: &str) -> Result<IpAddr, String> {
+    let (address, six) = match address.strip_suffix("%6") {
+        Some(name) => (name, true),
+        None => (address, false),
+    };
+    let found: Vec<IpAddr> = (address, 0u16)
         .to_socket_addrs()
         .map_err(|e| format!("nfs: {address}: {e}"))?
-        .find_map(|a| match a {
-            SocketAddr::V4(a) => Some(*a.ip()),
-            SocketAddr::V6(_) => None,
-        })
-        .ok_or_else(|| format!("nfs: {address}: no IPv4 address"))
+        .map(|a| a.ip())
+        .collect();
+    found
+        .iter()
+        .find(|a| a.is_ipv6() == six)
+        .or_else(|| found.first().filter(|_| !six))
+        .copied()
+        .ok_or_else(|| format!("nfs: {address}: no address"))
 }
 
 /// Mounts the volume `name`, once.
@@ -157,7 +189,7 @@ pub fn mount(name: &str, o: &Options) -> Result<(), String> {
     };
     let mut version = o.version;
     let four = || V4::mount(host, &o.path, o.port, o.hard, o.minor);
-    let three = || V3::mount(host, &o.path, o.port, o.mount_port, o.hard);
+    let three = || V3::mount(host, &o.path, o.port, o.mount_port, o.hard, o.udp);
     let proto: Box<dyn Protocol> = match version {
         3 => Box::new(three().map_err(|e| fail(3, e))?),
         4 => Box::new(four().map_err(|e| fail(4, e))?),
@@ -189,18 +221,18 @@ pub fn mount(name: &str, o: &Options) -> Result<(), String> {
         read_only: o.read_only,
         locks: o.locks,
         version,
+        transport: u32::from(o.udp) | u32::from(host.is_ipv6()) << 1,
     }));
-    if version >= 40 {
-        // The lease of the locks, renewed while the guest does nothing.
-        let weak = Arc::downgrade(&mounted);
-        std::thread::spawn(move || {
-            while let Some(m) = weak.upgrade() {
-                m.lock().expect("nfs mount").proto.renew();
-                drop(m);
-                std::thread::sleep(std::time::Duration::from_secs(10));
-            }
-        });
-    }
+    // Keeps the locks while the guest does nothing: their lease, and their return to a server
+    // that restarted.
+    let weak = Arc::downgrade(&mounted);
+    std::thread::spawn(move || {
+        while let Some(m) = weak.upgrade() {
+            m.lock().expect("nfs mount").proto.renew();
+            drop(m);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
     all.push(Named {
         name: name.to_string(),
         mounted,
@@ -482,7 +514,8 @@ fn run(request: &[u8], out: &mut Out) -> Result<(), i64> {
             .position(|m| m.name.as_bytes() == name)
             .ok_or(-ENOENT)?;
         out.u32(at as u32);
-        out.u32(all[at].mounted.lock().expect("nfs mount").version);
+        let mounted = all[at].mounted.lock().expect("nfs mount");
+        out.u32(mounted.version).u32(mounted.transport);
         return Ok(());
     }
     let index = r.u32()? as usize;
@@ -529,5 +562,9 @@ mod tests {
         assert!(options("nfs", ":/x", "").is_err());
         assert!(options("nfs", "/x", "addr=a").is_err());
         assert!(options("nfs", ":/x", "addr=a,vers=2").is_err());
+        let o = options("nfs", "[fd00::1]:/x", "proto=udp6").expect("valid");
+        assert_eq!((o.address.as_str(), o.udp, o.version), ("fd00::1", true, 3));
+        assert!(options("nfs4", ":/x", "addr=a,udp").is_err());
+        assert!(options("nfs", ":/x", "addr=a,sec=krb5").is_err());
     }
 }
