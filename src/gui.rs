@@ -32,6 +32,11 @@ pub const DROP_GET: u8 = 14;
 /// A drag between programs starts (1) or ends (0): the pointer is reported over every window of
 /// the container, although the button holds it for one.
 pub const DRAG: u8 = 15;
+/// A part of what is dragged out: kind (`DROP_*`), whether it begins the item, the length of the
+/// name, the name and the data.
+pub const DRAG_FILE: u8 = 16;
+/// Hands what was staged to a drag of Windows.
+pub const DRAG_OUT: u8 = 17;
 /// Kinds of the items of a drop.
 pub const DROP_TEXT: u32 = 1;
 pub const DROP_DIR: u32 = 2;
@@ -103,6 +108,8 @@ pub const E_MOVE: u32 = 13;
 pub const E_SCREEN: u32 = 14;
 /// Files or text were dropped: `a`, `b` are the place in the window, `c` the drop.
 pub const E_DROP: u32 = 15;
+/// The pointer of a drag between programs left every window of the container.
+pub const E_OUTSIDE: u32 = 16;
 
 /// State bits of `E_CONFIGURE`.
 pub const MAXIMIZED: u32 = 1;

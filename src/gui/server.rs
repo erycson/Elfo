@@ -410,6 +410,8 @@ struct Incoming {
     client: usize,
     fd: u64,
     image: bool,
+    /// Of a drag that left the windows, not of the clipboard.
+    export: bool,
     data: Vec<u8>,
 }
 
@@ -1446,6 +1448,7 @@ impl Server {
                 client: i,
                 fd: read,
                 image,
+                export: false,
                 data: Vec::new(),
             });
             // The descriptor goes with the bytes that are queued now.
@@ -1552,6 +1555,10 @@ impl Server {
         }
         let mut ended = None;
         for t in finished {
+            if t.export {
+                drag::export(&t.data);
+                continue;
+            }
             ended = Some(t.client);
             if t.image {
                 self.taken.1 = t.data;
@@ -1918,6 +1925,10 @@ impl Server {
                     .map_or((0, 0), |g| (g.x, g.y));
                 self.drop_on(i, surface, (a + origin.0, b + origin.1), dropped);
             }
+            return;
+        }
+        if kind == E_OUTSIDE {
+            self.drag_out();
             return;
         }
         if self.drag_event(kind, window, a, b) {

@@ -5,6 +5,8 @@ use super::server::request;
 use super::*;
 use crate::files::{self, ops};
 
+/// The most files and folders one drag takes out.
+const MOST: usize = 20_000;
 /// Where the files of the drops go.
 const ROOT_DIR: &str = "/tmp/.elfo-drop";
 const AT_FDCWD: u64 = -100i64 as u64;
@@ -137,8 +139,123 @@ pub fn take(number: u32) -> Dropped {
     dropped
 }
 
+/// A path from an address.
+fn path_of(uri: &str) -> Option<String> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    // The host of the address, usually none.
+    let path = &rest[rest.find('/')?..];
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut at = path.bytes();
+    while let Some(b) = at.next() {
+        if b == b'%' {
+            let digit = |b: Option<u8>| char::from(b?).to_digit(16);
+            let (high, low) = (digit(at.next())?, digit(at.next())?);
+            bytes.push((high * 16 + low) as u8);
+        } else {
+            bytes.push(b);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// What a program drags out of the windows goes to Windows: the files of a list of addresses,
+/// else the text.
+pub fn export(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let mut left = MOST;
+    let mut any = false;
+    for line in text.lines().filter(|l| l.starts_with("file://")) {
+        if let Some(path) = path_of(line) {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            if !name.is_empty() {
+                any |= stage(&path, name, &mut left);
+            }
+        }
+    }
+    if !any {
+        if text.starts_with("file://") || data.is_empty() || data.len() > DROP_CHUNK {
+            return;
+        }
+        send(DROP_TEXT, true, "", data);
+    }
+    request(DRAG_OUT, &[], &[]);
+}
+
+fn send(kind: u32, first: bool, name: &str, data: &[u8]) -> bool {
+    let tail = [name.as_bytes(), data].concat();
+    request(
+        DRAG_FILE,
+        &[kind, u32::from(first), name.len() as u32],
+        &tail,
+    )
+    .is_some()
+}
+
+/// Sends a file or a folder of the container, by its name in the drag. Links are followed only
+/// at the top. Whether it went.
+fn stage(path: &str, name: &str, left: &mut usize) -> bool {
+    if *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    let Ok(fd) = u64::try_from(files::open_at(AT_FDCWD, path, 0, 0)) else {
+        return false;
+    };
+    let mut records = vec![0u8; 1 << 16];
+    let mut n = files::getdents64(fd, &mut records);
+    let sent = if n >= 0 {
+        let sent = send(DROP_DIR, true, name, &[]);
+        while n > 0 {
+            let mut at = 0;
+            while at < n as usize {
+                let size = usize::from(u16::from_le_bytes([records[at + 16], records[at + 17]]));
+                let kind = records[at + 18];
+                let child: Vec<u8> = records[at + 19..at + size]
+                    .iter()
+                    .copied()
+                    .take_while(|&b| b != 0)
+                    .collect();
+                at += size;
+                let child = String::from_utf8_lossy(&child);
+                // Folders and files: not links, which may lead anywhere or around.
+                if child != "." && child != ".." && matches!(kind, 4 | 8) {
+                    let (path, name) = (format!("{path}/{child}"), format!("{name}/{child}"));
+                    stage(&path, &name, left);
+                }
+            }
+            n = files::getdents64(fd, &mut records);
+        }
+        sent
+    } else {
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut first = true;
+        loop {
+            let n = files::read(fd, &mut chunk);
+            if n < 0 || (n == 0 && !first) {
+                break n == 0;
+            }
+            if !send(DROP_FILE, first, name, &chunk[..n as usize]) {
+                break false;
+            }
+            first = false;
+            if n == 0 {
+                break true;
+            }
+        }
+    };
+    files::close(fd);
+    sent
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paths_of_addresses() {
+        let path = super::path_of("file:///tmp/a%20b\r").unwrap();
+        assert_eq!(path, "/tmp/a b");
+        assert!(super::path_of("http://x/y").is_none());
+    }
+
     #[test]
     fn addresses_of_files() {
         assert_eq!(

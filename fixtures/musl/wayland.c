@@ -243,7 +243,7 @@ static void event(uint32_t object, int op, const uint32_t *a) {
             request(drag_offer, 0, accept, 5, -1);
             REQ(drag_offer, 4, 3, 2);
         }
-        if (object == data_device && op == 4) {
+        if (object == data_device && op == 4 && drag_offer) {
             int ends[2];
             if (pipe(ends) < 0) die("pipe");
             string_request(drag_offer, 1, "text/plain", ends[1]);
@@ -265,6 +265,8 @@ static void event(uint32_t object, int op, const uint32_t *a) {
             if (write(to, drag_text, strlen(drag_text)) < 0) die("write");
             close(to);
             char text[256] = {0};
+            // With nothing to read, the drag left the windows: Windows reads it.
+            if (drag_read < 0) return;
             if (read(drag_read, text, sizeof text - 1) < 0) die("read");
             close(drag_read);
             printf("dragged [%s]\n", text);
@@ -276,7 +278,8 @@ static void event(uint32_t object, int op, const uint32_t *a) {
             drag_serial = a[0];
             data_source = next_id++;
             REQ(data_manager, 0, data_source);
-            string_request(data_source, 0, "text/plain", -1);
+            const char *type = strncmp(drag_text, "file://", 7) ? "text/plain" : "text/uri-list";
+            string_request(data_source, 0, type, -1);
             REQ(data_source, 2, 3);
             REQ(data_device, 0, data_source, surface, 0, drag_serial);
         }

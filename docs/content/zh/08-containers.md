@@ -104,7 +104,7 @@ elfo run --gui my-image my-program
 
 - 程序的每个窗口和弹出窗口都是一个 Windows 窗口，带 Windows 标题栏。鼠标、滚轮、键盘（使用 Windows 键盘布局，包括 AltGr）、调整大小（限于程序要求的最小和最大尺寸之内）、最大化和关闭均可用，程序自己的鼠标指针也可用。
 - 在程序中复制的文本和图片会进入 Windows 剪贴板（图片为 `image/png`），在 Windows 中复制的内容也可以粘贴到程序里。与 Linux 一样，只有当程序的某个窗口拥有键盘焦点时，它才能读写剪贴板。
-- 程序可以像在 Linux 上一样在自己的窗口之间拖放（XDND 和 `wl_data_device`）。从 Windows 拖来的文件、文件夹和文本可以放到程序上。文件会复制到容器内的 `/tmp/.elfo-drop`，程序得到它们的 `file://` 地址。
+- 程序可以像在 Linux 上一样在自己的窗口之间拖放（XDND 和 `wl_data_device`）。从 Windows 拖来的文件、文件夹和文本可以放到程序上。文件会复制到容器内的 `/tmp/.elfo-drop`，程序得到它们的 `file://` 地址。拖出程序窗口的拖动会变成 Windows 的拖动：文件复制到 `%USERPROFILE%\.elfo\drag`，可以放到桌面或任何 Windows 程序上。
 - 合成器运行在沙箱内；只有绘制好的像素通过共享内存到达拥有窗口的进程。需要沙箱（`ELFO_SANDBOX=0` 时没有窗口）。
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
 - X11：核心协议（窗口、绘图、pixmap、事件、selection）、XKEYBOARD、XInput2（支持平滑滚动）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器（镜像也可以运行自己的窗口管理器，见下文）。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。

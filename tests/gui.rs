@@ -199,3 +199,44 @@ fn files_and_text_are_dropped_on_programs() {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+/// What a program drags out of the windows is copied to Windows: a folder with what it holds.
+#[test]
+fn files_are_dragged_out_of_programs() {
+    for program in ["x11", "wayland"] {
+        let Some((tmp, compose)) = image(program) else {
+            return;
+        };
+        let home = tmp.join("home");
+        let take = match program {
+            "x11" => "/bin/x11 dragout",
+            _ => "/bin/wayland 0 drag",
+        };
+        let line = format!(
+            "busybox mkdir -p '/tmp/a b/in' && echo content > '/tmp/a b/in/f' && {take} 'file:///tmp/a%20b'"
+        );
+        let r = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .env("ELFO_HOME", &home)
+            .env("ELFO_GUI_HIDDEN", "1")
+            .env("ELFO_GUI_DRAG_OUT", "1")
+            .args(["run", "-f"])
+            .arg(&compose)
+            .args(["sh", "-c", &line])
+            .output()
+            .unwrap();
+        let staged: Vec<PathBuf> = std::fs::read_dir(home.join("drag"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path().join("a b/in/f"))
+            .collect();
+        let content = staged.first().and_then(|p| std::fs::read(p).ok());
+        assert_eq!(
+            content.as_deref(),
+            Some(&b"content\n"[..]),
+            "{}",
+            describe(&r)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

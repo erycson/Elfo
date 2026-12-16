@@ -3,6 +3,7 @@
 //! thread; input is sent back as fixed-size records through a pipe.
 
 mod clipboard;
+mod drag_out;
 mod drop;
 mod shape;
 
@@ -55,6 +56,7 @@ enum Command<'a> {
     Shape(u32, u32, Option<Vec<[i32; 4]>>),
     Destroy(u32),
     Drag(bool),
+    DragOut,
     Action(u32, u32),
     Place(u32, (i32, i32)),
     Cursor {
@@ -95,6 +97,8 @@ struct State {
     modifiers: (u32, u32),
     /// A drag between programs is under way.
     dragging: bool,
+    /// Its pointer was said to be outside the windows.
+    outside: bool,
     /// Window with the keyboard. The clipboard is only served while there is one.
     focus: Option<u32>,
 }
@@ -349,6 +353,16 @@ pub fn request(
             }
         }
         DRAG => send(server, &Command::Drag(word(0)? != 0)),
+        DRAG_FILE => {
+            let length = word(2)? as usize;
+            let (name, data) = data
+                .get(12..)
+                .and_then(|d| d.split_at_checked(length))
+                .ok_or_else(bad)?;
+            let name = String::from_utf8_lossy(name);
+            drag_out::stage(word(0)?, word(1)? != 0, &name, data).map_err(|_| bad())?;
+        }
+        DRAG_OUT => send(server, &Command::DragOut),
         DROP_GET => reply = drop::get(word(0)?, word(1)? as usize, word(2)?),
         DESTROY => send(server, &Command::Destroy(word(0)?)),
         ACTION => send(server, &Command::Action(word(0)?, word(1)?)),
@@ -499,6 +513,7 @@ fn run(command: &Command<'_>) {
         }
         Command::Action(id, action) => act(id, action),
         Command::Drag(on) => set_dragging(on),
+        Command::DragOut => drag_outside(),
         Command::Place(id, at) => place(id, at),
         Command::Cursor {
             id,
@@ -1149,8 +1164,39 @@ fn drag_motion(from: HWND, l: LPARAM) {
             emit(E_LEAVE, old, 0, 0, 0);
         }
         emit(E_MOTION, id, at.x, at.y, 0);
-    } else if let Some(old) = state(|s| s.inside.take()) {
-        emit(E_LEAVE, old, 0, 0, 0);
+    } else {
+        if let Some(old) = state(|s| s.inside.take()) {
+            emit(E_LEAVE, old, 0, 0, 0);
+        }
+        if !state(|s| std::mem::replace(&mut s.outside, true))
+            && let Some(id) = state(|s| s.ids.get(&(from as usize)).copied())
+        {
+            emit(E_OUTSIDE, id, 0, 0, 0);
+        }
+    }
+}
+
+/// What was staged goes on as a drag of Windows, from the window that holds the mouse.
+fn drag_outside() {
+    // SAFETY: plain call for this thread.
+    let holder = unsafe { GetCapture() };
+    let Some(id) = state(|s| s.ids.get(&(holder as usize)).copied()) else {
+        return;
+    };
+    state(|s| s.dragging = false);
+    // Later: the drag is a loop of its own, and the compositor waits for this command.
+    // SAFETY: plain call on a window of this thread.
+    unsafe { PostMessageW(holder, WM_DRAG_OUT, id as WPARAM, 0) };
+}
+
+fn run_drag(holder: HWND, id: u32) {
+    drag_out::run(holder);
+    // The loop of the drag took the release of the button.
+    if !hidden() {
+        state(|s| s.buttons = 0);
+        // SAFETY: plain call.
+        unsafe { ReleaseCapture() };
+        emit(E_BUTTON, id, 0x110, 0, 0);
     }
 }
 
@@ -1159,7 +1205,11 @@ fn set_dragging(on: bool) {
     let last = state(|s| {
         s.dragging = on;
         match on {
-            true => s.windows.keys().max().copied(),
+            true => {
+                s.outside = false;
+                drag_out::clear();
+                s.windows.keys().max().copied()
+            }
             false => {
                 s.inside = None;
                 None
@@ -1172,12 +1222,23 @@ fn set_dragging(on: bool) {
     {
         emit(E_MOTION, id, 10, 10, 0);
         // Time for the program to say what it takes, as a person's hand would give.
+        // `ELFO_GUI_DRAG_OUT`: the pointer leaves the windows before the release.
+        let out = std::env::var_os("ELFO_GUI_DRAG_OUT").is_some();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            let pause = std::time::Duration::from_millis(500);
+            std::thread::sleep(pause);
+            if out {
+                emit(E_LEAVE, id, 0, 0, 0);
+                emit(E_OUTSIDE, id, 0, 0, 0);
+                std::thread::sleep(pause);
+            }
             emit(E_BUTTON, id, 0x110, 0, 0);
         });
     }
 }
+
+/// The window that holds the mouse of a drag runs that of Windows.
+const WM_DRAG_OUT: u32 = WM_APP + 40;
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let Some(id) = state(|s| s.ids.get(&(hwnd as usize)).copied()) else {
@@ -1224,6 +1285,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         return 0;
     }
     match msg {
+        WM_DRAG_OUT => {
+            run_drag(hwnd, w as u32);
+            0
+        }
         WM_MOUSEMOVE if state(|s| s.dragging) => {
             drag_motion(hwnd, l);
             0

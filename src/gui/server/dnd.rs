@@ -1,6 +1,7 @@
 //! Drag and drop between Wayland programs (`wl_data_device.start_drag`): while the button is held
 //! the pointer belongs to the drag, and the window server names the window under it.
 
+use super::super::drag::URI_TYPE;
 use super::*;
 
 /// The actions of `wl_data_device_manager`.
@@ -243,6 +244,38 @@ impl Server {
         // The source stays known to the offers, which may still be read.
         self.dragged = self.drag.take().map(|d| (d.client, d.source));
         request(DRAG, &[0], &[]);
+    }
+
+    /// The drag left every window: a Wayland source is asked for its files or text, an X one by
+    /// the X server.
+    pub(super) fn drag_out(&mut self) {
+        let Some((i, source, types, ..)) = self.drag_source() else {
+            if let Some(x) = &mut self.x11 {
+                x.drag_out();
+            }
+            return;
+        };
+        let wanted = [URI_TYPE, "text/plain;charset=utf-8", "text/plain"];
+        let Some(kind) = wanted.iter().find(|&&w| types.iter().any(|t| t == w)) else {
+            return;
+        };
+        let Ok((read, write)) = files::create_pipe(O_CLOEXEC) else {
+            return;
+        };
+        files::setfl(read, O_NONBLOCK);
+        let Some(c) = self.clients[i].as_mut() else {
+            return;
+        };
+        drop(c.event(source, 1).string(kind));
+        c.out_fds.push(write);
+        self.incoming.push(Incoming {
+            client: i,
+            fd: read,
+            image: false,
+            export: true,
+            data: Vec::new(),
+        });
+        self.flush(i);
     }
 
     /// A client that ends takes its drag with it.

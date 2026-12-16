@@ -1,6 +1,6 @@
 // An X11 program with no libraries: it speaks the protocol itself, draws with the core
 // requests, MIT-SHM and RENDER, reads the pixels back and reports what happens.
-// `x11 [draw | shape | fixes | randr | copy TEXT [IMAGE] | paste [TARGET] | drop [TARGET] | bench FRAMES]`.
+// `x11 [draw | shape | fixes | randr | copy TEXT [IMAGE] | paste [TARGET] | drop [TARGET] | dragout URI | bench FRAMES]`.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -532,6 +532,27 @@ static void take_drop(const char *kind) {
     reply(m);
 }
 
+// Drags `uri` out of the windows: owns XdndSelection, as a drag does, and gives the address.
+static void drag_out(const char *uri) {
+    uint8_t m[32];
+    uint32_t w = window("x11 drag");
+    REQ(22, 0, w, atom("XdndSelection"), 0);
+    event(30 /* SelectionRequest */, m);
+    uint32_t requestor = at32(m + 12), selection = at32(m + 16), target = at32(m + 20),
+             property = at32(m + 24);
+    uint32_t change[] = {requestor, property, target, 8, (uint32_t)strlen(uri)};
+    request(18, 0, change, 5, uri, strlen(uri));
+    uint32_t send[10] = {requestor, 0};
+    uint32_t notify[8] = {31, 0, requestor, selection, target, property};
+    memcpy(send + 2, notify, 32);
+    request(25, 0, send, 10, NULL, 0);
+    REQ(43, 0);
+    reply(m);
+    // Time for the files to be read.
+    sleep(1);
+    printf("dragged out\n");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     connect_display();
@@ -539,6 +560,8 @@ int main(int argc, char **argv) {
         copy(argv[2], argc > 3 ? argv[3] : NULL);
     else if (argc > 1 && !strcmp(argv[1], "drop"))
         take_drop(argc > 2 ? argv[2] : "text/uri-list");
+    else if (argc > 2 && !strcmp(argv[1], "dragout"))
+        drag_out(argv[2]);
     else if (argc > 1 && !strcmp(argv[1], "paste"))
         paste(argc > 2 ? argv[2] : "UTF8_STRING");
     else if (argc > 2 && !strcmp(argv[1], "bench"))

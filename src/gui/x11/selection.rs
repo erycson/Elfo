@@ -107,6 +107,9 @@ struct Taking {
     next: Vec<u32>,
     /// The parts of data coming in increments.
     parts: Option<Vec<u8>>,
+    /// The selection asked: the clipboard, or that of a drag which left the windows.
+    selection: u32,
+    outside: bool,
     text: Vec<u8>,
     png: Vec<u8>,
 }
@@ -187,6 +190,10 @@ impl X11 {
             },
         );
         self.selection_changed(selection, window, time, SET_OWNER);
+        // A drag of a program begins: the window under the pointer is reported while it lasts.
+        if self.atom_name(selection) == Some("XdndSelection") && self.input.drag.is_none() {
+            server::request(crate::gui::DRAG, &[1], &[]);
+        }
         if self.atom_name(selection) == Some("CLIPBOARD") {
             // Ask for the data now: the program may be gone when Windows wants it.
             let targets = self.intern("TARGETS");
@@ -199,6 +206,8 @@ impl X11 {
                 target: targets,
                 next: Vec::new(),
                 parts: None,
+                selection,
+                outside: false,
                 text: Vec::new(),
                 png: Vec::new(),
             });
@@ -333,10 +342,10 @@ impl X11 {
     /// Asks the owner of the clipboard for one of its targets.
     fn take_target(&mut self, target: u32) {
         let property = self.intern(TEXT_PROPERTY);
-        let selection = self.intern("CLIPBOARD");
         let Some(taking) = self.selection.taking.as_mut() else {
             return;
         };
+        let selection = taking.selection;
         taking.target = target;
         let o = taking.owner;
         self.ask_owner(
@@ -348,6 +357,26 @@ impl X11 {
             property,
             o.time,
         );
+    }
+
+    /// A drag of a program left the windows: its data is asked for, to go on in Windows.
+    pub fn drag_out(&mut self) {
+        let selection = self.intern("XdndSelection");
+        let Some(&owner) = self.selection.owners.get(&selection) else {
+            return;
+        };
+        let target = self.intern(crate::gui::drag::URI_TYPE);
+        self.selection.taking = Some(Taking {
+            owner,
+            target,
+            next: Vec::new(),
+            parts: None,
+            selection,
+            outside: true,
+            text: Vec::new(),
+            png: Vec::new(),
+        });
+        self.take_target(target);
     }
 
     /// The owner of the clipboard answered the server's request: a `SelectionNotify`.
@@ -387,6 +416,18 @@ impl X11 {
         let Some(taking) = self.selection.taking.as_mut() else {
             return;
         };
+        if taking.outside {
+            match value {
+                Some((_, data)) => {
+                    self.selection.taking = None;
+                    crate::gui::drag::export(&data);
+                }
+                // No files: the text.
+                None if taking.target != utf8 => self.take_target(utf8),
+                None => self.selection.taking = None,
+            }
+            return;
+        }
         if taking.target == targets {
             let offered: Vec<u32> = match &value {
                 Some((kind, data)) if *kind == atoms => data
