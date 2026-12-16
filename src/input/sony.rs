@@ -215,6 +215,8 @@ pub struct Report {
     /// The fingers of each touch frame.
     pub touches: Vec<[Option<(i32, i32)>; CONTACTS]>,
     pub click: bool,
+    /// The microphone button of a DualSense, which is no key: the driver mutes with it.
+    pub mute: bool,
     pub battery: Battery,
 }
 
@@ -296,6 +298,7 @@ impl Report {
             ticks,
             touches,
             click: held[2] & 2 != 0,
+            mute: kind == Sony::DualSense && held[2] & 4 != 0,
             battery: battery(kind, status),
         })
     }
@@ -505,6 +508,16 @@ fn output(kind: Sony, bluetooth: bool, sequence: u8, common: &[u8]) -> Vec<u8> {
     report
 }
 
+/// The output report that mutes the microphone of a DualSense, or not, and lights the button.
+pub fn microphone(bluetooth: bool, sequence: u8, muted: bool) -> Vec<u8> {
+    let mut common = [0u8; 10];
+    // The LED of the button and the power save that holds the microphone.
+    common[1] = 0x01 | 0x02;
+    common[8] = muted.into();
+    common[9] = u8::from(muted) << 4;
+    output(Sony::DualSense, bluetooth, sequence, &common)
+}
+
 /// The output report that sets the motors.
 pub fn rumble(kind: Sony, bluetooth: bool, sequence: u8, strong: u8, weak: u8) -> Vec<u8> {
     let common: &[u8] = match kind {
@@ -553,7 +566,9 @@ mod tests {
         assert_eq!(r.gyro, [100, -200, 300]);
         assert_eq!(r.accel, [0, 8192, -100]);
         assert_eq!(r.touches, [[Some((0x123, 0x456)), None]]);
-        assert!(r.click);
+        assert!(r.click && !r.mute);
+        let muted = microphone(false, 0, true);
+        assert_eq!((muted[2], muted[9], muted[10]), (0x03, 1, 0x10));
         assert_eq!(
             (r.battery.status, r.battery.capacity),
             ("Charging", Some(75))

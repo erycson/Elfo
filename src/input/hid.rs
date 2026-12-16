@@ -347,6 +347,8 @@ enum Lights {
 
 /// What the reading thread of a Sony pad keeps between reports.
 struct SonyReader {
+    /// The microphone button is held, and the microphone muted.
+    mute: (bool, bool),
     calibration: sony::Calibration,
     clock: sony::Clock,
     touch: Touch,
@@ -533,6 +535,7 @@ fn open_device(path: &[u16]) -> Option<Arc<Device>> {
             let (calibration, address) = sony_features(api, output, kind, bluetooth, &caps);
             desc.uniq = address;
             reader = Some(SonyReader {
+                mute: (false, false),
                 calibration,
                 clock: sony::Clock::default(),
                 touch: Touch::new(),
@@ -731,6 +734,7 @@ pub fn made_up_dualsense(finger: fn() -> Option<bool>) -> Arc<Device> {
     let fed = device.clone();
     std::thread::spawn(move || {
         let mut reader = SonyReader {
+            mute: (false, false),
             calibration: sony::Calibration::default(),
             clock: sony::Clock::default(),
             touch: Touch::new(),
@@ -962,6 +966,13 @@ impl Device {
         };
         *lock(&self.state) = report.pad(&self.desc);
         *lock(&self.battery) = Some(report.battery);
+        // Each press of the microphone button mutes it or not.
+        let (held, muted) = reader.mute;
+        reader.mute = (report.mute, muted ^ (report.mute && !held));
+        if reader.mute.1 != muted {
+            let bluetooth = self.desc.bus == 5;
+            self.send(sony::microphone(bluetooth, self.next_sequence(), !muted));
+        }
         if let Some(motion) = &self.motion {
             motion.lock().push(State {
                 axes: reader.calibration.apply(report.gyro, report.accel),

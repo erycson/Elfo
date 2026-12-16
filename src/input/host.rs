@@ -43,6 +43,7 @@ const MADE_UP_FINGER: u32 = 1 << 6;
 
 /// The multitouch codes.
 const ABS_MT_SLOT: u16 = 0x2f;
+const SYN_DROPPED: u16 = 3;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
@@ -272,6 +273,8 @@ struct Reader {
     last: State,
     /// The reports of a sensor already sent.
     seen: u64,
+    /// Events did not fit in the pipe: the reader is to be told.
+    dropped: bool,
 }
 
 static READERS: Mutex<Vec<Reader>> = Mutex::new(Vec::new());
@@ -355,7 +358,8 @@ fn room(pipe: &File) -> Option<usize> {
         if done && info.NamedPipeState != CONNECTED {
             return None;
         }
-        Some(if done {
+        // An empty pipe takes what is written; a waiting read counts against the quota.
+        Some(if done && info.ReadDataAvailable > 0 {
             info.WriteQuotaAvailable as usize
         } else {
             usize::MAX
@@ -670,10 +674,26 @@ fn run() {
                 r.last = state;
                 bytes
             };
-            // A full pipe drops the events, as a full evdev buffer does; a closed one ends the
+            // A full pipe drops the events, and the next that fit say so: evdev with
+            // SYN_DROPPED, joydev by beginning again with the whole state. A closed one ends the
             // reader, which takes its effects with it.
             let open = room(&r.pipe).is_some_and(|room| {
-                bytes.is_empty() || room < bytes.len() || r.pipe.write(&bytes).is_ok()
+                if bytes.is_empty() && !r.dropped {
+                    return true;
+                }
+                let bytes = match &r.joy {
+                    _ if !r.dropped => bytes,
+                    Some(joy) => joy.initial(&r.last),
+                    None => {
+                        let mut out = Vec::new();
+                        event(&mut out, r.clock, EV_SYN, SYN_DROPPED, 0);
+                        out.extend(bytes);
+                        event(&mut out, r.clock, EV_SYN, 0, 0);
+                        out
+                    }
+                };
+                r.dropped = room < bytes.len();
+                r.dropped || r.pipe.write(&bytes).is_ok()
             });
             if !open {
                 gone.push((r.ino, r.slot, r.source.clone()));
@@ -786,6 +806,7 @@ pub fn request(
                     pipe: ours,
                     last,
                     seen,
+                    dropped: false,
                 });
             (theirs as usize as u64).to_le_bytes().to_vec()
         }
