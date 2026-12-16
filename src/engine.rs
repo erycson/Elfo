@@ -1437,7 +1437,7 @@ pub fn logs(args: &[String]) -> i32 {
         Ok(n) => n,
         Err(e) => return fail(e),
     };
-    if c::read(&name).get("logdriver").is_some_and(|d| d == "none") {
+    if c::unreadable(&c::read(&name)) {
         return fail(
             "Error response from daemon: configured logging driver does not support reading",
         );

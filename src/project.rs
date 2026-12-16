@@ -2202,11 +2202,7 @@ fn logs(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     let us: Vec<Unit> = units_of(ctx, &order)
         .into_iter()
         .filter(|u| index.is_none_or(|i| u.number == i))
-        .filter(|u| {
-            c::read(&u.name)
-                .get("logdriver")
-                .is_none_or(|d| d != "none")
-        })
+        .filter(|u| !c::unreadable(&c::read(&u.name)))
         .collect();
     let width = us.iter().map(|u| u.name.len()).max().unwrap_or(0);
     let mut offsets: BTreeMap<String, u64> = BTreeMap::new();

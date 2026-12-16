@@ -177,6 +177,23 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 - 服务器运行在沙箱内，从中传出的只有数字和采样。声音需要沙箱。未获得麦克风的容器无法使用麦克风，没有 `--gui` 的容器无法打开窗口或使用剪贴板。
 - 不支持：模块、采样缓存、输出的监视源，以及客户端与服务器之间的共享内存。
 
+## 日志驱动
+
+`--log-driver`/`--log-opt` 和 Compose 的 `logging` 支持 Docker 的驱动，选项和错误信息相同：
+
+| 驱动 | 日志去向 |
+| --- | --- |
+| `json-file`（默认）、`local` | `containers\<name>\log`，按 `max-size` 和 `max-file` 轮转 |
+| `none` | 不保存；`logs` 被拒绝 |
+| `syslog` | `udp://`、`tcp://` 或 `tcp+tls://`（`syslog-tls-ca-cert`、`-cert`、`-key`、`-skip-verify`），RFC 3164 或 5424 |
+| `gelf` | `udp://`（压缩、分块）或 `tcp://` |
+| `fluentd` | `tcp://` 或 `tls://`，支持异步模式、确认和重试 |
+| `splunk` | HTTP Event Collector，`inline`、`json` 或 `raw` 格式 |
+| `awslogs` | CloudWatch Logs；凭据来自 `AWS_*` 变量、`~/.aws/credentials` 或容器端点 |
+| `journald`、`gcplogs`、`etwlogs` | 与没有 journal、Google 凭据或该插件的 Linux 主机上的 Docker 报相同错误 |
+
+把日志发往别处的驱动同时保留一份本地副本供 `logs` 读取（dual logging）：`cache-max-size`（20m）、`cache-max-file`（5）和 `cache-disabled`。`tag`、`labels`、`labels-regex`、`env`、`env-regex`、`mode=non-blocking` 和 `max-buffer-size` 与 Docker 一致。驱动连不上服务器时容器不会启动。TLS 信任 Windows 的证书颁发机构。
+
 ## Compose 全局选项
 
 - `--ansi always|never|auto` 和 `--no-ansi` 控制 `up` 与 `logs` 中服务前缀的颜色(每个服务一种颜色,与 Compose 一致)。

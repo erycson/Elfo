@@ -178,6 +178,8 @@ pub struct Manifest {
     /// `max-size` and `max-file` of the log (size 0: never rotated).
     pub log_size: u64,
     pub log_files: u32,
+    /// `logging.options`, for the drivers that send the log elsewhere.
+    pub log_opts: Vec<(String, String)>,
     pub pull_policy: String,
     /// `depends_on`: (service, condition, required).
     pub depends_on: Vec<(String, Condition, bool)>,
@@ -753,24 +755,23 @@ fn depends_of(v: &Value) -> Result<Vec<(String, Condition, bool)>, String> {
     }
 }
 
-/// Drivers Docker has that send the log elsewhere.
-const REMOTE_LOG_DRIVERS: [&str; 8] = [
-    "syslog", "journald", "gelf", "fluentd", "awslogs", "splunk", "etwlogs", "gcplogs",
-];
-
 /// `logging.driver` and `logging.options`, with the daemon's messages.
 fn log_options(r: &mut Manifest, options: &[(String, String)]) -> Result<(), String> {
     let driver = r.logging.clone();
+    r.log_opts = options.to_vec();
     match driver.as_str() {
         "" | "json-file" | "local" => {}
         "none" if options.is_empty() => return Ok(()),
         "none" => return Err("invalid logging opts for driver none".to_string()),
-        d if REMOTE_LOG_DRIVERS.contains(&d) => {
-            r.warnings.push(format!(
-                "`logging.driver: {d}` is not available in Elfo: json-file is used"
-            ));
-            r.logging.clear();
-            return Ok(());
+        d if crate::logdriver::REMOTE.contains(&d) => return remote_log_options(r, d, options),
+        // What a Linux daemon without systemd's journal or Google's credentials answers.
+        "journald" => return Err("journald is not enabled on this host".to_string()),
+        "gcplogs" => {
+            return Err(
+                "unable to connect or authenticate with Google Cloud Logging: \
+                        google: could not find default credentials"
+                    .to_string(),
+            );
         }
         d => {
             return Err(format!(
@@ -798,6 +799,33 @@ fn log_options(r: &mut Manifest, options: &[(String, String)]) -> Result<(), Str
                     if local { "local" } else { "json-file" }
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// A driver that sends the log elsewhere keeps a local copy for `logs`: `cache-max-size` and
+/// `cache-max-file` bound it, and `cache-disabled` removes it.
+fn remote_log_options(
+    r: &mut Manifest,
+    driver: &str,
+    options: &[(String, String)],
+) -> Result<(), String> {
+    crate::logdriver::validate(driver, options)?;
+    (r.log_size, r.log_files) = (20_000_000, 5);
+    for (k, v) in options {
+        match k.as_str() {
+            "cache-max-size" => {
+                r.log_size = size(v).map_err(|_| format!("invalid size: '{v}'"))?;
+            }
+            "cache-max-file" => {
+                r.log_files = v
+                    .parse()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or("cache-max-file cannot be less than 1")?;
+            }
+            _ => {}
         }
     }
     Ok(())

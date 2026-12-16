@@ -177,6 +177,23 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 - El servidor se ejecuta dentro del sandbox, y de él solo salen números y muestras. El sonido necesita el sandbox. Un contenedor que no recibió el micrófono no puede usarlo, y uno sin `--gui` no puede abrir ventanas ni usar el portapapeles.
 - No soportado: módulos, caché de muestras, monitores de la salida y memoria compartida entre cliente y servidor.
 
+## Controladores de registro
+
+`--log-driver`/`--log-opt` y `logging` de Compose aceptan los controladores de Docker con las mismas opciones y mensajes:
+
+| Controlador | Destino del registro |
+| --- | --- |
+| `json-file` (predeterminado), `local` | `containers\<name>\log`, rotado por `max-size` y `max-file` |
+| `none` | ninguno; `logs` se rechaza |
+| `syslog` | `udp://`, `tcp://` o `tcp+tls://` (`syslog-tls-ca-cert`, `-cert`, `-key`, `-skip-verify`), RFC 3164 o 5424 |
+| `gelf` | `udp://` (comprimido, en fragmentos) o `tcp://` |
+| `fluentd` | `tcp://` o `tls://`, con modo asíncrono, confirmaciones y reintentos |
+| `splunk` | el HTTP Event Collector, en formato `inline`, `json` o `raw` |
+| `awslogs` | CloudWatch Logs; credenciales de las variables `AWS_*`, de `~/.aws/credentials` o del endpoint de contenedor |
+| `journald`, `gcplogs`, `etwlogs` | el error que da Docker en un host Linux sin journal, sin credenciales de Google o sin el complemento |
+
+Los controladores que envían el registro fuera guardan además una copia local para `logs` (dual logging): `cache-max-size` (20m), `cache-max-file` (5) y `cache-disabled`. `tag`, `labels`, `labels-regex`, `env`, `env-regex`, `mode=non-blocking` y `max-buffer-size` funcionan como en Docker. Un controlador que no alcanza su servidor impide que el contenedor arranque. TLS confía en las autoridades de Windows.
+
 ## Opciones globales de Compose
 
 - `--ansi always|never|auto` y `--no-ansi` controlan el prefijo de color de los servicios en `up` y `logs` (un color por servicio, como hace Compose).

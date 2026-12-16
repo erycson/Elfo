@@ -177,6 +177,23 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 - O servidor roda dentro do sandbox, e dele só saem números e amostras. O som precisa do sandbox. Um contêiner que não recebeu o microfone não consegue usá-lo, e um sem `--gui` não consegue abrir janelas nem usar a área de transferência.
 - Não suportado: módulos, cache de amostras, monitores da saída e memória compartilhada entre cliente e servidor.
 
+## Drivers de log
+
+`--log-driver`/`--log-opt` e o `logging` do Compose aceitam os drivers do Docker com as mesmas opções e mensagens:
+
+| Driver | Para onde vai o log |
+| --- | --- |
+| `json-file` (padrão), `local` | `containers\<name>\log`, com rotação por `max-size` e `max-file` |
+| `none` | lugar nenhum; `logs` é recusado |
+| `syslog` | `udp://`, `tcp://` ou `tcp+tls://` (`syslog-tls-ca-cert`, `-cert`, `-key`, `-skip-verify`), RFC 3164 ou 5424 |
+| `gelf` | `udp://` (comprimido, em pedaços) ou `tcp://` |
+| `fluentd` | `tcp://` ou `tls://`, com modo assíncrono, confirmações e novas tentativas |
+| `splunk` | o HTTP Event Collector, no formato `inline`, `json` ou `raw` |
+| `awslogs` | CloudWatch Logs; credenciais das variáveis `AWS_*`, de `~/.aws/credentials` ou do endpoint de contêiner |
+| `journald`, `gcplogs`, `etwlogs` | o erro que o Docker dá num host Linux sem o journal, sem credenciais do Google ou sem o plugin |
+
+Os drivers que enviam o log para fora também guardam uma cópia local para o `logs` (dual logging): `cache-max-size` (20m), `cache-max-file` (5) e `cache-disabled`. `tag`, `labels`, `labels-regex`, `env`, `env-regex`, `mode=non-blocking` e `max-buffer-size` funcionam como no Docker. Um driver que não alcança o servidor impede o contêiner de iniciar. O TLS confia nas autoridades do Windows.
+
 ## Opções globais do Compose
 
 - `--ansi always|never|auto` e `--no-ansi` controlam o prefixo colorido dos serviços em `up` e `logs` (uma cor por serviço, como o Compose faz).

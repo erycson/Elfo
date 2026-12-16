@@ -56,9 +56,7 @@ Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应�
 
 | 键 | 原因 |
 | --- | --- |
-| 远程 `logging.driver`（`syslog`、`fluentd` 等） | 改用 `json-file` |
 | 除带 `device` 的 `o: bind` 之外的卷 `driver_opts` | 只有 local 驱动 |
-| 服务网络的 `interface_name` | 接口始终是 `eth0` |
 | `build.ssh`、`build.provenance`、`build.sbom` | 不转发 SSH agent，也不生成证明 |
 
 其他规则：
@@ -66,7 +64,6 @@ Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应�
 - `init: true` 让程序作为 pid 2 运行在 `docker-init` 之下。
 - `platform` 必须是 `linux/amd64` 或 `linux/x86_64`。
 - 未知的 `logging.driver` 是错误。
-- 服务网络的 `driver_opts` 没有效果。
 - `working_dir` 必须是绝对路径。
 - `pids_limit: -1` 表示不限制；否则必须是正整数。
 - 与 Compose 一样，secrets 和 configs 的 `uid`、`gid`、`mode` 适用于由 `content` 或 `environment` 创建的项，不适用于 `file`。

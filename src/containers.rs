@@ -204,13 +204,26 @@ pub fn prepare_log(c: Option<&crate::compose::Manifest>) {
     }
     let driver = c.map_or("", |c| c.logging.as_str());
     set(&name, "logdriver", driver);
-    let (max, files) = match driver {
+    let remote = c.filter(|_| crate::logdriver::REMOTE.contains(&driver));
+    let cached = !remote.is_some_and(|c| {
+        c.log_opts
+            .iter()
+            .any(|(k, v)| k == "cache-disabled" && v == "true")
+    });
+    let readable = driver != "none" && cached;
+    set(&name, "logread", if readable { "" } else { "no" });
+    let (max, files) = match c {
         // Nothing can read the log: a little is kept, for the terminals attached to it.
-        "none" => (1 << 20, 1),
+        _ if !readable => (1 << 20, 1),
         _ => c.map_or((0, 1), |c| (c.log_size, c.log_files)),
     };
+    let config = remote.map(|c| driver_config(&name, c).to_string());
     // SAFETY: there is still only one thread, before any loader work.
     unsafe {
+        match config {
+            Some(config) => std::env::set_var(crate::sandbox::VAR_TEE_DRIVER, config),
+            None => std::env::remove_var(crate::sandbox::VAR_TEE_DRIVER),
+        }
         std::env::set_var(crate::sandbox::VAR_TEE_ROTATE, format!("{max}:{files}"));
         if std::env::var_os(crate::sandbox::VAR_TEE_LOG).is_none() {
             std::env::set_var(crate::sandbox::VAR_TEE_LOG, log_path(&name));
@@ -219,8 +232,73 @@ pub fn prepare_log(c: Option<&crate::compose::Manifest>) {
     }
 }
 
+/// A logging driver that cannot reach its server keeps the container from starting; said here,
+/// to whoever asked for the start.
+fn check_logging(name: &str, file: &str) -> Result<(), String> {
+    let manifest = fs::read_to_string(file)
+        .ok()
+        .and_then(|t| crate::compose::parse(&t).ok());
+    let Some(m) = manifest.filter(|m| crate::logdriver::REMOTE.contains(&m.logging.as_str()))
+    else {
+        return Ok(());
+    };
+    crate::logdriver::start(&driver_config(name, &m))
+        .map(|_| ())
+        .map_err(|e| {
+            format!("failed to create task for container: failed to initialize logging driver: {e}")
+        })
+}
+
+/// What a logging driver is told of the container.
+fn driver_config(name: &str, c: &crate::compose::Manifest) -> serde_json::Value {
+    let state = read(name);
+    let image = spec(name)
+        .get("image")
+        .cloned()
+        .unwrap_or_else(|| c.image.clone());
+    let pairs = |list: &[(String, String)]| -> serde_json::Map<String, serde_json::Value> {
+        list.iter()
+            .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+            .collect()
+    };
+    // Only if an option asks for it: the whole goes in a variable of the environment.
+    let wants_env = c
+        .log_opts
+        .iter()
+        .any(|(k, _)| k == "env" || k == "env-regex");
+    let env: Vec<String> = c
+        .env
+        .iter()
+        .filter(|_| wants_env)
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    let command: Vec<&str> = c
+        .entrypoint
+        .iter()
+        .chain(&c.cmd)
+        .map(String::as_str)
+        .collect();
+    serde_json::json!({
+        "driver": c.logging,
+        "options": pairs(&c.log_opts),
+        "id": state.get("id"),
+        "name": name,
+        "image_id": crate::images::meta(&image).map(|m| m.id).unwrap_or_default(),
+        "image": image,
+        "command": command.join(" "),
+        "created": state.get("created").and_then(|t| t.parse::<u64>().ok()),
+        "labels": pairs(&c.labels),
+        "env": env,
+    })
+}
+
 pub fn exists(name: &str) -> bool {
     dir(name).join("spec").is_file()
+}
+
+/// `logs` cannot read what this container writes (`none`, or no cache of a remote driver).
+pub fn unreadable(state: &Fields) -> bool {
+    state.get("logread").is_some_and(|v| v == "no")
 }
 
 pub fn names() -> Vec<String> {
@@ -429,6 +507,7 @@ pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child,
     let s = spec(name);
     let file = s.get("file").ok_or("container has no spec")?;
     crate::resources::check_networks(name)?;
+    check_logging(name, file)?;
     if running(name).is_some() {
         return Err(format!("container {name} is already running"));
     }

@@ -177,6 +177,23 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 - The server runs inside the sandbox and only numbers and samples leave it. Sound needs the sandbox. A container that was not given the microphone is refused it, and one without `--gui` is refused windows and the clipboard.
 - Not supported: modules, the sample cache, monitors of the output and shared memory between client and server.
 
+## Logging drivers
+
+`--log-driver`/`--log-opt` and Compose's `logging` take Docker's drivers with their options and messages:
+
+| Driver | Where the log goes |
+| --- | --- |
+| `json-file` (default), `local` | `containers\<name>\log`, rotated by `max-size` and `max-file` |
+| `none` | nowhere; `logs` is refused |
+| `syslog` | `udp://`, `tcp://` or `tcp+tls://` (`syslog-tls-ca-cert`, `-cert`, `-key`, `-skip-verify`), RFC 3164 or 5424 |
+| `gelf` | `udp://` (compressed, chunked) or `tcp://` |
+| `fluentd` | `tcp://` or `tls://`, with async mode, acknowledgements and retries |
+| `splunk` | the HTTP Event Collector, in the `inline`, `json` or `raw` format |
+| `awslogs` | CloudWatch Logs; credentials from `AWS_*` variables, `~/.aws/credentials` or the container endpoint |
+| `journald`, `gcplogs`, `etwlogs` | the error Docker gives on a Linux host without the journal, Google credentials or that plugin |
+
+The drivers that send the log elsewhere also keep a local copy for `logs` (dual logging): `cache-max-size` (20m), `cache-max-file` (5) and `cache-disabled`. `tag`, `labels`, `labels-regex`, `env`, `env-regex`, `mode=non-blocking` and `max-buffer-size` work as in Docker. A driver that cannot reach its server keeps the container from starting. TLS trusts the authorities of Windows.
+
 ## Compose global options
 
 - `--ansi always|never|auto` and `--no-ansi` control the colored service prefix of `up` and `logs` (one color per service, as Compose does).

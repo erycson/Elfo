@@ -920,7 +920,7 @@ impl Tail {
 }
 
 fn logs(req: &Request, name: &str, s: &Stream) -> Reply {
-    if c::read(name).get("logdriver").is_some_and(|d| d == "none") {
+    if c::unreadable(&c::read(name)) {
         return Err(Failure(
             400,
             "configured logging driver does not support reading".into(),

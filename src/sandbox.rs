@@ -347,6 +347,8 @@ pub const VAR_TEE_LOG: &str = "ELFO_TEE_LOG";
 pub const VAR_TEE_ROTATE: &str = "ELFO_TEE_ROTATE";
 /// The output goes only to the log (a detached container, whose log is rotated).
 pub const VAR_TEE_QUIET: &str = "ELFO_TEE_QUIET";
+/// The logging driver that also gets the output, as JSON.
+pub const VAR_TEE_DRIVER: &str = "ELFO_TEE_DRIVER";
 
 /// The child's standard output and error through pipes, copied to our own standard handles and
 /// appended to the container log.
@@ -354,12 +356,32 @@ struct Tee {
     /// Write ends for the child (stdout, stderr).
     child: [HANDLE; 2],
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// The thread of the logging driver.
+    delivery: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Tee {
-    fn new() -> Option<Tee> {
+    fn new() -> Result<Option<Tee>, String> {
         use windows_sys::Win32::System::Pipes::CreatePipe;
-        let log = env::var_os(VAR_TEE_LOG)?;
+        let Some(log) = env::var_os(VAR_TEE_LOG) else {
+            return Ok(None);
+        };
+        let driver = match env::var(VAR_TEE_DRIVER) {
+            Ok(text) => {
+                let config = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                Some(crate::logdriver::start(&config).map_err(|e| {
+                    format!(
+                        "failed to create task for container: failed to initialize logging \
+                         driver: {e}"
+                    )
+                })?)
+            }
+            Err(_) => None,
+        };
+        let (mut streams, delivery) = match driver {
+            Some(d) => (d.streams.map(Some), Some(d.thread)),
+            None => ([None, None], None),
+        };
         let rotate = env::var(VAR_TEE_ROTATE).unwrap_or_default();
         let (max, files) = rotate.split_once(':').unwrap_or(("0", "1"));
         let log = std::sync::Arc::new(std::sync::Mutex::new(
@@ -368,7 +390,7 @@ impl Tee {
                 max.parse().unwrap_or(0),
                 files.parse().unwrap_or(1),
             )
-            .ok()?,
+            .map_err(|e| format!("cannot open the log: {e}"))?,
         ));
         let quiet = env::var_os(VAR_TEE_QUIET).is_some();
         let mut child = [ptr::null_mut(); 2];
@@ -380,13 +402,14 @@ impl Tee {
             let (mut r, mut w): (HANDLE, HANDLE) = (ptr::null_mut(), ptr::null_mut());
             // SAFETY: valid out-pointers; no security attributes, default buffer.
             if unsafe { CreatePipe(&mut r, &mut w, ptr::null(), 0) } == 0 {
-                return None;
+                return Ok(None);
             }
             child[i] = w;
             // SAFETY: standard handle of this process (may be invalid: then only the log is written).
             let out = unsafe { GetStdHandle(which) } as usize;
             let out = if quiet { 0 } else { out };
             let (r, log) = (r as usize, log.clone());
+            let mut stream = streams[i].take();
             threads.push(std::thread::spawn(move || {
                 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
                 let mut buf = [0u8; 8192];
@@ -428,12 +451,19 @@ impl Tee {
                     if let Ok(mut f) = log.lock() {
                         f.write(data);
                     }
+                    if let Some(s) = stream.as_mut() {
+                        s.write(data);
+                    }
                 }
                 // SAFETY: closes the read end opened above.
                 unsafe { CloseHandle(r as HANDLE) };
             }));
         }
-        Some(Tee { child, threads })
+        Ok(Some(Tee {
+            child,
+            threads,
+            delivery,
+        }))
     }
 
     /// The parent's copies of the write ends, once the child holds its own.
@@ -457,6 +487,13 @@ impl Tee {
             }
             if t.is_finished() {
                 let _ = t.join();
+            }
+        }
+        // The driver ends once every stream is gone and what they held is delivered.
+        if let Some(d) = self.delivery {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !d.is_finished() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
     }
@@ -636,7 +673,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     info.StartupInfo.hStdInput = handle_inheritable(STD_INPUT_HANDLE);
     info.StartupInfo.hStdOutput = handle_inheritable(STD_OUTPUT_HANDLE);
     info.StartupInfo.hStdError = handle_inheritable(STD_ERROR_HANDLE);
-    let mut tee = Tee::new();
+    let mut tee = Tee::new()?;
     if let Some(t) = tee.as_ref() {
         info.StartupInfo.hStdOutput = t.child[0];
         info.StartupInfo.hStdError = t.child[1];

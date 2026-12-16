@@ -12,10 +12,10 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-struct Response {
-    status: u32,
+pub(crate) struct Response {
+    pub(crate) status: u32,
     headers: String,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
 struct Handle(*mut core::ffi::c_void);
@@ -35,6 +35,17 @@ fn get(url: &str, extras: &[String]) -> Result<Response, String> {
 
 /// Any method, with a body. Redirects and TLS are WinHTTP's.
 fn send(method: &str, url: &str, extras: &[String], payload: &[u8]) -> Result<Response, String> {
+    request(method, url, extras, payload, false)
+}
+
+/// One HTTP request through WinHTTP; `insecure` accepts any certificate.
+pub(crate) fn request(
+    method: &str,
+    url: &str,
+    extras: &[String],
+    payload: &[u8],
+    insecure: bool,
+) -> Result<Response, String> {
     let (https, rest) = match url.strip_prefix("https://") {
         Some(r) => (true, r),
         None => (
@@ -76,6 +87,19 @@ fn send(method: &str, url: &str, extras: &[String], payload: &[u8]) -> Result<Re
         ));
         if req.0.is_null() {
             return Err("WinHttpOpenRequest failed".into());
+        }
+        if insecure {
+            use windows_sys::Win32::Networking::WinHttp as http;
+            let flags: u32 = http::SECURITY_FLAG_IGNORE_UNKNOWN_CA
+                | http::SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+                | http::SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
+                | http::SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+            http::WinHttpSetOption(
+                req.0,
+                http::WINHTTP_OPTION_SECURITY_FLAGS,
+                (&raw const flags).cast(),
+                4,
+            );
         }
         for h in extras {
             let w = wide(h);
