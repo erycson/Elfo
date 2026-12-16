@@ -73,6 +73,11 @@ fn a_controller_is_read_and_rumbled() {
         event 3 5 0\n\
         remove 0\n\
         empty 1\n\
+        ff 16 1 1 1 1\n\
+        sine 0 0\n\
+        event 3 5 128\n\
+        other -1 13\n\
+        event 3 5 0\n\
         event 1 304 1\n\
         event 3 0 1000\n\
         js 13:0 20100 8 11 [Microsoft X-Box 360 pad]\n\

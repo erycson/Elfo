@@ -1,46 +1,79 @@
 //! The side of `elfo.exe` for the controllers XInput does not know: their HID reports, read and
 //! parsed with `hid.dll`. Each device has a thread that reads it until it is unplugged.
+//! Nintendo's controllers have their own reports ([`super::switch`]), and devices of the PID
+//! class play force feedback ([`super::pid`]).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_STATUS_SUCCESS,
-    HIDP_VALUE_CAPS,
+    GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_LINK_COLLECTION_NODE,
+    HIDP_STATUS_SUCCESS, HIDP_VALUE_CAPS,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+    WriteFile,
+};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW};
 
 use super::desc::{Desc, State};
+use super::pid::{self, Pid};
+use super::switch;
 use super::usage::{self, Control, Sony, To};
 
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 /// `HidP_Input`.
 const INPUT: i32 = 0;
+/// How often the motors of a Switch controller are told to go on, and how often to stop.
+const RUMBLE_PERIOD: Duration = Duration::from_millis(50);
+const RUMBLE_STOPS: u32 = 5;
 /// How often the list of devices is read again.
 const RESCAN: Duration = Duration::from_millis(500);
 
-type Preparsed = isize;
+pub(super) type Preparsed = isize;
 type Text = unsafe extern "system" fn(HANDLE, *mut c_void, u32) -> u8;
 
 /// The functions of `hid.dll` and `cfgmgr32.dll`, loaded here so no guest process carries them.
-struct Api {
+pub(super) struct Api {
     attributes: unsafe extern "system" fn(HANDLE, *mut HIDD_ATTRIBUTES) -> u8,
     preparsed: unsafe extern "system" fn(HANDLE, *mut Preparsed) -> u8,
     free_preparsed: unsafe extern "system" fn(Preparsed) -> u8,
     manufacturer: Text,
     product: Text,
     set_output: unsafe extern "system" fn(HANDLE, *const u8, u32) -> u8,
-    caps: unsafe extern "system" fn(Preparsed, *mut HIDP_CAPS) -> i32,
-    button_caps: unsafe extern "system" fn(i32, *mut HIDP_BUTTON_CAPS, *mut u16, Preparsed) -> i32,
-    value_caps: unsafe extern "system" fn(i32, *mut HIDP_VALUE_CAPS, *mut u16, Preparsed) -> i32,
-    usages: unsafe extern "system" fn(
+    set_feature: unsafe extern "system" fn(HANDLE, *const u8, u32) -> u8,
+    get_feature: unsafe extern "system" fn(HANDLE, *mut u8, u32) -> u8,
+    pub(super) set_value:
+        unsafe extern "system" fn(i32, u16, u16, u16, u32, Preparsed, *mut u8, u32) -> i32,
+    pub(super) set_usages: unsafe extern "system" fn(
+        i32,
+        u16,
+        u16,
+        *mut u16,
+        *mut u32,
+        Preparsed,
+        *mut u8,
+        u32,
+    ) -> i32,
+    pub(super) link_nodes:
+        unsafe extern "system" fn(*mut HIDP_LINK_COLLECTION_NODE, *mut u32, Preparsed) -> i32,
+    pub(super) caps: unsafe extern "system" fn(Preparsed, *mut HIDP_CAPS) -> i32,
+    pub(super) button_caps:
+        unsafe extern "system" fn(i32, *mut HIDP_BUTTON_CAPS, *mut u16, Preparsed) -> i32,
+    pub(super) value_caps:
+        unsafe extern "system" fn(i32, *mut HIDP_VALUE_CAPS, *mut u16, Preparsed) -> i32,
+    pub(super) usages: unsafe extern "system" fn(
         i32,
         u16,
         u16,
@@ -50,7 +83,7 @@ struct Api {
         *const u8,
         u32,
     ) -> i32,
-    value:
+    pub(super) value:
         unsafe extern "system" fn(i32, u16, u16, u16, *mut u32, Preparsed, *const u8, u32) -> i32,
     list_size: unsafe extern "system" fn(*mut u32, *const c_void, *const u16, u32) -> u32,
     list: unsafe extern "system" fn(*const c_void, *const u16, *mut u16, u32, u32) -> u32,
@@ -62,7 +95,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 // The type of each function is that of the field it fills.
 #[allow(clippy::missing_transmute_annotations)]
-fn api() -> Option<&'static Api> {
+pub(super) fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| {
         // SAFETY: system DLLs and their functions, with their documented signatures.
@@ -84,6 +117,11 @@ fn api() -> Option<&'static Api> {
                 manufacturer: get!(hid, "HidD_GetManufacturerString"),
                 product: get!(hid, "HidD_GetProductString"),
                 set_output: get!(hid, "HidD_SetOutputReport"),
+                set_feature: get!(hid, "HidD_SetFeature"),
+                get_feature: get!(hid, "HidD_GetFeature"),
+                set_value: get!(hid, "HidP_SetUsageValue"),
+                set_usages: get!(hid, "HidP_SetUsages"),
+                link_nodes: get!(hid, "HidP_GetLinkCollectionNodes"),
                 caps: get!(hid, "HidP_GetCaps"),
                 button_caps: get!(hid, "HidP_GetButtonCaps"),
                 value_caps: get!(hid, "HidP_GetValueCaps"),
@@ -112,6 +150,10 @@ impl Drop for Handle {
 }
 
 fn open_path(path: &[u16], access: u32) -> Option<Handle> {
+    open_with(path, access, 0)
+}
+
+fn open_with(path: &[u16], access: u32, flags: u32) -> Option<Handle> {
     // SAFETY: a terminated path.
     let h = unsafe {
         CreateFileW(
@@ -120,11 +162,144 @@ fn open_path(path: &[u16], access: u32) -> Option<Handle> {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            flags,
             std::ptr::null_mut(),
         )
     };
     (h != INVALID_HANDLE_VALUE).then(|| Handle(h))
+}
+
+/// The reports to a device of the PID class.
+impl pid::Port for Handle {
+    fn output(&mut self, report: &[u8]) -> bool {
+        let mut written = 0;
+        // SAFETY: the report and its length.
+        unsafe {
+            WriteFile(
+                self.0,
+                report.as_ptr(),
+                report.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            ) != 0
+                || api().is_some_and(|a| {
+                    (a.set_output)(self.0, report.as_ptr(), report.len() as u32) != 0
+                })
+        }
+    }
+
+    fn set_feature(&mut self, report: &[u8]) -> bool {
+        // SAFETY: the report and its length.
+        api().is_some_and(|a| unsafe {
+            (a.set_feature)(self.0, report.as_ptr(), report.len() as u32) != 0
+        })
+    }
+
+    fn get_feature(&mut self, report: &mut [u8]) -> bool {
+        // SAFETY: the buffer and its length.
+        api().is_some_and(|a| unsafe {
+            (a.get_feature)(self.0, report.as_mut_ptr(), report.len() as u32) != 0
+        })
+    }
+}
+
+/// A Switch controller, read and written with a time limit.
+struct SwitchLink {
+    input: Handle,
+    output: Handle,
+    event: Handle,
+}
+
+impl SwitchLink {
+    fn open(path: &[u16]) -> Option<SwitchLink> {
+        let input = open_with(path, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
+        let output = open_with(path, GENERIC_READ | GENERIC_WRITE, FILE_FLAG_OVERLAPPED)?;
+        // SAFETY: an event of its own, reset by each transfer.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        (!event.is_null()).then(|| SwitchLink {
+            input,
+            output,
+            event: Handle(event),
+        })
+    }
+
+    /// Waits for a transfer `start` begins, at most `timeout`; `Ok(None)` once it passed.
+    fn finish(
+        &self,
+        file: HANDLE,
+        timeout: Duration,
+        start: impl FnOnce(&mut OVERLAPPED) -> i32,
+    ) -> Result<Option<usize>, ()> {
+        // SAFETY: the structure lives until the transfer is over, cancelled if need be.
+        unsafe {
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            overlapped.hEvent = self.event.0;
+            if start(&mut overlapped) == 0 && GetLastError() != ERROR_IO_PENDING {
+                return Err(());
+            }
+            let mut n = 0;
+            let ms = timeout.as_millis() as u32;
+            if GetOverlappedResultEx(file, &overlapped, &mut n, ms, 0) != 0 {
+                return Ok(Some(n as usize));
+            }
+            if GetLastError() != WAIT_TIMEOUT {
+                return Err(());
+            }
+            CancelIoEx(file, &overlapped);
+            // It may have ended meanwhile.
+            let ended = GetOverlappedResult(file, &overlapped, &mut n, 1) != 0;
+            Ok(ended.then_some(n as usize))
+        }
+    }
+}
+
+impl switch::Link for SwitchLink {
+    fn send(&mut self, report: &[u8]) -> bool {
+        let file = self.output.0;
+        let sent = self.finish(file, Duration::from_millis(250), |o| {
+            // SAFETY: the report and its length, which outlive the transfer.
+            unsafe {
+                WriteFile(
+                    file,
+                    report.as_ptr(),
+                    report.len() as u32,
+                    std::ptr::null_mut(),
+                    o,
+                )
+            }
+        });
+        matches!(sent, Ok(Some(_)))
+    }
+
+    fn receive(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, ()> {
+        let file = self.input.0;
+        let mut report = vec![0u8; 512];
+        let n = self.finish(file, timeout, |o| {
+            // SAFETY: the buffer and its length, which outlive the transfer.
+            unsafe {
+                ReadFile(
+                    file,
+                    report.as_mut_ptr(),
+                    report.len() as u32,
+                    std::ptr::null_mut(),
+                    o,
+                )
+            }
+        })?;
+        Ok(n.map(|n| {
+            report.truncate(n);
+            report
+        }))
+    }
+}
+
+/// How force feedback reaches a device.
+enum Feedback {
+    None,
+    Sony(Sony),
+    /// The strong and weak motors wanted, which the reading thread sends.
+    Switch(AtomicU32),
+    Pid(Mutex<Pid>),
 }
 
 /// How one value of a report is read.
@@ -144,6 +319,18 @@ pub struct Device {
     output: Option<Handle>,
     output_length: usize,
     sequence: AtomicU8,
+    feedback: Feedback,
+    /// The parsed descriptor, 0 for a device not read through it.
+    preparsed: Preparsed,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        if let (Some(api), true) = (api(), self.preparsed != 0) {
+            // SAFETY: the data of this device, which nothing uses any more.
+            unsafe { (api.free_preparsed)(self.preparsed) };
+        }
+    }
 }
 
 struct Reports {
@@ -262,6 +449,10 @@ fn open_device(path: &[u16]) -> Option<Arc<Device>> {
             .collect::<Vec<_>>()
             .join(" ");
         let bluetooth = text.contains("{00001124") || text.contains("{00001812");
+        if let Some(kind) = switch::known(attributes.VendorID, attributes.ProductID) {
+            (api.free_preparsed)(preparsed);
+            return open_switch(path, kind, bluetooth, name, &attributes, &caps);
+        }
         let (buttons, values) = controls(api, preparsed, &caps);
         let described = usage::Device {
             name,
@@ -277,7 +468,15 @@ fn open_device(path: &[u16]) -> Option<Arc<Device>> {
             buttons,
             values: values.iter().map(|v| (v.0, v.1, v.2)).collect(),
         };
-        let (desc, to) = usage::map(&described);
+        let (mut desc, to) = usage::map(&described);
+        let feedback = match usage::sony(desc.vendor, desc.product) {
+            Some(sony) => Feedback::Sony(sony),
+            None => open_pid(path, preparsed, &caps).map_or(Feedback::None, |pid| {
+                desc.ff = pid.bits;
+                desc.effects = pid.effects;
+                Feedback::Pid(Mutex::new(pid))
+            }),
+        };
         let reports = Reports {
             input,
             preparsed,
@@ -320,11 +519,73 @@ fn open_device(path: &[u16]) -> Option<Arc<Device>> {
             output,
             output_length: caps.OutputReportByteLength.into(),
             sequence: AtomicU8::new(0),
+            feedback,
+            preparsed,
         });
         let fed = device.clone();
         std::thread::spawn(move || fed.read(reports));
         Some(device)
     }
+}
+
+/// The force feedback of a device of the PID class.
+///
+/// # Safety
+/// `preparsed` and `caps` are those of the device at `path`, and `preparsed` outlives the value.
+unsafe fn open_pid(path: &[u16], preparsed: Preparsed, caps: &HIDP_CAPS) -> Option<Pid> {
+    let port = open_path(path, GENERIC_READ | GENERIC_WRITE)?;
+    // Another elfo.exe that drives the device keeps the name, and its effects with it.
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(path, &mut hash);
+    let name = wide(&format!("elfo-pid-{:x}", std::hash::Hasher::finish(&hash)));
+    // SAFETY: a terminated name; the handle stays open as long as the process.
+    let first = unsafe {
+        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        GetLastError() != ERROR_ALREADY_EXISTS
+    };
+    // SAFETY: as the caller promises.
+    unsafe { Pid::new(preparsed, caps, Box::new(port), first) }
+}
+
+/// A Switch controller, taken over as `hid-nintendo` does.
+fn open_switch(
+    path: &[u16],
+    kind: Option<switch::Kind>,
+    bluetooth: bool,
+    name: String,
+    attributes: &HIDD_ATTRIBUTES,
+    caps: &HIDP_CAPS,
+) -> Option<Arc<Device>> {
+    let mut link = SwitchLink::open(path)?;
+    let controller = switch::Controller::start(
+        &mut link,
+        kind,
+        bluetooth,
+        caps.OutputReportByteLength.into(),
+    );
+    let version = if bluetooth {
+        attributes.VersionNumber
+    } else {
+        0x0111
+    };
+    let desc = controller.desc(name, attributes.VendorID, attributes.ProductID, version);
+    let state = State {
+        keys: 0,
+        axes: vec![0; desc.axes.len()],
+    };
+    let device = Arc::new(Device {
+        desc,
+        state: Mutex::new(state),
+        gone: AtomicBool::new(false),
+        output: None,
+        output_length: 0,
+        sequence: AtomicU8::new(0),
+        feedback: Feedback::Switch(AtomicU32::new(0)),
+        preparsed: 0,
+    });
+    let fed = device.clone();
+    std::thread::spawn(move || fed.read_switch(link, controller));
+    Some(device)
 }
 
 /// The CRC-32 Sony's pads close a Bluetooth report with, the transaction header included.
@@ -369,13 +630,23 @@ impl Device {
             .then(|| self.state.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
+    /// The force feedback of a device of the PID class.
+    pub fn pid(&self) -> Option<&Mutex<Pid>> {
+        match &self.feedback {
+            Feedback::Pid(pid) => Some(pid),
+            _ => None,
+        }
+    }
+
+    /// Sets the two motors of a pad that has them.
     pub fn rumble(&self, strong: u16, weak: u16) {
-        let (Some(kind), Some(output), Some(api)) = (
-            usage::sony(self.desc.vendor, self.desc.product),
-            &self.output,
-            api(),
-        ) else {
-            return;
+        let (kind, output, api) = match (&self.feedback, &self.output, api()) {
+            (Feedback::Switch(motors), ..) => {
+                motors.store(u32::from(strong) << 16 | u32::from(weak), Ordering::Relaxed);
+                return;
+            }
+            (&Feedback::Sony(kind), Some(output), Some(api)) => (kind, output, api),
+            _ => return,
         };
         let bluetooth = self.desc.bus == 5;
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
@@ -402,6 +673,34 @@ impl Device {
                 );
             }
         }
+    }
+
+    fn read_switch(&self, mut link: SwitchLink, mut controller: switch::Controller) {
+        use switch::Link;
+        let Feedback::Switch(motors) = &self.feedback else {
+            return;
+        };
+        let (mut sent, mut at, mut stops) = (0, Instant::now(), 0);
+        while let Ok(report) = link.receive(Duration::from_secs(1)) {
+            let Some(report) = report else { continue };
+            if let Some(state) = controller.state(&report) {
+                *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+            }
+            // The motors stop unless told to go on, and are told more than once to stop.
+            let wanted = motors.load(Ordering::Relaxed);
+            let again = (wanted != 0 || stops > 0) && at.elapsed() >= RUMBLE_PERIOD;
+            if wanted != sent || again {
+                stops = if wanted != 0 {
+                    RUMBLE_STOPS
+                } else {
+                    stops.max(1) - 1
+                };
+                (sent, at) = (wanted, Instant::now());
+                let data = switch::rumble((wanted >> 16) as u16, wanted as u16);
+                link.send(&controller.motors(data));
+            }
+        }
+        self.gone.store(true, Ordering::Release);
     }
 
     /// Reads the reports until the device is unplugged.
@@ -491,8 +790,6 @@ impl Device {
             *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
         }
         self.gone.store(true, Ordering::Release);
-        // SAFETY: the data of this thread's device, used by nothing else.
-        unsafe { (api.free_preparsed)(reports.preparsed) };
     }
 }
 

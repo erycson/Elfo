@@ -4,19 +4,30 @@
 //! path of a file whose content is the mask of those plugged in: bits 0 to 3 XInput users, bit 4
 //! a HID joystick.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_PIPE_LOCAL_INFORMATION, FilePipeLocalInformation, NtQueryInformationFile,
+};
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState};
 
+use super::ff::{self, Effect, Force, Phase};
 use super::joy::Joystick;
 use super::usage::{self, Control};
 use super::{Desc, EV_ABS, EV_KEY, EV_MSC, EV_SYN, MSC_SCAN, Pad, SLOTS, State, hid};
+use crate::sys::errno::{EINVAL, ENODEV, ENOSPC};
+
+const EACCES: i64 = 13;
+/// `FILE_PIPE_CONNECTED_STATE`.
+const CONNECTED: u32 = 3;
 
 /// How often the controllers are read.
 const PERIOD: Duration = Duration::from_millis(4);
@@ -114,12 +125,14 @@ fn slots() -> Vec<Option<Source>> {
     }
     let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
     taken.resize(SLOTS as usize, None);
-    for slot in taken.iter_mut() {
+    for (number, slot) in taken.iter_mut().enumerate() {
         if slot
             .as_ref()
             .is_some_and(|s| !now.iter().any(|n| n.same(s)))
         {
             *slot = None;
+            // The next controller of this number starts with no effects and full gain.
+            FORCES.lock().unwrap_or_else(|e| e.into_inner())[number] = Forces::NONE;
         }
     }
     for source in now {
@@ -138,6 +151,7 @@ fn source(slot: u32) -> Option<Source> {
 
 struct Reader {
     ino: u64,
+    slot: u32,
     source: Source,
     desc: Desc,
     /// Set for a `/dev/input/js*` device.
@@ -148,8 +162,204 @@ struct Reader {
 }
 
 static READERS: Mutex<Vec<Reader>> = Mutex::new(Vec::new());
-/// Until when the controller of each number vibrates.
-static RUMBLING: Mutex<[Option<(Instant, u32)>; 16]> = Mutex::new([const { None }; 16]);
+/// An uploaded effect.
+struct Held {
+    /// The inode of the open device that uploaded it, which alone may change it.
+    owner: u64,
+    effect: Effect,
+    /// When it began to be played, and how many times it is to be.
+    playing: Option<(Instant, u32)>,
+    /// Its block in a device of the PID class.
+    block: Option<u8>,
+}
+
+/// The force feedback of one controller: its effects by id and, for pads with two motors, the
+/// gain and what the motors were last told.
+struct Forces {
+    effects: BTreeMap<i16, Held>,
+    gain: u16,
+    motors: (u16, u16),
+}
+
+impl Forces {
+    const NONE: Forces = Forces {
+        effects: BTreeMap::new(),
+        gain: 0xffff,
+        motors: (0, 0),
+    };
+
+    /// What the motors are to do now; effects that are over stop being played.
+    fn level(&mut self, now: Instant) -> (u16, u16) {
+        let mut on = Vec::new();
+        for held in self.effects.values_mut() {
+            let Some((since, count)) = held.playing else {
+                continue;
+            };
+            match held.effect.at(count, now.saturating_duration_since(since)) {
+                Phase::On(time) => on.push((&held.effect, time)),
+                Phase::Over => held.playing = None,
+                Phase::Waiting => {}
+            }
+        }
+        ff::combine(on.into_iter(), self.gain)
+    }
+}
+
+static FORCES: Mutex<[Forces; SLOTS as usize]> = Mutex::new([Forces::NONE; SLOTS as usize]);
+
+/// Stops and forgets the effects of a device that was closed, as the input core does.
+fn release(ino: u64, slot: u32, source: &Source) {
+    let mut forces = FORCES.lock().unwrap_or_else(|e| e.into_inner());
+    let forces = &mut forces[slot as usize];
+    let pid = match source {
+        Source::Hid(d) => d.pid(),
+        _ => None,
+    };
+    forces.effects.retain(|_, held| {
+        if held.owner != ino {
+            return true;
+        }
+        if let (Some(pid), Some(block)) = (pid, held.block) {
+            pid.lock().unwrap_or_else(|e| e.into_inner()).erase(block);
+        }
+        false
+    });
+}
+
+/// Whether nothing holds the read end of the pipe any more.
+fn closed(pipe: &File) -> bool {
+    // SAFETY: an open pipe handle and output structures of the sizes given.
+    unsafe {
+        let mut status: IO_STATUS_BLOCK = std::mem::zeroed();
+        let mut info: FILE_PIPE_LOCAL_INFORMATION = std::mem::zeroed();
+        NtQueryInformationFile(
+            pipe.as_raw_handle() as HANDLE,
+            &mut status,
+            (&raw mut info).cast(),
+            size_of::<FILE_PIPE_LOCAL_INFORMATION>() as u32,
+            FilePipeLocalInformation,
+        ) >= 0
+            && info.NamedPipeState != CONNECTED
+    }
+}
+
+/// A force feedback request: 0 or the id of the effect, or a negative errno.
+fn force(operation: u32, ino: u64, data: &[u8]) -> Result<i64, i64> {
+    let (slot, source) = {
+        let readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
+        let reader = readers.iter().find(|r| r.ino == ino).ok_or(-ENODEV)?;
+        (reader.slot, reader.source.clone())
+    };
+    let desc = source.desc();
+    let pid = match &source {
+        Source::Hid(d) => d.pid(),
+        _ => None,
+    };
+    let mut pid = pid.map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut forces = FORCES.lock().unwrap_or_else(|e| e.into_inner());
+    let forces = &mut forces[slot as usize];
+    let number = |at: usize| {
+        data.get(at..at + 4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or(-EINVAL)
+    };
+    // The effect of an id, which only its owner may touch.
+    let owned = |forces: &Forces, id: i16| match forces.effects.get(&id) {
+        None => Err(-EINVAL),
+        Some(held) if held.owner != ino => Err(-EACCES),
+        Some(_) => Ok(()),
+    };
+    match operation {
+        super::UPLOAD => {
+            let effect = data
+                .first_chunk()
+                .and_then(Effect::parse)
+                .and_then(|e| e.accepted(desc.ff))
+                .ok_or(-EINVAL)?;
+            let (id, before) = if effect.id < 0 {
+                let id = (0..i16::from(desc.effects))
+                    .find(|id| !forces.effects.contains_key(id))
+                    .ok_or(-ENOSPC)?;
+                (id, None)
+            } else {
+                owned(forces, effect.id)?;
+                let held = &forces.effects[&effect.id];
+                let same = held.effect.kind == effect.kind
+                    && match (held.effect.force, effect.force) {
+                        (
+                            Force::Periodic { waveform: a, .. },
+                            Force::Periodic { waveform: b, .. },
+                        ) => a == b,
+                        _ => true,
+                    };
+                if !same {
+                    return Err(-EINVAL);
+                }
+                (effect.id, held.block)
+            };
+            let block = match pid.as_mut() {
+                Some(pid) => Some(pid.upload(before, &effect)?),
+                None => None,
+            };
+            let playing = forces.effects.get(&id).and_then(|h| h.playing);
+            forces.effects.insert(
+                id,
+                Held {
+                    owner: ino,
+                    effect,
+                    playing,
+                    block,
+                },
+            );
+            Ok(id.into())
+        }
+        super::ERASE => {
+            let id = i16::try_from(number(0)?).map_err(|_| -EINVAL)?;
+            owned(forces, id)?;
+            if let (Some(pid), Some(block)) = (
+                pid.as_mut(),
+                forces.effects.remove(&id).and_then(|h| h.block),
+            ) {
+                pid.erase(block);
+            }
+            Ok(0)
+        }
+        super::PLAY => {
+            let (code, value) = (number(0)? as u16, number(4)?);
+            let has = desc.ff & ff::bit(ff::GAIN) != 0;
+            if code == ff::GAIN || code == ff::AUTOCENTER {
+                if let Ok(level) = u16::try_from(value) {
+                    if code == ff::GAIN && has {
+                        forces.gain = level;
+                        if let Some(pid) = pid.as_mut() {
+                            pid.gain(level);
+                        }
+                    } else if desc.ff & ff::bit(ff::AUTOCENTER) != 0
+                        && let Some(pid) = pid.as_mut()
+                    {
+                        pid.autocenter(level);
+                    }
+                }
+                return Ok(0);
+            }
+            // An effect of another, or none, is left alone.
+            let Ok(id) = i16::try_from(code) else {
+                return Ok(0);
+            };
+            if owned(forces, id).is_ok()
+                && let Some(held) = forces.effects.get_mut(&id)
+            {
+                match (pid.as_mut(), held.block) {
+                    (Some(pid), Some(block)) => pid.play(block, value),
+                    _ => held.playing = (value > 0).then(|| (Instant::now(), value as u32)),
+                }
+            }
+            Ok(0)
+        }
+        _ => Err(-EINVAL),
+    }
+}
+
 /// Strength of the strong motor of the made-up controller, shown as its right trigger.
 static MADE_UP: Mutex<u8> = Mutex::new(0);
 
@@ -265,9 +475,11 @@ fn run() {
     loop {
         std::thread::sleep(PERIOD);
         let mut readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
         readers.retain_mut(|r| {
             // Unplugged: dropping the pipe tells the reader.
             let Some(state) = r.source.state(&r.desc) else {
+                gone.push((r.ino, r.slot, r.source.clone()));
                 return false;
             };
             let bytes = match &r.joy {
@@ -276,17 +488,32 @@ fn run() {
             };
             r.last = state;
             // A full pipe drops the events, as a full evdev buffer does; a closed one ends the
-            // reader.
-            bytes.is_empty() || r.pipe.write(&bytes).is_ok()
+            // reader, which takes its effects with it.
+            let open = (bytes.is_empty() || r.pipe.write(&bytes).is_ok()) && !closed(&r.pipe);
+            if !open {
+                gone.push((r.ino, r.slot, r.source.clone()));
+            }
+            open
         });
         drop(readers);
-        let mut rumbling = RUMBLING.lock().unwrap_or_else(|e| e.into_inner());
-        for until in rumbling.iter_mut() {
-            if until.is_some_and(|t| t.0 <= Instant::now())
-                && let Some((_, slot)) = until.take()
-                && let Some(source) = source(slot)
-            {
-                vibrate(&source, 0, 0);
+        for (ino, slot, source) in gone {
+            release(ino, slot, &source);
+        }
+        let now = Instant::now();
+        let changed: Vec<(u32, (u16, u16))> = FORCES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(slot, forces)| {
+                let level = forces.level(now);
+                (std::mem::replace(&mut forces.motors, level) != level)
+                    .then_some((slot as u32, level))
+            })
+            .collect();
+        for (slot, (strong, weak)) in changed {
+            if let Some(source) = source(slot) {
+                vibrate(&source, strong, weak);
             }
         }
     }
@@ -356,6 +583,7 @@ pub fn request(
                 .unwrap_or_else(|e| e.into_inner())
                 .push(Reader {
                     ino,
+                    slot,
                     source,
                     desc,
                     joy,
@@ -388,17 +616,10 @@ pub fn request(
             joy.command(data.get(8..).unwrap_or_default())
                 .ok_or_else(bad)?
         }
-        super::RUMBLE => {
-            let slot = word(0)?;
-            let (strong, weak, ms) = (word(1)? as u16, word(2)? as u16, word(3)?);
-            if let Some(source) = source(slot) {
-                vibrate(&source, strong, weak);
-                // Zero milliseconds is until stopped.
-                RUMBLING.lock().unwrap_or_else(|e| e.into_inner())[slot as usize] =
-                    (ms > 0).then(|| (Instant::now() + Duration::from_millis(ms.into()), slot));
-                // The feeder stops the motors even if every device was closed meanwhile.
-            }
-            Vec::new()
+        super::FORCE => {
+            let ino = u64::from(word(1)?) | u64::from(word(2)?) << 32;
+            let answer = force(word(0)?, ino, data.get(12..).unwrap_or_default());
+            (answer.unwrap_or_else(|e| e) as i32).to_le_bytes().to_vec()
         }
         _ => return Err(bad()),
     })

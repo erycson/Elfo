@@ -5,26 +5,32 @@
 //! closed when it is unplugged, and a hidden process of the tree tells inotify (`watch`).
 
 mod desc;
+mod ff;
 mod hid;
 pub mod host;
 mod joy;
+mod pid;
+mod switch;
+#[cfg(test)]
+mod synth;
 mod usage;
-
-use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 pub use desc::{Desc, State};
 
 use crate::files;
 use crate::files::inotify;
-use crate::sys::errno::{EFAULT, EINVAL, ENODEV, ENOSPC, ENOSYS, ENOTTY};
+use crate::sys::errno::{EFAULT, EINVAL, ENODEV, ENOSYS, ENOTTY};
 
 /// Requests to the parent; each is the code followed by 32-bit words.
 const PRESENT: u8 = 1;
 const OPEN: u8 = 2;
 const STATE: u8 = 3;
 const CLOCK: u8 = 4;
-const RUMBLE: u8 = 5;
+/// Force feedback of an open device: the operation, the inode in two words and its argument.
+const FORCE: u8 = 5;
+const UPLOAD: u32 = 0;
+const ERASE: u32 = 1;
+const PLAY: u32 = 2;
 /// The correction and maps of a joystick device.
 const JOY: u8 = 6;
 /// What the controller of a slot is.
@@ -39,9 +45,6 @@ pub const EV_ABS: u16 = 3;
 const EV_MSC: u16 = 4;
 const MSC_SCAN: u16 = 4;
 const EV_FF: u16 = 0x15;
-const FF_RUMBLE: u16 = 0x50;
-/// Effects a program can upload.
-const EFFECTS: i32 = 16;
 
 /// XInput button bit and the evdev key it is.
 pub const BUTTONS: [(u16, u16); 10] = [
@@ -248,38 +251,35 @@ pub fn open(node: Node, flags: u64) -> i64 {
     }
 }
 
-/// Uploaded rumble effects: (inode, id) to (strong, weak, milliseconds).
-static UPLOADED: Mutex<BTreeMap<(u64, i16), [u32; 3]>> = Mutex::new(BTreeMap::new());
+/// A force feedback request to the parent; what it answers is 0 or more, or an errno.
+fn force(ino: u64, operation: u32, data: &[u8]) -> Result<i64, i64> {
+    let mut m = vec![FORCE];
+    for word in [operation, ino as u32, (ino >> 32) as u32] {
+        m.extend(word.to_le_bytes());
+    }
+    m.extend(data);
+    let reply = crate::hostfs::input(&m).map_err(|_| -ENODEV)?;
+    let answer = i32::from_le_bytes(reply.try_into().map_err(|_| -ENODEV)?);
+    match answer {
+        0.. => Ok(answer.into()),
+        _ => Err(answer.into()),
+    }
+}
 
-/// write(2) to a device: `EV_FF` plays and stops the uploaded effects.
+/// write(2) to a device: `EV_FF` plays and stops the uploaded effects and sets the gain and the
+/// autocentering.
 pub fn write(ino: u64, data: &[u8]) -> i64 {
-    let Some(Node { slot, joy: false }) = Node::of_ino(ino) else {
+    let Some(Node { joy: false, .. }) = Node::of_ino(ino) else {
         return -EINVAL;
     };
     if !data.len().is_multiple_of(24) {
         return -EINVAL;
     }
     for e in data.as_chunks::<24>().0 {
-        let kind = u16::from_le_bytes([e[16], e[17]]);
-        let code = u16::from_le_bytes([e[18], e[19]]) as i16;
-        let value = i32::from_le_bytes([e[20], e[21], e[22], e[23]]);
-        if kind != EV_FF {
-            continue;
-        }
-        let found = UPLOADED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(ino, code))
-            .copied();
-        if let Some([strong, weak, ms]) = found {
-            let words = if value > 0 {
-                [slot, strong, weak, ms]
-            } else {
-                [slot, 0, 0, 0]
-            };
-            if let Err(e) = call(RUMBLE, &words) {
-                return e;
-            }
+        if u16::from_le_bytes([e[16], e[17]]) == EV_FF
+            && let Err(e) = force(ino, PLAY, &[&e[18..20], &[0, 0], &e[20..24]].concat())
+        {
+            return e;
         }
     }
     data.len() as i64
@@ -331,13 +331,7 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
     // EVIOCGRAB and EVIOCRMFF pass a number, the others a pointer.
     match nr {
         0x90 => return Ok(0),
-        0x81 => {
-            UPLOADED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(ino, arg as i16));
-            return Ok(0);
-        }
+        0x81 => return force(ino, ERASE, &(arg as u32).to_le_bytes()),
         _ => {}
     }
     if arg == 0 {
@@ -386,7 +380,7 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
                     (EV_KEY, !desc.keys.is_empty()),
                     (EV_ABS, !desc.axes.is_empty()),
                     (EV_MSC, scans),
-                    (EV_FF, desc.rumble),
+                    (EV_FF, desc.ff != 0),
                 ]
                 .into_iter()
                 .filter(|t| t.1)
@@ -394,7 +388,9 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
                 EV_KEY => desc.keys.iter().for_each(|k| bit(&mut bits, k.code)),
                 EV_ABS => desc.axes.iter().for_each(|a| bit(&mut bits, a.code)),
                 EV_MSC if scans => bit(&mut bits, MSC_SCAN),
-                EV_FF if desc.rumble => bit(&mut bits, FF_RUMBLE),
+                EV_FF => (0..128)
+                    .filter(|&n| desc.ff & ff::bit(n) != 0)
+                    .for_each(|n| bit(&mut bits, n)),
                 _ => {}
             }
             return Ok(answer(&bits));
@@ -414,32 +410,20 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
                     .concat(),
             )
         }
-        // EVIOCSFF: ff_effect, of which only rumble exists here.
+        // EVIOCSFF: ff_effect, whose id the device chooses for a new one.
         0x80 => {
-            if !desc.rumble {
+            if desc.ff == 0 {
                 return Err(-ENOSYS);
             }
-            if size < 20 {
+            if size < ff::SIZE {
                 return Err(-EINVAL);
             }
-            let word = |k: usize| u16::from_le_bytes([out[k], out[k + 1]]);
-            if word(0) != FF_RUMBLE {
-                return Err(-EINVAL);
-            }
-            let effect = [word(16), word(18), word(10)].map(u32::from);
-            let mut all = UPLOADED.lock().unwrap_or_else(|e| e.into_inner());
-            let mut id = word(2) as i16;
-            if id < 0 {
-                id = (0..EFFECTS as i16)
-                    .find(|&i| !all.contains_key(&(ino, i)))
-                    .ok_or(-ENOSPC)?;
-                out[2..4].copy_from_slice(&id.to_le_bytes());
-            }
-            all.insert((ino, id), effect);
+            let id = force(ino, UPLOAD, &out[..ff::SIZE])?;
+            out[2..4].copy_from_slice(&(id as i16).to_le_bytes());
             0
         }
         // EVIOCGEFFECTS
-        0x84 => answer(&if desc.rumble { EFFECTS } else { 0 }.to_le_bytes()),
+        0x84 => answer(&i32::from(desc.effects).to_le_bytes()),
         // EVIOCSCLOCKID: the clock of the events.
         0xa0 => {
             let clock = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);

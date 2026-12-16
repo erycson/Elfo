@@ -36,6 +36,33 @@ static void report(int fd) {
     }
 }
 
+// Periodic effects follow the gain, and closing the device that uploaded one ends it.
+static void forces(int watcher) {
+    int count = 0;
+    unsigned char ff[16] = {0};
+    int fd = open("/dev/input/event0", O_RDWR);
+    ioctl(fd, EVIOCGEFFECTS, &count);
+    ioctl(fd, EVIOCGBIT(EV_FF, sizeof ff), ff);
+    printf("ff %d %d %d %d %d\n", count, BIT(ff, FF_RUMBLE), BIT(ff, FF_PERIODIC),
+           BIT(ff, FF_SINE), BIT(ff, FF_GAIN));
+    struct input_event gain = {.type = EV_FF, .code = FF_GAIN, .value = 0x8000};
+    struct ff_effect sine = {.type = FF_PERIODIC, .id = -1};
+    sine.u.periodic.waveform = FF_SINE;
+    sine.u.periodic.period = 100;
+    sine.u.periodic.magnitude = 0x7fff;
+    int r = ioctl(fd, EVIOCSFF, &sine);
+    printf("sine %d %d\n", r, sine.id);
+    struct input_event play = {.type = EV_FF, .code = sine.id, .value = 1};
+    write(fd, &gain, sizeof gain);
+    write(fd, &play, sizeof play);
+    report(watcher);
+    // Another descriptor cannot remove it.
+    r = ioctl(watcher, EVIOCRMFF, (long)sine.id);
+    printf("other %d %d\n", r, errno);
+    close(fd);
+    report(watcher);
+}
+
 // The same controller through joydev.
 static void joystick(void) {
     int fd = open("/dev/input/js0", O_RDONLY | O_NONBLOCK);
@@ -223,6 +250,7 @@ int main(int argc, char **argv) {
     struct input_event e;
     int got = read(fd, &e, sizeof e);
     printf("empty %d\n", got < 0 && errno == EAGAIN);
+    forces(fd);
     fflush(stdout);
     // A child of a fork opens its own.
     if (fork() == 0) {

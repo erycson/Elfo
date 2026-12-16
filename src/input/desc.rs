@@ -1,6 +1,6 @@
 //! What a controller is and what it holds, as `elfo.exe` tells it to the guest.
 
-use super::{AXES, BTN_MODE, BUTTONS, Pad};
+use super::{AXES, BTN_MODE, BUTTONS, Pad, ff};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Key {
@@ -31,7 +31,10 @@ pub struct Desc {
     pub keys: Vec<Key>,
     /// Sorted by code.
     pub axes: Vec<Axis>,
-    pub rumble: bool,
+    /// The `FF_*` codes it plays, a bit each.
+    pub ff: u128,
+    /// Force feedback effects it holds at once.
+    pub effects: u8,
 }
 
 /// Keys a controller can have: one bit of [`State::keys`] each.
@@ -91,7 +94,8 @@ impl Desc {
         for v in [self.bus, self.vendor, self.product, self.version] {
             out.extend(v.to_le_bytes());
         }
-        out.push(self.rumble.into());
+        out.extend(self.ff.to_le_bytes());
+        out.push(self.effects);
         let name = &self.name.as_bytes()[..self.name.len().min(255)];
         out.push(name.len() as u8);
         out.extend(name);
@@ -113,7 +117,8 @@ impl Desc {
     pub fn from_bytes(mut b: &[u8]) -> Option<Desc> {
         let b = &mut b;
         let [bus, vendor, product, version] = [word(b)?, word(b)?, word(b)?, word(b)?];
-        let rumble = take(b, 1)?[0] != 0;
+        let ff = u128::from_le_bytes(take(b, 16)?.try_into().ok()?);
+        let effects = take(b, 1)?[0];
         let n = take(b, 1)?[0];
         let name = String::from_utf8_lossy(take(b, n.into())?).into_owned();
         let keys = (0..take(b, 1)?[0])
@@ -143,7 +148,8 @@ impl Desc {
             version,
             keys,
             axes,
-            rumble,
+            ff,
+            effects,
         })
     }
 
@@ -173,7 +179,8 @@ impl Desc {
                     flat,
                 })
                 .collect(),
-            rumble: true,
+            ff: ff::MOTORS,
+            effects: ff::MOTOR_EFFECTS,
         }
     }
 

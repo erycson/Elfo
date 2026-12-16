@@ -2,6 +2,7 @@
 //! `hid-playstation` does for Sony's pads.
 
 use super::desc::{Axis, Desc, KEYS, Key};
+use super::ff;
 
 pub const DESKTOP: u16 = 1;
 const SIMULATION: u16 = 2;
@@ -209,7 +210,8 @@ pub fn map(d: &Device) -> (Desc, Vec<(Control, To)>) {
         version: d.version,
         keys: keys.into_iter().map(|k| k.1).collect(),
         axes: axes.into_iter().map(|a| a.0).collect(),
-        rumble: sony.is_some(),
+        ff: if sony.is_some() { ff::MOTORS } else { 0 },
+        effects: if sony.is_some() { ff::MOTOR_EFFECTS } else { 0 },
     };
     (desc, to)
 }
@@ -280,7 +282,7 @@ mod tests {
         assert_eq!((desc.axes[0].fuzz, desc.axes[0].flat), (3, 63));
         assert_eq!((desc.axes[4].min, desc.axes[4].fuzz), (-1, 0));
         assert!(to.iter().any(|t| t.1 == To::Hat(4, 0, 7)));
-        assert!(!desc.rumble);
+        assert_eq!(desc.ff, 0);
         assert_eq!(Desc::from_bytes(&desc.bytes()), Some(desc));
     }
 
@@ -297,7 +299,7 @@ mod tests {
         assert!(to.contains(&(square, To::Key(3))));
         let codes: Vec<u16> = desc.axes.iter().map(|a| a.code).collect();
         assert_eq!(codes, [0, 1, 3, 4, 16, 17]);
-        assert!(desc.rumble);
+        assert_eq!(desc.ff, ff::MOTORS);
     }
 
     #[test]
