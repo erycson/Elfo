@@ -1253,14 +1253,7 @@ impl Socket {
     }
 
     fn name_host(&self) -> Result<Vec<u8>, i64> {
-        let mut h = vec![0u8; 128];
-        let mut n = h.len() as i32;
-        // SAFETY: buffer of `n` bytes.
-        if unsafe { ws::getsockname(self.s(), h.as_mut_ptr().cast(), &mut n) } != 0 {
-            return Err(error());
-        }
-        h.truncate(n as usize);
-        Ok(h)
+        name_of(self.s())
     }
 
     /// SO_ERROR translated (reads and clears).
@@ -1866,6 +1859,31 @@ impl Socket {
         unix_of(&file.and_then(|a| std::fs::read(a).ok()).unwrap_or_default())
     }
 
+    /// A listening SCTP socket whose port is published goes into the list of published ports.
+    fn publish_sctp(&self) -> Result<(), i64> {
+        let real = port_of(&self.name_host()?);
+        let guest = crate::ports::from_real(real, false);
+        let Some(port) = crate::ports::published_sctp(guest) else {
+            return Ok(());
+        };
+        let real = if crate::hostfs::remote() {
+            // As for TCP, what comes from outside the AppContainer needs a socket made there.
+            let mut at = loopback(0);
+            let ip: IpAddr = port.ip.parse().unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+            if !crate::ports::set_address(&mut at, ip) {
+                return Ok(());
+            }
+            self.open_outer(&at)?;
+            let Some(outer) = self.outer() else {
+                return Ok(());
+            };
+            port_of(&name_of(outer)?)
+        } else {
+            real
+        };
+        sctp::publish(self.ino, port.host, real)
+    }
+
     fn listen_unlisted(&self, queue: i32) -> Result<(), i64> {
         if let Some(done) = self.sctp_listen(queue) {
             return done;
@@ -1883,7 +1901,9 @@ impl Socket {
             self.open_outer(&at)?;
         }
         // The AF_UNIX twin is found by the guest port, which TCP may use as well.
-        if self.protocol != sctp::IPPROTO_SCTP {
+        if self.protocol == sctp::IPPROTO_SCTP {
+            self.publish_sctp()?;
+        } else {
             self.listen_beside(queue.max(1));
         }
         self.listening.store(true, Ordering::Relaxed);
@@ -2004,7 +2024,13 @@ impl Socket {
             }
             return Ok(());
         }
-        let (h, route) = self.destination(end)?;
+        let (mut h, route) = self.destination(end)?;
+        // Outside an AppContainer, a published SCTP port of another container is just there.
+        if let Some(real) = self.published_at(end, route)?
+            && !crate::hostfs::remote()
+        {
+            h[2..4].copy_from_slice(&real.to_be_bytes());
+        }
         if let Some(to) = self.machine_at(end, route)? {
             return self.connect_machine(end, &h, &to, route);
         }
@@ -2095,14 +2121,31 @@ impl Socket {
     fn machine_at(&self, end: &[u8], route: Route) -> Result<Option<Vec<u8>>, i64> {
         if !matches!(self.domain, AF_INET | AF_INET6)
             || !matches!(self.kind, SOCK_STREAM | SOCK_DGRAM)
-            || self.protocol == sctp::IPPROTO_SCTP
             || !crate::hostfs::remote()
         {
             return Ok(None);
         }
-        let to = to_host(end, self.domain)?;
+        let mut to = to_host(end, self.domain)?;
+        if self.protocol == sctp::IPPROTO_SCTP {
+            let Some(real) = self.published_at(end, route)? else {
+                return Ok(None);
+            };
+            to[2..4].copy_from_slice(&real.to_be_bytes());
+            return Ok(Some(to));
+        }
         let udp = self.kind == SOCK_DGRAM;
         Ok(crate::ports::to_machine(&to, route, udp).then_some(to))
+    }
+
+    /// Where an SCTP destination that is a published port of the machine is really served.
+    fn published_at(&self, end: &[u8], route: Route) -> Result<Option<u16>, i64> {
+        if self.protocol != sctp::IPPROTO_SCTP {
+            return Ok(None);
+        }
+        let to = to_host(end, self.domain)?;
+        Ok(crate::ports::to_machine(&to, route, false)
+            .then(|| sctp::published(port_of(&to)))
+            .flatten())
     }
 
     fn machine_socket(&self) -> Option<ws::SOCKET> {
@@ -2945,6 +2988,17 @@ impl Socket {
 }
 
 /// Port of a host sockaddr_in.
+fn name_of(s: ws::SOCKET) -> Result<Vec<u8>, i64> {
+    let mut h = vec![0u8; 128];
+    let mut n = h.len() as i32;
+    // SAFETY: buffer of `n` bytes.
+    if unsafe { ws::getsockname(s, h.as_mut_ptr().cast(), &mut n) } != 0 {
+        return Err(error());
+    }
+    h.truncate(n as usize);
+    Ok(h)
+}
+
 fn port_of(h: &[u8]) -> u16 {
     h.get(2..4).map_or(0, |p| u16::from_be_bytes([p[0], p[1]]))
 }

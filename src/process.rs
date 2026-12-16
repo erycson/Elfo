@@ -233,6 +233,9 @@ fn clone_process(
     {
         return -crate::sys::errno::EAGAIN;
     }
+    // Held until the child has its copies of the associations.
+    let hubs = crate::files::sctp_hubs();
+    let held: Vec<_> = hubs.iter().map(|h| h.before_fork()).collect();
     // The child has only this thread: no other can be holding a loader lock.
     threads::for_world();
     // In the AppContainer the child needs its own channel to the file broker.
@@ -300,6 +303,7 @@ fn clone_process(
         }
         // The lock belongs to the parent: there is nothing to release here.
         std::mem::forget(temp_fs);
+        std::mem::forget(held);
         threads::in_child();
         crate::neighbors::in_child();
         crate::gpu::in_child();
@@ -351,7 +355,11 @@ fn clone_process(
         crate::files::fifo::to_child(info.pid as u32);
         crate::files::inotify::to_child(info.pid as u32);
         crate::sysv::to_child(info.pid as u32);
+        for hub in &hubs {
+            hub.to_child(info.process, info.pid as u32);
+        }
     }
+    drop(held);
     drop(temp_fs);
     // A guest thread holds back the next fork by itself; a loader one (health check, `docker
     // exec`) enters its gate before letting it go.

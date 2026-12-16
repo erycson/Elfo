@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define SCTP 132
@@ -187,6 +188,76 @@ static void one_to_many(void) {
     }
 }
 
+static int listening(int port) {
+    int s = socket(AF_INET, SOCK_SEQPACKET, SCTP);
+    check(s >= 0, "socket");
+    struct sockaddr_in a = at("0.0.0.0", port);
+    check(bind(s, (void *)&a, sizeof a) == 0, "bind");
+    check(listen(s, 4) == 0, "listen");
+    return s;
+}
+
+// A client that says hello and reads `answers` replies.
+static void asker(const char *name, int port, int answers) {
+    int c = socket(AF_INET, SOCK_SEQPACKET, SCTP);
+    check(c >= 0, "socket");
+    struct sockaddr_in a = at("127.0.0.1", port), from;
+    put(c, &a, name, 0, 0);
+    char buf[64];
+    while (answers--)
+        get(c, buf, sizeof buf, &from, name);
+    exit(0);
+}
+
+static void end(pid_t child) {
+    int status;
+    check(waitpid(child, &status, 0) == child && status == 0, "child");
+}
+
+// A one-to-many socket shared with forked processes, as it is shared on Linux.
+static void forked(void) {
+    char buf[64];
+    struct sockaddr_in from;
+    // A worker answers, then the parent writes to the association the worker's read made.
+    int s = listening(5002), note[2];
+    check(pipe(note) == 0, "pipe");
+    pid_t worker = fork();
+    if (!worker) {
+        get(s, buf, sizeof buf, &from, "worker");
+        put(s, &from, "from the worker", 0, 0);
+        check(write(note[1], &from, sizeof from) == sizeof from, "note");
+        sleep(1); // shares the socket while the parent writes
+        exit(0);
+    }
+    pid_t client = fork();
+    if (!client) {
+        close(s);
+        asker("first", 5002, 2);
+    }
+    check(read(note[0], &from, sizeof from) == sizeof from, "note");
+    put(s, &from, "from the parent", 0, 0);
+    end(client);
+    end(worker);
+    close(s);
+    // A server that goes on in the child, the parent having closed the socket.
+    s = listening(5003);
+    pid_t server = fork();
+    if (!server) {
+        usleep(100000);
+        client = fork();
+        if (!client) {
+            close(s);
+            asker("second", 5003, 1);
+        }
+        get(s, buf, sizeof buf, &from, "server");
+        put(s, &from, "from the child", 0, 0);
+        end(client);
+        exit(0);
+    }
+    close(s);
+    end(server);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 2 && !strcmp(argv[1], "call")) {
@@ -201,6 +272,8 @@ int main(int argc, char **argv) {
         serve();
     else if (argc > 1 && !strcmp(argv[1], "many"))
         one_to_many();
+    else if (argc > 1 && !strcmp(argv[1], "forked"))
+        forked();
     else
         one_to_one();
     puts("done");

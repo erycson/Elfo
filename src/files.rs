@@ -1839,8 +1839,33 @@ pub fn in_child() {
             Some(Fd::Socket(s)) => Some(s),
             _ => None,
         });
-        adjust(sockets.collect());
+        let sockets: Vec<&Arc<socket::Socket>> = sockets.collect();
+        // One-to-many SCTP sockets have a thread of their own, once however many descriptors.
+        let mut hubs: Vec<*const socket::sctp::Hub> = Vec::new();
+        for hub in sockets.iter().filter_map(|s| s.sctp_hub()) {
+            if !hubs.contains(&Arc::as_ptr(hub)) {
+                hubs.push(Arc::as_ptr(hub));
+                hub.in_child();
+            }
+        }
+        adjust(sockets);
     });
+}
+
+/// The one-to-many SCTP sockets of the descriptor table, which a fork hands to the child.
+pub fn sctp_hubs() -> Vec<Arc<socket::sctp::Hub>> {
+    with(|t| {
+        let mut hubs: Vec<Arc<socket::sctp::Hub>> = Vec::new();
+        for e in t.fds.iter().flatten() {
+            if let Fd::Socket(s) = e
+                && let Some(hub) = s.sctp_hub()
+                && !hubs.iter().any(|h| Arc::ptr_eq(h, hub))
+            {
+                hubs.push(hub.clone());
+            }
+        }
+        hubs
+    })
 }
 
 /// `SCM_RIGHTS`: this thread's next send carries descriptors `fds`.

@@ -17,7 +17,7 @@ The guest sees its own port numbers, and Elfo maps them to host ports.
 
 The guest-to-real table is kept in memory shared by the container's processes. The reverse table is kept by each process.
 
-Port syntax accepts ranges, an address in front (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) and a protocol suffix `tcp`, `udp` or `sctp`. TCP and UDP are separate tables, and the address limits where the host port listens (`host_ip` in the long form). SCTP has ports of its own, apart from TCP's: publishing an `sctp` port lists it in `ps` and `inspect`, and nothing listens on the host for it, since no Windows program can speak SCTP to it. In the long form, `mode`, `name` and `app_protocol` are accepted and ignored. `-P` publishes the image's `EXPOSE` ports and `expose` on free host ports.
+Port syntax accepts ranges, an address in front (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) and a protocol suffix `tcp`, `udp` or `sctp`. TCP and UDP are separate tables, and the address limits where the host port listens (`host_ip` in the long form). SCTP has ports of its own, apart from TCP's: publishing an `sctp` port serves other containers, which reach it through the gateway or the machine's addresses; Windows programs cannot speak SCTP, so no listener is made for them. In the long form, `mode`, `name` and `app_protocol` are accepted and ignored. `-P` publishes the image's `EXPOSE` ports and `expose` on free host ports.
 
 Connecting works after many short connections to one address, as on Linux: Windows picks local ports in order, does not skip one still in `TIME_WAIT`, and runs out after about 16 thousand. In that case Elfo opens a new socket, binds a random port below Windows' range and connects again.
 
@@ -93,6 +93,6 @@ Here `web` resolves `db` to its address on `back` and connects to it; the host r
 
 ## Limits
 
-- SCTP (one-to-one and one-to-many sockets, with message boundaries, streams and payload protocol) works between processes and containers; each end has one address (no multihoming), and a one-to-many socket is not carried over to a forked child.
+- SCTP (one-to-one and one-to-many sockets, with message boundaries, streams and payload protocol, shared with forked processes) works between processes and containers. Each association has one path: there is no multihoming, and `sctp_getpaddrs` and `sctp_getladdrs` are not provided.
 - `macvlan` and `ipvlan` containers are reached only by containers of this computer: putting them on the physical network would need a network adapter driver in Windows.
 - With `network_mode: host`, `netlink` and `/proc/net` show the host's adapters; the socket tables list the sockets of the containers, not those of Windows programs. Socket entries have no `TIME_WAIT` or queue sizes, and `netstat -p` names only the reader's own sockets, since `/proc/<pid>/fd` of other processes is not listed.

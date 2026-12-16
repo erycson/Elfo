@@ -211,6 +211,14 @@ fn network_create_refuses_as_docker_does() {
 
 /// SCTP keeps message boundaries, streams and payload protocols, on one-to-one and one-to-many
 /// sockets, and has ports of its own.
+/// What `sctp forked` says: a one-to-many socket shared with forked processes.
+const FORKED: &str = "worker got 'first' stream=0 ppid=0 eor=1\n\
+     first got 'from the worker' stream=0 ppid=0 eor=1\n\
+     first got 'from the parent' stream=0 ppid=0 eor=1\n\
+     server got 'second' stream=0 ppid=0 eor=1\n\
+     second got 'from the child' stream=0 ppid=0 eor=1\n\
+     done\n";
+
 #[test]
 fn sctp_sockets() {
     let run = |mode: &[&str]| {
@@ -241,6 +249,7 @@ fn sctp_sockets() {
         )
     };
     assert_eq!(run(&["many"]), one("alpha") + &one("beta") + "done\n");
+    assert_eq!(run(&["forked"]), FORKED);
 }
 
 #[test]
@@ -272,6 +281,27 @@ fn sctp_between_containers() {
     );
     assert_eq!(client, "client got 'reply' stream=1 ppid=7 eor=1\ndone\n");
     wait_log(&home, "srv", "server got 'second message' stream=3 ppid=46");
+    // A published port reaches containers of other networks, through the machine.
+    let _published = Cleanup(&home, &["public"]);
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "public",
+            "-p",
+            "5000:5000/sctp",
+            "na",
+            "sctp",
+            "serve",
+        ],
+    );
+    wait_log(&home, "public", "listening");
+    let client = ok(&home, &["run", "--rm", "na", "sctp", "call", "172.17.0.1"]);
+    assert_eq!(client, "client got 'reply' stream=1 ppid=7 eor=1\ndone\n");
+    // Forked processes of a sandboxed container share their sockets too.
+    assert_eq!(ok(&home, &["run", "--rm", "na", "sctp", "forked"]), FORKED);
 }
 
 /// A program of the machine, outside the containers, is reached through the gateway, through

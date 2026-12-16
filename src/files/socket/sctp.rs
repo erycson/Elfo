@@ -2,8 +2,12 @@
 //! its size, stream and payload protocol, so boundaries and `sctp_sndrcvinfo` arrive as sent.
 //!
 //! A one-to-one socket (`SOCK_STREAM`) is one such connection. A one-to-many socket
-//! (`SOCK_SEQPACKET`) keeps a listener and a connection per association; threads copy what each
-//! one receives, with the peer's address, into the connection the guest reads and polls.
+//! (`SOCK_SEQPACKET`) keeps a listener and a connection per association; a thread copies what
+//! they receive, with the peer's address, into the connection the guest reads and polls.
+//!
+//! A forked child shares such a socket. The connections of the associations are listed in
+//! memory that both see, with a handle for each process: whoever makes one gives it to the
+//! others, and each message is read by one of them.
 
 use super::{Address, SOCK_SEQPACKET, SOCK_STREAM, Socket, lock};
 use crate::sys::errno::*;
@@ -11,9 +15,19 @@ use std::cell::Cell;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::io::IntoRawSocket;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Networking::WinSock as ws;
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenThread, PROCESS_DUP_HANDLE,
+    THREAD_QUERY_LIMITED_INFORMATION,
+};
 
 pub const IPPROTO_SCTP: u32 = 132;
 const SOL_SCTP: u32 = 132;
@@ -103,28 +117,356 @@ impl Drop for State {
     fn drop(&mut self) {
         if let Some(h) = self.hub.get() {
             h.closed.store(true, Ordering::Relaxed);
+            if let Some(place) = h.my_place() {
+                h.shared.sharers[place].store(0, Ordering::SeqCst);
+            }
             lock(&h.associations).clear();
         }
     }
 }
 
+/// The published SCTP ports of the running containers: no Windows program speaks SCTP, so
+/// there is no listener for them on the machine, only this list, which a container connecting
+/// to the machine reads to reach the one that serves the port.
+struct Publication {
+    /// The listening socket; the entry ends with it. 0 for a free one.
+    ino: AtomicU64,
+    /// The published port in the low half, the one it really listens on in the high half.
+    ports: AtomicU32,
+}
+
+const PUBLICATIONS: usize = 1024;
+
+fn publications() -> Option<&'static [Publication]> {
+    static VIEW: OnceLock<usize> = OnceLock::new();
+    let view = *VIEW.get_or_init(|| {
+        let name: Vec<u16> = "Local\\elfo-sctp-published\0".encode_utf16().collect();
+        let size = (PUBLICATIONS * std::mem::size_of::<Publication>()) as u32;
+        // SAFETY: a named section of that size; its handle keeps the name while this process
+        // runs, and the view lasts as long.
+        unsafe {
+            let h = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                size,
+                name.as_ptr(),
+            );
+            if h.is_null() {
+                return 0;
+            }
+            MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value as usize
+        }
+    });
+    // SAFETY: the view holds that many entries of atomics.
+    (view != 0)
+        .then(|| unsafe { std::slice::from_raw_parts(view as *const Publication, PUBLICATIONS) })
+}
+
+/// The port where published port `port` is really served.
+pub(super) fn published(port: u16) -> Option<u16> {
+    publications()?.iter().find_map(|p| {
+        let ino = p.ino.load(Ordering::SeqCst);
+        let ports = p.ports.load(Ordering::SeqCst);
+        (ino != 0 && ports as u16 == port && super::table::alive(ino))
+            .then_some((ports >> 16) as u16)
+    })
+}
+
+/// Lists the socket `ino` as the server of published port `port`, unless another one is.
+pub(super) fn publish(ino: u64, port: u16, real: u16) -> Result<(), i64> {
+    let Some(all) = publications() else {
+        return Ok(());
+    };
+    if published(port).is_some() {
+        return Err(-EADDRINUSE);
+    }
+    for p in all {
+        let old = p.ino.load(Ordering::SeqCst);
+        if (old == 0 || !super::table::alive(old))
+            && p.ino
+                .compare_exchange(old, ino, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            p.ports
+                .store(u32::from(real) << 16 | u32::from(port), Ordering::SeqCst);
+            return Ok(());
+        }
+    }
+    Err(-ENOBUFS)
+}
+
+/// Processes that may share a one-to-many socket, and its associations.
+const SHARERS: usize = 16;
+const ASSOCIATIONS: usize = 1024;
+
+/// A lock in shared memory: the thread that holds it, 0 for none.
+struct Spin(AtomicU32);
+
+struct Held<'a>(&'a Spin);
+
+impl Spin {
+    fn lock(&self) -> Held<'_> {
+        // SAFETY: no preconditions.
+        let me = unsafe { GetCurrentThreadId() };
+        let mut tries = 0u32;
+        while let Err(owner) = self
+            .0
+            .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+        {
+            tries += 1;
+            // A process that was killed leaves its locks taken.
+            if tries.is_multiple_of(1000) && !alive(owner) {
+                let _ = self
+                    .0
+                    .compare_exchange(owner, 0, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(tries > 100)));
+        }
+        Held(self)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.0.store(0, Ordering::Release);
+    }
+}
+
+fn alive(thread: u32) -> bool {
+    // SAFETY: the handle is closed here.
+    unsafe {
+        let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, thread);
+        !h.is_null() && CloseHandle(h) != 0
+    }
+}
+
+#[repr(C)]
+struct Record {
+    /// The association's number, 0 for a free record.
+    id: AtomicU32,
+    reading: Spin,
+    writing: Spin,
+    length: AtomicU32,
+    peer: [AtomicU8; 28],
+    /// The socket, as each sharer knows it.
+    handles: [AtomicU64; SHARERS],
+}
+
+#[repr(C)]
+struct Shared {
+    /// Guards the records and the sharers.
+    table: Spin,
+    /// Guards a message being written to the connection the guest reads.
+    inbox: Spin,
+    listening: AtomicBool,
+    /// `sctp_association_event`.
+    notify: AtomicBool,
+    next: AtomicU32,
+    sharers: [AtomicU32; SHARERS],
+    records: [Record; ASSOCIATIONS],
+}
+
+/// Memory for `Shared`, which a fork keeps sharing.
+fn share() -> Result<&'static Shared, i64> {
+    let size = std::mem::size_of::<Shared>() as u32;
+    // SAFETY: an anonymous section of that size, viewed until the process ends.
+    unsafe {
+        let h = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            size,
+            std::ptr::null(),
+        );
+        if h.is_null() {
+            return Err(-ENOBUFS);
+        }
+        let view = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        CloseHandle(h);
+        // All zeros is an empty `Shared`.
+        view.Value.cast::<Shared>().as_ref().ok_or(-ENOBUFS)
+    }
+}
+
+/// A copy of the socket `h` for the process `to`.
+fn give(h: ws::SOCKET, to: HANDLE) -> Option<u64> {
+    let mut new: HANDLE = std::ptr::null_mut();
+    // SAFETY: a socket of this process and a process opened for this.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            h as HANDLE,
+            to,
+            &mut new,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    (ok != 0).then_some(new as u64)
+}
+
 struct Association {
     socket: Socket,
     id: u32,
+    record: usize,
     peer: Address,
-    writing: Mutex<()>,
 }
 
-struct Hub {
+pub struct Hub {
     listener: Socket,
-    inbox: Mutex<TcpStream>,
+    /// The end this process writes the guest's messages to.
+    inbox: TcpStream,
+    shared: &'static Shared,
+    /// This process's associations.
     associations: Mutex<Vec<Arc<Association>>>,
     /// `connect` on the one-to-many socket: where messages without an address go.
     connected: Mutex<Option<Address>>,
-    next: AtomicU32,
-    /// `sctp_association_event`.
-    notify: AtomicBool,
     closed: AtomicBool,
+}
+
+impl Hub {
+    fn my_place(&self) -> Option<usize> {
+        let me = std::process::id();
+        self.shared
+            .sharers
+            .iter()
+            .position(|s| s.load(Ordering::SeqCst) == me)
+    }
+
+    /// Takes the associations that other processes made.
+    fn adopt(&self) {
+        let Some(me) = self.my_place() else { return };
+        let _table = self.shared.table.lock();
+        let mut mine = lock(&self.associations);
+        mine.retain(|a| self.shared.records[a.record].id.load(Ordering::SeqCst) == a.id);
+        for (i, r) in self.shared.records.iter().enumerate() {
+            let id = r.id.load(Ordering::SeqCst);
+            let handle = r.handles[me].load(Ordering::SeqCst);
+            if id == 0 || handle == 0 || mine.iter().any(|a| a.id == id) {
+                continue;
+            }
+            let length = (r.length.load(Ordering::SeqCst) as usize).min(r.peer.len());
+            mine.push(Arc::new(Association {
+                socket: Socket::from(
+                    handle as ws::SOCKET,
+                    self.listener.domain,
+                    SOCK_STREAM,
+                    IPPROTO_SCTP,
+                ),
+                id,
+                record: i,
+                peer: r.peer[..length]
+                    .iter()
+                    .map(|b| b.load(Ordering::SeqCst))
+                    .collect(),
+            }));
+        }
+    }
+
+    /// Lists a new association and gives its socket to the other processes.
+    fn record(&self, socket: Socket, peer: Address) -> Result<Arc<Association>, i64> {
+        let me = self.my_place().ok_or(-ENOBUFS)?;
+        let table = self.shared.table.lock();
+        let (i, r) = self
+            .shared
+            .records
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.id.load(Ordering::SeqCst) == 0)
+            .ok_or(-ENOBUFS)?;
+        let id = self.shared.next.fetch_add(1, Ordering::SeqCst) + 1;
+        r.length
+            .store(peer.len().min(r.peer.len()) as u32, Ordering::SeqCst);
+        for (to, &b) in r.peer.iter().zip(&peer) {
+            to.store(b, Ordering::SeqCst);
+        }
+        for (place, sharer) in self.shared.sharers.iter().enumerate() {
+            let pid = sharer.load(Ordering::SeqCst);
+            let handle = if place == me {
+                Some(socket.s() as u64)
+            } else if pid == 0 {
+                None
+            } else {
+                // SAFETY: the handle is closed here.
+                unsafe {
+                    let p = OpenProcess(PROCESS_DUP_HANDLE, 0, pid);
+                    let h = (!p.is_null()).then(|| give(socket.s(), p)).flatten();
+                    if p.is_null() {
+                        // It ended.
+                        sharer.store(0, Ordering::SeqCst);
+                    } else {
+                        CloseHandle(p);
+                    }
+                    h
+                }
+            };
+            r.handles[place].store(handle.unwrap_or(0), Ordering::SeqCst);
+        }
+        let association = Arc::new(Association {
+            socket,
+            id,
+            record: i,
+            peer,
+        });
+        r.id.store(id, Ordering::SeqCst);
+        lock(&self.associations).push(association.clone());
+        drop(table);
+        notify(self, &association, COMM_UP);
+        Ok(association)
+    }
+
+    /// Ends an association for every process; false if another one already did.
+    fn forget(&self, a: &Association) -> bool {
+        let _table = self.shared.table.lock();
+        let first = self.shared.records[a.record]
+            .id
+            .compare_exchange(a.id, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        lock(&self.associations).retain(|x| x.id != a.id);
+        first
+    }
+
+    /// Holds the table so that a fork sees it whole.
+    pub fn before_fork(&self) -> impl Drop + '_ {
+        self.shared.table.lock()
+    }
+
+    /// Gives the child `process` its own copy of every association.
+    pub fn to_child(&self, process: HANDLE, pid: u32) {
+        let Some(place) = self.shared.sharers.iter().position(|s| {
+            s.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        }) else {
+            return;
+        };
+        for a in lock(&self.associations).iter() {
+            let r = &self.shared.records[a.record];
+            if r.id.load(Ordering::SeqCst) == a.id {
+                let h = give(a.socket.s(), process).unwrap_or(0);
+                r.handles[place].store(h, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// In the forked child: the thread is gone, and the sockets are the copies given to it.
+    pub fn in_child(self: &Arc<Hub>) {
+        // SAFETY: the child has one thread; a lock the parent's thread held is abandoned.
+        unsafe {
+            if self.associations.try_lock().is_err() {
+                std::ptr::write(
+                    (&raw const self.associations).cast_mut(),
+                    Mutex::new(Vec::new()),
+                );
+            }
+        }
+        lock(&self.associations).clear();
+        let hub = self.clone();
+        std::thread::spawn(move || pump(&hub));
+    }
 }
 
 /// The part of a `sockaddr` that names a peer: port and address.
@@ -171,16 +513,23 @@ impl Socket {
             SOCK_SEQPACKET,
             IPPROTO_SCTP,
         );
-        let _ = me.sctp.hub.set(Arc::new(Hub {
+        let shared = share()?;
+        shared.sharers[0].store(std::process::id(), Ordering::SeqCst);
+        let hub = Arc::new(Hub {
             listener,
-            inbox: Mutex::new(write),
+            inbox: write,
+            shared,
             associations: Mutex::new(Vec::new()),
             connected: Mutex::new(None),
-            next: AtomicU32::new(1),
-            notify: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-        }));
+        });
+        let _ = me.sctp.hub.set(hub.clone());
+        std::thread::spawn(move || pump(&hub));
         Ok(me)
+    }
+
+    pub fn sctp_hub(&self) -> Option<&Arc<Hub>> {
+        self.sctp.hub.get()
     }
 
     /// A message is waiting to be read further: the socket is readable.
@@ -197,7 +546,7 @@ impl Socket {
         let hub = self.sctp.hub.get()?.clone();
         Some(hub.listener.listen(queue).map(|()| {
             hub.listener.without_wait.store(true, Ordering::Relaxed);
-            std::thread::spawn(move || accept(&hub));
+            hub.shared.listening.store(true, Ordering::SeqCst);
         }))
     }
 
@@ -247,6 +596,7 @@ impl Socket {
             self.write_whole(&message[first..])?;
             return Ok(data.len());
         };
+        hub.adopt();
         let association = match destination {
             Some(end) => associate(hub, end)?,
             None => {
@@ -263,7 +613,7 @@ impl Socket {
                 }
             }
         };
-        let _writing = lock(&association.writing);
+        let _writing = hub.shared.records[association.record].writing.lock();
         if info.flags & (EOF | ABORT) != 0 {
             association.socket.shutdown(1)?;
             return Ok(data.len());
@@ -410,7 +760,7 @@ impl Socket {
             EVENTS => {
                 if let Some(h) = self.sctp.hub.get() {
                     let on = value.get(1).is_some_and(|&b| b != 0);
-                    h.notify.store(on, Ordering::Relaxed);
+                    h.shared.notify.store(on, Ordering::Relaxed);
                 }
             }
             _ => {}
@@ -428,7 +778,7 @@ impl Socket {
 }
 
 /// The association with the peer at `end`, made now if there is none.
-fn associate(hub: &Arc<Hub>, end: &[u8]) -> Result<Arc<Association>, i64> {
+fn associate(hub: &Hub, end: &[u8]) -> Result<Arc<Association>, i64> {
     let wanted = named(end);
     if let Some(a) = lock(&hub.associations)
         .iter()
@@ -438,22 +788,7 @@ fn associate(hub: &Arc<Hub>, end: &[u8]) -> Result<Arc<Association>, i64> {
     }
     let socket = Socket::new(hub.listener.domain, SOCK_STREAM, IPPROTO_SCTP)?;
     socket.connect(end)?;
-    Ok(start(hub, socket, end.to_vec()))
-}
-
-/// Records the association and starts the thread that reads it.
-fn start(hub: &Arc<Hub>, socket: Socket, peer: Address) -> Arc<Association> {
-    let association = Arc::new(Association {
-        socket,
-        id: hub.next.fetch_add(1, Ordering::Relaxed),
-        peer,
-        writing: Mutex::new(()),
-    });
-    lock(&hub.associations).push(association.clone());
-    notify(hub, &association, COMM_UP);
-    let (hub, a) = (hub.clone(), association.clone());
-    std::thread::spawn(move || read(&hub, &a));
-    association
+    hub.record(socket, end.to_vec())
 }
 
 /// Puts a message of an association in the connection the guest reads.
@@ -464,12 +799,23 @@ fn deliver(hub: &Hub, a: &Association, stream: u16, flags: u16, ppid: u32, data:
     inside.extend_from_slice(data);
     let mut message = header(inside.len(), stream, flags, ppid);
     message.extend_from_slice(&inside);
-    let _ = lock(&hub.inbox).write_all(&message);
+    let _writing = hub.shared.inbox.lock();
+    let mut done = 0;
+    while done < message.len() && !hub.closed.load(Ordering::Relaxed) {
+        // The other processes leave the socket non-blocking.
+        match (&hub.inbox).write(&message[done..]) {
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 /// `struct sctp_assoc_change`.
 fn notify(hub: &Hub, a: &Association, state: u16) {
-    if !hub.notify.load(Ordering::Relaxed) {
+    if !hub.shared.notify.load(Ordering::Relaxed) {
         return;
     }
     let mut n = ASSOC_CHANGE.to_le_bytes().to_vec();
@@ -482,30 +828,69 @@ fn notify(hub: &Hub, a: &Association, state: u16) {
     deliver(hub, a, 0, NOTIFICATION, 0, &n);
 }
 
-fn read(hub: &Arc<Hub>, a: &Association) {
-    while !hub.closed.load(Ordering::Relaxed) {
-        if a.socket.probe(ws::POLLRDNORM, 50) == 0 {
-            continue;
-        }
-        match a.socket.read_message(0) {
-            Ok(Some(m)) => deliver(hub, a, m.stream, m.flags, m.ppid, &m.data),
-            Err(e) if e == -EAGAIN => {}
-            _ => {
+/// One message of `a`, unless another process has taken it.
+fn read(hub: &Hub, a: &Association) {
+    let _reading = hub.shared.records[a.record].reading.lock();
+    if hub.shared.records[a.record].id.load(Ordering::SeqCst) != a.id
+        || a.socket.probe(ws::POLLRDNORM, 0) == 0
+    {
+        return;
+    }
+    match a.socket.read_message(0) {
+        Ok(Some(m)) => deliver(hub, a, m.stream, m.flags, m.ppid, &m.data),
+        Err(e) if e == -EAGAIN => {}
+        _ => {
+            if hub.forget(a) {
                 notify(hub, a, SHUTDOWN_COMP);
-                break;
             }
         }
     }
-    lock(&hub.associations).retain(|x| x.id != a.id);
 }
 
-fn accept(hub: &Arc<Hub>) {
+fn accept(hub: &Hub) {
+    if !hub.shared.listening.load(Ordering::SeqCst) || hub.listener.probe(ws::POLLRDNORM, 0) == 0 {
+        return;
+    }
+    if let Ok((socket, peer)) = hub.listener.accept() {
+        let _ = hub.record(socket, peer);
+    }
+}
+
+/// Accepts and reads for this process while its socket is open.
+fn pump(hub: &Arc<Hub>) {
     while !hub.closed.load(Ordering::Relaxed) {
-        if hub.listener.probe(ws::POLLRDNORM, 50) == 0 {
+        hub.adopt();
+        let associations = lock(&hub.associations).clone();
+        let mut watched: Vec<ws::WSAPOLLFD> = associations
+            .iter()
+            .map(|a| a.socket.s())
+            .chain(
+                hub.shared
+                    .listening
+                    .load(Ordering::SeqCst)
+                    .then(|| hub.listener.s()),
+            )
+            .map(|fd| ws::WSAPOLLFD {
+                fd,
+                events: ws::POLLRDNORM,
+                revents: 0,
+            })
+            .collect();
+        if watched.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
             continue;
         }
-        if let Ok((socket, peer)) = hub.listener.accept() {
-            start(hub, socket, peer);
+        // SAFETY: the array and its length.
+        let ready = unsafe { ws::WSAPoll(watched.as_mut_ptr(), watched.len() as u32, 20) };
+        // Closed while waiting: what has arrived is for who still has the socket.
+        if ready <= 0 || hub.closed.load(Ordering::Relaxed) {
+            continue;
         }
+        for (a, w) in associations.iter().zip(&watched) {
+            if w.revents != 0 {
+                read(hub, a);
+            }
+        }
+        accept(hub);
     }
 }

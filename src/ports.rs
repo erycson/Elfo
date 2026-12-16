@@ -23,8 +23,8 @@ pub struct Port {
     pub host: u16,
     pub guest: u16,
     pub udp: bool,
-    /// Listed only: no Windows program can speak SCTP to the host, so nothing listens there
-    /// for it, and TCP's port of the same number stays free.
+    /// No Windows program speaks SCTP, so nothing listens on the host for it and TCP's port of
+    /// the same number stays free: other containers find it (`files::socket::sctp`).
     pub sctp: bool,
     /// Host address it is bound to; empty is every address.
     pub ip: String,
@@ -546,7 +546,7 @@ pub fn seen(h: &[u8], local: u16, udp: bool) -> Option<(IpAddr, u16, Option<IpAd
                 .lock()
                 .expect("ports")
                 .iter()
-                .any(|p| p.guest == local && p.udp == udp && !p.sctp);
+                .any(|p| p.guest == local && p.udp == udp && p.sctp == sctp());
             let nics = nics();
             let gateway = match ip {
                 IpAddr::V4(_) => nics.iter().find_map(|n| n.gw4.map(IpAddr::V4)),
@@ -733,6 +733,16 @@ pub fn outside_port(guest: u16, udp: bool) -> Option<u16> {
         return Some(guest);
     }
     published(guest, udp).map(|p| p.host)
+}
+
+/// The publication of SCTP guest port `guest`.
+pub fn published_sctp(guest: u16) -> Option<Port> {
+    PUBLISHED
+        .lock()
+        .expect("ports")
+        .iter()
+        .find(|p| p.guest == guest && p.sctp)
+        .cloned()
 }
 
 /// The publication of TCP or UDP guest port `guest`.

@@ -1498,10 +1498,12 @@ impl Broker {
                     return Err(io::Error::from_raw_os_error(ERROR_INVALID));
                 }
                 let port = u16::from_be_bytes([at[2], at[3]]);
-                if self
-                    .ports
-                    .as_ref()
-                    .is_some_and(|p| !p.contains(&(port, udp)))
+                // Port 0 is a port of its choosing: what a published SCTP port listens on.
+                if port != 0
+                    && self
+                        .ports
+                        .as_ref()
+                        .is_some_and(|p| !p.contains(&(port, udp)))
                 {
                     return Err(denied());
                 }

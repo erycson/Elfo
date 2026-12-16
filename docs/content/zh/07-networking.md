@@ -17,7 +17,7 @@ guest 看到的是它自己的端口号，Elfo 会把它们映射到主机端口
 
 guest 到真实端口的映射表保存在容器各进程共享的内存中。反向映射表由每个进程各自保存。
 
-端口语法接受范围、前置的地址（`ip:host:guest`、`[::1]:host:guest`、`ip::guest`）以及协议后缀 `tcp`、`udp` 或 `sctp`。TCP 和 UDP 是两张独立的表，地址限定主机端口监听的位置（长格式中为 `host_ip`）。SCTP 拥有独立于 TCP 的端口：发布 `sctp` 端口会在 `ps` 和 `inspect` 中列出它，但主机上没有任何程序为其监听，因为 Windows 程序无法使用 SCTP。长格式中的 `mode`、`name` 和 `app_protocol` 会被接受并忽略。`-P` 将镜像的 `EXPOSE` 端口和 `expose` 发布到主机的空闲端口。
+端口语法接受范围、前置的地址（`ip:host:guest`、`[::1]:host:guest`、`ip::guest`）以及协议后缀 `tcp`、`udp` 或 `sctp`。TCP 和 UDP 是两张独立的表，地址限定主机端口监听的位置（长格式中为 `host_ip`）。SCTP 拥有独立于 TCP 的端口：发布 `sctp` 端口后，其他容器可经由网关或本机地址访问它；Windows 程序无法使用 SCTP，因此不会为它们创建监听。长格式中的 `mode`、`name` 和 `app_protocol` 会被接受并忽略。`-P` 将镜像的 `EXPOSE` 端口和 `expose` 发布到主机的空闲端口。
 
 对同一地址进行大量短连接之后，连接仍然可用，与 Linux 一致：Windows 按顺序分配本地端口，不会跳过仍处于 `TIME_WAIT` 的端口，并且大约 1.6 万个之后就会用尽。这种情况下，Elfo 会新建一个套接字，绑定到 Windows 端口范围以下的随机端口，然后重新连接。
 
@@ -93,6 +93,6 @@ networks:
 
 ## 限制
 
-- SCTP（一对一和一对多套接字，保留消息边界、流和载荷协议）可在进程和容器之间使用；每端只有一个地址（不支持多宿主），一对多套接字不会传给 fork 出的子进程。
+- SCTP（一对一和一对多套接字，保留消息边界、流和载荷协议，可与 fork 出的进程共享）可在进程和容器之间使用。每个关联只有一条路径：不支持多宿主，也没有 `sctp_getpaddrs` 和 `sctp_getladdrs`。
 - `macvlan` 和 `ipvlan` 容器只能被本机的容器访问：要让它们出现在物理网络上，需要在 Windows 中安装网络适配器驱动。
 - 使用 `network_mode: host` 时，`netlink` 和 `/proc/net` 显示宿主机的适配器；套接字表列出容器的套接字，不含 Windows 程序的套接字。条目没有 `TIME_WAIT` 和队列大小，且 `netstat -p` 只能显示读取者自己的套接字，因为其他进程的 `/proc/<pid>/fd` 不会列出。

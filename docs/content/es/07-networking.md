@@ -17,7 +17,7 @@ El invitado ve sus propios números de puerto, y Elfo los asigna a puertos del h
 
 La tabla de puerto del invitado a puerto real está en la memoria compartida por los procesos del contenedor. La tabla inversa la guarda cada proceso.
 
-La sintaxis de puertos admite rangos, una dirección al frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) y un sufijo de protocolo `tcp`, `udp` o `sctp`. TCP y UDP son tablas separadas, y la dirección limita dónde escucha el puerto del host (`host_ip` en la forma larga). SCTP tiene puertos propios, aparte de los de TCP: publicar un puerto `sctp` lo lista en `ps` e `inspect`, y nada escucha en el host por él, ya que ningún programa de Windows habla SCTP. En la forma larga, `mode`, `name` y `app_protocol` se aceptan y se ignoran. `-P` publica los puertos `EXPOSE` de la imagen y los de `expose` en puertos libres del host.
+La sintaxis de puertos admite rangos, una dirección al frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) y un sufijo de protocolo `tcp`, `udp` o `sctp`. TCP y UDP son tablas separadas, y la dirección limita dónde escucha el puerto del host (`host_ip` en la forma larga). SCTP tiene puertos propios, aparte de los de TCP: publicar un puerto `sctp` atiende a otros contenedores, que lo alcanzan por la puerta de enlace o las direcciones de la máquina; los programas de Windows no hablan SCTP, así que no se crea nada para ellos. En la forma larga, `mode`, `name` y `app_protocol` se aceptan y se ignoran. `-P` publica los puertos `EXPOSE` de la imagen y los de `expose` en puertos libres del host.
 
 Conectar sigue funcionando tras muchas conexiones cortas a la misma dirección, como en Linux: Windows elige los puertos locales en orden, no salta uno que sigue en `TIME_WAIT` y se queda sin puertos tras unos 16 mil. En ese caso Elfo abre un socket nuevo, lo enlaza a un puerto aleatorio por debajo del rango de Windows y vuelve a conectar.
 
@@ -93,6 +93,6 @@ Aquí `web` resuelve `db` a su dirección en `back` y se conecta; el host llega 
 
 ## Límites
 
-- SCTP (sockets uno a uno y uno a muchos, con límites de mensaje, flujos y protocolo de carga) funciona entre procesos y contenedores; hay una dirección por extremo (sin multihoming), y un socket uno a muchos no pasa a un hijo de fork.
+- SCTP (sockets uno a uno y uno a muchos, con límites de mensaje, flujos y protocolo de carga, compartidos con los procesos creados por fork) funciona entre procesos y contenedores. Cada asociación tiene un solo camino: no hay multihoming, y no existen `sctp_getpaddrs` ni `sctp_getladdrs`.
 - A los contenedores `macvlan` e `ipvlan` solo llegan los contenedores de este equipo: ponerlos en la red física necesitaría un controlador de adaptador de red en Windows.
 - Con `network_mode: host`, `netlink` y `/proc/net` muestran los adaptadores del host; las tablas de sockets listan los sockets de los contenedores, no los de los programas de Windows. Las entradas no tienen `TIME_WAIT` ni tamaño de colas, y `netstat -p` solo nombra los sockets de quien lee, porque no se listan los `/proc/<pid>/fd` de otros procesos.

@@ -109,7 +109,7 @@ pub fn release(handle: usize) {
     }
 }
 
-fn alive(ino: u64) -> bool {
+pub(super) fn alive(ino: u64) -> bool {
     // SAFETY: a zero-terminated name; the handle is closed right away.
     unsafe {
         let h = OpenEventW(SYNCHRONIZE, 0, event_name(ino).as_ptr());
