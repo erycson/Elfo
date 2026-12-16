@@ -143,7 +143,7 @@ elfo run --gui my-desktop
 
 ## 显卡
 
-使用 `--gpus all`(Compose 中为 `gpus` 或设备预留)、`--device /dev/dri` 或 `-v /dev/dri:/dev/dri` 时，容器使用 Windows 的显卡。除显卡自身的驱动外，Windows 上无需安装任何东西。
+使用 `--gpus all`(Compose 中为 `gpus` 或设备预留)、`--device /dev/dri`、`-v /dev/dri:/dev/dri` 或 `--privileged` 时，容器使用 Windows 的显卡。除显卡自身的驱动外，Windows 上无需安装任何东西。
 
 ```powershell
 elfo run --gui --gpus all my-image vkcube

@@ -143,7 +143,7 @@ elfo run --gui meu-desktop
 
 ## Placa de vídeo
 
-Com `--gpus all` (no Compose, `gpus` ou uma reserva de dispositivo), `--device /dev/dri` ou `-v /dev/dri:/dev/dri`, o contêiner usa a placa de vídeo do Windows. Não há nada a instalar no Windows além do driver da própria placa.
+Com `--gpus all` (no Compose, `gpus` ou uma reserva de dispositivo), `--device /dev/dri`, `-v /dev/dri:/dev/dri` ou `--privileged`, o contêiner usa a placa de vídeo do Windows. Não há nada a instalar no Windows além do driver da própria placa.
 
 ```powershell
 elfo run --gui --gpus all my-image vkcube

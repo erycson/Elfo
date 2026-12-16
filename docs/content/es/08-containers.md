@@ -143,7 +143,7 @@ elfo run --gui mi-escritorio
 
 ## Tarjeta gráfica
 
-Con `--gpus all` (en Compose, `gpus` o una reserva de dispositivo), `--device /dev/dri` o `-v /dev/dri:/dev/dri`, el contenedor usa la tarjeta gráfica de Windows. No hay que instalar nada en Windows aparte del controlador de la propia tarjeta.
+Con `--gpus all` (en Compose, `gpus` o una reserva de dispositivo), `--device /dev/dri`, `-v /dev/dri:/dev/dri` o `--privileged`, el contenedor usa la tarjeta gráfica de Windows. No hay que instalar nada en Windows aparte del controlador de la propia tarjeta.
 
 ```powershell
 elfo run --gui --gpus all my-image vkcube

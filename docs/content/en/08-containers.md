@@ -143,7 +143,7 @@ elfo run --gui my-desktop
 
 ## Graphics card
 
-With `--gpus all` (in Compose, `gpus` or a device reservation), `--device /dev/dri` or `-v /dev/dri:/dev/dri`, the container uses the graphics card of Windows. There is nothing to install on Windows beyond the card's own driver.
+With `--gpus all` (in Compose, `gpus` or a device reservation), `--device /dev/dri`, `-v /dev/dri:/dev/dri` or `--privileged`, the container uses the graphics card of Windows. There is nothing to install on Windows beyond the card's own driver.
 
 ```powershell
 elfo run --gui --gpus all my-image vkcube
