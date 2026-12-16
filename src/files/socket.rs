@@ -796,11 +796,57 @@ fn key(name: &[u8], create: bool) -> Result<u64, i64> {
     if s.mode & super::S_IFMT != S_IFSOCK {
         return Err(-ECONNREFUSED);
     }
-    Ok(summary(&[
-        root.as_bytes(),
-        &s.dev.to_le_bytes(),
-        &s.ino.to_le_bytes(),
-    ]))
+    Ok(node_key(&root, s.dev, s.ino))
+}
+
+/// A file on disk is the same node whoever names it (its number is the file's on the disk), so
+/// containers that share a volume reach each other's sockets; one in RAM belongs to its root.
+fn node_key(root: &str, dev: u64, ino: u64) -> u64 {
+    let (root, dev) = if dev <= 1 { ("", 1) } else { (root, dev) };
+    summary(&[root.as_bytes(), &dev.to_le_bytes(), &ino.to_le_bytes()])
+}
+
+/// Where the address of a socket that a container bound at the machine's file `node` is kept.
+fn host_address(prefix: char, node: &std::path::Path) -> std::io::Result<PathBuf> {
+    let k = node_key("", 1, super::disk::stat(node)?.ino);
+    let name = format!("{prefix}{k:016x}");
+    // The containers' TEMP is their AppContainer's, not this process's.
+    let theirs = crate::sandbox::guest_temp().map(|t| t.join("elfo-unix").join(&name));
+    match theirs {
+        Some(file) if file.exists() => Ok(file),
+        _ => Ok(folder().join(name)),
+    }
+}
+
+/// Connects, from outside the containers, to the stream socket one of them bound at `node`,
+/// a file in a folder or volume it shares.
+pub fn connect_host_unix(node: &std::path::Path) -> std::io::Result<std::net::TcpStream> {
+    use std::os::windows::io::FromRawSocket;
+    let file = host_address('s', node)?;
+    let to = unix_host(&file).map_err(|_| std::io::Error::other("path too long"))?;
+    start();
+    // SAFETY: creates a socket.
+    let s = unsafe { ws::socket(i32::from(ws::AF_UNIX), ws::SOCK_STREAM, 0) };
+    if s == ws::INVALID_SOCKET {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a socket of ours; the stream closes it. It only reads, writes and sets options.
+    let stream = unsafe { std::net::TcpStream::from_raw_socket(s as u64) };
+    // SAFETY: a `sockaddr_un` of the size given.
+    if unsafe { ws::connect(s, to.as_ptr().cast(), to.len() as i32) } != 0 {
+        // Nobody listens there.
+        return Err(std::io::ErrorKind::ConnectionRefused.into());
+    }
+    Ok(stream)
+}
+
+/// The loopback port that stands for the datagram socket a container bound at `node`.
+pub fn host_unix_datagram(node: &std::path::Path) -> std::io::Result<u16> {
+    std::fs::read_to_string(host_address('o', node)?)
+        .or_else(|_| std::fs::read_to_string(host_address('d', node)?))
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .ok_or_else(|| std::io::ErrorKind::ConnectionRefused.into())
 }
 
 fn unix_of(name: &[u8]) -> Address {
@@ -1655,6 +1701,21 @@ impl Socket {
             let h = self.name_host()?;
             let port = u16::from_be_bytes([h[2], h[3]]);
             std::fs::write(&file, port.to_string()).map_err(|_| -EIO)?;
+            // What the machine sends to an AppContainer's loopback is dropped: a socket in a
+            // volume, which the machine may write to, gets a second one outside.
+            let outside = base.join(format!("o{k:016x}"));
+            let _ = std::fs::remove_file(&outside);
+            let path = String::from_utf8_lossy(&name);
+            if crate::hostfs::remote()
+                && name[0] != 0
+                && super::in_volume(path.trim_end_matches('\0'))
+            {
+                self.open_outer(&loopback(0))?;
+                if let Some(o) = self.outer() {
+                    let port = port_of(&name_of(o)?);
+                    std::fs::write(&outside, port.to_string()).map_err(|_| -EIO)?;
+                }
+            }
             std::fs::write(base.join(format!("p{port}.name")), &name).map_err(|_| -EIO)?;
             self.register_port();
         } else {

@@ -49,9 +49,10 @@ fn image(home: &Path, name: &str) -> bool {
     }
     let ctx = folder(&format!("ctx-{name}"));
     std::fs::copy(busybox, ctx.join("busybox")).expect("copy");
+    std::fs::copy(fixture("musl/netaddr"), ctx.join("netaddr")).expect("copy");
     std::fs::write(
         ctx.join("Dockerfile"),
-        "FROM scratch\nCOPY busybox /bin/busybox\n\
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY netaddr /bin/netaddr\n\
          RUN [\"/bin/busybox\",\"--install\",\"-s\",\"/bin\"]\n",
     )
     .expect("write");
@@ -415,6 +416,144 @@ fn awslogs_joins_multiline_events() {
         "\"message\":\"2024-01-31 first\\n  more\"",
         "\"message\":\"2024-02-01 second\"",
     ] {
+        assert!(requests.contains(part), "{part} not in {requests}");
+    }
+}
+
+#[test]
+fn log_drivers_reach_unix_sockets_of_containers() {
+    let home = folder("home-logunix");
+    if !image(&home, "logunix") {
+        return;
+    }
+    let shared = folder("shared-sockets");
+    let volume = format!("{}:/s", shared.to_str().expect("utf8"));
+    let socket = shared
+        .join("a.sock")
+        .to_str()
+        .expect("utf8")
+        .replace('\\', "/");
+    for (kind, driver, scheme) in [
+        ("stream", "fluentd", "unix"),
+        ("stream", "syslog", "unix"),
+        ("dgram", "syslog", "unixgram"),
+    ] {
+        let _ = std::fs::remove_file(shared.join("a.sock"));
+        let collector = [
+            "run",
+            "-d",
+            "--name",
+            "collector",
+            "-v",
+            &volume,
+            "bb",
+            "netaddr",
+            "collect",
+            kind,
+            "/s/a.sock",
+        ];
+        ok(&home, &collector);
+        let logged = |what: &str| {
+            let start = std::time::Instant::now();
+            loop {
+                let log = ok(&home, &["logs", "collector"]);
+                if log.contains(what) || start.elapsed().as_secs() > 20 {
+                    assert!(log.contains(what), "{driver} {kind}: {log}");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        };
+        logged("listening");
+        // Another container that shares the volume reaches the socket too.
+        if kind == "stream" {
+            let other = [
+                "-v",
+                &volume,
+                "bb",
+                "netaddr",
+                "say",
+                "/s/a.sock",
+                "from-another",
+            ];
+            ok(&home, &[&["run", "--rm"], &other[..]].concat());
+            logged("from-another");
+        }
+        let address = format!("{driver}-address={scheme}:///{socket}");
+        let flags = ["--log-driver", driver, "--log-opt", &address];
+        let line = format!("through-{driver}-{kind}");
+        run(&home, &flags, &format!("echo {line}"));
+        logged(&line);
+        ok(&home, &["rm", "-f", "collector"]);
+    }
+    let address = format!("syslog-address=unix:///{socket}.none");
+    let error = fails(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--log-driver",
+            "syslog",
+            "--log-opt",
+            &address,
+            "bb",
+            "true",
+        ],
+    );
+    assert!(error.contains("no such file or directory"), "{error}");
+}
+
+#[test]
+fn awslogs_takes_the_role_of_the_instance() {
+    let home = folder("home-imds");
+    if !image(&home, "imds") {
+        return;
+    }
+    let metadata = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let at = metadata.local_addr().expect("address");
+    std::thread::spawn(move || {
+        for mut c in metadata.incoming().flatten() {
+            let mut request = [0u8; 4096];
+            let n = c.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..n]).to_string();
+            let body = if request.starts_with("PUT /latest/api/token") {
+                "secret-token"
+            } else if !request.contains("X-aws-ec2-metadata-token: secret-token") {
+                continue;
+            } else if request.contains("/instance-identity/document") {
+                r#"{"region":"eu-west-3"}"#
+            } else if request.contains("/security-credentials/builder ") {
+                r#"{"AccessKeyId":"ROLEKEY","SecretAccessKey":"s","Token":"role-session"}"#
+            } else {
+                "builder"
+            };
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let (port, server) = http("on-ec2");
+    let endpoint = format!("awslogs-endpoint=http://127.0.0.1:{port}");
+    let nothing = folder("no-aws-config").join("credentials");
+    let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["run", "--rm", "--log-driver", "awslogs"])
+        .args(["--log-opt", &endpoint, "--log-opt", "awslogs-group=g"])
+        .args(["bb", "echo", "on-ec2"])
+        .env("ELFO_HOME", &home)
+        .env("AWS_EC2_METADATA_SERVICE_ENDPOINT", format!("http://{at}"))
+        .env("AWS_SHARED_CREDENTIALS_FILE", nothing)
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .env_remove("AWS_REGION")
+        .env_remove("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the loader");
+    assert!(o.status.success(), "{}", describe(&o));
+    let requests = server.join().expect("server");
+    for part in ["Credential=ROLEKEY/", "/eu-west-3/logs/", "role-session"] {
         assert!(requests.contains(part), "{part} not in {requests}");
     }
 }

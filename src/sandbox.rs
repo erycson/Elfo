@@ -1208,6 +1208,12 @@ fn create_profile() -> Result<PSID, String> {
     Ok(sid)
 }
 
+/// The TEMP that Windows gives the containers, whatever their environment says.
+pub fn guest_temp() -> Option<PathBuf> {
+    let sid = profile_appcontainer().ok()?;
+    Some(profile_folder(sid).ok()?.join("Temp"))
+}
+
 /// The profile's own data folder: the AppContainer has full access to it without any ACL.
 fn profile_folder(sid: PSID) -> Result<PathBuf, String> {
     let mut text: *mut u16 = ptr::null_mut();
@@ -1261,7 +1267,14 @@ fn exe_copy(folder: &Path) -> Result<(PathBuf, File), String> {
     if std::fs::rename(&tmp, &destination).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    let held = hold().map_err(|_| "sandbox: could not create the loader copy".to_string())?;
+    // While another loader's copy takes the name, opening it fails for a moment.
+    let held = (0..100)
+        .find_map(|_| {
+            hold()
+                .map_err(|_| std::thread::sleep(std::time::Duration::from_millis(10)))
+                .ok()
+        })
+        .ok_or("sandbox: could not create the loader copy")?;
     remove_old_copies(folder);
     Ok((destination, held))
 }

@@ -328,6 +328,42 @@ static int ping(const char *name) {
     return 0;
 }
 
+static struct sockaddr_un unix_address(const char *path) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", path);
+    return a;
+}
+
+/* A log collector: prints what arrives on a unix socket, of the stream or datagram kind. */
+static int collect(const char *kind, const char *path) {
+    int stream = !strcmp(kind, "stream");
+    struct sockaddr_un a = unix_address(path);
+    int s = socket(AF_UNIX, stream ? SOCK_STREAM : SOCK_DGRAM, 0);
+    unlink(path);
+    if (bind(s, (void *)&a, sizeof a) || (stream && listen(s, 8))) die("bind");
+    printf("listening\n");
+    char buf[4096];
+    for (;;) {
+        int c = stream ? accept(s, NULL, NULL) : s;
+        if (c < 0) die("accept");
+        ssize_t n;
+        while ((n = read(c, buf, sizeof buf)) > 0) {
+            fwrite(buf, 1, n, stdout);
+            printf("\n");
+            if (!stream) continue;
+        }
+        if (stream) close(c);
+    }
+}
+
+static int say(const char *path, const char *text) {
+    struct sockaddr_un a = unix_address(path);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (connect(s, (void *)&a, sizeof a)) die("connect");
+    if (write(s, text, strlen(text)) < 0) die("write");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 4 && !strcmp(argv[1], "server")) return server(atoi(argv[2]), atoi(argv[3]));
@@ -338,5 +374,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "tables")) return tables();
     if (argc >= 3 && !strcmp(argv[1], "dnstcp")) return dns_over_tcp(argv[2]);
     if (argc >= 3 && !strcmp(argv[1], "ping")) return ping(argv[2]);
+    if (argc >= 4 && !strcmp(argv[1], "collect")) return collect(argv[2], argv[3]);
+    if (argc >= 4 && !strcmp(argv[1], "say")) return say(argv[2], argv[3]);
     return 2;
 }

@@ -185,11 +185,11 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 | --- | --- |
 | `json-file` (default), `local` | `containers\<name>\log`, rotated by `max-size` and `max-file` |
 | `none` | nowhere; `logs` is refused |
-| `syslog` | `udp://`, `tcp://` or `tcp+tls://` (`syslog-tls-ca-cert`, `-cert`, `-key`, `-skip-verify`), RFC 3164 or 5424 |
+| `syslog` | `udp://`, `tcp://` or `tcp+tls://` (`syslog-tls-ca-cert`, `-cert`, `-key`, `-skip-verify`), RFC 3164 or 5424; `unix://` and `unixgram://` to a socket a container bound in a shared folder or volume, named by its path on the machine (`unix:///C:/data/log.sock`) |
 | `gelf` | `udp://` (compressed, chunked) or `tcp://` |
-| `fluentd` | `tcp://` or `tls://`, with async mode, acknowledgements and retries |
+| `fluentd` | `tcp://` or `tls://`, or `unix://` (as for syslog), with async mode, acknowledgements and retries |
 | `splunk` | the HTTP Event Collector, in the `inline`, `json` or `raw` format |
-| `awslogs` | CloudWatch Logs; credentials from `AWS_*` variables, `~/.aws/credentials` or the container endpoint |
+| `awslogs` | CloudWatch Logs; credentials from `AWS_*` variables, `~/.aws/credentials`, the container endpoint or the role of the EC2 instance, which also gives the region |
 | `journald`, `gcplogs`, `etwlogs` | the error Docker gives on a Linux host without the journal, Google credentials or that plugin |
 
 The drivers that send the log elsewhere also keep a local copy for `logs` (dual logging): `cache-max-size` (20m), `cache-max-file` (5) and `cache-disabled`. `tag`, `labels`, `labels-regex`, `env`, `env-regex`, `mode=non-blocking` and `max-buffer-size` work as in Docker. A driver that cannot reach its server keeps the container from starting. TLS trusts the authorities of Windows.

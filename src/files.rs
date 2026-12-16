@@ -338,6 +338,11 @@ fn volume_of(guest: &str) -> Option<(&'static Volume, String)> {
         .map(|v| (v, key[v.guest.len()..].to_string()))
 }
 
+/// Whether the guest path is a file of a volume, which the machine sees too.
+pub fn in_volume(guest: &str) -> bool {
+    volume_of(guest).is_some()
+}
+
 /// With `read_only: true` the root is read-only except for these prefixes (the `tmpfs` mounts).
 static READ_ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 

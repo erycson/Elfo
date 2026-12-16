@@ -185,11 +185,11 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 | --- | --- |
 | `json-file` (padrão), `local` | `containers\<name>\log`, com rotação por `max-size` e `max-file` |
 | `none` | lugar nenhum; `logs` é recusado |
-| `syslog` | `udp://`, `tcp://` ou `tcp+tls://` (`syslog-tls-ca-cert`, `-cert`, `-key`, `-skip-verify`), RFC 3164 ou 5424 |
+| `syslog` | `udp://`, `tcp://` ou `tcp+tls://` (`syslog-tls-ca-cert`, `-cert`, `-key`, `-skip-verify`), RFC 3164 ou 5424; `unix://` e `unixgram://` para um socket que um contêiner abriu numa pasta ou volume compartilhado, indicado pelo caminho na máquina (`unix:///C:/dados/log.sock`) |
 | `gelf` | `udp://` (comprimido, em pedaços) ou `tcp://` |
-| `fluentd` | `tcp://` ou `tls://`, com modo assíncrono, confirmações e novas tentativas |
+| `fluentd` | `tcp://` ou `tls://`, ou `unix://` (como no syslog), com modo assíncrono, confirmações e novas tentativas |
 | `splunk` | o HTTP Event Collector, no formato `inline`, `json` ou `raw` |
-| `awslogs` | CloudWatch Logs; credenciais das variáveis `AWS_*`, de `~/.aws/credentials` ou do endpoint de contêiner |
+| `awslogs` | CloudWatch Logs; credenciais das variáveis `AWS_*`, de `~/.aws/credentials`, do endpoint de contêiner ou do papel da instância EC2, que também dá a região |
 | `journald`, `gcplogs`, `etwlogs` | o erro que o Docker dá num host Linux sem o journal, sem credenciais do Google ou sem o plugin |
 
 Os drivers que enviam o log para fora também guardam uma cópia local para o `logs` (dual logging): `cache-max-size` (20m), `cache-max-file` (5) e `cache-disabled`. `tag`, `labels`, `labels-regex`, `env`, `env-regex`, `mode=non-blocking` e `max-buffer-size` funcionam como no Docker. Um driver que não alcança o servidor impede o contêiner de iniciar. O TLS confia nas autoridades do Windows.

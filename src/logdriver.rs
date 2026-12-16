@@ -501,6 +501,8 @@ pub fn start(config: &Value) -> Result<Driver, String> {
 /// A connection that is made again after a failure.
 enum Conn {
     Udp(UdpSocket),
+    /// A container's unix datagram socket, at this file of the machine.
+    Unix(std::path::PathBuf, UdpSocket),
     Tcp(Box<Tcp>),
 }
 
@@ -530,6 +532,15 @@ impl Tcp {
     }
 
     fn connect(&mut self) -> Result<(), String> {
+        if let Some(path) = self.address.strip_prefix("unix://") {
+            let path = host_path(path);
+            let s = crate::files::socket::connect_host_unix(&path)
+                .map_err(|e| unix_error(&path, &e))?;
+            let _ = s.set_write_timeout(Some(self.write_timeout));
+            let _ = s.set_read_timeout(Some(self.write_timeout));
+            self.stream = Some(Box::new(s));
+            return Ok(());
+        }
         let address = &self.address;
         let tcp = dial(address).map_err(|e| {
             let why = match e.kind() {
@@ -592,10 +603,23 @@ impl Conn {
         Ok(Conn::Udp(s))
     }
 
+    fn unix_datagram(path: &str) -> Result<Conn, String> {
+        let path = host_path(path);
+        crate::files::socket::host_unix_datagram(&path).map_err(|e| unix_error(&path, &e))?;
+        let s = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        Ok(Conn::Unix(path, s))
+    }
+
     fn send(&mut self, data: &[u8]) {
         match self {
             Conn::Udp(s) => {
                 let _ = s.send(data);
+            }
+            // Whoever is bound there now.
+            Conn::Unix(path, s) => {
+                if let Ok(port) = crate::files::socket::host_unix_datagram(path) {
+                    let _ = s.send_to(data, ("127.0.0.1", port));
+                }
             }
             Conn::Tcp(t) => t.send(data, None),
         }
@@ -603,14 +627,37 @@ impl Conn {
 }
 
 fn dial(address: &str) -> std::io::Result<TcpStream> {
+    dial_within(address, TIMEOUT)
+}
+
+fn dial_within(address: &str, timeout: Duration) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::other("no such host");
     for to in std::net::ToSocketAddrs::to_socket_addrs(address)? {
-        match TcpStream::connect_timeout(&to, TIMEOUT) {
+        match TcpStream::connect_timeout(&to, timeout) {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
     }
     Err(last)
+}
+
+/// The machine's path in a `unix://` address: `unix:///C:/dir/a.sock` or a path alone.
+fn host_path(path: &str) -> std::path::PathBuf {
+    match path.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path[1..].into(),
+        _ => path.into(),
+    }
+}
+
+fn unix_error(path: &std::path::Path, e: &std::io::Error) -> String {
+    let path = path.display();
+    match e.kind() {
+        std::io::ErrorKind::NotFound => format!("stat {path}: no such file or directory"),
+        std::io::ErrorKind::ConnectionRefused => {
+            format!("dial unix {path}: connect: connection refused")
+        }
+        _ => format!("dial unix {path}: {e}"),
+    }
 }
 
 /// `host[:port]` with the default port.
@@ -687,6 +734,12 @@ impl Sink {
                         t.connect()?;
                         Conn::Tcp(Box::new(t))
                     }
+                    "unixgram" => Conn::unix_datagram(rest)?,
+                    "unix" => {
+                        let mut t = Tcp::new(address, None);
+                        t.connect()?;
+                        Conn::Tcp(Box::new(t))
+                    }
                     // No local syslog daemon answers on this machine.
                     _ => return Err("Unix syslog delivery error".to_string()),
                 };
@@ -730,9 +783,18 @@ impl Sink {
                 let tls = match scheme {
                     "tcp" => None,
                     "tls" => Some(Tls::new(&Options::default())?),
+                    "unix" => None,
                     other => return Err(format!("fluentd: {other} sockets are not available")),
                 };
-                let mut t = Tcp::new(&with_port(rest, 24224), tls);
+                if scheme == "unix" && rest.is_empty() {
+                    return Err("fluentd: path is empty".to_string());
+                }
+                let target = if scheme == "unix" {
+                    address.to_string()
+                } else {
+                    with_port(rest, 24224)
+                };
+                let mut t = Tcp::new(&target, tls);
                 if let Some(n) = option("fluentd-max-retries").and_then(|v| v.parse().ok()) {
                     t.retries = n;
                 }
@@ -1190,9 +1252,9 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
 struct Aws {
     url: String,
     region: String,
-    key: String,
-    secret: String,
-    session: String,
+    /// Temporary ones run out: they are asked for again when the service says so.
+    credentials: std::cell::RefCell<Credentials>,
+    credentials_endpoint: Option<String>,
     group: String,
     stream: String,
     format: String,
@@ -1203,9 +1265,12 @@ struct Aws {
     interval: Duration,
 }
 
-/// Access key, secret and session token: the environment, the shared credentials file, or the
-/// container credentials endpoint.
-fn credentials(endpoint: Option<&str>) -> Option<(String, String, String)> {
+/// Access key, secret and session token.
+type Credentials = (String, String, String);
+
+/// The SDK's chain: the environment, the shared credentials file, the container credentials
+/// endpoint, and the role of the EC2 instance.
+fn credentials(endpoint: Option<&str>) -> Option<Credentials> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     if let (Some(key), Some(secret)) = (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
         return Some((key, secret, env("AWS_SESSION_TOKEN").unwrap_or_default()));
@@ -1220,16 +1285,57 @@ fn credentials(endpoint: Option<&str>) -> Option<(String, String, String)> {
     }
     let relative = endpoint
         .map(str::to_string)
-        .or_else(|| env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"))?;
-    let url = format!("http://169.254.170.2{relative}");
-    let r = crate::registry::request("GET", &url, &[], &[], false).ok()?;
-    let v: Value = serde_json::from_slice(&r.body).ok()?;
+        .or_else(|| env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"));
+    let body = match relative {
+        Some(relative) => {
+            let url = format!("http://169.254.170.2{relative}");
+            crate::registry::request("GET", &url, &[], &[], false)
+                .ok()?
+                .body
+        }
+        None => {
+            let folder = "/latest/meta-data/iam/security-credentials/";
+            let role = instance_metadata(folder)?;
+            let role = String::from_utf8(role).ok()?;
+            instance_metadata(&format!("{folder}{}", role.lines().next()?.trim()))?
+        }
+    };
+    let v: Value = serde_json::from_slice(&body).ok()?;
     let text = |k: &str| v[k].as_str().map(str::to_string);
     Some((
         text("AccessKeyId")?,
         text("SecretAccessKey")?,
         text("Token").unwrap_or_default(),
     ))
+}
+
+/// A value of the EC2 instance metadata service, with a session token (IMDSv2) when it
+/// gives one. None outside EC2.
+fn instance_metadata(path: &str) -> Option<Vec<u8>> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    if env("AWS_EC2_METADATA_DISABLED").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+        return None;
+    }
+    let base =
+        env("AWS_EC2_METADATA_SERVICE_ENDPOINT").unwrap_or_else(|| "http://169.254.169.254".into());
+    let base = base.trim_end_matches('/');
+    // Outside EC2 nothing answers there: do not wait the whole HTTP timeout to learn it.
+    let authority = base.split_once("://").map_or(base, |(_, a)| a);
+    dial_within(&with_port(authority, 80), Duration::from_secs(1)).ok()?;
+    let ttl = ["X-aws-ec2-metadata-token-ttl-seconds: 21600".to_string()];
+    let token =
+        crate::registry::request("PUT", &format!("{base}/latest/api/token"), &ttl, &[], false)
+            .ok()
+            .filter(|r| r.status == 200)
+            .map(|r| {
+                format!(
+                    "X-aws-ec2-metadata-token: {}",
+                    String::from_utf8_lossy(&r.body).trim()
+                )
+            });
+    let headers: Vec<String> = token.into_iter().collect();
+    let r = crate::registry::request("GET", &format!("{base}{path}"), &headers, &[], false).ok()?;
+    (r.status == 200).then_some(r.body)
 }
 
 fn shared_credentials(text: &str, profile: &str) -> Option<(String, String, String)> {
@@ -1297,9 +1403,16 @@ impl Aws {
         let region = option("awslogs-region")
             .map(str::to_string)
             .or_else(|| env("AWS_REGION"))
+            // On EC2, the instance's own.
+            .or_else(|| {
+                let document = instance_metadata("/latest/dynamic/instance-identity/document")?;
+                let document: Value = serde_json::from_slice(&document).ok()?;
+                document["region"].as_str().map(str::to_string)
+            })
             .ok_or("failed to determine AWS region: set the awslogs-region log option")?;
-        let (key, secret, session) = credentials(option("awslogs-credentials-endpoint"))
-            .ok_or("NoCredentialProviders: no valid providers in chain")?;
+        let endpoint = option("awslogs-credentials-endpoint");
+        let found =
+            credentials(endpoint).ok_or("NoCredentialProviders: no valid providers in chain")?;
         let starts = option("awslogs-multiline-pattern")
             .map(str::to_string)
             .or_else(|| option("awslogs-datetime-format").map(datetime_pattern))
@@ -1314,9 +1427,8 @@ impl Aws {
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("https://logs.{region}.amazonaws.com")),
             region,
-            key,
-            secret,
-            session,
+            credentials: found.into(),
+            credentials_endpoint: endpoint.map(str::to_string),
             format: option("awslogs-format").unwrap_or("").to_string(),
             starts,
             pending: None,
@@ -1351,6 +1463,18 @@ impl Aws {
     }
 
     fn call(&self, target: &str, body: &Value) -> Result<crate::registry::Response, String> {
+        let r = self.send(target, body)?;
+        if r.status != 200
+            && String::from_utf8_lossy(&r.body).contains("ExpiredToken")
+            && let Some(fresh) = credentials(self.credentials_endpoint.as_deref())
+        {
+            *self.credentials.borrow_mut() = fresh;
+            return self.send(target, body);
+        }
+        Ok(r)
+    }
+
+    fn send(&self, target: &str, body: &Value) -> Result<crate::registry::Response, String> {
         let payload = body.to_string().into_bytes();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1369,8 +1493,9 @@ impl Aws {
             ("host", host.to_string()),
             ("x-amz-date", stamp.clone()),
         ];
-        if !self.session.is_empty() {
-            signed.push(("x-amz-security-token", self.session.clone()));
+        let (access, secret, session) = self.credentials.borrow().clone();
+        if !session.is_empty() {
+            signed.push(("x-amz-security-token", session));
         }
         signed.push(("x-amz-target", target));
         let names: Vec<&str> = signed.iter().map(|(k, _)| *k).collect();
@@ -1388,7 +1513,7 @@ impl Aws {
             "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
             crate::sha256::hex(canonical.as_bytes())
         );
-        let mut key = hmac(format!("AWS4{}", self.secret).as_bytes(), date.as_bytes());
+        let mut key = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
         for part in [self.region.as_str(), "logs", "aws4_request"] {
             key = hmac(&key, part.as_bytes());
         }
@@ -1404,7 +1529,7 @@ impl Aws {
         headers.push(format!(
             "Authorization: AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, \
              Signature={signature}",
-            self.key
+            access
         ));
         if !self.format.is_empty() {
             headers.push(format!("x-amzn-logs-format: {}", self.format));

@@ -185,11 +185,11 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 | --- | --- |
 | `json-file`（默认）、`local` | `containers\<name>\log`，按 `max-size` 和 `max-file` 轮转 |
 | `none` | 不保存；`logs` 被拒绝 |
-| `syslog` | `udp://`、`tcp://` 或 `tcp+tls://`（`syslog-tls-ca-cert`、`-cert`、`-key`、`-skip-verify`），RFC 3164 或 5424 |
+| `syslog` | `udp://`、`tcp://` 或 `tcp+tls://`（`syslog-tls-ca-cert`、`-cert`、`-key`、`-skip-verify`），RFC 3164 或 5424；`unix://` 和 `unixgram://` 连接容器在共享目录或卷中绑定的套接字，以本机路径指定（`unix:///C:/data/log.sock`） |
 | `gelf` | `udp://`（压缩、分块）或 `tcp://` |
-| `fluentd` | `tcp://` 或 `tls://`，支持异步模式、确认和重试 |
+| `fluentd` | `tcp://` 或 `tls://`，或 `unix://`（同 syslog），支持异步模式、确认和重试 |
 | `splunk` | HTTP Event Collector，`inline`、`json` 或 `raw` 格式 |
-| `awslogs` | CloudWatch Logs；凭据来自 `AWS_*` 变量、`~/.aws/credentials` 或容器端点 |
+| `awslogs` | CloudWatch Logs；凭据来自 `AWS_*` 变量、`~/.aws/credentials`、容器端点或 EC2 实例角色（同时提供区域） |
 | `journald`、`gcplogs`、`etwlogs` | 与没有 journal、Google 凭据或该插件的 Linux 主机上的 Docker 报相同错误 |
 
 把日志发往别处的驱动同时保留一份本地副本供 `logs` 读取（dual logging）：`cache-max-size`（20m）、`cache-max-file`（5）和 `cache-disabled`。`tag`、`labels`、`labels-regex`、`env`、`env-regex`、`mode=non-blocking` 和 `max-buffer-size` 与 Docker 一致。驱动连不上服务器时容器不会启动。TLS 信任 Windows 的证书颁发机构。
