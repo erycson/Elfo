@@ -52,7 +52,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
     DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetActiveProcessorCount, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    GetActiveProcessorCount, GetCurrentProcess, GetExitCodeProcess,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
     PROCESS_INFORMATION, PROCESS_SET_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
     STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
@@ -72,7 +72,7 @@ const VAR_SCANS: &str = "ELFO_SCANS";
 /// Variables with the limits requested by an image's manifest.
 pub const VAR_MEMORY: &str = "ELFO_LIMIT_MEMORY";
 /// `--oom-kill-disable`.
-pub const VAR_OOM_OFF: &str = "ELFO_OOM_DISABLE";
+pub const VAR_CGROUP: &str = "ELFO_CGROUP";
 pub const VAR_PROCESSES: &str = "ELFO_LIMIT_PROCESSES";
 /// CPU hard cap (1/100 of a percent of the machine), relative weight (1..=9) and affinity mask.
 pub const VAR_CPU_RATE: &str = "ELFO_LIMIT_CPU_RATE";
@@ -502,6 +502,21 @@ impl JobLimits {
     }
 }
 
+/// The memory cgroup the container starts with: the table of its limits, or what
+/// `ELFO_LIMIT_MEMORY` asks for without one.
+fn cgroup() -> crate::oom::Cgroup {
+    let mut kv = env::var(VAR_CGROUP)
+        .map(|t| crate::limits::decode(&t))
+        .unwrap_or_default();
+    if let Ok(m) = env::var(VAR_MEMORY)
+        && !kv.contains_key("memory")
+        && env::var_os(VAR_CGROUP).is_none()
+    {
+        kv.insert("memory".into(), m);
+    }
+    crate::oom::Cgroup::parse(&kv)
+}
+
 /// The commit limit of each process when none was asked for. Docker sets none, but Docker
 /// Desktop's VM has half the machine's memory: the same bound protects the host.
 pub fn default_memory() -> usize {
@@ -516,13 +531,15 @@ pub fn default_memory() -> usize {
     }
 }
 
-/// Memory the Job enforces for a table of limits: Windows commits RAM and swap together, so an
-/// explicit `memswap` (RAM + swap) is the commit limit; `-1` removes it. 0 is no limit.
+/// The bound of RAM plus swap for a table of limits, which is also what the Job lets each
+/// process commit: `memswap`, or twice the memory as Docker does; `-1` removes it. 0 is no
+/// limit.
 pub fn memory_of(memory: Option<u64>, memswap: Option<i64>) -> Option<u64> {
     match (memory, memswap) {
         (_, Some(-1)) => Some(0),
         (Some(_), Some(s)) if s > 0 => Some(s as u64),
-        (m, _) => m,
+        (Some(m), _) => Some(m.saturating_mul(2)),
+        (None, _) => None,
     }
 }
 
@@ -834,14 +851,17 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     // SAFETY: handles of the child created above.
     unsafe {
         ResumeThread(pi.hThread);
-        if env::var_os(VAR_OOM_OFF).is_some() {
-            WaitForSingleObject(pi.hProcess, INFINITE);
-        } else {
-            let asked = env::var(VAR_MEMORY).is_ok();
-            crate::oom::wait(job, pi.hProcess, asked, default_memory(), || {
-                crate::status::oom_killed()
-            });
-        }
+        let cid = id.unwrap_or(0);
+        crate::oom::wait(
+            job,
+            pi.hProcess,
+            pi.dwProcessId,
+            cgroup(),
+            cid,
+            id.and_then(|i| crate::status::get(i, "ctl_dir"))
+                .map(PathBuf::from),
+            crate::status::oom_killed,
+        );
         let mut code = 1u32;
         GetExitCodeProcess(pi.hProcess, &mut code);
         // As in Docker, the end of the first process ends the others, at once: left running they

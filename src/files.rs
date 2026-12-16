@@ -2576,7 +2576,37 @@ fn check_size(name: &str, end: u64, current: u64) -> Result<(), i64> {
     {
         return Err(-ENOSPC);
     }
+    if end > current && sized_tmpfs(name).is_some() {
+        charge_tmpfs(end - current);
+    }
     Ok(())
+}
+
+/// tmpfs pages are memory of the cgroup, but a file that nobody maps is in no working set: tells
+/// the OOM killer, which runs outside, how much the `tmpfs` mounts hold each time they have
+/// grown by a few MiB.
+fn charge_tmpfs(more: u64) {
+    const STEP: u64 = 4 << 20;
+    static SAID_AT: AtomicU64 = AtomicU64::new(0);
+    if crate::limits::num("memory").is_none_or(|m| m <= 0)
+        || std::env::var_os(crate::status::VAR_CTL).is_none()
+    {
+        return;
+    }
+    let now = crate::ram::growth().saturating_add(more);
+    let said = SAID_AT.load(Ordering::Relaxed);
+    if now < said.saturating_add(STEP) {
+        return;
+    }
+    SAID_AT.store(now, Ordering::Relaxed);
+    let used: u64 = crate::limits::tmpfs_mounts()
+        .iter()
+        .map(String::as_str)
+        .chain(["/dev/shm"])
+        .map(used_under)
+        .sum();
+    let file = crate::status::ctl_dir().join("elfo-tmpfs");
+    let _ = std::fs::write(file, (used + more).to_string());
 }
 
 /// Limits of a write to a host file: `RLIMIT_FSIZE`, then the I/O rate.

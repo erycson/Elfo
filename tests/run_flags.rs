@@ -292,7 +292,19 @@ fn memory_limit_is_of_the_container() {
 
     let over = ok(
         &home,
-        &["run", "--name", "f", "-m", "300m", "hog:1", "10", "5", "80"],
+        &[
+            "run",
+            "--name",
+            "f",
+            "-m",
+            "300m",
+            "--memory-swap",
+            "300m",
+            "hog:1",
+            "10",
+            "5",
+            "80",
+        ],
     );
     assert!(
         over.contains("killed=") && !over.contains("killed=0"),
@@ -316,7 +328,43 @@ fn memory_limit_is_of_the_container() {
         ],
     );
     assert_eq!(state.trim(), "true 137");
-    ok(&home, &["rm", "f", "one"]);
+
+    // As Docker does, `-m` alone gives as much swap as memory, and `-1` gives all of it.
+    for swap in [&["-m", "100m"][..], &["-m", "100m", "--memory-swap", "-1"]] {
+        let mut args = vec!["run", "--rm"];
+        args.extend_from_slice(swap);
+        args.extend_from_slice(&["hog:1", "130", "0", "0"]);
+        assert_eq!(ok(&home, &args).trim(), "ok=0 killed=0", "{swap:?}");
+    }
+
+    // Without the OOM killer the container waits, until it gets more memory.
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "wait",
+            "-m",
+            "50m",
+            "--memory-swap",
+            "50m",
+            "--oom-kill-disable",
+            "hog:1",
+            "120",
+            "0",
+            "0",
+        ],
+    );
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let running = ok(&home, &["inspect", "-f", "{{.State.Running}}", "wait"]);
+    assert_eq!(running.trim(), "true");
+    ok(
+        &home,
+        &["update", "-m", "200m", "--memory-swap", "200m", "wait"],
+    );
+    assert_eq!(ok(&home, &["wait", "wait"]).trim(), "0");
+    ok(&home, &["rm", "f", "one", "wait"]);
     let _ = std::fs::remove_dir_all(&root);
 }
 

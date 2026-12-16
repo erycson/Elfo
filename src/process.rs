@@ -303,6 +303,7 @@ fn clone_process(
         threads::in_child();
         crate::neighbors::in_child();
         crate::gpu::in_child();
+        crate::limits::publish_to_oom_killer();
         futex::in_child();
         crate::files::in_child();
         crate::afd::in_child();

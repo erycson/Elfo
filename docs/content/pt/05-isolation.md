@@ -43,7 +43,7 @@ O Job usa estes limites: `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_AC
 `run <image>` os define a partir do manifesto (`mem_limit`, `pids_limit`, as chaves de CPU e `deploy.resources.limits`), e o `update` os altera com o contêiner rodando.
 
 !!! note "O limite de memória vale para o contêiner inteiro"
-    Um limite pedido (`-m`, `mem_limit`, `update`, `ELFO_LIMIT_MEMORY`) restringe a memória física de todos os processos do contêiner: o processo pai a observa e mata o maior processo com `SIGKILL`, como o OOM killer do Linux (`--oom-kill-disable` desliga isso). O limite de commit do próprio Job é por processo e fica 1 GiB acima. Sem um limite pedido, vale apenas o limite por processo do Job.
+    Um limite pedido (`-m`, `mem_limit`, `update`, `ELFO_LIMIT_MEMORY`) é um cgroup sobre todos os processos do contêiner. O kernel do Windows mantém a memória física deles abaixo dele com limites rígidos de working set, então ele nunca é ultrapassado; o que não cabe vai para o arquivo de paginação, até o swap de `--memory-swap` (o mesmo tanto do limite se você não disser outra coisa, `-1` sem teto). Passando de memória mais swap, o OOM killer mata o processo de maior badness (tamanho e `oom_score_adj`), que sai com 137, marca `OOMKilled` e emite o evento `oom`; com `--oom-kill-disable` ele é suspenso até que `update` dê mais memória. Sem um limite pedido, vale apenas o limite por processo do Job.
 
 ### Volumes e o broker de arquivos
 
@@ -57,14 +57,15 @@ Um arquivo ou pasta **movido** para dentro de um volume mantém as permissões q
 
 | Configuração | Efeito |
 | --- | --- |
-| `mem_limit`, `deploy.resources.limits.memory`, `-m` | Limite do contêiner inteiro: acima dele, o maior processo é morto com `SIGKILL`. `memswap_limit` o substitui pelo total de RAM mais swap; `-1` o remove |
+| `mem_limit`, `deploy.resources.limits.memory`, `-m`, `memswap_limit` | Cgroup de memória do contêiner inteiro: limite físico rígido, swap até `memswap_limit` menos o limite, depois o OOM killer |
 | `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Limite do Job para processos ativos |
 | `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Teto rígido de CPU no Job. Sem `cpuset`, os processos também ficam num grupo pequeno de processadores de desempenho (CPU Sets; o `nproc` continua mostrando todos), para que os despertares não atravessem a máquina toda |
 | `cpu_shares` | Peso de CPU no Job |
 | `cpuset`, `cpu_count` | Afinidade de CPU no Job |
 | `ulimits`, `shm_size`, taxas de `blkio_config` | Aplicados pelo loader: arquivos abertos, tamanho de arquivo, processos, tamanho de `/dev/shm`, taxa de E/S |
-| Pesos de `blkio_config`, `mem_swappiness`, `mem_reservation`, `cpu_rt_*`, `cpuset_mems` | Validados como no Docker e visíveis ao convidado; o Windows não impõe nada |
-| `oom_kill_disable`, `oom_score_adj` | `oom_kill_disable` desliga o OOM killer; `oom_score_adj` aparece em `/proc`, mas não muda qual processo é morto |
+| `mem_reservation`, `mem_swappiness`, peso de `blkio_config` | A reserva é um mínimo rígido de working set; o swappiness define a prioridade de memória das páginas; o peso escolhe uma das classes de prioridade de E/S do Windows (abaixo de 100, abaixo de 500, o resto) |
+| `cpu_rt_*`, `cpuset_mems`, pesos por dispositivo de `blkio_config` | Validados como no Docker e visíveis ao convidado; o Windows não impõe nada |
+| `oom_kill_disable`, `oom_score_adj` | `oom_kill_disable` suspende em vez de matar; `oom_score_adj` aparece em `/proc` e pesa na escolha do processo a matar (-1000 nunca é escolhido) |
 | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` | Simulados pelo loader (veja [Contêineres](containers.md)); nunca afrouxam o AppContainer |
 | `pid`, `ipc` | `pid: host` e `container:x` compartilham o namespace de PIDs (`/proc`, sinais); `ipc: shareable`, `host` e `container:x` compartilham IPC SysV, filas POSIX e `/dev/shm` |
 
@@ -87,6 +88,6 @@ Seja realista quanto ao que isso protege.
 - O AppContainer, as permissões dos volumes e o broker restringem o que o convidado consegue alcançar no host: arquivos fora dos volumes e acesso à rede conforme a rede do contêiner.
 - O convidado e o loader compartilham um único processo Windows. O convidado pode executar código nativo arbitrário, portanto ele só é tão contido quanto o token do AppContainer que o envolve. Não há fronteira de máquina virtual.
 - Vulnerabilidades do kernel do Windows, ou fraquezas do próprio AppContainer, estão fora do controle do Elfo.
-- O limite de memória é aplicado pelo loader, que verifica a memória física a cada 1 a 50 ms (mais vezes quanto mais perto do limite o contêiner está), e não pelo kernel. Os limites aplicados no próprio processo do convidado (ulimits, taxa de E/S) não são uma barreira contra código hostil.
+- A memória física é limitada pelo kernel do Windows; a soma com o swap é medida pelo loader a cada poucos milissegundos, então um processo que só preenche páginas com zeros e termina logo pode ultrapassá-la sem ser notado. Os limites aplicados no próprio processo do convidado (ulimits, taxa de E/S) não são uma barreira contra código hostil.
 - Não trate o Elfo como uma sandbox para código hostil do modo como uma VM seria. Use-o para código que você executaria em um contêiner normal e mantenha `ELFO_SANDBOX` no padrão para `run`.
 - `exec` funciona apenas em contêineres em execução. `cp`, `diff`, `export` e `commit` funcionam também em contêineres parados: a camada gravável fica salva no registro do contêiner e o `start` a devolve.

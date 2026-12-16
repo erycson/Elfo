@@ -503,6 +503,7 @@ fn cgroup(rest: &str) -> Option<Entry> {
         "memory.low",
         "memory.max",
         "memory.oom.group",
+        "memory.swap.current",
         "memory.swap.max",
         "pids.current",
         "pids.max",
@@ -550,11 +551,15 @@ fn cgroup(rest: &str) -> Option<Entry> {
             t
         }
         "memory.current" => format!("{}\n", crate::oom::used(&crate::tree::pids())),
-        "memory.events" => "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n".into(),
+        "memory.events" => {
+            let kills = crate::status::oom_stats().0;
+            format!("low 0\nhigh 0\nmax 0\noom {kills}\noom_kill {kills}\n")
+        }
         "memory.high" => "max\n".into(),
         "memory.low" => format!("{}\n", n("reservation").unwrap_or(0)),
         "memory.max" => format!("{}\n", max(n("memory"))),
         "memory.oom.group" => "0\n".into(),
+        "memory.swap.current" => format!("{}\n", crate::status::oom_stats().1),
         "memory.swap.max" => match (n("memswap"), n("memory")) {
             (Some(-1), _) => "max\n".into(),
             (Some(s), Some(m)) if s > 0 => format!("{}\n", s - m),

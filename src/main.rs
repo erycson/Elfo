@@ -496,11 +496,9 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
         {
             env::set_var(sandbox::VAR_MEMORY, b.to_string());
         }
-        if compose
-            .as_ref()
-            .is_some_and(|c| c.limits.get("oom_kill_disable") == Some("true"))
-        {
-            env::set_var(sandbox::VAR_OOM_OFF, "1");
+        match compose.as_ref() {
+            Some(c) => env::set_var(sandbox::VAR_CGROUP, limits::encode(&c.limits.kv)),
+            None => env::remove_var(sandbox::VAR_CGROUP),
         }
         if let Some(n) = compose.as_ref().and_then(|c| c.processes) {
             env::set_var(sandbox::VAR_PROCESSES, n.to_string());

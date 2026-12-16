@@ -1535,7 +1535,7 @@ pub fn stats(args: &[String]) -> i32 {
         for (i, (n, p)) in targets.iter().enumerate() {
             let dt = crate::procs::cpu_time(*p).saturating_sub(t0[i]) as f64 / 1e7;
             let cpu = dt / w.elapsed().as_secs_f64() * 100.0;
-            let procs = crate::procs::tree(*p);
+            let procs = crate::procs::container(*p);
             // The same figure the container reads in `memory.current`.
             let used = crate::oom::used(&procs.iter().map(|x| x.pid).collect::<Vec<_>>()) as f64;
             let state = c::read(n);

@@ -46,7 +46,7 @@ O loader define estas para seus próprios processos filhos. Não as defina manua
 | `ELFO_SERVICE`, `ELFO_PROJECT` | Serviço e projeto do Compose |
 | `ELFO_SUPERVISED` | Marca uma execução sob o supervisor de reinício |
 | `ELFO_TEE_LOG` | Faz um `run` em primeiro plano copiar sua saída para o log do contêiner |
-| `ELFO_LIMIT_CPU_RATE`, `ELFO_LIMIT_CPU_WEIGHT`, `ELFO_LIMIT_CPUSET`, `ELFO_OOM_DISABLE` | Limites de CPU e de OOM vindos do manifesto |
+| `ELFO_LIMIT_CPU_RATE`, `ELFO_LIMIT_CPU_WEIGHT`, `ELFO_LIMIT_CPUSET`, `ELFO_CGROUP` | Limites de CPU e de memória vindos do manifesto |
 | `ELFO_TEE_ROTATE`, `ELFO_TEE_QUIET` | Rotação do log; saída só para o log (contêiner destacado) |
 | `ELFO_PIDSLOT`, `ELFO_PIDNS`, `ELFO_IPCNS` | Número do processo e namespaces de PID e IPC compartilhados |
 | `ELFO_HOSTNAME`, `ELFO_PORTS` | Hostname padrão; portas escolhidas pelo primeiro processo |
