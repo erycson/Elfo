@@ -861,8 +861,7 @@ fn build_args_of(
     let Some(bv) = get(s, "build") else {
         return Ok(None);
     };
-    let mut w = Vec::new();
-    let b = crate::compose::build_of(bv, &mut w)?;
+    let b = crate::compose::build_of(bv)?;
     let mut a: Vec<String> = Vec::new();
     let image = text_of(s, "image").unwrap_or("").to_string();
     a.push("-t".into());
@@ -939,6 +938,12 @@ fn build_args_of(
     }
     if b.pull {
         a.push("--pull".into());
+    }
+    for (flag, value) in [("--provenance", &b.provenance), ("--sbom", &b.sbom)] {
+        if !value.is_empty() {
+            a.push(flag.into());
+            a.push(value.clone());
+        }
     }
     for (id, from) in &b.ssh {
         a.push("--ssh".into());

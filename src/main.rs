@@ -5,6 +5,7 @@ mod acl;
 mod afd;
 mod alu;
 mod api;
+mod attest;
 mod audio;
 mod bell;
 mod build_cache;

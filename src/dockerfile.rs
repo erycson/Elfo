@@ -36,6 +36,8 @@ pub struct Cache {
     /// `--cache-to type=inline`.
     pub inline: bool,
     pub used: std::cell::RefCell<Vec<String>>,
+    /// The base images: (name, image id), for the provenance.
+    pub materials: std::cell::RefCell<Vec<(String, String)>>,
     /// Those of `used` whose layer is in the image.
     pub shipped: std::cell::RefCell<Vec<String>>,
 }
@@ -1160,6 +1162,12 @@ impl Builder<'_> {
             Some((_, v)) => named_context(v, self.p.pull),
             None => load_image(name, self.p.pull),
         }
+        .inspect(|b| {
+            let mut all = self.p.cache.materials.borrow_mut();
+            if name != "scratch" && all.iter().all(|(n, _)| n != name) {
+                all.push((name.to_string(), b.key.clone()));
+            }
+        })
     }
 
     fn run(&self, e: &mut Stage, rest: &str, parent: &str) -> Result<(), String> {
@@ -1723,6 +1731,21 @@ fn chmod_of(text: &str, mode: u32) -> Result<u32, String> {
         }
     }
     Ok(out)
+}
+
+/// The stage a build ends in, as `from=` names it: its target, else the last one's number.
+pub fn target_stage(p: &Request) -> Result<String, String> {
+    if let Some(t) = &p.target {
+        return Ok(t.clone());
+    }
+    let count = instructions(p.text)
+        .iter()
+        .filter(|(i, _)| i == "FROM")
+        .count();
+    count
+        .checked_sub(1)
+        .map(|n| n.to_string())
+        .ok_or_else(|| "the Dockerfile has no FROM".to_string())
 }
 
 /// Executes the Dockerfile and returns the target stage's image (tar).

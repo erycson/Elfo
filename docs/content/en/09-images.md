@@ -46,10 +46,11 @@ Contexts: a folder, a tar file, `-` (a tar on stdin), an http(s) tarball, or a g
 | `--iidfile` | Write the image ID to a file |
 | `--no-cache`, `--no-cache-filter stage` | Run every `RUN` again, or those of the named stages |
 | `--cache-from`, `--cache-to` | `type=registry` (`ref=`), `type=local` (`src=`, `dest=`, an OCI image layout), `type=inline` (also `--build-arg BUILDKIT_INLINE_CACHE=1`); `mode=max`, `tag=`, `ignore-error=true` |
+| `--provenance`, `--sbom`, `--attest` | Attestations in the image index, as BuildKit makes them: SLSA provenance (`mode=min` by default for an image kept or pushed, `mode=max`, `version=v0.2`) and the SBOM of a scanner image (`docker/buildkit-syft-scanner`, or `generator=`); a `local` output gets `provenance.json` and `sbom.spdx.json` |
 | `--network`, `--add-host`, `--shm-size`, `--ulimit` | Apply to each `RUN`; `RUN --network=none` too |
 | `--pull`, `-q`, `--push`, `--progress` | As in Docker |
 
-These are accepted with a warning and ignored: `--provenance`, `--sbom`, `--attest` and `--call`. The memory and CPU options (`-m`, `--cpu-*`, `--cpuset-*`) are ignored silently, as BuildKit ignores them, and so are `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` and `--builder`.
+`--call` is accepted with a warning and ignored. The memory and CPU options (`-m`, `--cpu-*`, `--cpuset-*`) are ignored silently, as BuildKit ignores them, and so are `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` and `--builder`.
 
 ### Build cache
 

@@ -54,6 +54,9 @@ pub struct Build {
     /// `secrets`: (id, file or `env:NAME`).
     pub secrets: Vec<(String, String)>,
     pub contexts: Vec<(String, String)>,
+    /// `provenance` and `sbom`, as the values of the flags (empty: not said).
+    pub provenance: String,
+    pub sbom: String,
     /// `ssh`: (id, agent socket; empty: the default agent).
     pub ssh: Vec<(String, String)>,
 }
@@ -1670,7 +1673,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "stdin_open" => {
                 boolean(scalar(v, k)?)?;
             }
-            "build" => r.build = Some(build_of(v, &mut r.warnings)?),
+            "build" => r.build = Some(build_of(v)?),
             "profiles" => r.profiles = strings_of(v, k)?,
             "scale" => {
                 let t = scalar(v, k)?;
@@ -2048,7 +2051,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
 }
 
 /// `build:`: a context (text) or a map.
-pub fn build_of(v: &Value, warnings: &mut Vec<String>) -> Result<Build, String> {
+pub fn build_of(v: &Value) -> Result<Build, String> {
     let mut b = Build::default();
     let m = match v {
         Value::Scalar(s) => {
@@ -2123,9 +2126,8 @@ pub fn build_of(v: &Value, warnings: &mut Vec<String>) -> Result<Build, String> 
             // What BuildKit would grant or add: a `RUN` here already runs as the builder.
             "entitlements" | "privileged" | "isolation" | "tags_extra" => {}
             "ssh" => b.ssh = pairs_of(x, "build.ssh")?,
-            "provenance" | "sbom" => {
-                warnings.push(format!("`build.{k}` has no effect in Elfo (no BuildKit)"));
-            }
+            "provenance" => b.provenance = t("provenance")?,
+            "sbom" => b.sbom = t("sbom")?,
             other => return Err(format!("build: unsupported key: {other}")),
         }
     }
@@ -2667,6 +2669,16 @@ volumes:
 #[cfg(test)]
 mod build_tests {
     use super::*;
+
+    #[test]
+    fn build_attestations_are_values_of_the_flags() {
+        let text = "services:\n  a:\n    build:\n      context: .\n      sbom: true\n      provenance: mode=max\n";
+        let b = parse(text).expect("manifest").build.expect("build");
+        assert_eq!(
+            (b.sbom.as_str(), b.provenance.as_str()),
+            ("true", "mode=max")
+        );
+    }
 
     #[test]
     fn build_ssh_is_a_list_or_a_map() {

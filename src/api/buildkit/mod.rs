@@ -72,6 +72,8 @@ fn session_of(id: &str) -> Option<Arc<Session>> {
 
 #[derive(Default)]
 struct State {
+    /// The provenance was added by the client on its own: no files of it in `local` outputs.
+    inline_only: bool,
     /// The cache options of `Control/Solve`, known before the client's frontend builds.
     cache: Option<solve::Cache>,
     session: Option<Arc<Session>>,

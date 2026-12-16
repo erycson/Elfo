@@ -520,6 +520,41 @@ struct Upload {
     manifest: Vec<u8>,
     kind: String,
     blobs: Vec<(String, Vec<u8>)>,
+    /// The manifests of an index that carries attestations: (digest, media type, manifest).
+    children: Vec<(String, String, Vec<u8>)>,
+}
+
+/// An image index with attestations goes whole: its manifests by digest, then the index.
+fn upload_index(
+    raw: Vec<u8>,
+    list: &[serde_json::Value],
+    blob: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Upload, String> {
+    let (mut blobs, mut children) = (Vec::new(), Vec::new());
+    for entry in list {
+        let digest = entry["digest"].as_str().ok_or("manifest without digest")?;
+        let manifest = blob(digest).ok_or("manifest missing in the image")?;
+        let m = json(&manifest)?;
+        let layers = m["layers"].as_array().into_iter().flatten();
+        for d in layers.chain([&m["config"]]) {
+            let d = d["digest"].as_str().ok_or("blob without digest")?;
+            let data = blob(d).ok_or_else(|| format!("blob {d} missing in the image"))?;
+            blobs.push((d.to_string(), data));
+        }
+        let kind = m["mediaType"].as_str().or(entry["mediaType"].as_str());
+        children.push((
+            digest.to_string(),
+            kind.unwrap_or("application/vnd.oci.image.manifest.v1+json")
+                .to_string(),
+            manifest,
+        ));
+    }
+    Ok(Upload {
+        manifest: raw,
+        kind: "application/vnd.oci.image.index.v1+json".into(),
+        blobs,
+        children,
+    })
 }
 
 fn upload_of(bytes: &[u8]) -> Result<Upload, String> {
@@ -549,6 +584,12 @@ fn upload_of(bytes: &[u8]) -> Result<Upload, String> {
             let raw = blob(&cur).ok_or("manifest missing in the image")?;
             let m = json(&raw)?;
             if let Some(list) = m["manifests"].as_array() {
+                let attested = list.iter().any(|x| {
+                    x["annotations"]["vnd.docker.reference.type"] == "attestation-manifest"
+                });
+                if attested {
+                    return upload_index(raw, list, &blob);
+                }
                 cur = list
                     .iter()
                     .find(|x| x["platform"]["architecture"] == "amd64")
@@ -584,6 +625,7 @@ fn upload_of(bytes: &[u8]) -> Result<Upload, String> {
                 manifest: raw,
                 kind,
                 blobs,
+                children: Vec::new(),
             });
         }
     }
@@ -613,6 +655,7 @@ fn upload_of(bytes: &[u8]) -> Result<Upload, String> {
         manifest: manifest.into_bytes(),
         kind: "application/vnd.oci.image.manifest.v1+json".into(),
         blobs,
+        children: Vec::new(),
     })
 }
 
@@ -700,8 +743,14 @@ impl Repository {
     }
 
     pub fn put_manifest(&mut self, kind: &str, manifest: &[u8]) -> Result<(), String> {
+        let tag = self.tag.clone();
+        self.put_at(&tag, kind, manifest)
+    }
+
+    /// Puts a manifest under a tag or its digest.
+    pub fn put_at(&mut self, at: &str, kind: &str, manifest: &[u8]) -> Result<(), String> {
         let c = &mut self.client;
-        let url = format!("{}/v2/{}/manifests/{}", c.base, c.repo, self.tag);
+        let url = format!("{}/v2/{}/manifests/{at}", c.base, c.repo);
         let put = c.call("PUT", &url, "", kind, manifest)?;
         if put.status != 201 && put.status != 200 {
             let body = String::from_utf8_lossy(&put.body)
@@ -730,6 +779,9 @@ pub fn push(name: &str) -> Result<(String, usize), String> {
         } else {
             eprintln!("{short}: Layer already exists");
         }
+    }
+    for (digest, kind, manifest) in &up.children {
+        remote.put_at(digest, kind, manifest)?;
     }
     remote.put_manifest(&up.kind, &up.manifest)?;
     Ok((

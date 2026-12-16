@@ -84,6 +84,7 @@ pub fn pong() -> Writer {
         "exec.mount.secret",
         "exec.mount.ssh",
         "exec.mount.tmpfs",
+        "exporter.image.attestations",
     ];
     let cap = |name: &str| {
         let mut c = Writer::new();
@@ -259,6 +260,9 @@ fn export(
     let (config, _) = crate::image::blobs(&image)?;
     let id = format!("sha256:{}", crate::sha256::hex(&config));
     let mut response = Vec::new();
+    let inline_only = build
+        .wait(Some(ARRIVAL), |s| Some(s.inline_only))
+        .unwrap_or_default();
     for (kind, attrs) in exporters {
         let step = Vertex::new(build, &format!("exporting to {}", exporter_name(kind)));
         let result = (|| -> Result<(), String> {
@@ -291,6 +295,11 @@ fn export(
                         build.session()?.send_stream(&tar, &[])?;
                         step.status("sending tarball", tar.len() as u64);
                     } else {
+                        let mut files = files;
+                        // What buildx adds on its own stays in the image only.
+                        if !inline_only {
+                            files.extend(statement_files(&image)?);
+                        }
                         build.session()?.send_folder(&files, &[])?;
                         step.status("copying files", 0);
                     }
@@ -332,13 +341,40 @@ fn exporter_name(kind: &str) -> &str {
     }
 }
 
+/// The statements of an image as the files a `local` output gets.
+fn statement_files(image: &[u8]) -> Result<Vec<crate::image::Node>, String> {
+    let statements = crate::attest::statements(image)?;
+    Ok(statements
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, statement))| {
+            let nth = statements[..i].iter().filter(|(k, _)| k == kind).count();
+            crate::image::Node {
+                path: format!("/{}", crate::attest::file_name(kind, nth)),
+                mode: crate::files::S_IFREG | 0o644,
+                uid: 0,
+                gid: 0,
+                data: statement.to_string().into_bytes().into(),
+            }
+        })
+        .collect())
+}
+
 /// The same image with this name in it.
 fn rename(image: &[u8], name: Option<&String>) -> Result<Vec<u8>, String> {
     let (_, layers) = crate::image::blobs(image)?;
     let config = crate::image::read_bytes(image)?.config;
     let layers: Vec<&[u8]> = layers.iter().map(Vec::as_slice).collect();
     let name = name.map(|n| crate::store::name_full(n));
-    Ok(crate::image::pack_layers(&layers, &config, name.as_deref()))
+    let renamed = crate::image::pack_layers(&layers, &config, name.as_deref());
+    let predicates: Vec<_> = crate::attest::statements(image)?
+        .into_iter()
+        .map(|(kind, statement)| (kind, statement["predicate"].clone()))
+        .collect();
+    if predicates.is_empty() {
+        return Ok(renamed);
+    }
+    Ok(crate::attest::attach(&renamed, &predicates, name.as_deref())?.0)
 }
 
 fn push(build: &Arc<Build>, name: &str) -> Result<(), String> {
@@ -545,6 +581,15 @@ fn options(attrs: &Attrs) -> Vec<String> {
             add("--label", format!("{name}={v}"));
         } else {
             match k.as_str() {
+                "attest:provenance" => add("--provenance", v.clone()),
+                "attest:sbom" => add(
+                    "--sbom",
+                    if v.is_empty() {
+                        "true".into()
+                    } else {
+                        v.clone()
+                    },
+                ),
                 "target" => add("--target", v.clone()),
                 "platform" => add("--platform", v.clone()),
                 "shm-size" => add("--shm-size", v.clone()),
@@ -598,6 +643,12 @@ fn dockerfile(
 ) -> Result<Built, String> {
     if let Some(request) = attrs.get("requestid") {
         return Err(format!("unsupported frontend request: {request}"));
+    }
+    if attrs
+        .get("attest:provenance")
+        .is_some_and(|v| v.contains("inline-only=true"))
+    {
+        build.update(|s| s.inline_only = true);
     }
     let session = build.session()?;
     let dir =

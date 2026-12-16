@@ -1,6 +1,7 @@
 //! `docker build` (and `image build`, `buildx build`): flags, contexts (folder, tar from a file,
 //! `-` or a URL, git repository), and where the result goes.
 
+use crate::attest;
 use crate::build_cache::remote;
 use crate::{dockerfile, image, store, tar};
 use std::path::{Path, PathBuf};
@@ -68,7 +69,7 @@ const SWITCHES: &[&str] = &[
 
 /// Options that are accepted and have nothing to act on here; named in a warning. The memory
 /// and CPU ones are not among them: BuildKit ignores those too, and so does Elfo, silently.
-const IGNORED: &[&str] = &["--provenance", "--sbom", "--attest", "--call"];
+const IGNORED: &[&str] = &["--call"];
 
 #[derive(Default)]
 struct Options {
@@ -81,6 +82,8 @@ struct Options {
     secrets: Vec<(String, PathBuf)>,
     /// `--ssh id[=socket]`.
     ssh: Vec<(String, String)>,
+    /// `--provenance`, `--sbom` and `--attest`, in the order given.
+    attest: Vec<(String, String)>,
     iidfile: Option<String>,
     pull: bool,
     quiet: bool,
@@ -92,6 +95,84 @@ struct Options {
     cache_from: Vec<String>,
     cache_to: Vec<String>,
     run_flags: Vec<String>,
+}
+
+fn now() -> String {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    crate::engine::iso8601(since.map_or(0, |d| d.as_secs()))
+}
+
+/// `provenance.json` and `sbom.spdx.json` beside the files of a `local` output.
+fn write_statements(statements: &[(String, serde_json::Value)], to: &Path) -> Result<(), String> {
+    for (i, (kind, statement)) in statements.iter().enumerate() {
+        let nth = statements[..i].iter().filter(|(k, _)| k == kind).count();
+        let at = to.join(attest::file_name(kind, nth));
+        std::fs::write(&at, statement.to_string()).map_err(|e| format!("{}: {e}", at.display()))?;
+    }
+    Ok(())
+}
+
+/// `--sbom`: runs the generator over the files of the image, as BuildKit's scanner protocol
+/// says, in a stage after the target's, and takes the statements it wrote.
+fn scan(
+    build: &dockerfile::Request,
+    generator: &str,
+) -> Result<Vec<(String, serde_json::Value)>, String> {
+    eprintln!("[loader] generating the SBOM with {generator}");
+    if store::find_image(generator).is_none() {
+        crate::registry::pull(generator, crate::registry::Show::Nothing)?;
+    }
+    let path = store::find_image(generator).ok_or("the generator image is not in the store")?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config = image::read_bytes(&bytes)?.config;
+    let command = [config.entrypoint, config.cmd].concat();
+    if command.is_empty() {
+        return Err(format!("{generator}: the generator has no entrypoint"));
+    }
+    let stage = dockerfile::target_stage(build)?;
+    let text = format!(
+        "{}\nFROM {generator} AS elfo-sbom\n\
+         ENV BUILDKIT_SCAN_DESTINATION=/run/out BUILDKIT_SCAN_SOURCE=/run/src/core\n\
+         USER 0\nWORKDIR /run/out\n\
+         RUN --mount=type=bind,from={stage},target=/run/src/core {}\n",
+        build.text,
+        crate::json::texts_list(&command),
+    );
+    // Its own record: what the scan uses is not part of the image's build.
+    let cache = dockerfile::Cache {
+        off: build.cache.off,
+        ..Default::default()
+    };
+    let scanned = dockerfile::build(
+        &dockerfile::Request {
+            text: &text,
+            context: build.context,
+            args: build.args.clone(),
+            target: Some("elfo-sbom".to_string()),
+            labels: Vec::new(),
+            pull: false,
+            secrets: build.secrets.clone(),
+            ssh: build.ssh.clone(),
+            contexts: build.contexts.clone(),
+            ignore: build.ignore.clone(),
+            cache: &cache,
+            run_flags: build.run_flags.clone(),
+            quiet: true,
+        },
+        None,
+    )?;
+    let mut out = Vec::new();
+    for node in image::read_bytes(&scanned)?.inputs {
+        if node.path.starts_with("/run/out/") && node.path.ends_with(".spdx.json") {
+            let statement: serde_json::Value = serde_json::from_slice(&node.data)
+                .map_err(|e| format!("{generator}: {}: {e}", node.path))?;
+            out.push((attest::SPDX.to_string(), statement["predicate"].clone()));
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("{generator}: the generator wrote no *.spdx.json"));
+    }
+    Ok(out)
 }
 
 /// A source of cache that cannot be read leaves the build without it, as in Docker.
@@ -222,6 +303,9 @@ fn parse(a: &[String]) -> Result<Options, String> {
                 "--ssh" => {
                     let (id, from) = v.split_once('=').unwrap_or((&v, ""));
                     o.ssh.push((id.to_string(), from.to_string()));
+                }
+                "--provenance" | "--sbom" | "--attest" => {
+                    o.attest.push((key.to_string(), v));
                 }
                 "--iidfile" => o.iidfile = Some(v),
                 "--network" => match v.as_str() {
@@ -646,25 +730,55 @@ fn run(a: &[String]) -> Result<(), String> {
             inline: to.iter().any(|s| s.kind == "inline"),
             used: Default::default(),
             shipped: Default::default(),
+            materials: Default::default(),
         };
-        let tar = dockerfile::build(
-            &dockerfile::Request {
-                text: &text,
-                context: &ctx,
+        // As buildx does, an image that is kept or pushed gets the minimal provenance.
+        let mut wanted = attest::Wanted::default();
+        let unasked = std::env::var("BUILDX_NO_DEFAULT_ATTESTATIONS").is_ok_and(|v| v != "0");
+        if (to_store || o.push) && !unasked {
+            wanted.flag("--provenance", "mode=min")?;
+        }
+        for (flag, value) in &o.attest {
+            wanted.flag(flag, value)?;
+        }
+        let started = now();
+        let request = dockerfile::Request {
+            text: &text,
+            context: &ctx,
+            args: o.args.clone(),
+            target: o.target.clone(),
+            labels: o.labels.clone(),
+            pull: o.pull,
+            secrets,
+            ssh,
+            contexts: o.contexts.clone(),
+            ignore,
+            cache: &cache,
+            run_flags: o.run_flags.clone(),
+            quiet: o.quiet,
+        };
+        let mut tar = dockerfile::build(&request, main_name.as_deref())?;
+        let mut predicates = Vec::new();
+        if let Some(generator) = &wanted.sbom {
+            predicates.extend(scan(&request, generator)?);
+        }
+        if let Some(p) = &wanted.provenance {
+            let facts = attest::Facts {
+                dockerfile: text.clone(),
+                source: file.to_string(),
+                target: o.target.clone().unwrap_or_default(),
                 args: o.args.clone(),
-                target: o.target.clone(),
-                labels: o.labels.clone(),
-                pull: o.pull,
-                secrets,
-                ssh,
-                contexts: o.contexts.clone(),
-                ignore,
-                cache: &cache,
-                run_flags: o.run_flags.clone(),
-                quiet: o.quiet,
-            },
-            main_name.as_deref(),
-        )?;
+                materials: cache.materials.borrow().clone(),
+                started,
+                finished: now(),
+            };
+            let (kind, predicate) = attest::provenance(p, &facts);
+            predicates.push((kind.to_string(), predicate));
+        }
+        let mut statements = Vec::new();
+        if !predicates.is_empty() {
+            (tar, statements) = attest::attach(&tar, &predicates, main_name.as_deref())?;
+        }
         for spec in &to {
             export_cache(spec, &cache)?;
         }
@@ -688,6 +802,7 @@ fn run(a: &[String]) -> Result<(), String> {
                     let d = if dest.is_empty() { "." } else { dest };
                     std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
                     write_local(&tar, Path::new(d))?;
+                    write_statements(&statements, Path::new(d))?;
                 }
                 "docker" | "image" => {}
                 other => {
