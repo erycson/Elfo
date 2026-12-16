@@ -42,7 +42,8 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 | `--platform` | 仅接受 `linux/amd64` 的变体；其他会报错 |
 | `--secret` | `id=`、`src=` 或 `source=`、`env=` |
 | `--ssh id[=pipe]` | `RUN --mount=type=ssh` 使用的 SSH agent：它的命名管道；不指定时使用 `SSH_AUTH_SOCK` 或 Windows 的 OpenSSH agent。密钥文件需用 `ssh-add` 加入 agent（`docker build` 也接受密钥文件） |
-| `--build-context name=path` | 额外的具名上下文 |
+| `--build-context name=value` | 命名上下文：文件夹、git 仓库或 tarball URL、`docker-image://ref` 或 `oci-layout://文件夹[:tag][@digest]` |
+| `--allow` | `security.insecure`（`RUN --security=insecure` 以特权方式运行）、`device`（`RUN --device=nvidia.com/gpu=all`）和 `network.host` |
 | `--iidfile` | 把镜像 ID 写入文件 |
 | `--no-cache`、`--no-cache-filter 阶段` | 重新执行所有 `RUN`，或指定阶段的 `RUN` |
 | `--check`、`--call=check\|outline\|targets` | BuildKit 的构建检查（规则名相同，支持 `# check=skip=...;error=true`）、目标阶段的参数、密钥和代理，或各阶段列表，均不执行构建；正常构建会在结束时列出警告 |

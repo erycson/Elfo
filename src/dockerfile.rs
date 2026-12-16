@@ -63,6 +63,8 @@ pub struct Request<'a> {
     pub cache: &'a Cache,
     /// `run` options of each `RUN`: `--network`, `--add-host`, `--shm-size`, `--ulimit`.
     pub run_flags: Vec<String>,
+    /// `--allow`: `security.insecure`, `network.host`, `device`.
+    pub allow: Vec<String>,
     pub quiet: bool,
 }
 
@@ -870,8 +872,64 @@ fn load_image(name: &str, pull: bool) -> Result<Base, String> {
         }
     };
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let img = image::read_bytes(&bytes)?;
-    let (_, layers) = image::blobs(&bytes)?;
+    base_of(&bytes)
+}
+
+/// `oci-layout://folder[:tag][@digest]`: an image of an OCI image layout.
+fn layout_image(reference: &str) -> Result<Base, String> {
+    let (rest, digest) = match reference.split_once('@') {
+        Some((r, d)) => (r, Some(d)),
+        None => (reference, None),
+    };
+    // A colon of the drive letter is not the one of a tag.
+    let (folder, tag) = match rest.rsplit_once(':') {
+        Some((f, t)) if f.len() > 1 && !t.contains(['/', '\\']) => (f, Some(t)),
+        _ => (rest, None),
+    };
+    let root = Path::new(folder);
+    let index = root.join("index.json");
+    let text = std::fs::read(&index).map_err(|e| format!("{}: {e}", index.display()))?;
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&text).map_err(|e| format!("oci-layout index.json: {e}"))?;
+    let entry = index["manifests"]
+        .as_array()
+        .and_then(|list| {
+            list.iter().find(|m| match (digest, tag) {
+                (Some(d), _) => m["digest"] == d,
+                (None, Some(t)) => m["annotations"]["org.opencontainers.image.ref.name"] == t,
+                (None, None) => true,
+            })
+        })
+        .cloned()
+        .or_else(|| digest.map(|d| serde_json::json!({"digest": d})))
+        .ok_or(format!(
+            "oci-layout://{reference}: no such image in index.json"
+        ))?;
+    index["manifests"] = serde_json::json!([entry]);
+    let mut tar = crate::tar::Writer::default();
+    let mut add = |path: &str, data: Vec<u8>| {
+        tar.write(&crate::tar::Item {
+            path: path.to_string(),
+            kind: crate::tar::FILE,
+            mode: 0o644,
+            data,
+            ..crate::tar::Item::default()
+        });
+    };
+    add("index.json", index.to_string().into_bytes());
+    let blobs = root.join("blobs").join("sha256");
+    for file in std::fs::read_dir(&blobs).map_err(|e| format!("{}: {e}", blobs.display()))? {
+        let file = file.map_err(|e| e.to_string())?;
+        let name = file.file_name().to_string_lossy().into_owned();
+        let data = std::fs::read(file.path()).map_err(|e| format!("{name}: {e}"))?;
+        add(&format!("blobs/sha256/{name}"), data);
+    }
+    base_of(&tar.close())
+}
+
+fn base_of(bytes: &[u8]) -> Result<Base, String> {
+    let img = image::read_bytes(bytes)?;
+    let (_, layers) = image::blobs(bytes)?;
     Ok(Base {
         nodes: img
             .inputs
@@ -889,6 +947,9 @@ fn load_image(name: &str, pull: bool) -> Result<Base, String> {
 fn named_context(value: &str, pull: bool) -> Result<Base, String> {
     if let Some(r) = value.strip_prefix("docker-image://") {
         return load_image(r, pull);
+    }
+    if let Some(layout) = value.strip_prefix("oci-layout://") {
+        return layout_image(layout);
     }
     let folder = if crate::builder::is_git(value) || value.starts_with("http") {
         Some(crate::builder::context_dir(value)?)
@@ -1229,9 +1290,27 @@ impl Builder<'_> {
                 Some(("network", "default" | "host")) => {}
                 Some(("security", "sandbox")) => {}
                 Some(("security", "insecure")) => {
-                    return Err(
-                        "RUN --security=insecure needs the security.insecure entitlement".into(),
-                    );
+                    if !p.allow.iter().any(|a| a == "security.insecure") {
+                        return Err(
+                            "RUN --security=insecure needs the security.insecure entitlement"
+                                .into(),
+                        );
+                    }
+                    flags.push("--privileged".into());
+                }
+                Some(("device", v)) => {
+                    let mut parts = v.split(',');
+                    let device = parts.next().unwrap_or_default();
+                    let required = parts.any(|x| x == "required" || x == "required=true");
+                    if !p.allow.iter().any(|a| a == "device") {
+                        return Err("RUN --device needs the device entitlement".into());
+                    }
+                    // The only CDI devices a host of Elfo has are its GPUs.
+                    if device.starts_with("nvidia.com/gpu") {
+                        flags.push("--gpus=all".into());
+                    } else if required {
+                        return Err(format!("unresolvable CDI devices {device}"));
+                    }
                 }
                 _ => return Err(format!("unknown flag: --{flag}")),
             }
@@ -2047,6 +2126,7 @@ mod tests {
             cache: &Cache::default(),
             ssh: vec![],
             run_flags: vec![],
+            allow: vec![],
             quiet: true,
         };
         let tar = build(&p, Some("t:1")).unwrap();
@@ -2090,6 +2170,7 @@ STOPSIGNAL SIGINT
             cache: &Cache::default(),
             ssh: vec![],
             run_flags: vec![],
+            allow: vec![],
             quiet: true,
         };
         let tar = build(&p, Some("t:2")).unwrap();

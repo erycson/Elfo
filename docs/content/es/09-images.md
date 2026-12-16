@@ -42,7 +42,8 @@ Contextos: una carpeta, un archivo tar, `-` (un tar por la entrada estándar), u
 | `--platform` | Solo se aceptan las variantes `linux/amd64`; las demás son un error |
 | `--secret` | `id=`, `src=` o `source=`, `env=` |
 | `--ssh id[=pipe]` | El agente SSH de `RUN --mount=type=ssh`: su named pipe; sin él, `SSH_AUTH_SOCK` o el agente OpenSSH de Windows. Un archivo de clave se añade al agente con `ssh-add` (`docker build` también acepta archivos de clave) |
-| `--build-context name=path` | Contextos con nombre adicionales |
+| `--build-context name=value` | Un contexto con nombre: una carpeta, un repositorio git o URL de tarball, `docker-image://ref` u `oci-layout://carpeta[:tag][@digest]` |
+| `--allow` | `security.insecure` (`RUN --security=insecure` se ejecuta con privilegios), `device` (`RUN --device=nvidia.com/gpu=all`) y `network.host` |
 | `--iidfile` | Escribe el ID de la imagen en un archivo |
 | `--no-cache`, `--no-cache-filter etapa` | Ejecutan de nuevo todos los `RUN`, o los de las etapas indicadas |
 | `--check`, `--call=check\|outline\|targets` | Las comprobaciones de build de BuildKit (los mismos nombres de regla y `# check=skip=...;error=true`), los argumentos, secretos y agentes del objetivo, o las etapas, sin construir; un build lista las advertencias al final |

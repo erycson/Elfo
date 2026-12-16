@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 /// Options that take a value (the next word, or `=value`).
 pub const VALUE_FLAGS: &[&str] = &[
+    "--allow",
     "-t",
     "--tag",
     "-f",
@@ -95,6 +96,8 @@ struct Options {
     cache_from: Vec<String>,
     cache_to: Vec<String>,
     run_flags: Vec<String>,
+    /// `--allow`: the entitlements the Dockerfile may use.
+    allow: Vec<String>,
     /// `--check`, `--call`: answers about the Dockerfile instead of building.
     call: Option<String>,
 }
@@ -227,6 +230,7 @@ fn scan(
             ignore: build.ignore.clone(),
             cache: &cache,
             run_flags: build.run_flags.clone(),
+            allow: build.allow.clone(),
             quiet: true,
         },
         None,
@@ -378,6 +382,13 @@ fn parse(a: &[String]) -> Result<Options, String> {
                     o.attest.push((key.to_string(), v));
                 }
                 "--iidfile" => o.iidfile = Some(v),
+                "--allow" => {
+                    let name = v.split(['=', ',']).next().unwrap_or_default();
+                    if !["security.insecure", "network.host", "device"].contains(&name) {
+                        return Err(format!("--allow {v}: unknown entitlement"));
+                    }
+                    o.allow.push(name.to_string());
+                }
                 "--call" => o.call = Some(v),
                 "--network" => match v.as_str() {
                     "default" | "host" => {}
@@ -849,6 +860,7 @@ fn run(a: &[String]) -> Result<u8, String> {
             ignore,
             cache: &cache,
             run_flags: o.run_flags.clone(),
+            allow: o.allow.clone(),
             quiet: o.quiet,
         };
         let mut tar = dockerfile::build(&request, main_name.as_deref())?;

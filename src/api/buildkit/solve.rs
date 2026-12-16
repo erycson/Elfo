@@ -258,7 +258,13 @@ pub fn control(call: Call, request: &[u8]) -> io::Result<()> {
         imports: proto::all(options, 5).map(cache_entry).collect(),
         exports: proto::all(options, 4).map(cache_entry).collect(),
     };
-    build.update(|b| b.cache = Some(cache));
+    let allow: Vec<String> = proto::all(request, 9)
+        .map(|e| String::from_utf8_lossy(e).into_owned())
+        .collect();
+    build.update(|b| {
+        b.cache = Some(cache);
+        b.allow = allow;
+    });
     let session = proto::string(request, 5);
     if !session.is_empty()
         && let Some(s) = session_of(&session)
@@ -711,6 +717,12 @@ fn dockerfile(
     let dir = scratch.0.as_path();
     let file = attrs.get("filename").map_or("Dockerfile", String::as_str);
     let mut args = options(attrs);
+    for allowed in build
+        .wait(Some(ARRIVAL), |s| Some(s.allow.clone()))
+        .unwrap_or_default()
+    {
+        args.extend(["--allow".to_string(), allowed]);
+    }
     let mut text = String::new();
     let remote = attrs.get("context").map(String::as_str);
     let context_arg = match remote {

@@ -42,7 +42,8 @@ Contexts: a folder, a tar file, `-` (a tar on stdin), an http(s) tarball, or a g
 | `--platform` | Only `linux/amd64` variants are accepted; others are an error |
 | `--secret` | `id=`, `src=` or `source=`, `env=` |
 | `--ssh id[=pipe]` | The SSH agent of `RUN --mount=type=ssh`: its named pipe; without one, `SSH_AUTH_SOCK` or the Windows OpenSSH agent. A key file is added to the agent with `ssh-add` (`docker build` also takes key files) |
-| `--build-context name=path` | Additional named contexts |
+| `--build-context name=value` | A named context: a folder, a git repository or tarball URL, `docker-image://ref` or `oci-layout://folder[:tag][@digest]` |
+| `--allow` | `security.insecure` (`RUN --security=insecure` runs privileged), `device` (`RUN --device=nvidia.com/gpu=all`) and `network.host` |
 | `--iidfile` | Write the image ID to a file |
 | `--no-cache`, `--no-cache-filter stage` | Run every `RUN` again, or those of the named stages |
 | `--check`, `--call=check\|outline\|targets` | The build checks of BuildKit (same rule names and `# check=skip=...;error=true`), the arguments, secrets and agents of the target, or the stages, without building; a build lists the warnings at its end |

@@ -547,3 +547,72 @@ fn check_and_call_answer_without_building() {
     assert!(!o.status.success(), "{}", describe(&o));
     assert!(String::from_utf8_lossy(&o.stderr).contains("lint violation"));
 }
+
+#[test]
+fn entitlements_devices_and_an_oci_layout_context() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (home, ctx) = (folder("home-al"), folder("ctx-al"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\n\
+         RUN --security=insecure --device=vendor.com/none [\"/bin/busybox\",\"true\"]\n",
+    )
+    .expect("write");
+    let c = ctx.to_str().expect("utf8");
+    let o = elfo(&home, &["build", "-t", "x", c]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("security.insecure"));
+    let layout = ctx.join("layout.tar");
+    ok(
+        &home,
+        &[
+            "build",
+            "-t",
+            "base:1",
+            "--allow",
+            "security.insecure",
+            "--allow",
+            "device",
+            c,
+        ],
+    );
+    let oci = format!("type=oci,dest={}", layout.display());
+    ok(
+        &home,
+        &[
+            "build",
+            "-o",
+            &oci,
+            "--allow",
+            "security.insecure",
+            "--allow",
+            "device",
+            c,
+        ],
+    );
+    let dir = folder("layout-al");
+    tar::Archive::new(std::fs::File::open(&layout).expect("open"))
+        .unpack(&dir)
+        .expect("unpack");
+    ok(&home, &["rmi", "base:1"]);
+    let user = folder("user-al");
+    std::fs::write(
+        user.join("Dockerfile"),
+        "FROM base\nRUN [\"/bin/busybox\",\"true\"]\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &[
+            "build",
+            "-t",
+            "over:1",
+            "--build-context",
+            &format!("base=oci-layout://{}", dir.display()),
+            user.to_str().expect("utf8"),
+        ],
+    );
+}
