@@ -50,6 +50,12 @@ sound, game controllers, the graphics card and a much larger GUI.
 - **GUI:** drag and drop between programs and with Windows, copy and paste of images, mouse
   capture for games, scaling, and the X SHAPE, XFIXES, RandR and GLX extensions.
 
+### Changed
+
+- `execve` costs about half: the code of shared libraries is patched once and reused by forked
+  processes, and unmapping a program no longer copies its pages first. A loop of `/bin/true` went
+  from 20 to 9 ms per turn, and `apt-get install` takes about 20% less time.
+
 ### Fixed
 
 - `rm` on a single file mounted with `-v` deleted the file on Windows; it now fails with
