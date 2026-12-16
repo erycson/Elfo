@@ -49,7 +49,7 @@ pub struct Config {
     /// RFC 3339 time of creation.
     pub created: String,
     pub history: Vec<History>,
-    /// `inline` build cache (the builder's, not the base image's).
+    /// `inline` build cache (the builder's, not the base image's): `"field":value`.
     pub inline_cache: String,
 }
 
@@ -297,8 +297,7 @@ pub fn pack_layers(layers: &[&[u8]], cfg: &Config, name: Option<&str>) -> Vec<u8
     let cache = if cfg.inline_cache.is_empty() {
         String::new()
     } else {
-        let field = crate::build_cache::remote::INLINE;
-        format!("\"{field}\":{},", cfg.inline_cache)
+        format!("{},", cfg.inline_cache)
     };
     let config = format!(
         "{{{cache}\"created\":{},{author}\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Entrypoint\":{},\"Cmd\":{},\"Env\":{},\"WorkingDir\":{},\"User\":{}{extra}}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":{}}},\"history\":{}}}",

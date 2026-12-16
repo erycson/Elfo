@@ -52,7 +52,7 @@ impl Spec {
         self.get("ignore-error") == "true"
     }
 
-    fn folder(&self, names: [&str; 2]) -> Result<&Path, String> {
+    pub(super) fn folder(&self, names: [&str; 2]) -> Result<&Path, String> {
         names
             .iter()
             .map(|n| self.get(n))
@@ -61,14 +61,14 @@ impl Spec {
             .ok_or_else(|| format!("type=local cache needs {}=<folder>", names[0]))
     }
 
-    fn reference(&self) -> Result<&str, String> {
+    pub(super) fn reference(&self) -> Result<&str, String> {
         Some(self.get("ref"))
             .filter(|r| !r.is_empty())
             .ok_or_else(|| "type=registry cache needs ref=<name>".to_string())
     }
 }
 
-fn gzip(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn gzip(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     e.write_all(data).map_err(|e| e.to_string())?;
     e.finish().map_err(|e| e.to_string())
@@ -177,7 +177,7 @@ fn keep(
     Ok(kept)
 }
 
-fn blob_file(folder: &Path, digest: &str) -> Result<std::path::PathBuf, String> {
+pub(super) fn blob_file(folder: &Path, digest: &str) -> Result<std::path::PathBuf, String> {
     let hex = digest
         .strip_prefix("sha256:")
         .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -196,7 +196,7 @@ fn read_index(folder: &Path) -> Result<Vec<Value>, String> {
 const TAG: &str = "org.opencontainers.image.ref.name";
 
 /// The manifest a layout has under `tag`, if any.
-fn tagged(folder: &Path, tag: &str) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn tagged(folder: &Path, tag: &str) -> Result<Option<Vec<u8>>, String> {
     if !folder.join("index.json").is_file() {
         return Ok(None);
     }
@@ -211,7 +211,7 @@ fn tagged(folder: &Path, tag: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// Writes a manifest and its blobs as an OCI image layout, under `tag`.
-fn write_layout(
+pub(super) fn write_layout(
     folder: &Path,
     tag: &str,
     manifest: &[u8],
@@ -384,7 +384,7 @@ pub fn inline_field(entries: &[(String, Vec<u8>)]) -> String {
         .iter()
         .map(|(k, layer)| (k.clone(), format!("sha256:{}", sha256::hex(layer)).into()))
         .collect();
-    Value::Object(map).to_string()
+    format!("\"{INLINE}\":{}", Value::Object(map))
 }
 
 #[cfg(test)]

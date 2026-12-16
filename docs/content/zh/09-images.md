@@ -58,7 +58,7 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 
 每个 `RUN`、`COPY`、`ADD`、`WORKDIR` 和 `VOLUME` 所做的改动保存在 `ELFO_HOME\buildcache` 中，只要它之前的一切相同就会复用：基础镜像、指令、所复制文件的内容、构建参数和 `run` 选项；复用的步骤显示为 `CACHED`。与 Docker 一样，密钥不参与其中。镜像的时间是最后一个实际执行的步骤的时间：完全来自缓存的构建得到同一个镜像，`--no-cache` 得到更新的镜像。`builder prune`（`--filter until=24h`、`--filter id=`、`--filter type=`、`--keep-storage 1GB`）和 `system prune` 会删除它，`system df` 显示其大小。
 
-同一份缓存可通过 `--cache-to` 和 `--cache-from` 传递：到 registry、到文件夹或放在镜像内（`inline`）。与 Docker 一样，`mode=min`（默认）携带其层位于镜像中的步骤，`mode=max` 携带全部步骤。缓存条目是 Elfo 自己的格式：不读取 BuildKit 写入的缓存，BuildKit 也不读取 Elfo 的缓存。
+同一份缓存可通过 `--cache-to` 和 `--cache-from` 传递：到 registry、到文件夹、到 S3 或 Azure Blob，或放在镜像内（`inline`）。与 Docker 一样，`mode=min`（默认）携带其层位于镜像中的步骤，`mode=max` 携带全部步骤。缓存的格式和键就是 BuildKit 自己的，因此一方写入的缓存可被另一方使用。为此，带这类缓存的构建用 Dockerfile 前端 `docker/dockerfile:1.29.0` 生成构建步骤（拉取一次），与使用 `# syntax=` 行一样。`ELFO_CACHE_FRONTEND` 可指定另一个前端，设为 `off` 则保留 Elfo 的构建器和它自己的缓存格式；当该镜像无法拉取以及使用 `type=gha` 时也是如此。键无法精确推导的步骤会重新执行且不会导出（见[兼容性](13-compatibility.md)）。
 
 ### 支持的指令
 

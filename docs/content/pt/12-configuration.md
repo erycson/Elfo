@@ -21,6 +21,7 @@ section: Referência
 | `ELFO_NO_TRAMP` | Se definida (qualquer valor), desativa os stubs de salto para `syscall` e acessos `fs:` | Não definido |
 | `ELFO_NO_FSGSBASE` | Se definida (qualquer valor), emula os acessos `fs:` em vez de usar o registrador FS | Não definido |
 | `ELFO_HUB` | URL base para `search` | `https://hub.docker.com` |
+| `ELFO_CACHE_FRONTEND` | Frontend de Dockerfile de um build com `--cache-from`/`--cache-to`; `off` mantém o construtor e o formato de cache do Elfo | `docker/dockerfile:1.29.0` |
 | `LOADER_TRACE` | Se definida, imprime linhas `[trace]` no stderr | Não definido |
 | `ELFO_DUMP` | Na saída, grava o sistema de arquivos em RAM como um tar de camada no arquivo indicado. Usado pelo `RUN` do Dockerfile. | Não definido |
 

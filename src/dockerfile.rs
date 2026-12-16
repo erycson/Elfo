@@ -46,6 +46,32 @@ pub struct Cache {
     pub materials: std::cell::RefCell<Vec<(String, String)>>,
     /// Those of `used` whose layer is in the image.
     pub shipped: std::cell::RefCell<Vec<String>>,
+    /// The frontend that makes the LLB of this build, for a cache shared with BuildKit.
+    pub frontend: Option<String>,
+    /// The build has a cache and is solved from LLB: its keys are BuildKit's.
+    pub keyed: bool,
+    pub buildkit: std::cell::RefCell<crate::build_cache::records::Session>,
+}
+
+/// The Dockerfile frontend whose LLB gives the cache keys of BuildKit.
+const CACHE_FRONTEND: &str = "docker/dockerfile:1.29.0";
+
+/// The frontend for a build with a cache: the pinned one, or the one `ELFO_CACHE_FRONTEND`
+/// names (`off`: none). Without it, the interpreter and the cache format of Elfo are used.
+pub fn cache_frontend() -> Option<String> {
+    let name = std::env::var("ELFO_CACHE_FRONTEND").unwrap_or_else(|_| CACHE_FRONTEND.to_string());
+    if name.is_empty() || name == "off" {
+        return None;
+    }
+    match load_image(&name, false) {
+        Ok(_) => Some(name),
+        Err(e) => {
+            eprintln!(
+                "[loader] warning: {name}: {e}; the cache is in Elfo's format, which BuildKit does not read"
+            );
+            None
+        }
+    }
 }
 
 pub struct Request<'a> {
@@ -558,7 +584,7 @@ fn put(
     );
 }
 
-fn normalize(c: &str) -> String {
+pub(crate) fn normalize(c: &str) -> String {
     let mut p: Vec<&str> = Vec::new();
     for x in c.split('/') {
         match x {
@@ -592,7 +618,7 @@ fn glob_match(pattern: &[char], s: &[char]) -> bool {
     }
 }
 
-fn glob_match_text(pattern: &str, s: &str) -> bool {
+pub(crate) fn glob_match_text(pattern: &str, s: &str) -> bool {
     glob_match(
         &pattern.chars().collect::<Vec<_>>(),
         &s.chars().collect::<Vec<_>>(),
@@ -1951,7 +1977,9 @@ fn ship(p: &Request, layers: &[&[u8]], config: &mut image::Config) {
         })
         .cloned()
         .collect();
-    if p.cache.inline {
+    if p.cache.inline && p.cache.keyed {
+        config.inline_cache = p.cache.buildkit.borrow().inline_field(layers);
+    } else if p.cache.inline {
         let entries: Vec<(String, Vec<u8>)> = in_image
             .iter()
             .filter_map(|k| Some((k.clone(), crate::build_cache::get(k)?)))
@@ -1973,7 +2001,7 @@ impl Request<'_> {
 
 /// Executes the Dockerfile and returns the target stage's image (tar).
 pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
-    match gateway::frontend_of(p.text, &p.args) {
+    match gateway::frontend_of(p.text, &p.args).or_else(|| p.cache.frontend.clone()) {
         Some(frontend) => gateway::build(p, &frontend, name),
         None => stages(p, name),
     }

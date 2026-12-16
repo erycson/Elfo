@@ -189,6 +189,8 @@ fn elfo(home: &Path, hub: &str, args: &[&str]) -> Output {
         .args(args)
         .env("ELFO_HOME", home)
         .env("ELFO_HUB", hub)
+        // The cache format of Elfo: no frontend is pulled from the mock.
+        .env("ELFO_CACHE_FRONTEND", "off")
         .stdin(Stdio::null())
         .output()
         .expect("run the loader")

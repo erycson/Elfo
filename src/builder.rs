@@ -2,7 +2,7 @@
 //! `-` or a URL, git repository), and where the result goes.
 
 use crate::attest;
-use crate::build_cache::remote;
+use crate::build_cache::{records, remote};
 use crate::{dockerfile, image, store, tar};
 use std::path::{Path, PathBuf};
 
@@ -250,7 +250,7 @@ fn scan(
 }
 
 /// A source of cache that cannot be read leaves the build without it, as in Docker.
-fn import_cache(spec: &remote::Spec) {
+fn import_cache(spec: &remote::Spec, cache: &dockerfile::Cache) {
     if spec.kind == "inline" {
         return;
     }
@@ -261,7 +261,19 @@ fn import_cache(spec: &remote::Spec) {
         .unwrap_or_default();
     eprintln!("[loader] importing cache manifest from {name}");
     crate::progress::start(&format!("importing cache manifest from {name}"));
-    let result = remote::import(spec);
+    // A cache of BuildKit's is matched as the build goes; one of Elfo's is brought here.
+    let found = match cache.keyed {
+        true => records::import(spec),
+        false => Ok(None),
+    };
+    let result = match found {
+        Ok(Some(import)) => {
+            cache.buildkit.borrow_mut().imports.push(import);
+            Ok(0)
+        }
+        Ok(None) => remote::import(spec),
+        Err(e) => Err(e),
+    };
     if let Err(e) = &result {
         eprintln!("[loader] warning: importing cache from {name}: {e}");
     }
@@ -288,7 +300,16 @@ fn export_cache(spec: &remote::Spec, cache: &dockerfile::Cache) -> Result<(), St
         "gha" => "exporting cache to GitHub Actions Cache".to_string(),
         kind => format!("exporting cache to {kind}"),
     });
-    let result = remote::export(spec, &entries);
+    let shared = match cache.keyed {
+        // `inline` is in the image already.
+        true if spec.kind != "inline" => cache.buildkit.borrow().export(spec),
+        _ => Ok(false),
+    };
+    let result = match shared {
+        Ok(true) => Ok(()),
+        Ok(false) => remote::export(spec, &entries),
+        Err(e) => Err(e),
+    };
     crate::progress::done(result.as_ref().err().map(String::as_str));
     match result {
         Err(e) if spec.ignores_errors() => {
@@ -836,12 +857,21 @@ fn run(a: &[String]) -> Result<u8, String> {
         {
             to.push(remote::Spec::parse("type=inline"));
         }
-        if !o.no_cache {
-            for spec in o.cache_from.iter().map(|s| remote::Spec::parse(s)) {
-                import_cache(&spec);
-            }
-        }
+        // A cache is shared with BuildKit through the LLB of a Dockerfile frontend.
+        // (Not through `gha`, whose BuildKit layout is not written here.)
+        let from = o.cache_from.iter().filter(|_| !o.no_cache);
+        let cached = from
+            .map(|s| remote::Spec::parse(s).kind)
+            .chain(to.iter().map(|s| s.kind.clone()))
+            .any(|kind| kind != "gha");
+        let pinned = match cached && frontend.is_none() {
+            true => dockerfile::cache_frontend(),
+            false => None,
+        };
         let cache = dockerfile::Cache {
+            keyed: cached && (frontend.is_some() || pinned.is_some()),
+            frontend: pinned,
+            buildkit: Default::default(),
             off: o.no_cache,
             off_stages: o.no_cache_stages.clone(),
             inline: to.iter().any(|s| s.kind == "inline"),
@@ -849,6 +879,11 @@ fn run(a: &[String]) -> Result<u8, String> {
             shipped: Default::default(),
             materials: Default::default(),
         };
+        if !o.no_cache {
+            for spec in o.cache_from.iter().map(|s| remote::Spec::parse(s)) {
+                import_cache(&spec, &cache);
+            }
+        }
         // As buildx does, an image that is kept or pushed gets the minimal provenance.
         let mut wanted = attest::Wanted::default();
         let unasked = std::env::var("BUILDX_NO_DEFAULT_ATTESTATIONS").is_ok_and(|v| v != "0");

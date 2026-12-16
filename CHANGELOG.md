@@ -15,6 +15,9 @@ sound, game controllers, the graphics card and a much larger GUI.
   `-o type=docker,dest=file.tar` for a tar archive.
 - A Dockerfile with `# syntax=docker/dockerfile:...` now runs that frontend image, which is
   downloaded once. Before, the built-in builder was used and no download was needed.
+- A build with `--cache-from` or `--cache-to` (other than `type=gha`) makes its steps with the
+  Dockerfile frontend `docker/dockerfile:1.29.0`, downloaded once, so that its cache is
+  BuildKit's. `ELFO_CACHE_FRONTEND=off` keeps the built-in builder and Elfo's own cache format.
 - `--privileged` now also gives the graphics card, the sound devices (the microphone included)
   and the game controllers.
 - `amixer sset` in a container with a sound card changes the volume of Windows.
@@ -29,6 +32,9 @@ sound, game controllers, the graphics card and a much larger GUI.
   GitHub Actions; SSH agent forwarding and key files; provenance and SBOM attestations;
   `# syntax=` frontends; `--check` and `--call`; entitlements; `RUN --device`;
   `oci-layout://` contexts; `buildx du`, `prune` and `history`.
+- **Build cache shared with BuildKit:** `--cache-to` and `--cache-from` with `registry`,
+  `local`, `inline`, `s3` and `azblob` write and read BuildKit's format and keys, in `min` and
+  `max` mode: each of the two uses what the other built.
 - **Compose:** provider services and models; `uid`, `gid` and `mode` of secrets and configs;
   `delay` and `window` of the restart policy; services start and stop in parallel.
 - **Networks:** addresses from the configured subnets, IPv6, the embedded DNS server over UDP and
@@ -52,8 +58,10 @@ sound, game controllers, the graphics card and a much larger GUI.
 
 ### Fixed
 
-- `--cache-to` replaced a cache that BuildKit had written under the same name, which lost it; it
-  is now refused.
+- `--cache-to` wrote over a cache that BuildKit had written under the same name, in a format
+  BuildKit cannot read; Elfo's own format is now refused there.
+- With a `# syntax=` frontend, the folders a `COPY --chown` creates above its destination now
+  belong to the given owner, as with BuildKit, and a step taken from the cache shows `CACHED`.
 - `rm` on a single file mounted with `-v` deleted the file on Windows; it now fails with
   `EBUSY`, as on Linux.
 - `apt-get` on Debian and Ubuntu images stopped with "stack smashing detected".
@@ -66,8 +74,8 @@ sound, game controllers, the graphics card and a much larger GUI.
 
 ### Still different from Docker
 
-The compatibility page of the documentation has the full list. The largest items: the build
-cache cannot be exchanged with BuildKit's; Vulkan and OpenGL get no card in a program executed
+The compatibility page of the documentation has the full list. The largest items: the
+`gha` build cache is not BuildKit's; Vulkan and OpenGL get no card in a program executed
 after `fork` when the parent had used it; `macvlan` and `ipvlan` cannot reach the physical
 network without administrator rights; NFS `sec=krb5` is not supported; a program that fills new
 memory with zeros can slip past the memory limit.

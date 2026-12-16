@@ -21,6 +21,7 @@ section: Reference
 | `ELFO_NO_TRAMP` | If set (any value), disables jump stubs for `syscall` and `fs:` accesses | Unset |
 | `ELFO_NO_FSGSBASE` | If set (any value), emulates `fs:` accesses instead of using the FS register | Unset |
 | `ELFO_HUB` | Base URL for `search` | `https://hub.docker.com` |
+| `ELFO_CACHE_FRONTEND` | Dockerfile frontend of a build with `--cache-from`/`--cache-to`; `off` keeps the builder and cache format of Elfo | `docker/dockerfile:1.29.0` |
 | `LOADER_TRACE` | If set, prints `[trace]` lines to stderr | Unset |
 | `ELFO_DUMP` | At exit, writes the RAM file system as a layer tar to the given file. Used by Dockerfile `RUN`. | Unset |
 

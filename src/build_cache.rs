@@ -2,7 +2,9 @@
 //! An entry is a layer with whiteouts, `<key>.tar`, in `ELFO_HOME\buildcache`; [`remote`]
 //! carries them elsewhere.
 
+pub mod buildkit;
 mod cloud;
+pub mod records;
 pub mod remote;
 
 use crate::image::{self, Node};

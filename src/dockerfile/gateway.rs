@@ -301,6 +301,7 @@ impl Bridge<'_, '_> {
             nodes: Arc::new(base.nodes),
             layers: base.layers.iter().map(|l| Arc::new(l.to_vec())).collect(),
             key: base.key,
+            cache: None,
         };
         Ok((out, vec![("containerimage.config".to_string(), config)]))
     }
@@ -587,6 +588,7 @@ pub fn build(p: &Request, line: &str, name: Option<&str>) -> Result<Vec<u8>, Str
         config.labels.retain(|(c, _)| c != k);
         config.labels.push((k.clone(), v.clone()));
     }
+    p.cache.buildkit.borrow_mut().target = returned.out.cache;
     let mut layers: Vec<&[u8]> = returned.out.layers.iter().map(|l| l.as_slice()).collect();
     super::ship(p, &layers, &mut config);
     // An image needs a layer, if only an empty one.

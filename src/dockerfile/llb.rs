@@ -6,10 +6,11 @@ use super::{
     normalize, parent, put,
 };
 use crate::api::proto::{self, Value};
+use crate::build_cache::buildkit;
 use crate::files::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::image::{self, Config, Node};
 use crate::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,6 +23,8 @@ pub struct Out {
     pub key: String,
     /// When the last of the steps it comes from was made; `None` for what no step made.
     pub time: Option<u64>,
+    /// Its BuildKit cache key.
+    pub cache: Option<usize>,
 }
 
 impl Out {
@@ -42,6 +45,7 @@ impl Out {
             layers,
             key,
             time: self.time,
+            cache: None,
         }
     }
 }
@@ -203,6 +207,17 @@ pub struct Solver<'a, 'b> {
     lines: HashMap<String, (String, String, usize, usize)>,
     /// The failure was already placed: the innermost operation is the one that says where.
     placed: bool,
+    /// The BuildKit cache key of each output.
+    keys: HashMap<(String, i64), Option<usize>>,
+    /// The operations the cache did not have.
+    missed: HashSet<String>,
+}
+
+/// What the BuildKit cache needs of an operation.
+struct Plan {
+    map: buildkit::CacheMap,
+    outputs: Vec<i64>,
+    inputs: Vec<(String, i64)>,
 }
 
 impl<'a, 'b> Solver<'a, 'b> {
@@ -216,6 +231,8 @@ impl<'a, 'b> Solver<'a, 'b> {
             solved: HashMap::new(),
             lines: HashMap::new(),
             placed: false,
+            keys: HashMap::new(),
+            missed: HashSet::new(),
         }
     }
 
@@ -292,13 +309,300 @@ impl<'a, 'b> Solver<'a, 'b> {
                 .get(digest)
                 .cloned()
                 .ok_or_else(|| format!("unknown operation {digest}"))?;
-            let outputs = self.op(digest, &op).inspect_err(|_| self.place(digest))?;
+            let outputs = match self.restore(digest) {
+                Some(found) => found,
+                None => self.make(digest, &op)?,
+            };
             self.solved.insert(digest.to_string(), outputs);
         }
         usize::try_from(index)
             .ok()
             .and_then(|i| self.solved[digest].get(i).cloned())
             .ok_or_else(|| format!("{digest} has no output {index}"))
+    }
+
+    // ---- the cache of BuildKit ----
+
+    /// The inputs, outputs and `CacheMap` of an operation whose key can be derived.
+    fn plan(&self, digest: &str) -> Option<Plan> {
+        let op = self.ops.get(digest)?;
+        let inputs: Vec<(String, i64)> = proto::all(op, 1)
+            .map(|i| (proto::string(i, 1), signed(i, 2)))
+            .collect();
+        let count = inputs.len();
+        let (map, outputs) = if let Some(exec) = message(op, 2) {
+            let mut outputs = Vec::new();
+            for m in proto::all(exec, 2) {
+                let readonly = proto::uint(m, 5) != 0;
+                let root = proto::string(m, 3) == "/";
+                if proto::uint(m, 6) != 0 || (readonly && !root) || signed(m, 4) < 0 {
+                    continue;
+                }
+                // The output of a part of a mount is not the one BuildKit keeps.
+                if !matches!(proto::string(m, 2).as_str(), "" | "/") {
+                    return None;
+                }
+                outputs.push(signed(m, 4));
+            }
+            (buildkit::exec(exec, message(op, 10), count)?, outputs)
+        } else if let Some(file) = message(op, 4) {
+            let outputs = proto::all(file, 2)
+                .map(|a| signed(a, 3))
+                .filter(|&o| o >= 0)
+                .collect();
+            (buildkit::file(file, count)?, outputs)
+        } else {
+            (buildkit::merge(message(op, 6)?, count), vec![0])
+        };
+        Some(Plan {
+            map,
+            outputs,
+            inputs,
+        })
+    }
+
+    /// The key of the output `index` of an operation, linked to what is known of its inputs
+    /// without solving them.
+    fn key_of(&mut self, digest: &str, index: i64) -> Option<usize> {
+        let at = (digest.to_string(), index);
+        if let Some(&key) = self.keys.get(&at) {
+            return key;
+        }
+        let key = self.new_key(digest, index);
+        self.keys.insert(at, key);
+        key
+    }
+
+    fn new_key(&mut self, digest: &str, index: i64) -> Option<usize> {
+        if let Some(source) = message(self.ops.get(digest)?, 3) {
+            let identifier = proto::string(source, 1);
+            let name = identifier.strip_prefix("docker-image://")?;
+            let (tagged, pinned) = name.split_once('@')?;
+            // The key names what is pinned: the image here must be that one. An image only
+            // Elfo has is pinned to its id, a key BuildKit never derives.
+            let known = [tagged, name]
+                .iter()
+                .any(|n| match crate::images::repo_digest(n) {
+                    Some(digest) => digest == pinned,
+                    None => super::stored(n)
+                        .and_then(|file| std::fs::read(file).ok())
+                        .and_then(|tar| image::read_bytes(&tar).ok())
+                        .is_some_and(|i| pinned.strip_prefix("sha256:") == Some(&i.id)),
+                });
+            if !known || index != 0 {
+                return None;
+            }
+            let limit = proto::map(source, 2)
+                .into_iter()
+                .find(|(k, _)| k == "image.layerlimit")
+                .and_then(|(_, v)| v.parse().ok());
+            let platform = message(self.ops.get(digest)?, 10);
+            let of = buildkit::image(pinned, platform, limit);
+            let mut session = self.p.cache.buildkit.borrow_mut();
+            return Some(session.graph.key(buildkit::root_key(&of, 0), 0));
+        }
+        let plan = self.plan(digest)?;
+        if !plan.outputs.contains(&index) {
+            return None;
+        }
+        let from: Vec<Option<usize>> = plan
+            .inputs
+            .iter()
+            .map(|(d, i)| self.key_of(d, *i))
+            .collect();
+        let mut session = self.p.cache.buildkit.borrow_mut();
+        let of = buildkit::root_key(&plan.map.digest, index);
+        let key = session.graph.key(of, plan.inputs.len());
+        for (i, (dep, from)) in plan.map.deps.iter().zip(from).enumerate() {
+            if let Some(from) = from {
+                session.graph.link(key, i, &dep.selector, from);
+            }
+        }
+        Some(key)
+    }
+
+    /// Links `keys` to the content of the input `at`, solved as `from`.
+    fn link_content(&mut self, plan: &Plan, at: usize, from: &Out, keys: &[usize]) {
+        let Some(selectors) = &plan.map.deps[at].content else {
+            return;
+        };
+        let local = self
+            .ops
+            .get(&plan.inputs[at].0)
+            .and_then(|op| message(op, 3))
+            .is_some_and(|source| proto::string(source, 1).starts_with("local://"));
+        let Some(content) = buildkit::content(&from.nodes, selectors, local) else {
+            return;
+        };
+        let mut session = self.p.cache.buildkit.borrow_mut();
+        let content = session.graph.content(&content);
+        for &key in keys {
+            session.graph.link(key, at, "", content);
+        }
+    }
+
+    /// The outputs of an operation as an imported cache of BuildKit has them: the inputs are
+    /// solved only as far as their content is needed for the keys.
+    fn restore(&mut self, digest: &str) -> Option<Vec<Out>> {
+        if let Some(solved) = self.solved.get(digest) {
+            return Some(solved.clone());
+        }
+        let cache = self.p.cache;
+        if self.missed.contains(digest)
+            || !cache.keyed
+            || cache.off
+            || self.uncached.contains_key(digest)
+            || cache.buildkit.borrow().imports.is_empty()
+        {
+            return None;
+        }
+        self.missed.insert(digest.to_string());
+        let plan = self.plan(digest)?;
+        let keys: Vec<usize> = plan
+            .outputs
+            .iter()
+            .map(|&i| self.key_of(digest, i))
+            .collect::<Option<_>>()?;
+        if keys.is_empty() {
+            return None;
+        }
+        let find = |keys: &[usize]| {
+            let mut session = cache.buildkit.borrow_mut();
+            keys.iter()
+                .map(|&k| session.find(k))
+                .collect::<Option<Vec<_>>>()
+        };
+        // The steps before this one first: what they read of the context is part of their keys.
+        for (input, _) in &plan.inputs {
+            if message(self.ops.get(input)?, 3).is_none() {
+                self.restore(input);
+            }
+        }
+        let found = match find(&keys) {
+            Some(found) => found,
+            None => {
+                for at in 0..plan.inputs.len() {
+                    if plan.map.deps[at].content.is_none() {
+                        continue;
+                    }
+                    let (input, index) = plan.inputs[at].clone();
+                    let source = message(self.ops.get(&input)?, 3).is_some();
+                    let from = if source {
+                        self.output(&input, index).ok()
+                    } else {
+                        let outputs = self.restore(&input);
+                        outputs.and_then(|o| o.get(usize::try_from(index).ok()?).cloned())
+                    };
+                    if let Some(from) = from {
+                        self.link_content(&plan, at, &from, &keys);
+                    }
+                }
+                find(&keys)?
+            }
+        };
+        let mut outputs = Vec::new();
+        for (&key, (chain, time)) in keys.iter().zip(found) {
+            let nodes = self.tree(&chain).ok()?;
+            cache
+                .buildkit
+                .borrow_mut()
+                .graph
+                .result(key, chain.clone(), time);
+            let diffs: Vec<String> = chain.iter().map(|l| buildkit::digest(l)).collect();
+            let diffs: Vec<&str> = diffs.iter().map(String::as_str).collect();
+            outputs.push(Out {
+                nodes: Arc::new(nodes),
+                layers: chain,
+                key: crate::build_cache::key(&diffs),
+                time: Some(time),
+                cache: Some(key),
+            });
+        }
+        if let Some(name) = self.title(digest) {
+            crate::progress::start(&name);
+            crate::progress::cached();
+            crate::progress::done(None);
+            if !crate::progress::enabled() {
+                eprintln!("[loader] CACHED {name}");
+            }
+        }
+        self.solved.insert(digest.to_string(), outputs.clone());
+        Some(outputs)
+    }
+
+    /// What the progress calls a step.
+    fn title(&self, digest: &str) -> Option<String> {
+        let op = self.ops.get(digest)?;
+        if let Some(name) = self.names.get(digest) {
+            return Some(name.clone());
+        }
+        message(op, 2).map(|exec| strings(proto::bytes(exec, 1), 1).join(" "))
+    }
+
+    /// The files of a chain of layers, from those of the longest part of it already solved.
+    fn tree(&self, chain: &[Arc<Vec<u8>>]) -> Result<Nodes, String> {
+        let below = self
+            .solved
+            .values()
+            .flatten()
+            .filter(|o| chain.len() >= o.layers.len() && chain.starts_with(&o.layers))
+            .max_by_key(|o| o.layers.len());
+        let mut nodes = below.map_or_else(Nodes::new, |o| (*o.nodes).clone());
+        for layer in &chain[below.map_or(0, |o| o.layers.len())..] {
+            image::apply_layer(&crate::tar::read(layer)?, &mut nodes)?;
+        }
+        Ok(nodes)
+    }
+
+    /// Records what the solving of an operation made, under its keys.
+    fn keep(&mut self, digest: &str, made: &mut [Out]) {
+        if !self.p.cache.keyed {
+            return;
+        }
+        if self.ops.get(digest).and_then(|op| message(op, 3)).is_some() {
+            if let Some(out) = made.first_mut() {
+                out.cache = self.key_of(digest, 0);
+            }
+            return;
+        }
+        let Some(plan) = self.plan(digest) else {
+            return;
+        };
+        for &index in &plan.outputs {
+            let Some(key) = self.key_of(digest, index) else {
+                continue;
+            };
+            for (at, (input, i)) in plan.inputs.iter().enumerate() {
+                let from = self.solved.get(input);
+                let from = from.and_then(|o| o.get(usize::try_from(*i).ok()?).cloned());
+                if let Some(from) = from {
+                    self.link_content(&plan, at, &from, &[key]);
+                }
+            }
+            if let Some(out) = usize::try_from(index).ok().and_then(|i| made.get_mut(i)) {
+                let time = out.time.unwrap_or_else(crate::containers::now);
+                out.cache = Some(key);
+                let mut session = self.p.cache.buildkit.borrow_mut();
+                session.graph.result(key, out.layers.clone(), time);
+            }
+        }
+    }
+
+    /// Runs an operation the cache did not give at first.
+    fn make(&mut self, digest: &str, op: &[u8]) -> Result<Vec<Out>, String> {
+        // With the inputs solved, the content of all of them is known: the cache may have it.
+        if self.p.cache.keyed && !self.p.cache.buildkit.borrow().imports.is_empty() {
+            for input in proto::all(op, 1) {
+                self.output(&proto::string(input, 1), signed(input, 2))?;
+            }
+            self.missed.remove(digest);
+            if let Some(found) = self.restore(digest) {
+                return Ok(found);
+            }
+        }
+        let mut made = self.op(digest, op).inspect_err(|_| self.place(digest))?;
+        self.keep(digest, &mut made);
+        Ok(made)
     }
 
     fn op(&mut self, digest: &str, op: &[u8]) -> Result<Vec<Out>, String> {
@@ -357,6 +661,7 @@ impl<'a, 'b> Solver<'a, 'b> {
                 layers,
                 key: crate::build_cache::key(&keys),
                 time,
+                cache: None,
             }]);
         }
         if let Some(diff) = message(op, 7) {
@@ -374,6 +679,7 @@ impl<'a, 'b> Solver<'a, 'b> {
                 key: crate::build_cache::key(&["diff", &lower.key, &upper.key]),
                 time: upper.time,
                 layers: vec![Arc::new(layer)],
+                cache: None,
             }]);
         }
         Err("an LLB operation of an unknown kind".to_string())
@@ -743,6 +1049,7 @@ impl<'a, 'b> Solver<'a, 'b> {
                 nodes: Arc::new(nodes),
                 layers: stack,
                 time: crate::build_cache::created(&entry(i)),
+                cache: None,
             };
         }
         Ok(results)
@@ -905,6 +1212,7 @@ fn from_base(base: super::Base) -> Out {
         layers: base.layers.iter().map(|l| Arc::new(l.to_vec())).collect(),
         key: base.key,
         time: None,
+        cache: None,
     }
 }
 
@@ -918,6 +1226,7 @@ fn fresh(nodes: Nodes) -> Out {
         layers: vec![Arc::new(image::layer_of(&all))],
         nodes: Arc::new(nodes),
         time: None,
+        cache: None,
     }
 }
 
@@ -1041,6 +1350,20 @@ struct Copy {
 }
 
 impl Copy {
+    /// The folders missing above `path`, which take the owner of the copy.
+    fn folders(&self, nodes: &mut Nodes, path: &str) {
+        let mut missing = Vec::new();
+        let mut at = parent(path);
+        while at != "/" && !nodes.contains_key(at) {
+            missing.push(at.to_string());
+            at = parent(at);
+        }
+        let (uid, gid) = self.owner.unwrap_or((0, 0));
+        for folder in missing.iter().rev() {
+            put(nodes, folder, S_IFDIR | 0o755, uid, gid, Default::default());
+        }
+    }
+
     /// Whether the entry `name` of a copied folder is wanted.
     fn wants(&self, name: &str) -> bool {
         let matches = |patterns: &[String]| {
@@ -1133,6 +1456,7 @@ fn copy_action(copy: &[u8], nodes: &mut Nodes, from: &Nodes) -> Result<(), Strin
             } else {
                 join(&dest, name)
             };
+            options.folders(nodes, &target);
             if !nodes.contains_key(&target) && target != "/" {
                 options.put(nodes, &target, &node)?;
             }
@@ -1152,6 +1476,7 @@ fn copy_action(copy: &[u8], nodes: &mut Nodes, from: &Nodes) -> Result<(), Strin
         } else {
             dest.clone()
         };
+        options.folders(nodes, &target);
         options.put(nodes, &target, &node)?;
     }
     Ok(())

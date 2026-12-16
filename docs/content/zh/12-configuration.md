@@ -21,6 +21,7 @@ section: 参考
 | `ELFO_NO_TRAMP` | 如果设置（任意值），禁用 `syscall` 和 `fs:` 访问的跳转 stub | 未设置 |
 | `ELFO_NO_FSGSBASE` | 如果设置（任意值），模拟 `fs:` 访问，而不使用 FS 寄存器 | 未设置 |
 | `ELFO_HUB` | `search` 的基础 URL | `https://hub.docker.com` |
+| `ELFO_CACHE_FRONTEND` | 带 `--cache-from`/`--cache-to` 的构建所用的 Dockerfile 前端；`off` 保留 Elfo 的构建器和缓存格式 | `docker/dockerfile:1.29.0` |
 | `LOADER_TRACE` | 如果设置，向 stderr 打印 `[trace]` 行 | 未设置 |
 | `ELFO_DUMP` | 退出时把 RAM 文件系统作为层 tar 写入给定文件。由 Dockerfile `RUN` 使用。 | 未设置 |
 

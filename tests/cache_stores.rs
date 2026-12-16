@@ -168,6 +168,7 @@ fn the_build_cache_travels_by_object_stores() {
                 .args(["build", "-t", "x", flag, &format!("{store},mode=max"), "."])
                 .current_dir(&ctx)
                 .env("ELFO_HOME", folder(&format!("home-stores-{home}-{i}")))
+                .env("ELFO_CACHE_FRONTEND", "off")
                 .output()
                 .expect("run the loader");
             assert!(o.status.success(), "{}", describe(&o));

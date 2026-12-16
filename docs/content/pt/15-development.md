@@ -21,7 +21,7 @@ Alguns arquivos-fonte usam fins de linha CRLF. Preserve os fins de linha de cada
 
 Os testes unitários ficam junto do código. Os testes de integração ficam em `tests\`; eles executam o binário real `elfo` (`env!("CARGO_BIN_EXE_elfo")`) contra as fixtures e definem `ELFO_HOME` como uma pasta temporária. Os helpers compartilhados estão em `tests\common\mod.rs`: `fixture`, `run_loader` e `describe`.
 
-Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls` e `cut`.
+Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls` e `cut`.
 
 ## Fixtures
 
@@ -43,7 +43,7 @@ Uma linha por módulo em `src\`.
 | `afd` | Espera em sockets pelo AFD poll do NTDLL |
 | `alu` | Operações inteiras x86 com flags, para a emulação com prefixo `fs` |
 | `api`, `api/*` | Servidor da Docker Engine API |
-| `build_cache` | Resultados de `RUN` por chave de conteúdo, pastas de `--cache-to`/`--cache-from` e limpeza |
+| `build_cache` | Resultados de `RUN` por chave de conteúdo, chaves e registros de cache do BuildKit, destinos de `--cache-to`/`--cache-from` e limpeza |
 | `builder` | Opções, contextos e saídas do `docker build` |
 | `caps` | Capacidades Linux do contêiner |
 | `cli` | Traduz as opções de `docker run` e `create` para um arquivo Compose |
