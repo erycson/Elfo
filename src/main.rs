@@ -215,6 +215,8 @@ fn normalize(args: &mut Vec<String>) {
     }
     let sub = args[1].as_str();
     let mapped = match (args[0].as_str(), sub) {
+        // `image --help`: the help of `image`, not a command of that name.
+        (_, s) if s.starts_with('-') => return,
         ("image", "ls" | "list") => "images",
         ("image", "remove" | "rm") => "rmi",
         ("image", "inspect") => "image-inspect",

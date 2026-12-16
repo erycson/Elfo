@@ -13,6 +13,8 @@ section: 指南
 elfo compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-directory D] [--dry-run] COMMAND
 ```
 
+`elfo compose --help` 列出各个命令，`elfo compose COMMAND --help` 列出每个命令的选项。
+
 命令：`up`、`down`、`ps`、`logs`、`exec`、`run`、`config`、`ls`、`start`、`stop`、`restart`、`kill`、`rm`、`pause`、`unpause`、`top`、`port`、`events`、`images`、`cp`、`create`、`wait`、`version`、`build`、`pull`、`push`、`scale`、`watch`、`attach`、`commit`、`export`、`stats`、`volumes`。
 
 带值的全局标志：`-f/--file`、`-p/--project-name`、`--env-file`、`--profile`、`--project-directory`、`--ansi`、`--progress`、`--parallel`。开关：`--dry-run`、`--compatibility`、`--all-resources`、`--verbose`、`--no-ansi`。`--ansi` 为 `up` 和 `logs` 的服务前缀着色，`--compatibility` 用 `_` 命名容器，`--parallel` 限制同时拉取的镜像数量，`--all-resources` 包含未使用的网络和卷（见[容器](containers.md)）。未知标志会以 `unknown flag: X` 失败。

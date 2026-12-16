@@ -174,6 +174,19 @@ fn up_replicas_labels_recreate_orphans_and_down() {
     // exec
     let out = e.ok(&["-f", &f2, "exec", "web", "busybox", "echo", "hi"]);
     assert_eq!(out.trim(), "hi");
+    // Standard input is on by default, as in Compose.
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["compose", "-p", "proj", "-f", &f2, "exec", "--interactive"])
+        .args(["web", "busybox", "cat"])
+        .env("ELFO_HOME", &e.home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("compose exec");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), b"piped\n")
+        .expect("write to stdin");
+    let out = child.wait_with_output().expect("compose exec");
+    assert_eq!(text(&out.stdout), "piped\n", "{}", describe(&out));
     // --dry-run changes nothing
     e.ok(&["-f", &f2, "--dry-run", "down"]);
     assert_eq!(e.ok(&["-f", &f2, "ps", "-q"]).lines().count(), 3);

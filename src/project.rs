@@ -13,6 +13,7 @@ use crate::resources;
 use crate::status;
 use crate::yaml::Value;
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
@@ -160,9 +161,6 @@ pub fn command(args: &[String]) -> i32 {
         return usage(1);
     };
     let rest = &args[i + 1..];
-    if rest.iter().any(|a| a == "--help") {
-        return usage(0);
-    }
     match cmd.as_str() {
         "version" => version(rest),
         "ls" => ls(rest),
@@ -2420,7 +2418,9 @@ fn exec(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         "--index",
         "--privileged",
         "-i",
+        "--interactive",
         "-t",
+        "--tty",
     ];
     let (flags, rest) = engine::split_leading(args, exec_values("exec"));
     unknown(&flags, &known)?;
@@ -2440,6 +2440,13 @@ fn exec(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
                 a.push(v.clone().unwrap_or_default());
             }
             _ => {}
+        }
+    }
+    // As in Compose, standard input and the terminal are on unless turned off.
+    if !has(&flags, &["-d", "--detach"]) {
+        a.push("-i".into());
+        if !has(&flags, &["-T", "--no-tty"]) && std::io::stdin().is_terminal() {
+            a.push("-t".into());
         }
     }
     a.push(u.name);

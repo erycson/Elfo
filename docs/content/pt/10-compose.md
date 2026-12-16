@@ -13,6 +13,8 @@ section: Guias
 elfo compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-directory D] [--dry-run] COMMAND
 ```
 
+`elfo compose --help` lista os comandos, e `elfo compose COMMAND --help`, as opções de cada um.
+
 Comandos: `up`, `down`, `ps`, `logs`, `exec`, `run`, `config`, `ls`, `start`, `stop`, `restart`, `kill`, `rm`, `pause`, `unpause`, `top`, `port`, `events`, `images`, `cp`, `create`, `wait`, `version`, `build`, `pull`, `push`, `scale`, `watch`, `attach`, `commit`, `export`, `stats`, `volumes`.
 
 Flags globais que recebem um valor: `-f/--file`, `-p/--project-name`, `--env-file`, `--profile`, `--project-directory`, `--ansi`, `--progress`, `--parallel`. Chaves sem valor: `--dry-run`, `--compatibility`, `--all-resources`, `--verbose`, `--no-ansi`. `--ansi` colore o prefixo do serviço em `up` e `logs`, `--compatibility` nomeia os contêineres com `_`, `--parallel` limita quantas imagens são baixadas de uma vez e `--all-resources` inclui redes e volumes sem uso (veja [Contêineres](containers.md)). Uma flag desconhecida falha com `unknown flag: X`.

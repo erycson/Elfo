@@ -61,8 +61,11 @@ fn an_unknown_command_is_named() {
 #[test]
 fn the_help_of_a_command_lists_its_options() {
     let (_, out, _) = elfo(&["run", "--help"]);
+    // Each line has the option and what it does.
+    let line = |option: &str| out.lines().find(|l| l.starts_with(option));
     assert!(
-        out.contains("  -e, --env VALUE\n") && out.contains("      --rm\n"),
+        line("  -e, --env VALUE ").is_some_and(|l| l.ends_with("(NAME=VALUE)"))
+            && line("      --rm ").is_some(),
         "{out}"
     );
     for args in [
@@ -76,4 +79,45 @@ fn the_help_of_a_command_lists_its_options() {
             "{args:?}: {out}{err}"
         );
     }
+}
+
+#[test]
+fn each_compose_command_has_its_help() {
+    let (code, out, _) = elfo(&["compose", "--help"]);
+    assert!(
+        code == 0 && out.contains("--project-name VALUE") && out.contains("\n  up "),
+        "{out}"
+    );
+    for args in [
+        &["compose", "up", "--help"][..],
+        &["compose", "-p", "x", "up", "-d", "--help"],
+        &["help", "compose", "up"],
+    ] {
+        let (code, out, err) = elfo(args);
+        assert!(
+            code == 0 && out.starts_with("Usage: elfo compose up "),
+            "{args:?}: {out}{err}"
+        );
+    }
+}
+
+#[test]
+fn help_is_found_among_the_options_but_not_after_the_image() {
+    for args in [
+        &["run", "-d", "--name", "x", "--help"][..],
+        &["image", "--help"],
+        &["container", "--help"],
+        &["image", "ls", "--help"],
+        &["builder", "prune", "--help"],
+        &["rm", "x", "--help"],
+    ] {
+        let (code, out, err) = elfo(args);
+        assert!(
+            code == 0 && out.starts_with("Usage: elfo "),
+            "{args:?}: {out}{err}"
+        );
+    }
+    // This one is for the program in the container.
+    let (_, out, _) = elfo(&["run", "--pull", "never", "no-such-image", "--help"]);
+    assert!(!out.contains("Usage: elfo"), "{out}");
 }

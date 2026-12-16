@@ -13,6 +13,8 @@ section: Guides
 elfo compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-directory D] [--dry-run] COMMAND
 ```
 
+`elfo compose --help` lists the commands, and `elfo compose COMMAND --help` the options of each.
+
 Commands: `up`, `down`, `ps`, `logs`, `exec`, `run`, `config`, `ls`, `start`, `stop`, `restart`, `kill`, `rm`, `pause`, `unpause`, `top`, `port`, `events`, `images`, `cp`, `create`, `wait`, `version`, `build`, `pull`, `push`, `scale`, `watch`, `attach`, `commit`, `export`, `stats`, `volumes`.
 
 Global flags that take a value: `-f/--file`, `-p/--project-name`, `--env-file`, `--profile`, `--project-directory`, `--ansi`, `--progress`, `--parallel`. Switches: `--dry-run`, `--compatibility`, `--all-resources`, `--verbose`, `--no-ansi`. `--ansi` colors the service prefix of `up` and `logs`, `--compatibility` names containers with `_`, `--parallel` limits how many images are pulled at once and `--all-resources` includes unused networks and volumes (see [Containers](containers.md)). An unknown flag fails with `unknown flag: X`.
