@@ -947,6 +947,7 @@ impl Server {
             self.listeners.push((fd, module));
         }
         self.dbus_modules.push(module);
+        self.join_session_bus();
         Ok(())
     }
 

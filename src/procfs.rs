@@ -76,18 +76,26 @@ pub fn set_process(
     publish();
 }
 
-/// Makes this process visible in the /proc of the others: name, ids, path and command line,
-/// separated by NUL.
+/// Makes this process visible in the /proc of the others: name, ids, path, the length of the
+/// command line, the command line and the environment.
 pub fn publish() {
     let data = {
         let g = lock();
         let Some(p) = g.as_ref() else { return };
         let i = crate::cred::ids().map(|v| v.to_string()).join(" ");
-        let mut data = format!("{}\0{i}\0{}\0", comm(p), p.path).into_bytes();
-        for a in &p.argv {
-            data.extend_from_slice(a.as_bytes());
-            data.push(0);
-        }
+        let strings = |list: &[String]| {
+            let mut v = Vec::new();
+            for s in list {
+                v.extend_from_slice(s.as_bytes());
+                v.push(0);
+            }
+            v
+        };
+        let (cmdline, environ) = (strings(&p.argv), strings(&p.envp));
+        let length = cmdline.len();
+        let mut data = format!("{}\0{i}\0{}\0{length}\0", comm(p), p.path).into_bytes();
+        data.extend(cmdline);
+        data.extend(environ);
         data
     };
     crate::tree::publish(&data);
@@ -102,10 +110,11 @@ struct Other {
     ids: Vec<String>,
     path: String,
     cmdline: Vec<u8>,
+    environ: Vec<u8>,
     stopped: bool,
 }
 
-const OTHER_FILES: [&str; 5] = ["cmdline", "comm", "stat", "statm", "status"];
+const OTHER_FILES: [&str; 6] = ["cmdline", "comm", "environ", "stat", "statm", "status"];
 
 fn other(pid: &str) -> Option<Other> {
     let pid: u32 = pid.parse().ok()?;
@@ -114,16 +123,19 @@ fn other(pid: &str) -> Option<Other> {
         return None;
     }
     let (data, stopped) = crate::tree::record(real)?;
-    let mut parts = data.splitn(4, |&b| b == 0);
+    let mut parts = data.splitn(5, |&b| b == 0);
     let mut text = || Some(String::from_utf8_lossy(parts.next()?).into_owned());
-    let (comm, ids, path) = (text()?, text()?, text()?);
+    let (comm, ids, path, length) = (text()?, text()?, text()?, text()?);
+    let rest = parts.next().unwrap_or_default();
+    let (cmdline, environ) = rest.split_at(length.parse().unwrap_or(0).min(rest.len()));
     Some(Other {
         pid,
         real,
         comm,
         ids: ids.split(' ').map(String::from).collect(),
         path,
-        cmdline: parts.next().unwrap_or_default().to_vec(),
+        cmdline: cmdline.to_vec(),
+        environ: environ.to_vec(),
         stopped,
     })
 }
@@ -142,6 +154,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
             return Some(Entry::Dir(v));
         }
         ["cmdline"] => return Some(Entry::File(o.cmdline.clone())),
+        ["environ"] => return Some(Entry::File(o.environ.clone())),
         ["exe"] => return Some(Entry::Link(o.path.clone())),
         ["comm"] => format!("{}\n", o.comm),
         ["statm"] => format!("{} {} 0 0 0 0 0\n", vsize / PAGE, rss / PAGE),

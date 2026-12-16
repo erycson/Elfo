@@ -7,6 +7,11 @@ use std::collections::BTreeMap;
 
 pub use crate::audio::DBUS_SOCKET as SOCKET;
 
+/// What the daemon has on the session bus, where clients ask for its address.
+const BUS_NAME: &str = "org.PulseAudio1";
+const LOOKUP: &str = "/org/pulseaudio/server_lookup1";
+const LOOKUP_IFACE: &str = "org.PulseAudio.ServerLookup1";
+
 const CORE: &str = "/org/pulseaudio/core1";
 const CORE_IFACE: &str = "org.PulseAudio.Core1";
 const DEVICE_IFACE: &str = "org.PulseAudio.Core1.Device";
@@ -200,6 +205,8 @@ struct Call {
     interface: String,
     member: String,
     signature: String,
+    /// Who a message of a bus is from.
+    sender: String,
 }
 
 /// A message at the start of `data`: it and the bytes it takes; `None` while incomplete.
@@ -229,6 +236,7 @@ fn parse(data: &[u8]) -> Option<(Call, Vec<u8>, usize)> {
             1 => call.path = text,
             2 => call.interface = text,
             3 => call.member = text,
+            7 => call.sender = text,
             8 => call.signature = text,
             _ => {}
         }
@@ -313,7 +321,12 @@ fn introspection(path: &str) -> String {
             method("GetAll", &[("s", "in"), ("a{sv}", "out")]),
         ],
     );
-    let own = if path == MANAGER {
+    let own = if path == LOOKUP {
+        format!(
+            "<interface name=\"{LOOKUP_IFACE}\">\
+             <property name=\"Address\" type=\"s\" access=\"read\"/></interface>"
+        )
+    } else if path == MANAGER {
         interface(MANAGER_IFACE, &[method("RemoveProfile", &[("s", "in")])])
     } else if path == CORE {
         interface(
@@ -457,7 +470,133 @@ impl Peer {
     }
 }
 
+/// A socket connected to the address of a bus, `unix:path=` or `unix:abstract=`.
+fn dial(address: &str) -> Option<u64> {
+    let mut name = (AF_UNIX as u16).to_le_bytes().to_vec();
+    let (kind, rest) = address.split(';').next()?.split_once(':')?;
+    if kind != "unix" {
+        return None;
+    }
+    let value = |key| rest.split(',').find_map(|p| p.strip_prefix(key));
+    if let Some(path) = value("path=") {
+        name.extend_from_slice(path.as_bytes());
+        name.push(0);
+    } else {
+        name.push(0);
+        name.extend_from_slice(value("abstract=")?.as_bytes());
+    }
+    let fd = network::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    let fd = u64::try_from(fd).ok()?;
+    if network::connect(fd, name.as_ptr() as u64, name.len() as u64) != 0 {
+        files::close(fd);
+        return None;
+    }
+    Some(fd)
+}
+
+/// The next line the bus sends while it lets us in.
+fn line(fd: u64) -> Option<String> {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\r\n") && line.len() < 512 {
+        let mut entry = [0u8; 8];
+        entry[..4].copy_from_slice(&(fd as i32).to_le_bytes());
+        entry[4..6].copy_from_slice(&POLLIN.to_le_bytes());
+        // The bus is of this machine: one that says nothing for this long is not there.
+        wait::poll(entry.as_mut_ptr() as u64, 1, 2000);
+        let mut byte = [0; 1];
+        if files::read(fd, &mut byte) != 1 {
+            return None;
+        }
+        line.push(byte[0]);
+    }
+    String::from_utf8(line).ok()
+}
+
+/// A peer of the bus at `address`, which holds the name of the daemon there.
+fn register(address: &str) -> Option<Peer> {
+    let fd = dial(address)?;
+    let joined = (|| {
+        // Who we are is in the credentials of the socket.
+        files::write(fd, b"\0AUTH EXTERNAL\r\n");
+        line(fd)?.starts_with("DATA").then_some(())?;
+        files::write(fd, b"DATA\r\n");
+        line(fd)?.starts_with("OK").then_some(())?;
+        files::write(fd, b"BEGIN\r\n");
+        Some(())
+    })();
+    if joined.is_none() {
+        files::close(fd);
+        return None;
+    }
+    let mut peer = Peer::new(fd);
+    peer.begun = true;
+    // Do not wait in line for a name another daemon has.
+    let calls: [(&str, &[Value]); 2] = [
+        ("Hello", &[]),
+        ("RequestName", &[Value::Str(BUS_NAME.into()), Value::U32(4)]),
+    ];
+    for (member, body) in calls {
+        let fields = [
+            (1, Value::Path("/org/freedesktop/DBus".into())),
+            (2, Value::Str("org.freedesktop.DBus".into())),
+            (3, Value::Str(member.into())),
+            (6, Value::Str("org.freedesktop.DBus".into())),
+        ];
+        let serial = peer.next_serial();
+        let mut m = message(METHOD_CALL, serial, &fields, None, body);
+        // It is answered.
+        m[2] = 0;
+        peer.output.extend(m);
+    }
+    Some(peer)
+}
+
+/// The value of a variable in the environment of a process.
+fn variable(pid: &str, name: &str) -> Option<String> {
+    let path = format!("/proc/{pid}/environ");
+    let fd = u64::try_from(files::open_at(AT_FDCWD, &path, 0, 0)).ok()?;
+    let mut environment = vec![0; 1 << 16];
+    let n = files::read(fd, &mut environment);
+    files::close(fd);
+    environment[..usize::try_from(n).ok()?]
+        .split(|&b| b == 0)
+        .find_map(|v| {
+            let v = std::str::from_utf8(v).ok()?;
+            Some(v.strip_prefix(name)?.strip_prefix('=')?.to_string())
+        })
+}
+
 impl Server {
+    /// Takes the name of the daemon on the session bus its clients use, if there is one.
+    pub(super) fn join_session_bus(&mut self) {
+        // The daemon is the container's: it learns of the bus from the programs that talk to it.
+        let processes: Vec<String> = self
+            .clients
+            .iter()
+            .flatten()
+            .rev()
+            .filter_map(|c| {
+                let (_, v) = c.proplist.iter().find(|p| p.0 == "application.process.id")?;
+                let v = String::from_utf8_lossy(v);
+                Some(v.trim_end_matches('\0').to_string())
+            })
+            .collect();
+        let addresses = processes
+            .iter()
+            .filter_map(|p| {
+                variable(p, "DBUS_SESSION_BUS_ADDRESS").or_else(|| {
+                    Some(format!("unix:path={}/bus", variable(p, "XDG_RUNTIME_DIR")?))
+                })
+            })
+            .chain(["unix:path=/run/user/0/bus".to_string()]);
+        for address in addresses {
+            if let Some(peer) = register(&address) {
+                self.peers.push(peer);
+                return;
+            }
+        }
+    }
+
     /// The sinks of `module-equalizer-sink`, each with the link that has its filter.
     fn equalized(&self) -> Vec<u32> {
         self.sinks
@@ -472,6 +611,9 @@ impl Server {
             .strip_prefix(&format!("{CORE}/sink"))
             .and_then(|n| n.parse::<u32>().ok());
         Some(match (interface, name) {
+            (LOOKUP_IFACE, "Address") if path == LOOKUP => {
+                Value::Str(format!("unix:path={SOCKET}"))
+            }
             (MANAGER_IFACE, "InterfaceRevision") if path == MANAGER => Value::U32(1),
             (MANAGER_IFACE, "EqualizedSinks") if path == MANAGER => {
                 Value::Paths(self.equalized().into_iter().map(sink_path).collect())
@@ -520,6 +662,7 @@ impl Server {
                     return Ok(vec![Value::Variant(Box::new(value.ok_or(NO_PROPERTY)?))]);
                 }
                 let entries = [
+                    "Address",
                     "InterfaceRevision",
                     "EqualizedSinks",
                     "Profiles",
@@ -678,12 +821,19 @@ impl Server {
                 continue;
             }
             let serial = peer.next_serial();
+            // A bus takes the answer to who asked.
+            let to: Vec<(u8, Value)> = (!call.sender.is_empty())
+                .then(|| (6, Value::Str(call.sender.clone())))
+                .into_iter()
+                .collect();
             let m = match answer {
-                Ok(values) => message(METHOD_RETURN, serial, &[], Some(call.serial), &values),
+                Ok(values) => message(METHOD_RETURN, serial, &to, Some(call.serial), &values),
                 Err((name, text)) => message(
                     ERROR_MESSAGE,
                     serial,
-                    &[(4, Value::Str(name.into()))],
+                    &to.into_iter()
+                        .chain([(4, Value::Str(name.into()))])
+                        .collect::<Vec<_>>(),
                     Some(call.serial),
                     &[Value::Str(text.into())],
                 ),
