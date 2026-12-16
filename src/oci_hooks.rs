@@ -68,11 +68,6 @@ fn failure(stage: usize, n: usize, what: impl std::fmt::Display) -> String {
     )
 }
 
-/// Whether an error of `run` came from a hook (Docker then exits with 128).
-pub fn is_failure(error: &str) -> bool {
-    error.starts_with("failed to create task for container: error running ")
-}
-
 fn of_stage(hooks: &[Hook], stage: usize) -> impl Iterator<Item = (usize, &Hook)> {
     hooks.iter().filter(move |h| h.stage == stage).enumerate()
 }
@@ -114,6 +109,12 @@ fn annotations(m: &Manifest) -> Vec<(String, String)> {
         .filter_map(|a| a.split_once('='))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
+}
+
+/// The number of the container, which the control folder's files go by. A restart policy runs
+/// it in a process of its own.
+fn container() -> u32 {
+    status::current_id().unwrap_or_else(std::process::id)
 }
 
 // ---- host side ----
@@ -203,7 +204,7 @@ pub fn serve(request: &[u8], pid: u32, ctl: &Path) -> Vec<u8> {
             if !first {
                 return b"already run".to_vec();
             }
-            let dir = bundle(ctl, std::process::id());
+            let dir = bundle(ctl, container());
             let cwd = match stage {
                 CREATE_CONTAINER => dir.join("rootfs"),
                 _ => dir.clone(),
@@ -301,7 +302,7 @@ fn poststop() {
     let Some(host) = HOST.lock().expect("hooks mutex poisoned").take() else {
         return;
     };
-    let me = std::process::id();
+    let me = container();
     let Some(ctl) = status::get(me, "ctl_dir").map(PathBuf::from) else {
         return;
     };
@@ -414,8 +415,7 @@ fn guest() -> Option<std::sync::Arc<Guest>> {
 
 /// The bundle folder of this container.
 fn own_bundle() -> PathBuf {
-    let id = status::current_id().unwrap_or_else(std::process::id);
-    bundle(&status::ctl_dir(), id)
+    bundle(&status::ctl_dir(), container())
 }
 
 fn ask(kind: u8, stage: usize, n: usize) -> Vec<u8> {
@@ -461,7 +461,7 @@ pub fn after_start(up: fn()) -> bool {
                     eprintln!("[loader] {e}");
                     record_error(&e);
                     STARTING.store(false, Ordering::Release);
-                    process::exit(128);
+                    process::exit(crate::containers::start_status(&e) as u64);
                 }
             }
         });
@@ -493,12 +493,12 @@ pub fn record_error(error: &str) {
 /// The end of the container, in the process that stays outside it, while its control folder is
 /// still there: the error a hook left goes into the record, and `poststop` runs.
 pub fn ended() {
-    let me = std::process::id();
+    let me = container();
     let ctl = status::get(me, "ctl_dir").map_or_else(status::ctl_dir, PathBuf::from);
     if let Ok(error) = fs::read_to_string(error_file(&ctl, me)) {
         let _ = fs::remove_file(error_file(&ctl, me));
         if let Some(name) = status::get(me, "name") {
-            crate::containers::set(&name, "error", &error);
+            crate::containers::set_start_error(&name, &error);
         }
     }
     poststop();

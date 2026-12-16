@@ -379,6 +379,61 @@ pub fn set(name: &str, key: &str, value: &str) {
     write(dir(name).join("state"), &f);
 }
 
+/// Set by `start` for the process it waits on: the record of a `--rm` container that fails to
+/// start is then `start`'s to remove, once it has read why.
+pub const VAR_AWAITED: &str = "ELFO_AWAITED";
+
+/// Whether the container ran and ended. One whose first start failed is still `created`.
+pub fn exited(st: &Fields) -> bool {
+    st.contains_key("finished") && !st.contains_key("failed")
+}
+
+/// Why the last start failed.
+pub fn start_error(st: &Fields) -> Option<String> {
+    let error = st.get("error").filter(|e| !e.is_empty())?;
+    Some(error.replace('\u{1}', "\n"))
+}
+
+pub fn set_start_error(name: &str, error: &str) {
+    // A field of the record is one line.
+    let line = error.trim_end().replace('\r', "").replace('\n', "\u{1}");
+    set(name, "error", &line);
+}
+
+/// The status `docker run` ends with when the start fails.
+pub fn start_status(error: &str) -> i32 {
+    let has = |words: &[&str]| words.iter().any(|w| error.contains(w));
+    if has(&[
+        "not found in the image PATH",
+        "(errno 2)",
+        "no such file or directory",
+        "executable file not found",
+    ]) {
+        127
+    } else if has(&["(errno 13)", "permission denied"]) {
+        126
+    } else {
+        125
+    }
+}
+
+/// The record of a container whose start failed, as Docker leaves it: `created`, or `exited`
+/// if it had run before or what is missing is a device, with the status of the failure.
+pub fn failed_start(name: &str, status: i32) {
+    let mut st = read(name);
+    let device = start_error(&st).is_some_and(|e| e.contains("error gathering device information"));
+    let code = if status == 125 { 128 } else { status };
+    st.insert("exit".into(), code.to_string());
+    st.insert("finished".into(), now().to_string());
+    if device {
+        st.entry("started".into())
+            .or_insert_with(|| now().to_string());
+    } else if !st.contains_key("ran") {
+        st.insert("failed".into(), "1".into());
+    }
+    write(dir(name).join("state"), &st);
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -593,7 +648,12 @@ pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child,
     if let Some(p) = s.get("project").filter(|v| !v.is_empty()) {
         c.env("ELFO_PROJECT", p);
     }
+    c.env(VAR_AWAITED, "1");
     let mut st = read(name);
+    if exited(&st) {
+        st.insert("ran".into(), "1".into());
+    }
+    st.remove("failed");
     st.remove("finished");
     st.remove("exit");
     st.remove("oom");
@@ -613,8 +673,11 @@ pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child,
     {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    // A hook that failed is the error of `start`, as in Docker.
-    if let Some(error) = read(name).remove("error") {
+    // A start that failed is the error of `start`.
+    if let Some(error) = start_error(&read(name)) {
+        if spec(name).get("rm").is_some_and(|r| r == "1") {
+            remove(name);
+        }
         return Err(error);
     }
     Ok(child)
@@ -655,7 +718,7 @@ pub fn status_text(name: &str) -> String {
         return format!("Up {up}{health}");
     }
     match (st.get("exit"), st.get("finished")) {
-        (Some(code), Some(t)) => {
+        (Some(code), Some(t)) if exited(&st) => {
             let ago = t
                 .parse::<u64>()
                 .map_or_else(|_| String::new(), crate::status::since);

@@ -195,7 +195,7 @@ fn main() {
             Ok(i) => Some(i),
             Err(e) => {
                 eprintln!("[loader] {e}");
-                exit(1);
+                exit(start_failed(&e));
             }
         }
     } else {
@@ -233,17 +233,42 @@ fn main() {
         None => loader::run(Path::new(program), &args),
     };
     eprintln!("[loader] {e}");
-    // As Docker: 127 when there is no such command, 126 when it cannot run.
-    exit(if oci_hooks::is_failure(&e) {
-        oci_hooks::record_error(&e);
-        128
-    } else if e.ends_with("not found in the image PATH") {
-        127
-    } else if e.starts_with("could not execute ") {
-        126
-    } else {
-        1
-    });
+    exit(start_failed(&e));
+}
+
+/// A container that could not start: its record keeps why and, if no other process will write
+/// it, how it ended. Returns the status to exit with, which in a container is Docker's.
+fn start_failed(error: &str) -> i32 {
+    let id = status::current_id();
+    let name = id
+        .and_then(|id| status::get(id, "name"))
+        .or_else(|| env::var("ELFO_NAME").ok())
+        // The sandbox does not reach the records.
+        .filter(|n| sandbox::is_child() || containers::exists(n));
+    let code = match containers::start_status(error) {
+        125 if name.is_none() => 1,
+        code => code,
+    };
+    if sandbox::is_child() {
+        // The process outside writes the record.
+        oci_hooks::record_error(error);
+        return code;
+    }
+    let Some(name) = name else { return code };
+    containers::set_start_error(&name, error);
+    match id {
+        Some(id) if id == std::process::id() => status::finish(code),
+        // A restart policy's: the process above it ends the record.
+        Some(_) => {}
+        None => {
+            containers::failed_start(&name, code);
+            let remove = containers::spec(&name).get("rm").is_some_and(|r| r == "1");
+            if remove && env::var_os(containers::VAR_AWAITED).is_none() {
+                containers::remove(&name);
+            }
+        }
+    }
+    code
 }
 
 /// `docker load < image.tar`: the archive arrives on the input.

@@ -315,16 +315,23 @@ pub fn finish(code: i32) {
         crate::layer::collect(id);
         crate::oci_hooks::ended();
         if let Some(name) = record_of(&f) {
-            crate::containers::set(name, "finished", &now().to_string());
-            crate::containers::set(name, "exit", &code.to_string());
-            crate::resources::container_event_with(
-                name,
-                "die",
-                &[("exitCode", code.to_string().as_str())],
-            );
-            if crate::containers::spec(name)
-                .get("rm")
-                .is_some_and(|r| r == "1")
+            let failed = crate::containers::start_error(&crate::containers::read(name)).is_some();
+            if failed {
+                crate::containers::failed_start(name, code);
+            } else {
+                crate::containers::set(name, "finished", &now().to_string());
+                crate::containers::set(name, "exit", &code.to_string());
+                crate::resources::container_event_with(
+                    name,
+                    "die",
+                    &[("exitCode", code.to_string().as_str())],
+                );
+            }
+            let awaited = failed && std::env::var_os(crate::containers::VAR_AWAITED).is_some();
+            if !awaited
+                && crate::containers::spec(name)
+                    .get("rm")
+                    .is_some_and(|r| r == "1")
             {
                 crate::containers::remove(name);
             }

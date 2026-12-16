@@ -52,6 +52,9 @@ sound, game controllers, the graphics card and a much larger GUI.
 
 ### Fixed
 
+- A container that fails to start is left as Docker leaves it (`Created`, with the status of the
+  failure), `run -d` prints its id, and `run` exits with 125, 126 or 127. A restart policy does
+  not retry it.
 - `rm` on a single file mounted with `-v` deleted the file on Windows; it now fails with
   `EBUSY`, as on Linux.
 - `apt-get` on Debian and Ubuntu images stopped with "stack smashing detected".

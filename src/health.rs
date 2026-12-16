@@ -182,6 +182,10 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
     let (mut wait, mut times) = (Duration::ZERO, 0u32);
     loop {
         let t = Instant::now();
+        let name = id.and_then(|i| crate::status::get(i, "name"));
+        if let Some(name) = name.filter(|n| crate::containers::exists(n)) {
+            crate::containers::set(&name, "error", "");
+        }
         let mut command = Command::new(&exe);
         command.arg("run").args(args).env(VAR_SUPERVISED, "1");
         // The name it has now: it may have been renamed since it started.
@@ -204,7 +208,14 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
             STOPPED.load(SeqCst) || id.is_some_and(|i| crate::status::get(i, "stopped").is_some());
         let (next, counted) = pacing.next(wait, t.elapsed(), times);
         (wait, times) = (next, counted);
-        if stopped || !policy.restarts(code, times) {
+        // As Docker, a policy does not retry a container that never started.
+        let never = times == 0
+            && id
+                .and_then(|i| crate::status::get(i, "name"))
+                .is_some_and(|n| {
+                    crate::containers::start_error(&crate::containers::read(&n)).is_some()
+                });
+        if stopped || never || !policy.restarts(code, times) {
             return code;
         }
         eprintln!("[loader] container exited with {code}; restarting");

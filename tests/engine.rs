@@ -1449,7 +1449,7 @@ fn cdi_hooks_run_as_runc_runs_them() {
             "{}",
             describe(&o)
         );
-        assert_eq!((o.status.code(), text(&o).as_str()), (Some(128), ""));
+        assert_eq!((o.status.code(), text(&o).as_str()), (Some(125), ""));
         assert_eq!(ran().0, order, "{}", describe(&o));
     }
     spec("poststart", "none");
@@ -1457,7 +1457,7 @@ fn cdi_hooks_run_as_runc_runs_them() {
         &home,
         &["run", "-d", "--name", "p", device, "bb", "sleep", "30"],
     );
-    assert_eq!(o.status.code(), Some(128), "{}", describe(&o));
+    assert_eq!(o.status.code(), Some(125), "{}", describe(&o));
     assert!(
         String::from_utf8_lossy(&o.stderr).contains("error running poststart hook #0"),
         "{}",
@@ -1473,6 +1473,96 @@ fn cdi_hooks_run_as_runc_runs_them() {
     );
     // What the hook had started ends with it.
     assert!(begin.elapsed().as_secs() < 25, "{:?}", begin.elapsed());
+}
+
+/// A start that fails leaves the container as Docker leaves it.
+#[test]
+fn a_failed_start_leaves_the_container_as_docker_does() {
+    let (home, ctx) = (folder("home-failed"), folder("ctx-failed"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let state = |name: &str| {
+        let format = "{{.State.Status}} {{.State.ExitCode}} {{.State.StartedAt}}";
+        text(&elfo(&home, &["inspect", "-f", format, name]))
+    };
+    let never = "0001-01-01T00:00:00Z";
+    for (name, args, run, inspect) in [
+        (
+            "missing",
+            &["--entrypoint", "/nope", "bb"][..],
+            127,
+            "created 127",
+        ),
+        (
+            "folder",
+            &["--entrypoint", "/etc/hostname", "bb"],
+            126,
+            "created 126",
+        ),
+        (
+            "user",
+            &["--user", "nobodyx", "bb", "true"],
+            125,
+            "created 128",
+        ),
+        (
+            "policy",
+            &["--restart", "always", "--entrypoint", "/nope", "bb"],
+            127,
+            "created 127",
+        ),
+    ] {
+        let o = elfo(&home, &[&["run", "-d", "--name", name], args].concat());
+        assert_eq!(o.status.code(), Some(run), "{}", describe(&o));
+        assert_eq!(text(&o).trim().len(), 12, "{}", describe(&o));
+        assert_eq!(state(name), format!("{inspect} {never}\n"));
+        let o = elfo(&home, &["start", name]);
+        assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+        assert_eq!(state(name), format!("{inspect} {never}\n"));
+    }
+    let all = text(&elfo(&home, &["ps", "-a"]));
+    assert_eq!(all.matches(" Created ").count(), 4, "{all}");
+    // A device that is gone leaves it exited, as Docker does.
+    let o = elfo(
+        &home,
+        &["run", "-d", "--name", "dev", "--device", "/dev/nope", "bb"],
+    );
+    assert_eq!(o.status.code(), Some(127), "{}", describe(&o));
+    assert!(state("dev").starts_with("exited 127 2"), "{}", state("dev"));
+    // And so does a container that had run before: here a hook fails its second start.
+    let specs = home.join("etc").join("cdi");
+    std::fs::create_dir_all(&specs).expect("specs");
+    let spec = serde_json::json!({
+        "cdiVersion": "0.6.0",
+        "kind": "elfo.test/dev",
+        "devices": [{"name": "once", "containerEdits": {"hooks": [{
+            "hookName": "startContainer",
+            "path": "/bin/busybox",
+            "args": ["busybox", "sh", "-c", "[ ! -e /ran ]"],
+        }]}}],
+    });
+    std::fs::write(specs.join("once.json"), spec.to_string()).expect("spec");
+    let device = "--device=elfo.test/dev=once";
+    let args = ["run", "--name", "ran", device, "bb", "touch", "/ran"];
+    let o = elfo(&home, &args);
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
+    let o = elfo(&home, &["start", "ran"]);
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+    assert!(state("ran").starts_with("exited 128 2"), "{}", state("ran"));
+    let args = [
+        "run",
+        "--rm",
+        "-d",
+        "--name",
+        "gone",
+        "--entrypoint",
+        "/nope",
+        "bb",
+    ];
+    let o = elfo(&home, &args);
+    assert_eq!(o.status.code(), Some(127), "{}", describe(&o));
+    assert!(!text(&elfo(&home, &["ps", "-a"])).contains("gone"));
 }
 
 /// A process that ends while its parent sweeps the RAM files (another child just ended) keeps

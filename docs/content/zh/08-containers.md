@@ -101,7 +101,7 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 
 #### CDI hook
 
-规范中的 `hooks` 会在 OCI 生命周期的各个节点运行，方式与 `runc` 为 Docker 运行它们一样：`prestart`、`createRuntime`、`createContainer`、`startContainer`、`poststart` 和 `poststop`，各自带有 `args`、`env` 和 `timeout`，并从输入读到 JSON 格式的容器状态。bundle 目录中有 `config.json`，包含 `root.path`、进程、主机名和注解。在启动前或刚启动后失败的 hook 会使 `run` 和 `start` 以状态 128 失败，并给出 hook 写出的内容；`poststop` 失败只是警告。除 `startContainer` 的 `path` 指容器内路径外，其余都指宿主机路径；以 `/` 开头的路径位于 `ELFO_HOME` 之下。
+规范中的 `hooks` 会在 OCI 生命周期的各个节点运行，方式与 `runc` 为 Docker 运行它们一样：`prestart`、`createRuntime`、`createContainer`、`startContainer`、`poststart` 和 `poststop`，各自带有 `args`、`env` 和 `timeout`，并从输入读到 JSON 格式的容器状态。bundle 目录中有 `config.json`，包含 `root.path`、进程、主机名和注解。在启动前或刚启动后失败的 hook 会使启动失败并给出 hook 写出的内容，与任何启动失败一样(`run` 以 125 退出，`start` 以 1 退出，容器保持 `Created`，状态码 128)；`poststop` 失败只是警告。除 `startContainer` 的 `path` 指容器内路径外，其余都指宿主机路径；以 `/` 开头的路径位于 `ELFO_HOME` 之下。
 
 - **Linux** 程序(ELF 或 `#!`)在容器内运行，此时 `root.path` 为 `/`，因此直接修改 rootfs(如 `nvidia-ctk` 处理链接、链接器缓存和权限)。
 - **Windows** 程序在宿主机上运行。rootfs 位于内存中，所以它拿到 `root.path` 所指目录里的一份副本，它在那里所做的修改会写回容器。未声明 `env` 时继承 Elfo 的环境变量。Windows 不接受的文件名使用与 WSL 相同的替代字符，rootfs 中的链接不会复制。

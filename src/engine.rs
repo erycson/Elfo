@@ -127,11 +127,16 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     // Checked now, so that a mistake is reported by `run` and not by a later `start`.
     // SAFETY: still a single thread (the name is what anonymous volumes hang from).
     unsafe { std::env::set_var("ELFO_NAME", &name) };
-    let links: Vec<String> = crate::compose::parse(&text)?
-        .links
-        .iter()
-        .map(|(other, alias)| format!("{other}:{alias}"))
-        .collect();
+    let links: Vec<String> = match crate::compose::parse(&text) {
+        Ok(m) => m
+            .links
+            .iter()
+            .map(|(other, alias)| format!("{other}:{alias}"))
+            .collect(),
+        // As in Docker, a device that is not there fails the start, not the creation.
+        Err(e) if e.contains("error gathering device information") => Vec::new(),
+        Err(e) => return Err(e),
+    };
     if !r.cidfile.is_empty() && std::path::Path::new(&r.cidfile).exists() {
         return Err(format!(
             "container ID file found, make sure the other container isn't running or delete {}",
@@ -292,17 +297,21 @@ pub fn create(args: &[String]) -> i32 {
 
 /// `run -d`: creates and starts it detached; prints its id.
 pub fn run_detached(args: &[String]) -> i32 {
-    match create_from(args).and_then(|(n, _)| c::start(&n, true).map(|_| n)) {
-        Ok(n) => {
-            println!("{}", c::read(&n).get("id").cloned().unwrap_or(n));
-            0
+    let name = match create_from(args) {
+        Ok((name, _)) => name,
+        Err(e) => return fail(e),
+    };
+    // Read first: with `--rm`, a start that fails takes the record with it.
+    let id = c::read(&name).get("id").cloned().unwrap_or(name.clone());
+    let started = c::start(&name, true);
+    // As Docker, the id of the created container is printed even if it did not start.
+    println!("{id}");
+    match started {
+        Ok(_) => 0,
+        Err(e) => {
+            fail(&e);
+            c::start_status(&e)
         }
-        // As `docker run -d`, whose status is 128 when a hook fails.
-        Err(e) if crate::oci_hooks::is_failure(&e) => {
-            fail(e);
-            128
-        }
-        Err(e) => fail(e),
     }
 }
 
@@ -778,7 +787,7 @@ fn rows() -> Vec<Row> {
             } else {
                 "running"
             }
-        } else if st.contains_key("finished") {
+        } else if c::exited(&st) {
             "exited"
         } else {
             "created"
@@ -1139,7 +1148,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         } else {
             "running"
         }
-    } else if st.contains_key("finished") {
+    } else if c::exited(&st) {
         "exited"
     } else {
         "created"
@@ -1150,8 +1159,15 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         "Paused": reg.contains_key("paused"),
         "Pid": pid.unwrap_or(0),
         "ExitCode": st.get("exit").and_then(|e| e.parse::<i64>().ok()).unwrap_or(0),
-        "StartedAt": if running { ts("started", &reg) } else { ts("started", &st) },
-        "FinishedAt": ts("finished", &st),
+        "StartedAt": if running {
+            ts("started", &reg)
+        } else if st.contains_key("failed") {
+            // It never started: no times, as Docker shows it.
+            ts("", &st)
+        } else {
+            ts("started", &st)
+        },
+        "FinishedAt": ts(if c::exited(&st) { "finished" } else { "" }, &st),
         "OOMKilled": st.contains_key("oom"),
     });
     if let Some(h) = reg.get("health") {
