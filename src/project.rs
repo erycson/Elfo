@@ -531,6 +531,7 @@ fn unit_doc(ctx: &Ctx, svc: &str, number: u32, name: &str, oneoff: bool) -> Resu
             "ipv6_address",
             "mac_address",
             "link_local_ips",
+            "interface_name",
         ] {
             if let Some(v) = nets.iter().find_map(|(_, o)| get(o.map()?, key)) {
                 set(&mut s, key, v.clone());

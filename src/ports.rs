@@ -260,6 +260,18 @@ pub fn identify(ip: [u8; 4], mac: [u8; 6]) {
     *IDENTITY.lock().expect("ports") = Some((ip, mac));
 }
 
+static INTERFACE: Mutex<String> = Mutex::new(String::new());
+
+/// `interface_name`: another name for `eth0`.
+pub fn name_interface(name: &str) {
+    *INTERFACE.lock().expect("ports") = name.to_string();
+}
+
+pub fn interface_name() -> String {
+    let name = INTERFACE.lock().expect("ports").clone();
+    if name.is_empty() { "eth0".into() } else { name }
+}
+
 pub fn identity() -> Option<([u8; 4], [u8; 6])> {
     *IDENTITY.lock().expect("ports")
 }

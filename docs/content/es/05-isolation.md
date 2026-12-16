@@ -87,6 +87,6 @@ Sé realista sobre lo que esto protege.
 - El AppContainer, los permisos de los volúmenes y el intermediario restringen lo que el invitado puede alcanzar en el host: archivos fuera de los volúmenes y acceso a la red según la red del contenedor.
 - El invitado y el cargador comparten un único proceso de Windows. El invitado puede ejecutar código nativo arbitrario, así que está tan contenido como lo permita el token del AppContainer que lo rodea. No hay frontera de máquina virtual.
 - Las vulnerabilidades del kernel de Windows, o las debilidades del propio AppContainer, escapan al control de Elfo.
-- El límite de memoria lo aplica el cargador, que comprueba la memoria física cada 10 a 50 ms, no el kernel. Los límites aplicados dentro del propio proceso del invitado (ulimits, tasa de E/S) no son una barrera contra código hostil.
+- El límite de memoria lo aplica el cargador, que comprueba la memoria física cada 1 a 50 ms (más a menudo cuanto más cerca de su límite está el contenedor), no el kernel. Los límites aplicados dentro del propio proceso del invitado (ulimits, tasa de E/S) no son una barrera contra código hostil.
 - No trates a Elfo como un entorno aislado para código hostil de la manera en que lo sería una VM. Úsalo para código que de otro modo ejecutarías en un contenedor normal, y deja `ELFO_SANDBOX` en su valor por defecto para `run`.
 - `exec` funciona solo con contenedores en ejecución. `cp`, `diff`, `export` y `commit` también funcionan con los detenidos: la capa escribible se guarda en el registro del contenedor y `start` la devuelve.

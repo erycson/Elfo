@@ -246,6 +246,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
             .filter_map(|p| u8::from_str_radix(p, 16).ok())
             .collect();
         crate::ports::identify(ip, mac.try_into().unwrap_or([2, 0x42, 0, 0, 0, 0]));
+        crate::ports::name_interface(&m.interface);
         address = ip;
     }
     let [a, b, c, d] = address;

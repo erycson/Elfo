@@ -1610,13 +1610,8 @@ fn names_of_networks(svc: &str, s: &mut Map, r: &mut Resolved) -> Result<(), Str
         };
         r.networks[idx].used = true;
         let mut opts = opts.map().map(<[_]>::to_vec).unwrap_or_default();
-        if get(&opts, "interface_name").is_some() {
-            r.warnings.push(format!(
-                "service {svc}: network {key}: `interface_name` has no effect in Elfo (the interface is eth0)"
-            ));
-        }
         // Options of the bridge driver: there is no bridge to hand them to.
-        opts.retain(|(x, _)| x != "driver_opts" && x != "interface_name");
+        opts.retain(|(x, _)| x != "driver_opts");
         out.push((r.networks[idx].name.clone(), Value::Map(opts)));
     }
     set(s, "networks", Value::Map(out));

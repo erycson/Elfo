@@ -87,6 +87,6 @@ Dockerfile 的 `RUN` 步骤使用 `ELFO_SANDBOX=0` 运行 `elfo run`。Docker �
 - AppContainer、卷权限和代理限制了 guest 能够访问主机上的哪些内容：卷之外的文件，以及按容器网络划分的网络访问。
 - guest 和加载器共享同一个 Windows 进程。guest 可以运行任意原生代码，因此 guest 的受限程度仅取决于其外围的 AppContainer 令牌。这里没有虚拟机边界。
 - Windows 内核漏洞或 AppContainer 本身的弱点超出了 Elfo 的控制范围。
-- 内存限制由加载器执行（每 10 到 50 ms 检查一次物理内存），而不是由内核执行。在 guest 自己进程内执行的限制（ulimits、I/O 速率）无法阻挡恶意代码。
+- 内存限制由加载器执行（每 1 到 50 ms（容器越接近限制，检查越频繁） 检查一次物理内存），而不是由内核执行。在 guest 自己进程内执行的限制（ulimits、I/O 速率）无法阻挡恶意代码。
 - 不要把 Elfo 当作像虚拟机那样用来隔离恶意代码的沙盒。把它用于你原本会在普通容器中运行的代码，并且对 `run` 保持 `ELFO_SANDBOX` 为默认值。
 - `exec` 仅适用于正在运行的容器。`cp`、`diff`、`export` 和 `commit` 也适用于已停止的容器:可写层保存在容器记录中,`start` 会把它还原。

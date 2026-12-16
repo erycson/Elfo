@@ -22,13 +22,11 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 - 内存、CPU、pids、ulimits、共享内存和 I/O 速率限制都会生效，`update` 可以在容器运行时修改它们。内存限制作用于整个容器并带有 OOM killer，`--memory-swap` 设置 RAM 加 swap 的总量。`mem_swappiness`、`mem_reservation` 和块 I/O 权重只做校验和上报，不做强制（见[隔离](isolation.md)）。
 - capability、组、sysctl、`init`、固定 IP 与 MAC、namespace 模式、设备和 `--sig-proxy`:见[容器](containers.md)。
 - `--ansi`、`--compatibility`、`--all-resources`、`--parallel` 和 `config --no-*` 标志按[容器](containers.md)中的说明工作。
+- GPU 设备预留和 `credential_spec` 会被拒绝，行为与没有 GPU 驱动的 Docker 运行 Linux 容器时相同。bind 的 `propagation`、`selinux` 和 `recursive` 不改变任何东西，与没有 SELinux 和子挂载的主机一样。
 
 ## 仍有差异
 
 - `use_api_socket` 没有效果：不存在 Docker API socket。
-- 内存限制每 10 到 50 ms 检查一次，而不是由内核执行，因此用量可能短暂超出。
-- `volumes.bind.propagation`/`selinux`/`recursive` 会被接受，但不改变任何东西。
+- 内存限制由 loader 而不是内核执行：它每 1 到 50 ms 检查一次，接近限制时更频繁，因此用量可能短暂超出。
 - 容器的 IPv6 地址（`--ip6`、`ipv6_address`）会显示，但不做路由。
-- 设备预留不会应用。
 - 构建没有缓存，并忽略 BuildKit、网络和资源相关标志。
-- `credential_spec` 会被拒绝。

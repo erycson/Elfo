@@ -59,8 +59,6 @@ La mayoría de las claves de la especificación de Compose se comportan como en 
 | `use_api_socket` | Elfo no tiene socket de la API de Docker |
 | Un `logging.driver` remoto (`syslog`, `fluentd`, ...) | Se usa `json-file` en su lugar |
 | `driver_opts` de volumen distintos de `o: bind` con un `device` | Solo existe el controlador local |
-| `interface_name` de una red de servicio | La interfaz es siempre `eth0` |
-| `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | No se aplican |
 | Algunas claves `build.*` | Sin BuildKit |
 
 Otras reglas:
@@ -68,7 +66,7 @@ Otras reglas:
 - `init: true` ejecuta el programa como pid 2 bajo `docker-init`.
 - `platform` debe ser `linux/amd64` o `linux/x86_64`.
 - Un `logging.driver` desconocido es un error.
-- Los `driver_opts` de una red de servicio se descartan.
+- Los `driver_opts` de una red de servicio no tienen efecto.
 - `working_dir` debe ser absoluta.
 - `pids_limit: -1` significa sin límite; de lo contrario, un entero positivo.
 - Como en Compose, `uid`, `gid` y `mode` de secrets y configs se aplican a los creados de `content` o `environment`, no a un `file`.

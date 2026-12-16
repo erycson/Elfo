@@ -4,7 +4,7 @@
 //! process with SIGKILL.
 
 use std::ffi::c_void;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, QueryInformationJobObject,
@@ -13,8 +13,9 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
-    WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SetWaitableTimer, TIMER_ALL_ACCESS,
+    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 #[repr(C)]
@@ -134,16 +135,38 @@ fn check(job: HANDLE, limit: usize) -> (usize, bool) {
 /// (`asked`, or one `update` set in place of the `default`). `killed` runs on each kill.
 pub fn wait(job: HANDLE, process: HANDLE, asked: bool, default: usize, mut killed: impl FnMut()) {
     let mut used = 0;
+    // A wait of a few milliseconds is only that short on a high resolution timer.
+    // SAFETY: an unnamed timer, closed below.
+    let timer = unsafe {
+        CreateWaitableTimerExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        )
+    };
     loop {
         let limit = limit_of(job).filter(|&l| asked || l != default);
-        // Closer looks as the limit gets near.
+        // Closer looks as the limit gets near: before memory written at 4 GB/s can fill what
+        // is left.
         let every = match limit {
-            Some(l) if used > l / 2 => 10,
-            Some(_) => 50,
+            Some(l) => (l.saturating_sub(used) / (4 << 20)).clamp(1, 50) as i64,
             None => 500,
         };
-        // SAFETY: the caller's process handle.
-        if unsafe { WaitForSingleObject(process, every) } != WAIT_TIMEOUT {
+        // SAFETY: the caller's process handle and the timer made above.
+        let ended = unsafe {
+            let due = -every * 10_000;
+            if !timer.is_null() && SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) != 0
+            {
+                let both = [process, timer];
+                WaitForMultipleObjects(2, both.as_ptr(), 0, INFINITE) == WAIT_OBJECT_0
+            } else {
+                WaitForSingleObject(process, every as u32) != WAIT_TIMEOUT
+            }
+        };
+        if ended {
+            // SAFETY: made above (closing null is harmless).
+            unsafe { CloseHandle(timer) };
             return;
         }
         if let Some(l) = limit {

@@ -22,13 +22,11 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 - Memory, CPU, pids, ulimits, shared memory and I/O rate limits are applied, and `update` changes them while the container runs. The memory limit covers the whole container, with an OOM killer, and `--memory-swap` sets the RAM plus swap total. `mem_swappiness`, `mem_reservation` and block I/O weights are validated and reported, not enforced (see [Isolation](isolation.md)).
 - Capabilities, groups, sysctls, `init`, fixed IP and MAC addresses, namespace modes, devices and `--sig-proxy`: see [Containers](containers.md).
 - `--ansi`, `--compatibility`, `--all-resources`, `--parallel` and the `config --no-*` flags work as described in [Containers](containers.md).
+- GPU device reservations and `credential_spec` are refused as by Docker for Linux containers without a GPU driver. Bind `propagation`, `selinux` and `recursive` change nothing, as on a host without SELinux or submounts.
 
 ## Still different
 
 - `use_api_socket` has no effect: there is no Docker API socket.
-- The memory limit is checked every 10 to 50 ms instead of by the kernel, so use can briefly exceed it.
-- `volumes.bind.propagation`/`selinux`/`recursive` are accepted and change nothing.
+- The memory limit is enforced by the loader instead of the kernel: it checks every 1 to 50 ms, more often near the limit, so use can briefly exceed it.
 - IPv6 addresses of containers (`--ip6`, `ipv6_address`) are shown but not routed.
-- Device reservations are not applied.
 - The build has no cache and ignores the BuildKit, network and resource flags.
-- `credential_spec` is rejected.

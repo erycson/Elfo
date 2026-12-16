@@ -59,8 +59,6 @@ Most keys of the Compose specification behave as in Docker, simulated by the loa
 | `use_api_socket` | Elfo has no Docker API socket |
 | A remote `logging.driver` (`syslog`, `fluentd`, ...) | `json-file` is used instead |
 | Volume `driver_opts` other than `o: bind` with a `device` | Only the local driver exists |
-| `interface_name` of a service network | The interface is always `eth0` |
-| `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | Not applied |
 | Some `build.*` keys | No BuildKit |
 
 Other rules:
@@ -68,7 +66,7 @@ Other rules:
 - `init: true` runs the program as pid 2 under `docker-init`.
 - `platform` must be `linux/amd64` or `linux/x86_64`.
 - An unknown `logging.driver` is an error.
-- The `driver_opts` of a service network are dropped.
+- The `driver_opts` of a service network have no effect.
 - `working_dir` must be absolute.
 - `pids_limit: -1` means unlimited; otherwise a positive integer.
 - As with Compose, `uid`, `gid` and `mode` of secrets and configs apply to the ones made from `content` or `environment`, not to a `file`.

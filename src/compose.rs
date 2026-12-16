@@ -173,6 +173,8 @@ pub struct Manifest {
     /// `attach: false`: `up` does not follow its logs.
     pub no_attach: bool,
     pub ipv4: String,
+    /// `interface_name` of the service's network: what `eth0` is called.
+    pub interface: String,
     pub ipv6: String,
     pub link_local: Vec<String>,
     pub mac: String,
@@ -668,10 +670,8 @@ fn networks_of(
                         "ipv6_address" => fixed[1] = scalar(x, key)?.to_string(),
                         "mac_address" => fixed[2] = scalar(x, key)?.to_string(),
                         "link_local_ips" => link_local.extend(strings_of(x, key)?),
-                        "use_service_name_alias"
-                        | "priority"
-                        | "gw_priority"
-                        | "interface_name" => {}
+                        "use_service_name_alias" | "priority" | "gw_priority" => {}
+                        "interface_name" => fixed[3] = scalar(x, key)?.to_string(),
                         other => {
                             return Err(format!("networks.{k}: unsupported key: {other}"));
                         }
@@ -1904,7 +1904,8 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "networks" => {
                 let mut f: [String; 4] = Default::default();
                 (r.networks, r.aliases) = networks_of(v, &mut f, &mut r.link_local)?;
-                for (slot, val) in [&mut r.ipv4, &mut r.ipv6, &mut r.mac].into_iter().zip(f) {
+                let slots = [&mut r.ipv4, &mut r.ipv6, &mut r.mac, &mut r.interface];
+                for (slot, val) in slots.into_iter().zip(f) {
                     if !val.is_empty() {
                         *slot = val;
                     }
@@ -1913,6 +1914,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "ipv4_address" => r.ipv4 = scalar(v, k)?.to_string(),
             "ipv6_address" => r.ipv6 = scalar(v, k)?.to_string(),
             "mac_address" => r.mac = scalar(v, k)?.to_string(),
+            "interface_name" => r.interface = scalar(v, k)?.to_string(),
             "link_local_ips" => r.link_local.extend(strings_of(v, k)?),
             "depends_on" => r.depends_on = depends_of(v)?,
             "restart" => r.restart = crate::health::Restart::parse(scalar(v, k)?)?,
@@ -2114,11 +2116,10 @@ fn deploy_of(v: &Value, r: &mut Manifest, restart_set: bool) -> Result<(), Strin
                                     .map_err(|e| format!("deploy.resources.reservations: {e}"))?;
                                 r.limits.set("reservation", n);
                             }
-                            ("limits", "devices") | ("reservations", "cpus" | "devices") => r
-                                .warnings
-                                .push(format!(
-                                    "`deploy.resources.{kind}.{key}` has no effect in Elfo (no cgroups on Windows)"
-                                )),
+                            // GPUs: the same refusal as `gpus`.
+                            ("reservations", "devices") => gpus_of(val)?,
+                            // Compose applies neither outside Swarm.
+                            ("limits", "devices") | ("reservations", "cpus") => {}
                             _ => {
                                 return Err(format!("deploy.resources.{kind}.{key}: unsupported"));
                             }

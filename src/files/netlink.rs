@@ -54,7 +54,7 @@ pub fn interfaces() -> Vec<Interface> {
     // A container has its own `eth0`, with the address and MAC Docker would give it.
     if let Some((ip, mac)) = crate::ports::identity() {
         v.push(Interface {
-            name: "eth0".into(),
+            name: crate::ports::interface_name(),
             index: 2,
             mac,
             mtu: 1500,
