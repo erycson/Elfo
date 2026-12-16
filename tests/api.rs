@@ -172,6 +172,47 @@ fn frames(mut data: &[u8]) -> (String, String) {
     )
 }
 
+/// A hook that fails is the error of `start`, and the container stays created.
+#[test]
+fn a_failing_cdi_hook_fails_the_start_over_the_api() {
+    let (home, ctx) = (folder("home-api-hook"), folder("ctx-api-hook"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let specs = home.join("etc").join("cdi");
+    std::fs::create_dir_all(&specs).expect("specs");
+    let spec = serde_json::json!({
+        "cdiVersion": "0.6.0",
+        "kind": "elfo.test/dev",
+        "devices": [{"name": "fail", "containerEdits": {"hooks": [{
+            "hookName": "startContainer",
+            "path": "/bin/busybox",
+            "args": ["busybox", "sh", "-c", "echo boom >&2; exit 7"],
+        }]}}],
+    });
+    std::fs::write(specs.join("fail.json"), spec.to_string()).expect("spec");
+    let api = Server::start(&home);
+    let body = serde_json::json!({
+        "Image": "bb",
+        "Cmd": ["true"],
+        "HostConfig": {"DeviceRequests": [{"Driver": "cdi", "DeviceIDs": ["elfo.test/dev=fail"]}]},
+    });
+    let (status, v) = api.json("POST", "/containers/create?name=h", &body.to_string());
+    assert_eq!(status, 201, "{v}");
+    let (status, v) = api.json("POST", "/containers/h/start", "");
+    assert_eq!(status, 500, "{v}");
+    let message = v["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("error running startContainer hook #0: exit status 7")
+            && message.contains("boom"),
+        "{v}"
+    );
+    let (_, v) = api.json("GET", "/containers/h/json", "");
+    assert_eq!(v["State"]["Status"], "created", "{v}");
+    assert_eq!(v["State"]["ExitCode"], 128, "{v}");
+    assert_eq!(v["State"]["Running"], false, "{v}");
+}
+
 #[test]
 fn containers_over_the_api() {
     let (home, ctx) = (folder("home-api1"), folder("ctx-api1"));
