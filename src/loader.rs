@@ -195,7 +195,21 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     if m.read_only {
         files::set_read_only(&m.tmpfs);
     }
-    crate::ports::start(&m.ports, m.network);
+    let container = crate::status::current_id().and_then(|id| crate::status::field(id, "name"));
+    let rules = container
+        .as_deref()
+        .map(crate::resources::network_rules)
+        .unwrap_or_default();
+    let mut ports = m.ports.clone();
+    if let Some(host_ip) = &rules.host_ip {
+        for p in ports.iter_mut().filter(|p| p.ip.is_empty()) {
+            p.ip.clone_from(host_ip);
+        }
+    }
+    crate::ports::start(&ports, m.network);
+    if rules.closed {
+        crate::ports::close();
+    }
     crate::ports::join_project(&m.project, m.service_index);
     // Docker names a container after its id when no `hostname` is given.
     let hostname = if m.hostname.is_empty() {
@@ -214,8 +228,10 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     crate::caps::init();
     let mut address = [127, 0, 0, 1];
     if m.network != crate::compose::Network::Host {
-        let ip = m
-            .ipv4
+        let ip = container
+            .as_deref()
+            .and_then(crate::resources::fixed_address)
+            .unwrap_or_else(|| m.ipv4.clone())
             .parse::<std::net::Ipv4Addr>()
             .map(|a| a.octets())
             .unwrap_or_else(|_| {

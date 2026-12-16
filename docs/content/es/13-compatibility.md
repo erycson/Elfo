@@ -28,7 +28,7 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 - `use_api_socket` no tiene efecto: no existe un socket de la API de Docker.
 - El límite de memoria se comprueba cada 10 a 50 ms en lugar de hacerlo el kernel, así que el uso puede superarlo un instante.
 - `volumes.bind.propagation`/`selinux`/`recursive` se aceptan y no cambian nada.
-- Los `driver_opts` de red no se aplican, y `network connect --ip` y opciones similares no tienen efecto.
+- Las direcciones IPv6 de los contenedores (`--ip6`, `ipv6_address`) se muestran, pero no se enrutan.
 - `deploy.restart_policy.delay`/`window` y las reservas de dispositivos no se aplican.
 - El build no tiene caché e ignora las opciones de BuildKit, red y recursos.
 - `credential_spec` se rechaza.

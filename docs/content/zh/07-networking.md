@@ -74,7 +74,9 @@ networks:
 
 ## Docker 网络命令
 
-`network create`、`ls`、`inspect`、`rm`、`connect`、`disconnect` 和 `prune` 均已提供，并在 `ELFO_HOME\meta\networks` 下存储元数据。`--subnet` 和 `--gateway`（Compose 的 `ipam.config`）会被保存并由 `inspect` 显示。只有 `bridge` 驱动（也接受 `local`），其他驱动报错。`network connect --ip` 等选项会警告它们没有效果。
+`network create`、`ls`、`inspect`、`rm`、`connect`、`disconnect` 和 `prune` 均已提供，并在 `ELFO_HOME\meta\networks` 下存储元数据。`--subnet` 和 `--gateway`（Compose 的 `ipam.config`）会被保存并由 `inspect` 显示。只有 `bridge` 驱动（也接受 `local`），其他驱动报错。
+
+`network connect` 支持 `--ip`、`--link-local-ip`、`--link` 和 `--alias`；与 Docker 一样，`--ip` 需要用 `--subnet` 创建的网络。在 bridge 选项（`-o`、Compose 的 `driver_opts`）中，`enable_icc=false` 使容器之间无法互访，`enable_ip_masquerade=false` 禁止访问外部，`host_binding_ipv4` 指定未写地址的端口监听在哪里；其余选项仅记录。`--ip6` 会在 `inspect` 中显示，但不做路由。
 
 ## 限制
 

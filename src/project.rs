@@ -696,7 +696,8 @@ fn ensure_resources(ctx: &Ctx, services: &[String]) -> Result<(), String> {
         let mut labels = d.labels.clone();
         labels.push((LABEL_PROJECT.into(), ctx.r.name.clone()));
         labels.push(("com.docker.compose.network".into(), d.key.clone()));
-        if resources::ensure_network(&n, &labels, d.internal, (&d.subnet, &d.gateway))? {
+        let ipam = (d.subnet.as_str(), d.gateway.as_str());
+        if resources::ensure_network(&n, &labels, d.internal, ipam, &d.driver_opts)? {
             say(ctx, &format!("Network {n}  Created"));
         }
     }

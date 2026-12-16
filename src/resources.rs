@@ -1247,13 +1247,6 @@ fn network_connect(args: &[String]) -> i32 {
     let [net, ctr] = ops.as_slice() else {
         return fail("network connect: requires exactly 2 arguments");
     };
-    for k in ["--ip", "--ip6", "--link", "--link-local-ip", "--driver-opt"] {
-        if has(&flags, &[k]) {
-            eprintln!(
-                "[loader] warning: network connect {k}: accepted, it has no effect (addresses are 127.77.0.n)"
-            );
-        }
-    }
     let Some(n) = network_resolve(net) else {
         return fail(format!(
             "Error response from daemon: network {net} not found"
@@ -1280,11 +1273,32 @@ fn network_connect(args: &[String]) -> i32 {
         .filter(|(k, _)| k == "--alias")
         .filter_map(|(_, v)| v.clone())
         .collect();
+    let ip = val(&flags, &["--ip"]).unwrap_or("");
+    let ip6 = val(&flags, &["--ip6"]).unwrap_or("");
+    if let Err(e) = check_address(&n, ip, ip6) {
+        return fail(format!("Error response from daemon: {e}"));
+    }
     list.push((n.clone(), aliases));
     if let Err(e) = container_index(&cn) {
         return fail(e);
     }
     save_container_networks(&cn, &list);
+    let many = |k: &str| {
+        let values: Vec<&str> = flags
+            .iter()
+            .filter(|f| f.0 == k)
+            .filter_map(|f| f.1.as_deref())
+            .collect();
+        values.join(",")
+    };
+    for (key, value) in [
+        ("ip", ip.to_string()),
+        ("ip6", ip6.to_string()),
+        ("linklocal", many("--link-local-ip")),
+        ("links", many("--link")),
+    ] {
+        c::set_spec(&cn, &format!("{key}:{n}"), &value);
+    }
     let id = network_meta(&n)["id"].as_str().unwrap_or("").to_string();
     emit(
         "network",
@@ -1301,6 +1315,45 @@ fn network_connect(args: &[String]) -> i32 {
     );
     publish_hosts();
     0
+}
+
+/// As Docker: a fixed address needs a subnet of the user's, and must be inside it.
+fn check_address(net: &str, ip: &str, ip6: &str) -> Result<(), String> {
+    if ip.is_empty() && ip6.is_empty() {
+        return Ok(());
+    }
+    let subnet = network_meta(net)["subnet"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    if subnet.is_empty() {
+        return Err(
+            "user specified IP address is supported only when connecting to networks with user \
+             configured subnets"
+                .to_string(),
+        );
+    }
+    if !ip6.is_empty() && ip6.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(format!("invalid IPv6 address: {ip6}"));
+    }
+    if ip.is_empty() {
+        return Ok(());
+    }
+    let address: std::net::Ipv4Addr = ip
+        .parse()
+        .map_err(|_| format!("invalid IPv4 address: {ip}"))?;
+    let inside = subnet.split_once('/').is_some_and(|(base, bits)| {
+        let (Ok(base), Ok(bits)) = (base.parse::<std::net::Ipv4Addr>(), bits.parse::<u32>()) else {
+            return false;
+        };
+        let mask = u32::MAX.checked_shl(32 - bits.min(32)).unwrap_or(0);
+        u32::from(base) & mask == u32::from(address) & mask
+    });
+    if inside {
+        Ok(())
+    } else {
+        Err(format!("no configured subnet contains IP address {ip}"))
+    }
 }
 
 fn network_disconnect(args: &[String]) -> i32 {
@@ -1357,11 +1410,69 @@ pub fn check_networks(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The `ipv4_address` of the container's manifest, if it asked for one.
+/// The address the container asked for: `network connect --ip` on one of its networks, or the
+/// `ipv4_address` of its manifest.
 pub fn fixed_address(name: &str) -> Option<String> {
-    let file = c::spec(name).get("file").cloned()?;
-    let m = crate::compose::parse(&fs::read_to_string(file).ok()?).ok()?;
-    (!m.ipv4.is_empty()).then_some(m.ipv4)
+    let spec = c::spec(name);
+    let connected = container_networks(name).iter().find_map(|(net, _)| {
+        spec.get(&format!("ip:{net}"))
+            .filter(|a| !a.is_empty())
+            .cloned()
+    });
+    connected.or_else(|| manifest_of(&spec).and_then(|m| (!m.ipv4.is_empty()).then_some(m.ipv4)))
+}
+
+fn manifest_of(spec: &crate::status::Fields) -> Option<crate::compose::Manifest> {
+    crate::compose::parse(&fs::read_to_string(spec.get("file")?).ok()?).ok()
+}
+
+/// The other addresses that reach the container (`--link-local-ip`).
+fn link_local_addresses(name: &str) -> Vec<String> {
+    let spec = c::spec(name);
+    let mut all = manifest_of(&spec).map(|m| m.link_local).unwrap_or_default();
+    for (net, _) in container_networks(name) {
+        if let Some(list) = spec.get(&format!("linklocal:{net}")) {
+            all.extend(
+                list.split(',')
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+    all
+}
+
+/// What the options of the container's networks ask of it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Rules {
+    /// Nothing outside is reached: every network is `--internal` or without masquerading.
+    pub closed: bool,
+    /// `com.docker.network.bridge.host_binding_ipv4`: where ports without an address listen.
+    pub host_ip: Option<String>,
+}
+
+fn option(net: &str, key: &str) -> Option<String> {
+    let meta = network_meta(net);
+    meta["options"][key].as_str().map(str::to_string)
+}
+
+pub fn network_rules(name: &str) -> Rules {
+    let nets = container_networks(name);
+    let closed = !nets.is_empty()
+        && nets.iter().all(|(n, _)| {
+            network_meta(n)["internal"] == true
+                || option(n, "com.docker.network.bridge.enable_ip_masquerade").as_deref()
+                    == Some("false")
+        });
+    let host_ip = nets
+        .iter()
+        .find_map(|(n, _)| option(n, "com.docker.network.bridge.host_binding_ipv4"));
+    Rules { closed, host_ip }
+}
+
+/// Whether containers of this network talk to each other (`enable_icc`).
+fn talks(net: &str) -> bool {
+    option(net, "com.docker.network.bridge.enable_icc").as_deref() != Some("false")
 }
 
 /// The names the container sees: for each running peer on a shared network, its name, id prefix and
@@ -1386,7 +1497,10 @@ pub fn hosts_of(name: &str) -> Vec<(String, String)> {
                 names.extend(aliases.iter().cloned());
             }
         }
-        let shared = peer == name || theirs.iter().any(|(n, _)| mine.iter().any(|(x, _)| x == n));
+        let shared = peer == name
+            || theirs
+                .iter()
+                .any(|(n, _)| talks(n) && mine.iter().any(|(x, _)| x == n));
         if !shared {
             continue;
         }
@@ -1396,13 +1510,34 @@ pub fn hosts_of(name: &str) -> Vec<(String, String)> {
         }
         let fixed = fixed_address(&peer);
         let address = fixed.clone().unwrap_or_else(|| format!("127.77.0.{idx}"));
+        // `#<index>` lines are the addresses the loader routes to the container.
         if fixed.is_some() {
             out.push((format!("#{idx}"), address.clone()));
+        }
+        for other in link_local_addresses(&peer) {
+            out.push((format!("#{idx}"), other));
         }
         for n in names {
             if !out.iter().any(|(h, _)| *h == n) {
                 out.push((n, address.clone()));
             }
+        }
+    }
+    // `network connect --link other:alias`: another name for a peer.
+    let spec = c::spec(name);
+    let links: Vec<(String, String)> = mine
+        .iter()
+        .filter_map(|(net, _)| spec.get(&format!("links:{net}")))
+        .flat_map(|l| l.split(','))
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let (other, alias) = l.split_once(':').unwrap_or((l, l));
+            (other.to_string(), alias.to_string())
+        })
+        .collect();
+    for (other, alias) in links {
+        if let Some((_, address)) = out.iter().find(|(h, _)| *h == other).cloned() {
+            out.push((alias, address));
         }
     }
     out
@@ -1749,6 +1884,7 @@ pub fn ensure_network(
     labels: &[(String, String)],
     internal: bool,
     (subnet, gateway): (&str, &str),
+    options: &[(String, String)],
 ) -> Result<bool, String> {
     if network_exists(name) {
         return Ok(false);
@@ -1758,9 +1894,13 @@ pub fn ensure_network(
         .iter()
         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
         .collect();
+    let options: serde_json::Map<String, Value> = options
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
     let meta = json!({
         "id": id, "driver": "bridge", "internal": internal, "attachable": false, "ipv6": false,
-        "labels": lab, "options": {}, "created": iso8601(c::now()), "subnet": subnet, "gateway": gateway,
+        "labels": lab, "options": options, "created": iso8601(c::now()), "subnet": subnet, "gateway": gateway,
     });
     write_json(&meta_dir("networks").join(format!("{name}.json")), &meta)?;
     emit(

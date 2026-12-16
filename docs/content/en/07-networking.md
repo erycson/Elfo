@@ -74,7 +74,9 @@ Here `web` resolves `db` to a `127.77.0.n` address and connects to it; the host 
 
 ## Docker network commands
 
-`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` and `prune` exist and store metadata under `ELFO_HOME\meta\networks`. `--subnet` and `--gateway` (Compose `ipam.config`) are stored and shown by `inspect`. Only the `bridge` driver exists (`local` is also accepted); other drivers are an error. `network connect --ip` and similar options warn that they have no effect.
+`network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` and `prune` exist and store metadata under `ELFO_HOME\meta\networks`. `--subnet` and `--gateway` (Compose `ipam.config`) are stored and shown by `inspect`. Only the `bridge` driver exists (`local` is also accepted); other drivers are an error.
+
+`network connect` takes `--ip`, `--link-local-ip`, `--link` and `--alias`; as with Docker, `--ip` needs a network created with `--subnet`. Of the bridge options (`-o`, Compose `driver_opts`), `enable_icc=false` keeps the containers from reaching each other, `enable_ip_masquerade=false` keeps them from the outside and `host_binding_ipv4` sets where ports without an address listen; the others are only recorded. `--ip6` is shown by `inspect` but not routed.
 
 ## Limits
 

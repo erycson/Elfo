@@ -1096,3 +1096,78 @@ fn containers_are_less_privileged_unless_compat() {
         );
     }
 }
+
+#[test]
+fn network_connect_addresses_and_options_apply() {
+    let (home, ctx) = (folder("home-engnet"), folder("ctx-engnet"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
+        text(&o)
+    };
+    ok(&["network", "create", "front"]);
+    ok(&["network", "create", "--subnet", "10.5.0.0/24", "back"]);
+    ok(&[
+        "network",
+        "create",
+        "-o",
+        "com.docker.network.bridge.enable_icc=false",
+        "alone",
+    ]);
+    ok(&[
+        "run",
+        "-d",
+        "--name",
+        "srv",
+        "--network",
+        "front",
+        "bb",
+        "sh",
+        "-c",
+        "while true; do echo hello | /bin/busybox nc -l -p 8080; done",
+    ]);
+    let o = elfo(
+        &home,
+        &["network", "connect", "--ip", "10.9.0.1", "front", "srv"],
+    );
+    assert!(!o.status.success(), "already connected: {}", describe(&o));
+    let o = elfo(
+        &home,
+        &["network", "connect", "--ip", "10.9.0.1", "back", "srv"],
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no configured subnet contains"));
+    ok(&["network", "connect", "--ip", "10.5.0.9", "back", "srv"]);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let out = ok(&[
+        "run",
+        "--rm",
+        "--network",
+        "back",
+        "bb",
+        "sh",
+        "-c",
+        "/bin/busybox nc -w 3 10.5.0.9 8080 </dev/null",
+    ]);
+    assert!(out.contains("hello"), "{out}");
+    // Without communication between containers the name is not even known.
+    ok(&["network", "connect", "alone", "srv"]);
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "alone",
+            "bb",
+            "grep",
+            "-c",
+            "srv",
+            "/etc/hosts",
+        ],
+    );
+    assert_eq!(text(&o).trim(), "0", "{}", describe(&o));
+    let _ = elfo(&home, &["rm", "-f", "srv"]);
+}

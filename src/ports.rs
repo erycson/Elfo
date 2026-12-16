@@ -295,6 +295,11 @@ pub fn start(published: &[Port], network: crate::compose::Network) {
     *BACK.lock().expect("ports") = None;
 }
 
+/// Only the loopback and the project's network are reached from now on.
+pub fn close() {
+    CLOSED.store(true, Relaxed);
+}
+
 fn real_known(guest: u16, udp: bool) -> Option<u16> {
     Some(cell(guest, udp).load(Relaxed)).filter(|&real| real != 0)
 }

@@ -28,7 +28,7 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 - `use_api_socket` 没有效果：不存在 Docker API socket。
 - 内存限制每 10 到 50 ms 检查一次，而不是由内核执行，因此用量可能短暂超出。
 - `volumes.bind.propagation`/`selinux`/`recursive` 会被接受，但不改变任何东西。
-- 网络 `driver_opts` 不会应用，`network connect --ip` 等选项没有效果。
+- 容器的 IPv6 地址（`--ip6`、`ipv6_address`）会显示，但不做路由。
 - `deploy.restart_policy.delay`/`window` 和设备预留不会应用。
 - 构建没有缓存，并忽略 BuildKit、网络和资源相关标志。
 - `credential_spec` 会被拒绝。

@@ -74,7 +74,9 @@ Aquí `web` resuelve `db` a una dirección `127.77.0.n` y se conecta a ella; el 
 
 ## Comandos de red de Docker
 
-Existen `network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` y `prune`, y guardan metadatos en `ELFO_HOME\meta\networks`. `--subnet` y `--gateway` (`ipam.config` en Compose) se guardan y `inspect` los muestra. Solo existe el controlador `bridge` (`local` también se acepta); los demás son un error. `network connect --ip` y opciones similares advierten de que no tienen efecto.
+Existen `network create`, `ls`, `inspect`, `rm`, `connect`, `disconnect` y `prune`, y guardan metadatos en `ELFO_HOME\meta\networks`. `--subnet` y `--gateway` (`ipam.config` en Compose) se guardan y `inspect` los muestra. Solo existe el controlador `bridge` (`local` también se acepta); los demás son un error.
+
+`network connect` acepta `--ip`, `--link-local-ip`, `--link` y `--alias`; como en Docker, `--ip` exige una red creada con `--subnet`. De las opciones de bridge (`-o`, `driver_opts` de Compose), `enable_icc=false` impide que los contenedores se alcancen, `enable_ip_masquerade=false` impide el acceso al exterior y `host_binding_ipv4` define dónde escuchan los puertos sin dirección; las demás solo se registran. `--ip6` aparece en `inspect`, pero no se enruta.
 
 ## Límites
 

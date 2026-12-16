@@ -28,7 +28,7 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 - `use_api_socket` has no effect: there is no Docker API socket.
 - The memory limit is checked every 10 to 50 ms instead of by the kernel, so use can briefly exceed it.
 - `volumes.bind.propagation`/`selinux`/`recursive` are accepted and change nothing.
-- Network `driver_opts` are not applied, and `network connect --ip` and similar options have no effect.
+- IPv6 addresses of containers (`--ip6`, `ipv6_address`) are shown but not routed.
 - `deploy.restart_policy.delay`/`window` and device reservations are not applied.
 - The build has no cache and ignores the BuildKit, network and resource flags.
 - `credential_spec` is rejected.
