@@ -386,6 +386,18 @@ fn connect_error(wsa: i32) -> i64 {
     }
 }
 
+/// A datagram socket's way to one program of the machine.
+struct Machine {
+    /// The destination whose sends go through it, as the host sees it, and the guest's name.
+    to: Vec<u8>,
+    name: Address,
+    /// None outside an AppContainer, where the socket's own reaches it.
+    socket: Option<ws::SOCKET>,
+}
+
+/// How many destinations keep a socket: the oldest gives way.
+const MACHINES: usize = 256;
+
 pub struct Socket {
     pub domain: u16,
     pub kind: u32,
@@ -419,11 +431,10 @@ pub struct Socket {
     outer_peers: Mutex<HashSet<Vec<u8>>>,
     /// A datagram socket `connect`ed to one of them: it sends and receives outside.
     outer_connected: AtomicBool,
-    /// A datagram socket's socket to a program of the machine (see `socket_to_machine`), 0
-    /// without one; the destination whose sends go through it, and the guest's name for it.
-    machine_socket: AtomicUsize,
-    machine: Mutex<(Vec<u8>, Address)>,
-    machine_connected: AtomicBool,
+    /// A datagram socket's sockets to programs of the machine (see `socket_to_machine`), one
+    /// for each destination; the one it is `connect`ed to, 0 without one.
+    machines: Mutex<Vec<Machine>>,
+    machine_connected: AtomicUsize,
     /// AF_UNIX: guest name (sun_path) of this side and of the other.
     local: Mutex<Vec<u8>>,
     pair: Mutex<Vec<u8>>,
@@ -467,7 +478,7 @@ impl Drop for Socket {
             // SAFETY: the sockets belong to this structure alone.
             unsafe { ws::closesocket(self.s()) };
         }
-        for other in self.others().into_iter().flatten() {
+        for other in self.others() {
             // SAFETY: as above.
             unsafe { ws::closesocket(other) };
         }
@@ -1007,9 +1018,8 @@ impl Socket {
             outer_at: Mutex::new(None),
             outer_peers: Mutex::new(HashSet::new()),
             outer_connected: AtomicBool::new(false),
-            machine_socket: AtomicUsize::new(0),
-            machine: Mutex::new((Vec::new(), Vec::new())),
-            machine_connected: AtomicBool::new(false),
+            machines: Mutex::new(Vec::new()),
+            machine_connected: AtomicUsize::new(0),
             local: Mutex::new(Vec::new()),
             pair: Mutex::new(Vec::new()),
             stored: Mutex::new(BTreeMap::new()),
@@ -1284,13 +1294,12 @@ impl Socket {
     }
 
     /// The host sockets besides the main one.
-    fn others(&self) -> [Option<ws::SOCKET>; 3] {
+    fn others(&self) -> Vec<ws::SOCKET> {
         let twin = self.twin.load(Ordering::Acquire);
-        [
-            self.outer(),
-            (twin != 0).then_some(twin as ws::SOCKET),
-            self.machine_socket(),
-        ]
+        let fixed = [self.outer(), (twin != 0).then_some(twin as ws::SOCKET)];
+        let mut all: Vec<ws::SOCKET> = fixed.into_iter().flatten().collect();
+        all.extend(lock(&self.machines).iter().filter_map(|m| m.socket));
+        all
     }
 
     fn probe(&self, wants: i16, ms: i32) -> i16 {
@@ -1298,14 +1307,10 @@ impl Socket {
         let write = wants & ws::POLLWRNORM != 0;
         let events = asked(read, write);
         let one = |socket| afd::Watch { socket, events };
-        let mut watches = [one(self.s()), one(self.s()), one(self.s()), one(self.s())];
-        let mut n = 1;
-        for other in self.others().into_iter().flatten() {
-            watches[n] = one(other);
-            n += 1;
-        }
+        let mut watches = vec![one(self.s())];
+        watches.extend(self.others().into_iter().map(one));
         let timeout = Duration::from_millis(ms.max(0) as u64);
-        let Some(seen) = afd::poll(&watches[..n], timeout) else {
+        let Some(seen) = afd::poll(&watches, timeout) else {
             return ws::POLLERR;
         };
         answers(seen, read, write)
@@ -1419,7 +1424,7 @@ impl Socket {
         if wants & (POLLOUT | 0x100) != 0 {
             events |= afd::SEND | afd::CONNECT_FAIL;
         }
-        for socket in std::iter::once(self.s()).chain(self.others().into_iter().flatten()) {
+        for socket in std::iter::once(self.s()).chain(self.others()) {
             out.push(afd::Watch { socket, events });
         }
     }
@@ -1436,7 +1441,7 @@ impl Socket {
         if self.known().is_some() {
             return false;
         }
-        for socket in std::iter::once(self.s()).chain(self.others().into_iter().flatten()) {
+        for socket in std::iter::once(self.s()).chain(self.others()) {
             let events = asked(true, true);
             out.push(afd::Watch { socket, events });
         }
@@ -1823,15 +1828,22 @@ impl Socket {
             let dns = guest_address(self.domain, IpAddr::V4(crate::ports::DNS), 53);
             return Some((dns, None));
         }
-        if let Some(m) = self.machine_socket() {
+        let machine = lock(&self.machines).iter().find_map(|m| {
             let mut peer = vec![0u8; 128];
             let mut n = peer.len() as i32;
-            // SAFETY: a buffer of the size given.
-            if unsafe { ws::getpeername(m, peer.as_mut_ptr().cast(), &mut n) } == 0
-                && crate::ports::address_of(&peer) == crate::ports::address_of(h)
-            {
-                return Some((lock(&self.machine).1.clone(), None));
-            }
+            let ok = match m.socket {
+                // SAFETY: a buffer of the size given.
+                Some(s) => unsafe { ws::getpeername(s, peer.as_mut_ptr().cast(), &mut n) == 0 },
+                None => {
+                    peer.clone_from(&m.to);
+                    true
+                }
+            };
+            (ok && crate::ports::address_of(&peer) == crate::ports::address_of(h))
+                .then(|| m.name.clone())
+        });
+        if let Some(name) = machine {
+            return Some((name, None));
         }
         let mine = crate::ports::from_real(self.port(), udp);
         let (ip, port, to) = crate::ports::seen(h, mine, udp)?;
@@ -2018,7 +2030,7 @@ impl Socket {
                 unsafe { ws::connect(o, zero.as_ptr().cast(), zero.len() as i32) };
             }
             lock(&self.pair).clear();
-            self.machine_connected.store(false, Ordering::Relaxed);
+            self.machine_connected.store(0, Ordering::Release);
             if self.domain != AF_UNIX {
                 lock(&self.local).clear();
             }
@@ -2031,10 +2043,11 @@ impl Socket {
         {
             h[2..4].copy_from_slice(&real.to_be_bytes());
         }
+        self.name_machine(end, &h, route)?;
         if let Some(to) = self.machine_at(end, route)? {
             return self.connect_machine(end, &h, &to, route);
         }
-        self.machine_connected.store(false, Ordering::Relaxed);
+        self.machine_connected.store(0, Ordering::Release);
         if route == Route::Dns && self.kind == SOCK_DGRAM {
             // Nothing is connected on the host: the queries go on from here.
             self.ensure_bound()?;
@@ -2148,17 +2161,56 @@ impl Socket {
             .flatten())
     }
 
-    fn machine_socket(&self) -> Option<ws::SOCKET> {
-        let m = self.machine_socket.load(Ordering::Acquire);
+    /// The socket `connect` chose among those to programs of the machine.
+    fn machine_connected(&self) -> Option<ws::SOCKET> {
+        let m = self.machine_connected.load(Ordering::Acquire);
         (m != 0).then_some(m as ws::SOCKET)
     }
 
+    fn machine_to(&self, h: &[u8]) -> Option<ws::SOCKET> {
+        lock(&self.machines)
+            .iter()
+            .find(|m| m.to == h)
+            .and_then(|m| m.socket)
+    }
+
+    /// Records the way to `h`; the oldest of too many gives way.
+    fn add_machine(&self, end: &[u8], h: &[u8], socket: Option<ws::SOCKET>) -> Result<(), i64> {
+        let (ip, port) = crate::ports::address_of(&to_host(end, self.domain)?).ok_or(-EINVAL)?;
+        let mut machines = lock(&self.machines);
+        if machines.len() >= MACHINES
+            && let Some(old) = machines.remove(0).socket
+        {
+            // SAFETY: it belonged to this socket alone.
+            unsafe { ws::closesocket(old) };
+        }
+        machines.push(Machine {
+            to: h.to_vec(),
+            name: guest_address(self.domain, ip, port),
+            socket,
+        });
+        Ok(())
+    }
+
+    /// Outside an AppContainer the socket reaches the machine by itself, but what answers
+    /// must still carry the name the datagram was sent to.
+    fn name_machine(&self, end: &[u8], h: &[u8], route: Route) -> Result<(), i64> {
+        if self.kind == SOCK_DGRAM
+            && matches!(self.domain, AF_INET | AF_INET6)
+            && !crate::hostfs::remote()
+            && crate::ports::to_machine(&to_host(end, self.domain)?, route, true)
+            && !lock(&self.machines).iter().any(|m| m.to == h)
+        {
+            self.add_machine(end, h, None)?;
+        }
+        Ok(())
+    }
+
     /// Makes `h`, the destination as rewritten for this process, lead to the program of the
-    /// machine at `to`. One at a time: another takes the place of the last.
-    fn open_machine(&self, end: &[u8], h: &[u8], to: &[u8]) -> Result<(), i64> {
-        let mut machine = lock(&self.machine);
-        if machine.0 == h {
-            return Ok(());
+    /// machine at `to`; returns the socket that does.
+    fn open_machine(&self, end: &[u8], h: &[u8], to: &[u8]) -> Result<ws::SOCKET, i64> {
+        if let Some(socket) = self.machine_to(h) {
+            return Ok(socket);
         }
         let new = crate::hostfs::socket_to_machine(to, true)
             .map_err(|e| connect_error(e.raw_os_error().unwrap_or(0)))?
@@ -2167,21 +2219,15 @@ impl Socket {
         // SAFETY: FIONBIO argument.
         unsafe { ws::ioctlsocket(new, ws::FIONBIO, &mut nb) };
         report_icmp(new, true);
-        let (ip, port) = crate::ports::address_of(&to_host(end, self.domain)?).ok_or(-EINVAL)?;
-        *machine = (h.to_vec(), guest_address(self.domain, ip, port));
-        let old = self.machine_socket.swap(new, Ordering::AcqRel);
-        if old != 0 {
-            // SAFETY: it belonged to this socket alone.
-            unsafe { ws::closesocket(old) };
-        }
-        Ok(())
+        self.add_machine(end, h, Some(new))?;
+        Ok(new)
     }
 
     fn connect_machine(&self, end: &[u8], h: &[u8], to: &[u8], route: Route) -> Result<(), i64> {
         if self.kind == SOCK_DGRAM {
             self.ensure_bound()?;
-            self.open_machine(end, h, to)?;
-            self.machine_connected.store(true, Ordering::Relaxed);
+            let socket = self.open_machine(end, h, to)?;
+            self.machine_connected.store(socket, Ordering::Release);
             self.name_ends(end, route);
             *lock(&self.pair) = end.to_vec();
             return Ok(());
@@ -2342,10 +2388,10 @@ impl Socket {
         let n = data.len().min(i32::MAX as usize) as i32;
         let mut fail = 0;
         // A connected socket takes no address.
-        let machine = self.machine_socket().filter(|_| match destination {
-            Some(h) => lock(&self.machine).0 == h,
-            None => self.machine_connected.load(Ordering::Relaxed),
-        });
+        let machine = match destination {
+            Some(h) => self.machine_to(h),
+            None => self.machine_connected(),
+        };
         let destination = destination.filter(|_| machine.is_none());
         let mut host = || {
             let outer = self.outer().filter(|_| match destination {
@@ -2475,11 +2521,13 @@ impl Socket {
             }
             _ => {
                 let to = destination.map(|d| self.destination(d)).transpose()?;
-                if let (Some(end), Some((h, route))) = (destination, &to)
-                    && let Some(at) = self.machine_at(end, *route)?
-                {
-                    self.ensure_bound()?;
-                    self.open_machine(end, h, &at)?;
+                if let (Some(end), Some((h, route))) = (destination, &to) {
+                    if let Some(at) = self.machine_at(end, *route)? {
+                        self.ensure_bound()?;
+                        self.open_machine(end, h, &at)?;
+                    } else {
+                        self.name_machine(end, h, *route)?;
+                    }
                 }
                 let dns = match &to {
                     Some((_, route)) => *route == Route::Dns,
@@ -2511,8 +2559,7 @@ impl Socket {
             let r = unsafe {
                 if self.kind == SOCK_DGRAM {
                     let first = self
-                        .machine_socket()
-                        .filter(|_| self.machine_connected.load(Ordering::Relaxed))
+                        .machine_connected()
                         .or_else(|| {
                             self.outer()
                                 .filter(|_| self.outer_connected.load(Ordering::Relaxed))
@@ -2543,19 +2590,22 @@ impl Socket {
                             lock(&self.outer_peers).insert(h[..hn as usize].to_vec());
                         }
                     }
-                    if r < 0
-                        && ws::WSAGetLastError() == ws::WSAEWOULDBLOCK
-                        && let Some(m) = self.machine_socket()
-                    {
-                        hn = h.len() as i32;
-                        r = ws::recvfrom(
-                            m,
-                            buf.as_mut_ptr(),
-                            n,
-                            flags,
-                            h.as_mut_ptr().cast(),
-                            &mut hn,
-                        );
+                    // Then whichever program of the machine has answered.
+                    if r < 0 && ws::WSAGetLastError() == ws::WSAEWOULDBLOCK {
+                        for socket in lock(&self.machines).iter().filter_map(|m| m.socket) {
+                            hn = h.len() as i32;
+                            r = ws::recvfrom(
+                                socket,
+                                buf.as_mut_ptr(),
+                                n,
+                                flags,
+                                h.as_mut_ptr().cast(),
+                                &mut hn,
+                            );
+                            if r >= 0 || ws::WSAGetLastError() != ws::WSAEWOULDBLOCK {
+                                break;
+                            }
+                        }
                     }
                     r
                 } else {

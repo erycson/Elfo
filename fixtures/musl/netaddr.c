@@ -132,10 +132,10 @@ static int show(void) {
     return 0;
 }
 
-static int machine(const char *name, const char *port) {
-    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *to;
+static int machine(const char *name, const char *port, const char *other) {
+    struct addrinfo hints = {.ai_socktype = SOCK_STREAM}, *to;
     if (getaddrinfo(name, port, &hints, &to)) die("resolve");
-    int s = socket(AF_INET, SOCK_STREAM, 0);
+    int s = socket(to->ai_family, SOCK_STREAM, 0);
     fcntl(s, F_SETFL, O_NONBLOCK);
     if (connect(s, to->ai_addr, to->ai_addrlen) == 0 || errno != EINPROGRESS) die("connect");
     struct pollfd p = {s, POLLOUT, 0};
@@ -156,7 +156,7 @@ static int machine(const char *name, const char *port) {
     if (got < 0) die("read");
     buf[got] = 0;
     printf("tcp %s: %s", text(&peer, out), buf);
-    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    int u = socket(to->ai_family, SOCK_DGRAM, 0);
     if (sendto(u, "ping", 4, 0, to->ai_addr, to->ai_addrlen) != 4) die("sendto");
     p.fd = u;
     if (poll(&p, 1, 5000) != 1) die("poll");
@@ -171,6 +171,23 @@ static int machine(const char *name, const char *port) {
     if (got < 0) die("recvfrom");
     buf[got] = 0;
     printf("udp again: %s\n", buf);
+    /* One socket, two programs of the machine: each answers from its own port. */
+    if (other) {
+        struct addrinfo *second;
+        if (getaddrinfo(name, other, &hints, &second)) die("resolve");
+        const struct addrinfo *order[] = {second, to, second};
+        for (int i = 0; i < 3; i++) {
+            if (sendto(u, "next", 4, 0, order[i]->ai_addr, order[i]->ai_addrlen) != 4) die("sendto");
+            if (poll(&p, 1, 5000) != 1) die("poll");
+            len = sizeof peer;
+            got = recvfrom(u, buf, sizeof buf - 1, 0, (void *)&peer, &len);
+            if (got < 0) die("recvfrom");
+            buf[got] = 0;
+            int from = ntohs(((struct sockaddr_in *)&peer)->sin_port);
+            int asked = ntohs(((struct sockaddr_in *)order[i]->ai_addr)->sin_port);
+            printf("udp %d %s: %s\n", i, from == asked ? "from there" : "from elsewhere", buf);
+        }
+    }
     return 0;
 }
 
@@ -317,7 +334,7 @@ int main(int argc, char **argv) {
     if (argc >= 4 && !strcmp(argv[1], "client"))
         return client(argv[2], argv[3], argc > 4 ? AF_INET6 : AF_INET);
     if (argc >= 2 && !strcmp(argv[1], "show")) return show();
-    if (argc >= 4 && !strcmp(argv[1], "host")) return machine(argv[2], argv[3]);
+    if (argc >= 4 && !strcmp(argv[1], "host")) return machine(argv[2], argv[3], argv[4]);
     if (argc >= 2 && !strcmp(argv[1], "tables")) return tables();
     if (argc >= 3 && !strcmp(argv[1], "dnstcp")) return dns_over_tcp(argv[2]);
     if (argc >= 3 && !strcmp(argv[1], "ping")) return ping(argv[2]);

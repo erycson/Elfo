@@ -324,14 +324,25 @@ fn containers_reach_the_machine() {
         port
     };
     let every = serve("0.0.0.0", 0);
-    let udp = UdpSocket::bind(("0.0.0.0", every)).expect("bind");
+    for ip in ["0.0.0.0", "::"] {
+        let udp = UdpSocket::bind((ip, every)).expect("bind");
+        std::thread::spawn(move || {
+            let mut buf = [0; 100];
+            while let Ok((n, from)) = udp.recv_from(&mut buf) {
+                let _ = udp.send_to(&buf[..n], from);
+            }
+        });
+    }
+    let local = serve("127.0.0.1", 0);
+    serve("::", every);
+    let second = UdpSocket::bind("0.0.0.0:0").expect("bind");
+    let other = second.local_addr().expect("address").port().to_string();
     std::thread::spawn(move || {
         let mut buf = [0; 100];
-        while let Ok((n, from)) = udp.recv_from(&mut buf) {
-            let _ = udp.send_to(&buf[..n], from);
+        while let Ok((n, from)) = second.recv_from(&mut buf) {
+            let _ = second.send_to(&buf[..n], from);
         }
     });
-    let local = serve("127.0.0.1", 0);
     let run = |options: &[&str], name: &str, port: u16| {
         let port = port.to_string();
         let mut all = vec!["run", "--rm"];
@@ -349,6 +360,94 @@ fn containers_reach_the_machine() {
     assert_eq!(run(&[], "172.17.0.1", local), "tcp: Connection refused\n");
     let host = run(&["--network", "host"], "127.0.0.1", every);
     assert_eq!(host, answered("127.0.0.1"));
+    // One datagram socket talks to two programs of the machine.
+    let port = every.to_string();
+    let two = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "na",
+            "netaddr",
+            "host",
+            "172.17.0.1",
+            &port,
+            &other,
+        ],
+    );
+    assert_eq!(
+        two,
+        answered("172.17.0.1")
+            + "udp 0 from there: next\nudp 1 from there: next\nudp 2 from there: next\n"
+    );
+    // `docker build` and Compose take `host-gateway` too.
+    let ctx = folder("ctx-host-build");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        format!("FROM na\nRUN netaddr host host.docker.internal {every} > /result\n"),
+    )
+    .expect("write");
+    let context = ctx.to_str().expect("utf8");
+    ok(
+        &home,
+        &[
+            "build",
+            "--add-host",
+            "host.docker.internal:host-gateway",
+            "-t",
+            "built",
+            context,
+        ],
+    );
+    assert_eq!(
+        ok(&home, &["run", "--rm", "built", "cat", "/result"]),
+        answered("172.17.0.1")
+    );
+    let file = ctx.join("compose.yml");
+    std::fs::write(
+        &file,
+        format!(
+            "services:\n  app:\n    image: na\n    extra_hosts:\n      - \
+             host.docker.internal:host-gateway\n    command: netaddr host \
+             host.docker.internal {every}\n"
+        ),
+    )
+    .expect("write");
+    let file = file.to_str().expect("utf8");
+    let project = ["compose", "-p", "hostgw", "-f", file];
+    let run = |args: &[&str]| ok(&home, &[&project[..], args].concat());
+    let out = run(&["run", "--rm", "-T", "app"]);
+    run(&["down"]);
+    assert!(out.ends_with(&answered("172.17.0.1")), "{out}");
+    // The IPv6 gateway of a network leads to the machine as well.
+    ok(
+        &home,
+        &[
+            "network",
+            "create",
+            "--ipv6",
+            "--subnet",
+            "fd00:77::/64",
+            "six",
+        ],
+    );
+    assert_eq!(
+        ok(
+            &home,
+            &[
+                "run",
+                "--rm",
+                "--network",
+                "six",
+                "na",
+                "netaddr",
+                "host",
+                "fd00:77::1",
+                &every.to_string(),
+            ],
+        ),
+        answered("fd00:77::1")
+    );
 }
 
 #[test]
