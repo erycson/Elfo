@@ -39,8 +39,6 @@ use windows_sys::Win32::System::Memory::{
 };
 
 pub const PAGE: u64 = 4096;
-/// Counts the times memory of the guest was freed; the OOM killer reads it from outside.
-pub static FREED: AtomicU64 = AtomicU64::new(0);
 /// Windows reservation alignment (only to ask the system for a new address).
 const GRAN: u64 = 0x10000;
 /// Address space reserved for the whole arena (no memory cost until commit).
@@ -656,7 +654,7 @@ fn allocate_anon(st: &mut State, a: u64, len: u64) -> Result<(), i64> {
 
 /// Removes everything in [a, b) and returns the space (munmap and MAP_FIXED).
 fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
-    FREED.fetch_add(1, SeqCst);
+    crate::charge::freeing(a, b - a);
     st.images.retain(|i| !i.overlaps(a, b));
     forget_points(st, a, b);
     divide_view(st, a)?;
@@ -1694,7 +1692,7 @@ fn reload(addr: u64, len: u64, c: &Copy) -> Result<(), i64> {
 /// Committed pages of anonymous memory: `lazy` only marks them as discardable; otherwise they are
 /// returned right away and come back zeroed, with the same protection.
 fn give_back(addr: u64, len: u64, lazy: bool) -> Result<(), i64> {
-    FREED.fetch_add(1, SeqCst);
+    crate::charge::freeing(addr, len);
     section::regions(addr, len, |a, n, info| {
         if info.State != MEM_COMMIT {
             return Ok(());

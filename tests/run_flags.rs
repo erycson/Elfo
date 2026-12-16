@@ -365,6 +365,40 @@ fn memory_limit_is_of_the_container() {
     );
     assert_eq!(ok(&home, &["wait", "wait"]).trim(), "0");
     ok(&home, &["rm", "f", "one", "wait"]);
+
+    // Pages of zeros that are paged out count too, although Windows forgets them: killed every
+    // time, however fast the program is.
+    let busybox = fixture("alpine/busybox");
+    if busybox.is_file() {
+        let ctx = root.join("bb");
+        std::fs::create_dir_all(&ctx).expect("create the folder");
+        std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+        std::fs::write(
+            ctx.join("Dockerfile"),
+            "FROM scratch\nCOPY busybox /busybox\n",
+        )
+        .expect("write");
+        ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+        for _ in 0..5 {
+            let o = elfo(
+                &home,
+                &[
+                    "run",
+                    "--rm",
+                    "-m",
+                    "64m",
+                    "bb:1",
+                    "/busybox",
+                    "dd",
+                    "if=/dev/zero",
+                    "of=/dev/null",
+                    "bs=200M",
+                    "count=1",
+                ],
+            );
+            assert_eq!(o.status.code(), Some(137), "{}", describe(&o));
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

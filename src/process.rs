@@ -758,6 +758,7 @@ pub fn cloned() -> bool {
 
 /// exit / exit_group.
 pub fn exit(code: u64) -> ! {
+    crate::charge::sync();
     end(code as u32 & 0xff)
 }
 

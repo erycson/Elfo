@@ -6,17 +6,22 @@
 //!   cgroup does with its swap.
 //! * `--memory-swap` bounds resident plus swapped pages. Pages that were touched and trimmed are
 //!   told apart from pages that were never touched, so committed but unused memory does not
-//!   count, as on Linux. Above the bound the OOM killer ends the process with the highest badness
-//!   with SIGKILL (`--oom-kill-disable` suspends it instead, until the limit is raised).
+//!   count, as on Linux. The data of `read`s is recorded by the process itself (`charge`), since
+//!   Windows forgets a trimmed page of zeros. Above the bound the OOM killer ends the process with
+//!   the highest badness with SIGKILL (`--oom-kill-disable` suspends it instead, until the limit
+//!   is raised).
 //! * `--memory-reservation` is a hard working set minimum, `mem_swappiness` the memory priority
 //!   of the pages and the block I/O weight the I/O priority of the processes.
 
+use crate::charge::{Account, EVENTS, FREE};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::mem::offset_of;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
 };
@@ -34,9 +39,10 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, OpenProcess,
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_READ,
-    ProcessMemoryPriority, SetProcessInformation, SetWaitableTimer, TIMER_ALL_ACCESS,
-    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, ProcessMemoryPriority, SetProcessInformation,
+    SetWaitableTimer, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 
 #[link(name = "ntdll")]
@@ -158,9 +164,10 @@ struct Process {
     /// The pages seen touched, a bit each, by groups of 64. A page of zeros that is trimmed
     /// goes back to looking never touched, and it is still charged.
     seen: BTreeMap<usize, u64>,
-    /// Where the process counts what it freed, and the count of the last look.
-    freed_at: usize,
-    freed: u64,
+    /// Where the process records what it wrote and freed, the events read and those answered.
+    account: usize,
+    read: u64,
+    answered: u64,
     /// `(faults, private, shared)` of the last look at every page.
     scanned: Option<(u32, usize, usize)>,
     suspended: bool,
@@ -303,28 +310,112 @@ fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>) -> (usize, usize) {
     (private, shared)
 }
 
-/// The counter of frees of the process, whose address it left in the control folder.
-fn freed_by(pid: u32, p: &mut Process, folder: Option<&std::path::Path>) -> u64 {
-    if p.freed_at == 0 {
-        p.freed_at = folder
-            .and_then(|f| std::fs::read_to_string(f.join(format!("elfo-freed-{pid}"))).ok())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+/// Marks (or forgets) the pages of `[addr, addr + len)` as touched.
+fn mark(seen: &mut BTreeMap<usize, u64>, addr: u64, len: u64, on: bool) {
+    let (mut page, end) = (
+        addr as usize / PAGE,
+        (addr as usize).saturating_add(len as usize).div_ceil(PAGE),
+    );
+    while page < end {
+        let next = (page / 64 + 1) * 64;
+        let count = next.min(end) - page;
+        let bits = (u64::MAX >> (64 - count)) << (page % 64);
+        if on {
+            *seen.entry(page / 64).or_default() |= bits;
+        } else if let Some(g) = seen.get_mut(&(page / 64)) {
+            *g &= !bits;
+        }
+        page = next;
     }
-    let mut count = 0u64;
-    if p.freed_at != 0 {
-        // SAFETY: eight bytes into a local; an address that is not readable fails the call.
-        unsafe {
-            ReadProcessMemory(
-                p.handle,
-                p.freed_at as *const c_void,
-                (&raw mut count).cast(),
-                8,
-                std::ptr::null_mut(),
-            )
-        };
+}
+
+fn read_u64(h: HANDLE, at: usize) -> Option<u64> {
+    let mut v = 0u64;
+    // SAFETY: eight bytes into a local; an address that is not readable fails the call.
+    let ok = unsafe {
+        ReadProcessMemory(
+            h,
+            at as *const c_void,
+            (&raw mut v).cast(),
+            8,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(v)
+}
+
+fn write_u64(h: HANDLE, at: usize, v: u64) {
+    // SAFETY: eight bytes of a local; an address that is not writable fails the call.
+    unsafe {
+        WriteProcessMemory(
+            h,
+            at as *const c_void,
+            (&raw const v).cast(),
+            8,
+            std::ptr::null_mut(),
+        )
+    };
+}
+
+/// Reads what the process recorded since the last look. `Some(true)`: it waits at a point where
+/// a charge would be lost, so its pages must be looked at now.
+fn drain(
+    pid: u32,
+    p: &mut Process,
+    bounded: bool,
+    folder: Option<&std::path::Path>,
+) -> Option<bool> {
+    if p.account == 0 {
+        p.account = folder
+            .and_then(|f| std::fs::read_to_string(f.join(format!("elfo-account-{pid}"))).ok())
+            .and_then(|v| v.parse().ok())?;
+        p.read = read_u64(p.handle, p.account + offset_of!(Account, done))?;
+        p.answered = p.read;
+        // What `update` changed since the process started.
+        write_u64(
+            p.handle,
+            p.account + offset_of!(Account, on),
+            u64::from(bounded),
+        );
     }
-    count
+    let seq = read_u64(p.handle, p.account + offset_of!(Account, seq))?;
+    if seq <= p.read {
+        return None;
+    }
+    let copy = Box::<Account>::new_uninit();
+    let mut copy = Box::write(
+        copy,
+        // SAFETY: atomics of integers, for which zero is a value.
+        unsafe { std::mem::zeroed::<Account>() },
+    );
+    // SAFETY: the whole struct into one of the same layout.
+    let ok = unsafe {
+        ReadProcessMemory(
+            p.handle,
+            p.account as *const c_void,
+            (&mut *copy as *mut Account).cast(),
+            size_of::<Account>(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let mut urgent = false;
+    // The ring holds no more than `EVENTS`: the writer waits instead of passing the reader.
+    for i in p.read.max(seq.saturating_sub(EVENTS as u64))..seq {
+        let e = &copy.events[i as usize % EVENTS];
+        let (addr, len) = (e.addr.load(Relaxed), e.len.load(Relaxed));
+        match len {
+            0 => urgent = true,
+            l if l & FREE != 0 => mark(&mut p.seen, addr, l & !FREE, false),
+            l => mark(&mut p.seen, addr, l, true),
+        }
+    }
+    p.read = seq;
+    p.trimmed |= bounded;
+    p.scanned = None;
+    Some(urgent)
 }
 
 struct Monitor {
@@ -357,6 +448,8 @@ impl Monitor {
             }
             let access = PROCESS_QUERY_INFORMATION
                 | PROCESS_VM_READ
+                | PROCESS_VM_WRITE
+                | PROCESS_VM_OPERATION
                 | PROCESS_SET_QUOTA
                 | PROCESS_SET_INFORMATION
                 | PROCESS_TERMINATE
@@ -379,8 +472,9 @@ impl Monitor {
                     floor: MIN_WS,
                     trimmed: false,
                     seen: BTreeMap::new(),
-                    freed_at: 0,
-                    freed: 0,
+                    account: 0,
+                    read: 0,
+                    answered: 0,
                     scanned: None,
                     suspended: false,
                 },
@@ -502,6 +596,24 @@ impl Monitor {
         }
     }
 
+    /// Takes in what the processes recorded.
+    fn hear(&mut self) {
+        let bounded = self.group.total.is_some();
+        for (&pid, p) in &mut self.processes {
+            if drain(pid, p, bounded, self.folder.as_deref()) == Some(true) {
+                self.scan_after = Instant::now();
+            }
+        }
+    }
+
+    /// Lets go on the processes whose records are accounted.
+    fn answer(&mut self) {
+        for p in self.processes.values_mut().filter(|p| p.read > p.answered) {
+            write_u64(p.handle, p.account + offset_of!(Account, done), p.read);
+            p.answered = p.read;
+        }
+    }
+
     /// Resident plus swapped bytes of each process: `(pid, private, shared)`. `None` while the
     /// committed memory alone cannot pass `bound`.
     fn charged(&mut self, bound: usize) -> Option<Vec<(u32, usize, usize)>> {
@@ -519,21 +631,12 @@ impl Monitor {
             return None;
         }
         let start = Instant::now();
-        let folder = self.folder.clone();
         let all: Vec<_> = self
             .processes
             .iter_mut()
             .map(|(&pid, p)| {
                 if !p.trimmed {
                     return (pid, p.private, p.shared);
-                }
-                // What was freed since the last look is forgotten: better to charge too little
-                // than to kill for memory that is gone.
-                let freed = freed_by(pid, p, folder.as_deref());
-                if freed != p.freed {
-                    p.freed = freed;
-                    p.seen.clear();
-                    p.scanned = None;
                 }
                 let (private, shared) = match p.scanned {
                     // No fault since the last look: nothing new was touched.
@@ -676,6 +779,8 @@ impl Monitor {
             self.resume();
             for p in self.processes.values_mut() {
                 p.scanned = None;
+                // Read its record again, to tell it whether the bound still holds.
+                p.account = 0;
             }
             let handles: Vec<HANDLE> = self.processes.values().map(|p| p.handle).collect();
             handles.into_iter().for_each(|h| self.priorities(h));
@@ -751,7 +856,9 @@ pub fn wait(
         if !m.group.idle() {
             m.look();
             m.share();
+            m.hear();
             m.check(&mut killed);
+            m.answer();
             m.report();
         }
         // A wait of a few milliseconds is only that short on a high resolution timer.
@@ -781,7 +888,7 @@ pub fn wait(
                 let pid = data as usize as u32;
                 if let Some(f) = &m.folder {
                     let _ = std::fs::remove_file(f.join(format!("elfo-adj-{pid}")));
-                    let _ = std::fs::remove_file(f.join(format!("elfo-freed-{pid}")));
+                    let _ = std::fs::remove_file(f.join(format!("elfo-account-{pid}")));
                 }
                 first_gone |= pid == first;
             }

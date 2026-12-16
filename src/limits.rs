@@ -440,15 +440,17 @@ pub fn set_oom_score_adj(v: i64) -> Result<(), i64> {
 }
 
 /// Tells the OOM killer, which runs outside, what it cannot see by itself: what this process
-/// asked for and where it counts the memory it freed. A forked child tells it again under its
-/// own pid.
+/// asked for and where it records what was written and freed. A forked child tells it again
+/// under its own pid.
 pub fn publish_to_oom_killer() {
     if std::env::var_os(crate::status::VAR_CTL).is_none() {
         return;
     }
-    if num("memory").is_some_and(|m| m > 0) {
-        let file = crate::status::ctl_dir().join(format!("elfo-freed-{}", std::process::id()));
-        let _ = std::fs::write(file, (&raw const crate::mm::FREED).addr().to_string());
+    let memory = num("memory").is_some_and(|m| m > 0);
+    crate::charge::enable(memory && num("memswap") != Some(-1));
+    if memory {
+        let file = crate::status::ctl_dir().join(format!("elfo-account-{}", std::process::id()));
+        let _ = std::fs::write(file, (&raw const crate::charge::ACCOUNT).addr().to_string());
     }
     // `floor` is what the container started with, kept once the process changes it.
     let changed = get("oom_score_adj_floor").is_some();

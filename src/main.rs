@@ -11,6 +11,7 @@ mod build_cache;
 mod builder;
 mod bulk;
 mod caps;
+mod charge;
 mod cli;
 mod compose;
 mod containers;
