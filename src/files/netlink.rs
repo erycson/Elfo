@@ -51,6 +51,10 @@ pub fn interfaces() -> Vec<Interface> {
         v4: vec![([127, 0, 0, 1], 8)],
         v6: vec![([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 128)],
     }];
+    // `--network none` leaves only the loopback.
+    if crate::ports::isolated() {
+        return v;
+    }
     // A container has its own `eth0`, with the address and MAC Docker would give it.
     if let Some((ip, mac)) = crate::ports::identity() {
         v.push(Interface {

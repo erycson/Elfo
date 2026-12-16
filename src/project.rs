@@ -912,6 +912,28 @@ fn build_args_of(
         a.push("--cache-from".into());
         a.push(cf.clone());
     }
+    let single = [("--network", &b.network), ("--shm-size", &b.shm_size)];
+    for (flag, v) in single {
+        if !v.is_empty() {
+            a.push(flag.into());
+            a.push(v.clone());
+        }
+    }
+    let hosts: Vec<String> = b
+        .extra_hosts
+        .iter()
+        .map(|(h, ip)| format!("{h}:{ip}"))
+        .collect();
+    for (flag, list) in [
+        ("--cache-to", &b.cache_to),
+        ("--add-host", &hosts),
+        ("--ulimit", &b.ulimits),
+    ] {
+        for v in list {
+            a.push(flag.into());
+            a.push(v.clone());
+        }
+    }
     if b.no_cache {
         a.push("--no-cache".into());
     }

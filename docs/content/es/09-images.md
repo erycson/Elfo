@@ -43,9 +43,16 @@ Contextos: una carpeta, un archivo tar, `-` (un tar por la entrada estándar), u
 | `--secret` | `id=`, `src=` o `source=`, `env=` |
 | `--build-context name=path` | Contextos con nombre adicionales |
 | `--iidfile` | Escribe el ID de la imagen en un archivo |
-| `--no-cache`, `--pull`, `-q`, `--push`, `--progress` | Igual que en Docker |
+| `--no-cache`, `--no-cache-filter etapa` | Ejecutan de nuevo todos los `RUN`, o los de las etapas indicadas |
+| `--cache-from`, `--cache-to` | Carpetas `type=local` (`src=`, `dest=`); `type=inline` no necesita nada |
+| `--network`, `--add-host`, `--shm-size`, `--ulimit` | Se aplican a cada `RUN`; `RUN --network=none` también |
+| `--pull`, `-q`, `--push`, `--progress` | Igual que en Docker |
 
-Se aceptan con una advertencia y se ignoran: `--network`, `--add-host`, `--ssh`, `--cache-from`, `--cache-to`, `--shm-size`, `--ulimit`, `-m`, `--memory-swap`, `--cpu-*`, `--cpuset-*`, `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress`, `--provenance`, `--sbom`, `--attest`, `--builder`, `--call` y `--no-cache-filter`.
+Se aceptan con una advertencia y se ignoran: `--ssh`, `--provenance`, `--sbom`, `--attest` y `--call`. Las opciones de memoria y CPU (`-m`, `--cpu-*`, `--cpuset-*`) se ignoran en silencio, como hace BuildKit, igual que `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` y `--builder`.
+
+### Caché de compilación
+
+Lo que cambia cada `RUN` se guarda en `ELFO_HOME\buildcache` y se reutiliza mientras todo lo anterior sea igual: la imagen base, las instrucciones, el contenido de los archivos copiados, los argumentos de compilación y las opciones de `run`. Los secretos no forman parte, como en Docker. `builder prune` (`--filter until=24h`, `--keep-storage 1GB`) y `system prune` la eliminan, y `system df` muestra su tamaño.
 
 ### Instrucciones admitidas
 
@@ -96,4 +103,4 @@ Las advertencias encontradas al construir el manifiesto se imprimen como `[loade
 | `login`, `logout` | Las credenciales se guardan en `ELFO_HOME\auth.json` (`auths` en base64). Los alias de Docker Hub se asignan a `registry-1.docker.io`. |
 | `search` | Consulta Docker Hub. `ELFO_HUB` reemplaza la URL base (lo usan las pruebas). |
 
-`builder prune` imprime `Total:	0B`, porque no hay caché de compilación.
+`builder prune` elimina la [caché de compilación](#cache-de-compilacion).

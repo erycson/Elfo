@@ -43,9 +43,16 @@ Contexts: a folder, a tar file, `-` (a tar on stdin), an http(s) tarball, or a g
 | `--secret` | `id=`, `src=` or `source=`, `env=` |
 | `--build-context name=path` | Additional named contexts |
 | `--iidfile` | Write the image ID to a file |
-| `--no-cache`, `--pull`, `-q`, `--push`, `--progress` | As in Docker |
+| `--no-cache`, `--no-cache-filter stage` | Run every `RUN` again, or those of the named stages |
+| `--cache-from`, `--cache-to` | `type=local` folders (`src=`, `dest=`); `type=inline` needs nothing |
+| `--network`, `--add-host`, `--shm-size`, `--ulimit` | Apply to each `RUN`; `RUN --network=none` too |
+| `--pull`, `-q`, `--push`, `--progress` | As in Docker |
 
-These are accepted with a warning and ignored: `--network`, `--add-host`, `--ssh`, `--cache-from`, `--cache-to`, `--shm-size`, `--ulimit`, `-m`, `--memory-swap`, `--cpu-*`, `--cpuset-*`, `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress`, `--provenance`, `--sbom`, `--attest`, `--builder`, `--call` and `--no-cache-filter`.
+These are accepted with a warning and ignored: `--ssh`, `--provenance`, `--sbom`, `--attest` and `--call`. The memory and CPU options (`-m`, `--cpu-*`, `--cpuset-*`) are ignored silently, as BuildKit ignores them, and so are `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` and `--builder`.
+
+### Build cache
+
+What each `RUN` changes is kept in `ELFO_HOME\buildcache` and reused while everything before it is the same: the base image, the instructions, the content of the copied files, the build arguments and the `run` options. Secrets are not part of it, as in Docker. `builder prune` (`--filter until=24h`, `--keep-storage 1GB`) and `system prune` remove it, and `system df` shows its size.
 
 ### Supported instructions
 
@@ -96,4 +103,4 @@ Warnings found while building the manifest are printed as `[loader] warning: ...
 | `login`, `logout` | Credentials are stored in `ELFO_HOME\auth.json` (base64 `auths`). Docker Hub aliases map to `registry-1.docker.io`. |
 | `search` | Queries Docker Hub. `ELFO_HUB` overrides the base URL (used by the tests). |
 
-`builder prune` prints `Total:	0B`, because there is no build cache.
+`builder prune` removes the [build cache](#build-cache).

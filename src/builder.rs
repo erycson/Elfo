@@ -65,35 +65,9 @@ const SWITCHES: &[&str] = &[
     "--debug",
 ];
 
-/// Options that are accepted and have nothing to act on here; named in a warning.
-const IGNORED: &[&str] = &[
-    "--network",
-    "--add-host",
-    "--ssh",
-    "--cache-from",
-    "--cache-to",
-    "--shm-size",
-    "--ulimit",
-    "-m",
-    "--memory",
-    "--memory-swap",
-    "--cpu-period",
-    "--cpu-quota",
-    "--cpu-shares",
-    "--cpuset-cpus",
-    "--cpuset-mems",
-    "--cgroup-parent",
-    "--isolation",
-    "--security-opt",
-    "--squash",
-    "--compress",
-    "--provenance",
-    "--sbom",
-    "--attest",
-    "--builder",
-    "--call",
-    "--no-cache-filter",
-];
+/// Options that are accepted and have nothing to act on here; named in a warning. The memory
+/// and CPU ones are not among them: BuildKit ignores those too, and so does Elfo, silently.
+const IGNORED: &[&str] = &["--ssh", "--provenance", "--sbom", "--attest", "--call"];
 
 #[derive(Default)]
 struct Options {
@@ -110,6 +84,35 @@ struct Options {
     push: bool,
     contexts: Vec<(String, String)>,
     context: Option<String>,
+    no_cache: bool,
+    no_cache_stages: Vec<String>,
+    cache_from: Vec<PathBuf>,
+    cache_to: Vec<PathBuf>,
+    run_flags: Vec<String>,
+}
+
+/// The folder of a `type=local` cache option. The other kinds live in a registry or in the image
+/// (`inline`, which needs nothing here: the local cache already has every step).
+fn cache_folder(flag: &str, v: &str, key: &[&str]) -> Option<PathBuf> {
+    let mut kind = "registry";
+    let mut folder = None;
+    for part in v.split(',') {
+        match part.split_once('=') {
+            Some(("type", t)) => kind = t,
+            Some((k, f)) if key.contains(&k) => folder = Some(PathBuf::from(f)),
+            _ => {}
+        }
+    }
+    match (kind, folder) {
+        ("local", Some(f)) => Some(f),
+        ("inline", _) => None,
+        _ => {
+            eprintln!(
+                "[loader] warning: {flag} {v}: only type=local and type=inline are supported"
+            );
+            None
+        }
+    }
 }
 
 fn parse(a: &[String]) -> Result<Options, String> {
@@ -179,6 +182,24 @@ fn parse(a: &[String]) -> Result<Options, String> {
                     o.secrets.push((id, PathBuf::from(src)));
                 }
                 "--iidfile" => o.iidfile = Some(v),
+                "--network" => match v.as_str() {
+                    "default" | "host" => {}
+                    _ => o.run_flags.push(format!("--network={v}")),
+                },
+                "--add-host" | "--shm-size" | "--ulimit" => {
+                    o.run_flags.push(format!("{key}={v}"));
+                }
+                "--no-cache-filter" => {
+                    o.no_cache_stages.extend(v.split(',').map(str::to_string));
+                }
+                "--cache-from" => {
+                    o.cache_from
+                        .extend(cache_folder(key, &v, &["src", "source"]));
+                }
+                "--cache-to" => {
+                    o.cache_to
+                        .extend(cache_folder(key, &v, &["dest", "destination"]));
+                }
                 "--build-context" => {
                     let (k, val) = v
                         .split_once('=')
@@ -198,6 +219,7 @@ fn parse(a: &[String]) -> Result<Options, String> {
         } else if SWITCHES.contains(&key) {
             match key {
                 "--pull" => o.pull = true,
+                "--no-cache" => o.no_cache = true,
                 "-q" | "--quiet" => o.quiet = true,
                 "--push" => o.push = true,
                 _ => {}
@@ -215,7 +237,7 @@ fn parse(a: &[String]) -> Result<Options, String> {
     }
     if !warned.is_empty() && !o.quiet {
         eprintln!(
-            "[loader] warning: {} accepted and ignored: the build runs inside Elfo, with no network, cgroup or cache of its own to configure",
+            "[loader] warning: {} accepted and ignored: Elfo makes no attestations, forwards no SSH agent and has no linter",
             warned.join(", ")
         );
     }
@@ -433,6 +455,12 @@ fn run(a: &[String]) -> Result<(), String> {
             }
         }
         let main_name = o.tags.first().map(|t| store::name_full(t));
+        let cache = dockerfile::Cache {
+            off: o.no_cache,
+            off_stages: o.no_cache_stages.clone(),
+            from: o.cache_from.clone(),
+            used: Default::default(),
+        };
         let tar = dockerfile::build(
             &dockerfile::Request {
                 text: &text,
@@ -443,9 +471,15 @@ fn run(a: &[String]) -> Result<(), String> {
                 pull: o.pull,
                 secrets,
                 contexts: o.contexts.clone(),
+                cache: &cache,
+                run_flags: o.run_flags.clone(),
+                quiet: o.quiet,
             },
             main_name.as_deref(),
         )?;
+        for to in &o.cache_to {
+            crate::build_cache::export(&cache.used.borrow(), to)?;
+        }
         let id = image::read_bytes(&tar)?.id;
         if to_store {
             for t in &o.tags {

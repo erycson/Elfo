@@ -227,7 +227,9 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     crate::cred::add_groups(&m.limits.list("group_add"))?;
     crate::caps::init();
     let mut address = [127, 0, 0, 1];
-    if m.network != crate::compose::Network::Host {
+    if m.network == crate::compose::Network::None {
+        crate::ports::isolate();
+    } else if m.network != crate::compose::Network::Host {
         let ip = container
             .as_deref()
             .and_then(crate::resources::fixed_address)

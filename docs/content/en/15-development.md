@@ -42,6 +42,7 @@ One line per module in `src\`.
 | --- | --- |
 | `afd` | Waiting on sockets through NTDLL's AFD poll |
 | `alu` | x86 integer operations with flags, for `fs`-prefixed emulation |
+| `build_cache` | Results of `RUN` by content key, `--cache-to`/`--cache-from` folders and pruning |
 | `builder` | `docker build` options, contexts and outputs |
 | `caps` | Linux capabilities of the container |
 | `cli` | Translates `docker run` and `create` options into a Compose file |

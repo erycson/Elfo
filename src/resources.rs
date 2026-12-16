@@ -1741,7 +1741,11 @@ fn system_df(args: &[String]) -> i32 {
         json!({"Type": "Images", "TotalCount": images.len(), "Active": active_images, "Size": human(image_size), "Reclaimable": human(0)}),
         json!({"Type": "Containers", "TotalCount": total, "Active": running, "Size": human(0), "Reclaimable": human(0)}),
         json!({"Type": "Local Volumes", "TotalCount": vols.len(), "Active": active_vols, "Size": human(vol_size), "Reclaimable": human(0)}),
-        json!({"Type": "Build Cache", "TotalCount": 0, "Active": 0, "Size": human(0), "Reclaimable": human(0)}),
+        {
+            let cache = crate::build_cache::entries();
+            let size: u64 = cache.iter().map(|e| e.1).sum();
+            json!({"Type": "Build Cache", "TotalCount": cache.len(), "Active": 0, "Size": human(size), "Reclaimable": human(size)})
+        },
     ];
     if has(&flags, &["-v", "--verbose"]) && val(&flags, &["--format"]).is_none() {
         println!("Images space usage:\n");
@@ -1872,7 +1876,64 @@ fn system_prune(args: &[String]) -> i32 {
             println!("deleted: {n}");
         }
     }
+    // The filters are for what was made until a time: the cache goes by last use.
+    reclaimed += crate::build_cache::prune(std::time::Duration::ZERO, 0).1;
     println!("\nTotal reclaimed space: {}", human(reclaimed));
+    0
+}
+
+/// `builder prune` / `buildx prune`: `-a`, `-f`, `--filter until=`, `--keep-storage`.
+pub fn builder_prune(args: &[String]) -> i32 {
+    let mut idle = std::time::Duration::ZERO;
+    let (mut keep, mut confirmed) = (0, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (key, inline) = match a.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_string())),
+            None => (a.as_str(), None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| it.next().cloned())
+                .unwrap_or_default()
+        };
+        match key {
+            "-f" | "--force" => confirmed = true,
+            // Everything here is the builder's own: `--all` adds nothing.
+            "-a" | "--all" | "--verbose" => {}
+            "--keep-storage" | "--reserved-space" | "--max-used-space" => {
+                let v = value();
+                match crate::compose::size(&v) {
+                    Ok(n) => keep = n,
+                    Err(e) => return fail(format!("{key}: {e}")),
+                }
+            }
+            "--filter" => {
+                let v = value();
+                let Some(t) = v
+                    .strip_prefix("until=")
+                    .or_else(|| v.strip_prefix("unused-for="))
+                else {
+                    return fail(format!("--filter {v}: only until= is supported"));
+                };
+                match crate::health::duration(t) {
+                    Ok(d) => idle = d,
+                    Err(e) => return fail(format!("--filter {v}: {e}")),
+                }
+            }
+            other => return fail(format!("unknown flag: {other}")),
+        }
+    }
+    let flags: Vec<(String, Option<String>)> = confirmed
+        .then(|| ("-f".to_string(), None))
+        .into_iter()
+        .collect();
+    if !confirm(&flags, "This will remove the build cache.") {
+        return 0;
+    }
+    let (_, bytes) = crate::build_cache::prune(idle, keep);
+    println!("Total:\t{}", human(bytes));
     0
 }
 

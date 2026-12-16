@@ -5,6 +5,7 @@ mod acl;
 mod afd;
 mod alu;
 mod bell;
+mod build_cache;
 mod builder;
 mod bulk;
 mod caps;
@@ -297,10 +298,7 @@ fn engine_command(program: &str, a: &[String]) -> Option<i32> {
         "search" => images::search(a),
         "image-inspect" => images::inspect(a),
         "image-prune" => images::prune(a),
-        "builder-prune" => {
-            println!("Total:	0B");
-            0
-        }
+        "builder-prune" => resources::builder_prune(a),
         _ => return None,
     })
 }

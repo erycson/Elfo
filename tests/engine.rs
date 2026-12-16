@@ -1171,3 +1171,42 @@ fn network_connect_addresses_and_options_apply() {
     assert_eq!(text(&o).trim(), "0", "{}", describe(&o));
     let _ = elfo(&home, &["rm", "-f", "srv"]);
 }
+
+#[test]
+fn a_run_is_reused_until_what_it_came_from_changes() {
+    let (home, ctx) = (folder("home-engcache"), folder("ctx-engcache"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM bb\nRUN [\"/bin/busybox\",\"sh\",\"-c\",\"/bin/busybox od -An -N8 -tx1 /dev/urandom > /stamp\"]\n\
+         COPY f /f\nRUN [\"/bin/busybox\",\"sh\",\"-c\",\"/bin/busybox cat /f /stamp > /both\"]\n\
+         ENTRYPOINT [\"/bin/busybox\",\"cat\",\"/both\"]\n",
+    )
+    .expect("write");
+    let dir = ctx.to_str().expect("utf8");
+    let build = |content: &str, extra: &[&str]| {
+        std::fs::write(ctx.join("f"), content).expect("write");
+        let mut args = vec!["build", "-t", "c"];
+        args.extend_from_slice(extra);
+        args.push(dir);
+        let o = elfo(&home, &args);
+        assert!(o.status.success(), "{}", describe(&o));
+        let cached = String::from_utf8_lossy(&o.stderr).matches("CACHED").count();
+        (cached, text(&elfo(&home, &["run", "--rm", "c"])))
+    };
+    let first = build("a\n", &[]);
+    assert_eq!(first.0, 0);
+    assert_eq!(build("a\n", &[]), (2, first.1.clone()));
+    // The changed file runs what comes after it, not what came before.
+    let changed = build("b\n", &[]);
+    assert_eq!(changed.0, 1);
+    assert_eq!(changed.1, first.1.replacen('a', "b", 1));
+    assert_ne!(build("a\n", &["--no-cache"]).1, first.1);
+    let df = text(&elfo(&home, &["system", "df"]));
+    assert!(df.contains("Build Cache"), "{df}");
+    let o = elfo(&home, &["builder", "prune", "-f"]);
+    assert!(text(&o).starts_with("Total:"), "{}", describe(&o));
+    assert_eq!(build("a\n", &[]).0, 0);
+}

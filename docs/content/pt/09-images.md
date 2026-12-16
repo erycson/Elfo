@@ -43,9 +43,16 @@ Contextos: uma pasta, um arquivo tar, `-` (um tar na stdin), um tarball http(s) 
 | `--secret` | `id=`, `src=` ou `source=`, `env=` |
 | `--build-context name=path` | Contextos nomeados adicionais |
 | `--iidfile` | Grava o ID da imagem em um arquivo |
-| `--no-cache`, `--pull`, `-q`, `--push`, `--progress` | Como no Docker |
+| `--no-cache`, `--no-cache-filter estágio` | Executam de novo todos os `RUN`, ou os dos estágios citados |
+| `--cache-from`, `--cache-to` | Pastas `type=local` (`src=`, `dest=`); `type=inline` não precisa de nada |
+| `--network`, `--add-host`, `--shm-size`, `--ulimit` | Valem para cada `RUN`; `RUN --network=none` também |
+| `--pull`, `-q`, `--push`, `--progress` | Como no Docker |
 
-Estas são aceitas com um aviso e ignoradas: `--network`, `--add-host`, `--ssh`, `--cache-from`, `--cache-to`, `--shm-size`, `--ulimit`, `-m`, `--memory-swap`, `--cpu-*`, `--cpuset-*`, `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress`, `--provenance`, `--sbom`, `--attest`, `--builder`, `--call` e `--no-cache-filter`.
+Estas são aceitas com um aviso e ignoradas: `--ssh`, `--provenance`, `--sbom`, `--attest` e `--call`. As opções de memória e CPU (`-m`, `--cpu-*`, `--cpuset-*`) são ignoradas em silêncio, como o BuildKit faz, assim como `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` e `--builder`.
+
+### Cache de build
+
+O que cada `RUN` altera é guardado em `ELFO_HOME\buildcache` e reaproveitado enquanto tudo o que veio antes for igual: a imagem base, as instruções, o conteúdo dos arquivos copiados, os argumentos de build e as opções de `run`. Os segredos não entram, como no Docker. `builder prune` (`--filter until=24h`, `--keep-storage 1GB`) e `system prune` o removem, e `system df` mostra o tamanho.
 
 ### Instruções suportadas
 
@@ -96,4 +103,4 @@ Os avisos encontrados ao montar o manifesto são impressos como `[loader] warnin
 | `login`, `logout` | As credenciais são armazenadas em `ELFO_HOME\auth.json` (`auths` em base64). Os aliases do Docker Hub mapeiam para `registry-1.docker.io`. |
 | `search` | Consulta o Docker Hub. `ELFO_HUB` substitui a URL base (usado pelos testes). |
 
-`builder prune` imprime `Total:	0B`, porque não há cache de build.
+`builder prune` remove o [cache de build](#cache-de-build).

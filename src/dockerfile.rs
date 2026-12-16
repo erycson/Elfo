@@ -18,6 +18,21 @@ struct Stage {
     shell: Vec<String>,
     /// Visible ARG and ENV (ENV wins).
     args: BTreeMap<String, String>,
+    /// Stands for everything the stage is made of so far: the build cache is found by it.
+    key: String,
+}
+
+/// Where the results of `RUN` are looked for and kept.
+#[derive(Default)]
+pub struct Cache {
+    /// `--no-cache`: every `RUN` runs again.
+    pub off: bool,
+    /// `--no-cache-filter`: stages whose `RUN`s run again.
+    pub off_stages: Vec<String>,
+    /// `--cache-from type=local` folders.
+    pub from: Vec<PathBuf>,
+    /// The entries used or made, for `--cache-to`.
+    pub used: std::cell::RefCell<Vec<String>>,
 }
 
 pub struct Request<'a> {
@@ -33,6 +48,10 @@ pub struct Request<'a> {
     pub secrets: Vec<(String, PathBuf)>,
     /// `--build-context name=path|docker-image://ref`: extra sources for `COPY --from=name` and `FROM name`.
     pub contexts: Vec<(String, String)>,
+    pub cache: &'a Cache,
+    /// `run` options of each `RUN`: `--network`, `--add-host`, `--shm-size`, `--ulimit`.
+    pub run_flags: Vec<String>,
+    pub quiet: bool,
 }
 
 /// One here-document of an instruction: `<<EOF`, `<<-EOF`, `<<"EOF"`.
@@ -624,7 +643,8 @@ fn list_with_glob(context: &Path, default: &str) -> Vec<String> {
     current
 }
 
-fn load_image(name: &str, pull: bool) -> Result<(Nodes, Config), String> {
+/// A base image: its files, configuration and id.
+fn load_image(name: &str, pull: bool) -> Result<(Nodes, Config, String), String> {
     if pull && name != "scratch" {
         eprintln!("[loader] {name}: pulling");
         // A failed pull is not fatal when the image is stored.
@@ -649,11 +669,12 @@ fn load_image(name: &str, pull: bool) -> Result<(Nodes, Config), String> {
             .map(|n| (n.path.clone(), n))
             .collect(),
         img.config,
+        img.id,
     ))
 }
 
 /// What `--build-context name=value` stands for: an image (`docker-image://ref`) or a folder.
-fn named_context(value: &str, pull: bool) -> Result<(Nodes, Config), String> {
+fn named_context(value: &str, pull: bool) -> Result<(Nodes, Config, String), String> {
     if let Some(r) = value.strip_prefix("docker-image://") {
         return load_image(r, pull);
     }
@@ -675,7 +696,9 @@ fn named_context(value: &str, pull: bool) -> Result<(Nodes, Config), String> {
     }
     let mut nodes = Nodes::new();
     walk(&mut nodes, Path::new(value), "")?;
-    Ok((nodes, Config::default()))
+    let all: Vec<Node> = nodes.values().cloned().collect();
+    let id = crate::build_cache::digest(&all);
+    Ok((nodes, Config::default(), id))
 }
 
 fn extract_tar(nodes: &mut Nodes, data: &[u8], dest: &str) -> Result<(), String> {
@@ -694,7 +717,7 @@ fn extract_tar(nodes: &mut Nodes, data: &[u8], dest: &str) -> Result<(), String>
 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// `RUN`: Elfo runs the command on the stage and what was left in RAM becomes the new state.
-fn run(e: &mut Stage, args: Vec<String>) -> Result<(), String> {
+fn run(e: &mut Stage, args: Vec<String>, flags: &[String]) -> Result<(), String> {
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = store::home()
         .join("tmp")
@@ -716,6 +739,7 @@ fn run(e: &mut Stage, args: Vec<String>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|er| er.to_string())?;
     let status = std::process::Command::new(exe)
         .arg("run")
+        .args(flags)
         .arg(&img)
         .env("ELFO_SANDBOX", "0")
         .env("ELFO_DUMP", &output)
@@ -819,15 +843,17 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 [b, a, n] if a.eq_ignore_ascii_case("as") => (b.clone(), Some(n.clone())),
                 _ => return Err(ctx("invalid FROM".into())),
             };
-            let (nodes, cfg) = if base == "scratch" {
-                (Nodes::new(), Config::default())
+            let (nodes, cfg, key) = if base == "scratch" {
+                (Nodes::new(), Config::default(), "scratch".to_string())
             } else if let Some(n) = found(&stages, &None, &base) {
-                let c = stages
+                let of = base.parse::<usize>().ok();
+                let s = stages
                     .iter()
-                    .find(|s| s.name.as_deref() == Some(&base))
-                    .map(|s| s.cfg.clone())
-                    .unwrap_or_default();
-                (n, c)
+                    .enumerate()
+                    .find(|(i, s)| of == Some(*i) || s.name.as_deref() == Some(&base))
+                    .map(|(_, s)| s);
+                let c = s.map(|s| s.cfg.clone()).unwrap_or_default();
+                (n, c, s.map(|s| s.key.clone()).unwrap_or_default())
             } else if let Some((_, v)) = p.contexts.iter().find(|(k, _)| *k == base) {
                 named_context(v, p.pull).map_err(&ctx)?
             } else {
@@ -843,6 +869,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 cfg,
                 shell: vec!["/bin/sh".into(), "-c".into()],
                 args,
+                key,
             });
             // What the base image asked to run when something is built on it (ONBUILD).
             if let Some(s) = current.as_mut() {
@@ -862,6 +889,9 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
             empty_layer: !matches!(inst.as_str(), "RUN" | "COPY" | "ADD"),
             ..image::History::default()
         });
+        // Every instruction is part of what comes after it.
+        let parent = e.key.clone();
+        e.key = crate::build_cache::key(&[&parent, inst, rest]);
         match inst.as_str() {
             "ARG" => {
                 for w in split_words(rest) {
@@ -932,11 +962,17 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
             "RUN" => {
                 let mut text = rest.as_str();
                 let mut mounts: Vec<String> = Vec::new();
+                let mut flags = p.run_flags.clone();
                 while let Some(f) = text.strip_prefix("--") {
                     let (flag, after) = f.split_once(char::is_whitespace).unwrap_or((f, ""));
                     match flag.split_once('=') {
                         Some(("mount", v)) => mounts.push(v.to_string()),
-                        Some(("network", _)) | Some(("security", _)) => {}
+                        Some(("network", v)) => {
+                            if v == "none" {
+                                flags.push("--network=none".into());
+                            }
+                        }
+                        Some(("security", _)) => {}
                         _ => return Err(ctx(format!("RUN: unknown flag: --{flag}"))),
                     }
                     text = after.trim_start();
@@ -1008,7 +1044,37 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                         other => return Err(ctx(format!("unknown mount type: {other}"))),
                     }
                 }
-                let result = run(e, args).map_err(&ctx);
+                // The command, its environment and what is mounted on it. Secrets are left out,
+                // as in Docker: a new value does not run it again.
+                let mounted: Vec<_> = crate::build_cache::diff(&before, &e.nodes)
+                    .into_iter()
+                    .filter(|n| !n.path.starts_with("/run/secrets/"))
+                    .collect();
+                let key = crate::build_cache::key(&[
+                    &parent,
+                    rest,
+                    &format!("{args:?} {:?} {:?} {flags:?}", e.args, e.cfg.env),
+                    &format!("{} {}", e.cfg.user, e.cfg.workdir),
+                    &crate::build_cache::digest(&mounted),
+                ]);
+                let fresh = p.cache.off
+                    || e.name
+                        .as_ref()
+                        .is_some_and(|n| p.cache.off_stages.contains(n));
+                let cached = (!fresh)
+                    .then(|| crate::build_cache::get(&key, &p.cache.from))
+                    .flatten()
+                    .and_then(|layer| crate::tar::read(&layer).ok().map(|items| (items, layer)));
+                let layer = if let Some((items, layer)) = cached {
+                    if !p.quiet {
+                        eprintln!("[loader] CACHED RUN {rest}");
+                    }
+                    e.nodes = before.clone();
+                    image::apply_layer(&items, &mut e.nodes).map_err(&ctx)?;
+                    Ok(layer)
+                } else {
+                    run(e, args, &flags).map_err(&ctx).map(|()| Vec::new())
+                };
                 for t in &targets {
                     let sub = format!("{t}/");
                     e.nodes.retain(|c, _| c != t && !c.starts_with(&sub));
@@ -1018,7 +1084,16 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                         }
                     }
                 }
-                result?;
+                let mut layer = layer?;
+                if layer.is_empty() {
+                    layer = crate::build_cache::layer(&crate::build_cache::diff(&before, &e.nodes));
+                    if let Err(er) = crate::build_cache::put(&key, &layer) {
+                        eprintln!("[loader] warning: build cache: {er}");
+                    }
+                }
+                // What it left decides whether the next steps can be reused.
+                e.key = crate::build_cache::key(&[&key, &crate::sha256::hex(&layer)]);
+                p.cache.used.borrow_mut().push(key);
             }
             "COPY" | "ADD" => {
                 let (first, docs) = heredocs(rest);
@@ -1064,6 +1139,7 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                 if let Some(er) = flag_error {
                     return Err(ctx(er));
                 }
+                let start = e.nodes.clone();
                 let before = chmod.map(|_| e.nodes.clone());
                 let ign = {
                     let mut v = ign.0.clone();
@@ -1251,6 +1327,9 @@ pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
                         }
                     }
                 }
+                // By content, so that a changed file runs the steps after it again.
+                let copied = crate::build_cache::diff(&start, &e.nodes);
+                e.key = crate::build_cache::key(&[&e.key, &crate::build_cache::digest(&copied)]);
             }
             // Metadata that only describes the image to whoever runs it: accepted, no effect here.
             "HEALTHCHECK" => {
@@ -1416,6 +1495,9 @@ mod tests {
             pull: false,
             secrets: vec![],
             contexts: vec![],
+            cache: &Cache::default(),
+            run_flags: vec![],
+            quiet: true,
         };
         let tar = build(&p, Some("t:1")).unwrap();
         let img = image::read_bytes(&tar).unwrap();
@@ -1454,6 +1536,9 @@ STOPSIGNAL SIGINT
             pull: false,
             secrets: vec![],
             contexts: vec![],
+            cache: &Cache::default(),
+            run_flags: vec![],
+            quiet: true,
         };
         let tar = build(&p, Some("t:2")).unwrap();
         let img = image::read_bytes(&tar).unwrap();

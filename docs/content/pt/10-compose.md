@@ -59,7 +59,7 @@ A maioria das chaves da especificação do Compose se comporta como no Docker, s
 | `use_api_socket` | O Elfo não tem socket da API do Docker |
 | Um `logging.driver` remoto (`syslog`, `fluentd`, ...) | O `json-file` é usado no lugar |
 | `driver_opts` de volume que não sejam `o: bind` com um `device` | Só existe o driver local |
-| Algumas chaves `build.*` | Sem BuildKit |
+| `build.ssh`, `build.provenance`, `build.sbom` | Sem repasse de agente SSH nem atestados |
 
 Outras regras:
 

@@ -526,12 +526,7 @@ const SUBCOMMANDS: &[(&str, &str, &str, &str)] = &[
         "Show the version of Compose",
         "-f|--format= --short",
     ),
-    (
-        "builder prune",
-        "",
-        "Remove the build cache, of which Elfo keeps none",
-        "",
-    ),
+    ("builder prune", "", "Remove the build cache", ""),
 ];
 
 /// What each option does, by its long name.

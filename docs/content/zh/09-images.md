@@ -43,9 +43,16 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 | `--secret` | `id=`、`src=` 或 `source=`、`env=` |
 | `--build-context name=path` | 额外的具名上下文 |
 | `--iidfile` | 把镜像 ID 写入文件 |
-| `--no-cache`、`--pull`、`-q`、`--push`、`--progress` | 与 Docker 相同 |
+| `--no-cache`、`--no-cache-filter 阶段` | 重新执行所有 `RUN`，或指定阶段的 `RUN` |
+| `--cache-from`、`--cache-to` | `type=local` 文件夹（`src=`、`dest=`）；`type=inline` 无需任何处理 |
+| `--network`、`--add-host`、`--shm-size`、`--ulimit` | 作用于每个 `RUN`；`RUN --network=none` 也一样 |
+| `--pull`、`-q`、`--push`、`--progress` | 与 Docker 相同 |
 
-以下选项会被接受并给出警告，但被忽略：`--network`、`--add-host`、`--ssh`、`--cache-from`、`--cache-to`、`--shm-size`、`--ulimit`、`-m`、`--memory-swap`、`--cpu-*`、`--cpuset-*`、`--cgroup-parent`、`--isolation`、`--security-opt`、`--squash`、`--compress`、`--provenance`、`--sbom`、`--attest`、`--builder`、`--call` 和 `--no-cache-filter`。
+以下选项会被接受并给出警告，但被忽略：`--ssh`、`--provenance`、`--sbom`、`--attest` 和 `--call`。内存和 CPU 选项（`-m`、`--cpu-*`、`--cpuset-*`）会像 BuildKit 一样被静默忽略，`--cgroup-parent`、`--isolation`、`--security-opt`、`--squash`、`--compress` 和 `--builder` 也是如此。
+
+### 构建缓存
+
+每个 `RUN` 所做的改动保存在 `ELFO_HOME\buildcache` 中，只要它之前的一切相同就会复用：基础镜像、指令、所复制文件的内容、构建参数和 `run` 选项。与 Docker 一样，密钥不参与其中。`builder prune`（`--filter until=24h`、`--keep-storage 1GB`）和 `system prune` 会删除它，`system df` 显示其大小。
 
 ### 支持的指令
 
@@ -96,4 +103,4 @@ Compose 优先于镜像：
 | `login`、`logout` | 凭据存储在 `ELFO_HOME\auth.json` 中（base64 的 `auths`）。Docker Hub 的别名映射到 `registry-1.docker.io`。 |
 | `search` | 查询 Docker Hub。`ELFO_HUB` 覆盖基础 URL（测试中使用）。 |
 
-`builder prune` 会打印 `Total:	0B`，因为没有构建缓存。
+`builder prune` 会删除[构建缓存](#构建缓存)。

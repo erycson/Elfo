@@ -260,6 +260,17 @@ pub fn identify(ip: [u8; 4], mac: [u8; 6]) {
     *IDENTITY.lock().expect("ports") = Some((ip, mac));
 }
 
+static ISOLATED: AtomicBool = AtomicBool::new(false);
+
+/// `--network none`: the container has no interface of its own.
+pub fn isolate() {
+    ISOLATED.store(true, Relaxed);
+}
+
+pub fn isolated() -> bool {
+    ISOLATED.load(Relaxed)
+}
+
 static INTERFACE: Mutex<String> = Mutex::new(String::new());
 
 /// `interface_name`: another name for `eth0`.

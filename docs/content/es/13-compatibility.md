@@ -29,4 +29,4 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 - `use_api_socket` no tiene efecto: no existe un socket de la API de Docker.
 - El límite de memoria lo aplica el loader, no el kernel: comprueba cada 1 a 50 ms, más a menudo cerca del límite, así que el uso puede superarlo un instante.
 - Las direcciones IPv6 de los contenedores (`--ip6`, `ipv6_address`) se muestran, pero no se enrutan.
-- El build no tiene caché e ignora las opciones de BuildKit, red y recursos.
+- El build no reenvía el agente SSH, no genera atestaciones y guarda su caché solo en carpetas, no en un registro.

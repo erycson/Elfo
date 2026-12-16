@@ -43,6 +43,12 @@ pub struct Build {
     pub labels: Vec<(String, String)>,
     pub tags: Vec<String>,
     pub cache_from: Vec<String>,
+    pub cache_to: Vec<String>,
+    pub network: String,
+    pub shm_size: String,
+    pub extra_hosts: Vec<(String, String)>,
+    /// `name=soft[:hard]`.
+    pub ulimits: Vec<String>,
     pub no_cache: bool,
     pub pull: bool,
     /// `secrets`: (id, file or `env:NAME`).
@@ -1998,8 +2004,30 @@ pub fn build_of(v: &Value, warnings: &mut Vec<String>) -> Result<Build, String> 
                     }
                 }
             }
-            "cache_to" | "ssh" | "network" | "shm_size" | "ulimits" | "entitlements"
-            | "provenance" | "sbom" | "privileged" | "isolation" | "extra_hosts" | "tags_extra" => {
+            "cache_to" => b.cache_to = strings_of(x, "build.cache_to")?,
+            "network" => b.network = t("network")?,
+            "shm_size" => b.shm_size = t("shm_size")?,
+            "extra_hosts" => b.extra_hosts = hosts_of(x)?,
+            "ulimits" => {
+                for (name, v) in x.map().ok_or("build.ulimits: expected a map")? {
+                    let limit = match v.map() {
+                        Some(m) => {
+                            let part = |key: &str| {
+                                m.iter()
+                                    .find(|(n, _)| n == key)
+                                    .and_then(|(_, v)| v.text())
+                                    .unwrap_or("")
+                            };
+                            format!("{name}={}:{}", part("soft"), part("hard"))
+                        }
+                        None => format!("{name}={}", scalar(v, "build.ulimits")?),
+                    };
+                    b.ulimits.push(limit);
+                }
+            }
+            // What BuildKit would grant or add: a `RUN` here already runs as the builder.
+            "entitlements" | "privileged" | "isolation" | "tags_extra" => {}
+            "ssh" | "provenance" | "sbom" => {
                 warnings.push(format!("`build.{k}` has no effect in Elfo (no BuildKit)"));
             }
             other => return Err(format!("build: unsupported key: {other}")),
