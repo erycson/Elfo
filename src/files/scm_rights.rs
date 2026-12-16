@@ -437,7 +437,7 @@ const DEVS: [Dev; 4] = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random];
 fn crosses_containers(e: &Fd, to: u32) -> bool {
     match e {
         Fd::Ram { node, .. } => node.reached_by(to),
-        // These are in the memory of one container.
+        // Queues and watches are in the memory of one container.
         Fd::Object(o) => o.crosses_containers(),
         _ => true,
     }
@@ -478,6 +478,7 @@ fn write(e: &Fd, to: u32, s: &mut Output, copies: &mut Vector, k: &mut u32) -> R
             s.n(u64::from(n.load(Relaxed)));
         }
         Fd::Object(o) => {
+            o.deliver_to(to);
             s.n(OBJECT);
             let (v, h) = o.export();
             for x in v {
@@ -529,6 +530,7 @@ fn write(e: &Fd, to: u32, s: &mut Output, copies: &mut Vector, k: &mut u32) -> R
             append,
             name,
         } => {
+            node.deliver_to(to);
             s.n(RAM);
             s.n(node.in_flight());
             s.n(pos.in_flight());

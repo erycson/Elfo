@@ -25,7 +25,7 @@ fn position<'a>(p: u64) -> &'a mut Position {
 /// The position, with the tree lock.
 pub struct Keep {
     p: u64,
-    _t: common::Lock,
+    _t: (common::Lock, Option<common::BusLock>),
 }
 
 impl Deref for Keep {
@@ -55,7 +55,7 @@ impl Cursor {
 
     /// A position in the same memory as `near` (0: the container's).
     pub fn near(near: u64) -> Arc<Cursor> {
-        let _t = common::lock();
+        let _t = common::lock_at(near);
         let p = common::allocate_by(near, size_of::<Position>()).expect("common memory");
         enter(&mut position(p).owners, std::process::id());
         let c = Arc::new(Cursor(p));
@@ -67,13 +67,13 @@ impl Cursor {
 
     /// A description on its way to another process (`SCM_RIGHTS`): counts as an owner.
     pub fn in_flight(&self) -> u64 {
-        let _t = common::lock();
+        let _t = common::lock_at(self.0);
         position(self.0).owners.push(0u32).expect("common memory");
         self.0
     }
 
     pub fn receive(p: u64) -> Arc<Cursor> {
-        let _t = common::lock();
+        let _t = common::lock_at(p);
         let d = &mut position(p).owners;
         // SAFETY: u32 vector.
         if let Some(i) = unsafe { d.slice::<u32>() }.iter().position(|&x| x == 0) {
@@ -89,7 +89,7 @@ impl Cursor {
 
     pub fn lock(&self) -> Result<Keep, Infallible> {
         Ok(Keep {
-            _t: common::lock(),
+            _t: common::lock_at(self.0),
             p: self.0,
         })
     }
@@ -97,7 +97,7 @@ impl Cursor {
 
 impl Drop for Cursor {
     fn drop(&mut self) {
-        let _t = common::lock();
+        let _t = common::lock_at(self.0);
         let d = &mut position(self.0).owners;
         let self_pid = std::process::id();
         // SAFETY: u32 vector.

@@ -87,7 +87,7 @@ impl Object {
     }
 
     pub fn event(initial: u64, semaphore: bool, without_wait: bool) -> Result<Arc<Object>, i64> {
-        let node = RamNode::new();
+        let node = RamNode::passable();
         write(&node, [initial])?;
         Ok(Object::new(Kind::Event { node, semaphore }, without_wait))
     }
@@ -96,7 +96,7 @@ impl Object {
         if sys::clock(clock).is_none() {
             return Err(-EINVAL);
         }
-        let node = RamNode::new();
+        let node = RamNode::passable();
         write(&node, [0, 0])?;
         Ok(Object::new(Kind::Clock { node, clock }, without_wait))
     }
@@ -172,7 +172,10 @@ impl Object {
     /// For `SCM_RIGHTS`: kind, two data words and the handle, if any.
     /// Whether it can go to a process of another container over `SCM_RIGHTS`.
     pub fn crosses_containers(&self) -> bool {
-        matches!(self.kind, Kind::Process { .. } | Kind::Fifo(_))
+        matches!(
+            self.kind,
+            Kind::Process { .. } | Kind::Fifo(_) | Kind::Event { .. } | Kind::Clock { .. }
+        )
     }
 
     pub fn export(&self) -> ([u64; 3], Option<HANDLE>) {
@@ -268,9 +271,24 @@ impl Object {
         }
     }
 
+    /// The locks that guard what the object is.
+    fn held_lock(&self) -> (common::Lock, Option<common::BusLock>) {
+        match &self.kind {
+            Kind::Event { node, .. } | Kind::Clock { node, .. } => node.held_lock(),
+            _ => (common::lock(), None),
+        }
+    }
+
+    /// Before the descriptor goes to the container of root `root`.
+    pub fn deliver_to(&self, root: u32) {
+        if let Kind::Event { node, .. } | Kind::Clock { node, .. } = &self.kind {
+            node.deliver_to(root);
+        }
+    }
+
     /// Readiness for poll: (read, write).
     pub fn ready(&self) -> (bool, bool) {
-        let _t = common::lock();
+        let _t = self.held_lock();
         match &self.kind {
             Kind::Event { node, .. } => {
                 let [v] = state(node);
@@ -294,7 +312,7 @@ impl Object {
     /// The bell of who changes it, if they ring one (0: none). See `bell`.
     pub fn bell(&self) -> u32 {
         match &self.kind {
-            Kind::Event { node, .. } => bell::of(node.meta.ino),
+            Kind::Event { node, .. } => bell::shared(node.meta.ino),
             Kind::Fifo(f) => bell::shared(f.key()),
             _ => 0,
         }
@@ -309,7 +327,7 @@ impl Object {
                 l.reset();
             }
             {
-                let _t = common::lock();
+                let _t = self.held_lock();
                 if let Some(r) = attempt() {
                     drop(_t);
                     self.ring();
@@ -421,7 +439,7 @@ impl Object {
         let Kind::Clock { node, clock } = &self.kind else {
             return Err(-EINVAL);
         };
-        let _t = common::lock();
+        let _t = node.held_lock();
         let [next, interval] = state(node);
         let t = now(*clock);
         let (_, next) = firings(next, interval, t);

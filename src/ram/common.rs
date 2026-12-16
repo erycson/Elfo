@@ -62,6 +62,8 @@ pub struct Bus {
     /// Where the open FIFOs and the inotify state are (0 = not created yet). Under [`bus_lock`].
     pub fifos: u64,
     pub watches: u64,
+    /// What guests did to files on disk lately, to tell it from what Windows did.
+    pub recent: u64,
     /// Descriptors in transit over `SCM_RIGHTS`, and `(pid, root)` of whoever listens.
     pub passage: u64,
     /// The mode and owner the guests gave to files on disk (see `files::permissions`).
@@ -174,6 +176,25 @@ pub fn bus_lock() -> BusLock {
     BusLock(())
 }
 
+/// Whether `addr` is in the bus; maps it if so, as an address may arrive before the mapping.
+pub fn in_bus(addr: u64) -> bool {
+    let inside = addr.wrapping_sub(BUS_AT) < SIZE;
+    if inside {
+        bus_heap();
+    }
+    inside
+}
+
+/// The base of the bus, if this process has mapped it.
+pub fn mapped_bus() -> Option<u64> {
+    BUS.get().map(|h| h.base)
+}
+
+/// The locks over what is at `addr`: the container's, and that of the bus for what is there.
+pub fn lock_at(addr: u64) -> (Lock, Option<BusLock>) {
+    (lock(), in_bus(addr).then(bus_lock))
+}
+
 /// The heaps of the `tmpfs` volumes this container mounts, in address order.
 static VOLUMES: OnceLock<Vec<Heap>> = OnceLock::new();
 
@@ -281,6 +302,8 @@ pub fn attach(keys: &[u64]) -> Result<Vec<u64>, String> {
     VOLUMES
         .set(heaps)
         .map_err(|_| "tmpfs volumes already mounted".to_string())?;
+    // The bus lock comes after those of the heaps, never before them.
+    drop(_b);
     let _t = lock();
     for h in VOLUMES.get().into_iter().flatten() {
         // SAFETY: header field, with the lock held.
@@ -504,7 +527,10 @@ pub fn add_growth(addr: u64, bytes: u64) {
 }
 
 pub fn growth() -> u64 {
-    heaps().map(|h| grown(h).load(Ordering::Relaxed)).sum()
+    heaps()
+        .chain(BUS.get())
+        .map(|h| grown(h).load(Ordering::Relaxed))
+        .sum()
 }
 
 fn class(bytes: usize) -> u32 {
@@ -567,9 +593,9 @@ pub fn nodes_root(near: u64) -> *mut u64 {
     unsafe { &raw mut (*(heap_of(near).base as *mut Head)).nodes }
 }
 
-/// One address in each heap this process maps: its own, then the volumes'.
+/// One address in each heap this process maps: its own, the volumes' and the bus.
 pub fn bases() -> Vec<u64> {
-    heaps().map(|h| h.base).collect()
+    heaps().chain(BUS.get()).map(|h| h.base).collect()
 }
 
 fn private() -> *mut Private {

@@ -7,6 +7,7 @@ pub mod cache;
 pub(crate) mod disk;
 pub mod etc;
 pub mod fifo;
+mod hostwatch;
 pub mod inotify;
 pub mod locks;
 mod meta;
@@ -660,9 +661,7 @@ pub fn shared_name(guest: &str) -> Option<String> {
         (rest.is_empty() || rest.starts_with('/')).then(|| rest.to_string())
     };
     if let Some((v, rest)) = volume_of(&key) {
-        let host = std::path::absolute(&v.host).unwrap_or_else(|_| v.host.clone());
-        let host = host.to_string_lossy().replace('\\', "/");
-        return Some(format!("d{}{rest}", host.trim_end_matches('/')));
+        return Some(format!("{}{rest}", disk_name(&v.host)));
     }
     if let Some((base, rest)) = Space::shared(&key) {
         return Some(format!("v{base:x}{rest}"));
@@ -673,6 +672,13 @@ pub fn shared_name(guest: &str) -> Option<String> {
     }
     let namespace = crate::ram::common::ipc_namespace()?;
     under("/dev/shm").map(|rest| format!("s{namespace}{rest}"))
+}
+
+/// The name of the volume's folder `host` in [`shared_name`].
+fn disk_name(host: &std::path::Path) -> String {
+    let host = std::path::absolute(host).unwrap_or_else(|_| host.to_path_buf());
+    let host = host.to_string_lossy().replace('\\', "/");
+    format!("d{}", host.trim_end_matches('/'))
 }
 
 /// What tells the file at `guest`, of inode `ino`, apart from any other, the same in every
@@ -2103,6 +2109,7 @@ pub fn in_child() {
         adjust(sockets.collect());
     });
     crate::nfs::client::in_child();
+    inotify::follow_host();
 }
 
 /// `SCM_RIGHTS`: this thread's next send carries descriptors `fds`.
@@ -2179,15 +2186,16 @@ fn install_with(entry: Fd, cloexec: bool) -> i64 {
 
 /// memfd_create: an unnamed RAM file.
 pub fn memfd(name: &str, cloexec: bool, sealable: bool) -> i64 {
-    let node = RamNode::new();
+    let node = RamNode::passable();
     node.meta.change(|a| a.mode = S_IFREG | 0o777);
     if sealable {
         node.define_seals(0);
     }
+    let node_cursor = node.cursor();
     let entry = Fd::Ram {
         mark: locks::Mark::ram(node.meta.ino),
         node,
-        pos: Cursor::new(),
+        pos: node_cursor,
         readable: true,
         writable: true,
         append: false,

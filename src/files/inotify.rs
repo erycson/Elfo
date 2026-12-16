@@ -8,6 +8,7 @@
 use crate::ram::common;
 use crate::sys::errno::*;
 use crate::tree;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -51,6 +52,8 @@ struct Queue {
     overflowed: u32,
     /// (pid + 1, how many descriptors); pid 0 holds those in flight via `SCM_RIGHTS`.
     owners: [(u64, u32); OWNERS],
+    /// The process that tells this instance what Windows changes (0 = none yet).
+    watcher: u32,
     data: [u8; QUEUE],
 }
 
@@ -220,6 +223,7 @@ impl Inotify {
         q.next_wd = 1;
         count(q, self_pid(), true);
         watches(Scope::Own);
+        q.watcher = 0;
         LOCAL.lock().expect("local inotify").push(f);
         Ok(Inotify { f })
     }
@@ -237,6 +241,8 @@ impl Inotify {
         count(q, self_pid(), true);
         count(q, 0, false);
         LOCAL.lock().expect("local inotify").push(f);
+        drop(_t);
+        follow_host();
         Inotify { f }
     }
 
@@ -274,6 +280,9 @@ impl Inotify {
             shared_watches().fetch_add(1, Ordering::Relaxed);
         }
         q.next_wd += 1;
+        drop(_t);
+        // Read before the call returns: what changes from now on is told.
+        follow_host();
         Ok(v.wd)
     }
 
@@ -421,17 +430,27 @@ pub fn event(bits: u32, path: &str, dir: bool) {
     }
     let (scope, path) = named(path);
     let _t = lock();
-    deliver(scope, bits, &path, dir);
+    if bits & IN_CREATE != 0 {
+        note(&path, CREATED);
+    } else if bits & (IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB) != 0 {
+        note(&path, MODIFIED);
+    }
+    deliver(scope, bits, &path, dir, None);
 }
 
-fn deliver(scope: Scope, bits: u32, path: &str, dir: bool) {
+/// Whether the instance of `v` is to be told: everyone's (`None`), or one `by` tells.
+fn told(v: &Watch, by: Option<u32>) -> bool {
+    by.is_none_or(|pid| queue(v.queue).watcher == pid)
+}
+
+fn deliver(scope: Scope, bits: u32, path: &str, dir: bool, by: Option<u32>) {
     let (parent, name) = parent_and_name(path);
     let extra = if dir { IN_ISDIR } else { 0 };
     let mut i = 0;
     while i < list(scope).len() {
         let v = list(scope)[i];
         let mut spend = false;
-        if v.mask & bits != 0 {
+        if v.mask & bits != 0 && told(&v, by) {
             if v.path() == path.as_bytes() && bits & OWN != 0 {
                 put(queue(v.queue), v.wd, bits | extra, 0, b"");
                 spend = true;
@@ -464,11 +483,16 @@ pub fn deleted(path: &str, dir: bool) {
     }
     let (scope, path) = named(path);
     let _t = lock();
-    deliver(scope, IN_DELETE, &path, dir);
+    note(&path, GONE);
+    remove_path(scope, &path, dir, None);
+}
+
+fn remove_path(scope: Scope, path: &str, dir: bool, by: Option<u32>) {
+    deliver(scope, IN_DELETE, path, dir, by);
     let mut i = 0;
     while i < list(scope).len() {
         let v = list(scope)[i];
-        if v.path() == path.as_bytes() {
+        if v.path() == path.as_bytes() && told(&v, by) {
             if v.mask & IN_DELETE_SELF != 0 {
                 put(queue(v.queue), v.wd, IN_DELETE_SELF, 0, b"");
             }
@@ -488,16 +512,23 @@ pub fn renamed(from: &str, to: &str, dir: bool) {
     }
     let ((scope, from), (other, to)) = (named(from), named(to));
     let _t = lock();
+    note(&from, GONE);
+    note(&to, CREATED);
+    move_path((scope, &from), (other, &to), dir, None);
+}
+
+fn move_path(from: (Scope, &str), to: (Scope, &str), dir: bool, by: Option<u32>) {
     let cookie = (self_pid() << 16) ^ COOKIE.fetch_add(1, Ordering::Relaxed);
     let extra = if dir { IN_ISDIR } else { 0 };
-    for (scope, path, bit) in [(scope, &from, IN_MOVED_FROM), (other, &to, IN_MOVED_TO)] {
+    for ((scope, path), bit) in [(from, IN_MOVED_FROM), (to, IN_MOVED_TO)] {
         let (parent, name) = parent_and_name(path);
         for v in list(scope).iter() {
-            if v.mask & bit != 0 && v.path() == parent.as_bytes() {
+            if v.mask & bit != 0 && v.path() == parent.as_bytes() && told(v, by) {
                 put(queue(v.queue), v.wd, bit | extra, cookie, name.as_bytes());
             }
         }
     }
+    let ((scope, from), (_, to)) = (from, to);
     for v in list(scope).iter_mut() {
         let current = v.path().to_vec();
         let rest = match current.strip_prefix(from.as_bytes()) {
@@ -506,6 +537,9 @@ pub fn renamed(from: &str, to: &str, dir: bool) {
             _ => None,
         };
         let Some(rest) = rest else { continue };
+        if !told(v, by) {
+            continue;
+        }
         if rest.is_empty() && v.mask & IN_MOVE_SELF != 0 {
             put(queue(v.queue), v.wd, IN_MOVE_SELF | extra, 0, b"");
         }
@@ -514,6 +548,259 @@ pub fn renamed(from: &str, to: &str, dir: bool) {
             v.path = [0; PATH];
             v.path[..new.len()].copy_from_slice(&new);
             v.n = new.len() as u16;
+        }
+    }
+}
+
+// What Windows changes in a bind mount (see `hostwatch`).
+
+/// A change on disk, under the names the watches use.
+pub enum HostEvent {
+    /// The name and whether it is a directory.
+    Added(String, bool),
+    Removed(String, bool),
+    /// A file took the name of another.
+    Replaced(String),
+    /// The name and whether only its attributes or times changed.
+    Modified(String, bool),
+    Moved(String, String, bool),
+}
+
+/// The kinds of what a guest did to a name.
+const CREATED: u32 = 1;
+const MODIFIED: u32 = 2;
+const GONE: u32 = 3;
+/// Changes remembered.
+const RECENT: usize = 4096;
+/// Milliseconds within which a notice of Windows may be the echo of what a guest did.
+const ECHO: u64 = 2000;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Change {
+    name: u64,
+    kind: u32,
+    /// Size and last write of the file afterwards.
+    size: u64,
+    written: u64,
+    at: u64,
+}
+
+#[repr(C)]
+struct Recent {
+    next: u64,
+    ring: [Change; RECENT],
+}
+
+fn recent() -> Option<&'static mut Recent> {
+    // SAFETY: header field of the bus; zero means "not created yet". With the lock held.
+    unsafe {
+        let p = &raw mut (*common::bus()).recent;
+        if *p == 0 {
+            // Fresh blocks are zeroed, which is an empty ring.
+            *p = common::allocate_by(common::bus_base(), size_of::<Recent>())?;
+        }
+        Some(&mut *(*p as *mut Recent))
+    }
+}
+
+fn hash(name: &str) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+        (h ^ u64::from(c.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `(size, last write)` of the file a name on disk stands for.
+fn on_disk(name: &str) -> Option<(u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(name.get(1..)?).ok()?;
+    Some((m.file_size(), m.last_write_time()))
+}
+
+fn now() -> u64 {
+    // SAFETY: no arguments.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Remembers what was done to `name`, if it is a file on disk. With the lock held.
+fn note(name: &str, kind: u32) {
+    if !name.starts_with('d') {
+        return;
+    }
+    let (size, written) = if kind == CREATED || kind == MODIFIED {
+        on_disk(name).unwrap_or_default()
+    } else {
+        (0, 0)
+    };
+    if let Some(r) = recent() {
+        r.ring[r.next as usize % RECENT] = Change {
+            name: hash(name),
+            kind,
+            size,
+            written,
+            at: now(),
+        };
+        r.next += 1;
+    }
+}
+
+/// The changes of `name` guests made just now, the oldest first: its place in the ring and it.
+fn by_guest(name: &str) -> impl Iterator<Item = (u64, Change)> {
+    let name = hash(name);
+    let now = now();
+    recent().into_iter().flat_map(move |r| {
+        let r: &Recent = r;
+        (r.next.saturating_sub(RECENT as u64)..r.next)
+            .map(|i| (i, r.ring[i as usize % RECENT]))
+            .filter(move |(_, c)| c.name == name && now.saturating_sub(c.at) < ECHO)
+    })
+}
+
+/// Changes of guests whose notice from Windows this process has already had.
+static ECHOED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// Whether a notice of this kind is the echo of what a guest did: each change has one.
+fn echo(name: &str, kind: u32) -> bool {
+    let mut echoed = ECHOED.lock().expect("echoed");
+    let found = by_guest(name).find(|(i, c)| c.kind == kind && !echoed.contains(i));
+    let Some((i, _)) = found else {
+        return false;
+    };
+    echoed.insert(i);
+    while echoed.len() > RECENT {
+        echoed.pop_first();
+    }
+    true
+}
+
+/// The disk names watched by the instances this process is to tell, taking over those whose
+/// process is gone.
+pub fn targets() -> Vec<String> {
+    let _t = lock();
+    let me = self_pid();
+    let local = LOCAL.lock().expect("local inotify").clone();
+    let mut names = Vec::new();
+    for v in list(Scope::Shared).iter() {
+        if !local.contains(&v.queue) || v.path().first() != Some(&b'd') {
+            continue;
+        }
+        let q = queue(v.queue);
+        if q.watcher == 0 || (q.watcher != me && tree::gone(q.watcher)) {
+            q.watcher = me;
+        }
+        if q.watcher == me {
+            names.push(String::from_utf8_lossy(v.path()).into_owned());
+        }
+    }
+    names
+}
+
+/// Starts reading the volumes this process has watches in.
+pub fn follow_host() {
+    if shared_watches().load(Ordering::Relaxed) == 0
+        || LOCAL.lock().expect("local inotify").is_empty()
+    {
+        return;
+    }
+    // With nothing to read yet the thread still starts: it takes over from a process that ends.
+    super::hostwatch::sync(&targets());
+}
+
+/// Tells a change Windows made. Returns the file that is now being written, so that its
+/// `IN_CLOSE_WRITE` follows once it is quiet; `writing` holds those.
+pub fn from_host<T>(event: &HostEvent, writing: &HashMap<String, T>) -> Option<String> {
+    let _t = lock();
+    let me = Some(self_pid());
+    let written = |name: &str| {
+        if !writing.contains_key(name) {
+            deliver(Scope::Shared, IN_OPEN, name, false, me);
+        }
+        deliver(Scope::Shared, IN_MODIFY, name, false, me);
+        Some(name.to_string())
+    };
+    match event {
+        HostEvent::Added(name, dir) => {
+            if echo(name, CREATED) {
+                return None;
+            }
+            deliver(Scope::Shared, IN_CREATE, name, *dir, me);
+            if *dir || on_disk(name).is_none() {
+                return None;
+            }
+            written(name)
+        }
+        HostEvent::Removed(name, dir) => {
+            if !echo(name, GONE) {
+                remove_path(Scope::Shared, name, *dir, me);
+            }
+            None
+        }
+        // Another file took the name: whoever watched the old one is done with it.
+        HostEvent::Replaced(name) => {
+            if by_guest(name).all(|(_, c)| c.kind != CREATED) {
+                replaced(name, me);
+            }
+            None
+        }
+        HostEvent::Modified(name, attributes) => {
+            let (size, last) = on_disk(name)?;
+            // Just written by a guest, or looking as it left it.
+            if by_guest(name)
+                .filter(|(_, c)| c.kind != GONE)
+                .any(|(_, c)| {
+                    now().saturating_sub(c.at) < 30 || (c.size == size && c.written >= last)
+                })
+            {
+                return None;
+            }
+            if *attributes {
+                deliver(Scope::Shared, IN_ATTRIB, name, false, me);
+                return None;
+            }
+            written(name)
+        }
+        HostEvent::Moved(from, to, dir) => {
+            // Both: each takes its own record.
+            let (left, arrived) = (echo(from, GONE), echo(to, CREATED));
+            if !(left && arrived) {
+                move_path((Scope::Shared, from), (Scope::Shared, to), *dir, me);
+            }
+            None
+        }
+    }
+}
+
+/// The watches of the file that had this name end, as when its last link goes.
+fn replaced(path: &str, by: Option<u32>) {
+    let mut i = 0;
+    while i < list(Scope::Shared).len() {
+        let v = list(Scope::Shared)[i];
+        if v.path() == path.as_bytes() && told(&v, by) {
+            if v.mask & IN_DELETE_SELF != 0 {
+                put(queue(v.queue), v.wd, IN_DELETE_SELF, 0, b"");
+            }
+            drop_watch(Scope::Shared, i);
+            put(queue(v.queue), v.wd, IN_IGNORED, 0, b"");
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// A file Windows wrote is quiet.
+pub fn host_closed(name: &str) {
+    let _t = lock();
+    deliver(Scope::Shared, IN_CLOSE_WRITE, name, false, Some(self_pid()));
+}
+
+/// Windows had more changes than fit: the instances this process tells hear that some are lost.
+pub fn host_overflow() {
+    let _t = lock();
+    let me = self_pid();
+    for v in list(Scope::Shared).iter() {
+        let q = queue(v.queue);
+        if q.watcher == me && v.path().first() == Some(&b'd') {
+            put(q, -1, IN_Q_OVERFLOW, 0, b"");
         }
     }
 }

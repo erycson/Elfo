@@ -50,7 +50,9 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 
 当具名卷或匿名卷（位于 `ELFO_HOME\volumes` 下）为空、非只读且没有缓存时，Elfo 会像 Docker 那样，用镜像中该挂载点的内容填充它。Bind mount 和只读卷永远不会被触及。
 
-同时运行并挂载同一个卷或文件夹的容器像在 Linux 上一样在那里互通：FIFO、Unix 套接字（包括 `SO_PEERCRED` 和通过 `SCM_RIGHTS` 传递的描述符）、`inotify` 监视，以及用 `chmod` 和 `chown` 设置的权限和属主。抽象套接字名称属于网络命名空间，因此只有共享网络命名空间的容器才能访问。仅存在于某个容器内存中的描述符（其自身文件系统中的文件、`memfd`、`eventfd`、`timerfd`）不能传给另一个容器：`sendmsg` 返回 `EOPNOTSUPP`。
+同时运行并挂载同一个卷或文件夹的容器像在 Linux 上一样在那里互通：FIFO、Unix 套接字（包括 `SO_PEERCRED` 和通过 `SCM_RIGHTS` 传递的描述符）、`inotify` 监视，以及用 `chmod` 和 `chown` 设置的权限和属主。抽象套接字名称属于网络命名空间，因此只有共享网络命名空间的容器才能访问。`memfd`、`eventfd` 和 `timerfd` 描述符同样可以传递：接收方共享同一份内容、映射或计数器，即使发送方已经结束。唯一不能传递的是容器自身内存文件系统中的文件（它不与其他容器共享的 `tmpfs` 或 `/dev/shm`）：`sendmsg` 返回 `EOPNOTSUPP`。
+
+Windows 上的程序在绑定挂载中做出的改动（编辑器保存文件、`git checkout`、构建）会在监视它的容器中产生 `inotify` 事件，因此文件监视器和热重载可以工作：`IN_CREATE`、`IN_MODIFY`、`IN_CLOSE_WRITE`、`IN_ATTRIB`、`IN_DELETE`、`IN_MOVED_FROM` 和 `IN_MOVED_TO`。Windows 不会告知文件何时被打开或关闭，因此对这些改动，`IN_OPEN` 随第一次写入到来，`IN_CLOSE_WRITE` 在文件静止 100 毫秒后到来；只修改时间且两个时间仍相同的改动按写入上报。
 
 ### 卷驱动选项
 

@@ -1330,7 +1330,7 @@ fn cifs_volume_options() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// FIFOs, Unix sockets (with `SCM_RIGHTS`) and inotify between two containers that share a
+/// FIFOs, Unix sockets (with `SCM_RIGHTS`, memfd, eventfd and timerfd too) and inotify between two containers that share a
 /// volume, on disk or in memory; abstract socket names stay in each network namespace.
 #[test]
 fn containers_meet_in_a_volume() {
@@ -1381,16 +1381,111 @@ fn containers_meet_in_a_volume() {
         );
         assert_eq!(
             client,
-            "abstract refused\nreply world\nthrough a pipe\nthrough a file\ndatagram pong\n",
+            "abstract refused\nreply world\nthrough a pipe\nthrough a file\neventfd 5\nmapped answered\ngrown\ndatagram pong\n",
             "{volume}"
         );
         let server = server.wait_with_output().expect("wait for the server");
         assert_eq!(
             String::from_utf8_lossy(&server.stdout),
-            "fifo written\npeer uid 0\nstream hello\ndatagram ping\ninotify\n",
+            "fifo written\npeer uid 0\nstream hello\nmemfd in memory\ntimer 1\nclosed memfd kept\ndatagram ping\ninotify\n",
             "{volume}: {}",
             describe(&server)
         );
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What Windows changes in a bind mount reaches inotify in the guest, and what the guest does
+/// there itself is told once.
+#[test]
+fn host_writes_in_a_bind_raise_inotify() {
+    use std::io::{BufRead, BufReader, Read};
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-hostwatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx, data) = (root.join("home"), root.join("ctx"), root.join("data"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::create_dir_all(data.join("sub")).expect("create the folder");
+    let single = root.join("single");
+    std::fs::write(&single, "one\n").expect("write");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("watch.sh"),
+        "B=/bin/busybox\n\
+         $B inotifyd - /data:nymwdc /data/sub:nymwdc /single:cw & P=$!\n\
+         $B sleep 1\n\
+         echo own > /data/own; $B mv /data/own /data/own2; $B rm /data/own2\n\
+         $B sleep 1\n\
+         echo ready\n\
+         until [ -d /data/stop ]; do $B sleep 0.2; done\n\
+         $B sleep 1\n\
+         $B kill $P\n",
+    )
+    .expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY watch.sh /watch.sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let mut run = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["run", "--rm", "-v"])
+        .arg(format!("{}:/data", data.display()))
+        .arg("-v")
+        .arg(format!("{}:/single", single.display()))
+        .args(["bb:1", "/bin/busybox", "sh", "/watch.sh"])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+    let mut out = BufReader::new(run.stdout.take().expect("piped"));
+    let mut before = String::new();
+    while !before.ends_with("ready\n") {
+        assert!(out.read_line(&mut before).expect("read") > 0, "{before}");
+    }
+    // The guest's own changes, each told once.
+    for event in [
+        "n\t/data\town\n",
+        "m\t/data\town\n",
+        "y\t/data\town2\n",
+        "d\t/data\town2\n",
+    ] {
+        assert_eq!(before.matches(event).count(), 1, "{event:?} in {before}");
+    }
+    let step = || std::thread::sleep(std::time::Duration::from_millis(500));
+    std::fs::write(data.join("h"), "host\n").expect("write");
+    step();
+    std::fs::rename(data.join("h"), data.join("sub").join("h2")).expect("rename");
+    step();
+    std::fs::remove_file(data.join("sub").join("h2")).expect("remove");
+    step();
+    std::fs::write(&single, "two\n").expect("write");
+    step();
+    std::fs::create_dir(data.join("stop")).expect("create");
+    let mut after = String::new();
+    out.read_to_string(&mut after).expect("read");
+    assert!(run.wait().expect("wait").success());
+    let mut lines: Vec<&str> = after.lines().collect();
+    lines.dedup();
+    assert_eq!(
+        lines,
+        [
+            "n\t/data\th",
+            "c\t/data\th",
+            "w\t/data\th",
+            "m\t/data\th",
+            "y\t/data/sub\th2",
+            "d\t/data/sub\th2",
+            "c\t/single",
+            "w\t/single",
+            "n\t/data\tstop",
+        ],
+        "{after} BEFORE {before}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -1,5 +1,6 @@
 // Two containers that share the folder argv[2]: `share serve DIR` and `share connect DIR` talk
-// through a FIFO, stream and datagram sockets (with SCM_RIGHTS) and inotify.
+// through a FIFO, stream and datagram sockets (with SCM_RIGHTS, also of descriptors without a
+// file: memfd, eventfd, timerfd) and inotify.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -8,9 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -113,6 +117,27 @@ static void serve(void) {
     close(file);
     CHECK(write(peer, "done", 4));
 
+    int memory = receive_fd(peer), event = receive_fd(peer), timer = receive_fd(peer);
+    int kept = receive_fd(peer);
+    CHECK(memory);
+    memset(b, 0, sizeof b);
+    CHECK(pread(memory, b, sizeof b - 1, 0));
+    printf("memfd %s\n", b);
+    char *map = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, memory, 0);
+    CHECK((long)map);
+    strcpy(map, "answered");
+    // Past the first segment, which the sender never saw.
+    CHECK(ftruncate(memory, 4 << 20));
+    CHECK(pwrite(memory, "grown", 5, 3 << 20));
+    uint64_t fired = 0;
+    CHECK(read(timer, &fired, sizeof fired));
+    printf("timer %llu\n", (unsigned long long)fired);
+    memset(b, 0, sizeof b);
+    CHECK(pread(kept, b, sizeof b - 1, 0));
+    printf("closed memfd %s\n", b);
+    uint64_t five = 5;
+    CHECK(write(event, &five, sizeof five));
+
     struct sockaddr_un from;
     socklen_t length = sizeof from;
     memset(b, 0, sizeof b);
@@ -184,6 +209,32 @@ static void connect_to(void) {
     CHECK(read(s, b, 4));
     memset(b, 0, sizeof b);
     CHECK(pread(file, b, sizeof b - 1, 0));
+    printf("%s\n", b);
+
+    int memory = memfd_create("passed", 0), event = eventfd(0, 0);
+    int timer = timerfd_create(CLOCK_MONOTONIC, 0), kept = memfd_create("kept", 0);
+    CHECK(memory);
+    CHECK(event);
+    CHECK(timer);
+    CHECK(kept);
+    CHECK(ftruncate(memory, 4096));
+    CHECK(pwrite(memory, "in memory", 9, 0));
+    char *map = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, memory, 0);
+    CHECK((long)map);
+    struct itimerspec soon = {.it_value = {0, 50 * 1000 * 1000}};
+    CHECK(timerfd_settime(timer, 0, &soon, 0));
+    CHECK(write(kept, "kept", 4));
+    send_fd(s, memory);
+    send_fd(s, event);
+    send_fd(s, timer);
+    send_fd(s, kept);
+    close(kept);
+    uint64_t got = 0;
+    CHECK(read(event, &got, sizeof got));
+    printf("eventfd %llu\n", (unsigned long long)got);
+    printf("mapped %s\n", map);
+    memset(b, 0, sizeof b);
+    CHECK(pread(memory, b, 5, 3 << 20));
     printf("%s\n", b);
 
     int d = socket(AF_UNIX, SOCK_DGRAM, 0);
