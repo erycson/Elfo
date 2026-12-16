@@ -58,6 +58,9 @@ sound, game controllers, the graphics card and a much larger GUI.
 
 ### Fixed
 
+- A process run as a named or numbered user had no supplementary groups: it now gets the primary
+  group and the ones /etc/group lists for the user, as with Docker.
+- /proc/sys/kernel/random (`uuid`, `boot_id` and the entropy values) did not exist.
 - `--cache-to` wrote over a cache that BuildKit had written under the same name, in a format
   BuildKit cannot read; Elfo's own format is now refused there.
 - With a `# syntax=` frontend, the folders a `COPY --chown` creates above its destination now

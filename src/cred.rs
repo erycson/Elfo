@@ -136,10 +136,7 @@ fn lines(file: &str) -> Vec<Vec<String>> {
 /// /etc/passwd and /etc/group. A name that does not exist is an error, as in Docker.
 pub fn define_user(user: &str) -> Result<(), String> {
     // Always from scratch: the caller may have changed identity (`gosu`) before an `exec`.
-    if user.is_empty() || user == "root" || user == "0" || user == "0:0" {
-        set_identity(0, 0, Vec::new());
-        return Ok(());
-    }
+    let user = if user.is_empty() { "0" } else { user };
     let (u, g) = match user.split_once(':') {
         Some((u, g)) => (u, Some(g)),
         None => (user, None),
@@ -157,6 +154,8 @@ pub fn define_user(user: &str) -> Result<(), String> {
                 l.map(|l| l[0].clone()),
             )
         }
+        // `root` is 0 even in an image without /etc/passwd.
+        Err(_) if u == "root" && passwd.is_empty() => (0, 0, None),
         Err(_) => {
             let l = passwd
                 .iter()
@@ -184,13 +183,15 @@ pub fn define_user(user: &str) -> Result<(), String> {
                 .ok_or_else(|| format!("user {user}: group {g} does not exist in /etc/group"))?,
         },
     };
-    let mut supplementary = Vec::new();
+    // As Docker: the primary group and, unless one was named, those that list the user.
+    let mut supplementary = vec![gid];
     if g.is_none()
         && let Some(n) = &name
     {
         for l in &groups_file {
             if l.get(3).is_some_and(|m| m.split(',').any(|x| x == n))
                 && let Some(id) = l.get(2).and_then(|x| x.parse().ok())
+                && !supplementary.contains(&id)
             {
                 supplementary.push(id);
             }
@@ -212,6 +213,8 @@ fn set_identity(uid: u32, gid: u32, mut groups: Vec<u32>) {
             groups.push(*id);
         }
     }
+    // The kernel keeps the list sorted.
+    groups.sort_unstable();
     *GROUPS.lock().expect("groups") = groups;
 }
 

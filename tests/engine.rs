@@ -696,7 +696,7 @@ fn capabilities_groups_and_sysctls_are_real() {
     let o = run(&["--security-opt", "no-new-privileges"], status);
     assert!(text(&o).contains("NoNewPrivs:\t1"), "{}", describe(&o));
     let o = run(&["--group-add", "20", "--group-add", "30"], status);
-    assert!(text(&o).contains("Groups:\t20 30"), "{}", describe(&o));
+    assert!(text(&o).contains("Groups:\t0 20 30"), "{}", describe(&o));
     let o = run(&["--group-add", "nogroup-here"], status);
     assert!(String::from_utf8_lossy(&o.stderr).contains("Unable to find group"));
     // Without CAP_DAC_OVERRIDE root obeys the file modes.

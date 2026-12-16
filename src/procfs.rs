@@ -1250,7 +1250,7 @@ fn controller_class(path: &str) -> Option<Entry> {
 }
 
 /// Kernel parameters a container sees, with Docker's values (and what `sysctls` changed).
-const SYSCTLS: [(&str, &str); 27] = [
+const SYSCTLS: [(&str, &str); 31] = [
     ("kernel.osrelease", "6.1.0-elfo"),
     ("kernel.ostype", "Linux"),
     ("kernel.version", "#1 elfo"),
@@ -1266,6 +1266,10 @@ const SYSCTLS: [(&str, &str); 27] = [
     ("kernel.ngroups_max", "65536"),
     ("kernel.panic", "0"),
     ("kernel.core_pattern", "core"),
+    ("kernel.random.entropy_avail", "256"),
+    ("kernel.random.poolsize", "256"),
+    ("kernel.random.urandom_min_reseed_secs", "60"),
+    ("kernel.random.write_wakeup_threshold", "256"),
     ("fs.file-max", "9223372036854775807"),
     ("fs.nr_open", "1073741816"),
     ("fs.mqueue.msg_max", "10"),
@@ -1293,6 +1297,10 @@ pub fn sysctl_table() -> std::collections::BTreeMap<String, String> {
         "vm.swappiness".into(),
         l.get("swappiness").cloned().unwrap_or_else(|| "60".into()),
     );
+    t.insert("kernel.random.boot_id".into(), uuid(boot_seed()));
+    let mut fresh = [0u8; 16];
+    crate::sys::random(&mut fresh);
+    t.insert("kernel.random.uuid".into(), uuid(fresh));
     for item in l.get("sysctls").into_iter().flat_map(|v| v.split(';')) {
         if let Some((k, v)) = item.split_once('=') {
             t.insert(k.to_string(), v.to_string());
@@ -1304,6 +1312,45 @@ pub fn sysctl_table() -> std::collections::BTreeMap<String, String> {
         }
     }
     t
+}
+
+/// Sixteen bytes written as a random (version 4) UUID.
+fn uuid(mut b: [u8; 16]) -> String {
+    b[6] = b[6] & 0x0f | 0x40;
+    b[8] = b[8] & 0x3f | 0x80;
+    let h = format!("{:032x}", u128::from_be_bytes(b));
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
+/// The same for every process until Windows starts again: a digest of its boot time.
+fn boot_seed() -> [u8; 16] {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: u32, out: *mut u64, len: u32, got: *mut u32) -> i32;
+    }
+    const SYSTEM_TIME_OF_DAY: u32 = 3;
+    // SYSTEM_TIMEOFDAY_INFORMATION is 48 bytes and starts with the boot time.
+    let mut info = [0u64; 6];
+    // SAFETY: the buffer is writable and its size is the one passed.
+    unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_TIME_OF_DAY,
+            info.as_mut_ptr(),
+            48,
+            std::ptr::null_mut(),
+        )
+    };
+    let digest = ring::digest::digest(&ring::digest::SHA256, &info[0].to_le_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_ref()[..16]);
+    out
 }
 
 fn sysctl(path: &[&str]) -> Option<Entry> {
