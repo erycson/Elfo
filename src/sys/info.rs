@@ -210,6 +210,31 @@ pub fn getcpu(cpu: u64, node: u64) -> i64 {
     0
 }
 
+/// `mbind` and `set_mempolicy`. Docker's default profile allows them only with CAP_SYS_NICE; the
+/// container has one memory node, so any policy is already followed.
+pub fn set_memory_policy() -> i64 {
+    if crate::caps::has(23) { 0 } else { -EPERM }
+}
+
+/// `get_mempolicy`: the default policy, on the only node.
+pub fn get_memory_policy(mode: u64, nodes: u64, max_node: u64) -> i64 {
+    if !crate::caps::has(23) {
+        return -EPERM;
+    }
+    if mode != 0 {
+        // SAFETY: the guest's int.
+        unsafe { mem::write(mode, 4, 0) };
+    }
+    if nodes != 0 {
+        let words = max_node.min(1 << 15).div_ceil(64);
+        for i in 0..words {
+            // SAFETY: the guest's mask of `max_node` bits.
+            unsafe { mem::write(nodes + 8 * i, 8, 0) };
+        }
+    }
+    0
+}
+
 /// The policy (SCHED_OTHER, BATCH or IDLE) asked for each thread; Windows has no equivalent, and
 /// the priority of the thread does not change.
 static POLICIES: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
