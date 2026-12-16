@@ -1219,3 +1219,30 @@ fn a_run_is_reused_until_what_it_came_from_changes() {
     assert!(text(&o).starts_with("Total:"), "{}", describe(&o));
     assert_eq!(build("a\n", &[]).0, 0);
 }
+
+/// A process that ends while its parent sweeps the RAM files (another child just ended) keeps
+/// what it holds there until it released it.
+#[test]
+fn a_dying_child_keeps_its_ram_files() {
+    let (home, ctx) = (folder("home-sweep"), folder("ctx-sweep"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    // Unlinked files live only while someone holds them; `head` ending makes the writer die by
+    // SIGPIPE right when the shell sweeps.
+    let script = r#"b=/bin/busybox
+i=0
+while $b [ $i -lt 30 ]; do
+  $b sh -c 'for j in 3 4 5 6 7 8 9; do eval "exec $j>/dev/shm/x$$$j"; /bin/busybox rm /dev/shm/x$$$j
+    done; while :; do echo y; done' | $b head -n 1 >/dev/null
+  i=$((i+1))
+done
+echo done"#;
+    let o = elfo(&home, &["run", "--rm", "bb", "sh", "-c", script]);
+    assert_eq!(text(&o), "done\n", "{}", describe(&o));
+    assert!(
+        !String::from_utf8_lossy(&o.stderr).contains("Segmentation"),
+        "{}",
+        describe(&o)
+    );
+}

@@ -701,7 +701,6 @@ fn end(code: u32) -> ! {
         crate::tty::restore();
     }
     crate::status::finish(guest_exit_code(code));
-    tree::left();
     crate::files::close_sockets();
     crate::files::overlay::everything();
     crate::files::cache::give_up();
@@ -734,6 +733,9 @@ fn end(code: u32) -> ! {
             crate::layer::collect(id);
         }
     }
+    // Only now: the sweep of another process takes what a process outside the table holds in the
+    // RAM files, and its descriptors and mappings were still being released above.
+    tree::left();
     // SAFETY: ends the whole process; there is no state to preserve.
     unsafe {
         if CLONED.load(Ordering::Relaxed) {
