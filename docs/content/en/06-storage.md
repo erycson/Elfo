@@ -81,7 +81,7 @@ With `o=sec=krb5`, `krb5i` (messages signed) or `krb5p` (messages encrypted), re
 | `krb5.keytab` | The keys of the machine, which requests of `root` use: the principal `NAME$`, `root/…`, `nfs/…` or `host/…`, as `rpc.gssd` picks it |
 | `krb5cc_<uid>` | A credential cache (`kinit -c`) for the requests of the user `<uid>`; a user without one is denied access |
 
-The server's principal is `nfs/<name>`, where the name is that of `device` when it is a domain name (`device=nfs.example.com:/export`), else the one DNS has for the address. The enctypes are `aes256-cts-hmac-sha1-96`, `aes128-cts-hmac-sha1-96`, `aes256-cts-hmac-sha384-192` and `aes128-cts-hmac-sha256-128`.
+The server's principal is `nfs/<name>`, where the name is that of `device` when it is a domain name (`device=nfs.example.com:/export`), else the one DNS has for the address. The enctypes are `aes256-cts-hmac-sha1-96`, `aes128-cts-hmac-sha1-96`, `aes256-cts-hmac-sha384-192`, `aes128-cts-hmac-sha256-128`, `camellia256-cts-cmac` and `camellia128-cts-cmac`. A KDC that refers the client to another realm is followed, and so are the intermediate realms of a cross-realm trust.
 
 ## MAP_SHARED and write-back
 

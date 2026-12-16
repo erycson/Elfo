@@ -451,23 +451,94 @@ fn grant(conf: &Conf, tgt: &Ticket, server: &Principal) -> Result<Ticket, String
     }
 }
 
-/// A ticket for `server`, crossing to its realm when it is not that of `tgt`.
+/// A ticket for `server`, crossing to its realm when it is not that of `tgt`, and following the
+/// referrals of the KDCs to the realm that has it (RFC 6806).
 pub fn service(conf: &Conf, tgt: &Ticket, server: &Principal) -> Result<Ticket, String> {
-    if tgt.client.realm == server.realm {
-        return grant(conf, tgt, server);
+    referred(tgt, server, |tgt, server| grant(conf, tgt, server))
+}
+
+fn referred(
+    tgt: &Ticket,
+    server: &Principal,
+    mut grant: impl FnMut(&Ticket, &Principal) -> Result<Ticket, String>,
+) -> Result<Ticket, String> {
+    let mut tgt = tgt.clone();
+    let mut realm = server.realm.clone();
+    // As many steps as MIT takes.
+    for _ in 0..10 {
+        // The realm whose KDC the ticket-granting ticket is for.
+        let at = tgt.server.name.last().cloned().unwrap_or_default();
+        let across = at != realm;
+        let asked = if across {
+            Principal {
+                realm: at,
+                name: vec!["krbtgt".to_string(), realm.clone()],
+                kind: 2,
+            }
+        } else {
+            Principal {
+                realm: at,
+                ..server.clone()
+            }
+        };
+        let got = grant(&tgt, &asked)?;
+        match got.server.name.as_slice() {
+            // A ticket for another KDC: the one asked for on the way, or a referral.
+            [service, next] if service == "krbtgt" => {
+                if !across {
+                    realm = next.clone();
+                }
+                tgt = got;
+            }
+            _ => return Ok(got),
+        }
     }
-    let across = Principal {
-        realm: tgt.client.realm.clone(),
-        name: vec!["krbtgt".to_string(), server.realm.clone()],
-        kind: 2,
-    };
-    let other = grant(conf, tgt, &across)?;
-    grant(conf, &other, server)
+    Err(format!("{server}: too many referrals between realms"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn referrals_lead_to_the_realm_of_the_server() {
+        let principal = |realm: &str, name: &str| Principal {
+            realm: realm.to_string(),
+            name: name.split('/').map(str::to_string).collect(),
+            kind: 2,
+        };
+        let ticket = |server: Principal| Ticket {
+            client: principal("A", "alice"),
+            server,
+            ticket: Vec::new(),
+            key: Key::fresh(super::super::crypto::AES128_SHA1).expect("a key"),
+            end: 0,
+        };
+        let ask = |realm: &str| {
+            let mut asked = Vec::new();
+            let got = referred(
+                &ticket(principal("A", "krbtgt/A")),
+                &principal(realm, "nfs/files"),
+                |_, server| {
+                    asked.push(server.to_string());
+                    Ok(ticket(match server.to_string().as_str() {
+                        "nfs/files@A" => principal("A", "krbtgt/B"),
+                        // The way to `B` goes through `C`.
+                        "krbtgt/B@A" => principal("A", "krbtgt/C"),
+                        "krbtgt/B@C" => principal("C", "krbtgt/B"),
+                        "nfs/files@B" => server.clone(),
+                        other => panic!("{other}"),
+                    }))
+                },
+            )
+            .expect("a ticket");
+            assert_eq!(got.server.to_string(), "nfs/files@B");
+            asked
+        };
+        // `A` is asked about a server it refers to `B`.
+        assert_eq!(ask("A"), ["nfs/files@A", "nfs/files@B"]);
+        assert_eq!(ask("B"), ["krbtgt/B@A", "krbtgt/B@C", "nfs/files@B"]);
+    }
 
     #[test]
     fn times_go_and_come_back() {

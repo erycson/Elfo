@@ -1,7 +1,10 @@
-//! The AES enctypes of Kerberos: aes-cts-hmac-sha1-96 (RFC 3961 and 3962) and
-//! aes-cts-hmac-sha2 (RFC 8009). The AES blocks are those of Windows (CNG) and the hashes those
-//! of `ring`; what is here is how Kerberos puts them together.
+//! The enctypes of Kerberos that Linux speaks: aes-cts-hmac-sha1-96 (RFC 3961 and 3962),
+//! aes-cts-hmac-sha2 (RFC 8009) and camellia-cts-cmac (RFC 6803). The AES blocks are those of
+//! Windows (CNG), the Camellia ones those of `camellia` and the hashes those of `ring`; what is
+//! here is how Kerberos puts them together.
 
+use camellia::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use camellia::{Camellia128, Camellia256};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use windows_sys::Win32::Security::Cryptography::{
@@ -15,9 +18,18 @@ pub const AES128_SHA1: i32 = 17;
 pub const AES256_SHA1: i32 = 18;
 pub const AES128_SHA256: i32 = 19;
 pub const AES256_SHA384: i32 = 20;
+pub const CAMELLIA128: i32 = 25;
+pub const CAMELLIA256: i32 = 26;
 
 /// The enctypes spoken, in the order MIT prefers them.
-pub const SUPPORTED: [i32; 4] = [AES256_SHA1, AES128_SHA1, AES256_SHA384, AES128_SHA256];
+pub const SUPPORTED: [i32; 6] = [
+    AES256_SHA1,
+    AES128_SHA1,
+    AES256_SHA384,
+    AES128_SHA256,
+    CAMELLIA128,
+    CAMELLIA256,
+];
 
 /// The names `krb5.conf` gives them.
 pub fn named(name: &str) -> &'static [i32] {
@@ -26,7 +38,10 @@ pub fn named(name: &str) -> &'static [i32] {
         "aes128-cts-hmac-sha1-96" | "aes128-cts" | "aes128-sha1" => &[AES128_SHA1],
         "aes256-cts-hmac-sha384-192" | "aes256-sha2" => &[AES256_SHA384],
         "aes128-cts-hmac-sha256-128" | "aes128-sha2" => &[AES128_SHA256],
+        "camellia256-cts-cmac" | "camellia256-cts" => &[CAMELLIA256],
+        "camellia128-cts-cmac" | "camellia128-cts" => &[CAMELLIA128],
         "aes" => &[AES256_SHA1, AES128_SHA1, AES256_SHA384, AES128_SHA256],
+        "camellia" => &[CAMELLIA256, CAMELLIA128],
         _ => &[],
     }
 }
@@ -34,8 +49,8 @@ pub fn named(name: &str) -> &'static [i32] {
 /// The length of a key, `None` for an enctype not spoken.
 pub fn key_length(etype: i32) -> Option<usize> {
     match etype {
-        AES128_SHA1 | AES128_SHA256 => Some(16),
-        AES256_SHA1 | AES256_SHA384 => Some(32),
+        AES128_SHA1 | AES128_SHA256 | CAMELLIA128 => Some(16),
+        AES256_SHA1 | AES256_SHA384 | CAMELLIA256 => Some(32),
         _ => None,
     }
 }
@@ -46,6 +61,116 @@ pub fn random<const N: usize>() -> [u8; N] {
         .fill(&mut bytes)
         .expect("the system's random numbers");
     bytes
+}
+
+/// A block cipher with its key.
+enum Cipher {
+    Aes(Aes),
+    Camellia128(Box<Camellia128>),
+    Camellia256(Box<Camellia256>),
+}
+
+impl Cipher {
+    fn of(etype: i32, key: &[u8]) -> Cipher {
+        match etype {
+            CAMELLIA128 => Cipher::Camellia128(Box::new(
+                Camellia128::new_from_slice(key).expect("a key of 16 bytes"),
+            )),
+            CAMELLIA256 => Cipher::Camellia256(Box::new(
+                Camellia256::new_from_slice(key).expect("a key of 32 bytes"),
+            )),
+            _ => Cipher::Aes(Aes::new(key)),
+        }
+    }
+
+    /// CBC with a zero vector over whole blocks. On one block it is the cipher itself.
+    fn cbc(&self, data: &[u8], encrypt: bool) -> Vec<u8> {
+        debug_assert!(data.len().is_multiple_of(BLOCK));
+        match self {
+            Cipher::Aes(aes) => aes.cbc(data, encrypt),
+            Cipher::Camellia128(c) => chain(&**c, data, encrypt),
+            Cipher::Camellia256(c) => chain(&**c, data, encrypt),
+        }
+    }
+
+    /// CBC with ciphertext stealing as Kerberos does it (the last two blocks always swapped),
+    /// of at least one block.
+    fn cts_encrypt(&self, data: &[u8]) -> Vec<u8> {
+        let mut padded = data.to_vec();
+        padded.resize(data.len().next_multiple_of(BLOCK), 0);
+        let mut out = self.cbc(&padded, true);
+        if data.len() > BLOCK {
+            let last = out.len() - BLOCK;
+            let (head, tail) = out.split_at_mut(last);
+            head[last - BLOCK..].swap_with_slice(tail);
+            out.truncate(data.len());
+        }
+        out
+    }
+
+    fn cts_decrypt(&self, data: &[u8]) -> Vec<u8> {
+        if data.len() <= BLOCK {
+            return self.cbc(data, false);
+        }
+        // The whole block before the short one is the last block of the CBC.
+        let tail = (data.len() - 1) % BLOCK + 1;
+        let full = data.len() - tail - BLOCK;
+        let last = self.cbc(&data[full..full + BLOCK], false);
+        let mut before = data[full + BLOCK..].to_vec();
+        before.extend_from_slice(&last[tail..]);
+        let mut cbc = data[..full].to_vec();
+        cbc.extend_from_slice(&before);
+        cbc.extend_from_slice(&data[full..full + BLOCK]);
+        let mut out = self.cbc(&cbc, false);
+        out.truncate(data.len());
+        out
+    }
+
+    /// CMAC (RFC 4493) of the parts together.
+    fn cmac(&self, parts: &[&[u8]]) -> Vec<u8> {
+        // The subkeys double the encryption of the zero block in the field of the cipher.
+        let double = |v: u128| (v << 1) ^ (0x87 * (v >> 127));
+        let number = |b: &[u8]| u128::from_be_bytes(b.try_into().expect("a block"));
+        let k1 = double(number(&self.cbc(&[0; BLOCK], true)));
+        let mut data = parts.concat();
+        let subkey = if !data.is_empty() && data.len().is_multiple_of(BLOCK) {
+            k1
+        } else {
+            data.push(0x80);
+            data.resize(data.len().next_multiple_of(BLOCK), 0);
+            double(k1)
+        };
+        let last = data.len() - BLOCK;
+        let masked = number(&data[last..]) ^ subkey;
+        data[last..].copy_from_slice(&masked.to_be_bytes());
+        self.cbc(&data, true).split_off(last)
+    }
+}
+
+fn chain(
+    cipher: &(
+         impl BlockCipherEncrypt<BlockSize = camellia::cipher::consts::U16>
+         + BlockCipherDecrypt<BlockSize = camellia::cipher::consts::U16>
+     ),
+    data: &[u8],
+    encrypt: bool,
+) -> Vec<u8> {
+    let mut vector = [0u8; BLOCK];
+    let mut out = Vec::with_capacity(data.len());
+    for &input in data.as_chunks::<BLOCK>().0 {
+        let mut block = Array::from(input);
+        if encrypt {
+            block.iter_mut().zip(vector).for_each(|(b, v)| *b ^= v);
+            cipher.encrypt_block(&mut block);
+            vector = block.into();
+        } else {
+            cipher.decrypt_block(&mut block);
+            block.iter_mut().zip(vector).for_each(|(b, v)| *b ^= v);
+            vector = input;
+        }
+        out.extend_from_slice(&block);
+    }
+    out
 }
 
 /// An AES key of CNG.
@@ -103,39 +228,6 @@ impl Aes {
         );
         out
     }
-
-    /// CBC with ciphertext stealing as Kerberos does it (the last two blocks always swapped),
-    /// of at least one block.
-    fn cts_encrypt(&self, data: &[u8]) -> Vec<u8> {
-        let mut padded = data.to_vec();
-        padded.resize(data.len().next_multiple_of(BLOCK), 0);
-        let mut out = self.cbc(&padded, true);
-        if data.len() > BLOCK {
-            let last = out.len() - BLOCK;
-            let (head, tail) = out.split_at_mut(last);
-            head[last - BLOCK..].swap_with_slice(tail);
-            out.truncate(data.len());
-        }
-        out
-    }
-
-    fn cts_decrypt(&self, data: &[u8]) -> Vec<u8> {
-        if data.len() <= BLOCK {
-            return self.cbc(data, false);
-        }
-        // The whole block before the short one is the last block of the CBC.
-        let tail = (data.len() - 1) % BLOCK + 1;
-        let full = data.len() - tail - BLOCK;
-        let last = self.cbc(&data[full..full + BLOCK], false);
-        let mut before = data[full + BLOCK..].to_vec();
-        before.extend_from_slice(&last[tail..]);
-        let mut cbc = data[..full].to_vec();
-        cbc.extend_from_slice(&before);
-        cbc.extend_from_slice(&data[full..full + BLOCK]);
-        let mut out = self.cbc(&cbc, false);
-        out.truncate(data.len());
-        out
-    }
 }
 
 impl Drop for Aes {
@@ -178,7 +270,7 @@ fn n_fold(input: &[u8], size: usize) -> Vec<u8> {
 
 /// `DK` of RFC 3961.
 fn derive_sha1(key: &[u8], constant: &[u8]) -> Vec<u8> {
-    let aes = Aes::new(key);
+    let aes = Cipher::Aes(Aes::new(key));
     let mut block = n_fold(constant, BLOCK);
     let mut out = Vec::new();
     while out.len() < key.len() {
@@ -198,9 +290,31 @@ fn mac(algorithm: hmac::Algorithm, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     context.sign().as_ref().to_vec()
 }
 
+/// `KDF-FEEDBACK-CMAC` of RFC 6803.
+fn derive_cmac(cipher: &Cipher, constant: &[u8], length: usize) -> Vec<u8> {
+    let mut block = vec![0; BLOCK];
+    let mut out = Vec::new();
+    for i in 1u32.. {
+        if out.len() >= length {
+            break;
+        }
+        block = cipher.cmac(&[
+            &block,
+            &i.to_be_bytes(),
+            constant,
+            &[0],
+            &(length as u32 * 8).to_be_bytes(),
+        ]);
+        out.extend_from_slice(&block);
+    }
+    out.truncate(length);
+    out
+}
+
 /// The keys of one usage and how long its checksums are.
 struct Keys {
-    hash: hmac::Algorithm,
+    /// `None`: the checksums are the CMAC of Camellia.
+    hash: Option<hmac::Algorithm>,
     /// Encryption.
     ke: Vec<u8>,
     /// Integrity of encrypted data.
@@ -209,6 +323,15 @@ struct Keys {
     kc: Vec<u8>,
     mac: usize,
     sha2: bool,
+}
+
+impl Keys {
+    fn sign(&self, etype: i32, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        match self.hash {
+            Some(hash) => mac(hash, key, parts),
+            None => Cipher::of(etype, key).cmac(parts),
+        }
+    }
 }
 
 /// A protocol key with its enctype.
@@ -247,13 +370,25 @@ impl Key {
         };
         match self.etype {
             AES128_SHA1 | AES256_SHA1 => Keys {
-                hash: hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                hash: Some(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY),
                 ke: derive_sha1(&self.bytes, &constant(0xAA)),
                 ki: derive_sha1(&self.bytes, &constant(0x55)),
                 kc: derive_sha1(&self.bytes, &constant(0x99)),
                 mac: 12,
                 sha2: false,
             },
+            CAMELLIA128 | CAMELLIA256 => {
+                let cipher = Cipher::of(self.etype, &self.bytes);
+                let derive = |tag: u8| derive_cmac(&cipher, &constant(tag), self.bytes.len());
+                Keys {
+                    hash: None,
+                    ke: derive(0xAA),
+                    ki: derive(0x55),
+                    kc: derive(0x99),
+                    mac: BLOCK,
+                    sha2: false,
+                }
+            }
             _ => {
                 let (hash, mac_length) = match self.etype {
                     AES128_SHA256 => (hmac::HMAC_SHA256, 16),
@@ -271,7 +406,7 @@ impl Key {
                     out
                 };
                 Keys {
-                    hash,
+                    hash: Some(hash),
                     ke: kdf(0xAA, self.bytes.len()),
                     ki: kdf(0x55, mac_length),
                     kc: kdf(0x99, mac_length),
@@ -290,12 +425,12 @@ impl Key {
     fn seal(&self, usage: u32, confounder: &[u8], plain: &[u8]) -> Vec<u8> {
         let keys = self.keys(usage);
         let data = [confounder, plain].concat();
-        let mut out = Aes::new(&keys.ke).cts_encrypt(&data);
-        // SHA-1 signs the plain text; SHA-2 the zero vector and the cipher text.
+        let mut out = Cipher::of(self.etype, &keys.ke).cts_encrypt(&data);
+        // SHA-1 and CMAC sign the plain text; SHA-2 the zero vector and the cipher text.
         let mut tag = if keys.sha2 {
-            mac(keys.hash, &keys.ki, &[&[0; BLOCK], &out])
+            keys.sign(self.etype, &keys.ki, &[&[0; BLOCK], &out])
         } else {
-            mac(keys.hash, &keys.ki, &[&data])
+            keys.sign(self.etype, &keys.ki, &[&data])
         };
         tag.truncate(keys.mac);
         out.extend_from_slice(&tag);
@@ -310,11 +445,11 @@ impl Key {
             return None;
         }
         let (cipher, tag) = cipher.split_at(n);
-        let data = Aes::new(&keys.ke).cts_decrypt(cipher);
+        let data = Cipher::of(self.etype, &keys.ke).cts_decrypt(cipher);
         let want = if keys.sha2 {
-            mac(keys.hash, &keys.ki, &[&[0; BLOCK], cipher])
+            keys.sign(self.etype, &keys.ki, &[&[0; BLOCK], cipher])
         } else {
-            mac(keys.hash, &keys.ki, &[&data])
+            keys.sign(self.etype, &keys.ki, &[&data])
         };
         same(&want[..keys.mac], tag).then(|| data[BLOCK..].to_vec())
     }
@@ -324,7 +459,7 @@ impl Key {
     pub fn overhead(&self) -> usize {
         BLOCK
             + match self.etype {
-                AES128_SHA256 => 16,
+                AES128_SHA256 | CAMELLIA128 | CAMELLIA256 => 16,
                 AES256_SHA384 => 24,
                 _ => 12,
             }
@@ -333,7 +468,7 @@ impl Key {
     /// The keyed checksum of this enctype.
     pub fn checksum(&self, usage: u32, data: &[u8]) -> Vec<u8> {
         let keys = self.keys(usage);
-        let mut tag = mac(keys.hash, &keys.kc, &[data]);
+        let mut tag = keys.sign(self.etype, &keys.kc, &[data]);
         tag.truncate(keys.mac);
         tag
     }
@@ -348,6 +483,8 @@ impl Key {
             AES128_SHA1 => 15,
             AES256_SHA1 => 16,
             AES128_SHA256 => 19,
+            CAMELLIA128 => 17,
+            CAMELLIA256 => 18,
             _ => 20,
         }
     }
@@ -422,7 +559,7 @@ mod tests {
     /// RFC 3962, appendix B: ciphertext stealing.
     #[test]
     fn cts_vectors() {
-        let aes = Aes::new(b"chicken teriyaki");
+        let aes = Cipher::Aes(Aes::new(b"chicken teriyaki"));
         let text = b"I would like the General Gau's Chicken, please, and wonton soup.";
         for (length, want) in [
             (17, "c6353568f2bf8cb4d8a580362da7ff7f 97"),
@@ -454,6 +591,22 @@ mod tests {
             assert_eq!(out, hex(want), "{length}");
             assert_eq!(aes.cts_decrypt(&out), &text[..length], "{length}");
         }
+    }
+
+    /// RFC 4493 over AES and the key derivation of RFC 6803 over Camellia, section 10.
+    #[test]
+    fn camellia_vectors() {
+        let aes = Cipher::Aes(Aes::new(&hex("2b7e151628aed2a6abf7158809cf4f3c")));
+        assert_eq!(aes.cmac(&[]), hex("bb1d6929e95937287fa37d129b756746"));
+        assert_eq!(
+            aes.cmac(&[&hex("6bc1bee22e409f96e93d7e117393172a")]),
+            hex("070a16b46b4d4144f79bdd9dd04a287c")
+        );
+        let key = Key::new(CAMELLIA128, &hex("57d0297298ffd9d35de5a47fb4bde24b")).expect("a key");
+        let keys = key.keys(2);
+        assert_eq!(keys.kc, hex("d155775a209d05f02b38d42a389e5a56"));
+        assert_eq!(keys.ke, hex("64df83f85a532f17577d8c37035796ab"));
+        assert_eq!(keys.ki, hex("3e4fbdf30fb8259c425cb6c96f1f4635"));
     }
 
     /// RFC 8009, appendix A.

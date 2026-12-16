@@ -30,7 +30,7 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 - 构建缓存采用 BuildKit 的格式（registry、local、inline、S3、Azure Blob、GitHub Actions）。基于只有 Elfo 拥有的基础镜像（本地构建且未推送）的步骤，其缓存只有 Elfo 能使用。
 - `macvlan` 和 `ipvlan` 网络无法到达物理网络：独立的 MAC 或在网卡上增加地址需要驱动程序或管理员权限。
 - Windows 程序无法访问 SCTP 端口。
-- 使用 Kerberos 的 NFS：仅支持 AES 加密类型；凭据是 `ELFO_HOME` 中的文件（不支持 `rpc.gssd`、内核密钥环或目录缓存、PKINIT、FAST，也不支持引荐：realm 来自 `[domain_realm]` 或 `default_realm`）；票据不会续期，用户缓存过期后需要重新生成。
+- 使用 Kerberos 的 NFS：凭据是 `ELFO_HOME` 中的文件（`krb5.keytab` 和 `krb5cc_<uid>`）；没有 `rpc.gssd`，因此不会查找主机的内核密钥环或目录形式的缓存集合，也不支持 PKINIT 和 FAST。
 - 通过 `SCM_RIGHTS` 传给另一个容器的 NFS 卷文件或声音设备，由发送方容器代为处理：发送方结束后，对它的操作会以 `EIO` 失败。接收到的混音器或 MIDI 描述符要求接收方容器本身拥有声音设备。
 - [CDI hook](08-containers.md#cdi-hook)：Linux hook 在容器内而不是宿主机上运行，Windows hook 操作 rootfs 的副本，`poststop` 看不到 rootfs。
 - 在 `fork` 之后以及通过 `SCM_RIGHTS` 接收时，每个进程持有自己的 epoll 集合副本：一个进程之后的 `epoll_ctl` 对其他进程不可见。接收到的副本在关闭之前会一直保持它监视的文件处于打开状态。

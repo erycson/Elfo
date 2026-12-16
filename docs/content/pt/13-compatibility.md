@@ -30,7 +30,7 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 - O cache do build é o do BuildKit (registry, local, inline, S3, Azure Blob, GitHub Actions). Os passos sobre uma imagem base que só o Elfo tem (construída e não enviada) ficam em cache só para o Elfo.
 - Redes `macvlan` e `ipvlan` não alcançam a rede física: um MAC separado ou um novo endereço na placa exige um driver ou direitos de administrador.
 - Programas do Windows não alcançam uma porta SCTP.
-- NFS com Kerberos: só os enctypes AES; as credenciais são os arquivos em `ELFO_HOME` (sem `rpc.gssd`, keyring do kernel ou caches em diretório, PKINIT ou FAST, nem referrals: o realm vem de `[domain_realm]` ou `default_realm`); os tickets não são renovados, então o cache de um usuário precisa ser recriado quando expira.
+- NFS com Kerberos: as credenciais são os arquivos em `ELFO_HOME` (`krb5.keytab` e `krb5cc_<uid>`); não há `rpc.gssd`, então nenhum keyring do kernel nem coleção em diretório do host é consultado, e PKINIT e FAST não são falados.
 - Um arquivo de um volume NFS ou um dispositivo de som passado a outro contêiner por `SCM_RIGHTS` é atendido pelo contêiner que o enviou: depois que este termina, as operações nele falham com `EIO`. Um descritor de mixer ou de MIDI recebido exige o dispositivo de som no contêiner que o recebe.
 - [Hooks de CDI](08-containers.md#hooks-de-cdi): um hook Linux roda dentro do contêiner em vez de no host, um hook Windows trabalha em uma cópia do rootfs e o `poststop` não vê o rootfs.
 - Cada processo tem a sua própria cópia de um conjunto epoll, depois de `fork` e quando o recebe por `SCM_RIGHTS`: um `epoll_ctl` posterior em um processo não é visto pelos outros. Uma cópia recebida mantém abertos os arquivos que observa até ser fechada.

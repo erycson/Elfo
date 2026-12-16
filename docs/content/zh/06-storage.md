@@ -81,7 +81,7 @@ Elfo 支持 NFSv3（含挂载协议，锁使用 NLM）以及 NFSv4.0、4.1 和 4
 | `krb5.keytab` | 机器的密钥，供 `root` 的请求使用：按 `rpc.gssd` 的方式选择主体 `NAME$`、`root/…`、`nfs/…` 或 `host/…` |
 | `krb5cc_<uid>` | 用户 `<uid>` 请求所用的凭据缓存（`kinit -c`）；没有缓存的用户会被拒绝访问 |
 
-服务器的主体为 `nfs/<名称>`：当 `device` 中是域名时（`device=nfs.example.com:/export`）使用该名称，否则使用 DNS 中该地址对应的名称。支持的加密类型为 `aes256-cts-hmac-sha1-96`、`aes128-cts-hmac-sha1-96`、`aes256-cts-hmac-sha384-192` 和 `aes128-cts-hmac-sha256-128`。
+服务器的主体为 `nfs/<名称>`：当 `device` 中是域名时（`device=nfs.example.com:/export`）使用该名称，否则使用 DNS 中该地址对应的名称。支持的加密类型为 `aes256-cts-hmac-sha1-96`、`aes128-cts-hmac-sha1-96`、`aes256-cts-hmac-sha384-192`、`aes128-cts-hmac-sha256-128`、`camellia256-cts-cmac` 和 `camellia128-cts-cmac`。当 KDC 将客户端转介到另一个 realm（referral）时会跟随转介，跨 realm 信任中的中间 realm 同样如此。
 
 ## MAP_SHARED 与回写
 

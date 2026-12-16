@@ -20,3 +20,4 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Devi
 png = "0.18.1"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 ring = "0.17.14"
+camellia = "0.2"

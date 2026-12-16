@@ -81,7 +81,7 @@ Con `o=sec=krb5`, `krb5i` (mensajes firmados) o `krb5p` (mensajes cifrados), las
 | `krb5.keytab` | Las claves de la máquina, que usan las peticiones de `root`: el principal `NOMBRE$`, `root/…`, `nfs/…` o `host/…`, elegido como lo hace `rpc.gssd` |
 | `krb5cc_<uid>` | Una caché de credenciales (`kinit -c`) para las peticiones del usuario `<uid>`; a un usuario sin ella se le deniega el acceso |
 
-El principal del servidor es `nfs/<nombre>`, donde el nombre es el de `device` cuando es un nombre de dominio (`device=nfs.example.com:/export`), y si no el que DNS tiene para la dirección. Los enctypes son `aes256-cts-hmac-sha1-96`, `aes128-cts-hmac-sha1-96`, `aes256-cts-hmac-sha384-192` y `aes128-cts-hmac-sha256-128`.
+El principal del servidor es `nfs/<nombre>`, donde el nombre es el de `device` cuando es un nombre de dominio (`device=nfs.example.com:/export`), y si no el que DNS tiene para la dirección. Los enctypes son `aes256-cts-hmac-sha1-96`, `aes128-cts-hmac-sha1-96`, `aes256-cts-hmac-sha384-192`, `aes128-cts-hmac-sha256-128`, `camellia256-cts-cmac` y `camellia128-cts-cmac`. Cuando un KDC remite al cliente a otro realm (referral), se sigue el camino, incluidos los realms intermedios de una relación de confianza entre realms.
 
 ## MAP_SHARED y escritura diferida
 

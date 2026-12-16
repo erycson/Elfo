@@ -257,6 +257,8 @@ fn kerberos_volumes() {
         ("krb5i", "aes128-cts-hmac-sha256-128"),
         ("krb5p", "aes256-cts-hmac-sha384-192"),
         ("krb5p", "aes128-cts-hmac-sha1-96"),
+        ("krb5p", "camellia256-cts-cmac"),
+        ("krb5i", "camellia128-cts-cmac"),
     ] {
         let case = format!("{sec} {enctype}");
         let env = (format!("SEC={sec}"), format!("ENCTYPE={enctype}"));
