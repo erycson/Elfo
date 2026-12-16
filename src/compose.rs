@@ -120,6 +120,7 @@ pub struct Manifest {
     pub health_tune: Option<crate::health::Health>,
     pub tuned: [bool; 5],
     pub restart: crate::health::Restart,
+    pub pacing: crate::health::Pacing,
     /// `env_file` entries: (path, required). The files are read by the caller, which knows the folder.
     pub env_files: Vec<(String, bool)>,
     pub container_name: String,
@@ -2134,9 +2135,12 @@ fn deploy_of(v: &Value, r: &mut Manifest, restart_set: bool) -> Result<(), Strin
                         "max_attempts" => {
                             attempts = scalar(val, key)?.parse::<u32>().ok();
                         }
-                        "delay" | "window" => r.warnings.push(format!(
-                            "`deploy.restart_policy.{key}` has no effect in Elfo"
-                        )),
+                        "delay" => {
+                            r.pacing.delay = Some(crate::health::duration(scalar(val, key)?)?);
+                        }
+                        "window" => {
+                            r.pacing.window = Some(crate::health::duration(scalar(val, key)?)?);
+                        }
                         other => {
                             return Err(format!("deploy.restart_policy: unsupported key: {other}"));
                         }

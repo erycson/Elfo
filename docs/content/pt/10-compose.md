@@ -60,7 +60,7 @@ A maioria das chaves da especificação do Compose se comporta como no Docker, s
 | Um `logging.driver` remoto (`syslog`, `fluentd`, ...) | O `json-file` é usado no lugar |
 | `driver_opts` de volume que não sejam `o: bind` com um `device` | Só existe o driver local |
 | `interface_name` de uma rede de serviço | A interface é sempre `eth0` |
-| `deploy.restart_policy.delay`/`window`, `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | Não são aplicados |
+| `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | Não são aplicados |
 | Algumas chaves `build.*` | Sem BuildKit |
 
 Outras regras:

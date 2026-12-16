@@ -161,7 +161,7 @@ fn main() {
         if let Some(id) = status::current_id() {
             status::record(id, &c);
         }
-        let code = health::supervise(&args[1..], c.restart);
+        let code = health::supervise(&args[1..], c.restart, c.pacing);
         status::finish(code);
         exit(code);
     }

@@ -60,7 +60,7 @@ Most keys of the Compose specification behave as in Docker, simulated by the loa
 | A remote `logging.driver` (`syslog`, `fluentd`, ...) | `json-file` is used instead |
 | Volume `driver_opts` other than `o: bind` with a `device` | Only the local driver exists |
 | `interface_name` of a service network | The interface is always `eth0` |
-| `deploy.restart_policy.delay`/`window`, `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | Not applied |
+| `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | Not applied |
 | Some `build.*` keys | No BuildKit |
 
 Other rules:

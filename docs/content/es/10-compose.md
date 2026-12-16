@@ -60,7 +60,7 @@ La mayoría de las claves de la especificación de Compose se comportan como en 
 | Un `logging.driver` remoto (`syslog`, `fluentd`, ...) | Se usa `json-file` en su lugar |
 | `driver_opts` de volumen distintos de `o: bind` con un `device` | Solo existe el controlador local |
 | `interface_name` de una red de servicio | La interfaz es siempre `eth0` |
-| `deploy.restart_policy.delay`/`window`, `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | No se aplican |
+| `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | No se aplican |
 | Algunas claves `build.*` | Sin BuildKit |
 
 Otras reglas:

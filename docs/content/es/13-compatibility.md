@@ -29,6 +29,6 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 - El límite de memoria se comprueba cada 10 a 50 ms en lugar de hacerlo el kernel, así que el uso puede superarlo un instante.
 - `volumes.bind.propagation`/`selinux`/`recursive` se aceptan y no cambian nada.
 - Las direcciones IPv6 de los contenedores (`--ip6`, `ipv6_address`) se muestran, pero no se enrutan.
-- `deploy.restart_policy.delay`/`window` y las reservas de dispositivos no se aplican.
+- Las reservas de dispositivos no se aplican.
 - El build no tiene caché e ignora las opciones de BuildKit, red y recursos.
 - `credential_spec` se rechaza.

@@ -29,6 +29,6 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 - 内存限制每 10 到 50 ms 检查一次，而不是由内核执行，因此用量可能短暂超出。
 - `volumes.bind.propagation`/`selinux`/`recursive` 会被接受，但不改变任何东西。
 - 容器的 IPv6 地址（`--ip6`、`ipv6_address`）会显示，但不做路由。
-- `deploy.restart_policy.delay`/`window` 和设备预留不会应用。
+- 设备预留不会应用。
 - 构建没有缓存，并忽略 BuildKit、网络和资源相关标志。
 - `credential_spec` 会被拒绝。

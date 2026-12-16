@@ -60,7 +60,7 @@ Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应�
 | 远程 `logging.driver`（`syslog`、`fluentd` 等） | 改用 `json-file` |
 | 除带 `device` 的 `o: bind` 之外的卷 `driver_opts` | 只有 local 驱动 |
 | 服务网络的 `interface_name` | 接口始终是 `eth0` |
-| `deploy.restart_policy.delay`/`window`、`deploy.resources.limits.devices`、`reservations.cpus`/`devices` | 不会应用 |
+| `deploy.resources.limits.devices`、`reservations.cpus`/`devices` | 不会应用 |
 | 部分 `build.*` 键 | 没有 BuildKit |
 
 其他规则：

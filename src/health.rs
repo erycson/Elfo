@@ -123,6 +123,34 @@ impl Restart {
     }
 }
 
+/// `deploy.restart_policy.delay` and `window`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Pacing {
+    /// Time between attempts, instead of the doubling one.
+    pub delay: Option<Duration>,
+    /// A run that lasts this long succeeded: the attempts of `max_attempts` start again.
+    pub window: Option<Duration>,
+}
+
+impl Pacing {
+    /// The wait before the next attempt, and the attempts already counted. `last` is the wait
+    /// used before the run that has just ended (zero at the first one) and `up` how long it ran.
+    fn next(self, last: Duration, up: Duration, mut times: u32) -> (Duration, u32) {
+        if self.window.is_some_and(|w| !w.is_zero() && up >= w) {
+            times = 0;
+        }
+        let first = Duration::from_millis(100);
+        let wait = self.delay.unwrap_or_else(|| {
+            if last.is_zero() || up > Duration::from_secs(10) {
+                first
+            } else {
+                (last * 2).min(Duration::from_secs(60))
+            }
+        });
+        (wait, times)
+    }
+}
+
 /// Ctrl+C / close in the supervisor mean "stop": the container goes away and does not come back.
 static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -133,7 +161,7 @@ unsafe extern "system" fn console_handler(_: u32) -> i32 {
 
 /// The outer container process: runs `elfo run ...` and remakes it as the policy says. Waits
 /// 100 ms, doubling up to 1 min, and back to 100 ms after 10 s up, as Docker does.
-pub fn supervise(args: &[String], policy: Restart) -> i32 {
+pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
     use std::sync::atomic::Ordering::SeqCst;
     let Ok(exe) = std::env::current_exe() else {
         return 1;
@@ -141,7 +169,7 @@ pub fn supervise(args: &[String], policy: Restart) -> i32 {
     // SAFETY: the handler only sets a flag.
     unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(console_handler), 1) };
     let id = crate::status::current_id();
-    let (mut wait, mut times) = (Duration::from_millis(100), 0u32);
+    let (mut wait, mut times) = (Duration::ZERO, 0u32);
     loop {
         let t = Instant::now();
         let spawned = Command::new(&exe)
@@ -160,18 +188,25 @@ pub fn supervise(args: &[String], policy: Restart) -> i32 {
         };
         let stopped =
             STOPPED.load(SeqCst) || id.is_some_and(|i| crate::status::get(i, "stopped").is_some());
+        let (next, counted) = pacing.next(wait, t.elapsed(), times);
+        (wait, times) = (next, counted);
         if stopped || !policy.restarts(code, times) {
             return code;
-        }
-        if t.elapsed() > Duration::from_secs(10) {
-            wait = Duration::from_millis(100);
         }
         eprintln!("[loader] container exited with {code}; restarting");
         if let Some(i) = id {
             crate::status::set(i, "restarted", "1");
         }
-        std::thread::sleep(wait);
-        wait = (wait * 2).min(Duration::from_secs(60));
+        // In steps, so a `stop` does not wait a long delay out.
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            std::thread::sleep((until - Instant::now()).min(Duration::from_millis(100)));
+            if STOPPED.load(SeqCst)
+                || id.is_some_and(|i| crate::status::get(i, "stopped").is_some())
+            {
+                return code;
+            }
+        }
         times += 1;
     }
 }
@@ -382,6 +417,18 @@ mod tests {
             Ok(Some(vec!["/bin/sh".into(), "-c".into(), "x y".into()]))
         );
         assert!(t(&["XX", "a"]).is_err());
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        let none = Pacing::default();
+        assert_eq!(none.next(Duration::ZERO, s(1), 0), (ms(100), 0));
+        assert_eq!(none.next(ms(100), s(1), 1), (ms(200), 1));
+        assert_eq!(none.next(ms(800), s(11), 4), (ms(100), 4));
+        let paced = Pacing {
+            delay: Some(s(3)),
+            window: Some(s(5)),
+        };
+        assert_eq!(paced.next(s(3), s(1), 2), (s(3), 2));
+        assert_eq!(paced.next(s(3), s(6), 2), (s(3), 0));
         assert!(Restart::Always.restarts(0, 9));
         assert!(!Restart::Never.restarts(1, 0));
         assert!(Restart::InFail(Some(2)).restarts(1, 1));
