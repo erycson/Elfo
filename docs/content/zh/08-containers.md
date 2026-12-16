@@ -88,7 +88,7 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 | `--ip`、`--ip6`、`--link-local-ip`、`--mac-address`(`ipv4_address`、`ipv6_address`、`link_local_ips`、`mac_address`) | 在用户自定义网络上使用固定地址(在默认网络上 `run` 会报错 `user specified IP address is supported on user defined networks only`)。同一网络的其他容器可以访问它,容器能看到带有该 IP 和 MAC 的 `eth0`(`/proc/net`、`/sys/class/net/eth0`),`inspect` 也会显示。未指定 `--mac-address` 时,MAC 为 `02:42:` 加 IP。 |
 | `--isolation`（`isolation`） | `default`：低特权 AppContainer（LPAC）。`compat`：普通 AppContainer（见[隔离](isolation.md)）。Docker 在 Windows 上的取值会被拒绝，与 Linux 上的 Docker 一致。 |
 | `--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime` | 使用 Docker 的消息校验(`invalid IPC mode`、`invalid PID mode`、`unknown or invalid runtime name` 等),并由 `inspect` 显示。`--uts host` 使用 Windows 主机名。`pid: host` 和 `container:x` 在容器之间共享进程 namespace,`ipc` 模式 `shareable`、`host` 和 `container:x` 共享 SysV IPC、POSIX 队列和 `/dev/shm`。 |
-| `--device`、`--device-cgroup-rule` | 接受来宾已有的设备(`/dev/null`、`zero`、`full`、`random`、`urandom`、`tty`、`console`、`ptmx`)。`/dev/snd` 让容器使用 Windows 的声音，包括麦克风(见[声音](#声音))。Windows 文件或文件夹会挂载到容器路径。其他设备报错 `error gathering device information while adding custom device`。规则按 Docker 的格式检查。 |
+| `--device`、`--device-cgroup-rule` | 接受来宾已有的设备(`/dev/null`、`zero`、`full`、`random`、`urandom`、`tty`、`console`、`ptmx`)。`/dev/snd` 让容器使用 Windows 的声音，包括麦克风(见[声音](#声音))。`/dev/input` 让容器使用游戏手柄(见[图形程序](#图形程序))。Windows 文件或文件夹会挂载到容器路径。其他设备报错 `error gathering device information while adding custom device`。规则按 Docker 的格式检查。 |
 | `--gpus`、`--storage-opt` | 与 Docker 在不支持的主机上一样报错(`could not select device driver ... with capabilities: [[gpu]]`、`--storage-opt is supported only for overlay over xfs with 'pquota' mount option`)。 |
 | `--annotation`、`--volume-driver`、`--platform` | 注解会被保存并由 `inspect` 显示。只有 `local` 卷驱动。平台必须是 `linux/amd64`。 |
 | `--sig-proxy` | 使用 `start -a` 和 `attach` 时,Ctrl+C 会以 `SIGINT` 发送给容器,命令继续等待。使用 `--sig-proxy=false` 时,命令分离并以 130 退出,容器继续运行。 |
@@ -109,6 +109,7 @@ elfo run --gui my-image my-program
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
 - X11：核心协议（窗口、绘图、pixmap、事件、selection）、XKEYBOARD、XInput2（支持平滑滚动）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器（镜像也可以运行自己的窗口管理器，见下文）。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
 - 游戏可以捕获鼠标：锁定或限制指针并读取相对移动（Wayland 的 `zwp_pointer_constraints_v1` 和 `zwp_relative_pointer_manager_v1`；X11 的 grab 和 XInput 2 原始移动）。切换到其他窗口（Alt+Tab）时 Windows 会释放鼠标。也支持以较低分辨率全屏显示（`wp_viewporter`、`xdg_output`）。
+- 游戏手柄：使用 `--device /dev/input` 时，Windows 通过 XInput 识别的手柄（Xbox 及兼容手柄）会成为 `/dev/input` 中的 evdev 设备，每个都表现为 Xbox 360 手柄，支持震动。容器启动时已连接的每个手柄各有一个设备，且至少有一个，因此第一个手柄可以稍后再插入。不加 `--gui` 也可使用。
 - OpenGL（最高 4.5）在 Wayland、X11（GLX）和 EGL 上可用：Mesa 在容器内用处理器绘制（Alpine 安装 `mesa-dri-gallium`，Debian 安装 `libgl1-mesa-dri`）。
 - 不支持：GPU 渲染（绘制由软件在共享内存中完成）。
 - 已用 Alpine 的 `foot` 终端、`xterm`、`xclock`、`xeyes` 和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，并用 GTK 3、GTK 4、Qt 5（`keepassxc`，经 X11）和 Qt 6（`qterminal`）程序在 Wayland 和 X11 下测试。借助 SHAPE 扩展，非矩形窗口在 Windows 上保持其形状（`xeyes` 只显示眼睛），窗口不接收指针的地方，点击会落到它下面的内容上。

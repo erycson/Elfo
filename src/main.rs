@@ -30,6 +30,7 @@ mod help;
 mod hostfs;
 mod image;
 mod images;
+mod input;
 mod ipcns;
 mod json;
 mod layer;

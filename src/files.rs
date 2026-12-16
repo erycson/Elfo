@@ -15,7 +15,7 @@ mod objects;
 pub mod ops;
 pub mod overlay;
 pub mod permissions;
-mod pipe;
+pub mod pipe;
 pub mod pty;
 pub mod scm_rights;
 pub mod sigio;
@@ -959,6 +959,7 @@ fn dev_stat(guest: &str) -> Option<Stat> {
         return Some(pty_stat(n, false));
     }
     let rdev = match name {
+        _ if crate::input::device(guest).is_some() => input_rdev(crate::input::device(guest)?),
         // Without a terminal it is there, but opening it answers ENXIO.
         "tty" => 5 << 8,
         _ => DEVICES.iter().find(|d| d.0 == name)?.2,
@@ -966,6 +967,11 @@ fn dev_stat(guest: &str) -> Option<Stat> {
     let mut s = Stat::simple(S_IFCHR | 0o666, 0, ident(Path::new(guest)));
     s.rdev = rdev;
     Some(s)
+}
+
+/// Character device 13:64+n, the number of `/dev/input/eventN`.
+fn input_rdev(n: u32) -> u64 {
+    u64::from(13 << 8 | (64 + n))
 }
 
 /// Metadata of the simulated terminal (pts 0: major 136); ttyname compares it with the descriptor's.
@@ -992,6 +998,20 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             pos: 0,
             name: guest.to_string(),
         }
+    } else if guest == "/dev/input" && crate::input::count() > 0 {
+        if flags & O_ACCMODE != 0 {
+            return Some(-EISDIR);
+        }
+        let mut entries = points();
+        entries.extend((0..crate::input::count()).map(|n| (format!("event{n}"), DT_CHR)));
+        Fd::Dir {
+            mark: locks::Mark::name(guest),
+            entries,
+            pos: 0,
+            name: guest.to_string(),
+        }
+    } else if let Some(n) = crate::input::device(guest) {
+        return Some(crate::input::open(n, flags));
     } else if guest == "/dev" {
         if flags & O_ACCMODE != 0 {
             return Some(-EISDIR);
@@ -1632,6 +1652,16 @@ pub fn with_fd<T>(fd: u64, f: impl FnOnce(&mut Fd) -> T) -> Result<T, i64> {
     })
 }
 
+/// The inode of `fd`, if it is an end of a pipe.
+pub fn pipe_ino(fd: u64) -> Option<u64> {
+    with_fd(fd, |entry| match entry {
+        Fd::Pipe { ino, .. } => Some(*ino),
+        _ => None,
+    })
+    .ok()
+    .flatten()
+}
+
 /// The pseudo-terminal side of `fd`, if it is one.
 pub fn pty_of(fd: u64) -> Option<Arc<pty::End>> {
     with_fd(fd, |entry| match entry {
@@ -2135,6 +2165,10 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
     if let Some(End::Pipe(f, true, without_wait, ino)) = pipe_end(fd) {
         return pipe::write(&f, ino, without_wait, data);
     }
+    // A game controller takes force feedback through the descriptor it reports events on.
+    if let Some(ino) = pipe_ino(fd).filter(|&i| crate::input::slot_of(i).is_some()) {
+        return crate::input::write(ino, data);
+    }
     with_fd(fd, |entry| match entry {
         Fd::File {
             f,
@@ -2420,7 +2454,10 @@ fn name_of(e: &Fd) -> String {
         Fd::Stdin => "/dev/stdin".into(),
         Fd::Stdout => "/dev/stdout".into(),
         Fd::Stderr => "/dev/stderr".into(),
-        Fd::Pipe { ino, .. } => format!("pipe:[{ino}]"),
+        Fd::Pipe { ino, .. } => match crate::input::slot_of(*ino) {
+            Some(n) => format!("/dev/input/event{n}"),
+            None => format!("pipe:[{ino}]"),
+        },
         Fd::Epoll(_) => "anon_inode:[eventpoll]".into(),
         Fd::Signals(..) => "anon_inode:[signalfd]".into(),
         Fd::Object(o) => o.name(),
@@ -2653,7 +2690,15 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         Fd::Epoll(_) | Fd::Signals(..) | Fd::Object(_) => Where::Ready(Stat::simple(0o600, 0, 4)),
         Fd::Socket(s) => Where::Ready(Stat::simple(0o140_777, 0, s.ino)),
         Fd::Pty(p) => Where::Ready(pty_stat(p.n, p.master)),
-        Fd::Pipe { ino, .. } => Where::Ready(Stat::simple(S_IFIFO | 0o600, 0, *ino)),
+        Fd::Pipe { ino, .. } => Where::Ready(match crate::input::slot_of(*ino) {
+            Some(n) => {
+                let path = format!("/dev/input/event{n}");
+                let mut s = Stat::simple(S_IFCHR | 0o666, 0, ident(Path::new(&path)));
+                s.rdev = input_rdev(n);
+                s
+            }
+            None => Stat::simple(S_IFIFO | 0o600, 0, *ino),
+        }),
         Fd::Stdin | Fd::Stdout | Fd::Stderr if crate::tty::on() => Where::Ready(tty_stat()),
         Fd::Stdin => Where::Ready(pipe::stat_default(STD_INPUT_HANDLE, 1)),
         Fd::Stdout => Where::Ready(pipe::stat_default(STD_OUTPUT_HANDLE, 2)),

@@ -96,6 +96,7 @@ elfo .\busybox echo hi
 - **Isolation and limits:** a less privileged AppContainer (LPAC; `--isolation compat` for the ordinary one) and Job Objects, with memory, CPU and process limits; volumes opened directly through per-volume permissions.
 - **Graphical programs:** `run --gui`, up to whole desktops (see above).
 - **Sound:** a built-in PulseAudio server plays through Windows with `--gui`; `--device /dev/snd` adds the microphone.
+- **Game controllers:** `--device /dev/input` hands the XInput controllers of Windows to the container, with rumble.
 
 ## How it works
 

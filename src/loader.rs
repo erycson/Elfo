@@ -284,6 +284,16 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
             ));
         }
     }
+    if m.input {
+        let n = crate::input::plugged();
+        crate::limits::put("input", &n.to_string());
+        // The folder is listed and watched; the devices in it are simulated.
+        files::seed("/dev/input", 0o040755, 0, 0, &[], None)?;
+        // SDL looks for udev, which no container runs.
+        if !env.iter().any(|(k, _)| k == "SDL_JOYSTICK_DISABLE_UDEV") {
+            env.push(("SDL_JOYSTICK_DISABLE_UDEV".into(), "1".into()));
+        }
+    }
     if m.gui {
         crate::limits::put("gui", "1");
         // An image that says its session is X11, as desktop ones do, gets no Wayland: the

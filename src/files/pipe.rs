@@ -162,6 +162,30 @@ pub fn create_pipe(flags: u64) -> Result<(u64, u64), i64> {
     })
 }
 
+/// Puts the read end a device of the parent writes to (see [`crate::input`]) in a free
+/// descriptor. Returns the descriptor.
+pub fn device(handle: usize, ino: u64, flags: u64) -> i64 {
+    // SAFETY: duplicated into this process by the parent for this descriptor alone.
+    let f = File::from(unsafe { OwnedHandle::from_raw_handle(handle as _) });
+    with(|t| {
+        let end = Fd::Pipe {
+            f: PipeFile::new(f, ino),
+            write: false,
+            without_wait: Arc::new(AtomicBool::new(flags & O_NONBLOCK != 0)),
+            ino,
+        };
+        let fd = install(&mut t.fds, end);
+        if fd >= 0 {
+            if flags & O_CLOEXEC != 0 {
+                t.cloexec.insert(fd as usize);
+            } else {
+                t.cloexec.remove(&(fd as usize));
+            }
+        }
+        fd
+    })
+}
+
 /// Bytes waiting in the pipe; `None` if there is no writer left (or it is not a pipe).
 pub fn available(h: HANDLE) -> Option<u32> {
     let mut n = 0;

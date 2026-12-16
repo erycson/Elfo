@@ -60,6 +60,7 @@ const OP_GUI: u8 = 15;
 const OP_SCANNED: u8 = 16;
 const OP_CONTROL: u8 = 17;
 const OP_AUDIO: u8 = 18;
+const OP_INPUT: u8 = 19;
 
 /// The file system controls the broker does for a guest, which a less privileged AppContainer
 /// is refused: reading and writing a link, marking a file sparse and freeing a range of it.
@@ -258,6 +259,15 @@ pub fn gui(request: &[u8]) -> io::Result<Vec<u8>> {
 /// A request of the sound server to Windows (see [`crate::audio::host`]).
 pub fn audio(request: &[u8]) -> io::Result<Vec<u8>> {
     let mut m = Msg::new(OP_AUDIO);
+    for &b in request {
+        m.u8(b);
+    }
+    call(&m)
+}
+
+/// A request about the game controllers (see [`crate::input::host`]).
+pub fn input(request: &[u8]) -> io::Result<Vec<u8>> {
+    let mut m = Msg::new(OP_INPUT);
     for &b in request {
         m.u8(b);
     }
@@ -892,7 +902,7 @@ pub struct Broker {
     /// Where the places of the image the guest disassembled go.
     scans: ScansTo,
     /// Whether the guest was given the desktop (`--gui`) and what of the sound.
-    devices: std::sync::OnceLock<(bool, Option<crate::audio::Access>)>,
+    devices: std::sync::OnceLock<(bool, Option<crate::audio::Access>, bool)>,
 }
 
 /// `\?\D:\a\b` in lowercase, without the prefix, for comparing paths.
@@ -1034,9 +1044,10 @@ impl Broker {
         }
     }
 
-    /// What the guest may use of the desktop and of the sound of Windows: nothing until said.
-    pub fn allow(&self, gui: bool, audio: Option<crate::audio::Access>) {
-        let _ = self.devices.set((gui, audio));
+    /// What the guest may use of the desktop, of the sound and of the game controllers of
+    /// Windows: nothing until said.
+    pub fn allow(&self, gui: bool, audio: Option<crate::audio::Access>, input: bool) {
+        let _ = self.devices.set((gui, audio, input));
     }
 
     /// The guest's Job: only its processes receive handles.
@@ -1524,6 +1535,10 @@ impl Broker {
                 };
                 let request = q.get(1..).unwrap_or_default();
                 return Ok(crate::audio::host::request(request, access));
+            }
+            OP_INPUT if self.devices.get().is_some_and(|d| d.2) => {
+                let give = |h: HANDLE| duplicate_for(h, target);
+                return crate::input::host::request(q.get(1..).unwrap_or_default(), &give);
             }
             _ => return Err(io::Error::from_raw_os_error(ERROR_INVALID)),
         }

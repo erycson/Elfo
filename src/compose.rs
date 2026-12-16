@@ -153,6 +153,8 @@ pub struct Manifest {
     pub gui: bool,
     /// The sound devices of the host were asked for (`/dev/snd`): the microphone too.
     pub sound: bool,
+    /// The game controllers of the host were asked for (`/dev/input`).
+    pub input: bool,
     /// Where the guest finds a PulseAudio socket of the host that was mounted.
     pub sound_sockets: Vec<String>,
     pub build: Option<Build>,
@@ -985,6 +987,10 @@ fn device_of(spec: &str, r: &mut Manifest) -> Result<(), String> {
     }
     if host == "/dev/snd" || host.starts_with("/dev/snd/") {
         r.sound = true;
+        return Ok(());
+    }
+    if host == "/dev/input" || host.starts_with("/dev/input/") {
+        r.input = true;
         return Ok(());
     }
     if let Some(name) = host.strip_prefix("/dev/") {
@@ -1939,10 +1945,12 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                 if let Some(i) = r.volumes.iter().position(|d| is_api_socket(&d.host)) {
                     r.api_socket = Some(r.volumes.remove(i).guest);
                 }
-                // Nor are the sound devices of the host and its PulseAudio socket.
+                // Nor are the devices of the host and its PulseAudio socket.
                 r.volumes.retain(|d| {
                     if d.host.trim_end_matches('/') == "/dev/snd" {
                         r.sound = true;
+                    } else if d.host.trim_end_matches('/') == "/dev/input" {
+                        r.input = true;
                     } else if let Some(socket) = pulse_socket(&d.host, &d.guest) {
                         r.sound_sockets.push(socket);
                     } else {
