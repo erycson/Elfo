@@ -221,7 +221,7 @@ pub fn ioctl(ino: u64, request: u64, arg: u64) -> Result<i64, i64> {
         let n = bytes.len().min(out.len());
         out[..n].copy_from_slice(&bytes[..n]);
     };
-    let desc = super::desc(super::Node::of_ino(ino).ok_or(-ENOTTY)?.slot)?;
+    let desc = super::desc(super::Node::of_ino(ino).ok_or(-ENOTTY)?)?;
     let corrections = desc.axes.len() * CORR;
     match nr {
         // JSIOCGVERSION

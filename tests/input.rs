@@ -117,6 +117,67 @@ fn a_controller_is_read_and_rumbled() {
         js 5 18 1 32767\n";
     assert_eq!(text, expected, "{}", describe(&r));
 
+    // A DualSense has devices for its motion sensors and touchpad, LEDs and a battery.
+    for privileged in [false, true] {
+        std::fs::write(tmp.join("pad/mask"), "32").unwrap();
+        std::fs::write(
+            &compose,
+            format!(
+                "services:\n  app:\n    image: app.tar\n    devices: [/dev/input]\n    \
+                 volumes: [./pad:/pad]\n    privileged: {privileged}\n"
+            ),
+        )
+        .unwrap();
+        let r = Command::new(loader)
+            .env("ELFO_GAMEPAD_TEST", tmp.join("pad/mask"))
+            .args(["run", "-f"])
+            .arg(&compose)
+            .args(["sh", "-c", "/bin/gamepad sony"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&r.stdout).replace('\r', "");
+        let battery = "ps-controller-battery-aa:bb:cc:dd:ee:ff";
+        let written = if privileged {
+            "write 1\n10 20 30\nwrite 1\n1\n"
+        } else {
+            "write 30\n0 0 0\nwrite 30\n0\n"
+        };
+        let expected = format!(
+            "/dev/input: event0 event1 event2 js0\n\
+             [Elfo DualSense] aa:bb:cc:dd:ee:ff 0 8111\n\
+             [Elfo DualSense Motion Sensors] aa:bb:cc:dd:ee:ff 40 8111\n\
+             [Elfo DualSense Touchpad] aa:bb:cc:dd:ee:ff 5 8111\n\
+             motion 1 4000 8192 8192 62913 1024\n\
+             surface 1919\n\
+             event 3 57 0\n\
+             event 3 53 400\n\
+             event 3 54 300\n\
+             event 1 272 1\n\
+             event 1 325 1\n\
+             event 1 330 1\n\
+             event 3 0 400\n\
+             event 3 1 300\n\
+             slots 0 -1\n\
+             event 3 57 -1\n\
+             event 1 272 0\n\
+             event 1 325 0\n\
+             event 1 330 0\n\
+             /sys/class/leds: input0:rgb:indicator input0:white:player-1 input0:white:player-2 \
+             input0:white:player-3 input0:white:player-4 input0:white:player-5\n\
+             /sys/class/power_supply: {battery}\n\
+             75\n\
+             Discharging\n\
+             40\n\
+             KEYS\n\
+             1\n\
+             red green blue\n\
+             {written}"
+        );
+        // The keys of a DualSense: the buttons from BTN_SOUTH on.
+        let expected = expected.replace("KEYS", "7fdb000000000000 0 0 0 0");
+        assert_eq!(text, expected, "{}", describe(&r));
+    }
+
     let r = run("");
     let text = String::from_utf8_lossy(&r.stdout);
     assert!(text.contains("no devices 1"), "{}", describe(&r));

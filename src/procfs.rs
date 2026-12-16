@@ -288,6 +288,12 @@ pub fn lookup(guest: &str) -> Option<Entry> {
     {
         return input_class(guest.strip_prefix("/sys/class/input")?.trim_matches('/'));
     }
+    if crate::input::enabled()
+        && let Some(path) = guest.strip_prefix("/sys/class/")
+        && matches!(path.split('/').next(), Some("leds" | "power_supply"))
+    {
+        return controller_class(path.trim_end_matches('/'));
+    }
     if crate::audio::alsa::enabled()
         && (guest == "/sys/class/sound" || guest.starts_with("/sys/class/sound/"))
     {
@@ -927,7 +933,7 @@ fn net_class(rest: &str) -> Option<Entry> {
     ))
 }
 
-/// /sys/class/input: the controllers plugged in.
+/// /sys/class/input: the devices of the controllers plugged in, `inputN` and their nodes.
 fn input_class(rest: &str) -> Option<Entry> {
     let nodes = crate::input::nodes();
     let dir = |names: &[(&str, u8)]| {
@@ -935,18 +941,84 @@ fn input_class(rest: &str) -> Option<Entry> {
             names.iter().map(|n| (n.0.to_string(), n.1)).collect(),
         ))
     };
+    // The number of the input device a node is of: that of the evdev node before a joydev one.
+    let number = |name: &str| {
+        let at = nodes.iter().position(|n| n.name() == name)?;
+        Some(nodes[..=at].iter().rev().find(|n| !n.joy)?.slot)
+    };
     if rest.is_empty() {
+        let inputs = nodes.iter().filter(|n| !n.joy);
         return Some(Entry::Dir(
-            nodes.iter().map(|n| (n.name(), DT_DIR)).collect(),
+            nodes
+                .iter()
+                .map(|n| n.name())
+                .chain(inputs.map(|n| format!("input{}", n.slot)))
+                .map(|n| (n, DT_DIR))
+                .collect(),
         ));
     }
-    let (name, file) = rest.split_once('/').unwrap_or((rest, ""));
-    let node = *nodes.iter().find(|n| n.name() == name)?;
-    let desc = crate::input::desc(node.slot).ok()?;
+    let (name, mut file) = rest.split_once('/').unwrap_or((rest, ""));
+    let (node, device) = match name.strip_prefix("input") {
+        Some(n) => {
+            let slot: u32 = n.parse().ok()?;
+            let node = *nodes.iter().find(|n| !n.joy && n.slot == slot)?;
+            (node, true)
+        }
+        None => (*nodes.iter().find(|n| n.name() == name)?, false),
+    };
+    if !device {
+        match file.strip_prefix("device") {
+            Some(below) if below.is_empty() || below.starts_with('/') => {
+                file = below.trim_start_matches('/');
+            }
+            _ => {
+                let text = match file {
+                    "" => {
+                        return dir(&[("dev", DT_REG), ("uevent", DT_REG), ("device", DT_DIR)]);
+                    }
+                    "dev" => format!("13:{}", node.minor()),
+                    "uevent" => format!(
+                        "MAJOR=13\nMINOR={}\nDEVNAME=input/{}",
+                        node.minor(),
+                        node.name()
+                    ),
+                    _ => return None,
+                };
+                return Some(Entry::File(format!("{text}\n").into_bytes()));
+            }
+        }
+    }
+    let number = number(&node.name())?;
+    let desc = crate::input::desc(node).ok()?;
+    // A bitmap as the kernel prints one: longs in hexadecimal, the highest first.
+    let words = |bits: &[u8]| {
+        let words: Vec<String> = bits
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|w| u64::from_le_bytes(*w))
+            .rev()
+            .skip_while(|&w| w == 0)
+            .map(|w| format!("{w:x}"))
+            .collect();
+        match words.is_empty() {
+            true => "0".to_string(),
+            false => words.join(" "),
+        }
+    };
+    let bits = |kind| words(&crate::input::bits(&desc, kind));
     let text = match file {
-        "" => return dir(&[("dev", DT_REG), ("uevent", DT_REG), ("device", DT_DIR)]),
-        "device" => return dir(&[("name", DT_REG), ("id", DT_DIR)]),
-        "device/id" => {
+        "" => {
+            return dir(&[
+                ("name", DT_REG),
+                ("uniq", DT_REG),
+                ("phys", DT_REG),
+                ("properties", DT_REG),
+                ("id", DT_DIR),
+                ("capabilities", DT_DIR),
+            ]);
+        }
+        "id" => {
             return dir(&[
                 ("bustype", DT_REG),
                 ("vendor", DT_REG),
@@ -954,20 +1026,44 @@ fn input_class(rest: &str) -> Option<Entry> {
                 ("version", DT_REG),
             ]);
         }
-        "dev" => format!("13:{}", node.minor()),
-        "uevent" => format!(
-            "MAJOR=13\nMINOR={}\nDEVNAME=input/{}",
-            node.minor(),
-            node.name()
-        ),
-        "device/name" => desc.name,
-        "device/id/bustype" => format!("{:04x}", desc.bus),
-        "device/id/vendor" => format!("{:04x}", desc.vendor),
-        "device/id/product" => format!("{:04x}", desc.product),
-        "device/id/version" => format!("{:04x}", desc.version),
+        "capabilities" => {
+            return dir(&[
+                ("ev", DT_REG),
+                ("key", DT_REG),
+                ("abs", DT_REG),
+                ("msc", DT_REG),
+                ("ff", DT_REG),
+            ]);
+        }
+        "name" => desc.name.clone(),
+        "uniq" => desc.uniq.clone(),
+        "phys" => format!("elfo/input{number}"),
+        "properties" => words(&u64::from(desc.props).to_le_bytes()),
+        "id/bustype" => format!("{:04x}", desc.bus),
+        "id/vendor" => format!("{:04x}", desc.vendor),
+        "id/product" => format!("{:04x}", desc.product),
+        "id/version" => format!("{:04x}", desc.version),
+        "capabilities/ev" => bits(0),
+        "capabilities/key" => bits(1),
+        "capabilities/abs" => bits(3),
+        "capabilities/msc" => bits(4),
+        "capabilities/ff" => bits(0x15),
         _ => return None,
     };
     Some(Entry::File(format!("{text}\n").into_bytes()))
+}
+
+/// /sys/class/leds and /sys/class/power_supply: the lights and batteries of the controllers.
+fn controller_class(path: &str) -> Option<Entry> {
+    Some(match crate::input::class(path)? {
+        crate::input::Class::File(data) => Entry::File(data),
+        crate::input::Class::Dir(names) => Entry::Dir(
+            names
+                .into_iter()
+                .map(|(name, dir)| (name, if dir { DT_DIR } else { DT_REG }))
+                .collect(),
+        ),
+    })
 }
 
 /// Kernel parameters a container sees, with Docker's values (and what `sysctls` changed).

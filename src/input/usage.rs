@@ -149,6 +149,7 @@ pub fn map(d: &Device) -> (Desc, Vec<(Control, To)>) {
                         max: 1,
                         fuzz: 0,
                         flat: 0,
+                        res: 0,
                     };
                     axes.push((axis, (side == 0).then_some((c, Some((min, max))))));
                 }
@@ -183,6 +184,7 @@ pub fn map(d: &Device) -> (Desc, Vec<(Control, To)>) {
             max,
             fuzz,
             flat,
+            res: 0,
         };
         if axes.len() < 64 {
             axes.push((axis, Some((c, None))));
@@ -207,11 +209,17 @@ pub fn map(d: &Device) -> (Desc, Vec<(Control, To)>) {
         bus: d.bus,
         vendor: d.vendor,
         product: d.product,
-        version: d.version,
+        // `hid-playstation` marks the devices it drives.
+        version: if sony.is_some() {
+            d.version | 0x8000
+        } else {
+            d.version
+        },
         keys: keys.into_iter().map(|k| k.1).collect(),
         axes: axes.into_iter().map(|a| a.0).collect(),
         ff: if sony.is_some() { ff::MOTORS } else { 0 },
         effects: if sony.is_some() { ff::MOTOR_EFFECTS } else { 0 },
+        ..Desc::default()
     };
     (desc, to)
 }

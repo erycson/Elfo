@@ -5,7 +5,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
@@ -28,7 +28,10 @@ use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW};
 
 use super::desc::{Desc, State};
 use super::pid::{self, Pid};
+use super::sony;
+use super::stream::{Stream, Touch};
 use super::switch;
+use super::sysfs::{self, Battery, Led};
 use super::usage::{self, Control, Sony, To};
 
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -51,6 +54,7 @@ pub(super) struct Api {
     free_preparsed: unsafe extern "system" fn(Preparsed) -> u8,
     manufacturer: Text,
     product: Text,
+    serial: Text,
     set_output: unsafe extern "system" fn(HANDLE, *const u8, u32) -> u8,
     set_feature: unsafe extern "system" fn(HANDLE, *const u8, u32) -> u8,
     get_feature: unsafe extern "system" fn(HANDLE, *mut u8, u32) -> u8,
@@ -116,6 +120,7 @@ pub(super) fn api() -> Option<&'static Api> {
                 free_preparsed: get!(hid, "HidD_FreePreparsedData"),
                 manufacturer: get!(hid, "HidD_GetManufacturerString"),
                 product: get!(hid, "HidD_GetProductString"),
+                serial: get!(hid, "HidD_GetSerialNumberString"),
                 set_output: get!(hid, "HidD_SetOutputReport"),
                 set_feature: get!(hid, "HidD_SetFeature"),
                 get_feature: get!(hid, "HidD_GetFeature"),
@@ -302,6 +307,51 @@ enum Feedback {
     Pid(Mutex<Pid>),
 }
 
+/// The devices of one controller: the gamepad, its motion sensors and its touchpad.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Pad,
+    Motion,
+    Touch,
+}
+
+/// A device whose reports are queued for its readers.
+struct Sensor {
+    desc: Desc,
+    stream: Mutex<Stream>,
+}
+
+impl Sensor {
+    fn new(desc: Desc, state: State) -> Option<Sensor> {
+        Some(Sensor {
+            desc,
+            stream: Mutex::new(Stream::new(state)),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Stream> {
+        lock(&self.stream)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The LEDs a controller has.
+enum Lights {
+    None,
+    Sony(sony::Lights),
+    Switch(switch::Lights),
+}
+
+/// What the reading thread of a Sony pad keeps between reports.
+struct SonyReader {
+    calibration: sony::Calibration,
+    clock: sony::Clock,
+    touch: Touch,
+}
+
 /// How one value of a report is read.
 struct Value {
     control: Control,
@@ -322,6 +372,14 @@ pub struct Device {
     feedback: Feedback,
     /// The parsed descriptor, 0 for a device not read through it.
     preparsed: Preparsed,
+    motion: Option<Sensor>,
+    touch: Option<Sensor>,
+    battery: Mutex<Option<Battery>>,
+    lights: Mutex<Lights>,
+    /// The number Nintendo's HID devices end their name with.
+    instance: u32,
+    /// Subcommands the reading thread of a Switch controller is to send.
+    commands: Mutex<Vec<(u8, Vec<u8>)>>,
 }
 
 impl Drop for Device {
@@ -469,7 +527,18 @@ fn open_device(path: &[u16]) -> Option<Arc<Device>> {
             values: values.iter().map(|v| (v.0, v.1, v.2)).collect(),
         };
         let (mut desc, to) = usage::map(&described);
-        let feedback = match usage::sony(desc.vendor, desc.product) {
+        let pad = usage::sony(desc.vendor, desc.product);
+        let mut reader = None;
+        if let (Some(kind), Some(output)) = (pad, &output) {
+            let (calibration, address) = sony_features(api, output, kind, bluetooth, &caps);
+            desc.uniq = address;
+            reader = Some(SonyReader {
+                calibration,
+                clock: sony::Clock::default(),
+                touch: Touch::new(),
+            });
+        }
+        let feedback = match pad {
             Some(sony) => Feedback::Sony(sony),
             None => open_pid(path, preparsed, &caps).map_or(Feedback::None, |pid| {
                 desc.ff = pid.bits;
@@ -504,26 +573,18 @@ fn open_device(path: &[u16]) -> Option<Arc<Device>> {
                 .collect(),
         };
         // Until the first report, sticks are in the middle and nothing is held.
-        let state = State {
-            keys: 0,
-            axes: desc
-                .axes
-                .iter()
-                .map(|a| ((i64::from(a.min) + i64::from(a.max)) / 2) as i32)
-                .collect(),
-        };
-        let device = Arc::new(Device {
-            desc,
-            state: Mutex::new(state),
-            gone: AtomicBool::new(false),
-            output,
-            output_length: caps.OutputReportByteLength.into(),
-            sequence: AtomicU8::new(0),
-            feedback,
-            preparsed,
-        });
+        let state = idle(&desc);
+        let mut device = Device::new(desc, state, feedback);
+        device.output = output;
+        device.output_length = caps.OutputReportByteLength.into();
+        device.preparsed = preparsed;
+        if let Some(kind) = pad {
+            device.add_sony(kind);
+        }
+        let device = Arc::new(device);
+        device.show_lights();
         let fed = device.clone();
-        std::thread::spawn(move || fed.read(reports));
+        std::thread::spawn(move || fed.read(reports, reader));
         Some(device)
     }
 }
@@ -570,64 +631,277 @@ fn open_switch(
     };
     let desc = controller.desc(name, attributes.VendorID, attributes.ProductID, version);
     let state = State {
-        keys: 0,
         axes: vec![0; desc.axes.len()],
+        ..State::default()
     };
-    let device = Arc::new(Device {
-        desc,
-        state: Mutex::new(state),
-        gone: AtomicBool::new(false),
-        output: None,
-        output_length: 0,
-        sequence: AtomicU8::new(0),
-        feedback: Feedback::Switch(AtomicU32::new(0)),
-        preparsed: 0,
-    });
+    static PLAYER: AtomicU32 = AtomicU32::new(0);
+    let player = PLAYER.fetch_add(1, Ordering::Relaxed);
+    let lights = switch::Lights::new(controller.kind, player);
+    let motion = switch::Controller::motion_desc(&desc);
+    let still = idle(&motion);
+    let mut device = Device::new(desc, state, Feedback::Switch(AtomicU32::new(0)));
+    device.motion = Sensor::new(motion, still);
+    device.instance = player + 1;
+    device.battery = Mutex::new(Some(Battery {
+        status: "Discharging",
+        capacity: None,
+        level: Some("Unknown"),
+    }));
+    device.commands = Mutex::new(vec![lights.players()]);
+    device.lights = Mutex::new(Lights::Switch(lights));
+    let device = Arc::new(device);
     let fed = device.clone();
     std::thread::spawn(move || fed.read_switch(link, controller));
     Some(device)
 }
 
-/// The CRC-32 Sony's pads close a Bluetooth report with, the transaction header included.
-fn crc32(data: &[u8]) -> u32 {
-    !std::iter::once(&0xa2)
-        .chain(data)
-        .fold(!0u32, |mut crc, &b| {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = crc >> 1 ^ 0xedb8_8320 & (crc & 1).wrapping_neg();
-            }
-            crc
-        })
+/// The state of a device before its first report.
+fn idle(desc: &Desc) -> State {
+    State {
+        axes: desc
+            .axes
+            .iter()
+            .map(|a| ((i64::from(a.min) + i64::from(a.max)) / 2) as i32)
+            .collect(),
+        ..State::default()
+    }
 }
 
-/// The output report that sets the motors of a Sony pad.
-fn rumble_report(kind: Sony, bluetooth: bool, sequence: u8, strong: u8, weak: u8) -> Vec<u8> {
-    let (length, head): (usize, &[u8]) = match (kind, bluetooth) {
-        (Sony::DualShock4, false) => (32, &[0x05, 0x01, 0, 0]),
-        (Sony::DualShock4, true) => (78, &[0x11, 0xc0, 0, 0x01, 0, 0]),
-        (Sony::DualSense, false) => (48, &[0x02, 0x03, 0]),
-        (Sony::DualSense, true) => (78, &[0x31, 0, 0x10, 0x03, 0]),
+/// The sensor calibration of a Sony pad and its address. Reading the calibration also puts a
+/// pad on Bluetooth into its full reports.
+fn sony_features(
+    api: &Api,
+    device: &Handle,
+    kind: Sony,
+    bluetooth: bool,
+    caps: &HIDP_CAPS,
+) -> (sony::Calibration, String) {
+    let feature = |(id, size): (u8, usize)| {
+        let mut report = vec![0u8; size.max(caps.FeatureReportByteLength.into())];
+        report[0] = id;
+        // SAFETY: the buffer and its length.
+        let ok = unsafe { (api.get_feature)(device.0, report.as_mut_ptr(), report.len() as u32) };
+        (ok != 0).then_some(report)
     };
-    let mut report = vec![0; length];
-    report[..head.len()].copy_from_slice(head);
-    report[head.len()] = weak;
-    report[head.len() + 1] = strong;
-    if bluetooth {
-        if kind == Sony::DualSense {
-            report[1] = sequence << 4;
+    let calibration = feature(sony::calibration_report(kind, bluetooth))
+        .map(|r| sony::Calibration::parse(&r, kind, bluetooth))
+        .unwrap_or_default();
+    let address = sony::pairing_report(kind, bluetooth)
+        .and_then(feature)
+        .and_then(|r| Some(sony::address(r.get(1..7)?)))
+        .unwrap_or_else(|| {
+            // On Bluetooth the serial number is the address, without the colons.
+            let mut text = [0u16; 32];
+            let size = size_of_val(&text) as u32;
+            // SAFETY: the buffer and its size.
+            unsafe { (api.serial)(device.0, text.as_mut_ptr().cast(), size) };
+            let digits: Vec<char> = char::decode_utf16(text)
+                .map_while(|c| c.ok().filter(char::is_ascii_hexdigit))
+                .collect();
+            let pairs: Vec<String> = digits.chunks(2).map(|c| c.iter().collect()).collect();
+            pairs.join(":").to_ascii_lowercase()
+        });
+    (calibration, address)
+}
+
+/// The made-up DualSense of `ELFO_GAMEPAD_TEST`: its reports are those of a real one, with a
+/// finger on the touchpad pressing it while `finger` says so. `None` from `finger` unplugs it.
+pub fn made_up_dualsense(finger: fn() -> Option<bool>) -> Arc<Device> {
+    let control = |page, usage| Control { page, usage };
+    let (mut desc, _) = usage::map(&usage::Device {
+        name: "Elfo DualSense".into(),
+        bus: 3,
+        vendor: 0x054c,
+        product: 0x0ce6,
+        version: 0x0111,
+        application: usage::GAMEPAD,
+        buttons: (1..=14).map(|n| control(usage::BUTTON, n)).collect(),
+        values: [0x30, 0x31, 0x32, 0x35, 0x33, 0x34, usage::HAT]
+            .map(|n| {
+                let max = if n == usage::HAT { 7 } else { 255 };
+                (control(usage::DESKTOP, n), 0, max)
+            })
+            .to_vec(),
+    });
+    desc.uniq = "aa:bb:cc:dd:ee:ff".into();
+    let state = idle(&desc);
+    let mut device = Device::new(desc, state, Feedback::Sony(Sony::DualSense));
+    device.add_sony(Sony::DualSense);
+    let device = Arc::new(device);
+    let fed = device.clone();
+    std::thread::spawn(move || {
+        let mut reader = SonyReader {
+            calibration: sony::Calibration::default(),
+            clock: sony::Clock::default(),
+            touch: Touch::new(),
+        };
+        let mut ticks = 0u32;
+        while let Some(down) = finger() {
+            let mut report = vec![0u8; 64];
+            report[0] = 0x01;
+            // Sticks in the middle, the hat released.
+            report[1..5].copy_from_slice(&[128; 4]);
+            report[8] = 0x08;
+            report[10] = if down { 0x02 } else { 0 };
+            // Turning about x and lying flat: 1 g on y.
+            for (n, v) in [983i16, 0, 0, 0, 8192, 0].into_iter().enumerate() {
+                report[16 + 2 * n..18 + 2 * n].copy_from_slice(&v.to_le_bytes());
+            }
+            ticks = ticks.wrapping_add(12_000);
+            report[28..32].copy_from_slice(&ticks.to_le_bytes());
+            // One finger at (400, 300).
+            report[33..37].copy_from_slice(&[u8::from(!down) << 7, 0x90, 0xc1, 0x12]);
+            report[37] = 0x80;
+            report[53] = 0x07;
+            fed.feed_sony(&report, &mut reader);
+            std::thread::sleep(Duration::from_millis(4));
         }
-        let crc = crc32(&report[..length - 4]).to_le_bytes();
-        report[length - 4..].copy_from_slice(&crc);
-    }
-    report
+        fed.gone.store(true, Ordering::Release);
+    });
+    device
 }
 
 impl Device {
+    fn new(desc: Desc, state: State, feedback: Feedback) -> Device {
+        Device {
+            desc,
+            state: Mutex::new(state),
+            gone: AtomicBool::new(false),
+            output: None,
+            output_length: 0,
+            sequence: AtomicU8::new(0),
+            feedback,
+            preparsed: 0,
+            motion: None,
+            touch: None,
+            battery: Mutex::new(None),
+            lights: Mutex::new(Lights::None),
+            instance: 0,
+            commands: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The sensors, touchpad, battery and lights of a Sony pad.
+    fn add_sony(&mut self, kind: Sony) {
+        static PLAYER: AtomicU32 = AtomicU32::new(0);
+        let motion = sony::motion_desc(&self.desc);
+        let still = idle(&motion);
+        self.motion = Sensor::new(motion, still);
+        self.touch = Sensor::new(sony::touch_desc(&self.desc, kind), Touch::new().state());
+        self.battery = Mutex::new(Some(Battery {
+            status: "Unknown",
+            capacity: Some(100),
+            level: None,
+        }));
+        let player = PLAYER.fetch_add(1, Ordering::Relaxed);
+        self.lights = Mutex::new(Lights::Sony(sony::Lights::new(kind, player)));
+    }
+
+    /// The devices it has.
+    pub fn parts(&self) -> impl Iterator<Item = Part> {
+        [
+            Some(Part::Pad),
+            self.motion.as_ref().map(|_| Part::Motion),
+            self.touch.as_ref().map(|_| Part::Touch),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn sensor(&self, part: Part) -> Option<&Sensor> {
+        match part {
+            Part::Pad => None,
+            Part::Motion => self.motion.as_ref(),
+            Part::Touch => self.touch.as_ref(),
+        }
+    }
+
+    pub fn desc(&self, part: Part) -> &Desc {
+        self.sensor(part).map_or(&self.desc, |s| &s.desc)
+    }
+
     /// What it holds now; `None` once unplugged.
-    pub fn state(&self) -> Option<State> {
-        (!self.gone.load(Ordering::Acquire))
-            .then(|| self.state.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    pub fn state(&self, part: Part) -> Option<State> {
+        (!self.gone.load(Ordering::Acquire)).then(|| match self.sensor(part) {
+            Some(sensor) => sensor.lock().last().clone(),
+            None => lock(&self.state).clone(),
+        })
+    }
+
+    /// How many reports a sensor had; `None` for the gamepad, which is not queued.
+    pub fn count(&self, part: Part) -> Option<u64> {
+        self.sensor(part).map(|s| s.lock().count())
+    }
+
+    /// The reports of a sensor after the first `seen`, and how many there are.
+    pub fn frames(&self, part: Part, seen: u64) -> Option<(Vec<State>, u64)> {
+        self.sensor(part).map(|s| s.lock().since(seen))
+    }
+
+    /// The folders of the `leds` and `power_supply` classes; `input` is the number of the
+    /// gamepad's input device.
+    pub fn sysfs(&self, input: u32) -> Vec<sysfs::File> {
+        let hid = self.hid_name();
+        let leds = match &*lock(&self.lights) {
+            Lights::None => Vec::new(),
+            Lights::Sony(lights) => lights.leds(&format!("input{input}")),
+            Lights::Switch(lights) => lights.leds(&hid),
+        };
+        let mut files: Vec<sysfs::File> = leds.iter().flat_map(Led::files).collect();
+        if let Some(battery) = *lock(&self.battery) {
+            let name = match self.feedback {
+                Feedback::Switch(_) => format!("nintendo_switch_controller_battery_{hid}"),
+                _ => format!("ps-controller-battery-{}", self.desc.uniq),
+            };
+            files.extend(battery.files(&name));
+        }
+        files
+    }
+
+    /// The name of its HID device: bus, maker, product and instance.
+    fn hid_name(&self) -> String {
+        let d = &self.desc;
+        let (bus, vendor, product) = (d.bus, d.vendor, d.product);
+        format!("{bus:04X}:{vendor:04X}:{product:04X}.{:04X}", self.instance)
+    }
+
+    /// Writes `file` of an LED of it, named as [`Device::sysfs`] does.
+    pub fn set_led(&self, input: u32, led: &str, file: &str, values: &[u8]) -> bool {
+        let hid = self.hid_name();
+        match &mut *lock(&self.lights) {
+            Lights::None => false,
+            Lights::Sony(lights) => {
+                let Some(name) = led.strip_prefix(&format!("input{input}:")) else {
+                    return false;
+                };
+                let done = lights.set(name, file, values);
+                if done {
+                    self.send(lights.report(self.desc.bus == 5, self.next_sequence()));
+                }
+                done
+            }
+            Lights::Switch(lights) => {
+                let command = led
+                    .strip_prefix(&format!("{hid}:"))
+                    .zip(values.first())
+                    .filter(|_| file == "brightness")
+                    .and_then(|(name, &value)| lights.set(name, value));
+                let done = command.is_some();
+                lock(&self.commands).extend(command);
+                done
+            }
+        }
+    }
+
+    /// Shows the lights the driver starts a Sony pad with.
+    fn show_lights(&self) {
+        if let Lights::Sony(lights) = &*lock(&self.lights) {
+            self.send(lights.report(self.desc.bus == 5, self.next_sequence()));
+        }
+    }
+
+    fn next_sequence(&self) -> u8 {
+        self.sequence.fetch_add(1, Ordering::Relaxed)
     }
 
     /// The force feedback of a device of the PID class.
@@ -640,27 +914,30 @@ impl Device {
 
     /// Sets the two motors of a pad that has them.
     pub fn rumble(&self, strong: u16, weak: u16) {
-        let (kind, output, api) = match (&self.feedback, &self.output, api()) {
-            (Feedback::Switch(motors), ..) => {
+        match self.feedback {
+            Feedback::Switch(ref motors) => {
                 motors.store(u32::from(strong) << 16 | u32::from(weak), Ordering::Relaxed);
-                return;
             }
-            (&Feedback::Sony(kind), Some(output), Some(api)) => (kind, output, api),
-            _ => return,
+            Feedback::Sony(kind) => self.send(sony::rumble(
+                kind,
+                self.desc.bus == 5,
+                self.next_sequence(),
+                (strong >> 8) as u8,
+                (weak >> 8) as u8,
+            )),
+            _ => {}
+        }
+    }
+
+    /// Sends an output report to a Sony pad.
+    fn send(&self, mut report: Vec<u8>) {
+        let (Some(output), Some(api)) = (&self.output, api()) else {
+            return;
         };
-        let bluetooth = self.desc.bus == 5;
-        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let mut report = rumble_report(
-            kind,
-            bluetooth,
-            sequence,
-            (strong >> 8) as u8,
-            (weak >> 8) as u8,
-        );
         report.resize(report.len().max(self.output_length), 0);
         // SAFETY: the report and its length.
         unsafe {
-            if bluetooth {
+            if self.desc.bus == 5 {
                 (api.set_output)(output.0, report.as_ptr(), report.len() as u32);
             } else {
                 let mut written = 0;
@@ -675,6 +952,33 @@ impl Device {
         }
     }
 
+    /// Takes a raw report of a Sony pad; `false` if it is not one of the full ones.
+    fn feed_sony(&self, data: &[u8], reader: &mut SonyReader) -> bool {
+        let Feedback::Sony(kind) = self.feedback else {
+            return false;
+        };
+        let Some(report) = sony::Report::parse(data, kind, self.desc.bus == 5) else {
+            return false;
+        };
+        *lock(&self.state) = report.pad(&self.desc);
+        *lock(&self.battery) = Some(report.battery);
+        if let Some(motion) = &self.motion {
+            motion.lock().push(State {
+                axes: reader.calibration.apply(report.gyro, report.accel),
+                stamp: reader.clock.advance(kind, report.ticks),
+                ..State::default()
+            });
+        }
+        if let Some(touch) = &self.touch {
+            for &points in &report.touches {
+                if let Some(state) = reader.touch.update(points, report.click) {
+                    touch.lock().push(state);
+                }
+            }
+        }
+        true
+    }
+
     fn read_switch(&self, mut link: SwitchLink, mut controller: switch::Controller) {
         use switch::Link;
         let Feedback::Switch(motors) = &self.feedback else {
@@ -684,7 +988,19 @@ impl Device {
         while let Ok(report) = link.receive(Duration::from_secs(1)) {
             let Some(report) = report else { continue };
             if let Some(state) = controller.state(&report) {
-                *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+                *lock(&self.state) = state;
+            }
+            if let Some(battery) = switch::Controller::battery(&report) {
+                *lock(&self.battery) = Some(battery);
+            }
+            if let Some(motion) = &self.motion {
+                for sample in controller.motion(&report, Instant::now()) {
+                    motion.lock().push(sample);
+                }
+            }
+            let commands = std::mem::take(&mut *lock(&self.commands));
+            for (command, data) in commands {
+                link.send(&controller.request(command, &data));
             }
             // The motors stop unless told to go on, and are told more than once to stop.
             let wanted = motors.load(Ordering::Relaxed);
@@ -704,7 +1020,7 @@ impl Device {
     }
 
     /// Reads the reports until the device is unplugged.
-    fn read(&self, reports: Reports) {
+    fn read(&self, reports: Reports, mut sony: Option<SonyReader>) {
         let Some(api) = api() else { return };
         let mut report = vec![0u8; reports.length.max(1)];
         let mut pages: Vec<u16> = reports.buttons.iter().map(|b| b.0.page).collect();
@@ -724,6 +1040,11 @@ impl Device {
             };
             if ok == 0 || n == 0 {
                 break;
+            }
+            if let Some(reader) = &mut sony
+                && self.feed_sony(&report[..n as usize], reader)
+            {
+                continue;
             }
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for &page in &pages {
@@ -888,15 +1209,5 @@ mod tests {
                 (api.free_preparsed)(preparsed);
             }
         }
-    }
-
-    #[test]
-    fn sony_rumble_reports_end_as_the_pad_expects() {
-        let report = rumble_report(Sony::DualSense, true, 2, 200, 100);
-        assert_eq!(report.len(), 78);
-        assert_eq!(&report[..7], [0x31, 0x20, 0x10, 0x03, 0, 100, 200]);
-        assert_eq!(report[74..], crc32(&report[..74]).to_le_bytes());
-        let usb = rumble_report(Sony::DualShock4, false, 0, 200, 100);
-        assert_eq!(&usb[..6], [0x05, 0x01, 0, 0, 100, 200]);
     }
 }

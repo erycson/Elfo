@@ -18,6 +18,8 @@ pub struct Axis {
     pub max: i32,
     pub fuzz: i32,
     pub flat: i32,
+    /// Units per g, degree per second or millimetre; 0 for unknown.
+    pub res: i32,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -35,10 +37,35 @@ pub struct Desc {
     pub ff: u128,
     /// Force feedback effects it holds at once.
     pub effects: u8,
+    /// The unique id `EVIOCGUNIQ` answers: the address of a controller.
+    pub uniq: String,
+    /// The `INPUT_PROP_*` bits.
+    pub props: u8,
+    /// Each report carries `MSC_TIMESTAMP`.
+    pub stamp: bool,
+    /// Multitouch slots, 0 for a device that is not a touchpad.
+    pub slots: u8,
 }
 
 /// Keys a controller can have: one bit of [`State::keys`] each.
 pub const KEYS: usize = 128;
+
+/// Multitouch slots a touchpad can have.
+pub const CONTACTS: usize = 2;
+
+/// One multitouch slot: the finger in it, or -1, and where it was last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Contact {
+    pub id: i32,
+    pub x: i32,
+    pub y: i32,
+}
+
+impl Default for Contact {
+    fn default() -> Contact {
+        Contact { id: -1, x: 0, y: 0 }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct State {
@@ -46,6 +73,11 @@ pub struct State {
     pub keys: u128,
     /// The value of each of `Desc::axes`.
     pub axes: Vec<i32>,
+    /// `MSC_TIMESTAMP` of a motion sensor, in microseconds.
+    pub stamp: u32,
+    /// The multitouch slot the last events were about.
+    pub slot: u8,
+    pub contacts: [Contact; CONTACTS],
 }
 
 impl State {
@@ -55,15 +87,34 @@ impl State {
 
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = self.keys.to_le_bytes().to_vec();
+        out.extend(self.stamp.to_le_bytes());
+        out.push(self.slot);
+        for c in &self.contacts {
+            out.extend([c.id, c.x, c.y].map(i32::to_le_bytes).concat());
+        }
         self.axes.iter().for_each(|a| out.extend(a.to_le_bytes()));
         out
     }
 
-    pub fn from_bytes(b: &[u8]) -> Option<State> {
-        let (keys, axes) = b.split_first_chunk::<16>()?;
+    pub fn from_bytes(mut b: &[u8]) -> Option<State> {
+        let b = &mut b;
+        let keys = u128::from_le_bytes(take(b, 16)?.try_into().ok()?);
+        let stamp = long(b)? as u32;
+        let slot = take(b, 1)?[0];
+        let mut contacts = [Contact::default(); CONTACTS];
+        for c in &mut contacts {
+            *c = Contact {
+                id: long(b)?,
+                x: long(b)?,
+                y: long(b)?,
+            };
+        }
         Some(State {
-            keys: u128::from_le_bytes(*keys),
-            axes: axes
+            keys,
+            stamp,
+            slot,
+            contacts,
+            axes: b
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -88,6 +139,11 @@ fn long(b: &mut &[u8]) -> Option<i32> {
     Some(i32::from_le_bytes(take(b, 4)?.try_into().ok()?))
 }
 
+fn text(b: &mut &[u8]) -> Option<String> {
+    let n = take(b, 1)?[0];
+    Some(String::from_utf8_lossy(take(b, n.into())?).into_owned())
+}
+
 impl Desc {
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -95,10 +151,12 @@ impl Desc {
             out.extend(v.to_le_bytes());
         }
         out.extend(self.ff.to_le_bytes());
-        out.push(self.effects);
-        let name = &self.name.as_bytes()[..self.name.len().min(255)];
-        out.push(name.len() as u8);
-        out.extend(name);
+        out.extend([self.effects, self.props, self.stamp.into(), self.slots]);
+        for text in [&self.name, &self.uniq] {
+            let text = &text.as_bytes()[..text.len().min(255)];
+            out.push(text.len() as u8);
+            out.extend(text);
+        }
         out.push(self.keys.len() as u8);
         for k in &self.keys {
             out.extend(k.code.to_le_bytes());
@@ -107,7 +165,7 @@ impl Desc {
         out.push(self.axes.len() as u8);
         for a in &self.axes {
             out.extend(a.code.to_le_bytes());
-            for v in [a.min, a.max, a.fuzz, a.flat] {
+            for v in [a.min, a.max, a.fuzz, a.flat, a.res] {
                 out.extend(v.to_le_bytes());
             }
         }
@@ -118,9 +176,8 @@ impl Desc {
         let b = &mut b;
         let [bus, vendor, product, version] = [word(b)?, word(b)?, word(b)?, word(b)?];
         let ff = u128::from_le_bytes(take(b, 16)?.try_into().ok()?);
-        let effects = take(b, 1)?[0];
-        let n = take(b, 1)?[0];
-        let name = String::from_utf8_lossy(take(b, n.into())?).into_owned();
+        let [effects, props, stamp, slots] = take(b, 4)?.try_into().ok()?;
+        let [name, uniq] = [text(b)?, text(b)?];
         let keys = (0..take(b, 1)?[0])
             .map(|_| {
                 Some(Key {
@@ -137,6 +194,7 @@ impl Desc {
                     max: long(b)?,
                     fuzz: long(b)?,
                     flat: long(b)?,
+                    res: long(b)?,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -150,6 +208,10 @@ impl Desc {
             axes,
             ff,
             effects,
+            uniq,
+            props,
+            stamp: stamp != 0,
+            slots,
         })
     }
 
@@ -177,10 +239,12 @@ impl Desc {
                     max,
                     fuzz,
                     flat,
+                    res: 0,
                 })
                 .collect(),
             ff: ff::MOTORS,
             effects: ff::MOTOR_EFFECTS,
+            ..Desc::default()
         }
     }
 
@@ -198,6 +262,7 @@ impl Desc {
         State {
             keys,
             axes: pad.axes().to_vec(),
+            ..State::default()
         }
     }
 }

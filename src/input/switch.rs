@@ -1,10 +1,12 @@
 //! Nintendo's Switch controllers as `hid-nintendo` drives them: their own reports, asked for
 //! with subcommands, their keys and axes, and their HD rumble.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::desc::{Axis, Desc, Key, State};
 use super::ff;
+use super::sony::PROP_ACCELEROMETER;
+use super::sysfs::{Battery, Led};
 
 /// How long an answer of the controller is waited for.
 const ANSWER: Duration = Duration::from_millis(250);
@@ -22,6 +24,22 @@ const DEVICE_INFO: u8 = 0x02;
 const SET_REPORT_MODE: u8 = 0x03;
 const SPI_READ: u8 = 0x10;
 const PLAYER_LIGHTS: u8 = 0x30;
+const HOME_LIGHT: u8 = 0x38;
+const ENABLE_IMU: u8 = 0x40;
+
+/// The IMU: units per g and per degree per second, the latter in thousandths.
+const ACCEL_PER_G: i32 = 4096;
+const ACCEL_RANGE: i32 = 32767;
+const GYRO_PER_DPS: i32 = 14247;
+const GYRO_RANGE: i32 = 32_767_000;
+/// The time between reports until it has been measured, and the reports it is measured over.
+const REPORT_MS: u32 = 15;
+const MEASURED: u32 = 300;
+
+/// The player LEDs of each of the eight player numbers, a bit each.
+const PLAYERS: [u8; 8] = [
+    0b0001, 0b0011, 0b0111, 0b1111, 0b1001, 0b0101, 0b1101, 0b0110,
+];
 const ENABLE_VIBRATION: u8 = 0x48;
 
 /// The controller, as it reads and is written to.
@@ -174,6 +192,94 @@ fn calibration(data: &[u8], left: bool) -> Option<[Range; 2]> {
     Some([range(0)?, range(1)?])
 }
 
+/// Offsets and scales of the accelerometer, then of the gyroscope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Imu {
+    accel: [[i64; 2]; 3],
+    gyro: [[i64; 2]; 3],
+}
+
+impl Default for Imu {
+    fn default() -> Imu {
+        Imu {
+            accel: [[0, 16384]; 3],
+            gyro: [[0, 13371]; 3],
+        }
+    }
+}
+
+impl Imu {
+    /// The calibration as the flash holds it.
+    fn parse(data: &[u8]) -> Option<Imu> {
+        let data: &[u8; 24] = data.first_chunk()?;
+        let word = |n: usize| i64::from(i16::from_le_bytes([data[2 * n], data[2 * n + 1]]));
+        let axes = |first: usize| [0, 1, 2].map(|n| [word(first + n), word(first + 3 + n)]);
+        Some(Imu {
+            accel: axes(0),
+            gyro: axes(6),
+        })
+    }
+
+    /// The values of one sample of 12 bytes, as `joycon_parse_imu_report` computes them.
+    fn values(&self, sample: &[u8]) -> Vec<i32> {
+        let raw = |n: usize| i64::from(i16::from_le_bytes([sample[2 * n], sample[2 * n + 1]]));
+        let divisor = |[offset, scale]: [i64; 2]| match scale - offset {
+            0 => 1,
+            d => d,
+        };
+        let accel = (0..3).map(|n| raw(n) * self.accel[n][1] / divisor(self.accel[n]));
+        let gyro = (0..3).map(|n| {
+            let [offset, scale] = self.gyro[n];
+            1000 * (raw(3 + n) - offset) * scale / divisor(self.gyro[n])
+        });
+        accel.chain(gyro).map(|v| v as i32).collect()
+    }
+}
+
+/// The timestamps of the motion samples.
+struct Timing {
+    us: u32,
+    /// Milliseconds between reports, and what the next average is taken of.
+    average: u32,
+    since: Option<Instant>,
+    reports: u32,
+    started: bool,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            us: 0,
+            average: REPORT_MS,
+            since: None,
+            reports: 0,
+            started: false,
+        }
+    }
+}
+
+impl Timing {
+    /// Counts a report that came at `now`.
+    fn report(&mut self, now: Instant) {
+        if std::mem::replace(&mut self.started, true) {
+            self.us = self.us.wrapping_add(1000 * self.average);
+        }
+        let since = *self.since.get_or_insert(now);
+        if self.reports == MEASURED {
+            self.average = now.duration_since(since).as_millis() as u32 / MEASURED;
+            (self.since, self.reports) = (Some(now), 0);
+        }
+        self.reports += 1;
+    }
+
+    /// The timestamp of the next sample.
+    fn sample(&mut self) -> u32 {
+        let us = self.us;
+        self.us = self.us.wrapping_add(self.average * 1000 / 3);
+        us
+    }
+}
+
 /// The frequencies sent are the driver's defaults, 320 and 160 Hz.
 const HIGH_FREQUENCY: u16 = 0x0001;
 const LOW_FREQUENCY: u8 = 0x40;
@@ -223,6 +329,10 @@ pub struct Controller {
     /// The length of the output reports.
     length: usize,
     packet: u8,
+    /// Its address, as the controller says it.
+    address: [u8; 6],
+    imu: Imu,
+    timing: Timing,
 }
 
 impl Controller {
@@ -238,6 +348,13 @@ impl Controller {
         head.extend(motors);
         head.extend(rest);
         self.report(&head)
+    }
+
+    /// The report of a subcommand, for one whose answer is not waited for.
+    pub fn request(&mut self, command: u8, data: &[u8]) -> Vec<u8> {
+        let mut rest = vec![command];
+        rest.extend(data);
+        self.output(RUMBLE_AND_SUBCOMMAND, rumble(0, 0), &rest)
     }
 
     /// The report that only sets the motors.
@@ -266,10 +383,8 @@ impl Controller {
 
     /// The reply to a subcommand, from its report id.
     fn subcommand(&mut self, link: &mut impl Link, command: u8, data: &[u8]) -> Option<Vec<u8>> {
-        let mut rest = vec![command];
-        rest.extend(data);
         for _ in 0..TRIES {
-            let report = self.output(RUMBLE_AND_SUBCOMMAND, rumble(0, 0), &rest);
+            let report = self.request(command, data);
             if !link.send(&report) {
                 return None;
             }
@@ -311,6 +426,17 @@ impl Controller {
             .unwrap_or([DEFAULT_RANGE; 2])
     }
 
+    /// The calibration of the IMU: the user's if there is one, else the factory's.
+    fn imu(&mut self, link: &mut impl Link) -> Imu {
+        let at = match self.flash(link, 0x8026, 2) {
+            Some(m) if m == [0xb2, 0xa1] => 0x8028,
+            _ => 0x6020,
+        };
+        self.flash(link, at, 24)
+            .and_then(|d| Imu::parse(&d))
+            .unwrap_or_default()
+    }
+
     /// Takes the controller over, as the driver's probe does. A controller that does not answer
     /// keeps the default calibration.
     pub fn start(
@@ -325,6 +451,9 @@ impl Controller {
             sticks: [DEFAULT_RANGE; 4],
             length,
             packet: 0,
+            address: [0; 6],
+            imu: Imu::default(),
+            timing: Timing::default(),
         };
         // Handshake, 3 Mbit, handshake again and no timeout.
         if !c.bluetooth && c.usb(link, 0x02, true) {
@@ -340,12 +469,15 @@ impl Controller {
                     _ => Kind::Pro,
                 };
             }
+            c.address.copy_from_slice(&info[19..25]);
             let [x, y] = c.stick(link, true);
             let [rx, ry] = c.stick(link, false);
             c.sticks = [x, y, rx, ry];
+            c.imu = c.imu(link);
+            c.subcommand(link, ENABLE_IMU, &[1]);
             c.subcommand(link, SET_REPORT_MODE, &[FULL_REPORT]);
             c.subcommand(link, ENABLE_VIBRATION, &[1]);
-            c.subcommand(link, PLAYER_LIGHTS, &[1]);
+            c.subcommand(link, PLAYER_LIGHTS, &[PLAYERS[0]]);
         }
         c
     }
@@ -358,6 +490,7 @@ impl Controller {
             max: 32767,
             fuzz: 250,
             flat: 500,
+            res: 0,
         };
         let hat = |code| Axis {
             code,
@@ -365,6 +498,7 @@ impl Controller {
             max: 1,
             fuzz: 0,
             flat: 0,
+            res: 0,
         };
         let axes = match self.kind {
             Kind::Pro => vec![stick(0), stick(1), stick(3), stick(4), hat(0x10), hat(0x11)],
@@ -376,7 +510,9 @@ impl Controller {
             bus: if self.bluetooth { 5 } else { 3 },
             vendor,
             product,
-            version,
+            // The driver marks the devices it drives.
+            version: version | 0x8000,
+            uniq: self.address.map(|b| format!("{b:02X}")).join(":"),
             keys: buttons(self.kind)
                 .iter()
                 .map(|&(code, _)| Key { code, scan: 0 })
@@ -384,7 +520,87 @@ impl Controller {
             axes,
             ff: ff::MOTORS,
             effects: ff::MOTOR_EFFECTS,
+            ..Desc::default()
         }
+    }
+
+    /// The device of its motion sensors, beside the gamepad `of`.
+    pub fn motion_desc(of: &Desc) -> Desc {
+        let axis = |code, range: i32, res| Axis {
+            code,
+            min: -range,
+            max: range,
+            fuzz: 10,
+            flat: 0,
+            res,
+        };
+        Desc {
+            name: format!("{} (IMU)", of.name),
+            keys: Vec::new(),
+            axes: (0u16..6)
+                .map(|code| match code {
+                    0..3 => axis(code, ACCEL_RANGE, ACCEL_PER_G),
+                    _ => axis(code, GYRO_RANGE, GYRO_PER_DPS),
+                })
+                .collect(),
+            ff: 0,
+            effects: 0,
+            props: PROP_ACCELEROMETER,
+            stamp: true,
+            ..of.clone()
+        }
+    }
+
+    /// The three motion samples of a full report that came at `now`.
+    pub fn motion(&mut self, report: &[u8], now: Instant) -> Vec<State> {
+        if report.len() < 49 || !matches!(report[0], FULL_REPORT | 0x31) {
+            return Vec::new();
+        }
+        self.timing.report(now);
+        report[13..49]
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|sample| {
+                let mut axes = self.imu.values(sample);
+                // The right Joy-Con is mounted the other way round.
+                if self.kind == Kind::RightJoyCon {
+                    for n in [1, 2, 4, 5] {
+                        axes[n] = -axes[n];
+                    }
+                }
+                State {
+                    axes,
+                    stamp: self.timing.sample(),
+                    ..State::default()
+                }
+            })
+            .collect()
+    }
+
+    /// The battery, from a report with the state.
+    pub fn battery(report: &[u8]) -> Option<Battery> {
+        if report.len() < 12 || !matches!(report[0], SUBCOMMAND_REPLY | FULL_REPORT | 0x31) {
+            return None;
+        }
+        let byte = report[2];
+        let (host, charging) = (byte & 1 != 0, byte & 0x10 != 0);
+        let level = ["Critical", "Low", "Normal", "High", "Full"]
+            .get(usize::from(byte >> 5))
+            .copied()
+            .unwrap_or("Unknown");
+        let status = if charging {
+            "Charging"
+        } else if level == "Full" && host {
+            "Full"
+        } else {
+            "Discharging"
+        };
+        Some(Battery {
+            status,
+            capacity: None,
+            level: Some(level),
+        })
     }
 
     /// What a report says the controller holds; `None` for reports without it.
@@ -414,7 +630,61 @@ impl Controller {
             Kind::LeftJoyCon => vec![x, y],
             Kind::RightJoyCon => vec![rx, ry],
         };
-        Some(State { keys, axes })
+        Some(State {
+            keys,
+            axes,
+            ..State::default()
+        })
+    }
+}
+
+/// The player LEDs, a bit each, and the home LED of the controllers with a right half.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Lights {
+    players: u8,
+    home: Option<u8>,
+}
+
+impl Lights {
+    pub fn new(kind: Kind, player: u32) -> Lights {
+        Lights {
+            players: PLAYERS[player as usize % PLAYERS.len()],
+            home: (kind != Kind::LeftJoyCon).then_some(0),
+        }
+    }
+
+    /// The LEDs of the HID device `device`.
+    pub fn leds(&self, device: &str) -> Vec<Led> {
+        let led = |name: String, brightness, max| Led {
+            name: format!("{device}:{name}"),
+            brightness,
+            max,
+            multi: None,
+        };
+        (0..4)
+            .map(|n| led(format!("green:player-{}", n + 1), self.players >> n & 1, 1))
+            .chain(self.home.map(|h| led("blue:player-5".into(), h, 15)))
+            .collect()
+    }
+
+    /// Writes the brightness of the LED `name`; the subcommand and its data that show it.
+    pub fn set(&mut self, name: &str, value: u8) -> Option<(u8, Vec<u8>)> {
+        if let ("blue:player-5", Some(home)) = (name, &mut self.home) {
+            *home = value.min(15);
+            let b = *home;
+            return Some((HOME_LIGHT, vec![0x01, b << 4, b | b << 4, 0x11, 0x11]));
+        }
+        let n: u8 = name.strip_prefix("green:player-")?.parse().ok()?;
+        if !(1..=4).contains(&n) {
+            return None;
+        }
+        self.players = self.players & !(1 << (n - 1)) | u8::from(value > 0) << (n - 1);
+        Some(self.players())
+    }
+
+    /// The subcommand that shows the player LEDs.
+    pub fn players(&self) -> (u8, Vec<u8>) {
+        (PLAYER_LIGHTS, vec![self.players])
     }
 }
 
@@ -449,6 +719,7 @@ mod tests {
                     reply[14] = command;
                     if command == DEVICE_INFO {
                         reply[17] = 3;
+                        reply[19..25].copy_from_slice(&[0x98, 0xb6, 0xe9, 0, 1, 2]);
                     }
                     if command == SPI_READ {
                         reply[15..20].copy_from_slice(&report[11..16]);
@@ -460,6 +731,12 @@ mod tests {
                             0x8012 => {
                                 [packed(1000, 1000), packed(2100, 1900), packed(1100, 900)].concat()
                             }
+                            0x8026 => vec![0xff, 0xff],
+                            // The factory's: accelerometer and gyroscope offsets and scales.
+                            0x6020 => [0i16, 0, 0, 8192, 8192, 8192, 10, 0, 0, 1010, 1000, 1000]
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .collect(),
                             // Nothing calibrated: the defaults stand.
                             _ => vec![0; 9],
                         };
@@ -496,7 +773,10 @@ mod tests {
             .filter(|r| r[0] == RUMBLE_AND_SUBCOMMAND)
             .map(|r| r[10])
             .collect();
-        assert_eq!(commands, [2, 0x10, 0x10, 0x10, 0x10, 3, 0x48, 0x30]);
+        assert_eq!(
+            commands,
+            [2, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x40, 3, 0x48, 0x30]
+        );
         assert!(fake.sent.iter().all(|r| r.len() == 64));
 
         let desc = c.desc("Pro Controller".into(), 0x057e, 0x2009, 0x0111);
@@ -519,6 +799,40 @@ mod tests {
         assert_eq!(state.keys, 1);
         assert_eq!(state.axes, [32767, -32767, 0, 0, 0, -1]);
         assert_eq!(c.state(&[USB_REPLY; 64]), None);
+
+        assert_eq!(
+            (desc.version, desc.uniq.as_str()),
+            (0x8111, "98:B6:E9:00:01:02")
+        );
+
+        // Three samples a report, each scaled by what its calibration leaves of the offset.
+        for (n, v) in [1i16, -2, 4096, 110, 5, 0].into_iter().enumerate() {
+            report[13 + 2 * n..15 + 2 * n].copy_from_slice(&v.to_le_bytes());
+        }
+        let now = Instant::now();
+        let samples = c.motion(&report, now);
+        assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0].axes, [1, -2, 4096, 101_000, 5000, 0]);
+        let stamps: Vec<u32> = samples.iter().map(|s| s.stamp).collect();
+        assert_eq!(stamps, [0, 5000, 10000]);
+        assert_eq!(c.motion(&report, now)[0].stamp, 30000);
+        let imu = Controller::motion_desc(&desc);
+        assert_eq!(imu.name, "Pro Controller (IMU)");
+        assert_eq!((imu.axes[0].res, imu.axes[3].max), (4096, 32_767_000));
+
+        // A battery three quarters full, on the charger.
+        report[2] = 3 << 5 | 0x11;
+        let battery = Controller::battery(&report).unwrap();
+        assert_eq!((battery.status, battery.level), ("Charging", Some("High")));
+
+        let mut lights = Lights::new(Kind::Pro, 0);
+        assert_eq!(lights.leds("0003:057E:2009.0001").len(), 5);
+        assert_eq!(lights.set("green:player-3", 1), Some((0x30, vec![0b101])));
+        assert_eq!(
+            lights.set("blue:player-5", 15),
+            Some((0x38, vec![0x01, 0xf0, 0xff, 0x11, 0x11]))
+        );
+        assert_eq!(lights.set("green:player-7", 1), None);
 
         let motors = c.motors(rumble(0xffff, 0));
         assert_eq!(motors[0], RUMBLE_ONLY);
@@ -552,6 +866,9 @@ mod tests {
             sticks: [DEFAULT_RANGE; 4],
             length: 49,
             packet: 0,
+            address: [0; 6],
+            imu: Imu::default(),
+            timing: Timing::default(),
         };
         let desc = c.desc("Joy-Con (L)".into(), 0x057e, 0x2006, 1);
         assert_eq!(desc.axes.len(), 2);

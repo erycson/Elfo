@@ -96,7 +96,7 @@ elfo .\busybox echo hi
 - **Isolation and limits:** a less privileged AppContainer (LPAC; `--isolation compat` for the ordinary one) and Job Objects, with memory, CPU and process limits; volumes opened directly through per-volume permissions.
 - **Graphical programs:** `run --gui`, up to whole desktops (see above).
 - **Sound:** a built-in PulseAudio server plays through Windows with `--gui`; `--device /dev/snd` adds the microphone and the ALSA devices of a sound card, for programs that only speak ALSA, with MIDI over the Windows MIDI devices.
-- **Game controllers:** `--device /dev/input` hands the game controllers of Windows to the container: XInput pads and any other HID joystick, with hotplug and rumble.
+- **Game controllers:** `--device /dev/input` hands the game controllers of Windows to the container: XInput pads and any other HID joystick, with hotplug and rumble, and the motion sensors, touchpad, lights and battery of PlayStation and Switch controllers.
 - **Graphics card:** `--gpus all` runs Vulkan and OpenGL on the card of Windows.
 
 ## How it works

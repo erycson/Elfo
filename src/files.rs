@@ -929,7 +929,12 @@ fn is_proc(guest: &str) -> bool {
         || guest == "/sys/class/net"
         || guest.starts_with("/sys/class/net/")
         || (crate::input::enabled()
-            && (guest == "/sys/class/input" || guest.starts_with("/sys/class/input/")))
+            && ["input", "leds", "power_supply"].iter().any(|class| {
+                guest
+                    .strip_prefix("/sys/class/")
+                    .and_then(|r| r.strip_prefix(class))
+                    .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            }))
         || (crate::audio::alsa::enabled()
             && (guest == "/sys/class/sound" || guest.starts_with("/sys/class/sound/")))
         || guest == "/sys/fs/cgroup"
@@ -2272,6 +2277,9 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
             }
             data.len() as i64
         }
+        Fd::Mem { name, .. } if name.starts_with("/sys/class/leds/") => {
+            crate::input::set(name.trim_start_matches("/sys/class/"), data)
+        }
         Fd::Mem { name, .. } if name.ends_with("/oom_score_adj") || name.ends_with("/oom_adj") => {
             let text = String::from_utf8_lossy(data);
             let Ok(mut v) = text.trim().parse::<i64>() else {
@@ -2681,6 +2689,14 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
                 // Docker mounts /proc/sys read-only, except for a privileged container.
                 if crate::limits::get("privileged").as_deref() != Some("1") {
                     return -EROFS;
+                }
+            } else if flags & O_ACCMODE != 0 && name.starts_with("/sys/class/leds/") {
+                // Docker mounts /sys read-only too.
+                if crate::limits::get("privileged").as_deref() != Some("1") {
+                    return -EROFS;
+                }
+                if !crate::input::writable(name.trim_start_matches("/sys/class/")) {
+                    return -EACCES;
                 }
             } else if flags & O_ACCMODE != 0 && !settable {
                 return -EACCES;

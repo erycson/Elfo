@@ -3,6 +3,8 @@
 //! joystick is what `hid-input` makes of its HID reports. An open device is the read end of a pipe the parent `elfo.exe` writes the events to, so read, poll and
 //! epoll need nothing more. A device is there while its controller is plugged in: the pipe is
 //! closed when it is unplugged, and a hidden process of the tree tells inotify (`watch`).
+//! Sony and Nintendo pads also have a device for their motion sensors, Sony's one for their
+//! touchpad, and LEDs and a battery under `/sys/class`, as their Linux drivers make them.
 
 mod desc;
 mod ff;
@@ -10,9 +12,12 @@ mod hid;
 pub mod host;
 mod joy;
 mod pid;
+mod sony;
+mod stream;
 mod switch;
 #[cfg(test)]
 mod synth;
+mod sysfs;
 mod usage;
 
 pub use desc::{Desc, State};
@@ -35,15 +40,20 @@ const PLAY: u32 = 2;
 const JOY: u8 = 6;
 /// What the controller of a slot is.
 const DESC: u8 = 7;
+/// The files of the LEDs and batteries.
+const SYSFS: u8 = 8;
+/// A write to one of them: its path, a zero byte and what was written.
+const SET: u8 = 9;
 
-/// Controllers there can be at once, as many as joydev numbers.
-const SLOTS: u32 = 16;
+/// Input devices there can be at once; a controller can have three.
+const SLOTS: u32 = 32;
 
 pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
 pub const EV_ABS: u16 = 3;
 const EV_MSC: u16 = 4;
 const MSC_SCAN: u16 = 4;
+const MSC_TIMESTAMP: u16 = 5;
 const EV_FF: u16 = 0x15;
 
 /// XInput button bit and the evdev key it is.
@@ -106,9 +116,9 @@ impl Pad {
 
 /// The inode of an open device: the mark, the controller, the interface and a number of its own.
 const MARK: u64 = 0xe7;
-const JOYSTICK: u64 = 1 << 51;
+const JOYSTICK: u64 = 1 << 50;
 
-/// One device node: the controller's number and the interface.
+/// One device node: its number in the interface, and the interface.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Node {
     pub slot: u32,
@@ -137,14 +147,14 @@ impl Node {
 
     pub fn of_ino(ino: u64) -> Option<Node> {
         (ino >> 56 == MARK).then_some(Node {
-            slot: ((ino >> 52) & 0xf) as u32,
+            slot: ((ino >> 51) & 0x1f) as u32,
             joy: ino & JOYSTICK != 0,
         })
     }
 
     fn ino(self) -> u64 {
         let joy = if self.joy { JOYSTICK } else { 0 };
-        MARK << 56 | u64::from(self.slot) << 52 | joy | (files::pipe::new_ino() & (JOYSTICK - 1))
+        MARK << 56 | u64::from(self.slot) << 51 | joy | (files::pipe::new_ino() & (JOYSTICK - 1))
     }
 }
 
@@ -159,30 +169,107 @@ pub fn enabled() -> bool {
     crate::limits::get("input").is_some()
 }
 
-/// The controllers plugged in now, one bit each.
-fn present() -> u32 {
-    call(PRESENT, &[])
-        .ok()
-        .and_then(|r| Some(u32::from_le_bytes(r.try_into().ok()?)))
-        .unwrap_or(0)
-}
-
-/// The device nodes there are now.
+/// The device nodes of the controllers plugged in, each joydev one after the evdev one of the
+/// same device.
 pub fn nodes() -> Vec<Node> {
     if !enabled() {
         return Vec::new();
     }
-    let mask = present();
-    (0..SLOTS)
-        .filter(|s| mask & 1 << s != 0)
-        .flat_map(|slot| [false, true].map(|joy| Node { slot, joy }))
-        .collect()
+    // The mask of the evdev numbers, then the joydev number of each, or 0xff.
+    let Ok(reply) = call(PRESENT, &[]) else {
+        return Vec::new();
+    };
+    let Some((mask, joys)) = reply.split_first_chunk() else {
+        return Vec::new();
+    };
+    let mask = u32::from_le_bytes(*mask);
+    let mut nodes = Vec::new();
+    for (slot, &js) in (0..SLOTS).zip(joys) {
+        if mask & 1 << slot != 0 {
+            nodes.push(Node { slot, joy: false });
+            if js != 0xff {
+                let slot = js.into();
+                nodes.push(Node { slot, joy: true });
+            }
+        }
+    }
+    nodes
 }
 
 /// The device at `/dev/input/...`, if the container has it now.
 pub fn device(guest: &str) -> Option<Node> {
     let node = Node::parse(guest.strip_prefix("/dev/input/")?)?;
-    (enabled() && present() & 1 << node.slot != 0).then_some(node)
+    nodes().contains(&node).then_some(node)
+}
+
+/// The files of the LEDs and batteries, their paths under `/sys/class`.
+fn sysfs_files() -> Vec<sysfs::File> {
+    let reply = call(SYSFS, &[]).unwrap_or_default();
+    let mut fields = reply.split(|&b| b == 0);
+    let mut files = Vec::new();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    while let (Some(path), Some(content), Some(mode)) =
+        (fields.next(), fields.next(), fields.next())
+    {
+        files.push(sysfs::File {
+            path: text(path),
+            text: text(content),
+            writable: mode == b"w",
+        });
+    }
+    files
+}
+
+/// What is at `path` under `/sys/class/leds` or `/sys/class/power_supply` (given from the class
+/// on): a file's content, or the names of a folder with whether each is a folder.
+pub enum Class {
+    File(Vec<u8>),
+    Dir(Vec<(String, bool)>),
+}
+
+pub fn class(path: &str) -> Option<Class> {
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    for file in sysfs_files() {
+        if file.path == path {
+            return Some(Class::File(file.text.into_bytes()));
+        }
+        let Some(rest) = file
+            .path
+            .strip_prefix(path)
+            .and_then(|r| r.strip_prefix('/'))
+        else {
+            continue;
+        };
+        let (name, below) = match rest.split_once('/') {
+            Some((name, _)) => (name, true),
+            None => (rest, false),
+        };
+        if !entries.iter().any(|e| e.0 == name) {
+            entries.push((name.to_string(), below));
+        }
+    }
+    // The class folders are there with nothing in them.
+    let class = matches!(path, "leds" | "power_supply");
+    (class || !entries.is_empty()).then_some(Class::Dir(entries))
+}
+
+/// Whether `path` (as for [`class`]) takes writes.
+pub fn writable(path: &str) -> bool {
+    sysfs_files().iter().any(|f| f.writable && f.path == path)
+}
+
+/// write(2) to a file of an LED.
+pub fn set(path: &str, data: &[u8]) -> i64 {
+    let mut m = vec![SET];
+    m.extend(path.as_bytes());
+    m.push(0);
+    m.extend(data);
+    let reply = crate::hostfs::input(&m).ok();
+    match reply.and_then(|r| Some(i32::from_le_bytes(r.try_into().ok()?))) {
+        Some(0) => data.len() as i64,
+        Some(e) => e.into(),
+        None => -ENODEV,
+    }
 }
 
 /// Starts the hidden process that turns controllers plugged and unplugged into inotify events.
@@ -212,21 +299,18 @@ fn watch() -> ! {
             files::dup2(null, fd);
         }
     }
-    let mut before = present();
+    let mut before = nodes();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let now = present();
-        for slot in (0..SLOTS).filter(|s| (now ^ before) & 1 << s != 0) {
-            for joy in [false, true] {
-                let path = format!("/dev/input/{}", Node { slot, joy }.name());
-                if now & 1 << slot != 0 {
-                    inotify::event(inotify::IN_CREATE, &path, false);
-                    // udev sets the permissions next, which programs wait for.
-                    inotify::event(inotify::IN_ATTRIB, &path, false);
-                } else {
-                    inotify::deleted(&path, false);
-                }
-            }
+        let now = nodes();
+        for node in before.iter().filter(|n| !now.contains(n)) {
+            inotify::deleted(&format!("/dev/input/{}", node.name()), false);
+        }
+        for node in now.iter().filter(|n| !before.contains(n)) {
+            let path = format!("/dev/input/{}", node.name());
+            inotify::event(inotify::IN_CREATE, &path, false);
+            // udev sets the permissions next, which programs wait for.
+            inotify::event(inotify::IN_ATTRIB, &path, false);
         }
         before = now;
     }
@@ -292,13 +376,46 @@ fn bit(bits: &mut [u8], n: u16) {
     }
 }
 
-/// What the controller of a slot is.
-pub fn desc(slot: u32) -> Result<Desc, i64> {
-    Desc::from_bytes(&call(DESC, &[slot])?).ok_or(-ENODEV)
+/// What the device of a node is.
+pub fn desc(node: Node) -> Result<Desc, i64> {
+    Desc::from_bytes(&call(DESC, &[node.slot, node.joy.into()])?).ok_or(-ENODEV)
 }
 
-fn state(slot: u32) -> Result<State, i64> {
-    State::from_bytes(&call(STATE, &[slot])?).ok_or(-ENODEV)
+fn state(node: Node) -> Result<State, i64> {
+    State::from_bytes(&call(STATE, &[node.slot, node.joy.into()])?).ok_or(-ENODEV)
+}
+
+/// The codes of type `kind` a device reports, or for kind 0 the types, a bit each.
+pub fn bits(desc: &Desc, kind: u16) -> [u8; 96] {
+    let scans = desc.keys.iter().any(|k| k.scan != 0);
+    let mut bits = [0u8; 96];
+    match kind {
+        0 => [
+            (EV_SYN, true),
+            (EV_KEY, !desc.keys.is_empty()),
+            (EV_ABS, !desc.axes.is_empty()),
+            (EV_MSC, scans || desc.stamp),
+            (EV_FF, desc.ff != 0),
+        ]
+        .into_iter()
+        .filter(|t| t.1)
+        .for_each(|t| bit(&mut bits, t.0)),
+        EV_KEY => desc.keys.iter().for_each(|k| bit(&mut bits, k.code)),
+        EV_ABS => desc.axes.iter().for_each(|a| bit(&mut bits, a.code)),
+        EV_MSC => {
+            if scans {
+                bit(&mut bits, MSC_SCAN);
+            }
+            if desc.stamp {
+                bit(&mut bits, MSC_TIMESTAMP);
+            }
+        }
+        EV_FF => (0..128)
+            .filter(|&n| desc.ff & ff::bit(n) != 0)
+            .for_each(|n| bit(&mut bits, n)),
+        _ => {}
+    }
+    bits
 }
 
 /// The ioctls of an open device, evdev (type `E`) or joydev (type `j`); `None` for other
@@ -320,12 +437,12 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
     let answer = if node.joy {
         joy::ioctl(ino, request, arg)
     } else {
-        evdev(ino, node.slot, request, arg)
+        evdev(ino, node, request, arg)
     };
     Some(answer.unwrap_or_else(|e| e))
 }
 
-fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
+fn evdev(ino: u64, node: Node, request: u64, arg: u64) -> Result<i64, i64> {
     let nr = (request & 0xff) as u16;
     let size = ((request >> 16) & 0x3fff) as usize;
     // EVIOCGRAB and EVIOCRMFF pass a number, the others a pointer.
@@ -345,8 +462,8 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
         out[..n].copy_from_slice(&bytes[..n]);
         n as i64
     };
-    let desc = desc(slot)?;
-    let scans = desc.keys.iter().any(|k| k.scan != 0);
+    let desc = desc(node)?;
+    let slot = node.slot;
     let mut bits = [0u8; 96];
     match nr {
         // EVIOCGVERSION
@@ -359,12 +476,36 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
         ),
         0x06 => return Ok(answer(format!("{}\0", desc.name).as_bytes())),
         0x07 => return Ok(answer(format!("elfo/input{slot}\0").as_bytes())),
-        0x08 => return Ok(answer(b"\0")),
-        // EVIOCGPROP, and the LEDs, sounds and switches, which it has none of.
-        0x09 | 0x19 | 0x1a | 0x1b => return Ok(answer(&bits[..size.min(8)])),
+        0x08 => return Ok(answer(format!("{}\0", desc.uniq).as_bytes())),
+        // EVIOCGPROP
+        0x09 => {
+            bits[0] = desc.props;
+            return Ok(answer(&bits[..size.min(8)]));
+        }
+        // EVIOCGMTSLOTS: a code, then its value in each slot.
+        0x0a => {
+            let code =
+                u32::from_le_bytes(out.get(..4).ok_or(-EINVAL)?.try_into().unwrap_or([0; 4]));
+            if desc.slots == 0 || !(0x30..=0x3d).contains(&code) {
+                return Err(-EINVAL);
+            }
+            let held = state(node)?;
+            for (contact, to) in held.contacts.iter().zip(out[4..].as_chunks_mut::<4>().0) {
+                let value = match code {
+                    0x35 => contact.x,
+                    0x36 => contact.y,
+                    0x39 => contact.id,
+                    _ => 0,
+                };
+                *to = value.to_le_bytes();
+            }
+            0
+        }
+        // The LEDs, sounds and switches, of which it has none.
+        0x19..=0x1b => return Ok(answer(&bits[..size.min(8)])),
         // EVIOCGKEY: what is held now.
         0x18 => {
-            let held = state(slot)?;
+            let held = state(node)?;
             for (n, key) in desc.keys.iter().enumerate() {
                 if held.held(n) {
                     bit(&mut bits, key.code);
@@ -373,28 +514,7 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
             return Ok(answer(&bits));
         }
         // EVIOCGBIT(type): what it can report.
-        0x20..=0x3f => {
-            match nr - 0x20 {
-                0 => [
-                    (EV_SYN, true),
-                    (EV_KEY, !desc.keys.is_empty()),
-                    (EV_ABS, !desc.axes.is_empty()),
-                    (EV_MSC, scans),
-                    (EV_FF, desc.ff != 0),
-                ]
-                .into_iter()
-                .filter(|t| t.1)
-                .for_each(|t| bit(&mut bits, t.0)),
-                EV_KEY => desc.keys.iter().for_each(|k| bit(&mut bits, k.code)),
-                EV_ABS => desc.axes.iter().for_each(|a| bit(&mut bits, a.code)),
-                EV_MSC if scans => bit(&mut bits, MSC_SCAN),
-                EV_FF => (0..128)
-                    .filter(|&n| desc.ff & ff::bit(n) != 0)
-                    .for_each(|n| bit(&mut bits, n)),
-                _ => {}
-            }
-            return Ok(answer(&bits));
-        }
+        0x20..=0x3f => return Ok(answer(&self::bits(&desc, nr - 0x20))),
         // EVIOCGABS(axis): input_absinfo.
         0x40..=0x7f => {
             let i = desc
@@ -403,9 +523,9 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
                 .position(|a| a.code == nr - 0x40)
                 .ok_or(-EINVAL)?;
             let a = desc.axes[i];
-            let value = state(slot)?.axes.get(i).copied().unwrap_or(0);
+            let value = state(node)?.axes.get(i).copied().unwrap_or(0);
             answer(
-                &[value, a.min, a.max, a.fuzz, a.flat, 0]
+                &[value, a.min, a.max, a.fuzz, a.flat, a.res]
                     .map(i32::to_le_bytes)
                     .concat(),
             )

@@ -2,7 +2,7 @@
 //! changed to the pipe of each open device, closing it when the controller is unplugged.
 //! `ELFO_GAMEPAD_TEST` stands made-up controllers in for them: `1` for one that stays, or the
 //! path of a file whose content is the mask of those plugged in: bits 0 to 3 XInput users, bit 4
-//! a HID joystick.
+//! a HID joystick, bit 5 a DualSense, with bit 6 while a finger presses its touchpad.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -22,7 +22,9 @@ use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState};
 use super::ff::{self, Effect, Force, Phase};
 use super::joy::Joystick;
 use super::usage::{self, Control};
-use super::{Desc, EV_ABS, EV_KEY, EV_MSC, EV_SYN, MSC_SCAN, Pad, SLOTS, State, hid};
+use super::{
+    Desc, EV_ABS, EV_KEY, EV_MSC, EV_SYN, MSC_SCAN, MSC_TIMESTAMP, Pad, SLOTS, State, hid,
+};
 use crate::sys::errno::{EINVAL, ENODEV, ENOSPC};
 
 const EACCES: i64 = 13;
@@ -35,12 +37,21 @@ const USERS: u32 = 4;
 
 /// The bit of the made-up HID joystick in the mask of made-up controllers.
 const MADE_UP_HID: u32 = 1 << 4;
+/// The bits of the made-up DualSense and of the finger on it.
+const MADE_UP_DUALSENSE: u32 = 1 << 5;
+const MADE_UP_FINGER: u32 = 1 << 6;
+
+/// The multitouch codes.
+const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
 
 /// Where a controller's state comes from.
 #[derive(Clone)]
 enum Source {
     XInput(u32),
-    Hid(Arc<hid::Device>),
+    Hid(Arc<hid::Device>, hid::Part),
     MadeUp,
 }
 
@@ -48,7 +59,7 @@ impl Source {
     fn same(&self, other: &Source) -> bool {
         match (self, other) {
             (Source::XInput(a), Source::XInput(b)) => a == b,
-            (Source::Hid(a), Source::Hid(b)) => Arc::ptr_eq(a, b),
+            (Source::Hid(a, p), Source::Hid(b, q)) => Arc::ptr_eq(a, b) && p == q,
             (Source::MadeUp, Source::MadeUp) => true,
             _ => false,
         }
@@ -57,7 +68,7 @@ impl Source {
     fn desc(&self) -> Desc {
         match self {
             Source::XInput(_) => Desc::xbox(),
-            Source::Hid(d) => d.desc.clone(),
+            Source::Hid(d, part) => d.desc(*part).clone(),
             Source::MadeUp => made_up_stick().0,
         }
     }
@@ -66,12 +77,46 @@ impl Source {
     fn state(&self, desc: &Desc) -> Option<State> {
         match self {
             Source::XInput(user) => read(*user).map(|pad| desc.xbox_state(&pad)),
-            Source::Hid(d) => d.state(),
+            Source::Hid(d, part) => d.state(*part),
             Source::MadeUp => made_up()
                 .is_some_and(|mask| mask & MADE_UP_HID != 0)
                 .then(|| made_up_stick().1),
         }
     }
+
+    /// For a sensor or touchpad, its reports after the first `seen`.
+    fn frames(&self, seen: u64) -> Option<(Vec<State>, u64)> {
+        match self {
+            Source::Hid(d, part) => d.frames(*part, seen),
+            _ => None,
+        }
+    }
+
+    fn count(&self) -> u64 {
+        match self {
+            Source::Hid(d, part) => d.count(*part).unwrap_or(0),
+            _ => 0,
+        }
+    }
+}
+
+/// The made-up DualSense, while its bit is set.
+fn made_up_dualsense() -> Option<Arc<hid::Device>> {
+    static PAD: Mutex<Option<Arc<hid::Device>>> = Mutex::new(None);
+    fn finger() -> Option<bool> {
+        made_up()
+            .filter(|m| m & MADE_UP_DUALSENSE != 0)
+            .map(|m| m & MADE_UP_FINGER != 0)
+    }
+    finger()?;
+    let mut pad = PAD.lock().unwrap_or_else(|e| e.into_inner());
+    if pad
+        .as_ref()
+        .is_none_or(|p| p.state(hid::Part::Pad).is_none())
+    {
+        *pad = Some(hid::made_up_dualsense(finger));
+    }
+    pad.clone()
 }
 
 /// A joystick with 18 buttons, a stick, a slider and a hat: the first button held, the stick to
@@ -107,28 +152,42 @@ fn made_up_stick() -> (Desc, State) {
     let state = State {
         keys: 1,
         axes: vec![1023, 511, 255, 1, -1],
+        ..State::default()
     };
     (desc, state)
 }
 
-/// The controller of each number. It keeps its number while plugged in, as a Linux device does,
-/// and a new one takes the lowest that is free.
-fn slots() -> Vec<Option<Source>> {
-    static TAKEN: Mutex<Vec<Option<Source>>> = Mutex::new(Vec::new());
+/// The device of an evdev number, and its joydev number if joydev takes it.
+#[derive(Clone)]
+struct Taken {
+    source: Source,
+    js: Option<u8>,
+}
+
+/// The device of each evdev number. It keeps its numbers while plugged in, as a Linux device
+/// does, and a new one takes the lowest that are free.
+fn slots() -> Vec<Option<Taken>> {
+    static TAKEN: Mutex<Vec<Option<Taken>>> = Mutex::new(Vec::new());
     let mut now: Vec<Source> = (0..USERS)
         .filter(|&u| read(u).is_some())
         .map(Source::XInput)
         .collect();
-    match made_up() {
-        Some(mask) => now.extend((mask & MADE_UP_HID != 0).then_some(Source::MadeUp)),
-        None => now.extend(hid::devices().into_iter().map(Source::Hid)),
+    let hid = match made_up() {
+        Some(mask) => {
+            now.extend((mask & MADE_UP_HID != 0).then_some(Source::MadeUp));
+            made_up_dualsense().into_iter().collect()
+        }
+        None => hid::devices(),
+    };
+    for device in hid {
+        now.extend(device.parts().map(|p| Source::Hid(device.clone(), p)));
     }
     let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
     taken.resize(SLOTS as usize, None);
     for (number, slot) in taken.iter_mut().enumerate() {
         if slot
             .as_ref()
-            .is_some_and(|s| !now.iter().any(|n| n.same(s)))
+            .is_some_and(|s| !now.iter().any(|n| n.same(&s.source)))
         {
             *slot = None;
             // The next controller of this number starts with no effects and full gain.
@@ -136,17 +195,69 @@ fn slots() -> Vec<Option<Source>> {
         }
     }
     for source in now {
-        if !taken.iter().flatten().any(|s| s.same(&source))
-            && let Some(free) = taken.iter_mut().find(|s| s.is_none())
-        {
-            *free = Some(source);
+        if taken.iter().flatten().any(|s| s.source.same(&source)) {
+            continue;
+        }
+        // joydev takes neither accelerometers nor touchpads.
+        let sensor = matches!(&source, Source::Hid(_, part) if *part != hid::Part::Pad);
+        let js = (!sensor)
+            .then(|| (0..SLOTS as u8).find(|&n| taken.iter().flatten().all(|s| s.js != Some(n))))
+            .flatten();
+        if let Some(free) = taken.iter_mut().find(|s| s.is_none()) {
+            *free = Some(Taken { source, js });
         }
     }
     taken.clone()
 }
 
-fn source(slot: u32) -> Option<Source> {
-    slots().into_iter().nth(slot as usize).flatten()
+/// The device of a node, and its evdev number.
+fn source(number: u32, joy: bool) -> Option<(u32, Source)> {
+    let slots = slots();
+    let slot = if joy {
+        slots.iter().position(|t| {
+            t.as_ref()
+                .is_some_and(|t| t.js.map(u32::from) == Some(number))
+        })?
+    } else {
+        number as usize
+    };
+    let source = slots.get(slot)?.as_ref()?.source.clone();
+    Some((slot as u32, source))
+}
+
+/// The files of the LEDs and batteries of the controllers, with the evdev number of each one's
+/// gamepad.
+fn sysfs_files() -> Vec<(u32, Arc<hid::Device>, super::sysfs::File)> {
+    let mut out = Vec::new();
+    for (slot, taken) in (0..).zip(slots()) {
+        if let Some(Source::Hid(device, hid::Part::Pad)) = taken.map(|t| t.source) {
+            for file in device.sysfs(slot) {
+                out.push((slot, device.clone(), file));
+            }
+        }
+    }
+    out
+}
+
+/// Writes `value` to the LED file at `path`.
+fn set_led(path: &str, value: &str) -> Result<(), i64> {
+    let (input, device, _) = sysfs_files()
+        .into_iter()
+        .find(|(_, _, f)| f.writable && f.path == path)
+        .ok_or(-ENODEV)?;
+    let (led, file) = path
+        .strip_prefix("leds/")
+        .and_then(|p| p.split_once('/'))
+        .ok_or(-EINVAL)?;
+    let values = value
+        .split_whitespace()
+        .map(|v| v.parse::<u32>().map(|v| v.min(255) as u8))
+        .collect::<Result<Vec<u8>, _>>()
+        .map_err(|_| -EINVAL)?;
+    let wanted = if file == "multi_intensity" { 3 } else { 1 };
+    (values.len() == wanted && device.set_led(input, led, file, &values))
+        .then_some(())
+        .ok_or(-EINVAL)
 }
 
 struct Reader {
@@ -159,6 +270,8 @@ struct Reader {
     clock: u64,
     pipe: File,
     last: State,
+    /// The reports of a sensor already sent.
+    seen: u64,
 }
 
 static READERS: Mutex<Vec<Reader>> = Mutex::new(Vec::new());
@@ -212,7 +325,7 @@ fn release(ino: u64, slot: u32, source: &Source) {
     let mut forces = FORCES.lock().unwrap_or_else(|e| e.into_inner());
     let forces = &mut forces[slot as usize];
     let pid = match source {
-        Source::Hid(d) => d.pid(),
+        Source::Hid(d, _) => d.pid(),
         _ => None,
     };
     forces.effects.retain(|_, held| {
@@ -226,20 +339,27 @@ fn release(ino: u64, slot: u32, source: &Source) {
     });
 }
 
-/// Whether nothing holds the read end of the pipe any more.
-fn closed(pipe: &File) -> bool {
+/// The bytes the pipe takes at once; `None` once nothing holds its read end.
+fn room(pipe: &File) -> Option<usize> {
     // SAFETY: an open pipe handle and output structures of the sizes given.
     unsafe {
         let mut status: IO_STATUS_BLOCK = std::mem::zeroed();
         let mut info: FILE_PIPE_LOCAL_INFORMATION = std::mem::zeroed();
-        NtQueryInformationFile(
+        let done = NtQueryInformationFile(
             pipe.as_raw_handle() as HANDLE,
             &mut status,
             (&raw mut info).cast(),
             size_of::<FILE_PIPE_LOCAL_INFORMATION>() as u32,
             FilePipeLocalInformation,
-        ) >= 0
-            && info.NamedPipeState != CONNECTED
+        ) >= 0;
+        if done && info.NamedPipeState != CONNECTED {
+            return None;
+        }
+        Some(if done {
+            info.WriteQuotaAvailable as usize
+        } else {
+            usize::MAX
+        })
     }
 }
 
@@ -252,7 +372,7 @@ fn force(operation: u32, ino: u64, data: &[u8]) -> Result<i64, i64> {
     };
     let desc = source.desc();
     let pid = match &source {
-        Source::Hid(d) => d.pid(),
+        Source::Hid(d, _) => d.pid(),
         _ => None,
     };
     let mut pid = pid.map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
@@ -427,7 +547,7 @@ fn read(user: u32) -> Option<Pad> {
 fn vibrate(source: &Source, strong: u16, weak: u16) {
     let user = match source {
         Source::XInput(user) => *user,
-        Source::Hid(d) => return d.rumble(strong, weak),
+        Source::Hid(d, _) => return d.rumble(strong, weak),
         Source::MadeUp => return,
     };
     if made_up().is_some() {
@@ -450,6 +570,35 @@ fn event(out: &mut Vec<u8>, clock: u64, kind: u16, code: u16, value: i32) {
 /// The events that take `from` to `to`, closed by SYN_REPORT; empty if nothing changed.
 fn changes(desc: &Desc, from: &State, to: &State, clock: u64) -> Vec<u8> {
     let mut out = Vec::new();
+    if desc.stamp && from.stamp != to.stamp {
+        event(&mut out, clock, EV_MSC, MSC_TIMESTAMP, to.stamp as i32);
+    }
+    if desc.slots > 0 {
+        // As `input-mt` does, the slot is named only when it is another.
+        let mut slot = usize::from(from.slot);
+        for (n, (old, new)) in from.contacts.iter().zip(&to.contacts).enumerate() {
+            if old == new {
+                continue;
+            }
+            if n != slot {
+                event(&mut out, clock, EV_ABS, ABS_MT_SLOT, n as i32);
+                slot = n;
+            }
+            if old.id != new.id {
+                event(&mut out, clock, EV_ABS, ABS_MT_TRACKING_ID, new.id);
+            }
+            if new.id >= 0 {
+                for (code, old, new) in [
+                    (ABS_MT_POSITION_X, old.x, new.x),
+                    (ABS_MT_POSITION_Y, old.y, new.y),
+                ] {
+                    if old != new {
+                        event(&mut out, clock, EV_ABS, code, new);
+                    }
+                }
+            }
+        }
+    }
     for (n, key) in desc.keys.iter().enumerate() {
         let held = to.held(n);
         if from.held(n) != held {
@@ -460,7 +609,8 @@ fn changes(desc: &Desc, from: &State, to: &State, clock: u64) -> Vec<u8> {
         }
     }
     for ((old, &new), axis) in from.axes.iter().zip(&to.axes).zip(&desc.axes) {
-        if *old != new {
+        // The multitouch axes went above.
+        if *old != new && !(desc.slots > 0 && axis.code >= ABS_MT_SLOT) {
             event(&mut out, clock, EV_ABS, axis.code, new);
         }
     }
@@ -468,6 +618,24 @@ fn changes(desc: &Desc, from: &State, to: &State, clock: u64) -> Vec<u8> {
         event(&mut out, clock, EV_SYN, 0, 0);
     }
     out
+}
+
+/// Takes the noise within an axis' `fuzz` out, as the input core does.
+fn defuzz(desc: &Desc, from: &State, to: &mut State) {
+    for ((&old, new), axis) in from.axes.iter().zip(&mut to.axes).zip(&desc.axes) {
+        let (old, value, fuzz) = (i64::from(old), i64::from(*new), i64::from(axis.fuzz));
+        let off = (value - old).abs();
+        if fuzz == 0 || off >= 2 * fuzz {
+            continue;
+        }
+        *new = if off < fuzz / 2 {
+            old
+        } else if off < fuzz {
+            (old * 3 + value) / 4
+        } else {
+            (old + value) / 2
+        } as i32;
+    }
 }
 
 /// Feeds the open devices and stops the motors in time.
@@ -478,18 +646,35 @@ fn run() {
         let mut gone = Vec::new();
         readers.retain_mut(|r| {
             // Unplugged: dropping the pipe tells the reader.
-            let Some(state) = r.source.state(&r.desc) else {
+            let Some(mut state) = r.source.state(&r.desc) else {
                 gone.push((r.ino, r.slot, r.source.clone()));
                 return false;
             };
-            let bytes = match &r.joy {
-                Some(joy) => joy.changes(&r.last, &state),
-                None => changes(&r.desc, &r.last, &state, r.clock),
+            let bytes = if let Some((frames, seen)) = r.source.frames(r.seen) {
+                r.seen = seen;
+                let mut bytes = Vec::new();
+                for mut frame in frames {
+                    defuzz(&r.desc, &r.last, &mut frame);
+                    bytes.extend(changes(&r.desc, &r.last, &frame, r.clock));
+                    r.last = frame;
+                }
+                bytes
+            } else {
+                let bytes = match &r.joy {
+                    Some(joy) => joy.changes(&r.last, &state),
+                    None => {
+                        defuzz(&r.desc, &r.last, &mut state);
+                        changes(&r.desc, &r.last, &state, r.clock)
+                    }
+                };
+                r.last = state;
+                bytes
             };
-            r.last = state;
             // A full pipe drops the events, as a full evdev buffer does; a closed one ends the
             // reader, which takes its effects with it.
-            let open = (bytes.is_empty() || r.pipe.write(&bytes).is_ok()) && !closed(&r.pipe);
+            let open = room(&r.pipe).is_some_and(|room| {
+                bytes.is_empty() || room < bytes.len() || r.pipe.write(&bytes).is_ok()
+            });
             if !open {
                 gone.push((r.ino, r.slot, r.source.clone()));
             }
@@ -512,7 +697,7 @@ fn run() {
             })
             .collect();
         for (slot, (strong, weak)) in changed {
-            if let Some(source) = source(slot) {
+            if let Some((_, source)) = source(slot, false) {
                 vibrate(&source, strong, weak);
             }
         }
@@ -533,20 +718,30 @@ pub fn request(
     };
     let ino = || Ok::<_, std::io::Error>(u64::from(word(0)?) | u64::from(word(1)?) << 32);
     Ok(match code {
-        super::PRESENT => slots()
-            .iter()
-            .enumerate()
-            .filter(|s| s.1.is_some())
-            .fold(0u32, |mask, s| mask | 1 << s.0)
-            .to_le_bytes()
-            .to_vec(),
-        super::DESC => source(word(0)?).ok_or_else(bad)?.desc().bytes(),
+        super::PRESENT => {
+            let slots = slots();
+            let mask = (0..)
+                .zip(&slots)
+                .fold(0u32, |mask, (n, t)| mask | u32::from(t.is_some()) << n);
+            let mut out = mask.to_le_bytes().to_vec();
+            out.extend(
+                slots
+                    .iter()
+                    .map(|t| t.as_ref().and_then(|t| t.js).unwrap_or(0xff)),
+            );
+            out
+        }
+        super::DESC => {
+            let (_, source) = source(word(0)?, word(1)? != 0).ok_or_else(bad)?;
+            source.desc().bytes()
+        }
         super::OPEN => {
-            let slot = word(0)?;
+            let joydev = word(3)? != 0;
+            let (slot, source) = source(word(0)?, joydev).ok_or_else(bad)?;
             let ino = u64::from(word(1)?) | u64::from(word(2)?) << 32;
-            let source = source(slot).ok_or_else(bad)?;
             let desc = source.desc();
-            let joy = (word(3)? != 0).then(|| Joystick::new(&desc));
+            let joy = joydev.then(|| Joystick::new(&desc));
+            let seen = source.count();
             let now = source.state(&desc).ok_or_else(bad)?;
             let (mut ours, theirs) = {
                 let (read_end, write_end) = crate::hostfs::pipe()?;
@@ -590,12 +785,34 @@ pub fn request(
                     clock: 0,
                     pipe: ours,
                     last,
+                    seen,
                 });
             (theirs as usize as u64).to_le_bytes().to_vec()
         }
         super::STATE => {
-            let source = source(word(0)?).ok_or_else(bad)?;
+            let (_, source) = source(word(0)?, word(1)? != 0).ok_or_else(bad)?;
             source.state(&source.desc()).ok_or_else(bad)?.bytes()
+        }
+        super::SYSFS => {
+            let mut out = Vec::new();
+            for (_, _, f) in sysfs_files() {
+                let mode: &str = if f.writable { "w" } else { "r" };
+                for field in [f.path.as_str(), &f.text, mode] {
+                    out.extend(field.as_bytes());
+                    out.push(0);
+                }
+            }
+            out
+        }
+        super::SET => {
+            let mut fields = data.splitn(2, |&b| b == 0);
+            let path = std::str::from_utf8(fields.next().unwrap_or_default());
+            let value = std::str::from_utf8(fields.next().unwrap_or_default());
+            let done = match (path, value) {
+                (Ok(path), Ok(value)) => set_led(path, value),
+                _ => Err(-EINVAL),
+            };
+            (done.err().unwrap_or(0) as i32).to_le_bytes().to_vec()
         }
         super::CLOCK => {
             let (ino, clock) = (ino()?, word(2)?);

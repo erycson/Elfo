@@ -1,6 +1,7 @@
 // Reads a game controller through evdev. With ELFO_GAMEPAD_TEST the controller is made up:
 // A held, the left stick at x=1000, and the right trigger following the strong motor. It is
-// plugged and unplugged by writing the mask of the controllers to /pad/mask.
+// plugged and unplugged by writing the mask of the controllers to /pad/mask. "sony" reads the
+// made-up DualSense: its motion sensors, touchpad, LEDs and battery.
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -194,7 +195,114 @@ static void stick(void) {
     printf("js %d %d %d %d\n", count, buttons, first, x);
 }
 
+static void list(const char *path) {
+    struct dirent **entries;
+    int n = scandir(path, &entries, NULL, alphasort);
+    printf("%s:", path);
+    for (int i = 0; i < n; i++)
+        if (entries[i]->d_name[0] != '.') printf(" %s", entries[i]->d_name);
+    puts("");
+}
+
+static void show(const char *path) {
+    char text[128] = {0};
+    int fd = open(path, O_RDONLY);
+    if (fd < 0 || read(fd, text, sizeof text - 1) < 0) {
+        printf("%s: error %d\n", path, errno);
+    } else {
+        text[strcspn(text, "\n")] = 0;
+        printf("%s\n", text);
+    }
+    close(fd);
+}
+
+static void store(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_TRUNC);
+    if (fd < 0) {
+        printf("write %d\n", errno);
+        return;
+    }
+    int n = write(fd, text, strlen(text));
+    printf("write %d\n", n < 0 ? -errno : n == (int)strlen(text));
+    close(fd);
+}
+
+// The timestamp of the next report of a motion sensor.
+static int stamp(int fd) {
+    int value = -1;
+    struct input_event e;
+    while (read(fd, &e, sizeof e) == sizeof e && e.type != EV_SYN)
+        if (e.type == EV_MSC && e.code == MSC_TIMESTAMP) value = e.value;
+    return value;
+}
+
+// The made-up DualSense, through its three devices and its files.
+static void sony(void) {
+    list("/dev/input");
+    for (int i = 0; i < 3; i++) {
+        char path[32], name[64] = {0}, uniq[32] = {0};
+        unsigned char props[4] = {0};
+        struct input_id id;
+        sprintf(path, "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY);
+        ioctl(fd, EVIOCGNAME(sizeof name), name);
+        ioctl(fd, EVIOCGUNIQ(sizeof uniq), uniq);
+        ioctl(fd, EVIOCGPROP(sizeof props), props);
+        ioctl(fd, EVIOCGID, &id);
+        printf("[%s] %s %x %04x\n", name, uniq, props[0], id.version);
+        close(fd);
+    }
+
+    int motion = open("/dev/input/event1", O_RDONLY);
+    unsigned char msc[1] = {0};
+    ioctl(motion, EVIOCGBIT(EV_MSC, sizeof msc), msc);
+    struct input_absinfo y, rx;
+    int first = stamp(motion), second = stamp(motion);
+    ioctl(motion, EVIOCGABS(ABS_Y), &y);
+    ioctl(motion, EVIOCGABS(ABS_RX), &rx);
+    printf("motion %d %d %d %d %d %d\n", BIT(msc, MSC_TIMESTAMP), second - first, y.value,
+           y.resolution, rx.value, rx.resolution);
+    close(motion);
+
+    int pad = open("/dev/input/event2", O_RDONLY);
+    struct input_absinfo x;
+    ioctl(pad, EVIOCGABS(ABS_MT_POSITION_X), &x);
+    printf("surface %d\n", x.maximum);
+    plug("96");
+    report(pad);
+    struct {
+        unsigned code;
+        int values[2];
+    } slots = {ABS_MT_TRACKING_ID, {7, 7}};
+    ioctl(pad, EVIOCGMTSLOTS(sizeof slots), &slots);
+    printf("slots %d %d\n", slots.values[0], slots.values[1]);
+    plug("32");
+    report(pad);
+    close(pad);
+
+    list("/sys/class/leds");
+    list("/sys/class/power_supply");
+    const char *battery = "/sys/class/power_supply/ps-controller-battery-aa:bb:cc:dd:ee:ff";
+    char path[160];
+    sprintf(path, "%s/capacity", battery);
+    show(path);
+    sprintf(path, "%s/status", battery);
+    show(path);
+    show("/sys/class/input/event1/device/properties");
+    show("/sys/class/input/input0/capabilities/key");
+    show("/sys/class/leds/input0:white:player-3/brightness");
+    show("/sys/class/leds/input0:rgb:indicator/multi_index");
+    store("/sys/class/leds/input0:rgb:indicator/multi_intensity", "10 20 30\n");
+    show("/sys/class/leds/input0:rgb:indicator/multi_intensity");
+    store("/sys/class/leds/input0:white:player-1/brightness", "1\n");
+    show("/sys/class/leds/input0:white:player-1/brightness");
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "sony")) {
+        sony();
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "stick")) {
         stick();
         return 0;
