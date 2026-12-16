@@ -64,9 +64,9 @@ x86-64 Linux 程序通过 `syscall` 指令（字节 `0F 05`）调用内核。Win
 
 ### 线程局部存储
 
-Linux 程序通过 `fs` 段访问线程局部数据。借助 FSGSBASE 指令（2012 年以来的 x86-64 处理器，Windows 10 及更高版本启用），每个 guest 线程直接把自己的基址装入 FS 寄存器，这些访问无需任何改动即可运行。Windows 在切换线程时会把该寄存器清零：下一次访问会出错（地址 0 附近没有任何映射），VEH 恢复基址并重新执行该指令。
+Linux 程序通过 `fs` 段访问线程局部数据。借助 FSGSBASE 指令（2012 年以来的 x86-64 处理器，Windows 10 及更高版本启用），每个 guest 线程直接把自己的基址装入 FS 寄存器，这些访问无需任何改动即可运行。Windows 在切换线程时会把该寄存器清零：下一次访问会出错（地址 0 附近没有任何映射），VEH 恢复基址并重新执行该指令。Windows 把这个异常写在当前使用的栈上，而 guest 的栈可能只有几 KB（Go 的 goroutine），因此凡是容得下一条跳转的访问，仍会被重写为从线程的 TEB 读取基址，这样不会出错。
 
-如果没有这些指令，或设置了 `ELFO_NO_FSGSBASE`，则把 `fs:[disp]`、`fs:[reg+disp]` 这类访问重写为从线程的 TEB（ArbitraryUserPointer 字段）读取基址。当指令短于跳转所需的 5 字节时，其后的简单指令一并放入 stub。其余情况（中间有分支、栈指令）保持为 `int3`，由 VEH 模拟（`fsemu.rs`，整数 ALU 运算在 `alu.rs` 中）。
+基址保存在 TEB 的 ArbitraryUserPointer 字段中。如果没有这些指令，或设置了 `ELFO_NO_FSGSBASE`，则每次访问都必须使用它：`fs:[disp]`、`fs:[reg+disp]` 以同样的方式重写。当指令短于跳转所需的 5 字节时，其后的简单指令一并放入 stub。其余情况（中间有分支、栈指令）保持为 `int3`，由 VEH 模拟（`fsemu.rs`，整数 ALU 运算在 `alu.rs` 中）。
 
 ## 内存模型
 

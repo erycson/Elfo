@@ -58,7 +58,7 @@ impl Store {
         let loader = std::env::current_exe().ok()?.metadata().ok()?;
         let meta = image.metadata().ok()?;
         let identity = [
-            loader.len(),
+            loader.len() << 1 | u64::from(crate::fsemu::native()),
             loader.last_write_time(),
             meta.len(),
             meta.last_write_time(),

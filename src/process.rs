@@ -118,6 +118,18 @@ pub fn teb_stack_guest() -> u32 {
     *SLOT.get_or_init(teb_slot)
 }
 
+/// The value of [`teb_stack_host`] in this thread.
+pub fn host_rsp() -> u64 {
+    let off = u64::from(teb_stack_host());
+    let v: u64;
+    // SAFETY: the TLS slot belongs to the loader.
+    unsafe {
+        std::arch::asm!("mov {v}, qword ptr gs:[{o}]", o = in(reg) off, v = out(reg) v,
+            options(nostack, readonly, preserves_flags));
+    }
+    v
+}
+
 /// Records the guest's rsp for a syscall that arrived by exception.
 pub fn keep_guest_rsp(rsp: u64) {
     let off = u64::from(teb_stack_guest());

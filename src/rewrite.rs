@@ -229,12 +229,24 @@ fn disassemble(code: &[u8], ip0: u64) -> Scan {
             continue;
         }
         if ins.code() == Code::Syscall {
-            match window(&recent, recent.len() - 1, &targets, code, ip0).filter(|t| t.ip >= claimed)
-            {
+            let mut found = window(&recent, recent.len() - 1, &targets, code, ip0);
+            if !emulates_fs() {
+                // The syscall comes first: an fs: access left alone still works.
+                while let Some(begin) = found.as_ref().map(|t| t.ip)
+                    && out
+                        .tramps
+                        .last()
+                        .is_some_and(|t| t.ret > begin && t.sys.code() != Code::Syscall)
+                {
+                    out.tramps.pop();
+                    claimed = out.tramps.last().map_or(0, |t| t.ret);
+                }
+            }
+            match found.take().filter(|t| t.ip >= claimed) {
                 Some(t) => out.tramps.push(t),
                 None => out.traps.push(ins),
             }
-        } else if ins.segment_prefix() == Register::FS && emulates_fs() {
+        } else if ins.segment_prefix() == Register::FS {
             let found = fs_tramp(&ins, &[], &targets, code, ip0).or_else(|| {
                 let before = preceding(&recent, claimed)?;
                 fs_tramp(&ins, before, &targets, code, ip0)
@@ -244,14 +256,18 @@ fn disassemble(code: &[u8], ip0: u64) -> Scan {
                     claimed = t.ret;
                     out.tramps.push(t);
                 }
-                None => out.traps.push(ins),
+                None if emulates_fs() => out.traps.push(ins),
+                None => {}
             }
         }
     }
     out
 }
 
-/// Do `fs:` accesses need rewriting? Not when the FS register holds the guest's base.
+/// Is every `fs:` access rewritten or emulated? Not when the FS register can hold the guest's
+/// base. Those with room for a `jmp` are rewritten either way: Windows zeroes the register at a
+/// thread switch, and it would write the fault it takes then on the guest's stack, which can be a
+/// few KB (Go).
 fn emulates_fs() -> bool {
     cfg!(test) || !fsemu::native()
 }
@@ -378,12 +394,24 @@ fn fs_tramp(
     if lands_in(targets, begin + 1, ret - 1) {
         return None;
     }
-    let s = *SCRATCH.iter().find(|&&r| used & bit(r) == 0)?;
+    // A load into a register the address does not use takes the base in it: nothing on the stack.
+    let into = (ins.mnemonic() == Mnemonic::Mov && ins.op0_kind() == OpKind::Register)
+        .then(|| ins.op0_register())
+        .filter(|r| r.is_gpr32() || r.is_gpr64())
+        .map(Register::full_register)
+        .filter(|&d| d != base.full_register() && d != index.full_register())
+        .filter(|_| base == Register::None || index == Register::None);
+    let s = match into {
+        Some(d) => d,
+        None => *SCRATCH.iter().find(|&&r| used & bit(r) == 0)?,
+    };
 
     let mut access = *ins;
     access.set_segment_prefix(Register::None);
     let mut enc = Encoder::new(64);
-    if base != Register::None && index != Register::None {
+    if into.is_some() && index != Register::None {
+        access.set_memory_base(s);
+    } else if base != Register::None && index != Register::None {
         // Three registers do not fit in one address: add the base first (lea keeps the flags).
         let sum = MemoryOperand::with_base_index(s, base);
         let lea = Instruction::with2(Code::Lea_r64_m, s, sum).ok()?;
@@ -416,12 +444,17 @@ fn fs_tramp(
             });
         }
     }
-    body.extend_from_slice(&LEA_RED_ZONE_LOW);
-    push_pop(&mut body, s, false);
-    body.extend_from_slice(&load_base_fs(s));
-    body.extend_from_slice(&redone);
-    push_pop(&mut body, s, true);
-    body.extend_from_slice(&LEA_RED_ZONE_TOP);
+    if into.is_some() {
+        body.extend_from_slice(&load_base_fs(s));
+        body.extend_from_slice(&redone);
+    } else {
+        body.extend_from_slice(&LEA_RED_ZONE_LOW);
+        push_pop(&mut body, s, false);
+        body.extend_from_slice(&load_base_fs(s));
+        body.extend_from_slice(&redone);
+        push_pop(&mut body, s, true);
+        body.extend_from_slice(&LEA_RED_ZONE_TOP);
+    }
     body.extend_from_slice(&code[(ins.next_ip() - ip0) as usize..(ret - ip0) as usize]);
     Some(Tramp {
         ip: begin,
@@ -485,7 +518,23 @@ fn load_base_fs(r: Register) -> [u8; 9] {
 
 /// Syscall stub body: the copy of the window, then the call to `sys::fast` in the Win64 ABI.
 /// Where, after the relocated instructions, the thread clone's int3 sits.
-const CLONE_INT3: usize = 25;
+const CLONE_INT3: usize = 25 + TO_HOST.len();
+
+/// Length of [`to_host_stack`].
+const TO_HOST: [u8; 23] = [0; 23];
+
+/// `mov gs:[guest], rsp; mov rcx, gs:[host]; jrcxz +3; mov rsp, rcx`, before an int3 of a stub:
+/// Windows writes the exception record on the stack in use, and a guest stack can be a few KB
+/// (Go). rcx is destroyed by a Linux system call anyway.
+fn to_host_stack() -> [u8; TO_HOST.len()] {
+    let mut c = [
+        0x65, 0x48, 0x89, 0x24, 0x25, 0, 0, 0, 0, 0x65, 0x48, 0x8B, 0x0C, 0x25, 0, 0, 0, 0, 0xE3,
+        3, 0x48, 0x89, 0xCC,
+    ];
+    c[5..9].copy_from_slice(&process::teb_stack_guest().to_le_bytes());
+    c[14..18].copy_from_slice(&process::teb_stack_host().to_le_bytes());
+    c
+}
 
 fn body_sys(reloc: &[u8]) -> Vec<u8> {
     let fast = crate::simd::entry() as u64;
@@ -527,10 +576,12 @@ fn body_sys(reloc: &[u8]) -> Vec<u8> {
     ]);
     c.extend_from_slice(&LEA_RED_ZONE_TOP);
     c.extend(stack_swap());
-    // Signal to deliver: `mov rcx, gs:[slot]; jrcxz +1; int3`.
+    // Signal to deliver: `mov rcx, gs:[slot]; jrcxz +24; <to the host stack>; int3`.
     c.extend_from_slice(&[0x65, 0x48, 0x8B, 0x0C, 0x25]);
     c.extend_from_slice(&delivery::teb_delivery().to_le_bytes());
-    c.extend_from_slice(&[0xE3, 1, INT3]);
+    c.extend_from_slice(&[0xE3, TO_HOST.len() as u8 + 1]);
+    c.extend_from_slice(&to_host_stack());
+    c.push(INT3);
 
     // clone(CLONE_THREAD), rt_sigreturn and sigaltstack need registers that only int3
     // provides: `cmp eax, 15; je int3; cmp eax, 131; je int3; cmp eax, 56; jne;
@@ -538,8 +589,10 @@ fn body_sys(reloc: &[u8]) -> Vec<u8> {
     let rest = c.split_off(reloc.len());
     c.extend_from_slice(&[0x83, 0xF8, 15, 0x74, 20]);
     c.extend_from_slice(&[0x3D, 131, 0, 0, 0, 0x74, 13]);
-    c.extend_from_slice(&[0x83, 0xF8, 56, 0x75, 15]);
-    c.extend_from_slice(&[0xF7, 0xC7, 0x00, 0x00, 0x01, 0x00, 0x74, 7]);
+    let skip = TO_HOST.len() as u8;
+    c.extend_from_slice(&[0x83, 0xF8, 56, 0x75, 15 + skip]);
+    c.extend_from_slice(&[0xF7, 0xC7, 0x00, 0x00, 0x01, 0x00, 0x74, 7 + skip]);
+    c.extend_from_slice(&to_host_stack());
     c.extend_from_slice(&[INT3, NOP, 0xE9]);
     c.extend_from_slice(&(rest.len() as u32).to_le_bytes());
     c.extend(rest);
@@ -619,11 +672,11 @@ pub fn rewrite_from(addr: u64, len: usize, origin: Option<Origin>) -> (Vec<Instr
             }
             // No room near the code: those points go back to using int3.
             None => {
-                traps.extend(tramps.iter().map(|t| t.sys));
+                traps.extend(tramps.iter().map(|t| t.sys).filter(needs_trap));
             }
         }
     } else {
-        traps.extend(tramps.iter().map(|t| t.sys));
+        traps.extend(tramps.iter().map(|t| t.sys).filter(needs_trap));
     }
     for ins in &traps {
         trap_in_place(ins.ip(), ins.len());
@@ -640,7 +693,7 @@ pub fn points(addr: u64, len: usize, until: u64) -> Vec<(Instruction, Vec<u8>)> 
     let Scan { traps, tramps } = scan(&code, addr);
     traps
         .into_iter()
-        .chain(tramps.into_iter().map(|t| t.sys))
+        .chain(tramps.into_iter().map(|t| t.sys).filter(needs_trap))
         .filter(|i| i.ip() < until)
         .map(|i| {
             let a = (i.ip() - addr) as usize;
@@ -648,6 +701,11 @@ pub fn points(addr: u64, len: usize, until: u64) -> Vec<(Instruction, Vec<u8>)> 
             (i, code[a..a + i.len()].to_vec())
         })
         .collect()
+}
+
+/// Must this instruction trap where it has no trampoline?
+fn needs_trap(ins: &Instruction) -> bool {
+    ins.code() == Code::Syscall || emulates_fs()
 }
 
 fn trap_in_place(ip: u64, len: usize) {
@@ -824,8 +882,10 @@ mod tests {
         assert!(s.traps.is_empty());
         let t = &s.tramps[0];
         assert_eq!((t.ip, t.ret), (0x3000, 0x3007));
-        // mov rax, [r11+rbx] in the stub, and the test copied at the end
-        assert!(t.body.windows(4).any(|w| w == [0x49, 0x8B, 0x04, 0x1B]));
+        // The load takes the base in its own register (mov rax, [rax+rbx]): nothing is pushed on
+        // the guest stack. The test is copied at the end.
+        assert!(t.body.windows(4).any(|w| w == [0x48, 0x8B, 0x04, 0x18]));
+        assert!(!t.body.starts_with(&LEA_RED_ZONE_LOW));
         assert!(t.body.ends_with(&[0x48, 0x85, 0xD2]));
         // The same bytes again come from the cache, with the same stub.
         let again = scan(&code, 0x3000);
@@ -833,6 +893,15 @@ mod tests {
             (again.tramps[0].ret, &again.tramps[0].body),
             (t.ret, &t.body)
         );
+    }
+
+    #[test]
+    fn fs_access_that_is_not_a_load_saves_a_scratch_register() {
+        // cmp rax, fs:[0x28] ; ret
+        let code = [0x64, 0x48, 0x3B, 0x04, 0x25, 0x28, 0, 0, 0, 0xC3];
+        let s = scan(&code, 0x3000);
+        assert!(s.traps.is_empty());
+        assert!(s.tramps[0].body.starts_with(&LEA_RED_ZONE_LOW));
     }
 
     #[test]

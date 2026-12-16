@@ -66,9 +66,9 @@ Lo que el desensamblado encuentra en el código mapeado de una imagen del reposi
 
 ### Almacenamiento local de hilo
 
-Los programas de Linux acceden a los datos locales de hilo mediante el segmento `fs`. Con las instrucciones FSGSBASE (procesadores x86-64 desde 2012, habilitadas por Windows 10 en adelante), cada hilo del invitado carga su propia base en el registro FS y los accesos se ejecutan sin cambios. Windows pone el registro a cero al cambiar de hilo: el siguiente acceso falla, porque no hay nada mapeado cerca de la dirección 0, y el VEH restaura la base y repite la instrucción.
+Los programas de Linux acceden a los datos locales de hilo mediante el segmento `fs`. Con las instrucciones FSGSBASE (procesadores x86-64 desde 2012, habilitadas por Windows 10 en adelante), cada hilo del invitado carga su propia base en el registro FS y los accesos se ejecutan sin cambios. Windows pone el registro a cero al cambiar de hilo: el siguiente acceso falla, porque no hay nada mapeado cerca de la dirección 0, y el VEH restaura la base y repite la instrucción. Windows escribe ese fallo en la pila en uso, y una pila del invitado puede tener solo unos pocos KB (goroutines de Go); por eso los accesos que admiten un salto se reescriben de todos modos para leer la base desde el TEB del hilo, lo que no puede fallar.
 
-Sin esas instrucciones, o con `ELFO_NO_FSGSBASE` definida, los accesos como `fs:[disp]` o `fs:[reg+disp]` se reescriben para leer la base desde el TEB del hilo (el campo ArbitraryUserPointer). Cuando la instrucción es más corta que los 5 bytes del salto, las instrucciones simples siguientes van también al stub. Lo que queda (un salto en medio, instrucciones de pila) se deja como `int3` y el VEH lo emula (`fsemu.rs`, con operaciones ALU enteras en `alu.rs`).
+La base se guarda en el campo ArbitraryUserPointer del TEB. Sin esas instrucciones, o con `ELFO_NO_FSGSBASE` definida, todo acceso debe usarlo: `fs:[disp]` y `fs:[reg+disp]` se reescriben del mismo modo. Cuando la instrucción es más corta que los 5 bytes del salto, las instrucciones simples siguientes van también al stub. Lo que queda (un salto en medio, instrucciones de pila) se deja como `int3` y el VEH lo emula (`fsemu.rs`, con operaciones ALU enteras en `alu.rs`).
 
 ## Modelo de memoria
 

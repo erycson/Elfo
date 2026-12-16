@@ -66,9 +66,9 @@ What the disassembly found in code mapped from an image of the local store is ke
 
 ### Thread-local storage
 
-Linux programs address thread-local data through the `fs` segment. With the FSGSBASE instructions (x86-64 processors since 2012, enabled by Windows 10 and later), each guest thread loads its base into the FS register itself and the accesses run untouched. Windows zeroes the register when it switches threads: the next access faults, because nothing is mapped near address 0, and the VEH puts the base back and repeats the instruction.
+Linux programs address thread-local data through the `fs` segment. With the FSGSBASE instructions (x86-64 processors since 2012, enabled by Windows 10 and later), each guest thread loads its base into the FS register itself and the accesses run untouched. Windows zeroes the register when it switches threads: the next access faults, because nothing is mapped near address 0, and the VEH puts the base back and repeats the instruction. Windows writes that fault on the stack in use, and a guest stack can be only a few KB (Go goroutines), so the accesses that have room for a jump are rewritten anyway to read the base from the thread's TEB, which cannot fault.
 
-Without those instructions, or with `ELFO_NO_FSGSBASE` set, accesses such as `fs:[disp]` or `fs:[reg+disp]` are rewritten to read the base from the thread's TEB (the ArbitraryUserPointer field). When an instruction is shorter than the 5 bytes of the jump, the simple ones after it go into the stub too. What is left (a branch in the way, stack instructions) stays as `int3` and is emulated by the VEH (`fsemu.rs`, with integer ALU operations in `alu.rs`).
+The base is kept in the ArbitraryUserPointer field of the TEB. Without those instructions, or with `ELFO_NO_FSGSBASE` set, every access must use it: `fs:[disp]` and `fs:[reg+disp]` are rewritten the same way. When an instruction is shorter than the 5 bytes of the jump, the simple ones after it go into the stub too. What is left (a branch in the way, stack instructions) stays as `int3` and is emulated by the VEH (`fsemu.rs`, with integer ALU operations in `alu.rs`).
 
 ## Memory model
 

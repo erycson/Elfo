@@ -30,7 +30,16 @@ const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 const CONTEXT_FULL: u32 = 0x0010_000B;
-const TRAP_FLAG: u32 = 0x100;
+std::arch::global_asm!(".globl elfo_hijack", "elfo_hijack:", "int3", "ud2");
+
+unsafe extern "C" {
+    fn elfo_hijack();
+}
+
+/// The int3 that a thread moved by `poke` raises.
+pub fn hijack_address() -> u64 {
+    elfo_hijack as *const () as u64
+}
 
 /// CONTEXT must be 16-byte aligned (XMM); the windows-sys type does not guarantee it.
 #[repr(C, align(16))]
@@ -53,8 +62,11 @@ pub struct Line {
     handle: AtomicUsize,
     /// Copy of the signal mask, for whoever sends a signal.
     mask: AtomicU64,
-    /// Was diverted in the middle of guest code to receive a signal.
-    interrupted: AtomicBool,
+    /// Where guest code was when `poke` moved the thread to `hijack` (rip 0 = not moved).
+    hijacked_rip: AtomicU64,
+    hijacked_rsp: AtomicU64,
+    /// Top of the thread's Windows stack, below which nothing is alive while in guest code.
+    host: AtomicU64,
     /// Inside the loader, possibly holding locks.
     inside: AtomicBool,
     /// In a blocking wait, outside the gate.
@@ -70,7 +82,9 @@ impl Line {
             event: AtomicUsize::new(0),
             handle: AtomicUsize::new(0),
             mask: AtomicU64::new(0),
-            interrupted: AtomicBool::new(false),
+            hijacked_rip: AtomicU64::new(0),
+            hijacked_rsp: AtomicU64::new(0),
+            host: AtomicU64::new(0),
             inside: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
         }
@@ -141,7 +155,8 @@ fn occupy(i: usize, leader: bool) {
     l.vtid
         .store(if leader { 0 } else { tree::new_id() }, SeqCst);
     l.mask.store(0, SeqCst);
-    l.interrupted.store(false, SeqCst);
+    l.hijacked_rip.store(0, SeqCst);
+    l.host.store(host_top(RSP_HOST.get()), SeqCst);
     l.inside.store(false, SeqCst);
     l.waiting.store(false, SeqCst);
     // SAFETY: no preconditions.
@@ -269,7 +284,8 @@ pub fn in_module(address: u64) -> bool {
 }
 
 /// Makes thread `i` notice a signal: wakes the wait, cancels the blocking I/O or, if it is only in
-/// guest code, stops it at the next instruction (trap flag).
+/// guest code, moves it to an int3 on its Windows stack: an exception raised where it was would be
+/// written on the guest stack, which can be a few KB (Go).
 pub fn poke(i: usize) {
     wake(i);
     let l = &LINES[i];
@@ -295,11 +311,19 @@ pub fn poke(i: usize) {
             }
             let mut r: Records = std::mem::zeroed();
             r.0.ContextFlags = CONTEXT_FULL;
-            let ready =
-                GetThreadContext(h, &mut r.0) != 0 && !l.inside.load(SeqCst) && !in_module(r.0.Rip);
+            let ready = GetThreadContext(h, &mut r.0) != 0
+                && !l.inside.load(SeqCst)
+                && !in_module(r.0.Rip)
+                // Halfway through a trampoline the guest state is incomplete: try again.
+                && !crate::rewrite::em_stub(r.0.Rip);
             if ready {
-                l.interrupted.store(true, SeqCst);
-                r.0.EFlags |= TRAP_FLAG;
+                l.hijacked_rsp.store(r.0.Rsp, SeqCst);
+                l.hijacked_rip.store(r.0.Rip, SeqCst);
+                let host = l.host.load(SeqCst);
+                if host != 0 {
+                    r.0.Rsp = host;
+                }
+                r.0.Rip = hijack_address();
                 SetThreadContext(h, &r.0);
             }
             ResumeThread(h);
@@ -311,21 +335,11 @@ pub fn poke(i: usize) {
     }
 }
 
-/// Was the single-step exception requested by `poke`?
-pub fn take_interruption() -> bool {
-    my().is_some_and(|l| l.interrupted.swap(false, SeqCst))
-}
-
-/// Like `take_interruption`, without consuming.
-pub fn interrupted() -> bool {
-    my().is_some_and(|l| l.interrupted.load(SeqCst))
-}
-
-/// The single step has not yet reached guest code: the next one is also from `poke`.
-pub fn new_interrupt() {
-    if let Some(l) = my() {
-        l.interrupted.store(true, SeqCst);
-    }
+/// Where the guest was before `poke` moved this thread.
+pub fn take_hijack() -> Option<(u64, u64)> {
+    let l = my()?;
+    let rip = l.hijacked_rip.swap(0, SeqCst);
+    (rip != 0).then(|| (rip, l.hijacked_rsp.load(SeqCst)))
 }
 
 /// One step of a wait on the gate: spins a little, then sleeps. Under a CPU limit, spinning
@@ -525,12 +539,19 @@ pub fn in_child() {
 
 // Creation and end ---------------------------------------------------------------
 
+/// Below anything alive at `rsp`, and aligned: the trampolines and the VEH run from it.
+fn host_top(rsp: u64) -> u64 {
+    if rsp == 0 { 0 } else { (rsp & !15) - 64 }
+}
+
 pub fn keep_rsp(rsp: u64) {
     if RSP_HOST.get() == 0 {
         RSP_HOST.set(rsp);
         let off = u64::from(process::teb_stack_host());
-        // Below anything alive here, and aligned: the trampolines and the VEH run from it.
-        let top = (rsp & !15) - 64;
+        let top = host_top(rsp);
+        if let Some(l) = my() {
+            l.host.store(top, SeqCst);
+        }
         // SAFETY: the TLS slot belongs to the loader.
         unsafe {
             std::arch::asm!("mov qword ptr gs:[{o}], {v}", o = in(reg) off, v = in(reg) top,

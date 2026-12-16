@@ -160,23 +160,18 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
         };
         return fail(ctx, signal, code, addr);
     }
-    if code == EXCEPTION_SINGLE_STEP && crate::mm::step_rwx() && !threads::interrupted() {
+    if code == EXCEPTION_SINGLE_STEP && crate::mm::step_rwx() {
         ctx.EFlags &= !0x100;
         return CONTINUE_EXECUTION;
     }
-    if code == EXCEPTION_SINGLE_STEP && threads::take_interruption() {
-        ctx.EFlags &= !0x100;
-        if threads::in_module(ctx.Rip) {
-            // Already in loader code (a trampoline called): the return checks the mark.
-            delivery::mark(true);
-        } else if crate::rewrite::em_stub(ctx.Rip) {
-            // In the middle of a trampoline: step one more instruction.
-            ctx.EFlags |= 0x100;
-            threads::new_interrupt();
-        } else {
-            let _d = threads::enter();
-            delivery::divert(ctx, None);
-        }
+    // A thread that `poke` moved off its guest code to receive a signal.
+    if code == EXCEPTION_BREAKPOINT
+        && ctx.Rip == threads::hijack_address()
+        && let Some((rip, rsp)) = threads::take_hijack()
+    {
+        (ctx.Rip, ctx.Rsp) = (rip, rsp);
+        let _d = threads::enter();
+        delivery::divert(ctx, None);
         return CONTINUE_EXECUTION;
     }
     let rip = ctx.Rip;
@@ -229,12 +224,6 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
             }
         );
     }
-    // Single-step still pending on a syscall: the flag must not pass to a fork's child nor
-    // to the emulation. The signal is left for the return.
-    if site.code() == Code::Syscall && ctx.EFlags & 0x100 != 0 && threads::take_interruption() {
-        ctx.EFlags &= !0x100;
-        delivery::mark(true);
-    }
     if let Err(e) = trap(ctx, &site) {
         eprintln!("[loader] {e} (at 0x{:x})", site.ip());
         std::process::exit(134);
@@ -259,6 +248,8 @@ fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
     if ins.code() == Code::Jmp_rel32_64 {
         // The delivery point after a trampoline; the destination is where the syscall restarts.
         let restart = (signals::nr_interrupted(), ins.near_branch64());
+        // The stub raised the int3 on the host stack.
+        ctx.Rsp = crate::process::guest_rsp();
         ctx.Rip += 1;
         if delivery::take_mark() {
             let _d = threads::enter();
@@ -267,6 +258,10 @@ fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
         return Ok(());
     }
     if ins.code() == Code::Syscall {
+        // An int3 of a stub was raised on the host stack.
+        if ctx.Rsp == crate::process::host_rsp() {
+            ctx.Rsp = crate::process::guest_rsp();
+        }
         const SYS_SIGALTSTACK: u64 = 131;
         let nr = ctx.Rax;
         if nr == SYS_RT_SIGRETURN {

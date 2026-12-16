@@ -66,9 +66,9 @@ O que a desmontagem encontra no código mapeado de uma imagem do repositório lo
 
 ### Armazenamento local de thread
 
-Programas Linux endereçam dados locais de thread por meio do segmento `fs`. Com as instruções FSGSBASE (processadores x86-64 desde 2012, habilitadas pelo Windows 10 em diante), cada thread do convidado carrega a própria base no registrador FS e os acessos rodam intocados. O Windows zera o registrador ao trocar de thread: o próximo acesso falha, porque nada está mapeado perto do endereço 0, e o VEH repõe a base e repete a instrução.
+Programas Linux endereçam dados locais de thread por meio do segmento `fs`. Com as instruções FSGSBASE (processadores x86-64 desde 2012, habilitadas pelo Windows 10 em diante), cada thread do convidado carrega a própria base no registrador FS e os acessos rodam intocados. O Windows zera o registrador ao trocar de thread: o próximo acesso falha, porque nada está mapeado perto do endereço 0, e o VEH repõe a base e repete a instrução. O Windows grava essa falha na pilha em uso, e uma pilha do convidado pode ter poucos KB (goroutines do Go); por isso os acessos que comportam um salto são reescritos de qualquer forma para ler a base no TEB da thread, o que não falha.
 
-Sem essas instruções, ou com `ELFO_NO_FSGSBASE` definida, acessos como `fs:[disp]` ou `fs:[reg+disp]` são reescritos para ler a base no TEB da thread (o campo ArbitraryUserPointer). Quando a instrução é menor que os 5 bytes do salto, as instruções simples seguintes vão junto para o stub. O que sobra (um desvio no meio, instruções de pilha) permanece como `int3` e é emulado pelo VEH (`fsemu.rs`, com operações aritméticas inteiras em `alu.rs`).
+A base fica no campo ArbitraryUserPointer do TEB. Sem essas instruções, ou com `ELFO_NO_FSGSBASE` definida, todo acesso precisa usá-lo: `fs:[disp]` e `fs:[reg+disp]` são reescritos da mesma forma. Quando a instrução é menor que os 5 bytes do salto, as instruções simples seguintes vão junto para o stub. O que sobra (um desvio no meio, instruções de pilha) permanece como `int3` e é emulado pelo VEH (`fsemu.rs`, com operações aritméticas inteiras em `alu.rs`).
 
 ## Modelo de memória
 
