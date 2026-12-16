@@ -104,10 +104,11 @@ elfo run --gui minha-imagem meu-programa
 
 - Cada janela do programa, e cada popup, é uma janela do Windows, com a barra de título do Windows. Mouse, roda, teclado (com o layout do Windows, inclusive AltGr), redimensionar (dentro dos tamanhos mínimo e máximo que o programa pede), maximizar e fechar funcionam, assim como o cursor de mouse do próprio programa.
 - O texto e as imagens copiados em um programa vão para a área de transferência do Windows (imagens como `image/png`), e o que for copiado no Windows pode ser colado no programa. Como no Linux, um programa só lê ou escreve a área de transferência enquanto uma de suas janelas está com o teclado.
+- Arquivos, pastas e texto arrastados do Windows podem ser soltos em um programa. Os arquivos são copiados para o contêiner, em `/tmp/.elfo-drop`, e o programa recebe os endereços `file://` deles.
 - O compositor roda dentro do sandbox; só os pixels prontos chegam ao processo dono das janelas, por memória compartilhada. Precisa do sandbox (com `ELFO_SANDBOX=0` não há janelas).
 - Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (ponteiro e teclado), `wl_output`, `wl_data_device_manager` (área de transferência), `xdg_wm_base`, `xdg-decoration`.
 - X11: o protocolo principal (janelas, desenho, pixmaps, eventos, seleções), as extensões XKEYBOARD, XInput2 (com rolagem suave), MIT-SHM, RENDER e BIG-REQUESTS e as tarefas de um gerenciador de janelas, então nenhum outro é necessário (uma imagem pode rodar o seu, veja abaixo). As fontes do núcleo X são desenhadas com a Consolas do Windows. Programas X também têm a área de transferência do Windows.
-- Não suportado: a extensão X GLX, renderização pela GPU (o desenho é feito em software, na memória compartilhada) e arrastar e soltar.
+- Não suportado: a extensão X GLX e a renderização pela GPU (o desenho é feito em software, na memória compartilhada).
 - Testado com o terminal `foot`, o `xterm`, o `xclock` e o `xeyes` do Alpine e com os programas de teste do próprio Elfo (`fixtures/musl/wayland.c` e `x11.c`), e com programas GTK 3, GTK 4, Qt 5 (`keepassxc`, pelo X11) e Qt 6 (`qterminal`), no Wayland e no X11. Com a extensão SHAPE, janelas não retangulares mantêm o formato no Windows (o `xeyes` mostra só os olhos), e onde a janela não recebe o ponteiro o clique vai para o que está embaixo.
 
 ### Áreas de trabalho completas

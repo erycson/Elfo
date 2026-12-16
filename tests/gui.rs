@@ -15,8 +15,13 @@ fn image(program: &str) -> Option<(PathBuf, PathBuf)> {
         eprintln!("skipping: run fixtures/alpine/fetch.ps1");
         return None;
     }
+    // Each test has its own, as they run at the same time.
+    let test = std::thread::current()
+        .name()
+        .unwrap_or_default()
+        .to_string();
     let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("elfo-gui-{program}-{}", std::process::id()));
+        .join(format!("elfo-gui-{program}-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
     std::fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();
@@ -132,4 +137,60 @@ fn an_x11_program_draws_and_uses_the_clipboard() {
         assert!(text.contains(line), "{line}: {}", describe(&r));
     }
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// What is dragged from Windows reaches the programs: files are written in the container, and
+/// text goes as it is.
+#[test]
+fn files_and_text_are_dropped_on_programs() {
+    for program in ["x11", "wayland"] {
+        let Some((tmp, compose)) = image(program) else {
+            return;
+        };
+        let folder = tmp.join("from windows");
+        std::fs::create_dir_all(folder.join("d")).unwrap();
+        std::fs::write(folder.join("a b.txt"), "first file\n").unwrap();
+        std::fs::write(folder.join("d/inner"), "second file\n").unwrap();
+        let drop = |wanted: String, kind: &str| {
+            let take = match program {
+                "x11" => format!("/bin/x11 drop {kind}"),
+                _ => format!("/bin/wayland 8 drop {kind}"),
+            };
+            Command::new(env!("CARGO_BIN_EXE_elfo"))
+                .env("ELFO_GUI_HIDDEN", "1")
+                .env("ELFO_GUI_DROP", wanted)
+                .args(["run", "-f"])
+                .arg(&compose)
+                .args([
+                    "sh",
+                    "-c",
+                    &format!("{take}; busybox cat /tmp/.elfo-drop/1/*.txt /tmp/.elfo-drop/1/d/*"),
+                ])
+                .output()
+                .unwrap()
+        };
+        let files = format!(
+            "{}|{}",
+            folder.join("a b.txt").display(),
+            folder.join("d").display()
+        );
+        let r = drop(files, "text/uri-list");
+        let text = String::from_utf8_lossy(&r.stdout);
+        for line in [
+            "file:///tmp/.elfo-drop/1/a%20b.txt",
+            "file:///tmp/.elfo-drop/1/d",
+            "first file",
+            "second file",
+        ] {
+            assert!(text.contains(line), "{line}: {}", describe(&r));
+        }
+        let kind = match program {
+            "x11" => "UTF8_STRING",
+            _ => "text/plain",
+        };
+        let r = drop("text:dragged words".into(), kind);
+        let text = String::from_utf8_lossy(&r.stdout);
+        assert!(text.contains("dropped [dragged words]"), "{}", describe(&r));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

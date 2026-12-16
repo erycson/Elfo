@@ -7,6 +7,7 @@
 //! pipe. The guest's bytes are only parsed inside the sandbox. The same process is the X server
 //! (`x11`) of the programs that do not speak Wayland.
 
+mod drag;
 pub mod host;
 mod keymap;
 mod server;
@@ -26,6 +27,13 @@ pub const ACTION: u8 = 5;
 /// has the focus.
 pub const CLIPBOARD_SET: u8 = 6;
 pub const CLIPBOARD_GET: u8 = 7;
+/// A part of what was dropped: the drop, the item and the chunk of it.
+pub const DROP_GET: u8 = 14;
+/// Kinds of the items of a drop.
+pub const DROP_TEXT: u32 = 1;
+pub const DROP_DIR: u32 = 2;
+pub const DROP_FILE: u32 = 3;
+pub const DROP_CHUNK: usize = 1 << 22;
 /// The mouse cursor over a window: window, width, height, hot spot, then the pixels.
 pub const CURSOR: u8 = 8;
 /// Moves a window: window, then the screen position of its content.
@@ -90,6 +98,8 @@ pub const E_CLIPBOARD: u32 = 12;
 pub const E_MOVE: u32 = 13;
 /// The monitor of Windows has another resolution: `a`, `b` are its size.
 pub const E_SCREEN: u32 = 14;
+/// Files or text were dropped: `a`, `b` are the place in the window, `c` the drop.
+pub const E_DROP: u32 = 15;
 
 /// State bits of `E_CONFIGURE`.
 pub const MAXIMIZED: u32 = 1;

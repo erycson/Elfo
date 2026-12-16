@@ -1760,6 +1760,10 @@ impl X11 {
             self.selection_arrived(&event);
             return Ok(());
         }
+        if to == CLIP_WINDOW && code == xproto::CLIENT_MESSAGE_EVENT {
+            self.drag_answer(&event);
+            return Ok(());
+        }
         if mask == 0 {
             // To the client that made the window.
             if let Some(i) = self.client_of(to) {

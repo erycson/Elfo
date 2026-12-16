@@ -3,6 +3,7 @@
 //! thread; input is sent back as fixed-size records through a pipe.
 
 mod clipboard;
+mod drop;
 mod shape;
 
 use super::keymap::Keymap;
@@ -344,6 +345,7 @@ pub fn request(
                 unsafe { SetCursorPos(x, y) };
             }
         }
+        DROP_GET => reply = drop::get(word(0)?, word(1)? as usize, word(2)?),
         DESTROY => send(server, &Command::Destroy(word(0)?)),
         ACTION => send(server, &Command::Action(word(0)?, word(1)?)),
         CURSOR => {
@@ -481,6 +483,7 @@ fn run(command: &Command<'_>) {
             if let Some(w) = window {
                 // SAFETY: objects of this window, used by nothing else.
                 unsafe {
+                    drop::revoke(w.hwnd as HWND);
                     DestroyWindow(w.hwnd as HWND);
                     DeleteDC(w.dc as _);
                     DeleteObject(w.bitmap as _);
@@ -877,6 +880,9 @@ fn buffer(
         );
     });
     moved(id, hwnd);
+    if !popup {
+        drop::register(hwnd, id);
+    }
     // Tests run with their windows hidden.
     if !hidden() {
         // SAFETY: the window just made.
@@ -890,6 +896,7 @@ fn buffer(
         state(|s| s.focus = Some(id));
         emit(E_FOCUS, id, 1, 0, clipboard::kinds());
         emit(E_ENTER, id, size.0 as i32 / 2, size.1 as i32 / 2, 0);
+        drop::pretend(id, (size.0 as i32 / 2, size.1 as i32 / 2));
     }
 }
 

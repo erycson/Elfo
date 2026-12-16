@@ -251,13 +251,19 @@ impl X11 {
         property: u32,
         time: u32,
     ) {
-        if let Some(&o) = self.selection.owners.get(&selection) {
+        // What Windows dropped has the server as its source.
+        let dropped = self.atom_name(selection) == Some("XdndSelection")
+            && self.input.drag.as_ref().is_some_and(|d| d.client == client);
+        if !dropped && let Some(&o) = self.selection.owners.get(&selection) {
             self.ask_owner(
                 o.client, o.window, requestor, selection, target, property, time,
             );
             return;
         }
         let mut answered = 0;
+        if dropped && self.give_drop(requestor, target, property) {
+            answered = property;
+        }
         if self.atom_name(selection) == Some("CLIPBOARD") && self.selection.windows != 0 {
             // Old programs give no property: the target names it.
             let property = if property == 0 { target } else { property };

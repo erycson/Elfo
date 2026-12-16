@@ -1,6 +1,6 @@
 // An X11 program with no libraries: it speaks the protocol itself, draws with the core
 // requests, MIT-SHM and RENDER, reads the pixels back and reports what happens.
-// `x11 [draw | shape | fixes | randr | copy TEXT [IMAGE] | paste [TARGET] | bench FRAMES]`.
+// `x11 [draw | shape | fixes | randr | copy TEXT [IMAGE] | paste [TARGET] | drop [TARGET] | bench FRAMES]`.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -172,6 +172,9 @@ static void connect_display(void) {
     free(s);
 }
 
+// The window takes drops, said before it is mapped.
+static int aware;
+
 static uint32_t window(const char *title) {
     uint32_t w = new_id();
     // Exposure, StructureNotify, FocusChange, PropertyChange; white background.
@@ -180,6 +183,10 @@ static uint32_t window(const char *title) {
     request(1, 24, create, 9, NULL, 0);
     uint32_t name[] = {w, 39 /* WM_NAME */, 31 /* STRING */, 8, (uint32_t)strlen(title)};
     request(18, 0, name, 5, title, strlen(title));
+    if (aware) {
+        uint32_t version = 5, change[] = {w, atom("XdndAware"), 4 /* ATOM */, 32, 1};
+        request(18, 0, change, 5, &version, 4);
+    }
     REQ(8, 0, w);
     uint8_t m[32];
     event(12 /* Expose */, m);
@@ -489,11 +496,49 @@ static void paste(const char *kind) {
     printf("pasted [%.*s]\n", (int)at32(m + 16), (const char *)extra);
 }
 
+// Takes what is dropped on the window: accepts the drag, asks for `kind` and prints it.
+static void take_drop(const char *kind) {
+    uint8_t m[32];
+    aware = 1;
+    uint32_t w = window("x11 drop");
+    uint32_t position = atom("XdndPosition"), drop = atom("XdndDrop"),
+             selection = atom("XdndSelection"), status = atom("XdndStatus"),
+             finished = atom("XdndFinished"), wanted = atom(kind), to = atom("DROP");
+    uint32_t source;
+    do event(33 /* ClientMessage */, m);
+    while (at32(m + 8) != position);
+    source = at32(m + 12);
+    uint32_t accept[10] = {source, 0};
+    uint32_t message_[8] = {33 | 32 << 8, source, status, w, 1, 0, 0, atom("XdndActionCopy")};
+    memcpy(accept + 2, message_, 32);
+    request(25, 0, accept, 10, NULL, 0);
+    do event(33, m);
+    while (at32(m + 8) != drop);
+    REQ(24, 0, w, selection, wanted, to, 0);
+    event(31 /* SelectionNotify */, m);
+    if (!at32(m + 20)) {
+        printf("dropped no %s\n", kind);
+    } else {
+        REQ(20, 0, w, to, 0, 0, 1000);
+        reply(m);
+        int n = (int)at32(m + 16);
+        while (n && (extra[n - 1] == '\n' || extra[n - 1] == '\r')) n--;
+        printf("dropped [%.*s]\n", n, (const char *)extra);
+    }
+    uint32_t done[8] = {33 | 32 << 8, source, finished, w, 1, 0, 0, 0};
+    memcpy(accept + 2, done, 32);
+    request(25, 0, accept, 10, NULL, 0);
+    REQ(43, 0);
+    reply(m);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     connect_display();
     if (argc > 2 && !strcmp(argv[1], "copy"))
         copy(argv[2], argc > 3 ? argv[3] : NULL);
+    else if (argc > 1 && !strcmp(argv[1], "drop"))
+        take_drop(argc > 2 ? argv[2] : "text/uri-list");
     else if (argc > 1 && !strcmp(argv[1], "paste"))
         paste(argc > 2 ? argv[2] : "UTF8_STRING");
     else if (argc > 2 && !strcmp(argv[1], "bench"))

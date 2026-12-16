@@ -1,5 +1,5 @@
 // A Wayland program with no libraries: it speaks the protocol itself, draws in shared memory
-// and reports what happens. `wayland [frames [copy TEXT [IMAGE] | paste [TYPE]]]` ends after that many frames;
+// and reports what happens. `wayland [frames [copy TEXT [IMAGE] | paste [TYPE] | drop [TYPE]]]` ends after that many frames;
 // without the argument it stays until the window is closed. `copy` puts TEXT in the clipboard,
 // `paste` prints what is there.
 #define _GNU_SOURCE
@@ -77,6 +77,7 @@ static uint32_t pool;
 static int frames, limit, busy;
 static int mouse_x = -100, mouse_y = -100;
 static uint32_t data_manager, data_device, data_source, data_offer;
+static int dropping;
 static const char *copy_text, *copy_image, *paste_type = "text/plain;charset=utf-8";
 static int paste, pasted;
 
@@ -181,6 +182,23 @@ static void paste_now(void) {
     fflush(stdout);
 }
 
+// Reads what was dropped and prints it, without the line end.
+static void drop_now(void) {
+    int ends[2];
+    if (pipe(ends) < 0) die("pipe");
+    string_request(data_offer, 1, paste_type, ends[1]);
+    close(ends[1]);
+    char text[1024] = {0};
+    size_t have = 0;
+    ssize_t n;
+    while (have < sizeof text - 1 && (n = read(ends[0], text + have, sizeof text - 1 - have)) > 0)
+        have += n;
+    close(ends[0]);
+    while (have && (text[have - 1] == '\n' || text[have - 1] == '\r')) text[--have] = 0;
+    printf("dropped [%s]\n", text);
+    fflush(stdout);
+}
+
 static void event(uint32_t object, int op, const uint32_t *a) {
     if (object == 1 && op == 0) {
         printf("error %u %u %s\n", a[0], a[1], (const char *)(a + 3));
@@ -212,6 +230,7 @@ static void event(uint32_t object, int op, const uint32_t *a) {
         draw();
     }
     if (object == data_device && op == 0) data_offer = a[0];
+    if (object == data_device && op == 4 && dropping) drop_now();
     if (object == data_device && op == 5 && a[0] && paste && !pasted) {
         pasted = 1;
         paste_now();
@@ -264,6 +283,8 @@ int main(int argc, char **argv) {
     copy_image = copy_text && argc > 4 ? argv[4] : NULL;
     paste = argc > 2 && !strcmp(argv[2], "paste");
     if (paste && argc > 3) paste_type = argv[3];
+    dropping = argc > 2 && !strcmp(argv[2], "drop");
+    if (dropping) paste_type = argc > 3 ? argv[3] : "text/uri-list";
     const char *dir = getenv("XDG_RUNTIME_DIR"), *name = getenv("WAYLAND_DISPLAY");
     if (!dir || !name) {
         fputs("no WAYLAND_DISPLAY (run with --gui)\n", stderr);

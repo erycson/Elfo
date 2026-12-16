@@ -4,6 +4,7 @@
 //! pixels, so nothing has to be redrawn when windows cover each other.
 
 mod desktop;
+mod dnd;
 mod draw;
 mod font;
 mod input;

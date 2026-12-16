@@ -97,6 +97,8 @@ impl Passive {
 }
 
 pub struct State {
+    /// What was dropped from Windows, on its way to a program.
+    pub(super) drag: Option<super::dnd::Drag>,
     /// Four levels for each evdev code.
     keysyms: Vec<u32>,
     /// What `ChangeKeyboardMapping` put over the layout.
@@ -137,6 +139,7 @@ pub struct State {
 impl State {
     pub fn new(keysyms: Vec<u32>) -> State {
         State {
+            drag: None,
             blank: Rc::new(Shape::Image {
                 w: 0,
                 h: 0,

@@ -2,6 +2,7 @@
 //! written over the guest's own descriptors (socket, `SCM_RIGHTS`, `mmap`), so shared memory
 //! works as between two Linux processes.
 
+use super::drag::{self, Dropped};
 use super::wire::{Args, Event};
 use super::x11::{self, X11};
 use super::*;
@@ -310,11 +311,13 @@ enum Object {
     Output(u32),
     Subcompositor,
     Subsurface(u32),
-    DataManager,
+    /// The version the client asked for.
+    DataManager(u32),
     /// The types it offers.
     DataSource(Vec<String>),
-    DataDevice,
-    DataOffer,
+    DataDevice(u32),
+    /// Of the clipboard, or of what was dropped.
+    DataOffer(Option<Rc<Dropped>>),
     WmBase,
     Positioner(Positioner),
     XdgSurface(u32),
@@ -945,12 +948,19 @@ impl Server {
                 }
                 _ => {}
             },
-            Object::DataOffer => match op {
+            Object::DataOffer(dropped) => match op {
                 // receive
                 1 => {
-                    let image = a.string() == IMAGE_TYPE;
+                    let kind = a.string();
+                    let dropped = dropped.clone();
                     if let Some(fd) = c.fds.pop_front() {
-                        self.paste(fd, image);
+                        match dropped {
+                            Some(d) => {
+                                let data = d.get(kind).unwrap_or_default().to_vec();
+                                self.send(fd, data);
+                            }
+                            None => self.paste(fd, kind == IMAGE_TYPE),
+                        }
                     }
                 }
                 2 => c.delete(id),
@@ -1020,18 +1030,18 @@ impl Server {
                     _ => {}
                 }
             }
-            Object::DataManager => {
+            &mut Object::DataManager(version) => {
                 let new = a.u32();
                 if op == 0 {
                     c.objects.insert(new, Object::DataSource(Vec::new()));
                 } else {
-                    c.objects.insert(new, Object::DataDevice);
+                    c.objects.insert(new, Object::DataDevice(version));
                     if c.focused() {
                         offer(c, new, self.clipboard);
                     }
                 }
             }
-            Object::DataDevice => match op {
+            Object::DataDevice(_) => match op {
                 // set_selection
                 1 => {
                     let source = a.u32();
@@ -1238,7 +1248,7 @@ impl Server {
                 Object::Output(version)
             }
             "wl_subcompositor" => Object::Subcompositor,
-            "wl_data_device_manager" => Object::DataManager,
+            "wl_data_device_manager" => Object::DataManager(version),
             "xdg_wm_base" => Object::WmBase,
             "zxdg_decoration_manager_v1" => Object::DecorationManager,
             _ => {
@@ -1424,8 +1434,59 @@ impl Server {
     /// A client asked for the clipboard: it is written to the descriptor it gave.
     fn paste(&mut self, fd: u64, image: bool) {
         let data = request(CLIPBOARD_GET, &[u32::from(image)], &[]).unwrap_or_default();
+        self.send(fd, data);
+    }
+
+    /// Writes `data` to a client as it reads.
+    fn send(&mut self, fd: u64, data: Vec<u8>) {
         files::setfl(fd, O_NONBLOCK);
         self.outgoing.push(Outgoing { fd, data, at: 0 });
+    }
+
+    /// Drops at a place of the surface, with the server as the source of the drag.
+    fn drop_on(&mut self, i: usize, surface: u32, at: (i32, i32), dropped: Dropped) {
+        let dropped = Rc::new(dropped);
+        let time = self.now();
+        let serial = self.next_serial();
+        let Some(c) = self.clients[i].as_mut() else {
+            return;
+        };
+        let devices: Vec<(u32, u32)> = c
+            .objects
+            .iter()
+            .filter_map(|(&id, o)| match o {
+                &Object::DataDevice(version) => Some((id, version)),
+                _ => None,
+            })
+            .collect();
+        for (device, version) in devices {
+            let id = c.next_id;
+            c.next_id += 1;
+            c.objects
+                .insert(id, Object::DataOffer(Some(dropped.clone())));
+            drop(c.event(device, 0).u32(id));
+            for t in dropped.types() {
+                drop(c.event(id, 0).string(t));
+            }
+            // Copy is what can be done, said from version 3 on.
+            if version >= 3 {
+                drop(c.event(id, 1).u32(1));
+            }
+            drop(
+                c.event(device, 1)
+                    .u32(serial)
+                    .u32(surface)
+                    .fixed(at.0)
+                    .fixed(at.1)
+                    .u32(id),
+            );
+            if version >= 3 {
+                drop(c.event(id, 2).u32(1));
+            }
+            drop(c.event(device, 3).u32(time).fixed(at.0).fixed(at.1));
+            drop(c.event(device, 4));
+            drop(c.event(device, 2));
+        }
     }
 
     /// Moves what the ready transfers allow: `ready` has the first `incoming` of those read,
@@ -1504,7 +1565,7 @@ impl Server {
     fn offer_to_focused(&mut self) {
         for c in self.clients.iter_mut().flatten() {
             if c.focused() {
-                for device in c.of_kind(|o| matches!(o, Object::DataDevice)) {
+                for device in c.of_kind(|o| matches!(o, Object::DataDevice(_))) {
                     offer(c, device, self.clipboard);
                 }
             }
@@ -1811,6 +1872,23 @@ impl Server {
             self.screen_changed(a, b);
             return;
         }
+        if kind == E_DROP {
+            let dropped = drag::take(states);
+            if window >= x11::HOST_IDS {
+                if let Some(x) = &mut self.x11 {
+                    x.drop_at(window, a, b, dropped);
+                }
+            } else if let Some(w) = self.windows.get(&window) {
+                let (i, surface) = (w.client, w.surface);
+                let origin = self.clients[i]
+                    .as_mut()
+                    .and_then(|c| c.surface(surface))
+                    .and_then(|s| s.geometry)
+                    .map_or((0, 0), |g| (g.x, g.y));
+                self.drop_on(i, surface, (a + origin.0, b + origin.1), dropped);
+            }
+            return;
+        }
         if window >= x11::HOST_IDS {
             if let Some(x) = &mut self.x11 {
                 x.host_event(kind, window, a, b, states);
@@ -1918,7 +1996,7 @@ impl Server {
                 if a != 0 {
                     // Before the keyboard enters, as the protocol asks.
                     self.clipboard = states;
-                    for device in c.of_kind(|o| matches!(o, Object::DataDevice)) {
+                    for device in c.of_kind(|o| matches!(o, Object::DataDevice(_))) {
                         offer(c, device, self.clipboard);
                     }
                 }
@@ -1979,7 +2057,7 @@ fn offer(c: &mut Client, device: u32, kinds: u32) {
     }
     let id = c.next_id;
     c.next_id += 1;
-    c.objects.insert(id, Object::DataOffer);
+    c.objects.insert(id, Object::DataOffer(None));
     drop(c.event(device, 0).u32(id));
     let text: &[&str] = if kinds & CLIP_TEXT != 0 {
         &TEXT_TYPES
