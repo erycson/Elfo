@@ -1212,7 +1212,7 @@ fn exe_copy(folder: &Path) -> Result<PathBuf, String> {
             return Err("sandbox: could not create the loader copy".to_string());
         }
     }
-    remove_old_copies(folder);
+    remove_old_copies(folder, &destination);
     Ok(destination)
 }
 
@@ -1220,8 +1220,9 @@ fn exe_copy(folder: &Path) -> Result<PathBuf, String> {
 const COPIES: usize = 3;
 
 /// Each build of the loader leaves a copy in the profile folder: only the newest stay. A copy
-/// that is running cannot be deleted, and stays as well.
-fn remove_old_copies(folder: &Path) {
+/// that is running cannot be deleted, and stays as well. The one just made is never removed: a
+/// name deleted moments before gets its old creation time back (NTFS tunneling).
+fn remove_old_copies(folder: &Path, current: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
@@ -1230,12 +1231,14 @@ fn remove_old_copies(folder: &Path) {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            name.starts_with("elfo-") && (name.ends_with(".exe") || name.ends_with(".tmp"))
+            e.path() != current
+                && name.starts_with("elfo-")
+                && (name.ends_with(".exe") || name.ends_with(".tmp"))
         })
         .filter_map(|e| Some((e.metadata().ok()?.created().ok()?, e.path())))
         .collect();
     copies.sort_by(|a, b| b.cmp(a));
-    for (_, path) in copies.into_iter().skip(COPIES) {
+    for (_, path) in copies.into_iter().skip(COPIES - 1) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -1363,7 +1366,10 @@ mod tests {
             std::fs::write(folder.join(format!("elfo-1-{i}.exe")), b"x").expect("copy");
         }
         sweep_runs(&folder);
-        remove_old_copies(&folder);
+        // The oldest of the copies is the one in use: it stays.
+        let current = folder.join("elfo-1-0.exe");
+        remove_old_copies(&folder, &current);
+        assert!(current.exists());
         assert!(!dead.exists());
         assert!(ours.join("tmp/file").exists());
         let left = std::fs::read_dir(&folder)
