@@ -34,6 +34,8 @@ pub struct Peer {
     pub output: Vec<u8>,
     /// Past the authentication, speaking messages.
     begun: bool,
+    /// The connection the daemon made to the session bus.
+    bus: bool,
     /// The signals asked for with `ListenForSignal`, by their full name; empty is all.
     signals: Vec<String>,
     serial: u32,
@@ -429,6 +431,7 @@ impl Peer {
             input: Vec::new(),
             output: Vec::new(),
             begun: false,
+            bus: false,
             signals: Vec::new(),
             serial: 0,
         }
@@ -530,6 +533,7 @@ fn register(address: &str) -> Option<Peer> {
     }
     let mut peer = Peer::new(fd);
     peer.begun = true;
+    peer.bus = true;
     // Do not wait in line for a name another daemon has.
     let calls: [(&str, &[Value]); 2] = [
         ("Hello", &[]),
@@ -569,6 +573,9 @@ fn variable(pid: &str, name: &str) -> Option<String> {
 impl Server {
     /// Takes the name of the daemon on the session bus its clients use, if there is one.
     pub(super) fn join_session_bus(&mut self) {
+        if self.dbus_modules.is_empty() || self.peers.iter().any(|p| p.bus) {
+            return;
+        }
         // The daemon is the container's: it learns of the bus from the programs that talk to it.
         let processes: Vec<String> = self
             .clients

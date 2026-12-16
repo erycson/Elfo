@@ -699,6 +699,8 @@ fn run(access: Access, listeners: &[u64]) -> ! {
         loopback: None,
     };
     server.hardware();
+    // A session bus may start after the module is loaded: its name is taken when it appears.
+    let mut looked = std::time::Instant::now();
     let entry = |fd: u64, events: u16| {
         let mut p = [0u8; 8];
         p[..4].copy_from_slice(&(fd as i32).to_le_bytes());
@@ -752,6 +754,10 @@ fn run(access: Access, listeners: &[u64]) -> ! {
         server.record();
         for i in 0..server.clients.len() {
             server.flush(i);
+        }
+        if looked.elapsed().as_millis() >= 500 {
+            server.join_session_bus();
+            looked = std::time::Instant::now();
         }
         server.flush_peers();
         crate::audio::alsa::release_abandoned();
