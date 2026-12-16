@@ -3,6 +3,7 @@
 //! works as between two Linux processes.
 
 use super::drag::{self, Dropped};
+mod dnd;
 use super::wire::{Args, Event};
 use super::x11::{self, X11};
 use super::*;
@@ -313,11 +314,9 @@ enum Object {
     Subsurface(u32),
     /// The version the client asked for.
     DataManager(u32),
-    /// The types it offers.
-    DataSource(Vec<String>),
+    DataSource(dnd::Source),
     DataDevice(u32),
-    /// Of the clipboard, or of what was dropped.
-    DataOffer(Option<Rc<Dropped>>),
+    DataOffer(Offer),
     WmBase,
     Positioner(Positioner),
     XdgSurface(u32),
@@ -326,6 +325,17 @@ enum Object {
     DecorationManager,
     Decoration,
     Registry,
+}
+
+/// What a `wl_data_offer` gives.
+enum Offer {
+    Clipboard,
+    /// What was dropped from Windows.
+    Dropped(Rc<Dropped>),
+    /// Of a drag between programs, at the version of its data device.
+    Drag {
+        version: u32,
+    },
 }
 
 struct Client {
@@ -414,6 +424,9 @@ struct Server {
     /// The X server, for the programs that do not speak Wayland.
     x11: Option<X11>,
     incoming: Vec<Incoming>,
+    drag: Option<dnd::Drag>,
+    /// The source of the last drag: client and id.
+    dragged: Option<(usize, u32)>,
     outgoing: Vec<Outgoing>,
     /// What the clipboard of Windows holds: `CLIP_TEXT` and `CLIP_IMAGE`.
     clipboard: u32,
@@ -472,6 +485,8 @@ fn run(listener: u64, x_listener: Option<u64>) -> ! {
     let mut server = Server {
         x11: x_listener.map(|fd| X11::new(fd, screen, keysyms)),
         incoming: Vec::new(),
+        drag: None,
+        dragged: None,
         outgoing: Vec::new(),
         clipboard: 0,
         taken: Default::default(),
@@ -672,6 +687,7 @@ impl Server {
     }
 
     fn drop_client(&mut self, i: usize) {
+        self.forget_drags(i);
         let gone: Vec<u32> = self
             .windows
             .iter()
@@ -938,8 +954,9 @@ impl Server {
                     c.delete(id);
                 }
             }
-            Object::DataSource(types) => match op {
-                0 => types.push(a.string().to_string()),
+            Object::DataSource(source) => match op {
+                0 => source.types.push(a.string().to_string()),
+                2 => source.actions = a.u32(),
                 1 => {
                     if c.selection == id {
                         c.selection = 0;
@@ -948,11 +965,17 @@ impl Server {
                 }
                 _ => {}
             },
-            Object::DataOffer(dropped) => match op {
+            &mut Object::DataOffer(Offer::Drag { version }) => {
+                self.drag_offer(i, id, op, a, version)
+            }
+            Object::DataOffer(offer) => match op {
                 // receive
                 1 => {
                     let kind = a.string();
-                    let dropped = dropped.clone();
+                    let dropped = match offer {
+                        Offer::Dropped(d) => Some(d.clone()),
+                        _ => None,
+                    };
                     if let Some(fd) = c.fds.pop_front() {
                         match dropped {
                             Some(d) => {
@@ -1033,7 +1056,11 @@ impl Server {
             &mut Object::DataManager(version) => {
                 let new = a.u32();
                 if op == 0 {
-                    c.objects.insert(new, Object::DataSource(Vec::new()));
+                    let source = dnd::Source {
+                        version,
+                        ..Default::default()
+                    };
+                    c.objects.insert(new, Object::DataSource(source));
                 } else {
                     c.objects.insert(new, Object::DataDevice(version));
                     if c.focused() {
@@ -1042,6 +1069,10 @@ impl Server {
                 }
             }
             Object::DataDevice(_) => match op {
+                0 => {
+                    let (source, _origin, icon) = (a.u32(), a.u32(), a.u32());
+                    self.start_drag(i, source, icon);
+                }
                 // set_selection
                 1 => {
                     let source = a.u32();
@@ -1388,11 +1419,11 @@ impl Server {
             // cancelled
             drop(c.event(old, 2));
         }
-        let Some(Object::DataSource(types)) = c.objects.get(&source) else {
+        let Some(Object::DataSource(s)) = c.objects.get(&source) else {
             return;
         };
-        let text = TEXT_TYPES.iter().find(|&&t| types.iter().any(|o| o == t));
-        let image = types.iter().any(|o| o == IMAGE_TYPE);
+        let text = TEXT_TYPES.iter().find(|&&t| s.types.iter().any(|o| o == t));
+        let image = s.types.iter().any(|o| o == IMAGE_TYPE);
         let wanted: Vec<(&str, bool)> = text
             .map(|&t| (t, false))
             .into_iter()
@@ -1462,8 +1493,8 @@ impl Server {
         for (device, version) in devices {
             let id = c.next_id;
             c.next_id += 1;
-            c.objects
-                .insert(id, Object::DataOffer(Some(dropped.clone())));
+            let offer = Offer::Dropped(dropped.clone());
+            c.objects.insert(id, Object::DataOffer(offer));
             drop(c.event(device, 0).u32(id));
             for t in dropped.types() {
                 drop(c.event(id, 0).string(t));
@@ -1889,6 +1920,9 @@ impl Server {
             }
             return;
         }
+        if self.drag_event(kind, window, a, b) {
+            return;
+        }
         if window >= x11::HOST_IDS {
             if let Some(x) = &mut self.x11 {
                 x.host_event(kind, window, a, b, states);
@@ -2057,7 +2091,7 @@ fn offer(c: &mut Client, device: u32, kinds: u32) {
     }
     let id = c.next_id;
     c.next_id += 1;
-    c.objects.insert(id, Object::DataOffer(None));
+    c.objects.insert(id, Object::DataOffer(Offer::Clipboard));
     drop(c.event(device, 0).u32(id));
     let text: &[&str] = if kinds & CLIP_TEXT != 0 {
         &TEXT_TYPES

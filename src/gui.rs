@@ -29,6 +29,9 @@ pub const CLIPBOARD_SET: u8 = 6;
 pub const CLIPBOARD_GET: u8 = 7;
 /// A part of what was dropped: the drop, the item and the chunk of it.
 pub const DROP_GET: u8 = 14;
+/// A drag between programs starts (1) or ends (0): the pointer is reported over every window of
+/// the container, although the button holds it for one.
+pub const DRAG: u8 = 15;
 /// Kinds of the items of a drop.
 pub const DROP_TEXT: u32 = 1;
 pub const DROP_DIR: u32 = 2;

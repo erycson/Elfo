@@ -71,7 +71,7 @@ fn a_wayland_program_gets_its_frames() {
     // not have been loaded.
     let r = run(
         &compose,
-        "/bin/wayland 3; /bin/wayland 8 copy 'from one program'; /bin/wayland 8 paste; /bin/wayland 8 copy words 'a picture'; /bin/wayland 8 paste image/png; echo st=$?",
+        "/bin/wayland 3; /bin/wayland 8 copy 'from one program'; /bin/wayland 8 paste; /bin/wayland 8 copy words 'a picture'; /bin/wayland 8 paste image/png; /bin/wayland 0 drag 'from here to there'; echo st=$?",
     );
     let text = String::from_utf8_lossy(&r.stdout);
     for line in [
@@ -83,6 +83,11 @@ fn a_wayland_program_gets_its_frames() {
         "sent 0 0",
         "pasted [from one program]",
         "pasted [a picture]",
+        "drag enter 1 0",
+        "action 2 0",
+        "performed 0 0",
+        "dragged [from here to there]",
+        "finished 0 0",
         "st=0",
     ] {
         assert!(text.contains(line), "{line}: {}", describe(&r));

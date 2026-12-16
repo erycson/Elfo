@@ -18,7 +18,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, CreateFontW, DEFAULT_CHARSET, ETO_OPAQUE, ExtTextOutW, FIXED_PITCH,
-    GdiFlush, GetTextMetricsW, SetBkColor, SetTextColor, TEXTMETRICW,
+    GdiFlush, GetTextMetricsW, ScreenToClient, SetBkColor, SetTextColor, TEXTMETRICW,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BLACK_BRUSH, BeginPaint, BitBlt, ClientToScreen, CreateBitmap,
@@ -54,6 +54,7 @@ enum Command<'a> {
     Limits(u32, [u32; 4]),
     Shape(u32, u32, Option<Vec<[i32; 4]>>),
     Destroy(u32),
+    Drag(bool),
     Action(u32, u32),
     Place(u32, (i32, i32)),
     Cursor {
@@ -92,6 +93,8 @@ struct State {
     inside: Option<u32>,
     buttons: u32,
     modifiers: (u32, u32),
+    /// A drag between programs is under way.
+    dragging: bool,
     /// Window with the keyboard. The clipboard is only served while there is one.
     focus: Option<u32>,
 }
@@ -345,6 +348,7 @@ pub fn request(
                 unsafe { SetCursorPos(x, y) };
             }
         }
+        DRAG => send(server, &Command::Drag(word(0)? != 0)),
         DROP_GET => reply = drop::get(word(0)?, word(1)? as usize, word(2)?),
         DESTROY => send(server, &Command::Destroy(word(0)?)),
         ACTION => send(server, &Command::Action(word(0)?, word(1)?)),
@@ -494,6 +498,7 @@ fn run(command: &Command<'_>) {
             }
         }
         Command::Action(id, action) => act(id, action),
+        Command::Drag(on) => set_dragging(on),
         Command::Place(id, at) => place(id, at),
         Command::Cursor {
             id,
@@ -1127,6 +1132,53 @@ fn configure(id: u32, hwnd: HWND) {
     emit(E_CONFIGURE, id, size.0 as i32, size.1 as i32, states);
 }
 
+/// The window of the container under the pointer of a drag, though `from` holds the mouse.
+fn drag_motion(from: HWND, l: LPARAM) {
+    let (x, y) = position(l);
+    let mut at = POINT { x, y };
+    // SAFETY: plain calls on a window of this thread.
+    let under = unsafe {
+        ClientToScreen(from, &mut at);
+        WindowFromPoint(at)
+    };
+    let id = state(|s| s.ids.get(&(under as usize)).copied());
+    if let Some(id) = id {
+        // SAFETY: a window of this thread.
+        unsafe { ScreenToClient(under, &mut at) };
+        if let Some(old) = state(|s| s.inside.replace(id)).filter(|&old| old != id) {
+            emit(E_LEAVE, old, 0, 0, 0);
+        }
+        emit(E_MOTION, id, at.x, at.y, 0);
+    } else if let Some(old) = state(|s| s.inside.take()) {
+        emit(E_LEAVE, old, 0, 0, 0);
+    }
+}
+
+fn set_dragging(on: bool) {
+    // The next move of the mouse enters its window anew.
+    let last = state(|s| {
+        s.dragging = on;
+        match on {
+            true => s.windows.keys().max().copied(),
+            false => {
+                s.inside = None;
+                None
+            }
+        }
+    });
+    // Tests have no mouse: the drag is over the newest window, and ends there.
+    if let Some(id) = last
+        && hidden()
+    {
+        emit(E_MOTION, id, 10, 10, 0);
+        // Time for the program to say what it takes, as a person's hand would give.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            emit(E_BUTTON, id, 0x110, 0, 0);
+        });
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let Some(id) = state(|s| s.ids.get(&(hwnd as usize)).copied()) else {
         // SAFETY: the default handling.
@@ -1146,6 +1198,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         let pressed = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
         if pressed {
             dismiss_popups(id);
+        }
+        if !pressed {
+            // Before the capture ends, which would count as another release.
+            state(|s| s.dragging = false);
         }
         let held = state(|s| {
             s.buttons = if pressed {
@@ -1168,6 +1224,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         return 0;
     }
     match msg {
+        WM_MOUSEMOVE if state(|s| s.dragging) => {
+            drag_motion(hwnd, l);
+            0
+        }
+        // The capture was taken away: the release will not come.
+        WM_CAPTURECHANGED if state(|s| std::mem::take(&mut s.dragging)) => {
+            emit(E_BUTTON, id, 0x110, 0, 0);
+            0
+        }
         WM_MOUSEMOVE => {
             let (x, y) = position(l);
             if state(|s| s.inside.replace(id)) != Some(id) {
@@ -1185,6 +1250,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             0
         }
         // WM_MOUSELEAVE
+        0x02a3 if state(|s| s.dragging) => 0,
         0x02a3 => {
             state(|s| {
                 if s.inside == Some(id) {

@@ -1,5 +1,5 @@
 // A Wayland program with no libraries: it speaks the protocol itself, draws in shared memory
-// and reports what happens. `wayland [frames [copy TEXT [IMAGE] | paste [TYPE] | drop [TYPE]]]` ends after that many frames;
+// and reports what happens. `wayland [frames [copy TEXT [IMAGE] | paste [TYPE] | drop [TYPE] | drag TEXT]]` ends after that many frames;
 // without the argument it stays until the window is closed. `copy` puts TEXT in the clipboard,
 // `paste` prints what is there.
 #define _GNU_SOURCE
@@ -78,6 +78,10 @@ static int frames, limit, busy;
 static int mouse_x = -100, mouse_y = -100;
 static uint32_t data_manager, data_device, data_source, data_offer;
 static int dropping;
+// What is dragged from the window to itself.
+static const char *drag_text;
+static uint32_t drag_offer, drag_serial;
+static int drag_read = -1;
 static const char *copy_text, *copy_image, *paste_type = "text/plain;charset=utf-8";
 static int paste, pasted;
 
@@ -230,6 +234,53 @@ static void event(uint32_t object, int op, const uint32_t *a) {
         draw();
     }
     if (object == data_device && op == 0) data_offer = a[0];
+    if (drag_text) {
+        if (object == data_device && op == 1) {
+            say("drag enter", a[4] != 0, 0);
+            drag_offer = a[4];
+            uint32_t accept[32] = {a[0], 11};
+            memcpy(accept + 2, "text/plain", 11);
+            request(drag_offer, 0, accept, 5, -1);
+            REQ(drag_offer, 4, 3, 2);
+        }
+        if (object == data_device && op == 4) {
+            int ends[2];
+            if (pipe(ends) < 0) die("pipe");
+            string_request(drag_offer, 1, "text/plain", ends[1]);
+            close(ends[1]);
+            drag_read = ends[0];
+        }
+        if (object == data_source && op == 5) say("action", a[0], 0);
+        if (object == data_source && op == 2) {
+            say("cancelled", 0, 0);
+            exit(1);
+        }
+        if (object == data_source && op == 3) say("performed", 0, 0);
+        if (object == data_source && op == 4) {
+            say("finished", 0, 0);
+            exit(0);
+        }
+        if (object == data_source && op == 1) {
+            int to = next_fd();
+            if (write(to, drag_text, strlen(drag_text)) < 0) die("write");
+            close(to);
+            char text[256] = {0};
+            if (read(drag_read, text, sizeof text - 1) < 0) die("read");
+            close(drag_read);
+            printf("dragged [%s]\n", text);
+            fflush(stdout);
+            REQ(drag_offer, 3);
+        }
+        if (object == data_source) return;
+        if (object == pointer && op == 0 && !data_source) {
+            drag_serial = a[0];
+            data_source = next_id++;
+            REQ(data_manager, 0, data_source);
+            string_request(data_source, 0, "text/plain", -1);
+            REQ(data_source, 2, 3);
+            REQ(data_device, 0, data_source, surface, 0, drag_serial);
+        }
+    }
     if (object == data_device && op == 4 && dropping) drop_now();
     if (object == data_device && op == 5 && a[0] && paste && !pasted) {
         pasted = 1;
@@ -283,6 +334,7 @@ int main(int argc, char **argv) {
     copy_image = copy_text && argc > 4 ? argv[4] : NULL;
     paste = argc > 2 && !strcmp(argv[2], "paste");
     if (paste && argc > 3) paste_type = argv[3];
+    drag_text = argc > 3 && !strcmp(argv[2], "drag") ? argv[3] : NULL;
     dropping = argc > 2 && !strcmp(argv[2], "drop");
     if (dropping) paste_type = argc > 3 ? argv[3] : "text/uri-list";
     const char *dir = getenv("XDG_RUNTIME_DIR"), *name = getenv("WAYLAND_DISPLAY");
