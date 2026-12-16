@@ -477,6 +477,20 @@ pub fn for_world() {
     }
 }
 
+/// The calling thread is one that runs guest code, not one of the loader's.
+pub fn runs_guest() -> bool {
+    my().is_some()
+}
+
+/// `resume_world` for a loader thread that forked: it stays in its gate, so that no other fork
+/// starts while it still takes locks in the parent.
+pub fn resume_world_hosted() -> Host {
+    HOSTS.fetch_add(1, SeqCst);
+    HOSTED.set(HOSTED.get() + 1);
+    resume_world();
+    Host(())
+}
+
 pub fn resume_world() {
     STOPPING.store(false, SeqCst);
 }

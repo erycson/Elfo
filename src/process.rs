@@ -340,7 +340,14 @@ fn clone_process(
         crate::sysv::to_child(info.pid as u32);
     }
     drop(temp_fs);
-    threads::resume_world();
+    // A guest thread holds back the next fork by itself; a loader one (health check, `docker
+    // exec`) enters its gate before letting it go.
+    let _gate = if threads::runs_guest() {
+        threads::resume_world();
+        None
+    } else {
+        Some(threads::resume_world_hosted())
+    };
     crate::hostfs::release_child_channel(channel);
     if st < 0 {
         trace!("RtlCloneUserProcess failed: {st:#x}");

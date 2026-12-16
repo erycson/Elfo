@@ -2,7 +2,7 @@
 //! ready, so a thread watches the armed ones and sends the signal on each new readiness.
 
 use std::collections::HashMap;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 const SIGIO: u32 = 29;
 const EVENTS: u32 = 0x1 | 0x4 | 0x8 | 0x10; // POLLIN, POLLOUT, POLLERR, POLLHUP
@@ -23,12 +23,11 @@ struct Entry {
 #[derive(Default)]
 struct State {
     fds: HashMap<u64, Entry>,
-    /// Process whose watcher thread is running (the thread does not cross a fork).
-    watcher: u32,
+    /// The watcher thread and its process (the thread does not cross a fork).
+    watcher: Option<(u32, std::thread::Thread)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-static CHANGED: Condvar = Condvar::new();
 
 fn lock() -> MutexGuard<'static, Option<State>> {
     STATE
@@ -43,11 +42,13 @@ fn update(fd: u64, f: impl FnOnce(&mut Entry)) {
     f(entry);
     let watched = entry.armed_by != 0 && entry.owner != 0;
     let me = std::process::id();
-    if watched && state.watcher != me {
-        state.watcher = me;
-        std::thread::spawn(watch);
+    match &state.watcher {
+        Some((pid, thread)) if *pid == me => thread.unpark(),
+        _ if watched => {
+            state.watcher = Some((me, std::thread::spawn(watch).thread().clone()));
+        }
+        _ => {}
     }
-    CHANGED.notify_all();
 }
 
 fn get(fd: u64) -> Entry {
@@ -97,25 +98,22 @@ pub fn forget(fd: u64) {
 fn watch() {
     let me = std::process::id();
     loop {
-        // Readiness takes the descriptor table, so it is queried without holding this lock.
+        // The fork waits for this thread while it holds the lock (the child would inherit it
+        // taken); readiness takes the descriptor table, so it is queried without it.
         let armed: Vec<u64> = {
-            let mut guard = lock();
-            loop {
-                let list: Vec<u64> = guard.as_ref().map_or_else(Vec::new, |s| {
-                    s.fds
-                        .iter()
-                        .filter(|(_, e)| e.armed_by == me && e.owner != 0)
-                        .map(|(fd, _)| *fd)
-                        .collect()
-                });
-                if !list.is_empty() {
-                    break list;
-                }
-                guard = CHANGED
-                    .wait(guard)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
+            let _p = crate::threads::port_host();
+            lock().as_ref().map_or_else(Vec::new, |s| {
+                s.fds
+                    .iter()
+                    .filter(|(_, e)| e.armed_by == me && e.owner != 0)
+                    .map(|(fd, _)| *fd)
+                    .collect()
+            })
         };
+        if armed.is_empty() {
+            std::thread::park();
+            continue;
+        }
         for fd in armed {
             let _p = crate::threads::port_host();
             let ready = super::wait::readiness(fd) & EVENTS;

@@ -96,3 +96,27 @@ read -t 1 v < /dev/null || echo no-input"#;
         describe(&out)
     );
 }
+
+/// Forks while a thread of the loader is busy: no child inherits one of its locks taken.
+#[test]
+fn forks_beside_the_loader_threads() {
+    let out = run_loader(&fixture("musl/forkrace"), &["1500"], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ok\n",
+        "{}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn a_pending_connect_ends_in_the_fork_child_too() {
+    let out = run_loader(&fixture("musl/forkconnect"), &[], &[]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Without a network the connect fails at once and there is nothing to see.
+    assert!(
+        text == "child: ready 1 error yes\nok\n" || text == "not pending\n",
+        "{}",
+        describe(&out)
+    );
+}

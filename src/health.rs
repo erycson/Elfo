@@ -238,7 +238,10 @@ fn monitor(s: &Health, envp: &[String], kill: bool) {
     let begin = Instant::now();
     let mut failures = 0u32;
     let mut healthy = false;
-    crate::status::write_health("starting", 0, 0);
+    {
+        let _p = crate::threads::port_host();
+        crate::status::write_health("starting", 0, 0);
+    }
     loop {
         let starting = !healthy && begin.elapsed() < s.start;
         std::thread::sleep(if starting {
@@ -266,9 +269,12 @@ fn monitor(s: &Health, envp: &[String], kill: bool) {
         }
         // Docker only marks it; with a restart policy the container is killed so it comes back.
         if status == "unhealthy" && kill {
-            eprintln!("[loader] unhealthy after {failures} failed checks: killing the container");
             {
                 let _p = crate::threads::port_host();
+                // Standard error has a lock of its own too.
+                eprintln!(
+                    "[loader] unhealthy after {failures} failed checks: killing the container"
+                );
                 signal_all(crate::signals::SIGKILL);
             }
             std::thread::sleep(Duration::from_secs(2));

@@ -142,7 +142,7 @@ impl Socket {
         if !self.is_tcp()
             || self.bound.load(Ordering::Relaxed)
             || self.listening.load(Ordering::Relaxed)
-            || self.connection.state.load(Ordering::SeqCst) != 0
+            || self.connection.outcome().state.load(Ordering::SeqCst) != 0
         {
             return false;
         }

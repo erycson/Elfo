@@ -23,8 +23,11 @@ use std::sync::{
 };
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Networking::WinSock as ws;
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
+};
 
 pub const AF_UNIX: u16 = 1;
 pub const AF_INET: u16 = 2;
@@ -51,15 +54,76 @@ pub type Address = Vec<u8>;
 /// State of a non-blocking `connect`.
 #[derive(Default)]
 struct Connection {
-    state: AtomicU8,
-    error: AtomicI64,
+    own: Outcome,
+    /// Used instead of `own` once a `connect` runs in the background: a forked child shares it,
+    /// and so sees the end of a connect whose thread only the parent has.
+    shared: OnceLock<&'static Outcome>,
     /// The host socket. `connect` may replace it with a fresh one (see `host_connect`).
     socket: AtomicUsize,
     /// Host options set so far, to set again on a replacement.
     options: Mutex<Vec<(i32, i32, Vec<u8>)>>,
 }
 
+/// Where a `connect` is: its state (0 none, 1 running, 2 ended) and the error to deliver.
+#[derive(Default)]
+struct Outcome {
+    state: AtomicU8,
+    error: AtomicI64,
+}
+
+/// More than the connects that can be pending at once; the slots are reused in turn.
+const OUTCOMES: usize = 4000;
+
+/// Outcomes in a section of memory that a forked child inherits.
+struct Outcomes {
+    next: AtomicUsize,
+    slots: [Outcome; OUTCOMES],
+}
+
+fn shared_outcome() -> Option<&'static Outcome> {
+    static POOL: OnceLock<Option<&'static Outcomes>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        // SAFETY: an unnamed section of the page file, mapped once and never unmapped; its
+        // zeroes are a valid `Outcomes`.
+        unsafe {
+            let size = size_of::<Outcomes>();
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                size as u32,
+                std::ptr::null(),
+            );
+            if section.is_null() {
+                return None;
+            }
+            let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size);
+            CloseHandle(section);
+            view.Value.cast::<Outcomes>().as_ref()
+        }
+    });
+    pool.map(|p| &p.slots[p.next.fetch_add(1, Ordering::SeqCst) % OUTCOMES])
+}
+
 impl Connection {
+    fn outcome(&self) -> &Outcome {
+        self.shared.get().copied().unwrap_or(&self.own)
+    }
+
+    /// Before a background `connect`: from here on the outcome is in the shared section.
+    fn share_outcome(&self) {
+        if self.shared.get().is_none()
+            && let Some(slot) = shared_outcome()
+        {
+            slot.error
+                .store(self.own.error.load(Ordering::SeqCst), Ordering::SeqCst);
+            slot.state
+                .store(self.own.state.load(Ordering::SeqCst), Ordering::SeqCst);
+            let _ = self.shared.set(slot);
+        }
+    }
+
     fn socket(&self) -> ws::SOCKET {
         self.socket.load(Ordering::SeqCst) as ws::SOCKET
     }
@@ -76,6 +140,8 @@ impl Connection {
 
     /// Puts a fresh TCP socket with the same options in place, bound to a local port we choose.
     fn replace(&self, family: i32) -> bool {
+        // The fork waits: the child would inherit the lock taken.
+        let _p = crate::threads::port_host();
         let options = lock(&self.options);
         let Ok(new) = raw(family, ws::SOCK_STREAM) else {
             return false;
@@ -950,7 +1016,7 @@ impl Socket {
     pub fn watch(&self, wants: u32, out: &mut Vec<afd::Watch>) {
         if self.domain == AF_NETLINK
             || lock(&self.retained).is_some()
-            || self.connection.state.load(Ordering::SeqCst) == 1
+            || self.connection.outcome().state.load(Ordering::SeqCst) == 1
         {
             return;
         }
@@ -1006,10 +1072,10 @@ impl Socket {
         if lock(&self.retained).is_some() {
             return Some(POLLIN | 0x40 | POLLOUT | 0x100);
         }
-        match self.connection.state.load(Ordering::SeqCst) {
+        match self.connection.outcome().state.load(Ordering::SeqCst) {
             // The connection is still running on the thread: nothing is ready.
             1 => Some(0),
-            2 if self.connection.error.load(Ordering::SeqCst) != 0 => {
+            2 if self.connection.outcome().error.load(Ordering::SeqCst) != 0 => {
                 Some(POLLOUT | 0x100 | POLLERR | POLLHUP)
             }
             _ => None,
@@ -1340,8 +1406,8 @@ impl Socket {
             if !self.without_wait.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            self.connection.error.store(0, Ordering::SeqCst);
-            self.connection.state.store(2, Ordering::SeqCst);
+            self.connection.outcome().error.store(0, Ordering::SeqCst);
+            self.connection.outcome().state.store(2, Ordering::SeqCst);
             return Err(-EINPROGRESS);
         }
         if self.kind == SOCK_DGRAM {
@@ -1400,29 +1466,31 @@ impl Socket {
     /// Non-blocking `connect`: Winsock cannot connect without blocking in a fork child, so
     /// the connection runs on a thread and `poll`/`SO_ERROR` look at the result, as on Linux.
     fn connect_in_progress(&self, h: &[u8]) -> Result<(), i64> {
-        match self.connection.state.load(Ordering::SeqCst) {
+        match self.connection.outcome().state.load(Ordering::SeqCst) {
             1 => return Err(-EALREADY),
-            2 if self.connection.error.load(Ordering::SeqCst) != 0 => {
-                self.connection.state.store(0, Ordering::SeqCst);
-                return Err(self.connection.error.swap(0, Ordering::SeqCst));
+            2 if self.connection.outcome().error.load(Ordering::SeqCst) != 0 => {
+                self.connection.outcome().state.store(0, Ordering::SeqCst);
+                return Err(self.connection.outcome().error.swap(0, Ordering::SeqCst));
             }
             2 => return Err(-EISCONN),
             _ => {}
         }
-        self.connection.state.store(1, Ordering::SeqCst);
+        self.connection.outcome().state.store(1, Ordering::SeqCst);
         // On the loopback the answer is immediate: no thread, and `poll` finds it right away.
         if on_loopback(h) {
             let e = self.connect_here(h);
-            self.connection.error.store(e, Ordering::SeqCst);
-            self.connection.state.store(2, Ordering::SeqCst);
+            self.connection.outcome().error.store(e, Ordering::SeqCst);
+            self.connection.outcome().state.store(2, Ordering::SeqCst);
             return Err(-EINPROGRESS);
         }
         let (family, h) = (self.replaceable(), h.to_vec());
+        self.connection.share_outcome();
+        self.connection.outcome().state.store(1, Ordering::SeqCst);
         let this = Arc::clone(&self.connection);
         std::thread::spawn(move || {
             let e = connect_error(host_connect(&this, family, &h));
-            this.error.store(e, Ordering::SeqCst);
-            this.state.store(2, Ordering::SeqCst);
+            this.outcome().error.store(e, Ordering::SeqCst);
+            this.outcome().state.store(2, Ordering::SeqCst);
         });
         Err(-EINPROGRESS)
     }
@@ -1430,12 +1498,12 @@ impl Socket {
     /// Reading or writing while the background `connect` runs is "try again"; after it failed,
     /// the first call reports why, as on Linux.
     fn unfinished_connect(&self) -> Result<(), i64> {
-        match self.connection.state.load(Ordering::SeqCst) {
+        match self.connection.outcome().state.load(Ordering::SeqCst) {
             1 => Err(-EAGAIN),
-            2 => match self.connection.error.swap(0, Ordering::SeqCst) {
+            2 => match self.connection.outcome().error.swap(0, Ordering::SeqCst) {
                 0 => Ok(()),
                 e => {
-                    self.connection.state.store(0, Ordering::SeqCst);
+                    self.connection.outcome().state.store(0, Ordering::SeqCst);
                     Err(e)
                 }
             },
@@ -1481,7 +1549,9 @@ impl Socket {
         let deadline = self.deadline_tx.load(Ordering::Relaxed);
         let start = Instant::now();
         loop {
-            match rx.recv_timeout(Duration::from_millis(5)) {
+            // Outside the gate: a fork by another thread does not wait for the connect.
+            let answer = crate::threads::run_blocking(|| rx.recv_timeout(Duration::from_millis(5)));
+            match answer {
                 Ok(0) => return Ok(()),
                 Ok(e) => return Err(e),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(-ECONNABORTED),
@@ -1985,10 +2055,10 @@ impl Socket {
         match (level, name) {
             (1, 3) => return int(self.kind),
             (1, 4) => {
-                if self.connection.state.load(Ordering::SeqCst) == 2 {
-                    let e = self.connection.error.swap(0, Ordering::SeqCst);
+                if self.connection.outcome().state.load(Ordering::SeqCst) == 2 {
+                    let e = self.connection.outcome().error.swap(0, Ordering::SeqCst);
                     if e != 0 {
-                        self.connection.state.store(0, Ordering::SeqCst);
+                        self.connection.outcome().state.store(0, Ordering::SeqCst);
                         return int((-e) as u32);
                     }
                 }
