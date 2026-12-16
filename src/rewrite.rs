@@ -639,13 +639,48 @@ pub fn blocks_from(n: usize) -> Vec<(u64, u64)> {
         .map_or_else(|_| Vec::new(), |b| b[n..].to_vec())
 }
 
-/// Rewrites the executable sections of an image loaded at `base` and returns the points.
-pub fn rewrite(elf: &Elf, base: u64) -> Result<Vec<Instruction>, String> {
+/// Rewrites the executable sections of an image loaded at `base`, read from `file`, and returns
+/// the points.
+pub fn rewrite(elf: &Elf, base: u64, file: &[u8]) -> Result<Vec<Instruction>, String> {
+    let code = crate::elf::code_ranges(|at, out| {
+        let bytes = usize::try_from(at)
+            .ok()
+            .and_then(|at| file.get(at..at.checked_add(out.len())?));
+        bytes.map(|b| out.copy_from_slice(b)).is_some()
+    });
     let mut found = Vec::new();
     for seg in elf.segments.iter().filter(|s| s.flags & PF_X != 0) {
-        found.extend(rewrite_range(base + seg.vaddr, seg.filesz as usize));
+        let at = base + seg.vaddr;
+        found.extend(rewrite_code(at, seg.filesz, seg.offset, code.as_deref(), None).0);
     }
     Ok(found)
+}
+
+/// [`rewrite_from`] of the parts of `addr..addr+len`, which shows the file from `offset` on, that
+/// are in `code` (see [`crate::elf::code_ranges`]); all of it when the file does not say.
+pub fn rewrite_code(
+    addr: u64,
+    len: u64,
+    offset: u64,
+    code: Option<&[(u64, u64)]>,
+    origin: Option<Origin>,
+) -> (Vec<Instruction>, bool) {
+    let Some(code) = code else {
+        return rewrite_from(addr, len as usize, origin);
+    };
+    let (mut sites, mut read) = (Vec::new(), false);
+    for &(from, to) in code {
+        let (from, to) = (from.max(offset), to.min(offset + len));
+        if from >= to {
+            continue;
+        }
+        let skip = from - offset;
+        let origin = origin.map(|[at, size]| [at + skip, size]);
+        let (found, all) = rewrite_from(addr + skip, (to - from) as usize, origin);
+        sites.extend(found);
+        read |= all;
+    }
+    (sites, read)
 }
 
 /// Rewrites `addr..addr+len` (RW memory already filled) and returns the int3 points.

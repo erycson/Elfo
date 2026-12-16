@@ -1002,12 +1002,27 @@ fn finish(addr: u64, len: u64, prot: u64) -> Result<(), i64> {
     protect_regions(addr, len, win_anon(prot))
 }
 
+/// Part of an image view to patch: its address and size, the offset in the file it shows, where
+/// file it is and the name of its bytes.
+struct Patch {
+    at: u64,
+    len: u64,
+    offset: u64,
+    file: Arc<Origin>,
+    origin: Option<rewrite::Origin>,
+}
+
+/// [`crate::elf::code_ranges`] of a mapped file.
+fn code_of(source: &Source) -> Option<Vec<(u64, u64)>> {
+    crate::elf::code_ranges(|at, out| source.read(at, out).is_ok())
+}
+
 /// Patches the code in the image views of `[a, b)`, just mapped: only the pages with something to
 /// patch become private copies. The first process to map some code reads it all to find them, which
 /// brings it into the working set; that is then emptied, so that what never runs stays out, as on
 /// Linux. The others find them by where the code is in the image.
 fn patch_views(a: u64, b: u64) -> Result<(), i64> {
-    let views: Vec<(u64, u64, Option<rewrite::Origin>)> = state(|st| {
+    let views: Vec<Patch> = state(|st| {
         views_em(st, a, b)
             .into_iter()
             .filter_map(|s| {
@@ -1016,13 +1031,30 @@ fn patch_views(a: u64, b: u64) -> Result<(), i64> {
                 // Confused with a content hash only by a chance of 1 in 2^128.
                 let origin =
                     section::image_size(&v.sec).map(|size| [v.sec_off + (x - s), size << 1 | 1]);
-                (x < y).then(|| (x, y - x, origin))
+                (x < y).then(|| Patch {
+                    at: x,
+                    len: y - x,
+                    offset: v.off + (x - s),
+                    file: Arc::clone(&v.origin),
+                    origin,
+                })
             })
             .collect()
     });
-    for (at, n, origin) in views {
+    for Patch {
+        at,
+        len: n,
+        offset,
+        file,
+        origin,
+    } in views
+    {
+        let code = match &*file {
+            Origin::Image { node, .. } => code_of(&Source::Ram(Arc::clone(node))),
+            _ => None,
+        };
         section::protect(at, n, PAGE_EXECUTE_WRITECOPY)?;
-        let (sites, read) = rewrite::rewrite_from(at, n as usize, origin);
+        let (sites, read) = rewrite::rewrite_code(at, n, offset, code.as_deref(), origin);
         veh::add_sites(sites);
         state(|st| {
             note_dirty(st, at, at + n);
@@ -1158,7 +1190,15 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
             return e;
         }
     }
-    if let Err(e) = finish(target, len, prot) {
+    let done = match &copy {
+        Some(c) if prot & PROT_EXEC != 0 && !rwx(prot) => {
+            let code = code_of(&c.source);
+            veh::add_sites(rewrite::rewrite_code(target, len, c.off, code.as_deref(), None).0);
+            protect_regions(target, len, win_anon(prot))
+        }
+        _ => finish(target, len, prot),
+    };
+    if let Err(e) = done {
         return e;
     }
     let name = if anon { "[anon]" } else { "[file]" };
@@ -1682,7 +1722,8 @@ fn reload(addr: u64, len: u64, c: &Copy) -> Result<(), i64> {
         c.source.read(c.off + (a - addr), dst)?;
         // Code comes back with the original instructions: rewrite before protecting.
         if info.Protect == PAGE_EXECUTE_READ {
-            veh::add_sites(rewrite::rewrite_range(a, n as usize));
+            let (at, code) = (c.off + (a - addr), code_of(&c.source));
+            veh::add_sites(rewrite::rewrite_code(a, n, at, code.as_deref(), None).0);
         }
         section::protect(a, n, info.Protect)
     })

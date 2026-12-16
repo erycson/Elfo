@@ -470,7 +470,7 @@ fn map_image(elf: &Elf, data: &Arc<Vec<u8>>, kept: &mut Vec<Loaded>) -> Result<u
         None => {
             let base = elf_image::load(elf, data)?;
             let blocks = rewrite::block_count();
-            veh::add_sites(rewrite::rewrite(elf, base)?);
+            veh::add_sites(rewrite::rewrite(elf, base, data)?);
             elf_image::protect(elf, base)?;
             let mut ranges = vec![elf_image::extent(elf, base)];
             ranges.extend(rewrite::blocks_from(blocks));
