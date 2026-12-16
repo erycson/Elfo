@@ -464,7 +464,7 @@ impl Tee {
                         }
                     }
                     if let Ok(mut f) = log.lock() {
-                        f.write(data);
+                        f.write(data, i == 1);
                     }
                     if let Some(s) = stream.as_mut() {
                         s.write(data);

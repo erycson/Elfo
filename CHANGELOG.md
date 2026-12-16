@@ -52,6 +52,8 @@ sound, game controllers, the graphics card and a much larger GUI.
 
 ### Fixed
 
+- `start -a`, `start -ai` and `attach` show only the run they follow, each stream to its own,
+  as Docker does; a restart policy emits `start` and `die` for every run.
 - A container that fails to start is left as Docker leaves it (`Created`, with the status of the
   failure), `run -d` prints its id, and `run` exits with 125, 126 or 127. A restart policy does
   not retry it.

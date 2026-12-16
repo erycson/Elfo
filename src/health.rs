@@ -218,10 +218,11 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
         if stopped || never || !policy.restarts(code, times) {
             return code;
         }
-        eprintln!("[loader] container exited with {code}; restarting");
         if let Some(i) = id {
+            crate::status::run_ended(i, code);
             crate::status::set(i, "restarted", "1");
         }
+        eprintln!("[loader] container exited with {code}; restarting");
         // In steps, so a `stop` does not wait a long delay out.
         let until = Instant::now() + wait;
         while Instant::now() < until {
@@ -231,6 +232,9 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
             {
                 return code;
             }
+        }
+        if let Some(i) = id {
+            crate::status::unset(i, "died");
         }
         times += 1;
     }

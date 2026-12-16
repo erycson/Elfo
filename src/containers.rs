@@ -96,7 +96,8 @@ impl LogFile {
         })
     }
 
-    pub fn write(&mut self, data: &[u8]) {
+    /// `stderr`: which of the container's streams wrote it, for those attached to it.
+    pub fn write(&mut self, data: &[u8], stderr: bool) {
         use std::io::Write;
         // When these bytes were written, for `logs -t/--since/--until`.
         if let Ok(mut times) = OpenOptions::new()
@@ -104,7 +105,8 @@ impl LogFile {
             .append(true)
             .open(self.path.with_extension("times"))
         {
-            let _ = times.write_all(format!("{} {}\n", self.pos, now_nanos()).as_bytes());
+            let mark = if stderr { " e" } else { "" };
+            let _ = times.write_all(format!("{} {}{mark}\n", self.pos, now_nanos()).as_bytes());
         }
         for line in data.split_inclusive(|&b| b == b'\n') {
             if self.max > 0 && self.len > 0 && self.len + line.len() as u64 > self.max {
@@ -151,7 +153,7 @@ impl LogFile {
         let lines: Vec<&str> = text.lines().collect();
         // The last record at or before the new start still dates the bytes kept.
         let first = lines
-            .partition_point(|l| parse_time_line(l).is_some_and(|(p, _)| p <= old + dropped))
+            .partition_point(|l| parse_time_line(l).is_some_and(|(p, ..)| p <= old + dropped))
             .saturating_sub(1);
         let kept: String = lines[first..].iter().map(|l| format!("{l}\n")).collect();
         let _ = fs::write(path, kept);
@@ -164,9 +166,45 @@ fn now_nanos() -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
-fn parse_time_line(l: &str) -> Option<(u64, u64)> {
-    let (pos, nanos) = l.split_once(' ')?;
-    Some((pos.parse().ok()?, nanos.parse().ok()?))
+/// `position nanoseconds [e]`: where a write starts, when it was and whether it was to stderr.
+fn parse_time_line(l: &str) -> Option<(u64, u64, bool)> {
+    let mut words = l.split(' ');
+    let pos = words.next()?.parse().ok()?;
+    let nanos = words.next()?.parse().ok()?;
+    Some((pos, nanos, words.next() == Some("e")))
+}
+
+/// The bytes of a log from position `offset` (which moves past them) to `limit`, cut where the
+/// stream changes: `(is stderr, bytes)`. `data` starts at position `base`.
+pub fn streams(
+    base: u64,
+    data: &[u8],
+    times: &str,
+    offset: &mut u64,
+    limit: u64,
+) -> Vec<(bool, Vec<u8>)> {
+    let times: Vec<(u64, u64, bool)> = times.lines().filter_map(parse_time_line).collect();
+    let end = (base + data.len() as u64).min(limit);
+    let mut at = (*offset).max(base);
+    let mut out = Vec::new();
+    while at < end {
+        let next = times.partition_point(|&(p, ..)| p <= at);
+        let stderr = next.checked_sub(1).is_some_and(|i| times[i].2);
+        let stop = times.get(next).map_or(end, |&(p, ..)| p.min(end));
+        out.push((
+            stderr,
+            data[(at - base) as usize..(stop - base) as usize].to_vec(),
+        ));
+        at = stop;
+    }
+    *offset = (*offset).max(end);
+    out
+}
+
+/// The position after all that was written to the log.
+pub fn log_end(name: &str) -> u64 {
+    let (base, data) = log_contents(name);
+    base + data.len() as u64
 }
 
 /// What rotation left behind: the position of the first byte kept and the older files.
@@ -201,7 +239,7 @@ pub fn log_after(name: &str, offset: &mut u64) -> Vec<(Option<u64>, String)> {
     let end = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let end = end.max(start);
     *offset = base + end as u64;
-    let times: Vec<(u64, u64)> = fs::read_to_string(log_path(name).with_extension("times"))
+    let times: Vec<(u64, u64, bool)> = fs::read_to_string(log_path(name).with_extension("times"))
         .unwrap_or_default()
         .lines()
         .filter_map(parse_time_line)
@@ -210,7 +248,7 @@ pub fn log_after(name: &str, offset: &mut u64) -> Vec<(Option<u64>, String)> {
     data[start..end]
         .split_inclusive(|&b| b == b'\n')
         .map(|line| {
-            let i = times.partition_point(|&(p, _)| p <= at);
+            let i = times.partition_point(|&(p, ..)| p <= at);
             at += line.len() as u64;
             let text = String::from_utf8_lossy(line);
             (

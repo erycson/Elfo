@@ -1529,21 +1529,7 @@ fn a_failed_start_leaves_the_container_as_docker_does() {
         let format = "{{.State.Status}} {{.State.ExitCode}} {{.State.StartedAt}}";
         text(&elfo(&home, &["inspect", "-f", format, name]))
     };
-    let events = |name: &str| {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_secs_f64()
-            .to_string();
-        let filter = format!("container={name}");
-        let args = [
-            "events", "--since", "0", "--until", &now, "--filter", &filter,
-        ];
-        text(&elfo(
-            &home,
-            &[&args[..], &["--format", "{{.Action}}"]].concat(),
-        ))
-    };
+    let events = |name: &str| events(&home, name);
     let never = "0001-01-01T00:00:00Z";
     for (name, args, run, inspect) in [
         (
@@ -1831,4 +1817,108 @@ fn a_second_start_runs_the_entrypoint_the_container_left() {
     );
     let changes = text(&elfo(&home, &["diff", "rewrite"]));
     assert!(changes.contains("C /entry"), "{changes}");
+}
+
+fn events(home: &Path, name: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64()
+        .to_string();
+    let filter = format!("container={name}");
+    let args = [
+        "events", "--since", "0", "--until", &now, "--filter", &filter,
+    ];
+    text(&elfo(
+        home,
+        &[&args[..], &["--format", "{{.Action}}"]].concat(),
+    ))
+}
+
+fn ran(o: &Output) -> (Option<i32>, String, String) {
+    let error = String::from_utf8_lossy(&o.stderr).to_string();
+    (o.status.code(), text(o), error)
+}
+
+/// `start -a`, `-ai` and `attach` show what Docker shows: the run they follow, each stream to
+/// its own, and no name.
+#[test]
+fn an_attached_start_shows_only_the_run_it_follows() {
+    let (home, ctx) = (folder("home-attach"), folder("ctx-attach"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{}", describe(&o));
+        text(&o)
+    };
+    let script = "echo out; echo err >&2; /bin/busybox printf end; exit 4";
+    ok(&["create", "--name", "a", "bb", "sh", "-c", script]);
+    let expected = (Some(4), "out\nend".to_string(), "err\n".to_string());
+    for _ in 0..2 {
+        assert_eq!(ran(&elfo(&home, &["start", "-a", "a"])), expected);
+    }
+    assert_eq!(ok(&["start", "a"]), "a\n");
+    let o = elfo(&home, &["start", "-a", "a", "a"]);
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+    // With `--rm` the record is gone by the time it is over, not its output.
+    ok(&["create", "--rm", "--name", "r", "bb", "echo", "bye"]);
+    assert_eq!(ok(&["start", "-a", "r"]), "bye\n");
+    // The input, with `-i`.
+    ok(&["create", "-i", "--name", "i", "bb", "cat"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["start", "-ai", "i"])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), b"hello\n").expect("write");
+    let o = child.wait_with_output().expect("wait");
+    assert_eq!((o.status.code(), text(&o).as_str()), (Some(0), "hello\n"));
+    // A running one: `start` does nothing, `-a` and `attach` follow what comes next.
+    let script = "echo early; /bin/busybox sleep 4; echo late";
+    ok(&["run", "-d", "--name", "u", "bb", "sh", "-c", script]);
+    let begin = std::time::Instant::now();
+    while ok(&["logs", "u"]) != "early\n" && begin.elapsed().as_secs() < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(ok(&["start", "u"]), "u\n");
+    assert_eq!(ok(&["start", "-a", "u"]), "late\n");
+}
+
+/// A restart policy has a `start` and a `die` for each run, and `start -a` follows the first.
+#[test]
+fn a_restart_policy_has_the_events_of_each_run() {
+    let (home, ctx) = (folder("home-policy"), folder("ctx-policy"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let script = "echo run; sleep 1; exit 3";
+    let policy = ["--restart", "on-failure:2", "bb", "sh", "-c", script];
+    let expected = "create\nstart\ndie\nstart\ndie\nstart\ndie\n";
+    let over = |name: &str| {
+        let begin = std::time::Instant::now();
+        while events(&home, name) != expected && begin.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // And nothing more once the policy gave up.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert_eq!(events(&home, name), expected);
+    };
+    let o = elfo(
+        &home,
+        &[&["run", "-d", "--name", "kept"], &policy[..]].concat(),
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    over("kept");
+    let o = elfo(
+        &home,
+        &[&["create", "--name", "seen"], &policy[..]].concat(),
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["start", "-a", "seen"]);
+    assert_eq!((o.status.code(), text(&o).as_str()), (Some(3), "run\n"));
+    over("seen");
 }

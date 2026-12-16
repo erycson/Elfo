@@ -121,9 +121,18 @@ fn write_fields(path: &std::path::Path, f: &Fields) {
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    if std::fs::write(&tmp, text).is_err() {
+        return;
     }
+    // Readers do not take the lock, and Windows refuses to replace a file while one of them (or
+    // the antivirus) holds it: wait for it to let go, or the update would be lost.
+    for _ in 0..200 {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 pub fn read_fields(path: &std::path::Path) -> Fields {
@@ -241,13 +250,40 @@ pub fn started(id: u32) {
         let Some(name) = record_of(&f).map(str::to_string) else {
             return;
         };
-        if f.insert("announced".into(), "1".into()).is_some() {
+        if f.contains_key("died") || f.insert("announced".into(), "1".into()).is_some() {
             return;
         }
         write_fields(&file(id), &f);
         name
     };
     crate::resources::container_event(&name, "start");
+}
+
+/// The restart policy is about to start the container again: the events of the run that ended
+/// (none if it never started), and where its output ends, for those attached to it.
+pub fn run_ended(id: u32, code: i32) {
+    let Some(name) = get(id, "name").filter(|n| crate::containers::exists(n)) else {
+        return;
+    };
+    let runs: u32 = get(id, "run_end")
+        .and_then(|v| v.split(' ').next()?.parse().ok())
+        .unwrap_or(0);
+    let end = crate::containers::log_end(&name);
+    set(id, "run_end", &format!("{} {end} {code}", runs + 1));
+    if let Some(d) = get(id, "ctl_dir") {
+        let _ = std::fs::remove_file(PathBuf::from(d).join(format!("elfo-up-{id}")));
+    }
+    if crate::containers::start_error(&crate::containers::read(&name)).is_none() {
+        started(id);
+        died(&name, code);
+        set(id, "died", "1");
+        unset(id, "announced");
+    }
+}
+
+fn died(name: &str, code: i32) {
+    let code = code.to_string();
+    crate::resources::container_event_with(name, "die", &[("exitCode", &code)]);
 }
 
 pub fn unset(id: u32, key: &str) {
@@ -334,15 +370,14 @@ pub fn finish(code: i32) {
             if failed {
                 crate::containers::failed_start(name, code);
             } else {
-                // It may have ended before anybody saw it up.
-                started(id);
                 crate::containers::set(name, "finished", &now().to_string());
                 crate::containers::set(name, "exit", &code.to_string());
-                crate::resources::container_event_with(
-                    name,
-                    "die",
-                    &[("exitCode", code.to_string().as_str())],
-                );
+                // Unless it was stopped between two runs of a restart policy.
+                if !f.contains_key("died") {
+                    // It may have ended before anybody saw it up.
+                    started(id);
+                    died(name, code);
+                }
             }
             let awaited = failed && std::env::var_os(crate::containers::VAR_AWAITED).is_some();
             if !awaited
