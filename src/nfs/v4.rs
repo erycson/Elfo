@@ -1,6 +1,7 @@
 //! NFS version 4 (RFC 7530 and, with sessions, RFC 8881): one port, compound requests, state for
 //! created files and locks.
 
+use super::krb5::rpcsec::Security;
 use super::xdr::{Cred, In, Out, Rpc};
 use super::{
     Entry, Fh, Kind, Lock, New, Protocol, Ranges, Set, Stat, Time, Usage, errno, give_back,
@@ -271,6 +272,7 @@ impl V4 {
         port: Option<u16>,
         hard: bool,
         minor: Option<u32>,
+        security: Option<Box<Security>>,
     ) -> Result<V4, i64> {
         let verifier = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -289,6 +291,7 @@ impl V4 {
             recoveries: 0,
             recovering: false,
         };
+        v.rpc.security = security;
         let cred = Cred::default();
         // Without one asked for, the newest the server speaks, as Linux negotiates.
         let minors = minor.map_or_else(|| vec![2, 1, 0], |m| vec![m]);

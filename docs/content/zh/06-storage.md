@@ -69,7 +69,19 @@ Windows 上的程序在绑定挂载中做出的改动（编辑器保存文件、
 
 #### NFS
 
-Elfo 支持 NFSv3（含挂载协议，锁使用 NLM）以及 NFSv4.0、4.1 和 4.2，基于 TCP（NFSv3 也支持 UDP，即 `proto=udp`），支持 IPv4 和 IPv6（`addr=fd00::1`、`proto=tcp6`），使用 `AUTH_SYS`；未指定 `vers` 时先尝试版本 4，再尝试版本 3。除非指定 `soft`，挂载均为 `hard`。来宾在每次查找、列目录和读取时看到服务器上文件的当前状态，因此其他客户端的修改立即可见；空的导出目录会收到镜像在挂载点上的文件（指定 `nocopy` 时除外）；打开状态下被删除的文件以 `.nfs…` 名称保留到最后一次关闭；`fcntl` 和 `flock` 锁也会向服务器申请。程序通过共享映射写入的内容在 `msync`、`munmap`、`close` 和退出时送达服务器，并且每 5 秒写回一次。服务器重启后，已持有的锁会在其宽限期内重新取回（版本 4 使用 `CLAIM_PREVIOUS` 和 reclaim 锁，版本 3 使用 NLM reclaim，通过写入验证值的变化发现重启）。在版本 4 中，如果服务器用名称而不是编号表示属主（`root@域名`），`root` 显示为 0；客户端没有对应表的其他名称显示为 65534。`sec=krb5` 被拒绝；与 Linux 一样，基于 UDP 的版本 4 也被拒绝。
+Elfo 支持 NFSv3（含挂载协议，锁使用 NLM）以及 NFSv4.0、4.1 和 4.2，基于 TCP（NFSv3 也支持 UDP，即 `proto=udp`），支持 IPv4 和 IPv6（`addr=fd00::1`、`proto=tcp6`），使用 `AUTH_SYS`；未指定 `vers` 时先尝试版本 4，再尝试版本 3。除非指定 `soft`，挂载均为 `hard`。来宾在每次查找、列目录和读取时看到服务器上文件的当前状态，因此其他客户端的修改立即可见；空的导出目录会收到镜像在挂载点上的文件（指定 `nocopy` 时除外）；打开状态下被删除的文件以 `.nfs…` 名称保留到最后一次关闭；`fcntl` 和 `flock` 锁也会向服务器申请。程序通过共享映射写入的内容在 `msync`、`munmap`、`close` 和退出时送达服务器，并且每 5 秒写回一次。服务器重启后，已持有的锁会在其宽限期内重新取回（版本 4 使用 `CLAIM_PREVIOUS` 和 reclaim 锁，版本 3 使用 NLM reclaim，通过写入验证值的变化发现重启）。在版本 4 中，如果服务器用名称而不是编号表示属主（`root@域名`），`root` 显示为 0；客户端没有对应表的其他名称显示为 65534。与 Linux 一样，基于 UDP 的版本 4 会被拒绝。
+
+##### Kerberos
+
+使用 `o=sec=krb5`、`krb5i`（消息签名）或 `krb5p`（消息加密）时，请求采用 `RPCSEC_GSS`；对 `sec=krb5p:krb5i` 这样的列表取第一项。Elfo 自带 Kerberos 客户端，因此计算机无需加入域，它从 `ELFO_HOME`（默认 `%USERPROFILE%\.elfo`）读取运行 Docker 的 Linux 主机放在 `/etc` 和 `/tmp` 中的文件：
+
+| 文件 | 内容 |
+|---|---|
+| `krb5.conf` | `default_realm`、各 realm 的 `kdc`（未列出时使用 DNS 中该 realm 的 `_kerberos._tcp` 记录）、`[domain_realm]`、`permitted_enctypes` 和 `dns_lookup_kdc` |
+| `krb5.keytab` | 机器的密钥，供 `root` 的请求使用：按 `rpc.gssd` 的方式选择主体 `NAME$`、`root/…`、`nfs/…` 或 `host/…` |
+| `krb5cc_<uid>` | 用户 `<uid>` 请求所用的凭据缓存（`kinit -c`）；没有缓存的用户会被拒绝访问 |
+
+服务器的主体为 `nfs/<名称>`：当 `device` 中是域名时（`device=nfs.example.com:/export`）使用该名称，否则使用 DNS 中该地址对应的名称。支持的加密类型为 `aes256-cts-hmac-sha1-96`、`aes128-cts-hmac-sha1-96`、`aes256-cts-hmac-sha384-192` 和 `aes128-cts-hmac-sha256-128`。
 
 ## MAP_SHARED 与回写
 

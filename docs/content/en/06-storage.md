@@ -69,7 +69,19 @@ An option the driver does not know is refused at creation.
 
 #### NFS
 
-Elfo speaks NFSv3 (with the mount protocol and, for locks, NLM) and NFSv4.0, 4.1 and 4.2, over TCP (NFSv3 also over UDP, `proto=udp`) and over IPv4 or IPv6 (`addr=fd00::1`, `proto=tcp6`), with `AUTH_SYS`; without `vers` it tries version 4 first and then 3. A mount is `hard` unless `soft` is given. The guest sees the server's files as they are at each lookup, listing and read, so what other clients change shows at once; an empty export receives the image's files of the mount point (unless `nocopy`); a file removed while open is kept under a `.nfs…` name until its last close; `fcntl` and `flock` locks are also taken on the server. What a program writes through a shared mapping reaches the server at `msync`, `munmap`, `close` and exit, and every 5 seconds. When the server restarts, the locks held are taken back during its grace period (`CLAIM_PREVIOUS` and reclaim locks in version 4, NLM reclaim in version 3, noticed by the changed write verifier). With version 4, a server that names owners instead of numbering them (`root@domain`) has `root` shown as 0; other names, which the client has no table for, show as 65534. `sec=krb5` is refused; as on Linux, so is version 4 over UDP.
+Elfo speaks NFSv3 (with the mount protocol and, for locks, NLM) and NFSv4.0, 4.1 and 4.2, over TCP (NFSv3 also over UDP, `proto=udp`) and over IPv4 or IPv6 (`addr=fd00::1`, `proto=tcp6`), with `AUTH_SYS`; without `vers` it tries version 4 first and then 3. A mount is `hard` unless `soft` is given. The guest sees the server's files as they are at each lookup, listing and read, so what other clients change shows at once; an empty export receives the image's files of the mount point (unless `nocopy`); a file removed while open is kept under a `.nfs…` name until its last close; `fcntl` and `flock` locks are also taken on the server. What a program writes through a shared mapping reaches the server at `msync`, `munmap`, `close` and exit, and every 5 seconds. When the server restarts, the locks held are taken back during its grace period (`CLAIM_PREVIOUS` and reclaim locks in version 4, NLM reclaim in version 3, noticed by the changed write verifier). With version 4, a server that names owners instead of numbering them (`root@domain`) has `root` shown as 0; other names, which the client has no table for, show as 65534. As on Linux, version 4 over UDP is refused.
+
+##### Kerberos
+
+With `o=sec=krb5`, `krb5i` (messages signed) or `krb5p` (messages encrypted), requests use `RPCSEC_GSS`; a list such as `sec=krb5p:krb5i` takes the first. Elfo has its own Kerberos client, so the computer does not need to be in a domain, and reads from `ELFO_HOME` (default `%USERPROFILE%\.elfo`) the files a Linux host that runs Docker keeps in `/etc` and `/tmp`:
+
+| File | What it is |
+|---|---|
+| `krb5.conf` | `default_realm`, the `kdc` of each realm (without one, the realm's `_kerberos._tcp` records in DNS), `[domain_realm]`, `permitted_enctypes` and `dns_lookup_kdc` |
+| `krb5.keytab` | The keys of the machine, which requests of `root` use: the principal `NAME$`, `root/…`, `nfs/…` or `host/…`, as `rpc.gssd` picks it |
+| `krb5cc_<uid>` | A credential cache (`kinit -c`) for the requests of the user `<uid>`; a user without one is denied access |
+
+The server's principal is `nfs/<name>`, where the name is that of `device` when it is a domain name (`device=nfs.example.com:/export`), else the one DNS has for the address. The enctypes are `aes256-cts-hmac-sha1-96`, `aes128-cts-hmac-sha1-96`, `aes256-cts-hmac-sha384-192` and `aes128-cts-hmac-sha256-128`.
 
 ## MAP_SHARED and write-back
 

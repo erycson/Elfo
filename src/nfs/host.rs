@@ -2,6 +2,7 @@
 //! The guest names a mount by its number and a file by a path under it or by a handle given
 //! here; it never sees the address or the server's handles.
 
+use super::krb5::{self, rpcsec};
 use super::xdr::{Cred, In, Out};
 use super::{Fh, Kind, Lock, New, Protocol, Set, Stat, Time, v3::V3, v4::V4};
 use crate::sys::errno::{EINVAL, ENOENT, EPERM, EROFS, ESTALE};
@@ -45,6 +46,10 @@ pub struct Options {
     pub locks: bool,
     /// NFSv3 over UDP (`proto=udp`).
     pub udp: bool,
+    /// The service of `RPCSEC_GSS` (`sec=krb5`, `krb5i`, `krb5p`); 0 is `AUTH_SYS`.
+    pub security: u32,
+    /// The server's name as `device` has it.
+    pub server: String,
 }
 
 /// Reads `type`, `device` and `o` of an NFS volume.
@@ -63,6 +68,8 @@ pub fn options(kind: &str, device: &str, o: &str) -> Result<Options, String> {
         hard: true,
         locks: true,
         udp: false,
+        security: 0,
+        server: host.trim_matches(['[', ']']).to_string(),
     };
     let mut six = false;
     for one in o.split(',').filter(|x| !x.is_empty()) {
@@ -103,8 +110,18 @@ pub fn options(kind: &str, device: &str, o: &str) -> Result<Options, String> {
                     _ => return Err(format!("nfs: transport \"{value}\" not supported")),
                 }
             }
-            "sec" if value != "sys" => {
-                return Err(format!("nfs: security flavor \"{value}\" not supported"));
+            // A list such as `krb5p:krb5i` names what is acceptable, preferred first.
+            "sec" => {
+                r.security = value
+                    .split(':')
+                    .find_map(|flavor| match flavor {
+                        "sys" => Some(0),
+                        "krb5" => Some(rpcsec::NONE),
+                        "krb5i" => Some(rpcsec::INTEGRITY),
+                        "krb5p" => Some(rpcsec::PRIVACY),
+                        _ => None,
+                    })
+                    .ok_or_else(|| format!("nfs: security flavor \"{value}\" not supported"))?;
             }
             // Sizes, timeouts and caching hints: nothing here depends on them.
             _ => {}
@@ -143,7 +160,7 @@ struct Mounted {
     read_only: bool,
     locks: bool,
     version: u32,
-    /// 1 = UDP, 2 = IPv6.
+    /// 1 = UDP, 2 = IPv6; above them the security service.
     transport: u32,
 }
 
@@ -172,6 +189,23 @@ fn resolve(address: &str) -> Result<IpAddr, String> {
         .ok_or_else(|| format!("nfs: {address}: no address"))
 }
 
+/// The name in the server's principal (`nfs/<name>`): the one `device` gives when it is a
+/// domain name, else the one DNS has for the address.
+fn principal_host(server: &str, address: IpAddr) -> String {
+    if server.contains('.') && server.parse::<IpAddr>().is_err() {
+        return server.to_string();
+    }
+    super::bind::name_of(address)
+        .or_else(|| {
+            server
+                .parse::<IpAddr>()
+                .is_err()
+                .then(|| server.to_string())
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| address.to_string())
+}
+
 /// Mounts the volume `name`, once.
 pub fn mount(name: &str, o: &Options) -> Result<(), String> {
     let mut all = MOUNTS.lock().expect("nfs mounts");
@@ -187,9 +221,38 @@ pub fn mount(name: &str, o: &Options) -> Result<(), String> {
             std::io::Error::from_raw_os_error(-e as i32).kind()
         )
     };
+    // The ticket the mount is made with is asked for first, to say what is wrong with it.
+    let kerberos = match o.security {
+        0 => None,
+        service => {
+            let client = Arc::new(krb5::Client::new(&principal_host(&o.server, host)));
+            client.ticket(0).map_err(|e| {
+                format!(
+                    "failed to mount local volume: mount {}:{}: kerberos: {e}",
+                    o.address, o.path
+                )
+            })?;
+            Some((client, service))
+        }
+    };
+    let security = || {
+        kerberos
+            .as_ref()
+            .map(|(client, service)| Box::new(rpcsec::Security::new(client.clone(), *service)))
+    };
     let mut version = o.version;
-    let four = || V4::mount(host, &o.path, o.port, o.hard, o.minor);
-    let three = || V3::mount(host, &o.path, o.port, o.mount_port, o.hard, o.udp);
+    let four = || V4::mount(host, &o.path, o.port, o.hard, o.minor, security());
+    let three = || {
+        V3::mount(
+            host,
+            &o.path,
+            o.port,
+            o.mount_port,
+            o.hard,
+            o.udp,
+            security(),
+        )
+    };
     let proto: Box<dyn Protocol> = match version {
         3 => Box::new(three().map_err(|e| fail(3, e))?),
         4 => Box::new(four().map_err(|e| fail(4, e))?),
@@ -221,7 +284,7 @@ pub fn mount(name: &str, o: &Options) -> Result<(), String> {
         read_only: o.read_only,
         locks: o.locks,
         version,
-        transport: u32::from(o.udp) | u32::from(host.is_ipv6()) << 1,
+        transport: u32::from(o.udp) | u32::from(host.is_ipv6()) << 1 | o.security << 2,
     }));
     // Keeps the locks while the guest does nothing: their lease, and their return to a server
     // that restarted.
@@ -565,6 +628,11 @@ mod tests {
         let o = options("nfs", "[fd00::1]:/x", "proto=udp6").expect("valid");
         assert_eq!((o.address.as_str(), o.udp, o.version), ("fd00::1", true, 3));
         assert!(options("nfs4", ":/x", "addr=a,udp").is_err());
-        assert!(options("nfs", ":/x", "addr=a,sec=krb5").is_err());
+        let security = |o: &str| options("nfs", "h.test:/a", o).map(|r| r.security);
+        assert_eq!(security("sec=krb5"), Ok(1));
+        assert_eq!(security("sec=krb5i,vers=4"), Ok(2));
+        assert_eq!(security("sec=spkm3:krb5p:sys"), Ok(3));
+        assert_eq!(security("sec=sys"), Ok(0));
+        assert!(security("sec=ntlm").is_err());
     }
 }

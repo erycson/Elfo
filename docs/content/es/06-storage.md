@@ -69,7 +69,19 @@ Una opción que el controlador no conoce se rechaza al crear el volumen.
 
 #### NFS
 
-Elfo habla NFSv3 (con el protocolo de montaje y, para los bloqueos, NLM) y NFSv4.0, 4.1 y 4.2, sobre TCP (NFSv3 también sobre UDP, `proto=udp`) y sobre IPv4 o IPv6 (`addr=fd00::1`, `proto=tcp6`), con `AUTH_SYS`; sin `vers` prueba la versión 4 y después la 3. El montaje es `hard` salvo que se indique `soft`. El invitado ve los archivos del servidor como están en cada búsqueda, listado y lectura, así que lo que cambian otros clientes se ve al momento; un export vacío recibe los archivos que la imagen tiene en el punto de montaje (salvo con `nocopy`); un archivo borrado mientras está abierto se conserva con un nombre `.nfs…` hasta el último cierre; los bloqueos `fcntl` y `flock` también se piden al servidor. Lo que un programa escribe por un mapeo compartido llega al servidor en `msync`, `munmap`, `close` y al salir, y cada 5 segundos. Cuando el servidor se reinicia, los bloqueos mantenidos se recuperan durante su periodo de gracia (`CLAIM_PREVIOUS` y bloqueos con reclaim en la versión 4, reclaim de NLM en la versión 3, detectado por el cambio del verificador de escritura). En la versión 4, cuando el servidor indica los propietarios por nombre en lugar de número (`root@dominio`), `root` se muestra como 0; los demás nombres, para los que el cliente no tiene tabla, se muestran como 65534. `sec=krb5` se rechaza; como en Linux, también la versión 4 sobre UDP.
+Elfo habla NFSv3 (con el protocolo de montaje y, para los bloqueos, NLM) y NFSv4.0, 4.1 y 4.2, sobre TCP (NFSv3 también sobre UDP, `proto=udp`) y sobre IPv4 o IPv6 (`addr=fd00::1`, `proto=tcp6`), con `AUTH_SYS`; sin `vers` prueba la versión 4 y después la 3. El montaje es `hard` salvo que se indique `soft`. El invitado ve los archivos del servidor como están en cada búsqueda, listado y lectura, así que lo que cambian otros clientes se ve al momento; un export vacío recibe los archivos que la imagen tiene en el punto de montaje (salvo con `nocopy`); un archivo borrado mientras está abierto se conserva con un nombre `.nfs…` hasta el último cierre; los bloqueos `fcntl` y `flock` también se piden al servidor. Lo que un programa escribe por un mapeo compartido llega al servidor en `msync`, `munmap`, `close` y al salir, y cada 5 segundos. Cuando el servidor se reinicia, los bloqueos mantenidos se recuperan durante su periodo de gracia (`CLAIM_PREVIOUS` y bloqueos con reclaim en la versión 4, reclaim de NLM en la versión 3, detectado por el cambio del verificador de escritura). En la versión 4, cuando el servidor indica los propietarios por nombre en lugar de número (`root@dominio`), `root` se muestra como 0; los demás nombres, para los que el cliente no tiene tabla, se muestran como 65534. Como en Linux, la versión 4 sobre UDP se rechaza.
+
+##### Kerberos
+
+Con `o=sec=krb5`, `krb5i` (mensajes firmados) o `krb5p` (mensajes cifrados), las peticiones usan `RPCSEC_GSS`; de una lista como `sec=krb5p:krb5i` se toma el primero. Elfo tiene su propio cliente Kerberos, así que el equipo no necesita estar en un dominio, y lee de `ELFO_HOME` (por defecto `%USERPROFILE%\.elfo`) los archivos que un host Linux con Docker guarda en `/etc` y `/tmp`:
+
+| Archivo | Qué es |
+|---|---|
+| `krb5.conf` | `default_realm`, el `kdc` de cada realm (sin él, los registros `_kerberos._tcp` del realm en DNS), `[domain_realm]`, `permitted_enctypes` y `dns_lookup_kdc` |
+| `krb5.keytab` | Las claves de la máquina, que usan las peticiones de `root`: el principal `NOMBRE$`, `root/…`, `nfs/…` o `host/…`, elegido como lo hace `rpc.gssd` |
+| `krb5cc_<uid>` | Una caché de credenciales (`kinit -c`) para las peticiones del usuario `<uid>`; a un usuario sin ella se le deniega el acceso |
+
+El principal del servidor es `nfs/<nombre>`, donde el nombre es el de `device` cuando es un nombre de dominio (`device=nfs.example.com:/export`), y si no el que DNS tiene para la dirección. Los enctypes son `aes256-cts-hmac-sha1-96`, `aes128-cts-hmac-sha1-96`, `aes256-cts-hmac-sha384-192` y `aes128-cts-hmac-sha256-128`.
 
 ## MAP_SHARED y escritura diferida
 

@@ -8,7 +8,7 @@ fn main() {
         // Not `ws2_32`: Winsock first loaded in a forked child does not work fully.
         for dll in [
             "winhttp", "userenv", "iphlpapi", "combase", "psapi", "advapi32", "bcrypt", "user32",
-            "gdi32", "ole32", "shell32",
+            "gdi32", "ole32", "shell32", "dnsapi",
         ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
         }

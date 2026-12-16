@@ -30,7 +30,7 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 - 构建缓存不与 BuildKit 共享：缓存键是 Elfo 自己的。
 - `macvlan` 和 `ipvlan` 网络无法到达物理网络：独立的 MAC 或在网卡上增加地址需要驱动程序或管理员权限。
 - SCTP 不支持多宿主，因此对端只显示一个地址，Windows 程序也无法访问 SCTP 端口。
-- 带 `sec=krb5` 的 NFS 卷会被拒绝。
+- 使用 Kerberos 的 NFS：仅支持 AES 加密类型；凭据是 `ELFO_HOME` 中的文件（不支持 `rpc.gssd`、内核密钥环或目录缓存、PKINIT、FAST，也不支持引荐：realm 来自 `[domain_realm]` 或 `default_realm`）；票据不会续期，用户缓存过期后需要重新生成。
 - 容器私有的内存文件系统（`tmpfs`、`/dev/shm`）中的文件无法通过 `SCM_RIGHTS` 传给另一个容器。
 - 带 `hooks` 的 CDI 规范会被拒绝：它们是宿主机上的 Linux 程序。
 - 基于 `libcudart` 的 CUDA 程序（包括 PyTorch）需要 glibc 镜像和安装了 WSL 的宿主机。

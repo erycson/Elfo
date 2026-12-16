@@ -30,7 +30,7 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 - O cache do build não é compartilhado com o BuildKit: as chaves são do próprio Elfo.
 - Redes `macvlan` e `ipvlan` não alcançam a rede física: um MAC separado ou um novo endereço na placa exige um driver ou direitos de administrador.
 - O SCTP não tem multihoming, então um par mostra um só endereço, e programas do Windows não alcançam uma porta SCTP.
-- Volumes NFS com `sec=krb5` são recusados.
+- NFS com Kerberos: só os enctypes AES; as credenciais são os arquivos em `ELFO_HOME` (sem `rpc.gssd`, keyring do kernel ou caches em diretório, PKINIT ou FAST, nem referrals: o realm vem de `[domain_realm]` ou `default_realm`); os tickets não são renovados, então o cache de um usuário precisa ser recriado quando expira.
 - Um arquivo do sistema de arquivos em memória privado de um contêiner (`tmpfs`, `/dev/shm`) não pode ser passado a outro contêiner por `SCM_RIGHTS`.
 - Uma especificação CDI com `hooks` é recusada: eles são programas Linux do host.
 - Programas CUDA feitos sobre a `libcudart`, incluindo o PyTorch, precisam de uma imagem glibc e de um host com WSL.

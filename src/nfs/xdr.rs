@@ -94,6 +94,8 @@ pub struct Rpc {
     xid: u32,
     /// Retry until the server answers (a `hard` mount).
     pub persist: bool,
+    /// `RPCSEC_GSS` instead of `AUTH_SYS`.
+    pub security: Option<Box<crate::nfs::krb5::rpcsec::Security>>,
 }
 
 /// Connects from a reserved port when one is free: servers require it by default.
@@ -140,11 +142,11 @@ impl Rpc {
             stream: None,
             xid: seed ^ std::process::id() << 16,
             persist: false,
+            security: None,
         }
     }
 
-    /// Calls `procedure` and returns what follows the reply header. A broken connection is
-    /// made again once.
+    /// Calls `procedure` and returns what follows the reply header.
     pub fn call(
         &mut self,
         program: u32,
@@ -153,22 +155,38 @@ impl Rpc {
         cred: Cred,
         args: &[u8],
     ) -> Result<Vec<u8>, i64> {
+        if let Some(mut security) = self.security.take() {
+            let result = security.call(self, (program, version, procedure), cred, args);
+            self.security = Some(security);
+            return result;
+        }
+        let reply = self.transmit(&mut |xid| {
+            let mut m = Out::default();
+            m.u32(0).u32(xid).u32(0).u32(2);
+            m.u32(program).u32(version).u32(procedure);
+            let mut auth = Out::default();
+            auth.u32(0).bytes(b"elfo").u32(cred.uid).u32(cred.gid);
+            auth.u32(1).u32(cred.gid);
+            m.u32(1).bytes(&auth.0);
+            m.u32(0).u32(0);
+            m.0.extend_from_slice(args);
+            m.0
+        })?;
+        body(&reply)
+    }
+
+    /// Sends the call that `message` builds for a transaction, with four bytes in front for the
+    /// record mark, and returns the reply. A broken connection is made again once, or until the
+    /// server answers when the mount is hard.
+    pub fn transmit(&mut self, message: &mut dyn FnMut(u32) -> Vec<u8>) -> Result<Vec<u8>, i64> {
         self.xid = self.xid.wrapping_add(1);
-        let mut m = Out::default();
-        m.u32(0).u32(self.xid).u32(0).u32(2);
-        m.u32(program).u32(version).u32(procedure);
-        let mut auth = Out::default();
-        auth.u32(0).bytes(b"elfo").u32(cred.uid).u32(cred.gid);
-        auth.u32(1).u32(cred.gid);
-        m.u32(1).bytes(&auth.0);
-        m.u32(0).u32(0);
-        m.0.extend_from_slice(args);
-        let mark = 0x8000_0000 | (m.0.len() as u32 - 4);
-        m.0[..4].copy_from_slice(&mark.to_be_bytes());
         let mut tries = 0;
         loop {
-            match self.exchange(&m.0) {
-                Ok(reply) => return body(&reply),
+            let mut m = message(self.xid);
+            let mark = 0x8000_0000 | (m.len() as u32 - 4);
+            m[..4].copy_from_slice(&mark.to_be_bytes());
+            match self.exchange(&m) {
+                Ok(reply) => return Ok(reply),
                 Err(_) => (self.stream, self.socket) = (None, None),
             }
             tries += 1;

@@ -1,5 +1,6 @@
 //! NFS version 3 (RFC 1813), with the portmapper, the mount protocol and the lock manager.
 
+use super::krb5::rpcsec::Security;
 use super::xdr::{Cred, In, Out, Rpc};
 use super::{
     Entry, Fh, Kind, Lock, New, Protocol, Ranges, Set, Stat, Time, Usage, errno, give_back,
@@ -152,6 +153,7 @@ impl V3 {
         mount_port: Option<u16>,
         hard: bool,
         udp: bool,
+        security: Option<Box<Security>>,
     ) -> Result<V3, i64> {
         let port = match port {
             Some(p) => p,
@@ -174,6 +176,7 @@ impl V3 {
         status(&mut r)?;
         let mut nfs = Rpc::new(SocketAddr::new(host, port), udp);
         nfs.persist = hard;
+        nfs.security = security;
         Ok(V3 {
             host,
             udp,
