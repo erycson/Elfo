@@ -30,6 +30,12 @@ const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 const CONTEXT_FULL: u32 = 0x0010_000B;
+/// Asks `GetThreadContext` to say whether the thread is in the kernel for an exception or a
+/// system call; it answers with `CONTEXT_EXCEPTION_REPORTING` and one of the two "active" bits.
+const CONTEXT_EXCEPTION_REQUEST: u32 = 0x4000_0000;
+const CONTEXT_EXCEPTION_REPORTING: u32 = 0x8000_0000;
+const CONTEXT_EXCEPTION_ACTIVE: u32 = 0x0800_0000;
+const CONTEXT_SERVICE_ACTIVE: u32 = 0x1000_0000;
 std::arch::global_asm!(".globl elfo_hijack", "elfo_hijack:", "int3", "ud2");
 
 unsafe extern "C" {
@@ -310,8 +316,14 @@ pub fn poke(i: usize) {
                 return;
             }
             let mut r: Records = std::mem::zeroed();
-            r.0.ContextFlags = CONTEXT_FULL;
-            let ready = GetThreadContext(h, &mut r.0) != 0
+            r.0.ContextFlags = CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST;
+            let got = GetThreadContext(h, &mut r.0) != 0;
+            // An exception being raised (the int3 of a site) has the registers in the kernel
+            // still to be adjusted: moving the thread now would leave it one byte before `hijack`.
+            let raising = r.0.ContextFlags & CONTEXT_EXCEPTION_REPORTING != 0
+                && r.0.ContextFlags & (CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE) != 0;
+            let ready = got
+                && !raising
                 && !l.inside.load(SeqCst)
                 && !in_module(r.0.Rip)
                 // Halfway through a trampoline the guest state is incomplete: try again.
@@ -324,6 +336,7 @@ pub fn poke(i: usize) {
                     r.0.Rsp = host;
                 }
                 r.0.Rip = hijack_address();
+                r.0.ContextFlags = CONTEXT_FULL;
                 SetThreadContext(h, &r.0);
             }
             ResumeThread(h);

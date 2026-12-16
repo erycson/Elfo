@@ -120,3 +120,19 @@ fn a_pending_connect_ends_in_the_fork_child_too() {
         describe(&out)
     );
 }
+
+/// A signal sent while the target is raising the int3 of a system call does not end the process.
+#[test]
+fn signals_during_system_calls() {
+    let out = run_loader(
+        &fixture("musl/sigstorm"),
+        &["20000"],
+        &[("ELFO_NO_TRAMP", "1")],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ok\n",
+        "{}",
+        describe(&out)
+    );
+}
