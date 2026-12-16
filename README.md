@@ -97,7 +97,7 @@ elfo .\busybox echo hi
 - **Graphical programs:** `run --gui`, up to whole desktops (see above).
 - **Sound:** a built-in PulseAudio server plays through Windows with `--gui`; `--device /dev/snd` adds the microphone.
 - **Game controllers:** `--device /dev/input` hands the XInput controllers of Windows to the container, with rumble.
-- **Graphics card:** `--gpus all` runs Vulkan and OpenGL on the card of Windows.
+- **Graphics card:** `--gpus all` runs Vulkan and OpenGL on the card of Windows, and the CUDA driver API, NVML and `nvidia-smi` on an NVIDIA one.
 
 ## How it works
 

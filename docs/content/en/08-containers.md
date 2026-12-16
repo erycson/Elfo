@@ -152,9 +152,9 @@ elfo run --gui --gpus all my-image vkcube
 - Vulkan: Elfo adds a driver to the container (`/usr/share/vulkan/icd.d/elfo.json`) that passes each call to the Vulkan of Windows. The image needs the Vulkan loader (`vulkan-loader` on Alpine, `libvulkan1` on Debian). With `--gui`, programs present to Wayland and X11 windows.
 - OpenGL and OpenGL ES: Mesa draws them over Vulkan (Zink). Elfo sets `GALLIUM_DRIVER=zink` when the image has the Vulkan loader and none of `GALLIUM_DRIVER`, `MESA_LOADER_DRIVER_OVERRIDE` and `LIBGL_ALWAYS_SOFTWARE` is set. Install Mesa as for drawing without the card.
 - Each finished frame is copied back to memory and handed to the compositor, so very large windows cost more than on Linux.
-- No CUDA and no `nvidia-smi`: the card is reached through Vulkan only, and no `/dev/dri` or `/dev/nvidia*` nodes appear.
+- With an NVIDIA card, CUDA, NVML and `nvidia-smi` are there, as with the NVIDIA container toolkit: `libcuda.so.1` and `libnvidia-ml.so.1` pass each call to `nvcuda.dll` and `nvml.dll` of Windows, and `nvidia-smi` runs the one of Windows. Programs that use the driver API run with no CUDA installed on Windows. Programs that use NVIDIA's runtime library (`libcudart`, and so PyTorch) do not yet reach the card: it checks the integrity of the driver, which a forwarded library fails, and they get `Error 103: integrity checks failed`. As in a container, no process of Windows is listed and options that change the card are refused with `Insufficient Permissions`. No `/dev/dri` or `/dev/nvidia*` nodes appear. A forked child of a process that started CUDA gets `CUDA_ERROR_NOT_INITIALIZED`, as on Linux.
 - A program that used the card and then forks children (an editor that starts the game it runs, for example) leaves them without it: they draw OpenGL with the processor and see no Vulkan card. The driver of Windows cannot be carried into a forked process.
-- Tested with an NVIDIA RTX 3090 (`vulkaninfo`, `vkcube` on Wayland, XCB and Xlib, `glxgears` and `es2gears` of Alpine).
+- Tested with an NVIDIA RTX 3090 (`nvidia-smi`, a CUDA kernel and callbacks on Debian, `vulkaninfo`, `vkcube` on Wayland, XCB and Xlib, `glxgears` and `es2gears` of Alpine).
 
 ## Sound
 

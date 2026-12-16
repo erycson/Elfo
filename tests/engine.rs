@@ -1282,3 +1282,45 @@ fn gpus_reach_the_card_and_forks_stay_alive() {
         );
     }
 }
+
+/// `--gpus` also gives CUDA, NVML and `nvidia-smi`, on a host with an NVIDIA card.
+#[test]
+fn gpus_give_cuda_nvml_and_nvidia_smi() {
+    let ld = fixture("alpine-dyn/lib/ld-musl-x86_64.so.1");
+    if !ld.is_file() {
+        eprintln!("skipping: run fixtures/alpine-dyn/fetch.ps1");
+        return;
+    }
+    let (home, ctx) = (folder("home-cuda"), folder("ctx-cuda"));
+    std::fs::copy(fixture("musl/cuda"), ctx.join("cuda")).expect("copy");
+    std::fs::copy(ld, ctx.join("ld-musl-x86_64.so.1")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY ld-musl-x86_64.so.1 /lib/\nCOPY cuda /cuda\nENTRYPOINT [\"/cuda\"]\n",
+    )
+    .expect("write");
+    let o = elfo(&home, &["build", "-t", "cuda", ctx.to_str().expect("utf8")]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["run", "--rm", "--gpus", "all", "cuda"]);
+    if text(&o).starts_with("no library\n") || text(&o).starts_with("cuInit ") {
+        eprintln!("skipping: no CUDA card to use: {}", describe(&o));
+        return;
+    }
+    assert_eq!(
+        text(&o),
+        "card 1 named\nkernel 42 callbacks 13\nby name 0 1\nnvml 0 1 0 0 named\nchild 3\nstatus 0\n",
+        "{}",
+        describe(&o)
+    );
+    let smi = ["run", "--rm", "--gpus", "all", "--entrypoint"];
+    let o = elfo(
+        &home,
+        &[&smi[..], &["/usr/bin/nvidia-smi", "cuda", "-L"]].concat(),
+    );
+    assert!(text(&o).starts_with("GPU 0: "), "{}", describe(&o));
+    let o = elfo(
+        &home,
+        &[&smi[..], &["/usr/bin/nvidia-smi", "cuda", "-pl", "100"]].concat(),
+    );
+    assert_eq!(o.status.code(), Some(4), "{}", describe(&o));
+}
