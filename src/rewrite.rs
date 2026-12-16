@@ -20,7 +20,7 @@
 //! Limitation: an indirect jump (jmp/call through a register or memory) has no known target,
 //! so it is not checked. musl's code does not generate that pattern in the middle of a window.
 
-use crate::elf::{Elf, PF_X};
+use crate::elf::{Elf, Functions, PF_X};
 use crate::fsemu::{self, TEB_FS_OFF};
 use crate::scans::{self, Found};
 use crate::signals::delivery;
@@ -29,6 +29,7 @@ use iced_x86::{
     Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, InstructionInfoFactory,
     MemoryOperand, Mnemonic, OpKind, Register,
 };
+use std::cell::OnceCell;
 use std::sync::{Arc, Mutex};
 use std::{env, ptr, slice};
 use windows_sys::Win32::System::Memory::{
@@ -108,8 +109,18 @@ type Key = ([u64; 2], usize, u64);
 /// what was found in them is looked up without reading them all.
 pub type Origin = [u64; 2];
 
-/// Also says whether all of `code` was read to tell which it is.
-fn built(code: &[u8], ip0: u64, origin: Option<Origin>) -> (Arc<Scan>, bool) {
+/// Where functions start in the code at hand, as offsets into it: asked only to disassemble.
+type Starts<'a> = &'a dyn Fn() -> Vec<u64>;
+
+/// Also says whether all of `code` was read to tell which it is. `offset` is where the code is in
+/// its file.
+fn built(
+    code: &[u8],
+    ip0: u64,
+    origin: Option<Origin>,
+    offset: u64,
+    starts: Starts,
+) -> (Arc<Scan>, bool) {
     let name = origin.unwrap_or_else(|| scans::hash(code));
     let key = (name, code.len(), ip0);
     let mut read = origin.is_none();
@@ -122,10 +133,10 @@ fn built(code: &[u8], ip0: u64, origin: Option<Origin>) -> (Arc<Scan>, bool) {
         Some(found) => restore(code, ip0, &found),
         None => {
             read = true;
-            let (scan, found) = scan_records(code, ip0);
+            let (scan, found) = scan_records(code, ip0, starts);
             if let Some(o) = origin {
                 scans::put(o, code.len(), &found);
-                crate::hostfs::scanned(o[0], code.len() as u64);
+                crate::hostfs::scanned(o[0], code.len() as u64, o[0].wrapping_sub(offset));
             }
             scan
         }
@@ -139,26 +150,26 @@ fn built(code: &[u8], ip0: u64, origin: Option<Origin>) -> (Arc<Scan>, bool) {
 
 /// The disassembly of `code`, from the container's cache when these bytes were seen before.
 fn scan(code: &[u8], ip0: u64) -> Scan {
-    scan_records(code, ip0).0
+    scan_records(code, ip0, &Vec::new).0
 }
 
 /// [`scan`], with the records the cache keeps of it.
-fn scan_records(code: &[u8], ip0: u64) -> (Scan, Vec<Found>) {
+fn scan_records(code: &[u8], ip0: u64, starts: Starts) -> (Scan, Vec<Found>) {
     let hash = scans::hash(code);
     if let Some(found) = scans::get(hash, code.len()) {
         return (restore(code, ip0, &found), found);
     }
-    let out = disassemble(code, ip0);
+    let out = disassemble(code, ip0, &starts());
     let found = found_in(&out, ip0);
     scans::put(hash, code.len(), &found);
     (out, found)
 }
 
 /// What a scan of `code` finds, without looking in or adding to any cache.
-pub fn records(code: &[u8]) -> Vec<Found> {
+pub fn records(code: &[u8], starts: &[u64]) -> Vec<Found> {
     // Offsets alone are kept: where the code would be loaded does not change them.
     const AT: u64 = 0x1_0000_0000;
-    found_in(&disassemble(code, AT), AT)
+    found_in(&disassemble(code, AT, starts), AT)
 }
 
 fn found_in(out: &Scan, ip0: u64) -> Vec<Found> {
@@ -198,20 +209,23 @@ fn restore(code: &[u8], ip0: u64, found: &[Found]) -> Scan {
             });
         } else {
             let begin = f.begin as usize;
+            // A window holds no function start.
             let before: Vec<Instruction> =
-                instructions(&code[begin..at], ip0 + u64::from(f.begin)).collect();
+                instructions(&code[begin..at], ip0 + u64::from(f.begin), &[]).collect();
             out.tramps.extend(fs_tramp(&ins, &before, &[], code, ip0));
         }
     }
     out
 }
 
-fn disassemble(code: &[u8], ip0: u64) -> Scan {
+fn disassemble(code: &[u8], ip0: u64, starts: &[u64]) -> Scan {
     let mut out = Scan::default();
     // Direct jump targets: no window may contain one of them after its start.
-    let mut targets: Vec<u64> = instructions(code, ip0)
+    // A function may be called through a pointer, so its start is one too.
+    let mut targets: Vec<u64> = instructions(code, ip0, starts)
         .filter(|i| !i.is_invalid() && detour_direct(i))
         .map(|i| i.near_branch_target())
+        .chain(starts.iter().map(|s| ip0 + s))
         .collect();
     targets.sort_unstable();
     targets.dedup();
@@ -220,7 +234,7 @@ fn disassemble(code: &[u8], ip0: u64) -> Scan {
     let mut recent: Vec<Instruction> = Vec::with_capacity(LOOK_BACK + 1);
     // End of the last fs window: the window after it must not reach into it.
     let mut claimed = 0;
-    for ins in instructions(code, ip0) {
+    for ins in instructions(code, ip0, starts) {
         if recent.len() == LOOK_BACK {
             recent.remove(0);
         }
@@ -275,15 +289,46 @@ fn emulates_fs() -> bool {
 /// Instructions kept behind the current one: a window covers `JMP_LEN` bytes, at most one each.
 const LOOK_BACK: usize = JMP_LEN as usize + 1;
 
-fn instructions(code: &[u8], ip0: u64) -> impl Iterator<Item = Instruction> + '_ {
+/// The instructions of `code` in a row. The decoding starts anew at each of `starts` (sorted
+/// offsets of functions): what would run across one is not code, but constants. A `nop` that runs
+/// across one is kept: it is padding, and the unwind entry of a signal return starts in it, one
+/// byte before the code.
+fn instructions<'a>(
+    code: &'a [u8],
+    ip0: u64,
+    starts: &'a [u64],
+) -> impl Iterator<Item = Instruction> + 'a {
     let mut decoder = Decoder::with_ip(64, code, ip0, DecoderOptions::NONE);
+    let mut next_start = 0;
+    let go = move |decoder: &mut Decoder, at: usize| {
+        decoder.set_position(at).expect("inside the code");
+        decoder.set_ip(ip0 + at as u64);
+    };
     std::iter::from_fn(move || {
-        while ignored_rex(&code[decoder.position()..]) {
-            let next = decoder.position() + 1;
-            decoder.set_position(next).expect("inside the code");
-            decoder.set_ip(ip0 + next as u64);
+        loop {
+            while ignored_rex(&code[decoder.position()..]) {
+                let next = decoder.position() + 1;
+                go(&mut decoder, next);
+            }
+            if !decoder.can_decode() {
+                return None;
+            }
+            let at = decoder.position() as u64;
+            let instruction = decoder.decode();
+            while starts.get(next_start).is_some_and(|&s| s <= at) {
+                next_start += 1;
+            }
+            match starts.get(next_start) {
+                Some(&s)
+                    if s < decoder.position() as u64
+                        && s < code.len() as u64
+                        && instruction.mnemonic() != Mnemonic::Nop =>
+                {
+                    go(&mut decoder, s as usize);
+                }
+                _ => return Some(instruction),
+            }
         }
-        decoder.can_decode().then(|| decoder.decode())
     })
 }
 
@@ -411,7 +456,7 @@ fn fs_tramp(
     }
     // The window: the access plus, if it is too short for the jmp, what follows it.
     let mut ret = ins.next_ip();
-    let mut after = instructions(&code[(ret - ip0) as usize..], ret);
+    let mut after = instructions(&code[(ret - ip0) as usize..], ret, &[]);
     while ret - begin < JMP_LEN {
         let next = after.next().filter(copyable)?;
         ret = next.next_ip();
@@ -667,16 +712,19 @@ pub fn blocks_from(n: usize) -> Vec<(u64, u64)> {
 /// Rewrites the executable sections of an image loaded at `base`, read from `file`, and returns
 /// the points.
 pub fn rewrite(elf: &Elf, base: u64, file: &[u8]) -> Result<Vec<Instruction>, String> {
-    let code = crate::elf::code_ranges(|at, out| {
+    let read = |at: u64, out: &mut [u8]| {
         let bytes = usize::try_from(at)
             .ok()
             .and_then(|at| file.get(at..at.checked_add(out.len())?));
         bytes.map(|b| out.copy_from_slice(b)).is_some()
-    });
+    };
+    let code = crate::elf::code_ranges(read);
+    let functions = || crate::elf::function_starts(read);
     let mut found = Vec::new();
     for seg in elf.segments.iter().filter(|s| s.flags & PF_X != 0) {
         let at = base + seg.vaddr;
-        found.extend(rewrite_code(at, seg.filesz, seg.offset, code.as_deref(), None).0);
+        let code = code.as_deref();
+        found.extend(rewrite_code(at, seg.filesz, seg.offset, code, None, &functions).0);
     }
     Ok(found)
 }
@@ -689,9 +737,18 @@ pub fn rewrite_code(
     offset: u64,
     code: Option<&[(u64, u64)]>,
     origin: Option<Origin>,
+    functions: &dyn Fn() -> Option<Functions>,
 ) -> (Vec<Instruction>, bool) {
+    // Read at most once, and not at all when the scans are known.
+    let kept = OnceCell::new();
+    let starts_in = |from: u64, to: u64| {
+        kept.get_or_init(functions)
+            .as_ref()
+            .map_or_else(Vec::new, |f| f.within(from, to))
+    };
     let Some(code) = code else {
-        return rewrite_from(addr, len as usize, origin);
+        let starts = || starts_in(offset, offset + len);
+        return rewrite_from(addr, len as usize, origin, offset, &starts);
     };
     let (mut sites, mut read) = (Vec::new(), false);
     for &(from, to) in code {
@@ -701,7 +758,8 @@ pub fn rewrite_code(
         }
         let skip = from - offset;
         let origin = origin.map(|[at, size]| [at + skip, size]);
-        let (found, all) = rewrite_from(addr + skip, (to - from) as usize, origin);
+        let starts = || starts_in(from, to);
+        let (found, all) = rewrite_from(addr + skip, (to - from) as usize, origin, from, &starts);
         sites.extend(found);
         read |= all;
     }
@@ -710,14 +768,21 @@ pub fn rewrite_code(
 
 /// Rewrites `addr..addr+len` (RW memory already filled) and returns the int3 points.
 pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
-    rewrite_from(addr, len, None).0
+    rewrite_from(addr, len, None, 0, &Vec::new).0
 }
 
 /// [`rewrite_range`] of memory that shows `origin`. Also says whether the whole range was read.
-pub fn rewrite_from(addr: u64, len: usize, origin: Option<Origin>) -> (Vec<Instruction>, bool) {
+fn rewrite_from(
+    addr: u64,
+    len: usize,
+    origin: Option<Origin>,
+    offset: u64,
+    starts: Starts,
+) -> (Vec<Instruction>, bool) {
     // SAFETY: the caller guarantees the range is readable and writable guest memory.
     // Borrowed only while scanning: what follows writes over it.
-    let (scan, read) = built(unsafe { mem::slice(addr, len) }, addr, origin);
+    let code = unsafe { mem::slice(addr, len) };
+    let (scan, read) = built(code, addr, origin, offset, starts);
     let mut traps = scan.traps.clone();
     let tramps = &scan.tramps;
     if !tramps.is_empty() && env::var_os(VAR_WITHOUT_TRAMP).is_none() {
@@ -921,13 +986,25 @@ mod tests {
     }
 
     #[test]
+    fn the_decoding_starts_anew_at_a_function() {
+        // Constants that read as the start of `mov rax, imm64`, then a function.
+        let code = [0x48, 0xB8, 0xb8, 39, 0, 0, 0, 0x0f, 0x05, 0xc3];
+        assert!(records(&code, &[]).is_empty());
+        assert_eq!(records(&code, &[2])[0].at, 7);
+        // `nop dword [rax]`, then `mov eax, 15; syscall`, with a start on the last byte of the
+        // nop: the window still begins at the mov.
+        let code = [0x0f, 0x1f, 0x40, 0x00, 0xb8, 15, 0, 0, 0, 0x0f, 0x05, 0xc3];
+        assert_eq!(records(&code, &[3])[0].begin, 4);
+    }
+
+    #[test]
     fn a_table_before_a_function_does_not_move_its_fs_load() {
         // The end of a table, `sub rsp, 0x48` (which the table's last byte swallows), then
         // `mov rax, fs:[0x28]`.
         let code = [
             0x0B, 0x48, 0x83, 0xEC, 0x48, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0, 0xC3,
         ];
-        let fs: Vec<u64> = instructions(&code, 0x1000)
+        let fs: Vec<u64> = instructions(&code, 0x1000, &[])
             .filter(|i| i.segment_prefix() == Register::FS)
             .map(|i| i.ip())
             .collect();

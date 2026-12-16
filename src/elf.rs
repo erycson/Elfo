@@ -108,6 +108,105 @@ pub fn code_ranges(read: impl Fn(u64, &mut [u8]) -> bool) -> Option<Vec<(u64, u6
     (!ranges.is_empty()).then_some(ranges)
 }
 
+/// Where functions start in an ELF file, and so instructions too, from the table that
+/// `.eh_frame_hdr` keeps of its unwind entries. The starts and the executable segments are file
+/// offsets; the starts are sorted, and empty for a file with no such table. `None`: not an ELF.
+pub fn function_starts(read: impl Fn(u64, &mut [u8]) -> bool) -> Option<Functions> {
+    const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+    /// The most program headers and table entries taken from a file.
+    const MOST_HEADERS: u16 = 256;
+    const MOST_STARTS: u32 = 1 << 22;
+    let mut head = [0u8; 64];
+    if !read(0, &mut head) || !head.starts_with(b"\x7fELF\x02\x01") {
+        return None;
+    }
+    let phoff = u64at(&head, 32).ok()?;
+    let count = u16at(&head, 56).ok()?.min(MOST_HEADERS);
+    let mut table = vec![0u8; 56 * usize::from(count)];
+    if u16at(&head, 54).ok()? != 56 || !read(phoff, &mut table) {
+        return None;
+    }
+    // Type, flags, offset, address and size in the file of each segment.
+    let segments: Vec<(u32, u32, u64, u64, u64)> = table
+        .as_chunks::<56>()
+        .0
+        .iter()
+        .filter_map(|p| {
+            Some((
+                u32at(p, 0).ok()?,
+                u32at(p, 4).ok()?,
+                u64at(p, 8).ok()?,
+                u64at(p, 16).ok()?,
+                u64at(p, 32).ok()?,
+            ))
+        })
+        .collect();
+    let code: Vec<(u64, u64, u64)> = segments
+        .iter()
+        .filter(|s| s.0 == PT_LOAD && s.1 & PF_X != 0)
+        .map(|s| (s.3, s.2, s.4))
+        .collect();
+    let mut found = Functions {
+        code: code
+            .iter()
+            .map(|&(_, at, len)| (at, at.saturating_add(len)))
+            .collect(),
+        starts: Vec::new(),
+    };
+    let Some(&(_, _, at, address, _)) = segments.iter().find(|s| s.0 == PT_GNU_EH_FRAME) else {
+        return Some(found);
+    };
+    // Version 1, a pointer and a count of 4 bytes each, and a table of pairs of 4 bytes relative
+    // to the header: what linkers write.
+    let mut header = [0u8; 12];
+    if !read(at, &mut header)
+        || header[0] != 1
+        || !matches!(header[1] & 0x0f, 0x03 | 0x0b)
+        || header[2] != 0x03
+        || header[3] != 0x3b
+    {
+        return Some(found);
+    }
+    let entries = u32at(&header, 8).ok()?.min(MOST_STARTS);
+    let mut pairs = vec![0u8; 8 * entries as usize];
+    if !read(at.checked_add(12)?, &mut pairs) {
+        return Some(found);
+    }
+    found.starts = pairs
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .filter_map(|p| {
+            let relative = i32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            let start = address.wrapping_add_signed(relative.into());
+            code.iter()
+                .find(|&&(from, _, len)| start.wrapping_sub(from) < len)
+                .map(|&(from, offset, _)| offset + (start - from))
+        })
+        .collect();
+    found.starts.sort_unstable();
+    found.starts.dedup();
+    Some(found)
+}
+
+/// See [`function_starts`].
+pub struct Functions {
+    pub code: Vec<(u64, u64)>,
+    pub starts: Vec<u64>,
+}
+
+impl Functions {
+    /// The starts inside `from..to`, counted from `from`.
+    pub fn within(&self, from: u64, to: u64) -> Vec<u64> {
+        let at = self.starts.partition_point(|&s| s < from);
+        self.starts[at..]
+            .iter()
+            .take_while(|&&s| s < to)
+            .map(|s| s - from)
+            .collect()
+    }
+}
+
 pub fn parse(d: &[u8]) -> Result<Elf, String> {
     parse_head(d, d.len() as u64)
 }
@@ -288,6 +387,44 @@ mod tests {
 
 #[cfg(test)]
 mod code_tests {
+    #[test]
+    fn functions_start_where_the_unwind_table_says() {
+        // Two segments: code at offset 0x200 loaded at 0x1200, and the table at 0x100.
+        let mut f = vec![0u8; 0x300];
+        f[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        f[32] = 64;
+        f[54] = 56;
+        f[56] = 2;
+        let headers = [
+            (1u32, 5u32, 0x200u64, 0x1200u64),
+            (0x6474_e550, 4, 0x100, 0x100),
+        ];
+        for (i, (kind, flags, at, address)) in headers.into_iter().enumerate() {
+            let p = 64 + 56 * i;
+            f[p..p + 4].copy_from_slice(&kind.to_le_bytes());
+            f[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
+            f[p + 8..p + 16].copy_from_slice(&at.to_le_bytes());
+            f[p + 16..p + 24].copy_from_slice(&address.to_le_bytes());
+            f[p + 32..p + 40].copy_from_slice(&0x100u64.to_le_bytes());
+        }
+        f[0x100..0x104].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+        f[0x108] = 3; // entries, one of them outside the code
+        for (i, start) in [0x1240i32, 0x1200, 0x5000].into_iter().enumerate() {
+            let at = 0x10c + 8 * i;
+            f[at..at + 4].copy_from_slice(&(start - 0x100).to_le_bytes());
+        }
+        let read = |at: u64, out: &mut [u8]| {
+            let at = at as usize;
+            f.get(at..at + out.len())
+                .map(|b| out.copy_from_slice(b))
+                .is_some()
+        };
+        let found = super::function_starts(read).expect("an ELF file");
+        assert_eq!(found.code, [(0x200, 0x300)]);
+        assert_eq!(found.starts, [0x200, 0x240]);
+        assert_eq!(found.within(0x210, 0x300), [0x30]);
+    }
+
     #[test]
     fn code_is_where_the_executable_sections_are() {
         // A header and three sections: two of code that follow one another, one of data.

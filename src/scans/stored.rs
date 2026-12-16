@@ -84,11 +84,11 @@ impl Store {
     }
 
     /// Scans the places a container names, writing the file as they come, until the sender goes.
-    pub fn keep(mut self, asked: &Receiver<(u64, u64)>) {
+    pub fn keep(mut self, asked: &Receiver<(u64, u64, u64)>) {
         while let Ok(first) = asked.recv() {
             let mut new = false;
-            for (at, len) in std::iter::once(first).chain(asked.try_iter()) {
-                new |= self.add(at, len);
+            for (at, len, file_at) in std::iter::once(first).chain(asked.try_iter()) {
+                new |= self.add(at, len, file_at);
             }
             if new {
                 self.write();
@@ -96,7 +96,20 @@ impl Store {
         }
     }
 
-    fn add(&mut self, at: u64, len: u64) -> bool {
+    /// Reads `out.len()` bytes of the image at `at`.
+    fn read(&self, at: u64, out: &mut [u8]) -> bool {
+        let mut read = 0;
+        while read < out.len() {
+            match self.image.seek_read(&mut out[read..], at + read as u64) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => read += n,
+            }
+        }
+        true
+    }
+
+    /// Scans the `len` bytes at `at`, code of the ELF file that starts at `file_at`.
+    fn add(&mut self, at: u64, len: u64, file_at: u64) -> bool {
         let inside = at
             .checked_add(len)
             .is_some_and(|end| end <= self.identity[2]);
@@ -108,15 +121,30 @@ impl Store {
         {
             return false;
         }
-        let mut code = vec![0; len as usize];
-        let mut read = 0;
-        while read < code.len() {
-            match self.image.seek_read(&mut code[read..], at + read as u64) {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => read += n,
-            }
+        // The container names the file too: it is believed only if the code is in that file's
+        // code, so that the functions taken are those of these bytes.
+        let Some(from) = at.checked_sub(file_at) else {
+            return false;
+        };
+        let read = |offset: u64, out: &mut [u8]| {
+            file_at
+                .checked_add(offset)
+                .is_some_and(|at| self.read(at, out))
+        };
+        let Some(functions) = crate::elf::function_starts(read) else {
+            return false;
+        };
+        let to = from + len;
+        if !functions.code.iter().any(|&(a, b)| a <= from && to <= b) {
+            return false;
         }
-        self.table.insert((at, len), crate::rewrite::records(&code));
+        let mut code = vec![0; len as usize];
+        if !self.read(at, &mut code) {
+            return false;
+        }
+        let starts = functions.within(from, to);
+        self.table
+            .insert((at, len), crate::rewrite::records(&code, &starts));
         true
     }
 
@@ -200,21 +228,33 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
         std::fs::create_dir_all(&dir).expect("folder");
         let path = dir.join(format!("scans-{}.flat", std::process::id()));
-        // mov eax, 39; syscall; ret, some way into the image.
-        let mut image = vec![0u8; 100];
+        // An ELF file some way into the image: one executable segment with mov eax, 39; syscall;
+        // ret after the headers.
+        let mut image = vec![0u8; 100 + 120];
+        let elf = &mut image[100..];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[32] = 64; // e_phoff
+        elf[54] = 56; // e_phentsize
+        elf[56] = 1; // e_phnum
+        elf[64] = 1; // PT_LOAD
+        elf[68] = 5; // readable and executable
+        elf[64 + 32] = 128; // p_filesz
+        let code = image.len() as u64;
         image.extend_from_slice(&[0xb8, 39, 0, 0, 0, 0x0f, 0x05, 0xc3]);
         std::fs::write(&path, &image).expect("image");
         let file = File::open(&path).expect("open");
         let store = Store::open(&path, &file).expect("an image of the store");
         let (to, asked) = std::sync::mpsc::channel();
         // Past the end of the image: not read.
-        to.send((100, 1000)).expect("send");
-        to.send((100, 8)).expect("send");
+        to.send((code, 1000, 100)).expect("send");
+        // Named as code of a file that is not there: not kept.
+        to.send((code, 8, 0)).expect("send");
+        to.send((code, 8, 100)).expect("send");
         drop(to);
         store.keep(&asked);
         let again = Store::open(&path, &file).expect("an image of the store");
         assert_eq!(again.table.len(), 1);
-        assert_eq!(again.table[&(100, 8)][0].at, 5);
+        assert_eq!(again.table[&(code, 8)][0].at, 5);
         // Another image in the same place gets none of it.
         image.push(0);
         std::fs::write(&path, &image).expect("image");
