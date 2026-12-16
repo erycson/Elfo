@@ -34,7 +34,8 @@ sound, game controllers, the graphics card and a much larger GUI.
   `oci-layout://` contexts; `buildx du`, `prune` and `history`.
 - **Build cache shared with BuildKit:** `--cache-to` and `--cache-from` with `registry`,
   `local`, `inline`, `s3`, `azblob` and `gha` write and read BuildKit's format and keys, in `min` and
-  `max` mode: each of the two uses what the other built.
+  `max` mode: each of the two uses what the other built, including
+  the steps after an `ADD` of a URL or of a git repository.
 - **Compose:** provider services and models; `uid`, `gid` and `mode` of secrets and configs;
   `delay` and `window` of the restart policy; services start and stop in parallel.
 - **Networks:** addresses from the configured subnets, IPv6, the embedded DNS server over UDP and
@@ -58,6 +59,10 @@ sound, game controllers, the graphics card and a much larger GUI.
 
 ### Fixed
 
+- `ADD` of a git repository into a folder wrote the folder twice, which left a broken whiteout
+  in the layers of later steps.
+- `ADD --checksum` of a git repository accepts the id of an annotated tag, and a downloaded file
+  is named after `Content-Disposition` when no name is given, as with BuildKit.
 - A process run as a named or numbered user had no supplementary groups: it now gets the primary
   group and the ones /etc/group lists for the user, as with Docker.
 - /proc/sys/kernel/random (`uuid`, `boot_id` and the entropy values) did not exist.

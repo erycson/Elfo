@@ -583,40 +583,48 @@ impl GitSource {
         self
     }
 
+    /// What the build cache of BuildKit names this source: the commit its reference stands
+    /// for, asked of the repository, and what changes the files made of it.
+    pub fn cache_key(&self, token: Option<&Path>) -> Result<String, String> {
+        let auth = git_auth(token)?;
+        let git = |args: &[&str]| run_git(&auth, None, args);
+        let is_commit =
+            |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit());
+        let (commit, used) = if is_commit(&self.reference) {
+            (self.reference.clone(), self.reference.clone())
+        } else {
+            let mut wanted = self.reference.clone();
+            if wanted.is_empty() {
+                let head = git(&["ls-remote", "--symref", "--", &self.url, "HEAD"])?;
+                wanted = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("ref: ")?.split_once('\t'))
+                    .map(|x| x.0.to_string())
+                    .ok_or("the repository has no default branch")?;
+            }
+            let peeled = format!("{wanted}^{{}}");
+            let out = git(&["ls-remote", "--", &self.url, &wanted, &peeled])?;
+            resolve_ref(&out, &wanted, self.keep)
+                .ok_or_else(|| format!("repository does not contain ref {wanted}"))?
+        };
+        let mut key = commit;
+        if self.keep {
+            key = format!("{key}.git#{used}");
+        }
+        if !self.subdir.is_empty() {
+            key = format!("{key}:{}", self.subdir);
+        }
+        Ok(key)
+    }
+
     /// Clones into a scratch folder. Returns the folder asked for and the one to remove.
     /// `token` is the file of the `GIT_AUTH_TOKEN` secret.
     pub fn fetch(&self, token: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = scratch(&format!("git{n}"))?;
-        let mut auth = Vec::new();
-        if let Some(t) = token {
-            let t = std::fs::read_to_string(t).map_err(|e| e.to_string())?;
-            let basic = crate::registry::base64(format!("x-access-token:{}", t.trim()).as_bytes());
-            auth = vec![
-                "-c".to_string(),
-                format!("http.extraheader=Authorization: basic {basic}"),
-            ];
-        }
-        let git = |args: &[&str]| -> Result<String, String> {
-            let out = std::process::Command::new("git")
-                .args(&auth)
-                .arg("-C")
-                .arg(&dir)
-                .args(args)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()
-                .map_err(|e| format!("git is needed for a git context: {e}"))?;
-            if out.status.success() {
-                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-            } else {
-                Err(format!(
-                    "git {}: {}",
-                    args.first().unwrap_or(&""),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ))
-            }
-        };
+        let auth = git_auth(token)?;
+        let git = |args: &[&str]| run_git(&auth, Some(&dir), args);
         // The files keep the line endings of the repository.
         git(&["init", "-q"])?;
         git(&["config", "core.autocrlf", "false"])?;
@@ -635,7 +643,9 @@ impl GitSource {
         }
         if !self.checksum.is_empty() {
             let head = git(&["rev-parse", "HEAD"])?;
-            if !head.starts_with(&self.checksum) {
+            // The id of an annotated tag is as good as that of its commit.
+            let tag = git(&["rev-parse", "FETCH_HEAD"]).unwrap_or_default();
+            if !head.starts_with(&self.checksum) && !tag.starts_with(&self.checksum) {
                 return Err(format!("expected checksum {}, got {head}", self.checksum));
             }
         }
@@ -657,6 +667,66 @@ impl GitSource {
             crate::files::host_join(&dir, &self.subdir)?
         };
         Ok((root, dir))
+    }
+}
+
+/// The object and the reference `wanted` stands for in the output of `git ls-remote`: a
+/// branch before a tag of the same name, and the commit of an annotated tag unless the `.git`
+/// folder is kept.
+fn resolve_ref(refs: &str, wanted: &str, keep: bool) -> Option<(String, String)> {
+    let short = |p: &str| wanted.strip_prefix(p).unwrap_or(wanted);
+    let partial = format!("refs/{}", short("refs/"));
+    let head = format!("refs/heads/{}", short("refs/heads/"));
+    let tag = format!("refs/tags/{}", short("refs/tags/"));
+    let find = |name: &str| {
+        refs.lines()
+            .filter_map(|l| l.split_once('\t'))
+            .find(|(_, r)| *r == name)
+            .map(|(id, _)| (id.to_string(), name.to_string()))
+    };
+    if let Some(found) = find(&partial).or_else(|| find(&head)) {
+        return Some(found);
+    }
+    let (object, used) = find(&tag)?;
+    match find(&format!("{tag}^{{}}")) {
+        Some((commit, _)) if !keep => Some((commit, used)),
+        _ => Some((object, used)),
+    }
+}
+
+/// The `-c` arguments that give git the token of the `GIT_AUTH_TOKEN` secret.
+fn git_auth(token: Option<&Path>) -> Result<Vec<String>, String> {
+    let Some(file) = token else {
+        return Ok(Vec::new());
+    };
+    let token = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+    let basic = crate::registry::base64(format!("x-access-token:{}", token.trim()).as_bytes());
+    Ok(vec![
+        "-c".to_string(),
+        format!("http.extraheader=Authorization: basic {basic}"),
+    ])
+}
+
+/// Runs git, in `dir` if given; its output.
+fn run_git(auth: &[String], dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
+    let mut command = std::process::Command::new("git");
+    command.args(auth);
+    if let Some(dir) = dir {
+        command.arg("-C").arg(dir);
+    }
+    let out = command
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("git is needed for a git context: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "git {}: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
     }
 }
 

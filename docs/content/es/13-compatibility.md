@@ -27,7 +27,7 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 ## Aún diferente
 
 - La memoria más swap cuenta las páginas con contenido y los datos de todo `read`. Una página que el programa llena de ceros con sus propias instrucciones (`memset` en memoria nueva) la devuelve Windows si la pagina antes de que el loader mire, y entonces no se cuenta.
-- La caché del build es la de BuildKit (registro, local, inline, S3, Azure Blob, GitHub Actions), pero un paso se ejecuta de nuevo, y queda fuera de la exportación, cuando su clave no se puede derivar con exactitud: fuentes git y HTTP y las operaciones de diff y de build anidado. Los pasos sobre una imagen base que solo Elfo tiene (construida y no enviada) quedan en caché solo para Elfo.
+- La caché del build es la de BuildKit (registro, local, inline, S3, Azure Blob, GitHub Actions). Los pasos sobre una imagen base que solo Elfo tiene (construida y no enviada) quedan en caché solo para Elfo.
 - Un `COPY` del contexto coincide cuando los archivos tienen los mismos modos. Elfo, como un cliente en Linux, envía `0644`, o `0755` para programas; un cliente `docker` en Windows envía `0755` en todos los archivos, así que su caché no se usa en esos pasos ni en los siguientes.
 - Las redes `macvlan` e `ipvlan` no alcanzan la red física: una MAC separada o una dirección nueva en la tarjeta requiere un controlador o derechos de administrador.
 - SCTP no tiene multihoming, así que un par muestra una sola dirección, y los programas de Windows no alcanzan un puerto SCTP.

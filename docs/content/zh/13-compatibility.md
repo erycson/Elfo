@@ -27,7 +27,7 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 ## 仍有差异
 
 - 内存加 swap 会计入有内容的页面和每次 `read` 写入的数据。程序用自身指令清零的页面（对新内存做 `memset`），如果在 loader 查看之前就被 Windows 换出，会被系统直接回收，因而不计入。
-- 构建缓存采用 BuildKit 的格式（registry、local、inline、S3、Azure Blob、GitHub Actions），但当某一步的键无法精确推导时，它会重新执行且不会导出：git 与 HTTP 源，以及 diff 和嵌套构建操作。基于只有 Elfo 拥有的基础镜像（本地构建且未推送）的步骤，其缓存只有 Elfo 能使用。
+- 构建缓存采用 BuildKit 的格式（registry、local、inline、S3、Azure Blob、GitHub Actions）。基于只有 Elfo 拥有的基础镜像（本地构建且未推送）的步骤，其缓存只有 Elfo 能使用。
 - 仅当文件权限相同时，从构建上下文 `COPY` 才能命中。Elfo 与 Linux 上的客户端一样发送 `0644`（程序为 `0755`）；Windows 上的 `docker` 客户端把所有文件都按 `0755` 发送，因此它的缓存在这些步骤及其之后的步骤上不会被使用。
 - `macvlan` 和 `ipvlan` 网络无法到达物理网络：独立的 MAC 或在网卡上增加地址需要驱动程序或管理员权限。
 - SCTP 不支持多宿主，因此对端只显示一个地址，Windows 程序也无法访问 SCTP 端口。

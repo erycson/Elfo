@@ -191,11 +191,36 @@ pub fn http(
 }
 
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    Ok(download(url)?.body)
+}
+
+/// A file of a web server, with what its headers say of it.
+pub struct Download {
+    pub body: Vec<u8>,
+    /// `Last-Modified`, as sent.
+    pub modified: Option<String>,
+    /// The `filename` of `Content-Disposition`.
+    pub name: Option<String>,
+}
+
+pub fn download(url: &str) -> Result<Download, String> {
     let r = get(url, &[])?;
     if r.status != 200 {
         return Err(format!("{url}: HTTP {}", r.status));
     }
-    Ok(r.body)
+    let modified = header(&r, "Last-Modified").map(str::to_string);
+    let name = header(&r, "Content-Disposition").and_then(|d| {
+        d.split(';').find_map(|p| {
+            let (k, v) = p.trim().split_once('=')?;
+            k.eq_ignore_ascii_case("filename")
+                .then(|| v.trim_matches('"').to_string())
+        })
+    });
+    Ok(Download {
+        body: r.body,
+        modified,
+        name,
+    })
 }
 
 fn header<'a>(r: &'a Response, name: &str) -> Option<&'a str> {

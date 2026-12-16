@@ -23,6 +23,8 @@ pub fn root_key(of: &str, output: i64) -> String {
 /// A JSON value written as Go's `encoding/json` writes it: fields in the order given.
 enum J {
     Obj(Vec<(&'static str, J)>),
+    /// A Go map: its keys in order.
+    Map(BTreeMap<String, J>),
     Arr(Vec<J>),
     Str(String),
     Num(i64),
@@ -75,6 +77,18 @@ impl J {
                 }
                 out.push(']');
             }
+            J::Map(entries) => {
+                out.push('{');
+                for (i, (name, value)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    text(name, out);
+                    out.push(':');
+                    value.write(out);
+                }
+                out.push('}');
+            }
             J::Str(s) => text(s, out),
             J::Num(n) => out.push_str(&n.to_string()),
             J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -107,6 +121,10 @@ enum T {
     Ints,
     Msg(Schema),
     Msgs(Schema),
+    /// `map<string, string>`.
+    StrMap,
+    /// `map<string, Message>`.
+    MsgMap(Schema),
     /// The `oneof` of `UserOpt`, which Go writes under the name of its interface field.
     User,
 }
@@ -217,6 +235,17 @@ const SYMLINK: Schema = &[
 ];
 const MERGE_INPUT: Schema = &[(1, "input", T::Int)];
 const MERGE: Schema = &[(1, "inputs", T::Msgs(MERGE_INPUT))];
+const DIFF_INPUT: Schema = &[(1, "input", T::Int)];
+const DIFF: Schema = &[
+    (1, "lower", T::Msg(DIFF_INPUT)),
+    (2, "upper", T::Msg(DIFF_INPUT)),
+];
+const BUILD_INPUT: Schema = &[(1, "input", T::Int)];
+const BUILD: Schema = &[
+    (1, "builder", T::Int),
+    (2, "inputs", T::MsgMap(BUILD_INPUT)),
+    (4, "attrs", T::StrMap),
+];
 
 fn last(data: &[u8], field: u32) -> Option<Value<'_>> {
     proto::fields(data)
@@ -276,6 +305,25 @@ fn go(data: &[u8], schema: Schema) -> J {
                 let all = ints(data, number);
                 (!all.is_empty()).then_some(J::Arr(all))
             }
+            T::StrMap => {
+                let all: BTreeMap<String, J> = proto::map(data, number)
+                    .into_iter()
+                    .map(|(k, v)| (k, J::Str(v)))
+                    .collect();
+                (!all.is_empty()).then_some(J::Map(all))
+            }
+            T::MsgMap(inner) => {
+                let all: BTreeMap<String, J> = proto::all(data, number)
+                    .map(|entry| {
+                        let value = match last(entry, 2) {
+                            Some(Value::Bytes(m)) => go(m, inner),
+                            _ => J::Obj(Vec::new()),
+                        };
+                        (proto::string(entry, 1), value)
+                    })
+                    .collect();
+                (!all.is_empty()).then_some(J::Map(all))
+            }
             _ => match (kind, last(data, number)) {
                 (T::Str, Some(Value::Bytes(s))) if !s.is_empty() => {
                     Some(J::Str(String::from_utf8_lossy(s).into_owned()))
@@ -322,8 +370,35 @@ pub fn image(manifest: &str, of: Option<&[u8]>, layer_limit: Option<i64>) -> Str
     if let Some(limit) = layer_limit {
         fields.push(("Limit", J::Num(limit)));
     }
-    let key = J::Obj(fields).digest();
+    source(&J::Obj(fields).digest())
+}
+
+/// The digest of a source operation whose source gives `key`.
+pub fn source(key: &str) -> String {
     digest(format!("buildkit.source.v0:{key}").as_bytes())
+}
+
+/// The key of an HTTP source: the name and attributes of the file, its checksum and the
+/// `Last-Modified` of the server (none when the checksum was given).
+pub fn http(
+    name: &str,
+    perm: u32,
+    uid: u32,
+    gid: u32,
+    checksum: &str,
+    modified: Option<&str>,
+) -> String {
+    let mut fields = vec![
+        ("Filename", J::Str(name.to_string())),
+        ("Perm", J::Num(perm.into())),
+        ("UID", J::Num(uid.into())),
+        ("GID", J::Num(gid.into())),
+        ("Checksum", J::Str(checksum.to_string())),
+    ];
+    if let Some(modified) = modified {
+        fields.push(("LastModTime", J::Str(modified.to_string())));
+    }
+    J::Obj(fields).digest()
 }
 
 /// What `contenthash` is asked about one path of an input.
@@ -638,10 +713,21 @@ pub fn file(file: &[u8], inputs: usize) -> Option<CacheMap> {
 
 /// `MergeOp.CacheMap`.
 pub fn merge(merge: &[u8], inputs: usize) -> CacheMap {
-    let all = vec![
-        ("Type", J::Str("buildkit.merge.v0".into())),
-        ("Merge", go(merge, MERGE)),
-    ];
+    plain("buildkit.merge.v0", "Merge", go(merge, MERGE), inputs)
+}
+
+/// `DiffOp`: the operation alone, linked to its inputs.
+pub fn diff(diff: &[u8], inputs: usize) -> CacheMap {
+    plain("buildkit.diff.v0", "Diff", go(diff, DIFF), inputs)
+}
+
+/// `BuildOp`, under the field name BuildKit gives it.
+pub fn build(build: &[u8], inputs: usize) -> CacheMap {
+    plain("buildkit.build.v0", "Exec", go(build, BUILD), inputs)
+}
+
+fn plain(kind: &str, name: &'static str, op: J, inputs: usize) -> CacheMap {
+    let all = vec![("Type", J::Str(kind.into())), (name, op)];
     CacheMap {
         digest: J::Obj(all).digest(),
         deps: (0..inputs).map(|_| Dep::default()).collect(),
@@ -897,15 +983,24 @@ fn selected(nodes: &Nodes, s: &Selector) -> Option<String> {
 }
 
 /// `NewContentHashFunc`: the content key of the selected paths of an input. `context` says the
-/// input is a folder of the client, whose root has no header of its own.
+/// input is a folder of the client, whose root has no header of its own; the root of any
+/// other input has that of a folder of mode 0755 unless its files say otherwise.
 pub fn content(nodes: &Nodes, selectors: &[Selector], context: bool) -> Option<String> {
     let mut all = Vec::new();
     for s in selectors {
-        if !context && !s.reads_some() && clean(&s.path) == "/" {
-            return None;
-        }
         all.push(if s.reads_some() {
             selected(nodes, s)?
+        } else if !context && clean(&s.path) == "/" && !nodes.contains_key("/") {
+            let mut rooted = nodes.clone();
+            let root = Node {
+                path: "/".to_string(),
+                mode: S_IFDIR | 0o755,
+                uid: 0,
+                gid: 0,
+                data: Vec::new().into(),
+            };
+            rooted.insert("/".to_string(), root);
+            folder(&rooted, "/")?
         } else {
             path_digest(nodes, &s.path, s.follow)?
         });

@@ -13,6 +13,7 @@ use crate::image::{self, Config, Node};
 use crate::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// One output of an operation.
@@ -194,6 +195,36 @@ fn strings(data: &[u8], field: u32) -> Vec<String> {
         .collect()
 }
 
+/// The repository a `git://` source stands for, with its reference and options.
+fn git_source(rest: &str, attrs: &BTreeMap<&str, &str>) -> crate::builder::GitSource {
+    let url = attrs
+        .get("git.fullurl")
+        .map_or_else(|| format!("https://{rest}"), ToString::to_string);
+    let url = match rest.split_once('#') {
+        Some((_, f)) if !url.contains('#') => format!("{url}#{f}"),
+        _ => url,
+    };
+    crate::builder::GitSource::parse(&url)
+        .keep(attrs.get("git.keepgitdir") == Some(&"true"))
+        .check(attrs.get("git.checksum").copied())
+}
+
+/// The name of the file of an HTTP source, as BuildKit chooses it: the one asked for, the
+/// one the server gives, the last of the path of the URL.
+fn file_name(url: &str, asked: Option<&str>, served: Option<&str>) -> String {
+    let path = url.split_once("://").map_or(url, |x| x.1);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let name = asked
+        .filter(|n| !n.is_empty())
+        .or(served.filter(|n| !n.is_empty() && !n.ends_with('/')))
+        .or(path.split_once('/').map(|x| x.1.trim_end_matches('/')))
+        .unwrap_or("");
+    match name.trim().rsplit('/').next() {
+        Some("" | "." | "..") | None => "download".to_string(),
+        Some(name) => name.to_string(),
+    }
+}
+
 pub struct Solver<'a, 'b> {
     p: &'a Request<'b>,
     /// The folder of `local://dockerfile`.
@@ -212,6 +243,8 @@ pub struct Solver<'a, 'b> {
     keys: HashMap<(String, i64), Option<usize>>,
     /// The operations the cache did not have.
     missed: HashSet<String>,
+    /// The files of web servers already asked for: a key takes what the source takes.
+    downloads: HashMap<String, Rc<crate::registry::Download>>,
 }
 
 /// What the BuildKit cache needs of an operation.
@@ -234,6 +267,7 @@ impl<'a, 'b> Solver<'a, 'b> {
             placed: false,
             keys: HashMap::new(),
             missed: HashSet::new(),
+            downloads: HashMap::new(),
         }
     }
 
@@ -352,6 +386,10 @@ impl<'a, 'b> Solver<'a, 'b> {
                 .filter(|&o| o >= 0)
                 .collect();
             (buildkit::file(file, count)?, outputs)
+        } else if let Some(diff) = message(op, 7) {
+            (buildkit::diff(diff, count), vec![0])
+        } else if let Some(build) = message(op, 5) {
+            (buildkit::build(build, count), vec![0])
         } else {
             (buildkit::merge(message(op, 6)?, count), vec![0])
         };
@@ -377,7 +415,17 @@ impl<'a, 'b> Solver<'a, 'b> {
     fn new_key(&mut self, digest: &str, index: i64) -> Option<usize> {
         if let Some(source) = message(self.ops.get(digest)?, 3) {
             let identifier = proto::string(source, 1);
-            let name = identifier.strip_prefix("docker-image://")?;
+            if identifier.starts_with("local://") {
+                return None;
+            }
+            let Some(name) = identifier.strip_prefix("docker-image://") else {
+                let of = self.source_key(&identifier, &proto::map(source, 2))?;
+                if index != 0 {
+                    return None;
+                }
+                let mut session = self.p.cache.buildkit.borrow_mut();
+                return Some(session.graph.key(buildkit::root_key(&of, 0), 0));
+            };
             let (tagged, pinned) = name.split_once('@')?;
             // The key names what is pinned: the image here must be that one. An image only
             // Elfo has is pinned to its id, a key BuildKit never derives.
@@ -420,6 +468,72 @@ impl<'a, 'b> Solver<'a, 'b> {
             }
         }
         Some(key)
+    }
+
+    /// The key BuildKit gives a git or HTTP source. None if it is not known without what
+    /// Elfo does not do, or the source does not answer.
+    fn source_key(&mut self, identifier: &str, attrs: &[(String, String)]) -> Option<String> {
+        let attrs: BTreeMap<&str, &str> = attrs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (scheme, rest) = identifier.split_once("://")?;
+        let other = |prefix: &str| attrs.keys().any(|k| k.starts_with(prefix));
+        match scheme {
+            "git" => {
+                if ["git.mtime", "git.skipsubmodules", "git.bundle", "git.sig"]
+                    .iter()
+                    .chain(&["git.fetchbycommit", "git.checkoutbundle"])
+                    .any(|p| other(p))
+                {
+                    return None;
+                }
+                let token = self.p.secrets.iter().find(|(k, _)| k == "GIT_AUTH_TOKEN");
+                let key = git_source(rest, &attrs)
+                    .cache_key(token.map(|(_, f)| f.as_path()))
+                    .ok()?;
+                Some(buildkit::source(&key))
+            }
+            "http" | "https" => {
+                if ["http.header", "http.authheadersecret", "http.sig"]
+                    .iter()
+                    .any(|p| other(p))
+                {
+                    return None;
+                }
+                let number = |a: &str| attrs.get(a).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let manual = attrs.get("http.filename").copied();
+                let (name, checksum, modified) = match attrs.get("http.checksum") {
+                    Some(sum) => (file_name(identifier, manual, None), sum.to_string(), None),
+                    None => {
+                        let got = self.download(identifier).ok()?;
+                        (
+                            file_name(identifier, manual, got.name.as_deref()),
+                            format!("sha256:{}", crate::sha256::hex(&got.body)),
+                            got.modified.clone(),
+                        )
+                    }
+                };
+                Some(buildkit::source(&buildkit::http(
+                    &name,
+                    number("http.perm"),
+                    number("http.uid"),
+                    number("http.gid"),
+                    &checksum,
+                    modified.as_deref(),
+                )))
+            }
+            _ => None,
+        }
+    }
+
+    fn download(&mut self, url: &str) -> Result<Rc<crate::registry::Download>, String> {
+        if let Some(got) = self.downloads.get(url) {
+            return Ok(got.clone());
+        }
+        let got = Rc::new(crate::registry::download(url)?);
+        self.downloads.insert(url.to_string(), got.clone());
+        Ok(got)
     }
 
     /// Links `keys` to the content of the input `at`, solved as `from`.
@@ -736,19 +850,13 @@ impl<'a, 'b> Solver<'a, 'b> {
                 self.files(rest, &only, &exclude)
             }
             "git" => {
-                let url =
-                    attr("git.fullurl").map_or_else(|| format!("https://{rest}"), str::to_string);
-                let fragment = rest.split_once('#').map(|(_, f)| f);
-                let url = match fragment {
-                    Some(f) if !url.contains('#') => format!("{url}#{f}"),
-                    _ => url,
-                };
-                let keep = attr("git.keepgitdir") == Some("true");
                 let token = self.p.secrets.iter().find(|(k, _)| k == "GIT_AUTH_TOKEN");
-                let (root, scratch) = crate::builder::GitSource::parse(&url)
-                    .keep(keep)
-                    .check(attr("git.checksum"))
-                    .fetch(token.map(|(_, f)| f.as_path()))?;
+                let attrs = attrs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let (root, scratch) =
+                    git_source(rest, &attrs).fetch(token.map(|(_, f)| f.as_path()))?;
                 let mut nodes = Nodes::new();
                 let copied = host_copy(&mut nodes, &root, "", "/", (0, 0), &Ignore(Vec::new()));
                 let _ = std::fs::remove_dir_all(scratch);
@@ -756,24 +864,21 @@ impl<'a, 'b> Solver<'a, 'b> {
                 Ok(fresh(nodes))
             }
             "http" | "https" => {
-                let data = crate::registry::fetch(&identifier)?;
+                let got = self.download(&identifier)?;
+                let data = got.body.clone();
                 if let Some(sum) = attr("http.checksum") {
                     let got = format!("sha256:{}", crate::sha256::hex(&data));
                     if got != sum {
                         return Err(format!("digest mismatch {got}: {sum}"));
                     }
                 }
-                let last = rest.split(['?', '#']).next().unwrap_or(rest);
-                let name = attr("http.filename")
-                    .or_else(|| last.rsplit_once('/').map(|x| x.1))
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or("index");
+                let name = file_name(&identifier, attr("http.filename"), got.name.as_deref());
                 let number = |a: &str| attr(a).and_then(|v| v.parse::<u32>().ok());
                 let mode = number("http.perm").unwrap_or(0o600) & 0o7777;
                 let mut nodes = Nodes::new();
                 put(
                     &mut nodes,
-                    &normalize(name),
+                    &normalize(&name),
                     S_IFREG | mode,
                     number("http.uid").unwrap_or(0),
                     number("http.gid").unwrap_or(0),
@@ -1438,7 +1543,8 @@ fn copy_action(copy: &[u8], nodes: &mut Nodes, from: &Nodes) -> Result<(), Strin
         }
         let name = source.rsplit('/').next().unwrap_or_default();
         if node.mode & S_IFMT == S_IFDIR {
-            let target = if contents || !is_dir(nodes, &dest) && !into {
+            // The root of the source has no name to make a folder of.
+            let target = if contents || name.is_empty() || !is_dir(nodes, &dest) && !into {
                 dest.clone()
             } else {
                 join(&dest, name)
