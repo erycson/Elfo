@@ -210,7 +210,14 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     if rules.closed {
         crate::ports::close();
     }
-    crate::ports::join_project(&m.project, m.service_index);
+    // Two stores may hold projects of the same name: their services never meet.
+    let home = crate::store::home();
+    let project = if m.project.is_empty() {
+        String::new()
+    } else {
+        format!("{}|{}", home.to_string_lossy().to_lowercase(), m.project)
+    };
+    crate::ports::join_project(&project, m.service_index);
     // Docker names a container after its id when no `hostname` is given.
     let hostname = if m.hostname.is_empty() {
         std::env::var(VAR_HOSTNAME).unwrap_or_default()
