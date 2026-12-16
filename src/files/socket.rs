@@ -23,6 +23,7 @@ use std::sync::{
 };
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+use windows_sys::Wdk::Foundation::NtClose;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Networking::WinSock as ws;
 use windows_sys::Win32::System::Memory::{
@@ -62,6 +63,9 @@ struct Connection {
     socket: AtomicUsize,
     /// Host options set so far, to set again on a replacement.
     options: Mutex<Vec<(i32, i32, Vec<u8>)>>,
+    /// Threads inside a blocking host `connect` of this socket. A forked child copies the count
+    /// and not the threads.
+    connecting: AtomicUsize,
 }
 
 /// Where a `connect` is: its state (0 none, 1 running, 2 ended) and the error to deliver.
@@ -366,8 +370,16 @@ impl Drop for Socket {
         if let Some((c, side)) = self.channel() {
             scm_rights::release(c, side);
         }
-        // SAFETY: the sockets belong to this structure alone.
-        unsafe { ws::closesocket(self.s()) };
+        // In a forked child, a `connect` of the parent's thread is still counted by Winsock here,
+        // and `closesocket` would wait for a thread that does not exist. Closing the handle is all
+        // the kernel needs.
+        if crate::process::cloned() && self.connection.connecting.load(Ordering::SeqCst) != 0 {
+            // SAFETY: this process's handle of the socket, not used again.
+            unsafe { NtClose(self.s() as HANDLE) };
+        } else {
+            // SAFETY: the sockets belong to this structure alone.
+            unsafe { ws::closesocket(self.s()) };
+        }
         for other in self.others().into_iter().flatten() {
             // SAFETY: as above.
             unsafe { ws::closesocket(other) };
@@ -1519,8 +1531,10 @@ impl Socket {
         self.connection.share_outcome();
         self.connection.outcome().state.store(1, Ordering::SeqCst);
         let this = Arc::clone(&self.connection);
+        this.connecting.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             let e = connect_error(host_connect(&this, family, &h));
+            this.connecting.fetch_sub(1, Ordering::SeqCst);
             this.outcome().error.store(e, Ordering::SeqCst);
             this.outcome().state.store(2, Ordering::SeqCst);
         });
@@ -1574,8 +1588,10 @@ impl Socket {
         let (family, h) = (self.replaceable(), h.to_vec());
         let this = Arc::clone(&self.connection);
         let (tx, rx) = std::sync::mpsc::channel();
+        this.connecting.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             let e = connect_error(host_connect(&this, family, &h));
+            this.connecting.fetch_sub(1, Ordering::SeqCst);
             let _ = tx.send(e);
         });
         let deadline = self.deadline_tx.load(Ordering::Relaxed);

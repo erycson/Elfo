@@ -7,7 +7,25 @@
 #include <stdio.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+static long seconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec;
+}
+
+// Forks with the connect pending; the child ends at once, closing its copy of the socket.
+static void leave(int s, int close_first) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (close_first)
+            close(s);
+        _exit(0);
+    }
+    waitpid(pid, 0, 0);
+}
 
 int main(void) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -18,6 +36,9 @@ int main(void) {
         puts("not pending");
         return 0;
     }
+    long start = seconds();
+    leave(s, 1);
+    leave(s, 0);
     pid_t pid = fork();
     if (pid == 0) {
         struct pollfd p = {.fd = s, .events = POLLOUT};
@@ -31,6 +52,7 @@ int main(void) {
     }
     int status = 1;
     waitpid(pid, &status, 0);
-    puts(status ? "failed" : "ok");
+    // The poll above takes a few seconds; a child stuck in `close` takes a minute or more.
+    puts(status ? "failed" : seconds() - start > 30 ? "slow" : "ok");
     return 0;
 }

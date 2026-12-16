@@ -747,6 +747,11 @@ fn end(code: u32) -> ! {
     }
 }
 
+/// This process was made by `fork`: threads of the parent are not in it.
+pub fn cloned() -> bool {
+    CLONED.load(Ordering::Relaxed)
+}
+
 /// exit / exit_group.
 pub fn exit(code: u64) -> ! {
     end(code as u32 & 0xff)
