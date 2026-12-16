@@ -3,7 +3,9 @@
 //! output, and for containers that may record, the source of its default input; the modules add
 //! virtual devices to them (`graph`).
 
+mod dbus;
 mod effect;
+mod equalizer;
 mod graph;
 
 use super::dsp::Conv;
@@ -585,6 +587,11 @@ struct Server {
     listeners: Vec<(u64, u32)>,
     /// What `module-simple-protocol` does with its connections, by module.
     simple: BTreeMap<u32, graph::Simple>,
+    /// The connections of `module-dbus-protocol`, the modules whose sockets take them, and the
+    /// equalizer's profiles.
+    peers: Vec<dbus::Peer>,
+    dbus_modules: Vec<u32>,
+    profiles: BTreeMap<String, equalizer::Curve>,
     samples: BTreeMap<u32, Sample>,
     next_sample: u32,
     uploads: HashMap<u32, Upload>,
@@ -682,6 +689,9 @@ fn run(access: Access, listeners: &[u64]) -> ! {
         fifos: Vec::new(),
         listeners: listeners.iter().map(|&fd| (fd, INVALID)).collect(),
         simple: BTreeMap::new(),
+        peers: Vec::new(),
+        dbus_modules: Vec::new(),
+        profiles: dbus::saved_profiles(),
         samples: BTreeMap::new(),
         next_sample: 0,
         uploads: HashMap::new(),
@@ -712,8 +722,19 @@ fn run(access: Access, listeners: &[u64]) -> ! {
                 owners.push(i);
             }
         }
+        let first_peer = polls.len();
+        for p in &server.peers {
+            let writing = if p.output.is_empty() { 0 } else { POLLOUT };
+            polls.push(entry(p.fd, POLLIN | writing));
+        }
         wait::poll(polls.as_mut_ptr() as u64, polls.len() as u64, server.wait());
         let ready = |i: usize| u16::from_le_bytes([polls[i][6], polls[i][7]]);
+        // From the last, as one that ends is taken out.
+        for at in (0..polls.len() - first_peer).rev() {
+            if ready(first_peer + at) & !POLLOUT != 0 {
+                server.serve_peer(at);
+            }
+        }
         for (at, &fd) in listeners.iter().enumerate() {
             if ready(at) != 0 {
                 server.accept(fd);
@@ -730,6 +751,7 @@ fn run(access: Access, listeners: &[u64]) -> ! {
         for i in 0..server.clients.len() {
             server.flush(i);
         }
+        server.flush_peers();
     }
 }
 
@@ -759,6 +781,11 @@ impl Server {
         let Ok(fd) = u64::try_from(fd) else {
             return;
         };
+        let module = self.listeners.iter().find(|l| l.0 == listener);
+        if module.is_some_and(|l| self.dbus_modules.contains(&l.1)) {
+            self.peers.push(dbus::Peer::new(fd));
+            return;
+        }
         let client = Client {
             fd,
             input: Vec::new(),

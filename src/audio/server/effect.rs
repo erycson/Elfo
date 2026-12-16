@@ -1,6 +1,7 @@
 //! What some modules do to the samples they carry: `module-echo-cancel` and
 //! `module-ladspa-sink`, whose plugin is Linux code and runs in a program of the container.
 
+use super::equalizer::Equalizer;
 use super::*;
 use crate::audio::aec::Canceller;
 use std::collections::BTreeMap;
@@ -14,12 +15,15 @@ pub enum Effect {
     },
     /// On the way into the link.
     Plugin(Plugin),
+    /// On the way into the link.
+    Equalizer(Box<Equalizer>),
 }
 
 impl Effect {
     pub fn entering(&mut self, block: &[f32]) -> Option<Vec<f32>> {
         match self {
             Effect::Plugin(p) => Some(p.process(block)),
+            Effect::Equalizer(e) => Some(e.process(block)),
             Effect::Cancel { .. } => None,
         }
     }

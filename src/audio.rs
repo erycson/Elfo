@@ -37,6 +37,9 @@ const LOOPBACK: u32 = 2;
 /// Where the server listens (`PULSE_SERVER`).
 pub const SOCKET: &str = "/tmp/.elfo-audio/native";
 
+/// Where `module-dbus-protocol` listens (`PULSE_DBUS_SERVER`).
+pub const DBUS_SOCKET: &str = "/tmp/.elfo-audio/dbus-socket";
+
 /// What a container may do with sound.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Access {

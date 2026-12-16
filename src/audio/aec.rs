@@ -11,7 +11,7 @@ const PARTS: usize = 32;
 const STEP: f32 = 1.0;
 
 #[derive(Clone, Copy, Default)]
-struct C(f32, f32);
+pub struct C(pub f32, pub f32);
 
 impl C {
     fn add(self, o: C) -> C {
@@ -31,18 +31,19 @@ impl C {
     }
 }
 
-/// The roots of unity of the transform.
-fn twiddles() -> Vec<C> {
-    (0..SIZE / 2)
+/// The roots of unity of a transform of `size` values.
+pub fn twiddles(size: usize) -> Vec<C> {
+    (0..size / 2)
         .map(|k| {
-            let (sin, cos) = (-std::f32::consts::TAU * k as f32 / SIZE as f32).sin_cos();
+            let (sin, cos) = (-std::f32::consts::TAU * k as f32 / size as f32).sin_cos();
             C(cos, sin)
         })
         .collect()
 }
 
-/// Radix-2 transform of `SIZE` values in place; the inverse divides by it.
-fn transform(a: &mut [C], roots: &[C], inverse: bool) {
+/// Radix-2 transform in place of as many values as `roots` is half of; the inverse divides by
+/// that number.
+pub fn transform(a: &mut [C], roots: &[C], inverse: bool) {
     let n = a.len();
     let mut j = 0;
     for i in 1..n {
@@ -60,7 +61,7 @@ fn transform(a: &mut [C], roots: &[C], inverse: bool) {
     while length <= n {
         for start in (0..n).step_by(length) {
             for k in 0..length / 2 {
-                let root = roots[k * (SIZE / length)];
+                let root = roots[k * (n / length)];
                 let root = if inverse { root.conj() } else { root };
                 let (even, odd) = (a[start + k], a[start + k + length / 2].mul(root));
                 a[start + k] = even.add(odd);
@@ -110,7 +111,7 @@ impl Canceller {
         };
         Canceller {
             channels,
-            roots: twiddles(),
+            roots: twiddles(SIZE),
             part: 0,
             filters: (0..channels).map(|_| filter()).collect(),
             played: std::iter::repeat_with(|| vec![C::default(); SIZE])

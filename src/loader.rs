@@ -283,6 +283,13 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
                 format!("unix:{}", crate::audio::SOCKET),
             ));
         }
+        // Where `module-dbus-protocol` listens once loaded (`qpaeq`).
+        if !env.iter().any(|(k, _)| k == "PULSE_DBUS_SERVER") {
+            env.push((
+                "PULSE_DBUS_SERVER".into(),
+                format!("unix:path={}", crate::audio::DBUS_SOCKET),
+            ));
+        }
     }
     if m.sound {
         crate::limits::put("sound", "1");

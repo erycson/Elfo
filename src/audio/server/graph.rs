@@ -2,7 +2,9 @@
 //! modules, the monitor of every sink, and the mixing between them. What goes only between a
 //! stream and Windows stays out of it; the rest is mixed here by a clock of its own.
 
+use super::dbus;
 use super::effect::{Effect, Plugin};
+use super::equalizer::Equalizer;
 use super::*;
 use crate::audio::aec::Canceller;
 use std::collections::BTreeMap;
@@ -897,10 +899,10 @@ impl Server {
                 self.listeners.push((fd, module));
             }
             "module-echo-cancel" => self.build_echo_cancel(module, args)?,
-            // The equalizer is flat until its D-Bus interface changes it.
             "module-ladspa-sink" | "module-equalizer-sink" => {
                 self.build_filter_sink(module, name, args)?
             }
+            "module-dbus-protocol" => self.build_dbus(module, args)?,
             "module-simple-protocol-unix" | "module-simple-protocol-tcp" => {
                 self.build_simple(module, name, args)?
             }
@@ -923,6 +925,52 @@ impl Server {
             _ => return Err(MODULE_FAILED),
         }
         Ok(())
+    }
+
+    fn build_dbus(&mut self, module: u32, args: &[(String, String)]) -> Result<(), u32> {
+        let access = value(args, "access").unwrap_or("local");
+        if !matches!(access, "local" | "remote" | "local,remote" | "remote,local") {
+            return Err(INVALID_ARGUMENT);
+        }
+        if access.contains("local") {
+            let fd = listen(dbus::SOCKET).map_err(|_| MODULE_FAILED)?;
+            self.listeners.push((fd, module));
+        }
+        if access.contains("remote") {
+            let port = value(args, "tcp_port")
+                .map_or(Ok(24883), str::parse)
+                .map_err(|_| INVALID_ARGUMENT)?;
+            let address = value(args, "tcp_listen")
+                .map_or(Ok(std::net::Ipv4Addr::UNSPECIFIED), str::parse)
+                .map_err(|_| INVALID_ARGUMENT)?;
+            let fd = listen_tcp(address, port).map_err(|_| MODULE_FAILED)?;
+            self.listeners.push((fd, module));
+        }
+        self.dbus_modules.push(module);
+        Ok(())
+    }
+
+    /// The filter of an equalizer sink, on the link that leaves it.
+    pub(super) fn equalizer(&self, sink: u32) -> Option<&Equalizer> {
+        let monitor = self.sinks.get(&sink)?.monitor;
+        self.links
+            .iter()
+            .filter(|l| l.from == monitor)
+            .find_map(|l| match &l.effect {
+                Some(Effect::Equalizer(e)) => Some(&**e),
+                _ => None,
+            })
+    }
+
+    pub(super) fn equalizer_mut(&mut self, sink: u32) -> Option<&mut Equalizer> {
+        let monitor = self.sinks.get(&sink)?.monitor;
+        self.links
+            .iter_mut()
+            .filter(|l| l.from == monitor)
+            .find_map(|l| match &mut l.effect {
+                Some(Effect::Equalizer(e)) => Some(&mut **e),
+                _ => None,
+            })
     }
 
     /// A sink whose sound goes to the echo canceller's master sink, and a source with what the
@@ -981,7 +1029,10 @@ impl Server {
                 Plugin::start(plugin, label, self.mix.0, map.len(), rest).ok_or(MODULE_FAILED)?;
             Some(Effect::Plugin(plugin))
         } else {
-            None
+            Some(Effect::Equalizer(Box::new(Equalizer::new(
+                map.len(),
+                self.mix.0,
+            ))))
         };
         let sink = self.add_sink(module, args, "sink_name", &default, map)?;
         let monitor = self.sinks[&sink].monitor;
@@ -989,6 +1040,9 @@ impl Server {
             .ok_or(MODULE_FAILED)?;
         if let Some(link) = self.links.last_mut() {
             link.effect = effect;
+        }
+        if !ladspa {
+            self.equalizer_signal("SinkAdded", sink);
         }
         Ok(())
     }
@@ -1140,6 +1194,17 @@ impl Server {
         }
         self.listeners.retain(|l| l.1 != module);
         self.simple.remove(&module);
+        if self.dbus_modules.contains(&module) {
+            self.dbus_modules.retain(|&m| m != module);
+            for peer in self.peers.drain(..) {
+                files::close(peer.fd);
+            }
+        }
+        for &index in &sinks {
+            if self.equalizer(index).is_some() {
+                self.equalizer_signal("SinkRemoved", index);
+            }
+        }
         for &index in &sinks {
             self.sinks.remove(&index);
             self.event(ON_SINK, REMOVE, index);
