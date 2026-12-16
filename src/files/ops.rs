@@ -161,18 +161,32 @@ pub fn with_path<T>(
 
 /// `lstat` of an already-resolved path.
 pub fn stat_guest(guest: &str) -> Result<Stat, i64> {
+    let found = stat_at_point(guest).or_else(|e| {
+        // A mount point the image lacks: Docker creates it, here it is only listed.
+        if e == -ENOENT && super::mounts::is_point(guest) {
+            let ino = super::ident(std::path::Path::new(guest));
+            Ok(Stat::simple(S_IFDIR | 0o755, 4096, ino))
+        } else {
+            Err(e)
+        }
+    });
+    // Each mount is a device of its own: `df`, `find -xdev` and `du -x` go by it.
+    found.map(|mut s| {
+        let dev = super::mounts::dev(guest);
+        if dev != 0 {
+            s.dev = dev;
+        }
+        s
+    })
+}
+
+fn stat_at_point(guest: &str) -> Result<Stat, i64> {
     if is_proc(guest) {
         return super::stat_proc(guest);
     }
     if let Some(s) = super::dev_stat(guest) {
         return Ok(s);
     }
-    // Each `tmpfs` mount is a device of its own: `df`, `find -xdev` and `du -x` go by it.
-    let mount = crate::limits::tmpfs_mounts().iter().position(|m| {
-        guest
-            .strip_prefix(m.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    });
     let r = with(|t| {
         if let Some(key) = ram_key(t, guest) {
             let found = match t.ram.get(&key) {
@@ -181,12 +195,7 @@ pub fn stat_guest(guest: &str) -> Result<Stat, i64> {
                 Some(RamEntry::Link(m, target)) => Ok(m.meta.stat(target.len() as u64)),
                 None => Err(-ENOENT),
             };
-            return found.map(|mut s| {
-                if let Some(i) = mount {
-                    s.dev = super::meta::DEV_TMPFS + i as u64;
-                }
-                s
-            });
+            return found;
         }
         if let Some(n) = super::overlay::from(guest) {
             return Ok(super::overlay::stat(&n));

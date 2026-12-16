@@ -880,3 +880,73 @@ fn rewritten_executables_are_reread() {
     assert_eq!(out, "1\n2\n3\n4\n5\n6\n");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Every mount Docker shows is in `/proc/mounts`, `mountinfo`, `df` and `statfs`, and is a
+/// device of its own.
+#[test]
+fn mounts_show_as_on_docker() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-mounts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "data:/data",
+            "--tmpfs",
+            "/run",
+            "--tmpfs",
+            "/small:size=1m",
+            "--shm-size",
+            "32m",
+            "bb:1",
+            "/bin/sh",
+            "-c",
+            "B=/bin/busybox; $B cat /proc/mounts; $B df /dev/shm /small; \
+             $B stat -c 'dev %n %d' / /data /dev/shm /run /sys /etc/hosts; \
+             echo x >/data/f; $B stat -c 'dev file %d' /data/f; \
+             $B dd if=/dev/zero of=/small/f bs=1M count=2 2>&1; true",
+        ],
+    );
+    for line in [
+        "overlay / overlay rw,relatime 0 0",
+        "devpts /dev/pts devpts",
+        "cgroup /sys/fs/cgroup cgroup2 ro,",
+        "shm /dev/shm tmpfs rw,nosuid,nodev,noexec,relatime,size=32768k 0 0",
+        "tmpfs /run tmpfs rw,",
+        "/dev/sda1 /data ext4 rw,relatime 0 0",
+        "/dev/sda1 /etc/hosts ext4",
+        "dev / 2\n",
+        "dev /data 2049\n",
+        "dev file 2049\n",
+        "dev /dev/shm 10\n",
+        "dev /sys 7\n",
+        "No space left on device",
+    ] {
+        assert!(out.contains(line), "{line}: {out}");
+    }
+    let df: Vec<Vec<&str>> = out
+        .lines()
+        .filter(|l| l.ends_with("% /dev/shm") || l.ends_with("% /small"))
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(df.len(), 2, "{out}");
+    assert_eq!((df[0][0], df[0][1]), ("shm", "32768"), "{out}");
+    assert_eq!((df[1][0], df[1][1]), ("tmpfs", "1024"), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}

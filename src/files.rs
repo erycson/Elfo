@@ -10,6 +10,7 @@ pub mod fifo;
 pub mod inotify;
 pub mod locks;
 mod meta;
+pub mod mounts;
 pub mod netlink;
 mod objects;
 pub mod ops;
@@ -2517,6 +2518,10 @@ fn sized_tmpfs(name: &str) -> Option<(&str, u64)> {
         if let Some(n) = crate::limits::num(&format!("tmpfs:{at}")) {
             return Some((at, n as u64));
         }
+        // Without `size=` a `tmpfs` holds up to half of the physical memory, as on Linux.
+        if at != "/dev/shm" && crate::limits::get(&format!("tmpfsown:{at}")).is_some() {
+            return Some((at, mounts::physical() / 2));
+        }
         if at == "/dev/shm" {
             let size = crate::ram::shared_shm_size().unwrap_or_else(crate::limits::shm_size);
             return Some((at, size));
@@ -2700,7 +2705,10 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
 /// fstat: metadata of a descriptor.
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
     if fd <= 2 && crate::tty::on() && with_fd(fd, |e| !matches!(e, Fd::Pty(_))) == Ok(true) {
-        return Ok(tty_stat());
+        return Ok(Stat {
+            dev: mounts::dev("/dev/pts/0"),
+            ..tty_stat()
+        });
     }
     enum Where {
         Ready(Stat),
@@ -2739,7 +2747,23 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         Fd::Stdout => Where::Ready(pipe::stat_default(STD_OUTPUT_HANDLE, 2)),
         Fd::Stderr => Where::Ready(pipe::stat_default(STD_ERROR_HANDLE, 3)),
     })?;
+    let mut dev = 0;
+    let _ = with_fd(fd, |entry| {
+        match entry {
+            Fd::File { .. } | Fd::Ram { .. } | Fd::Mem { .. } => {
+                dev = mounts::dev(name_of(entry).as_ref());
+            }
+            // The same device `stat` of the name gives: `ttyname` compares the two.
+            Fd::Pty(p) if p.master => dev = mounts::dev("/dev/ptmx"),
+            Fd::Pty(_) => dev = mounts::dev("/dev/pts/0"),
+            Fd::Stdin | Fd::Stdout | Fd::Stderr if crate::tty::on() => {
+                dev = mounts::dev("/dev/pts/0");
+            }
+            _ => {}
+        }
+    });
     match location {
+        Where::Ready(s) if dev != 0 => Ok(Stat { dev, ..s }),
         Where::Ready(s) => Ok(s),
         Where::Path(c) => ops::stat_guest(&c),
         Where::Error(e) => Err(e),

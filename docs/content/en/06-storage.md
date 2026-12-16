@@ -44,6 +44,7 @@ Rules:
 - An image `VOLUME` becomes an anonymous volume unless something is already mounted there.
 - tmpfs mounts are directories in RAM, mode 1777 by default. The `size`, `mode`, `uid` and `gid` options are applied; the other mount flags change nothing. Their content is not part of the writable layer.
 - Read-only mounts are enforced.
+- The mounts show as on Docker in `/proc/mounts`, `/proc/self/mountinfo`, `df`, `statfs` and `st_dev`: the overlay root, `/proc`, `/dev`, `/sys`, the cgroup, `/dev/shm` with its size, the volumes and bind mounts, `/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf` and each tmpfs (half of the memory when it has no `size`).
 
 ### Copy-up
 

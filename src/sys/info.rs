@@ -11,7 +11,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
-use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -24,9 +23,6 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const PAGE: u64 = 4096;
-const TMPFS_MAGIC: u64 = 0x0102_1994;
-const NTFS_MAGIC: u64 = 0x5346_544e;
-const PROC_MAGIC: u64 = 0x9fa0;
 const TIMER_ABSTIME: u64 = 1;
 const PRIO_PROCESS: u64 = 0;
 
@@ -46,46 +42,20 @@ fn write_statfs(guest: &str, buf: u64) -> i64 {
     if buf == 0 {
         return -EFAULT;
     }
-    let em_ram = files::tmpfs_prefixes().iter().any(|p| {
-        guest == p
-            || (guest.starts_with(p.as_str()) && guest.as_bytes().get(p.len()) == Some(&b'/'))
-    });
-    let (kind, total, free_slot) = if guest == "/proc" || guest.starts_with("/proc/") {
-        (PROC_MAGIC, 0, 0)
-    } else if let Some((total, free)) = files::tmpfs_space(guest) {
-        (TMPFS_MAGIC, total, free)
-    } else if em_ram {
-        // As on Linux tmpfs: half of the physical memory.
-        let m = memory();
-        let total = m.ullTotalPhys / 2;
-        (TMPFS_MAGIC, total, total.min(m.ullAvailPhys))
-    } else {
-        let root: Vec<u16> = files::guest_root_host()
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let (mut available, mut total, mut free_slot) = (0u64, 0u64, 0u64);
-        // SAFETY: zero-terminated path and three valid outputs.
-        let ok = unsafe {
-            GetDiskFreeSpaceExW(root.as_ptr(), &mut available, &mut total, &mut free_slot)
-        };
-        if ok == 0 {
-            return -ENOENT;
-        }
-        (NTFS_MAGIC, total, available)
+    let Some(s) = files::mounts::statfs(guest) else {
+        return -ENOENT;
     };
     // SAFETY: 120-byte struct statfs in the guest.
     unsafe { mem::slice_mut(buf, 120) }.fill(0);
     let fields = [
-        (0, kind),
+        (0, s.magic),
         (8, PAGE),
-        (16, total / PAGE),
-        (24, free_slot / PAGE),
-        (32, free_slot / PAGE),
+        (16, s.total / PAGE),
+        (24, s.free / PAGE),
+        (32, s.free / PAGE),
         (64, 255), // f_namelen
         (72, PAGE),
+        (80, s.flags),
     ];
     for (off, v) in fields {
         // SAFETY: within the 120 bytes.

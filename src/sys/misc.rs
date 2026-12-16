@@ -326,7 +326,9 @@ pub fn statx(dirfd: u64, path: u64, flags: u64, buf: u64) -> i64 {
     // st_rdev in the Linux format (major:minor).
     put(128, &((s.rdev >> 8) as u32 & 0xfff).to_le_bytes());
     put(132, &(s.rdev as u32 & 0xff).to_le_bytes());
-    put(140, &(s.dev.max(1) as u32).to_le_bytes());
+    let dev = s.dev.max(1);
+    put(136, &((dev >> 8) as u32).to_le_bytes());
+    put(140, &((dev & 0xff) as u32).to_le_bytes());
     0
 }
 

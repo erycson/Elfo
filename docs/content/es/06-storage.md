@@ -44,6 +44,7 @@ Reglas:
 - Un `VOLUME` de la imagen se convierte en un volumen anónimo a menos que ya haya algo montado en ese lugar.
 - Los montajes tmpfs son directorios en RAM, con modo 1777 por defecto. Las opciones `size`, `mode`, `uid` y `gid` se aplican; las demás opciones de montaje no cambian nada. Su contenido no forma parte de la capa escribible.
 - Los montajes de solo lectura se respetan.
+- Los montajes se ven como en Docker en `/proc/mounts`, `/proc/self/mountinfo`, `df`, `statfs` y `st_dev`: la raíz overlay, `/proc`, `/dev`, `/sys`, el cgroup, `/dev/shm` con su tamaño, los volúmenes y bind mounts, `/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf` y cada tmpfs (la mitad de la memoria cuando no tiene `size`).
 
 ### Copy-up
 

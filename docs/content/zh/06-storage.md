@@ -44,6 +44,7 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 - 除非该位置已经挂载了其他内容，否则镜像的 `VOLUME` 会成为匿名卷。
 - tmpfs 挂载是 RAM 中的目录，默认模式 1777。`size`、`mode`、`uid` 和 `gid` 选项会生效；其他挂载标志不改变任何东西。其内容不属于可写层。
 - 只读挂载会被强制执行。
+- 挂载点在 `/proc/mounts`、`/proc/self/mountinfo`、`df`、`statfs` 和 `st_dev` 中的表现与 Docker 一致：overlay 根目录、`/proc`、`/dev`、`/sys`、cgroup、带大小的 `/dev/shm`、卷和绑定挂载、`/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf` 以及每个 tmpfs（未指定 `size` 时为内存的一半）。
 
 ### Copy-up
 
