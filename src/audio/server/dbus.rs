@@ -576,7 +576,10 @@ impl Server {
             .flatten()
             .rev()
             .filter_map(|c| {
-                let (_, v) = c.proplist.iter().find(|p| p.0 == "application.process.id")?;
+                let (_, v) = c
+                    .proplist
+                    .iter()
+                    .find(|p| p.0 == "application.process.id")?;
                 let v = String::from_utf8_lossy(v);
                 Some(v.trim_end_matches('\0').to_string())
             })
@@ -584,9 +587,8 @@ impl Server {
         let addresses = processes
             .iter()
             .filter_map(|p| {
-                variable(p, "DBUS_SESSION_BUS_ADDRESS").or_else(|| {
-                    Some(format!("unix:path={}/bus", variable(p, "XDG_RUNTIME_DIR")?))
-                })
+                variable(p, "DBUS_SESSION_BUS_ADDRESS")
+                    .or_else(|| Some(format!("unix:path={}/bus", variable(p, "XDG_RUNTIME_DIR")?)))
             })
             .chain(["unix:path=/run/user/0/bus".to_string()]);
         for address in addresses {

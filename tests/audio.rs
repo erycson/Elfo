@@ -10,13 +10,25 @@ use std::process::Command;
 
 /// Runs the fixture `name` in a container with `--device /dev/snd`; its output.
 fn run(name: &str, env: &[(&str, &std::path::Path)]) -> Option<(PathBuf, String, String)> {
+    run_with(name, name, env, &[], "")
+}
+
+/// Runs the fixture `name` with `files` (of the fixtures, and where they go) in its image too.
+/// `case` tells apart the runs of one fixture.
+fn run_with(
+    case: &str,
+    name: &str,
+    env: &[(&str, &std::path::Path)],
+    files: &[(&str, &str)],
+    arguments: &str,
+) -> Option<(PathBuf, String, String)> {
     let bb = fixture("alpine/busybox");
     if !bb.exists() {
         eprintln!("skipping: run fixtures/alpine/fetch.ps1");
         return None;
     }
     let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("elfo-audio-{name}-{}", std::process::id()));
+        .join(format!("elfo-audio-{case}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
     std::fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();
@@ -25,6 +37,11 @@ fn run(name: &str, env: &[(&str, &std::path::Path)]) -> Option<(PathBuf, String,
         tmp.join("rootfs/bin").join(name),
     )
     .unwrap();
+    for (from, to) in files {
+        let to = tmp.join("rootfs").join(to);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(fixture(from), to).unwrap();
+    }
     std::fs::write(
         tmp.join("build.yml"),
         "services:\n  app:\n    entrypoint: /bin/busybox\n",
@@ -54,7 +71,7 @@ fn run(name: &str, env: &[(&str, &std::path::Path)]) -> Option<(PathBuf, String,
     let r = Command::new(loader)
         .args(["run", "-f"])
         .arg(&compose)
-        .args(["sh", "-c", &format!("/bin/{name}")])
+        .args(["sh", "-c", &format!("/bin/{name} {arguments}")])
         .envs(env)
         .output()
         .unwrap();
@@ -119,4 +136,36 @@ fn midi_through_the_sequencer_and_the_raw_device() {
         "{all}"
     );
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ladspa_plugins_run_with_the_c_library_of_the_image() {
+    let musl: &[(&str, &str)] = &[
+        (
+            "alpine-dyn/lib/ld-musl-x86_64.so.1",
+            "lib/ld-musl-x86_64.so.1",
+        ),
+        ("ladspa/amp-musl.so", "usr/lib/ladspa/amp.so"),
+    ];
+    let glibc: &[(&str, &str)] = &[
+        (
+            "debian-dyn/ld-linux-x86-64.so.2",
+            "lib64/ld-linux-x86-64.so.2",
+        ),
+        ("debian-dyn/libc.so.6", "lib/x86_64-linux-gnu/libc.so.6"),
+        ("debian-dyn/libm.so.6", "lib/x86_64-linux-gnu/libm.so.6"),
+        ("debian-dyn/libdl.so.2", "lib/x86_64-linux-gnu/libdl.so.2"),
+        ("ladspa/amp-gnu.so", "usr/lib/ladspa/amp.so"),
+    ];
+    for (case, files) in [("ladspa-musl", musl), ("ladspa-glibc", glibc)] {
+        if files.iter().any(|f| !fixture(f.0).exists()) {
+            eprintln!("skipping {case}: run the fetch.ps1 of its libraries");
+            continue;
+        }
+        let Some((tmp, text, all)) = run_with(case, "pulse", &[], files, "ladspa") else {
+            return;
+        };
+        assert_eq!(text, "memfd 1\nladspa 1\n", "{case}: {all}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

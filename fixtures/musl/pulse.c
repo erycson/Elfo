@@ -136,7 +136,26 @@ static void unrecord(void) {
     heard = 0;
 }
 
-int main(void) {
+// A plugin of the container, at half gain, between samples of twice the level and a null sink.
+static int ladspa(int16_t *samples) {
+    for (int i = 0; i < LENGTH / 2; i++)
+        samples[i] = 8192;
+    load("module-null-sink", "sink_name=out");
+    load("module-ladspa-sink", "sink_name=amp sink_master=out plugin=amp label=amp control=0.5");
+    load("module-simple-protocol-unix", "socket=/tmp/simple sink=amp rate=48000");
+    record("out.monitor", NONE);
+    struct sockaddr_un s = {AF_UNIX, "/tmp/simple"};
+    int simple = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (connect(simple, (struct sockaddr *)&s, sizeof s) ||
+        write(simple, samples, LENGTH) != LENGTH)
+        return 7;
+    close(simple);
+    alarm(30);
+    printf("ladspa %d\n", hears(LENGTH / 4));
+    return 0;
+}
+
+int main(int argc, char **argv) {
     struct sockaddr_un a = {AF_UNIX, "/tmp/.elfo-audio/native"};
     fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (connect(fd, (struct sockaddr *)&a, sizeof a))
@@ -147,6 +166,10 @@ int main(void) {
     memset(out + at, 0, 256), at += 256;
     printf("memfd %d\n", (ask() & 0x40000000u) != 0);
     begin(9), proplist(), ask();
+    if (argc > 1) {
+        static int16_t doubled[LENGTH / 2];
+        return ladspa(doubled);
+    }
 
     load("module-null-sink", "sink_name=first");
     load("module-null-sink", "sink_name=second");
