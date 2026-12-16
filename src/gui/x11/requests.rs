@@ -311,6 +311,7 @@ impl X11 {
                     r.owner_events,
                     u32::from(r.event_mask),
                     r.cursor,
+                    r.confine_to,
                 );
                 reply!(self, i, xproto::GrabPointerReply { status });
             }

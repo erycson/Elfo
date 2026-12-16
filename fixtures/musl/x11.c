@@ -73,7 +73,8 @@ static uint8_t *extra;
 // The next message: 0 an error, 1 a reply (its tail in `extra`), else an event.
 static int message(uint8_t *m) {
     all_read(m, 32);
-    if (m[0] == 1) {
+    // A reply and a generic event have a tail.
+    if (m[0] == 1 || m[0] == 35) {
         uint32_t units;
         memcpy(&units, m + 4, 4);
         free(extra);
@@ -352,6 +353,27 @@ static void glx(void) {
     printf("drawable %u %d\n", at32(m + 8), width > 0 && height > 0);
 }
 
+// What a game does with the mouse: keeps it in its window and takes its movements.
+static void lock(void) {
+    uint8_t m[32];
+    int major = extension("XInputExtension", NULL);
+    REQ(major, 47, 2 | 3 << 16);
+    reply(m);
+    // XISelectEvents: the raw motion (17) of all master devices, on the root window.
+    REQ(major, 46, 0x26, 1, 1 | 1 << 16, 1 << 17);
+    uint32_t w = window("x11 lock");
+    // Watched once the window shows; then confined to it, with a grab of the pointer.
+    for (int held = 0; held < 2; held++) {
+        if (held) REQ(26, 0, w, 0x01010000, w, 0, 0);
+        if (held) reply(m);
+        event(35, m);
+        int32_t x, y;
+        memcpy(&x, extra + 4, 4);
+        memcpy(&y, extra + 12, 4);
+        printf("%s %d %d\n", held ? "confined" : "raw", x, y);
+    }
+}
+
 // XFIXES: regions, the notice of a new owner of a selection, and moving the pointer.
 static void fixes(void) {
     uint8_t m[32];
@@ -593,6 +615,8 @@ int main(int argc, char **argv) {
         fixes();
     else if (argc > 1 && !strcmp(argv[1], "glx"))
         glx();
+    else if (argc > 1 && !strcmp(argv[1], "lock"))
+        lock();
     else if (argc > 1 && !strcmp(argv[1], "randr"))
         randr();
     else

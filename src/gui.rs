@@ -37,6 +37,15 @@ pub const DRAG: u8 = 15;
 pub const DRAG_FILE: u8 = 16;
 /// Hands what was staged to a drag of Windows.
 pub const DRAG_OUT: u8 = 17;
+/// How the program holds the mouse of a window: window, then a `LOCK_*`.
+pub const POINTER_LOCK: u8 = 18;
+pub const LOCK_FREE: u32 = 0;
+/// The pointer stays inside the window.
+pub const LOCK_INSIDE: u32 = 1;
+/// The pointer stays still: only the movement of the mouse is told.
+pub const LOCK_STILL: u32 = 2;
+/// The pointer is free, and the movement of the mouse is told too.
+pub const LOCK_WATCH: u32 = 3;
 /// Kinds of the items of a drop.
 pub const DROP_TEXT: u32 = 1;
 pub const DROP_DIR: u32 = 2;
@@ -110,6 +119,8 @@ pub const E_SCREEN: u32 = 14;
 pub const E_DROP: u32 = 15;
 /// The pointer of a drag between programs left every window of the container.
 pub const E_OUTSIDE: u32 = 16;
+/// The mouse of a held window moved by `a`, `b`, wherever the pointer is.
+pub const E_RELATIVE: u32 = 17;
 
 /// State bits of `E_CONFIGURE`.
 pub const MAXIMIZED: u32 = 1;

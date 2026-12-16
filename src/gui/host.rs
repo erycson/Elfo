@@ -5,6 +5,7 @@
 mod clipboard;
 mod drag_out;
 mod drop;
+mod lock;
 mod shape;
 
 use super::keymap::Keymap;
@@ -56,6 +57,7 @@ enum Command<'a> {
     Shape(u32, u32, Option<Vec<[i32; 4]>>),
     Destroy(u32),
     Drag(bool),
+    Lock(u32, u32),
     DragOut,
     Action(u32, u32),
     Place(u32, (i32, i32)),
@@ -101,6 +103,12 @@ struct State {
     outside: bool,
     /// Window with the keyboard. The clipboard is only served while there is one.
     focus: Option<u32>,
+    /// How the programs hold the mouse of their windows (`LOCK_*`).
+    locks: HashMap<u32, u32>,
+    /// The pointer is held now.
+    clipped: bool,
+    /// Where an absolute device last was.
+    place: Option<(i32, i32)>,
 }
 
 struct Server {
@@ -363,6 +371,7 @@ pub fn request(
             drag_out::stage(word(0)?, word(1)? != 0, &name, data).map_err(|_| bad())?;
         }
         DRAG_OUT => send(server, &Command::DragOut),
+        POINTER_LOCK => send(server, &Command::Lock(word(0)?, word(1)?)),
         DROP_GET => reply = drop::get(word(0)?, word(1)? as usize, word(2)?),
         DESTROY => send(server, &Command::Destroy(word(0)?)),
         ACTION => send(server, &Command::Action(word(0)?, word(1)?)),
@@ -489,6 +498,7 @@ fn run(command: &Command<'_>) {
         Command::Destroy(id) => {
             let window = state(|s| {
                 let w = s.windows.remove(&id)?;
+                s.locks.remove(&id);
                 s.ids.remove(&w.hwnd);
                 if s.inside == Some(id) {
                     s.inside = None;
@@ -513,6 +523,7 @@ fn run(command: &Command<'_>) {
         }
         Command::Action(id, action) => act(id, action),
         Command::Drag(on) => set_dragging(on),
+        Command::Lock(id, mode) => lock::set(id, mode),
         Command::DragOut => drag_outside(),
         Command::Place(id, at) => place(id, at),
         Command::Cursor {
@@ -1285,6 +1296,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         return 0;
     }
     match msg {
+        WM_INPUT => {
+            lock::moved(id, l);
+            // SAFETY: the default handling, which frees the input.
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
         WM_DRAG_OUT => {
             run_drag(hwnd, w as u32);
             0
@@ -1361,6 +1377,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             state(|s| s.focus = Some(id));
             emit(E_FOCUS, id, 1, 0, clipboard::kinds());
             send_modifiers(id, true);
+            lock::apply();
             0
         }
         WM_KILLFOCUS => {
@@ -1371,6 +1388,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             });
             emit(E_FOCUS, id, 0, 0, 0);
             dismiss_popups(0);
+            lock::apply();
             0
         }
         WM_MOUSEACTIVATE if state(|s| s.windows.get(&id).is_some_and(|w| w.flags & POPUP != 0)) => {
@@ -1435,12 +1453,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_MOVE => {
             moved(id, hwnd);
+            lock::apply();
             0
         }
         WM_SIZE => {
             if w as u32 != SIZE_MINIMIZED {
                 configure(id, hwnd);
                 shape::apply(id, hwnd);
+                lock::apply();
             }
             0
         }

@@ -78,6 +78,9 @@ static int frames, limit, busy;
 static int mouse_x = -100, mouse_y = -100;
 static uint32_t data_manager, data_device, data_source, data_offer;
 static int dropping;
+// The mouse held as a game holds it.
+static int locking;
+static uint32_t relative_manager, constraints, relative, lock;
 // What is dragged from the window to itself.
 static const char *drag_text;
 static uint32_t drag_offer, drag_serial;
@@ -339,6 +342,7 @@ int main(int argc, char **argv) {
     if (paste && argc > 3) paste_type = argv[3];
     drag_text = argc > 3 && !strcmp(argv[2], "drag") ? argv[3] : NULL;
     dropping = argc > 2 && !strcmp(argv[2], "drop");
+    locking = argc > 2 && !strcmp(argv[2], "lock");
     if (dropping) paste_type = argc > 3 ? argv[3] : "text/uri-list";
     const char *dir = getenv("XDG_RUNTIME_DIR"), *name = getenv("WAYLAND_DISPLAY");
     if (!dir || !name) {
@@ -403,6 +407,10 @@ int main(int argc, char **argv) {
                     decorations = bind_global(registry, msg[2], interface, 1);
                 else if (!strcmp(interface, "wl_data_device_manager"))
                     data_manager = bind_global(registry, msg[2], interface, 3);
+                else if (!strcmp(interface, "zwp_relative_pointer_manager_v1"))
+                    relative_manager = bind_global(registry, msg[2], interface, 1);
+                else if (!strcmp(interface, "zwp_pointer_constraints_v1"))
+                    constraints = bind_global(registry, msg[2], interface, 1);
             } else if (object == done && op == 0 && !ready) {
                 ready = 1;
                 if (!compositor || !shm || !wm_base || !seat) die("globals");
@@ -429,7 +437,21 @@ int main(int argc, char **argv) {
                 memcpy(title + 1, "Elfo: Linux window", 19);
                 request(toplevel, 2, title, 6, -1);
                 REQ(surface, 6);
+                if (locking) {
+                    if (!relative_manager || !constraints) die("globals");
+                    relative = next_id++;
+                    lock = next_id++;
+                    REQ(relative_manager, 1, relative, pointer);
+                    // For as long as the program runs.
+                    REQ(constraints, 1, lock, surface, pointer, 0, 2);
+                }
             } else {
+                if (locking && object == lock && op == 0) puts("locked");
+                if (locking && object == relative && op == 0) {
+                    // After the time: the movement in 24.8 fixed point.
+                    printf("relative %d %d\n", (int32_t)msg[4] / 256, (int32_t)msg[5] / 256);
+                    return 0;
+                }
                 event(object, op, msg + 2);
             }
         }

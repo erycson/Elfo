@@ -1,7 +1,8 @@
 //! Keyboard, pointer, focus, grabs and cursors: what Windows says, told as an X server does.
 
-use super::xinput::{Selection, Wire};
+use super::xinput::{RAW_MOTION, Selection, Wire, raw_motion};
 use super::*;
+use std::collections::HashMap;
 
 const KEY_PRESS: u32 = 1;
 const KEY_RELEASE: u32 = 1 << 1;
@@ -50,6 +51,8 @@ struct Grab {
     xi: bool,
     /// Holds the pointer's events after the press, until `AllowEvents`.
     sync: bool,
+    /// The window the pointer may not leave (0: none).
+    confine: u32,
 }
 
 /// The pointer while a synchronous grab holds it: the press that started the grab, which the
@@ -823,6 +826,7 @@ impl X11 {
                 key: 0,
                 xi: p.xi,
                 sync: p.sync,
+                confine: 0,
             })
         } else {
             let press = xproto::BUTTON_PRESS_EVENT;
@@ -848,6 +852,7 @@ impl X11 {
                         key: 0,
                         xi,
                         sync: false,
+                        confine: 0,
                     })
                 })
         };
@@ -895,6 +900,7 @@ impl X11 {
                     key: keycode,
                     xi: p.xi,
                     sync: false,
+                    confine: 0,
                 });
             }
         }
@@ -1025,6 +1031,52 @@ impl X11 {
         }
     }
 
+    // ───────────── the mouse of a game ─────────────
+
+    /// The windows of Windows whose mouse a program holds, and how (`LOCK_*`).
+    pub fn locks(&self) -> HashMap<u32, u32> {
+        let confined = self.input.grab.as_ref().map_or(0, |g| g.confine);
+        let watched = self
+            .input
+            .xi
+            .iter()
+            .any(|s| s.window == ROOT && s.takes(RAW_MOTION));
+        let mut held = HashMap::new();
+        if watched {
+            held.extend(self.shown.keys().map(|&host| (host, LOCK_WATCH)));
+        }
+        // The window of Windows of the confining window, or of one above it.
+        let mut at = confined;
+        while at != 0 && at != ROOT {
+            let Some(w) = self.window(at) else {
+                break;
+            };
+            if let Some(host) = w.host {
+                held.insert(host, LOCK_INSIDE);
+                break;
+            }
+            at = w.parent;
+        }
+        held
+    }
+
+    /// The mouse moved by so much: XI2's raw motion, told to who asked on the root window.
+    pub fn relative(&mut self, dx: i32, dy: i32) {
+        let asked = self
+            .input
+            .xi
+            .iter()
+            .filter(|s| s.window == ROOT && s.takes(RAW_MOTION))
+            .map(|s| s.client);
+        let mut clients: Vec<usize> = asked.collect();
+        clients.sort_unstable();
+        clients.dedup();
+        let wire = raw_motion(self.now(), dx, dy);
+        for client in clients {
+            self.long_event(client, &wire);
+        }
+    }
+
     // ───────────── grabs ─────────────
 
     pub(super) fn grab_pointer(
@@ -1034,6 +1086,7 @@ impl X11 {
         owner_events: bool,
         mask: u32,
         cursor: u32,
+        confine: u32,
     ) -> xproto::GrabStatus {
         if self
             .input
@@ -1057,6 +1110,7 @@ impl X11 {
             key: 0,
             xi: false,
             sync: false,
+            confine,
         });
         self.update_cursor();
         xproto::GrabStatus::SUCCESS
@@ -1104,6 +1158,7 @@ impl X11 {
             key: 0,
             xi: false,
             sync: false,
+            confine: 0,
         });
         xproto::GrabStatus::SUCCESS
     }
@@ -1122,7 +1177,7 @@ impl X11 {
         let status = if keyboard {
             self.grab_keyboard(client, window, owner_events)
         } else {
-            self.grab_pointer(client, window, owner_events, mask, cursor)
+            self.grab_pointer(client, window, owner_events, mask, cursor, 0)
         };
         let grab = if keyboard {
             &mut self.input.keyboard

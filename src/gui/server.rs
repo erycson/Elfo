@@ -45,7 +45,7 @@ const FRAME: Duration = Duration::from_micros(16_600);
 /// A client that does not read its events is dropped past this.
 const MAX_QUEUED: usize = 4 << 20;
 
-const GLOBALS: [(&str, u32); 8] = [
+const GLOBALS: [(&str, u32); 10] = [
     ("wl_compositor", 4),
     ("wl_shm", 1),
     ("wl_seat", 5),
@@ -54,6 +54,8 @@ const GLOBALS: [(&str, u32); 8] = [
     ("wl_data_device_manager", 3),
     ("xdg_wm_base", 2),
     ("zxdg_decoration_manager_v1", 1),
+    ("zwp_relative_pointer_manager_v1", 1),
+    ("zwp_pointer_constraints_v1", 1),
 ];
 
 /// Creates the socket and forks the compositor. The caller is the guest's first process.
@@ -325,6 +327,14 @@ enum Object {
     DecorationManager,
     Decoration,
     Registry,
+    RelativeManager,
+    RelativePointer,
+    Constraints,
+    /// The mouse of a surface, held still or only inside.
+    Constraint {
+        surface: u32,
+        still: bool,
+    },
 }
 
 /// What a `wl_data_offer` gives.
@@ -432,6 +442,8 @@ struct Server {
     outgoing: Vec<Outgoing>,
     /// What the clipboard of Windows holds: `CLIP_TEXT` and `CLIP_IMAGE`.
     clipboard: u32,
+    /// The windows whose mouse the window server was told is held, and how.
+    locks: HashMap<u32, u32>,
     /// The text and the image already taken from the client that copies.
     taken: (Vec<u8>, Vec<u8>),
     clients: Vec<Option<Client>>,
@@ -491,6 +503,7 @@ fn run(listener: u64, x_listener: Option<u64>) -> ! {
         dragged: None,
         outgoing: Vec::new(),
         clipboard: 0,
+        locks: HashMap::new(),
         taken: Default::default(),
         clients: Vec::new(),
         windows: HashMap::new(),
@@ -606,6 +619,7 @@ fn run(listener: u64, x_listener: Option<u64>) -> ! {
                 server.offer_to_focused();
             }
         }
+        server.update_locks();
         if server.last_frame.elapsed() >= FRAME && !server.callbacks.is_empty() {
             server.frame();
         }
@@ -650,6 +664,71 @@ fn open_server() -> Option<Opened> {
 }
 
 impl Server {
+    /// The mouse of a held window moved.
+    fn relative(&mut self, window: u32, dx: i32, dy: i32) {
+        if window >= x11::HOST_IDS {
+            if let Some(x) = &mut self.x11 {
+                x.relative(dx, dy);
+            }
+            return;
+        }
+        let Some(w) = self.windows.get(&window) else {
+            return;
+        };
+        let micros = self.started.elapsed().as_micros() as u64;
+        let Some(c) = self.clients[w.client].as_mut() else {
+            return;
+        };
+        let pointers = c.of_kind(|o| matches!(o, Object::RelativePointer));
+        for p in pointers {
+            // Accelerated and not: the movement of the mouse itself for both.
+            drop(
+                c.event(p, 0)
+                    .u32((micros >> 32) as u32)
+                    .u32(micros as u32)
+                    .fixed(dx)
+                    .fixed(dy)
+                    .fixed(dx)
+                    .fixed(dy),
+            );
+        }
+        for p in c.of_kind(|o| matches!(o, Object::Pointer(5..))) {
+            drop(c.event(p, 5));
+        }
+    }
+
+    /// Tells the window server how the programs hold the mouse, when that changes.
+    fn update_locks(&mut self) {
+        let mut held = self.x11.as_ref().map(X11::locks).unwrap_or_default();
+        for (i, c) in self.clients.iter().enumerate() {
+            let Some(c) = c else {
+                continue;
+            };
+            for o in c.objects.values() {
+                let &Object::Constraint { surface, still } = o else {
+                    continue;
+                };
+                let of = |w: &&Window| w.client == i && w.surface == surface;
+                if let Some((&id, _)) = self.windows.iter().find(|(_, w)| of(w)) {
+                    let mode = if still { LOCK_STILL } else { LOCK_INSIDE };
+                    held.insert(id, mode);
+                }
+            }
+        }
+        if held == self.locks {
+            return;
+        }
+        for &id in self.locks.keys().filter(|id| !held.contains_key(id)) {
+            request(POINTER_LOCK, &[id, LOCK_FREE], &[]);
+        }
+        for (&id, &mode) in &held {
+            if self.locks.get(&id) != Some(&mode) {
+                request(POINTER_LOCK, &[id, mode], &[]);
+            }
+        }
+        self.locks = held;
+    }
+
     fn now(&self) -> u32 {
         self.started.elapsed().as_millis() as u32
     }
@@ -1231,6 +1310,30 @@ impl Server {
                     drop(c.event(new, 0).u32(2));
                 }
             },
+            Object::RelativeManager => match op {
+                0 => c.delete(id),
+                _ => {
+                    let new = a.u32();
+                    c.objects.insert(new, Object::RelativePointer);
+                }
+            },
+            Object::Constraints => match op {
+                0 => c.delete(id),
+                // lock_pointer and confine_pointer: held at once, while the window has the
+                // keyboard.
+                _ => {
+                    let (new, surface) = (a.u32(), a.u32());
+                    let still = op == 1;
+                    c.objects.insert(new, Object::Constraint { surface, still });
+                    drop(c.event(new, 0));
+                }
+            },
+            // Hints and regions change nothing: the whole surface is where the pointer is.
+            Object::RelativePointer | Object::Constraint { .. } => {
+                if op == 0 {
+                    c.delete(id);
+                }
+            }
             Object::Decoration => match op {
                 0 => c.delete(id),
                 // Whatever the client prefers, the frame stays Windows'.
@@ -1284,6 +1387,8 @@ impl Server {
             "wl_data_device_manager" => Object::DataManager(version),
             "xdg_wm_base" => Object::WmBase,
             "zxdg_decoration_manager_v1" => Object::DecorationManager,
+            "zwp_relative_pointer_manager_v1" => Object::RelativeManager,
+            "zwp_pointer_constraints_v1" => Object::Constraints,
             _ => {
                 c.protocol_error(new, 0, "no such global");
                 return;
@@ -1925,6 +2030,10 @@ impl Server {
                     .map_or((0, 0), |g| (g.x, g.y));
                 self.drop_on(i, surface, (a + origin.0, b + origin.1), dropped);
             }
+            return;
+        }
+        if kind == E_RELATIVE {
+            self.relative(window, a, b);
             return;
         }
         if kind == E_OUTSIDE {

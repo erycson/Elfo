@@ -53,6 +53,29 @@ impl Selection {
     }
 }
 
+pub const RAW_MOTION: u8 = 17;
+
+/// XI2's RawMotion: the movement of the two axes, as they are and accelerated (the same here).
+pub(super) fn raw_motion(time: u32, dx: i32, dy: i32) -> Vec<u8> {
+    let mut e = vec![GENERIC_EVENT, XINPUT, 0, 0, 9, 0, 0, 0];
+    e.extend(u16::from(RAW_MOTION).to_le_bytes());
+    e.extend(POINTER.to_le_bytes());
+    e.extend(time.to_le_bytes());
+    // No button or key.
+    e.extend([0; 4]);
+    e.extend(SLAVE_POINTER.to_le_bytes());
+    // One word of valuators, no flags.
+    e.extend([1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Axes 0 and 1.
+    e.extend(3u32.to_le_bytes());
+    for v in [dx, dy, dx, dy] {
+        // 32.32 fixed point: the whole part, then the fraction.
+        e.extend(v.to_le_bytes());
+        e.extend([0; 4]);
+    }
+    e
+}
+
 /// 16.16 fixed point.
 fn fixed(v: i32) -> [u8; 4] {
     (v << 16).to_le_bytes()
