@@ -69,7 +69,19 @@ Uma opção que o driver não conhece é recusada na criação.
 
 #### NFS
 
-O Elfo fala NFSv3 (com o protocolo de montagem e, para travas, o NLM) e NFSv4.0, 4.1 e 4.2, sobre TCP (o NFSv3 também sobre UDP, `proto=udp`) e sobre IPv4 ou IPv6 (`addr=fd00::1`, `proto=tcp6`), com `AUTH_SYS`; sem `vers`, tenta a versão 4 e depois a 3. A montagem é `hard`, a menos que se informe `soft`. O convidado vê os arquivos do servidor como estão a cada consulta, listagem e leitura, então o que outros clientes mudam aparece na hora; um export vazio recebe os arquivos que a imagem tem no ponto de montagem (a menos que haja `nocopy`); um arquivo removido enquanto aberto fica com um nome `.nfs…` até o último fechamento; travas `fcntl` e `flock` também são pedidas ao servidor. O que um programa escreve por um mapeamento compartilhado chega ao servidor em `msync`, `munmap`, `close` e na saída, e a cada 5 segundos. Quando o servidor reinicia, as travas mantidas são retomadas durante o período de carência dele (`CLAIM_PREVIOUS` e travas com reclaim na versão 4, reclaim do NLM na versão 3, percebido pela mudança do verificador de escrita). `sec=krb5` é recusado; como no Linux, a versão 4 sobre UDP também.
+O Elfo fala NFSv3 (com o protocolo de montagem e, para travas, o NLM) e NFSv4.0, 4.1 e 4.2, sobre TCP (o NFSv3 também sobre UDP, `proto=udp`) e sobre IPv4 ou IPv6 (`addr=fd00::1`, `proto=tcp6`), com `AUTH_SYS`; sem `vers`, tenta a versão 4 e depois a 3. A montagem é `hard`, a menos que se informe `soft`. O convidado vê os arquivos do servidor como estão a cada consulta, listagem e leitura, então o que outros clientes mudam aparece na hora; um export vazio recebe os arquivos que a imagem tem no ponto de montagem (a menos que haja `nocopy`); um arquivo removido enquanto aberto fica com um nome `.nfs…` até o último fechamento; travas `fcntl` e `flock` também são pedidas ao servidor. O que um programa escreve por um mapeamento compartilhado chega ao servidor em `msync`, `munmap`, `close` e na saída, e a cada 5 segundos. Quando o servidor reinicia, as travas mantidas são retomadas durante o período de carência dele (`CLAIM_PREVIOUS` e travas com reclaim na versão 4, reclaim do NLM na versão 3, percebido pela mudança do verificador de escrita). Na versão 4, quando o servidor informa os donos por nome em vez de número (`root@dominio`), `root` aparece como 0; os outros nomes, para os quais o cliente não tem tabela, aparecem como 65534. Como no Linux, a versão 4 sobre UDP é recusada.
+
+##### Kerberos
+
+Com `o=sec=krb5`, `krb5i` (mensagens assinadas) ou `krb5p` (mensagens cifradas), os pedidos usam `RPCSEC_GSS`; numa lista como `sec=krb5p:krb5i` vale a primeira. O Elfo tem o próprio cliente Kerberos, então o computador não precisa estar em um domínio, e lê de `ELFO_HOME` (padrão `%USERPROFILE%\.elfo`) os arquivos que um host Linux com Docker guarda em `/etc` e `/tmp`:
+
+| Arquivo | O que é |
+|---|---|
+| `krb5.conf` | `default_realm`, o `kdc` de cada realm (sem ele, os registros `_kerberos._tcp` do realm no DNS), `[domain_realm]`, `permitted_enctypes` e `dns_lookup_kdc` |
+| `krb5.keytab` | As chaves da máquina, usadas pelos pedidos do `root`: o principal `NOME$`, `root/…`, `nfs/…` ou `host/…`, escolhido como o `rpc.gssd` faz |
+| `krb5cc_<uid>` | Um cache de credenciais (`kinit -c`) para os pedidos do usuário `<uid>`; usuário sem cache tem o acesso negado |
+
+O principal do servidor é `nfs/<nome>`, em que o nome é o de `device` quando é um nome de domínio (`device=nfs.example.com:/export`), senão o que o DNS tem para o endereço. Os enctypes são `aes256-cts-hmac-sha1-96`, `aes128-cts-hmac-sha1-96`, `aes256-cts-hmac-sha384-192` e `aes128-cts-hmac-sha256-128`.
 
 ## MAP_SHARED e write-back
 

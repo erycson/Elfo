@@ -1,6 +1,7 @@
 //! NFS version 4 (RFC 7530 and, with sessions, RFC 8881): one port, compound requests, state for
 //! created files and locks.
 
+use super::krb5::rpcsec::Security;
 use super::xdr::{Cred, In, Out, Rpc};
 use super::{
     Entry, Fh, Kind, Lock, New, Protocol, Ranges, Set, Stat, Time, Usage, errno, give_back,
@@ -42,6 +43,7 @@ const SEQUENCE: u32 = 53;
 const RECLAIM_COMPLETE: u32 = 58;
 
 const ERR_DENIED: u32 = 10010;
+const ERR_COMPLETE_ALREADY: u32 = 10054;
 /// Seconds a call waits for a server in its grace period, which lasts 90 by default.
 const GRACE_WAIT: u32 = 120;
 /// The server restarted and only takes locks back for now.
@@ -49,6 +51,8 @@ const ERR_GRACE: u32 = 10013;
 /// The server no longer knows the client or the state: it restarted or the lease ran out.
 const ERR_STALE_CLIENTID: u32 = 10022;
 const ERR_STALE_STATEID: u32 = 10023;
+/// The lease ran out.
+const ERR_EXPIRED: u32 = 10011;
 /// The server no longer knows the session: it restarted or the lease ran out.
 const ERR_BADSESSION: u32 = 10052;
 const ERR_DEADSESSION: u32 = 10078;
@@ -82,6 +86,10 @@ pub struct V4 {
     /// The session and the sequence number of its one slot.
     session: Option<([u8; 16], u32)>,
     renewed: Instant,
+    /// Who this client is to the server: the same for as long as the mount lasts, which is how a
+    /// restarted server knows whose locks may be taken back.
+    verifier: u64,
+    name: String,
     /// Open state for locking, by file and lock owner.
     held: HashMap<(Fh, u64), Held>,
     /// Makes each open owner of a creation its own.
@@ -154,11 +162,15 @@ fn time(r: &mut In) -> Result<Time, i64> {
     })
 }
 
-/// A numeric owner; a name with a domain (an id mapper on the server) reads as nobody.
+/// A numeric owner, or root by the name an id mapper on the server gives it (`root@domain`).
+/// Other names have no number here, as on a host that does not know them: nobody.
 fn owner(r: &mut In) -> Result<u32, i64> {
     Ok(std::str::from_utf8(r.bytes()?)
         .ok()
-        .and_then(|s| s.split('@').next()?.parse().ok())
+        .and_then(|s| match s.split('@').next()? {
+            "root" => Some(0),
+            name => name.parse().ok(),
+        })
         .unwrap_or(65534))
 }
 
@@ -260,8 +272,14 @@ impl V4 {
         port: Option<u16>,
         hard: bool,
         minor: Option<u32>,
+        security: Option<Box<Security>>,
     ) -> Result<V4, i64> {
+        let verifier = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
         let mut v = V4 {
+            verifier,
+            name: format!("elfo-{}-{verifier}", std::process::id()),
             rpc: Rpc::new(SocketAddr::new(host, port.unwrap_or(2049)), false),
             root: Vec::new(),
             client: 0,
@@ -273,6 +291,7 @@ impl V4 {
             recoveries: 0,
             recovering: false,
         };
+        v.rpc.security = security;
         let cred = Cred::default();
         // Without one asked for, the newest the server speaks, as Linux negotiates.
         let minors = minor.map_or_else(|| vec![2, 1, 0], |m| vec![m]);
@@ -331,7 +350,11 @@ impl V4 {
             let _tag = r.bytes()?;
             let forgotten = matches!(
                 status,
-                ERR_STALE_CLIENTID | ERR_STALE_STATEID | ERR_BADSESSION | ERR_DEADSESSION
+                ERR_STALE_CLIENTID
+                    | ERR_STALE_STATEID
+                    | ERR_EXPIRED
+                    | ERR_BADSESSION
+                    | ERR_DEADSESSION
             );
             if forgotten && !recovered && !self.recovering {
                 self.recover()?;
@@ -386,10 +409,7 @@ impl V4 {
     /// Registers this client, which creations and locks need.
     fn identify(&mut self) -> Result<(), i64> {
         self.session = None;
-        let verifier = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64);
-        let id = format!("elfo-{}-{verifier}", std::process::id());
+        let (verifier, id) = (self.verifier, self.name.clone());
         if self.minor > 0 {
             return self.start_session(verifier, id.as_bytes());
         }
@@ -456,8 +476,11 @@ impl V4 {
         let mut c = Compound::new();
         c.op(RECLAIM_COMPLETE).flag(false);
         let reply = self.send(cred, c)?;
-        Results { r: In(&reply) }.ok(RECLAIM_COMPLETE)?;
-        Ok(())
+        match (Results { r: In(&reply) }).next(RECLAIM_COMPLETE)? {
+            // A server that still knew the client had been told already.
+            0 | ERR_COMPLETE_ALREADY => Ok(()),
+            e => Err(errno(e)),
+        }
     }
 
     /// Opens `name` in `dir` (creating it with `mode`, if given) for `owner`, and confirms.
@@ -896,9 +919,8 @@ impl Protocol for V4 {
     }
 
     fn renew(&mut self) {
-        // The lease of the state is 90 seconds by default.
-        let wanted = self.minor > 0 || !self.held.is_empty();
-        if wanted && self.renewed.elapsed().as_secs() >= 5 {
+        // The lease is 90 seconds by default, and runs for as long as the volume is mounted.
+        if self.renewed.elapsed().as_secs() >= 5 {
             let mut c = Compound::new();
             // In a session the sequence operation alone keeps the lease.
             if self.minor == 0 {

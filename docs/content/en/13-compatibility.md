@@ -30,7 +30,7 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 - The build cache is BuildKit's (registry, local, inline, S3, Azure Blob, GitHub Actions). The steps on a base image that only Elfo has (built and not pushed) are cached for Elfo alone.
 - `macvlan` and `ipvlan` networks do not reach the physical network: a separate MAC or a new address on the card needs a driver or administrator rights.
 - Windows programs cannot reach an SCTP port.
-- NFS volumes with `sec=krb5` are refused.
+- NFS with Kerberos: only the AES enctypes; credentials are the files in `ELFO_HOME` (no `rpc.gssd`, kernel keyring or directory caches, PKINIT or FAST, nor referrals: the realm comes from `[domain_realm]` or `default_realm`); tickets are not renewed, so a user's cache has to be made again when it ends.
 - A file of an NFS volume, or a sound device, cannot be passed to another container over `SCM_RIGHTS`.
 - [CDI hooks](08-containers.md#cdi-hooks): a Linux hook runs inside the container instead of on the host, a Windows one works on a copy of the rootfs, and `poststop` sees no rootfs.
 - An epoll received over `SCM_RIGHTS` is a copy of the sender's: a later `epoll_ctl` on one side is not seen by the other, and it keeps the files it watches open until it is closed.

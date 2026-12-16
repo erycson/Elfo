@@ -6,6 +6,7 @@
 mod bind;
 pub mod client;
 pub mod host;
+mod krb5;
 mod v3;
 mod v4;
 mod xdr;

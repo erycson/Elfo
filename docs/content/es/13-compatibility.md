@@ -30,7 +30,7 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 - La caché del build es la de BuildKit (registro, local, inline, S3, Azure Blob, GitHub Actions). Los pasos sobre una imagen base que solo Elfo tiene (construida y no enviada) quedan en caché solo para Elfo.
 - Las redes `macvlan` e `ipvlan` no alcanzan la red física: una MAC separada o una dirección nueva en la tarjeta requiere un controlador o derechos de administrador.
 - Los programas de Windows no alcanzan un puerto SCTP.
-- Los volúmenes NFS con `sec=krb5` se rechazan.
+- NFS con Kerberos: solo los enctypes AES; las credenciales son los archivos de `ELFO_HOME` (sin `rpc.gssd`, keyring del kernel ni cachés en directorio, PKINIT o FAST, ni referrals: el realm sale de `[domain_realm]` o `default_realm`); los tickets no se renuevan, así que la caché de un usuario hay que volver a crearla cuando caduca.
 - Un archivo de un volumen NFS, o un dispositivo de sonido, no puede pasarse a otro contenedor por `SCM_RIGHTS`.
 - [Hooks de CDI](08-containers.md#hooks-de-cdi): un hook Linux se ejecuta dentro del contenedor y no en el host, uno de Windows trabaja sobre una copia del rootfs y `poststop` no ve el rootfs.
 - Un epoll recibido por `SCM_RIGHTS` es una copia del epoll del remitente: un `epoll_ctl` posterior en un lado no lo ve el otro, y la copia mantiene abiertos los archivos que observa hasta que se cierra.

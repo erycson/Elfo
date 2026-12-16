@@ -633,12 +633,13 @@ pub fn register_mount(
     address: &str,
 ) {
     let proto = ["tcp", "udp", "tcp6", "udp6"][transport as usize & 3];
+    let sec = ["sys", "krb5", "krb5i", "krb5p"][(transport >> 2) as usize & 3];
     let rw = if read_only { "ro" } else { "rw" };
     let kind = if version >= 40 { "nfs4" } else { "nfs" };
     let vers = match version {
         40.. => format!("4.{}", version - 40),
         v => v.to_string(),
     };
-    let options = format!("{rw},relatime,vers={vers},proto={proto},sec=sys,addr={address}");
+    let options = format!("{rw},relatime,vers={vers},proto={proto},sec={sec},addr={address}");
     mounts::add_nfs(point, source, kind, &options);
 }

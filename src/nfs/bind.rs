@@ -1,11 +1,11 @@
 //! A TCP connection from a chosen local port, which the standard library does not offer.
 
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::windows::io::FromRawSocket;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, INVALID_SOCKET, IPPROTO_TCP,
-    SOCK_STREAM, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, WSADATA, WSAGetLastError,
-    WSAStartup, bind, closesocket, connect as ws_connect, socket,
+    AF_INET, AF_INET6, GetNameInfoW, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, INVALID_SOCKET,
+    IPPROTO_TCP, NI_NAMEREQD, SOCK_STREAM, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0,
+    WSADATA, WSAGetLastError, WSAStartup, bind, closesocket, connect as ws_connect, socket,
 };
 
 /// The structure of either family.
@@ -49,13 +49,41 @@ fn address(a: SocketAddr) -> (Address, i32) {
     }
 }
 
+/// The name DNS (or the hosts file) has for an address.
+pub fn name_of(ip: IpAddr) -> Option<String> {
+    let (from, size) = address(SocketAddr::new(ip, 0));
+    start();
+    let mut name = [0u16; 256];
+    // SAFETY: an address of the size given and a buffer of the length given.
+    let status = unsafe {
+        GetNameInfoW(
+            (&raw const from).cast::<SOCKADDR>(),
+            size,
+            name.as_mut_ptr(),
+            name.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            NI_NAMEREQD as i32,
+        )
+    };
+    (status == 0).then(|| {
+        let length = name.iter().take_while(|&&c| c != 0).count();
+        String::from_utf16_lossy(&name[..length])
+    })
+}
+
+/// Starts Windows Sockets, which further calls only count.
+fn start() {
+    // SAFETY: a zeroed structure the call fills.
+    let mut data: WSADATA = unsafe { std::mem::zeroed() };
+    // SAFETY: valid pointer.
+    unsafe { WSAStartup(0x0202, &mut data) };
+}
+
 pub fn connect(from: SocketAddr, to: SocketAddr) -> std::io::Result<TcpStream> {
     let family = if to.is_ipv6() { AF_INET6 } else { AF_INET };
     let ((from, from_size), (to, to_size)) = (address(from), address(to));
-    // SAFETY: a zeroed structure the call fills.
-    let mut data: WSADATA = unsafe { std::mem::zeroed() };
-    // SAFETY: valid pointer; further calls only count.
-    unsafe { WSAStartup(0x0202, &mut data) };
+    start();
     // SAFETY: a new socket, closed below on failure or owned by the stream.
     unsafe {
         let s = socket(i32::from(family), SOCK_STREAM, IPPROTO_TCP);

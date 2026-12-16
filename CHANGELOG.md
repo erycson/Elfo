@@ -28,6 +28,8 @@ sound, game controllers, the graphics card and a much larger GUI.
 
 ### Added
 
+- NFS volumes with `sec=krb5`, `krb5i` and `krb5p`, through a Kerberos client of Elfo's own: the
+  machine's `krb5.keytab`, a credential cache per user and `krb5.conf`, in `ELFO_HOME`.
 - **API and CLI:** the Docker Engine API (`elfo api`) and `use_api_socket`; a BuildKit service,
   so `docker build`, `docker buildx` and `docker compose build` work with their defaults;
   renaming of running containers; untagged (`<none>`) images.
@@ -104,14 +106,18 @@ sound, game controllers, the graphics card and a much larger GUI.
 - Several hangs after `fork`, in sockets, signals and threads.
 - Parallel builds or versions of Elfo could remove each other's loader copy.
 - Datagram sockets now keep their replies apart for each destination.
+- NFS volumes against a real server: with version 4, locks were lost when the server restarted,
+  files of `root` showed as belonging to nobody, and a volume idle for longer than the lease gave
+  I/O errors; with version 3, a lock manager that did not answer failed a `hard` mount and a
+  refusal for lack of resources looked like a lock held elsewhere.
 
 ### Still different from Docker
 
 The compatibility page of the documentation has the full list. The largest items: the
 Vulkan and OpenGL get no card in a program executed
 after `fork` when the parent had used it; `macvlan` and `ipvlan` cannot reach the physical
-network without administrator rights; NFS `sec=krb5` is not supported; a program that fills new
-memory with zeros can slip past the memory limit.
+network without administrator rights; a program that fills new memory with zeros can slip past
+the memory limit.
 
 ## [0.1.2] - 2026-12-15
 

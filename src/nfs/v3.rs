@@ -1,10 +1,11 @@
 //! NFS version 3 (RFC 1813), with the portmapper, the mount protocol and the lock manager.
 
+use super::krb5::rpcsec::Security;
 use super::xdr::{Cred, In, Out, Rpc};
 use super::{
     Entry, Fh, Kind, Lock, New, Protocol, Ranges, Set, Stat, Time, Usage, errno, give_back,
 };
-use crate::sys::errno::{EIO, ENOENT};
+use crate::sys::errno::{EIO, ENOENT, ENOLCK};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
@@ -13,14 +14,19 @@ const NFS: u32 = 100_003;
 const MOUNT: u32 = 100_005;
 const NLM: u32 = 100_021;
 const PORTMAP: u32 = 100_000;
-/// Bytes of one read or write.
+const NLM_GRANTED: u32 = 0;
+const NLM_DENIED: u32 = 1;
+const NLM_NOLOCKS: u32 = 2;
+const NLM_BLOCKED: u32 = 3;
 /// The server's answer while it only takes locks back.
 const NLM_GRACE: u32 = 4;
+/// Bytes of one read or write.
 const CHUNK: u32 = 1 << 17;
 
 pub struct V3 {
     host: IpAddr,
     udp: bool,
+    hard: bool,
     nfs: Rpc,
     nlm: Option<Rpc>,
     root: Fh,
@@ -147,6 +153,7 @@ impl V3 {
         mount_port: Option<u16>,
         hard: bool,
         udp: bool,
+        security: Option<Box<Security>>,
     ) -> Result<V3, i64> {
         let port = match port {
             Some(p) => p,
@@ -169,9 +176,11 @@ impl V3 {
         status(&mut r)?;
         let mut nfs = Rpc::new(SocketAddr::new(host, port), udp);
         nfs.persist = hard;
+        nfs.security = security;
         Ok(V3 {
             host,
             udp,
+            hard,
             nfs,
             nlm: None,
             root: r.bytes()?.to_vec(),
@@ -222,7 +231,9 @@ impl V3 {
     ) -> Result<u32, i64> {
         if self.nlm.is_none() {
             let port = port_of(self.host, self.udp, NLM, 4)?;
-            self.nlm = Some(Rpc::new(SocketAddr::new(self.host, port), self.udp));
+            let mut nlm = Rpc::new(SocketAddr::new(self.host, port), self.udp);
+            nlm.persist = self.hard;
+            self.nlm = Some(nlm);
         }
         let mut m = Out::default();
         // The cookie.
@@ -443,12 +454,14 @@ impl Protocol for V3 {
         let mut waited = 0;
         loop {
             match self.lock_call(2, cred, fh, l, false)? {
-                0 => break,
+                NLM_GRANTED => break,
                 NLM_GRACE if waited < 120 => {
                     waited += 1;
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
-                _ => return Ok(false),
+                NLM_DENIED | NLM_BLOCKED | NLM_GRACE => return Ok(false),
+                NLM_NOLOCKS => return Err(-ENOLCK),
+                _ => return Err(-EIO),
             }
         }
         let held = self
