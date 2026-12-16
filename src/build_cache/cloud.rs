@@ -2,10 +2,10 @@
 //! Key) and `gha` (the cache service of GitHub Actions). A store holds the manifest of
 //! `remote.rs` under `manifests/<name>` and its blobs under `blobs/<hex>`.
 
+use super::actions::Service;
 use super::remote::Spec;
 use crate::registry::{base64, http, unbase64};
 use crate::sha256;
-use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub trait Store {
@@ -388,10 +388,9 @@ impl Store for Azure {
     }
 }
 
-/// The cache service of GitHub Actions (v2): entries are written once, under a key.
+/// The entries of Elfo's own format in the cache service of GitHub Actions.
 struct Actions {
-    url: String,
-    token: String,
+    service: Service,
     scope: String,
 }
 
@@ -400,58 +399,14 @@ const VERSION: &[u8] = b"elfo build cache 1";
 
 impl Actions {
     fn open(spec: &Spec) -> Result<Actions, String> {
-        let url = setting(spec, "url_v2", "ACTIONS_RESULTS_URL");
-        let token = setting(spec, "token", "ACTIONS_RUNTIME_TOKEN");
-        if url.is_empty() || token.is_empty() {
-            return Err(
-                "type=gha cache needs ACTIONS_RESULTS_URL and ACTIONS_RUNTIME_TOKEN, as in a \
-                 GitHub Actions job"
-                    .into(),
-            );
-        }
         Ok(Actions {
-            url: url.trim_end_matches('/').to_string(),
-            token,
+            service: Service::open(spec, sha256::hex(VERSION))?,
             scope: or(spec.get("scope"), "buildkit").to_string(),
         })
     }
 
-    fn rpc(&self, method: &str, mut body: Value) -> Result<Value, String> {
-        let url = format!(
-            "{}/twirp/github.actions.results.api.v1.CacheService/{method}",
-            self.url
-        );
-        body["version"] = sha256::hex(VERSION).into();
-        let headers = [
-            format!("Authorization: Bearer {}", self.token),
-            "Content-Type: application/json".to_string(),
-        ];
-        let (status, answer) = http("POST", &url, &headers, body.to_string().as_bytes())?;
-        match status {
-            200 => serde_json::from_slice(&answer).map_err(|e| format!("{url}: {e}")),
-            // `already_exists`: the entry is there.
-            409 => Ok(json!({"ok": false})),
-            _ => {
-                found(&url, status, answer)?;
-                Ok(json!({"ok": false}))
-            }
-        }
-    }
-
     fn key(name: &str) -> String {
         format!("elfo-{}", name.replace('/', "-"))
-    }
-
-    /// Where the newest entry of `key` (or starting with `prefix`) is read from.
-    fn url_of(&self, key: &str, prefix: &[String]) -> Result<Option<String>, String> {
-        let answer = self.rpc(
-            "GetCacheEntryDownloadURL",
-            json!({"key": key, "restore_keys": prefix}),
-        )?;
-        Ok(answer["signed_download_url"]
-            .as_str()
-            .filter(|_| answer["ok"] == true)
-            .map(str::to_string))
     }
 }
 
@@ -459,20 +414,18 @@ impl Store for Actions {
     fn get(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
         let key = Actions::key(name);
         // A manifest is written anew by every export: the newest of its scope.
-        let prefix = if name.starts_with("manifests/") {
-            vec![format!("{key}-")]
-        } else {
-            Vec::new()
-        };
-        let Some(url) = self.url_of(&key, &prefix)? else {
-            return Ok(None);
-        };
-        let (status, body) = http("GET", &url, &[], &[])?;
-        found(&url, status, body)
+        if name.starts_with("manifests/") {
+            let prefix = format!("{key}-");
+            return match self.service.find(&[&prefix])? {
+                Some((_, url)) => self.service.download(&url),
+                None => Ok(None),
+            };
+        }
+        self.service.get(&key)
     }
 
     fn has(&self, name: &str) -> Result<bool, String> {
-        Ok(!name.starts_with("manifests/") && self.url_of(&Actions::key(name), &[])?.is_some())
+        Ok(!name.starts_with("manifests/") && self.service.find(&[&Actions::key(name)])?.is_some())
     }
 
     fn put(&self, name: &str, data: &[u8]) -> Result<(), String> {
@@ -483,20 +436,7 @@ impl Store for Actions {
                 .map_or(0, |d| d.as_nanos());
             key = format!("{key}-{now}");
         }
-        let created = self.rpc("CreateCacheEntry", json!({"key": key}))?;
-        let Some(url) = created["signed_upload_url"]
-            .as_str()
-            .filter(|_| created["ok"] == true)
-        else {
-            return Ok(());
-        };
-        let headers = ["x-ms-blob-type: BlockBlob".to_string()];
-        let (status, body) = http("PUT", url, &headers, data)?;
-        found(url, status, body)?.ok_or(format!("{url}: upload refused"))?;
-        self.rpc(
-            "FinalizeCacheEntryUpload",
-            json!({"key": key, "size_bytes": data.len()}),
-        )?;
+        self.service.save(&key, data)?;
         Ok(())
     }
 

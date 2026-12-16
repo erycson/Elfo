@@ -2,6 +2,7 @@
 //! An entry is a layer with whiteouts, `<key>.tar`, in `ELFO_HOME\buildcache`; [`remote`]
 //! carries them elsewhere.
 
+mod actions;
 pub mod buildkit;
 mod cloud;
 pub mod records;

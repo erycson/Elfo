@@ -2,6 +2,7 @@
 //! (`application/vnd.buildkit.cacheconfig.v0`, or `moby.buildkit.cache.v0` in an image) matched
 //! against them as its solver does, and the same written for it to read.
 
+use super::actions::{Service, buildkit_version};
 use super::buildkit::{digest, root_key};
 use super::{cloud, remote};
 use crate::{image, registry};
@@ -411,6 +412,20 @@ impl Session {
                 }
                 store.put(&store.manifest(), &packed.config(true))?;
             }
+            "gha" => {
+                let service = Service::open(spec, buildkit_version())?;
+                let packed = self.pack(spec.all_steps())?;
+                for (digest, data) in &packed.blobs {
+                    let key = blob_key(digest);
+                    if service.find(&[&key])?.is_none() {
+                        service.save(&key, data)?;
+                    }
+                }
+                let scopes = service.scopes()?;
+                let writable = scopes.iter().rev().find(|s| s.1);
+                let scope = writable.map_or("", |s| s.0.as_str());
+                service.save_newest(&index_key(spec, scope), &packed.config(true))?;
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -551,8 +566,50 @@ fn of_manifest(data: &[u8], mut fetch: Fetch) -> Result<Option<Import>, String> 
     }
 }
 
-/// The BuildKit cache `spec` names; `None` when what is there is not one.
-pub fn import(spec: &remote::Spec) -> Result<Option<Import>, String> {
+/// The key BuildKit writes a layer under in the GitHub Actions cache.
+fn blob_key(digest: &str) -> String {
+    format!("buildkit-blob-1-{digest}")
+}
+
+/// The key of the index of the cache `scope=` names, written by a job of the branch `branch`.
+fn index_key(spec: &remote::Spec, branch: &str) -> String {
+    let scope = Some(spec.get("scope"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("buildkit");
+    let branch = digest(branch.as_bytes());
+    format!("index-{scope}-1-{}", &branch[7..15])
+}
+
+/// BuildKit's caches in the GitHub Actions cache: one for each scope of the token.
+fn import_actions(spec: &remote::Spec) -> Result<Vec<Import>, String> {
+    let service = Arc::new(Service::open(spec, buildkit_version())?);
+    let mut found = Vec::new();
+    for (scope, _) in service.scopes()? {
+        let Some((_, url)) = service.find(&[&index_key(spec, &scope)])? else {
+            continue;
+        };
+        let Some(data) = service.download(&url)? else {
+            continue;
+        };
+        let from = service.clone();
+        let fetch: Fetch = Box::new(move |d| {
+            from.get(&blob_key(d))?
+                .ok_or_else(|| format!("cache: blob {d} is gone"))
+        });
+        found.push(of_config(&parse(&data)?, fetch));
+    }
+    Ok(found)
+}
+
+/// The BuildKit caches `spec` names; none when what is there is not one.
+pub fn import(spec: &remote::Spec) -> Result<Vec<Import>, String> {
+    if spec.kind == "gha" {
+        return import_actions(spec);
+    }
+    import_one(spec).map(|i| i.into_iter().collect())
+}
+
+fn import_one(spec: &remote::Spec) -> Result<Option<Import>, String> {
     match spec.kind.as_str() {
         "registry" => {
             let mut from = registry::Repository::open(spec.reference()?, "pull")?;

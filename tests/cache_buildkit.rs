@@ -1,12 +1,17 @@
-//! The build cache goes both ways between Elfo and a real BuildKit (`type=local`). Skipped
-//! without Docker and the image `moby/buildkit:buildx-stable-1`; the base image and the
+//! The build cache goes both ways between Elfo and a real BuildKit (`type=local`, and `type=gha`
+//! against a mock of the service). Skipped without Docker and the image `moby/buildkit:buildx-stable-1`; the base image and the
 //! Dockerfile frontend come from Docker Hub.
 
 #[allow(dead_code)]
 mod common;
+#[path = "common/gha.rs"]
+mod gha;
+
 use common::describe;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const BUILDKIT: &str = "moby/buildkit:buildx-stable-1";
 /// The frontend Elfo pins for a build with a cache.
@@ -33,8 +38,22 @@ impl Daemon {
         if !there {
             return None;
         }
-        let name = format!("elfo-cache-test-{}", std::process::id());
-        let o = docker(&["run", "-d", "--privileged", "--name", &name, BUILDKIT]);
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "elfo-cache-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let o = docker(&[
+            "run",
+            "-d",
+            "--privileged",
+            "--add-host",
+            "host.docker.internal:host-gateway",
+            "--name",
+            &name,
+            BUILDKIT,
+        ]);
         assert!(o.status.success(), "{}", describe(&o));
         let daemon = Daemon(name);
         for _ in 0..100 {
@@ -105,12 +124,9 @@ fn ran(progress: &str) -> Vec<&str> {
         .collect()
 }
 
-#[test]
-fn the_build_cache_goes_to_buildkit_and_back() {
-    let Some(daemon) = Daemon::start() else {
-        return;
-    };
-    let ctx = folder("ctx-bk");
+/// A build of several stages whose last `RUN` cannot make the same bytes twice.
+fn context(name: &str) -> PathBuf {
+    let ctx = folder(name);
     std::fs::create_dir_all(ctx.join("sub")).expect("create");
     std::fs::write(ctx.join("a.txt"), "alpha\n").expect("write");
     std::fs::write(ctx.join("sub/b.txt"), "beta\n").expect("write");
@@ -122,11 +138,27 @@ fn the_build_cache_goes_to_buildkit_and_back() {
          FROM alpine:3.20\nCOPY --from=build /w /w\nRUN cat /w/out > /final\n",
     )
     .expect("write");
-    daemon.copy_in(&ctx, "/ctx");
-    // The modes the files have for Elfo: a client on Windows would send them as programs.
-    let o = daemon
-        .sh("find /ctx -type f -exec chmod 644 {} + && find /ctx -type d -exec chmod 755 {} +");
-    assert!(o.status.success(), "{}", describe(&o));
+    ctx
+}
+
+impl Daemon {
+    /// The context as `/ctx`.
+    fn take_context(&self, ctx: &Path) {
+        self.copy_in(ctx, "/ctx");
+        // The modes the files have for Elfo: `docker cp` keeps those Windows gives them.
+        let o = self
+            .sh("find /ctx -type f -exec chmod 644 {} + && find /ctx -type d -exec chmod 755 {} +");
+        assert!(o.status.success(), "{}", describe(&o));
+    }
+}
+
+#[test]
+fn the_build_cache_goes_to_buildkit_and_back() {
+    let Some(daemon) = Daemon::start() else {
+        return;
+    };
+    let ctx = context("ctx-bk");
+    daemon.take_context(&ctx);
     let context = ctx.to_str().expect("utf8");
     let out = folder("cache-bk");
 
@@ -180,4 +212,71 @@ fn the_build_cache_goes_to_buildkit_and_back() {
     for p in [ctx, out, home, home2] {
         let _ = std::fs::remove_dir_all(p);
     }
+}
+
+#[test]
+fn the_gha_cache_goes_to_buildkit_and_back() {
+    let Some(daemon) = Daemon::start() else {
+        return;
+    };
+    let ctx = context("ctx-gha");
+    daemon.take_context(&ctx);
+    let store: Arc<Mutex<gha::Store>> = Arc::default();
+    let port = gha::start(store.clone());
+    let context = ctx.to_str().expect("utf8");
+    let token = gha::TOKEN;
+    // Both versions of the service.
+    for url in ["url_v2", "url"] {
+        let spec = |host: &str, scope: &str| {
+            format!("type=gha,{url}=http://{host}:{port}/,token={token},scope={url}-{scope}")
+        };
+        let inside = |scope: &str| spec("host.docker.internal", scope);
+        let out = folder(&format!("gha-{url}"));
+
+        // Elfo writes, BuildKit runs no step.
+        let home = folder(&format!("home-gha-1-{url}"));
+        let to = format!("{},mode=max", spec("127.0.0.1", "ours"));
+        elfo(
+            &home,
+            &["build", "-q", "-t", "one", "--cache-to", &to, context],
+        );
+        let progress = daemon.build(&format!("--import-cache {}", inside("ours")));
+        assert_eq!(ran(&progress), Vec::<&str>::new(), "{url}: {progress}");
+        assert!(progress.contains("CACHED"), "{url}: {progress}");
+
+        // BuildKit writes, Elfo has its result.
+        daemon.build(&format!(
+            "--export-cache {},mode=max --output type=local,dest=/result-{url}",
+            inside("theirs")
+        ));
+        let made = out.join("final");
+        let o = docker(&[
+            "cp",
+            &format!("{}:/result-{url}/final", daemon.0),
+            &made.to_string_lossy(),
+        ]);
+        assert!(o.status.success(), "{}", describe(&o));
+        let home2 = folder(&format!("home-gha-2-{url}"));
+        let from = spec("127.0.0.1", "theirs");
+        let o = elfo(
+            &home2,
+            &["build", "-t", "two", "--cache-from", &from, context],
+        );
+        let got = elfo(&home2, &["run", "--rm", "two", "cat", "/final"]);
+        assert_eq!(
+            String::from_utf8_lossy(&got.stdout),
+            std::fs::read_to_string(&made).expect("read"),
+            "{url}: {}",
+            describe(&o)
+        );
+        for p in [out, home, home2] {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+    let keys = store.lock().unwrap().keys();
+    assert!(
+        keys.iter().any(|k| k.starts_with("index-url_v2-ours-1-")),
+        "{keys:?}"
+    );
+    let _ = std::fs::remove_dir_all(ctx);
 }

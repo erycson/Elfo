@@ -2,9 +2,11 @@
 //! store that runs in the test.
 
 mod common;
+#[path = "common/gha.rs"]
+mod gha;
+
 use common::{describe, fixture};
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,110 +14,32 @@ use std::sync::{Arc, Mutex};
 
 type Objects = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
-fn reply(s: &mut TcpStream, status: &str, body: &[u8], head: bool) {
-    let out = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+/// S3 and Azure: objects by path, signed requests.
+fn serve(mut s: TcpStream, objects: Objects, actions: Arc<Mutex<gha::Store>>) {
+    let Some(r) = gha::Request::read(&mut s) else {
+        return;
+    };
+    if gha::answer(&mut s, &r, &actions) {
+        return;
+    }
+    let signed = r.header("authorization").unwrap_or_default();
+    assert!(
+        signed.starts_with("AWS4-HMAC-SHA256 Credential=ak/")
+            || signed.starts_with("SharedKey account:"),
+        "{} {}: {signed}",
+        r.method,
+        r.target
     );
-    let _ = s.write_all(out.as_bytes());
-    if !head {
-        let _ = s.write_all(body);
-    }
-}
-
-/// The value of a text field of a small JSON object.
-fn field(json: &str, name: &str) -> String {
-    let after = json.split(&format!("\"{name}\":\"")).nth(1).unwrap_or("");
-    after.split('"').next().unwrap_or("").to_string()
-}
-
-fn serve(mut s: TcpStream, objects: Objects, address: String) {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 65536];
-    let end = loop {
-        let n = s.read(&mut chunk).unwrap_or(0);
-        if n == 0 {
-            return;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break p + 4;
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..end]).to_string();
-    let mut first = head.lines().next().unwrap_or("").split(' ');
-    let method = first.next().unwrap_or("").to_string();
-    let path = first.next().unwrap_or("").to_string();
-    let header = |name: &str| {
-        head.lines().find_map(|l| {
-            l.split_once(':')
-                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.trim().to_string())
-        })
-    };
-    let len: usize = header("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    while buf.len() < end + len {
-        let n = s.read(&mut chunk).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    let body = buf[end..].to_vec();
+    let name = r.target.split('?').next().unwrap_or("").to_string();
     let mut objects = objects.lock().unwrap();
-    // The cache service of GitHub Actions.
-    if let Some(rpc) = path.strip_prefix("/twirp/github.actions.results.api.v1.CacheService/") {
-        let text = String::from_utf8_lossy(&body).to_string();
-        assert_eq!(header("authorization").as_deref(), Some("Bearer runtime"));
-        let key = field(&text, "key");
-        let answer = match rpc {
-            "GetCacheEntryDownloadURL" => {
-                let prefix = text
-                    .split("\"restore_keys\":[\"")
-                    .nth(1)
-                    .and_then(|r| r.split('"').next());
-                let mut names: Vec<&String> = objects
-                    .keys()
-                    .filter(|k| {
-                        **k == format!("/gha/{key}")
-                            || prefix.is_some_and(|p| k.starts_with(&format!("/gha/{p}")))
-                    })
-                    .collect();
-                names.sort();
-                match names.last() {
-                    Some(n) => {
-                        format!("{{\"ok\":true,\"signed_download_url\":\"http://{address}{n}\"}}")
-                    }
-                    None => "{\"ok\":false}".to_string(),
-                }
-            }
-            "CreateCacheEntry" => {
-                format!("{{\"ok\":true,\"signed_upload_url\":\"http://{address}/gha/{key}\"}}")
-            }
-            _ => "{\"ok\":true}".to_string(),
-        };
-        return reply(&mut s, "200 OK", answer.as_bytes(), false);
-    }
-    // S3 and Azure: objects by path, signed requests.
-    if !path.starts_with("/gha/") {
-        let signed = header("authorization").unwrap_or_default();
-        assert!(
-            signed.starts_with("AWS4-HMAC-SHA256 Credential=ak/")
-                || signed.starts_with("SharedKey account:"),
-            "{method} {path}: {signed}"
-        );
-    }
-    let name = path.split('?').next().unwrap_or("").to_string();
-    match method.as_str() {
+    match r.method.as_str() {
         "PUT" => {
-            objects.insert(name, body);
-            reply(&mut s, "201 Created", b"", false);
+            objects.insert(name, r.body);
+            gha::reply(&mut s, "201 Created", "", b"", false);
         }
-        _ => match objects.get(&name) {
-            Some(data) => reply(&mut s, "200 OK", data, method == "HEAD"),
-            None => reply(&mut s, "404 Not Found", b"", method == "HEAD"),
+        method => match objects.get(&name) {
+            Some(data) => gha::reply(&mut s, "200 OK", "", data, method == "HEAD"),
+            None => gha::reply(&mut s, "404 Not Found", "", b"", method == "HEAD"),
         },
     }
 }
@@ -137,11 +61,12 @@ fn the_build_cache_travels_by_object_stores() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("address").to_string();
     let objects: Objects = Objects::default();
-    let (stored, at) = (objects.clone(), address.clone());
+    let actions: Arc<Mutex<gha::Store>> = Arc::default();
+    let (stored, service) = (objects.clone(), actions.clone());
     std::thread::spawn(move || {
         for c in listener.incoming().flatten() {
-            let (stored, at) = (stored.clone(), at.clone());
-            std::thread::spawn(move || serve(c, stored, at));
+            let (stored, service) = (stored.clone(), service.clone());
+            std::thread::spawn(move || serve(c, stored, service));
         }
     });
     let ctx = folder("ctx-stores");
@@ -160,7 +85,8 @@ fn the_build_cache_travels_by_object_stores() {
         format!(
             "type=azblob,account_url={url}/account,account_name=account,secret_access_key=a2V5"
         ),
-        format!("type=gha,url_v2={url}/,token=runtime,scope=main"),
+        format!("type=gha,url_v2={url}/,token={},scope=main", gha::TOKEN),
+        format!("type=gha,url={url}/,token={},scope=first", gha::TOKEN),
     ];
     for (i, store) in stores.iter().enumerate() {
         let build = |home: &str, flag: &str| {
@@ -190,10 +116,8 @@ fn the_build_cache_travels_by_object_stores() {
             .any(|n| n == "/account/buildkit-cache/manifests/buildkit"),
         "{names:?}"
     );
-    assert!(
-        names
-            .iter()
-            .any(|n| n.starts_with("/gha/elfo-manifests-main-")),
-        "{names:?}"
-    );
+    let names = actions.lock().unwrap().keys();
+    for manifest in ["elfo-manifests-main-", "elfo-manifests-first-"] {
+        assert!(names.iter().any(|n| n.starts_with(manifest)), "{names:?}");
+    }
 }

@@ -264,14 +264,14 @@ fn import_cache(spec: &remote::Spec, cache: &dockerfile::Cache) {
     // A cache of BuildKit's is matched as the build goes; one of Elfo's is brought here.
     let found = match cache.keyed {
         true => records::import(spec),
-        false => Ok(None),
+        false => Ok(Vec::new()),
     };
     let result = match found {
-        Ok(Some(import)) => {
-            cache.buildkit.borrow_mut().imports.push(import);
+        Ok(imports) if !imports.is_empty() => {
+            cache.buildkit.borrow_mut().imports.extend(imports);
             Ok(0)
         }
-        Ok(None) => remote::import(spec),
+        Ok(_) => remote::import(spec),
         Err(e) => Err(e),
     };
     if let Err(e) = &result {
@@ -858,12 +858,7 @@ fn run(a: &[String]) -> Result<u8, String> {
             to.push(remote::Spec::parse("type=inline"));
         }
         // A cache is shared with BuildKit through the LLB of a Dockerfile frontend.
-        // (Not through `gha`, whose BuildKit layout is not written here.)
-        let from = o.cache_from.iter().filter(|_| !o.no_cache);
-        let cached = from
-            .map(|s| remote::Spec::parse(s).kind)
-            .chain(to.iter().map(|s| s.kind.clone()))
-            .any(|kind| kind != "gha");
+        let cached = (!o.no_cache && !o.cache_from.is_empty()) || !to.is_empty();
         let pinned = match cached && frontend.is_none() {
             true => dockerfile::cache_frontend(),
             false => None,
