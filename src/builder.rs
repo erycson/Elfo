@@ -69,7 +69,7 @@ const SWITCHES: &[&str] = &[
 
 /// Options that are accepted and have nothing to act on here; named in a warning. The memory
 /// and CPU ones are not among them: BuildKit ignores those too, and so does Elfo, silently.
-const IGNORED: &[&str] = &["--call"];
+const IGNORED: &[&str] = &[];
 
 #[derive(Default)]
 struct Options {
@@ -95,6 +95,8 @@ struct Options {
     cache_from: Vec<String>,
     cache_to: Vec<String>,
     run_flags: Vec<String>,
+    /// `--check`, `--call`: answers about the Dockerfile instead of building.
+    call: Option<String>,
 }
 
 fn now() -> String {
@@ -376,6 +378,7 @@ fn parse(a: &[String]) -> Result<Options, String> {
                     o.attest.push((key.to_string(), v));
                 }
                 "--iidfile" => o.iidfile = Some(v),
+                "--call" => o.call = Some(v),
                 "--network" => match v.as_str() {
                     "default" | "host" => {}
                     _ => o.run_flags.push(format!("--network={v}")),
@@ -410,6 +413,7 @@ fn parse(a: &[String]) -> Result<Options, String> {
                 "--no-cache" => o.no_cache = true,
                 "-q" | "--quiet" => o.quiet = true,
                 "--push" => o.push = true,
+                "--check" => o.call = Some("check".to_string()),
                 _ => {}
             }
             if IGNORED.contains(&key) && !warned.iter().any(|w| w == key) {
@@ -678,9 +682,19 @@ fn write_local(image_tar: &[u8], dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The names of the variables of a base image (`pull`: fetched when not in the store).
+pub(crate) fn base_env(name: &str, pull: bool) -> Option<Vec<String>> {
+    let path = store::find_image(name).or_else(|| {
+        pull.then(|| crate::registry::pull(name, crate::registry::Show::Nothing).ok())??;
+        store::find_image(name)
+    })?;
+    let config = image::read_bytes(&std::fs::read(path).ok()?).ok()?.config;
+    Some(config.env.into_iter().map(|(k, _)| k).collect())
+}
+
 pub fn command(a: &[String]) -> i32 {
     match run(a) {
-        Ok(()) => 0,
+        Ok(status) => status.into(),
         Err(e) => {
             eprintln!("[loader] {e}");
             1
@@ -688,7 +702,7 @@ pub fn command(a: &[String]) -> i32 {
     }
 }
 
-fn run(a: &[String]) -> Result<(), String> {
+fn run(a: &[String]) -> Result<u8, String> {
     let o = parse(a)?;
     let Some(context) = o.context.clone() else {
         return Err("\"build\" requires exactly 1 argument: PATH | URL | -".into());
@@ -711,7 +725,7 @@ fn run(a: &[String]) -> Result<(), String> {
     if pushed && tags.is_empty() {
         return Err("tag is needed when pushing to registry".into());
     }
-    if o.tags.is_empty() && outputs.is_empty() {
+    if o.tags.is_empty() && outputs.is_empty() && o.call.is_none() {
         return Err("build needs -t name or -o output".into());
     }
     let (ctx, temp) = context_dir(&context)?;
@@ -742,6 +756,25 @@ fn run(a: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("failed to read dockerfile: {}: {e}", p.display()))?
             }
         };
+        let file = o
+            .file
+            .as_deref()
+            .filter(|f| *f != "-")
+            .unwrap_or("Dockerfile");
+        if let Some(request) = o.call.as_deref().filter(|r| *r != "build") {
+            let answer = dockerfile::lint::call(
+                request,
+                &text,
+                file,
+                &o.args,
+                o.target.as_deref(),
+                &|name| base_env(name, true),
+            )?;
+            if request == "outline" || request == "targets" || !o.quiet {
+                print!("{}", answer.text);
+            }
+            return Ok(answer.status);
+        }
         // Secrets read from the environment (`env=NAME`) become files for the build.
         let mut secrets = Vec::new();
         for (id, src) in &o.secrets {
@@ -763,11 +796,6 @@ fn run(a: &[String]) -> Result<(), String> {
             ssh.push((id.clone(), agent_pipe(id, from)?));
         }
         // `<Dockerfile>.dockerignore` beside the Dockerfile replaces the context's rules.
-        let file = o
-            .file
-            .as_deref()
-            .filter(|f| *f != "-")
-            .unwrap_or("Dockerfile");
         let ignore = [Path::new(file).to_path_buf(), ctx.join(file)]
             .iter()
             .find(|p| p.is_file())
@@ -824,6 +852,16 @@ fn run(a: &[String]) -> Result<(), String> {
             quiet: o.quiet,
         };
         let mut tar = dockerfile::build(&request, main_name.as_deref())?;
+        // The checks `docker build` runs along the way; `error=true` makes them the end of it.
+        let env_of = |name: &str| base_env(name, false);
+        let (warnings, fatal) = dockerfile::lint::check(&text, &o.args, &env_of);
+        if fatal && !warnings.is_empty() {
+            let shown: String = warnings
+                .iter()
+                .map(|w| dockerfile::lint::show(w, file, &text))
+                .collect();
+            return Err(format!("lint violation found for rules:\n{shown}"));
+        }
         let mut predicates = Vec::new();
         if let Some(generator) = &wanted.sbom {
             predicates.extend(scan(&request, generator)?);
@@ -898,7 +936,17 @@ fn run(a: &[String]) -> Result<(), String> {
                 crate::registry::push(t)?;
             }
         }
-        Ok(())
+        if !o.quiet && !warnings.is_empty() {
+            let many = if warnings.len() > 1 { "s" } else { "" };
+            eprintln!(
+                "\n {} warning{many} found (use --check to expand):",
+                warnings.len()
+            );
+            for w in &warnings {
+                eprintln!(" - {}: {} (line {})", w.rule, w.detail, w.start);
+            }
+        }
+        Ok(0)
     })();
     if let Some(t) = temp {
         let _ = std::fs::remove_dir_all(t);

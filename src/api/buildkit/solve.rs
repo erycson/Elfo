@@ -9,6 +9,7 @@ use super::{Build, Vertex, build_of, reply, session_of, worker};
 use crate::api::grpc::{self, Call};
 use crate::api::proto::{self, Writer};
 use crate::build_cache::remote::{self, Spec};
+use crate::dockerfile::lint;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader};
@@ -125,6 +126,26 @@ pub fn frontend(call: Call, id: &str, request: &[u8]) -> io::Result<()> {
     let build = build_of(id);
     let attrs: Attrs = proto::map(request, 3).into_iter().collect();
     let imports: Vec<String> = proto::all(request, 12).map(cache_entry).collect();
+    if let Some(wanted) = attrs.get("requestid") {
+        return match ask(&build, &attrs, wanted) {
+            Ok(answer) => {
+                let status = answer.status.to_string();
+                let mut result = Writer::new();
+                for (key, value) in [
+                    ("result.json", answer.json.to_string()),
+                    ("result.txt", answer.text),
+                    ("result.statuscode", status),
+                    ("version", "1.0.0".to_string()),
+                ] {
+                    result.entry(10, key, value.as_bytes());
+                }
+                let mut response = Writer::new();
+                response.message(3, &result);
+                reply(call, &response)
+            }
+            Err(e) => call.end(grpc::UNKNOWN, &e),
+        };
+    }
     match dockerfile(&build, &attrs, &imports, &[]) {
         Ok(built) => {
             let reference = format!("elfo-{}", number());
@@ -147,6 +168,63 @@ pub fn frontend(call: Call, id: &str, request: &[u8]) -> io::Result<()> {
 fn config_of(image: &Path) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(image).map_err(|e| e.to_string())?;
     Ok(crate::image::blobs(&bytes)?.0)
+}
+
+/// `docker build --check` and `--call`: an answer about the Dockerfile, without a build.
+fn ask(build: &Arc<Build>, attrs: &Attrs, wanted: &str) -> Result<lint::Answer, String> {
+    let dir = scratch_dir()?;
+    let file = attrs.get("filename").map_or("Dockerfile", String::as_str);
+    let text = match attrs.get("context").filter(|url| is_remote(url)) {
+        Some(url) => {
+            let (folder, temporary) = crate::builder::context_dir(url)?;
+            let text = std::fs::read_to_string(folder.join(file))
+                .map_err(|e| format!("failed to read dockerfile: {file}: {e}"));
+            if let Some(t) = temporary {
+                let _ = std::fs::remove_dir_all(t);
+            }
+            text?
+        }
+        None => {
+            let session = build.session()?;
+            definition(build, &session, file, &dir.0.join("definition"))?
+        }
+    };
+    lint::call(
+        wanted,
+        &text,
+        file,
+        &build_args(attrs),
+        attrs.get("target").map(String::as_str),
+        &|name| crate::builder::base_env(name, true),
+    )
+}
+
+fn build_args(attrs: &Attrs) -> Vec<(String, String)> {
+    attrs
+        .iter()
+        .filter_map(|(k, v)| Some((k.strip_prefix("build-arg:")?.to_string(), v.clone())))
+        .collect()
+}
+
+/// The checks of a finished build, which the client shows.
+fn warn(build: &Arc<Build>, file: &str, text: &str, warnings: &[lint::Warning]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let step = Vertex::new(build, "[internal] check the Dockerfile");
+    for w in warnings {
+        step.warning(w, file, text);
+    }
+    step.done();
+}
+
+fn scratch_dir() -> Result<Scratch, String> {
+    let dir =
+        crate::store::home()
+            .join("tmp")
+            .join(format!("bk-{}-{}", std::process::id(), number()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(Scratch(dir))
 }
 
 /// `LLBBridge/Return`: what the client's frontend ended with.
@@ -622,9 +700,6 @@ fn dockerfile(
     imports: &[String],
     names: &[String],
 ) -> Result<Built, String> {
-    if let Some(request) = attrs.get("requestid") {
-        return Err(format!("unsupported frontend request: {request}"));
-    }
     if attrs
         .get("attest:provenance")
         .is_some_and(|v| v.contains("inline-only=true"))
@@ -632,12 +707,7 @@ fn dockerfile(
         build.update(|s| s.inline_only = true);
     }
     let session = build.session()?;
-    let dir =
-        crate::store::home()
-            .join("tmp")
-            .join(format!("bk-{}-{}", std::process::id(), number()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let scratch = Scratch(dir);
+    let scratch = scratch_dir()?;
     let dir = scratch.0.as_path();
     let file = attrs.get("filename").map_or("Dockerfile", String::as_str);
     let mut args = options(attrs);
@@ -779,6 +849,11 @@ fn dockerfile(
                 return Err(e);
             }
         }
+    }
+    if !text.is_empty() {
+        let env_of = |name: &str| crate::builder::base_env(name, false);
+        let (warnings, _) = lint::check(&text, &build_args(attrs), &env_of);
+        warn(build, file, &text, &warnings);
     }
     Ok(Built {
         dir: scratch,

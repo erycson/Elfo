@@ -2,6 +2,7 @@
 //! top of it (without AppContainer, as the Docker build runs as root) and whatever the process
 //! left in RAM comes back as the new state. Each instruction that changes files is a layer.
 
+pub mod lint;
 mod mounts;
 
 use crate::files::{S_IFDIR, S_IFMT, S_IFREG};
@@ -143,6 +144,25 @@ fn heredocs(rest: &str) -> (String, Vec<Heredoc>) {
 /// Joins lines ending in the escape character and discards comments and blank lines. Honors the
 /// parser directive `# escape=` and takes the here-documents of RUN, COPY and ADD along.
 fn instructions(text: &str) -> Vec<(String, String)> {
+    located(text)
+        .into_iter()
+        .map(|i| (i.name, i.rest))
+        .collect()
+}
+
+/// One instruction and where it stands: its keyword as written and its first and last lines,
+/// from 1.
+struct Located {
+    name: String,
+    rest: String,
+    keyword: String,
+    start: usize,
+    end: usize,
+    /// The first empty line inside its continuations.
+    blank: Option<usize>,
+}
+
+fn located(text: &str) -> Vec<Located> {
     let lines: Vec<&str> = text.lines().collect();
     let mut escape = '\\';
     let mut at = 0;
@@ -164,6 +184,7 @@ fn instructions(text: &str) -> Vec<(String, String)> {
     }
     let mut output = Vec::new();
     let mut current = String::new();
+    let (mut start, mut blank) = (0, None);
     while at < lines.len() {
         let l = lines[at].trim_end();
         at += 1;
@@ -171,6 +192,14 @@ fn instructions(text: &str) -> Vec<(String, String)> {
             continue;
         }
         if !current.is_empty() && l.trim_start().starts_with('#') {
+            continue;
+        }
+        if current.is_empty() {
+            start = at;
+        } else if l.trim().is_empty() {
+            blank = blank.or(Some(at));
+        }
+        if !current.is_empty() && l.trim().is_empty() {
             continue;
         }
         if let Some(without) = l.strip_suffix(escape) {
@@ -201,12 +230,26 @@ fn instructions(text: &str) -> Vec<(String, String)> {
                 rest.pop();
             }
         }
-        output.push((inst, rest));
+        output.push(Located {
+            name: inst,
+            rest,
+            keyword: p.to_string(),
+            start,
+            end: at,
+            blank: blank.take(),
+        });
     }
     if !current.trim().is_empty() {
         let t = current.trim().to_string();
         let (p, r) = t.split_once(char::is_whitespace).unwrap_or((&t, ""));
-        output.push((p.to_uppercase(), r.trim().to_string()));
+        output.push(Located {
+            name: p.to_uppercase(),
+            rest: r.trim().to_string(),
+            keyword: p.to_string(),
+            start,
+            end: at,
+            blank,
+        });
     }
     output
 }

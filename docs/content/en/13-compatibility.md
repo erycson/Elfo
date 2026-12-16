@@ -26,7 +26,6 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 
 ## Still different
 
-- `docker build --check` and `--call` are refused through the API.
 - The memory limit is enforced by the loader instead of the kernel: it checks every 1 to 50 ms, more often near the limit, so use can briefly exceed it.
 - IPv6 addresses of containers (`--ip6`, `ipv6_address`) are shown but not routed.
 - The build cache travels by registry, folder or image, but not by the `gha`, `s3` and `azblob` backends, and it is not shared with BuildKit: the keys are Elfo's own.

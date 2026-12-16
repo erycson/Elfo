@@ -45,12 +45,13 @@ Contextos: una carpeta, un archivo tar, `-` (un tar por la entrada estándar), u
 | `--build-context name=path` | Contextos con nombre adicionales |
 | `--iidfile` | Escribe el ID de la imagen en un archivo |
 | `--no-cache`, `--no-cache-filter etapa` | Ejecutan de nuevo todos los `RUN`, o los de las etapas indicadas |
+| `--check`, `--call=check\|outline\|targets` | Las comprobaciones de build de BuildKit (los mismos nombres de regla y `# check=skip=...;error=true`), los argumentos, secretos y agentes del objetivo, o las etapas, sin construir; un build lista las advertencias al final |
 | `--cache-from`, `--cache-to` | `type=registry` (`ref=`), `type=local` (`src=`, `dest=`, un OCI image layout), `type=inline` (también `--build-arg BUILDKIT_INLINE_CACHE=1`); `mode=max`, `tag=`, `ignore-error=true` |
 | `--provenance`, `--sbom`, `--attest` | Atestaciones en el índice de la imagen, como las hace BuildKit: procedencia SLSA (`mode=min` por defecto en una imagen guardada o enviada, `mode=max`, `version=v0.2`) y el SBOM de una imagen de escáner (`docker/buildkit-syft-scanner`, o `generator=`); una salida `local` recibe `provenance.json` y `sbom.spdx.json` |
 | `--network`, `--add-host`, `--shm-size`, `--ulimit` | Se aplican a cada `RUN`; `RUN --network=none` también |
 | `--pull`, `-q`, `--push`, `--progress` | Igual que en Docker |
 
-`--call` se acepta con una advertencia y se ignora. Las opciones de memoria y CPU (`-m`, `--cpu-*`, `--cpuset-*`) se ignoran en silencio, como hace BuildKit, igual que `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` y `--builder`.
+Las opciones de memoria y CPU (`-m`, `--cpu-*`, `--cpuset-*`) se ignoran en silencio, como hace BuildKit, igual que `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` y `--builder`.
 
 ### Caché de compilación
 

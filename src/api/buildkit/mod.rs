@@ -193,6 +193,33 @@ impl Vertex {
         self.build.report(r);
     }
 
+    /// A `VertexWarning` on this step.
+    pub fn warning(&self, w: &crate::dockerfile::lint::Warning, file: &str, text: &str) {
+        let mut source = Writer::new();
+        source
+            .string(1, file)
+            .bytes(2, text.as_bytes())
+            .string(4, "Dockerfile");
+        let line = |n: usize| {
+            let mut p = Writer::new();
+            p.uint(1, n as u64);
+            p
+        };
+        let mut range = Writer::new();
+        range.message(1, &line(w.start)).message(2, &line(w.end));
+        let mut v = Writer::new();
+        v.string(1, &self.digest)
+            .uint(2, 1)
+            .string(3, &format!("{}: {}", w.rule, w.detail))
+            .string(4, w.description())
+            .string(5, &w.url())
+            .message(6, &source)
+            .message(7, &range);
+        let mut r = Writer::new();
+        r.message(4, &v);
+        self.build.report(r);
+    }
+
     pub fn cached(&mut self) {
         self.cached = true;
     }

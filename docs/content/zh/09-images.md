@@ -45,12 +45,13 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 | `--build-context name=path` | 额外的具名上下文 |
 | `--iidfile` | 把镜像 ID 写入文件 |
 | `--no-cache`、`--no-cache-filter 阶段` | 重新执行所有 `RUN`，或指定阶段的 `RUN` |
+| `--check`、`--call=check\|outline\|targets` | BuildKit 的构建检查（规则名相同，支持 `# check=skip=...;error=true`）、目标阶段的参数、密钥和代理，或各阶段列表，均不执行构建；正常构建会在结束时列出警告 |
 | `--cache-from`、`--cache-to` | `type=registry`（`ref=`）、`type=local`（`src=`、`dest=`，OCI image layout）、`type=inline`（也可用 `--build-arg BUILDKIT_INLINE_CACHE=1`）；`mode=max`、`tag=`、`ignore-error=true` |
 | `--provenance`、`--sbom`、`--attest` | 像 BuildKit 一样在镜像索引中生成证明：SLSA provenance（保存或推送的镜像默认 `mode=min`，另有 `mode=max`、`version=v0.2`）以及由扫描器镜像生成的 SBOM（`docker/buildkit-syft-scanner` 或 `generator=`）；`local` 输出会得到 `provenance.json` 和 `sbom.spdx.json` |
 | `--network`、`--add-host`、`--shm-size`、`--ulimit` | 作用于每个 `RUN`；`RUN --network=none` 也一样 |
 | `--pull`、`-q`、`--push`、`--progress` | 与 Docker 相同 |
 
-`--call` 会被接受并给出警告，但被忽略。内存和 CPU 选项（`-m`、`--cpu-*`、`--cpuset-*`）会像 BuildKit 一样被静默忽略，`--cgroup-parent`、`--isolation`、`--security-opt`、`--squash`、`--compress` 和 `--builder` 也是如此。
+内存和 CPU 选项（`-m`、`--cpu-*`、`--cpuset-*`）会像 BuildKit 一样被静默忽略，`--cgroup-parent`、`--isolation`、`--security-opt`、`--squash`、`--compress` 和 `--builder` 也是如此。
 
 ### 构建缓存
 

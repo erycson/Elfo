@@ -519,3 +519,31 @@ fn plain_run_and_nocopy() {
         ""
     );
 }
+
+#[test]
+fn check_and_call_answer_without_building() {
+    let (home, ctx) = (folder("home-ck"), folder("ctx-ck"));
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "ARG V=1\n# App the only one\nFROM scratch as App\nMAINTAINER me\n",
+    )
+    .expect("write");
+    let c = ctx.to_str().expect("utf8");
+    let o = elfo(&home, &["build", "--check", c]);
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+    for rule in ["FromAsCasing", "StageNameCasing", "MaintainerDeprecated"] {
+        assert!(out(&o).contains(rule), "{}", describe(&o));
+    }
+    assert!(ok(&home, &["build", "--call=targets", c]).contains("the only one"));
+    assert!(ok(&home, &["build", "--call=outline", c]).contains("BUILD ARG"));
+    assert_eq!(ok(&home, &["images", "-q"]), "");
+    // The same checks end a build when the directive says so.
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "# check=error=true\nFROM scratch\nMAINTAINER me\n",
+    )
+    .expect("write");
+    let o = elfo(&home, &["build", "-t", "x", c]);
+    assert!(!o.status.success(), "{}", describe(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("lint violation"));
+}
