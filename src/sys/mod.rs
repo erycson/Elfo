@@ -79,6 +79,7 @@ pub mod errno {
     pub const EADDRINUSE: i64 = 98;
     pub const EADDRNOTAVAIL: i64 = 99;
     pub const EISCONN: i64 = 106;
+    pub const ENOBUFS: i64 = 105;
     pub const ENOTCONN: i64 = 107;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const ESOCKTNOSUPPORT: i64 = 94;

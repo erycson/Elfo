@@ -6,6 +6,7 @@
 //! name is a socket node at its root; the host address comes from that node's identity.
 
 mod beside;
+pub mod sctp;
 
 use super::netlink::{self, AF_NETLINK};
 use super::scm_rights;
@@ -17,7 +18,7 @@ use crate::signals;
 use crate::sys::errno::*;
 use crate::tree;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -167,6 +168,20 @@ impl Connection {
         // SAFETY: the old socket belonged to this structure alone.
         unsafe { ws::closesocket(old as ws::SOCKET) };
         true
+    }
+
+    /// Takes a socket connected elsewhere in place of its own.
+    fn adopt(&self, new: ws::SOCKET) {
+        let _p = crate::threads::port_host();
+        for (level, name, value) in lock(&self.options).iter() {
+            option_host(new, *level, *name, value);
+        }
+        let mut nb = 1u32;
+        // SAFETY: FIONBIO argument.
+        unsafe { ws::ioctlsocket(new, ws::FIONBIO, &mut nb) };
+        let old = self.socket.swap(new, Ordering::SeqCst);
+        // SAFETY: the old socket belonged to this structure alone.
+        unsafe { ws::closesocket(old as ws::SOCKET) };
     }
 }
 
@@ -402,6 +417,11 @@ pub struct Socket {
     outer_peers: Mutex<HashSet<Vec<u8>>>,
     /// A datagram socket `connect`ed to one of them: it sends and receives outside.
     outer_connected: AtomicBool,
+    /// A datagram socket's socket to a program of the machine (see `socket_to_machine`), 0
+    /// without one; the destination whose sends go through it, and the guest's name for it.
+    machine_socket: AtomicUsize,
+    machine: Mutex<(Vec<u8>, Address)>,
+    machine_connected: AtomicBool,
     /// AF_UNIX: guest name (sun_path) of this side and of the other.
     local: Mutex<Vec<u8>>,
     pair: Mutex<Vec<u8>>,
@@ -409,6 +429,7 @@ pub struct Socket {
     stored: Mutex<BTreeMap<(u32, u32), Vec<u8>>>,
     /// SEQPACKET: message already taken from the host by a MSG_PEEK.
     retained: Mutex<Option<Vec<u8>>>,
+    sctp: sctp::State,
     pub ino: u64,
     /// Abstract name: file opened without sharing while the socket exists.
     ownership: Mutex<Option<std::fs::File>>,
@@ -539,6 +560,73 @@ pub fn socket_outside(at: &[u8], udp: bool, v6only: bool) -> std::io::Result<ws:
             && (udp || ws::listen(s, ws::SOMAXCONN as i32) == 0)
     };
     if !ok {
+        let e = last();
+        // SAFETY: ours.
+        unsafe { ws::closesocket(s) };
+        return Err(e);
+    }
+    Ok(s)
+}
+
+/// A socket connected to a program of this machine, made by the parent for a container in an
+/// AppContainer. `to` is the guest's destination as a host `sockaddr`: an address of the machine
+/// stays; a gateway, which Windows does not have, becomes the machine's own address, so that as
+/// on Linux what listens only on the loopback is not reached through it. The loopback itself is
+/// only the host network's.
+pub fn socket_to_machine(to: &[u8], udp: bool, host_network: bool) -> std::io::Result<ws::SOCKET> {
+    start();
+    let last = || {
+        // SAFETY: no preconditions.
+        std::io::Error::from_raw_os_error(unsafe { ws::WSAGetLastError() })
+    };
+    let denied = || std::io::Error::from_raw_os_error(ws::WSAENETUNREACH);
+    let mut at = to.to_vec();
+    let (ip, _) = crate::ports::address_of(&at).ok_or_else(denied)?;
+    if ip.is_loopback() || ip.is_unspecified() {
+        if !host_network {
+            return Err(denied());
+        }
+    } else if !crate::ports::of_machine(ip) {
+        // Where packets to the internet leave from; nothing is sent.
+        let (any, far): (IpAddr, IpAddr) = if ip.is_ipv4() {
+            (
+                Ipv4Addr::UNSPECIFIED.into(),
+                Ipv4Addr::new(192, 0, 2, 1).into(),
+            )
+        } else {
+            (
+                Ipv6Addr::UNSPECIFIED.into(),
+                Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+            )
+        };
+        let own = std::net::UdpSocket::bind((any, 0))
+            .and_then(|s| s.connect((far, 9)).and_then(|()| s.local_addr()))
+            .map(|a| a.ip())
+            .unwrap_or(if ip.is_ipv4() {
+                Ipv4Addr::LOCALHOST.into()
+            } else {
+                Ipv6Addr::LOCALHOST.into()
+            });
+        if !crate::ports::set_address(&mut at, own) {
+            return Err(denied());
+        }
+    }
+    let family = i32::from(u16::from_le_bytes([at[0], at[1]]));
+    let kind = if udp { ws::SOCK_DGRAM } else { ws::SOCK_STREAM };
+    // SAFETY: plain socket creation.
+    let s = unsafe { ws::socket(family, kind, 0) };
+    if s == ws::INVALID_SOCKET {
+        return Err(last());
+    }
+    if family == i32::from(ws::AF_INET6) {
+        option_host(s, ws::IPPROTO_IPV6, ws::IPV6_V6ONLY, &0u32.to_le_bytes());
+    }
+    if !udp {
+        // A refusal is certain on this machine.
+        resend_syn(s, false);
+    }
+    // SAFETY: `at` is a sockaddr of the given size; `s` is open.
+    if unsafe { ws::connect(s, at.as_ptr().cast(), at.len() as i32) } != 0 {
         let e = last();
         // SAFETY: ours.
         unsafe { ws::closesocket(s) };
@@ -726,10 +814,14 @@ impl Socket {
             outer_at: Mutex::new(None),
             outer_peers: Mutex::new(HashSet::new()),
             outer_connected: AtomicBool::new(false),
+            machine_socket: AtomicUsize::new(0),
+            machine: Mutex::new((Vec::new(), Vec::new())),
+            machine_connected: AtomicBool::new(false),
             local: Mutex::new(Vec::new()),
             pair: Mutex::new(Vec::new()),
             stored: Mutex::new(BTreeMap::new()),
             retained: Mutex::new(None),
+            sctp: sctp::State::default(),
             ino: super::pipe::new_ino(),
             ownership: Mutex::new(None),
             channel: AtomicU64::new(0),
@@ -861,6 +953,13 @@ impl Socket {
         }
         match (domain, kind, protocol) {
             (AF_UNIX, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET, 0) => {}
+            (AF_INET | AF_INET6, SOCK_STREAM, sctp::IPPROTO_SCTP) => {}
+            (AF_INET | AF_INET6, SOCK_SEQPACKET, sctp::IPPROTO_SCTP) => {
+                // The listener inside is made like any one-to-one socket.
+                let s = raw(family_host(domain, SOCK_STREAM), ws::SOCK_STREAM)?;
+                let plain = Self::from(s, domain, kind, protocol);
+                return plain.one_to_many();
+            }
             (AF_INET | AF_INET6, SOCK_STREAM, 0 | 6) => {}
             (AF_INET | AF_INET6, SOCK_DGRAM, 0 | 17) => {}
             (AF_INET | AF_INET6, SOCK_DGRAM, _) => return Err(-EACCES),
@@ -993,9 +1092,13 @@ impl Socket {
     }
 
     /// The host sockets besides the main one.
-    fn others(&self) -> [Option<ws::SOCKET>; 2] {
+    fn others(&self) -> [Option<ws::SOCKET>; 3] {
         let twin = self.twin.load(Ordering::Acquire);
-        [self.outer(), (twin != 0).then_some(twin as ws::SOCKET)]
+        [
+            self.outer(),
+            (twin != 0).then_some(twin as ws::SOCKET),
+            self.machine_socket(),
+        ]
     }
 
     fn probe(&self, wants: i16, ms: i32) -> i16 {
@@ -1003,7 +1106,7 @@ impl Socket {
         let write = wants & ws::POLLWRNORM != 0;
         let events = asked(read, write);
         let one = |socket| afd::Watch { socket, events };
-        let mut watches = [one(self.s()), one(self.s()), one(self.s())];
+        let mut watches = [one(self.s()), one(self.s()), one(self.s()), one(self.s())];
         let mut n = 1;
         for other in self.others().into_iter().flatten() {
             watches[n] = one(other);
@@ -1109,6 +1212,7 @@ impl Socket {
     pub fn watch(&self, wants: u32, out: &mut Vec<afd::Watch>) {
         if self.domain == AF_NETLINK
             || lock(&self.retained).is_some()
+            || self.sctp_pending()
             || self.connection.outcome().state.load(Ordering::SeqCst) == 1
         {
             return;
@@ -1162,7 +1266,7 @@ impl Socket {
             };
             return Some(reading | POLLOUT | 0x100);
         }
-        if lock(&self.retained).is_some() {
+        if lock(&self.retained).is_some() || self.sctp_pending() {
             return Some(POLLIN | 0x40 | POLLOUT | 0x100);
         }
         match self.connection.outcome().state.load(Ordering::SeqCst) {
@@ -1241,7 +1345,16 @@ impl Socket {
         true
     }
 
+    /// SCTP has ports of its own, apart from TCP's.
+    fn port_space(&self) -> Option<crate::ports::SctpSpace> {
+        (self.protocol == sctp::IPPROTO_SCTP).then(crate::ports::sctp_space)
+    }
+
     pub fn bind(&self, end: &[u8]) -> Result<(), i64> {
+        if let Some(listener) = self.sctp_listener() {
+            return listener.bind(end);
+        }
+        let _space = self.port_space();
         // Port 0 (netcat does this) leaves the choice to the system.
         if end.get(2..4) != Some(&[0, 0]) {
             self.bound.store(true, Ordering::Relaxed);
@@ -1490,6 +1603,16 @@ impl Socket {
             let dns = guest_address(self.domain, IpAddr::V4(crate::ports::DNS), 53);
             return Some((dns, None));
         }
+        if let Some(m) = self.machine_socket() {
+            let mut peer = vec![0u8; 128];
+            let mut n = peer.len() as i32;
+            // SAFETY: a buffer of the size given.
+            if unsafe { ws::getpeername(m, peer.as_mut_ptr().cast(), &mut n) } == 0
+                && crate::ports::address_of(&peer) == crate::ports::address_of(h)
+            {
+                return Some((lock(&self.machine).1.clone(), None));
+            }
+        }
         let mine = crate::ports::from_real(self.port(), udp);
         let (ip, port, to) = crate::ports::seen(h, mine, udp)?;
         Some((
@@ -1517,6 +1640,10 @@ impl Socket {
     }
 
     pub fn listen(&self, queue: i32) -> Result<(), i64> {
+        if let Some(done) = self.sctp_listen(queue) {
+            return done;
+        }
+        let _space = self.port_space();
         if self.kind == SOCK_DGRAM {
             return Err(-EOPNOTSUPP);
         }
@@ -1528,7 +1655,10 @@ impl Socket {
         if let Some(at) = at {
             self.open_outer(&at)?;
         }
-        self.listen_beside(queue.max(1));
+        // The AF_UNIX twin is found by the guest port, which TCP may use as well.
+        if self.protocol != sctp::IPPROTO_SCTP {
+            self.listen_beside(queue.max(1));
+        }
         self.listening.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -1623,6 +1753,10 @@ impl Socket {
     }
 
     pub fn connect(&self, end: &[u8]) -> Result<(), i64> {
+        if let Some(done) = self.sctp_connect(end) {
+            return done;
+        }
+        let _space = self.port_space();
         // AF_UNSPEC dissolves the association of a datagram.
         if self.kind == SOCK_DGRAM && family(end) == 0 {
             let zero = vec![0u8; if self.domain == AF_INET6 { 28 } else { 16 }];
@@ -1635,12 +1769,17 @@ impl Socket {
                 unsafe { ws::connect(o, zero.as_ptr().cast(), zero.len() as i32) };
             }
             lock(&self.pair).clear();
+            self.machine_connected.store(false, Ordering::Relaxed);
             if self.domain != AF_UNIX {
                 lock(&self.local).clear();
             }
             return Ok(());
         }
         let (h, route) = self.destination(end)?;
+        if let Some(to) = self.machine_at(end, route)? {
+            return self.connect_machine(end, &h, &to, route);
+        }
+        self.machine_connected.store(false, Ordering::Relaxed);
         if route == Route::Dns && self.kind == SOCK_DGRAM {
             // Nothing is connected on the host: the queries go on from here.
             self.ensure_bound()?;
@@ -1650,7 +1789,7 @@ impl Socket {
         if self.over_unix.load(Ordering::Relaxed) {
             return Err(-EISCONN);
         }
-        if self.connect_beside(end) {
+        if self.protocol != sctp::IPPROTO_SCTP && self.connect_beside(end) {
             if !self.without_wait.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -1715,6 +1854,90 @@ impl Socket {
                 self.send_to(&m, None)?;
                 self.link_channel(c, 0);
             }
+        }
+        Ok(())
+    }
+
+    /// The guest's destination as a host `sockaddr`, when it is a program of the machine that
+    /// only the parent can reach.
+    fn machine_at(&self, end: &[u8], route: Route) -> Result<Option<Vec<u8>>, i64> {
+        if !matches!(self.domain, AF_INET | AF_INET6)
+            || !matches!(self.kind, SOCK_STREAM | SOCK_DGRAM)
+            || self.protocol == sctp::IPPROTO_SCTP
+            || !crate::hostfs::remote()
+        {
+            return Ok(None);
+        }
+        let to = to_host(end, self.domain)?;
+        let udp = self.kind == SOCK_DGRAM;
+        Ok(crate::ports::to_machine(&to, route, udp).then_some(to))
+    }
+
+    fn machine_socket(&self) -> Option<ws::SOCKET> {
+        let m = self.machine_socket.load(Ordering::Acquire);
+        (m != 0).then_some(m as ws::SOCKET)
+    }
+
+    /// Makes `h`, the destination as rewritten for this process, lead to the program of the
+    /// machine at `to`. One at a time: another takes the place of the last.
+    fn open_machine(&self, end: &[u8], h: &[u8], to: &[u8]) -> Result<(), i64> {
+        let mut machine = lock(&self.machine);
+        if machine.0 == h {
+            return Ok(());
+        }
+        let new = crate::hostfs::socket_to_machine(to, true)
+            .map_err(|e| connect_error(e.raw_os_error().unwrap_or(0)))?
+            as ws::SOCKET;
+        let mut nb = 1u32;
+        // SAFETY: FIONBIO argument.
+        unsafe { ws::ioctlsocket(new, ws::FIONBIO, &mut nb) };
+        report_icmp(new, true);
+        let (ip, port) = crate::ports::address_of(&to_host(end, self.domain)?).ok_or(-EINVAL)?;
+        *machine = (h.to_vec(), guest_address(self.domain, ip, port));
+        let old = self.machine_socket.swap(new, Ordering::AcqRel);
+        if old != 0 {
+            // SAFETY: it belonged to this socket alone.
+            unsafe { ws::closesocket(old) };
+        }
+        Ok(())
+    }
+
+    fn connect_machine(&self, end: &[u8], h: &[u8], to: &[u8], route: Route) -> Result<(), i64> {
+        if self.kind == SOCK_DGRAM {
+            self.ensure_bound()?;
+            self.open_machine(end, h, to)?;
+            self.machine_connected.store(true, Ordering::Relaxed);
+            self.name_ends(end, route);
+            *lock(&self.pair) = end.to_vec();
+            return Ok(());
+        }
+        match self.connection.outcome().state.load(Ordering::SeqCst) {
+            1 => return Err(-EALREADY),
+            2 => return self.connect_in_progress(h),
+            _ => {}
+        }
+        if !lock(&self.pair).is_empty() {
+            return Err(-EISCONN);
+        }
+        let done = crate::threads::run_blocking(|| crate::hostfs::socket_to_machine(to, false));
+        let e = match done {
+            Ok(s) => {
+                self.connection.adopt(s as ws::SOCKET);
+                0
+            }
+            Err(e) => connect_error(e.raw_os_error().unwrap_or(0)),
+        };
+        let without_wait = self.without_wait.load(Ordering::Relaxed);
+        if without_wait {
+            self.connection.outcome().error.store(e, Ordering::SeqCst);
+            self.connection.outcome().state.store(2, Ordering::SeqCst);
+        } else if e != 0 {
+            return Err(e);
+        }
+        self.name_ends(end, route);
+        *lock(&self.pair) = end.to_vec();
+        if without_wait {
+            return Err(-EINPROGRESS);
         }
         Ok(())
     }
@@ -1843,14 +2066,18 @@ impl Socket {
     fn send_to(&self, data: &[u8], destination: Option<&[u8]>) -> Result<usize, i64> {
         let n = data.len().min(i32::MAX as usize) as i32;
         let mut fail = 0;
+        // A connected socket takes no address.
+        let machine = self.machine_socket().filter(|_| match destination {
+            Some(h) => lock(&self.machine).0 == h,
+            None => self.machine_connected.load(Ordering::Relaxed),
+        });
+        let destination = destination.filter(|_| machine.is_none());
         let mut host = || {
-            let out = self
-                .outer()
-                .filter(|_| match destination {
-                    Some(h) => lock(&self.outer_peers).contains(h),
-                    None => self.outer_connected.load(Ordering::Relaxed),
-                })
-                .unwrap_or(self.s());
+            let outer = self.outer().filter(|_| match destination {
+                Some(h) => lock(&self.outer_peers).contains(h),
+                None => self.outer_connected.load(Ordering::Relaxed),
+            });
+            let out = machine.or(outer).unwrap_or(self.s());
             // SAFETY: valid slice and address.
             let r = unsafe {
                 match destination {
@@ -1944,6 +2171,10 @@ impl Socket {
             lock(&self.queue_nl).extend(netlink::reply(data, pid));
             return Ok(data.len());
         }
+        if self.protocol == sctp::IPPROTO_SCTP {
+            let _space = self.port_space();
+            return self.sctp_send(data, flags, destination);
+        }
         match self.kind {
             SOCK_STREAM => self.send_everything(data, flags),
             SOCK_SEQPACKET => {
@@ -1957,6 +2188,12 @@ impl Socket {
             }
             _ => {
                 let to = destination.map(|d| self.destination(d)).transpose()?;
+                if let (Some(end), Some((h, route))) = (destination, &to)
+                    && let Some(at) = self.machine_at(end, *route)?
+                {
+                    self.ensure_bound()?;
+                    self.open_machine(end, h, &at)?;
+                }
                 let dns = match &to {
                     Some((_, route)) => *route == Route::Dns,
                     None => self.connected_to_dns(),
@@ -1987,8 +2224,12 @@ impl Socket {
             let r = unsafe {
                 if self.kind == SOCK_DGRAM {
                     let first = self
-                        .outer()
-                        .filter(|_| self.outer_connected.load(Ordering::Relaxed))
+                        .machine_socket()
+                        .filter(|_| self.machine_connected.load(Ordering::Relaxed))
+                        .or_else(|| {
+                            self.outer()
+                                .filter(|_| self.outer_connected.load(Ordering::Relaxed))
+                        })
                         .unwrap_or(self.s());
                     let mut r = ws::recvfrom(
                         first,
@@ -2014,6 +2255,20 @@ impl Socket {
                         if r >= 0 {
                             lock(&self.outer_peers).insert(h[..hn as usize].to_vec());
                         }
+                    }
+                    if r < 0
+                        && ws::WSAGetLastError() == ws::WSAEWOULDBLOCK
+                        && let Some(m) = self.machine_socket()
+                    {
+                        hn = h.len() as i32;
+                        r = ws::recvfrom(
+                            m,
+                            buf.as_mut_ptr(),
+                            n,
+                            flags,
+                            h.as_mut_ptr().cast(),
+                            &mut hn,
+                        );
                     }
                     r
                 } else {
@@ -2076,6 +2331,9 @@ impl Socket {
         } else {
             0
         };
+        if self.protocol == sctp::IPPROTO_SCTP {
+            return self.sctp_recv(buf, flags, peek != 0);
+        }
         match self.kind {
             SOCK_STREAM => {
                 if buf.is_empty() {
@@ -2179,6 +2437,9 @@ impl Socket {
     }
 
     pub fn name(&self) -> Result<Address, i64> {
+        if let Some(listener) = self.sctp_listener() {
+            return listener.name();
+        }
         if self.domain == AF_NETLINK {
             return Ok(netlink::address(self.pid_nl.load(Ordering::Relaxed)));
         }
@@ -2281,6 +2542,9 @@ impl Socket {
         if self.domain == AF_NETLINK && level == 270 {
             return Ok(());
         }
+        if self.protocol == sctp::IPPROTO_SCTP && level == sctp::IPPROTO_SCTP {
+            return self.sctp_setsockopt(name, value);
+        }
         let whole = || {
             value
                 .get(..4)
@@ -2333,6 +2597,9 @@ impl Socket {
 
     pub fn getsockopt(&self, level: u32, name: u32) -> Result<Vec<u8>, i64> {
         let int = |v: u32| Ok(v.to_le_bytes().to_vec());
+        if self.protocol == sctp::IPPROTO_SCTP && level == sctp::IPPROTO_SCTP {
+            return self.sctp_getsockopt(name);
+        }
         match (level, name) {
             (1, 3) => return int(self.kind),
             (1, 4) => {

@@ -1,7 +1,9 @@
 //! Socket syscalls: they read and write the guest's structures.
 
 use super::errno::*;
-use crate::files::socket::{AF_UNIX, MSG_TRUNC, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, Socket};
+use crate::files::socket::{
+    AF_UNIX, MSG_TRUNC, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, Socket, sctp,
+};
 use crate::{files, mem};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -304,6 +306,82 @@ fn descriptors(control: u64, len: u64) -> Result<Vec<u64>, i64> {
     Ok(fds)
 }
 
+/// `sctp_sndrcvinfo` or `sctp_sndinfo` of a message being sent.
+fn sending(control: u64, len: u64) -> sctp::Sending {
+    let mut info = sctp::Sending::default();
+    let mut p = 0;
+    while control != 0 && p + 16 <= len {
+        // SAFETY: struct cmsghdr inside the guest's control buffer.
+        let (n, level, kind) = unsafe {
+            (
+                mem::read(control + p, 8),
+                mem::read(control + p + 8, 4) as u32,
+                mem::read(control + p + 12, 4) as u32,
+            )
+        };
+        if n < 16 || n > len - p {
+            break;
+        }
+        // SAFETY: the offsets are inside the cmsg, checked against its length.
+        let field = |at: u64, size: usize| unsafe { mem::read(control + p + 16 + at, size) };
+        match (level, kind) {
+            (sctp::IPPROTO_SCTP, 1) if n >= 48 => {
+                info = sctp::Sending {
+                    stream: field(0, 2) as u16,
+                    flags: field(4, 2) as u16,
+                    ppid: field(8, 4) as u32,
+                    assoc: field(28, 4) as u32,
+                };
+            }
+            (sctp::IPPROTO_SCTP, 2) if n >= 32 => {
+                info = sctp::Sending {
+                    stream: field(0, 2) as u16,
+                    flags: field(2, 2) as u16,
+                    ppid: field(4, 4) as u32,
+                    assoc: field(12, 4) as u32,
+                };
+            }
+            _ => {}
+        }
+        p += n.next_multiple_of(8);
+    }
+    info
+}
+
+/// The control messages that go with an SCTP read.
+fn write_sctp(r: &sctp::Received, control: u64, len: u64) -> (u64, u64) {
+    let (mut used, mut mark) = (0, 0);
+    if r.notification {
+        return (used, mark);
+    }
+    let stream = u32::from(r.stream);
+    let flags = u32::from(r.flags);
+    let sndrcv = [stream, flags, r.ppid, 0, 0, 0, 0, r.assoc];
+    let rcvinfo = [stream, flags, r.ppid, 0, 0, 0, r.assoc];
+    for (wanted, kind, words) in [(r.sndrcv, 1u32, &sndrcv[..]), (r.rcvinfo, 3, &rcvinfo[..])] {
+        if !wanted {
+            continue;
+        }
+        let n = 16 + 4 * words.len() as u64;
+        if control == 0 || used + n > len {
+            mark = u64::from(MSG_CTRUNC);
+            continue;
+        }
+        // SAFETY: fits in the guest's `len` bytes.
+        unsafe {
+            let p = control + used;
+            mem::write(p, 8, n);
+            mem::write(p + 8, 4, u64::from(sctp::IPPROTO_SCTP));
+            mem::write(p + 12, 4, u64::from(kind));
+            for (i, &d) in words.iter().enumerate() {
+                mem::write(p + 16 + 4 * i as u64, 4, u64::from(d));
+            }
+        }
+        used = (used + n.next_multiple_of(8)).min(len);
+    }
+    (used, mark)
+}
+
 /// Writes the control of a received message: returns the size used and `MSG_CTRUNC`, if it fits
 /// less than what came.
 fn write_control(s: &Socket, control: u64, len: u64, flags: u64) -> (u64, u64) {
@@ -349,6 +427,9 @@ fn send_msg(s: &Socket, msg: u64, flags: u64) -> Result<usize, i64> {
         .then(|| read_address(name, nlen))
         .transpose()?;
     let data = join(&blocks(iov, cnt)?);
+    if s.protocol == sctp::IPPROTO_SCTP {
+        sctp::sending(sending(control, clen));
+    }
     if !fds.is_empty() && s.domain == AF_UNIX {
         // On a stream the descriptors are attached to one byte; with no data, nothing goes.
         if s.kind == SOCK_STREAM && data.is_empty() {
@@ -375,8 +456,19 @@ fn receive_msg(s: &Socket, msg: u64, flags: u64) -> Result<(usize, usize), i64> 
             write_address(&from, name, msg + 8);
         }
     }
-    let mark = if total > n { u64::from(MSG_TRUNC) } else { 0 };
-    let (used, cut) = write_control(s, control, clen, flags);
+    let mut mark = if total > n { u64::from(MSG_TRUNC) } else { 0 };
+    let (used, cut) = match sctp::received().filter(|_| s.protocol == sctp::IPPROTO_SCTP) {
+        Some(r) => {
+            if r.end {
+                mark |= u64::from(sctp::MSG_EOR);
+            }
+            if r.notification {
+                mark |= u64::from(sctp::MSG_NOTIFICATION);
+            }
+            write_sctp(&r, control, clen)
+        }
+        None => write_control(s, control, clen, flags),
+    };
     // SAFETY: msg_controllen and msg_flags.
     unsafe {
         mem::write(msg + 40, 8, used);

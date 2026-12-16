@@ -17,7 +17,7 @@ The guest sees its own port numbers, and Elfo maps them to host ports.
 
 The guest-to-real table is kept in memory shared by the container's processes. The reverse table is kept by each process.
 
-Port syntax accepts ranges, an address in front (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) and a protocol suffix `tcp`, `udp` or `sctp`. TCP and UDP are separate tables, and the address limits where the host port listens (`host_ip` in the long form). `sctp` is published as TCP. In the long form, `mode`, `name` and `app_protocol` are accepted and ignored. `-P` publishes the image's `EXPOSE` ports and `expose` on free host ports.
+Port syntax accepts ranges, an address in front (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) and a protocol suffix `tcp`, `udp` or `sctp`. TCP and UDP are separate tables, and the address limits where the host port listens (`host_ip` in the long form). SCTP has ports of its own, apart from TCP's: publishing an `sctp` port lists it in `ps` and `inspect`, and nothing listens on the host for it, since no Windows program can speak SCTP to it. In the long form, `mode`, `name` and `app_protocol` are accepted and ignored. `-P` publishes the image's `EXPOSE` ports and `expose` on free host ports.
 
 Connecting works after many short connections to one address, as on Linux: Windows picks local ports in order, does not skip one still in `TIME_WAIT`, and runs out after about 16 thousand. In that case Elfo opens a new socket, binds a random port below Windows' range and connects again.
 
@@ -45,6 +45,7 @@ Every container is on at least one network and takes an address from its subnet,
 - IPv6 addresses work like IPv4 ones: containers reach each other through them, `accept` and `recvfrom` report them, and DNS answers `AAAA` for them.
 - Each network is an interface (`eth0`, `eth1`, ..., or the name given with `interface_name` or `com.docker.network.endpoint.ifname`) with its MAC, MTU and link-local address. `ip addr`, `ip route`, `/proc/net/route`, `/proc/net/dev`, `/proc/net/if_inet6`, `/proc/net/ipv6_route` and `/sys/class/net` show them.
 - The host reaches a container through its published ports, and the container sees the gateway as the caller.
+- A container reaches the programs of the machine as on a Linux host: through its gateway and the machine's own addresses (those that listen on every address, not only on the loopback), and, with `network_mode: host`, on the loopback. `--add-host host.docker.internal:host-gateway` (or `extra_hosts`) names the default bridge's gateway. The sockets for this are made by the loader outside the AppContainer; Windows Firewall and its settings are not touched.
 
 A connection to a container's address is routed to the real host port that it listens on. The mapping lives in a shared section named `Local\elfo-net-<hash>`. A port with nobody listening is refused, an unused address of the subnet is unreachable (`EHOSTUNREACH`), and containers that share no network do not reach each other.
 
@@ -90,6 +91,6 @@ Here `web` resolves `db` to its address on `back` and connects to it; the host r
 
 ## Limits
 
-- `sctp` is treated as TCP.
+- SCTP (one-to-one and one-to-many sockets, with message boundaries, streams and payload protocol) works between processes and containers; each end has one address (no multihoming), and a one-to-many socket is not carried over to a forked child.
 - `macvlan` and `ipvlan` containers are reached only by containers of this computer: putting them on the physical network would need a network adapter driver in Windows.
 - With `network_mode: host`, `netlink` and `/proc/net` show the host's adapters.

@@ -17,7 +17,7 @@ O convidado enxerga seus próprios números de porta, e o Elfo os mapeia para po
 
 A tabela de porta do convidado para porta real fica na memória compartilhada pelos processos do contêiner. A tabela reversa fica em cada processo.
 
-A sintaxe de portas aceita intervalos, um endereço na frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) e um sufixo de protocolo `tcp`, `udp` ou `sctp`. TCP e UDP são tabelas separadas, e o endereço limita onde a porta do host escuta (`host_ip` na forma longa). `sctp` é publicado como TCP. Na forma longa, `mode`, `name` e `app_protocol` são aceitos e ignorados. `-P` publica as portas `EXPOSE` da imagem e as de `expose` em portas livres do host.
+A sintaxe de portas aceita intervalos, um endereço na frente (`ip:host:guest`, `[::1]:host:guest`, `ip::guest`) e um sufixo de protocolo `tcp`, `udp` ou `sctp`. TCP e UDP são tabelas separadas, e o endereço limita onde a porta do host escuta (`host_ip` na forma longa). SCTP tem portas próprias, separadas das do TCP: publicar uma porta `sctp` a lista em `ps` e `inspect`, e nada escuta no host por ela, pois nenhum programa do Windows fala SCTP. Na forma longa, `mode`, `name` e `app_protocol` são aceitos e ignorados. `-P` publica as portas `EXPOSE` da imagem e as de `expose` em portas livres do host.
 
 Conectar continua funcionando depois de muitas conexões curtas ao mesmo endereço, como no Linux: o Windows escolhe as portas locais em sequência, não pula uma que ainda está em `TIME_WAIT` e fica sem portas após cerca de 16 mil. Nesse caso o Elfo abre um socket novo, liga-o a uma porta aleatória abaixo da faixa do Windows e conecta de novo.
 
@@ -45,6 +45,7 @@ Todo contêiner está em pelo menos uma rede e recebe um endereço da sub-rede d
 - Endereços IPv6 funcionam como os IPv4: os contêineres se alcançam por eles, `accept` e `recvfrom` os informam e o DNS responde `AAAA`.
 - Cada rede é uma interface (`eth0`, `eth1`, ..., ou o nome dado por `interface_name` ou `com.docker.network.endpoint.ifname`) com MAC, MTU e endereço link-local. `ip addr`, `ip route`, `/proc/net/route`, `/proc/net/dev`, `/proc/net/if_inet6`, `/proc/net/ipv6_route` e `/sys/class/net` as mostram.
 - O host alcança o contêiner pelas portas publicadas, e o contêiner vê o gateway como quem chamou.
+- Um contêiner alcança os programas da máquina como em um host Linux: pelo gateway e pelos endereços da própria máquina (os que escutam em todos os endereços, não só no loopback) e, com `network_mode: host`, pelo loopback. `--add-host host.docker.internal:host-gateway` (ou `extra_hosts`) dá nome ao gateway da bridge padrão. Os sockets para isso são criados pelo loader fora do AppContainer; o Firewall do Windows e suas configurações não são alterados.
 
 Uma conexão para o endereço de um contêiner é levada à porta real do host em que ele escuta. O mapa fica numa seção compartilhada chamada `Local\elfo-net-<hash>`. Uma porta sem ninguém escutando é recusada, um endereço sem uso da sub-rede é inalcançável (`EHOSTUNREACH`) e contêineres sem rede em comum não se alcançam.
 
@@ -90,6 +91,6 @@ Aqui `web` resolve `db` para o endereço dele em `back` e se conecta; o host alc
 
 ## Limites
 
-- `sctp` é tratado como TCP.
+- SCTP (sockets um para um e um para muitos, com limites de mensagem, fluxos e protocolo de carga) funciona entre processos e contêineres; há um endereço por ponta (sem multihoming), e um socket um para muitos não passa para um filho de fork.
 - Contêineres `macvlan` e `ipvlan` só são alcançados por contêineres deste computador: colocá-los na rede física exigiria um driver de adaptador de rede no Windows.
 - Com `network_mode: host`, `netlink` e `/proc/net` mostram os adaptadores do host.

@@ -2,11 +2,16 @@
 //   netaddr server <port> <n>   accepts n connections on [::] and answers each with
 //                               "<peer> <local>", then echoes one datagram the same way
 //   netaddr client <name> <port> [6]   connects to <name> and prints its own view and the answer
+//   netaddr host <name> <port>  to a program of the machine: a non-blocking connect, then a
+//                               datagram without connect
 //   netaddr show                interfaces (getifaddrs), /proc/net and resolv.conf
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -123,11 +128,54 @@ static int show(void) {
     return 0;
 }
 
+static int machine(const char *name, const char *port) {
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *to;
+    if (getaddrinfo(name, port, &hints, &to)) die("resolve");
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    fcntl(s, F_SETFL, O_NONBLOCK);
+    if (connect(s, to->ai_addr, to->ai_addrlen) == 0 || errno != EINPROGRESS) die("connect");
+    struct pollfd p = {s, POLLOUT, 0};
+    int e = 0;
+    socklen_t n = sizeof e;
+    if (poll(&p, 1, 5000) != 1 || getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &n)) die("poll");
+    if (e) {
+        printf("tcp: %s\n", strerror(e));
+        return 0;
+    }
+    struct sockaddr_storage peer;
+    socklen_t len = sizeof peer;
+    char out[64], buf[200];
+    if (getpeername(s, (void *)&peer, &len)) die("getpeername");
+    p.events = POLLIN;
+    if (poll(&p, 1, 5000) != 1) die("poll");
+    ssize_t got = read(s, buf, sizeof buf - 1);
+    if (got < 0) die("read");
+    buf[got] = 0;
+    printf("tcp %s: %s", text(&peer, out), buf);
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sendto(u, "ping", 4, 0, to->ai_addr, to->ai_addrlen) != 4) die("sendto");
+    p.fd = u;
+    if (poll(&p, 1, 5000) != 1) die("poll");
+    len = sizeof peer;
+    got = recvfrom(u, buf, sizeof buf - 1, 0, (void *)&peer, &len);
+    if (got < 0) die("recvfrom");
+    buf[got] = 0;
+    printf("udp %s: %s\n", text(&peer, out), buf);
+    if (sendto(u, "again", 5, 0, to->ai_addr, to->ai_addrlen) != 5) die("sendto");
+    if (poll(&p, 1, 5000) != 1) die("poll");
+    got = recvfrom(u, buf, sizeof buf - 1, 0, NULL, NULL);
+    if (got < 0) die("recvfrom");
+    buf[got] = 0;
+    printf("udp again: %s\n", buf);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 4 && !strcmp(argv[1], "server")) return server(atoi(argv[2]), atoi(argv[3]));
     if (argc >= 4 && !strcmp(argv[1], "client"))
         return client(argv[2], argv[3], argc > 4 ? AF_INET6 : AF_INET);
     if (argc >= 2 && !strcmp(argv[1], "show")) return show();
+    if (argc >= 4 && !strcmp(argv[1], "host")) return machine(argv[2], argv[3]);
     return 2;
 }

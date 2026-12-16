@@ -629,11 +629,12 @@ fn port(v: &Value, output: &mut Vec<crate::ports::Port>) -> Result<(), String> {
     if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_err() {
         return Err(format!("ports: invalid IP address: {ip}"));
     }
-    let udp = proto == "udp";
+    let (udp, sctp) = (proto == "udp", proto == "sctp");
     let mk = |host: u16, guest: u16| crate::ports::Port {
         host,
         guest,
         udp,
+        sctp,
         ip: ip.clone(),
     };
     let numbers = |t: &str| -> Result<Vec<u16>, String> {

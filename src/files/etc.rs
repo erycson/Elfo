@@ -107,6 +107,14 @@ fn lines_of(peers: &[(String, String)]) -> String {
 
 /// A container engine mounts its own `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` over
 /// whatever the image brings. `ip` is the container's address, listed with its hostname.
+/// The address of an `extra_hosts` entry: `host-gateway` is the default bridge's gateway.
+fn address(ip: &str) -> String {
+    match ip {
+        "host-gateway" => crate::ports::HOST_GATEWAY.to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub fn install(ip: &str) -> Result<(), String> {
     let (hosts, hostname) = {
         let mut g = EXTRA.lock().expect("etc");
@@ -116,6 +124,7 @@ pub fn install(ip: &str) -> Result<(), String> {
         let mut t =
             String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
         for (h, ip) in &x.hosts {
+            let ip = address(ip);
             t.push_str(&format!("{ip}\t{h}\n"));
         }
         let lines = lines_of(&x.peers);
@@ -294,6 +303,7 @@ fn hosts_file() -> Vec<u8> {
             ));
         }
         for (h, ip) in x.hosts.iter().chain(&x.peers) {
+            let ip = address(ip);
             // `#<service>` lines are routes, not names.
             if h.starts_with('#') {
                 continue;

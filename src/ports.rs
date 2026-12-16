@@ -23,13 +23,20 @@ pub struct Port {
     pub host: u16,
     pub guest: u16,
     pub udp: bool,
+    /// Listed only: no Windows program can speak SCTP to the host, so nothing listens there
+    /// for it, and TCP's port of the same number stays free.
+    pub sctp: bool,
     /// Host address it is bound to; empty is every address.
     pub ip: String,
 }
 
 impl Port {
     pub fn proto(&self) -> &'static str {
-        if self.udp { "udp" } else { "tcp" }
+        match (self.udp, self.sctp) {
+            (true, _) => "udp",
+            (_, true) => "sctp",
+            _ => "tcp",
+        }
     }
 
     /// Address as `docker ps` shows it.
@@ -75,13 +82,17 @@ pub fn assign(ports: &mut Vec<Port>, exposed: &[String], all: bool) -> Result<()
             let bad = || format!("expose: invalid port: {e}");
             let a: u16 = a.parse().map_err(|_| bad())?;
             let z: u16 = z.parse().map_err(|_| bad())?;
-            let udp = proto == "udp";
+            let (udp, sctp) = (proto == "udp", proto == "sctp");
             for guest in a..=z {
-                if !ports.iter().any(|p| p.guest == guest && p.udp == udp) {
+                if !ports
+                    .iter()
+                    .any(|p| p.guest == guest && p.udp == udp && p.sctp == sctp)
+                {
                     ports.push(Port {
                         host: 0,
                         guest,
                         udp,
+                        sctp,
                         ip: String::new(),
                     });
                 }
@@ -102,10 +113,12 @@ pub fn from_field(text: &str) -> Vec<Port> {
             let mut it = x.splitn(4, ':');
             let host = it.next()?.parse().ok()?;
             let guest = it.next()?.parse().ok()?;
+            let proto = it.next();
             Some(Port {
                 host,
                 guest,
-                udp: it.next() == Some("udp"),
+                udp: proto == Some("udp"),
+                sctp: proto == Some("sctp"),
                 ip: it.next().unwrap_or("").to_string(),
             })
         })
@@ -192,6 +205,28 @@ fn entries(n: &Network) -> &[Entry] {
     unsafe { std::slice::from_raw_parts(n.frame, ENTRIES) }
 }
 
+thread_local! {
+    static SCTP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the ports this thread asks about are SCTP's, which TCP's do not collide
+/// with. No host client speaks SCTP over our TCP, so nothing is published for them.
+pub struct SctpSpace(bool);
+
+pub fn sctp_space() -> SctpSpace {
+    SctpSpace(SCTP.replace(true))
+}
+
+impl Drop for SctpSpace {
+    fn drop(&mut self) {
+        SCTP.set(self.0);
+    }
+}
+
+fn sctp() -> bool {
+    SCTP.get()
+}
+
 /// Publishes that this service's guest port `guest` is the host port `real`.
 fn publish(guest: u16, real: u16, udp: bool) {
     let guard = NETWORK.lock().expect("ports");
@@ -215,7 +250,7 @@ fn publish(guest: u16, real: u16, udp: bool) {
 
 /// Entry of the shared table: UDP and TCP have separate ports (bit 30 marks UDP).
 fn table_key(service: u32, guest: u16, udp: bool) -> u32 {
-    u32::from(udp) << 30 | service << 16 | u32::from(guest)
+    u32::from(sctp()) << 31 | u32::from(udp) << 30 | service << 16 | u32::from(guest)
 }
 
 /// Host port of service `service`'s guest port, if it is listening.
@@ -394,9 +429,11 @@ pub fn route(h: &mut [u8], udp: bool) -> Result<Route, i64> {
         return Ok(Route::Own);
     }
     let nics = nics();
+    // `host-gateway` is the default bridge's, whatever network the container is on.
     let gateway = nics.iter().any(|n| {
         n.gw4.is_some_and(|g| IpAddr::V4(g) == ip) || n.gw6.is_some_and(|g| IpAddr::V6(g) == ip)
-    });
+    }) || ip == IpAddr::V4(HOST_GATEWAY)
+        && (HOST.load(Relaxed) || !CLOSED.load(Relaxed) && !nics.is_empty());
     if CLOSED.load(Relaxed) {
         // An internal network reaches its gateway, and nothing beyond.
         if !gateway {
@@ -419,6 +456,30 @@ pub fn route(h: &mut [u8], udp: bool) -> Result<Route, i64> {
         return Err(-ENETUNREACH);
     }
     Ok(Route::Outside)
+}
+
+/// What `host-gateway` stands for in `--add-host` and `extra_hosts`.
+pub const HOST_GATEWAY: Ipv4Addr = Ipv4Addr::new(172, 17, 0, 1);
+
+/// An address this machine has.
+pub fn of_machine(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+/// Whether what `route` found for the guest's destination `end` (a host `sockaddr`, not yet
+/// rewritten) is a program of the machine, outside the containers: through the gateway, at an
+/// address of the machine or, with the host's network, on its loopback.
+pub fn to_machine(end: &[u8], route: Route, udp: bool) -> bool {
+    let Some((ip, port)) = address_of(end) else {
+        return false;
+    };
+    match route {
+        Route::Gateway => true,
+        Route::Outside => !ip.is_multicast() && !ip.is_unspecified() && of_machine(ip),
+        // Its own listeners are inside.
+        Route::Loopback => HOST.load(Relaxed) && real_known(port, udp).is_none(),
+        _ => false,
+    }
 }
 
 fn source_peek(real: u16, udp: bool) -> Option<u16> {
@@ -477,7 +538,7 @@ pub fn seen(h: &[u8], local: u16, udp: bool) -> Option<(IpAddr, u16, Option<IpAd
                 .lock()
                 .expect("ports")
                 .iter()
-                .any(|p| p.guest == local && p.udp == udp);
+                .any(|p| p.guest == local && p.udp == udp && !p.sctp);
             let nics = nics();
             let gateway = match ip {
                 IpAddr::V4(_) => nics.iter().find_map(|n| n.gw4.map(IpAddr::V4)),
@@ -574,6 +635,11 @@ static BACK: Mutex<Option<HashMap<(u16, bool), u16>>> = Mutex::new(None);
 fn cell(guest: u16, udp: bool) -> &'static AtomicU16 {
     // Without a process table (unit tests) the process keeps its own.
     static ALONE: [AtomicU16; tree::PORTS] = [const { AtomicU16::new(0) }; tree::PORTS];
+    static OF_SCTP: [AtomicU16; 1 << 16] = [const { AtomicU16::new(0) }; 1 << 16];
+    // Its listeners are known to the process and its threads (and to all through the network).
+    if sctp() {
+        return &OF_SCTP[usize::from(guest)];
+    }
     let table = tree::port_table().unwrap_or(&ALONE);
     &table[usize::from(udp) << 16 | usize::from(guest)]
 }
@@ -625,12 +691,7 @@ pub fn to_bind(guest: u16, udp: bool) -> u16 {
     if let Some(r) = real_known(guest, udp) {
         return r;
     }
-    PUBLISHED
-        .lock()
-        .expect("ports")
-        .iter()
-        .find(|p| p.guest == guest && p.udp == udp)
-        .map_or(0, |p| p.host)
+    published(guest, udp).map_or(0, |p| p.host)
 }
 
 /// Host address a published port is bound to (`-p 127.0.0.1:8080:80`), when the guest listens on
@@ -639,13 +700,7 @@ pub fn bind_address(h: &mut [u8], guest: u16, udp: bool) {
     if HOST.load(Relaxed) {
         return;
     }
-    let ip = PUBLISHED
-        .lock()
-        .expect("ports")
-        .iter()
-        .find(|p| p.guest == guest && p.udp == udp)
-        .map(|p| p.ip.clone())
-        .unwrap_or_default();
+    let ip = published(guest, udp).map(|p| p.ip).unwrap_or_default();
     // A Windows `sockaddr_in` is family 2, a `sockaddr_in6` family 23 (28 bytes).
     let v6 = h.len() >= 28 && h[0..2] == [23, 0];
     match (ip.parse::<std::net::IpAddr>(), h.len()) {
@@ -669,12 +724,20 @@ pub fn outside_port(guest: u16, udp: bool) -> Option<u16> {
     if HOST.load(Relaxed) {
         return Some(guest);
     }
+    published(guest, udp).map(|p| p.host)
+}
+
+/// The publication of TCP or UDP guest port `guest`.
+fn published(guest: u16, udp: bool) -> Option<Port> {
+    if sctp() {
+        return None;
+    }
     PUBLISHED
         .lock()
         .expect("ports")
         .iter()
-        .find(|p| p.guest == guest && p.udp == udp)
-        .map(|p| p.host)
+        .find(|p| p.guest == guest && p.udp == udp && !p.sctp)
+        .cloned()
 }
 
 /// The port the container's own connections reach `guest` on, when something already listens.
@@ -733,12 +796,14 @@ mod tests {
             host: 18080,
             guest: 80,
             udp: false,
+            sctp: false,
             ip: String::new(),
         };
         let udp = Port {
             host: 18053,
             guest: 53,
             udp: true,
+            sctp: false,
             ip: "127.0.0.1".into(),
         };
         start(&[tcp, udp], crate::compose::Network::Bridge);
@@ -768,6 +833,7 @@ mod tests {
             host: 1,
             guest: 2,
             udp: true,
+            sctp: false,
             ip: "::1".into(),
         };
         assert_eq!(from_field(&p.field()), [p]);

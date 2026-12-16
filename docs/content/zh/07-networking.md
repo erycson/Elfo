@@ -17,7 +17,7 @@ guest 看到的是它自己的端口号，Elfo 会把它们映射到主机端口
 
 guest 到真实端口的映射表保存在容器各进程共享的内存中。反向映射表由每个进程各自保存。
 
-端口语法接受范围、前置的地址（`ip:host:guest`、`[::1]:host:guest`、`ip::guest`）以及协议后缀 `tcp`、`udp` 或 `sctp`。TCP 和 UDP 是两张独立的表，地址限定主机端口监听的位置（长格式中为 `host_ip`）。`sctp` 按 TCP 发布。长格式中的 `mode`、`name` 和 `app_protocol` 会被接受并忽略。`-P` 将镜像的 `EXPOSE` 端口和 `expose` 发布到主机的空闲端口。
+端口语法接受范围、前置的地址（`ip:host:guest`、`[::1]:host:guest`、`ip::guest`）以及协议后缀 `tcp`、`udp` 或 `sctp`。TCP 和 UDP 是两张独立的表，地址限定主机端口监听的位置（长格式中为 `host_ip`）。SCTP 拥有独立于 TCP 的端口：发布 `sctp` 端口会在 `ps` 和 `inspect` 中列出它，但主机上没有任何程序为其监听，因为 Windows 程序无法使用 SCTP。长格式中的 `mode`、`name` 和 `app_protocol` 会被接受并忽略。`-P` 将镜像的 `EXPOSE` 端口和 `expose` 发布到主机的空闲端口。
 
 对同一地址进行大量短连接之后，连接仍然可用，与 Linux 一致：Windows 按顺序分配本地端口，不会跳过仍处于 `TIME_WAIT` 的端口，并且大约 1.6 万个之后就会用尽。这种情况下，Elfo 会新建一个套接字，绑定到 Windows 端口范围以下的随机端口，然后重新连接。
 
@@ -45,6 +45,7 @@ guest 到真实端口的映射表保存在容器各进程共享的内存中。�
 - IPv6 地址与 IPv4 地址一样工作：容器通过它们互相访问，`accept` 和 `recvfrom` 报告它们，DNS 为它们回答 `AAAA`。
 - 每个网络是一个接口（`eth0`、`eth1` 等，或 `interface_name`、`com.docker.network.endpoint.ifname` 指定的名称），带有 MAC、MTU 和链路本地地址。`ip addr`、`ip route`、`/proc/net/route`、`/proc/net/dev`、`/proc/net/if_inet6`、`/proc/net/ipv6_route` 和 `/sys/class/net` 都会显示它们。
 - 宿主机通过发布的端口访问容器，容器看到的调用方是网关。
+- 容器访问本机程序的方式与 Linux 宿主机上相同：通过其网关和本机自身的地址（仅限在所有地址上监听、而非只监听回环的程序）；使用 `network_mode: host` 时还可通过回环。`--add-host host.docker.internal:host-gateway`（或 `extra_hosts`）为默认 bridge 的网关命名。为此使用的套接字由加载器在 AppContainer 之外创建；不会改动 Windows 防火墙及其设置。
 
 到某个容器地址的连接会被路由到它实际监听的宿主机端口。映射保存在名为 `Local\elfo-net-<hash>` 的共享内存段中。无人监听的端口会拒绝连接，子网中未使用的地址不可达（`EHOSTUNREACH`），没有共同网络的容器互相访问不到。
 
@@ -90,6 +91,6 @@ networks:
 
 ## 限制
 
-- `sctp` 按 TCP 处理。
+- SCTP（一对一和一对多套接字，保留消息边界、流和载荷协议）可在进程和容器之间使用；每端只有一个地址（不支持多宿主），一对多套接字不会传给 fork 出的子进程。
 - `macvlan` 和 `ipvlan` 容器只能被本机的容器访问：要让它们出现在物理网络上，需要在 Windows 中安装网络适配器驱动。
 - 使用 `network_mode: host` 时，`netlink` 和 `/proc/net` 显示宿主机的适配器。

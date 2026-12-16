@@ -56,6 +56,7 @@ const OP_CANONICAL: u8 = 11;
 const OP_INFO: u8 = 12;
 const OP_NEW_CHANNEL: u8 = 13;
 const OP_SOCKET: u8 = 14;
+const OP_MACHINE: u8 = 24;
 const OP_GUI: u8 = 15;
 const OP_SCANNED: u8 = 16;
 const OP_CONTROL: u8 = 17;
@@ -230,6 +231,18 @@ pub fn socket_outside(at: &[u8], udp: bool, v6only: bool) -> io::Result<usize> {
     let mut m = Msg::new(OP_SOCKET);
     m.u8(u8::from(udp) | u8::from(v6only) << 1);
     for &b in at {
+        m.u8(b);
+    }
+    let r = call(&m)?;
+    Ok(Reader::new(&r).u64() as usize)
+}
+
+/// A socket connected to a program of this machine at the host `sockaddr` `to`, made by the
+/// broker: the AppContainer's own cannot leave its loopback isolation.
+pub fn socket_to_machine(to: &[u8], udp: bool) -> io::Result<usize> {
+    let mut m = Msg::new(OP_MACHINE);
+    m.u8(u8::from(udp));
+    for &b in to {
         m.u8(b);
     }
     let r = call(&m)?;
@@ -893,6 +906,8 @@ pub struct Broker {
     /// The published ports `(host port, udp)` the guest may ask a socket for; `None` is every
     /// port (`network_mode: host`).
     ports: Option<Vec<(u16, bool)>>,
+    /// Which programs of the machine the container's network reaches.
+    network: std::sync::OnceLock<crate::compose::Network>,
     /// The folders that have the guest's ACE, as `(folder key, capability, read-only)`.
     grants: Vec<(String, String, bool)>,
     /// The capability of this container's anonymous volumes; `None` without a container name.
@@ -975,6 +990,7 @@ impl Broker {
             job: AtomicUsize::new(0),
             scans: Arc::default(),
             ports,
+            network: std::sync::OnceLock::new(),
             grants,
             container,
             anon: (base, Default::default()),
@@ -1048,6 +1064,10 @@ impl Broker {
     /// Windows: nothing until said.
     pub fn allow(&self, gui: bool, audio: Option<crate::audio::Access>, input: bool) {
         let _ = self.devices.set((gui, audio, input));
+    }
+
+    pub fn network(&self, network: crate::compose::Network) {
+        let _ = self.network.set(network);
     }
 
     /// The guest's Job: only its processes receive handles.
@@ -1428,6 +1448,7 @@ impl Broker {
                     roots: self.roots.clone(),
                     known: self.known.clone(),
                     ports: self.ports.clone(),
+                    network: self.network.clone(),
                     grants: self.grants.clone(),
                     container: self.container.clone(),
                     anon: (self.anon.0.clone(), Default::default()),
@@ -1455,6 +1476,23 @@ impl Broker {
                     return Err(denied());
                 }
                 let s = crate::files::socket::socket_outside(at, udp, flags & 2 != 0)?;
+                let h = duplicate_for(s as HANDLE, target);
+                // SAFETY: the guest has its own handle now; this one is ours to close.
+                unsafe { windows_sys::Win32::Networking::WinSock::closesocket(s) };
+                r.u64(h? as usize as u64);
+            }
+            OP_MACHINE => {
+                use crate::compose::Network;
+                let udp = l.u8() != 0;
+                let to = q.get(2..).unwrap_or_default();
+                if !(16..=28).contains(&to.len()) {
+                    return Err(io::Error::from_raw_os_error(ERROR_INVALID));
+                }
+                let network = *self.network.get().unwrap_or(&Network::Bridge);
+                if network == Network::None {
+                    return Err(denied());
+                }
+                let s = crate::files::socket::socket_to_machine(to, udp, network == Network::Host)?;
                 let h = duplicate_for(s as HANDLE, target);
                 // SAFETY: the guest has its own handle now; this one is ours to close.
                 unsafe { windows_sys::Win32::Networking::WinSock::closesocket(s) };

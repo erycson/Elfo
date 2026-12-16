@@ -2,6 +2,8 @@
 
 mod common;
 use common::{describe, fixture};
+use std::io::Write;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -39,7 +41,7 @@ fn fails(home: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stderr).to_string()
 }
 
-/// The image `na`: busybox and the `netaddr` fixture. False without busybox.
+/// The image `na`: busybox and the `netaddr` and `sctp` fixtures. False without busybox.
 fn image(home: &Path, name: &str) -> bool {
     let busybox = fixture("alpine/busybox");
     if !busybox.is_file() {
@@ -48,9 +50,10 @@ fn image(home: &Path, name: &str) -> bool {
     let ctx = folder(&format!("ctx-{name}"));
     std::fs::copy(busybox, ctx.join("busybox")).expect("copy");
     std::fs::copy(fixture("musl/netaddr"), ctx.join("netaddr")).expect("copy");
+    std::fs::copy(fixture("musl/sctp"), ctx.join("sctp")).expect("copy");
     std::fs::write(
         ctx.join("Dockerfile"),
-        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY netaddr /bin/netaddr\n\
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY netaddr /bin/netaddr\nCOPY sctp /bin/sctp\n\
          RUN [\"/bin/busybox\",\"--install\",\"-s\",\"/bin\"]\n",
     )
     .expect("write");
@@ -180,4 +183,116 @@ fn network_create_refuses_as_docker_does() {
     );
     assert!(create(&["--subnet", "10.8.1.0/24", "b"]).contains("Pool overlaps"));
     assert!(create(&["--gateway", "10.1.0.1", "b"]).contains("no matching subnet"));
+}
+
+/// SCTP keeps message boundaries, streams and payload protocols, on one-to-one and one-to-many
+/// sockets, and has ports of its own.
+#[test]
+fn sctp_sockets() {
+    let run = |mode: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .arg(fixture("musl/sctp"))
+            .args(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the loader");
+        assert!(o.status.success(), "{}", describe(&o));
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    assert_eq!(
+        run(&[]),
+        "server got 'first' stream=0 ppid=0 eor=1\n\
+         server got 'second' stream=3 ppid=46 eor=0\n\
+         server got ' messa' stream=3 ppid=46 eor=0\n\
+         server got 'ge' stream=3 ppid=46 eor=1\n\
+         client got 'reply' stream=1 ppid=7 eor=1\n\
+         done\n"
+    );
+    let one = |name: &str| {
+        format!(
+            "server notification type=0x8001 state=0\n\
+             server got '{name}' stream=2 ppid=9 eor=1\n\
+             client got 'welcome' stream=0 ppid=0 eor=1\n\
+             server notification type=0x8001 state=3\n"
+        )
+    };
+    assert_eq!(run(&["many"]), one("alpha") + &one("beta") + "done\n");
+}
+
+#[test]
+fn sctp_between_containers() {
+    let home = folder("home-sctp");
+    if !image(&home, "sctp") {
+        return;
+    }
+    ok(&home, &["network", "create", "n"]);
+    let _cleanup = Cleanup(&home, &["srv"]);
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "srv",
+            "--network",
+            "n",
+            "na",
+            "sctp",
+            "serve",
+        ],
+    );
+    wait_log(&home, "srv", "listening");
+    let client = ok(
+        &home,
+        &["run", "--rm", "--network", "n", "na", "sctp", "call", "srv"],
+    );
+    assert_eq!(client, "client got 'reply' stream=1 ppid=7 eor=1\ndone\n");
+    wait_log(&home, "srv", "server got 'second message' stream=3 ppid=46");
+}
+
+/// A program of the machine, outside the containers, is reached through the gateway, through
+/// `host-gateway` and, with the host's network, on the loopback; as on Linux, what listens only
+/// on the loopback is not reached from a bridge.
+#[test]
+fn containers_reach_the_machine() {
+    let home = folder("home-host");
+    if !image(&home, "host") {
+        return;
+    }
+    let serve = |ip: &str, port: u16| {
+        let tcp = TcpListener::bind((ip, port)).expect("listen");
+        let port = tcp.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            for mut c in tcp.incoming().flatten() {
+                let _ = c.write_all(b"hello\n");
+            }
+        });
+        port
+    };
+    let every = serve("0.0.0.0", 0);
+    let udp = UdpSocket::bind(("0.0.0.0", every)).expect("bind");
+    std::thread::spawn(move || {
+        let mut buf = [0; 100];
+        while let Ok((n, from)) = udp.recv_from(&mut buf) {
+            let _ = udp.send_to(&buf[..n], from);
+        }
+    });
+    let local = serve("127.0.0.1", 0);
+    let run = |options: &[&str], name: &str, port: u16| {
+        let port = port.to_string();
+        let mut all = vec!["run", "--rm"];
+        all.extend_from_slice(options);
+        all.extend_from_slice(&["na", "netaddr", "host", name, &port]);
+        ok(&home, &all)
+    };
+    let answered = |ip: &str| format!("tcp {ip}: hello\nudp {ip}: ping\nudp again: again\n");
+    assert_eq!(run(&[], "172.17.0.1", every), answered("172.17.0.1"));
+    let add = ["--add-host", "host.docker.internal:host-gateway"];
+    assert_eq!(
+        run(&add, "host.docker.internal", every),
+        answered("172.17.0.1")
+    );
+    assert_eq!(run(&[], "172.17.0.1", local), "tcp: Connection refused\n");
+    let host = run(&["--network", "host"], "127.0.0.1", every);
+    assert_eq!(host, answered("127.0.0.1"));
 }

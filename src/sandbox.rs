@@ -185,7 +185,8 @@ pub fn run_appcontainer(
 
     let sid = profile_appcontainer()?;
     let folder = profile_folder(sid)?;
-    let exe = exe_copy(&folder)?;
+    // `held` keeps another build from deleting the copy before the last process starts from it.
+    let (exe, held) = exe_copy(&folder)?;
     sweep_runs(&folder);
     // One folder per run: the guest's TEMP (AF_UNIX addresses etc.) belongs to no one else.
     let exec = folder.join(format!("exec-{}", std::process::id()));
@@ -217,6 +218,7 @@ pub fn run_appcontainer(
     let broker = Broker::new(&roots, broker_ports(compose));
     if let Some(c) = compose {
         broker.allow(c.gui, c.audio_access(), c.input);
+        broker.network(c.network);
     }
 
     let hex = |h: HANDLE| format!("{:x}", h as usize);
@@ -281,6 +283,7 @@ pub fn run_appcontainer(
         gpu: compose.is_some_and(|c| c.gpu),
     };
     let r = create_and_wait(l);
+    drop(held);
     serving.scans_to(None);
     if let Some(keeper) = keeper {
         let _ = keeper.join();
@@ -303,7 +306,11 @@ pub fn run_appcontainer(
 fn broker_ports(compose: Option<&crate::compose::Manifest>) -> Option<Vec<(u16, bool)>> {
     match compose {
         Some(c) if c.network == crate::compose::Network::Host => None,
-        Some(c) => Some(c.ports.iter().map(|p| (p.host, p.udp)).collect()),
+        Some(c) => Some(
+            (c.ports.iter().filter(|p| !p.sctp))
+                .map(|p| (p.host, p.udp))
+                .collect(),
+        ),
         None => Some(Vec::new()),
     }
 }
@@ -1228,7 +1235,7 @@ fn profile_folder(sid: PSID) -> Result<PathBuf, String> {
 
 /// Copy of the executable in the profile folder, where the AppContainer can run it. The name carries the
 /// size and the date: a new loader produces another copy, and the one already in use is not touched.
-fn exe_copy(folder: &Path) -> Result<PathBuf, String> {
+fn exe_copy(folder: &Path) -> Result<(PathBuf, File), String> {
     let exe = env::current_exe().map_err(|e| format!("sandbox: current exe: {e}"))?;
     let meta = std::fs::metadata(&exe).map_err(|e| format!("sandbox: {}: {e}", exe.display()))?;
     let data = meta
@@ -1237,20 +1244,26 @@ fn exe_copy(folder: &Path) -> Result<PathBuf, String> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
     let destination = folder.join(format!("elfo-{}-{data:x}.exe", meta.len()));
-    if destination.is_file() {
-        return Ok(destination);
+    // Shared for reading only: it cannot be deleted while this handle is open.
+    const FILE_SHARE_READ: u32 = 1;
+    let hold = || {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&destination)
+    };
+    if let Ok(held) = hold() {
+        return Ok((destination, held));
     }
     let tmp = folder.join(format!("elfo-{}.tmp", std::process::id()));
     std::fs::copy(&exe, &tmp).map_err(|e| format!("sandbox: copy the loader: {e}"))?;
     // Another loader may have arrived first: its copy is just as good.
     if std::fs::rename(&tmp, &destination).is_err() {
         let _ = std::fs::remove_file(&tmp);
-        if !destination.is_file() {
-            return Err("sandbox: could not create the loader copy".to_string());
-        }
     }
+    let held = hold().map_err(|_| "sandbox: could not create the loader copy".to_string())?;
     remove_old_copies(folder);
-    Ok(destination)
+    Ok((destination, held))
 }
 
 /// Loader copies kept: the builds in use side by side (a release and a debug one, say).
