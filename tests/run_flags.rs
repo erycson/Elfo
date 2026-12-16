@@ -329,6 +329,24 @@ fn memory_limit_is_of_the_container() {
     );
     assert_eq!(state.trim(), "true 137");
 
+    // Pages of zeros the program writes itself are charged too, though Windows forgets them
+    // when it trims them.
+    let zeros = [
+        "run",
+        "--rm",
+        "-m",
+        "16m",
+        "--memory-swap",
+        "200m",
+        "hog:1",
+        "400",
+        "0",
+        "0",
+        "zeros",
+    ];
+    let o = elfo(&home, &zeros);
+    assert_eq!(o.status.code(), Some(137), "{}", describe(&o));
+
     // As Docker does, `-m` alone gives as much swap as memory, and `-1` gives all of it.
     for swap in [&["-m", "100m"][..], &["-m", "100m", "--memory-swap", "-1"]] {
         let mut args = vec!["run", "--rm"];

@@ -96,6 +96,7 @@ sound, game controllers, the graphics card and a much larger GUI.
   over the Engine API showed it twice.
 - `rm` on a single file mounted with `-v` deleted the file on Windows; it now fails with
   `EBUSY`, as on Linux.
+- With memory plus swap bounded, pages a program filled with zeros could escape the limit.
 - `apt-get` on Debian and Ubuntu images stopped with "stack smashing detected".
 - Programs that shrink and grow their heap could find old data in it, and `mmap` failed after
   8 GiB.
@@ -121,8 +122,7 @@ sound, game controllers, the graphics card and a much larger GUI.
 The compatibility page of the documentation has the full list. The largest items: Vulkan and
 OpenGL get no card in a program executed after `fork` when the parent had used it, and CUDA in
 images without glibc or on hosts without WSL has the same limit; `macvlan` and `ipvlan` cannot
-reach the physical network without administrator rights; a program that fills new memory with
-zeros can slip past the memory limit.
+reach the physical network without administrator rights.
 
 ## [0.1.2] - 2026-12-15
 

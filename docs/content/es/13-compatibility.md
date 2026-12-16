@@ -27,7 +27,6 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 
 ## Aún diferente
 
-- La memoria más swap cuenta las páginas con contenido y los datos de todo `read`. Una página que el programa llena de ceros con sus propias instrucciones (`memset` en memoria nueva) la devuelve Windows si la pagina antes de que el loader mire, y entonces no se cuenta.
 - Las redes `macvlan` e `ipvlan` no alcanzan la red física: una MAC separada o una dirección nueva en la tarjeta requiere un controlador o derechos de administrador.
 - Los programas de Windows no alcanzan un puerto SCTP.
 - NFS con Kerberos: las credenciales son los archivos en `ELFO_HOME` (`krb5.keytab` y `krb5cc_<uid>`); no hay `rpc.gssd`, así que no se consulta ningún keyring del kernel ni colección en directorio del host, y no se hablan PKINIT ni FAST.

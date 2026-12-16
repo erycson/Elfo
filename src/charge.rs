@@ -66,7 +66,7 @@ pub fn enable(on: bool) {
     LAST[1].store(0, SeqCst);
 }
 
-fn on() -> bool {
+pub fn on() -> bool {
     ACCOUNT.on.load(SeqCst) != 0
 }
 

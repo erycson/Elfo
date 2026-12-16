@@ -27,7 +27,6 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 
 ## 仍有差异
 
-- 内存加 swap 会计入有内容的页面和每次 `read` 写入的数据。程序用自身指令清零的页面（对新内存做 `memset`），如果在 loader 查看之前就被 Windows 换出，会被系统直接回收，因而不计入。
 - `macvlan` 和 `ipvlan` 网络无法到达物理网络：独立的 MAC 或在网卡上增加地址需要驱动程序或管理员权限。
 - Windows 程序无法访问 SCTP 端口。
 - 使用 Kerberos 的 NFS：凭据是 `ELFO_HOME` 中的文件（`krb5.keytab` 和 `krb5cc_<uid>`）；没有 `rpc.gssd`，因此不会查找主机的内核密钥环或目录形式的缓存集合，也不支持 PKINIT 和 FAST。

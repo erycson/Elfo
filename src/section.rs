@@ -65,6 +65,7 @@ unsafe extern "system" {
 
 /// `NtFreeVirtualMemory`: coalesces adjacent placeholders (value from winnt.h).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+const MEM_WRITE_WATCH: u32 = 0x0020_0000;
 
 /// SECTION_INHERIT: the view is not inherited by child processes (ViewShare).
 const VIEW_SHARE: i32 = 1;
@@ -570,13 +571,20 @@ pub fn allocate_private(addr: u64, len: u64) -> Result<(), i64> {
     let (parameters, count) = preferred
         .as_mut()
         .map_or((null_mut(), 0), |p| (std::ptr::from_mut(p), 1));
+    // While memory plus swap is bounded, Windows also notes which pages are written: a trimmed
+    // page of zeros looks never touched, but stays in that note, which the OOM killer reads.
+    let watch = if crate::charge::on() {
+        MEM_WRITE_WATCH
+    } else {
+        0
+    };
     // SAFETY: `addr` is a placeholder of exactly `len` bytes; `parameters` holds `count`.
     let st = unsafe {
         NtAllocateVirtualMemoryEx(
             CURRENT_PROCESS,
             &mut base,
             &mut size,
-            MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | watch,
             PAGE_NOACCESS,
             parameters.cast(),
             count,

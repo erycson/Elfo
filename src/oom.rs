@@ -47,6 +47,15 @@ use windows_sys::Win32::System::Threading::{
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtGetWriteWatch(
+        process: HANDLE,
+        flags: u32,
+        base: *const c_void,
+        size: usize,
+        addresses: *mut usize,
+        count: *mut usize,
+        granularity: *mut u32,
+    ) -> i32;
     fn NtSuspendProcess(process: HANDLE) -> i32;
     fn NtResumeProcess(process: HANDLE) -> i32;
 }
@@ -63,6 +72,7 @@ const HARDWS_MAX_DISABLE: u32 = 8;
 const MSG_EXIT_PROCESS: u32 = 7;
 const MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
 const PAGE: usize = 4096;
+const WRITE_WATCH_FLAG_RESET: u32 = 1;
 /// The smallest working set Windows accepts, and the room a hard maximum needs above it.
 const MIN_WS: usize = 20 * PAGE;
 const MAX_ABOVE_MIN: usize = 64 * PAGE;
@@ -218,13 +228,43 @@ pub fn members(job: HANDLE) -> Vec<u32> {
     list.ids[..count].iter().map(|&pid| pid as u32).collect()
 }
 
+/// Marks the pages of `[base, base + size)` written since the last look, when the range is
+/// watched (`section::allocate_private`); any other range is refused and left as it is.
+fn written(h: HANDLE, base: usize, size: usize, seen: &mut BTreeMap<usize, u64>) {
+    let mut pages = [0usize; 512];
+    loop {
+        let (mut count, mut granularity) = (pages.len(), 0u32);
+        // SAFETY: the array of the length passed; a bad range fails the call.
+        let status = unsafe {
+            NtGetWriteWatch(
+                h,
+                WRITE_WATCH_FLAG_RESET,
+                base as *const c_void,
+                size,
+                pages.as_mut_ptr(),
+                &mut count,
+                &mut granularity,
+            )
+        };
+        if status < 0 {
+            return;
+        }
+        for &page in &pages[..count] {
+            mark(seen, page as u64, PAGE as u64, true);
+        }
+        if count < pages.len() {
+            return;
+        }
+    }
+}
+
 /// `(private, shared)` bytes of memory that was touched, resident or paged out: what a cgroup
 /// charges. Image and file pages that are not resident are not charged (they are reclaimed).
 fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>) -> (usize, usize) {
     const BATCH: usize = 4096;
     let (mut private, mut shared) = (0usize, 0usize);
     // What is no longer committed drops out of the set.
-    let old = std::mem::take(seen);
+    let mut old = std::mem::take(seen);
     let mut at = 0usize;
     let mut pages: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = Vec::with_capacity(BATCH);
     loop {
@@ -248,6 +288,9 @@ fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>) -> (usize, usize) {
         };
         if m.Type != MEM_PRIVATE && !anonymous {
             continue;
+        }
+        if m.Type == MEM_PRIVATE {
+            written(h, base, m.RegionSize, &mut old);
         }
         let mut next = base;
         while next < at {

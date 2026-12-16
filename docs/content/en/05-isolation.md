@@ -90,6 +90,6 @@ Be realistic about what this protects.
 - The AppContainer, the volume permissions and the broker restrict what the guest can reach on the host: files outside volumes, and network access by container network.
 - The guest and the loader share one Windows process. The guest can run arbitrary native code, so the guest is only as contained as the AppContainer token around it. There is no virtual machine boundary.
 - Windows kernel vulnerabilities, or weaknesses in AppContainer itself, are outside Elfo's control.
-- Physical memory is bounded by the Windows kernel; the sum with swap is measured by the loader every few milliseconds, so a process that only fills pages with zeros and ends at once may pass it unnoticed. Limits enforced inside the guest's own process (ulimits, I/O rate) are not a barrier against hostile code.
+- Physical memory is bounded by the Windows kernel; the sum with swap is measured by the loader every few milliseconds, so the sum can pass the limit for a moment before the OOM killer acts. Limits enforced inside the guest's own process (ulimits, I/O rate) are not a barrier against hostile code.
 - Do not treat Elfo as a sandbox for hostile code in the way a VM would be. Use it for code you would otherwise run in a normal container, and keep `ELFO_SANDBOX` at its default for `run`.
 - `exec` works only on running containers. `cp`, `diff`, `export` and `commit` also work on stopped ones: the writable layer is saved in the container record and `start` brings it back.

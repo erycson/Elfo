@@ -27,7 +27,6 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 
 ## Still different
 
-- Memory plus swap counts the pages with content and the data of every `read`. A page a program fills with zeros by its own instructions (`memset` on new memory) is given back by Windows if it pages it out before the loader looks, and is then not counted.
 - `macvlan` and `ipvlan` networks do not reach the physical network: a separate MAC or a new address on the card needs a driver or administrator rights.
 - Windows programs cannot reach an SCTP port.
 - NFS with Kerberos: the credentials are the files in `ELFO_HOME` (`krb5.keytab` and `krb5cc_<uid>`); there is no `rpc.gssd`, so no kernel keyring or directory collection of the host is searched, and PKINIT and FAST are not spoken.
