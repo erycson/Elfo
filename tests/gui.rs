@@ -102,7 +102,7 @@ fn an_x11_program_draws_and_uses_the_clipboard() {
     };
     let r = run(
         &compose,
-        "/bin/x11 draw; /bin/x11 shape; /bin/x11 fixes; /bin/x11 randr; /bin/x11 copy 'from an X program'; /bin/x11 paste; /bin/x11 copy 'other words' 'a drawing'; /bin/x11 paste image/png; /bin/x11 paste; echo st=$?",
+        "/bin/x11 draw; /bin/x11 shape; /bin/x11 fixes; /bin/x11 randr; /bin/x11 glx; /bin/x11 copy 'from an X program'; /bin/x11 paste; /bin/x11 copy 'other words' 'a drawing'; /bin/x11 paste image/png; /bin/x11 paste; echo st=$?",
     );
     let text = String::from_utf8_lossy(&r.stdout);
     for line in [
@@ -133,6 +133,9 @@ fn an_x11_program_draws_and_uses_the_clipboard() {
         "crtc 1",
         "changed 800 600",
         "geometry 800 600",
+        "glx 1.4",
+        "configs 12 1",
+        "drawable 3 1",
         "copied 0",
         "pasted [from an X program]",
         "pasted [a drawing]",

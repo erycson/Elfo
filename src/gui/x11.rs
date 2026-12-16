@@ -7,6 +7,7 @@ mod desktop;
 mod dnd;
 mod draw;
 mod font;
+mod glx;
 mod input;
 mod randr;
 mod region;
@@ -59,7 +60,8 @@ const SHM_EVENT: u8 = 65;
 const SHM_ERROR: u8 = 128;
 const RENDER: u8 = 130;
 const RENDER_ERROR: u8 = 140;
-const EXTENSIONS: [(&str, u8, u8, u8); 8] = [
+const EXTENSIONS: [(&str, u8, u8, u8); 9] = [
+    ("GLX", glx::GLX, glx::GLX_EVENT, glx::GLX_ERROR),
     (
         "RANDR",
         randr::RANDR,
@@ -294,6 +296,7 @@ pub struct X11 {
     selection: selection::State,
     fixes: xfixes::State,
     randr: randr::State,
+    glx: glx::State,
     /// A window manager of the container has the screen, see `desktop`.
     desktop: bool,
     fonts: HashMap<(u32, u32), Rc<font::Font>>,
@@ -340,6 +343,7 @@ impl X11 {
             selection: selection::State::default(),
             fixes: xfixes::State::default(),
             randr: randr::State::new(screen),
+            glx: glx::State::default(),
             desktop: false,
             fonts: HashMap::new(),
         };
@@ -537,6 +541,7 @@ impl X11 {
             let outcome = match major {
                 xkb::XKB => self.xkb(i, minor, body),
                 xinput::XINPUT => self.xinput(i, minor, body),
+                glx::GLX => self.glx(i, minor, body),
                 _ => match Request::parse(head, body, &mut Vec::new(), &Extensions) {
                     Ok(request) => self.request(i, request),
                     Err(_) => Err(Error(LENGTH, 0)),

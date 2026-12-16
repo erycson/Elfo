@@ -331,6 +331,27 @@ static void shape(void) {
     printf("whole %06x\n", pixel(w, 45, 45));
 }
 
+// GLX: the version, the configurations and the size of a window.
+static void glx(void) {
+    uint8_t m[32];
+    int major = extension("GLX", NULL);
+    REQ(major, 7, 1, 4);
+    reply(m);
+    printf("glx %u.%u\n", at32(m + 8), at32(m + 12));
+    REQ(major, 21, 0);
+    reply(m);
+    uint32_t configs = at32(m + 8), pairs = at32(m + 12);
+    printf("configs %u %u\n", configs, at32(m + 4) == configs * pairs * 2);
+    uint32_t w = window("x11 glx"), id = new_id();
+    REQ(major, 31, 0, 0x100, w, id, 0);
+    REQ(major, 29, id);
+    reply(m);
+    uint32_t width, height;
+    memcpy(&width, extra + 4, 4);
+    memcpy(&height, extra + 12, 4);
+    printf("drawable %u %d\n", at32(m + 8), width > 0 && height > 0);
+}
+
 // XFIXES: regions, the notice of a new owner of a selection, and moving the pointer.
 static void fixes(void) {
     uint8_t m[32];
@@ -570,6 +591,8 @@ int main(int argc, char **argv) {
         shape();
     else if (argc > 1 && !strcmp(argv[1], "fixes"))
         fixes();
+    else if (argc > 1 && !strcmp(argv[1], "glx"))
+        glx();
     else if (argc > 1 && !strcmp(argv[1], "randr"))
         randr();
     else
