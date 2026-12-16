@@ -244,18 +244,16 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
 /// The `start` event of the container `id`, once, and only for a start that worked: whoever
 /// learns of it first announces it.
 pub fn started(id: u32) {
-    let name = {
-        let _lock = Lock::take();
-        let mut f = read_fields(&file(id));
-        let Some(name) = record_of(&f).map(str::to_string) else {
-            return;
-        };
-        if f.contains_key("died") || f.insert("announced".into(), "1".into()).is_some() {
-            return;
-        }
-        write_fields(&file(id), &f);
-        name
+    // Written under the lock, so that whoever finds it announced writes its `die` after it.
+    let _lock = Lock::take();
+    let mut f = read_fields(&file(id));
+    let Some(name) = record_of(&f).map(str::to_string) else {
+        return;
     };
+    if f.contains_key("died") || f.insert("announced".into(), "1".into()).is_some() {
+        return;
+    }
+    write_fields(&file(id), &f);
     crate::resources::container_event(&name, "start");
 }
 

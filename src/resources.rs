@@ -119,7 +119,8 @@ pub fn emit(kind: &str, action: &str, id: &str, attrs: &[(&str, &str)]) {
         .append(true)
         .open(events_file())
     {
-        let _ = writeln!(f, "{ev}");
+        // In one write: processes append at once, and pieces of their lines would mix.
+        let _ = f.write_all(format!("{ev}\n").as_bytes());
     }
 }
 
