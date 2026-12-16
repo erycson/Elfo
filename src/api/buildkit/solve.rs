@@ -8,12 +8,13 @@ use super::records;
 use super::session::Session;
 use super::{Build, Vertex, build_of, reply, session_of, worker};
 use crate::api::grpc::{self, Call};
+use crate::api::net::{Listener, Reader};
 use crate::api::proto::{self, Writer};
 use crate::build_cache::remote::{self, Spec};
-use crate::dockerfile::lint;
+use crate::dockerfile::{gateway, lint};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -341,13 +342,16 @@ fn solve(build: &Arc<Build>, request: &[u8]) -> Result<Vec<(String, String)>, St
         build
             .update(|s| s.results.remove(&reference))
             .ok_or("the result names no build of this solve")?
-    } else if frontend.starts_with("dockerfile") {
-        let attrs: Attrs = proto::map(request, 7).into_iter().collect();
+    } else if frontend.starts_with("dockerfile") || frontend == "gateway.v0" {
+        let mut attrs: Attrs = proto::map(request, 7).into_iter().collect();
+        if frontend == "gateway.v0" {
+            let source = attrs.get("source").ok_or("gateway.v0 needs source=")?;
+            let line = attrs.get("cmdline").unwrap_or(source).clone();
+            attrs.insert("build-arg:BUILDKIT_SYNTAX".to_string(), line);
+        }
         dockerfile(build, &attrs, &[], &names)?
     } else {
-        return Err(format!(
-            "frontend {frontend}: only dockerfile.v0 is built in"
-        ));
+        return Err(format!("frontend {frontend} is not known"));
     };
     export(build, &built, &exporters, &names)
 }
@@ -865,7 +869,16 @@ fn dockerfile(
         .map(String::as_str)
         .collect();
     command.env("ELFO_REGISTRY_AUTHS", lent(&session, &images));
+    // A frontend of its own says which secrets and agents it mounts only as it runs.
+    let own = gateway::frontend_of(&text, &build_args(attrs));
+    let asked = (own.is_some() || text.is_empty())
+        .then(|| Asked::serve(session.clone()))
+        .transpose()?;
+    if let Some(asked) = &asked {
+        command.env(gateway::ASK, &asked.pipe);
+    }
     run(build, command)?;
+    drop(asked);
     let mut cache_manifest = None;
     for (folder, name) in folders {
         let step = Vertex::new(build, "exporting cache to client directory");
@@ -880,7 +893,7 @@ fn dockerfile(
             }
         }
     }
-    if !text.is_empty() {
+    if !text.is_empty() && own.is_none() {
         let env_of = |name: &str| crate::builder::base_env(name, false);
         let (warnings, _) = lint::check(&text, &build_args(attrs), &env_of);
         warn(build, file, &text, &warnings);
@@ -890,6 +903,70 @@ fn dockerfile(
         names: names.to_vec(),
         cache_manifest,
     })
+}
+
+/// The pipe of [`gateway::ASK`]: the build asks it for the client's secrets and agents.
+struct Asked {
+    pipe: String,
+}
+
+impl Asked {
+    fn serve(session: Arc<Session>) -> Result<Asked, String> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let pipe = format!(
+            r"\\.\pipe\elfo-ask-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Relaxed)
+        );
+        let at = format!("npipe://{}", pipe.replace('\\', "/"));
+        let mut listener = Listener::open(&at)?;
+        std::thread::spawn(move || {
+            // The agents stay as long as the build does.
+            let mut agents = Vec::new();
+            while let Ok(stream) = listener.accept() {
+                let mut line = String::new();
+                if BufReader::new(Reader(stream.clone()))
+                    .read_line(&mut line)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Some((what, id)) = line.trim_end().split_once(' ') else {
+                    break;
+                };
+                let value = match what {
+                    "secret" => session.secret(id).ok().flatten(),
+                    "ssh" => session.forward_ssh(id).map(|agent| {
+                        let pipe = agent.pipe.clone().into_bytes();
+                        agents.push(agent);
+                        pipe
+                    }),
+                    _ => None,
+                };
+                let mut reply = vec![u8::from(value.is_some())];
+                let value = value.unwrap_or_default();
+                reply.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                reply.extend_from_slice(&value);
+                if stream.send(&reply).is_ok() {
+                    stream.finish();
+                }
+            }
+        });
+        Ok(Asked { pipe })
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        // A line with no request ends the thread.
+        if let Ok(mut pipe) = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&self.pipe)
+        {
+            let _ = pipe.write_all(b"end\n");
+        }
+    }
 }
 
 /// Copies the cache of the client's folder, which it shares as a content store, to `at`.

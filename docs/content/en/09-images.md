@@ -71,6 +71,8 @@ An unknown instruction stops the build with `unknown instruction: X`. `FROM scra
 !!! note "Layers"
     Each instruction that changes the file system makes a layer, as in Docker. Only the stages the target needs are built. `RUN --mount` takes the types `bind`, `cache` (kept between builds, with `sharing`), `secret` (also `env=`, `required`, `mode`, `uid`, `gid`), `ssh` (also `required`, `mode`, `uid`, `gid`) and `tmpfs`.
 
+    A `# syntax=` line (or the `BUILDKIT_SYNTAX` build argument) naming another frontend works as in BuildKit: the image runs as a container, asks the gateway API (`moby.buildkit.v1.frontend.LLBBridge`) over its standard input and output, and what it asks for in LLB is solved here: images, client folders, git and HTTP sources, commands with their mounts, file actions, merges, diffs, nested definitions, and the containers it starts to run processes in (`NewContainer`, `ExecProcess`). `docker/dockerfile` and `docker/dockerfile-upstream` are the built-in one.
+
 ### .dockerignore
 
 `.dockerignore` is supported, including negations and `**`. A `COPY` whose source is ignored fails with an error that says it is ignored by `.dockerignore`.

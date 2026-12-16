@@ -6,6 +6,8 @@ mod records;
 mod session;
 mod solve;
 
+pub(crate) use solve::pong;
+
 use super::grpc::{self, Call};
 use super::h2::H2;
 use super::http::{Connection, Request};

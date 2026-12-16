@@ -418,7 +418,7 @@ fn read_json(data: &[u8], o: &str) -> Result<J, String> {
     json::parse(t).map_err(|e| format!("{o}: {e}"))
 }
 
-fn config_of(j: &J) -> Config {
+pub(crate) fn config_of(j: &J) -> Config {
     let c = j.get("config").or_else(|| j.get("Config"));
     let Some(c) = c else {
         return Config::default();

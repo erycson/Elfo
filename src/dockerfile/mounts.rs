@@ -108,14 +108,16 @@ impl Mounted {
                 } else {
                     m.id.clone()
                 };
-                let Some((_, file)) = p.secrets.iter().find(|(k, _)| *k == id) else {
-                    return if m.required {
-                        Err(format!("secret {id}: not found"))
-                    } else {
-                        Ok(())
-                    };
+                let data = match p.secrets.iter().find(|(k, _)| *k == id) {
+                    Some((_, file)) => {
+                        std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?
+                    }
+                    None => match super::gateway::ask("secret", &id) {
+                        Some(data) => data,
+                        None if m.required => return Err(format!("secret {id}: not found")),
+                        None => return Ok(()),
+                    },
                 };
-                let data = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
                 if !m.env.is_empty() {
                     let value = String::from_utf8_lossy(&data).into_owned();
                     self.env.push((m.env.clone(), value));
@@ -135,7 +137,11 @@ impl Mounted {
             }
             "ssh" => {
                 let id = if m.id.is_empty() { "default" } else { &m.id };
-                let Some((_, pipe)) = p.ssh.iter().find(|(k, _)| k == id) else {
+                let given = p.ssh.iter().find(|(k, _)| k == id);
+                let Some(pipe) = given.map(|(_, pipe)| pipe.clone()).or_else(|| {
+                    let pipe = super::gateway::ask("ssh", id)?;
+                    String::from_utf8(pipe).ok()
+                }) else {
                     return if m.required {
                         Err(format!("unset ssh forward key {id}"))
                     } else {
@@ -159,7 +165,7 @@ impl Mounted {
                 self.unkeyed.push(made.to_string());
                 let mode = m.mode.unwrap_or(0o600);
                 let owned = format!("{target}\t{mode}\t{}\t{}", m.uid, m.gid);
-                self.forward.push((owned, pipe.clone()));
+                self.forward.push((owned, pipe));
             }
             "tmpfs" | "cache" | "bind" => {
                 if m.target.is_empty() {

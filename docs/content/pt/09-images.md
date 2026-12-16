@@ -71,6 +71,8 @@ Uma instrução desconhecida interrompe o build com `unknown instruction: X`. `F
 !!! note "Camadas"
     Cada instrução que altera o sistema de arquivos gera uma camada, como no Docker. Só os estágios que o alvo precisa são construídos. O `RUN --mount` aceita os tipos `bind`, `cache` (mantido entre builds, com `sharing`), `secret` (também `env=`, `required`, `mode`, `uid`, `gid`), `ssh` (também `required`, `mode`, `uid`, `gid`) e `tmpfs`.
 
+    Uma linha `# syntax=` (ou o argumento de build `BUILDKIT_SYNTAX`) com outro frontend funciona como no BuildKit: a imagem roda como contêiner, chama a API de gateway (`moby.buildkit.v1.frontend.LLBBridge`) pela entrada e saída padrão, e o que ela pede em LLB é resolvido aqui: imagens, pastas do cliente, fontes git e HTTP, comandos com seus mounts, ações de arquivo, merges, diffs, definições aninhadas e os contêineres que ela inicia para rodar processos (`NewContainer`, `ExecProcess`). `docker/dockerfile` e `docker/dockerfile-upstream` são o frontend embutido.
+
 ### .dockerignore
 
 O `.dockerignore` é suportado, incluindo negações e `**`. Um `COPY` cuja origem é ignorada falha com um erro que diz que ela é ignorada pelo `.dockerignore`.

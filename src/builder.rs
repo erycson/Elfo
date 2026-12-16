@@ -770,7 +770,10 @@ fn run(a: &[String]) -> Result<u8, String> {
             .as_deref()
             .filter(|f| *f != "-")
             .unwrap_or("Dockerfile");
-        if let Some(request) = o.call.as_deref().filter(|r| *r != "build") {
+        // A frontend of its own reads the file its way: its requests are its to answer.
+        let frontend = dockerfile::gateway::frontend_of(&text, &o.args);
+        let call = o.call.as_deref().filter(|r| *r != "build");
+        if let Some(request) = call.filter(|_| frontend.is_none()) {
             let answer = dockerfile::lint::call(
                 request,
                 &text,
@@ -861,10 +864,17 @@ fn run(a: &[String]) -> Result<u8, String> {
             allow: o.allow.clone(),
             quiet: o.quiet,
         };
+        if let (Some(wanted), Some(line)) = (call, &frontend) {
+            print!("{}", dockerfile::gateway::call(&request, line, wanted)?);
+            return Ok(0);
+        }
         let mut tar = dockerfile::build(&request, main_name.as_deref())?;
         // The checks `docker build` runs along the way; `error=true` makes them the end of it.
         let env_of = |name: &str| base_env(name, false);
-        let (warnings, fatal) = dockerfile::lint::check(&text, &o.args, &env_of);
+        let (warnings, fatal) = match frontend {
+            Some(_) => (Vec::new(), false),
+            None => dockerfile::lint::check(&text, &o.args, &env_of),
+        };
         if fatal && !warnings.is_empty() {
             let shown: String = warnings
                 .iter()

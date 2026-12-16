@@ -71,6 +71,8 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 !!! note "分层"
     与 Docker 一样，每条修改文件系统的指令生成一层。只构建目标所需的阶段。`RUN --mount` 支持 `bind`、`cache`（在构建之间保留，支持 `sharing`）、`secret`（还支持 `env=`、`required`、`mode`、`uid`、`gid`）、`ssh`（还支持 `required`、`mode`、`uid`、`gid`）和 `tmpfs`。
 
+    指定其他前端的 `# syntax=` 行（或构建参数 `BUILDKIT_SYNTAX`）与 BuildKit 中行为一致：该镜像作为容器运行，通过标准输入输出调用网关 API（`moby.buildkit.v1.frontend.LLBBridge`），它用 LLB 描述的内容在此求解：镜像、客户端目录、git 与 HTTP 源、带挂载的命令、文件操作、merge、diff、嵌套定义，以及它为运行进程而启动的容器（`NewContainer`、`ExecProcess`）。`docker/dockerfile` 和 `docker/dockerfile-upstream` 即内置前端。
+
 ### .dockerignore
 
 支持 `.dockerignore`，包括否定模式和 `**`。如果 `COPY` 的源被忽略，会失败并给出说明它被 `.dockerignore` 忽略的错误。

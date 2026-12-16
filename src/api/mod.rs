@@ -2,15 +2,15 @@
 //! Testcontainers, Portainer, IDEs). Actions run the same `elfo` commands the terminal does, so
 //! both behave alike; the server only translates.
 
-mod buildkit;
+pub(crate) mod buildkit;
 mod containers;
-mod grpc;
-mod h2;
+pub(crate) mod grpc;
+pub(crate) mod h2;
 mod hpack;
 mod http;
 pub(crate) mod net;
 mod objects;
-mod proto;
+pub(crate) mod proto;
 
 use crate::engine::{fail, split_flags, unknown};
 use http::{Connection, Request};

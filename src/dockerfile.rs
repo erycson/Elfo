@@ -2,7 +2,10 @@
 //! top of it (without AppContainer, as the Docker build runs as root) and whatever the process
 //! left in RAM comes back as the new state. Each instruction that changes files is a layer.
 
+mod exec;
+pub mod gateway;
 pub mod lint;
+mod llb;
 mod mounts;
 
 use crate::files::{S_IFDIR, S_IFMT, S_IFREG};
@@ -1872,7 +1875,11 @@ pub fn target_stage(p: &Request) -> Result<String, String> {
 
 /// Executes the Dockerfile and returns the target stage's image (tar).
 pub fn build(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
-    stages(p, name).inspect_err(|e| crate::progress::done(Some(e)))
+    match gateway::frontend_of(p.text, &p.args) {
+        Some(frontend) => gateway::build(p, &frontend, name),
+        None => stages(p, name),
+    }
+    .inspect_err(|e| crate::progress::done(Some(e)))
 }
 
 fn stages(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
