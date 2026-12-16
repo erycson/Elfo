@@ -33,6 +33,6 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 - 使用 Kerberos 的 NFS：仅支持 AES 加密类型；凭据是 `ELFO_HOME` 中的文件（不支持 `rpc.gssd`、内核密钥环或目录缓存、PKINIT、FAST，也不支持引荐：realm 来自 `[domain_realm]` 或 `default_realm`）；票据不会续期，用户缓存过期后需要重新生成。
 - 通过 `SCM_RIGHTS` 传给另一个容器的 NFS 卷文件或声音设备，由发送方容器代为处理：发送方结束后，对它的操作会以 `EIO` 失败。接收到的混音器或 MIDI 描述符要求接收方容器本身拥有声音设备。
 - [CDI hook](08-containers.md#cdi-hook)：Linux hook 在容器内而不是宿主机上运行，Windows hook 操作 rootfs 的副本，`poststop` 看不到 rootfs。
-- 通过 `SCM_RIGHTS` 接收的 epoll 是发送方 epoll 的副本：一方之后的 `epoll_ctl` 对另一方不可见，并且副本在关闭之前会一直保持它监视的文件处于打开状态。
+- 在 `fork` 之后以及通过 `SCM_RIGHTS` 接收时，每个进程持有自己的 epoll 集合副本：一个进程之后的 `epoll_ctl` 对其他进程不可见。接收到的副本在关闭之前会一直保持它监视的文件处于打开状态。
 - 基于 `libcudart` 的 CUDA 程序（包括 PyTorch）需要 glibc 镜像和安装了 WSL 的宿主机。
 - 当父进程已经使用过显卡时，`fork` 之后执行的程序无法通过 Vulkan 和 OpenGL 使用显卡（OpenGL 改在 CPU 上运行）：Windows 驱动无法在复制后存活。没有 glibc 的镜像或没有 WSL 的宿主机上的 CUDA 也是如此。
