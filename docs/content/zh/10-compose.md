@@ -60,7 +60,6 @@ Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应�
 | 远程 `logging.driver`（`syslog`、`fluentd` 等） | 改用 `json-file` |
 | 除带 `device` 的 `o: bind` 之外的卷 `driver_opts` | 只有 local 驱动 |
 | 服务网络的 `interface_name` | 接口始终是 `eth0` |
-| `secrets` 和 `configs` 的 `uid`、`gid`、`mode` | 不会应用 |
 | `deploy.restart_policy.delay`/`window`、`deploy.resources.limits.devices`、`reservations.cpus`/`devices` | 不会应用 |
 | 部分 `build.*` 键 | 没有 BuildKit |
 
@@ -72,6 +71,7 @@ Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应�
 - 服务网络的 `driver_opts` 会被丢弃。
 - `working_dir` 必须是绝对路径。
 - `pids_limit: -1` 表示不限制；否则必须是正整数。
+- 与 Compose 一样，secrets 和 configs 的 `uid`、`gid`、`mode` 适用于由 `content` 或 `environment` 创建的项，不适用于 `file`。
 - `deploy` 支持 `replicas`、`resources.limits`（内存、pids 和 cpus）以及 `restart_policy`。仅限 Swarm 的键会被忽略。
 - 卷选项 `bind.propagation`、`bind.selinux` 和 `bind.recursive` 会被接受但不改变任何东西。设置 `volume.nocopy` 时，空卷不会得到镜像内容。`bind.create_host_path: false` 在路径不存在时会失败。
 - `pull_policy` 接受 `always`、`never`、`missing`、`if_not_present`、`build`、`daily`、`weekly` 和 `every_*`。

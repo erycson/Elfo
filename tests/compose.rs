@@ -269,3 +269,26 @@ fn errors_like_docker() {
     ]);
     assert!(!o.status.success(), "unknown key must fail");
 }
+
+#[test]
+fn secrets_have_their_owner_and_mode_and_down_needs_no_variable() {
+    let Some(e) = Env::new("cmp-owner") else {
+        return;
+    };
+    let f = e.write(
+        "owner.yml",
+        "services:\n  web:\n    image: bb\n    command: [\"ls\", \"-ln\", \"/etc/c\"]\n    \
+         secrets: [{source: t, mode: 0400}]\n    configs: [{source: c, target: /etc/c, uid: \"7\", gid: \"8\", mode: 0640}]\n\
+         secrets:\n  t: {environment: ELFO_TEST_UNSET}\nconfigs:\n  c: {content: hello}\n",
+    );
+    let o = e.c(&["-f", &f, "up"]);
+    assert!(!o.status.success() && text(&o.stderr).contains("ELFO_TEST_UNSET is not set"));
+    e.ok(&["-f", &f, "down"]);
+    let body = std::fs::read_to_string(&f)
+        .expect("read")
+        .replace("environment: ELFO_TEST_UNSET", "content: x");
+    let f = e.write("owner.yml", &body);
+    let out = e.ok(&["-f", &f, "up"]);
+    assert!(out.contains("-rw-r-----") && out.contains(" 7 "), "{out}");
+    e.ok(&["-f", &f, "down"]);
+}

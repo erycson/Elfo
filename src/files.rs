@@ -294,8 +294,9 @@ pub fn mount_volumes(volumes: Vec<Volume>) -> Result<(), String> {
         if !single {
             crate::hostfs::mount(&v.host)
                 .map_err(|e| format!("volume {guest}: {}: {e}", v.host.display()))?;
-            permissions::register_root(&v.host);
         }
+        // A single file has its own log of owners and modes too.
+        permissions::register_root(&v.host);
         with(|t| {
             let mut acc = String::new();
             let parts = guest.split('/').filter(|c| !c.is_empty()).count();

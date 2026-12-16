@@ -60,7 +60,6 @@ A maioria das chaves da especificação do Compose se comporta como no Docker, s
 | Um `logging.driver` remoto (`syslog`, `fluentd`, ...) | O `json-file` é usado no lugar |
 | `driver_opts` de volume que não sejam `o: bind` com um `device` | Só existe o driver local |
 | `interface_name` de uma rede de serviço | A interface é sempre `eth0` |
-| `uid`, `gid`, `mode` de `secrets` e `configs` | Não são aplicados |
 | `deploy.restart_policy.delay`/`window`, `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | Não são aplicados |
 | Algumas chaves `build.*` | Sem BuildKit |
 
@@ -72,6 +71,7 @@ Outras regras:
 - Os `driver_opts` de uma rede de serviço são descartados.
 - `working_dir` deve ser absoluto.
 - `pids_limit: -1` significa ilimitado; caso contrário, um inteiro positivo.
+- Como no Compose, `uid`, `gid` e `mode` de secrets e configs valem para os criados de `content` ou `environment`, não para um `file`.
 - `deploy` respeita `replicas`, `resources.limits` (memória, pids e cpus) e `restart_policy`. Chaves exclusivas do Swarm são ignoradas.
 - As opções de volume `bind.propagation`, `bind.selinux` e `bind.recursive` são aceitas e não mudam nada. Com `volume.nocopy`, um volume vazio não recebe o conteúdo da imagem. `bind.create_host_path: false` falha se o caminho não existir.
 - `pull_policy` aceita `always`, `never`, `missing`, `if_not_present`, `build`, `daily`, `weekly` e `every_*`.

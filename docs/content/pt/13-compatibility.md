@@ -29,7 +29,7 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 - `--parallel` só limita o download de imagens: os serviços são iniciados um após o outro.
 - O limite de memória é verificado a cada 10 a 50 ms, e não pelo kernel, então o uso pode ultrapassá-lo por um instante.
 - `volumes.bind.propagation`/`selinux`/`recursive` são aceitas e não mudam nada.
-- `uid`/`gid`/`mode` de secrets e configs e `driver_opts` de rede não são aplicados, e `network connect --ip` e opções semelhantes não têm efeito.
+- `driver_opts` de rede não são aplicados, e `network connect --ip` e opções semelhantes não têm efeito.
 - `deploy.restart_policy.delay`/`window` e reservas de dispositivos não são aplicados.
 - O build não tem cache e ignora as flags de BuildKit, rede e recursos.
 - `credential_spec` é rejeitado.

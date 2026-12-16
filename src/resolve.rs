@@ -62,6 +62,9 @@ pub struct Resolved {
     /// The variables in effect (the process, then the env files), for builds and hooks.
     pub env: Vec<(String, String)>,
     pub warnings: Vec<String>,
+    /// (service, why) for a secret or config whose variable is not set: an error only where the
+    /// container is created, so that `down` and the like still work.
+    pub unset: Vec<(String, String)>,
 }
 
 impl Default for Value {
@@ -1654,15 +1657,15 @@ fn mount_secrets(
         _ => Vec::new(),
     };
     for item in list {
-        let (source, target, extras): (String, Option<String>, bool) = match &item {
-            Value::Scalar(n) => (n.clone(), None, false),
+        let (source, target, extras): (String, Option<String>, Option<[u32; 3]>) = match &item {
+            Value::Scalar(n) => (n.clone(), None, None),
             Value::Map(m) => (
                 get(m, "source")
                     .and_then(Value::text)
                     .unwrap_or("")
                     .to_string(),
                 get(m, "target").and_then(Value::text).map(str::to_string),
-                ["uid", "gid", "mode"].iter().any(|k| get(m, k).is_some()),
+                owner_of(m).map_err(|e| format!("service {svc}: {kind}: {e}"))?,
             ),
             Value::List(_) => return Err(format!("service {svc}: {kind}: invalid item")),
         };
@@ -1672,16 +1675,29 @@ fn mount_secrets(
                 kind.trim_end_matches('s')
             ));
         };
-        let host = materialize(r, kind, &source, d)?;
+        if let Some(why) = unset_variable(r, kind, &source, d) {
+            r.unset.push((svc.to_string(), why));
+            continue;
+        }
+        // Like Compose: `uid`, `gid` and `mode` apply to what it creates (`content` and
+        // `environment`), not to a `file` of the host.
+        let host = match extras {
+            Some(owner) if get(d, "file").is_none() => {
+                let shared = materialize(r, kind, &source, d)?;
+                owned_copy(&shared, svc, owner)?
+            }
+            _ => materialize(r, kind, &source, d)?,
+        };
         let target = match target {
             Some(t) if t.starts_with('/') => t,
             Some(t) => format!("/run/secrets/{t}"),
             None if kind == "secrets" => format!("/run/secrets/{source}"),
             None => format!("/{source}"),
         };
-        if extras {
+        if extras.is_some() && get(d, "file").is_some() {
             r.warnings.push(format!(
-                "service {svc}: {kind} {source}: `uid`, `gid` and `mode` have no effect in Elfo"
+                "service {svc}: {kind} {source}: `uid`, `gid` and `mode` are not supported for a \
+                 `file`, they are ignored"
             ));
         }
         volumes.retain(|v| item_key("volumes", v).as_deref() != Some(target.as_str()));
@@ -1694,6 +1710,47 @@ fn mount_secrets(
     }
     set(s, "volumes", Value::List(volumes));
     Ok(())
+}
+
+/// Why a secret or config of `environment` cannot be made, if its variable is not set.
+fn unset_variable(r: &Resolved, kind: &str, name: &str, d: &Map) -> Option<String> {
+    let variable = get(d, "environment").and_then(Value::text)?;
+    let given =
+        truthy(get(d, "external")) || get(d, "file").is_some() || get(d, "content").is_some();
+    (!given && r_env(r, variable).is_none())
+        .then(|| format!("{kind} {name}: environment variable {variable} is not set"))
+}
+
+/// `uid`, `gid` and `mode` of a secret or config, with Compose's defaults; `None`: none given.
+fn owner_of(m: &Map) -> Result<Option<[u32; 3]>, String> {
+    let text = |k: &str| get(m, k).and_then(Value::text);
+    if ["uid", "gid", "mode"].iter().all(|k| text(k).is_none()) {
+        return Ok(None);
+    }
+    let id = |k: &str| {
+        text(k).map_or(Ok(0), |v| {
+            v.parse::<u32>().map_err(|_| format!("invalid {k}: {v}"))
+        })
+    };
+    // The mode is octal (`0400`, `0o400` or `"0400"`).
+    let mode = text("mode").map_or(Ok(0o444), |v| {
+        let digits = v.strip_prefix("0o").unwrap_or(v);
+        u32::from_str_radix(digits, 8).map_err(|_| format!("invalid mode: {v}"))
+    })?;
+    Ok(Some([id("uid")?, id("gid")?, mode]))
+}
+
+/// A copy of `from` for one service, with its own owner and mode.
+fn owned_copy(from: &str, svc: &str, [uid, gid, mode]: [u32; 3]) -> Result<String, String> {
+    let to = std::path::PathBuf::from(format!("{from}.{svc}"));
+    let fail = |e: std::io::Error| format!("{}: {e}", to.display());
+    // A read-only file of an earlier run is replaced.
+    let _ = crate::files::disk::change_mode(&to, 0o600);
+    std::fs::copy(from, &to).map_err(fail)?;
+    crate::files::permissions::register_root(&to);
+    crate::files::disk::change_owner(&to, uid, gid).map_err(fail)?;
+    crate::files::disk::change_mode(&to, mode).map_err(fail)?;
+    Ok(to.to_string_lossy().into_owned())
 }
 
 /// The file behind a secret or config: its `file`, or the text of `content` / `environment`
@@ -1760,6 +1817,10 @@ fn build_secrets(
                 "service \"{svc}\": build secret {source} is not declared in secrets"
             ));
         };
+        if let Some(why) = unset_variable(r, "secrets", &source, d) {
+            r.unset.push((svc.to_string(), why));
+            continue;
+        }
         let host = materialize(r, "secrets", &source, d)?;
         *item = Value::Map(vec![
             ("source".into(), text(&source)),

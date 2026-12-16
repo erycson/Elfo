@@ -60,7 +60,6 @@ Most keys of the Compose specification behave as in Docker, simulated by the loa
 | A remote `logging.driver` (`syslog`, `fluentd`, ...) | `json-file` is used instead |
 | Volume `driver_opts` other than `o: bind` with a `device` | Only the local driver exists |
 | `interface_name` of a service network | The interface is always `eth0` |
-| `uid`, `gid`, `mode` of `secrets` and `configs` | Not applied |
 | `deploy.restart_policy.delay`/`window`, `deploy.resources.limits.devices`, `reservations.cpus`/`devices` | Not applied |
 | Some `build.*` keys | No BuildKit |
 
@@ -72,6 +71,7 @@ Other rules:
 - The `driver_opts` of a service network are dropped.
 - `working_dir` must be absolute.
 - `pids_limit: -1` means unlimited; otherwise a positive integer.
+- As with Compose, `uid`, `gid` and `mode` of secrets and configs apply to the ones made from `content` or `environment`, not to a `file`.
 - `deploy` honors `replicas`, `resources.limits` (memory, pids and cpus) and `restart_policy`. Swarm-only keys are ignored.
 - Volume options `bind.propagation`, `bind.selinux` and `bind.recursive` are accepted and change nothing. With `volume.nocopy`, an empty volume does not get the image content. `bind.create_host_path: false` fails if the path does not exist.
 - `pull_policy` accepts `always`, `never`, `missing`, `if_not_present`, `build`, `daily`, `weekly` and `every_*`.

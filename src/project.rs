@@ -732,6 +732,9 @@ fn create_unit(
     over: Option<&dyn Fn(&mut Map)>,
     oneoff: bool,
 ) -> Result<(), String> {
+    if let Some((_, why)) = ctx.r.unset.iter().find(|u| u.0 == svc) {
+        return Err(why.clone());
+    }
     let mut s = unit_doc(ctx, svc, number, name, oneoff)?;
     if let Some(f) = over {
         f(&mut s);
