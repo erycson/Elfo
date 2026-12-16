@@ -27,6 +27,8 @@ const PCM_NEXT_DEVICE: u64 = 0x30;
 const PCM_INFO: u64 = 0x31;
 const PCM_PREFER_SUBDEVICE: u64 = 0x32;
 const RAWMIDI_NEXT: u64 = 0x40;
+const RAWMIDI_INFO: u64 = 0x41;
+const RAWMIDI_PREFER_SUBDEVICE: u64 = 0x42;
 const UMP_NEXT: u64 = 0x43;
 const POWER_STATE: u64 = 0xd1;
 
@@ -377,7 +379,17 @@ impl Ctl {
                 next(true);
                 Ok(())
             }
-            HWDEP_NEXT | RAWMIDI_NEXT | UMP_NEXT => {
+            RAWMIDI_NEXT => {
+                next(super::midi::present());
+                Ok(())
+            }
+            RAWMIDI_INFO => return super::midi::info(arg),
+            RAWMIDI_PREFER_SUBDEVICE => {
+                // SAFETY: the guest's `int`.
+                super::midi::prefer(unsafe { mem::read(arg, 4) } as i32);
+                Ok(())
+            }
+            HWDEP_NEXT | UMP_NEXT => {
                 next(false);
                 Ok(())
             }

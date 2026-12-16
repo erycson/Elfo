@@ -14,6 +14,8 @@ struct Card {
     /// Per direction: the pid of the process changing the state of the stream.
     lock: [u64; 2],
     linked: u64,
+    /// The open descriptors of the sequencer and raw MIDI: number, file and inode.
+    midi: [[u64; 3]; 64],
 }
 
 /// With the common memory locked.
@@ -63,6 +65,36 @@ pub fn linked() -> bool {
 pub fn set_linked(on: bool) {
     let _t = common::lock();
     card().linked = on.into();
+}
+
+/// Records a descriptor of the sequencer or of raw MIDI.
+pub fn opened(id: u32, node: &RamNode) {
+    let _t = common::lock();
+    if let Some(slot) = card().midi.iter_mut().find(|m| m[0] == 0) {
+        *slot = [id.into(), node.number(), node.meta.ino];
+    }
+}
+
+pub fn closed(id: u32) {
+    let _t = common::lock();
+    for slot in &mut card().midi {
+        if slot[0] == u64::from(id) {
+            *slot = [0; 3];
+        }
+    }
+}
+
+/// Takes from the record the descriptors that no live process holds.
+pub fn abandoned() -> Vec<u32> {
+    let _t = common::lock();
+    let mut gone = Vec::new();
+    for slot in &mut card().midi {
+        if slot[0] != 0 && !RamNode::held(slot[1], slot[2]) {
+            gone.push(slot[0] as u32);
+            *slot = [0; 3];
+        }
+    }
+    gone
 }
 
 pub struct Held(&'static AtomicU64);

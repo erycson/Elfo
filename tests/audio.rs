@@ -98,3 +98,18 @@ fn alsa_devices_play_record_and_mix() {
     assert_eq!(count(0.25), 2400 * 2);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn midi_through_the_sequencer_and_the_raw_device() {
+    let out = std::path::Path::new("played.f32");
+    let Some((tmp, text, all)) = run("midi", &[("ELFO_AUDIO_TEST", out)]) else {
+        return;
+    };
+    assert_eq!(
+        text,
+        "node 116:1 660\nclients 1 0\nsubscribed 0 1\nlisted 15\nwrote 2\ngot 2 6 7 60\n\
+         queue 1 1\nclosed 1\nraw Fake MIDI 1\nbusy 1\nback 3 1\ndone\n",
+        "{all}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

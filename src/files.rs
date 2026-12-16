@@ -1035,7 +1035,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             return Some(-EISDIR);
         }
         let mut entries = points();
-        let nodes = crate::audio::alsa::NODES.iter();
+        let nodes = crate::audio::alsa::nodes();
         entries.extend(nodes.map(|n| (n.name().to_string(), DT_CHR)));
         Fd::Dir {
             mark: locks::Mark::name(guest),

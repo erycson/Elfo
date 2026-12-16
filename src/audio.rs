@@ -7,6 +7,7 @@ mod aec;
 pub mod alsa;
 mod dsp;
 pub mod host;
+pub mod midi;
 mod pcm;
 mod server;
 mod wire;
@@ -36,6 +37,9 @@ const LOOPBACK: u32 = 2;
 
 /// Where the server listens (`PULSE_SERVER`).
 pub const SOCKET: &str = "/tmp/.elfo-audio/native";
+
+/// The first byte of a request about MIDI (see [`midi`]).
+pub const MIDI: u8 = 0xf0;
 
 /// Where `module-dbus-protocol` listens (`PULSE_DBUS_SERVER`).
 pub const DBUS_SOCKET: &str = "/tmp/.elfo-audio/dbus-socket";

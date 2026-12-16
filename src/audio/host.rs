@@ -5,9 +5,10 @@
 mod fake;
 mod mixer;
 
+use super::midi;
 use super::{
-    ALSA_STREAM, Access, CAPTURE, CLOSE, INFO, LOOPBACK, MIXER, MIXER_MUTE, MIXER_VOLUME, OPEN,
-    READ, RESET, START, STOP, WRITE,
+    ALSA_STREAM, Access, CAPTURE, CLOSE, INFO, LOOPBACK, MIDI, MIXER, MIXER_MUTE, MIXER_VOLUME,
+    OPEN, READ, RESET, START, STOP, WRITE,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -357,7 +358,9 @@ fn prepare() {
 /// operation, the stream and its arguments. The reply begins with 1 on success.
 pub fn request(data: &[u8], access: Access, caller: u32) -> Vec<u8> {
     prepare();
-    if let Some(id) = data.get(1..5) {
+    if data.first() != Some(&MIDI)
+        && let Some(id) = data.get(1..5)
+    {
         watch(u32::from_le_bytes([id[0], id[1], id[2], id[3]]), caller);
     }
     answer(data, access).unwrap_or_else(|| vec![0])
@@ -411,6 +414,9 @@ fn alive(pid: u32) -> bool {
 
 fn answer(data: &[u8], access: Access) -> Option<Vec<u8>> {
     let (&op, data) = data.split_first()?;
+    if op == MIDI {
+        return Some(midi::request(data));
+    }
     let word = |k: usize| {
         data.get(k * 4..k * 4 + 4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))

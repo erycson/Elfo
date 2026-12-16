@@ -4,12 +4,14 @@
 
 mod card;
 mod ctl;
+mod midi;
 mod pcm;
 mod pump;
 mod refine;
 mod timer;
 
 pub use ctl::Ctl;
+pub use midi::Midi;
 pub use pcm::Pcm;
 pub use timer::Timer;
 
@@ -38,9 +40,26 @@ pub enum Node {
     Playback,
     Capture,
     Timer,
+    Seq,
+    RawMidi,
 }
 
-pub const NODES: [Node; 4] = [Node::Control, Node::Playback, Node::Capture, Node::Timer];
+const NODES: [Node; 6] = [
+    Node::Control,
+    Node::Playback,
+    Node::Capture,
+    Node::Timer,
+    Node::Seq,
+    Node::RawMidi,
+];
+
+/// The nodes there are: raw MIDI only when Windows has a MIDI device.
+pub fn nodes() -> impl Iterator<Item = Node> {
+    let midi = midi::present();
+    NODES
+        .into_iter()
+        .filter(move |&n| n != Node::RawMidi || midi)
+}
 
 impl Node {
     pub fn name(self) -> &'static str {
@@ -49,6 +68,8 @@ impl Node {
             Node::Playback => "pcmC0D0p",
             Node::Capture => "pcmC0D0c",
             Node::Timer => "timer",
+            Node::Seq => "seq",
+            Node::RawMidi => "midiC0D0",
         }
     }
 
@@ -58,6 +79,8 @@ impl Node {
             Node::Playback => 16,
             Node::Capture => 24,
             Node::Timer => 33,
+            Node::Seq => 1,
+            Node::RawMidi => 8,
         }
     }
 
@@ -71,6 +94,8 @@ pub enum Sound {
     Control(Ctl),
     Pcm(Arc<Pcm>),
     Timer(Timer),
+    /// The sequencer or the raw MIDI device.
+    Midi(Midi),
 }
 
 /// The words of a descriptor on its way to another process (`SCM_RIGHTS`).
@@ -85,7 +110,8 @@ pub fn enabled() -> bool {
 pub fn node(guest: &str) -> Option<Node> {
     let name = guest.strip_prefix("/dev/snd/")?;
     enabled().then_some(())?;
-    NODES.into_iter().find(|n| n.name() == name)
+    let node = NODES.into_iter().find(|n| n.name() == name)?;
+    (node != Node::RawMidi || midi::present()).then_some(node)
 }
 
 pub fn open(node: Node, flags: u64) -> i64 {
@@ -106,6 +132,16 @@ pub fn open(node: Node, flags: u64) -> i64 {
         Node::Playback => pcm(false),
         Node::Capture => pcm(true),
         Node::Timer => Ok(Sound::Timer(Timer::new())),
+        Node::Seq => Midi::seq().map(Sound::Midi),
+        Node::RawMidi => {
+            // `O_ACCMODE`: read only, write only or both.
+            let directions = match flags & 3 {
+                0 => 2,
+                1 => 1,
+                _ => 3,
+            };
+            Midi::raw(directions, without_wait).map(Sound::Midi)
+        }
     };
     sound.map_or_else(|e| e, |s| files::open_sound(s, flags))
 }
@@ -117,6 +153,8 @@ impl Sound {
             Sound::Pcm(p) if p.capture => Node::Capture,
             Sound::Pcm(_) => Node::Playback,
             Sound::Timer(_) => Node::Timer,
+            Sound::Midi(m) if m.raw => Node::RawMidi,
+            Sound::Midi(_) => Node::Seq,
         }
     }
 
@@ -134,6 +172,7 @@ impl Sound {
             Sound::Control(c) => (CONTROL | if c.subscribed() { SUBSCRIBED } else { 0 }, 0),
             Sound::Pcm(p) => (self.node().minor().into(), p.export()),
             Sound::Timer(t) => (self.node().minor().into(), t.export()),
+            Sound::Midi(m) => (self.node().minor().into(), m.export()),
         }
     }
 
@@ -141,6 +180,8 @@ impl Sound {
         let is = |node: Node| what == u64::from(node.minor());
         if is(Node::Playback) || is(Node::Capture) {
             Sound::Pcm(Pcm::import(is(Node::Capture), no))
+        } else if is(Node::Seq) || is(Node::RawMidi) {
+            Sound::Midi(Midi::import(is(Node::RawMidi), no))
         } else if is(Node::Timer) {
             Sound::Timer(Timer::import(no))
         } else {
@@ -158,6 +199,7 @@ impl Sound {
             Sound::Control(c) => (c.ready(), false),
             Sound::Pcm(p) => p.ready(),
             Sound::Timer(t) => (t.ready(), false),
+            Sound::Midi(m) => m.ready(),
         }
     }
 
@@ -167,12 +209,14 @@ impl Sound {
             Sound::Pcm(p) if p.capture => p.read_write(buf, without_wait),
             Sound::Pcm(_) => -EBADF,
             Sound::Timer(t) => t.read(buf, without_wait),
+            Sound::Midi(m) => m.read(buf, without_wait),
         }
     }
 
     pub fn write(&self, data: &[u8], without_wait: bool) -> i64 {
         match self {
             Sound::Pcm(p) if !p.capture => p.read_write(&mut data.to_vec(), without_wait),
+            Sound::Midi(m) => m.write(data, without_wait),
             _ => -EBADF,
         }
     }
@@ -192,6 +236,7 @@ impl Sound {
             Sound::Control(c) if kind == b'U' => c.ioctl(nr, arg),
             Sound::Pcm(p) if kind == b'A' => p.ioctl(nr, arg, without_wait),
             Sound::Timer(t) if kind == b'T' => t.ioctl(nr, arg),
+            Sound::Midi(m) if kind == if m.raw { b'W' } else { b'S' } => m.ioctl(request, arg),
             _ => -ENOTTY,
         }
     }
@@ -233,7 +278,7 @@ fn text(t: String) -> Option<Entry> {
 pub fn class(rest: &str) -> Option<Entry> {
     if rest.is_empty() {
         let mut names = vec![("card0", DT_DIR)];
-        names.extend(NODES.iter().map(|n| (n.name(), DT_DIR)));
+        names.extend(nodes().map(|n| (n.name(), DT_DIR)));
         return dir(names);
     }
     let (name, file) = rest.split_once('/').unwrap_or((rest, ""));
@@ -246,7 +291,7 @@ pub fn class(rest: &str) -> Option<Entry> {
             _ => None,
         };
     }
-    let node = NODES.into_iter().find(|n| n.name() == name)?;
+    let node = nodes().find(|n| n.name() == name)?;
     match file {
         "" => dir(vec![("dev", DT_REG), ("uevent", DT_REG)]),
         "dev" => text(format!("{MAJOR}:{}\n", node.minor())),
@@ -270,27 +315,36 @@ pub fn proc(rest: &[&str]) -> Option<Entry> {
             ("cards", DT_REG),
             ("devices", DT_REG),
             ("pcm", DT_REG),
+            ("seq", DT_DIR),
             ("timers", DT_REG),
             ("version", DT_REG),
         ]),
         ["cards"] => text(format!(
             " 0 [{CARD_ID:<15}]: USB-Audio - {CARD_NAME}\n                      {CARD_NAME}\n"
         )),
-        ["devices"] => text(
-            "  0: [ 0]   : control\n 16: [ 0- 0]: digital audio playback\n\
-             \x2024: [ 0- 0]: digital audio capture\n 33:        : timer\n"
-                .into(),
-        ),
+        ["devices"] => {
+            let mut t = String::from("  0: [ 0]   : control\n  1:        : sequencer\n");
+            if midi::present() {
+                t += "  8: [ 0- 0]: raw midi\n";
+            }
+            t += " 16: [ 0- 0]: digital audio playback\n\
+                  \x2024: [ 0- 0]: digital audio capture\n 33:        : timer\n";
+            text(t)
+        }
         ["pcm"] => text(format!(
             "00-00: {CARD_ID} : {CARD_NAME} : playback 1 : capture 1\n"
         )),
+        ["seq"] => dir(vec![("clients", DT_REG)]),
+        ["seq", "clients"] => text(midi::proc(0)),
         ["timers"] => text(
             "G0: system timer : 4000.000us (10000000 ticks)\n\
              P0-0-0: PCM playback 0-0-0 : SLAVE\nP0-0-1: PCM capture 0-0-1 : SLAVE\n"
                 .into(),
         ),
         ["version"] => text("Advanced Linux Sound Architecture Driver Version k6.1.0.\n".into()),
+        ["card0"] if midi::present() => dir(vec![("id", DT_REG), ("midi0", DT_REG)]),
         ["card0"] => dir(vec![("id", DT_REG)]),
+        ["card0", "midi0"] if midi::present() => text(midi::proc(1)),
         ["card0", "id"] => text(format!("{CARD_ID}\n")),
         _ => None,
     }
