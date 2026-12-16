@@ -253,6 +253,15 @@ fn containers_over_the_api() {
     assert_eq!(status, 201, "{v}");
     assert_eq!(api.call("POST", "/containers/c/start", b"").0, 204);
     assert_eq!(api.call("POST", "/containers/c/start", b"").0, 304);
+    // A running container takes a new name, and its old one is free for another.
+    assert_eq!(api.call("POST", "/containers/c/rename?name=d", b"").0, 204);
+    let (_, v) = api.json("GET", "/containers/d/json", "");
+    assert_eq!(v["State"]["Running"], true, "{v}");
+    assert_eq!(api.json("GET", "/containers/c/json", "").0, 404);
+    let (status, v) = api.json("POST", "/containers/create?name=c", r#"{"Image":"bb"}"#);
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(api.call("DELETE", "/containers/c", b"").0, 204);
+    assert_eq!(api.call("POST", "/containers/d/rename?name=c", b"").0, 204);
     let mut tar = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
     header.set_size(5);

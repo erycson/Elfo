@@ -615,19 +615,17 @@ pub fn rename(args: &[String]) -> i32 {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
-    if c::running(&r).is_some() {
-        return fail("cannot rename a running container (its name is held by the registry)");
+    let running = c::running(&r);
+    if let Err(e) = c::rename(&r, new) {
+        return fail(e);
     }
-    if c::exists(new) {
-        return fail(format!("the container name \"{new}\" is already in use"));
+    // A running container goes by the name in the registry, which others look it up in.
+    if let Some(pid) = running {
+        status::set(pid, "name", new);
+        crate::resources::publish_hosts();
     }
-    match std::fs::rename(c::dir(&r), c::dir(new)) {
-        Ok(()) => {
-            crate::resources::container_event(new, "rename");
-            0
-        }
-        Err(e) => fail(e),
-    }
+    crate::resources::container_event(new, "rename");
+    0
 }
 
 /// `update`: restart policy and limits of a container made by `run`/`create`, applied at the next start.

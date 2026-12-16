@@ -26,7 +26,7 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 
 ## 仍有差异
 
-- 对运行中的容器执行 `docker rename` 会被拒绝。API 会拒绝 `docker build --check` 和 `--call`。
+- API 会拒绝 `docker build --check` 和 `--call`。
 - 内存限制由 loader 而不是内核执行：它每 1 到 50 ms 检查一次，接近限制时更频繁，因此用量可能短暂超出。
 - 容器的 IPv6 地址（`--ip6`、`ipv6_address`）会显示，但不做路由。
 - 构建不转发 SSH agent，不生成证明（attestation），缓存只保存在文件夹中，而不是 registry 中。

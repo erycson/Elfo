@@ -53,7 +53,7 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 | `restart` | `stop` 之后执行 `start` |
 | `rm [-f] [-v] [-l]` | 正在运行的容器需要 `-f`，它会以 0 的宽限期停止容器 |
 | `pause` / `unpause` | 挂起和恢复整个进程树 |
-| `rename` | 不允许用于正在运行的容器 |
+| `rename` | 运行中的容器也可以；其他容器按新名称找到它 |
 | `wait` | 每 100 ms 轮询一次并打印退出码 |
 | `logs` | `-f`、`--tail/-n`、`-t`、`--since`、`--until`。Elfo 记录每一行的写入时间，`-t` 和时间过滤使用该时间。`--details` 会被接受但没有效果。 |
 | `update` | `--restart`、`-m`、`--memory-swap`、`--memory-reservation`、`--kernel-memory`、`--pids-limit`、`--cpus`、`-c`、`--cpu-period`、`--cpu-quota`、`--cpu-rt-*`、`--cpuset-*`、`--blkio-weight`。运行中的容器立即采用新限制。由 Compose 创建的容器同样适用。 |

@@ -53,7 +53,7 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 | `restart` | `stop` followed by `start` |
 | `rm [-f] [-v] [-l]` | A running container needs `-f`, which stops it with a grace period of 0 |
 | `pause` / `unpause` | Suspend and resume the whole process tree |
-| `rename` | Not allowed on a running container |
+| `rename` | Also a running container; other containers find it by the new name |
 | `wait` | Polls every 100 ms and prints the exit code |
 | `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. Elfo records when each line is written, and `-t` and the time filters use that time. `--details` is accepted and has no effect. |
 | `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. A running container takes the new limits at once. This also works for containers created by Compose. |

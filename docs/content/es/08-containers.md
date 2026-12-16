@@ -53,7 +53,7 @@ Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 | `restart` | `stop` seguido de `start` |
 | `rm [-f] [-v] [-l]` | Un contenedor en ejecución necesita `-f`, que lo detiene con un período de gracia de 0 |
 | `pause` / `unpause` | Suspenden y reanudan todo el árbol de procesos |
-| `rename` | No se permite en un contenedor en ejecución |
+| `rename` | También un contenedor en ejecución; los demás lo encuentran por el nombre nuevo |
 | `wait` | Sondea cada 100 ms e imprime el código de salida |
 | `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. Elfo registra cuándo se escribe cada línea, y `-t` y los filtros de tiempo usan esa hora. `--details` se acepta y no tiene efecto. |
 | `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. Un contenedor en ejecución recibe los nuevos límites al instante. Esto también vale para los contenedores creados por Compose. |

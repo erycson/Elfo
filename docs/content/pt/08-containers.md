@@ -53,7 +53,7 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 | `restart` | `stop` seguido de `start` |
 | `rm [-f] [-v] [-l]` | Um contêiner em execução exige `-f`, que o para com período de tolerância 0 |
 | `pause` / `unpause` | Suspendem e retomam toda a árvore de processos |
-| `rename` | Não permitido em um contêiner em execução |
+| `rename` | Também um contêiner em execução; os outros o encontram pelo nome novo |
 | `wait` | Consulta a cada 100 ms e imprime o código de saída |
 | `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. O Elfo registra quando cada linha é gravada, e `-t` e os filtros de tempo usam esse horário. `--details` é aceita e não tem efeito. |
 | `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. Um contêiner em execução recebe os novos limites na hora. Isso também vale para contêineres criados pelo Compose. |
