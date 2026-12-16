@@ -135,7 +135,43 @@ static void hotplug(void) {
     close(watch);
 }
 
-int main(void) {
+// A joystick that is not XInput, through both interfaces.
+static void stick(void) {
+    int fd = open("/dev/input/event0", O_RDONLY);
+    char name[64] = {0};
+    struct input_id id;
+    ioctl(fd, EVIOCGNAME(sizeof name), name);
+    ioctl(fd, EVIOCGID, &id);
+    printf("name [%s] %04x:%04x\n", name, id.vendor, id.product);
+    unsigned char types[4] = {0}, keys[96] = {0}, axes[8] = {0};
+    ioctl(fd, EVIOCGBIT(0, sizeof types), types);
+    ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+    ioctl(fd, EVIOCGBIT(EV_ABS, sizeof axes), axes);
+    printf("bits %d %d %d %d %d\n", BIT(types, EV_MSC), BIT(types, EV_FF), BIT(keys, BTN_TRIGGER),
+           BIT(keys, BTN_TRIGGER_HAPPY2), BIT(axes, ABS_THROTTLE));
+    struct input_absinfo abs;
+    ioctl(fd, EVIOCGABS(ABS_HAT0Y), &abs);
+    printf("hat %d %d %d\n", abs.value, abs.minimum, abs.maximum);
+    ioctl(fd, EVIOCGABS(ABS_X), &abs);
+    printf("abs %d %d %d %d %d\n", abs.value, abs.minimum, abs.maximum, abs.fuzz, abs.flat);
+    int js = open("/dev/input/js0", O_RDONLY | O_NONBLOCK);
+    unsigned char count = 0, buttons = 0;
+    ioctl(js, JSIOCGAXES, &count);
+    ioctl(js, JSIOCGBUTTONS, &buttons);
+    struct js_event e;
+    int first = 0, x = 0;
+    while (read(js, &e, sizeof e) == sizeof e) {
+        if (e.type == (JS_EVENT_BUTTON | JS_EVENT_INIT) && e.number == 0) first = e.value;
+        if (e.type == (JS_EVENT_AXIS | JS_EVENT_INIT) && e.number == 0) x = e.value;
+    }
+    printf("js %d %d %d %d\n", count, buttons, first, x);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "stick")) {
+        stick();
+        return 0;
+    }
     DIR *d = opendir("/dev/input");
     if (!d) {
         printf("no devices %d\n", errno == ENOENT);

@@ -1,18 +1,23 @@
-//! Game controllers: Windows' XInput seen as Linux evdev (`/dev/input/event*`) and joydev
-//! (`/dev/input/js*`) devices, each an Xbox 360 pad as the `xpad` driver reports it. An open
-//! device is the read end of a pipe the parent `elfo.exe` writes the events to, so read, poll and
+//! Game controllers as Linux evdev (`/dev/input/event*`) and joydev (`/dev/input/js*`)
+//! devices: an XInput controller is an Xbox 360 pad as the `xpad` driver reports it, any other
+//! joystick is what `hid-input` makes of its HID reports. An open device is the read end of a pipe the parent `elfo.exe` writes the events to, so read, poll and
 //! epoll need nothing more. A device is there while its controller is plugged in: the pipe is
 //! closed when it is unplugged, and a hidden process of the tree tells inotify (`watch`).
 
+mod desc;
+mod hid;
 pub mod host;
 mod joy;
+mod usage;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+pub use desc::{Desc, State};
+
 use crate::files;
 use crate::files::inotify;
-use crate::sys::errno::{EFAULT, EINVAL, ENODEV, ENOTTY};
+use crate::sys::errno::{EFAULT, EINVAL, ENODEV, ENOSPC, ENOSYS, ENOTTY};
 
 /// Requests to the parent; each is the code followed by 32-bit words.
 const PRESENT: u8 = 1;
@@ -22,10 +27,17 @@ const CLOCK: u8 = 4;
 const RUMBLE: u8 = 5;
 /// The correction and maps of a joystick device.
 const JOY: u8 = 6;
+/// What the controller of a slot is.
+const DESC: u8 = 7;
+
+/// Controllers there can be at once, as many as joydev numbers.
+const SLOTS: u32 = 16;
 
 pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
 pub const EV_ABS: u16 = 3;
+const EV_MSC: u16 = 4;
+const MSC_SCAN: u16 = 4;
 const EV_FF: u16 = 0x15;
 const FF_RUMBLE: u16 = 0x50;
 /// Effects a program can upload.
@@ -87,33 +99,13 @@ impl Pad {
             hat(0x0001, 0x0002),
         ]
     }
-
-    pub fn bytes(&self) -> [u8; 12] {
-        let mut b = [0; 12];
-        b[..2].copy_from_slice(&self.buttons.to_le_bytes());
-        b[2..4].copy_from_slice(&self.triggers);
-        for (to, v) in b[4..].as_chunks_mut::<2>().0.iter_mut().zip(self.sticks) {
-            to.copy_from_slice(&v.to_le_bytes());
-        }
-        b
-    }
-
-    fn from_bytes(b: &[u8]) -> Option<Pad> {
-        let b: &[u8; 12] = b.try_into().ok()?;
-        let word = |k: usize| [b[k], b[k + 1]];
-        Some(Pad {
-            buttons: u16::from_le_bytes(word(0)),
-            triggers: [b[2], b[3]],
-            sticks: [4, 6, 8, 10].map(|k| i16::from_le_bytes(word(k))),
-        })
-    }
 }
 
 /// The inode of an open device: the mark, the controller, the interface and a number of its own.
 const MARK: u64 = 0xe7;
 const JOYSTICK: u64 = 1 << 51;
 
-/// One device node: the controller (the XInput user) and the interface.
+/// One device node: the controller's number and the interface.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Node {
     pub slot: u32,
@@ -136,7 +128,7 @@ impl Node {
             Some(n) => (true, n),
             None => (false, name.strip_prefix("event")?),
         };
-        let slot: u32 = n.parse().ok().filter(|&s| s < 4)?;
+        let slot: u32 = n.parse().ok().filter(|&s| s < SLOTS)?;
         (n == slot.to_string()).then_some(Node { slot, joy })
     }
 
@@ -178,7 +170,7 @@ pub fn nodes() -> Vec<Node> {
         return Vec::new();
     }
     let mask = present();
-    (0..4)
+    (0..SLOTS)
         .filter(|s| mask & 1 << s != 0)
         .flat_map(|slot| [false, true].map(|joy| Node { slot, joy }))
         .collect()
@@ -221,7 +213,7 @@ fn watch() -> ! {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
         let now = present();
-        for slot in (0..4).filter(|s| (now ^ before) & 1 << s != 0) {
+        for slot in (0..SLOTS).filter(|s| (now ^ before) & 1 << s != 0) {
             for joy in [false, true] {
                 let path = format!("/dev/input/{}", Node { slot, joy }.name());
                 if now & 1 << slot != 0 {
@@ -300,9 +292,13 @@ fn bit(bits: &mut [u8], n: u16) {
     }
 }
 
-fn state(slot: u32) -> Result<Pad, i64> {
-    let reply = call(STATE, &[slot])?;
-    Pad::from_bytes(&reply).ok_or(-ENODEV)
+/// What the controller of a slot is.
+pub fn desc(slot: u32) -> Result<Desc, i64> {
+    Desc::from_bytes(&call(DESC, &[slot])?).ok_or(-ENODEV)
+}
+
+fn state(slot: u32) -> Result<State, i64> {
+    State::from_bytes(&call(STATE, &[slot])?).ok_or(-ENODEV)
 }
 
 /// The ioctls of an open device, evdev (type `E`) or joydev (type `j`); `None` for other
@@ -355,27 +351,29 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
         out[..n].copy_from_slice(&bytes[..n]);
         n as i64
     };
+    let desc = desc(slot)?;
+    let scans = desc.keys.iter().any(|k| k.scan != 0);
     let mut bits = [0u8; 96];
     match nr {
         // EVIOCGVERSION
         0x01 => answer(&0x0001_0001u32.to_le_bytes()),
-        // EVIOCGID: USB, Microsoft, Xbox 360 pad.
+        // EVIOCGID: bus, maker, product and version.
         0x02 => answer(
-            &[3u16, 0x045e, 0x028e, 0x0110]
+            &[desc.bus, desc.vendor, desc.product, desc.version]
                 .map(u16::to_le_bytes)
                 .concat(),
         ),
-        0x06 => return Ok(answer(b"Microsoft X-Box 360 pad\0")),
+        0x06 => return Ok(answer(format!("{}\0", desc.name).as_bytes())),
         0x07 => return Ok(answer(format!("elfo/input{slot}\0").as_bytes())),
         0x08 => return Ok(answer(b"\0")),
         // EVIOCGPROP, and the LEDs, sounds and switches, which it has none of.
         0x09 | 0x19 | 0x1a | 0x1b => return Ok(answer(&bits[..size.min(8)])),
         // EVIOCGKEY: what is held now.
         0x18 => {
-            let pad = state(slot)?;
-            for (button, key) in BUTTONS {
-                if pad.buttons & button != 0 {
-                    bit(&mut bits, key);
+            let held = state(slot)?;
+            for (n, key) in desc.keys.iter().enumerate() {
+                if held.held(n) {
+                    bit(&mut bits, key.code);
                 }
             }
             return Ok(answer(&bits));
@@ -383,33 +381,44 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
         // EVIOCGBIT(type): what it can report.
         0x20..=0x3f => {
             match nr - 0x20 {
-                0 => [EV_SYN, EV_KEY, EV_ABS, EV_FF]
-                    .into_iter()
-                    .for_each(|t| bit(&mut bits, t)),
-                EV_KEY => BUTTONS
-                    .iter()
-                    .map(|b| b.1)
-                    .chain([BTN_MODE])
-                    .for_each(|k| bit(&mut bits, k)),
-                EV_ABS => AXES.iter().for_each(|a| bit(&mut bits, a.0)),
-                EV_FF => bit(&mut bits, FF_RUMBLE),
+                0 => [
+                    (EV_SYN, true),
+                    (EV_KEY, !desc.keys.is_empty()),
+                    (EV_ABS, !desc.axes.is_empty()),
+                    (EV_MSC, scans),
+                    (EV_FF, desc.rumble),
+                ]
+                .into_iter()
+                .filter(|t| t.1)
+                .for_each(|t| bit(&mut bits, t.0)),
+                EV_KEY => desc.keys.iter().for_each(|k| bit(&mut bits, k.code)),
+                EV_ABS => desc.axes.iter().for_each(|a| bit(&mut bits, a.code)),
+                EV_MSC if scans => bit(&mut bits, MSC_SCAN),
+                EV_FF if desc.rumble => bit(&mut bits, FF_RUMBLE),
                 _ => {}
             }
             return Ok(answer(&bits));
         }
         // EVIOCGABS(axis): input_absinfo.
         0x40..=0x7f => {
-            let i = AXES.iter().position(|a| a.0 == nr - 0x40).ok_or(-EINVAL)?;
-            let (_, min, max, fuzz, flat) = AXES[i];
-            let value = state(slot)?.axes()[i];
+            let i = desc
+                .axes
+                .iter()
+                .position(|a| a.code == nr - 0x40)
+                .ok_or(-EINVAL)?;
+            let a = desc.axes[i];
+            let value = state(slot)?.axes.get(i).copied().unwrap_or(0);
             answer(
-                &[value, min, max, fuzz, flat, 0]
+                &[value, a.min, a.max, a.fuzz, a.flat, 0]
                     .map(i32::to_le_bytes)
                     .concat(),
             )
         }
         // EVIOCSFF: ff_effect, of which only rumble exists here.
         0x80 => {
+            if !desc.rumble {
+                return Err(-ENOSYS);
+            }
             if size < 20 {
                 return Err(-EINVAL);
             }
@@ -423,14 +432,14 @@ fn evdev(ino: u64, slot: u32, request: u64, arg: u64) -> Result<i64, i64> {
             if id < 0 {
                 id = (0..EFFECTS as i16)
                     .find(|&i| !all.contains_key(&(ino, i)))
-                    .ok_or(-crate::sys::errno::ENOSPC)?;
+                    .ok_or(-ENOSPC)?;
                 out[2..4].copy_from_slice(&id.to_le_bytes());
             }
             all.insert((ino, id), effect);
             0
         }
         // EVIOCGEFFECTS
-        0x84 => answer(&EFFECTS.to_le_bytes()),
+        0x84 => answer(&if desc.rumble { EFFECTS } else { 0 }.to_le_bytes()),
         // EVIOCSCLOCKID: the clock of the events.
         0xa0 => {
             let clock = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);

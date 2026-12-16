@@ -929,6 +929,7 @@ fn input_class(rest: &str) -> Option<Entry> {
     }
     let (name, file) = rest.split_once('/').unwrap_or((rest, ""));
     let node = *nodes.iter().find(|n| n.name() == name)?;
+    let desc = crate::input::desc(node.slot).ok()?;
     let text = match file {
         "" => return dir(&[("dev", DT_REG), ("uevent", DT_REG), ("device", DT_DIR)]),
         "device" => return dir(&[("name", DT_REG), ("id", DT_DIR)]),
@@ -946,11 +947,11 @@ fn input_class(rest: &str) -> Option<Entry> {
             node.minor(),
             node.name()
         ),
-        "device/name" => "Microsoft X-Box 360 pad".into(),
-        "device/id/bustype" => "0003".into(),
-        "device/id/vendor" => "045e".into(),
-        "device/id/product" => "028e".into(),
-        "device/id/version" => "0110".into(),
+        "device/name" => desc.name,
+        "device/id/bustype" => format!("{:04x}", desc.bus),
+        "device/id/vendor" => format!("{:04x}", desc.vendor),
+        "device/id/product" => format!("{:04x}", desc.product),
+        "device/id/version" => format!("{:04x}", desc.version),
         _ => return None,
     };
     Some(Entry::File(format!("{text}\n").into_bytes()))

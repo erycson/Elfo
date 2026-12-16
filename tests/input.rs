@@ -1,5 +1,5 @@
 //! Game controllers: `--device /dev/input` gives the container evdev and joydev devices (a made-up
-//! one, plugged by a file,, with `ELFO_GAMEPAD_TEST`).
+//! one, plugged by a file, with `ELFO_GAMEPAD_TEST`).
 
 mod common;
 
@@ -87,6 +87,29 @@ fn a_controller_is_read_and_rumbled() {
         added js0\n\
         back 1 1\n\
         st=0 1\n";
+    assert_eq!(text, expected, "{}", describe(&r));
+
+    // A joystick XInput does not know, as `hid-input` reports it.
+    std::fs::write(tmp.join("pad/mask"), "16").unwrap();
+    let compose = tmp.join("run.yml");
+    std::fs::write(
+        &compose,
+        "services:\n  app:\n    image: app.tar\n    devices: [/dev/input]\n",
+    )
+    .unwrap();
+    let r = Command::new(loader)
+        .env("ELFO_GAMEPAD_TEST", tmp.join("pad/mask"))
+        .args(["run", "-f"])
+        .arg(&compose)
+        .args(["sh", "-c", "/bin/gamepad stick"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&r.stdout).replace('\r', "");
+    let expected = "name [Elfo Stick] 1234:5678\n\
+        bits 1 0 1 1 1\n\
+        hat -1 -1 1\n\
+        abs 1023 0 1023 3 63\n\
+        js 5 18 1 32767\n";
     assert_eq!(text, expected, "{}", describe(&r));
 
     let r = run("");

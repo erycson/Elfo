@@ -110,7 +110,7 @@ elfo run --gui my-image my-program
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
 - X11：核心协议（窗口、绘图、pixmap、事件、selection）、XKEYBOARD、XInput2（支持平滑滚动）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器（镜像也可以运行自己的窗口管理器，见下文）。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
 - 游戏可以捕获鼠标：锁定或限制指针并读取相对移动（Wayland 的 `zwp_pointer_constraints_v1` 和 `zwp_relative_pointer_manager_v1`；X11 的 grab 和 XInput 2 原始移动）。切换到其他窗口（Alt+Tab）时 Windows 会释放鼠标。也支持以较低分辨率全屏显示（`wp_viewporter`、`xdg_output`）。
-- 游戏手柄：使用 `--device /dev/input` 时，Windows 通过 XInput 识别的手柄（Xbox 及兼容手柄）会以 evdev（`event0`..）和 joydev（`js0`..）设备出现在 `/dev/input` 中，每个都表现为 Xbox 360 手柄，支持震动。与 Linux 一样，容器运行期间插入或拔出的手柄会在其中出现或消失（带 inotify 事件），`/sys/class/input` 中同样如此；读取已拔出的手柄返回 `ENODEV`。不加 `--gui` 也可使用。
+- 游戏手柄：使用 `--device /dev/input` 时，Windows 的手柄会以 evdev（`event0`..）和 joydev（`js0`..）设备出现在 `/dev/input` 中。Windows 通过 XInput 识别的手柄（Xbox 及兼容手柄）表现为 Xbox 360 手柄，支持震动。其他任何摇杆或手柄通过 HID 读取，保留自己的名称、ID、按键和轴，映射方式与 Linux 的 `hid-input` 相同；DualShock 4 和 DualSense 按 `hid-playstation` 的方式映射，支持震动。与 Linux 一样，容器运行期间插入或拔出的手柄会在其中出现或消失（带 inotify 事件），`/sys/class/input` 中同样如此；读取已拔出的手柄返回 `ENODEV`。不加 `--gui` 也可使用。
 - OpenGL（最高 4.5）在 Wayland、X11（GLX）和 EGL 上可用：Mesa 在容器内用处理器绘制（Alpine 安装 `mesa-dri-gallium`，Debian 安装 `libgl1-mesa-dri`）。
 - 除非容器拥有[显卡](#显卡)，否则由处理器在共享内存中完成绘制。
 - 已用 Alpine 的 `foot` 终端、`xterm`、`xclock`、`xeyes` 和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，并用 GTK 3、GTK 4、Qt 5（`keepassxc`，经 X11）和 Qt 6（`qterminal`）程序在 Wayland 和 X11 下测试。借助 SHAPE 扩展，非矩形窗口在 Windows 上保持其形状（`xeyes` 只显示眼睛），窗口不接收指针的地方，点击会落到它下面的内容上。

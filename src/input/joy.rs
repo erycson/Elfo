@@ -2,14 +2,15 @@
 //! the maps a program may change (`JSIOC*`). The parent holds them and applies them to the
 //! events; the guest asks it for them.
 
-use super::{AXES, BTN_MODE, BUTTONS, JOY, Pad};
+use super::desc::Axis;
+use super::{Desc, JOY, State};
 use crate::sys::errno::{EFAULT, EINVAL, ENODEV, ENOTTY};
 
 const EVENT_BUTTON: u8 = 1;
 const EVENT_AXIS: u8 = 2;
 const EVENT_INIT: u8 = 0x80;
-/// Buttons in the order of their codes, as joydev numbers them.
-const CODES: usize = BUTTONS.len() + 1;
+/// The first key code of a joystick button; the codes below it (`BTN_MISC`) are numbered after.
+const BTN_JOYSTICK: u16 = 0x120;
 /// `ABS_CNT` and `KEY_MAX - BTN_MISC + 1`, the sizes of the maps.
 const AXMAP: usize = 64;
 const BTNMAP: usize = 512;
@@ -22,16 +23,6 @@ const SET_CORR: u8 = 1;
 const SET_AXMAP: u8 = 2;
 const SET_BTNMAP: u8 = 3;
 
-/// The buttons of the pad by code, with the XInput bit of each (none for the guide).
-fn button_codes() -> [(u16, u16); CODES] {
-    let mut all = [(0, BTN_MODE); CODES];
-    for (to, from) in all.iter_mut().zip(BUTTONS) {
-        *to = from;
-    }
-    all.sort_by_key(|b| b.1);
-    all
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Correction {
     coefficients: [i32; 8],
@@ -41,13 +32,16 @@ struct Correction {
 
 impl Correction {
     /// What joydev sets up from the ranges of the axis.
-    fn of((_, min, max, fuzz, flat): (u16, i32, i32, i32, i32)) -> Correction {
+    fn of(a: &Axis) -> Correction {
+        let (min, max) = (i64::from(a.min), i64::from(a.max));
+        let flat = i64::from(a.flat);
         let middle = (max + min) / 2;
         let half = (max - min) / 2 - 2 * flat;
         let gain = if half != 0 { (1 << 29) / half } else { 0 };
+        let coefficients = [middle - flat, middle + flat, gain, gain, 0, 0, 0, 0];
         Correction {
-            coefficients: [middle - flat, middle + flat, gain, gain, 0, 0, 0, 0],
-            precision: fuzz as i16,
+            coefficients: coefficients.map(|c| c as i32),
+            precision: a.fuzz as i16,
             kind: 1,
         }
     }
@@ -87,29 +81,13 @@ impl Correction {
 
 /// The state of one open joystick device, in the parent.
 pub struct Joystick {
-    correction: [Correction; AXES.len()],
+    desc: Desc,
+    /// One per axis number.
+    correction: Vec<Correction>,
     /// The `ABS_*` code of each axis number.
     axes: [u8; AXMAP],
     /// The key code of each button number.
     buttons: [u16; BTNMAP],
-}
-
-impl Default for Joystick {
-    fn default() -> Joystick {
-        let mut axes = [0; AXMAP];
-        for (to, a) in axes.iter_mut().zip(AXES) {
-            *to = a.0 as u8;
-        }
-        let mut buttons = [0; BTNMAP];
-        for (to, b) in buttons.iter_mut().zip(button_codes()) {
-            *to = b.1;
-        }
-        Joystick {
-            correction: AXES.map(Correction::of),
-            axes,
-            buttons,
-        }
-    }
 }
 
 fn event(out: &mut Vec<u8>, value: i16, kind: u8, number: usize) {
@@ -121,36 +99,58 @@ fn event(out: &mut Vec<u8>, value: i16, kind: u8, number: usize) {
 }
 
 impl Joystick {
-    /// The value of the button or axis with each number.
-    fn values(&self, pad: &Pad) -> ([i16; CODES], [i16; AXES.len()]) {
-        let codes = button_codes();
-        let buttons = std::array::from_fn(|n| {
-            let held = codes
-                .iter()
-                .any(|b| b.1 == self.buttons[n] && pad.buttons & b.0 != 0);
-            i16::from(held)
-        });
-        let values = pad.axes();
-        let axes = std::array::from_fn(|n| {
-            AXES.iter()
-                .position(|a| a.0 == u16::from(self.axes[n]))
-                .map_or(0, |i| self.correction[i].apply(values[i]))
-        });
+    /// Numbers the axes by code and the buttons as joydev does.
+    pub fn new(desc: &Desc) -> Joystick {
+        let mut axes = [0; AXMAP];
+        for (to, a) in axes.iter_mut().zip(&desc.axes) {
+            *to = a.code as u8;
+        }
+        let mut codes: Vec<u16> = desc.keys.iter().map(|k| k.code).collect();
+        codes.sort_by_key(|&c| (c < BTN_JOYSTICK, c));
+        let mut buttons = [0; BTNMAP];
+        for (to, c) in buttons.iter_mut().zip(codes) {
+            *to = c;
+        }
+        Joystick {
+            correction: desc.axes.iter().map(Correction::of).collect(),
+            desc: desc.clone(),
+            axes,
+            buttons,
+        }
+    }
+
+    /// The value of the button and of the axis with each number.
+    fn values(&self, state: &State) -> (Vec<i16>, Vec<i16>) {
+        let buttons = self.buttons[..self.desc.keys.len()]
+            .iter()
+            .map(|&code| {
+                let key = self.desc.keys.iter().position(|k| k.code == code);
+                i16::from(key.is_some_and(|k| state.held(k)))
+            })
+            .collect();
+        let axes = (0..self.desc.axes.len())
+            .map(|n| {
+                let code = u16::from(self.axes[n]);
+                let from = self.desc.axes.iter().position(|a| a.code == code);
+                from.and_then(|i| state.axes.get(i))
+                    .map_or(0, |&v| self.correction[n].apply(v))
+            })
+            .collect();
         (buttons, axes)
     }
 
-    fn events(&self, from: Option<&Pad>, to: &Pad) -> Vec<u8> {
+    fn events(&self, from: Option<&State>, to: &State) -> Vec<u8> {
         let init = if from.is_none() { EVENT_INIT } else { 0 };
         let before = from.map(|p| self.values(p));
         let (buttons, axes) = self.values(to);
         let mut out = Vec::new();
         for (n, &v) in buttons.iter().enumerate() {
-            if before.is_none_or(|b| b.0[n] != v) {
+            if before.as_ref().is_none_or(|b| b.0[n] != v) {
                 event(&mut out, v, EVENT_BUTTON | init, n);
             }
         }
         for (n, &v) in axes.iter().enumerate() {
-            if before.is_none_or(|b| b.1[n] != v) {
+            if before.as_ref().is_none_or(|b| b.1[n] != v) {
                 event(&mut out, v, EVENT_AXIS | init, n);
             }
         }
@@ -158,11 +158,11 @@ impl Joystick {
     }
 
     /// The events a device begins with.
-    pub fn initial(&self, pad: &Pad) -> Vec<u8> {
-        self.events(None, pad)
+    pub fn initial(&self, state: &State) -> Vec<u8> {
+        self.events(None, state)
     }
 
-    pub fn changes(&self, from: &Pad, to: &Pad) -> Vec<u8> {
+    pub fn changes(&self, from: &State, to: &State) -> Vec<u8> {
         self.events(Some(from), to)
     }
 
@@ -221,17 +221,18 @@ pub fn ioctl(ino: u64, request: u64, arg: u64) -> Result<i64, i64> {
         let n = bytes.len().min(out.len());
         out[..n].copy_from_slice(&bytes[..n]);
     };
-    let corrections = AXES.len() * CORR;
+    let desc = super::desc(super::Node::of_ino(ino).ok_or(-ENOTTY)?.slot)?;
+    let corrections = desc.axes.len() * CORR;
     match nr {
         // JSIOCGVERSION
         0x01 => answer(out, &0x0002_0100u32.to_le_bytes()),
         // JSIOCGAXES, JSIOCGBUTTONS
-        0x11 => answer(out, &[AXES.len() as u8]),
-        0x12 => answer(out, &[CODES as u8]),
+        0x11 => answer(out, &[desc.axes.len() as u8]),
+        0x12 => answer(out, &[desc.keys.len() as u8]),
         // JSIOCGNAME
         0x13 => {
-            let name = b"Microsoft X-Box 360 pad\0";
-            answer(out, name);
+            let name = format!("{}\0", desc.name);
+            answer(out, name.as_bytes());
             return Ok(name.len().min(size) as i64);
         }
         // JSIOCSCORR: the size of the request is that of one correction.
@@ -268,13 +269,14 @@ mod tests {
 
     #[test]
     fn values_are_corrected_as_joydev_does() {
-        let joy = Joystick::default();
-        let pad = Pad {
+        let desc = Desc::xbox();
+        let joy = Joystick::new(&desc);
+        let pad = super::super::Pad {
             buttons: 0x1000,
             triggers: [0, 255],
             sticks: [1000, -32768, 0, 0],
         };
-        let (buttons, axes) = joy.values(&pad);
+        let (buttons, axes) = joy.values(&desc.xbox_state(&pad));
         assert_eq!(buttons[0], 1);
         // Stick: past the flat part; triggers: from end to end; down is positive.
         assert_eq!(axes[0], 878);
