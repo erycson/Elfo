@@ -138,12 +138,22 @@ fn context(name: &str) -> PathBuf {
     std::fs::create_dir_all(ctx.join("sub")).expect("create");
     std::fs::write(ctx.join("a.txt"), "alpha\n").expect("write");
     std::fs::write(ctx.join("sub/b.txt"), "beta\n").expect("write");
+    std::fs::create_dir_all(ctx.join("tree/in/deep")).expect("create");
+    std::fs::write(ctx.join("tree/in/deep/c.txt"), "gamma\n").expect("write");
+    std::fs::write(ctx.join("tree/in/d.log"), "delta\n").expect("write");
+    std::fs::write(ctx.join("tree/e.txt"), "epsilon\n").expect("write");
     std::fs::write(
         ctx.join("Dockerfile"),
         "FROM alpine:3.20 AS build\nRUN adduser -D worker\nWORKDIR /w\n\
          COPY --chown=worker:worker *.txt ./c/\nCOPY sub ./sub\n\
-         RUN cat c/a.txt sub/b.txt > out && head -c 16 /dev/urandom | od -x >> out\n\
-         FROM alpine:3.20\nCOPY --from=build /w /w\nRUN cat /w/out > /final\n",
+         COPY --exclude=**/*.log tree ./some\n\
+         COPY --exclude=in tree ./less\n\
+         COPY --parents tree/in/deep/c.txt ./full/\n\
+         COPY --parents tree/./in/*.log ./pivot/\n\
+         COPY --parents --exclude=**/*.log tree ./kept/\n\
+         RUN cat c/a.txt sub/b.txt > out && find some less full pivot kept | sort >> out && head -c 16 /dev/urandom | od -x >> out\n\
+         FROM alpine:3.20\nCOPY --from=build /w /w\nCOPY --from=build --parents /w/./s*/*.txt /picked/\n\
+         RUN cat /w/out > /final && find /picked | sort >> /final\n",
     )
     .expect("write");
     ctx

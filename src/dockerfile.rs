@@ -7,6 +7,7 @@ pub mod gateway;
 pub mod lint;
 mod llb;
 mod mounts;
+pub(crate) mod patterns;
 
 use crate::files::{S_IFDIR, S_IFMT, S_IFREG};
 use crate::image::{self, Config, Node};

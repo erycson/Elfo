@@ -3,6 +3,7 @@
 //! (`cache/contenthash`). What cannot be derived exactly has no key: a miss, never a guess.
 
 use crate::api::proto::{self, Value};
+use crate::dockerfile::patterns::{Matched, Patterns};
 use crate::files::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::image::Node;
 use crate::sha256;
@@ -331,8 +332,16 @@ pub struct Selector {
     pub path: String,
     pub follow: bool,
     pub wildcard: bool,
-    /// Has include or exclude patterns, which are not derived here.
-    pub filtered: bool,
+    /// `--parents` and `--exclude`: which of the files below the path are read.
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl Selector {
+    /// Picks entries, by wildcard or patterns, instead of reading the whole path.
+    fn reads_some(&self) -> bool {
+        self.wildcard || !self.include.is_empty() || !self.exclude.is_empty()
+    }
 }
 
 /// One input of an operation as its key sees it.
@@ -407,7 +416,8 @@ pub fn exec(exec: &[u8], of: Option<&[u8]>, inputs: usize) -> Option<CacheMap> {
                     path: "/".into(),
                     follow: false,
                     wildcard: false,
-                    filtered: false,
+                    include: Vec::new(),
+                    exclude: Vec::new(),
                 }]
             } else {
                 paths
@@ -416,7 +426,8 @@ pub fn exec(exec: &[u8], of: Option<&[u8]>, inputs: usize) -> Option<CacheMap> {
                         path,
                         follow: true,
                         wildcard: false,
-                        filtered: false,
+                        include: Vec::new(),
+                        exclude: Vec::new(),
                     })
                     .collect()
             };
@@ -529,7 +540,8 @@ pub fn file(file: &[u8], inputs: usize) -> Option<CacheMap> {
                         path: path.into(),
                         follow: true,
                         wildcard: false,
-                        filtered: false,
+                        include: Vec::new(),
+                        exclude: Vec::new(),
                     });
                 }
             }
@@ -540,12 +552,16 @@ pub fn file(file: &[u8], inputs: usize) -> Option<CacheMap> {
             && at < inputs
         {
             let source = proto::string(data, 1);
+            let patterns = |field| {
+                proto::all(data, field)
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .collect()
+            };
             selectors.entry(at).or_default().push(Selector {
                 follow: proto::uint(data, 5) != 0,
                 wildcard: proto::uint(data, 9) != 0 && source.contains(['*', '?', '[']),
-                filtered: [12, 13, 16]
-                    .iter()
-                    .any(|&f| proto::all(data, f).next().is_some()),
+                include: patterns(12),
+                exclude: patterns(13),
                 path: source.clone(),
             });
             // The action is digested with the last name of its source alone.
@@ -597,18 +613,19 @@ pub fn file(file: &[u8], inputs: usize) -> Option<CacheMap> {
         let of = |follow: bool| {
             let plain: Vec<String> = found
                 .iter()
-                .filter(|s| !s.wildcard && !s.filtered && s.follow == follow)
+                .filter(|s| !s.reads_some() && s.follow == follow)
                 .map(|s| s.path.clone())
                 .collect();
             dedupe(&plain).into_iter().map(move |path| Selector {
                 path,
                 follow,
                 wildcard: false,
-                filtered: false,
+                include: Vec::new(),
+                exclude: Vec::new(),
             })
         };
         let mut kept: Vec<Selector> = of(false).chain(of(true)).collect();
-        found.retain(|s| s.wildcard || s.filtered);
+        found.retain(Selector::reads_some);
         kept.append(&mut found);
         kept.sort_by(|a, b| a.path.cmp(&b.path));
         dep.content = Some(kept);
@@ -735,59 +752,139 @@ fn matches(pattern: &str, path: &str) -> bool {
             .all(|(p, s)| crate::dockerfile::glob_match_text(p, s))
 }
 
-/// `Checksum` of a wildcard source: the headers and files of what matches, by name.
-fn wildcard(nodes: &Nodes, pattern: &str, follow: bool) -> Option<String> {
-    if pattern.contains(['[', '\\']) || pattern.contains("**") {
+/// A folder whose entries are being walked.
+struct Above {
+    path: String,
+    included: Option<Matched>,
+    excluded: Option<Matched>,
+    /// Its header, until an entry below it (or itself) is taken.
+    header: Option<String>,
+}
+
+/// `Checksum` of a source with a wildcard or patterns: the headers and files of what is
+/// selected, by name (`includedPaths` of `cache/contenthash`).
+fn selected(nodes: &Nodes, s: &Selector) -> Option<String> {
+    let pattern = clean(&s.path);
+    if s.wildcard && (pattern.contains(['[', '\\']) || pattern.contains("**")) {
         return None;
     }
-    let pattern = clean(pattern);
-    let fixed: Vec<&str> = pattern
-        .split('/')
-        .take_while(|p| !p.contains(['*', '?']))
-        .collect();
-    let prefix = fixed.join("/");
-    // A link in the fixed part would change the names matched: not derived here.
-    if !prefix.is_empty() && resolve(nodes, &prefix, true) != clean(&prefix) {
+    let include = Patterns::new(&s.include);
+    let exclude = Patterns::new(&s.exclude);
+    let prefix = if s.wildcard {
+        let fixed: Vec<&str> = pattern
+            .split('/')
+            .take_while(|p| !p.contains(['*', '?']))
+            .collect();
+        fixed.join("/")
+    } else if pattern == "/" {
+        String::new()
+    } else {
+        pattern.clone()
+    };
+    // Where the walk really starts, with the links on the way followed.
+    let from = if prefix.is_empty() {
+        String::new()
+    } else {
+        resolve(nodes, &prefix, false)
+    };
+    // A link in the fixed part of a wildcard would change the names matched.
+    if s.wildcard && !prefix.is_empty() && from != clean(&prefix) {
         return None;
     }
     // In the order of the keys of BuildKit, where "/" sorts before every other byte.
+    let below = format!("{from}/");
     let mut all: Vec<(String, &Node)> = nodes
         .iter()
-        .filter(|(p, _)| *p != "/")
-        .map(|(p, n)| (p.replace('/', "\0"), n))
+        .filter(|(p, _)| {
+            *p != "/" && (p.starts_with(&below) || !s.wildcard && !from.is_empty() && **p == from)
+        })
+        // BuildKit starts after the record of the path: of a file, nothing is left.
+        .filter(|(p, n)| **p != from || n.mode & S_IFMT == S_IFDIR)
+        .map(|(p, n)| {
+            (
+                format!("{prefix}{}", &p[from.len()..]).replace('/', "\0"),
+                n,
+            )
+        })
         .collect();
     all.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut included: Vec<(String, String, bool)> = Vec::new();
+    // The root itself is never listed.
+    let entries = all.iter().map(|(key, n)| (key.replace('\0', "/"), *n));
+    let mut folders: Vec<Above> = Vec::new();
+    let mut taken: Vec<(String, String)> = Vec::new();
     let mut under: Option<String> = None;
-    for (key, node) in all {
-        let path = key.replace('\0', "/");
-        let below = under.as_ref().is_some_and(|u| path.starts_with(u.as_str()));
-        if !below {
-            if !matches(&pattern, &path) {
-                continue;
+    for (path, node) in entries {
+        while folders
+            .last()
+            .is_some_and(|f| !path.starts_with(&format!("{}/", f.path)))
+        {
+            folders.pop();
+        }
+        let is_folder = node.mode & S_IFMT == S_IFDIR;
+        let candidate = if s.wildcard {
+            let inside = under.as_ref().is_some_and(|u| path.starts_with(u.as_str()));
+            if !inside {
+                if !matches(&pattern, &path) {
+                    continue;
+                }
+                under = Some(format!("{path}/"));
             }
-            under = Some(format!("{path}/"));
+            let top = under.as_deref().unwrap_or_default();
+            path.get(top.len()..).unwrap_or_default().to_string()
+        } else {
+            path.get(prefix.len() + 1..).unwrap_or_default().to_string()
+        };
+        let parent = folders.last();
+        let mut included = None;
+        let mut excluded = None;
+        let mut wanted = true;
+        if !include.is_empty() {
+            let (hit, each) = include.matches(&candidate, parent.and_then(|f| f.included.as_ref()));
+            included = Some(each);
+            wanted = hit;
+        }
+        if wanted && !exclude.is_empty() {
+            let (hit, each) = exclude.matches(&candidate, parent.and_then(|f| f.excluded.as_ref()));
+            excluded = Some(each);
+            wanted = !hit;
+        }
+        if !wanted && !is_folder {
+            continue;
         }
         let link = node.mode & S_IFMT == S_IFLNK;
-        let of = if link && follow && !below {
-            path_digest(nodes, &path, follow)?
+        let of = if link && s.follow && parent.is_none() {
+            path_digest(nodes, &path, true)?
         } else {
             entry(Some(node))?
         };
-        included.push((path, of, node.mode & S_IFMT == S_IFDIR));
+        if wanted {
+            for f in &mut folders {
+                if let Some(header) = f.header.take() {
+                    taken.push((f.path.clone(), header));
+                }
+            }
+            taken.push((path.clone(), of.clone()));
+        }
+        if is_folder {
+            folders.push(Above {
+                path,
+                included,
+                excluded,
+                header: (!wanted).then_some(of),
+            });
+        }
     }
-    if included.is_empty() {
+    if taken.is_empty() {
         return Some(digest(b""));
     }
     let last = |p: &str| p.rsplit('/').next().unwrap_or_default().to_string();
-    if let [(path, of, is_folder)] = &included[..]
+    if let [(path, of)] = &taken[..]
         && last(path) == last(&pattern)
-        && !is_folder
     {
         return Some(of.clone());
     }
     let mut all = String::new();
-    for (path, of, _) in included {
+    for (path, of) in taken {
         let rest = path.strip_prefix(&prefix).unwrap_or(&path);
         if rest.is_empty() {
             all.push('\0');
@@ -804,11 +901,11 @@ fn wildcard(nodes: &Nodes, pattern: &str, follow: bool) -> Option<String> {
 pub fn content(nodes: &Nodes, selectors: &[Selector], context: bool) -> Option<String> {
     let mut all = Vec::new();
     for s in selectors {
-        if s.filtered || (!context && clean(&s.path) == "/") {
+        if !context && !s.reads_some() && clean(&s.path) == "/" {
             return None;
         }
-        all.push(if s.wildcard {
-            wildcard(nodes, &s.path, s.follow)?
+        all.push(if s.reads_some() {
+            selected(nodes, s)?
         } else {
             path_digest(nodes, &s.path, s.follow)?
         });
@@ -845,7 +942,8 @@ mod tests {
                 path: path.into(),
                 follow: true,
                 wildcard: false,
-                filtered: false,
+                include: Vec::new(),
+                exclude: Vec::new(),
             };
             root_key(&content(&nodes, &[s], true).expect("content"), -1)
         };

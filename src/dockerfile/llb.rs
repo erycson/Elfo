@@ -1,6 +1,7 @@
 //! LLB, the graph of operations of BuildKit (`pb.Definition`): sources, commands, file
 //! actions, merges and diffs, each solved to a tree of files and the layers that make it.
 
+use super::patterns::Patterns;
 use super::{
     Ignore, Nodes, Request, Stage, dirs_until, host_copy, layout_image, load_image, mounts,
     normalize, parent, put,
@@ -1366,21 +1367,7 @@ impl Copy {
 
     /// Whether the entry `name` of a copied folder is wanted.
     fn wants(&self, name: &str) -> bool {
-        let matches = |patterns: &[String]| {
-            let mut at = name;
-            loop {
-                if patterns
-                    .iter()
-                    .any(|p| super::glob_match_text(p.trim_matches('/'), at))
-                {
-                    return true;
-                }
-                match at.rfind('/') {
-                    Some(i) => at = &at[..i],
-                    None => return false,
-                }
-            }
-        };
+        let matches = |patterns: &[String]| Patterns::new(patterns).matches(name, None).0;
         (self.include.is_empty() || matches(&self.include)) && !matches(&self.exclude)
     }
 
