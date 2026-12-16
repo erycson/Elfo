@@ -35,6 +35,16 @@ impl Health {
         }
     }
 
+    /// The `Test` list of the image config and of inspect: a shell command is `CMD-SHELL`.
+    pub fn listed(&self) -> Vec<String> {
+        match self.test.as_slice() {
+            [sh, c, text] if sh == "/bin/sh" && c == "-c" => {
+                vec!["CMD-SHELL".to_string(), text.clone()]
+            }
+            test => [&["CMD".to_string()], test].concat(),
+        }
+    }
+
     /// `["CMD", ...]`, `["CMD-SHELL", "text"]` or text (shell). `None` for `NONE`.
     pub fn test_of(list: &[String]) -> Result<Option<Vec<String>>, String> {
         match list.first().map(String::as_str) {

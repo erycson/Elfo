@@ -1,6 +1,7 @@
 //! Frontends named by `# syntax=` (or `BUILDKIT_SYNTAX`): the image runs as a container and
 //! calls the gateway API of BuildKit (`moby.buildkit.v1.frontend.LLBBridge`) on its standard
-//! input and output. It asks for what is to be built in LLB, which is solved here.
+//! input and output. It asks for what is to be built in LLB, which is solved here. The
+//! Dockerfile frontend of Docker (`docker/dockerfile`) is one of them.
 
 use super::exec::Containers;
 use super::llb::{Out, Solver};
@@ -18,25 +19,14 @@ use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 
 /// The frontend the Dockerfile (or `--build-arg BUILDKIT_SYNTAX`) asks for, with its arguments:
-/// `None` when it is the Dockerfile frontend of Docker itself, which is built in.
+/// as in BuildKit, a named one is pulled and run, the Dockerfile frontend of Docker included.
 pub fn frontend_of(text: &str, args: &[(String, String)]) -> Option<String> {
     let given = args
         .iter()
         .find(|(k, _)| k == "BUILDKIT_SYNTAX")
         .map(|(_, v)| v.clone());
     let line = given.or_else(|| directive(text))?;
-    let image = line.split_whitespace().next()?;
-    let repository = image.split('@').next().unwrap_or(image);
-    let repository = match repository.rsplit_once(':') {
-        Some((r, tag)) if !tag.contains('/') => r,
-        _ => repository,
-    };
-    let repository = repository.strip_prefix("docker.io/").unwrap_or(repository);
-    let own = matches!(
-        repository,
-        "docker/dockerfile" | "docker/dockerfile-upstream"
-    );
-    (!own).then_some(line)
+    (!line.trim().is_empty()).then_some(line)
 }
 
 /// `# syntax=…`, in the directives at the top of the file.
@@ -209,11 +199,15 @@ impl Bridge<'_, '_> {
 
     fn config(&mut self, name: &str) -> Result<(String, Vec<u8>), String> {
         load_image(name, self.p.pull)?;
-        let file = crate::store::find_image(name).ok_or("the pulled image vanished")?;
+        let file = super::stored(name).ok_or("the pulled image vanished")?;
         let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let (config, _) = image::blobs(&bytes)?;
-        let id = image::read_bytes(&bytes)?.id;
-        Ok((format!("sha256:{id}"), config))
+        // The registry's digest of a pulled image; a built one is known by its id.
+        let digest = match crate::images::repo_digest(name) {
+            Some(digest) => digest,
+            None => format!("sha256:{}", image::read_bytes(&bytes)?.id),
+        };
+        Ok((digest, config))
     }
 
     fn reference(&self, id: &str) -> Result<Out, String> {
@@ -447,9 +441,23 @@ fn serve(p: &Request, line: &str, call: Option<&str>) -> Result<Returned, String
         .env_remove("ELFO_DUMP")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("frontend {source}: {e}"))?;
+    // What it logs is not the client's to see (in BuildKit it goes to the daemon's log): its end
+    // is kept for a frontend that dies without saying why.
+    let mut errors = child.stderr.take().expect("piped");
+    let log = std::thread::spawn(move || {
+        let mut tail = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n @ 1..) = errors.read(&mut chunk) {
+            tail.extend_from_slice(&chunk[..n]);
+            if tail.len() > 8192 {
+                tail.drain(..tail.len() - 4096);
+            }
+        }
+        String::from_utf8_lossy(&tail).trim().to_string()
+    });
     let stream: Stream = Arc::new(Pipes {
         from: Mutex::new(child.stdout.take().expect("piped")),
         to: Mutex::new(child.stdin.take()),
@@ -520,7 +528,8 @@ fn serve(p: &Request, line: &str, call: Option<&str>) -> Result<Returned, String
     match bridge.returned.take() {
         Some(result) => result,
         None => Err(format!(
-            "frontend {source} ended without a result: {status}"
+            "frontend {source} ended without a result: {status}\n{}",
+            log.join().unwrap_or_default()
         )),
     }
 }
@@ -559,6 +568,12 @@ pub fn build(p: &Request, line: &str, name: Option<&str>) -> Result<Vec<u8>, Str
         }
         None => image::Config::default(),
     };
+    // A frontend leaves the time to the builder: the last one its history knows keeps a build
+    // made from the cache the same image.
+    if config.created.is_empty() {
+        let known = config.history.iter().rev().find(|h| !h.created.is_empty());
+        config.created = known.map(|h| h.created.clone()).unwrap_or_default();
+    }
     for (k, v) in &p.labels {
         config.labels.retain(|(c, _)| c != k);
         config.labels.push((k.clone(), v.clone()));
@@ -584,20 +599,37 @@ pub fn build(p: &Request, line: &str, name: Option<&str>) -> Result<Vec<u8>, Str
     Ok(image::pack_layers(&layers, &config, name))
 }
 
-/// `--call` answered by the frontend: the text it gives.
-pub fn call(p: &Request, line: &str, request: &str) -> Result<String, String> {
+/// `--call` of a custom frontend: what `docker build` prints of its answer, and the exit status.
+pub fn call(p: &Request, line: &str, request: &str) -> Result<(String, u8), String> {
     let request = match request {
         "check" => "lint",
-        "outline" => "subrequests.outline",
-        "targets" => "subrequests.targets",
         other => other,
     };
     let returned = serve(p, line, Some(request))?;
-    let text = returned
-        .metadata
-        .get("result.txt")
+    let meta = |key: &str| returned.metadata.get(key);
+    let mut text = meta("result.txt")
+        .map(|t| String::from_utf8_lossy(t).into_owned())
         .ok_or("the frontend does not answer this request")?;
-    Ok(String::from_utf8_lossy(text).into_owned())
+    let mut status = meta("result.statuscode")
+        .and_then(|s| String::from_utf8_lossy(s).trim().parse().ok())
+        .unwrap_or(0);
+    if request == "lint" {
+        // The count and the status are the client's, from the list of warnings.
+        let json: serde_json::Value = meta("result.json")
+            .and_then(|j| serde_json::from_slice(j).ok())
+            .unwrap_or_default();
+        let found = json["warnings"].as_array().map_or(0, Vec::len);
+        let count = match found {
+            0 => "Check complete, no warnings found.\n".to_string(),
+            1 => "Check complete, 1 warning has been found!\n".to_string(),
+            n => format!("Check complete, {n} warnings have been found!\n"),
+        };
+        text.insert_str(0, &count);
+        if found > 0 || !json["buildError"].is_null() {
+            status = 1;
+        }
+    }
+    Ok((text, status))
 }
 
 /// The environment variable naming the pipe that gives secrets and agents on demand: a frontend
@@ -625,18 +657,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_other_frontends_are_run() {
+    fn the_syntax_line_names_the_frontend() {
         let none: [(String, String); 0] = [];
         assert_eq!(
-            frontend_of("# syntax=docker/dockerfile:1.4\nFROM a", &none),
-            None
-        );
-        assert_eq!(
-            frontend_of(
-                "# syntax=docker.io/docker/dockerfile-upstream:master\n",
-                &none
-            ),
-            None
+            frontend_of("# syntax=docker/dockerfile:1\nFROM a", &none).as_deref(),
+            Some("docker/dockerfile:1")
         );
         assert_eq!(
             frontend_of("#escape=`\n# syntax = tool/front:v2 --x\nFROM a", &none).as_deref(),

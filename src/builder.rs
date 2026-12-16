@@ -865,8 +865,9 @@ fn run(a: &[String]) -> Result<u8, String> {
             quiet: o.quiet,
         };
         if let (Some(wanted), Some(line)) = (call, &frontend) {
-            print!("{}", dockerfile::gateway::call(&request, line, wanted)?);
-            return Ok(0);
+            let (text, status) = dockerfile::gateway::call(&request, line, wanted)?;
+            print!("{text}");
+            return Ok(status);
         }
         let mut tar = dockerfile::build(&request, main_name.as_deref())?;
         // The checks `docker build` runs along the way; `error=true` makes them the end of it.

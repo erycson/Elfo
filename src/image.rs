@@ -221,7 +221,7 @@ pub fn pack_layers(layers: &[&[u8]], cfg: &Config, name: Option<&str>) -> Vec<u8
     if let Some(s) = &cfg.health {
         extra.push_str(&format!(
             ",\"Healthcheck\":{{\"Test\":{},\"Interval\":{},\"Timeout\":{},\"StartPeriod\":{},\"StartInterval\":{},\"Retries\":{}}}",
-            json::texts_list(&[vec!["CMD".to_string()], s.test.clone()].concat()),
+            json::texts_list(&s.listed()),
             s.interval.as_nanos(),
             s.time.as_nanos(),
             s.start.as_nanos(),

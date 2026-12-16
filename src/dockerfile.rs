@@ -847,6 +847,22 @@ struct Base {
 }
 
 /// A base image: its files, configuration, layers and id.
+/// The stored image `name` stands for: also `name@digest` for one kept without the digest, when
+/// it is the image of that digest (a frontend pins what it has resolved).
+fn stored(name: &str) -> Option<std::path::PathBuf> {
+    store::find_image(name).or_else(|| {
+        let (tagged, digest) = name.split_once('@')?;
+        let file = store::find_image(tagged)?;
+        let id = || {
+            let bytes = std::fs::read(&file).ok()?;
+            Some(format!("sha256:{}", image::read_bytes(&bytes).ok()?.id))
+        };
+        let same = crate::images::repo_digest(tagged).as_deref() == Some(digest)
+            || id().as_deref() == Some(digest);
+        same.then_some(file)
+    })
+}
+
 fn load_image(name: &str, pull: bool) -> Result<Base, String> {
     if name == "scratch" {
         return Ok(Base {
@@ -861,17 +877,17 @@ fn load_image(name: &str, pull: bool) -> Result<Base, String> {
         eprintln!("[loader] {name}: pulling");
         // A failed pull is not fatal when the image is stored.
         if let Err(e) = crate::registry::pull(name, crate::registry::Show::Nothing)
-            && store::find_image(name).is_none()
+            && stored(name).is_none()
         {
             return Err(e);
         }
     }
-    let path = match store::find_image(name) {
+    let path = match stored(name) {
         Some(p) => p,
         None => {
             eprintln!("[loader] {name} is not in the store: pulling");
             crate::registry::pull(name, crate::registry::Show::Nothing)?;
-            store::find_image(name).ok_or("the pulled image vanished from the store")?
+            stored(name).ok_or("the pulled image vanished from the store")?
         }
     };
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;

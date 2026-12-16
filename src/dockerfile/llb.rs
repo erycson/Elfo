@@ -193,6 +193,8 @@ pub struct Solver<'a, 'b> {
     ops: HashMap<String, Vec<u8>>,
     /// Operations whose cache is not to be used.
     uncached: HashMap<String, bool>,
+    /// The names a frontend gave the operations (`llb.customname`): what the progress shows.
+    names: HashMap<String, String>,
     solved: HashMap<String, Vec<Out>>,
 }
 
@@ -203,6 +205,7 @@ impl<'a, 'b> Solver<'a, 'b> {
             dockerfile: dockerfile.to_path_buf(),
             ops: HashMap::new(),
             uncached: HashMap::new(),
+            names: HashMap::new(),
             solved: HashMap::new(),
         }
     }
@@ -216,8 +219,15 @@ impl<'a, 'b> Solver<'a, 'b> {
             last = Some(digest);
         }
         for entry in proto::all(definition, 2) {
-            if proto::uint(proto::bytes(entry, 2), 1) != 0 {
+            let meta = proto::bytes(entry, 2);
+            if proto::uint(meta, 1) != 0 {
                 self.uncached.insert(proto::string(entry, 1), true);
+            }
+            if let Some((_, name)) = proto::map(meta, 2)
+                .into_iter()
+                .find(|(k, _)| k == "llb.customname")
+            {
+                self.names.insert(proto::string(entry, 1), name);
             }
         }
         let Some(last) = last else {
@@ -252,13 +262,22 @@ impl<'a, 'b> Solver<'a, 'b> {
             inputs.push(self.output(&proto::string(input, 1), signed(input, 2))?);
         }
         if let Some(exec) = message(op, 2) {
-            return self.exec(digest, exec, &inputs);
+            return self
+                .exec(digest, exec, &inputs)
+                .inspect(|_| crate::progress::done(None))
+                .inspect_err(|e| crate::progress::done(Some(e)));
         }
         if let Some(source) = message(op, 3) {
             return Ok(vec![self.source(source)?]);
         }
         if let Some(file) = message(op, 4) {
-            return self.file(digest, file, &inputs);
+            if let Some(name) = self.names.get(digest) {
+                crate::progress::start(name);
+            }
+            return self
+                .file(file, &inputs)
+                .inspect(|_| crate::progress::done(None))
+                .inspect_err(|e| crate::progress::done(Some(e)));
         }
         if let Some(build) = message(op, 5) {
             return Ok(vec![self.nested(build, &inputs)?]);
@@ -589,12 +608,17 @@ impl<'a, 'b> Solver<'a, 'b> {
             .filter_map(|m| {
                 let readonly = proto::uint(m, 5) != 0;
                 let at = usize::try_from(signed(m, 4)).ok()?;
-                (!readonly || proto::string(m, 3) == "/").then_some((at, *m))
+                // Only a bind mount has an output: the others leave the field at 0.
+                let bind = proto::uint(m, 6) == 0;
+                (bind && (!readonly || proto::string(m, 3) == "/")).then_some((at, *m))
             })
             .collect();
         let count = outputs.iter().map(|(i, _)| i + 1).max().unwrap_or(0);
         let keys: Vec<&str> = inputs.iter().map(|i| i.key.as_str()).collect();
-        let key = crate::build_cache::key(&[digest, &keys.join(" ")]);
+        // Of the command and of what its inputs hold, not of the operation's digest: that one
+        // has the session of the client in it, a new one each time.
+        let command = crate::sha256::hex(exec);
+        let key = crate::build_cache::key(&[&command, &keys.join(" ")]);
         let entry = |i: usize| crate::build_cache::key(&[&key, &i.to_string()]);
         let cached: Option<Vec<Vec<u8>>> = (!self.p.cache.off
             && !self.uncached.contains_key(digest))
@@ -613,13 +637,18 @@ impl<'a, 'b> Solver<'a, 'b> {
             let from = input(m);
             subtree(&from.nodes, &proto::string(m, 2))
         };
+        let name = || {
+            let custom = self.names.get(digest).cloned();
+            custom.unwrap_or_else(|| args.join(" "))
+        };
         let layers = match cached {
             Some(layers) => {
+                crate::progress::start(&name());
                 crate::progress::cached();
                 layers
             }
             None => {
-                crate::progress::start(&args.join(" "));
+                crate::progress::start(&name());
                 let forward = &mounted.forward;
                 let codes = integers(meta, 12);
                 super::run(&mut stage, args.clone(), &flags, &run_env, forward, &codes)?;
@@ -775,7 +804,7 @@ impl<'a, 'b> Solver<'a, 'b> {
 
     // ---- file actions ----
 
-    fn file(&mut self, digest: &str, file: &[u8], inputs: &[Out]) -> Result<Vec<Out>, String> {
+    fn file(&mut self, file: &[u8], inputs: &[Out]) -> Result<Vec<Out>, String> {
         let actions = messages(file, 2);
         // Indices past the inputs name the results of earlier actions.
         let mut made: Vec<Out> = inputs.to_vec();
@@ -793,7 +822,8 @@ impl<'a, 'b> Solver<'a, 'b> {
             let other = pick(signed(action, 2))?;
             let mut nodes = (*base.nodes).clone();
             apply(action, &mut nodes, &other.nodes)?;
-            let key = crate::build_cache::key(&[digest, &n.to_string(), &base.key, &other.key]);
+            let done = crate::sha256::hex(action);
+            let key = crate::build_cache::key(&[&done, &n.to_string(), &base.key, &other.key]);
             let out = base.changed(nodes, key);
             if let Ok(i) = usize::try_from(signed(action, 3)) {
                 results.push((i, out.clone()));

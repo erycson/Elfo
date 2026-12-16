@@ -79,3 +79,99 @@ fn a_syntax_frontend_builds_the_image() {
         let _ = std::fs::remove_dir_all(p);
     }
 }
+
+/// Docker's own frontend, the most common syntax line. Skipped unless the image was saved by
+/// `fixtures/frontend/fetch.ps1` (it comes from Docker Hub).
+#[test]
+fn the_dockerfile_frontend_of_docker_builds_the_image() {
+    let (busybox, saved) = (
+        fixture("alpine/busybox"),
+        fixture("frontend/dockerfile.tar"),
+    );
+    if !busybox.is_file() || !saved.is_file() {
+        return;
+    }
+    let home = folder("home-dockerfile");
+    let (base, app) = (folder("df-base"), folder("df-app"));
+    let load = elfo(&home, &["load", "-i", &saved.to_string_lossy()]);
+    assert!(load.status.success(), "{}", describe(&load));
+    std::fs::copy(busybox, base.join("busybox")).expect("copy");
+    std::fs::write(
+        base.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\n",
+    )
+    .expect("write");
+    let o = elfo(&home, &["build", "-q", "-t", "bb", &base.to_string_lossy()]);
+    assert!(o.status.success(), "{}", describe(&o));
+    std::fs::create_dir(app.join("sub")).expect("folder");
+    std::fs::write(app.join("sub/f.txt"), "bound\n").expect("write");
+    std::fs::write(app.join("token"), "s3cret\n").expect("write");
+    std::fs::write(
+        app.join("Dockerfile"),
+        r#"# syntax=docker/dockerfile:1
+FROM bb
+ARG NAME
+WORKDIR /w
+RUN ["/bin/busybox","sh","-c","echo hello $NAME > hello"]
+RUN --mount=type=secret,id=tok ["/bin/busybox","sh","-c","/bin/busybox cat /run/secrets/tok > tok"]
+RUN --mount=type=cache,target=/c ["/bin/busybox","sh","-c","echo cached > /c/x"]
+RUN --mount=type=bind,source=sub,target=/b ["/bin/busybox","sh","-c","/bin/busybox cat /b/f.txt > bound"]
+SHELL ["/bin/busybox","sh","-c"]
+COPY --chmod=600 <<EOT inline
+inline text
+EOT
+HEALTHCHECK CMD true
+CMD /bin/busybox cat hello tok bound inline
+"#,
+    )
+    .expect("write");
+    let secret = format!("id=tok,src={}", app.join("token").display());
+    let build = |extra: &[&str]| {
+        let mut args = vec!["build", "-t", "made", "--secret", &secret];
+        args.extend_from_slice(&["--build-arg", "NAME=elfo"]);
+        args.extend_from_slice(extra);
+        let context = app.to_string_lossy();
+        args.push(&context);
+        elfo(&home, &args)
+    };
+    // Made from the cache, the same build is the same image.
+    let id = || {
+        let o = build(&["-q"]);
+        assert!(o.status.success(), "{}", describe(&o));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    assert_eq!(id(), id());
+    for extra in [&[][..], &["--no-cache"]] {
+        let o = build(extra);
+        assert!(o.status.success(), "{}", describe(&o));
+        let o = elfo(&home, &["run", "--rm", "made"]);
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "hello elfo\ns3cret\nbound\ninline text\n",
+            "{}",
+            describe(&o)
+        );
+    }
+    let o = elfo(&home, &["inspect", "made"]);
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("CMD-SHELL"),
+        "{}",
+        describe(&o)
+    );
+    let o = build(&["--call=targets"]);
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("(default)"),
+        "{}",
+        describe(&o)
+    );
+    let o = build(&["--call=check"]);
+    assert!(o.status.success(), "{}", describe(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).starts_with("Check complete, no warnings found."),
+        "{}",
+        describe(&o)
+    );
+    for folder in [home, base, app] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}

@@ -849,11 +849,8 @@ pub fn inspect_json(arg: &str) -> Result<Value, String> {
         config["StopSignal"] = json!(cfg.stop_signal);
     }
     if let Some(h) = &cfg.health {
-        let test: Vec<String> = std::iter::once("CMD".to_string())
-            .chain(h.test.clone())
-            .collect();
         config["Healthcheck"] = json!({
-            "Test": test,
+            "Test": h.listed(),
             "Interval": h.interval.as_nanos() as u64,
             "Timeout": h.time.as_nanos() as u64,
             "StartPeriod": h.start.as_nanos() as u64,
