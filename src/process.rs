@@ -642,8 +642,14 @@ fn inherit_handles() {
         }
         break;
     }
-    // Header of 2 words; each entry is 40 bytes and starts with the handle.
+    // Header of 2 words; each entry is 40 bytes, starts with the handle and has its attributes
+    // in the low half of the fifth word.
+    const OBJ_INHERIT: u64 = 2;
     for i in 0..buf[0] as usize {
+        // Most were already made inheritable by an earlier fork.
+        if buf[2 + 5 * i + 4] & OBJ_INHERIT != 0 {
+            continue;
+        }
         let h = buf[2 + 5 * i] as usize as HANDLE;
         // A handle closed since the list was taken only raises the invalid-handle exception.
         crate::veh::tolerate_invalid_handle(|| {

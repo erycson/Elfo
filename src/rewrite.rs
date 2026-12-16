@@ -102,7 +102,8 @@ pub fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
 /// a program with the same libraries needs, without decoding the code or building the stubs again.
 /// Everything in it is relative, so it serves at any address where the stubs keep their distance.
 static BUILT: Mutex<Vec<(Key, Arc<Patched>)>> = Mutex::new(Vec::new());
-const BUILT_KEPT: usize = 12;
+/// Enough for the libraries of the programs a shell script runs one after another.
+const BUILT_KEPT: usize = 512;
 /// Hash (or [`Origin`]) and length of the code.
 type Key = ([u64; 2], usize);
 
