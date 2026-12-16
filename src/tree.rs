@@ -34,8 +34,8 @@ use windows_sys::core::BOOL;
 
 const SLOTS: usize = 1024;
 const HISTORY: usize = 4096;
-/// Room for a process's published record (name, ids, path and command line).
-const RECORD_WORDS: usize = 512;
+/// Room for a process's published record (name, ids, path, command line and environment).
+const RECORD_WORDS: usize = 2048;
 /// Like Linux's `pid_max`: virtual pids wrap around here.
 const PID_MAX: u32 = 4_194_304;
 const SI_USER: i32 = 0;

@@ -18,7 +18,7 @@ mod proc;
 pub const KERNEL_RELEASE: &str = "6.1.0-elfo";
 mod random;
 pub(crate) mod wait;
-pub use proc::clock;
+pub use proc::{clock, getpid};
 pub(crate) mod network;
 
 use crate::trace;
@@ -40,6 +40,7 @@ pub mod errno {
     pub const EACCES: i64 = 13;
     pub const ENODEV: i64 = 19;
     pub const EBADF: i64 = 9;
+    pub const EBADFD: i64 = 77;
     pub const EFAULT: i64 = 14;
     pub const ENOMEM: i64 = 12;
     pub const EINVAL: i64 = 22;

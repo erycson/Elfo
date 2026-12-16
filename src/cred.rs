@@ -46,6 +46,11 @@ pub fn fsgid() -> u32 {
     FSGID.load(Relaxed)
 }
 
+/// Whether the caller may use a device node of group `gid` and mode 0660.
+pub fn may_use_group_device(gid: u32) -> bool {
+    root() || fsuid() == 0 || fsgid() == gid || groups().contains(&gid)
+}
+
 /// `setfsuid`/`setfsgid`: always returns the previous id, changed or not.
 pub fn define_fs(gid: bool, value: u32) -> i64 {
     let (fs, ids) = if gid {

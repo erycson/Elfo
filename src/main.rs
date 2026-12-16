@@ -90,6 +90,10 @@ use std::process::exit;
 
 fn main() {
     api::remember_environment();
+    if env::args().nth(1).as_deref() == Some(audio::midi::HUB) {
+        audio::midi::hub();
+        return;
+    }
     let mut args: Vec<String> = env::args().skip(1).collect();
     if !args.is_empty() {
         normalize(&mut args);

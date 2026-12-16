@@ -110,7 +110,7 @@ elfo run --gui my-image my-program
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
 - X11：核心协议（窗口、绘图、pixmap、事件、selection）、XKEYBOARD、XInput2（支持平滑滚动）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器（镜像也可以运行自己的窗口管理器，见下文）。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
 - 游戏可以捕获鼠标：锁定或限制指针并读取相对移动（Wayland 的 `zwp_pointer_constraints_v1` 和 `zwp_relative_pointer_manager_v1`；X11 的 grab 和 XInput 2 原始移动）。切换到其他窗口（Alt+Tab）时 Windows 会释放鼠标。也支持以较低分辨率全屏显示（`wp_viewporter`、`xdg_output`）。
-- 游戏手柄：使用 `--device /dev/input` 时，Windows 通过 XInput 识别的手柄（Xbox 及兼容手柄）会成为 `/dev/input` 中的 evdev 设备，每个都表现为 Xbox 360 手柄，支持震动。容器启动时已连接的每个手柄各有一个设备，且至少有一个，因此第一个手柄可以稍后再插入。不加 `--gui` 也可使用。
+- 游戏手柄：使用 `--device /dev/input` 时，Windows 的手柄会以 evdev（`event0`..）和 joydev（`js0`..）设备出现在 `/dev/input` 中。Windows 通过 XInput 识别的手柄（Xbox 及兼容手柄）表现为 Xbox 360 手柄，支持震动。力反馈与内核一致：双马达手柄支持震动、周期效果和增益（按 Linux 在这类设备上的模拟方式）；HID PID 类的方向盘和摇杆支持其全部效果、增益和自动回中，与 `hid-pidff` 相同；程序关闭设备时效果结束。Switch Pro 手柄和 Joy-Con 按 `hid-nintendo` 的方式接管，带校准和 HD 震动。其他任何摇杆或手柄通过 HID 读取，保留自己的名称、ID、按键和轴，映射方式与 Linux 的 `hid-input` 相同；DualShock 4 和 DualSense 按 `hid-playstation` 的方式映射，支持震动。与这两个驱动一样，PlayStation 和 Switch 手柄还有第二个设备提供经过校准并带时间戳的加速度计和陀螺仪数据，PlayStation 手柄还有一个表示触摸板的多点触控设备；指示灯位于 `/sys/class/leds`（仅特权容器可写，因为 Docker 以只读方式挂载 `/sys`），电池位于 `/sys/class/power_supply`。与 Linux 一样，容器运行期间插入或拔出的手柄会在其中出现或消失（带 inotify 事件），`/sys/class/input` 中同样如此；读取已拔出的手柄返回 `ENODEV`。不加 `--gui` 也可使用。
 - OpenGL（最高 4.5）在 Wayland、X11（GLX）和 EGL 上可用：Mesa 在容器内用处理器绘制（Alpine 安装 `mesa-dri-gallium`，Debian 安装 `libgl1-mesa-dri`）。
 - 除非容器拥有[显卡](#显卡)，否则由处理器在共享内存中完成绘制。
 - 已用 Alpine 的 `foot` 终端、`xterm`、`xclock`、`xeyes` 和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，并用 GTK 3、GTK 4、Qt 5（`keepassxc`，经 X11）和 Qt 6（`qterminal`）程序在 Wayland 和 X11 下测试。借助 SHAPE 扩展，非矩形窗口在 Windows 上保持其形状（`xeyes` 只显示眼睛），窗口不接收指针的地方，点击会落到它下面的内容上。
@@ -143,7 +143,7 @@ elfo run --gui my-desktop
 
 ## 显卡
 
-使用 `--gpus all`(Compose 中为 `gpus` 或设备预留)、`--device /dev/dri` 或 `-v /dev/dri:/dev/dri` 时，容器使用 Windows 的显卡。除显卡自身的驱动外，Windows 上无需安装任何东西。
+使用 `--gpus all`(Compose 中为 `gpus` 或设备预留)、`--device /dev/dri`、`-v /dev/dri:/dev/dri` 或 `--privileged` 时，容器使用 Windows 的显卡。除显卡自身的驱动外，Windows 上无需安装任何东西。
 
 ```powershell
 elfo run --gui --gpus all my-image vkcube
@@ -163,7 +163,7 @@ Linux 程序的声音通过 Windows 播放。Elfo 在容器内自带 PulseAudio 
 | 容器的运行方式 | 播放 | 麦克风 |
 |---|---|---|
 | `run --gui` | 是 | 否 |
-| `run --device /dev/snd` | 是 | 是 |
+| `run --device /dev/snd`, `run --privileged` | 是 | 是 |
 | `-v /run/user/1000/pulse:/run/user/1000/pulse`（或直接挂载 socket），与 Linux 主机上一样 | 是 | 是 |
 | 其他情况 | 否 | 否 |
 
@@ -173,9 +173,10 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 
 - 程序的每个音频流对应 Windows 默认设备上的一个流，因此受 Windows 音量合成器控制，并跟随默认设备的切换。`pactl` 可以列出和修改音频流、音量和静音。
 - 支持从 8 位到 32 位浮点、A-law 和 μ-law 的采样格式，任意采样率，最多 32 声道；重采样和声道混合由 Windows 完成。
-- 镜像需要 PulseAudio 客户端：`libpulse`，大多数带声音的程序本来就用它。只支持 ALSA 的程序需要 PulseAudio 的 ALSA 插件(Alpine 为 `alsa-plugins-pulse`，Debian 为 `libasound2-plugins`)；`/dev/snd` 下没有设备文件。
+- 使用 PulseAudio 的程序只需要客户端库（`libpulse`）。只支持 ALSA 的程序在 `--device /dev/snd`（或 `--privileged`）下即可运行，镜像中无需插件：容器拥有一块名为 `Elfo` 的声卡的内核设备 `controlC0`、`pcmC0D0p` 和 `pcmC0D0c`，支持 `mmap` 或读写传输以及 `poll`，并在 `/sys/class/sound` 中有对应条目（特权容器还有 `/proc/asound`，其他情况下 Docker 会隐藏它）。它通过 Windows 默认设备播放和录音；它的混音器（`amixer`、`alsamixer`）就是这些设备的音量和静音，修改它会同时修改 Windows 中的设置。与没有硬件混音的声卡一样，每个 `hw` 设备同一时间只能由一个程序占用（无论它在本容器还是在另一个获得该声卡的容器中）（其他程序会收到 `Resource busy`），而 `default` 设备经由 `dmix` 和 `dsnoop` 共享它（包括 `/dev/snd/timer`）。同样与 Linux 一致：状态页和控制页可以映射，两个方向可以链接，描述符可以传给其他进程，设备节点为 `root:audio`（gid 29）、权限 0660。MIDI 同样可用：音序器（`/dev/snd/seq`，因此 `aplaymidi`、`aconnect`、`aseqdump` 和软件合成器彼此可见，跨容器也是如此，就像在同一台 Linux 主机上）有一个 `Midi Through` 端口，并为声卡 0 提供与每个 Windows MIDI 设备对应的端口；`/dev/snd/midiC0D0`（`amidi`）以原始 MIDI 方式提供它们。与 USB 声卡一样，没有 `hwdep` 设备。
 - 服务器运行在沙箱内，从中传出的只有数字和采样。声音需要沙箱。未获得麦克风的容器无法使用麦克风，没有 `--gui` 的容器无法打开窗口或使用剪贴板。
-- 不支持：模块、采样缓存、输出的监视源，以及客户端与服务器之间的共享内存。
+- 可用 `pactl load-module` 加载和卸载模块：`module-null-sink`、`module-loopback`、`module-remap-sink`、`module-virtual-sink`、`module-combine-sink`、`module-null-source`、`module-remap-source`、`module-virtual-source`、`module-pipe-sink`、`module-pipe-source`、`module-native-protocol-unix` 和 `module-native-protocol-tcp`。每个输出都有一个监视源。当容器可以录音时，Windows 输出的监视源录下 Windows 播放的全部声音，否则只录下容器自身的声音。
+- 采样缓存（`pactl upload-sample` 和 `play-sample`）以及客户端与服务器之间的共享内存（POSIX 和 memfd）均可使用。`module-echo-cancel`（用自适应滤波器从麦克风中去掉输出播放的声音）、`module-ladspa-sink`（插件是镜像中的 Linux 代码，作为容器中的程序用其 C 库运行，musl 或 glibc）、`module-equalizer-sink`（与 PulseAudio 一样，在 `load-module module-dbus-protocol` 之后通过 D-Bus 调节；`qpaeq` 通过已设置好的 `PULSE_DBUS_SERVER` 找到它；使用声音的程序一旦有会话总线，也可通过总线上的 `org.PulseAudio.ServerLookup1` 找到）、`module-simple-protocol-tcp` 和 `-unix`、`parec --monitor-stream` 以及向流发送的“已移动”通知同样可用。
 
 ## 日志驱动
 

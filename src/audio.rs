@@ -3,7 +3,11 @@
 //! in the parent process, outside the AppContainer. The guest's bytes are only parsed inside the
 //! sandbox.
 
+mod aec;
+pub mod alsa;
+mod dsp;
 pub mod host;
+pub mod midi;
 mod pcm;
 mod server;
 mod wire;
@@ -18,12 +22,27 @@ const RESET: u8 = 5;
 const CLOSE: u8 = 6;
 /// The rate and channels Windows mixes at.
 const INFO: u8 = 7;
+/// The volume of a device (the stream number says which: 1 records), and changes to it.
+const MIXER: u8 = 8;
+const MIXER_VOLUME: u8 = 9;
+const MIXER_MUTE: u8 = 10;
+
+/// Set in the numbers of the streams of the ALSA devices, apart from those of the server.
+const ALSA_STREAM: u32 = 0x8000_0000;
 
 /// `OPEN`: the stream records.
 const CAPTURE: u32 = 1;
+/// With `CAPTURE`: it records the output, not the microphone.
+const LOOPBACK: u32 = 2;
 
 /// Where the server listens (`PULSE_SERVER`).
 pub const SOCKET: &str = "/tmp/.elfo-audio/native";
+
+/// The first byte of a request about MIDI (see [`midi`]).
+pub const MIDI: u8 = 0xf0;
+
+/// Where `module-dbus-protocol` listens (`PULSE_DBUS_SERVER`).
+pub const DBUS_SOCKET: &str = "/tmp/.elfo-audio/dbus-socket";
 
 /// What a container may do with sound.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -61,7 +61,7 @@ const O_ACCMODE: u64 = 3;
 const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
-const O_APPEND: u64 = 0o2000;
+pub const O_APPEND: u64 = 0o2000;
 /// Also set in `O_SYNC`: each write returns only after reaching the disk.
 const O_DSYNC: u64 = 0o10000;
 /// The Windows handle flag with that meaning.
@@ -1186,6 +1186,15 @@ fn is_proc(guest: &str) -> bool {
         || guest.starts_with("/proc/")
         || guest == "/sys/class/net"
         || guest.starts_with("/sys/class/net/")
+        || (crate::input::enabled()
+            && ["input", "leds", "power_supply"].iter().any(|class| {
+                guest
+                    .strip_prefix("/sys/class/")
+                    .and_then(|r| r.strip_prefix(class))
+                    .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            }))
+        || (crate::audio::alsa::enabled()
+            && (guest == "/sys/class/sound" || guest.starts_with("/sys/class/sound/")))
         || guest == "/sys/fs/cgroup"
         || guest.starts_with("/sys/fs/cgroup/")
 }
@@ -1221,8 +1230,11 @@ fn dev_stat(guest: &str) -> Option<Stat> {
         let n = n.parse().ok().filter(|&n| pty::exists(n))?;
         return Some(pty_stat(n, false));
     }
+    if let Some(node) = crate::audio::alsa::node(guest) {
+        return Some(sound_stat(guest, node.rdev()));
+    }
     let rdev = match name {
-        _ if crate::input::device(guest).is_some() => input_rdev(crate::input::device(guest)?),
+        _ if name.starts_with("input/") => input_rdev(crate::input::device(guest)?),
         // Without a terminal it is there, but opening it answers ENXIO.
         "tty" => 5 << 8,
         _ => DEVICES.iter().find(|d| d.0 == name)?.2,
@@ -1232,9 +1244,17 @@ fn dev_stat(guest: &str) -> Option<Stat> {
     Some(s)
 }
 
-/// Character device 13:64+n, the number of `/dev/input/eventN`.
-fn input_rdev(n: u32) -> u64 {
-    u64::from(13 << 8 | (64 + n))
+/// A device of the sound card (major 116), for its owner and group.
+fn sound_stat(path: &str, rdev: u64) -> Stat {
+    let mut s = Stat::simple(S_IFCHR | 0o660, 0, ident(Path::new(path)));
+    s.gid = crate::audio::alsa::GROUP;
+    s.rdev = rdev;
+    s
+}
+
+/// Character device 13:n, the number of a node of `/dev/input`.
+fn input_rdev(node: crate::input::Node) -> u64 {
+    u64::from(13 << 8 | node.minor())
 }
 
 /// Metadata of the simulated terminal (pts 0: major 136); ttyname compares it with the descriptor's.
@@ -1261,18 +1281,33 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             pos: 0,
             name: guest.to_string(),
         }
-    } else if guest == "/dev/input" && crate::input::count() > 0 {
+    } else if guest == "/dev/input" && crate::input::enabled() {
         if flags & O_ACCMODE != 0 {
             return Some(-EISDIR);
         }
         let mut entries = points();
-        entries.extend((0..crate::input::count()).map(|n| (format!("event{n}"), DT_CHR)));
+        entries.extend(crate::input::nodes().iter().map(|n| (n.name(), DT_CHR)));
         Fd::Dir {
             mark: locks::Mark::name(guest),
             entries,
             pos: 0,
             name: guest.to_string(),
         }
+    } else if guest == "/dev/snd" && crate::audio::alsa::enabled() {
+        if flags & O_ACCMODE != 0 {
+            return Some(-EISDIR);
+        }
+        let mut entries = points();
+        let nodes = crate::audio::alsa::nodes();
+        entries.extend(nodes.map(|n| (n.name().to_string(), DT_CHR)));
+        Fd::Dir {
+            mark: locks::Mark::name(guest),
+            entries,
+            pos: 0,
+            name: guest.to_string(),
+        }
+    } else if let Some(n) = crate::audio::alsa::node(guest) {
+        return Some(crate::audio::alsa::open(n, flags));
     } else if let Some(n) = crate::input::device(guest) {
         return Some(crate::input::open(n, flags));
     } else if guest == "/dev" {
@@ -2036,6 +2071,16 @@ pub fn pipe_ino(fd: u64) -> Option<u64> {
     .flatten()
 }
 
+/// A pipe whose other end is closed and has nothing left.
+pub fn pipe_broken(fd: u64) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    with_fd(fd, |entry| match entry {
+        Fd::Pipe { f, .. } => pipe::available(f.as_raw_handle()).is_none(),
+        _ => false,
+    })
+    .unwrap_or(false)
+}
+
 /// The pseudo-terminal side of `fd`, if it is one.
 pub fn pty_of(fd: u64) -> Option<Arc<pty::End>> {
     with_fd(fd, |entry| match entry {
@@ -2294,6 +2339,12 @@ pub fn object(fd: u64) -> Option<Arc<Object>> {
     .flatten()
 }
 
+/// The descriptor of a device of the sound card just opened.
+pub fn open_sound(sound: crate::audio::alsa::Sound, flags: u64) -> i64 {
+    let o = Object::sound(sound, flags & O_NONBLOCK != 0);
+    with(|t| install(&mut t.fds, Fd::Object(o)))
+}
+
 pub fn install_object(o: Arc<Object>, cloexec: bool) -> i64 {
     install_with(Fd::Object(o), cloexec)
 }
@@ -2474,7 +2525,12 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
     match pipe_end(fd) {
         Some(End::Input) => return pipe::read_input(buf),
         Some(End::Pipe(f, false, without_wait, ino)) => {
-            return pipe::read(&f, ino, without_wait, buf);
+            let r = pipe::read(&f, ino, without_wait, buf);
+            // A controller that was unplugged.
+            if r == 0 && !buf.is_empty() && crate::input::Node::of_ino(ino).is_some() {
+                return -ENODEV;
+            }
+            return r;
         }
         _ => {}
     }
@@ -2590,7 +2646,7 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
         return pipe::write(&f, ino, without_wait, data);
     }
     // A game controller takes force feedback through the descriptor it reports events on.
-    if let Some(ino) = pipe_ino(fd).filter(|&i| crate::input::slot_of(i).is_some()) {
+    if let Some(ino) = pipe_ino(fd).filter(|&i| crate::input::Node::of_ino(i).is_some()) {
         return crate::input::write(ino, data);
     }
     with_fd(fd, |entry| match entry {
@@ -2639,6 +2695,9 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
                 _ => {}
             }
             data.len() as i64
+        }
+        Fd::Mem { name, .. } if name.starts_with("/sys/class/leds/") => {
+            crate::input::set(name.trim_start_matches("/sys/class/"), data)
         }
         Fd::Mem { name, .. } if name.ends_with("/oom_score_adj") || name.ends_with("/oom_adj") => {
             let text = String::from_utf8_lossy(data);
@@ -2888,8 +2947,8 @@ fn name_of(e: &Fd) -> String {
         Fd::Stdin => "/dev/stdin".into(),
         Fd::Stdout => "/dev/stdout".into(),
         Fd::Stderr => "/dev/stderr".into(),
-        Fd::Pipe { ino, .. } => match crate::input::slot_of(*ino) {
-            Some(n) => format!("/dev/input/event{n}"),
+        Fd::Pipe { ino, .. } => match crate::input::Node::of_ino(*ino) {
+            Some(n) => format!("/dev/input/{}", n.name()),
             None => format!("pipe:[{ino}]"),
         },
         Fd::Epoll(_) => "anon_inode:[eventpoll]".into(),
@@ -3094,6 +3153,14 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
                 if crate::limits::get("privileged").as_deref() != Some("1") {
                     return -EROFS;
                 }
+            } else if flags & O_ACCMODE != 0 && name.starts_with("/sys/class/leds/") {
+                // Docker mounts /sys read-only too.
+                if crate::limits::get("privileged").as_deref() != Some("1") {
+                    return -EROFS;
+                }
+                if !crate::input::writable(name.trim_start_matches("/sys/class/")) {
+                    return -EACCES;
+                }
             } else if flags & O_ACCMODE != 0 && !settable {
                 return -EACCES;
             }
@@ -3161,12 +3228,16 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         )),
         Fd::Dir { name, .. } | Fd::Dev { name, .. } => Where::Path(name.clone()),
         Fd::Object(o) if o.stat_fifo().is_some() => Where::Ready(o.stat_fifo().expect("fifo")),
+        Fd::Object(o) if o.device().is_some() => {
+            let device = o.device().expect("sound device");
+            Where::Ready(sound_stat(&device.name(), device.rdev()))
+        }
         Fd::Epoll(_) | Fd::Signals(..) | Fd::Object(_) => Where::Ready(Stat::simple(0o600, 0, 4)),
         Fd::Socket(s) => Where::Ready(Stat::simple(0o140_777, 0, s.ino)),
         Fd::Pty(p) => Where::Ready(pty_stat(p.n, p.master)),
-        Fd::Pipe { ino, .. } => Where::Ready(match crate::input::slot_of(*ino) {
+        Fd::Pipe { ino, .. } => Where::Ready(match crate::input::Node::of_ino(*ino) {
             Some(n) => {
-                let path = format!("/dev/input/event{n}");
+                let path = format!("/dev/input/{}", n.name());
                 let mut s = Stat::simple(S_IFCHR | 0o666, 0, ident(Path::new(&path)));
                 s.rdev = input_rdev(n);
                 s

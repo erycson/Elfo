@@ -20,7 +20,7 @@
 use crate::files::{MapSrc, Source};
 use crate::ram::RamNode;
 use crate::section::{self, Section};
-use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, EPERM};
+use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, ENXIO, EOPNOTSUPP, EPERM};
 use crate::{files, rewrite, trace, veh};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1066,6 +1066,19 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
             origin: Arc::new(Origin::Ram(node)),
             off: 0,
             shared: true,
+            write: true,
+        });
+    } else if !anon && let Some(o) = files::object(fd).filter(|o| o.device().is_some()) {
+        // The ring of a sound device, which the offset chooses.
+        let (node, at) = match o.device().map(|d| d.mapping(off)) {
+            Some(Ok(found)) => found,
+            Some(Err(e)) => return e,
+            None => return -ENXIO,
+        };
+        map = Some(Map {
+            origin: Arc::new(Origin::Ram(node)),
+            off: at,
+            shared,
             write: true,
         });
     } else if !anon {

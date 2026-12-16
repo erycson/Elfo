@@ -1852,6 +1852,11 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "privileged" => {
                 if boolean(scalar(v, k)?)? {
                     r.limits.set("privileged", "1");
+                    // All the devices of the host, as with Docker.
+                    r.sound = true;
+                    r.input = true;
+                    // A host without the card still runs the container, as with Docker.
+                    r.gpu |= crate::gpu::available();
                 }
             }
             "cap_add" | "cap_drop" => {
@@ -2584,6 +2589,13 @@ mod tests {
             let got = of(&format!("    volumes: [\"{volume}\"]\n"));
             assert_eq!(got, (Some(Record), vec![socket.to_string()], 0), "{volume}");
         }
+    }
+
+    #[test]
+    fn privileged_gives_the_devices_of_the_host() {
+        let m = parse("services:\n  a:\n    image: x\n    privileged: true\n").unwrap();
+        assert!(m.sound && m.input);
+        assert_eq!(m.gpu, crate::gpu::available());
     }
 
     #[test]

@@ -2,12 +2,23 @@
 //! guest, so Windows mixes, resamples and remixes. It runs outside the AppContainer, in the
 //! parent process, and is only given numbers and samples, which it does not interpret.
 
-use super::{Access, CAPTURE, CLOSE, INFO, OPEN, READ, RESET, START, STOP, WRITE};
+mod fake;
+mod mixer;
+
+use super::midi;
+use super::{
+    ALSA_STREAM, Access, CAPTURE, CLOSE, INFO, LOOPBACK, MIDI, MIXER, MIXER_MUTE, MIXER_VOLUME,
+    OPEN, READ, RESET, START, STOP, WRITE,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex, Once};
+use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Com::{
     CLSCTX_ALL, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::core::GUID;
 
@@ -19,6 +30,8 @@ const IID_CAPTURE: GUID = GUID::from_u128(0xC8ADBD64_E71E_48A0_A4DE_185C395CD317
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00AA00389B71);
 /// `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | SRC_DEFAULT_QUALITY`: any rate and channels.
 const CONVERT: u32 = 0x8800_0000;
+/// `AUDCLNT_STREAMFLAGS_LOOPBACK`.
+const LOOPBACK_STREAM: u32 = 0x0002_0000;
 /// `AUDCLNT_BUFFERFLAGS_SILENT`.
 const SILENT: u32 = 2;
 
@@ -57,6 +70,8 @@ fn interface(result: i32, object: *mut c_void) -> Option<Com> {
 #[derive(Clone, Copy)]
 struct Format {
     capture: bool,
+    /// Records what the default output plays.
+    loopback: bool,
     rate: u32,
     channels: u32,
     mask: u32,
@@ -121,7 +136,7 @@ fn device(capture: bool) -> Option<Com> {
 }
 
 fn open(format: Format) -> Option<Stream> {
-    let device = device(format.capture)?;
+    let device = device(format.capture && !format.loopback)?;
     type Activate = unsafe extern "system" fn(
         *mut c_void,
         *const GUID,
@@ -150,7 +165,11 @@ fn open(format: Format) -> Option<Stream> {
         client.method::<Initialize>(3)(
             client.0,
             0,
-            CONVERT,
+            if format.loopback {
+                CONVERT | LOOPBACK_STREAM
+            } else {
+                CONVERT
+            },
             duration,
             0,
             wave.as_ptr(),
@@ -335,20 +354,102 @@ fn prepare() {
     });
 }
 
-/// A request of the sound server of a container that has `access`: the operation, the stream
-/// and its arguments. The reply begins with 1 on success.
-pub fn request(data: &[u8], access: Access) -> Vec<u8> {
+/// A request about sound of the process `caller` of a container that has `access`: the
+/// operation, the stream and its arguments. The reply begins with 1 on success.
+pub fn request(data: &[u8], access: Access, caller: u32) -> Vec<u8> {
     prepare();
+    if data.first() != Some(&MIDI)
+        && let Some(id) = data.get(1..5)
+    {
+        watch(u32::from_le_bytes([id[0], id[1], id[2], id[3]]), caller);
+    }
     answer(data, access).unwrap_or_else(|| vec![0])
+}
+
+/// Streams of ALSA devices and the process that last used each: a killed program closes
+/// nothing, and a stream left open would keep the microphone on.
+static OWNERS: LazyLock<Mutex<HashMap<u32, u32>>> = LazyLock::new(Mutex::default);
+
+fn watch(id: u32, caller: u32) {
+    // The streams of the sound server are its own to close.
+    if id & ALSA_STREAM == 0 || caller == 0 {
+        return;
+    }
+    OWNERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, caller);
+    static REAPER: Once = Once::new();
+    REAPER.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                OWNERS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|id, pid| {
+                        let alive = alive(*pid);
+                        if !alive {
+                            STREAMS.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+                        }
+                        alive
+                    });
+            }
+        });
+    });
+}
+
+fn alive(pid: u32) -> bool {
+    // SAFETY: a handle only to wait on, closed right after.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
 }
 
 fn answer(data: &[u8], access: Access) -> Option<Vec<u8>> {
     let (&op, data) = data.split_first()?;
+    if op == MIDI {
+        return Some(midi::request(data));
+    }
     let word = |k: usize| {
         data.get(k * 4..k * 4 + 4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
     let id = word(0)?;
+    // The microphone and the volume are only for containers that were given them.
+    let records = op == OPEN && word(1)? & CAPTURE != 0;
+    if (records || matches!(op, MIXER_VOLUME | MIXER_MUTE)) && access != Access::Record {
+        return None;
+    }
+    if fake::file().is_some() {
+        return fake::answer(op, id, &word, data.get(4..).unwrap_or_default());
+    }
+    match op {
+        MIXER => {
+            let v = mixer::get(id != 0)?;
+            let mut reply = vec![1u8];
+            let words = [
+                v.channels,
+                v.steps,
+                v.min as u32,
+                v.step,
+                u32::from(v.muted),
+            ];
+            for w in words.into_iter().chain(v.levels) {
+                reply.extend_from_slice(&w.to_le_bytes());
+            }
+            return Some(reply);
+        }
+        MIXER_VOLUME => return mixer::set_level(id != 0, word(1)?, word(2)?).map(|()| vec![1]),
+        MIXER_MUTE => return mixer::set_mute(id != 0, word(1)? != 0).map(|()| vec![1]),
+        _ => {}
+    }
     if op == INFO {
         let (rate, channels) = mix_format()?;
         let mut reply = vec![1u8];
@@ -361,16 +462,13 @@ fn answer(data: &[u8], access: Access) -> Option<Vec<u8>> {
     match op {
         OPEN => {
             let format = Format {
-                capture: word(1)? == CAPTURE,
+                capture: word(1)? & CAPTURE != 0,
+                loopback: word(1)? & LOOPBACK != 0,
                 rate: word(2)?,
                 channels: word(3)?.clamp(1, 32),
                 mask: word(4)?,
                 frames: word(5)?,
             };
-            // The microphone is only for containers that were given it.
-            if format.capture && access != Access::Record {
-                return None;
-            }
             let mut stream = open(format)?;
             if format.capture {
                 stream.control(10).then_some(())?;

@@ -301,12 +301,25 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
                 format!("unix:{}", crate::audio::SOCKET),
             ));
         }
+        // Where `module-dbus-protocol` listens once loaded (`qpaeq`).
+        if !env.iter().any(|(k, _)| k == "PULSE_DBUS_SERVER") {
+            env.push((
+                "PULSE_DBUS_SERVER".into(),
+                format!("unix:path={}", crate::audio::DBUS_SOCKET),
+            ));
+        }
+    }
+    if m.sound {
+        crate::limits::put("sound", "1");
+        // The folders are listed and looked up; the devices in them are simulated.
+        files::seed("/dev/snd", 0o040755, 0, 0, &[], None)?;
+        files::seed("/sys/class/sound", 0o040755, 0, 0, &[], None)?;
     }
     if m.input {
-        let n = crate::input::plugged();
-        crate::limits::put("input", &n.to_string());
+        crate::limits::put("input", "1");
         // The folder is listed and watched; the devices in it are simulated.
         files::seed("/dev/input", 0o040755, 0, 0, &[], None)?;
+        files::seed("/sys/class/input", 0o040755, 0, 0, &[], None)?;
         // SDL looks for udev, which no container runs.
         if !env.iter().any(|(k, _)| k == "SDL_JOYSTICK_DISABLE_UDEV") {
             env.push(("SDL_JOYSTICK_DISABLE_UDEV".into(), "1".into()));
@@ -417,6 +430,7 @@ fn part_final(program: Program) -> Result<Infallible, String> {
         crate::gui::start();
     }
     crate::audio::start_from_limits();
+    crate::input::start();
     let (entry, sp) = install(program, Vec::new())?;
     crate::status::mark_up();
     crate::health::start();

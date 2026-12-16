@@ -46,8 +46,19 @@ fn lock(c: &Set) -> std::sync::MutexGuard<'_, BTreeMap<u64, Interest>> {
 fn from(e: &Fd) -> u32 {
     match e {
         Fd::Pipe {
-            f, write: false, ..
-        } => pipe::ready_read(f.as_raw_handle()),
+            f,
+            write: false,
+            ino,
+            ..
+        } => {
+            let ready = pipe::ready_read(f.as_raw_handle());
+            // An unplugged controller reports an error along with the hang-up.
+            if ready & POLLHUP != 0 && crate::input::Node::of_ino(*ino).is_some() {
+                ready | POLLERR
+            } else {
+                ready
+            }
+        }
         Fd::Pipe { f, .. } => pipe::ready_write(f.as_raw_handle()),
         Fd::Stdin => pipe::ready_input(),
         Fd::Socket(s) => s.ready(),

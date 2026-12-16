@@ -36,7 +36,8 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetProcessId, OpenProcess, PROCESS_DUP_HANDLE,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 const ERROR_ACCESS: i32 = 5;
@@ -1634,7 +1635,9 @@ impl Broker {
                     return Err(denied());
                 };
                 let request = q.get(1..).unwrap_or_default();
-                return Ok(crate::audio::host::request(request, access));
+                // SAFETY: the handle of the verified guest.
+                let caller = unsafe { GetProcessId(target) };
+                return Ok(crate::audio::host::request(request, access, caller));
             }
             OP_NFS => return Ok(crate::nfs::host::request(q.get(1..).unwrap_or_default())),
             OP_INPUT if self.devices.get().is_some_and(|d| d.2) => {
