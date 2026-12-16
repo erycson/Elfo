@@ -1046,6 +1046,11 @@ fn code_of(source: &Source) -> Option<Vec<(u64, u64)>> {
     crate::elf::code_ranges(|at, out| source.read(at, out).is_ok())
 }
 
+/// [`crate::elf::function_starts`] of a mapped file.
+fn functions_of(source: &Source) -> Option<crate::elf::Functions> {
+    crate::elf::function_starts(|at, out| source.read(at, out).is_ok())
+}
+
 /// Patches the code in the image views of `[a, b)`, just mapped: only the pages with something to
 /// patch become private copies. The first process to map some code reads it all to find them, which
 /// brings it into the working set; that is then emptied, so that what never runs stays out, as on
@@ -1078,12 +1083,15 @@ fn patch_views(a: u64, b: u64) -> Result<(), i64> {
         origin,
     } in views
     {
-        let code = match &*file {
-            Origin::Image { node, .. } => code_of(&Source::Ram(Arc::clone(node))),
+        let source = match &*file {
+            Origin::Image { node, .. } => Some(Source::Ram(Arc::clone(node))),
             _ => None,
         };
+        let code = source.as_ref().and_then(code_of);
+        let functions = || source.as_ref().and_then(functions_of);
         section::protect(at, n, PAGE_EXECUTE_WRITECOPY)?;
-        let (sites, read) = rewrite::rewrite_code(at, n, offset, code.as_deref(), origin);
+        let (sites, read) =
+            rewrite::rewrite_code(at, n, offset, code.as_deref(), origin, &functions);
         veh::add_sites(sites);
         state(|st| {
             note_dirty(st, at, at + n);
@@ -1251,7 +1259,9 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     let done = match &copy {
         Some(c) if prot & PROT_EXEC != 0 && !rwx(prot) => {
             let code = code_of(&c.source);
-            veh::add_sites(rewrite::rewrite_code(target, len, c.off, code.as_deref(), None).0);
+            let functions = || functions_of(&c.source);
+            let code = code.as_deref();
+            veh::add_sites(rewrite::rewrite_code(target, len, c.off, code, None, &functions).0);
             protect_regions(target, len, win_anon(prot))
         }
         _ => finish(target, len, prot),
@@ -1819,7 +1829,9 @@ fn reload(addr: u64, len: u64, c: &Copy) -> Result<(), i64> {
         // Code comes back with the original instructions: rewrite before protecting.
         if info.Protect == PAGE_EXECUTE_READ {
             let (at, code) = (c.off + (a - addr), code_of(&c.source));
-            veh::add_sites(rewrite::rewrite_code(a, n, at, code.as_deref(), None).0);
+            let functions = || functions_of(&c.source);
+            let code = code.as_deref();
+            veh::add_sites(rewrite::rewrite_code(a, n, at, code, None, &functions).0);
         }
         section::protect(a, n, info.Protect)
     })

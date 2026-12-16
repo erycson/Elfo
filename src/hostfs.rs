@@ -290,11 +290,12 @@ pub fn windows_sockets() -> io::Result<Vec<u8>> {
 
 /// Says that the code at `at` of the image had to be disassembled, for the loader outside to keep
 /// what is there ([`crate::scans::stored`]).
-pub fn scanned(at: u64, len: u64) {
+pub fn scanned(at: u64, len: u64, file_at: u64) {
     if remote() {
         let mut m = Msg::new(OP_SCANNED);
         m.u64(at);
         m.u64(len);
+        m.u64(file_at);
         let _ = call(&m);
     }
 }
@@ -942,7 +943,7 @@ fn frame_le(f: &mut File) -> io::Result<Vec<u8>> {
 
 /// What the broker lets the guest touch and who the guest is.
 /// Where the image places a guest names are sent, shared by the brokers of its processes.
-type ScansTo = Arc<Mutex<Option<Sender<(u64, u64)>>>>;
+type ScansTo = Arc<Mutex<Option<Sender<(u64, u64, u64)>>>>;
 
 pub struct Broker {
     roots: Vec<String>,
@@ -1275,7 +1276,7 @@ impl Broker {
     }
 
     /// Sends where the guest disassembled the image to `to`, until called with `None`.
-    pub fn scans_to(&self, to: Option<Sender<(u64, u64)>>) {
+    pub fn scans_to(&self, to: Option<Sender<(u64, u64, u64)>>) {
         *self.scans.lock().expect("scans") = to;
     }
 
@@ -1621,7 +1622,7 @@ impl Broker {
                 return Ok(output);
             }
             OP_SCANNED => {
-                let at = (l.u64(), l.u64());
+                let at = (l.u64(), l.u64(), l.u64());
                 if let Some(to) = self.scans.lock().expect("scans").as_ref() {
                     let _ = to.send(at);
                 }
