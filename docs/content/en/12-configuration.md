@@ -46,7 +46,7 @@ The loader sets these for its own child processes. Do not set them by hand.
 | `ELFO_SERVICE`, `ELFO_PROJECT` | Compose service and project |
 | `ELFO_SUPERVISED` | Marks a run under the restart supervisor |
 | `ELFO_TEE_LOG` | Makes a foreground run copy its output to the container log |
-| `ELFO_LIMIT_CPU_RATE`, `ELFO_LIMIT_CPU_WEIGHT`, `ELFO_LIMIT_CPUSET`, `ELFO_OOM_DISABLE` | CPU and OOM limits taken from the manifest |
+| `ELFO_LIMIT_CPU_RATE`, `ELFO_LIMIT_CPU_WEIGHT`, `ELFO_LIMIT_CPUSET`, `ELFO_CGROUP` | CPU and memory limits taken from the manifest |
 | `ELFO_TEE_ROTATE`, `ELFO_TEE_QUIET` | Log rotation; output only to the log (detached container) |
 | `ELFO_PIDSLOT`, `ELFO_PIDNS`, `ELFO_IPCNS` | Process number and shared PID and IPC namespaces |
 | `ELFO_HOSTNAME`, `ELFO_PORTS` | Default hostname; ports picked by the first process |

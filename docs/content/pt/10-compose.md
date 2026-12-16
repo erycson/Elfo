@@ -50,13 +50,12 @@ Outras chaves `x-*` são ignoradas.
 
 ## Rigor
 
-Uma chave que o Elfo não trata é rejeitada com um erro. Ela nunca é ignorada silenciosamente. O `version` de nível superior é ignorado. Qualquer outra chave de nível superior desconhecida é um erro, e `models` e `provider` não são suportados.
+Uma chave que o Elfo não trata é rejeitada com um erro. Ela nunca é ignorada silenciosamente. O `version` de nível superior é ignorado. Qualquer outra chave de nível superior desconhecida é um erro.
 
 A maioria das chaves da especificação do Compose se comporta como no Docker, simulada pelo loader onde o Windows não tem equivalente (veja [Isolamento](isolation.md) e [Contêineres](containers.md)). As que ainda não têm efeito imprimem um aviso (veja também as outras regras abaixo):
 
 | Chave | Motivo |
 | --- | --- |
-| `driver_opts` de volume que não sejam `o: bind` com um `device` | Só existe o driver local |
 | `build.ssh`, `build.provenance`, `build.sbom` | Sem repasse de agente SSH nem atestados |
 
 Outras regras:
@@ -70,6 +69,12 @@ Outras regras:
 - `deploy` respeita `replicas`, `resources.limits` (memória, pids e cpus) e `restart_policy`. Chaves exclusivas do Swarm são ignoradas.
 - As opções de volume `bind.propagation`, `bind.selinux` e `bind.recursive` são aceitas e não mudam nada. Com `volume.nocopy`, um volume vazio não recebe o conteúdo da imagem. `bind.create_host_path: false` falha se o caminho não existir.
 - `pull_policy` aceita `always`, `never`, `missing`, `if_not_present`, `build`, `daily`, `weekly` e `every_*`.
+
+## Serviços provider e modelos
+
+Um serviço com `provider` não roda contêiner: `up` e `create` chamam o plugin do Docker `docker-<type>` (ou um programa `<type>` no `PATH`) como `compose --project-name=<nome> up --chave=valor <serviço>`, e `down` chama o `down` dele. As variáveis que ele responde com `setenv` chegam aos serviços que dependem dele como `<SERVIÇO>_<NOME>`, e as de `rawsetenv` com o próprio nome.
+
+Os `models` de nível superior usam o Docker Model Runner (o plugin `docker model`): o modelo é baixado e configurado (`context_size`, `runtime_flags`), e cada serviço que o lista recebe `<MODELO>_MODEL` e `<MODELO>_URL` (ou `model_var` e `endpoint_var`). A URL é a que `docker model status --json` informa; um contêiner ainda não alcança programas escutando no host Windows, então um runner lá não pode ser chamado de dentro dele.
 
 ## depends_on e hooks
 

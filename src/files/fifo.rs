@@ -41,11 +41,12 @@ fn self_pid() -> u32 {
 }
 
 fn registry() -> &'static mut common::Vector {
-    let p = common::fifos_root();
+    let p = fifos_root();
     // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<common::Vector>()).expect("common memory");
+            *p = common::allocate_by(common::bus_base(), size_of::<common::Vector>())
+                .expect("common memory");
         }
         &mut *(*p as *mut common::Vector)
     }
@@ -60,9 +61,14 @@ fn ring_of(key: u64) -> Result<u64, i64> {
     {
         return Ok(e.1);
     }
-    let a = common::allocate(size_of::<Ring>()).ok_or(-ENOMEM)?;
+    let a = common::allocate_by(common::bus_base(), size_of::<Ring>()).ok_or(-ENOMEM)?;
     registry().push((key, a)).expect("common memory");
     Ok(a)
+}
+
+fn fifos_root() -> *mut u64 {
+    // SAFETY: field of the bus.
+    unsafe { &raw mut (*common::bus()).fifos }
 }
 
 fn ring<'a>(a: u64) -> &'a mut Ring {
@@ -70,9 +76,16 @@ fn ring<'a>(a: u64) -> &'a mut Ring {
     unsafe { &mut *(a as *mut Ring) }
 }
 
+/// The ends may be in other containers: any process of the host counts.
 fn alive(key: u64) -> bool {
     let pid = (key - 1) as u32;
-    pid == 0 || pid == self_pid() || tree::pids().contains(&pid)
+    pid == 0 || pid == self_pid() || !tree::gone(pid)
+}
+
+/// The rings live in the bus, where the containers that share a volume find the same one.
+fn lock() -> (common::Lock, common::BusLock) {
+    let tree = common::lock();
+    (tree, common::bus_lock())
 }
 
 /// How many read (or write) ends exist in live processes.
@@ -118,7 +131,7 @@ static LOCAL: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// In the parent, right after fork and still under the lock: the child inherits the open ends.
 pub fn to_child(child: u32) {
-    let _t = common::lock();
+    let _t = lock();
     let mut done: Vec<u64> = Vec::new();
     for &(_, a) in LOCAL.lock().expect("local fifos").iter() {
         if done.contains(&a) {
@@ -162,7 +175,7 @@ impl Fifo {
             1 => (false, true),
             _ => (true, true),
         };
-        let _t = common::lock();
+        let _t = lock();
         let a = ring_of(key)?;
         let r = ring(a);
         if write && !read && without_wait && ends(r, false) == 0 {
@@ -200,7 +213,7 @@ impl Fifo {
 
     /// A blocking `open` of a single end waits for the other to show up.
     pub fn rendezvous(&self, gens: [u64; 2]) -> Option<i64> {
-        let _t = common::lock();
+        let _t = lock();
         let a = ring(self.ring);
         if self.read && self.write {
             return Some(0);
@@ -215,7 +228,7 @@ impl Fifo {
 
     /// (read, write) for poll.
     pub fn ready(&self) -> (bool, bool) {
-        let _t = common::lock();
+        let _t = lock();
         let a = ring(self.ring);
         let read = self.read && (a.written > a.read || ends(a, true) == 0);
         let write =
@@ -228,6 +241,7 @@ impl Fifo {
         if !self.read {
             return Some(-EBADF);
         }
+        let _b = common::bus_lock();
         let a = ring(self.ring);
         let used = (a.written - a.read) as usize;
         if used == 0 {
@@ -247,6 +261,7 @@ impl Fifo {
         if !self.write {
             return Some(-EBADF);
         }
+        let _b = common::bus_lock();
         let a = ring(self.ring);
         if ends(a, false) == 0 {
             return Some(-EPIPE);
@@ -268,7 +283,7 @@ impl Fifo {
 
     /// Bytes waiting to be read (`FIONREAD`).
     pub fn used(&self) -> usize {
-        let _t = common::lock();
+        let _t = lock();
         let a = ring(self.ring);
         (a.written - a.read) as usize
     }
@@ -295,7 +310,7 @@ impl Drop for Fifo {
     fn drop(&mut self) {
         // Whoever sleeps on it sees the end of file or the broken pipe.
         let key = self.key;
-        let _t = common::lock();
+        let _t = lock();
         {
             let mut l = LOCAL.lock().expect("local fifos");
             if let Some(i) = l.iter().position(|&(_, a)| a == self.ring) {
@@ -306,19 +321,19 @@ impl Drop for Fifo {
         let _ = count(a, self_pid(), -i64::from(self.read), -i64::from(self.write));
         maybe_release(self.key, self.ring);
         drop(_t);
-        bell::ring(key);
+        bell::ring_shared(key);
     }
 }
 
 /// For `SCM_RIGHTS`: the end is marked as in flight (pid 0) until someone receives it.
 pub fn in_flight(f: &Fifo) {
-    let _t = common::lock();
+    let _t = lock();
     let _ = count(ring(f.ring), 0, i64::from(f.read), i64::from(f.write));
 }
 
 /// The descriptor arrived: the end is no longer in flight.
 pub fn receive(key: u64, read: bool, write: bool, name: String) -> Result<Fifo, i64> {
-    let _t = common::lock();
+    let _t = lock();
     let a = ring_of(key)?;
     let r = ring(a);
     count(r, self_pid(), i64::from(read), i64::from(write))?;
@@ -336,20 +351,25 @@ pub fn receive(key: u64, read: bool, write: bool, name: String) -> Result<Fifo, 
 
 /// Waits until `attempt` yields a result, is interrupted, or the descriptor does not wait.
 /// With `key`, sleeps on its bell, and rings it once `attempt` succeeds.
-pub fn wait(without_wait: bool, key: Option<u64>, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
+pub fn wait(without_wait: bool, key: Option<u64>, attempt: impl FnMut() -> Option<i64>) -> i64 {
+    wait_on(without_wait, key.map_or(0, bell::of), attempt)
+}
+
+/// The same, on the bell of `mask` (see `bell`; 0 is none).
+pub fn wait_on(without_wait: bool, mask: u32, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
     let mut listening: Option<bell::Listening> = None;
     loop {
         if let Some(l) = &listening {
             l.reset();
         }
         let result = {
-            let _t = common::lock();
+            let _t = lock();
             attempt()
         };
         if let Some(r) = result {
             drop(listening);
-            if let Some(k) = key.filter(|_| r >= 0) {
-                bell::ring(k);
+            if r >= 0 {
+                bell::sound(mask);
             }
             return r;
         }
@@ -360,7 +380,7 @@ pub fn wait(without_wait: bool, key: Option<u64>, mut attempt: impl FnMut() -> O
             return -ERESTART;
         }
         if listening.is_none() {
-            listening = Some(bell::listen(key.map_or(0, bell::of)));
+            listening = Some(bell::listen(mask));
             continue;
         }
         let bells: Vec<_> = listening.iter().flat_map(|l| l.handles()).collect();

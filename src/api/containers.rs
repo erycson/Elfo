@@ -1105,7 +1105,7 @@ fn sample(name: &str) -> Sample {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
     match c::running(name) {
         Some(pid) => {
-            let pids: Vec<u32> = crate::procs::tree(pid).iter().map(|p| p.pid).collect();
+            let pids: Vec<u32> = crate::procs::container(pid).iter().map(|p| p.pid).collect();
             Sample {
                 cpu_nanos: crate::procs::cpu_time(pid) * 100,
                 wall_nanos: at.saturating_mul(cpus),

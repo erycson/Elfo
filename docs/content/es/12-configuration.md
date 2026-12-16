@@ -46,7 +46,7 @@ El cargador define estas variables para sus propios procesos hijos. No las defin
 | `ELFO_SERVICE`, `ELFO_PROJECT` | Servicio y proyecto de Compose |
 | `ELFO_SUPERVISED` | Marca una ejecución bajo el supervisor de reinicio |
 | `ELFO_TEE_LOG` | Hace que una ejecución en primer plano copie su salida al log del contenedor |
-| `ELFO_LIMIT_CPU_RATE`, `ELFO_LIMIT_CPU_WEIGHT`, `ELFO_LIMIT_CPUSET`, `ELFO_OOM_DISABLE` | Límites de CPU y de OOM tomados del manifiesto |
+| `ELFO_LIMIT_CPU_RATE`, `ELFO_LIMIT_CPU_WEIGHT`, `ELFO_LIMIT_CPUSET`, `ELFO_CGROUP` | Límites de CPU y de memoria tomados del manifiesto |
 | `ELFO_TEE_ROTATE`, `ELFO_TEE_QUIET` | Rotación del log; salida solo al log (contenedor desacoplado) |
 | `ELFO_PIDSLOT`, `ELFO_PIDNS`, `ELFO_IPCNS` | Número del proceso y espacios de PID e IPC compartidos |
 | `ELFO_HOSTNAME`, `ELFO_PORTS` | Hostname por defecto; puertos elegidos por el primer proceso |

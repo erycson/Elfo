@@ -54,13 +54,12 @@ pub struct Object {
 
 fn state<const N: usize>(node: &RamNode) -> [u64; N] {
     let mut b = [[0u8; 8]; N];
-    node.read_at(0, b.as_flattened_mut());
+    node.load(b.as_flattened_mut());
     b.map(u64::from_le_bytes)
 }
 
 fn write<const N: usize>(node: &RamNode, v: [u64; N]) -> Result<(), i64> {
-    node.write_at(0, v.map(u64::to_le_bytes).as_flattened())
-        .map(drop)
+    node.store(v.map(u64::to_le_bytes).as_flattened())
 }
 
 fn now(clock: u64) -> u64 {
@@ -87,7 +86,7 @@ impl Object {
     }
 
     pub fn event(initial: u64, semaphore: bool, without_wait: bool) -> Result<Arc<Object>, i64> {
-        let node = RamNode::new();
+        let node = RamNode::passable();
         write(&node, [initial])?;
         Ok(Object::new(Kind::Event { node, semaphore }, without_wait))
     }
@@ -96,7 +95,7 @@ impl Object {
         if sys::clock(clock).is_none() {
             return Err(-EINVAL);
         }
-        let node = RamNode::new();
+        let node = RamNode::passable();
         write(&node, [0, 0])?;
         Ok(Object::new(Kind::Clock { node, clock }, without_wait))
     }
@@ -170,6 +169,14 @@ impl Object {
     }
 
     /// For `SCM_RIGHTS`: kind, two data words and the handle, if any.
+    /// Whether it can go to a process of another container over `SCM_RIGHTS`.
+    pub fn crosses_containers(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Process { .. } | Kind::Fifo(_) | Kind::Event { .. } | Kind::Clock { .. }
+        )
+    }
+
     pub fn export(&self) -> ([u64; 3], Option<HANDLE>) {
         let esp = u64::from(self.without_wait.load(Relaxed)) << 8;
         match &self.kind {
@@ -263,9 +270,24 @@ impl Object {
         }
     }
 
+    /// The locks that guard what the object is.
+    fn held_lock(&self) -> (common::Lock, Option<common::BusLock>) {
+        match &self.kind {
+            Kind::Event { node, .. } | Kind::Clock { node, .. } => node.held_lock(),
+            _ => (common::lock(), None),
+        }
+    }
+
+    /// Before the descriptor goes to the container of root `root`.
+    pub fn deliver_to(&self, root: u32) {
+        if let Kind::Event { node, .. } | Kind::Clock { node, .. } = &self.kind {
+            node.deliver_to(root);
+        }
+    }
+
     /// Readiness for poll: (read, write).
     pub fn ready(&self) -> (bool, bool) {
-        let _t = common::lock();
+        let _t = self.held_lock();
         match &self.kind {
             Kind::Event { node, .. } => {
                 let [v] = state(node);
@@ -286,25 +308,25 @@ impl Object {
         }
     }
 
-    /// The key of its bell, if whoever changes it rings one.
-    pub fn bell(&self) -> Option<u64> {
+    /// The bell of who changes it, if they ring one (0: none). See `bell`.
+    pub fn bell(&self) -> u32 {
         match &self.kind {
-            Kind::Event { node, .. } => Some(node.meta.ino),
-            Kind::Fifo(f) => Some(f.key()),
-            _ => None,
+            Kind::Event { node, .. } => bell::shared(node.meta.ino),
+            Kind::Fifo(f) => bell::shared(f.key()),
+            _ => 0,
         }
     }
 
     /// Repeats `attempt` until it gives a result, the wait is interrupted or the descriptor does not wait.
     fn wait(&self, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
-        let bell = self.bell().map_or(0, bell::of);
+        let bell = self.bell();
         let mut listening: Option<bell::Listening> = None;
         loop {
             if let Some(l) = &listening {
                 l.reset();
             }
             {
-                let _t = common::lock();
+                let _t = self.held_lock();
                 if let Some(r) = attempt() {
                     drop(_t);
                     self.ring();
@@ -327,9 +349,7 @@ impl Object {
     }
 
     fn ring(&self) {
-        if let Some(key) = self.bell() {
-            bell::ring(key);
-        }
+        bell::sound(self.bell());
     }
 
     pub fn read(&self, buf: &mut [u8]) -> i64 {
@@ -337,7 +357,7 @@ impl Object {
             if buf.is_empty() {
                 return if f.read { 0 } else { -EBADF };
             }
-            return fifo::wait(self.without_wait.load(Relaxed), self.bell(), || {
+            return fifo::wait_on(self.without_wait.load(Relaxed), self.bell(), || {
                 f.try_le(buf)
             });
         }
@@ -402,7 +422,7 @@ impl Object {
         }
         let mut done = 0;
         while done < data.len() {
-            let r = fifo::wait(self.without_wait.load(Relaxed), self.bell(), || {
+            let r = fifo::wait_on(self.without_wait.load(Relaxed), self.bell(), || {
                 f.try_write(&data[done..])
             });
             if r < 0 {
@@ -418,7 +438,7 @@ impl Object {
         let Kind::Clock { node, clock } = &self.kind else {
             return Err(-EINVAL);
         };
-        let _t = common::lock();
+        let _t = node.held_lock();
         let [next, interval] = state(node);
         let t = now(*clock);
         let (_, next) = firings(next, interval, t);

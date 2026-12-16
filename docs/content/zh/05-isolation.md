@@ -43,7 +43,7 @@ Job 使用以下限制：`JOB_OBJECT_LIMIT_PROCESS_MEMORY`、`JOB_OBJECT_LIMIT_A
 `run <image>` 从 manifest 中设置它们（`mem_limit`、`pids_limit`、CPU 相关键和 `deploy.resources.limits`），`update` 可以在容器运行时修改。
 
 !!! note "内存限制作用于整个容器"
-    显式设置的限制（`-m`、`mem_limit`、`update`、`ELFO_LIMIT_MEMORY`）约束容器所有进程的物理内存总量：父进程监视它，并像 Linux 的 OOM killer 一样用 `SIGKILL` 杀死最大的进程（`--oom-kill-disable` 可关闭）。Job 本身的提交限制按进程计算，设为该值再加 1 GiB。没有显式限制时，只有 Job 的按进程限制生效。
+    显式设置的限制（`-m`、`mem_limit`、`update`、`ELFO_LIMIT_MEMORY`）是覆盖容器所有进程的 cgroup。Windows 内核用硬性工作集上限把它们的物理内存压在限制之内，因此永远不会超出；放不下的部分换出到页面文件，最多为 `--memory-swap` 给出的 swap（未指定时与限制相同，`-1` 表示不设上限）。超过内存加 swap 后，OOM killer 杀死 badness（大小和 `oom_score_adj`）最高的进程，该进程以 137 退出，置位 `OOMKilled` 并发出 `oom` 事件；使用 `--oom-kill-disable` 时则挂起它，直到 `update` 给出更多内存。没有显式限制时，只有 Job 的按进程限制生效。
 
 ### 卷与文件代理
 
@@ -57,14 +57,17 @@ guest 自己打开其卷中的文件，速度与原生 Windows 程序相同。�
 
 | 设置 | 效果 |
 | --- | --- |
-| `mem_limit`、`deploy.resources.limits.memory`、`-m` | 整个容器的限制：超过时用 `SIGKILL` 杀死最大的进程。`memswap_limit` 用 RAM 加 swap 的总量替换它；`-1` 取消限制 |
+| `mem_limit`、`deploy.resources.limits.memory`、`-m`、`memswap_limit` | 整个容器的内存 cgroup：硬性物理限制，swap 最多为 `memswap_limit` 减去限制，之后由 OOM killer 处理 |
 | `pids_limit`、`deploy.resources.limits.pids`、`--pids-limit` | Job 的活动进程数限制 |
 | `cpus`、`cpu_quota`/`cpu_period`、`cpu_percent`、`deploy.resources.limits.cpus` | Job 的 CPU 硬上限。没有 `cpuset` 时，进程还会固定在一小组性能核心上（CPU Sets；`nproc` 仍显示全部处理器），让唤醒不必跨越整台机器 |
 | `cpu_shares` | Job 的 CPU 权重 |
 | `cpuset`、`cpu_count` | Job 的 CPU 亲和性 |
 | `ulimits`、`shm_size`、`blkio_config` 速率 | 由加载器执行：打开文件数、文件大小、进程数、`/dev/shm` 大小、I/O 速率 |
-| `blkio_config` 权重、`mem_swappiness`、`mem_reservation`、`cpu_rt_*`、`cpuset_mems` | 像 Docker 一样校验，guest 可见；Windows 不做强制 |
-| `oom_kill_disable`、`oom_score_adj` | `oom_kill_disable` 关闭 OOM killer；`oom_score_adj` 在 `/proc` 中可见，但不影响杀死哪个进程 |
+| `mem_reservation`、`mem_swappiness` | 预留值是工作集的硬性下限；swappiness 设置页面的内存优先级 |
+| `blkio_config` 权重与按设备权重、`--blkio-weight`、`--blkio-weight-device` | 同时做磁盘 I/O 的容器按权重比例分享磁盘（未设置时为 100），由加载器调度。容器只看到一块磁盘，因此该磁盘的按设备条目会取代权重 |
+| `cpuset_mems` | 匿名内存分配在这些 NUMA 节点上；机器没有的节点会被拒绝 |
+| `cpu_rt_*` | 丢弃并给出警告，与 Docker 在 cgroup v2 主机上一致 |
+| `oom_kill_disable`、`oom_score_adj` | `oom_kill_disable` 改为挂起而不是杀死；`oom_score_adj` 在 `/proc` 中可见，并影响选择杀死哪个进程（-1000 永远不会被选中） |
 | `privileged`、`cap_add`、`cap_drop`、`security_opt`、`group_add`、`sysctls` | 由加载器模拟（见[容器](containers.md)）；绝不会放宽 AppContainer |
 | `pid`、`ipc` | `pid: host` 和 `container:x` 共享 PID namespace（`/proc`、信号）；`ipc: shareable`、`host` 和 `container:x` 共享 SysV IPC、POSIX 队列和 `/dev/shm` |
 
@@ -87,6 +90,6 @@ Dockerfile 的 `RUN` 步骤使用 `ELFO_SANDBOX=0` 运行 `elfo run`。Docker �
 - AppContainer、卷权限和代理限制了 guest 能够访问主机上的哪些内容：卷之外的文件，以及按容器网络划分的网络访问。
 - guest 和加载器共享同一个 Windows 进程。guest 可以运行任意原生代码，因此 guest 的受限程度仅取决于其外围的 AppContainer 令牌。这里没有虚拟机边界。
 - Windows 内核漏洞或 AppContainer 本身的弱点超出了 Elfo 的控制范围。
-- 内存限制由加载器执行（每 1 到 50 ms（容器越接近限制，检查越频繁） 检查一次物理内存），而不是由内核执行。在 guest 自己进程内执行的限制（ulimits、I/O 速率）无法阻挡恶意代码。
+- 物理内存由 Windows 内核限制；内存加 swap 的总量由加载器每隔几毫秒测量一次，因此只用零填充页面并立即结束的进程可能在未被发现的情况下超出。在 guest 自己进程内执行的限制（ulimits、I/O 速率）无法阻挡恶意代码。
 - 不要把 Elfo 当作像虚拟机那样用来隔离恶意代码的沙盒。把它用于你原本会在普通容器中运行的代码，并且对 `run` 保持 `ELFO_SANDBOX` 为默认值。
 - `exec` 仅适用于正在运行的容器。`cp`、`diff`、`export` 和 `commit` 也适用于已停止的容器:可写层保存在容器记录中,`start` 会把它还原。

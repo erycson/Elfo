@@ -44,10 +44,32 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 - 除非该位置已经挂载了其他内容，否则镜像的 `VOLUME` 会成为匿名卷。
 - tmpfs 挂载是 RAM 中的目录，默认模式 1777。`size`、`mode`、`uid` 和 `gid` 选项会生效；其他挂载标志不改变任何东西。其内容不属于可写层。
 - 只读挂载会被强制执行。
+- 挂载点在 `/proc/mounts`、`/proc/self/mountinfo`、`df`、`statfs` 和 `st_dev` 中的表现与 Docker 一致：overlay 根目录、`/proc`、`/dev`、`/sys`、cgroup、带大小的 `/dev/shm`、卷和绑定挂载、`/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf` 以及每个 tmpfs（未指定 `size` 时为内存的一半）。
 
 ### Copy-up
 
 当具名卷或匿名卷（位于 `ELFO_HOME\volumes` 下）为空、非只读且没有缓存时，Elfo 会像 Docker 那样，用镜像中该挂载点的内容填充它。Bind mount 和只读卷永远不会被触及。
+
+同时运行并挂载同一个卷或文件夹的容器像在 Linux 上一样在那里互通：FIFO、Unix 套接字（包括 `SO_PEERCRED` 和通过 `SCM_RIGHTS` 传递的描述符）、`inotify` 监视，以及用 `chmod` 和 `chown` 设置的权限和属主。抽象套接字名称属于网络命名空间，因此只有共享网络命名空间的容器才能访问。`memfd`、`eventfd` 和 `timerfd` 描述符同样可以传递：接收方共享同一份内容、映射或计数器，即使发送方已经结束。唯一不能传递的是容器自身内存文件系统中的文件（它不与其他容器共享的 `tmpfs` 或 `/dev/shm`）：`sendmsg` 返回 `EOPNOTSUPP`。
+
+Windows 上的程序在绑定挂载中做出的改动（编辑器保存文件、`git checkout`、构建）会在监视它的容器中产生 `inotify` 事件，因此文件监视器和热重载可以工作：`IN_CREATE`、`IN_MODIFY`、`IN_CLOSE_WRITE`、`IN_ATTRIB`、`IN_DELETE`、`IN_MOVED_FROM` 和 `IN_MOVED_TO`。Windows 不会告知文件何时被打开或关闭，因此对这些改动，`IN_OPEN` 随第一次写入到来，`IN_CLOSE_WRITE` 在文件静止 100 毫秒后到来；只修改时间且两个时间仍相同的改动按写入上报。
+
+### 卷驱动选项
+
+`docker volume create --opt` 和 Compose 的 `driver_opts` 接受 Docker `local` 驱动接受的选项：
+
+| 选项 | 挂载 |
+| --- | --- |
+| `type=tmpfs`、`o=size=,mode=,uid=,gid=` | 内存，由同时挂载该卷的容器共享（第一个容器用其镜像中该路径的内容填充）；最后一个停止时消失 |
+| `type=none`、`o=bind`、`device=<文件夹>` | 主机上的文件夹 |
+| `type=cifs`、`device=//server/share[/dir]`、`o=username=,password=,domain=,addr=,vers=,port=` | Windows 共享，通过 Windows SMB 客户端访问；未给出 `username` 时使用你当前会话的凭据。445 以外的 `port` 需要 Windows 11 24H2 或 Server 2025。Windows 会协商双方都支持的最新方言：`vers` 高于服务器所支持版本时挂载失败 |
+| `type=nfs` 或 `nfs4`、`device=:/export`、`o=addr=,vers=,port=,mountport=,ro,soft,nolock` | 服务器的导出目录，通过 Elfo 自带的 NFS 客户端访问（不需要 Windows 功能或管理员权限） |
+
+驱动不认识的选项在创建卷时被拒绝。
+
+#### NFS
+
+Elfo 支持 NFSv3（含挂载协议，锁使用 NLM）以及 NFSv4.0、4.1 和 4.2，基于 TCP（NFSv3 也支持 UDP，即 `proto=udp`），支持 IPv4 和 IPv6（`addr=fd00::1`、`proto=tcp6`），使用 `AUTH_SYS`；未指定 `vers` 时先尝试版本 4，再尝试版本 3。除非指定 `soft`，挂载均为 `hard`。来宾在每次查找、列目录和读取时看到服务器上文件的当前状态，因此其他客户端的修改立即可见；空的导出目录会收到镜像在挂载点上的文件（指定 `nocopy` 时除外）；打开状态下被删除的文件以 `.nfs…` 名称保留到最后一次关闭；`fcntl` 和 `flock` 锁也会向服务器申请。程序通过共享映射写入的内容在 `msync`、`munmap`、`close` 和退出时送达服务器，并且每 5 秒写回一次。服务器重启后，已持有的锁会在其宽限期内重新取回（版本 4 使用 `CLAIM_PREVIOUS` 和 reclaim 锁，版本 3 使用 NLM reclaim，通过写入验证值的变化发现重启）。`sec=krb5` 被拒绝；与 Linux 一样，基于 UDP 的版本 4 也被拒绝。
 
 ## MAP_SHARED 与回写
 

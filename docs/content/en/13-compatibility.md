@@ -19,7 +19,7 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 ## Also like Docker
 
 - `-P` publishes the image's exposed ports, and UDP ports and `host_ip` are honored.
-- Memory, CPU, pids, ulimits, shared memory and I/O rate limits are applied, and `update` changes them while the container runs. The memory limit covers the whole container, with an OOM killer, and `--memory-swap` sets the RAM plus swap total. `mem_swappiness`, `mem_reservation` and block I/O weights are validated and reported, not enforced (see [Isolation](isolation.md)).
+- Memory, CPU, pids, ulimits, shared memory and I/O rate limits are applied, and `update` changes them while the container runs. The memory limit is a cgroup of the whole container, held by the Windows kernel, with swap (`--memory-swap`), an OOM killer and `--oom-kill-disable`. `mem_reservation` and `mem_swappiness` act as working set minimum and memory priority, and block I/O weights are proportions between containers (see [Isolation](isolation.md)).
 - Capabilities, groups, sysctls, `init`, fixed IP and MAC addresses, namespace modes, devices and `--sig-proxy`: see [Containers](containers.md).
 - `--ansi`, `--compatibility`, `--all-resources`, `--parallel` and the `config --no-*` flags work as described in [Containers](containers.md).
 - GPU device reservations (`deploy.resources.reservations.devices`, `gpus`) give the container the card (see [Graphics card](containers.md#graphics-card)); `credential_spec` is refused as by Docker for Linux containers. Bind `propagation`, `selinux` and `recursive` change nothing, as on a host without SELinux or submounts.
@@ -27,5 +27,5 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 ## Still different
 
 - The Docker API (`elfo api`) has no BuildKit service: `docker build` needs `DOCKER_BUILDKIT=0`. `docker rename` of a running container is refused.
-- The memory limit is enforced by the loader instead of the kernel: it checks every 1 to 50 ms, more often near the limit, so use can briefly exceed it.
+- Memory plus swap counts the pages with content and the data of every `read`. A page a program fills with zeros by its own instructions (`memset` on new memory) is given back by Windows if it pages it out before the loader looks, and is then not counted.
 - The build forwards no SSH agent, makes no attestations and keeps its cache only in folders, not in a registry.

@@ -8,9 +8,11 @@ pub(crate) mod disk;
 mod dns;
 pub mod etc;
 pub mod fifo;
+mod hostwatch;
 pub mod inotify;
 pub mod locks;
 mod meta;
+pub mod mounts;
 pub mod netlink;
 mod objects;
 pub mod ops;
@@ -217,7 +219,204 @@ pub fn init(root: PathBuf, tmpfs: &[String]) {
 pub fn share_ipc() {
     if crate::ram::common::join() {
         with(|t| t.ram.share_shm(crate::limits::shm_size()));
-        crate::ram::adopt();
+        crate::ram::adopt(crate::ram::common::bases()[0]);
+    }
+}
+
+/// Mounts the `tmpfs` volumes `(mount point, volume, nocopy)`: the memory of each is the one the
+/// other running containers that use it have. The first of them fills it with what the image
+/// has there.
+pub fn share_volumes(
+    volumes: &[(String, String, bool)],
+    nfs: &[crate::compose::NfsMount],
+) -> Result<(), String> {
+    if volumes.is_empty() && nfs.is_empty() {
+        return Ok(());
+    }
+    // Another `ELFO_HOME` is another host: its volumes are apart.
+    let home = std::env::var("ELFO_HOME")
+        .unwrap_or_default()
+        .to_lowercase();
+    let keys: Vec<u64> = volumes
+        .iter()
+        .map(|(_, name, _)| {
+            format!("{home}\n{name}")
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+                    (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3)
+                })
+        })
+        .collect();
+    let bases = crate::ram::common::attach(&keys)?;
+    let _t = crate::ram::common::lock();
+    let mut mounted = Vec::new();
+    for ((guest, _, nocopy), base) in volumes.iter().zip(bases) {
+        let Some(guest) = norm(guest) else { continue };
+        let (volume, fresh) = Space::volume(base);
+        with(|t| fill_volume(t, &guest, volume, fresh, *nocopy));
+        crate::ram::adopt(base);
+        mounted.push((guest, volume));
+    }
+    // Each NFS volume has a namespace of its own, which mirrors the server's.
+    let mut remote = Vec::new();
+    let mut images = Vec::new();
+    for v in nfs {
+        let Some(guest) = norm(&v.guest) else {
+            continue;
+        };
+        let (index, version, transport) = crate::nfs::client::index_of(&v.name)
+            .map_err(|_| format!("nfs volume {}: not mounted", v.name))?;
+        let space = Space::new();
+        let prefix = format!("{guest}/");
+        // What the image has there, which an empty volume receives.
+        with(|t| {
+            let mut entries = Vec::new();
+            for path in std::iter::once(guest.clone()).chain(t.ram.paths(&prefix)) {
+                if let Some(entry) = t.ram.remove(&path) {
+                    entries.push((path, entry));
+                }
+            }
+            if !v.nocopy && !v.read_only && entries.len() > 1 {
+                images.push((prefix.clone(), entries));
+            }
+        });
+        mounted.push((guest.clone(), space));
+        remote.push(crate::nfs::client::Mount {
+            guest: guest.clone(),
+            index,
+            space,
+            read_only: v.read_only,
+        });
+        crate::nfs::client::register_mount(
+            &guest,
+            &v.source,
+            (version, transport),
+            v.read_only,
+            &v.address,
+        );
+    }
+    Space::mount(mounted);
+    let _ = NFS_SOURCES.set(
+        nfs.iter()
+            .filter_map(|v| Some((norm(&v.guest)?, format!("{}{}", v.address, v.source))))
+            .collect(),
+    );
+    let points: Vec<String> = remote.iter().map(|m| m.guest.clone()).collect();
+    crate::nfs::client::register(remote);
+    for point in points {
+        crate::nfs::client::refresh(&point);
+    }
+    for (prefix, entries) in images {
+        with(|t| copy_up(t, &prefix, &entries)).map_err(|e| {
+            let error = std::io::Error::from_raw_os_error(-e as i32).kind();
+            format!("copying the image's files to the volume at {prefix}: {error}")
+        })?;
+    }
+    Ok(())
+}
+
+/// Sends the image's files of a mount point to the server, if its export is empty.
+fn copy_up(t: &mut Table, prefix: &str, entries: &[(String, RamEntry)]) -> Result<(), i64> {
+    use crate::nfs::client;
+    if !t.ram.children(prefix).is_empty() {
+        return Ok(());
+    }
+    // The names already sent, so that two names of one file stay two names of one.
+    let mut sent: BTreeMap<u64, &str> = BTreeMap::new();
+    for (i, (path, entry)) in entries.iter().enumerate() {
+        let attr = entry.no().meta.attr();
+        // The first is the mount point itself, which exists.
+        if i > 0 {
+            if let Some(first) = sent.get(&entry.no().address()) {
+                client::link(first, path)?;
+                continue;
+            }
+            let target = match entry {
+                RamEntry::Link(_, target) => target.as_str(),
+                _ => "",
+            };
+            client::create(path, attr.mode, target)?;
+            sent.insert(entry.no().address(), path);
+        }
+        let node = Arc::clone(t.ram.get(path).ok_or(-EIO)?.no());
+        if let RamEntry::File(from) = entry {
+            let mut buf = vec![0; 1 << 17];
+            let mut at = 0;
+            loop {
+                let n = from.read_local(at, &mut buf);
+                if n == 0 {
+                    break;
+                }
+                client::write(&node, at, &buf[..n])?;
+                at += n as u64;
+            }
+        }
+        // A link has no mode of its own.
+        let mode = (!matches!(entry, RamEntry::Link(..))).then_some(attr.mode & 0o7777);
+        let owner = (Some(attr.uid), Some(attr.gid));
+        client::set(&node, mode, owner, None, (None, Some(attr.mtime)))?;
+    }
+    Ok(())
+}
+
+/// Moves what the image has at `guest` into the volume if it is new, and hides it otherwise.
+fn fill_volume(t: &mut Table, guest: &str, volume: Space, fresh: bool, nocopy: bool) {
+    let prefix = format!("{guest}/");
+    let inside = t.ram.paths(&prefix);
+    if fresh {
+        // The files copied so far, so that two names of one stay two names of one.
+        let mut copies: BTreeMap<u64, Node> = BTreeMap::new();
+        for path in std::iter::once(guest.to_string()).chain(inside.iter().cloned()) {
+            if nocopy && path != guest {
+                break;
+            }
+            let Some(entry) = t.ram.get(&path) else {
+                continue;
+            };
+            let key = match &path[guest.len()..] {
+                "" => "/".to_string(),
+                rest => rest.to_string(),
+            };
+            let old = entry.no();
+            let new = copies.entry(old.meta.ino).or_insert_with(|| {
+                let attr = old.meta.attr();
+                let new = volume.file(attr.mode);
+                if let RamEntry::File(_) = entry {
+                    copy_contents(old, &new);
+                }
+                if let RamEntry::Link(_, target) = &entry {
+                    new.define_target(target);
+                }
+                new.meta.change(|a| {
+                    let nlink = a.nlink;
+                    *a = attr;
+                    a.nlink = nlink;
+                });
+                new
+            });
+            let new = Arc::clone(new);
+            let entry = match entry {
+                RamEntry::Dir(_) => RamEntry::Dir(new),
+                RamEntry::Link(_, target) => RamEntry::Link(new, target),
+                RamEntry::File(_) => RamEntry::File(new),
+            };
+            volume.insert(key, entry);
+        }
+    }
+    for path in inside {
+        t.ram.remove(&path);
+    }
+}
+
+fn copy_contents(from: &RamNode, to: &RamNode) {
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut at = 0;
+    loop {
+        let n = from.read_at(at, &mut buffer);
+        if n == 0 || to.write_at(at, &buffer[..n]).is_err() {
+            return;
+        }
+        at += n as u64;
     }
 }
 
@@ -343,6 +542,12 @@ pub fn in_volume(guest: &str) -> bool {
     volume_of(guest).is_some()
 }
 
+/// Whether a volume is mounted exactly at `guest`: Linux answers EBUSY to removing or moving
+/// the mount point itself.
+fn is_volume_target(guest: &str) -> bool {
+    volume_of(guest).is_some_and(|(_, rest)| rest.is_empty())
+}
+
 /// With `read_only: true` the root is read-only except for these prefixes (the `tmpfs` mounts).
 static READ_ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
@@ -365,6 +570,9 @@ pub fn set_read_only(writable: &[String]) {
 
 /// Is the path on a volume mounted read-only, or on a read-only root?
 fn volume_ro(guest: &str) -> bool {
+    if norm(guest).is_some_and(|g| crate::nfs::client::read_only(&g)) {
+        return true;
+    }
     if let Some((v, _)) = volume_of(guest) {
         return v.only_read;
     }
@@ -453,6 +661,50 @@ fn host_name(name: &str) -> String {
 }
 
 /// The folder the guest sees as `/`, for [`guest_of_host`].
+/// The mount points of the NFS volumes and what each mounts.
+static NFS_SOURCES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+/// The name other containers give the file at `guest` too, if they can see it: in a volume, a
+/// bind, or the /dev/shm of a shared IPC namespace. None for what only this container sees.
+pub fn shared_name(guest: &str) -> Option<String> {
+    let key = norm(guest)?;
+    let under = |point: &str| {
+        let rest = key.strip_prefix(point)?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| rest.to_string())
+    };
+    if let Some((v, rest)) = volume_of(&key) {
+        return Some(format!("{}{rest}", disk_name(&v.host)));
+    }
+    if let Some((base, rest)) = Space::shared(&key) {
+        return Some(format!("v{base:x}{rest}"));
+    }
+    let nfs = NFS_SOURCES.get().map_or(&[][..], Vec::as_slice);
+    if let Some((source, rest)) = nfs.iter().find_map(|(p, s)| Some((s, under(p)?))) {
+        return Some(format!("n{source}{rest}"));
+    }
+    let namespace = crate::ram::common::ipc_namespace()?;
+    under("/dev/shm").map(|rest| format!("s{namespace}{rest}"))
+}
+
+/// The name of the volume's folder `host` in [`shared_name`].
+fn disk_name(host: &std::path::Path) -> String {
+    let host = std::path::absolute(host).unwrap_or_else(|_| host.to_path_buf());
+    let host = host.to_string_lossy().replace('\\', "/");
+    format!("d{}", host.trim_end_matches('/'))
+}
+
+/// What tells the file at `guest`, of inode `ino`, apart from any other, the same in every
+/// container that sees it: what a FIFO or a socket there meets at.
+pub fn identity(guest: &str, ino: u64) -> u64 {
+    // Each container mirrors an NFS volume with inodes of its own: the name is what they share.
+    match shared_name(guest).filter(|n| n.starts_with('n')) {
+        Some(name) => name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+            (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3)
+        }),
+        None => ino,
+    }
+}
+
 static HOST_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Where an absolute Windows link target is for the guest: inside a volume or the root, its path
@@ -1364,18 +1616,27 @@ fn open_ram(
             if flags & O_CREAT == 0 {
                 return -ENOENT;
             }
-            let n: Node = RamNode::new();
-            n.meta.change(|a| a.mode = S_IFREG | perm);
-            t.ram
-                .insert(key.to_string(), RamEntry::File(Arc::clone(&n)));
-            n
+            if crate::nfs::client::is_remote(key) {
+                let made = crate::nfs::client::create(key, S_IFREG | perm, "");
+                match (made, t.ram.get(key)) {
+                    (Err(e), _) if e != -EEXIST || flags & O_EXCL != 0 => return e,
+                    (_, Some(RamEntry::File(n))) => n,
+                    _ => return -EIO,
+                }
+            } else {
+                let n: Node = t.ram.node(key, S_IFREG | perm);
+                t.ram
+                    .insert(key.to_string(), RamEntry::File(Arc::clone(&n)));
+                n
+            }
         }
     };
     if flags & O_DIRECTORY != 0 {
         return -ENOTDIR;
     }
     if node.meta.stat(0).mode & S_IFMT == S_IFIFO {
-        return open_fifo(t, node.meta.ino, Some(Arc::clone(&node)), key, flags, fifo);
+        let id = identity(key, node.meta.ino);
+        return open_fifo(t, id, Some(Arc::clone(&node)), key, flags, fifo);
     }
     if writing
         && flags & O_TRUNC != 0
@@ -1387,8 +1648,8 @@ fn open_ram(
         &mut t.fds,
         Fd::Ram {
             mark: locks::Mark::ram(node.meta.ino),
+            pos: node.cursor(),
             node,
-            pos: Cursor::new(),
             readable: acc != O_WRONLY,
             writable: writing,
             append: flags & O_APPEND != 0,
@@ -1400,9 +1661,13 @@ fn open_ram(
 /// Reads from a RAM file starting at `*pos` and advances the cursor.
 fn ram_read(node: &Node, pos: &Cursor, buf: &mut [u8]) -> i64 {
     let mut p = pos.lock().expect("no error");
-    let n = node.read_at(*p, buf);
-    *p += n as u64;
-    n as i64
+    match node.read_checked(*p, buf) {
+        Ok(n) => {
+            *p += n as u64;
+            n as i64
+        }
+        Err(e) => e,
+    }
 }
 
 /// Lists a disk directory with "." and ".." first (like Linux), then by name. The
@@ -1518,34 +1783,101 @@ fn watch_fd(fd: u64, bits: u32) {
     }
 }
 
-pub fn close(fd: u64) -> i64 {
-    if inotify::active() {
-        let bits = with_fd(fd, |e| match e {
-            Fd::File { writable, .. } | Fd::Ram { writable, .. } => Some(if *writable {
+/// The mark of the open file description of a file or folder.
+fn description(e: &Fd) -> Option<&locks::Mark> {
+    match e {
+        Fd::File { mark, .. } | Fd::Ram { mark, .. } | Fd::Dir { mark, .. } => Some(mark),
+        _ => None,
+    }
+}
+
+/// The close event of `e`, if the `here` descriptors of this process that share its
+/// description are all that is left of it.
+fn closing(e: &Fd, here: usize) -> Option<(u32, String, bool)> {
+    let (bits, name, dir) = match e {
+        Fd::File { writable, name, .. } | Fd::Ram { writable, name, .. } => {
+            let bits = if *writable {
                 inotify::IN_CLOSE_WRITE
             } else {
                 inotify::IN_CLOSE_NOWRITE
-            }),
-            Fd::Dir { .. } => Some(inotify::IN_CLOSE_NOWRITE),
-            _ => None,
-        });
-        if let Ok(Some(bits)) = bits {
-            watch_fd(fd, bits);
+            };
+            (bits, name, false)
+        }
+        Fd::Dir { name, .. } => (inotify::IN_CLOSE_NOWRITE, name, true),
+        _ => return None,
+    };
+    (description(e)?.closing(here) && inotify::active()).then(|| (bits, name.clone(), dir))
+}
+
+/// Lets go of descriptors taken out of the table, telling inotify of those that were the last.
+fn released(entries: impl IntoIterator<Item = Fd>) {
+    for e in entries {
+        let event = closing(&e, 1);
+        drop(e);
+        if let Some((bits, name, dir)) = event {
+            inotify::event(bits, &name, dir);
         }
     }
-    with(|t| match t.fds.get_mut(fd as usize) {
+}
+
+/// The process is ending, and with it its descriptors.
+pub fn report_closed() {
+    if !inotify::active() {
+        return;
+    }
+    let events: Vec<_> = with(|t| {
+        let mut here = BTreeMap::new();
+        for e in t.fds.iter().flatten() {
+            if let Some(m) = description(e) {
+                here.entry(m.local_id()).or_insert((e, 0)).1 += 1;
+            }
+        }
+        here.values().filter_map(|&(e, n)| closing(e, n)).collect()
+    });
+    for (bits, name, dir) in events {
+        inotify::event(bits, &name, dir);
+    }
+}
+
+/// Before a fork: the child will hold the descriptions of the table too.
+pub fn share_descriptions() -> Vec<u64> {
+    with(|t| {
+        let mut seen = BTreeSet::new();
+        t.fds
+            .iter()
+            .flatten()
+            .filter_map(description)
+            .filter(|m| seen.insert(m.local_id()))
+            .map(locks::Mark::hand)
+            .collect()
+    })
+}
+
+pub fn close(fd: u64) -> i64 {
+    let flushed = with_fd(fd, |e| match e {
+        Fd::Ram { node, .. } if node.remote() != 0 => crate::nfs::client::flush_node(node),
+        _ => Ok(()),
+    })
+    .and_then(|r| r);
+    let gone = with(|t| match t.fds.get_mut(fd as usize) {
         Some(slot @ Some(_)) => {
             let socket = matches!(slot, Some(Fd::Socket(_)));
-            *slot = None;
+            let e = slot.take();
             if socket {
                 announce_sockets(&t.fds);
             }
             t.cloexec.remove(&(fd as usize));
             wait::forget(t, fd);
-            0
+            e
         }
-        _ => -EBADF,
-    })
+        _ => None,
+    });
+    let closed = if gone.is_some() { 0 } else { -EBADF };
+    released(gone);
+    match flushed {
+        Err(e) if closed == 0 => e,
+        _ => closed,
+    }
 }
 
 /// Entire contents of a guest file.
@@ -1614,12 +1946,13 @@ pub fn mark_cloexec(fd: u64, yes: bool) {
 
 /// execve: closes what has FD_CLOEXEC.
 pub fn close_in_exec() {
-    with(|t| {
+    let gone = with(|t| {
         let mut sockets = false;
+        let mut gone = Vec::new();
         for i in std::mem::take(&mut t.cloexec) {
             if let Some(slot) = t.fds.get_mut(i) {
                 sockets |= matches!(slot, Some(Fd::Socket(_)));
-                *slot = None;
+                gone.extend(slot.take());
                 sigio::forget(i as u64);
             }
         }
@@ -1636,7 +1969,9 @@ pub fn close_in_exec() {
         if sockets {
             announce_sockets(&t.fds);
         }
+        gone
     });
+    released(gone);
 }
 
 /// FIONREAD: bytes a read delivers without waiting (pipes and sockets).
@@ -1885,6 +2220,8 @@ pub fn in_child() {
         adjust(sockets);
         announce_sockets(&t.fds);
     });
+    crate::nfs::client::in_child();
+    inotify::follow_host();
 }
 
 /// The one-to-many SCTP sockets of the descriptor table, which a fork hands to the child.
@@ -1904,7 +2241,7 @@ pub fn sctp_hubs() -> Vec<Arc<socket::sctp::Hub>> {
 }
 
 /// `SCM_RIGHTS`: this thread's next send carries descriptors `fds`.
-pub fn attach_descriptors(fds: &[u64]) -> Result<(), i64> {
+pub fn attach_descriptors(fds: &[u64], to: u32) -> Result<(), i64> {
     with(|t| {
         // The other process only reaches what is on disk.
         overlay::everything_in_table(t);
@@ -1917,7 +2254,7 @@ pub fn attach_descriptors(fds: &[u64]) -> Result<(), i64> {
                     .ok_or(-EBADF)
             })
             .collect::<Result<_, _>>()?;
-        scm_rights::attach(scm_rights::pack(&inputs)?);
+        scm_rights::attach(scm_rights::pack(&inputs, to)?);
         Ok(())
     })
 }
@@ -1977,15 +2314,16 @@ fn install_with(entry: Fd, cloexec: bool) -> i64 {
 
 /// memfd_create: an unnamed RAM file.
 pub fn memfd(name: &str, cloexec: bool, sealable: bool) -> i64 {
-    let node = RamNode::new();
+    let node = RamNode::passable();
     node.meta.change(|a| a.mode = S_IFREG | 0o777);
     if sealable {
         node.define_seals(0);
     }
+    let node_cursor = node.cursor();
     let entry = Fd::Ram {
         mark: locks::Mark::ram(node.meta.ino),
         node,
-        pos: Cursor::new(),
+        pos: node_cursor,
         readable: true,
         writable: true,
         append: false,
@@ -2098,6 +2436,13 @@ fn registry(i: &signals::Info, r: &mut [u8]) {
 }
 
 /// read(fd, buf, n).
+/// The I/O limits of what was read from the disk.
+fn disk_read(n: usize) {
+    if n > 0 {
+        crate::limits::throttle(n as u64, false);
+    }
+}
+
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     let r = read_fd(fd, buf);
     if r > 0 {
@@ -2141,7 +2486,13 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
             ..
         } => match cache_drain(name) {
             Err(e) => e,
-            Ok(()) => f.read(buf).map_or_else(|e| io_errno(&e), |n| n as i64),
+            Ok(()) => f.read(buf).map_or_else(
+                |e| io_errno(&e),
+                |n| {
+                    disk_read(n);
+                    n as i64
+                },
+            ),
         },
         Fd::Mem { data, pos, .. } => {
             let n = buf.len().min(data.len().saturating_sub(*pos));
@@ -2153,8 +2504,15 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
             node,
             pos,
             readable: true,
+            name,
             ..
-        } => ram_read(node, pos, buf),
+        } => {
+            let n = ram_read(node, pos, buf);
+            if sized_tmpfs(name).is_none() {
+                disk_read(n.max(0) as usize);
+            }
+            n
+        }
         Fd::Dev { dev, .. } => read_device(*dev, buf) as i64,
         Fd::Dir { .. } => -EISDIR,
         _ => -EBADF,
@@ -2262,7 +2620,7 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
             if *append {
                 *p = node.size();
             }
-            crate::limits::throttle(data.len() as u64);
+            crate::limits::throttle(data.len() as u64, true);
             let n = match node.write_at(*p, data) {
                 Ok(n) => n,
                 Err(e) => return e,
@@ -2340,7 +2698,7 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
             writable: true,
             ..
         } => {
-            crate::limits::throttle(data.len() as u64);
+            crate::limits::throttle(data.len() as u64, true);
             node.write_at(off, data)
         }
         Fd::Dev { dev, .. } => write_device(*dev, data.len()),
@@ -2445,6 +2803,9 @@ pub fn fsync(fd: u64, data_only: bool) -> i64 {
         },
         // Without write access Windows does not flush; what there is to write went out through another
         // descriptor. RAM and devices have nothing to persist.
+        Fd::Ram { node, .. } if node.remote() != 0 => {
+            crate::nfs::client::flush_node(node).map_or_else(|e| e, |()| 0)
+        }
         Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. } | Fd::Dev { .. } => 0,
         _ => -EINVAL,
     })
@@ -2459,6 +2820,13 @@ const FALLOC_PUNCH_HOLE: u64 = 2;
 pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
     if (off as i64) < 0 || (len as i64) <= 0 {
         return -EINVAL;
+    }
+    let remote = with_fd(
+        fd,
+        |e| matches!(e, Fd::Ram { node, .. } if node.remote() != 0),
+    );
+    if remote == Ok(true) {
+        return -EOPNOTSUPP;
     }
     let punch = mode == FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE;
     if !(punch || mode == 0 || mode == FALLOC_KEEP_SIZE) {
@@ -2578,6 +2946,10 @@ fn sized_tmpfs(name: &str) -> Option<(&str, u64)> {
         if let Some(n) = crate::limits::num(&format!("tmpfs:{at}")) {
             return Some((at, n as u64));
         }
+        // Without `size=` a `tmpfs` holds up to half of the physical memory, as on Linux.
+        if at != "/dev/shm" && crate::limits::get(&format!("tmpfsown:{at}")).is_some() {
+            return Some((at, mounts::physical() / 2));
+        }
         if at == "/dev/shm" {
             let size = crate::ram::shared_shm_size().unwrap_or_else(crate::limits::shm_size);
             return Some((at, size));
@@ -2637,7 +3009,37 @@ fn check_size(name: &str, end: u64, current: u64) -> Result<(), i64> {
     {
         return Err(-ENOSPC);
     }
+    if end > current && sized_tmpfs(name).is_some() {
+        charge_tmpfs(end - current);
+    }
     Ok(())
+}
+
+/// tmpfs pages are memory of the cgroup, but a file that nobody maps is in no working set: tells
+/// the OOM killer, which runs outside, how much the `tmpfs` mounts hold each time they have
+/// grown by a few MiB.
+fn charge_tmpfs(more: u64) {
+    const STEP: u64 = 4 << 20;
+    static SAID_AT: AtomicU64 = AtomicU64::new(0);
+    if crate::limits::num("memory").is_none_or(|m| m <= 0)
+        || std::env::var_os(crate::status::VAR_CTL).is_none()
+    {
+        return;
+    }
+    let now = crate::ram::growth().saturating_add(more);
+    let said = SAID_AT.load(Ordering::Relaxed);
+    if now < said.saturating_add(STEP) {
+        return;
+    }
+    SAID_AT.store(now, Ordering::Relaxed);
+    let used: u64 = crate::limits::tmpfs_mounts()
+        .iter()
+        .map(String::as_str)
+        .chain(["/dev/shm"])
+        .map(used_under)
+        .sum();
+    let file = crate::status::ctl_dir().join("elfo-tmpfs");
+    let _ = std::fs::write(file, (used + more).to_string());
 }
 
 /// Limits of a write to a host file: `RLIMIT_FSIZE`, then the I/O rate.
@@ -2652,7 +3054,7 @@ fn disk_gate(f: &mut File, append: bool, off: Option<u64>, len: usize) -> Result
             return Err(-EFBIG);
         }
     }
-    crate::limits::throttle(len as u64);
+    crate::limits::throttle(len as u64, true);
     Ok(())
 }
 
@@ -2731,7 +3133,10 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
 /// fstat: metadata of a descriptor.
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
     if fd <= 2 && crate::tty::on() && with_fd(fd, |e| !matches!(e, Fd::Pty(_))) == Ok(true) {
-        return Ok(tty_stat());
+        return Ok(Stat {
+            dev: mounts::dev("/dev/pts/0"),
+            ..tty_stat()
+        });
     }
     enum Where {
         Ready(Stat),
@@ -2745,7 +3150,10 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             Ok(()) => disk::stat_handle(f).map_or_else(|_| Where::Path(name.clone()), Where::Ready),
         },
         Fd::Ram { node, .. } if overlay::eh(node) => Where::Ready(overlay::stat(node)),
-        Fd::Ram { node, .. } => Where::Ready(node.meta.stat(node.size())),
+        Fd::Ram { node, .. } => {
+            let size = node.size();
+            Where::Ready(node.meta.stat(size))
+        }
         Fd::Mem { data, name, .. } => Where::Ready(Stat::simple(
             S_IFREG | 0o444,
             data.len() as u64,
@@ -2770,7 +3178,23 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         Fd::Stdout => Where::Ready(pipe::stat_default(STD_OUTPUT_HANDLE, 2)),
         Fd::Stderr => Where::Ready(pipe::stat_default(STD_ERROR_HANDLE, 3)),
     })?;
+    let mut dev = 0;
+    let _ = with_fd(fd, |entry| {
+        match entry {
+            Fd::File { .. } | Fd::Ram { .. } | Fd::Mem { .. } => {
+                dev = mounts::dev(name_of(entry).as_ref());
+            }
+            // The same device `stat` of the name gives: `ttyname` compares the two.
+            Fd::Pty(p) if p.master => dev = mounts::dev("/dev/ptmx"),
+            Fd::Pty(_) => dev = mounts::dev("/dev/pts/0"),
+            Fd::Stdin | Fd::Stdout | Fd::Stderr if crate::tty::on() => {
+                dev = mounts::dev("/dev/pts/0");
+            }
+            _ => {}
+        }
+    });
     match location {
+        Where::Ready(s) if dev != 0 => Ok(Stat { dev, ..s }),
         Where::Ready(s) => Ok(s),
         Where::Path(c) => ops::stat_guest(&c),
         Where::Error(e) => Err(e),
@@ -2826,7 +3250,10 @@ fn wait_lock(
     loop {
         let r = with_fd(fd, |entry| match mount(entry)? {
             Some(p) => match marked(entry) {
-                Some((m, ..)) => m.attempt(p, run_blocking).map(|()| 0),
+                Some((m, ..)) => {
+                    m.attempt(p, run_blocking)?;
+                    lock_on_server(entry, m, p)
+                }
                 None => Ok(0),
             },
             // Pipe, socket and console: nobody to contend with.
@@ -2849,6 +3276,25 @@ fn wait_lock(
         }
     });
     -ERESTART
+}
+
+/// A lock on a server's file is also asked of the server, where other hosts see it.
+fn lock_on_server(e: &Fd, m: &locks::Mark, p: locks::Request) -> Result<i64, i64> {
+    let Fd::Ram { node, .. } = e else {
+        return Ok(0);
+    };
+    if node.remote() == 0 {
+        return Ok(0);
+    }
+    let owner = m.remote_owner(p.class, node.remote());
+    let (lock, write) = (p.write.is_some(), p.write == Some(true));
+    match crate::nfs::client::record_lock(node.remote(), owner, p.start, p.end, write, lock) {
+        Ok(true) => Ok(0),
+        refused => {
+            m.attempt(locks::Request { write: None, ..p }, false)?;
+            Err(refused.err().unwrap_or(-EAGAIN))
+        }
+    }
 }
 
 /// flock(fd, op).
@@ -3071,7 +3517,7 @@ impl Source {
                     f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
                     n
                 }
-                Source::Ram(node) => node.read_at(pos, &mut buf[done..]),
+                Source::Ram(node) => node.read_checked(pos, &mut buf[done..])?,
                 Source::Generated(data) => {
                     let start = (pos as usize).min(data.len());
                     let n = (buf.len() - done).min(data.len() - start);
@@ -3133,13 +3579,21 @@ fn pread_fd(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
             let before = f.stream_position().map_err(|e| io_errno(&e))?;
             let n = f.seek_read(buf, off).map_err(|e| io_errno(&e))?;
             f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
+            disk_read(n);
             Ok(n)
         }
         Fd::Ram {
             node,
             readable: true,
+            name,
             ..
-        } => Ok(node.read_at(off, buf)),
+        } => {
+            let n = node.read_checked(off, buf)?;
+            if sized_tmpfs(name).is_none() {
+                disk_read(n);
+            }
+            Ok(n)
+        }
         Fd::Dev { dev, .. } => Ok(read_device(*dev, buf)),
         Fd::Mem { data, .. } => {
             let start = (off as usize).min(data.len());
@@ -3346,7 +3800,8 @@ pub fn dup(fd: u64, min: u64) -> i64 {
 
 /// dup2(old, new): copies `old` to `new`, closing what was at `new`.
 pub fn dup2(old: u64, new: u64) -> i64 {
-    with(|t| {
+    let mut replaced = None;
+    let r = with(|t| {
         let copy = match t.fds.get(old as usize) {
             Some(Some(e)) => match clone_entry(e) {
                 Ok(c) => c,
@@ -3362,13 +3817,15 @@ pub fn dup2(old: u64, new: u64) -> i64 {
             t.fds.resize_with(n + 1, || None);
         }
         let socket = matches!(copy, Fd::Socket(_)) || matches!(t.fds[n], Some(Fd::Socket(_)));
-        t.fds[n] = Some(copy);
+        replaced = t.fds[n].replace(copy);
         t.cloexec.remove(&n);
         if socket {
             announce_sockets(&t.fds);
         }
         n as i64
-    })
+    });
+    released(replaced);
+    r
 }
 
 /// If `fd` is the guest's console (stdout=1 or stderr=2 in the table), returns the handle number.

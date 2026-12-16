@@ -265,6 +265,8 @@ pub fn execve(dirfd: u64, path: u64, argv: u64, envp: u64, flags: u64) -> i64 {
     });
     match r {
         Ok(p) => {
+            // The old program's memory goes: what it wrote is accounted first.
+            crate::charge::sync();
             *PENDING.lock().expect("exec mutex poisoned") = Some(Box::new(p));
             0
         }

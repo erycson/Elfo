@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 pub const INFINITY: u64 = u64::MAX;
@@ -207,6 +209,14 @@ impl Limits {
                 "OOM killer is disabled for the container, but no memory limit is set, this can result in the system running out of memory.".into(),
             );
         }
+        // As on a cgroup v2 host, which has no real-time group scheduling.
+        for (key, what) in [("rt_period", "period"), ("rt_runtime", "runtime")] {
+            if self.num(key).is_some_and(|v| v > 0) {
+                w.push(format!(
+                    "Your kernel does not support CPU real-time {what}. Cpu real-time {what} discarded."
+                ));
+            }
+        }
         if self.get("kernel_memory").is_some() {
             w.push(
                 "Your kernel does not support kernel memory limit. Limitation discarded.".into(),
@@ -216,20 +226,60 @@ impl Limits {
     }
 }
 
-/// `0-1,0` memory nodes: the machine has the single node 0, like a UMA host.
-pub fn mems(text: &str) -> Result<(), String> {
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetNumaHighestNodeNumber(highest: *mut u32) -> i32;
+}
+
+/// The memory nodes of the machine above node 0.
+fn highest_node() -> usize {
+    let mut n = 0u32;
+    // SAFETY: valid output.
+    unsafe { GetNumaHighestNodeNumber(&mut n) };
+    (n as usize).min(63)
+}
+
+/// The nodes of a `0-1,3` list of `--cpuset-mems`, a bit each.
+pub fn mems(text: &str) -> Result<u64, String> {
+    let highest = highest_node();
+    let available = match highest {
+        0 => "0".to_string(),
+        n => format!("0-{n}"),
+    };
+    let mut nodes = 0u64;
     for part in text.split(',') {
         let (a, b) = part.split_once('-').unwrap_or((part, part));
         let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) else {
             return Err(format!("Invalid value {text} for cpuset mems"));
         };
-        if a > b || b > 0 {
+        if a > b || b > highest {
             return Err(format!(
-                "Requested memory nodes are not available - requested {text}, available: 0"
+                "Requested memory nodes are not available - requested {text}, available: {available}"
             ));
         }
+        nodes |= (a..=b).fold(0, |m, n| m | 1u64 << n);
     }
-    Ok(())
+    Ok(nodes)
+}
+
+/// The nodes `cpuset_mems` keeps the container's memory on, 0 for any.
+static NODES: AtomicU64 = AtomicU64::new(0);
+
+/// The node for the next allocation, taken in turn; `None` for the system's choice.
+pub fn memory_node() -> Option<u32> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nodes = NODES.load(Relaxed);
+    if nodes == 0 {
+        return None;
+    }
+    let mut left = NEXT.fetch_add(1, Relaxed) % u64::from(nodes.count_ones());
+    (0..64).find(|n| {
+        nodes >> n & 1 != 0 && {
+            let found = left == 0;
+            left = left.wrapping_sub(1);
+            found
+        }
+    })
 }
 
 // ---- runtime (inside the container) ----------------------------------------------------
@@ -238,13 +288,41 @@ struct Runtime {
     kv: BTreeMap<String, String>,
     /// Current (soft, hard) for each resource.
     rlimits: [(u64, u64); 16],
-    /// Throttle: bytes/ops allowed per second (0 = free), window start and used.
+    /// Read and write throttle, and the block I/O weight.
+    io: [Rate; 2],
+    weight: u64,
+    stamp: Option<std::time::SystemTime>,
+}
+
+/// Bytes and operations allowed per second (0 = free), window start and used.
+struct Rate {
     bps: u64,
     iops: u64,
     window: Instant,
     used_bytes: u64,
     used_ops: u64,
-    stamp: Option<std::time::SystemTime>,
+}
+
+fn rate(kv: &BTreeMap<String, String>, direction: &str) -> Rate {
+    Rate {
+        bps: rate_of(kv, &[&format!("{direction}_bps"), "io_max_bandwidth"]),
+        iops: rate_of(kv, &[&format!("{direction}_iops"), "io_max_iops"]),
+        window: Instant::now(),
+        used_bytes: 0,
+        used_ops: 0,
+    }
+}
+
+/// The containers see one disk, so its entry of `weight_device` replaces `weight`.
+fn weight_of(kv: &BTreeMap<String, String>) -> u64 {
+    let device = kv.get("blkio_weight_device").and_then(|v| {
+        v.split(';')
+            .find_map(|d| d.rsplit_once(':')?.1.parse::<u64>().ok())
+    });
+    device
+        .or_else(|| kv.get("blkio_weight")?.parse().ok())
+        .filter(|w| *w > 0)
+        .unwrap_or(crate::blkio::DEFAULT_WEIGHT)
 }
 
 static RT: Mutex<Option<Runtime>> = Mutex::new(None);
@@ -272,6 +350,12 @@ fn rate_of(kv: &BTreeMap<String, String>, keys: &[&str]) -> u64 {
 }
 
 fn build(kv: BTreeMap<String, String>, old: Option<&Runtime>) -> Runtime {
+    // A single node needs no choosing.
+    let nodes = match kv.get("cpuset_mems") {
+        Some(m) if highest_node() > 0 => mems(m).unwrap_or(0),
+        _ => 0,
+    };
+    NODES.store(nodes, Relaxed);
     let mut rl = [(0, 0); 16];
     for (i, slot) in rl.iter_mut().enumerate() {
         *slot = default_of(i);
@@ -304,13 +388,10 @@ fn build(kv: BTreeMap<String, String>, old: Option<&Runtime>) -> Runtime {
         }
     }
     Runtime {
-        bps: rate_of(&kv, &["read_bps", "write_bps", "io_max_bandwidth"]),
-        iops: rate_of(&kv, &["read_iops", "write_iops", "io_max_iops"]),
+        io: [rate(&kv, "read"), rate(&kv, "write")],
+        weight: weight_of(&kv),
         kv,
         rlimits: rl,
-        window: Instant::now(),
-        used_bytes: 0,
-        used_ops: 0,
         stamp: old.and_then(|o| o.stamp),
     }
 }
@@ -435,7 +516,29 @@ pub fn set_oom_score_adj(v: i64) -> Result<(), i64> {
         return Err(13);
     }
     with(|r| r.kv.insert("oom_score_adj".into(), v.to_string()));
+    publish_to_oom_killer();
     Ok(())
+}
+
+/// Tells the OOM killer, which runs outside, what it cannot see by itself: what this process
+/// asked for and where it records what was written and freed. A forked child tells it again
+/// under its own pid.
+pub fn publish_to_oom_killer() {
+    if std::env::var_os(crate::status::VAR_CTL).is_none() {
+        return;
+    }
+    let memory = num("memory").is_some_and(|m| m > 0);
+    crate::charge::enable(memory && num("memswap") != Some(-1));
+    if memory {
+        let file = crate::status::ctl_dir().join(format!("elfo-account-{}", std::process::id()));
+        let _ = std::fs::write(file, (&raw const crate::charge::ACCOUNT).addr().to_string());
+    }
+    // `floor` is what the container started with, kept once the process changes it.
+    let changed = get("oom_score_adj_floor").is_some();
+    if changed {
+        let file = crate::status::ctl_dir().join(format!("elfo-adj-{}", std::process::id()));
+        let _ = std::fs::write(file, oom_score_adj().to_string());
+    }
 }
 
 /// Where the container's `tmpfs` mounts are (`tmpfs`, `--tmpfs`).
@@ -454,11 +557,14 @@ pub fn shm_size() -> u64 {
     num("shm").map_or(64 << 20, |v| v as u64)
 }
 
-/// Waits what the I/O limit asks for `bytes` of one operation (device-*-bps/iops, io-max*).
-pub fn throttle(bytes: u64) {
-    let wait = with(|r| {
+/// Waits what the I/O limits ask for `bytes` of one disk operation: the rate of its direction
+/// (device-*-bps/iops, io-max*), then the container's share by weight.
+pub fn throttle(bytes: u64, write: bool) {
+    let (wait, weight) = with(|r| {
+        let weight = r.weight;
+        let r = &mut r.io[usize::from(write)];
         if r.bps == 0 && r.iops == 0 {
-            return Duration::ZERO;
+            return (Duration::ZERO, weight);
         }
         let now = Instant::now();
         if now.duration_since(r.window) >= Duration::from_secs(1) {
@@ -479,12 +585,13 @@ pub fn throttle(bytes: u64) {
                 (r.used_ops - r.iops) as f64 / r.iops as f64,
             ));
         }
-        over.min(Duration::from_secs(2))
+        (over.min(Duration::from_secs(2)), weight)
     })
-    .unwrap_or_default();
+    .unwrap_or((Duration::ZERO, crate::blkio::DEFAULT_WEIGHT));
     if !wait.is_zero() {
         std::thread::sleep(wait);
     }
+    crate::blkio::share(bytes, weight);
 }
 
 /// `elfo-limits-<id>` in the control folder: the whole table after an `update`.

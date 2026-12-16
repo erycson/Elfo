@@ -4,6 +4,7 @@
 //! up and answers in `.out`, `.err` and, last, `.exit`.
 
 use crate::files::{self, ops};
+use crate::sys::errno::EBUSY;
 use crate::{process, status, tar};
 use serde_json::Value;
 use std::fs::OpenOptions;
@@ -503,6 +504,10 @@ fn cp_in(req: &Value, base: &Path, err: &Path) -> i32 {
             _ => {
                 if let Some((d, _)) = target.rsplit_once('/') {
                     make_dirs(d);
+                }
+                // Docker replaces what is there with a new file; a mount point stays (EBUSY).
+                if ops::remove(ops::AT_FDCWD, &target, false) == Err(-EBUSY) {
+                    return fail(err, &format!("{target}: device or resource busy"));
                 }
                 let fd = files::open_at(
                     ops::AT_FDCWD,

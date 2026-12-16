@@ -292,7 +292,19 @@ fn memory_limit_is_of_the_container() {
 
     let over = ok(
         &home,
-        &["run", "--name", "f", "-m", "300m", "hog:1", "10", "5", "80"],
+        &[
+            "run",
+            "--name",
+            "f",
+            "-m",
+            "300m",
+            "--memory-swap",
+            "300m",
+            "hog:1",
+            "10",
+            "5",
+            "80",
+        ],
     );
     assert!(
         over.contains("killed=") && !over.contains("killed=0"),
@@ -316,7 +328,77 @@ fn memory_limit_is_of_the_container() {
         ],
     );
     assert_eq!(state.trim(), "true 137");
-    ok(&home, &["rm", "f", "one"]);
+
+    // As Docker does, `-m` alone gives as much swap as memory, and `-1` gives all of it.
+    for swap in [&["-m", "100m"][..], &["-m", "100m", "--memory-swap", "-1"]] {
+        let mut args = vec!["run", "--rm"];
+        args.extend_from_slice(swap);
+        args.extend_from_slice(&["hog:1", "130", "0", "0"]);
+        assert_eq!(ok(&home, &args).trim(), "ok=0 killed=0", "{swap:?}");
+    }
+
+    // Without the OOM killer the container waits, until it gets more memory.
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "wait",
+            "-m",
+            "50m",
+            "--memory-swap",
+            "50m",
+            "--oom-kill-disable",
+            "hog:1",
+            "120",
+            "0",
+            "0",
+        ],
+    );
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let running = ok(&home, &["inspect", "-f", "{{.State.Running}}", "wait"]);
+    assert_eq!(running.trim(), "true");
+    ok(
+        &home,
+        &["update", "-m", "200m", "--memory-swap", "200m", "wait"],
+    );
+    assert_eq!(ok(&home, &["wait", "wait"]).trim(), "0");
+    ok(&home, &["rm", "f", "one", "wait"]);
+
+    // Pages of zeros that are paged out count too, although Windows forgets them: killed every
+    // time, however fast the program is.
+    let busybox = fixture("alpine/busybox");
+    if busybox.is_file() {
+        let ctx = root.join("bb");
+        std::fs::create_dir_all(&ctx).expect("create the folder");
+        std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+        std::fs::write(
+            ctx.join("Dockerfile"),
+            "FROM scratch\nCOPY busybox /busybox\n",
+        )
+        .expect("write");
+        ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+        for _ in 0..5 {
+            let o = elfo(
+                &home,
+                &[
+                    "run",
+                    "--rm",
+                    "-m",
+                    "64m",
+                    "bb:1",
+                    "/busybox",
+                    "dd",
+                    "if=/dev/zero",
+                    "of=/dev/null",
+                    "bs=200M",
+                    "count=1",
+                ],
+            );
+            assert_eq!(o.status.code(), Some(137), "{}", describe(&o));
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -831,5 +913,777 @@ fn rewritten_executables_are_reread() {
                   busybox chmod +x /s; /s; done";
     let out = ok(&home, &["run", "--rm", "bbr:1", "-c", script]);
     assert_eq!(out, "1\n2\n3\n4\n5\n6\n");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Every mount Docker shows is in `/proc/mounts`, `mountinfo`, `df` and `statfs`, and is a
+/// device of its own.
+#[test]
+fn mounts_show_as_on_docker() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-mounts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "data:/data",
+            "--tmpfs",
+            "/run",
+            "--tmpfs",
+            "/small:size=1m",
+            "--shm-size",
+            "32m",
+            "bb:1",
+            "/bin/sh",
+            "-c",
+            "B=/bin/busybox; $B cat /proc/mounts; $B df /dev/shm /small; \
+             $B stat -c 'dev %n %d' / /data /dev/shm /run /sys /etc/hosts; \
+             echo x >/data/f; $B stat -c 'dev file %d' /data/f; \
+             $B dd if=/dev/zero of=/small/f bs=1M count=2 2>&1; true",
+        ],
+    );
+    for line in [
+        "overlay / overlay rw,relatime 0 0",
+        "devpts /dev/pts devpts",
+        "cgroup /sys/fs/cgroup cgroup2 ro,",
+        "shm /dev/shm tmpfs rw,nosuid,nodev,noexec,relatime,size=32768k 0 0",
+        "tmpfs /run tmpfs rw,",
+        "/dev/sda1 /data ext4 rw,relatime 0 0",
+        "/dev/sda1 /etc/hosts ext4",
+        "dev / 2\n",
+        "dev /data 2049\n",
+        "dev file 2049\n",
+        "dev /dev/shm 10\n",
+        "dev /sys 7\n",
+        "No space left on device",
+    ] {
+        assert!(out.contains(line), "{line}: {out}");
+    }
+    let df: Vec<Vec<&str>> = out
+        .lines()
+        .filter(|l| l.ends_with("% /dev/shm") || l.ends_with("% /small"))
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(df.len(), 2, "{out}");
+    assert_eq!((df[0][0], df[0][1]), ("shm", "32768"), "{out}");
+    assert_eq!((df[1][0], df[1][1]), ("tmpfs", "1024"), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `docker volume create --opt` of the `local` driver: memory, a bind and a share.
+#[test]
+fn volume_driver_types() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-volume-types-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    let (bound, shared) = (root.join("bound"), root.join("shared"));
+    for dir in [&ctx, &bound, &shared] {
+        std::fs::create_dir_all(dir).expect("create the folder");
+    }
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let create = |name: &str, options: &[&str]| {
+        let mut args = vec!["volume", "create"];
+        for o in options {
+            args.extend_from_slice(&["--opt", o]);
+        }
+        args.push(name);
+        ok(&home, &args);
+    };
+    create("vt", &["type=tmpfs", "device=tmpfs", "o=size=1m,uid=7"]);
+    let device = format!("device={}", bound.to_str().expect("utf8"));
+    create("vb", &["type=none", "o=bind", &device]);
+    fails(
+        &home,
+        &["volume", "create", "--opt", "bogus=1", "x"],
+        "invalid option",
+    );
+    let mut script = "B=/bin/busybox; $B grep ' /t ' /proc/mounts; $B stat -c 'uid %u' /t; \
+                      echo kept >/b/f"
+        .to_string();
+    let mut args = vec!["run", "--rm", "-v", "vt:/t", "-v", "vb:/b"];
+    // The share of the drive, where this account reaches it.
+    let text = shared.to_string_lossy().to_string();
+    let (drive, rest) = text.split_once(':').expect("a drive");
+    let share = format!("//localhost/{drive}${}", rest.replace('\\', "/"));
+    let reachable = std::path::Path::new(&share.replace('/', "\\")).is_dir();
+    if reachable {
+        create("vc", &["type=cifs", &format!("device={share}"), "o=ro=0"]);
+        args.extend_from_slice(&["-v", "vc:/c"]);
+        script.push_str(
+            "; $B mkdir /c/d; echo over >/c/d/f; $B mv /c/d/f /c/d/g; $B cat /c/d/g; $B ls /c/d; \
+             $B grep ' /c ' /proc/mounts",
+        );
+    }
+    args.extend_from_slice(&["bb:1", "/bin/sh", "-c", &script]);
+    let out = ok(&home, &args);
+    assert!(out.contains("tmpfs /t tmpfs") && out.contains("size=1024k") && out.contains("uid 7"));
+    assert_eq!(
+        std::fs::read_to_string(bound.join("f")).expect("written to the folder"),
+        "kept\n"
+    );
+    if reachable {
+        assert!(
+            out.contains("over\ng\n") && out.contains(" /c cifs "),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared.join("d").join("g")).expect("written to the share"),
+            "over\n"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `--blkio-weight` shares the disk between containers in proportion, and the entry of the disk
+/// in `--blkio-weight-device` replaces it.
+#[test]
+fn block_io_weights_are_proportions() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-blkio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx, volume) = (root.join("home"), root.join("ctx"), root.join("volume"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::create_dir_all(&volume).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    std::fs::write(
+        volume.join("run.sh"),
+        "B=/bin/busybox\n$B dd if=/dev/zero of=/v/f$1 bs=1M count=32 2>/dev/null\n\
+         end=$(($($B date +%s)+6)); n=0\n\
+         while [ $($B date +%s) -lt $end ]; do $B dd if=/v/f$1 of=/dev/null bs=64k 2>/dev/null; n=$((n+1)); done\n\
+         echo $n\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let mount = format!("{}:/v", volume.display());
+    let passes = |name: &str, flags: &[&str]| -> u64 {
+        let mut args = vec!["run", "--rm", "-v", &mount];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["bb:1", "/bin/sh", "/v/run.sh", name]);
+        ok(&home, &args).trim().parse().expect("passes")
+    };
+    let (light, heavy) = std::thread::scope(|s| {
+        let light = s.spawn(|| passes("light", &["--blkio-weight", "100"]));
+        let heavy = s.spawn(|| {
+            passes(
+                "heavy",
+                &[
+                    "--blkio-weight",
+                    "10",
+                    "--blkio-weight-device",
+                    "/dev/sda:800",
+                ],
+            )
+        });
+        (light.join().expect("light"), heavy.join().expect("heavy"))
+    });
+    // Eight to one while both run; they do not start at the same instant.
+    assert!(heavy > light * 2, "light {light}, heavy {heavy}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Containers that run at the same time see one content in a `tmpfs` volume, filled by the first
+/// from its image, and the last to stop takes it away.
+#[test]
+fn tmpfs_volume_is_shared_between_running_containers() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-shared-tmpfs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(ctx.join("seed"), "from-image\n").expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY seed /data/seed\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    ok(
+        &home,
+        &[
+            "volume",
+            "create",
+            "--opt",
+            "type=tmpfs",
+            "--opt",
+            "device=tmpfs",
+            "sh",
+        ],
+    );
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "first",
+            "-v",
+            "sh:/data",
+            "bb:1",
+            "/bin/sh",
+            "-c",
+            "B=/bin/busybox; echo from-first > /data/a; \
+             while [ ! -e /data/b ]; do $B sleep 0.2; done; $B cat /data/b",
+        ],
+    );
+    let out = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "sh:/mnt/other",
+            "bb:1",
+            "/bin/sh",
+            "-c",
+            "B=/bin/busybox; while [ ! -e /mnt/other/a ]; do $B sleep 0.2; done; \
+             $B cat /mnt/other/seed /mnt/other/a; $B mv /mnt/other/a /a && echo moved; \
+             echo from-second > /mnt/other/b",
+        ],
+    );
+    assert_eq!(out, "from-image\nfrom-first\nmoved\n");
+    ok(&home, &["wait", "first"]);
+    assert_eq!(ok(&home, &["logs", "first"]), "from-second\n");
+    ok(&home, &["rm", "first"]);
+    let left = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "sh:/v",
+            "bb:1",
+            "/bin/busybox",
+            "ls",
+            "/v",
+        ],
+    );
+    assert_eq!(left, "");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `vers`, `port` and `username`/`password` of a `cifs` volume, against this machine's own
+/// server, reached also through another port of the loopback.
+#[test]
+fn cifs_volume_options() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-cifs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx, shared) = (root.join("home"), root.join("ctx"), root.join("shared"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::create_dir_all(&shared).expect("create the folder");
+    // The share of the drive, where this account reaches it.
+    let text = shared.to_string_lossy().to_string();
+    let (drive, rest) = text.split_once(':').expect("a drive");
+    let inside = format!("{drive}${}", rest.replace('\\', "/"));
+    if !Path::new(&format!(r"\\localhost\{}", inside.replace('/', "\\"))).is_dir() {
+        return;
+    }
+    std::fs::write(shared.join("f"), "from-share\n").expect("write");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let create = |name: &str, server: &str, o: &str| {
+        let device = format!("device=//{server}/{inside}");
+        let o = format!("o={o}");
+        ok(
+            &home,
+            &[
+                "volume",
+                "create",
+                "--opt",
+                "type=cifs",
+                "--opt",
+                &device,
+                "--opt",
+                &o,
+                name,
+            ],
+        );
+    };
+    let cat = |volume: &str| {
+        let mount = format!("{volume}:/c");
+        elfo(
+            &home,
+            &[
+                "run",
+                "--rm",
+                "-v",
+                &mount,
+                "bb:1",
+                "/bin/busybox",
+                "cat",
+                "/c/f",
+            ],
+        )
+    };
+    let reads = |volume: &str| {
+        let o = cat(volume);
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "from-share\n",
+            "{}",
+            describe(&o)
+        );
+    };
+    let refused = |volume: &str, message: &str| {
+        let o = cat(volume);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            !o.status.success() && err.contains(message),
+            "{}",
+            describe(&o)
+        );
+    };
+    create("v30", "localhost", "vers=3.0");
+    reads("v30");
+    create("vbad", "localhost", "vers=9.0");
+    refused("vbad", "unknown vers= value");
+    let net = |args: &[&str]| {
+        Command::new("net")
+            .args(args)
+            .output()
+            .expect("run net")
+            .stdout
+    };
+    // Another port is something Windows 11 24H2 brought.
+    if !String::from_utf8_lossy(&net(&["help", "use"])).contains("/TCPPORT") {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    let port = listener.local_addr().expect("address").port();
+    let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = std::sync::Arc::clone(&used);
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            let Ok(server) = std::net::TcpStream::connect("127.0.0.1:445") else {
+                continue;
+            };
+            let pair = (client.try_clone(), server.try_clone());
+            let (Ok(mut from), Ok(mut to)) = pair else {
+                continue;
+            };
+            let (mut client, mut server) = (client, server);
+            std::thread::spawn(move || std::io::copy(&mut from, &mut server));
+            std::thread::spawn(move || std::io::copy(&mut to, &mut client));
+        }
+    });
+    // Credentials that are no one's: the server must refuse them.
+    create(
+        "vwho",
+        "127.0.0.2",
+        &format!("port={port},username=elfo-no-such-user,password=elfo-wrong"),
+    );
+    refused("vwho", "error while mounting volume");
+    create("vport", "127.0.0.1", &format!("port={port},vers=3.1.1"));
+    reads("vport");
+    assert!(used.load(std::sync::atomic::Ordering::SeqCst));
+    net(&["use", &format!(r"\\127.0.0.1\{drive}$"), "/delete", "/y"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// FIFOs, Unix sockets (with `SCM_RIGHTS`, memfd, eventfd and timerfd too) and inotify between two containers that share a
+/// volume, on disk or in memory; abstract socket names stay in each network namespace.
+#[test]
+fn containers_meet_in_a_volume() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-meet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(fixture("musl/share"), ctx.join("share")).expect("copy");
+    std::fs::write(ctx.join("Dockerfile"), "FROM scratch\nCOPY share /share\n").expect("write");
+    ok(
+        &home,
+        &["build", "-t", "meet:1", ctx.to_str().expect("utf8")],
+    );
+    ok(&home, &["volume", "create", "disk"]);
+    ok(
+        &home,
+        &[
+            "volume",
+            "create",
+            "--opt",
+            "type=tmpfs",
+            "--opt",
+            "device=tmpfs",
+            "memory",
+        ],
+    );
+    for volume in ["disk:/v", "memory:/v"] {
+        let server = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args([
+                "run", "--rm", "-v", volume, "meet:1", "/share", "serve", "/v",
+            ])
+            .env("ELFO_HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run the loader");
+        let client = ok(
+            &home,
+            &[
+                "run", "--rm", "-v", volume, "meet:1", "/share", "connect", "/v",
+            ],
+        );
+        assert_eq!(
+            client,
+            "abstract refused\nreply world\nthrough a pipe\nthrough a file\neventfd 5\nmapped answered\ngrown\ndatagram pong\n",
+            "{volume}"
+        );
+        let server = server.wait_with_output().expect("wait for the server");
+        assert_eq!(
+            String::from_utf8_lossy(&server.stdout),
+            "fifo written\npeer uid 0\nstream hello\nmemfd in memory\ntimer 1\nclosed memfd kept\ndatagram ping\ninotify\n",
+            "{volume}: {}",
+            describe(&server)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What Windows changes in a bind mount reaches inotify in the guest, and what the guest does
+/// there itself is told once.
+#[test]
+fn host_writes_in_a_bind_raise_inotify() {
+    use std::io::{BufRead, BufReader, Read};
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-hostwatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx, data) = (root.join("home"), root.join("ctx"), root.join("data"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::create_dir_all(data.join("sub")).expect("create the folder");
+    let single = root.join("single");
+    std::fs::write(&single, "one\n").expect("write");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("watch.sh"),
+        "B=/bin/busybox\n\
+         $B inotifyd - /data:nymwdc /data/sub:nymwdc /single:cw & P=$!\n\
+         $B sleep 1\n\
+         echo own > /data/own; $B mv /data/own /data/own2; $B rm /data/own2\n\
+         $B sleep 1\n\
+         echo ready\n\
+         until [ -d /data/stop ]; do $B sleep 0.2; done\n\
+         $B sleep 1\n\
+         $B kill $P\n",
+    )
+    .expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY watch.sh /watch.sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let mut run = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["run", "--rm", "-v"])
+        .arg(format!("{}:/data", data.display()))
+        .arg("-v")
+        .arg(format!("{}:/single", single.display()))
+        .args(["bb:1", "/bin/busybox", "sh", "/watch.sh"])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+    let mut out = BufReader::new(run.stdout.take().expect("piped"));
+    let mut before = String::new();
+    while !before.ends_with("ready\n") {
+        assert!(out.read_line(&mut before).expect("read") > 0, "{before}");
+    }
+    // The guest's own changes, each told once.
+    for event in [
+        "n\t/data\town\n",
+        "m\t/data\town\n",
+        "y\t/data\town2\n",
+        "d\t/data\town2\n",
+    ] {
+        assert_eq!(before.matches(event).count(), 1, "{event:?} in {before}");
+    }
+    let step = || std::thread::sleep(std::time::Duration::from_millis(500));
+    std::fs::write(data.join("h"), "host\n").expect("write");
+    step();
+    std::fs::rename(data.join("h"), data.join("sub").join("h2")).expect("rename");
+    step();
+    std::fs::remove_file(data.join("sub").join("h2")).expect("remove");
+    step();
+    std::fs::write(&single, "two\n").expect("write");
+    step();
+    std::fs::create_dir(data.join("stop")).expect("create");
+    let mut after = String::new();
+    out.read_to_string(&mut after).expect("read");
+    assert!(run.wait().expect("wait").success());
+    let mut lines: Vec<&str> = after.lines().collect();
+    lines.dedup();
+    assert_eq!(
+        lines,
+        [
+            "n\t/data\th",
+            "c\t/data\th",
+            "w\t/data\th",
+            "m\t/data\th",
+            "y\t/data/sub\th2",
+            "d\t/data/sub\th2",
+            "c\t/single",
+            "w\t/single",
+            "n\t/data\tstop",
+        ],
+        "{after} BEFORE {before}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// As on Linux, a file is closed only when the last descriptor of its open description is:
+/// duplicates and the descriptors a forked child holds count.
+#[test]
+fn inotify_tells_a_close_by_the_last_descriptor() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-lastclose-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("close.sh"),
+        "B=/bin/busybox\n\
+         $B mkdir /t /t/d\n\
+         $B inotifyd - /t/d:nw >/t/ev & W=$!\n\
+         $B sleep 1\n\
+         exec 3>/t/d/f 4>&3\n\
+         exec 3>&-\n\
+         $B touch /t/d/one-left\n\
+         exec 4>&-\n\
+         exec 3>/t/d/g\n\
+         ($B sleep 1; $B touch /t/d/child-ends) &\n\
+         exec 3>&-\n\
+         wait $!\n\
+         exec 3>/t/d/h\n\
+         $B true 3>&-\n\
+         $B touch /t/d/child-gone\n\
+         exec 3>&-\n\
+         $B sleep 1\n\
+         $B kill $W\n\
+         $B cat /t/ev\n",
+    )
+    .expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY close.sh /close.sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let out = ok(
+        &home,
+        &["run", "--rm", "bb:1", "/bin/busybox", "sh", "/close.sh"],
+    );
+    // The close events of the files, among the creations.
+    let order: Vec<&str> = out
+        .lines()
+        .filter_map(|l| {
+            let mut field = l.split('\t');
+            let (event, name) = (field.next()?, field.nth(1)?);
+            match (event, name) {
+                ("w", "f" | "g" | "h") => Some(name),
+                ("n", "one-left" | "child-ends" | "child-gone") => Some(name),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        order,
+        ["one-left", "f", "child-ends", "g", "child-gone", "h"],
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `docker cp` into a running container's own files is seen by its watchers, as new files that
+/// take the place of the old ones; a volume's mount point cannot be removed or replaced.
+#[test]
+fn cp_raises_inotify_and_a_mount_point_is_busy() {
+    use std::io::{BufRead, BufReader, Read};
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-cpwatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    let (single, from) = (root.join("single"), root.join("one"));
+    std::fs::write(&single, "keep\n").expect("write");
+    std::fs::write(&from, "copied\n").expect("write");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("watch.sh"),
+        "B=/bin/busybox\n\
+         $B rm /single 2>&1; $B mv /single /moved 2>&1\n\
+         $B mkdir /t /t/d\n\
+         $B inotifyd - /t/d:nwyd & P=$!\n\
+         $B sleep 1\n\
+         echo ready\n\
+         until [ -f /t/stop ]; do $B sleep 0.2; done\n\
+         $B kill $P\n",
+    )
+    .expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY watch.sh /watch.sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let name = format!("cpwatch-{}", std::process::id());
+    let mut run = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["run", "--rm", "--name", &name, "-v"])
+        .arg(format!("{}:/single", single.display()))
+        .args(["bb:1", "/bin/busybox", "sh", "/watch.sh"])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+    let mut out = BufReader::new(run.stdout.take().expect("piped"));
+    let mut before = String::new();
+    while !before.ends_with("ready\n") {
+        assert!(out.read_line(&mut before).expect("read") > 0, "{before}");
+    }
+    assert_eq!(before.matches("Resource busy").count(), 2, "{before}");
+    let from = from.to_str().expect("utf8");
+    ok(&home, &["cp", from, &format!("{name}:/t/d/one")]);
+    ok(&home, &["cp", from, &format!("{name}:/t/d/one")]);
+    fails(&home, &["cp", from, &format!("{name}:/single")], "busy");
+    ok(&home, &["cp", from, &format!("{name}:/t/stop")]);
+    let mut after = String::new();
+    out.read_to_string(&mut after).expect("read");
+    assert!(run.wait().expect("wait").success());
+    let mut lines: Vec<&str> = after.lines().collect();
+    lines.dedup();
+    assert_eq!(
+        lines,
+        [
+            "n\t/t/d\tone",
+            "w\t/t/d\tone",
+            "d\t/t/d\tone",
+            "n\t/t/d\tone",
+            "w\t/t/d\tone",
+        ],
+        "{after}"
+    );
+    assert_eq!(std::fs::read(&single).expect("read"), b"keep\n");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The process that was following the host's changes for a watch exits: a forked child that
+/// holds the same inotify instance goes on being told.
+#[test]
+fn a_forked_child_takes_over_the_host_changes() {
+    use std::io::{BufRead, BufReader, Read};
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-heir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx, data) = (root.join("home"), root.join("ctx"), root.join("data"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::create_dir_all(&data).expect("create the folder");
+    std::fs::copy(fixture("musl/inotify"), ctx.join("inotify")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY inotify /inotify\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "heir:1", ctx.to_str().expect("utf8")],
+    );
+    let mut run = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["run", "--rm", "-v"])
+        .arg(format!("{}:/data", data.display()))
+        .args(["heir:1", "/inotify", "heir", "/data"])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+    let mut out = BufReader::new(run.stdout.take().expect("piped"));
+    let mut before = String::new();
+    while !before.ends_with("parent gone 0\n") {
+        assert!(out.read_line(&mut before).expect("read") > 0, "{before}");
+    }
+    // The child takes over when it finds its parent gone.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    for name in ["host", "end"] {
+        std::fs::write(data.join(name), "x").expect("write");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let mut after = String::new();
+    out.read_to_string(&mut after).expect("read");
+    assert!(run.wait().expect("wait").success());
+    assert_eq!(after, "heir host\nheir end\n");
     let _ = std::fs::remove_dir_all(&root);
 }

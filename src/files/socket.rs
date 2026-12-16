@@ -11,9 +11,9 @@ pub mod sctp;
 pub mod table;
 
 use super::netlink::{self, AF_NETLINK};
+use super::ops;
 use super::scm_rights;
 use super::wait::{POLLERR, POLLHUP, POLLIN, POLLOUT};
-use super::{ops, with};
 use crate::afd;
 use crate::ports::Route;
 use crate::signals;
@@ -780,12 +780,19 @@ fn summary(parts: &[&[u8]]) -> u64 {
     h
 }
 
+/// The key of the socket node whose file is `id`, the same for whoever names that file.
+fn path_key(id: u64) -> u64 {
+    summary(&[b"path", &id.to_le_bytes()])
+}
+
 /// Host key for an AF_UNIX name. `create`: bind (creates the node); otherwise, the node must exist.
 /// An abstract name (starts with NUL) has no node.
 fn key(name: &[u8], create: bool) -> Result<u64, i64> {
-    let root = with(|t| t.root.to_string_lossy().into_owned());
     if name.first() == Some(&0) {
-        return Ok(summary(&[root.as_bytes(), b"abstract", name]));
+        // Abstract names belong to the network namespace, path names to the file.
+        let netns =
+            std::env::var(crate::ipcns::VAR_NETNS).unwrap_or_else(|_| tree::root().to_string());
+        return Ok(summary(&[netns.as_bytes(), b"abstract", name]));
     }
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
     let path = std::str::from_utf8(&name[..end]).map_err(|_| -EINVAL)?;
@@ -800,19 +807,14 @@ fn key(name: &[u8], create: bool) -> Result<u64, i64> {
     if s.mode & super::S_IFMT != S_IFSOCK {
         return Err(-ECONNREFUSED);
     }
-    Ok(node_key(&root, s.dev, s.ino))
-}
-
-/// A file on disk is the same node whoever names it (its number is the file's on the disk), so
-/// containers that share a volume reach each other's sockets; one in RAM belongs to its root.
-fn node_key(root: &str, dev: u64, ino: u64) -> u64 {
-    let (root, dev) = if dev <= 1 { ("", 1) } else { (root, dev) };
-    summary(&[root.as_bytes(), &dev.to_le_bytes(), &ino.to_le_bytes()])
+    let guest = ops::absolute_with_links(AT_FDCWD, path, true)?;
+    let id = super::identity(&guest, s.ino);
+    Ok(path_key(id))
 }
 
 /// Where the address of a socket that a container bound at the machine's file `node` is kept.
 fn host_address(prefix: char, node: &std::path::Path) -> std::io::Result<PathBuf> {
-    let k = node_key("", 1, super::disk::stat(node)?.ino);
+    let k = path_key(super::disk::stat(node)?.ino);
     let name = format!("{prefix}{k:016x}");
     // The containers' TEMP is their AppContainer's, not this process's.
     let theirs = crate::sandbox::guest_temp().map(|t| t.join("elfo-unix").join(&name));
@@ -2018,6 +2020,9 @@ impl Socket {
             self.publish_sctp()?;
         } else {
             self.listen_beside(queue.max(1));
+            if self.domain == AF_UNIX {
+                scm_rights::listening();
+            }
         }
         self.listening.store(true, Ordering::Relaxed);
         Ok(())
@@ -2077,8 +2082,7 @@ impl Socket {
             if let Some(b) = new.introduction::<24>() {
                 let n =
                     |i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes"));
-                // The channel is in common memory: it only holds within the same tree.
-                if n(1) == u64::from(tree::root()) {
+                if n(0) == u64::from_le_bytes(*b"elfoUNIX") {
                     scm_rights::assume(n(2), 1);
                     new.link_channel(n(2), 1);
                 }
@@ -2222,6 +2226,9 @@ impl Socket {
                 for x in [u64::from_le_bytes(b), u64::from(tree::root()), c] {
                     b = x.to_le_bytes();
                     m.extend_from_slice(&b);
+                }
+                if let Some(root) = scm_rights::root_of(self.peer_host_pid()) {
+                    scm_rights::expect_peer(c, root);
                 }
                 self.send_to(&m, None)?;
                 self.link_channel(c, 0);
@@ -2972,8 +2979,16 @@ impl Socket {
                 .is_some_and(|v| v.iter().any(|&b| b != 0))
     }
 
-    /// Pid of the other side of an AF_UNIX stream (SO_PEERCRED).
+    /// Pid of the other side of an AF_UNIX stream (SO_PEERCRED): 0 if it is in a container
+    /// whose processes this one does not see.
     pub fn pair_pid(&self) -> u32 {
+        match self.peer_host_pid() {
+            0 => tree::my(),
+            pid => tree::virt(pid),
+        }
+    }
+
+    fn peer_host_pid(&self) -> u32 {
         let (mut pid, mut n) = (0u32, 0u32);
         // SAFETY: SIO_AF_UNIX_GETPEERPID returns a ULONG.
         let r = unsafe {
@@ -2989,7 +3004,29 @@ impl Socket {
                 None,
             )
         };
-        if r == 0 { tree::virt(pid) } else { tree::my() }
+        if r == 0 { pid } else { 0 }
+    }
+
+    fn name_of_peer_host(&self) -> Option<Vec<u8>> {
+        let mut h = vec![0u8; 16];
+        let mut n = h.len() as i32;
+        // SAFETY: the buffer and its length.
+        let r = unsafe { ws::getpeername(self.s(), h.as_mut_ptr().cast(), &mut n) };
+        (r == 0).then_some(h)
+    }
+
+    /// The container that receives what is sent now (to `destination`, if it names one).
+    pub fn peer_root(&self, destination: Option<&[u8]>) -> u32 {
+        let root = match (self.kind, self.channel()) {
+            (SOCK_DGRAM, _) => match destination {
+                Some(d) => self.destination(d).ok().map(|(h, _)| port_of(&h)),
+                None => self.name_of_peer_host().map(|h| port_of(&h)),
+            }
+            .and_then(scm_rights::port_root),
+            (_, Some((c, side))) => Some(scm_rights::peer_root(c, side)),
+            _ => None,
+        };
+        root.filter(|&r| r != 0).unwrap_or_else(tree::root)
     }
 
     /// Bytes a read delivers without waiting (FIONREAD).
@@ -3091,11 +3128,15 @@ impl Socket {
             (1, 30) => return int(u32::from(self.listening.load(Ordering::Relaxed))),
             (1, 38) => return int(self.protocol),
             (1, 39) => return int(u32::from(self.domain)),
-            // SO_PEERCRED: pid, uid, gid. The guest is always root.
+            // SO_PEERCRED: pid, uid, gid.
             (1, 17) if self.domain == AF_UNIX => {
+                let (uid, gid) = self
+                    .channel()
+                    .and_then(|(c, side)| scm_rights::peer_creds(c, side))
+                    .unwrap_or_else(|| (crate::cred::euid(), crate::cred::egid()));
                 let mut v = self.pair_pid().to_le_bytes().to_vec();
-                v.extend(crate::cred::euid().to_le_bytes());
-                v.extend(crate::cred::egid().to_le_bytes());
+                v.extend(uid.to_le_bytes());
+                v.extend(gid.to_le_bytes());
                 return Ok(v);
             }
             (1, 20 | 21) => {

@@ -95,6 +95,16 @@ pub fn tree(root: u32) -> Vec<Proc> {
         .collect()
 }
 
+/// The processes of the container that `root` keeps: the sandbox's own parent is outside its
+/// cgroup.
+pub fn container(root: u32) -> Vec<Proc> {
+    let mut all = tree(root);
+    if crate::status::get(root, "root").is_some() {
+        all.retain(|p| p.pid != root);
+    }
+    all
+}
+
 /// Total CPU time (kernel + user) of the process and its descendants, in 100 ns units.
 pub fn cpu_time(root: u32) -> u64 {
     let mut total = 0u64;

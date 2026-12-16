@@ -44,10 +44,32 @@ Rules:
 - An image `VOLUME` becomes an anonymous volume unless something is already mounted there.
 - tmpfs mounts are directories in RAM, mode 1777 by default. The `size`, `mode`, `uid` and `gid` options are applied; the other mount flags change nothing. Their content is not part of the writable layer.
 - Read-only mounts are enforced.
+- The mounts show as on Docker in `/proc/mounts`, `/proc/self/mountinfo`, `df`, `statfs` and `st_dev`: the overlay root, `/proc`, `/dev`, `/sys`, the cgroup, `/dev/shm` with its size, the volumes and bind mounts, `/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf` and each tmpfs (half of the memory when it has no `size`).
 
 ### Copy-up
 
 When a named or anonymous volume (under `ELFO_HOME\volumes`) is empty, not read-only and has no cache, Elfo fills it with the image's content for that mount point, as Docker does. Bind mounts and read-only volumes are never touched.
+
+Containers that run at the same time and mount the same volume or folder meet there as on Linux: FIFOs, Unix sockets (including `SO_PEERCRED` and descriptors passed with `SCM_RIGHTS`), `inotify` watches, and the mode and owner set with `chmod` and `chown`. An abstract socket name belongs to the network namespace, so only containers that share one reach it. `memfd`, `eventfd` and `timerfd` descriptors pass too: whoever receives one shares the same content, mapping or counter, even after the sender ends. The one descriptor that cannot be passed is a file of a container's own in-memory file system (a `tmpfs` or `/dev/shm` it does not share): `sendmsg` answers `EOPNOTSUPP`.
+
+What a program on Windows changes in a bind mount (an editor saving a file, `git checkout`, a build) raises `inotify` events in the containers that watch it, so file watchers and hot reload work: `IN_CREATE`, `IN_MODIFY`, `IN_CLOSE_WRITE`, `IN_ATTRIB`, `IN_DELETE`, `IN_MOVED_FROM` and `IN_MOVED_TO`. Windows does not say when a file is opened or closed, so for these changes `IN_OPEN` comes with the first write and `IN_CLOSE_WRITE` after the file has been quiet for 100 ms; a change of the times alone that leaves them equal is reported as a write.
+
+### Volume driver options
+
+`docker volume create --opt` and Compose `driver_opts` take what the `local` driver of Docker takes:
+
+| Options | Mount |
+| --- | --- |
+| `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memory, shared by the containers that mount the volume at the same time (the first fills it with what its image has there); gone when the last one stops |
+| `type=none`, `o=bind`, `device=<folder>` | The folder of the host |
+| `type=cifs`, `device=//server/share[/dir]`, `o=username=,password=,domain=,addr=,vers=,port=` | The Windows share, through the Windows SMB client; without `username`, the credentials of your session. A `port` other than 445 needs Windows 11 24H2 or Server 2025. Windows negotiates the newest dialect both sides have: a `vers` newer than the server's fails the mount |
+| `type=nfs` or `nfs4`, `device=:/export`, `o=addr=,vers=,port=,mountport=,ro,soft,nolock` | The export of the server, through Elfo's own NFS client (no Windows feature or administrator needed) |
+
+An option the driver does not know is refused at creation.
+
+#### NFS
+
+Elfo speaks NFSv3 (with the mount protocol and, for locks, NLM) and NFSv4.0, 4.1 and 4.2, over TCP (NFSv3 also over UDP, `proto=udp`) and over IPv4 or IPv6 (`addr=fd00::1`, `proto=tcp6`), with `AUTH_SYS`; without `vers` it tries version 4 first and then 3. A mount is `hard` unless `soft` is given. The guest sees the server's files as they are at each lookup, listing and read, so what other clients change shows at once; an empty export receives the image's files of the mount point (unless `nocopy`); a file removed while open is kept under a `.nfs…` name until its last close; `fcntl` and `flock` locks are also taken on the server. What a program writes through a shared mapping reaches the server at `msync`, `munmap`, `close` and exit, and every 5 seconds. When the server restarts, the locks held are taken back during its grace period (`CLAIM_PREVIOUS` and reclaim locks in version 4, NLM reclaim in version 3, noticed by the changed write verifier). `sec=krb5` is refused; as on Linux, so is version 4 over UDP.
 
 ## MAP_SHARED and write-back
 

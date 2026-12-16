@@ -654,6 +654,7 @@ fn allocate_anon(st: &mut State, a: u64, len: u64) -> Result<(), i64> {
 
 /// Removes everything in [a, b) and returns the space (munmap and MAP_FIXED).
 fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
+    crate::charge::freeing(a, b - a);
     st.images.retain(|i| !i.overlaps(a, b));
     forget_points(st, a, b);
     divide_view(st, a)?;
@@ -1290,6 +1291,8 @@ pub fn munmap(addr: u64, len: u64) -> i64 {
     else {
         return -EINVAL;
     };
+    // What was written through a mapping of a server's file goes there before the view goes.
+    let _ = crate::nfs::client::flush_all();
     state(|st| remove(st, addr, end)).map_or_else(|e| e, |()| 0)
 }
 
@@ -1434,6 +1437,9 @@ pub fn mincore(addr: u64, len: u64, out: u64) -> i64 {
 /// msync: writes to the file the range of the shared disk views.
 pub fn msync(addr: u64, len: u64) -> i64 {
     let end = addr.saturating_add(align_up(len, PAGE));
+    if let Err(e) = crate::nfs::client::flush_all() {
+        return e;
+    }
     state(|st| write(st, addr, end)).map_or_else(|e| e, |()| 0)
 }
 
@@ -1691,6 +1697,7 @@ fn reload(addr: u64, len: u64, c: &Copy) -> Result<(), i64> {
 /// Committed pages of anonymous memory: `lazy` only marks them as discardable; otherwise they are
 /// returned right away and come back zeroed, with the same protection.
 fn give_back(addr: u64, len: u64, lazy: bool) -> Result<(), i64> {
+    crate::charge::freeing(addr, len);
     section::regions(addr, len, |a, n, info| {
         if info.State != MEM_COMMIT {
             return Ok(());

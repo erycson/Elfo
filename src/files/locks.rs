@@ -7,6 +7,7 @@
 //! are dropped with the last descriptor. A dead process holds nothing: cleanup is done by whoever
 //! finds the record.
 
+use crate::ram::common::{self, Vector};
 use crate::section::{self, Section};
 use crate::sys::errno::{EAGAIN, EDEADLK, ENOLCK};
 use std::collections::BTreeSet;
@@ -405,6 +406,56 @@ struct Description {
     /// Identification across processes, given on first use.
     id: AtomicU64,
     key: OnceLock<Key>,
+    /// The server's file it was locked on, for a file of an NFS volume; 0 = none.
+    remote: AtomicU64,
+    /// The processes that hold the description, once it is in more than one: a [`Vector`] in
+    /// the bus, with one entry for each process (0 = a descriptor, or a child, on its way). 0 = only here.
+    holders: AtomicU64,
+}
+
+fn holders<'a>(at: u64) -> &'a mut Vector {
+    // SAFETY: a block of the bus that lives while it has entries; with the bus lock held.
+    unsafe { &mut *(at as *mut Vector) }
+}
+
+/// The process (`pid`, or 0 to give up) that a description on its way reached.
+pub fn handed(at: u64, pid: u32) {
+    let _b = common::bus_lock();
+    let v = holders(at);
+    // SAFETY: the vector is of u32.
+    match unsafe { v.slice::<u32>() }.iter().position(|&p| p == 0) {
+        Some(i) if pid == 0 => v.remove::<u32>(i),
+        // SAFETY: as above.
+        Some(i) => unsafe { v.slice::<u32>()[i] = pid },
+        None if pid != 0 => v.push(pid).expect("common memory"),
+        None => {}
+    }
+}
+
+/// Takes this process out of the holders at `at`. Whether nobody else is left.
+fn leave(at: u64) -> bool {
+    let _b = common::bus_lock();
+    let v = holders(at);
+    let me = std::process::id();
+    let mut mine = false;
+    let mut i = v.len();
+    while i > 0 {
+        i -= 1;
+        // SAFETY: the vector is of u32; `i` within it.
+        let p = unsafe { v.slice::<u32>() }[i];
+        if p == me && !mine {
+            mine = true;
+            v.remove::<u32>(i);
+        } else if p != 0 && p != me && crate::tree::gone(p) {
+            v.remove::<u32>(i);
+        }
+    }
+    let last = v.len() == 0;
+    if last {
+        v.release::<u32>();
+        common::release(at, size_of::<Vector>());
+    }
+    last
 }
 
 /// Who this process is in the POSIX locks: if it never locked, closing a descriptor costs nothing.
@@ -429,6 +480,8 @@ impl Mark {
             desc: Arc::new(Description {
                 id: AtomicU64::new(0),
                 key: c,
+                remote: AtomicU64::new(0),
+                holders: AtomicU64::new(0),
             }),
             h,
         }
@@ -452,6 +505,42 @@ impl Mark {
             desc: Arc::clone(&self.desc),
             h: f.map_or(0, |f| f.as_raw_handle() as usize),
         }
+    }
+
+    /// Tells descriptions apart within this process.
+    pub fn local_id(&self) -> usize {
+        Arc::as_ptr(&self.desc) as usize
+    }
+
+    /// The description is about to be held by another process: its place in the holders is
+    /// taken until [`handed`] says which.
+    pub fn hand(&self) -> u64 {
+        let _b = common::bus_lock();
+        let mut at = self.desc.holders.load(SeqCst);
+        if at == 0 {
+            at = common::allocate_by(common::bus_base(), size_of::<Vector>())
+                .expect("common memory");
+            holders(at).push(std::process::id()).expect("common memory");
+            self.desc.holders.store(at, SeqCst);
+        }
+        holders(at).push(0u32).expect("common memory");
+        at
+    }
+
+    /// The mark of a description that came from another process, holders included.
+    pub fn arrived(&self, at: u64) {
+        self.desc.holders.store(at, SeqCst);
+        handed(at, std::process::id());
+    }
+
+    /// The descriptors of this process that have the description, `here` of them, are closing:
+    /// whether that was the last of it anywhere, which is when Linux closes the file.
+    pub fn closing(&self, here: usize) -> bool {
+        if Arc::strong_count(&self.desc) > here {
+            return false;
+        }
+        let at = self.desc.holders.swap(0, SeqCst);
+        at == 0 || leave(at)
     }
 
     pub fn key(&self) -> Option<Key> {
@@ -487,6 +576,16 @@ impl Mark {
         match class {
             Class::Posix => self_pid(),
             Class::Ofd | Class::Flock => self.id(),
+        }
+    }
+
+    /// The name the server of the file `file` knows this lock's owner by. Closing what holds the
+    /// lock gives it back there too.
+    pub fn remote_owner(&self, class: Class, file: u64) -> u64 {
+        self.desc.remote.store(file, SeqCst);
+        match class {
+            Class::Posix => posix_owner(),
+            Class::Ofd | Class::Flock => 2 << 62 | self.id(),
         }
     }
 
@@ -533,8 +632,16 @@ impl Mark {
     }
 }
 
+fn posix_owner() -> u64 {
+    1 << 62 | u64::from(std::process::id())
+}
+
 impl Drop for Mark {
     fn drop(&mut self) {
+        let file = self.desc.remote.load(SeqCst);
+        if file != 0 {
+            crate::nfs::client::release_locks(|f, o| f == file && o == posix_owner());
+        }
         // POSIX: closing any descriptor of the file releases the process's locks.
         if HAS_POSIX.load(SeqCst)
             && let Some(key) = self.key()
@@ -554,11 +661,18 @@ impl Drop for Mark {
 
 impl Drop for Description {
     fn drop(&mut self) {
+        let at = *self.holders.get_mut();
+        if at != 0 {
+            leave(at);
+        }
         let id = *self.id.get_mut();
         if id == 0 {
             return;
         }
         let who = self_pid();
+        if *self.remote.get_mut() != 0 {
+            crate::nfs::client::release_locks(|_, o| o == 2 << 62 | id);
+        }
         with(|t| {
             for r in &mut t.records {
                 if !r.free_slot() && r.class != Class::Posix as u32 && r.owner == id {

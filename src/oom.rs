@@ -1,22 +1,75 @@
-//! The OOM killer of a container. `--memory` bounds what the whole container uses, as a cgroup
-//! does; the Job's commit limit cannot say that (a forked process is charged again for the pages
-//! it shares), so the parent of the sandbox watches the physical memory and kills the largest
-//! process with SIGKILL.
+//! The memory cgroup of a container, run by the parent of the sandbox.
+//!
+//! * `--memory` is a hard working set maximum on every process, shared out so that the sum never
+//!   passes the limit: the Windows memory manager enforces it, so the container can never have
+//!   more physical memory than that. What goes over is trimmed to the page file, which is what a
+//!   cgroup does with its swap.
+//! * `--memory-swap` bounds resident plus swapped pages. Pages that were touched and trimmed are
+//!   told apart from pages that were never touched, so committed but unused memory does not
+//!   count, as on Linux. The data of `read`s is recorded by the process itself (`charge`), since
+//!   Windows forgets a trimmed page of zeros. Above the bound the OOM killer ends the process with
+//!   the highest badness with SIGKILL (`--oom-kill-disable` suspends it instead, until the limit
+//!   is raised).
+//! * `--memory-reservation` is a hard working set minimum and `mem_swappiness` the memory priority
+//!   of the pages. Block I/O weights are shared out by the processes themselves (`blkio`).
 
+use crate::charge::{Account, EVENTS, FREE};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use std::mem::offset_of;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant, SystemTime};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+use windows_sys::Win32::System::IO::{
+    CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
+};
 use windows_sys::Win32::System::JobObjects::{
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JobObjectAssociateCompletionPortInformation,
+    JobObjectBasicProcessIdList, QueryInformationJobObject, SetInformationJobObject,
+};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    K32GetMappedFileNameW, K32GetProcessMemoryInfo, K32QueryWorkingSetEx, PROCESS_MEMORY_COUNTERS,
+    PROCESS_MEMORY_COUNTERS_EX2, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SetWaitableTimer, TIMER_ALL_ACCESS,
-    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, ProcessMemoryPriority, SetProcessInformation,
+    SetWaitableTimer, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetProcessWorkingSetSizeEx(process: HANDLE, min: usize, max: usize, flags: u32) -> i32;
+}
+
+const HARDWS_MIN_ENABLE: u32 = 1;
+const HARDWS_MIN_DISABLE: u32 = 2;
+const HARDWS_MAX_ENABLE: u32 = 4;
+const HARDWS_MAX_DISABLE: u32 = 8;
+const MSG_EXIT_PROCESS: u32 = 7;
+const MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
+const PAGE: usize = 4096;
+/// The smallest working set Windows accepts, and the room a hard maximum needs above it.
+const MIN_WS: usize = 20 * PAGE;
+const MAX_ABOVE_MIN: usize = 64 * PAGE;
+
+/// How far the Job's per-process commit limit sits above the container's memory limit: it also
+/// pays for the loader itself, and pages committed but never touched do not count on Linux.
+pub const SLACK: usize = 1 << 30;
 
 #[repr(C)]
 struct Ids {
@@ -25,46 +78,116 @@ struct Ids {
     ids: [usize; 4096],
 }
 
-/// How far the Job's per-process commit limit sits above the container's memory limit: it also
-/// pays for the loader itself, and pages committed but never touched do not count on Linux.
-pub const SLACK: usize = 1 << 30;
+/// What the container was given.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Cgroup {
+    /// Bytes of physical memory, 0 for no limit.
+    pub memory: usize,
+    /// Bytes of physical memory plus swap, `None` for no limit.
+    pub total: Option<usize>,
+    pub reservation: usize,
+    pub swappiness: Option<u8>,
+    pub no_kill: bool,
+    pub oom_score_adj: i64,
+}
 
-/// The commit limit of the Job: what `--memory` (or `update`) asked for.
-fn limit_of(job: HANDLE) -> Option<usize> {
-    // SAFETY: plain C data of the size passed.
+impl Cgroup {
+    /// From the flat table of limits of the container.
+    pub fn parse(kv: &BTreeMap<String, String>) -> Cgroup {
+        let num = |k: &str| kv.get(k).and_then(|v| v.parse::<i64>().ok());
+        let positive = |k: &str| num(k).filter(|v| *v > 0).map(|v| v as usize);
+        let memory = positive("memory").unwrap_or(0);
+        let total = match num("memswap") {
+            Some(-1) => None,
+            _ if memory == 0 => None,
+            Some(s) if s > 0 => Some(s as usize),
+            // Docker's default: as much swap as memory.
+            _ => Some(memory.saturating_mul(2)),
+        };
+        Cgroup {
+            memory,
+            total,
+            reservation: positive("reservation").unwrap_or(0),
+            swappiness: num("swappiness")
+                .filter(|s| (0..=100).contains(s))
+                .map(|s| s as u8),
+            no_kill: kv.get("oom_kill_disable").is_some_and(|v| v == "true"),
+            oom_score_adj: num("oom_score_adj").unwrap_or(0),
+        }
+    }
+
+    /// Nothing for the monitor to do.
+    fn idle(&self) -> bool {
+        self.memory == 0 && self.reservation == 0 && self.swappiness.is_none()
+    }
+
+    /// The memory priority of the pages: the more swappiness, the sooner they are paged out.
+    fn memory_priority(&self) -> Option<u32> {
+        self.swappiness.map(|s| 5 - u32::from(s) * 4 / 100)
+    }
+}
+
+struct Process {
+    handle: HANDLE,
+    private: usize,
+    shared: usize,
+    commit: usize,
+    faults: u32,
+    /// Hard maximum in force, 0 for none.
+    cap: usize,
+    /// The minimum in force.
+    floor: usize,
+    /// Some of its pages may be out of the working set.
+    trimmed: bool,
+    /// The pages seen touched, a bit each, by groups of 64. A page of zeros that is trimmed
+    /// goes back to looking never touched, and it is still charged.
+    seen: BTreeMap<usize, u64>,
+    /// Where the process records what it wrote and freed, the events read and those answered.
+    account: usize,
+    read: u64,
+    answered: u64,
+    /// `(faults, private, shared)` of the last look at every page.
+    scanned: Option<(u32, usize, usize)>,
+    suspended: bool,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // SAFETY: opened when the process was added, closed only here.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+fn counters(h: HANDLE) -> Option<PROCESS_MEMORY_COUNTERS_EX2> {
+    // SAFETY: the counters carry their size.
     unsafe {
-        let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        let ok = QueryInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&mut l as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
-            size_of_val(&l) as u32,
-            std::ptr::null_mut(),
-        );
-        (ok != 0 && l.ProcessMemoryLimit > SLACK).then(|| l.ProcessMemoryLimit - SLACK)
+        let mut c: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+        c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        (K32GetProcessMemoryInfo(
+            h,
+            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        ) != 0)
+            .then_some(c)
     }
 }
 
 /// Resident `(private, shared)` bytes of one process.
 pub fn resident(pid: u32) -> Option<(usize, usize)> {
-    // SAFETY: the handle is opened and closed here; the counters carry their size.
+    // SAFETY: the handle is opened and closed here.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return None;
         }
-        let mut c: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
-        c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
-        let ok = K32GetProcessMemoryInfo(
-            h,
-            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
-            c.cb,
-        );
+        let c = counters(h);
         CloseHandle(h);
-        (ok != 0).then_some((
-            c.PrivateWorkingSetSize,
-            c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize),
-        ))
+        c.map(|c| {
+            (
+                c.PrivateWorkingSetSize,
+                c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize),
+            )
+        })
     }
 }
 
@@ -95,47 +218,604 @@ pub fn members(job: HANDLE) -> Vec<u32> {
     list.ids[..count].iter().map(|&pid| pid as u32).collect()
 }
 
-/// `(pid, private resident bytes, shared resident bytes)` of each process of the Job.
-fn usage(job: HANDLE) -> Vec<(u32, usize, usize)> {
-    members(job)
-        .into_iter()
-        .filter_map(|pid| {
-            let (private, shared) = resident(pid)?;
-            Some((pid, private, shared))
-        })
-        .collect()
-}
-
-/// Kills the largest process if the container is over `limit`: private pages add up, the shared
-/// ones count once. Returns what was in use and whether it killed.
-fn check(job: HANDLE, limit: usize) -> (usize, bool) {
-    let all = usage(job);
-    let used = all.iter().map(|p| p.1).sum::<usize>() + all.iter().map(|p| p.2).max().unwrap_or(0);
-    if used <= limit {
-        return (used, false);
-    }
-    let Some(&(pid, ..)) = all.iter().max_by_key(|p| p.1) else {
-        return (used, false);
-    };
-    // SAFETY: the handle is opened and closed here.
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if h.is_null() {
-            return (used, false);
+/// `(private, shared)` bytes of memory that was touched, resident or paged out: what a cgroup
+/// charges. Image and file pages that are not resident are not charged (they are reclaimed).
+fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>) -> (usize, usize) {
+    const BATCH: usize = 4096;
+    let (mut private, mut shared) = (0usize, 0usize);
+    // What is no longer committed drops out of the set.
+    let old = std::mem::take(seen);
+    let mut at = 0usize;
+    let mut pages: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = Vec::with_capacity(BATCH);
+    loop {
+        // SAFETY: plain data filled by the call.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid output of the size passed.
+        let got = unsafe { VirtualQueryEx(h, at as *const c_void, &mut m, size_of_val(&m)) };
+        if got == 0 {
+            break;
         }
-        let ok = TerminateProcess(h, crate::process::killed_code(crate::signals::SIGKILL));
-        // Gone before the next look, or it would be counted again.
-        WaitForSingleObject(h, 1000);
-        CloseHandle(h);
-        (used, ok != 0)
+        let base = m.BaseAddress as usize;
+        at = base.saturating_add(m.RegionSize);
+        if m.State != MEM_COMMIT {
+            continue;
+        }
+        // A mapped section without a file is shared anonymous memory (tmpfs, /dev/shm).
+        let anonymous = m.Type == MEM_MAPPED && {
+            let mut name = [0u16; 512];
+            // SAFETY: buffer of the length passed.
+            unsafe { K32GetMappedFileNameW(h, m.BaseAddress, name.as_mut_ptr(), 512) == 0 }
+        };
+        if m.Type != MEM_PRIVATE && !anonymous {
+            continue;
+        }
+        let mut next = base;
+        while next < at {
+            pages.clear();
+            while next < at && pages.len() < BATCH {
+                // SAFETY: plain data.
+                let mut p: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+                p.VirtualAddress = next as *mut c_void;
+                pages.push(p);
+                next += PAGE;
+            }
+            let bytes = (pages.len() * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32;
+            // SAFETY: the array of the size passed.
+            if unsafe { K32QueryWorkingSetEx(h, pages.as_mut_ptr().cast(), bytes) } == 0 {
+                break;
+            }
+            for p in &pages {
+                // SAFETY: the flags word of the union.
+                let v = unsafe { p.VirtualAttributes.Flags };
+                let valid = v & 1 != 0;
+                // Invalid pages say where they are: 0 is nowhere (never touched).
+                let location = (v >> 22) & 3;
+                let page = p.VirtualAddress as usize / PAGE;
+                let (group, bit) = (page / 64, 1u64 << (page % 64));
+                let before = old.get(&group).is_some_and(|g| g & bit != 0);
+                if !valid && location == 0 && !before {
+                    continue;
+                }
+                *seen.entry(group).or_default() |= bit;
+                if anonymous || v & (1 << 15) != 0 {
+                    shared += PAGE;
+                } else {
+                    private += PAGE;
+                }
+            }
+        }
+    }
+    (private, shared)
+}
+
+/// Marks (or forgets) the pages of `[addr, addr + len)` as touched.
+fn mark(seen: &mut BTreeMap<usize, u64>, addr: u64, len: u64, on: bool) {
+    let (mut page, end) = (
+        addr as usize / PAGE,
+        (addr as usize).saturating_add(len as usize).div_ceil(PAGE),
+    );
+    while page < end {
+        let next = (page / 64 + 1) * 64;
+        let count = next.min(end) - page;
+        let bits = (u64::MAX >> (64 - count)) << (page % 64);
+        if on {
+            *seen.entry(page / 64).or_default() |= bits;
+        } else if let Some(g) = seen.get_mut(&(page / 64)) {
+            *g &= !bits;
+        }
+        page = next;
     }
 }
 
-/// Waits for the container's first process, watching its memory when a limit was asked for
-/// (`asked`, or one `update` set in place of the `default`). `killed` runs on each kill.
-pub fn wait(job: HANDLE, process: HANDLE, asked: bool, default: usize, mut killed: impl FnMut()) {
-    let mut used = 0;
-    // A wait of a few milliseconds is only that short on a high resolution timer.
+fn read_u64(h: HANDLE, at: usize) -> Option<u64> {
+    let mut v = 0u64;
+    // SAFETY: eight bytes into a local; an address that is not readable fails the call.
+    let ok = unsafe {
+        ReadProcessMemory(
+            h,
+            at as *const c_void,
+            (&raw mut v).cast(),
+            8,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(v)
+}
+
+fn write_u64(h: HANDLE, at: usize, v: u64) {
+    // SAFETY: eight bytes of a local; an address that is not writable fails the call.
+    unsafe {
+        WriteProcessMemory(
+            h,
+            at as *const c_void,
+            (&raw const v).cast(),
+            8,
+            std::ptr::null_mut(),
+        )
+    };
+}
+
+/// Reads what the process recorded since the last look. `Some(true)`: it waits at a point where
+/// a charge would be lost, so its pages must be looked at now.
+fn drain(
+    pid: u32,
+    p: &mut Process,
+    bounded: bool,
+    folder: Option<&std::path::Path>,
+) -> Option<bool> {
+    if p.account == 0 {
+        p.account = folder
+            .and_then(|f| std::fs::read_to_string(f.join(format!("elfo-account-{pid}"))).ok())
+            .and_then(|v| v.parse().ok())?;
+        p.read = read_u64(p.handle, p.account + offset_of!(Account, done))?;
+        p.answered = p.read;
+        // What `update` changed since the process started.
+        write_u64(
+            p.handle,
+            p.account + offset_of!(Account, on),
+            u64::from(bounded),
+        );
+    }
+    let seq = read_u64(p.handle, p.account + offset_of!(Account, seq))?;
+    if seq <= p.read {
+        return None;
+    }
+    let copy = Box::<Account>::new_uninit();
+    let mut copy = Box::write(
+        copy,
+        // SAFETY: atomics of integers, for which zero is a value.
+        unsafe { std::mem::zeroed::<Account>() },
+    );
+    // SAFETY: the whole struct into one of the same layout.
+    let ok = unsafe {
+        ReadProcessMemory(
+            p.handle,
+            p.account as *const c_void,
+            (&mut *copy as *mut Account).cast(),
+            size_of::<Account>(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let mut urgent = false;
+    // The ring holds no more than `EVENTS`: the writer waits instead of passing the reader.
+    for i in p.read.max(seq.saturating_sub(EVENTS as u64))..seq {
+        let e = &copy.events[i as usize % EVENTS];
+        let (addr, len) = (e.addr.load(Relaxed), e.len.load(Relaxed));
+        match len {
+            0 => urgent = true,
+            l if l & FREE != 0 => mark(&mut p.seen, addr, l & !FREE, false),
+            l => mark(&mut p.seen, addr, l, true),
+        }
+    }
+    p.read = seq;
+    p.trimmed |= bounded;
+    p.scanned = None;
+    Some(urgent)
+}
+
+struct Monitor {
+    job: HANDLE,
+    port: HANDLE,
+    group: Cgroup,
+    processes: BTreeMap<u32, Process>,
+    /// The control folder of the container, where its processes and `update` write.
+    folder: Option<PathBuf>,
+    id: u32,
+    stamp: Option<SystemTime>,
+    rebalance: bool,
+    scan_after: Instant,
+    kills: u64,
+    swap: usize,
+    /// After a kill, what was still charged: tmpfs pages outlive their writer, and only new
+    /// charges kill again, as on Linux.
+    held: usize,
+    reported: (u64, usize),
+}
+
+impl Monitor {
+    /// Follows the processes of the Job.
+    fn look(&mut self) {
+        let now = members(self.job);
+        self.processes.retain(|pid, _| now.contains(pid));
+        for pid in now {
+            if self.processes.contains_key(&pid) {
+                continue;
+            }
+            let access = PROCESS_QUERY_INFORMATION
+                | PROCESS_VM_READ
+                | PROCESS_VM_WRITE
+                | PROCESS_VM_OPERATION
+                | PROCESS_SET_QUOTA
+                | PROCESS_SET_INFORMATION
+                | PROCESS_TERMINATE
+                | PROCESS_SUSPEND_RESUME;
+            // SAFETY: closed by `Process::drop`.
+            let handle = unsafe { OpenProcess(access, 0, pid) };
+            if handle.is_null() {
+                continue;
+            }
+            self.priorities(handle);
+            self.processes.insert(
+                pid,
+                Process {
+                    handle,
+                    private: 0,
+                    shared: 0,
+                    commit: 0,
+                    faults: 0,
+                    cap: 0,
+                    floor: MIN_WS,
+                    trimmed: false,
+                    seen: BTreeMap::new(),
+                    account: 0,
+                    read: 0,
+                    answered: 0,
+                    scanned: None,
+                    suspended: false,
+                },
+            );
+            self.rebalance = true;
+        }
+        for p in self.processes.values_mut() {
+            let Some(c) = counters(p.handle) else {
+                continue;
+            };
+            p.private = c.PrivateWorkingSetSize;
+            p.shared = c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize);
+            p.commit = c.PrivateUsage;
+            p.faults = c.PageFaultCount;
+        }
+    }
+
+    fn priorities(&self, h: HANDLE) {
+        if let Some(m) = self.group.memory_priority() {
+            // SAFETY: MEMORY_PRIORITY_INFORMATION is one u32.
+            unsafe {
+                SetProcessInformation(h, ProcessMemoryPriority, (&raw const m).cast(), 4);
+            }
+        }
+    }
+
+    /// Shares the limit (and the reservation) out: the sum of the maxima never passes it.
+    fn share(&mut self) {
+        let limit = self.group.memory;
+        let reserve = self.group.reservation;
+        if limit == 0 && reserve == 0 {
+            return;
+        }
+        let n = self.processes.len();
+        if n == 0 {
+            return;
+        }
+        let all: usize = self.processes.values().map(|p| p.private + p.shared).sum();
+        // Nothing to move while no process is close to its own part.
+        let near = self
+            .processes
+            .values()
+            .any(|p| p.cap != 0 && p.private + p.shared + p.cap / 8 >= p.cap);
+        if !self.rebalance && !(near && n > 1) {
+            return;
+        }
+        self.rebalance = false;
+        let mut wanted: Vec<(u32, usize, usize)> = self
+            .processes
+            .iter()
+            .map(|(&pid, p)| {
+                let ws = p.private + p.shared;
+                let cap = match limit {
+                    0 => 0,
+                    _ if all <= limit => ws + (limit - all) / n,
+                    _ => (ws as u128 * limit as u128 / all as u128) as usize,
+                };
+                let floor = match reserve {
+                    0 => MIN_WS,
+                    r => ((ws as u128 * r as u128 / all.max(1) as u128) as usize).max(MIN_WS),
+                };
+                (pid, cap, floor)
+            })
+            .collect();
+        // Those that shrink first, so that the sum stays under the limit all along.
+        wanted.sort_by_key(|&(pid, cap, _)| cap > self.processes[&pid].cap);
+        for (pid, cap, floor) in wanted {
+            let Some(p) = self.processes.get_mut(&pid) else {
+                continue;
+            };
+            let floor = if cap == 0 {
+                floor
+            } else {
+                floor.min(cap.saturating_sub(MAX_ABOVE_MIN)).max(MIN_WS)
+            };
+            let max = match cap {
+                0 => (floor * 2).max(1 << 30),
+                c => c.max(floor + MAX_ABOVE_MIN),
+            };
+            if p.cap == if cap == 0 { 0 } else { max } && p.floor == floor {
+                continue;
+            }
+            let flags = if reserve == 0 {
+                HARDWS_MIN_DISABLE
+            } else {
+                HARDWS_MIN_ENABLE
+            } | if cap == 0 {
+                HARDWS_MAX_DISABLE
+            } else {
+                HARDWS_MAX_ENABLE
+            };
+            // SAFETY: a handle with the right to set the quota.
+            if unsafe { SetProcessWorkingSetSizeEx(p.handle, floor, max, flags) } != 0 {
+                p.cap = if cap == 0 { 0 } else { max };
+                p.floor = floor;
+            }
+        }
+    }
+
+    /// Takes the maxima away (the limit was removed by `update`).
+    fn release(&mut self) {
+        for p in self.processes.values_mut() {
+            if p.cap != 0 || p.floor != MIN_WS {
+                // SAFETY: as in `share`.
+                unsafe {
+                    SetProcessWorkingSetSizeEx(
+                        p.handle,
+                        MIN_WS,
+                        1 << 30,
+                        HARDWS_MIN_DISABLE | HARDWS_MAX_DISABLE,
+                    )
+                };
+                (p.cap, p.floor) = (0, MIN_WS);
+            }
+        }
+    }
+
+    /// Takes in what the processes recorded.
+    fn hear(&mut self) {
+        let bounded = self.group.total.is_some();
+        for (&pid, p) in &mut self.processes {
+            if drain(pid, p, bounded, self.folder.as_deref()) == Some(true) {
+                self.scan_after = Instant::now();
+            }
+        }
+    }
+
+    /// Lets go on the processes whose records are accounted.
+    fn answer(&mut self) {
+        for p in self.processes.values_mut().filter(|p| p.read > p.answered) {
+            write_u64(p.handle, p.account + offset_of!(Account, done), p.read);
+            p.answered = p.read;
+        }
+    }
+
+    /// Resident plus swapped bytes of each process: `(pid, private, shared)`. `None` while the
+    /// committed memory alone cannot pass `bound`.
+    fn charged(&mut self, bound: usize) -> Option<Vec<(u32, usize, usize)>> {
+        let most_shared = self.processes.values().map(|p| p.shared).max().unwrap_or(0);
+        let committed: usize = self.processes.values().map(|p| p.commit).sum();
+        for p in self.processes.values_mut() {
+            p.trimmed |= p.cap != 0 && p.private + p.shared + p.cap / 8 >= p.cap;
+        }
+        let trimmed = self.processes.values().any(|p| p.trimmed);
+        if committed.saturating_add(most_shared) <= bound && !trimmed {
+            self.swap = 0;
+            return None;
+        }
+        if Instant::now() < self.scan_after {
+            return None;
+        }
+        let start = Instant::now();
+        let all: Vec<_> = self
+            .processes
+            .iter_mut()
+            .map(|(&pid, p)| {
+                if !p.trimmed {
+                    return (pid, p.private, p.shared);
+                }
+                let (private, shared) = match p.scanned {
+                    // No fault since the last look: nothing new was touched.
+                    Some((faults, private, shared)) if faults == p.faults => (private, shared),
+                    _ => touched(p.handle, &mut p.seen),
+                };
+                p.scanned = Some((p.faults, private, shared));
+                (pid, private.max(p.private), shared.max(p.shared))
+            })
+            .collect();
+        // A large container is not looked at more than half of the time.
+        self.scan_after = Instant::now() + start.elapsed();
+        Some(all)
+    }
+
+    fn adj_of(&self, pid: u32) -> i64 {
+        self.folder
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(f.join(format!("elfo-adj-{pid}"))).ok())
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(self.group.oom_score_adj)
+    }
+
+    /// The OOM killer: over the bound, the process of highest badness is killed (or suspended).
+    fn check(&mut self, killed: &mut impl FnMut()) {
+        let Some(bound) = self.group.total else {
+            self.resume();
+            return;
+        };
+        let tmpfs: usize = self
+            .folder
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(f.join("elfo-tmpfs")).ok())
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let all = self
+            .charged(bound.saturating_sub(tmpfs))
+            .unwrap_or_else(|| {
+                self.processes
+                    .iter()
+                    .map(|(&pid, p)| (pid, p.private, p.shared))
+                    .collect()
+            });
+        let private: usize = all.iter().map(|p| p.1).sum();
+        // What is mapped of the tmpfs files is already in the shared pages.
+        let shared = all.iter().map(|p| p.2).max().unwrap_or(0).max(tmpfs);
+        let used = private + shared;
+        self.swap = used.saturating_sub(self.group.memory);
+        if used <= bound {
+            self.held = 0;
+            self.resume();
+            return;
+        }
+        if used <= self.held {
+            return;
+        }
+        // Linux's badness: the pages of the process plus its adjustment in thousandths of the
+        // limit. -1000 is never killed.
+        let victim = all
+            .iter()
+            .filter(|p| !self.processes[&p.0].suspended)
+            .filter_map(|p| {
+                let adj = self.adj_of(p.0);
+                (adj > -1000).then(|| {
+                    let badness = (p.1 + p.2) as i128 + i128::from(adj) * bound as i128 / 1000;
+                    (badness, p.0)
+                })
+            })
+            .max();
+        let Some((_, pid)) = victim else {
+            return;
+        };
+        if self.group.no_kill {
+            let p = self.processes.get_mut(&pid).expect("listed");
+            // SAFETY: a handle with the right to suspend.
+            p.suspended = unsafe { NtSuspendProcess(p.handle) } >= 0;
+            return;
+        }
+        self.held = all
+            .iter()
+            .find(|p| p.0 == pid)
+            .map_or(used, |v| used - v.1.min(used));
+        let Some(p) = self.processes.remove(&pid) else {
+            return;
+        };
+        // SAFETY: a handle with the right to terminate.
+        unsafe {
+            let code = crate::process::killed_code(crate::signals::SIGKILL);
+            if TerminateProcess(p.handle, code) == 0 {
+                return;
+            }
+            // Gone before the next look, or it would be counted again.
+            WaitForSingleObject(p.handle, 1000);
+        }
+        self.kills += 1;
+        self.rebalance = true;
+        killed();
+    }
+
+    fn resume(&mut self) {
+        for p in self.processes.values_mut().filter(|p| p.suspended) {
+            // SAFETY: suspended by `check` through this handle.
+            unsafe { NtResumeProcess(p.handle) };
+            p.suspended = false;
+        }
+    }
+
+    /// `memory.events` and `memory.swap.current`, for the guest.
+    fn report(&mut self) {
+        let now = (self.kills, self.swap >> 20 << 20);
+        if now != self.reported
+            && let Some(f) = &self.folder
+        {
+            let text = format!("{} {}", self.kills, self.swap);
+            if std::fs::write(f.join(format!("elfo-oom-{}", self.id)), text).is_ok() {
+                self.reported = now;
+            }
+        }
+    }
+
+    /// What `update` wrote.
+    fn reload(&mut self) {
+        let Some(f) = &self.folder else { return };
+        let path = f.join(format!("elfo-limits-{}", self.id));
+        let Ok(changed) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+            return;
+        };
+        if self.stamp == Some(changed) {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        self.stamp = Some(changed);
+        let group = Cgroup::parse(&crate::limits::decode(&text));
+        if group != self.group {
+            self.group = group;
+            self.rebalance = true;
+            self.release();
+            self.resume();
+            for p in self.processes.values_mut() {
+                p.scanned = None;
+                // Read its record again, to tell it whether the bound still holds.
+                p.account = 0;
+            }
+            let handles: Vec<HANDLE> = self.processes.values().map(|p| p.handle).collect();
+            handles.into_iter().for_each(|h| self.priorities(h));
+        }
+    }
+
+    /// Milliseconds until the next look: sooner the closer the container is to its limit.
+    fn pause(&self) -> u32 {
+        if self.group.idle() {
+            return 250;
+        }
+        let resident: usize = self.processes.values().map(|p| p.private + p.shared).sum();
+        match self.group.memory {
+            0 => 250,
+            m if resident > m / 4 || self.processes.len() > 1 => 1,
+            _ => 4,
+        }
+    }
+}
+
+/// Waits for the container's first process (`first` is its pid), running its cgroup: `group` is
+/// what it starts with and `update` rewrites the file in `folder`. `killed` runs on each kill.
+pub fn wait(
+    job: HANDLE,
+    process: HANDLE,
+    first: u32,
+    group: Cgroup,
+    id: u32,
+    folder: Option<PathBuf>,
+    mut killed: impl FnMut(),
+) {
+    // SAFETY: a new port, closed below.
+    let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+    let link = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+        CompletionKey: job,
+        CompletionPort: port,
+    };
+    // SAFETY: the struct of the size passed; the port tells of processes starting and ending.
+    unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectAssociateCompletionPortInformation,
+            (&raw const link).cast(),
+            size_of_val(&link) as u32,
+        )
+    };
+    let mut m = Monitor {
+        job,
+        port,
+        group,
+        processes: BTreeMap::new(),
+        folder,
+        id,
+        stamp: None,
+        rebalance: true,
+        scan_after: Instant::now(),
+        kills: 0,
+        swap: 0,
+        held: 0,
+        reported: (0, 0),
+    };
     // SAFETY: an unnamed timer, closed below.
     let timer = unsafe {
         CreateWaitableTimerExW(
@@ -145,36 +825,96 @@ pub fn wait(job: HANDLE, process: HANDLE, asked: bool, default: usize, mut kille
             TIMER_ALL_ACCESS,
         )
     };
+    let mut reloaded = Instant::now();
     loop {
-        let limit = limit_of(job).filter(|&l| asked || l != default);
-        // Closer looks as the limit gets near: before memory written at 4 GB/s can fill what
-        // is left.
-        let every = match limit {
-            Some(l) => (l.saturating_sub(used) / (4 << 20)).clamp(1, 50) as i64,
-            None => 500,
-        };
+        if !m.group.idle() {
+            m.look();
+            m.share();
+            m.hear();
+            m.check(&mut killed);
+            m.answer();
+            m.report();
+        }
+        // A wait of a few milliseconds is only that short on a high resolution timer.
+        let pause = -i64::from(m.pause()) * 10_000;
         // SAFETY: the caller's process handle and the timer made above.
-        let ended = unsafe {
-            let due = -every * 10_000;
-            if !timer.is_null() && SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) != 0
+        unsafe {
+            if !timer.is_null()
+                && SetWaitableTimer(timer, &pause, 0, None, std::ptr::null(), 0) != 0
             {
                 let both = [process, timer];
-                WaitForMultipleObjects(2, both.as_ptr(), 0, INFINITE) == WAIT_OBJECT_0
+                WaitForMultipleObjects(2, both.as_ptr(), 0, INFINITE);
             } else {
-                WaitForSingleObject(process, every as u32) != WAIT_TIMEOUT
-            }
-        };
-        if ended {
-            // SAFETY: made above (closing null is harmless).
-            unsafe { CloseHandle(timer) };
-            return;
-        }
-        if let Some(l) = limit {
-            let (now, kill) = check(job, l);
-            used = now;
-            if kill {
-                killed();
+                WaitForSingleObject(process, m.pause());
             }
         }
+        let mut first_gone = false;
+        loop {
+            let (mut message, mut key, mut data) =
+                (0u32, 0usize, std::ptr::null_mut::<OVERLAPPED>());
+            // SAFETY: valid outputs; without a message nothing is written.
+            if unsafe { GetQueuedCompletionStatus(m.port, &mut message, &mut key, &mut data, 0) }
+                == 0
+            {
+                break;
+            }
+            if matches!(message, MSG_EXIT_PROCESS | MSG_ABNORMAL_EXIT_PROCESS) {
+                let pid = data as usize as u32;
+                if let Some(f) = &m.folder {
+                    let _ = std::fs::remove_file(f.join(format!("elfo-adj-{pid}")));
+                    let _ = std::fs::remove_file(f.join(format!("elfo-account-{pid}")));
+                }
+                first_gone |= pid == first;
+            }
+            m.rebalance = true;
+        }
+        // SAFETY: the caller's process handle.
+        let waited = unsafe { WaitForSingleObject(process, if first_gone { 1000 } else { 0 }) };
+        if waited != WAIT_TIMEOUT {
+            break;
+        }
+        if reloaded.elapsed() >= Duration::from_millis(100) {
+            reloaded = Instant::now();
+            m.reload();
+        }
+    }
+    // SAFETY: made above (closing null is harmless).
+    unsafe {
+        CloseHandle(timer);
+        CloseHandle(m.port);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(items: &[(&str, &str)]) -> Cgroup {
+        Cgroup::parse(
+            &items
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn swap_follows_docker() {
+        assert_eq!(group(&[("memory", "100")]).total, Some(200));
+        assert_eq!(
+            group(&[("memory", "100"), ("memswap", "150")]).total,
+            Some(150)
+        );
+        assert_eq!(group(&[("memory", "100"), ("memswap", "-1")]).total, None);
+        assert_eq!(group(&[]).total, None);
+    }
+
+    #[test]
+    fn hints_of_swappiness() {
+        let g = group(&[("swappiness", "0")]);
+        assert_eq!(g.memory_priority(), Some(5));
+        let g = group(&[("swappiness", "100")]);
+        assert_eq!(g.memory_priority(), Some(1));
+        assert!(group(&[]).idle());
     }
 }

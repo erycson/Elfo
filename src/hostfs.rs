@@ -62,6 +62,7 @@ const OP_SCANNED: u8 = 16;
 const OP_CONTROL: u8 = 17;
 const OP_AUDIO: u8 = 18;
 const OP_INPUT: u8 = 19;
+const OP_NFS: u8 = 20;
 const OP_ECHO: u8 = 25;
 const OP_SOCKETS: u8 = 26;
 
@@ -321,6 +322,13 @@ pub fn input(request: &[u8]) -> io::Result<Vec<u8>> {
     for &b in request {
         m.u8(b);
     }
+    call(&m)
+}
+
+/// A request on a mounted NFS volume (see [`crate::nfs::host`]).
+pub fn nfs(request: &[u8]) -> io::Result<Vec<u8>> {
+    let mut m = Msg::new(OP_NFS);
+    m.0.extend_from_slice(request);
     call(&m)
 }
 
@@ -960,10 +968,11 @@ pub struct Broker {
 /// `\?\D:\a\b` in lowercase, without the prefix, for comparing paths.
 fn key(p: &Path) -> String {
     let s = p.to_string_lossy().to_lowercase().replace('/', "\\");
-    s.strip_prefix(r"\\?\")
-        .unwrap_or(&s)
-        .trim_end_matches('\\')
-        .to_string()
+    let s = match s.strip_prefix(r"\\?\unc\") {
+        Some(share) => format!(r"\\{share}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    };
+    s.trim_end_matches('\\').to_string()
 }
 
 /// The name of the anonymous volume that `p` is in, if `p` is in one under `volumes`.
@@ -997,7 +1006,8 @@ impl Broker {
                 let real = std::fs::canonicalize(&a).unwrap_or_else(|_| a.clone());
                 let root = key(&real);
                 // Not a whole drive: that would rewrite the permissions of everything on it.
-                if real.parent().is_some() {
+                // Nor the permissions of a share: the broker opens what is on it.
+                if real.parent().is_some() && !root.starts_with(r"\\") {
                     let capability = crate::acl::volume_capability(&root, *only_read);
                     if crate::acl::open(&real)
                         .is_some_and(|f| crate::acl::grant(&f, &capability, *only_read))
@@ -1626,6 +1636,7 @@ impl Broker {
                 let request = q.get(1..).unwrap_or_default();
                 return Ok(crate::audio::host::request(request, access));
             }
+            OP_NFS => return Ok(crate::nfs::host::request(q.get(1..).unwrap_or_default())),
             OP_INPUT if self.devices.get().is_some_and(|d| d.2) => {
                 let give = |h: HANDLE| duplicate_for(h, target);
                 return crate::input::host::request(q.get(1..).unwrap_or_default(), &give);

@@ -43,7 +43,7 @@ The Job uses these limits: `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_
 `run <image>` sets them from the manifest (`mem_limit`, `pids_limit`, the CPU keys and `deploy.resources.limits`), and `update` changes them while the container runs.
 
 !!! note "The memory limit covers the whole container"
-    A limit you ask for (`-m`, `mem_limit`, `update`, `ELFO_LIMIT_MEMORY`) bounds the physical memory of all the container's processes: the parent watches it and kills the largest process with `SIGKILL`, like the Linux OOM killer (`--oom-kill-disable` turns this off). The Job's own commit limit is per process and set 1 GiB above it. Without a requested limit, only the per-process Job limit applies.
+    A limit you ask for (`-m`, `mem_limit`, `update`, `ELFO_LIMIT_MEMORY`) is a cgroup over all the container's processes. The Windows kernel holds their physical memory under it with hard working set limits, so it is never exceeded; what does not fit is paged out, up to the swap of `--memory-swap` (as much as the limit unless you say otherwise, `-1` for no bound). Past memory plus swap the OOM killer kills the process with the highest badness (its size and `oom_score_adj`), which exits with 137, sets `OOMKilled` and emits the `oom` event; with `--oom-kill-disable` it is suspended until `update` gives more memory. Without a requested limit, only the per-process Job limit applies.
 
 ### Volumes and the file broker
 
@@ -57,14 +57,17 @@ A file or folder **moved** into a volume keeps the permissions it had before. Wh
 
 | Setting | Effect |
 | --- | --- |
-| `mem_limit`, `deploy.resources.limits.memory`, `-m` | Limit for the whole container: above it, the largest process is killed with `SIGKILL`. `memswap_limit` replaces it with the RAM plus swap total; `-1` removes it |
+| `mem_limit`, `deploy.resources.limits.memory`, `-m`, `memswap_limit` | Memory cgroup of the whole container: hard physical limit, swap up to `memswap_limit` minus the limit, then the OOM killer |
 | `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Job limit on active processes |
 | `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Job CPU hard cap. Without `cpuset`, the processes also keep to a small group of performance processors (CPU Sets; `nproc` still shows them all), so that wakes do not cross the whole machine |
 | `cpu_shares` | Job CPU weight |
 | `cpuset`, `cpu_count` | Job CPU affinity |
 | `ulimits`, `shm_size`, `blkio_config` rates | Enforced by the loader: open files, file size, processes, `/dev/shm` size, I/O rate |
-| `blkio_config` weights, `mem_swappiness`, `mem_reservation`, `cpu_rt_*`, `cpuset_mems` | Validated like Docker and visible to the guest; Windows enforces nothing |
-| `oom_kill_disable`, `oom_score_adj` | `oom_kill_disable` turns the OOM killer off; `oom_score_adj` shows in `/proc` but does not change which process is killed |
+| `mem_reservation`, `mem_swappiness` | The reservation is a hard working set minimum; swappiness sets the memory priority of the pages |
+| `blkio_config` weight and per-device weight, `--blkio-weight`, `--blkio-weight-device` | Containers doing disk I/O at the same time share it in proportion to their weights (100 without one), scheduled by the loader. They see one disk, so its per-device entry replaces the weight |
+| `cpuset_mems` | Anonymous memory is allocated on those NUMA nodes; a node the machine does not have is refused |
+| `cpu_rt_*` | Discarded with a warning, as by Docker on a cgroup v2 host |
+| `oom_kill_disable`, `oom_score_adj` | `oom_kill_disable` suspends instead of killing; `oom_score_adj` shows in `/proc` and weighs in the choice of the process to kill (-1000 is never chosen) |
 | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` | Simulated by the loader (see [Containers](containers.md)); they never loosen the AppContainer |
 | `pid`, `ipc` | `pid: host` and `container:x` share the PID namespace (`/proc`, signals); `ipc: shareable`, `host` and `container:x` share SysV IPC, POSIX queues and `/dev/shm` |
 
@@ -87,6 +90,6 @@ Be realistic about what this protects.
 - The AppContainer, the volume permissions and the broker restrict what the guest can reach on the host: files outside volumes, and network access by container network.
 - The guest and the loader share one Windows process. The guest can run arbitrary native code, so the guest is only as contained as the AppContainer token around it. There is no virtual machine boundary.
 - Windows kernel vulnerabilities, or weaknesses in AppContainer itself, are outside Elfo's control.
-- The memory limit is enforced by the loader, which checks physical memory every 1 to 50 ms (more often the closer the container is to its limit), not by the kernel. Limits enforced inside the guest's own process (ulimits, I/O rate) are not a barrier against hostile code.
+- Physical memory is bounded by the Windows kernel; the sum with swap is measured by the loader every few milliseconds, so a process that only fills pages with zeros and ends at once may pass it unnoticed. Limits enforced inside the guest's own process (ulimits, I/O rate) are not a barrier against hostile code.
 - Do not treat Elfo as a sandbox for hostile code in the way a VM would be. Use it for code you would otherwise run in a normal container, and keep `ELFO_SANDBOX` at its default for `run`.
 - `exec` works only on running containers. `cp`, `diff`, `export` and `commit` also work on stopped ones: the writable layer is saved in the container record and `start` brings it back.

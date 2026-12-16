@@ -88,6 +88,8 @@ pub mod errno {
     pub const EDESTADDRREQ: i64 = 89;
     pub const EMSGSIZE: i64 = 90;
     pub const ENOTSOCK: i64 = 88;
+    pub const EMLINK: i64 = 31;
+    pub const ESTALE: i64 = 116;
 }
 
 const SYS_MMAP: u64 = 9;
@@ -386,6 +388,9 @@ pub fn detour(nr: u64, ret: i64) -> Option<extern "win64" fn() -> !> {
 
 fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
     let r = run(nr, a);
+    if r > 0 {
+        charge_read(nr, a, r as u64);
+    }
     // A file that shrinks takes its views with it (what grows is mapped on the access fault).
     if matches!(
         nr,
@@ -394,6 +399,32 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
         crate::mm::follow();
     }
     r
+}
+
+/// The data a `read` puts in the guest's memory is charged to it, zeros included.
+fn charge_read(nr: u64, a: [u64; 6], n: u64) {
+    match nr {
+        // recvfrom with MSG_TRUNC reports more than the buffer took.
+        SYS_READ | SYS_PREAD64 | SYS_RECVFROM => crate::charge::wrote(a[1], n.min(a[2])),
+        SYS_READV | SYS_PREADV | SYS_PREADV2 => {
+            let mut left = n;
+            for i in 0..a[2] {
+                if left == 0 {
+                    break;
+                }
+                // SAFETY: the guest's iovec array, which the call just used.
+                let (base, len) = unsafe {
+                    (
+                        crate::mem::read(a[1] + 16 * i, 8),
+                        crate::mem::read(a[1] + 16 * i + 8, 8),
+                    )
+                };
+                crate::charge::wrote(base, len.min(left));
+                left -= len.min(left);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn run(nr: u64, a: [u64; 6]) -> i64 {

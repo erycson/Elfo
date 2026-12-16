@@ -19,7 +19,7 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 ## Também como o Docker
 
 - `-P` publica as portas expostas da imagem, e portas UDP e `host_ip` são respeitados.
-- Limites de memória, CPU, pids, ulimits, memória compartilhada e taxa de E/S são aplicados, e o `update` os altera com o contêiner rodando. O limite de memória vale para o contêiner inteiro, com um OOM killer, e `--memory-swap` define o total de RAM mais swap. `mem_swappiness`, `mem_reservation` e pesos de E/S de bloco são validados e informados, não impostos (veja [Isolamento](isolation.md)).
+- Limites de memória, CPU, pids, ulimits, memória compartilhada e taxa de E/S são aplicados, e o `update` os altera com o contêiner rodando. O limite de memória é um cgroup do contêiner inteiro, mantido pelo kernel do Windows, com swap (`--memory-swap`), OOM killer e `--oom-kill-disable`. `mem_reservation` e `mem_swappiness` atuam como mínimo de working set e prioridade de memória, e os pesos de E/S de bloco são proporções entre contêineres (veja [Isolamento](isolation.md)).
 - Capacidades, grupos, sysctls, `init`, IP e MAC fixos, modos de namespace, dispositivos e `--sig-proxy`: veja [Contêineres](containers.md).
 - `--ansi`, `--compatibility`, `--all-resources`, `--parallel` e as flags `config --no-*` funcionam como descrito em [Contêineres](containers.md).
 - Reservas de GPU (`deploy.resources.reservations.devices`, `gpus`) dão ao contêiner a placa (veja [Placa de vídeo](containers.md#placa-de-vídeo)); `credential_spec` é recusado como no Docker para contêineres Linux. `propagation`, `selinux` e `recursive` de um bind não mudam nada, como em um host sem SELinux nem submontagens.
@@ -27,5 +27,5 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 ## Ainda diferente
 
 - A API do Docker (`elfo api`) não tem o serviço do BuildKit: o `docker build` precisa de `DOCKER_BUILDKIT=0`. O `docker rename` de um contêiner em execução é recusado.
-- O limite de memória é aplicado pelo loader, e não pelo kernel: ele verifica a cada 1 a 50 ms, mais vezes perto do limite, então o uso pode ultrapassá-lo por um instante.
+- Memória mais swap conta as páginas com conteúdo e os dados de todo `read`. Uma página que o programa enche de zeros com as próprias instruções (`memset` em memória nova) é devolvida pelo Windows se ele a paginar antes de o loader olhar, e então não é contada.
 - O build não repassa agente SSH, não gera atestados e guarda o cache apenas em pastas, não em um registry.

@@ -222,7 +222,9 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     tmpfs.push("/dev/shm".to_string());
     crate::layer::set_tmpfs(&tmpfs);
     crate::limits::init(&m.limits);
+    crate::limits::publish_to_oom_killer();
     files::share_ipc();
+    files::share_volumes(&m.shared_tmpfs, &m.nfs)?;
     if m.read_only {
         files::set_read_only(&m.tmpfs);
     }

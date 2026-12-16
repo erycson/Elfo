@@ -109,6 +109,13 @@ struct Node {
     /// Where the content is while nothing changed or mapped it: in the image, mapped read-only at
     /// the same address in every process of the tree. 0 = in the segments. `len` bytes long.
     image: u64,
+    /// The file on an NFS server this is (see [`crate::nfs::client`]); 0 = none.
+    remote: u64,
+    /// The server's mark of the content last seen.
+    change: u64,
+    /// A descriptor of it went to another container, and the file is now guarded by the lock
+    /// of the bus too.
+    crossed: u32,
 }
 
 const SEAL_SEAL: u32 = 1;
@@ -118,12 +125,12 @@ const SEAL_WRITE: u32 = 8;
 const SEAL_WRITE_FUTURE: u32 = 0x10;
 
 /// All the files that exist (fork and the sweep need them). With the lock held.
-fn all() -> &'static mut Vector {
-    let p = common::nodes_root();
+fn all(near: u64) -> &'static mut Vector {
+    let p = common::nodes_root(near);
     // SAFETY: header field; zero means "not created yet".
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<Vector>()).expect("common memory");
+            *p = common::allocate_by(near, size_of::<Vector>()).expect("common memory");
         }
         &mut *(*p as *mut Vector)
     }
@@ -167,7 +174,7 @@ fn enter(owners: &mut Vector, pid: u32) {
     }
 }
 
-fn leave(owners: &mut Vector, holds: impl Fn(u32) -> bool) {
+fn leave(owners: &mut Vector, mut holds: impl FnMut(u32) -> bool) {
     let mut i = owners.len();
     while i > 0 {
         i -= 1;
@@ -179,10 +186,19 @@ fn leave(owners: &mut Vector, holds: impl Fn(u32) -> bool) {
 }
 
 /// Delivers the section to all processes of the tree.
-fn distribute(sec: &Section, copies: &mut Vector) {
-    let mut pids = common::processes();
-    if !pids.contains(&self_pid()) {
-        pids.push(self_pid());
+fn distribute(sec: &Section, copies: &mut Vector, owners: &mut Vector) {
+    let mut pids = common::processes(copies.home());
+    // What is in the bus is held by processes of other containers too.
+    let holders = if common::in_bus(copies.home()) {
+        // SAFETY: the owners vector is of u32.
+        unsafe { owners.slice::<u32>() }.to_vec()
+    } else {
+        Vec::new()
+    };
+    for pid in holders.into_iter().chain([self_pid()]) {
+        if pid != 0 && !pids.contains(&pid) {
+            pids.push(pid);
+        }
     }
     for pid in pids {
         if let Some(h) = sec.delivery(pid) {
@@ -196,10 +212,13 @@ fn release_seg(s: &mut Seg) {
     if s.id == 0 {
         return;
     }
-    let alive = common::processes();
+    let alive = common::processes(s.copies.home());
     // SAFETY: the copies vector is of (pid, handle).
     for &(pid, h) in unsafe { s.copies.slice::<(u32, u32)>() }.iter() {
-        if pid == self_pid() || alive.contains(&pid) {
+        if pid == self_pid()
+            || alive.contains(&pid)
+            || common::in_bus(s.copies.home()) && !crate::tree::gone(pid)
+        {
             section::close_in(pid, h);
         }
     }
@@ -238,6 +257,7 @@ fn maybe_delete(no: u64) {
     if n.names != 0 || n.owners.len() != 0 {
         return;
     }
+    crate::nfs::client::forget(n.remote);
     // SAFETY: the segments vector is of Seg.
     for s in unsafe { n.segs.slice::<Seg>() } {
         release_seg(s);
@@ -245,7 +265,7 @@ fn maybe_delete(no: u64) {
     n.segs.release::<Seg>();
     n.owners.release::<u32>();
     n.target.release::<u8>();
-    let t = all();
+    let t = all(no);
     // SAFETY: the nodes vector is of u64.
     if let Some(i) = unsafe { t.slice::<u64>() }.iter().position(|&x| x == no) {
         t.remove::<u64>(i);
@@ -253,12 +273,21 @@ fn maybe_delete(no: u64) {
     common::release(no, size_of::<Node>());
 }
 
-/// A container that joins an IPC namespace takes its own handle to every segment there is, so
-/// that they last as long as it does.
-pub fn adopt() {
+/// The files of every heap this process maps.
+fn listed() -> Vec<u64> {
+    common::bases()
+        .into_iter()
+        // SAFETY: the nodes vector is of u64.
+        .flat_map(|h| unsafe { all(h).slice::<u64>() }.to_vec())
+        .collect()
+}
+
+/// A container that joins an IPC namespace or mounts a `tmpfs` volume takes its own handle to
+/// every segment there is in what it shares (`heap`), so that they last as long as it does.
+pub fn adopt(heap: u64) {
     let _t = common::lock();
     // SAFETY: the nodes vector is of u64.
-    for &no in unsafe { all().slice::<u64>() }.to_vec().iter() {
+    for &no in unsafe { all(heap).slice::<u64>() }.to_vec().iter() {
         // SAFETY: node from the list.
         let n = unsafe { &mut *(no as *mut Node) };
         // SAFETY: vector of Seg.
@@ -288,15 +317,20 @@ fn own_copy(copies: &mut Vector) -> Option<u32> {
 /// Removes the owners that died without notice (SIGKILL) and deletes what is left with nobody.
 pub fn scan() {
     let _t = common::lock();
-    let mut alive = common::processes();
-    alive.push(self_pid());
-    // SAFETY: the nodes vector is of u64; the copy allows deleting during the loop.
-    let list = unsafe { all().slice::<u64>() }.to_vec();
-    for no in list {
+    // What is in the bus must not go between being listed and being looked at.
+    let _b = common::mapped_bus().map(|_| common::bus_lock());
+    // Asked once for each process of another container that holds something in the bus.
+    let mut others = BTreeMap::<u32, bool>::new();
+    // The copy allows deleting during the loop.
+    for no in listed() {
+        let mut alive = common::processes(no);
+        alive.push(self_pid());
         // SAFETY: node from the list.
         leave(&mut unsafe { &mut *(no as *mut Node) }.owners, |p| {
             // 0: a descriptor on its way via `SCM_RIGHTS`.
-            p == 0 || alive.contains(&p)
+            p == 0
+                || alive.contains(&p)
+                || common::in_bus(no) && !*others.entry(p).or_insert_with(|| crate::tree::gone(p))
         });
         maybe_delete(no);
     }
@@ -306,13 +340,13 @@ pub fn scan() {
 /// files, sections and positions). The inherited handles have the same value in the child as they have here.
 pub fn to_child(child: u32) {
     let _t = common::lock();
+    let _b = common::mapped_bus().map(|_| common::bus_lock());
     let open: Vec<u64> = nodes()
         .iter()
         .filter(|(_, w)| w.strong_count() > 0)
         .map(|(&no, _)| no)
         .collect();
-    // SAFETY: the nodes vector is of u64.
-    for &no in unsafe { all().slice::<u64>() }.iter() {
+    for no in listed() {
         // SAFETY: node from the list.
         let n = unsafe { &mut *(no as *mut Node) };
         // A dead process may have had the same pid.
@@ -395,7 +429,7 @@ fn create_seg(n: &mut Node, i: usize) -> Result<(), i64> {
         return Ok(());
     }
     let sec = section::create_reserve(n.step)?;
-    distribute(&sec, &mut s.copies);
+    distribute(&sec, &mut s.copies, &mut n.owners);
     s.id = new_id();
     s.with = 0;
     Ok(())
@@ -453,23 +487,132 @@ fn cut_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) ->
 }
 
 impl RamNode {
+    /// Whether the container of root `root` reaches this file: it is in a volume it mounts, or
+    /// it has no name and is in the memory all containers have.
+    pub fn reached_by(&self, root: u32) -> bool {
+        common::in_bus(self.no) || common::volume_of(self.no, root)
+    }
+
+    /// The position of a new open description of the file, where every container that reaches
+    /// the file can use it.
+    pub fn cursor(&self) -> Arc<Cursor> {
+        Cursor::near(self.no)
+    }
+
     pub fn new() -> Arc<RamNode> {
-        RamNode::create(S_IFREG | 0o644, step_configured())
+        RamNode::create(0, S_IFREG | 0o644, step_configured())
     }
 
     /// File, directory or link, depending on the type in `mode`. No name yet.
     pub fn with_mode(mode: u32) -> Arc<RamNode> {
-        RamNode::create(mode, step_configured())
+        RamNode::create(0, mode, step_configured())
+    }
+
+    /// The same, in the memory that holds `near` (that of a `tmpfs` volume).
+    fn near(near: u64, mode: u32) -> Arc<RamNode> {
+        RamNode::create(near, mode, step_configured())
     }
 
     #[cfg(test)]
     fn with_step(step: u64) -> Arc<RamNode> {
-        RamNode::create(S_IFREG | 0o644, step)
+        RamNode::create(0, S_IFREG | 0o644, step)
     }
 
-    fn create(mode: u32, step: u64) -> Arc<RamNode> {
-        let _t = common::lock();
-        let no = common::allocate(size_of::<Node>()).expect("temp FS common memory exhausted");
+    /// A file without a name (memfd, the counter of an eventfd, the state of a timerfd), made
+    /// where the processes of another container can use it when it is sent to them.
+    pub fn passable() -> Arc<RamNode> {
+        RamNode::near(common::bus_base(), S_IFREG | 0o644)
+    }
+
+    /// The locks that guard a counter kept in the file (eventfd, timerfd): the container's,
+    /// and the bus's only once another container has it. The bus lock is one for all
+    /// containers, so taking it for the others would make them wait for each other.
+    pub fn held_lock(&self) -> (common::Lock, Option<common::BusLock>) {
+        if !common::in_bus(self.no) {
+            return common::lock_at(self.no);
+        }
+        let own = common::lock();
+        // SAFETY: a live node; `crossed` is set with this lock held, or before the other
+        // container has the file.
+        let crossed = unsafe { (*(self.no as *const Node)).crossed } != 0;
+        (own, crossed.then(common::bus_lock))
+    }
+
+    /// Copies the counter out of, or into, the memory this process already mapped, under
+    /// [`Self::held_lock`]. `false`: it has not yet, and must go the whole way.
+    fn counter(&self, len: usize, copy: impl FnOnce(*mut u8)) -> bool {
+        let _t = self.held_lock();
+        let local = self.local.lock().expect("RAM file mutex poisoned");
+        // SAFETY: a live node, whose segments stay where they are: it was written when made and
+        // never grows.
+        let n = unsafe { &mut *(self.no as *mut Node) };
+        // SAFETY: vector of Seg.
+        let seg = unsafe { n.segs.slice::<Seg>() }.first().copied();
+        match (seg, local.first().and_then(Option::as_ref)) {
+            (Some(s), Some(l)) if s.id == l.id && s.with >= len as u64 => {
+                copy(l.view as *mut u8);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn load(&self, buf: &mut [u8]) {
+        let len = buf.len();
+        // SAFETY: `len` bytes are committed in the view.
+        let done = self.counter(len, |v| unsafe {
+            std::ptr::copy_nonoverlapping(v, buf.as_mut_ptr(), len)
+        });
+        if !done {
+            self.read_at(0, buf);
+        }
+    }
+
+    pub fn store(&self, data: &[u8]) -> Result<(), i64> {
+        // SAFETY: as in `load`.
+        let done = self.counter(data.len(), |v| unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), v, data.len())
+        });
+        if done {
+            return Ok(());
+        }
+        self.write_at(0, data).map(drop)
+    }
+
+    /// Before a descriptor goes to the container of root `root`: that process holds the content
+    /// too, which lasts even if the sender ends before it arrives.
+    pub fn deliver_to(&self, root: u32) {
+        if !common::in_bus(self.no) {
+            return;
+        }
+        self.with(|n, l| {
+            if root != crate::tree::root() {
+                n.crossed = 1;
+            }
+            for i in 0..n.segs.len() {
+                // SAFETY: vector of Seg; `i` within it.
+                let held = unsafe { n.segs.slice::<Seg>() }[i];
+                if held.id == 0 || local(n, l, i).is_err() {
+                    continue;
+                }
+                let sec = Arc::clone(&l[i].as_ref().expect("segment just opened").sec);
+                // SAFETY: as above.
+                let s = &mut unsafe { n.segs.slice::<Seg>() }[i];
+                // SAFETY: vector of (pid, handle).
+                let copies = unsafe { s.copies.slice::<(u32, u32)>() };
+                if !copies.iter().any(|c| c.0 == root)
+                    && let Some(h) = sec.delivery(root)
+                {
+                    s.copies.push((root, h)).expect("common memory");
+                }
+            }
+        });
+    }
+
+    fn create(near: u64, mode: u32, step: u64) -> Arc<RamNode> {
+        let _t = common::lock_at(near);
+        let no =
+            common::allocate_by(near, size_of::<Node>()).expect("temp FS common memory exhausted");
         let ino = new_id();
         // SAFETY: new block, zeroed (empty vectors).
         unsafe {
@@ -480,7 +623,7 @@ impl RamNode {
             // Only a memfd that asks accepts seals.
             n.seals = SEAL_SEAL;
         }
-        all().push(no).expect("common memory");
+        all(no).push(no).expect("common memory");
         RamNode::local(no, ino)
     }
 
@@ -511,7 +654,7 @@ impl RamNode {
 
     /// How many processes have the file open or mapped (`in_flight` does not count).
     pub fn owners_external(no: u64) -> usize {
-        let _t = common::lock();
+        let _t = common::lock_at(no);
         // SAFETY: the node lives while someone keeps it in flight.
         let owners = &unsafe { &*(no as *const Node) }.owners;
         // SAFETY: u32 vector.
@@ -523,7 +666,7 @@ impl RamNode {
 
     /// Opens the file at address `no` without removing what keeps it (`in_flight`).
     pub fn safe(no: u64) -> Arc<RamNode> {
-        let _t = common::lock();
+        let _t = common::lock_at(no);
         // SAFETY: the node lives while someone keeps it in flight.
         enter(&mut unsafe { &mut *(no as *mut Node) }.owners, self_pid());
         RamNode::open(no)
@@ -531,7 +674,7 @@ impl RamNode {
 
     /// Releases what `in_flight` held; the file disappears when nobody has it anymore.
     pub fn release_in_flight(no: u64) {
-        let _t = common::lock();
+        let _t = common::lock_at(no);
         // SAFETY: the node lives while someone keeps it in flight.
         let owners = &mut unsafe { &mut *(no as *mut Node) }.owners;
         // SAFETY: u32 vector.
@@ -546,7 +689,7 @@ impl RamNode {
 
     /// The file of a descriptor that arrived.
     pub fn receive(no: u64) -> Arc<RamNode> {
-        let _t = common::lock();
+        let _t = common::lock_at(no);
         // SAFETY: the node lives while the descriptor in transit is listed among the owners.
         let owners = &mut unsafe { &mut *(no as *mut Node) }.owners;
         enter(owners, self_pid());
@@ -558,12 +701,21 @@ impl RamNode {
         {
             owners.remove::<u32>(i);
         }
+        // Whoever made the content may end: this process takes its own hold of it.
+        if common::in_bus(no) {
+            // SAFETY: as above; vector of Seg.
+            for s in unsafe { (*(no as *mut Node)).segs.slice::<Seg>() } {
+                if s.id != 0 {
+                    own_copy(&mut s.copies);
+                }
+            }
+        }
         r
     }
 
     /// Runs `f` with the node and this process's segments, under the tree lock.
     fn with<R>(&self, f: impl FnOnce(&mut Node, &mut Vec<Option<Local>>) -> R) -> R {
-        let _t = common::lock();
+        let _t = common::lock_at(self.no);
         let mut local = self.local.lock().expect("RAM file mutex poisoned");
         // SAFETY: the node lives while this process is listed among the owners.
         f(unsafe { &mut *(self.no as *mut Node) }, &mut local)
@@ -573,7 +725,7 @@ impl RamNode {
     fn name(&self, more: bool) {
         self.with(|n, _| {
             if more {
-                common::add_growth(n.len);
+                common::add_growth(self.no, n.len);
             }
             n.names = if more { n.names + 1 } else { n.names - 1 };
         });
@@ -606,13 +758,83 @@ impl RamNode {
         self.seals() & (SEAL_WRITE | SEAL_WRITE_FUTURE) != 0
     }
 
-    /// File size in bytes.
-    pub fn size(&self) -> u64 {
+    /// The server's file this is, or 0.
+    pub fn remote(&self) -> u64 {
+        // SAFETY: a live node; the field is set before the file has a name.
+        unsafe { (*(self.no as *const Node)).remote }
+    }
+
+    pub fn define_remote(&self, file: u64) {
+        self.with(|n, _| n.remote = file);
+    }
+
+    /// The node this process has for the server's file `file`.
+    pub fn of_remote(file: u64) -> Option<Arc<RamNode>> {
+        let _t = common::lock();
+        let open: Vec<Arc<RamNode>> = nodes().values().filter_map(Weak::upgrade).collect();
+        open.into_iter().find(|n| n.remote() == file)
+    }
+
+    /// The same number in every process that maps the file.
+    pub fn address(&self) -> u64 {
+        self.no
+    }
+
+    /// Whether someone still has this file open or mapped, besides the one asking.
+    pub fn held(self: &Arc<Self>) -> bool {
+        let _t = common::lock_at(self.no);
+        // SAFETY: a live node; the owners vector is of u32.
+        let owners = unsafe { &*(self.no as *const Node) }.owners;
+        // SAFETY: same.
+        let others = unsafe { owners.slice::<u32>() }
+            .iter()
+            .any(|&p| p != self_pid() && crate::tree::alive(p));
+        others || Arc::strong_count(self) > 1
+    }
+
+    /// The server's size and content mark; whether the content changed since the last look.
+    pub fn remote_learned(&self, size: u64, change: u64) -> bool {
+        self.with(|n, _| {
+            n.len = size;
+            let changed = n.change != 0 && n.change != change;
+            n.change = change;
+            changed
+        })
+    }
+
+    /// A write reached `end` on the server.
+    pub fn remote_grown(&self, end: u64) {
+        self.with(|n, _| n.len = n.len.max(end));
+    }
+
+    /// The size last seen, without asking a server.
+    pub fn local_size(&self) -> u64 {
         self.with(|n, _| n.len)
     }
 
+    /// File size in bytes.
+    pub fn size(self: &Arc<Self>) -> u64 {
+        if self.remote() != 0 {
+            crate::nfs::client::revalidate(self);
+        }
+        self.local_size()
+    }
+
     /// Copies up to `buf.len()` bytes from `off`, limited to the file size.
+    pub fn read_checked(&self, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
+        match self.remote() {
+            0 => Ok(self.read_local(off, buf)),
+            _ => crate::nfs::client::read(self, off, buf),
+        }
+    }
+
+    /// The same, for a caller to whom a failure is the end of the file.
     pub fn read_at(&self, off: u64, buf: &mut [u8]) -> usize {
+        self.read_checked(off, buf).unwrap_or(0)
+    }
+
+    /// What is in this memory, which for a server's file is what was brought for its mappings.
+    pub fn read_local(&self, off: u64, buf: &mut [u8]) -> usize {
         self.with(|no, l| {
             if off >= no.len {
                 return 0;
@@ -686,6 +908,9 @@ impl RamNode {
     /// Writes `data` at `off`, extending the file if needed (the hole is left with zeros).
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<usize, i64> {
         let end = off.checked_add(data.len() as u64).ok_or(-ENOMEM)?;
+        if self.remote() != 0 {
+            return crate::nfs::client::write(self, off, data);
+        }
         self.meta.touched();
         self.with(|n, l| {
             if n.seals & (SEAL_WRITE | SEAL_WRITE_FUTURE) != 0
@@ -696,6 +921,11 @@ impl RamNode {
             Self::own(n, l)?;
             Self::put(n, l, off, data)
         })
+    }
+
+    /// Keeps in this memory what a server has at `off`, without telling it.
+    pub fn store_local(&self, off: u64, data: &[u8]) -> Result<(), i64> {
+        self.with(|n, l| Self::put(n, l, off, data).map(drop))
     }
 
     /// Where the content is in the mapped image, `(address, bytes)`, while nothing changed it.
@@ -709,7 +939,7 @@ impl RamNode {
             self.with(|n, _| {
                 n.image = data.as_ptr() as u64;
                 n.len = data.len() as u64;
-                common::add_growth(n.len);
+                common::add_growth(self.no, n.len);
             });
         }
     }
@@ -759,14 +989,18 @@ impl RamNode {
                 std::ptr::copy(src.as_ptr(), (v + inside) as *mut u8, src.len());
             }
         }
-        common::add_growth(end.saturating_sub(n.len));
+        common::add_growth(n.segs.home(), end.saturating_sub(n.len));
         n.len = n.len.max(end);
         Ok(data.len())
     }
 
     /// Sets the size: shrinks (returning the cut memory) or extends with zeros. As on
     /// Linux, what lies beyond the end ceases to exist even for whoever has the file mapped.
-    pub fn set_len(&self, new_len: u64) -> Result<(), i64> {
+    pub fn set_len(self: &Arc<Self>, new_len: u64) -> Result<(), i64> {
+        if self.remote() != 0 {
+            let none = (None, None);
+            return crate::nfs::client::set(self, None, none, Some(new_len), (None, None));
+        }
         self.meta.touched();
         self.with(|n, l| {
             if new_len < n.len && n.seals & SEAL_SHRINK != 0
@@ -804,7 +1038,7 @@ impl RamNode {
                     n.segs.remove::<Seg>(n.segs.len() - 1);
                 }
             }
-            common::add_growth(new_len.saturating_sub(n.len));
+            common::add_growth(self.no, new_len.saturating_sub(n.len));
             n.len = new_len;
             Ok(())
         })
@@ -812,6 +1046,9 @@ impl RamNode {
 
     /// `fallocate(PUNCH_HOLE)`: zeroes [off, off+n) without changing the size and returns the memory.
     pub fn punch(&self, off: u64, n: u64) -> Result<(), i64> {
+        if self.remote() != 0 {
+            return Err(-crate::sys::errno::EOPNOTSUPP);
+        }
         self.meta.touched();
         self.with(|no, l| {
             Self::own(no, l)?;
@@ -846,7 +1083,15 @@ impl RamNode {
 
     /// Section and offset that show the file from `off` (a page multiple), and how many
     /// bytes of address follow in it. `None`: beyond the end of the file.
-    pub fn span(&self, off: u64) -> Result<Option<(Arc<Section>, u64, u64)>, i64> {
+    pub fn span(self: &Arc<Self>, off: u64) -> Result<Option<(Arc<Section>, u64, u64)>, i64> {
+        if self.remote() != 0 {
+            // The pages of the rest of this segment come from the server.
+            let step = self.with(|n, _| n.step);
+            let end = self.local_size().min((off / step + 1) * step);
+            if off < end {
+                crate::nfs::client::fill(self, off / PAGE * PAGE, end)?;
+            }
+        }
         self.with(|n, l| {
             if off >= n.len {
                 return Ok(None);
@@ -880,7 +1125,7 @@ impl RamNode {
 
 impl Drop for RamNode {
     fn drop(&mut self) {
-        let _t = common::lock();
+        let _t = common::lock_at(self.no);
         let mut map = nodes();
         // Another `RamNode` of the same file may have been born while this one died.
         if map.get(&self.no).is_some_and(|w| w.strong_count() > 0) {

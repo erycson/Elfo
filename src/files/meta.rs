@@ -120,10 +120,24 @@ impl Meta {
         f(unsafe { &mut *(self.a as *mut Attr) })
     }
 
+    pub fn attr(&self) -> Attr {
+        self.with(|a| *a)
+    }
+
     pub fn change(&self, f: impl FnOnce(&mut Attr)) {
         self.with(|a| {
             f(a);
             a.ctime = Time::now();
+        });
+    }
+
+    /// Takes the attributes a server says the file has.
+    pub fn set(&self, mode: u32, nlink: u64, owner: (u32, u32), times: [Time; 3]) {
+        self.with(|a| {
+            a.mode = mode;
+            a.nlink = nlink;
+            (a.uid, a.gid) = owner;
+            [a.atime, a.mtime, a.ctime] = times;
         });
     }
 

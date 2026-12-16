@@ -30,6 +30,20 @@ pub struct VolumeDecl {
     pub cache: Cache,
 }
 
+/// A volume an NFS server holds.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct NfsMount {
+    pub guest: String,
+    /// The volume's name, which the broker mounted it under.
+    pub name: String,
+    /// `device` and `addr`, for the guest's mount table.
+    pub source: String,
+    pub address: String,
+    pub read_only: bool,
+    /// Leave an empty volume empty.
+    pub nocopy: bool,
+}
+
 /// `build:` of a service: the Dockerfile build the image comes from.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Build {
@@ -96,6 +110,10 @@ pub struct Manifest {
     pub volumes: Vec<VolumeDecl>,
     /// Memory-only folders (`tmpfs`).
     pub tmpfs: Vec<String>,
+    /// Those of them that are volumes: the mount point, the volume and `nocopy`.
+    pub shared_tmpfs: Vec<(String, String, bool)>,
+    /// The volumes of `type: nfs`, filled by [`crate::volume_driver::apply`].
+    pub nfs: Vec<NfsMount>,
     /// Per-process committed-memory limit, in bytes.
     pub memory: Option<u64>,
     /// Maximum number of simultaneous processes.
@@ -902,7 +920,7 @@ fn health_of(v: &Value, r: &mut Manifest) -> Result<(), String> {
 
 /// The mount options of a `tmpfs`: `size`, `mode`, `uid` and `gid` are applied (to the limits
 /// table, which goes to the container); the other flags of the kernel change nothing here.
-fn tmpfs_options(path: &str, options: &str, out: &mut Manifest) -> Result<(), String> {
+pub(crate) fn tmpfs_options(path: &str, options: &str, out: &mut Manifest) -> Result<(), String> {
     let path = path.trim_end_matches('/');
     let (mut mode, mut uid, mut gid) = (0o1777u32, 0u32, 0u32);
     for option in options.split(',').filter(|o| !o.is_empty()) {
@@ -1762,7 +1780,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             }
             "models" | "provider" => {
                 return Err(format!(
-                    "{k}: not supported (needs a model runner or a plugin)"
+                    "{k}: only `elfo compose` runs provider services and models"
                 ));
             }
             "stop_signal" => r.stop_signal = Some(signal_of(scalar(v, k)?)?),

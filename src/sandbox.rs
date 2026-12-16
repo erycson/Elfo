@@ -52,7 +52,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
     DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetActiveProcessorCount, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    GetActiveProcessorCount, GetCurrentProcess, GetExitCodeProcess,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
     PROCESS_INFORMATION, PROCESS_SET_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
     STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
@@ -72,7 +72,7 @@ const VAR_SCANS: &str = "ELFO_SCANS";
 /// Variables with the limits requested by an image's manifest.
 pub const VAR_MEMORY: &str = "ELFO_LIMIT_MEMORY";
 /// `--oom-kill-disable`.
-pub const VAR_OOM_OFF: &str = "ELFO_OOM_DISABLE";
+pub const VAR_CGROUP: &str = "ELFO_CGROUP";
 pub const VAR_PROCESSES: &str = "ELFO_LIMIT_PROCESSES";
 /// CPU hard cap (1/100 of a percent of the machine), relative weight (1..=9) and affinity mask.
 pub const VAR_CPU_RATE: &str = "ELFO_LIMIT_CPU_RATE";
@@ -206,7 +206,10 @@ pub fn run_appcontainer(
     let mut roots: Vec<(PathBuf, bool)> = Vec::new();
     if let Some(c) = compose {
         for v in &c.volumes {
-            roots.push((PathBuf::from(&v.host), v.only_read));
+            // A volume of the `local` driver may live elsewhere, or in memory.
+            if let Some(host) = crate::volume_driver::source(Path::new(&v.host), true)? {
+                roots.push((host, v.only_read));
+            }
             if let crate::compose::Cache::Bytes { path: Some(p), .. } = &v.cache
                 && let Some(parent) = Path::new(p).parent()
             {
@@ -241,6 +244,10 @@ pub fn run_appcontainer(
         ),
         ("TEMP".to_string(), temp.display().to_string()),
         (hostfs::VAR_GRANTED.to_string(), broker.granted()),
+        (
+            crate::volume_driver::VAR_OPTIONS.to_string(),
+            compose.map_or_else(String::new, crate::volume_driver::for_child),
+        ),
         (
             crate::files::etc::VAR_DNS.to_string(),
             crate::files::etc::host_dns(),
@@ -546,6 +553,21 @@ impl JobLimits {
     }
 }
 
+/// The memory cgroup the container starts with: the table of its limits, or what
+/// `ELFO_LIMIT_MEMORY` asks for without one.
+fn cgroup() -> crate::oom::Cgroup {
+    let mut kv = env::var(VAR_CGROUP)
+        .map(|t| crate::limits::decode(&t))
+        .unwrap_or_default();
+    if let Ok(m) = env::var(VAR_MEMORY)
+        && !kv.contains_key("memory")
+        && env::var_os(VAR_CGROUP).is_none()
+    {
+        kv.insert("memory".into(), m);
+    }
+    crate::oom::Cgroup::parse(&kv)
+}
+
 /// The commit limit of each process when none was asked for. Docker sets none, but Docker
 /// Desktop's VM has half the machine's memory: the same bound protects the host.
 pub fn default_memory() -> usize {
@@ -560,13 +582,15 @@ pub fn default_memory() -> usize {
     }
 }
 
-/// Memory the Job enforces for a table of limits: Windows commits RAM and swap together, so an
-/// explicit `memswap` (RAM + swap) is the commit limit; `-1` removes it. 0 is no limit.
+/// The bound of RAM plus swap for a table of limits, which is also what the Job lets each
+/// process commit: `memswap`, or twice the memory as Docker does; `-1` removes it. 0 is no
+/// limit.
 pub fn memory_of(memory: Option<u64>, memswap: Option<i64>) -> Option<u64> {
     match (memory, memswap) {
         (_, Some(-1)) => Some(0),
         (Some(_), Some(s)) if s > 0 => Some(s as u64),
-        (m, _) => m,
+        (Some(m), _) => Some(m.saturating_mul(2)),
+        (None, _) => None,
     }
 }
 
@@ -878,14 +902,17 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     // SAFETY: handles of the child created above.
     unsafe {
         ResumeThread(pi.hThread);
-        if env::var_os(VAR_OOM_OFF).is_some() {
-            WaitForSingleObject(pi.hProcess, INFINITE);
-        } else {
-            let asked = env::var(VAR_MEMORY).is_ok();
-            crate::oom::wait(job, pi.hProcess, asked, default_memory(), || {
-                crate::status::oom_killed()
-            });
-        }
+        let cid = id.unwrap_or(0);
+        crate::oom::wait(
+            job,
+            pi.hProcess,
+            pi.dwProcessId,
+            cgroup(),
+            cid,
+            id.and_then(|i| crate::status::get(i, "ctl_dir"))
+                .map(PathBuf::from),
+            crate::status::oom_killed,
+        );
         let mut code = 1u32;
         GetExitCodeProcess(pi.hProcess, &mut code);
         // As in Docker, the end of the first process ends the others, at once: left running they
@@ -1275,7 +1302,7 @@ fn exe_copy(folder: &Path) -> Result<(PathBuf, File), String> {
                 .ok()
         })
         .ok_or("sandbox: could not create the loader copy")?;
-    remove_old_copies(folder);
+    remove_old_copies(folder, &destination);
     Ok((destination, held))
 }
 
@@ -1283,8 +1310,9 @@ fn exe_copy(folder: &Path) -> Result<(PathBuf, File), String> {
 const COPIES: usize = 3;
 
 /// Each build of the loader leaves a copy in the profile folder: only the newest stay. A copy
-/// that is running cannot be deleted, and stays as well.
-fn remove_old_copies(folder: &Path) {
+/// that is running cannot be deleted, and stays as well. The one just made is never removed: a
+/// name deleted moments before gets its old creation time back (NTFS tunneling).
+fn remove_old_copies(folder: &Path, current: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
@@ -1303,12 +1331,12 @@ fn remove_old_copies(folder: &Path) {
                 }
                 return false;
             }
-            name.starts_with("elfo-") && name.ends_with(".exe")
+            e.path() != current && name.starts_with("elfo-") && name.ends_with(".exe")
         })
         .filter_map(|e| Some((e.metadata().ok()?.created().ok()?, e.path())))
         .collect();
     copies.sort_by(|a, b| b.cmp(a));
-    for (_, path) in copies.into_iter().skip(COPIES) {
+    for (_, path) in copies.into_iter().skip(COPIES - 1) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -1436,7 +1464,10 @@ mod tests {
             std::fs::write(folder.join(format!("elfo-1-{i}.exe")), b"x").expect("copy");
         }
         sweep_runs(&folder);
-        remove_old_copies(&folder);
+        // The oldest of the copies is the one in use: it stays.
+        let current = folder.join("elfo-1-0.exe");
+        remove_old_copies(&folder, &current);
+        assert!(current.exists());
         assert!(!dead.exists());
         assert!(ours.join("tmp/file").exists());
         let left = std::fs::read_dir(&folder)

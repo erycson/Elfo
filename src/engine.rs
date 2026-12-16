@@ -139,7 +139,13 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
         ));
     }
     fetch_image(&r.image, &r.pull)?;
-    c::create(&name, "", "", "", &r.image, r.rm)?;
+    if let Err(e) = c::create(&name, "", "", "", &r.image, r.rm) {
+        // Another `run` drew the same random name at the same time: draw again.
+        if r.name.is_empty() && c::exists(&name) {
+            return create_from(args);
+        }
+        return Err(e);
+    }
     if !links.is_empty() {
         c::set_spec(&name, "links", &links.join(","));
     }
@@ -1301,8 +1307,9 @@ fn resources_json(file: Option<&str>) -> serde_json::Value {
         "CpuQuota": cpus.2,
         "CpusetCpus": m.cpuset.map(crate::compose::mask_text).unwrap_or_default(),
         "CpusetMems": l.get("cpuset_mems").unwrap_or(""),
-        "CpuRealtimePeriod": n("rt_period"),
-        "CpuRealtimeRuntime": n("rt_runtime"),
+        // Discarded, as on a cgroup v2 host.
+        "CpuRealtimePeriod": 0,
+        "CpuRealtimeRuntime": 0,
         "ShmSize": l.num("shm").unwrap_or(64 << 20),
         "Ulimits": ulimits,
         "BlkioWeight": n("blkio_weight"),
@@ -1578,7 +1585,7 @@ pub fn stats(args: &[String]) -> i32 {
         for (i, (n, p)) in targets.iter().enumerate() {
             let dt = crate::procs::cpu_time(*p).saturating_sub(t0[i]) as f64 / 1e7;
             let cpu = dt / w.elapsed().as_secs_f64() * 100.0;
-            let procs = crate::procs::tree(*p);
+            let procs = crate::procs::container(*p);
             // The same figure the container reads in `memory.current`.
             let used = crate::oom::used(&procs.iter().map(|x| x.pid).collect::<Vec<_>>()) as f64;
             let state = c::read(n);

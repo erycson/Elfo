@@ -41,6 +41,10 @@ struct Channel {
     owners: [Vector; 2],
     /// Datagram: this end's port.
     port: u64,
+    /// The container of each end (the pid of its root; 0 = not known yet).
+    roots: [AtomicU32; 2],
+    /// `uid << 32 | gid` of whoever has each end, plus 1 (0 = not known yet).
+    creds: [AtomicU64; 2],
 }
 
 #[repr(C)]
@@ -68,6 +72,8 @@ struct Package {
 #[repr(C)]
 struct Root {
     pending: Vector,
+    /// `(port, root)` of the datagram sockets.
+    ports: Vector,
 }
 
 thread_local! {
@@ -80,12 +86,27 @@ thread_local! {
 /// Ends this process has open: `(channel, side)`.
 static ENDS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
 
+/// Channels and packets are in the memory every container shares: the two ends of a socket
+/// may be in different ones.
+fn lock() -> (common::Lock, common::BusLock) {
+    (common::lock(), common::bus_lock())
+}
+
+fn allocate(size: usize) -> Option<u64> {
+    common::allocate_by(common::bus_base(), size)
+}
+
+fn passage() -> *mut u64 {
+    // SAFETY: field of the shared block.
+    unsafe { &raw mut (*common::bus()).passage }
+}
+
 fn root() -> &'static mut Root {
-    let p = common::passage_root();
+    let p = passage();
     // SAFETY: header field; zero means "not created yet". The caller holds the lock.
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<Root>()).expect("common memory");
+            *p = allocate(size_of::<Root>()).expect("common memory");
         }
         &mut *(*p as *mut Root)
     }
@@ -119,17 +140,18 @@ fn self_pid() -> u32 {
 
 /// New channel, with this process on end 0 and end 1 in flight.
 pub fn new_channel() -> u64 {
-    let _t = common::lock();
-    let c = common::allocate(size_of::<Channel>()).expect("common memory");
+    let _t = lock();
+    let c = allocate(size_of::<Channel>()).expect("common memory");
     put(&mut channel(c).owners[0], self_pid());
     put(&mut channel(c).owners[1], 0);
+    identify(c, 0);
     ENDS.lock().expect("ends").push((c, 0));
     c
 }
 
 /// One more end in flight (`SCM_RIGHTS`).
 pub fn in_flight(c: u64, side: usize) {
-    let _t = common::lock();
+    let _t = lock();
     put(&mut channel(c).owners[side], 0);
 }
 
@@ -140,15 +162,75 @@ pub fn attached() -> bool {
 
 /// This process now holds an end that was in flight.
 pub fn assume(c: u64, side: usize) {
-    let _t = common::lock();
+    let _t = lock();
     remove(&mut channel(c).owners[side], 0);
     put(&mut channel(c).owners[side], self_pid());
+    identify(c, side);
     ENDS.lock().expect("ends").push((c, side));
+}
+
+fn identify(c: u64, side: usize) {
+    let k = channel(c);
+    k.roots[side].store(tree::root(), SeqCst);
+    let creds = u64::from(crate::cred::euid()) << 32 | u64::from(crate::cred::egid());
+    k.creds[side].store(creds + 1, SeqCst);
+}
+
+/// `uid` and `gid` of the other end, once it is there.
+pub fn peer_creds(c: u64, side: usize) -> Option<(u32, u32)> {
+    let _t = lock();
+    let creds = channel(c).creds[1 - side].load(SeqCst).checked_sub(1)?;
+    Some(((creds >> 32) as u32, creds as u32))
+}
+
+/// The container of the other end.
+pub fn peer_root(c: u64, side: usize) -> u32 {
+    let _t = lock();
+    channel(c).roots[1 - side].load(SeqCst)
+}
+
+/// This process listens (or has a datagram port): whoever connects to it learns its container.
+pub fn listening() {
+    let _t = lock();
+    // SAFETY: field of the shared block; the vector is of (pid, root).
+    let v = unsafe { &mut (*common::bus()).listeners };
+    let mut i = v.len();
+    while i > 0 {
+        i -= 1;
+        // SAFETY: same, `i` within it.
+        let (pid, _) = unsafe { v.slice::<(u32, u32)>() }[i];
+        if pid == self_pid() || tree::gone(pid) {
+            v.remove::<(u32, u32)>(i);
+        }
+    }
+    v.push((self_pid(), tree::root())).expect("common memory");
+}
+
+/// The container of the listening process `pid` (host pid).
+pub fn root_of(pid: u32) -> Option<u32> {
+    let _t = lock();
+    // SAFETY: field of the shared block; the vector is of (pid, root).
+    let v = unsafe { (*common::bus()).listeners.slice::<(u32, u32)>() };
+    v.iter().find(|x| x.0 == pid).map(|x| x.1)
+}
+
+/// The connector learns whom it reached before the other side accepts.
+pub fn expect_peer(c: u64, root: u32) {
+    let _t = lock();
+    channel(c).roots[1].store(root, SeqCst);
+}
+
+/// The container that has the datagram port `port`.
+pub fn port_root(port: u16) -> Option<u32> {
+    let _t = lock();
+    // SAFETY: the vector is of (port, root).
+    let v = unsafe { root().ports.slice::<(u32, u32)>() };
+    v.iter().rev().find(|x| x.0 == u32::from(port)).map(|x| x.1)
 }
 
 /// Closes this process's end; with nobody left, what was headed for it is discarded.
 pub fn release(c: u64, side: usize) {
-    let _t = common::lock();
+    let _t = lock();
     let mut ends = ENDS.lock().expect("ends");
     let Some(i) = ends.iter().position(|&x| x == (c, side)) else {
         return;
@@ -180,9 +262,20 @@ fn clear(c: u64) {
 /// Channel of a datagram socket that has acquired a port.
 pub fn port_channel(port: u16) -> u64 {
     let c = new_channel();
-    let _t = common::lock();
+    let _t = lock();
     remove(&mut channel(c).owners[1], 0);
     channel(c).port = u64::from(port);
+    let v = &mut root().ports;
+    let mut i = v.len();
+    while i > 0 {
+        i -= 1;
+        // SAFETY: the vector is of (port, root).
+        if unsafe { v.slice::<(u32, u32)>() }[i].0 == u32::from(port) {
+            v.remove::<(u32, u32)>(i);
+        }
+    }
+    v.push((u32::from(port), tree::root()))
+        .expect("common memory");
     c
 }
 
@@ -196,7 +289,7 @@ pub fn end() {
 
 /// In the parent, right after fork and still under the lock.
 pub fn to_child(child: u32) {
-    let _t = common::lock();
+    let _t = lock();
     for &(c, side) in ENDS.lock().expect("ends").iter() {
         put(&mut channel(c).owners[side], child);
     }
@@ -234,8 +327,14 @@ fn with_process(pid: u32, f: impl FnOnce(HANDLE)) {
     }
 }
 
-fn delivery(h: HANDLE, k: u32, copies: &mut Vector) {
+fn delivery(h: HANDLE, k: u32, to: u32, copies: &mut Vector) {
     let mut pids = tree::pids();
+    if to != tree::root() {
+        pids.push(to);
+        pids.extend(tree::pids_of(to));
+        pids.sort_unstable();
+        pids.dedup();
+    }
     if !pids.contains(&self_pid()) {
         pids.push(self_pid());
     }
@@ -333,9 +432,20 @@ const PTY: u64 = 13;
 
 const DEVS: [Dev; 4] = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random];
 
-fn write(e: &Fd, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(), i64> {
+/// Whether what describes `e` is all in the descriptor's handle and in the memory every
+/// container shares.
+fn crosses_containers(e: &Fd, to: u32) -> bool {
+    match e {
+        Fd::Ram { node, .. } => node.reached_by(to),
+        // Queues and watches are in the memory of one container.
+        Fd::Object(o) => o.crosses_containers(),
+        _ => true,
+    }
+}
+
+fn write(e: &Fd, to: u32, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(), i64> {
     let mut handle = |s: &mut Output, copies: &mut Vector, h: HANDLE| {
-        delivery(h, *k, copies);
+        delivery(h, *k, to, copies);
         s.n(u64::from(*k));
         *k += 1;
     };
@@ -368,6 +478,7 @@ fn write(e: &Fd, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(),
             s.n(u64::from(n.load(Relaxed)));
         }
         Fd::Object(o) => {
+            o.deliver_to(to);
             s.n(OBJECT);
             let (v, h) = o.export();
             for x in v {
@@ -397,11 +508,16 @@ fn write(e: &Fd, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(),
                 s.n(u64::from(b));
             }
             s.n(mark.id());
+            s.n(mark.hand());
         }
         Fd::Dir {
-            entries, pos, name, ..
+            mark,
+            entries,
+            pos,
+            name,
         } => {
             s.n(DIR);
+            s.n(mark.hand());
             s.s(name.as_bytes());
             s.n(*pos as u64);
             s.n(entries.len() as u64);
@@ -419,10 +535,12 @@ fn write(e: &Fd, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(),
             append,
             name,
         } => {
+            node.deliver_to(to);
             s.n(RAM);
             s.n(node.in_flight());
             s.n(pos.in_flight());
             s.n(mark.id());
+            s.n(mark.hand());
             for b in [*readable, *writable, *append] {
                 s.n(u64::from(b));
             }
@@ -503,6 +621,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             let (append, readable, writable) = (yes(e.n()), yes(e.n()), yes(e.n()));
             let mark = locks::Mark::disk(&f);
             mark.define_id(e.n());
+            mark.arrived(e.n());
             Fd::File {
                 mark,
                 f,
@@ -513,11 +632,14 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             }
         }
         DIR => {
+            let holders = e.n();
             let name = e.text();
             let pos = e.n() as usize;
             let entries = (0..e.n()).map(|_| (e.text(), e.n() as u8)).collect();
+            let mark = locks::Mark::name(&name);
+            mark.arrived(holders);
             Fd::Dir {
-                mark: locks::Mark::name(&name),
+                mark,
                 entries,
                 pos,
                 name,
@@ -528,6 +650,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             let pos = Cursor::receive(e.n());
             let mark = locks::Mark::ram(node.meta.ino);
             mark.define_id(e.n());
+            mark.arrived(e.n());
             Fd::Ram {
                 node,
                 pos,
@@ -553,10 +676,13 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
 // ----------------------------------------------------------------------------------------------
 // Packets
 
-/// Builds the packet with the descriptors of `fds`.
-pub(super) fn pack(fds: &[&Fd]) -> Result<u64, i64> {
-    let _t = common::lock();
-    let block = common::allocate(size_of::<Package>()).ok_or(-ENOMEM)?;
+/// Builds the packet with the descriptors of `fds`, for the container of root `to`.
+pub(super) fn pack(fds: &[&Fd], to: u32) -> Result<u64, i64> {
+    if to != tree::root() && !fds.iter().all(|e| crosses_containers(e, to)) {
+        return Err(-EOPNOTSUPP);
+    }
+    let _t = lock();
+    let block = allocate(size_of::<Package>()).ok_or(-ENOMEM)?;
     // SAFETY: new, zeroed block.
     let pkt = unsafe { &mut *(block as *mut Package) };
     let mut s = Output::default();
@@ -564,7 +690,7 @@ pub(super) fn pack(fds: &[&Fd]) -> Result<u64, i64> {
     s.n(fds.len() as u64);
     for e in fds {
         let before = s.b.len();
-        if let Err(r) = write(e, &mut s, &mut pkt.copies, &mut k) {
+        if let Err(r) = write(e, to, &mut s, &mut pkt.copies, &mut k) {
             s.b.truncate(before);
             s.b[..8].copy_from_slice(&0u64.to_le_bytes());
             // SAFETY: byte vector.
@@ -583,7 +709,7 @@ pub(super) fn pack(fds: &[&Fd]) -> Result<u64, i64> {
 
 /// The packet's descriptors, now belonging to this process.
 fn open(block: u64) -> Vec<Fd> {
-    let _t = common::lock();
+    let _t = lock();
     // SAFETY: packet that left the pending list; only this call has it.
     let pkt = unsafe { &mut *(block as *mut Package) };
     // SAFETY: byte vector and vector of (pid, k, handle).
@@ -709,7 +835,7 @@ pub fn send(c: u64, side: usize, send_to: impl FnOnce() -> isize) -> isize {
         count(r);
         return r;
     }
-    let _t = common::lock();
+    let _t = lock();
     if attached() {
         require_lock(k, to);
     }
@@ -738,7 +864,7 @@ pub fn receive(
         }
         return r;
     }
-    let _t = common::lock();
+    let _t = lock();
     let my = |p: &Pending| p.key == c && p.side == side as u64;
     let nread_total = k.nread_total[side].load(SeqCst);
     // A read does not merge bytes from sends with descriptors with those of other sends.
@@ -781,7 +907,7 @@ pub fn send_datagram(from: u16, to: u16, data: &[u8], send_to: impl FnOnce() -> 
     if !attached() {
         return send_to();
     }
-    let _t = common::lock();
+    let _t = lock();
     let mark = summary(from, data);
     // Before it leaves: the other side may read right after.
     let key = DATAGRAM | u64::from(to);
@@ -796,7 +922,7 @@ pub fn send_datagram(from: u16, to: u16, data: &[u8], send_to: impl FnOnce() -> 
 fn any_pending() -> bool {
     // SAFETY: header field, then the length of the vector in the block it points to.
     unsafe {
-        let root = std::ptr::read_volatile(common::passage_root());
+        let root = std::ptr::read_volatile(passage());
         root != 0 && std::ptr::read_volatile(root as *const Root).pending.len() != 0
     }
 }
@@ -808,7 +934,7 @@ pub fn arrived_datagram(port: u16, from: u16, data: &[u8]) {
     if !any_pending() {
         return;
     }
-    let _t = common::lock();
+    let _t = lock();
     if root().pending.len() == 0 {
         return;
     }

@@ -8,8 +8,10 @@ use super::{
     volume_ro, with,
 };
 use crate::files::permissions;
+use crate::nfs::client as nfs;
 use crate::procfs;
 use crate::ram::RamNode;
+use crate::ram::Space;
 use crate::sys::errno::{
     EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, EROFS,
     EXDEV,
@@ -161,18 +163,32 @@ pub fn with_path<T>(
 
 /// `lstat` of an already-resolved path.
 pub fn stat_guest(guest: &str) -> Result<Stat, i64> {
+    let found = stat_at_point(guest).or_else(|e| {
+        // A mount point the image lacks: Docker creates it, here it is only listed.
+        if e == -ENOENT && super::mounts::is_point(guest) {
+            let ino = super::ident(std::path::Path::new(guest));
+            Ok(Stat::simple(S_IFDIR | 0o755, 4096, ino))
+        } else {
+            Err(e)
+        }
+    });
+    // Each mount is a device of its own: `df`, `find -xdev` and `du -x` go by it.
+    found.map(|mut s| {
+        let dev = super::mounts::dev(guest);
+        if dev != 0 {
+            s.dev = dev;
+        }
+        s
+    })
+}
+
+fn stat_at_point(guest: &str) -> Result<Stat, i64> {
     if is_proc(guest) {
         return super::stat_proc(guest);
     }
     if let Some(s) = super::dev_stat(guest) {
         return Ok(s);
     }
-    // Each `tmpfs` mount is a device of its own: `df`, `find -xdev` and `du -x` go by it.
-    let mount = crate::limits::tmpfs_mounts().iter().position(|m| {
-        guest
-            .strip_prefix(m.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    });
     let r = with(|t| {
         if let Some(key) = ram_key(t, guest) {
             let found = match t.ram.get(&key) {
@@ -181,12 +197,7 @@ pub fn stat_guest(guest: &str) -> Result<Stat, i64> {
                 Some(RamEntry::Link(m, target)) => Ok(m.meta.stat(target.len() as u64)),
                 None => Err(-ENOENT),
             };
-            return found.map(|mut s| {
-                if let Some(i) = mount {
-                    s.dev = super::meta::DEV_TMPFS + i as u64;
-                }
-                s
-            });
+            return found;
         }
         if let Some(n) = super::overlay::from(guest) {
             return Ok(super::overlay::stat(&n));
@@ -282,8 +293,11 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                         return Err(-EEXIST);
                     }
                     require_parent(t, &key)?;
+                    if nfs::is_remote(&key) {
+                        return nfs::create(&key, S_IFDIR | mode, "");
+                    }
                     t.ram
-                        .insert(key, RamEntry::Dir(RamNode::with_mode(S_IFDIR | mode)));
+                        .insert(key.clone(), RamEntry::Dir(t.ram.node(&key, S_IFDIR | mode)));
                     return Ok(());
                 }
                 let p = resolve(&t.root, g)?;
@@ -304,6 +318,9 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
 
 fn has_children(t: &Table, key: &str) -> bool {
     let prefix = format!("{key}/");
+    if nfs::is_remote(key) {
+        return !t.ram.children(&prefix).is_empty();
+    }
     !t.ram.paths(&prefix).is_empty()
 }
 
@@ -317,9 +334,17 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
         |g| {
             not_virtual(g)?;
             crate::cred::delete(g)?;
+            if super::is_volume_target(g) {
+                // A file cannot be unlinked as a folder, nor a folder as a file.
+                return Err(match (stat_guest(g)?.is_dir(), dir) {
+                    (true, false) => -EISDIR,
+                    (false, true) => -ENOTDIR,
+                    _ => -EBUSY,
+                });
+            }
             with(|t| {
                 if let Some(key) = ram_key(t, g) {
-                    if t.tmpfs.contains(&key) {
+                    if t.tmpfs.contains(&key) || Space::is_mount(&key) {
                         return Err(if dir { -EBUSY } else { -EISDIR });
                     }
                     return match t.ram.get(&key) {
@@ -327,7 +352,14 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                         Some(RamEntry::Dir(_)) if !dir => Err(-EISDIR),
                         Some(RamEntry::Dir(_)) if has_children(t, &key) => Err(-ENOTEMPTY),
                         Some(RamEntry::File(_) | RamEntry::Link(..)) if dir => Err(-ENOTDIR),
-                        Some(_) => {
+                        Some(e) => {
+                            if nfs::is_remote(&key) {
+                                // With another name left, the server keeps the file without
+                                // this one.
+                                let open = !dir && e.no().meta.attr().nlink <= 1 && e.no().held();
+                                drop(e);
+                                nfs::remove(&key, dir, open)?;
+                            }
                             if let Some(RamEntry::File(n)) = t.ram.remove(&key) {
                                 n.meta.change(|a| a.nlink = a.nlink.saturating_sub(1));
                             }
@@ -384,6 +416,9 @@ pub fn rename(
     if destination.starts_with(&format!("{origin}/")) {
         return Err(-EINVAL);
     }
+    if super::is_volume_target(&origin) || super::is_volume_target(&destination) {
+        return Err(-EBUSY);
+    }
     let dir = inotify::active() && stat_guest(&origin).is_ok_and(|s| s.is_dir());
     let r = with(|t| match (ram_key(t, &origin), ram_key(t, &destination)) {
         (Some(a), Some(b)) => rename_ram(t, &a, &b, without_replace),
@@ -421,8 +456,11 @@ pub fn rename(
 }
 
 fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<(), i64> {
-    if t.tmpfs.iter().any(|p| p == a || p == b) {
+    if t.tmpfs.iter().any(|p| p == a || p == b) || Space::is_mount(a) || Space::is_mount(b) {
         return Err(-EBUSY);
+    }
+    if !Space::same_mount(a, b) {
+        return Err(-EXDEV);
     }
     let origin_dir = match t.ram.get(a) {
         None => return Err(-ENOENT),
@@ -444,9 +482,21 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<
             (true, true) if has_children(t, b) => return Err(-ENOTEMPTY),
             _ => {}
         }
+        if nfs::is_remote(b) {
+            // The server replaces the target; one that is open is put aside first.
+            if let Some(e) = t.ram.get(b).filter(|e| !matches!(e, RamEntry::Dir(_)))
+                && e.no().meta.attr().nlink <= 1
+                && e.no().held()
+            {
+                nfs::remove(b, false, true)?;
+            }
+        }
         if let Some(RamEntry::File(n)) = t.ram.remove(b) {
             n.meta.change(|x| x.nlink = x.nlink.saturating_sub(1));
         }
+    }
+    if nfs::is_remote(a) {
+        nfs::rename(a, b)?;
     }
     let prefix = format!("{a}/");
     let children = t.ram.paths(&prefix);
@@ -469,6 +519,9 @@ pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     crate::files::cache::turn_off_global("hard link");
     let r = with(|t| match (ram_key(t, &origin), ram_key(t, &destination)) {
         (Some(a), Some(b)) => {
+            if !Space::same_mount(&a, &b) {
+                return Err(-EXDEV);
+            }
             let n = match t.ram.get(&a) {
                 Some(RamEntry::File(n)) => n,
                 Some(RamEntry::Dir(_)) => return Err(-EPERM),
@@ -480,6 +533,9 @@ pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
                 return Err(-EEXIST);
             }
             require_parent(t, &b)?;
+            if nfs::is_remote(&a) {
+                nfs::link(&a, &b)?;
+            }
             n.meta.change(|x| x.nlink += 1);
             t.ram.insert(b, RamEntry::File(n));
             Ok(())
@@ -517,7 +573,10 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
                         return Err(-EEXIST);
                     }
                     require_parent(t, &key)?;
-                    let m = RamNode::with_mode(S_IFLNK | 0o777);
+                    if nfs::is_remote(&key) {
+                        return nfs::create(&key, S_IFLNK | 0o777, target);
+                    }
+                    let m = t.ram.node(&key, S_IFLNK | 0o777);
                     m.define_target(target);
                     t.ram.insert(key, RamEntry::Link(m, target.to_string()));
                     return Ok(());
@@ -569,6 +628,23 @@ fn change_meta(m: &Meta, change: Change) {
     });
 }
 
+/// The change on a RAM file, or on the server's file it stands for.
+fn change_node(node: &Arc<RamNode>, change: Change) -> Result<(), i64> {
+    if node.remote() == 0 {
+        change_meta(&node.meta, change);
+        return Ok(());
+    }
+    let (mut mode, mut owner, mut times) = (None, (None, None), (None, None));
+    match change {
+        Change::Mode(m) => mode = Some(m & 0o7777),
+        Change::Owner(u, g) => {
+            owner = ((u != u32::MAX).then_some(u), (g != u32::MAX).then_some(g));
+        }
+        Change::Times(a, m) => times = (a, m),
+    }
+    nfs::set(node, mode, owner, None, times)
+}
+
 fn change_guest(g: &str, change: Change) -> Result<(), i64> {
     let r = change_guest_without_warning(g, change);
     if r.is_ok() {
@@ -593,17 +669,8 @@ fn change_guest_without_warning(g: &str, change: Change) -> Result<(), i64> {
     }
     with(|t| {
         if let Some(key) = ram_key(t, g) {
-            return match t.ram.get(&key) {
-                Some(RamEntry::File(n)) => {
-                    change_meta(&n.meta, change);
-                    Ok(())
-                }
-                Some(RamEntry::Dir(m) | RamEntry::Link(m, _)) => {
-                    change_meta(&m.meta, change);
-                    Ok(())
-                }
-                None => Err(-ENOENT),
-            };
+            let entry = t.ram.get(&key).ok_or(-ENOENT)?;
+            return change_node(entry.no(), change);
         }
         let p = resolve(&t.root, g)?;
         let r = match change {
@@ -624,7 +691,7 @@ pub fn change_at(dirfd: u64, path: &str, follow: bool, change: Change) -> Result
 pub fn change_fd(fd: u64, change: Change) -> Result<(), i64> {
     let name = with(|t| match t.fds.get(fd as usize) {
         Some(Some(Fd::Ram { node, name, .. })) => {
-            change_meta(&node.meta, change);
+            change_node(node, change)?;
             inotify::event(inotify::IN_ATTRIB, name, false);
             Ok(None)
         }
@@ -734,7 +801,10 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                         return Err(-EEXIST);
                     }
                     require_parent(t, &key)?;
-                    let n = RamNode::new();
+                    if nfs::is_remote(&key) {
+                        return nfs::create(&key, kind | perm, "");
+                    }
+                    let n = t.ram.node(&key, S_IFREG | 0o644);
                     n.meta.change(|a| a.mode = kind | perm);
                     t.ram.insert(key, RamEntry::File(n));
                     return Ok(());

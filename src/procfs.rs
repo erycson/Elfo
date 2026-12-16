@@ -295,7 +295,7 @@ pub fn lookup(guest: &str) -> Option<Entry> {
         ["meminfo"] => Some(Entry::File(meminfo().into_bytes())),
         ["cpuinfo"] => Some(Entry::File(cpuinfo().into_bytes())),
         ["uptime"] => Some(Entry::File(uptime().into_bytes())),
-        ["mounts"] => Some(Entry::File(mounts().into_bytes())),
+        ["mounts"] => Some(Entry::File(files::mounts::mounts_text().into_bytes())),
         ["sys", rest @ ..] => sysctl(rest),
         ["1"] if crate::tree::has_init() => Some(Entry::Dir(
             ["cmdline", "comm", "stat", "status"]
@@ -453,12 +453,12 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
             None => Entry::Link(proc_.path.clone()),
         },
         ["maps"] => Entry::File(mm::maps_text().into_bytes()),
-        ["mountinfo"] => Entry::File(mountinfo().into_bytes()),
+        ["mountinfo"] => Entry::File(files::mounts::mountinfo_text().into_bytes()),
         ["status"] => Entry::File(status(proc_).into_bytes()),
         ["stat"] => Entry::File(stat(proc_).into_bytes()),
         ["cwd"] => Entry::Link(files::ops::cwd()),
         ["root"] => Entry::Link("/".into()),
-        ["mounts"] => Entry::File(mounts().into_bytes()),
+        ["mounts"] => Entry::File(files::mounts::mounts_text().into_bytes()),
         ["limits"] => Entry::File(crate::limits::limits_text().into_bytes()),
         ["oom_score_adj"] => {
             Entry::File(format!("{}\n", crate::limits::oom_score_adj()).into_bytes())
@@ -524,6 +524,7 @@ fn cgroup(rest: &str) -> Option<Entry> {
         "memory.low",
         "memory.max",
         "memory.oom.group",
+        "memory.swap.current",
         "memory.swap.max",
         "pids.current",
         "pids.max",
@@ -571,11 +572,15 @@ fn cgroup(rest: &str) -> Option<Entry> {
             t
         }
         "memory.current" => format!("{}\n", crate::oom::used(&crate::tree::pids())),
-        "memory.events" => "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n".into(),
+        "memory.events" => {
+            let kills = crate::status::oom_stats().0;
+            format!("low 0\nhigh 0\nmax 0\noom {kills}\noom_kill {kills}\n")
+        }
         "memory.high" => "max\n".into(),
         "memory.low" => format!("{}\n", n("reservation").unwrap_or(0)),
         "memory.max" => format!("{}\n", max(n("memory"))),
         "memory.oom.group" => "0\n".into(),
+        "memory.swap.current" => format!("{}\n", crate::status::oom_stats().1),
         "memory.swap.max" => match (n("memswap"), n("memory")) {
             (Some(-1), _) => "max\n".into(),
             (Some(s), Some(m)) if s > 0 => format!("{}\n", s - m),
@@ -789,44 +794,6 @@ fn stat(p: &Process) -> String {
     fill_usage(&mut f, times(), vsize, rss);
     let mut s = f.join(" ");
     s.push('\n');
-    s
-}
-
-/// /proc/self/mountinfo: the guest root (host folder), /proc and the RAM prefixes
-/// (ELFO_TMPFS, with the same behavior as tmpfs). The ids are assigned by the loader.
-fn mountinfo() -> String {
-    let root = files::guest_root_host();
-    let mut lines = vec![
-        format!("1 0 0:1 / / rw - elfo {} rw", root.display()),
-        "2 1 0:2 / /proc rw - proc proc rw".to_string(),
-    ];
-    for (i, prefix) in tmpfs_points().iter().enumerate() {
-        let id = 3 + i;
-        lines.push(format!("{id} 1 0:{id} / {prefix} rw - tmpfs tmpfs rw"));
-    }
-    let mut s = lines.join("\n");
-    s.push('\n');
-    s
-}
-
-/// The RAM prefixes, the container's `tmpfs` mounts and /dev/shm.
-fn tmpfs_points() -> Vec<String> {
-    let mut points = files::tmpfs_prefixes();
-    let shm = std::iter::once("/dev/shm".to_string());
-    for p in crate::limits::tmpfs_mounts().into_iter().chain(shm) {
-        if !points.contains(&p) {
-            points.push(p);
-        }
-    }
-    points
-}
-
-/// /proc/mounts: the same mount points as mountinfo, in the old format.
-fn mounts() -> String {
-    let mut s = String::from("elfo / elfo rw 0 0\nproc /proc proc rw 0 0\n");
-    for prefix in tmpfs_points() {
-        s.push_str(&format!("tmpfs {prefix} tmpfs rw 0 0\n"));
-    }
     s
 }
 

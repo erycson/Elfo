@@ -7,10 +7,12 @@ mod alu;
 mod api;
 mod audio;
 mod bell;
+mod blkio;
 mod build_cache;
 mod builder;
 mod bulk;
 mod caps;
+mod charge;
 mod cli;
 mod compose;
 mod containers;
@@ -43,8 +45,10 @@ mod logdriver;
 mod mem;
 mod mm;
 mod neighbors;
+mod nfs;
 mod oom;
 mod pidns;
+mod plugins;
 mod ports;
 mod process;
 mod procfs;
@@ -77,6 +81,7 @@ mod trace;
 mod tree;
 mod tty;
 mod veh;
+mod volume_driver;
 mod yaml;
 
 use std::env;
@@ -487,6 +492,11 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     if let Some(c) = compose.as_ref() {
         pidns::prepare(c.limits.get("pid").unwrap_or(""))?;
         ipcns::prepare(c.limits.get("ipc").unwrap_or(""))?;
+        ipcns::prepare_network(
+            c.network == compose::Network::Host,
+            &c.share_network,
+            &c.project,
+        );
     }
     // The manifest limits apply through the Job Object.
     // SAFETY: there is still only one thread, before any loader work.
@@ -500,11 +510,9 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
         {
             env::set_var(sandbox::VAR_MEMORY, b.to_string());
         }
-        if compose
-            .as_ref()
-            .is_some_and(|c| c.limits.get("oom_kill_disable") == Some("true"))
-        {
-            env::set_var(sandbox::VAR_OOM_OFF, "1");
+        match compose.as_ref() {
+            Some(c) => env::set_var(sandbox::VAR_CGROUP, limits::encode(&c.limits.kv)),
+            None => env::remove_var(sandbox::VAR_CGROUP),
         }
         if let Some(n) = compose.as_ref().and_then(|c| c.processes) {
             env::set_var(sandbox::VAR_PROCESSES, n.to_string());

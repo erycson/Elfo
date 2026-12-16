@@ -44,10 +44,32 @@ Reglas:
 - Un `VOLUME` de la imagen se convierte en un volumen anónimo a menos que ya haya algo montado en ese lugar.
 - Los montajes tmpfs son directorios en RAM, con modo 1777 por defecto. Las opciones `size`, `mode`, `uid` y `gid` se aplican; las demás opciones de montaje no cambian nada. Su contenido no forma parte de la capa escribible.
 - Los montajes de solo lectura se respetan.
+- Los montajes se ven como en Docker en `/proc/mounts`, `/proc/self/mountinfo`, `df`, `statfs` y `st_dev`: la raíz overlay, `/proc`, `/dev`, `/sys`, el cgroup, `/dev/shm` con su tamaño, los volúmenes y bind mounts, `/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf` y cada tmpfs (la mitad de la memoria cuando no tiene `size`).
 
 ### Copy-up
 
 Cuando un volumen con nombre o anónimo (bajo `ELFO_HOME\volumes`) está vacío, no es de solo lectura y no tiene caché, Elfo lo llena con el contenido de la imagen para ese punto de montaje, como hace Docker. Los bind mounts y los volúmenes de solo lectura nunca se tocan.
+
+Los contenedores que se ejecutan a la vez y montan el mismo volumen o carpeta se encuentran allí como en Linux: FIFOs, sockets Unix (incluidos `SO_PEERCRED` y los descriptores pasados con `SCM_RIGHTS`), observaciones `inotify` y el modo y el propietario fijados con `chmod` y `chown`. Un nombre de socket abstracto pertenece al espacio de nombres de red, así que solo lo alcanzan los contenedores que comparten uno. Los descriptores `memfd`, `eventfd` y `timerfd` también pasan: quien recibe comparte el mismo contenido, mapeo o contador, incluso después de que el remitente termine. El único descriptor que no se puede pasar es un archivo del sistema de archivos en memoria del propio contenedor (un `tmpfs` o `/dev/shm` que no comparte): `sendmsg` responde `EOPNOTSUPP`.
+
+Lo que un programa de Windows cambia en un bind mount (un editor que guarda un archivo, `git checkout`, una compilación) genera eventos `inotify` en los contenedores que lo observan, así que los observadores de archivos y la recarga en caliente funcionan: `IN_CREATE`, `IN_MODIFY`, `IN_CLOSE_WRITE`, `IN_ATTRIB`, `IN_DELETE`, `IN_MOVED_FROM` e `IN_MOVED_TO`. Windows no indica cuándo se abre o se cierra un archivo, así que en estos cambios `IN_OPEN` llega con la primera escritura e `IN_CLOSE_WRITE` cuando el archivo lleva 100 ms sin cambios; un cambio solo de fechas que las deja iguales se informa como escritura.
+
+### Opciones del controlador de volumen
+
+`docker volume create --opt` y el `driver_opts` de Compose aceptan lo que acepta el controlador `local` de Docker:
+
+| Opciones | Montaje |
+| --- | --- |
+| `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memoria, compartida por los contenedores que montan el volumen a la vez (el primero lo llena con lo que su imagen tiene ahí); desaparece cuando se detiene el último |
+| `type=none`, `o=bind`, `device=<carpeta>` | La carpeta del host |
+| `type=cifs`, `device=//servidor/recurso[/dir]`, `o=username=,password=,domain=,addr=,vers=,port=` | El recurso compartido de Windows, mediante el cliente SMB de Windows; sin `username`, las credenciales de su sesión. Un `port` distinto de 445 exige Windows 11 24H2 o Server 2025. Windows negocia el dialecto más nuevo que tengan ambos lados: un `vers` más nuevo que el del servidor hace fallar el montaje |
+| `type=nfs` o `nfs4`, `device=:/export`, `o=addr=,vers=,port=,mountport=,ro,soft,nolock` | El export del servidor, mediante el cliente NFS propio de Elfo (sin característica de Windows ni administrador) |
+
+Una opción que el controlador no conoce se rechaza al crear el volumen.
+
+#### NFS
+
+Elfo habla NFSv3 (con el protocolo de montaje y, para los bloqueos, NLM) y NFSv4.0, 4.1 y 4.2, sobre TCP (NFSv3 también sobre UDP, `proto=udp`) y sobre IPv4 o IPv6 (`addr=fd00::1`, `proto=tcp6`), con `AUTH_SYS`; sin `vers` prueba la versión 4 y después la 3. El montaje es `hard` salvo que se indique `soft`. El invitado ve los archivos del servidor como están en cada búsqueda, listado y lectura, así que lo que cambian otros clientes se ve al momento; un export vacío recibe los archivos que la imagen tiene en el punto de montaje (salvo con `nocopy`); un archivo borrado mientras está abierto se conserva con un nombre `.nfs…` hasta el último cierre; los bloqueos `fcntl` y `flock` también se piden al servidor. Lo que un programa escribe por un mapeo compartido llega al servidor en `msync`, `munmap`, `close` y al salir, y cada 5 segundos. Cuando el servidor se reinicia, los bloqueos mantenidos se recuperan durante su periodo de gracia (`CLAIM_PREVIOUS` y bloqueos con reclaim en la versión 4, reclaim de NLM en la versión 3, detectado por el cambio del verificador de escritura). `sec=krb5` se rechaza; como en Linux, también la versión 4 sobre UDP.
 
 ## MAP_SHARED y escritura diferida
 

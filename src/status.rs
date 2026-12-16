@@ -279,6 +279,17 @@ pub fn get(id: u32, key: &str) -> Option<String> {
     read_fields(&file(id)).remove(key)
 }
 
+/// What the parent's OOM killer says of this container: `(processes killed, bytes swapped)`.
+pub fn oom_stats() -> (u64, u64) {
+    let Some(id) = current_id() else {
+        return (0, 0);
+    };
+    let text =
+        std::fs::read_to_string(ctl_dir().join(format!("elfo-oom-{id}"))).unwrap_or_default();
+    let mut n = text.split_whitespace().filter_map(|v| v.parse().ok());
+    (n.next().unwrap_or(0), n.next().unwrap_or(0))
+}
+
 /// Records that the OOM killer took a process of this container (`State.OOMKilled`).
 pub fn oom_killed() {
     let Some(f) = current_id().map(|id| read_fields(&file(id))) else {

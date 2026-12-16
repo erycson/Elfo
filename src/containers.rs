@@ -392,12 +392,15 @@ pub fn create(
     if name.is_empty() || name.contains(['/', '\\', ':']) {
         return Err(format!("invalid container name: {name}"));
     }
+    let taken = || {
+        format!("the container name \"{name}\" is already in use (remove it with `elfo rm {name}`)")
+    };
     if exists(name) {
-        return Err(format!(
-            "the container name \"{name}\" is already in use (remove it with `elfo rm {name}`)"
-        ));
+        return Err(taken());
     }
     fs::create_dir_all(dir(name)).map_err(|e| e.to_string())?;
+    // Of two creations at once, one gets the name.
+    fs::File::create_new(dir(name).join("spec")).map_err(|_| taken())?;
     let mut s = Fields::new();
     s.insert("file".into(), file.to_string());
     s.insert("service".into(), service.to_string());
