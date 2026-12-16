@@ -227,12 +227,27 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
         f.insert(format!("label.{k}"), v.clone());
     }
     write_fields(&file(id), &f);
-    if let Some(n) = record_of(&f) {
-        crate::resources::container_event(n, "start");
-    }
     if started {
         crate::resources::publish_hosts();
     }
+}
+
+/// The `start` event of the container `id`, once, and only for a start that worked: whoever
+/// learns of it first announces it.
+pub fn started(id: u32) {
+    let name = {
+        let _lock = Lock::take();
+        let mut f = read_fields(&file(id));
+        let Some(name) = record_of(&f).map(str::to_string) else {
+            return;
+        };
+        if f.insert("announced".into(), "1".into()).is_some() {
+            return;
+        }
+        write_fields(&file(id), &f);
+        name
+    };
+    crate::resources::container_event(&name, "start");
 }
 
 pub fn unset(id: u32, key: &str) {
@@ -319,6 +334,8 @@ pub fn finish(code: i32) {
             if failed {
                 crate::containers::failed_start(name, code);
             } else {
+                // It may have ended before anybody saw it up.
+                started(id);
                 crate::containers::set(name, "finished", &now().to_string());
                 crate::containers::set(name, "exit", &code.to_string());
                 crate::resources::container_event_with(
@@ -513,6 +530,10 @@ pub fn write_health(status: &str, streak: u32, last_exit: i32) {
 pub fn mark_up() {
     if let Some(id) = current_id() {
         let _ = std::fs::write(ctl_dir().join(format!("elfo-up-{id}")), "1");
+        // In a sandbox the records are out of reach: the process above sees the file.
+        if !crate::sandbox::is_child() {
+            started(id);
+        }
     }
 }
 

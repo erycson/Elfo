@@ -1529,6 +1529,21 @@ fn a_failed_start_leaves_the_container_as_docker_does() {
         let format = "{{.State.Status}} {{.State.ExitCode}} {{.State.StartedAt}}";
         text(&elfo(&home, &["inspect", "-f", format, name]))
     };
+    let events = |name: &str| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs_f64()
+            .to_string();
+        let filter = format!("container={name}");
+        let args = [
+            "events", "--since", "0", "--until", &now, "--filter", &filter,
+        ];
+        text(&elfo(
+            &home,
+            &[&args[..], &["--format", "{{.Action}}"]].concat(),
+        ))
+    };
     let never = "0001-01-01T00:00:00Z";
     for (name, args, run, inspect) in [
         (
@@ -1563,6 +1578,8 @@ fn a_failed_start_leaves_the_container_as_docker_does() {
         let o = elfo(&home, &["start", name]);
         assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
         assert_eq!(state(name), format!("{inspect} {never}\n"));
+        // No `start` nor `die` for what never started.
+        assert_eq!(events(name), "create\n");
     }
     let all = text(&elfo(&home, &["ps", "-a"]));
     assert_eq!(all.matches(" Created ").count(), 4, "{all}");
@@ -1593,6 +1610,13 @@ fn a_failed_start_leaves_the_container_as_docker_does() {
     let o = elfo(&home, &["start", "ran"]);
     assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
     assert!(state("ran").starts_with("exited 128 2"), "{}", state("ran"));
+    assert_eq!(events("ran"), "create\nstart\ndie\n");
+    // A start that works has its event by the time `run -d` returns.
+    let o = elfo(&home, &["run", "-d", "--name", "up", "bb", "sleep", "60"]);
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
+    assert_eq!(events("up"), "create\nstart\n");
+    let o = elfo(&home, &["rm", "-f", "up"]);
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
     let args = [
         "run",
         "--rm",

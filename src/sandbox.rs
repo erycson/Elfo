@@ -903,6 +903,10 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     // SAFETY: handles of the child created above.
     unsafe {
         ResumeThread(pi.hThread);
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(id) = id {
+            announce_start(id, ended.clone());
+        }
         let cid = id.unwrap_or(0);
         crate::oom::wait(
             job,
@@ -914,6 +918,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
                 .map(PathBuf::from),
             crate::status::oom_killed,
         );
+        ended.store(true, std::sync::atomic::Ordering::Release);
         let mut code = 1u32;
         GetExitCodeProcess(pi.hProcess, &mut code);
         // As in Docker, the end of the first process ends the others, at once: left running they
@@ -929,6 +934,18 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         }
         Ok(code)
     }
+}
+
+/// Waits for the child to have its program in place, to emit the `start` event.
+fn announce_start(id: u32, ended: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    std::thread::spawn(move || {
+        while !ended.load(std::sync::atomic::Ordering::Acquire) {
+            if crate::status::is_up(id) {
+                return crate::status::started(id);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
 }
 
 /// AppContainer network capabilities (platform names), the ones Docker grants by default.

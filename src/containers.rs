@@ -673,6 +673,10 @@ pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child,
     {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    // So the event is there when `start` returns.
+    if let Some(id) = running(name).filter(|&id| status::is_up(id)) {
+        status::started(id);
+    }
     // A start that failed is the error of `start`.
     if let Some(error) = start_error(&read(name)) {
         if spec(name).get("rm").is_some_and(|r| r == "1") {
