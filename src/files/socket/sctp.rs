@@ -13,7 +13,7 @@ use super::{Address, SOCK_SEQPACKET, SOCK_STREAM, Socket, lock};
 use crate::sys::errno::*;
 use std::cell::Cell;
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::windows::io::IntoRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -33,11 +33,19 @@ pub const IPPROTO_SCTP: u32 = 132;
 const SOL_SCTP: u32 = 132;
 
 // Socket options of <linux/sctp.h>.
+const INITMSG: u32 = 2;
 const NODELAY: u32 = 3;
+const SET_PEER_PRIMARY_ADDR: u32 = 5;
+const PRIMARY_ADDR: u32 = 6;
+const PEER_ADDR_PARAMS: u32 = 9;
 const EVENTS: u32 = 11;
+const STATUS: u32 = 14;
+const GET_PEER_ADDR_INFO: u32 = 15;
 const RECVRCVINFO: u32 = 32;
 const BINDX_ADD: u32 = 100;
 const BINDX_REM: u32 = 101;
+const GET_PEER_ADDRS: u32 = 108;
+const GET_LOCAL_ADDRS: u32 = 109;
 const CONNECTX: u32 = 110;
 const EVENT: u32 = 127;
 
@@ -111,6 +119,8 @@ pub(super) struct State {
     /// A message not yet read to the end.
     pending: Mutex<Option<Message>>,
     hub: OnceLock<Arc<Hub>>,
+    /// The address `bind` was given.
+    bound: Mutex<Address>,
 }
 
 impl Drop for State {
@@ -732,6 +742,18 @@ impl Socket {
             value.get(..length).ok_or(-EINVAL)
         };
         match name {
+            // Needs ASCONF, which Linux has off.
+            SET_PEER_PRIMARY_ADDR => return Err(-EPERM),
+            PRIMARY_ADDR => {
+                let id = value.get(..4).ok_or(-EINVAL)?;
+                let asked = value.get(4..).ok_or(-EINVAL)?;
+                let (peer, _) =
+                    self.ends_of(u32::from_le_bytes(id.try_into().expect("4 bytes")))?;
+                if ip_of(asked) != ip_of(&peer) {
+                    return Err(-EINVAL);
+                }
+                return Ok(());
+            }
             NODELAY => {
                 let on = u32::from(value.first().is_some_and(|&b| b != 0));
                 if self.sctp.hub.get().is_none() {
@@ -769,11 +791,209 @@ impl Socket {
         Ok(())
     }
 
-    pub(super) fn sctp_getsockopt(&self, name: u32) -> Result<Vec<u8>, i64> {
-        lock(&self.stored)
-            .get(&(SOL_SCTP, name))
+    /// `bind` of an SCTP socket, for the local addresses of its associations.
+    pub(super) fn sctp_bound(&self, end: &[u8]) {
+        *lock(&self.sctp.bound) = end.to_vec();
+    }
+
+    /// An accepted socket has what its listener was bound to.
+    pub(super) fn sctp_inherit(&self, listener: &Self) {
+        let bound = lock(&listener.sctp.bound).clone();
+        *lock(&self.sctp.bound) = bound;
+    }
+
+    /// The peer and the local end of an association: the one of a one-to-one socket, or the
+    /// one `id` names on a one-to-many socket.
+    fn ends_of(&self, id: u32) -> Result<(Address, Address), i64> {
+        let Some(hub) = self.sctp.hub.get() else {
+            let peer = self.name_pair().map_err(|_| -EINVAL)?;
+            return Ok((peer, self.name()?));
+        };
+        hub.adopt();
+        let found = lock(&hub.associations)
+            .iter()
+            .find(|a| a.id == id)
             .cloned()
-            .ok_or(-ENOPROTOOPT)
+            .ok_or(-EINVAL)?;
+        Ok((found.peer.clone(), found.socket.name()?))
+    }
+
+    /// The local addresses, of an association (`peer`) or of the endpoint: the one bound, or
+    /// for the wildcard those of the interfaces.
+    fn local_addresses(&self, peer: Option<&[u8]>) -> Result<Vec<Address>, i64> {
+        let listener = self.sctp_listener();
+        let endpoint = listener.map_or(self, |l| l);
+        let name = endpoint.name()?;
+        let port = [name[2], name[3]];
+        let bound = lock(&endpoint.sctp.bound).clone();
+        let specific = bound
+            .get(2..)
+            .and_then(|_| ip_of(&bound))
+            .filter(|ip| !ip.is_unspecified());
+        let v6 = endpoint.domain == super::AF_INET6;
+        let address = |ip: IpAddr| -> Address {
+            let ip = match ip {
+                IpAddr::V4(a) if v6 => IpAddr::V6(a.to_ipv6_mapped()),
+                other => other,
+            };
+            let mut a = vec![0u8; if v6 { 28 } else { 16 }];
+            a[..2].copy_from_slice(&endpoint.domain.to_le_bytes());
+            a[2..4].copy_from_slice(&port);
+            match ip {
+                IpAddr::V4(ip) => a[4..8].copy_from_slice(&ip.octets()),
+                IpAddr::V6(ip) => a[8..24].copy_from_slice(&ip.octets()),
+            }
+            a
+        };
+        if let Some(ip) = specific {
+            return Ok(vec![address(ip)]);
+        }
+        let mut all = Vec::new();
+        // A peer on the loopback is reached from every address, the loopback's too.
+        let loopback = peer.is_none()
+            || peer.and_then(ip_of).is_some_and(|ip| match ip {
+                IpAddr::V6(a) => a
+                    .to_ipv4_mapped()
+                    .map_or(a.is_loopback(), |a| a.is_loopback()),
+                IpAddr::V4(a) => a.is_loopback(),
+            });
+        if loopback {
+            all.push(address(Ipv4Addr::LOCALHOST.into()));
+        }
+        for nic in crate::ports::nics() {
+            if let Some(c) = nic.v4 {
+                all.push(address(c.addr));
+            }
+            if v6 && let Some(c) = nic.v6 {
+                all.push(address(c.addr));
+            }
+        }
+        if v6 && loopback {
+            all.push(address(Ipv6Addr::LOCALHOST.into()));
+        }
+        Ok(all)
+    }
+
+    /// `struct sctp_paddrinfo` of the peer of association `id`.
+    fn peer_information(&self, id: u32, peer: &[u8]) -> Vec<u8> {
+        let mut v = id.to_le_bytes().to_vec();
+        v.extend_from_slice(&storage(peer));
+        // SCTP_ACTIVE, the initial congestion window, no round trip measured, the initial
+        // retransmission timeout of Linux and the MTU.
+        for field in [2, 4380, 0, 3000, self.path_mtu()] {
+            v.extend_from_slice(&u32::to_le_bytes(field));
+        }
+        v
+    }
+
+    fn path_mtu(&self) -> u32 {
+        crate::ports::nics().first().map_or(65536, |n| n.mtu)
+    }
+
+    pub fn is_sctp(&self) -> bool {
+        self.protocol == IPPROTO_SCTP
+    }
+
+    /// `getsockopt` of level SCTP; `input` is what the caller's buffer holds, which names
+    /// the association and, for some options, the peer address.
+    pub fn sctp_getsockopt(&self, name: u32, input: &[u8]) -> Result<Vec<u8>, i64> {
+        let id = input
+            .get(..4)
+            .map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+        let stored = || lock(&self.stored).get(&(SOL_SCTP, name)).cloned();
+        match name {
+            GET_PEER_ADDRS | GET_LOCAL_ADDRS => {
+                let list = if name == GET_PEER_ADDRS {
+                    vec![self.ends_of(id)?.0]
+                } else if id == 0 && (self.sctp.hub.get().is_some() || self.name_pair().is_err()) {
+                    self.local_addresses(None)?
+                } else {
+                    let (peer, _) = self.ends_of(id)?;
+                    self.local_addresses(Some(&peer))?
+                };
+                let mut v = id.to_le_bytes().to_vec();
+                v.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                for a in &list {
+                    v.extend_from_slice(a);
+                }
+                if v.len() > input.len() {
+                    return Err(-ENOMEM);
+                }
+                Ok(v)
+            }
+            PRIMARY_ADDR => {
+                let (peer, _) = self.ends_of(id)?;
+                let mut v = id.to_le_bytes().to_vec();
+                v.extend_from_slice(&storage(&peer));
+                Ok(v)
+            }
+            GET_PEER_ADDR_INFO => {
+                let (peer, _) = self.ends_of(id)?;
+                let asked = input.get(4..).ok_or(-EINVAL)?;
+                if ip_of(asked) != ip_of(&peer) || asked.get(2..4) != peer.get(2..4) {
+                    return Err(-EINVAL);
+                }
+                Ok(self.peer_information(id, &peer))
+            }
+            STATUS => {
+                let (peer, _) = self.ends_of(id)?;
+                // `sinit_num_ostreams`, if the guest asked for a number of them.
+                let streams = lock(&self.stored)
+                    .get(&(SOL_SCTP, INITMSG))
+                    .and_then(|v| v.get(..2).map(|b| half(b, 0)))
+                    .filter(|&n| n != 0)
+                    .unwrap_or(10);
+                let mut v = id.to_le_bytes().to_vec();
+                // SCTP_ESTABLISHED and the receive window Linux announces.
+                v.extend_from_slice(&4u32.to_le_bytes());
+                v.extend_from_slice(&106_496u32.to_le_bytes());
+                for field in [0, 0, 10, streams] {
+                    v.extend_from_slice(&u16::to_le_bytes(field));
+                }
+                // What a DATA chunk carries: the MTU less the IP, SCTP and chunk headers.
+                v.extend_from_slice(&(self.path_mtu() - 48).to_le_bytes());
+                v.extend_from_slice(&self.peer_information(id, &peer));
+                Ok(v)
+            }
+            PEER_ADDR_PARAMS => stored().map_or_else(
+                || {
+                    // Linux's defaults.
+                    let mut v = input.get(..132).ok_or(-EINVAL)?.to_vec();
+                    v.extend_from_slice(&30_000u32.to_le_bytes());
+                    v.extend_from_slice(&5u16.to_le_bytes());
+                    v.extend_from_slice(&self.path_mtu().to_le_bytes());
+                    v.extend_from_slice(&200u32.to_le_bytes());
+                    // SPP_HB_ENABLE, SPP_PMTUD_ENABLE and SPP_SACKDELAY_ENABLE.
+                    v.extend_from_slice(&(1u32 | 8 | 32).to_le_bytes());
+                    v.resize(156, 0);
+                    Ok(v)
+                },
+                Ok,
+            ),
+            _ => stored().ok_or(-ENOPROTOOPT),
+        }
+    }
+}
+
+/// An address as a `struct sockaddr_storage`.
+fn storage(address: &[u8]) -> [u8; 128] {
+    let mut s = [0u8; 128];
+    let n = address.len().min(128);
+    s[..n].copy_from_slice(&address[..n]);
+    s
+}
+
+fn ip_of(address: &[u8]) -> Option<IpAddr> {
+    match address.get(..2)? {
+        [2, 0] => {
+            let b: [u8; 4] = address.get(4..8)?.try_into().ok()?;
+            Some(Ipv4Addr::from(b).into())
+        }
+        [10, 0] => {
+            let b: [u8; 16] = address.get(8..24)?.try_into().ok()?;
+            Some(Ipv6Addr::from(b).into())
+        }
+        _ => None,
     }
 }
 

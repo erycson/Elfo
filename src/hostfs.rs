@@ -63,6 +63,7 @@ const OP_CONTROL: u8 = 17;
 const OP_AUDIO: u8 = 18;
 const OP_INPUT: u8 = 19;
 const OP_ECHO: u8 = 25;
+const OP_SOCKETS: u8 = 26;
 
 /// The file system controls the broker does for a guest, which a less privileged AppContainer
 /// is refused: reading and writing a link, marking a file sparse and freeing a range of it.
@@ -277,6 +278,12 @@ pub fn echo(request: &[u8]) -> io::Result<Vec<u8>> {
         m.u8(b);
     }
     call_on(&mut c, &m)
+}
+
+/// Windows' sockets, for a container that shares the machine's network
+/// (see [`crate::files::socket::table::packed`]).
+pub fn windows_sockets() -> io::Result<Vec<u8>> {
+    call(&Msg::new(OP_SOCKETS))
 }
 
 /// Says that the code at `at` of the image had to be disassembled, for the loader outside to keep
@@ -1536,6 +1543,12 @@ impl Broker {
                 }
                 let request = q.get(1..).unwrap_or_default();
                 return Ok(crate::files::socket::icmp::echo_here(request));
+            }
+            OP_SOCKETS => {
+                if self.network.get() != Some(&crate::compose::Network::Host) {
+                    return Err(denied());
+                }
+                return Ok(crate::files::socket::table::packed());
             }
             OP_CONTROL => {
                 let (handle, code, room) = (l.u64(), l.u32(), l.u32() as usize);

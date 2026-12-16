@@ -128,6 +128,14 @@ fn other(pid: &str) -> Option<Other> {
     })
 }
 
+/// What descriptor `n` of another process points to, if it is a socket.
+fn socket_link(real: u32, n: &str) -> Option<String> {
+    let n: u64 = n.parse().ok()?;
+    let v = crate::files::socket::table::descriptors(real);
+    let (_, ino) = v.into_iter().find(|&(fd, _)| fd == n)?;
+    Some(format!("socket:[{ino}]"))
+}
+
 fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
     let state = if o.stopped { "T" } else { "S" };
     let ppid = crate::tree::ppid(o.real);
@@ -139,8 +147,17 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
                 .map(|n| ((*n).to_string(), DT_REG))
                 .collect();
             v.push(("exe".into(), DT_LNK));
+            v.push(("fd".into(), DT_DIR));
             return Some(Entry::Dir(v));
         }
+        // Of another process, only its sockets are known.
+        ["fd"] => {
+            let v = crate::files::socket::table::descriptors(o.real);
+            return Some(Entry::Dir(
+                v.iter().map(|(n, _)| (n.to_string(), DT_LNK)).collect(),
+            ));
+        }
+        ["fd", n] => return Some(Entry::Link(socket_link(o.real, n)?)),
         ["cmdline"] => return Some(Entry::File(o.cmdline.clone())),
         ["exe"] => return Some(Entry::Link(o.path.clone())),
         ["comm"] => format!("{}\n", o.comm),
@@ -344,6 +361,7 @@ pub fn link(guest: &str) -> Option<String> {
         ["self", "root"] => Some("/".into()),
         ["mounts"] => Some("self/mounts".into()),
         ["self", "fd", n] => files::fd_guest_name(n.parse().ok()?),
+        [pid, "fd", n] if *pid != "self" => socket_link(other(pid)?.real, n),
         _ => None,
     }
 }
@@ -996,13 +1014,15 @@ fn sockets_table(protocol: u32, family: u16) -> String {
     });
     for (n, e) in entries.iter().enumerate() {
         t.push_str(&format!(
-            "{n:>4}: {}:{:04X} {}:{:04X} {:02X} 00000000:00000000 00:00000000 00000000 {:>5}        \
+            "{n:>4}: {}:{:04X} {}:{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:>5}        \
              0 {} 1 0000000000000000 100 0 0 10 0\n",
             hex(&e.local),
             e.local_port,
             hex(&e.remote),
             e.remote_port,
             e.state,
+            e.tx,
+            e.rx,
             e.uid,
             e.ino
         ));

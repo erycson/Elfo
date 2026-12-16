@@ -128,6 +128,11 @@ pub fn from_field(text: &str) -> Vec<Port> {
 static PUBLISHED: Mutex<Vec<Port>> = Mutex::new(Vec::new());
 /// `network_mode: host`: the guest's ports are the host's.
 static HOST: AtomicBool = AtomicBool::new(false);
+
+/// The container shares the machine's network (`--network host`).
+pub fn host_network() -> bool {
+    HOST.load(Relaxed)
+}
 /// `none` and `internal`: the guest only reaches its own container.
 static CLOSED: AtomicBool = AtomicBool::new(false);
 /// The project's service network: services reach each other by name. Each service has the

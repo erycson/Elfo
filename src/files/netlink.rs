@@ -350,6 +350,7 @@ pub const NETLINK_SOCK_DIAG: u32 = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const AF_UNIX_DIAG: u8 = 1;
 const UNIX_DIAG_NAME: u16 = 0;
+const UNIX_DIAG_RQLEN: u16 = 4;
 
 /// Answers a `sock_diag` dump (`ss`): the sockets of one family and protocol.
 pub fn diag(request: &[u8], pid: u32) -> Vec<Vec<u8>> {
@@ -376,6 +377,14 @@ pub fn diag(request: &[u8], pid: u32) -> Vec<Vec<u8>> {
             if !e.path.is_empty() {
                 attribute(&mut body, UNIX_DIAG_NAME, &e.path);
             }
+            let send = if e.state == super::socket::table::LISTEN {
+                e.backlog
+            } else {
+                e.tx
+            };
+            let mut queues = e.rx.to_le_bytes().to_vec();
+            queues.extend_from_slice(&send.to_le_bytes());
+            attribute(&mut body, UNIX_DIAG_RQLEN, &queues);
         } else {
             if e.protocol != u32::from(protocol) {
                 continue;
@@ -387,8 +396,15 @@ pub fn diag(request: &[u8], pid: u32) -> Vec<Vec<u8>> {
             body.extend_from_slice(&e.remote);
             body.extend_from_slice(&0u32.to_le_bytes());
             body.extend_from_slice(&[0xff; 8]);
-            // expires, rqueue, wqueue.
-            body.extend_from_slice(&[0; 12]);
+            // expires, rqueue, wqueue: for a listener, what waits and its backlog.
+            body.extend_from_slice(&[0; 4]);
+            body.extend_from_slice(&e.rx.to_le_bytes());
+            let send = if e.state == super::socket::table::LISTEN {
+                e.backlog
+            } else {
+                e.tx
+            };
+            body.extend_from_slice(&send.to_le_bytes());
             body.extend_from_slice(&e.uid.to_le_bytes());
             body.extend_from_slice(&(e.ino as u32).to_le_bytes());
         }

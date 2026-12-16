@@ -445,6 +445,10 @@ pub struct Socket {
     sctp: sctp::State,
     icmp: icmp::State,
     pub ino: u64,
+    /// Of `listen`, for the tables.
+    backlog: AtomicU32,
+    /// `shutdown(SHUT_WR)` before the peer closed: it ends in TIME_WAIT.
+    closed_first: AtomicBool,
     /// The handle that keeps its entry in the tables of the namespace (see `table`), 0 without
     /// one, and the interface its connection goes through (0 = not connected).
     held: AtomicUsize,
@@ -464,7 +468,7 @@ pub struct Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        table::release(self.held.load(Ordering::Relaxed));
+        self.unlist();
         if let Some((c, side)) = self.channel() {
             scm_rights::release(c, side);
         }
@@ -916,6 +920,8 @@ impl Socket {
             family: self.domain,
             kind: self.kind as u8,
             uid: crate::cred::euid(),
+            holder: u64::from(std::process::id()) << 32 | (self.s() as u64 & 0xffff_ffff),
+            backlog: self.backlog.load(Ordering::Relaxed),
             ..table::Entry::default()
         };
         let listening = self.listening.load(Ordering::Relaxed);
@@ -981,6 +987,29 @@ impl Socket {
         table::publish(&e);
     }
 
+    /// Takes the socket out of the tables, unless another process still holds it.
+    fn unlist(&self) {
+        if self.held.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        table::release(self.held.load(Ordering::Relaxed));
+        if table::alive(self.ino) {
+            return;
+        }
+        let first = self.closed_first.load(Ordering::Relaxed) || {
+            let (waiting, ready) = table::unread(self.s());
+            // Closing with data unread resets the connection, as does a linger of zero; and a
+            // peer that closed first is the one that waits.
+            let abort = self.getsockopt(1, 13).is_ok_and(|l| {
+                l.first().is_some_and(|&on| on != 0) && l.get(4..8) == Some(&[0; 4])
+            });
+            waiting == 0 && !ready && !abort
+        };
+        // A connection that never was made leaves nothing.
+        let first = first && self.name_pair().is_ok();
+        table::closed(self.ino, first);
+    }
+
     /// Counts data that went through an interface; `to` is the other end of a datagram, when
     /// the socket is not connected.
     fn count(&self, sent: bool, length: usize, to: Option<&[u8]>) {
@@ -997,12 +1026,18 @@ impl Socket {
 
     pub fn bind(&self, end: &[u8]) -> Result<(), i64> {
         self.bind_unlisted(end)?;
+        if self.protocol == sctp::IPPROTO_SCTP {
+            self.sctp_bound(end);
+        }
         self.publish();
         Ok(())
     }
 
     pub fn listen(&self, queue: i32) -> Result<(), i64> {
         self.listen_unlisted(queue)?;
+        // Linux's `somaxconn`.
+        self.backlog
+            .store(queue.clamp(0, 4096) as u32, Ordering::Relaxed);
         self.publish();
         Ok(())
     }
@@ -1018,6 +1053,9 @@ impl Socket {
     /// Accepted connection and the address of the caller.
     pub fn accept(&self) -> Result<(Self, Address), i64> {
         let (new, from) = self.accept_unlisted()?;
+        if self.protocol == sctp::IPPROTO_SCTP {
+            new.sctp_inherit(self);
+        }
         new.publish();
         Ok((new, from))
     }
@@ -1074,6 +1112,8 @@ impl Socket {
             icmp: icmp::State::default(),
             ino: new_ino(),
             held: AtomicUsize::new(0),
+            backlog: AtomicU32::new(0),
+            closed_first: AtomicBool::new(false),
             interface: AtomicU32::new(0),
             ownership: Mutex::new(None),
             channel: AtomicU64::new(0),
@@ -2828,6 +2868,9 @@ impl Socket {
         }
         if como != 0 {
             self.shut_write.store(true, Ordering::Relaxed);
+            if self.kind == SOCK_STREAM && !table::unread(self.s()).1 {
+                self.closed_first.store(true, Ordering::Relaxed);
+            }
         }
         // SHUT_RD or SHUT_RDWR.
         if como != 1 {
@@ -3031,7 +3074,7 @@ impl Socket {
     pub fn getsockopt(&self, level: u32, name: u32) -> Result<Vec<u8>, i64> {
         let int = |v: u32| Ok(v.to_le_bytes().to_vec());
         if self.protocol == sctp::IPPROTO_SCTP && level == sctp::IPPROTO_SCTP {
-            return self.sctp_getsockopt(name);
+            return self.sctp_getsockopt(name, &[]);
         }
         match (level, name) {
             (1, 3) => return int(self.kind),

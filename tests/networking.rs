@@ -250,6 +250,25 @@ fn sctp_sockets() {
     };
     assert_eq!(run(&["many"]), one("alpha") + &one("beta") + "done\n");
     assert_eq!(run(&["forked"]), FORKED);
+    // `sctp_getpaddrs`, `sctp_getladdrs`, SCTP_STATUS and the peer address information, on a
+    // one-to-one socket (both ends) and on a one-to-many one.
+    let described = |peer: &str, local: &str| {
+        format!(
+            "peer 1: 127.0.0.1:{peer} length=24\n\
+             local 1: 127.0.0.1:{local} length=24\n\
+             status 176 state=4 streams=10 primary=127.0.0.1 mtu=set\n\
+             peer information 152 state=2 rto=3000\n"
+        )
+    };
+    assert_eq!(
+        run(&["addresses"]),
+        "endpoint 1: 127.0.0.1:server length=24\n".to_string()
+            + &described("server", "client")
+            + &described("client", "server")
+            + "server got 'hello' stream=0 ppid=0 eor=1\n"
+            + &described("server", "client")
+            + "done\n"
+    );
 }
 
 #[test]
@@ -497,6 +516,35 @@ fn proc_net_and_sock_diag_list_the_sockets() {
     assert!(
         netstat.contains(":7200") && netstat.contains("LISTEN"),
         "{netstat}"
+    );
+    // Another process's socket is named, and the connection closed first stays in TIME_WAIT
+    // after both processes are gone.
+    let netstat = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "na",
+            "sh",
+            "-c",
+            "nc -lk -p 7300 -e true & sleep 1; echo x | nc 127.0.0.1 7300; sleep 1; \
+             netstat -tanp; kill $!",
+        ],
+    );
+    assert!(
+        netstat.contains("/nc") && netstat.contains("TIME_WAIT"),
+        "{netstat}"
+    );
+    // With the host's network, the sockets of Windows programs are listed too.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    let port = server.local_addr().expect("address").port();
+    let netstat = ok(
+        &home,
+        &["run", "--rm", "--network", "host", "na", "netstat", "-tln"],
+    );
+    assert!(
+        netstat.contains(&format!("127.0.0.1:{port} ")),
+        "{port} not in {netstat}"
     );
 }
 

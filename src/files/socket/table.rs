@@ -3,24 +3,39 @@
 //!
 //! The table is a named section of memory shared by the processes of the namespace. An entry
 //! lives while some process holds its socket, which a named event (one handle per holder, closed
-//! by Windows when the process ends) tells.
+//! by Windows when the process ends) tells. Queue sizes are asked of the socket itself, through
+//! a copy of its holder's handle. A connection closed first stays listed in TIME_WAIT.
+//!
+//! With the host's network, the sockets of Windows' own programs are listed too.
 
 use crate::section;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+use windows_sys::Win32::NetworkManagement::IpHelper as ip;
+use windows_sys::Win32::Networking::WinSock as ws;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::System::Threading::{CreateEventW, OpenEventW};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenEventW, OpenProcess, PROCESS_DUP_HANDLE,
+};
 
 const ENTRIES: usize = 2048;
 /// The longest `sun_path`.
 const PATH: usize = 108;
 const PATH_WORDS: usize = PATH.div_ceil(8);
 const INTERFACES: usize = 16;
+const WAITS: usize = 512;
+/// How long Linux keeps a connection in TIME_WAIT, in milliseconds.
+const WAIT: u64 = 60_000;
+/// Socket descriptors of the processes, for `/proc/<pid>/fd`.
+const DESCRIPTORS: usize = 4096;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 
 pub const ESTABLISHED: u8 = 1;
 pub const SYN_SENT: u8 = 2;
+pub const TIME_WAIT: u8 = 6;
+pub const CLOSE_WAIT: u8 = 8;
 pub const CLOSE: u8 = 7;
 pub const LISTEN: u8 = 10;
 
@@ -36,6 +51,9 @@ struct Slot {
     ports: AtomicU64,
     path_length: AtomicU64,
     path: [AtomicU64; PATH_WORDS],
+    /// `pid << 32 | handle` of one process that holds the socket.
+    holder: AtomicU64,
+    backlog: AtomicU64,
 }
 
 /// Received bytes and packets, sent bytes and packets of one interface.
@@ -46,6 +64,10 @@ struct Counters([AtomicU64; 4]);
 struct Table {
     counters: [Counters; INTERFACES],
     slots: [Slot; ENTRIES],
+    /// Connections in TIME_WAIT; here `ino` is when the entry ends.
+    waits: [Slot; WAITS],
+    /// `pid << 32 | descriptor` (0 is free), the socket's inode and its handle in that process.
+    descriptors: [[AtomicU64; 3]; DESCRIPTORS],
 }
 
 fn table() -> Option<&'static Table> {
@@ -84,6 +106,12 @@ pub struct Entry {
     pub uid: u32,
     /// `sun_path` of a local socket.
     pub path: Vec<u8>,
+    pub holder: u64,
+    /// Of a listening socket.
+    pub backlog: u32,
+    /// Bytes waiting to be read, and sent but not acknowledged: filled by `entries`.
+    pub rx: u32,
+    pub tx: u32,
 }
 
 fn event_name(ino: u64) -> Vec<u16> {
@@ -152,6 +180,8 @@ fn write(s: &Slot, e: &Entry) {
         to.store(u64::from_le_bytes(*from), SeqCst);
     }
     s.path_length.store(n as u64, SeqCst);
+    s.holder.store(e.holder, SeqCst);
+    s.backlog.store(u64::from(e.backlog), SeqCst);
     let meta = u64::from(e.family)
         | u64::from(e.kind) << 16
         | u64::from(e.state) << 24
@@ -184,7 +214,17 @@ fn read(s: &Slot) -> Option<Entry> {
         remote_port: ports as u16,
         uid: (ports >> 32) as u32,
         path,
+        holder: s.holder.load(SeqCst),
+        backlog: s.backlog.load(SeqCst) as u32,
+        rx: 0,
+        tx: 0,
     })
+}
+
+/// Maps the tables in the first process of a container, so that what they list (a connection
+/// in TIME_WAIT above all) outlives the process that made it.
+pub fn keep() {
+    table();
 }
 
 /// Records or updates the entry of a socket.
@@ -207,21 +247,430 @@ pub fn publish(e: &Entry) {
     }
 }
 
-/// The sockets of the namespace that are still open.
+fn tcp(e: &Entry) -> bool {
+    e.family != 1 && e.kind == 1 && e.protocol == 6
+}
+
+/// An address in one form for both families: an IPv4 one as IPv6 maps it.
+fn mapped(family: u16, a: [u8; 16]) -> [u8; 16] {
+    if family == 2 {
+        std::net::Ipv4Addr::new(a[0], a[1], a[2], a[3])
+            .to_ipv6_mapped()
+            .octets()
+    } else {
+        a
+    }
+}
+
+type Ends = ([u8; 16], u16, [u8; 16], u16);
+
+fn ends(e: &Entry) -> Ends {
+    (
+        mapped(e.family, e.local),
+        e.local_port,
+        mapped(e.family, e.remote),
+        e.remote_port,
+    )
+}
+
+/// The connections in TIME_WAIT.
+fn waiting(t: &Table) -> impl Iterator<Item = Entry> + '_ {
+    // SAFETY: no preconditions.
+    let now = unsafe { GetTickCount64() };
+    t.waits.iter().filter_map(move |s| {
+        let e = read(s)?;
+        (e.ino > now).then_some(Entry {
+            ino: 0,
+            state: TIME_WAIT,
+            uid: 0,
+            ..e
+        })
+    })
+}
+
+/// Lists the connection `e`, closed from this end first, as TIME_WAIT. The end that closes
+/// after the other one did leaves nothing.
+fn time_wait(t: &Table, e: &Entry) {
+    let (local, local_port, remote, remote_port) = ends(e);
+    if waiting(t).any(|w| ends(&w) == (remote, remote_port, local, local_port)) {
+        return;
+    }
+    // SAFETY: no preconditions.
+    let now = unsafe { GetTickCount64() };
+    // The place that ended longest ago, or the oldest of too many.
+    if let Some(s) = t.waits.iter().min_by_key(|s| s.ino.load(SeqCst)) {
+        s.meta.store(0, SeqCst);
+        s.ino.store(now + WAIT, SeqCst);
+        write(s, e);
+    }
+}
+
+/// The last process that held the socket `ino` closed it; `first`: before its peer did.
+pub fn closed(ino: u64, first: bool) {
+    let Some(t) = table() else { return };
+    let Some(s) = t.slots.iter().find(|s| s.ino.load(SeqCst) == ino) else {
+        return;
+    };
+    if first
+        && let Some(e) = read(s)
+        && tcp(&e)
+        && matches!(e.state, ESTABLISHED | SYN_SENT)
+    {
+        time_wait(t, &e);
+    }
+    s.meta.store(0, SeqCst);
+    let _ = s.ino.compare_exchange(ino, 0, SeqCst, SeqCst);
+}
+
+/// Bytes waiting in the socket `s`, and whether reading it would not block.
+pub(super) fn unread(s: ws::SOCKET) -> (u32, bool) {
+    let mut n = 0u32;
+    let mut p = ws::WSAPOLLFD {
+        fd: s,
+        events: ws::POLLRDNORM,
+        revents: 0,
+    };
+    // SAFETY: valid outputs; a poll that does not wait.
+    unsafe {
+        ws::ioctlsocket(s, ws::FIONREAD, &mut n);
+        let ready = ws::WSAPoll(&mut p, 1, 0) > 0;
+        (n, ready)
+    }
+}
+
+/// A handle of this process to the socket `holder` (`pid << 32 | handle`) names, and whether
+/// it is a copy to be closed.
+fn borrow(holder: u64) -> Option<(HANDLE, bool)> {
+    let (pid, handle) = ((holder >> 32) as u32, holder as u32 as usize);
+    if handle == 0 {
+        return None;
+    }
+    if pid == std::process::id() {
+        return Some((handle as HANDLE, false));
+    }
+    let mut copy = std::ptr::null_mut();
+    // SAFETY: the process handle is closed here, and the copy by the caller.
+    unsafe {
+        let p = OpenProcess(PROCESS_DUP_HANDLE, 0, pid);
+        if p.is_null() {
+            return None;
+        }
+        let ok = DuplicateHandle(
+            p,
+            handle as HANDLE,
+            GetCurrentProcess(),
+            &mut copy,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        );
+        CloseHandle(p);
+        (ok != 0).then_some((copy, true))
+    }
+}
+
+/// Asks the socket of an entry for its queues, through a copy of its holder's handle.
+fn measure(t: &Table, e: &mut Entry) {
+    // The process that listed it may be gone, and a fork of it still hold the socket.
+    let held = borrow(e.holder).or_else(|| {
+        t.descriptors
+            .iter()
+            .filter(|d| d[1].load(SeqCst) == e.ino)
+            .find_map(|d| borrow(d[0].load(SeqCst) & !0xffff_ffff | d[2].load(SeqCst)))
+    });
+    let Some((s, copy)) = held else { return };
+    let socket = s as ws::SOCKET;
+    // A `connect` that did not block may have finished since the socket was listed.
+    if e.state == SYN_SENT {
+        let mut name = [0u8; 128];
+        let mut n = name.len() as i32;
+        // SAFETY: a buffer of `n` bytes.
+        if unsafe { ws::getpeername(socket, name.as_mut_ptr().cast(), &mut n) } == 0 {
+            e.state = ESTABLISHED;
+        }
+    }
+    let (waiting, ready) = unread(socket);
+    if e.state == LISTEN {
+        // Windows does not tell how many connections wait, only that some do.
+        e.rx = u32::from(ready);
+    } else {
+        e.rx = waiting;
+        if tcp(e) && e.state == ESTABLISHED {
+            // The peer has closed and everything it sent was read.
+            if ready && waiting == 0 {
+                e.state = CLOSE_WAIT;
+            }
+            let version = 0u32;
+            // SAFETY: all zeros is a valid TCP_INFO_v0, and the sizes are the ones passed.
+            unsafe {
+                let mut info: ws::TCP_INFO_v0 = std::mem::zeroed();
+                let mut n = 0;
+                let failed = ws::WSAIoctl(
+                    socket,
+                    ws::SIO_TCP_INFO,
+                    (&raw const version).cast(),
+                    4,
+                    (&raw mut info).cast(),
+                    size_of::<ws::TCP_INFO_v0>() as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                    None,
+                );
+                if failed == 0 {
+                    e.tx = info.BytesInFlight;
+                }
+            }
+        }
+    }
+    if copy {
+        // SAFETY: the copy `borrow` made.
+        unsafe { CloseHandle(s) };
+    }
+}
+
+/// The sockets of the namespace that are still open, and the connections in TIME_WAIT.
 pub fn entries() -> Vec<Entry> {
     let Some(t) = table() else { return Vec::new() };
-    t.slots
+    let mut all: Vec<Entry> = t
+        .slots
         .iter()
         .filter_map(|s| {
-            let e = read(s)?;
+            let mut e = read(s)?;
             if alive(e.ino) {
+                measure(t, &mut e);
                 return Some(e);
             }
-            s.meta.store(0, SeqCst);
-            let _ = s.ino.compare_exchange(e.ino, 0, SeqCst, SeqCst);
+            // Its process ended without closing it.
+            closed(e.ino, true);
             None
         })
+        .collect();
+    all.extend(waiting(t));
+    if crate::ports::host_network() {
+        // The container's own are there too, with the addresses Windows knows them by.
+        let ours: std::collections::HashSet<(u32, u16, u16)> = all
+            .iter()
+            .map(|e| (e.protocol, e.local_port, e.remote_port))
+            .collect();
+        let windows = if crate::hostfs::remote() {
+            // An AppContainer is refused the tables: the loader outside reads them.
+            crate::hostfs::windows_sockets().map_or_else(|_| Vec::new(), |r| unpack(&r))
+        } else {
+            windows_sockets()
+        };
+        all.extend(
+            windows
+                .into_iter()
+                .filter(|e| !ours.contains(&(e.protocol, e.local_port, e.remote_port))),
+        );
+    }
+    all
+}
+
+/// A port as Windows' tables hold it: in network order, in the low half.
+fn port(p: u32) -> u16 {
+    (p as u16).swap_bytes()
+}
+
+/// `MIB_TCP_STATE_*` as Linux numbers them.
+fn state_of(windows: u32) -> u8 {
+    const LINUX: [u8; 13] = [
+        CLOSE,
+        CLOSE,
+        LISTEN,
+        SYN_SENT,
+        3,
+        ESTABLISHED,
+        4,
+        5,
+        CLOSE_WAIT,
+        11,
+        9,
+        TIME_WAIT,
+        CLOSE,
+    ];
+    LINUX.get(windows as usize).copied().unwrap_or(CLOSE)
+}
+
+/// One of the tables of IP Helper: a count and that many rows.
+fn windows_table<R: Copy>(fill: impl Fn(*mut core::ffi::c_void, *mut u32) -> u32) -> Vec<R> {
+    let mut size = 0u32;
+    fill(std::ptr::null_mut(), &mut size);
+    // Room for what appears between the two calls.
+    size += 4096;
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+    if fill(buffer.as_mut_ptr().cast(), &mut size) != 0 {
+        return Vec::new();
+    }
+    let base = buffer.as_ptr().cast::<u8>();
+    // SAFETY: the table starts with its count, and its rows, of alignment 4, follow it.
+    unsafe {
+        let count = *base.cast::<u32>() as usize;
+        std::slice::from_raw_parts(base.add(4).cast::<R>(), count).to_vec()
+    }
+}
+
+/// One socket of `packed`: family, kind, state, then each address and its port.
+const PACKED: usize = 40;
+
+/// `windows_sockets` as the loader sends it to a sandboxed container.
+pub fn packed() -> Vec<u8> {
+    let mut out = Vec::new();
+    for e in windows_sockets() {
+        out.extend_from_slice(&[e.family as u8, e.kind, e.state, 0]);
+        for (address, port) in [(e.local, e.local_port), (e.remote, e.remote_port)] {
+            out.extend_from_slice(&address);
+            out.extend_from_slice(&port.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn unpack(data: &[u8]) -> Vec<Entry> {
+    data.as_chunks::<PACKED>()
+        .0
+        .iter()
+        .map(|p| {
+            let address = |at: usize| p[at..at + 16].try_into().expect("16 bytes");
+            let port = |at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
+            Entry {
+                family: u16::from(p[0]),
+                kind: p[1],
+                state: p[2],
+                protocol: if p[1] == 1 { 6 } else { 17 },
+                local: address(4),
+                local_port: port(20),
+                remote: address(22),
+                remote_port: port(38),
+                ..Entry::default()
+            }
+        })
         .collect()
+}
+
+/// The TCP and UDP sockets of Windows: what a container sharing the host's network sees.
+fn windows_sockets() -> Vec<Entry> {
+    let v4 = |a: u32| {
+        let mut out = [0u8; 16];
+        out[..4].copy_from_slice(&a.to_le_bytes());
+        out
+    };
+    let entry = |family: u16, kind: u8, state: u8| Entry {
+        family,
+        kind,
+        state,
+        protocol: if kind == 1 { 6 } else { 17 },
+        ..Entry::default()
+    };
+    let mut all = Vec::new();
+    for family in [ws::AF_INET, ws::AF_INET6] {
+        let tcp = |table, size: *mut u32| {
+            // SAFETY: a buffer of `size` bytes, or the call that asks for the size.
+            unsafe {
+                ip::GetExtendedTcpTable(
+                    table,
+                    size,
+                    0,
+                    u32::from(family),
+                    ip::TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            }
+        };
+        let udp = |table, size: *mut u32| {
+            // SAFETY: as above.
+            unsafe {
+                ip::GetExtendedUdpTable(
+                    table,
+                    size,
+                    0,
+                    u32::from(family),
+                    ip::UDP_TABLE_OWNER_PID,
+                    0,
+                )
+            }
+        };
+        if family == ws::AF_INET {
+            for r in windows_table::<ip::MIB_TCPROW_OWNER_PID>(tcp) {
+                let listening = r.dwState == 2;
+                all.push(Entry {
+                    local: v4(r.dwLocalAddr),
+                    local_port: port(r.dwLocalPort),
+                    remote: v4(if listening { 0 } else { r.dwRemoteAddr }),
+                    remote_port: if listening { 0 } else { port(r.dwRemotePort) },
+                    ..entry(2, 1, state_of(r.dwState))
+                });
+            }
+            for r in windows_table::<ip::MIB_UDPROW_OWNER_PID>(udp) {
+                all.push(Entry {
+                    local: v4(r.dwLocalAddr),
+                    local_port: port(r.dwLocalPort),
+                    ..entry(2, 2, CLOSE)
+                });
+            }
+        } else {
+            for r in windows_table::<ip::MIB_TCP6ROW_OWNER_PID>(tcp) {
+                let listening = r.dwState == 2;
+                all.push(Entry {
+                    local: r.ucLocalAddr,
+                    local_port: port(r.dwLocalPort),
+                    remote: if listening { [0; 16] } else { r.ucRemoteAddr },
+                    remote_port: if listening { 0 } else { port(r.dwRemotePort) },
+                    ..entry(10, 1, state_of(r.dwState))
+                });
+            }
+            for r in windows_table::<ip::MIB_UDP6ROW_OWNER_PID>(udp) {
+                all.push(Entry {
+                    local: r.ucLocalAddr,
+                    local_port: port(r.dwLocalPort),
+                    ..entry(10, 2, CLOSE)
+                });
+            }
+        }
+    }
+    all
+}
+
+/// Records the socket descriptors of process `pid`, as `(descriptor, inode, handle)`.
+pub fn set_descriptors(pid: u32, mine: &[(u64, u64, u64)]) {
+    let Some(t) = table() else { return };
+    let of = |key: u64| (key >> 32) as u32 == pid;
+    for d in &t.descriptors {
+        if of(d[0].load(SeqCst)) {
+            d[0].store(0, SeqCst);
+        }
+    }
+    let mut places = t.descriptors.iter();
+    for &(fd, ino, handle) in mine {
+        let key = u64::from(pid) << 32 | fd;
+        let taken = places.find(|d| d[0].compare_exchange(0, key, SeqCst, SeqCst).is_ok());
+        let Some(d) = taken.or_else(|| {
+            // Full: take the place of a socket nobody holds any more.
+            t.descriptors.iter().find(|d| {
+                let old = d[0].load(SeqCst);
+                !alive(d[1].load(SeqCst)) && d[0].compare_exchange(old, key, SeqCst, SeqCst).is_ok()
+            })
+        }) else {
+            return;
+        };
+        d[1].store(ino, SeqCst);
+        d[2].store(handle, SeqCst);
+    }
+}
+
+/// The socket descriptors of process `pid`, as `(descriptor, inode)`.
+pub fn descriptors(pid: u32) -> Vec<(u64, u64)> {
+    let Some(t) = table() else { return Vec::new() };
+    let mut all: Vec<(u64, u64)> = t
+        .descriptors
+        .iter()
+        .filter_map(|d| {
+            let key = d[0].load(SeqCst);
+            ((key >> 32) as u32 == pid).then(|| (key & 0xffff_ffff, d[1].load(SeqCst)))
+        })
+        .collect();
+    all.sort_unstable();
+    all
 }
 
 /// Ethernet, IP and transport headers of one packet: the counters count whole frames.

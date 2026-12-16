@@ -1442,15 +1442,33 @@ fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>
 
 /// Puts `entry` in the lowest free descriptor (or at the end of the table, up to MAX_FDS).
 fn install(fds: &mut Vec<Option<Fd>>, entry: Fd) -> i64 {
-    if let Some(i) = fds.iter().position(Option::is_none) {
+    let socket = matches!(entry, Fd::Socket(_));
+    let n = if let Some(i) = fds.iter().position(Option::is_none) {
         fds[i] = Some(entry);
-        return i as i64;
-    }
-    if fds.len() < max_fds() {
+        i as i64
+    } else if fds.len() < max_fds() {
         fds.push(Some(entry));
-        return (fds.len() - 1) as i64;
+        (fds.len() - 1) as i64
+    } else {
+        return -EMFILE;
+    };
+    if socket {
+        announce_sockets(fds);
     }
-    -EMFILE
+    n
+}
+
+/// Tells the other processes which descriptors are sockets, for their `/proc/<pid>/fd`.
+fn announce_sockets(fds: &[Option<Fd>]) {
+    let mine: Vec<(u64, u64, u64)> = fds
+        .iter()
+        .enumerate()
+        .filter_map(|(n, e)| match e {
+            Some(Fd::Socket(s)) => Some((n as u64, s.ino, s.handle() as u64)),
+            _ => None,
+        })
+        .collect();
+    socket::table::set_descriptors(std::process::id(), &mine);
 }
 
 /// getdents64: writes linux_dirent64 records starting at the descriptor's position.
@@ -1517,7 +1535,11 @@ pub fn close(fd: u64) -> i64 {
     }
     with(|t| match t.fds.get_mut(fd as usize) {
         Some(slot @ Some(_)) => {
+            let socket = matches!(slot, Some(Fd::Socket(_)));
             *slot = None;
+            if socket {
+                announce_sockets(&t.fds);
+            }
             t.cloexec.remove(&(fd as usize));
             wait::forget(t, fd);
             0
@@ -1593,8 +1615,10 @@ pub fn mark_cloexec(fd: u64, yes: bool) {
 /// execve: closes what has FD_CLOEXEC.
 pub fn close_in_exec() {
     with(|t| {
+        let mut sockets = false;
         for i in std::mem::take(&mut t.cloexec) {
             if let Some(slot) = t.fds.get_mut(i) {
+                sockets |= matches!(slot, Some(Fd::Socket(_)));
                 *slot = None;
                 sigio::forget(i as u64);
             }
@@ -1608,6 +1632,10 @@ pub fn close_in_exec() {
             })
             .collect();
         pty::on_exec(&masters);
+        // The program that starts is the same process: what it keeps is listed again.
+        if sockets {
+            announce_sockets(&t.fds);
+        }
     });
 }
 
@@ -1764,6 +1792,7 @@ pub fn close_sockets() {
                 *slot = None;
             }
         }
+        socket::table::set_descriptors(std::process::id(), &[]);
     });
 }
 
@@ -1854,6 +1883,7 @@ pub fn in_child() {
             }
         }
         adjust(sockets);
+        announce_sockets(&t.fds);
     });
 }
 
@@ -3293,18 +3323,23 @@ pub fn dup(fd: u64, min: u64) -> i64 {
             _ => return -EBADF,
         };
         let min = min as usize;
-        if let Some(i) = (min..t.fds.len()).find(|&i| t.fds[i].is_none()) {
-            t.cloexec.remove(&i);
+        let socket = matches!(copy, Fd::Socket(_));
+        let i = if let Some(i) = (min..t.fds.len()).find(|&i| t.fds[i].is_none()) {
             t.fds[i] = Some(copy);
-            return i as i64;
-        }
-        let i = min.max(t.fds.len());
-        if i >= max_fds() {
-            return -EMFILE;
-        }
-        t.fds.resize_with(i, || None);
+            i
+        } else {
+            let i = min.max(t.fds.len());
+            if i >= max_fds() {
+                return -EMFILE;
+            }
+            t.fds.resize_with(i, || None);
+            t.fds.push(Some(copy));
+            i
+        };
         t.cloexec.remove(&i);
-        t.fds.push(Some(copy));
+        if socket {
+            announce_sockets(&t.fds);
+        }
         i as i64
     })
 }
@@ -3326,8 +3361,12 @@ pub fn dup2(old: u64, new: u64) -> i64 {
         if t.fds.len() <= n {
             t.fds.resize_with(n + 1, || None);
         }
+        let socket = matches!(copy, Fd::Socket(_)) || matches!(t.fds[n], Some(Fd::Socket(_)));
         t.fds[n] = Some(copy);
         t.cloexec.remove(&n);
+        if socket {
+            announce_sockets(&t.fds);
+        }
         n as i64
     })
 }

@@ -562,7 +562,16 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> i64 {
 }
 
 pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, plen: u64) -> i64 {
-    let r = get(fd).and_then(|s| s.getsockopt(level as u32, name as u32));
+    let r = get(fd).and_then(|s| {
+        // The options of SCTP read the buffer: it names the association and the address.
+        if level == 132 && s.is_sctp() && value != 0 && plen != 0 {
+            // SAFETY: guest socklen_t and buffer.
+            let input = unsafe { bytes(value, mem::read(plen, 4).min(4096)) };
+            s.sctp_getsockopt(name as u32, input)
+        } else {
+            s.getsockopt(level as u32, name as u32)
+        }
+    });
     ret(r, |v| {
         if value == 0 || plen == 0 {
             return -EFAULT;

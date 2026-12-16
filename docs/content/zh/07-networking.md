@@ -44,7 +44,7 @@ guest 到真实端口的映射表保存在容器各进程共享的内存中。�
 - 没有固定地址时，容器取子网中最小的空闲地址（`ip_range` 缩小范围；网关和 `aux_addresses` 不会分配）。`--ip`、`--ip6`、`ipv4_address` 和 `ipv6_address` 要求网络创建时指定了子网，已被使用的地址会被拒绝。
 - IPv6 地址与 IPv4 地址一样工作：容器通过它们互相访问，`accept` 和 `recvfrom` 报告它们，DNS 为它们回答 `AAAA`。
 - 每个网络是一个接口（`eth0`、`eth1` 等，或 `interface_name`、`com.docker.network.endpoint.ifname` 指定的名称），带有 MAC、MTU 和链路本地地址。`ip addr`、`ip route`、`/proc/net/route`、`/proc/net/dev`、`/proc/net/if_inet6`、`/proc/net/ipv6_route` 和 `/sys/class/net` 都会显示它们，并带有容器套接字收发的字节数和包数。
-- `/proc/net/tcp`、`tcp6`、`udp`、`udp6`、`unix` 和 `sock_diag` 列出网络命名空间中的套接字，因此 `netstat` 和 `ss` 可用。
+- `/proc/net/tcp`、`tcp6`、`udp`、`udp6`、`unix` 和 `sock_diag` 列出网络命名空间中的套接字及其队列，先关闭的 TCP 连接会在 `TIME_WAIT` 中保留 60 秒，因此 `netstat` 和 `ss`（busybox 与 iproute2）可用，`-p` 会给出持有各套接字的容器进程。使用 `network_mode: host` 时还会列出 Windows 的 TCP 和 UDP 套接字。
 - 宿主机通过发布的端口访问容器，容器看到的调用方是网关。
 - 容器访问本机程序的方式与 Linux 宿主机上相同：通过其网关和本机自身的地址（仅限在所有地址上监听、而非只监听回环的程序）；使用 `network_mode: host` 时还可通过回环。`--add-host host.docker.internal:host-gateway`（或 `extra_hosts`）为默认 bridge 的网关命名。为此使用的套接字由加载器在 AppContainer 之外创建；不会改动 Windows 防火墙及其设置。
 - `ping` 和 `ping6` 可用，支持数据报 ICMP 套接字和原始套接字（需要 `NET_RAW`，可用 `--cap-drop` 去除）。容器和网关由加载器应答；其他目标通过 Windows 的 ICMP 函数询问，无需管理员权限。应答中的生存时间来自 Windows（IPv6 下 Windows 不提供，记为 64），原始套接字只发送回显请求。
@@ -93,6 +93,6 @@ networks:
 
 ## 限制
 
-- SCTP（一对一和一对多套接字，保留消息边界、流和载荷协议，可与 fork 出的进程共享）可在进程和容器之间使用。每个关联只有一条路径：不支持多宿主，也没有 `sctp_getpaddrs` 和 `sctp_getladdrs`。
+- SCTP（一对一和一对多套接字，保留消息边界、流和载荷协议，可与 fork 出的进程共享）可在进程和容器之间使用。`sctp_getpaddrs`、`sctp_getladdrs`、`SCTP_STATUS` 和对端地址选项的结果与 Linux 一致，但每个关联只有一条路径：不支持多宿主，因此对端只有一个地址。
 - `macvlan` 和 `ipvlan` 容器只能被本机的容器访问：要让它们出现在物理网络上，需要在 Windows 中安装网络适配器驱动。
-- 使用 `network_mode: host` 时，`netlink` 和 `/proc/net` 显示宿主机的适配器；套接字表列出容器的套接字，不含 Windows 程序的套接字。条目没有 `TIME_WAIT` 和队列大小，且 `netstat -p` 只能显示读取者自己的套接字，因为其他进程的 `/proc/<pid>/fd` 不会列出。
+- 使用 `network_mode: host` 时，`netlink` 和 `/proc/net` 显示宿主机的适配器；Windows 自身的套接字不带所属进程和队列。其他进程的 `/proc/<pid>/fd` 只列出它的套接字。Windows 不会给出等待接受的连接数，因此有连接等待的监听套接字显示 1。

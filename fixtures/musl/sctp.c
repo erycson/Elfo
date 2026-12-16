@@ -258,6 +258,90 @@ static void forked(void) {
     end(server);
 }
 
+struct __attribute__((packed, aligned(4))) peer_info { // struct sctp_paddrinfo
+    int32_t assoc;
+    struct sockaddr_storage address;
+    int32_t state;
+    uint32_t cwnd, srtt, rto, mtu;
+};
+
+struct status { // struct sctp_status
+    int32_t assoc, state;
+    uint32_t rwnd;
+    uint16_t unacked, pending, in, out;
+    uint32_t fragmentation;
+    struct peer_info primary;
+};
+
+// What `sctp_getpaddrs` and `sctp_getladdrs` of libsctp do.
+static void list(int s, int option, int assoc, const char *what) {
+    union {
+        struct {
+            int32_t assoc;
+            uint32_t count;
+        } head;
+        char bytes[512];
+    } v = {.head = {assoc, 0}};
+    socklen_t n = sizeof v;
+    check(getsockopt(s, SCTP, option, &v, &n) == 0, what);
+    char *at = v.bytes + 8;
+    printf("%s %u:", what, v.head.count);
+    for (uint32_t k = 0; k < v.head.count; k++, at += sizeof(struct sockaddr_in)) {
+        struct sockaddr_in a;
+        memcpy(&a, at, sizeof a);
+        printf(" %s:%s", inet_ntoa(a.sin_addr), ntohs(a.sin_port) == 5002 ? "server" : "client");
+    }
+    printf(" length=%d\n", (int)n);
+}
+
+static void described(int s, int assoc) {
+    list(s, 108, assoc, "peer");
+    list(s, 109, assoc, "local");
+    struct status st = {.assoc = assoc};
+    socklen_t n = sizeof st;
+    check(getsockopt(s, SCTP, 14, &st, &n) == 0, "status");
+    struct sockaddr_in *primary = (void *)&st.primary.address;
+    printf("status %d state=%d streams=%d primary=%s mtu=%s\n", (int)n, st.state, st.out,
+           inet_ntoa(primary->sin_addr), st.primary.mtu ? "set" : "none");
+    struct peer_info info = st.primary;
+    n = sizeof info;
+    check(getsockopt(s, SCTP, 15, &info, &n) == 0, "peer information");
+    printf("peer information %d state=%d rto=%u\n", (int)n, info.state, info.rto);
+}
+
+static void addresses(void) {
+    int l = socket(AF_INET, SOCK_STREAM, SCTP);
+    struct sockaddr_in a = at("0.0.0.0", 5002);
+    check(bind(l, (void *)&a, sizeof a) == 0 && listen(l, 4) == 0, "listen");
+    list(l, 109, 0, "endpoint");
+    int c = socket(AF_INET, SOCK_STREAM, SCTP);
+    a = at("127.0.0.1", 5002);
+    check(connect(c, (void *)&a, sizeof a) == 0, "connect");
+    int s = accept(l, 0, 0);
+    check(s >= 0, "accept");
+    described(c, 0);
+    described(s, 0);
+    close(c);
+    close(s);
+    // On a one-to-many socket the association is named by its id.
+    int many = socket(AF_INET, SOCK_SEQPACKET, SCTP);
+    subscribe(many);
+    struct sockaddr_in to = at("127.0.0.1", 5002), from;
+    put(many, &to, "hello", 0, 0);
+    s = accept(l, 0, 0);
+    check(s >= 0, "accept");
+    char buf[64];
+    get(s, buf, sizeof buf, 0, "server");
+    put(s, 0, "back", 0, 0);
+    union {
+        char bytes[64];
+        uint32_t words[16];
+    } notification;
+    check(recv(many, notification.bytes, sizeof notification, 0) > 0, "notification");
+    // sac_assoc_id of SCTP_ASSOC_CHANGE.
+    described(many, notification.words[4]);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 2 && !strcmp(argv[1], "call")) {
@@ -274,6 +358,8 @@ int main(int argc, char **argv) {
         one_to_many();
     else if (argc > 1 && !strcmp(argv[1], "forked"))
         forked();
+    else if (argc > 1 && !strcmp(argv[1], "addresses"))
+        addresses();
     else
         one_to_one();
     puts("done");

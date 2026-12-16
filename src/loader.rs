@@ -275,6 +275,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         crate::ports::set_nics(vec![default_nic(m)]);
     }
     files::etc::install(m.network == crate::compose::Network::Host)?;
+    files::socket::table::keep();
     if m.init {
         let cmd = std::iter::once("/sbin/docker-init".to_string())
             .chain(std::iter::once("--".to_string()))
