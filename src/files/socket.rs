@@ -570,11 +570,19 @@ fn unix_host(path: &std::path::Path) -> Result<Vec<u8>, i64> {
     Ok(h)
 }
 
-/// The guest node of the Docker API socket and the host socket that answers it.
-static API: std::sync::OnceLock<(u64, PathBuf)> = std::sync::OnceLock::new();
+/// The guest nodes answered by a server outside the container (the Docker API, a forwarded SSH
+/// agent) and the host socket of each.
+static SERVED: Mutex<Vec<(u64, PathBuf)>> = Mutex::new(Vec::new());
+
+/// Whether `h` is the address of one of those servers.
+fn served_at(h: &[u8]) -> bool {
+    lock(&SERVED)
+        .iter()
+        .any(|(_, host)| unix_host(host).ok().as_deref() == Some(h))
+}
 
 /// Creates the node `guest` whose connections go to the server listening at `host`.
-pub fn hand_api(guest: &str, host: PathBuf) -> Result<(), i64> {
+pub fn hand(guest: &str, host: PathBuf) -> Result<(), i64> {
     if let Some((folder, _)) = guest.rsplit_once('/') {
         let mut at = String::new();
         for part in folder.split('/').filter(|p| !p.is_empty()) {
@@ -588,8 +596,15 @@ pub fn hand_api(guest: &str, host: PathBuf) -> Result<(), i64> {
         // Left in the layer by an earlier run.
         Err(_) => key(guest.as_bytes(), false)?,
     };
-    let _ = API.set((node, host));
+    lock(&SERVED).push((node, host));
     Ok(())
+}
+
+/// The permissions and owner of a socket handed in.
+pub fn own(guest: &str, mode: u32, uid: u32, gid: u32) {
+    for change in [ops::Change::Mode(mode), ops::Change::Owner(uid, gid)] {
+        let _ = ops::change_at(AT_FDCWD, guest, true, change);
+    }
 }
 
 /// Host folder with the AF_UNIX addresses.
@@ -1297,8 +1312,7 @@ impl Socket {
         }
         let k = key(&end[2..], false)?;
         if self.kind != SOCK_DGRAM
-            && let Some((node, host)) = API.get()
-            && *node == k
+            && let Some((_, host)) = lock(&SERVED).iter().find(|(node, _)| *node == k)
         {
             return unix_host(host);
         }
@@ -1488,11 +1502,8 @@ impl Socket {
         }
         if self.domain == AF_UNIX {
             *lock(&self.pair) = end[2..].to_vec();
-            // The API server is not a guest: it gets no greeting.
-            let api = API
-                .get()
-                .is_some_and(|(_, host)| unix_host(host).ok() == Some(h));
-            if self.kind != SOCK_DGRAM && !api {
+            // A server outside the container is not a guest: it gets no greeting.
+            if self.kind != SOCK_DGRAM && !served_at(&h) {
                 let c = scm_rights::new_channel();
                 let mut b = *b"elfoUNIX";
                 let mut m = Vec::new();

@@ -29,4 +29,4 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 - O `docker build --check` e o `--call` são recusados pela API.
 - O limite de memória é aplicado pelo loader, e não pelo kernel: ele verifica a cada 1 a 50 ms, mais vezes perto do limite, então o uso pode ultrapassá-lo por um instante.
 - Endereços IPv6 de contêineres (`--ip6`, `ipv6_address`) são mostrados, mas não roteados.
-- O build não repassa agente SSH, não gera atestados e guarda o cache apenas em pastas, não em um registry.
+- O build não gera atestados e guarda o cache apenas em pastas, não em um registry.

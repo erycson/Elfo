@@ -3,11 +3,13 @@
 
 use super::super::grpc::Call;
 use super::super::h2::H2;
+use super::super::net::{Listener, Stream, connect_pipe};
 use super::super::proto::{self, Writer};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub struct Session {
     h2: Arc<H2>,
@@ -34,6 +36,43 @@ fn walk_order(files: &[crate::image::Node]) -> Vec<crate::image::Node> {
         all.insert(parts, n.clone());
     }
     all.into_values().collect()
+}
+
+/// A pipe that leads to the client's agent.
+pub struct Forwarded {
+    pub pipe: String,
+    over: Arc<AtomicBool>,
+}
+
+impl Drop for Forwarded {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::Relaxed);
+        // Wakes the thread that waits for the next connection.
+        let _ = connect_pipe(&self.pipe);
+    }
+}
+
+/// The bytes of a connection, both ways, as `BytesMessage`s of a call.
+fn carry(mut call: Call, inside: Stream) {
+    let (mut answers, out) = (call.another(), inside.clone());
+    let back = std::thread::spawn(move || {
+        while let Ok(Some(m)) = answers.recv() {
+            if out.send(proto::bytes(&m, 1)).is_err() {
+                break;
+            }
+        }
+        out.finish();
+    });
+    let mut buf = [0u8; 16 << 10];
+    while let Ok(n @ 1..) = inside.recv(&mut buf) {
+        let mut m = Writer::new();
+        m.bytes(1, &buf[..n]);
+        if call.send(&m.0).is_err() {
+            break;
+        }
+    }
+    let _ = call.close_send();
+    let _ = back.join();
 }
 
 // The packets of BuildKit's file transfer (fsutil).
@@ -115,6 +154,44 @@ impl Session {
             .ok()?;
         let (user, secret) = (proto::string(&answer, 1), proto::string(&answer, 2));
         (!secret.is_empty()).then_some((user, secret))
+    }
+
+    /// A named pipe that reaches the client's SSH agent `id`, for as long as the guard lives;
+    /// `None` when the client forwards none of that name.
+    pub fn forward_ssh(self: &Arc<Session>, id: &str) -> Option<Forwarded> {
+        const CHECK: &str = "/moby.sshforward.v1.SSH/CheckAgent";
+        const PATH: &str = "/moby.sshforward.v1.SSH/ForwardAgent";
+        if !self.serves(PATH) {
+            return None;
+        }
+        let mut r = Writer::new();
+        r.string(1, id);
+        self.unary(CHECK, &[], &r).ok()?;
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let pipe = format!(
+            r"\\.\pipe\elfo-ssh-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let at = format!("npipe://{}", pipe.replace('\\', "/"));
+        let mut listener = Listener::open(&at).ok()?;
+        let over = Arc::new(AtomicBool::new(false));
+        let (session, ended, id) = (self.clone(), over.clone(), id.to_string());
+        std::thread::spawn(move || {
+            while let Ok(inside) = listener.accept() {
+                if ended.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (session, id) = (session.clone(), id.clone());
+                std::thread::spawn(move || {
+                    let Ok(call) = session.call(PATH, &[("buildkit.ssh.id", &id)]) else {
+                        return;
+                    };
+                    carry(call, inside);
+                });
+            }
+        });
+        Some(Forwarded { pipe, over })
     }
 
     /// Copies a folder of the client (`context`, `dockerfile`, a named one) under `to`.

@@ -85,6 +85,15 @@ impl Call {
         })
     }
 
+    /// A second hand on the call: one thread reads while another writes.
+    pub fn another(&self) -> Call {
+        Call {
+            exchange: self.exchange.another(),
+            headers: self.headers.clone(),
+            started: self.started,
+        }
+    }
+
     pub fn path(&self) -> &str {
         value(&self.headers, ":path").unwrap_or("")
     }

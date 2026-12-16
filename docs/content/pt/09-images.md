@@ -41,6 +41,7 @@ Contextos: uma pasta, um arquivo tar, `-` (um tar na stdin), um tarball http(s) 
 | `--label` | Adiciona um rótulo |
 | `--platform` | Apenas variantes `linux/amd64` são aceitas; as demais são um erro |
 | `--secret` | `id=`, `src=` ou `source=`, `env=` |
+| `--ssh id[=pipe]` | O agente SSH de `RUN --mount=type=ssh`: o named pipe dele; sem isso, `SSH_AUTH_SOCK` ou o agente OpenSSH do Windows. Um arquivo de chave é adicionado ao agente com `ssh-add` (o `docker build` também aceita arquivos de chave) |
 | `--build-context name=path` | Contextos nomeados adicionais |
 | `--iidfile` | Grava o ID da imagem em um arquivo |
 | `--no-cache`, `--no-cache-filter estágio` | Executam de novo todos os `RUN`, ou os dos estágios citados |
@@ -48,7 +49,7 @@ Contextos: uma pasta, um arquivo tar, `-` (um tar na stdin), um tarball http(s) 
 | `--network`, `--add-host`, `--shm-size`, `--ulimit` | Valem para cada `RUN`; `RUN --network=none` também |
 | `--pull`, `-q`, `--push`, `--progress` | Como no Docker |
 
-Estas são aceitas com um aviso e ignoradas: `--ssh`, `--provenance`, `--sbom`, `--attest` e `--call`. As opções de memória e CPU (`-m`, `--cpu-*`, `--cpuset-*`) são ignoradas em silêncio, como o BuildKit faz, assim como `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` e `--builder`.
+Estas são aceitas com um aviso e ignoradas: `--provenance`, `--sbom`, `--attest` e `--call`. As opções de memória e CPU (`-m`, `--cpu-*`, `--cpuset-*`) são ignoradas em silêncio, como o BuildKit faz, assim como `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` e `--builder`.
 
 ### Cache de build
 
@@ -63,7 +64,7 @@ Uma instrução desconhecida interrompe o build com `unknown instruction: X`. `F
 `RUN` executa `elfo run <image>` para o estágio atual com `ELFO_SANDBOX=0`, porque o build atua como root.
 
 !!! note "Camadas"
-    Cada instrução que altera o sistema de arquivos gera uma camada, como no Docker. Só os estágios que o alvo precisa são construídos. O `RUN --mount` aceita os tipos `bind`, `cache` (mantido entre builds, com `sharing`), `secret` (também `env=`, `required`, `mode`, `uid`, `gid`) e `tmpfs`.
+    Cada instrução que altera o sistema de arquivos gera uma camada, como no Docker. Só os estágios que o alvo precisa são construídos. O `RUN --mount` aceita os tipos `bind`, `cache` (mantido entre builds, com `sharing`), `secret` (também `env=`, `required`, `mode`, `uid`, `gid`), `ssh` (também `required`, `mode`, `uid`, `gid`) e `tmpfs`.
 
 ### .dockerignore
 

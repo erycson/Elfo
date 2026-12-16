@@ -5,15 +5,15 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Networking::WinSock as ws;
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers, PIPE_ACCESS_DUPLEX,
-    ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -188,6 +188,47 @@ impl Drop for Unix {
         // SAFETY: the socket is this value's own.
         unsafe { ws::closesocket(self.0) };
     }
+}
+
+/// The client end of a named pipe of this machine (an SSH agent).
+pub fn connect_pipe(path: &str) -> io::Result<Stream> {
+    let name: Vec<u16> = path.replace('/', "\\").encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name; the handle goes to `Pipe`, which closes it.
+    let h = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Arc::new(Pipe(h)))
+}
+
+/// Carries bytes both ways until both sides are done.
+pub fn bridge(a: &Stream, b: &Stream) {
+    fn pump(from: &Stream, to: &Stream) {
+        let mut buf = [0u8; 16 << 10];
+        while let Ok(n @ 1..) = from.recv(&mut buf) {
+            if to.send(&buf[..n]).is_err() {
+                break;
+            }
+        }
+    }
+    let (from, to) = (a.clone(), b.clone());
+    let forth = std::thread::spawn(move || {
+        pump(&from, &to);
+        to.finish();
+    });
+    pump(b, a);
+    a.finish();
+    let _ = forth.join();
 }
 
 pub enum Listener {

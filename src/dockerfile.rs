@@ -50,6 +50,8 @@ pub struct Request<'a> {
     pub pull: bool,
     /// `--secret id=..,src=..`: (id, file) for `RUN --mount=type=secret`.
     pub secrets: Vec<(String, PathBuf)>,
+    /// `--ssh id`: (id, named pipe of an agent) for `RUN --mount=type=ssh`.
+    pub ssh: Vec<(String, String)>,
     /// `--build-context name=path|docker-image://ref`: extra sources for `COPY --from=name` and `FROM name`.
     pub contexts: Vec<(String, String)>,
     /// `<Dockerfile>.dockerignore`, when there is one beside the Dockerfile.
@@ -889,6 +891,7 @@ fn run(
     args: Vec<String>,
     flags: &[String],
     env: &[(String, String)],
+    forward: &[(String, String)],
 ) -> Result<(), String> {
     let shown = args.join(" ");
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -924,6 +927,11 @@ fn run(
         .env("ELFO_SANDBOX", "0")
         .env("ELFO_DUMP", &output)
         .env_remove(crate::progress::VAR);
+    let lines: String = forward
+        .iter()
+        .map(|(guest, host)| format!("{host}\t{guest}\n"))
+        .collect();
+    command.env(crate::forward::VAR, lines);
     let status = run_status(command).map_err(|er| format!("RUN: {er}"))?;
     let result = (|| {
         if !status.success() {
@@ -1244,7 +1252,13 @@ impl Builder<'_> {
                 .cloned()
                 .collect();
             env.extend(mounted.env.iter().cloned());
-            run(e, args, &flags, &env)?;
+            if let Some((guest, _)) = mounted.forward.first()
+                && !e.cfg.env.iter().any(|(k, _)| k == "SSH_AUTH_SOCK")
+            {
+                let path = guest.split('\t').next().unwrap_or_default();
+                env.push(("SSH_AUTH_SOCK".to_string(), path.to_string()));
+            }
+            run(e, args, &flags, &env, &mounted.forward)?;
             mounted.save_caches(&e.nodes);
             mounted.remove(&mut e.nodes, &before);
             let layer = crate::build_cache::layer(&crate::build_cache::diff(&before, &e.nodes));
@@ -1945,6 +1959,7 @@ mod tests {
             contexts: vec![],
             ignore: None,
             cache: &Cache::default(),
+            ssh: vec![],
             run_flags: vec![],
             quiet: true,
         };
@@ -1987,6 +2002,7 @@ STOPSIGNAL SIGINT
             contexts: vec![],
             ignore: None,
             cache: &Cache::default(),
+            ssh: vec![],
             run_flags: vec![],
             quiet: true,
         };

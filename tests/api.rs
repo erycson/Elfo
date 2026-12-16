@@ -376,7 +376,10 @@ fn docker_build_with_buildkit() {
     std::fs::write(
         ctx.join("Dockerfile"),
         "FROM bb\nCOPY --from=more extra /extra\n\
-         RUN --mount=type=secret,id=tok [\"/bin/busybox\", \"cp\", \"/run/secrets/tok\", \"/seen\"]\n",
+         RUN --mount=type=secret,id=tok [\"/bin/busybox\", \"cp\", \"/run/secrets/tok\", \"/seen\"]\n\
+         RUN --mount=type=ssh,required [\"/bin/busybox\", \"sh\", \"-c\", \
+         \"(printf '\\\\0\\\\0\\\\0\\\\001\\\\013'; /bin/busybox sleep 1) \
+         | /bin/busybox nc local:$SSH_AUTH_SOCK > /agent\"]\n",
     )
     .expect("write");
     let docker = |args: &[&str]| {
@@ -394,12 +397,22 @@ fn docker_build_with_buildkit() {
     };
     let context = format!("more={}", more.display());
     let secret = "id=tok,src=token";
+    // `docker` serves an agent of its own with this key.
+    let keys = folder("key-api2");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "elfo-test", "-f"])
+        .arg(keys.join("key"))
+        .status();
+    assert!(made.is_ok_and(|s| s.success()), "ssh-keygen");
+    let agent = format!("default={}", keys.join("key").display());
     let built = docker(&[
         "build",
         "--build-context",
         &context,
         "--secret",
         secret,
+        "--ssh",
+        &agent,
         "-t",
         "bk",
         ".",
@@ -412,6 +425,8 @@ fn docker_build_with_buildkit() {
         &context,
         "--secret",
         secret,
+        "--ssh",
+        &agent,
         "-o",
         &out_arg,
         ".",
@@ -420,6 +435,40 @@ fn docker_build_with_buildkit() {
     let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
     assert_eq!(read("extra"), "from a named context\n");
     assert_eq!(read("seen"), "s3cret\n");
+    // The agent's answer to "list your keys".
+    let answer = std::fs::read(out.join("agent")).unwrap_or_default();
+    assert!(
+        answer.windows(11).any(|w| w == b"ssh-ed25519"),
+        "{answer:?} {}",
+        describe(&built)
+    );
+    // `elfo build` carries the bytes to the agent's pipe; the server's own stands for one.
+    let agent = format!(r"default=\\.\pipe\{pipe}");
+    std::fs::write(
+        ctx.join("Agent.Dockerfile"),
+        "FROM bb\n\
+         RUN --mount=type=ssh,required [\"/bin/busybox\", \"sh\", \"-c\", \
+         \"(printf 'GET /_ping HTTP/1.1\\\\r\\\\nHost: d\\\\r\\\\nConnection: close\\\\r\\\\n\\\\r\\\\n'; \
+         /bin/busybox sleep 1) | /bin/busybox nc local:$SSH_AUTH_SOCK > /agent\"]\n",
+    )
+    .expect("write");
+    let built = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args([
+            "build",
+            "-f",
+            "Agent.Dockerfile",
+            "--ssh",
+            &agent,
+            "-o",
+            &out_arg,
+            ".",
+        ])
+        .current_dir(&ctx)
+        .env("ELFO_HOME", &home)
+        .output()
+        .expect("build");
+    assert!(built.status.success(), "{}", describe(&built));
+    assert!(read("agent").contains("200 OK"), "{:?}", read("agent"));
     let history = docker(&["history", "--format", "{{.CreatedBy}}", "bk"]);
     assert!(history.status.success(), "{}", describe(&history));
     assert!(

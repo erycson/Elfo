@@ -350,9 +350,10 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     if let Some(guest) = &m.api_socket
         && let Some(host) = std::env::var_os(crate::api::VAR_SOCKET)
     {
-        files::socket::hand_api(guest, host.into())
+        files::socket::hand(guest, host.into())
             .map_err(|e| format!("{guest}: could not hand over the API socket (errno {})", -e))?;
     }
+    crate::forward::hand()?;
     if !crate::sandbox::is_child()
         && let Some(id) = crate::status::current_id()
     {

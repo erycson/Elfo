@@ -8,7 +8,7 @@ mod grpc;
 mod h2;
 mod hpack;
 mod http;
-mod net;
+pub(crate) mod net;
 mod objects;
 mod proto;
 

@@ -377,9 +377,17 @@ fn elfo(args: &[&str]) -> Result<Command, String> {
     Ok(c)
 }
 
-/// The images a Dockerfile starts from or copies from, and the ids of the secrets it mounts.
-fn needs(text: &str) -> (Vec<String>, Vec<String>) {
-    let (mut images, mut secrets) = (Vec::new(), Vec::new());
+/// What a Dockerfile takes from the client: the images it starts or copies from and the ids of
+/// the secrets and SSH agents it mounts.
+#[derive(Default)]
+struct Needs {
+    images: Vec<String>,
+    secrets: Vec<String>,
+    ssh: Vec<String>,
+}
+
+fn needs(text: &str) -> Needs {
+    let (mut images, mut secrets, mut ssh) = (Vec::new(), Vec::new(), Vec::new());
     for line in text.lines() {
         let mut words = line.split_whitespace();
         if words.next().is_some_and(|w| w.eq_ignore_ascii_case("from"))
@@ -401,8 +409,13 @@ fn needs(text: &str) -> (Vec<String>, Vec<String>) {
                     .find(|(k, _)| names.contains(k))
                     .map(|(_, v)| v)
             };
-            if field(&["type"]) != Some("secret") {
-                continue;
+            match field(&["type"]) {
+                Some("secret") => {}
+                Some("ssh") => {
+                    ssh.push(field(&["id"]).unwrap_or("default").to_string());
+                    continue;
+                }
+                _ => continue,
             }
             let id = field(&["id"]).or_else(|| {
                 field(&["target", "dst", "destination"]).and_then(|t| t.rsplit('/').next())
@@ -412,7 +425,13 @@ fn needs(text: &str) -> (Vec<String>, Vec<String>) {
     }
     secrets.sort();
     secrets.dedup();
-    (images, secrets)
+    ssh.sort();
+    ssh.dedup();
+    Needs {
+        images,
+        secrets,
+        ssh,
+    }
 }
 
 fn local_patterns<'a>(key: &'a str, values: &'a [String]) -> Vec<(&'a str, &'a str)> {
@@ -627,7 +646,18 @@ fn dockerfile(
         };
         args.extend(["--build-context".to_string(), format!("{name}={value}")]);
     }
-    let (images, secrets) = needs(&text);
+    let Needs {
+        images,
+        secrets,
+        ssh,
+    } = needs(&text);
+    let mut agents = Vec::new();
+    for id in ssh {
+        if let Some(agent) = session.forward_ssh(&id) {
+            args.extend(["--ssh".to_string(), format!("{id}={}", agent.pipe)]);
+            agents.push(agent);
+        }
+    }
     for id in secrets {
         if let Some(value) = session.secret(&id)? {
             let at = dir.join(format!("secret-{}", number()));

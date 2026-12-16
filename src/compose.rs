@@ -54,6 +54,8 @@ pub struct Build {
     /// `secrets`: (id, file or `env:NAME`).
     pub secrets: Vec<(String, String)>,
     pub contexts: Vec<(String, String)>,
+    /// `ssh`: (id, agent socket; empty: the default agent).
+    pub ssh: Vec<(String, String)>,
 }
 
 /// A `post_start` / `pre_stop` command, run inside the container.
@@ -2120,7 +2122,8 @@ pub fn build_of(v: &Value, warnings: &mut Vec<String>) -> Result<Build, String> 
             }
             // What BuildKit would grant or add: a `RUN` here already runs as the builder.
             "entitlements" | "privileged" | "isolation" | "tags_extra" => {}
-            "ssh" | "provenance" | "sbom" => {
+            "ssh" => b.ssh = pairs_of(x, "build.ssh")?,
+            "provenance" | "sbom" => {
                 warnings.push(format!("`build.{k}` has no effect in Elfo (no BuildKit)"));
             }
             other => return Err(format!("build: unsupported key: {other}")),
@@ -2657,6 +2660,26 @@ volumes:
             "command: x\n",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    #[test]
+    fn build_ssh_is_a_list_or_a_map() {
+        for text in [
+            "services:\n  a:\n    build:\n      context: .\n      ssh: [default, \"k=/x\"]\n",
+            "services:\n  a:\n    build:\n      context: .\n      ssh:\n        default:\n        k: /x\n",
+        ] {
+            let m = parse(text).expect("manifest");
+            let ssh = m.build.expect("build").ssh;
+            assert_eq!(
+                ssh,
+                [("default", ""), ("k", "/x")].map(|(a, b)| (a.to_string(), b.to_string()))
+            );
         }
     }
 }

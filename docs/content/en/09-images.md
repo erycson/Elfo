@@ -41,6 +41,7 @@ Contexts: a folder, a tar file, `-` (a tar on stdin), an http(s) tarball, or a g
 | `--label` | Add a label |
 | `--platform` | Only `linux/amd64` variants are accepted; others are an error |
 | `--secret` | `id=`, `src=` or `source=`, `env=` |
+| `--ssh id[=pipe]` | The SSH agent of `RUN --mount=type=ssh`: its named pipe; without one, `SSH_AUTH_SOCK` or the Windows OpenSSH agent. A key file is added to the agent with `ssh-add` (`docker build` also takes key files) |
 | `--build-context name=path` | Additional named contexts |
 | `--iidfile` | Write the image ID to a file |
 | `--no-cache`, `--no-cache-filter stage` | Run every `RUN` again, or those of the named stages |
@@ -48,7 +49,7 @@ Contexts: a folder, a tar file, `-` (a tar on stdin), an http(s) tarball, or a g
 | `--network`, `--add-host`, `--shm-size`, `--ulimit` | Apply to each `RUN`; `RUN --network=none` too |
 | `--pull`, `-q`, `--push`, `--progress` | As in Docker |
 
-These are accepted with a warning and ignored: `--ssh`, `--provenance`, `--sbom`, `--attest` and `--call`. The memory and CPU options (`-m`, `--cpu-*`, `--cpuset-*`) are ignored silently, as BuildKit ignores them, and so are `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` and `--builder`.
+These are accepted with a warning and ignored: `--provenance`, `--sbom`, `--attest` and `--call`. The memory and CPU options (`-m`, `--cpu-*`, `--cpuset-*`) are ignored silently, as BuildKit ignores them, and so are `--cgroup-parent`, `--isolation`, `--security-opt`, `--squash`, `--compress` and `--builder`.
 
 ### Build cache
 
@@ -63,7 +64,7 @@ An unknown instruction stops the build with `unknown instruction: X`. `FROM scra
 `RUN` executes `elfo run <image>` for the current stage with `ELFO_SANDBOX=0`, because the build acts as root.
 
 !!! note "Layers"
-    Each instruction that changes the file system makes a layer, as in Docker. Only the stages the target needs are built. `RUN --mount` takes the types `bind`, `cache` (kept between builds, with `sharing`), `secret` (also `env=`, `required`, `mode`, `uid`, `gid`) and `tmpfs`.
+    Each instruction that changes the file system makes a layer, as in Docker. Only the stages the target needs are built. `RUN --mount` takes the types `bind`, `cache` (kept between builds, with `sharing`), `secret` (also `env=`, `required`, `mode`, `uid`, `gid`), `ssh` (also `required`, `mode`, `uid`, `gid`) and `tmpfs`.
 
 ### .dockerignore
 

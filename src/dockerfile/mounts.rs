@@ -63,6 +63,8 @@ pub struct Mounted {
     pub unkeyed: Vec<String>,
     /// Variables of the command alone (`secret,env=`).
     pub env: Vec<(String, String)>,
+    /// Sockets of a forwarded SSH agent: (guest path, host pipe).
+    pub forward: Vec<(String, String)>,
     /// Cache folders to keep again: their target, their file and the lock held on it.
     caches: Vec<(String, std::path::PathBuf, File)>,
 }
@@ -131,7 +133,34 @@ impl Mounted {
                 self.unkeyed.push(target.clone());
                 self.targets.push(target);
             }
-            "ssh" => return Err("RUN --mount=type=ssh: no SSH agent was forwarded".to_string()),
+            "ssh" => {
+                let id = if m.id.is_empty() { "default" } else { &m.id };
+                let Some((_, pipe)) = p.ssh.iter().find(|(k, _)| k == id) else {
+                    return if m.required {
+                        Err(format!("unset ssh forward key {id}"))
+                    } else {
+                        Ok(())
+                    };
+                };
+                let target = if m.target.is_empty() {
+                    format!("/run/buildkit/ssh_agent.{}", self.forward.len())
+                } else {
+                    at(workdir, &m.target)
+                };
+                // The socket and the folders made for it go away with the step.
+                let mut made = target.as_str();
+                while let Some((parent, _)) = made.rsplit_once('/')
+                    && !parent.is_empty()
+                    && !nodes.contains_key(parent)
+                {
+                    made = parent;
+                }
+                self.targets.push(made.to_string());
+                self.unkeyed.push(made.to_string());
+                let mode = m.mode.unwrap_or(0o600);
+                let owned = format!("{target}\t{mode}\t{}\t{}", m.uid, m.gid);
+                self.forward.push((owned, pipe.clone()));
+            }
             "tmpfs" | "cache" | "bind" => {
                 if m.target.is_empty() {
                     return Err(format!("--mount type={}: needs a target", m.kind));

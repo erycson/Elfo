@@ -41,6 +41,7 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 | `--label` | 添加标签 |
 | `--platform` | 仅接受 `linux/amd64` 的变体；其他会报错 |
 | `--secret` | `id=`、`src=` 或 `source=`、`env=` |
+| `--ssh id[=pipe]` | `RUN --mount=type=ssh` 使用的 SSH agent：它的命名管道；不指定时使用 `SSH_AUTH_SOCK` 或 Windows 的 OpenSSH agent。密钥文件需用 `ssh-add` 加入 agent（`docker build` 也接受密钥文件） |
 | `--build-context name=path` | 额外的具名上下文 |
 | `--iidfile` | 把镜像 ID 写入文件 |
 | `--no-cache`、`--no-cache-filter 阶段` | 重新执行所有 `RUN`，或指定阶段的 `RUN` |
@@ -48,7 +49,7 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 | `--network`、`--add-host`、`--shm-size`、`--ulimit` | 作用于每个 `RUN`；`RUN --network=none` 也一样 |
 | `--pull`、`-q`、`--push`、`--progress` | 与 Docker 相同 |
 
-以下选项会被接受并给出警告，但被忽略：`--ssh`、`--provenance`、`--sbom`、`--attest` 和 `--call`。内存和 CPU 选项（`-m`、`--cpu-*`、`--cpuset-*`）会像 BuildKit 一样被静默忽略，`--cgroup-parent`、`--isolation`、`--security-opt`、`--squash`、`--compress` 和 `--builder` 也是如此。
+以下选项会被接受并给出警告，但被忽略：`--provenance`、`--sbom`、`--attest` 和 `--call`。内存和 CPU 选项（`-m`、`--cpu-*`、`--cpuset-*`）会像 BuildKit 一样被静默忽略，`--cgroup-parent`、`--isolation`、`--security-opt`、`--squash`、`--compress` 和 `--builder` 也是如此。
 
 ### 构建缓存
 
@@ -63,7 +64,7 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 `RUN` 会针对当前阶段执行 `elfo run <image>`，并带有 `ELFO_SANDBOX=0`，因为构建以 root 身份进行。
 
 !!! note "分层"
-    与 Docker 一样，每条修改文件系统的指令生成一层。只构建目标所需的阶段。`RUN --mount` 支持 `bind`、`cache`（在构建之间保留，支持 `sharing`）、`secret`（还支持 `env=`、`required`、`mode`、`uid`、`gid`）和 `tmpfs` 类型。
+    与 Docker 一样，每条修改文件系统的指令生成一层。只构建目标所需的阶段。`RUN --mount` 支持 `bind`、`cache`（在构建之间保留，支持 `sharing`）、`secret`（还支持 `env=`、`required`、`mode`、`uid`、`gid`）、`ssh`（还支持 `required`、`mode`、`uid`、`gid`）和 `tmpfs`。
 
 ### .dockerignore
 

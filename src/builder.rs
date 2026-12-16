@@ -67,7 +67,7 @@ const SWITCHES: &[&str] = &[
 
 /// Options that are accepted and have nothing to act on here; named in a warning. The memory
 /// and CPU ones are not among them: BuildKit ignores those too, and so does Elfo, silently.
-const IGNORED: &[&str] = &["--ssh", "--provenance", "--sbom", "--attest", "--call"];
+const IGNORED: &[&str] = &["--provenance", "--sbom", "--attest", "--call"];
 
 #[derive(Default)]
 struct Options {
@@ -78,6 +78,8 @@ struct Options {
     args: Vec<(String, String)>,
     labels: Vec<(String, String)>,
     secrets: Vec<(String, PathBuf)>,
+    /// `--ssh id[=socket]`.
+    ssh: Vec<(String, String)>,
     iidfile: Option<String>,
     pull: bool,
     quiet: bool,
@@ -89,6 +91,29 @@ struct Options {
     cache_from: Vec<PathBuf>,
     cache_to: Vec<PathBuf>,
     run_flags: Vec<String>,
+}
+
+/// The named pipe of the agent `--ssh id[=from]` means: the given one, else `SSH_AUTH_SOCK`, else
+/// that of the OpenSSH agent of Windows.
+fn agent_pipe(id: &str, from: &str) -> Result<String, String> {
+    let from = match from {
+        "" => std::env::var("SSH_AUTH_SOCK")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".to_string()),
+        given => given.to_string(),
+    };
+    let pipe = from.replace('/', "\\");
+    if !pipe.starts_with(r"\\.\pipe\") {
+        return Err(format!(
+            "--ssh {id}={from}: only an agent's named pipe can be forwarded; add a key file to the \
+             agent with ssh-add"
+        ));
+    }
+    if std::fs::metadata(&pipe).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Err(format!("--ssh {id}: no SSH agent listens at {pipe}"));
+    }
+    Ok(pipe)
 }
 
 /// The folder of a `type=local` cache option. The other kinds live in a registry or in the image
@@ -181,6 +206,10 @@ fn parse(a: &[String]) -> Result<Options, String> {
                     }
                     o.secrets.push((id, PathBuf::from(src)));
                 }
+                "--ssh" => {
+                    let (id, from) = v.split_once('=').unwrap_or((&v, ""));
+                    o.ssh.push((id.to_string(), from.to_string()));
+                }
                 "--iidfile" => o.iidfile = Some(v),
                 "--network" => match v.as_str() {
                     "default" | "host" => {}
@@ -237,7 +266,7 @@ fn parse(a: &[String]) -> Result<Options, String> {
     }
     if !warned.is_empty() && !o.quiet {
         eprintln!(
-            "[loader] warning: {} accepted and ignored: Elfo makes no attestations, forwards no SSH agent and has no linter",
+            "[loader] warning: {} accepted and ignored: Elfo makes no attestations, has no linter",
             warned.join(", ")
         );
     }
@@ -572,6 +601,10 @@ fn run(a: &[String]) -> Result<(), String> {
                 secrets.push((id.clone(), src.clone()));
             }
         }
+        let mut ssh = Vec::new();
+        for (id, from) in &o.ssh {
+            ssh.push((id.clone(), agent_pipe(id, from)?));
+        }
         // `<Dockerfile>.dockerignore` beside the Dockerfile replaces the context's rules.
         let file = o
             .file
@@ -603,6 +636,7 @@ fn run(a: &[String]) -> Result<(), String> {
                 labels: o.labels.clone(),
                 pull: o.pull,
                 secrets,
+                ssh,
                 contexts: o.contexts.clone(),
                 ignore,
                 cache: &cache,

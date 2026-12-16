@@ -58,7 +58,7 @@ La mayoría de las claves de la especificación de Compose se comportan como en 
 | --- | --- |
 | Un `logging.driver` remoto (`syslog`, `fluentd`, ...) | Se usa `json-file` en su lugar |
 | `driver_opts` de volumen distintos de `o: bind` con un `device` | Solo existe el controlador local |
-| `build.ssh`, `build.provenance`, `build.sbom` | Sin reenvío de agente SSH ni atestaciones |
+| `build.provenance`, `build.sbom` | Sin atestaciones |
 
 Otras reglas:
 

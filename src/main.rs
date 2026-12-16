@@ -22,6 +22,7 @@ mod elf_image;
 mod engine;
 mod exec;
 mod files;
+mod forward;
 mod fsemu;
 mod futex;
 mod gpu;
@@ -542,6 +543,12 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
         }
         // SAFETY: the server thread only reads the environment saved at start.
         unsafe { env::set_var(api::VAR_SOCKET, &socket) };
+    }
+    if !matches!(mode, sandbox::Mode::AppContainer)
+        && let Err(e) = forward::serve()
+    {
+        eprintln!("[loader] {e}");
+        exit(1);
     }
     match mode {
         sandbox::Mode::AppContainer => match sandbox::run_appcontainer(&e, compose.as_ref()) {

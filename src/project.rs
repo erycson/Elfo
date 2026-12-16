@@ -940,6 +940,14 @@ fn build_args_of(
     if b.pull {
         a.push("--pull".into());
     }
+    for (id, from) in &b.ssh {
+        a.push("--ssh".into());
+        a.push(if from.is_empty() {
+            id.clone()
+        } else {
+            format!("{id}={from}")
+        });
+    }
     for (id, file) in &b.secrets {
         a.push("--secret".into());
         a.push(if file.is_empty() {
