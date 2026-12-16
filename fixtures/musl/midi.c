@@ -122,6 +122,20 @@ int main(void) {
     while (n < 3 && poll(&p, 1, 5000) == 1)
         n += read(raw, back + n, 3 - n);
     printf("back %d %d\n", n, !memcmp(note, back, 3));
+    // The bytes of both ways, with what an open device tells.
+    char proc[512] = {0};
+    FILE *f = fopen("/proc/asound/card0/midi0", "r");
+    if (f) {
+        fread(proc, 1, sizeof proc - 1, f);
+        fclose(f);
+    }
+    char pid[32];
+    snprintf(pid, sizeof pid, "Owner PID    : %d\n", getpid());
+    printf("owner %d\n", strstr(proc, pid) != NULL);
+    for (char *at = proc; (at = strstr(at, "Owner PID    : "));) {
+        for (at += 15; *at >= '0' && *at <= '9'; at++) *at = '#';
+    }
+    fputs(proc, stdout);
     close(raw);
     puts("done");
     return 0;

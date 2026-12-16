@@ -43,7 +43,11 @@ fn run(name: &str, env: &[(&str, &std::path::Path)]) -> Option<(PathBuf, String,
     let compose = tmp.join("run.yml");
     std::fs::write(
         &compose,
-        "services:\n  app:\n    image: app.tar\n    devices: [/dev/snd]\n",
+        // Privileged shows /proc/asound, which Docker hides.
+        format!(
+            "services:\n  app:\n    image: app.tar\n    devices: [/dev/snd]\n    privileged: {}\n",
+            name == "midi"
+        ),
     )
     .unwrap();
     let env = env.iter().map(|(k, v)| (*k, tmp.join(v)));
@@ -108,7 +112,10 @@ fn midi_through_the_sequencer_and_the_raw_device() {
     assert_eq!(
         text,
         "node 116:1 660\nclients 1 0\nsubscribed 0 1\nlisted 15\nwrote 2\ngot 2 6 7 60\n\
-         queue 1 1\nclosed 1\nraw Fake MIDI 1\nbusy 1\nback 3 1\ndone\n",
+         queue 1 1\nclosed 1\nraw Fake MIDI 1\nbusy 1\nback 3 1\nowner 1\nElfo Windows Audio\n\nOutput 0\n  Tx bytes     : 3\n\
+         \x20 Owner PID    : #\n  Mode         : native\n  Buffer size  : 4096\n  Avail        : 4096\n\
+         Input 0\n  Rx bytes     : 3\n  Owner PID    : #\n  Buffer size  : 4096\n  Avail        : 0\n\
+         \x20 Overruns     : 0\ndone\n",
         "{all}"
     );
     let _ = std::fs::remove_dir_all(&tmp);

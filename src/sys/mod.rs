@@ -18,7 +18,7 @@ mod proc;
 pub const KERNEL_RELEASE: &str = "6.1.0-elfo";
 mod random;
 pub(crate) mod wait;
-pub use proc::clock;
+pub use proc::{clock, getpid};
 pub(crate) mod network;
 
 use crate::trace;

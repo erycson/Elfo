@@ -183,8 +183,14 @@ impl Queue {
     }
 }
 
+/// The buffer of a raw stream, the default of the kernel (one page).
+const BUFFER: usize = 4096;
+
+/// A raw MIDI device a process has open.
 struct Raw {
     owner: u32,
+    /// The process that opened it, as its container numbers it.
+    pid: u32,
     port: usize,
     input: bool,
     output: bool,
@@ -199,6 +205,8 @@ struct Sequencer {
     raw: BTreeMap<u32, Raw>,
     inputs: BTreeMap<usize, (ports::Input, Decoder)>,
     outputs: BTreeMap<usize, ports::Output>,
+    /// Bytes that went through each output and input substream since the card appeared.
+    bytes: [BTreeMap<usize, u64>; 2],
     arriving: Sender<Message>,
     next_raw: u32,
     next_event: u64,
@@ -275,6 +283,7 @@ impl Sequencer {
             raw: BTreeMap::new(),
             inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
+            bytes: Default::default(),
             arriving,
             next_raw: RAW,
             next_event: 0,
@@ -326,6 +335,7 @@ impl Sequencer {
         let Some((input, decoder)) = self.inputs.get_mut(&n) else {
             return;
         };
+        *self.bytes[1].entry(n).or_default() += bytes.len() as u64;
         if let Some(header) = filled {
             input.again(header);
         }
@@ -423,6 +433,7 @@ impl Sequencer {
             }
             CARD => {
                 let bytes = e.midi();
+                *self.bytes[0].entry(port.into()).or_default() += bytes.len() as u64;
                 self.output(port.into(), &bytes);
             }
             _ => {
@@ -1121,7 +1132,7 @@ impl Sequencer {
 
     /// Opens the raw device: `directions` 1 to write and 2 to read, on the preferred
     /// subdevice or any free one.
-    fn open_raw(&mut self, owner: u32, directions: u32, preferred: u32) -> i64 {
+    fn open_raw(&mut self, owner: u32, directions: u32, preferred: u32, pid: u32) -> i64 {
         let (output, input) = (directions & 1 != 0, directions & 2 != 0);
         let fits = |n: usize, s: &Sequencer| {
             let d = &s.devices[n];
@@ -1153,6 +1164,7 @@ impl Sequencer {
             self.next_raw,
             Raw {
                 owner,
+                pid,
                 port,
                 input,
                 output,
@@ -1188,7 +1200,7 @@ impl Sequencer {
                     return -EINVAL;
                 }
                 let input = word(a, 0) == 1;
-                let avail = if input { raw.fifo.len() } else { 4096 };
+                let avail = if input { raw.fifo.len() } else { BUFFER };
                 a[8..].fill(0);
                 put(a, 24, avail as u32);
             }
@@ -1283,12 +1295,31 @@ impl Sequencer {
     }
 
     /// `/proc/asound/card0/midi0`.
+    /// `/proc/asound/card0/midi0`, as `snd_rawmidi_proc_info_read` writes it.
     fn proc_midi(&self) -> String {
-        let mut out = format!("{CARD_NAME}\n");
-        for (title, input) in [("Output", false), ("Input", true)] {
+        let mut out = format!("{CARD_NAME}\n\n");
+        for (title, count, input) in [("Output", "Tx", false), ("Input", "Rx", true)] {
             for (n, d) in self.devices.iter().enumerate() {
-                if if input { d.input } else { d.output }.is_some() {
-                    out += &format!("\n{title} {n}\n  Tx bytes     : 0\n");
+                if if input { d.input } else { d.output }.is_none() {
+                    continue;
+                }
+                let bytes = self.bytes[usize::from(input)].get(&n).unwrap_or(&0);
+                out += &format!("{title} {n}\n  {count} bytes     : {bytes}\n");
+                let open = self
+                    .raw
+                    .values()
+                    .find(|r| r.port == n && if input { r.input } else { r.output });
+                let Some(raw) = open else {
+                    continue;
+                };
+                out += &format!("  Owner PID    : {}\n", raw.pid);
+                if input {
+                    let avail = raw.fifo.len();
+                    out += &format!("  Buffer size  : {BUFFER}\n  Avail        : {avail}\n");
+                    out += "  Overruns     : 0\n";
+                } else {
+                    out += &format!("  Mode         : native\n  Buffer size  : {BUFFER}\n");
+                    out += &format!("  Avail        : {BUFFER}\n");
                 }
             }
         }
@@ -1304,7 +1335,7 @@ impl Sequencer {
         let rest = body.get(4..).unwrap_or_default();
         match op {
             OPEN_SEQ => self.open(owner, id),
-            OPEN_RAW => self.open_raw(owner, id, word(rest, 0)),
+            OPEN_RAW => self.open_raw(owner, id, word(rest, 0), word(rest, 4)),
             CLOSE => {
                 self.close(id);
                 0
@@ -1322,6 +1353,7 @@ impl Sequencer {
                 let Some(port) = self.raw.get(&id).filter(|r| r.output).map(|r| r.port) else {
                     return -EBADF;
                 };
+                *self.bytes[0].entry(port).or_default() += rest.len() as u64;
                 // A device of Windows takes whole messages.
                 let mut decoder = Decoder::default();
                 let messages = decoder.push(rest);

@@ -106,7 +106,8 @@ impl Midi {
         sweep();
         loop {
             let preferred = PREFERRED.load(Ordering::Acquire);
-            let (id, _) = ask(OPEN_RAW, directions, &[preferred], &[]);
+            let pid = crate::sys::getpid() as u32;
+            let (id, _) = ask(OPEN_RAW, directions, &[preferred, pid], &[]);
             if let Ok(id) = u32::try_from(id) {
                 return Ok(Midi::new(true, id));
             }
