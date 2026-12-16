@@ -123,7 +123,8 @@ sound, game controllers, the graphics card and a much larger GUI.
 The compatibility page of the documentation has the full list. The largest items: Vulkan and
 OpenGL get no card in a program executed after `fork` when the parent had used it, and CUDA in
 images without glibc or on hosts without WSL has the same limit; `macvlan` and `ipvlan` cannot
-reach the physical network without administrator rights.
+reach the physical network without administrator rights (Docker
+Desktop for Windows does not support `macvlan` either).
 
 ## [0.1.2] - 2026-12-15
 

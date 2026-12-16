@@ -27,8 +27,8 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 
 ## Aún diferente
 
-- Las redes `macvlan` e `ipvlan` no alcanzan la red física: una MAC separada o una dirección nueva en la tarjeta requiere un controlador o derechos de administrador.
-- Los programas de Windows no alcanzan un puerto SCTP.
+- Las redes `macvlan` e `ipvlan` no alcanzan la red física: una MAC separada o una dirección nueva en la tarjeta requiere un controlador o derechos de administrador. Docker Desktop para Windows tampoco admite `macvlan`.
+- Los programas de Windows no alcanzan un puerto SCTP: Windows no tiene SCTP.
 - NFS con Kerberos: las credenciales son los archivos en `ELFO_HOME` (`krb5.keytab` y `krb5cc_<uid>`); no hay `rpc.gssd`, así que no se consulta ningún keyring del kernel ni colección en directorio del host, y no se hablan PKINIT ni FAST.
 - Un archivo de un volumen NFS o un dispositivo de sonido pasado a otro contenedor por `SCM_RIGHTS` lo atiende el contenedor que lo envió: cuando este termina, las operaciones sobre él fallan con `EIO`. Un descriptor de mezclador o de MIDI recibido necesita el dispositivo de sonido en el contenedor que lo recibe.
 - [Hooks de CDI](08-containers.md#hooks-de-cdi): un hook Linux se ejecuta dentro del contenedor y no en el host, uno de Windows trabaja sobre una copia del rootfs y `poststop` también ve una copia.
