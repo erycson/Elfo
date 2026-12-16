@@ -65,7 +65,8 @@ sound, game controllers, the graphics card and a much larger GUI.
 ### Still different from Docker
 
 The compatibility page of the documentation has the full list. The largest items: the build
-cache cannot be exchanged with BuildKit's; `macvlan` and `ipvlan` cannot reach the physical
+cache cannot be exchanged with BuildKit's; Vulkan and OpenGL get no card in a program executed
+after `fork` when the parent had used it; `macvlan` and `ipvlan` cannot reach the physical
 network without administrator rights; NFS `sec=krb5` is not supported; a program that fills new
 memory with zeros can slip past the memory limit.
 

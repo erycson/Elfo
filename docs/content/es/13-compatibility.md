@@ -34,3 +34,4 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 - Un archivo del sistema de archivos en memoria privado de un contenedor (`tmpfs`, `/dev/shm`) no puede pasarse a otro contenedor por `SCM_RIGHTS`.
 - Una especificación CDI con `hooks` se rechaza: son programas Linux del host.
 - Los programas CUDA construidos sobre `libcudart`, incluido PyTorch, necesitan una imagen glibc y un host con WSL.
+- Vulkan y OpenGL no llegan a la tarjeta en un programa ejecutado después de un `fork` cuando el proceso padre ya la había usado (OpenGL se ejecuta en la CPU): el controlador de Windows no sobrevive a la copia. Lo mismo ocurre con CUDA en imágenes sin glibc o en hosts sin WSL.
