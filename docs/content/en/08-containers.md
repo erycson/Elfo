@@ -88,11 +88,11 @@ Elfo has no kernel, so each option below is simulated inside the loader and beha
 | `--ip`, `--ip6`, `--link-local-ip`, `--mac-address` (`ipv4_address`, `ipv6_address`, `link_local_ips`, `mac_address`) | A fixed address on a user-defined network (on the default network `run` fails with `user specified IP address is supported on user defined networks only`). Other containers of the network reach it, the container sees `eth0` (`/proc/net`, `/sys/class/net/eth0`) with that IP and MAC, and `inspect` shows them. Without `--mac-address` the MAC is `02:42:` plus the IP. |
 | `--isolation` (`isolation`) | `default`: less privileged AppContainer (LPAC). `compat`: ordinary AppContainer (see [Isolation](isolation.md)). Docker's Windows values are refused, as Docker on Linux does. |
 | `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime` | Validated with Docker's messages (`invalid IPC mode`, `invalid PID mode`, `unknown or invalid runtime name`, ...) and shown by `inspect`. `--uts host` uses the Windows host name. `pid: host` and `container:x` share the process namespace between containers, and the `ipc` modes `shareable`, `host` and `container:x` share SysV IPC, POSIX queues and `/dev/shm`. |
-| `--device`, `--device-cgroup-rule` | Devices the guest has (`/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`) are accepted. A Windows file or folder is mounted at the container path. Any other device fails with `error gathering device information while adding custom device`. Rules are checked against Docker's format. |
+| `--device`, `--device-cgroup-rule` | Devices the guest has (`/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`) are accepted. `/dev/snd` gives the container the sound of Windows, microphone included (see [Sound](#sound)). A Windows file or folder is mounted at the container path. Any other device fails with `error gathering device information while adding custom device`. Rules are checked against Docker's format. |
 | `--gpus`, `--storage-opt` | Fail with the error Docker gives on a host without that support (`could not select device driver ... with capabilities: [[gpu]]`, `--storage-opt is supported only for overlay over xfs with 'pquota' mount option`). |
 | `--annotation`, `--volume-driver`, `--platform` | Annotations are stored and shown by `inspect`. Only the `local` volume driver exists. The platform must be `linux/amd64`. |
 | `--sig-proxy` | With `start -a` and `attach`, Ctrl+C is sent to the container as `SIGINT` and the command keeps waiting. With `--sig-proxy=false` the command detaches and exits with 130, leaving the container running. |
-| `use_api_socket` | Warns: Elfo has no Docker API socket to hand over. |
+| `use_api_socket` | Gives the container the Docker API socket (see [Docker API](#docker-api)). |
 
 ## Graphical programs
 
@@ -107,7 +107,7 @@ elfo run --gui my-image my-program
 - The compositor runs inside the sandbox; only the finished pixels reach the process that owns the windows, through shared memory. It needs the sandbox (`ELFO_SANDBOX=0` shows no windows).
 - Protocols: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (pointer and keyboard), `wl_output`, `wl_data_device_manager` (clipboard), `xdg_wm_base`, `xdg-decoration`.
 - X11: the core protocol (windows, drawing, pixmaps, events, selections), the XKEYBOARD, XInput2 (with smooth scrolling), MIT-SHM, RENDER and BIG-REQUESTS extensions, and the duties of a window manager, so no other one is needed (an image may run its own, see below). Core fonts are drawn with the Consolas of Windows. X programs have the clipboard of Windows too.
-- Not supported: the X extensions RandR, XFIXES, SHAPE and GLX, GPU rendering (drawing is done in software, in shared memory), sound, drag and drop, and images in the clipboard.
+- Not supported: the X extensions RandR, XFIXES, SHAPE and GLX, GPU rendering (drawing is done in software, in shared memory), drag and drop, and images in the clipboard.
 - Tested with the `foot` terminal, `xterm`, `xclock` and `xeyes` of Alpine and with Elfo's own test programs (`fixtures/musl/wayland.c` and `x11.c`), and with GTK 3, GTK 4, Qt 5 (`keepassxc`, over X11) and Qt 6 (`qterminal`) programs, over Wayland and over X11. There is no SHAPE extension, so windows are rectangles (`xeyes` shows a white background).
 
 ### Whole desktops
@@ -135,6 +135,27 @@ elfo run --gui my-desktop
 - `ENV XDG_SESSION_TYPE=x11` tells Elfo the image is a desktop: toolkits are pointed at X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`) and no `WAYLAND_DISPLAY` is set, so no program opens a window outside the desktop.
 - Keys such as Alt+F4 go to the desktop. Switch away with Alt+Tab or the Windows taskbar; closing the "Elfo" window from the taskbar ends the session.
 - The screen keeps the size it started with, since there is no RandR extension. There is no system D-Bus, so features that need it, such as power management, are absent.
+
+## Sound
+
+Linux programs are heard through Windows. Elfo has its own PulseAudio server inside the container, so there is nothing to install on the host, and `PULSE_SERVER` is already set.
+
+| How the container is run | Playback | Microphone |
+|---|---|---|
+| `run --gui` | Yes | No |
+| `run --device /dev/snd` | Yes | Yes |
+| `-v /run/user/1000/pulse:/run/user/1000/pulse` (or the socket itself), as on a Linux host | Yes | Yes |
+| Otherwise | No | No |
+
+```powershell
+elfo run --device /dev/snd my-image paplay /sounds/bell.wav
+```
+
+- Each stream of a program is one stream of the default Windows device, so it follows the Windows volume mixer and a change of the default device. `pactl` lists and changes the streams, volumes and mutes.
+- Sample formats from 8 bits to 32-bit float, A-law and μ-law, any rate, and up to 32 channels; Windows resamples and remixes.
+- The image needs a PulseAudio client: `libpulse`, which most programs with sound already use. A program that only speaks ALSA needs the ALSA plugin of PulseAudio (`alsa-plugins-pulse` on Alpine, `libasound2-plugins` on Debian); there are no `/dev/snd` device files.
+- The server runs inside the sandbox and only numbers and samples leave it. Sound needs the sandbox. A container that was not given the microphone is refused it, and one without `--gui` is refused windows and the clipboard.
+- Not supported: modules, the sample cache, monitors of the output and shared memory between client and server.
 
 ## Compose global options
 

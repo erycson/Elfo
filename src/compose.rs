@@ -151,6 +151,10 @@ pub struct Manifest {
     pub tty: bool,
     /// `x-elfo-gui` (`--gui`): graphical programs open windows on the Windows desktop.
     pub gui: bool,
+    /// The sound devices of the host were asked for (`/dev/snd`): the microphone too.
+    pub sound: bool,
+    /// Where the guest finds a PulseAudio socket of the host that was mounted.
+    pub sound_sockets: Vec<String>,
     pub build: Option<Build>,
     pub profiles: Vec<String>,
     /// `scale` or `deploy.replicas` (None: one).
@@ -228,6 +232,16 @@ pub enum Network {
 }
 
 impl Manifest {
+    /// What the container may do with the sound of Windows: nothing without `--gui` or a
+    /// sound device.
+    pub fn audio_access(&self) -> Option<crate::audio::Access> {
+        if self.sound || !self.sound_sockets.is_empty() {
+            Some(crate::audio::Access::Record)
+        } else {
+            self.gui.then_some(crate::audio::Access::Play)
+        }
+    }
+
     /// What to run: `entrypoint` followed by the given arguments, or by `command` if there are none.
     pub fn argv(&self, extra: &[String]) -> Vec<String> {
         let mut v = self.entrypoint.clone();
@@ -909,6 +923,29 @@ fn is_api_socket(source: &str) -> bool {
     )
 }
 
+/// A volume that shares the PulseAudio socket of a Linux host, or its folder: where the guest
+/// finds the socket. Elfo serves the sound itself.
+fn pulse_socket(source: &str, guest: &str) -> Option<String> {
+    let runtime = ["/run/", "/var/run/", "/tmp/"];
+    // `/pulse/native` alone is `$XDG_RUNTIME_DIR/pulse/native` with the variable not set.
+    if !runtime.iter().any(|p| source.starts_with(p)) && !source.starts_with("/pulse") {
+        return None;
+    }
+    let source = source.trim_end_matches('/');
+    if source.ends_with("/pulse") {
+        return Some(format!("{}/native", guest.trim_end_matches('/')));
+    }
+    [
+        "/pulse/native",
+        "/pulseaudio.socket",
+        "/pulse-socket",
+        "/pulse.socket",
+    ]
+    .iter()
+    .any(|end| source.ends_with(end))
+    .then(|| guest.to_string())
+}
+
 /// A device of `devices`/`--device`: `host[:container[:rwm]]`. A host device that guests know is
 /// already in /dev; a Windows file or folder is mounted at the container path; anything else is
 /// the daemon's error.
@@ -945,6 +982,10 @@ fn device_of(spec: &str, r: &mut Manifest) -> Result<(), String> {
         && !m.chars().all(|c| "rwm".contains(c))
     {
         return Err(format!("invalid device mode: {m}"));
+    }
+    if host == "/dev/snd" || host.starts_with("/dev/snd/") {
+        r.sound = true;
+        return Ok(());
     }
     if let Some(name) = host.strip_prefix("/dev/") {
         return if KNOWN.contains(&name) {
@@ -1898,6 +1939,17 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                 if let Some(i) = r.volumes.iter().position(|d| is_api_socket(&d.host)) {
                     r.api_socket = Some(r.volumes.remove(i).guest);
                 }
+                // Nor are the sound devices of the host and its PulseAudio socket.
+                r.volumes.retain(|d| {
+                    if d.host.trim_end_matches('/') == "/dev/snd" {
+                        r.sound = true;
+                    } else if let Some(socket) = pulse_socket(&d.host, &d.guest) {
+                        r.sound_sockets.push(socket);
+                    } else {
+                        return true;
+                    }
+                    false
+                });
             }
             "tmpfs" => tmpfs_of(v, &mut r)?,
             "cpus" | "cpu_shares" | "cpu_period" | "cpu_quota" | "cpuset" | "cpu_count"
@@ -2430,6 +2482,33 @@ fn check_cycles(services: &[Service]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_is_given_by_the_screen_or_by_its_devices() {
+        use crate::audio::Access::{Play, Record};
+        let of = |keys: &str| {
+            let m = parse(&format!("services:\n  a:\n    image: x\n{keys}")).unwrap();
+            (m.audio_access(), m.sound_sockets, m.volumes.len())
+        };
+        assert_eq!(of(""), (None, vec![], 0));
+        assert_eq!(of("    x-elfo-gui: true\n"), (Some(Play), vec![], 0));
+        assert_eq!(of("    devices: [/dev/snd]\n"), (Some(Record), vec![], 0));
+        assert_eq!(
+            of("    volumes: [\"/dev/snd:/dev/snd\"]\n"),
+            (Some(Record), vec![], 0)
+        );
+        for (volume, socket) in [
+            ("/run/user/1000/pulse:/run/pulse", "/run/pulse/native"),
+            ("/run/user/1000/pulse/native:/tmp/sound", "/tmp/sound"),
+            (
+                "/tmp/pulseaudio.socket:/tmp/pulseaudio.socket",
+                "/tmp/pulseaudio.socket",
+            ),
+        ] {
+            let got = of(&format!("    volumes: [\"{volume}\"]\n"));
+            assert_eq!(got, (Some(Record), vec![socket.to_string()], 0), "{volume}");
+        }
+    }
 
     #[test]
     fn full_service() {

@@ -273,6 +273,17 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     if !hostname.is_empty() && !env.iter().any(|(k, _)| k == "HOSTNAME") {
         env.push(("HOSTNAME".into(), hostname));
     }
+    if let Some(access) = m.audio_access() {
+        let record = access == crate::audio::Access::Record;
+        crate::limits::put("audio", if record { "record" } else { "play" });
+        crate::limits::put("audio_sockets", &m.sound_sockets.join(";"));
+        if !env.iter().any(|(k, _)| k == "PULSE_SERVER") {
+            env.push((
+                "PULSE_SERVER".into(),
+                format!("unix:{}", crate::audio::SOCKET),
+            ));
+        }
+    }
     if m.gui {
         crate::limits::put("gui", "1");
         // An image that says its session is X11, as desktop ones do, gets no Wayland: the
@@ -357,6 +368,7 @@ fn part_final(program: Program) -> Result<Infallible, String> {
     if crate::limits::get("gui").is_some() {
         crate::gui::start();
     }
+    crate::audio::start_from_limits();
     let (entry, sp) = install(program, Vec::new())?;
     crate::status::mark_up();
     crate::health::start();

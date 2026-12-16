@@ -88,11 +88,11 @@ O Elfo não tem kernel, então cada opção abaixo é simulada dentro do loader 
 | `--ip`, `--ip6`, `--link-local-ip`, `--mac-address` (`ipv4_address`, `ipv6_address`, `link_local_ips`, `mac_address`) | Endereço fixo em uma rede definida pelo usuário (na rede padrão o `run` falha com `user specified IP address is supported on user defined networks only`). Os outros contêineres da rede o alcançam, o contêiner vê `eth0` (`/proc/net`, `/sys/class/net/eth0`) com esse IP e MAC, e o `inspect` os mostra. Sem `--mac-address`, o MAC é `02:42:` mais o IP. |
 | `--isolation` (`isolation`) | `default`: AppContainer menos privilegiado (LPAC). `compat`: AppContainer comum (veja [Isolamento](isolation.md)). Os valores do Docker no Windows são recusados, como no Docker em Linux. |
 | `--ipc`, `--pid`, `--uts`, `--userns`, `--cgroupns`, `--cgroup-parent`, `--runtime` | Validadas com as mensagens do Docker (`invalid IPC mode`, `invalid PID mode`, `unknown or invalid runtime name`, ...) e mostradas pelo `inspect`. `--uts host` usa o nome da máquina Windows. `pid: host` e `container:x` compartilham o namespace de processos entre contêineres, e os modos de `ipc` `shareable`, `host` e `container:x` compartilham IPC SysV, filas POSIX e `/dev/shm`. |
-| `--device`, `--device-cgroup-rule` | Dispositivos que o convidado tem (`/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`) são aceitos. Um arquivo ou pasta do Windows é montado no caminho do contêiner. Qualquer outro dispositivo falha com `error gathering device information while adding custom device`. As regras são conferidas no formato do Docker. |
+| `--device`, `--device-cgroup-rule` | Dispositivos que o convidado tem (`/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`, `ptmx`) são aceitos. `/dev/snd` dá ao contêiner o som do Windows, com o microfone (veja [Som](#som)). Um arquivo ou pasta do Windows é montado no caminho do contêiner. Qualquer outro dispositivo falha com `error gathering device information while adding custom device`. As regras são conferidas no formato do Docker. |
 | `--gpus`, `--storage-opt` | Falham com o erro que o Docker dá em uma máquina sem esse suporte (`could not select device driver ... with capabilities: [[gpu]]`, `--storage-opt is supported only for overlay over xfs with 'pquota' mount option`). |
 | `--annotation`, `--volume-driver`, `--platform` | As anotações são guardadas e mostradas pelo `inspect`. Só existe o driver de volume `local`. A plataforma precisa ser `linux/amd64`. |
 | `--sig-proxy` | Com `start -a` e `attach`, o Ctrl+C vai ao contêiner como `SIGINT` e o comando continua esperando. Com `--sig-proxy=false` o comando se desanexa e sai com 130, deixando o contêiner rodando. |
-| `use_api_socket` | Avisa: o Elfo não tem um socket da API do Docker para entregar. |
+| `use_api_socket` | Entrega ao contêiner o socket da API do Docker (veja [API do Docker](#api-do-docker)). |
 
 ## Programas gráficos
 
@@ -107,7 +107,7 @@ elfo run --gui minha-imagem meu-programa
 - O compositor roda dentro do sandbox; só os pixels prontos chegam ao processo dono das janelas, por memória compartilhada. Precisa do sandbox (com `ELFO_SANDBOX=0` não há janelas).
 - Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (ponteiro e teclado), `wl_output`, `wl_data_device_manager` (área de transferência), `xdg_wm_base`, `xdg-decoration`.
 - X11: o protocolo principal (janelas, desenho, pixmaps, eventos, seleções), as extensões XKEYBOARD, XInput2 (com rolagem suave), MIT-SHM, RENDER e BIG-REQUESTS e as tarefas de um gerenciador de janelas, então nenhum outro é necessário (uma imagem pode rodar o seu, veja abaixo). As fontes do núcleo X são desenhadas com a Consolas do Windows. Programas X também têm a área de transferência do Windows.
-- Não suportado: as extensões X RandR, XFIXES, SHAPE e GLX, renderização pela GPU (o desenho é feito em software, na memória compartilhada), som, arrastar e soltar e imagens na área de transferência.
+- Não suportado: as extensões X RandR, XFIXES, SHAPE e GLX, renderização pela GPU (o desenho é feito em software, na memória compartilhada), arrastar e soltar e imagens na área de transferência.
 - Testado com o terminal `foot`, o `xterm`, o `xclock` e o `xeyes` do Alpine e com os programas de teste do próprio Elfo (`fixtures/musl/wayland.c` e `x11.c`), e com programas GTK 3, GTK 4, Qt 5 (`keepassxc`, pelo X11) e Qt 6 (`qterminal`), no Wayland e no X11. Não há a extensão SHAPE, então as janelas são retangulares (o `xeyes` aparece com fundo branco).
 
 ### Áreas de trabalho completas
@@ -135,6 +135,27 @@ elfo run --gui meu-desktop
 - `ENV XDG_SESSION_TYPE=x11` avisa ao Elfo que a imagem é uma área de trabalho: os toolkits são apontados para o X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`) e `WAYLAND_DISPLAY` não é definido, para nenhum programa abrir janela fora da área de trabalho.
 - Teclas como Alt+F4 vão para a área de trabalho. Saia dela com Alt+Tab ou pela barra de tarefas do Windows; fechar a janela "Elfo" pela barra de tarefas encerra a sessão.
 - A tela mantém o tamanho com que começou, pois não há a extensão RandR. Não há D-Bus de sistema, então o que depende dele, como o gerenciamento de energia, não está presente.
+
+## Som
+
+Os programas Linux tocam pelo Windows. O Elfo tem o próprio servidor PulseAudio dentro do contêiner: não há nada para instalar no host, e `PULSE_SERVER` já vem definido.
+
+| Como o contêiner é executado | Reprodução | Microfone |
+|---|---|---|
+| `run --gui` | Sim | Não |
+| `run --device /dev/snd` | Sim | Sim |
+| `-v /run/user/1000/pulse:/run/user/1000/pulse` (ou o próprio socket), como num host Linux | Sim | Sim |
+| Nos demais casos | Não | Não |
+
+```powershell
+elfo run --device /dev/snd my-image paplay /sounds/bell.wav
+```
+
+- Cada fluxo de um programa é um fluxo do dispositivo padrão do Windows: segue o misturador de volume do Windows e a troca do dispositivo padrão. O `pactl` lista e altera fluxos, volumes e mudo.
+- Formatos de amostra de 8 bits a float de 32 bits, A-law e μ-law, qualquer taxa e até 32 canais; o Windows reamostra e redistribui os canais.
+- A imagem precisa de um cliente PulseAudio: a `libpulse`, que a maioria dos programas com som já usa. Um programa que só fala ALSA precisa do plugin ALSA do PulseAudio (`alsa-plugins-pulse` no Alpine, `libasound2-plugins` no Debian); não há arquivos de dispositivo em `/dev/snd`.
+- O servidor roda dentro do sandbox, e dele só saem números e amostras. O som precisa do sandbox. Um contêiner que não recebeu o microfone não consegue usá-lo, e um sem `--gui` não consegue abrir janelas nem usar a área de transferência.
+- Não suportado: módulos, cache de amostras, monitores da saída e memória compartilhada entre cliente e servidor.
 
 ## Opções globais do Compose
 

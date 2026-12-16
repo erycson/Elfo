@@ -214,6 +214,9 @@ pub fn run_appcontainer(
     }
 
     let broker = Broker::new(&roots, broker_ports(compose));
+    if let Some(c) = compose {
+        broker.allow(c.gui, c.audio_access());
+    }
 
     let hex = |h: HANDLE| format!("{:x}", h as usize);
     let h_req = req_w.as_raw_handle() as HANDLE;

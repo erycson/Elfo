@@ -2,6 +2,7 @@
 //! Arguments: rdi, rsi, rdx, r10, r8, r9. Return value in rax (negative = -errno).
 
 use crate::{exec, futex, mm, process, signals, threads, tree};
+pub use fs::chmod_at;
 pub use random::random;
 
 use crate::files::ops::AT_FDCWD;

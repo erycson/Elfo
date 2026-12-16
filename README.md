@@ -55,7 +55,7 @@ elfo build -t my-desktop .
 elfo run --rm --gui my-desktop
 ```
 
-GTK 3, GTK 4, Qt 5 and Qt 6 programs have been run this way. Drawing is done in software: there is no GPU or sound yet. Details in [Graphical programs](docs/content/en/08-containers.md#graphical-programs).
+GTK 3, GTK 4, Qt 5 and Qt 6 programs have been run this way. Drawing is done in software: there is no GPU yet. Details in [Graphical programs](docs/content/en/08-containers.md#graphical-programs).
 
 ## Quick start
 
@@ -95,6 +95,7 @@ elfo .\busybox echo hi
 - **Docker API:** `elfo api` lets the `docker` CLI, `docker compose` and SDKs use Elfo, and containers can get the socket.
 - **Isolation and limits:** a less privileged AppContainer (LPAC; `--isolation compat` for the ordinary one) and Job Objects, with memory, CPU and process limits; volumes opened directly through per-volume permissions.
 - **Graphical programs:** `run --gui`, up to whole desktops (see above).
+- **Sound:** a built-in PulseAudio server plays through Windows with `--gui`; `--device /dev/snd` adds the microphone.
 
 ## How it works
 

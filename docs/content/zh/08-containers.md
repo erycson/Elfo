@@ -88,11 +88,11 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 | `--ip`、`--ip6`、`--link-local-ip`、`--mac-address`(`ipv4_address`、`ipv6_address`、`link_local_ips`、`mac_address`) | 在用户自定义网络上使用固定地址(在默认网络上 `run` 会报错 `user specified IP address is supported on user defined networks only`)。同一网络的其他容器可以访问它,容器能看到带有该 IP 和 MAC 的 `eth0`(`/proc/net`、`/sys/class/net/eth0`),`inspect` 也会显示。未指定 `--mac-address` 时,MAC 为 `02:42:` 加 IP。 |
 | `--isolation`（`isolation`） | `default`：低特权 AppContainer（LPAC）。`compat`：普通 AppContainer（见[隔离](isolation.md)）。Docker 在 Windows 上的取值会被拒绝，与 Linux 上的 Docker 一致。 |
 | `--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime` | 使用 Docker 的消息校验(`invalid IPC mode`、`invalid PID mode`、`unknown or invalid runtime name` 等),并由 `inspect` 显示。`--uts host` 使用 Windows 主机名。`pid: host` 和 `container:x` 在容器之间共享进程 namespace,`ipc` 模式 `shareable`、`host` 和 `container:x` 共享 SysV IPC、POSIX 队列和 `/dev/shm`。 |
-| `--device`、`--device-cgroup-rule` | 接受来宾已有的设备(`/dev/null`、`zero`、`full`、`random`、`urandom`、`tty`、`console`、`ptmx`)。Windows 文件或文件夹会挂载到容器路径。其他设备报错 `error gathering device information while adding custom device`。规则按 Docker 的格式检查。 |
+| `--device`、`--device-cgroup-rule` | 接受来宾已有的设备(`/dev/null`、`zero`、`full`、`random`、`urandom`、`tty`、`console`、`ptmx`)。`/dev/snd` 让容器使用 Windows 的声音，包括麦克风(见[声音](#声音))。Windows 文件或文件夹会挂载到容器路径。其他设备报错 `error gathering device information while adding custom device`。规则按 Docker 的格式检查。 |
 | `--gpus`、`--storage-opt` | 与 Docker 在不支持的主机上一样报错(`could not select device driver ... with capabilities: [[gpu]]`、`--storage-opt is supported only for overlay over xfs with 'pquota' mount option`)。 |
 | `--annotation`、`--volume-driver`、`--platform` | 注解会被保存并由 `inspect` 显示。只有 `local` 卷驱动。平台必须是 `linux/amd64`。 |
 | `--sig-proxy` | 使用 `start -a` 和 `attach` 时,Ctrl+C 会以 `SIGINT` 发送给容器,命令继续等待。使用 `--sig-proxy=false` 时,命令分离并以 130 退出,容器继续运行。 |
-| `use_api_socket` | 给出警告:Elfo 没有可交出的 Docker API socket。 |
+| `use_api_socket` | 把 Docker API socket 交给容器(见 [Docker API](#docker-api))。 |
 
 ## 图形程序
 
@@ -107,7 +107,7 @@ elfo run --gui my-image my-program
 - 合成器运行在沙箱内；只有绘制好的像素通过共享内存到达拥有窗口的进程。需要沙箱（`ELFO_SANDBOX=0` 时没有窗口）。
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
 - X11：核心协议（窗口、绘图、pixmap、事件、selection）、XKEYBOARD、XInput2（支持平滑滚动）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器（镜像也可以运行自己的窗口管理器，见下文）。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
-- 不支持：X 扩展 RandR、XFIXES、SHAPE 和 GLX，GPU 渲染（绘制由软件在共享内存中完成），声音，拖放，以及剪贴板中的图片。
+- 不支持：X 扩展 RandR、XFIXES、SHAPE 和 GLX，GPU 渲染（绘制由软件在共享内存中完成），拖放，以及剪贴板中的图片。
 - 已用 Alpine 的 `foot` 终端、`xterm`、`xclock`、`xeyes` 和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，并用 GTK 3、GTK 4、Qt 5（`keepassxc`，经 X11）和 Qt 6（`qterminal`）程序在 Wayland 和 X11 下测试。没有 SHAPE 扩展，因此窗口都是矩形（`xeyes` 显示为白色背景）。
 
 ### 完整的桌面环境
@@ -135,6 +135,27 @@ elfo run --gui my-desktop
 - `ENV XDG_SESSION_TYPE=x11` 告诉 Elfo 这个镜像是一个桌面：各 toolkit 会指向 X11（`GDK_BACKEND=x11`、`QT_QPA_PLATFORM=xcb`），且不设置 `WAYLAND_DISPLAY`，这样不会有程序在桌面之外打开窗口。
 - Alt+F4 等按键交给桌面处理。用 Alt+Tab 或 Windows 任务栏切换到别处；在任务栏中关闭 "Elfo" 窗口会结束会话。
 - 由于没有 RandR 扩展，屏幕保持启动时的大小。没有系统 D-Bus，因此依赖它的功能（例如电源管理）不可用。
+
+## 声音
+
+Linux 程序的声音通过 Windows 播放。Elfo 在容器内自带 PulseAudio 服务器：主机上无需安装任何东西，`PULSE_SERVER` 已经设置好。
+
+| 容器的运行方式 | 播放 | 麦克风 |
+|---|---|---|
+| `run --gui` | 是 | 否 |
+| `run --device /dev/snd` | 是 | 是 |
+| `-v /run/user/1000/pulse:/run/user/1000/pulse`（或直接挂载 socket），与 Linux 主机上一样 | 是 | 是 |
+| 其他情况 | 否 | 否 |
+
+```powershell
+elfo run --device /dev/snd my-image paplay /sounds/bell.wav
+```
+
+- 程序的每个音频流对应 Windows 默认设备上的一个流，因此受 Windows 音量合成器控制，并跟随默认设备的切换。`pactl` 可以列出和修改音频流、音量和静音。
+- 支持从 8 位到 32 位浮点、A-law 和 μ-law 的采样格式，任意采样率，最多 32 声道；重采样和声道混合由 Windows 完成。
+- 镜像需要 PulseAudio 客户端：`libpulse`，大多数带声音的程序本来就用它。只支持 ALSA 的程序需要 PulseAudio 的 ALSA 插件(Alpine 为 `alsa-plugins-pulse`，Debian 为 `libasound2-plugins`)；`/dev/snd` 下没有设备文件。
+- 服务器运行在沙箱内，从中传出的只有数字和采样。声音需要沙箱。未获得麦克风的容器无法使用麦克风，没有 `--gui` 的容器无法打开窗口或使用剪贴板。
+- 不支持：模块、采样缓存、输出的监视源，以及客户端与服务器之间的共享内存。
 
 ## Compose 全局选项
 
