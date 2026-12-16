@@ -321,10 +321,15 @@ pub fn scan() {
     let _b = common::mapped_bus().map(|_| common::bus_lock());
     // Asked once for each process of another container that holds something in the bus.
     let mut others = BTreeMap::<u32, bool>::new();
+    // Asked once for each heap, not for each file: an image has thousands.
+    let mut living = BTreeMap::<Option<u64>, Vec<u32>>::new();
     // The copy allows deleting during the loop.
     for no in listed() {
-        let mut alive = common::processes(no);
-        alive.push(self_pid());
+        let alive = living.entry(common::heap_base(no)).or_insert_with(|| {
+            let mut alive = common::processes(no);
+            alive.push(self_pid());
+            alive
+        });
         // SAFETY: node from the list.
         leave(&mut unsafe { &mut *(no as *mut Node) }.owners, |p| {
             // 0: a descriptor on its way via `SCM_RIGHTS`.
