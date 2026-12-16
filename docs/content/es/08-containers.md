@@ -175,7 +175,8 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 - Formatos de muestra de 8 bits a float de 32 bits, A-law y μ-law, cualquier frecuencia y hasta 32 canales; Windows remuestrea y reparte los canales.
 - La imagen necesita un cliente PulseAudio: `libpulse`, que la mayoría de los programas con sonido ya usan. Un programa que solo habla ALSA necesita el plugin ALSA de PulseAudio (`alsa-plugins-pulse` en Alpine, `libasound2-plugins` en Debian); no hay archivos de dispositivo en `/dev/snd`.
 - El servidor se ejecuta dentro del sandbox, y de él solo salen números y muestras. El sonido necesita el sandbox. Un contenedor que no recibió el micrófono no puede usarlo, y uno sin `--gui` no puede abrir ventanas ni usar el portapapeles.
-- No soportado: módulos, caché de muestras, monitores de la salida y memoria compartida entre cliente y servidor.
+- Los módulos se cargan y descargan con `pactl load-module`: `module-null-sink`, `module-loopback`, `module-remap-sink`, `module-virtual-sink`, `module-combine-sink`, `module-null-source`, `module-remap-source`, `module-virtual-source`, `module-pipe-sink`, `module-pipe-source`, `module-native-protocol-unix` y `module-native-protocol-tcp`. Cada salida tiene una fuente de monitor. El monitor de la salida de Windows graba todo lo que Windows reproduce cuando el contenedor puede grabar, y solo el sonido del contenedor en los demás casos.
+- La caché de muestras (`pactl upload-sample` y `play-sample`) y la memoria compartida entre cliente y servidor (POSIX y memfd) funcionan. Los módulos con procesamiento de señal propio (`module-echo-cancel`, `module-equalizer-sink`, `module-ladspa-sink`) y `module-simple-protocol` no existen: cargarlos falla.
 
 ## Opciones globales de Compose
 

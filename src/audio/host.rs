@@ -2,7 +2,7 @@
 //! guest, so Windows mixes, resamples and remixes. It runs outside the AppContainer, in the
 //! parent process, and is only given numbers and samples, which it does not interpret.
 
-use super::{Access, CAPTURE, CLOSE, INFO, OPEN, READ, RESET, START, STOP, WRITE};
+use super::{Access, CAPTURE, CLOSE, INFO, LOOPBACK, OPEN, READ, RESET, START, STOP, WRITE};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex, Once};
@@ -19,6 +19,8 @@ const IID_CAPTURE: GUID = GUID::from_u128(0xC8ADBD64_E71E_48A0_A4DE_185C395CD317
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00AA00389B71);
 /// `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | SRC_DEFAULT_QUALITY`: any rate and channels.
 const CONVERT: u32 = 0x8800_0000;
+/// `AUDCLNT_STREAMFLAGS_LOOPBACK`.
+const LOOPBACK_STREAM: u32 = 0x0002_0000;
 /// `AUDCLNT_BUFFERFLAGS_SILENT`.
 const SILENT: u32 = 2;
 
@@ -57,6 +59,8 @@ fn interface(result: i32, object: *mut c_void) -> Option<Com> {
 #[derive(Clone, Copy)]
 struct Format {
     capture: bool,
+    /// Records what the default output plays.
+    loopback: bool,
     rate: u32,
     channels: u32,
     mask: u32,
@@ -121,7 +125,7 @@ fn device(capture: bool) -> Option<Com> {
 }
 
 fn open(format: Format) -> Option<Stream> {
-    let device = device(format.capture)?;
+    let device = device(format.capture && !format.loopback)?;
     type Activate = unsafe extern "system" fn(
         *mut c_void,
         *const GUID,
@@ -150,7 +154,11 @@ fn open(format: Format) -> Option<Stream> {
         client.method::<Initialize>(3)(
             client.0,
             0,
-            CONVERT,
+            if format.loopback {
+                CONVERT | LOOPBACK_STREAM
+            } else {
+                CONVERT
+            },
             duration,
             0,
             wave.as_ptr(),
@@ -361,7 +369,8 @@ fn answer(data: &[u8], access: Access) -> Option<Vec<u8>> {
     match op {
         OPEN => {
             let format = Format {
-                capture: word(1)? == CAPTURE,
+                capture: word(1)? & CAPTURE != 0,
+                loopback: word(1)? & LOOPBACK != 0,
                 rate: word(2)?,
                 channels: word(3)?.clamp(1, 32),
                 mask: word(4)?,

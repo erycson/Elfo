@@ -175,7 +175,8 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 - Sample formats from 8 bits to 32-bit float, A-law and μ-law, any rate, and up to 32 channels; Windows resamples and remixes.
 - The image needs a PulseAudio client: `libpulse`, which most programs with sound already use. A program that only speaks ALSA needs the ALSA plugin of PulseAudio (`alsa-plugins-pulse` on Alpine, `libasound2-plugins` on Debian); there are no `/dev/snd` device files.
 - The server runs inside the sandbox and only numbers and samples leave it. Sound needs the sandbox. A container that was not given the microphone is refused it, and one without `--gui` is refused windows and the clipboard.
-- Not supported: modules, the sample cache, monitors of the output and shared memory between client and server.
+- Modules are loaded and unloaded with `pactl load-module`: `module-null-sink`, `module-loopback`, `module-remap-sink`, `module-virtual-sink`, `module-combine-sink`, `module-null-source`, `module-remap-source`, `module-virtual-source`, `module-pipe-sink`, `module-pipe-source`, `module-native-protocol-unix` and `module-native-protocol-tcp`. Every sink has a monitor source. The monitor of the Windows output records all that Windows plays when the container may record, and only the sound of the container otherwise.
+- The sample cache (`pactl upload-sample` and `play-sample`) and shared memory between client and server (POSIX and memfd) work. Modules with their own signal processing (`module-echo-cancel`, `module-equalizer-sink`, `module-ladspa-sink`) and `module-simple-protocol` are not there: loading them fails.
 
 ## Compose global options
 

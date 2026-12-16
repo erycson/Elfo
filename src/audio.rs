@@ -3,6 +3,7 @@
 //! in the parent process, outside the AppContainer. The guest's bytes are only parsed inside the
 //! sandbox.
 
+mod dsp;
 pub mod host;
 mod pcm;
 mod server;
@@ -21,6 +22,8 @@ const INFO: u8 = 7;
 
 /// `OPEN`: the stream records.
 const CAPTURE: u32 = 1;
+/// With `CAPTURE`: it records the output, not the microphone.
+const LOOPBACK: u32 = 2;
 
 /// Where the server listens (`PULSE_SERVER`).
 pub const SOCKET: &str = "/tmp/.elfo-audio/native";

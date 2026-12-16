@@ -175,7 +175,8 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 - 支持从 8 位到 32 位浮点、A-law 和 μ-law 的采样格式，任意采样率，最多 32 声道；重采样和声道混合由 Windows 完成。
 - 镜像需要 PulseAudio 客户端：`libpulse`，大多数带声音的程序本来就用它。只支持 ALSA 的程序需要 PulseAudio 的 ALSA 插件(Alpine 为 `alsa-plugins-pulse`，Debian 为 `libasound2-plugins`)；`/dev/snd` 下没有设备文件。
 - 服务器运行在沙箱内，从中传出的只有数字和采样。声音需要沙箱。未获得麦克风的容器无法使用麦克风，没有 `--gui` 的容器无法打开窗口或使用剪贴板。
-- 不支持：模块、采样缓存、输出的监视源，以及客户端与服务器之间的共享内存。
+- 可用 `pactl load-module` 加载和卸载模块：`module-null-sink`、`module-loopback`、`module-remap-sink`、`module-virtual-sink`、`module-combine-sink`、`module-null-source`、`module-remap-source`、`module-virtual-source`、`module-pipe-sink`、`module-pipe-source`、`module-native-protocol-unix` 和 `module-native-protocol-tcp`。每个输出都有一个监视源。当容器可以录音时，Windows 输出的监视源录下 Windows 播放的全部声音，否则只录下容器自身的声音。
+- 采样缓存（`pactl upload-sample` 和 `play-sample`）以及客户端与服务器之间的共享内存（POSIX 和 memfd）均可使用。自带信号处理的模块（`module-echo-cancel`、`module-equalizer-sink`、`module-ladspa-sink`）和 `module-simple-protocol` 不提供：加载会失败。
 
 ## Compose 全局选项
 
