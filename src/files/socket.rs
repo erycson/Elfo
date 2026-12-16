@@ -7,6 +7,7 @@
 
 mod beside;
 pub mod icmp;
+mod multihoming;
 pub mod sctp;
 pub mod table;
 
@@ -468,6 +469,7 @@ pub struct Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
+        self.sctp_closing();
         self.unlist();
         if let Some((c, side)) = self.channel() {
             scm_rights::release(c, side);
@@ -1004,10 +1006,17 @@ impl Socket {
                 return;
             };
         }
+        if self.hold() {
+            table::publish(&e);
+        }
+    }
+
+    /// Marks the socket as open for the tables all containers see, until it is dropped.
+    fn hold(&self) -> bool {
         if self.held.load(Ordering::Relaxed) == 0 {
             let h = table::hold(self.ino);
             if h == 0 {
-                return;
+                return false;
             }
             if self
                 .held
@@ -1017,7 +1026,7 @@ impl Socket {
                 table::release(h);
             }
         }
-        table::publish(&e);
+        true
     }
 
     /// Takes the socket out of the tables, unless another process still holds it.
@@ -1078,6 +1087,9 @@ impl Socket {
     pub fn connect(&self, end: &[u8]) -> Result<(), i64> {
         let done = self.connect_unlisted(end);
         if matches!(done, Ok(()) | Err(-115)) {
+            if self.protocol == sctp::IPPROTO_SCTP {
+                self.sctp_link();
+            }
             self.publish();
         }
         done
@@ -2048,6 +2060,7 @@ impl Socket {
         }
         // The AF_UNIX twin is found by the guest port, which TCP may use as well.
         if self.protocol == sctp::IPPROTO_SCTP {
+            self.sctp_register(port_of(&self.name_host()?), 0);
             self.publish_sctp()?;
         } else {
             self.listen_beside(queue.max(1));
@@ -2211,6 +2224,10 @@ impl Socket {
             report_icmp(self.s(), true);
         }
         self.record_source(route)?;
+        if self.protocol == sctp::IPPROTO_SCTP && self.kind == SOCK_STREAM {
+            self.ensure_bound()?;
+            self.sctp_register(self.port(), port_of(&h));
+        }
         let without_wait = self.without_wait.load(Ordering::Relaxed);
         if self.kind != SOCK_DGRAM && (!without_wait || self.domain == AF_UNIX) {
             self.connect_blocking(&h)?;

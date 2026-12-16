@@ -289,7 +289,7 @@ static void list(int s, int option, int assoc, const char *what) {
     for (uint32_t k = 0; k < v.head.count; k++, at += sizeof(struct sockaddr_in)) {
         struct sockaddr_in a;
         memcpy(&a, at, sizeof a);
-        printf(" %s:%s", inet_ntoa(a.sin_addr), ntohs(a.sin_port) == 5002 ? "server" : "client");
+        printf(" %s:%s", inet_ntoa(a.sin_addr), ntohs(a.sin_port) >= 5000 && ntohs(a.sin_port) <= 5004 ? "server" : "client");
     }
     printf(" length=%d\n", (int)n);
 }
@@ -342,6 +342,151 @@ static void addresses(void) {
     described(many, notification.words[4]);
 }
 
+// Notice a lost path within seconds (Linux takes minutes by default).
+static void impatient(int s) {
+    uint32_t rto[4] = {0, 200, 400, 100}; // association, initial, max, min
+    check(setsockopt(s, SCTP, 0, rto, sizeof rto) == 0, "rto");
+    unsigned char parameters[156] = {0}; // struct sctp_paddrparams
+    uint32_t interval = 200, flags = 1;  // SPP_HB_ENABLE
+    uint16_t retransmissions = 1;
+    memcpy(parameters + 132, &interval, 4);
+    memcpy(parameters + 136, &retransmissions, 2);
+    memcpy(parameters + 146, &flags, 4);
+    check(setsockopt(s, SCTP, 9, parameters, sizeof parameters) == 0, "heartbeat");
+    unsigned char events[10] = {1, 1, 1}; // data_io, association and address
+    check(setsockopt(s, SCTP, SCTP_EVENTS, events, sizeof events) == 0, "events");
+}
+
+// Reads until a message, or until the peer's address changes to `state` (-1: none wanted).
+// Returns 0 at the end of the association.
+static int hear(int s, const char *who, int state, char *text, size_t size) {
+    for (;;) {
+        char buf[256];
+        struct iovec v = {buf, sizeof buf};
+        struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
+        struct pollfd p = {s, POLLIN, 0};
+        check(poll(&p, 1, 60000) == 1, "poll");
+        ssize_t n = recvmsg(s, &m, 0);
+        check(n >= 0, "recvmsg");
+        if (!n)
+            return 0;
+        if (m.msg_flags & NOTIFICATION) {
+            if (*(uint16_t *)buf != 0x8002)
+                continue;
+            struct sockaddr_in *a = (void *)(buf + 8);
+            int now = *(int *)(buf + 136);
+            // Available (0) or unreachable (1); the confirmation of a new path is not told.
+            if (now > 1)
+                continue;
+            printf("%s: %s is %s (%d bytes)\n", who, inet_ntoa(a->sin_addr),
+                   now ? "unreachable" : "available", (int)n);
+            if (now == state)
+                return 1;
+            continue;
+        }
+        snprintf(text, size, "%.*s", (int)n, buf);
+        printf("%s got '%s'\n", who, text);
+        return 1;
+    }
+}
+
+static int path_state(int s, const char *ip) {
+    struct peer_info info = {0};
+    struct sockaddr_in a = at(ip, 5000);
+    memcpy(&info.address, &a, sizeof a);
+    socklen_t n = sizeof info;
+    check(getsockopt(s, SCTP, 15, &info, &n) == 0, "peer information");
+    return info.state;
+}
+
+// A server with an address on each of two networks, and its client, told when the first
+// network is disconnected from the client and connected again.
+static void serve_both(void) {
+    int l = socket(AF_INET, SOCK_STREAM, SCTP);
+    struct sockaddr_in a = at("0.0.0.0", 5000);
+    check(bind(l, (void *)&a, sizeof a) == 0 && listen(l, 4) == 0, "listen");
+    puts("listening");
+    int s = accept(l, 0, 0);
+    check(s >= 0, "accept");
+    impatient(s);
+    list(s, 108, 0, "peer");
+    list(s, 109, 0, "local");
+    char text[64], answer[80];
+    while (hear(s, "server", -1, text, sizeof text)) {
+        snprintf(answer, sizeof answer, "%s too", text);
+        check(send(s, answer, strlen(answer), 0) > 0, "send");
+    }
+}
+
+static void say(int s, const char *what) {
+    check(send(s, what, strlen(what), 0) > 0, "send");
+    char text[64];
+    // Changes of address may come before the answer.
+    do
+        check(hear(s, "client", -1, text, sizeof text), "answer");
+    while (strncmp(text, what, strlen(what)));
+}
+
+static void call_both(const char *ip, const char *first, const char *second) {
+    int c = socket(AF_INET, SOCK_STREAM, SCTP);
+    struct sockaddr_in a = at(ip, 5000);
+    check(connect(c, (void *)&a, sizeof a) == 0, "connect");
+    impatient(c);
+    list(c, 108, 0, "peer");
+    list(c, 109, 0, "local");
+    say(c, "one");
+    puts("ready");
+    char text[64];
+    check(hear(c, "client", 1, text, sizeof text), "lost");
+    say(c, "two");
+    printf("paths %d %d\n", path_state(c, first), path_state(c, second));
+    list(c, 108, 0, "peer");
+    puts("lost");
+    check(hear(c, "client", 0, text, sizeof text), "back");
+    say(c, "three");
+    printf("paths %d %d\n", path_state(c, first), path_state(c, second));
+    close(c);
+}
+
+static void tried(int ok, const char *what) {
+    printf("%s: %s\n", what, ok == 0 ? "done" : strerror(errno));
+}
+
+// `sctp_bindx` and `sctp_connectx` of libsctp, with addresses of the loopback.
+static void bound_to_several(void) {
+    struct sockaddr_in two[2] = {at("127.0.0.1", 5004), at("127.0.0.2", 5004)};
+    int l = socket(AF_INET, SOCK_STREAM, SCTP);
+    check(l >= 0, "socket");
+    tried(setsockopt(l, SCTP, 100, two, sizeof two), "add two");
+    check(listen(l, 4) == 0, "listen");
+    list(l, 109, 0, "bound");
+    int c = socket(AF_INET, SOCK_STREAM, SCTP);
+    check(setsockopt(c, SCTP, 110, two, sizeof two) >= 0, "connectx");
+    int s = accept(l, 0, 0);
+    check(s >= 0, "accept");
+    list(c, 108, 0, "peer");
+    // The primary address can be any of the peer's.
+    struct {
+        int32_t assoc;
+        char address[128];
+        char pad[4];
+    } primary = {0};
+    memcpy(primary.address, &two[1], sizeof two[1]);
+    tried(setsockopt(c, SCTP, 6, &primary, 132), "primary");
+    memset(primary.address, 0, sizeof primary.address);
+    socklen_t n = 132;
+    check(getsockopt(c, SCTP, 6, &primary, &n) == 0, "primary");
+    printf("primary is %s\n", inet_ntoa(((struct sockaddr_in *)primary.address)->sin_addr));
+    check(send(c, "over two", 8, 0) == 8, "send");
+    char buf[16] = {0};
+    check(read(s, buf, sizeof buf - 1) == 8, "read");
+    puts(buf);
+    tried(setsockopt(l, SCTP, 101, &two[1], sizeof two[1]), "remove one");
+    list(l, 109, 0, "bound");
+    tried(setsockopt(l, SCTP, 101, &two[0], sizeof two[0]), "remove the last");
+    tried(setsockopt(l, SCTP, 101, &two[1], sizeof two[1]), "remove it again");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 2 && !strcmp(argv[1], "call")) {
@@ -352,7 +497,13 @@ int main(int argc, char **argv) {
         inet_ntop(AF_INET, &((struct sockaddr_in *)found->ai_addr)->sin_addr, ip, sizeof ip);
         server_ip = ip;
         one_client(0);
-    } else if (argc > 1 && !strcmp(argv[1], "serve"))
+    } else if (argc > 4 && !strcmp(argv[1], "call-both"))
+        call_both(argv[2], argv[3], argv[4]);
+    else if (argc > 1 && !strcmp(argv[1], "bindx"))
+        bound_to_several();
+    else if (argc > 1 && !strcmp(argv[1], "serve-both"))
+        serve_both();
+    else if (argc > 1 && !strcmp(argv[1], "serve"))
         serve();
     else if (argc > 1 && !strcmp(argv[1], "many"))
         one_to_many();
