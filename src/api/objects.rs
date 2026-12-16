@@ -285,7 +285,10 @@ fn image_list(filters: &[(String, String)]) -> Vec<Value> {
                 Some((key, value)) => image["Labels"][key] == value,
                 None => !image["Labels"][want.as_str()].is_null(),
             },
-            "dangling" => want != "true",
+            "dangling" => {
+                let none = image["RepoTags"].as_array().is_none_or(Vec::is_empty);
+                none == matches!(want.as_str(), "true" | "1")
+            }
             _ => true,
         });
         if !keeps {
@@ -353,6 +356,16 @@ fn progress(s: &Stream, args: &[String], auth: Option<String>, key: &str) -> Rep
     Ok(out.end()?)
 }
 
+/// What `rmi` and `image prune` said they removed, as the API lists it.
+fn removed(said: &str) -> Vec<Value> {
+    said.lines()
+        .filter_map(|l| {
+            let (what, value) = l.split_once(": ")?;
+            matches!(what, "Untagged" | "Deleted").then(|| json!({what: value}))
+        })
+        .collect()
+}
+
 fn image_route(req: &Request, conn: &mut Connection, s: &Stream, rest: &[&str]) -> Reply {
     let method = req.method.as_str();
     // Names may hold slashes: the action is the last part.
@@ -417,11 +430,23 @@ fn image_route(req: &Request, conn: &mut Connection, s: &Stream, rest: &[&str]) 
             if all {
                 args.push("-a");
             }
-            run(&args)?;
+            let sizes = || -> std::collections::HashMap<String, u64> {
+                let size = |n: String| images::meta(&n).ok().map(|m| (m.id, m.size));
+                let names = store::list().unwrap_or_default();
+                names.into_iter().filter_map(size).collect()
+            };
+            let before = sizes();
+            let deleted = removed(&run(&args)?);
+            let after = sizes();
+            let freed: u64 = before
+                .iter()
+                .filter(|(id, _)| !after.contains_key(*id))
+                .map(|(_, size)| size)
+                .sum();
             Ok(http::respond_json(
                 s,
                 200,
-                &json!({"ImagesDeleted": [], "SpaceReclaimed": 0}),
+                &json!({"ImagesDeleted": deleted, "SpaceReclaimed": freed}),
             )?)
         }
         ("DELETE", _) => {
@@ -431,13 +456,7 @@ fn image_route(req: &Request, conn: &mut Connection, s: &Stream, rest: &[&str]) 
                 args.push("-f");
             }
             args.push(&name);
-            let done: Vec<Value> = run(&args)?
-                .lines()
-                .filter_map(|l| {
-                    let (what, value) = l.split_once(": ")?;
-                    matches!(what, "Untagged" | "Deleted").then(|| json!({what: value}))
-                })
-                .collect();
+            let done = removed(&run(&args)?);
             Ok(http::respond_json(s, 200, &Value::Array(done))?)
         }
         _ => {

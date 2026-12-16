@@ -628,3 +628,54 @@ fn entitlements_devices_and_an_oci_layout_context() {
         ],
     );
 }
+
+#[test]
+fn an_image_with_no_name_is_kept_as_docker_keeps_it() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (home, ctx) = (folder("home-none"), folder("ctx-none"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    let write = |word: &str| {
+        let text = format!(
+            "FROM scratch\nCOPY busybox /bin/busybox\nCMD [\"/bin/busybox\",\"echo\",\"{word}\"]\n"
+        );
+        std::fs::write(ctx.join("Dockerfile"), text).expect("write");
+    };
+    let context = ctx.to_str().expect("utf8");
+    let dangling = || ok(&home, &["images", "-q", "-f", "dangling=true"]);
+    // Built without -t: no name, run by ID.
+    write("one");
+    ok(&home, &["build", "-q", context]);
+    let one = dangling().trim().to_string();
+    assert!(ok(&home, &["images"]).contains("<none>"));
+    assert_eq!(ok(&home, &["run", "--rm", &one]).trim(), "one");
+    // A name given to it takes the place of having none.
+    ok(&home, &["tag", &one, "named:1"]);
+    assert_eq!(dangling(), "");
+    // A name that moves to another image leaves the one it had.
+    write("two");
+    ok(&home, &["build", "-q", "-t", "named:1", context]);
+    assert_eq!(dangling().trim(), one);
+    let pruned = ok(&home, &["image", "prune", "-f"]);
+    assert!(pruned.contains("Deleted: sha256:"), "{pruned}");
+    assert_eq!(dangling(), "");
+    assert_eq!(ok(&home, &["run", "--rm", "named:1"]).trim(), "two");
+    // Saved and loaded without a name, then removed by ID.
+    write("three");
+    ok(&home, &["build", "-q", context]);
+    let three = dangling().trim().to_string();
+    let tar = ctx.join("none.tar");
+    let tar = tar.to_str().expect("utf8");
+    ok(&home, &["save", "-o", tar, &three]);
+    let removed = ok(&home, &["rmi", &three]);
+    assert!(
+        removed.starts_with("Deleted: sha256:") && !removed.contains("Untagged"),
+        "{removed}"
+    );
+    assert!(ok(&home, &["load", "-i", tar]).starts_with("Loaded image ID: sha256:"));
+    assert_eq!(dangling().trim(), three);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&ctx);
+}

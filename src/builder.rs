@@ -734,9 +734,6 @@ fn run(a: &[String]) -> Result<u8, String> {
     if pushed && tags.is_empty() {
         return Err("tag is needed when pushing to registry".into());
     }
-    if o.tags.is_empty() && outputs.is_empty() && o.call.is_none() {
-        return Err("build needs -t name or -o output".into());
-    }
     let (ctx, temp) = context_dir(&context)?;
     let result = (|| {
         let text = match o.file.as_deref() {
@@ -909,6 +906,9 @@ fn run(a: &[String]) -> Result<u8, String> {
         }
         let id = image::read_bytes(&tar)?.id;
         if to_store {
+            if tags.is_empty() {
+                store::keep(&store::untagged(&id), &tar)?;
+            }
             for t in &tags {
                 store::keep(t, &tar)?;
             }

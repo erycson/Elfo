@@ -380,7 +380,11 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
             if !quiet {
                 names.iter().for_each(|n| {
                     if cmd == "load" {
-                        println!("Loaded image: {n}");
+                        if store::is_untagged(n) {
+                            println!("Loaded image ID: {n}");
+                        } else {
+                            println!("Loaded image: {n}");
+                        }
                     }
                 });
             }

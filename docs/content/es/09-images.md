@@ -25,7 +25,7 @@ Esta forma se usa cuando hay exactamente dos argumentos sueltos. La carpeta se c
 elfo build [OPTIONS] <context>
 ```
 
-El Dockerfile es `Dockerfile` o `dockerfile` dentro del contexto; `-f -` lo lee desde la entrada estándar. Necesitas `-t name` o `-o output`; de lo contrario, el comando falla con "build needs -t name or -o output". Una compilación exitosa imprime `writing image sha256:<id>` y `naming to <name>`.
+El Dockerfile es `Dockerfile` o `dockerfile` dentro del contexto; `-f -` lo lee desde la entrada estándar. Sin `-t` ni `-o`, la imagen queda sin nombre (`<none>`), como en Docker. Una compilación exitosa imprime `writing image sha256:<id>` y `naming to <name>`.
 
 Contextos: una carpeta, un archivo tar, `-` (un tar por la entrada estándar), un tarball http(s) o una URL de git (requiere `git` en el `PATH`; se admite `#ref:subdir`).
 
@@ -106,9 +106,11 @@ Las advertencias encontradas al construir el manifiesto se imprimen como `[loade
 | --- | --- |
 | `pull NAME[:TAG\|@DIGEST]` | Descarga mediante WinHTTP de Windows (TLS y proxy provienen de Windows). Elige el manifiesto `linux/amd64` de un índice, verifica el SHA-256 de cada blob e imprime la salida de Docker, que termina con las líneas `Digest:` y `Status:`. Con `-q` imprime solo la referencia. |
 | `push NAME[:TAG]` | Envía a un registro. `-a` envía todas las etiquetas de un repositorio. |
-| `load [-i file] [-t name] [-q]` | Carga un tar. Los nombres provienen de `RepoTags` o de la anotación OCI `ref.name`, o de `-t`. Sin ningún nombre, falla: "the image carries no name: use load <tar> -t name[:tag]". |
+| `load [-i archivo] [-t nombre] [-q]` | Carga un tar. Los nombres vienen de `RepoTags` o de la anotación OCI `ref.name`, o de `-t`; una imagen sin ninguno queda sin etiqueta e imprime `Loaded image ID: sha256:<id>`. |
 | `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | Igual que en Docker; `save` escribe el archivo de Docker 25 (un layout de imagen OCI con `manifest.json`) |
 | `login`, `logout` | Las credenciales se guardan en `ELFO_HOME\auth.json` (`auths` en base64). Los alias de Docker Hub se asignan a `registry-1.docker.io`. |
 | `search` | Consulta Docker Hub. `ELFO_HUB` reemplaza la URL base (lo usan las pruebas). |
+
+Una imagen sin nombre (`<none>`) la dejan un `build`, `load`, `import` o `commit` sin nombre, y un nombre que pasa a otra imagen; `images -f dangling=true` las lista, se ejecutan y se eliminan por ID, e `image prune` borra las que ningún contenedor usa (`-a`: toda imagen que ningún contenedor usa).
 
 `builder prune` elimina la [caché de compilación](#caché-de-compilación).

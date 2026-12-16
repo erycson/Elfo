@@ -161,7 +161,11 @@ pub fn rows() -> Vec<Value> {
         .iter()
         .filter_map(|n| {
             let m = meta(n).ok()?;
-            let (repo, tag) = split_name(n);
+            let (repo, tag) = if store::is_untagged(n) {
+                ("<none>".to_string(), "<none>".to_string())
+            } else {
+                split_name(n)
+            };
             Some(json!({
                 "Repository": repo,
                 "Tag": tag,
@@ -192,8 +196,11 @@ fn filter_matches(f: &str, row: &Value) -> Result<bool, String> {
             .unwrap_or(0)
     };
     Ok(match k {
-        "reference" => glob(v, name) || glob(v, row["Repository"].as_str().unwrap_or("")),
-        "dangling" => v != "true",
+        "reference" => {
+            !store::is_untagged(name)
+                && (glob(v, name) || glob(v, row["Repository"].as_str().unwrap_or("")))
+        }
+        "dangling" => store::is_untagged(name) == (v == "true"),
         "before" => created < when(v),
         "since" => created > when(v),
         "label" => {
@@ -377,16 +384,13 @@ pub fn rmi(args: &[String]) -> i32 {
             continue;
         }
         for t in &targets {
-            let p = store::image_path(t);
-            let _ = fs::remove_file(meta_path(t));
-            let _ = fs::remove_file(p.with_extension("name"));
-            let _ = fs::remove_file(p.with_extension("flat"));
-            let _ = fs::remove_file(p.with_extension("scans"));
-            if let Err(e) = fs::remove_file(&p) {
-                code = fail(format!("{}: {e}", p.display()));
+            if let Err(e) = store::remove(t) {
+                code = fail(e);
                 continue;
             }
-            println!("Untagged: {t}");
+            if !store::is_untagged(t) {
+                println!("Untagged: {t}");
+            }
         }
         if targets.len() == siblings.len() {
             println!("Deleted: sha256:{}", m.id);
@@ -433,7 +437,7 @@ pub fn save_tar(names: &[String]) -> Result<Vec<u8>, String> {
             store::list()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|t| meta(t).is_ok_and(|m| m.id == id))
+                .filter(|t| !store::is_untagged(t) && meta(t).is_ok_and(|m| m.id == id))
                 .collect()
         };
         let mut blob = |w: &mut tar::Writer, data: &[u8]| {
@@ -677,13 +681,11 @@ pub fn import(args: &[String]) -> i32 {
                     .to_string(),
                 ..image::History::default()
             }];
-            let name = ops
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| "import:latest".into());
-            let packed = image::pack(&layer, &cfg, Some(&store::name_full(&name)));
-            store::keep(&name, &packed)?;
-            Ok(image::read_bytes(&packed)?.id)
+            let name = ops.get(1).map(|n| store::name_full(n));
+            let packed = image::pack(&layer, &cfg, name.as_deref());
+            let id = image::read_bytes(&packed)?.id;
+            store::keep(&name.unwrap_or_else(|| store::untagged(&id)), &packed)?;
+            Ok(id)
         });
     match result {
         Ok(id) => {
@@ -832,7 +834,7 @@ pub fn inspect_json(arg: &str) -> Result<Value, String> {
     let tags: Vec<String> = store::list()
         .unwrap_or_default()
         .into_iter()
-        .filter(|n| meta(n).is_ok_and(|m| m.id == img.id))
+        .filter(|n| !store::is_untagged(n) && meta(n).is_ok_and(|m| m.id == img.id))
         .collect();
     let mut config = json!({
         "Cmd": cfg.cmd,
@@ -860,7 +862,9 @@ pub fn inspect_json(arg: &str) -> Result<Value, String> {
     Ok(json!({
         "Id": format!("sha256:{}", img.id),
         "RepoTags": tags,
-        "RepoDigests": repo_digest(&full).map_or_else(Vec::new, |d| vec![format!("{}@{d}", split_name(&full).0)]),
+        "RepoDigests": repo_digest(&full)
+            .filter(|_| !store::is_untagged(&full))
+            .map_or_else(Vec::new, |d| vec![format!("{}@{d}", split_name(&full).0)]),
         "Parent": "",
         "Comment": "",
         "Created": cfg.created,
@@ -903,36 +907,32 @@ pub fn inspect(args: &[String]) -> i32 {
     code
 }
 
-/// `image prune [-a] [-f]`: images no container uses (every name here is a tag, so without `-a`
-/// only those with no name at all would go: none).
+/// `image prune [-a] [-f]`: the images with no name that no container uses; with `-a`, every
+/// image no container uses.
 pub fn prune(args: &[String]) -> i32 {
     let (flags, _) = split_flags(args, &["--filter"]);
     if let Err(e) = unknown(&flags, &["-a", "--all", "-f", "--force", "--filter"]) {
         return fail(e);
     }
+    let all = has(&flags, &["-a", "--all"]);
     let mut freed = 0u64;
-    if has(&flags, &["-a", "--all"]) {
-        for n in store::list().unwrap_or_default() {
-            let Ok(m) = meta(&n) else { continue };
-            if used_by(&n, &m.id).is_some() {
-                continue;
-            }
-            let p = store::image_path(&n);
-            let siblings = store::list()
-                .unwrap_or_default()
-                .iter()
-                .filter(|x| meta(x).is_ok_and(|y| y.id == m.id))
-                .count();
-            let _ = fs::remove_file(meta_path(&n));
-            let _ = fs::remove_file(p.with_extension("name"));
-            let _ = fs::remove_file(p.with_extension("flat"));
-            let _ = fs::remove_file(p.with_extension("scans"));
-            if fs::remove_file(&p).is_ok() {
+    for n in store::list().unwrap_or_default() {
+        let Ok(m) = meta(&n) else { continue };
+        if !(all || store::is_untagged(&n)) || used_by(&n, &m.id).is_some() {
+            continue;
+        }
+        let siblings = store::list()
+            .unwrap_or_default()
+            .iter()
+            .filter(|x| meta(x).is_ok_and(|y| y.id == m.id))
+            .count();
+        if store::remove(&n).is_ok() {
+            if !store::is_untagged(&n) {
                 println!("Untagged: {n}");
-                if siblings == 1 {
-                    println!("Deleted: sha256:{}", m.id);
-                    freed += m.size;
-                }
+            }
+            if siblings == 1 {
+                println!("Deleted: sha256:{}", m.id);
+                freed += m.size;
             }
         }
     }
@@ -1012,12 +1012,8 @@ pub fn commit(args: &[String]) -> i32 {
             name_out.as_deref().map(store::name_full).as_deref(),
         );
         let img = image::read_bytes(&packed)?;
-        if let Some(n) = &name_out {
-            store::keep(n, &packed)?;
-        } else {
-            // Docker keeps an unnamed image; the store keeps names only, so the ID is the name.
-            store::keep(&format!("sha256:{}", img.id), &packed)?;
-        }
+        let kept = name_out.unwrap_or_else(|| store::untagged(&img.id));
+        store::keep(&kept, &packed)?;
         Ok(img.id)
     });
     match r {

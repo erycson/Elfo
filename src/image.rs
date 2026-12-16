@@ -780,6 +780,11 @@ pub fn blobs(bytes: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
     Ok((config, layers.into_iter().map(Cow::into_owned).collect()))
 }
 
+/// The ID of the image in the file's bytes: the digest of its configuration.
+pub fn id_of(bytes: &[u8]) -> Result<String, String> {
+    Ok(digest(&parts(&files_of(bytes)?)?.0))
+}
+
 /// The image from the file's bytes.
 pub fn read_bytes(bytes: &[u8]) -> Result<Image, String> {
     assemble(bytes, &|b| Cow::Owned(b.to_vec()))
@@ -1150,7 +1155,10 @@ impl Input {
             if direct.is_file() {
                 return direct;
             }
-            match crate::store::find_image(name) {
+            // By name, or by ID as Docker takes it.
+            let stored = crate::store::find_image(name)
+                .or_else(|| crate::store::find_image(&crate::images::resolve(name).ok()?));
+            match stored {
                 Some(p) => flat(&p).unwrap_or(p),
                 None => direct,
             }

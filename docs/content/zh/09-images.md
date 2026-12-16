@@ -25,7 +25,7 @@ elfo build <rootfs> <compose.yml> -o <image.tar>
 elfo build [OPTIONS] <context>
 ```
 
-Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 stdin 读取。你需要 `-t name` 或 `-o output`，否则命令会以 "build needs -t name or -o output" 失败。构建成功会打印 `writing image sha256:<id>` 和 `naming to <name>`。
+Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 stdin 读取。不带 `-t` 和 `-o` 时，镜像与 Docker 一样保留为无名镜像（`<none>`）。构建成功会打印 `writing image sha256:<id>` 和 `naming to <name>`。
 
 上下文可以是：文件夹、tar 文件、`-`（stdin 上的 tar）、http(s) tarball，或 git URL（需要 `PATH` 中有 `git`；支持 `#ref:subdir`）。
 
@@ -106,9 +106,11 @@ Compose 优先于镜像：
 | --- | --- |
 | `pull NAME[:TAG\|@DIGEST]` | 通过 Windows WinHTTP 下载（TLS 和代理由 Windows 提供）。从 index 中选取 `linux/amd64` manifest，校验每个 blob 的 SHA-256，并打印与 Docker 相同的输出，以 `Digest:` 和 `Status:` 行结束。使用 `-q` 时只打印引用。 |
 | `push NAME[:TAG]` | 推送到 registry。`-a` 推送仓库的所有标签。 |
-| `load [-i file] [-t name] [-q]` | 加载 tar。名称来自 `RepoTags` 或 OCI 的 `ref.name` 注解，或 `-t`。完全没有名称时会失败："the image carries no name: use load <tar> -t name[:tag]"。 |
+| `load [-i 文件] [-t 名称] [-q]` | 加载 tar。名称取自 `RepoTags`、OCI 的 `ref.name` 注解或 `-t`；没有任何名称的镜像保持无标签，并打印 `Loaded image ID: sha256:<id>`。 |
 | `save`、`import`、`tag`、`rmi`、`history`、`commit`、`images`、`image inspect`、`image prune` | 与 Docker 相同；`save` 写出 Docker 25 的归档（带 `manifest.json` 的 OCI 镜像布局） |
 | `login`、`logout` | 凭据存储在 `ELFO_HOME\auth.json` 中（base64 的 `auths`）。Docker Hub 的别名映射到 `registry-1.docker.io`。 |
 | `search` | 查询 Docker Hub。`ELFO_HUB` 覆盖基础 URL（测试中使用）。 |
+
+无名镜像（`<none>`）来自未指定名称的 `build`、`load`、`import` 或 `commit`，以及名称被移到另一个镜像上时；`images -f dangling=true` 列出它们，可按 ID 运行和删除，`image prune` 删除没有容器使用的无名镜像（`-a`：所有没有容器使用的镜像）。
 
 `builder prune` 会删除[构建缓存](#构建缓存)。

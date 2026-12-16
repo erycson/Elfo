@@ -419,6 +419,9 @@ fn export(
                 "moby" | "image" => {
                     step.status("exporting layers", 0);
                     step.status(&format!("writing image {id}"), 0);
+                    if names.is_empty() {
+                        crate::store::keep(&crate::store::untagged(&id), &image)?;
+                    }
                     for n in names {
                         crate::store::keep(n, &image)?;
                         step.status(&format!("naming to {n}"), 0);

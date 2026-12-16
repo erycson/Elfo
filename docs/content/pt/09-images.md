@@ -25,7 +25,7 @@ Esta forma é usada quando há exatamente dois argumentos soltos. A pasta se tor
 elfo build [OPTIONS] <context>
 ```
 
-O Dockerfile é `Dockerfile` ou `dockerfile` no contexto; `-f -` o lê da stdin. Você precisa de `-t name` ou `-o output`, caso contrário o comando falha com "build needs -t name or -o output". Um build bem-sucedido imprime `writing image sha256:<id>` e `naming to <name>`.
+O Dockerfile é `Dockerfile` ou `dockerfile` no contexto; `-f -` o lê da stdin. Sem `-t` nem `-o`, a imagem fica sem nome (`<none>`), como no Docker. Um build bem-sucedido imprime `writing image sha256:<id>` e `naming to <name>`.
 
 Contextos: uma pasta, um arquivo tar, `-` (um tar na stdin), um tarball http(s) ou uma URL git (exige o `git` no `PATH`; `#ref:subdir` é suportado).
 
@@ -106,9 +106,11 @@ Os avisos encontrados ao montar o manifesto são impressos como `[loader] warnin
 | --- | --- |
 | `pull NAME[:TAG\|@DIGEST]` | Baixa pelo WinHTTP do Windows (TLS e proxy vêm do Windows). Escolhe o manifesto `linux/amd64` de um índice, verifica o SHA-256 de cada blob e imprime a saída do Docker, terminando com as linhas `Digest:` e `Status:`. Com `-q`, imprime só a referência. |
 | `push NAME[:TAG]` | Envia para um registry. `-a` envia todas as tags de um repositório. |
-| `load [-i file] [-t name] [-q]` | Carrega um tar. Os nomes vêm de `RepoTags` ou da anotação OCI `ref.name`, ou de `-t`. Sem nenhum nome, falha: "the image carries no name: use load <tar> -t name[:tag]". |
+| `load [-i arquivo] [-t nome] [-q]` | Carrega um tar. Os nomes vêm de `RepoTags` ou da anotação OCI `ref.name`, ou de `-t`; uma imagem sem nenhum fica sem tag e imprime `Loaded image ID: sha256:<id>`. |
 | `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | Como no Docker; o `save` grava o arquivo do Docker 25 (um layout de imagem OCI com `manifest.json`) |
 | `login`, `logout` | As credenciais são armazenadas em `ELFO_HOME\auth.json` (`auths` em base64). Os aliases do Docker Hub mapeiam para `registry-1.docker.io`. |
 | `search` | Consulta o Docker Hub. `ELFO_HUB` substitui a URL base (usado pelos testes). |
+
+Uma imagem sem nome (`<none>`) é deixada por um `build`, `load`, `import` ou `commit` sem nome, e por um nome que passa para outra imagem; `images -f dangling=true` as lista, elas rodam e são removidas pelo ID, e `image prune` apaga as que nenhum contêiner usa (`-a`: toda imagem que nenhum contêiner usa).
 
 `builder prune` remove o [cache de build](#cache-de-build).
