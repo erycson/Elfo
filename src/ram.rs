@@ -109,6 +109,10 @@ struct Node {
     /// Where the content is while nothing changed or mapped it: in the image, mapped read-only at
     /// the same address in every process of the tree. 0 = in the segments. `len` bytes long.
     image: u64,
+    /// The file on an NFS server this is (see [`crate::nfs::client`]); 0 = none.
+    remote: u64,
+    /// The server's mark of the content last seen.
+    change: u64,
 }
 
 const SEAL_SEAL: u32 = 1;
@@ -238,6 +242,7 @@ fn maybe_delete(no: u64) {
     if n.names != 0 || n.owners.len() != 0 {
         return;
     }
+    crate::nfs::client::forget(n.remote);
     // SAFETY: the segments vector is of Seg.
     for s in unsafe { n.segs.slice::<Seg>() } {
         release_seg(s);
@@ -619,13 +624,83 @@ impl RamNode {
         self.seals() & (SEAL_WRITE | SEAL_WRITE_FUTURE) != 0
     }
 
-    /// File size in bytes.
-    pub fn size(&self) -> u64 {
+    /// The server's file this is, or 0.
+    pub fn remote(&self) -> u64 {
+        // SAFETY: a live node; the field is set before the file has a name.
+        unsafe { (*(self.no as *const Node)).remote }
+    }
+
+    pub fn define_remote(&self, file: u64) {
+        self.with(|n, _| n.remote = file);
+    }
+
+    /// The node this process has for the server's file `file`.
+    pub fn of_remote(file: u64) -> Option<Arc<RamNode>> {
+        let _t = common::lock();
+        let open: Vec<Arc<RamNode>> = nodes().values().filter_map(Weak::upgrade).collect();
+        open.into_iter().find(|n| n.remote() == file)
+    }
+
+    /// The same number in every process that maps the file.
+    pub fn address(&self) -> u64 {
+        self.no
+    }
+
+    /// Whether someone still has this file open or mapped, besides the one asking.
+    pub fn held(self: &Arc<Self>) -> bool {
+        let _t = common::lock();
+        // SAFETY: a live node; the owners vector is of u32.
+        let owners = unsafe { &*(self.no as *const Node) }.owners;
+        // SAFETY: same.
+        let others = unsafe { owners.slice::<u32>() }
+            .iter()
+            .any(|&p| p != self_pid() && crate::tree::alive(p));
+        others || Arc::strong_count(self) > 1
+    }
+
+    /// The server's size and content mark; whether the content changed since the last look.
+    pub fn remote_learned(&self, size: u64, change: u64) -> bool {
+        self.with(|n, _| {
+            n.len = size;
+            let changed = n.change != 0 && n.change != change;
+            n.change = change;
+            changed
+        })
+    }
+
+    /// A write reached `end` on the server.
+    pub fn remote_grown(&self, end: u64) {
+        self.with(|n, _| n.len = n.len.max(end));
+    }
+
+    /// The size last seen, without asking a server.
+    pub fn local_size(&self) -> u64 {
         self.with(|n, _| n.len)
     }
 
+    /// File size in bytes.
+    pub fn size(self: &Arc<Self>) -> u64 {
+        if self.remote() != 0 {
+            crate::nfs::client::revalidate(self);
+        }
+        self.local_size()
+    }
+
     /// Copies up to `buf.len()` bytes from `off`, limited to the file size.
+    pub fn read_checked(&self, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
+        match self.remote() {
+            0 => Ok(self.read_local(off, buf)),
+            _ => crate::nfs::client::read(self, off, buf),
+        }
+    }
+
+    /// The same, for a caller to whom a failure is the end of the file.
     pub fn read_at(&self, off: u64, buf: &mut [u8]) -> usize {
+        self.read_checked(off, buf).unwrap_or(0)
+    }
+
+    /// What is in this memory, which for a server's file is what was brought for its mappings.
+    pub fn read_local(&self, off: u64, buf: &mut [u8]) -> usize {
         self.with(|no, l| {
             if off >= no.len {
                 return 0;
@@ -699,6 +774,9 @@ impl RamNode {
     /// Writes `data` at `off`, extending the file if needed (the hole is left with zeros).
     pub fn write_at(&self, off: u64, data: &[u8]) -> Result<usize, i64> {
         let end = off.checked_add(data.len() as u64).ok_or(-ENOMEM)?;
+        if self.remote() != 0 {
+            return crate::nfs::client::write(self, off, data);
+        }
         self.meta.touched();
         self.with(|n, l| {
             if n.seals & (SEAL_WRITE | SEAL_WRITE_FUTURE) != 0
@@ -709,6 +787,11 @@ impl RamNode {
             Self::own(n, l)?;
             Self::put(n, l, off, data)
         })
+    }
+
+    /// Keeps in this memory what a server has at `off`, without telling it.
+    pub fn store_local(&self, off: u64, data: &[u8]) -> Result<(), i64> {
+        self.with(|n, l| Self::put(n, l, off, data).map(drop))
     }
 
     /// Where the content is in the mapped image, `(address, bytes)`, while nothing changed it.
@@ -779,7 +862,11 @@ impl RamNode {
 
     /// Sets the size: shrinks (returning the cut memory) or extends with zeros. As on
     /// Linux, what lies beyond the end ceases to exist even for whoever has the file mapped.
-    pub fn set_len(&self, new_len: u64) -> Result<(), i64> {
+    pub fn set_len(self: &Arc<Self>, new_len: u64) -> Result<(), i64> {
+        if self.remote() != 0 {
+            let none = (None, None);
+            return crate::nfs::client::set(self, None, none, Some(new_len), (None, None));
+        }
         self.meta.touched();
         self.with(|n, l| {
             if new_len < n.len && n.seals & SEAL_SHRINK != 0
@@ -825,6 +912,9 @@ impl RamNode {
 
     /// `fallocate(PUNCH_HOLE)`: zeroes [off, off+n) without changing the size and returns the memory.
     pub fn punch(&self, off: u64, n: u64) -> Result<(), i64> {
+        if self.remote() != 0 {
+            return Err(-crate::sys::errno::EOPNOTSUPP);
+        }
         self.meta.touched();
         self.with(|no, l| {
             Self::own(no, l)?;
@@ -859,7 +949,15 @@ impl RamNode {
 
     /// Section and offset that show the file from `off` (a page multiple), and how many
     /// bytes of address follow in it. `None`: beyond the end of the file.
-    pub fn span(&self, off: u64) -> Result<Option<(Arc<Section>, u64, u64)>, i64> {
+    pub fn span(self: &Arc<Self>, off: u64) -> Result<Option<(Arc<Section>, u64, u64)>, i64> {
+        if self.remote() != 0 {
+            // The pages of the rest of this segment come from the server.
+            let step = self.with(|n, _| n.step);
+            let end = self.local_size().min((off / step + 1) * step);
+            if off < end {
+                crate::nfs::client::fill(self, off / PAGE * PAGE, end)?;
+            }
+        }
         self.with(|n, l| {
             if off >= n.len {
                 return Ok(None);

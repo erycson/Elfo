@@ -59,8 +59,13 @@ When a named or anonymous volume (under `ELFO_HOME\volumes`) is empty, not read-
 | `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memory, shared by the containers that mount the volume at the same time (the first fills it with what its image has there); gone when the last one stops |
 | `type=none`, `o=bind`, `device=<folder>` | The folder of the host |
 | `type=cifs`, `device=//server/share[/dir]`, `o=username=,password=,domain=,addr=,vers=,port=` | The Windows share, through the Windows SMB client; without `username`, the credentials of your session. A `port` other than 445 needs Windows 11 24H2 or Server 2025. Windows negotiates the newest dialect both sides have: a `vers` newer than the server's fails the mount |
+| `type=nfs` or `nfs4`, `device=:/export`, `o=addr=,vers=,port=,mountport=,ro,soft,nolock` | The export of the server, through Elfo's own NFS client (no Windows feature or administrator needed) |
 
-`type=nfs` is refused when the container starts, and an option the driver does not know is refused at creation.
+An option the driver does not know is refused at creation.
+
+#### NFS
+
+Elfo speaks NFSv3 (with the mount protocol and, for locks, NLM) and NFSv4.0, 4.1 and 4.2, over TCP with `AUTH_SYS`; without `vers` it tries version 4 first and then 3. A mount is `hard` unless `soft` is given. The guest sees the server's files as they are at each lookup, listing and read, so what other clients change shows at once; an empty export receives the image's files of the mount point (unless `nocopy`); a file removed while open is kept under a `.nfs…` name until its last close; `fcntl` and `flock` locks are also taken on the server. What a program writes through a shared mapping reaches the server at `msync`, `munmap`, `close` and exit, and every 5 seconds. `sec=krb5` and `proto=udp` are refused.
 
 ## MAP_SHARED and write-back
 

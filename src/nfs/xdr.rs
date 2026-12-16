@@ -1,0 +1,213 @@
+//! XDR (RFC 4506) and ONC RPC over TCP (RFC 5531), as NFS speaks them.
+
+use crate::sys::errno::{EACCES, EIO};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::time::Duration;
+
+/// Bytes being encoded.
+#[derive(Default)]
+pub struct Out(pub Vec<u8>);
+
+impl Out {
+    pub fn u32(&mut self, v: u32) -> &mut Out {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+
+    pub fn u64(&mut self, v: u64) -> &mut Out {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+
+    pub fn flag(&mut self, v: bool) -> &mut Out {
+        self.u32(u32::from(v))
+    }
+
+    /// Fixed-length opaque data, padded to four bytes.
+    pub fn fixed(&mut self, b: &[u8]) -> &mut Out {
+        self.0.extend_from_slice(b);
+        self.0.resize(self.0.len().next_multiple_of(4), 0);
+        self
+    }
+
+    /// Variable-length opaque data (and strings).
+    pub fn bytes(&mut self, b: &[u8]) -> &mut Out {
+        self.u32(b.len() as u32);
+        self.fixed(b)
+    }
+}
+
+/// Bytes being decoded. A short message is an I/O error.
+pub struct In<'a>(pub &'a [u8]);
+
+impl<'a> In<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], i64> {
+        let padded = n.next_multiple_of(4);
+        if padded > self.0.len() {
+            return Err(-EIO);
+        }
+        let (head, rest) = self.0.split_at(padded);
+        self.0 = rest;
+        Ok(&head[..n])
+    }
+
+    pub fn u32(&mut self) -> Result<u32, i64> {
+        let b = self.take(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn u64(&mut self) -> Result<u64, i64> {
+        Ok(u64::from(self.u32()?) << 32 | u64::from(self.u32()?))
+    }
+
+    pub fn flag(&mut self) -> Result<bool, i64> {
+        Ok(self.u32()? != 0)
+    }
+
+    pub fn fixed(&mut self, n: usize) -> Result<&'a [u8], i64> {
+        self.take(n)
+    }
+
+    pub fn bytes(&mut self) -> Result<&'a [u8], i64> {
+        let n = self.u32()? as usize;
+        self.take(n)
+    }
+}
+
+/// The user a request is made as (`AUTH_SYS`).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Cred {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Longest reply accepted: a read of the largest size asked for, and its attributes.
+const MAX_REPLY: usize = 4 << 20;
+
+/// A connection to one RPC service.
+pub struct Rpc {
+    to: SocketAddrV4,
+    stream: Option<TcpStream>,
+    xid: u32,
+    /// Retry until the server answers (a `hard` mount).
+    pub persist: bool,
+}
+
+/// Connects from a reserved port when one is free: servers require it by default.
+fn connect(to: SocketAddrV4) -> std::io::Result<TcpStream> {
+    for port in (665..1024).rev().step_by(7) {
+        let from = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        match crate::nfs::bind::connect(from, to) {
+            Ok(s) => return Ok(s),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(e) => return Err(e),
+        }
+    }
+    TcpStream::connect_timeout(&to.into(), Duration::from_secs(10))
+}
+
+impl Rpc {
+    pub fn new(to: SocketAddrV4) -> Rpc {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.subsec_nanos());
+        Rpc {
+            to,
+            stream: None,
+            xid: seed ^ std::process::id() << 16,
+            persist: false,
+        }
+    }
+
+    /// Calls `procedure` and returns what follows the reply header. A broken connection is
+    /// made again once.
+    pub fn call(
+        &mut self,
+        program: u32,
+        version: u32,
+        procedure: u32,
+        cred: Cred,
+        args: &[u8],
+    ) -> Result<Vec<u8>, i64> {
+        self.xid = self.xid.wrapping_add(1);
+        let mut m = Out::default();
+        m.u32(0).u32(self.xid).u32(0).u32(2);
+        m.u32(program).u32(version).u32(procedure);
+        let mut auth = Out::default();
+        auth.u32(0).bytes(b"elfo").u32(cred.uid).u32(cred.gid);
+        auth.u32(1).u32(cred.gid);
+        m.u32(1).bytes(&auth.0);
+        m.u32(0).u32(0);
+        m.0.extend_from_slice(args);
+        let mark = 0x8000_0000 | (m.0.len() as u32 - 4);
+        m.0[..4].copy_from_slice(&mark.to_be_bytes());
+        let mut tries = 0;
+        loop {
+            match self.exchange(&m.0) {
+                Ok(reply) => return body(&reply),
+                Err(_) => self.stream = None,
+            }
+            tries += 1;
+            if tries > 1 {
+                if !self.persist {
+                    return Err(-EIO);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+
+    /// A fork child leaves the parent's connection alone and makes its own.
+    pub fn abandon(&mut self) {
+        std::mem::forget(self.stream.take());
+    }
+
+    fn exchange(&mut self, message: &[u8]) -> std::io::Result<Vec<u8>> {
+        if self.stream.is_none() {
+            let s = connect(self.to)?;
+            s.set_read_timeout(Some(Duration::from_secs(60)))?;
+            s.set_nodelay(true)?;
+            self.stream = Some(s);
+        }
+        let s = self.stream.as_mut().expect("connected above");
+        s.write_all(message)?;
+        loop {
+            let mut reply = Vec::new();
+            loop {
+                let mut mark = [0; 4];
+                s.read_exact(&mut mark)?;
+                let mark = u32::from_be_bytes(mark);
+                let n = (mark & 0x7FFF_FFFF) as usize;
+                if reply.len() + n > MAX_REPLY {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                let at = reply.len();
+                reply.resize(at + n, 0);
+                s.read_exact(&mut reply[at..])?;
+                if mark & 0x8000_0000 != 0 {
+                    break;
+                }
+            }
+            // A late answer to an earlier call is dropped.
+            if reply.get(..4) == Some(&self.xid.to_be_bytes()[..]) {
+                return Ok(reply);
+            }
+        }
+    }
+}
+
+/// The results of an accepted call.
+fn body(reply: &[u8]) -> Result<Vec<u8>, i64> {
+    let mut r = In(reply);
+    let (_xid, kind, status) = (r.u32()?, r.u32()?, r.u32()?);
+    if kind != 1 || status != 0 {
+        return Err(-EACCES);
+    }
+    let _flavor = r.u32()?;
+    let _verifier = r.bytes()?;
+    if r.u32()? != 0 {
+        return Err(-EIO);
+    }
+    Ok(r.0.to_vec())
+}

@@ -61,6 +61,7 @@ const OP_SCANNED: u8 = 16;
 const OP_CONTROL: u8 = 17;
 const OP_AUDIO: u8 = 18;
 const OP_INPUT: u8 = 19;
+const OP_NFS: u8 = 20;
 
 /// The file system controls the broker does for a guest, which a less privileged AppContainer
 /// is refused: reading and writing a link, marking a file sparse and freeing a range of it.
@@ -271,6 +272,13 @@ pub fn input(request: &[u8]) -> io::Result<Vec<u8>> {
     for &b in request {
         m.u8(b);
     }
+    call(&m)
+}
+
+/// A request on a mounted NFS volume (see [`crate::nfs::host`]).
+pub fn nfs(request: &[u8]) -> io::Result<Vec<u8>> {
+    let mut m = Msg::new(OP_NFS);
+    m.0.extend_from_slice(request);
     call(&m)
 }
 
@@ -1538,6 +1546,7 @@ impl Broker {
                 let request = q.get(1..).unwrap_or_default();
                 return Ok(crate::audio::host::request(request, access));
             }
+            OP_NFS => return Ok(crate::nfs::host::request(q.get(1..).unwrap_or_default())),
             OP_INPUT if self.devices.get().is_some_and(|d| d.2) => {
                 let give = |h: HANDLE| duplicate_for(h, target);
                 return crate::input::host::request(q.get(1..).unwrap_or_default(), &give);

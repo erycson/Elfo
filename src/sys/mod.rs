@@ -85,6 +85,8 @@ pub mod errno {
     pub const ENOPROTOOPT: i64 = 92;
     pub const EMSGSIZE: i64 = 90;
     pub const ENOTSOCK: i64 = 88;
+    pub const EMLINK: i64 = 31;
+    pub const ESTALE: i64 = 116;
 }
 
 const SYS_MMAP: u64 = 9;

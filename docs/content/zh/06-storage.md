@@ -59,8 +59,13 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 | `type=tmpfs`、`o=size=,mode=,uid=,gid=` | 内存，由同时挂载该卷的容器共享（第一个容器用其镜像中该路径的内容填充）；最后一个停止时消失 |
 | `type=none`、`o=bind`、`device=<文件夹>` | 主机上的文件夹 |
 | `type=cifs`、`device=//server/share[/dir]`、`o=username=,password=,domain=,addr=,vers=,port=` | Windows 共享，通过 Windows SMB 客户端访问；未给出 `username` 时使用你当前会话的凭据。445 以外的 `port` 需要 Windows 11 24H2 或 Server 2025。Windows 会协商双方都支持的最新方言：`vers` 高于服务器所支持版本时挂载失败 |
+| `type=nfs` 或 `nfs4`、`device=:/export`、`o=addr=,vers=,port=,mountport=,ro,soft,nolock` | 服务器的导出目录，通过 Elfo 自带的 NFS 客户端访问（不需要 Windows 功能或管理员权限） |
 
-`type=nfs` 在容器启动时被拒绝，驱动不认识的选项在创建卷时被拒绝。
+驱动不认识的选项在创建卷时被拒绝。
+
+#### NFS
+
+Elfo 支持 NFSv3（含挂载协议，锁使用 NLM）以及 NFSv4.0、4.1 和 4.2，基于 TCP 和 `AUTH_SYS`；未指定 `vers` 时先尝试版本 4，再尝试版本 3。除非指定 `soft`，挂载均为 `hard`。来宾在每次查找、列目录和读取时看到服务器上文件的当前状态，因此其他客户端的修改立即可见；空的导出目录会收到镜像在挂载点上的文件（指定 `nocopy` 时除外）；打开状态下被删除的文件以 `.nfs…` 名称保留到最后一次关闭；`fcntl` 和 `flock` 锁也会向服务器申请。程序通过共享映射写入的内容在 `msync`、`munmap`、`close` 和退出时送达服务器，并且每 5 秒写回一次。`sec=krb5` 和 `proto=udp` 被拒绝。
 
 ## MAP_SHARED 与回写
 

@@ -30,6 +30,20 @@ pub struct VolumeDecl {
     pub cache: Cache,
 }
 
+/// A volume an NFS server holds.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct NfsMount {
+    pub guest: String,
+    /// The volume's name, which the broker mounted it under.
+    pub name: String,
+    /// `device` and `addr`, for the guest's mount table.
+    pub source: String,
+    pub address: String,
+    pub read_only: bool,
+    /// Leave an empty volume empty.
+    pub nocopy: bool,
+}
+
 /// `build:` of a service: the Dockerfile build the image comes from.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Build {
@@ -98,6 +112,8 @@ pub struct Manifest {
     pub tmpfs: Vec<String>,
     /// Those of them that are volumes: the mount point, the volume and `nocopy`.
     pub shared_tmpfs: Vec<(String, String, bool)>,
+    /// The volumes of `type: nfs`, filled by [`crate::volume_driver::apply`].
+    pub nfs: Vec<NfsMount>,
     /// Per-process committed-memory limit, in bytes.
     pub memory: Option<u64>,
     /// Maximum number of simultaneous processes.

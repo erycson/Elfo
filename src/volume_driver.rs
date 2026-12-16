@@ -38,6 +38,8 @@ pub enum Backing {
     Cifs(PathBuf),
     /// `type: tmpfs`: memory, with these mount options.
     Tmpfs(String),
+    /// `type: nfs` or `nfs4`: a server's export, and `device` as written.
+    Nfs(crate::nfs::host::Options, String),
 }
 
 /// The value of `name=value` in the `o` option.
@@ -102,11 +104,10 @@ pub fn backing(options: &Map<String, Value>) -> Result<Backing, String> {
     }
     match kind {
         "cifs" | "smb3" => Ok(Backing::Cifs(unc(device, setting(o, "addr"))?)),
-        "nfs" | "nfs4" => Err(
-            "volume type nfs is not supported: Windows has no NFS client \
-                               without an optional feature"
-                .to_string(),
-        ),
+        "nfs" | "nfs4" => Ok(Backing::Nfs(
+            crate::nfs::host::options(kind, device, o)?,
+            device.to_string(),
+        )),
         other => Err(format!("volume type \"{other}\" is not supported")),
     }
 }
@@ -293,6 +294,12 @@ pub fn source(host: &Path, sign_in: bool) -> Result<Option<PathBuf>, String> {
             Some(below(p))
         }
         Backing::Tmpfs(_) => None,
+        Backing::Nfs(o, _) => {
+            if sign_in {
+                crate::nfs::host::mount(&name, &o)?;
+            }
+            None
+        }
     })
 }
 
@@ -313,11 +320,22 @@ pub fn apply(m: &mut Manifest) -> Result<(), String> {
             }
             None => {
                 let name = named(&host).map(|x| x.0).unwrap_or_default();
-                if let Backing::Tmpfs(o) = backing(&options_of(&name))? {
-                    crate::compose::tmpfs_options(&v.guest, &o, m)?;
-                    m.shared_tmpfs.push((v.guest.clone(), name, v.nocopy));
-                    m.tmpfs.push(v.guest);
+                match backing(&options_of(&name))? {
+                    Backing::Tmpfs(o) => {
+                        crate::compose::tmpfs_options(&v.guest, &o, m)?;
+                        m.shared_tmpfs.push((v.guest.clone(), name, v.nocopy));
+                    }
+                    Backing::Nfs(o, source) => m.nfs.push(crate::compose::NfsMount {
+                        guest: v.guest.clone(),
+                        name,
+                        source,
+                        address: o.address,
+                        read_only: o.read_only || v.only_read,
+                        nocopy: v.nocopy,
+                    }),
+                    _ => continue,
                 }
+                m.tmpfs.push(v.guest);
             }
         }
     }
@@ -384,6 +402,14 @@ mod tests {
             ])),
             Ok(Backing::Cifs(r"\\10.0.0.2\share\a".into()))
         );
+        assert!(matches!(
+            backing(&options(&[
+                ("type", "nfs"),
+                ("device", ":/x"),
+                ("o", "addr=h")
+            ])),
+            Ok(Backing::Nfs(..))
+        ));
         assert!(backing(&options(&[("type", "nfs"), ("device", ":/x")])).is_err());
         assert!(backing(&options(&[("type", "cifs")])).is_err());
         assert!(check(&options(&[("foo", "1")])).is_err());

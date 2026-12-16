@@ -25,6 +25,8 @@ enum Space {
     Sized(u64),
     /// A RAM prefix of `ELFO_TMPFS`.
     Ram,
+    /// The file system of an NFS server.
+    Nfs,
 }
 
 pub struct Mount {
@@ -46,6 +48,15 @@ pub struct Statfs {
 }
 
 static TABLE: OnceLock<Vec<Mount>> = OnceLock::new();
+
+/// The NFS volumes: point, source, type and options.
+static NFS: std::sync::Mutex<Vec<[String; 4]>> = std::sync::Mutex::new(Vec::new());
+
+/// Lists an NFS volume, before the guest starts.
+pub fn add_nfs(point: &str, source: &str, kind: &str, options: &str) {
+    let line = [point, source, kind, options].map(str::to_string);
+    NFS.lock().expect("nfs mounts").push(line);
+}
 
 fn mount(
     source: &str,
@@ -235,6 +246,14 @@ fn build() -> Vec<Mount> {
             ),
         );
     }
+    for (i, [point, source, kind, options]) in NFS.lock().expect("nfs mounts").iter().enumerate() {
+        let kind = if kind == "nfs4" { "nfs4" } else { "nfs" };
+        let dev = 0x400 + i as u64;
+        add(
+            &mut all,
+            mount(source, point, kind, options, dev, Space::Nfs),
+        );
+    }
     all
 }
 
@@ -310,11 +329,16 @@ pub fn statfs(path: &str) -> Option<Statfs> {
         "mqueue" => 0x1980_0202,
         "ext4" => 0xef53,
         "cifs" => 0xff53_4d42,
+        "nfs" | "nfs4" => 0x6969,
         _ => 0x5346_544e,
     };
     let (total, free) = match &m.space {
         Space::Empty => (0, 0),
         Space::Disk(host) => disk(host)?,
+        Space::Nfs => {
+            let u = crate::nfs::client::usage(&m.point)?;
+            (u.total, u.avail)
+        }
         // What is used is added up from the files.
         Space::Sized(size) => super::tmpfs_space(path).unwrap_or((*size, *size)),
         Space::Ram => {

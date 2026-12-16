@@ -709,6 +709,7 @@ fn end(code: u32) -> ! {
     crate::files::cache::on_exit();
     crate::sysv::end();
     // Shared writable mappings must go back to the file before exiting.
+    crate::nfs::client::finish();
     crate::mm::flush_shared();
     // A forked process tells its parent it ended before Windows takes it down, so what the parent
     // could notice is released here. With other threads still running, the parent waits for Windows.

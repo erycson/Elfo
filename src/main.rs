@@ -42,6 +42,7 @@ mod loader;
 mod mem;
 mod mm;
 mod neighbors;
+mod nfs;
 mod oom;
 mod pidns;
 mod plugins;

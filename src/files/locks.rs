@@ -405,6 +405,8 @@ struct Description {
     /// Identification across processes, given on first use.
     id: AtomicU64,
     key: OnceLock<Key>,
+    /// The server's file it was locked on, for a file of an NFS volume; 0 = none.
+    remote: AtomicU64,
 }
 
 /// Who this process is in the POSIX locks: if it never locked, closing a descriptor costs nothing.
@@ -429,6 +431,7 @@ impl Mark {
             desc: Arc::new(Description {
                 id: AtomicU64::new(0),
                 key: c,
+                remote: AtomicU64::new(0),
             }),
             h,
         }
@@ -490,6 +493,16 @@ impl Mark {
         }
     }
 
+    /// The name the server of the file `file` knows this lock's owner by. Closing what holds the
+    /// lock gives it back there too.
+    pub fn remote_owner(&self, class: Class, file: u64) -> u64 {
+        self.desc.remote.store(file, SeqCst);
+        match class {
+            Class::Posix => posix_owner(),
+            Class::Ofd | Class::Flock => 2 << 62 | self.id(),
+        }
+    }
+
     /// One attempt, without blocking. `wait` records that this process will keep trying (EDEADLK).
     pub fn attempt(&self, p: Request, wait: bool) -> Result<(), i64> {
         let owner = self.owner(p.class);
@@ -533,8 +546,16 @@ impl Mark {
     }
 }
 
+fn posix_owner() -> u64 {
+    1 << 62 | u64::from(std::process::id())
+}
+
 impl Drop for Mark {
     fn drop(&mut self) {
+        let file = self.desc.remote.load(SeqCst);
+        if file != 0 {
+            crate::nfs::client::release_locks(|f, o| f == file && o == posix_owner());
+        }
         // POSIX: closing any descriptor of the file releases the process's locks.
         if HAS_POSIX.load(SeqCst)
             && let Some(key) = self.key()
@@ -559,6 +580,9 @@ impl Drop for Description {
             return;
         }
         let who = self_pid();
+        if *self.remote.get_mut() != 0 {
+            crate::nfs::client::release_locks(|_, o| o == 2 << 62 | id);
+        }
         with(|t| {
             for r in &mut t.records {
                 if !r.free_slot() && r.class != Class::Posix as u32 && r.owner == id {

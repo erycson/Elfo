@@ -168,6 +168,12 @@ impl Space {
     }
 
     pub fn get(&self, path: &str) -> Option<RamEntry> {
+        crate::nfs::client::refresh(path);
+        self.local_get(path)
+    }
+
+    /// What the namespace has, without asking a server.
+    pub fn local_get(&self, path: &str) -> Option<RamEntry> {
         let _t = common::lock();
         let (space, path) = self.of(path);
         let i = space.search(path.as_bytes()).ok()?;
@@ -175,6 +181,7 @@ impl Space {
     }
 
     pub fn contains_key(&self, path: &str) -> bool {
+        crate::nfs::client::refresh(path);
         let _t = common::lock();
         let (space, path) = self.of(path);
         space.search(path.as_bytes()).is_ok()
@@ -225,6 +232,12 @@ impl Space {
     /// What is directly in the directory `prefix` (ending in "/"): the names, without it, and the
     /// entries. Costs by what is there, not by what is below: a subtree is jumped over.
     pub fn children(&self, prefix: &str) -> Vec<(String, RamEntry)> {
+        crate::nfs::client::refresh_dir(prefix);
+        self.local_children(prefix)
+    }
+
+    /// The same, without asking a server.
+    pub fn local_children(&self, prefix: &str) -> Vec<(String, RamEntry)> {
         let _t = common::lock();
         let (space, inside) = self.of(prefix);
         // SAFETY: list of `Name`, not changed while the lock is held.

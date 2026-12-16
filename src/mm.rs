@@ -1291,6 +1291,8 @@ pub fn munmap(addr: u64, len: u64) -> i64 {
     else {
         return -EINVAL;
     };
+    // What was written through a mapping of a server's file goes there before the view goes.
+    let _ = crate::nfs::client::flush_all();
     state(|st| remove(st, addr, end)).map_or_else(|e| e, |()| 0)
 }
 
@@ -1435,6 +1437,9 @@ pub fn mincore(addr: u64, len: u64, out: u64) -> i64 {
 /// msync: writes to the file the range of the shared disk views.
 pub fn msync(addr: u64, len: u64) -> i64 {
     let end = addr.saturating_add(align_up(len, PAGE));
+    if let Err(e) = crate::nfs::client::flush_all() {
+        return e;
+    }
     state(|st| write(st, addr, end)).map_or_else(|e| e, |()| 0)
 }
 

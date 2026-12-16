@@ -59,8 +59,13 @@ Cuando un volumen con nombre o anónimo (bajo `ELFO_HOME\volumes`) está vacío,
 | `type=tmpfs`, `o=size=,mode=,uid=,gid=` | Memoria, compartida por los contenedores que montan el volumen a la vez (el primero lo llena con lo que su imagen tiene ahí); desaparece cuando se detiene el último |
 | `type=none`, `o=bind`, `device=<carpeta>` | La carpeta del host |
 | `type=cifs`, `device=//servidor/recurso[/dir]`, `o=username=,password=,domain=,addr=,vers=,port=` | El recurso compartido de Windows, mediante el cliente SMB de Windows; sin `username`, las credenciales de su sesión. Un `port` distinto de 445 exige Windows 11 24H2 o Server 2025. Windows negocia el dialecto más nuevo que tengan ambos lados: un `vers` más nuevo que el del servidor hace fallar el montaje |
+| `type=nfs` o `nfs4`, `device=:/export`, `o=addr=,vers=,port=,mountport=,ro,soft,nolock` | El export del servidor, mediante el cliente NFS propio de Elfo (sin característica de Windows ni administrador) |
 
-`type=nfs` se rechaza al iniciar el contenedor, y una opción que el controlador no conoce se rechaza al crear el volumen.
+Una opción que el controlador no conoce se rechaza al crear el volumen.
+
+#### NFS
+
+Elfo habla NFSv3 (con el protocolo de montaje y, para los bloqueos, NLM) y NFSv4.0, 4.1 y 4.2, sobre TCP con `AUTH_SYS`; sin `vers` prueba la versión 4 y después la 3. El montaje es `hard` salvo que se indique `soft`. El invitado ve los archivos del servidor como están en cada búsqueda, listado y lectura, así que lo que cambian otros clientes se ve al momento; un export vacío recibe los archivos que la imagen tiene en el punto de montaje (salvo con `nocopy`); un archivo borrado mientras está abierto se conserva con un nombre `.nfs…` hasta el último cierre; los bloqueos `fcntl` y `flock` también se piden al servidor. Lo que un programa escribe por un mapeo compartido llega al servidor en `msync`, `munmap`, `close` y al salir, y cada 5 segundos. `sec=krb5` y `proto=udp` se rechazan.
 
 ## MAP_SHARED y escritura diferida
 
