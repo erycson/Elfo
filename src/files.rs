@@ -2242,12 +2242,24 @@ pub fn in_child() {
         }
     }
     with(|t| {
+        // What the epolls carry is open too, held once by its set and once by this list.
+        let carried = wait::carried(&t.fds);
+        for file in &carried {
+            for _ in 2..Arc::strong_count(file) {
+                // SAFETY: reference of a thread that does not exist in this process.
+                unsafe { Arc::decrement_strong_count(Arc::as_ptr(file)) };
+            }
+        }
+        let files = || {
+            t.fds
+                .iter()
+                .flatten()
+                .chain(carried.iter().map(Arc::as_ref))
+        };
         let mut masters: Vec<&Arc<pty::End>> = Vec::new();
-        let ptys: Vec<&Arc<pty::End>> = t
-            .fds
-            .iter()
+        let ptys: Vec<&Arc<pty::End>> = files()
             .filter_map(|e| match e {
-                Some(Fd::Pty(p)) => Some(p),
+                Fd::Pty(p) => Some(p),
                 _ => None,
             })
             .collect();
@@ -2258,13 +2270,13 @@ pub fn in_child() {
             }
         }
         adjust(ptys);
-        let pipes = t.fds.iter().filter_map(|e| match e {
-            Some(Fd::Pipe { f, .. }) => Some(f),
+        let pipes = files().filter_map(|e| match e {
+            Fd::Pipe { f, .. } => Some(f),
             _ => None,
         });
         adjust(pipes.collect());
-        let sockets = t.fds.iter().filter_map(|e| match e {
-            Some(Fd::Socket(s)) => Some(s),
+        let sockets = files().filter_map(|e| match e {
+            Fd::Socket(s) => Some(s),
             _ => None,
         });
         let sockets: Vec<&Arc<socket::Socket>> = sockets.collect();
@@ -2313,7 +2325,7 @@ pub fn attach_descriptors(fds: &[u64], to: u32) -> Result<(), i64> {
                     .ok_or(-EBADF)
             })
             .collect::<Result<_, _>>()?;
-        scm_rights::attach(scm_rights::pack(&inputs, to)?);
+        scm_rights::attach(scm_rights::pack(&t.fds, &inputs, to)?);
         Ok(())
     })
 }

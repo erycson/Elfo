@@ -1388,7 +1388,7 @@ fn containers_meet_in_a_volume() {
         let server = server.wait_with_output().expect("wait for the server");
         assert_eq!(
             String::from_utf8_lossy(&server.stdout),
-            "fifo written\npeer uid 0\nstream hello\nmemfd in memory\ntimer 1\nclosed memfd kept\ndatagram ping\ninotify\n",
+            "fifo written\npeer uid 0\nstream hello\nepoll 7\nmemfd in memory\ntimer 1\nclosed memfd kept\ndatagram ping\ninotify\n",
             "{volume}: {}",
             describe(&server)
         );

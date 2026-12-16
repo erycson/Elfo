@@ -5,6 +5,7 @@
 
 use super::pipe::PipeFile;
 use super::socket::Socket;
+use super::wait::{self, Carried, Interest};
 use super::{Dev, Fd, RamNode, locks};
 use crate::ram::{Cursor, common, common::Vector};
 use crate::sys::errno::*;
@@ -429,21 +430,54 @@ const RAM: u64 = 10;
 const MEM: u64 = 11;
 const DEV: u64 = 12;
 const PTY: u64 = 13;
+const EPOLL: u64 = 14;
+
+/// Epolls inside epolls, as deep as Linux lets them nest.
+const DEPTH: u32 = 5;
 
 const DEVS: [Dev; 5] = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random, Dev::Dxg];
 
-/// Whether what describes `e` is all in the descriptor's handle and in the memory every
-/// container shares.
-fn crosses_containers(e: &Fd, to: u32) -> bool {
-    match e {
+/// The registrations of the set of an epoll: `(fd, watched file, interest)`. With the table
+/// locked.
+fn registrations<'a>(
+    table: &'a [Option<Fd>],
+    set: &'a wait::Interests,
+) -> impl Iterator<Item = (u64, &'a Fd, Interest)> {
+    let own = set.own.iter().filter_map(|(&fd, &i)| {
+        let file = table.get(fd as usize)?.as_ref()?;
+        Some((fd, file, i))
+    });
+    own.chain(set.carried.iter().map(|c| (c.fd, &*c.file, c.interest)))
+}
+
+/// Whether `e` can go to the container of root `to`: what describes it is all in the
+/// descriptor's handles and in the memory every container shares.
+fn passable(e: &Fd, table: &[Option<Fd>], to: u32, depth: u32) -> Result<(), i64> {
+    let crosses = match e {
         Fd::Ram { node, .. } => node.reached_by(to),
         // Queues and watches are in the memory of one container.
         Fd::Object(o) => o.crosses_containers(),
+        Fd::Epoll(set) => {
+            if depth == DEPTH {
+                return Err(-ELOOP);
+            }
+            let set = wait::lock(set);
+            for (_, file, _) in registrations(table, &set) {
+                passable(file, table, to, depth + 1)?;
+            }
+            true
+        }
         _ => true,
+    };
+    if crosses || to == tree::root() {
+        Ok(())
+    } else {
+        Err(-EOPNOTSUPP)
     }
 }
 
-fn write(e: &Fd, to: u32, s: &mut Output, copies: &mut Vector, k: &mut u32) -> Result<(), i64> {
+/// Serializes `e`, which [`passable`] let through.
+fn write(e: &Fd, table: &[Option<Fd>], to: u32, s: &mut Output, copies: &mut Vector, k: &mut u32) {
     let mut handle = |s: &mut Output, copies: &mut Vector, h: HANDLE| {
         delivery(h, *k, to, copies);
         s.n(u64::from(*k));
@@ -569,10 +603,20 @@ fn write(e: &Fd, to: u32, s: &mut Output, copies: &mut Vector, k: &mut u32) -> R
             s.n(u64::from(p.master));
             s.n(u64::from(p.without_wait.load(Relaxed)));
         }
-        // An epoll talks about the descriptor numbers of whoever created it.
-        Fd::Epoll(_) => return Err(-EOPNOTSUPP),
+        // The numbers it talks about are the sender's: each watched file goes along.
+        Fd::Epoll(set) => {
+            s.n(EPOLL);
+            let set = wait::lock(set);
+            let all: Vec<_> = registrations(table, &set).collect();
+            s.n(all.len() as u64);
+            for (fd, file, i) in all {
+                for v in [fd, i.events.into(), i.data, i.seen.into(), i.stopped.into()] {
+                    s.n(v);
+                }
+                write(file, table, to, s, copies, k);
+            }
+        }
     }
-    Ok(())
 }
 
 fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
@@ -661,6 +705,21 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
                 name: e.text(),
             }
         }
+        EPOLL => {
+            let mut set = wait::Interests::default();
+            for _ in 0..e.n() {
+                let fd = e.n();
+                let interest = Interest {
+                    events: e.n() as u32,
+                    data: e.n(),
+                    seen: e.n() as u32,
+                    stopped: yes(e.n()),
+                };
+                let file = Arc::new(read(e, h));
+                set.carried.push(Carried { fd, file, interest });
+            }
+            Fd::Epoll(Arc::new(Mutex::new(set)))
+        }
         MEM => Fd::Mem {
             data: e.s(),
             pos: e.n() as usize,
@@ -676,10 +735,10 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
 // ----------------------------------------------------------------------------------------------
 // Packets
 
-/// Builds the packet with the descriptors of `fds`, for the container of root `to`.
-pub(super) fn pack(fds: &[&Fd], to: u32) -> Result<u64, i64> {
-    if to != tree::root() && !fds.iter().all(|e| crosses_containers(e, to)) {
-        return Err(-EOPNOTSUPP);
+/// Builds the packet with the descriptors `fds` of `table`, for the container of root `to`.
+pub(super) fn pack(table: &[Option<Fd>], fds: &[&Fd], to: u32) -> Result<u64, i64> {
+    for e in fds {
+        passable(e, table, to, 0)?;
     }
     let _t = lock();
     let block = allocate(size_of::<Package>()).ok_or(-ENOMEM)?;
@@ -689,17 +748,7 @@ pub(super) fn pack(fds: &[&Fd], to: u32) -> Result<u64, i64> {
     let mut k = 0;
     s.n(fds.len() as u64);
     for e in fds {
-        let before = s.b.len();
-        if let Err(r) = write(e, to, &mut s, &mut pkt.copies, &mut k) {
-            s.b.truncate(before);
-            s.b[..8].copy_from_slice(&0u64.to_le_bytes());
-            // SAFETY: byte vector.
-            for &b in &s.b {
-                pkt.data.push(b);
-            }
-            discard(block);
-            return Err(r);
-        }
+        write(e, table, to, &mut s, &mut pkt.copies, &mut k);
     }
     for &b in &s.b {
         pkt.data.push(b).ok_or(-ENOMEM)?;

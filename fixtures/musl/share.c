@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
@@ -117,6 +118,14 @@ static void serve(void) {
     close(file);
     CHECK(write(peer, "done", 4));
 
+    // An epoll of the other container, with the pipe it watches.
+    int set = receive_fd(peer);
+    CHECK(set);
+    struct epoll_event e = {0};
+    CHECK(epoll_wait(set, &e, 1, 5000));
+    printf("epoll %llu\n", (unsigned long long)e.data.u64);
+    close(set);
+
     int memory = receive_fd(peer), event = receive_fd(peer), timer = receive_fd(peer);
     int kept = receive_fd(peer);
     CHECK(memory);
@@ -210,6 +219,14 @@ static void connect_to(void) {
     memset(b, 0, sizeof b);
     CHECK(pread(file, b, sizeof b - 1, 0));
     printf("%s\n", b);
+
+    int watched[2], set = epoll_create1(0);
+    CHECK(set);
+    CHECK(pipe(watched));
+    CHECK(write(watched[1], "x", 1));
+    struct epoll_event e = {.events = EPOLLIN, .data.u64 = 7};
+    CHECK(epoll_ctl(set, EPOLL_CTL_ADD, watched[0], &e));
+    send_fd(s, set);
 
     int memory = memfd_create("passed", 0), event = eventfd(0, 0);
     int timer = timerfd_create(CLOCK_MONOTONIC, 0), kept = memfd_create("kept", 0);

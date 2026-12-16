@@ -77,7 +77,7 @@ fn until<T>(
         if watched.bells != 0 && listening.is_none() {
             let l = listening.insert(bell::listen(watched.bells));
             l.reset();
-            if wait::rang(&watched.belled) {
+            if wait::rang(watched) {
                 continue;
             }
         }

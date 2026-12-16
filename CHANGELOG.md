@@ -58,6 +58,8 @@ sound, game controllers, the graphics card and a much larger GUI.
 - Programs that shrink and grow their heap could find old data in it, and `mmap` failed after
   8 GiB.
 - Layers larger than 4 GiB had a wrong digest.
+- Passing an epoll descriptor over `SCM_RIGHTS` failed with `EOPNOTSUPP`; it now arrives with
+  the files it watches, also in another container.
 - Several hangs after `fork`, in sockets, signals and threads.
 - Parallel builds or versions of Elfo could remove each other's loader copy.
 - Datagram sockets now keep their replies apart for each destination.
