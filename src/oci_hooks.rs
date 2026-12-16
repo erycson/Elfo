@@ -256,8 +256,7 @@ fn run_command(
         .stdin(Stdio::from(File::open(&input).map_err(io)?))
         .stdout(Stdio::from(File::create(&out).map_err(io)?))
         .stderr(Stdio::from(File::create(&err).map_err(io)?));
-    let mut child = command
-        .spawn()
+    let (mut child, job) = crate::job::Job::spawn(&mut command)
         .map_err(|e| format!("fork/exec {}: {e}", hook.path))?;
     let start = Instant::now();
     let limit = hook.timeout.map(Duration::from_secs);
@@ -266,7 +265,8 @@ fn run_command(
             break Some(status);
         }
         if limit.is_some_and(|l| start.elapsed() >= l) {
-            let _ = child.kill();
+            // With what it started.
+            job.end();
             let _ = child.wait();
             break None;
         }

@@ -40,6 +40,7 @@ mod images;
 mod input;
 mod ipam;
 mod ipcns;
+mod job;
 mod json;
 mod layer;
 mod limits;

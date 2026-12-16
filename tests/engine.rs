@@ -1475,6 +1475,49 @@ fn cdi_hooks_run_as_runc_runs_them() {
     assert!(begin.elapsed().as_secs() < 25, "{:?}", begin.elapsed());
 }
 
+/// A Windows hook that runs past its time is ended with the processes it had started.
+#[test]
+fn a_late_windows_hook_takes_its_processes_with_it() {
+    let (home, ctx) = (folder("home-late"), folder("ctx-late"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let (hook, late, mark) = (ctx.join("hook.cmd"), ctx.join("late.cmd"), ctx.join("mark"));
+    let system = "%SystemRoot%\\System32";
+    std::fs::write(&hook, format!("@{system}\\cmd.exe /c \"%LATE%\"\r\n")).expect("write");
+    std::fs::write(
+        &late,
+        format!("@{system}\\ping.exe -n 5 127.0.0.1 >nul\r\n@echo late> \"%MARK%\"\r\n"),
+    )
+    .expect("write");
+    let specs = home.join("etc").join("cdi");
+    std::fs::create_dir_all(&specs).expect("specs");
+    let spec = serde_json::json!({
+        "cdiVersion": "0.6.0",
+        "kind": "elfo.test/dev",
+        "devices": [{"name": "late", "containerEdits": {"hooks": [{
+            "hookName": "createRuntime",
+            "path": r"C:\Windows\System32\cmd.exe",
+            "args": ["cmd", "/c", hook],
+            "env": [format!("LATE={}", late.display()), format!("MARK={}", mark.display())],
+            "timeout": 1,
+        }]}}],
+    });
+    std::fs::write(specs.join("late.json"), spec.to_string()).expect("spec");
+    let o = elfo(
+        &home,
+        &["run", "--rm", "--device=elfo.test/dev=late", "bb", "true"],
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("hook ran past specified timeout of 1.0s"),
+        "{}",
+        describe(&o)
+    );
+    // Past the moment the grandchild would have written.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(!mark.exists());
+}
+
 /// A start that fails leaves the container as Docker leaves it.
 #[test]
 fn a_failed_start_leaves_the_container_as_docker_does() {
