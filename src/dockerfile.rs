@@ -1002,6 +1002,7 @@ fn run(
     flags: &[String],
     env: &[(String, String)],
     forward: &[(String, String)],
+    valid_codes: &[i32],
 ) -> Result<(), String> {
     let shown = args.join(" ");
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1044,8 +1045,12 @@ fn run(
     command.env(crate::forward::VAR, lines);
     let status = run_status(command).map_err(|er| format!("RUN: {er}"))?;
     let result = (|| {
-        if !status.success() {
-            let code = status.code().unwrap_or(-1);
+        let code = status.code().unwrap_or(-1);
+        let valid = match valid_codes {
+            [] => status.success(),
+            codes => codes.contains(&code),
+        };
+        if !valid {
             return Err(format!(
                 "process \"{shown}\" did not complete successfully: exit code: {code}"
             ));
@@ -1392,7 +1397,7 @@ impl Builder<'_> {
                 let path = guest.split('\t').next().unwrap_or_default();
                 env.push(("SSH_AUTH_SOCK".to_string(), path.to_string()));
             }
-            run(e, args, &flags, &env, &mounted.forward)?;
+            run(e, args, &flags, &env, &mounted.forward, &[])?;
             mounted.save_caches(&e.nodes);
             mounted.remove(&mut e.nodes, &before);
             let layer = crate::build_cache::layer(&crate::build_cache::diff(&before, &e.nodes));

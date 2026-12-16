@@ -329,13 +329,14 @@ int main(void) {
     char base[80], run[80];
     source(&g, "docker-image://bb", base);
     char script[256];
-    snprintf(script, sizeof script, "echo %s $TOKEN > /out/greeting; echo root > /root.txt",
+    snprintf(script, sizeof script, "echo %s $TOKEN > /out/greeting; echo root > /root.txt; exit 3",
              greeting);
     str(&meta, 1, "/bin/busybox");
     str(&meta, 1, "sh");
     str(&meta, 1, "-c");
     str(&meta, 1, script);
     str(&meta, 3, "/");
+    bytes(&meta, 12, "\x00\x03", 2); // validExitCodes, packed
     msg(&exec, 1, &meta);
     num(&mount, 1, 0);
     str(&mount, 3, "/");

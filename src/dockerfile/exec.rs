@@ -112,6 +112,10 @@ impl Containers {
                 .map(|(guest, host)| format!("{host}\t{guest}\n"))
                 .collect();
             command.env(crate::forward::VAR, lines);
+            // Tty: the container gets a simulated terminal, as `run -t` does.
+            if proto::uint(init, 4) == 1 {
+                command.env("ELFO_TTY", "1");
+            }
         }
         for env in proto::all(meta, 2) {
             command.arg("-e").arg(String::from_utf8_lossy(env).as_ref());

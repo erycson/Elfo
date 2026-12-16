@@ -156,6 +156,30 @@ fn signed(data: &[u8], field: u32) -> i64 {
     proto::uint(data, field) as i64
 }
 
+/// A `repeated int32`, packed or not.
+fn integers(data: &[u8], field: u32) -> Vec<i32> {
+    let mut all = Vec::new();
+    for (f, value) in proto::fields(data) {
+        match value {
+            proto::Value::Int(n) if f == field => all.push(n as i32),
+            proto::Value::Bytes(packed) if f == field => {
+                let mut v = 0u64;
+                let mut shift = 0;
+                for &b in packed {
+                    v |= u64::from(b & 0x7f) << shift;
+                    shift = (shift + 7).min(63);
+                    if b & 0x80 == 0 {
+                        all.push(v as i32);
+                        (v, shift) = (0, 0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
 fn strings(data: &[u8], field: u32) -> Vec<String> {
     proto::all(data, field)
         .map(|s| String::from_utf8_lossy(s).into_owned())
@@ -596,7 +620,9 @@ impl<'a, 'b> Solver<'a, 'b> {
             }
             None => {
                 crate::progress::start(&args.join(" "));
-                super::run(&mut stage, args.clone(), &flags, &run_env, &mounted.forward)?;
+                let forward = &mounted.forward;
+                let codes = integers(meta, 12);
+                super::run(&mut stage, args.clone(), &flags, &run_env, forward, &codes)?;
                 mounted.save_caches(&stage.nodes);
                 let after = stage.nodes;
                 let mut layers = vec![Vec::new(); count];
