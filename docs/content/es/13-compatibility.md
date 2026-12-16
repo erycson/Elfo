@@ -31,7 +31,7 @@ Elfo sigue el comportamiento de Docker. Esta página lista lo que ya es igual y 
 - Las redes `macvlan` e `ipvlan` no alcanzan la red física: una MAC separada o una dirección nueva en la tarjeta requiere un controlador o derechos de administrador.
 - Los programas de Windows no alcanzan un puerto SCTP.
 - NFS con Kerberos: solo los enctypes AES; las credenciales son los archivos de `ELFO_HOME` (sin `rpc.gssd`, keyring del kernel ni cachés en directorio, PKINIT o FAST, ni referrals: el realm sale de `[domain_realm]` o `default_realm`); los tickets no se renuevan, así que la caché de un usuario hay que volver a crearla cuando caduca.
-- Un archivo de un volumen NFS, o un dispositivo de sonido, no puede pasarse a otro contenedor por `SCM_RIGHTS`.
+- Un archivo de un volumen NFS o un dispositivo de sonido pasado a otro contenedor por `SCM_RIGHTS` lo atiende el contenedor que lo envió: cuando este termina, las operaciones sobre él fallan con `EIO`. Un descriptor de mezclador o de MIDI recibido necesita el dispositivo de sonido en el contenedor que lo recibe.
 - [Hooks de CDI](08-containers.md#hooks-de-cdi): un hook Linux se ejecuta dentro del contenedor y no en el host, uno de Windows trabaja sobre una copia del rootfs y `poststop` no ve el rootfs.
 - Un epoll recibido por `SCM_RIGHTS` es una copia del epoll del remitente: un `epoll_ctl` posterior en un lado no lo ve el otro, y la copia mantiene abiertos los archivos que observa hasta que se cierra.
 - Los programas CUDA construidos sobre `libcudart`, incluido PyTorch, necesitan una imagen glibc y un host con WSL.

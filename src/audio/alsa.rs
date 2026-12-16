@@ -177,6 +177,16 @@ impl Sound {
         }
     }
 
+    /// Before the descriptor goes to another container, which `root` is.
+    pub fn send_away(&self, root: u32) {
+        match self {
+            Sound::Control(_) => {}
+            Sound::Pcm(p) => p.send_away(root),
+            Sound::Timer(t) => t.send_away(root),
+            Sound::Midi(m) => m.send_away(root),
+        }
+    }
+
     pub fn import(what: u64, no: u64) -> Sound {
         let is = |node: Node| what == u64::from(node.minor());
         if is(Node::Playback) || is(Node::Capture) {

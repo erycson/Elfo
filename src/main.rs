@@ -52,6 +52,7 @@ mod neighbors;
 mod nfs;
 mod oci_hooks;
 mod oom;
+mod peer;
 mod pidns;
 mod plugins;
 mod ports;

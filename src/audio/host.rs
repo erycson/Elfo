@@ -8,8 +8,9 @@ mod mixer;
 use super::midi;
 use super::{
     ALSA_STREAM, Access, CAPTURE, CLOSE, INFO, LOOPBACK, MIDI, MIXER, MIXER_MUTE, MIXER_VOLUME,
-    OPEN, READ, RESET, START, STOP, WRITE,
+    OFFER, OPEN, READ, RESET, START, STOP, WRITE,
 };
+use crate::peer;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex, Once};
@@ -364,6 +365,55 @@ pub fn request(data: &[u8], access: Access, caller: u32) -> Vec<u8> {
         watch(u32::from_le_bytes([id[0], id[1], id[2], id[3]]), caller);
     }
     answer(data, access).unwrap_or_else(|| vec![0])
+}
+
+/// A request of a guest, whose container may or may not have the devices. A stream received
+/// from another container is used through that one's process.
+pub fn guest(data: &[u8], access: Option<Access>, caller: u32) -> Option<Vec<u8>> {
+    let stream = data
+        .get(1..5)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .filter(|id| data.first() != Some(&MIDI) && id & ALSA_STREAM != 0);
+    if let Some(id) = stream {
+        let name = format!("sound-{id:08x}");
+        let here = STREAMS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id)
+            || peer::serves(&name);
+        if !here {
+            let mut asked = caller.to_le_bytes().to_vec();
+            asked.extend_from_slice(data);
+            if let Ok(reply) = peer::ask(&name, &asked) {
+                return Some(reply);
+            }
+        }
+        let access = access?;
+        if data.first() == Some(&OFFER) {
+            offer(id, &name, access);
+            return Some(vec![1]);
+        }
+        return Some(request(data, access, caller));
+    }
+    Some(request(data, access?, caller))
+}
+
+/// Lets other containers use the stream `id` as this one may.
+fn offer(id: u32, name: &str, access: Access) {
+    // Its holder may now be in another container: who uses it next is watched.
+    OWNERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    peer::serve(name, move |asked| {
+        let Some((caller, data)) = asked.split_first_chunk::<4>() else {
+            return vec![0];
+        };
+        if data.get(1..5) != Some(&id.to_le_bytes()) {
+            return vec![0];
+        }
+        if data.first() == Some(&OFFER) {
+            return vec![1];
+        }
+        request(data, access, u32::from_le_bytes(*caller))
+    });
 }
 
 /// Streams of ALSA devices and the process that last used each: a killed program closes

@@ -5,8 +5,9 @@
 use super::krb5::{self, rpcsec};
 use super::xdr::{Cred, In, Out};
 use super::{Fh, Kind, Lock, New, Protocol, Set, Stat, Time, v3::V3, v4::V4};
-use crate::sys::errno::{EINVAL, EIO, ENOENT, EPERM, EROFS, ESTALE};
+use crate::sys::errno::{EACCES, EINVAL, EIO, ENOENT, EPERM, EROFS, ESTALE};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
@@ -27,6 +28,8 @@ pub(super) mod op {
     pub const UNLOCK: u32 = 13;
     pub const SILLY: u32 = 14;
     pub const FORGET: u32 = 15;
+    /// The file may be asked about by other containers from now on.
+    pub const OFFER: u32 = 16;
 }
 
 /// The `o` option of a mount, as `mount.nfs` reads it.
@@ -580,19 +583,68 @@ fn run(request: &[u8], out: &mut Out) -> Result<(), i64> {
             .iter()
             .position(|m| m.name.as_bytes() == name)
             .ok_or(-ENOENT)?;
-        out.u32(at as u32);
+        out.u32(number(at));
         let mounted = all[at].mounted.lock().expect("nfs mount");
         out.u32(mounted.version).u32(mounted.transport);
         return Ok(());
     }
-    let index = r.u32()? as usize;
+    let index = r.u32()?;
+    // A file received from another container: its volume is mounted by that one's process.
+    if index >> 8 != std::process::id() {
+        let reply = crate::peer::ask(&pipe(index), request).map_err(|_| -EIO)?;
+        let mut reply = In(&reply);
+        return match reply.u32()? {
+            0 => {
+                out.0.extend_from_slice(reply.0);
+                Ok(())
+            }
+            e => Err(-i64::from(e)),
+        };
+    }
+    if code == op::OFFER {
+        offer(index, r.u32()?);
+        return Ok(());
+    }
     let mounted = {
         let all = MOUNTS.lock().expect("nfs mounts");
-        Arc::clone(&all.get(index).ok_or(-ENOENT)?.mounted)
+        let at = (index & 0xff) as usize;
+        Arc::clone(&all.get(at).ok_or(-ENOENT)?.mounted)
     };
     let mut m = mounted.lock().expect("nfs mount");
     m.proto.renew();
     m.run(code, cred, &mut r, out)
+}
+
+/// The number of a volume: the process that mounted it, which no other has, and its place there.
+fn number(at: usize) -> u32 {
+    std::process::id() << 8 | at as u32
+}
+
+/// The files of volumes of this process that other containers may ask about, as (volume, file).
+static SENT: Mutex<BTreeSet<(u32, u32)>> = Mutex::new(BTreeSet::new());
+
+/// The name of the pipe of a volume.
+fn pipe(mount: u32) -> String {
+    format!("nfs-{mount:08x}")
+}
+
+/// Answers other containers about this file from now on.
+fn offer(mount: u32, file: u32) {
+    SENT.lock().expect("sent files").insert((mount, file));
+    crate::peer::serve(&pipe(mount), |asked| {
+        // A request begins with the operation, the user, the group, the volume and the file.
+        let mut r = In(asked);
+        let mut word = || r.u32().ok();
+        let about = (|| {
+            let (_, _, _) = (word()?, word()?, word()?);
+            Some((word()?, word()?))
+        })();
+        if about.is_some_and(|f| SENT.lock().expect("sent files").contains(&f)) {
+            request(asked)
+        } else {
+            (EACCES as u32).to_be_bytes().to_vec()
+        }
+    });
 }
 
 /// Answers a request: the errno (0 for none) and the results.

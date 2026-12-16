@@ -1647,13 +1647,11 @@ impl Broker {
                 return crate::gui::host::request(q.get(1..).unwrap_or_default(), &give);
             }
             OP_AUDIO => {
-                let Some(access) = self.devices.get().and_then(|d| d.1) else {
-                    return Err(denied());
-                };
+                let access = self.devices.get().and_then(|d| d.1);
                 let request = q.get(1..).unwrap_or_default();
                 // SAFETY: the handle of the verified guest.
                 let caller = unsafe { GetProcessId(target) };
-                return Ok(crate::audio::host::request(request, access, caller));
+                return crate::audio::host::guest(request, access, caller).ok_or_else(denied);
             }
             OP_NFS => return Ok(crate::nfs::host::request(q.get(1..).unwrap_or_default())),
             OP_HOOK => {

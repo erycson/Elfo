@@ -184,11 +184,6 @@ impl Object {
         }
     }
 
-    /// Whether it can go to a process of another container over `SCM_RIGHTS`.
-    pub fn crosses_containers(&self) -> bool {
-        !matches!(self.kind, Kind::Sound(_))
-    }
-
     /// For `SCM_RIGHTS`: kind, two data words and the handle, if any.
     pub fn export(&self) -> ([u64; 3], Option<HANDLE>) {
         let esp = u64::from(self.without_wait.load(Relaxed)) << 8;
@@ -299,8 +294,10 @@ impl Object {
 
     /// Before the descriptor goes to the container of root `root`.
     pub fn deliver_to(&self, root: u32) {
-        if let Kind::Event { node, .. } | Kind::Clock { node, .. } = &self.kind {
-            node.deliver_to(root);
+        match &self.kind {
+            Kind::Event { node, .. } | Kind::Clock { node, .. } => node.deliver_to(root),
+            Kind::Sound(s) if root != crate::tree::root() => s.send_away(root),
+            _ => {}
         }
     }
 

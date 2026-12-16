@@ -31,7 +31,7 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 - `macvlan` and `ipvlan` networks do not reach the physical network: a separate MAC or a new address on the card needs a driver or administrator rights.
 - Windows programs cannot reach an SCTP port.
 - NFS with Kerberos: only the AES enctypes; credentials are the files in `ELFO_HOME` (no `rpc.gssd`, kernel keyring or directory caches, PKINIT or FAST, nor referrals: the realm comes from `[domain_realm]` or `default_realm`); tickets are not renewed, so a user's cache has to be made again when it ends.
-- A file of an NFS volume, or a sound device, cannot be passed to another container over `SCM_RIGHTS`.
+- A file of an NFS volume or a sound device passed to another container over `SCM_RIGHTS` is served by the container that sent it: once that one ends, operations on it fail with `EIO`. A received mixer or MIDI descriptor needs the sound device in the receiving container.
 - [CDI hooks](08-containers.md#cdi-hooks): a Linux hook runs inside the container instead of on the host, a Windows one works on a copy of the rootfs, and `poststop` sees no rootfs.
 - An epoll received over `SCM_RIGHTS` is a copy of the sender's: a later `epoll_ctl` on one side is not seen by the other, and it keeps the files it watches open until it is closed.
 - CUDA programs built on `libcudart`, PyTorch included, need a glibc image and a host with WSL.

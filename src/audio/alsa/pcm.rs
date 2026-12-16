@@ -8,7 +8,7 @@
 //! status (where the stream is) and the control (how far the program got).
 
 use super::super::server::{Layout, default_map, host, le};
-use super::super::{ALSA_STREAM, CAPTURE, CLOSE, OPEN, READ, RESET, START, STOP, WRITE};
+use super::super::{ALSA_STREAM, CAPTURE, CLOSE, OFFER, OPEN, READ, RESET, START, STOP, WRITE};
 use super::refine::{FORMATS, Params, SIZE};
 use super::{card, pump};
 use crate::ram::RamNode;
@@ -363,6 +363,25 @@ impl Pcm {
     pub fn export(&self) -> u64 {
         self.ring.in_flight();
         self.pages.in_flight()
+    }
+
+    /// Before the descriptor goes to another container: the state goes to the memory both
+    /// reach, and the stream may be used from there.
+    pub fn send_away(&self, root: u32) {
+        for node in [&self.pages, &self.ring] {
+            if node.migrate().is_ok() {
+                node.deliver_to(root);
+            }
+        }
+        // Where the ring is now, for whoever receives the descriptor.
+        {
+            let _mine = self.lock.lock().expect("stream");
+            let _others = card::lock_stream(self.capture);
+            let mut s = self.read_state();
+            s.ring = self.ring.number();
+            self.write_state(&s);
+        }
+        host(OFFER, self.stream, &[], &[]);
     }
 
     pub fn import(capture: bool, no: u64) -> Arc<Pcm> {

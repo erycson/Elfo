@@ -450,30 +450,18 @@ fn registrations<'a>(
     own.chain(set.carried.iter().map(|c| (c.fd, &*c.file, c.interest)))
 }
 
-/// Whether `e` can go to the container of root `to`: what describes it is all in the
-/// descriptor's handles and in the memory every container shares.
-fn passable(e: &Fd, table: &[Option<Fd>], to: u32, depth: u32) -> Result<(), i64> {
-    let crosses = match e {
-        // A file of memory goes to the bus when sent; a server's stays where its client is.
-        Fd::Ram { node, .. } => node.remote() == 0 || node.reached_by(to),
-        Fd::Object(o) => o.crosses_containers(),
-        Fd::Epoll(set) => {
-            if depth == DEPTH {
-                return Err(-ELOOP);
-            }
-            let set = wait::lock(set);
-            for (_, file, _) in registrations(table, &set) {
-                passable(file, table, to, depth + 1)?;
-            }
-            true
+/// Whether `e` can be sent: all of it can, but an epoll nested deeper than Linux lets it.
+fn passable(e: &Fd, table: &[Option<Fd>], depth: u32) -> Result<(), i64> {
+    if let Fd::Epoll(set) = e {
+        if depth == DEPTH {
+            return Err(-ELOOP);
         }
-        _ => true,
-    };
-    if crosses || to == tree::root() {
-        Ok(())
-    } else {
-        Err(-EOPNOTSUPP)
+        let set = wait::lock(set);
+        for (_, file, _) in registrations(table, &set) {
+            passable(file, table, depth + 1)?;
+        }
     }
+    Ok(())
 }
 
 /// Serializes `e`, which [`passable`] let through; fails only without memory to move a file.
@@ -578,6 +566,9 @@ fn write(
         } => {
             if to != tree::root() {
                 if !node.reached_by(to) {
+                    if node.remote() != 0 {
+                        crate::nfs::client::offer(node.remote());
+                    }
                     node.migrate()?;
                 }
                 pos.migrate_for(to);
@@ -752,7 +743,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
 /// Builds the packet with the descriptors `fds` of `table`, for the container of root `to`.
 pub(super) fn pack(table: &[Option<Fd>], fds: &[&Fd], to: u32) -> Result<u64, i64> {
     for e in fds {
-        passable(e, table, to, 0)?;
+        passable(e, table, 0)?;
     }
     let _t = lock();
     let block = allocate(size_of::<Package>()).ok_or(-ENOMEM)?;

@@ -103,6 +103,8 @@ sound, game controllers, the graphics card and a much larger GUI.
   `SCM_RIGHTS` failed with `EOPNOTSUPP`; both now share the file.
 - `inotify` and POSIX message queue descriptors could not be passed to another container over
   `SCM_RIGHTS`.
+- A file of an NFS volume and a sound device can now be passed to another container over
+  `SCM_RIGHTS`, also to one that has neither the volume nor the device.
 - Passing an epoll descriptor over `SCM_RIGHTS` failed with `EOPNOTSUPP`; it now arrives with
   the files it watches, also in another container.
 - Several hangs after `fork`, in sockets, signals and threads.

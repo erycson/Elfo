@@ -601,6 +601,11 @@ pub fn in_child() {
     }
 }
 
+/// Before a descriptor of `file` goes to another container, which asks this one about it.
+pub fn offer(file: u64) {
+    let _ = call(&on(op::OFFER, file).0);
+}
+
 /// The last holder of a file is gone: a removed one is now removed on the server.
 pub fn forget(file: u64) {
     if file != 0 {

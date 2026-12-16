@@ -169,3 +169,69 @@ fn ladspa_plugins_run_with_the_c_library_of_the_image() {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+/// A PCM device sent to another container (`SCM_RIGHTS`) is used by one that was not given the
+/// card, on the stream of the one that was.
+#[test]
+fn a_device_sent_to_another_container() {
+    let alsa = fixture("musl/alsa");
+    if !alsa.is_file() {
+        return;
+    }
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-audio-sent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (home, ctx, played) = (tmp.join("home"), tmp.join("ctx"), tmp.join("played.f32"));
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::copy(alsa, ctx.join("alsa")).unwrap();
+    std::fs::write(ctx.join("Dockerfile"), "FROM scratch\nCOPY alsa /alsa\n").unwrap();
+    let elfo = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_elfo"));
+        c.args(args)
+            .env("ELFO_HOME", &home)
+            .env("ELFO_AUDIO_TEST", &played)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        c
+    };
+    for args in [
+        &["build", "-t", "snd:1", ctx.to_str().unwrap()][..],
+        &["volume", "create", "meet"],
+    ] {
+        let o = elfo(args).output().unwrap();
+        assert!(o.status.success(), "{}", describe(&o));
+    }
+    let meet = "meet:/meet";
+    let taker = elfo(&["run", "--rm", "-v", meet, "snd:1", "/alsa", "take", "/meet"])
+        .spawn()
+        .unwrap();
+    let gave = elfo(&[
+        "run", "--rm", "--device", "/dev/snd", "-v", meet, "snd:1", "/alsa", "give", "/meet",
+    ])
+    .output()
+    .unwrap();
+    let took = taker.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&took.stdout),
+        "took 1 1 1\n",
+        "{} {}",
+        describe(&took),
+        describe(&gave)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&gave.stdout),
+        "gave 480\n",
+        "{}",
+        describe(&gave)
+    );
+    let played = std::fs::read(played).unwrap();
+    let heard = played
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|b| f32::from_le_bytes(**b) == 0.25)
+        .count();
+    assert_eq!(heard, 480 * 2);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

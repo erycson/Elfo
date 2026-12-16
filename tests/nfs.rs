@@ -447,3 +447,57 @@ fn locks_taken_back_from_a_restarted_server() {
         }
     }
 }
+
+/// A file of a volume goes to a container that does not mount it (`SCM_RIGHTS`), which reads,
+/// writes, locks and maps it.
+#[test]
+fn files_sent_to_another_container() {
+    let share = fixture("musl/share");
+    let Some(home) = image("send") else { return };
+    if !share.is_file() {
+        return;
+    }
+    let ctx = home.with_file_name("ctx");
+    std::fs::copy(share, ctx.join("share")).expect("copy");
+    std::fs::write(ctx.join("Dockerfile"), "FROM bb:1\nCOPY share /bin/share\n").expect("write");
+    ok(
+        &home,
+        &["build", "-t", "send:1", ctx.to_str().expect("utf8")],
+    );
+    // Version 3 asks the portmapper where the lock manager is.
+    let Some(server) = Server::start(Ipv4Addr::new(127, 0, 0, 79), true) else {
+        return;
+    };
+    for vers in ["vers=3", "vers=4.2"] {
+        let (nfs, meet) = (format!("n{}", &vers[5..]), format!("meet{}", &vers[5..]));
+        volume_at(&home, &nfs, "127.0.0.79", server.port, vers);
+        ok(&home, &["volume", "create", &meet]);
+        let meet = format!("{meet}:/meet");
+        let taker = command(
+            &home,
+            &[
+                "run", "--rm", "-v", &meet, "send:1", "share", "take", "/meet",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+        let nfs = format!("{nfs}:/n");
+        let file = format!("/n/sent{}", &vers[5..]);
+        let gave = ok(
+            &home,
+            &[
+                "run", "--rm", "-v", &meet, "-v", &nfs, "send:1", "share", "give", "/meet", &file,
+            ],
+        );
+        let took = taker.wait_with_output().expect("wait");
+        assert_eq!(
+            String::from_utf8_lossy(&took.stdout),
+            "mine, , size 6\nmapped mine, and theirs\n",
+            "{vers}: {}",
+            describe(&took)
+        );
+        assert_eq!(gave, "mine, and theirs, position 16\n", "{vers}");
+    }
+}

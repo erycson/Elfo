@@ -129,6 +129,13 @@ impl Midi {
         self.node.in_flight()
     }
 
+    /// Before the descriptor goes to another container.
+    pub fn send_away(&self, root: u32) {
+        if self.node.migrate().is_ok() {
+            self.node.deliver_to(root);
+        }
+    }
+
     pub fn import(raw: bool, no: u64) -> Midi {
         Midi {
             node: RamNode::receive(no),

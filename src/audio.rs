@@ -26,6 +26,8 @@ const INFO: u8 = 7;
 const MIXER: u8 = 8;
 const MIXER_VOLUME: u8 = 9;
 const MIXER_MUTE: u8 = 10;
+/// The stream may be used by other containers from now on: its descriptor goes to one.
+const OFFER: u8 = 11;
 
 /// Set in the numbers of the streams of the ALSA devices, apart from those of the server.
 const ALSA_STREAM: u32 = 0x8000_0000;

@@ -256,6 +256,55 @@ static void give_watches(int s) {
     printf("watched\n");
 }
 
+// A file only the other container reaches, as one of a volume of NFS: `share take DIR` receives
+// it and `share give DIR FILE` sends it.
+static void take_file(void) {
+    char b[64] = {0};
+    int stream = bound(SOCK_STREAM, at("files"));
+    CHECK(listen(stream, 1));
+    int s = accept(stream, 0, 0);
+    CHECK(s);
+    int fd = receive_fd(s);
+    CHECK(fd);
+    CHECK(read(fd, b, 6));
+    struct stat st;
+    CHECK(fstat(fd, &st));
+    printf("%s, size %ld\n", b, (long)st.st_size);
+    // The position is shared: this goes on from where the read stopped.
+    CHECK(write(fd, "and theirs", 10));
+    CHECK(fsync(fd));
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    CHECK(fcntl(fd, F_SETLK, &lock));
+    char *map = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK((long)map);
+    printf("mapped %.16s\n", map);
+    close(fd);
+    CHECK(write(s, "done", 4));
+}
+
+static void give_file(const char *file) {
+    char b[64] = {0};
+    struct sockaddr_un a;
+    socklen_t n = address(&a, at("files"));
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    for (int i = 0; connect(s, (struct sockaddr *)&a, n); i++) {
+        if (i > 1000) {
+            printf("nobody there\n");
+            exit(1);
+        }
+        usleep(10000);
+    }
+    int fd = open(file, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    CHECK(fd);
+    CHECK(write(fd, "mine, ", 6));
+    CHECK(lseek(fd, 0, SEEK_SET));
+    send_fd(s, fd);
+    CHECK(read(s, b, 4));
+    memset(b, 0, sizeof b);
+    CHECK(pread(fd, b, sizeof b - 1, 0));
+    printf("%s, position %ld\n", b, (long)lseek(fd, 0, SEEK_CUR));
+}
+
 static void serve(void) {
     char b[64] = {0};
     CHECK(mkfifo(at("fifo"), 0600));
@@ -452,11 +501,15 @@ static void connect_to(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3)
+    if (argc < 3)
         return 2;
     setvbuf(stdout, 0, _IOLBF, 0);
     snprintf(dir, sizeof dir, "%s", argv[2]);
-    if (!strcmp(argv[1], "serve"))
+    if (!strcmp(argv[1], "take"))
+        take_file();
+    else if (!strcmp(argv[1], "give") && argc == 4)
+        give_file(argv[3]);
+    else if (!strcmp(argv[1], "serve"))
         serve();
     else
         connect_to();

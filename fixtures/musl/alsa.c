@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -332,9 +333,51 @@ static void files(void) {
   printf("proc %d\n", open("/proc/asound/cards", O_RDONLY) < 0);
 }
 
-int main(void) {
+// Between containers that share the folder `dir`: the one with the card opens a device and
+// sends it (`alsa give DIR`) to the one without it (`alsa take DIR`), which plays on it.
+static void meet(const char *role, const char *dir) {
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  snprintf(a.sun_path, sizeof a.sun_path, "%s/card", dir);
+  int s = socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(s >= 0);
+  static int16_t tone[PERIOD * 2];
+  for (int k = 0; k < PERIOD * 2; k++)
+    tone[k] = 8192;
+  if (!strcmp(role, "take")) {
+    CHECK(bind(s, (struct sockaddr *)&a, sizeof a) == 0 && listen(s, 1) == 0);
+    int peer = accept(s, 0, 0);
+    CHECK(peer >= 0);
+    int fd = receive_fd(peer);
+    int prepared = state_of(fd) == SNDRV_PCM_STATE_PREPARED;
+    int wrote = write(fd, tone, sizeof tone) == sizeof tone;
+    int drained = ioctl(fd, SNDRV_PCM_IOCTL_DRAIN) == 0;
+    printf("took %d %d %d\n", prepared, wrote, drained);
+    close(fd);
+    CHECK(write(peer, "k", 1) == 1);
+    return;
+  }
+  for (int i = 0; connect(s, (struct sockaddr *)&a, sizeof a); i++) {
+    CHECK(i < 1000);
+    usleep(10000);
+  }
+  int fd = open_pcm("/dev/snd/pcmC0D0p", SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+  start_at(fd, 1);
+  send_fd(s, fd);
+  char byte;
+  CHECK(read(s, &byte, 1) == 1);
+  struct snd_pcm_status status;
+  CHECK(ioctl(fd, SNDRV_PCM_IOCTL_STATUS, &status) == 0);
+  printf("gave %lu\n", (unsigned long)status.appl_ptr);
+  close(fd);
+}
+
+int main(int argc, char **argv) {
   alarm(30);
   setvbuf(stdout, 0, _IOLBF, 0);
+  if (argc == 3) {
+    meet(argv[1], argv[2]);
+    return 0;
+  }
   files();
   mixer();
   play();
