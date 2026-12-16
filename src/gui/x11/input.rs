@@ -100,8 +100,6 @@ impl Passive {
 }
 
 pub struct State {
-    /// What was dropped from Windows, on its way to a program.
-    pub(super) drag: Option<super::dnd::Drag>,
     /// Four levels for each evdev code.
     keysyms: Vec<u32>,
     /// What `ChangeKeyboardMapping` put over the layout.
@@ -142,7 +140,6 @@ pub struct State {
 impl State {
     pub fn new(keysyms: Vec<u32>) -> State {
         State {
-            drag: None,
             blank: Rc::new(Shape::Image {
                 w: 0,
                 h: 0,
@@ -259,7 +256,28 @@ struct Device {
 impl X11 {
     // ───────────── from the window server ─────────────
 
+    /// The pointer of an X drag moved over the server's window, to a place of the screen.
+    pub(super) fn pointer_to_proxy(&mut self, x: i32, y: i32) {
+        self.input.pointer = None;
+        let moved = (x, y) != self.input.root;
+        self.input.root = (x, y);
+        self.pointer_moved_under();
+        if moved {
+            self.motion();
+        }
+    }
+
+    /// The button of an X drag was released over the server's window.
+    pub fn proxy_release(&mut self) {
+        self.button(1, false);
+        self.dnd.source = false;
+    }
+
     pub fn host_event(&mut self, kind: u32, host: u32, a: i32, b: i32, c: u32) {
+        // Also over the windows of others, where this one has no window.
+        if kind == E_BUTTON && b == 0 {
+            self.dnd.source = false;
+        }
         let Some(window) = self.hosted(host) else {
             return;
         };
@@ -475,6 +493,9 @@ impl X11 {
     /// The deepest window at the pointer. Only Windows knows which window is on top, so the
     /// search starts at the one it named.
     pub(super) fn pointer_window(&self) -> u32 {
+        if self.proxied() {
+            return super::dnd::PROXY;
+        }
         let Some(mut at) = self.input.pointer.and_then(|h| self.hosted(h)) else {
             return ROOT;
         };
@@ -725,7 +746,7 @@ impl X11 {
         self.send_device(&event, under, want, state, false);
     }
 
-    fn button(&mut self, button: u8, pressed: bool) {
+    pub(super) fn button(&mut self, button: u8, pressed: bool) {
         let state = self.state_bits();
         let bit = if button <= 5 { 0x80u16 << button } else { 0 };
         if pressed {

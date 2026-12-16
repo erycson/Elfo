@@ -1168,13 +1168,15 @@ fn drag_motion(from: HWND, l: LPARAM) {
         WindowFromPoint(at)
     };
     let id = state(|s| s.ids.get(&(under as usize)).copied());
+    let screen = (at.x as u16 as u32) | (at.y as u16 as u32) << 16;
     if let Some(id) = id {
         // SAFETY: a window of this thread.
         unsafe { ScreenToClient(under, &mut at) };
         if let Some(old) = state(|s| s.inside.replace(id)).filter(|&old| old != id) {
             emit(E_LEAVE, old, 0, 0, 0);
         }
-        emit(E_MOTION, id, at.x, at.y, 0);
+        // With the place on the screen, where a program may move what it shows of the drag.
+        emit(E_MOTION, id, at.x, at.y, screen);
     } else {
         if let Some(old) = state(|s| s.inside.take()) {
             emit(E_LEAVE, old, 0, 0, 0);
@@ -1219,7 +1221,14 @@ fn set_dragging(on: bool) {
             true => {
                 s.outside = false;
                 drag_out::clear();
-                s.windows.keys().max().copied()
+                // `ELFO_GUI_DRAG_OVER=wayland`: of the Wayland windows only.
+                let wayland =
+                    std::env::var_os("ELFO_GUI_DRAG_OVER").is_some_and(|v| v == "wayland");
+                s.windows
+                    .keys()
+                    .filter(|&&id| !wayland || id < crate::gui::X_HOST_IDS)
+                    .max()
+                    .copied()
             }
             false => {
                 s.inside = None;

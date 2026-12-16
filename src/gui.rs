@@ -122,6 +122,9 @@ pub const E_OUTSIDE: u32 = 16;
 /// The mouse of a held window moved by `a`, `b`, wherever the pointer is.
 pub const E_RELATIVE: u32 = 17;
 
+/// The window server's ids of the windows of X programs start here.
+pub const X_HOST_IDS: u32 = x11::HOST_IDS;
+
 /// State bits of `E_CONFIGURE`.
 pub const MAXIMIZED: u32 = 1;
 pub const FULL: u32 = 2;

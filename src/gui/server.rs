@@ -434,9 +434,19 @@ struct Incoming {
     client: usize,
     fd: u64,
     image: bool,
-    /// Of a drag that left the windows, not of the clipboard.
-    export: bool,
+    /// `CLIPBOARD`, `EXPORT` or `BRIDGE`.
+    purpose: u8,
+    /// The request of the X server, of a `BRIDGE`.
+    token: u32,
     data: Vec<u8>,
+}
+
+impl Incoming {
+    const CLIPBOARD: u8 = 0;
+    /// Of a drag that left the windows.
+    const EXPORT: u8 = 1;
+    /// For an X program that reads a Wayland drag.
+    const BRIDGE: u8 = 2;
 }
 
 /// Data on its way from the clipboard to a client.
@@ -451,8 +461,13 @@ struct Server {
     x11: Option<X11>,
     incoming: Vec<Incoming>,
     drag: Option<dnd::Drag>,
-    /// The source of the last drag: client and id.
-    dragged: Option<(usize, u32)>,
+    /// The source of the last drag.
+    dragged: Option<dnd::Dragged>,
+    /// The Wayland window under an X drag, and the place in it.
+    pointed: (u32, i32, i32),
+    /// Where the data of an X drag goes, by the number of the request.
+    x_reads: HashMap<u32, u64>,
+    x_token: u32,
     outgoing: Vec<Outgoing>,
     /// What the clipboard of Windows holds: `CLIP_TEXT` and `CLIP_IMAGE`.
     clipboard: u32,
@@ -515,6 +530,9 @@ fn run(listener: u64, x_listener: Option<u64>) -> ! {
         incoming: Vec::new(),
         drag: None,
         dragged: None,
+        pointed: (0, 0, 0),
+        x_reads: HashMap::new(),
+        x_token: 0,
         outgoing: Vec::new(),
         clipboard: 0,
         locks: HashMap::new(),
@@ -632,6 +650,10 @@ fn run(listener: u64, x_listener: Option<u64>) -> ! {
                 server.clipboard = x.clipboard_kinds();
                 server.offer_to_focused();
             }
+        }
+        server.bridge();
+        if let Some(x) = &mut server.x11 {
+            x.flush();
         }
         server.update_locks();
         if server.last_frame.elapsed() >= FRAME && !server.callbacks.is_empty() {
@@ -1617,7 +1639,8 @@ impl Server {
                 client: i,
                 fd: read,
                 image,
-                export: false,
+                purpose: Incoming::CLIPBOARD,
+                token: 0,
                 data: Vec::new(),
             });
             // The descriptor goes with the bytes that are queued now.
@@ -1711,6 +1734,10 @@ impl Server {
                 // The end of the data (else too long, or an error).
                 if n == 0 {
                     finished.push(t);
+                } else if t.purpose == Incoming::BRIDGE
+                    && let Some(x) = &mut self.x11
+                {
+                    x.bridge_data(t.token, &[]);
                 }
             }
         }
@@ -1724,8 +1751,14 @@ impl Server {
         }
         let mut ended = None;
         for t in finished {
-            if t.export {
+            if t.purpose == Incoming::EXPORT {
                 drag::export(&t.data);
+                continue;
+            }
+            if t.purpose == Incoming::BRIDGE {
+                if let Some(x) = &mut self.x11 {
+                    x.bridge_data(t.token, &t.data);
+                }
                 continue;
             }
             ended = Some(t.client);
@@ -2120,6 +2153,9 @@ impl Server {
         }
         if kind == E_OUTSIDE {
             self.drag_out();
+            return;
+        }
+        if self.x_drag_event(kind, window, a, b, states) {
             return;
         }
         if self.drag_event(kind, window, a, b) {

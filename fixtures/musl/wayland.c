@@ -1,5 +1,5 @@
 // A Wayland program with no libraries: it speaks the protocol itself, draws in shared memory
-// and reports what happens. `wayland [frames [copy TEXT [IMAGE] | paste [TYPE] | drop [TYPE] | drag TEXT]]` ends after that many frames;
+// and reports what happens. `wayland [frames [copy TEXT [IMAGE] | paste [TYPE] | drop [TYPE] | take [TYPE] | drag TEXT]]` ends after that many frames;
 // without the argument it stays until the window is closed. `copy` puts TEXT in the clipboard,
 // `paste` prints what is there.
 #define _GNU_SOURCE
@@ -88,6 +88,8 @@ static uint32_t relative_manager, constraints, relative, lock;
 static const char *drag_text;
 static uint32_t drag_offer, drag_serial;
 static int drag_read = -1;
+static int taking;
+static uint32_t leaving;
 static const char *copy_text, *copy_image, *paste_type = "text/plain;charset=utf-8";
 static int paste, pasted;
 
@@ -290,7 +292,23 @@ static void event(uint32_t object, int op, const uint32_t *a) {
             REQ(data_device, 0, data_source, surface, 0, drag_serial);
         }
     }
+    // A drag from another program: said to be taken as a copy, read at the drop and finished.
+    if (taking && object == data_device && op == 1 && a[4]) {
+        drag_offer = a[4];
+        uint32_t accept[32] = {a[0], 11};
+        memcpy(accept + 2, "text/plain", 11);
+        request(drag_offer, 0, accept, 5, -1);
+        REQ(drag_offer, 4, 3, 1);
+    }
     if (object == data_device && op == 4 && dropping) drop_now();
+    if (object == data_device && op == 4 && taking) {
+        REQ(drag_offer, 3);
+        REQ(drag_offer, 2);
+        uint32_t synced = next_id++;
+        REQ(1, 0, synced);
+        leaving = synced;
+    }
+    if (leaving && object == leaving && op == 0) exit(0);
     if (object == data_device && op == 5 && a[0] && paste && !pasted) {
         pasted = 1;
         paste_now();
@@ -344,7 +362,8 @@ int main(int argc, char **argv) {
     paste = argc > 2 && !strcmp(argv[2], "paste");
     if (paste && argc > 3) paste_type = argv[3];
     drag_text = argc > 3 && !strcmp(argv[2], "drag") ? argv[3] : NULL;
-    dropping = argc > 2 && !strcmp(argv[2], "drop");
+    taking = argc > 2 && !strcmp(argv[2], "take");
+    dropping = taking || (argc > 2 && !strcmp(argv[2], "drop"));
     locking = argc > 2 && !strcmp(argv[2], "lock");
     viewing = argc > 2 && !strcmp(argv[2], "view");
     if (dropping) paste_type = argc > 3 ? argv[3] : "text/uri-list";
