@@ -135,7 +135,13 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
         ));
     }
     fetch_image(&r.image, &r.pull)?;
-    c::create(&name, "", "", "", &r.image, r.rm)?;
+    if let Err(e) = c::create(&name, "", "", "", &r.image, r.rm) {
+        // Another `run` drew the same random name at the same time: draw again.
+        if r.name.is_empty() && c::exists(&name) {
+            return create_from(args);
+        }
+        return Err(e);
+    }
     if !r.networks.is_empty() {
         let list: Vec<serde_json::Value> = r
             .networks
