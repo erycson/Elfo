@@ -1080,6 +1080,14 @@ fn run(
                 new.insert(c.clone(), n.clone());
             }
         }
+        // Docker mounts these over the image for the command: what it sees or writes there
+        // does not become part of the layer.
+        for c in ["/etc/hostname", "/etc/hosts", "/etc/resolv.conf"] {
+            match e.nodes.get(c) {
+                Some(n) => new.insert(c.to_string(), n.clone()),
+                None => new.remove(c),
+            };
+        }
         e.nodes = new;
         Ok(())
     })();
@@ -1880,19 +1888,54 @@ fn chmod_of(text: &str, mode: u32) -> Result<u32, String> {
     Ok(out)
 }
 
-/// The stage a build ends in, as `from=` names it: its target, else the last one's number.
-pub fn target_stage(p: &Request) -> Result<String, String> {
+/// The stage a build ends in, by name, and the text with that name: a frontend takes a number
+/// after `--mount`'s `from=` for an image, so a last stage without a name is given one.
+pub fn named_target(p: &Request) -> Result<(String, String), String> {
     if let Some(t) = &p.target {
-        return Ok(t.clone());
+        return Ok((t.clone(), p.text.to_string()));
     }
-    let count = instructions(p.text)
+    let last = located(p.text)
+        .into_iter()
+        .rfind(|i| i.name == "FROM")
+        .ok_or("the Dockerfile has no FROM")?;
+    let words = split_words(&last.rest);
+    if let Some(at) = words.iter().position(|w| w.eq_ignore_ascii_case("as"))
+        && let Some(name) = words.get(at + 1)
+    {
+        return Ok((name.clone(), p.text.to_string()));
+    }
+    let mut text = String::new();
+    for (n, line) in p.text.lines().enumerate() {
+        text.push_str(line);
+        if n + 1 == last.end {
+            text.push_str(" AS elfo-target");
+        }
+        text.push('\n');
+    }
+    Ok(("elfo-target".to_string(), text))
+}
+
+/// Records the steps whose layer is among `layers`, those of the image: what `inline` and
+/// `mode=min` caches carry. An `inline` one goes into the configuration.
+fn ship(p: &Request, layers: &[&[u8]], config: &mut image::Config) {
+    let in_image: Vec<String> = p
+        .cache
+        .used
+        .borrow()
         .iter()
-        .filter(|(i, _)| i == "FROM")
-        .count();
-    count
-        .checked_sub(1)
-        .map(|n| n.to_string())
-        .ok_or_else(|| "the Dockerfile has no FROM".to_string())
+        .filter(|k| {
+            crate::build_cache::get(k).is_some_and(|layer| layers.iter().any(|l| *l == &layer[..]))
+        })
+        .cloned()
+        .collect();
+    if p.cache.inline {
+        let entries: Vec<(String, Vec<u8>)> = in_image
+            .iter()
+            .filter_map(|k| Some((k.clone(), crate::build_cache::get(k)?)))
+            .collect();
+        config.inline_cache = crate::build_cache::remote::inline_field(&entries);
+    }
+    *p.cache.shipped.borrow_mut() = in_image;
 }
 
 /// Executes the Dockerfile and returns the target stage's image (tar).
@@ -2053,27 +2096,10 @@ fn stages(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
         cfg.labels.retain(|(c, _)| c != k);
         cfg.labels.push((k.clone(), v.clone()));
     }
-    // The steps whose layer went into the image: what `inline` and `mode=min` caches carry.
-    let in_image: Vec<String> = p
-        .cache
-        .used
-        .borrow()
-        .iter()
-        .filter(|k| {
-            crate::build_cache::get(k).is_some_and(|layer| last.layers.iter().any(|l| **l == layer))
-        })
-        .cloned()
-        .collect();
-    if p.cache.inline {
-        let entries: Vec<(String, Vec<u8>)> = in_image
-            .iter()
-            .filter_map(|k| Some((k.clone(), crate::build_cache::get(k)?)))
-            .collect();
-        cfg.inline_cache = crate::build_cache::remote::inline_field(&entries);
-    }
-    *p.cache.shipped.borrow_mut() = in_image;
+    let layers: Vec<&[u8]> = last.layers.iter().map(|l| l.as_slice()).collect();
+    ship(p, &layers, &mut cfg);
     // An image needs a layer, if only an empty one.
-    let mut layers: Vec<&[u8]> = last.layers.iter().map(|l| l.as_slice()).collect();
+    let mut layers = layers;
     let nothing = image::layer_of(&[]);
     if layers.is_empty() {
         layers.push(&nothing);

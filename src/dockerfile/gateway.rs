@@ -578,20 +578,9 @@ pub fn build(p: &Request, line: &str, name: Option<&str>) -> Result<Vec<u8>, Str
         config.labels.retain(|(c, _)| c != k);
         config.labels.push((k.clone(), v.clone()));
     }
-    // The steps whose layer went into the image: what `inline` and `mode=min` caches carry.
-    *p.cache.shipped.borrow_mut() = p
-        .cache
-        .used
-        .borrow()
-        .iter()
-        .filter(|k| {
-            crate::build_cache::get(k)
-                .is_some_and(|layer| returned.out.layers.iter().any(|l| **l == layer))
-        })
-        .cloned()
-        .collect();
-    // An image needs a layer, if only an empty one.
     let mut layers: Vec<&[u8]> = returned.out.layers.iter().map(|l| l.as_slice()).collect();
+    super::ship(p, &layers, &mut config);
+    // An image needs a layer, if only an empty one.
     let nothing = image::layer_of(&[]);
     if layers.is_empty() {
         layers.push(&nothing);

@@ -469,11 +469,12 @@ fn export(
                 }
                 "tar" | "local" => {
                     let mut files = crate::image::read_bytes(&image)?.inputs;
-                    // What buildx adds on its own stays in the image only.
-                    if !inline_only {
-                        let statements = crate::attest::statements(&image)?;
-                        files.extend(crate::builder::statement_nodes(&statements));
+                    // The provenance buildx adds on its own stays in the image only.
+                    let mut statements = crate::attest::statements(&image)?;
+                    if inline_only {
+                        statements.retain(|(kind, _)| kind == crate::attest::SPDX);
                     }
+                    files.extend(crate::builder::statement_nodes(&statements));
                     if kind == "tar" {
                         let tar = crate::image::layer_of(&files);
                         build.session()?.send_stream(&tar, &[])?;
@@ -1139,7 +1140,8 @@ fn run(build: &Arc<Build>, mut command: Command) -> Result<(), String> {
     let message = failure
         .or_else(|| {
             errors
-                .last()
+                .iter()
+                .rfind(|l| !l.trim().is_empty())
                 .map(|l| l.trim_start_matches("[loader] ").to_string())
         })
         .unwrap_or_else(|| "the build failed".into());

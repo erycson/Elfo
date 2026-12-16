@@ -202,13 +202,13 @@ fn scan(
     if command.is_empty() {
         return Err(format!("{generator}: the generator has no entrypoint"));
     }
-    let stage = dockerfile::target_stage(build)?;
+    let (stage, text) = dockerfile::named_target(build)?;
     let text = format!(
         "{}\nFROM {generator} AS elfo-sbom\n\
          ENV BUILDKIT_SCAN_DESTINATION=/run/out BUILDKIT_SCAN_SOURCE=/run/src/core\n\
          USER 0\nWORKDIR /run/out\n\
          RUN --mount=type=bind,from={stage},target=/run/src/core {}\n",
-        build.text,
+        text,
         crate::json::texts_list(&command),
     );
     // Its own record: what the scan uses is not part of the image's build.

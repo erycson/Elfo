@@ -141,6 +141,13 @@ CMD /bin/busybox cat hello tok bound inline
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
     assert_eq!(id(), id());
+    // What the runtime writes for a command is not part of its layer.
+    let saved = app.join("made.tar");
+    let o = elfo(&home, &["save", "-o", &saved.to_string_lossy(), "made"]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let bytes = std::fs::read(&saved).expect("read");
+    // A member of a layer starts a block of the archive with its name.
+    assert!(!bytes.chunks(512).any(|b| b.starts_with(b"etc/hosts\0")));
     for extra in [&[][..], &["--no-cache"]] {
         let o = build(extra);
         assert!(o.status.success(), "{}", describe(&o));
