@@ -163,7 +163,7 @@ Os programas Linux tocam pelo Windows. O Elfo tem o próprio servidor PulseAudio
 | Como o contêiner é executado | Reprodução | Microfone |
 |---|---|---|
 | `run --gui` | Sim | Não |
-| `run --device /dev/snd` | Sim | Sim |
+| `run --device /dev/snd`, `run --privileged` | Sim | Sim |
 | `-v /run/user/1000/pulse:/run/user/1000/pulse` (ou o próprio socket), como num host Linux | Sim | Sim |
 | Nos demais casos | Não | Não |
 
@@ -173,7 +173,7 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 
 - Cada fluxo de um programa é um fluxo do dispositivo padrão do Windows: segue o misturador de volume do Windows e a troca do dispositivo padrão. O `pactl` lista e altera fluxos, volumes e mudo.
 - Formatos de amostra de 8 bits a float de 32 bits, A-law e μ-law, qualquer taxa e até 32 canais; o Windows reamostra e redistribui os canais.
-- A imagem precisa de um cliente PulseAudio: a `libpulse`, que a maioria dos programas com som já usa. Um programa que só fala ALSA precisa do plugin ALSA do PulseAudio (`alsa-plugins-pulse` no Alpine, `libasound2-plugins` no Debian); não há arquivos de dispositivo em `/dev/snd`.
+- Um programa que fala PulseAudio precisa só da biblioteca cliente (`libpulse`). Um programa que só fala ALSA funciona com `--device /dev/snd` (ou `--privileged`), sem plugin na imagem: o contêiner tem os dispositivos do kernel `controlC0`, `pcmC0D0p` e `pcmC0D0c` de uma placa, `Elfo`, com transferência por `mmap` ou leitura/escrita e `poll`, e as entradas dela em `/sys/class/sound` (e em `/proc/asound` quando privilegiado, porque nos demais casos o Docker o esconde). Ela toca e grava nos dispositivos padrão do Windows, com vários programas ao mesmo tempo, e o misturador dela (`amixer`, `alsamixer`) é o volume e o mudo deles: alterá-lo altera-os no Windows. Não há MIDI (`/dev/snd/seq`) nem `/dev/snd/timer`, de que o plugin `dmix` precisa.
 - O servidor roda dentro do sandbox, e dele só saem números e amostras. O som precisa do sandbox. Um contêiner que não recebeu o microfone não consegue usá-lo, e um sem `--gui` não consegue abrir janelas nem usar a área de transferência.
 - Módulos são carregados e descarregados com `pactl load-module`: `module-null-sink`, `module-loopback`, `module-remap-sink`, `module-virtual-sink`, `module-combine-sink`, `module-null-source`, `module-remap-source`, `module-virtual-source`, `module-pipe-sink`, `module-pipe-source`, `module-native-protocol-unix` e `module-native-protocol-tcp`. Cada saída tem uma fonte de monitor. O monitor da saída do Windows grava tudo o que o Windows toca quando o contêiner pode gravar, e só o som do contêiner nos demais casos.
 - O cache de amostras (`pactl upload-sample` e `play-sample`) e a memória compartilhada entre cliente e servidor (POSIX e memfd) funcionam. Os módulos com processamento de sinal próprio (`module-echo-cancel`, `module-equalizer-sink`, `module-ladspa-sink`) e o `module-simple-protocol` não existem: carregá-los falha.

@@ -275,9 +275,16 @@ pub fn lookup(guest: &str) -> Option<Entry> {
     {
         return input_class(guest.strip_prefix("/sys/class/input")?.trim_matches('/'));
     }
+    if crate::audio::alsa::enabled()
+        && (guest == "/sys/class/sound" || guest.starts_with("/sys/class/sound/"))
+    {
+        let rest = guest.strip_prefix("/sys/class/sound")?.trim_matches('/');
+        return crate::audio::alsa::class(rest);
+    }
     let p = parts(guest)?;
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
+        ["asound", rest @ ..] if crate::audio::alsa::enabled() => crate::audio::alsa::proc(rest),
         [] => Some(Entry::Dir(root_entries())),
         ["meminfo"] => Some(Entry::File(meminfo().into_bytes())),
         ["cpuinfo"] => Some(Entry::File(cpuinfo().into_bytes())),
@@ -372,6 +379,9 @@ fn root_entries() -> Vec<(String, u8)> {
         ("mounts".into(), DT_LNK),
         ("sys".into(), DT_DIR),
     ]);
+    if crate::audio::alsa::enabled() {
+        v.push(("asound".into(), DT_DIR));
+    }
     v
 }
 

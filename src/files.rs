@@ -930,6 +930,8 @@ fn is_proc(guest: &str) -> bool {
         || guest.starts_with("/sys/class/net/")
         || (crate::input::enabled()
             && (guest == "/sys/class/input" || guest.starts_with("/sys/class/input/")))
+        || (crate::audio::alsa::enabled()
+            && (guest == "/sys/class/sound" || guest.starts_with("/sys/class/sound/")))
         || guest == "/sys/fs/cgroup"
         || guest.starts_with("/sys/fs/cgroup/")
 }
@@ -965,6 +967,9 @@ fn dev_stat(guest: &str) -> Option<Stat> {
         let n = n.parse().ok().filter(|&n| pty::exists(n))?;
         return Some(pty_stat(n, false));
     }
+    if let Some(node) = crate::audio::alsa::node(guest) {
+        return Some(sound_stat(guest, node.rdev()));
+    }
     let rdev = match name {
         _ if name.starts_with("input/") => input_rdev(crate::input::device(guest)?),
         // Without a terminal it is there, but opening it answers ENXIO.
@@ -974,6 +979,13 @@ fn dev_stat(guest: &str) -> Option<Stat> {
     let mut s = Stat::simple(S_IFCHR | 0o666, 0, ident(Path::new(guest)));
     s.rdev = rdev;
     Some(s)
+}
+
+/// A device of the sound card (major 116), for its owner and group.
+fn sound_stat(path: &str, rdev: u64) -> Stat {
+    let mut s = Stat::simple(S_IFCHR | 0o660, 0, ident(Path::new(path)));
+    s.rdev = rdev;
+    s
 }
 
 /// Character device 13:n, the number of a node of `/dev/input`.
@@ -1017,6 +1029,21 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             pos: 0,
             name: guest.to_string(),
         }
+    } else if guest == "/dev/snd" && crate::audio::alsa::enabled() {
+        if flags & O_ACCMODE != 0 {
+            return Some(-EISDIR);
+        }
+        let mut entries = points();
+        let nodes = crate::audio::alsa::NODES.iter();
+        entries.extend(nodes.map(|n| (n.name().to_string(), DT_CHR)));
+        Fd::Dir {
+            mark: locks::Mark::name(guest),
+            entries,
+            pos: 0,
+            name: guest.to_string(),
+        }
+    } else if let Some(n) = crate::audio::alsa::node(guest) {
+        return Some(crate::audio::alsa::open(n, flags));
     } else if let Some(n) = crate::input::device(guest) {
         return Some(crate::input::open(n, flags));
     } else if guest == "/dev" {
@@ -1908,6 +1935,12 @@ pub fn object(fd: u64) -> Option<Arc<Object>> {
     .flatten()
 }
 
+/// The descriptor of a device of the sound card just opened.
+pub fn open_sound(sound: crate::audio::alsa::Sound, flags: u64) -> i64 {
+    let o = Object::sound(sound, flags & O_NONBLOCK != 0);
+    with(|t| install(&mut t.fds, Fd::Object(o)))
+}
+
 pub fn install_object(o: Arc<Object>, cloexec: bool) -> i64 {
     install_with(Fd::Object(o), cloexec)
 }
@@ -2709,6 +2742,10 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         )),
         Fd::Dir { name, .. } | Fd::Dev { name, .. } => Where::Path(name.clone()),
         Fd::Object(o) if o.stat_fifo().is_some() => Where::Ready(o.stat_fifo().expect("fifo")),
+        Fd::Object(o) if o.device().is_some() => {
+            let device = o.device().expect("sound device");
+            Where::Ready(sound_stat(&device.name(), device.rdev()))
+        }
         Fd::Epoll(_) | Fd::Signals(..) | Fd::Object(_) => Where::Ready(Stat::simple(0o600, 0, 4)),
         Fd::Socket(s) => Where::Ready(Stat::simple(0o140_777, 0, s.ino)),
         Fd::Pty(p) => Where::Ready(pty_stat(p.n, p.master)),

@@ -1804,6 +1804,9 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             "privileged" => {
                 if boolean(scalar(v, k)?)? {
                     r.limits.set("privileged", "1");
+                    // All the devices of the host, as with Docker.
+                    r.sound = true;
+                    r.input = true;
                 }
             }
             "cap_add" | "cap_drop" => {

@@ -284,6 +284,12 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
             ));
         }
     }
+    if m.sound {
+        crate::limits::put("sound", "1");
+        // The folders are listed and looked up; the devices in them are simulated.
+        files::seed("/dev/snd", 0o040755, 0, 0, &[], None)?;
+        files::seed("/sys/class/sound", 0o040755, 0, 0, &[], None)?;
+    }
     if m.input {
         crate::limits::put("input", "1");
         // The folder is listed and watched; the devices in it are simulated.

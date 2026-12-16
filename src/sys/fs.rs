@@ -742,6 +742,12 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     {
         return r;
     }
+    if let Some(o) = files::object(fd)
+        && let Some(device) = o.device()
+        && !matches!(request, FIONBIO | FIONREAD)
+    {
+        return device.ioctl(request, arg, flags & files::O_NONBLOCK != 0);
+    }
     if let Some(r) = crate::input::ioctl(fd, request, arg) {
         return r;
     }

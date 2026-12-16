@@ -163,7 +163,7 @@ Linux 程序的声音通过 Windows 播放。Elfo 在容器内自带 PulseAudio 
 | 容器的运行方式 | 播放 | 麦克风 |
 |---|---|---|
 | `run --gui` | 是 | 否 |
-| `run --device /dev/snd` | 是 | 是 |
+| `run --device /dev/snd`, `run --privileged` | 是 | 是 |
 | `-v /run/user/1000/pulse:/run/user/1000/pulse`（或直接挂载 socket），与 Linux 主机上一样 | 是 | 是 |
 | 其他情况 | 否 | 否 |
 
@@ -173,7 +173,7 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 
 - 程序的每个音频流对应 Windows 默认设备上的一个流，因此受 Windows 音量合成器控制，并跟随默认设备的切换。`pactl` 可以列出和修改音频流、音量和静音。
 - 支持从 8 位到 32 位浮点、A-law 和 μ-law 的采样格式，任意采样率，最多 32 声道；重采样和声道混合由 Windows 完成。
-- 镜像需要 PulseAudio 客户端：`libpulse`，大多数带声音的程序本来就用它。只支持 ALSA 的程序需要 PulseAudio 的 ALSA 插件(Alpine 为 `alsa-plugins-pulse`，Debian 为 `libasound2-plugins`)；`/dev/snd` 下没有设备文件。
+- 使用 PulseAudio 的程序只需要客户端库（`libpulse`）。只支持 ALSA 的程序在 `--device /dev/snd`（或 `--privileged`）下即可运行，镜像中无需插件：容器拥有一块名为 `Elfo` 的声卡的内核设备 `controlC0`、`pcmC0D0p` 和 `pcmC0D0c`，支持 `mmap` 或读写传输以及 `poll`，并在 `/sys/class/sound` 中有对应条目（特权容器还有 `/proc/asound`，其他情况下 Docker 会隐藏它）。它通过 Windows 默认设备播放和录音，允许多个程序同时使用；它的混音器（`amixer`、`alsamixer`）就是这些设备的音量和静音，修改它会同时修改 Windows 中的设置。不提供 MIDI（`/dev/snd/seq`），也没有 `dmix` 插件所需的 `/dev/snd/timer`。
 - 服务器运行在沙箱内，从中传出的只有数字和采样。声音需要沙箱。未获得麦克风的容器无法使用麦克风，没有 `--gui` 的容器无法打开窗口或使用剪贴板。
 - 可用 `pactl load-module` 加载和卸载模块：`module-null-sink`、`module-loopback`、`module-remap-sink`、`module-virtual-sink`、`module-combine-sink`、`module-null-source`、`module-remap-source`、`module-virtual-source`、`module-pipe-sink`、`module-pipe-source`、`module-native-protocol-unix` 和 `module-native-protocol-tcp`。每个输出都有一个监视源。当容器可以录音时，Windows 输出的监视源录下 Windows 播放的全部声音，否则只录下容器自身的声音。
 - 采样缓存（`pactl upload-sample` 和 `play-sample`）以及客户端与服务器之间的共享内存（POSIX 和 memfd）均可使用。自带信号处理的模块（`module-echo-cancel`、`module-equalizer-sink`、`module-ladspa-sink`）和 `module-simple-protocol` 不提供：加载会失败。

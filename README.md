@@ -95,7 +95,7 @@ elfo .\busybox echo hi
 - **Docker API:** `elfo api` lets the `docker` CLI, `docker compose` and SDKs use Elfo, and containers can get the socket.
 - **Isolation and limits:** a less privileged AppContainer (LPAC; `--isolation compat` for the ordinary one) and Job Objects, with memory, CPU and process limits; volumes opened directly through per-volume permissions.
 - **Graphical programs:** `run --gui`, up to whole desktops (see above).
-- **Sound:** a built-in PulseAudio server plays through Windows with `--gui`; `--device /dev/snd` adds the microphone.
+- **Sound:** a built-in PulseAudio server plays through Windows with `--gui`; `--device /dev/snd` adds the microphone and the ALSA devices of a sound card, for programs that only speak ALSA.
 - **Game controllers:** `--device /dev/input` hands the XInput controllers of Windows to the container, with rumble.
 - **Graphics card:** `--gpus all` runs Vulkan and OpenGL on the card of Windows.
 

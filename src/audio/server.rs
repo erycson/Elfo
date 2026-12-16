@@ -153,7 +153,7 @@ const REMOVE: u32 = 0x20;
 type Proplist = Vec<(String, Vec<u8>)>;
 
 /// A request to the Windows side; what follows the 1 of success.
-fn host(op: u8, id: u32, words: &[u32], samples: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn host(op: u8, id: u32, words: &[u32], samples: &[u8]) -> Option<Vec<u8>> {
     let mut m = vec![op];
     for v in std::iter::once(&id).chain(words) {
         m.extend_from_slice(&v.to_le_bytes());
@@ -163,7 +163,7 @@ fn host(op: u8, id: u32, words: &[u32], samples: &[u8]) -> Option<Vec<u8>> {
     (reply.first() == Some(&1)).then(|| reply.split_off(1))
 }
 
-fn le(bytes: &[u8], at: usize) -> u32 {
+pub(super) fn le(bytes: &[u8], at: usize) -> u32 {
     bytes
         .get(at..at + 4)
         .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -188,7 +188,7 @@ fn speaker(position: u8) -> Option<u32> {
 }
 
 /// The default layout of so many channels, as PulseAudio positions.
-fn default_map(channels: u8) -> Vec<u8> {
+pub(super) fn default_map(channels: u8) -> Vec<u8> {
     match channels {
         1 => vec![0],
         2 => vec![1, 2],
@@ -204,17 +204,17 @@ fn default_map(channels: u8) -> Vec<u8> {
 /// The layout of a stream's samples, and where each of them goes in a frame of Windows, which
 /// orders them by speaker.
 #[derive(Clone)]
-struct Layout {
+pub(super) struct Layout {
     format: u8,
     rate: u32,
     map: Vec<u8>,
-    mask: u32,
+    pub(super) mask: u32,
     /// The channel of the guest at each place of the frame of Windows.
     order: Vec<usize>,
 }
 
 impl Layout {
-    fn new(format: u8, channels: u8, rate: u32, map: &[u8]) -> Option<Layout> {
+    pub(super) fn new(format: u8, channels: u8, rate: u32, map: &[u8]) -> Option<Layout> {
         pcm::size(format)?;
         if channels == 0 || channels > 32 || rate == 0 || rate > 768_000 {
             return None;
@@ -283,7 +283,7 @@ impl Layout {
     }
 
     /// Frames of the guest as floats in the order of Windows.
-    fn to_windows(&self, guest: &[u8], gains: &[f32]) -> Vec<u8> {
+    pub(super) fn to_windows(&self, guest: &[u8], gains: &[f32]) -> Vec<u8> {
         let sample = pcm::size(self.format).unwrap_or(1);
         let mut out = Vec::with_capacity(guest.len() / sample * 4);
         for frame in guest.chunks_exact(self.frame()) {
@@ -296,7 +296,7 @@ impl Layout {
     }
 
     /// Floats of Windows as frames of the guest.
-    fn to_guest(&self, windows: &[u8], gains: &[f32], out: &mut Vec<u8>) {
+    pub(super) fn to_guest(&self, windows: &[u8], gains: &[f32], out: &mut Vec<u8>) {
         let mut values = vec![0f32; self.channels()];
         for frame in windows.chunks_exact(self.channels() * 4) {
             for (&c, v) in self.order.iter().zip(frame.as_chunks::<4>().0) {

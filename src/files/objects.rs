@@ -1,9 +1,10 @@
-//! Descriptors that Linux creates without a file: eventfd, timerfd and pidfd. The state of eventfd and
+//! Descriptors that Linux creates without a file: eventfd, timerfd, pidfd and the sound devices. The state of eventfd and
 //! timerfd lives in an unnamed RAM file, so it is shared between parent and child across fork.
 
 use super::fifo::{self, Fifo};
 use super::inotify::Inotify;
 use super::meta::{S_IFIFO, Stat};
+use crate::audio::alsa::Sound;
 use crate::ram::{RamNode, common};
 use crate::sys::errno::*;
 use crate::sysv::QueueMq;
@@ -44,6 +45,8 @@ enum Kind {
     Inotify(Inotify),
     /// POSIX message queue.
     Mq(QueueMq),
+    /// A device of the sound card.
+    Sound(Sound),
 }
 
 pub struct Object {
@@ -135,6 +138,18 @@ impl Object {
         Ok(Object::new(Kind::Inotify(Inotify::new()?), without_wait))
     }
 
+    pub fn sound(s: Sound, without_wait: bool) -> Arc<Object> {
+        Object::new(Kind::Sound(s), without_wait)
+    }
+
+    /// The sound device, if it is one.
+    pub fn device(&self) -> Option<&Sound> {
+        match &self.kind {
+            Kind::Sound(s) => Some(s),
+            _ => None,
+        }
+    }
+
     /// The inotify descriptor, if it is one.
     pub fn watch(&self) -> Option<&Inotify> {
         match &self.kind {
@@ -184,6 +199,8 @@ impl Object {
                 ([QUEUE, esp | mode, f.key()], None)
             }
             Kind::Inotify(i) => ([WATCH, esp, i.in_flight()], None),
+            // A sound device is not passed on: the other process gets an unused descriptor.
+            Kind::Sound(_) => ([PROCESS, esp, 0], None),
             Kind::Mq(q) => {
                 let mode = u64::from(q.read) | u64::from(q.write) << 1;
                 ([QUEUE_MQ, esp | mode, q.in_flight()], None)
@@ -224,6 +241,7 @@ impl Object {
             Kind::Fifo(f) => f.name().into(),
             Kind::Inotify(_) => "anon_inode:inotify".into(),
             Kind::Mq(_) => "anon_inode:[mqueue]".into(),
+            Kind::Sound(s) => s.name(),
         }
     }
 
@@ -283,6 +301,11 @@ impl Object {
             Kind::Fifo(f) => f.ready(),
             Kind::Inotify(i) => (i.ready(), false),
             Kind::Mq(q) => q.ready(),
+            Kind::Sound(s) => {
+                // It asks Windows, which takes its time.
+                drop(_t);
+                s.ready()
+            }
         }
     }
 
@@ -344,6 +367,9 @@ impl Object {
         if let Kind::Inotify(i) = &self.kind {
             return fifo::wait(self.without_wait.load(Relaxed), None, || i.try_le(buf));
         }
+        if let Kind::Sound(s) = &self.kind {
+            return s.read(buf, self.without_wait.load(Relaxed));
+        }
         if buf.len() < 8 {
             return -EINVAL;
         }
@@ -364,7 +390,11 @@ impl Object {
                 }
                 Some(write(node, [after, interval]).map_or_else(|e| e, |()| n as i64))
             }),
-            Kind::Process { .. } | Kind::Fifo(_) | Kind::Inotify(_) | Kind::Mq(_) => {
+            Kind::Process { .. }
+            | Kind::Fifo(_)
+            | Kind::Inotify(_)
+            | Kind::Mq(_)
+            | Kind::Sound(_) => {
                 return -EINVAL;
             }
         };
@@ -379,6 +409,9 @@ impl Object {
     pub fn write(&self, data: &[u8]) -> i64 {
         if let Kind::Fifo(f) = &self.kind {
             return self.write_fifo(f, data);
+        }
+        if let Kind::Sound(s) = &self.kind {
+            return s.write(data, self.without_wait.load(Relaxed));
         }
         let Kind::Event { node, .. } = &self.kind else {
             return -EINVAL;

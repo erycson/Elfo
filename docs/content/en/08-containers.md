@@ -163,7 +163,7 @@ Linux programs are heard through Windows. Elfo has its own PulseAudio server ins
 | How the container is run | Playback | Microphone |
 |---|---|---|
 | `run --gui` | Yes | No |
-| `run --device /dev/snd` | Yes | Yes |
+| `run --device /dev/snd`, `run --privileged` | Yes | Yes |
 | `-v /run/user/1000/pulse:/run/user/1000/pulse` (or the socket itself), as on a Linux host | Yes | Yes |
 | Otherwise | No | No |
 
@@ -173,7 +173,7 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 
 - Each stream of a program is one stream of the default Windows device, so it follows the Windows volume mixer and a change of the default device. `pactl` lists and changes the streams, volumes and mutes.
 - Sample formats from 8 bits to 32-bit float, A-law and μ-law, any rate, and up to 32 channels; Windows resamples and remixes.
-- The image needs a PulseAudio client: `libpulse`, which most programs with sound already use. A program that only speaks ALSA needs the ALSA plugin of PulseAudio (`alsa-plugins-pulse` on Alpine, `libasound2-plugins` on Debian); there are no `/dev/snd` device files.
+- A program that speaks PulseAudio needs only its client library (`libpulse`). A program that only speaks ALSA works with `--device /dev/snd` (or `--privileged`), with no plugin in the image: the container has the kernel's devices `controlC0`, `pcmC0D0p` and `pcmC0D0c` of one card, `Elfo`, with `mmap` or read/write transfer and `poll`, and its entries in `/sys/class/sound` (and `/proc/asound` when privileged, as Docker hides it otherwise). It plays and records on the default Windows devices, several programs at once, and its mixer (`amixer`, `alsamixer`) is their volume and mute, so changing it changes them in Windows. There is no MIDI (`/dev/snd/seq`) and no `/dev/snd/timer`, which the `dmix` plugin needs.
 - The server runs inside the sandbox and only numbers and samples leave it. Sound needs the sandbox. A container that was not given the microphone is refused it, and one without `--gui` is refused windows and the clipboard.
 - Modules are loaded and unloaded with `pactl load-module`: `module-null-sink`, `module-loopback`, `module-remap-sink`, `module-virtual-sink`, `module-combine-sink`, `module-null-source`, `module-remap-source`, `module-virtual-source`, `module-pipe-sink`, `module-pipe-source`, `module-native-protocol-unix` and `module-native-protocol-tcp`. Every sink has a monitor source. The monitor of the Windows output records all that Windows plays when the container may record, and only the sound of the container otherwise.
 - The sample cache (`pactl upload-sample` and `play-sample`) and shared memory between client and server (POSIX and memfd) work. Modules with their own signal processing (`module-echo-cancel`, `module-equalizer-sink`, `module-ladspa-sink`) and `module-simple-protocol` are not there: loading them fails.

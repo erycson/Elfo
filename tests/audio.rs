@@ -1,5 +1,6 @@
-//! Sound: the PulseAudio server of a container with `--device /dev/snd`. Only virtual devices
-//! are used: nothing is heard or recorded on Windows.
+//! Sound of a container with `--device /dev/snd`: the PulseAudio server, on virtual devices
+//! only, and the ALSA devices, on made-up ones (`ELFO_AUDIO_TEST`). Nothing is heard or
+//! recorded on Windows.
 
 mod common;
 
@@ -7,19 +8,23 @@ use common::{describe, fixture};
 use std::path::PathBuf;
 use std::process::Command;
 
-#[test]
-fn modules_samples_monitors_and_shared_memory() {
+/// Runs the fixture `name` in a container with `--device /dev/snd`; its output.
+fn run(name: &str, env: &[(&str, &std::path::Path)]) -> Option<(PathBuf, String, String)> {
     let bb = fixture("alpine/busybox");
     if !bb.exists() {
         eprintln!("skipping: run fixtures/alpine/fetch.ps1");
-        return;
+        return None;
     }
     let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("elfo-audio-{}", std::process::id()));
+        .join(format!("elfo-audio-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
     std::fs::copy(&bb, tmp.join("rootfs/bin/busybox")).unwrap();
-    std::fs::copy(fixture("musl/pulse"), tmp.join("rootfs/bin/pulse")).unwrap();
+    std::fs::copy(
+        fixture(&format!("musl/{name}")),
+        tmp.join("rootfs/bin").join(name),
+    )
+    .unwrap();
     std::fs::write(
         tmp.join("build.yml"),
         "services:\n  app:\n    entrypoint: /bin/busybox\n",
@@ -41,18 +46,51 @@ fn modules_samples_monitors_and_shared_memory() {
         "services:\n  app:\n    image: app.tar\n    devices: [/dev/snd]\n",
     )
     .unwrap();
+    let env = env.iter().map(|(k, v)| (*k, tmp.join(v)));
     let r = Command::new(loader)
         .args(["run", "-f"])
         .arg(&compose)
-        .args(["sh", "-c", "/bin/pulse"])
+        .args(["sh", "-c", &format!("/bin/{name}")])
+        .envs(env)
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&r.stdout).replace('\r', "");
+    let all = describe(&r);
+    Some((tmp, text, all))
+}
+
+#[test]
+fn modules_samples_monitors_and_shared_memory() {
+    let Some((tmp, text, all)) = run("pulse", &[]) else {
+        return;
+    };
+    assert_eq!(text, "memfd 1\nreleased 1\nheard 1\ndone\n", "{all}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn alsa_devices_play_record_and_mix() {
+    let out = std::path::Path::new("played.f32");
+    let Some((tmp, text, all)) = run("alsa", &[("ELFO_AUDIO_TEST", out)]) else {
+        return;
+    };
     assert_eq!(
         text,
-        "memfd 1\nreleased 1\nheard 1\ndone\n",
-        "{}",
-        describe(&r)
+        "node 116:16 1\nsysfs 116:24\nproc 1\n\
+         card Elfo elfo\nelements 4 Master Playback Volume\nvolume 50 of 100\n\
+         now 30, told about Master Playback Volume\ndecibels -5000 50\n\
+         played 9600, state 1\nunderrun 1 4\nfull 1\nmapped 2400\nrecorded 4800 1\ndone\n",
+        "{all}"
     );
+    // What reached the device: the tone, the period of the underrun, then the mapped ring.
+    let played = std::fs::read(tmp.join(out)).unwrap();
+    let samples = played
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b));
+    let count = |level: f32| samples.clone().filter(|&s| s == level).count();
+    assert!(count(0.125) >= (9600 + 480) * 2, "{}", count(0.125));
+    assert_eq!(count(0.25), 2400 * 2);
     let _ = std::fs::remove_dir_all(&tmp);
 }
