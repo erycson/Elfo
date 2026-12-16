@@ -1053,6 +1053,7 @@ fn device_of(spec: &str, r: &mut Manifest) -> Result<(), String> {
         )
     };
     if crate::cdi::is_name(spec) {
+        r.limits.add("cdi_devices", spec);
         return cdi_device(spec, r);
     }
     let mut parts: Vec<String> = Vec::new();
@@ -1080,6 +1081,12 @@ fn device_of(spec: &str, r: &mut Manifest) -> Result<(), String> {
     {
         return Err(format!("invalid device mode: {m}"));
     }
+    // What `inspect` answers in `HostConfig.Devices`.
+    let perms = parts.get(2).or(modes.filter(|_| parts.len() == 2));
+    let inside = parts.get(1).filter(|c| c.starts_with('/')).unwrap_or(&host);
+    let perms = perms.map_or("rwm", String::as_str);
+    r.limits
+        .add("host_devices", format!("{host}|{inside}|{perms}"));
     if host == "/dev/snd" || host.starts_with("/dev/snd/") {
         r.sound = true;
         return Ok(());
@@ -1961,7 +1968,12 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                     r.limits.add("device_rules", d);
                 }
             }
-            "gpus" => r.gpu |= gpus_of(v)?,
+            "gpus" => {
+                if gpus_of(v)? {
+                    r.gpu = true;
+                    r.limits.add("gpu_request", 1);
+                }
+            }
             "storage_opt" => {
                 if !strings_of(v, k).map(|l| l.is_empty()).unwrap_or(false) {
                     return Err("--storage-opt is supported only for overlay over xfs with 'pquota' mount option".to_string());
@@ -2341,7 +2353,12 @@ fn deploy_of(v: &Value, r: &mut Manifest, restart_set: bool) -> Result<(), Strin
                                 r.limits.set("reservation", n);
                             }
                             // GPUs, as in `gpus`.
-                            ("reservations", "devices") => r.gpu |= gpus_of(val)?,
+                            ("reservations", "devices") => {
+                                if gpus_of(val)? {
+                                    r.gpu = true;
+                                    r.limits.add("gpu_request", 1);
+                                }
+                            }
                             // Compose applies neither outside Swarm.
                             ("limits", "devices") | ("reservations", "cpus") => {}
                             _ => {

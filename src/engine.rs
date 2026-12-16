@@ -1290,6 +1290,28 @@ fn resources_json(file: Option<&str>) -> serde_json::Value {
         })
         .collect();
     let cpus = crate::compose::cpu_numbers(&m);
+    let host_devices: Vec<serde_json::Value> = l
+        .list("host_devices")
+        .iter()
+        .filter_map(|d| {
+            let mut p = d.split('|');
+            Some(json!({
+                "PathOnHost": p.next()?,
+                "PathInContainer": p.next()?,
+                "CgroupPermissions": p.next()?,
+            }))
+        })
+        .collect();
+    let mut requests = Vec::new();
+    if l.get("gpu_request").is_some() {
+        requests.push(json!({"Driver": "", "Count": -1, "DeviceIDs": null,
+            "Capabilities": [["gpu"]], "Options": {}}));
+    }
+    let cdi = l.list("cdi_devices");
+    if !cdi.is_empty() {
+        requests.push(json!({"Driver": "cdi", "Count": 0, "DeviceIDs": cdi,
+            "Capabilities": null, "Options": null}));
+    }
     let mut out = json!({
         "Memory": m.memory.unwrap_or(0),
         "MemorySwap": l.num("memswap").unwrap_or(if m.memory.is_some() { 2 * m.memory.unwrap_or(0) as i64 } else { 0 }),
@@ -1336,6 +1358,8 @@ fn resources_json(file: Option<&str>) -> serde_json::Value {
         "Runtime": l.get("runtime").unwrap_or("runc"),
         "Isolation": l.get("isolation").unwrap_or(""),
         "DeviceCgroupRules": l.list("device_rules"),
+        "Devices": host_devices,
+        "DeviceRequests": if requests.is_empty() { json!(null) } else { json!(requests) },
         "Annotations": l.list("annotations").iter().filter_map(|s| s.split_once('='))
             .map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
     });

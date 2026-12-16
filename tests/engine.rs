@@ -887,6 +887,8 @@ fn namespace_and_device_options_follow_docker() {
             "a=b",
             "--device-cgroup-rule",
             "c 1:3 rmw",
+            "--device",
+            "/dev/null:/dev/nil:r",
             "--runtime",
             "runc",
             "--ipc",
@@ -907,6 +909,13 @@ fn namespace_and_device_options_follow_docker() {
         ],
     );
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "shareable runc");
+    let o = elfo(
+        &home,
+        &["inspect", "--format", "{{json .HostConfig.Devices}}", "ns1"],
+    );
+    let devices: serde_json::Value = serde_json::from_slice(&o.stdout).expect("devices");
+    assert_eq!(devices[0]["PathInContainer"], "/dev/nil", "{devices}");
+    assert_eq!(devices[0]["CgroupPermissions"], "r", "{devices}");
     let _ = elfo(&home, &["rm", "-f", "ns1"]);
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&ctx);
