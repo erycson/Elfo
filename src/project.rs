@@ -65,6 +65,8 @@ struct Global {
 struct Ctx {
     r: Resolved,
     g: Global,
+    /// Variables providers and models set on a service's containers.
+    injected: std::sync::Mutex<BTreeMap<String, Vec<(String, String)>>>,
 }
 
 impl Ctx {
@@ -72,6 +74,7 @@ impl Ctx {
     fn with_scale(&self, scale: Vec<(String, u32)>) -> Ctx {
         Ctx {
             r: self.r.clone(),
+            injected: std::sync::Mutex::new(self.injected.lock().expect("variables").clone()),
             g: Global {
                 scale,
                 ..self.g.clone()
@@ -281,7 +284,11 @@ fn run_command(g: Global, cmd: &str, rest: &[String]) -> i32 {
     for w in &r.warnings {
         eprintln!("[loader] warning: {w}");
     }
-    let ctx = Ctx { r, g };
+    let ctx = Ctx {
+        r,
+        g,
+        injected: Default::default(),
+    };
     let result = match cmd {
         "up" => up(&ctx, rest),
         "down" => down(&ctx, rest),
@@ -518,11 +525,171 @@ fn say(ctx: &Ctx, text: &str) {
     }
 }
 
+// ───────────────────────────── providers and models ─────────────────────────────
+
+/// The service a container is made from: with the variables of providers and models.
+fn service_doc(ctx: &Ctx, svc: &str) -> Result<Map, String> {
+    let mut s: Map = service(ctx, svc)?.to_vec();
+    s.retain(|(k, _)| k != "provider" && k != "models");
+    let injected = ctx.injected.lock().expect("variables");
+    if let Some(vars) = injected.get(svc) {
+        let mut env: Map = match get(&s, "environment")
+            .cloned()
+            .map(|v| normalized("environment", v))
+        {
+            Some(Value::Map(m)) => m,
+            _ => Vec::new(),
+        };
+        for (k, v) in vars {
+            set(&mut env, k, text(v));
+        }
+        set(&mut s, "environment", Value::Map(env));
+    }
+    Ok(s)
+}
+
+fn inject(ctx: &Ctx, svc: &str, key: String, value: String) {
+    let mut injected = ctx.injected.lock().expect("variables");
+    injected
+        .entry(svc.to_string())
+        .or_default()
+        .push((key, value));
+}
+
+/// The type and options of a provider service (a list repeats the option).
+fn provider_of(ctx: &Ctx, svc: &str) -> Option<(String, Vec<(String, String)>)> {
+    let p = get(ctx.r.service(svc)?, "provider")?.map()?;
+    let kind = text_of(p, "type")?.to_string();
+    let mut options = Vec::new();
+    for (k, v) in get(p, "options").and_then(Value::map).unwrap_or(&[]) {
+        let values = match v {
+            Value::List(l) => l.iter().collect(),
+            other => vec![other],
+        };
+        for v in values {
+            options.push((k.clone(), v.text().unwrap_or("").to_string()));
+        }
+    }
+    Some((kind, options))
+}
+
+/// `up` or `down` of a provider service; after `up` its variables go to the dependents.
+fn run_provider(ctx: &Ctx, svc: &str, command: &str) -> Result<(), String> {
+    let Some((kind, options)) = provider_of(ctx, svc) else {
+        return Ok(());
+    };
+    let (doing, done) = if command == "up" {
+        ("Creating", "Created")
+    } else {
+        ("Removing", "Removed")
+    };
+    if ctx.g.dry {
+        say(ctx, &format!("Service {svc}  {done} (dry run)"));
+        return Ok(());
+    }
+    say(ctx, &format!("Service {svc}  {doing}"));
+    let answer = crate::plugins::provider(
+        &kind,
+        &ctx.r.name,
+        svc,
+        command,
+        &options,
+        &ctx.r.env,
+        &|m| say(ctx, &format!("{svc}: {m}")),
+    )
+    .map_err(|e| format!("service {svc}: {e}"))?;
+    say(ctx, &format!("Service {svc}  {done}"));
+    if command != "up" {
+        return Ok(());
+    }
+    let prefix = format!("{}_", svc.to_uppercase());
+    for other in &ctx.r.services {
+        if !dependencies(ctx, other).iter().any(|d| d.0 == svc) {
+            continue;
+        }
+        for (k, v, prefixed) in &answer.variables {
+            let k = if *prefixed {
+                format!("{prefix}{k}")
+            } else {
+                k.clone()
+            };
+            inject(ctx, other, k, v.clone());
+        }
+    }
+    Ok(())
+}
+
+/// (service, model, the options of its entry).
+type ModelUse<'a> = (&'a String, &'a str, &'a [(String, Value)]);
+
+/// The models these services use: pulled, configured, and their variables set.
+fn ensure_models(ctx: &Ctx, services: &[String]) -> Result<(), String> {
+    let declared = ctx
+        .r
+        .doc
+        .map()
+        .and_then(|d| get(d, "models"))
+        .and_then(Value::map)
+        .unwrap_or(&[]);
+    let mut uses: Vec<ModelUse> = Vec::new();
+    for svc in services {
+        if let Some(Value::Map(m)) = ctx.r.service(svc).and_then(|s| get(s, "models")) {
+            uses.extend(
+                m.iter()
+                    .map(|(k, o)| (svc, k.as_str(), o.map().unwrap_or(&[]))),
+            );
+        }
+    }
+    if uses.is_empty() || ctx.g.dry {
+        return Ok(());
+    }
+    let mut models: BTreeMap<&str, crate::plugins::Model> = BTreeMap::new();
+    for (_, key, _) in &uses {
+        let d = get(declared, key).and_then(Value::map).unwrap_or(&[]);
+        let flags = match get(d, "runtime_flags") {
+            Some(Value::List(l)) => l
+                .iter()
+                .filter_map(|x| x.text())
+                .map(String::from)
+                .collect(),
+            _ => Vec::new(),
+        };
+        models.insert(
+            key,
+            crate::plugins::Model {
+                model: text_of(d, "model").unwrap_or("").to_string(),
+                context_size: text_of(d, "context_size").and_then(|n| n.parse().ok()),
+                runtime_flags: flags,
+            },
+        );
+    }
+    for m in models.values() {
+        crate::plugins::ensure_model(m, &|t| say(ctx, t))?;
+    }
+    let endpoint = crate::plugins::model_endpoint()?;
+    for (svc, key, options) in uses {
+        let prefix = key.to_uppercase().replace('-', "_");
+        let var = |option: &str, suffix: &str| {
+            text_of(options, option)
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| format!("{prefix}_{suffix}"), str::to_string)
+        };
+        inject(
+            ctx,
+            svc,
+            var("model_var", "MODEL"),
+            models[key].model.clone(),
+        );
+        inject(ctx, svc, var("endpoint_var", "URL"), endpoint.clone());
+    }
+    Ok(())
+}
+
 // ───────────────────────────── per-container model ─────────────────────────────
 
 /// The Compose file of one container: its service, with what only the project handles removed.
 fn unit_doc(ctx: &Ctx, svc: &str, number: u32, name: &str, oneoff: bool) -> Result<Map, String> {
-    let mut s: Map = service(ctx, svc)?.to_vec();
+    let mut s: Map = service_doc(ctx, svc)?;
     // The fixed addresses are the container's; `networks` itself is the project's. A one-off
     // container leaves them to the service.
     if !oneoff && let Some(Value::Map(nets)) = get(&s, "networks").cloned() {
@@ -602,7 +769,7 @@ fn compose_labels(ctx: &Ctx, svc: &str, number: u32, oneoff: bool) -> Vec<(Strin
 
 /// Hash of what makes a container what it is: a change recreates it.
 fn config_hash(ctx: &Ctx, svc: &str) -> Result<String, String> {
-    let mut s: Map = service(ctx, svc)?.to_vec();
+    let mut s: Map = service_doc(ctx, svc)?;
     for k in ["scale", "container_name", "profiles", "develop"] {
         s.retain(|(x, _)| x != k);
     }
@@ -984,7 +1151,7 @@ fn policy_of(s: &[(String, Value)], pull: &str) -> String {
 /// The image a service without `build` has to pull, if any.
 fn wanted_pull(ctx: &Ctx, svc: &str, pull: &str) -> Result<Option<String>, String> {
     let s = service(ctx, svc)?;
-    if get(s, "build").is_some() {
+    if get(s, "build").is_some() || get(s, "provider").is_some() {
         return Ok(None);
     }
     let image = text_of(s, "image").unwrap_or("").to_string();
@@ -1406,8 +1573,13 @@ fn up(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         images.extend(wanted_pull(ctx, svc, &pull)?);
     }
     pull_many(ctx, &images, false)?;
+    ensure_models(ctx, &order)?;
     let mut plan = Vec::new();
     for svc in &order {
+        if provider_of(ctx, svc).is_some() {
+            run_provider(ctx, svc, "up")?;
+            continue;
+        }
         prepare_image(ctx, svc, force_build, no_build, &pull)?;
         let want = replicas(ctx, svc)?;
         let hash = config_hash(ctx, svc)?;
@@ -1755,6 +1927,11 @@ fn down(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         for u in &all {
             say(ctx, &format!("Container {}  Removed (dry run)", u.name));
         }
+        for svc in &ctx.r.services {
+            if !selected || names.contains(svc) {
+                run_provider(ctx, svc, "down")?;
+            }
+        }
         return Ok(0);
     }
     // Reverse order of the dependencies.
@@ -1774,6 +1951,11 @@ fn down(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     for u in &all {
         remove_unit(u);
         say(ctx, &format!("Container {}  Removed", u.name));
+    }
+    for svc in order.iter().rev() {
+        if !selected || names.contains(svc) {
+            run_provider(ctx, svc, "down")?;
+        }
     }
     if !selected {
         for n in resources::with_label("networks", LABEL_PROJECT, &ctx.r.name) {
@@ -2295,7 +2477,9 @@ fn config(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     // A key the service parser does not know is an error here, not only at `up`.
     if !raw && !has(&flags, &["--no-consistency"]) {
         for s in &services {
-            manifest_of(ctx, s)?;
+            if provider_of(ctx, s).is_none() {
+                manifest_of(ctx, s)?;
+            }
         }
     }
     if has(&flags, &["--services"]) {
@@ -2313,6 +2497,15 @@ fn config(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     if has(&flags, &["--networks"]) {
         for n in ctx.r.networks.iter().filter(|n| n.used || ctx.g.all) {
             println!("{}", n.key);
+        }
+        return Ok(0);
+    }
+    let models = ctx.r.doc.map().and_then(|d| get(d, "models"));
+    if has(&flags, &["--models"]) {
+        for (_, m) in models.and_then(Value::map).unwrap_or(&[]) {
+            if let Some(name) = m.map().and_then(|m| text_of(m, "model")) {
+                println!("{name}");
+            }
         }
         return Ok(0);
     }
@@ -2419,6 +2612,9 @@ fn config(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         .collect();
     if !vols.is_empty() {
         doc.push(("volumes".into(), Value::Map(vols)));
+    }
+    if let Some(m) = models {
+        doc.push(("models".into(), m.clone()));
     }
     if has(&flags, &["-q", "--quiet"]) {
         return Ok(0);
@@ -2625,7 +2821,11 @@ fn run(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     let Some((svc, cmd)) = rest.split_first() else {
         return Err("run: requires a service".to_string());
     };
-    service(ctx, svc)?;
+    if get(service(ctx, svc)?, "provider").is_some() {
+        return Err(format!(
+            "service {svc} is a provider: it has no container to run"
+        ));
+    }
     let detach = has(&flags, &["-d", "--detach"]);
     let deps: Vec<String> = if has(&flags, &["--no-deps"]) {
         Vec::new()
@@ -2649,7 +2849,12 @@ fn run(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     // The dependencies run as `up` would run them.
     let mut children: BTreeMap<String, Child> = BTreeMap::new();
     let mut plan = Vec::new();
+    ensure_models(ctx, &all)?;
     for d in &deps {
+        if provider_of(ctx, d).is_some() {
+            run_provider(ctx, d, "up")?;
+            continue;
+        }
         prepare_image(ctx, d, false, false, "")?;
         let mut names = Vec::new();
         for n in 1..=replicas(ctx, d)? {
@@ -2666,7 +2871,10 @@ fn run(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     start_services(ctx, plan, &mut children)?;
     let limit = Instant::now() + Duration::from_secs(600);
     for (dep, cond, req) in dependencies(ctx, svc) {
-        while deps.contains(&dep) && !condition_met(ctx, svc, &dep, &cond, req, &mut children)? {
+        while deps.contains(&dep)
+            && provider_of(ctx, &dep).is_none()
+            && !condition_met(ctx, svc, &dep, &cond, req, &mut children)?
+        {
             if engine::interrupted() || Instant::now() > limit {
                 return Err(format!("dependency {dep} did not become ready in time"));
             }

@@ -1732,7 +1732,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             }
             "models" | "provider" => {
                 return Err(format!(
-                    "{k}: not supported (needs a model runner or a plugin)"
+                    "{k}: only `elfo compose` runs provider services and models"
                 ));
             }
             "stop_signal" => r.stop_signal = Some(signal_of(scalar(v, k)?)?),

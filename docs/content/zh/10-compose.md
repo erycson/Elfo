@@ -50,7 +50,7 @@ elfo compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-dire
 
 ## 严格性
 
-Elfo 不处理的键会被拒绝并报错，绝不会被静默忽略。顶层的 `version` 会被忽略。任何其他未知的顶层键都是错误，并且不支持 `models` 和 `provider`。
+Elfo 不处理的键会被拒绝并报错，绝不会被静默忽略。顶层的 `version` 会被忽略。任何其他未知的顶层键都是错误。
 
 Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应机制时由加载器模拟（见[隔离](isolation.md)和[容器](containers.md)）。仍然没有效果的键会打印警告（另见下面的其他规则）：
 
@@ -72,6 +72,12 @@ Compose 规范中的大多数键与 Docker 行为一致，Windows 没有对应�
 - `deploy` 支持 `replicas`、`resources.limits`（内存、pids 和 cpus）以及 `restart_policy`。仅限 Swarm 的键会被忽略。
 - 卷选项 `bind.propagation`、`bind.selinux` 和 `bind.recursive` 会被接受但不改变任何东西。设置 `volume.nocopy` 时，空卷不会得到镜像内容。`bind.create_host_path: false` 在路径不存在时会失败。
 - `pull_policy` 接受 `always`、`never`、`missing`、`if_not_present`、`build`、`daily`、`weekly` 和 `every_*`。
+
+## Provider 服务和模型
+
+带 `provider` 的服务不运行容器：`up` 和 `create` 以 `compose --project-name=<名称> up --key=value <服务>` 调用 Docker 插件 `docker-<type>`（或 `PATH` 中的程序 `<type>`），`down` 调用它的 `down`。插件用 `setenv` 返回的变量以 `<服务>_<名称>` 传给依赖它的服务，`rawsetenv` 返回的变量保留原名。
+
+顶层 `models` 使用 Docker Model Runner（`docker model` 插件）：模型会被拉取并配置（`context_size`、`runtime_flags`），每个列出它的服务得到 `<模型>_MODEL` 和 `<模型>_URL`（或 `model_var` 和 `endpoint_var`）。URL 是 `docker model status --json` 给出的地址；容器目前还无法访问在 Windows 主机上监听的程序，所以无法从容器内调用主机上的 runner。
 
 ## depends_on 和 hook
 

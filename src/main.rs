@@ -42,6 +42,7 @@ mod mm;
 mod neighbors;
 mod oom;
 mod pidns;
+mod plugins;
 mod ports;
 mod process;
 mod procfs;

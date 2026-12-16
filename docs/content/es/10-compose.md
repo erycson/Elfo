@@ -50,7 +50,7 @@ Las demás claves `x-*` se ignoran.
 
 ## Rigor
 
-Una clave que Elfo no maneja se rechaza con un error. Nunca se ignora en silencio. El `version` de nivel superior se ignora. Cualquier otra clave desconocida de nivel superior es un error, y `models` y `provider` no se admiten.
+Una clave que Elfo no maneja se rechaza con un error. Nunca se ignora en silencio. El `version` de nivel superior se ignora. Cualquier otra clave de nivel superior desconocida es un error.
 
 La mayoría de las claves de la especificación de Compose se comportan como en Docker, simuladas por el cargador donde Windows no tiene equivalente (véase [Aislamiento](isolation.md) y [Contenedores](containers.md)). Las que aún no tienen efecto imprimen una advertencia (véanse también las otras reglas más abajo):
 
@@ -71,6 +71,12 @@ Otras reglas:
 - `deploy` respeta `replicas`, `resources.limits` (memoria, pids y cpus) y `restart_policy`. Las claves exclusivas de Swarm se ignoran.
 - Las opciones de volumen `bind.propagation`, `bind.selinux` y `bind.recursive` se aceptan y no cambian nada. Con `volume.nocopy`, un volumen vacío no recibe el contenido de la imagen. `bind.create_host_path: false` falla si la ruta no existe.
 - `pull_policy` acepta `always`, `never`, `missing`, `if_not_present`, `build`, `daily`, `weekly` y `every_*`.
+
+## Servicios provider y modelos
+
+Un servicio con `provider` no ejecuta un contenedor: `up` y `create` llaman al plugin de Docker `docker-<type>` (o un programa `<type>` en el `PATH`) como `compose --project-name=<nombre> up --clave=valor <servicio>`, y `down` llama a su `down`. Las variables que responde con `setenv` llegan a los servicios que dependen de él como `<SERVICIO>_<NOMBRE>`, y las de `rawsetenv` con su propio nombre.
+
+Los `models` de nivel superior usan Docker Model Runner (el plugin `docker model`): el modelo se descarga y se configura (`context_size`, `runtime_flags`), y cada servicio que lo lista recibe `<MODELO>_MODEL` y `<MODELO>_URL` (o `model_var` y `endpoint_var`). La URL es la que informa `docker model status --json`; un contenedor todavía no alcanza programas que escuchan en el host Windows, así que un runner allí no puede llamarse desde dentro.
 
 ## depends_on y hooks
 

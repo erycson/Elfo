@@ -285,7 +285,7 @@ pub fn normalized(key: &str, v: Value) -> Value {
             ),
             other => other,
         },
-        "networks" => match v {
+        "networks" | "models" => match v {
             Value::List(l) => Value::Map(
                 l.into_iter()
                     .filter_map(|x| x.text().map(str::to_string))
@@ -610,7 +610,7 @@ impl Loader<'_> {
                     let Value::Map(new) = v else { continue };
                     if !matches!(
                         section.as_str(),
-                        "services" | "networks" | "volumes" | "secrets" | "configs"
+                        "services" | "networks" | "volumes" | "secrets" | "configs" | "models"
                     ) {
                         continue;
                     }
@@ -999,6 +999,32 @@ fn declared(model: &Map, section: &str) -> Vec<(String, Map)> {
     }
 }
 
+fn check_model(key: &str, m: &Map) -> Result<(), String> {
+    for (k, _) in m {
+        if !matches!(
+            k.as_str(),
+            "name" | "model" | "context_size" | "runtime_flags"
+        ) && !k.starts_with("x-")
+        {
+            return Err(format!(
+                "models.{key}: additional property {k} is not allowed"
+            ));
+        }
+    }
+    if get(m, "model")
+        .and_then(Value::text)
+        .is_none_or(str::is_empty)
+    {
+        return Err(format!("models.{key}: model is required"));
+    }
+    if let Some(n) = get(m, "context_size")
+        && n.text().is_none_or(|t| t.parse::<u64>().is_err())
+    {
+        return Err(format!("models.{key}: context_size must be a number"));
+    }
+    Ok(())
+}
+
 fn labels_of(m: &Map) -> Vec<(String, String)> {
     match get(m, "labels").cloned().map(|v| normalized("labels", v)) {
         Some(Value::Map(l)) => l
@@ -1142,11 +1168,10 @@ pub fn load(o: &Options) -> Result<Resolved, String> {
 fn build(r: &mut Resolved, model: Map, o: &Options) -> Result<(), String> {
     for (k, _) in &model {
         match k.as_str() {
-            "name" | "services" | "networks" | "volumes" | "secrets" | "configs" => {}
+            "name" | "services" | "networks" | "volumes" | "secrets" | "configs" | "models" => {}
             "version" => r
                 .warnings
                 .push("the attribute `version` is obsolete, it will be ignored".to_string()),
-            "models" => return Err("models: not supported (needs a model runner)".to_string()),
             x if x.starts_with("x-") => {}
             other => return Err(format!("compose: top-level key not supported: {other}")),
         }
@@ -1346,13 +1371,36 @@ fn build(r: &mut Resolved, model: Map, o: &Options) -> Result<(), String> {
         if get(s, "build").is_some() && get(s, "image").is_none() {
             set(s, "image", text(&format!("{}-{n}", r.name)));
         }
-        if get(s, "image").is_none() && get(s, "build").is_none() {
+        if let Some(v) = get(s, "models").cloned() {
+            set(s, "models", normalized("models", v));
+        }
+        if get(s, "image").is_none() && get(s, "build").is_none() && get(s, "provider").is_none() {
             return Err(format!(
                 "service \"{n}\" has neither an image nor a build context specified: invalid compose project"
             ));
         }
         for key in ["secrets", "configs"] {
             s.retain(|(k, _)| k != key);
+        }
+    }
+
+    let models = declared(&model, "models");
+    for (k, m) in &models {
+        check_model(k, m)?;
+    }
+    for (n, s) in &services {
+        if let Some(Value::Map(used)) = get(s, "models")
+            && let Some((k, _)) = used.iter().find(|u| !models.iter().any(|m| m.0 == u.0))
+        {
+            return Err(format!("service \"{n}\" refers to undefined model {k}"));
+        }
+        if let Some(p) = get(s, "provider")
+            && p.map()
+                .and_then(|p| get(p, "type"))
+                .and_then(Value::text)
+                .is_none_or(str::is_empty)
+        {
+            return Err(format!("service \"{n}\": provider.type is required"));
         }
     }
 
@@ -1369,7 +1417,7 @@ fn build(r: &mut Resolved, model: Map, o: &Options) -> Result<(), String> {
     ));
     r.services = services.iter().map(|(n, _)| n.clone()).collect();
     for (k, v) in model {
-        if k.starts_with("x-") {
+        if k.starts_with("x-") || k == "models" {
             doc.push((k, v));
         }
     }

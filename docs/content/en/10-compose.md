@@ -50,7 +50,7 @@ Other `x-*` keys are ignored.
 
 ## Strictness
 
-A key that Elfo does not handle is rejected with an error. It is never silently ignored. The top-level `version` is ignored. Any other unknown top-level key is an error, and `models` and `provider` are not supported.
+A key that Elfo does not handle is rejected with an error. It is never silently ignored. The top-level `version` is ignored. Any other unknown top-level key is an error.
 
 Most keys of the Compose specification behave as in Docker, simulated by the loader where Windows has nothing equivalent (see [Isolation](isolation.md) and [Containers](containers.md)). The ones that still have no effect print a warning (see also the other rules below):
 
@@ -71,6 +71,12 @@ Other rules:
 - `deploy` honors `replicas`, `resources.limits` (memory, pids and cpus) and `restart_policy`. Swarm-only keys are ignored.
 - Volume options `bind.propagation`, `bind.selinux` and `bind.recursive` are accepted and change nothing. With `volume.nocopy`, an empty volume does not get the image content. `bind.create_host_path: false` fails if the path does not exist.
 - `pull_policy` accepts `always`, `never`, `missing`, `if_not_present`, `build`, `daily`, `weekly` and `every_*`.
+
+## Provider services and models
+
+A service with `provider` runs no container: `up` and `create` call the Docker plugin `docker-<type>` (or a program `<type>` in the `PATH`) as `compose --project-name=<name> up --key=value <service>`, and `down` calls its `down`. The variables it answers with `setenv` reach the services that depend on it as `<SERVICE>_<NAME>`, `rawsetenv` ones with their own name.
+
+Top-level `models` use Docker Model Runner (the `docker model` plugin): the model is pulled and configured (`context_size`, `runtime_flags`), and each service that lists it gets `<MODEL>_MODEL` and `<MODEL>_URL` (or `model_var` and `endpoint_var`). The URL is the one `docker model status --json` gives; a container does not yet reach programs listening on the Windows host, so a runner there cannot be called from inside it.
 
 ## depends_on and hooks
 
