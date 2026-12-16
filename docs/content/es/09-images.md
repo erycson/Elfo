@@ -105,7 +105,7 @@ Las advertencias encontradas al construir el manifiesto se imprimen como `[loade
 | `pull NAME[:TAG\|@DIGEST]` | Descarga mediante WinHTTP de Windows (TLS y proxy provienen de Windows). Elige el manifiesto `linux/amd64` de un índice, verifica el SHA-256 de cada blob e imprime la salida de Docker, que termina con las líneas `Digest:` y `Status:`. Con `-q` imprime solo la referencia. |
 | `push NAME[:TAG]` | Envía a un registro. `-a` envía todas las etiquetas de un repositorio. |
 | `load [-i file] [-t name] [-q]` | Carga un tar. Los nombres provienen de `RepoTags` o de la anotación OCI `ref.name`, o de `-t`. Sin ningún nombre, falla: "the image carries no name: use load <tar> -t name[:tag]". |
-| `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | Igual que en Docker |
+| `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | Igual que en Docker; `save` escribe el archivo de Docker 25 (un layout de imagen OCI con `manifest.json`) |
 | `login`, `logout` | Las credenciales se guardan en `ELFO_HOME\auth.json` (`auths` en base64). Los alias de Docker Hub se asignan a `registry-1.docker.io`. |
 | `search` | Consulta Docker Hub. `ELFO_HUB` reemplaza la URL base (lo usan las pruebas). |
 

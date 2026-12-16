@@ -105,7 +105,7 @@ Warnings found while building the manifest are printed as `[loader] warning: ...
 | `pull NAME[:TAG\|@DIGEST]` | Downloads through Windows WinHTTP (TLS and proxy come from Windows). Picks the `linux/amd64` manifest from an index, verifies the SHA-256 of each blob and prints Docker's output, ending with the `Digest:` and `Status:` lines. With `-q` it prints only the reference. |
 | `push NAME[:TAG]` | Pushes to a registry. `-a` pushes all tags of a repository. |
 | `load [-i file] [-t name] [-q]` | Loads a tar. Names come from `RepoTags` or the OCI `ref.name` annotation, or `-t`. With no name at all it fails: "the image carries no name: use load <tar> -t name[:tag]". |
-| `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | As in Docker |
+| `save`, `import`, `tag`, `rmi`, `history`, `commit`, `images`, `image inspect`, `image prune` | As in Docker; `save` writes the archive of Docker 25 (an OCI image layout with `manifest.json`) |
 | `login`, `logout` | Credentials are stored in `ELFO_HOME\auth.json` (base64 `auths`). Docker Hub aliases map to `registry-1.docker.io`. |
 | `search` | Queries Docker Hub. `ELFO_HUB` overrides the base URL (used by the tests). |
 

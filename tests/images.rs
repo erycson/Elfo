@@ -99,6 +99,18 @@ fn image_commands_round_trip() {
         &home,
         &["save", "-o", tarfile.to_str().expect("utf8"), "bb:1"],
     );
+    // The archive is an OCI image layout as well, as Docker 25 writes it.
+    let archive = std::fs::read(&tarfile).expect("read the archive");
+    let text = String::from_utf8_lossy(&archive);
+    for part in [
+        "oci-layout",
+        "index.json",
+        "manifest.json",
+        "repositories",
+        "\"io.containerd.image.name\":\"docker.io/library/bb:1\"",
+    ] {
+        assert!(text.contains(part), "no {part} in the archive");
+    }
     let home2 = folder("home-img2");
     let loaded = ok(&home2, &["load", "-i", tarfile.to_str().expect("utf8")]);
     assert!(loaded.contains("Loaded image: bb:1"), "{loaded}");

@@ -105,7 +105,7 @@ Compose 优先于镜像：
 | `pull NAME[:TAG\|@DIGEST]` | 通过 Windows WinHTTP 下载（TLS 和代理由 Windows 提供）。从 index 中选取 `linux/amd64` manifest，校验每个 blob 的 SHA-256，并打印与 Docker 相同的输出，以 `Digest:` 和 `Status:` 行结束。使用 `-q` 时只打印引用。 |
 | `push NAME[:TAG]` | 推送到 registry。`-a` 推送仓库的所有标签。 |
 | `load [-i file] [-t name] [-q]` | 加载 tar。名称来自 `RepoTags` 或 OCI 的 `ref.name` 注解，或 `-t`。完全没有名称时会失败："the image carries no name: use load <tar> -t name[:tag]"。 |
-| `save`、`import`、`tag`、`rmi`、`history`、`commit`、`images`、`image inspect`、`image prune` | 与 Docker 相同 |
+| `save`、`import`、`tag`、`rmi`、`history`、`commit`、`images`、`image inspect`、`image prune` | 与 Docker 相同；`save` 写出 Docker 25 的归档（带 `manifest.json` 的 OCI 镜像布局） |
 | `login`、`logout` | 凭据存储在 `ELFO_HOME\auth.json` 中（base64 的 `auths`）。Docker Hub 的别名映射到 `registry-1.docker.io`。 |
 | `search` | 查询 Docker Hub。`ELFO_HUB` 覆盖基础 URL（测试中使用）。 |
 

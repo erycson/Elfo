@@ -397,10 +397,10 @@ pub fn rmi(args: &[String]) -> i32 {
 
 // ---- save, import ----------------------------------------------------------------------------
 
-/// A `docker save` archive of the images (one entry in `manifest.json` per name).
+/// A `docker save` archive of the images as Docker 25 writes it: an OCI image layout
+/// (`index.json`, `blobs/sha256`) with the `manifest.json` and `repositories` of older Docker.
 pub fn save_tar(names: &[String]) -> Result<Vec<u8>, String> {
     let mut w = tar::Writer::default();
-    let mut manifest = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut put = |w: &mut tar::Writer, path: String, data: &[u8]| {
         if !seen.contains(&path) {
@@ -414,18 +414,17 @@ pub fn save_tar(names: &[String]) -> Result<Vec<u8>, String> {
             });
         }
     };
+    put(
+        &mut w,
+        "oci-layout".into(),
+        br#"{"imageLayoutVersion":"1.0.0"}"#,
+    );
+    // Each image once, with every name it was asked by.
+    let mut saved: Vec<Saved> = Vec::new();
     for n in names {
         let full = resolve(n)?;
         let bytes = fs::read(store::image_path(&full)).map_err(|e| e.to_string())?;
         let (config, layers) = image::blobs(&bytes)?;
-        let cfg_name = format!("{}.json", sha256::hex(&config));
-        put(&mut w, cfg_name.clone(), &config);
-        let mut paths = Vec::new();
-        for l in &layers {
-            let p = format!("{}/layer.tar", sha256::hex(l));
-            put(&mut w, p.clone(), l);
-            paths.push(p);
-        }
         // Asked by name: that name only. Asked by ID: every name the image has.
         let tags: Vec<String> = if store::name_full(n) == full {
             vec![full.clone()]
@@ -437,14 +436,118 @@ pub fn save_tar(names: &[String]) -> Result<Vec<u8>, String> {
                 .filter(|t| meta(t).is_ok_and(|m| m.id == id))
                 .collect()
         };
-        manifest.push(json!({"Config": cfg_name, "RepoTags": tags, "Layers": paths}));
+        let mut blob = |w: &mut tar::Writer, data: &[u8]| {
+            let hex = sha256::hex(data);
+            put(w, format!("blobs/sha256/{hex}"), data);
+            (hex, data.len())
+        };
+        let config = blob(&mut w, &config);
+        let layers = layers.iter().map(|l| blob(&mut w, l)).collect::<Vec<_>>();
+        let manifest = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": descriptor("application/vnd.oci.image.config.v1+json", &config),
+            "layers": layers
+                .iter()
+                .map(|l| descriptor("application/vnd.oci.image.layer.v1.tar", l))
+                .collect::<Vec<_>>(),
+        });
+        let manifest = blob(&mut w, manifest.to_string().as_bytes());
+        match saved.iter_mut().find(|s| s.manifest == manifest) {
+            Some(s) => {
+                for t in tags {
+                    if !s.tags.contains(&t) {
+                        s.tags.push(t);
+                    }
+                }
+            }
+            None => saved.push(Saved {
+                manifest,
+                config,
+                layers,
+                tags,
+            }),
+        }
     }
+    let mut index = Vec::new();
+    let mut repositories = serde_json::Map::new();
+    for image in &saved {
+        let mut entry = descriptor(
+            "application/vnd.oci.image.manifest.v1+json",
+            &image.manifest,
+        );
+        if image.tags.is_empty() {
+            index.push(entry.clone());
+        }
+        for tag in &image.tags {
+            let (name, version) = tag_of(tag);
+            entry["annotations"] = json!({
+                "io.containerd.image.name": canonical(tag),
+                "org.opencontainers.image.ref.name": version,
+            });
+            index.push(entry.clone());
+            let last = image.layers.last().map_or("", |l| l.0.as_str());
+            let versions = repositories.entry(name).or_insert_with(|| json!({}));
+            versions[version] = json!(last);
+        }
+    }
+    let index = json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": index,
+    });
+    put(&mut w, "index.json".into(), index.to_string().as_bytes());
+    let blob = |hex: &str| format!("blobs/sha256/{hex}");
+    let manifest: Vec<Value> = saved
+        .iter()
+        .map(|i| {
+            json!({
+                "Config": blob(&i.config.0),
+                "RepoTags": i.tags,
+                "Layers": i.layers.iter().map(|l| blob(&l.0)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     put(
         &mut w,
         "manifest.json".into(),
         Value::Array(manifest).to_string().as_bytes(),
     );
+    put(
+        &mut w,
+        "repositories".into(),
+        Value::Object(repositories).to_string().as_bytes(),
+    );
     Ok(w.close())
+}
+
+/// An image being saved; each blob as `(sha256, size)`.
+struct Saved {
+    manifest: (String, usize),
+    config: (String, usize),
+    layers: Vec<(String, usize)>,
+    tags: Vec<String>,
+}
+
+fn descriptor(kind: &str, blob: &(String, usize)) -> Value {
+    json!({"mediaType": kind, "digest": format!("sha256:{}", blob.0), "size": blob.1})
+}
+
+/// `name:tag` apart; the port of a registry is not a tag.
+fn tag_of(full: &str) -> (&str, &str) {
+    match full.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => (name, tag),
+        _ => (full, "latest"),
+    }
+}
+
+/// The name with its registry, as containerd writes it (`docker.io/library/name:tag`).
+fn canonical(name: &str) -> String {
+    match name.split_once('/') {
+        Some((host, _)) if host.contains(['.', ':']) || host == "localhost" => name.to_string(),
+        Some(_) => format!("docker.io/{name}"),
+        None => format!("docker.io/library/{name}"),
+    }
 }
 
 pub fn save(args: &[String]) -> i32 {
