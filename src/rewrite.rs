@@ -276,7 +276,32 @@ fn emulates_fs() -> bool {
 const LOOK_BACK: usize = JMP_LEN as usize + 1;
 
 fn instructions(code: &[u8], ip0: u64) -> impl Iterator<Item = Instruction> + '_ {
-    Decoder::with_ip(64, code, ip0, DecoderOptions::NONE).into_iter()
+    let mut decoder = Decoder::with_ip(64, code, ip0, DecoderOptions::NONE);
+    std::iter::from_fn(move || {
+        while ignored_rex(&code[decoder.position()..]) {
+            let next = decoder.position() + 1;
+            decoder.set_position(next).expect("inside the code");
+            decoder.set_ip(ip0 + next as u64);
+        }
+        decoder.can_decode().then(|| decoder.decode())
+    })
+}
+
+/// Does `code` start with a REX prefix that another prefix follows? The processor ignores it and no
+/// assembler writes it: the decoding is out of step, after constants kept among the code, and this
+/// byte ends the instruction before. Libgcrypt has such a table before a function: the `0x48` of its
+/// `sub rsp, 0x48` read as the start of the `fs:` load that follows, which a trampoline there would
+/// have cut in two.
+fn ignored_rex(code: &[u8]) -> bool {
+    matches!(
+        code,
+        [
+            0x40..=0x4F,
+            0x26 | 0x2E | 0x36 | 0x3E | 0x40
+                ..=0x4F | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3,
+            ..
+        ]
+    )
 }
 
 /// Is there a jump target in `from..=to`? (`targets` is sorted.)
@@ -893,6 +918,20 @@ mod tests {
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].ip(), 0x1000);
         assert_eq!(sites[0].len(), 2);
+    }
+
+    #[test]
+    fn a_table_before_a_function_does_not_move_its_fs_load() {
+        // The end of a table, `sub rsp, 0x48` (which the table's last byte swallows), then
+        // `mov rax, fs:[0x28]`.
+        let code = [
+            0x0B, 0x48, 0x83, 0xEC, 0x48, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0, 0xC3,
+        ];
+        let fs: Vec<u64> = instructions(&code, 0x1000)
+            .filter(|i| i.segment_prefix() == Register::FS)
+            .map(|i| i.ip())
+            .collect();
+        assert_eq!(fs, [0x1005]);
     }
 
     #[test]
