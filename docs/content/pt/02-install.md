@@ -78,7 +78,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-`elfo --help` lista os comandos, `elfo COMANDO --help` mostra o uso de um deles e `elfo --version` exibe a versão, como no Docker.
+`elfo --help` lista os comandos, `elfo COMANDO --help` mostra o uso e as opções de um deles e `elfo --version` exibe a versão, como no Docker.
 
 !!! note "Git Bash"
     No Git Bash, defina `MSYS_NO_PATHCONV=1` ao passar argumentos que começam com `/`. Caso contrário, o shell os reescreve como caminhos do Windows. Veja [Solução de problemas](troubleshooting.md).

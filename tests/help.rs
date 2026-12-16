@@ -57,3 +57,23 @@ fn an_unknown_command_is_named() {
         "{err}"
     );
 }
+
+#[test]
+fn the_help_of_a_command_lists_its_options() {
+    let (_, out, _) = elfo(&["run", "--help"]);
+    assert!(
+        out.contains("  -e, --env VALUE\n") && out.contains("      --rm\n"),
+        "{out}"
+    );
+    for args in [
+        &["volume", "create", "--help"][..],
+        &["image", "prune", "--help"],
+        &["help", "system", "df"],
+    ] {
+        let (code, out, err) = elfo(args);
+        assert!(
+            code == 0 && out.contains("\nOptions:\n"),
+            "{args:?}: {out}{err}"
+        );
+    }
+}

@@ -78,7 +78,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-与 Docker 一样，`elfo --help` 列出命令，`elfo 命令 --help` 显示某个命令的用法，`elfo --version` 打印版本号。
+与 Docker 一样，`elfo --help` 列出命令，`elfo 命令 --help` 显示某个命令的用法和选项，`elfo --version` 打印版本号。
 
 !!! note "Git Bash"
     在 Git Bash 中，传递以 `/` 开头的参数时，请设置 `MSYS_NO_PATHCONV=1`。否则 shell 会把它们改写成 Windows 路径。参见[故障排查](troubleshooting.md)。
