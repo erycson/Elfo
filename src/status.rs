@@ -121,9 +121,18 @@ fn write_fields(path: &std::path::Path, f: &Fields) {
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    if std::fs::write(&tmp, text).is_err() {
+        return;
     }
+    // Readers do not take the lock, and Windows refuses to replace a file while one of them (or
+    // the antivirus) holds it: wait for it to let go, or the update would be lost.
+    for _ in 0..200 {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 pub fn read_fields(path: &std::path::Path) -> Fields {
@@ -227,12 +236,54 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
         f.insert(format!("label.{k}"), v.clone());
     }
     write_fields(&file(id), &f);
-    if let Some(n) = record_of(&f) {
-        crate::resources::container_event(n, "start");
-    }
     if started {
         crate::resources::publish_hosts();
     }
+}
+
+/// The `start` event of the container `id`, once, and only for a start that worked: whoever
+/// learns of it first announces it.
+pub fn started(id: u32) {
+    let name = {
+        let _lock = Lock::take();
+        let mut f = read_fields(&file(id));
+        let Some(name) = record_of(&f).map(str::to_string) else {
+            return;
+        };
+        if f.contains_key("died") || f.insert("announced".into(), "1".into()).is_some() {
+            return;
+        }
+        write_fields(&file(id), &f);
+        name
+    };
+    crate::resources::container_event(&name, "start");
+}
+
+/// The restart policy is about to start the container again: the events of the run that ended
+/// (none if it never started), and where its output ends, for those attached to it.
+pub fn run_ended(id: u32, code: i32) {
+    let Some(name) = get(id, "name").filter(|n| crate::containers::exists(n)) else {
+        return;
+    };
+    let runs: u32 = get(id, "run_end")
+        .and_then(|v| v.split(' ').next()?.parse().ok())
+        .unwrap_or(0);
+    let end = crate::containers::log_end(&name);
+    set(id, "run_end", &format!("{} {end} {code}", runs + 1));
+    if let Some(d) = get(id, "ctl_dir") {
+        let _ = std::fs::remove_file(PathBuf::from(d).join(format!("elfo-up-{id}")));
+    }
+    if crate::containers::start_error(&crate::containers::read(&name)).is_none() {
+        started(id);
+        died(&name, code);
+        set(id, "died", "1");
+        unset(id, "announced");
+    }
+}
+
+fn died(name: &str, code: i32) {
+    let code = code.to_string();
+    crate::resources::container_event_with(name, "die", &[("exitCode", &code)]);
 }
 
 pub fn unset(id: u32, key: &str) {
@@ -313,17 +364,26 @@ pub fn finish(code: i32) {
     {
         let f = read_fields(&file(id));
         crate::layer::collect(id);
+        crate::oci_hooks::ended();
         if let Some(name) = record_of(&f) {
-            crate::containers::set(name, "finished", &now().to_string());
-            crate::containers::set(name, "exit", &code.to_string());
-            crate::resources::container_event_with(
-                name,
-                "die",
-                &[("exitCode", code.to_string().as_str())],
-            );
-            if crate::containers::spec(name)
-                .get("rm")
-                .is_some_and(|r| r == "1")
+            let failed = crate::containers::start_error(&crate::containers::read(name)).is_some();
+            if failed {
+                crate::containers::failed_start(name, code);
+            } else {
+                crate::containers::set(name, "finished", &now().to_string());
+                crate::containers::set(name, "exit", &code.to_string());
+                // Unless it was stopped between two runs of a restart policy.
+                if !f.contains_key("died") {
+                    // It may have ended before anybody saw it up.
+                    started(id);
+                    died(name, code);
+                }
+            }
+            let awaited = failed && std::env::var_os(crate::containers::VAR_AWAITED).is_some();
+            if !awaited
+                && crate::containers::spec(name)
+                    .get("rm")
+                    .is_some_and(|r| r == "1")
             {
                 crate::containers::remove(name);
             }
@@ -505,6 +565,10 @@ pub fn write_health(status: &str, streak: u32, last_exit: i32) {
 pub fn mark_up() {
     if let Some(id) = current_id() {
         let _ = std::fs::write(ctl_dir().join(format!("elfo-up-{id}")), "1");
+        // In a sandbox the records are out of reach: the process above sees the file.
+        if !crate::sandbox::is_child() {
+            started(id);
+        }
     }
 }
 

@@ -1,7 +1,6 @@
 //! BuildKit, as the Docker daemon carries it: the control service on `/grpc` and the session on
 //! `/session`, through which the daemon asks the client for files, secrets and keys.
 
-mod job;
 mod records;
 mod session;
 mod solve;

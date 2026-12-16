@@ -27,12 +27,12 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 ## Still different
 
 - Memory plus swap counts the pages with content and the data of every `read`. A page a program fills with zeros by its own instructions (`memset` on new memory) is given back by Windows if it pages it out before the loader looks, and is then not counted.
-- The build cache is BuildKit's (registry, local, inline, S3, Azure Blob), but a step is run again, and left out of an export, when its key cannot be derived exactly: `COPY` with `--exclude` or `--parents`, git and HTTP sources, and the diff and nested-build operations. The steps on a base image that only Elfo has (built and not pushed) are cached for Elfo alone. `type=gha` keeps a format of Elfo's own, which BuildKit does not read.
+- The build cache is BuildKit's (registry, local, inline, S3, Azure Blob, GitHub Actions), but a step is run again, and left out of an export, when its key cannot be derived exactly: `COPY` with `--exclude` or `--parents`, git and HTTP sources, and the diff and nested-build operations. The steps on a base image that only Elfo has (built and not pushed) are cached for Elfo alone.
 - A `COPY` from the build context matches when the files have the same modes. Elfo, like a client on Linux, sends `0644`, or `0755` for programs; a `docker` client on Windows sends `0755` for every file, so its cache is not used for those steps and those after them.
 - `macvlan` and `ipvlan` networks do not reach the physical network: a separate MAC or a new address on the card needs a driver or administrator rights.
 - SCTP has no multihoming, so a peer shows one address, and Windows programs cannot reach an SCTP port.
 - NFS volumes with `sec=krb5` are refused.
 - A file of a container's private in-memory file system (`tmpfs`, `/dev/shm`) cannot be passed to another container over `SCM_RIGHTS`.
-- A CDI spec with `hooks` is refused: they are Linux programs of the host.
+- [CDI hooks](08-containers.md#cdi-hooks): a Linux hook runs inside the container instead of on the host, a Windows one works on a copy of the rootfs, and `poststop` sees no rootfs.
 - CUDA programs built on `libcudart`, PyTorch included, need a glibc image and a host with WSL.
 - Vulkan and OpenGL do not reach the card in a program executed after `fork` when the parent had already used it (OpenGL runs on the CPU): the Windows driver does not survive the copy. The same holds for CUDA in images without glibc or on hosts without WSL.

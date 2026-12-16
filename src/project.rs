@@ -2216,7 +2216,7 @@ fn state_of(name: &str) -> &'static str {
         } else {
             "running"
         }
-    } else if c::read(name).contains_key("finished") {
+    } else if c::exited(&c::read(name)) {
         "exited"
     } else {
         "created"

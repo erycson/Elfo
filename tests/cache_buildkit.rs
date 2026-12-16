@@ -8,6 +8,7 @@ mod common;
 mod gha;
 
 use common::describe;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,8 +18,15 @@ const BUILDKIT: &str = "moby/buildkit:buildx-stable-1";
 /// The frontend Elfo pins for a build with a cache.
 const FRONTEND: &str = "docker/dockerfile:1.29.0";
 
+/// The `docker` client, in a console nobody sees: it never opens a window.
+fn docker_command() -> Command {
+    let mut command = Command::new("docker");
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    command
+}
+
 fn docker(args: &[&str]) -> Output {
-    Command::new("docker")
+    docker_command()
         .args(args)
         // Git's shell would rewrite the paths inside the container.
         .env("MSYS_NO_PATHCONV", "1")
@@ -31,7 +39,7 @@ struct Daemon(String);
 
 impl Daemon {
     fn start() -> Option<Daemon> {
-        let there = Command::new("docker")
+        let there = docker_command()
             .args(["image", "inspect", BUILDKIT])
             .output()
             .is_ok_and(|o| o.status.success());

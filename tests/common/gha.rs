@@ -120,6 +120,21 @@ impl Request {
             }
             request.body.extend_from_slice(&chunk[..n]);
         }
+        // BuildKit does not announce a length for the parts it uploads.
+        if request
+            .header("transfer-encoding")
+            .is_some_and(|v| v == "chunked")
+        {
+            let mut raw = std::mem::take(&mut request.body);
+            while !raw.ends_with(b"0\r\n\r\n") {
+                let n = s.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            request.body = dechunked(&raw)?;
+        }
         Some(request)
     }
 }
@@ -132,6 +147,21 @@ pub fn reply(s: &mut TcpStream, status: &str, headers: &str, body: &[u8], head: 
     let _ = s.write_all(out.as_bytes());
     if !head {
         let _ = s.write_all(body);
+    }
+}
+
+/// The data of a body sent in chunks.
+fn dechunked(mut raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line = raw.windows(2).position(|w| w == b"\r\n")?;
+        let size = std::str::from_utf8(&raw[..line]).ok()?;
+        let size = usize::from_str_radix(size.split(';').next()?, 16).ok()?;
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(raw.get(line + 2..line + 2 + size)?);
+        raw = raw.get(line + 4 + size..)?;
     }
 }
 
@@ -261,7 +291,8 @@ pub fn answer(s: &mut TcpStream, r: &Request, store: &Mutex<Store>) -> bool {
         let at: usize = at.parse().expect("a blob");
         let entry = &mut store.entries[at];
         let tags = "ETag: \"1\"\r\nLast-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\n\
-                    x-ms-blob-type: BlockBlob\r\n";
+                    x-ms-blob-type: BlockBlob\r\n\
+                    x-ms-request-id: 1\r\n";
         match (r.method.as_str(), parameter("comp").as_str()) {
             ("PUT", "block") => {
                 entry.blocks.insert(parameter("blockid"), r.body.clone());

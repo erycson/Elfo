@@ -27,12 +27,12 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 ## Ainda diferente
 
 - Memória mais swap conta as páginas com conteúdo e os dados de todo `read`. Uma página que o programa enche de zeros com as próprias instruções (`memset` em memória nova) é devolvida pelo Windows se ele a paginar antes de o loader olhar, e então não é contada.
-- O cache do build é o do BuildKit (registry, local, inline, S3, Azure Blob), mas um passo é executado de novo, e fica fora da exportação, quando a chave não pode ser derivada com exatidão: `COPY` com `--exclude` ou `--parents`, fontes git e HTTP e as operações de diff e de build aninhado. Os passos sobre uma imagem base que só o Elfo tem (construída e não enviada) ficam em cache só para o Elfo. `type=gha` mantém um formato próprio do Elfo, que o BuildKit não lê.
+- O cache do build é o do BuildKit (registry, local, inline, S3, Azure Blob, GitHub Actions), mas um passo é executado de novo, e fica fora da exportação, quando a chave não pode ser derivada com exatidão: `COPY` com `--exclude` ou `--parents`, fontes git e HTTP e as operações de diff e de build aninhado. Os passos sobre uma imagem base que só o Elfo tem (construída e não enviada) ficam em cache só para o Elfo.
 - Um `COPY` do contexto coincide quando os arquivos têm os mesmos modos. O Elfo, como um cliente no Linux, envia `0644`, ou `0755` para programas; um cliente `docker` no Windows envia `0755` em todos os arquivos, então o cache dele não é usado nesses passos nem nos seguintes.
 - Redes `macvlan` e `ipvlan` não alcançam a rede física: um MAC separado ou um novo endereço na placa exige um driver ou direitos de administrador.
 - O SCTP não tem multihoming, então um par mostra um só endereço, e programas do Windows não alcançam uma porta SCTP.
 - Volumes NFS com `sec=krb5` são recusados.
 - Um arquivo do sistema de arquivos em memória privado de um contêiner (`tmpfs`, `/dev/shm`) não pode ser passado a outro contêiner por `SCM_RIGHTS`.
-- Uma especificação CDI com `hooks` é recusada: eles são programas Linux do host.
+- [Hooks de CDI](08-containers.md#hooks-de-cdi): um hook Linux roda dentro do contêiner em vez de no host, um hook Windows trabalha em uma cópia do rootfs e o `poststop` não vê o rootfs.
 - Programas CUDA feitos sobre a `libcudart`, incluindo o PyTorch, precisam de uma imagem glibc e de um host com WSL.
 - Vulkan e OpenGL não chegam à placa em um programa executado depois de um `fork` quando o processo pai já a tinha usado (o OpenGL roda na CPU): o driver do Windows não sobrevive à cópia. O mesmo vale para CUDA em imagens sem glibc ou em hosts sem WSL.

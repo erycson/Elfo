@@ -64,6 +64,7 @@ const OP_CONTROL: u8 = 17;
 const OP_AUDIO: u8 = 18;
 const OP_INPUT: u8 = 19;
 const OP_NFS: u8 = 20;
+const OP_HOOK: u8 = 27;
 const OP_ECHO: u8 = 25;
 const OP_SOCKETS: u8 = 26;
 
@@ -261,6 +262,17 @@ pub fn socket_to_machine(to: &[u8], udp: bool) -> io::Result<usize> {
 /// functions (see [`crate::files::socket::icmp`]). It waits for the answer on a channel of its
 /// own, so that nothing else waits behind it.
 pub fn echo(request: &[u8]) -> io::Result<Vec<u8>> {
+    apart(OP_ECHO, request)
+}
+
+/// A request about an OCI hook (see [`crate::oci_hooks::serve`]). A Windows hook may take long,
+/// so it too waits on a channel of its own.
+pub fn hook(request: &[u8]) -> io::Result<Vec<u8>> {
+    apart(OP_HOOK, request)
+}
+
+/// A request on a channel made for it alone.
+fn apart(op: u8, request: &[u8]) -> io::Result<Vec<u8>> {
     let (req, rep) = child_channel().ok_or_else(|| io::Error::from_raw_os_error(ERROR_ACCESS))?;
     // SAFETY: handles the broker made in this process for this call alone.
     let mut c = unsafe {
@@ -275,11 +287,10 @@ pub fn echo(request: &[u8]) -> io::Result<Vec<u8>> {
     let mut hello = Msg::new(OP_OI);
     hello.u32(std::process::id());
     call_on(&mut c, &hello)?;
-    let mut m = Msg::new(OP_ECHO);
-    for &b in request {
-        m.u8(b);
-    }
-    call_on(&mut c, &m)
+    let mut m = Msg::new(op);
+    m.0.extend_from_slice(request);
+    // The answer may be long in coming, and a fork must not wait for it.
+    crate::threads::run_blocking(|| call_on(&mut c, &m))
 }
 
 /// Windows' sockets, for a container that shares the machine's network
@@ -1645,6 +1656,15 @@ impl Broker {
                 return Ok(crate::audio::host::request(request, access, caller));
             }
             OP_NFS => return Ok(crate::nfs::host::request(q.get(1..).unwrap_or_default())),
+            OP_HOOK => {
+                // SAFETY: a valid process handle.
+                let pid = unsafe { GetProcessId(target) };
+                let ctl = crate::status::current_id()
+                    .and_then(|id| crate::status::get(id, "ctl_dir"))
+                    .ok_or_else(denied)?;
+                let request = q.get(1..).unwrap_or_default();
+                return Ok(crate::oci_hooks::serve(request, pid, Path::new(&ctl)));
+            }
             OP_INPUT if self.devices.get().is_some_and(|d| d.2) => {
                 let give = |h: HANDLE| duplicate_for(h, target);
                 return crate::input::host::request(q.get(1..).unwrap_or_default(), &give);

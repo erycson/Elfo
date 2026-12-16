@@ -718,6 +718,9 @@ fn end(code: u32) -> ! {
     if !CLONED.load(Ordering::Relaxed) {
         crate::tty::restore();
     }
+    if !CLONED.load(Ordering::Relaxed) {
+        crate::oci_hooks::settle();
+    }
     crate::status::finish(guest_exit_code(code));
     crate::files::close_sockets();
     crate::files::overlay::everything();

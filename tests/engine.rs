@@ -1317,6 +1317,307 @@ fn cdi_devices_of_the_spec_folders_reach_containers_and_builds() {
     assert!(out.contains("from the host"), "{}", describe(&o));
 }
 
+/// The hooks of a CDI spec run at the OCI lifecycle points: programs of Windows on the host,
+/// over a copy of the rootfs, and Linux ones inside the container.
+#[test]
+fn cdi_hooks_run_as_runc_runs_them() {
+    let (home, ctx) = (folder("home-hooks"), folder("ctx-hooks"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let specs = home.join("etc").join("cdi");
+    std::fs::create_dir_all(&specs).expect("specs");
+    let log = ctx.join("win.log");
+    // Each writes its stage to the log; the first two also change the copy of the rootfs.
+    let batch = ctx.join("hook.cmd");
+    std::fs::write(
+        &batch,
+        "@echo off\r\n\
+         echo %1>> \"%LOG%\"\r\n\
+         %SystemRoot%\\System32\\more.com >> \"%LOG%\"\r\n\
+         if \"%1\"==\"createRuntime\" echo from-windows> rootfs\\seen\r\n\
+         if \"%1\"==\"createContainer\" echo from-windows> win\r\n\
+         if \"%1\"==\"%FAIL%\" (echo boom-%1 1>&2 & exit /b 7)\r\n\
+         exit /b 0\r\n",
+    )
+    .expect("write");
+    let script = ctx.join("hook.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/busybox sh\nb=/bin/busybox\necho \"linux $1 $($b cat)\" >> /hook.log\n\
+         [ $1 = createContainer ] && $b ln -s /bin/busybox /linked\n\
+         [ $1 = \"$SLEEP\" ] && $b sleep 30\n\
+         [ $1 = \"$FAIL\" ] && { echo boom-$1 >&2; exit 7; }\nexit 0\n",
+    )
+    .expect("write");
+    let spec = |fail: &str, sleep: &str| {
+        let windows = |stage: &str| {
+            serde_json::json!({
+                "hookName": stage,
+                "path": r"C:\Windows\System32\cmd.exe",
+                "args": ["cmd", "/c", batch, stage],
+                "env": [format!("FAIL={fail}"), format!("LOG={}", log.display())],
+            })
+        };
+        let linux = |stage: &str| {
+            serde_json::json!({
+                "hookName": stage,
+                "path": script.to_string_lossy().replace('\\', "/"),
+                "args": ["hook", stage],
+                "env": [format!("FAIL={fail}"), format!("SLEEP={sleep}")],
+                "timeout": 5,
+            })
+        };
+        // A path of the container, resolved inside it.
+        let own = serde_json::json!({
+            "hookName": "startContainer",
+            "path": "/bin/busybox",
+            "args": ["busybox", "sh", "-c", "echo own startContainer >> /hook.log"],
+        });
+        let spec = serde_json::json!({
+            "cdiVersion": "0.6.0",
+            "kind": "elfo.test/dev",
+            "devices": [{"name": "a", "containerEdits": {"hooks": [
+                windows("prestart"), windows("createRuntime"), windows("createContainer"),
+                linux("createContainer"), own, linux("poststart"), windows("poststop"),
+            ]}}],
+        });
+        std::fs::write(specs.join("test.json"), spec.to_string()).expect("spec");
+        let _ = std::fs::remove_file(&log);
+    };
+    let ran = || {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let stages = ["prestart", "createRuntime", "createContainer", "poststop"];
+        let lines = text.lines().map(str::trim_end);
+        let found: Vec<_> = lines.filter(|l| stages.contains(l)).collect();
+        (found.join(" "), text)
+    };
+    let device = "--device=elfo.test/dev=a";
+    let show = "/bin/busybox sleep 1; /bin/busybox cat /seen /win /hook.log; \
+                /bin/busybox readlink /linked; /bin/busybox ls /.elfo-hooks";
+    spec("none", "none");
+    let o = elfo(&home, &["run", "--rm", device, "bb", "sh", "-c", show]);
+    let out = text(&o);
+    let want = [
+        "from-windows\r\nfrom-windows",
+        "linux createContainer {",
+        "\"status\":\"creating\"",
+        "own startContainer\n",
+        "linux poststart {",
+        "\"status\":\"created\"",
+        "/bin/busybox\n",
+    ];
+    for w in want {
+        assert!(out.contains(w), "no {w:?}: {}", describe(&o));
+    }
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("/.elfo-hooks: No such file"),
+        "{}",
+        describe(&o)
+    );
+    let (order, state) = ran();
+    assert_eq!(order, "prestart createRuntime createContainer poststop");
+    assert!(state.contains("\"status\":\"stopped\""), "{state}");
+
+    // Hooks change a rootfs that the container then has read-only.
+    let ro = "/bin/busybox cat /win; /bin/busybox touch /x";
+    let o = elfo(
+        &home,
+        &["run", "--rm", "--read-only", device, "bb", "sh", "-c", ro],
+    );
+    assert_eq!(text(&o), "from-windows\r\n", "{}", describe(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("Read-only file system"),
+        "{}",
+        describe(&o)
+    );
+
+    // A failing hook fails the start, with what it wrote; `poststop` still runs.
+    for (stage, order) in [
+        ("prestart", "prestart poststop"),
+        (
+            "createContainer",
+            "prestart createRuntime createContainer poststop",
+        ),
+    ] {
+        spec(stage, "none");
+        let o = elfo(&home, &["run", "--rm", device, "bb", "echo", "started"]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        let want = format!("error running {stage} hook #0: exit status 7");
+        assert!(
+            err.contains(&want) && err.contains(&format!("boom-{stage}")),
+            "{}",
+            describe(&o)
+        );
+        assert_eq!((o.status.code(), text(&o).as_str()), (Some(125), ""));
+        assert_eq!(ran().0, order, "{}", describe(&o));
+    }
+    spec("poststart", "none");
+    let o = elfo(
+        &home,
+        &["run", "-d", "--name", "p", device, "bb", "sleep", "30"],
+    );
+    assert_eq!(o.status.code(), Some(125), "{}", describe(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("error running poststart hook #0"),
+        "{}",
+        describe(&o)
+    );
+    spec("none", "createContainer");
+    let begin = std::time::Instant::now();
+    let o = elfo(&home, &["run", "--rm", device, "bb", "true"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("hook ran past specified timeout of 5.0s"),
+        "{}",
+        describe(&o)
+    );
+    // What the hook had started ends with it.
+    assert!(begin.elapsed().as_secs() < 25, "{:?}", begin.elapsed());
+}
+
+/// A Windows hook that runs past its time is ended with the processes it had started.
+#[test]
+fn a_late_windows_hook_takes_its_processes_with_it() {
+    let (home, ctx) = (folder("home-late"), folder("ctx-late"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let (hook, late, mark) = (ctx.join("hook.cmd"), ctx.join("late.cmd"), ctx.join("mark"));
+    let system = "%SystemRoot%\\System32";
+    std::fs::write(&hook, format!("@{system}\\cmd.exe /c \"%LATE%\"\r\n")).expect("write");
+    std::fs::write(
+        &late,
+        format!("@{system}\\ping.exe -n 5 127.0.0.1 >nul\r\n@echo late> \"%MARK%\"\r\n"),
+    )
+    .expect("write");
+    let specs = home.join("etc").join("cdi");
+    std::fs::create_dir_all(&specs).expect("specs");
+    let spec = serde_json::json!({
+        "cdiVersion": "0.6.0",
+        "kind": "elfo.test/dev",
+        "devices": [{"name": "late", "containerEdits": {"hooks": [{
+            "hookName": "createRuntime",
+            "path": r"C:\Windows\System32\cmd.exe",
+            "args": ["cmd", "/c", hook],
+            "env": [format!("LATE={}", late.display()), format!("MARK={}", mark.display())],
+            "timeout": 1,
+        }]}}],
+    });
+    std::fs::write(specs.join("late.json"), spec.to_string()).expect("spec");
+    let o = elfo(
+        &home,
+        &["run", "--rm", "--device=elfo.test/dev=late", "bb", "true"],
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("hook ran past specified timeout of 1.0s"),
+        "{}",
+        describe(&o)
+    );
+    // Past the moment the grandchild would have written.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(!mark.exists());
+}
+
+/// A start that fails leaves the container as Docker leaves it.
+#[test]
+fn a_failed_start_leaves_the_container_as_docker_does() {
+    let (home, ctx) = (folder("home-failed"), folder("ctx-failed"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let state = |name: &str| {
+        let format = "{{.State.Status}} {{.State.ExitCode}} {{.State.StartedAt}}";
+        text(&elfo(&home, &["inspect", "-f", format, name]))
+    };
+    let events = |name: &str| events(&home, name);
+    let never = "0001-01-01T00:00:00Z";
+    for (name, args, run, inspect) in [
+        (
+            "missing",
+            &["--entrypoint", "/nope", "bb"][..],
+            127,
+            "created 127",
+        ),
+        (
+            "folder",
+            &["--entrypoint", "/etc/hostname", "bb"],
+            126,
+            "created 126",
+        ),
+        (
+            "user",
+            &["--user", "nobodyx", "bb", "true"],
+            125,
+            "created 128",
+        ),
+        (
+            "policy",
+            &["--restart", "always", "--entrypoint", "/nope", "bb"],
+            127,
+            "created 127",
+        ),
+    ] {
+        let o = elfo(&home, &[&["run", "-d", "--name", name], args].concat());
+        assert_eq!(o.status.code(), Some(run), "{}", describe(&o));
+        assert_eq!(text(&o).trim().len(), 12, "{}", describe(&o));
+        assert_eq!(state(name), format!("{inspect} {never}\n"));
+        let o = elfo(&home, &["start", name]);
+        assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+        assert_eq!(state(name), format!("{inspect} {never}\n"));
+        // No `start` nor `die` for what never started.
+        assert_eq!(events(name), "create\n");
+    }
+    let all = text(&elfo(&home, &["ps", "-a"]));
+    assert_eq!(all.matches(" Created ").count(), 4, "{all}");
+    // A device that is gone leaves it exited, as Docker does.
+    let o = elfo(
+        &home,
+        &["run", "-d", "--name", "dev", "--device", "/dev/nope", "bb"],
+    );
+    assert_eq!(o.status.code(), Some(127), "{}", describe(&o));
+    assert!(state("dev").starts_with("exited 127 2"), "{}", state("dev"));
+    // And so does a container that had run before: here a hook fails its second start.
+    let specs = home.join("etc").join("cdi");
+    std::fs::create_dir_all(&specs).expect("specs");
+    let spec = serde_json::json!({
+        "cdiVersion": "0.6.0",
+        "kind": "elfo.test/dev",
+        "devices": [{"name": "once", "containerEdits": {"hooks": [{
+            "hookName": "startContainer",
+            "path": "/bin/busybox",
+            "args": ["busybox", "sh", "-c", "[ ! -e /ran ]"],
+        }]}}],
+    });
+    std::fs::write(specs.join("once.json"), spec.to_string()).expect("spec");
+    let device = "--device=elfo.test/dev=once";
+    let args = ["run", "--name", "ran", device, "bb", "touch", "/ran"];
+    let o = elfo(&home, &args);
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
+    let o = elfo(&home, &["start", "ran"]);
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+    assert!(state("ran").starts_with("exited 128 2"), "{}", state("ran"));
+    assert_eq!(events("ran"), "create\nstart\ndie\n");
+    // A start that works has its event by the time `run -d` returns.
+    let o = elfo(&home, &["run", "-d", "--name", "up", "bb", "sleep", "60"]);
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
+    assert_eq!(events("up"), "create\nstart\n");
+    let o = elfo(&home, &["rm", "-f", "up"]);
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
+    let args = [
+        "run",
+        "--rm",
+        "-d",
+        "--name",
+        "gone",
+        "--entrypoint",
+        "/nope",
+        "bb",
+    ];
+    let o = elfo(&home, &args);
+    assert_eq!(o.status.code(), Some(127), "{}", describe(&o));
+    assert!(!text(&elfo(&home, &["ps", "-a"])).contains("gone"));
+}
+
 /// A process that ends while its parent sweeps the RAM files (another child just ended) keeps
 /// what it holds there until it released it.
 #[test]
@@ -1470,4 +1771,154 @@ fn memory_grows_and_is_given_back_as_on_linux() {
     assert!(o.status.success(), "{}", describe(&o));
     let o = elfo(&home, &["run", "--rm", "memory"]);
     assert_eq!(text(&o), "heap 0\nmapped 5\n", "{}", describe(&o));
+}
+
+/// What a container changed is back before its program is looked up on the next start.
+#[test]
+fn a_second_start_runs_the_entrypoint_the_container_left() {
+    let (home, ctx) = (folder("home-entrypoint"), folder("ctx-entrypoint"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let state = |name: &str| {
+        let format = "{{.State.Status}} {{.State.ExitCode}}";
+        text(&elfo(&home, &["inspect", "-f", format, name]))
+    };
+    let script = "/bin/busybox rm /bin/busybox";
+    let args = ["run", "--name", "deleted", "bb", "sh", "-c", script];
+    let o = elfo(&home, &args);
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
+    let o = elfo(&home, &["start", "deleted"]);
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+    assert_eq!(state("deleted"), "exited 127\n");
+    // A script that rewrites itself: the second start runs what it wrote.
+    let script = "#!/bin/busybox sh\necho first\n\
+        echo '#!/bin/busybox sh' > /entry\necho 'echo replaced' >> /entry\n";
+    std::fs::write(ctx.join("entry"), script).expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM bb\nCOPY --chmod=755 entry /entry\nENTRYPOINT [\"/entry\"]\n",
+    )
+    .expect("write");
+    let o = elfo(
+        &home,
+        &["build", "-t", "entry", ctx.to_str().expect("utf8")],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["run", "--name", "rewrite", "entry"]);
+    assert_eq!(text(&o), "first\n", "{}", describe(&o));
+    for args in [["start", "rewrite"], ["wait", "rewrite"]] {
+        let o = elfo(&home, &args);
+        assert!(o.status.success(), "{}", describe(&o));
+    }
+    assert_eq!(
+        text(&elfo(&home, &["logs", "rewrite"])),
+        "first\nreplaced\n"
+    );
+    let changes = text(&elfo(&home, &["diff", "rewrite"]));
+    assert!(changes.contains("C /entry"), "{changes}");
+}
+
+fn events(home: &Path, name: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64()
+        .to_string();
+    let filter = format!("container={name}");
+    let args = [
+        "events", "--since", "0", "--until", &now, "--filter", &filter,
+    ];
+    text(&elfo(
+        home,
+        &[&args[..], &["--format", "{{.Action}}"]].concat(),
+    ))
+}
+
+fn ran(o: &Output) -> (Option<i32>, String, String) {
+    let error = String::from_utf8_lossy(&o.stderr).to_string();
+    (o.status.code(), text(o), error)
+}
+
+/// `start -a`, `-ai` and `attach` show what Docker shows: the run they follow, each stream to
+/// its own, and no name.
+#[test]
+fn an_attached_start_shows_only_the_run_it_follows() {
+    let (home, ctx) = (folder("home-attach"), folder("ctx-attach"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{}", describe(&o));
+        text(&o)
+    };
+    let script = "echo out; echo err >&2; /bin/busybox printf end; exit 4";
+    ok(&["create", "--name", "a", "bb", "sh", "-c", script]);
+    let expected = (Some(4), "out\nend".to_string(), "err\n".to_string());
+    for _ in 0..2 {
+        assert_eq!(ran(&elfo(&home, &["start", "-a", "a"])), expected);
+    }
+    assert_eq!(ok(&["start", "a"]), "a\n");
+    let o = elfo(&home, &["start", "-a", "a", "a"]);
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+    // With `--rm` the record is gone by the time it is over, not its output.
+    ok(&["create", "--rm", "--name", "r", "bb", "echo", "bye"]);
+    assert_eq!(ok(&["start", "-a", "r"]), "bye\n");
+    // The input, with `-i`.
+    ok(&["create", "-i", "--name", "i", "bb", "cat"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["start", "-ai", "i"])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), b"hello\n").expect("write");
+    let o = child.wait_with_output().expect("wait");
+    assert_eq!((o.status.code(), text(&o).as_str()), (Some(0), "hello\n"));
+    // A running one: `start` does nothing, `-a` and `attach` follow what comes next.
+    let script = "echo early; /bin/busybox sleep 4; echo late";
+    ok(&["run", "-d", "--name", "u", "bb", "sh", "-c", script]);
+    let begin = std::time::Instant::now();
+    while ok(&["logs", "u"]) != "early\n" && begin.elapsed().as_secs() < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(ok(&["start", "u"]), "u\n");
+    assert_eq!(ok(&["start", "-a", "u"]), "late\n");
+}
+
+/// A restart policy has a `start` and a `die` for each run, and `start -a` follows the first.
+#[test]
+fn a_restart_policy_has_the_events_of_each_run() {
+    let (home, ctx) = (folder("home-policy"), folder("ctx-policy"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let script = "echo run; sleep 1; exit 3";
+    let policy = ["--restart", "on-failure:2", "bb", "sh", "-c", script];
+    let expected = "create\nstart\ndie\nstart\ndie\nstart\ndie\n";
+    let over = |name: &str| {
+        let begin = std::time::Instant::now();
+        while events(&home, name) != expected && begin.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // And nothing more once the policy gave up.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert_eq!(events(&home, name), expected);
+    };
+    let o = elfo(
+        &home,
+        &[&["run", "-d", "--name", "kept"], &policy[..]].concat(),
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    over("kept");
+    let o = elfo(
+        &home,
+        &[&["create", "--name", "seen"], &policy[..]].concat(),
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["start", "-a", "seen"]);
+    assert_eq!((o.status.code(), text(&o).as_str()), (Some(3), "run\n"));
+    over("seen");
 }

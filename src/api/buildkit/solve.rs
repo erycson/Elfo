@@ -3,7 +3,6 @@
 //! The build itself is `elfo build`, run with its progress on stdout.
 
 use super::ARRIVAL;
-use super::job::Job;
 use super::records;
 use super::session::Session;
 use super::{Build, Vertex, build_of, reply, session_of, worker};
@@ -12,6 +11,7 @@ use crate::api::net::{Listener, Reader};
 use crate::api::proto::{self, Writer};
 use crate::build_cache::remote::{self, Spec};
 use crate::dockerfile::{gateway, lint};
+use crate::job::Job;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Write};

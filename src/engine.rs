@@ -127,11 +127,16 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     // Checked now, so that a mistake is reported by `run` and not by a later `start`.
     // SAFETY: still a single thread (the name is what anonymous volumes hang from).
     unsafe { std::env::set_var("ELFO_NAME", &name) };
-    let links: Vec<String> = crate::compose::parse(&text)?
-        .links
-        .iter()
-        .map(|(other, alias)| format!("{other}:{alias}"))
-        .collect();
+    let links: Vec<String> = match crate::compose::parse(&text) {
+        Ok(m) => m
+            .links
+            .iter()
+            .map(|(other, alias)| format!("{other}:{alias}"))
+            .collect(),
+        // As in Docker, a device that is not there fails the start, not the creation.
+        Err(e) if e.contains("error gathering device information") => Vec::new(),
+        Err(e) => return Err(e),
+    };
     if !r.cidfile.is_empty() && std::path::Path::new(&r.cidfile).exists() {
         return Err(format!(
             "container ID file found, make sure the other container isn't running or delete {}",
@@ -150,6 +155,10 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
         c::set_spec(&name, "links", &links.join(","));
     }
     let mut doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    // `-i`: a later `start -ai` or `attach` has an input to write to.
+    if doc["services"]["app"]["stdin_open"] == true {
+        c::set_spec(&name, "stdin", "1");
+    }
     // Without `--network`, the container is on the default bridge.
     let networks = if r.networks.is_empty()
         && matches!(
@@ -292,12 +301,21 @@ pub fn create(args: &[String]) -> i32 {
 
 /// `run -d`: creates and starts it detached; prints its id.
 pub fn run_detached(args: &[String]) -> i32 {
-    match create_from(args).and_then(|(n, _)| c::start(&n, true).map(|_| n)) {
-        Ok(n) => {
-            println!("{}", c::read(&n).get("id").cloned().unwrap_or(n));
-            0
+    let name = match create_from(args) {
+        Ok((name, _)) => name,
+        Err(e) => return fail(e),
+    };
+    // Read first: with `--rm`, a start that fails takes the record with it.
+    let id = c::read(&name).get("id").cloned().unwrap_or(name.clone());
+    let started = c::start(&name, true);
+    // As Docker, the id of the created container is printed even if it did not start.
+    println!("{id}");
+    match started {
+        Ok(_) => 0,
+        Err(e) => {
+            fail(&e);
+            c::start_status(&e)
         }
-        Err(e) => fail(e),
     }
 }
 
@@ -359,25 +377,177 @@ fn sig_proxy(args: &[String]) -> bool {
 }
 
 pub fn start(args: &[String]) -> i32 {
-    let (flags, names) = split_flags(args, &[]);
+    let (flags, names) = split_flags(args, &["--detach-keys"]);
     if let Err(e) = unknown(
         &flags,
         &["-a", "--attach", "-i", "--interactive", "--detach-keys"],
     ) {
         return fail(e);
     }
-    let attach = has(&flags, &["-a", "--attach"]);
+    let input = has(&flags, &["-i", "--interactive"]);
+    if input || has(&flags, &["-a", "--attach"]) {
+        return match names.as_slice() {
+            [n] => start_attached(n, input, sig_proxy(args)),
+            _ => fail("you cannot start and attach multiple containers at once"),
+        };
+    }
+    let mut failed = Vec::new();
     let code = each(&names, |n| {
-        let n = target(n)?;
-        c::start(&n, true).map(|_| ())
+        let started = target(n).and_then(|name| match c::running(&name) {
+            Some(_) => Ok(()),
+            None => c::start(&name, true).map(|_| ()),
+        });
+        if started.is_err() {
+            failed.push(n.to_string());
+        }
+        started
     });
-    if attach
-        && code == 0
-        && let Some(n) = names.first().and_then(|n| target(n).ok())
-    {
-        return follow(&n, sig_proxy(args));
+    if !failed.is_empty() {
+        fail(format!("failed to start containers: {}", failed.join(", ")));
     }
     code
+}
+
+/// `start -a`/`-i`: the output of the run it starts, and with `-i` the input.
+fn start_attached(n: &str, input: bool, proxy: bool) -> i32 {
+    let name = match target(n) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    if c::running(&name).is_some() {
+        return attach_output(&name, proxy, Attached::new(&name, None));
+    }
+    let open = c::spec(&name).get("stdin").is_some_and(|v| v == "1");
+    // Opened before the start: with `--rm` the record may be gone before the output is read.
+    let mut attached = Attached::new(&name, None);
+    let stdin = if open {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    };
+    match c::start_with(&name, true, stdin) {
+        Ok(mut child) => {
+            // Without `-i` an open input stays open, and nothing is written to it.
+            if input && let Some(mut pipe) = child.stdin.take() {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut pipe);
+                });
+            }
+            attached.child = Some(child);
+            attach_output(&name, proxy, attached)
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// What an attached terminal follows: the log from where it was when it attached.
+struct Attached {
+    child: Option<std::process::Child>,
+    offset: u64,
+    /// `run_end` as it was: the restart policy's runs that are over already.
+    ran: Option<String>,
+    log: Option<File>,
+    times: Option<File>,
+    base: u64,
+}
+
+impl Attached {
+    fn new(name: &str, child: Option<std::process::Child>) -> Attached {
+        let path = c::log_path(name);
+        let held = |p: PathBuf| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .open(p)
+                .ok()
+        };
+        let base = c::log_contents(name).0;
+        Attached {
+            child,
+            offset: c::log_end(name),
+            ran: c::running(name).and_then(|p| status::get(p, "run_end")),
+            log: held(path.clone()),
+            times: held(path.with_extension("times")),
+            base,
+        }
+    }
+
+    /// Writes what is new, up to `limit`, each stream to its own.
+    fn print(&mut self, name: &str, limit: u64) {
+        let (base, data, times) = if c::exists(name) {
+            let (base, data) = c::log_contents(name);
+            self.base = base;
+            let times = c::log_path(name).with_extension("times");
+            (
+                base,
+                data,
+                std::fs::read_to_string(times).unwrap_or_default(),
+            )
+        } else {
+            let all = |f: &mut Option<File>| {
+                let mut data = Vec::new();
+                if let Some(f) = f
+                    && f.seek(SeekFrom::Start(0)).is_ok()
+                {
+                    let _ = f.read_to_end(&mut data);
+                }
+                data
+            };
+            let data = all(&mut self.log);
+            let times = String::from_utf8_lossy(&all(&mut self.times)).into_owned();
+            (self.base, data, times)
+        };
+        for (stderr, bytes) in c::streams(base, &data, &times, &mut self.offset, limit) {
+            let _ = if stderr {
+                let mut e = std::io::stderr().lock();
+                e.write_all(&bytes).and_then(|()| e.flush())
+            } else {
+                let mut o = std::io::stdout().lock();
+                o.write_all(&bytes).and_then(|()| o.flush())
+            };
+        }
+    }
+}
+
+/// Prints the output until the container exits, once: a restart policy's next run is not
+/// followed. Returns the status it exited with.
+fn attach_output(name: &str, proxy: bool, mut attached: Attached) -> i32 {
+    catch_ctrl_c();
+    loop {
+        let pid = c::running(name);
+        // Where this run ended, and with what, if the policy started another.
+        let ended = pid
+            .and_then(|p| status::get(p, "run_end"))
+            .filter(|v| Some(v) != attached.ran.as_ref())
+            .and_then(|v| {
+                let mut words = v.split(' ').skip(1);
+                Some((
+                    words.next()?.parse::<u64>().ok()?,
+                    words.next()?.parse::<i32>().ok()?,
+                ))
+            });
+        attached.print(name, ended.map_or(u64::MAX, |(end, _)| end));
+        if let Some((_, code)) = ended {
+            return code;
+        }
+        if pid.is_none() {
+            let recorded = c::read(name).get("exit").and_then(|e| e.parse().ok());
+            let code = recorded.or_else(|| attached.child.as_mut()?.wait().ok()?.code());
+            return code.unwrap_or(0);
+        }
+        if proxy
+            && interrupted()
+            && let Some(pid) = pid
+        {
+            INTERRUPTED.store(false, SeqCst);
+            status::signal_id(pid, 2);
+        }
+        if !proxy && interrupted() {
+            return 130;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 pub fn follow_until_exit(name: &str) -> i32 {
@@ -773,7 +943,7 @@ fn rows() -> Vec<Row> {
             } else {
                 "running"
             }
-        } else if st.contains_key("finished") {
+        } else if c::exited(&st) {
             "exited"
         } else {
             "created"
@@ -1134,7 +1304,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         } else {
             "running"
         }
-    } else if st.contains_key("finished") {
+    } else if c::exited(&st) {
         "exited"
     } else {
         "created"
@@ -1145,8 +1315,15 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         "Paused": reg.contains_key("paused"),
         "Pid": pid.unwrap_or(0),
         "ExitCode": st.get("exit").and_then(|e| e.parse::<i64>().ok()).unwrap_or(0),
-        "StartedAt": if running { ts("started", &reg) } else { ts("started", &st) },
-        "FinishedAt": ts("finished", &st),
+        "StartedAt": if running {
+            ts("started", &reg)
+        } else if st.contains_key("failed") {
+            // It never started: no times, as Docker shows it.
+            ts("", &st)
+        } else {
+            ts("started", &st)
+        },
+        "FinishedAt": ts(if c::exited(&st) { "finished" } else { "" }, &st),
         "OOMKilled": st.contains_key("oom"),
     });
     if let Some(h) = reg.get("health") {
@@ -2400,7 +2577,9 @@ pub fn attach(args: &[String]) -> i32 {
         return fail("attach needs a container");
     };
     match target(name) {
-        Ok(n) if c::running(&n).is_some() => follow(&n, sig_proxy(args)),
+        Ok(n) if c::running(&n).is_some() => {
+            attach_output(&n, sig_proxy(args), Attached::new(&n, None))
+        }
         Ok(n) => fail(format!("container {n} is not running")),
         Err(e) => fail(e),
     }

@@ -27,12 +27,12 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 ## 仍有差异
 
 - 内存加 swap 会计入有内容的页面和每次 `read` 写入的数据。程序用自身指令清零的页面（对新内存做 `memset`），如果在 loader 查看之前就被 Windows 换出，会被系统直接回收，因而不计入。
-- 构建缓存采用 BuildKit 的格式（registry、local、inline、S3、Azure Blob），但当某一步的键无法精确推导时，它会重新执行且不会导出：带 `--exclude` 或 `--parents` 的 `COPY`、git 与 HTTP 源，以及 diff 和嵌套构建操作。基于只有 Elfo 拥有的基础镜像（本地构建且未推送）的步骤，其缓存只有 Elfo 能使用。`type=gha` 保留 Elfo 自己的格式，BuildKit 不读取。
+- 构建缓存采用 BuildKit 的格式（registry、local、inline、S3、Azure Blob、GitHub Actions），但当某一步的键无法精确推导时，它会重新执行且不会导出：带 `--exclude` 或 `--parents` 的 `COPY`、git 与 HTTP 源，以及 diff 和嵌套构建操作。基于只有 Elfo 拥有的基础镜像（本地构建且未推送）的步骤，其缓存只有 Elfo 能使用。
 - 仅当文件权限相同时，从构建上下文 `COPY` 才能命中。Elfo 与 Linux 上的客户端一样发送 `0644`（程序为 `0755`）；Windows 上的 `docker` 客户端把所有文件都按 `0755` 发送，因此它的缓存在这些步骤及其之后的步骤上不会被使用。
 - `macvlan` 和 `ipvlan` 网络无法到达物理网络：独立的 MAC 或在网卡上增加地址需要驱动程序或管理员权限。
 - SCTP 不支持多宿主，因此对端只显示一个地址，Windows 程序也无法访问 SCTP 端口。
 - 带 `sec=krb5` 的 NFS 卷会被拒绝。
 - 容器私有的内存文件系统（`tmpfs`、`/dev/shm`）中的文件无法通过 `SCM_RIGHTS` 传给另一个容器。
-- 带 `hooks` 的 CDI 规范会被拒绝：它们是宿主机上的 Linux 程序。
+- [CDI hook](08-containers.md#cdi-hook)：Linux hook 在容器内而不是宿主机上运行，Windows hook 操作 rootfs 的副本，`poststop` 看不到 rootfs。
 - 基于 `libcudart` 的 CUDA 程序（包括 PyTorch）需要 glibc 镜像和安装了 WSL 的宿主机。
 - 当父进程已经使用过显卡时，`fork` 之后执行的程序无法通过 Vulkan 和 OpenGL 使用显卡（OpenGL 改在 CPU 上运行）：Windows 驱动无法在复制后存活。没有 glibc 的镜像或没有 WSL 的宿主机上的 CUDA 也是如此。

@@ -507,7 +507,6 @@ fn launch(state: &State, name: &str) -> Result<(), Failure> {
         if stdin { Stdio::piped() } else { Stdio::null() },
     )?;
     run.launched.store(true, SeqCst);
-    engine::announce(Some(name), "start");
     if let (Some(mut pipe), Some(typed)) =
         (child.stdin.take(), run.output.lock().expect("in").take())
     {

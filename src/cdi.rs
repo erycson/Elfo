@@ -1,7 +1,8 @@
 //! CDI (Container Device Interface) spec files, read from `etc\cdi` and `var\run\cdi` of
 //! the Elfo folder, which stands for the root of the host: a device named `vendor/class=name`
-//! adds the environment, mounts, device nodes and groups its spec lists.
+//! adds the environment, mounts, device nodes, groups and hooks its spec lists.
 
+use crate::oci_hooks::{Hook, STAGES};
 use crate::yaml::{self, Value};
 use std::path::PathBuf;
 
@@ -14,7 +15,7 @@ pub struct Edits {
     /// `host:container` of the device nodes.
     pub devices: Vec<String>,
     pub groups: Vec<String>,
-    pub hooks: bool,
+    pub hooks: Vec<Hook>,
 }
 
 #[derive(Debug)]
@@ -118,6 +119,29 @@ fn list<'a>(v: &'a Value, name: &str) -> &'a [Value] {
     field(v, name).and_then(Value::list).unwrap_or_default()
 }
 
+/// One hook; `None` for a name that is no stage or an empty path, which CDI refuses.
+fn hook(v: &Value) -> Option<Hook> {
+    let words = |name: &str| {
+        list(v, name)
+            .iter()
+            .filter_map(|x| x.text().map(str::to_string))
+            .collect()
+    };
+    let path = text(v, "path");
+    Some(Hook {
+        stage: STAGES.iter().position(|s| *s == text(v, "hookName"))?,
+        path: Some(path).filter(|p| !p.is_empty())?.to_string(),
+        args: words("args"),
+        env: words("env"),
+        timeout: text(v, "timeout").parse().ok().filter(|t| *t > 0),
+    })
+}
+
+/// Whether every hook of the edits is one CDI accepts.
+fn hooks_valid(v: Option<&Value>) -> bool {
+    v.is_none_or(|v| list(v, "hooks").iter().all(|h| hook(h).is_some()))
+}
+
 fn edits(v: Option<&Value>) -> Edits {
     let Some(v) = v else {
         return Edits::default();
@@ -144,7 +168,7 @@ fn edits(v: Option<&Value>) -> Edits {
             .iter()
             .filter_map(|g| g.text().map(str::to_string))
             .collect(),
-        hooks: !list(v, "hooks").is_empty(),
+        hooks: list(v, "hooks").iter().filter_map(hook).collect(),
     }
 }
 
@@ -167,6 +191,11 @@ fn spec(text_of_file: &str) -> Vec<Device> {
             .find(|a| !a.is_empty())
             .unwrap_or_default()
     };
+    // Docker skips a spec with anything invalid in it.
+    let valid = |x: &Value| hooks_valid(field(x, "containerEdits"));
+    if !valid(&v) || !list(&v, "devices").iter().all(valid) {
+        return Vec::new();
+    }
     list(&v, "devices")
         .iter()
         .filter(|d| !text(d, "name").is_empty())
@@ -231,6 +260,24 @@ mod tests {
             "mounts":[{"hostPath":"C:\\data","containerPath":"/data","options":["ro","bind"]}],
             "deviceNodes":[{"path":"/dev/null"}]}},
           {"name":"b","annotations":{"org.mobyproject.buildkit.device.autoallow":"true"}}]}"#;
+
+    #[test]
+    fn hooks_keep_what_they_declare() {
+        let text = r#"{"cdiVersion":"0.6.0","kind":"elfo.test/dev","devices":[{"name":"a",
+            "containerEdits":{"hooks":[{"hookName":"createContainer","path":"/h",
+            "args":["h","x"],"env":["A=1"],"timeout":3}]}}]}"#;
+        let found = spec(text);
+        let own = &found[0].edits[1].hooks[0];
+        assert_eq!(
+            (own.stage, own.path.as_str(), own.timeout),
+            (2, "/h", Some(3))
+        );
+        assert_eq!(
+            (own.args.len(), own.env.as_slice()),
+            (2, &["A=1".to_string()][..])
+        );
+        assert!(spec(&text.replace("createContainer", "onStart")).is_empty());
+    }
 
     #[test]
     fn a_spec_gives_its_devices_and_edits() {
