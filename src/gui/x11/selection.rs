@@ -2,6 +2,7 @@
 //! clipboard of Windows: the server takes the text of a program that claims the selection, and
 //! owns it itself while the text comes from Windows.
 
+use super::xfixes::{OWNER_CLOSED, OWNER_DESTROYED, SET_OWNER};
 use super::*;
 
 /// The atoms every server has, in their fixed order from 1.
@@ -158,6 +159,7 @@ impl X11 {
         }
         if window == 0 {
             self.selection.owners.remove(&selection);
+            self.selection_changed(selection, 0, time, SET_OWNER);
             return Ok(());
         }
         self.selection.owners.insert(
@@ -168,6 +170,7 @@ impl X11 {
                 time,
             },
         );
+        self.selection_changed(selection, window, time, SET_OWNER);
         if self.atom_name(selection) == Some("CLIPBOARD") {
             // Ask for the text now: the program may be gone when Windows wants it.
             self.selection.parts = None;
@@ -363,21 +366,36 @@ impl X11 {
     /// Another program, of Windows or of Wayland, changed the clipboard.
     pub fn clipboard_changed(&mut self, has_text: bool) {
         self.selection.windows_text = has_text;
-        let Some(&atom) = self.atom_ids.get("CLIPBOARD") else {
-            return;
-        };
+        let atom = self.intern("CLIPBOARD");
+        let time = self.now();
         if let Some(old) = self.selection.owners.remove(&atom) {
-            let time = self.now();
             self.selection_clear(old, atom, time);
         }
+        let owner = if has_text { CLIP_WINDOW } else { 0 };
+        self.selection_changed(atom, owner, time, SET_OWNER);
     }
 
     pub(super) fn forget_window_selections(&mut self, window: u32) {
-        self.selection.owners.retain(|_, o| o.window != window);
+        self.lose_selections(OWNER_DESTROYED, |o| o.window == window);
     }
 
     pub(super) fn forget_client_selections(&mut self, client: usize) {
-        self.selection.owners.retain(|_, o| o.client != client);
+        self.lose_selections(OWNER_CLOSED, |o| o.client == client);
+    }
+
+    fn lose_selections(&mut self, why: u8, gone: impl Fn(&Owner) -> bool) {
+        let lost: Vec<u32> = self
+            .selection
+            .owners
+            .iter()
+            .filter(|o| gone(o.1))
+            .map(|o| *o.0)
+            .collect();
+        for selection in lost {
+            if let Some(old) = self.selection.owners.remove(&selection) {
+                self.selection_changed(selection, 0, old.time, why);
+            }
+        }
     }
 }
 

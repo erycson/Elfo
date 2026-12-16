@@ -107,7 +107,7 @@ elfo run --gui minha-imagem meu-programa
 - O compositor roda dentro do sandbox; só os pixels prontos chegam ao processo dono das janelas, por memória compartilhada. Precisa do sandbox (com `ELFO_SANDBOX=0` não há janelas).
 - Protocolos: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (ponteiro e teclado), `wl_output`, `wl_data_device_manager` (área de transferência), `xdg_wm_base`, `xdg-decoration`.
 - X11: o protocolo principal (janelas, desenho, pixmaps, eventos, seleções), as extensões XKEYBOARD, XInput2 (com rolagem suave), MIT-SHM, RENDER e BIG-REQUESTS e as tarefas de um gerenciador de janelas, então nenhum outro é necessário (uma imagem pode rodar o seu, veja abaixo). As fontes do núcleo X são desenhadas com a Consolas do Windows. Programas X também têm a área de transferência do Windows.
-- Não suportado: as extensões X RandR, XFIXES e GLX, renderização pela GPU (o desenho é feito em software, na memória compartilhada), arrastar e soltar e imagens na área de transferência.
+- Não suportado: as extensões X RandR e GLX, renderização pela GPU (o desenho é feito em software, na memória compartilhada), arrastar e soltar e imagens na área de transferência.
 - Testado com o terminal `foot`, o `xterm`, o `xclock` e o `xeyes` do Alpine e com os programas de teste do próprio Elfo (`fixtures/musl/wayland.c` e `x11.c`), e com programas GTK 3, GTK 4, Qt 5 (`keepassxc`, pelo X11) e Qt 6 (`qterminal`), no Wayland e no X11. Com a extensão SHAPE, janelas não retangulares mantêm o formato no Windows (o `xeyes` mostra só os olhos), e onde a janela não recebe o ponteiro o clique vai para o que está embaixo.
 
 ### Áreas de trabalho completas

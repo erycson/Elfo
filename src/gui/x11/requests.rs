@@ -380,7 +380,39 @@ impl X11 {
                 );
             }
             // The pointer is Windows'.
-            R::WarpPointer(_) => {}
+            R::WarpPointer(r) => {
+                if r.src_window != 0 {
+                    let w = self.need_window(r.src_window)?;
+                    let (width, height) = (
+                        match r.src_width {
+                            0 => w.w - i32::from(r.src_x),
+                            v => v.into(),
+                        },
+                        match r.src_height {
+                            0 => w.h - i32::from(r.src_y),
+                            v => v.into(),
+                        },
+                    );
+                    let at = self.origin(r.src_window);
+                    let area = Rect {
+                        x: at.0 + i32::from(r.src_x),
+                        y: at.1 + i32::from(r.src_y),
+                        w: width,
+                        h: height,
+                    };
+                    if !self.pointer_in(area) {
+                        return Ok(());
+                    }
+                }
+                let base = match r.dst_window {
+                    0 => self.input.root,
+                    id => {
+                        self.need_window(id)?;
+                        self.origin(id)
+                    }
+                };
+                self.warp((base.0 + i32::from(r.dst_x), base.1 + i32::from(r.dst_y)));
+            }
             R::SetInputFocus(r) => {
                 if r.focus > 1 {
                     self.need_window(r.focus)?;
@@ -921,6 +953,41 @@ impl X11 {
             }
             R::SetScreenSaver(_) | R::ForceScreenSaver(_) | R::ChangeHosts(_) => {}
             R::SetAccessControl(_) | R::SetCloseDownMode(_) | R::NoOperation(_) => {}
+            r @ (R::XfixesQueryVersion(_)
+            | R::XfixesChangeSaveSet(_)
+            | R::XfixesSelectSelectionInput(_)
+            | R::XfixesSelectCursorInput(_)
+            | R::XfixesGetCursorImage(_)
+            | R::XfixesGetCursorImageAndName(_)
+            | R::XfixesSetCursorName(_)
+            | R::XfixesGetCursorName(_)
+            | R::XfixesChangeCursor(_)
+            | R::XfixesChangeCursorByName(_)
+            | R::XfixesHideCursor(_)
+            | R::XfixesShowCursor(_)
+            | R::XfixesCreateRegion(_)
+            | R::XfixesCreateRegionFromBitmap(_)
+            | R::XfixesCreateRegionFromWindow(_)
+            | R::XfixesCreateRegionFromGC(_)
+            | R::XfixesCreateRegionFromPicture(_)
+            | R::XfixesDestroyRegion(_)
+            | R::XfixesSetRegion(_)
+            | R::XfixesCopyRegion(_)
+            | R::XfixesUnionRegion(_)
+            | R::XfixesIntersectRegion(_)
+            | R::XfixesSubtractRegion(_)
+            | R::XfixesInvertRegion(_)
+            | R::XfixesTranslateRegion(_)
+            | R::XfixesRegionExtents(_)
+            | R::XfixesExpandRegion(_)
+            | R::XfixesFetchRegion(_)
+            | R::XfixesSetGCClipRegion(_)
+            | R::XfixesSetPictureClipRegion(_)
+            | R::XfixesSetWindowShapeRegion(_)
+            | R::XfixesCreatePointerBarrier(_)
+            | R::XfixesDeletePointerBarrier(_)
+            | R::XfixesSetClientDisconnectMode(_)
+            | R::XfixesGetClientDisconnectMode(_)) => self.xfixes_request(i, r)?,
             r @ (R::ShapeQueryVersion(_)
             | R::ShapeRectangles(_)
             | R::ShapeMask(_)

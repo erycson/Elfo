@@ -13,6 +13,7 @@ mod requests;
 mod selection;
 mod shape;
 mod wm;
+mod xfixes;
 mod xinput;
 mod xkb;
 
@@ -56,7 +57,13 @@ const SHM_EVENT: u8 = 65;
 const SHM_ERROR: u8 = 128;
 const RENDER: u8 = 130;
 const RENDER_ERROR: u8 = 140;
-const EXTENSIONS: [(&str, u8, u8, u8); 6] = [
+const EXTENSIONS: [(&str, u8, u8, u8); 7] = [
+    (
+        "XFIXES",
+        xfixes::XFIXES,
+        xfixes::XFIXES_EVENT,
+        xfixes::XFIXES_ERROR,
+    ),
     ("BIG-REQUESTS", BIGREQ, 0, 0),
     ("SHAPE", shape::SHAPE, shape::SHAPE_EVENT, 0),
     ("MIT-SHM", SHM, SHM_EVENT, SHM_ERROR),
@@ -248,6 +255,7 @@ enum Resource {
     Segment(Rc<render::Segment>),
     Picture(Box<render::Picture>),
     GlyphSet(Rc<std::cell::RefCell<render::GlyphSet>>),
+    Region(region::Region),
 }
 
 /// What is shown of a toplevel window: the section shared with the window server.
@@ -276,6 +284,7 @@ pub struct X11 {
     screen: (i32, i32),
     input: input::State,
     selection: selection::State,
+    fixes: xfixes::State,
     /// A window manager of the container has the screen, see `desktop`.
     desktop: bool,
     fonts: HashMap<(u32, u32), Rc<font::Font>>,
@@ -320,6 +329,7 @@ impl X11 {
             screen,
             input: input::State::new(keysyms),
             selection: selection::State::default(),
+            fixes: xfixes::State::default(),
             desktop: false,
             fonts: HashMap::new(),
         };
@@ -795,6 +805,7 @@ impl X11 {
         }
         self.forget_client_input(i);
         self.forget_client_selections(i);
+        self.fixes.forget_client(i, mine);
         self.check_window_manager();
     }
 

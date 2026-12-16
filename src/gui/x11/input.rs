@@ -121,6 +121,8 @@ pub struct State {
     revert: u8,
     /// What is left of the wheel's notches, for each axis.
     wheel: [i32; 2],
+    /// The cursor that shows nothing.
+    blank: Rc<Shape>,
     /// The cursor each window of Windows was given.
     cursors: HashMap<u32, Option<Rc<Shape>>>,
     /// The XInput 2 events each client asked for.
@@ -135,6 +137,12 @@ pub struct State {
 impl State {
     pub fn new(keysyms: Vec<u32>) -> State {
         State {
+            blank: Rc::new(Shape::Image {
+                w: 0,
+                h: 0,
+                hot: (0, 0),
+                pixels: Vec::new(),
+            }),
             keysyms,
             changed: HashMap::new(),
             down: [0; 32],
@@ -278,7 +286,11 @@ impl X11 {
             E_ENTER | E_MOTION => {
                 self.input.pointer = Some(host);
                 let (x, y) = self.origin(window);
-                let at = (x + a, y + b);
+                let to = (x + a, y + b);
+                let at = self.fixes.barred(self.input.root, to);
+                if at != to {
+                    server::request(WARP, &[at.0 as u32, at.1 as u32], &[]);
+                }
                 let moved = at != self.input.root;
                 self.input.root = at;
                 self.pointer_moved_under();
@@ -1274,6 +1286,7 @@ impl X11 {
             self.input.focus = 1;
         }
         self.forget_window_selections(window);
+        self.fixes.forget_window(window);
     }
 
     pub(super) fn host_window_gone(&mut self, host: u32) {
@@ -1463,6 +1476,27 @@ impl X11 {
         self.update_cursor();
     }
 
+    /// Whether the pointer is in an area of the screen.
+    pub(super) fn pointer_in(&self, area: Rect) -> bool {
+        let (x, y) = self.input.root;
+        x >= area.x && y >= area.y && x < area.x + area.w && y < area.y + area.h
+    }
+
+    /// Moves the pointer to a place of the screen.
+    pub(super) fn warp(&mut self, to: (i32, i32)) {
+        let to = (
+            to.0.clamp(0, self.screen.0 - 1),
+            to.1.clamp(0, self.screen.1 - 1),
+        );
+        if to == self.input.root {
+            return;
+        }
+        self.input.root = to;
+        self.pointer_moved_under();
+        self.motion();
+        server::request(WARP, &[to.0 as u32, to.1 as u32], &[]);
+    }
+
     /// Gives the window of Windows under the pointer the cursor that applies there.
     fn update_cursor(&mut self) {
         let Some(host) = self.input.pointer else {
@@ -1477,7 +1511,9 @@ impl X11 {
                 .find_map(|&w| self.window(w).map(|w| w.cursor).filter(|&c| c != 0))
                 .unwrap_or(0)
         };
+        self.cursor_shown(id);
         let shape = match self.resources.get(&id) {
+            _ if !self.fixes.hidden.is_empty() => Some(self.input.blank.clone()),
             Some(Resource::Cursor(shape)) => Some(shape.clone()),
             _ => None,
         };

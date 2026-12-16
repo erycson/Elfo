@@ -1,6 +1,6 @@
 // An X11 program with no libraries: it speaks the protocol itself, draws with the core
 // requests, MIT-SHM and RENDER, reads the pixels back and reports what happens.
-// `x11 [draw | shape | copy TEXT | paste | bench FRAMES]`.
+// `x11 [draw | shape | fixes | copy TEXT | paste | bench FRAMES]`.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -324,6 +324,52 @@ static void shape(void) {
     printf("whole %06x\n", pixel(w, 45, 45));
 }
 
+// XFIXES: regions, the notice of a new owner of a selection, and moving the pointer.
+static void fixes(void) {
+    uint8_t m[32];
+    int notify;
+    int major = extension("XFIXES", &notify);
+    REQ(major, 0, 5, 0);
+    reply(m);
+    printf("fixes %u\n", at32(m + 8));
+    uint32_t w = window("x11 fixes");
+    // Two squares of 10 that overlap by a quarter, minus a corner.
+    uint32_t a = new_id(), b = new_id(), c = new_id();
+    REQ(major, 5, a, 0, 10 | 10 << 16);
+    REQ(major, 5, b, 5 | 5 << 16, 10 | 10 << 16);
+    REQ(major, 5, c, 0, 5 | 5 << 16);
+    REQ(major, 13, a, b, a);
+    REQ(major, 15, a, c, a);
+    REQ(major, 19, a);
+    reply(m);
+    int area = 0;
+    for (uint32_t i = 0; i < at32(m + 4) / 2; i++) {
+        uint16_t size[2];
+        memcpy(size, extra + i * 8 + 4, 4);
+        area += size[0] * size[1];
+    }
+    printf("region %d %d %d %d %d\n", area, m[8], m[10], m[12], m[14]);
+    REQ(major, 21, w, 0, 0, a);
+    printf("shaped %06x\n", pixel(w, 0, 0));
+    uint32_t selection = atom("_ELFO_TEST");
+    REQ(major, 2, w, selection, 7);
+    REQ(22, 0, w, selection, 0);
+    event(notify, m);
+    printf("owner %d %d\n", m[1], at32(m + 8) == w);
+    REQ(22, 0, 0, selection, 0);
+    event(notify, m);
+    printf("owner %d %u\n", m[1], at32(m + 8));
+    REQ(major, 29, w);
+    REQ(major, 4);
+    reply(m);
+    printf("cursor %d\n", m[12] > 0);
+    REQ(major, 30, w);
+    REQ(41 /* WarpPointer */, 0, 0, w, 0, 0, 20 | 30 << 16);
+    REQ(38 /* QueryPointer */, 0, w);
+    reply(m);
+    printf("warp %d %d\n", m[20], m[22]);
+}
+
 // Puts `text` in the clipboard as programs do: owns CLIPBOARD and answers requests.
 static void copy(const char *text) {
     uint8_t m[32];
@@ -402,6 +448,8 @@ int main(int argc, char **argv) {
         bench(atoi(argv[2]));
     else if (argc > 1 && !strcmp(argv[1], "shape"))
         shape();
+    else if (argc > 1 && !strcmp(argv[1], "fixes"))
+        fixes();
     else
         draw();
     return 0;

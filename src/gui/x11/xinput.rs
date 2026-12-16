@@ -147,9 +147,28 @@ impl X11 {
             2 => self.reply_bytes(i, 2, &[0; 24]),
             // XIQueryPointer
             40 => self.xi_query_pointer(i, whole(0)),
-            // SelectExtensionEvent (XInput 1), XIWarpPointer, XIChangeHierarchy,
+            // XIWarpPointer: from a window, or relative with none.
+            41 => {
+                let word = |at: usize| {
+                    body.get(at..at + 4)
+                        .and_then(|b| b.try_into().ok())
+                        .map(u32::from_le_bytes)
+                        .ok_or(Error(LENGTH, 0))
+                };
+                // Fixed point of 16.16 bits.
+                let at = |at: usize| word(at).map(|v| (v as i32) >> 16);
+                let base = match word(4)? {
+                    0 => self.input.root,
+                    id => {
+                        self.need_window(id)?;
+                        self.origin(id)
+                    }
+                };
+                self.warp((base.0 + at(20)?, base.1 + at(24)?));
+            }
+            // SelectExtensionEvent (XInput 1), XIChangeHierarchy,
             // XISetClientPointer, XIChangeProperty, XIDeleteProperty, XIBarrierReleasePointer.
-            6 | 41 | 43 | 44 | 57 | 58 | 61 => {}
+            6 | 43 | 44 | 57 | 58 | 61 => {}
             // XIAllowEvents: of the pointer, with the modes of the core protocol.
             53 => {
                 if matches!(half(4), POINTER | SLAVE_POINTER) {

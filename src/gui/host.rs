@@ -349,6 +349,14 @@ pub fn request(
             let rects = (word(2)? != 0).then(|| rects.collect());
             send(server, &Command::Shape(word(0)?, word(1)?, rects));
         }
+        WARP => {
+            let (x, y) = (word(0)? as i32, word(1)? as i32);
+            // Hidden windows leave the user's pointer alone.
+            if !hidden() && state(|s| s.focus).is_some() {
+                // SAFETY: plain call.
+                unsafe { SetCursorPos(x, y) };
+            }
+        }
         DESTROY => send(server, &Command::Destroy(word(0)?)),
         ACTION => send(server, &Command::Action(word(0)?, word(1)?)),
         CURSOR => {

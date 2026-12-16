@@ -91,7 +91,7 @@ fn an_x11_program_draws_and_uses_the_clipboard() {
     };
     let r = run(
         &compose,
-        "/bin/x11 draw; /bin/x11 shape; /bin/x11 copy 'from an X program'; /bin/x11 paste; echo st=$?",
+        "/bin/x11 draw; /bin/x11 shape; /bin/x11 fixes; /bin/x11 copy 'from an X program'; /bin/x11 paste; echo st=$?",
     );
     let text = String::from_utf8_lossy(&r.stdout);
     for line in [
@@ -110,6 +110,12 @@ fn an_x11_program_draws_and_uses_the_clipboard() {
         "mask 000000 ffffff",
         "input 0",
         "whole 000000",
+        "fixes 5",
+        "region 150 0 0 15 15",
+        "owner 0 1",
+        "owner 0 0",
+        "cursor 1",
+        "warp 20 30",
         "copied 0",
         "pasted [from an X program]",
         "st=0",

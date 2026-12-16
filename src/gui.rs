@@ -36,6 +36,8 @@ pub const LIMITS: u8 = 11;
 /// The shape of a window: window, 0 for what exists and 1 for what takes the pointer, 1 if
 /// shaped, then left, top, right and bottom of each rectangle.
 pub const SHAPE: u8 = 12;
+/// Moves the pointer to a place of the screen, while a window of the container has the focus.
+pub const WARP: u8 = 13;
 /// Most rectangles of a shape.
 pub const MAX_SHAPE: usize = 1 << 14;
 

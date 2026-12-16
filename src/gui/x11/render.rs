@@ -99,6 +99,10 @@ impl Picture {
         }
     }
 
+    pub(super) fn clip_region(&self) -> Option<super::region::Region> {
+        draw::clip_region(&self.clip, self.clip_origin)
+    }
+
     /// Whether the clip lets a pixel of the destination be written.
     fn allows(&self, x: i32, y: i32) -> bool {
         let (x, y) = (x - self.clip_origin.0, y - self.clip_origin.1);
@@ -1057,7 +1061,20 @@ impl X11 {
         );
     }
 
-    fn picture(&self, id: u32) -> Result<&Picture> {
+    /// Gives a picture a clip of rectangles (none: no clip).
+    pub(super) fn set_picture_clip(
+        &mut self,
+        id: u32,
+        origin: (i32, i32),
+        rects: Option<Vec<Rect>>,
+    ) -> Result {
+        let p = self.picture_mut(id)?;
+        p.clip_origin = origin;
+        p.clip = rects.map_or(Clip::None, Clip::Rects);
+        Ok(())
+    }
+
+    pub(super) fn picture(&self, id: u32) -> Result<&Picture> {
         match self.resources.get(&id) {
             Some(Resource::Picture(p)) => Ok(p),
             _ => Err(Error(PICTURE_ERROR, id)),

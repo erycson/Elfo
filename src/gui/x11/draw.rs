@@ -1,6 +1,7 @@
 //! The raster of the X server: drawables are arrays of 32-bit pixels (`0xAARRGGBB`, the low
 //! bits for depths 1 and 8), and the core drawing requests work on them.
 
+use super::region::Region;
 use crate::gui::server::Rect;
 use std::rc::Rc;
 
@@ -86,6 +87,16 @@ impl Image {
     }
 }
 
+/// The region a clip lets through.
+pub fn clip_region(clip: &Clip, origin: (i32, i32)) -> Option<Region> {
+    let region = match clip {
+        Clip::None => return None,
+        Clip::Rects(r) => Region::new(r.iter().copied()),
+        Clip::Mask(m) => Region::from_bitmap(m.w, m.h, |x, y| m.get(x, y) & 1 != 0),
+    };
+    Some(region.offset(origin.0, origin.1))
+}
+
 #[derive(Clone, Default)]
 pub enum Clip {
     #[default]
@@ -137,6 +148,11 @@ impl Gc {
             clip: Clip::None,
             pie: true,
         }
+    }
+
+    /// The clip as a region, if the context has one.
+    pub fn clip_region(&self) -> Option<Region> {
+        clip_region(&self.clip, self.clip_origin)
     }
 
     /// Where the clip lets through.
