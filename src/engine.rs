@@ -1767,10 +1767,8 @@ impl Pending {
 pub fn resize(name: &str, rows: u64, cols: u64) {
     // A client resizes right after `start`: the control folder may still be on its way.
     for _ in 0..200 {
-        let Some(pid) = c::running(name) else {
-            return;
-        };
-        if let Some(dir) = status::get(pid, "ctl_dir") {
+        let dir = c::running(name).and_then(|pid| status::get(pid, "ctl_dir"));
+        if let Some(dir) = dir {
             let file = PathBuf::from(dir).join(crate::tty::SIZE_FILE);
             let _ = std::fs::write(file, format!("{rows} {cols}"));
             return;

@@ -183,10 +183,28 @@ static void open_call(const char *method) {
     frame(1, 4, stream, h.d, h.n);
 }
 
-// A call left running: its answer is not read.
-static void send_only(const char *method, const buf *request) {
+// Waits for the first message of the current stream and leaves the call running.
+static void first_message(void) {
+    static unsigned char in[1 << 15];
+    for (;;) {
+        unsigned char f[9];
+        read_all(f, 9);
+        size_t n = (size_t)f[0] << 16 | (size_t)f[1] << 8 | f[2];
+        uint32_t id = ((uint32_t)f[5] << 24 | (uint32_t)f[6] << 16 | (uint32_t)f[7] << 8 | f[8]);
+        if (n > sizeof in) die("frame too large");
+        read_all(in, n);
+        if (f[3] == 4 && !(f[4] & 1)) frame(4, 1, 0, NULL, 0);
+        if (f[3] == 6 && !(f[4] & 1)) frame(6, 1, 0, in, n);
+        if (id == stream && f[3] == 0) return;
+        if (id == stream && f[3] == 3) die("the stream was reset");
+    }
+}
+
+// A call left running: only its first answer is awaited (a process that started).
+static void start_only(const char *method, const buf *request) {
     open_call(method);
     send_message(stream, request, 1);
+    first_message();
     stream += 2;
 }
 
@@ -298,7 +316,7 @@ static void in_a_container(const char *ref) {
     held.n = 0;
     str(&held, 1, "i2");
     msg(&held, 2, &init);
-    send_only("ExecProcess", &held);
+    start_only("ExecProcess", &held);
 
     command(&init, "test -t 0 && test -t 1 && echo terminal $TOKEN; /bin/busybox sleep 1; /bin/busybox stty size");
     init.d[3] = '2';
