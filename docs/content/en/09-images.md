@@ -35,7 +35,7 @@ Contexts: a folder, a tar file, `-` (a tar on stdin), an http(s) tarball, or a g
 | --- | --- |
 | `-t, --tag` | Name the image |
 | `-f, --file` | Dockerfile path |
-| `-o, --output` | Output; types `tar`, `oci`, `local`, `docker`, `image` |
+| `-o, --output` | `type=local` (also a bare folder: the files), `type=tar` (the files in a tar; `-` is stdout), `type=oci` and `type=docker` with `dest=` (the image in a tar), `type=image` and `type=registry` (`name=`, `push=true`), `type=cacheonly` |
 | `--target` | Build stage to stop at |
 | `--build-arg` | Build argument. An empty value reads the host environment. |
 | `--label` | Add a label |

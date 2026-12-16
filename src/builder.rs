@@ -102,12 +102,80 @@ fn now() -> String {
     crate::engine::iso8601(since.map_or(0, |d| d.as_secs()))
 }
 
-/// `provenance.json` and `sbom.spdx.json` beside the files of a `local` output.
+/// One `-o`: `type=...,dest=...`, a bare folder (`local`) or `-` (a tar on stdout).
+#[derive(Debug, Default, PartialEq)]
+struct Output {
+    kind: String,
+    dest: String,
+    names: Vec<String>,
+    push: bool,
+}
+
+impl Output {
+    fn parse(spec: &str) -> Output {
+        let mut o = Output::default();
+        if !spec.contains('=') {
+            (o.kind, o.dest) = match spec {
+                "-" => ("tar".into(), "-".into()),
+                folder => ("local".into(), folder.into()),
+            };
+            return o;
+        }
+        for part in spec.split(',') {
+            match part.split_once('=') {
+                Some(("type", v)) => o.kind = v.to_string(),
+                Some(("dest", v)) => o.dest = v.to_string(),
+                Some(("name", v)) => o.names.push(v.to_string()),
+                Some(("push", v)) => o.push = v != "false",
+                _ => {}
+            }
+        }
+        o.push |= o.kind == "registry";
+        o
+    }
+
+    fn known(&self) -> bool {
+        [
+            "local",
+            "tar",
+            "oci",
+            "docker",
+            "image",
+            "registry",
+            "cacheonly",
+        ]
+        .contains(&self.kind.as_str())
+    }
+
+    /// Whether the image stays in the store.
+    fn kept(&self) -> bool {
+        matches!(self.kind.as_str(), "image" | "registry")
+            || (self.kind == "docker" && self.dest.is_empty())
+    }
+}
+
+/// `provenance.json` and `sbom.spdx.json`, the files a `local` or `tar` output gets.
+pub(crate) fn statement_nodes(statements: &[(String, serde_json::Value)]) -> Vec<image::Node> {
+    statements
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, statement))| {
+            let nth = statements[..i].iter().filter(|(k, _)| k == kind).count();
+            image::Node {
+                path: format!("/{}", attest::file_name(kind, nth)),
+                mode: crate::files::S_IFREG | 0o644,
+                uid: 0,
+                gid: 0,
+                data: statement.to_string().into_bytes().into(),
+            }
+        })
+        .collect()
+}
+
 fn write_statements(statements: &[(String, serde_json::Value)], to: &Path) -> Result<(), String> {
-    for (i, (kind, statement)) in statements.iter().enumerate() {
-        let nth = statements[..i].iter().filter(|(k, _)| k == kind).count();
-        let at = to.join(attest::file_name(kind, nth));
-        std::fs::write(&at, statement.to_string()).map_err(|e| format!("{}: {e}", at.display()))?;
+    for n in statement_nodes(statements) {
+        let at = to.join(&n.path[1..]);
+        std::fs::write(&at, &n.data).map_err(|e| format!("{}: {e}", at.display()))?;
     }
     Ok(())
 }
@@ -625,26 +693,24 @@ fn run(a: &[String]) -> Result<(), String> {
     let Some(context) = o.context.clone() else {
         return Err("\"build\" requires exactly 1 argument: PATH | URL | -".into());
     };
-    let mut outputs: Vec<(String, String)> = Vec::new(); // (type, dest)
-    for out in &o.outputs {
-        if out.contains("type=") {
-            let mut kind = String::new();
-            let mut dest = String::new();
-            for part in out.split(',') {
-                match part.split_once('=') {
-                    Some(("type", v)) => kind = v.to_string(),
-                    Some(("dest", v)) => dest = v.to_string(),
-                    _ => {}
-                }
+    let outputs: Vec<Output> = o.outputs.iter().map(|s| Output::parse(s)).collect();
+    if let Some(bad) = outputs.iter().find(|x| !x.known()) {
+        return Err(format!("exporter \"{}\" could not be found", bad.kind));
+    }
+    let to_store = outputs.is_empty() || outputs.iter().any(Output::kept);
+    // `name=` of an output is one more tag; `push=true` and `type=registry` push.
+    let mut tags = o.tags.clone();
+    for x in &outputs {
+        for n in &x.names {
+            if !tags.contains(n) {
+                tags.push(n.clone());
             }
-            outputs.push((kind, dest));
-        } else if out.ends_with(".tar") || Path::new(out).extension().is_some() {
-            outputs.push(("tar".into(), out.clone()));
-        } else {
-            outputs.push(("local".into(), out.clone()));
         }
     }
-    let to_store = outputs.is_empty() || outputs.iter().any(|(k, _)| k == "docker" || k == "image");
+    let pushed = o.push || outputs.iter().any(|x| x.push);
+    if pushed && tags.is_empty() {
+        return Err("tag is needed when pushing to registry".into());
+    }
     if o.tags.is_empty() && outputs.is_empty() {
         return Err("build needs -t name or -o output".into());
     }
@@ -711,7 +777,7 @@ fn run(a: &[String]) -> Result<(), String> {
                 PathBuf::from(name)
             })
             .filter(|p| p.is_file());
-        let main_name = o.tags.first().map(|t| store::name_full(t));
+        let main_name = tags.first().map(|t| store::name_full(t));
         let mut to: Vec<remote::Spec> = o.cache_to.iter().map(|s| remote::Spec::parse(s)).collect();
         if o.args
             .iter()
@@ -735,7 +801,7 @@ fn run(a: &[String]) -> Result<(), String> {
         // As buildx does, an image that is kept or pushed gets the minimal provenance.
         let mut wanted = attest::Wanted::default();
         let unasked = std::env::var("BUILDX_NO_DEFAULT_ATTESTATIONS").is_ok_and(|v| v != "0");
-        if (to_store || o.push) && !unasked {
+        if (to_store || pushed) && !unasked {
             wanted.flag("--provenance", "mode=min")?;
         }
         for (flag, value) in &o.attest {
@@ -784,19 +850,28 @@ fn run(a: &[String]) -> Result<(), String> {
         }
         let id = image::read_bytes(&tar)?.id;
         if to_store {
-            for t in &o.tags {
+            for t in &tags {
                 store::keep(t, &tar)?;
             }
         }
-        for (kind, dest) in &outputs {
-            match kind.as_str() {
-                "tar" | "oci" => {
-                    if dest.is_empty() || dest == "-" {
-                        std::io::Write::write_all(&mut std::io::stdout(), &tar)
-                            .map_err(|e| e.to_string())?;
-                    } else {
-                        std::fs::write(dest, &tar).map_err(|e| format!("{dest}: {e}"))?;
-                    }
+        for x in &outputs {
+            let dest = x.dest.as_str();
+            let write = |data: &[u8]| {
+                if dest.is_empty() || dest == "-" {
+                    std::io::Write::write_all(&mut std::io::stdout(), data)
+                        .map_err(|e| e.to_string())
+                } else {
+                    std::fs::write(dest, data).map_err(|e| format!("{dest}: {e}"))
+                }
+            };
+            match x.kind.as_str() {
+                "oci" => write(&tar)?,
+                "docker" if !dest.is_empty() => write(&tar)?,
+                // The files of the image, not the image.
+                "tar" => {
+                    let mut files = image::read_bytes(&tar)?.inputs;
+                    files.extend(statement_nodes(&statements));
+                    write(&image::layer_of(&files))?;
                 }
                 "local" => {
                     let d = if dest.is_empty() { "." } else { dest };
@@ -804,12 +879,7 @@ fn run(a: &[String]) -> Result<(), String> {
                     write_local(&tar, Path::new(d))?;
                     write_statements(&statements, Path::new(d))?;
                 }
-                "docker" | "image" => {}
-                other => {
-                    return Err(format!(
-                        "--output type={other}: not supported (tar, local, docker, image)"
-                    ));
-                }
+                _ => {}
             }
         }
         if let Some(f) = &o.iidfile {
@@ -819,12 +889,12 @@ fn run(a: &[String]) -> Result<(), String> {
             println!("sha256:{id}");
         } else {
             eprintln!("[loader] writing image sha256:{id}");
-            for t in &o.tags {
+            for t in &tags {
                 eprintln!("[loader] naming to {}", store::name_full(t));
             }
         }
-        if o.push {
-            for t in &o.tags {
+        if pushed {
+            for t in &tags {
                 crate::registry::push(t)?;
             }
         }

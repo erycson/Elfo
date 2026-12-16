@@ -35,7 +35,7 @@ Contextos: una carpeta, un archivo tar, `-` (un tar por la entrada estándar), u
 | --- | --- |
 | `-t, --tag` | Asigna un nombre a la imagen |
 | `-f, --file` | Ruta del Dockerfile |
-| `-o, --output` | Salida; tipos `tar`, `oci`, `local`, `docker`, `image` |
+| `-o, --output` | `type=local` (también una carpeta sola: los archivos), `type=tar` (los archivos en un tar; `-` es la salida estándar), `type=oci` y `type=docker` con `dest=` (la imagen en un tar), `type=image` y `type=registry` (`name=`, `push=true`), `type=cacheonly` |
 | `--target` | Etapa de compilación en la que detenerse |
 | `--build-arg` | Argumento de compilación. Un valor vacío lee el entorno del host. |
 | `--label` | Agrega una etiqueta |

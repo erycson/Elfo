@@ -289,17 +289,17 @@ fn export(
                     step.status("sending tarball", image.len() as u64);
                 }
                 "tar" | "local" => {
-                    let files = crate::image::read_bytes(&image)?.inputs;
+                    let mut files = crate::image::read_bytes(&image)?.inputs;
+                    // What buildx adds on its own stays in the image only.
+                    if !inline_only {
+                        let statements = crate::attest::statements(&image)?;
+                        files.extend(crate::builder::statement_nodes(&statements));
+                    }
                     if kind == "tar" {
                         let tar = crate::image::layer_of(&files);
                         build.session()?.send_stream(&tar, &[])?;
                         step.status("sending tarball", tar.len() as u64);
                     } else {
-                        let mut files = files;
-                        // What buildx adds on its own stays in the image only.
-                        if !inline_only {
-                            files.extend(statement_files(&image)?);
-                        }
                         build.session()?.send_folder(&files, &[])?;
                         step.status("copying files", 0);
                     }
@@ -339,25 +339,6 @@ fn exporter_name(kind: &str) -> &str {
         "local" => "client directory",
         other => other,
     }
-}
-
-/// The statements of an image as the files a `local` output gets.
-fn statement_files(image: &[u8]) -> Result<Vec<crate::image::Node>, String> {
-    let statements = crate::attest::statements(image)?;
-    Ok(statements
-        .iter()
-        .enumerate()
-        .map(|(i, (kind, statement))| {
-            let nth = statements[..i].iter().filter(|(k, _)| k == kind).count();
-            crate::image::Node {
-                path: format!("/{}", crate::attest::file_name(kind, nth)),
-                mode: crate::files::S_IFREG | 0o644,
-                uid: 0,
-                gid: 0,
-                data: statement.to_string().into_bytes().into(),
-            }
-        })
-        .collect())
 }
 
 /// The same image with this name in it.

@@ -35,7 +35,7 @@ Contextos: uma pasta, um arquivo tar, `-` (um tar na stdin), um tarball http(s) 
 | --- | --- |
 | `-t, --tag` | Dá um nome à imagem |
 | `-f, --file` | Caminho do Dockerfile |
-| `-o, --output` | Saída; tipos `tar`, `oci`, `local`, `docker`, `image` |
+| `-o, --output` | `type=local` (também uma pasta sozinha: os arquivos), `type=tar` (os arquivos num tar; `-` é a stdout), `type=oci` e `type=docker` com `dest=` (a imagem num tar), `type=image` e `type=registry` (`name=`, `push=true`), `type=cacheonly` |
 | `--target` | Estágio de build em que parar |
 | `--build-arg` | Argumento de build. Um valor vazio lê o ambiente do host. |
 | `--label` | Adiciona um rótulo |

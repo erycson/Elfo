@@ -291,13 +291,30 @@ fn build_flags_labels_tags_output_and_contexts() {
             "image",
             "build",
             "-o",
-            t.to_str().expect("utf8"),
+            &format!("type=tar,dest={}", t.display()),
             "--build-context",
             &format!("extra={}", extra.display()),
             c,
         ],
     );
-    assert!(t.is_file());
+    // `type=tar` is the files of the image, not the image.
+    let mut files = tar::Archive::new(std::fs::File::open(&t).expect("o.tar"));
+    let names: Vec<String> = files
+        .entries()
+        .expect("entries")
+        .map(|e| {
+            e.expect("entry")
+                .path()
+                .expect("path")
+                .display()
+                .to_string()
+        })
+        .collect();
+    assert!(names.iter().any(|n| n.ends_with("note.txt")), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.ends_with("manifest.json")),
+        "{names:?}"
+    );
     let dir = ctx.join("rootfs");
     ok(
         &home,

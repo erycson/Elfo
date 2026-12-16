@@ -35,7 +35,7 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 | --- | --- |
 | `-t, --tag` | 为镜像命名 |
 | `-f, --file` | Dockerfile 路径 |
-| `-o, --output` | 输出；类型有 `tar`、`oci`、`local`、`docker`、`image` |
+| `-o, --output` | `type=local`（单独的文件夹名也可以：文件本身）、`type=tar`（打包成 tar 的文件；`-` 表示 stdout）、带 `dest=` 的 `type=oci` 和 `type=docker`（tar 中的镜像）、`type=image` 和 `type=registry`（`name=`、`push=true`）、`type=cacheonly` |
 | `--target` | 构建到哪个阶段为止 |
 | `--build-arg` | 构建参数。值为空时读取主机环境变量。 |
 | `--label` | 添加标签 |
