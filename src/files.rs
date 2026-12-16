@@ -58,7 +58,7 @@ const O_ACCMODE: u64 = 3;
 const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
-const O_APPEND: u64 = 0o2000;
+pub const O_APPEND: u64 = 0o2000;
 /// Also set in `O_SYNC`: each write returns only after reaching the disk.
 const O_DSYNC: u64 = 0o10000;
 /// The Windows handle flag with that meaning.
@@ -984,6 +984,7 @@ fn dev_stat(guest: &str) -> Option<Stat> {
 /// A device of the sound card (major 116), for its owner and group.
 fn sound_stat(path: &str, rdev: u64) -> Stat {
     let mut s = Stat::simple(S_IFCHR | 0o660, 0, ident(Path::new(path)));
+    s.gid = crate::audio::alsa::GROUP;
     s.rdev = rdev;
     s
 }

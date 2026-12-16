@@ -1069,14 +1069,14 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         });
     } else if !anon && let Some(o) = files::object(fd).filter(|o| o.device().is_some()) {
         // The ring of a sound device, which the offset chooses.
-        let ring = match o.device().map(|d| d.mapping(off)) {
-            Some(Ok(ring)) => ring,
+        let (node, at) = match o.device().map(|d| d.mapping(off)) {
+            Some(Ok(found)) => found,
             Some(Err(e)) => return e,
             None => return -ENXIO,
         };
         map = Some(Map {
-            origin: Arc::new(Origin::Ram(ring)),
-            off: 0,
+            origin: Arc::new(Origin::Ram(node)),
+            off: at,
             shared,
             write: true,
         });

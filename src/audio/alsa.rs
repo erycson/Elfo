@@ -2,12 +2,16 @@
 //! that speak ALSA and not PulseAudio: one card whose PCM device plays and records through the
 //! default devices of Windows, and whose mixer is theirs.
 
+mod card;
 mod ctl;
 mod pcm;
+mod pump;
 mod refine;
+mod timer;
 
 pub use ctl::Ctl;
 pub use pcm::Pcm;
+pub use timer::Timer;
 
 use crate::files;
 use crate::procfs::Entry;
@@ -20,6 +24,8 @@ const CARD_ID: &str = "Elfo";
 const CARD_NAME: &str = "Elfo Windows Audio";
 /// The major number of the sound devices.
 const MAJOR: u32 = 116;
+/// The group of the device nodes (`audio` on the usual Linux hosts).
+pub const GROUP: u32 = 29;
 
 /// `d_type` of a directory and of a regular file.
 const DT_DIR: u8 = 4;
@@ -31,9 +37,10 @@ pub enum Node {
     Control,
     Playback,
     Capture,
+    Timer,
 }
 
-pub const NODES: [Node; 3] = [Node::Control, Node::Playback, Node::Capture];
+pub const NODES: [Node; 4] = [Node::Control, Node::Playback, Node::Capture, Node::Timer];
 
 impl Node {
     pub fn name(self) -> &'static str {
@@ -41,6 +48,7 @@ impl Node {
             Node::Control => "controlC0",
             Node::Playback => "pcmC0D0p",
             Node::Capture => "pcmC0D0c",
+            Node::Timer => "timer",
         }
     }
 
@@ -49,6 +57,7 @@ impl Node {
             Node::Control => 0,
             Node::Playback => 16,
             Node::Capture => 24,
+            Node::Timer => 33,
         }
     }
 
@@ -60,8 +69,13 @@ impl Node {
 /// An open device of the card.
 pub enum Sound {
     Control(Ctl),
-    Pcm(Pcm),
+    Pcm(Arc<Pcm>),
+    Timer(Timer),
 }
+
+/// The words of a descriptor on its way to another process (`SCM_RIGHTS`).
+const CONTROL: u64 = 0;
+const SUBSCRIBED: u64 = 0x10;
 
 pub fn enabled() -> bool {
     limits::get("sound").is_some()
@@ -75,29 +89,66 @@ pub fn node(guest: &str) -> Option<Node> {
 }
 
 pub fn open(node: Node, flags: u64) -> i64 {
-    let sound = match node {
-        Node::Control => Sound::Control(Ctl::default()),
-        Node::Playback => Sound::Pcm(Pcm::new(false)),
-        Node::Capture => Sound::Pcm(Pcm::new(true)),
+    if !crate::cred::may_use_group_device(GROUP) {
+        return -EACCES;
+    }
+    let without_wait = flags & files::O_NONBLOCK != 0;
+    let pcm = |capture| {
+        let stream = if flags & files::O_APPEND != 0 {
+            Pcm::attach(capture)
+        } else {
+            Pcm::new(capture, without_wait)
+        };
+        stream.map(Sound::Pcm)
     };
-    files::open_sound(sound, flags)
+    let sound = match node {
+        Node::Control => Ok(Sound::Control(Ctl::default())),
+        Node::Playback => pcm(false),
+        Node::Capture => pcm(true),
+        Node::Timer => Ok(Sound::Timer(Timer::new())),
+    };
+    sound.map_or_else(|e| e, |s| files::open_sound(s, flags))
 }
 
 impl Sound {
-    pub fn name(&self) -> String {
-        let node = match self {
+    fn node(&self) -> Node {
+        match self {
             Sound::Control(_) => Node::Control,
             Sound::Pcm(p) if p.capture => Node::Capture,
             Sound::Pcm(_) => Node::Playback,
-        };
-        format!("/dev/snd/{}", node.name())
+            Sound::Timer(_) => Node::Timer,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        format!("/dev/snd/{}", self.node().name())
     }
 
     pub fn rdev(&self) -> u64 {
+        self.node().rdev()
+    }
+
+    /// What `SCM_RIGHTS` carries: what it is and the file of its state.
+    pub fn export(&self) -> (u64, u64) {
         match self {
-            Sound::Control(_) => Node::Control.rdev(),
-            Sound::Pcm(p) if p.capture => Node::Capture.rdev(),
-            Sound::Pcm(_) => Node::Playback.rdev(),
+            Sound::Control(c) => (CONTROL | if c.subscribed() { SUBSCRIBED } else { 0 }, 0),
+            Sound::Pcm(p) => (self.node().minor().into(), p.export()),
+            Sound::Timer(t) => (self.node().minor().into(), t.export()),
+        }
+    }
+
+    pub fn import(what: u64, no: u64) -> Sound {
+        let is = |node: Node| what == u64::from(node.minor());
+        if is(Node::Playback) || is(Node::Capture) {
+            Sound::Pcm(Pcm::import(is(Node::Capture), no))
+        } else if is(Node::Timer) {
+            Sound::Timer(Timer::import(no))
+        } else {
+            let ctl = Ctl::default();
+            if what & SUBSCRIBED != 0 {
+                ctl.subscribe();
+            }
+            Sound::Control(ctl)
         }
     }
 
@@ -106,6 +157,7 @@ impl Sound {
         match self {
             Sound::Control(c) => (c.ready(), false),
             Sound::Pcm(p) => p.ready(),
+            Sound::Timer(t) => (t.ready(), false),
         }
     }
 
@@ -114,6 +166,7 @@ impl Sound {
             Sound::Control(c) => c.read(buf, without_wait),
             Sound::Pcm(p) if p.capture => p.read_write(buf, without_wait),
             Sound::Pcm(_) => -EBADF,
+            Sound::Timer(t) => t.read(buf, without_wait),
         }
     }
 
@@ -124,11 +177,11 @@ impl Sound {
         }
     }
 
-    /// The RAM file `mmap` at `offset` gives: the ring of a PCM device. The status and control
-    /// pages are not offered (`alsa-lib` then asks with `SYNC_PTR`).
-    pub fn mapping(&self, offset: u64) -> Result<Arc<RamNode>, i64> {
+    /// The RAM file and the offset in it that `mmap` at `offset` gives: the ring of a PCM
+    /// device and its status and control pages.
+    pub fn mapping(&self, offset: u64) -> Result<(Arc<RamNode>, u64), i64> {
         match self {
-            Sound::Pcm(p) if offset == 0 => Ok(Arc::clone(&p.ring)),
+            Sound::Pcm(p) => pcm::mapping(p, offset),
             _ => Err(-ENXIO),
         }
     }
@@ -138,6 +191,7 @@ impl Sound {
         match self {
             Sound::Control(c) if kind == b'U' => c.ioctl(nr, arg),
             Sound::Pcm(p) if kind == b'A' => p.ioctl(nr, arg, without_wait),
+            Sound::Timer(t) if kind == b'T' => t.ioctl(nr, arg),
             _ => -ENOTTY,
         }
     }
@@ -161,7 +215,8 @@ fn pcm_info(arg: u64, capture: bool) {
     put_text(&mut info[160..192], "subdevice #0");
     // Subdevices, and those free.
     info[200..204].copy_from_slice(&1u32.to_le_bytes());
-    info[204..208].copy_from_slice(&1u32.to_le_bytes());
+    let free = card::holder(capture).is_none();
+    info[204..208].copy_from_slice(&u32::from(free).to_le_bytes());
 }
 
 fn dir(names: Vec<(&str, u8)>) -> Option<Entry> {
@@ -215,19 +270,25 @@ pub fn proc(rest: &[&str]) -> Option<Entry> {
             ("cards", DT_REG),
             ("devices", DT_REG),
             ("pcm", DT_REG),
+            ("timers", DT_REG),
             ("version", DT_REG),
         ]),
         ["cards"] => text(format!(
-            " 0 [{CARD_ID:<15}]: elfo - {CARD_NAME}\n                      {CARD_NAME}\n"
+            " 0 [{CARD_ID:<15}]: USB-Audio - {CARD_NAME}\n                      {CARD_NAME}\n"
         )),
         ["devices"] => text(
             "  0: [ 0]   : control\n 16: [ 0- 0]: digital audio playback\n\
-             \x2024: [ 0- 0]: digital audio capture\n"
+             \x2024: [ 0- 0]: digital audio capture\n 33:        : timer\n"
                 .into(),
         ),
         ["pcm"] => text(format!(
             "00-00: {CARD_ID} : {CARD_NAME} : playback 1 : capture 1\n"
         )),
+        ["timers"] => text(
+            "G0: system timer : 4000.000us (10000000 ticks)\n\
+             P0-0-0: PCM playback 0-0-0 : SLAVE\nP0-0-1: PCM capture 0-0-1 : SLAVE\n"
+                .into(),
+        ),
         ["version"] => text("Advanced Linux Sound Architecture Driver Version k6.1.0.\n".into()),
         ["card0"] => dir(vec![("id", DT_REG)]),
         ["card0", "id"] => text(format!("{CARD_ID}\n")),

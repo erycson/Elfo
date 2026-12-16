@@ -1,0 +1,104 @@
+//! What the processes of a container share about the card: which stream holds each PCM substream
+//! (a card without hardware mixing has one for playback and one for capture, and a second `open`
+//! finds it busy), the lock of its state and whether the two are linked.
+
+use crate::ram::{RamNode, common};
+use crate::tree;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[repr(C)]
+struct Card {
+    /// Per direction (playback, capture): the file and inode of the stream holding it.
+    holder: [u64; 2],
+    ino: [u64; 2],
+    /// Per direction: the pid of the process changing the state of the stream.
+    lock: [u64; 2],
+    linked: u64,
+}
+
+/// With the common memory locked.
+fn card() -> &'static mut Card {
+    let root = common::sound_root();
+    // SAFETY: field of the header; the block is zeroed and lives as long as the container.
+    unsafe {
+        if *root == 0 {
+            *root = common::allocate(size_of::<Card>()).expect("common memory");
+        }
+        &mut *(*root as *mut Card)
+    }
+}
+
+/// The file of the stream that holds the substream, if a live process has it open.
+pub fn holder(capture: bool) -> Option<u64> {
+    let _t = common::lock();
+    let (c, i) = (card(), usize::from(capture));
+    (c.holder[i] != 0 && RamNode::held(c.holder[i], c.ino[i])).then(|| c.holder[i])
+}
+
+/// Takes the substream for the stream whose file is `pages`, if it is free.
+pub fn claim(capture: bool, pages: &RamNode) -> bool {
+    let _t = common::lock();
+    if holder(capture).is_some() {
+        return false;
+    }
+    let (c, i) = (card(), usize::from(capture));
+    (c.holder[i], c.ino[i]) = (pages.number(), pages.meta.ino);
+    c.linked = 0;
+    true
+}
+
+pub fn release(capture: bool, pages: &RamNode) {
+    let _t = common::lock();
+    let (c, i) = (card(), usize::from(capture));
+    if c.ino[i] == pages.meta.ino {
+        (c.holder[i], c.ino[i], c.linked) = (0, 0, 0);
+    }
+}
+
+pub fn linked() -> bool {
+    let _t = common::lock();
+    card().linked != 0
+}
+
+pub fn set_linked(on: bool) {
+    let _t = common::lock();
+    card().linked = on.into();
+}
+
+pub struct Held(&'static AtomicU64);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+/// Locks the state of a stream against the other processes. The threads of this one take turns
+/// before, on a lock of their own.
+pub fn lock_stream(capture: bool) -> Held {
+    let word = {
+        let _t = common::lock();
+        let at = &raw mut card().lock[usize::from(capture)];
+        // SAFETY: an aligned word of the block, only ever accessed atomically.
+        unsafe { AtomicU64::from_ptr(at) }
+    };
+    let me = u64::from(std::process::id());
+    let mut tries = 0u32;
+    loop {
+        let Err(owner) = word.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) else {
+            return Held(word);
+        };
+        tries += 1;
+        // A process killed while it held the lock leaves it taken.
+        if tries.is_multiple_of(64)
+            && owner != me
+            && !tree::pids().contains(&(owner as u32))
+            && word
+                .compare_exchange(owner, me, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Held(word);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+}

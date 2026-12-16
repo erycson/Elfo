@@ -1,5 +1,7 @@
 // The ALSA devices of the kernel, spoken to directly: the mixer, playing with read/write and
-// with mmap, an underrun, recording, and what /dev, /sys and /proc show of the card. Run with
+// with mmap (ring, status and control pages), an underrun, recording, one opener per substream,
+// linked streams, rewinding, a descriptor sent to another process, the timer, and what /dev, /sys
+// and /proc show of the card. Run with
 // ELFO_AUDIO_TEST, which makes the devices of Windows made-up ones.
 #include <errno.h>
 #include <fcntl.h>
@@ -11,8 +13,10 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define RATE 48000
@@ -158,23 +162,28 @@ static void play_mapped(void) {
   int16_t *ring =
       mmap(0, BUFFER * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   CHECK(ring != MAP_FAILED);
-  // The pages of status and control are not offered.
-  CHECK(mmap(0, 4096, PROT_READ, MAP_SHARED, fd,
-             SNDRV_PCM_MMAP_OFFSET_STATUS) == MAP_FAILED);
+  volatile struct snd_pcm_mmap_status *status = mmap(
+      0, 4096, PROT_READ, MAP_SHARED, fd, SNDRV_PCM_MMAP_OFFSET_STATUS);
+  volatile struct snd_pcm_mmap_control *control =
+      mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+           SNDRV_PCM_MMAP_OFFSET_CONTROL);
+  CHECK(status != MAP_FAILED && control != MAP_FAILED);
+  CHECK(status->state == SNDRV_PCM_STATE_PREPARED);
   for (int k = 0; k < BUFFER * 2; k++)
     ring[k] = 8192;
-  struct snd_pcm_sync_ptr s = {0};
-  s.flags = SNDRV_PCM_SYNC_PTR_AVAIL_MIN;
-  s.c.control.appl_ptr = 2400;
-  CHECK(ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &s) == 0);
+  // The program's pointer moves in the control page, and the hardware's in the status page,
+  // without a system call.
+  control->appl_ptr = 2400;
   CHECK(ioctl(fd, SNDRV_PCM_IOCTL_START) == 0);
   struct pollfd p = {fd, POLLOUT, 0};
   CHECK(poll(&p, 1, 2000) == 1 && (p.revents & POLLOUT));
-  CHECK(ioctl(fd, SNDRV_PCM_IOCTL_DRAIN) == 0);
-  s.flags = SNDRV_PCM_SYNC_PTR_APPL | SNDRV_PCM_SYNC_PTR_AVAIL_MIN;
-  CHECK(ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &s) == 0);
-  printf("mapped %lu\n", (unsigned long)s.s.status.hw_ptr);
+  for (int k = 0; k < 200 && status->hw_ptr < 2400; k++)
+    usleep(5000);
+  printf("mapped %lu\n", (unsigned long)status->hw_ptr);
+  CHECK(ioctl(fd, SNDRV_PCM_IOCTL_DROP) == 0);
   munmap(ring, BUFFER * 4);
+  munmap((void *)status, 4096);
+  munmap((void *)control, 4096);
   close(fd);
 }
 
@@ -190,11 +199,131 @@ static void record(void) {
   close(fd);
 }
 
+static void one_opener(void) {
+  int fd = open_pcm("/dev/snd/pcmC0D0p", SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+  int busy = open("/dev/snd/pcmC0D0p", O_RDWR | O_NONBLOCK) < 0 &&
+             errno == EBUSY;
+  // What `dmix` does: the same stream, not another.
+  int joined = open("/dev/snd/pcmC0D0p", O_RDWR | O_APPEND);
+  CHECK(joined >= 0);
+  int shared = state_of(joined) == SNDRV_PCM_STATE_PREPARED;
+  int none = open("/dev/snd/pcmC0D0c", O_RDWR | O_APPEND) < 0 &&
+             errno == EBADFD;
+  close(joined);
+  close(fd);
+  // Free again.
+  fd = open("/dev/snd/pcmC0D0p", O_RDWR | O_NONBLOCK);
+  printf("opener %d %d %d %d\n", busy, shared, none, fd >= 0);
+  close(fd);
+}
+
+static void linked(void) {
+  int out = open_pcm("/dev/snd/pcmC0D0p", SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+  int in = open_pcm("/dev/snd/pcmC0D0c", SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+  start_at(out, BUFFER * 2);
+  CHECK(ioctl(out, SNDRV_PCM_IOCTL_LINK, in) == 0);
+  static int16_t tone[4800 * 2];
+  for (int k = 0; k < 4800 * 2; k++)
+    tone[k] = 2048;
+  CHECK(write(out, tone, 4800 * 4) == 4800 * 4);
+  CHECK(ioctl(out, SNDRV_PCM_IOCTL_START) == 0);
+  int both = state_of(in) == SNDRV_PCM_STATE_RUNNING;
+  // Rewinding takes back what was not heard yet, even what Windows already had.
+  snd_pcm_uframes_t back = 3000;
+  CHECK(ioctl(out, SNDRV_PCM_IOCTL_REWIND, &back) == 0);
+  CHECK(ioctl(out, SNDRV_PCM_IOCTL_DROP) == 0);
+  int dropped = state_of(in) == SNDRV_PCM_STATE_SETUP;
+  CHECK(ioctl(out, SNDRV_PCM_IOCTL_UNLINK) == 0);
+  int alone = ioctl(out, SNDRV_PCM_IOCTL_UNLINK) < 0 && errno == EALREADY;
+  printf("linked %d %d %d, rewound %lu\n", both, dropped, alone,
+         (unsigned long)back);
+  close(out);
+  close(in);
+}
+
+static void send_fd(int socket, int fd) {
+  char byte = 0, space[CMSG_SPACE(sizeof fd)] = {0};
+  struct iovec iov = {&byte, 1};
+  struct msghdr m = {.msg_iov = &iov,
+                     .msg_iovlen = 1,
+                     .msg_control = space,
+                     .msg_controllen = sizeof space};
+  struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof fd);
+  memcpy(CMSG_DATA(c), &fd, sizeof fd);
+  CHECK(sendmsg(socket, &m, 0) == 1);
+}
+
+static int receive_fd(int socket) {
+  char byte, space[CMSG_SPACE(sizeof(int))];
+  struct iovec iov = {&byte, 1};
+  struct msghdr m = {.msg_iov = &iov,
+                     .msg_iovlen = 1,
+                     .msg_control = space,
+                     .msg_controllen = sizeof space};
+  CHECK(recvmsg(socket, &m, 0) == 1);
+  int fd;
+  memcpy(&fd, CMSG_DATA(CMSG_FIRSTHDR(&m)), sizeof fd);
+  return fd;
+}
+
+static void passed(void) {
+  int pair[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (child == 0) {
+    // Opened after the fork: only the socket brings it here.
+    int fd = receive_fd(pair[1]);
+    static int16_t silence[PERIOD * 2];
+    int ok = state_of(fd) == SNDRV_PCM_STATE_PREPARED &&
+             write(fd, silence, sizeof silence) == sizeof silence;
+    _exit(ok ? 0 : 1);
+  }
+  int fd = open_pcm("/dev/snd/pcmC0D0p", SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+  start_at(fd, BUFFER * 2);
+  send_fd(pair[0], fd);
+  int status;
+  CHECK(waitpid(child, &status, 0) == child);
+  struct snd_pcm_status s;
+  CHECK(ioctl(fd, SNDRV_PCM_IOCTL_STATUS, &s) == 0);
+  printf("passed %d %lu\n", WIFEXITED(status) && WEXITSTATUS(status) == 0,
+         (unsigned long)s.appl_ptr);
+  close(fd);
+  close(pair[0]);
+  close(pair[1]);
+}
+
+static void timer(void) {
+  int fd = open_pcm("/dev/snd/pcmC0D0p", SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+  int t = open("/dev/snd/timer", O_RDONLY);
+  CHECK(t >= 0);
+  struct snd_timer_select select = {
+      .id = {.dev_class = SNDRV_TIMER_CLASS_PCM, .subdevice = 0}};
+  CHECK(ioctl(t, SNDRV_TIMER_IOCTL_SELECT, &select) == 0);
+  struct snd_timer_params params = {.flags = SNDRV_TIMER_PSFLG_AUTO,
+                                    .ticks = 2};
+  CHECK(ioctl(t, SNDRV_TIMER_IOCTL_PARAMS, &params) == 0);
+  CHECK(ioctl(t, SNDRV_TIMER_IOCTL_START) == 0);
+  static int16_t silence[BUFFER * 2];
+  CHECK(write(fd, silence, sizeof silence) == sizeof silence);
+  struct pollfd p = {t, POLLIN, 0};
+  CHECK(poll(&p, 1, 2000) == 1);
+  struct snd_timer_read tick;
+  CHECK(read(t, &tick, sizeof tick) == sizeof tick);
+  printf("timer %u %d\n", tick.resolution, tick.ticks >= 2);
+  close(t);
+  CHECK(ioctl(fd, SNDRV_PCM_IOCTL_DROP) == 0);
+  close(fd);
+}
+
 static void files(void) {
   struct stat st;
   CHECK(stat("/dev/snd/pcmC0D0p", &st) == 0);
-  printf("node %u:%u %d\n", major(st.st_rdev), minor(st.st_rdev),
-         S_ISCHR(st.st_mode));
+  printf("node %u:%u %d %o %u:%u\n", major(st.st_rdev), minor(st.st_rdev),
+         S_ISCHR(st.st_mode), st.st_mode & 07777, st.st_uid, st.st_gid);
   char text[32] = {0};
   int fd = open("/sys/class/sound/pcmC0D0c/dev", O_RDONLY);
   CHECK(fd >= 0 && read(fd, text, sizeof text - 1) > 0);
@@ -211,6 +340,10 @@ int main(void) {
   play();
   play_mapped();
   record();
+  one_opener();
+  linked();
+  passed();
+  timer();
   puts("done");
   return 0;
 }

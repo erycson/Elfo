@@ -3,15 +3,17 @@
 //! come from a stream of Windows whose buffer is the one of the program; how much of it is still
 //! to be played tells where the hardware is.
 //!
-//! The pointers and the ring are RAM files, shared with forked processes, and the ring is what
-//! `mmap` gives the program.
+//! The state and the ring are RAM files, shared with forked processes and with whoever receives
+//! the descriptor, and `mmap` gives the program the ring and the two pages of the kernel: the
+//! status (where the stream is) and the control (how far the program got).
 
 use super::super::server::{Layout, default_map, host, le};
 use super::super::{ALSA_STREAM, CAPTURE, CLOSE, OPEN, READ, RESET, START, STOP, WRITE};
 use super::refine::{FORMATS, Params, SIZE};
+use super::{card, pump};
 use crate::ram::RamNode;
 use crate::sys::errno::*;
-use crate::{mem, signals, sys, threads};
+use crate::{files, mem, signals, sys, threads};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -51,6 +53,8 @@ const REWIND: u64 = 0x46;
 const RESUME: u64 = 0x47;
 const XRUN_NOW: u64 = 0x48;
 const FORWARD: u64 = 0x49;
+const LINK: u64 = 0x60;
+const UNLINK: u64 = 0x61;
 const WRITEI: u64 = 0x50;
 const READI: u64 = 0x51;
 const WRITEN: u64 = 0x52;
@@ -58,6 +62,12 @@ const READN: u64 = 0x53;
 
 /// The version of the PCM protocol of Linux 6.1.
 const PROTOCOL: u32 = 0x0002_000f;
+
+/// Where the file of a stream keeps the status page, the control page and the state.
+pub const STATUS_PAGE: u64 = 0;
+pub const CONTROL_PAGE: u64 = 4096;
+const STATE: u64 = 8192;
+const PAGES: u64 = 12288;
 
 /// The state of a stream. Positions count frames since `PREPARE`.
 #[derive(Clone, Copy, Default)]
@@ -82,18 +92,22 @@ struct State {
     monotonic: u64,
     avail_max: u64,
     triggered: u64,
+    silence_threshold: u64,
+    silence_size: u64,
+    /// The file of the ring and the number of the stream, for who gets the descriptor.
+    ring: u64,
+    stream: u64,
 }
 
 const WORDS: usize = size_of::<State>() / 8;
 
 pub struct Pcm {
     pub capture: bool,
-    state: Arc<RamNode>,
+    /// The status and control pages and the state.
+    pub pages: Arc<RamNode>,
     pub ring: Arc<RamNode>,
     /// The number of its stream on the Windows side.
     stream: u32,
-    /// The process that closes that stream.
-    owner: u32,
     /// Serializes the threads of the process; not held while a call waits.
     lock: Mutex<()>,
 }
@@ -124,6 +138,10 @@ impl State {
             self.monotonic,
             self.avail_max,
             self.triggered,
+            self.silence_threshold,
+            self.silence_size,
+            self.ring,
+            self.stream,
         ]
     }
 
@@ -145,6 +163,10 @@ impl State {
             monotonic: w[13],
             avail_max: w[14],
             triggered: w[15],
+            silence_threshold: w[16],
+            silence_size: w[17],
+            ring: w[18],
+            stream: w[19],
         }
     }
 
@@ -168,6 +190,21 @@ impl State {
 
     fn frame(&self) -> u64 {
         self.width() * self.channels
+    }
+
+    /// A stream that never stops runs over its ring whatever the program does, as the card's DMA
+    /// (what `dmix` asks for).
+    fn free_running(&self) -> bool {
+        self.stop_threshold >= self.boundary()
+    }
+
+    fn silence_byte(&self) -> u8 {
+        match self.format {
+            1 => 0x80,
+            20 => 0xff,
+            21 => 0x55,
+            _ => 0,
+        }
     }
 
     fn interleaved(&self) -> bool {
@@ -266,37 +303,198 @@ fn now(monotonic: u64) -> [u64; 2] {
 }
 
 impl Pcm {
-    pub fn new(capture: bool) -> Pcm {
-        Pcm {
+    /// Opens the substream. When another descriptor holds it, waits for it, or says that it is
+    /// busy to who does not wait.
+    pub fn new(capture: bool, without_wait: bool) -> Result<Arc<Pcm>, i64> {
+        let pcm = Pcm {
             capture,
-            state: RamNode::new(),
+            pages: RamNode::new(),
             ring: RamNode::new(),
             stream: new_stream(),
-            owner: std::process::id(),
             lock: Mutex::new(()),
+        };
+        pcm.pages.set_len(PAGES).map_err(|_| -ENOMEM)?;
+        pcm.write_state(&State {
+            ring: pcm.ring.number(),
+            stream: pcm.stream.into(),
+            ..State::default()
+        });
+        while !card::claim(capture, &pcm.pages) {
+            if without_wait {
+                return Err(-EBUSY);
+            }
+            if signals::delivery() || threads::dying() {
+                return Err(-ERESTART);
+            }
+            signals::sleep_or(Duration::from_millis(5), &[]);
         }
+        Ok(Arc::new(pcm))
     }
 
-    fn load(&self) -> State {
+    /// `open` with `O_APPEND`: joins the stream another descriptor has open, as the further
+    /// clients of `dmix` and `dsnoop` do.
+    pub fn attach(capture: bool) -> Result<Arc<Pcm>, i64> {
+        let no = card::holder(capture).ok_or(-EBADFD)?;
+        Ok(Pcm::open_at(capture, RamNode::safe(no)))
+    }
+
+    /// The stream whose file is numbered `no`, which someone holds.
+    pub fn open_at(capture: bool, pages: Arc<RamNode>) -> Arc<Pcm> {
+        let mut pcm = Pcm {
+            capture,
+            ring: Arc::clone(&pages),
+            pages,
+            stream: 0,
+            lock: Mutex::new(()),
+        };
+        let s = pcm.read_state();
+        (pcm.ring, pcm.stream) = (RamNode::safe(s.ring), s.stream as u32);
+        Arc::new(pcm)
+    }
+
+    /// The other substream, while it is linked with this one.
+    fn peer(&self) -> Option<Arc<Pcm>> {
+        card::linked().then_some(())?;
+        let no = card::holder(!self.capture)?;
+        Some(Pcm::open_at(!self.capture, RamNode::safe(no)))
+    }
+
+    /// The words of the descriptor on its way to another process (`SCM_RIGHTS`).
+    pub fn export(&self) -> u64 {
+        self.ring.in_flight();
+        self.pages.in_flight()
+    }
+
+    pub fn import(capture: bool, no: u64) -> Arc<Pcm> {
+        let mut pcm = Pcm {
+            capture,
+            pages: RamNode::receive(no),
+            ring: RamNode::new(),
+            stream: 0,
+            lock: Mutex::new(()),
+        };
+        let s = pcm.read_state();
+        (pcm.ring, pcm.stream) = (RamNode::receive(s.ring), s.stream as u32);
+        Arc::new(pcm)
+    }
+
+    fn read_state(&self) -> State {
         let mut b = [[0u8; 8]; WORDS];
-        self.state.read_at(0, b.as_flattened_mut());
+        self.pages.read_at(STATE, b.as_flattened_mut());
         State::of(b.map(u64::from_le_bytes))
     }
 
-    fn save(&self, s: &State) {
+    fn write_state(&self, s: &State) {
         let _ = self
-            .state
-            .write_at(0, s.words().map(u64::to_le_bytes).as_flattened());
+            .pages
+            .write_at(STATE, s.words().map(u64::to_le_bytes).as_flattened());
+    }
+
+    fn word(&self, at: u64) -> u64 {
+        let mut b = [0; 8];
+        self.pages.read_at(at, &mut b);
+        u64::from_le_bytes(b)
+    }
+
+    fn put_word(&self, at: u64, v: u64) {
+        let _ = self.pages.write_at(at, &v.to_le_bytes());
+    }
+
+    /// The state, with what the program wrote in the control page.
+    fn load(&self) -> State {
+        let mut s = self.read_state();
+        if s.buffer != 0 {
+            s.appl = s.moved(self.word(CONTROL_PAGE));
+        }
+        let avail_min = self.word(CONTROL_PAGE + 8);
+        if avail_min != 0 {
+            s.avail_min = avail_min;
+        }
+        s
+    }
+
+    /// Keeps the state and publishes it in the pages. The control page is the program's: only
+    /// what a call changed is written there.
+    fn save(&self, s: &State, before: &State) {
+        self.write_state(s);
+        let boundary = s.boundary();
+        let reshaped = s.buffer != before.buffer;
+        if s.appl != before.appl || reshaped {
+            self.put_word(CONTROL_PAGE, s.appl % boundary);
+        }
+        if s.avail_min != before.avail_min || reshaped {
+            self.put_word(CONTROL_PAGE + 8, s.avail_min);
+        }
+        let [seconds, nanoseconds] = now(s.monotonic);
+        for (at, v) in [
+            (0, s.state),
+            (8, s.hw % boundary),
+            (16, seconds),
+            (24, nanoseconds),
+            (40, seconds),
+            (48, nanoseconds),
+        ] {
+            self.put_word(STATUS_PAGE + at, v);
+        }
     }
 
     /// Runs `f` on the state, brought up to what Windows did meanwhile.
-    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+    fn locked<R>(&self, f: impl FnOnce(&mut State) -> R) -> (R, u64, u64) {
         let _t = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = self.load();
+        let _shared = card::lock_stream(self.capture);
+        let before = self.load();
+        let mut s = before;
         self.advance(&mut s);
         let r = f(&mut s);
-        self.save(&s);
+        self.save(&s, &before);
+        (r, before.state, s.state)
+    }
+
+    /// `locked`, taking a linked stream along when the state changes.
+    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let (r, before, after) = self.locked(f);
+        if before != after
+            && let Some(peer) = self.peer()
+        {
+            peer.locked(|p| {
+                // A stream that was not ready for it stays as it was.
+                let _ = match (before, after) {
+                    (PREPARED, RUNNING | DRAINING) => peer.start(p),
+                    (PAUSED, RUNNING) if p.state == PAUSED => {
+                        p.state = RUNNING;
+                        peer.host(p, START, &[]);
+                        Ok(())
+                    }
+                    (RUNNING, PAUSED) if p.state == RUNNING => {
+                        peer.host(p, STOP, &[]);
+                        p.state = PAUSED;
+                        Ok(())
+                    }
+                    (_, XRUN) if matches!(p.state, RUNNING | DRAINING) => {
+                        peer.silence();
+                        p.state = XRUN;
+                        Ok(())
+                    }
+                    (_, PREPARED) if p.state != PREPARED => peer.prepare(p),
+                    (RUNNING | PAUSED | PREPARED, SETUP) => peer.drop_frames(p),
+                    _ => Ok(()),
+                };
+            });
+        }
         r
+    }
+
+    /// Moves a running stream along, for who has it mapped.
+    pub fn tick(&self) {
+        // The state alone, without the locks: most of the time nothing runs.
+        if matches!(self.word(STATUS_PAGE) & 0xffff_ffff, RUNNING | DRAINING) {
+            self.with(|_| {});
+        }
+    }
+
+    /// Frames played and the frames of a period, while the stream runs (for the timer).
+    pub fn progress(&self) -> (u64, u64, u64) {
+        self.with(|s| (s.hw, s.period, s.rate))
     }
 
     fn open_host(&self, s: &State) -> bool {
@@ -328,25 +526,87 @@ impl Pcm {
         })
     }
 
+    /// Writes `frames` of the ring from `pushed` to Windows: how many went and how many it
+    /// still has to play.
+    fn give(&self, s: &mut State, layout: &Layout, frames: u64) -> Option<(u64, u64)> {
+        let gains = vec![1.0; s.channels as usize];
+        let guest = take(&self.ring, s, s.pushed, frames);
+        let reply = self.host(s, WRITE, &layout.to_windows(&guest, &gains))?;
+        let (written, padding) = (u64::from(le(&reply, 0)), u64::from(le(&reply, 4)));
+        s.pushed += written;
+        Some((written, padding))
+    }
+
+    /// Fills `n` frames of the ring from `from` with silence.
+    fn hush(&self, s: &State, from: u64, n: u64) {
+        store(
+            &self.ring,
+            s,
+            from,
+            &vec![s.silence_byte(); (n * s.frame()) as usize],
+        );
+    }
+
+    /// Takes back what Windows was given and the program rewound over: only what was heard stays.
+    fn flush(&self, s: &mut State) {
+        if s.appl < s.pushed && !s.free_running() {
+            self.silence();
+            s.hw = s.hw.min(s.appl);
+            s.pushed = s.hw;
+        }
+    }
+
     /// Gives Windows what the program has written and it has room for, and learns how much it
     /// has played.
     fn push(&self, s: &mut State) {
         let Some(layout) = s.layout() else {
             return;
         };
-        let gains = vec![1.0; s.channels as usize];
+        self.flush(s);
         loop {
             let n = s.appl.saturating_sub(s.pushed).min(s.rate / 5 + 1);
-            let guest = take(&self.ring, s, s.pushed, n);
-            let Some(reply) = self.host(s, WRITE, &layout.to_windows(&guest, &gains)) else {
+            let Some((written, padding)) = self.give(s, &layout, n) else {
                 return;
             };
-            let (written, padding) = (u64::from(le(&reply, 0)), u64::from(le(&reply, 4)));
-            s.pushed += written;
             s.hw = s.hw.max(s.pushed.saturating_sub(padding));
             if written == 0 || s.pushed >= s.appl {
                 return;
             }
+        }
+    }
+
+    /// A free running stream: Windows is kept 25 ms ahead with whatever the ring holds, and the
+    /// position is how far the ring was read.
+    fn run_free(&self, s: &mut State) {
+        let Some(layout) = s.layout() else {
+            return;
+        };
+        let Some((_, padding)) = self.give(s, &layout, 0) else {
+            return;
+        };
+        let from = s.pushed;
+        let n = (s.rate / 40).saturating_sub(padding).min(s.buffer);
+        if let Some((written, _)) = self.give(s, &layout, n)
+            && s.silence_size >= s.boundary()
+        {
+            self.hush(s, from, written);
+        }
+        s.hw = s.pushed;
+    }
+
+    /// The kernel's silence filling ahead of a program that is running late.
+    fn fill_silence(&self, s: &State) {
+        if s.silence_size == 0 || s.silence_size >= s.boundary() {
+            return;
+        }
+        let queued = s.appl.saturating_sub(s.hw);
+        let n = s
+            .silence_threshold
+            .saturating_sub(queued)
+            .min(s.silence_size)
+            .min(s.buffer.saturating_sub(queued));
+        if n > 0 {
+            self.hush(s, s.appl, n);
         }
     }
 
@@ -371,18 +631,21 @@ impl Pcm {
 
     /// Plays or records up to now, and stops a stream that ran out.
     fn advance(&self, s: &mut State) {
+        let free = s.free_running();
         match s.state {
             RUNNING if self.capture => {
                 self.pull(s);
                 let avail = s.avail(true);
                 s.avail_max = s.avail_max.max(avail);
-                if avail >= s.stop_threshold {
+                if !free && avail >= s.stop_threshold {
                     s.state = XRUN;
                     host(STOP, self.stream, &[], &[]);
                 }
             }
+            RUNNING if free => self.run_free(s),
             RUNNING => {
                 self.push(s);
+                self.fill_silence(s);
                 if s.hw >= s.appl && s.avail(false) >= s.stop_threshold {
                     s.state = XRUN;
                 }
@@ -401,7 +664,7 @@ impl Pcm {
         if s.state != PREPARED {
             return Err(-EBADFD);
         }
-        if !self.capture && s.appl == s.pushed {
+        if !self.capture && s.appl == s.pushed && !s.free_running() {
             return Err(-EPIPE);
         }
         s.state = RUNNING;
@@ -410,6 +673,8 @@ impl Pcm {
             // What was recorded before is not part of it.
             self.host(s, RESET, &[]);
             self.host(s, START, &[]);
+        } else if s.free_running() {
+            self.run_free(s);
         } else {
             self.push(s);
         }
@@ -657,6 +922,8 @@ impl Pcm {
                 avail_min: period.into(),
                 start_threshold: 1,
                 stop_threshold: buffer.into(),
+                ring: s.ring,
+                stream: s.stream,
                 ..State::default()
             };
             let length = s.buffer * s.frame();
@@ -673,6 +940,7 @@ impl Pcm {
         // SAFETY: the guest's `struct snd_pcm_sw_params`.
         let get = |at: u64, width: usize| unsafe { mem::read(arg + at, width) };
         let (mode, avail_min, start, stop) = (get(0, 4), get(16, 8), get(32, 8), get(40, 8));
+        let (threshold, size) = (get(48, 8), get(56, 8));
         let monotonic = get(76, 4);
         self.with(|s| {
             if s.state == OPEN_STATE {
@@ -682,6 +950,7 @@ impl Pcm {
                 return Err(-EINVAL);
             }
             (s.avail_min, s.start_threshold, s.stop_threshold) = (avail_min, start, stop);
+            (s.silence_threshold, s.silence_size) = (threshold, size);
             s.monotonic = monotonic;
             // SAFETY: the boundary field of the same structure.
             unsafe { mem::write(arg + 64, 8, s.boundary()) };
@@ -695,10 +964,11 @@ impl Pcm {
         self.with(|s| {
             let mut raw = [0u8; 152];
             let [seconds, nanoseconds] = now(s.monotonic);
+            // Negative when a free running stream is past what the program wrote.
             let queued = if capture {
                 s.avail(true)
             } else {
-                s.appl.saturating_sub(s.hw)
+                s.appl.wrapping_sub(s.hw)
             };
             let boundary = s.boundary();
             let words = [
@@ -777,13 +1047,18 @@ impl Pcm {
             let n = if back && self.capture {
                 wanted.min(s.buffer.saturating_sub(s.avail(true)).min(s.appl))
             } else if back {
-                // What Windows already has cannot be taken back.
-                wanted.min(s.appl.saturating_sub(s.pushed))
+                // As far as what was heard, or the whole ring of a free running stream.
+                if s.free_running() {
+                    wanted.min(s.buffer).min(s.appl)
+                } else {
+                    wanted.min(s.appl.saturating_sub(s.hw))
+                }
             } else {
                 wanted.min(s.avail(self.capture))
             };
             if back {
                 s.appl -= n;
+                self.flush(s);
             } else {
                 s.appl += n;
             }
@@ -795,6 +1070,22 @@ impl Pcm {
 
     fn info(&self, arg: u64) {
         super::pcm_info(arg, self.capture);
+    }
+
+    /// `LINK`: the stream of the descriptor `fd` starts and stops with this one.
+    fn link(&self, fd: u64) -> Result<(), i64> {
+        let object = files::object(fd).ok_or(-EBADF)?;
+        let Some(super::Sound::Pcm(other)) = object.device() else {
+            return Err(-EBADFD);
+        };
+        if other.capture == self.capture || card::linked() {
+            return Err(-EALREADY);
+        }
+        if self.with(|s| s.state) == OPEN_STATE {
+            return Err(-EBADFD);
+        }
+        card::set_linked(true);
+        Ok(())
     }
 
     pub fn ioctl(&self, nr: u64, arg: u64, without_wait: bool) -> i64 {
@@ -810,6 +1101,8 @@ impl Pcm {
                 | PAUSE
                 | RESUME
                 | XRUN_NOW
+                | LINK
+                | UNLINK
         );
         if needs_argument && arg == 0 {
             return -EFAULT;
@@ -846,7 +1139,7 @@ impl Pcm {
                     let delay = if self.capture {
                         s.avail(true)
                     } else {
-                        s.appl.saturating_sub(s.hw)
+                        s.appl.wrapping_sub(s.hw)
                     };
                     put(8, delay);
                     Ok(())
@@ -895,7 +1188,11 @@ impl Pcm {
             }),
             START_STREAM => self.with(|s| self.start(s)),
             DROP => self.with(|s| self.drop_frames(s)),
-            DRAIN => self.drain(without_wait),
+            DRAIN => {
+                let peer = self.peer();
+                self.drain(without_wait)
+                    .and_then(|()| peer.map_or(Ok(()), |p| p.drain(without_wait)))
+            }
             PAUSE => self.with(|s| match (arg as u32, s.state) {
                 (1.., RUNNING) => {
                     self.host(s, STOP, &[]);
@@ -921,6 +1218,15 @@ impl Pcm {
                 self.silence();
                 Ok(())
             }),
+            LINK => self.link(arg),
+            UNLINK => {
+                if card::linked() {
+                    card::set_linked(false);
+                    Ok(())
+                } else {
+                    Err(-EALREADY)
+                }
+            }
             WRITEI | WRITEN if !self.capture => self.xfer(arg, nr == WRITEN, without_wait),
             READI | READN if self.capture => self.xfer(arg, nr == READN, without_wait),
             _ => Err(-ENOTTY),
@@ -931,10 +1237,25 @@ impl Pcm {
 
 impl Drop for Pcm {
     fn drop(&mut self) {
-        if self.owner == std::process::id() {
+        // The last to hold the stream, in any process, closes it.
+        if Arc::strong_count(&self.pages) == 1 && self.pages.alone() {
+            card::release(self.capture, &self.pages);
             host(CLOSE, self.stream, &[], &[]);
         }
     }
+}
+
+/// `mmap` of a stream: the file and where in it.
+pub fn mapping(pcm: &Arc<Pcm>, offset: u64) -> Result<(Arc<RamNode>, u64), i64> {
+    // `SNDRV_PCM_MMAP_OFFSET_*`, in their old and new values.
+    let (node, at) = match offset {
+        0 => (&pcm.ring, 0),
+        0x8000_0000 | 0x8200_0000 => (&pcm.pages, STATUS_PAGE),
+        0x8100_0000 | 0x8300_0000 => (&pcm.pages, CONTROL_PAGE),
+        _ => return Err(-ENXIO),
+    };
+    pump::watch(pcm);
+    Ok((Arc::clone(node), at))
 }
 
 #[cfg(test)]

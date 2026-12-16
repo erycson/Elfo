@@ -24,6 +24,7 @@ pub const PROCESS: u64 = 3;
 const QUEUE: u64 = 4;
 const WATCH: u64 = 5;
 const QUEUE_MQ: u64 = 6;
+const SOUND: u64 = 7;
 const TFD_TIMER_ABSTIME: u64 = 1;
 
 enum Kind {
@@ -199,8 +200,10 @@ impl Object {
                 ([QUEUE, esp | mode, f.key()], None)
             }
             Kind::Inotify(i) => ([WATCH, esp, i.in_flight()], None),
-            // A sound device is not passed on: the other process gets an unused descriptor.
-            Kind::Sound(_) => ([PROCESS, esp, 0], None),
+            Kind::Sound(s) => {
+                let (what, no) = s.export();
+                ([SOUND, esp | what, no], None)
+            }
             Kind::Mq(q) => {
                 let mode = u64::from(q.read) | u64::from(q.write) << 1;
                 ([QUEUE_MQ, esp | mode, q.in_flight()], None)
@@ -221,6 +224,7 @@ impl Object {
                 node: RamNode::receive(x),
                 semaphore: data & 0xff != 0,
             },
+            SOUND => Kind::Sound(Sound::import(data & 0xff, x)),
             CLOCK => Kind::Clock {
                 node: RamNode::receive(x),
                 clock: data & 0xff,

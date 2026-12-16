@@ -76,10 +76,11 @@ fn alsa_devices_play_record_and_mix() {
     };
     assert_eq!(
         text,
-        "node 116:16 1\nsysfs 116:24\nproc 1\n\
-         card Elfo elfo\nelements 4 Master Playback Volume\nvolume 50 of 100\n\
+        "node 116:16 1 660 0:29\nsysfs 116:24\nproc 1\n\
+         card Elfo USB-Audio\nelements 4 Master Playback Volume\nvolume 50 of 100\n\
          now 30, told about Master Playback Volume\ndecibels -5000 50\n\
-         played 9600, state 1\nunderrun 1 4\nfull 1\nmapped 2400\nrecorded 4800 1\ndone\n",
+         played 9600, state 1\nunderrun 1 4\nfull 1\nmapped 2400\nrecorded 4800 1\n\
+         opener 1 1 1 1\nlinked 1 1 1, rewound 3000\npassed 1 480\ntimer 10000000 1\ndone\n",
         "{all}"
     );
     // What reached the device: the tone, the period of the underrun, then the mapped ring.

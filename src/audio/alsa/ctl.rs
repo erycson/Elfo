@@ -146,6 +146,20 @@ impl Ctl {
         self.events.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn subscribed(&self) -> bool {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribed
+    }
+
+    pub fn subscribe(&self) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribed = true;
+    }
+
     pub fn ready(&self) -> bool {
         let mut events = self.events();
         events.look();
@@ -309,7 +323,8 @@ impl Ctl {
         let info = unsafe { mem::slice_mut(arg, 376) };
         info.fill(0);
         put_text(&mut info[8..24], CARD_ID);
-        put_text(&mut info[24..40], "elfo");
+        // The driver `alsa-lib` gives `dmix` and `dsnoop` by default, as most sound cards.
+        put_text(&mut info[24..40], "USB-Audio");
         put_text(&mut info[40..72], CARD_NAME);
         put_text(&mut info[72..152], CARD_NAME);
         put_text(&mut info[168..248], CARD_NAME);

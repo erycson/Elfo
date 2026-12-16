@@ -544,6 +544,36 @@ impl RamNode {
         maybe_delete(no);
     }
 
+    /// The address of the file, which other processes of the tree can open it by.
+    pub fn number(&self) -> u64 {
+        self.no
+    }
+
+    /// Whether no other process, nor a descriptor in transit, holds the file.
+    pub fn alone(&self) -> bool {
+        self.with(|n, _| n.owners.len() <= 1)
+    }
+
+    /// Whether the file numbered `no`, of inode `ino`, is still held by a live process or a
+    /// descriptor in transit.
+    pub fn held(no: u64, ino: u64) -> bool {
+        let _t = common::lock();
+        // SAFETY: the nodes vector is of u64.
+        if !unsafe { all().slice::<u64>() }.contains(&no) {
+            return false;
+        }
+        // SAFETY: node from the list; its owners are u32.
+        let node = unsafe { &*(no as *const Node) };
+        if node.ino != ino {
+            return false;
+        }
+        let pids = crate::tree::pids();
+        // SAFETY: u32 vector.
+        unsafe { node.owners.slice::<u32>() }
+            .iter()
+            .any(|&p| p == 0 || p == self_pid() || pids.contains(&p))
+    }
+
     /// The file of a descriptor that arrived.
     pub fn receive(no: u64) -> Arc<RamNode> {
         let _t = common::lock();
