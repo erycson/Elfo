@@ -183,7 +183,49 @@ pub fn window_size() -> (u16, u16) {
         let cols = (i.srWindow.Right - i.srWindow.Left + 1).max(1) as u16;
         return (rows, cols);
     }
-    (24, 80)
+    size_file().and_then(|f| read_size(&f)).unwrap_or((24, 80))
+}
+
+/// Where the size of a terminal with no console behind it is kept (`rows cols`); a `resize`
+/// writes it.
+fn size_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("ELFO_TTY_SIZE")
+        .map(Into::into)
+        .or_else(|| {
+            // The control folder: what a sandboxed container can read of the host.
+            std::env::var_os(crate::status::VAR_CTL)
+                .map(|d| std::path::PathBuf::from(d).join(SIZE_FILE))
+        })
+}
+
+pub const SIZE_FILE: &str = "tty.size";
+
+fn read_size(path: &std::path::Path) -> Option<(u16, u16)> {
+    let t = std::fs::read_to_string(path).ok()?;
+    let mut it = t.split_whitespace().filter_map(|x| x.parse().ok());
+    Some((it.next()?, it.next()?))
+}
+
+/// Follows the size of a terminal with no console: `changed` runs after each new one.
+pub fn watch_size(mut changed: impl FnMut() + Send + 'static) {
+    if is_console(std_handle(STD_OUTPUT_HANDLE)) || size_file().is_none() {
+        return;
+    }
+    // Read before the thread starts: a change made meanwhile is not taken for the start.
+    let mut last = window_size();
+    let _ = std::thread::Builder::new()
+        .name("tty-size".into())
+        .stack_size(256 << 10)
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let now = window_size();
+                if now != last {
+                    last = now;
+                    changed();
+                }
+            }
+        });
 }
 
 const ENABLE_PROCESSED_INPUT: u32 = 0x1;
@@ -527,9 +569,7 @@ const TIOCGSID: u64 = 0x5429;
 /// Window size the `exec -t` client published (`<base>.size`: `rows cols`).
 fn remote_size() -> Option<(u16, u16)> {
     let base = REMOTE.lock().expect("tty mutex poisoned").clone()?;
-    let t = std::fs::read_to_string(base.with_extension("size")).ok()?;
-    let mut it = t.split_whitespace().filter_map(|x| x.parse().ok());
-    Some((it.next()?, it.next()?))
+    read_size(&base.with_extension("size"))
 }
 
 pub fn publish_size(base: &std::path::Path) {

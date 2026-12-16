@@ -201,6 +201,8 @@ Without `-H` it listens on the named pipe `npipe:////./pipe/elfo_engine`, which 
 
 `docker build`, `docker buildx build` and `docker compose build` work with their default settings: the API serves the BuildKit control service and the client's session (context, named contexts, secrets, registry credentials and `-o` outputs). `DOCKER_BUILDKIT=0` still selects the classic builder. `docker buildx du`, `docker builder prune` and `docker buildx history` (`ls`, `inspect`, `logs`, `rm`) read the same cache and the last 50 builds (`ELFO_HOME\buildhistory`).
 
+The window size of a terminal follows the client (`resize` of containers and execs), and the program is told with `SIGWINCH`.
+
 A container gets the socket with `-v /var/run/docker.sock:/var/run/docker.sock`, `--use-api-socket` or Compose `use_api_socket`; Elfo then serves the API for it, without `elfo api` running. As with Docker, such a container controls the images, containers and volumes, and can mount any folder your user can read.
 
 ## Related commands

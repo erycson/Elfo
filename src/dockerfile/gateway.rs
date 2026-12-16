@@ -139,7 +139,9 @@ impl Bridge<'_, '_> {
                     flags.push(format!("--hostname={hostname}"));
                 }
                 let id = proto::string(message, 1);
-                self.containers.create(&id, nodes, flags, forward)?;
+                let secrets = self.p.secrets.clone();
+                self.containers
+                    .create(&id, nodes, flags, forward, secrets)?;
             }
             "ReleaseContainer" => self.containers.release(&proto::string(message, 1)),
             "ResolveImageConfig" => {

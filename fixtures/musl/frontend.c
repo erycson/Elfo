@@ -159,8 +159,18 @@ static void header(buf *b, const char *name, const char *value) {
 }
 
 // Sends one message on a new stream and collects what the answer's stream carries.
-static void exchange(const char *method, const buf *request, buf *data) {
-    static uint32_t stream = 1;
+static uint32_t stream = 1;
+
+static void send_message(uint32_t id, const buf *m, int last) {
+    static buf body;
+    body.n = 0;
+    unsigned char head[5] = {0, 0, 0, m->n >> 8, m->n};
+    raw(&body, head, 5);
+    raw(&body, m->d, m->n);
+    frame(0, last, id, body.d, body.n);
+}
+
+static void open_call(const char *method) {
     char path[128];
     snprintf(path, sizeof path, "/moby.buildkit.v1.frontend.LLBBridge/%s", method);
     buf h = {.n = 0};
@@ -171,12 +181,19 @@ static void exchange(const char *method, const buf *request, buf *data) {
     header(&h, "content-type", "application/grpc");
     header(&h, "te", "trailers");
     frame(1, 4, stream, h.d, h.n);
-    static buf body;
-    body.n = 0;
-    unsigned char head[5] = {0, 0, 0, request->n >> 8, request->n};
-    raw(&body, head, 5);
-    raw(&body, request->d, request->n);
-    frame(0, 1, stream, body.d, body.n);
+}
+
+// A call left running: its answer is not read.
+static void send_only(const char *method, const buf *request) {
+    open_call(method);
+    send_message(stream, request, 1);
+    stream += 2;
+}
+
+static void exchange(const char *method, const buf *request, const buf *then, buf *data) {
+    open_call(method);
+    send_message(stream, request, !then);
+    if (then) send_message(stream, then, 1);
 
     static unsigned char in[1 << 15];
     data->n = 0;
@@ -204,41 +221,96 @@ static void exchange(const char *method, const buf *request, buf *data) {
 // One unary call; the answer message is left in `reply`.
 static void call(const char *method, const buf *request, buf *reply) {
     static buf data;
-    exchange(method, request, &data);
+    exchange(method, request, NULL, &data);
     reply->n = 0;
     raw(reply, data.d + 5, data.n - 5);
 }
 
-// Runs `cat /root.txt` in a container made of the ref: its output must be what RUN wrote.
+// One ExecProcess: sends `init` and, when rows is not 0, a resize; `text` gets the output.
+static void process(const char *id, const buf *init, int rows, char *text, size_t room) {
+    static buf request, resize, window, answer;
+    request.n = 0;
+    str(&request, 1, id);
+    msg(&request, 2, init);
+    resize.n = 0;
+    if (rows) {
+        window.n = 0;
+        num(&window, 1, rows);
+        num(&window, 2, 100);
+        str(&resize, 1, id);
+        msg(&resize, 4, &window);
+    }
+    exchange("ExecProcess", &request, rows ? &resize : NULL, &answer);
+    size_t length = 0;
+    for (size_t at = 0; at + 5 <= answer.n;) {
+        size_t n = (size_t)answer.d[at + 3] << 8 | answer.d[at + 4];
+        size_t fn, dn;
+        const unsigned char *file = get(answer.d + at + 5, n, 3, &fn);
+        const unsigned char *data = file ? get(file, fn, 3, &dn) : NULL;
+        if (data && length + dn < room) {
+            memcpy(text + length, data, dn);
+            length += dn;
+        }
+        at += 5 + n;
+    }
+    text[length] = 0;
+}
+
+static void command(buf *init, const char *script) {
+    static buf meta;
+    meta.n = 0;
+    str(&meta, 1, "/bin/busybox");
+    str(&meta, 1, "sh");
+    str(&meta, 1, "-c");
+    str(&meta, 1, script);
+    init->n = 0;
+    str(init, 1, "c1");
+    msg(init, 2, &meta);
+}
+
+// Processes in a container made of the ref: the init, then terminals exec'd into it, with a
+// secret in a variable and a resize.
 static void in_a_container(const char *ref) {
-    static buf request, mount, reply, init, meta, answer;
+    static buf request, mount, reply, init, variable;
+    static char text[4096];
     str(&request, 1, "c1");
     num(&mount, 1, 0);
     str(&mount, 3, "/");
     str(&mount, 23, ref);
     msg(&request, 2, &mount);
     call("NewContainer", &request, &reply);
-    str(&meta, 1, "/bin/busybox");
-    str(&meta, 1, "cat");
-    str(&meta, 1, "/root.txt");
-    str(&init, 1, "c1");
-    msg(&init, 2, &meta);
-    request.n = 0;
-    str(&request, 1, "p1");
-    msg(&request, 2, &init);
-    exchange("ExecProcess", &request, &answer);
-    int seen = 0;
-    for (size_t at = 0; at + 5 <= answer.n;) {
-        size_t n = (size_t)answer.d[at + 3] << 8 | answer.d[at + 4];
-        size_t fn, dn;
-        const unsigned char *file = get(answer.d + at + 5, n, 3, &fn);
-        const unsigned char *data = file ? get(file, fn, 3, &dn) : NULL;
-        if (data && dn == 5 && !memcmp(data, "root\n", 5)) seen = 1;
-        at += 5 + n;
-    }
-    if (!seen) die("the process did not answer");
+
+    command(&init, "/bin/busybox cat /root.txt");
+    process("p1", &init, 0, text, sizeof text);
+    if (strcmp(text, "root\n")) die("the init did not answer");
     request.n = 0;
     str(&request, 1, "c1");
+    call("ReleaseContainer", &request, &reply);
+
+    // A container whose init waits, for the exec'd ones.
+    request.n = 0;
+    str(&request, 1, "c2");
+    msg(&request, 2, &mount);
+    call("NewContainer", &request, &reply);
+    command(&init, "/bin/busybox sleep 30");
+    init.d[3] = '2';
+    static buf held;
+    held.n = 0;
+    str(&held, 1, "i2");
+    msg(&held, 2, &init);
+    send_only("ExecProcess", &held);
+
+    command(&init, "test -t 0 && test -t 1 && echo terminal $TOKEN; /bin/busybox sleep 1; /bin/busybox stty size");
+    init.d[3] = '2';
+    num(&init, 4, 1);
+    str(&variable, 1, "token");
+    str(&variable, 2, "TOKEN");
+    msg(&init, 6, &variable);
+    process("p2", &init, 33, text, sizeof text);
+    if (!strstr(text, "terminal s3cret")) die(text);
+    if (!strstr(text, "33 100")) die(text);
+    request.n = 0;
+    str(&request, 1, "c2");
     call("ReleaseContainer", &request, &reply);
 }
 

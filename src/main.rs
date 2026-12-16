@@ -206,6 +206,11 @@ fn main() {
     if env::var_os("ELFO_TTY").is_some_and(|v| v == "1") {
         tty::enable();
         tty::grab_console();
+        tty::watch_size(|| {
+            let _p = threads::port_host();
+            let group = -i64::from(tty::foreground());
+            let _ = signals::kill(group as u64, u64::from(signals::SIGWINCH));
+        });
     }
     // `run` only returns on error (Ok carries Infallible), so the only case is Err.
     let Err(e) = match &image {

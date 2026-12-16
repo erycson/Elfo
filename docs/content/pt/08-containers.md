@@ -201,6 +201,8 @@ Sem `-H`, ele escuta no named pipe `npipe:////./pipe/elfo_engine`, que só o seu
 
 O `docker build`, o `docker buildx build` e o `docker compose build` funcionam com as configurações padrão: a API serve o serviço de controle do BuildKit e a sessão do cliente (contexto, contextos nomeados, segredos, credenciais de registry e saídas `-o`). `DOCKER_BUILDKIT=0` continua selecionando o builder clássico. `docker buildx du`, `docker builder prune` e `docker buildx history` (`ls`, `inspect`, `logs`, `rm`) leem o mesmo cache e os últimos 50 builds (`ELFO_HOME\buildhistory`).
 
+O tamanho da janela de um terminal acompanha o cliente (`resize` de contêineres e execs), e o programa é avisado com `SIGWINCH`.
+
 Um contêiner recebe o socket com `-v /var/run/docker.sock:/var/run/docker.sock`, `--use-api-socket` ou `use_api_socket` no Compose; nesse caso o Elfo serve a API para ele, sem o `elfo api` rodando. Como no Docker, esse contêiner controla as imagens, os contêineres e os volumes, e pode montar qualquer pasta que o seu usuário consiga ler.
 
 ## Comandos relacionados

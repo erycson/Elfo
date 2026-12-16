@@ -244,6 +244,24 @@ fn containers_over_the_api() {
     let (out, _) = frames(&attached.join().expect("attach"));
     assert_eq!(out, "through the pipe\n");
 
+    // The size of a terminal follows `resize`.
+    let (status, v) = api.json(
+        "POST",
+        "/containers/create?name=t",
+        r#"{"Image":"bb","Tty":true,"Cmd":["sh","-c","/bin/busybox sleep 2; /bin/busybox stty size"]}"#,
+    );
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(api.call("POST", "/containers/t/start", b"").0, 204);
+    assert_eq!(
+        api.call("POST", "/containers/t/resize?h=41&w=123", b"").0,
+        200
+    );
+    api.json("POST", "/containers/t/wait", "");
+    let (_, body) = api.call("GET", "/containers/t/logs?stdout=1", b"");
+    let out = String::from_utf8_lossy(&body);
+    assert!(out.contains("41 123"), "{out}");
+    assert_eq!(api.call("DELETE", "/containers/t", b"").0, 204);
+
     // Exec and files of a running container.
     let (status, v) = api.json(
         "POST",

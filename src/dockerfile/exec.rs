@@ -21,6 +21,37 @@ struct Container {
     forward: Vec<(String, String)>,
     /// Whether its init was started.
     started: bool,
+    /// The `--secret`s of the build, for the variables of a process.
+    secrets: Secrets,
+    /// Window sizes of the exec'd terminals.
+    sizes: Vec<PathBuf>,
+}
+
+pub type Secrets = Vec<(String, PathBuf)>;
+
+/// The value of a secret: given to the build or served by its client.
+fn secret(secrets: &Secrets, id: &str) -> Option<Vec<u8>> {
+    match secrets.iter().find(|(k, _)| k == id) {
+        Some((_, file)) => std::fs::read(file).ok(),
+        None => super::gateway::ask("secret", id),
+    }
+}
+
+/// Where a `resize` of a process's terminal goes.
+enum Terminal {
+    None,
+    Init,
+    Exec(PathBuf),
+}
+
+/// The init takes a moment to be there for an `exec`.
+fn wait_running(name: &str) {
+    for _ in 0..200 {
+        if crate::containers::running(name).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[derive(Default)]
@@ -40,6 +71,7 @@ impl Containers {
         nodes: Nodes,
         flags: Vec<String>,
         forward: Vec<(String, String)>,
+        secrets: Secrets,
     ) -> Result<(), String> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let name = format!(
@@ -60,6 +92,8 @@ impl Containers {
             flags,
             forward,
             started: false,
+            secrets,
+            sizes: Vec::new(),
         };
         self.0
             .lock()
@@ -81,28 +115,41 @@ impl Containers {
                 .stderr(Stdio::null())
                 .status();
         }
+        for file in &c.sizes {
+            let _ = std::fs::remove_file(file);
+        }
         let _ = std::fs::remove_file(c.folder.join("img.tar"));
         let _ = std::fs::remove_dir(&c.folder);
     }
 
-    /// The command of one process, and the name of its container.
-    fn command(&self, init: &[u8]) -> Result<(Command, String), String> {
+    /// The command of one process, the name of its container and its terminal.
+    fn command(&self, init: &[u8]) -> Result<(Command, String, Terminal), String> {
         let id = proto::string(init, 1);
         let meta = proto::bytes(init, 2);
+        let tty = proto::uint(init, 4) == 1;
+        let mut command = elfo().map_err(|e| e.to_string())?;
         let mut all = self.0.lock().expect("containers");
         let c = all
             .get_mut(&id)
             .ok_or_else(|| format!("no such container: {id}"))?;
-        let mut command = elfo().map_err(|e| e.to_string())?;
+        let name = c.name.clone();
         let first = !c.started;
         c.started = true;
-        if first {
-            command.args(["run", "-i", "--name", &c.name]);
-        } else {
-            command.args(["exec", "-i"]);
+        let terminal = match (tty, first) {
+            (false, _) => Terminal::None,
+            (true, true) => Terminal::Init,
+            (true, false) => {
+                let file = c.folder.join(format!("{}.size", c.sizes.len()));
+                c.sizes.push(file.clone());
+                Terminal::Exec(file)
+            }
+        };
+        if tty {
+            // A simulated terminal over the pipes, as `run -t` gives.
+            command.env("ELFO_TTY", "1");
         }
         if first {
-            command.args(&c.flags);
+            command.args(["run", "-i", "--name", &name]).args(&c.flags);
             if proto::uint(init, 5) == 1 {
                 command.arg("--privileged");
             }
@@ -112,13 +159,26 @@ impl Containers {
                 .map(|(guest, host)| format!("{host}\t{guest}\n"))
                 .collect();
             command.env(crate::forward::VAR, lines);
-            // Tty: the container gets a simulated terminal, as `run -t` does.
-            if proto::uint(init, 4) == 1 {
-                command.env("ELFO_TTY", "1");
+        } else {
+            command.args(["exec", "-i"]);
+            if let Terminal::Exec(file) = &terminal {
+                command.arg("-t").env("ELFO_TTY_SIZE", file);
             }
         }
         for env in proto::all(meta, 2) {
             command.arg("-e").arg(String::from_utf8_lossy(env).as_ref());
+        }
+        // The value goes through the environment, never on a command line.
+        for wanted in proto::all(init, 6) {
+            let (id, variable) = (proto::string(wanted, 1), proto::string(wanted, 2));
+            match secret(&c.secrets, &id) {
+                Some(value) => {
+                    command.env(&variable, String::from_utf8_lossy(&value).as_ref());
+                    command.args(["-e", &variable]);
+                }
+                None if proto::uint(wanted, 3) != 0 => {}
+                None => return Err(format!("secret {id}: not found")),
+            }
         }
         let cwd = proto::string(meta, 3);
         if !cwd.is_empty() {
@@ -131,30 +191,34 @@ impl Containers {
         if first {
             command.arg(c.folder.join("img.tar"));
         } else {
-            command.arg(&c.name);
+            command.arg(&name);
         }
         for arg in proto::all(meta, 1) {
             command.arg(String::from_utf8_lossy(arg).as_ref());
         }
-        Ok((command, c.name.clone()))
+        drop(all);
+        if !first {
+            wait_running(&name);
+        }
+        Ok((command, name, terminal))
     }
 
     /// One `ExecProcess` stream.
     pub fn exec(self: &Arc<Self>, mut call: Call) {
         let Ok(Some(first)) = call.recv() else { return };
         let process = proto::string(&first, 1);
-        let spawned = self
-            .command(proto::bytes(&first, 2))
-            .and_then(|(mut command, name)| {
-                let child = command
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-                Ok((child, name))
-            });
-        let (mut child, name) = match spawned {
+        let spawned =
+            self.command(proto::bytes(&first, 2))
+                .and_then(|(mut command, name, terminal)| {
+                    let child = command
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .map_err(|e| e.to_string())?;
+                    Ok((child, name, terminal))
+                });
+        let (mut child, name, terminal) = match spawned {
             Ok(s) => s,
             Err(e) => {
                 let _ = call.end(grpc::UNKNOWN, &e);
@@ -184,6 +248,16 @@ impl Containers {
                     }
                     if proto::uint(file, 2) != 0 {
                         stdin = None;
+                    }
+                }
+                if let Some(window) = proto::all(&m, 4).last() {
+                    let (rows, cols) = (proto::uint(window, 1), proto::uint(window, 2));
+                    match &terminal {
+                        Terminal::Init => crate::engine::resize(&name, rows, cols),
+                        Terminal::Exec(file) => {
+                            let _ = std::fs::write(file, format!("{rows} {cols}"));
+                        }
+                        Terminal::None => {}
                     }
                 }
                 if let Some(signal) = proto::all(&m, 8).last()

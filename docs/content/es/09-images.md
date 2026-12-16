@@ -71,7 +71,7 @@ Una instrucción desconocida detiene la compilación con `unknown instruction: X
 !!! note "Capas"
     Cada instrucción que cambia el sistema de archivos genera una capa, como en Docker. Solo se construyen las etapas que el objetivo necesita. `RUN --mount` admite los tipos `bind`, `cache` (conservado entre builds, con `sharing`), `secret` (también `env=`, `required`, `mode`, `uid`, `gid`), `ssh` (también `required`, `mode`, `uid`, `gid`) y `tmpfs`.
 
-    Una línea `# syntax=` (o el argumento de compilación `BUILDKIT_SYNTAX`) con otro frontend funciona como en BuildKit: la imagen se ejecuta como contenedor, llama a la API de gateway (`moby.buildkit.v1.frontend.LLBBridge`) por la entrada y salida estándar, y lo que pide en LLB se resuelve aquí: imágenes, carpetas del cliente, fuentes git y HTTP, comandos con sus montajes, acciones de archivo, merges, diffs, definiciones anidadas y los contenedores que inicia para ejecutar procesos (`NewContainer`, `ExecProcess`). `docker/dockerfile` y `docker/dockerfile-upstream` son el frontend integrado.
+    Una línea `# syntax=` (o el argumento de compilación `BUILDKIT_SYNTAX`) con otro frontend funciona como en BuildKit: la imagen se ejecuta como contenedor, llama a la API de gateway (`moby.buildkit.v1.frontend.LLBBridge`) por la entrada y salida estándar, y lo que pide en LLB se resuelve aquí: imágenes, carpetas del cliente, fuentes git y HTTP, comandos con sus montajes, acciones de archivo, merges, diffs, definiciones anidadas y los contenedores que inicia para ejecutar procesos (`NewContainer`, `ExecProcess`, con secretos en variables, terminales y su redimensionamiento). `docker/dockerfile` y `docker/dockerfile-upstream` son el frontend integrado.
 
 ### .dockerignore
 

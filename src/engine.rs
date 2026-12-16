@@ -1763,6 +1763,22 @@ impl Pending {
     }
 }
 
+/// The new size of the terminal of a running container.
+pub fn resize(name: &str, rows: u64, cols: u64) {
+    // A client resizes right after `start`: the control folder may still be on its way.
+    for _ in 0..200 {
+        let Some(pid) = c::running(name) else {
+            return;
+        };
+        if let Some(dir) = status::get(pid, "ctl_dir") {
+            let file = PathBuf::from(dir).join(crate::tty::SIZE_FILE);
+            let _ = std::fs::write(file, format!("{rows} {cols}"));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Sends a request to the running container `name` (`input` goes in first, for `-i` and `cp`).
 pub fn ask(name: &str, req: serde_json::Value, input: Option<&[u8]>) -> Result<Pending, String> {
     let pid = c::running(name).ok_or_else(|| format!("container {name} is not running"))?;
@@ -1888,7 +1904,14 @@ pub fn exec(args: &[String]) -> i32 {
         Ok(n) => n,
         Err(e) => return fail(e),
     };
-    let mut env = vals(&flags, &["-e", "--env"]);
+    // As the Docker CLI: a name alone takes the value it has here.
+    let mut env: Vec<String> = vals(&flags, &["-e", "--env"])
+        .into_iter()
+        .filter_map(|e| match e.contains('=') {
+            true => Some(e),
+            false => std::env::var(&e).ok().map(|v| format!("{e}={v}")),
+        })
+        .collect();
     for f in vals(&flags, &["--env-file"]) {
         match std::fs::read_to_string(&f) {
             Ok(t) => env.extend(
@@ -1903,7 +1926,9 @@ pub fn exec(args: &[String]) -> i32 {
     // `-i`: the input is streamed while the command runs (see `feed_stdin`).
     let interactive = has(&flags, &["-i", "--interactive"]) && !detach;
     let tty = has(&flags, &["-t", "--tty"]) && !detach;
-    if tty && interactive && !crate::tty::stdin_is_console() {
+    // `ELFO_TTY=1`: the caller is the terminal, over pipes (a gateway frontend).
+    let piped = std::env::var_os("ELFO_TTY").is_some_and(|v| v == "1");
+    if tty && interactive && !piped && !crate::tty::stdin_is_console() {
         return fail("the input device is not a TTY");
     }
     let req = json!({
@@ -1925,6 +1950,9 @@ pub fn exec(args: &[String]) -> i32 {
     }
     if tty {
         crate::tty::grab_console();
+        // Watched first: a size written between the two is published by the watch.
+        let size = p.path("size");
+        crate::tty::watch_size(move || crate::tty::publish_size(&size));
         crate::tty::publish_size(&p.path("size"));
     }
     if tty && interactive {

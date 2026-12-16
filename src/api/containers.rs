@@ -120,7 +120,9 @@ pub fn route(
         ("GET", [id, "logs"]) => logs(req, &find(id)?, s),
         ("POST", [id, "attach"]) => attach(state, req, conn, s, &find(id)?),
         ("POST", [id, "resize"]) => {
-            find(id)?;
+            let (h, w) = (req.param("h").unwrap_or("0"), req.param("w").unwrap_or("0"));
+            let (rows, cols) = (h.parse().unwrap_or(0), w.parse().unwrap_or(0));
+            engine::resize(&find(id)?, rows, cols);
             done(s, 200)
         }
         ("GET", [id, "top"]) => top(req, &find(id)?, s),
