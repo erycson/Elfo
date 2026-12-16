@@ -2,6 +2,7 @@
 //! folder in the OCI image layout or by the image itself (`inline`). What travels is an OCI
 //! image manifest with one layer per entry, its key in an annotation.
 
+use super::cloud;
 use crate::{registry, sha256};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -237,8 +238,38 @@ pub fn layout_blobs(folder: &Path) -> Result<(String, Blobs), String> {
     Ok((descriptor.to_string(), blobs))
 }
 
+/// The object stores: the manifest under its name, the blobs by their digest.
+fn import_store(store: &dyn cloud::Store) -> Result<usize, String> {
+    let name = store.manifest();
+    let manifest = store.get(&name)?.ok_or(format!("no cache at {name}"))?;
+    let manifest = serde_json::from_slice(&manifest).map_err(|e| format!("cache: {e}"))?;
+    keep(&manifest, &mut |d| {
+        store
+            .get(&object(d))?
+            .ok_or_else(|| format!("cache: blob {d} is gone"))
+    })
+}
+
+fn export_store(store: &dyn cloud::Store, entries: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let (manifest, blobs) = pack(entries)?;
+    for (digest, data) in &blobs {
+        let at = object(digest);
+        if !store.has(&at)? {
+            store.put(&at, data)?;
+        }
+    }
+    store.put(&store.manifest(), &manifest)
+}
+
+fn object(digest: &str) -> String {
+    format!("blobs/{}", digest.trim_start_matches("sha256:"))
+}
+
 /// Brings the entries of `spec` into the local cache. Returns how many it names.
 pub fn import(spec: &Spec) -> Result<usize, String> {
+    if let Some(store) = cloud::open(spec) {
+        return import_store(store?.as_ref());
+    }
     match spec.kind.as_str() {
         "registry" => {
             let mut remote = registry::Repository::open(spec.reference()?, "pull")?;
@@ -274,6 +305,9 @@ pub fn import(spec: &Spec) -> Result<usize, String> {
 
 /// Sends these entries (key and layer) where `spec` says.
 pub fn export(spec: &Spec, entries: &[(String, Vec<u8>)]) -> Result<(), String> {
+    if let Some(store) = cloud::open(spec) {
+        return export_store(store?.as_ref(), entries);
+    }
     match spec.kind.as_str() {
         "registry" => {
             let (manifest, blobs) = pack(entries)?;

@@ -47,7 +47,7 @@ Contextos: uma pasta, um arquivo tar, `-` (um tar na stdin), um tarball http(s) 
 | `--iidfile` | Grava o ID da imagem em um arquivo |
 | `--no-cache`, `--no-cache-filter estágio` | Executam de novo todos os `RUN`, ou os dos estágios citados |
 | `--check`, `--call=check\|outline\|targets` | As verificações de build do BuildKit (mesmos nomes de regra e `# check=skip=...;error=true`), os argumentos, segredos e agentes do alvo, ou os estágios, sem construir; um build lista os avisos no fim |
-| `--cache-from`, `--cache-to` | `type=registry` (`ref=`), `type=local` (`src=`, `dest=`, um OCI image layout), `type=inline` (também `--build-arg BUILDKIT_INLINE_CACHE=1`); `mode=max`, `tag=`, `ignore-error=true` |
+| `--cache-from`, `--cache-to` | `type=registry` (`ref=`), `type=local` (`src=`, `dest=`, um OCI image layout), `type=s3` (`bucket=`, `region=`, `endpoint_url=`), `type=azblob` (`account_url=`, `secret_access_key=`), `type=gha` (dentro do GitHub Actions), `type=inline` (também `--build-arg BUILDKIT_INLINE_CACHE=1`); `mode=max`, `tag=`, `ignore-error=true` |
 | `--provenance`, `--sbom`, `--attest` | Atestados no índice da imagem, como o BuildKit faz: proveniência SLSA (`mode=min` por padrão em imagem guardada ou enviada, `mode=max`, `version=v0.2`) e o SBOM de uma imagem de scanner (`docker/buildkit-syft-scanner`, ou `generator=`); uma saída `local` recebe `provenance.json` e `sbom.spdx.json` |
 | `--network`, `--add-host`, `--shm-size`, `--ulimit` | Valem para cada `RUN`; `RUN --network=none` também |
 | `--pull`, `-q`, `--push`, `--progress` | Como no Docker |

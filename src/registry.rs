@@ -156,6 +156,16 @@ fn send(method: &str, url: &str, extras: &[String], payload: &[u8]) -> Result<Re
 }
 
 /// Body of a GET on any URL (`import` from a URL, `ADD`).
+/// One request with its headers, for the stores of the build cache: status and body.
+pub fn http(
+    method: &str,
+    url: &str,
+    headers: &[String],
+    body: &[u8],
+) -> Result<(u32, Vec<u8>), String> {
+    send(method, url, headers, body).map(|r| (r.status, r.body))
+}
+
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     let r = get(url, &[])?;
     if r.status != 200 {

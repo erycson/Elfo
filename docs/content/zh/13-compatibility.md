@@ -28,4 +28,4 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 
 - 内存限制由 loader 而不是内核执行：它每 1 到 50 ms 检查一次，接近限制时更频繁，因此用量可能短暂超出。
 - 容器的 IPv6 地址（`--ip6`、`ipv6_address`）会显示，但不做路由。
-- 缓存可经 registry、文件夹或镜像传递，但不支持 `gha`、`s3` 和 `azblob` 后端，且不与 BuildKit 共享：缓存键是 Elfo 自己的。
+- 构建缓存不与 BuildKit 共享：缓存键是 Elfo 自己的。

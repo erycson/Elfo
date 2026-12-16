@@ -47,7 +47,7 @@ Contexts: a folder, a tar file, `-` (a tar on stdin), an http(s) tarball, or a g
 | `--iidfile` | Write the image ID to a file |
 | `--no-cache`, `--no-cache-filter stage` | Run every `RUN` again, or those of the named stages |
 | `--check`, `--call=check\|outline\|targets` | The build checks of BuildKit (same rule names and `# check=skip=...;error=true`), the arguments, secrets and agents of the target, or the stages, without building; a build lists the warnings at its end |
-| `--cache-from`, `--cache-to` | `type=registry` (`ref=`), `type=local` (`src=`, `dest=`, an OCI image layout), `type=inline` (also `--build-arg BUILDKIT_INLINE_CACHE=1`); `mode=max`, `tag=`, `ignore-error=true` |
+| `--cache-from`, `--cache-to` | `type=registry` (`ref=`), `type=local` (`src=`, `dest=`, an OCI image layout), `type=s3` (`bucket=`, `region=`, `endpoint_url=`), `type=azblob` (`account_url=`, `secret_access_key=`), `type=gha` (inside GitHub Actions), `type=inline` (also `--build-arg BUILDKIT_INLINE_CACHE=1`); `mode=max`, `tag=`, `ignore-error=true` |
 | `--provenance`, `--sbom`, `--attest` | Attestations in the image index, as BuildKit makes them: SLSA provenance (`mode=min` by default for an image kept or pushed, `mode=max`, `version=v0.2`) and the SBOM of a scanner image (`docker/buildkit-syft-scanner`, or `generator=`); a `local` output gets `provenance.json` and `sbom.spdx.json` |
 | `--network`, `--add-host`, `--shm-size`, `--ulimit` | Apply to each `RUN`; `RUN --network=none` too |
 | `--pull`, `-q`, `--push`, `--progress` | As in Docker |
