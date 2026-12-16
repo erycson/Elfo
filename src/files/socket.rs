@@ -6,6 +6,7 @@
 //! name is a socket node at its root; the host address comes from that node's identity.
 
 mod beside;
+pub mod icmp;
 pub mod sctp;
 pub mod table;
 
@@ -431,6 +432,7 @@ pub struct Socket {
     /// SEQPACKET: message already taken from the host by a MSG_PEEK.
     retained: Mutex<Option<Vec<u8>>>,
     sctp: sctp::State,
+    icmp: icmp::State,
     pub ino: u64,
     /// The handle that keeps its entry in the tables of the namespace (see `table`), 0 without
     /// one, and the interface its connection goes through (0 = not connected).
@@ -873,6 +875,7 @@ impl Socket {
         } else {
             e.protocol = match (self.protocol, self.kind) {
                 (sctp::IPPROTO_SCTP, _) => sctp::IPPROTO_SCTP,
+                (icmp::IPPROTO_ICMP | icmp::IPPROTO_ICMPV6, _) => self.protocol,
                 (_, SOCK_DGRAM) => 17,
                 _ => 6,
             };
@@ -1012,6 +1015,7 @@ impl Socket {
             stored: Mutex::new(BTreeMap::new()),
             retained: Mutex::new(None),
             sctp: sctp::State::default(),
+            icmp: icmp::State::default(),
             ino: new_ino(),
             held: AtomicUsize::new(0),
             interface: AtomicU32::new(0),
@@ -1142,6 +1146,9 @@ impl Socket {
             }
             let s = raw(i32::from(ws::AF_INET), ws::SOCK_DGRAM)?;
             return Ok(Self::from(s, domain, kind, protocol));
+        }
+        if icmp::is_icmp(domain, kind, protocol) {
+            return Self::icmp_socket(domain, kind, protocol);
         }
         match (domain, kind, protocol) {
             (AF_UNIX, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET, 0) => {}
@@ -1543,6 +1550,9 @@ impl Socket {
     }
 
     fn bind_unlisted(&self, end: &[u8]) -> Result<(), i64> {
+        if self.is_icmp() {
+            return self.icmp_bind(end);
+        }
         if let Some(listener) = self.sctp_listener() {
             return listener.bind(end);
         }
@@ -1969,6 +1979,9 @@ impl Socket {
     }
 
     fn connect_unlisted(&self, end: &[u8]) -> Result<(), i64> {
+        if self.is_icmp() {
+            return self.icmp_connect(end);
+        }
         if let Some(done) = self.sctp_connect(end) {
             return done;
         }
@@ -2399,6 +2412,9 @@ impl Socket {
             });
             return Ok(data.len());
         }
+        if self.is_icmp() {
+            return self.icmp_send(data, destination);
+        }
         if self.protocol == sctp::IPPROTO_SCTP {
             let _space = self.port_space();
             return self.sctp_send(data, flags, destination);
@@ -2558,6 +2574,9 @@ impl Socket {
         } else {
             0
         };
+        if self.is_icmp() {
+            return self.icmp_recv(buf, flags);
+        }
         if self.protocol == sctp::IPPROTO_SCTP {
             return self.sctp_recv(buf, flags, peek != 0);
         }
@@ -2667,6 +2686,9 @@ impl Socket {
         if let Some(listener) = self.sctp_listener() {
             return listener.name();
         }
+        if self.is_icmp() {
+            return Ok(self.icmp_name());
+        }
         if self.domain == AF_NETLINK {
             return Ok(netlink::address(self.pid_nl.load(Ordering::Relaxed)));
         }
@@ -2704,7 +2726,7 @@ impl Socket {
     }
 
     pub fn name_pair(&self) -> Result<Address, i64> {
-        if self.connected_to_dns() {
+        if self.connected_to_dns() || self.is_icmp() && !lock(&self.pair).is_empty() {
             return Ok(lock(&self.pair).clone());
         }
         let h = self.name_pair_host()?;
@@ -2718,6 +2740,31 @@ impl Socket {
             }
         }
         Ok(from_host(h, self.kind == SOCK_DGRAM))
+    }
+
+    pub fn is_icmp(&self) -> bool {
+        matches!(self.protocol, icmp::IPPROTO_ICMP | icmp::IPPROTO_ICMPV6)
+            && matches!(self.domain, AF_INET | AF_INET6)
+    }
+
+    /// The cmsg with the time to live of the datagram just read, if asked for: level, type
+    /// and value.
+    pub fn ttl_cmsg(&self) -> Option<(u32, u32, u32)> {
+        let ttl = self.is_icmp().then(icmp::received_ttl).flatten()?;
+        let stored = lock(&self.stored);
+        let on = |key| stored.get(&key).is_some_and(|v| v.iter().any(|&b| b != 0));
+        if self.domain == AF_INET6 {
+            // IPV6_RECVHOPLIMIT asks, IPV6_HOPLIMIT answers; the older option of RFC 2292
+            // answers with its own number.
+            if on((41, 51)) {
+                Some((41, 52, u32::from(ttl)))
+            } else {
+                on((41, 8)).then_some((41, 8, u32::from(ttl)))
+            }
+        } else {
+            // IP_RECVTTL asks, IP_TTL answers.
+            on((0, 12)).then_some((0, 2, u32::from(ttl)))
+        }
     }
 
     /// `SO_PASSCRED` on.
@@ -2771,6 +2818,11 @@ impl Socket {
         }
         if self.protocol == sctp::IPPROTO_SCTP && level == sctp::IPPROTO_SCTP {
             return self.sctp_setsockopt(name, value);
+        }
+        // Filters, time to live and the like: what an ICMP socket is told stays in the loader.
+        if self.is_icmp() && !matches!((level, name), (1, 20 | 21)) {
+            lock(&self.stored).insert((level, name), value.to_vec());
+            return Ok(());
         }
         let whole = || {
             value
@@ -2861,6 +2913,13 @@ impl Socket {
                 return Ok(v);
             }
             _ => {}
+        }
+        if let Some(v) = self
+            .is_icmp()
+            .then(|| lock(&self.stored).get(&(level, name)).cloned())
+            .flatten()
+        {
+            return Ok(v);
         }
         if so_stored(level, name) {
             return Ok(lock(&self.stored)

@@ -47,6 +47,7 @@ guest 到真实端口的映射表保存在容器各进程共享的内存中。�
 - `/proc/net/tcp`、`tcp6`、`udp`、`udp6`、`unix` 和 `sock_diag` 列出网络命名空间中的套接字，因此 `netstat` 和 `ss` 可用。
 - 宿主机通过发布的端口访问容器，容器看到的调用方是网关。
 - 容器访问本机程序的方式与 Linux 宿主机上相同：通过其网关和本机自身的地址（仅限在所有地址上监听、而非只监听回环的程序）；使用 `network_mode: host` 时还可通过回环。`--add-host host.docker.internal:host-gateway`（或 `extra_hosts`）为默认 bridge 的网关命名。为此使用的套接字由加载器在 AppContainer 之外创建；不会改动 Windows 防火墙及其设置。
+- `ping` 和 `ping6` 可用，支持数据报 ICMP 套接字和原始套接字（需要 `NET_RAW`，可用 `--cap-drop` 去除）。容器和网关由加载器应答；其他目标通过 Windows 的 ICMP 函数询问，无需管理员权限。应答中的生存时间来自 Windows（IPv6 下 Windows 不提供，记为 64），原始套接字只发送回显请求。
 
 到某个容器地址的连接会被路由到它实际监听的宿主机端口。映射保存在名为 `Local\elfo-net-<hash>` 的共享内存段中。无人监听的端口会拒绝连接，子网中未使用的地址不可达（`EHOSTUNREACH`），没有共同网络的容器互相访问不到。
 

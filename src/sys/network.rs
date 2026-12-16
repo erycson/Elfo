@@ -408,6 +408,21 @@ fn write_control(s: &Socket, control: u64, len: u64, flags: u64) -> (u64, u64) {
             mark = u64::from(MSG_CTRUNC);
         }
     }
+    if let Some((level, kind, ttl)) = s.ttl_cmsg() {
+        if space >= used + 24 {
+            // SAFETY: fits in `len`, checked above.
+            unsafe {
+                let p = control + used;
+                mem::write(p, 8, 20);
+                mem::write(p + 8, 4, u64::from(level));
+                mem::write(p + 12, 4, u64::from(kind));
+                mem::write(p + 16, 4, u64::from(ttl));
+            }
+            used += 24;
+        } else {
+            mark = u64::from(MSG_CTRUNC);
+        }
+    }
     let fit = space.saturating_sub(used).saturating_sub(16) / 4;
     let (fds, cut) = files::install_received(fit as usize, flags & MSG_CMSG_CLOEXEC != 0);
     if !fds.is_empty() {

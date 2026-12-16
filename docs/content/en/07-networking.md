@@ -47,6 +47,7 @@ Every container is on at least one network and takes an address from its subnet,
 - `/proc/net/tcp`, `tcp6`, `udp`, `udp6`, `unix` and `sock_diag` list the sockets of the network namespace, so `netstat` and `ss` work.
 - The host reaches a container through its published ports, and the container sees the gateway as the caller.
 - A container reaches the programs of the machine as on a Linux host: through its gateway and the machine's own addresses (those that listen on every address, not only on the loopback), and, with `network_mode: host`, on the loopback. `--add-host host.docker.internal:host-gateway` (or `extra_hosts`) names the default bridge's gateway. The sockets for this are made by the loader outside the AppContainer; Windows Firewall and its settings are not touched.
+- `ping` and `ping6` work, with datagram ICMP sockets and with raw ones (`NET_RAW`, dropped with `--cap-drop`). Containers and gateways are answered by the loader; other destinations are asked through Windows' ICMP functions, which need no administrator. An answer carries Windows' time to live (not reported over IPv6, where 64 stands), and a raw socket sends echo requests only.
 
 A connection to a container's address is routed to the real host port that it listens on. The mapping lives in a shared section named `Local\elfo-net-<hash>`. A port with nobody listening is refused, an unused address of the subnet is unreachable (`EHOSTUNREACH`), and containers that share no network do not reach each other.
 

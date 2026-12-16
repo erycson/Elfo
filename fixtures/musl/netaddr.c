@@ -264,6 +264,53 @@ static int dns_over_tcp(const char *name) {
     return 0;
 }
 
+/* An unprivileged ping: a datagram ICMP socket, the hop limit asked for in a cmsg. */
+static int ping(const char *name) {
+    struct addrinfo hints = {0}, *r;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(name, NULL, &hints, &r)) die("resolve");
+    int six = r->ai_family == AF_INET6, on = 1;
+    int s = socket(r->ai_family, SOCK_DGRAM, six ? IPPROTO_ICMPV6 : IPPROTO_ICMP);
+    if (s < 0) die("socket");
+    if (six)
+        setsockopt(s, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &on, sizeof on);
+    else
+        setsockopt(s, IPPROTO_IP, IP_RECVTTL, &on, sizeof on);
+    unsigned char m[16] = {six ? 128 : 8, 0, 0, 0, 0, 0, 0, 7, 'e', 'l', 'f', 'o'};
+    if (sendto(s, m, sizeof m, 0, r->ai_addr, r->ai_addrlen) != sizeof m) die("sendto");
+    struct pollfd p = {s, POLLIN, 0};
+    if (poll(&p, 1, 3000) != 1) {
+        puts("no answer");
+        return 1;
+    }
+    unsigned char got[64];
+    char control[64], text_of[INET6_ADDRSTRLEN + 8];
+    struct sockaddr_storage from;
+    struct iovec iov = {got, sizeof got};
+    struct msghdr h = {0};
+    h.msg_name = &from;
+    h.msg_namelen = sizeof from;
+    h.msg_iov = &iov;
+    h.msg_iovlen = 1;
+    h.msg_control = control;
+    h.msg_controllen = sizeof control;
+    ssize_t n = recvmsg(s, &h, 0);
+    if (n < 0) die("recvmsg");
+    int ttl = -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c))
+        if ((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL) ||
+            (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT))
+            memcpy(&ttl, CMSG_DATA(c), sizeof ttl);
+    struct sockaddr_storage me;
+    socklen_t length = sizeof me;
+    getsockname(s, (struct sockaddr *)&me, &length);
+    /* The kernel writes the socket's identifier, its port, into the request. */
+    int same = !memcmp(got + 4, &((struct sockaddr_in *)&me)->sin_port, 2);
+    printf("%zd bytes from %s type %d seq %d ident %s hops %s data %.4s\n", n, text(&from, text_of),
+           got[0], got[7], same ? "own" : "other", ttl > 0 ? "yes" : "no", got + 8);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 4 && !strcmp(argv[1], "server")) return server(atoi(argv[2]), atoi(argv[3]));
@@ -273,5 +320,6 @@ int main(int argc, char **argv) {
     if (argc >= 4 && !strcmp(argv[1], "host")) return machine(argv[2], argv[3]);
     if (argc >= 2 && !strcmp(argv[1], "tables")) return tables();
     if (argc >= 3 && !strcmp(argv[1], "dnstcp")) return dns_over_tcp(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "ping")) return ping(argv[2]);
     return 2;
 }

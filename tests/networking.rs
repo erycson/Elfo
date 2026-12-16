@@ -400,3 +400,78 @@ fn links_on_the_default_bridge_are_lines_of_hosts() {
         "{line}"
     );
 }
+
+#[test]
+fn ping_reaches_containers_the_gateway_and_beyond() {
+    let home = folder("home-ping");
+    if !image(&home, "ping") {
+        return;
+    }
+    ok(
+        &home,
+        &["network", "create", "--subnet", "10.8.0.0/24", "pn"],
+    );
+    let _cleanup = Cleanup(&home, &["pinged"]);
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "pinged",
+            "--network",
+            "pn",
+            "na",
+            "sleep",
+            "60",
+        ],
+    );
+    let run = |script: &str| {
+        ok(
+            &home,
+            &["run", "--rm", "--network", "pn", "na", "sh", "-c", script],
+        )
+    };
+    // Raw sockets (busybox).
+    let out = run("ping -c1 -W3 pinged; ping -c1 -W3 10.8.0.1; ping -c1 -W1 10.8.0.99; true");
+    assert!(
+        out.contains("64 bytes from 10.8.0.2: seq=0 ttl=64"),
+        "{out}"
+    );
+    assert!(out.contains("64 bytes from 10.8.0.1: seq=0"), "{out}");
+    assert!(!out.contains("from 10.8.0.99"), "{out}");
+    // Datagram sockets, as the unprivileged ping of iputils.
+    assert_eq!(
+        run("netaddr ping pinged"),
+        "16 bytes from 10.8.0.2 type 0 seq 7 ident own hops yes data elfo\n"
+    );
+    // An address of the machine is asked through Windows, outside the AppContainer.
+    let machine = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("192.0.2.1:9").and_then(|()| s.local_addr()));
+    if let Ok(machine) = machine {
+        let address = machine.ip().to_string();
+        let out = run(&format!("netaddr ping {address}"));
+        assert!(
+            out.starts_with(&format!("16 bytes from {address} type 0")),
+            "{out}"
+        );
+    }
+    let none = elfo(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "na",
+            "ping",
+            "-c1",
+            "8.8.8.8",
+        ],
+    );
+    assert!(
+        describe(&none).contains("Network unreachable"),
+        "{}",
+        describe(&none)
+    );
+}

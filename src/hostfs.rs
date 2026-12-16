@@ -62,6 +62,7 @@ const OP_SCANNED: u8 = 16;
 const OP_CONTROL: u8 = 17;
 const OP_AUDIO: u8 = 18;
 const OP_INPUT: u8 = 19;
+const OP_ECHO: u8 = 25;
 
 /// The file system controls the broker does for a guest, which a less privileged AppContainer
 /// is refused: reading and writing a link, marking a file sparse and freeing a range of it.
@@ -162,6 +163,10 @@ fn call(m: &Msg) -> io::Result<Vec<u8>> {
     let c = g
         .as_mut()
         .ok_or_else(|| io::Error::from_raw_os_error(ERROR_ACCESS))?;
+    call_on(c, m)
+}
+
+fn call_on(c: &mut Channel, m: &Msg) -> io::Result<Vec<u8>> {
     let r = (|| {
         frame_write(&mut c.req, &m.0)?;
         frame_le(&mut c.rep)
@@ -247,6 +252,31 @@ pub fn socket_to_machine(to: &[u8], udp: bool) -> io::Result<usize> {
     }
     let r = call(&m)?;
     Ok(Reader::new(&r).u64() as usize)
+}
+
+/// An echo request sent by the broker, since an AppContainer may not use Windows' ICMP
+/// functions (see [`crate::files::socket::icmp`]). It waits for the answer on a channel of its
+/// own, so that nothing else waits behind it.
+pub fn echo(request: &[u8]) -> io::Result<Vec<u8>> {
+    let (req, rep) = child_channel().ok_or_else(|| io::Error::from_raw_os_error(ERROR_ACCESS))?;
+    // SAFETY: handles the broker made in this process for this call alone.
+    let mut c = unsafe {
+        SetHandleInformation(req as HANDLE, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(rep as HANDLE, HANDLE_FLAG_INHERIT, 0);
+        Channel {
+            req: File::from_raw_handle(req as _),
+            rep: File::from_raw_handle(rep as _),
+        }
+    };
+    // A channel first says whose it is.
+    let mut hello = Msg::new(OP_OI);
+    hello.u32(std::process::id());
+    call_on(&mut c, &hello)?;
+    let mut m = Msg::new(OP_ECHO);
+    for &b in request {
+        m.u8(b);
+    }
+    call_on(&mut c, &m)
 }
 
 /// Says that the code at `at` of the image had to be disassembled, for the loader outside to keep
@@ -1497,6 +1527,13 @@ impl Broker {
                 // SAFETY: the guest has its own handle now; this one is ours to close.
                 unsafe { windows_sys::Win32::Networking::WinSock::closesocket(s) };
                 r.u64(h? as usize as u64);
+            }
+            OP_ECHO => {
+                if self.network.get() == Some(&crate::compose::Network::None) {
+                    return Err(denied());
+                }
+                let request = q.get(1..).unwrap_or_default();
+                return Ok(crate::files::socket::icmp::echo_here(request));
             }
             OP_CONTROL => {
                 let (handle, code, room) = (l.u64(), l.u32(), l.u32() as usize);

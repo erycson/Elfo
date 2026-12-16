@@ -47,6 +47,7 @@ Todo contêiner está em pelo menos uma rede e recebe um endereço da sub-rede d
 - `/proc/net/tcp`, `tcp6`, `udp`, `udp6`, `unix` e `sock_diag` listam os sockets do namespace de rede, então `netstat` e `ss` funcionam.
 - O host alcança o contêiner pelas portas publicadas, e o contêiner vê o gateway como quem chamou.
 - Um contêiner alcança os programas da máquina como em um host Linux: pelo gateway e pelos endereços da própria máquina (os que escutam em todos os endereços, não só no loopback) e, com `network_mode: host`, pelo loopback. `--add-host host.docker.internal:host-gateway` (ou `extra_hosts`) dá nome ao gateway da bridge padrão. Os sockets para isso são criados pelo loader fora do AppContainer; o Firewall do Windows e suas configurações não são alterados.
+- `ping` e `ping6` funcionam, com sockets ICMP de datagrama e raw (`NET_RAW`, retirada com `--cap-drop`). Contêineres e gateways são respondidos pelo loader; os outros destinos são consultados pelas funções de ICMP do Windows, que não exigem administrador. A resposta traz o tempo de vida informado pelo Windows (não informado no IPv6, onde fica 64), e um socket raw só envia pedidos de eco.
 
 Uma conexão para o endereço de um contêiner é levada à porta real do host em que ele escuta. O mapa fica numa seção compartilhada chamada `Local\elfo-net-<hash>`. Uma porta sem ninguém escutando é recusada, um endereço sem uso da sub-rede é inalcançável (`EHOSTUNREACH`) e contêineres sem rede em comum não se alcançam.
 
