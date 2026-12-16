@@ -80,6 +80,9 @@ static uint32_t data_manager, data_device, data_source, data_offer;
 static int dropping;
 // The mouse held as a game holds it.
 static int locking;
+// Shown through a viewport, and the screen asked about.
+static int viewing;
+static uint32_t output, viewporter, viewport, outputs, xdg_output;
 static uint32_t relative_manager, constraints, relative, lock;
 // What is dragged from the window to itself.
 static const char *drag_text;
@@ -343,6 +346,7 @@ int main(int argc, char **argv) {
     drag_text = argc > 3 && !strcmp(argv[2], "drag") ? argv[3] : NULL;
     dropping = argc > 2 && !strcmp(argv[2], "drop");
     locking = argc > 2 && !strcmp(argv[2], "lock");
+    viewing = argc > 2 && !strcmp(argv[2], "view");
     if (dropping) paste_type = argc > 3 ? argv[3] : "text/uri-list";
     const char *dir = getenv("XDG_RUNTIME_DIR"), *name = getenv("WAYLAND_DISPLAY");
     if (!dir || !name) {
@@ -411,6 +415,12 @@ int main(int argc, char **argv) {
                     relative_manager = bind_global(registry, msg[2], interface, 1);
                 else if (!strcmp(interface, "zwp_pointer_constraints_v1"))
                     constraints = bind_global(registry, msg[2], interface, 1);
+                else if (!strcmp(interface, "wl_output"))
+                    output = bind_global(registry, msg[2], interface, 2);
+                else if (!strcmp(interface, "wp_viewporter"))
+                    viewporter = bind_global(registry, msg[2], interface, 1);
+                else if (!strcmp(interface, "zxdg_output_manager_v1"))
+                    outputs = bind_global(registry, msg[2], interface, 2);
             } else if (object == done && op == 0 && !ready) {
                 ready = 1;
                 if (!compositor || !shm || !wm_base || !seat) die("globals");
@@ -437,6 +447,18 @@ int main(int argc, char **argv) {
                 memcpy(title + 1, "Elfo: Linux window", 19);
                 request(toplevel, 2, title, 6, -1);
                 REQ(surface, 6);
+                if (viewing) {
+                    if (!viewporter || !outputs || !output) die("globals");
+                    viewport = next_id++;
+                    xdg_output = next_id++;
+                    REQ(viewporter, 1, viewport, surface);
+                    // set_destination, or with "bad" a part that is not in the buffer.
+                    if (argc > 3)
+                        REQ(viewport, 1, 0, 0, 9999 * 256, 9999 * 256);
+                    else
+                        REQ(viewport, 2, 320, 200);
+                    REQ(outputs, 1, xdg_output, output);
+                }
                 if (locking) {
                     if (!relative_manager || !constraints) die("globals");
                     relative = next_id++;
@@ -447,6 +469,10 @@ int main(int argc, char **argv) {
                 }
             } else {
                 if (locking && object == lock && op == 0) puts("locked");
+                if (viewing && object == xdg_output && op == 1)
+                    printf("logical %d\n", msg[2] > 0 && msg[3] > 0);
+                if (viewing && object == xdg_output && op == 3)
+                    printf("output %s\n", (const char *)(msg + 3));
                 if (locking && object == relative && op == 0) {
                     // After the time: the movement in 24.8 fixed point.
                     printf("relative %d %d\n", (int32_t)msg[4] / 256, (int32_t)msg[5] / 256);

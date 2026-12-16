@@ -108,7 +108,7 @@ elfo run --gui my-image my-program
 - 合成器运行在沙箱内；只有绘制好的像素通过共享内存到达拥有窗口的进程。需要沙箱（`ELFO_SANDBOX=0` 时没有窗口）。
 - 协议：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_seat`（指针和键盘）、`wl_output`、`wl_data_device_manager`（剪贴板）、`xdg_wm_base`、`xdg-decoration`。
 - X11：核心协议（窗口、绘图、pixmap、事件、selection）、XKEYBOARD、XInput2（支持平滑滚动）、MIT-SHM、RENDER 和 BIG-REQUESTS 扩展，以及窗口管理器的职责，因此不需要另外的窗口管理器（镜像也可以运行自己的窗口管理器，见下文）。X 核心字体用 Windows 的 Consolas 绘制。X 程序同样可以使用 Windows 剪贴板。
-- 游戏可以捕获鼠标：锁定或限制指针并读取相对移动（Wayland 的 `zwp_pointer_constraints_v1` 和 `zwp_relative_pointer_manager_v1`；X11 的 grab 和 XInput 2 原始移动）。切换到其他窗口（Alt+Tab）时 Windows 会释放鼠标。
+- 游戏可以捕获鼠标：锁定或限制指针并读取相对移动（Wayland 的 `zwp_pointer_constraints_v1` 和 `zwp_relative_pointer_manager_v1`；X11 的 grab 和 XInput 2 原始移动）。切换到其他窗口（Alt+Tab）时 Windows 会释放鼠标。也支持以较低分辨率全屏显示（`wp_viewporter`、`xdg_output`）。
 - OpenGL（最高 4.5）在 Wayland、X11（GLX）和 EGL 上可用：Mesa 在容器内用处理器绘制（Alpine 安装 `mesa-dri-gallium`，Debian 安装 `libgl1-mesa-dri`）。
 - 不支持：GPU 渲染（绘制由软件在共享内存中完成）。
 - 已用 Alpine 的 `foot` 终端、`xterm`、`xclock`、`xeyes` 和 Elfo 自带的测试程序（`fixtures/musl/wayland.c` 和 `x11.c`）测试，并用 GTK 3、GTK 4、Qt 5（`keepassxc`，经 X11）和 Qt 6（`qterminal`）程序在 Wayland 和 X11 下测试。借助 SHAPE 扩展，非矩形窗口在 Windows 上保持其形状（`xeyes` 只显示眼睛），窗口不接收指针的地方，点击会落到它下面的内容上。

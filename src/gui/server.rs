@@ -4,6 +4,7 @@
 
 use super::drag::{self, Dropped};
 mod dnd;
+mod scale;
 use super::wire::{Args, Event};
 use super::x11::{self, X11};
 use super::*;
@@ -45,7 +46,7 @@ const FRAME: Duration = Duration::from_micros(16_600);
 /// A client that does not read its events is dropped past this.
 const MAX_QUEUED: usize = 4 << 20;
 
-const GLOBALS: [(&str, u32); 10] = [
+const GLOBALS: [(&str, u32); 12] = [
     ("wl_compositor", 4),
     ("wl_shm", 1),
     ("wl_seat", 5),
@@ -56,6 +57,8 @@ const GLOBALS: [(&str, u32); 10] = [
     ("zxdg_decoration_manager_v1", 1),
     ("zwp_relative_pointer_manager_v1", 1),
     ("zwp_pointer_constraints_v1", 1),
+    ("wp_viewporter", 1),
+    ("zxdg_output_manager_v1", 2),
 ];
 
 /// Creates the socket and forks the compositor. The caller is the guest's first process.
@@ -232,6 +235,9 @@ struct Surface {
     configured: (u32, u32),
     state: u32,
     focused: bool,
+    /// Its viewport: the part of the buffer shown, and at what size.
+    source: Option<scale::Source>,
+    destination: Option<(u32, u32)>,
 }
 
 impl Surface {
@@ -254,6 +260,8 @@ impl Surface {
             configured: (0, 0),
             state: 0,
             focused: false,
+            source: None,
+            destination: None,
         }
     }
 }
@@ -335,6 +343,12 @@ enum Object {
         surface: u32,
         still: bool,
     },
+    Viewporter,
+    /// The part and the size a surface is shown at.
+    Viewport(u32),
+    /// The version the client asked for.
+    OutputManager(u32),
+    XdgOutput,
 }
 
 /// What a `wl_data_offer` gives.
@@ -1334,6 +1348,54 @@ impl Server {
                     c.delete(id);
                 }
             }
+            Object::Viewporter => match op {
+                0 => c.delete(id),
+                _ => {
+                    let (new, surface) = (a.u32(), a.u32());
+                    c.objects.insert(new, Object::Viewport(surface));
+                }
+            },
+            &mut Object::Viewport(surface) => {
+                let values = match op {
+                    0 => {
+                        c.delete(id);
+                        None
+                    }
+                    1 => Some([a.i32(), a.i32(), a.i32(), a.i32()]),
+                    _ => Some([a.i32(), a.i32(), 0, 0]),
+                };
+                let Some(s) = c.surface(surface) else {
+                    return;
+                };
+                match (op, values) {
+                    // set_source: all -1 takes it away.
+                    (1, Some(v)) => s.source = (v != [-256; 4]).then_some(v),
+                    // set_destination: -1 by -1 takes it away.
+                    (2, Some([w, h, ..])) => {
+                        let set = w > 0 && h > 0;
+                        s.destination = set.then_some((w.min(16384) as u32, h.min(16384) as u32));
+                    }
+                    _ => (s.source, s.destination) = (None, None),
+                }
+            }
+            &mut Object::OutputManager(version) => match op {
+                0 => c.delete(id),
+                _ => {
+                    let new = a.u32();
+                    c.objects.insert(new, Object::XdgOutput);
+                    drop(c.event(new, 0).i32(0).i32(0));
+                    drop(c.event(new, 1).u32(self.screen.0).u32(self.screen.1));
+                    if version >= 2 {
+                        drop(c.event(new, 3).string("elfo-0"));
+                    }
+                    drop(c.event(new, 2));
+                }
+            },
+            Object::XdgOutput => {
+                if op == 0 {
+                    c.delete(id);
+                }
+            }
             Object::Decoration => match op {
                 0 => c.delete(id),
                 // Whatever the client prefers, the frame stays Windows'.
@@ -1389,6 +1451,8 @@ impl Server {
             "zxdg_decoration_manager_v1" => Object::DecorationManager,
             "zwp_relative_pointer_manager_v1" => Object::RelativeManager,
             "zwp_pointer_constraints_v1" => Object::Constraints,
+            "wp_viewporter" => Object::Viewporter,
+            "zxdg_output_manager_v1" => Object::OutputManager(version),
             _ => {
                 c.protocol_error(new, 0, "no such global");
                 return;
@@ -1820,9 +1884,23 @@ impl Server {
                     }
                     return;
                 }
-                let resized = s.size != (b.width, b.height);
-                s.size = (b.width, b.height);
-                if composed || id != root {
+                // The size shown: that of the viewport, else of its part, else of the buffer.
+                let part = s.source.map(|p| ((p[2] / 256) as u32, (p[3] / 256) as u32));
+                let size = s.destination.or(part).unwrap_or((b.width, b.height));
+                let viewed = s.source.is_some() || size != (b.width, b.height);
+                let resized = s.size != size;
+                s.size = size;
+                if viewed {
+                    let mut pixels = Vec::new();
+                    copy_pixels(&b, &mut pixels);
+                    let of = (b.width, b.height);
+                    let Some(shown) = scale::viewed(&pixels, of, s.source, size) else {
+                        c.protocol_error(id, 2, "viewport outside the buffer");
+                        return;
+                    };
+                    s.copy = shown;
+                    self.present(i, root, None);
+                } else if composed || id != root {
                     copy_pixels(&b, &mut s.copy);
                     self.present(i, root, None);
                 } else {
@@ -1987,6 +2065,10 @@ impl Server {
         }
         self.screen = size;
         for c in self.clients.iter_mut().flatten() {
+            for output in c.of_kind(|o| matches!(o, Object::XdgOutput)) {
+                drop(c.event(output, 1).u32(size.0).u32(size.1));
+                drop(c.event(output, 2));
+            }
             for output in c.of_kind(|o| matches!(o, Object::Output(_))) {
                 drop(
                     c.event(output, 1)
