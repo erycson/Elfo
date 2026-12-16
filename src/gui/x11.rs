@@ -974,6 +974,12 @@ impl X11 {
         if self.dirty.is_empty() || self.presented.elapsed() < FRAME {
             return;
         }
+        self.present_now();
+    }
+
+    /// Shows what changed without waiting for the next frame: what the host is asked next needs
+    /// the windows to be there.
+    fn present_now(&mut self) {
         self.presented = Instant::now();
         for (window, area) in std::mem::take(&mut self.dirty) {
             self.present_window(window, area);

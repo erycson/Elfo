@@ -210,6 +210,8 @@ impl X11 {
         // A drag of a program begins: the window under the pointer is reported while it lasts.
         if self.atom_name(selection) == Some("XdndSelection") && self.dnd.drag.is_none() {
             self.dnd.source = true;
+            // The window it drags from may still wait for its first frame.
+            self.present_now();
             server::request(crate::gui::DRAG, &[1], &[]);
         }
         if self.atom_name(selection) == Some("CLIPBOARD") {
