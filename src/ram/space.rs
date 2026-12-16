@@ -1,7 +1,7 @@
 //! The temp FS namespace: guest path -> file, in order, in the common memory.
 
+use super::RamNode;
 use super::common::{self, Vector};
-use super::{Node, RamNode};
 use crate::files::{S_IFDIR, S_IFLNK, S_IFMT};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -67,7 +67,7 @@ impl RamEntry {
 fn input(no: u64) -> RamEntry {
     let n = RamNode::open(no);
     // SAFETY: named node, hence alive.
-    let mode = unsafe { (*(no as *const Node)).attr.mode };
+    let mode = n.meta.attr().mode;
     match mode & S_IFMT {
         S_IFDIR => RamEntry::Dir(n),
         S_IFLNK => {
@@ -206,7 +206,7 @@ impl Space {
             Ok(i) => {
                 let stale = space.name(i);
                 // SAFETY: list of `Name`; `i` exists.
-                (unsafe { space.list().slice::<Name>() })[i].no = no.no;
+                (unsafe { space.list().slice::<Name>() })[i].no = no.number();
                 RamNode::open(stale.no).name(false);
             }
             Err(i) => {
@@ -216,7 +216,7 @@ impl Space {
                 let name = Name {
                     text,
                     len: b.len() as u64,
-                    no: no.no,
+                    no: no.number(),
                 };
                 space.list().insert(i, name).expect("common memory");
             }

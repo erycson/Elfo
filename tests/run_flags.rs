@@ -1366,7 +1366,8 @@ fn containers_meet_in_a_volume() {
     for volume in ["disk:/v", "memory:/v"] {
         let server = Command::new(env!("CARGO_BIN_EXE_elfo"))
             .args([
-                "run", "--rm", "-v", volume, "meet:1", "/share", "serve", "/v",
+                "run", "--rm", "--tmpfs", "/scratch", "-v", volume, "meet:1", "/share", "serve",
+                "/v",
             ])
             .env("ELFO_HOME", &home)
             .stdin(Stdio::null())
@@ -1377,18 +1378,32 @@ fn containers_meet_in_a_volume() {
         let client = ok(
             &home,
             &[
-                "run", "--rm", "-v", volume, "meet:1", "/share", "connect", "/v",
+                "run", "--rm", "--tmpfs", "/scratch", "-v", volume, "meet:1", "/share", "connect",
+                "/v",
             ],
         );
+        let given = |dir| {
+            format!(
+                "{dir}: Mine, and theirs, mode 640, size 9437184 9437184, position 16\n\
+                 child reads Mine, and theirs\nchild reads far\nunlinked far, gone\n"
+            )
+        };
         assert_eq!(
             client,
-            "abstract refused\nreply world\nthrough a pipe\nthrough a file\neventfd 5\nmapped answered\ngrown\ndatagram pong\n",
+            format!(
+                "abstract refused\nreply world\nthrough a pipe\nthrough a file\n{}{}eventfd 5\n\
+                 mapped answered\ngrown\ndatagram pong\n",
+                given("/dev/shm"),
+                given("/scratch")
+            ),
             "{volume}"
         );
         let server = server.wait_with_output().expect("wait for the server");
         assert_eq!(
             String::from_utf8_lossy(&server.stdout),
-            "fifo written\npeer uid 0\nstream hello\nepoll 7\nmemfd in memory\ntimer 1\nclosed memfd kept\ndatagram ping\ninotify\n",
+            "fifo written\npeer uid 0\nstream hello\nepoll 7\nmine, , mode 600, size 6\n\
+             mine, , mode 600, size 6\nmemfd in memory\ntimer 1\nclosed memfd kept\n\
+             datagram ping\ninotify\n",
             "{volume}: {}",
             describe(&server)
         );

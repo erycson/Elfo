@@ -31,7 +31,7 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 - Redes `macvlan` e `ipvlan` não alcançam a rede física: um MAC separado ou um novo endereço na placa exige um driver ou direitos de administrador.
 - O SCTP não tem multihoming, então um par mostra um só endereço, e programas do Windows não alcançam uma porta SCTP.
 - Volumes NFS com `sec=krb5` são recusados.
-- Um arquivo do sistema de arquivos em memória privado de um contêiner (`tmpfs`, `/dev/shm`) não pode ser passado a outro contêiner por `SCM_RIGHTS`.
+- Um arquivo de um volume NFS não pode ser passado a outro contêiner por `SCM_RIGHTS`.
 - Uma especificação CDI com `hooks` é recusada: eles são programas Linux do host.
 - Um epoll recebido por `SCM_RIGHTS` é uma cópia do epoll do remetente: um `epoll_ctl` posterior em um lado não é visto pelo outro, e a cópia mantém abertos os arquivos que observa até ser fechada.
 - Programas CUDA feitos sobre a `libcudart`, incluindo o PyTorch, precisam de uma imagem glibc e de um host com WSL.

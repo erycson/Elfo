@@ -1,6 +1,5 @@
 //! The guest's `stat` and the attributes of a RAM node.
 
-use crate::ram::common;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const S_IFMT: u32 = 0o170000;
@@ -115,9 +114,9 @@ impl Meta {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Attr) -> R) -> R {
-        let _t = common::lock();
+        let (_t, a) = crate::ram::attributes(self.a);
         // SAFETY: the `Attr` lives with the node, which the owner of this `Meta` holds.
-        f(unsafe { &mut *(self.a as *mut Attr) })
+        f(unsafe { &mut *a })
     }
 
     pub fn attr(&self) -> Attr {

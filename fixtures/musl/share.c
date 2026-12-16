@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(x) \
@@ -81,6 +82,73 @@ static int receive_fd(int s) {
     return fd;
 }
 
+// A file of memory of the other container: writes in it, which the other sees.
+static void take(int s) {
+    char b[64] = {0};
+    int fd = receive_fd(s);
+    CHECK(fd);
+    CHECK(read(fd, b, 6));
+    struct stat st;
+    CHECK(fstat(fd, &st));
+    printf("%s, mode %o, size %ld\n", b, st.st_mode & 0777, (long)st.st_size);
+    // The position is shared: this goes on from where the read stopped.
+    CHECK(write(fd, "and theirs", 10));
+    char *map = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK((long)map);
+    map[0] = 'M';
+    // Past the first segment, which the sender never saw.
+    CHECK(ftruncate(fd, 9 << 20));
+    CHECK(pwrite(fd, "far", 3, 8 << 20));
+    CHECK(fchmod(fd, 0640));
+    close(fd);
+    CHECK(write(s, "done", 4));
+}
+
+// A file of memory that only this container reaches: `dir` is /dev/shm or a tmpfs.
+static void give(int s, const char *dir) {
+    char path[64], b[64] = {0};
+    snprintf(path, sizeof path, "%s/passed", dir);
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd);
+    CHECK(write(fd, "mine, ", 6));
+    CHECK(lseek(fd, 0, SEEK_SET));
+    char *map = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK((long)map);
+    // A process born before the file is passed follows it too.
+    int go[2];
+    CHECK(pipe(go));
+    pid_t child = fork();
+    CHECK(child);
+    if (child == 0) {
+        CHECK(read(go[0], b, 1));
+        int again = open(path, O_RDONLY);
+        CHECK(again);
+        CHECK(read(again, b, sizeof b - 1));
+        printf("child reads %s\n", b);
+        memset(b, 0, sizeof b);
+        CHECK(pread(fd, b, 3, 8 << 20));
+        printf("child reads %s\n", b);
+        exit(0);
+    }
+    send_fd(s, fd);
+    CHECK(read(s, b, 4));
+    struct stat st, by_name;
+    CHECK(fstat(fd, &st));
+    CHECK(stat(path, &by_name));
+    printf("%s: %s, mode %o, size %ld %ld, position %ld\n", dir, map, by_name.st_mode & 0777,
+           (long)st.st_size, (long)by_name.st_size, (long)lseek(fd, 0, SEEK_CUR));
+    CHECK(write(go[1], "g", 1));
+    int status;
+    CHECK(waitpid(child, &status, 0));
+    CHECK(unlink(path));
+    memset(b, 0, sizeof b);
+    CHECK(pread(fd, b, 3, 8 << 20));
+    printf("unlinked %s, %s\n", b, access(path, F_OK) ? "gone" : "there");
+    close(go[0]);
+    close(go[1]);
+    close(fd);
+}
+
 static void serve(void) {
     char b[64] = {0};
     CHECK(mkfifo(at("fifo"), 0600));
@@ -125,6 +193,9 @@ static void serve(void) {
     CHECK(epoll_wait(set, &e, 1, 5000));
     printf("epoll %llu\n", (unsigned long long)e.data.u64);
     close(set);
+
+    take(peer);
+    take(peer);
 
     int memory = receive_fd(peer), event = receive_fd(peer), timer = receive_fd(peer);
     int kept = receive_fd(peer);
@@ -227,6 +298,9 @@ static void connect_to(void) {
     struct epoll_event e = {.events = EPOLLIN, .data.u64 = 7};
     CHECK(epoll_ctl(set, EPOLL_CTL_ADD, watched[0], &e));
     send_fd(s, set);
+
+    give(s, "/dev/shm");
+    give(s, "/scratch");
 
     int memory = memfd_create("passed", 0), event = eventfd(0, 0);
     int timer = timerfd_create(CLOCK_MONOTONIC, 0), kept = memfd_create("kept", 0);

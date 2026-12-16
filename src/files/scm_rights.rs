@@ -454,7 +454,8 @@ fn registrations<'a>(
 /// descriptor's handles and in the memory every container shares.
 fn passable(e: &Fd, table: &[Option<Fd>], to: u32, depth: u32) -> Result<(), i64> {
     let crosses = match e {
-        Fd::Ram { node, .. } => node.reached_by(to),
+        // A file of memory goes to the bus when sent; a server's stays where its client is.
+        Fd::Ram { node, .. } => node.remote() == 0 || node.reached_by(to),
         // Queues and watches are in the memory of one container.
         Fd::Object(o) => o.crosses_containers(),
         Fd::Epoll(set) => {
@@ -476,8 +477,15 @@ fn passable(e: &Fd, table: &[Option<Fd>], to: u32, depth: u32) -> Result<(), i64
     }
 }
 
-/// Serializes `e`, which [`passable`] let through.
-fn write(e: &Fd, table: &[Option<Fd>], to: u32, s: &mut Output, copies: &mut Vector, k: &mut u32) {
+/// Serializes `e`, which [`passable`] let through; fails only without memory to move a file.
+fn write(
+    e: &Fd,
+    table: &[Option<Fd>],
+    to: u32,
+    s: &mut Output,
+    copies: &mut Vector,
+    k: &mut u32,
+) -> Result<(), i64> {
     let mut handle = |s: &mut Output, copies: &mut Vector, h: HANDLE| {
         delivery(h, *k, to, copies);
         s.n(u64::from(*k));
@@ -569,6 +577,12 @@ fn write(e: &Fd, table: &[Option<Fd>], to: u32, s: &mut Output, copies: &mut Vec
             append,
             name,
         } => {
+            if to != tree::root() {
+                if !node.reached_by(to) {
+                    node.migrate()?;
+                }
+                pos.migrate_for(to);
+            }
             node.deliver_to(to);
             s.n(RAM);
             s.n(node.in_flight());
@@ -613,10 +627,11 @@ fn write(e: &Fd, table: &[Option<Fd>], to: u32, s: &mut Output, copies: &mut Vec
                 for v in [fd, i.events.into(), i.data, i.seen.into(), i.stopped.into()] {
                     s.n(v);
                 }
-                write(file, table, to, s, copies, k);
+                write(file, table, to, s, copies, k)?;
             }
         }
     }
+    Ok(())
 }
 
 fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
@@ -748,7 +763,7 @@ pub(super) fn pack(table: &[Option<Fd>], fds: &[&Fd], to: u32) -> Result<u64, i6
     let mut k = 0;
     s.n(fds.len() as u64);
     for e in fds {
-        write(e, table, to, &mut s, &mut pkt.copies, &mut k);
+        write(e, table, to, &mut s, &mut pkt.copies, &mut k)?;
     }
     for &b in &s.b {
         pkt.data.push(b).ok_or(-ENOMEM)?;

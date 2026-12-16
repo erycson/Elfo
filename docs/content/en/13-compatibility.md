@@ -31,7 +31,7 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 - `macvlan` and `ipvlan` networks do not reach the physical network: a separate MAC or a new address on the card needs a driver or administrator rights.
 - SCTP has no multihoming, so a peer shows one address, and Windows programs cannot reach an SCTP port.
 - NFS volumes with `sec=krb5` are refused.
-- A file of a container's private in-memory file system (`tmpfs`, `/dev/shm`) cannot be passed to another container over `SCM_RIGHTS`.
+- A file of an NFS volume cannot be passed to another container over `SCM_RIGHTS`.
 - A CDI spec with `hooks` is refused: they are Linux programs of the host.
 - An epoll received over `SCM_RIGHTS` is a copy of the sender's: a later `epoll_ctl` on one side is not seen by the other, and it keeps the files it watches open until it is closed.
 - CUDA programs built on `libcudart`, PyTorch included, need a glibc image and a host with WSL.
