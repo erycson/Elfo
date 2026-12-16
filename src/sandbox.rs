@@ -1230,7 +1230,17 @@ fn remove_old_copies(folder: &Path) {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            name.starts_with("elfo-") && (name.ends_with(".exe") || name.ends_with(".tmp"))
+            // A copy still being made belongs to its process: only those left behind go.
+            if let Some(pid) = name
+                .strip_prefix("elfo-")
+                .and_then(|n| n.strip_suffix(".tmp"))
+            {
+                if pid.parse().is_ok_and(|pid| !may_be_running(pid)) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+                return false;
+            }
+            name.starts_with("elfo-") && name.ends_with(".exe")
         })
         .filter_map(|e| Some((e.metadata().ok()?.created().ok()?, e.path())))
         .collect();
