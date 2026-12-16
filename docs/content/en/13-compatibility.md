@@ -18,6 +18,7 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 
 ## Also like Docker
 
+- The build cache is BuildKit's (registry, local, inline, S3, Azure Blob, GitHub Actions). A base image that exists only on this machine has no registry digest, so, as with Docker, the steps on it are reused only where that same image is.
 - `-P` publishes the image's exposed ports, and UDP ports and `host_ip` are honored.
 - Memory, CPU, pids, ulimits, shared memory and I/O rate limits are applied, and `update` changes them while the container runs. The memory limit is a cgroup of the whole container, held by the Windows kernel, with swap (`--memory-swap`), an OOM killer and `--oom-kill-disable`. `mem_reservation` and `mem_swappiness` act as working set minimum and memory priority, and block I/O weights are proportions between containers (see [Isolation](isolation.md)).
 - Capabilities, groups, sysctls, `init`, fixed IP and MAC addresses, namespace modes, devices and `--sig-proxy`: see [Containers](containers.md).
@@ -27,12 +28,11 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 ## Still different
 
 - Memory plus swap counts the pages with content and the data of every `read`. A page a program fills with zeros by its own instructions (`memset` on new memory) is given back by Windows if it pages it out before the loader looks, and is then not counted.
-- The build cache is BuildKit's (registry, local, inline, S3, Azure Blob, GitHub Actions). The steps on a base image that only Elfo has (built and not pushed) are cached for Elfo alone.
 - `macvlan` and `ipvlan` networks do not reach the physical network: a separate MAC or a new address on the card needs a driver or administrator rights.
 - Windows programs cannot reach an SCTP port.
 - NFS with Kerberos: the credentials are the files in `ELFO_HOME` (`krb5.keytab` and `krb5cc_<uid>`); there is no `rpc.gssd`, so no kernel keyring or directory collection of the host is searched, and PKINIT and FAST are not spoken.
 - A file of an NFS volume or a sound device passed to another container over `SCM_RIGHTS` is served by the container that sent it: once that one ends, operations on it fail with `EIO`. A received mixer or MIDI descriptor needs the sound device in the receiving container.
-- [CDI hooks](08-containers.md#cdi-hooks): a Linux hook runs inside the container instead of on the host, a Windows one works on a copy of the rootfs, and `poststop` sees no rootfs.
+- [CDI hooks](08-containers.md#cdi-hooks): a Linux hook runs inside the container instead of on the host, a Windows one works on a copy of the rootfs, and `poststop` sees a copy too.
 - An epoll set is each process's own copy, after `fork` and when received over `SCM_RIGHTS`: a later `epoll_ctl` in one process is not seen by the others. A received copy also keeps the files it watches open until it is closed.
 - CUDA programs built on `libcudart`, PyTorch included, need a glibc image and a host with WSL.
 - Vulkan and OpenGL do not reach the card in a program executed after `fork` when the parent had already used it (OpenGL runs on the CPU): the Windows driver does not survive the copy. The same holds for CUDA in images without glibc or on hosts without WSL.

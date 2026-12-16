@@ -105,7 +105,7 @@ Los `hooks` de una especificación se ejecutan en los puntos del ciclo de vida d
 
 - Un programa **Linux** (ELF o `#!`) se ejecuta dentro del contenedor, donde `root.path` es `/`, así que cambia el rootfs directamente (como hace `nvidia-ctk` con los enlaces, la caché del enlazador y los permisos).
 - Un programa **Windows** se ejecuta en el host. Como el rootfs vive en memoria, recibe una copia en la carpeta que indica `root.path`, y lo que cambia allí vuelve al contenedor. Sin `env`, hereda el de Elfo. Los nombres que Windows rechaza usan los mismos caracteres sustitutos que WSL, y los enlaces del rootfs no se copian.
-- `poststop` se ejecuta cuando la memoria del contenedor ya no existe, así que ve el bundle y no el rootfs.
+- `poststop` ve el rootfs tal como lo dejó el contenedor, en una copia dentro del bundle (vacía si el contenedor fue matado antes de poder hacerla).
 
 ## Programas gráficos
 

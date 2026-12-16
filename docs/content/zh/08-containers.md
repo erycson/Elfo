@@ -105,7 +105,7 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 
 - **Linux** 程序(ELF 或 `#!`)在容器内运行，此时 `root.path` 为 `/`，因此直接修改 rootfs(如 `nvidia-ctk` 处理链接、链接器缓存和权限)。
 - **Windows** 程序在宿主机上运行。rootfs 位于内存中，所以它拿到 `root.path` 所指目录里的一份副本，它在那里所做的修改会写回容器。未声明 `env` 时继承 Elfo 的环境变量。Windows 不接受的文件名使用与 WSL 相同的替代字符，rootfs 中的链接不会复制。
-- `poststop` 在容器内存已释放后运行，因此只能看到 bundle，看不到 rootfs。
+- `poststop` 在 bundle 中的副本里看到容器结束时的 rootfs（如果容器在复制完成前就被杀死，则为空）。
 
 ## 图形程序
 

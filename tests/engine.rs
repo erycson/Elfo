@@ -1342,6 +1342,7 @@ fn cdi_hooks_run_as_runc_runs_them() {
          %SystemRoot%\\System32\\more.com >> \"%LOG%\"\r\n\
          if \"%1\"==\"createRuntime\" echo from-windows> rootfs\\seen\r\n\
          if \"%1\"==\"createContainer\" echo from-windows> win\r\n\
+         if \"%1\"==\"poststop\" if exist rootfs\\from-run type rootfs\\from-run >> \"%LOG%\"\r\n\
          if \"%1\"==\"%FAIL%\" (echo boom-%1 1>&2 & exit /b 7)\r\n\
          exit /b 0\r\n",
     )
@@ -1398,7 +1399,8 @@ fn cdi_hooks_run_as_runc_runs_them() {
         (found.join(" "), text)
     };
     let device = "--device=elfo.test/dev=a";
-    let show = "/bin/busybox sleep 1; /bin/busybox cat /seen /win /hook.log; \
+    let show = "echo left-by-the-container > /from-run; \
+                /bin/busybox sleep 1; /bin/busybox cat /seen /win /hook.log; \
                 /bin/busybox readlink /linked; /bin/busybox ls /.elfo-hooks";
     spec("none", "none");
     let o = elfo(&home, &["run", "--rm", device, "bb", "sh", "-c", show]);
@@ -1423,6 +1425,8 @@ fn cdi_hooks_run_as_runc_runs_them() {
     let (order, state) = ran();
     assert_eq!(order, "prestart createRuntime createContainer poststop");
     assert!(state.contains("\"status\":\"stopped\""), "{state}");
+    // `poststop` sees the rootfs as the container left it.
+    assert!(state.contains("left-by-the-container"), "{state}");
 
     // Hooks change a rootfs that the container then has read-only.
     let ro = "/bin/busybox cat /win; /bin/busybox touch /x";

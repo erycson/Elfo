@@ -105,7 +105,7 @@ The `hooks` of a spec run at the OCI lifecycle points, as `runc` runs them for D
 
 - A **Linux** program (ELF or `#!`) runs inside the container, where `root.path` is `/`, so it changes the rootfs directly (as `nvidia-ctk` does with links, the linker cache and permissions).
 - A **Windows** program runs on the host. The rootfs lives in memory, so it gets a copy of it in the folder `root.path` points to, and what it changes there goes back into the container. Without `env` it inherits Elfo's. Names Windows refuses use the same substitute characters as WSL, and links of the rootfs are not copied.
-- `poststop` runs after the container's memory is gone, so it sees the bundle and no rootfs.
+- `poststop` sees the rootfs as the container left it, in a copy under the bundle (empty if the container was killed before it could be made).
 
 ## Graphical programs
 

@@ -18,6 +18,7 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 
 ## 同样与 Docker 一致
 
+- 构建缓存与 BuildKit 的相同（registry、local、inline、S3、Azure Blob、GitHub Actions）。只存在于本机的基础镜像没有 registry digest，因此与 Docker 一样，基于它的步骤只能在存在同一镜像的地方复用。
 - `-P` 发布镜像暴露的端口，UDP 端口和 `host_ip` 也会生效。
 - 内存、CPU、pids、ulimits、共享内存和 I/O 速率限制都会生效，`update` 可以在容器运行时修改它们。内存限制是整个容器的 cgroup，由 Windows 内核维持，带有 swap（`--memory-swap`）、OOM killer 和 `--oom-kill-disable`。`mem_reservation` 和 `mem_swappiness` 分别作为工作集下限和内存优先级生效，块 I/O 权重是容器之间的比例（见[隔离](isolation.md)）。
 - capability、组、sysctl、`init`、固定 IP 与 MAC、namespace 模式、设备和 `--sig-proxy`:见[容器](containers.md)。
@@ -27,12 +28,11 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 ## 仍有差异
 
 - 内存加 swap 会计入有内容的页面和每次 `read` 写入的数据。程序用自身指令清零的页面（对新内存做 `memset`），如果在 loader 查看之前就被 Windows 换出，会被系统直接回收，因而不计入。
-- 构建缓存采用 BuildKit 的格式（registry、local、inline、S3、Azure Blob、GitHub Actions）。基于只有 Elfo 拥有的基础镜像（本地构建且未推送）的步骤，其缓存只有 Elfo 能使用。
 - `macvlan` 和 `ipvlan` 网络无法到达物理网络：独立的 MAC 或在网卡上增加地址需要驱动程序或管理员权限。
 - Windows 程序无法访问 SCTP 端口。
 - 使用 Kerberos 的 NFS：凭据是 `ELFO_HOME` 中的文件（`krb5.keytab` 和 `krb5cc_<uid>`）；没有 `rpc.gssd`，因此不会查找主机的内核密钥环或目录形式的缓存集合，也不支持 PKINIT 和 FAST。
 - 通过 `SCM_RIGHTS` 传给另一个容器的 NFS 卷文件或声音设备，由发送方容器代为处理：发送方结束后，对它的操作会以 `EIO` 失败。接收到的混音器或 MIDI 描述符要求接收方容器本身拥有声音设备。
-- [CDI hook](08-containers.md#cdi-hook)：Linux hook 在容器内而不是宿主机上运行，Windows hook 操作 rootfs 的副本，`poststop` 看不到 rootfs。
+- [CDI hook](08-containers.md#cdi-hook)：Linux hook 在容器内而不是宿主机上运行，Windows hook 操作 rootfs 的副本，`poststop` 看到的也是副本。
 - 在 `fork` 之后以及通过 `SCM_RIGHTS` 接收时，每个进程持有自己的 epoll 集合副本：一个进程之后的 `epoll_ctl` 对其他进程不可见。接收到的副本在关闭之前会一直保持它监视的文件处于打开状态。
 - 基于 `libcudart` 的 CUDA 程序（包括 PyTorch）需要 glibc 镜像和安装了 WSL 的宿主机。
 - 当父进程已经使用过显卡时，`fork` 之后执行的程序无法通过 Vulkan 和 OpenGL 使用显卡（OpenGL 改在 CPU 上运行）：Windows 驱动无法在复制后存活。没有 glibc 的镜像或没有 WSL 的宿主机上的 CUDA 也是如此。

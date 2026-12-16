@@ -4,8 +4,8 @@
 //! the hooks. A Linux program (ELF or `#!`) runs inside the container, where the bundle's
 //! `root.path` is `/`. A Windows program belongs to the host: the process outside the sandbox
 //! runs it ([`serve`]) over a copy of the rootfs in a folder, and what the hook changed there
-//! goes back into the container. `poststop` runs when the container's memory is gone, so it
-//! only sees the bundle.
+//! goes back into the container. `poststop` runs when the container's memory is gone, so the
+//! container leaves a copy of its rootfs in the bundle before it ends ([`keep_rootfs`]).
 
 use crate::compose::Manifest;
 use crate::files::{self, S_IFDIR, S_IFMT, S_IFREG, ops};
@@ -311,9 +311,8 @@ fn poststop() {
     if !dir.join("config.json").is_file() {
         return;
     }
-    let rootfs = dir.join("rootfs");
-    let _ = fs::remove_dir_all(&rootfs);
-    let _ = fs::create_dir_all(&rootfs);
+    // What `keep_rootfs` left; empty for a container that was killed before it could.
+    let _ = fs::create_dir_all(dir.join("rootfs"));
     for (n, hook) in of_stage(&host.hooks, POSTSTOP) {
         let program = host_path(&hook.path);
         let result = match is_linux(&program) {
@@ -476,6 +475,20 @@ pub fn settle() {
     while STARTING.load(Ordering::Acquire) {
         // The ending thread may be inside a system call: the fork of a hook must not wait for it.
         crate::threads::run_blocking(|| std::thread::sleep(Duration::from_millis(5)));
+    }
+    keep_rootfs();
+}
+
+/// Copies the rootfs into the bundle for the `poststop` hooks, when there are any.
+pub fn keep_rootfs() {
+    if !guest().is_some_and(|g| of_stage(&g.hooks, POSTSTOP).next().is_some()) {
+        return;
+    }
+    let _p = crate::threads::port_host();
+    let root = own_bundle().join("rootfs");
+    let _ = fs::remove_dir_all(&root);
+    if let Err(e) = View::export(root) {
+        eprintln!("[loader] warning: copying the rootfs for poststop: {e}");
     }
 }
 

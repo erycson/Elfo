@@ -105,7 +105,7 @@ Os `hooks` de uma especificação rodam nos pontos do ciclo de vida do OCI, como
 
 - Um programa **Linux** (ELF ou `#!`) roda dentro do contêiner, onde `root.path` é `/`, e por isso altera o rootfs diretamente (como o `nvidia-ctk` faz com links, o cache do linker e permissões).
 - Um programa **Windows** roda no host. Como o rootfs vive na memória, ele recebe uma cópia na pasta que `root.path` indica, e o que ele altera ali volta para o contêiner. Sem `env`, herda o do Elfo. Nomes que o Windows recusa usam os mesmos caracteres substitutos do WSL, e os links do rootfs não são copiados.
-- O `poststop` roda depois que a memória do contêiner se foi, e por isso vê o bundle, sem o rootfs.
+- O `poststop` vê o rootfs como o contêiner o deixou, em uma cópia dentro do bundle (vazia se o contêiner foi morto antes de ela ser feita).
 
 ## Programas gráficos
 

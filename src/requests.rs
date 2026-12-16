@@ -95,7 +95,11 @@ pub fn serve(req: &Value, base: &Path) -> i32 {
         "cp-in" => cp_in(req, base, &err),
         "diff" => diff(&out),
         "dump" => dump(&out),
-        "save" => i32::from(!crate::layer::save()),
+        // Asked before a container is stopped from outside.
+        "save" => {
+            crate::oci_hooks::keep_rootfs();
+            i32::from(!crate::layer::save())
+        }
         k => fail(&err, &format!("unknown request: {k}")),
     }
 }
