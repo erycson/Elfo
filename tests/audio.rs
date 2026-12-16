@@ -64,7 +64,10 @@ fn modules_samples_monitors_and_shared_memory() {
     let Some((tmp, text, all)) = run("pulse", &[]) else {
         return;
     };
-    assert_eq!(text, "memfd 1\nreleased 1\nheard 1\ndone\n", "{all}");
+    assert_eq!(
+        text, "memfd 1\nreleased 1\nheard 1\nalone 1\nmoved 1\nsimple 1\ndone\n",
+        "{all}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

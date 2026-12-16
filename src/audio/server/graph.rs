@@ -2,7 +2,9 @@
 //! modules, the monitor of every sink, and the mixing between them. What goes only between a
 //! stream and Windows stays out of it; the rest is mixed here by a clock of its own.
 
+use super::effect::{Effect, Plugin};
 use super::*;
+use crate::audio::aec::Canceller;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -59,13 +61,18 @@ pub struct Link {
     pub listed: Option<u32>,
     /// Volume and mute of its sink input and of its source output.
     pub sides: [(Vec<u32>, bool); 2],
+    effect: Option<Effect>,
 }
 
 impl Link {
-    /// Adds what waits to `into`, at the volumes of its two streams.
-    fn mix(&mut self, into: &mut [f32]) {
+    /// Adds what waits to `into`, at the volumes of its two streams. `blocks` has what each
+    /// source carries in this stretch of time.
+    fn mix(&mut self, into: &mut [f32], blocks: &BTreeMap<u32, Vec<f32>>) {
         let mut block = vec![0.0; into.len()];
         self.conv.mix(&mut block);
+        if let Some(effect) = &mut self.effect {
+            effect.leaving(&mut block, blocks);
+        }
         for (volume, muted) in &self.sides {
             apply(&mut block, volume, *muted);
         }
@@ -79,6 +86,14 @@ pub struct Fifo {
     fd: u64,
     module: u32,
     device: To,
+}
+
+/// What `module-simple-protocol` does with a connection.
+#[derive(Clone)]
+pub struct Simple {
+    pub sink: Option<u32>,
+    pub source: Option<u32>,
+    pub layout: Layout,
 }
 
 pub struct Module {
@@ -245,7 +260,7 @@ impl Server {
     }
 
     /// Floats in the channels of the mix, from or for a stream of Windows.
-    fn windows(&self) -> Layout {
+    pub(super) fn windows(&self) -> Layout {
         Layout::new(F32, self.mix.1, self.mix.0, &default_map(self.mix.1)).expect("floats")
     }
 
@@ -289,7 +304,7 @@ impl Server {
     pub(super) fn monitoring(&self) -> bool {
         self.records
             .values()
-            .any(|r| r.source == HARDWARE_MONITOR && !r.corked)
+            .any(|r| r.source == HARDWARE_MONITOR && r.direct.is_none() && !r.corked)
             || self.links.iter().any(|l| l.from == HARDWARE_MONITOR)
     }
 
@@ -301,7 +316,10 @@ impl Server {
                 .playbacks
                 .values()
                 .any(|p| p.sink != HARDWARE && p.playing && !p.corked)
-            || self.records.values().any(|r| r.conv.is_some() && !r.corked)
+            || self
+                .records
+                .values()
+                .any(|r| r.conv.is_some() && r.direct.is_none() && !r.corked)
     }
 
     fn add_link(&mut self, module: u32, from: u32, to: To, relabel: Option<Vec<u8>>) -> Option<()> {
@@ -325,6 +343,7 @@ impl Server {
             most: self.mix.0 as usize / 5,
             listed: None,
             sides: Default::default(),
+            effect: None,
         });
         Some(())
     }
@@ -490,11 +509,12 @@ impl Server {
                 continue;
             }
             let mut block = vec![0.0; n * sink.map.len()];
-            for p in self.playbacks.values_mut().filter(|p| p.sink == index) {
-                p.feed(n, &mut block);
+            for (&id, p) in self.playbacks.iter_mut().filter(|p| p.1.sink == index) {
+                let taken = p.feed(n, &mut block);
+                direct(&mut self.records, &mut self.clients, id, &taken);
             }
             for link in self.links.iter_mut().filter(|l| l.to == To::Sink(index)) {
-                link.mix(&mut block);
+                link.mix(&mut block, &blocks);
             }
             apply(&mut block, &sink.volume, sink.muted);
             blocks.insert(sink.monitor, block);
@@ -505,7 +525,7 @@ impl Server {
             }
             let mut block = vec![0.0; n * source.map.len()];
             for link in self.links.iter_mut().filter(|l| l.to == To::Source(index)) {
-                link.mix(&mut block);
+                link.mix(&mut block, &blocks);
             }
             blocks.insert(index, block);
         }
@@ -541,7 +561,7 @@ impl Server {
         }
         let monitoring = self.monitoring();
         let mut monitor = vec![0.0; n * usize::from(self.mix.1)];
-        self.play_links(n, &mut monitor);
+        self.play_links(n, &mut monitor, &blocks);
         if monitoring {
             if self.access == Access::Record {
                 // All that Windows plays, as the monitor of a Linux host.
@@ -577,7 +597,10 @@ impl Server {
 
         for link in &mut self.links {
             if let Some(block) = blocks.get(&link.from) {
-                link.conv.push(block);
+                match link.effect.as_mut().and_then(|e| e.entering(block)) {
+                    Some(changed) => link.conv.push(&changed),
+                    None => link.conv.push(block),
+                }
                 link.conv.limit(link.most.max(n * 2));
             }
         }
@@ -585,21 +608,16 @@ impl Server {
             let Some(client) = self.clients[r.client].as_mut() else {
                 continue;
             };
-            let (false, Some(conv), Some(block)) = (r.corked, &mut r.conv, blocks.get(&r.source))
-            else {
+            let (false, None, Some(block)) = (r.corked, r.direct, blocks.get(&r.source)) else {
                 continue;
             };
-            conv.push(block);
-            let gains = r.layout.gains(&r.volume, &[], r.muted);
-            for (k, v) in conv.drain().iter().enumerate() {
-                pcm::encode(r.layout.format, v * gains[k % gains.len()], &mut r.ready);
-            }
+            r.take(block);
             r.send(id, client);
         }
     }
 
     /// Plays what the links carry to the output of Windows, and adds it to its monitor.
-    fn play_links(&mut self, n: usize, monitor: &mut [f32]) {
+    fn play_links(&mut self, n: usize, monitor: &mut [f32], blocks: &BTreeMap<u32, Vec<f32>>) {
         let layout = self.windows();
         let Some(sink) = self.sinks.get(&HARDWARE) else {
             return;
@@ -610,7 +628,7 @@ impl Server {
                 continue;
             }
             let mut block = vec![0.0; n * layout.channels()];
-            self.links[k].mix(&mut block);
+            self.links[k].mix(&mut block, blocks);
             for (m, v) in monitor.iter_mut().zip(&block) {
                 *m += v;
             }
@@ -878,6 +896,14 @@ impl Server {
                 let fd = listen_tcp(address, port).map_err(|_| MODULE_FAILED)?;
                 self.listeners.push((fd, module));
             }
+            "module-echo-cancel" => self.build_echo_cancel(module, args)?,
+            // The equalizer is flat until its D-Bus interface changes it.
+            "module-ladspa-sink" | "module-equalizer-sink" => {
+                self.build_filter_sink(module, name, args)?
+            }
+            "module-simple-protocol-unix" | "module-simple-protocol-tcp" => {
+                self.build_simple(module, name, args)?
+            }
             // What these arrange, the server does by itself.
             "module-always-sink"
             | "module-always-source"
@@ -896,6 +922,131 @@ impl Server {
             | "module-switch-on-port-available" => {}
             _ => return Err(MODULE_FAILED),
         }
+        Ok(())
+    }
+
+    /// A sink whose sound goes to the echo canceller's master sink, and a source with what the
+    /// master source hears, less that.
+    fn build_echo_cancel(&mut self, module: u32, args: &[(String, String)]) -> Result<(), u32> {
+        let sink_master = self
+            .find_sink(INVALID, value(args, "sink_master"))
+            .ok_or(MODULE_FAILED)?;
+        let source_master = self
+            .find_source(INVALID, value(args, "source_master"))
+            .filter(|s| self.sources.contains_key(s))
+            .ok_or(MODULE_FAILED)?;
+        let m = &self.sinks[&sink_master];
+        let default = format!("{}.echo-cancel", m.name);
+        let map = Self::map_of(args, m.map.clone())?;
+        let sink = self.add_sink(module, args, "sink_name", &default, map.clone())?;
+        let reference = self.sinks[&sink].monitor;
+        self.add_link(module, reference, To::Sink(sink_master), None)
+            .ok_or(MODULE_FAILED)?;
+        let default = format!("{}.echo-cancel", self.sources[&source_master].name);
+        let channels = map.len();
+        let source = self.add_source(module, args, &default, map)?;
+        self.add_link(module, source_master, To::Source(source), None)
+            .ok_or(MODULE_FAILED)?;
+        if let Some(link) = self.links.last_mut() {
+            link.effect = Some(Effect::Cancel {
+                canceller: Box::new(Canceller::new(channels)),
+                reference,
+            });
+        }
+        Ok(())
+    }
+
+    /// `module-ladspa-sink` and `module-equalizer-sink`: a sink that changes what it gets and
+    /// plays it into its master.
+    fn build_filter_sink(
+        &mut self,
+        module: u32,
+        name: &str,
+        args: &[(String, String)],
+    ) -> Result<(), u32> {
+        let master = value(args, "sink_master").or_else(|| value(args, "master"));
+        let master = self.find_sink(INVALID, master).ok_or(MODULE_FAILED)?;
+        let m = &self.sinks[&master];
+        let ladspa = name == "module-ladspa-sink";
+        let kind = if ladspa { "ladspa" } else { "equalizer" };
+        let default = format!("{}.{kind}", m.name);
+        let map = Self::map_of(args, m.map.clone())?;
+        let effect = if ladspa {
+            let (Some(plugin), Some(label)) = (value(args, "plugin"), value(args, "label")) else {
+                return Err(INVALID_ARGUMENT);
+            };
+            let rest = ["control", "input_ladspaport_map", "output_ladspaport_map"]
+                .map(|key| value(args, key).unwrap_or_default());
+            let plugin =
+                Plugin::start(plugin, label, self.mix.0, map.len(), rest).ok_or(MODULE_FAILED)?;
+            Some(Effect::Plugin(plugin))
+        } else {
+            None
+        };
+        let sink = self.add_sink(module, args, "sink_name", &default, map)?;
+        let monitor = self.sinks[&sink].monitor;
+        self.add_link(module, monitor, To::Sink(master), None)
+            .ok_or(MODULE_FAILED)?;
+        if let Some(link) = self.links.last_mut() {
+            link.effect = effect;
+        }
+        Ok(())
+    }
+
+    /// Raw samples over a socket: what comes in is played, what a source hears goes out.
+    fn build_simple(
+        &mut self,
+        module: u32,
+        name: &str,
+        args: &[(String, String)],
+    ) -> Result<(), u32> {
+        let flag = |key: &str, default: bool| match value(args, key) {
+            None => Ok(default),
+            Some("1" | "yes" | "true" | "on") => Ok(true),
+            Some("0" | "no" | "false" | "off") => Ok(false),
+            Some(_) => Err(INVALID_ARGUMENT),
+        };
+        let sink = if flag("playback", true)? {
+            let sink = self.find_sink(INVALID, value(args, "sink"));
+            Some(sink.ok_or(MODULE_FAILED)?)
+        } else {
+            None
+        };
+        let source = if flag("record", false)? {
+            let source = self.find_source(INVALID, value(args, "source"));
+            Some(source.ok_or(MODULE_FAILED)?)
+        } else {
+            None
+        };
+        let format = value(args, "format").map_or(Some(3), sample_format);
+        let rate = value(args, "rate").map_or(Ok(44_100), str::parse);
+        let map = Self::map_of(args, default_map(2))?;
+        let layout = match (format, rate) {
+            (Some(format), Ok(rate)) => Layout::new(format, map.len() as u8, rate, &map),
+            _ => None,
+        }
+        .ok_or(INVALID_ARGUMENT)?;
+        let fd = if name == "module-simple-protocol-unix" {
+            listen(value(args, "socket").unwrap_or("/tmp/pulse/simple"))
+        } else {
+            let port = value(args, "port")
+                .map_or(Ok(4712), str::parse)
+                .map_err(|_| INVALID_ARGUMENT)?;
+            let address = value(args, "listen")
+                .map_or(Ok(std::net::Ipv4Addr::UNSPECIFIED), str::parse)
+                .map_err(|_| INVALID_ARGUMENT)?;
+            listen_tcp(address, port)
+        }
+        .map_err(|_| MODULE_FAILED)?;
+        self.listeners.push((fd, module));
+        self.simple.insert(
+            module,
+            Simple {
+                sink,
+                source,
+                layout,
+            },
+        );
         Ok(())
     }
 
@@ -988,6 +1139,7 @@ impl Server {
             files::close(fd);
         }
         self.listeners.retain(|l| l.1 != module);
+        self.simple.remove(&module);
         for &index in &sinks {
             self.sinks.remove(&index);
             self.event(ON_SINK, REMOVE, index);

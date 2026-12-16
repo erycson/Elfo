@@ -1,5 +1,6 @@
 // Speaks PulseAudio's native protocol to the server of the container: loads null sinks and a
-// loopback, uploads a sample through a memfd, plays it and records it at the other end.
+// loopback, uploads a sample through a memfd, plays it and records it at the other end. Then a
+// stream of its own, heard alone and moved, the simple protocol and the echo canceller.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <stdint.h>
@@ -20,7 +21,7 @@ static uint8_t out[4096], in[1 << 17];
 static size_t at, got;
 static uint32_t tag, record_channel = NONE;
 static long heard;
-static int released;
+static int released, moved;
 
 static void put(const void *p, size_t n) {
     memcpy(out + at, p, n);
@@ -84,6 +85,9 @@ static const uint8_t *packet(void) {
             printf("error %u of request %u\n", ntohl(*(uint32_t *)(body + 11)), tag);
             exit(4);
         }
+        // PLAYBACK_STREAM_MOVED: the channel and its new sink.
+        if (of == NONE && command == 78)
+            moved = ntohl(*(uint32_t *)(body + 16));
         if (of == tag && command == 2)
             return body + 10;
     }
@@ -102,6 +106,34 @@ static uint32_t ask(void) {
 static uint32_t load(const char *name, const char *arguments) {
     begin(51), str(name), str(arguments);
     return ask();
+}
+
+static void record(const char *source, uint32_t direct) {
+    begin(5), spec(), map(), u32(NONE), str(source), u32(NONE), boolean(0), u32(4800);
+    for (int i = 0; i < 9; i++)
+        boolean(0);
+    proplist(), u32(direct), boolean(0), boolean(0), boolean(0);
+    byte('B'), byte(0), byte('v'), byte(2), word(0x10000), word(0x10000);
+    for (int i = 0; i < 5; i++)
+        boolean(0);
+    record_channel = ask();
+}
+
+// Whether 4096s arrive at the recording stream within some seconds.
+static int hears(long samples) {
+    time_t until = time(NULL) + 10;
+    while (heard < samples && time(NULL) < until)
+        packet();
+    return heard >= samples;
+}
+
+static void unrecord(void) {
+    begin(6), u32(record_channel);
+    frame(NONE, 0, out, at);
+    record_channel = NONE;
+    while (!packet())
+        ;
+    heard = 0;
 }
 
 int main(void) {
@@ -170,6 +202,57 @@ int main(void) {
     printf("heard %d\n", heard >= LENGTH / 2);
 
     begin(52), u32(loopback);
+    frame(NONE, 0, out, at);
+    while (!packet())
+        ;
+    unrecord();
+
+    // A playback stream on the first sink, and a record of that stream alone.
+    begin(3), spec(), map(), u32(NONE), str("first"), u32(NONE), boolean(0);
+    u32(NONE), u32(0), u32(NONE), u32(0), byte('v'), byte(2), word(0x10000), word(0x10000);
+    for (int i = 0; i < 9; i++)
+        boolean(0);
+    proplist(), boolean(1), boolean(0);
+    for (int i = 0; i < 5; i++)
+        boolean(0);
+    byte('B'), byte(0);
+    frame(NONE, 0, out, at);
+    const uint8_t *reply;
+    while (!(reply = packet()))
+        ;
+    uint32_t stream = ntohl(*(uint32_t *)(reply + 1));
+    uint32_t input = ntohl(*(uint32_t *)(reply + 6));
+    record(NULL, input);
+    frame(stream, 0, samples, LENGTH);
+    printf("alone %d\n", hears(LENGTH / 4));
+    unrecord();
+    begin(67), u32(input), u32(NONE), str("second");
+    frame(NONE, 0, out, at);
+    while (!packet())
+        ;
+    printf("moved %d\n", moved != 0);
+
+    // Raw samples into a sink, heard at its monitor.
+    load("module-simple-protocol-unix", "socket=/tmp/simple sink=first rate=48000");
+    record("first.monitor", NONE);
+    struct sockaddr_un s = {AF_UNIX, "/tmp/simple"};
+    int simple = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (connect(simple, (struct sockaddr *)&s, sizeof s) ||
+        write(simple, samples, LENGTH) != LENGTH)
+        return 7;
+    close(simple);
+    printf("simple %d\n", hears(LENGTH / 4));
+    unrecord();
+
+    load("module-null-source", "source_name=mic");
+    uint32_t canceller = load("module-echo-cancel",
+                              "source_master=mic sink_master=second source_name=clean");
+    load("module-equalizer-sink", "sink_name=equal sink_master=first");
+    record("equal.monitor", NONE);
+    unrecord();
+    record("clean", NONE);
+    unrecord();
+    begin(52), u32(canceller);
     frame(NONE, 0, out, at);
     while (!packet())
         ;

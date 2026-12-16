@@ -3,6 +3,7 @@
 //! output, and for containers that may record, the source of its default input; the modules add
 //! virtual devices to them (`graph`).
 
+mod effect;
 mod graph;
 
 use super::dsp::Conv;
@@ -123,6 +124,8 @@ const RECORD_RATE: u32 = 75;
 const RECORD_PROPLIST: u32 = 80;
 const PLAYBACK_PROPLIST: u32 = 81;
 const CLIENT_PROPLIST: u32 = 82;
+const PLAYBACK_STREAM_MOVED: u32 = 78;
+const RECORD_STREAM_MOVED: u32 = 79;
 const REMOVE_CLIENT_PROPLIST: u32 = 85;
 const STARTED: u32 = 86;
 const CARD_LIST: u32 = 89;
@@ -373,8 +376,13 @@ impl Playback {
 struct Record {
     client: usize,
     source: u32,
-    /// From the layout of a source mixed here; None for the microphone.
+    /// From the layout of a source mixed here, or of the stream it listens to; None for the
+    /// microphone.
     conv: Option<Conv>,
+    /// The one playback stream it hears (`pa_stream_set_monitor_stream`).
+    direct: Option<u32>,
+    /// It asks for the peaks of the signal, as level meters do.
+    peaks: bool,
     layout: Layout,
     proplist: Proplist,
     volume: Vec<u32>,
@@ -387,25 +395,61 @@ struct Record {
 }
 
 impl Playback {
-    /// Moves what the mix needs for `n` frames into its converter and adds it to `block`.
-    fn feed(&mut self, n: usize, block: &mut [f32]) {
+    /// Moves what the mix needs for `n` frames into its converter and adds it to `block`; what
+    /// was taken from the stream.
+    fn feed(&mut self, n: usize, block: &mut [f32]) -> Vec<f32> {
         if !self.playing || self.corked {
-            return;
+            return Vec::new();
         }
         let Some(conv) = &mut self.conv else {
-            return;
+            return Vec::new();
         };
         let frame = self.layout.frame();
         let take = conv.wanted(n).min(self.queue.len() / frame) * frame;
         let gains = self.layout.gains(&self.volume, &[], self.muted);
         let samples: Vec<u8> = self.queue.drain(..take).collect();
-        conv.push(&self.layout.floats(&samples, &gains));
+        let floats = self.layout.floats(&samples, &gains);
+        conv.push(&floats);
         self.read += take as u64;
         conv.mix(block);
+        floats
+    }
+}
+
+/// Gives the records that hear only the playback stream `id` what was taken from it.
+fn direct(
+    records: &mut HashMap<u32, Record>,
+    clients: &mut [Option<Client>],
+    id: u32,
+    taken: &[f32],
+) {
+    for (&record, r) in records.iter_mut().filter(|r| r.1.direct == Some(id)) {
+        if let Some(client) = clients[r.client].as_mut()
+            && !r.corked
+        {
+            r.take(taken);
+            r.send(record, client);
+        }
     }
 }
 
 impl Record {
+    /// Converts samples for the stream and keeps them to be sent.
+    fn take(&mut self, samples: &[f32]) {
+        let Some(conv) = &mut self.conv else {
+            return;
+        };
+        conv.push(samples);
+        let gains = self.layout.gains(&self.volume, &[], self.muted);
+        for (k, v) in conv.drain().iter().enumerate() {
+            pcm::encode(
+                self.layout.format,
+                v * gains[k % gains.len()],
+                &mut self.ready,
+            );
+        }
+    }
+
     /// Sends the whole fragments of what is ready.
     fn send(&mut self, id: u32, client: &mut Client) {
         let fragment = self.fragment as usize;
@@ -431,6 +475,13 @@ struct Client {
     descriptors: VecDeque<u64>,
     /// The shared memory its samples come in, by its number.
     memory: HashMap<u32, u64>,
+    /// A client of `module-simple-protocol`, which only sends and gets samples.
+    raw: Option<Raw>,
+}
+
+#[derive(Clone, Copy)]
+struct Raw {
+    playback: Option<u32>,
 }
 
 impl Client {
@@ -442,11 +493,17 @@ impl Client {
     }
 
     fn send(&mut self, channel: u32, payload: &[u8]) {
-        self.packet(channel, 0, 0, payload);
+        match self.raw {
+            Some(_) => self.output.extend_from_slice(payload),
+            None => self.packet(channel, 0, 0, payload),
+        }
     }
 
     /// A packet of the control channel: command, tag of the request, arguments.
     fn control(&mut self, command: u32, tag: u32, arguments: &Writer) {
+        if self.raw.is_some() {
+            return;
+        }
         let mut w = Writer::default();
         w.u32(command).u32(tag);
         w.0.extend_from_slice(&arguments.0);
@@ -526,6 +583,8 @@ struct Server {
     fifos: Vec<graph::Fifo>,
     /// Sockets listened on, each with the module that made it.
     listeners: Vec<(u64, u32)>,
+    /// What `module-simple-protocol` does with its connections, by module.
+    simple: BTreeMap<u32, graph::Simple>,
     samples: BTreeMap<u32, Sample>,
     next_sample: u32,
     uploads: HashMap<u32, Upload>,
@@ -622,6 +681,7 @@ fn run(access: Access, listeners: &[u64]) -> ! {
         links: Vec::new(),
         fifos: Vec::new(),
         listeners: listeners.iter().map(|&fd| (fd, INVALID)).collect(),
+        simple: BTreeMap::new(),
         samples: BTreeMap::new(),
         next_sample: 0,
         uploads: HashMap::new(),
@@ -642,7 +702,13 @@ fn run(access: Access, listeners: &[u64]) -> ! {
         for (i, c) in server.clients.iter().enumerate() {
             if let Some(c) = c {
                 let writing = if c.output.is_empty() { 0 } else { POLLOUT };
-                polls.push(entry(c.fd, POLLIN | writing));
+                // A raw client is read as fast as its sound plays.
+                let full = c.raw.and_then(|r| server.playbacks.get(&r.playback?));
+                let reading = match full {
+                    Some(p) if p.queue.len() >= p.target as usize => 0,
+                    _ => POLLIN,
+                };
+                polls.push(entry(c.fd, reading | writing));
                 owners.push(i);
             }
         }
@@ -702,11 +768,102 @@ impl Server {
             subscribed: 0,
             descriptors: VecDeque::new(),
             memory: HashMap::new(),
+            raw: None,
         };
-        match self.clients.iter().position(Option::is_none) {
-            Some(i) => self.clients[i] = Some(client),
-            None => self.clients.push(Some(client)),
+        let i = match self.clients.iter().position(Option::is_none) {
+            Some(i) => {
+                self.clients[i] = Some(client);
+                i
+            }
+            None => {
+                self.clients.push(Some(client));
+                self.clients.len() - 1
+            }
+        };
+        let module = self.listeners.iter().find(|l| l.0 == listener);
+        if let Some(simple) = module.and_then(|l| self.simple.get(&l.1)) {
+            let simple = simple.clone();
+            self.start_raw(i, simple);
         }
+    }
+
+    /// The streams of a connection of `module-simple-protocol`.
+    fn start_raw(&mut self, i: usize, simple: graph::Simple) {
+        let proplist = vec![("media.name".to_string(), b"Simple protocol stream".to_vec())];
+        let mut raw = Raw { playback: None };
+        if let Some(c) = self.clients[i].as_mut() {
+            c.raw = Some(raw);
+        }
+        if let Some(sink) = simple.sink {
+            let id = self.next;
+            self.next += 1;
+            let mut p = Playback {
+                client: Some(i),
+                sink,
+                conv: None,
+                tap: None,
+                volume: vec![NORMAL; simple.layout.channels()],
+                layout: simple.layout.clone(),
+                proplist: proplist.clone(),
+                muted: false,
+                corked: false,
+                queue: VecDeque::new(),
+                requested: 0,
+                target: 0,
+                prebuffer: 0,
+                minimum: 0,
+                buffer: 0,
+                padding: 0,
+                playing: false,
+                triggered: true,
+                drain: None,
+                written: 0,
+                read: 0,
+            };
+            p.set_attributes(0, INVALID, 0, INVALID);
+            if self.attach(id, &mut p) {
+                self.playbacks.insert(id, p);
+                self.event(ON_SINK_INPUT, NEW, id);
+                raw.playback = Some(id);
+            }
+        }
+        if let Some(source) = simple.source {
+            let id = self.next;
+            self.next += 1;
+            let layout = simple.layout;
+            let mut record = Record {
+                client: i,
+                source,
+                conv: None,
+                direct: None,
+                peaks: false,
+                volume: vec![NORMAL; layout.channels()],
+                fragment: fragment_of(&layout, INVALID),
+                layout,
+                proplist,
+                muted: false,
+                corked: false,
+                ready: Vec::new(),
+                written: 0,
+            };
+            if self.listen_to(id, &mut record) {
+                self.records.insert(id, record);
+                self.event(ON_SOURCE_OUTPUT, NEW, id);
+            }
+        }
+        if let Some(c) = self.clients[i].as_mut() {
+            c.raw = Some(raw);
+        }
+    }
+
+    /// The end of what a raw client sends: what is queued still plays.
+    fn end_raw(&mut self, i: usize) {
+        let playback = self.clients[i].as_ref().and_then(|c| c.raw?.playback);
+        if let Some(p) = playback.and_then(|id| self.playbacks.get_mut(&id)) {
+            p.client = None;
+            p.triggered = true;
+        }
+        self.drop_client(i);
     }
 
     fn drop_client(&mut self, i: usize) {
@@ -738,6 +895,21 @@ impl Server {
         if self.playbacks.remove(&id).is_some() {
             host(CLOSE, id, &[], &[]);
             self.event(ON_SINK_INPUT, REMOVE, id);
+            self.kill_direct(id);
+        }
+    }
+
+    /// Ends the records that hear only the playback stream `id`.
+    fn kill_direct(&mut self, id: u32) {
+        let records: Vec<(u32, usize)> = self
+            .records
+            .iter()
+            .filter(|r| r.1.direct == Some(id))
+            .map(|r| (*r.0, r.1.client))
+            .collect();
+        for (record, client) in records {
+            self.tell(Some(client), RECORD_KILLED, record);
+            self.remove_record(record);
         }
     }
 
@@ -814,7 +986,16 @@ impl Server {
 
     fn receive(&mut self, i: usize) {
         if self.take_in(i).is_none() {
-            return self.drop_client(i);
+            return self.end_raw(i);
+        }
+        if let Some(c) = self.clients[i].as_mut()
+            && let Some(raw) = c.raw
+        {
+            let samples = std::mem::take(&mut c.input);
+            if let Some(id) = raw.playback {
+                self.samples_of(i, id, &samples);
+            }
+            return;
         }
         let Some(c) = self.clients[i].as_mut() else {
             return;
@@ -1619,10 +1800,10 @@ impl Server {
         for _ in 0..7 {
             r.bool()?;
         }
-        r.bool()?;
+        let peaks = r.bool()?;
         r.bool()?;
         let proplist = r.proplist()?;
-        r.u32()?;
+        let direct = r.u32()?;
         if version >= 14 {
             r.bool()?;
         }
@@ -1644,7 +1825,20 @@ impl Server {
         let Some(layout) = Layout::new(format, channels, rate, &map) else {
             return Some(Err(INVALID_ARGUMENT));
         };
-        let Some(source) = self.find_source(source, source_name.as_deref()) else {
+        // A monitor of one stream is a record of the monitor of its sink.
+        let direct = (direct != INVALID).then_some(direct);
+        let monitored = match direct {
+            Some(id) => {
+                let sink = self.playbacks.get(&id).map(|p| p.sink);
+                let Some(sink) = sink.and_then(|s| self.sinks.get(&s)) else {
+                    return Some(Err(NO_ENTITY));
+                };
+                Some(sink.monitor)
+            }
+            None => None,
+        };
+        let found = monitored.or_else(|| self.find_source(source, source_name.as_deref()));
+        let Some(source) = found else {
             // The microphone is only for containers that were given it.
             return Some(Err(if self.access == Access::Record {
                 NO_ENTITY
@@ -1658,6 +1852,8 @@ impl Server {
             client: i,
             source,
             conv: None,
+            direct,
+            peaks,
             volume: if volume.is_empty() {
                 vec![NORMAL; layout.channels()]
             } else {
@@ -1720,9 +1916,23 @@ impl Server {
     fn listen_to(&mut self, id: u32, record: &mut Record) -> bool {
         record.conv = None;
         record.ready.clear();
-        if record.source != HARDWARE {
-            record.conv = Some(self.conv_from(record.source, &record.layout));
+        let peaked = |conv: Conv| if record.peaks { conv.peaks() } else { conv };
+        if let Some(p) = record.direct.and_then(|id| self.playbacks.get(&id)) {
+            let l = &p.layout;
+            let conv = Conv::new(&l.map, l.rate, &record.layout.map, record.layout.rate);
+            record.conv = Some(peaked(conv));
             return true;
+        }
+        if record.source != HARDWARE {
+            record.conv = Some(peaked(self.conv_from(record.source, &record.layout)));
+            return true;
+        }
+        if record.peaks {
+            // Windows does not keep peaks: the microphone is read as it is and reduced here.
+            let mix = self.windows();
+            let conv = Conv::new(&mix.map, mix.rate, &record.layout.map, record.layout.rate);
+            record.conv = Some(conv.peaks());
+            return open_stream(id, &mix, true, mix.rate / 2).is_some();
         }
         // Half a second may wait between two reads.
         let rate = record.layout.rate;
@@ -1741,7 +1951,9 @@ impl Server {
             host(CLOSE, id, &[], &[]);
         }
         p.sink = sink;
+        self.kill_direct(id);
         if self.attach(id, &mut p) {
+            self.tell_moved(id, &p);
             self.playbacks.insert(id, p);
             self.event(ON_SINK_INPUT, CHANGE, id);
         } else {
@@ -1758,13 +1970,50 @@ impl Server {
             host(CLOSE, id, &[], &[]);
         }
         record.source = source;
+        record.direct = None;
         if self.listen_to(id, &mut record) {
+            self.tell_record_moved(id, &record);
             self.records.insert(id, record);
             self.event(ON_SOURCE_OUTPUT, CHANGE, id);
         } else {
             self.tell(Some(record.client), RECORD_KILLED, id);
             self.event(ON_SOURCE_OUTPUT, REMOVE, id);
         }
+    }
+
+    /// `PLAYBACK_STREAM_MOVED`: the new sink and the buffer the stream has there.
+    fn tell_moved(&mut self, id: u32, p: &Playback) {
+        let Some(name) = self.sinks.get(&p.sink).map(|s| s.name.clone()) else {
+            return;
+        };
+        let Some(c) = p.client.and_then(|i| self.clients[i].as_mut()) else {
+            return;
+        };
+        let mut w = Writer::default();
+        w.u32(id).u32(p.sink).string(&name).bool(false);
+        if c.version >= 13 {
+            w.u32(MAX_LENGTH)
+                .u32(p.target)
+                .u32(p.prebuffer)
+                .u32(p.minimum);
+            w.usec(p.layout.microseconds(u64::from(p.buffer)));
+        }
+        c.control(PLAYBACK_STREAM_MOVED, INVALID, &w);
+    }
+
+    fn tell_record_moved(&mut self, id: u32, record: &Record) {
+        let Some(name) = self.sources.get(&record.source).map(|s| s.name.clone()) else {
+            return;
+        };
+        let Some(c) = self.clients[record.client].as_mut() else {
+            return;
+        };
+        let mut w = Writer::default();
+        w.u32(id).u32(record.source).string(&name).bool(false);
+        if c.version >= 13 {
+            w.u32(MAX_LENGTH).u32(record.fragment).usec(10_000);
+        }
+        c.control(RECORD_STREAM_MOVED, INVALID, &w);
     }
 
     /// Tells a client about one of its streams.
@@ -1871,6 +2120,12 @@ impl Server {
                             tap.push(&p.layout.floats(&guest[..taken], &gains));
                             tap.limit(self.mix.0 as usize);
                         }
+                        if self.records.values().any(|r| r.direct == Some(id)) {
+                            let own = p.layout.gains(&p.volume, &[], p.muted);
+                            let floats = p.layout.floats(&guest[..taken], &own);
+                            direct(&mut self.records, &mut self.clients, id, &floats);
+                            client = p.client.and_then(|i| self.clients[i].as_mut());
+                        }
                         p.queue.drain(..taken);
                         p.read += taken as u64;
                         p.padding = le(&reply, 4);
@@ -1925,8 +2180,23 @@ impl Server {
             let Some(samples) = host(READ, id, &[], &[]) else {
                 continue;
             };
-            let gains = r.layout.gains(&r.volume, &volume, r.muted || muted);
-            r.layout.to_guest(&samples, &gains, &mut r.ready);
+            if r.conv.is_some() {
+                // Peaks: the samples are at the rate and channels of the mix.
+                let gains = volume
+                    .first()
+                    .map_or(1.0, |&v| (v as f32 / NORMAL as f32).powi(3));
+                let gain = if muted { 0.0 } else { gains };
+                let floats: Vec<f32> = samples
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b) * gain)
+                    .collect();
+                r.take(&floats);
+            } else {
+                let gains = r.layout.gains(&r.volume, &volume, r.muted || muted);
+                r.layout.to_guest(&samples, &gains, &mut r.ready);
+            }
             r.send(id, client);
         }
     }

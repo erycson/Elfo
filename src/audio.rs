@@ -3,6 +3,7 @@
 //! in the parent process, outside the AppContainer. The guest's bytes are only parsed inside the
 //! sandbox.
 
+mod aec;
 pub mod alsa;
 mod dsp;
 pub mod host;

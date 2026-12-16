@@ -51,6 +51,7 @@ pub struct Conv {
     step: f64,
     phase: f64,
     queue: VecDeque<f32>,
+    peaks: bool,
 }
 
 impl Conv {
@@ -62,7 +63,14 @@ impl Conv {
             step: f64::from(from_rate) / f64::from(to_rate.max(1)),
             phase: 0.0,
             queue: VecDeque::new(),
+            peaks: false,
         }
+    }
+
+    /// Each output frame is the loudest of the input frames it stands for, not one of them.
+    pub fn peaks(mut self) -> Conv {
+        self.peaks = true;
+        self
     }
 
     pub fn push(&mut self, frames: &[f32]) {
@@ -102,6 +110,19 @@ impl Conv {
             let next = at + usize::from(part > 1e-9);
             if next >= self.queued() {
                 break;
+            }
+            if self.peaks {
+                let end = ((self.phase + self.step) as usize).max(at + 1);
+                if end > self.queued() {
+                    break;
+                }
+                for (c, v) in frame.iter_mut().enumerate() {
+                    let window = (at..end).map(|k| self.queue[k * self.to + c].abs());
+                    *v += window.fold(0.0, f32::max);
+                }
+                self.phase += self.step;
+                produced += 1;
+                continue;
             }
             for (c, v) in frame.iter_mut().enumerate() {
                 let a = self.queue[at * self.to + c];
