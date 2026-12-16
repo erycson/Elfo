@@ -153,6 +153,30 @@ fn addresses_from_the_subnets_route_and_resolve() {
         dns.contains("10.9.0.2") && dns.contains("fd00:9::10"),
         "{dns}"
     );
+    assert_eq!(client(&["netaddr", "dnstcp", "srv"]), "tcp dns 10.9.0.2\n");
+    // As Docker writes it: the container's own addresses, and no other container.
+    let hosts = client(&["cat", "/etc/hosts"]);
+    assert!(
+        hosts.contains("ff02::2\tip6-allrouters\n") && hosts.contains("10.9.0.3\t"),
+        "{hosts}"
+    );
+    assert!(!hosts.contains("srv"), "{hosts}");
+    // A link is another name for the peer, in the DNS.
+    let linked = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "v6",
+            "--link",
+            "srv:other",
+            "na",
+            "nslookup",
+            "other",
+        ],
+    );
+    assert!(linked.contains("10.9.0.2"), "{linked}");
     let inspect = ok(&home, &["network", "inspect", "v6"]);
     for text in [
         "\"Subnet\": \"fd00:9::/64\"",
@@ -295,4 +319,84 @@ fn containers_reach_the_machine() {
     assert_eq!(run(&[], "172.17.0.1", local), "tcp: Connection refused\n");
     let host = run(&["--network", "host"], "127.0.0.1", every);
     assert_eq!(host, answered("127.0.0.1"));
+}
+
+#[test]
+fn proc_net_and_sock_diag_list_the_sockets() {
+    let home = folder("home-tables");
+    if !image(&home, "tables") {
+        return;
+    }
+    let text = ok(&home, &["run", "--rm", "na", "netaddr", "tables"]);
+    for line in [
+        // 0.0.0.0:7100 listening, and the two ends of the connection to it.
+        "00000000:1BBC 00000000:0000 0A",
+        "0100007F:1BBC 01",
+        "00000000:1BBD 00000000:0000 07",
+        "00010000 0001 01",
+        "diag state 10 sport 7100 dport 0\n",
+    ] {
+        assert!(text.contains(line), "{line:?} not in {text}");
+    }
+    assert!(text.contains("/tables.sock"), "{text}");
+    let after = text.split("closed\n").nth(1).expect("closed");
+    assert!(!after.contains("/tables.sock"), "{text}");
+    // The loopback counted the 1000 bytes and their headers, both ways.
+    let lo = text
+        .lines()
+        .find(|l| l.trim().starts_with("lo:"))
+        .expect("lo");
+    let fields: Vec<u64> = lo
+        .split_once(':')
+        .expect("colon")
+        .1
+        .split_whitespace()
+        .map(|x| x.parse().expect("number"))
+        .collect();
+    assert!(fields[0] >= 1000 && fields[8] >= 1000, "{lo}");
+    let netstat = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "na",
+            "sh",
+            "-c",
+            "nc -l -p 7200 & sleep 1; netstat -tln; kill $!",
+        ],
+    );
+    assert!(
+        netstat.contains(":7200") && netstat.contains("LISTEN"),
+        "{netstat}"
+    );
+}
+
+#[test]
+fn links_on_the_default_bridge_are_lines_of_hosts() {
+    let home = folder("home-link");
+    if !image(&home, "link") {
+        return;
+    }
+    let _cleanup = Cleanup(&home, &["db"]);
+    ok(&home, &["run", "-d", "--name", "db", "na", "sleep", "60"]);
+    let hosts = ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--link",
+            "db:base",
+            "na",
+            "cat",
+            "/etc/hosts",
+        ],
+    );
+    let line = hosts
+        .lines()
+        .find(|l| l.contains("\tbase "))
+        .unwrap_or_else(|| panic!("no link in {hosts}"));
+    assert!(
+        line.starts_with("172.17.0.") && line.ends_with(" db"),
+        "{line}"
+    );
 }

@@ -43,7 +43,8 @@ guest 到真实端口的映射表保存在容器各进程共享的内存中。�
 - 不带 `--network` 的 `docker run` 使用默认的 `bridge`（`172.17.0.0/16`，网关 `.1`）。没有 `--subnet` 的用户网络取得下一个空闲地址段（`172.18.0.0/16` 等），没有子网的 `--ipv6` 取得一个 `fd00::/8` 子网。
 - 没有固定地址时，容器取子网中最小的空闲地址（`ip_range` 缩小范围；网关和 `aux_addresses` 不会分配）。`--ip`、`--ip6`、`ipv4_address` 和 `ipv6_address` 要求网络创建时指定了子网，已被使用的地址会被拒绝。
 - IPv6 地址与 IPv4 地址一样工作：容器通过它们互相访问，`accept` 和 `recvfrom` 报告它们，DNS 为它们回答 `AAAA`。
-- 每个网络是一个接口（`eth0`、`eth1` 等，或 `interface_name`、`com.docker.network.endpoint.ifname` 指定的名称），带有 MAC、MTU 和链路本地地址。`ip addr`、`ip route`、`/proc/net/route`、`/proc/net/dev`、`/proc/net/if_inet6`、`/proc/net/ipv6_route` 和 `/sys/class/net` 都会显示它们。
+- 每个网络是一个接口（`eth0`、`eth1` 等，或 `interface_name`、`com.docker.network.endpoint.ifname` 指定的名称），带有 MAC、MTU 和链路本地地址。`ip addr`、`ip route`、`/proc/net/route`、`/proc/net/dev`、`/proc/net/if_inet6`、`/proc/net/ipv6_route` 和 `/sys/class/net` 都会显示它们，并带有容器套接字收发的字节数和包数。
+- `/proc/net/tcp`、`tcp6`、`udp`、`udp6`、`unix` 和 `sock_diag` 列出网络命名空间中的套接字，因此 `netstat` 和 `ss` 可用。
 - 宿主机通过发布的端口访问容器，容器看到的调用方是网关。
 - 容器访问本机程序的方式与 Linux 宿主机上相同：通过其网关和本机自身的地址（仅限在所有地址上监听、而非只监听回环的程序）；使用 `network_mode: host` 时还可通过回环。`--add-host host.docker.internal:host-gateway`（或 `extra_hosts`）为默认 bridge 的网关命名。为此使用的套接字由加载器在 AppContainer 之外创建；不会改动 Windows 防火墙及其设置。
 
@@ -53,9 +54,9 @@ guest 到真实端口的映射表保存在容器各进程共享的内存中。�
 
 在容器中，Elfo 像 Docker 一样用自己的 `/etc/hosts`、`/etc/hostname` 和 `/etc/resolv.conf` 覆盖镜像自带的文件。没有 `hostname` 时，容器的主机名是它的短 id。
 
-- 在用户网络上，`/etc/resolv.conf` 指向内置 DNS 服务器 `127.0.0.11`。它为共享网络上对端的容器名、服务名、别名和 id 回答 `A`、`AAAA` 和 `PTR`，其他名称转发给 `dns` 指定的或宿主机的服务器。它通过 UDP 应答。
-- 同样的名称也写入 `/etc/hosts`，并随容器的启动和停止更新。`extra_hosts` 条目会加入其中。
-- 默认的 `bridge` 网络上没有名称，与 Docker 一样：只有 `--link` 会添加。
+- 在用户网络上，`/etc/resolv.conf` 指向内置 DNS 服务器 `127.0.0.11`。它为共享网络上对端的容器名、服务名、别名和 id 回答 `A`、`AAAA` 和 `PTR`，其他名称转发给 `dns` 指定的或宿主机的服务器。它通过 UDP 和 TCP 应答（UDP 放不下的应答会被截断）。
+- `/etc/hosts` 与 Docker 写的一致：回环和组播条目、`extra_hosts`，以及容器每个地址对应的一行主机名。其他容器不在其中：它们的名称来自 DNS。
+- 默认的 `bridge` 网络上没有名称，与 Docker 一样：只有 `--link` 会添加，写成 `/etc/hosts` 中的行。在用户网络上，`--link` 和 Compose 的 `links` 在 DNS 中添加别名。
 
 ## Compose 示例
 
@@ -93,4 +94,4 @@ networks:
 
 - SCTP（一对一和一对多套接字，保留消息边界、流和载荷协议）可在进程和容器之间使用；每端只有一个地址（不支持多宿主），一对多套接字不会传给 fork 出的子进程。
 - `macvlan` 和 `ipvlan` 容器只能被本机的容器访问：要让它们出现在物理网络上，需要在 Windows 中安装网络适配器驱动。
-- 使用 `network_mode: host` 时，`netlink` 和 `/proc/net` 显示宿主机的适配器。
+- 使用 `network_mode: host` 时，`netlink` 和 `/proc/net` 显示宿主机的适配器；套接字表列出容器的套接字，不含 Windows 程序的套接字。条目没有 `TIME_WAIT` 和队列大小，且 `netstat -p` 只能显示读取者自己的套接字，因为其他进程的 `/proc/<pid>/fd` 不会列出。

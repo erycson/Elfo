@@ -416,7 +416,8 @@ networks:
     );
     ok(&home, &["compose", "-f", file, "down", "-t", "1"]);
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(text.contains("172.28.0.10\tdb\n"), "{}", describe(&out));
+    // The other service is not in /etc/hosts: its name comes from the DNS server.
+    assert!(!text.contains("\tdb\n"), "{}", describe(&out));
     assert!(text.ends_with("pong\npong\n"), "{}", describe(&out));
     assert!(inspect.contains("172.28.0.0/16"), "{inspect}");
     assert!(inspect.contains("172.28.0.10/16"), "{inspect}");

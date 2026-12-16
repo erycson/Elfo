@@ -346,6 +346,64 @@ fn find_attribute(mut a: &[u8], kind: u16) -> Option<&[u8]> {
     None
 }
 
+pub const NETLINK_SOCK_DIAG: u32 = 4;
+const SOCK_DIAG_BY_FAMILY: u16 = 20;
+const AF_UNIX_DIAG: u8 = 1;
+const UNIX_DIAG_NAME: u16 = 0;
+
+/// Answers a `sock_diag` dump (`ss`): the sockets of one family and protocol.
+pub fn diag(request: &[u8], pid: u32) -> Vec<Vec<u8>> {
+    if request.len() < 24 {
+        return Vec::new();
+    }
+    let kind = u16::from_le_bytes([request[4], request[5]]);
+    let seq = u32::from_le_bytes(request[8..12].try_into().expect("4 bytes"));
+    let (family, protocol) = (request[16], request[17]);
+    if kind != SOCK_DIAG_BY_FAMILY || !matches!(family, 1 | 2 | 10) {
+        return vec![error(seq, pid, 95, &request[..16])];
+    }
+    let states = u32::from_le_bytes(request[20..24].try_into().expect("4 bytes"));
+    let mut r: Vec<Vec<u8>> = Vec::new();
+    for e in super::socket::table::entries() {
+        if e.family != u16::from(family) || states & 1 << e.state == 0 {
+            continue;
+        }
+        let mut body = Vec::new();
+        if family == AF_UNIX_DIAG {
+            body.extend_from_slice(&[family, e.kind, e.state, 0]);
+            body.extend_from_slice(&(e.ino as u32).to_le_bytes());
+            body.extend_from_slice(&[0xff; 8]);
+            if !e.path.is_empty() {
+                attribute(&mut body, UNIX_DIAG_NAME, &e.path);
+            }
+        } else {
+            if e.protocol != u32::from(protocol) {
+                continue;
+            }
+            body.extend_from_slice(&[family, e.state, 0, 0]);
+            body.extend_from_slice(&e.local_port.to_be_bytes());
+            body.extend_from_slice(&e.remote_port.to_be_bytes());
+            body.extend_from_slice(&e.local);
+            body.extend_from_slice(&e.remote);
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&[0xff; 8]);
+            // expires, rqueue, wqueue.
+            body.extend_from_slice(&[0; 12]);
+            body.extend_from_slice(&e.uid.to_le_bytes());
+            body.extend_from_slice(&(e.ino as u32).to_le_bytes());
+        }
+        r.push(message(SOCK_DIAG_BY_FAMILY, NLM_F_MULTI, seq, pid, &body));
+    }
+    r.push(message(
+        NLMSG_DONE,
+        NLM_F_MULTI,
+        seq,
+        pid,
+        &0i32.to_le_bytes(),
+    ));
+    pack(r)
+}
+
 /// Answers what a program wrote to a NETLINK_ROUTE socket; each item is a datagram.
 pub fn reply(request: &[u8], pid: u32) -> Vec<Vec<u8>> {
     let all = interfaces();

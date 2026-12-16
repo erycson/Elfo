@@ -58,9 +58,11 @@ struct Extra {
     dns: Vec<String>,
     search: Vec<String>,
     hostname: String,
+    domain: String,
     /// Peers on the container's networks, kept current by the control thread.
     peers: Vec<(String, String)>,
-    /// Lines of the peers in the `/etc/hosts` of a container's own filesystem (`install`).
+    /// The lines that follow the networks, in the `/etc/hosts` of a container's own filesystem
+    /// (`install`).
     written: Option<String>,
 }
 
@@ -80,7 +82,7 @@ pub fn set_peers(peers: Vec<(String, String)>) {
         return;
     };
     x.peers = peers;
-    let lines = lines_of(&x.peers);
+    let lines = lines_of(x);
     let Some(old) = x.written.as_ref().filter(|old| **old != lines) else {
         return;
     };
@@ -96,13 +98,31 @@ pub fn set_peers(peers: Vec<(String, String)>) {
     x.written = Some(lines);
 }
 
-/// `#<service>` entries are routes, not names.
-fn lines_of(peers: &[(String, String)]) -> String {
-    peers
+/// What Docker writes after the fixed lines: the links of the default bridge (`!` entries of
+/// the peers) and one line for each address of the container. Other containers are not listed:
+/// their names come from the DNS server.
+fn lines_of(x: &Extra) -> String {
+    let mut t: String = x
+        .peers
         .iter()
-        .filter(|(h, _)| !h.starts_with('#'))
-        .map(|(h, ip)| format!("{ip}\t{h}\n"))
-        .collect()
+        .filter_map(|(h, ip)| Some(format!("{ip}\t{}\n", h.strip_prefix('!')?)))
+        .collect();
+    if x.hostname.is_empty() {
+        return t;
+    }
+    let names = if x.domain.is_empty() {
+        x.hostname.clone()
+    } else {
+        format!("{}.{} {}", x.hostname, x.domain, x.hostname)
+    };
+    for n in crate::ports::nics() {
+        let v4 = n.v4.map(|c| c.addr.to_string());
+        let v6 = n.v6.map(|c| c.addr.to_string());
+        for a in v4.into_iter().chain(v6) {
+            t.push_str(&format!("{a}\t{names}\n"));
+        }
+    }
+    t
 }
 
 /// A container engine mounts its own `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` over
@@ -115,25 +135,33 @@ fn address(ip: &str) -> String {
     }
 }
 
-pub fn install(ip: &str) -> Result<(), String> {
+/// The start of `/etc/hosts`: the loopback's names, the multicast ones and `extra_hosts`.
+fn fixed_lines(x: &Extra, host_network: bool) -> String {
+    let mut t = String::from(
+        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n\
+         fe00::0\tip6-localnet\nff00::0\tip6-mcastprefix\nff02::1\tip6-allnodes\n\
+         ff02::2\tip6-allrouters\n",
+    );
+    // The host network has no address of its own to name the machine with.
+    if host_network && !x.hostname.is_empty() {
+        t.push_str(&format!("127.0.0.1\t{}\n", x.hostname));
+    }
+    for (h, ip) in &x.hosts {
+        let ip = address(ip);
+        t.push_str(&format!("{ip}\t{h}\n"));
+    }
+    t
+}
+
+pub fn install(host_network: bool) -> Result<(), String> {
     let (hosts, hostname) = {
         let mut g = EXTRA.lock().expect("etc");
         let Some(x) = g.as_mut() else {
             return Ok(());
         };
-        let mut t =
-            String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
-        for (h, ip) in &x.hosts {
-            let ip = address(ip);
-            t.push_str(&format!("{ip}\t{h}\n"));
-        }
-        let lines = lines_of(&x.peers);
-        // On a user network the peers already carry the container's own line.
-        let own = format!("{ip}\t{}\n", x.hostname);
-        if !x.hostname.is_empty() && !lines.contains(&own) {
-            t.push_str(&own);
-        }
-        t.push_str(&lines);
+        let t = fixed_lines(x, host_network);
+        let lines = lines_of(x);
+        let t = t + &lines;
         x.written = Some(lines);
         (t, x.hostname.clone())
     };
@@ -208,7 +236,7 @@ pub fn names() -> Vec<(String, IpAddr)> {
     };
     x.peers
         .iter()
-        .filter(|(h, _)| !h.starts_with('#'))
+        .filter(|(h, _)| !h.starts_with(['#', '!']))
         .filter_map(|(h, a)| Some((h.clone(), a.parse().ok()?)))
         .collect()
 }
@@ -234,12 +262,19 @@ pub fn forwarders() -> Vec<IpAddr> {
 static EXTRA: Mutex<Option<Extra>> = Mutex::new(None);
 
 /// Sets the container's own names and DNS before the guest starts.
-pub fn configure(hosts: &[(String, String)], dns: &[String], search: &[String], hostname: &str) {
+pub fn configure(
+    hosts: &[(String, String)],
+    dns: &[String],
+    search: &[String],
+    hostname: &str,
+    domain: &str,
+) {
     *EXTRA.lock().expect("etc") = Some(Extra {
         hosts: hosts.to_vec(),
         dns: dns.to_vec(),
         search: search.to_vec(),
         hostname: hostname.to_string(),
+        domain: domain.to_string(),
         peers: Vec::new(),
         written: None,
     });
@@ -289,32 +324,10 @@ fn resolv() -> Vec<u8> {
 }
 
 fn hosts_file() -> Vec<u8> {
-    let mut t = String::from(
-        "127.0.0.1	localhost
-::1	localhost ip6-localhost ip6-loopback
-",
-    );
-    if let Some(x) = EXTRA.lock().expect("etc").as_ref() {
-        if !x.hostname.is_empty() {
-            t.push_str(&format!(
-                "127.0.0.1	{}
-",
-                x.hostname
-            ));
-        }
-        for (h, ip) in x.hosts.iter().chain(&x.peers) {
-            let ip = address(ip);
-            // `#<service>` lines are routes, not names.
-            if h.starts_with('#') {
-                continue;
-            }
-            t.push_str(&format!(
-                "{ip}	{h}
-"
-            ));
-        }
-    }
-    t.into_bytes()
+    let g = EXTRA.lock().expect("etc");
+    let none = Extra::default();
+    let x = g.as_ref().unwrap_or(&none);
+    (fixed_lines(x, crate::ports::nics().is_empty()) + &lines_of(x)).into_bytes()
 }
 
 fn resolv_host() -> Vec<u8> {

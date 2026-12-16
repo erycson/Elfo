@@ -868,6 +868,19 @@ fn create_unit(
         let file = c::dir(name).join("compose.json");
         std::fs::write(&file, crate::compose::literal_text(&doc)).map_err(|e| e.to_string())?;
         c::set_spec(name, "file", &file.to_string_lossy());
+        let links: Vec<String> = ["links", "external_links"]
+            .iter()
+            .filter_map(|k| match get(service(ctx, svc).ok()?, k) {
+                Some(Value::List(l)) => Some(l),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(Value::text)
+            .map(str::to_string)
+            .collect();
+        if !links.is_empty() {
+            c::set_spec(name, "links", &links.join(","));
+        }
         c::set_spec(name, "number", &number.to_string());
         c::set_spec(name, "hash", &hash);
         for (k, v) in compose_labels(ctx, svc, number, oneoff) {

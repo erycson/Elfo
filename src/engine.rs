@@ -127,7 +127,11 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     // Checked now, so that a mistake is reported by `run` and not by a later `start`.
     // SAFETY: still a single thread (the name is what anonymous volumes hang from).
     unsafe { std::env::set_var("ELFO_NAME", &name) };
-    crate::compose::parse(&text)?;
+    let links: Vec<String> = crate::compose::parse(&text)?
+        .links
+        .iter()
+        .map(|(other, alias)| format!("{other}:{alias}"))
+        .collect();
     if !r.cidfile.is_empty() && std::path::Path::new(&r.cidfile).exists() {
         return Err(format!(
             "container ID file found, make sure the other container isn't running or delete {}",
@@ -136,6 +140,9 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     }
     fetch_image(&r.image, &r.pull)?;
     c::create(&name, "", "", "", &r.image, r.rm)?;
+    if !links.is_empty() {
+        c::set_spec(&name, "links", &links.join(","));
+    }
     let mut doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     // Without `--network`, the container is on the default bridge.
     let networks = if r.networks.is_empty()

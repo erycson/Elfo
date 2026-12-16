@@ -1748,8 +1748,9 @@ pub fn hosts_of(name: &str) -> Vec<(String, String)> {
             }
         }
     }
-    // `network connect --link other:alias`: another name for a peer.
     let spec = c::spec(name);
+    out.extend(links_of(&spec, &mine));
+    // `network connect --link other:alias`: another name for a peer.
     let links: Vec<(String, String)> = mine
         .iter()
         .filter_map(|(net, _)| spec.get(&format!("links:{net}")))
@@ -1771,6 +1772,54 @@ pub fn hosts_of(name: &str) -> Vec<(String, String)> {
         out.push(("@if".into(), "-".into()));
     }
     out.extend(nics.iter().map(|n| ("@if".into(), n.field())));
+    out
+}
+
+/// The `links` of a container: an alias in the DNS of a user-defined network, a line of
+/// `/etc/hosts` (a `!` entry) on the default bridge. A target is a container or a service of the
+/// same project.
+fn links_of(
+    spec: &std::collections::BTreeMap<String, String>,
+    mine: &[(String, Vec<String>)],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(links) = spec.get("links") else {
+        return out;
+    };
+    let project = spec.get("label.com.docker.compose.project");
+    for link in links.split(',').filter(|l| !l.is_empty()) {
+        let (other, alias) = link.split_once(':').unwrap_or((link, link));
+        for peer in c::names() {
+            let theirs = c::spec(&peer);
+            let service = project.is_some()
+                && theirs.get("label.com.docker.compose.project") == project
+                && theirs
+                    .get("label.com.docker.compose.service")
+                    .map(String::as_str)
+                    == Some(other);
+            if (peer != other && !service) || c::running(&peer).is_none() {
+                continue;
+            }
+            for (net, _) in container_networks(&peer) {
+                if !mine.iter().any(|(x, _)| *x == net) || !talks(&net) {
+                    continue;
+                }
+                for a in [false, true]
+                    .into_iter()
+                    .filter_map(|six| crate::endpoints::address(&peer, &net, six))
+                {
+                    if net == "bridge" {
+                        let id: String = c::read(&peer)
+                            .get("id")
+                            .map_or_else(String::new, |i| i.chars().take(12).collect());
+                        out.push((format!("!{alias} {id} {peer}"), a.to_string()));
+                    } else {
+                        out.push((alias.to_string(), a.to_string()));
+                    }
+                }
+            }
+        }
+    }
     out
 }
 

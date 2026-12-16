@@ -43,7 +43,8 @@ Every container is on at least one network and takes an address from its subnet,
 - `docker run` without `--network` uses the default `bridge` (`172.17.0.0/16`, gateway `.1`). A user-defined network without `--subnet` gets the next free pool (`172.18.0.0/16`, ...), and `--ipv6` without a subnet gets a `fd00::/8` one.
 - Without a fixed address, a container takes the lowest free one of the subnet (`ip_range` narrows it; the gateway and `aux_addresses` are left alone). `--ip`, `--ip6`, `ipv4_address` and `ipv6_address` need a network created with a subnet, and an address in use is refused.
 - IPv6 addresses work like IPv4 ones: containers reach each other through them, `accept` and `recvfrom` report them, and DNS answers `AAAA` for them.
-- Each network is an interface (`eth0`, `eth1`, ..., or the name given with `interface_name` or `com.docker.network.endpoint.ifname`) with its MAC, MTU and link-local address. `ip addr`, `ip route`, `/proc/net/route`, `/proc/net/dev`, `/proc/net/if_inet6`, `/proc/net/ipv6_route` and `/sys/class/net` show them.
+- Each network is an interface (`eth0`, `eth1`, ..., or the name given with `interface_name` or `com.docker.network.endpoint.ifname`) with its MAC, MTU and link-local address. `ip addr`, `ip route`, `/proc/net/route`, `/proc/net/dev`, `/proc/net/if_inet6`, `/proc/net/ipv6_route` and `/sys/class/net` show them, with the bytes and packets the container's sockets sent and received.
+- `/proc/net/tcp`, `tcp6`, `udp`, `udp6`, `unix` and `sock_diag` list the sockets of the network namespace, so `netstat` and `ss` work.
 - The host reaches a container through its published ports, and the container sees the gateway as the caller.
 - A container reaches the programs of the machine as on a Linux host: through its gateway and the machine's own addresses (those that listen on every address, not only on the loopback), and, with `network_mode: host`, on the loopback. `--add-host host.docker.internal:host-gateway` (or `extra_hosts`) names the default bridge's gateway. The sockets for this are made by the loader outside the AppContainer; Windows Firewall and its settings are not touched.
 
@@ -53,9 +54,9 @@ A connection to a container's address is routed to the real host port that it li
 
 In a container, Elfo mounts its own `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` over whatever the image brings, as Docker does. Without `hostname`, a container's hostname is its short id.
 
-- On user-defined networks, `/etc/resolv.conf` points to the embedded DNS server, `127.0.0.11`. It answers `A`, `AAAA` and `PTR` for container names, service names, aliases and ids of the peers on shared networks, and passes other names to the `dns` servers or the host's. It answers over UDP.
-- The same names are also written to `/etc/hosts`, which follows containers as they start and stop. `extra_hosts` entries are added.
-- On the default `bridge` there are no names, as in Docker: only `--link` adds them.
+- On user-defined networks, `/etc/resolv.conf` points to the embedded DNS server, `127.0.0.11`. It answers `A`, `AAAA` and `PTR` for container names, service names, aliases and ids of the peers on shared networks, and passes other names to the `dns` servers or the host's. It answers over UDP and TCP (a UDP answer that does not fit comes truncated).
+- `/etc/hosts` is as Docker writes it: the loopback and multicast lines, `extra_hosts`, and one line with the hostname for each of the container's addresses. Other containers are not listed: their names come from DNS.
+- On the default `bridge` there are no names, as in Docker: only `--link` adds them, as lines of `/etc/hosts`. On a user-defined network, `--link` and Compose `links` add an alias in DNS.
 
 ## Compose example
 
@@ -93,4 +94,4 @@ Here `web` resolves `db` to its address on `back` and connects to it; the host r
 
 - SCTP (one-to-one and one-to-many sockets, with message boundaries, streams and payload protocol) works between processes and containers; each end has one address (no multihoming), and a one-to-many socket is not carried over to a forked child.
 - `macvlan` and `ipvlan` containers are reached only by containers of this computer: putting them on the physical network would need a network adapter driver in Windows.
-- With `network_mode: host`, `netlink` and `/proc/net` show the host's adapters.
+- With `network_mode: host`, `netlink` and `/proc/net` show the host's adapters; the socket tables list the sockets of the containers, not those of Windows programs. Socket entries have no `TIME_WAIT` or queue sizes, and `netstat -p` names only the reader's own sockets, since `/proc/<pid>/fd` of other processes is not listed.

@@ -170,22 +170,26 @@ fn networks_names_and_events() {
         &home,
         &["run", "-d", "--name", "outsider", "bb:1", "sleep", "60"],
     );
-    let o = elfo(
-        &home,
-        &[
-            "run",
-            "--rm",
-            "--network",
-            "front",
-            "bb:1",
-            "cat",
-            "/etc/hosts",
-        ],
-    );
-    assert!(o.status.success(), "{}", describe(&o));
-    let hosts = out(&o);
-    assert!(hosts.contains("web") && hosts.contains("site"), "{hosts}");
-    assert!(!hosts.contains("outsider"), "{hosts}");
+    // The names come from the DNS server, as in Docker: /etc/hosts does not list the others.
+    let resolve = |name: &str| {
+        elfo(
+            &home,
+            &[
+                "run",
+                "--rm",
+                "--network",
+                "front",
+                "bb:1",
+                "nslookup",
+                name,
+            ],
+        )
+    };
+    for name in ["web", "site"] {
+        let o = resolve(name);
+        assert!(o.status.success(), "{}", describe(&o));
+    }
+    assert!(!resolve("outsider").status.success());
     let info = ok(&home, &["network", "inspect", "front"]);
     assert!(info.contains("\"Name\": \"web\""), "{info}");
     assert!(fails(&home, &["network", "rm", "front"]).contains("active endpoints"));

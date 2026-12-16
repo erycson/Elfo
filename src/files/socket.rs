@@ -7,6 +7,7 @@
 
 mod beside;
 pub mod sctp;
+pub mod table;
 
 use super::netlink::{self, AF_NETLINK};
 use super::scm_rights;
@@ -431,6 +432,10 @@ pub struct Socket {
     retained: Mutex<Option<Vec<u8>>>,
     sctp: sctp::State,
     pub ino: u64,
+    /// The handle that keeps its entry in the tables of the namespace (see `table`), 0 without
+    /// one, and the interface its connection goes through (0 = not connected).
+    held: AtomicUsize,
+    interface: AtomicU32,
     /// Abstract name: file opened without sharing while the socket exists.
     ownership: Mutex<Option<std::fs::File>>,
     /// AF_UNIX: what ties this end to the other for `SCM_RIGHTS` (0 = nothing).
@@ -446,6 +451,7 @@ pub struct Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
+        table::release(self.held.load(Ordering::Relaxed));
         if let Some((c, side)) = self.channel() {
             scm_rights::release(c, side);
         }
@@ -790,7 +796,191 @@ fn unix_of(name: &[u8]) -> Address {
     e
 }
 
+/// Socket inodes fit in 32 bits, which is all that `sock_diag` carries.
+fn new_ino() -> u64 {
+    static NUMBER: AtomicU32 = AtomicU32::new(1);
+    let n = NUMBER.fetch_add(1, Ordering::Relaxed);
+    u64::from((std::process::id() & 0x3_ffff) << 14 | n & 0x3fff)
+}
+
+/// The address bytes and the port of a guest `sockaddr_in`/`sockaddr_in6`.
+fn split(a: &[u8]) -> ([u8; 16], u16) {
+    let mut ip = [0u8; 16];
+    let port = a.get(2..4).map_or(0, |p| u16::from_be_bytes([p[0], p[1]]));
+    if family(a) == AF_INET6 {
+        if let Some(b) = a.get(8..24) {
+            ip.copy_from_slice(b);
+        }
+    } else if let Some(b) = a.get(4..8) {
+        ip[..4].copy_from_slice(b);
+    }
+    (ip, port)
+}
+
+/// The interface (netlink's number) that traffic with `ip` goes through; 0 if there is none.
+fn interface_of(ip: IpAddr) -> u32 {
+    let ip = match ip {
+        IpAddr::V6(a) => a.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    };
+    if ip.is_loopback() || ip.is_unspecified() || crate::ports::is_own(ip) {
+        return 1;
+    }
+    let nics = crate::ports::nics();
+    if nics.is_empty() {
+        return 0;
+    }
+    let at = nics
+        .iter()
+        .position(|n| n.v4.is_some_and(|c| c.contains(ip)) || n.v6.is_some_and(|c| c.contains(ip)))
+        .unwrap_or(0);
+    at as u32 + 2
+}
+
+fn interface_of_address(a: &[u8]) -> u32 {
+    let (ip, _) = split(a);
+    match family(a) {
+        AF_INET => interface_of(IpAddr::V4([ip[0], ip[1], ip[2], ip[3]].into())),
+        AF_INET6 => interface_of(IpAddr::V6(ip.into())),
+        _ => 0,
+    }
+}
+
 impl Socket {
+    /// Makes the tables of the namespace (`/proc/net`, `ss`) show the socket as it is now.
+    fn publish(&self) {
+        if self.domain == AF_NETLINK {
+            return;
+        }
+        let mut e = table::Entry {
+            ino: self.ino,
+            family: self.domain,
+            kind: self.kind as u8,
+            uid: crate::cred::euid(),
+            ..table::Entry::default()
+        };
+        let listening = self.listening.load(Ordering::Relaxed);
+        if self.domain == AF_UNIX {
+            e.path = lock(&self.local).clone();
+            let connected = !listening && self.name_pair_host().is_ok();
+            e.state = if listening {
+                table::LISTEN
+            } else if connected {
+                table::ESTABLISHED
+            } else {
+                table::CLOSE
+            };
+        } else {
+            e.protocol = match (self.protocol, self.kind) {
+                (sctp::IPPROTO_SCTP, _) => sctp::IPPROTO_SCTP,
+                (_, SOCK_DGRAM) => 17,
+                _ => 6,
+            };
+            let Ok(local) = self.name() else { return };
+            (e.local, e.local_port) = split(&local);
+            let pair = (!listening).then(|| self.name_pair().ok()).flatten();
+            let pending = self.connection.outcome().state.load(Ordering::SeqCst) == 1;
+            if let Some(pair) = &pair {
+                (e.remote, e.remote_port) = split(pair);
+                self.interface
+                    .store(interface_of_address(pair), Ordering::Relaxed);
+            }
+            e.state = if listening {
+                table::LISTEN
+            } else if self.kind == SOCK_DGRAM {
+                if e.local_port == 0 && pair.is_none() {
+                    return;
+                }
+                if pair.is_some() {
+                    table::ESTABLISHED
+                } else {
+                    table::CLOSE
+                }
+            } else if pending {
+                table::SYN_SENT
+            } else if pair.is_some() {
+                table::ESTABLISHED
+            } else {
+                // A TCP socket neither listening nor connected is not listed.
+                return;
+            };
+        }
+        if self.held.load(Ordering::Relaxed) == 0 {
+            let h = table::hold(self.ino);
+            if h == 0 {
+                return;
+            }
+            if self
+                .held
+                .compare_exchange(0, h, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                table::release(h);
+            }
+        }
+        table::publish(&e);
+    }
+
+    /// Counts data that went through an interface; `to` is the other end of a datagram, when
+    /// the socket is not connected.
+    fn count(&self, sent: bool, length: usize, to: Option<&[u8]>) {
+        if !matches!(self.domain, AF_INET | AF_INET6) {
+            return;
+        }
+        let interface = match to {
+            Some(a) if !a.is_empty() => interface_of_address(a),
+            _ => self.interface.load(Ordering::Relaxed),
+        };
+        let tcp = self.kind == SOCK_STREAM;
+        table::count(interface, sent, length, tcp, self.domain == AF_INET6);
+    }
+
+    pub fn bind(&self, end: &[u8]) -> Result<(), i64> {
+        self.bind_unlisted(end)?;
+        self.publish();
+        Ok(())
+    }
+
+    pub fn listen(&self, queue: i32) -> Result<(), i64> {
+        self.listen_unlisted(queue)?;
+        self.publish();
+        Ok(())
+    }
+
+    pub fn connect(&self, end: &[u8]) -> Result<(), i64> {
+        let done = self.connect_unlisted(end);
+        if matches!(done, Ok(()) | Err(-115)) {
+            self.publish();
+        }
+        done
+    }
+
+    /// Accepted connection and the address of the caller.
+    pub fn accept(&self) -> Result<(Self, Address), i64> {
+        let (new, from) = self.accept_unlisted()?;
+        new.publish();
+        Ok((new, from))
+    }
+
+    pub fn send(&self, data: &[u8], flags: u32, destination: Option<&[u8]>) -> Result<usize, i64> {
+        let n = self.send_uncounted(data, flags, destination)?;
+        // The first datagram gave the socket a port.
+        if self.kind == SOCK_DGRAM && self.held.load(Ordering::Relaxed) == 0 {
+            self.publish();
+        }
+        self.count(true, n, destination);
+        Ok(n)
+    }
+
+    /// Reads: (bytes copied, real message size, source).
+    pub fn recv(&self, buf: &mut [u8], flags: u32) -> Result<(usize, usize, Address), i64> {
+        let got = self.recv_uncounted(buf, flags)?;
+        if flags & MSG_PEEK == 0 && got.1 > 0 {
+            self.count(false, got.1, Some(&got.2));
+        }
+        Ok(got)
+    }
+
     fn from(s: ws::SOCKET, domain: u16, kind: u32, protocol: u32) -> Self {
         Socket {
             domain,
@@ -822,7 +1012,9 @@ impl Socket {
             stored: Mutex::new(BTreeMap::new()),
             retained: Mutex::new(None),
             sctp: sctp::State::default(),
-            ino: super::pipe::new_ino(),
+            ino: new_ino(),
+            held: AtomicUsize::new(0),
+            interface: AtomicU32::new(0),
             ownership: Mutex::new(None),
             channel: AtomicU64::new(0),
             side: AtomicU32::new(0),
@@ -945,7 +1137,7 @@ impl Socket {
             if !matches!(kind, SOCK_RAW | SOCK_DGRAM) {
                 return Err(-ESOCKTNOSUPPORT);
             }
-            if protocol != 0 {
+            if !matches!(protocol, 0 | netlink::NETLINK_SOCK_DIAG) {
                 return Err(-EPROTONOSUPPORT);
             }
             let s = raw(i32::from(ws::AF_INET), ws::SOCK_DGRAM)?;
@@ -1350,7 +1542,7 @@ impl Socket {
         (self.protocol == sctp::IPPROTO_SCTP).then(crate::ports::sctp_space)
     }
 
-    pub fn bind(&self, end: &[u8]) -> Result<(), i64> {
+    fn bind_unlisted(&self, end: &[u8]) -> Result<(), i64> {
         if let Some(listener) = self.sctp_listener() {
             return listener.bind(end);
         }
@@ -1592,6 +1784,31 @@ impl Socket {
         Ok(query.len())
     }
 
+    /// A TCP connection to the embedded DNS server: it reaches a thread of this process that
+    /// answers the questions.
+    fn connect_dns(&self, end: &[u8]) -> Result<(), i64> {
+        if !lock(&self.pair).is_empty() {
+            return Err(-EISCONN);
+        }
+        let six = self.domain == AF_INET6;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| -ECONNREFUSED)?;
+        let port = listener.local_addr().map_err(|_| -ECONNREFUSED)?.port();
+        let mut h = vec![0u8; if six { 28 } else { 16 }];
+        h[..2].copy_from_slice(&(family_host(self.domain, self.kind) as u16).to_le_bytes());
+        h[2..4].copy_from_slice(&port.to_be_bytes());
+        crate::ports::set_address(&mut h, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        self.connect_blocking(&h)?;
+        let (stream, _) = listener.accept().map_err(|_| -ECONNREFUSED)?;
+        std::thread::spawn(move || super::dns::serve(stream, six));
+        self.name_ends(end, Route::Dns);
+        if self.without_wait.load(Ordering::Relaxed) {
+            self.connection.outcome().error.store(0, Ordering::SeqCst);
+            self.connection.outcome().state.store(2, Ordering::SeqCst);
+            return Err(-EINPROGRESS);
+        }
+        Ok(())
+    }
+
     /// What the guest sees as the sender of a datagram or the caller of a connection that
     /// really came from `h`, and the address of this container it wrote to.
     fn seen(&self, h: &[u8]) -> Option<(Address, Option<Address>)> {
@@ -1639,7 +1856,7 @@ impl Socket {
         unix_of(&file.and_then(|a| std::fs::read(a).ok()).unwrap_or_default())
     }
 
-    pub fn listen(&self, queue: i32) -> Result<(), i64> {
+    fn listen_unlisted(&self, queue: i32) -> Result<(), i64> {
         if let Some(done) = self.sctp_listen(queue) {
             return done;
         }
@@ -1663,8 +1880,7 @@ impl Socket {
         Ok(())
     }
 
-    /// Accepted connection and the address of the caller.
-    pub fn accept(&self) -> Result<(Self, Address), i64> {
+    fn accept_unlisted(&self) -> Result<(Self, Address), i64> {
         if self.kind == SOCK_DGRAM {
             return Err(-EOPNOTSUPP);
         }
@@ -1752,7 +1968,7 @@ impl Socket {
         Some(b)
     }
 
-    pub fn connect(&self, end: &[u8]) -> Result<(), i64> {
+    fn connect_unlisted(&self, end: &[u8]) -> Result<(), i64> {
         if let Some(done) = self.sctp_connect(end) {
             return done;
         }
@@ -1785,6 +2001,9 @@ impl Socket {
             self.ensure_bound()?;
             self.name_ends(end, route);
             return Ok(());
+        }
+        if route == Route::Dns && self.kind == SOCK_STREAM {
+            return self.connect_dns(end);
         }
         if self.over_unix.load(Ordering::Relaxed) {
             return Err(-EISCONN);
@@ -2161,14 +2380,23 @@ impl Socket {
         }
     }
 
-    pub fn send(&self, data: &[u8], flags: u32, destination: Option<&[u8]>) -> Result<usize, i64> {
+    fn send_uncounted(
+        &self,
+        data: &[u8],
+        flags: u32,
+        destination: Option<&[u8]>,
+    ) -> Result<usize, i64> {
         if self.domain == AF_NETLINK {
             let mut pid = self.pid_nl.load(Ordering::Relaxed);
             if pid == 0 {
                 pid = tree::my();
                 self.pid_nl.store(pid, Ordering::Relaxed);
             }
-            lock(&self.queue_nl).extend(netlink::reply(data, pid));
+            lock(&self.queue_nl).extend(if self.protocol == netlink::NETLINK_SOCK_DIAG {
+                netlink::diag(data, pid)
+            } else {
+                netlink::reply(data, pid)
+            });
             return Ok(data.len());
         }
         if self.protocol == sctp::IPPROTO_SCTP {
@@ -2321,8 +2549,7 @@ impl Socket {
         Ok(true)
     }
 
-    /// Reads: (bytes copied, real message size, source).
-    pub fn recv(&self, buf: &mut [u8], flags: u32) -> Result<(usize, usize, Address), i64> {
+    fn recv_uncounted(&self, buf: &mut [u8], flags: u32) -> Result<(usize, usize, Address), i64> {
         if self.domain == AF_NETLINK {
             return self.receive_netlink(buf, flags);
         }

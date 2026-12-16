@@ -43,7 +43,8 @@ Todo contenedor está en al menos una red y toma una dirección de su subred, co
 - `docker run` sin `--network` usa la `bridge` predeterminada (`172.17.0.0/16`, puerta de enlace `.1`). Una red del usuario sin `--subnet` recibe el siguiente bloque libre (`172.18.0.0/16`, ...), y `--ipv6` sin subred recibe una de `fd00::/8`.
 - Sin dirección fija, el contenedor toma la menor libre de la subred (`ip_range` la acota; la puerta de enlace y los `aux_addresses` quedan fuera). `--ip`, `--ip6`, `ipv4_address` e `ipv6_address` necesitan una red creada con subred, y una dirección en uso se rechaza.
 - Las direcciones IPv6 funcionan como las IPv4: los contenedores se alcanzan por ellas, `accept` y `recvfrom` las informan y el DNS responde `AAAA`.
-- Cada red es una interfaz (`eth0`, `eth1`, ..., o el nombre dado por `interface_name` o `com.docker.network.endpoint.ifname`) con su MAC, MTU y dirección link-local. `ip addr`, `ip route`, `/proc/net/route`, `/proc/net/dev`, `/proc/net/if_inet6`, `/proc/net/ipv6_route` y `/sys/class/net` las muestran.
+- Cada red es una interfaz (`eth0`, `eth1`, ..., o el nombre dado por `interface_name` o `com.docker.network.endpoint.ifname`) con su MAC, MTU y dirección link-local. `ip addr`, `ip route`, `/proc/net/route`, `/proc/net/dev`, `/proc/net/if_inet6`, `/proc/net/ipv6_route` y `/sys/class/net` las muestran, con los bytes y paquetes que enviaron y recibieron los sockets del contenedor.
+- `/proc/net/tcp`, `tcp6`, `udp`, `udp6`, `unix` y `sock_diag` listan los sockets del espacio de nombres de red, así que `netstat` y `ss` funcionan.
 - El host llega al contenedor por sus puertos publicados, y el contenedor ve la puerta de enlace como quien llama.
 - Un contenedor llega a los programas de la máquina como en un host Linux: por su puerta de enlace y las direcciones de la propia máquina (los que escuchan en todas las direcciones, no solo en loopback) y, con `network_mode: host`, por loopback. `--add-host host.docker.internal:host-gateway` (o `extra_hosts`) da nombre a la puerta de enlace del bridge por defecto. Los sockets para esto los crea el loader fuera del AppContainer; no se toca el Firewall de Windows ni su configuración.
 
@@ -53,9 +54,9 @@ Una conexión a la dirección de un contenedor se lleva al puerto real del host 
 
 En un contenedor, Elfo monta su propio `/etc/hosts`, `/etc/hostname` y `/etc/resolv.conf` sobre lo que traiga la imagen, como Docker. Sin `hostname`, el nombre del contenedor es su id corto.
 
-- En las redes del usuario, `/etc/resolv.conf` apunta al servidor DNS integrado, `127.0.0.11`. Responde `A`, `AAAA` y `PTR` para nombres de contenedores, de servicios, alias e ids de los pares en redes compartidas, y pasa los demás nombres a los servidores de `dns` o a los del host. Responde por UDP.
-- Los mismos nombres se escriben además en `/etc/hosts`, que sigue a los contenedores que arrancan y paran. Se añaden las entradas de `extra_hosts`.
-- En la `bridge` predeterminada no hay nombres, como en Docker: solo `--link` los añade.
+- En las redes del usuario, `/etc/resolv.conf` apunta al servidor DNS integrado, `127.0.0.11`. Responde `A`, `AAAA` y `PTR` para nombres de contenedores, de servicios, alias e ids de los pares en redes compartidas, y pasa los demás nombres a los servidores de `dns` o a los del host. Responde por UDP y TCP (una respuesta que no cabe en UDP llega truncada).
+- `/etc/hosts` es como lo escribe Docker: las líneas de loopback y multicast, `extra_hosts` y una línea con el nombre del contenedor por cada dirección suya. Los demás contenedores no se listan: sus nombres vienen del DNS.
+- En la `bridge` predeterminada no hay nombres, como en Docker: solo `--link` los añade, como líneas de `/etc/hosts`. En una red del usuario, `--link` y `links` de Compose añaden un alias en el DNS.
 
 ## Ejemplo de Compose
 
@@ -93,4 +94,4 @@ Aquí `web` resuelve `db` a su dirección en `back` y se conecta; el host llega 
 
 - SCTP (sockets uno a uno y uno a muchos, con límites de mensaje, flujos y protocolo de carga) funciona entre procesos y contenedores; hay una dirección por extremo (sin multihoming), y un socket uno a muchos no pasa a un hijo de fork.
 - A los contenedores `macvlan` e `ipvlan` solo llegan los contenedores de este equipo: ponerlos en la red física necesitaría un controlador de adaptador de red en Windows.
-- Con `network_mode: host`, `netlink` y `/proc/net` muestran los adaptadores del host.
+- Con `network_mode: host`, `netlink` y `/proc/net` muestran los adaptadores del host; las tablas de sockets listan los sockets de los contenedores, no los de los programas de Windows. Las entradas no tienen `TIME_WAIT` ni tamaño de colas, y `netstat -p` solo nombra los sockets de quien lee, porque no se listan los `/proc/<pid>/fd` de otros procesos.

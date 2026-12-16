@@ -258,7 +258,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     } else {
         m.hostname.clone()
     };
-    files::etc::configure(&m.hosts, &m.dns, &m.dns_search, &hostname);
+    files::etc::configure(&m.hosts, &m.dns, &m.dns_search, &hostname, &m.domainname);
     if let Some(p) = crate::status::current_id().and_then(crate::resources::read_hosts) {
         files::etc::set_peers(p);
     }
@@ -274,11 +274,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         // Not on a network of the engine: the interface Docker's default bridge would give.
         crate::ports::set_nics(vec![default_nic(m)]);
     }
-    let address = crate::ports::nics()
-        .iter()
-        .find_map(|n| n.v4.map(|c| c.addr.to_string()))
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    files::etc::install(&address)?;
+    files::etc::install(m.network == crate::compose::Network::Host)?;
     if m.init {
         let cmd = std::iter::once("/sbin/docker-init".to_string())
             .chain(std::iter::once("--".to_string()))

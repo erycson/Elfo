@@ -850,7 +850,20 @@ fn uptime() -> String {
 
 /// The network tables of /proc/net: interfaces, routes and IPv6 addresses.
 fn net(rest: &[&str]) -> Option<Entry> {
-    const FILES: [&str; 4] = ["dev", "if_inet6", "ipv6_route", "route"];
+    const FILES: [&str; 12] = [
+        "dev",
+        "if_inet6",
+        "ipv6_route",
+        "raw",
+        "raw6",
+        "route",
+        "tcp",
+        "tcp6",
+        "udp",
+        "udp6",
+        "unix",
+        "packet",
+    ];
     let [file] = rest else {
         return rest
             .is_empty()
@@ -866,10 +879,11 @@ fn net(rest: &[&str]) -> Option<Entry> {
                  packets errs drop fifo colls carrier compressed\n",
             );
             for i in &interfaces {
+                let [rx, received, tx, sent] = crate::files::socket::table::counters(i.index);
                 t.push_str(&format!(
-                    "{:>6}: {:>7} {:>7}    0    0    0     0          0         0 {:>8} {:>7}    \
-                     0    0    0     0       0          0\n",
-                    i.name, 0, 0, 0, 0
+                    "{:>6}: {rx:>7} {received:>7}    0    0    0     0          0         0 \
+                     {tx:>8} {sent:>7}    0    0    0     0       0          0\n",
+                    i.name
                 ));
             }
             t
@@ -938,9 +952,89 @@ fn net(rest: &[&str]) -> Option<Entry> {
             }
             t
         }
+        "tcp" => sockets_table(6, 2),
+        "tcp6" => sockets_table(6, 10),
+        "udp" => sockets_table(17, 2),
+        "udp6" => sockets_table(17, 10),
+        "raw" => sockets_table(RAW, 2),
+        "raw6" => sockets_table(RAW, 10),
+        "unix" => unix_table(),
+        "packet" => "sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n".into(),
         _ => return None,
     };
     Some(Entry::File(text.into_bytes()))
+}
+
+/// Stands for every raw socket in `sockets_table`.
+const RAW: u32 = 0;
+
+/// `/proc/net/tcp` and its relatives.
+fn sockets_table(protocol: u32, family: u16) -> String {
+    let six = family == 10;
+    let remote = if six { "remote_address" } else { "rem_address" };
+    let mut t = format!(
+        "  sl  local_address {remote}   st tx_queue rx_queue tr tm->when retrnsmt   uid  \
+         timeout inode\n"
+    );
+    // The kernel prints an address as the machine reads it from memory, a word at a time.
+    let hex = |a: &[u8; 16]| {
+        a.as_chunks::<4>()
+            .0
+            .iter()
+            .take(if six { 4 } else { 1 })
+            .map(|w| format!("{:08X}", u32::from_le_bytes(*w)))
+            .collect::<String>()
+    };
+    let mut entries = crate::files::socket::table::entries();
+    entries.retain(|e| {
+        e.family == family
+            && if protocol == RAW {
+                e.kind == 3
+            } else {
+                e.protocol == protocol && e.kind != 3
+            }
+    });
+    for (n, e) in entries.iter().enumerate() {
+        t.push_str(&format!(
+            "{n:>4}: {}:{:04X} {}:{:04X} {:02X} 00000000:00000000 00:00000000 00000000 {:>5}        \
+             0 {} 1 0000000000000000 100 0 0 10 0\n",
+            hex(&e.local),
+            e.local_port,
+            hex(&e.remote),
+            e.remote_port,
+            e.state,
+            e.uid,
+            e.ino
+        ));
+    }
+    t
+}
+
+fn unix_table() -> String {
+    let mut t = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
+    for e in crate::files::socket::table::entries()
+        .iter()
+        .filter(|e| e.family == 1)
+    {
+        let listening = e.state == crate::files::socket::table::LISTEN;
+        let state = if e.state == crate::files::socket::table::ESTABLISHED {
+            3
+        } else {
+            1
+        };
+        let flags = if listening { 0x0001_0000 } else { 0 };
+        // An abstract name starts with a NUL, shown as `@`.
+        let path = String::from_utf8_lossy(&e.path);
+        let path = match path.strip_prefix('\0') {
+            Some(name) => format!("@{name}"),
+            None => path.trim_end_matches('\0').to_string(),
+        };
+        t.push_str(&format!(
+            "0000000000000000: 00000002 00000000 {flags:08X} {:04X} {state:02X} {:>5} {path}\n",
+            e.kind, e.ino
+        ));
+    }
+    t
 }
 
 fn hex128(a: [u8; 16]) -> String {

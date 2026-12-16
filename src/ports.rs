@@ -152,6 +152,7 @@ struct Entry {
 
 struct Network {
     service: u32,
+    project: u64,
     frame: *const Entry,
 }
 
@@ -191,6 +192,7 @@ pub fn join_project(project: &str, service: u32) {
     std::mem::forget(sec);
     *NETWORK.lock().expect("ports") = Some(Network {
         service,
+        project: project_name_hash(project),
         frame: view.base as *const Entry,
     });
 }
@@ -277,6 +279,15 @@ fn served_by(real: u16, udp: bool) -> Option<(u32, u16)> {
             && e.real.load(Ordering::SeqCst) == u32::from(real);
         same.then_some((key >> 16 & 0x3fff, key as u16))
     })
+}
+
+/// The name of a section of memory of this network namespace: the containers that share their
+/// network share it.
+pub fn namespace_name(what: &str) -> String {
+    match NETWORK.lock().expect("ports").as_ref() {
+        Some(n) => format!(r"Local\elfo-{what}-{:016x}-{}", n.project, n.service),
+        None => format!(r"Local\elfo-{what}-tree-{}", tree::root()),
+    }
 }
 
 /// This container's number on the networks; 0 is none.
@@ -392,10 +403,7 @@ pub fn route(h: &mut [u8], udp: bool) -> Result<Route, i64> {
         return Ok(Route::Outside);
     };
     if ip == IpAddr::V4(DNS) && port == 53 && nics().iter().any(|n| n.dns) {
-        // Answered inside the loader; over TCP nobody listens.
-        if !udp {
-            h[2..4].copy_from_slice(&dead_port(false).to_be_bytes());
-        }
+        // Answered inside the loader.
         return Ok(Route::Dns);
     }
     let own = is_own(ip);

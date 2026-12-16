@@ -5,6 +5,8 @@
 //   netaddr host <name> <port>  to a program of the machine: a non-blocking connect, then a
 //                               datagram without connect
 //   netaddr show                interfaces (getifaddrs), /proc/net and resolv.conf
+//   netaddr tables              its own sockets as /proc/net and sock_diag show them
+//   netaddr dnstcp <name>       asks the embedded DNS server over TCP
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netdb.h>
@@ -12,6 +14,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <linux/netlink.h>
+#include <sys/un.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -170,6 +174,96 @@ static int machine(const char *name, const char *port) {
     return 0;
 }
 
+static void diag(int family) {
+    struct {
+        struct nlmsghdr h;
+        unsigned char family, protocol, ext, pad;
+        unsigned states;
+        unsigned char id[48];
+    } q = {{sizeof q, 20, NLM_F_REQUEST | NLM_F_DUMP, 1, 0}, family, IPPROTO_TCP, 0, 0, ~0u, {0}};
+    int s = socket(AF_NETLINK, SOCK_RAW, 4);
+    if (s < 0 || send(s, &q, sizeof q, 0) != sizeof q) die("sock_diag");
+    static unsigned char b[32768];
+    for (;;) {
+        int n = recv(s, b, sizeof b, 0);
+        if (n <= 0) die("recv");
+        for (struct nlmsghdr *h = (void *)b; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_type == NLMSG_DONE) return;
+            if (h->nlmsg_type != 20) die("reply");
+            unsigned char *m = NLMSG_DATA(h);
+            printf("diag state %d sport %d dport %d\n", m[1], m[4] << 8 | m[5], m[6] << 8 | m[7]);
+        }
+    }
+}
+
+static int tables(void) {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(7100)};
+    int l = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (bind(l, (void *)&a, sizeof a) || listen(l, 8)) die("listen");
+    a.sin_port = htons(7101);
+    if (bind(u, (void *)&a, sizeof a)) die("bind");
+    struct sockaddr_un n = {.sun_family = AF_UNIX, .sun_path = "/tables.sock"};
+    int x = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (bind(x, (void *)&n, sizeof n) || listen(x, 1)) die("unix");
+    a.sin_port = htons(7100);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(c, (void *)&a, sizeof a)) die("connect");
+    int s = accept(l, 0, 0);
+    char data[1000] = {0};
+    if (write(c, data, sizeof data) != sizeof data || read(s, data, sizeof data) <= 0) die("data");
+    file("/proc/net/tcp");
+    file("/proc/net/udp");
+    file("/proc/net/unix");
+    file("/proc/net/dev");
+    fflush(stdout);
+    diag(AF_INET);
+    close(l);
+    close(x);
+    fflush(stdout);
+    puts("closed");
+    fflush(stdout);
+    file("/proc/net/unix");
+    return 0;
+}
+
+static int dns_over_tcp(const char *name) {
+    unsigned char q[300] = {0, 0, 0, 7, 1, 0, 0, 1};
+    int at = 14;
+    for (const char *p = name; *p;) {
+        const char *dot = strchr(p, '.');
+        int n = dot ? dot - p : (int)strlen(p);
+        q[at++] = n;
+        memcpy(q + at, p, n);
+        at += n;
+        p += n + (dot != 0);
+    }
+    q[at++] = 0;
+    q[at++] = 0;
+    q[at++] = 1;
+    q[at++] = 0;
+    q[at++] = 1;
+    q[1] = at - 2;
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(53)};
+    inet_pton(AF_INET, "127.0.0.11", &a.sin_addr);
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(s, (void *)&a, sizeof a)) die("connect");
+    if (write(s, q, at) != at) die("write");
+    unsigned char r[512];
+    int got = 0;
+    while (got < 2 || got < 2 + (r[0] << 8 | r[1])) {
+        int n = read(s, r + got, sizeof r - got);
+        if (n <= 0) die("read");
+        got += n;
+    }
+    if (!(r[8] << 8 | r[9])) {
+        puts("no answer");
+        return 1;
+    }
+    printf("tcp dns %d.%d.%d.%d\n", r[got - 4], r[got - 3], r[got - 2], r[got - 1]);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 4 && !strcmp(argv[1], "server")) return server(atoi(argv[2]), atoi(argv[3]));
@@ -177,5 +271,7 @@ int main(int argc, char **argv) {
         return client(argv[2], argv[3], argc > 4 ? AF_INET6 : AF_INET);
     if (argc >= 2 && !strcmp(argv[1], "show")) return show();
     if (argc >= 4 && !strcmp(argv[1], "host")) return machine(argv[2], argv[3]);
+    if (argc >= 2 && !strcmp(argv[1], "tables")) return tables();
+    if (argc >= 3 && !strcmp(argv[1], "dnstcp")) return dns_over_tcp(argv[2]);
     return 2;
 }
