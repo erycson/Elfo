@@ -234,6 +234,7 @@ fn clone_process(
         return -crate::sys::errno::EAGAIN;
     }
     // Held until the child has its copies of the associations.
+    crate::files::socket::table::open();
     let hubs = crate::files::sctp_hubs();
     let held: Vec<_> = hubs.iter().map(|h| h.before_fork()).collect();
     // The child has only this thread: no other can be holding a loader lock.

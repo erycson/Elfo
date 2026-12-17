@@ -12,6 +12,11 @@ All notable changes to this project are written here. The format follows
   cannot pick them. The program still sees every processor (`nproc` is as in Docker). Machines
   with fewer than 4 processors keep all of them.
 
+### Changed
+
+- `fork` followed by `exec` is about 10% faster: the child no longer walks the whole table of
+  socket descriptors, nor opens it again, to announce that it has none.
+
 ### Fixed
 
 - A made-up controller (`ELFO_GAMEPAD_TEST`) was unplugged while its mask file was being

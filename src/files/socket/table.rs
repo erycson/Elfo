@@ -68,6 +68,9 @@ struct Table {
     waits: [Slot; WAITS],
     /// `pid << 32 | descriptor` (0 is free), the socket's inode and its handle in that process.
     descriptors: [[AtomicU64; 3]; DESCRIPTORS],
+    /// Places of `descriptors` from this one on were never taken: a process with no sockets (the
+    /// usual one) looks only at the ones before it, not at the whole table.
+    reached: AtomicU64,
 }
 
 fn table() -> Option<&'static Table> {
@@ -631,19 +634,30 @@ fn windows_sockets() -> Vec<Entry> {
     all
 }
 
+/// Opens the table now: a fork child inherits the mapping, instead of opening the section again.
+pub fn open() {
+    let _ = table();
+}
+
 /// Records the socket descriptors of process `pid`, as `(descriptor, inode, handle)`.
 pub fn set_descriptors(pid: u32, mine: &[(u64, u64, u64)]) {
     let Some(t) = table() else { return };
     let of = |key: u64| (key >> 32) as u32 == pid;
-    for d in &t.descriptors {
+    let reached = (t.reached.load(SeqCst) as usize).min(DESCRIPTORS);
+    for d in &t.descriptors[..reached] {
         if of(d[0].load(SeqCst)) {
             d[0].store(0, SeqCst);
         }
     }
-    let mut places = t.descriptors.iter();
+    let mut places = t.descriptors.iter().enumerate();
     for &(fd, ino, handle) in mine {
         let key = u64::from(pid) << 32 | fd;
-        let taken = places.find(|d| d[0].compare_exchange(0, key, SeqCst, SeqCst).is_ok());
+        let taken = places
+            .find(|(_, d)| d[0].compare_exchange(0, key, SeqCst, SeqCst).is_ok())
+            .map(|(at, d)| {
+                t.reached.fetch_max(at as u64 + 1, SeqCst);
+                d
+            });
         let Some(d) = taken.or_else(|| {
             // Full: take the place of a socket nobody holds any more.
             t.descriptors.iter().find(|d| {
