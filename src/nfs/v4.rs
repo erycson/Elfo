@@ -48,6 +48,9 @@ const ERR_COMPLETE_ALREADY: u32 = 10054;
 const GRACE_WAIT: u32 = 120;
 /// The server restarted and only takes locks back for now.
 const ERR_GRACE: u32 = 10013;
+/// The server is busy (a delegation is being recalled, say): the same request goes again.
+const ERR_DELAY: u32 = 10008;
+const DELAY_TRIES: u32 = 50;
 /// The server no longer knows the client or the state: it restarted or the lease ran out.
 const ERR_STALE_CLIENTID: u32 = 10022;
 const ERR_STALE_STATEID: u32 = 10023;
@@ -144,13 +147,16 @@ fn bitmap(m: &mut Out, numbers: &[u32]) {
 
 fn read_bitmap(r: &mut In) -> Result<Vec<u32>, i64> {
     let mut numbers = Vec::new();
-    for word in 0..r.u32()?.min(8) {
+    for word in 0..r.u32()? {
+        // What lies past the words that name something we know is read and dropped.
         let bits = r.u32()?;
-        numbers.extend(
-            (0..32)
-                .filter(|b| bits & 1 << b != 0)
-                .map(|b| word * 32 + b),
-        );
+        if word < 8 {
+            numbers.extend(
+                (0..32)
+                    .filter(|b| bits & 1 << b != 0)
+                    .map(|b| word * 32 + b),
+            );
+        }
     }
     Ok(numbers)
 }
@@ -369,11 +375,13 @@ impl V4 {
                 return Err(errno(status));
             }
             // A server that restarted waits for locks to be taken back; so does the guest.
-            let again = status == ERR_GRACE && !c.stateful && waited < GRACE_WAIT;
+            let delayed = status == ERR_DELAY && waited < DELAY_TRIES;
+            let again = delayed || status == ERR_GRACE && !c.stateful && waited < GRACE_WAIT;
             waited += u32::from(again);
+            let pause = Duration::from_millis(if delayed { 100 } else { 1000 });
             if self.session.is_none() {
                 if again {
-                    std::thread::sleep(Duration::from_secs(1));
+                    std::thread::sleep(pause);
                     continue;
                 }
                 return Ok(r.0.to_vec());
@@ -387,7 +395,7 @@ impl V4 {
                         *seq += 1;
                     }
                     if again {
-                        std::thread::sleep(Duration::from_secs(1));
+                        std::thread::sleep(pause);
                         continue;
                     }
                     return Ok(results.r.0.to_vec());
@@ -651,7 +659,12 @@ impl V4 {
 
     /// The directory and name of an open file, for a lock: version 4 opens by name.
     fn open_for_lock(&mut self, cred: Cred, l: &Lock) -> Result<Held, i64> {
-        let (_, open, seq) = self.open(cred, &l.parent, &l.name, None, &l.owner.to_be_bytes())?;
+        // Each open is an owner of its own: its sequence starts at 0 whatever came before (the
+        // lock owner is per process, and one process opens many files, and the same one again).
+        self.creations += 1;
+        let mut owner = l.owner.to_be_bytes().to_vec();
+        owner.extend_from_slice(format!("-open-{}", self.creations).as_bytes());
+        let (_, open, seq) = self.open(cred, &l.parent, &l.name, None, &owner)?;
         Ok(Held {
             open,
             lock: None,

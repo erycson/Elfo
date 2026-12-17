@@ -24,6 +24,12 @@ All notable changes to this project are written here. The format follows
   an unread body ends too, so the next request on it is not eaten or mistaken.
 - `start` of a program that is not in the image answers 400, not 404 (which meant "no such
   container").
+- NFS version 4.0: a process that locked a second file, or the same one again, got `EIO` because
+  every `OPEN` of a lock owner started its sequence at 0; each open is now an owner of its own.
+- NFS: a server that answers `NFS4ERR_DELAY` (busy, recalling a delegation) is asked again
+  instead of failing with `EIO`; a bitmap longer than 8 words no longer corrupts the reply.
+- Kerberos `DIR:` identities: the certificate that holds the key is the client's, whatever the
+  order of the files (a folder with `ca.pem` and `client.crt` used to send the authority).
 - `HostConfig.Runtime`, `CgroupnsMode`, `BlkioWeight`, `Annotations` and `StorageOpt` reach the
   container when it is created over the API.
 - A remote build cache (S3, Azure, GitHub Actions, a folder) is only read when each blob matches

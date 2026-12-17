@@ -111,6 +111,23 @@ fn pkcs12(
     Ok((certificates, Some(key)))
 }
 
+/// Puts the certificate of the key first, wherever the files listed it: a folder holds the
+/// authorities too, and the first is taken for the client's.
+fn leaf_first(chain: &mut [CertificateDer<'static>], signer: &Signer) {
+    use ring::signature::KeyPair;
+    let public: &[u8] = match signer {
+        Signer::Rsa(k) => k.public().as_ref(),
+        Signer::Ecdsa(k, ..) => k.public_key().as_ref(),
+    };
+    if public.is_empty() {
+        return;
+    }
+    let owns = |c: &CertificateDer| c.as_ref().windows(public.len()).any(|w| w == public);
+    if let Some(at) = chain.iter().position(owns) {
+        chain[..=at].rotate_right(1);
+    }
+}
+
 fn signer(key: &PrivateKeyDer) -> Result<Signer, String> {
     let der = key.secret_der();
     let rsa = match key {
@@ -179,9 +196,11 @@ impl Identity {
             }
             match key {
                 Some(key) if !chain.is_empty() => {
+                    let signer = signer(&key)?;
+                    leaf_first(&mut chain, &signer);
                     return Ok(Identity {
                         certificates: chain,
-                        signer: signer(&key)?,
+                        signer,
                         anchors,
                         kdc_hostname: settings.kdc_hostname.clone(),
                         bits: if settings.dh_min_bits > 2048 {
