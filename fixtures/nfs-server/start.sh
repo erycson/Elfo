@@ -127,6 +127,7 @@ END
         certificate client client $PKINIT
         cp ca.pem /keys/ca.pem
         cat client.pem clientkey.pem > /keys/client.pem
+        openssl pkcs12 -export -in client.pem -inkey clientkey.pem -certfile ca.pem -passout pass: -out /keys/client.p12
         cd /
     fi
     add alice ""

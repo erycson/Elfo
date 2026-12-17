@@ -245,6 +245,13 @@ fn kerberos_with_a_certificate() {
         kerberos(&server, &home);
         server.fetch("/keys/ca.pem", &home.join("ca.pem"));
         server.fetch("/keys/client.pem", &home.join("client.pem"));
+        server.fetch("/keys/client.p12", &home.join("client.p12"));
+        // The elliptic one is read from a PKCS#12 file, the other from PEM.
+        let identity = if kind == "ec" {
+            "PKCS12:client.p12"
+        } else {
+            "FILE:client.pem"
+        };
         let plain = std::fs::read_to_string(home.join("krb5.conf")).expect("read");
         server.sh("mkdir /export/pk; chmod 777 /export/pk");
         sealed_volume(&home, "pk", "vers=4.2,sec=krb5");
@@ -264,7 +271,7 @@ fn kerberos_with_a_certificate() {
         std::fs::write(
             home.join("krb5.conf"),
             format!(
-                "{plain}[libdefaults]\n pkinit_identities = FILE:client.pem\n \
+                "{plain}[libdefaults]\n pkinit_identities = {identity}\n \
                  pkinit_anchors = FILE:ca.pem\n"
             ),
         )

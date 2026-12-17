@@ -82,8 +82,8 @@ fn files(home: &Path, value: &str) -> Result<Vec<PathBuf>, String> {
         return Ok(found);
     }
     let value = value.strip_prefix("FILE:").unwrap_or(value);
-    if value.starts_with("PKCS11:") || value.starts_with("PKCS12:") || value.starts_with("ENV:") {
-        return Err(format!("{value}: only FILE: and DIR: are read"));
+    if value.starts_with("PKCS11:") || value.starts_with("ENV:") {
+        return Err(format!("{value}: only FILE:, DIR: and PKCS12: are read"));
     }
     Ok(value.split(',').map(|p| home.join(p.trim())).collect())
 }
@@ -92,6 +92,23 @@ fn certificates(data: &[u8]) -> Vec<CertificateDer<'static>> {
     CertificateDer::pem_slice_iter(data)
         .filter_map(Result::ok)
         .collect()
+}
+
+/// The certificates (the leaf first) and the key of a PKCS#12 file with an empty password.
+fn pkcs12(
+    data: &[u8],
+) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
+    let store =
+        p12_keystore::KeyStore::from_pkcs12(data, "", p12_keystore::Pkcs12ImportPolicy::Relaxed)
+            .map_err(|e| format!("not readable without a password: {e}"))?;
+    let (_, chain) = store.private_key_chain().ok_or("it holds no private key")?;
+    let certificates = chain
+        .certs()
+        .iter()
+        .map(|c| CertificateDer::from(c.as_der().to_vec()))
+        .collect();
+    let key = PrivateKeyDer::Pkcs8(chain.key().as_der().to_vec().into());
+    Ok((certificates, Some(key)))
 }
 
 fn signer(key: &PrivateKeyDer) -> Result<Signer, String> {
@@ -140,7 +157,18 @@ impl Identity {
         for value in &settings.identities {
             let mut chain = Vec::new();
             let mut key = None;
-            for path in files(home, value)? {
+            if let Some(name) = value.strip_prefix("PKCS12:") {
+                // MIT's library asks for the password; with no one to ask, it is empty.
+                let path = home.join(name.split(',').next().unwrap_or(name).trim());
+                let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                (chain, key) = pkcs12(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            let paths = if value.starts_with("PKCS12:") {
+                Vec::new()
+            } else {
+                files(home, value)?
+            };
+            for path in paths {
                 match std::fs::read(&path) {
                     Ok(data) => {
                         chain.extend(certificates(&data));
