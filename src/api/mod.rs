@@ -70,7 +70,10 @@ impl From<String> for Failure {
             .collect::<Vec<_>>()
             .join("\n");
         let low = message.to_lowercase();
-        let status = if low.contains("no such")
+        // A program that is not in the image is the container's failure, not a missing object.
+        let status = if low.contains("executable file not found") {
+            400
+        } else if low.contains("no such")
             || low.contains("not found")
             || low.contains("no running container")
         {
@@ -215,9 +218,13 @@ fn serve(state: Arc<State>, stream: Stream) {
     let mut c = Connection::new(stream.clone());
     while let Some(req) = c.next() {
         let upgrade = req.header("upgrade").is_some();
+        let mut failed = false;
         match route(&state, &req, &mut c, &stream) {
             Ok(_) => {}
             Err(Failure(status, message)) => {
+                // What it left unread of the body would be taken for the next request.
+                failed = req.header("content-length").is_some_and(|v| v != "0")
+                    || req.header("transfer-encoding").is_some();
                 let _ = if req.method == "HEAD" {
                     // An answer to HEAD has no body.
                     http::respond(&stream, status, "application/json", "", b"")
@@ -226,8 +233,12 @@ fn serve(state: Arc<State>, stream: Stream) {
                 };
             }
         }
+        // A watcher reads what the client sends until it leaves: the next request would be its
+        // own, so a connection that was watched ends with its answer.
+        let watched = WATCHED.with(|w| w.replace(false)) || failed;
         // A hijacked connection is over with its command.
         if upgrade
+            || watched
             || req
                 .header("connection")
                 .is_some_and(|v| v.eq_ignore_ascii_case("close"))
@@ -294,8 +305,14 @@ pub fn main(args: &[String]) -> i32 {
     0
 }
 
+thread_local! {
+    /// Set by `watch` on the thread that serves the connection.
+    static WATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Raised when the client of an endless answer goes away (it sends nothing meanwhile).
 pub fn watch(s: &Stream) -> Arc<AtomicBool> {
+    WATCHED.with(|w| w.set(true));
     let gone = Arc::new(AtomicBool::new(false));
     let (stream, flag) = (s.clone(), gone.clone());
     std::thread::spawn(move || {

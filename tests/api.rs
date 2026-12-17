@@ -326,6 +326,18 @@ fn containers_over_the_api() {
     assert!(!v.to_string().contains("\"/c\""), "{v}");
     let (status, v) = api.json("POST", "/containers/create?name=c", r#"{"Image":"bb"}"#);
     assert_eq!(status, 201, "{v}");
+    // Its folder is taken by the renamed one, but it is still called `c`.
+    let (_, v) = api.json("GET", "/containers/json?all=1", "");
+    assert!(v.to_string().contains("\"/c\""), "{v}");
+    assert!(!v.to_string().contains("c~1"), "{v}");
+    // A prune that asks for a label nothing has removes nothing.
+    let (status, v) = api.json(
+        "POST",
+        "/containers/prune?filters=%7B%22label%22%3A%5B%22nothing%3Dhas%22%5D%7D",
+        "",
+    );
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["ContainersDeleted"], serde_json::json!([]), "{v}");
     assert_eq!(api.call("DELETE", "/containers/c", b"").0, 204);
     assert_eq!(api.call("POST", "/containers/d/rename?name=c", b"").0, 204);
     let mut tar = tar::Builder::new(Vec::new());

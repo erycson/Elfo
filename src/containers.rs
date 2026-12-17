@@ -535,7 +535,8 @@ pub fn create(
     }
     // The folder of this name may still hold a container that was renamed.
     let _ = fs::remove_file(alias(name));
-    if root().join(name).join("spec").is_file() {
+    let moved = root().join(name).join("spec").is_file();
+    if moved {
         let folder = (1..)
             .map(|n| format!("{name}~{n}"))
             .find(|f| !root().join(f).join("spec").is_file())
@@ -546,6 +547,10 @@ pub fn create(
     fs::create_dir_all(dir(name)).map_err(|e| e.to_string())?;
     // Of two creations at once, one gets the name.
     fs::File::create_new(dir(name).join("spec")).map_err(|_| taken())?;
+    if moved {
+        // The folder is called otherwise; the record says what the container is called.
+        fs::write(dir(name).join("name"), name).map_err(|e| e.to_string())?;
+    }
     let mut s = Fields::new();
     s.insert("file".into(), file.to_string());
     s.insert("service".into(), service.to_string());

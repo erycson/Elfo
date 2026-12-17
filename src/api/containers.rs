@@ -68,7 +68,7 @@ pub fn route(
     match (method, rest) {
         ("GET", ["json"]) => Ok(http::respond_json(s, 200, &list(req))?),
         ("POST", ["create"]) => create(req, conn, s),
-        ("POST", ["prune"]) => prune(s),
+        ("POST", ["prune"]) => prune(s, req),
         ("GET", [id, "json"]) => Ok(http::respond_json(s, 200, &inspect(&find(id)?)?)?),
         ("POST", [id, "start"]) => start(state, &find(id)?, s),
         ("POST", [id, what @ ("stop" | "restart")]) => stop(state, req, &find(id)?, what, s),
@@ -187,10 +187,28 @@ fn options(body: &Value) -> Result<(Vec<String>, Map<String, Value>), Failure> {
         (&host["PidsLimit"], "--pids-limit"),
         (&host["ShmSize"], "--shm-size"),
         (&host["OomScoreAdj"], "--oom-score-adj"),
+        (&host["BlkioWeight"], "--blkio-weight"),
         (&body["StopTimeout"], "--stop-timeout"),
     ] {
         if let Some(n) = value.as_i64().filter(|&n| n != 0) {
             args.push(format!("{flag}={n}"));
+        }
+    }
+    // The Docker CLI sends these as they are; the empty ones are the defaults.
+    for (value, flag) in [
+        (&host["Runtime"], "--runtime"),
+        (&host["CgroupnsMode"], "--cgroupns"),
+    ] {
+        if let Some(v) = value.as_str().filter(|v| !v.is_empty()) {
+            args.push(format!("{flag}={v}"));
+        }
+    }
+    for (value, flag) in [
+        (&host["Annotations"], "--annotation"),
+        (&host["StorageOpt"], "--storage-opt"),
+    ] {
+        for (k, v) in value.as_object().into_iter().flatten() {
+            args.push(format!("{flag}={k}={}", v.as_str().unwrap_or("")));
         }
     }
     if let Some(n) = host["NanoCpus"].as_u64().filter(|&n| n > 0) {
@@ -601,15 +619,21 @@ fn wait(state: &State, req: &Request, name: &str, s: &Stream) -> Reply {
     Ok(out.end()?)
 }
 
-fn prune(s: &Stream) -> Reply {
-    let mut deleted = Vec::new();
-    for name in c::names() {
-        if c::running(&name).is_none() {
-            let id = c::read(&name).get("id").cloned().unwrap_or_default();
-            run(&["rm", &name])?;
-            deleted.push(id);
-        }
+fn prune(s: &Stream, req: &http::Request) -> Reply {
+    // The command knows the filters (`label`, `until`); one it does not know is refused, never
+    // taken for "everything".
+    let mut args = vec!["container".to_string(), "prune".into(), "-f".into()];
+    for (k, v) in req.filters() {
+        args.push("--filter".into());
+        args.push(format!("{k}={v}"));
     }
+    let text = run(&args)?;
+    let deleted: Vec<&str> = text
+        .lines()
+        .skip_while(|l| !l.starts_with("Deleted Containers"))
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .collect();
     Ok(http::respond_json(
         s,
         200,

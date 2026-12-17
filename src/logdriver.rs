@@ -726,7 +726,7 @@ impl Sink {
                                 ca: option("syslog-tls-ca-cert"),
                                 cert: option("syslog-tls-cert"),
                                 key: option("syslog-tls-key"),
-                                skip_verify: option("syslog-tls-skip-verify").is_some(),
+                                skip_verify: truthy("syslog-tls-skip-verify"),
                                 name: None,
                             })?)
                         };

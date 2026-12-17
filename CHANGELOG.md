@@ -14,6 +14,18 @@ All notable changes to this project are written here. The format follows
   option.
 - A stage built `FROM` another stage no longer inherits its `ARG`s (only the `ENV`), as in Docker.
 - `ADD --chown` now owns the files an archive unpacks, as in Docker.
+- `--log-opt syslog-tls-skip-verify=false` no longer turns the certificate check off.
+- `docker container prune --filter ...` over the API honours `label` and `until`; before, it
+  removed every stopped container.
+- `docker push repo:tag` finds an image that only has that tag.
+- A container created with a name whose folder a renamed container holds is listed under its
+  own name, not as `name~1`.
+- A connection that followed `logs` or `events` ends with its answer, and one that failed with
+  an unread body ends too, so the next request on it is not eaten or mistaken.
+- `start` of a program that is not in the image answers 400, not 404 (which meant "no such
+  container").
+- `HostConfig.Runtime`, `CgroupnsMode`, `BlkioWeight`, `Annotations` and `StorageOpt` reach the
+  container when it is created over the API.
 - A remote build cache (S3, Azure, GitHub Actions, a folder) is only read when each blob matches
   its digest; before, only a registry was checked.
 

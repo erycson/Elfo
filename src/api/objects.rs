@@ -472,7 +472,12 @@ fn image_route(req: &Request, conn: &mut Connection, s: &Stream, rest: &[&str]) 
         _ => {
             let (name, action) =
                 split(rest).ok_or_else(|| Failure(404, "page not found".into()))?;
-            let name = find_image(&name)?;
+            // `push` names the repository and sends the tag apart.
+            let tagged = match req.param("tag").filter(|t| !t.is_empty()) {
+                Some(t) if action == "push" => format!("{name}:{t}"),
+                _ => name,
+            };
+            let name = find_image(&tagged)?;
             match (method, action.as_str()) {
                 ("GET", "json") => {
                     let v = images::inspect_json(&name)?;
@@ -481,11 +486,7 @@ fn image_route(req: &Request, conn: &mut Connection, s: &Stream, rest: &[&str]) 
                 ("GET", "history") => history(s, &name),
                 ("GET", "get") => save(s, &[&name]),
                 ("POST", "push") => {
-                    let full = match req.param("tag").filter(|t| !t.is_empty()) {
-                        Some(t) => format!("{name}:{t}"),
-                        None => name,
-                    };
-                    progress(s, &["push".into(), full], registry_login(req), "status")
+                    progress(s, &["push".into(), name], registry_login(req), "status")
                 }
                 ("POST", "tag") => {
                     let repo = req
