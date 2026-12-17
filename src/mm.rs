@@ -1903,6 +1903,7 @@ pub fn brk(addr: u64) -> i64 {
             // As on Linux, the pages above the break are gone: the heap grows back with zeros,
             // which `calloc` counts on.
             let n = st.heap_committed - want;
+            crate::charge::freeing(want, n);
             // SAFETY: committed pages of the heap, above the new break.
             if unsafe { VirtualFree(want as *mut c_void, n as usize, MEM_DECOMMIT) } == 0 {
                 return st.brk as i64;

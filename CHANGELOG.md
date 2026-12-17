@@ -37,6 +37,13 @@ All notable changes to this project are written here. The format follows
   the device and the effect table in opposite orders).
 - A controller that appears while the list of devices is read is no longer taken for unplugged,
   and one plugged again in the same run gets its effects cleared.
+- The monitor of a container with a memory limit and several processes looked at them a thousand
+  times a second even when nothing moved (about 4% of a core, idle). It now looks less often
+  while the memory, the records and the processes stay as they were, and goes back to the short
+  pause at the first change.
+- The accounting of a process is turned off when the limit is removed, so its exits do not wait
+  for an answer that no one gives.
+- A shrinking `brk` is discounted from the memory charged to the container, as `munmap` is.
 - `HostConfig.Runtime`, `CgroupnsMode`, `BlkioWeight`, `Annotations` and `StorageOpt` reach the
   container when it is created over the API.
 - A remote build cache (S3, Azure, GitHub Actions, a folder) is only read when each blob matches

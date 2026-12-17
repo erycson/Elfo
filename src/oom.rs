@@ -456,6 +456,10 @@ struct Monitor {
     /// charges kill again, as on Linux.
     held: usize,
     reported: (u64, usize),
+    /// Looks in a row at which nothing moved: the pause grows while they pile up.
+    calm: u32,
+    /// What the processes held and recorded at the last look.
+    last: (usize, u64, usize),
 }
 
 impl Monitor {
@@ -801,19 +805,43 @@ impl Monitor {
             }
             let handles: Vec<HANDLE> = self.processes.values().map(|p| p.handle).collect();
             handles.into_iter().for_each(|h| self.priorities(h));
+            // The loop does not look at an idle container, and the processes would go on
+            // waiting for an answer at every exit: turn their accounting off now.
+            if self.group.idle() {
+                self.hear();
+                self.answer();
+            }
         }
     }
 
     /// Milliseconds until the next look: sooner the closer the container is to its limit.
-    fn pause(&self) -> u32 {
+    fn pause(&mut self) -> u32 {
         if self.group.idle() {
             return 250;
         }
         let resident: usize = self.processes.values().map(|p| p.private + p.shared).sum();
-        match self.group.memory {
-            0 => 250,
+        let base = match self.group.memory {
+            0 => return 250,
             m if resident > m / 4 || self.processes.len() > 1 => 1,
             _ => 4,
+        };
+        // A container whose processes hold the same memory, record nothing and come and go
+        // never is not looked at a thousand times a second: any change brings the short pause
+        // back. What a process records waits at most this long, once.
+        let read: u64 = self.processes.values().map(|p| p.read).sum();
+        let now = (resident, read, self.processes.len());
+        let moved =
+            now.1 != self.last.1 || now.2 != self.last.2 || now.0.abs_diff(self.last.0) > 256 << 10;
+        self.last = now;
+        self.calm = if moved {
+            0
+        } else {
+            self.calm.saturating_add(1)
+        };
+        match self.calm {
+            0..=200 => base,
+            201..=1000 => base.max(10),
+            _ => base.max(40),
         }
     }
 }
@@ -858,6 +886,8 @@ pub fn wait(
         swap: 0,
         held: 0,
         reported: (0, 0),
+        calm: 0,
+        last: (0, 0, 0),
     };
     // SAFETY: an unnamed timer, closed below.
     let timer = unsafe {
@@ -879,7 +909,8 @@ pub fn wait(
             m.report();
         }
         // A wait of a few milliseconds is only that short on a high resolution timer.
-        let pause = -i64::from(m.pause()) * 10_000;
+        let wait = m.pause();
+        let pause = -i64::from(wait) * 10_000;
         // SAFETY: the caller's process handle and the timer made above.
         unsafe {
             if !timer.is_null()
@@ -888,7 +919,7 @@ pub fn wait(
                 let both = [process, timer];
                 WaitForMultipleObjects(2, both.as_ptr(), 0, INFINITE);
             } else {
-                WaitForSingleObject(process, m.pause());
+                WaitForSingleObject(process, wait);
             }
         }
         let mut first_gone = false;
