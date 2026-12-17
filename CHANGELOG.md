@@ -6,6 +6,8 @@ All notable changes to this project are written here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-17
+
 ### Fixed
 
 - `ADD httpd.conf /etc/` was taken for a URL because the name starts with `http`; only `http://`
