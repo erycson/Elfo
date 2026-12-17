@@ -868,8 +868,6 @@ struct Base {
     nodes: Nodes,
     cfg: Config,
     layers: Vec<std::rc::Rc<Vec<u8>>>,
-    /// The `ARG`s a stage built on this one sees.
-    args: BTreeMap<String, String>,
     /// Stands for its content in the build cache.
     key: String,
 }
@@ -897,7 +895,6 @@ fn load_image(name: &str, pull: bool) -> Result<Base, String> {
             nodes: Nodes::new(),
             cfg: Config::default(),
             layers: Vec::new(),
-            args: BTreeMap::new(),
             key: "scratch".into(),
         });
     }
@@ -985,7 +982,6 @@ fn base_of(bytes: &[u8]) -> Result<Base, String> {
             .collect(),
         cfg: img.config,
         layers: layers.into_iter().map(std::rc::Rc::new).collect(),
-        args: BTreeMap::new(),
         key: img.id,
     })
 }
@@ -998,7 +994,7 @@ fn named_context(value: &str, pull: bool) -> Result<Base, String> {
     if let Some(layout) = value.strip_prefix("oci-layout://") {
         return layout_image(layout);
     }
-    let folder = if crate::builder::is_git(value) || value.starts_with("http") {
+    let folder = if crate::builder::is_git(value) || crate::builder::is_url(value) {
         Some(crate::builder::context_dir(value)?)
     } else {
         None
@@ -1019,7 +1015,6 @@ fn named_context(value: &str, pull: bool) -> Result<Base, String> {
         layers: vec![std::rc::Rc::new(image::layer_of(&all))],
         nodes,
         cfg: Config::default(),
-        args: BTreeMap::new(),
         key,
     })
 }
@@ -1318,7 +1313,6 @@ impl Builder<'_> {
                 nodes: s.nodes.clone(),
                 cfg: s.cfg.clone(),
                 layers: s.layers.clone(),
-                args: s.args.clone(),
                 key: s.key.clone(),
             });
         }
@@ -1592,7 +1586,7 @@ impl Builder<'_> {
             }
         } else {
             for s in &words {
-                if inst == "ADD" && (crate::builder::is_git(s) || s.starts_with("http")) {
+                if inst == "ADD" && (crate::builder::is_git(s) || crate::builder::is_url(s)) {
                     let (u, g) = owner.unwrap_or((0, 0));
                     if crate::builder::is_git(s) {
                         let git = crate::builder::GitSource::parse(s)
@@ -2098,7 +2092,8 @@ fn stages(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
         if inst == "FROM" {
             let (base, stage_name) = from_of(&rest, &b.globals).map_err(context)?;
             let base = b.base(&base).map_err(context)?;
-            let mut args = base.args.clone();
+            // Only what the base put in its environment passes on: an ARG belongs to its stage.
+            let mut args: BTreeMap<String, String> = BTreeMap::new();
             for (k, v) in &base.cfg.env {
                 args.insert(k.clone(), v.clone());
             }

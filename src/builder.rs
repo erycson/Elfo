@@ -527,6 +527,11 @@ fn scratch(tag: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// Whether an `ADD` source is a URL (a name that only starts with `http` is a file).
+pub fn is_url(s: &str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
 /// Whether a context or an `ADD` source is a git repository.
 pub fn is_git(s: &str) -> bool {
     let repository = s.split(['#', '?']).next().unwrap_or(s);
@@ -626,6 +631,10 @@ impl GitSource {
     /// Clones into a scratch folder. Returns the folder asked for and the one to remove.
     /// `token` is the file of the `GIT_AUTH_TOKEN` secret.
     pub fn fetch(&self, token: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
+        // What git reads as an option (`--upload-pack=...`) is not a repository or a ref.
+        if self.url.starts_with('-') || self.reference.starts_with('-') {
+            return Err(format!("not a git repository or ref: {}", self.reference));
+        }
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = scratch(&format!("git{n}"))?;
@@ -1131,6 +1140,20 @@ fn run(a: &[String]) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_name_that_starts_with_http_is_a_file() {
+        assert!(is_url("https://example.com/a.tar"));
+        assert!(is_url("http://example.com/a"));
+        assert!(!is_url("httpd.conf"));
+        assert!(!is_url("http-proxy/cfg"));
+    }
+
+    #[test]
+    fn a_git_source_that_looks_like_an_option_is_refused() {
+        let hostile = GitSource::parse("https://example.com/r.git#--upload-pack=x");
+        assert!(hostile.fetch(None).is_err());
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_string()).collect()

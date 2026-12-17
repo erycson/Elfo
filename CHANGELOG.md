@@ -4,6 +4,16 @@ All notable changes to this project are written here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `ADD httpd.conf /etc/` was taken for a URL because the name starts with `http`; only `http://`
+  and `https://` are URLs again.
+- A git `ADD`/context whose URL or ref starts with `-` is refused instead of reaching `git` as an
+  option.
+- A stage built `FROM` another stage no longer inherits its `ARG`s (only the `ENV`), as in Docker.
+
 ## [0.2.1] - 2026-12-16
 
 ### Added
