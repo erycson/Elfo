@@ -557,3 +557,100 @@ fn awslogs_takes_the_role_of_the_instance() {
         assert!(requests.contains(part), "{part} not in {requests}");
     }
 }
+
+/// A raw HTTP request to `port` on the loopback; the answer, headers included.
+fn raw(port: u16, request: &str) -> String {
+    let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return String::new();
+    };
+    let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = c.write_all(request.as_bytes());
+    let mut answer = Vec::new();
+    let _ = c.read_to_end(&mut answer);
+    String::from_utf8_lossy(&answer).to_string()
+}
+
+/// The events of a real CloudWatch Logs implementation (LocalStack) are the ones sent.
+#[test]
+fn awslogs_against_a_real_cloudwatch_service() {
+    use std::os::windows::process::CommandExt;
+    let docker = |args: &[&str]| {
+        Command::new("docker")
+            .args(args)
+            .creation_flags(0x0800_0000)
+            .output()
+    };
+    let have = docker(&["image", "inspect", "localstack/localstack:3.8"])
+        .is_ok_and(|o| o.status.success());
+    let home = folder("home-localstack");
+    if !have || !image(&home, "localstack") {
+        return;
+    }
+    let name = format!("elfo-localstack-{}", std::process::id());
+    let started = docker(&[
+        "run",
+        "-d",
+        "--rm",
+        "--name",
+        &name,
+        "-p",
+        "127.0.0.1::4566",
+        "-e",
+        "SERVICES=logs",
+        "localstack/localstack:3.8",
+    ])
+    .expect("docker");
+    assert!(started.status.success(), "{started:?}");
+    let stop = || {
+        let _ = docker(&["rm", "-f", &name]);
+    };
+    let mapped = docker(&["port", &name, "4566/tcp"]).expect("docker");
+    let port: u16 = String::from_utf8_lossy(&mapped.stdout)
+        .trim()
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| {
+            stop();
+            panic!("no port for the service")
+        });
+    let deadline = std::time::Instant::now() + Duration::from_secs(150);
+    while !raw(port, "GET /_localstack/health HTTP/1.0\r\nHost: x\r\n\r\n").contains(" 200 ") {
+        if std::time::Instant::now() > deadline {
+            stop();
+            panic!("the service did not start");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let endpoint = format!("awslogs-endpoint=http://127.0.0.1:{port}");
+    let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["run", "--rm", "--log-driver", "awslogs"])
+        .args(["--log-opt", &endpoint])
+        .args(["--log-opt", "awslogs-region=us-east-1"])
+        .args(["--log-opt", "awslogs-group=real-group"])
+        .args(["--log-opt", "awslogs-create-group=true"])
+        .args(["--log-opt", "awslogs-stream=real-stream"])
+        .args(["--log-opt", "awslogs-datetime-format=%Y-%m-%d"])
+        .args(["bb", "sh", "-c"])
+        .arg("echo '2024-01-31 first'; echo '  more'; echo '2024-02-01 second'")
+        .env("ELFO_HOME", &home)
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the loader");
+    let body = r#"{"logGroupName":"real-group","logStreamName":"real-stream"}"#;
+    let request = format!(
+        "POST / HTTP/1.0\r\nHost: x\r\nContent-Type: application/x-amz-json-1.1\r\n\
+         X-Amz-Target: Logs_20140328.GetLogEvents\r\n\
+         Authorization: AWS4-HMAC-SHA256 Credential=test/20240101/us-east-1/logs/aws4_request, \
+         SignedHeaders=host, Signature=0\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let events = raw(port, &request);
+    stop();
+    assert!(o.status.success(), "{}", describe(&o));
+    for part in ["2024-01-31 first\\n  more", "2024-02-01 second"] {
+        assert!(events.contains(part), "{part} not in {events}");
+    }
+}
