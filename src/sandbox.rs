@@ -533,7 +533,13 @@ impl JobLimits {
         JobLimits {
             memory: (memory > 0).then_some(memory),
             processes: limit(VAR_PROCESSES, LIMIT_PROCESSES),
-            cpuset: env::var(VAR_CPUSET).ok().and_then(|v| v.parse().ok()),
+            // The first two processors are Windows's: an explicit set loses them, and one made
+            // only of them is as if none had been given.
+            cpuset: env::var(VAR_CPUSET)
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|m| m & !(crate::cpusets::reserved_mask() as usize))
+                .filter(|&m| m != 0),
             rate: env::var(VAR_CPU_RATE).ok().and_then(|v| v.parse().ok()),
             weight: env::var(VAR_CPU_WEIGHT).ok().and_then(|v| v.parse().ok()),
         }
@@ -545,10 +551,14 @@ impl JobLimits {
         if self.cpuset.is_some() {
             return Some(Vec::new());
         }
+        let Some(rate) = self.rate else {
+            // No quota: every processor but the ones of Windows.
+            return Some(crate::cpusets::allowed());
+        };
         // The rate is in hundredths of a percent of the machine.
         // SAFETY: no preconditions.
         let all = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
-        let cpus = f64::from(self.rate?) * f64::from(all) / 10_000.0;
+        let cpus = f64::from(rate) * f64::from(all) / 10_000.0;
         // Process ids are multiples of 4.
         Some(crate::cpusets::pick(cpus, seed / 4))
     }

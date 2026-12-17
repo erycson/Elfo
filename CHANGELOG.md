@@ -4,6 +4,20 @@ All notable changes to this project are written here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-16
+
+### Added
+
+- Logical processors 0 and 1 belong to Windows: no container process runs on them, and `cpuset`
+  cannot pick them. The program still sees every processor (`nproc` is as in Docker). Machines
+  with fewer than 4 processors keep all of them.
+
+### Fixed
+
+- A made-up controller (`ELFO_GAMEPAD_TEST`) was unplugged while its mask file was being
+  rewritten, which made `tests/input.rs` fail now and then. This failed the build of v0.2.0, so
+  that version has no published release; 0.2.1 is the first with this content.
+
 ## [0.2.0] - 2026-12-16
 
 This release closes the gaps with Docker that were listed in the compatibility pages, and adds

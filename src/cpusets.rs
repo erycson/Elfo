@@ -10,14 +10,20 @@ use windows_sys::Win32::System::SystemInformation::{
     CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessDefaultCpuSets, SetProcessDefaultCpuSets,
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessDefaultCpuSets,
+    SetProcessDefaultCpuSets,
 };
 
 /// Fewest processors in a group: parallel work still has room to run at once.
 const FEWEST: usize = 8;
 
-/// `(id, efficiency class)` of the processors of the first group, in order.
-fn processors() -> Vec<(u32, u8)> {
+/// The logical processors that belong to Windows: 0 and 1 are never used by a container. On a
+/// machine with fewer than four there would be too little left, so nothing is reserved.
+const RESERVED: u32 = 2;
+const LEAST: usize = 4;
+
+/// `(id, efficiency class, index)` of the processors of the first group, in order.
+fn everything() -> Vec<(u32, u8, u8)> {
     let mut size = 0;
     // SAFETY: asks for the size only.
     unsafe {
@@ -44,7 +50,7 @@ fn processors() -> Vec<(u32, u8)> {
             // SAFETY: the variant of this type of record.
             let set = unsafe { one.Anonymous.CpuSet };
             if set.Group == 0 {
-                found.push((set.Id, set.EfficiencyClass));
+                found.push((set.Id, set.EfficiencyClass, set.LogicalProcessorIndex));
             }
         }
         if one.Size == 0 {
@@ -53,6 +59,35 @@ fn processors() -> Vec<(u32, u8)> {
         at += one.Size as usize;
     }
     found
+}
+
+/// `(id, efficiency class)` of the processors that containers may use.
+fn processors() -> Vec<(u32, u8)> {
+    let all = everything();
+    let reserve = all.len() >= LEAST;
+    all.into_iter()
+        .filter(|c| !reserve || u32::from(c.2) >= RESERVED)
+        .map(|c| (c.0, c.1))
+        .collect()
+}
+
+/// The bits of an affinity mask that belong to Windows, none on a small machine.
+pub fn reserved_mask() -> u64 {
+    // SAFETY: no preconditions.
+    let n = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+    if (n as usize) < LEAST {
+        0
+    } else {
+        (1u64 << RESERVED) - 1
+    }
+}
+
+/// Every processor a container may use, as CPU Set ids; empty when none is reserved.
+pub fn allowed() -> Vec<u32> {
+    if reserved_mask() == 0 {
+        return Vec::new();
+    }
+    processors().into_iter().map(|c| c.0).collect()
 }
 
 /// The group, of those among the fastest processors, for a quota of `cpus`; `seed` spreads the
@@ -70,7 +105,8 @@ fn group(all: &[(u32, u8)], cpus: f64, seed: u32) -> Vec<u32> {
 
 /// The processors for a container limited to `cpus`.
 pub fn pick(cpus: f64, seed: u32) -> Vec<u32> {
-    group(&processors(), cpus, seed)
+    let chosen = group(&processors(), cpus, seed);
+    if chosen.is_empty() { allowed() } else { chosen }
 }
 
 /// Sets the processors of a process; empty removes the restriction.
@@ -82,6 +118,16 @@ pub fn set(process: HANDLE, ids: &[u32]) {
     };
     // SAFETY: a list of the given length. A refusal leaves the process where it was.
     unsafe { SetProcessDefaultCpuSets(process, first, ids.len() as u32) };
+}
+
+/// Keeps this process off the processors of Windows too: the broker of the containers and the
+/// commands, which the containers it starts follow.
+pub fn keep_windows_free() {
+    let ids = allowed();
+    if !ids.is_empty() {
+        // SAFETY: the pseudo handle of this process.
+        set(unsafe { GetCurrentProcess() }, &ids);
+    }
 }
 
 /// Gives a forked child the processors of this one: Windows does not pass them on.

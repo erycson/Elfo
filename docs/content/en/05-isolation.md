@@ -61,7 +61,7 @@ A file or folder **moved** into a volume keeps the permissions it had before. Wh
 | `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Job limit on active processes |
 | `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Job CPU hard cap. Without `cpuset`, the processes also keep to a small group of performance processors (CPU Sets; `nproc` still shows them all), so that wakes do not cross the whole machine |
 | `cpu_shares` | Job CPU weight |
-| `cpuset`, `cpu_count` | Job CPU affinity |
+| `cpuset`, `cpu_count` | Job CPU affinity. Logical processors 0 and 1 belong to Windows: a container never runs on them (and an affinity that names them loses them), while the guest still sees every processor, as in Docker. A machine with fewer than four keeps them all |
 | `ulimits`, `shm_size`, `blkio_config` rates | Enforced by the loader: open files, file size, processes, `/dev/shm` size, I/O rate |
 | `mem_reservation`, `mem_swappiness` | The reservation is a hard working set minimum; swappiness sets the memory priority of the pages |
 | `blkio_config` weight and per-device weight, `--blkio-weight`, `--blkio-weight-device` | Containers doing disk I/O at the same time share it in proportion to their weights (100 without one), scheduled by the loader. They see one disk, so its per-device entry replaces the weight |

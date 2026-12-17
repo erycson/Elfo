@@ -97,6 +97,7 @@ use std::path::Path;
 use std::process::exit;
 
 fn main() {
+    cpusets::keep_windows_free();
     api::remember_environment();
     if env::args().nth(1).as_deref() == Some(audio::midi::HUB) {
         audio::midi::hub();

@@ -61,7 +61,7 @@ guest 自己打开其卷中的文件，速度与原生 Windows 程序相同。�
 | `pids_limit`、`deploy.resources.limits.pids`、`--pids-limit` | Job 的活动进程数限制 |
 | `cpus`、`cpu_quota`/`cpu_period`、`cpu_percent`、`deploy.resources.limits.cpus` | Job 的 CPU 硬上限。没有 `cpuset` 时，进程还会固定在一小组性能核心上（CPU Sets；`nproc` 仍显示全部处理器），让唤醒不必跨越整台机器 |
 | `cpu_shares` | Job 的 CPU 权重 |
-| `cpuset`、`cpu_count` | Job 的 CPU 亲和性 |
+| `cpuset`、`cpu_count` | Job 的 CPU 亲和性。逻辑处理器 0 和 1 属于 Windows：容器从不在它们上运行（指定它们的亲和性会丢掉这两个），来宾仍与 Docker 一样看到全部处理器。少于四个处理器的机器保留全部 |
 | `ulimits`、`shm_size`、`blkio_config` 速率 | 由加载器执行：打开文件数、文件大小、进程数、`/dev/shm` 大小、I/O 速率 |
 | `mem_reservation`、`mem_swappiness` | 预留值是工作集的硬性下限；swappiness 设置页面的内存优先级 |
 | `blkio_config` 权重与按设备权重、`--blkio-weight`、`--blkio-weight-device` | 同时做磁盘 I/O 的容器按权重比例分享磁盘（未设置时为 100），由加载器调度。容器只看到一块磁盘，因此该磁盘的按设备条目会取代权重 |

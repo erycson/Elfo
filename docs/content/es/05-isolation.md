@@ -61,7 +61,7 @@ Un archivo o carpeta **movido** dentro de un volumen conserva los permisos que t
 | `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Límite del Job para procesos activos |
 | `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Tope estricto de CPU en el Job. Sin `cpuset`, los procesos además se quedan en un grupo pequeño de procesadores de rendimiento (CPU Sets; `nproc` sigue mostrándolos todos), para que los despertares no crucen toda la máquina |
 | `cpu_shares` | Peso de CPU en el Job |
-| `cpuset`, `cpu_count` | Afinidad de CPU en el Job |
+| `cpuset`, `cpu_count` | Afinidad de CPU en el Job. Los procesadores lógicos 0 y 1 son de Windows: un contenedor nunca se ejecuta en ellos (y una afinidad que los nombra los pierde), pero el invitado sigue viendo todos los procesadores, como en Docker. Un equipo con menos de cuatro los conserva todos |
 | `ulimits`, `shm_size`, tasas de `blkio_config` | Los aplica el cargador: archivos abiertos, tamaño de archivo, procesos, tamaño de `/dev/shm`, tasa de E/S |
 | `mem_reservation`, `mem_swappiness` | La reserva es un mínimo estricto de working set; swappiness fija la prioridad de memoria de las páginas |
 | Peso y peso por dispositivo de `blkio_config`, `--blkio-weight`, `--blkio-weight-device` | Los contenedores que hacen E/S de disco a la vez lo reparten en proporción a sus pesos (100 sin peso), planificados por el cargador. Ven un solo disco, así que su entrada por dispositivo sustituye al peso |
