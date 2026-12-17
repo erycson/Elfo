@@ -8,6 +8,10 @@ All notable changes to this project are written here. The format follows
 
 ### Added
 
+- `scripts/check-release.ps1`, run first by every release: the version is newer than the last
+  tag and the same in `Cargo.lock`, the changelog has its dated section, the commits since the
+  last tag are Conventional Commits, and the documentation builds in the four languages showing
+  that version.
 - Logical processors 0 and 1 belong to Windows: no container process runs on them, and `cpuset`
   cannot pick them. The program still sees every processor (`nproc` is as in Docker). Machines
   with fewer than 4 processors keep all of them.

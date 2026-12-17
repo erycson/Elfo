@@ -33,6 +33,10 @@ $version = $Matches[1]
 if ($Tag -and $Tag -ne "v$version") { throw "tag $Tag does not match version $version of Cargo.toml" }
 $Tag = "v$version"
 
+# What every release must have in order, before the long steps.
+& (Join-Path $PSScriptRoot 'check-release.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'check-release.ps1 failed' }
+
 $dist = Join-Path $root 'target\dist'
 # The published executable must not carry the paths of who built it.
 $flags = $env:RUSTFLAGS

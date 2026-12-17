@@ -28,6 +28,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Version, changelog, commits and documentation in order, before the long steps.
+      - name: Check the release
+        shell: pwsh
+        run: ./scripts/check-release.ps1
+
       # What the tests run: programs compiled with Zig and binaries of Alpine.
       - name: Get the test fixtures
         shell: pwsh
