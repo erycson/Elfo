@@ -493,13 +493,26 @@ fn made_up() -> Option<u32> {
     let value = ON
         .get_or_init(|| std::env::var_os("ELFO_GAMEPAD_TEST"))
         .as_ref()?;
+    // A program that rewrites the file empties it first, and Windows may refuse the read while it
+    // is open for writing:
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     Some(if value == "1" {
         1
     } else {
-        std::fs::read_to_string(value)
+        let read = std::fs::read_to_string(value)
             .ok()
-            .and_then(|t| t.trim().parse().ok())
-            .unwrap_or(0)
+            .and_then(|t| t.trim().parse().ok());
+        match read {
+            Some(mask) => {
+                LAST.store(mask, std::sync::atomic::Ordering::Relaxed);
+                mask
+            }
+            // Empty, or held open by the writer for a moment: not an unplugging.
+            None if std::path::Path::new(value).exists() => {
+                LAST.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            None => 0,
+        }
     })
 }
 
