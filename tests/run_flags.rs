@@ -797,7 +797,7 @@ fn volume_case_and_cpus() {
             "run",
             "--rm",
             "--cpuset-cpus",
-            "0",
+            "2",
             "bb:1",
             "/bin/busybox",
             "grep",
@@ -805,7 +805,8 @@ fn volume_case_and_cpus() {
             "/proc/self/status",
         ],
     );
-    assert_eq!(out, "Cpus_allowed:\t1\nCpus_allowed_list:\t0\n");
+    // Processors 0 and 1 are Windows's, so the test asks for the third.
+    assert_eq!(out, "Cpus_allowed:\t4\nCpus_allowed_list:\t2\n");
     let _ = std::fs::remove_dir_all(&root);
 }
 
