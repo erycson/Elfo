@@ -230,6 +230,49 @@ fn kerberos(server: &Ganesha, home: &std::path::Path) {
     server.fetch("/keys/krb5cc_1000", &home.join("krb5cc_1000"));
 }
 
+/// The machine proves who it is with its certificate (PKINIT): the key of its keytab is stale.
+#[test]
+fn kerberos_with_a_certificate() {
+    for (kind, smallest) in [("rsa", "2048"), ("ec", "4096")] {
+        let env = (format!("PKINIT={kind}"), format!("DH_MIN={smallest}"));
+        let args = ["-e", "SEC=krb5", "-e", &env.0, "-e", &env.1];
+        let Some(server) = Ganesha::start("krb5", &args) else {
+            return;
+        };
+        let Some(home) = image("ganesha-pkinit") else {
+            return;
+        };
+        kerberos(&server, &home);
+        server.fetch("/keys/ca.pem", &home.join("ca.pem"));
+        server.fetch("/keys/client.pem", &home.join("client.pem"));
+        let plain = std::fs::read_to_string(home.join("krb5.conf")).expect("read");
+        server.sh("mkdir /export/pk; chmod 777 /export/pk");
+        sealed_volume(&home, "pk", "vers=4.2,sec=krb5");
+        let args = [
+            "run",
+            "--rm",
+            "-v",
+            "pk:/n",
+            "bb:1",
+            "sh",
+            "-c",
+            "echo sealed > /n/pk/f && cat /n/pk/f",
+        ];
+        // Without the certificate the stale key is refused.
+        let o = command(&home, &args).output().expect("run the loader");
+        assert!(!o.status.success(), "{kind}: mounted with a stale key");
+        std::fs::write(
+            home.join("krb5.conf"),
+            format!(
+                "{plain}[libdefaults]\n pkinit_identities = FILE:client.pem\n \
+                 pkinit_anchors = FILE:ca.pem\n"
+            ),
+        )
+        .expect("write");
+        assert_eq!(ok(&home, &args), "sealed\n", "{kind}");
+    }
+}
+
 /// A volume whose server is `nfs.elfo.test`, reached on the loopback.
 fn sealed_volume(home: &std::path::Path, name: &str, options: &str) {
     let o = format!("o=addr=127.0.0.1,port=32049,mountport=32048,{options}");

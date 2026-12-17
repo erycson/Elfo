@@ -3,7 +3,9 @@
 # GRACE: seconds of the grace period, in which clients take their locks back (none without it).
 # SEC: the security flavors of the export. With krb5 among them, an MIT KDC of the realm
 # ELFO.TEST runs here too and leaves the client's keys in /keys. ENCTYPE: the only enctype of the
-# keys and of the tickets.
+# keys and of the tickets. PKINIT: `rsa` or `ec`, the kind of the client's key; the key in its
+# keytab is then stale, so that only its certificate proves who it is. DH_MIN: the smallest
+# Diffie-Hellman group the KDC takes.
 set -e
 SEC=${SEC:-sys}
 if [ -n "$GRACE" ]; then
@@ -62,6 +64,14 @@ END
         max_life = ${MAX_LIFE:-10h}
     }
 END
+    if [ -n "$PKINIT" ]; then
+        cat >> /etc/krb5kdc/kdc.conf <<END
+[kdcdefaults]
+    pkinit_identity = FILE:/etc/krb5kdc/kdc.pem,/etc/krb5kdc/kdckey.pem
+    pkinit_anchors = FILE:/etc/krb5kdc/ca.pem
+    pkinit_dh_min_bits = ${DH_MIN:-2048}
+END
+    fi
     if [ ! -e /keys/krb5cc_1000 ]; then
     kdb5_util create -s -r ELFO.TEST -P master >/dev/null
     mkdir -p /keys
@@ -71,6 +81,54 @@ END
     # The machine's key has to be proven before a ticket is given.
     add host/client.elfo.test "+requires_preauth"
     kadmin.local -q "ktadd -k /keys/krb5.keytab host/client.elfo.test" >/dev/null
+    if [ -n "$PKINIT" ]; then
+        kadmin.local -q "cpw -randkey host/client.elfo.test" >/dev/null
+        # certificate NAME SECTION KIND: signed by the CA, for the principal of the section.
+        certificate() {
+            case $3 in
+            ec) openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out $1key.pem ;;
+            *) openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out $1key.pem ;;
+            esac
+            openssl req -new -key $1key.pem -subj "/CN=$1" -out $1.csr
+            openssl x509 -req -in $1.csr -CA ca.pem -CAkey cakey.pem -CAcreateserial -days 30 \
+                -extfile /etc/pkinit.ext -extensions $2 -out $1.pem
+        }
+        cat > /etc/pkinit.ext <<END
+[kdc]
+keyUsage = digitalSignature, keyEncipherment, keyAgreement
+extendedKeyUsage = 1.3.6.1.5.2.3.5
+subjectAltName = otherName:1.3.6.1.5.2.2;SEQUENCE:kdc_name
+[client]
+keyUsage = digitalSignature, keyEncipherment, keyAgreement
+extendedKeyUsage = 1.3.6.1.5.2.3.4
+subjectAltName = otherName:1.3.6.1.5.2.2;SEQUENCE:client_name
+[kdc_name]
+realm = EXP:0,GeneralString:ELFO.TEST
+name = EXP:1,SEQUENCE:kdc_principal
+[kdc_principal]
+type = EXP:0,INTEGER:2
+parts = EXP:1,SEQUENCE:kdc_parts
+[kdc_parts]
+one = GeneralString:krbtgt
+two = GeneralString:ELFO.TEST
+[client_name]
+realm = EXP:0,GeneralString:ELFO.TEST
+name = EXP:1,SEQUENCE:client_principal
+[client_principal]
+type = EXP:0,INTEGER:1
+parts = EXP:1,SEQUENCE:client_parts
+[client_parts]
+one = GeneralString:host
+two = GeneralString:client.elfo.test
+END
+        cd /etc/krb5kdc
+        openssl req -x509 -newkey rsa:2048 -nodes -keyout cakey.pem -out ca.pem -days 30 -subj /CN=ca
+        certificate kdc kdc rsa
+        certificate client client $PKINIT
+        cp ca.pem /keys/ca.pem
+        cat client.pem clientkey.pem > /keys/client.pem
+        cd /
+    fi
     add alice ""
     kadmin.local -q "ktadd -k /keys/alice.keytab alice" >/dev/null
     fi

@@ -83,6 +83,8 @@ Elfo 支持 NFSv3（含挂载协议，锁使用 NLM）以及 NFSv4.0、4.1 和 4
 
 服务器的主体为 `nfs/<名称>`：当 `device` 中是域名时（`device=nfs.example.com:/export`）使用该名称，否则使用 DNS 中该地址对应的名称。支持的加密类型为 `aes256-cts-hmac-sha1-96`、`aes128-cts-hmac-sha1-96`、`aes256-cts-hmac-sha384-192`、`aes128-cts-hmac-sha256-128`、`camellia256-cts-cmac` 和 `camellia128-cts-cmac`。当 KDC 将客户端转介到另一个 realm（referral）时会跟随转介，跨 realm 信任中的中间 realm 同样如此。
 
+机器也可以像 `rpc.gssd` 所用的 Kerberos 库那样用证书证明身份（PKINIT）：在 `[libdefaults]` 或 realm 中配置 `pkinit_identities`（`FILE:证书,密钥` 或 `DIR:目录`，PEM 格式，RSA 或 ECDSA 密钥且无口令）和 `pkinit_anchors`，需要时配置 `pkinit_kdc_hostname` 和 `pkinit_dh_min_bits`；相对路径位于 `ELFO_HOME`。当 KDC 提供该方式时使用；主体仍来自 `krb5.keytab`。
+
 ## MAP_SHARED 与回写
 
 对磁盘文件的可写 `MAP_SHARED` 映射会在 `munmap`、`msync` 和进程退出时写回文件。私有映射从不回写。

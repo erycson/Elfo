@@ -9,6 +9,8 @@ mod der;
 mod gss;
 mod kdc;
 mod keytab;
+mod modp;
+mod pkinit;
 pub mod rpcsec;
 
 pub use kdc::Ticket;
@@ -119,7 +121,18 @@ impl Client {
             let who = machine(&entries, short, &full, &realm)
                 .ok_or("krb5.keytab: no machine principal of an enctype spoken")?;
             let keys: Vec<&Entry> = entries.iter().filter(|e| e.principal == *who).collect();
-            let tgt = kdc::login(&conf, &keys)?;
+            // A certificate that does not load leaves the keytab's key, as in the Linux
+            // library; what it says is added to the KDC's refusal.
+            let identity = conf
+                .pkinit(&who.realm)
+                .map(|settings| pkinit::Identity::load(&self.home, settings));
+            let tgt = match identity {
+                Some(Err(why)) => {
+                    kdc::login(&conf, &keys, None).map_err(|e| format!("{e}; PKINIT: {why}"))?
+                }
+                Some(Ok(identity)) => kdc::login(&conf, &keys, Some(identity))?,
+                None => kdc::login(&conf, &keys, None)?,
+            };
             kdc::service(&conf, &tgt, &service)?
         } else {
             let name = format!("krb5cc_{uid}");

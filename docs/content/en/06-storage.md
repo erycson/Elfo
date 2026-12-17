@@ -83,6 +83,8 @@ With `o=sec=krb5`, `krb5i` (messages signed) or `krb5p` (messages encrypted), re
 
 The server's principal is `nfs/<name>`, where the name is that of `device` when it is a domain name (`device=nfs.example.com:/export`), else the one DNS has for the address. The enctypes are `aes256-cts-hmac-sha1-96`, `aes128-cts-hmac-sha1-96`, `aes256-cts-hmac-sha384-192`, `aes128-cts-hmac-sha256-128`, `camellia256-cts-cmac` and `camellia128-cts-cmac`. A KDC that refers the client to another realm is followed, and so are the intermediate realms of a cross-realm trust.
 
+The machine can also prove who it is with a certificate (PKINIT), as the Kerberos library of `rpc.gssd` does: `pkinit_identities` (`FILE:certificate,key` or `DIR:folder`, in PEM, with an RSA or ECDSA key without a password) and `pkinit_anchors`, in `[libdefaults]` or in the realm, with `pkinit_kdc_hostname` and `pkinit_dh_min_bits` when needed; relative paths are in `ELFO_HOME`. It is used when the KDC offers it; the principal still comes from `krb5.keytab`.
+
 ## MAP_SHARED and write-back
 
 A writable `MAP_SHARED` mapping of a disk file is written back to the file on `munmap`, `msync` and process exit. Private mappings never write back.

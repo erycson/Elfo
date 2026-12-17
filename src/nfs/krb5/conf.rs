@@ -16,6 +16,29 @@ pub struct Conf {
     domains: BTreeMap<String, String>,
     enctypes: Vec<i32>,
     no_dns: bool,
+    /// Of each realm, and of every one (the empty name).
+    pkinit: BTreeMap<String, Pkinit>,
+}
+
+/// The `pkinit_*` settings.
+#[derive(Default, Debug)]
+pub struct Pkinit {
+    pub identities: Vec<String>,
+    pub anchors: Vec<String>,
+    pub kdc_hostname: Vec<String>,
+    pub dh_min_bits: u32,
+}
+
+impl Pkinit {
+    fn set(&mut self, name: &str, value: &str) {
+        match name {
+            "pkinit_identities" | "pkinit_identity" => self.identities.push(value.to_string()),
+            "pkinit_anchors" => self.anchors.push(value.to_string()),
+            "pkinit_kdc_hostname" => self.kdc_hostname.push(value.to_string()),
+            "pkinit_dh_min_bits" => self.dh_min_bits = value.parse().unwrap_or_default(),
+            _ => {}
+        }
+    }
 }
 
 impl Conf {
@@ -48,6 +71,18 @@ impl Conf {
                 depth += 1;
                 continue;
             }
+            if name.starts_with("pkinit_") {
+                let of = match (section, depth) {
+                    ("libdefaults", _) => "",
+                    ("realms", 1) => &realm,
+                    _ => continue,
+                };
+                conf.pkinit
+                    .entry(of.to_string())
+                    .or_default()
+                    .set(name, value);
+                continue;
+            }
             match (section, name) {
                 ("libdefaults", "default_realm") => conf.default_realm = Some(value.to_string()),
                 ("libdefaults", "dns_lookup_kdc") => {
@@ -76,6 +111,13 @@ impl Conf {
             }
         }
         conf
+    }
+
+    /// The PKINIT settings of a realm, if they name an identity.
+    pub fn pkinit(&self, realm: &str) -> Option<&Pkinit> {
+        [realm, ""]
+            .iter()
+            .find_map(|r| self.pkinit.get(*r).filter(|p| !p.identities.is_empty()))
     }
 
     /// The enctypes to offer, preferred first.
@@ -168,7 +210,7 @@ mod tests {
         let conf = Conf::parse(
             "# comment\n[libdefaults]\n default_realm = A.TEST\n \
              permitted_enctypes = aes128-cts aes256-sha2 des3-cbc-sha1\n dns_lookup_kdc = false\n\
-             [realms]\n A.TEST = {\n  kdc = one:88\n  auth_to_local_names = {\n   x = y\n  }\n  \
+             [realms]\n A.TEST = {\n  pkinit_identities = FILE:c,k\n  pkinit_anchors = FILE:ca\n  kdc = one:88\n  auth_to_local_names = {\n   x = y\n  }\n  \
              kdc = two\n }\n B.TEST = {\n  kdc = three\n }\n\
              [domain_realm]\n .b.test = B.TEST\n one.test = B.TEST\n",
         );
@@ -177,6 +219,8 @@ mod tests {
         assert_eq!(conf.kdcs("A.TEST"), ["one:88", "two"]);
         assert_eq!(conf.kdcs("B.TEST"), ["three"]);
         assert!(conf.kdcs("C.TEST").is_empty());
+        assert_eq!(conf.pkinit("A.TEST").expect("set").identities, ["FILE:c,k"]);
+        assert!(conf.pkinit("B.TEST").is_none());
         for (host, realm) in [
             ("nfs.b.test", "B.TEST"),
             ("deep.nfs.b.test", "B.TEST"),

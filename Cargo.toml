@@ -21,3 +21,5 @@ png = "0.18.1"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 ring = "0.17.14"
 camellia = "0.2"
+num-bigint = { version = "0.4", default-features = false }
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }

@@ -5,6 +5,7 @@ use super::conf::Conf;
 use super::crypto::{self, Key};
 use super::der::{self, Value, field, sequence};
 use super::keytab::{Entry, Principal};
+use super::pkinit::{self, Identity};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -23,6 +24,7 @@ const PA_FX_COOKIE: i64 = 133;
 
 const PREAUTH_REQUIRED: i64 = 25;
 const SKEW: i64 = 37;
+const DH_NOT_ACCEPTED: i64 = 65;
 
 /// `KDC-options`: canonicalize the names asked for.
 const CANONICALIZE: u32 = 0x0001_0000;
@@ -248,6 +250,10 @@ impl std::fmt::Display for Refused {
             23 => "password expired",
             24 => "pre-authentication failed (is the keytab's key the KDC's?)",
             SKEW => "clock skew too great",
+            61 => "the certificate does not name the principal",
+            62 => "the KDC cannot verify the client's certificate",
+            70 => "the certificate's revocation cannot be checked",
+            75 => "the certificate does not match the client",
             _ => "request refused",
         };
         write!(f, "KDC error {}: {what} {}", self.code, self.text)
@@ -346,7 +352,11 @@ fn nonce() -> u32 {
 }
 
 /// A ticket-granting ticket for the principal of these keys.
-pub fn login(conf: &Conf, keys: &[&Entry]) -> Result<Ticket, String> {
+pub fn login(
+    conf: &Conf,
+    keys: &[&Entry],
+    mut identity: Option<Identity>,
+) -> Result<Ticket, String> {
     let client = &keys.first().ok_or("no key for the principal")?.principal;
     let wanted: Vec<i32> = conf
         .enctypes()
@@ -370,19 +380,43 @@ pub fn login(conf: &Conf, keys: &[&Entry]) -> Result<Ticket, String> {
     let mut preauth: Vec<Vec<u8>> = Vec::new();
     let mut key = &newest(wanted[0]).expect("filtered above").key;
     let mut corrected = false;
-    for _ in 0..4 {
+    // Whether the KDC asked for a certificate, and the token it wants signed with it.
+    let mut certify = false;
+    let mut freshness: Option<Vec<u8>> = None;
+    for _ in 0..5 {
         let nonce = nonce();
-        let message = request(
-            AS_REQ,
-            &preauth,
-            body(Some(client), &server, nonce, &wanted),
-        );
+        let body = body(Some(client), &server, nonce, &wanted);
+        let mut sent = preauth.clone();
+        let mut exchange = None;
+        if let Some(identity) = &identity {
+            if certify {
+                let (value, kept) = identity.request(&body, nonce, freshness.as_deref())?;
+                sent.push(padata(pkinit::PA_PK_AS_REQ, &value));
+                exchange = Some(kept);
+            } else if sent.is_empty() {
+                sent.push(padata(pkinit::PA_AS_FRESHNESS, &[]));
+            }
+        }
+        let message = request(AS_REQ, &sent, body);
         let data = send(conf, &client.realm, &message)?;
         let Some(no) = refused(&data) else {
             // The KDC says which key it used.
-            let etype = Value::parse(&data, der::application(AS_REP))
-                .and_then(|v| Value::parse(v.content, der::SEQUENCE))
-                .and_then(|v| v.get(6)?.get(0)?.int());
+            let outer = Value::parse(&data, der::application(AS_REP))
+                .and_then(|v| Value::parse(v.content, der::SEQUENCE));
+            let etype = outer.and_then(|v| v.get(6)?.get(0)?.int());
+            if let (Some(identity), Some(exchange)) = (&identity, &exchange) {
+                let value = outer
+                    .and_then(|v| v.get(2))
+                    .map(pa_data)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|(kind, _)| *kind == pkinit::PA_PK_AS_REP)
+                    .ok_or("the KDC's reply has no PKINIT part")?
+                    .1;
+                let etype = etype.ok_or("a reply without an enctype")?;
+                let key = identity.key(exchange, &value, etype as i32, &client.realm)?;
+                return reply(&data, AS_REP, &key, 3, nonce);
+            }
             if let Some(k) = etype.and_then(|e| newest(e as i32)) {
                 key = &k.key;
             }
@@ -406,6 +440,10 @@ pub fn login(conf: &Conf, keys: &[&Entry]) -> Result<Ticket, String> {
                     key = &k.key;
                 }
             }
+            DH_NOT_ACCEPTED if identity.as_ref().is_some_and(|i| i.bits < 4096) => {
+                identity.as_mut().expect("checked above").bits = 4096;
+                continue;
+            }
             SKEW if !corrected && no.server_time.is_some() => {
                 let server = no.server_time.expect("checked above");
                 SKEWED.fetch_add(server - now().0, Ordering::Relaxed);
@@ -413,9 +451,18 @@ pub fn login(conf: &Conf, keys: &[&Entry]) -> Result<Ticket, String> {
             }
             _ => return Err(format!("{client}: {no}")),
         }
-        let (seconds, micros) = now();
-        let stamp = sequence(&[field(0, time(seconds)), field(1, der::integer(micros))]);
-        preauth = vec![padata(PA_ENC_TIMESTAMP, &encrypted(key, 1, &stamp))];
+        let found = |want: i64| no.data.iter().find(|(kind, _)| *kind == want);
+        if no.code == PREAUTH_REQUIRED {
+            certify = identity.is_some() && found(pkinit::PA_PK_AS_REQ).is_some();
+            freshness = found(pkinit::PA_AS_FRESHNESS).map(|(_, v)| v.clone());
+        }
+        preauth = if certify {
+            Vec::new()
+        } else {
+            let (seconds, micros) = now();
+            let stamp = sequence(&[field(0, time(seconds)), field(1, der::integer(micros))]);
+            vec![padata(PA_ENC_TIMESTAMP, &encrypted(key, 1, &stamp))]
+        };
         preauth.extend(
             no.data
                 .iter()

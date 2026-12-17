@@ -83,6 +83,8 @@ Con `o=sec=krb5`, `krb5i` (mensajes firmados) o `krb5p` (mensajes cifrados), las
 
 El principal del servidor es `nfs/<nombre>`, donde el nombre es el de `device` cuando es un nombre de dominio (`device=nfs.example.com:/export`), y si no el que DNS tiene para la dirección. Los enctypes son `aes256-cts-hmac-sha1-96`, `aes128-cts-hmac-sha1-96`, `aes256-cts-hmac-sha384-192`, `aes128-cts-hmac-sha256-128`, `camellia256-cts-cmac` y `camellia128-cts-cmac`. Cuando un KDC remite al cliente a otro realm (referral), se sigue el camino, incluidos los realms intermedios de una relación de confianza entre realms.
 
+La máquina también puede demostrar quién es con un certificado (PKINIT), como hace la biblioteca Kerberos de `rpc.gssd`: `pkinit_identities` (`FILE:certificado,clave` o `DIR:carpeta`, en PEM, con clave RSA o ECDSA sin contraseña) y `pkinit_anchors`, en `[libdefaults]` o en el realm, con `pkinit_kdc_hostname` y `pkinit_dh_min_bits` cuando haga falta; las rutas relativas están en `ELFO_HOME`. Se usa cuando el KDC lo ofrece; el principal sigue saliendo de `krb5.keytab`.
+
 ## MAP_SHARED y escritura diferida
 
 Un mapeo `MAP_SHARED` con permiso de escritura de un archivo en disco se vuelca al archivo en `munmap`, `msync` y al salir del proceso. Los mapeos privados nunca se vuelcan.
