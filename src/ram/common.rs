@@ -101,6 +101,7 @@ struct Private {
     uts: u64,
     scans: u64,
     sound: u64,
+    built: u64,
 }
 
 /// Where a shared namespace is mapped: the pointers inside are the same in every container.
@@ -703,6 +704,12 @@ pub fn ptys_root() -> *mut u64 {
 pub fn scans_root() -> *mut u64 {
     // SAFETY: field of the container's own roots.
     unsafe { &raw mut (*private()).scans }
+}
+
+/// Where the patched code is (0 = none yet). With the lock held.
+pub fn built_root() -> *mut u64 {
+    // SAFETY: field of the container's own roots.
+    unsafe { &raw mut (*private()).built }
 }
 
 /// Where the state of the sound card is (0 = none yet). With the lock held.

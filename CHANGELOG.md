@@ -70,6 +70,8 @@ sound, game controllers, the graphics card and a much larger GUI.
   processes, and unmapping a program no longer copies its pages first. A loop of `/bin/true` went
   from 20 to 9 ms per turn, and `apt-get install` takes about 20% less time.
 - Creating processes (`fork`) no longer gets slower with each file a container has in RAM: in the sandbox only its first process keeps their handles, and the libraries of a script's programs are kept built. An `apt-get install` takes about half the time.
+- A program run over and over by a shell no longer has its libraries patched again in every
+  child: the patched code is kept in the memory the container's processes share.
 
 ### Fixed
 
