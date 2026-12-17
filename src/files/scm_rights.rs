@@ -5,7 +5,7 @@
 
 use super::pipe::PipeFile;
 use super::socket::Socket;
-use super::wait::{self, Carried, Interest};
+use super::wait;
 use super::{Dev, Fd, RamNode, locks};
 use crate::ram::{Cursor, common, common::Vector};
 use crate::sys::errno::*;
@@ -432,32 +432,16 @@ const DEV: u64 = 12;
 const PTY: u64 = 13;
 const EPOLL: u64 = 14;
 
-/// Epolls inside epolls, as deep as Linux lets them nest.
-const DEPTH: u32 = 5;
-
 const DEVS: [Dev; 5] = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random, Dev::Dxg];
-
-/// The registrations of the set of an epoll: `(fd, watched file, interest)`. With the table
-/// locked.
-fn registrations<'a>(
-    table: &'a [Option<Fd>],
-    set: &'a wait::Interests,
-) -> impl Iterator<Item = (u64, &'a Fd, Interest)> {
-    let own = set.own.iter().filter_map(|(&fd, &i)| {
-        let file = table.get(fd as usize)?.as_ref()?;
-        Some((fd, file, i))
-    });
-    own.chain(set.carried.iter().map(|c| (c.fd, &*c.file, c.interest)))
-}
 
 /// Whether `e` can be sent: all of it can, but an epoll nested deeper than Linux lets it.
 fn passable(e: &Fd, table: &[Option<Fd>], depth: u32) -> Result<(), i64> {
     if let Fd::Epoll(set) = e {
-        if depth == DEPTH {
+        if depth == wait::DEPTH {
             return Err(-ELOOP);
         }
         let set = wait::lock(set);
-        for (_, file, _) in registrations(table, &set) {
+        for (_, file, _) in wait::registrations(table, &set) {
             passable(file, table, depth + 1)?;
         }
     }
@@ -607,18 +591,23 @@ fn write(
             s.n(u64::from(p.master));
             s.n(u64::from(p.without_wait.load(Relaxed)));
         }
-        // The numbers it talks about are the sender's: each watched file goes along.
+        // The set stays one: the receiver gets it and the files it watches.
         Fd::Epoll(set) => {
             s.n(EPOLL);
-            let set = wait::lock(set);
-            let all: Vec<_> = registrations(table, &set).collect();
-            s.n(all.len() as u64);
-            for (fd, file, i) in all {
-                for v in [fd, i.events.into(), i.data, i.seen.into(), i.stopped.into()] {
-                    s.n(v);
-                }
-                write(file, table, to, s, copies, k)?;
-            }
+            let mut held = wait::lock(set);
+            wait::share(&mut held, set);
+            let shared = held.shared.as_ref().expect("shared above");
+            // Both closures write to the packet.
+            let out = std::cell::RefCell::new(s);
+            shared.send(
+                table,
+                |v| out.borrow_mut().n(v),
+                |id, file| {
+                    let mut out = out.borrow_mut();
+                    out.n(id);
+                    write(file, table, to, &mut out, copies, k)
+                },
+            )?;
         }
     }
     Ok(())
@@ -711,19 +700,9 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             }
         }
         EPOLL => {
-            let mut set = wait::Interests::default();
-            for _ in 0..e.n() {
-                let fd = e.n();
-                let interest = Interest {
-                    events: e.n() as u32,
-                    data: e.n(),
-                    seen: e.n() as u32,
-                    stopped: yes(e.n()),
-                };
-                let file = Arc::new(read(e, h));
-                set.carried.push(Carried { fd, file, interest });
-            }
-            Fd::Epoll(Arc::new(Mutex::new(set)))
+            let block = e.n();
+            let files: Vec<_> = (0..e.n()).map(|_| (e.n(), read(e, h))).collect();
+            Fd::Epoll(wait::Shared::receive(block, files))
         }
         MEM => Fd::Mem {
             data: e.s(),
@@ -762,7 +741,7 @@ pub(super) fn pack(table: &[Option<Fd>], fds: &[&Fd], to: u32) -> Result<u64, i6
 }
 
 /// The packet's descriptors, now belonging to this process.
-fn open(block: u64) -> Vec<Fd> {
+pub(super) fn open(block: u64) -> Vec<Fd> {
     let _t = lock();
     // SAFETY: packet that left the pending list; only this call has it.
     let pkt = unsafe { &mut *(block as *mut Package) };

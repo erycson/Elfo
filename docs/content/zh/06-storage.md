@@ -50,7 +50,7 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 
 当具名卷或匿名卷（位于 `ELFO_HOME\volumes` 下）为空、非只读且没有缓存时，Elfo 会像 Docker 那样，用镜像中该挂载点的内容填充它。Bind mount 和只读卷永远不会被触及。
 
-同时运行并挂载同一个卷或文件夹的容器像在 Linux 上一样在那里互通：FIFO、Unix 套接字（包括 `SO_PEERCRED` 和通过 `SCM_RIGHTS` 传递的描述符，其中包括连同监视对象一起传递的 epoll）、`inotify` 监视，以及用 `chmod` 和 `chown` 设置的权限和属主。抽象套接字名称属于网络命名空间，因此只有共享网络命名空间的容器才能访问。`memfd`、`eventfd`、`timerfd`、`inotify` 和 POSIX 消息队列描述符同样可以传递：接收方共享同一份内容、映射、计数器、监视或队列，即使发送方已经结束。容器自身内存文件系统（它不与其他容器共享的 `tmpfs` 或 `/dev/shm`）中的文件同样可以传递：此后两个容器拥有同一个文件，包括映射和读写位置，而文件名仍留在发送方。只有 NFS 卷中的文件无法传递：`sendmsg` 返回 `EOPNOTSUPP`。
+同时运行并挂载同一个卷或文件夹的容器像在 Linux 上一样在那里互通：FIFO、Unix 套接字（包括 `SO_PEERCRED` 和通过 `SCM_RIGHTS` 传递的描述符，其中包括连同监视对象一起传递的 epoll）、`inotify` 监视，以及用 `chmod` 和 `chown` 设置的权限和属主。抽象套接字名称属于网络命名空间，因此只有共享网络命名空间的容器才能访问。`memfd`、`eventfd`、`timerfd`、`inotify` 和 POSIX 消息队列描述符同样可以传递：接收方共享同一份内容、映射、计数器、监视或队列，即使发送方已经结束。容器自身内存文件系统（它不与其他容器共享的 `tmpfs` 或 `/dev/shm`）中的文件同样可以传递：此后两个容器拥有同一个文件，包括映射和读写位置，而文件名仍留在发送方。NFS 卷中的文件和声音设备同样可以传递，即使接收方容器两者都没有。与 Linux 一样，经 `fork` 或 `SCM_RIGHTS` 由多个进程持有的 epoll 是同一个集合：任一进程的注册、修改、删除或取走的 one-shot 事件对所有进程生效。
 
 Windows 上的程序在绑定挂载中做出的改动（编辑器保存文件、`git checkout`、构建）会在监视它的容器中产生 `inotify` 事件，因此文件监视器和热重载可以工作：`IN_CREATE`、`IN_MODIFY`、`IN_CLOSE_WRITE`、`IN_ATTRIB`、`IN_DELETE`、`IN_MOVED_FROM` 和 `IN_MOVED_TO`。Windows 不会告知文件何时被打开或关闭，因此对这些改动，`IN_OPEN` 随第一次写入到来，`IN_CLOSE_WRITE` 在文件静止 100 毫秒后到来；只修改时间且两个时间仍相同的改动按写入上报。
 

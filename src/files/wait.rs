@@ -8,6 +8,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex};
 
+mod shared;
+pub use shared::to_child;
+pub(super) use shared::{Shared, share};
+
 pub const POLLIN: u32 = 0x1;
 pub const POLLOUT: u32 = 0x4;
 pub const POLLERR: u32 = 0x8;
@@ -78,7 +82,12 @@ pub struct Carried {
 pub struct Interests {
     pub(super) own: BTreeMap<u64, Interest>,
     pub(super) carried: Vec<Carried>,
+    /// While more than one process has the set, its registrations are here and not above.
+    pub(super) shared: Option<Shared>,
 }
+
+/// Epolls inside epolls, as deep as Linux lets them nest.
+pub(super) const DEPTH: u32 = 5;
 
 /// The set of an epoll; shared by the duplicates of the descriptor.
 pub type Set = Arc<Mutex<Interests>>;
@@ -95,7 +104,7 @@ fn same_file(carried: &Fd, entry: &Fd) -> bool {
     }
 }
 
-fn from(e: &Fd) -> u32 {
+fn from(table: &[Option<Fd>], e: &Fd, depth: u32) -> u32 {
     match e {
         Fd::Pipe {
             f,
@@ -116,8 +125,7 @@ fn from(e: &Fd) -> u32 {
         Fd::Socket(s) => s.ready(),
         Fd::Pty(p) => p.ready(),
         Fd::Stdout | Fd::Stderr => WRITE,
-        // An epoll inside another: the inner set is not walked here.
-        Fd::Epoll(_) => 0,
+        Fd::Epoll(set) => peek(table, set, depth),
         Fd::Signals(m, _) => {
             if crate::signals::pending_in(m.load(std::sync::atomic::Ordering::Relaxed)) {
                 READ
@@ -135,9 +143,46 @@ fn from(e: &Fd) -> u32 {
     }
 }
 
+/// Whether a wait on `set` would report something: what an epoll that watches it sees. Looks
+/// without taking the edges.
+fn peek(table: &[Option<Fd>], set: &Set, depth: u32) -> u32 {
+    if depth == DEPTH {
+        return 0;
+    }
+    // Busy in another thread, or itself: the next look tells.
+    let Ok(mut set) = set.try_lock() else {
+        return 0;
+    };
+    shared::settle(&mut set);
+    let ready = registrations(table, &set)
+        .into_iter()
+        .any(|(_, file, mut i)| !i.stopped && i.report(from(table, file, depth + 1)).is_some());
+    if ready { READ } else { 0 }
+}
+
+/// The registrations of a set: `(number, watched file, interest)`.
+pub(super) fn registrations<'a>(
+    table: &'a [Option<Fd>],
+    set: &'a Interests,
+) -> Vec<(u64, &'a Fd, Interest)> {
+    if let Some(s) = &set.shared {
+        return s
+            .registrations(table)
+            .into_iter()
+            .map(|(_, fd, file, i)| (fd, file, i))
+            .collect();
+    }
+    let own = set.own.iter().filter_map(|(&fd, &i)| {
+        let file = table.get(fd as usize)?.as_ref()?;
+        Some((fd, file, i))
+    });
+    own.chain(set.carried.iter().map(|c| (c.fd, &*c.file, c.interest)))
+        .collect()
+}
+
 fn from_fd(t: &Table, fd: u64) -> u32 {
     match t.fds.get(fd as usize) {
-        Some(Some(e)) => from(e),
+        Some(Some(e)) => from(&t.fds, e, 0),
         _ => POLLNVAL,
     }
 }
@@ -206,9 +251,11 @@ pub(super) fn carried(table: &[Option<Fd>]) -> Vec<Arc<Fd>> {
     let mut all: Vec<Arc<Fd>> = Vec::new();
     let add = |all: &mut Vec<Arc<Fd>>, e: &Fd| {
         let Fd::Epoll(set) = e else { return };
-        for c in &lock(set).carried {
-            if !all.iter().any(|f| Arc::ptr_eq(f, &c.file)) {
-                all.push(Arc::clone(&c.file));
+        let set = lock(set);
+        let shared = set.shared.iter().flat_map(Shared::carried);
+        for file in set.carried.iter().map(|c| &c.file).chain(shared) {
+            if !all.iter().any(|f| Arc::ptr_eq(f, file)) {
+                all.push(Arc::clone(file));
             }
         }
     };
@@ -239,7 +286,7 @@ pub fn rang(watched: &Watched) -> bool {
             || watched
                 .belled_files
                 .iter()
-                .any(|(file, wants)| any(from(file), *wants))
+                .any(|(file, wants)| any(from(&t.fds, file, 0), *wants))
     })
 }
 
@@ -286,7 +333,7 @@ pub fn readiness_of(wanted: &[(u64, u32)]) -> Vec<u32> {
                 sockets
                     .get(&n)
                     .copied()
-                    .unwrap_or_else(|| file.map_or(POLLNVAL, from))
+                    .unwrap_or_else(|| file.map_or(POLLNVAL, |f| from(&t.fds, f, 0)))
             })
             .collect()
     })
@@ -299,7 +346,19 @@ pub fn watch_set(epfd: u64) -> Watched {
         let Ok(c) = set(t, epfd) else {
             return out;
         };
-        let set = lock(&c);
+        let mut set = lock(&c);
+        shared::settle(&mut set);
+        if let Some(s) = &set.shared {
+            // A change to the set by another process ends the sleep too.
+            out.bells |= s.bell();
+            for (_, _, file, i) in s.registrations(&t.fds) {
+                if !i.stopped && out.add(Some(file), i.awaited()) {
+                    // The files of a shared set are in no list here to ask the bell's about.
+                    out.deaf = true;
+                }
+            }
+            return out;
+        }
         for (&fd, i) in set.own.iter().filter(|(_, i)| !i.stopped) {
             if out.add(entry(t, fd), i.awaited()) {
                 out.belled.push((fd, i.awaited()));
@@ -315,12 +374,21 @@ pub fn watch_set(epfd: u64) -> Watched {
     })
 }
 
+/// Before a fork: the child will have the sets of the table too.
+pub fn before_fork() {
+    with(|t| shared::before_fork(&t.fds));
+}
+
 /// The descriptor was closed or reused: remove it from every set.
 pub(super) fn forget(t: &Table, fd: u64) {
     super::sigio::forget(fd);
     for e in t.fds.iter().flatten() {
         if let Fd::Epoll(c) = e {
-            lock(c).own.remove(&fd);
+            let mut set = lock(c);
+            set.own.remove(&fd);
+            if let Some(s) = &mut set.shared {
+                s.forget(fd);
+            }
         }
     }
 }
@@ -368,6 +436,22 @@ pub fn control(epfd: u64, op: u64, fd: u64, event: (u32, u64)) -> i64 {
             return -EINVAL;
         }
         let mut m = lock(&c);
+        shared::settle(&mut m);
+        if let Some(s) = &mut m.shared {
+            let interest = (op != CTL_DEL).then_some(Interest {
+                events: event.0,
+                data: event.1,
+                seen: 0,
+                stopped: false,
+            });
+            return match op {
+                CTL_ADD | CTL_MOD | CTL_DEL => s
+                    .control(&t.fds, fd, interest, op == CTL_ADD)
+                    .err()
+                    .unwrap_or(0),
+                _ => -EINVAL,
+            };
+        }
         let file = entry(t, fd).expect("checked above");
         // A carried registration answers to the number it had, once that number holds its file.
         let carried = m
@@ -405,7 +489,13 @@ pub fn collect(epfd: u64, max: usize) -> Result<Vec<(u32, u64)>, i64> {
     with(|t| {
         let c = set(t, epfd)?;
         let mut set = lock(&c);
-        let Interests { own, carried } = &mut *set;
+        shared::settle(&mut set);
+        if let Some(s) = &set.shared {
+            let mut output = Vec::new();
+            s.report(&t.fds, max, |f| from(&t.fds, f, 0), &mut output);
+            return Ok(output);
+        }
+        let Interests { own, carried, .. } = &mut *set;
         let mut files = Vec::new();
         let mut interests = Vec::new();
         for (&fd, i) in own.iter_mut().filter(|(_, i)| !i.stopped) {
@@ -425,7 +515,7 @@ pub fn collect(epfd: u64, max: usize) -> Result<Vec<(u32, u64)>, i64> {
             let ready = sockets
                 .get(&n)
                 .copied()
-                .unwrap_or_else(|| file.map_or(POLLNVAL, from));
+                .unwrap_or_else(|| file.map_or(POLLNVAL, |f| from(&t.fds, f, 0)));
             output.extend(i.report(ready));
         }
         Ok(output)

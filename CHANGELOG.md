@@ -110,6 +110,8 @@ sound, game controllers, the graphics card and a much larger GUI.
   `SCM_RIGHTS`, also to one that has neither the volume nor the device.
 - Passing an epoll descriptor over `SCM_RIGHTS` failed with `EOPNOTSUPP`; it now arrives with
   the files it watches, also in another container.
+- An epoll set was each process's own copy after `fork`. It is now one set, as on Linux: an
+  `epoll_ctl` or a one-shot in one process counts for all that have it.
 - Several hangs after `fork`, in sockets, signals and threads.
 - Parallel builds or versions of Elfo could remove each other's loader copy.
 - Datagram sockets now keep their replies apart for each destination.

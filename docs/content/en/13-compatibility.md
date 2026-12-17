@@ -32,6 +32,5 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 - NFS with Kerberos: the credentials are the files in `ELFO_HOME` (`krb5.keytab` and `krb5cc_<uid>`); there is no `rpc.gssd`, so no kernel keyring or directory collection of the host is searched, and PKINIT and FAST are not spoken.
 - A file of an NFS volume or a sound device passed to another container over `SCM_RIGHTS` is served by the container that sent it: once that one ends, operations on it fail with `EIO`. A received mixer or MIDI descriptor needs the sound device in the receiving container.
 - [CDI hooks](08-containers.md#cdi-hooks): a Linux hook runs inside the container instead of on the host, a Windows one works on a copy of the rootfs, and `poststop` sees a copy too.
-- An epoll set is each process's own copy, after `fork` and when received over `SCM_RIGHTS`: a later `epoll_ctl` in one process is not seen by the others. A received copy also keeps the files it watches open until it is closed.
 - CUDA programs built on `libcudart`, PyTorch included, need a glibc image and a host with WSL.
 - Vulkan and OpenGL do not reach the card in a program executed after `fork` when the parent had already used it (OpenGL runs on the CPU): the Windows driver does not survive the copy. The same holds for CUDA in images without glibc or on hosts without WSL.

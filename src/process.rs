@@ -253,6 +253,8 @@ fn clone_process(
         .flatten();
     // Also before it: the child holds what is open, and the last to close it is told apart.
     let open = crate::files::share_descriptions();
+    // And the epoll sets, which parent and child go on sharing.
+    crate::files::wait::before_fork();
     // The temp FS lock covers the clone and the child's registration (memory is created before it).
     let temp_fs = crate::ram::common::lock();
     inherit_handles();
@@ -358,6 +360,7 @@ fn clone_process(
         }
         crate::ram::to_child(info.pid as u32);
         crate::files::scm_rights::to_child(info.pid as u32);
+        crate::files::wait::to_child(info.pid as u32);
         crate::files::fifo::to_child(info.pid as u32);
         crate::files::inotify::to_child(info.pid as u32);
         crate::sysv::to_child(info.pid as u32);

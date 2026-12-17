@@ -2004,6 +2004,7 @@ pub fn close_in_exec() {
                 sockets |= matches!(slot, Some(Fd::Socket(_)));
                 gone.extend(slot.take());
                 sigio::forget(i as u64);
+                wait::forget(t, i as u64);
             }
         }
         let masters: Vec<u32> = t
@@ -3919,6 +3920,9 @@ pub fn dup2(old: u64, new: u64) -> i64 {
         let socket = matches!(copy, Fd::Socket(_)) || matches!(t.fds[n], Some(Fd::Socket(_)));
         replaced = t.fds[n].replace(copy);
         t.cloexec.remove(&n);
+        if replaced.is_some() && old != new {
+            wait::forget(t, new);
+        }
         if socket {
             announce_sockets(&t.fds);
         }
