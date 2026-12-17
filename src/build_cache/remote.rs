@@ -142,6 +142,22 @@ fn refuse_foreign(at: &str, there: Option<Vec<u8>>) -> Result<(), String> {
 
 /// Keeps the entries of a manifest the local cache does not have; `blob` reads by digest.
 /// An image with `inline` cache names its layers in the config.
+/// A blob of a cache, which is what its digest says: a store or a folder may hold anything.
+fn fetch(
+    blob: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    digest: &str,
+) -> Result<Vec<u8>, String> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("cache: unexpected digest {digest}"))?;
+    let data = blob(digest)?;
+    if sha256::hex(&data) != hex.to_ascii_lowercase() {
+        return Err(format!("cache: blob {digest} does not match its digest"));
+    }
+    Ok(data)
+}
+
 fn keep(
     manifest: &Value,
     blob: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
@@ -153,7 +169,7 @@ fn keep(
         .filter_map(|l| Some((l["annotations"][KEY].as_str()?.to_string(), digest(l))))
         .collect();
     if wanted.is_empty() {
-        let config: Value = serde_json::from_slice(&blob(&digest(&manifest["config"]))?)
+        let config: Value = serde_json::from_slice(&fetch(blob, &digest(&manifest["config"]))?)
             .map_err(|e| format!("cache: {e}"))?;
         let diffs = config["rootfs"]["diff_ids"].as_array();
         for (key, diff) in config[INLINE].as_object().into_iter().flatten() {
@@ -170,7 +186,7 @@ fn keep(
             continue;
         }
         if !super::has(&key) {
-            super::put(&key, &gunzip(&blob(&digest)?)?)?;
+            super::put(&key, &gunzip(&fetch(blob, &digest)?)?)?;
         }
         kept += 1;
     }

@@ -1561,7 +1561,7 @@ fn copy_action(copy: &[u8], nodes: &mut Nodes, from: &Nodes) -> Result<(), Strin
             continue;
         }
         if unpack && node.mode & S_IFMT == S_IFREG && super::is_tar(&node.data) {
-            super::extract_tar(nodes, &node.data, &dest)?;
+            super::extract_tar(nodes, &node.data, &dest, options.owner)?;
             continue;
         }
         let target = if into || is_dir(nodes, &dest) {

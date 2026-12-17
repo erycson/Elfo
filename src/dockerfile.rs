@@ -1019,7 +1019,13 @@ fn named_context(value: &str, pull: bool) -> Result<Base, String> {
     })
 }
 
-fn extract_tar(nodes: &mut Nodes, data: &[u8], dest: &str) -> Result<(), String> {
+/// `owner` is `--chown`: it owns what the archive unpacks, whoever owned it in the archive.
+fn extract_tar(
+    nodes: &mut Nodes,
+    data: &[u8],
+    dest: &str,
+    owner: Option<(u32, u32)>,
+) -> Result<(), String> {
     let raw = image::decompress(data)?;
     let items = crate::tar::read(&raw)?;
     let mut map = Nodes::new();
@@ -1027,7 +1033,8 @@ fn extract_tar(nodes: &mut Nodes, data: &[u8], dest: &str) -> Result<(), String>
     dirs_until(nodes, dest);
     for (c, n) in map {
         let new = format!("{}{}", dest.trim_end_matches('/'), c);
-        put(nodes, &new, n.mode, n.uid, n.gid, n.data);
+        let (uid, gid) = owner.unwrap_or((n.uid, n.gid));
+        put(nodes, &new, n.mode, uid, gid, n.data);
     }
     Ok(())
 }
@@ -1618,7 +1625,7 @@ impl Builder<'_> {
                     let target = if dest_dir { below(name) } else { dest.clone() };
                     // A download is only unpacked when asked to.
                     if unpack == Some(true) && is_tar(&data) {
-                        extract_tar(&mut e.nodes, &data, &dest)?;
+                        extract_tar(&mut e.nodes, &data, &dest, owner)?;
                     } else {
                         put(&mut e.nodes, &target, S_IFREG | 0o600, u, g, data.into());
                     }
@@ -1657,7 +1664,7 @@ impl Builder<'_> {
                     if inst == "ADD" && !is_folder && unpack != Some(false) {
                         let data = std::fs::read(&origin).map_err(|er| er.to_string())?;
                         if is_tar(&data) {
-                            extract_tar(&mut e.nodes, &data, &dest)?;
+                            extract_tar(&mut e.nodes, &data, &dest, owner)?;
                             continue;
                         }
                     }
@@ -2192,6 +2199,27 @@ fn stages(p: &Request, name: Option<&str>) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chown_owns_what_an_archive_unpacks() {
+        let mut w = crate::tar::Writer::default();
+        w.write(&crate::tar::Item {
+            path: "f".into(),
+            kind: crate::tar::FILE,
+            mode: 0o644,
+            uid: 7,
+            gid: 8,
+            data: b"x".to_vec(),
+            ..Default::default()
+        });
+        let tar = w.close();
+        let mut kept = Nodes::new();
+        extract_tar(&mut kept, &tar, "/d", None).unwrap();
+        assert_eq!((kept["/d/f"].uid, kept["/d/f"].gid), (7, 8));
+        let mut owned = Nodes::new();
+        extract_tar(&mut owned, &tar, "/d", Some((1000, 1001))).unwrap();
+        assert_eq!((owned["/d/f"].uid, owned["/d/f"].gid), (1000, 1001));
+    }
 
     #[test]
     fn joins_lines_and_ignores_comments() {

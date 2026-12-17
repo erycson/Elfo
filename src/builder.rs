@@ -68,10 +68,6 @@ const SWITCHES: &[&str] = &[
     "--debug",
 ];
 
-/// Options that are accepted and have nothing to act on here; named in a warning. The memory
-/// and CPU ones are not among them: BuildKit ignores those too, and so does Elfo, silently.
-const IGNORED: &[&str] = &[];
-
 #[derive(Default)]
 struct Options {
     tags: Vec<String>,
@@ -343,7 +339,6 @@ fn agent_pipe(id: &str, from: &str) -> Result<String, String> {
 
 fn parse(a: &[String]) -> Result<Options, String> {
     let mut o = Options::default();
-    let mut warned: Vec<String> = Vec::new();
     let mut it = a.iter();
     while let Some(x) = it.next() {
         let (key, inline) = match x.split_once('=') {
@@ -448,9 +443,6 @@ fn parse(a: &[String]) -> Result<Options, String> {
                 }
                 _ => {}
             }
-            if IGNORED.contains(&key) && !warned.iter().any(|w| w == key) {
-                warned.push(key.to_string());
-            }
         } else if SWITCHES.contains(&key) {
             match key {
                 "--pull" => o.pull = true,
@@ -460,9 +452,6 @@ fn parse(a: &[String]) -> Result<Options, String> {
                 "--check" => o.call = Some("check".to_string()),
                 _ => {}
             }
-            if IGNORED.contains(&key) && !warned.iter().any(|w| w == key) {
-                warned.push(key.to_string());
-            }
         } else if x.starts_with('-') && x != "-" {
             return Err(format!("unknown flag: {x}"));
         } else if o.context.is_none() {
@@ -470,12 +459,6 @@ fn parse(a: &[String]) -> Result<Options, String> {
         } else {
             return Err(format!("unexpected argument: {x}"));
         }
-    }
-    if !warned.is_empty() && !o.quiet {
-        eprintln!(
-            "[loader] warning: {} accepted and ignored: Elfo makes no attestations, has no linter",
-            warned.join(", ")
-        );
     }
     Ok(o)
 }

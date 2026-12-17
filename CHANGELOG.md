@@ -13,6 +13,9 @@ All notable changes to this project are written here. The format follows
 - A git `ADD`/context whose URL or ref starts with `-` is refused instead of reaching `git` as an
   option.
 - A stage built `FROM` another stage no longer inherits its `ARG`s (only the `ENV`), as in Docker.
+- `ADD --chown` now owns the files an archive unpacks, as in Docker.
+- A remote build cache (S3, Azure, GitHub Actions, a folder) is only read when each blob matches
+  its digest; before, only a registry was checked.
 
 ## [0.2.1] - 2026-12-16
 
