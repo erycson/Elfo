@@ -87,7 +87,7 @@ impl Format {
         w[..2].copy_from_slice(&0xfffeu16.to_le_bytes());
         w[2..4].copy_from_slice(&(self.channels as u16).to_le_bytes());
         w[4..8].copy_from_slice(&self.rate.to_le_bytes());
-        w[8..12].copy_from_slice(&(self.rate * u32::from(align)).to_le_bytes());
+        w[8..12].copy_from_slice(&self.rate.saturating_mul(u32::from(align)).to_le_bytes());
         w[12..14].copy_from_slice(&align.to_le_bytes());
         w[14..16].copy_from_slice(&32u16.to_le_bytes());
         w[16..18].copy_from_slice(&22u16.to_le_bytes());

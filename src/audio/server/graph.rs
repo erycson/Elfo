@@ -103,17 +103,29 @@ pub struct Module {
     pub arguments: String,
 }
 
-/// `key=value` pairs, with values that may be quoted.
+/// `key=value` pairs, with values that may be quoted, in all or in part, as `pa_modargs` reads
+/// them: `description="My Sink"` and `properties=device.description="My Sink"` are one value.
 fn arguments(text: &str) -> Vec<(String, String)> {
     let mut list = Vec::new();
     let mut rest = text.trim_start();
     while let Some((key, after)) = rest.split_once('=') {
-        let (value, after) = match after.chars().next() {
-            Some(quote @ ('"' | '\'')) => after[1..].split_once(quote).unwrap_or((&after[1..], "")),
-            _ => after.split_once(char::is_whitespace).unwrap_or((after, "")),
-        };
-        list.push((key.trim().to_string(), value.to_string()));
-        rest = after.trim_start();
+        let mut value = String::new();
+        let mut quote: Option<char> = None;
+        let mut end = after.len();
+        for (at, c) in after.char_indices() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), c) => value.push(c),
+                (None, '"' | '\'') => quote = Some(c),
+                (None, c) if c.is_whitespace() => {
+                    end = at;
+                    break;
+                }
+                (None, c) => value.push(c),
+            }
+        }
+        list.push((key.trim().to_string(), value));
+        rest = after[end..].trim_start();
     }
     list
 }
@@ -1171,6 +1183,12 @@ impl Server {
                     To::Source(s) => sources.contains(&s),
                 }
         };
+        // The equalizer is a link: it is looked for before the links go.
+        let equalized: Vec<u32> = sinks
+            .iter()
+            .copied()
+            .filter(|&s| self.equalizer(s).is_some())
+            .collect();
         let mut others = Vec::new();
         let mut k = 0;
         while k < self.links.len() {
@@ -1201,10 +1219,8 @@ impl Server {
                 files::close(peer.fd);
             }
         }
-        for &index in &sinks {
-            if self.equalizer(index).is_some() {
-                self.equalizer_signal("SinkRemoved", index);
-            }
+        for index in equalized {
+            self.equalizer_signal("SinkRemoved", index);
         }
         for &index in &sinks {
             self.sinks.remove(&index);
@@ -1371,5 +1387,16 @@ mod tests {
         assert_eq!(value(&list, "rate"), Some("8000"));
         let properties = arguments(value(&list, "sink_properties").expect("there"));
         assert_eq!(value(&properties, "device.description"), Some("My sink"));
+    }
+
+    #[test]
+    fn a_quote_may_open_in_the_middle_of_a_value() {
+        let list =
+            arguments("sink_name=a sink_properties=device.description=\"My Sink\" rate=8000");
+        assert_eq!(
+            value(&list, "sink_properties"),
+            Some("device.description=My Sink")
+        );
+        assert_eq!(value(&list, "rate"), Some("8000"));
     }
 }

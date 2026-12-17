@@ -44,6 +44,11 @@ All notable changes to this project are written here. The format follows
 - The accounting of a process is turned off when the limit is removed, so its exits do not wait
   for an answer that no one gives.
 - A shrinking `brk` is discounted from the memory charged to the container, as `munmap` is.
+- PulseAudio: a module argument with a quote in the middle (`sink_properties=device.description=
+  "My Sink"`) is one value, as in `pa_modargs`; the equalizer's `SinkRemoved` signal is sent when
+  its module is unloaded (it never was); a message with credentials is no longer read as
+  descriptors, which could close handles of the loader; a sample upload is finished only by the
+  client that began it and only when complete.
 - `HostConfig.Runtime`, `CgroupnsMode`, `BlkioWeight`, `Annotations` and `StorageOpt` reach the
   container when it is created over the API.
 - A remote build cache (S3, Azure, GitHub Actions, a folder) is only read when each blob matches

@@ -1011,8 +1011,11 @@ impl Server {
         }
         c.input.extend_from_slice(&chunk[..n as usize]);
         // One `SCM_RIGHTS` message: length, level and type, then the descriptors.
-        if message[5] >= 16 {
-            for k in 0..(control[0].saturating_sub(16) / 4) as usize {
+        // Level SOL_SOCKET (1) and type SCM_RIGHTS (1): credentials are not descriptors.
+        let rights = control[1] == 1 | 1 << 32;
+        if message[5] >= 16 && rights && c.descriptors.len() < 256 {
+            let most = (size_of_val(&control) as u64 - 16) / 4;
+            for k in 0..(control[0].saturating_sub(16) / 4).min(most) as usize {
                 let fd = (control[2 + k / 2] >> (32 * (k % 2))) as u32;
                 c.descriptors.push_back(fd.into());
             }
@@ -1334,9 +1337,15 @@ impl Server {
             }
             FINISH_UPLOAD => {
                 let channel = r.u32()?;
-                let Some(upload) = self.uploads.remove(&channel) else {
+                // Only the client that began an upload ends it, and with all that it announced.
+                if !self
+                    .uploads
+                    .get(&channel)
+                    .is_some_and(|u| u.client == i && u.sample.data.len() == u.length)
+                {
                     return Some(Err(NO_ENTITY));
-                };
+                }
+                let upload = self.uploads.remove(&channel)?;
                 let mut sample = upload.sample;
                 // A sample of the same name is replaced and keeps its index.
                 let (index, kind) = match self.find_sample(INVALID, Some(&sample.name)) {
