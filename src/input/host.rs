@@ -325,18 +325,20 @@ static FORCES: Mutex<[Forces; SLOTS as usize]> = Mutex::new([Forces::NONE; SLOTS
 
 /// Stops and forgets the effects of a device that was closed, as the input core does.
 fn release(ino: u64, slot: u32, source: &Source) {
-    let mut forces = FORCES.lock().unwrap_or_else(|e| e.into_inner());
-    let forces = &mut forces[slot as usize];
     let pid = match source {
         Source::Hid(d, _) => d.pid(),
         _ => None,
     };
+    // The device first, then the table: the order `force` takes them in.
+    let mut pid = pid.map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut forces = FORCES.lock().unwrap_or_else(|e| e.into_inner());
+    let forces = &mut forces[slot as usize];
     forces.effects.retain(|_, held| {
         if held.owner != ino {
             return true;
         }
-        if let (Some(pid), Some(block)) = (pid, held.block) {
-            pid.lock().unwrap_or_else(|e| e.into_inner()).erase(block);
+        if let (Some(pid), Some(block)) = (pid.as_mut(), held.block) {
+            pid.erase(block);
         }
         false
     });

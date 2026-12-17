@@ -546,7 +546,11 @@ fn evdev(ino: u64, node: Node, request: u64, arg: u64) -> Result<i64, i64> {
         0x84 => answer(&i32::from(desc.effects).to_le_bytes()),
         // EVIOCSCLOCKID: the clock of the events.
         0xa0 => {
-            let clock = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+            // The size is the guest's: it may be smaller than the clock it sends.
+            let Some(clock) = out.get(..4) else {
+                return Err(-EINVAL);
+            };
+            let clock = u32::from_le_bytes([clock[0], clock[1], clock[2], clock[3]]);
             call(CLOCK, &[ino as u32, (ino >> 32) as u32, clock])?;
             0
         }

@@ -602,11 +602,23 @@ unsafe fn open_pid(path: &[u16], preparsed: Preparsed, caps: &HIDP_CAPS) -> Opti
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(path, &mut hash);
     let name = wide(&format!("elfo-pid-{:x}", std::hash::Hasher::finish(&hash)));
-    // SAFETY: a terminated name; the handle stays open as long as the process.
-    let first = unsafe {
-        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        GetLastError() != ERROR_ALREADY_EXISTS
+    // The handle stays open as long as the process, one for each device: a device plugged again
+    // is still ours, and nobody else drove it meanwhile.
+    static OWN: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+    let key = std::hash::Hasher::finish(&hash);
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    let first = if let Some((_, first)) = own.iter().find(|(k, _)| *k == key) {
+        *first
+    } else {
+        // SAFETY: a terminated name.
+        let first = unsafe {
+            CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            GetLastError() != ERROR_ALREADY_EXISTS
+        };
+        own.push((key, first));
+        first
     };
+    drop(own);
     // SAFETY: as the caller promises.
     unsafe { Pid::new(preparsed, caps, Box::new(port), first) }
 }
@@ -1132,21 +1144,27 @@ fn paths() -> Vec<Vec<u16>> {
     };
     let guid = GUID_DEVINTERFACE_HID;
     let guid = (&raw const guid).cast();
-    let mut length = 0;
-    // SAFETY: the class and an output length, then a buffer of that length.
-    unsafe {
-        if (api.list_size)(&mut length, guid, std::ptr::null(), 0) != 0 {
-            return Vec::new();
+    // An interface that comes or goes between the size and the list makes the list not fit:
+    // asking again is what is meant, and an empty answer would unplug every device.
+    for _ in 0..4 {
+        let mut length = 0;
+        // SAFETY: the class and an output length, then a buffer of that length.
+        unsafe {
+            if (api.list_size)(&mut length, guid, std::ptr::null(), 0) != 0 {
+                return Vec::new();
+            }
+            let mut list = vec![0u16; length as usize];
+            if (api.list)(guid, std::ptr::null(), list.as_mut_ptr(), length, 0) != 0 {
+                continue;
+            }
+            return list
+                .split(|&c| c == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| p.iter().copied().chain([0]).collect())
+                .collect();
         }
-        let mut list = vec![0u16; length as usize];
-        if (api.list)(guid, std::ptr::null(), list.as_mut_ptr(), length, 0) != 0 {
-            return Vec::new();
-        }
-        list.split(|&c| c == 0)
-            .filter(|p| !p.is_empty())
-            .map(|p| p.iter().copied().chain([0]).collect())
-            .collect()
     }
+    Vec::new()
 }
 
 struct Known {

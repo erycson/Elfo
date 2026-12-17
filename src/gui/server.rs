@@ -276,6 +276,21 @@ struct Positioner {
 }
 
 /// -1, 0 or 1 on each axis of an xdg_positioner anchor or gravity.
+/// The size a surface is scaled to, which a client names: no side passes 16384 and the pixels
+/// stay within an 8K screen, so a commit cannot ask for a gigabyte.
+fn bounded(w: i32, h: i32) -> (u32, u32) {
+    const MOST: u64 = 7680 * 4320;
+    let (mut w, mut h) = (w.clamp(1, 16384) as u64, h.clamp(1, 16384) as u64);
+    if w * h > MOST {
+        let k = (MOST as f64 / (w * h) as f64).sqrt();
+        (w, h) = (
+            ((w as f64 * k) as u64).max(1),
+            ((h as f64 * k) as u64).max(1),
+        );
+    }
+    (w as u32, h as u32)
+}
+
 fn direction(v: u32) -> (i32, i32) {
     let x = match v {
         3 | 5 | 6 => -1,
@@ -1395,7 +1410,7 @@ impl Server {
                     // set_destination: -1 by -1 takes it away.
                     (2, Some([w, h, ..])) => {
                         let set = w > 0 && h > 0;
-                        s.destination = set.then_some((w.min(16384) as u32, h.min(16384) as u32));
+                        s.destination = set.then(|| bounded(w, h));
                     }
                     _ => (s.source, s.destination) = (None, None),
                 }
@@ -1984,7 +1999,7 @@ impl Server {
             h: s.size.1 as i32,
         };
         let view = s.geometry.unwrap_or(whole);
-        let size = (view.w.clamp(1, 16384) as u32, view.h.clamp(1, 16384) as u32);
+        let size = bounded(view.w.max(1), view.h.max(1));
         let window = match s.window {
             Some(w) => w,
             None => {

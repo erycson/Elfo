@@ -30,6 +30,13 @@ All notable changes to this project are written here. The format follows
   instead of failing with `EIO`; a bitmap longer than 8 words no longer corrupts the reply.
 - Kerberos `DIR:` identities: the certificate that holds the key is the client's, whatever the
   order of the files (a folder with `ca.pem` and `client.crt` used to send the authority).
+- A Wayland client can no longer ask for a 16384 x 16384 scaled surface (a gigabyte per
+  commit): the size is kept within an 8K screen.
+- `EVIOCSCLOCKID` with a size smaller than the clock no longer kills the program, and closing a
+  controller while another descriptor plays an effect on it no longer deadlocks (the two took
+  the device and the effect table in opposite orders).
+- A controller that appears while the list of devices is read is no longer taken for unplugged,
+  and one plugged again in the same run gets its effects cleared.
 - `HostConfig.Runtime`, `CgroupnsMode`, `BlkioWeight`, `Annotations` and `StorageOpt` reach the
   container when it is created over the API.
 - A remote build cache (S3, Azure, GitHub Actions, a folder) is only read when each blob matches
