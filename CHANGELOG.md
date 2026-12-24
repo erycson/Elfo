@@ -6,6 +6,14 @@ All notable changes to this project are written here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- With `--memory`, starting and ending processes costs almost what it does without a limit: 500
+  runs of `/bin/true` in `-m 2g` went from 12.0 s to 3.8 s (3.6 s without a limit). A process
+  that waits for the OOM killer now wakes it and is woken by it, large ranges that were never
+  committed are not waited for, the killer no longer walks address spaces while the container
+  cannot reach its limit, and forked processes no longer write a file to be found.
+
 ### Fixed
 
 - With `--memory`, a program that unmapped or replaced only a piece of an anonymous mapping got

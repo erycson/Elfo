@@ -259,6 +259,15 @@ pub fn run_appcontainer(
         ("TMP".to_string(), temp.display().to_string()),
     ];
     let mut inherit = vec![h_req, h_rep, sec_img, sec_pkt];
+    let wake = crate::oom::wake_event();
+    // Always set, so that what the caller's environment has is never taken for a handle.
+    extra.push((
+        crate::charge::VAR_WAKE.to_string(),
+        (wake as usize).to_string(),
+    ));
+    if !wake.is_null() {
+        inherit.push(wake);
+    }
     // This process answers the Docker API for the guest that asked for it.
     if compose.is_some_and(|c| c.api_socket.is_some()) {
         let socket = temp.join("elfo-unix").join("api");

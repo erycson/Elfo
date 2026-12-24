@@ -7,10 +7,38 @@
 //! what it freed. The records stay until the killer reads them, and the process waits for that at
 //! the points where a charge would be lost (a large `munmap`, `exit`, `execve`) or where a lot
 //! was just written.
+//!
+//! Waiting wakes the killer and is woken by it, each through an event: the killer looks seldom
+//! when nothing moves, and an exit must not wait for its next look.
 
+use std::ffi::c_void;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION};
+use windows_sys::Win32::System::Threading::CreateEventW;
+
+/// The event that wakes the killer: a handle of the sandbox's parent, inherited by every process.
+pub const VAR_WAKE: &str = "ELFO_OOM_WAKE";
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryVirtualMemory(
+        process: HANDLE,
+        address: *const c_void,
+        class: u32,
+        information: *mut c_void,
+        length: usize,
+        returned: *mut usize,
+    ) -> i32;
+    fn NtSignalAndWaitForSingleObject(
+        signal: HANDLE,
+        wait: HANDLE,
+        alertable: u8,
+        timeout: *const i64,
+    ) -> i32;
+}
 
 /// Events the killer has not read yet; a power of two.
 pub const EVENTS: usize = 4096;
@@ -35,6 +63,10 @@ pub struct Account {
     pub seq: AtomicU64,
     /// Events the killer has accounted.
     pub done: AtomicU64,
+    /// The process whose `ack` this is: a forked child starts with its parent's.
+    pub owner: AtomicU64,
+    /// Handle, in that process, of the event the killer sets when it has moved `done`.
+    pub ack: AtomicU64,
     pub events: [Event; EVENTS],
 }
 
@@ -42,6 +74,8 @@ pub static ACCOUNT: Account = Account {
     on: AtomicU64::new(0),
     seq: AtomicU64::new(0),
     done: AtomicU64::new(0),
+    owner: AtomicU64::new(0),
+    ack: AtomicU64::new(0),
     events: [const {
         Event {
             addr: AtomicU64::new(0),
@@ -52,6 +86,8 @@ pub static ACCOUNT: Account = Account {
 
 /// One writer at a time. Not a `Mutex`: a forked child starts it again.
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// `VAR_WAKE`, 0 without one: the killer is then only found at its next look.
+static WAKE: AtomicUsize = AtomicUsize::new(0);
 /// Bytes written since the killer was last waited for.
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
@@ -66,6 +102,23 @@ pub fn enable(on: bool) {
     LAST[1].store(0, SeqCst);
 }
 
+/// Makes the events to wait with, once in each process the killer is told about. True when the
+/// killer must also be given the address of `ACCOUNT`: a forked child has it where its parent does.
+pub fn publish() -> bool {
+    let pid = u64::from(std::process::id());
+    let before = ACCOUNT.owner.load(SeqCst);
+    if before == pid {
+        return false;
+    }
+    let wake = std::env::var(VAR_WAKE).ok().and_then(|v| v.parse().ok());
+    WAKE.store(wake.unwrap_or(0), SeqCst);
+    // SAFETY: an unnamed auto-reset event that lives as long as the process.
+    let ack = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    ACCOUNT.ack.store(ack as u64, SeqCst);
+    ACCOUNT.owner.store(pid, SeqCst);
+    before == 0
+}
+
 pub fn on() -> bool {
     ACCOUNT.on.load(SeqCst) != 0
 }
@@ -73,8 +126,20 @@ pub fn on() -> bool {
 fn wait(seq: u64) {
     // The killer may be gone, or the process suspended by `--oom-kill-disable`.
     let until = Instant::now() + Duration::from_secs(2);
+    let wake = WAKE.load(SeqCst) as HANDLE;
+    let ack = ACCOUNT.ack.load(SeqCst) as HANDLE;
     while ACCOUNT.done.load(SeqCst) < seq && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(1));
+        // The timeout (10 ms) covers another thread taking the answer and an absent killer.
+        let timeout = -100_000i64;
+        // SAFETY: the inherited event and the one of this process; a bad handle fails the call.
+        let status = if wake.is_null() || ack.is_null() {
+            -1
+        } else {
+            unsafe { NtSignalAndWaitForSingleObject(wake, ack, 0, &timeout) }
+        };
+        if status < 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -118,10 +183,41 @@ pub fn freeing(addr: u64, len: u64) {
         return;
     }
     LAST[1].store(0, SeqCst);
-    if len >= LARGE {
+    // Only committed pages can be charged: a large reservation never used loses nothing.
+    if len >= LARGE && committed(addr, len) >= LARGE {
         sync();
     }
     push(addr, len | FREE);
+}
+
+/// Committed bytes of `[addr, addr + len)`, counted up to `LARGE`.
+fn committed(addr: u64, len: u64) -> u64 {
+    let (mut at, end, mut sum) = (addr, addr.saturating_add(len), 0);
+    while at < end && sum < LARGE {
+        // SAFETY: plain data filled by the call.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid output of the size passed.
+        let status = unsafe {
+            NtQueryVirtualMemory(
+                -1isize as HANDLE,
+                at as *const c_void,
+                0, // MemoryBasicInformation
+                (&raw mut m).cast(),
+                size_of_val(&m),
+                std::ptr::null_mut(),
+            )
+        };
+        // What cannot be told apart is waited for.
+        if status < 0 {
+            return LARGE;
+        }
+        let next = m.BaseAddress as u64 + m.RegionSize as u64;
+        if m.State == MEM_COMMIT {
+            sum += next.min(end) - at;
+        }
+        at = next;
+    }
+    sum
 }
 
 /// Waits for everything up to now to be accounted: what follows loses the memory.

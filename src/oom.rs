@@ -13,14 +13,17 @@
 //! * `--memory-reservation` is a hard working set minimum and `mem_swappiness` the memory priority
 //!   of the pages. Block I/O weights are shared out by the processes themselves (`blkio`).
 
-use crate::charge::{Account, EVENTS, FREE};
+use crate::charge::{Account, EVENTS, Event, FREE};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::offset_of;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
@@ -37,12 +40,12 @@ use windows_sys::Win32::System::ProcessStatus::{
     PROCESS_MEMORY_COUNTERS_EX2, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, OpenProcess,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_OPERATION,
-    PROCESS_VM_READ, PROCESS_VM_WRITE, ProcessMemoryPriority, SetProcessInformation,
-    SetWaitableTimer, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentProcess,
+    INFINITE, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    PROCESS_VM_WRITE, ProcessMemoryPriority, SetEvent, SetProcessInformation, SetWaitableTimer,
+    TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 #[link(name = "ntdll")]
@@ -80,6 +83,21 @@ const MAX_ABOVE_MIN: usize = 64 * PAGE;
 /// How far the Job's per-process commit limit sits above the container's memory limit: it also
 /// pays for the loader itself, and pages committed but never touched do not count on Linux.
 pub const SLACK: usize = 1 << 30;
+
+/// The event the processes set to be heard at once; inheritable, made on the first call.
+pub fn wake_event() -> HANDLE {
+    static WAKE: OnceLock<usize> = OnceLock::new();
+    *WAKE.get_or_init(|| {
+        // SAFETY: an unnamed auto-reset event, never closed.
+        unsafe {
+            let h = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            if !h.is_null() {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            }
+            h as usize
+        }
+    }) as HANDLE
+}
 
 #[repr(C)]
 struct Ids {
@@ -142,6 +160,7 @@ struct Process {
     private: usize,
     shared: usize,
     commit: usize,
+    shared_commit: usize,
     faults: u32,
     /// Hard maximum in force, 0 for none.
     cap: usize,
@@ -154,6 +173,8 @@ struct Process {
     seen: BTreeMap<usize, u64>,
     /// Where the process records what it wrote and freed, the events read and those answered.
     account: usize,
+    /// Our copy of the event that tells it `done` moved, null without one.
+    ack: HANDLE,
     read: u64,
     answered: u64,
     /// `(faults, private, shared)` of the last look at every page.
@@ -164,7 +185,12 @@ struct Process {
 impl Drop for Process {
     fn drop(&mut self) {
         // SAFETY: opened when the process was added, closed only here.
-        unsafe { CloseHandle(self.handle) };
+        unsafe {
+            CloseHandle(self.handle);
+            if !self.ack.is_null() {
+                CloseHandle(self.ack);
+            }
+        }
     }
 }
 
@@ -378,6 +404,21 @@ fn write_u64(h: HANDLE, at: usize, v: u64) {
     };
 }
 
+/// Where the process keeps its record. A forked child has it where its parent does (`known`, the
+/// last one found), and says it is there by its own pid; others write it in a file.
+fn account(pid: u32, h: HANDLE, known: usize, folder: Option<&std::path::Path>) -> Option<usize> {
+    if known != 0 {
+        match read_u64(h, known + offset_of!(Account, owner)) {
+            Some(owner) if owner == u64::from(pid) => return Some(known),
+            // Still its parent's: a child that has not said so yet.
+            Some(1..) => return None,
+            _ => {}
+        }
+    }
+    let file = folder?.join(format!("elfo-account-{pid}"));
+    std::fs::read_to_string(file).ok()?.parse().ok()
+}
+
 /// Reads what the process recorded since the last look. `Some(true)`: it waits at a point where
 /// a charge would be lost, so its pages must be looked at now.
 fn drain(
@@ -385,13 +426,29 @@ fn drain(
     p: &mut Process,
     bounded: bool,
     folder: Option<&std::path::Path>,
+    known: &mut usize,
 ) -> Option<bool> {
     if p.account == 0 {
-        p.account = folder
-            .and_then(|f| std::fs::read_to_string(f.join(format!("elfo-account-{pid}"))).ok())
-            .and_then(|v| v.parse().ok())?;
+        p.account = account(pid, p.handle, *known, folder)?;
+        *known = p.account;
         p.read = read_u64(p.handle, p.account + offset_of!(Account, done))?;
         p.answered = p.read;
+        let ack = read_u64(p.handle, p.account + offset_of!(Account, ack))?;
+        if p.ack.is_null() && ack != 0 {
+            // SAFETY: duplicates a handle of the process into ours, closed by `Process::drop`;
+            // a value that is not a handle there fails the call.
+            unsafe {
+                DuplicateHandle(
+                    p.handle,
+                    ack as HANDLE,
+                    GetCurrentProcess(),
+                    &mut p.ack,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+        }
         // What `update` changed since the process started.
         write_u64(
             p.handle,
@@ -403,35 +460,36 @@ fn drain(
     if seq <= p.read {
         return None;
     }
-    let copy = Box::<Account>::new_uninit();
-    let mut copy = Box::write(
-        copy,
-        // SAFETY: atomics of integers, for which zero is a value.
-        unsafe { std::mem::zeroed::<Account>() },
-    );
-    // SAFETY: the whole struct into one of the same layout.
-    let ok = unsafe {
-        ReadProcessMemory(
-            p.handle,
-            p.account as *const c_void,
-            (&mut *copy as *mut Account).cast(),
-            size_of::<Account>(),
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
     let mut urgent = false;
+    let mut events = [const { [0u64; 2] }; 64];
     // The ring holds no more than `EVENTS`: the writer waits instead of passing the reader.
-    for i in p.read.max(seq.saturating_sub(EVENTS as u64))..seq {
-        let e = &copy.events[i as usize % EVENTS];
-        let (addr, len) = (e.addr.load(Relaxed), e.len.load(Relaxed));
-        match len {
-            0 => urgent = true,
-            l if l & FREE != 0 => mark(&mut p.seen, addr, l & !FREE, false),
-            l => mark(&mut p.seen, addr, l, true),
+    let mut i = p.read.max(seq.saturating_sub(EVENTS as u64));
+    while i < seq {
+        // As many as fit, up to where the ring turns.
+        let at = i as usize % EVENTS;
+        let count = events.len().min(EVENTS - at).min((seq - i) as usize);
+        // SAFETY: `count` events of two integers into an array at least as long.
+        let ok = unsafe {
+            ReadProcessMemory(
+                p.handle,
+                (p.account + offset_of!(Account, events) + at * size_of::<Event>())
+                    as *const c_void,
+                events.as_mut_ptr().cast(),
+                count * size_of::<Event>(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
         }
+        for &[addr, len] in &events[..count] {
+            match len {
+                0 => urgent = true,
+                l if l & FREE != 0 => mark(&mut p.seen, addr, l & !FREE, false),
+                l => mark(&mut p.seen, addr, l, true),
+            }
+        }
+        i += count as u64;
     }
     p.read = seq;
     p.trimmed |= bounded;
@@ -446,6 +504,8 @@ struct Monitor {
     processes: BTreeMap<u32, Process>,
     /// The control folder of the container, where its processes and `update` write.
     folder: Option<PathBuf>,
+    /// Where the last record was found, 0 before the first.
+    known: usize,
     id: u32,
     stamp: Option<SystemTime>,
     rebalance: bool,
@@ -478,7 +538,8 @@ impl Monitor {
                 | PROCESS_SET_QUOTA
                 | PROCESS_SET_INFORMATION
                 | PROCESS_TERMINATE
-                | PROCESS_SUSPEND_RESUME;
+                | PROCESS_SUSPEND_RESUME
+                | PROCESS_DUP_HANDLE;
             // SAFETY: closed by `Process::drop`.
             let handle = unsafe { OpenProcess(access, 0, pid) };
             if handle.is_null() {
@@ -492,12 +553,14 @@ impl Monitor {
                     private: 0,
                     shared: 0,
                     commit: 0,
+                    shared_commit: 0,
                     faults: 0,
                     cap: 0,
                     floor: MIN_WS,
                     trimmed: false,
                     seen: BTreeMap::new(),
                     account: 0,
+                    ack: std::ptr::null_mut(),
                     read: 0,
                     answered: 0,
                     scanned: None,
@@ -513,6 +576,7 @@ impl Monitor {
             p.private = c.PrivateWorkingSetSize;
             p.shared = c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize);
             p.commit = c.PrivateUsage;
+            p.shared_commit = c.SharedCommitUsage as usize;
             p.faults = c.PageFaultCount;
         }
     }
@@ -621,7 +685,8 @@ impl Monitor {
     fn hear(&mut self) {
         let bounded = self.group.total.is_some();
         for (&pid, p) in &mut self.processes {
-            if drain(pid, p, bounded, self.folder.as_deref()) == Some(true) {
+            let folder = self.folder.as_deref();
+            if drain(pid, p, bounded, folder, &mut self.known) == Some(true) {
                 self.scan_after = Instant::now();
             }
         }
@@ -632,6 +697,10 @@ impl Monitor {
         for p in self.processes.values_mut().filter(|p| p.read > p.answered) {
             write_u64(p.handle, p.account + offset_of!(Account, done), p.read);
             p.answered = p.read;
+            if !p.ack.is_null() {
+                // SAFETY: our copy of its event.
+                unsafe { SetEvent(p.ack) };
+            }
         }
     }
 
@@ -644,7 +713,16 @@ impl Monitor {
             p.trimmed |= p.cap != 0 && p.private + p.shared + p.cap / 8 >= p.cap;
         }
         let trimmed = self.processes.values().any(|p| p.trimmed);
-        if committed.saturating_add(most_shared) <= bound && !trimmed {
+        // Below the memory limit even with everything committed touched: nothing can be swapped
+        // out past it, so there is nothing to look for, resident or not.
+        let shared_commit = self
+            .processes
+            .values()
+            .map(|p| p.shared_commit)
+            .max()
+            .unwrap_or(0);
+        let ceiling = committed.saturating_add(shared_commit.max(most_shared));
+        if ceiling <= bound.min(self.group.memory) || (ceiling <= bound && !trimmed) {
             self.swap = 0;
             return None;
         }
@@ -878,6 +956,7 @@ pub fn wait(
         group,
         processes: BTreeMap::new(),
         folder,
+        known: 0,
         id,
         stamp: None,
         rebalance: true,
@@ -916,8 +995,10 @@ pub fn wait(
             if !timer.is_null()
                 && SetWaitableTimer(timer, &pause, 0, None, std::ptr::null(), 0) != 0
             {
-                let both = [process, timer];
-                WaitForMultipleObjects(2, both.as_ptr(), 0, INFINITE);
+                // A process that waits to be heard does not wait out the pause.
+                let all = [process, timer, wake_event()];
+                let count = if all[2].is_null() { 2 } else { 3 };
+                WaitForMultipleObjects(count, all.as_ptr(), 0, INFINITE);
             } else {
                 WaitForSingleObject(process, wait);
             }
