@@ -30,6 +30,19 @@ fn text(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).to_string()
 }
 
+/// Runs the command again until `ready` accepts its output: what a container started in the
+/// background serves is there when it is there. The deadline is only a safety net.
+fn until(home: &Path, args: &[&str], ready: impl Fn(&Output) -> bool) -> Output {
+    let begin = std::time::Instant::now();
+    loop {
+        let o = elfo(home, args);
+        if ready(&o) || begin.elapsed().as_secs() >= 60 {
+            return o;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 fn image(home: &Path, ctx: &Path) -> bool {
     let busybox = fixture("alpine/busybox");
     if !busybox.is_file() {
@@ -441,10 +454,10 @@ fn stopped_container_keeps_its_layer() {
     assert!(text(&elfo(&home, &["diff", "l"])).contains("A /data/n.txt"));
     // `start` brings the files back.
     assert!(elfo(&home, &["start", "l"]).status.success());
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-    let o = elfo(
+    let o = until(
         &home,
         &["exec", "l", "/bin/busybox", "cat", "/data/f", "/data/n.txt"],
+        |o| o.status.success(),
     );
     let t = text(&o);
     assert!(
@@ -811,8 +824,7 @@ fn fixed_address_and_mac_are_real() {
         ],
     );
     assert!(o.status.success(), "{}", describe(&o));
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let o = elfo(
+    let o = until(
         &home,
         &[
             "run",
@@ -825,6 +837,7 @@ fn fixed_address_and_mac_are_real() {
             "-c",
             "/bin/busybox nc -w 3 10.9.0.5 8080 </dev/null; /bin/busybox cat /sys/class/net/eth0/address",
         ],
+        |o| text(o).contains("hello"),
     );
     let t = text(&o);
     assert!(t.contains("hello"), "{}", describe(&o));
@@ -1170,18 +1183,21 @@ fn network_connect_addresses_and_options_apply() {
     );
     assert!(String::from_utf8_lossy(&o.stderr).contains("no configured subnet contains"));
     ok(&["network", "connect", "--ip", "10.5.0.9", "back", "srv"]);
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let out = ok(&[
-        "run",
-        "--rm",
-        "--network",
-        "back",
-        "bb",
-        "sh",
-        "-c",
-        "/bin/busybox nc -w 3 10.5.0.9 8080 </dev/null",
-    ]);
-    assert!(out.contains("hello"), "{out}");
+    let o = until(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "back",
+            "bb",
+            "sh",
+            "-c",
+            "/bin/busybox nc -w 3 10.5.0.9 8080 </dev/null",
+        ],
+        |o| text(o).contains("hello"),
+    );
+    assert!(text(&o).contains("hello"), "{}", describe(&o));
     // Without communication between containers the name is not even known.
     ok(&["network", "connect", "alone", "srv"]);
     let o = elfo(

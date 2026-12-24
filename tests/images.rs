@@ -194,7 +194,12 @@ fn commit_keeps_the_files_of_the_container() {
             "/bin/busybox mkdir /tmp; echo hi > /tmp/f; /bin/busybox sleep 60",
         ],
     );
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    // The deadline is only a safety net.
+    let begin = std::time::Instant::now();
+    while elfo(&home, &["exec", "cc", "/bin/busybox", "cat", "/tmp/f"]).stdout != b"hi\n" {
+        assert!(begin.elapsed().as_secs() < 60, "/tmp/f was never written");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     let id = ok(
         &home,
         &[

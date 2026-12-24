@@ -193,12 +193,13 @@ fn closed_network_rejects_external_destination_immediately() {
                 &c,
                 "sh",
                 "-c",
-                "/bin/busybox nc -w 5 192.0.2.1 80",
+                "/bin/busybox nc -w 60 192.0.2.1 80",
             ],
         );
         assert!(!o.status.success(), "{}", describe(&o));
+        // Far below the 60 s of `nc`, far above what the loader takes to start.
         assert!(
-            t.elapsed() < Duration::from_secs(4),
+            t.elapsed() < Duration::from_secs(30),
             "took too long: {}",
             describe(&o)
         );
