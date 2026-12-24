@@ -35,7 +35,7 @@ pub use crate::ram::RamEntry;
 use crate::ram::{Cursor, RamNode, Space};
 use crate::sys::errno::ENXIO;
 use crate::sys::errno::*;
-use crate::{signals, threads};
+use crate::{bell, signals, threads};
 use meta::{S_IFCHR, S_IFIFO};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -3348,10 +3348,17 @@ fn wait_lock(
     run_blocking: bool,
     mount: impl Fn(&Fd) -> Result<Option<locks::Request>, i64>,
 ) -> i64 {
+    let mut listening: Option<bell::Listening> = None;
+    let mut mask = 0;
     loop {
+        // Before the attempt: a release that comes after it rings again.
+        if let Some(l) = &listening {
+            l.reset();
+        }
         let r = with_fd(fd, |entry| match mount(entry)? {
             Some(p) => match marked(entry) {
                 Some((m, ..)) => {
+                    mask = p.key.bell();
                     m.attempt(p, run_blocking)?;
                     lock_on_server(entry, m, p)
                 }
@@ -3368,7 +3375,13 @@ fn wait_lock(
         if signals::delivery() || threads::dying() {
             break;
         }
-        signals::sleep(Duration::from_millis(1));
+        if let Some(l) = &listening {
+            // Who does not ring: a process that died, another host.
+            let bells: Vec<_> = l.handles().collect();
+            signals::sleep_or(Duration::from_millis(1), &bells);
+        } else {
+            listening = Some(bell::listen(mask));
+        }
     }
     // Interrupted: this process stops being listed as a waiter.
     let _ = with_fd(fd, |entry| {

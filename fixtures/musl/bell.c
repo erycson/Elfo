@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,8 +13,11 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(c, name)                                  \
@@ -29,6 +33,87 @@ static int child(void) {
     pid_t p = fork();
     if (p < 0) exit(1);
     return p == 0;
+}
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+/* Semaphores in a file two processes map, each at its own address. */
+static void semaphores(void) {
+    enum { TRIPS = 400 };
+    int fd = open("/tmp/bell.sem", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, 4096)) exit(1);
+    sem_t *s = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (s == MAP_FAILED || sem_init(s, 1, 0) || sem_init(s + 1, 1, 0)) exit(1);
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_nsec += 50000000;
+    if (t.tv_nsec >= 1000000000) t.tv_nsec -= 1000000000, t.tv_sec++;
+    if (child()) {
+        sem_t *o = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (o == MAP_FAILED || o == s) _exit(1);
+        for (int i = 0; i <= TRIPS; i++) {
+            while (sem_wait(o)) if (errno != EINTR) _exit(1);
+            if (i == 0) later();
+            if (sem_post(o + 1)) _exit(1);
+        }
+        _exit(0);
+    }
+    double from = now();
+    CHECK(sem_timedwait(s + 1, &t) == -1 && errno == ETIMEDOUT && now() - from < 5000, "sem_timeout");
+    int done = 0, quick = 0;
+    for (; done <= TRIPS; done++) {
+        from = now();
+        if (sem_post(s) || sem_wait(s + 1)) break;
+        quick += now() - from < 0.4;
+    }
+    int st = 1;
+    wait(&st);
+    CHECK(done == TRIPS + 1 && st == 0, "sem_trips");
+    /* Woken by the other side, not by a timer. */
+    CHECK(quick > TRIPS / 2, "sem_quick");
+    unlink("/tmp/bell.sem");
+}
+
+static int locked(int fd, int kind, int on) {
+    struct flock f = {.l_type = on ? F_WRLCK : F_UNLCK, .l_whence = SEEK_SET, .l_len = 1};
+    return kind ? flock(fd, on ? LOCK_EX : LOCK_UN) : fcntl(fd, F_SETLKW, &f);
+}
+
+/* A file lock another process releases (kind 0: fcntl, 1: flock) while this one waits. */
+static void handoffs(int kind) {
+    enum { TIMES = 60 };
+    int fd = open("/tmp/bell.lock", O_RDWR | O_CREAT, 0600), a[2], b[2];
+    double *at = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    char c = 0;
+    if (fd < 0 || at == MAP_FAILED || pipe(a) || pipe(b)) exit(1);
+    if (child()) {
+        int mine = open("/tmp/bell.lock", O_RDWR);
+        for (int i = 0; i < TIMES; i++) {
+            if (locked(mine, kind, 1) || write(a[1], &c, 1) != 1) _exit(1);
+            usleep(5000);
+            *at = now();
+            if (i % 2 ? locked(mine, kind, 0) : close(mine)) _exit(1);
+            if (i % 2 == 0) mine = open("/tmp/bell.lock", O_RDWR);
+            if (read(b[0], &c, 1) != 1) _exit(1);
+        }
+        _exit(0);
+    }
+    int i = 0, quick = 0;
+    for (; i < TIMES; i++) {
+        if (read(a[0], &c, 1) != 1 || locked(fd, kind, 1)) break;
+        quick += now() - *at < 0.4;
+        if (locked(fd, kind, 0) || write(b[1], &c, 1) != 1) break;
+    }
+    int st = 1;
+    wait(&st);
+    CHECK(i == TIMES && st == 0, "lock_handoffs");
+    CHECK(quick > TIMES * 3 / 4, "lock_quick");
+    close(fd);
+    unlink("/tmp/bell.lock");
 }
 
 int main(void) {
@@ -98,6 +183,10 @@ int main(void) {
     CHECK(read(in, &c, 1) == 1 && c == 'f', "fifo");
     wait(0);
     unlink("/tmp/bell.fifo");
+
+    semaphores();
+    handoffs(0);
+    handoffs(1);
 
     /* many round trips, each side answering at once or late */
     int g[2], h[2];

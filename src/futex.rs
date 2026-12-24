@@ -1,11 +1,12 @@
 //! futex: wait queues in the loader's memory; each thread sleeps on its own event.
 //!
 //! Across `fork` processes (futex without `FUTEX_PRIVATE_FLAG`) each process has its own queue: a
-//! waiter wakes up from time to time, which Linux allows (spurious wakeup).
+//! waiter also listens to the bell of the word, which every waker rings, and looks at the word
+//! again. It wakes up from time to time as well, which Linux allows (spurious wakeup).
 
 use crate::sys::clock;
 use crate::sys::errno::{EAGAIN, EFAULT, EINTR, EINVAL, ENOSYS, EPERM, ERESTART, ETIMEDOUT};
-use crate::{mem, process, signals, threads};
+use crate::{bell, mem, process, signals, threads};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -60,6 +61,12 @@ fn validate(addr: u64) -> Result<(), i64> {
     }
 }
 
+/// The bell of the word at `addr`. The processes may have it mapped at different addresses, of
+/// which only the place in the page is the same.
+fn bell_of(addr: u64) -> u32 {
+    bell::of(addr & 0xfff | 1 << 63)
+}
+
 fn remove(e: &Arc<Wait>) -> bool {
     let mut f = queue();
     let before = f.len();
@@ -89,7 +96,12 @@ fn wait(
         }
         f.push((addr, Arc::clone(&e)));
     }
+    let listening = between_processes.then(|| bell::listen(bell_of(addr)));
     loop {
+        // Before looking at the word: a wake that comes after the look rings again.
+        if let Some(l) = &listening {
+            l.reset();
+        }
         if e.awake.load(Ordering::SeqCst) {
             return 0;
         }
@@ -114,7 +126,8 @@ fn wait(
             }
             step = step.min(Duration::from_millis(1));
         }
-        signals::sleep(step);
+        let bells: Vec<_> = listening.iter().flat_map(|l| l.handles()).collect();
+        signals::sleep_or(step, &bells);
     }
 }
 
@@ -209,14 +222,16 @@ fn lock_pi(addr: u64, attempt: bool, deadline: Option<Duration>, between: bool) 
     }
 }
 
-fn release_pi(addr: u64) -> i64 {
+fn release_pi(addr: u64, between: bool) -> i64 {
     // SAFETY: validated by the caller.
     let p = unsafe { word(addr) };
     if p.load(Ordering::SeqCst) & MASK_TID != threads::gettid() {
         return -EPERM;
     }
     p.store(0, Ordering::SeqCst);
-    wake(addr, 1);
+    if wake(addr, 1) == 0 && between {
+        bell::sound(bell_of(addr));
+    }
     0
 }
 
@@ -279,9 +294,18 @@ pub fn futex(addr: u64, op: u64, val: u64, deadline: u64, addr2: u64, val3: u64)
         // The LOCK_PI deadline is absolute, in CLOCK_REALTIME.
         LOCK_PI => absolute(0).map(|p| lock_pi(addr, false, p, between)),
         TRYLOCK_PI => Ok(lock_pi(addr, true, None, between)),
-        UNLOCK_PI => Ok(release_pi(addr)),
+        UNLOCK_PI => Ok(release_pi(addr, between)),
         _ => Err(-ENOSYS),
     };
+    // Whoever waits in another process is in its own queue. What was woken here may be all that
+    // was asked for.
+    let wakes = matches!(cmd, WAKE | WAKE_BITSET | REQUEUE | CMP_REQUEUE | WAKE_OP);
+    if between && wakes && r.is_ok_and(|n| cmd == WAKE_OP || n < i64::from(val)) {
+        bell::sound(bell_of(addr));
+        if cmd == WAKE_OP {
+            bell::sound(bell_of(addr2));
+        }
+    }
     r.unwrap_or_else(|e| e)
 }
 
@@ -308,8 +332,8 @@ pub fn died(head: u64, tid: u32) {
         let v = p.load(Ordering::SeqCst);
         if v & MASK_TID == tid {
             p.store((v & WITH_WAIT) | OWNER_DIED, Ordering::SeqCst);
-            if v & WITH_WAIT != 0 {
-                wake(addr, 1);
+            if v & WITH_WAIT != 0 && wake(addr, 1) == 0 && process::has_relatives() {
+                bell::sound(bell_of(addr));
             }
         }
     };

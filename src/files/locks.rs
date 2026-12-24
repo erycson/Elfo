@@ -48,6 +48,11 @@ impl Key {
         Key { vol: u64::MAX, ino }
     }
 
+    /// The bell of whoever waits for a lock on this file, in any container.
+    pub fn bell(self) -> u32 {
+        crate::bell::shared(self.vol ^ self.ino)
+    }
+
     /// Object with no file behind it (directory, device): the guest path.
     fn name(name: &str) -> Key {
         // FNV-1a: stable across processes.
@@ -597,7 +602,7 @@ impl Mark {
             HAS_POSIX.store(true, SeqCst);
             MY.lock().unwrap_or_else(|e| e.into_inner()).insert(p.key);
         }
-        with(|t| {
+        let r = with(|t| {
             // The `flock` conversion releases the old lock before trying.
             if p.class == Class::Flock {
                 let release = Request { write: None, ..p };
@@ -617,7 +622,12 @@ impl Mark {
             }
             apply_in(t, &p, owner, who)
         })
-        .unwrap_or(Err(-ENOLCK))
+        .unwrap_or(Err(-ENOLCK));
+        // Released or shared now: whoever waits may have it. (A write lock lets nobody in.)
+        if r.is_ok() && p.write != Some(true) {
+            crate::bell::sound(p.key.bell());
+        }
+        r
     }
 
     /// Gave up waiting (signal).
@@ -655,6 +665,7 @@ impl Drop for Mark {
                     }
                 }
             });
+            crate::bell::sound(key.bell());
         }
     }
 }
@@ -673,13 +684,22 @@ impl Drop for Description {
         if *self.remote.get_mut() != 0 {
             crate::nfs::client::release_locks(|_, o| o == 2 << 62 | id);
         }
+        let mut released = None;
         with(|t| {
             for r in &mut t.records {
                 if !r.free_slot() && r.class != Class::Posix as u32 && r.owner == id {
+                    // All of them are of the file of the description.
+                    released = Some(Key {
+                        vol: r.vol,
+                        ino: r.ino,
+                    });
                     r.release(who);
                 }
             }
         });
+        if let Some(key) = released {
+            crate::bell::sound(key.bell());
+        }
     }
 }
 
