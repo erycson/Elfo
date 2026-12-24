@@ -220,7 +220,7 @@ fn blocks(iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, i64> {
     Ok(v)
 }
 
-fn join(v: &[(u64, u64)]) -> Vec<u8> {
+pub fn join(v: &[(u64, u64)]) -> Vec<u8> {
     let mut data = Vec::new();
     for &(base, len) in v {
         // SAFETY: guest block.
@@ -229,7 +229,7 @@ fn join(v: &[(u64, u64)]) -> Vec<u8> {
     data
 }
 
-fn spread(v: &[(u64, u64)], mut data: &[u8]) {
+pub fn spread(v: &[(u64, u64)], mut data: &[u8]) {
     for &(base, len) in v {
         let n = data.len().min(len as usize);
         // SAFETY: writable guest block.

@@ -186,6 +186,22 @@ int main(void) {
                          syscall(SYS_pwritev2, vf, two, 1, -1L, 0L, 2) == 2 &&
                          syscall(SYS_preadv, vf, &one, 1, 1L, 0L) == 4 && !strcmp(got, "bbcd") &&
                          syscall(SYS_preadv2, vf, &one, 1, -1L, 0L, 0) == 3 && !memcmp(got, "bcd", 3));
+    // A vector on a pipe is one write and one read: it takes what is there and does not wait for
+    // more once the first block is full.
+    int vp[2];
+    struct iovec in[2] = {{got, 2}, {ab, 2}};
+    static char wide[2][65536];
+    struct iovec large[2] = {{wide[0], 4}, {wide[1], sizeof wide[1]}};
+    pipe(vp);
+    alarm(20);
+    check("writev_pipe", writev(vp[1], two, 1) == 2 && readv(vp[0], in, 2) == 2 && !memcmp(got, "ab", 2));
+    check("readv_pipe", writev(vp[1], two, 2) == 4 && readv(vp[0], in, 2) == 4 && !memcmp(got, "ab", 2) &&
+                            !memcmp(ab, "cd", 2));
+    memcpy(ab, "ab", 2);
+    check("readv_large", writev(vp[1], two, 2) == 4 && readv(vp[0], large, 2) == 4 && !memcmp(wide[0], "abcd", 4));
+    check("readv_file", lseek(vf, 1, SEEK_SET) == 1 && readv(vf, in, 2) == 4 && !memcmp(got, "bb", 2) &&
+                            !memcmp(ab, "cd", 2));
+    alarm(0);
     int on = 1, sp[2];
     signal(SIGIO, on_sigio);
     pipe(sp);

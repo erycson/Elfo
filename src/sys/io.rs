@@ -68,6 +68,9 @@ pub fn writev(fd: u64, iov: u64, cnt: u64) -> i64 {
     if let Some(s) = files::socket(fd) {
         return super::network::writev(&s, iov, cnt);
     }
+    if let Some(v) = super::fs::joined(iov, cnt) {
+        return write_bytes(fd, &super::network::join(&v));
+    }
     let mut total = 0i64;
     for i in 0..cnt {
         // SAFETY: the guest's iov array has iovcnt entries of 16 bytes.

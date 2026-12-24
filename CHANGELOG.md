@@ -31,6 +31,9 @@ All notable changes to this project are written here. The format follows
   millisecond: 0.03 ms instead of 0.5 ms for a semaphore, 0.07 ms instead of 1.5 ms for a lock.
 - Mapping and unmapping anonymous memory makes fewer calls to Windows, so compiling the Python
   library to bytecode takes 7% less time.
+- `readv`, `writev`, `preadv` and `pwritev` with small blocks make a single call to Windows instead
+  of one per block: 4 µs instead of 10 for eight blocks of 512 bytes. A `readv` from a pipe no
+  longer waits for more data once the first block is full.
 
 ### Fixed
 

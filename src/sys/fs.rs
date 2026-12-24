@@ -2,6 +2,7 @@
 
 use super::errno::{EACCES, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE};
 use super::io;
+use super::network::{join, spread};
 use crate::files::ops::{self, AT_FDCWD, Change};
 use crate::files::{self, S_IFMT, S_IFREG, Stat, Time};
 use crate::mem;
@@ -103,6 +104,34 @@ pub fn pwrite64(fd: u64, buf: u64, count: u64, off: u64) -> i64 {
     }
 }
 
+/// Most bytes that a vector moves through a single buffer, for each block after the first: what
+/// takes as long to copy as the call to Windows it saves.
+const JOINED: u64 = 32 << 10;
+
+/// The blocks (base, size) of a vector to move in one operation, as Linux does: one call to
+/// Windows instead of one per block, a `writev` that reaches a pipe in one piece, and a `readv`
+/// that does not wait for more once it has something. None for what goes block by block: a single
+/// block, one that is not there, or too much to copy.
+pub fn joined(iov: u64, cnt: u64) -> Option<Vec<(u64, u64)>> {
+    if !(2..=1024).contains(&cnt) || iov == 0 {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut v = Vec::with_capacity(cnt as usize);
+    for i in 0..cnt {
+        // SAFETY: the guest's array of struct iovec.
+        let (base, len) = unsafe { (mem::read(iov + 16 * i, 8), mem::read(iov + 16 * i + 8, 8)) };
+        total = total.saturating_add(len);
+        if base == 0 && len != 0 {
+            return None;
+        }
+        if len != 0 {
+            v.push((base, len));
+        }
+    }
+    (v.len() > 1 && total <= JOINED * (v.len() as u64 - 1)).then_some(v)
+}
+
 /// preadv, pwritev and their `2` forms: `off` -1 (only in the `2` forms) is the current position.
 pub fn vector_at(fd: u64, iov: u64, cnt: u64, off: u64, flags: u64, write: bool, two: bool) -> i64 {
     const RWF_DSYNC: u64 = 2;
@@ -132,7 +161,19 @@ pub fn vector_at(fd: u64, iov: u64, cnt: u64, off: u64, flags: u64, write: bool,
             }
         }
         let mut total = 0u64;
-        for i in 0..cnt {
+        let blocks = joined(iov, cnt);
+        if let Some(v) = &blocks {
+            let r = if write {
+                files::pwrite(fd, at, &join(v))
+            } else {
+                read_joined(v, |data| files::pread(fd, at, data))
+            };
+            match r {
+                Ok(n) => total = n as u64,
+                Err(e) => return e,
+            }
+        }
+        for i in 0..if blocks.is_some() { 0 } else { cnt } {
             // SAFETY: the guest's array of struct iovec.
             let (base, len) =
                 unsafe { (mem::read(iov + 16 * i, 8), mem::read(iov + 16 * i + 8, 8)) };
@@ -187,10 +228,28 @@ pub fn read(fd: u64, buf: u64, count: u64) -> i64 {
     files::read(fd, dst)
 }
 
+/// Reads into one buffer with `read` and spreads what came across the blocks.
+fn read_joined(
+    v: &[(u64, u64)],
+    read: impl FnOnce(&mut [u8]) -> Result<usize, i64>,
+) -> Result<usize, i64> {
+    let mut data = vec![0u8; v.iter().map(|b| b.1 as usize).sum()];
+    let n = read(&mut data)?;
+    spread(v, &data[..n]);
+    Ok(n)
+}
+
 /// readv(fd, iov, cnt): reads into each block of the vector, stopping at the first short read.
 pub fn readv(fd: u64, iov: u64, cnt: u64) -> i64 {
     if let Some(s) = files::socket(fd) {
         return super::network::readv(&s, iov, cnt);
+    }
+    if let Some(v) = joined(iov, cnt) {
+        let r = read_joined(&v, |data| match files::read(fd, data) {
+            n if n < 0 => Err(n),
+            n => Ok(n as usize),
+        });
+        return r.map_or_else(|e| e, |n| n as i64);
     }
     let mut total = 0i64;
     for i in 0..cnt {
@@ -201,7 +260,8 @@ pub fn readv(fd: u64, iov: u64, cnt: u64) -> i64 {
             return if total == 0 { r } else { total };
         }
         total += r;
-        if (r as u64) < len {
+        // A pipe may have nothing more: Linux gives what there was instead of waiting.
+        if (r as u64) < len || (r > 0 && files::pipe_ino(fd).is_some()) {
             break;
         }
     }
