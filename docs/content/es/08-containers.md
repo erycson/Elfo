@@ -29,7 +29,8 @@ Elfo no tiene daemon. El estado vive en archivos bajo `ELFO_HOME`:
 
 - En primer plano, la salida va a la terminal y además se agrega al log del contenedor.
 - Con `-d`, y con `start`, Elfo lanza `elfo run -f <compose.json>` como un proceso desacoplado (nuevo grupo de procesos, oculto cuando es posible), con stdout y stderr agregados al log. El log sigue acumulándose a lo largo de los reinicios.
-- `--rm` elimina el contenedor cuando termina.
+- `--rm` elimina el contenedor cuando termina; cuando `run` vuelve, el registro ya no existe y el nombre está libre.
+- Cuando termina el primer proceso de un contenedor, lo que dejó en ejecución dentro del contenedor se mata enseguida, como hace Linux con un espacio de nombres de PID (también con `ELFO_SANDBOX=0`).
 
 Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 

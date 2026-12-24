@@ -66,7 +66,7 @@ Dockerfile 是上下文中的 `Dockerfile` 或 `dockerfile`；`-f -` 表示从 s
 
 未知指令会以 `unknown instruction: X` 终止构建。`FROM scratch` 可用，其他基础镜像从存储中获取或拉取。
 
-`RUN` 会针对当前阶段执行 `elfo run <image>`，并带有 `ELFO_SANDBOX=0`，因为构建以 root 身份进行。
+`RUN` 会针对当前阶段执行 `elfo run <image>`，并带有 `ELFO_SANDBOX=0`，因为构建以 root 身份进行。与 Docker 一样，步骤随其第一个进程结束：它留在后台的进程会被杀死；进程异常死亡的步骤会使构建以其退出码失败。
 
 !!! note "分层"
     与 Docker 一样，每条修改文件系统的指令生成一层。只构建目标所需的阶段。`RUN --mount` 支持 `bind`、`cache`（在构建之间保留，支持 `sharing`）、`secret`（还支持 `env=`、`required`、`mode`、`uid`、`gid`）、`ssh`（还支持 `required`、`mode`、`uid`、`gid`）和 `tmpfs`。

@@ -24,6 +24,8 @@ section: Referencia
 | `ELFO_CACHE_FRONTEND` | Frontend de Dockerfile de una compilación con `--cache-from`/`--cache-to`; `off` mantiene el constructor y el formato de caché de Elfo | `docker/dockerfile:1.29.0` |
 | `LOADER_TRACE` | Si está definida, imprime líneas `[trace]` en stderr | Sin definir |
 | `ELFO_DUMP` | Al salir, escribe el sistema de archivos en RAM como un tar de capa en el archivo indicado. Lo usa el `RUN` de Dockerfile. | Sin definir |
+| `ELFO_API_TRACE` | Si está definida, `elfo api` imprime cada solicitud de BuildKit en stderr | Sin definir |
+| `ELFO_GUI_TRACE` | Si está definida, el servidor X11 de `--gui` imprime en stderr los errores X que devuelve | Sin definir |
 
 Para `run <image>`, el manifiesto (`mem_limit`, `pids_limit`, `deploy.resources.limits`) define las dos variables de límite. Consulta [Aislamiento](isolation.md).
 
@@ -48,6 +50,7 @@ El cargador define estas variables para sus propios procesos hijos. No las defin
 | `ELFO_SUPERVISED` | Marca una ejecución bajo el supervisor de reinicio |
 | `ELFO_TEE_LOG` | Hace que una ejecución en primer plano copie su salida al log del contenedor |
 | `ELFO_LIMIT_CPU_RATE`, `ELFO_LIMIT_CPU_WEIGHT`, `ELFO_LIMIT_CPUSET`, `ELFO_CGROUP` | Límites de CPU y de memoria tomados del manifiesto |
+| `ELFO_OOM_WAKE` | Handle del evento que despierta al OOM killer |
 | `ELFO_TEE_ROTATE`, `ELFO_TEE_QUIET` | Rotación del log; salida solo al log (contenedor desacoplado) |
 | `ELFO_PIDSLOT`, `ELFO_PIDNS`, `ELFO_IPCNS` | Número del proceso y espacios de PID e IPC compartidos |
 | `ELFO_HOSTNAME`, `ELFO_PORTS` | Hostname por defecto; puertos elegidos por el primer proceso |

@@ -113,7 +113,10 @@ Como a memória é devolvida:
 
 Em uma medição registrada nas notas do projeto, o working set caiu de 262 MB para 6 MB após operações de arquivo em 256 MB. O kernel cobra cerca de `step/256` por arquivo (8 KB com `mb:2`). Um arquivo pode ter até 4 milhões de segmentos (8 TB com `mb:2`). O padrão `mb:2` foi o menor passo dentro de 10% do melhor resultado nessas medições; mapear repetidamente arquivos muito grandes se beneficia de um passo maior.
 
-O estado dos arquivos em RAM vive em memória compartilhada pela árvore de processos e é herdado pelo `fork` no mesmo endereço, então os processos de um mesmo contêiner enxergam os mesmos arquivos em RAM.
+O estado dos arquivos em RAM vive em memória compartilhada pela árvore de processos e é herdado pelo `fork` no mesmo endereço, então os processos de um mesmo contêiner enxergam os mesmos arquivos em RAM. As seções que guardam o conteúdo pertencem a um processo por contêiner, que não tem thread e nunca roda; os demais as obtêm quando abrem um arquivo.
+
+!!! note "Atualização com contêineres no ar"
+    Contêineres da versão 0.2.3 e de versões anteriores que rodam ao mesmo tempo não compartilham IPC, volumes `tmpfs` nem descritores passados por `SCM_RIGHTS`. Reinicie os antigos depois de atualizar.
 
 ## A extensão de cache
 

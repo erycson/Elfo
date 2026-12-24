@@ -66,7 +66,7 @@ O mesmo cache viaja com `--cache-to` e `--cache-from`: para um registry, para um
 
 Uma instrução desconhecida interrompe o build com `unknown instruction: X`. `FROM scratch` funciona, e as outras imagens base são obtidas do store ou baixadas.
 
-`RUN` executa `elfo run <image>` para o estágio atual com `ELFO_SANDBOX=0`, porque o build atua como root.
+`RUN` executa `elfo run <image>` para o estágio atual com `ELFO_SANDBOX=0`, porque o build atua como root. Um passo termina com o seu primeiro processo, como no Docker: o que ele deixou em segundo plano é morto, e um passo cujo processo morre faz o build falhar com o código de saída.
 
 !!! note "Camadas"
     Cada instrução que altera o sistema de arquivos gera uma camada, como no Docker. Só os estágios que o alvo precisa são construídos. O `RUN --mount` aceita os tipos `bind`, `cache` (mantido entre builds, com `sharing`), `secret` (também `env=`, `required`, `mode`, `uid`, `gid`), `ssh` (também `required`, `mode`, `uid`, `gid`) e `tmpfs`.

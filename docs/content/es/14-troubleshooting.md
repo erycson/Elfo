@@ -54,6 +54,10 @@ Elfo implementa una parte de la superficie de llamadas al sistema de Linux. Si u
 - Los registros en `ELFO_HOME\run\<pid>` de procesos que ya no existen se limpian la siguiente vez que Elfo lista los contenedores, y esos contenedores se registran con el código de salida 137.
 - Si necesitas limpiar a mano, detén el contenedor con `elfo kill <name>` o `elfo rm -f <name>`.
 
+## `fork` u `open` falla con "Cannot allocate memory"
+
+Los procesos de un contenedor comparten un área de memoria de tamaño fijo para lo que todos ven (nombres de los archivos en RAM, archivos abiertos, sockets, procesos). Cuando se llena, `fork`, `open`, `mkdir`, `link`, `rename` y similares devuelven `ENOMEM` y el contenedor sigue en marcha; termine procesos o borre archivos para liberar espacio. Un proceso que muere dentro del cargador imprime su mensaje y termina como por `SIGABRT` (código de salida 134), sin detener a los demás.
+
 ## Antivirus
 
 Elfo reescribe código máquina en memoria y ejecuta un manejador de excepciones vectorizado, lo que algunos productos de seguridad pueden marcar. Si un producto bloquea o ralentiza el cargador, agrega una exclusión para la carpeta que contiene `elfo.exe`. Es una precaución general; el repositorio no documenta ningún producto específico.

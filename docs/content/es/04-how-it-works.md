@@ -55,7 +55,7 @@ Como en Linux, una syscall, `fork` incluido, no altera ningún registro aparte d
 
 Definir `ELFO_NO_TRAMP` (con cualquier valor) desactiva los stubs de salto, lo que resulta útil para comparar las dos rutas.
 
-Solo se modifican los bytes que se demuestra que son instrucciones. Las secciones ejecutables también contienen constantes (tablas, textos) que se leen como código, así que la demostración parte de lo que el archivo declara como código (tabla de desenrollado, símbolos, puntos de entrada, tabla de funciones de Go) y sigue desde ahí los saltos, las llamadas y las tablas de `switch`. Un `0F 05` al que no se llega no se toca: su página se mapea sin permiso de ejecución y, cuando el programa llega a ella, el código se sigue desde la dirección exacta en la que está el procesador. Si eso demuestra que en la página no queda ningún `syscall` por encontrar, la página se abre; si no, lo que se ejecuta en ella se ejecuta desde una copia. El código se reescribe una vez y luego se marca como lectura-ejecución (W^X). Una biblioteca de la imagen mapeada con permiso de ejecución es una vista copy-on-write de la propia imagen: solo las páginas con `syscall` pasan a ser privadas, el resto lo comparten todos los procesos que la ejecutan y no ocupa memoria hasta que se ejecuta. El resto del código ejecutable es una copia privada. Las regiones que el programa mapea como lectura-escritura-ejecución se tratan página por página.
+Solo se modifican los bytes que se demuestra que son instrucciones. Las secciones ejecutables también contienen constantes (tablas, textos) que se leen como código, así que la demostración parte de lo que el archivo declara como código (tabla de desenrollado, símbolos, puntos de entrada, tabla de funciones de Go) y sigue desde ahí los saltos, las llamadas y las tablas de `switch`. Un `0F 05` al que no se llega no se toca: su página se mapea sin permiso de ejecución y, cuando el programa llega a ella, el código se sigue desde la dirección exacta en la que está el procesador. Si eso demuestra que en la página no queda ningún `syscall` por encontrar, la página se abre; si no, lo que se ejecuta en ella se ejecuta desde una copia. El código se reescribe una vez y luego se marca como lectura-ejecución (W^X). Una biblioteca de la imagen mapeada con permiso de ejecución es una vista copy-on-write de la propia imagen: solo se parchean las páginas con `syscall`, el resto lo comparten todos los procesos que la ejecutan y no ocupa memoria hasta que se ejecuta. Las páginas parcheadas tampoco se copian en cada proceso: en cuanto un segundo proceso mapea el mismo código, se ponen en una sección que todos los procesos del contenedor mapean. El resto del código ejecutable es una copia privada. Las regiones que el programa mapea como lectura-escritura-ejecución se tratan página por página.
 
 Lo que el desensamblado encuentra en el código mapeado de una imagen del repositorio local se guarda junto a ella (`<imagen>.scans2`), así que los siguientes contenedores de la imagen no vuelven a desensamblar las mismas bibliotecas (unos 0,16 s de un arranque de PostgreSQL, 0,3 s de uno de MySQL). El contenedor solo indica en qué punto de la imagen tuvo que mirar: el loader fuera del sandbox lee esos bytes de la propia imagen y escribe el archivo, de modo que un contenedor no puede cambiar lo que otro hace con su código. El archivo se vuelve a crear cuando cambia la imagen o Elfo, y `rmi` lo elimina.
 
@@ -95,18 +95,20 @@ Un acceso no válido (más allá del final de un mapeo de archivo, a un rango no
   que el programa anterior desmapeó, cubrió con otra memoria o hizo escribible donde está el código
   se carga de nuevo (`loader.rs`).
 - Las bibliotecas mapeadas otra vez no se decodifican otra vez: el código parcheado y sus stubs se
-  guardan, en forma relativa, en la memoria que hereda el hijo de un `fork`, y se escriben sobre
+  guardan, en forma relativa, en la memoria que comparten los procesos del contenedor, y se escriben sobre
   el nuevo mapeo (`rewrite.rs`).
 - El código de salida que ve el padre es el valor de `exit` del invitado enmascarado con `0xff`. La muerte por señal se informa como 128 más el número de la señal.
 - Una tabla en una sección compartida (`tree.rs`) registra el padre, el grupo de procesos, la sesión, el estado de detención y las señales pendientes de todo el árbol de procesos.
 - El estado compartido que debe sobrevivir a `fork` (archivos en RAM, IPC SysV, bloqueos) vive en memoria que se hereda en la misma dirección.
 - El hijo avisa al padre de que terminó en cuanto ya no retiene nada que el padre pueda notar (descriptores, bloqueos, vistas de archivos en disco), sin esperar a que Windows desmonte el proceso. Un hijo con otros hilos aún en ejecución es informado por Windows.
+- Los archivos en RAM los retiene para el contenedor un proceso creado solo para eso, que no tiene hilos y nunca se ejecuta. Los demás toman un handle únicamente de los archivos que tienen abiertos, así que `fork` y el fin de un proceso cuestan según lo que esté abierto, y no según cuántos archivos tenga el contenedor (vea [Almacenamiento](storage.md#archivos-en-ram)).
+- Cuando termina el primer proceso de un contenedor, los demás se matan, como hace Linux con un espacio de nombres de PID. Los contenedores que comparten el espacio de PID no se ven afectados.
 
 ## Hilos
 
 Cada hilo del invitado es un hilo de Windows. Su base fs vive en su TEB. Una compuerta hace que `fork` espere hasta que los demás hilos salgan del cargador, de modo que un clon nunca capture un hilo en medio del código del cargador.
 
-Las colas de espera de futex viven en la memoria del cargador (`futex.rs`). Tras un `fork`, cada proceso tiene su propia cola, por lo que los despertares de futex entre procesos pueden ser espurios.
+Las colas de espera de futex viven en la memoria del cargador (`futex.rs`). Tras un `fork`, cada proceso tiene su propia cola: quien despierta un futex compartido entre procesos también hace sonar un evento con nombre, así que quien espera en otro proceso despierta enseguida, y además vuelve a mirar la palabra de vez en cuando, algo que Linux permite como despertar espurio. Los bloqueos `fcntl` y `flock` despiertan a quienes esperan del mismo modo.
 
 ## Señales
 
@@ -124,6 +126,7 @@ Otros objetos simulados: FIFO, bloqueos `fcntl` y `flock` (en una sección con n
 
 - `/proc/self` y `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+- `/proc/<pid>/root/...` y `/proc/<pid>/cwd/...` llevan a los archivos dentro de esas carpetas, también en medio de una ruta y para los demás procesos del contenedor
 - `mounts`, `limits`, `oom_score` y `oom_score_adj` de un proceso, `/proc/sys` y también `/sys/class/net` y `/sys/fs/cgroup`
 
 Algunos campos de `stat` se informan como cero.

@@ -113,7 +113,10 @@ How memory is returned:
 
 In a measurement recorded in the project notes, the working set dropped from 262 MB to 6 MB after file operations on 256 MB. The kernel charges about `step/256` per file (8 KB with `mb:2`). A file may have up to 4 million segments (8 TB with `mb:2`). The default of `mb:2` was the smallest step within 10% of the best result in those measurements; repeatedly mapping very large files gains from a larger step.
 
-RAM file state lives in memory shared by the process tree and is inherited by `fork` at the same address, so the processes of one container see the same RAM files.
+RAM file state lives in memory shared by the process tree and is inherited by `fork` at the same address, so the processes of one container see the same RAM files. The sections that hold the content belong to one process per container, which has no thread and never runs; the others take them when they open a file.
+
+!!! note "Upgrading with containers running"
+    Containers of 0.2.3 and of earlier versions that run at the same time do not share IPC, `tmpfs` volumes or descriptors passed with `SCM_RIGHTS`. Restart the older ones after the update.
 
 ## The cache extension
 

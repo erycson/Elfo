@@ -24,6 +24,8 @@ section: 参考
 | `ELFO_CACHE_FRONTEND` | 带 `--cache-from`/`--cache-to` 的构建所用的 Dockerfile 前端；`off` 保留 Elfo 的构建器和缓存格式 | `docker/dockerfile:1.29.0` |
 | `LOADER_TRACE` | 如果设置，向 stderr 打印 `[trace]` 行 | 未设置 |
 | `ELFO_DUMP` | 退出时把 RAM 文件系统作为层 tar 写入给定文件。由 Dockerfile `RUN` 使用。 | 未设置 |
+| `ELFO_API_TRACE` | 设置后，`elfo api` 把每个 BuildKit 请求打印到 stderr | 未设置 |
+| `ELFO_GUI_TRACE` | 设置后，`--gui` 的 X11 服务器把它返回的 X 错误打印到 stderr | 未设置 |
 
 对于 `run <image>`，manifest（`mem_limit`、`pids_limit`、`deploy.resources.limits`）会设置这两个限制变量。参见[隔离](isolation.md)。
 
@@ -48,6 +50,7 @@ section: 参考
 | `ELFO_SUPERVISED` | 标记在重启 supervisor 之下的运行 |
 | `ELFO_TEE_LOG` | 使前台运行把其输出复制到容器日志 |
 | `ELFO_LIMIT_CPU_RATE`、`ELFO_LIMIT_CPU_WEIGHT`、`ELFO_LIMIT_CPUSET`、`ELFO_CGROUP` | 来自 manifest 的 CPU 和内存限制 |
+| `ELFO_OOM_WAKE` | 唤醒 OOM killer 的事件句柄 |
 | `ELFO_TEE_ROTATE`、`ELFO_TEE_QUIET` | 日志轮转；输出只写入日志（分离运行的容器） |
 | `ELFO_PIDSLOT`、`ELFO_PIDNS`、`ELFO_IPCNS` | 进程编号以及共享的 PID 和 IPC namespace |
 | `ELFO_HOSTNAME`、`ELFO_PORTS` | 默认主机名；第一个进程选定的端口 |

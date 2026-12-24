@@ -113,7 +113,10 @@ Cómo se devuelve la memoria:
 
 En una medición registrada en las notas del proyecto, el conjunto de trabajo bajó de 262 MB a 6 MB tras operaciones de archivo sobre 256 MB. El kernel cobra aproximadamente `step/256` por archivo (8 KB con `mb:2`). Un archivo puede tener hasta 4 millones de segmentos (8 TB con `mb:2`). El valor por defecto `mb:2` fue el paso más pequeño dentro del 10 % del mejor resultado en esas mediciones; mapear repetidamente archivos muy grandes se beneficia de un paso mayor.
 
-El estado de los archivos en RAM vive en memoria compartida por el árbol de procesos y `fork` lo hereda en la misma dirección, así que los procesos de un mismo contenedor ven los mismos archivos en RAM.
+El estado de los archivos en RAM vive en memoria compartida por el árbol de procesos y `fork` lo hereda en la misma dirección, así que los procesos de un mismo contenedor ven los mismos archivos en RAM. Las secciones que guardan el contenido pertenecen a un proceso por contenedor, que no tiene hilos y nunca se ejecuta; los demás las obtienen al abrir un archivo.
+
+!!! note "Actualización con contenedores en ejecución"
+    Los contenedores de la versión 0.2.3 y de versiones anteriores que se ejecutan a la vez no comparten IPC, volúmenes `tmpfs` ni descriptores pasados con `SCM_RIGHTS`. Reinicie los antiguos después de actualizar.
 
 ## La extensión de caché
 

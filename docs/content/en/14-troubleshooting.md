@@ -54,6 +54,10 @@ Elfo implements part of the Linux system call surface. If a program fails on a m
 - Records in `ELFO_HOME\run\<pid>` for processes that no longer exist are cleaned up the next time Elfo lists containers, and those containers are recorded with exit code 137.
 - If you need to clean up by hand, stop the container with `elfo kill <name>` or `elfo rm -f <name>`.
 
+## `fork` or `open` fails with "Cannot allocate memory"
+
+The processes of a container share a fixed area of memory for what they all see (names of the files in RAM, open files, sockets, processes). When it is full, `fork`, `open`, `mkdir`, `link`, `rename` and the like return `ENOMEM` and the container goes on; end processes or remove files to make room. A process that dies inside the loader prints its message and ends as if by `SIGABRT` (exit code 134), without stopping the others.
+
 ## Antivirus
 
 Elfo rewrites machine code in memory and runs a vectored exception handler, which some security products may flag. If a product blocks or slows the loader, add an exclusion for the folder with `elfo.exe`. This is a general precaution; the repository does not document a specific product.

@@ -102,7 +102,7 @@ elfo .\busybox echo hi
 ## How it works
 
 1. The ELF segments are mapped at the addresses Linux would use.
-2. Every `syscall` instruction is found by disassembly and patched to call the loader (a jump to a trampoline, or `int3` handled by a vectored exception handler).
+2. `syscall` instructions are patched to call the loader (a jump to a trampoline, or `int3` handled by a vectored exception handler). Only bytes proven to be instructions are changed; what cannot be proven from the file is proven when the program gets there.
 3. Each call is served by Windows: NT native APIs where they are faster, Win32 and Winsock elsewhere.
 4. `fork` uses the NT process clone, `execve` replaces the program inside the same process, and memory mappings are NT sections.
 

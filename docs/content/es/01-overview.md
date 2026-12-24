@@ -21,7 +21,7 @@ Sobre el cargador, Elfo ejecuta programas como contenedores ligeros e imita la C
 - No es un kernel de Linux. No hay espacios de nombres del kernel, ni cgroups, ni dispositivos reales: Elfo simula lo que el programa ve de ellos (capacidades, `/sys/fs/cgroup`, `/dev`). Las pocas opciones sin equivalente están en [Compatibilidad](compatibility.md).
 - No es un hipervisor. Solo ejecuta binarios de Linux x86-64, en un host Windows x86-64.
 - No convierte programas. El invitado es el archivo ELF original.
-- No es un reemplazo directo de la API del Docker Engine. No hay socket de daemon; los comandos son subcomandos propios del cargador.
+- No es un daemon. Los comandos son subcomandos propios del cargador; `elfo api` sirve la API de Docker Engine cuando un cliente la necesita (vea [Contenedores](containers.md#api-de-docker)).
 
 Consulta [Compatibilidad](compatibility.md) para ver la lista detallada de funciones.
 
@@ -55,7 +55,7 @@ No es adecuado para programas que necesitan funciones reales del kernel: disposi
 | Límites de recursos | CPU y cantidad de procesos mediante un Job Object; memoria, de todo el contenedor, mediante el OOM killer del cargador; ulimits, tamaño de `/dev/shm` y tasa de E/S en el cargador | cgroups | cgroups |
 | Aislamiento | AppContainer y Job Object | Frontera de la VM | Frontera de la VM |
 | Cobertura de syscalls | Parcial: lo que Elfo implementa | Completa | Completa |
-| API de Docker Engine | No | No por sí solo | Sí |
+| API de Docker Engine | Con `elfo api`, sin daemon | No por sí solo | Sí |
 
 La contrapartida, con honestidad: Elfo arranca rápido y no necesita VM, pero implementa solo una parte de la superficie de llamadas al sistema de Linux, y su aislamiento es más débil que la frontera de una máquina virtual. Un programa que use una syscall que Elfo no implementa fallará.
 

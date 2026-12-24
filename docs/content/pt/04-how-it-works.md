@@ -55,7 +55,7 @@ Como no Linux, uma syscall, inclusive o `fork`, não altera nenhum registrador a
 
 Definir `ELFO_NO_TRAMP` (com qualquer valor) desativa os stubs de salto, o que é útil para comparar os dois caminhos.
 
-Somente bytes comprovadamente de instruções são alterados. Seções executáveis também guardam constantes (tabelas, textos) que se leem como código, então a prova parte do que o arquivo declara como código (tabela de unwind, símbolos, pontos de entrada, tabela de funções do Go) e segue dali os saltos, as chamadas e as tabelas de `switch`. Um `0F 05` que não é alcançado não é tocado: a página dele é mapeada sem permissão de execução e, quando o programa chega lá, o código é seguido a partir do endereço exato em que o processador está. Se isso provar que não resta `syscall` a encontrar na página, ela é aberta; senão, o que roda nela roda a partir de uma cópia. O código é reescrito uma vez e depois tornado somente leitura e execução (W^X). Uma biblioteca da imagem mapeada com permissão de execução é uma visão copy-on-write da própria imagem: só as páginas com `syscall` ficam privadas, o restante é compartilhado por todos os processos que a executam e não ocupa memória até ser executado. O demais código executável é uma cópia privada. Regiões que o programa mapeia como leitura-escrita-execução são tratadas página por página.
+Somente bytes comprovadamente de instruções são alterados. Seções executáveis também guardam constantes (tabelas, textos) que se leem como código, então a prova parte do que o arquivo declara como código (tabela de unwind, símbolos, pontos de entrada, tabela de funções do Go) e segue dali os saltos, as chamadas e as tabelas de `switch`. Um `0F 05` que não é alcançado não é tocado: a página dele é mapeada sem permissão de execução e, quando o programa chega lá, o código é seguido a partir do endereço exato em que o processador está. Se isso provar que não resta `syscall` a encontrar na página, ela é aberta; senão, o que roda nela roda a partir de uma cópia. O código é reescrito uma vez e depois tornado somente leitura e execução (W^X). Uma biblioteca da imagem mapeada com permissão de execução é uma visão copy-on-write da própria imagem: só as páginas com `syscall` são corrigidas, o restante é compartilhado por todos os processos que a executam e não ocupa memória até ser executado. As páginas corrigidas também não são copiadas em cada processo: assim que um segundo processo mapeia o mesmo código, elas vão para uma seção que todos os processos do contêiner mapeiam. O demais código executável é uma cópia privada. Regiões que o programa mapeia como leitura-escrita-execução são tratadas página por página.
 
 O que a desmontagem encontra no código mapeado de uma imagem do repositório local fica guardado ao lado dela (`<imagem>.scans2`), então os contêineres seguintes da imagem não desmontam as mesmas bibliotecas de novo (cerca de 0,16 s de uma subida do PostgreSQL, 0,3 s de uma do MySQL). O contêiner só informa em que ponto da imagem precisou olhar: o loader fora do sandbox lê esses bytes da própria imagem e grava o arquivo, então um contêiner não consegue mudar o que outro faz com o próprio código. O arquivo é refeito quando a imagem ou o Elfo mudam, e o `rmi` o remove.
 
@@ -95,18 +95,20 @@ Um acesso inválido (além do fim de um mapeamento de arquivo, a um intervalo n�
   que o programa antigo desmapeou, sobrepôs ou tornou gravável onde fica o código é carregada de
   novo (`loader.rs`).
 - Bibliotecas mapeadas outra vez não são decodificadas outra vez: o código corrigido e seus stubs
-  ficam guardados, em forma relativa, na memória que o filho de um `fork` herda, e são escritos
+  ficam guardados, em forma relativa, na memória que os processos do contêiner compartilham, e são escritos
   sobre o novo mapeamento (`rewrite.rs`).
 - O código de saída visto pelo pai é o valor de `exit` do convidado mascarado com `0xff`. A morte por sinal é reportada como 128 mais o número do sinal.
 - Uma tabela em uma seção compartilhada (`tree.rs`) registra pai, grupo de processos, sessão, estado de parada e sinais pendentes de toda a árvore de processos.
 - O estado compartilhado que precisa sobreviver ao `fork` (arquivos em RAM, IPC SysV, locks) fica em memória herdada no mesmo endereço.
 - O filho avisa o pai de que terminou assim que não segura mais nada que o pai possa notar (descritores, locks, views de arquivos em disco), sem esperar o Windows desmontar o processo. Um filho que ainda tem outras threads rodando é informado pelo Windows.
+- Os arquivos em RAM são mantidos para o contêiner por um processo criado só para isso, que não tem thread e nunca roda. Os demais pegam um handle apenas dos arquivos que têm abertos, então o `fork` e o fim de um processo custam conforme o que está aberto, e não conforme a quantidade de arquivos do contêiner (veja [Armazenamento](storage.md#arquivos-em-ram)).
+- Quando o primeiro processo de um contêiner termina, os outros são mortos, como o Linux faz com um namespace de PID. Contêineres que compartilham o namespace de PID não são afetados.
 
 ## Threads
 
 Cada thread do convidado é uma thread do Windows. Sua base fs fica no TEB. Um portão faz o `fork` esperar até que as outras threads saiam do loader, de modo que um clone nunca capture uma thread no meio do código do loader.
 
-As filas de espera de futex ficam na memória do loader (`futex.rs`). Entre `fork`s, cada processo tem sua própria fila, então despertares de futex entre processos podem ser espúrios.
+As filas de espera de futex ficam na memória do loader (`futex.rs`). Entre `fork`s, cada processo tem sua própria fila: quem acorda um futex compartilhado entre processos também toca um evento nomeado, então quem espera em outro processo acorda na hora, e ainda olha a palavra de tempos em tempos, o que o Linux permite como despertar espúrio. Os locks de `fcntl` e `flock` acordam quem espera do mesmo modo.
 
 ## Sinais
 
@@ -124,6 +126,7 @@ O `procfs.rs` serve um `/proc` virtual:
 
 - `/proc/self` e `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+- `/proc/<pid>/root/...` e `/proc/<pid>/cwd/...` levam aos arquivos dentro dessas pastas, também no meio de um caminho e para os outros processos do contêiner
 - `mounts`, `limits`, `oom_score` e `oom_score_adj` de um processo, `/proc/sys` e também `/sys/class/net` e `/sys/fs/cgroup`
 
 Alguns campos de `stat` são reportados como zero.

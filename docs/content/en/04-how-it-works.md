@@ -55,7 +55,7 @@ As on Linux, a system call, `fork` included, leaves every register but `rax`, `r
 
 Setting `ELFO_NO_TRAMP` (any value) disables the jump stubs, which is useful to compare the two paths.
 
-Only bytes proven to be instructions are changed. Executable sections also hold constants (tables, strings) that read like code, so the proof starts from what the file says is code (unwind table, symbols, entry points, Go's function table) and follows jumps, calls and `switch` tables from there. A `0F 05` that is not reached is not touched: its page is mapped without execute permission, and when the program does arrive there, the code is followed from the exact address the processor is at. If that proves the page has no `syscall` left to find, the page is opened; otherwise what runs in it runs from a copy. Code is rewritten once and then made read-execute (W^X). A library of the image mapped with execute permission is a copy-on-write view of the image itself: only the pages with a `syscall` become private, the rest is shared by every process that runs it and stays out of memory until executed. The other executable code is a private copy. Regions that the program maps read-write-execute are handled page by page.
+Only bytes proven to be instructions are changed. Executable sections also hold constants (tables, strings) that read like code, so the proof starts from what the file says is code (unwind table, symbols, entry points, Go's function table) and follows jumps, calls and `switch` tables from there. A `0F 05` that is not reached is not touched: its page is mapped without execute permission, and when the program does arrive there, the code is followed from the exact address the processor is at. If that proves the page has no `syscall` left to find, the page is opened; otherwise what runs in it runs from a copy. Code is rewritten once and then made read-execute (W^X). A library of the image mapped with execute permission is a copy-on-write view of the image itself: only the pages with a `syscall` are patched, the rest is shared by every process that runs it and stays out of memory until executed. The patched pages are not copied by each process either: once a second process maps the same code, they are put in a section that every process of the container maps. The other executable code is a private copy. Regions that the program maps read-write-execute are handled page by page.
 
 What the disassembly found in code mapped from an image of the local store is kept next to the image (`<image>.scans2`), so later containers of it do not disassemble the same libraries again (about 0.16 s of a PostgreSQL start, 0.3 s of a MySQL one). A container only says where in the image it had to look: the loader outside the sandbox reads those bytes from the image itself and writes the file, so a container cannot change what another one does to its code. The file is made again when the image or Elfo changes, and `rmi` removes it.
 
@@ -94,18 +94,20 @@ An invalid access (past the end of a file mapping, to an unmapped range or again
   500 `fork` + `exec` of a busybox applet take 0.95 s instead of 1.29 s. An image the old program
   unmapped, mapped over or made writable where the code is, is loaded again (`loader.rs`).
 - Libraries mapped again are not decoded again: the patched code and its stubs are kept, in
-  relative form, in the memory a `fork` child inherits, and written over the new mapping
+  relative form, in the memory the container's processes share, and written over the new mapping
   (`rewrite.rs`).
 - The exit code seen by the parent is the guest's `exit` value masked with `0xff`. Death by signal is reported as 128 plus the signal number.
 - A table in a shared section (`tree.rs`) records parent, process group, session, stop state and pending signals for the whole process tree.
 - Shared state that must survive `fork` (RAM files, SysV IPC, locks) lives in memory that is inherited at the same address.
 - A child tells its parent it ended as soon as it holds nothing the parent could notice (descriptors, locks, views of files on disk), without waiting for Windows to take the process down. A child with other threads still running is reported by Windows.
+- The files in RAM are held for the container by one process made for that, which has no thread and never runs. The others take a handle only to the files they have open, so `fork` and the end of a process cost by what is open, not by how many files the container has (see [Storage](storage.md#ram-files)).
+- When the first process of a container ends, the others are killed, as Linux does with a PID namespace. Containers that share a PID namespace are left alone.
 
 ## Threads
 
 Each guest thread is a Windows thread. Its fs base lives in its TEB. A gate makes `fork` wait until the other threads leave the loader, so a clone never captures a thread in the middle of loader code.
 
-Futex wait queues live in the loader's memory (`futex.rs`). Across a `fork` each process has its own queue, so cross-process futex wake-ups can be spurious.
+Futex wait queues live in the loader's memory (`futex.rs`). Across a `fork` each process has its own queue: who wakes a futex that processes share also rings a named event, so a waiter in another process wakes at once, and it still looks at the word from time to time, which Linux allows as a spurious wake-up. `fcntl` and `flock` locks wake their waiters the same way.
 
 ## Signals
 
@@ -123,6 +125,7 @@ Other simulated objects: FIFOs, `fcntl` and `flock` locks (in a shared named sec
 
 - `/proc/self` and `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+- `/proc/<pid>/root/...` and `/proc/<pid>/cwd/...` lead to the files under those folders, also in the middle of a path and for the other processes of the container
 - `mounts`, `limits`, `oom_score` and `oom_score_adj` of a process, `/proc/sys`, and also `/sys/class/net` and `/sys/fs/cgroup`
 
 Some `stat` fields are reported as zero.

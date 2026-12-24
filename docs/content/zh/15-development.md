@@ -21,7 +21,7 @@ cargo clippy --all-targets -- -D warnings
 
 单元测试位于代码旁边。集成测试位于 `tests\`；它们针对 fixture 运行真实的 `elfo` 二进制文件（`env!("CARGO_BIN_EXE_elfo")`），并把 `ELFO_HOME` 设置为临时文件夹。共享的辅助函数位于 `tests\common\mod.rs`：`fixture`、`run_loader` 和 `describe`。
 
-测试文件涵盖主要领域：`busybox`、`busybox_dyn`、`musl`、`nolibc`、`php`、`python`、`jit`、`junction`、`threads`、`signals`、`processes`、`tmpfork`、`pid`、`pty`、`run_flags`、`files`、`links`、`permissions`、`locks`、`fifo`、`inotify`、`sysv`、`scm`、`cache`、`cache_buildkit`、`overlay`、`chroot`、`network`、`network_if`、`ports`、`sandbox`、`image`、`images`、`registry`、`engine`、`compose`、`compose_keys`、`compose_project`、`health`、`resources`、`stores`、`proclinks`、`small_syscalls` 和 `cut`。
+测试文件涵盖主要领域：`busybox`、`busybox_dyn`、`musl`、`nolibc`、`php`、`python`、`jit`、`junction`、`threads`、`signals`、`processes`、`tmpfork`、`pid`、`pty`、`run_flags`、`files`、`links`、`permissions`、`locks`、`fifo`、`inotify`、`sysv`、`scm`、`cache`、`cache_buildkit`、`overlay`、`chroot`、`network`、`network_if`、`ports`、`sandbox`、`image`、`images`、`registry`、`engine`、`compose`、`compose_keys`、`compose_project`、`health`、`resources`、`stores`、`proclinks`、`small_syscalls`、`forkmany`、`jobs` 和 `cut`。
 
 ## Fixture
 
@@ -78,13 +78,13 @@ cargo clippy --all-targets -- -D warnings
 | `procfs` | 虚拟的 `/proc` |
 | `procs` | 容器进程树的辅助函数 |
 | `project` | Compose 命令 |
-| `ram`、`ram/*` | RAM 文件（common、cursor、space） |
+| `ram`、`ram/*` | RAM 文件（common、cursor、holder、space） |
 | `registry` | WinHTTP 的 pull、push、认证和搜索 |
 | `regs` | CPU 上下文寄存器 |
 | `requests` | `exec`、`cp` 和 `diff` 的控制通道 |
 | `resolve` | Compose 项目加载 |
 | `resources` | 卷、网络、system 命令和事件 |
-| `rewrite` | `syscall` 的反汇编和打补丁 |
+| `rewrite` | 证明哪些是代码，并给 `syscall` 打补丁 |
 | `sandbox` | Job Object 和 AppContainer |
 | `scans` | 共享内存中的反汇编结果缓存 |
 | `section` | NT section |

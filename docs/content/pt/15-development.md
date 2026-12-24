@@ -21,7 +21,7 @@ Alguns arquivos-fonte usam fins de linha CRLF. Preserve os fins de linha de cada
 
 Os testes unitários ficam junto do código. Os testes de integração ficam em `tests\`; eles executam o binário real `elfo` (`env!("CARGO_BIN_EXE_elfo")`) contra as fixtures e definem `ELFO_HOME` como uma pasta temporária. Os helpers compartilhados estão em `tests\common\mod.rs`: `fixture`, `run_loader` e `describe`.
 
-Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls` e `cut`.
+Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `forkmany`, `jobs` e `cut`.
 
 ## Fixtures
 
@@ -78,13 +78,13 @@ Uma linha por módulo em `src\`.
 | `procfs` | `/proc` virtual |
 | `procs` | Auxiliares da árvore de processos do contêiner |
 | `project` | Comandos do Compose |
-| `ram`, `ram/*` | Arquivos em RAM (common, cursor, space) |
+| `ram`, `ram/*` | Arquivos em RAM (common, cursor, holder, space) |
 | `registry` | Pull, push, autenticação e busca via WinHTTP |
 | `regs` | Registradores de contexto da CPU |
 | `requests` | O canal de controle de `exec`, `cp` e `diff` |
 | `resolve` | Carregamento de projetos Compose |
 | `resources` | Volumes, redes, comandos de sistema e eventos |
-| `rewrite` | Desmontagem e patch de `syscall` |
+| `rewrite` | Prova do que é código e patch de `syscall` |
 | `sandbox` | Job Object e AppContainer |
 | `scans` | Cache dos resultados de desmontagem em memória compartilhada |
 | `section` | Seções NT |
