@@ -7,6 +7,7 @@ use crate::fsemu;
 use crate::signals::Info;
 use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, EPERM, ERESTART};
 use crate::{futex, mem, signals, threads, trace, tree};
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,8 +29,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WritePro
 use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
 use windows_sys::Win32::System::Threading::{
     CRITICAL_SECTION, CreateEventW, ExitProcess, GetCurrentProcess, GetCurrentThreadId,
-    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_VM_OPERATION,
-    PROCESS_VM_READ, PROCESS_VM_WRITE, SetEvent, TerminateProcess, TlsAlloc,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE,
+    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, SetEvent, TerminateProcess, TlsAlloc,
     WaitForMultipleObjects, WaitForSingleObject, WakeByAddressAll,
 };
 
@@ -589,6 +590,7 @@ fn watch(process: HANDLE, done: HANDLE, pid: u32) {
             let _p = threads::port_host();
             tree::receive();
             crate::ram::scan();
+            watch_orphans();
             if signals::collect_alone() {
                 collect_finished();
             }
@@ -598,6 +600,51 @@ fn watch(process: HANDLE, done: HANDLE, pid: u32) {
         });
     if r.is_err() {
         trace!("no thread to watch the child: there will be no SIGCHLD");
+    }
+}
+
+/// The orphans this process watches, and the pid of the process whose list it is: a fork copies
+/// the list, but not the threads.
+static ADOPTED: Mutex<(u32, BTreeSet<u32>)> = Mutex::new((0, BTreeSet::new()));
+
+fn adopted() -> std::sync::MutexGuard<'static, (u32, BTreeSet<u32>)> {
+    let mut a = ADOPTED.lock().expect("orphans mutex poisoned");
+    let me = std::process::id();
+    if a.0 != me {
+        *a = (me, BTreeSet::new());
+    }
+    a
+}
+
+/// What a child that ended left running has no parent to notice its end, and may be killed with
+/// no way to tidy up: whoever saw the child go watches it, to release what it held in RAM, as the
+/// init that Linux would give it to does. With the gate of [`threads::port_host`].
+fn watch_orphans() {
+    for pid in tree::orphans() {
+        if !adopted().1.insert(pid) {
+            continue;
+        }
+        // SAFETY: opens only to wait; closed by the thread.
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) } as usize;
+        let watcher = (h != 0).then(|| {
+            std::thread::Builder::new()
+                .stack_size(64 << 10)
+                .spawn(move || {
+                    // SAFETY: handle exclusive to this thread, closed once.
+                    unsafe {
+                        WaitForSingleObject(h as HANDLE, INFINITE);
+                        CloseHandle(h as HANDLE);
+                    }
+                    let _p = threads::port_host();
+                    adopted().1.remove(&pid);
+                    crate::ram::scan();
+                    watch_orphans();
+                })
+        });
+        if !matches!(watcher, Some(Ok(_))) {
+            trace!("no thread to watch orphan {pid}");
+            adopted().1.remove(&pid);
+        }
     }
 }
 

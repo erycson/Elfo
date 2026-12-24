@@ -4,6 +4,7 @@
  *   forkmany closed DIR:  almost no room left, none needed by the files that are not open.
  *   forkmany idle DIR N:  N files and a child, until the input ends.
  *   forkmany death DIR:   a child dies as it forks (the loader is told to), its siblings go on.
+ *   forkmany killed DIR fd|map child|orphan: unlinked files held by a process that is killed.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -153,6 +155,71 @@ static void idle(int n) {
     ends(p);
 }
 
+/* Waits for a line of the test. */
+static void step(const char *said) {
+    puts(said);
+    fflush(stdout);
+    char c = 0;
+    while (c != '\n')
+        if (read(0, &c, 1) != 1) fail("read");
+}
+
+#define HELD 300
+#define ROUNDS 12
+
+/* Unlinked files that only a process that is then killed has open (or mapped). */
+static void take(int map) {
+    for (int i = 0; i < HELD; i++) {
+        int f = open(name(i), O_RDWR);
+        if (f < 0) fail("open");
+        if (!map) continue;
+        char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+        if (m == MAP_FAILED || *m != 'x') fail("mmap");
+        close(f);
+    }
+}
+
+static void killed(int map, int orphan) {
+    if ((errno = make(HELD))) fail("make");
+    pid_t w = fork();
+    if (w < 0) fail("fork");
+    if (!w) _exit(0);
+    ends(w);
+    for (int r = 0; r < ROUNDS; r++) {
+        step("start");
+        for (int i = 0; i < HELD; i++)
+            if ((errno = make(i))) fail("make");
+        int told[2];
+        if (pipe(told)) fail("pipe");
+        pid_t p = fork();
+        if (p < 0) fail("fork");
+        if (!p) {
+            /* The holder of the files: the child, or its child, with nobody to wait for it. */
+            if (orphan) {
+                pid_t g = fork();
+                if (g < 0) fail("fork");
+                if (g) _exit(0);
+            }
+            take(map);
+            pid_t me = getpid();
+            if (write(told[1], &me, sizeof me) != sizeof me) _exit(1);
+            for (;;) pause();
+        }
+        pid_t holder;
+        if (orphan && ends(p)) fail("child");
+        close(told[1]);
+        if (read(told[0], &holder, sizeof holder) != sizeof holder) fail("holder");
+        close(told[0]);
+        for (int i = 0; i < HELD; i++)
+            if (unlink(name(i))) fail("unlink");
+        step("held");
+        if (kill(holder, SIGKILL)) fail("kill");
+        if (!orphan && ends(holder) != -SIGKILL) fail("waitpid");
+        step("killed");
+    }
+    puts("killed ok");
+}
+
 static void death(void) {
     if ((errno = make(0))) fail("make");
     /* The first child is process 2. */
@@ -179,6 +246,7 @@ int main(int c, char **v) {
     else if (!strcmp(v[1], "full")) full();
     else if (!strcmp(v[1], "closed")) closed();
     else if (!strcmp(v[1], "idle")) idle(atoi(v[3]));
+    else if (!strcmp(v[1], "killed")) killed(!strcmp(v[3], "map"), !strcmp(v[4], "orphan"));
     else death();
     return 0;
 }

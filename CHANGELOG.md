@@ -46,6 +46,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- Files in RAM that a killed process held are released when its parent had already ended: nothing
+  watched such a process, and a deleted file it had open or mapped stayed until another process of
+  the container ended.
 - `elfo start` no longer reports success for a container with a restart policy that ended before
   its program started without saying why. It ended with status -1073741510 when the console that
   Windows made for it, unseen, failed on a loaded machine: a detached container no longer gets one.

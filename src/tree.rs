@@ -711,6 +711,15 @@ pub fn visible() -> Vec<u32> {
     all
 }
 
+/// The processes of this container whose parent ended: nobody is told when they end.
+pub fn orphans() -> Vec<u32> {
+    let me = self_pid();
+    pids()
+        .into_iter()
+        .filter(|&p| p != me && p != root() && ppid_real(p) == 1)
+        .collect()
+}
+
 /// Parent of the process (real); 1 if it already ended.
 /// The Windows pid of the parent, while it is a process of the container.
 pub fn parent(pid: u32) -> Option<u32> {

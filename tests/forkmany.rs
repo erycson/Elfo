@@ -4,7 +4,7 @@
 mod common;
 
 use common::{describe, fixture};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
@@ -216,4 +216,105 @@ fn a_process_that_dies_with_the_lock_does_not_stop_the_others() {
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(error.contains("told to die in fork"), "{error}");
+}
+
+/// The handles of the process that holds the files: the only one of the tree without a thread.
+fn held_files(pid: u32) -> u32 {
+    let all = tree(pid);
+    let holder = all
+        .iter()
+        .filter(|p| p.threads == 0)
+        .map(|p| p.handles)
+        .max();
+    holder.expect("a process that holds the files")
+}
+
+/// A process with unlinked files open, or mapped, is killed: they are freed while the container
+/// goes on, each round in the room the one before gave back.
+fn killed_holding(how: &str, who: &str, sandbox: &str) {
+    const FILES: u32 = 300;
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "elfo-forkmany-{}-{how}-{who}-{sandbox}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .arg(fixture("musl/forkmany"))
+        .args(["killed", "/tmp", how, who])
+        .env("ELFO_ROOT", &root)
+        .env("ELFO_TMPFS", "/tmp")
+        .env("ELFO_SANDBOX", sandbox)
+        .env("ELFO_COMMON_KB", "1024")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = child.stdout.take().unwrap();
+    let mut told = child.stdin.take().unwrap();
+    let (tell, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            tell.send(line).ok();
+        }
+    });
+    let id = child.id();
+    let mut rounds = || -> Result<(), String> {
+        let mut before = 0;
+        loop {
+            let line = lines
+                .recv_timeout(DEADLINE)
+                .map_err(|_| "no more lines".to_string())?;
+            match line.as_str() {
+                "start" => before = held_files(id),
+                "held" => {
+                    let now = held_files(id);
+                    if now < before + FILES {
+                        return Err(format!("{now} handles with the files, {before} without"));
+                    }
+                }
+                "killed" => {
+                    let left = std::time::Instant::now() + Duration::from_secs(10);
+                    while held_files(id) >= before + FILES / 2 {
+                        if std::time::Instant::now() > left {
+                            let now = held_files(id);
+                            return Err(format!("{now} handles left, {before} before"));
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                "killed ok" => return Ok(()),
+                other => return Err(other.to_string()),
+            }
+            told.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+    };
+    let result = rounds();
+    if result.is_err() {
+        child.kill().ok();
+    }
+    child.wait().unwrap();
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn a_killed_process_gives_back_the_files_it_had_open() {
+    for sandbox in ["0", "1"] {
+        killed_holding("fd", "child", sandbox);
+    }
+}
+
+#[test]
+fn a_killed_process_gives_back_the_files_it_had_mapped() {
+    for sandbox in ["0", "1"] {
+        killed_holding("map", "child", sandbox);
+    }
+}
+
+#[test]
+fn a_killed_process_nobody_waits_for_gives_back_its_files() {
+    for sandbox in ["0", "1"] {
+        killed_holding("fd", "orphan", sandbox);
+        killed_holding("map", "orphan", sandbox);
+    }
 }
