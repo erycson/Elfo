@@ -416,8 +416,9 @@ struct Description {
     /// The processes that hold the description, once it is in more than one: a [`Vector`] in
     /// the bus, with one entry for each process (0 = a descriptor, or a child, on its way). 0 = only here.
     holders: AtomicU64,
-    /// Opened with O_PATH: names the file without giving access to it.
-    path: AtomicBool,
+    /// Opened with O_PATH, which names the file without giving access to it: the flags that open
+    /// kept, or 0.
+    path: AtomicU64,
 }
 
 fn holders<'a>(at: u64) -> &'a mut Vector {
@@ -489,7 +490,7 @@ impl Mark {
                 key: c,
                 remote: AtomicU64::new(0),
                 holders: AtomicU64::new(0),
-                path: AtomicBool::new(false),
+                path: AtomicU64::new(0),
             }),
             h,
         }
@@ -515,14 +516,19 @@ impl Mark {
         }
     }
 
-    /// Marks the description as opened with O_PATH (or not).
-    pub fn set_path(&self, path: bool) {
-        self.desc.path.store(path, SeqCst);
+    /// Marks the description as opened with O_PATH, giving what F_GETFL answers (0: it was not).
+    pub fn set_path(&self, flags: u64) {
+        self.desc.path.store(flags, SeqCst);
+    }
+
+    /// What F_GETFL answers for a description opened with O_PATH; 0 for the others.
+    pub fn path_flags(&self) -> u64 {
+        self.desc.path.load(SeqCst)
     }
 
     /// Whether the description was opened with O_PATH.
     pub fn path(&self) -> bool {
-        self.desc.path.load(SeqCst)
+        self.path_flags() != 0
     }
 
     /// Tells descriptions apart within this process.

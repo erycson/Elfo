@@ -172,6 +172,8 @@ pub enum Fd {
     /// device node. Files and directories opened with O_PATH are `File`, `Ram` and `Dir`.
     Path {
         name: String,
+        /// What F_GETFL answers: O_PATH and the flags of that open it keeps.
+        flags: u64,
     },
 }
 
@@ -1464,13 +1466,13 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
 fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
     let r = open_kind(guest, flags, mode);
     if flags & O_PATH != 0 && r >= 0 {
-        without_access(r as u64);
+        without_access(r as u64, flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW));
     }
     r
 }
 
 /// Takes from a new descriptor the access that O_PATH does not give.
-fn without_access(fd: u64) {
+fn without_access(fd: u64, flags: u64) {
     let _ = with_fd(fd, |entry| match entry {
         Fd::File {
             mark,
@@ -1487,13 +1489,13 @@ fn without_access(fd: u64) {
             ..
         } => {
             (*readable, *writable, *append) = (false, false, false);
-            mark.set_path(true);
+            mark.set_path(flags);
         }
-        Fd::Dir { mark, .. } => mark.set_path(true),
+        Fd::Dir { mark, .. } => mark.set_path(flags),
         // A /proc file: its name is all the descriptor keeps.
         Fd::Mem { name, .. } if is_proc(name) => {
             let name = std::mem::take(name);
-            *entry = Fd::Path { name };
+            *entry = Fd::Path { name, flags };
         }
         _ => {}
     });
@@ -1645,7 +1647,8 @@ fn open_path_only(guest: &str, flags: u64) -> Option<i64> {
         S_IFREG => None,
         _ => {
             let name = name_guest(guest);
-            Some(with(|t| install(&mut t.fds, Fd::Path { name })))
+            let flags = flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW);
+            Some(with(|t| install(&mut t.fds, Fd::Path { name, flags })))
         }
     }
 }
@@ -1653,7 +1656,7 @@ fn open_path_only(guest: &str, flags: u64) -> Option<i64> {
 /// Guest path behind an O_PATH descriptor of kind `Fd::Path`.
 pub fn path_only(fd: u64) -> Option<String> {
     with(|t| match t.fds.get(fd as usize) {
-        Some(Some(Fd::Path { name })) => Some(name.clone()),
+        Some(Some(Fd::Path { name, .. })) => Some(name.clone()),
         _ => None,
     })
 }
@@ -3133,7 +3136,7 @@ fn name_of(e: &Fd) -> String {
         | Fd::Ram { name, .. }
         | Fd::Mem { name, .. }
         | Fd::Dev { name, .. }
-        | Fd::Path { name } => name.clone(),
+        | Fd::Path { name, .. } => name.clone(),
     }
 }
 
@@ -3407,7 +3410,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             data.len() as u64,
             ident(Path::new(name)),
         )),
-        Fd::Dir { name, .. } | Fd::Dev { name, .. } | Fd::Path { name } => {
+        Fd::Dir { name, .. } | Fd::Dev { name, .. } | Fd::Path { name, .. } => {
             Where::Path(name.clone())
         }
         Fd::Object(o) if o.stat_fifo().is_some() => Where::Ready(o.stat_fifo().expect("fifo")),
@@ -3968,7 +3971,10 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             without_wait: Arc::clone(without_wait),
             ino: *ino,
         },
-        Fd::Path { name } => Fd::Path { name: name.clone() },
+        Fd::Path { name, flags } => Fd::Path {
+            name: name.clone(),
+            flags: *flags,
+        },
         Fd::Stdin => Fd::Stdin,
         Fd::Stdout => Fd::Stdout,
         Fd::Stderr => Fd::Stderr,
@@ -4114,9 +4120,14 @@ pub fn console_of(fd: u64) -> Option<u32> {
 /// Access flags for F_GETFL.
 pub fn getfl(fd: u64) -> Result<u64, i64> {
     with_fd(fd, |entry| {
-        // No access: only the kind of descriptor.
-        if path_fd(entry) {
-            return O_PATH;
+        // No access: only the kind of descriptor, and what its open asked of the name.
+        if let Fd::Path { flags, .. } = entry {
+            return *flags;
+        }
+        if let Some(mark) = description(entry)
+            && mark.path()
+        {
+            return mark.path_flags();
         }
         let mut free_slot = false;
         let (r, w, a) = match entry {
@@ -4158,7 +4169,7 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
                 (true, true, false)
             }
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
-            Fd::Path { .. } => return O_PATH,
+            Fd::Path { flags, .. } => return *flags,
             Fd::Stdout | Fd::Stderr | Fd::Dev { .. } | Fd::Epoll(_) => (true, true, false),
         };
         let acc = match (r, w) {

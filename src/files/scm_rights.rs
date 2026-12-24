@@ -547,7 +547,7 @@ fn write(
             }
             s.n(mark.id());
             s.n(mark.hand());
-            s.n(u64::from(mark.path()));
+            s.n(mark.path_flags());
         }
         Fd::Dir {
             mark,
@@ -564,7 +564,7 @@ fn write(
                 s.s(name.as_bytes());
                 s.n(u64::from(*kind));
             }
-            s.n(u64::from(mark.path()));
+            s.n(mark.path_flags());
         }
         Fd::Ram {
             node,
@@ -594,7 +594,7 @@ fn write(
                 s.n(u64::from(b));
             }
             s.s(name.as_bytes());
-            s.n(u64::from(mark.path()));
+            s.n(mark.path_flags());
         }
         Fd::Mem { data, pos, name } => {
             s.n(MEM);
@@ -602,9 +602,10 @@ fn write(
             s.n(*pos as u64);
             s.s(name.as_bytes());
         }
-        Fd::Path { name } => {
+        Fd::Path { name, flags } => {
             s.n(PATH);
             s.s(name.as_bytes());
+            s.n(*flags);
         }
         Fd::Dev { dev, name } => {
             s.n(DEV);
@@ -692,7 +693,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             let mark = locks::Mark::disk(&f);
             mark.define_id(e.n());
             mark.arrived(e.n());
-            mark.set_path(yes(e.n()));
+            mark.set_path(e.n());
             Fd::File {
                 mark,
                 f,
@@ -709,7 +710,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             let entries = (0..e.n()).map(|_| (e.text(), e.n() as u8)).collect();
             let mark = locks::Mark::name(&name);
             mark.arrived(holders);
-            mark.set_path(yes(e.n()));
+            mark.set_path(e.n());
             Fd::Dir {
                 mark,
                 entries,
@@ -725,7 +726,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             mark.arrived(e.n());
             let (readable, writable, append) = (yes(e.n()), yes(e.n()), yes(e.n()));
             let name = e.text();
-            mark.set_path(yes(e.n()));
+            mark.set_path(e.n());
             Fd::Ram {
                 node,
                 pos,
@@ -746,7 +747,10 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             pos: e.n() as usize,
             name: e.text(),
         },
-        PATH => Fd::Path { name: e.text() },
+        PATH => Fd::Path {
+            name: e.text(),
+            flags: e.n(),
+        },
         _ => Fd::Dev {
             dev: DEVS[e.n() as usize % DEVS.len()],
             name: e.text(),

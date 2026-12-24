@@ -46,6 +46,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `F_GETFL` on an `O_PATH` descriptor reports `O_DIRECTORY` and `O_NOFOLLOW` when the open gave
+  them.
 - A hard link to a symbolic link (`ln -P`, `cp -al`) works in a `tmpfs` and the other RAM-backed
   folders, where it answered "Operation not permitted".
 - `/proc/<pid>/root/...` and `/proc/<pid>/cwd/...` lead to the files under them, for the caller and

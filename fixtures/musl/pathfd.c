@@ -308,6 +308,33 @@ static void link_from_descriptor(void) {
     ERR(linkat(AT_FDCWD, "file", AT_FDCWD, "hard1", 0x8000), EINVAL);
 }
 
+// F_GETFL keeps the flags an O_PATH open takes, and no other.
+static void flags_of_o_path(void) {
+    OK(symlink("file", "flags") == 0);
+    struct {
+        const char *name;
+        int flags;
+    } opens[] = {{"file", 0},
+                 {"file", O_NOFOLLOW},
+                 {"dir", O_DIRECTORY},
+                 {"dir", O_DIRECTORY | O_NOFOLLOW},
+                 {"flags", O_NOFOLLOW}};
+    for (int i = 0; i < 5; i++) {
+        int fd = open(opens[i].name, O_PATH | O_RDWR | O_APPEND | O_NONBLOCK | opens[i].flags);
+        OK(fd >= 0);
+        // musl's fcntl adds nothing: the raw call says what the kernel does.
+        OK(syscall(SYS_fcntl, fd, F_GETFL) == (O_PATH | opens[i].flags));
+        pid_t child = fork();
+        if (child == 0) {
+            _exit(syscall(SYS_fcntl, fd, F_GETFL) != (O_PATH | opens[i].flags));
+        }
+        int status = -1;
+        OK(child > 0 && waitpid(child, &status, 0) == child && status == 0);
+        OK(close(fd) == 0);
+    }
+    OK(unlink("flags") == 0);
+}
+
 // The owner of a file with no permission bits gets them back the same way.
 static void as_user(void) {
     OK(mkdir("user", 0777) == 0 && chmod("user", 0777) == 0);
@@ -350,6 +377,7 @@ int main(int argc, char **argv) {
     xattr_through_proc("dir");
     in_the_middle();
     link_from_descriptor();
+    flags_of_o_path();
     as_user();
     printf("end %d\n", failures);
     return failures != 0;
