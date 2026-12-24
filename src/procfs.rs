@@ -1301,7 +1301,7 @@ fn controller_class(path: &str) -> Option<Entry> {
 }
 
 /// Kernel parameters a container sees, with Docker's values (and what `sysctls` changed).
-const SYSCTLS: [(&str, &str); 31] = [
+const SYSCTLS: [(&str, &str); 35] = [
     ("kernel.osrelease", "6.1.0-elfo"),
     ("kernel.ostype", "Linux"),
     ("kernel.version", "#1 elfo"),
@@ -1323,6 +1323,11 @@ const SYSCTLS: [(&str, &str); 31] = [
     ("kernel.random.write_wakeup_threshold", "256"),
     ("fs.file-max", "9223372036854775807"),
     ("fs.nr_open", "1073741816"),
+    // What `cred` applies: the values of the distributions, which a container shows.
+    ("fs.protected_fifos", "1"),
+    ("fs.protected_hardlinks", "1"),
+    ("fs.protected_regular", "2"),
+    ("fs.protected_symlinks", "1"),
     ("fs.mqueue.msg_max", "10"),
     ("vm.overcommit_memory", "0"),
     ("vm.max_map_count", "65530"),

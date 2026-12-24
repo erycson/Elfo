@@ -174,6 +174,12 @@ fn making_a_name_takes_the_right_to_write_in_its_folder() {
     in_every_mount("newnames", "newnames ok\n");
 }
 
+/// fs.protected_hardlinks, protected_symlinks, protected_fifos and protected_regular.
+#[test]
+fn the_protections_of_links_and_sticky_folders_apply() {
+    in_every_mount("protected", "protected ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));

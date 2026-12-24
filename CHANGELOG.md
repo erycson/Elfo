@@ -53,6 +53,11 @@ All notable changes to this project are written here. The format follows
 - `mknod`, `mkfifo`, `bind` of a UNIX socket and `symlink` by a user other than root are refused with
   "Permission denied" in a folder the user may not write in and search, as `open` and `mkdir`
   already were. `mknod` of an unknown type answers "Invalid argument".
+- The protections Linux distributions turn on are applied, and `/proc/sys/fs/protected_*` shows them
+  (`hardlinks` 1, `symlinks` 1, `fifos` 1, `regular` 2): a user hard-links only their own files, or
+  regular ones they can read and write that run as nobody else ("Operation not permitted"); in a
+  sticky folder all may write in, such as `/tmp`, another user's symbolic link is not followed, and
+  `O_CREAT` does not open another user's file or FIFO ("Permission denied", for root too).
 - A descriptor of a folder (`openat`, `fchdir`, `fchmod`, `fstat`, `getdents`, `/proc/self/fd`),
   the current directory, and an `O_PATH` descriptor of a symbolic link or FIFO stay with it when
   it or a folder above it is renamed, on every kind of mount. A removed folder takes nothing from

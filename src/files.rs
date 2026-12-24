@@ -1568,6 +1568,11 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
     if let Some(r) = open_device(guest, flags) {
         return r;
     }
+    if flags & (O_CREAT | O_EXCL | O_PATH) == O_CREAT
+        && let Err(e) = crate::cred::sticky_open(guest)
+    {
+        return e;
+    }
     if flags & O_PATH == 0
         && !crate::cred::root()
         && let Err(e) = crate::cred::open(guest, flags, || ops::stat_guest(guest).ok())

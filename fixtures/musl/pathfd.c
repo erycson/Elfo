@@ -111,6 +111,8 @@ static void on_link(void) {
     // None of that reached the target.
     OK(stat("file", &s) == 0 && s.st_uid != 11 && s.st_mtime != 4000);
     OK((s.st_mode & 07777) == 0640);
+    // In a sticky folder, another user's link is not followed (fs.protected_symlinks).
+    OK(lchown("link", 0, 0) == 0);
     OK(chmod2(AT_FDCWD, "link", 0604, 0) == 0 && mode_of("file") == 0604);
 }
 

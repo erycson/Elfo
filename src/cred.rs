@@ -368,6 +368,65 @@ pub fn delete(g: &str) -> Result<(), i64> {
     Ok(())
 }
 
+const S_ISVTX: u32 = 0o1000;
+const S_IFIFO: u32 = 0o010000;
+
+/// The rules of `fs.protected_symlinks`, `protected_hardlinks`, `protected_fifos` and
+/// `protected_regular`, with the values /proc/sys/fs shows (1, 1, 1, 2). Linux's fs/namei.c.
+///
+/// may_follow_link: the last link of a path, in a sticky folder all may write in, is followed by
+/// its owner only, unless it is the folder's owner's. Root too.
+pub fn follow(g: &str) -> Result<(), i64> {
+    let Ok(link) = files::ops::stat_at(0, g, false) else {
+        return Ok(());
+    };
+    if link.uid == fsuid() {
+        return Ok(());
+    }
+    match files::ops::stat_guest(parent(g)) {
+        Ok(p) if p.mode & (S_ISVTX | 0o002) == S_ISVTX | 0o002 && p.uid != link.uid => Err(-EACCES),
+        _ => Ok(()),
+    }
+}
+
+/// may_create_in_sticky: O_CREAT does not open a FIFO or regular file that someone else left
+/// in a sticky folder (of the group too, for a regular file). Root too.
+pub fn sticky_open(g: &str) -> Result<(), i64> {
+    let Ok(p) = files::ops::stat_guest(parent(g)) else {
+        return Ok(());
+    };
+    if p.mode & S_ISVTX == 0 {
+        return Ok(());
+    }
+    let Ok(s) = files::ops::stat_guest(g) else {
+        return Ok(());
+    };
+    let kind = s.mode & S_IFMT;
+    let writers = match kind {
+        S_IFREG => 0o022,
+        S_IFIFO => 0o002,
+        _ => return Ok(()),
+    };
+    if p.mode & writers != 0 && s.uid != p.uid && s.uid != fsuid() {
+        return Err(-EACCES);
+    }
+    Ok(())
+}
+
+/// may_linkat: without CAP_FOWNER, a file of someone else takes a new name only if it is a
+/// regular one the user reads and writes, and runs as nobody else.
+pub fn hard_link(s: &Stat) -> Result<(), i64> {
+    const CAP_FOWNER: usize = 3;
+    let gives = s.mode & 0o4000 != 0 || s.mode & 0o2010 == 0o2010;
+    if s.uid == fsuid()
+        || (s.mode & S_IFMT == S_IFREG && !gives && allow(s, R | W))
+        || crate::caps::has(CAP_FOWNER)
+    {
+        return Ok(());
+    }
+    Err(-EPERM)
+}
+
 /// chmod/chown/utime: chmod and utime require being the owner; changing the owner requires root; changing the group
 /// requires being the owner and belonging to the new group.
 pub fn change(g: &str, new_owner: Option<(u32, u32)>) -> Result<(), i64> {

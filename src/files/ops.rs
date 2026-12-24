@@ -50,6 +50,7 @@ fn walk(
     follow_last: bool,
     everything: bool,
     directories: &mut Vec<String>,
+    followed: &mut Vec<String>,
 ) -> Result<String, i64> {
     if path.is_empty() {
         return Err(-ENOENT);
@@ -124,6 +125,10 @@ fn walk(
                         return Err(-ELOOP);
                     }
                     done.pop();
+                    // The last one of the way is judged by the caller, out of the lock.
+                    if last {
+                        followed.push(current);
+                    }
                     if target.starts_with('/') {
                         done.clone_from(&jail);
                     }
@@ -176,6 +181,7 @@ pub fn absolute(dirfd: u64, path: &str, follow: bool) -> Result<String, i64> {
 
 fn resolved(dirfd: u64, path: &str, follow: bool, everything: bool) -> Result<String, i64> {
     let mut directories = Vec::new();
+    let mut followed = Vec::new();
     let name = with(|t| {
         if !path.starts_with('/') {
             if dirfd as u32 == AT_FDCWD as u32 {
@@ -185,10 +191,21 @@ fn resolved(dirfd: u64, path: &str, follow: bool, everything: bool) -> Result<St
             }
         }
         let base = base_of(t, dirfd, path)?;
-        walk(t, &base, path, follow, everything, &mut directories)
+        walk(
+            t,
+            &base,
+            path,
+            follow,
+            everything,
+            &mut directories,
+            &mut followed,
+        )
     })?;
     if directories.iter().any(|d| not_a_directory(d)) {
         return Err(-ENOTDIR);
+    }
+    for link in &followed {
+        crate::cred::follow(link)?;
     }
     Ok(name)
 }
@@ -760,6 +777,13 @@ fn link_names(origin: &str, parted: Option<Parted>, to_fd: u64, to: &str) -> Res
     }
     not_virtual(&origin)?;
     not_virtual(&destination)?;
+    // A taken name is reported first, then what may not be linked, then the folder.
+    if parted.is_none()
+        && stat_at(0, &destination, false).is_err()
+        && let Ok(s) = stat_at(0, &origin, false)
+    {
+        crate::cred::hard_link(&s)?;
+    }
     crate::cred::create(&destination)?;
     // Two names for the same file: the volume cache does not tell the two paths apart.
     crate::files::cache::turn_off_global("hard link");
