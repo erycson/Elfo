@@ -6,6 +6,12 @@ All notable changes to this project are written here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- With `--memory`, a program that unmapped or replaced only a piece of an anonymous mapping got
+  `EIO`: executables over 4 MiB (`redis-server`) did not start (`mapping at 0x...: errno 5`) and
+  Go programs (`gosu`) died while starting.
+
 ## [0.2.2] - 2026-12-17
 
 ### Fixed

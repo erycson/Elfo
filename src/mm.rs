@@ -613,26 +613,33 @@ fn release_range(st: &mut State, mut a: u64, mut b: u64) {
     st.free.insert(a, b);
 }
 
-/// First free address, a multiple of `grain`, with `len` bytes from `from`.
-fn find(st: &State, len: u64, from: u64, grain: u64) -> Option<u64> {
+/// First free address, a multiple of `grain`, with `len` bytes from `from`. For a `view`, not
+/// in a reservation that is partly in use (see `section::in_use`).
+fn find(st: &State, len: u64, from: u64, grain: u64, view: bool) -> Option<u64> {
     // Unasked, only the arena: what is free below it was taken for a fixed address, and the next
     // program may be linked there.
     let from = if from == 0 { st.heap_base } else { from };
-    st.free
-        .iter()
-        .map(|(&s, &f)| (align_up(s.max(from), grain), f))
-        .find(|(s, f)| f.saturating_sub(*s) >= len)
-        .map(|(s, _)| s)
+    st.free.iter().find_map(|(&begin, &end)| {
+        let mut s = align_up(begin.max(from), grain);
+        while end.saturating_sub(s) >= len {
+            let used = view.then(|| section::in_use(s, len, begin, end));
+            match used.flatten() {
+                Some(top) => s = align_up(top, grain),
+                None => return Some(s),
+            }
+        }
+        None
+    })
 }
 
 /// A free address for `len` bytes that the program did not ask for: in the arena or, once that is
 /// full, in more address space taken from Windows. Only the address space of the machine limits
 /// what a program maps on Linux (CUDA and its libraries go beyond the arena).
-fn space(st: &mut State, len: u64) -> Option<u64> {
-    let found = find(st, len, 0, PAGE).or_else(|| {
+fn space(st: &mut State, len: u64, view: bool) -> Option<u64> {
+    let found = find(st, len, 0, PAGE, view).or_else(|| {
         st.grown
             .iter()
-            .find_map(|&(a, b)| find(st, len, a, PAGE).filter(|x| x + len <= b))
+            .find_map(|&(a, b)| find(st, len, a, PAGE, view).filter(|x| x + len <= b))
     });
     if found.is_some() {
         return found;
@@ -672,7 +679,6 @@ fn ensure_managed(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
 
 /// Occupies [a, a+len), which is free, with a private reservation without commit.
 fn allocate_anon(st: &mut State, a: u64, len: u64) -> Result<(), i64> {
-    section::isolate(a, len)?;
     section::allocate_private(a, len)?;
     occupy(st, a, a + len);
     Ok(())
@@ -697,6 +703,7 @@ fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
             }
         }
     }
+    let mut held = Vec::new();
     for (gi, gf) in st.managed.clone() {
         let (x, y) = (a.max(gi), b.min(gf));
         if x >= y {
@@ -715,9 +722,15 @@ fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
         );
         outside.sort_unstable();
         for (i, f) in less(x, y, &outside) {
-            section::return_private(i, f - i)?;
+            held.append(&mut section::return_private(i, f - i)?);
         }
         release_range(st, x, y);
+    }
+    held.dedup();
+    for (base, top) in held {
+        if is_free(st, base, top - base) {
+            section::release(base, top - base)?;
+        }
     }
     for s in vmas_em(st, a, b) {
         st.vmas.remove(&s);
@@ -967,8 +980,8 @@ pub fn reserve_near(len: u64, near: u64) -> Result<u64, String> {
         return Err("memory locked".into());
     }
     state(|st| {
-        let a = find(st, len, near, GRAN)
-            .or_else(|| find(st, len, 0, GRAN))
+        let a = find(st, len, near, GRAN, false)
+            .or_else(|| find(st, len, 0, GRAN, false))
             .ok_or("arena exhausted")?;
         allocate_anon(st, a, len).map_err(|e| format!("reservation failed (errno {e})"))?;
         Ok(a)
@@ -1234,7 +1247,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
             {
                 hint
             } else {
-                space(st, len).ok_or(-ENOMEM)?
+                space(st, len, map.is_some()).ok_or(-ENOMEM)?
             }
         };
         match map {
@@ -1377,7 +1390,7 @@ pub fn map_ram(node: &Arc<RamNode>, len: u64, prot: u64, hint: u64) -> Result<u6
             }
             hint
         } else {
-            space(st, len).ok_or(-ENOMEM)?
+            space(st, len, true).ok_or(-ENOMEM)?
         };
         occupy(st, a, a + len);
         register(st, a, len, prot, "[shm]", Obj::File(map));
@@ -1398,7 +1411,7 @@ pub fn map_in(node: &Arc<RamNode>, off: u64, len: u64) -> u64 {
         write: true,
     };
     state(|st| {
-        let a = space(st, len).expect("address space exhausted");
+        let a = space(st, len, true).expect("address space exhausted");
         occupy(st, a, a + len);
         let prot = PROT_READ | PROT_WRITE;
         register(st, a, len, prot, "[file]", Obj::File(map));
@@ -1480,7 +1493,7 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, destination: u64
         } else if fixed {
             destination
         } else {
-            space(st, new_len).ok_or(-ENOMEM)?
+            space(st, new_len, matches!(v.obj, Obj::File(_))).ok_or(-ENOMEM)?
         };
         match &v.obj {
             Obj::File(m) => {
@@ -1959,15 +1972,16 @@ pub fn missing(addr: u64) -> bool {
     let page = addr & !(PAGE - 1);
     // With a view mounted the fault is a protection one, and the program's. Unless the view left and
     // came back between the fault and now (another cut): on a file, the access is repeated once each
-    // time the views left.
+    // time the views left. The same goes for anonymous memory whose reservation was cut.
+    let vma = st.vmas.range(..=page).next_back();
+    let vma = vma.filter(|(_, v)| v.end > page).map(|(_, v)| &v.obj);
+    let cuts = section::CUTS.load(SeqCst);
+    let now = (addr, UNMOUNTS.load(SeqCst) + cuts);
     if has_view(st, page) {
-        let in_file = st
-            .vmas
-            .range(..=page)
-            .next_back()
-            .is_some_and(|(_, v)| v.end > page && matches!(v.obj, Obj::File(_)));
-        let now = (addr, UNMOUNTS.load(SeqCst));
-        return in_file && REPEATED.replace(now) != now;
+        return matches!(vma, Some(Obj::File(_))) && REPEATED.replace(now) != now;
+    }
+    if matches!(vma, Some(Obj::Anon(_))) {
+        return cuts != 0 && REPEATED.replace(now) != now;
     }
     // Address at the end of the space: nothing covers it.
     let Some(end) = page.checked_add(PAGE) else {

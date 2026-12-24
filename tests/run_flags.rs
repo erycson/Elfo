@@ -420,6 +420,59 @@ fn memory_limit_is_of_the_container() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// With `--memory`, what Windows notes about each page is per reservation, which it then does not
+/// split: a large executable (mapped from its file), pieces of a mapping replaced or freed, and
+/// the charge of both have to work all the same.
+#[test]
+fn memory_limit_allows_replacing_pieces_of_a_mapping() {
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-partmap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(ctx.join("tmp")).expect("create the folder");
+    let mut program = std::fs::read(fixture("musl/partmap")).expect("fixture");
+    std::fs::write(ctx.join("partmap"), &program).expect("write");
+    // Over 4 MiB an executable is mapped from the file instead of copied.
+    program.resize(5 << 20, 0);
+    std::fs::write(ctx.join("large"), &program).expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY partmap large /\nCOPY tmp /tmp\nENTRYPOINT [\"/partmap\"]\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "part:1", ctx.to_str().expect("utf8")],
+    );
+    let run = |limits: &[&str], args: &[&str]| {
+        elfo(
+            &home,
+            &[&["run", "--rm"][..], limits, &["part:1"], args].concat(),
+        )
+    };
+    for limits in [&[][..], &["-m", "2g"]] {
+        for args in [&[][..], &["exec", "/large"]] {
+            let o = run(limits, args);
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout).trim(),
+                "ok",
+                "{limits:?} {args:?}: {}",
+                describe(&o)
+            );
+        }
+    }
+    // What was freed is no longer charged.
+    let o = run(
+        &["-m", "100m", "--memory-swap", "100m"],
+        &["reuse", "60", "10"],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    // Zeros written around a file mapped in the middle still are.
+    let o = run(&["-m", "16m", "--memory-swap", "200m"], &["zeros", "400"]);
+    assert_eq!(o.status.code(), Some(137), "{}", describe(&o));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn hosts_files_and_fixed_address() {
     let busybox = fixture("alpine/busybox");

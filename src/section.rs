@@ -5,6 +5,8 @@
 use crate::sys::errno::{EACCES, EBADF, EINVAL, EIO, ENOMEM};
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use windows_sys::Wdk::Foundation::NtClose;
 use windows_sys::Wdk::Storage::FileSystem::{NtCreateSection, NtFlushVirtualMemory};
 use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection};
@@ -15,11 +17,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE, MEM_PRESERVE_PLACEHOLDER,
-    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET,
-    MEMORY_BASIC_INFORMATION, MemExtendedParameterNumaNode, PAGE_NOACCESS, PAGE_READONLY,
-    PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect,
-    VirtualQuery, VirtualUnlock,
+    CreateFileMappingW, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
+    MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MemExtendedParameterNumaNode,
+    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_RESERVE,
+    SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery, VirtualUnlock,
+};
+use windows_sys::Win32::System::ProcessStatus::{
+    K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE,
@@ -67,6 +72,15 @@ unsafe extern "system" {
 /// `NtFreeVirtualMemory`: coalesces adjacent placeholders (value from winnt.h).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
 const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+/// The protection a watched reservation is made with, which tells it apart from a placeholder and
+/// from an unwatched one (both `PAGE_NOACCESS`) in what Windows says of the address.
+const WATCHED: u32 = PAGE_READWRITE;
+/// This process has, or had, watched reservations.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+/// How many watched reservations were rebuilt (`cut`): a thread that faulted meanwhile repeats
+/// the access.
+pub static CUTS: AtomicU64 = AtomicU64::new(0);
 
 /// SECTION_INHERIT: the view is not inherited by child processes (ViewShare).
 const VIEW_SHARE: i32 = 1;
@@ -540,8 +554,9 @@ fn adjust_placeholder(addr: u64, len: u64, mode: u32) -> Result<(), i64> {
     check(st)
 }
 
-/// Allocation (reserve, placeholder or view) containing `addr`: (start, end).
-fn allocation(addr: u64) -> Result<(u64, u64), i64> {
+/// Allocation (reserve, placeholder or view) containing `addr`: (start, end, is it a watched
+/// reservation).
+fn allocation(addr: u64) -> Result<(u64, u64, bool), i64> {
     let query = |a: u64| {
         // SAFETY: the structure is only integers and pointers; zeroed is valid as an output.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -557,28 +572,32 @@ fn allocation(addr: u64) -> Result<(u64, u64), i64> {
             (
                 info.AllocationBase as u64,
                 info.BaseAddress as u64 + info.RegionSize as u64,
+                info.Type == MEM_PRIVATE && info.AllocationProtect == WATCHED,
             )
         })
     };
-    let (base, mut end) = query(addr).ok_or(-ENOMEM)?;
-    while let Some((b, f)) = query(end) {
+    let (base, mut end, watched) = query(addr).ok_or(-ENOMEM)?;
+    while let Some((b, f, _)) = query(end) {
         if b != base {
             break;
         }
         end = f;
     }
-    Ok((base, end))
+    Ok((base, end, watched))
 }
 
-/// Turns [addr, addr+len), entirely covered by placeholders, into a single placeholder.
+/// Turns [addr, addr+len), entirely free (placeholders and what `return_private` held), into a
+/// single placeholder.
 pub fn isolate(addr: u64, len: u64) -> Result<(), i64> {
     let end = addr + len;
     let mut a = addr;
     let mut pieces = 0;
     while a < end {
-        let (base, top) = allocation(a)?;
+        let (base, top, watched) = allocation(a)?;
         let b = top.min(end);
-        if base < a || top > b {
+        if watched && (base < a || top > b) {
+            cut(base, top, a, b)?;
+        } else if watched || base < a || top > b {
             adjust_placeholder(a, b - a, MEM_PRESERVE_PLACEHOLDER)?;
         }
         pieces += 1;
@@ -590,8 +609,162 @@ pub fn isolate(addr: u64, len: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Replaces the placeholder [addr, addr+len) with a private reservation, without commit.
+/// Pages of [addr, addr+len), committed and readable, that have content: `(address, bytes)`. The
+/// others are not read, which would make Windows give them memory.
+fn contents(addr: u64, len: u64) -> Result<Vec<(u64, Vec<u8>)>, i64> {
+    const PAGE: usize = 4096;
+    let mut found: Vec<(u64, Vec<u8>)> = Vec::new();
+    let pages: Vec<u64> = (addr..addr + len).step_by(PAGE).collect();
+    for batch in pages.chunks(4096) {
+        let mut info: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = batch
+            .iter()
+            .map(|&p| {
+                // SAFETY: plain data.
+                let mut i: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+                i.VirtualAddress = p as *mut c_void;
+                i
+            })
+            .collect();
+        let bytes = size_of_val(info.as_slice()) as u32;
+        // SAFETY: the array of the size passed.
+        if unsafe { K32QueryWorkingSetEx(CURRENT_PROCESS, info.as_mut_ptr().cast(), bytes) } == 0 {
+            return Err(-ENOMEM);
+        }
+        for (i, &p) in info.iter().zip(batch) {
+            // SAFETY: the flags word of the union.
+            let v = unsafe { i.VirtualAttributes.Flags };
+            // Neither in memory nor anywhere else: never touched.
+            if v & 1 == 0 && (v >> 22) & 3 == 0 {
+                continue;
+            }
+            // SAFETY: committed and readable, as the caller promises.
+            let page = unsafe { crate::mem::slice(p, PAGE) };
+            match found.last_mut() {
+                Some((at, data)) if *at + data.len() as u64 == p => data.extend_from_slice(page),
+                _ => found.push((p, page.to_vec())),
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Takes the free range [a, b) out of the watched reservation [base, top), as a placeholder.
+/// Windows only releases a watched reservation whole, so what is left on each side is made again
+/// with what it had. Another thread that touches it meanwhile faults and repeats the access (see
+/// `mm::missing`).
+fn cut(base: u64, top: u64, a: u64, b: u64) -> Result<(), i64> {
+    let here = 0u8;
+    if (base..top).contains(&(&raw const here as u64)) {
+        // The stack this runs on cannot go away.
+        return Err(-ENOMEM);
+    }
+    let sides = [(base, a - base), (b, top - b)];
+    let mut committed = Vec::new();
+    for (at, len) in sides {
+        regions(at, len, |r, n, info| {
+            if info.State == MEM_COMMIT {
+                committed.push((r, n, info.Protect));
+            }
+            Ok(())
+        })?;
+    }
+    // Read-only first: nobody writes to what was already copied.
+    let saved = committed
+        .iter()
+        .map(|&(r, n, _)| protect(r, n, PAGE_READONLY).and_then(|()| contents(r, n)))
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(|s| {
+            release(base, top - base)?;
+            Ok(s)
+        });
+    let saved = match saved {
+        Ok(s) => s,
+        Err(e) => {
+            for (r, n, prot) in committed {
+                let _ = protect(r, n, prot);
+            }
+            CUTS.fetch_add(1, SeqCst);
+            return Err(e);
+        }
+    };
+    for (at, len) in sides {
+        if len != 0 {
+            adjust_placeholder(at, len, MEM_PRESERVE_PLACEHOLDER)?;
+            reserve(at, len, true)?;
+        }
+    }
+    for ((r, n, prot), pages) in committed.into_iter().zip(saved) {
+        commit(r, n)?;
+        for (at, data) in pages {
+            // SAFETY: just committed as read-write, with the lock of the memory map held.
+            unsafe { crate::mem::slice_mut(at, data.len()) }.copy_from_slice(&data);
+        }
+        protect(r, n, prot)?;
+    }
+    CUTS.fetch_add(1, SeqCst);
+    Ok(())
+}
+
+/// Turns the private reservation [addr, addr+len), whole, back into a placeholder.
+pub fn release(addr: u64, len: u64) -> Result<(), i64> {
+    adjust_placeholder(addr, len, MEM_PRESERVE_PLACEHOLDER)
+}
+
+/// End of the first watched reservation in the free range [addr, addr+len) that also has memory
+/// in use, outside the free range [lo, hi): a view there would make it be cut.
+pub fn in_use(addr: u64, len: u64, lo: u64, hi: u64) -> Option<u64> {
+    if !WATCHING.load(SeqCst) {
+        return None;
+    }
+    let mut a = addr;
+    while a < addr + len {
+        let (base, top, watched) = allocation(a).ok()?;
+        if watched && (base < lo || top > hi) {
+            return Some(top);
+        }
+        a = top;
+    }
+    None
+}
+
+/// Makes the free range [addr, addr+len) private memory, reserved without commit.
 pub fn allocate_private(addr: u64, len: u64) -> Result<(), i64> {
+    let watch = crate::charge::on();
+    if watch {
+        WATCHING.store(true, SeqCst);
+    }
+    if !WATCHING.load(SeqCst) {
+        isolate(addr, len)?;
+        return reserve(addr, len, false);
+    }
+    let end = addr + len;
+    let mut a = addr;
+    while a < end {
+        let from = a;
+        let mut held = false;
+        while a < end && !held {
+            let (_, top, watched) = allocation(a)?;
+            held = watched;
+            if !held {
+                a = top.min(end);
+            }
+        }
+        if a > from {
+            isolate(from, a - from)?;
+            reserve(from, a - from, watch)?;
+        }
+        if held {
+            // Already reserved, and without pages.
+            a = allocation(a)?.1;
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the placeholder [addr, addr+len) with a private reservation, without commit. While
+/// memory plus swap is bounded, Windows also notes which pages are written (`watch`): a trimmed
+/// page of zeros looks never touched, but stays in that note, which the OOM killer reads.
+fn reserve(addr: u64, len: u64, watch: bool) -> Result<(), i64> {
     let mut base = addr as *mut c_void;
     let mut size = len as usize;
     // `cpuset_mems` on a machine with several memory nodes: the pages come from these.
@@ -606,12 +779,10 @@ pub fn allocate_private(addr: u64, len: u64) -> Result<(), i64> {
     let (parameters, count) = preferred
         .as_mut()
         .map_or((null_mut(), 0), |p| (std::ptr::from_mut(p), 1));
-    // While memory plus swap is bounded, Windows also notes which pages are written: a trimmed
-    // page of zeros looks never touched, but stays in that note, which the OOM killer reads.
-    let watch = if crate::charge::on() {
-        MEM_WRITE_WATCH
+    let (watch, protect) = if watch {
+        (MEM_WRITE_WATCH, WATCHED)
     } else {
-        0
+        (0, PAGE_NOACCESS)
     };
     // SAFETY: `addr` is a placeholder of exactly `len` bytes; `parameters` holds `count`.
     let st = unsafe {
@@ -620,7 +791,7 @@ pub fn allocate_private(addr: u64, len: u64) -> Result<(), i64> {
             &mut base,
             &mut size,
             MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | watch,
-            PAGE_NOACCESS,
+            protect,
             parameters.cast(),
             count,
         )
@@ -629,17 +800,33 @@ pub fn allocate_private(addr: u64, len: u64) -> Result<(), i64> {
 }
 
 /// Turns the range [addr, addr+len) of private reservations back into a placeholder. NT allows releasing a
-/// piece from the middle, and the rest keeps its contents.
-pub fn return_private(addr: u64, len: u64) -> Result<(), i64> {
+/// piece from the middle, and the rest keeps its contents. Not so if the reservation is watched:
+/// the piece only loses its pages, and the reservation (start, end) is returned, for the caller to
+/// `release` once all of it is free.
+pub fn return_private(addr: u64, len: u64) -> Result<Vec<(u64, u64)>, i64> {
     let end = addr + len;
     let mut a = addr;
+    let mut held = Vec::new();
     while a < end {
-        let (_, top) = allocation(a)?;
+        let (base, top, watched) = allocation(a)?;
         let b = top.min(end);
-        adjust_placeholder(a, b - a, MEM_PRESERVE_PLACEHOLDER)?;
+        if watched && (base < a || top > b) {
+            decommit(a, b - a)?;
+            held.push((base, top));
+        } else {
+            release(a, b - a)?;
+        }
         a = b;
     }
-    Ok(())
+    Ok(held)
+}
+
+/// Drops the pages of [addr, addr+len), inside one private reservation.
+fn decommit(addr: u64, len: u64) -> Result<(), i64> {
+    let mut base = addr as *mut c_void;
+    let mut size = len as usize;
+    // SAFETY: the kernel validates the range; the caller gives memory nobody uses any more.
+    check(unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut base, &mut size, MEM_DECOMMIT) })
 }
 
 /// Mapped view of a section. `user` is the address the guest receives (base + offset
@@ -739,7 +926,6 @@ mod tests {
             isolate(a, P).expect("isolate");
             fill(a, &sec, P, P, PAGE_READWRITE).expect("4 KB view");
         }
-        isolate(base + 3 * P, 2 * P).expect("isolate");
         allocate_private(base + 3 * P, 2 * P).expect("private");
         commit(base + 3 * P, 2 * P).expect("commit");
         // SAFETY: pages mapped and committed above.
@@ -755,6 +941,56 @@ mod tests {
         return_private(base + 4 * P, P).expect("return");
         empty(base + P);
         empty(base + 2 * P);
+        isolate(base, 0x20000).expect("everything back into one placeholder");
+    }
+
+    /// Windows does not split a watched reservation (what `--memory` uses): the rest of it has to
+    /// survive a piece being freed, reserved again and replaced by a view.
+    #[test]
+    fn a_piece_of_a_watched_reservation_can_be_replaced() {
+        const P: u64 = 4096;
+        let base = reserve_placeholder(None, 0x20000).expect("placeholder");
+        reserve(base, 0x20000, true).expect("watched");
+        WATCHING.store(true, SeqCst);
+        commit(base, 0x10000).expect("commit");
+        for i in 0..4 {
+            // SAFETY: pages committed above.
+            unsafe { *((base + i * P) as *mut u8) = 1 + i as u8 };
+        }
+        protect(base, P, PAGE_READONLY).expect("protect");
+        let whole = vec![(base, base + 0x20000)];
+        assert_eq!(return_private(base + P, 2 * P).expect("return"), whole);
+        // As anonymous memory it is the same reservation, with new pages.
+        allocate_private(base + P, P).expect("private");
+        commit(base + P, P).expect("commit");
+        // SAFETY: just committed.
+        assert_eq!(unsafe { *((base + P) as *const u8) }, 0);
+        assert_eq!(return_private(base + P, P).expect("return"), whole);
+        // As a view it leaves two reservations.
+        let sec = create_anon(P).expect("anonymous section");
+        isolate(base + P, P).expect("isolate");
+        fill(base + P, &sec, 0, P, PAGE_READWRITE).expect("view");
+        // SAFETY: the view and the pages that were not freed.
+        unsafe {
+            *((base + P) as *mut u8) = 9;
+            assert_eq!(*(base as *const u8), 1);
+            assert_eq!(*((base + 3 * P) as *const u8), 4);
+        }
+        regions(base, 0x20000, |at, _, info| {
+            let state = match (at - base) / P {
+                0 => (MEM_COMMIT, PAGE_READONLY),
+                1 => (MEM_COMMIT, PAGE_READWRITE),
+                2 => (MEM_RESERVE, 0),
+                3 => (MEM_COMMIT, PAGE_READWRITE),
+                _ => (MEM_RESERVE, 0),
+            };
+            assert_eq!((info.State, info.Protect), state, "0x{:x}", at - base);
+            Ok(())
+        })
+        .expect("regions");
+        empty(base + P);
+        release(base, P).expect("before the view");
+        release(base + 2 * P, 0x20000 - 2 * P).expect("after the view");
         isolate(base, 0x20000).expect("everything back into one placeholder");
     }
 
