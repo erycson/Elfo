@@ -1411,6 +1411,10 @@ pub fn open_at(dirfd: u64, path: &str, flags: u64, mode: u32) -> i64 {
     } else {
         flags
     };
+    // Linux creates no file under a name that ends in "/".
+    if flags & O_CREAT != 0 && path.ends_with('/') {
+        return -EISDIR;
+    }
     let exclusive = flags & O_CREAT != 0 && flags & O_EXCL != 0;
     let follow = flags & O_NOFOLLOW == 0 && !exclusive;
     let fd = ops::with_path(dirfd, path, follow, |g| match open_mode(g, flags, mode) {

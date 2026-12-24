@@ -47,6 +47,7 @@ fn walk(
     path: &str,
     follow_last: bool,
     everything: bool,
+    directories: &mut Vec<String>,
 ) -> Result<String, i64> {
     if path.is_empty() {
         return Err(-ENOENT);
@@ -78,9 +79,17 @@ fn walk(
     let mut links = 0;
     while let Some(c) = queue.pop() {
         match c.as_str() {
-            "" | "." => {}
+            "" => {}
+            // What a "." ends at, or a ".." leaves, has to be a directory: the caller looks,
+            // out of the lock.
+            "." => {
+                if queue.iter().all(|c| c.is_empty() || c == ".") {
+                    directories.push(format!("/{}", done.join("/")));
+                }
+            }
             ".." => {
                 if done != jail {
+                    directories.push(format!("/{}", done.join("/")));
                     done.pop();
                 }
             }
@@ -145,24 +154,81 @@ fn base_of(t: &Table, dirfd: u64, path: &str) -> Result<String, i64> {
 
 /// Resolves (dirfd, path) to an absolute path. `follow`: follow the link of the last component.
 pub fn absolute(dirfd: u64, path: &str, follow: bool) -> Result<String, i64> {
-    with(|t| {
+    resolved(dirfd, path, follow, false)
+}
+
+fn resolved(dirfd: u64, path: &str, follow: bool, everything: bool) -> Result<String, i64> {
+    let mut directories = Vec::new();
+    let name = with(|t| {
         let base = base_of(t, dirfd, path)?;
-        walk(t, &base, path, follow, false)
-    })
+        walk(t, &base, path, follow, everything, &mut directories)
+    })?;
+    if directories.iter().any(|d| not_a_directory(d)) {
+        return Err(-ENOTDIR);
+    }
+    Ok(name)
+}
+
+/// Whether `guest` is there and is neither a directory nor a link to follow.
+fn not_a_directory(guest: &str) -> bool {
+    stat_at_point(guest).is_ok_and(|s| !matches!(s.mode & S_IFMT, S_IFDIR | S_IFLNK))
+}
+
+/// Whether a name on the way to `guest` is not a directory: Linux answers ENOTDIR for it, where
+/// looking the whole path up finds nothing.
+fn through_a_file(guest: &str) -> bool {
+    let mut above = guest;
+    while let Some(i @ 1..) = above.rfind('/') {
+        above = &above[..i];
+        match stat_at_point(above) {
+            Ok(s) => return !matches!(s.mode & S_IFMT, S_IFDIR | S_IFLNK),
+            Err(e) if e == -ENOENT || e == -ENOTDIR => {}
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+/// The error of an operation that did not find `guest`, or could not change it.
+fn way_error(guest: &str, e: i64) -> i64 {
+    if (e == -ENOENT || e == -EROFS) && through_a_file(guest) {
+        -ENOTDIR
+    } else {
+        e
+    }
 }
 
 /// Like `absolute`, but also looking at links in the disk components (used when repeating an
 /// operation that did not find the path).
 pub fn absolute_with_links(dirfd: u64, path: &str, follow: bool) -> Result<String, i64> {
-    with(|t| {
-        let base = base_of(t, dirfd, path)?;
-        walk(t, &base, path, follow, true)
-    })
+    resolved(dirfd, path, follow, true)
 }
 
 /// Runs `f` on the resolved path; if it does not exist, tries again following the links
 /// of the disk. This way the link-free path does not pay for extra queries.
+/// A path ending in "/" asks for a directory: the calls that create a name use [`with_new_path`].
 pub fn with_path<T>(
+    dirfd: u64,
+    path: &str,
+    follow: bool,
+    mut f: impl FnMut(&str) -> Result<T, i64>,
+) -> Result<T, i64> {
+    with_new_path(dirfd, path, follow, |g| {
+        slash_asks_directory(path, g)?;
+        f(g)
+    })
+}
+
+fn slash_asks_directory(path: &str, guest: &str) -> Result<(), i64> {
+    if path.ends_with('/') && not_a_directory(guest) {
+        return Err(-ENOTDIR);
+    }
+    Ok(())
+}
+
+/// Like `with_path`, leaving a final "/" to `f`: a name that is taken is EEXIST with or
+/// without it.
+fn with_new_path<T>(
     dirfd: u64,
     path: &str,
     follow: bool,
@@ -172,10 +238,27 @@ pub fn with_path<T>(
     match f(&first) {
         // A program that asks for names that are not there (most do, all the time) must not pay
         // a walk for each: one query says there is no link to follow.
-        Err(e) if e == -ENOENT && with(|t| super::link_free(t, &first, follow)) => Err(e),
-        Err(e) if e == -ENOENT || e == -ENOTDIR || e == -ELOOP || e == -EACCES => {
+        Err(e)
+            if e == -ENOENT && {
+                crate::hostfs::found_absent();
+                with(|t| super::link_free(t, &first, follow))
+            } =>
+        {
+            // The same query says so when only the last name is missing: then what is above it
+            // are directories.
+            Err(if crate::hostfs::found_absent() {
+                e
+            } else {
+                way_error(&first, e)
+            })
+        }
+        Err(e) if e == -ENOENT || e == -ENOTDIR || e == -ELOOP || e == -EACCES || e == -EROFS => {
             let second = absolute_with_links(dirfd, path, follow)?;
-            if second == first { Err(e) } else { f(&second) }
+            if second == first {
+                Err(way_error(&first, e))
+            } else {
+                f(&second).map_err(|e| way_error(&second, e))
+            }
         }
         r => r,
     }
@@ -274,7 +357,7 @@ fn with_warning(
     mut f: impl FnMut(&str) -> Result<(), i64>,
 ) -> Result<(), i64> {
     let mut done = String::new();
-    let r = with_path(dirfd, path, follow, |g| {
+    let r = with_new_path(dirfd, path, follow, |g| {
         let r = f(g);
         if r.is_ok() {
             done = g.to_string();
@@ -351,6 +434,7 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
         false,
         |g| inotify::deleted(g, dir),
         |g| {
+            slash_asks_directory(path, g)?;
             not_virtual(g)?;
             crate::cred::delete(g)?;
             if super::is_volume_target(g) {
@@ -428,6 +512,12 @@ pub fn rename(
 ) -> Result<(), i64> {
     let origin = absolute_with_links(from_fd, from, false)?;
     let destination = absolute_with_links(to_fd, to, false)?;
+    if through_a_file(&origin) || through_a_file(&destination) {
+        return Err(-ENOTDIR);
+    }
+    // A "/" at the end of either name is only for a directory.
+    slash_asks_directory(from, &origin)?;
+    slash_asks_directory(to, &origin)?;
     not_virtual(&origin)?;
     not_virtual(&destination)?;
     crate::cred::delete(&origin)?;
@@ -537,6 +627,7 @@ pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     if is_proc(&origin) && procfs::link(&origin).is_some() {
         return Err(-EXDEV);
     }
+    slash_asks_directory(from, &origin)?;
     link_names(&origin, to_fd, to)
 }
 
@@ -569,6 +660,9 @@ pub fn link_descriptor(fd: u64, to_fd: u64, to: &str) -> Result<(), i64> {
 fn link_names(origin: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     let origin = origin.to_string();
     let destination = absolute_with_links(to_fd, to, false)?;
+    if through_a_file(&origin) || through_a_file(&destination) {
+        return Err(-ENOTDIR);
+    }
     not_virtual(&origin)?;
     not_virtual(&destination)?;
     crate::cred::create(&destination)?;

@@ -46,6 +46,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- A path that goes through a regular file (`file/x`), or names one followed by `/`, `/.` or `/..`,
+  answers "Not a directory" as on Linux, instead of "No such file or directory" or succeeding.
 - `run --rm` (and `rm`) no longer returns with the container's record left behind, which kept its
   name in use, when something else had a file of the record open for a moment (another `elfo`
   command, the antivirus).

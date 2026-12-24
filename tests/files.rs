@@ -69,15 +69,46 @@ fn changes_through_o_path_descriptors() {
 /// named volume, and a tmpfs.
 #[test]
 fn changes_through_o_path_descriptors_in_a_container() {
-    let root = root_new("pathfd-mounts");
+    in_every_mount("pathfd", "end 0\n");
+}
+
+/// A regular file in the middle of a path, or followed by "/", "." or "..", is ENOTDIR.
+#[test]
+fn a_file_is_not_a_directory() {
+    let root = root_new("notdir");
+    let env = [
+        ("ELFO_ROOT", root.to_str().expect("UTF-8")),
+        ("ELFO_TMPFS", "/ram"),
+    ];
+    for dir in ["/work", "/ram"] {
+        let out = run_loader(&fixture("musl/notdir"), &[dir], &env);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "notdir ok\n",
+            "{dir}: {}",
+            describe(&out)
+        );
+    }
+    std::fs::remove_dir_all(&root).expect("clean up the test root");
+}
+
+#[test]
+fn a_file_is_not_a_directory_in_a_container() {
+    in_every_mount("notdir", "notdir ok\n");
+}
+
+/// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
+fn in_every_mount(program: &str, expected: &str) {
+    let root = root_new(&format!("{program}-mounts"));
     let (home, ctx, bind) = (root.join("home"), root.join("ctx"), root.join("bind"));
     for dir in [&home, &ctx, &bind] {
         std::fs::create_dir_all(dir).expect("create the test folders");
     }
-    std::fs::copy(fixture("musl/pathfd"), ctx.join("pathfd")).expect("copy the fixture");
+    std::fs::copy(fixture(&format!("musl/{program}")), ctx.join("program"))
+        .expect("copy the fixture");
     std::fs::write(
         ctx.join("Dockerfile"),
-        "FROM scratch\nCOPY pathfd /pathfd\nCOPY pathfd /work/.keep/pathfd\n",
+        "FROM scratch\nCOPY program /program\nCOPY program /work/.keep/program\n",
     )
     .expect("write the Dockerfile");
     let elfo = |args: &[&str]| {
@@ -88,7 +119,7 @@ fn changes_through_o_path_descriptors_in_a_container() {
             .output()
             .expect("could not run the loader")
     };
-    let out = elfo(&["build", "-t", "pathfd:1", ctx.to_str().expect("UTF-8")]);
+    let out = elfo(&["build", "-t", "program:1", ctx.to_str().expect("UTF-8")]);
     assert!(out.status.success(), "{}", describe(&out));
     let bind = format!("{}:/bind", bind.to_str().expect("UTF-8"));
     for (dir, mount) in [
@@ -100,11 +131,11 @@ fn changes_through_o_path_descriptors_in_a_container() {
     ] {
         let mut args = vec!["run", "--rm"];
         args.extend(mount.into_iter().flatten());
-        args.extend(["pathfd:1", "/pathfd", dir]);
+        args.extend(["program:1", "/program", dir]);
         let out = elfo(&args);
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
-            "end 0\n",
+            expected,
             "{dir}: {}",
             describe(&out)
         );
