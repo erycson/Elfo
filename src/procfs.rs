@@ -76,9 +76,10 @@ pub fn set_process(
     publish();
 }
 
-/// Makes this process visible in the /proc of the others: name, ids, path, the length of the
-/// command line, the command line and the environment.
+/// Makes this process visible in the /proc of the others: name, ids, path, current directory,
+/// root, the length of the command line, the command line and the environment.
 pub fn publish() {
+    let (cwd, root) = files::cwd_and_root();
     let data = {
         let g = lock();
         let Some(p) = g.as_ref() else { return };
@@ -93,7 +94,8 @@ pub fn publish() {
         };
         let (cmdline, environ) = (strings(&p.argv), strings(&p.envp));
         let length = cmdline.len();
-        let mut data = format!("{}\0{i}\0{}\0{length}\0", comm(p), p.path).into_bytes();
+        let mut data =
+            format!("{}\0{i}\0{}\0{cwd}\0{root}\0{length}\0", comm(p), p.path).into_bytes();
         data.extend(cmdline);
         data.extend(environ);
         data
@@ -109,6 +111,9 @@ struct Other {
     /// uid, euid, suid, gid, egid, sgid.
     ids: Vec<String>,
     path: String,
+    /// Current directory and root, as this container names them outside any `chroot`.
+    cwd: String,
+    root: String,
     cmdline: Vec<u8>,
     environ: Vec<u8>,
     stopped: bool,
@@ -123,9 +128,10 @@ fn other(pid: &str) -> Option<Other> {
         return None;
     }
     let (data, stopped) = crate::tree::record(real)?;
-    let mut parts = data.splitn(5, |&b| b == 0);
+    let mut parts = data.splitn(7, |&b| b == 0);
     let mut text = || Some(String::from_utf8_lossy(parts.next()?).into_owned());
-    let (comm, ids, path, length) = (text()?, text()?, text()?, text()?);
+    let (comm, ids, path) = (text()?, text()?, text()?);
+    let (cwd, root, length) = (text()?, text()?, text()?);
     let rest = parts.next().unwrap_or_default();
     let (cmdline, environ) = rest.split_at(length.parse().unwrap_or(0).min(rest.len()));
     Some(Other {
@@ -134,6 +140,8 @@ fn other(pid: &str) -> Option<Other> {
         comm,
         ids: ids.split(' ').map(String::from).collect(),
         path,
+        cwd,
+        root,
         cmdline: cmdline.to_vec(),
         environ: environ.to_vec(),
         stopped,
@@ -158,8 +166,10 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
                 .iter()
                 .map(|n| ((*n).to_string(), DT_REG))
                 .collect();
+            v.push(("cwd".into(), DT_LNK));
             v.push(("exe".into(), DT_LNK));
             v.push(("fd".into(), DT_DIR));
+            v.push(("root".into(), DT_LNK));
             return Some(Entry::Dir(v));
         }
         // Of another process, only its sockets are known.
@@ -173,6 +183,8 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
         ["cmdline"] => return Some(Entry::File(o.cmdline.clone())),
         ["environ"] => return Some(Entry::File(o.environ.clone())),
         ["exe"] => return Some(Entry::Link(o.path.clone())),
+        ["cwd"] => return Some(Entry::Link(files::seen_as(&o.cwd))),
+        ["root"] => return Some(Entry::Link(files::seen_as(&o.root))),
         ["comm"] => format!("{}\n", o.comm),
         ["statm"] => format!("{} {} 0 0 0 0 0\n", vsize / PAGE, rss / PAGE),
         ["status"] => {
@@ -279,14 +291,27 @@ fn parts(guest: &str) -> Option<Vec<String>> {
     Some(v)
 }
 
-/// The process's own links that a path goes through: `Some(Some(n))` for fd/N and `Some(None)`
-/// for cwd.
-pub fn own_link(guest: &str) -> Option<Option<u64>> {
+/// What a link of /proc that leads to a file or directory of the container stands for.
+pub enum Held {
+    /// The current directory of the caller.
+    Cwd,
+    /// The root of the caller.
+    Root,
+    /// Descriptor `n` of the caller.
+    Fd(u64),
+    /// The cwd or root of another process.
+    Name(String),
+}
+
+pub fn held_link(guest: &str) -> Option<Held> {
     let p = parts(guest)?;
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
-        ["self", "fd", n] => n.parse().ok().map(Some),
-        ["self", "cwd"] => Some(None),
+        ["self", "fd", n] => n.parse().ok().map(Held::Fd),
+        ["self", "cwd"] => Some(Held::Cwd),
+        ["self", "root"] => Some(Held::Root),
+        [pid, "cwd"] => Some(Held::Name(other(pid)?.cwd)),
+        [pid, "root"] => Some(Held::Name(other(pid)?.root)),
         _ => None,
     }
 }
@@ -405,6 +430,8 @@ pub fn link(guest: &str) -> Option<String> {
         ["mounts"] => Some("self/mounts".into()),
         ["self", "fd", n] => files::fd_guest_name(n.parse().ok()?),
         [pid, "fd", n] if *pid != "self" => socket_link(other(pid)?.real, n),
+        [pid, "cwd"] => Some(files::seen_as(&other(pid)?.cwd)),
+        [pid, "root"] => Some(files::seen_as(&other(pid)?.root)),
         _ => None,
     }
 }

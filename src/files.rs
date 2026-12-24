@@ -649,6 +649,21 @@ fn points() -> Vec<(String, u8)> {
     vec![(".".to_string(), DT_DIR), ("..".to_string(), DT_DIR)]
 }
 
+/// The current directory and the root of this process, outside any `chroot`.
+pub fn cwd_and_root() -> (String, String) {
+    let g = TABLE.lock().expect("files mutex poisoned");
+    let (cwd, jail) = g
+        .as_ref()
+        .map_or(("/", ""), |t| (t.cwd.as_str(), t.jail.as_str()));
+    let root = if jail.is_empty() { "/" } else { jail };
+    (cwd.to_string(), root.to_string())
+}
+
+/// A name from outside any `chroot` as this process sees it.
+pub fn seen_as(global: &str) -> String {
+    with(|t| t.root_outside(global))
+}
+
 fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
     let mut g = TABLE.lock().expect("files mutex poisoned");
     let t = g.as_mut().expect("files::init was not called");

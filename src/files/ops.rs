@@ -100,11 +100,13 @@ fn walk(
                     continue;
                 }
                 let current = format!("/{}", done.join("/"));
-                // /proc/self/fd/N in the middle of the way leads to the directory it holds,
-                // whose name is already the whole one.
-                if !last
-                    && is_proc(&current)
-                    && let Some(target) = held(t, &current)
+                // /proc/self/fd/N, /proc/<pid>/cwd and root lead to what they hold, whose
+                // name is already the whole one. A descriptor at the end of the way is left to
+                // the operation: it may hold what no name reaches any more.
+                if is_proc(&current)
+                    && let Some(link) = procfs::held_link(&current)
+                    && (!last || !matches!(link, procfs::Held::Fd(_)))
+                    && let Some(target) = held(t, link)
                 {
                     done.clear();
                     queue.extend(target.split('/').rev().map(str::to_string));
@@ -131,11 +133,14 @@ fn walk(
     Ok(format!("/{}", done.join("/")))
 }
 
-/// The name of what `guest`, a link of the process to itself in /proc, holds.
-fn held(t: &Table, guest: &str) -> Option<String> {
-    match procfs::own_link(guest)? {
-        None => Some(t.cwd.clone()),
-        Some(n) => t.fds.get(n as usize)?.as_ref().map(super::name_of),
+/// The name of what `link`, one of /proc, holds.
+fn held(t: &Table, link: procfs::Held) -> Option<String> {
+    match link {
+        procfs::Held::Cwd => Some(t.cwd.clone()),
+        procfs::Held::Root if t.jail.is_empty() => Some("/".to_string()),
+        procfs::Held::Root => Some(t.jail.clone()),
+        procfs::Held::Fd(n) => t.fds.get(n as usize)?.as_ref().map(super::name_of),
+        procfs::Held::Name(name) => Some(name),
     }
     .filter(|name| name.starts_with('/') && !is_proc(name))
 }
@@ -635,7 +640,8 @@ pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
 /// followed further.
 pub fn link_followed(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     let real = absolute_with_links(from_fd, from, true)?;
-    let origin = with(|t| held(t, &real)).unwrap_or(real);
+    let link = procfs::held_link(&real);
+    let origin = link.and_then(|l| with(|t| held(t, l))).unwrap_or(real);
     link_names(&origin, to_fd, to)
 }
 
@@ -940,18 +946,23 @@ pub fn chdir(path: &str) -> Result<(), i64> {
         }
     })?;
     with(|t| t.cwd = destination);
+    procfs::publish();
     Ok(())
 }
 
 pub fn fchdir(fd: u64) -> Result<(), i64> {
-    with(|t| match t.fds.get(fd as usize) {
+    let done = with(|t| match t.fds.get(fd as usize) {
         Some(Some(Fd::Dir { name, .. })) => {
             t.cwd = name.clone();
             Ok(())
         }
         Some(Some(_)) => Err(-ENOTDIR),
         _ => Err(-EBADF),
-    })
+    });
+    if done.is_ok() {
+        procfs::publish();
+    }
+    done
 }
 
 pub fn cwd() -> String {
@@ -968,6 +979,7 @@ pub fn chroot(path: &str) -> Result<(), i64> {
         }
     })?;
     with(|t| t.jail = destination.trim_end_matches('/').to_string());
+    procfs::publish();
     Ok(())
 }
 

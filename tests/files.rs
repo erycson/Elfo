@@ -97,6 +97,31 @@ fn a_file_is_not_a_directory_in_a_container() {
     in_every_mount("notdir", "notdir ok\n");
 }
 
+/// /proc/<pid>/root and cwd lead on to the files under them.
+#[test]
+fn paths_through_the_root_and_cwd_of_proc() {
+    let root = root_new("procroot");
+    let env = [
+        ("ELFO_ROOT", root.to_str().expect("UTF-8")),
+        ("ELFO_TMPFS", "/ram"),
+    ];
+    for dir in ["/work", "/ram"] {
+        let out = run_loader(&fixture("musl/procroot"), &[dir], &env);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "procroot ok\n",
+            "{dir}: {}",
+            describe(&out)
+        );
+    }
+    std::fs::remove_dir_all(&root).expect("clean up the test root");
+}
+
+#[test]
+fn paths_through_the_root_and_cwd_of_proc_in_a_container() {
+    in_every_mount("procroot", "procroot ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));

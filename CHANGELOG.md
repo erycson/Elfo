@@ -46,6 +46,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `/proc/<pid>/root/...` and `/proc/<pid>/cwd/...` lead to the files under them, for the caller and
+  for the other processes of the container, which now also have these two links in `/proc`.
 - A path that goes through a regular file (`file/x`), or names one followed by `/`, `/.` or `/..`,
   answers "Not a directory" as on Linux, instead of "No such file or directory" or succeeding.
 - `run --rm` (and `rm`) no longer returns with the container's record left behind, which kept its
