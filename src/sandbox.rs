@@ -620,7 +620,8 @@ fn apply_limits(job: HANDLE, l: &JobLimits) -> Result<(), String> {
     limits.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     // Against fork bombs.
-    limits.BasicLimitInformation.ActiveProcessLimit = l.processes;
+    // One more for the process that holds the files in RAM (`ram::holder`), which is not a guest.
+    limits.BasicLimitInformation.ActiveProcessLimit = l.processes.saturating_add(1);
     if let Some(mask) = l.cpuset {
         limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
         limits.BasicLimitInformation.Affinity = mask;

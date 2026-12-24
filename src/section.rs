@@ -5,6 +5,7 @@
 use crate::sys::errno::{EACCES, EBADF, EINVAL, EIO, ENOMEM};
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use windows_sys::Wdk::Foundation::NtClose;
@@ -13,7 +14,7 @@ use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection}
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle,
     GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, NTSTATUS,
-    SetHandleInformation,
+    STATUS_NO_MORE_ENTRIES, SetHandleInformation,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
@@ -21,13 +22,15 @@ use windows_sys::Win32::System::Memory::{
     MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MemExtendedParameterNumaNode,
     PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-    SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery, VirtualUnlock,
+    SEC_COMMIT, SEC_IMAGE, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery,
+    VirtualUnlock,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE,
+    CreateMutexW, GetCurrentProcess, GetProcessId, OpenProcess, PROCESS_ALL_ACCESS,
+    PROCESS_DUP_HANDLE, THREAD_QUERY_LIMITED_INFORMATION,
 };
 
 #[link(name = "ntdll")]
@@ -54,6 +57,25 @@ unsafe extern "system" {
         base: *mut *mut c_void,
         size: *mut usize,
         free_type: u32,
+    ) -> NTSTATUS;
+    fn NtGetNextThread(
+        process: HANDLE,
+        after: HANDLE,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut HANDLE,
+    ) -> NTSTATUS;
+    fn NtCreateProcessEx(
+        process: *mut HANDLE,
+        access: u32,
+        attributes: *const c_void,
+        parent: HANDLE,
+        flags: u32,
+        section: HANDLE,
+        debug_port: HANDLE,
+        token: HANDLE,
+        reserved: u32,
     ) -> NTSTATUS;
     fn NtUnmapViewOfSectionEx(process: HANDLE, base: *mut c_void, flags: u32) -> NTSTATUS;
     fn NtMapViewOfSectionEx(
@@ -201,7 +223,75 @@ pub fn duplicate_local(h: u32) -> Result<Section, i64> {
     }
 }
 
-/// Closes handle `h` of process `pid` (delivered by `delivery`).
+/// The process made by [`keeper`]: its pid and the handle that keeps it, which `fork` hands on.
+static KEEPER: OnceLock<(u32, usize)> = OnceLock::new();
+
+/// A process that only holds handles, for as long as this one or a clone of it runs. It is an
+/// image without a single thread: it never runs, takes no time to end, and Windows drops it, with
+/// all it holds, when the last handle to it closes, no matter how the processes that had one
+/// ended. `None` if Windows refuses it.
+pub fn keeper() -> Option<u32> {
+    if let Some(k) = KEEPER.get() {
+        return Some(k.0);
+    }
+    use std::os::windows::io::AsRawHandle;
+    let file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+    let mut image: HANDLE = null_mut();
+    // SAFETY: valid pointers and file.
+    let st = unsafe {
+        NtCreateSection(
+            &mut image,
+            SECTION_ALL_ACCESS,
+            std::ptr::null(),
+            std::ptr::null(),
+            PAGE_READONLY,
+            SEC_IMAGE,
+            file.as_raw_handle(),
+        )
+    };
+    check(st).ok()?;
+    let image = Section(image);
+    let mut process: HANDLE = null_mut();
+    // SAFETY: valid pointers and section; the process starts with no thread.
+    let pid = unsafe {
+        let st = NtCreateProcessEx(
+            &mut process,
+            PROCESS_ALL_ACCESS,
+            std::ptr::null(),
+            CURRENT_PROCESS,
+            0,
+            image.0,
+            null_mut(),
+            null_mut(),
+            0,
+        );
+        check(st).ok()?;
+        SetHandleInformation(process, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        GetProcessId(process)
+    };
+    Some(KEEPER.get_or_init(|| (pid, process as usize)).0)
+}
+
+/// Whether the process has any thread, which one made by [`keeper`] does not. `h` can query it.
+pub fn has_threads(h: HANDLE) -> bool {
+    let mut thread: HANDLE = null_mut();
+    // SAFETY: a valid pointer; the handle is closed here.
+    unsafe {
+        let st = NtGetNextThread(
+            h,
+            null_mut(),
+            THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            0,
+            &mut thread,
+        );
+        if st >= 0 {
+            CloseHandle(thread);
+        }
+        st != STATUS_NO_MORE_ENTRIES
+    }
+}
+
 /// A handle of this process to the section that process `pid` holds as `h`.
 pub fn take_from(pid: u32, h: u32) -> Option<u32> {
     with_process(pid, |p| {
@@ -223,6 +313,7 @@ pub fn take_from(pid: u32, h: u32) -> Option<u32> {
     .flatten()
 }
 
+/// Closes handle `h` of process `pid` (delivered by `delivery`).
 pub fn close_in(pid: u32, h: u32) {
     with_process(pid, |p| {
         // SAFETY: handle delivered to `p` and closed only here.
@@ -244,6 +335,9 @@ fn with_process<R>(pid: u32, f: impl FnOnce(HANDLE) -> R) -> Option<R> {
     if pid == std::process::id() {
         // SAFETY: pseudo-handle.
         return Some(f(unsafe { GetCurrentProcess() }));
+    }
+    if let Some(&(_, h)) = KEEPER.get().filter(|k| k.0 == pid) {
+        return Some(f(h as HANDLE));
     }
     // SAFETY: handle closed below.
     let p = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };

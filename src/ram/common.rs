@@ -27,6 +27,9 @@ use windows_sys::Win32::System::Threading::{
 /// Address reserved for the metadata; memory is charged as it is used.
 const SIZE: u64 = 1 << 30;
 const GRAIN: u64 = 1 << 16;
+/// Part of the name of what containers share, changed with the layout of what is in there: the
+/// containers of two versions of Elfo that run at the same time do not see each other's.
+const LAYOUT: u32 = 2;
 /// Block classes: 2^4 to 2^29 bytes.
 const SMALLER: u32 = 4;
 const CLASSES: usize = 26;
@@ -44,6 +47,8 @@ struct Head {
     sysv: u64,
     /// Root processes of the containers of a shared IPC namespace.
     members: Vector,
+    /// The process that holds the sections of the files in each of them (see `holder`).
+    holders: Vector,
     /// The /dev/shm of the namespace's first container (0 = not set) and its size.
     shm: u64,
     shm_size: u64,
@@ -251,7 +256,7 @@ fn heap_of(addr: u64) -> &'static Heap {
 fn open(tag: Option<&str>, at: Option<u64>) -> Heap {
     let name = |kind: &str| {
         tag.map(|n| {
-            format!("Local\\elfo-{kind}-{n}\0")
+            format!("Local\\elfo-{kind}{LAYOUT}-{n}\0")
                 .encode_utf16()
                 .collect::<Vec<u16>>()
         })
@@ -336,7 +341,7 @@ pub fn attach(keys: &[u64]) -> Result<Vec<u64>, String> {
     let _t = lock();
     for h in VOLUMES.get().into_iter().flatten() {
         // SAFETY: header field, with the lock held.
-        join_members(unsafe { &mut (*(h.base as *mut Head)).members });
+        join_members(unsafe { &mut *(h.base as *mut Head) });
     }
     Ok(keys
         .iter()
@@ -438,9 +443,24 @@ fn prune(members: &mut Vector) {
 }
 
 /// Adds this container's root to the users of a heap, dropping those that ended.
-fn join_members(members: &mut Vector) {
-    prune(members);
-    sure(|| members.push(std::process::id()));
+fn join_members(head: &mut Head) {
+    for (list, pid) in [
+        (&mut head.members, std::process::id()),
+        (&mut head.holders, super::holder::pid()),
+    ] {
+        prune(list);
+        sure(|| list.push(pid));
+    }
+}
+
+/// The processes that hold the sections of the files in the heap of `near`: this container's,
+/// and that of each of the others that share it. With the lock held.
+pub fn holders(near: u64) -> Vec<u32> {
+    let mut all = vec![super::holder::pid()];
+    // SAFETY: header field; the vector is of u32.
+    let others = unsafe { (*(heap_of(near).base as *mut Head)).holders.slice::<u32>() };
+    all.extend(others.iter().filter(|&&p| p != super::holder::pid()));
+    all
 }
 
 /// Where the list of files of a volume is (0 = not filled yet). With the lock held.
@@ -735,8 +755,7 @@ pub fn join() -> bool {
     }
     let _t = lock();
     // SAFETY: header field, with the lock held.
-    let members = unsafe { &mut (*head()).members };
-    join_members(members);
+    join_members(unsafe { &mut *head() });
     true
 }
 
@@ -922,7 +941,7 @@ impl Vector {
     pub fn room<T>(&mut self, more: usize) -> Option<()> {
         let need = self.len + more as u64;
         if need > self.cap {
-            self.grow_to::<T>(need.max(self.cap * 2).max(4))?;
+            self.grow_to::<T>(need.max(self.cap * 2).max(Self::first::<T>()))?;
         }
         Some(())
     }
@@ -943,7 +962,16 @@ impl Vector {
     }
 
     fn grow<T>(&mut self) -> Option<()> {
-        self.grow_to::<T>((self.cap * 2).max(4))
+        self.grow_to::<T>((self.cap * 2).max(Self::first::<T>()))
+    }
+
+    /// The first capacity: what fits the smallest block. Most files have one segment, which one
+    /// process holds, and there are tens of thousands of them.
+    const fn first<T>() -> u64 {
+        match (1 << SMALLER) / size_of::<T>() as u64 {
+            0 => 1,
+            n => n,
+        }
     }
 
     fn grow_to<T>(&mut self, cap: u64) -> Option<()> {
@@ -961,6 +989,14 @@ impl Vector {
         let p = self.ptr as *mut T;
         // SAFETY: `i < len`.
         unsafe { std::ptr::copy(p.add(i + 1), p.add(i), self.len() - i - 1) };
+        self.len -= 1;
+    }
+
+    /// Puts the last element in the place of element `i`.
+    pub fn swap_remove<T: Copy>(&mut self, i: usize) {
+        // SAFETY: the vector is of `T`, as the caller fills it.
+        let all = unsafe { self.slice::<T>() };
+        all[i] = all[all.len() - 1];
         self.len -= 1;
     }
 

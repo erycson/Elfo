@@ -4,8 +4,17 @@
 mod common;
 
 use common::{describe, fixture};
+use std::io::BufRead;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
+use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, TerminateProcess,
+};
 
 /// Longer than any of these takes: what goes wrong here is a container that never ends.
 const DEADLINE: Duration = Duration::from_secs(180);
@@ -62,6 +71,139 @@ fn without_room_the_call_fails() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(text, "full ok\n", "{}", describe(&out));
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+}
+
+/// Next to no room, and more living children than fit in it if each took an entry for every file:
+/// what a fork takes does not depend on the files the process does not have open.
+#[test]
+fn files_that_are_not_open_take_nothing_in_a_fork() {
+    let out = run("closed", &["closed", "/tmp"], &[("ELFO_COMMON_KB", "1024")]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text, "closed ok\n", "{}", describe(&out));
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+}
+
+/// A living process: its pid, that of its parent, its threads and its handles.
+struct Living {
+    pid: u32,
+    parent: u32,
+    threads: u32,
+    handles: u32,
+}
+
+/// The processes that descend from `pid`, and itself.
+fn tree(pid: u32) -> Vec<Living> {
+    let mut all = Vec::new();
+    // SAFETY: the entry has its size filled in, and the handles are closed here.
+    unsafe {
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(list, &mut e);
+        while more != 0 {
+            all.push(Living {
+                pid: e.th32ProcessID,
+                parent: e.th32ParentProcessID,
+                threads: e.cntThreads,
+                handles: 0,
+            });
+            more = Process32NextW(list, &mut e);
+        }
+        CloseHandle(list);
+    }
+    let mut mine = vec![pid];
+    while let Some(p) = all
+        .iter()
+        .find(|p| mine.contains(&p.parent) && !mine.contains(&p.pid))
+    {
+        mine.push(p.pid);
+    }
+    all.retain(|p| mine.contains(&p.pid));
+    for p in &mut all {
+        // SAFETY: the handle is closed here.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
+            assert!(!h.is_null(), "process {} cannot be asked", p.pid);
+            GetProcessHandleCount(h, &mut p.handles);
+            CloseHandle(h);
+        }
+    }
+    all
+}
+
+/// Windows copies the handles of a process in a fork and closes them at its end: only the process
+/// that never runs has those of the files, and it goes away with the container, even if it is
+/// killed.
+fn handles_of_the_files(name: &str, more: &[(&str, &str)]) {
+    const FILES: u32 = 3000;
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-forkmany-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .arg(fixture("musl/forkmany"))
+        .args(["idle", "/tmp", &FILES.to_string()])
+        .env("ELFO_ROOT", &root)
+        .env("ELFO_TMPFS", "/tmp")
+        .envs(more.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = child.stdout.take().unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        std::io::BufReader::new(out).read_line(&mut line).ok();
+        tell.send(line).ok();
+    });
+    let line = told.recv_timeout(DEADLINE).unwrap_or_default();
+    let all = tree(child.id());
+    for p in all.iter().filter(|p| p.threads != 0) {
+        // Outside the sandbox the others go on without the first. SAFETY: closed at once.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, p.pid);
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+    child.wait().unwrap();
+    let left = std::time::Instant::now() + Duration::from_secs(20);
+    let gone = loop {
+        // SAFETY: the handles are closed at once.
+        let living = all.iter().any(|p| unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
+            let mut code = 0;
+            let living = !h.is_null()
+                && GetExitCodeProcess(h, &mut code) != 0
+                && code == STILL_ACTIVE as u32;
+            CloseHandle(h);
+            living
+        });
+        if !living || std::time::Instant::now() > left {
+            break !living;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(line, "ready\n");
+    let (still, run): (Vec<_>, Vec<_>) = all.iter().partition(|p| p.threads == 0);
+    assert_eq!(still.len(), 1, "one process holds the files");
+    assert!(still[0].handles >= FILES, "{} handles", still[0].handles);
+    assert!(run.len() >= 2, "the program and its child");
+    for p in run {
+        assert!(p.handles < FILES / 2, "{} has {}", p.pid, p.handles);
+    }
+    assert!(gone, "a process outlived the container");
+}
+
+#[test]
+fn no_process_that_runs_holds_the_files() {
+    handles_of_the_files("bare", &[("ELFO_SANDBOX", "0")]);
+}
+
+#[test]
+fn no_process_that_runs_holds_the_files_in_the_sandbox() {
+    handles_of_the_files("sandbox", &[("ELFO_SANDBOX", "1")]);
 }
 
 /// A process that dies inside `fork`, with the lock of the common memory and its other threads

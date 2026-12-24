@@ -545,6 +545,12 @@ impl Monitor {
             if handle.is_null() {
                 continue;
             }
+            // Not one to kill, nor to count: it only holds the files.
+            if !crate::section::has_threads(handle) {
+                // SAFETY: opened above.
+                unsafe { CloseHandle(handle) };
+                continue;
+            }
             self.priorities(handle);
             self.processes.insert(
                 pid,

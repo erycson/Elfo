@@ -8,6 +8,12 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- Starting and ending processes no longer costs by the files in RAM (a `--rm` container, an image
+  build): one process that never runs holds them for the container, and the others only what they
+  have open. With 36,000 files each process went from 16.4 ms to 10.3 (from 112 ms to 17 with
+  `ELFO_SANDBOX=0`), and compiling PHP's `pcntl` in `php:8.5-cli-bookworm` from 53 s to 35. A file
+  also takes 40% less of the memory the processes of a container share. Containers of this version
+  and of earlier ones that run at the same time do not share IPC, `tmpfs` volumes or descriptors.
 - With `--memory`, starting and ending processes costs almost what it does without a limit: 500
   runs of `/bin/true` in `-m 2g` went from 12.0 s to 3.8 s (3.6 s without a limit). A process
   that waits for the OOM killer now wakes it and is woken by it, large ranges that were never

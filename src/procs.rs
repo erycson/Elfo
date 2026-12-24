@@ -36,11 +36,14 @@ fn all() -> Vec<(u32, u32, String)> {
         let mut ok = Process32FirstW(s, &mut e);
         while ok != 0 {
             let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
-            v.push((
-                e.th32ProcessID,
-                e.th32ParentProcessID,
-                String::from_utf16_lossy(&e.szExeFile[..n]),
-            ));
+            // Without threads it is what holds the files of a container (`section::keeper`).
+            if e.cntThreads != 0 {
+                v.push((
+                    e.th32ProcessID,
+                    e.th32ParentProcessID,
+                    String::from_utf16_lossy(&e.szExeFile[..n]),
+                ));
+            }
             ok = Process32NextW(s, &mut e);
         }
         CloseHandle(s);

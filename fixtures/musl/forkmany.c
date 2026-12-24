@@ -1,6 +1,8 @@
 /* Many short processes over the files of the temp FS, as in a build.
  *   forkmany forks DIR N: N children, one in two killed with files open.
  *   forkmany full DIR:    files and forks until there is no more room, then goes on.
+ *   forkmany closed DIR:  almost no room left, none needed by the files that are not open.
+ *   forkmany idle DIR N:  N files and a child, until the input ends.
  *   forkmany death DIR:   a child dies as it forks (the loader is told to), its siblings go on.
  */
 #include <errno.h>
@@ -69,10 +71,15 @@ static void forks(int n) {
 }
 
 static void full(void) {
-    int n = 0, e;
+    /* Every process adds a little for each open file: at some point there is no room for one
+     * more. */
+    int n = 0, e, held[10 * OPEN];
+    for (; n < 10 * OPEN; n++) {
+        if ((errno = make(n))) fail("make");
+        if ((held[n] = open(name(n), O_RDONLY)) < 0) fail("open");
+    }
     while (!(e = make(n))) n++;
     if (e != ENOSPC && e != ENOMEM) fail("make until full");
-    /* Every process adds a little for each file: at some point there is no room for one more. */
     int living = 0;
     pid_t kids[64];
     for (; living < 64; living++) {
@@ -91,6 +98,7 @@ static void full(void) {
     if (errno != ENOMEM) fail("fork");
     for (int i = 0; i < living; i++) kill(kids[i], SIGKILL);
     for (int i = 0; i < living; i++) ends(kids[i]);
+    for (int i = 0; i < 10 * OPEN; i++) close(held[i]);
     for (int i = 0; i < n; i++)
         if (unlink(name(i))) fail("unlink");
     unlink(name(n));
@@ -101,6 +109,48 @@ static void full(void) {
     if (!p) _exit(7);
     if (ends(p) != 7) fail("child");
     puts("full ok");
+}
+
+static void closed(void) {
+    int n = 0;
+    while (!make(n)) n++;
+    /* Room for a few files, and much less than one entry for each of the others. */
+    for (int i = 0; i < 4; i++)
+        if (unlink(name(--n))) fail("unlink");
+    pid_t kids[64];
+    for (int i = 0; i < 64; i++) {
+        if ((kids[i] = fork()) < 0) {
+            printf("fork %d over %d files: %s\n", i, n, strerror(errno));
+            exit(1);
+        }
+        if (!kids[i]) {
+            pause();
+            _exit(0);
+        }
+    }
+    for (int i = 0; i < 64; i++) {
+        kill(kids[i], SIGKILL);
+        ends(kids[i]);
+    }
+    puts("closed ok");
+}
+
+static void idle(int n) {
+    for (int i = 0; i < n; i++)
+        if ((errno = make(i))) fail("make");
+    pid_t p = fork();
+    if (p < 0) fail("fork");
+    if (!p) {
+        /* What it takes is the file it opens. */
+        if (open(name(n / 2), O_RDONLY) < 0) fail("open");
+        puts("ready");
+        fflush(stdout);
+        pause();
+    }
+    char c;
+    while (read(0, &c, 1) > 0) {}
+    kill(p, SIGKILL);
+    ends(p);
 }
 
 static void death(void) {
@@ -127,6 +177,8 @@ int main(int c, char **v) {
     dir = v[2];
     if (!strcmp(v[1], "forks")) forks(atoi(v[3]));
     else if (!strcmp(v[1], "full")) full();
+    else if (!strcmp(v[1], "closed")) closed();
+    else if (!strcmp(v[1], "idle")) idle(atoi(v[3]));
     else death();
     return 0;
 }
