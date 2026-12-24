@@ -300,7 +300,7 @@ fn gradient_position(g: &Gradient, x: f64, y: f64) -> Option<f64> {
             let b = px * cx + py * cy + inner.2 * cr;
             let c = px * px + py * py - inner.2 * inner.2;
             let t = if a.abs() < 1e-9 {
-                (b != 0.0).then(|| c / (2.0 * b))?
+                (b != 0.0).then_some(c / (2.0 * b))?
             } else {
                 let root = (b * b - a * c).sqrt();
                 if root.is_nan() {
