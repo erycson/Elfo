@@ -957,6 +957,8 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         // As in Docker, the end of the first process ends the others, at once: left running they
         // would also hold the output pipes open.
         TerminateJobObject(job, code);
+        // Those that did not end by themselves gave nothing back.
+        crate::nfs::host::release_all();
         if let Some(id) = id {
             crate::layer::collect(id);
         }

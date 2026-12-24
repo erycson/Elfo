@@ -887,6 +887,13 @@ impl Protocol for V4 {
         }
     }
 
+    fn holders(&self) -> Vec<(Fh, u64, Cred)> {
+        self.held
+            .iter()
+            .map(|((fh, owner), held)| (fh.clone(), *owner, held.cred))
+            .collect()
+    }
+
     fn unlock(&mut self, cred: Cred, fh: &[u8], l: &Lock) -> Result<(), i64> {
         let key = (fh.to_vec(), l.owner);
         let mut again = false;

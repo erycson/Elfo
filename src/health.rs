@@ -382,6 +382,9 @@ fn control() {
             crate::layer::autosave();
         }
         if let Some(signal) = crate::status::take_signal() {
+            if signal == crate::signals::SIGKILL {
+                crate::tree::teardown();
+            }
             crate::tree::container_signal(signal);
         }
         crate::requests::poll();

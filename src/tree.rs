@@ -728,6 +728,25 @@ pub fn end_others() {
     }
 }
 
+/// SIGKILL of the whole container from outside (`kill`, the end of `stop`'s grace period). Each
+/// process is told to end by itself, so that what it holds is given back and what it wrote is
+/// kept, as the Linux kernel does for a killed process; the first one goes last.
+pub fn teardown() -> ! {
+    let me = self_pid();
+    let others: Vec<u32> = pids().into_iter().filter(|&p| p != me).collect();
+    for &p in &others {
+        proceed(p);
+        send_to(p, Info::new(SIGKILL, SI_USER, 0));
+    }
+    for _ in 0..1000 {
+        if others.iter().all(|&p| gone(p)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    process::exit(128 + u64::from(SIGKILL))
+}
+
 /// On process exit.
 pub fn left() {
     if let Some(t) = table() {

@@ -310,6 +310,28 @@ pub fn mount(name: &str, o: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// The container has ended: what its processes still held on the servers is given back, as Linux
+/// does when a process dies, however it died.
+pub fn release_all() {
+    let Ok(all) = MOUNTS.lock() else { return };
+    for named in all.iter() {
+        let Ok(mut m) = named.mounted.lock() else {
+            continue;
+        };
+        for (fh, owner, cred) in m.proto.holders() {
+            let lock = Lock {
+                owner,
+                start: 0,
+                len: u64::MAX,
+                write: false,
+                parent: Vec::new(),
+                name: Vec::new(),
+            };
+            let _ = m.proto.unlock(cred, &fh, &lock);
+        }
+    }
+}
+
 /// In a fork child that answers its own requests (no broker): the connections are the parent's.
 pub fn in_child() {
     if let Ok(all) = MOUNTS.try_lock() {

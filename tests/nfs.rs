@@ -448,6 +448,59 @@ fn locks_taken_back_from_a_restarted_server() {
     }
 }
 
+/// A lock does not outlive the process that holds it, however the container ends: killed from
+/// outside, or by the end of its first process while another one holds the lock.
+#[test]
+fn locks_given_back_by_a_killed_container() {
+    let Some(home) = image("killed") else { return };
+    let Some(server) = Server::start(Ipv4Addr::new(127, 0, 0, 81), true) else {
+        return;
+    };
+    server.state().put("l", b"locked\n");
+    volume_at(&home, "kv", "127.0.0.81", server.port, "vers=4.1");
+    let wait = |held: bool| {
+        let start = Instant::now();
+        while server.state().locks.is_empty() == held {
+            assert!(start.elapsed() < Duration::from_secs(40), "held: {held}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "killed",
+            "-v",
+            "kv:/n",
+            "bb:1",
+            "sh",
+            "-c",
+            "exec flock -x /n/l sleep 600",
+        ],
+    );
+    wait(true);
+    ok(&home, &["kill", "killed"]);
+    wait(false);
+    ok(&home, &["rm", "killed"]);
+    // The holder is a child that the end of the first process takes down.
+    ok(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "kv:/n",
+            "bb:1",
+            "sh",
+            "-c",
+            "flock -x /n/l sleep 600 >/dev/null 2>&1 & sleep 3",
+        ],
+    );
+    wait(false);
+}
+
 /// A file of a volume goes to a container that does not mount it (`SCM_RIGHTS`), which reads,
 /// writes, locks and maps it.
 #[test]

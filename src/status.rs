@@ -361,12 +361,7 @@ pub fn all_fields(id: u32) -> Fields {
 pub fn signal_id(id: u32, signal: u32) {
     if signal == 9 {
         set(id, "stopped", "1");
-        crate::layer::checkpoint(id);
-        let target = get(id, "child")
-            .and_then(|c| c.parse::<u32>().ok())
-            .unwrap_or(id);
-        terminate(target);
-        terminate(id);
+        kill_by_force(id);
     } else if let Some(d) = get(id, "ctl_dir") {
         let _ = std::fs::write(
             PathBuf::from(d).join(format!("elfo-ctl-{id}")),
@@ -603,16 +598,50 @@ pub fn stop_id(id: u32) -> i32 {
         std::thread::sleep(Duration::from_millis(100));
     }
     if alive(target(id)) {
+        kill_by_force(id);
+    } else {
+        await_end(id);
+    }
+    0
+}
+
+/// SIGKILL from outside. The container is asked to end all its processes itself, so that they
+/// give back what they hold and what they wrote is kept, as on Linux. One that does not answer
+/// (paused, hung) loses its first process, the loader that started it staying to clean up and
+/// record the end; that loader only if it does not leave either.
+fn kill_by_force(id: u32) {
+    let run = || supervised(id).unwrap_or(id);
+    if get(id, "paused").is_none()
+        && let Some(d) = get(id, "ctl_dir")
+    {
+        let _ = std::fs::write(PathBuf::from(d).join(format!("elfo-ctl-{id}")), "9");
+        // A first process stopped by a signal would not read it.
+        crate::tree::wake(first_process(id));
+        wait_end(run(), Duration::from_secs(3));
+    }
+    if alive(run()) {
         crate::layer::checkpoint(id);
-        terminate(target(id));
+        terminate(first_process(id));
+        wait_end(run(), Duration::from_secs(5));
+        terminate(run());
     }
+    await_end(id);
+}
+
+fn wait_end(pid: u32, patience: Duration) {
+    let limit = Instant::now() + patience;
+    while alive(pid) && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits for the loader of container `id` to leave, ending it if it stays.
+fn await_end(id: u32) {
     // With a supervisor, the supervisor leaves by itself when it sees `stopped`.
-    while alive(id) && Instant::now() < limit + Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_end(id, Duration::from_secs(5));
+    terminate(id);
     // With no loader left to record the end, the listing does.
     let _ = list();
-    0
 }
 
 /// Written by the container: health state, and read back by `ps` and `inspect`.

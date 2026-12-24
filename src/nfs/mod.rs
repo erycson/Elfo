@@ -169,6 +169,8 @@ trait Protocol: Send {
     /// `false`: another owner has a conflicting lock.
     fn lock(&mut self, cred: Cred, fh: &[u8], l: &Lock) -> Result<bool, i64>;
     fn unlock(&mut self, cred: Cred, fh: &[u8], l: &Lock) -> Result<(), i64>;
+    /// Who holds locks: (file, owner, whose credentials asked).
+    fn holders(&self) -> Vec<(Fh, u64, Cred)>;
     /// Keeps the state the server holds for this client.
     fn renew(&mut self) {}
     /// The minor version spoken.
