@@ -38,7 +38,7 @@ All notable changes to this project are written here. The format follows
 - Mapping and unmapping anonymous memory makes fewer calls to Windows, so compiling the Python
   library to bytecode takes 7% less time.
 - `readv`, `writev`, `preadv` and `pwritev` with small blocks make a single call to Windows instead
-  of one per block: 4 µs instead of 10 for eight blocks of 512 bytes. A `readv` from a pipe no
+  of one per block: 4 Âµs instead of 10 for eight blocks of 512 bytes. A `readv` from a pipe no
   longer waits for more data once the first block is full.
 - `elfo run --rm alpine true` takes 0.16 s instead of 0.23: a container that starts or ends no
   longer reads back from disk the records it has just written. The records of a container are also
