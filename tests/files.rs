@@ -186,6 +186,12 @@ fn a_slash_or_a_dot_at_the_end_of_a_name_means_what_it_does_on_linux() {
     in_every_mount("slashes", "slashes ok\n");
 }
 
+/// F_GETFL of an open file has O_LARGEFILE, as on x86-64.
+#[test]
+fn f_getfl_reports_o_largefile() {
+    in_every_mount("largefile", "largefile ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));

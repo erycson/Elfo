@@ -64,6 +64,7 @@ All notable changes to this project are written here. The format follows
   that ends in it; `rmdir dir/.` no longer removes the directory.
 - With `ELFO_SANDBOX=0`, a `--rm` container whose first process another of its processes kills leaves no
   record behind, and `ps` no longer lists, once, a `--rm` container that was killed from outside.
+- `fcntl(F_GETFL)` of a file, directory or device opened by name has `O_LARGEFILE`, as on x86-64.
 - A descriptor of a folder (`openat`, `fchdir`, `fchmod`, `fstat`, `getdents`, `/proc/self/fd`),
   the current directory, and an `O_PATH` descriptor of a symbolic link or FIFO stay with it when
   it or a folder above it is renamed, on every kind of mount. A removed folder takes nothing from

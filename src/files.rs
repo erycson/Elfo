@@ -72,6 +72,7 @@ pub const O_PATH: u64 = 0o10000000;
 pub const O_NOFOLLOW: u64 = 0o400000;
 pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_ASYNC: u64 = 0o20000;
+pub const O_LARGEFILE: u64 = 0o100000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 
 const DT_CHR: u8 = 2;
@@ -4280,7 +4281,23 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
             _ => 0,
         };
         let signals = if sigio::is_async(fd) { O_ASYNC } else { 0 };
-        acc | signals | if a { O_APPEND } else { 0 } | if free_slot { O_NONBLOCK } else { 0 }
+        // x86-64 puts O_LARGEFILE in every open, and memfd_create too: what has no name (an
+        // anonymous pipe, a socket, the container's streams) was made by neither.
+        let large = match entry {
+            Fd::File { .. }
+            | Fd::Ram { .. }
+            | Fd::Dir { .. }
+            | Fd::Mem { .. }
+            | Fd::Dev { .. }
+            | Fd::Pty(_) => O_LARGEFILE,
+            // FIFOs, sound and input devices.
+            Fd::Pipe { .. } | Fd::Object(_) if name_of(entry).starts_with('/') => O_LARGEFILE,
+            _ => 0,
+        };
+        acc | large
+            | signals
+            | if a { O_APPEND } else { 0 }
+            | if free_slot { O_NONBLOCK } else { 0 }
     })
 }
 
