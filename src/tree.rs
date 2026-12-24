@@ -596,6 +596,40 @@ pub fn exit_of(pid: u32) -> Option<u32> {
     ((e >> 32) as u32 == pid).then_some(e as u32)
 }
 
+/// When the first process of the container ends, the kernel kills what is left of its PID
+/// namespace: nothing of the container runs on after it. Containers that share the namespace are
+/// left alone.
+pub fn end_others() {
+    let Some(t) = table() else { return };
+    let me = self_pid();
+    if t.root.load(SeqCst) != me {
+        return;
+    }
+    // A slot taken for a child that is still being born has no pid yet, and stays so if the parent
+    // was killed before it made the child: waited for only so long.
+    let mut unborn = 100;
+    for _ in 0..5000 {
+        let (mut running, mut reserved) = (false, false);
+        for v in t.taken() {
+            match v.pid.load(SeqCst) {
+                u32::MAX => reserved = true,
+                p if p != 0 && p != me && !gone(p) => {
+                    running = true;
+                    send_signal(p, Info::new(SIGKILL, SI_USER, me));
+                }
+                _ => {}
+            }
+        }
+        if !running {
+            if !reserved || unborn == 0 {
+                return;
+            }
+            unborn -= 1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// On process exit.
 pub fn left() {
     if let Some(t) = table() {

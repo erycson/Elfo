@@ -136,3 +136,17 @@ fn signals_during_system_calls() {
         describe(&out)
     );
 }
+
+/// As when pid 1 of a PID namespace ends. The children hold the output, so one that ran on would
+/// show in it.
+#[test]
+fn what_is_left_ends_with_the_first_process() {
+    let out = run_loader(&fixture("musl/leftover"), &[], &[("ELFO_SANDBOX", "0")]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "first process ends\n",
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+}

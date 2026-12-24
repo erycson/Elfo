@@ -734,6 +734,8 @@ fn end(code: u32) -> ! {
     crate::veh::tolerate_invalid_handle_from_now_on();
     if !CLONED.load(Ordering::Relaxed) {
         crate::tty::restore();
+        // Before anything of the container is written back or saved: the others could still write.
+        tree::end_others();
     }
     if !CLONED.load(Ordering::Relaxed) {
         crate::oci_hooks::settle();

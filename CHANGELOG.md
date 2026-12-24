@@ -49,6 +49,8 @@ All notable changes to this project are written here. The format follows
 - `elfo start` no longer reports success for a container with a restart policy that ended before
   its program started without saying why. It ended with status -1073741510 when the console that
   Windows made for it, unseen, failed on a loaded machine: a detached container no longer gets one.
+- When the first process of a container ends, the others are killed, as Linux does with a PID
+  namespace. With `ELFO_SANDBOX=0` what was left in the background ran on, a busy loop forever.
 - Constants kept among a library's code are no longer patched as `syscall` or `fs:` instructions.
   OpenSSL's table of P-256 points was corrupted, so TLS handshakes and ECDSA signatures on that
   curve failed with `bad signature` (`pecl download` said "No releases available").
