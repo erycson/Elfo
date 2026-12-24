@@ -299,6 +299,14 @@ fn may_open(g: &str, flags: u64, exist: &impl Fn() -> Option<Stat>) -> Result<()
     }
 }
 
+/// Naming a file without opening it (O_PATH): its folders need x.
+pub fn reach(g: &str) -> Result<(), i64> {
+    if root() {
+        return Ok(());
+    }
+    files::permissions::settled(|| search(g))
+}
+
 /// Creating or removing a name: the name's folder needs w and x.
 pub fn folder(g: &str) -> Result<(), i64> {
     if root() {
@@ -346,18 +354,24 @@ pub fn delete(g: &str) -> Result<(), i64> {
 
 /// chmod/chown/utime: chmod and utime require being the owner; changing the owner requires root; changing the group
 /// requires being the owner and belonging to the new group.
-pub fn change(g: &str, mode: bool, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
+pub fn change(g: &str, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
     if root() {
         return Ok(());
     }
-    files::permissions::settled(|| may_change(g, mode, new_owner))
+    files::permissions::settled(|| may_change(g, new_owner))
 }
 
-fn may_change(g: &str, mode: bool, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
+fn may_change(g: &str, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
     search(g)?;
     let Ok(s) = files::ops::stat_guest(g) else {
         return Ok(());
     };
+    change_held(&s, new_owner)
+}
+
+/// The same rule for a file already at hand: only its owner changes it, and gives it only to a
+/// group of theirs.
+pub fn change_held(s: &Stat, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
     if s.uid != fsuid() {
         return Err(-EPERM);
     }
@@ -370,7 +384,6 @@ fn may_change(g: &str, mode: bool, new_owner: Option<(u32, u32)>) -> Result<(), 
             return Err(-EPERM);
         }
     }
-    let _ = mode;
     Ok(())
 }
 

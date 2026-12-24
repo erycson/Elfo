@@ -44,3 +44,23 @@ fn operations_in_ram() {
     run(&root, "/ram");
     std::fs::remove_dir_all(&root).expect("clean up the test root");
 }
+
+/// What glibc and musl do for `fchmodat(AT_SYMLINK_NOFOLLOW)`: O_PATH, then /proc/self/fd/N.
+#[test]
+fn changes_through_o_path_descriptors() {
+    let root = root_new("pathfd");
+    let env = [
+        ("ELFO_ROOT", root.to_str().expect("UTF-8")),
+        ("ELFO_TMPFS", "/ram"),
+    ];
+    for dir in ["/work", "/ram"] {
+        let out = run_loader(&fixture("musl/pathfd"), &[dir], &env);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "end 0\n",
+            "{dir}: {}",
+            describe(&out)
+        );
+    }
+    std::fs::remove_dir_all(&root).expect("clean up the test root");
+}

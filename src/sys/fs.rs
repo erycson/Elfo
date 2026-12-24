@@ -446,34 +446,44 @@ pub fn chmod_at(dirfd: u64, path: u64, mode: u64) -> i64 {
     })
 }
 
+/// fchmodat2(dirfd, path, mode, flags): `fchmodat` with the flags Linux 6.6 added.
+pub fn fchmodat2(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
+    change_with_flags(dirfd, path, flags, Change::Mode(mode as u32))
+}
+
 pub fn fchmod(fd: u64, mode: u64) -> i64 {
-    ret(ops::change_fd(fd, Change::Mode(mode as u32)))
+    ret(ops::change_open(fd, Change::Mode(mode as u32)))
+}
+
+/// The `*at` calls that take AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH.
+fn change_with_flags(dirfd: u64, path: u64, flags: u64, change: Change) -> i64 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -EINVAL;
+    }
+    with_path(path, |p| {
+        if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            return ops::change_empty(dirfd, change);
+        }
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        ops::change_at(dirfd, p, follow, change)
+    })
 }
 
 pub fn chown_at(dirfd: u64, path: u64, uid: u64, gid: u64, flags: u64) -> i64 {
-    let change = Change::Owner(uid as u32, gid as u32);
-    let p = match guest_path(path) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        return ret(ops::change_fd(dirfd, change));
-    }
-    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-    ret(ops::change_at(dirfd, &p, follow, change))
+    change_with_flags(dirfd, path, flags, Change::Owner(uid as u32, gid as u32))
 }
 
 pub fn fchown(fd: u64, uid: u64, gid: u64) -> i64 {
-    ret(ops::change_fd(fd, Change::Owner(uid as u32, gid as u32)))
+    ret(ops::change_open(fd, Change::Owner(uid as u32, gid as u32)))
 }
 
 /// Applies times to (dirfd, path); a null `path` acts on the descriptor, as in futimens.
-fn change_times(dirfd: u64, path: u64, follow: bool, a: Option<Time>, m: Option<Time>) -> i64 {
+fn change_times(dirfd: u64, path: u64, flags: u64, a: Option<Time>, m: Option<Time>) -> i64 {
     let change = Change::Times(a, m);
     if path == 0 {
-        return ret(ops::change_fd(dirfd, change));
+        return ret(ops::change_open(dirfd, change));
     }
-    with_path(path, |p| ops::change_at(dirfd, p, follow, change))
+    change_with_flags(dirfd, path, flags, change)
 }
 
 /// Two (seconds, fraction) pairs at the given address.
@@ -503,7 +513,7 @@ pub fn utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
             _ => return -EINVAL,
         }
     };
-    change_times(dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0, a, m)
+    change_times(dirfd, path, flags, a, m)
 }
 
 /// utimes and futimesat: struct timeval[2] (microseconds).
@@ -522,7 +532,7 @@ pub fn futimesat(dirfd: u64, path: u64, times: u64) -> i64 {
         };
         (t(p[0]), t(p[1]))
     };
-    change_times(dirfd, path, true, Some(a), Some(m))
+    change_times(dirfd, path, 0, Some(a), Some(m))
 }
 
 /// utime(path, struct utimbuf { actime, modtime }).
@@ -535,7 +545,7 @@ pub fn utime(path: u64, times: u64) -> i64 {
         let (a, m) = unsafe { (mem::read(times, 8) as i64, mem::read(times + 8, 8) as i64) };
         (Time { seg: a, nano: 0 }, Time { seg: m, nano: 0 })
     };
-    change_times(AT_FDCWD, path, true, Some(a), Some(m))
+    change_times(AT_FDCWD, path, 0, Some(a), Some(m))
 }
 
 pub fn umask(mask: u64) -> i64 {

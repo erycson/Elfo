@@ -40,6 +40,11 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- GNU tar can set the mode of the directories it extracts (`Cannot change mode: Permission
+  denied`, as in `docker-php-source extract`): `chmod`, `chown` and `utimensat` work through
+  `/proc/self/fd/N`, O_PATH descriptors work on symbolic links and FIFOs without waiting,
+  `fchmodat2` and `utimensat` honor their flags, and a change by a link in an anonymous or named
+  volume reaches its target.
 - With `--memory`, a program that unmapped or replaced only a piece of an anonymous mapping got
   `EIO`: executables over 4 MiB (`redis-server`) did not start (`mapping at 0x...: errno 5`) and
   Go programs (`gosu`) died while starting.

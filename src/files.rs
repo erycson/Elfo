@@ -67,6 +67,7 @@ const O_DSYNC: u64 = 0o10000;
 /// The Windows handle flag with that meaning.
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 const O_DIRECTORY: u64 = 0o200000;
+const O_PATH: u64 = 0o10000000;
 pub const O_NOFOLLOW: u64 = 0o400000;
 pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_ASYNC: u64 = 0o20000;
@@ -165,6 +166,11 @@ pub enum Fd {
     /// /dev device.
     Dev {
         dev: Dev,
+        name: String,
+    },
+    /// O_PATH descriptor of what has nothing to open: a symbolic link, a FIFO, a socket or a
+    /// device node. Files and directories opened with O_PATH are `File`, `Ram` and `Dir`.
+    Path {
         name: String,
     },
 }
@@ -1390,6 +1396,12 @@ pub fn open(guest: &str, flags: u64) -> i64 {
 
 /// openat(dirfd, path, flags, mode).
 pub fn open_at(dirfd: u64, path: &str, flags: u64, mode: u32) -> i64 {
+    // O_PATH takes no other flag: nothing is created, truncated or read.
+    let flags = if flags & O_PATH != 0 {
+        flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    } else {
+        flags
+    };
     let exclusive = flags & O_CREAT != 0 && flags & O_EXCL != 0;
     let follow = flags & O_NOFOLLOW == 0 && !exclusive;
     let fd = ops::with_path(dirfd, path, follow, |g| match open_mode(g, flags, mode) {
@@ -1406,7 +1418,8 @@ pub fn open_at(dirfd: u64, path: &str, flags: u64, mode: u32) -> i64 {
 /// open of an already-resolved absolute path: file, directory (read-only), device or
 /// /proc file.
 fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
-    if !inotify::active() {
+    // Linux reports no IN_OPEN for an O_PATH open.
+    if !inotify::active() || flags & O_PATH != 0 {
         return open_path(guest, flags, mode);
     }
     let existed = flags & O_CREAT == 0 || ops::stat_guest(guest).is_ok();
@@ -1427,13 +1440,19 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
     if is_proc(guest) {
         return open_proc(guest, flags);
     }
+    if flags & O_PATH != 0
+        && let Some(r) = open_path_only(guest, flags)
+    {
+        return r;
+    }
     if let Some(r) = open_pty(guest, flags) {
         return r;
     }
     if let Some(r) = open_device(guest, flags) {
         return r;
     }
-    if !crate::cred::root()
+    if flags & O_PATH == 0
+        && !crate::cred::root()
         && let Err(e) = crate::cred::open(guest, flags, || ops::stat_guest(guest).ok())
     {
         return e;
@@ -1530,6 +1549,37 @@ fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
         }),
         _ => r,
     }
+}
+
+/// O_PATH: needs no permission on the file itself, only the search of its folders. None for a
+/// file or a directory, which open as usual.
+fn open_path_only(guest: &str, flags: u64) -> Option<i64> {
+    if let Err(e) = crate::cred::reach(guest) {
+        return Some(e);
+    }
+    let kind = match ops::stat_guest(guest) {
+        Ok(s) => s.mode & S_IFMT,
+        Err(e) => return Some(e),
+    };
+    match kind {
+        S_IFDIR => None,
+        // Only met with O_NOFOLLOW; otherwise the link is followed on the second attempt.
+        S_IFLNK if flags & O_NOFOLLOW == 0 => Some(-ELOOP),
+        _ if flags & O_DIRECTORY != 0 => Some(-ENOTDIR),
+        S_IFREG => None,
+        _ => {
+            let name = name_guest(guest);
+            Some(with(|t| install(&mut t.fds, Fd::Path { name })))
+        }
+    }
+}
+
+/// Guest path behind an O_PATH descriptor of kind `Fd::Path`.
+pub fn path_only(fd: u64) -> Option<String> {
+    with(|t| match t.fds.get(fd as usize) {
+        Some(Some(Fd::Path { name })) => Some(name.clone()),
+        _ => None,
+    })
 }
 
 /// The last `O_CREAT` found no file: whoever creates one file usually creates the next, and
@@ -2991,7 +3041,8 @@ fn name_of(e: &Fd) -> String {
         | Fd::Dir { name, .. }
         | Fd::Ram { name, .. }
         | Fd::Mem { name, .. }
-        | Fd::Dev { name, .. } => name.clone(),
+        | Fd::Dev { name, .. }
+        | Fd::Path { name } => name.clone(),
     }
 }
 
@@ -3213,6 +3264,15 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
             })
         }
         Some(procfs::Entry::Link(target)) if !is_proc(&target) => open(&target, flags),
+        // Reopening an O_PATH descriptor opens what it names; a link cannot be opened.
+        Some(procfs::Entry::Fd(n)) if flags & O_PATH == 0 && path_only(n).is_some() => {
+            let name = path_only(n).unwrap_or_default();
+            match ops::stat_guest(&name) {
+                Ok(s) if s.mode & S_IFMT == S_IFLNK => -ELOOP,
+                Ok(_) => open_mode(&name, flags, 0),
+                Err(e) => e,
+            }
+        }
         Some(procfs::Entry::Fd(n)) => with(|t| {
             let copy = match t.fds.get(n as usize) {
                 Some(Some(e)) => match clone_entry(e) {
@@ -3256,7 +3316,9 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             data.len() as u64,
             ident(Path::new(name)),
         )),
-        Fd::Dir { name, .. } | Fd::Dev { name, .. } => Where::Path(name.clone()),
+        Fd::Dir { name, .. } | Fd::Dev { name, .. } | Fd::Path { name } => {
+            Where::Path(name.clone())
+        }
         Fd::Object(o) if o.stat_fifo().is_some() => Where::Ready(o.stat_fifo().expect("fifo")),
         Fd::Object(o) if o.device().is_some() => {
             let device = o.device().expect("sound device");
@@ -3814,6 +3876,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             without_wait: Arc::clone(without_wait),
             ino: *ino,
         },
+        Fd::Path { name } => Fd::Path { name: name.clone() },
         Fd::Stdin => Fd::Stdin,
         Fd::Stdout => Fd::Stdout,
         Fd::Stderr => Fd::Stderr,
@@ -3999,6 +4062,8 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
                 (true, true, false)
             }
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
+            // No access: only the kind of descriptor.
+            Fd::Path { .. } => return O_PATH,
             Fd::Stdout | Fd::Stderr | Fd::Dev { .. } | Fd::Epoll(_) => (true, true, false),
         };
         let acc = match (r, w) {

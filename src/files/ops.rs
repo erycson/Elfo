@@ -13,8 +13,8 @@ use crate::procfs;
 use crate::ram::RamNode;
 use crate::ram::Space;
 use crate::sys::errno::{
-    EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, EROFS,
-    EXDEV,
+    EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, EOPNOTSUPP,
+    EPERM, EROFS, EXDEV,
 };
 use std::sync::Arc;
 
@@ -590,6 +590,11 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
 }
 
 pub fn readlink(dirfd: u64, path: &str) -> Result<String, i64> {
+    // readlinkat(fd, "") reads the link an O_PATH descriptor holds.
+    if path.is_empty() {
+        let name = super::path_only(dirfd as u32 as u64).ok_or(-ENOENT)?;
+        return with(|t| link_target(t, &name)).ok_or(-ENOENT);
+    }
     with_path(dirfd, path, false, |g| {
         if is_proc(g) {
             return procfs::link(g).ok_or(-EINVAL);
@@ -657,7 +662,6 @@ fn change_guest_without_warning(g: &str, change: Change) -> Result<(), i64> {
     not_virtual(g)?;
     crate::cred::change(
         g,
-        matches!(change, Change::Mode(_)),
         if let Change::Owner(u, grp) = change {
             Some((u, grp))
         } else {
@@ -682,15 +686,90 @@ fn change_guest_without_warning(g: &str, change: Change) -> Result<(), i64> {
     })
 }
 
-/// chmod, chown and utime by path.
+/// chmod, chown and utime by path. Without `follow`, a symbolic link is changed itself.
 pub fn change_at(dirfd: u64, path: &str, follow: bool, change: Change) -> Result<(), i64> {
-    with_path(dirfd, path, follow, |g| change_guest(g, change))
+    with_path(dirfd, path, follow, |g| {
+        if is_proc(g) {
+            return change_proc(g, follow, change);
+        }
+        if !follow {
+            refuse_link_mode(g, change)?;
+        } else if with(|t| ram_key(t, g).is_none())
+            && stat_guest(g).is_ok_and(|s| s.mode & S_IFMT == S_IFLNK)
+        {
+            // A link of the disk that the first resolution did not look at (a volume Elfo keeps):
+            // the second one follows it.
+            return Err(-ELOOP);
+        }
+        change_guest(g, change)
+    })
 }
 
-/// fchmod, fchown and futimens.
-pub fn change_fd(fd: u64, change: Change) -> Result<(), i64> {
+/// Linux has no mode to change on a symbolic link.
+fn refuse_link_mode(g: &str, change: Change) -> Result<(), i64> {
+    if matches!(change, Change::Mode(_)) && stat_guest(g)?.mode & S_IFMT == S_IFLNK {
+        return Err(-EOPNOTSUPP);
+    }
+    Ok(())
+}
+
+/// A change by a /proc path. `/proc/self/fd/N` and the other links of /proc lead to what they
+/// name: this is how C libraries act on an O_PATH descriptor.
+fn change_proc(g: &str, follow: bool, change: Change) -> Result<(), i64> {
+    let target = procfs::link(g).filter(|_| g != "/proc/self" && g != "/proc/mounts");
+    let entry = procfs::lookup(g);
+    let Some(target) = target else {
+        return match entry {
+            Some(_) => change_guest(g, change),
+            None => Err(-ENOENT),
+        };
+    };
+    if !follow {
+        // The /proc link itself: a link has no mode, and procfs takes the rest.
+        return match change {
+            Change::Mode(_) => Err(-EOPNOTSUPP),
+            _ => Ok(()),
+        };
+    }
+    match entry {
+        Some(procfs::Entry::Fd(n)) => change_fd(n, change),
+        _ => change_at(AT_FDCWD, &target, true, change),
+    }
+}
+
+/// An empty path with AT_EMPTY_PATH: the descriptor itself, or the current directory.
+pub fn change_empty(dirfd: u64, change: Change) -> Result<(), i64> {
+    if dirfd as u32 == AT_FDCWD as u32 {
+        change_at(AT_FDCWD, ".", true, change)
+    } else {
+        change_fd(dirfd, change)
+    }
+}
+
+/// fchmod, fchown and futimens, which refuse an O_PATH descriptor.
+pub fn change_open(fd: u64, change: Change) -> Result<(), i64> {
+    if super::path_only(fd).is_some() {
+        return Err(-EBADF);
+    }
+    change_fd(fd, change)
+}
+
+/// The change on what a descriptor holds.
+fn change_fd(fd: u64, change: Change) -> Result<(), i64> {
+    if let Some(name) = super::path_only(fd) {
+        refuse_link_mode(&name, change)?;
+        return change_guest(&name, change);
+    }
     let name = with(|t| match t.fds.get(fd as usize) {
         Some(Some(Fd::Ram { node, name, .. })) => {
+            // The file itself answers: its name may be gone or be another's by now.
+            if !crate::cred::root() {
+                let new_owner = match change {
+                    Change::Owner(u, g) => Some((u, g)),
+                    _ => None,
+                };
+                crate::cred::change_held(&node.meta.stat(0), new_owner)?;
+            }
             change_node(node, change)?;
             inotify::event(inotify::IN_ATTRIB, name, false);
             Ok(None)

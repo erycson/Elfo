@@ -431,6 +431,7 @@ const MEM: u64 = 11;
 const DEV: u64 = 12;
 const PTY: u64 = 13;
 const EPOLL: u64 = 14;
+const PATH: u64 = 15;
 
 const DEVS: [Dev; 5] = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random, Dev::Dxg];
 
@@ -574,6 +575,10 @@ fn write(
             s.n(*pos as u64);
             s.s(name.as_bytes());
         }
+        Fd::Path { name } => {
+            s.n(PATH);
+            s.s(name.as_bytes());
+        }
         Fd::Dev { dev, name } => {
             s.n(DEV);
             let i = DEVS
@@ -709,6 +714,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             pos: e.n() as usize,
             name: e.text(),
         },
+        PATH => Fd::Path { name: e.text() },
         _ => Fd::Dev {
             dev: DEVS[e.n() as usize % DEVS.len()],
             name: e.text(),

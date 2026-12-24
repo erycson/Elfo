@@ -140,6 +140,7 @@ fn from(table: &[Option<Fd>], e: &Fd, depth: u32) -> u32 {
         Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. } | Fd::Mem { .. } | Fd::Dev { .. } => {
             READ | WRITE
         }
+        Fd::Path { .. } => 0,
     }
 }
 
