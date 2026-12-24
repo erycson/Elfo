@@ -43,3 +43,15 @@ fn args_and_environment_reach_musl() {
     );
     assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
 }
+
+#[test]
+fn constants_among_the_code_are_not_patched() {
+    let out = run_loader(&fixture("musl/constants"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "0 of 112 constants changed\n",
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+}

@@ -15,7 +15,9 @@
 //! jump target falls inside it after the start. Otherwise, int3.
 //!
 //! Only bytes on instruction boundaries are changed, so 0F 05 inside an
-//! immediate or displacement is not mistaken for a syscall.
+//! immediate or displacement is not mistaken for a syscall. Constants kept among the code
+//! (OpenSSL's table of P-256 points) are left alone too: they read as invalid instructions,
+//! and nothing between two of those is changed (see [`among_constants`]).
 //!
 //! Limitation: an indirect jump (jmp/call through a register or memory) has no known target,
 //! so it is not checked. musl's code does not generate that pattern in the middle of a window.
@@ -323,9 +325,16 @@ fn restore(code: &[u8], ip0: u64, found: &[Found]) -> Scan {
 
 fn disassemble(code: &[u8], ip0: u64, starts: &[u64]) -> Scan {
     let mut out = Scan::default();
+    // Where the decoding fails, in order.
+    let mut invalid = Vec::new();
     // Direct jump targets: no window may contain one of them after its start.
     // A function may be called through a pointer, so its start is one too.
     let mut targets: Vec<u64> = instructions(code, ip0, starts)
+        .inspect(|i| {
+            if i.is_invalid() {
+                invalid.push(i.ip());
+            }
+        })
         .filter(|i| !i.is_invalid() && detour_direct(i))
         .map(|i| i.near_branch_target())
         .chain(starts.iter().map(|s| ip0 + s))
@@ -342,7 +351,10 @@ fn disassemble(code: &[u8], ip0: u64, starts: &[u64]) -> Scan {
             recent.remove(0);
         }
         recent.push(ins);
-        if ins.is_invalid() {
+        if ins.is_invalid()
+            || ((ins.code() == Code::Syscall || ins.segment_prefix() == Register::FS)
+                && among_constants(ins.ip() - ip0, ip0, starts, &invalid))
+        {
             continue;
         }
         if ins.code() == Code::Syscall {
@@ -379,6 +391,28 @@ fn disassemble(code: &[u8], ip0: u64, starts: &[u64]) -> Scan {
         }
     }
     out
+}
+
+/// How far to each side of an instruction [`among_constants`] looks for a place where the
+/// decoding fails. Code has none; in random bytes about one instruction in a dozen is one.
+const AROUND: u64 = 256;
+
+/// Is what reads as an instruction at offset `at` part of constants kept among the code? It is if
+/// the decoding fails both before it and after it: code with constants only on one side of it is
+/// still code. Only asked of a file that says where its functions start: the look does not leave
+/// the function (and what follows it up to the next one).
+fn among_constants(at: u64, ip0: u64, starts: &[u64], invalid: &[u64]) -> bool {
+    if starts.is_empty() {
+        return false;
+    }
+    let next = starts.partition_point(|&s| s <= at);
+    let low = next.checked_sub(1).map_or(0, |k| starts[k]);
+    let from = ip0 + at.saturating_sub(AROUND).max(low);
+    let high = starts.get(next).map_or(u64::MAX, |&s| ip0 + s);
+    let to = (ip0 + at + AROUND).min(high);
+    let after = invalid.partition_point(|&i| i <= ip0 + at);
+    let before = after.checked_sub(1).map(|k| invalid[k]);
+    before.is_some_and(|i| i >= from) && invalid.get(after).is_some_and(|&i| i < to)
 }
 
 /// Is every `fs:` access rewritten or emulated? Not when the FS register can hold the guest's
@@ -1198,6 +1232,27 @@ mod tests {
             .map(|i| i.ip())
             .collect();
         assert_eq!(fs, [0x1005]);
+    }
+
+    #[test]
+    fn constants_after_a_function_are_left_alone() {
+        // A function of one `ret`, then a table with bytes no instruction starts with (`06`) on
+        // both sides of what reads as `mov eax, 1; syscall`, then a function that does the same
+        // and has a table after it.
+        let call = [0xB8, 0x01, 0, 0, 0, 0x0F, 0x05];
+        let mut code = vec![0xC3, 0x06, 0x06, 0x06, 0x06];
+        code.extend(call);
+        code.extend([0x06, 0x06, 0x06, 0x06, 0xC3]);
+        let function = code.len() as u64;
+        code.extend(call);
+        code.extend([0xC3, 0x06, 0x06, 0x06, 0x06]);
+        let found: Vec<u32> = records(&code, &[0, function])
+            .iter()
+            .map(|f| f.at)
+            .collect();
+        assert_eq!(found, [function as u32 + 5]);
+        // A file that does not say where its functions are is read as before.
+        assert_eq!(records(&code, &[]).len(), 2);
     }
 
     #[test]
