@@ -117,6 +117,11 @@ impl Server {
 
     /// A hijacked request: sends `input`, then ends it, and returns what the other side sent.
     fn hijack(&self, path: &str, body: &str, input: &[u8]) -> Vec<u8> {
+        finish(self.take_over(path, body), input)
+    }
+
+    /// The connection once the server says it took it over.
+    fn take_over(&self, path: &str, body: &str) -> TcpStream {
         let mut s = self.send(&format!("POST /v1.47{path}"), body.as_bytes());
         s.write_all(b"Connection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
             .expect("send");
@@ -132,12 +137,21 @@ impl Server {
             "{}",
             String::from_utf8_lossy(&seen)
         );
-        s.write_all(input).expect("input");
-        s.shutdown(std::net::Shutdown::Write).expect("end of input");
-        let mut out = Vec::new();
-        s.read_to_end(&mut out).expect("output");
-        out
+        s
     }
+}
+
+/// Sends `input`, ends it and reads what comes until the server closes.
+fn finish(mut s: TcpStream, input: &[u8]) -> Vec<u8> {
+    send_input(&mut s, input);
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).expect("output");
+    out
+}
+
+fn send_input(s: &mut TcpStream, input: &[u8]) {
+    s.write_all(input).expect("input");
+    s.shutdown(std::net::Shutdown::Write).expect("end of input");
 }
 
 fn find(data: &[u8], what: &[u8]) -> Option<usize> {
@@ -268,33 +282,19 @@ fn containers_over_the_api() {
         r#"{"Image":"bb","Cmd":["cat"],"OpenStdin":true,"HostConfig":{"AutoRemove":true}}"#,
     );
     assert_eq!(status, 201, "{v}");
-    let address = api.address.clone();
-    let attached = std::thread::spawn(move || {
-        let server = Server {
-            // Only used to talk; the real server is the other one.
-            child: Command::new("cmd")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["/c", "exit"])
-                .spawn()
-                .expect("a placeholder"),
-            address,
-        };
-        server.hijack(
-            "/containers/b/attach?stream=1&stdin=1&stdout=1&stderr=1",
-            "",
-            b"through the pipe\n",
-        )
-    });
-    std::thread::sleep(Duration::from_millis(300));
+    let attached = api.take_over(
+        "/containers/b/attach?stream=1&stdin=1&stdout=1&stderr=1",
+        "",
+    );
     assert_eq!(api.call("POST", "/containers/b/start", b"").0, 204);
-    let (out, _) = frames(&attached.join().expect("attach"));
+    let (out, _) = frames(&finish(attached, b"through the pipe\n"));
     assert_eq!(out, "through the pipe\n");
 
     // The size of a terminal follows `resize`.
     let (status, v) = api.json(
         "POST",
         "/containers/create?name=t",
-        r#"{"Image":"bb","Tty":true,"Cmd":["sh","-c","/bin/busybox sleep 2; /bin/busybox stty size"]}"#,
+        r#"{"Image":"bb","Tty":true,"Cmd":["sh","-c","i=0; until [ \"$(/bin/busybox stty size)\" = \"41 123\" ] || [ $i = 600 ]; do /bin/busybox sleep 0.1; i=$((i+1)); done; /bin/busybox stty size"]}"#,
     );
     assert_eq!(status, 201, "{v}");
     assert_eq!(api.call("POST", "/containers/t/start", b"").0, 204);

@@ -52,12 +52,20 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "temp")) {
         char blk[5000];
         memset(blk, 'x', sizeof blk);
+        struct timespec from, to;
+        clock_gettime(CLOCK_MONOTONIC, &from);
         int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         OK(fd >= 0 && write(fd, blk, sizeof blk) == sizeof blk);
-        ms(100);
-        OK(close(fd) == 0 && unlink(p) == 0);
+        OK(gate());
+        OK(close(fd) == 0);
+        OK(gate());
+        OK(unlink(p) == 0);
+        clock_gettime(CLOCK_MONOTONIC, &to);
         struct stat st;
         OK(stat(p, &st) < 0 && errno == ENOENT);
+        // The age it was deleted at, which the test compares with the cache's.
+        printf("ok %ld\n", (long)((to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000));
+        return 0;
     } else if (!strcmp(m, "held")) {
         char blk[5000];
         memset(blk, 'x', sizeof blk);

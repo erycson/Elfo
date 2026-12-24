@@ -151,21 +151,34 @@ fn wait(c: &mut Child, until: Duration, cond: impl Fn() -> bool) -> bool {
 #[test]
 fn deleted_temporary_never_reaches_disk() {
     let a = prepare("temp", "8MB");
-    let mut c = a.start(&["temp", "/data"]);
-    let dir = a.data();
-    // While the guest holds the file, the host folder gains nothing.
-    let t = Instant::now();
-    let mut seen = false;
-    while c.try_wait().unwrap().is_none() && t.elapsed() < Duration::from_secs(30) {
-        if dir.join("a.tmp").exists() {
-            seen = true;
+    // A file older than the cache's age goes to disk, rightly: only a run that deleted it sooner,
+    // by the guest's own clock, says anything. A loaded machine takes another try.
+    let begin = Instant::now();
+    loop {
+        let mut c = a.start(&["temp", "/data"]);
+        let file = a.data().join("a.tmp");
+        let mut seen = false;
+        // Held open, then closed: the host folder has gained nothing.
+        for _ in 0..2 {
+            reach(&mut c);
+            seen |= file.exists();
+            c.stdin.as_mut().expect("piped").write_all(b"\n").unwrap();
         }
-        std::thread::sleep(Duration::from_millis(2));
+        let o = c.wait_with_output().unwrap();
+        ok(&o);
+        assert!(a.names().is_empty(), "{:?}", a.names());
+        let out = String::from_utf8_lossy(&o.stdout);
+        let age: u64 = out
+            .split_whitespace()
+            .last()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{}", describe(&o)));
+        if age < 1000 {
+            assert!(!seen, "the temporary file showed up on disk");
+            break;
+        }
+        assert!(begin.elapsed() < DEADLINE, "never deleted within a second");
     }
-    let o = c.wait_with_output().unwrap();
-    ok(&o);
-    assert!(!seen, "the temporary file showed up on disk");
-    assert!(a.names().is_empty(), "{:?}", a.names());
 }
 
 #[test]

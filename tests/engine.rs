@@ -133,11 +133,16 @@ fn detached_lifecycle_logs_kill_restart() {
     assert!(up, "logs never showed the output");
     assert!(text(&elfo(&home, &["ps"])).contains("Up"));
     assert!(elfo(&home, &["kill", "d"]).status.success());
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(text(&elfo(&home, &["wait", "d"])), "137\n");
     let all = text(&elfo(&home, &["ps", "-a"]));
     assert!(all.contains("Exited (137)"), "{all}");
     assert!(elfo(&home, &["start", "d"]).status.success());
-    std::thread::sleep(std::time::Duration::from_millis(2000));
+    // The second run announces itself in the same log.
+    let begin = std::time::Instant::now();
+    while text(&elfo(&home, &["logs", "d"])).matches("up").count() < 2 {
+        assert!(begin.elapsed().as_secs() < 60, "it never ran again");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     assert!(text(&elfo(&home, &["ps"])).contains("Up"));
     assert!(elfo(&home, &["rm", "-f", "d"]).status.success());
     assert!(!text(&elfo(&home, &["ps", "-a"])).contains(" d"));
@@ -1991,14 +1996,33 @@ fn an_attached_start_shows_only_the_run_it_follows() {
     let o = child.wait_with_output().expect("wait");
     assert_eq!((o.status.code(), text(&o).as_str()), (Some(0), "hello\n"));
     // A running one: `start` does nothing, `-a` and `attach` follow what comes next.
-    let script = "echo early; /bin/busybox sleep 4; echo late";
+    // It says `tick` until told to end, so whoever follows shows it does before the end comes.
+    let script =
+        "echo early; until [ -e /go ]; do echo tick; /bin/busybox sleep 0.1; done; echo late";
     ok(&["run", "-d", "--name", "u", "bb", "sh", "-c", script]);
     let begin = std::time::Instant::now();
-    while ok(&["logs", "u"]) != "early\n" && begin.elapsed().as_secs() < 3 {
+    while !ok(&["logs", "u"]).starts_with("early\n") {
+        assert!(begin.elapsed().as_secs() < 60, "no output");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert_eq!(ok(&["start", "u"]), "u\n");
-    assert_eq!(ok(&["start", "-a", "u"]), "late\n");
+    let mut follower = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["start", "-a", "u"])
+        .env("ELFO_HOME", &home)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+    let mut out = std::io::BufReader::new(follower.stdout.take().expect("piped"));
+    let mut followed = String::new();
+    std::io::BufRead::read_line(&mut out, &mut followed).expect("read");
+    ok(&["exec", "u", "/bin/busybox", "touch", "/go"]);
+    std::io::Read::read_to_string(&mut out, &mut followed).expect("read");
+    assert!(follower.wait().expect("wait").success());
+    let before = followed.strip_suffix("late\n").expect("the end");
+    assert!(
+        !before.is_empty() && before.lines().all(|l| l == "tick"),
+        "{followed:?}"
+    );
 }
 
 /// A restart policy has a `start` and a `die` for each run, and `start -a` follows the first.
@@ -2013,11 +2037,14 @@ fn a_restart_policy_has_the_events_of_each_run() {
     let expected = "create\nstart\ndie\nstart\ndie\nstart\ndie\n";
     let over = |name: &str| {
         let begin = std::time::Instant::now();
-        while events(&home, name) != expected && begin.elapsed().as_secs() < 30 {
+        // Nothing more can come once nobody supervises it: it is no longer listed.
+        let filter = format!("name={name}");
+        while (events(&home, name) != expected
+            || !text(&elfo(&home, &["ps", "-q", "-f", &filter])).is_empty())
+            && begin.elapsed().as_secs() < 60
+        {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        // And nothing more once the policy gave up.
-        std::thread::sleep(std::time::Duration::from_secs(1));
         assert_eq!(events(&home, name), expected);
     };
     let o = elfo(

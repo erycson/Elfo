@@ -1484,11 +1484,47 @@ fn containers_meet_in_a_volume() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The lines a running guest prints, as they come. The deadline is only a safety net.
+struct Lines(std::sync::mpsc::Receiver<String>);
+
+impl Lines {
+    fn of(out: std::process::ChildStdout) -> Lines {
+        use std::io::BufRead;
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if send.send(line + "\n").is_err() {
+                    break;
+                }
+            }
+        });
+        Lines(receive)
+    }
+
+    /// The next line; `None` once the output is closed.
+    fn next(&self) -> Option<String> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self.0.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(line) => Some(line),
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => panic!("the guest said nothing for a minute"),
+        }
+    }
+
+    /// Reads into `seen` until `done` says so.
+    fn until(&self, seen: &mut String, done: impl Fn(&str) -> bool) {
+        while !done(seen) {
+            let line = self.next();
+            seen.push_str(&line.unwrap_or_else(|| panic!("the output ended: {seen}")));
+        }
+    }
+}
+
 /// What Windows changes in a bind mount reaches inotify in the guest, and what the guest does
 /// there itself is told once.
 #[test]
 fn host_writes_in_a_bind_raise_inotify() {
-    use std::io::{BufRead, BufReader, Read};
     let busybox = fixture("alpine/busybox");
     if !busybox.is_file() {
         return;
@@ -1505,13 +1541,12 @@ fn host_writes_in_a_bind_raise_inotify() {
     std::fs::write(
         ctx.join("watch.sh"),
         "B=/bin/busybox\n\
-         $B inotifyd - /data:nymwdc /data/sub:nymwdc /single:cw & P=$!\n\
-         $B sleep 1\n\
+         $B mkdir /probe\n\
+         $B inotifyd - /data:nymwdc /data/sub:nymwdc /single:cw /probe:n & P=$!\n\
+         until [ -e /data/go ]; do $B touch /probe/x; $B rm /probe/x; $B sleep 0.1; done\n\
          echo own > /data/own; $B mv /data/own /data/own2; $B rm /data/own2\n\
-         $B sleep 1\n\
          echo ready\n\
-         until [ -d /data/stop ]; do $B sleep 0.2; done\n\
-         $B sleep 1\n\
+         until [ -e /data/end ]; do $B sleep 0.1; done\n\
          $B kill $P\n",
     )
     .expect("write");
@@ -1532,34 +1567,50 @@ fn host_writes_in_a_bind_raise_inotify() {
         .stdout(Stdio::piped())
         .spawn()
         .expect("run the loader");
-    let mut out = BufReader::new(run.stdout.take().expect("piped"));
+    let out = Lines::of(run.stdout.take().expect("piped"));
     let mut before = String::new();
-    while !before.ends_with("ready\n") {
-        assert!(out.read_line(&mut before).expect("read") > 0, "{before}");
+    // The watches are there once the probe is told.
+    out.until(&mut before, |s| s.contains("n\t/probe\tx\n"));
+    std::fs::write(data.join("go"), "").expect("write");
+    out.until(&mut before, |s| {
+        s.contains("ready\n") && s.contains("d\t/data\town2\n")
+    });
+    let mut after = String::new();
+    // Each change is told before the next is made.
+    let mut told = |end: &str| out.until(&mut after, |s| s.ends_with(end));
+    std::fs::write(data.join("h"), "host\n").expect("write");
+    told("w\t/data\th\n");
+    std::fs::rename(data.join("h"), data.join("sub").join("h2")).expect("rename");
+    told("y\t/data/sub\th2\n");
+    std::fs::remove_file(data.join("sub").join("h2")).expect("remove");
+    told("d\t/data/sub\th2\n");
+    std::fs::write(&single, "two\n").expect("write");
+    told("w\t/single\n");
+    std::fs::create_dir(data.join("stop")).expect("create");
+    told("n\t/data\tstop\n");
+    std::fs::write(data.join("end"), "").expect("write");
+    while let Some(line) = out.next() {
+        after.push_str(&line);
     }
+    assert!(run.wait().expect("wait").success());
     // The guest's own changes, each told once.
+    let all = format!("{before}{after}");
     for event in [
         "n\t/data\town\n",
         "m\t/data\town\n",
         "y\t/data\town2\n",
         "d\t/data\town2\n",
     ] {
-        assert_eq!(before.matches(event).count(), 1, "{event:?} in {before}");
+        assert_eq!(all.matches(event).count(), 1, "{event:?} in {all}");
     }
-    let step = || std::thread::sleep(std::time::Duration::from_millis(500));
-    std::fs::write(data.join("h"), "host\n").expect("write");
-    step();
-    std::fs::rename(data.join("h"), data.join("sub").join("h2")).expect("rename");
-    step();
-    std::fs::remove_file(data.join("sub").join("h2")).expect("remove");
-    step();
-    std::fs::write(&single, "two\n").expect("write");
-    step();
-    std::fs::create_dir(data.join("stop")).expect("create");
-    let mut after = String::new();
-    out.read_to_string(&mut after).expect("read");
-    assert!(run.wait().expect("wait").success());
-    let mut lines: Vec<&str> = after.lines().collect();
+    let mut lines: Vec<&str> = after
+        .lines()
+        .filter(|l| {
+            !["/probe", "\tgo", "\tend", "\town", "ready"]
+                .iter()
+                .any(|n| l.contains(n))
+        })
+        .collect();
     lines.dedup();
     assert_eq!(
         lines,
@@ -1598,20 +1649,21 @@ fn inotify_tells_a_close_by_the_last_descriptor() {
         "B=/bin/busybox\n\
          $B mkdir /t /t/d\n\
          $B inotifyd - /t/d:nw >/t/ev & W=$!\n\
-         $B sleep 1\n\
+         until [ -s /t/ev ]; do $B touch /t/d/probe; $B sleep 0.1; done\n\
          exec 3>/t/d/f 4>&3\n\
          exec 3>&-\n\
          $B touch /t/d/one-left\n\
          exec 4>&-\n\
          exec 3>/t/d/g\n\
-         ($B sleep 1; $B touch /t/d/child-ends) &\n\
+         (until [ -e /t/go ]; do $B sleep 0.1; done; $B touch /t/d/child-ends) &\n\
          exec 3>&-\n\
+         $B touch /t/go\n\
          wait $!\n\
          exec 3>/t/d/h\n\
          $B true 3>&-\n\
          $B touch /t/d/child-gone\n\
          exec 3>&-\n\
-         $B sleep 1\n\
+         until $B grep -q '^w.*h$' /t/ev; do $B sleep 0.1; done\n\
          $B kill $W\n\
          $B cat /t/ev\n",
     )
@@ -1651,7 +1703,6 @@ fn inotify_tells_a_close_by_the_last_descriptor() {
 /// take the place of the old ones; a volume's mount point cannot be removed or replaced.
 #[test]
 fn cp_raises_inotify_and_a_mount_point_is_busy() {
-    use std::io::{BufRead, BufReader, Read};
     let busybox = fixture("alpine/busybox");
     if !busybox.is_file() {
         return;
@@ -1669,9 +1720,9 @@ fn cp_raises_inotify_and_a_mount_point_is_busy() {
         ctx.join("watch.sh"),
         "B=/bin/busybox\n\
          $B rm /single 2>&1; $B mv /single /moved 2>&1\n\
-         $B mkdir /t /t/d\n\
-         $B inotifyd - /t/d:nwyd & P=$!\n\
-         $B sleep 1\n\
+         $B mkdir /t /t/d /t/probe\n\
+         $B inotifyd - /t/d:nwyd /t/probe:n & P=$!\n\
+         until [ -e /t/go ]; do $B touch /t/probe/x; $B rm /t/probe/x; $B sleep 0.1; done\n\
          echo ready\n\
          until [ -f /t/stop ]; do $B sleep 0.2; done\n\
          $B kill $P\n",
@@ -1693,24 +1744,36 @@ fn cp_raises_inotify_and_a_mount_point_is_busy() {
         .stdout(Stdio::piped())
         .spawn()
         .expect("run the loader");
-    let mut out = BufReader::new(run.stdout.take().expect("piped"));
-    let mut before = String::new();
-    while !before.ends_with("ready\n") {
-        assert!(out.read_line(&mut before).expect("read") > 0, "{before}");
-    }
-    assert_eq!(before.matches("Resource busy").count(), 2, "{before}");
+    let out = Lines::of(run.stdout.take().expect("piped"));
     let from = from.to_str().expect("utf8");
+    let mut before = String::new();
+    // The watches are there once the probe is told.
+    out.until(&mut before, |s| s.contains("n\t/t/probe\tx\n"));
+    ok(&home, &["cp", from, &format!("{name}:/t/go")]);
+    out.until(&mut before, |s| s.contains("ready\n"));
+    assert_eq!(before.matches("Resource busy").count(), 2, "{before}");
     ok(&home, &["cp", from, &format!("{name}:/t/d/one")]);
     ok(&home, &["cp", from, &format!("{name}:/t/d/one")]);
     fails(&home, &["cp", from, &format!("{name}:/single")], "busy");
-    ok(&home, &["cp", from, &format!("{name}:/t/stop")]);
+    // All is told before the guest is let go.
+    let events = |s: &str| {
+        let mut v: Vec<String> = s
+            .lines()
+            .filter(|l| l.contains("\t/t/d\t"))
+            .map(String::from)
+            .collect();
+        v.dedup();
+        v
+    };
     let mut after = String::new();
-    out.read_to_string(&mut after).expect("read");
+    out.until(&mut after, |s| events(s).len() >= 5);
+    ok(&home, &["cp", from, &format!("{name}:/t/stop")]);
+    while let Some(line) = out.next() {
+        after.push_str(&line);
+    }
     assert!(run.wait().expect("wait").success());
-    let mut lines: Vec<&str> = after.lines().collect();
-    lines.dedup();
     assert_eq!(
-        lines,
+        events(&after),
         [
             "n\t/t/d\tone",
             "w\t/t/d\tone",
@@ -1728,7 +1791,6 @@ fn cp_raises_inotify_and_a_mount_point_is_busy() {
 /// holds the same inotify instance goes on being told.
 #[test]
 fn a_forked_child_takes_over_the_host_changes() {
-    use std::io::{BufRead, BufReader, Read};
     let busybox = fixture("alpine/busybox");
     if !busybox.is_file() {
         return;
@@ -1758,21 +1820,31 @@ fn a_forked_child_takes_over_the_host_changes() {
         .stdout(Stdio::piped())
         .spawn()
         .expect("run the loader");
-    let mut out = BufReader::new(run.stdout.take().expect("piped"));
+    let out = Lines::of(run.stdout.take().expect("piped"));
     let mut before = String::new();
-    while !before.ends_with("parent gone 0\n") {
-        assert!(out.read_line(&mut before).expect("read") > 0, "{before}");
-    }
-    // The child takes over when it finds its parent gone.
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    for name in ["host", "end"] {
-        std::fs::write(data.join(name), "x").expect("write");
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
+    out.until(&mut before, |s| s.ends_with("parent gone 0\n"));
+    // The child takes over when it finds its parent gone, which it tells by telling a change.
     let mut after = String::new();
-    out.read_to_string(&mut after).expect("read");
+    for n in 0..600 {
+        std::fs::write(data.join(format!("probe{n}")), "x").expect("write");
+        if let Ok(line) = out.0.recv_timeout(std::time::Duration::from_millis(100)) {
+            after.push_str(&line);
+            break;
+        }
+    }
+    assert!(after.starts_with("heir probe"), "it never took over");
+    std::fs::write(data.join("host"), "x").expect("write");
+    out.until(&mut after, |s| s.ends_with("heir host\n"));
+    std::fs::write(data.join("end"), "x").expect("write");
+    while let Some(line) = out.next() {
+        after.push_str(&line);
+    }
     assert!(run.wait().expect("wait").success());
-    assert_eq!(after, "heir host\nheir end\n");
+    let told: String = after
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("heir probe"))
+        .collect();
+    assert_eq!(told, "heir host\nheir end\n");
     let _ = std::fs::remove_dir_all(&root);
 }
 
