@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
     MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MemExtendedParameterNumaNode,
-    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_RESERVE,
-    SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery, VirtualUnlock,
+    PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    SEC_COMMIT, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery, VirtualUnlock,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
@@ -384,6 +384,47 @@ pub fn create_reserve(size: u64) -> Result<Section, i64> {
     check(st).map(|()| Section(h))
 }
 
+/// [`create_reserve`] for code: its views may be executable, and `fork` children inherit it.
+pub fn create_code(size: u64) -> Result<Section, i64> {
+    let max = size as i64;
+    let mut h: HANDLE = null_mut();
+    // SAFETY: valid pointers; no backing file. The handle is a new one of this process.
+    let st = unsafe {
+        let st = NtCreateSection(
+            &mut h,
+            SECTION_ALL_ACCESS,
+            std::ptr::null(),
+            &max,
+            PAGE_EXECUTE_READWRITE,
+            SEC_RESERVE,
+            null_mut(),
+        );
+        if st >= 0 {
+            SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        }
+        st
+    };
+    check(st).map(|()| Section(h))
+}
+
+/// Commits `parts`, one after the other, at `off` of a section made by [`create_code`].
+pub fn write_code(sec: &Section, off: u64, parts: [&[u8]; 2]) -> Result<(), i64> {
+    let len = parts.iter().map(|p| p.len() as u64).sum();
+    // The protection of the commit bounds that of every view, and that of this one bounds it.
+    let view = map(sec, off, len, PAGE_EXECUTE_READWRITE, None)?;
+    let done = commit_as(view.user, len, PAGE_EXECUTE_READWRITE);
+    if done.is_ok() {
+        let mut at = view.user;
+        for p in parts {
+            // SAFETY: just committed, inside the view.
+            unsafe { crate::mem::slice_mut(at, p.len()) }.copy_from_slice(p);
+            at += p.len() as u64;
+        }
+    }
+    unmap(view.base);
+    done
+}
+
 /// Creates or opens the reserve-only section called `name` (UTF-16, ending in zero).
 pub fn create_named(size: u64, name: &[u16]) -> Result<Section, i64> {
     // SAFETY: valid pointers; no backing file.
@@ -407,18 +448,15 @@ pub fn create_named(size: u64, name: &[u16]) -> Result<Section, i64> {
 /// Commits [addr, addr+len) inside a view of a reserve-only section. Pages already committed are
 /// left as they are (the contents do not change).
 pub fn commit(addr: u64, len: u64) -> Result<(), i64> {
+    commit_as(addr, len, PAGE_READWRITE)
+}
+
+fn commit_as(addr: u64, len: u64, prot: u32) -> Result<(), i64> {
     let mut base = addr as *mut c_void;
     let mut size = len as usize;
     // SAFETY: the kernel validates the range; it only acts on the given view.
     let st = unsafe {
-        NtAllocateVirtualMemory(
-            CURRENT_PROCESS,
-            &mut base,
-            0,
-            &mut size,
-            MEM_COMMIT,
-            PAGE_READWRITE,
-        )
+        NtAllocateVirtualMemory(CURRENT_PROCESS, &mut base, 0, &mut size, MEM_COMMIT, prot)
     };
     check(st)
 }

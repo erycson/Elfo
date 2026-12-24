@@ -73,6 +73,8 @@ enum Origin {
         at: u64,
         len: u64,
     },
+    /// Stubs of patched code, which the processes of the container share.
+    Stubs,
 }
 
 /// Piece that can be mapped from a file offset.
@@ -131,6 +133,8 @@ impl Origin {
                     visible,
                 }
             })),
+            // They belong to no mapping of the program.
+            Origin::Stubs => Ok(None),
         }
     }
 }
@@ -149,6 +153,17 @@ struct View {
 }
 
 impl View {
+    /// The `len` bytes of the view from `from` on.
+    fn part(&self, from: u64, len: u64) -> View {
+        View {
+            len,
+            visible: (self.visible - from).min(len),
+            off: self.off + from,
+            sec_off: self.sec_off + from,
+            ..self.clone()
+        }
+    }
+
     /// The view still shows the file as it is.
     fn holds(&self) -> bool {
         match &*self.origin {
@@ -159,7 +174,7 @@ impl View {
             }
             Origin::Ram(node) => node.show(self.off, self.len, &self.sec),
             // Private, over a file that stays as it was.
-            Origin::Image { .. } => true,
+            Origin::Image { .. } | Origin::Stubs => true,
         }
     }
 }
@@ -451,7 +466,7 @@ fn undo_view(st: &mut State, s: u64) -> Result<(View, Saved), i64> {
 /// maps a segment over its own mapping of the whole file: only the protection changes, and the view
 /// can stay.
 fn already_there(st: &mut State, a: u64, b: u64, m: &Map) -> bool {
-    let Origin::Image { node, .. } = &*m.origin else {
+    let Origin::Image { node, sec, .. } = &*m.origin else {
         return false;
     };
     let same = st.views.range(..=a).next_back().is_some_and(|(&s, v)| {
@@ -459,6 +474,8 @@ fn already_there(st: &mut State, a: u64, b: u64, m: &Map) -> bool {
             && v.private
             && !m.shared
             && v.off + (a - s) == m.off
+            // Not the patched pages.
+            && Arc::ptr_eq(&v.sec, sec)
             && matches!(&*v.origin, Origin::Image { node: n, .. } if Arc::ptr_eq(n, node))
     });
     if !same || !points_in(st, a, b).is_empty() {
@@ -495,6 +512,7 @@ fn mount_view(st: &mut State, addr: u64, v: View, saved: &Saved) -> Result<(), i
             Origin::Disk { prot, .. } => *prot,
             Origin::Ram(_) => PAGE_READWRITE,
             Origin::Image { .. } => PAGE_EXECUTE_WRITECOPY,
+            Origin::Stubs => PAGE_EXECUTE_READ,
         }
     };
     section::fill(addr, &v.sec, v.sec_off, v.visible, initial)?;
@@ -526,16 +544,8 @@ fn divide_view(st: &mut State, at: u64) -> Result<(), i64> {
     };
     let (v, saved) = undo_view(st, s)?;
     let n = at - s;
-    let mut before = v.clone();
-    before.len = n;
-    before.visible = v.visible.min(n);
-    let mut after = v.clone();
-    after.len = v.len - n;
-    after.visible = v.visible - n;
-    after.off += n;
-    after.sec_off += n;
-    mount_view(st, s, before, &saved)?;
-    mount_view(st, at, after, &saved)
+    mount_view(st, s, v.part(0, n), &saved)?;
+    mount_view(st, at, v.part(n, v.len - n), &saved)
 }
 
 fn divide_vma(st: &mut State, at: u64) {
@@ -694,9 +704,13 @@ fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     divide_vma(st, a);
     divide_vma(st, b);
     // Their private pages go with them: nothing to save.
+    let mut stubs = Vec::new();
     for s in views_em(st, a, b) {
         section::empty(s);
         if let Some(v) = st.views.remove(&s) {
+            if matches!(*v.origin, Origin::Stubs) {
+                stubs.push((s, s + v.len));
+            }
             let gone: Vec<u64> = st.dirty.range(s..s + v.len).copied().collect();
             for p in gone {
                 st.dirty.remove(&p);
@@ -720,6 +734,7 @@ fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
                 .filter(|s| matches!(st.vmas[s].obj, Obj::File(_)))
                 .map(|s| (s, st.vmas[&s].end)),
         );
+        outside.extend(stubs.iter().copied().filter(|&(i, f)| i < y && x < f));
         outside.sort_unstable();
         for (i, f) in less(x, y, &outside) {
             held.append(&mut section::return_private(i, f - i)?);
@@ -1013,6 +1028,81 @@ pub fn reserve_at(addr: u64, len: u64) -> bool {
     !WITH_LOCK.get() && state(|st| is_free(st, addr, len) && allocate_anon(st, addr, len).is_ok())
 }
 
+/// Shows the patched pages at `off` of `sec` in the place of the image's own at `[a, b)`, which
+/// nothing has written to, and the `len` bytes of stubs that follow them at `stubs`. `false`:
+/// that cannot be, and everything is as it was.
+pub fn show_patched(
+    (a, b): (u64, u64),
+    (stubs, len): (u64, u64),
+    sec: &Arc<Section>,
+    off: u64,
+) -> bool {
+    if WITH_LOCK.get() {
+        return false;
+    }
+    state(|st| {
+        let free = st.free.range(..=stubs).next_back().map(|(&x, &y)| (x, y));
+        let view = st.views.range(..=a).next_back().map(|(&s, v)| (s, v));
+        let Some(s) = view
+            .filter(|(s, v)| {
+                s + v.len >= b && v.private && matches!(*v.origin, Origin::Image { .. })
+            })
+            .map(|(s, _)| s)
+        else {
+            return false;
+        };
+        if !free
+            .is_some_and(|(x, y)| stubs + len <= y && section::in_use(stubs, len, x, y).is_none())
+        {
+            return false;
+        }
+        let of_stubs = View {
+            len,
+            visible: len,
+            origin: Arc::new(Origin::Stubs),
+            off: 0,
+            sec: Arc::clone(sec),
+            sec_off: off + (b - a),
+            private: false,
+        };
+        if mount_view(st, stubs, of_stubs, &Saved::new()).is_err() {
+            return false;
+        }
+        occupy(st, stubs, stubs + len);
+        let whole = st.views[&s].clone();
+        let shown = undo_view(st, s).and_then(|(v, saved)| {
+            // In one go: each piece that is mapped and cut again costs as much as this.
+            for (from, to) in [(s, a), (a, b), (b, s + v.len)] {
+                if from == to {
+                    continue;
+                }
+                let mut piece = v.part(from - s, to - from);
+                if from == a {
+                    (piece.sec, piece.sec_off) = (Arc::clone(sec), off);
+                    piece.visible = piece.len;
+                }
+                mount_view(st, from, piece, &saved)?;
+            }
+            Ok(())
+        });
+        if shown.is_ok() {
+            return true;
+        }
+        for x in views_em(st, s, s + whole.len) {
+            section::empty(x);
+            st.views.remove(&x);
+        }
+        section::empty(stubs);
+        st.views.remove(&stubs);
+        release_range(st, stubs, stubs + len);
+        if mount_view(st, s, whole, &Saved::new()).is_err() {
+            eprintln!("[loader] the code at 0x{a:x} could not be mapped again");
+            std::process::abort();
+        }
+        false
+    })
+}
+
 /// RW commit of `addr..addr+len`, which must be inside private reservations.
 pub fn commit_rw(addr: u64, len: u64) -> Result<(), String> {
     // The range may join more than one reservation, and VirtualAlloc does not cross the seam.
@@ -1115,6 +1205,10 @@ fn patch_views(a: u64, b: u64) -> Result<(), i64> {
         };
         let code = source.as_ref().and_then(code_of);
         let functions = || source.as_ref().and_then(functions_of);
+        if let Some(sites) = rewrite::show(at, n, offset, code.as_deref(), origin) {
+            veh::add_sites(sites);
+            continue;
+        }
         // Cut off while still clean, so that a later mapping over what follows the code (the
         // loader's `bss`) does not copy every patched page out and back.
         state(|st| {
@@ -1648,6 +1742,7 @@ fn materialize(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     let source = match &*m.origin {
         Origin::Disk { f, .. } => Source::Disk(f.try_clone().map_err(|_| -ENOMEM)?),
         Origin::Ram(node) | Origin::Image { node, .. } => Source::Ram(Arc::clone(node)),
+        Origin::Stubs => return Ok(()),
     };
     remove(st, a, b)?;
     allocate_anon(st, a, b - a)?;
@@ -1831,7 +1926,7 @@ pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
             Origin::Disk { f, prot, .. } if *prot == PAGE_READWRITE => {
                 files::punch_mapped(f, off, n)
             }
-            Origin::Disk { .. } | Origin::Image { .. } => Err(-EOPNOTSUPP),
+            Origin::Disk { .. } | Origin::Image { .. } | Origin::Stubs => Err(-EOPNOTSUPP),
         };
         if let Err(e) = r {
             return e;

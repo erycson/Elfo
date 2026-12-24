@@ -679,3 +679,27 @@ fn an_image_with_no_name_is_kept_as_docker_keeps_it() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&ctx);
 }
+
+/// The pages the loader patched are shared by the processes that map the same code, and still each
+/// process's own to change, unmap and fork.
+#[test]
+fn mapped_code_is_shared_and_private() {
+    let (home, ctx) = (folder("home-code"), folder("ctx-code"));
+    std::fs::copy(fixture("musl/codepages"), ctx.join("codepages")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY codepages /codepages\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "code:1", ctx.to_str().expect("utf8")],
+    );
+    for limit in [&[][..], &["-m", "512m"]] {
+        let args = [&["run", "--rm"], limit, &["code:1", "/codepages"]].concat();
+        assert_eq!(ok(&home, &args), "ok\n", "{limit:?}");
+    }
+    for dir in [home, ctx] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

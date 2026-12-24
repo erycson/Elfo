@@ -13,6 +13,9 @@ All notable changes to this project are written here. The format follows
   that waits for the OOM killer now wakes it and is woken by it, large ranges that were never
   committed are not waited for, the killer no longer walks address spaces while the container
   cannot reach its limit, and forked processes no longer write a file to be found.
+- Starting a program that maps a large library costs less: the pages the loader patches are built
+  once per container and mapped by every process, instead of being copied and patched again by
+  each. 500 runs of `/bin/true` in a Debian image went from 5.9 s to 4.5 s.
 
 ### Fixed
 

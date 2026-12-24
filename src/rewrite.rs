@@ -23,6 +23,7 @@
 use crate::elf::{Elf, Functions, PF_X};
 use crate::fsemu::{self, TEB_FS_OFF};
 use crate::scans::{self, Found};
+use crate::section;
 use crate::signals::delivery;
 use crate::{elf_image, mem, mm, process, trace};
 use iced_x86::{
@@ -36,10 +37,11 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
 
-mod built;
+pub mod built;
 
 const INT3: u8 = 0xCC;
 const NOP: u8 = 0x90;
+const PAGE: u64 = 0x1000;
 const GRAN: u64 = 0x10000;
 /// Size reserved per stub (the body plus the jmp back fits with room to spare).
 const STUB_MAX: usize = 256;
@@ -152,9 +154,62 @@ impl Patched {
                 .copy_from_slice(&self.bytes[from..from + n]);
             from += n;
         }
-        let shift = addr.wrapping_sub(self.addr);
-        Some(self.sites.iter().map(|i| moved(*i, shift)).collect())
+        Some(self.sites_at(addr))
     }
+
+    fn sites_at(&self, addr: u64) -> Vec<Instruction> {
+        let shift = addr.wrapping_sub(self.addr);
+        self.sites.iter().map(|i| moved(*i, shift)).collect()
+    }
+
+    /// Maps the pages another process patched, if there are any, with their stubs.
+    fn show(&self, addr: u64, (name, code_len): Key) -> Option<Vec<Instruction>> {
+        let at = built::pages_at(name, code_len, self.delta)?;
+        let pool = addr.wrapping_add(self.delta);
+        let len = self.stubs.len() as u64;
+        let pages = pages_of(addr, code_len);
+        mm::show_patched(pages, (pool, len), built::code()?, at).then(|| {
+            if let Ok(mut b) = BLOCKS.write() {
+                b.push((pool, pool + len));
+            }
+            self.sites_at(addr)
+        })
+    }
+
+    /// Keeps the pages of the code at `addr`, where this was just applied, for other processes.
+    fn share(&self, addr: u64, (name, code_len): Key) {
+        let (lo, hi) = pages_of(addr, code_len);
+        let size = hi - lo + self.stubs.len() as u64;
+        if let Some(sec) = built::code()
+            && self.many_pages()
+            && let Some(at) = built::claim_pages(name, code_len, self.delta, size)
+        {
+            // SAFETY: the pages of the view with the code, readable.
+            let patched = unsafe { mem::slice(lo, (hi - lo) as usize) };
+            if section::write_code(sec, at, [patched, &self.stubs]).is_ok() {
+                built::pages_written(name, code_len, self.delta, at);
+            }
+        }
+    }
+
+    /// Would patching the code in place copy enough pages to be worth a view of patched ones?
+    fn many_pages(&self) -> bool {
+        const MANY: usize = 16;
+        let mut last = u32::MAX;
+        let mut pages = self.writes.iter().filter(|(at, _)| {
+            let page = at / PAGE as u32;
+            std::mem::replace(&mut last, page) != page
+        });
+        pages.nth(MANY - 1).is_some()
+    }
+}
+
+/// The whole pages with the `len` bytes at `addr`.
+fn pages_of(addr: u64, len: usize) -> (u64, u64) {
+    (
+        addr & !(PAGE - 1),
+        (addr + len as u64).next_multiple_of(PAGE),
+    )
 }
 
 /// The instruction as decoded `shift` bytes further on.
@@ -796,36 +851,81 @@ pub fn rewrite_code(
     };
     let Some(code) = code else {
         let starts = || starts_in(offset, offset + len);
-        return rewrite_from(addr, len as usize, origin, offset, &starts);
+        return rewrite_from(addr, len as usize, origin, offset, &starts, false);
     };
     let (mut sites, mut read) = (Vec::new(), false);
-    for &(from, to) in code {
-        let (from, to) = (from.max(offset), to.min(offset + len));
-        if from >= to {
-            continue;
-        }
+    let alone = parts(code, offset, len).count() == 1;
+    for (from, to) in parts(code, offset, len) {
         let skip = from - offset;
         let origin = origin.map(|[at, size]| [at + skip, size]);
         let starts = || starts_in(from, to);
-        let (found, all) = rewrite_from(addr + skip, (to - from) as usize, origin, from, &starts);
+        let (found, all) = rewrite_from(
+            addr + skip,
+            (to - from) as usize,
+            origin,
+            from,
+            &starts,
+            alone,
+        );
         sites.extend(found);
         read |= all;
     }
     (sites, read)
 }
 
+/// The parts of `code` in the `len` bytes of the file from `offset` on.
+fn parts(code: &[(u64, u64)], offset: u64, len: u64) -> impl Iterator<Item = (u64, u64)> {
+    code.iter()
+        .map(move |&(from, to)| (from.max(offset), to.min(offset + len)))
+        .filter(|(from, to)| from < to)
+}
+
+/// Does what [`rewrite_code`] would to a clean view of the image, by mapping the pages that
+/// another process of the container patched. `None`: nothing was done.
+pub fn show(
+    addr: u64,
+    len: u64,
+    offset: u64,
+    code: Option<&[(u64, u64)]>,
+    origin: Option<Origin>,
+) -> Option<Vec<Instruction>> {
+    let mut parts = parts(code?, offset, len);
+    let (from, to) = parts.next().filter(|_| parts.next().is_none())?;
+    let ([at, size], skip) = (origin?, from - offset);
+    let key = ([at + skip, size], (to - from) as usize);
+    known(key, env::var_os(VAR_WITHOUT_TRAMP).is_none())?.show(addr + skip, key)
+}
+
+/// What was already built for that code, in this process or in another of the container.
+fn known(key: Key, trampolines: bool) -> Option<Arc<Patched>> {
+    let own = BUILT
+        .lock()
+        .expect("patch cache")
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, p)| p.clone());
+    // A statement of its own: the lock above must be gone before `keep` takes it.
+    own.or_else(|| {
+        let shared = Arc::new(built::get(key.0, key.1).filter(|_| trampolines)?);
+        keep(key, shared.clone());
+        Some(shared)
+    })
+}
+
 /// Rewrites `addr..addr+len` (RW memory already filled) and returns the int3 points.
 pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
-    rewrite_from(addr, len, None, 0, &Vec::new).0
+    rewrite_from(addr, len, None, 0, &Vec::new, false).0
 }
 
 /// [`rewrite_range`] of memory that shows `origin`. Also says whether the whole range was read.
+/// `alone`: no other code of the mapping is patched.
 fn rewrite_from(
     addr: u64,
     len: usize,
     origin: Option<Origin>,
     offset: u64,
     starts: Starts,
+    alone: bool,
 ) -> (Vec<Instruction>, bool) {
     // SAFETY: the caller guarantees the range is readable and writable guest memory.
     // Borrowed only while scanning: what follows writes over it.
@@ -834,19 +934,12 @@ fn rewrite_from(
     let mut read = origin.is_none();
     let key = (name, len);
     let trampolines = env::var_os(VAR_WITHOUT_TRAMP).is_none();
-    let known = BUILT
-        .lock()
-        .expect("patch cache")
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, p)| p.clone());
-    // A statement of its own: the lock above must be gone before `keep` takes it.
-    let known = known.or_else(|| {
-        let shared = Arc::new(built::get(name, len).filter(|_| trampolines)?);
-        keep(key, shared.clone());
-        Some(shared)
-    });
-    if let Some(sites) = known.and_then(|p| p.apply(addr)) {
+    if let Some(p) = known(key, trampolines)
+        && let Some(sites) = p.apply(addr)
+    {
+        if alone && origin.is_some() {
+            p.share(addr, key);
+        }
         return (sites, read);
     }
     let (scan, all) = scan_at(code, addr, origin, offset, starts);

@@ -6,7 +6,9 @@
 
 use super::Patched;
 use crate::ram::common::{self, Vector};
+use crate::section::{self, Section};
 use iced_x86::Instruction;
+use std::sync::{Arc, OnceLock};
 
 /// Most bytes of common memory spent; beyond that, further code is patched by who runs it.
 const MOST: usize = 16 << 20;
@@ -17,12 +19,20 @@ struct Entry {
     name: [u64; 2],
     len: u64,
     block: u64,
+    /// Where the patched pages are in [`code`]: 0 is nowhere, [`WRITING`] not yet, and the rest is
+    /// the offset plus [`AT`].
+    pages: u64,
 }
+
+const WRITING: u64 = 1;
+const AT: u64 = 2;
 
 #[repr(C)]
 struct List {
     entries: Vector,
     used: u64,
+    /// Bytes of [`code`] given out.
+    pages: u64,
 }
 
 /// Starts each block; the sites, the writes, the written bytes and the stubs follow it.
@@ -133,9 +143,72 @@ pub(super) fn put(name: [u64; 2], len: usize, p: &Patched) {
         name,
         len: len as u64,
         block,
+        pages: 0,
     };
     match list.entries.push(entry) {
         Some(()) => list.used += spent as u64,
         None => common::release(block, size),
+    }
+}
+
+/// Patched pages and stubs, mapped by every process that runs that code instead of copying each
+/// page to patch it. The memory is only spent on code that a second process maps.
+static CODE: OnceLock<Option<Arc<Section>>> = OnceLock::new();
+/// Address space of [`CODE`], and the most one piece of code may take of it.
+const CODE_SIZE: u64 = 64 << 20;
+const LARGEST: u64 = 16 << 20;
+
+/// Before the first `fork`, for all the processes to have the same section and the same list of
+/// what is in it.
+pub fn start() {
+    {
+        let _t = common::lock();
+        list();
+    }
+    CODE.get_or_init(|| section::create_code(CODE_SIZE).ok().map(Arc::new));
+}
+
+pub(super) fn code() -> Option<&'static Arc<Section>> {
+    CODE.get()?.as_ref()
+}
+
+/// The entry of that code, if it was built with the stubs at `delta`. With the lock held.
+fn entry(name: [u64; 2], len: usize, delta: u64) -> Option<&'static mut Entry> {
+    // SAFETY: vector of Entry, only touched with the lock held; the head was written before the
+    // entry was listed. Another process may have patched the code first, its stubs elsewhere.
+    unsafe {
+        list()
+            .entries
+            .slice::<Entry>()
+            .iter_mut()
+            .find(|e| e.name == name && e.len == len as u64)
+            .filter(|e| (*(e.block as *const Head)).delta == delta)
+    }
+}
+
+/// Where the patched pages of that code are in [`code`], with the stubs after them.
+pub(super) fn pages_at(name: [u64; 2], len: usize, delta: u64) -> Option<u64> {
+    let _t = common::lock();
+    entry(name, len, delta)?.pages.checked_sub(AT)
+}
+
+/// `size` bytes of [`code`] for the caller to write those pages to, unless someone already did or
+/// is doing it. They count once [`pages_written`] says so.
+pub(super) fn claim_pages(name: [u64; 2], len: usize, delta: u64, size: u64) -> Option<u64> {
+    let _t = common::lock();
+    let at = list().pages;
+    let e = entry(name, len, delta).filter(|e| e.pages == 0)?;
+    if size > LARGEST || at + size > CODE_SIZE {
+        return None;
+    }
+    e.pages = WRITING;
+    list().pages += size;
+    Some(at)
+}
+
+pub(super) fn pages_written(name: [u64; 2], len: usize, delta: u64, at: u64) {
+    let _t = common::lock();
+    if let Some(e) = entry(name, len, delta) {
+        e.pages = at + AT;
     }
 }
