@@ -250,3 +250,74 @@ fn stop_is_not_undone_by_the_restart_policy() {
     }
     clear(&[&home, &ctx]);
 }
+
+/// `State.Health` of the container, once `done` says it is what was waited for.
+fn health_until(home: &Path, name: &str, done: impl Fn(&serde_json::Value) -> bool) -> String {
+    let t = Instant::now();
+    loop {
+        let o = elfo(
+            home,
+            &["inspect", "--format", "{{json .State.Health}}", name],
+        );
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        if serde_json::from_str(&text).is_ok_and(|v| done(&v)) {
+            return text;
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "{}", describe(&o));
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[test]
+fn inspect_keeps_the_last_probes_with_output_and_exit_code() {
+    let (home, ctx) = (folder("home-health8"), folder("ctx-health8"));
+    if !image(
+        &home,
+        &ctx,
+        "HEALTHCHECK --interval=300ms --retries=1 CMD [\"/bin/busybox\", \"sh\", \"-c\", \"echo out; echo err >&2; exit 3\"]\n",
+    ) {
+        return;
+    }
+    let o = elfo(
+        &home,
+        &["run", "-d", "--name", "probed", "bb", "sleep", "60"],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let text = health_until(&home, "probed", |v| v["FailingStreak"].as_u64() >= Some(7));
+    let health: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let log = health["Log"].as_array().expect("Log");
+    assert_eq!(health["Status"], "unhealthy", "{text}");
+    assert_eq!(log.len(), 5, "{text}");
+    for probe in log {
+        assert_eq!(probe["ExitCode"], 3, "{text}");
+        assert_eq!(probe["Output"], "out\nerr\n", "{text}");
+        let (start, end) = (probe["Start"].as_str(), probe["End"].as_str());
+        assert!(start.is_some() && start <= end, "{text}");
+    }
+    elfo(&home, &["rm", "-f", "probed"]);
+    clear(&[&home, &ctx]);
+}
+
+#[test]
+fn a_probe_over_its_timeout_is_logged_as_such() {
+    let (home, ctx) = (folder("home-health9"), folder("ctx-health9"));
+    if !image(
+        &home,
+        &ctx,
+        "HEALTHCHECK --interval=300ms --timeout=1s --retries=1 CMD [\"/bin/busybox\", \"sleep\", \"30\"]\n",
+    ) {
+        return;
+    }
+    let o = elfo(&home, &["run", "-d", "--name", "slow", "bb", "sleep", "60"]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let text = health_until(&home, "slow", |v| v["Status"] == "unhealthy");
+    let health: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let probe = &health["Log"][0];
+    assert_eq!(probe["ExitCode"], -1, "{text}");
+    assert_eq!(
+        probe["Output"], "Health check exceeded timeout (1s)",
+        "{text}"
+    );
+    elfo(&home, &["rm", "-f", "slow"]);
+    clear(&[&home, &ctx]);
+}

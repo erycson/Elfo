@@ -1332,6 +1332,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         state["Health"] = json!({
             "Status": h,
             "FailingStreak": reg.get("failing_streak").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+            "Log": reg.get("health_log").and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok()).unwrap_or_else(|| json!([])),
         });
     }
     let image = st

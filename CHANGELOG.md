@@ -49,6 +49,8 @@ All notable changes to this project are written here. The format follows
 - A `connect` or a datagram to `0.0.0.0`, `::` or `::ffff:0.0.0.0` reaches the loopback, as on
   Linux, instead of failing with "cannot assign requested address". Health checks that dial the
   address their server listens on, as Mailpit's does, no longer report `unhealthy`.
+- `inspect` shows the last 5 health checks, with their output and exit code, in
+  `State.Health.Log`.
 - A file or folder another process or container has just created is no longer refused with
   "Permission denied" when the machine is busy, or when the two containers share a volume.
 - `mknod`, `mkfifo`, `bind` of a UNIX socket and `symlink` by a user other than root give the new

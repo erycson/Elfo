@@ -19,7 +19,9 @@ Um health check vem de um `HEALTHCHECK` do Dockerfile, de um `healthcheck` do Co
 
 Formas de `test`: `NONE`, `CMD` e `CMD-SHELL` (executado como `/bin/sh -c`). As durações aceitam `30s`, `1m30s`, `500ms`, `1.5h` ou um número puro, que significa segundos. `start_interval` (`--health-start-interval`) é o intervalo entre verificações durante o período inicial.
 
-Cada verificação roda em um fork oculto do contêiner, com a saída enviada para `/dev/null`. O código de saída é reportado. Um timeout encerra a verificação, e um timeout ou um fork com falha conta como código -1.
+Cada verificação roda em um fork oculto do contêiner, e a saída padrão e a de erro são guardadas juntas. Um timeout encerra a verificação, e um timeout ou um fork com falha conta como código -1.
+
+`inspect` (CLI e Engine API) mostra as últimas 5 verificações em `State.Health.Log`, como o Docker: `Start`, `End`, `ExitCode` e `Output` (os primeiros 4096 bytes).
 
 Os status são `starting`, `healthy` e `unhealthy`. As falhas contam após o período inicial (`start_period`), ou depois que o contêiner já esteve saudável. `retries` falhas consecutivas tornam o contêiner `unhealthy`.
 

@@ -19,7 +19,9 @@ Una comprobación de salud proviene de un `HEALTHCHECK` de Dockerfile, de un `he
 
 Formas de `test`: `NONE`, `CMD` y `CMD-SHELL` (se ejecuta como `/bin/sh -c`). Las duraciones aceptan `30s`, `1m30s`, `500ms`, `1.5h` o un número sin unidad que significa segundos. `start_interval` (`--health-start-interval`) es el intervalo entre comprobaciones durante el período de inicio.
 
-Cada comprobación se ejecuta en un fork oculto del contenedor, con su salida enviada a `/dev/null`. Se informa el código de salida. Un tiempo de espera agotado termina la comprobación, y un tiempo agotado o un fork fallido cuenta como código -1.
+Cada comprobación se ejecuta en un fork oculto del contenedor, y su salida estándar y de error se guardan juntas. Un tiempo de espera agotado termina la comprobación, y un tiempo agotado o un fork fallido cuenta como código -1.
+
+`inspect` (CLI y Engine API) muestra las últimas 5 comprobaciones en `State.Health.Log`, como Docker: `Start`, `End`, `ExitCode` y `Output` (los primeros 4096 bytes).
 
 Los estados son `starting`, `healthy` y `unhealthy`. Los fallos cuentan después del período de inicio, o una vez que el contenedor ha estado sano. `retries` fallos consecutivos hacen que el contenedor pase a `unhealthy`.
 

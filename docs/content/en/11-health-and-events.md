@@ -19,7 +19,9 @@ A health check comes from a Dockerfile `HEALTHCHECK`, a Compose `healthcheck` or
 
 `test` forms: `NONE`, `CMD` and `CMD-SHELL` (run as `/bin/sh -c`). Durations accept `30s`, `1m30s`, `500ms`, `1.5h`, or a bare number meaning seconds. `start_interval` (`--health-start-interval`) is the interval between checks during the start period.
 
-Each check runs in a hidden fork of the container, with its output sent to `/dev/null`. The exit code is reported. A timeout terminates the check, and a timeout or a failed fork counts as code -1.
+Each check runs in a hidden fork of the container, and its standard output and error are kept together. A timeout terminates the check, and a timeout or a failed fork counts as code -1.
+
+`inspect` (CLI and Engine API) shows the last 5 checks in `State.Health.Log`, as Docker does: `Start`, `End`, `ExitCode` and `Output` (the first 4096 bytes).
 
 Statuses are `starting`, `healthy` and `unhealthy`. Failures count after the start period, or once the container has been healthy. `retries` consecutive failures make the container `unhealthy`.
 

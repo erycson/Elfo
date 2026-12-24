@@ -19,7 +19,9 @@ section: 指南
 
 `test` 的形式：`NONE`、`CMD` 和 `CMD-SHELL`（以 `/bin/sh -c` 运行）。时长接受 `30s`、`1m30s`、`500ms`、`1.5h`，或者表示秒的纯数字。`start_interval`（`--health-start-interval`）是启动期内两次检查之间的间隔。
 
-每次检查都在容器的一个隐藏 fork 中运行，其输出被发送到 `/dev/null`。退出码会被报告。超时会终止该检查，超时或 fork 失败都计为代码 -1。
+每次检查都在容器的一个隐藏 fork 中运行，其标准输出和标准错误会一起保存。超时会终止该检查，超时或 fork 失败都计为代码 -1。
+
+`inspect`（CLI 和 Engine API）像 Docker 一样在 `State.Health.Log` 中显示最近 5 次检查：`Start`、`End`、`ExitCode` 和 `Output`（前 4096 字节）。
 
 状态有 `starting`、`healthy` 和 `unhealthy`。失败在启动期之后，或在容器曾经健康之后才开始计数。连续 `retries` 次失败会使容器变为 `unhealthy`。
 

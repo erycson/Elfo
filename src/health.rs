@@ -2,7 +2,7 @@
 //!
 //! The test runs inside the container (like `docker exec`): a hidden process is born by fork
 //! from the container, sees the same RAM, ports and volumes, runs the command and
-//! hands over the exit code. Consecutive failures, after the start period, take the
+//! hands over the exit code and output. Consecutive failures, after the start period, take the
 //! container down with SIGKILL (137). The `restart` policy (`supervise`) does the restarting.
 
 use crate::process;
@@ -320,13 +320,42 @@ fn control() {
     }
 }
 
+/// Probes kept in `State.Health.Log`, and bytes kept of the output of each, as Docker does.
+const LOG_ENTRIES: usize = 5;
+const LOG_OUTPUT: usize = 4096;
+
+/// What one probe did.
+struct Probe {
+    /// Exit 0 within the time limit.
+    ok: bool,
+    /// -1 for a timeout or a failed fork.
+    code: i32,
+    /// Standard output and error together.
+    output: String,
+}
+
+/// The first bytes of the output, marked with `...` when there was more.
+fn clipped(bytes: &[u8]) -> String {
+    let kept = &bytes[..bytes.len().min(LOG_OUTPUT)];
+    let mark = if bytes.len() > LOG_OUTPUT { "..." } else { "" };
+    format!("{}{mark}", String::from_utf8_lossy(kept))
+}
+
+fn now_text() -> String {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    crate::engine::rfc3339_nanos(u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+}
+
 fn monitor(s: &Health, envp: &[String], kill: bool) {
     let begin = Instant::now();
     let mut failures = 0u32;
     let mut healthy = false;
+    let mut log = Vec::new();
     {
         let _p = crate::threads::port_host();
-        crate::status::write_health("starting", 0, 0);
+        crate::status::write_health("starting", 0, 0, "[]");
     }
     loop {
         let starting = !healthy && begin.elapsed() < s.start;
@@ -335,7 +364,11 @@ fn monitor(s: &Health, envp: &[String], kill: bool) {
         } else {
             s.interval
         });
-        let (ok, code) = run_check(s, envp);
+        let started = {
+            let _p = crate::threads::port_host();
+            now_text()
+        };
+        let Probe { ok, code, output } = run_check(s, envp);
         if ok {
             failures = 0;
             healthy = true;
@@ -351,7 +384,17 @@ fn monitor(s: &Health, envp: &[String], kill: bool) {
         };
         {
             let _p = crate::threads::port_host();
-            crate::status::write_health(status, failures, code);
+            log.push(serde_json::json!({
+                "Start": started,
+                "End": now_text(),
+                "ExitCode": code,
+                "Output": output,
+            }));
+            if log.len() > LOG_ENTRIES {
+                log.remove(0);
+            }
+            let text = serde_json::to_string(&log).unwrap_or_default();
+            crate::status::write_health(status, failures, code, &text);
         }
         // Docker only marks it; with a restart policy the container is killed so it comes back.
         if status == "unhealthy" && kill {
@@ -370,42 +413,77 @@ fn monitor(s: &Health, envp: &[String], kill: bool) {
     }
 }
 
-/// Runs the test in a process of the container. Success is exit 0 within the time limit.
-/// The code is -1 for a timeout or a failed fork.
-fn run_check(s: &Health, envp: &[String]) -> (bool, i32) {
+/// Runs the test in a process of the container, its output going to a file.
+fn run_check(s: &Health, envp: &[String]) -> Probe {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
     };
+    let failed = |output: &str| Probe {
+        ok: false,
+        code: -1,
+        output: output.to_string(),
+    };
+    let gate = crate::threads::port_host();
+    let id = crate::status::current_id().unwrap_or_else(std::process::id);
+    let path = crate::status::ctl_dir().join(format!("elfo-probe-{id}"));
+    let _ = std::fs::remove_file(&path);
+    // Appended to: the test and the processes it starts share it.
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()
+        .map(|f| crate::files::adopt(f, true));
+    drop(gate);
     let mut h = std::ptr::null_mut();
-    match process::clone_hidden(&mut h) {
-        0 => child(&s.test, envp),
-        r if r < 0 => (false, -1),
-        _ => {
-            let ms = u32::try_from(s.time.as_millis()).unwrap_or(u32::MAX - 1);
-            // SAFETY: handle of the child returned by the fork, only used by this thread.
-            unsafe {
-                let done = WaitForSingleObject(h, ms) == WAIT_OBJECT_0;
-                let mut code = 1;
-                if done {
-                    GetExitCodeProcess(h, &mut code);
-                } else {
-                    TerminateProcess(h, 1);
-                    WaitForSingleObject(h, 5000);
-                }
-                CloseHandle(h);
-                let guest = process::guest_exit_code(code);
-                (
-                    done && process::exited_ok(code),
-                    if done { guest } else { -1 },
-                )
-            }
+    let forked = process::clone_hidden(&mut h);
+    if forked == 0 {
+        child(&s.test, envp, out);
+    }
+    let gate = crate::threads::port_host();
+    if let Some(fd) = out {
+        crate::files::close(fd as u64);
+    }
+    if forked < 0 {
+        return failed("could not start the health check process");
+    }
+    drop(gate);
+    let ms = u32::try_from(s.time.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: handle of the child returned by the fork, only used by this thread.
+    let (done, code) = unsafe {
+        let done = WaitForSingleObject(h, ms) == WAIT_OBJECT_0;
+        let mut code = 1;
+        if done {
+            GetExitCodeProcess(h, &mut code);
+        } else {
+            TerminateProcess(h, 1);
+            WaitForSingleObject(h, 5000);
         }
+        CloseHandle(h);
+        (done, code)
+    };
+    let _p = crate::threads::port_host();
+    let mut bytes = Vec::new();
+    if let Ok(f) = std::fs::File::open(&path) {
+        use std::io::Read;
+        // One byte more than is kept tells that there was more.
+        let _ = f.take(LOG_OUTPUT as u64 + 1).read_to_end(&mut bytes);
+    }
+    let _ = std::fs::remove_file(&path);
+    if !done {
+        let limit = s.time.as_secs_f64();
+        return failed(&format!("Health check exceeded timeout ({limit}s)"));
+    }
+    Probe {
+        ok: process::exited_ok(code),
+        code: process::guest_exit_code(code),
+        output: clipped(&bytes),
     }
 }
 
-/// In the forked child: silence the output (as `docker exec` does not show it) and become the test.
-fn child(test: &[String], envp: &[String]) -> ! {
+/// In the forked child: the output goes to the monitor's file, then it becomes the test.
+fn child(test: &[String], envp: &[String], out: Option<i64>) -> ! {
     crate::threads::register_main();
     if let Ok(null) = u64::try_from(crate::files::open_at(
         crate::files::ops::AT_FDCWD,
@@ -413,8 +491,9 @@ fn child(test: &[String], envp: &[String]) -> ! {
         2,
         0,
     )) {
-        for fd in 0..3 {
-            crate::files::dup2(null, fd);
+        let out = out.and_then(|fd| u64::try_from(fd).ok()).unwrap_or(null);
+        for (fd, from) in [(0, null), (1, out), (2, out)] {
+            crate::files::dup2(from, fd);
         }
     }
     let program = test
@@ -428,7 +507,12 @@ fn child(test: &[String], envp: &[String]) -> ! {
         });
     match program {
         Ok(p) => crate::loader::replace(p),
-        Err(_) => process::exit(127),
+        Err(_) => {
+            let name = test.first().map_or("", String::as_str);
+            let text = format!("exec: \"{name}\": executable file not found or not runnable\n");
+            crate::files::write(2, text.as_bytes());
+            process::exit(127)
+        }
     }
 }
 

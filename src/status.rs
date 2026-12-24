@@ -601,7 +601,7 @@ pub fn stop_id(id: u32) -> i32 {
 }
 
 /// Written by the container: health state, and read back by `ps` and `inspect`.
-pub fn write_health(status: &str, streak: u32, last_exit: i32) {
+pub fn write_health(status: &str, streak: u32, last_exit: i32, log: &str) {
     let Some(id) = current_id() else {
         return;
     };
@@ -615,6 +615,8 @@ pub fn write_health(status: &str, streak: u32, last_exit: i32) {
     f.insert("health".into(), status.to_string());
     f.insert("failing_streak".into(), streak.to_string());
     f.insert("last_exit".into(), last_exit.to_string());
+    // The last probes, as the JSON list of `State.Health.Log` (one line).
+    f.insert("health_log".into(), log.to_string());
     write_fields(&path, &f);
 }
 
