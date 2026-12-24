@@ -321,3 +321,33 @@ fn a_probe_over_its_timeout_is_logged_as_such() {
     elfo(&home, &["rm", "-f", "slow"]);
     clear(&[&home, &ctx]);
 }
+
+/// Go reserves hundreds of MiB it does not use: under `--memory` none of it is charged.
+#[test]
+fn reservations_do_not_count_against_the_memory_limit() {
+    let (home, ctx) = (folder("home-health10"), folder("ctx-health10"));
+    std::fs::copy(fixture("musl/loopany"), ctx.join("loopany")).expect("copy");
+    if !image(&home, &ctx, "COPY loopany /loopany\n") {
+        return;
+    }
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--rm",
+            "-m",
+            "128m",
+            "--entrypoint",
+            "/loopany",
+            "bb",
+            "reserve",
+        ],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "reserved 3\n",
+        "{}",
+        describe(&o)
+    );
+    clear(&[&home, &ctx]);
+}

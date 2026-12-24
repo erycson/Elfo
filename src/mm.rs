@@ -1693,7 +1693,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     }
     // Linux charges nothing for what cannot be accessed, and programs reserve far more than the
     // machine has that way (CUDA: 68 GiB). The commit comes with the `mprotect` that opens it.
-    if copy.is_none() && prot == 0 && len >= RESERVE_ONLY {
+    if copy.is_none() && prot == 0 && len >= reserve_only() {
         state(|st| {
             st.reserved = true;
             register(st, target, len, prot, "[anon]", Obj::Anon(None));
@@ -2181,8 +2181,19 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     .map_or_else(|e| e, |()| 0)
 }
 
-/// `PROT_NONE` anonymous mappings from this size are not committed.
+/// `PROT_NONE` anonymous mappings from this size are not committed: `RESERVE_ONLY`, or less under
+/// `--memory`, where Windows caps what each process commits and Go alone reserves hundreds of
+/// MiB in pieces smaller than 1 GiB.
+fn reserve_only() -> u64 {
+    if crate::limits::num("memory").is_some_and(|m| m > 0) {
+        RESERVE_ONLY_LIMITED
+    } else {
+        RESERVE_ONLY
+    }
+}
+
 const RESERVE_ONLY: u64 = 1 << 30;
+const RESERVE_ONLY_LIMITED: u64 = 16 << 20;
 
 /// Commits, inaccessible, what is only reserved in [addr, addr+len).
 fn commit_reserved(addr: u64, len: u64) -> Result<(), i64> {

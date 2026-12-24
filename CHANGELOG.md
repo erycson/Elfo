@@ -49,6 +49,8 @@ All notable changes to this project are written here. The format follows
 - A `connect` or a datagram to `0.0.0.0`, `::` or `::ffff:0.0.0.0` reaches the loopback, as on
   Linux, instead of failing with "cannot assign requested address". Health checks that dial the
   address their server listens on, as Mailpit's does, no longer report `unhealthy`.
+- With `--memory`, address space reserved with no access is no longer charged from 16 MiB on (it
+  was from 1 GiB): Go programs under `-m 128m` no longer die now and then with "out of memory".
 - `inspect` shows the last 5 health checks, with their output and exit code, in
   `State.Health.Log`.
 - A file or folder another process or container has just created is no longer refused with
