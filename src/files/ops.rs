@@ -201,18 +201,18 @@ fn resolved(dirfd: u64, path: &str, follow: bool, everything: bool) -> Result<St
             &mut followed,
         )
     })?;
-    if directories.iter().any(|d| not_a_directory(d)) {
-        return Err(-ENOTDIR);
+    for d in &directories {
+        match stat_guest(d) {
+            Ok(s) if !matches!(s.mode & S_IFMT, S_IFDIR | S_IFLNK) => return Err(-ENOTDIR),
+            // "missing/.." is no more there than "missing".
+            Err(e) if e == -ENOENT || e == -ENOTDIR => return Err(e),
+            _ => {}
+        }
     }
     for link in &followed {
         crate::cred::follow(link)?;
     }
     Ok(name)
-}
-
-/// Whether `guest` is there and is neither a directory nor a link to follow.
-fn not_a_directory(guest: &str) -> bool {
-    stat_at_point(guest).is_ok_and(|s| !matches!(s.mode & S_IFMT, S_IFDIR | S_IFLNK))
 }
 
 /// Whether a name on the way to `guest` is not a directory: Linux answers ENOTDIR for it, where
@@ -247,13 +247,15 @@ pub fn absolute_with_links(dirfd: u64, path: &str, follow: bool) -> Result<Strin
 
 /// Runs `f` on the resolved path; if it does not exist, tries again following the links
 /// of the disk. This way the link-free path does not pay for extra queries.
-/// A path ending in "/" asks for a directory: the calls that create a name use [`with_new_path`].
+/// A path ending in "/" asks for a directory and follows a last link to it: the calls that
+/// create, remove or rename a name do neither, and use [`with_new_path`].
 pub fn with_path<T>(
     dirfd: u64,
     path: &str,
     follow: bool,
     mut f: impl FnMut(&str) -> Result<T, i64>,
 ) -> Result<T, i64> {
+    let follow = follow || path.ends_with('/');
     with_new_path(dirfd, path, follow, |g| {
         slash_asks_directory(path, g)?;
         f(g)
@@ -261,10 +263,43 @@ pub fn with_path<T>(
 }
 
 fn slash_asks_directory(path: &str, guest: &str) -> Result<(), i64> {
-    if path.ends_with('/') && not_a_directory(guest) {
+    if !path.ends_with('/') {
+        return Ok(());
+    }
+    match stat_at_point(guest) {
+        // Only seen now: it is followed on the second attempt.
+        Ok(s) if s.mode & S_IFMT == S_IFLNK && !is_proc(guest) => Err(-ELOOP),
+        Ok(s) if !matches!(s.mode & S_IFMT, S_IFDIR | S_IFLNK) => Err(-ENOTDIR),
+        _ => Ok(()),
+    }
+}
+
+/// A name that is removed or renamed with a "/" at its end: a link is not followed, and is no
+/// directory.
+fn slash_names_directory(path: &str, guest: &str) -> Result<(), i64> {
+    if path.ends_with('/') && stat_guest(guest).is_ok_and(|s| !s.is_dir()) {
         return Err(-ENOTDIR);
     }
     Ok(())
+}
+
+/// Only a new directory is named with a "/" at the end: a taken name is EEXIST as without it,
+/// a free one ENOENT.
+fn new_name(path: &str, guest: &str) -> Result<(), i64> {
+    if !path.ends_with('/') {
+        return Ok(());
+    }
+    Err(if stat_guest(guest).is_ok() {
+        -EEXIST
+    } else {
+        -ENOENT
+    })
+}
+
+/// "." or "..", when the path ends in one of them.
+fn dots(path: &str) -> Option<&str> {
+    let last = path.trim_end_matches('/').rsplit('/').next()?;
+    matches!(last, "." | "..").then_some(last)
 }
 
 /// Like `with_path`, leaving a final "/" to `f`: a name that is taken is EEXIST with or
@@ -360,6 +395,7 @@ fn stat_at_point(guest: &str) -> Result<Stat, i64> {
 
 /// stat/lstat/fstatat.
 pub fn stat_at(dirfd: u64, path: &str, follow: bool) -> Result<Stat, i64> {
+    let follow = follow || path.ends_with('/');
     with_path(dirfd, path, follow, |g| {
         if !follow && let Some(target) = is_proc(g).then(|| procfs::link(g)).flatten() {
             let ino = super::ident(std::path::Path::new(g));
@@ -470,6 +506,14 @@ fn has_children(t: &Table, key: &str) -> bool {
 
 /// unlink (`dir` false) and rmdir (`dir` true).
 pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
+    if let Some(last) = dots(path) {
+        absolute(dirfd, path, false)?;
+        return Err(match (dir, last) {
+            (false, _) => -EISDIR,
+            (true, ".") => -EINVAL,
+            (true, _) => -ENOTEMPTY,
+        });
+    }
     with_warning(
         dirfd,
         path,
@@ -481,7 +525,7 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
             inotify::deleted(g, dir);
         },
         |g| {
-            slash_asks_directory(path, g)?;
+            slash_names_directory(path, g)?;
             not_virtual(g)?;
             crate::cred::delete(g)?;
             if super::is_volume_target(g) {
@@ -564,9 +608,12 @@ pub fn rename(
     if through_a_file(&origin) || through_a_file(&destination) {
         return Err(-ENOTDIR);
     }
+    if dots(from).is_some() || dots(to).is_some() {
+        return Err(-EBUSY);
+    }
     // A "/" at the end of either name is only for a directory.
-    slash_asks_directory(from, &origin)?;
-    slash_asks_directory(to, &origin)?;
+    slash_names_directory(from, &origin)?;
+    slash_names_directory(to, &origin)?;
     not_virtual(&origin)?;
     not_virtual(&destination)?;
     crate::cred::delete(&origin)?;
@@ -674,7 +721,7 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<
 
 /// Hard link.
 pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
-    let origin = absolute_with_links(from_fd, from, false)?;
+    let origin = absolute_with_links(from_fd, from, from.ends_with('/'))?;
     // A link of /proc itself is on another filesystem than any destination.
     if is_proc(&origin) && procfs::link(&origin).is_some() {
         return Err(-EXDEV);
@@ -687,6 +734,7 @@ pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
 /// followed further.
 pub fn link_followed(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     let real = absolute_with_links(from_fd, from, true)?;
+    slash_asks_directory(from, &real)?;
     let link = procfs::held_link(&real);
     let of_descriptor = match link {
         Some(procfs::Held::Fd(n)) => {
@@ -775,6 +823,7 @@ fn link_names(origin: &str, parted: Option<Parted>, to_fd: u64, to: &str) -> Res
     if through_a_file(&origin) || through_a_file(&destination) {
         return Err(-ENOTDIR);
     }
+    new_name(to, &destination)?;
     not_virtual(&origin)?;
     not_virtual(&destination)?;
     // A taken name is reported first, then what may not be linked, then the folder.
@@ -851,6 +900,7 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
         false,
         |g| inotify::event(inotify::IN_CREATE, g, false),
         |g| {
+            new_name(path, g)?;
             not_virtual(g)?;
             may_name(g)?;
             with(|t| {
@@ -1244,6 +1294,7 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
         false,
         |g| inotify::event(inotify::IN_CREATE, g, false),
         |g| {
+            new_name(path, g)?;
             not_virtual(g)?;
             may_name(g)?;
             let Some(kind) = kind else {

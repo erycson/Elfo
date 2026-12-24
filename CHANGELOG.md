@@ -58,6 +58,10 @@ All notable changes to this project are written here. The format follows
   regular ones they can read and write that run as nobody else ("Operation not permitted"); in a
   sticky folder all may write in, such as `/tmp`, another user's symbolic link is not followed, and
   `O_CREAT` does not open another user's file or FIFO ("Permission denied", for root too).
+- Paths are judged as on Linux: `missing/..` is "No such file or directory"; a `/` at the end of a name
+  follows a symbolic link and asks for a directory (`stat link/`, `open file/`), `unlink`, `rmdir` and
+  `rename` refuse a link written that way, and `symlink`, `mknod`, `bind` and `link` create no name
+  that ends in it; `rmdir dir/.` no longer removes the directory.
 - A descriptor of a folder (`openat`, `fchdir`, `fchmod`, `fstat`, `getdents`, `/proc/self/fd`),
   the current directory, and an `O_PATH` descriptor of a symbolic link or FIFO stay with it when
   it or a folder above it is renamed, on every kind of mount. A removed folder takes nothing from

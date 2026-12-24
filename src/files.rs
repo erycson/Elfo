@@ -1457,7 +1457,7 @@ pub fn open_at(dirfd: u64, path: &str, flags: u64, mode: u32) -> i64 {
         return -EISDIR;
     }
     let exclusive = flags & O_CREAT != 0 && flags & O_EXCL != 0;
-    let follow = flags & O_NOFOLLOW == 0 && !exclusive;
+    let follow = flags & O_NOFOLLOW == 0 && !exclusive || path.ends_with('/');
     let fd = ops::with_path(dirfd, path, follow, |g| match open_mode(g, flags, mode) {
         r if r < 0 => Err(r),
         r => Ok(r),

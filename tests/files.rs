@@ -180,6 +180,12 @@ fn the_protections_of_links_and_sticky_folders_apply() {
     in_every_mount("protected", "protected ok\n");
 }
 
+/// "missing/..", a "/" at the end of a name, and "." or ".." as the one to remove or rename.
+#[test]
+fn a_slash_or_a_dot_at_the_end_of_a_name_means_what_it_does_on_linux() {
+    in_every_mount("slashes", "slashes ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));
