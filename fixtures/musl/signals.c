@@ -12,6 +12,12 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <fcntl.h>
 #include <sys/time.h>
@@ -249,6 +255,151 @@ static void clocks(void) {
     puts("clocks ok");
 }
 
+// The restart checks: the handler writes to `go`, and only then does the child bring what the
+// parent's blocked call waits for, so how long fork takes does not matter.
+static int go[2];
+
+static void ring(int s) {
+    (void)s;
+    int e = errno;
+    count++;
+    write(go[1], "g", 1);
+    errno = e;
+}
+
+static void until_interrupted(void) {
+    char c;
+    if (read(go[0], &c, 1) != 1)
+        _exit(1);
+    usleep(30000);
+}
+
+// Arms the alarm that interrupts the call that follows.
+static void arm(void) {
+    count = 0;
+    ualarm(30000, 0);
+}
+
+static void reaped(pid_t f) {
+    int st;
+    OK(waitpid(f, &st, 0) == f && WIFEXITED(st) && WEXITSTATUS(st) == 0 && count == 1);
+}
+
+// With SA_RESTART these calls go on after the handler, as on Linux.
+static void restarts(void) {
+    int p[2], s[2], ready[2];
+    char c, d;
+    OK(pipe(go) == 0 && pipe(p) == 0 && pipe(ready) == 0);
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_handler = ring;
+    a.sa_flags = SA_RESTART;
+    OK(sigaction(SIGALRM, &a, 0) == 0);
+
+    // A read and a readv on an empty pipe.
+    struct iovec v[2] = {{&c, 1}, {&d, 1}};
+    for (int vector = 0; vector < 2; vector++) {
+        pid_t f = fork();
+        OK(f >= 0);
+        if (f == 0) {
+            until_interrupted();
+            _exit(write(p[1], "yz", 2) != 2);
+        }
+        c = d = 0;
+        arm();
+        if (vector)
+            OK(readv(p[0], v, 2) == 2);
+        else
+            OK(read(p[0], &c, 1) == 1 && read(p[0], &d, 1) == 1);
+        OK(c == 'y' && d == 'z');
+        reaped(f);
+    }
+
+    // recv on a socket.
+    OK(socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
+    pid_t f = fork();
+    OK(f >= 0);
+    if (f == 0) {
+        until_interrupted();
+        _exit(send(s[1], "r", 1, 0) != 1);
+    }
+    arm();
+    OK(recv(s[0], &c, 1, 0) == 1 && c == 'r');
+    reaped(f);
+    close(s[0]);
+    close(s[1]);
+
+    // accept.
+    struct sockaddr_un name = {.sun_family = AF_UNIX};
+    memcpy(name.sun_path, "\0elfo-restarts", 14);
+    socklen_t size = sizeof name;
+    int server = socket(AF_UNIX, SOCK_STREAM, 0);
+    OK(server >= 0 && bind(server, (struct sockaddr *)&name, size) == 0 && listen(server, 1) == 0);
+    f = fork();
+    OK(f >= 0);
+    if (f == 0) {
+        until_interrupted();
+        int client = socket(AF_UNIX, SOCK_STREAM, 0);
+        _exit(connect(client, (struct sockaddr *)&name, size) != 0);
+    }
+    arm();
+    int conn = accept(server, 0, 0);
+    OK(conn >= 0);
+    reaped(f);
+    close(conn);
+    close(server);
+
+    // A futex shared with another process: never EINTR without a time limit.
+    int *word = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    OK(word != MAP_FAILED);
+    f = fork();
+    OK(f >= 0);
+    if (f == 0) {
+        until_interrupted();
+        __atomic_store_n(word, 1, __ATOMIC_SEQ_CST);
+        _exit(syscall(SYS_futex, word, FUTEX_WAKE, 1, 0, 0, 0) < 0);
+    }
+    arm();
+    while (__atomic_load_n(word, __ATOMIC_SEQ_CST) == 0) {
+        long r = syscall(SYS_futex, word, FUTEX_WAIT, 0, 0, 0, 0);
+        OK(r == 0 || errno == EAGAIN);
+    }
+    reaped(f);
+    OK(munmap(word, 4096) == 0);
+
+    // A record lock and a flock held by another process.
+    char path[] = "restarts-XXXXXX";
+    int fd = mkstemp(path);
+    OK(fd >= 0);
+    for (int whole = 0; whole < 2; whole++) {
+        struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        f = fork();
+        OK(f >= 0);
+        if (f == 0) {
+            int own = open(path, O_RDWR);
+            if (whole ? flock(own, LOCK_EX) : fcntl(own, F_SETLK, &l))
+                _exit(1);
+            write(ready[1], "k", 1);
+            until_interrupted();
+            _exit(0);
+        }
+        OK(read(ready[0], &c, 1) == 1);
+        arm();
+        OK((whole ? flock(fd, LOCK_EX) : fcntl(fd, F_SETLKW, &l)) == 0);
+        reaped(f);
+    }
+    OK(close(fd) == 0 && unlink(path) == 0);
+
+    signal(SIGALRM, SIG_DFL);
+    close(go[0]);
+    close(go[1]);
+    close(p[0]);
+    close(p[1]);
+    close(ready[0]);
+    close(ready[1]);
+    puts("restarts ok");
+}
+
 static void waits(void) {
     int p[2];
     char c, block[1 << 16];
@@ -262,21 +413,6 @@ static void waits(void) {
     count = 0;
     ualarm(30000, 0);
     OK(read(p[0], &c, 1) == -1 && errno == EINTR && count == 1);
-
-    // With SA_RESTART it restarts and receives the data that the second alarm makes arrive.
-    a.sa_flags = SA_RESTART;
-    OK(sigaction(SIGALRM, &a, 0) == 0);
-    pid_t f = fork();
-    OK(f >= 0);
-    if (f == 0) {
-        usleep(100000);
-        write(p[1], "z", 1);
-        _exit(0);
-    }
-    count = 0;
-    ualarm(30000, 0);
-    OK(read(p[0], &c, 1) == 1 && c == 'z' && count == 1);
-    OK(waitpid(f, 0, 0) == f);
 
     // A write blocked on a full pipe is also interrupted.
     a.sa_flags = 0;
@@ -473,6 +609,7 @@ int main(void) {
         puts("avx ok");
     descriptor();
     waits();
+    restarts();
     between_threads();
     between_processes();
     puts("signals: all good");

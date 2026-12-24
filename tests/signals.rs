@@ -4,7 +4,7 @@ mod common;
 
 use common::{describe, fixture, run_loader};
 
-const OUTPUT: &str = "faults ok\nsiginfo ok\nclocks ok\navx ok\ndescriptor ok\nwaits ok\nthreads ok\nprocesses ok\nsignals: all good\n";
+const OUTPUT: &str = "faults ok\nsiginfo ok\nclocks ok\navx ok\ndescriptor ok\nwaits ok\nrestarts ok\nthreads ok\nprocesses ok\nsignals: all good\n";
 
 fn signals(env: &[(&str, &str)]) {
     let out = run_loader(&fixture("musl/signals"), &[], env);
