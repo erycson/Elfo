@@ -85,6 +85,8 @@ unsafe extern "system" {
 /// the process down, which costs as much as the rest of its life.
 struct Child {
     pid: u32,
+    /// Its pid for the guest: kept here because the tree only remembers the latest dead processes.
+    virt: u32,
     process: usize,
     done: usize,
 }
@@ -413,9 +415,10 @@ fn clone_process(
         0 => info.pid as u32,
         v => v,
     };
-    watch(info.process, done, info.pid as u32);
+    watch(info.process, done, info.pid as u32, child_virtual);
     children().push(Child {
         pid: info.pid as u32,
+        virt: child_virtual,
         process: info.process as usize,
         done: done as usize,
     });
@@ -513,9 +516,15 @@ fn signaled(h: usize) -> bool {
 /// The exit code of a child that ended: what it reported, or what Windows has when it was killed.
 fn exit_code(f: &Child) -> Option<u32> {
     if signaled(f.done) {
-        return tree::exit_of(f.pid);
-    }
-    if !signaled(f.process) {
+        if let Some(code) = tree::exit_of(f.pid, f.virt) {
+            return Some(code);
+        }
+        // A newer process recorded its end in the same entry. This one set the event as the last
+        // thing it did before ending with that code. It cannot be left for the next look: the
+        // guest may have had its SIGCHLD and have nothing else to wake it.
+        // SAFETY: process handle of this process.
+        unsafe { WaitForSingleObject(f.process as HANDLE, INFINITE) };
+    } else if !signaled(f.process) {
         return None;
     }
     let mut code = 0;
@@ -558,13 +567,14 @@ fn wait_dying() -> bool {
 }
 
 /// Raises SIGCHLD when the child ends.
-fn watch(process: HANDLE, done: HANDLE, pid: u32) {
+fn watch(process: HANDLE, done: HANDLE, pid: u32, virt: u32) {
     // The thread has its own handles, independent of whoever reaps the child.
     let (Some(process), Some(done)) = (duplicate(process), duplicate(done)) else {
         return;
     };
     let child = Child {
         pid,
+        virt,
         process: process as usize,
         done: done as usize,
     };
@@ -586,6 +596,7 @@ fn watch(process: HANDLE, done: HANDLE, pid: u32) {
                 (CLD_EXITED, output)
             };
             let mut info = Info::new(signals::SIGCHLD, como as i32, pid);
+            info.virt = virt;
             info.value = u64::from(value);
             let _p = threads::port_host();
             tree::receive();
@@ -664,6 +675,18 @@ fn collect_finished() {
 /// Is `pid` a child that has not been reaped yet?
 pub fn is_child(pid: u32) -> bool {
     children().iter().any(|f| f.pid == pid)
+}
+
+/// The pid the guest has for child `real`, not reaped yet.
+pub fn child_virt(real: u32) -> Option<u32> {
+    let list = children();
+    list.iter().find(|f| f.pid == real).map(|f| f.virt)
+}
+
+/// The Windows process of the child `virt`, not reaped yet.
+pub fn child_real(virt: u32) -> Option<u32> {
+    let list = children();
+    list.iter().find(|f| f.virt == virt).map(|f| f.pid)
 }
 
 /// This process is part of a fork tree (it may share memory with another).
@@ -961,25 +984,25 @@ struct Wants {
 }
 
 /// Child that `serve` accepts and whose state changed. `None` with WNOHANG.
-fn wait(serve: impl Fn(u32) -> bool, q: Wants) -> Result<Option<Collected>, i64> {
+fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i64> {
     loop {
         if signals::collect_alone() {
             collect_finished();
         }
         let handles: Vec<HANDLE> = {
             let mut list = children();
-            let candidates: Vec<usize> = (0..list.len()).filter(|&i| serve(list[i].pid)).collect();
+            let candidates: Vec<usize> = (0..list.len()).filter(|&i| serve(&list[i])).collect();
             if candidates.is_empty() {
                 return Err(-ECHILD);
             }
             for &i in &candidates {
                 let h = list[i].process as HANDLE;
-                let pid = list[i].pid;
+                let (pid, virt) = (list[i].pid, list[i].virt);
                 if q.finished
                     && let Some(code) = exit_code(&list[i])
                 {
                     tree::receive();
-                    let collected = collect(pid, h, code);
+                    let collected = collect(virt, h, code);
                     if q.collect {
                         retire(list.remove(i));
                     }
@@ -987,7 +1010,7 @@ fn wait(serve: impl Fn(u32) -> bool, q: Wants) -> Result<Option<Collected>, i64>
                 }
                 if let Some(stopped) = tree::change(pid, q.stopped, q.continued, q.collect) {
                     return Ok(Some(Collected {
-                        pid,
+                        virt,
                         state: match stopped {
                             Some(s) => State::Stopped(s),
                             None => State::Continued,
@@ -1040,13 +1063,14 @@ enum State {
 }
 
 struct Collected {
-    pid: u32,
+    /// The child, as the guest knows it.
+    virt: u32,
     state: State,
     /// (user, system) in units of 100 ns.
     times: (u64, u64),
 }
 
-fn collect(pid: u32, h: HANDLE, raw: u32) -> Collected {
+fn collect(virt: u32, h: HANDLE, raw: u32) -> Collected {
     let zero = FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -1059,7 +1083,7 @@ fn collect(pid: u32, h: HANDLE, raw: u32) -> Collected {
     let t = |f: FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
     let (signal, code) = decode(raw);
     Collected {
-        pid,
+        virt,
         state: if signal != 0 {
             State::Dead(signal)
         } else {
@@ -1087,9 +1111,9 @@ fn write_rusage(end: u64, times: (u64, u64)) {
 pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
     let target = pid as i32;
     let self_pid = std::process::id();
-    let serve = |p: u32| match target {
+    let serve = |f: &Child| match target {
         -1 => true,
-        a if a > 0 => tree::virt(p) == a as u32,
+        a if a > 0 => f.virt == a as u32,
         // 0 is the process's own group; < -1, the group -pid. Without a record (already dead) it counts.
         a => {
             let g = if a == 0 {
@@ -1097,7 +1121,7 @@ pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
             } else {
                 Some(a.unsigned_abs())
             };
-            tree::group(p).is_none_or(|x| Some(x) == g)
+            tree::group(f.pid).is_none_or(|x| Some(x) == g)
         }
     };
     let wants = Wants {
@@ -1120,7 +1144,7 @@ pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
                 unsafe { mem::write(status, 4, u64::from(v)) };
             }
             write_rusage(rusage, c.times);
-            i64::from(tree::virt(c.pid))
+            i64::from(c.virt)
         }
         Ok(None) => 0,
         Err(e) => e,
@@ -1192,9 +1216,9 @@ pub fn waitid(kind: u64, id: u64, info: u64, options: u64, rusage: u64) -> i64 {
     if info == 0 {
         return -EFAULT;
     }
-    let serve = |p: u32| match kind {
-        P_PID => tree::virt(p) == id as u32,
-        P_PGID => tree::group(p).is_none_or(|g| g == id as u32),
+    let serve = |f: &Child| match kind {
+        P_PID => f.virt == id as u32,
+        P_PGID => tree::group(f.pid).is_none_or(|g| g == id as u32),
         _ => true,
     };
     let wants = Wants {
@@ -1217,7 +1241,8 @@ pub fn waitid(kind: u64, id: u64, info: u64, options: u64, rusage: u64) -> i64 {
                     State::Stopped(signal) => (CLD_STOPPED, signal),
                     State::Continued => (CLD_CONTINUED, signals::SIGCONT),
                 };
-                let mut si = Info::new(signals::SIGCHLD, como as i32, c.pid);
+                let mut si = Info::new(signals::SIGCHLD, como as i32, 0);
+                si.virt = c.virt;
                 si.value = u64::from(value);
                 b.copy_from_slice(&si.bytes());
                 write_rusage(rusage, c.times);

@@ -62,6 +62,8 @@ pub struct Info {
     pub code: i32,
     /// Sender (or timer id).
     pub pid: u32,
+    /// The sender as the guest knows it, when it may not be there to ask later (0: ask).
+    pub virt: u32,
     /// si_value, si_status or the fault address.
     pub value: u64,
 }
@@ -72,6 +74,7 @@ impl Info {
             signal,
             code,
             pid,
+            virt: 0,
             value: 0,
         }
     }
@@ -88,6 +91,8 @@ impl Info {
             // The timer id (SI_TIMER, -2) is not a pid.
             let id = if self.code == -2 {
                 self.pid
+            } else if self.virt != 0 {
+                self.virt
             } else {
                 tree::virt(self.pid)
             };
@@ -509,6 +514,7 @@ fn guest_info(signal: u64, address: u64) -> Info {
             signal: signal as u32,
             code: mem::read(address + 8, 4) as i32,
             pid: std::process::id(),
+            virt: 0,
             value: mem::read(address + 24, 8),
         }
     }

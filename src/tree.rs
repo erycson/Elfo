@@ -84,10 +84,13 @@ struct Table {
     /// Last virtual pid handed out (processes and threads).
     next: AtomicU32,
     /// Pairs (real pid << 32 | virtual pid) of the processes that were born, indexed by the virtual
-    /// pid: survives the slot, so the pid of an already dead child can still be translated.
+    /// pid: survives the slot, so the pid of a dead process can still be translated. Only of the
+    /// latest ones: what outlives [`HISTORY`] newer ids is found by its slot, and once dead by the
+    /// parent's own record of it.
     history: [AtomicU64; HISTORY],
     /// Exit codes (real pid << 32 | code) of the processes that reported their end, indexed like
-    /// `history`: the parent is told before Windows finishes taking the process down.
+    /// `history`: the parent is told before Windows finishes taking the process down. A newer
+    /// process may take the entry before the parent looks: then Windows has the code.
     ends: [AtomicU64; HISTORY],
     /// Who holds the pending data of the volume caches.
     cache: crate::files::cache::Shared,
@@ -296,13 +299,20 @@ pub fn virt(real: u32) -> u32 {
     if real == self_pid() {
         return my();
     }
+    let living = t
+        .taken()
+        .iter()
+        .filter(|v| v.pid.load(SeqCst) == real)
+        .map(|v| v.vpid.load(SeqCst));
     // If Windows reused the pid, the newest pair wins.
     t.history
         .iter()
         .map(|h| h.load(SeqCst))
         .filter(|&h| (h >> 32) as u32 == real)
         .map(|h| h as u32)
+        .chain(living)
         .max()
+        .or_else(|| process::child_virt(real))
         .or_else(|| {
             peers().into_iter().find_map(|p| {
                 let v = p.taken().iter().find(|v| v.pid.load(SeqCst) == real)?;
@@ -321,6 +331,13 @@ pub fn real(virt: u32) -> Option<u32> {
     }
     if h as u32 == virt {
         return Some((h >> 32) as u32);
+    }
+    let living = t.taken().iter().find_map(|v| {
+        let pid = v.pid.load(SeqCst);
+        (pid != 0 && pid != u32::MAX && v.vpid.load(SeqCst) == virt).then_some(pid)
+    });
+    if let Some(pid) = living.or_else(|| process::child_real(virt)) {
+        return Some(pid);
     }
     peers().into_iter().find_map(|p| {
         p.taken().iter().find_map(|v| {
@@ -448,6 +465,7 @@ fn receive_signals(t: &Table) {
         signals::send(Info {
             signal,
             code: v.code[i].load(SeqCst) as i32,
+            virt: 0,
             pid: v.sender[i].load(SeqCst),
             value: v.value[i].load(SeqCst),
         });
@@ -582,10 +600,11 @@ pub fn ended(code: u32) -> bool {
     true
 }
 
-/// The exit code `pid` recorded in `ended`.
-pub fn exit_of(pid: u32) -> Option<u32> {
+/// The exit code process `pid`, `virt` for the guest, recorded in `ended`. None if a newer process
+/// took the entry.
+pub fn exit_of(pid: u32, virt: u32) -> Option<u32> {
     let t = table()?;
-    let e = t.ends[virt(pid) as usize % HISTORY].load(SeqCst);
+    let e = t.ends[virt as usize % HISTORY].load(SeqCst);
     ((e >> 32) as u32 == pid).then_some(e as u32)
 }
 
@@ -955,5 +974,17 @@ mod tests {
         let ns = t.elapsed().as_nanos() / 10_000;
         eprintln!("virt: {ns} ns per call");
         assert!(ns < 80_000, "{ns} ns");
+        // A process that is still there is translated however many came after it.
+        let t = table().expect("table");
+        let i = reserve().expect("slot");
+        let old = t.slots[i].vpid.load(SeqCst);
+        was_born(i, 99_999, self_pid());
+        for k in 0..2 * HISTORY as u32 {
+            register(200_000 + k, new_id());
+        }
+        assert_eq!((virt(99_999), real(old)), (old, Some(99_999)));
+        assert_eq!((virt(self_pid()), real(1)), (1, Some(self_pid())));
+        t.slots[i].pid.store(0, SeqCst);
+        assert_eq!((virt(99_999), real(old)), (0, None));
     }
 }

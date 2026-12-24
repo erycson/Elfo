@@ -148,6 +148,7 @@ fn serve() {
                         signal: a.signal,
                         code: a.code,
                         pid: id.saturating_sub(ITIMERS) as u32,
+                        virt: 0,
                         value: a.value,
                     };
                     firings.push((info, a.thread));

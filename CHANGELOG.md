@@ -70,6 +70,10 @@ All notable changes to this project are written here. The format follows
 - Files in RAM that a killed process held are released when its parent had already ended: nothing
   watched such a process, and a deleted file it had open or mapped stayed until another process of
   the container ended.
+- A long `make -j` no longer hangs in silence, with every compiler gone (`docker-php-ext-install
+  intl`). Once 4096 newer processes and threads had been started, a process that was still running
+  lost its pid: `wait4` never reported its end, `kill` and `/proc` did not find it, and its own
+  children saw `getppid()` change to 1.
 - `elfo start` no longer reports success for a container with a restart policy that ended before
   its program started without saying why. It ended with status -1073741510 when the console that
   Windows made for it, unseen, failed on a loaded machine: a detached container no longer gets one.
