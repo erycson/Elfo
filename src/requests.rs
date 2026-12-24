@@ -8,8 +8,14 @@ use crate::sys::errno::EBUSY;
 use crate::{process, status, tar};
 use serde_json::Value;
 use std::fs::OpenOptions;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Mutex;
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Storage::FileSystem::{
+    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    WIN32_FIND_DATAW,
+};
 
 struct Env {
     envp: Vec<String>,
@@ -31,6 +37,39 @@ pub fn remember(envp: &[String], workdir: &str, user: &str) {
 const O_WRONLY_CREATE_TRUNC: u64 = 1 | 0o100 | 0o1000;
 const O_DIRECTORY: u64 = 0o200000;
 
+/// The files of `dir` that match `pattern`, picked by Windows: the folder may be the temporary one
+/// of the user, with tens of thousands of files, and is looked at every quarter of a second.
+fn named(dir: &Path, pattern: &str) -> Vec<String> {
+    let path = dir.join(pattern);
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut names = Vec::new();
+    // SAFETY: NUL-terminated path and a structure of the level asked for; the search is closed.
+    unsafe {
+        let mut found: WIN32_FIND_DATAW = std::mem::zeroed();
+        let search = FindFirstFileExW(
+            path.as_ptr(),
+            FindExInfoBasic,
+            (&raw mut found).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            0,
+        );
+        if search == INVALID_HANDLE_VALUE {
+            return names;
+        }
+        loop {
+            let name = &found.cFileName;
+            let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            names.push(String::from_utf16_lossy(&name[..end]));
+            if FindNextFileW(search, &mut found) == 0 {
+                break;
+            }
+        }
+        FindClose(search);
+    }
+    names
+}
+
 /// Called by the control thread: starts a thread for each new request.
 pub fn poll() {
     let Some(id) = status::current_id() else {
@@ -41,12 +80,8 @@ pub fn poll() {
     }
     crate::pidns::poll();
     let dir = status::ctl_dir();
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return;
-    };
     let prefix = format!("elfo-op-{id}-");
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
+    for name in named(&dir, &format!("{prefix}*.req")) {
         let Some(n) = name
             .strip_prefix(&prefix)
             .and_then(|n| n.strip_suffix(".req"))
@@ -55,7 +90,7 @@ pub fn poll() {
         };
         let base = dir.join(format!("{prefix}{n}"));
         let run = base.with_extension("run");
-        if std::fs::rename(e.path(), &run).is_err() {
+        if std::fs::rename(dir.join(&name), &run).is_err() {
             continue;
         }
         let _ = std::thread::Builder::new()

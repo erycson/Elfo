@@ -77,6 +77,8 @@ All notable changes to this project are written here. The format follows
 - A process no longer dies with `Aborted` now and then in a build (`index out of bounds` in the
   log) because another one ended, right after its child, in the middle of a change to the list of
   files in RAM. The same moment also made the others wait up to 10 ms.
+- A container run with `ELFO_SANDBOX=0` no longer takes a third of a processor while idle when the
+  temporary folder of the user has tens of thousands of files.
 - `elfo start` no longer reports success for a container with a restart policy that ended before
   its program started without saying why. It ended with status -1073741510 when the console that
   Windows made for it, unseen, failed on a loaded machine: a detached container no longer gets one.
