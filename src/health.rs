@@ -20,24 +20,95 @@ pub struct Health {
     /// Time between checks during the start period, until the first success.
     pub start_interval: Duration,
     pub attempts: u32,
+    /// `HEALTHCHECK NONE`, `--no-healthcheck`: recorded as `["NONE"]`, nothing runs.
+    pub off: bool,
 }
 
 impl Health {
-    /// Docker's defaults: 30 s, 30 s, no start period, 3 attempts.
+    /// A check with nothing but its test set. As in Docker, a zero means "not set": it is
+    /// inherited from the image, else the default applies when the check runs.
     pub fn new(test: Vec<String>) -> Health {
         Health {
             test,
+            interval: Duration::ZERO,
+            time: Duration::ZERO,
+            start: Duration::ZERO,
+            start_interval: Duration::ZERO,
+            attempts: 0,
+            off: false,
+        }
+    }
+
+    /// Whether there is a test to run.
+    pub fn runs(&self) -> bool {
+        !self.off && !self.test.is_empty()
+    }
+
+    /// Fills what this check does not set from the image's.
+    pub fn inherit(&mut self, image: &Health) {
+        if self.test.is_empty() && !self.off {
+            self.test.clone_from(&image.test);
+            self.off = image.off;
+        }
+        for (own, from) in [
+            (&mut self.interval, image.interval),
+            (&mut self.time, image.time),
+            (&mut self.start, image.start),
+            (&mut self.start_interval, image.start_interval),
+        ] {
+            if own.is_zero() {
+                *own = from;
+            }
+        }
+        if self.attempts == 0 {
+            self.attempts = image.attempts;
+        }
+    }
+
+    /// Docker's defaults for what is not set: 30 s, 30 s, 5 s in the start period, 3 attempts.
+    fn with_defaults(&self) -> Health {
+        let mut s = self.clone();
+        s.inherit(&Health {
             interval: Duration::from_secs(30),
             time: Duration::from_secs(30),
-            start: Duration::ZERO,
             start_interval: Duration::from_secs(5),
             attempts: 3,
+            ..Health::new(Vec::new())
+        });
+        s
+    }
+
+    /// `Healthcheck` as the image config and inspect give it: only what is set, durations in
+    /// nanoseconds.
+    pub fn json(&self) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        let test = self.listed();
+        if !test.is_empty() {
+            m.insert("Test".into(), test.into());
         }
+        for (key, d) in [
+            ("Interval", self.interval),
+            ("Timeout", self.time),
+            ("StartPeriod", self.start),
+            ("StartInterval", self.start_interval),
+        ] {
+            if !d.is_zero() {
+                m.insert(key.into(), (d.as_nanos() as u64).into());
+            }
+        }
+        if self.attempts > 0 {
+            m.insert("Retries".into(), self.attempts.into());
+        }
+        m.into()
     }
 
     /// The `Test` list of the image config and of inspect: a shell command is `CMD-SHELL`.
     pub fn listed(&self) -> Vec<String> {
+        if self.off {
+            return vec!["NONE".to_string()];
+        }
         match self.test.as_slice() {
+            [] => Vec::new(),
             [sh, c, text] if sh == "/bin/sh" && c == "-c" => {
                 vec!["CMD-SHELL".to_string(), text.clone()]
             }
@@ -349,6 +420,7 @@ fn now_text() -> String {
 }
 
 fn monitor(s: &Health, envp: &[String], kill: bool) {
+    let s = &s.with_defaults();
     let begin = Instant::now();
     let mut failures = 0u32;
     let mut healthy = false;

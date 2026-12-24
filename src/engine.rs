@@ -1362,6 +1362,14 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
     ) {
         h.extend(r.clone());
     }
+    let mut config = json!({
+        "Image": image,
+        "Labels": labels,
+        "Hostname": hostname_of(&spec, st.get("id")),
+    });
+    if let Some(h) = healthcheck_of(&spec, &image) {
+        config["Healthcheck"] = h;
+    }
     Some(json!({
         "Id": st.get("id").cloned().unwrap_or_else(|| pid.map(|p| p.to_string()).unwrap_or_default()),
         "Created": ts("created", &st),
@@ -1371,13 +1379,37 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         "LogPath": c::log_path(&cname).to_string_lossy(),
         "RestartCount": 0,
         "HostConfig": host,
-        "Config": {
-            "Image": image,
-            "Labels": labels,
-            "Hostname": hostname_of(&spec, st.get("id")),
-        },
+        "Config": config,
         "NetworkSettings": network_settings(&cname, &spec),
     }))
+}
+
+/// `Config.Healthcheck`: what the container's file sets (`--health-*`, `--no-healthcheck`) over
+/// the image's, as Docker merges them.
+fn healthcheck_of(
+    spec: &std::collections::BTreeMap<String, String>,
+    image: &str,
+) -> Option<serde_json::Value> {
+    let m = spec
+        .get("file")
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| crate::compose::parse(&t).ok());
+    let mut own = m
+        .as_ref()
+        .and_then(|m| m.health.clone().or_else(|| m.health_tune.clone()));
+    if m.is_some_and(|m| m.health_off) {
+        let mut off = crate::health::Health::new(Vec::new());
+        off.off = true;
+        own = Some(off);
+    }
+    let base = crate::images::config(image).ok().and_then(|c| c.health);
+    match (own, base) {
+        (Some(mut h), Some(base)) => {
+            h.inherit(&base);
+            Some(h.json())
+        }
+        (own, base) => own.or(base).map(|h| h.json()),
+    }
 }
 
 /// The `hostname` of the container's file, or its id, as Docker names it.

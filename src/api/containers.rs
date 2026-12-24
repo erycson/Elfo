@@ -721,9 +721,6 @@ pub fn inspect(name: &str) -> Result<Value, Failure> {
     c_config["WorkingDir"] = json!(text("working_dir", "WorkingDir"));
     c_config["ExposedPorts"] =
         Value::Object(exposed.iter().map(|p| (p.clone(), json!({}))).collect());
-    if !image_config["Healthcheck"].is_null() {
-        c_config["Healthcheck"] = image_config["Healthcheck"].clone();
-    }
     let mut ports: Map<String, Value> = exposed.into_iter().map(|p| (p, Value::Null)).collect();
     ports.extend(
         v["HostConfig"]["PortBindings"]

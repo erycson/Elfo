@@ -219,15 +219,7 @@ pub fn pack_layers(layers: &[&[u8]], cfg: &Config, name: Option<&str>) -> Vec<u8
         .collect();
     let mut extra = String::new();
     if let Some(s) = &cfg.health {
-        extra.push_str(&format!(
-            ",\"Healthcheck\":{{\"Test\":{},\"Interval\":{},\"Timeout\":{},\"StartPeriod\":{},\"StartInterval\":{},\"Retries\":{}}}",
-            json::texts_list(&s.listed()),
-            s.interval.as_nanos(),
-            s.time.as_nanos(),
-            s.start.as_nanos(),
-            s.start_interval.as_nanos(),
-            s.attempts
-        ));
+        extra.push_str(&format!(",\"Healthcheck\":{}", s.json()));
     }
     if !cfg.labels.is_empty() {
         extra.push_str(&format!(
@@ -491,21 +483,22 @@ fn object_of(j: Option<&J>) -> Vec<(String, J)> {
 /// `Healthcheck` from the OCI configuration (durations in nanoseconds; 0 means the Docker default).
 fn image_health(c: &J) -> Option<crate::health::Health> {
     let h = c.get("Healthcheck")?;
-    let test = crate::health::Health::test_of(&h.texts("Test")).ok()??;
-    let mut s = crate::health::Health::new(test);
-    let ns = |k: &str, default: std::time::Duration| {
+    let list = h.texts("Test");
+    let test = crate::health::Health::test_of(&list).ok()?;
+    let mut s = crate::health::Health::new(test.unwrap_or_default());
+    s.off = list.first().is_some_and(|t| t == "NONE");
+    let ns = |k: &str| {
         h.get(k)
             .and_then(J::number)
             .filter(|&n| n > 0.0)
-            .map_or(default, |n| std::time::Duration::from_nanos(n as u64))
+            .map_or(std::time::Duration::ZERO, |n| {
+                std::time::Duration::from_nanos(n as u64)
+            })
     };
-    s.interval = ns("Interval", s.interval);
-    s.time = ns("Timeout", s.time);
-    s.start_interval = ns("StartInterval", s.start_interval);
-    s.start = h
-        .get("StartPeriod")
-        .and_then(J::number)
-        .map_or(s.start, |n| std::time::Duration::from_nanos(n as u64));
+    s.interval = ns("Interval");
+    s.time = ns("Timeout");
+    s.start = ns("StartPeriod");
+    s.start_interval = ns("StartInterval");
     if let Some(n) = h.get("Retries").and_then(J::number).filter(|&n| n > 0.0) {
         s.attempts = n as u32;
     }
@@ -997,28 +990,17 @@ pub fn effective(config: &Config, compose: Option<&Manifest>) -> Manifest {
     if m.user.is_empty() {
         m.user.clone_from(&config.user);
     }
-    if m.health_off {
-        m.health = None;
-    } else if m.health.is_none() {
-        m.health.clone_from(&config.health);
-        if let (Some(h), Some(t)) = (m.health.as_mut(), m.health_tune.as_ref()) {
-            if m.tuned[0] {
-                h.interval = t.interval;
-            }
-            if m.tuned[1] {
-                h.time = t.time;
-            }
-            if m.tuned[2] {
-                h.start = t.start;
-            }
-            if m.tuned[3] {
-                h.attempts = t.attempts;
-            }
-            if m.tuned[4] {
-                h.start_interval = t.start_interval;
-            }
+    // The service's check, or its timings alone, over the image's: what it does not set is the
+    // image's, as in Docker.
+    let own = m.health.take().or_else(|| m.health_tune.clone());
+    m.health = match (own, &config.health) {
+        (Some(mut h), Some(image)) => {
+            h.inherit(image);
+            Some(h)
         }
+        (own, image) => own.or_else(|| image.clone()),
     }
+    .filter(|h| !m.health_off && h.runs());
     // `STOPSIGNAL` of the image, unless Compose chose another.
     if m.stop_signal.is_none() && !config.stop_signal.is_empty() {
         m.stop_signal = crate::compose::signal_number(&config.stop_signal).ok();

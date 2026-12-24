@@ -50,6 +50,10 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `Healthcheck` in `inspect` is what Docker gives: `StartInterval` is no longer missing from
+  `image inspect`, only what is set appears (no filled-in defaults), and a container shows its
+  own `--health-*` settings over the image's, also in the CLI. A Compose `healthcheck` with a
+  `test` now inherits the timings it does not set from the image.
 - A `connect` or a datagram to `0.0.0.0`, `::` or `::ffff:0.0.0.0` reaches the loopback, as on
   Linux, instead of failing with "cannot assign requested address". Health checks that dial the
   address their server listens on, as Mailpit's does, no longer report `unhealthy`.

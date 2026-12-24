@@ -851,13 +851,7 @@ pub fn inspect_json(arg: &str) -> Result<Value, String> {
         config["StopSignal"] = json!(cfg.stop_signal);
     }
     if let Some(h) = &cfg.health {
-        config["Healthcheck"] = json!({
-            "Test": h.listed(),
-            "Interval": h.interval.as_nanos() as u64,
-            "Timeout": h.time.as_nanos() as u64,
-            "StartPeriod": h.start.as_nanos() as u64,
-            "Retries": h.attempts,
-        });
+        config["Healthcheck"] = h.json();
     }
     Ok(json!({
         "Id": format!("sha256:{}", img.id),
@@ -981,6 +975,11 @@ pub fn commit(args: &[String]) -> i32 {
             cfg.cmd = e.cmd;
             cfg.env = e.env;
             cfg.health = e.health;
+            if m.health_off {
+                let mut off = crate::health::Health::new(Vec::new());
+                off.off = true;
+                cfg.health = Some(off);
+            }
             if e.workdir != "/" {
                 cfg.workdir = e.workdir;
             }

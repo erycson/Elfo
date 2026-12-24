@@ -508,11 +508,13 @@ fn command(r: &str, shell: &[String]) -> Vec<String> {
 }
 
 /// `HEALTHCHECK [--interval=..] [--timeout=..] [--start-period=..] [--retries=N] CMD ...` or `NONE`.
-fn healthcheck(rest: &str, shell: &[String]) -> Result<Option<crate::health::Health>, String> {
+fn healthcheck(rest: &str, shell: &[String]) -> Result<crate::health::Health, String> {
     use crate::health::{Health, duration};
     let mut r = rest.trim();
     if r == "NONE" {
-        return Ok(None);
+        let mut s = Health::new(Vec::new());
+        s.off = true;
+        return Ok(s);
     }
     let mut s = Health::new(Vec::new());
     while let Some(f) = r.strip_prefix("--") {
@@ -540,7 +542,7 @@ fn healthcheck(rest: &str, shell: &[String]) -> Result<Option<crate::health::Hea
         return Err("HEALTHCHECK CMD without a command".to_string());
     }
     s.test = command(cmd, shell);
-    Ok(Some(s))
+    Ok(s)
 }
 
 fn parent(c: &str) -> &str {
@@ -1784,7 +1786,7 @@ impl Builder<'_> {
             "COPY" | "ADD" => self.copy(e, inst, rest)?,
             // Metadata that only describes the image to whoever runs it.
             "HEALTHCHECK" => {
-                e.cfg.health = healthcheck(&expand(rest, &e.args)?, &e.shell)?;
+                e.cfg.health = Some(healthcheck(&expand(rest, &e.args)?, &e.shell)?);
             }
             "EXPOSE" => {
                 for w in split_words(&expand(rest, &e.args)?) {

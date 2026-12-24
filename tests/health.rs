@@ -351,3 +351,52 @@ fn reservations_do_not_count_against_the_memory_limit() {
     );
     clear(&[&home, &ctx]);
 }
+
+/// `Healthcheck` in inspect holds what is set, as Docker does: nanoseconds, no defaults, the
+/// container's own settings over the image's.
+#[test]
+fn inspect_gives_the_healthcheck_as_docker_does() {
+    let (home, ctx) = (folder("home-hcinspect"), folder("ctx-hcinspect"));
+    if !image(
+        &home,
+        &ctx,
+        "HEALTHCHECK --interval=3s --start-period=4s --start-interval=1s CMD true\n",
+    ) {
+        return;
+    }
+    let healthcheck = |name: &str| -> serde_json::Value {
+        let o = elfo(
+            &home,
+            &["inspect", "-f", "{{json .Config.Healthcheck}}", name],
+        );
+        assert!(o.status.success(), "{}", describe(&o));
+        serde_json::from_slice(&o.stdout).expect("JSON")
+    };
+    let of_image = serde_json::json!({"Test": ["CMD-SHELL", "true"], "Interval": 3_000_000_000u64,
+        "StartPeriod": 4_000_000_000u64, "StartInterval": 1_000_000_000u64});
+    assert_eq!(healthcheck("bb"), of_image);
+    for (name, flags) in [
+        ("plain", &[][..]),
+        (
+            "tuned",
+            &["--health-start-interval=2s", "--health-retries=5"],
+        ),
+        ("none", &["--no-healthcheck"]),
+    ] {
+        let args = [&["create", "--name", name], flags, &["bb", "true"]].concat();
+        let o = elfo(&home, &args);
+        assert!(o.status.success(), "{}", describe(&o));
+    }
+    assert_eq!(healthcheck("plain"), of_image);
+    let mut tuned = of_image.clone();
+    tuned["StartInterval"] = 2_000_000_000u64.into();
+    tuned["Retries"] = 5.into();
+    assert_eq!(healthcheck("tuned"), tuned);
+    let mut none = of_image;
+    none["Test"] = serde_json::json!(["NONE"]);
+    assert_eq!(healthcheck("none"), none);
+    for name in ["plain", "tuned", "none"] {
+        elfo(&home, &["rm", "-f", name]);
+    }
+    clear(&[&home, &ctx]);
+}
