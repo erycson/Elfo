@@ -86,19 +86,19 @@ pub struct Midi {
 }
 
 impl Midi {
-    fn new(raw: bool, id: u32) -> Midi {
-        let node = RamNode::new();
+    fn new(raw: bool, id: u32) -> Result<Midi, i64> {
+        let node = RamNode::new()?;
         let _ = node.write_at(0, &id.to_le_bytes());
         card::opened(id, &node);
-        Midi { node, raw }
+        Ok(Midi { node, raw })
     }
 
     pub fn seq() -> Result<Midi, i64> {
         sweep();
         let (id, _) = ask(OPEN_SEQ, crate::tree::my(), &[], &[]);
         u32::try_from(id)
-            .map(|id| Midi::new(false, id))
             .map_err(|_| id)
+            .and_then(|id| Midi::new(false, id))
     }
 
     /// The raw device, to write (`directions` 1), to read (2) or both.
@@ -109,7 +109,7 @@ impl Midi {
             let pid = crate::sys::getpid() as u32;
             let (id, _) = ask(OPEN_RAW, directions, &[preferred, pid], &[]);
             if let Ok(id) = u32::try_from(id) {
-                return Ok(Midi::new(true, id));
+                return Midi::new(true, id);
             }
             // A busy device is waited for.
             if id != -EAGAIN || without_wait {

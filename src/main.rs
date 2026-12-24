@@ -230,6 +230,7 @@ fn main() {
             let _ = signals::kill(group as u64, u64::from(signals::SIGWINCH));
         });
     }
+    process::die_on_panic();
     // `run` only returns on error (Ok carries Infallible), so the only case is Err.
     let Err(e) = match &image {
         Some((img, m, extra)) => loader::run_image(img, m, extra),

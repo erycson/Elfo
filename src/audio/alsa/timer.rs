@@ -51,10 +51,10 @@ pub struct Timer {
 }
 
 impl Timer {
-    pub fn new() -> Timer {
-        Timer {
-            node: RamNode::new(),
-        }
+    pub fn new() -> Result<Timer, i64> {
+        Ok(Timer {
+            node: RamNode::new()?,
+        })
     }
 
     pub fn export(&self) -> u64 {

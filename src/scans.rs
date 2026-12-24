@@ -66,7 +66,7 @@ fn entries() -> &'static mut Vector {
     // it points to is a zeroed (empty) vector that is never released.
     unsafe {
         if *root == 0 {
-            *root = common::allocate(size_of::<Vector>()).expect("common memory");
+            *root = common::sure(|| common::allocate(size_of::<Vector>()));
         }
         &mut *(*root as *mut Vector)
     }

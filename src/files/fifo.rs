@@ -45,8 +45,9 @@ fn registry() -> &'static mut common::Vector {
     // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::allocate_by(common::bus_base(), size_of::<common::Vector>())
-                .expect("common memory");
+            *p = common::sure(|| {
+                common::allocate_by(common::bus_base(), size_of::<common::Vector>())
+            });
         }
         &mut *(*p as *mut common::Vector)
     }
@@ -70,7 +71,10 @@ fn ring_of(key: u64) -> Result<u64, i64> {
         kept
     });
     let a = common::allocate_by(common::bus_base(), size_of::<Ring>()).ok_or(-ENOMEM)?;
-    registry().push((key, a)).expect("common memory");
+    if registry().push((key, a)).is_none() {
+        common::release(a, size_of::<Ring>());
+        return Err(-ENOMEM);
+    }
     Ok(a)
 }
 

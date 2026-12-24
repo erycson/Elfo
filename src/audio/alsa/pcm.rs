@@ -308,8 +308,8 @@ impl Pcm {
     pub fn new(capture: bool, without_wait: bool) -> Result<Arc<Pcm>, i64> {
         let pcm = Pcm {
             capture,
-            pages: RamNode::new(),
-            ring: RamNode::new(),
+            pages: RamNode::new()?,
+            ring: RamNode::new()?,
             stream: new_stream(),
             lock: Mutex::new(()),
         };
@@ -385,10 +385,11 @@ impl Pcm {
     }
 
     pub fn import(capture: bool, no: u64) -> Arc<Pcm> {
+        let pages = RamNode::receive(no);
         let mut pcm = Pcm {
             capture,
-            pages: RamNode::receive(no),
-            ring: RamNode::new(),
+            ring: Arc::clone(&pages),
+            pages,
             stream: 0,
             lock: Mutex::new(()),
         };

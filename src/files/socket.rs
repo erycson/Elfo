@@ -1185,10 +1185,11 @@ impl Socket {
     }
 
     /// AF_UNIX datagram that got a port.
-    fn register_port(&self) {
+    fn register_port(&self) -> Result<(), i64> {
         if self.channel().is_none() {
-            self.link_channel(scm_rights::port_channel(self.port()), 0);
+            self.link_channel(scm_rights::port_channel(self.port())?, 0);
         }
+        Ok(())
     }
 
     pub fn handle(&self) -> HANDLE {
@@ -1333,8 +1334,8 @@ impl Socket {
             }
             a.connect_host(&b.name_host()?)?;
             b.connect_host(&a.name_host()?)?;
-            a.register_port();
-            b.register_port();
+            a.register_port()?;
+            b.register_port()?;
             return Ok((a, b));
         }
         let listen = Self::new(AF_UNIX, kind, 0)?;
@@ -1367,7 +1368,7 @@ impl Socket {
         })();
         let _ = std::fs::remove_file(&file);
         let b = done?;
-        let c = scm_rights::new_channel();
+        let c = scm_rights::new_channel()?;
         a.link_channel(c, 0);
         scm_rights::assume(c, 1);
         b.link_channel(c, 1);
@@ -1802,7 +1803,7 @@ impl Socket {
                 }
             }
             std::fs::write(base.join(format!("p{port}.name")), &name).map_err(|_| -EIO)?;
-            self.register_port();
+            self.register_port()?;
         } else {
             let file = base.join(format!("s{k:016x}"));
             let h = unix_host(&file)?;
@@ -2265,7 +2266,7 @@ impl Socket {
             *lock(&self.pair) = end[2..].to_vec();
             // A server outside the container is not a guest: it gets no greeting.
             if self.kind != SOCK_DGRAM && !served_at(&h) {
-                let c = scm_rights::new_channel();
+                let c = scm_rights::new_channel()?;
                 let mut b = *b"elfoUNIX";
                 let mut m = Vec::new();
                 for x in [u64::from_le_bytes(b), u64::from(tree::root()), c] {
@@ -2533,8 +2534,7 @@ impl Socket {
         if self.name_host().is_err() {
             self.link_host(&loopback(0))?;
         }
-        self.register_port();
-        Ok(())
+        self.register_port()
     }
 
     fn send_to(&self, data: &[u8], destination: Option<&[u8]>) -> Result<usize, i64> {

@@ -2,6 +2,7 @@
 //! and child move together, as on Linux.
 
 use super::common::{self, Vector};
+use crate::sys::errno::ENOMEM;
 use std::convert::Infallible;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,15 +31,14 @@ fn position<'a>(p: u64) -> &'a mut Position {
 fn list(near: u64) -> &'static mut Vector {
     let at = &mut super::lists(near).positions;
     if *at == 0 {
-        *at = common::allocate_by(near, size_of::<Vector>()).expect("common memory");
+        *at = common::sure(|| common::allocate_by(near, size_of::<Vector>()));
     }
     // SAFETY: the block just made, or found, which is never freed.
     unsafe { &mut *(*at as *mut Vector) }
 }
 
-fn enlist(p: u64) {
+fn enlist(p: u64) -> Option<()> {
     common::enlist(list, p, |p| common::abandoned(&position(p).owners), free)
-        .expect("common memory");
 }
 
 /// Nobody has the position any more.
@@ -83,26 +83,29 @@ fn enter(owners: &mut Vector, pid: u32) {
     // SAFETY: the owners vector is of u32.
     if !unsafe { owners.slice::<u32>() }.contains(&pid) {
         // A process that was killed did not let go of it.
-        owners.push_of(pid, |&p| p).expect("common memory");
+        common::sure(|| owners.push_of(pid, |&p| p));
     }
 }
 
 impl Cursor {
-    pub fn new() -> Arc<Cursor> {
+    pub fn new() -> Result<Arc<Cursor>, i64> {
         Cursor::near(0)
     }
 
     /// A position in the same memory as `near` (0: the container's).
-    pub fn near(near: u64) -> Arc<Cursor> {
+    pub fn near(near: u64) -> Result<Arc<Cursor>, i64> {
         let _t = common::lock_at(near);
-        let p = common::allocate_by(near, size_of::<Position>()).expect("common memory");
+        let p = common::allocate_by(near, size_of::<Position>()).ok_or(-ENOMEM)?;
         enter(&mut position(p).owners, std::process::id());
-        enlist(p);
+        if enlist(p).is_none() {
+            free(p);
+            return Err(-ENOMEM);
+        }
         let c = Arc::new(Cursor(AtomicU64::new(p)));
         let mut a = OPEN.lock().expect("cursors mutex poisoned");
         a.retain(|w| w.strong_count() > 0);
         a.push(Arc::downgrade(&c));
-        c
+        Ok(c)
     }
 
     /// The locks that guard the position where it is now, and its address.
@@ -121,27 +124,23 @@ impl Cursor {
         if common::in_bus(old) || common::volume_of(old, root) {
             return;
         }
-        let new =
-            common::allocate_by(common::bus_base(), size_of::<Position>()).expect("common memory");
+        let new = common::sure(|| common::allocate_by(common::bus_base(), size_of::<Position>()));
         let (from, to) = (position(old), position(new));
         to.pos = from.pos;
         // SAFETY: u32 vector.
         for &pid in unsafe { from.owners.slice::<u32>() }.iter() {
-            to.owners.push(pid).expect("common memory");
+            common::sure(|| position(new).owners.push(pid));
         }
         from.owners.release::<u32>();
         common::delist(list(old), old);
-        enlist(new);
+        common::sure(|| enlist(new));
         from.moved.store(new, Ordering::Release);
     }
 
     /// A description on its way to another process (`SCM_RIGHTS`): counts as an owner.
     pub fn in_flight(&self) -> u64 {
         let (_t, _b, p) = self.locked();
-        position(p)
-            .owners
-            .push_of(0u32, |&p| p)
-            .expect("common memory");
+        common::sure(|| position(p).owners.push_of(0u32, |&p| p));
         p
     }
 
@@ -187,15 +186,23 @@ impl Drop for Cursor {
     }
 }
 
+fn open() -> Vec<Arc<Cursor>> {
+    let all = OPEN.lock().expect("cursors mutex poisoned");
+    all.iter().filter_map(Weak::upgrade).collect()
+}
+
+/// Before a fork: makes room for the child in what [`to_child`] writes. With the lock held.
+pub fn before_fork() -> Option<()> {
+    for c in &open() {
+        let (_t, _b, p) = c.locked();
+        position(p).owners.room_of(|&p: &u32| p)?;
+    }
+    Some(())
+}
+
 /// The fork's child starts holding the positions open here. With the lock held.
 pub fn to_child(child: u32) {
-    let open: Vec<Arc<Cursor>> = OPEN
-        .lock()
-        .expect("cursors mutex poisoned")
-        .iter()
-        .filter_map(Weak::upgrade)
-        .collect();
-    for c in &open {
+    for c in &open() {
         let (_t, _b, p) = c.locked();
         enter(&mut position(p).owners, child);
     }

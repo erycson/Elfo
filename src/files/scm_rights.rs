@@ -109,7 +109,7 @@ fn root() -> &'static mut Root {
     // SAFETY: header field; zero means "not created yet". The caller holds the lock.
     unsafe {
         if *p == 0 {
-            *p = allocate(size_of::<Root>()).expect("common memory");
+            *p = common::sure(|| allocate(size_of::<Root>()));
         }
         &mut *(*p as *mut Root)
     }
@@ -119,7 +119,7 @@ fn root() -> &'static mut Root {
 fn channels(_: u64) -> &'static mut Vector {
     let at = &mut root().channels;
     if *at == 0 {
-        *at = allocate(size_of::<Vector>()).expect("common memory");
+        *at = common::sure(|| allocate(size_of::<Vector>()));
     }
     // SAFETY: the block just made, or found, which is never freed.
     unsafe { &mut *(*at as *mut Vector) }
@@ -136,7 +136,7 @@ fn pending() -> &'static mut [Pending] {
 }
 
 fn put(owners: &mut Vector, pid: u32) {
-    owners.push_of(pid, |&p| p).expect("common memory");
+    common::sure(|| owners.push_of(pid, |&p| p));
 }
 
 fn remove(owners: &mut Vector, pid: u32) -> bool {
@@ -152,23 +152,26 @@ fn self_pid() -> u32 {
 }
 
 /// New channel, with this process on end 0 and end 1 in flight.
-pub fn new_channel() -> u64 {
+pub fn new_channel() -> Result<u64, i64> {
     let _t = lock();
-    let c = allocate(size_of::<Channel>()).expect("common memory");
+    let c = allocate(size_of::<Channel>()).ok_or(-ENOMEM)?;
     put(&mut channel(c).owners[0], self_pid());
     put(&mut channel(c).owners[1], 0);
     identify(c, 0);
     let ended = |c| channel(c).owners.iter().all(common::abandoned);
-    common::enlist(channels, c, ended, |c| {
+    let free = |c| {
         channel(c)
             .owners
             .iter_mut()
             .for_each(|o| o.release::<u32>());
         clear(c);
-    })
-    .expect("common memory");
+    };
+    if common::enlist(channels, c, ended, free).is_none() {
+        free(c);
+        return Err(-ENOMEM);
+    }
     ENDS.lock().expect("ends").push((c, 0));
-    c
+    Ok(c)
 }
 
 /// One more end in flight (`SCM_RIGHTS`).
@@ -225,7 +228,7 @@ pub fn listening() {
             v.remove::<(u32, u32)>(i);
         }
     }
-    v.push((self_pid(), tree::root())).expect("common memory");
+    common::sure(|| v.push((self_pid(), tree::root())));
 }
 
 /// The container of the listening process `pid` (host pid).
@@ -283,8 +286,8 @@ fn clear(c: u64) {
 }
 
 /// Channel of a datagram socket that has acquired a port.
-pub fn port_channel(port: u16) -> u64 {
-    let c = new_channel();
+pub fn port_channel(port: u16) -> Result<u64, i64> {
+    let c = new_channel()?;
     let _t = lock();
     remove(&mut channel(c).owners[1], 0);
     channel(c).port = u64::from(port);
@@ -297,9 +300,8 @@ pub fn port_channel(port: u16) -> u64 {
             v.remove::<(u32, u32)>(i);
         }
     }
-    v.push((u32::from(port), tree::root()))
-        .expect("common memory");
-    c
+    common::sure(|| v.push((u32::from(port), tree::root())));
+    Ok(c)
 }
 
 /// On process exit.
@@ -327,9 +329,7 @@ pub fn to_child(child: u32) {
             .copied()
             .collect();
         for (_, k, h) in my {
-            pkt.copies
-                .push_of((child, k, h), |c| c.0)
-                .expect("common memory");
+            common::sure(|| pkt.copies.push_of((child, k, h), |c| c.0));
         }
     }
 }
@@ -379,7 +379,7 @@ fn delivery(h: HANDLE, k: u32, to: u32, copies: &mut Vector) {
                 )
             };
             if ok != 0 {
-                copies.push((pid, k, new as u64)).expect("common memory");
+                common::sure(|| copies.push((pid, k, new as u64)));
             }
         });
     }
@@ -848,16 +848,16 @@ pub fn leftover() {
 fn register(key: u64, side: u64, mark: u64, end: u64) {
     let b = LEAVING.take();
     if b != 0 {
-        root()
-            .pending
-            .push(Pending {
+        // The bytes went out already.
+        common::sure(|| {
+            root().pending.push(Pending {
                 key,
                 side,
                 mark,
                 end,
                 package: b,
             })
-            .expect("common memory");
+        });
     }
 }
 

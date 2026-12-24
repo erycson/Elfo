@@ -11,6 +11,7 @@ pub(crate) mod patterns;
 
 use crate::files::{S_IFDIR, S_IFMT, S_IFREG};
 use crate::image::{self, Config, Node};
+use crate::job::Job;
 use crate::store;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1128,13 +1129,15 @@ fn run(
 /// Waits for a `RUN`; its output is part of the progress when somebody follows it.
 fn run_status(mut command: std::process::Command) -> std::io::Result<std::process::ExitStatus> {
     use std::process::Stdio;
+    // The command ends with its first process, as a container does: nothing that it left running
+    // holds the build, not even when that process died without a word.
     if !crate::progress::enabled() {
-        return command.status();
+        let (mut child, job) = Job::spawn(&mut command)?;
+        let status = child.wait();
+        job.end();
+        return status;
     }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let (mut child, job) = Job::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     fn follow(stream: u8, mut from: impl std::io::Read) {
         let mut buf = [0u8; 8192];
         while let Ok(n @ 1..) = from.read(&mut buf) {
@@ -1146,8 +1149,10 @@ fn run_status(mut command: std::process::Command) -> std::io::Result<std::proces
     std::thread::scope(|s| {
         s.spawn(move || follow(1, out));
         s.spawn(move || follow(2, err));
-    });
-    child.wait()
+        let status = child.wait();
+        job.end();
+        status
+    })
 }
 
 /// What a `FROM` line says.

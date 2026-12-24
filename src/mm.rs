@@ -1253,10 +1253,11 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     let (mut map, mut copy) = (None, None);
     let mut code = false;
     if anon && shared && prot & PROT_EXEC == 0 {
-        let node = RamNode::new();
-        if let Err(e) = node.set_len(len) {
-            return e;
-        }
+        let made = RamNode::new().and_then(|n| n.set_len(len).map(|()| n));
+        let node = match made {
+            Ok(node) => node,
+            Err(e) => return e,
+        };
         map = Some(Map {
             origin: Arc::new(Origin::Ram(node)),
             off: 0,

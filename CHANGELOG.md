@@ -57,6 +57,11 @@ All notable changes to this project are written here. The format follows
   process that ever ran. With 28,000 files that memory reached 930 MB after 1,100 processes; it now
   stays at 27 MB after 4,000. What killed processes left in the lists of open files, sockets,
   FIFOs, inotify and message queues is taken back too.
+- Without room in the memory its processes share, a container gets `ENOMEM` from `fork`, `open`,
+  `mkdir`, `link`, `rename` and the like, and goes on. A process that dies inside the loader no
+  longer stops the others with the lock it held: it ends as if by `SIGABRT`, with its message. A
+  `RUN` ends with its first process, so a build whose step dies fails with the exit code instead of
+  hanging.
 
 ## [0.2.2] - 2026-12-17
 

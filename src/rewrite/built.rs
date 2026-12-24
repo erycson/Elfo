@@ -58,7 +58,7 @@ fn list() -> &'static mut List {
     // to is a zeroed (empty) list that is never released.
     unsafe {
         if *root == 0 {
-            *root = common::allocate(size_of::<List>()).expect("common memory");
+            *root = common::sure(|| common::allocate(size_of::<List>()));
         }
         &mut *(*root as *mut List)
     }

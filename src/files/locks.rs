@@ -434,7 +434,7 @@ pub fn handed(at: u64, pid: u32) {
         Some(i) if pid == 0 => v.remove::<u32>(i),
         // SAFETY: as above.
         Some(i) => unsafe { v.slice::<u32>()[i] = pid },
-        None if pid != 0 => v.push_of(pid, |&p| p).expect("common memory"),
+        None if pid != 0 => common::sure(|| v.push_of(pid, |&p| p)),
         None => {}
     }
 }
@@ -536,12 +536,11 @@ impl Mark {
         let _b = common::bus_lock();
         let mut at = self.desc.holders.load(SeqCst);
         if at == 0 {
-            at = common::allocate_by(common::bus_base(), size_of::<Vector>())
-                .expect("common memory");
-            holders(at).push(std::process::id()).expect("common memory");
+            at = common::sure(|| common::allocate_by(common::bus_base(), size_of::<Vector>()));
+            common::sure(|| holders(at).push(std::process::id()));
             self.desc.holders.store(at, SeqCst);
         }
-        holders(at).push_of(0u32, |&p| p).expect("common memory");
+        common::sure(|| holders(at).push_of(0u32, |&p| p));
         at
     }
 

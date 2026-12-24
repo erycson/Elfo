@@ -132,7 +132,7 @@ pub fn open(node: Node, flags: u64) -> i64 {
         Node::Control => Ok(Sound::Control(Ctl::default())),
         Node::Playback => pcm(false),
         Node::Capture => pcm(true),
-        Node::Timer => Ok(Sound::Timer(Timer::new())),
+        Node::Timer => Timer::new().map(Sound::Timer),
         Node::Seq => Midi::seq().map(Sound::Midi),
         Node::RawMidi => {
             // `O_ACCMODE`: read only, write only or both.

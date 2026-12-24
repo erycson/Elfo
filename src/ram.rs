@@ -152,7 +152,7 @@ fn lists(near: u64) -> &'static mut Lists {
     // SAFETY: header field; zero means "not created yet".
     unsafe {
         if *p == 0 {
-            *p = common::allocate_by(near, size_of::<Lists>()).expect("common memory");
+            *p = common::sure(|| common::allocate_by(near, size_of::<Lists>()));
         }
         &mut *(*p as *mut Lists)
     }
@@ -205,12 +205,14 @@ pub(crate) fn attributes(a: u64) -> ((common::Lock, Option<common::BusLock>), *m
 }
 
 /// Copies the vector `from` into `to`, which is empty and already where it will stay.
-fn copy_vector<T: Copy>(from: &Vector, to: &mut Vector) {
+fn copy_vector<T: Copy>(from: &Vector, to: &mut Vector) -> Option<()> {
     *to = Vector::EMPTY;
+    to.room::<T>(from.len())?;
     // SAFETY: `from` was filled with `T`.
     for &x in unsafe { from.slice::<T>() }.iter() {
-        to.push(x).expect("common memory");
+        to.push(x)?;
     }
+    Some(())
 }
 
 /// Whether some process of the container of root `root` still runs.
@@ -229,7 +231,7 @@ pub(crate) fn any_alive(homes: &Vector) -> bool {
 /// Adds this container to `homes`, dropping those that ended.
 pub(crate) fn join_homes(homes: &mut Vector) {
     homes.retain(|&root: &u32| home_alive(root));
-    homes.push(crate::tree::root()).expect("common memory");
+    common::sure(|| homes.push(crate::tree::root()));
 }
 
 /// A file in RAM, as seen by this process. There is only one per file.
@@ -253,7 +255,7 @@ fn self_pid() -> u32 {
 fn enter(owners: &mut Vector, pid: u32) {
     // SAFETY: the owners vector is of u32.
     if !unsafe { owners.slice::<u32>() }.contains(&pid) {
-        owners.push_of(pid, |&p| p).expect("common memory");
+        common::sure(|| owners.push_of(pid, |&p| p));
     }
 }
 
@@ -291,18 +293,24 @@ fn open_held(copies: &Vector) -> Option<Section> {
 }
 
 /// Delivers the section to the processes that keep it.
-fn distribute(sec: &Section, copies: &mut Vector, owners: &mut Vector, homes: &Vector) {
+fn distribute(
+    sec: &Section,
+    copies: &mut Vector,
+    owners: &mut Vector,
+    homes: &Vector,
+) -> Option<()> {
     if lazy(copies.home()) {
         let mut roots = common::members(copies.home());
         roots.push(crate::tree::root());
         roots.sort_unstable();
         roots.dedup();
+        copies.room::<(u32, u32)>(roots.len())?;
         for pid in roots {
             if let Some(h) = sec.keep_in(pid) {
-                copies.push((pid, h)).expect("common memory");
+                copies.push((pid, h))?;
             }
         }
-        return;
+        return Some(());
     }
     let mut pids = common::processes(copies.home());
     // What is in the bus is held by processes of other containers too.
@@ -326,11 +334,13 @@ fn distribute(sec: &Section, copies: &mut Vector, owners: &mut Vector, homes: &V
             pids.push(pid);
         }
     }
+    copies.room::<(u32, u32)>(pids.len())?;
     for pid in pids {
         if let Some(h) = sec.delivery(pid) {
-            copies.push((pid, h)).expect("common memory");
+            copies.push((pid, h))?;
         }
     }
+    Some(())
 }
 
 /// Releases the segment: closes the section in each process. With the lock held.
@@ -376,6 +386,19 @@ fn zero(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, a: u64, b: u64) -> R
     Ok(())
 }
 
+/// Gives back the memory of a node, but not what its segments hold.
+fn release_node(n: &mut Node, no: u64) {
+    // SAFETY: the segments vector is of Seg.
+    for s in unsafe { n.segs.slice::<Seg>() } {
+        s.copies.release::<(u32, u32)>();
+    }
+    n.segs.release::<Seg>();
+    n.owners.release::<u32>();
+    n.target.release::<u8>();
+    n.homes.release::<u32>();
+    common::release(no, size_of::<Node>());
+}
+
 /// Deletes the file if nobody else names it or has it open. With the lock held.
 fn maybe_delete(no: u64) {
     // SAFETY: live node (it is in `all`).
@@ -391,16 +414,12 @@ fn maybe_delete(no: u64) {
     for s in unsafe { n.segs.slice::<Seg>() } {
         release_seg(s);
     }
-    n.segs.release::<Seg>();
-    n.owners.release::<u32>();
-    n.target.release::<u8>();
-    n.homes.release::<u32>();
     let t = all(no);
     // SAFETY: the nodes vector is of u64.
     if let Some(i) = unsafe { t.slice::<u64>() }.iter().position(|&x| x == no) {
         t.remove::<u64>(i);
     }
-    common::release(no, size_of::<Node>());
+    release_node(n, no);
 }
 
 /// The files of every heap this process maps.
@@ -450,9 +469,7 @@ pub fn adopt(heap: u64) {
                 continue;
             }
             if let Some(h) = open_held(&s.copies).and_then(|sec| sec.keep_in(self_pid())) {
-                s.copies
-                    .push_of((self_pid(), h), |c| c.0)
-                    .expect("common memory");
+                common::sure(|| s.copies.push_of((self_pid(), h), |c| c.0));
             }
         }
     }
@@ -469,9 +486,7 @@ fn own_copy(copies: &mut Vector) -> Option<u32> {
         .iter()
         .copied()
         .find_map(|(pid, h)| section::take_from(pid, h))?;
-    copies
-        .push_of((self_pid(), h), |c| c.0)
-        .expect("common memory");
+    common::sure(|| copies.push_of((self_pid(), h), |c| c.0));
     Some(h)
 }
 
@@ -521,16 +536,47 @@ pub fn scan() {
     }
 }
 
+/// The files this process has open, where they are now.
+fn open_here() -> Vec<u64> {
+    nodes()
+        .iter()
+        .filter(|(_, w)| w.strong_count() > 0)
+        .map(|(&no, _)| follow(no))
+        .collect()
+}
+
+/// Before a fork, with the lock held until [`to_child`]: makes room for the child in all that it
+/// writes, while the fork can still be refused.
+pub fn before_fork() -> Option<()> {
+    let _t = common::lock();
+    let open = open_here();
+    let _b = common::mapped_bus().map(|_| common::bus_lock());
+    for no in open {
+        // SAFETY: an open file is a live node.
+        unsafe { &mut *(no as *mut Node) }
+            .owners
+            .room_of(|&p: &u32| p)?;
+    }
+    for no in listed() {
+        if lazy(no) {
+            continue;
+        }
+        // SAFETY: node from the list; vector of Seg.
+        for s in unsafe { (*(no as *mut Node)).segs.slice::<Seg>() } {
+            if s.id != 0 {
+                s.copies.room_of(|c: &(u32, u32)| c.0)?;
+            }
+        }
+    }
+    cursor::before_fork()
+}
+
 /// In the parent, right after fork and still under the lock: the child starts holding what it inherited (open
 /// files, sections and positions). The inherited handles have the same value in the child as they have here.
 pub fn to_child(child: u32) {
     let _t = common::lock();
     // Following the files that moved maps the bus, before it is locked and listed.
-    let open: Vec<u64> = nodes()
-        .iter()
-        .filter(|(_, w)| w.strong_count() > 0)
-        .map(|(&no, _)| follow(no))
-        .collect();
+    let open = open_here();
     let _b = common::mapped_bus().map(|_| common::bus_lock());
     let mut living = Living::default();
     for no in listed() {
@@ -556,7 +602,7 @@ pub fn to_child(child: u32) {
                 pid != child && living.has(no, pid)
             });
             if let Some(h) = my.filter(|&h| section::inherited(h)) {
-                s.copies.push((child, h)).expect("common memory");
+                common::sure(|| s.copies.push((child, h)));
             }
         }
     }
@@ -619,9 +665,12 @@ fn create_seg(n: &mut Node, i: usize) -> Result<(), i64> {
         return Ok(());
     }
     let sec = section::create_reserve(n.step)?;
-    distribute(&sec, &mut s.copies, &mut n.owners, &n.homes);
     s.id = new_id();
     s.with = 0;
+    if distribute(&sec, &mut s.copies, &mut n.owners, &n.homes).is_none() {
+        release_seg(s);
+        return Err(-ENOMEM);
+    }
     Ok(())
 }
 
@@ -649,7 +698,11 @@ fn redo_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) -
         with: 0,
         copies: Vector::EMPTY,
     };
-    create_seg(n, i)?;
+    if let Err(e) = create_seg(n, i) {
+        // SAFETY: same; the segment stays as it was.
+        (unsafe { n.segs.slice::<Seg>() })[i] = old;
+        return Err(e);
+    }
     commit(n, l, i, stay.next_multiple_of(PAGE))?;
     let new = local(n, l, i)?.view;
     // SAFETY: [0, stay) is committed in both segments, which are distinct.
@@ -712,34 +765,43 @@ impl RamNode {
             std::ptr::copy_nonoverlapping(old as *const u8, new as *mut u8, size_of::<Node>());
             (&mut *(old as *mut Node), &mut *(new as *mut Node))
         };
-        copy_vector::<u32>(&n.owners, &mut m.owners);
-        copy_vector::<u8>(&n.target, &mut m.target);
-        m.segs = Vector::EMPTY;
-        // SAFETY: vector of Seg.
-        for (i, s) in unsafe { n.segs.slice::<Seg>() }.iter_mut().enumerate() {
-            let copy = Seg {
-                copies: Vector::EMPTY,
-                ..*s
-            };
-            m.segs.push(copy).ok_or(-ENOMEM)?;
-            // SAFETY: the element just pushed, where its copies stay.
-            let to = &mut unsafe { m.segs.slice::<Seg>() }[i].copies;
-            copy_vector::<(u32, u32)>(&s.copies, to);
-            s.copies.release::<(u32, u32)>();
-        }
+        (m.owners, m.target, m.segs, m.homes) =
+            (Vector::EMPTY, Vector::EMPTY, Vector::EMPTY, Vector::EMPTY);
         let private = common::ipc_namespace().is_none() && common::heap_base(old).is_none();
         let homes = if private {
             vec![crate::tree::root()]
         } else {
             common::members(old)
         };
-        m.homes = Vector::EMPTY;
-        for root in homes {
-            m.homes.push(root).ok_or(-ENOMEM)?;
+        let copied = (|| {
+            copy_vector::<u32>(&n.owners, &mut m.owners)?;
+            copy_vector::<u8>(&n.target, &mut m.target)?;
+            // SAFETY: vector of Seg.
+            for (i, s) in unsafe { n.segs.slice::<Seg>() }.iter().enumerate() {
+                let copy = Seg {
+                    copies: Vector::EMPTY,
+                    ..*s
+                };
+                m.segs.push(copy)?;
+                // SAFETY: the element just pushed, where its copies stay.
+                let to = &mut unsafe { m.segs.slice::<Seg>() }[i].copies;
+                copy_vector::<(u32, u32)>(&s.copies, to)?;
+            }
+            for &root in &homes {
+                m.homes.push(root)?;
+            }
+            all(new).push(new)
+        })();
+        if copied.is_none() {
+            release_node(m, new);
+            return Err(-ENOMEM);
         }
         m.origin = old;
         m.crossed = 1;
-        all(new).push(new).ok_or(-ENOMEM)?;
+        // SAFETY: vector of Seg; the handles are the new node's now.
+        for s in unsafe { n.segs.slice::<Seg>() } {
+            s.copies.release::<(u32, u32)>();
+        }
         let list = all(old);
         // SAFETY: the nodes vector is of u64.
         if let Some(i) = unsafe { list.slice::<u64>() }
@@ -757,32 +819,32 @@ impl RamNode {
 
     /// The position of a new open description of the file, where every container that reaches
     /// the file can use it.
-    pub fn cursor(&self) -> Arc<Cursor> {
+    pub fn cursor(&self) -> Result<Arc<Cursor>, i64> {
         Cursor::near(self.no())
     }
 
-    pub fn new() -> Arc<RamNode> {
+    pub fn new() -> Result<Arc<RamNode>, i64> {
         RamNode::create(0, S_IFREG | 0o644, step_configured())
     }
 
     /// File, directory or link, depending on the type in `mode`. No name yet.
-    pub fn with_mode(mode: u32) -> Arc<RamNode> {
+    pub fn with_mode(mode: u32) -> Result<Arc<RamNode>, i64> {
         RamNode::create(0, mode, step_configured())
     }
 
     /// The same, in the memory that holds `near` (that of a `tmpfs` volume).
-    fn near(near: u64, mode: u32) -> Arc<RamNode> {
+    fn near(near: u64, mode: u32) -> Result<Arc<RamNode>, i64> {
         RamNode::create(near, mode, step_configured())
     }
 
     #[cfg(test)]
     fn with_step(step: u64) -> Arc<RamNode> {
-        RamNode::create(0, S_IFREG | 0o644, step)
+        RamNode::create(0, S_IFREG | 0o644, step).expect("common memory")
     }
 
     /// A file without a name (memfd, the counter of an eventfd, the state of a timerfd), made
     /// where the processes of another container can use it when it is sent to them.
-    pub fn passable() -> Arc<RamNode> {
+    pub fn passable() -> Result<Arc<RamNode>, i64> {
         RamNode::near(common::bus_base(), S_IFREG | 0o644)
     }
 
@@ -866,16 +928,15 @@ impl RamNode {
                 if !copies.iter().any(|c| c.0 == root)
                     && let Some(h) = sec.delivery(root)
                 {
-                    s.copies.push_of((root, h), |c| c.0).expect("common memory");
+                    common::sure(|| s.copies.push_of((root, h), |c| c.0));
                 }
             }
         });
     }
 
-    fn create(near: u64, mode: u32, step: u64) -> Arc<RamNode> {
+    fn create(near: u64, mode: u32, step: u64) -> Result<Arc<RamNode>, i64> {
         let _t = common::lock_at(near);
-        let no =
-            common::allocate_by(near, size_of::<Node>()).expect("temp FS common memory exhausted");
+        let no = common::allocate_by(near, size_of::<Node>()).ok_or(-ENOMEM)?;
         let ino = new_id();
         // SAFETY: new block, zeroed (empty vectors).
         unsafe {
@@ -886,8 +947,11 @@ impl RamNode {
             // Only a memfd that asks accepts seals.
             n.seals = SEAL_SEAL;
         }
-        all(no).push(no).expect("common memory");
-        RamNode::local(no, ino)
+        if all(no).push(no).is_none() {
+            common::release(no, size_of::<Node>());
+            return Err(-ENOMEM);
+        }
+        Ok(RamNode::local(no, ino))
     }
 
     fn local(no: u64, ino: u64) -> Arc<RamNode> {
@@ -927,7 +991,7 @@ impl RamNode {
     /// A descriptor on its way to another process (`SCM_RIGHTS`) keeps the file.
     pub fn in_flight(&self) -> u64 {
         let _t = self.locked();
-        self.with(|n, _| n.owners.push(0u32).expect("common memory"));
+        self.with(|n, _| common::sure(|| n.owners.push(0u32)));
         self.no()
     }
 
@@ -1047,12 +1111,12 @@ impl RamNode {
         self.with(|n, _| String::from_utf8_lossy(unsafe { n.target.slice::<u8>() }).into_owned())
     }
 
-    pub fn define_target(&self, target: &str) {
+    pub fn define_target(&self, target: &str) -> Result<(), i64> {
         self.with(|n, _| {
-            for &b in target.as_bytes() {
-                n.target.push(b).expect("common memory");
-            }
-        });
+            n.target.room::<u8>(target.len())?;
+            target.bytes().try_for_each(|b| n.target.push(b))
+        })
+        .ok_or(-ENOMEM)
     }
 
     pub fn seals(&self) -> u32 {

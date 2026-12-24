@@ -162,7 +162,10 @@ pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<
                 return None;
             }
             let (host, limit) = can_be_born(&r, &key)?;
-            let no = RamNode::with_mode(S_IFREG | perm);
+            let no = match RamNode::with_mode(S_IFREG | perm) {
+                Ok(no) => no,
+                Err(e) => return Some(e),
+            };
             r.add(Input {
                 key,
                 host,
@@ -183,12 +186,16 @@ pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<
     {
         return Some(e);
     }
+    let pos = match Cursor::new() {
+        Ok(pos) => pos,
+        Err(e) => return Some(e),
+    };
     Some(install(
         &mut t.fds,
         Fd::Ram {
             mark: locks::Mark::ram(no.meta.ino),
             node: no,
-            pos: Cursor::new(),
+            pos,
             readable: acc != O_WRONLY,
             writable: acc != 0,
             append: flags & O_APPEND != 0,

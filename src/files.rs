@@ -202,10 +202,10 @@ fn new_table(root: PathBuf, tmpfs: &[String]) -> Table {
     let tmpfs: Vec<String> = tmpfs.iter().filter_map(|p| norm(p)).collect();
     let ram = Space::new();
     for p in &tmpfs {
-        ram.insert(
-            p.clone(),
-            RamEntry::Dir(RamNode::with_mode(S_IFDIR | 0o1777)),
-        );
+        // The first files there are.
+        RamNode::with_mode(S_IFDIR | 0o1777)
+            .and_then(|n| ram.insert(p.clone(), RamEntry::Dir(n)))
+            .expect("an empty temp FS");
     }
     Table {
         root,
@@ -270,7 +270,8 @@ pub fn share_volumes(
     for ((guest, _, nocopy), base) in volumes.iter().zip(bases) {
         let Some(guest) = norm(guest) else { continue };
         let (volume, fresh) = Space::volume(base);
-        with(|t| fill_volume(t, &guest, volume, fresh, *nocopy));
+        with(|t| fill_volume(t, &guest, volume, fresh, *nocopy))
+            .map_err(|e| format!("volume {guest}: errno {}", -e))?;
         crate::ram::adopt(base);
         mounted.push((guest, volume));
     }
@@ -377,7 +378,13 @@ fn copy_up(t: &mut Table, prefix: &str, entries: &[(String, RamEntry)]) -> Resul
 }
 
 /// Moves what the image has at `guest` into the volume if it is new, and hides it otherwise.
-fn fill_volume(t: &mut Table, guest: &str, volume: Space, fresh: bool, nocopy: bool) {
+fn fill_volume(
+    t: &mut Table,
+    guest: &str,
+    volume: Space,
+    fresh: bool,
+    nocopy: bool,
+) -> Result<(), i64> {
     let prefix = format!("{guest}/");
     let inside = t.ram.paths(&prefix);
     if fresh {
@@ -395,34 +402,37 @@ fn fill_volume(t: &mut Table, guest: &str, volume: Space, fresh: bool, nocopy: b
                 rest => rest.to_string(),
             };
             let old = entry.no();
-            let new = copies.entry(old.meta.ino).or_insert_with(|| {
+            let new = if let Some(new) = copies.get(&old.meta.ino) {
+                Arc::clone(new)
+            } else {
                 let attr = old.meta.attr();
-                let new = volume.file(attr.mode);
+                let new = volume.file(attr.mode)?;
                 if let RamEntry::File(_) = entry {
                     copy_contents(old, &new);
                 }
                 if let RamEntry::Link(_, target) = &entry {
-                    new.define_target(target);
+                    new.define_target(target)?;
                 }
                 new.meta.change(|a| {
                     let nlink = a.nlink;
                     *a = attr;
                     a.nlink = nlink;
                 });
+                copies.insert(old.meta.ino, Arc::clone(&new));
                 new
-            });
-            let new = Arc::clone(new);
+            };
             let entry = match entry {
                 RamEntry::Dir(_) => RamEntry::Dir(new),
                 RamEntry::Link(_, target) => RamEntry::Link(new, target),
                 RamEntry::File(_) => RamEntry::File(new),
             };
-            volume.insert(key, entry);
+            volume.insert(key, entry)?;
         }
     }
     for path in inside {
         t.ram.remove(&path);
     }
+    Ok(())
 }
 
 fn copy_contents(from: &RamNode, to: &RamNode) {
@@ -514,7 +524,7 @@ pub fn mount_volumes(volumes: Vec<Volume>) -> Result<(), String> {
         }
         // A single file has its own log of owners and modes too.
         permissions::register_root(&v.host);
-        with(|t| {
+        with(|t| -> Result<(), i64> {
             let mut acc = String::new();
             let parts = guest.split('/').filter(|c| !c.is_empty()).count();
             for (n, comp) in guest.split('/').filter(|c| !c.is_empty()).enumerate() {
@@ -524,13 +534,13 @@ pub fn mount_volumes(volumes: Vec<Volume>) -> Result<(), String> {
                     break;
                 }
                 if !t.ram.contains_key(&acc) {
-                    t.ram.insert(
-                        acc.clone(),
-                        RamEntry::Dir(RamNode::with_mode(S_IFDIR | 0o755)),
-                    );
+                    let dir = RamNode::with_mode(S_IFDIR | 0o755)?;
+                    t.ram.insert(acc.clone(), RamEntry::Dir(dir))?;
                 }
             }
-        });
+            Ok(())
+        })
+        .map_err(|e| format!("volume {guest}: errno {}", -e))?;
         vs.push(Volume { guest, ..v });
     }
     cache::register(vs.iter().filter_map(|v| v.cache.clone()).collect());
@@ -1110,7 +1120,8 @@ pub fn seed(
     target: Option<&str>,
 ) -> Result<(), String> {
     let key = norm(path).ok_or_else(|| format!("invalid path in image: {path}"))?;
-    let no = RamNode::with_mode(mode);
+    let failed = |e: i64| format!("{path}: errno {}", -e);
+    let no = RamNode::with_mode(mode).map_err(failed)?;
     no.meta.change(|a| {
         a.uid = uid;
         a.gid = gid;
@@ -1119,19 +1130,17 @@ pub fn seed(
         S_IFDIR => RamEntry::Dir(no),
         S_IFLNK => {
             let target = target.unwrap_or("");
-            no.define_target(target);
+            no.define_target(target).map_err(failed)?;
             RamEntry::Link(no, target.to_string())
         }
         _ => {
             if !data.is_empty() {
-                no.write_at(0, data)
-                    .map_err(|e| format!("{path}: errno {}", -e))?;
+                no.write_at(0, data).map_err(failed)?;
             }
             RamEntry::File(no)
         }
     };
-    with(|t| t.ram.insert(key, input));
-    Ok(())
+    with(|t| t.ram.insert(key, input)).map_err(failed)
 }
 
 /// Whether the container's filesystem has something at `path` itself (a link is not followed).
@@ -1772,10 +1781,14 @@ fn open_ram(
                     _ => return -EIO,
                 }
             } else {
-                let n: Node = t.ram.node(key, S_IFREG | perm);
-                t.ram
-                    .insert(key.to_string(), RamEntry::File(Arc::clone(&n)));
-                n
+                let made = t.ram.node(key, S_IFREG | perm).and_then(|n| {
+                    let entry = RamEntry::File(Arc::clone(&n));
+                    t.ram.insert(key.to_string(), entry).map(|()| n)
+                });
+                match made {
+                    Ok(n) => n,
+                    Err(e) => return e,
+                }
             }
         }
     };
@@ -1792,11 +1805,15 @@ fn open_ram(
     {
         return e;
     }
+    let pos = match node.cursor() {
+        Ok(pos) => pos,
+        Err(e) => return e,
+    };
     install(
         &mut t.fds,
         Fd::Ram {
             mark: locks::Mark::ram(node.meta.ino),
-            pos: node.cursor(),
+            pos,
             node,
             readable: acc != O_WRONLY,
             writable: writing,
@@ -2495,12 +2512,15 @@ fn install_with(entry: Fd, cloexec: bool) -> i64 {
 
 /// memfd_create: an unnamed RAM file.
 pub fn memfd(name: &str, cloexec: bool, sealable: bool) -> i64 {
-    let node = RamNode::passable();
+    let made = RamNode::passable().and_then(|n| n.cursor().map(|c| (n, c)));
+    let (node, node_cursor) = match made {
+        Ok(made) => made,
+        Err(e) => return e,
+    };
     node.meta.change(|a| a.mode = S_IFREG | 0o777);
     if sealable {
         node.define_seals(0);
     }
-    let node_cursor = node.cursor();
     let entry = Fd::Ram {
         mark: locks::Mark::ram(node.meta.ino),
         node,
@@ -4190,12 +4210,17 @@ mod tests {
     #[test]
     fn ram_directory_lists_only_direct_children() {
         let t = table(&["/tmp"]);
-        let dir = RamEntry::Dir(RamNode::with_mode(S_IFDIR | 0o755));
-        t.ram.insert("/tmp/a".into(), dir);
+        let dir = RamEntry::Dir(RamNode::with_mode(S_IFDIR | 0o755).unwrap());
+        t.ram.insert("/tmp/a".into(), dir).unwrap();
         t.ram
-            .insert("/tmp/a/b.txt".into(), RamEntry::File(RamNode::new()));
+            .insert(
+                "/tmp/a/b.txt".into(),
+                RamEntry::File(RamNode::new().unwrap()),
+            )
+            .unwrap();
         t.ram
-            .insert("/tmp/c".into(), RamEntry::File(RamNode::new()));
+            .insert("/tmp/c".into(), RamEntry::File(RamNode::new().unwrap()))
+            .unwrap();
         assert!(ram_is_dir(&t, "/tmp"));
         assert!(ram_is_dir(&t, "/tmp/a"));
         assert!(!ram_is_dir(&t, "/tmp/c"));
@@ -4230,13 +4255,13 @@ mod tests {
 
     #[test]
     fn ram_write_extends_with_zeros_and_reads_back() {
-        let n = RamNode::new();
+        let n = RamNode::new().unwrap();
         assert_eq!(n.write_at(2, b"ab"), Ok(2));
         assert_eq!(n.size(), 4);
         let mut buf = [0u8; 4];
         assert_eq!(n.read_at(0, &mut buf), 4);
         assert_eq!(buf, [0, 0, b'a', b'b']);
-        let pos = Cursor::new();
+        let pos = Cursor::new().unwrap();
         *pos.lock().unwrap() = 3;
         let mut one = [0u8; 4];
         assert_eq!(ram_read(&n, &pos, &mut one), 1);

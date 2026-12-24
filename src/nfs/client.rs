@@ -176,31 +176,34 @@ fn learn(node: &Arc<RamNode>, s: &Seen) {
 }
 
 /// Gives the file the broker found the name `name` of its mount's namespace.
-fn bind(mount: &Mount, name: &str, f: &Found) {
+fn bind(mount: &Mount, name: &str, f: &Found) -> Result<(), i64> {
     let file = id(mount.index, f.handle);
     let kind = f.stat.mode & 0o170_000;
     let current = mount.space.local_get(name).map(|e| Arc::clone(e.no()));
     let node = match current {
         Some(n) if n.remote() == file => n,
         _ => {
-            let node = RamNode::of_remote(file).unwrap_or_else(|| {
-                let node = mount.space.file(f.stat.mode);
+            let node = if let Some(node) = RamNode::of_remote(file) {
+                node
+            } else {
+                let node = mount.space.file(f.stat.mode)?;
                 node.define_remote(file);
                 if kind == 0o120_000 {
-                    node.define_target(&String::from_utf8_lossy(&f.target));
+                    node.define_target(&String::from_utf8_lossy(&f.target))?;
                 }
                 node
-            });
+            };
             let entry = match kind {
                 0o040_000 => RamEntry::Dir(Arc::clone(&node)),
                 0o120_000 => RamEntry::Link(Arc::clone(&node), node.target()),
                 _ => RamEntry::File(Arc::clone(&node)),
             };
-            mount.space.insert(name.to_string(), entry);
+            mount.space.insert(name.to_string(), entry)?;
             node
         }
     };
     learn(&node, &f.stat);
+    Ok(())
 }
 
 /// Drops the name and what was seen below it.
@@ -225,7 +228,8 @@ pub fn refresh(path: &str) {
     let mut m = request(op::LOOKUP);
     m.u32(mount.index).bytes(rest.as_bytes());
     match call(&m.0).and_then(|r| found(&mut In(&r))) {
-        Ok(f) => bind(mount, &name_of(rest), &f),
+        // Without memory for it, the file is one not seen yet.
+        Ok(f) => drop(bind(mount, &name_of(rest), &f)),
         Err(e) if e != -EIO => unbind(mount, &name_of(rest)),
         // A server that does not answer changes nothing of what was seen.
         Err(_) => {}
@@ -253,7 +257,9 @@ pub fn refresh_dir(prefix: &str) {
             continue;
         }
         let name = format!("{dir}{name}");
-        bind(mount, &name, &f);
+        if bind(mount, &name, &f).is_err() {
+            break;
+        }
         listed.push(name);
     }
     for (name, _) in mount.space.local_children(&dir) {

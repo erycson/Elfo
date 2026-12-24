@@ -316,9 +316,8 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                     if nfs::is_remote(&key) {
                         return nfs::create(&key, S_IFDIR | mode, "");
                     }
-                    t.ram
-                        .insert(key.clone(), RamEntry::Dir(t.ram.node(&key, S_IFDIR | mode)));
-                    return Ok(());
+                    let dir = t.ram.node(&key, S_IFDIR | mode)?;
+                    return t.ram.insert(key, RamEntry::Dir(dir));
                 }
                 let p = resolve(&t.root, g)?;
                 let _creation = permissions::Creation::start();
@@ -521,8 +520,11 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<
     let prefix = format!("{a}/");
     let children = t.ram.paths(&prefix);
     for k in children.into_iter().chain([a.to_string()]) {
-        if let Some(e) = t.ram.remove(&k) {
-            t.ram.insert(format!("{b}{}", &k[a.len()..]), e);
+        let to = format!("{b}{}", &k[a.len()..]);
+        // Under both names for a moment, so that nothing is lost when there is no memory.
+        if let Some(e) = t.ram.local_get(&k) {
+            t.ram.insert(to, e)?;
+            t.ram.remove(&k);
         }
     }
     Ok(())
@@ -591,8 +593,8 @@ fn link_names(origin: &str, to_fd: u64, to: &str) -> Result<(), i64> {
             if nfs::is_remote(&a) {
                 nfs::link(&a, &b)?;
             }
+            t.ram.insert(b, RamEntry::File(Arc::clone(&n)))?;
             n.meta.change(|x| x.nlink += 1);
-            t.ram.insert(b, RamEntry::File(n));
             Ok(())
         }
         (None, None) => {
@@ -631,10 +633,9 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
                     if nfs::is_remote(&key) {
                         return nfs::create(&key, S_IFLNK | 0o777, target);
                     }
-                    let m = t.ram.node(&key, S_IFLNK | 0o777);
-                    m.define_target(target);
-                    t.ram.insert(key, RamEntry::Link(m, target.to_string()));
-                    return Ok(());
+                    let m = t.ram.node(&key, S_IFLNK | 0o777)?;
+                    m.define_target(target)?;
+                    return t.ram.insert(key, RamEntry::Link(m, target.to_string()));
                 }
                 let p = resolve(&t.root, g)?;
                 let limit = volume_of(g).map_or_else(|| t.root.clone(), |(v, _)| v.host.clone());
@@ -938,10 +939,9 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                     if nfs::is_remote(&key) {
                         return nfs::create(&key, kind | perm, "");
                     }
-                    let n = t.ram.node(&key, S_IFREG | 0o644);
+                    let n = t.ram.node(&key, S_IFREG | 0o644)?;
                     n.meta.change(|a| a.mode = kind | perm);
-                    t.ram.insert(key, RamEntry::File(n));
-                    return Ok(());
+                    return t.ram.insert(key, RamEntry::File(n));
                 }
                 let p = resolve(&t.root, g)?;
                 let f = super::disk::create_new(&p).map_err(|e| io_errno(&e))?;

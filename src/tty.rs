@@ -294,7 +294,18 @@ pub fn apply_output(t: Term) {
 
 /// Gives the console back as it was.
 pub fn restore() {
-    if let Some((i, o)) = SAVED.lock().expect("tty mutex poisoned").take() {
+    put_back(SAVED.lock().expect("tty mutex poisoned").take());
+}
+
+/// The same for a process that dies in a panic, which waits for nobody.
+pub fn restore_now() {
+    if let Ok(mut saved) = SAVED.try_lock() {
+        put_back(saved.take());
+    }
+}
+
+fn put_back(saved: Option<(u32, u32)>) {
+    if let Some((i, o)) = saved {
         // SAFETY: the modes the console had when it was grabbed.
         unsafe {
             SetConsoleMode(std_handle(STD_INPUT_HANDLE), i);

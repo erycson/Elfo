@@ -703,3 +703,39 @@ fn mapped_code_is_shared_and_private() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// A `RUN` whose process dies in the loader, with another left running that holds its output: the
+/// build fails and says so, and does not wait for what is left.
+#[test]
+fn a_run_that_dies_fails_the_build() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let (home, ctx) = (folder("home-dies"), folder("ctx-dies"));
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nRUN [\"/bin/busybox\",\"sh\",\"-c\",\
+         \"/bin/busybox sleep 120 & (/bin/busybox true; echo on); exit $?\"]\n",
+    )
+    .expect("write");
+    for progress in ["plain", "quiet"] {
+        let start = std::time::Instant::now();
+        let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(["build", "-t", "dies", "--progress", progress])
+            .arg(&ctx)
+            .env("ELFO_HOME", &home)
+            .env("ELFO_DIE_IN_FORK", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the loader");
+        assert_eq!(o.status.code(), Some(1), "{progress}: {}", describe(&o));
+        let error = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            error.contains("did not complete successfully: exit code: 134"),
+            "{progress}: {error}"
+        );
+        assert!(start.elapsed().as_secs() < 60, "it waited for the sleep");
+    }
+}

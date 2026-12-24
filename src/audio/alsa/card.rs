@@ -26,7 +26,7 @@ fn card() -> &'static mut Card {
     // SAFETY: field of the header; the block is zeroed and lives as long as the container.
     unsafe {
         if *root == 0 {
-            *root = common::allocate(size_of::<Card>()).expect("common memory");
+            *root = common::sure(|| common::allocate(size_of::<Card>()));
         }
         &mut *(*root as *mut Card)
     }

@@ -10,6 +10,7 @@
 //! (FIFOs, inotify) and the addresses of the volumes' heaps.
 
 use crate::section;
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{
@@ -117,6 +118,8 @@ struct Heap {
     base: u64,
     /// Bytes it may use: [`SIZE`], or less for a test ([`VAR_LIMIT`]).
     limit: u64,
+    /// The last of those bytes, which only [`sure`] gets.
+    reserve: u64,
     /// Wakes one of those waiting for the lock.
     free: HANDLE,
 }
@@ -132,11 +135,14 @@ fn limit() -> u64 {
     std::env::var(VAR_LIMIT)
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .map_or(SIZE, |kb| (kb << 10).clamp(GRAIN, SIZE))
+        .map_or(SIZE, |kb| {
+            (kb << 10).next_multiple_of(GRAIN).clamp(GRAIN, SIZE)
+        })
 }
 
+static HEAP: OnceLock<Heap> = OnceLock::new();
+
 fn heap() -> &'static Heap {
-    static HEAP: OnceLock<Heap> = OnceLock::new();
     HEAP.get_or_init(|| match namespace() {
         Some(n) => open(Some(n), Some(SHARED_AT)),
         None => open(None, None),
@@ -290,10 +296,12 @@ fn open(tag: Option<&str>, at: Option<u64>) -> Heap {
     if tag.is_some() {
         std::mem::forget(section);
     }
+    // What containers share is never cut: it is not only this one's.
+    let limit = if tag.is_none() { limit() } else { SIZE };
     Heap {
         base,
-        // What containers share is never cut: it is not only this one's.
-        limit: if tag.is_none() { limit() } else { SIZE },
+        limit,
+        reserve: RESERVE.min(limit / 8),
         free,
     }
 }
@@ -432,7 +440,7 @@ fn prune(members: &mut Vector) {
 /// Adds this container's root to the users of a heap, dropping those that ended.
 fn join_members(members: &mut Vector) {
     prune(members);
-    members.push(std::process::id()).expect("common memory");
+    sure(|| members.push(std::process::id()));
 }
 
 /// Where the list of files of a volume is (0 = not filled yet). With the lock held.
@@ -565,6 +573,15 @@ fn take(h: &Heap, me: u64) {
     }
 }
 
+/// Does the calling thread hold the lock? Only of the heaps already in use.
+pub fn held() -> bool {
+    let me = me();
+    HEAP.get()
+        .into_iter()
+        .chain(BUS.get())
+        .any(|h| owner(h).load(Ordering::Relaxed) & !CONTENDED == me)
+}
+
 pub fn lock() -> Lock {
     let me = me();
     for h in heaps() {
@@ -599,6 +616,28 @@ fn class(bytes: usize) -> u32 {
     bytes.next_power_of_two().trailing_zeros().max(SMALLER)
 }
 
+/// What is kept for the small lists that cannot be refused. What a guest makes the most of
+/// (files, names, segments, sockets) stops before it, with an error for the guest.
+const RESERVE: u64 = 1 << 20;
+
+thread_local! {
+    /// This thread is inside [`sure`].
+    static SURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Does what needs a few more bytes and has no way to fail: a process that takes what it
+/// inherited, a place in a list of holders. It may use what the rest leaves ([`RESERVE`]).
+/// `f` allocates before it changes anything.
+pub fn sure<T>(mut f: impl FnMut() -> Option<T>) -> T {
+    f().or_else(|| {
+        let before = SURE.replace(true);
+        let r = f();
+        SURE.set(before);
+        r
+    })
+    .expect("common memory")
+}
+
 /// Zeroed block of at least `bytes` (aligned to 16). With the lock held.
 pub fn allocate(bytes: usize) -> Option<u64> {
     allocate_by(0, bytes)
@@ -622,15 +661,35 @@ pub fn allocate_by(near: u64, bytes: usize) -> Option<u64> {
             (free_slot as *mut u8).write_bytes(0, size as usize);
             return Some(free_slot);
         }
+        let sure = SURE.get();
         let begin = (*c).top;
-        let end = begin.checked_add(size).filter(|&f| f <= h.limit)?;
-        if end > (*c).with {
-            let new = end.next_multiple_of(GRAIN);
-            section::commit(h.base + (*c).with, new - (*c).with).ok()?;
-            (*c).with = new;
+        let limit = h.limit - if sure { 0 } else { h.reserve };
+        if let Some(end) = begin.checked_add(size).filter(|&f| f <= limit) {
+            // A little ahead, for `sure` not to depend on what Windows still has.
+            let ahead = (end + GRAIN).min(h.limit);
+            if ahead > (*c).with {
+                let new = ahead.next_multiple_of(GRAIN);
+                let with = (*c).with;
+                if section::commit(h.base + with, new - with).is_ok() {
+                    (*c).with = new;
+                }
+            }
+            if (if sure { end } else { ahead }) <= (*c).with {
+                (*c).top = end;
+                return Some(h.base + begin);
+            }
         }
-        (*c).top = end;
-        Some(h.base + begin)
+        // No more room at the end: a bigger block that was returned is cut in halves.
+        let from = (i + 1..CLASSES).find(|&j| (*c).free[j] != 0)?;
+        let block = (*c).free[from];
+        (*c).free[from] = (block as *const u64).read();
+        for j in i..from {
+            let half = block + (1 << (j as u32 + SMALLER));
+            (half as *mut u64).write((*c).free[j]);
+            (*c).free[j] = half;
+        }
+        (block as *mut u8).write_bytes(0, size as usize);
+        Some(block)
     }
 }
 
@@ -664,7 +723,7 @@ fn private() -> *mut Private {
     static PRIVATE: OnceLock<u64> = OnceLock::new();
     let a = *PRIVATE.get_or_init(|| {
         let _t = lock();
-        allocate(size_of::<Private>()).expect("common memory")
+        sure(|| allocate(size_of::<Private>()))
     });
     a as *mut Private
 }
@@ -842,15 +901,30 @@ impl Vector {
     /// yet). A process that is killed does not take itself out, so before the list grows whoever
     /// adds to it drops the ones that ended: it stays within twice the most that lived at once.
     pub fn push_of<T: Copy>(&mut self, v: T, pid: impl Fn(&T) -> u32) -> Option<()> {
+        self.room_of(pid)?;
+        self.push(v)
+    }
+
+    /// The first half of [`Self::push_of`]: the next push fits.
+    pub fn room_of<T: Copy>(&mut self, pid: impl Fn(&T) -> u32) -> Option<()> {
         if self.full() {
             let me = std::process::id();
             self.retain(|x: &T| matches!(pid(x), p if p == 0 || p == me || !crate::tree::gone(p)));
             // With most of it still alive, growing is cheaper than asking again next time.
-            if self.len * 2 > self.cap {
+            if self.len * 2 > self.cap || self.cap == 0 {
                 self.grow::<T>()?;
             }
         }
-        self.push(v)
+        Some(())
+    }
+
+    /// Makes the next `more` pushes fit.
+    pub fn room<T>(&mut self, more: usize) -> Option<()> {
+        let need = self.len + more as u64;
+        if need > self.cap {
+            self.grow_to::<T>(need.max(self.cap * 2).max(4))?;
+        }
+        Some(())
     }
 
     /// Keeps the elements `keep` picks, in order.
@@ -868,8 +942,11 @@ impl Vector {
         self.len = kept as u64;
     }
 
-    fn grow<T: Copy>(&mut self) -> Option<()> {
-        let cap = (self.cap * 2).max(4);
+    fn grow<T>(&mut self) -> Option<()> {
+        self.grow_to::<T>((self.cap * 2).max(4))
+    }
+
+    fn grow_to<T>(&mut self, cap: u64) -> Option<()> {
         let new = allocate_by(self.home(), cap as usize * size_of::<T>())?;
         // SAFETY: distinct blocks with at least `len` elements.
         unsafe {

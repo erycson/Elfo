@@ -136,7 +136,7 @@ fn reg() -> &'static mut Reg {
     // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<Reg>()).expect("common memory");
+            *p = common::sure(|| common::allocate(size_of::<Reg>()));
         }
         &mut *(*p as *mut Reg)
     }
@@ -257,7 +257,7 @@ pub fn shmget(key: u64, size: u64, flags: u64) -> i64 {
                 return Err(-EINVAL);
             }
             let len = size.div_ceil(PAGE) * PAGE;
-            let node = RamNode::new();
+            let node = RamNode::new()?;
             node.set_len(len)?;
             Ok((node.in_flight(), size))
         },
@@ -1338,10 +1338,7 @@ impl QueueMq {
     /// For `SCM_RIGHTS`: the descriptor in flight holds the queue.
     pub fn in_flight(&self) -> u64 {
         let _t = lock_mq();
-        mq(self.q)
-            .owners
-            .push_of(0u32, |&p| p)
-            .expect("common memory");
+        common::sure(|| mq(self.q).owners.push_of(0u32, |&p| p));
         self.q
     }
 
@@ -1349,7 +1346,7 @@ impl QueueMq {
     pub fn arrived(q: u64, read: bool, write: bool) -> QueueMq {
         let _t = lock_mq();
         let m = mq(q);
-        m.owners.push_of(self_pid(), |&p| p).expect("common memory");
+        common::sure(|| m.owners.push_of(self_pid(), |&p| p));
         disown(m, 0);
         MQ_LOCAL.lock().expect("local mqs").push(q);
         QueueMq { q, read, write }
@@ -1406,7 +1403,7 @@ pub fn to_child(child: u32) {
     }
     let _t = lock_mq();
     for q in local {
-        mq(q).owners.push_of(child, |&p| p).expect("common memory");
+        common::sure(|| mq(q).owners.push_of(child, |&p| p));
     }
 }
 
@@ -1429,7 +1426,7 @@ fn uts_names() -> &'static mut [Name; 2] {
     // SAFETY: field of the container's block; zero means "not created yet".
     unsafe {
         if *p == 0 {
-            *p = common::allocate(size_of::<[Name; 2]>()).expect("common memory");
+            *p = common::sure(|| common::allocate(size_of::<[Name; 2]>()));
         }
         &mut *(*p as *mut [Name; 2])
     }

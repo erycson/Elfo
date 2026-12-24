@@ -107,8 +107,7 @@ fn table() -> &'static mut Vector {
     // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::allocate_by(common::bus_base(), size_of::<Vector>())
-                .expect("shared memory");
+            *p = common::sure(|| common::allocate_by(common::bus_base(), size_of::<Vector>()));
         }
         &mut *(*p as *mut Vector)
     }
@@ -124,7 +123,7 @@ fn put(r: Reg) {
     match regs().binary_search_by_key(&r.key(), Reg::key) {
         Ok(i) => regs()[i] = r,
         Err(i) => {
-            table().insert(i, r).expect("shared memory");
+            common::sure(|| table().insert(i, r));
         }
     }
 }

@@ -90,7 +90,7 @@ impl Object {
     }
 
     pub fn event(initial: u64, semaphore: bool, without_wait: bool) -> Result<Arc<Object>, i64> {
-        let node = RamNode::passable();
+        let node = RamNode::passable()?;
         write(&node, [initial])?;
         Ok(Object::new(Kind::Event { node, semaphore }, without_wait))
     }
@@ -99,7 +99,7 @@ impl Object {
         if sys::clock(clock).is_none() {
             return Err(-EINVAL);
         }
-        let node = RamNode::passable();
+        let node = RamNode::passable()?;
         write(&node, [0, 0])?;
         Ok(Object::new(Kind::Clock { node, clock }, without_wait))
     }

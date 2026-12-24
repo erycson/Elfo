@@ -3,6 +3,7 @@
 use super::RamNode;
 use super::common::{self, Vector};
 use crate::files::{S_IFDIR, S_IFLNK, S_IFMT};
+use crate::sys::errno::ENOMEM;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -85,7 +86,7 @@ pub struct Space(u64);
 impl Space {
     pub fn new() -> Space {
         let _t = common::lock();
-        Space(common::allocate(size_of::<Vector>()).expect("common memory"))
+        Space(common::sure(|| common::allocate(size_of::<Vector>())))
     }
 
     /// Makes /dev/shm the IPC namespace's: the first container's is everyone's.
@@ -130,7 +131,7 @@ impl Space {
         unsafe {
             let fresh = *root == 0;
             if fresh {
-                *root = common::allocate_by(base, size_of::<Vector>()).expect("common memory");
+                *root = common::sure(|| common::allocate_by(base, size_of::<Vector>()));
             }
             (Space(*root), fresh)
         }
@@ -147,12 +148,12 @@ impl Space {
     }
 
     /// A new file in this list's memory.
-    pub fn file(self, mode: u32) -> Arc<RamNode> {
+    pub fn file(self, mode: u32) -> Result<Arc<RamNode>, i64> {
         RamNode::near(self.0, mode)
     }
 
     /// A new file for a name at `path`: in the memory of the volume there, if there is one.
-    pub fn node(self, path: &str, mode: u32) -> Arc<RamNode> {
+    pub fn node(self, path: &str, mode: u32) -> Result<Arc<RamNode>, i64> {
         match mounted(path) {
             Some((m, _)) => Space(m.1).file(mode),
             None => RamNode::with_mode(mode),
@@ -196,21 +197,22 @@ impl Space {
     }
 
     /// Gives the file the name `path` (taking it from whoever had it).
-    pub fn insert(&self, path: String, e: RamEntry) {
+    pub fn insert(&self, path: String, e: RamEntry) -> Result<(), i64> {
         let _t = common::lock();
         let no = e.no();
-        no.name(true);
         let (space, inside) = self.of(&path);
         let b = inside.as_bytes();
         match space.search(b) {
             Ok(i) => {
+                no.name(true);
                 let stale = space.name(i);
                 // SAFETY: list of `Name`; `i` exists.
                 (unsafe { space.list().slice::<Name>() })[i].no = no.number();
                 RamNode::open(stale.no).name(false);
             }
             Err(i) => {
-                let text = common::allocate_by(space.0, b.len()).expect("common memory");
+                space.list().room::<Name>(1).ok_or(-ENOMEM)?;
+                let text = common::allocate_by(space.0, b.len()).ok_or(-ENOMEM)?;
                 // SAFETY: new block of at least `b.len()` bytes.
                 unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), text as *mut u8, b.len()) };
                 let name = Name {
@@ -218,9 +220,11 @@ impl Space {
                     len: b.len() as u64,
                     no: no.number(),
                 };
-                space.list().insert(i, name).expect("common memory");
+                space.list().insert(i, name).ok_or(-ENOMEM)?;
+                no.name(true);
             }
         }
+        Ok(())
     }
 
     /// Removes the name. The file lives as long as the returned one (or another open one) exists.

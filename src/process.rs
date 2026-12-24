@@ -18,7 +18,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WriteFile,
 };
 use windows_sys::Win32::System::Console::{
     AttachConsole, FreeConsole, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
@@ -54,6 +54,7 @@ const CLD_CONTINUED: u32 = 6;
 /// Marks, in the Windows exit code, a death by signal (the number sits in the low byte).
 const BY_SIGNAL: u32 = 0xE1F0_0000;
 const STATUS_PROCESS_CLONED: i32 = 0x129;
+const STATUS_NO_MEMORY: i32 = 0xC000_0017_u32 as i32;
 const INHERIT_HANDLES: u32 = 2;
 const PROCESS_HANDLE_INFORMATION: i32 = 51;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
@@ -286,9 +287,12 @@ fn clone_process(
     // Threads that `for_world` does not see (one starting or ending, or one of Windows) also use
     // these locks. The clone leaves them free in the child, but not their lists of waiters.
     let locks = [heap_lock(), Some(peb_lock(0x38)), Some(peb_lock(0x110))];
-    let mut st = run();
+    // Refused while there is nothing to undo: the lists of the parent take the child afterwards.
+    let room = crate::ram::before_fork().is_some();
+    assert!(!dies_in_fork(), "told to die in fork");
+    let mut st = if room { run() } else { STATUS_NO_MEMORY };
     // The limit may be taken by a child that was reaped and is not gone yet.
-    if st < 0 && wait_dying() {
+    if st < 0 && room && wait_dying() {
         st = run();
     }
     if st == STATUS_PROCESS_CLONED {
@@ -810,6 +814,65 @@ pub fn die_by_signal(signal: u32) -> ! {
         end(BY_SIGNAL | signal)
     }
     end(128 + signal)
+}
+
+/// The text of a panic, written with no memory and no lock: the other threads may be stopped with
+/// either.
+struct Text {
+    bytes: [u8; 1024],
+    len: usize,
+}
+
+impl std::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let n = s.len().min(self.bytes.len() - self.len);
+        self.bytes[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// A panic of the loader in a guest thread, or with the lock of the common memory, ends the
+/// process at once, as `SIGABRT` would. Unwinding stops at the exception handler, and the abort
+/// and its backtrace may wait for a thread that `fork` stopped: the process would stay, with the
+/// lock, and the container with it. Once it is gone the lock goes to who waits for it.
+pub fn die_on_panic() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !threads::runs_guest() && !crate::ram::common::held() {
+            return usual(info);
+        }
+        let mut text = Text {
+            bytes: [0; 1024],
+            len: 0,
+        };
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!("[loader] process {}: {info}\n", std::process::id()),
+        );
+        let root = !cloned();
+        if root {
+            crate::tty::restore_now();
+        }
+        let mut written = 0;
+        // SAFETY: the buffer is on this stack; the process ends here.
+        unsafe {
+            WriteFile(
+                GetStdHandle(STD_ERROR_HANDLE),
+                text.bytes.as_ptr(),
+                text.len as u32,
+                &mut written,
+                ptr::null_mut(),
+            );
+            TerminateProcess(GetCurrentProcess(), code_by_signal(signals::SIGABRT, root));
+        }
+    }));
+}
+
+/// For the tests: the children panic as they fork, with the lock of the common memory.
+fn dies_in_fork() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ELFO_DIE_IN_FORK").is_some()) && cloned()
 }
 
 /// Windows exit code for a process killed from outside by the signal.

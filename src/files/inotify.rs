@@ -145,8 +145,7 @@ fn watches(scope: Scope) -> &'static mut common::Vector {
 fn queues() -> &'static mut common::Vector {
     let at = &mut lists(Scope::Shared).queues;
     if *at == 0 {
-        *at = common::allocate_by(common::bus_base(), size_of::<common::Vector>())
-            .expect("common memory");
+        *at = common::sure(|| common::allocate_by(common::bus_base(), size_of::<common::Vector>()));
     }
     // SAFETY: the block just made, or found, which is never freed.
     unsafe { &mut *(*at as *mut common::Vector) }
@@ -170,7 +169,7 @@ fn lists(scope: Scope) -> &'static mut Lists {
                 Scope::Own => 0,
                 Scope::Shared => common::bus_base(),
             };
-            *p = common::allocate_by(near, size_of::<Lists>()).expect("common memory");
+            *p = common::sure(|| common::allocate_by(near, size_of::<Lists>()));
         }
         &mut *(*p as *mut Lists)
     }

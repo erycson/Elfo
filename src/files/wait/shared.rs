@@ -10,6 +10,7 @@
 use super::{Carried, Interest, Interests};
 use crate::files::{Fd, scm_rights};
 use crate::ram::common::{self, Vector};
+use crate::sys::errno::ENOMEM;
 use crate::{bell, tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -101,7 +102,7 @@ fn pids(v: &Vector) -> &[u32] {
 
 fn put(v: &mut Vector, pid: u32) {
     if pid == 0 || !pids(v).contains(&pid) {
-        v.push(pid).expect("common memory");
+        common::sure(|| v.push(pid));
     }
 }
 
@@ -169,7 +170,7 @@ fn add(block: u64, fd: u64, interest: Interest, waiting: Vector, holder: u32) ->
         holders: Vector::EMPTY,
     };
     e.keep(interest);
-    h.entries.push(e).expect("common memory");
+    common::sure(|| h.entries.push(e));
     let last = entries(block).len() - 1;
     put(&mut entries(block)[last].holders, holder);
     id
@@ -188,7 +189,7 @@ pub(in crate::files) fn share(set: &mut Interests, handle: &super::Set) {
         return;
     }
     let _t = lock();
-    let block = common::allocate_by(common::bus_base(), size_of::<Head>()).expect("common memory");
+    let block = common::sure(|| common::allocate_by(common::bus_base(), size_of::<Head>()));
     put(&mut head(block).users, self_pid());
     let mut files = BTreeMap::new();
     for (fd, i) in std::mem::take(&mut set.own) {
@@ -312,6 +313,7 @@ impl Shared {
                 remove(self.block, i);
             }
             (None, Some(new)) if adding => {
+                head(self.block).entries.room::<Entry>(1).ok_or(-ENOMEM)?;
                 let file = table[fd as usize].as_ref().expect("open descriptor");
                 // One packet for each of the others, which may be in other containers.
                 let mut waiting = Vector::EMPTY;
@@ -321,9 +323,7 @@ impl Shared {
                     }
                     let to = scm_rights::root_of(pid).unwrap_or_else(tree::root);
                     let packet = scm_rights::pack(table, &[file], to)?;
-                    waiting
-                        .push((u64::from(pid), packet))
-                        .expect("common memory");
+                    common::sure(|| waiting.push((u64::from(pid), packet)));
                 }
                 let id = add(self.block, fd, new, waiting, self_pid());
                 self.files.insert(id, Held::Own(fd));
