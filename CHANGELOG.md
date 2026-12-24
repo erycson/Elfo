@@ -16,6 +16,9 @@ All notable changes to this project are written here. The format follows
 - Starting a program that maps a large library costs less: the pages the loader patches are built
   once per container and mapped by every process, instead of being copied and patched again by
   each. 500 runs of `/bin/true` in a Debian image went from 5.9 s to 4.5 s.
+- `fork` in the sandbox no longer waits twice for the file broker: the child's first message goes
+  ahead of its first request, and a process that forks again has the next channel made in advance
+  (0.25 ms less for each process).
 
 ### Fixed
 

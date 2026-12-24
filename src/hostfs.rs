@@ -85,6 +85,61 @@ const CONTROL_MAX: usize = 64 << 10;
 struct Channel {
     req: File,
     rep: File,
+    kept: Vec<u8>,
+    /// Answers still to be read, of requests nobody waited for: the hello, and then the spare.
+    hello: bool,
+    asked: bool,
+    /// A channel made ahead for the next child.
+    spare: Option<(usize, usize)>,
+}
+
+impl Channel {
+    /// Over two pipes the broker made, which no child is to inherit.
+    ///
+    /// # Safety
+    /// The handles are open and belong to nobody else.
+    unsafe fn new(req: usize, rep: usize) -> Channel {
+        // SAFETY: the caller guarantees the handles.
+        unsafe {
+            SetHandleInformation(req as HANDLE, HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(rep as HANDLE, HANDLE_FLAG_INHERIT, 0);
+            Channel {
+                req: File::from_raw_handle(req as _),
+                rep: File::from_raw_handle(rep as _),
+                kept: Vec::new(),
+                hello: false,
+                asked: false,
+                spare: None,
+            }
+        }
+    }
+
+    /// Says whose channel it is, which has to come first. The broker answers in order, so there is
+    /// no need to wait.
+    fn greet(&mut self) {
+        let mut m = Msg::new(OP_OI);
+        m.u32(std::process::id());
+        self.hello = frame_write(&mut self.req, &m.0).is_ok();
+    }
+
+    /// Reads the answers that nobody waited for.
+    fn settle(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.hello) {
+            frame_le(&mut self.rep, &mut self.kept)?;
+        }
+        if std::mem::take(&mut self.asked) {
+            self.spare = body(frame_le(&mut self.rep, &mut self.kept)?)
+                .ok()
+                .map(|r| handles(&r));
+        }
+        Ok(())
+    }
+}
+
+/// The two handles in the answer to `OP_NEW_CHANNEL`.
+fn handles(answer: &[u8]) -> (usize, usize) {
+    let mut l = Reader::new(answer);
+    (l.u64() as usize, l.u64() as usize)
 }
 
 static REMOTE: AtomicBool = AtomicBool::new(false);
@@ -100,18 +155,7 @@ static GRANTED: OnceLock<(String, Vec<String>)> = OnceLock::new();
 /// Turns on remote mode in the AppContainer child, with the channel inherited from the broker.
 pub fn link_remote(req: usize, rep: usize, local: PathBuf) {
     // SAFETY: the handles were inherited from the broker into this process and are ours alone.
-    let c = unsafe {
-        Channel {
-            req: File::from_raw_handle(req as _),
-            rep: File::from_raw_handle(rep as _),
-        }
-    };
-    // The next fork inherits the handles another way (a new channel): this one is not passed on.
-    // SAFETY: valid handles.
-    unsafe {
-        SetHandleInformation(req as HANDLE, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(rep as HANDLE, HANDLE_FLAG_INHERIT, 0);
-    }
+    let c = unsafe { Channel::new(req, rep) };
     let _ = LOCAL.set(local);
     let list = std::env::var(VAR_GRANTED).unwrap_or_default();
     let mut list = list.split('|');
@@ -171,11 +215,13 @@ fn call(m: &Msg) -> io::Result<Vec<u8>> {
 }
 
 fn call_on(c: &mut Channel, m: &Msg) -> io::Result<Vec<u8>> {
-    let r = (|| {
-        frame_write(&mut c.req, &m.0)?;
-        frame_le(&mut c.rep)
-    })();
-    let resp = r?;
+    c.settle()?;
+    frame_write(&mut c.req, &m.0)?;
+    body(frame_le(&mut c.rep, &mut c.kept)?)
+}
+
+/// What the broker answered: a body or a Windows error.
+fn body(resp: Vec<u8>) -> io::Result<Vec<u8>> {
     match resp.split_first() {
         Some((0, body)) => Ok(body.to_vec()),
         Some((_, e)) if e.len() >= 4 => Err(io::Error::from_raw_os_error(i32::from_le_bytes([
@@ -185,15 +231,25 @@ fn call_on(c: &mut Channel, m: &Msg) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Before the fork: asks the broker for a new channel for the child. Returns the handles (already inheritable).
+/// Before the fork: a new channel for the child, the spare or one asked for now. Returns the
+/// handles (already inheritable).
 pub fn child_channel() -> Option<(usize, usize)> {
     if !remote() {
         return None;
     }
-    let r = call(&Msg::new(OP_NEW_CHANNEL)).ok()?;
-    let mut l = Reader::new(&r);
-    Some((l.u64() as usize, l.u64() as usize))
+    let mut g = CHANNEL.lock().expect("channel");
+    let c = g.as_mut()?;
+    c.settle().ok()?;
+    if let Some(spare) = c.spare.take() {
+        return Some(spare);
+    }
+    call_on(c, &Msg::new(OP_NEW_CHANNEL))
+        .ok()
+        .map(|r| handles(&r))
 }
+
+/// The process forked before, so it is worth having the next child's channel ready.
+static FORKED: AtomicBool = AtomicBool::new(false);
 
 /// In the fork child: switches to the new channel and drops the parent's.
 pub fn in_child(new: Option<(usize, usize)>) {
@@ -205,22 +261,11 @@ pub fn in_child(new: Option<(usize, usize)>) {
         let p = (&raw const CHANNEL).cast_mut();
         std::ptr::write(p, Mutex::new(None));
     }
+    FORKED.store(false, Ordering::Relaxed);
     // SAFETY: handles created by the broker in this process (inherited by the clone).
-    let c = unsafe {
-        Channel {
-            req: File::from_raw_handle(req as _),
-            rep: File::from_raw_handle(rep as _),
-        }
-    };
-    // SAFETY: valid handles.
-    unsafe {
-        SetHandleInformation(req as HANDLE, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(rep as HANDLE, HANDLE_FLAG_INHERIT, 0);
-    }
+    let mut c = unsafe { Channel::new(req, rep) };
+    c.greet();
     *CHANNEL.lock().expect("channel") = Some(c);
-    let mut m = Msg::new(OP_OI);
-    m.u32(std::process::id());
-    let _ = call(&m);
 }
 
 /// In the parent, after the clone: the new channel already belongs to the child.
@@ -230,6 +275,14 @@ pub fn release_child_channel(new: Option<(usize, usize)>) {
         unsafe {
             CloseHandle(a as HANDLE);
             CloseHandle(b as HANDLE);
+        }
+        if FORKED.swap(true, Ordering::Relaxed)
+            && let Some(c) = CHANNEL.lock().expect("channel").as_mut()
+            && c.spare.is_none()
+            && !c.asked
+        {
+            let m = Msg::new(OP_NEW_CHANNEL);
+            c.asked = frame_write(&mut c.req, &m.0).is_ok();
         }
     }
 }
@@ -275,18 +328,8 @@ pub fn hook(request: &[u8]) -> io::Result<Vec<u8>> {
 fn apart(op: u8, request: &[u8]) -> io::Result<Vec<u8>> {
     let (req, rep) = child_channel().ok_or_else(|| io::Error::from_raw_os_error(ERROR_ACCESS))?;
     // SAFETY: handles the broker made in this process for this call alone.
-    let mut c = unsafe {
-        SetHandleInformation(req as HANDLE, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(rep as HANDLE, HANDLE_FLAG_INHERIT, 0);
-        Channel {
-            req: File::from_raw_handle(req as _),
-            rep: File::from_raw_handle(rep as _),
-        }
-    };
-    // A channel first says whose it is.
-    let mut hello = Msg::new(OP_OI);
-    hello.u32(std::process::id());
-    call_on(&mut c, &hello)?;
+    let mut c = unsafe { Channel::new(req, rep) };
+    c.greet();
     let mut m = Msg::new(op);
     m.0.extend_from_slice(request);
     // The answer may be long in coming, and a fork must not wait for it.
@@ -931,23 +974,32 @@ fn frame_write(f: &mut File, body: &[u8]) -> io::Result<()> {
     f.write_all(&b)
 }
 
-fn frame_le(f: &mut File) -> io::Result<Vec<u8>> {
-    // A channel has one message at a time on its way, written whole: nearly always one read
-    // brings all of it.
-    let mut first = [0u8; 512];
-    let mut got = 0;
-    while got < 4 {
-        match f.read(&mut first[got..])? {
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            n => got += n,
+/// The next message. `kept` is what an earlier read brought of the ones after it.
+fn frame_le(f: &mut File, kept: &mut Vec<u8>) -> io::Result<Vec<u8>> {
+    // Messages are written whole and most are short: nearly always one read brings all of it.
+    const SHORT: usize = 512;
+    loop {
+        let have = kept.len();
+        let missing = match kept.first_chunk::<4>() {
+            Some(len) => {
+                let end = 4 + u32::from_le_bytes(*len) as usize;
+                if have >= end {
+                    let after = kept.split_off(end);
+                    let mut v = std::mem::replace(kept, after);
+                    v.drain(..4);
+                    return Ok(v);
+                }
+                end - have
+            }
+            None => 0,
+        };
+        kept.resize(have + missing.max(SHORT), 0);
+        let read = f.read(&mut kept[have..]);
+        kept.truncate(have + read.as_ref().copied().unwrap_or(0));
+        if read? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
-    let len = u32::from_le_bytes([first[0], first[1], first[2], first[3]]) as usize;
-    let mut v = first[4..got].to_vec();
-    let have = v.len();
-    v.resize(len, 0);
-    f.read_exact(&mut v[have..])?;
-    Ok(v)
 }
 
 // ───────────────────────────── broker (parent side) ─────────────────────────────
@@ -1303,7 +1355,8 @@ impl Broker {
     }
 
     fn iteration(self: Arc<Broker>, mut req: File, mut rep: File, mut proc: Option<usize>) {
-        while let Ok(q) = frame_le(&mut req) {
+        let mut kept = Vec::new();
+        while let Ok(q) = frame_le(&mut req, &mut kept) {
             let r = self.handle_request(&q, &mut proc);
             let mut output = Vec::new();
             match r {
@@ -1730,5 +1783,24 @@ mod tests {
         assert_eq!(l.u8(), 7);
         assert_eq!(l.path(), PathBuf::from(r"D:\a\b ç.txt"));
         assert_eq!(l.u64(), 99);
+    }
+
+    #[test]
+    fn messages_that_arrive_together_stay_apart() {
+        let (mut r, mut w) = pipe().expect("pipe");
+        let long: Vec<u8> = (0..9000u32).map(|i| i as u8).collect();
+        let sent = [&b"hello"[..], b"", &long, b"x", &[7; 600], b"end"];
+        let messages = sent.map(<[u8]>::to_vec);
+        let writer = std::thread::spawn(move || {
+            for m in &messages {
+                frame_write(&mut w, m).expect("write");
+            }
+        });
+        let mut kept = Vec::new();
+        for m in sent {
+            assert_eq!(frame_le(&mut r, &mut kept).expect("read"), m);
+        }
+        writer.join().expect("writer");
+        assert!(kept.is_empty() && frame_le(&mut r, &mut kept).is_err());
     }
 }
