@@ -74,6 +74,8 @@ pub struct Bus {
     pub passage: u64,
     /// The mode and owner the guests gave to files on disk (see `files::permissions`).
     pub permissions: u64,
+    /// The new names on disk that do not have them yet.
+    pub creations: crate::files::permissions::Creations,
     pub listeners: Vector,
     /// The POSIX message queues (their addresses), which containers may pass to each other.
     pub mqueues: Vector,

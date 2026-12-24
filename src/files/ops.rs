@@ -409,8 +409,9 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                     return t.ram.insert(key, RamEntry::Dir(dir));
                 }
                 let p = resolve(&t.root, g)?;
-                let _creation = permissions::Creation::start();
+                let creation = permissions::Creation::start();
                 crate::hostfs::create_dir(&p).map_err(|e| io_errno(&e))?;
+                creation.named();
                 if mode != 0o755 {
                     disk::change_mode(&p, mode).map_err(|e| io_errno(&e))?;
                 }
@@ -816,7 +817,14 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
                 }
                 let p = resolve(&t.root, g)?;
                 let limit = volume_of(g).map_or_else(|| t.root.clone(), |(v, _)| v.host.clone());
-                disk::create_link(&p, target, &limit).map_err(|e| io_errno(&e))
+                let creation = permissions::Creation::start();
+                disk::create_link(&p, target, &limit).map_err(|e| io_errno(&e))?;
+                creation.named();
+                if !crate::cred::root() {
+                    disk::change_owner(&p, crate::cred::fsuid(), crate::cred::fsgid())
+                        .map_err(|e| io_errno(&e))?;
+                }
+                Ok(())
             })
         },
     )
@@ -1166,11 +1174,21 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                     return t.ram.insert(key, RamEntry::File(n));
                 }
                 let p = resolve(&t.root, g)?;
+                let creation = permissions::Creation::start();
                 let f = super::disk::create_new(&p).map_err(|e| io_errno(&e))?;
-                if kind != S_IFREG {
-                    super::disk::write_mode(&p, &f, kind | perm).map_err(|e| io_errno(&e))?;
-                }
-                Ok(())
+                creation.named();
+                let done = if crate::cred::root() {
+                    super::disk::write_mode(&p, &f, kind | perm)
+                } else {
+                    super::disk::write_attributes(
+                        &p,
+                        &f,
+                        kind | perm,
+                        crate::cred::fsuid(),
+                        crate::cred::fsgid(),
+                    )
+                };
+                done.map_err(|e| io_errno(&e))
             })
         },
     )

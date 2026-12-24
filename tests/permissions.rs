@@ -76,6 +76,65 @@ fn a_missing_file_is_not_a_permission_error() {
 fn what_another_process_just_created_is_already_its_users() {
     let root = root_new("race");
     assert_eq!(run(&root, "race"), "refused=0\n");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Makes every creator wait with the name on disk and nothing recorded yet, far longer than a
+/// busy machine would hold it.
+const SLOW: (&str, &str) = ("ELFO_SLOW_CREATION", "200");
+
+#[test]
+fn a_slow_creation_is_waited_for() {
+    let root = root_new("slow");
+    let r = root.to_str().expect("UTF-8");
+    let out = run_loader(
+        &fixture("musl/perm"),
+        &["race", "5"],
+        &[("ELFO_ROOT", r), SLOW],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "refused=0\n",
+        "{}",
+        describe(&out)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_slow_creation_of_another_container_is_waited_for() {
+    let root = root_new("across");
+    run(&root, "prepare");
+    let r = root.to_str().expect("UTF-8");
+    let taker = std::process::Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .arg(fixture("musl/perm"))
+        .arg("take")
+        .env("ELFO_ROOT", r)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run the loader");
+    let out = run_loader(&fixture("musl/perm"), &["make"], &[("ELFO_ROOT", r), SLOW]);
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let out = taker.wait_with_output().expect("the taker");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "open=0\n",
+        "{}",
+        describe(&out)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn every_new_name_is_its_creators() {
+    let root = root_new("names");
+    assert_eq!(
+        run(&root, "names"),
+        "/names/file=600 999 1000\n/names/pipe=600 999 1000\n\
+         /names/sock=755 999 1000\n/names/link=777 999 1000\n"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

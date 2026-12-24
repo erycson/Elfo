@@ -1694,9 +1694,12 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
                 r => return r,
             }
         }
-        let _creation = permissions::Creation::start();
+        let creation = permissions::Creation::start();
         let made = disk::create_new(path);
         CREATING.store(made.is_ok(), Ordering::Relaxed);
+        if made.is_ok() {
+            creation.named();
+        }
         match made {
             Ok(f) => {
                 let _ = if crate::cred::root() {

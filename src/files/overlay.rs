@@ -259,6 +259,7 @@ pub fn rename(from: &str, to: &str, without_replace: bool) -> Option<Result<(), 
 /// Creates the file on disk with the node's content, mode, owner and times.
 fn write(e: &Input) -> io::Result<(u64, Time)> {
     let st = e.no.meta.stat(e.no.size());
+    let creation = super::permissions::Creation::start();
     let f = match disk::create_new(&e.host) {
         Ok(f) => f,
         Err(x) if x.kind() == io::ErrorKind::AlreadyExists => {
@@ -273,8 +274,11 @@ fn write(e: &Input) -> io::Result<(u64, Time)> {
         }
         Err(x) => return Err(x),
     };
-    copy(&e.no, &f)?;
+    creation.named();
+    // Recorded before the content, which takes long to copy.
     disk::write_attributes(&e.host, &f, st.mode, st.uid, st.gid)?;
+    drop(creation);
+    copy(&e.no, &f)?;
     f.set_times(
         std::fs::FileTimes::new()
             .set_accessed(st.atime.for_system())

@@ -46,6 +46,10 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- A file or folder another process or container has just created is no longer refused with
+  "Permission denied" when the machine is busy, or when the two containers share a volume.
+- `mknod`, `mkfifo`, `bind` of a UNIX socket and `symlink` by a user other than root give the new
+  name to that user instead of root, and `mknod` keeps the mode of a regular file.
 - `fchmod`, `fchown`, `linkat` and changes through `/proc/self/fd` reach the file of the descriptor
   after it was renamed or another file took its name, not whatever the old name holds now.
 - `select` reports an `O_PATH` descriptor as ready in every set it is in, as Linux does.

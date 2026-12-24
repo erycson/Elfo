@@ -22,11 +22,14 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, NTSTATUS, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, WaitForSingleObject};
 
 pub const HAS_MODE: u32 = 1;
 pub const HAS_UID: u32 = 2;
@@ -37,6 +40,8 @@ const SIZE: usize = 32;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const STREAM: &str = ":elfo.perms";
 const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
+/// Access right to wait on a thread.
+const SYNCHRONIZE: u32 = 0x0010_0000;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -128,46 +133,145 @@ fn put(r: Reg) {
     }
 }
 
-fn creations() -> &'static [AtomicU32; 2] {
-    static ALONE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-    crate::tree::creations().unwrap_or(&ALONE)
+/// Creations that may be in progress at once before the next one waits for a place.
+const BORN: usize = 128;
+/// Times a refusal is checked again. Each one waits for the names being born when it happened,
+/// so only a name born anew in between can cause another.
+const ROUNDS: u32 = 4;
+/// Longest wait for a creator that is alive and does not move (suspended).
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The new names on disk whose owner and mode are being recorded. In the bus: containers that
+/// share a volume judge each other's names (zeroed is empty).
+#[repr(C)]
+pub struct Creations {
+    /// Who is creating: thread id in the high half, a ticket in the low one; 0 is free.
+    slots: [AtomicU64; BORN],
+    finished: AtomicU64,
+    tickets: AtomicU32,
+}
+
+fn creations() -> &'static Creations {
+    // SAFETY: field of the shared block, mapped for good; only atomics.
+    unsafe { &(*common::bus()).creations }
+}
+
+/// Whether the thread certainly ended (not merely closed to this process).
+fn ended(tid: u32) -> bool {
+    // SAFETY: opens only to wait on; handle closed right after.
+    unsafe {
+        let h = OpenThread(SYNCHRONIZE, 0, tid);
+        if h.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let r = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+        CloseHandle(h);
+        r
+    }
+}
+
+impl Creations {
+    /// Waits for the creation `owner` holds in `slot` to end; false if it did not in time.
+    fn wait(slot: &AtomicU64, owner: u64, since: Instant) -> bool {
+        let mut tries = 0u32;
+        while slot.load(SeqCst) == owner {
+            tries += 1;
+            if tries < 64 {
+                std::thread::yield_now();
+                continue;
+            }
+            // Killed in the middle of a creation: nobody else would free the place.
+            if ended((owner >> 32) as u32) {
+                let _ = slot.compare_exchange(owner, 0, SeqCst, SeqCst);
+            } else if since.elapsed() >= PATIENCE {
+                return false;
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        true
+    }
+
+    /// Takes a free place; None if all stayed taken by creators that do not move.
+    fn enter(&self) -> Option<(&AtomicU64, u64)> {
+        // SAFETY: no arguments.
+        let tid = unsafe { GetCurrentThreadId() };
+        let ticket = self.tickets.fetch_add(1, SeqCst);
+        let owner = u64::from(tid) << 32 | u64::from(ticket);
+        // Thread ids are multiples of 4.
+        let first = tid as usize / 4;
+        let since = Instant::now();
+        loop {
+            for i in 0..BORN {
+                let slot = &self.slots[(first + i) % BORN];
+                if slot.compare_exchange(0, owner, SeqCst, SeqCst).is_ok() {
+                    return Some((slot, owner));
+                }
+            }
+            let slot = &self.slots[first % BORN];
+            let other = slot.load(SeqCst);
+            if other != 0 && !Self::wait(slot, other, since) {
+                return None;
+            }
+        }
+    }
 }
 
 /// Held from before a new name appears on disk until its owner and mode are in the table, so
 /// that others do not judge it by the defaults (see `settled`).
-pub struct Creation(());
+pub struct Creation(Option<(&'static AtomicU64, u64)>);
 
 impl Creation {
     pub fn start() -> Self {
-        creations()[0].fetch_add(1, SeqCst);
-        Creation(())
+        Creation(creations().enter())
+    }
+
+    /// Called once the name is on disk, before its owner and mode are recorded. For the tests,
+    /// `ELFO_SLOW_CREATION` (milliseconds) holds the creator here, as a busy machine would.
+    pub fn named(&self) {
+        static SLOW: OnceLock<u64> = OnceLock::new();
+        let ms = *SLOW.get_or_init(|| {
+            let v = std::env::var("ELFO_SLOW_CREATION").ok();
+            v.and_then(|v| v.parse().ok()).unwrap_or(0)
+        });
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
     }
 }
 
 impl Drop for Creation {
     fn drop(&mut self) {
-        creations()[1].fetch_add(1, SeqCst);
+        // Counted before the place is freed: whoever finds it free sees the count.
+        creations().finished.fetch_add(1, SeqCst);
+        if let Some((slot, owner)) = self.0 {
+            let _ = slot.compare_exchange(owner, 0, SeqCst, SeqCst);
+        }
     }
 }
 
 /// Runs a permission check. A refusal that may come from a name still being created is checked
-/// again: on Linux a name is born with its owner and mode.
+/// again once that creation ends: on Linux a name is born with its owner and mode.
 pub fn settled<T>(mut check: impl FnMut() -> Result<T, i64>) -> Result<T, i64> {
-    let [started, finished] = creations();
-    let since = Instant::now();
-    loop {
-        let before = finished.load(SeqCst);
+    let creations = creations();
+    for _ in 0..ROUNDS {
+        let before = creations.finished.load(SeqCst);
         let answer = check();
-        let refused = matches!(answer, Err(e) if e == -EACCES || e == -EPERM);
-        // The limit is for a process killed in the middle of a creation.
-        if !refused
-            || (started.load(SeqCst) == before && finished.load(SeqCst) == before)
-            || since.elapsed() >= Duration::from_millis(20)
-        {
+        if !matches!(answer, Err(e) if e == -EACCES || e == -EPERM) {
             return answer;
         }
-        std::thread::yield_now();
+        let born: [u64; BORN] = std::array::from_fn(|i| creations.slots[i].load(SeqCst));
+        if born.iter().all(|&o| o == 0) && creations.finished.load(SeqCst) == before {
+            return answer;
+        }
+        let since = Instant::now();
+        for (slot, &owner) in creations.slots.iter().zip(&born) {
+            if owner != 0 && !Creations::wait(slot, owner, since) {
+                return answer;
+            }
+        }
     }
+    check()
 }
 
 /// A file's record, if the guest defined anything for it.
