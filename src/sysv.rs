@@ -917,7 +917,7 @@ pub fn adopt_queues() {
     for &q in unsafe { queues().slice::<u64>() }.iter() {
         let m = mq(q);
         if m.space == space() && crate::ram::any_alive(&m.homes) {
-            m.homes.push(crate::tree::root()).expect("common memory");
+            crate::ram::join_homes(&mut m.homes);
         }
     }
 }
@@ -1338,7 +1338,10 @@ impl QueueMq {
     /// For `SCM_RIGHTS`: the descriptor in flight holds the queue.
     pub fn in_flight(&self) -> u64 {
         let _t = lock_mq();
-        mq(self.q).owners.push(0u32).expect("common memory");
+        mq(self.q)
+            .owners
+            .push_of(0u32, |&p| p)
+            .expect("common memory");
         self.q
     }
 
@@ -1346,7 +1349,7 @@ impl QueueMq {
     pub fn arrived(q: u64, read: bool, write: bool) -> QueueMq {
         let _t = lock_mq();
         let m = mq(q);
-        m.owners.push(self_pid()).expect("common memory");
+        m.owners.push_of(self_pid(), |&p| p).expect("common memory");
         disown(m, 0);
         MQ_LOCAL.lock().expect("local mqs").push(q);
         QueueMq { q, read, write }
@@ -1403,7 +1406,7 @@ pub fn to_child(child: u32) {
     }
     let _t = lock_mq();
     for q in local {
-        mq(q).owners.push(child).expect("common memory");
+        mq(q).owners.push_of(child, |&p| p).expect("common memory");
     }
 }
 

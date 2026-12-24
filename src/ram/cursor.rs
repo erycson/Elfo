@@ -26,6 +26,28 @@ fn position<'a>(p: u64) -> &'a mut Position {
     unsafe { &mut *(p as *mut Position) }
 }
 
+/// The positions there are in the heap of `near`. With the lock held.
+fn list(near: u64) -> &'static mut Vector {
+    let at = &mut super::lists(near).positions;
+    if *at == 0 {
+        *at = common::allocate_by(near, size_of::<Vector>()).expect("common memory");
+    }
+    // SAFETY: the block just made, or found, which is never freed.
+    unsafe { &mut *(*at as *mut Vector) }
+}
+
+fn enlist(p: u64) {
+    common::enlist(list, p, |p| common::abandoned(&position(p).owners), free)
+        .expect("common memory");
+}
+
+/// Nobody has the position any more.
+fn free(p: u64) {
+    common::delist(list(p), p);
+    position(p).owners.release::<u32>();
+    common::release(p, size_of::<Position>());
+}
+
 /// Where the position at `p` is now.
 fn follow(p: u64) -> u64 {
     // SAFETY: a position or what one left behind, which is never freed.
@@ -60,7 +82,8 @@ impl DerefMut for Keep {
 fn enter(owners: &mut Vector, pid: u32) {
     // SAFETY: the owners vector is of u32.
     if !unsafe { owners.slice::<u32>() }.contains(&pid) {
-        owners.push(pid).expect("common memory");
+        // A process that was killed did not let go of it.
+        owners.push_of(pid, |&p| p).expect("common memory");
     }
 }
 
@@ -74,6 +97,7 @@ impl Cursor {
         let _t = common::lock_at(near);
         let p = common::allocate_by(near, size_of::<Position>()).expect("common memory");
         enter(&mut position(p).owners, std::process::id());
+        enlist(p);
         let c = Arc::new(Cursor(AtomicU64::new(p)));
         let mut a = OPEN.lock().expect("cursors mutex poisoned");
         a.retain(|w| w.strong_count() > 0);
@@ -106,13 +130,18 @@ impl Cursor {
             to.owners.push(pid).expect("common memory");
         }
         from.owners.release::<u32>();
+        common::delist(list(old), old);
+        enlist(new);
         from.moved.store(new, Ordering::Release);
     }
 
     /// A description on its way to another process (`SCM_RIGHTS`): counts as an owner.
     pub fn in_flight(&self) -> u64 {
         let (_t, _b, p) = self.locked();
-        position(p).owners.push(0u32).expect("common memory");
+        position(p)
+            .owners
+            .push_of(0u32, |&p| p)
+            .expect("common memory");
         p
     }
 
@@ -151,10 +180,9 @@ impl Drop for Cursor {
         {
             d.remove::<u32>(i);
         }
-        // Leftovers from dead processes only cost these bytes until the tree ends.
+        // What a killed process left is found when the list of positions fills up.
         if d.len() == 0 {
-            d.release::<u32>();
-            common::release(p, size_of::<Position>());
+            free(p);
         }
     }
 }

@@ -129,7 +129,39 @@ fn named(path: &str) -> (Scope, String) {
     }
 }
 
+/// The watches of a scope and, in the shared one, the instances there are.
+#[repr(C)]
+struct Lists {
+    watches: common::Vector,
+    /// The address of a [`common::Vector`] (0 = none yet).
+    queues: u64,
+}
+
 fn watches(scope: Scope) -> &'static mut common::Vector {
+    &mut lists(scope).watches
+}
+
+/// The instances of every container. With the lock held.
+fn queues() -> &'static mut common::Vector {
+    let at = &mut lists(Scope::Shared).queues;
+    if *at == 0 {
+        *at = common::allocate_by(common::bus_base(), size_of::<common::Vector>())
+            .expect("common memory");
+    }
+    // SAFETY: the block just made, or found, which is never freed.
+    unsafe { &mut *(*at as *mut common::Vector) }
+}
+
+/// Frees the instance `f`, which nobody has any more, and its watches here.
+fn free(f: u64) {
+    unwatch(Scope::Own, |v| v.queue == f);
+    unwatch(Scope::Shared, |v| v.queue == f);
+    common::delist(queues(), f);
+    queue(f).born = 0;
+    common::release(f, size_of::<Queue>());
+}
+
+fn lists(scope: Scope) -> &'static mut Lists {
     let p = root(scope);
     // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
@@ -138,9 +170,9 @@ fn watches(scope: Scope) -> &'static mut common::Vector {
                 Scope::Own => 0,
                 Scope::Shared => common::bus_base(),
             };
-            *p = common::allocate_by(near, size_of::<common::Vector>()).expect("common memory");
+            *p = common::allocate_by(near, size_of::<Lists>()).expect("common memory");
         }
-        &mut *(*p as *mut common::Vector)
+        &mut *(*p as *mut Lists)
     }
 }
 
@@ -203,9 +235,14 @@ fn count(f: &mut Queue, pid: u32, more: bool) {
         .owners
         .iter()
         .position(|d| d.0 == key)
-        .or_else(|| f.owners.iter().position(|d| d.0 == 0));
+        .or_else(|| f.owners.iter().position(|d| d.0 == 0))
+        // A process that was killed did not give its place back.
+        .or_else(|| f.owners.iter().position(|d| !alive(d.0)));
     let Some(i) = i else { return };
     let d = &mut f.owners[i];
+    if d.0 != key {
+        d.1 = 0;
+    }
     d.0 = key;
     d.1 = if more { d.1 + 1 } else { d.1.saturating_sub(1) };
     if d.1 == 0 {
@@ -246,8 +283,14 @@ pub struct Inotify {
 impl Inotify {
     pub fn new() -> Result<Inotify, i64> {
         let _t = lock();
-        // Watches whose instance died with its container go.
+        // Watches whose instance died with its container go, and so does the instance.
         unwatch(Scope::Shared, |v| !has_owners(queue(v.queue)));
+        // SAFETY: the vector is of u64.
+        for f in unsafe { queues().slice::<u64>() }.to_vec() {
+            if !has_owners(queue(f)) {
+                free(f);
+            }
+        }
         let f = common::allocate_by(common::bus_base(), size_of::<Queue>()).ok_or(-ENOMEM)?;
         let q = queue(f);
         q.next_wd = 1;
@@ -256,6 +299,7 @@ impl Inotify {
         count(q, self_pid(), true);
         watches(Scope::Own);
         q.watcher = 0;
+        queues().push(f).ok_or(-ENOMEM)?;
         LOCAL.lock().expect("local inotify").push(f);
         Ok(Inotify { f })
     }
@@ -398,10 +442,7 @@ impl Drop for Inotify {
         if has_owners(q) {
             return;
         }
-        unwatch(Scope::Own, |v| v.queue == self.f);
-        unwatch(Scope::Shared, |v| v.queue == self.f);
-        q.born = 0;
-        common::release(self.f, size_of::<Queue>());
+        free(self.f);
     }
 }
 

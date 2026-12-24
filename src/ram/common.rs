@@ -115,6 +115,8 @@ fn namespace() -> Option<&'static str> {
 
 struct Heap {
     base: u64,
+    /// Bytes it may use: [`SIZE`], or less for a test ([`VAR_LIMIT`]).
+    limit: u64,
     /// Wakes one of those waiting for the lock.
     free: HANDLE,
 }
@@ -122,6 +124,16 @@ struct Heap {
 // SAFETY: the address and the handle are valid for the whole process; access is with the lock held.
 unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
+
+/// For the tests: KB of the container's own common memory, to run out of it soon.
+const VAR_LIMIT: &str = "ELFO_COMMON_KB";
+
+fn limit() -> u64 {
+    std::env::var(VAR_LIMIT)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(SIZE, |kb| (kb << 10).clamp(GRAIN, SIZE))
+}
 
 fn heap() -> &'static Heap {
     static HEAP: OnceLock<Heap> = OnceLock::new();
@@ -278,7 +290,12 @@ fn open(tag: Option<&str>, at: Option<u64>) -> Heap {
     if tag.is_some() {
         std::mem::forget(section);
     }
-    Heap { base, free }
+    Heap {
+        base,
+        // What containers share is never cut: it is not only this one's.
+        limit: if tag.is_none() { limit() } else { SIZE },
+        free,
+    }
 }
 
 /// Maps the heaps of the volumes named by `keys` and joins their users. The result is the base
@@ -359,16 +376,57 @@ fn slot(key: u64) -> Result<u64, String> {
     Ok(index)
 }
 
-/// Drops the processes that ended from a vector of pids. With the lock held.
-fn prune(members: &mut Vector) {
-    let mut i = members.len();
-    while i > 0 {
-        i -= 1;
-        // SAFETY: the vector is of u32; `i` within it.
-        if crate::tree::gone((unsafe { members.slice::<u32>() })[i]) {
-            members.remove::<u32>(i);
+/// Whether every process of a list of them ended without leaving it. 0 is a descriptor, or a
+/// child, on its way: whoever carries it counts. With the lock held.
+pub fn abandoned(pids: &Vector) -> bool {
+    // SAFETY: the vector is of u32.
+    unsafe { pids.slice::<u32>() }
+        .iter()
+        .all(|&p| p != 0 && p != std::process::id() && crate::tree::gone(p))
+}
+
+/// Adds `block` to `list`, the blocks of its kind that processes hold. The last holder frees its
+/// block, unless it is killed: before the list grows, `free` gets the blocks for which `ended`,
+/// and takes them out of the list. With the lock held.
+pub fn enlist(
+    list: fn(u64) -> &'static mut Vector,
+    block: u64,
+    ended: impl Fn(u64) -> bool,
+    free: impl Fn(u64),
+) -> Option<()> {
+    if list(block).full() {
+        // SAFETY: the vector is of u64.
+        let mut dead = unsafe { list(block).slice::<u64>() }.to_vec();
+        dead.retain(|&b| ended(b));
+        for b in dead {
+            // Freeing one may free others.
+            // SAFETY: as above.
+            if unsafe { list(block).slice::<u64>() }.contains(&b) {
+                free(b);
+            }
+        }
+        let l = list(block);
+        if l.len * 2 > l.cap {
+            l.grow::<u64>()?;
         }
     }
+    list(block).push(block)
+}
+
+/// Takes `block` out of `list`: it is about to be freed.
+pub fn delist(list: &mut Vector, block: u64) {
+    // SAFETY: the vector is of u64. The newest go first, most of the time.
+    if let Some(i) = unsafe { list.slice::<u64>() }
+        .iter()
+        .rposition(|&b| b == block)
+    {
+        list.remove::<u64>(i);
+    }
+}
+
+/// Drops the processes that ended from a vector of pids. With the lock held.
+fn prune(members: &mut Vector) {
+    members.retain(|&pid: &u32| !crate::tree::gone(pid));
 }
 
 /// Adds this container's root to the users of a heap, dropping those that ended.
@@ -565,7 +623,7 @@ pub fn allocate_by(near: u64, bytes: usize) -> Option<u64> {
             return Some(free_slot);
         }
         let begin = (*c).top;
-        let end = begin.checked_add(size).filter(|&f| f <= SIZE)?;
+        let end = begin.checked_add(size).filter(|&f| f <= h.limit)?;
         if end > (*c).with {
             let new = end.next_multiple_of(GRAIN);
             section::commit(h.base + (*c).with, new - (*c).with).ok()?;
@@ -758,15 +816,8 @@ impl Vector {
 
     pub fn insert<T: Copy>(&mut self, i: usize, v: T) -> Option<()> {
         const { assert!(align_of::<T>() <= 16) };
-        if self.len == self.cap {
-            let cap = (self.cap * 2).max(4);
-            let new = allocate_by(self.home(), cap as usize * size_of::<T>())?;
-            // SAFETY: distinct blocks with at least `len` elements.
-            unsafe {
-                std::ptr::copy_nonoverlapping(self.ptr as *const T, new as *mut T, self.len());
-            }
-            release(self.ptr, self.cap as usize * size_of::<T>());
-            (self.ptr, self.cap) = (new, cap);
+        if self.full() {
+            self.grow::<T>()?;
         }
         let p = self.ptr as *mut T;
         // SAFETY: there is capacity for one more; `i <= len`.
@@ -780,6 +831,53 @@ impl Vector {
 
     pub fn push<T: Copy>(&mut self, v: T) -> Option<()> {
         self.insert(self.len(), v)
+    }
+
+    /// Whether the next element needs a bigger block.
+    pub fn full(&self) -> bool {
+        self.len == self.cap
+    }
+
+    /// [`Self::push`] for a list of processes (`pid` tells which one an element is of; 0 = none
+    /// yet). A process that is killed does not take itself out, so before the list grows whoever
+    /// adds to it drops the ones that ended: it stays within twice the most that lived at once.
+    pub fn push_of<T: Copy>(&mut self, v: T, pid: impl Fn(&T) -> u32) -> Option<()> {
+        if self.full() {
+            let me = std::process::id();
+            self.retain(|x: &T| matches!(pid(x), p if p == 0 || p == me || !crate::tree::gone(p)));
+            // With most of it still alive, growing is cheaper than asking again next time.
+            if self.len * 2 > self.cap {
+                self.grow::<T>()?;
+            }
+        }
+        self.push(v)
+    }
+
+    /// Keeps the elements `keep` picks, in order.
+    pub fn retain<T: Copy>(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        // SAFETY: the vector is of `T`, as the caller fills it.
+        let all = unsafe { self.slice::<T>() };
+        let mut kept = 0;
+        for i in 0..all.len() {
+            let x = all[i];
+            if keep(&x) {
+                all[kept] = x;
+                kept += 1;
+            }
+        }
+        self.len = kept as u64;
+    }
+
+    fn grow<T: Copy>(&mut self) -> Option<()> {
+        let cap = (self.cap * 2).max(4);
+        let new = allocate_by(self.home(), cap as usize * size_of::<T>())?;
+        // SAFETY: distinct blocks with at least `len` elements.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr as *const T, new as *mut T, self.len());
+        }
+        release(self.ptr, self.cap as usize * size_of::<T>());
+        (self.ptr, self.cap) = (new, cap);
+        Some(())
     }
 
     pub fn remove<T: Copy>(&mut self, i: usize) {

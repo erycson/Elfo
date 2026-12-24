@@ -52,6 +52,11 @@ All notable changes to this project are written here. The format follows
 - With `--memory`, a program that unmapped or replaced only a piece of an anonymous mapping got
   `EIO`: executables over 4 MiB (`redis-server`) did not start (`mapping at 0x...: errno 5`) and
   Go programs (`gosu`) died while starting.
+- A build or a container that starts tens of thousands of processes no longer runs out of the memory
+  its processes share (`panicked at ram.rs: common memory`): every file kept an entry for each
+  process that ever ran. With 28,000 files that memory reached 930 MB after 1,100 processes; it now
+  stays at 27 MB after 4,000. What killed processes left in the lists of open files, sockets,
+  FIFOs, inotify and message queues is taken back too.
 
 ## [0.2.2] - 2026-12-17
 

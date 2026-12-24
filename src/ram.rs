@@ -138,16 +138,29 @@ const SEAL_GROW: u32 = 4;
 const SEAL_WRITE: u32 = 8;
 const SEAL_WRITE_FUTURE: u32 = 0x10;
 
-/// All the files that exist (fork and the sweep need them). With the lock held.
-fn all(near: u64) -> &'static mut Vector {
+/// What there is in a heap.
+#[repr(C)]
+struct Lists {
+    /// The files (fork and the sweep need them).
+    nodes: Vector,
+    /// The positions of the open files: the address of a [`Vector`] (0 = none yet).
+    positions: u64,
+}
+
+fn lists(near: u64) -> &'static mut Lists {
     let p = common::nodes_root(near);
     // SAFETY: header field; zero means "not created yet".
     unsafe {
         if *p == 0 {
-            *p = common::allocate_by(near, size_of::<Vector>()).expect("common memory");
+            *p = common::allocate_by(near, size_of::<Lists>()).expect("common memory");
         }
-        &mut *(*p as *mut Vector)
+        &mut *(*p as *mut Lists)
     }
+}
+
+/// All the files that exist in the heap of `near`. With the lock held.
+fn all(near: u64) -> &'static mut Vector {
+    &mut lists(near).nodes
 }
 
 /// This process's segment: the section and the loader's view of it.
@@ -200,12 +213,23 @@ fn copy_vector<T: Copy>(from: &Vector, to: &mut Vector) {
     }
 }
 
+/// Whether some process of the container of root `root` still runs.
+fn home_alive(root: u32) -> bool {
+    !crate::tree::gone(root) || !crate::tree::pids_of(root).is_empty()
+}
+
 /// Whether some process of the containers of roots `homes` still runs.
 pub(crate) fn any_alive(homes: &Vector) -> bool {
     // SAFETY: the vector is of u32.
     unsafe { homes.slice::<u32>() }
         .iter()
-        .any(|&root| !crate::tree::gone(root) || !crate::tree::pids_of(root).is_empty())
+        .any(|&root| home_alive(root))
+}
+
+/// Adds this container to `homes`, dropping those that ended.
+pub(crate) fn join_homes(homes: &mut Vector) {
+    homes.retain(|&root: &u32| home_alive(root));
+    homes.push(crate::tree::root()).expect("common memory");
 }
 
 /// A file in RAM, as seen by this process. There is only one per file.
@@ -229,7 +253,7 @@ fn self_pid() -> u32 {
 fn enter(owners: &mut Vector, pid: u32) {
     // SAFETY: the owners vector is of u32.
     if !unsafe { owners.slice::<u32>() }.contains(&pid) {
-        owners.push(pid).expect("common memory");
+        owners.push_of(pid, |&p| p).expect("common memory");
     }
 }
 
@@ -402,7 +426,7 @@ pub fn adopt(heap: u64) {
         // SAFETY: node from the list.
         let n = unsafe { &mut *(no as *mut Node) };
         if n.origin != 0 && n.origin >> 30 == heap >> 30 && any_alive(&n.homes) {
-            n.homes.push(crate::tree::root()).expect("common memory");
+            join_homes(&mut n.homes);
             nodes.push(no);
         }
     }
@@ -426,7 +450,9 @@ pub fn adopt(heap: u64) {
                 continue;
             }
             if let Some(h) = open_held(&s.copies).and_then(|sec| sec.keep_in(self_pid())) {
-                s.copies.push((self_pid(), h)).expect("common memory");
+                s.copies
+                    .push_of((self_pid(), h), |c| c.0)
+                    .expect("common memory");
             }
         }
     }
@@ -443,8 +469,39 @@ fn own_copy(copies: &mut Vector) -> Option<u32> {
         .iter()
         .copied()
         .find_map(|(pid, h)| section::take_from(pid, h))?;
-    copies.push((self_pid(), h)).expect("common memory");
+    copies
+        .push_of((self_pid(), h), |c| c.0)
+        .expect("common memory");
     Some(h)
+}
+
+/// Which processes still run, asked once: a container has thousands of files, all of them with
+/// the same few processes.
+#[derive(Default)]
+struct Living {
+    /// Those that map each heap.
+    heaps: BTreeMap<Option<u64>, Vec<u32>>,
+    /// Those of other containers that hold something in the bus.
+    others: BTreeMap<u32, bool>,
+}
+
+impl Living {
+    /// Whether process `pid`, listed in the file at `no`, still runs.
+    fn has(&mut self, no: u64, pid: u32) -> bool {
+        self.heaps
+            .entry(common::heap_base(no))
+            .or_insert_with(|| {
+                let mut alive = common::processes(no);
+                alive.push(self_pid());
+                alive
+            })
+            .contains(&pid)
+            || common::in_bus(no)
+                && *self
+                    .others
+                    .entry(pid)
+                    .or_insert_with(|| !crate::tree::gone(pid))
+    }
 }
 
 /// Removes the owners that died without notice (SIGKILL) and deletes what is left with nobody.
@@ -452,23 +509,13 @@ pub fn scan() {
     let _t = common::lock();
     // What is in the bus must not go between being listed and being looked at.
     let _b = common::mapped_bus().map(|_| common::bus_lock());
-    // Asked once for each process of another container that holds something in the bus.
-    let mut others = BTreeMap::<u32, bool>::new();
-    // Asked once for each heap, not for each file: an image has thousands.
-    let mut living = BTreeMap::<Option<u64>, Vec<u32>>::new();
+    let mut living = Living::default();
     // The copy allows deleting during the loop.
     for no in listed() {
-        let alive = living.entry(common::heap_base(no)).or_insert_with(|| {
-            let mut alive = common::processes(no);
-            alive.push(self_pid());
-            alive
-        });
         // SAFETY: node from the list.
         leave(&mut unsafe { &mut *(no as *mut Node) }.owners, |p| {
             // 0: a descriptor on its way via `SCM_RIGHTS`.
-            p == 0
-                || alive.contains(&p)
-                || common::in_bus(no) && !*others.entry(p).or_insert_with(|| crate::tree::gone(p))
+            p == 0 || living.has(no, p)
         });
         maybe_delete(no);
     }
@@ -485,6 +532,7 @@ pub fn to_child(child: u32) {
         .map(|(&no, _)| follow(no))
         .collect();
     let _b = common::mapped_bus().map(|_| common::bus_lock());
+    let mut living = Living::default();
     for no in listed() {
         // SAFETY: node from the list.
         let n = unsafe { &mut *(no as *mut Node) };
@@ -498,19 +546,15 @@ pub fn to_child(child: u32) {
         }
         // SAFETY: vector of Seg.
         for s in unsafe { n.segs.slice::<Seg>() } {
-            let mut i = s.copies.len();
-            while i > 0 {
-                i -= 1;
-                // SAFETY: vector of (pid, handle).
-                if unsafe { s.copies.slice::<(u32, u32)>() }[i].0 == child {
-                    s.copies.remove::<(u32, u32)>(i);
+            // Windows closed the handles of a process when it ended, and nothing told this list:
+            // without this, each segment would keep an entry for every process there ever was.
+            let mut my = None;
+            s.copies.retain(|&(pid, h): &(u32, u32)| {
+                if pid == self_pid() {
+                    my = Some(h);
                 }
-            }
-            // SAFETY: same.
-            let my = unsafe { s.copies.slice::<(u32, u32)>() }
-                .iter()
-                .find(|c| c.0 == self_pid())
-                .map(|c| c.1);
+                pid != child && living.has(no, pid)
+            });
             if let Some(h) = my.filter(|&h| section::inherited(h)) {
                 s.copies.push((child, h)).expect("common memory");
             }
@@ -822,7 +866,7 @@ impl RamNode {
                 if !copies.iter().any(|c| c.0 == root)
                     && let Some(h) = sec.delivery(root)
                 {
-                    s.copies.push((root, h)).expect("common memory");
+                    s.copies.push_of((root, h), |c| c.0).expect("common memory");
                 }
             }
         });

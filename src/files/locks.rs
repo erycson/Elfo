@@ -434,7 +434,7 @@ pub fn handed(at: u64, pid: u32) {
         Some(i) if pid == 0 => v.remove::<u32>(i),
         // SAFETY: as above.
         Some(i) => unsafe { v.slice::<u32>()[i] = pid },
-        None if pid != 0 => v.push(pid).expect("common memory"),
+        None if pid != 0 => v.push_of(pid, |&p| p).expect("common memory"),
         None => {}
     }
 }
@@ -541,7 +541,7 @@ impl Mark {
             holders(at).push(std::process::id()).expect("common memory");
             self.desc.holders.store(at, SeqCst);
         }
-        holders(at).push(0u32).expect("common memory");
+        holders(at).push_of(0u32, |&p| p).expect("common memory");
         at
     }
 

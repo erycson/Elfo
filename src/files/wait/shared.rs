@@ -208,16 +208,9 @@ pub(in crate::files) fn share(set: &mut Interests, handle: &super::Set) {
     });
 }
 
-/// Brings this process up to date with a shared set, or takes the set back if no other process
-/// has it any more. Every use of a set starts here.
-pub(super) fn settle(set: &mut Interests) {
-    let Some(shared) = &mut set.shared else {
-        return;
-    };
-    let _t = lock();
-    let block = shared.block;
+/// Takes out what the processes that were killed left in the set: they closed nothing.
+fn reap(block: u64) {
     let users = &mut head(block).users;
-    // A process killed from outside closed nothing: it is taken out here.
     for pid in pids(users).to_vec() {
         if !alive(pid) {
             take(users, pid);
@@ -235,7 +228,18 @@ pub(super) fn settle(set: &mut Interests) {
             }
         }
     }
-    if pids(users) != [self_pid()] {
+}
+
+/// Brings this process up to date with a shared set, or takes the set back if no other process
+/// has it any more. Every use of a set starts here.
+pub(super) fn settle(set: &mut Interests) {
+    let Some(shared) = &mut set.shared else {
+        return;
+    };
+    let _t = lock();
+    let block = shared.block;
+    reap(block);
+    if pids(&head(block).users) != [self_pid()] {
         return shared.sync();
     }
     shared.sync();
@@ -424,6 +428,10 @@ impl Shared {
     /// In the parent, after a fork: the child has the set and what the parent holds of it.
     fn to_child(block: u64, ids: &[u64], child: u32) {
         let _t = lock();
+        // Whoever only forks never looks at the set.
+        if head(block).users.full() {
+            reap(block);
+        }
         put(&mut head(block).users, child);
         for e in entries(block) {
             if ids.contains(&e.id) {

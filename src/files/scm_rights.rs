@@ -75,6 +75,8 @@ struct Root {
     pending: Vector,
     /// `(port, root)` of the datagram sockets.
     ports: Vector,
+    /// The channels: the address of a [`Vector`] (0 = none yet).
+    channels: u64,
 }
 
 thread_local! {
@@ -113,6 +115,16 @@ fn root() -> &'static mut Root {
     }
 }
 
+/// All the channels. With the lock held.
+fn channels(_: u64) -> &'static mut Vector {
+    let at = &mut root().channels;
+    if *at == 0 {
+        *at = allocate(size_of::<Vector>()).expect("common memory");
+    }
+    // SAFETY: the block just made, or found, which is never freed.
+    unsafe { &mut *(*at as *mut Vector) }
+}
+
 fn channel<'a>(c: u64) -> &'a mut Channel {
     // SAFETY: block from `new_channel`, alive while there is an owner; access with the lock.
     unsafe { &mut *(c as *mut Channel) }
@@ -124,7 +136,7 @@ fn pending() -> &'static mut [Pending] {
 }
 
 fn put(owners: &mut Vector, pid: u32) {
-    owners.push(pid).expect("common memory");
+    owners.push_of(pid, |&p| p).expect("common memory");
 }
 
 fn remove(owners: &mut Vector, pid: u32) -> bool {
@@ -146,6 +158,15 @@ pub fn new_channel() -> u64 {
     put(&mut channel(c).owners[0], self_pid());
     put(&mut channel(c).owners[1], 0);
     identify(c, 0);
+    let ended = |c| channel(c).owners.iter().all(common::abandoned);
+    common::enlist(channels, c, ended, |c| {
+        channel(c)
+            .owners
+            .iter_mut()
+            .for_each(|o| o.release::<u32>());
+        clear(c);
+    })
+    .expect("common memory");
     ENDS.lock().expect("ends").push((c, 0));
     c
 }
@@ -256,6 +277,7 @@ fn clear(c: u64) {
     if k.owners[0].len() == 0 && k.owners[1].len() == 0 {
         k.owners[0].release::<u32>();
         k.owners[1].release::<u32>();
+        common::delist(channels(c), c);
         common::release(c, size_of::<Channel>());
     }
 }
@@ -305,7 +327,9 @@ pub fn to_child(child: u32) {
             .copied()
             .collect();
         for (_, k, h) in my {
-            pkt.copies.push((child, k, h)).expect("common memory");
+            pkt.copies
+                .push_of((child, k, h), |c| c.0)
+                .expect("common memory");
         }
     }
 }

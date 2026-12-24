@@ -61,6 +61,14 @@ fn ring_of(key: u64) -> Result<u64, i64> {
     {
         return Ok(e.1);
     }
+    // A FIFO whose last processes were killed stays: its memory is taken back here.
+    registry().retain(|&(_, a): &(u64, u64)| {
+        let kept = ring(a).slots.iter().any(|s| s.key != 0 && alive(s.key));
+        if !kept {
+            common::release(a, size_of::<Ring>());
+        }
+        kept
+    });
     let a = common::allocate_by(common::bus_base(), size_of::<Ring>()).ok_or(-ENOMEM)?;
     registry().push((key, a)).expect("common memory");
     Ok(a)
@@ -108,7 +116,13 @@ fn count(a: &mut Ring, pid: u32, l: i64, e: i64) -> Result<(), i64> {
     let i = match a.slots.iter().position(|s| s.key == key) {
         Some(i) => i,
         None => {
-            let i = a.slots.iter().position(|s| s.key == 0).ok_or(-ENFILE)?;
+            // A process that was killed did not give its slot back.
+            let i = a
+                .slots
+                .iter()
+                .position(|s| s.key == 0)
+                .or_else(|| a.slots.iter().position(|s| !alive(s.key)))
+                .ok_or(-ENFILE)?;
             a.slots[i] = Slot {
                 key,
                 readers: 0,
