@@ -185,11 +185,20 @@ fn networks_names_and_events() {
             ],
         )
     };
+    // Busybox exits 0 even without an address: check the answer after the server header instead.
+    let has_address = |o: &Output| {
+        out(o)
+            .lines()
+            .skip_while(|l| !l.is_empty())
+            .any(|l| l.starts_with("Address"))
+    };
     for name in ["web", "site"] {
         let o = resolve(name);
         assert!(o.status.success(), "{}", describe(&o));
+        assert!(has_address(&o), "{}", describe(&o));
     }
-    assert!(!resolve("outsider").status.success());
+    let o = resolve("outsider");
+    assert!(!has_address(&o), "{}", describe(&o));
     let info = ok(&home, &["network", "inspect", "front"]);
     assert!(info.contains("\"Name\": \"web\""), "{info}");
     assert!(fails(&home, &["network", "rm", "front"]).contains("active endpoints"));
