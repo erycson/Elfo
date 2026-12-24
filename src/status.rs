@@ -6,12 +6,15 @@
 
 use std::collections::BTreeMap;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_NOTIFY_CHANGE_FILE_NAME, FindCloseChangeNotification, FindFirstChangeNotificationW,
-    FindNextChangeNotification,
+    BY_HANDLE_FILE_INFORMATION, FILE_NOTIFY_CHANGE_FILE_NAME, FindCloseChangeNotification,
+    FindFirstChangeNotificationW, FindNextChangeNotification, GetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -112,7 +115,39 @@ impl Drop for Lock {
     }
 }
 
-fn write_fields(path: &std::path::Path, f: &Fields) {
+/// Tells one version of a file from another without opening its contents: volume, number on it,
+/// time of the last change and size. A replaced file has another number.
+type Stamp = [u32; 6];
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    // No access at all is enough to ask, and asking for none is what keeps it cheap.
+    let f = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+    // SAFETY: plain C data, filled in by the call, and the handle of the file just opened.
+    let i = unsafe {
+        let mut i: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut i) == 0 {
+            return None;
+        }
+        i
+    };
+    Some([
+        i.dwVolumeSerialNumber,
+        i.nFileIndexHigh,
+        i.nFileIndexLow,
+        i.ftLastWriteTime.dwHighDateTime,
+        i.ftLastWriteTime.dwLowDateTime,
+        i.nFileSizeLow,
+    ])
+}
+
+/// What this process last wrote to each file. The first reading of a file after a change waits
+/// for the antivirus, some 6 ms, and starting a container reads back a dozen of its own changes.
+static WRITTEN: Mutex<BTreeMap<PathBuf, (Stamp, Fields)>> = Mutex::new(BTreeMap::new());
+/// Files remembered at most (the API server sees containers come and go).
+const REMEMBERED: usize = 32;
+
+/// Replaces the file in one step: who reads it sees the old fields or the new ones, never half.
+pub fn write_fields(path: &Path, f: &Fields) {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let text: String = f.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     // A name of its own: two writers must not share the temporary file.
@@ -124,18 +159,43 @@ fn write_fields(path: &std::path::Path, f: &Fields) {
     if std::fs::write(&tmp, text).is_err() {
         return;
     }
+    // Taken while the file is still only ours.
+    let stamp = stamp(&tmp);
     // Readers do not take the lock, and Windows refuses to replace a file while one of them (or
     // the antivirus) holds it: wait for it to let go, or the update would be lost.
     for _ in 0..200 {
-        if std::fs::rename(&tmp, path).is_ok() {
-            return;
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => {
+                // Without the lock the old entry stays, and its stamp no longer matches.
+                let Ok(mut written) = WRITTEN.try_lock() else {
+                    return;
+                };
+                if written.len() >= REMEMBERED {
+                    written.clear();
+                }
+                match stamp {
+                    Some(s) => written.insert(path.to_path_buf(), (s, f.clone())),
+                    None => written.remove(path),
+                };
+                return;
+            }
+            // The folder went away with the container.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => {}
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let _ = std::fs::remove_file(&tmp);
 }
 
-pub fn read_fields(path: &std::path::Path) -> Fields {
+pub fn read_fields(path: &Path) -> Fields {
+    // Never waited for: it is only a shortcut, and a fork may copy it locked.
+    if let Ok(written) = WRITTEN.try_lock()
+        && let Some((s, f)) = written.get(path)
+        && stamp(path) == Some(*s)
+    {
+        return f.clone();
+    }
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
@@ -581,4 +641,37 @@ pub fn take_signal() -> Option<u32> {
     let text = std::fs::read_to_string(&p).ok()?;
     std::fs::remove_file(p).ok()?;
     Some(text.trim().parse().unwrap_or(15))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fields(v: &str) -> Fields {
+        Fields::from([("k".to_string(), v.to_string())])
+    }
+
+    #[test]
+    fn a_change_by_another_process_is_seen() {
+        let dir = std::env::temp_dir().join(format!("elfo-fields-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state");
+        write_fields(&path, &fields("one"));
+        assert_eq!(read_fields(&path), fields("one"));
+        // As another loader does it: a new file of the same size takes the name, at once.
+        std::fs::write(dir.join("other"), "k=two\n").unwrap();
+        std::fs::rename(dir.join("other"), &path).unwrap();
+        assert_eq!(read_fields(&path), fields("two"));
+        // Written in place, as older builds do.
+        write_fields(&path, &fields("six"));
+        std::fs::write(&path, "k=three\n").unwrap();
+        assert_eq!(read_fields(&path), fields("three"));
+        write_fields(&path, &fields("six"));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_fields(&path), Fields::new());
+        // Nothing is left behind, and a folder that went away does not hold the writer.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        write_fields(&path, &fields("six"));
+    }
 }

@@ -407,8 +407,7 @@ pub fn spec(name: &str) -> Fields {
 }
 
 fn write(path: PathBuf, f: &Fields) {
-    let text: String = f.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-    let _ = fs::write(path, text);
+    status::write_fields(&path, f);
 }
 
 pub fn set(name: &str, key: &str, value: &str) {

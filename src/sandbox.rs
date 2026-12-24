@@ -938,6 +938,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         ended.store(true, std::sync::atomic::Ordering::Release);
         // Not left behind: the process may exit while it writes the event.
         if let Some(thread) = announcing {
+            thread.thread().unpark();
             let _ = thread.join();
         }
         let mut code = 1u32;
@@ -967,7 +968,8 @@ fn announce_start(
             if crate::status::is_up(id) {
                 return crate::status::started(id);
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            // Woken when the container ends, which must not wait for the next look.
+            std::thread::park_timeout(std::time::Duration::from_millis(10));
         }
     })
 }
