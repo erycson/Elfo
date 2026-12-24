@@ -172,7 +172,10 @@ unsafe extern "system" fn console_handler(_: u32) -> i32 {
 /// The outer container process: runs `elfo run ...` and remakes it as the policy says. Waits
 /// 100 ms, doubling up to 1 min, and back to 100 ms after 10 s up, as Docker does.
 pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
+    use std::os::windows::process::CommandExt;
     use std::sync::atomic::Ordering::SeqCst;
+    use windows_sys::Win32::System::Console::GetConsoleCP;
+    use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
     let Ok(exe) = std::env::current_exe() else {
         return 1;
     };
@@ -188,6 +191,13 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
         }
         let mut command = Command::new(&exe);
         command.arg("run").args(args).env(VAR_SUPERVISED, "1");
+        // Of a process with no console (a detached container) a child gets a new one, with a
+        // conhost.exe and perhaps a window; when that console fails or is closed, Windows ends
+        // the child with STATUS_CONTROL_C_EXIT, before its program or in the middle of it.
+        // SAFETY: no preconditions.
+        if unsafe { GetConsoleCP() } == 0 {
+            command.creation_flags(DETACHED_PROCESS);
+        }
         // The name it has now: it may have been renamed since it started.
         if std::env::var_os("ELFO_NAME").is_some()
             && let Some(name) = id.and_then(|i| crate::status::get(i, "name"))
@@ -209,13 +219,25 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
         let (next, counted) = pacing.next(wait, t.elapsed(), times);
         (wait, times) = (next, counted);
         // As Docker, a policy does not retry a container that never started.
-        let never = times == 0
-            && id
-                .and_then(|i| crate::status::get(i, "name"))
-                .is_some_and(|n| {
-                    crate::containers::start_error(&crate::containers::read(&n)).is_some()
-                });
-        if stopped || never || !policy.restarts(code, times) {
+        if times == 0
+            && !stopped
+            && let Some(id) = id
+            && let Some(name) = crate::status::get(id, "name")
+            && crate::containers::exists(&name)
+        {
+            // A loader that ended on the way (killed, out of memory) had no time to say why.
+            if crate::status::get(id, "announced").is_none() {
+                crate::containers::ended_early(&name, code);
+            }
+            if let Some(e) = crate::containers::start_error(&crate::containers::read(&name)) {
+                return if code < 0 {
+                    crate::containers::start_status(&e)
+                } else {
+                    code
+                };
+            }
+        }
+        if stopped || !policy.restarts(code, times) {
             return code;
         }
         if let Some(i) = id {

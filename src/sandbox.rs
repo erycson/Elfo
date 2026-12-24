@@ -941,6 +941,10 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
             thread.thread().unpark();
             let _ = thread.join();
         }
+        // It may have ended before that thread looked. What was never up is a failed start.
+        if let Some(id) = id.filter(|&id| crate::status::is_up(id)) {
+            crate::status::started(id);
+        }
         let mut code = 1u32;
         GetExitCodeProcess(pi.hProcess, &mut code);
         // As in Docker, the end of the first process ends the others, at once: left running they

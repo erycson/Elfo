@@ -40,6 +40,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `elfo start` no longer reports success for a container with a restart policy that ended before
+  its program started without saying why. It ended with status -1073741510 when the console that
+  Windows made for it, unseen, failed on a loaded machine: a detached container no longer gets one.
 - GNU tar can set the mode of the directories it extracts (`Cannot change mode: Permission
   denied`, as in `docker-php-source extract`): `chmod`, `chown` and `utimensat` work through
   `/proc/self/fd/N`, O_PATH descriptors work on symbolic links and FIFOs without waiting,

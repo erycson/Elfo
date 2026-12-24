@@ -437,6 +437,15 @@ pub fn set_start_error(name: &str, error: &str) {
     set(name, "error", &line);
 }
 
+/// A container that ended before its program was in place: the start failed, also when nothing
+/// recorded why.
+pub fn ended_early(name: &str, code: i32) {
+    if start_error(&read(name)).is_none() {
+        let how = format!("the container ended before its program started (status {code})");
+        set_start_error(name, &how);
+    }
+}
+
 /// The status `docker run` ends with when the start fails.
 pub fn start_status(error: &str) -> i32 {
     let has = |words: &[&str]| words.iter().any(|w| error.contains(w));
@@ -718,6 +727,14 @@ pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child,
     // So the event is there when `start` returns.
     if let Some(id) = running(name).filter(|&id| status::is_up(id)) {
         status::started(id);
+    }
+    // Ended without a record of its end: killed on the way.
+    if let Ok(Some(status)) = child.try_wait()
+        && exists(name)
+        && !read(name).contains_key("finished")
+    {
+        ended_early(name, status.code().unwrap_or(1));
+        failed_start(name, 125);
     }
     // A start that failed is the error of `start`.
     if let Some(error) = start_error(&read(name)) {

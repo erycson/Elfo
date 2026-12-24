@@ -992,16 +992,12 @@ const LINKS: &str = "cd /v; echo content > data; /bin/busybox ln -s data rel; \
     /bin/busybox cat rel abs; /bin/busybox dd if=/dev/zero of=holes bs=1 count=1 seek=1000000 2>/dev/null; \
     /bin/busybox stat -c %s holes";
 
-/// Whether the sandboxed child of the loader `parent` is a less privileged AppContainer.
-fn less_privileged(parent: u32) -> Option<bool> {
+/// The processes that `parent` started, with the names of their programs.
+fn children(parent: u32) -> Vec<(u32, String)> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenSecurityAttributes};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     // SAFETY: a new handle, owned from here on; the structure carries its own size.
     let (list, mut e) = unsafe {
@@ -1010,19 +1006,31 @@ fn less_privileged(parent: u32) -> Option<bool> {
         let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         (OwnedHandle::from_raw_handle(h.cast()), e)
     };
-    let mut child = None;
+    let mut all = Vec::new();
     // SAFETY: valid snapshot and entry.
     let mut more = unsafe { Process32FirstW(list.as_raw_handle().cast(), &mut e) };
     while more != 0 {
-        // The guest runs from the loader copy in the AppContainer folder (`elfo-<stamp>.exe`).
-        if e.th32ParentProcessID == parent
-            && String::from_utf16_lossy(&e.szExeFile).starts_with("elfo-")
-        {
-            child = Some(e.th32ProcessID);
+        if e.th32ParentProcessID == parent {
+            all.push((e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile)));
         }
         // SAFETY: the same snapshot and entry.
         more = unsafe { Process32NextW(list.as_raw_handle().cast(), &mut e) };
     }
+    all
+}
+
+/// Whether the sandboxed child of the loader `parent` is a less privileged AppContainer.
+fn less_privileged(parent: u32) -> Option<bool> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenSecurityAttributes};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // The guest runs from the loader copy in the AppContainer folder (`elfo-<stamp>.exe`).
+    let child = children(parent)
+        .into_iter()
+        .rfind(|(_, name)| name.starts_with("elfo-"))
+        .map(|(pid, _)| pid);
     // SAFETY: handles checked by the calls that use them and closed when dropped; `buffer`
     // has the size given.
     unsafe {
@@ -1525,6 +1533,86 @@ fn a_late_windows_hook_takes_its_processes_with_it() {
     // Past the moment the grandchild would have written.
     std::thread::sleep(std::time::Duration::from_secs(5));
     assert!(!mark.exists());
+}
+
+/// A loader that ends before its program started, with no time to say why, is a failed start: the
+/// restart policy does not take it for a program that ended.
+#[test]
+fn a_loader_that_ends_on_the_way_is_a_failed_start() {
+    use windows_sys::Win32::Foundation::{CloseHandle, STATUS_CONTROL_C_EXIT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    let (home, ctx) = (folder("home-ended"), folder("ctx-ended"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    // A hook that takes a while, before the program, to end the loader meanwhile.
+    let specs = home.join("etc").join("cdi");
+    std::fs::create_dir_all(&specs).expect("specs");
+    let spec = serde_json::json!({
+        "cdiVersion": "0.6.0",
+        "kind": "elfo.test/dev",
+        "devices": [{"name": "slow", "containerEdits": {"hooks": [{
+            "hookName": "createRuntime",
+            "path": r"C:\Windows\System32\ping.exe",
+            "args": ["ping", "-n", "20", "127.0.0.1"],
+        }]}}],
+    });
+    std::fs::write(specs.join("slow.json"), spec.to_string()).expect("spec");
+    let device = "--device=elfo.test/dev=slow";
+    let args = [
+        "create",
+        "--name",
+        "x",
+        "--restart",
+        "always",
+        device,
+        "bb",
+        "true",
+    ];
+    let o = elfo(&home, &args);
+    assert!(o.status.success(), "{}", describe(&o));
+    let start = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["start", "x"])
+        .env("ELFO_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start");
+    // `start` -> what applies the policy -> the loader of the container -> the hook.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let (loader, hook) = loop {
+        let found = children(start.id())
+            .into_iter()
+            .flat_map(|(policy, _)| children(policy))
+            .find_map(|(loader, _)| {
+                let hook = children(loader)
+                    .into_iter()
+                    .find(|(_, name)| name.to_lowercase().starts_with("ping"))?;
+                Some((loader, hook.0))
+            });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(std::time::Instant::now() < until, "the hook never ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    for pid in [loader, hook] {
+        // SAFETY: a handle closed at once.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            assert_ne!(TerminateProcess(h, STATUS_CONTROL_C_EXIT as u32), 0);
+            CloseHandle(h);
+        }
+    }
+    let o = start.wait_with_output().expect("wait");
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+    let format = "{{.State.Status}}";
+    let state = text(&elfo(&home, &["inspect", "-f", format, "x"]));
+    assert_eq!(state.trim(), "created");
+    let _ = elfo(&home, &["rm", "-f", "x"]);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&ctx);
 }
 
 /// A start that fails leaves the container as Docker leaves it.
