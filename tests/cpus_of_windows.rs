@@ -1,5 +1,5 @@
-//! The first two logical processors belong to Windows: the guest sees them (`nproc`, as in
-//! Docker) but is never run on them.
+//! The first two logical processors belong to Windows: the guest is never run on them, and does
+//! not count them.
 
 mod common;
 use common::{describe, fixture, run_loader};
@@ -22,9 +22,11 @@ fn a_guest_is_never_run_on_the_first_two_processors() {
         .map(|c| c.parse().expect("number"))
         .collect();
     assert!(!used.is_empty(), "{}", describe(&out));
-    if count < 4 {
+    let machine = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if !(4..=64).contains(&machine) {
         return;
     }
+    assert_eq!(count, machine - 2, "{text}");
     assert!(
         used.iter().all(|&c| c >= 2),
         "ran on a processor of Windows: {text}"

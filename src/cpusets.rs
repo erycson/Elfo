@@ -1,7 +1,7 @@
 //! A CPU quota (`--cpus`) is a hard cap on the Job, and a Job's threads spread over every
 //! processor of the machine: each wake then crosses cores, and the quota pays for it. A
 //! container with a quota is therefore kept to a small group of the fastest processors, with
-//! CPU Sets: unlike an affinity mask, the guest still sees every processor (`nproc`), as in
+//! CPU Sets: unlike an affinity mask, the guest still counts the others (`nproc`), as in
 //! Docker.
 
 use std::ptr;
@@ -10,8 +10,8 @@ use windows_sys::Win32::System::SystemInformation::{
     CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
-    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessDefaultCpuSets,
-    SetProcessDefaultCpuSets,
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessAffinityMask,
+    GetProcessDefaultCpuSets, SetProcessDefaultCpuSets,
 };
 
 /// Fewest processors in a group: parallel work still has room to run at once.
@@ -80,6 +80,39 @@ pub fn reserved_mask() -> u64 {
     } else {
         (1u64 << RESERVED) - 1
     }
+}
+
+/// An affinity mask without the processors of Windows. `None` when it has no other: such a set is
+/// as if none had been given.
+pub fn usable(mask: usize) -> Option<usize> {
+    Some(mask & !(reserved_mask() as usize)).filter(|&m| m != 0)
+}
+
+/// The processors this process may have, and those of the machine, a bit each.
+fn masks() -> (usize, usize) {
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: pseudo-handle of the current process and two valid outputs.
+    unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    // Zero for a process spread over several groups.
+    if process == 0 {
+        // SAFETY: no preconditions; at least one processor is active.
+        let n = unsafe { GetActiveProcessorCount(0) }.clamp(1, usize::BITS);
+        system = usize::MAX >> (usize::BITS - n);
+        process = system;
+    }
+    (process, system)
+}
+
+/// The processors the guest is told of (`sched_getaffinity`, `/proc`, `/sys`): those it can run
+/// on, by their real numbers. A quota (`--cpus`) hides none.
+pub fn visible() -> u64 {
+    let (process, _) = masks();
+    usable(process).unwrap_or(process) as u64
+}
+
+/// The processors of the machine. Those that are not [`visible`] look switched off.
+pub fn machine() -> u64 {
+    masks().1 as u64
 }
 
 /// Every processor a container may use, as CPU Set ids; empty when none is reserved.

@@ -43,7 +43,7 @@ Job 使用以下限制：`JOB_OBJECT_LIMIT_PROCESS_MEMORY`、`JOB_OBJECT_LIMIT_A
 `run <image>` 从 manifest 中设置它们（`mem_limit`、`pids_limit`、CPU 相关键和 `deploy.resources.limits`），`update` 可以在容器运行时修改。
 
 !!! note "内存限制作用于整个容器"
-    显式设置的限制（`-m`、`mem_limit`、`update`、`ELFO_LIMIT_MEMORY`）是覆盖容器所有进程的 cgroup。Windows 内核用硬性工作集上限把它们的物理内存压在限制之内，因此永远不会超出；放不下的部分换出到页面文件，最多为 `--memory-swap` 给出的 swap（未指定时与限制相同，`-1` 表示不设上限）。超过内存加 swap 后，OOM killer 杀死 badness（大小和 `oom_score_adj`）最高的进程，该进程以 137 退出，置位 `OOMKilled` 并发出 `oom` 事件；使用 `--oom-kill-disable` 时则挂起它，直到 `update` 给出更多内存。没有显式限制时，只有 Job 的按进程限制生效。
+    显式设置的限制（`-m`、`mem_limit`、`update`、`ELFO_LIMIT_MEMORY`）是覆盖容器所有进程的 cgroup。Windows 内核用硬性工作集上限把它们的物理内存压在限制之内，因此永远不会超出；放不下的部分换出到页面文件，最多为 `--memory-swap` 给出的 swap（未指定时与限制相同，`-1` 表示不设上限）。超过内存加 swap 后，OOM killer 杀死 badness（大小和 `oom_score_adj`）最高的进程，该进程以 137 退出，置位 `OOMKilled` 并发出 `oom` 事件；使用 `--oom-kill-disable` 时则挂起它，直到 `update` 给出更多内存。程序映射但没有触碰的内存（线程栈、分配器的 arena）与 Linux 一样不计入：Job 的按进程提交上限从不低于默认的一半物理内存。没有显式限制时，只有它生效。
 
 ### 卷与文件代理
 
@@ -59,9 +59,9 @@ guest 自己打开其卷中的文件，速度与原生 Windows 程序相同。�
 | --- | --- |
 | `mem_limit`、`deploy.resources.limits.memory`、`-m`、`memswap_limit` | 整个容器的内存 cgroup：硬性物理限制，swap 最多为 `memswap_limit` 减去限制，之后由 OOM killer 处理 |
 | `pids_limit`、`deploy.resources.limits.pids`、`--pids-limit` | Job 的活动进程数限制 |
-| `cpus`、`cpu_quota`/`cpu_period`、`cpu_percent`、`deploy.resources.limits.cpus` | Job 的 CPU 硬上限。没有 `cpuset` 时，进程还会固定在一小组性能核心上（CPU Sets；`nproc` 仍显示全部处理器），让唤醒不必跨越整台机器 |
+| `cpus`、`cpu_quota`/`cpu_period`、`cpu_percent`、`deploy.resources.limits.cpus` | Job 的 CPU 硬上限。没有 `cpuset` 时，进程还会固定在一小组性能核心上（CPU Sets；`nproc` 仍显示其余处理器），让唤醒不必跨越整台机器 |
 | `cpu_shares` | Job 的 CPU 权重 |
-| `cpuset`、`cpu_count` | Job 的 CPU 亲和性。逻辑处理器 0 和 1 属于 Windows：容器从不在它们上运行（指定它们的亲和性会丢掉这两个），来宾仍与 Docker 一样看到全部处理器。少于四个处理器的机器保留全部 |
+| `cpuset`、`cpu_count` | Job 的 CPU 亲和性。逻辑处理器 0 和 1 属于 Windows：容器从不在它们上运行（指定它们的亲和性会丢掉这两个），也不把它们计算在内：`nproc`、`/proc/cpuinfo`、`/proc/stat`、`/sys/devices/system/cpu/online` 和 `cpuset.cpus.effective` 给出容器真正可以运行的处理器及其真实编号，与 Docker 使用 cpuset 时一样。少于四个处理器的机器保留全部 |
 | `ulimits`、`shm_size`、`blkio_config` 速率 | 由加载器执行：打开文件数、文件大小、进程数、`/dev/shm` 大小、I/O 速率 |
 | `mem_reservation`、`mem_swappiness` | 预留值是工作集的硬性下限；swappiness 设置页面的内存优先级 |
 | `blkio_config` 权重与按设备权重、`--blkio-weight`、`--blkio-weight-device` | 同时做磁盘 I/O 的容器按权重比例分享磁盘（未设置时为 100），由加载器调度。容器只看到一块磁盘，因此该磁盘的按设备条目会取代权重 |

@@ -1,0 +1,127 @@
+//! A program with many threads under a memory limit, and what a container says of its processors.
+
+mod common;
+use common::{describe, fixture, run_loader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+fn elfo(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(args)
+        .env("ELFO_HOME", home)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the loader")
+}
+
+/// An image with only the program `name` of the fixtures, and the folder to delete at the end.
+fn image(name: &str) -> Option<(PathBuf, PathBuf)> {
+    let program = fixture(&format!("musl/{name}"));
+    if !program.is_file() {
+        return None;
+    }
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&program, ctx.join("program")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY program /program\nENTRYPOINT [\"/program\"]\n",
+    )
+    .expect("write");
+    let o = elfo(&home, &["build", "-t", "p:1", ctx.to_str().expect("utf8")]);
+    assert!(o.status.success(), "{}", describe(&o));
+    Some((root, home))
+}
+
+#[test]
+fn a_process_has_more_than_a_thousand_threads() {
+    let program = fixture("musl/manythreads");
+    if !program.is_file() {
+        return;
+    }
+    let o = run_loader(&program, &["3000", "8192"], &[]);
+    assert!(o.status.success(), "{}", describe(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).starts_with("threads=3000 error=none"));
+}
+
+/// Linux charges the stacks and the arenas of an allocator for what is touched, not for their
+/// size: 1024 stacks of 8 MB fit in a small container.
+#[test]
+fn threads_fit_under_a_memory_limit() {
+    let Some((root, home)) = image("manythreads") else {
+        return;
+    };
+    for limit in ["1536m", "256m"] {
+        for args in [&["1024", "8192"][..], &["128", "8192", "arena"]] {
+            let mut all = vec!["run", "--rm", "-m", limit, "p:1"];
+            all.extend(args);
+            let o = elfo(&home, &all);
+            assert!(o.status.success(), "{limit} {args:?}: {}", describe(&o));
+            let out = String::from_utf8_lossy(&o.stdout).to_string();
+            let each = out
+                .split("kb_each=")
+                .nth(1)
+                .and_then(|t| t.split(' ').next())
+                .and_then(|t| t.parse::<u64>().ok())
+                .expect("the charge of each thread");
+            assert!((1..100).contains(&each), "{out}");
+        }
+    }
+    // What is mapped to be written and never is does not count either, however much it is.
+    for limit in [&[][..], &["-m", "256m"]] {
+        let mut all = vec!["run", "--rm"];
+        all.extend(limit);
+        all.extend(["p:1", "map", "200"]);
+        let o = elfo(&home, &all);
+        assert!(o.status.success(), "{limit:?}: {}", describe(&o));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Everything that counts processors gives those the container runs on, and io_uring is refused
+/// as by Docker's seccomp profile, without a word.
+#[test]
+fn processors_are_counted_the_same_everywhere() {
+    let Some((root, home)) = image("cpucount") else {
+        return;
+    };
+    let ask = |flags: &[&str]| {
+        let mut all = vec!["run", "--rm"];
+        all.extend(flags);
+        all.push("p:1");
+        let o = elfo(&home, &all);
+        assert!(o.status.success(), "{flags:?}: {}", describe(&o));
+        assert!(o.stderr.is_empty(), "{flags:?}: {}", describe(&o));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let machine = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let expected = |list: &str, n: usize, max: &str| {
+        format!(
+            "set=0 affinity={n} sysconf={n} cpuinfo={n} stat={n} online={list} cgroup={list} \
+             max={max} uring=EPERM,EPERM,EPERM,"
+        )
+    };
+    // The first two belong to Windows, unless there are too few.
+    if (5..=64).contains(&machine) {
+        let (n, all) = (machine - 2, format!("2-{}", machine - 1));
+        assert_eq!(ask(&[]), expected(&all, n, "max 100000"));
+        // A quota is not a set: the others are still counted, and it is of the whole machine.
+        let quota = ask(&["--cpus", "2"]);
+        assert!(quota.contains(&format!(" sysconf={n} ")), "{quota}");
+        let max: u64 = quota
+            .split("max=")
+            .nth(1)
+            .and_then(|t| t.split(' ').next())
+            .and_then(|t| t.parse().ok())
+            .expect("the quota");
+        assert!((195_000..=205_000).contains(&max), "{quota}");
+        assert_eq!(
+            ask(&["--cpuset-cpus", "1-3"]),
+            expected("2-3", 2, "max 100000")
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -21,7 +21,9 @@ use windows_sys::Win32::System::Threading::{
     ResumeThread, SetEvent, SuspendThread, TerminateThread, WaitOnAddress, WakeByAddressAll,
 };
 
-const MAX: usize = 1024;
+/// Room for threads in a process. Linux has no limit of its own per process; the entries nobody
+/// used take no memory, and nothing looks past `USED`.
+const MAX: usize = 32_768;
 /// Busy-entry marker for a thread that is still being born.
 const BEING_BORN: u32 = u32::MAX;
 
@@ -98,6 +100,8 @@ impl Line {
 }
 
 static LINES: [Line; MAX] = [const { Line::new() }; MAX];
+/// Entries that were ever taken: the first ones.
+static USED: AtomicUsize = AtomicUsize::new(0);
 /// Live guest threads.
 static ALIVE: AtomicUsize = AtomicUsize::new(1);
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -126,12 +130,19 @@ fn my() -> Option<&'static Line> {
 }
 
 fn free_slot() -> Option<usize> {
-    (0..MAX).find(|&i| {
-        LINES[i]
-            .id
-            .compare_exchange(0, BEING_BORN, SeqCst, SeqCst)
-            .is_ok()
-    })
+    let i = LINES.iter().position(|l| {
+        l.id.load(SeqCst) == 0
+            && (l.id)
+                .compare_exchange(0, BEING_BORN, SeqCst, SeqCst)
+                .is_ok()
+    })?;
+    USED.fetch_max(i + 1, SeqCst);
+    Some(i)
+}
+
+/// The entries that may have a thread.
+fn lines() -> &'static [Line] {
+    &LINES[..USED.load(SeqCst)]
 }
 
 fn new_event() -> usize {
@@ -208,7 +219,7 @@ pub fn wake(i: usize) {
 }
 
 pub fn wake_all() {
-    for (i, l) in LINES.iter().enumerate() {
+    for (i, l) in lines().iter().enumerate() {
         if l.id.load(SeqCst) != 0 {
             wake(i);
         }
@@ -233,7 +244,7 @@ pub fn gettid() -> u32 {
 }
 
 pub fn tids() -> Vec<u32> {
-    LINES
+    lines()
         .iter()
         .filter(|l| !matches!(l.id.load(SeqCst), 0 | BEING_BORN))
         .map(tid_of)
@@ -247,7 +258,7 @@ pub fn handle(tid: u32) -> Option<HANDLE> {
 
 /// Entry of guest thread `tid`.
 pub fn find(tid: u32) -> Option<usize> {
-    (0..MAX)
+    (0..lines().len())
         .find(|&i| !matches!(LINES[i].id.load(SeqCst), 0 | BEING_BORN) && tid_of(&LINES[i]) == tid)
 }
 
@@ -270,8 +281,8 @@ pub fn choose(bit: u64) -> Option<usize> {
     if self_pid < MAX && accept(self_pid, bit) {
         return Some(self_pid);
     }
-    let leader = (0..MAX).find(|&i| LINES[i].leader.load(SeqCst) && accept(i, bit));
-    leader.or_else(|| (0..MAX).find(|&i| accept(i, bit)))
+    let leader = (0..lines().len()).find(|&i| LINES[i].leader.load(SeqCst) && accept(i, bit));
+    leader.or_else(|| (0..lines().len()).find(|&i| accept(i, bit)))
 }
 
 /// Address inside an executable or DLL (loader or Windows). Only queries the kernel: can be
@@ -481,7 +492,7 @@ pub fn for_world() {
         run_blocking(std::thread::yield_now);
     }
     let mut turns = 0;
-    for (i, l) in LINES.iter().enumerate() {
+    for (i, l) in lines().iter().enumerate() {
         while i != EU.get() && l.inside.load(SeqCst) {
             pause(&mut turns);
         }
@@ -529,7 +540,7 @@ pub fn alone() -> bool {
 }
 
 pub fn in_child() {
-    for (i, l) in LINES.iter().enumerate() {
+    for (i, l) in lines().iter().enumerate() {
         if i != EU.get() && l.id.load(SeqCst) != 0 {
             release_slot(l);
         }
@@ -734,7 +745,7 @@ pub fn end_other() {
     let mut turns = 0u32;
     loop {
         let mut remain = false;
-        for (i, l) in LINES.iter().enumerate() {
+        for (i, l) in lines().iter().enumerate() {
             if i == self_pid || l.id.load(SeqCst) == 0 {
                 continue;
             }

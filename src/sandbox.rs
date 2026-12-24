@@ -547,8 +547,7 @@ impl JobLimits {
             cpuset: env::var(VAR_CPUSET)
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .map(|m| m & !(crate::cpusets::reserved_mask() as usize))
-                .filter(|&m| m != 0),
+                .and_then(crate::cpusets::usable),
             rate: env::var(VAR_CPU_RATE).ok().and_then(|v| v.parse().ok()),
             weight: env::var(VAR_CPU_WEIGHT).ok().and_then(|v| v.parse().ok()),
         }
@@ -614,6 +613,14 @@ pub fn memory_of(memory: Option<u64>, memswap: Option<i64>) -> Option<u64> {
     }
 }
 
+/// What the Job lets a process commit when RAM plus swap is bounded to `memory`. Linux charges a
+/// container for the pages it touches, never for what it maps: thread stacks and the arenas of an
+/// allocator are committed whole and hardly used. So the OOM killer, which looks at what is used,
+/// enforces the limit, and this only protects the host (`host`), as it does without a limit.
+fn commit_bound(memory: usize, host: usize) -> usize {
+    memory.max(host).saturating_add(crate::oom::SLACK)
+}
+
 fn apply_limits(job: HANDLE, l: &JobLimits) -> Result<(), String> {
     // SAFETY: the struct is plain C data; zeroed and then filled in field by field.
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
@@ -628,8 +635,7 @@ fn apply_limits(job: HANDLE, l: &JobLimits) -> Result<(), String> {
     }
     if let Some(m) = l.memory {
         limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        // Above the limit, so that `malloc` succeeds and the OOM killer acts on what is used.
-        limits.ProcessMemoryLimit = m.saturating_add(crate::oom::SLACK);
+        limits.ProcessMemoryLimit = commit_bound(m, default_memory());
     }
     // SAFETY: `limits` has the size and layout the API expects.
     let ok = unsafe {

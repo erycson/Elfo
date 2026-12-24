@@ -17,9 +17,8 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
-    GetCurrentProcessorNumber, GetCurrentThread, GetProcessAffinityMask, GetProcessTimes,
-    GetThreadId, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass,
-    SetThreadAffinityMask,
+    GetCurrentProcessorNumber, GetCurrentThread, GetProcessTimes, GetThreadId, HIGH_PRIORITY_CLASS,
+    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass, SetThreadAffinityMask,
 };
 
 const PAGE: u64 = 4096;
@@ -113,13 +112,6 @@ fn is_this(pid: u64) -> bool {
     pid == 0 || pid as i64 == getpid()
 }
 
-fn process_mask() -> u64 {
-    let (mut process, mut system) = (0usize, 0usize);
-    // SAFETY: pseudo-handle of the current process and two valid outputs.
-    unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
-    process.max(1) as u64
-}
-
 /// The thread a `sched_*affinity` call names (0 = the caller); only those of this process.
 fn affinity_thread(pid: u64) -> Option<HANDLE> {
     match pid {
@@ -157,14 +149,19 @@ pub fn current_thread() -> HANDLE {
 
 /// The CPUs a thread of this process may run on.
 pub fn thread_mask(h: HANDLE) -> u64 {
+    let visible = crate::cpusets::visible();
     // SAFETY: plain C data, zeroed, with its size passed; class 0 is ThreadBasicInformation.
     unsafe {
         let mut b: ThreadBasic = std::mem::zeroed();
         let size = size_of::<ThreadBasic>() as u32;
         if NtQueryInformationThread(h, 0, &mut b, size, std::ptr::null_mut()) < 0 {
-            return process_mask();
+            return visible;
         }
-        b.affinity as u64
+        // Without the processors of Windows, unless there is no other.
+        match b.affinity as u64 & visible {
+            0 => visible,
+            mask => mask,
+        }
     }
 }
 
@@ -283,7 +280,7 @@ pub fn sched_setaffinity(pid: u64, size: u64, mask: u64) -> i64 {
         return -EFAULT;
     }
     // SAFETY: the guest passed `size` bytes; only the first 64 CPUs exist here.
-    let wanted = unsafe { mem::read(mask, size.min(8) as usize) } & process_mask();
+    let wanted = unsafe { mem::read(mask, size.min(8) as usize) } & crate::cpusets::visible();
     // SAFETY: a live thread of this process.
     if wanted == 0 || unsafe { SetThreadAffinityMask(thread, wanted as usize) } == 0 {
         return -EINVAL;

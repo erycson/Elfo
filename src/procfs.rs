@@ -394,6 +394,13 @@ pub fn lookup(guest: &str) -> Option<Entry> {
     if guest == "/sys/fs/cgroup" || guest.starts_with("/sys/fs/cgroup/") {
         return cgroup(guest.strip_prefix("/sys/fs/cgroup")?.trim_matches('/'));
     }
+    if guest == "/sys/devices/system/cpu" || guest.starts_with("/sys/devices/system/cpu/") {
+        return cpu_folder(
+            guest
+                .strip_prefix("/sys/devices/system/cpu")?
+                .trim_matches('/'),
+        );
+    }
     if guest == "/sys/class/net" || guest.starts_with("/sys/class/net/") {
         return net_class(guest.strip_prefix("/sys/class/net")?.trim_matches('/'));
     }
@@ -422,6 +429,7 @@ pub fn lookup(guest: &str) -> Option<Entry> {
         ["net", rest @ ..] | ["self", "net", rest @ ..] => net(rest),
         ["meminfo"] => Some(Entry::File(meminfo().into_bytes())),
         ["cpuinfo"] => Some(Entry::File(cpuinfo().into_bytes())),
+        ["stat"] => Some(Entry::File(system_stat().into_bytes())),
         ["uptime"] => Some(Entry::File(uptime().into_bytes())),
         ["mounts"] => Some(Entry::File(files::mounts::mounts_text().into_bytes())),
         ["sys", rest @ ..] => sysctl(rest),
@@ -515,6 +523,7 @@ fn root_entries() -> Vec<(String, u8)> {
         (pid_text(), DT_DIR),
         ("meminfo".into(), DT_REG),
         ("cpuinfo".into(), DT_REG),
+        ("stat".into(), DT_REG),
         ("uptime".into(), DT_REG),
         ("mounts".into(), DT_LNK),
         ("net".into(), DT_DIR),
@@ -670,7 +679,6 @@ fn cgroup(rest: &str) -> Option<Entry> {
             files.iter().map(|f| ((*f).to_string(), DT_REG)).collect(),
         ));
     }
-    let procs = processors();
     let text = match rest {
         "cgroup.controllers" => "cpuset cpu io memory pids\n".to_string(),
         "cgroup.procs" => crate::tree::pids()
@@ -679,7 +687,11 @@ fn cgroup(rest: &str) -> Option<Entry> {
             .collect(),
         "cgroup.type" => "domain\n".into(),
         "cpu.max" => match n("cpu_rate") {
-            Some(r) => format!("{} 100000\n", r * procs as i64 * 100_000 / 10_000),
+            // Of the whole machine, as the Job takes it.
+            Some(r) => {
+                let all = i64::from(crate::cpusets::machine().count_ones());
+                format!("{} 100000\n", r * all * 100_000 / 10_000)
+            }
             None => "max 100000\n".into(),
         },
         "cpu.weight" => {
@@ -688,8 +700,7 @@ fn cgroup(rest: &str) -> Option<Entry> {
             format!("{}\n", 1 + ((shares - 2).max(0) * 9999) / 262_142)
         }
         "cpuset.cpus" | "cpuset.cpus.effective" => {
-            let mask = n("cpuset").map_or(u64::MAX >> (64 - procs), |m| m as u64);
-            format!("{}\n", mask_text(mask, procs))
+            format!("{}\n", mask_text(crate::cpusets::visible()))
         }
         "cpuset.mems" | "cpuset.mems.effective" => {
             format!("{}\n", l.get("cpuset_mems").map_or("0", String::as_str))
@@ -776,13 +787,14 @@ fn io_max(l: &std::collections::BTreeMap<String, String>) -> String {
 }
 
 /// `0-3,5` for a processor mask.
-fn mask_text(mask: u64, n: usize) -> String {
+fn mask_text(mask: u64) -> String {
+    const N: usize = u64::BITS as usize;
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
-    while i < n {
+    while i < N {
         if mask >> i & 1 == 1 {
             let a = i;
-            while i + 1 < n && mask >> (i + 1) & 1 == 1 {
+            while i + 1 < N && mask >> (i + 1) & 1 == 1 {
                 i += 1;
             }
             out.push(if a == i {
@@ -794,12 +806,6 @@ fn mask_text(mask: u64, n: usize) -> String {
         i += 1;
     }
     out.join(",")
-}
-
-fn processors() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(64)
 }
 
 /// Process name as Linux shows it in comm: the first 15 bytes of the name.
@@ -952,10 +958,107 @@ fn meminfo() -> String {
     )
 }
 
+/// The numbers of the processors of a mask.
+fn processors(mask: u64) -> impl Iterator<Item = u32> {
+    (0..u64::BITS).filter(move |i| mask >> i & 1 == 1)
+}
+
+/// /sys/devices/system/cpu: the processors the guest does not run on are there, switched off.
+fn cpu_folder(rest: &str) -> Option<Entry> {
+    let (all, on) = (crate::cpusets::machine(), crate::cpusets::visible());
+    let text = match rest.split_once('/').unwrap_or((rest, "")) {
+        ("", _) => {
+            let files = ["offline", "online", "possible", "present"];
+            let mut v: Vec<(String, u8)> =
+                files.iter().map(|f| ((*f).to_string(), DT_REG)).collect();
+            v.extend(processors(all).map(|i| (format!("cpu{i}"), DT_DIR)));
+            return Some(Entry::Dir(v));
+        }
+        ("online", "") => mask_text(on),
+        ("offline", "") => mask_text(all & !on),
+        ("possible" | "present", "") => mask_text(all),
+        (cpu, file) => {
+            let n: u32 = cpu.strip_prefix("cpu")?.parse().ok()?;
+            if !processors(all).any(|i| i == n) {
+                return None;
+            }
+            match file {
+                "" => return Some(Entry::Dir(vec![("online".into(), DT_REG)])),
+                "online" => (on >> n & 1).to_string(),
+                _ => return None,
+            }
+        }
+    };
+    Some(Entry::File(format!("{text}\n").into_bytes()))
+}
+
+/// SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: times in 100 ns, the kernel's with the idle ones.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessorTimes {
+    idle: i64,
+    kernel: i64,
+    user: i64,
+    dpc: i64,
+    interrupt: i64,
+    interrupts: u32,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        class: i32,
+        info: *mut std::ffi::c_void,
+        len: u32,
+        written: *mut u32,
+    ) -> i32;
+}
+
+/// /proc/stat: the time of each processor the guest runs on, in ticks of 10 ms.
+fn system_stat() -> String {
+    const PROCESSOR_TIMES: i32 = 8;
+    const TICK: i64 = 100_000;
+    let mut times = [ProcessorTimes::default(); 64];
+    let size = std::mem::size_of_val(&times) as u32;
+    // SAFETY: the array of the size passed. A refusal leaves the times at zero.
+    unsafe {
+        NtQuerySystemInformation(
+            PROCESSOR_TIMES,
+            times.as_mut_ptr().cast(),
+            size,
+            std::ptr::null_mut(),
+        )
+    };
+    let mut total = [0i64; 5];
+    let mut each = String::new();
+    let line = |name: &str, [user, system, idle, irq, soft]: [i64; 5]| {
+        format!("{name} {user} 0 {system} {idle} 0 {irq} {soft} 0 0 0\n")
+    };
+    for i in processors(crate::cpusets::visible()) {
+        let t = &times[i as usize];
+        let system = t.kernel - t.idle - t.dpc - t.interrupt;
+        let v = [t.user, system.max(0), t.idle, t.interrupt, t.dpc].map(|x| x / TICK);
+        for (sum, x) in total.iter_mut().zip(v) {
+            *sum += x;
+        }
+        each.push_str(&line(&format!("cpu{i}"), v));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // SAFETY: GetTickCount64 has no preconditions.
+    let up = unsafe { GetTickCount64() } / 1000;
+    format!(
+        "{}{each}intr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running 1\nprocs_blocked 0\n",
+        line("cpu ", total),
+        now.saturating_sub(up),
+        crate::tree::pids().len()
+    )
+}
+
 fn cpuinfo() -> String {
-    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut out = String::new();
-    for i in 0..n {
+    for i in processors(crate::cpusets::visible()) {
         out.push_str(&format!(
             "processor\t: {i}\nmodel name\t: Elfo (x86-64 via loader)\n\n"
         ));
@@ -1438,18 +1541,14 @@ fn uuid(mut b: [u8; 16]) -> String {
 
 /// The same for every process until Windows starts again: a digest of its boot time.
 fn boot_seed() -> [u8; 16] {
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtQuerySystemInformation(class: u32, out: *mut u64, len: u32, got: *mut u32) -> i32;
-    }
-    const SYSTEM_TIME_OF_DAY: u32 = 3;
+    const SYSTEM_TIME_OF_DAY: i32 = 3;
     // SYSTEM_TIMEOFDAY_INFORMATION is 48 bytes and starts with the boot time.
     let mut info = [0u64; 6];
     // SAFETY: the buffer is writable and its size is the one passed.
     unsafe {
         NtQuerySystemInformation(
             SYSTEM_TIME_OF_DAY,
-            info.as_mut_ptr(),
+            info.as_mut_ptr().cast(),
             48,
             std::ptr::null_mut(),
         )

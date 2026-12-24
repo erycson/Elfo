@@ -43,7 +43,7 @@ The Job uses these limits: `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_
 `run <image>` sets them from the manifest (`mem_limit`, `pids_limit`, the CPU keys and `deploy.resources.limits`), and `update` changes them while the container runs.
 
 !!! note "The memory limit covers the whole container"
-    A limit you ask for (`-m`, `mem_limit`, `update`, `ELFO_LIMIT_MEMORY`) is a cgroup over all the container's processes. The Windows kernel holds their physical memory under it with hard working set limits, so it is never exceeded; what does not fit is paged out, up to the swap of `--memory-swap` (as much as the limit unless you say otherwise, `-1` for no bound). Past memory plus swap the OOM killer kills the process with the highest badness (its size and `oom_score_adj`), which exits with 137, sets `OOMKilled` and emits the `oom` event; with `--oom-kill-disable` it is suspended until `update` gives more memory. Without a requested limit, only the per-process Job limit applies.
+    A limit you ask for (`-m`, `mem_limit`, `update`, `ELFO_LIMIT_MEMORY`) is a cgroup over all the container's processes. The Windows kernel holds their physical memory under it with hard working set limits, so it is never exceeded; what does not fit is paged out, up to the swap of `--memory-swap` (as much as the limit unless you say otherwise, `-1` for no bound). Past memory plus swap the OOM killer kills the process with the highest badness (its size and `oom_score_adj`), which exits with 137, sets `OOMKilled` and emits the `oom` event; with `--oom-kill-disable` it is suspended until `update` gives more memory. Memory a program maps and does not touch (thread stacks, the arenas of an allocator) does not count, as on Linux: the per-process Job limit on commit is never below the default of half the RAM. Without a requested limit, only that one applies.
 
 ### Volumes and the file broker
 
@@ -59,9 +59,9 @@ A file or folder **moved** into a volume keeps the permissions it had before. Wh
 | --- | --- |
 | `mem_limit`, `deploy.resources.limits.memory`, `-m`, `memswap_limit` | Memory cgroup of the whole container: hard physical limit, swap up to `memswap_limit` minus the limit, then the OOM killer |
 | `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Job limit on active processes |
-| `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Job CPU hard cap. Without `cpuset`, the processes also keep to a small group of performance processors (CPU Sets; `nproc` still shows them all), so that wakes do not cross the whole machine |
+| `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Job CPU hard cap. Without `cpuset`, the processes also keep to a small group of performance processors (CPU Sets; `nproc` still shows the others), so that wakes do not cross the whole machine |
 | `cpu_shares` | Job CPU weight |
-| `cpuset`, `cpu_count` | Job CPU affinity. Logical processors 0 and 1 belong to Windows: a container never runs on them (and an affinity that names them loses them), while the guest still sees every processor, as in Docker. A machine with fewer than four keeps them all |
+| `cpuset`, `cpu_count` | Job CPU affinity. Logical processors 0 and 1 belong to Windows: a container never runs on them (and an affinity that names them loses them), nor counts them: `nproc`, `/proc/cpuinfo`, `/proc/stat`, `/sys/devices/system/cpu/online` and `cpuset.cpus.effective` give the processors it can run on, by their real numbers, as in Docker with a cpuset. A machine with fewer than four keeps them all |
 | `ulimits`, `shm_size`, `blkio_config` rates | Enforced by the loader: open files, file size, processes, `/dev/shm` size, I/O rate |
 | `mem_reservation`, `mem_swappiness` | The reservation is a hard working set minimum; swappiness sets the memory priority of the pages |
 | `blkio_config` weight and per-device weight, `--blkio-weight`, `--blkio-weight-device` | Containers doing disk I/O at the same time share it in proportion to their weights (100 without one), scheduled by the loader. They see one disk, so its per-device entry replaces the weight |

@@ -247,6 +247,8 @@ const SYS_VFORK: u64 = 58;
 const SYS_EXECVE: u64 = 59;
 const SYS_PIPE2: u64 = 293;
 const SYS_EXECVEAT: u64 = 322;
+const SYS_IO_URING_SETUP: u64 = 425;
+const SYS_IO_URING_REGISTER: u64 = 427;
 const SYS_CLONE3: u64 = 435;
 const SYS_PAUSE: u64 = 34;
 const SYS_SOCKET: u64 = 41;
@@ -707,6 +709,9 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_PIPE2 => fs::pipe2(a[0], a[1]),
         SYS_CLONE => process::clone(a[0], a[1], a[2], a[3], a[4]),
         SYS_FORK | SYS_VFORK => process::clone(0, 0, 0, 0, 0),
+        // As Docker's default seccomp profile since Docker 25 (moby/moby#46762): the programs that
+        // know io_uring go on without it.
+        SYS_IO_URING_SETUP..=SYS_IO_URING_REGISTER => -errno::EPERM,
         // glibc falls back to clone.
         SYS_CLONE3 => -errno::ENOSYS,
         SYS_EXECVE => exec::execve(AT_FDCWD, a[0], a[1], a[2], 0),

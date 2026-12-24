@@ -899,7 +899,7 @@ fn apply_live(pid: u32, m: &crate::compose::Manifest) -> Result<(), String> {
     let l = crate::sandbox::JobLimits {
         memory: memory.filter(|b| *b > 0).map(|b| b as usize),
         processes: m.processes.unwrap_or(256),
-        cpuset: m.cpuset.map(|c| c as usize),
+        cpuset: (m.cpuset).and_then(|c| crate::cpusets::usable(c as usize)),
         rate: m.cpu_rate,
         weight: m.cpu_weight,
     };

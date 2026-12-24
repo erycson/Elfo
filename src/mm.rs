@@ -37,7 +37,7 @@ use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::os::windows::io::AsRawHandle;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use windows_sys::Win32::Foundation::{ERROR_USER_MAPPED_FILE, HANDLE};
 use windows_sys::Win32::System::Memory::{
@@ -208,6 +208,9 @@ struct Map {
 #[derive(Clone)]
 enum Obj {
     Anon(Option<Copy>),
+    /// Anonymous memory mapped without access: only reserved. A long stretch that opens to be
+    /// written and run stays so, and each part is committed when first used (see `LAZY`).
+    Closed,
     File(Map),
 }
 
@@ -218,7 +221,7 @@ impl Obj {
         match &mut o {
             Obj::Anon(Some(c)) => c.off += n,
             Obj::File(m) => m.off += n,
-            Obj::Anon(None) => {}
+            Obj::Anon(None) | Obj::Closed => {}
         }
         o
     }
@@ -226,7 +229,7 @@ impl Obj {
     /// Is `b` the continuation of this object, `n` bytes further on?
     fn follow(&self, b: &Obj, n: u64) -> bool {
         match (self, b) {
-            (Obj::Anon(None), Obj::Anon(None)) => true,
+            (Obj::Anon(None), Obj::Anon(None)) | (Obj::Closed, Obj::Closed) => true,
             (Obj::Anon(Some(x)), Obj::Anon(Some(y))) => {
                 Arc::ptr_eq(&x.source, &y.source) && y.off == x.off + n
             }
@@ -259,8 +262,6 @@ struct State {
     managed: Vec<(u64, u64)>,
     /// Those of them taken because the arena was full.
     grown: Vec<(u64, u64)>,
-    /// Some anonymous memory is reserved without commit (see `RESERVE_ONLY`).
-    reserved: bool,
     /// Pages of private views that are already a copy.
     dirty: BTreeSet<u64>,
     /// `syscall`s patched when they were about to run. The byte there was 0x0F.
@@ -1088,8 +1089,8 @@ fn prove(st: &mut State, page: u64, rip: u64, rsp: u64, gate: &mut Gate) -> Opti
         put(st, ip, 0xCC).ok()?;
     }
     let vma = st.vmas.range(..=page).next_back().map(|(_, v)| v);
-    let generated =
-        vma.is_some_and(|v| matches!(v.obj, Obj::Anon(None)) && v.name.starts_with('['));
+    let generated = vma
+        .is_some_and(|v| matches!(v.obj, Obj::Anon(None) | Obj::Closed) && v.name.starts_with('['));
     gate.suspects.retain(|&at| {
         !arrive::covers(&found, at)
             && (!generated || arrive::reads_as_syscall(&bytes, from, rip, at))
@@ -1244,7 +1245,6 @@ pub fn init() -> Result<(), String> {
         free: BTreeMap::from([(base, base + ARENA_SIZE)]),
         managed: vec![(base, base + ARENA_SIZE)],
         grown: Vec::new(),
-        reserved: false,
         dirty: BTreeSet::new(),
         jit: BTreeSet::new(),
         gates: BTreeMap::new(),
@@ -1691,16 +1691,20 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         }
         return target as i64;
     }
-    // Linux charges nothing for what cannot be accessed, and programs reserve far more than the
-    // machine has that way (CUDA: 68 GiB). The commit comes with the `mprotect` that opens it.
-    if copy.is_none() && prot == 0 && len >= reserve_only() {
-        state(|st| {
-            st.reserved = true;
-            register(st, target, len, prot, "[anon]", Obj::Anon(None));
-        });
+    // Linux charges nothing for what cannot be accessed, and programs reserve far more than they
+    // use that way (malloc: 64 MB for each thread; CUDA: 68 GiB). The commit comes with the
+    // `mprotect` that opens it.
+    if copy.is_none() && prot == 0 {
+        state(|st| register(st, target, len, prot, "[anon]", Obj::Closed));
         return target as i64;
     }
     if commit_rw(target, len).is_err() {
+        // Linux only charges what is touched.
+        if copy.is_none() && may_wait(prot, len) {
+            LAZILY.store(true, SeqCst);
+            state(|st| register(st, target, len, prot, "[anon]", Obj::Closed));
+            return target as i64;
+        }
         return -ENOMEM;
     }
     if let Some(c) = &copy {
@@ -1909,6 +1913,9 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, destination: u64
         divide_view(st, end)?;
         divide_vma(st, old);
         divide_vma(st, end);
+        if st.vmas.get(&old).is_some_and(|v| v.prot != 0) {
+            commit_rest(st, old, end)?;
+        }
         let v = st.vmas.get(&old).cloned().ok_or(-EFAULT)?;
         let new = if here {
             old
@@ -1939,6 +1946,14 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, destination: u64
                     restore(st, new + (p - old), &data)?;
                 }
                 protect_views(st, new, new + new_len)?;
+            }
+            Obj::Closed => {
+                let (begin, n) = if here { (end, extra) } else { (new, new_len) };
+                allocate_anon(st, begin, n)?;
+                if !here {
+                    remove(st, old, end)?;
+                }
+                register(st, new, new_len, v.prot, &v.name, Obj::Closed);
             }
             Obj::Anon(c) => {
                 let (begin, n) = if here { (end, extra) } else { (new, new_len) };
@@ -2132,6 +2147,7 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
             let so_read = match &v.obj {
                 Obj::File(m) => m.shared && !m.write,
                 Obj::Anon(c) => c.as_ref().is_some_and(|c| c.shared),
+                Obj::Closed => false,
             };
             if so_read && prot & PROT_WRITE != 0 {
                 return Err(-EACCES);
@@ -2159,6 +2175,10 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         divide_vma(st, end);
         for k in vmas_em(st, addr, end) {
             let end = st.vmas[&k].end;
+            if matches!(st.vmas[&k].obj, Obj::Closed) {
+                open_closed(st, k, end, prot)?;
+                continue;
+            }
             if prot & PROT_EXEC != 0 && matches!(st.vmas[&k].obj, Obj::File(_)) {
                 divide_view(st, k)?;
                 divide_view(st, end)?;
@@ -2169,9 +2189,6 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
             if matches!(v.obj, Obj::File(_)) {
                 protect_views(st, k, end)?;
             } else {
-                if st.reserved && prot != 0 {
-                    commit_reserved(k, end - k)?;
-                }
                 open_anon(st, k, end, prot)?;
             }
         }
@@ -2181,43 +2198,105 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     .map_or_else(|e| e, |()| 0)
 }
 
-/// `PROT_NONE` anonymous mappings from this size are not committed: `RESERVE_ONLY`, or less under
-/// `--memory`, where Windows caps what each process commits and Go alone reserves hundreds of
-/// MiB in pieces smaller than 1 GiB.
-fn reserve_only() -> u64 {
-    if crate::limits::num("memory").is_some_and(|m| m > 0) {
-        RESERVE_ONLY_LIMITED
-    } else {
-        RESERVE_ONLY
-    }
+/// Memory to be written and run opened in stretches from this size is committed as it is used: V8
+/// opens 512 MB of it for each worker and uses little.
+const LAZY: u64 = 16 << 20;
+/// Can a stretch Windows did not commit whole (the limit of the Job or the machine's) be committed
+/// as it is used? As the overcommit of Linux: not when it could never fit in the machine. It is
+/// not done from the start because Windows ends a process whose stack is not committed.
+fn may_wait(prot: u64, len: u64) -> bool {
+    let machine = crate::sandbox::default_memory() as u64 * 2;
+    prot & PROT_WRITE != 0 && (LAZY..=machine).contains(&len)
 }
 
-const RESERVE_ONLY: u64 = 1 << 30;
-const RESERVE_ONLY_LIMITED: u64 = 16 << 20;
+/// How much of it is committed at a time.
+const LAZY_STEP: u64 = 64 << 10;
+/// Is there any of it?
+static LAZILY: AtomicBool = AtomicBool::new(false);
+/// Parts of it committed until now.
+static OPENED: AtomicU64 = AtomicU64::new(0);
 
-/// Commits, inaccessible, what is only reserved in [addr, addr+len).
-fn commit_reserved(addr: u64, len: u64) -> Result<(), i64> {
-    section::regions(addr, len, |a, n, info| {
-        if info.State == MEM_COMMIT {
-            return Ok(());
+/// `mprotect` of the region [k, end), reserved and perhaps committed in part. What opens is
+/// committed with its protection in the same call.
+fn open_closed(st: &mut State, k: u64, end: u64, prot: u64) -> Result<(), i64> {
+    let reserve = |st: &mut State| {
+        if prot != 0 {
+            LAZILY.store(true, SeqCst);
         }
+        section::regions(k, end - k, |a, n, info| match info.State {
+            MEM_COMMIT => section::protect(a, n, win_anon(prot)),
+            _ => Ok(()),
+        })?;
+        st.vmas.get_mut(&k).expect("region registered").prot = prot;
+        Ok(())
+    };
+    if prot == 0 || rwx(prot) && end - k >= LAZY {
+        return reserve(st);
+    }
+    let code = prot & PROT_EXEC != 0 && !rwx(prot);
+    let win = if code { PAGE_NOACCESS } else { win_anon(prot) };
+    let open = |a: u64, n: u64| {
         // SAFETY: reserved range of the guest arena; failure has no effect.
-        let p = unsafe { VirtualAlloc(a as *const c_void, n as usize, MEM_COMMIT, PAGE_NOACCESS) };
+        let p = unsafe { VirtualAlloc(a as *const c_void, n as usize, MEM_COMMIT, win) };
         if p.is_null() { Err(-ENOMEM) } else { Ok(()) }
-    })
+    };
+    // The range may join more than one reservation, and one call does not cross the seam.
+    if open(k, end - k).is_err()
+        && let Err(e) = section::regions(k, end - k, |a, n, _| open(a, n))
+    {
+        return if may_wait(prot, end - k) {
+            reserve(st)
+        } else {
+            Err(e)
+        };
+    }
+    let v = st.vmas.get_mut(&k).expect("region registered");
+    (v.prot, v.obj) = (prot, Obj::Anon(None));
+    if code {
+        open_code(st, k, end)?;
+    }
+    Ok(())
+}
+
+/// Commits what is only reserved in the region [k, end), if it is one of those.
+fn commit_rest(st: &mut State, k: u64, end: u64) -> Result<(), i64> {
+    let v = st.vmas.get_mut(&k).expect("region registered");
+    if matches!(v.obj, Obj::Closed) {
+        section::regions(k, end - k, |a, n, info| match info.State {
+            MEM_COMMIT => Ok(()),
+            _ => commit_rw(a, n).map_err(|_| -ENOMEM),
+        })?;
+        v.obj = Obj::Anon(None);
+    }
+    Ok(())
+}
+
+/// Commits the part of an open region that `page` is in, if it is only reserved.
+fn commit_used(st: &State, page: u64) -> bool {
+    if !LAZILY.load(SeqCst) {
+        return false;
+    }
+    let Some((&k, v)) = st.vmas.range(..=page).next_back() else {
+        return false;
+    };
+    if v.end <= page || v.prot == 0 || !matches!(v.obj, Obj::Closed) || protection(page) != 0 {
+        return false;
+    }
+    let step = page & !(LAZY_STEP - 1);
+    let (a, b) = (step.max(k), (step + LAZY_STEP).min(v.end));
+    // Pages of the step may be committed already, with a protection of their own.
+    let ok = section::regions(a, b - a, |a, n, info| match info.State {
+        MEM_COMMIT => Ok(()),
+        _ => commit_rw(a, n).map_err(|_| -ENOMEM),
+    });
+    OPENED.fetch_add(1, SeqCst);
+    ok.is_ok()
 }
 
 /// `mprotect` of the anonymous region [k, end), all committed.
 fn open_anon(st: &mut State, k: u64, end: u64, prot: u64) -> Result<(), i64> {
     if prot & PROT_EXEC != 0 && !rwx(prot) {
         open_code(st, k, end)?;
-    } else if st.reserved && prot == 0 {
-        section::regions(k, end - k, |a, n, info| {
-            if info.State != MEM_COMMIT {
-                return Ok(());
-            }
-            section::protect(a, n, PAGE_NOACCESS)
-        })?;
     } else {
         finish(k, end - k, prot)?;
     }
@@ -2264,7 +2343,7 @@ pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
                     let prot = st.vmas.range(..=a).next_back().map_or(0, |(_, v)| v.prot);
                     reload(st, a, b - a, c, prot)?;
                 }
-                (MADV_DONTNEED | MADV_FREE, Obj::Anon(None)) => {
+                (MADV_DONTNEED | MADV_FREE, Obj::Anon(None) | Obj::Closed) => {
                     give_back(a, b - a, advice == MADV_FREE)?
                 }
                 (MADV_FREE, _) => return Err(-EINVAL),
@@ -2281,7 +2360,7 @@ pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
                     holes.push((Arc::clone(&m.origin), m.off, b - a))
                 }
                 (MADV_REMOVE, Obj::File(_) | Obj::Anon(Some(_))) => return Err(-EACCES),
-                (MADV_REMOVE, Obj::Anon(None)) => return Err(-EINVAL),
+                (MADV_REMOVE, Obj::Anon(None) | Obj::Closed) => return Err(-EINVAL),
                 _ => {}
             }
         }
@@ -2445,12 +2524,16 @@ pub fn missing(addr: u64) -> bool {
     // time the views left. The same goes for anonymous memory whose reservation was cut.
     let vma = st.vmas.range(..=page).next_back();
     let vma = vma.filter(|(_, v)| v.end > page).map(|(_, v)| &v.obj);
-    let cuts = section::CUTS.load(SeqCst);
+    if commit_used(st, page) {
+        return true;
+    }
+    // Another thread may have committed it in between: the same.
+    let cuts = section::CUTS.load(SeqCst) + OPENED.load(SeqCst);
     let now = (addr, UNMOUNTS.load(SeqCst) + cuts);
     if has_view(st, page) {
         return matches!(vma, Some(Obj::File(_))) && REPEATED.replace(now) != now;
     }
-    if matches!(vma, Some(Obj::Anon(_))) {
+    if matches!(vma, Some(Obj::Anon(_) | Obj::Closed)) {
         return cuts != 0 && REPEATED.replace(now) != now;
     }
     // Address at the end of the space: nothing covers it.
@@ -2495,12 +2578,10 @@ fn reserved_at(addr: u64) -> bool {
         return false;
     };
     g.as_ref().is_some_and(|st| {
-        st.reserved
-            && st
-                .vmas
-                .range(..=addr)
-                .next_back()
-                .is_some_and(|(_, v)| v.end > addr)
+        st.vmas
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(_, v)| v.end > addr && matches!(v.obj, Obj::Closed))
     })
 }
 
@@ -2514,6 +2595,7 @@ pub fn touch(addr: u64, len: usize) {
     let (a, b) = (addr & !(PAGE - 1), addr.saturating_add(len as u64));
     // The kernel does not go through `fault`: the page becomes writable again beforehand.
     for p in (a..b).step_by(PAGE as usize) {
+        commit_used(st, p);
         if em_rwx(st, p) && matches!(protection(p), PAGE_EXECUTE_READ | PAGE_READONLY) {
             drop_gates(st, p, p + PAGE);
             let ok = restore_points(st, p, p + PAGE)
@@ -2628,6 +2710,7 @@ pub fn maps_text() -> String {
         let (kind, off) = match &r.obj {
             Obj::File(m) => (if m.shared { 's' } else { 'p' }, m.off),
             Obj::Anon(c) => ('p', c.as_ref().map_or(0, |c| c.off)),
+            Obj::Closed => ('p', 0),
         };
         out.push_str(&format!(
             "{:08x}-{:08x} {}{}{}{kind} {off:08x} 00:00 0          {}\n",
@@ -2839,6 +2922,68 @@ pub(crate) mod tests {
             assert_eq!((byte(b), byte(b + PAGE), byte(b + 2 * PAGE)), (2, 3, 4));
             assert_eq!(munmap(b, 3 * PAGE), 0);
         }
+    }
+
+    #[test]
+    fn memory_without_access_is_only_reserved() {
+        let _root = Root::new("mmn");
+        let state_of = |addr: u64| {
+            // SAFETY: zeroed structure filled by VirtualQuery.
+            unsafe {
+                let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                let size = size_of::<MEMORY_BASIC_INFORMATION>();
+                VirtualQuery(addr as *const _, &mut info, size);
+                info.State
+            }
+        };
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        // The arena of an allocator: a large stretch of which the start opens.
+        let len = 64 << 20;
+        let a = map(0, len, 0, anon, 0, 0);
+        assert_ne!(state_of(a), MEM_COMMIT);
+        assert!(mapped(a));
+        assert_eq!(mprotect(a, 4 * PAGE, RW), 0);
+        assert_eq!(protection(a), PAGE_READWRITE);
+        assert_ne!(state_of(a + 4 * PAGE), MEM_COMMIT);
+        put(a, 7);
+        assert_eq!(madvise(a, len, MADV_DONTNEED), 0);
+        assert_eq!(byte(a), 0);
+        // It moves still closed, and what was written goes along.
+        put(a, 8);
+        let b = mremap(a + 4 * PAGE, 4 * PAGE, 8 * PAGE, MREMAP_MAYMOVE, 0);
+        assert!(b > 0, "mremap returned {b}");
+        assert_ne!(state_of(b as u64), MEM_COMMIT);
+        assert_eq!(mprotect(b as u64, 8 * PAGE, RW), 0);
+        assert_eq!(byte(b as u64), 0);
+        assert_eq!(munmap(b as u64, 8 * PAGE), 0);
+        assert_eq!(munmap(a, len), 0);
+
+        // What a JIT opens whole is committed as it is used.
+        let rwx = RW | PROT_EXEC;
+        let a = map(0, len, 0, anon, 0, 0);
+        assert_eq!(mprotect(a, len, rwx), 0);
+        assert_ne!(state_of(a), MEM_COMMIT);
+        assert!(missing(a + PAGE), "the fault of the first use");
+        put(a + PAGE, 5);
+        assert_ne!(state_of(a + LAZY_STEP * 2), MEM_COMMIT);
+        // The kernel writes to a buffer there without a fault.
+        // SAFETY: opened just above.
+        let buffer = unsafe { crate::mem::slice_mut(a + LAZY_STEP * 2, 1) };
+        buffer[0] = 6;
+        // Closed and opened again, it keeps what it had.
+        assert_eq!(mprotect(a, len, 0), 0);
+        assert_eq!(protection(a + PAGE), PAGE_NOACCESS);
+        // The access may be repeated once, no more: the fault is the program's.
+        missing(a + LAZY_STEP * 4);
+        assert!(!missing(a + LAZY_STEP * 4));
+        assert_ne!(state_of(a + LAZY_STEP * 4), MEM_COMMIT);
+        assert_eq!(mprotect(a, len, rwx), 0);
+        assert_eq!((byte(a + PAGE), byte(a + LAZY_STEP * 2)), (5, 6));
+        let b = mremap(a, 2 * PAGE, 4 * PAGE, MREMAP_MAYMOVE, 0);
+        assert!(b > 0, "mremap returned {b}");
+        assert_eq!((byte(b as u64), byte(b as u64 + PAGE)), (0, 5));
+        assert_eq!(munmap(b as u64, 4 * PAGE), 0);
+        assert_eq!(munmap(a, len), 0);
     }
 
     #[test]

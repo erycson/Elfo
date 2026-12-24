@@ -1248,6 +1248,8 @@ fn io_errno(e: &io::Error) -> i64 {
 fn is_proc(guest: &str) -> bool {
     guest == "/proc"
         || guest.starts_with("/proc/")
+        || guest == "/sys/devices/system/cpu"
+        || guest.starts_with("/sys/devices/system/cpu/")
         || guest == "/sys/class/net"
         || guest.starts_with("/sys/class/net/")
         || (crate::input::enabled()

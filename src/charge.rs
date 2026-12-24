@@ -32,6 +32,15 @@ unsafe extern "system" {
         length: usize,
         returned: *mut usize,
     ) -> i32;
+    fn NtGetWriteWatch(
+        process: HANDLE,
+        flags: u32,
+        base: *const c_void,
+        size: usize,
+        addresses: *mut usize,
+        count: *mut usize,
+        granularity: *mut u32,
+    ) -> i32;
     fn NtSignalAndWaitForSingleObject(
         signal: HANDLE,
         wait: HANDLE,
@@ -183,15 +192,38 @@ pub fn freeing(addr: u64, len: u64) {
         return;
     }
     LAST[1].store(0, SeqCst);
-    // Only committed pages can be charged: a large reservation never used loses nothing.
-    if len >= LARGE && committed(addr, len) >= LARGE {
+    // Only what the killer has not seen is lost: not a large reservation, nor a thread stack
+    // that was hardly used.
+    if len >= LARGE && unseen(addr, len) >= LARGE {
         sync();
     }
     push(addr, len | FREE);
 }
 
-/// Committed bytes of `[addr, addr + len)`, counted up to `LARGE`.
-fn committed(addr: u64, len: u64) -> u64 {
+/// Bytes of the committed `[addr, addr + len)` written since the killer last looked, up to
+/// `LARGE`; all of them where Windows does not keep note (see `section::allocate_private`).
+fn written(addr: u64, len: u64) -> u64 {
+    const PAGE: u64 = 4096;
+    let mut pages = [0usize; (LARGE / PAGE) as usize];
+    let (mut count, mut granularity) = (pages.len(), 0u32);
+    // SAFETY: the array of the length passed; a range that is not watched fails the call. Without
+    // the flag that resets, the killer still finds the notes.
+    let status = unsafe {
+        NtGetWriteWatch(
+            -1isize as HANDLE,
+            0,
+            addr as *const c_void,
+            len as usize,
+            pages.as_mut_ptr(),
+            &mut count,
+            &mut granularity,
+        )
+    };
+    if status < 0 { len } else { count as u64 * PAGE }
+}
+
+/// Bytes of `[addr, addr + len)` the killer may not know of, counted up to `LARGE`.
+fn unseen(addr: u64, len: u64) -> u64 {
     let (mut at, end, mut sum) = (addr, addr.saturating_add(len), 0);
     while at < end && sum < LARGE {
         // SAFETY: plain data filled by the call.
@@ -213,7 +245,7 @@ fn committed(addr: u64, len: u64) -> u64 {
         }
         let next = m.BaseAddress as u64 + m.RegionSize as u64;
         if m.State == MEM_COMMIT {
-            sum += next.min(end) - at;
+            sum += written(at, next.min(end) - at);
         }
         at = next;
     }

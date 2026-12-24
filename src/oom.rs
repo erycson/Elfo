@@ -80,8 +80,7 @@ const WRITE_WATCH_FLAG_RESET: u32 = 1;
 const MIN_WS: usize = 20 * PAGE;
 const MAX_ABOVE_MIN: usize = 64 * PAGE;
 
-/// How far the Job's per-process commit limit sits above the container's memory limit: it also
-/// pays for the loader itself, and pages committed but never touched do not count on Linux.
+/// What the Job's per-process commit limit adds for the loader itself.
 pub const SLACK: usize = 1 << 30;
 
 /// The event the processes set to be heard at once; inheritable, made on the first call.

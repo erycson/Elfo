@@ -57,10 +57,25 @@ All notable changes to this project are written here. The format follows
 - A `connect` or a datagram to `0.0.0.0`, `::` or `::ffff:0.0.0.0` reaches the loopback, as on
   Linux, instead of failing with "cannot assign requested address". Health checks that dial the
   address their server listens on, as Mailpit's does, no longer report `unhealthy`.
-- With `--memory`, address space reserved with no access is no longer charged from 16 MiB on (it
-  was from 1 GiB): Go programs under `-m 128m` no longer die now and then with "out of memory".
+- With `--memory`, address space reserved with no access is no longer charged: Go programs under `-m 128m` no longer die now and then with "out of memory".
 - `inspect` shows the last 5 health checks, with their output and exit code, in
   `State.Health.Log`.
+- A program with many threads no longer gets "Resource temporarily unavailable" (EAGAIN) from
+  thread creation under `--memory`. The limit was applied to what the process had mapped, not only
+  to what it used: about 500 threads with 8 MB stacks were the most in `-m 1536m`, and 68 with
+  glibc's allocator (`vite build` died there). Memory mapped without access is now only reserved,
+  the limit counts what is touched, and a process may have 32,768 threads instead of 1,024.
+- Large writable mappings that Windows refuses to commit whole are committed as they are touched,
+  as Linux's overcommit does, with and without `--memory`, instead of failing with ENOMEM.
+- Under `--memory`, unmapping a large stretch that was hardly touched (a thread stack) no longer
+  waits for the OOM killer: ending 480 threads took 15 s and now takes a fraction of one.
+- Memory a JIT opens whole is committed as it is used: Node.js runs 128 worker threads, where it
+  ended with "Failed to reserve virtual memory for CodeRange" from about 64.
+- A container counts only the processors it can run on: `nproc`, `/proc/cpuinfo` and
+  `cpuset.cpus.effective` included the two kept for Windows. `/proc/stat` and
+  `/sys/devices/system/cpu` now exist and agree with them, and `cpu.max` is right with a cpuset.
+- The calls of io_uring answer EPERM, as under Docker's default seccomp profile, without a
+  "not implemented" line for each.
 - A file or folder another process or container has just created is no longer refused with
   "Permission denied" when the machine is busy, or when the two containers share a volume.
 - `mknod`, `mkfifo`, `bind` of a UNIX socket and `symlink` by a user other than root give the new
