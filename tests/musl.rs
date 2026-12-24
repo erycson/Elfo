@@ -59,3 +59,27 @@ fn constants_among_the_code_are_not_patched() {
         assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
     }
 }
+
+/// Go's health checks dial the address the server listens on, `[::]:port` as it prints it.
+#[test]
+fn the_unspecified_address_reaches_the_loopback() {
+    let out = run_loader(&fixture("musl/loopany"), &[], &[]);
+    let expected = "\
+tcp 0.0.0.0: peer 127.0.0.1 local 127.0.0.1 accepted from ::ffff:127.0.0.1
+tcp ::: peer ::1 local ::1 accepted from ::1
+tcp ::ffff:0.0.0.0: peer ::ffff:127.0.0.1 local ::ffff:127.0.0.1 accepted from ::ffff:127.0.0.1
+tcp 127.0.0.1: peer 127.0.0.1 local 127.0.0.1 accepted from ::ffff:127.0.0.1
+tcp ::1: peer ::1 local ::1 accepted from ::1
+tcp 0.0.0.0: peer 127.0.0.1 local 127.0.0.1 accepted from 127.0.0.1
+tcp ::: refused
+udp 0.0.0.0: got x from ::ffff:127.0.0.1
+udp ::: got x from ::1
+";
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+}

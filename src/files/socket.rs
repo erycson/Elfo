@@ -20,6 +20,7 @@ use crate::ports::Route;
 use crate::signals;
 use crate::sys::errno::*;
 use crate::tree;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
@@ -1085,6 +1086,7 @@ impl Socket {
     }
 
     pub fn connect(&self, end: &[u8]) -> Result<(), i64> {
+        let end = &*self.specified(end);
         let done = self.connect_unlisted(end);
         if matches!(done, Ok(()) | Err(-115)) {
             if self.protocol == sctp::IPPROTO_SCTP {
@@ -1106,6 +1108,8 @@ impl Socket {
     }
 
     pub fn send(&self, data: &[u8], flags: u32, destination: Option<&[u8]>) -> Result<usize, i64> {
+        let destination = destination.map(|d| self.specified(d));
+        let destination = destination.as_deref();
         let n = self.send_uncounted(data, flags, destination)?;
         // The first datagram gave the socket a port.
         if self.kind == SOCK_DGRAM && self.held.load(Ordering::Relaxed) == 0 {
@@ -2158,6 +2162,27 @@ impl Socket {
             }
         }
         Some(b)
+    }
+
+    /// The guest's destination, with the unspecified address replaced by the loopback, as Linux
+    /// does for `0.0.0.0`, `::` and `::ffff:0.0.0.0`. Winsock refuses to reach them.
+    fn specified<'a>(&self, end: &'a [u8]) -> Cow<'a, [u8]> {
+        // Where the address is, and the loopback that takes its place.
+        let (at, loopback): (usize, &[u8]) = match (self.domain, family(end), end.get(8..24)) {
+            (AF_INET, AF_INET, _) if end.get(4..8) == Some(&[0; 4]) => (4, &[127, 0, 0, 1]),
+            (AF_INET6, AF_INET6, Some(a)) if a == [0; 16] => {
+                (8, const { &Ipv6Addr::LOCALHOST.octets() })
+            }
+            (AF_INET6, AF_INET6, Some(a))
+                if a[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] && a[12..] == [0; 4] =>
+            {
+                (20, &[127, 0, 0, 1])
+            }
+            _ => return Cow::Borrowed(end),
+        };
+        let mut new = end.to_vec();
+        new[at..at + loopback.len()].copy_from_slice(loopback);
+        Cow::Owned(new)
     }
 
     fn connect_unlisted(&self, end: &[u8]) -> Result<(), i64> {
