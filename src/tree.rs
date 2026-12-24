@@ -7,7 +7,10 @@
 //! Every container has a number; a joiner counts its pids from `number * BASE`, so they do not
 //! collide with the target's, and `pid: host` shows the others' with their number in front.
 
-use crate::signals::{self, Info, SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGQUIT, SIGSTOP, SIGTERM};
+use crate::signals::{
+    self, Info, SIGABRT, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL,
+    SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP,
+};
 use crate::sys::errno::{EPERM, ESRCH};
 use crate::{process, threads};
 use std::collections::BTreeMap;
@@ -299,6 +302,10 @@ pub fn virt(real: u32) -> u32 {
     if real == self_pid() {
         return my();
     }
+    // Free slots have pid 0: it is nobody, the sender outside the namespace.
+    if real == 0 {
+        return 0;
+    }
     let living = t
         .taken()
         .iter()
@@ -364,6 +371,79 @@ pub fn has_init() -> bool {
     INIT.load(SeqCst) == 1
 }
 
+/// This process is the init of its PID namespace (`getpid()` is 1). With `--init` the program is
+/// not: docker-init is.
+pub fn is_init() -> bool {
+    MY_VIRTUAL.load(SeqCst) == 1
+}
+
+/// pid_namespaces(7): SIGKILL and SIGSTOP sent from inside a namespace to its init are dropped
+/// (`kill` still answers 0). `pid` is the real one. Other signals are dropped by the init itself
+/// when it has no handler, whoever sent them (see `signals::without_handler`).
+pub fn shielded(pid: u32, signal: u32) -> bool {
+    matches!(signal, SIGKILL | SIGSTOP) && virt(pid) == 1
+}
+
+/// What docker-init (tini) hands on to the program of a signal that reaches pid 1: not those it
+/// leaves for its own faults and terminal reads, nor SIGCHLD. SIGSTOP would stop only itself.
+fn init_forwards(signal: u32) -> bool {
+    const SIGSYS: u32 = 31;
+    const SIGTTIN: u32 = 21;
+    const SIGTTOU: u32 = 22;
+    !matches!(
+        signal,
+        SIGILL
+            | SIGTRAP
+            | SIGABRT
+            | SIGBUS
+            | SIGFPE
+            | SIGSEGV
+            | SIGCHLD
+            | SIGSTOP
+            | SIGTTIN
+            | SIGTTOU
+            | SIGSYS
+    )
+}
+
+/// A signal a process of the container sends to the process it knows as `pid`.
+pub fn guest_signal(pid: u32, info: Info) -> i64 {
+    if pid == 1 && has_init() {
+        // docker-init cannot be killed from inside.
+        if info.signal == SIGKILL || !init_forwards(info.signal) {
+            return 0;
+        }
+        return send_signal(root(), info);
+    }
+    match real(pid) {
+        None => -ESRCH,
+        Some(r) if shielded(r, info.signal) => 0,
+        Some(r) => send_signal(r, info),
+    }
+}
+
+/// A signal from outside the container (`kill -s`, `stop`): it goes to pid 1 alone, from a
+/// parent namespace, so the sender's pid is 0.
+pub fn container_signal(signal: u32) {
+    // SIGKILL of docker-init takes the whole namespace with it.
+    if has_init() && !init_forwards(signal) {
+        return;
+    }
+    send_signal(root(), Info::new(signal, SI_USER, 0));
+}
+
+/// Resumes the process `pid` stopped by a signal, from outside the container.
+pub fn wake(pid: u32) {
+    // SAFETY: handle opened and closed here.
+    unsafe {
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+        if !h.is_null() {
+            NtResumeProcess(h);
+            CloseHandle(h);
+        }
+    }
+}
+
 /// The pid of this process, as the guest sees it.
 pub fn my() -> u32 {
     match MY_VIRTUAL.load(SeqCst) {
@@ -413,6 +493,12 @@ unsafe extern "system" fn console(event: u32) -> BOOL {
         _ => SIGTERM,
     };
     let _p = threads::port_host();
+    // Ctrl+C and the like are the user's terminal ending the run, as it ends a Docker client: an
+    // init without a handler would drop them as signals and, with no other process of Elfo
+    // above it, nothing would end it.
+    if is_init() && signals::takes_default(signal) {
+        process::die_by_signal(signal);
+    }
     signals::send(Info::new(signal, 128, 0));
     1
 }
@@ -802,7 +888,7 @@ pub fn stop(pid: u32, signal: u32) {
     v.stop.store(signal, SeqCst);
     // Suspended, it could not answer for what it has not written.
     crate::files::cache::take_from(pid);
-    send_to(v.ppid.load(SeqCst), Info::new(signals::SIGCHLD, 5, pid));
+    send_to(v.ppid.load(SeqCst), Info::new(SIGCHLD, 5, pid));
     // SAFETY: handle opened and closed here.
     unsafe {
         let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
@@ -830,7 +916,7 @@ fn proceed(pid: u32) {
             CloseHandle(h);
         }
     }
-    send_to(v.ppid.load(SeqCst), Info::new(signals::SIGCHLD, 6, pid));
+    send_to(v.ppid.load(SeqCst), Info::new(SIGCHLD, 6, pid));
 }
 
 /// State change that wait has not seen yet: the stop signal, or None if it continued.
@@ -932,12 +1018,12 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
 pub fn kill(pid: i32, signal: u32) -> i64 {
     let info = Info::new(signal, SI_USER, self_pid());
     if pid > 0 {
-        return real(pid as u32).map_or(-ESRCH, |r| send_signal(r, info));
+        return guest_signal(pid as u32, info);
     }
     let mut targets = visible();
     if pid == -1 {
-        // As on Linux, the caller is left out.
-        targets.retain(|&p| p != self_pid());
+        // As on Linux, the caller and the init are left out.
+        targets.retain(|&p| p != self_pid() && virt(p) != 1);
     } else {
         let g = if pid == 0 {
             group(self_pid()).unwrap_or(0)
@@ -950,7 +1036,7 @@ pub fn kill(pid: i32, signal: u32) -> i64 {
     targets.sort_by_key(|&p| p == self_pid());
     let mut r = -ESRCH;
     for p in targets {
-        if send_signal(p, info) == 0 {
+        if shielded(p, signal) || send_signal(p, info) == 0 {
             r = 0;
         }
     }

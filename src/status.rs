@@ -372,6 +372,10 @@ pub fn signal_id(id: u32, signal: u32) {
             PathBuf::from(d).join(format!("elfo-ctl-{id}")),
             signal.to_string(),
         );
+        // A stopped pid 1 cannot read the file: SIGCONT resumes it from here.
+        if signal == crate::signals::SIGCONT && get(id, "paused").is_none() {
+            crate::tree::wake(first_process(id));
+        }
     }
 }
 
@@ -569,6 +573,17 @@ pub fn resolve(name: &str) -> Option<u32> {
         .map(|(id, _)| id)
 }
 
+/// The run a supervisor (restart policy) has going for container `id`.
+fn supervised(id: u32) -> Option<u32> {
+    get(id, "child").and_then(|c| c.parse().ok())
+}
+
+/// The Windows process of the container's pid 1: that of the loader itself with no sandbox.
+fn first_process(id: u32) -> u32 {
+    let of = supervised(id).unwrap_or(id);
+    get(of, "root").and_then(|r| r.parse().ok()).unwrap_or(of)
+}
+
 /// Stops a container: signal, grace period, then a hard kill.
 pub fn stop_id(id: u32) -> i32 {
     // The supervisor must not bring it back.
@@ -581,11 +596,9 @@ pub fn stop_id(id: u32) -> i32 {
         .and_then(|g| g.parse::<u64>().ok())
         .unwrap_or(10);
     let limit = Instant::now() + Duration::from_secs(grace);
-    let target = |id| {
-        get(id, "child")
-            .and_then(|c| c.parse::<u32>().ok())
-            .unwrap_or(id)
-    };
+    // Under a supervisor, the run it supervises; else the container's first process, so the
+    // loader that started it stays to record how it ended.
+    let target = |id| supervised(id).unwrap_or_else(|| first_process(id));
     while alive(target(id)) && Instant::now() < limit {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -597,6 +610,8 @@ pub fn stop_id(id: u32) -> i32 {
     while alive(id) && Instant::now() < limit + Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(100));
     }
+    // With no loader left to record the end, the listing does.
+    let _ = list();
     0
 }
 

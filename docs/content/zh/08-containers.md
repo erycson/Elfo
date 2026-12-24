@@ -45,7 +45,9 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 
 ## 停止
 
-`stop` 会在注册表中写入一个 `stopped` 标记，并在容器的控制文件夹中写入一个包含信号编号的控制文件 `elfo-ctl-<id>`。容器中的控制线程在该文件夹发生变化时被唤醒（并且至少每 250 ms 检查一次），取到该文件后向容器中的每个进程发送信号，第一个进程（init）最后。信号默认为 15，或为容器的 `stop_signal`。在宽限期（默认 10 s，或 `stop_grace` 的值）之后，进程树会被终止。
+`stop` 会在注册表中写入一个 `stopped` 标记，并在容器的控制文件夹中写入一个包含信号编号的控制文件 `elfo-ctl-<id>`。容器中的控制线程在该文件夹发生变化时被唤醒（并且至少每 250 ms 检查一次），取到该文件后只向第一个进程（pid 1）发送信号，与 Docker 一致。信号默认为 15，或为容器的 `stop_signal`。在宽限期（默认 10 s，或 `stop_grace` 的值）之后，进程树会被终止。
+
+pid 1 是容器 PID 命名空间的 init，处理方式与 Linux 相同（`pid_namespaces(7)`）：它没有安装处理函数的信号不起任何作用，无论该信号来自容器内部（`raise`、`kill 1`，包括通过 `exec`），还是来自 `kill -s` 和 `stop`。`SIGKILL` 和 `SIGSTOP` 只有从容器外部发送才有效（`elfo kill`、`elfo stop`、内存不足时的终止程序）；从内部发送会被丢弃，而 `kill` 仍返回 0。`kill -1` 永远不会作用于 pid 1。pid 1 自身的故障（真正的 `SIGSEGV`、`abort`）仍会使其结束。因此，没有 `SIGTERM` 处理函数的程序会让 `stop` 等满宽限期并以 137 结束；使用 `--init` 可避免这一点。直接运行的程序（`elfo ./prog`）同样是 pid 1，但 Ctrl+C 和关闭终端仍会结束它。
 
 | 命令 | 说明 |
 | --- | --- |
@@ -85,7 +87,7 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 | `--security-opt`(`security_opt`) | `no-new-privileges` 会在 `/proc/self/status` 中设置 `NoNewPrivs`。接受 `seccomp`、`apparmor`、`label`、`systempaths` 和 `writable-cgroups`。其他值报错 `invalid --security-opt`。 |
 | `--group-add`(`group_add`) | 名称在 `/etc/group` 中解析(错误:`Unable to find group X`),数字原样使用。这些组显示在 `/proc/self/status` 的 `Groups:` 中。 |
 | `--sysctl`(`sysctls`) | 只允许 Docker 允许的键(`net.*`、`fs.mqueue.*`、`kernel.msg*`、`kernel.sem`、`kernel.shm*`);其他键报错 `sysctl "X" is not whitelisted`。值显示在 `/proc/sys` 中。除非容器是特权容器,否则写入 `/proc/sys` 会返回 `EROFS`。 |
-| `--init`(`init`) | 程序作为 pid 2 运行在名为 `docker-init` 的 pid 1 之下。`/proc/1` 存在,程序的父进程是 1,`kill 1` 会送达程序。 |
+| `--init`(`init`) | 程序作为 pid 2 运行在名为 `docker-init` 的 pid 1 之下。`/proc/1` 存在,程序的父进程是 1,发给 pid 1 的信号（`kill 1`、`kill -s`、`stop`）会转交给程序，程序像普通进程一样接收。从内部发给 pid 1 的 `SIGKILL` 和 `SIGSTOP` 不起任何作用。 |
 | `--ip`、`--ip6`、`--link-local-ip`、`--mac-address`(`ipv4_address`、`ipv6_address`、`link_local_ips`、`mac_address`) | 在用户自定义网络上使用固定地址(在默认网络上 `run` 会报错 `user specified IP address is supported on user defined networks only`)。同一网络的其他容器可以访问它,容器能看到带有该 IP 和 MAC 的 `eth0`(`/proc/net`、`/sys/class/net/eth0`),`inspect` 也会显示。未指定 `--mac-address` 时,MAC 为 `02:42:` 加 IP。 |
 | `--isolation`（`isolation`） | `default`：低特权 AppContainer（LPAC）。`compat`：普通 AppContainer（见[隔离](isolation.md)）。Docker 在 Windows 上的取值会被拒绝，与 Linux 上的 Docker 一致。 |
 | `--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime` | 使用 Docker 的消息校验(`invalid IPC mode`、`invalid PID mode`、`unknown or invalid runtime name` 等),并由 `inspect` 显示。`--uts host` 使用 Windows 主机名。`pid: host` 和 `container:x` 在容器之间共享进程 namespace,`ipc` 模式 `shareable`、`host` 和 `container:x` 共享 SysV IPC、POSIX 队列和 `/dev/shm`。 |

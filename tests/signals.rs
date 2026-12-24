@@ -90,3 +90,151 @@ fn unix_connect_under_signals_and_fork() {
         describe(&out)
     );
 }
+
+/// pid_namespaces(7): the first process gets from its own namespace only what it handles, not even
+/// SIGKILL; its faults still end it.
+#[test]
+fn init_of_the_namespace_is_shielded_from_it() {
+    for env in [
+        &[][..],
+        &[("ELFO_NO_TRAMP", "1")][..],
+        &[("ELFO_SANDBOX", "0")][..],
+    ] {
+        let out = run_loader(&fixture("musl/pidone"), &[], env);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "pid1: all good\n",
+            "{env:?} {}",
+            describe(&out)
+        );
+    }
+    // A fault with SIGSEGV ignored, and `abort`, whose last resort is a fault.
+    for mode in ["segv", "abort"] {
+        let out = run_loader(&fixture("musl/pidone"), &[mode], &[]);
+        assert_eq!(out.status.code(), Some(139), "{mode} {}", describe(&out));
+    }
+}
+
+/// Runs when dropped.
+struct Ended<F: Fn()>(F);
+
+impl<F: Fn()> Drop for Ended<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// `kill -s` and `stop` come from a parent namespace and reach pid 1 alone: without a handler it
+/// drops them, and `stop` ends it with SIGKILL after the grace period. docker-init (`--init`)
+/// hands them on to the program.
+#[test]
+fn signals_from_outside_the_container() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        eprintln!("no fixtures/alpine/busybox: test skipped");
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-sigpid1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    // The shell of a `RUN` step is pid 1 of the step.
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n\
+         RUN kill -9 1; kill -TERM $$; /bin/busybox touch /ran-on\n",
+    )
+    .expect("write");
+    let elfo = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .env("ELFO_HOME", &home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run the loader")
+    };
+    let ok = |args: &[&str]| {
+        let out = elfo(args);
+        assert!(out.status.success(), "{args:?} {}", describe(&out));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let logs_have = |name: &str, text: &str| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !ok(&["logs", name]).contains(text) {
+            assert!(std::time::Instant::now() < end, "{name}: no {text}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let running = |name: &str| ok(&["inspect", "-f", "{{.State.Running}}", name]);
+    let code = |name: &str| ok(&["inspect", "-f", "{{.State.ExitCode}}", name]);
+    let start = |name: &str, flags: &[&str], script: &str| {
+        let mut args = vec!["run", "-d", "--name", name];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["pid1:1", "/bin/sh", "-c", script]);
+        ok(&args);
+        logs_have(name, "ready");
+    };
+    ok(&["build", "-t", "pid1:1", ctx.to_str().expect("utf8")]);
+    // Also after a failed check, so no container of the test runs on.
+    let _ended = Ended(|| {
+        for name in ["idle", "stop", "trap", "init"] {
+            elfo(&["rm", "-f", &format!("elfosig-{name}")]);
+        }
+    });
+    ok(&["run", "--rm", "pid1:1", "/bin/sh", "-c", "test -f /ran-on"]);
+
+    // No handler: neither the signals from outside nor those of `exec` end it.
+    let idle = "echo ready; while :; do /bin/busybox sleep 1; done";
+    start("elfosig-idle", &[], idle);
+    for signal in ["TERM", "QUIT", "HUP"] {
+        ok(&["kill", "-s", signal, "elfosig-idle"]);
+    }
+    let inside = "kill -9 1 && kill -TERM 1 && echo sent";
+    assert_eq!(
+        ok(&["exec", "elfosig-idle", "/bin/sh", "-c", inside]),
+        "sent"
+    );
+    // The control thread takes the signals within its quarter of a second.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(running("elfosig-idle"), "true");
+    let begin = std::time::Instant::now();
+    ok(&["stop", "-t", "2", "elfosig-idle"]);
+    assert!(begin.elapsed() >= std::time::Duration::from_secs(2));
+    assert_eq!(code("elfosig-idle"), "137");
+
+    // SIGSTOP and SIGCONT from outside do act.
+    let count = "echo ready; i=0; while :; do i=$((i+1)); echo tick$i; \
+                 /bin/busybox sleep 0.1; done";
+    start("elfosig-stop", &[], count);
+    ok(&["kill", "-s", "STOP", "elfosig-stop"]);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let before = ok(&["logs", "elfosig-stop"]);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(ok(&["logs", "elfosig-stop"]), before, "still running");
+    ok(&["kill", "-s", "CONT", "elfosig-stop"]);
+    let next = format!("tick{}", before.lines().count() + 2);
+    logs_have("elfosig-stop", &next);
+    ok(&["kill", "elfosig-stop"]);
+
+    // A handler gets the signal, and only pid 1 does: the child lives on until pid 1 ends.
+    let handled = "trap 'echo got; /bin/busybox sleep 0.3; kill -0 $p && exit 7' TERM; \
+                   /bin/busybox sleep 30 & p=$!; echo ready; wait";
+    start("elfosig-trap", &[], handled);
+    ok(&["stop", "elfosig-trap"]);
+    assert_eq!(code("elfosig-trap"), "7");
+
+    // Under docker-init the program is an ordinary process: SIGTERM ends it, and killing pid 1
+    // from inside does nothing.
+    start(
+        "elfosig-init",
+        &["--init"],
+        "kill -9 1; kill -STOP 1; echo ready; exec /bin/busybox sleep 30",
+    );
+    ok(&["kill", "-s", "TERM", "elfosig-init"]);
+    assert_eq!(ok(&["wait", "elfosig-init"]), "143");
+
+    drop(_ended);
+    let _ = std::fs::remove_dir_all(&root);
+}

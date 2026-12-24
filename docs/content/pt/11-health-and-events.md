@@ -42,7 +42,7 @@ Com uma política de reinício, um contêiner `unhealthy` é morto: todos os pro
 
 ## Parada
 
-`stop` envia o sinal de parada do contêiner (padrão `SIGTERM`, ou `STOPSIGNAL` / `stop_signal` / `--stop-signal`) a todos os processos, com o init por último. O período de tolerância é de 10 s, a menos que `stop_grace_period` ou `--stop-timeout` defina outro; depois disso, a árvore é encerrada. Veja [Contêineres](containers.md#parada).
+`stop` envia o sinal de parada do contêiner (padrão `SIGTERM`, ou `STOPSIGNAL` / `stop_signal` / `--stop-signal`) somente ao pid 1 (com `--init`, o `docker-init` o repassa ao programa). Um pid 1 sem tratador para o sinal o ignora. O período de tolerância é de 10 s, a menos que `stop_grace_period` ou `--stop-timeout` defina outro; depois disso, a árvore é encerrada. Veja [Contêineres](containers.md#parada).
 
 ## Eventos
 

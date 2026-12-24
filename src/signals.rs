@@ -225,10 +225,18 @@ fn ignored_by_default(signal: u32) -> bool {
     matches!(signal, SIGCHLD | SIGCONT | SIGURG | SIGWINCH)
 }
 
+/// Whether `signal` has neither a handler nor SIG_IGN.
+pub fn takes_default(signal: u32) -> bool {
+    action(signal)[0] == SIG_DFL
+}
+
 /// Effect of a signal without a handler.
 pub fn without_handler(info: Info, action: u64) {
     match (action, info.signal) {
         (SIG_IGN, _) => {}
+        // The init of a PID namespace gets no default action, whoever sent the signal. SIGKILL
+        // and SIGSTOP from inside never get here (`tree::shielded`); faults do not come this way.
+        (_, s) if !matches!(s, SIGKILL | SIGSTOP) && tree::is_init() => {}
         (_, s) if ignored_by_default(s) => {}
         (_, s @ (SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)) => tree::stop(std::process::id(), s),
         (_, s) => process::die_by_signal(s),
@@ -489,6 +497,11 @@ pub fn kill(pid: u64, signal: u64) -> i64 {
     tree::kill(pid as i32, signal as u32)
 }
 
+/// SIGKILL and SIGSTOP of the init to one of its own threads: dropped.
+fn own_shielded(signal: u64) -> bool {
+    matches!(signal as u32, SIGKILL | SIGSTOP) && tree::is_init()
+}
+
 /// tkill and tgkill.
 pub fn tkill(tid: u64, signal: u64) -> i64 {
     if signal > MAX {
@@ -496,7 +509,7 @@ pub fn tkill(tid: u64, signal: u64) -> i64 {
     }
     match threads::find(tid as u32) {
         Some(i) => {
-            if signal != 0 {
+            if signal != 0 && !own_shielded(signal) {
                 send_thread(i, Info::new(signal as u32, SI_TKILL, std::process::id()));
             }
             0
@@ -533,11 +546,13 @@ pub fn sigqueue(pid: u64, tid: Option<u64>, signal: u64, address: u64) -> i64 {
     match tid {
         Some(t) => match threads::find(t as u32) {
             Some(i) => {
-                send_thread(i, info);
+                if !own_shielded(signal) {
+                    send_thread(i, info);
+                }
                 0
             }
             None => -ESRCH,
         },
-        None => tree::real(pid as u32).map_or(-ESRCH, |r| tree::send_signal(r, info)),
+        None => tree::guest_signal(pid as u32, info),
     }
 }

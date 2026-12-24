@@ -42,7 +42,7 @@ With a restart policy, an `unhealthy` container is killed: all processes receive
 
 ## Stopping
 
-`stop` sends the container's stop signal (default `SIGTERM`, or `STOPSIGNAL` / `stop_signal` / `--stop-signal`) to every process, init last. The grace period is 10 s unless `stop_grace_period` or `--stop-timeout` sets another; afterward the tree is terminated. See [Containers](containers.md#stopping).
+`stop` sends the container's stop signal (default `SIGTERM`, or `STOPSIGNAL` / `stop_signal` / `--stop-signal`) to pid 1 alone (with `--init`, `docker-init` hands it to the program). A pid 1 without a handler for it ignores it. The grace period is 10 s unless `stop_grace_period` or `--stop-timeout` sets another; afterward the tree is terminated. See [Containers](containers.md#stopping).
 
 ## Events
 

@@ -48,6 +48,14 @@ fn prepare(name: &str, cache: &str) -> Environment {
 }
 
 impl Environment {
+    /// The program kills itself, which pid 1 cannot do: it runs under an init.
+    fn under_init(self) -> Self {
+        let yml = self.tmp.join("run.yml");
+        let text = fs::read_to_string(&yml).unwrap();
+        fs::write(&yml, text.replace("  app:\n", "  app:\n    init: true\n")).unwrap();
+        self
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         Command::new(LOADER)
             .arg("run")
@@ -107,7 +115,7 @@ fn coherence_with_read_stat_rename_truncate_and_fsync() {
 
 #[test]
 fn recovers_what_the_dead_run_did_not_flush() {
-    let a = prepare("death", "8MB");
+    let a = prepare("death", "8MB").under_init();
     // The file already exists on disk: a new one, still only in RAM, would be lost with the death.
     fs::write(a.data().join("z.bin"), "").unwrap();
     let o = a.run(&["write", "/data/z.bin", "200", "kill"]);
@@ -140,7 +148,7 @@ fn log_is_not_listed_and_ram_does_not_recover() {
     );
     let _ = fs::remove_dir_all(&a.tmp);
 
-    let r = prepare("ram", "{size: 8MB, storage: ram}");
+    let r = prepare("ram", "{size: 8MB, storage: ram}").under_init();
     let o = r.run(&["write", "/data/r.bin", "10", "kill"]);
     assert_ne!(o.status.code(), Some(0), "{}", describe(&o));
     let o = r.run(&["list", "/data"]);

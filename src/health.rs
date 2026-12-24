@@ -298,8 +298,8 @@ pub fn start() {
     }
 }
 
-/// `docker stop` leaves a file; the init process gets SIGTERM (it may ignore it, as on Linux,
-/// and then the stopper kills after the grace period).
+/// `docker stop` and `docker kill -s` leave a file; pid 1 alone gets the signal (without a handler
+/// it drops it, as on Linux, and `stop` kills after the grace period).
 fn control() {
     let watch = crate::status::DirWatch::new(&crate::status::ctl_dir());
     let mut saved = Instant::now();
@@ -311,7 +311,7 @@ fn control() {
             crate::layer::autosave();
         }
         if let Some(signal) = crate::status::take_signal() {
-            signal_all(signal);
+            crate::tree::container_signal(signal);
         }
         crate::requests::poll();
         if let Some(id) = crate::status::current_id() {
@@ -404,7 +404,7 @@ fn monitor(s: &Health, envp: &[String], kill: bool) {
                 eprintln!(
                     "[loader] unhealthy after {failures} failed checks: killing the container"
                 );
-                signal_all(crate::signals::SIGKILL);
+                kill_all();
             }
             std::thread::sleep(Duration::from_secs(2));
             // SAFETY: ends the process.
@@ -516,11 +516,13 @@ fn child(test: &[String], envp: &[String], out: Option<i64>) -> ! {
     }
 }
 
-/// A signal for every process of the container, the init last.
-fn signal_all(signal: u32) {
-    let all = crate::tree::pids();
-    for p in all.iter().rev() {
-        crate::tree::kill(crate::tree::virt(*p) as i32, signal);
+/// SIGKILL for every process of the container, the init last. The loader's own, so the init is
+/// not spared.
+fn kill_all() {
+    let me = std::process::id();
+    for &p in crate::tree::pids().iter().rev() {
+        let info = crate::signals::Info::new(crate::signals::SIGKILL, 0, me);
+        crate::tree::send_signal(p, info);
     }
 }
 

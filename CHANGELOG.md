@@ -8,6 +8,10 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- Signals treat the first process of a container as Linux treats the init of a PID namespace: it
+  gets only what it has a handler for, `SIGKILL` and `SIGSTOP` work only from outside, and `stop`
+  and `kill -s` signal it alone instead of every process. A program without a `SIGTERM` handler now
+  takes the whole grace period to stop, as in Docker (`--init` avoids it).
 - Starting and ending processes no longer costs by the files in RAM (a `--rm` container, an image
   build): one process that never runs holds them for the container, and the others only what they
   have open. With 36,000 files each process went from 16.4 ms to 10.3 (from 112 ms to 17 with

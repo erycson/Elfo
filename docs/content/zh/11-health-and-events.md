@@ -42,7 +42,7 @@ section: 指南
 
 ## 停止
 
-`stop` 会把容器的停止信号（默认 `SIGTERM`，或 `STOPSIGNAL` / `stop_signal` / `--stop-signal`）发送给每个进程，init 最后。宽限期为 10 s，除非 `stop_grace_period` 或 `--stop-timeout` 另行设置；之后进程树会被终止。参见[容器](containers.md)。
+`stop` 会把容器的停止信号（默认 `SIGTERM`，或 `STOPSIGNAL` / `stop_signal` / `--stop-signal`）只发送给 pid 1（使用 `--init` 时由 `docker-init` 转交给程序）。没有相应处理函数的 pid 1 会忽略它。宽限期为 10 s，除非 `stop_grace_period` 或 `--stop-timeout` 另行设置；之后进程树会被终止。参见[容器](containers.md)。
 
 ## 事件
 

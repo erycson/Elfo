@@ -1848,8 +1848,8 @@ fn a_forked_child_takes_over_the_host_changes() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// With no sandbox no loader stands outside the container: the record of a `--rm` one goes all the
-/// same when one of its processes kills the first, and `ps` does not list one killed from outside.
+/// With no sandbox no loader stands outside the container. Its processes cannot kill the first one
+/// (pid_namespaces(7)), and `ps` does not list one killed from outside.
 #[test]
 fn a_killed_container_without_sandbox_leaves_no_record() {
     let busybox = fixture("alpine/busybox");
@@ -1891,9 +1891,9 @@ fn a_killed_container_without_sandbox_leaves_no_record() {
         "bb:1",
         "/bin/sh",
         "-c",
-        "(kill -9 1) & /bin/busybox sleep 30",
+        "(kill -9 1); exit 3",
     ]);
-    assert_eq!(out.status.code(), Some(137), "{}", describe(&out));
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
     assert_eq!(records(), 0, "{}", describe(&out));
 
     let sleep = ["/bin/busybox", "sleep", "60"];
