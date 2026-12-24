@@ -46,12 +46,16 @@ fn args_and_environment_reach_musl() {
 
 #[test]
 fn constants_among_the_code_are_not_patched() {
-    let out = run_loader(&fixture("musl/constants"), &[], &[]);
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "0 of 112 constants changed\n",
-        "{}",
-        describe(&out)
-    );
-    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    // Also where `fs:` accesses are patched to be emulated.
+    let ways: [&[(&str, &str)]; 3] = [&[], &[("ELFO_NO_FSGSBASE", "1")], &[("ELFO_NO_TRAMP", "1")]];
+    for env in ways {
+        let out = run_loader(&fixture("musl/constants"), &[], env);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "0 of 310 constants changed\ncalls 1, jumps 1, signals 1, generated 1\n",
+            "{env:?}: {}",
+            describe(&out)
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    }
 }
