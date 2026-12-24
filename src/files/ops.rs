@@ -638,7 +638,7 @@ pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
         return Err(-EXDEV);
     }
     slash_asks_directory(from, &origin)?;
-    link_names(&origin, to_fd, to)
+    link_names(&origin, None, to_fd, to)
 }
 
 /// linkat with AT_SYMLINK_FOLLOW: /proc/self/fd/N and cwd stand for what they hold, which is not
@@ -646,15 +646,24 @@ pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
 pub fn link_followed(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     let real = absolute_with_links(from_fd, from, true)?;
     let link = procfs::held_link(&real);
+    let of_descriptor = match link {
+        Some(procfs::Held::Fd(n)) => {
+            super::overlay::ensure(n)?;
+            with(|t| parted(t, n))
+        }
+        _ => None,
+    };
     let origin = link.and_then(|l| with(|t| held(t, l))).unwrap_or(real);
-    link_names(&origin, to_fd, to)
+    link_names(&origin, of_descriptor, to_fd, to)
 }
 
 /// linkat with AT_EMPTY_PATH: a name for the file of the descriptor itself.
 pub fn link_descriptor(fd: u64, to_fd: u64, to: &str) -> Result<(), i64> {
-    let origin = with(|t| {
+    // A file of the new-file layer goes to the disk, where the descriptor keeps hold of it.
+    super::overlay::ensure(fd)?;
+    let (origin, held) = with(|t| {
         if fd as u32 == AT_FDCWD as u32 {
-            return Ok(t.cwd.clone());
+            return Ok((t.cwd.clone(), None));
         }
         let e = t.fds.get(fd as usize).and_then(Option::as_ref);
         let e = e.ok_or(-EBADF)?;
@@ -667,12 +676,56 @@ pub fn link_descriptor(fd: u64, to_fd: u64, to: &str) -> Result<(), i64> {
         }
         let name = super::name_of(e);
         // A pipe or a socket is on a filesystem of its own.
-        name.starts_with('/').then_some(name).ok_or(-EXDEV)
+        if !name.starts_with('/') {
+            return Err(-EXDEV);
+        }
+        Ok((name, parted(t, fd)))
     })?;
-    link_names(&origin, to_fd, to)
+    link_names(&origin, held, to_fd, to)
 }
 
-fn link_names(origin: &str, to_fd: u64, to: &str) -> Result<(), i64> {
+/// The file of a descriptor whose name is no longer one of it: renamed, removed, or the name
+/// given to another file. What goes through the descriptor still reaches this one.
+enum Parted {
+    Ram(Arc<RamNode>),
+    Disk(std::path::PathBuf),
+    /// No name is left: Linux gives it no other.
+    Gone,
+}
+
+/// None: the name the descriptor was opened by is still one of its file (or nothing but the name
+/// is known, as of a directory, a FIFO or a file of an NFS volume).
+fn parted(t: &Table, fd: u64) -> Option<Parted> {
+    match t.fds.get(fd as usize)?.as_ref()? {
+        Fd::Ram { node, name, .. } if node.remote() == 0 => {
+            if t.ram.get(name).is_some_and(|e| Arc::ptr_eq(e.no(), node)) {
+                None
+            } else if node.meta.attr().nlink == 0 {
+                Some(Parted::Gone)
+            } else {
+                Some(Parted::Ram(Arc::clone(node)))
+            }
+        }
+        Fd::File { f, name, .. } if lost_name(&t.root, name, f) => {
+            Some(match crate::hostfs::current_name(f) {
+                Some(path) => Parted::Disk(path),
+                None => Parted::Gone,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether `name` stopped being a name of the open file `f`.
+fn lost_name(root: &std::path::Path, name: &str, f: &std::fs::File) -> bool {
+    let (Ok(path), Ok(held)) = (resolve(root, name), disk::stat_handle(f)) else {
+        return false;
+    };
+    disk::stat(&path).map_or(true, |s| s.ino != held.ino)
+}
+
+/// Gives `destination` to the file of `origin`, or to the one `parted` from that name.
+fn link_names(origin: &str, parted: Option<Parted>, to_fd: u64, to: &str) -> Result<(), i64> {
     let origin = origin.to_string();
     let destination = absolute_with_links(to_fd, to, false)?;
     if through_a_file(&origin) || through_a_file(&destination) {
@@ -689,10 +742,20 @@ fn link_names(origin: &str, to_fd: u64, to: &str) -> Result<(), i64> {
                 return Err(-EXDEV);
             }
             // A symbolic link gets a second name like any file: it is the link that is named.
-            let entry = match t.ram.get(&a) {
-                Some(RamEntry::Dir(_)) => return Err(-EPERM),
-                Some(e) => e,
-                None => return Err(-ENOENT),
+            let entry = match &parted {
+                Some(Parted::Ram(n)) => RamEntry::File(Arc::clone(n)),
+                Some(_) => {
+                    return Err(if t.ram.contains_key(&b) {
+                        -EEXIST
+                    } else {
+                        -ENOENT
+                    });
+                }
+                None => match t.ram.get(&a) {
+                    Some(RamEntry::Dir(_)) => return Err(-EPERM),
+                    Some(e) => e,
+                    None => return Err(-ENOENT),
+                },
             };
             let n = Arc::clone(entry.no());
             if t.ram.contains_key(&b) {
@@ -707,8 +770,13 @@ fn link_names(origin: &str, to_fd: u64, to: &str) -> Result<(), i64> {
             Ok(())
         }
         (None, None) => {
-            let a = resolve(&t.root, &origin)?;
             let b = resolve(&t.root, &destination)?;
+            let a = match &parted {
+                Some(Parted::Disk(path)) => path.clone(),
+                Some(_) if disk::stat(&b).is_ok() => return Err(-EEXIST),
+                Some(_) => return Err(-ENOENT),
+                None => resolve(&t.root, &origin)?,
+            };
             if disk::stat(&a).map_err(|e| io_errno(&e))?.is_dir() {
                 return Err(-EPERM);
             }
@@ -939,11 +1007,50 @@ fn change_fd(fd: u64, change: Change) -> Result<(), i64> {
             inotify::event(inotify::IN_ATTRIB, name, false);
             Ok(None)
         }
+        Some(Some(Fd::File { f, name, .. })) if lost_name(&t.root, name, f) => {
+            change_handle(&t.root, name, f, change)?;
+            inotify::event(inotify::IN_ATTRIB, name, false);
+            Ok(None)
+        }
         Some(Some(Fd::File { name, .. } | Fd::Dir { name, .. })) => Ok(Some(name.clone())),
         Some(Some(_)) => Ok(None),
         _ => Err(-EBADF),
     })?;
     name.map_or(Ok(()), |g| change_guest(&g, change))
+}
+
+/// The change on the open disk file `f`, whose `name` is no longer its own.
+fn change_handle(
+    root: &std::path::Path,
+    name: &str,
+    f: &std::fs::File,
+    change: Change,
+) -> Result<(), i64> {
+    if volume_ro(name) {
+        return Err(-EROFS);
+    }
+    let (stat, id) = disk::read_stat(f).map_err(|e| io_errno(&e))?;
+    if !crate::cred::root() {
+        let new_owner = match change {
+            Change::Owner(u, g) => Some((u, g)),
+            _ => None,
+        };
+        crate::cred::change_held(&stat, new_owner)?;
+    }
+    // The name only tells which root records the change: the file is known by its identity.
+    let path = resolve(root, name)?;
+    let new = |v: u32| (v != u32::MAX).then_some(v);
+    match change {
+        Change::Mode(m) => {
+            let mode = (stat.mode & S_IFMT) | (m & 0o7777);
+            permissions::define(&path, id, Some(mode), None, None);
+        }
+        Change::Owner(u, g) => permissions::define(&path, id, None, new(u), new(g)),
+        Change::Times(a, m) => {
+            disk::change_times_of(f, a, m).map_err(|e| io_errno(&e))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn chdir(path: &str) -> Result<(), i64> {

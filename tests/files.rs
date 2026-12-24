@@ -153,6 +153,13 @@ fn naming_a_descriptor_takes_the_credentials_that_opened_it() {
     in_every_mount("linkcred", "linkcred ok\n");
 }
 
+/// fchmod, the /proc link and AT_EMPTY_PATH reach the file of the descriptor after its name was
+/// given to another one, by this process or by another.
+#[test]
+fn a_descriptor_follows_its_file_and_not_the_name() {
+    in_every_mount("fdfollow", "fdfollow ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));

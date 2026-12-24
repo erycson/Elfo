@@ -630,6 +630,14 @@ impl Known {
     }
 }
 
+/// The path `file` is at now, which a rename changes. None once it was removed: NTFS keeps a file
+/// that is still open in `$Extend\$Deleted`.
+pub fn current_name(file: &File) -> Option<PathBuf> {
+    final_name(file)
+        .filter(|name| !name.contains("\\$Extend\\$Deleted\\"))
+        .map(PathBuf::from)
+}
+
 /// `GetFinalPathNameByHandleW`, as text.
 fn final_name(file: &File) -> Option<String> {
     let mut buf = [0u16; 1024];

@@ -13,14 +13,18 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
@@ -137,7 +141,7 @@ pub fn stat_handle(f: &File) -> io::Result<Stat> {
 }
 
 /// The `stat` with the NTFS identity (`FileId`) that keys the permissions.
-fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
+pub fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
     let mut s = StatLx::default();
     // SAFETY: the structure is only integers.
     let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
@@ -377,7 +381,28 @@ pub fn change_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
 
 /// utimensat: `None` keeps the time.
 pub fn change_times(path: &Path, atime: Option<Time>, mtime: Option<Time>) -> io::Result<()> {
-    let f = open(path, FILE_WRITE_ATTRIBUTES)?;
+    set_times(&open(path, FILE_WRITE_ATTRIBUTES)?, atime, mtime)
+}
+
+/// The same on the file `f` is open on, whatever its name is now.
+pub fn change_times_of(f: &File, atime: Option<Time>, mtime: Option<Time>) -> io::Result<()> {
+    // SAFETY: a valid handle; the result is a new handle or the invalid one.
+    let h = unsafe {
+        ReOpenFile(
+            handle(f),
+            FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            BACKUP_SEMANTICS,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the handle just opened, owned by the File from here.
+    set_times(&unsafe { File::from_raw_handle(h.cast()) }, atime, mtime)
+}
+
+fn set_times(f: &File, atime: Option<Time>, mtime: Option<Time>) -> io::Result<()> {
     let mut t = std::fs::FileTimes::new();
     if let Some(a) = atime {
         t = t.set_accessed(a.for_system());

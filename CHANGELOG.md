@@ -46,6 +46,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `fchmod`, `fchown`, `linkat` and changes through `/proc/self/fd` reach the file of the descriptor
+  after it was renamed or another file took its name, not whatever the old name holds now.
 - `select` reports an `O_PATH` descriptor as ready in every set it is in, as Linux does.
 - `linkat` with `AT_EMPTY_PATH` follows Linux 6.10 and later: without `CAP_DAC_READ_SEARCH` it works
   for the credentials that opened the descriptor, and answers "No such file or directory" after a
