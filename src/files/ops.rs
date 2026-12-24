@@ -103,6 +103,9 @@ fn walk(
                     continue;
                 }
                 let current = format!("/{}", done.join("/"));
+                if is_proc(&current) && procfs::link_denied(&current) {
+                    return Err(-EACCES);
+                }
                 // /proc/self/fd/N, /proc/<pid>/cwd and root lead to what they hold, whose
                 // name is already the whole one. A descriptor at the end of the way is left to
                 // the operation: it may hold what no name reaches any more.
@@ -939,6 +942,9 @@ pub fn readlink(dirfd: u64, path: &str) -> Result<String, i64> {
     }
     with_path(dirfd, path, false, |g| {
         if is_proc(g) {
+            if procfs::link_denied(g) {
+                return Err(-EACCES);
+            }
             return procfs::link(g).ok_or(-EINVAL);
         }
         let exist = stat_guest(g)?;

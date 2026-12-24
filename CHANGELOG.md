@@ -64,6 +64,8 @@ All notable changes to this project are written here. The format follows
   that ends in it; `rmdir dir/.` no longer removes the directory.
 - With `ELFO_SANDBOX=0`, a `--rm` container whose first process another of its processes kills leaves no
   record behind, and `ps` no longer lists, once, a `--rm` container that was killed from outside.
+- `/proc/<pid>/exe`, `cwd`, `root`, `fd/` and `environ` of a process with other user or group ids answer `EACCES`
+  without `CAP_SYS_PTRACE`, as Linux's ptrace access check does; in a default container that includes root.
 - `fcntl(F_GETFL)` of a file, directory or device opened by name has `O_LARGEFILE`, as on x86-64.
 - A descriptor of a folder (`openat`, `fchdir`, `fchmod`, `fstat`, `getdents`, `/proc/self/fd`),
   the current directory, and an `O_PATH` descriptor of a symbolic link or FIFO stay with it when

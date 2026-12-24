@@ -3397,6 +3397,9 @@ fn stat_proc(guest: &str) -> Result<Stat, i64> {
 /// /proc/<pid>/fd/N (the same object as the original descriptor, as on Linux).
 fn open_proc(guest: &str, flags: u64) -> i64 {
     let name = name_guest(guest);
+    if procfs::open_denied(guest) {
+        return -EACCES;
+    }
     match procfs::lookup(guest) {
         Some(procfs::Entry::File(data)) => {
             let settable = name.ends_with("/oom_score_adj") || name.ends_with("/oom_adj");

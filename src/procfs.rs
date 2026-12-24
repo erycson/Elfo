@@ -157,6 +157,57 @@ fn other(pid: &str) -> Option<Other> {
     })
 }
 
+const CAP_DAC_OVERRIDE: usize = 1;
+const CAP_DAC_READ_SEARCH: usize = 2;
+const CAP_SYS_PTRACE: usize = 19;
+
+/// Linux's ptrace access check with the file system ids (PTRACE_MODE_READ_FSCREDS): the
+/// caller's are all three of the target's, or it holds CAP_SYS_PTRACE, which root has no more
+/// than anyone in a container that did not ask for it.
+fn may_inspect(o: &Other) -> bool {
+    let all = |ids: std::ops::Range<usize>, own: u32| {
+        o.ids
+            .get(ids)
+            .is_some_and(|v| v.iter().all(|i| i.parse() == Ok(own)))
+    };
+    crate::caps::has(CAP_SYS_PTRACE)
+        || all(0..3, crate::cred::fsuid()) && all(3..6, crate::cred::fsgid())
+}
+
+/// Whether this process may not go through the /proc link at `guest`: exe, cwd, root or a
+/// descriptor of another process it may not inspect.
+pub fn link_denied(guest: &str) -> bool {
+    let Some(p) = parts(guest) else {
+        return false;
+    };
+    let p: Vec<&str> = p.iter().map(String::as_str).collect();
+    match p.as_slice() {
+        [pid, "exe" | "cwd" | "root"] | [pid, "fd", _] => {
+            other(pid).is_some_and(|o| !may_inspect(&o))
+        }
+        _ => false,
+    }
+}
+
+/// Whether this process may not open `guest`: the environment of a process it may not inspect,
+/// or the descriptor folder (mode 0500) of another user's.
+pub fn open_denied(guest: &str) -> bool {
+    let Some(p) = parts(guest) else {
+        return false;
+    };
+    let p: Vec<&str> = p.iter().map(String::as_str).collect();
+    match p.as_slice() {
+        [pid, "environ"] => other(pid).is_some_and(|o| !may_inspect(&o)),
+        [pid, "fd"] => other(pid).is_some_and(|o| {
+            let owner = o.ids.get(1).and_then(|i| i.parse().ok());
+            owner != Some(crate::cred::fsuid())
+                && !crate::caps::has(CAP_DAC_OVERRIDE)
+                && !crate::caps::has(CAP_DAC_READ_SEARCH)
+        }),
+        _ => false,
+    }
+}
+
 /// What descriptor `n` of another process points to, if it is a socket.
 fn socket_link(real: u32, n: &str) -> Option<String> {
     let n: u64 = n.parse().ok()?;
