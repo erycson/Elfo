@@ -188,6 +188,17 @@ pub fn device(handle: usize, ino: u64, flags: u64) -> i64 {
 
 /// Bytes waiting in the pipe; `None` if there is no writer left (or it is not a pipe).
 pub fn available(h: HANDLE) -> Option<u32> {
+    // Asking for the state of the end costs a third of `PeekNamedPipe`, which an event loop
+    // would otherwise pay several times per wait for each pipe it watches.
+    if let Some(info) = local_information(h) {
+        // Whether data reaches this end: it is the server of an inbound pipe (0), the client of an
+        // outbound one (1), or of one that goes both ways (2, as `CreatePipe` makes them).
+        let reads = matches!((info[1], info[9]), (0, 1) | (1, 0) | (2, _));
+        if reads {
+            let n = info[5];
+            return (n > 0 || info[8] == PIPE_CONNECTED).then_some(n);
+        }
+    }
     let mut n = 0;
     // SAFETY: valid handle; only the available total is requested.
     let ok = unsafe {
@@ -273,9 +284,9 @@ pub fn ready_read(h: HANDLE) -> u32 {
     }
 }
 
-/// Bytes a write takes without waiting; None with the read end closed.
-fn room(h: HANDLE) -> Option<usize> {
-    // FILE_PIPE_LOCAL_INFORMATION: ten ULONGs.
+/// `FILE_PIPE_LOCAL_INFORMATION` of an end: ten ULONGs, of which [1] is the direction, [5] the
+/// bytes to read, [7] the room to write, [8] the state and [9] which end this is.
+fn local_information(h: HANDLE) -> Option<[u32; 10]> {
     let mut info = [0u32; 10];
     // SAFETY: output structure, all zeroes is valid.
     let mut state: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
@@ -289,7 +300,13 @@ fn room(h: HANDLE) -> Option<usize> {
             FILE_PIPE_LOCAL_INFORMATION,
         )
     };
-    (st >= 0 && info[8] == PIPE_CONNECTED).then(|| info[7] as usize)
+    (st >= 0).then_some(info)
+}
+
+/// Bytes a write takes without waiting; None with the read end closed.
+fn room(h: HANDLE) -> Option<usize> {
+    let info = local_information(h)?;
+    (info[8] == PIPE_CONNECTED).then(|| info[7] as usize)
 }
 
 pub fn ready_write(h: HANDLE) -> u32 {
@@ -427,5 +444,26 @@ fn read_host_input(buf: &mut [u8]) -> i64 {
             }
             Err(e) => return io_errno(&e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_pipe_has_to_read() {
+        let (mut r, mut w) = raw_pipe().expect("pipe");
+        let h = r.as_raw_handle();
+        assert_eq!((available(h), ready_read(h)), (Some(0), 0));
+        w.write_all(b"hello").expect("write");
+        assert_eq!((available(h), ready_read(h)), (Some(5), READ));
+        assert_eq!(available(w.as_raw_handle()).unwrap_or(0), 0);
+        // What was written is still there after the writer leaves; only then the end.
+        drop(w);
+        assert_eq!((available(h), ready_read(h)), (Some(5), READ));
+        let mut buf = [0; 8];
+        assert_eq!(r.read(&mut buf).expect("read"), 5);
+        assert_eq!((available(h), ready_read(h)), (None, POLLHUP));
     }
 }

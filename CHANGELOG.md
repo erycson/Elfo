@@ -22,6 +22,10 @@ All notable changes to this project are written here. The format follows
 - Starting a container no longer slows down as a volume ages: the log of modes and owners kept
   those of deleted files forever. With 24,000 of them a start took 0.43 s; it now takes 0.26 s, as
   on an empty volume, and the log is compacted.
+- `poll`, `select` and `epoll_wait` over pipes and sockets cost half: an idle pipe is asked for its
+  state instead of being peeked, and a socket wait that ended on its own is no longer cancelled.
+  PostgreSQL waits on both in every query: `pgbench -S` went from 31,000 to 39,000 transactions per
+  second, and `pgbench` with `--cpus 1` from 850 to 1,000.
 
 ### Fixed
 

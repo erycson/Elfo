@@ -86,7 +86,7 @@ impl Request {
             block.extend([w.socket as u64, u64::from(w.events)]);
         }
         let io = IoStatus {
-            status: 0,
+            status: STATUS_PENDING as usize,
             information: 0,
         };
         Self {
@@ -130,7 +130,10 @@ impl Request {
     /// Ends the request (cancelling it if still pending) and returns the sockets it reported,
     /// each with its events.
     fn finish(&mut self, event: HANDLE) -> impl Iterator<Item = (usize, u32)> + '_ {
-        if self.pending {
+        // The kernel writes the status last, after the block: once it is there, the request is over.
+        // SAFETY: only read here; the kernel writes it whole.
+        let status = unsafe { std::ptr::read_volatile(&self.io.status) };
+        if self.pending && status as i32 == STATUS_PENDING {
             let mut cancel = IoStatus {
                 status: 0,
                 information: 0,
