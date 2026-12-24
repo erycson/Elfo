@@ -70,16 +70,47 @@ impl Bits {
         (low | high) & ((1 << len) - 1)
     }
 
+    /// Clears `len` bits, up to 63.
     fn clear_run(&mut self, from: usize, len: usize) {
-        for at in from..from + len {
-            self.0[at / 64] &= !(1 << (at % 64));
-        }
+        let (word, bits) = (from / 64, ((1u128 << len) - 1) << (from % 64));
+        self.0[word] &= !(bits as u64);
+        self.0[word + 1] &= !((bits >> 64) as u64);
     }
 
+    /// Sets `len` bits, up to 63.
     fn set_run(&mut self, from: usize, len: usize) {
-        for at in from..from + len {
-            self.set(at);
+        let (word, bits) = (from / 64, ((1u128 << len) - 1) << (from % 64));
+        self.0[word] |= bits as u64;
+        self.0[word + 1] |= (bits >> 64) as u64;
+    }
+
+    /// The first bit from `at` on, before `end`, that is `set` or is not.
+    fn first(&self, at: usize, end: usize, set: bool) -> Option<usize> {
+        let flip = if set { 0 } else { u64::MAX };
+        let mut from = at;
+        while from < end {
+            let word = (self.0[from / 64] ^ flip) >> (from % 64);
+            if word != 0 {
+                let found = from + word.trailing_zeros() as usize;
+                return (found < end).then_some(found);
+            }
+            from = (from / 64 + 1) * 64;
         }
+        None
+    }
+
+    /// The last bit set before `at`, from `start` on.
+    fn last(&self, start: usize, at: usize) -> Option<usize> {
+        let mut end = at;
+        while end > start {
+            let word = self.0[(end - 1) / 64] << (63 - (end - 1) % 64);
+            if word != 0 {
+                let found = end - 1 - word.leading_zeros() as usize;
+                return (found >= start).then_some(found);
+            }
+            end = (end - 1) / 64 * 64;
+        }
+        None
     }
 
     pub fn any(&self, from: usize, to: usize) -> bool {
@@ -266,9 +297,8 @@ impl<'a> Walk<'a> {
                 if trusted && !tiled {
                     // What was taken on trust so far goes.
                     trusted = false;
-                    for (at, len) in std::mem::take(&mut self.trusted) {
-                        self.forget(at, len);
-                    }
+                    let gone = std::mem::take(&mut self.trusted);
+                    self.forget(&gone, (0, 0));
                 }
             }
             if self.out.sites.len() == before {
@@ -279,15 +309,15 @@ impl<'a> Walk<'a> {
 
     /// The next gap from `at` on: any one, or one with the bytes of a `syscall`.
     fn gap_after(&self, at: usize, any: bool) -> Option<(usize, usize)> {
-        let covered = |p: &usize| self.out.covered.has(*p);
+        let covered = &self.out.covered;
         let end = self.code.len();
         let inside = if any {
-            (at..end).find(|p| !covered(p))?
+            covered.first(at, end, false)?
         } else {
             self.suspect(at)?
         };
-        let from = (at..inside).rev().find(covered).map_or(at, |p| p + 1);
-        Some((from, (inside..end).find(covered).unwrap_or(end)))
+        let from = covered.last(at, inside).map_or(at, |p| p + 1);
+        Some((from, covered.first(inside, end, true).unwrap_or(end)))
     }
 
     /// The next bytes of a `syscall` from `at` on that no instruction found covers.
@@ -304,12 +334,15 @@ impl<'a> Walk<'a> {
     /// Looks at one gap. False if not all of it reads as code.
     fn gap(&mut self, from: usize, to: usize, trust: bool, memory: Option<(u64, Read)>) -> bool {
         let (mut at, mut all) = (from, Vec::new());
+        let before = (self.out.sites.len(), self.out.indirect.len());
         let whole = loop {
-            while at < to && self.out.covered.has(at) {
-                at += 1;
-            }
-            if at >= to {
+            let Some(next) = self.out.covered.first(at, to, false) else {
                 break true;
+            };
+            at = next;
+            if matches!(self.code[at], 0x90 | 0xCC) {
+                at += 1;
+                continue;
             }
             let i = self.decode(at);
             if matches!(i.mnemonic(), Mnemonic::Nop | Mnemonic::Int3) || padding(&i) {
@@ -340,19 +373,25 @@ impl<'a> Walk<'a> {
             } else if whole && trust && taken {
                 self.trusted.extend(attempt.found);
             } else {
-                for (at, len) in attempt.found {
-                    self.forget(at, len);
-                }
+                self.forget(&attempt.found, before);
             }
         }
         whole
     }
 
-    fn forget(&mut self, at: u32, len: u8) {
-        self.out.starts.clear_run(at as usize, 1);
-        self.out.covered.clear_run(at as usize, len.into());
-        self.out.sites.retain(|&s| s != at);
-        self.out.indirect.retain(|&s| s != at);
+    /// Takes back the instructions `found`. Their sites and jumps are among those from `since` on.
+    fn forget(&mut self, found: &[(u32, u8)], since: (usize, usize)) {
+        for &(at, len) in found {
+            self.out.starts.clear_run(at as usize, 1);
+            self.out.covered.clear_run(at as usize, len.into());
+        }
+        let starts = &self.out.starts;
+        let kept = |list: &mut Vec<u32>, since: usize| {
+            let tail = list.split_off(since.min(list.len()));
+            list.extend(tail.into_iter().filter(|&at| starts.has(at as usize)));
+        };
+        kept(&mut self.out.sites, since.0);
+        kept(&mut self.out.indirect, since.1);
     }
 
     /// Where the jump at `at` leads, if it is what compilers make of a `switch`: an index is
@@ -434,10 +473,9 @@ impl<'a> Walk<'a> {
         let mut out = vec![self.decode(at)];
         let mut at = at;
         while out.len() < MOST {
-            let start = (at.saturating_sub(15)..at)
-                .rev()
-                .find(|&p| self.out.starts.has(p));
-            let Some(start) = start else { break };
+            let Some(start) = self.out.starts.last(at.saturating_sub(15), at) else {
+                break;
+            };
             let i = self.decode(start);
             if start + i.len() != at {
                 break;
@@ -472,10 +510,9 @@ impl<'a> Walk<'a> {
         }
         // The function: up to the places known on each side.
         const FAR: usize = 1 << 16;
-        let from = (at.saturating_sub(FAR)..=at)
-            .rev()
-            .find(|&p| self.roots.has(p))?;
-        let to = (at + 1..(at + FAR).min(self.code.len())).find(|&p| self.roots.has(p))?;
+        let from = self.roots.last(at.saturating_sub(FAR), at + 1)?;
+        let end = (at + FAR).min(self.code.len());
+        let to = self.roots.first(at + 1, end, true)?;
         let mut found = None;
         for p in (from..to).filter(|&p| self.out.starts.has(p)) {
             // `lea r64, [rip+disp32]`.
@@ -560,7 +597,10 @@ impl<'a> Walk<'a> {
                 }
                 FlowControl::IndirectBranch => {
                     self.keep_run();
-                    self.out.indirect.push(at as u32);
+                    // One through a pointer at a fixed place, as those of the PLT, leads elsewhere.
+                    if ins.op0_kind() == OpKind::Register || ins.memory_index() != Register::None {
+                        self.out.indirect.push(at as u32);
+                    }
                     return;
                 }
                 FlowControl::Return | FlowControl::Exception => return self.keep_run(),
@@ -580,15 +620,22 @@ impl<'a> Walk<'a> {
         let Some(at) = self.target(call) else {
             return false;
         };
-        let mut decoder = Decoder::with_ip(64, &self.code[at..], 0, DecoderOptions::NONE);
-        let first = decoder.decode();
-        first.mnemonic() == Mnemonic::Pop && at != (call.next_ip() - self.ip0) as usize
+        // `pop r64`, for r8 to r15 too, and to memory.
+        let pops = match self.code[at..] {
+            [0x40..=0x4F, 0x58..=0x5F | 0x8F, ..] => true,
+            [first, ..] => matches!(first, 0x58..=0x5F | 0x8F),
+            [] => false,
+        };
+        pops && at != (call.next_ip() - self.ip0) as usize
     }
 
     /// Is an instruction of `len` bytes at `at`, where none starts, free of others and of data?
     fn fits(&self, at: usize, len: usize) -> bool {
         if self.data.some(at, len) != 0 {
             return false;
+        }
+        if self.out.covered.some(at, len) | self.roots.some(at + 1, len - 1) == 0 {
+            return true;
         }
         let prefixes = |mut from: usize, to: usize| {
             while from < to && prefix(self.code[from]) {
@@ -720,14 +767,24 @@ fn padding(i: &Instruction) -> bool {
 
 /// Where the bytes of a `syscall` are in `code`.
 pub fn syscall_bytes(code: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::MAX / 0xFF;
+    let word = |at: usize| Some(u64::from_le_bytes(*code[at..].first_chunk()?));
+    // The top bit of each byte that is zero, and maybe of some after it.
+    let zeros = |v: u64| v.wrapping_sub(ONES) & !v & (ONES << 7);
     let mut at = 0;
-    loop {
-        at += code[at..].iter().position(|&b| b == 0x0F)?;
-        if code.get(at + 1) == Some(&0x05) {
-            return Some(at);
+    // Eight places at a time.
+    while at < code.len()
+        && let (Some(first), Some(second)) = (word(at), word(at + 1))
+    {
+        if zeros(first ^ (ONES * 0x0F)) & zeros(second ^ (ONES * 0x05)) != 0
+            && let Some(k) = code[at..at + 9].windows(2).position(|w| w == [0x0F, 0x05])
+        {
+            return Some(at + k);
         }
-        at += 1;
+        at += 8;
     }
+    let left = code[at..].windows(2).position(|w| w == [0x0F, 0x05])?;
+    Some(at + left)
 }
 
 fn prefix(byte: u8) -> bool {
@@ -735,4 +792,38 @@ fn prefix(byte: u8) -> bool {
         byte,
         0x26 | 0x2E | 0x36 | 0x3E | 0x64..=0x67 | 0xF0 | 0xF2 | 0xF3
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bytes_of_a_syscall_are_found_at_every_place() {
+        for len in 0..40 {
+            // Halves of one, and a byte that borrows from the next in the search.
+            let filler: Vec<u8> = (0..len).map(|k| [0x0F, 0x0E, 0x05][k % 3]).collect();
+            assert_eq!(syscall_bytes(&filler), None);
+            for at in 0..len.saturating_sub(1) {
+                let mut code = filler.clone();
+                code[at..at + 2].copy_from_slice(&[0x0F, 0x05]);
+                assert_eq!(syscall_bytes(&code), Some(at), "{len} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn runs_of_bits_across_words() {
+        let mut bits = Bits::new(200);
+        bits.set_run(60, 10);
+        assert_eq!(bits.first(0, 200, true), Some(60));
+        assert_eq!(bits.first(60, 200, false), Some(70));
+        assert_eq!(bits.first(0, 60, true), None);
+        assert_eq!(bits.last(0, 200), Some(69));
+        assert_eq!(bits.last(0, 64), Some(63));
+        assert_eq!(bits.last(70, 200), None);
+        bits.clear_run(61, 8);
+        assert_eq!(bits.first(61, 200, true), Some(69));
+        assert_eq!(bits.last(0, 69), Some(60));
+    }
 }
