@@ -8,6 +8,7 @@ pub(crate) mod disk;
 mod dns;
 pub mod etc;
 pub mod fifo;
+mod follow;
 mod hostwatch;
 pub mod inotify;
 pub mod locks;
@@ -143,6 +144,8 @@ pub enum Fd {
         entries: Vec<(String, u8)>,
         pos: usize,
         name: String,
+        /// The directory itself, which `name` follows through renames.
+        anchor: follow::Anchor,
     },
     /// RAM file (prefix configured in ELFO_TMPFS). `pos` and `mark` are shared
     /// between duplicates, as in the Linux open file description.
@@ -176,6 +179,7 @@ pub enum Fd {
         flags: u64,
         /// The credentials of the open (`cred::stamp`).
         cred: u64,
+        anchor: follow::Anchor,
     },
 }
 
@@ -192,6 +196,8 @@ struct Table {
     /// Per sized `tmpfs`: bytes in use when last added up, and `ram::growth` at that moment.
     usage: BTreeMap<String, (u64, u64)>,
     cwd: String,
+    /// The directory itself, which `cwd` follows through renames.
+    cwd_anchor: follow::Anchor,
     /// Root of the `chroot`, as a guest path without the trailing slash ("" = no chroot). The
     /// paths circulating inside are always the full ones; only the guest sees them without it.
     jail: String,
@@ -218,6 +224,7 @@ fn new_table(root: PathBuf, tmpfs: &[String]) -> Table {
         ram,
         usage: BTreeMap::new(),
         cwd: "/".to_string(),
+        cwd_anchor: follow::Anchor::default(),
         jail: String::new(),
         umask: 0o022,
         cloexec: BTreeSet::new(),
@@ -651,6 +658,17 @@ fn ram_list(t: &Table, key: &str) -> Vec<(String, u8)> {
 
 fn points() -> Vec<(String, u8)> {
     vec![(".".to_string(), DT_DIR), ("..".to_string(), DT_DIR)]
+}
+
+/// The number of the current directory, for a reader of another process to follow it.
+pub fn cwd_number() -> u64 {
+    let g = TABLE.lock().expect("files mutex poisoned");
+    g.as_ref().map_or(0, |t| t.cwd_anchor.ino())
+}
+
+/// The name now of the current directory another process published as `name`.
+pub fn published_cwd(name: &str, number: u64) -> String {
+    with(|t| follow::Anchor::published(number).current(t, name))
 }
 
 /// The current directory and the root of this process, outside any `chroot`.
@@ -1325,6 +1343,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             entries,
             pos: 0,
             name: guest.to_string(),
+            anchor: follow::Anchor::default(),
         }
     } else if guest == "/dev/input" && crate::input::enabled() {
         if flags & O_ACCMODE != 0 {
@@ -1337,6 +1356,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             entries,
             pos: 0,
             name: guest.to_string(),
+            anchor: follow::Anchor::default(),
         }
     } else if guest == "/dev/snd" && crate::audio::alsa::enabled() {
         if flags & O_ACCMODE != 0 {
@@ -1350,6 +1370,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             entries,
             pos: 0,
             name: guest.to_string(),
+            anchor: follow::Anchor::default(),
         }
     } else if let Some(n) = crate::audio::alsa::node(guest) {
         return Some(crate::audio::alsa::open(n, flags));
@@ -1385,6 +1406,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             entries,
             pos: 0,
             name: guest.to_string(),
+            anchor: follow::Anchor::default(),
         }
     } else {
         let name = guest.strip_prefix("/dev/")?;
@@ -1498,7 +1520,13 @@ fn without_access(fd: u64, flags: u64) {
         Fd::Mem { name, .. } if is_proc(name) => {
             let name = std::mem::take(name);
             let cred = crate::cred::stamp();
-            *entry = Fd::Path { name, flags, cred };
+            let anchor = follow::Anchor::default();
+            *entry = Fd::Path {
+                name,
+                flags,
+                cred,
+                anchor,
+            };
         }
         _ => {}
     });
@@ -1602,14 +1630,17 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
                 if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
                     return -EISDIR;
                 }
+                let name = name_guest(guest);
+                let anchor = follow::Anchor::of(t, &name);
                 match list_dir(t, guest, &path) {
                     Ok(entries) => install(
                         &mut t.fds,
                         Fd::Dir {
-                            mark: locks::Mark::name(&name_guest(guest)),
+                            mark: locks::Mark::name(&name),
                             entries,
                             pos: 0,
-                            name: name_guest(guest),
+                            name,
+                            anchor,
                         },
                     ),
                     Err(e) => io_errno(&e),
@@ -1661,7 +1692,16 @@ fn open_path_only(guest: &str, flags: u64) -> Option<i64> {
             let flags = flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW);
             let cred = crate::cred::stamp();
             Some(with(|t| {
-                install(&mut t.fds, Fd::Path { name, flags, cred })
+                let anchor = follow::Anchor::of(t, &name);
+                install(
+                    &mut t.fds,
+                    Fd::Path {
+                        name,
+                        flags,
+                        cred,
+                        anchor,
+                    },
+                )
             }))
         }
     }
@@ -1669,9 +1709,12 @@ fn open_path_only(guest: &str, flags: u64) -> Option<i64> {
 
 /// Guest path behind an O_PATH descriptor of kind `Fd::Path`.
 pub fn path_only(fd: u64) -> Option<String> {
-    with(|t| match t.fds.get(fd as usize) {
-        Some(Some(Fd::Path { name, .. })) => Some(name.clone()),
-        _ => None,
+    with(|t| {
+        follow::settle_fd(t, fd);
+        match t.fds.get(fd as usize) {
+            Some(Some(Fd::Path { name, .. })) => Some(name.clone()),
+            _ => None,
+        }
     })
 }
 
@@ -1792,6 +1835,7 @@ fn open_ram(
                         return -EISDIR;
                     }
                     let entries = ram_list(t, key);
+                    let anchor = follow::Anchor::of(t, key);
                     return install(
                         &mut t.fds,
                         Fd::Dir {
@@ -1799,6 +1843,7 @@ fn open_ram(
                             entries,
                             pos: 0,
                             name: key.to_string(),
+                            anchor,
                         },
                     );
                 }
@@ -1942,7 +1987,10 @@ fn announce_sockets(fds: &[Option<Fd>]) {
 
 /// getdents64: writes linux_dirent64 records starting at the descriptor's position.
 pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
+    with(|t| follow::settle_fd(t, fd));
     with_fd(fd, |entry| match entry {
+        // As Linux answers for a directory that was removed.
+        Fd::Dir { anchor, .. } if anchor.gone() => -ENOENT,
         Fd::Dir { entries, pos, .. } => {
             let mut off = 0usize;
             while *pos < entries.len() {
@@ -3159,12 +3207,18 @@ fn name_of(e: &Fd) -> String {
 
 /// Guest name of descriptor `n`; None if it is not open.
 pub fn fd_guest_name(n: u64) -> Option<String> {
-    with(|t| match t.fds.get(n as usize) {
-        Some(Some(e)) if n <= 2 && crate::tty::on() && !matches!(e, Fd::Pty(_)) => {
-            Some("/dev/pts/0".into())
+    with(|t| {
+        follow::settle_fd(t, n);
+        match t.fds.get(n as usize) {
+            Some(Some(e)) if n <= 2 && crate::tty::on() && !matches!(e, Fd::Pty(_)) => {
+                Some("/dev/pts/0".into())
+            }
+            Some(Some(Fd::Dir { name, anchor, .. })) if anchor.gone() => {
+                Some(format!("{} (deleted)", t.root_outside(name)))
+            }
+            Some(Some(e)) => Some(t.root_outside(&name_of(e))),
+            _ => None,
         }
-        Some(Some(e)) => Some(t.root_outside(&name_of(e))),
-        _ => None,
     })
 }
 
@@ -3370,6 +3424,7 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
                         entries,
                         pos: 0,
                         name,
+                        anchor: follow::Anchor::default(),
                     },
                 )
             })
@@ -3377,7 +3432,11 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
         Some(procfs::Entry::Link(target)) if !is_proc(&target) => open(&target, flags),
         // Reopening an O_PATH descriptor opens what it names; a link cannot be opened.
         Some(procfs::Entry::Fd(n)) if flags & O_PATH == 0 && is_path(n) => {
-            let name = with_fd(n, |e| name_of(e)).unwrap_or_default();
+            let name = with(|t| {
+                follow::settle_fd(t, n);
+                t.fds.get(n as usize).and_then(Option::as_ref).map(name_of)
+            })
+            .unwrap_or_default();
             match ops::stat_guest(&name) {
                 Ok(s) if s.mode & S_IFMT == S_IFLNK => -ELOOP,
                 Ok(_) => open_mode(&name, flags, 0),
@@ -3411,6 +3470,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         Path(String),
         Error(i64),
     }
+    with(|t| follow::settle_fd(t, fd));
     let location = with_fd(fd, |entry| match entry {
         // A file open only for writing may not allow the query through its own handle.
         Fd::File { f, name, .. } => match cache_drain(name) {
@@ -3427,6 +3487,17 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             data.len() as u64,
             ident(Path::new(name)),
         )),
+        // Removed: no name leads to it, and it has no link left.
+        Fd::Dir { anchor, .. } if anchor.gone() => Where::Ready(match anchor.node() {
+            Some(n) => Stat {
+                nlink: 0,
+                ..n.meta.stat(4096)
+            },
+            None => Stat {
+                nlink: 0,
+                ..Stat::simple(S_IFDIR | 0o755, 4096, anchor.ino())
+            },
+        }),
         Fd::Dir { name, .. } | Fd::Dev { name, .. } | Fd::Path { name, .. } => {
             Where::Path(name.clone())
         }
@@ -3988,10 +4059,16 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             without_wait: Arc::clone(without_wait),
             ino: *ino,
         },
-        Fd::Path { name, flags, cred } => Fd::Path {
+        Fd::Path {
+            name,
+            flags,
+            cred,
+            anchor,
+        } => Fd::Path {
             name: name.clone(),
             flags: *flags,
             cred: *cred,
+            anchor: anchor.clone(),
         },
         Fd::Stdin => Fd::Stdin,
         Fd::Stdout => Fd::Stdout,
@@ -4019,11 +4096,13 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             entries,
             pos,
             name,
+            anchor,
         } => Fd::Dir {
             mark: mark.duplicate(None),
             entries: entries.clone(),
             pos: *pos,
             name: name.clone(),
+            anchor: anchor.clone(),
         },
         Fd::Mem { data, pos, name } => Fd::Mem {
             data: data.clone(),

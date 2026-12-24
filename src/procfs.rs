@@ -80,6 +80,7 @@ pub fn set_process(
 /// root, the length of the command line, the command line and the environment.
 pub fn publish() {
     let (cwd, root) = files::cwd_and_root();
+    let number = files::cwd_number();
     let data = {
         let g = lock();
         let Some(p) = g.as_ref() else { return };
@@ -94,8 +95,12 @@ pub fn publish() {
         };
         let (cmdline, environ) = (strings(&p.argv), strings(&p.envp));
         let length = cmdline.len();
-        let mut data =
-            format!("{}\0{i}\0{}\0{cwd}\0{root}\0{length}\0", comm(p), p.path).into_bytes();
+        let mut data = format!(
+            "{}\0{i}\0{}\0{cwd}\0{number}\0{root}\0{length}\0",
+            comm(p),
+            p.path
+        )
+        .into_bytes();
         data.extend(cmdline);
         data.extend(environ);
         data
@@ -113,6 +118,8 @@ struct Other {
     path: String,
     /// Current directory and root, as this container names them outside any `chroot`.
     cwd: String,
+    /// The current directory itself (see `files::follow`).
+    cwd_number: u64,
     root: String,
     cmdline: Vec<u8>,
     environ: Vec<u8>,
@@ -128,11 +135,12 @@ fn other(pid: &str) -> Option<Other> {
         return None;
     }
     let (data, stopped) = crate::tree::record(real)?;
-    let mut parts = data.splitn(7, |&b| b == 0);
+    let mut parts = data.splitn(8, |&b| b == 0);
     let mut text = || Some(String::from_utf8_lossy(parts.next()?).into_owned());
     let (comm, ids, path) = (text()?, text()?, text()?);
-    let (cwd, root, length) = (text()?, text()?, text()?);
+    let (cwd, number, root, length) = (text()?, text()?, text()?, text()?);
     let rest = parts.next().unwrap_or_default();
+    let cwd_number = number.parse().unwrap_or(0);
     let (cmdline, environ) = rest.split_at(length.parse().unwrap_or(0).min(rest.len()));
     Some(Other {
         pid,
@@ -141,6 +149,7 @@ fn other(pid: &str) -> Option<Other> {
         ids: ids.split(' ').map(String::from).collect(),
         path,
         cwd,
+        cwd_number,
         root,
         cmdline: cmdline.to_vec(),
         environ: environ.to_vec(),
@@ -430,7 +439,10 @@ pub fn link(guest: &str) -> Option<String> {
         ["mounts"] => Some("self/mounts".into()),
         ["self", "fd", n] => files::fd_guest_name(n.parse().ok()?),
         [pid, "fd", n] if *pid != "self" => socket_link(other(pid)?.real, n),
-        [pid, "cwd"] => Some(files::seen_as(&other(pid)?.cwd)),
+        [pid, "cwd"] => {
+            let o = other(pid)?;
+            Some(files::seen_as(&files::published_cwd(&o.cwd, o.cwd_number)))
+        }
         [pid, "root"] => Some(files::seen_as(&other(pid)?.root)),
         _ => None,
     }

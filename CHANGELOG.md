@@ -50,6 +50,10 @@ All notable changes to this project are written here. The format follows
   "Permission denied" when the machine is busy, or when the two containers share a volume.
 - `mknod`, `mkfifo`, `bind` of a UNIX socket and `symlink` by a user other than root give the new
   name to that user instead of root, and `mknod` keeps the mode of a regular file.
+- A descriptor of a folder (`openat`, `fchdir`, `fchmod`, `fstat`, `getdents`, `/proc/self/fd`),
+  the current directory, and an `O_PATH` descriptor of a symbolic link or FIFO stay with it when
+  it or a folder above it is renamed, on every kind of mount. A removed folder takes nothing from
+  what gets its name next.
 - `fchmod`, `fchown`, `linkat` and changes through `/proc/self/fd` reach the file of the descriptor
   after it was renamed or another file took its name, not whatever the old name holds now.
 - `select` reports an `O_PATH` descriptor as ready in every set it is in, as Linux does.

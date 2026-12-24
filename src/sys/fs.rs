@@ -432,6 +432,9 @@ pub fn fchdir(fd: u64) -> i64 {
 
 pub fn getcwd(buf: u64, size: u64) -> i64 {
     let mut cwd = ops::cwd().into_bytes();
+    if ops::cwd_removed() {
+        return -crate::sys::errno::ENOENT;
+    }
     cwd.push(0);
     if (size as usize) < cwd.len() {
         return -ERANGE;

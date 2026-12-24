@@ -160,6 +160,14 @@ fn a_descriptor_follows_its_file_and_not_the_name() {
     in_every_mount("fdfollow", "fdfollow ok\n");
 }
 
+/// A descriptor of a directory and the current directory stay with it when it, or a directory
+/// above it, is renamed, by this process or by another; a removed one takes nothing from what
+/// gets its name.
+#[test]
+fn a_descriptor_of_a_directory_follows_it_and_not_the_name() {
+    in_every_mount("dirfollow", "dirfollow ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));

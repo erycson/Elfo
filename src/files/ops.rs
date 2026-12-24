@@ -1,6 +1,7 @@
 //! Per-path operations: resolution (current directory, ".." and symbolic links), `stat`,
 //! creation, removal, renaming, attributes and locks.
 
+use super::follow;
 use super::inotify;
 use super::meta::{Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Time};
 use super::{
@@ -137,10 +138,15 @@ fn walk(
 /// The name of what `link`, one of /proc, holds.
 fn held(t: &Table, link: procfs::Held) -> Option<String> {
     match link {
-        procfs::Held::Cwd => Some(t.cwd.clone()),
+        procfs::Held::Cwd => Some(t.cwd_anchor.current(t, &t.cwd)),
         procfs::Held::Root if t.jail.is_empty() => Some("/".to_string()),
         procfs::Held::Root => Some(t.jail.clone()),
-        procfs::Held::Fd(n) => t.fds.get(n as usize)?.as_ref().map(super::name_of),
+        procfs::Held::Fd(n) => match t.fds.get(n as usize)?.as_ref()? {
+            Fd::Dir { name, anchor, .. } | Fd::Path { name, anchor, .. } => {
+                Some(anchor.current(t, name))
+            }
+            e => Some(super::name_of(e)),
+        },
         procfs::Held::Name(name) => Some(name),
     }
     .filter(|name| name.starts_with('/') && !is_proc(name))
@@ -149,9 +155,14 @@ fn held(t: &Table, link: procfs::Held) -> Option<String> {
 /// Base of a relative path: the current directory or that of descriptor `dirfd`.
 fn base_of(t: &Table, dirfd: u64, path: &str) -> Result<String, i64> {
     if path.starts_with('/') || dirfd as u32 == AT_FDCWD as u32 {
+        // Nothing is found in a directory that was removed.
+        if !path.starts_with('/') && t.cwd_anchor.gone() {
+            return Err(-ENOENT);
+        }
         return Ok(t.cwd.clone());
     }
     match t.fds.get(dirfd as usize) {
+        Some(Some(Fd::Dir { anchor, .. })) if anchor.gone() => Err(-ENOENT),
         Some(Some(Fd::Dir { name, .. })) => Ok(name.clone()),
         Some(Some(_)) => Err(-ENOTDIR),
         _ => Err(-EBADF),
@@ -166,6 +177,13 @@ pub fn absolute(dirfd: u64, path: &str, follow: bool) -> Result<String, i64> {
 fn resolved(dirfd: u64, path: &str, follow: bool, everything: bool) -> Result<String, i64> {
     let mut directories = Vec::new();
     let name = with(|t| {
+        if !path.starts_with('/') {
+            if dirfd as u32 == AT_FDCWD as u32 {
+                follow::settle_cwd(t);
+            } else {
+                follow::settle_fd(t, dirfd);
+            }
+        }
         let base = base_of(t, dirfd, path)?;
         walk(t, &base, path, follow, everything, &mut directories)
     })?;
@@ -439,7 +457,12 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
         dirfd,
         path,
         false,
-        |g| inotify::deleted(g, dir),
+        |g| {
+            if dir {
+                follow::moved();
+            }
+            inotify::deleted(g, dir);
+        },
         |g| {
             slash_asks_directory(path, g)?;
             not_virtual(g)?;
@@ -568,6 +591,7 @@ pub fn rename(
         _ => Err(-EXDEV),
     });
     if r.is_ok() && origin != destination {
+        follow::moved();
         inotify::renamed(&origin, &destination, dir);
     }
     r
@@ -664,8 +688,10 @@ pub fn link_descriptor(fd: u64, to_fd: u64, to: &str) -> Result<(), i64> {
     super::overlay::ensure(fd)?;
     let (origin, held) = with(|t| {
         if fd as u32 == AT_FDCWD as u32 {
+            follow::settle_cwd(t);
             return Ok((t.cwd.clone(), None));
         }
+        follow::settle_fd(t, fd);
         let e = t.fds.get(fd as usize).and_then(Option::as_ref);
         let e = e.ok_or(-EBADF)?;
         // As Linux since 6.10: without CAP_DAC_READ_SEARCH (which root in a container lacks),
@@ -1001,28 +1027,36 @@ fn change_fd(fd: u64, change: Change) -> Result<(), i64> {
         refuse_link_mode(&name, change)?;
         return change_guest(&name, change);
     }
-    let name = with(|t| match t.fds.get(fd as usize) {
-        Some(Some(Fd::Ram { node, name, .. })) => {
-            // The file itself answers: its name may be gone or be another's by now.
-            if !crate::cred::root() {
-                let new_owner = match change {
-                    Change::Owner(u, g) => Some((u, g)),
-                    _ => None,
-                };
-                crate::cred::change_held(&node.meta.stat(0), new_owner)?;
+    let name = with(|t| {
+        follow::settle_fd(t, fd);
+        match t.fds.get(fd as usize) {
+            // Removed: only what the temp FS still holds of it can change.
+            Some(Some(Fd::Dir { anchor, .. })) if anchor.gone() => match anchor.node() {
+                Some(node) => change_node(node, change).map(|()| None),
+                None => Ok(None),
+            },
+            Some(Some(Fd::Ram { node, name, .. })) => {
+                // The file itself answers: its name may be gone or be another's by now.
+                if !crate::cred::root() {
+                    let new_owner = match change {
+                        Change::Owner(u, g) => Some((u, g)),
+                        _ => None,
+                    };
+                    crate::cred::change_held(&node.meta.stat(0), new_owner)?;
+                }
+                change_node(node, change)?;
+                inotify::event(inotify::IN_ATTRIB, name, false);
+                Ok(None)
             }
-            change_node(node, change)?;
-            inotify::event(inotify::IN_ATTRIB, name, false);
-            Ok(None)
+            Some(Some(Fd::File { f, name, .. })) if lost_name(&t.root, name, f) => {
+                change_handle(&t.root, name, f, change)?;
+                inotify::event(inotify::IN_ATTRIB, name, false);
+                Ok(None)
+            }
+            Some(Some(Fd::File { name, .. } | Fd::Dir { name, .. })) => Ok(Some(name.clone())),
+            Some(Some(_)) => Ok(None),
+            _ => Err(-EBADF),
         }
-        Some(Some(Fd::File { f, name, .. })) if lost_name(&t.root, name, f) => {
-            change_handle(&t.root, name, f, change)?;
-            inotify::event(inotify::IN_ATTRIB, name, false);
-            Ok(None)
-        }
-        Some(Some(Fd::File { name, .. } | Fd::Dir { name, .. })) => Ok(Some(name.clone())),
-        Some(Some(_)) => Ok(None),
-        _ => Err(-EBADF),
     })?;
     name.map_or(Ok(()), |g| change_guest(&g, change))
 }
@@ -1069,19 +1103,25 @@ pub fn chdir(path: &str) -> Result<(), i64> {
             Err(-ENOTDIR)
         }
     })?;
-    with(|t| t.cwd = destination);
+    with(|t| {
+        t.cwd_anchor = follow::Anchor::of(t, &destination);
+        t.cwd = destination;
+    });
     procfs::publish();
     Ok(())
 }
 
 pub fn fchdir(fd: u64) -> Result<(), i64> {
-    let done = with(|t| match t.fds.get(fd as usize) {
-        Some(Some(Fd::Dir { name, .. })) => {
-            t.cwd = name.clone();
-            Ok(())
+    let done = with(|t| {
+        follow::settle_fd(t, fd);
+        match t.fds.get(fd as usize) {
+            Some(Some(Fd::Dir { name, anchor, .. })) => {
+                (t.cwd, t.cwd_anchor) = (name.clone(), anchor.clone());
+                Ok(())
+            }
+            Some(Some(_)) => Err(-ENOTDIR),
+            _ => Err(-EBADF),
         }
-        Some(Some(_)) => Err(-ENOTDIR),
-        _ => Err(-EBADF),
     });
     if done.is_ok() {
         procfs::publish();
@@ -1090,7 +1130,15 @@ pub fn fchdir(fd: u64) -> Result<(), i64> {
 }
 
 pub fn cwd() -> String {
-    with(|t| t.root_outside(&t.cwd))
+    with(|t| {
+        follow::settle_cwd(t);
+        t.root_outside(&t.cwd)
+    })
+}
+
+/// Whether the current directory was removed, as of the last [`cwd`].
+pub fn cwd_removed() -> bool {
+    with(|t| t.cwd_anchor.gone())
 }
 
 /// chroot(path): the guest's root becomes the directory `path`.

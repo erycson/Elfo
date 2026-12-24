@@ -3,6 +3,7 @@
 //! stream point (or the datagram) it belongs to. The handles are delivered to every process
 //! in the tree at send time: the sender may close and exit, and whoever receives closes the leftovers.
 
+use super::follow::Anchor;
 use super::pipe::PipeFile;
 use super::socket::Socket;
 use super::wait;
@@ -555,8 +556,10 @@ fn write(
             entries,
             pos,
             name,
+            anchor,
         } => {
             s.n(DIR);
+            s.n(anchor.ino());
             s.n(mark.hand());
             s.s(name.as_bytes());
             s.n(*pos as u64);
@@ -605,8 +608,14 @@ fn write(
             s.n(*pos as u64);
             s.s(name.as_bytes());
         }
-        Fd::Path { name, flags, cred } => {
+        Fd::Path {
+            name,
+            flags,
+            cred,
+            anchor,
+        } => {
             s.n(PATH);
+            s.n(anchor.ino());
             s.s(name.as_bytes());
             s.n(*flags);
             s.n(*cred);
@@ -709,6 +718,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             }
         }
         DIR => {
+            let anchor = Anchor::published(e.n());
             let holders = e.n();
             let name = e.text();
             let pos = e.n() as usize;
@@ -722,6 +732,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
                 entries,
                 pos,
                 name,
+                anchor,
             }
         }
         RAM => {
@@ -755,6 +766,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             name: e.text(),
         },
         PATH => Fd::Path {
+            anchor: Anchor::published(e.n()),
             name: e.text(),
             flags: e.n(),
             cred: e.n(),
