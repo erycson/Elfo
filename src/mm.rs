@@ -1310,6 +1310,13 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         }
     }
 
+    // What malloc asks for all the time: no file, no code, all of it usable.
+    let plain = map.is_none()
+        && copy.is_none()
+        && !rwx(prot)
+        && prot & PROT_WRITE != 0
+        && win_anon(prot) == PAGE_READWRITE;
+    let mut ready = false;
     // Mapping served by section views: no commit or copy afterwards.
     let por_view = map.is_some();
     let target = state(|st| -> Result<u64, i64> {
@@ -1350,6 +1357,11 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
                 register(st, target, len, prot, "[file]", Obj::File(m));
                 update(st, target, target + len)?;
             }
+            None if plain && section::allocate_committed(target, len) => {
+                occupy(st, target, target + len);
+                register(st, target, len, prot, "[anon]", Obj::Anon(None));
+                ready = true;
+            }
             None => allocate_anon(st, target, len)?,
         }
         Ok(target)
@@ -1358,6 +1370,9 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         Ok(a) => a,
         Err(e) => return e,
     };
+    if ready {
+        return target as i64;
+    }
     if por_view {
         if code && let Err(e) = patch_views(target, target + len) {
             return e;
@@ -2690,6 +2705,45 @@ pub(crate) mod tests {
         assert_eq!(munmap(other, GRAN), 0);
         reserve_fixed(at, 2 * GRAN).expect("the address is free again");
         assert_eq!(munmap(at, 2 * GRAN), 0);
+    }
+
+    /// What malloc maps and unmaps all the time takes one call to Windows each way: the memory
+    /// must still come zeroed, fault once gone and be cut, reprotected and replaced at any page.
+    #[test]
+    fn small_writable_mappings_come_and_go() {
+        let _root = Root::new("mms");
+        let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+        let committed = |a: u64| {
+            let mut state = 0;
+            section::regions(a, PAGE, |_, _, i| {
+                state = i.State;
+                Ok(())
+            })
+            .expect("query");
+            state == MEM_COMMIT
+        };
+        let a = map(0, 4 * PAGE, RW, anon, 0, 0);
+        for i in 0..4 {
+            assert_eq!(byte(a + i * PAGE), 0);
+            put(a + i * PAGE, 1 + i as u8);
+        }
+        // A hole in the middle: the sides keep what they had.
+        assert_eq!(munmap(a + PAGE, 2 * PAGE), 0);
+        assert!(!committed(a + PAGE) && !committed(a + 2 * PAGE));
+        assert_eq!((byte(a), byte(a + 3 * PAGE)), (1, 4));
+        // The hole filled by two mappings, then a fixed one across all the seams.
+        let fixed = anon | MAP_FIXED;
+        assert_eq!(map(a + PAGE, PAGE, RW, fixed, 0, 0), a + PAGE);
+        assert_eq!(map(a + 2 * PAGE, PAGE, RW, fixed, 0, 0), a + 2 * PAGE);
+        assert_eq!((byte(a + PAGE), byte(a + 2 * PAGE)), (0, 0));
+        put(a + PAGE, 7);
+        assert_eq!(map(a, 2 * PAGE, RW, fixed, 0, 0), a);
+        assert_eq!((byte(a), byte(a + PAGE), byte(a + 3 * PAGE)), (0, 0, 4));
+        assert_eq!(mprotect(a, 4 * PAGE, PROT_READ), 0);
+        assert_eq!(byte(a + 3 * PAGE), 4);
+        // One unmap over several mappings.
+        assert_eq!(munmap(a, 4 * PAGE), 0);
+        assert!((0..4).all(|i| !committed(a + i * PAGE)));
     }
 
     #[test]

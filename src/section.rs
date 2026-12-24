@@ -615,6 +615,8 @@ fn allocation(addr: u64) -> Result<(u64, u64, bool), i64> {
         })
     };
     let (base, mut end, watched) = query(addr).ok_or(-ENOMEM)?;
+    // Without `--memory`, what `allocate_committed` made looks the same and can be split.
+    let watched = watched && WATCHING.load(SeqCst);
     while let Some((b, f, _)) = query(end) {
         if b != base {
             break;
@@ -799,10 +801,61 @@ pub fn allocate_private(addr: u64, len: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// [`allocate_private`] with the pages committed for reading and writing, in a single call to
+/// Windows, for what most programs ask: a range inside one placeholder. False, with nothing
+/// allocated, when it is not that, or Windows refuses.
+pub fn allocate_committed(addr: u64, len: u64) -> bool {
+    let watch = crate::charge::on();
+    if watch {
+        WATCHING.store(true, SeqCst);
+    }
+    let end = addr + len;
+    // SAFETY: the structure is only integers and pointers; zeroed is valid as an output.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: correct pointer and size of the output structure.
+    let n = unsafe {
+        VirtualQuery(
+            addr as *const c_void,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    // The kernel looks at no more than this region: what follows it can take long to query.
+    let (base, top) = (
+        info.AllocationBase as u64,
+        info.BaseAddress as u64 + info.RegionSize as u64,
+    );
+    if n == 0
+        || info.State != MEM_RESERVE
+        || info.Type != MEM_PRIVATE
+        || info.AllocationProtect != PAGE_NOACCESS
+        || top < end
+    {
+        return false;
+    }
+    if (base < addr || top > end)
+        && adjust_placeholder(addr, len, MEM_PRESERVE_PLACEHOLDER).is_err()
+    {
+        return false;
+    }
+    let extra = MEM_COMMIT | if watch { MEM_WRITE_WATCH } else { 0 };
+    replace(addr, len, extra, PAGE_READWRITE).is_ok()
+}
+
 /// Replaces the placeholder [addr, addr+len) with a private reservation, without commit. While
 /// memory plus swap is bounded, Windows also notes which pages are written (`watch`): a trimmed
 /// page of zeros looks never touched, but stays in that note, which the OOM killer reads.
 fn reserve(addr: u64, len: u64, watch: bool) -> Result<(), i64> {
+    if watch {
+        replace(addr, len, MEM_WRITE_WATCH, WATCHED)
+    } else {
+        replace(addr, len, 0, PAGE_NOACCESS)
+    }
+}
+
+/// Replaces the placeholder [addr, addr+len) with a private reservation made with `extra`
+/// allocation flags and `protect`.
+fn replace(addr: u64, len: u64, extra: u32, protect: u32) -> Result<(), i64> {
     let mut base = addr as *mut c_void;
     let mut size = len as usize;
     // `cpuset_mems` on a machine with several memory nodes: the pages come from these.
@@ -817,18 +870,13 @@ fn reserve(addr: u64, len: u64, watch: bool) -> Result<(), i64> {
     let (parameters, count) = preferred
         .as_mut()
         .map_or((null_mut(), 0), |p| (std::ptr::from_mut(p), 1));
-    let (watch, protect) = if watch {
-        (MEM_WRITE_WATCH, WATCHED)
-    } else {
-        (0, PAGE_NOACCESS)
-    };
     // SAFETY: `addr` is a placeholder of exactly `len` bytes; `parameters` holds `count`.
     let st = unsafe {
         NtAllocateVirtualMemoryEx(
             CURRENT_PROCESS,
             &mut base,
             &mut size,
-            MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | watch,
+            MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | extra,
             protect,
             parameters.cast(),
             count,
@@ -842,6 +890,11 @@ fn reserve(addr: u64, len: u64, watch: bool) -> Result<(), i64> {
 /// the piece only loses its pages, and the reservation (start, end) is returned, for the caller to
 /// `release` once all of it is free.
 pub fn return_private(addr: u64, len: u64) -> Result<Vec<(u64, u64)>, i64> {
+    // One reservation, or a piece of an unwatched one: Windows refuses anything else untouched.
+    // Asking it first what is there takes longer than this, next to a large free range.
+    if release(addr, len).is_ok() {
+        return Ok(Vec::new());
+    }
     let end = addr + len;
     let mut a = addr;
     let mut held = Vec::new();

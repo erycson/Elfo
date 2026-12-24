@@ -29,6 +29,8 @@ All notable changes to this project are written here. The format follows
 - A process that waits for a semaphore, mutex or condition shared between processes, or for a
   `fcntl` or `flock` lock, is woken by the one that releases it instead of looking every
   millisecond: 0.03 ms instead of 0.5 ms for a semaphore, 0.07 ms instead of 1.5 ms for a lock.
+- Mapping and unmapping anonymous memory makes fewer calls to Windows, so compiling the Python
+  library to bytecode takes 7% less time.
 
 ### Fixed
 
