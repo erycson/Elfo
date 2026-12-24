@@ -46,6 +46,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `run --rm` (and `rm`) no longer returns with the container's record left behind, which kept its
+  name in use, when something else had a file of the record open for a moment (another `elfo`
+  command, the antivirus).
 - Files in RAM that a killed process held are released when its parent had already ended: nothing
   watched such a process, and a deleted file it had open or mapped stayed until another process of
   the container ended.

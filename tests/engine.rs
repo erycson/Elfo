@@ -2019,3 +2019,40 @@ fn a_restart_policy_has_the_events_of_each_run() {
     assert_eq!((o.status.code(), text(&o).as_str()), (Some(3), "run\n"));
     over("seen");
 }
+
+/// Somebody else who has a file of the record open for a moment (another `elfo`, the antivirus)
+/// does not leave the name taken: `--rm` returns once the record is gone.
+#[test]
+fn a_removed_record_is_gone_when_run_returns() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (home, ctx) = (folder("home-eng-rm"), folder("ctx-eng-rm"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let record = home.join("containers").join("held");
+    let spec = record.join("spec");
+    let holder = std::thread::spawn(move || {
+        for _ in 0..3000 {
+            // Read and write shared, but not delete.
+            if record.join("log").is_file()
+                && let Ok(f) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(3)
+                    .open(&spec)
+            {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                drop(f);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    });
+    let run = ["run", "--rm", "--name", "held", "bb", "sleep", "1"];
+    let o = elfo(&home, &run);
+    assert!(o.status.success(), "{}", describe(&o));
+    assert!(holder.join().expect("holder"), "the record was never seen");
+    assert!(!home.join("containers").join("held").exists());
+    let again = elfo(&home, &["run", "--rm", "--name", "held", "bb", "true"]);
+    assert!(again.status.success(), "{}", describe(&again));
+}

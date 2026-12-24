@@ -621,8 +621,25 @@ pub fn remove_keeping_volumes(name: &str) {
     if exists(name) {
         crate::resources::container_event(name, "destroy");
     }
-    let _ = fs::remove_dir_all(dir(name));
+    remove_folder(&dir(name));
     let _ = fs::remove_file(alias(name));
+}
+
+/// Removes the folder of a record. Windows refuses while somebody else (another `elfo` reading it,
+/// the antivirus) has a file of it open, and the record left behind would keep the name taken: as
+/// Docker, the caller does not go on before it is gone.
+fn remove_folder(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while let Err(e) = fs::remove_dir_all(path) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            eprintln!("[loader] could not remove {}: {e}", path.display());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// The record named `s`, by name, by id (or a prefix of it) or by the pid of a running container.
