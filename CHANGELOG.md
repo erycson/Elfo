@@ -46,6 +46,10 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `select` reports an `O_PATH` descriptor as ready in every set it is in, as Linux does.
+- `linkat` with `AT_EMPTY_PATH` follows Linux 6.10 and later: without `CAP_DAC_READ_SEARCH` it works
+  for the credentials that opened the descriptor, and answers "No such file or directory" after a
+  `fork`, an `execve` or a change of user.
 - `F_GETFL` on an `O_PATH` descriptor reports `O_DIRECTORY` and `O_NOFOLLOW` when the open gave
   them.
 - A hard link to a symbolic link (`ln -P`, `cp -al`) works in a `tmpfs` and the other RAM-backed

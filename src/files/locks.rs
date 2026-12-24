@@ -419,6 +419,8 @@ struct Description {
     /// Opened with O_PATH, which names the file without giving access to it: the flags that open
     /// kept, or 0.
     path: AtomicU64,
+    /// The credentials of the open, as `cred::stamp` gives them.
+    cred: AtomicU64,
 }
 
 fn holders<'a>(at: u64) -> &'a mut Vector {
@@ -491,6 +493,7 @@ impl Mark {
                 remote: AtomicU64::new(0),
                 holders: AtomicU64::new(0),
                 path: AtomicU64::new(0),
+                cred: AtomicU64::new(crate::cred::stamp()),
             }),
             h,
         }
@@ -529,6 +532,16 @@ impl Mark {
     /// Whether the description was opened with O_PATH.
     pub fn path(&self) -> bool {
         self.path_flags() != 0
+    }
+
+    /// The credentials the description was opened with.
+    pub fn cred(&self) -> u64 {
+        self.desc.cred.load(SeqCst)
+    }
+
+    /// For a description received from the process that opened it.
+    pub fn set_cred(&self, cred: u64) {
+        self.desc.cred.store(cred, SeqCst);
     }
 
     /// Tells descriptions apart within this process.

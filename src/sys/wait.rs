@@ -208,13 +208,15 @@ fn select_sets(n: u64, sets: [u64; 3], deadline: Option<Duration>) -> i64 {
         let mut total = 0i64;
         for (&(fd, _), ready) in wanted.iter().zip(wait::readiness_of(&wanted)) {
             let (w, b) = ((fd / 64) as usize, 1u64 << (fd % 64));
-            // An O_PATH descriptor is open: Linux never finds it ready, and that is all.
-            if ready & POLLNVAL != 0 && !crate::files::is_path(fd) {
+            // An O_PATH descriptor is open, so no EBADF; and Linux counts the EPOLLNVAL its
+            // poll gets in every set: ready to read, to write and with an exception.
+            let invalid = ready & POLLNVAL != 0;
+            if invalid && !crate::files::is_path(fd) {
                 bad = true;
                 return Some(0);
             }
             for k in 0..3 {
-                if requests[k][w] & b != 0 && ready & marks[k] != 0 {
+                if requests[k][w] & b != 0 && (invalid || ready & marks[k] != 0) {
                     hits[k][w] |= b;
                     total += 1;
                 }

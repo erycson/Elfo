@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 pub const AT_FDCWD: u64 = (-100i64) as u64;
 const MAX_LINKS: u32 = 40;
+const DAC_READ_SEARCH: usize = 2;
 
 /// Target, if the path (normalized, with no links before the end) is a symbolic link.
 fn link_target(t: &Table, guest: &str) -> Option<String> {
@@ -651,16 +652,20 @@ pub fn link_followed(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(
 
 /// linkat with AT_EMPTY_PATH: a name for the file of the descriptor itself.
 pub fn link_descriptor(fd: u64, to_fd: u64, to: &str) -> Result<(), i64> {
-    // Without CAP_DAC_READ_SEARCH Linux does not let a descriptor be named.
-    if !crate::cred::root() {
-        return Err(-ENOENT);
-    }
     let origin = with(|t| {
         if fd as u32 == AT_FDCWD as u32 {
             return Ok(t.cwd.clone());
         }
         let e = t.fds.get(fd as usize).and_then(Option::as_ref);
-        let name = super::name_of(e.ok_or(-EBADF)?);
+        let e = e.ok_or(-EBADF)?;
+        // As Linux since 6.10: without CAP_DAC_READ_SEARCH (which root in a container lacks),
+        // only the credentials that opened a descriptor may name its file.
+        if !crate::caps::has(DAC_READ_SEARCH)
+            && super::opened_with(e).is_some_and(|c| c != crate::cred::stamp())
+        {
+            return Err(-ENOENT);
+        }
+        let name = super::name_of(e);
         // A pipe or a socket is on a filesystem of its own.
         name.starts_with('/').then_some(name).ok_or(-EXDEV)
     })?;

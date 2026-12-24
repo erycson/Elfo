@@ -62,8 +62,24 @@ pub fn define_fs(gid: bool, value: u32) -> i64 {
     let held = ids.iter().any(|a| a.load(Relaxed) == value) || value == before;
     if value != u32::MAX && (held || crate::caps::has(if gid { 6 } else { 7 })) {
         fs.store(value, Relaxed);
+        if value != before {
+            renewed();
+        }
     }
     i64::from(before)
+}
+
+/// Counts the credentials this process has had: Linux makes new ones at each change and at each
+/// execve, and a fork gives the child its own.
+static CREDENTIALS: AtomicU32 = AtomicU32::new(0);
+
+/// Tells the credentials the caller has now from any others, those of another process included.
+pub fn stamp() -> u64 {
+    u64::from(std::process::id()) << 32 | u64::from(CREDENTIALS.load(Relaxed))
+}
+
+pub fn renewed() {
+    CREDENTIALS.fetch_add(1, Relaxed);
 }
 
 pub fn egid() -> u32 {
@@ -474,6 +490,7 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
         let after = [UID.load(Relaxed), EUID.load(Relaxed), SUID.load(Relaxed)];
         crate::caps::uids_changed(before, after);
     }
+    renewed();
     // /proc of the others shows the new ids.
     crate::procfs::publish();
     0
@@ -521,5 +538,6 @@ pub fn setgroups(n: u64, list: u64) -> i64 {
         v.push(unsafe { crate::mem::read(list + 4 * i, 4) } as u32);
     }
     *GROUPS.lock().expect("groups") = v;
+    renewed();
     0
 }

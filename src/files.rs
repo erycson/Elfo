@@ -174,6 +174,8 @@ pub enum Fd {
         name: String,
         /// What F_GETFL answers: O_PATH and the flags of that open it keeps.
         flags: u64,
+        /// The credentials of the open (`cred::stamp`).
+        cred: u64,
     },
 }
 
@@ -1495,13 +1497,22 @@ fn without_access(fd: u64, flags: u64) {
         // A /proc file: its name is all the descriptor keeps.
         Fd::Mem { name, .. } if is_proc(name) => {
             let name = std::mem::take(name);
-            *entry = Fd::Path { name, flags };
+            let cred = crate::cred::stamp();
+            *entry = Fd::Path { name, flags, cred };
         }
         _ => {}
     });
 }
 
 /// Whether `e` was opened with O_PATH.
+/// The credentials `e` was opened with, for what a name can be given to.
+fn opened_with(e: &Fd) -> Option<u64> {
+    match e {
+        Fd::Path { cred, .. } => Some(*cred),
+        e => description(e).map(locks::Mark::cred),
+    }
+}
+
 fn path_fd(e: &Fd) -> bool {
     matches!(e, Fd::Path { .. }) || description(e).is_some_and(locks::Mark::path)
 }
@@ -1648,7 +1659,10 @@ fn open_path_only(guest: &str, flags: u64) -> Option<i64> {
         _ => {
             let name = name_guest(guest);
             let flags = flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW);
-            Some(with(|t| install(&mut t.fds, Fd::Path { name, flags })))
+            let cred = crate::cred::stamp();
+            Some(with(|t| {
+                install(&mut t.fds, Fd::Path { name, flags, cred })
+            }))
         }
     }
 }
@@ -3971,9 +3985,10 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             without_wait: Arc::clone(without_wait),
             ino: *ino,
         },
-        Fd::Path { name, flags } => Fd::Path {
+        Fd::Path { name, flags, cred } => Fd::Path {
             name: name.clone(),
             flags: *flags,
+            cred: *cred,
         },
         Fd::Stdin => Fd::Stdin,
         Fd::Stdout => Fd::Stdout,

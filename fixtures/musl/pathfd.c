@@ -173,11 +173,14 @@ static void no_access(const char *name, int dir) {
     OK(close(ep) == 0);
     struct pollfd p = {fd, POLLIN | POLLOUT, 0};
     OK(poll(&p, 1, 0) == 1 && p.revents == POLLNVAL);
-    fd_set set;
-    FD_ZERO(&set);
-    FD_SET(fd, &set);
+    // select() counts it as ready in every set it is in.
+    fd_set in, out, ex;
+    FD_ZERO(&in);
+    FD_SET(fd, &in);
+    out = ex = in;
     struct timeval none = {0, 0};
-    OK(select(fd + 1, &set, &set, NULL, &none) == 0);
+    OK(select(fd + 1, &in, &out, &ex, &none) == 3);
+    OK(FD_ISSET(fd, &in) && FD_ISSET(fd, &out) && FD_ISSET(fd, &ex));
 
     OK(fstat(fd, &s) == 0);
     OK(fstatfs(fd, &fs) == 0);
@@ -338,6 +341,8 @@ static void flags_of_o_path(void) {
 // The owner of a file with no permission bits gets them back the same way.
 static void as_user(void) {
     OK(mkdir("user", 0777) == 0 && chmod("user", 0777) == 0);
+    int roots = open("file", O_PATH);
+    OK(roots >= 0);
     OK(setgid(1000) == 0 && setuid(1000) == 0);
     int fd = open("user/f", O_WRONLY | O_CREAT, 0);
     OK(fd >= 0 && close(fd) == 0);
@@ -347,7 +352,8 @@ static void as_user(void) {
     OK(fd >= 0);
     ERR(chmod(self_fd(fd), 0777), EPERM);
     ERR(chmod2(fd, "", 0777, AT_EMPTY_PATH), EPERM);
-    ERR(linkat(fd, "", AT_FDCWD, "user/hard", AT_EMPTY_PATH), ENOENT);
+    // Only the credentials that opened a descriptor may name its file.
+    ERR(linkat(roots, "", AT_FDCWD, "user/hard", AT_EMPTY_PATH), ENOENT);
 }
 
 int main(int argc, char **argv) {

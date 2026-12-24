@@ -190,6 +190,7 @@ pub fn capset(header: u64, data: u64) -> i64 {
     PERMITTED.store(prm, Relaxed);
     INHERIT.store(inh, Relaxed);
     AMBIENT.fetch_and(prm & inh, Relaxed);
+    crate::cred::renewed();
     0
 }
 

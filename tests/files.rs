@@ -147,6 +147,12 @@ fn hard_links_to_symbolic_links_in_a_container() {
     in_every_mount("linksym", "linksym ok\n");
 }
 
+/// linkat(fd, "") without CAP_DAC_READ_SEARCH takes only the credentials that opened the file.
+#[test]
+fn naming_a_descriptor_takes_the_credentials_that_opened_it() {
+    in_every_mount("linkcred", "linkcred ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));
