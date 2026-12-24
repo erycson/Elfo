@@ -898,12 +898,19 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
             crate::files::cache::take_from(pid);
             // SAFETY: process in the tree; handle closed right after.
             unsafe {
-                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
                 if h.is_null() {
                     // Another container's process: it ends itself.
                     return send_to(pid, info);
                 }
                 let root = find(pid).is_some_and(|(t, _)| t.root.load(SeqCst) == pid);
+                // With no loader outside the container, only its first process takes the record
+                // away with it: it is told to die, and ended from here if it does not.
+                if root && !crate::sandbox::is_child() {
+                    proceed(pid);
+                    send_to(pid, info);
+                    WaitForSingleObject(h, 5000);
+                }
                 TerminateProcess(h, process::code_by_signal(SIGKILL, root));
                 CloseHandle(h);
             }

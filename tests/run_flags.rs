@@ -1775,3 +1775,75 @@ fn a_forked_child_takes_over_the_host_changes() {
     assert_eq!(after, "heir host\nheir end\n");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// With no sandbox no loader stands outside the container: the record of a `--rm` one goes all the
+/// same when one of its processes kills the first, and `ps` does not list one killed from outside.
+#[test]
+fn a_killed_container_without_sandbox_leaves_no_record() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-rm-killed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let bare = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .env("ELFO_HOME", &home)
+            .env("ELFO_SANDBOX", "0")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the loader")
+    };
+    let records = || {
+        std::fs::read_dir(home.join("containers")).map_or(0, |d| {
+            d.flatten()
+                .filter(|e| e.path().join("spec").is_file())
+                .count()
+        })
+    };
+
+    let out = bare(&[
+        "run",
+        "--rm",
+        "bb:1",
+        "/bin/sh",
+        "-c",
+        "(kill -9 1) & /bin/busybox sleep 30",
+    ]);
+    assert_eq!(out.status.code(), Some(137), "{}", describe(&out));
+    assert_eq!(records(), 0, "{}", describe(&out));
+
+    let sleep = ["/bin/busybox", "sleep", "60"];
+    let out = bare(&[&["run", "-d", "--rm", "--name", "out", "bb:1"][..], &sleep].concat());
+    assert!(out.status.success(), "{}", describe(&out));
+    let pid = ok(&home, &["inspect", "-f", "{{.State.Pid}}", "out"]);
+    let killed = Command::new("taskkill")
+        .args(["/F", "/PID", pid.trim()])
+        .output()
+        .expect("run taskkill");
+    assert!(killed.status.success(), "{}", describe(&killed));
+    // `taskkill` returns before the process is gone.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let listed = ok(&home, &["ps", "-a", "-q"]);
+        if records() == 0 {
+            // The listing that settled the record did not show it.
+            assert_eq!(listed.trim(), "", "{listed}");
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "the record stays");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

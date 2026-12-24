@@ -62,6 +62,8 @@ All notable changes to this project are written here. The format follows
   follows a symbolic link and asks for a directory (`stat link/`, `open file/`), `unlink`, `rmdir` and
   `rename` refuse a link written that way, and `symlink`, `mknod`, `bind` and `link` create no name
   that ends in it; `rmdir dir/.` no longer removes the directory.
+- With `ELFO_SANDBOX=0`, a `--rm` container whose first process another of its processes kills leaves no
+  record behind, and `ps` no longer lists, once, a `--rm` container that was killed from outside.
 - A descriptor of a folder (`openat`, `fchdir`, `fchmod`, `fstat`, `getdents`, `/proc/self/fd`),
   the current directory, and an `O_PATH` descriptor of a symbolic link or FIFO stay with it when
   it or a folder above it is renamed, on every kind of mount. A removed folder takes nothing from

@@ -929,6 +929,8 @@ struct Row {
 fn rows() -> Vec<Row> {
     let mut v = Vec::new();
     let mut seen = BTreeSet::new();
+    // First the records of containers that were killed are settled: a `--rm` one is not listed.
+    status::list();
     for n in c::names() {
         let st = c::read(&n);
         // Being removed as it was listed.
