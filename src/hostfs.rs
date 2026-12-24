@@ -752,7 +752,7 @@ pub fn link_free(root: &Path, rest: &Path, follow: bool) -> bool {
 
 /// Folders only the loader and the guest fill (images, containers, named volumes): no link
 /// made on the Windows side can be in them, so they are not looked at.
-fn own(root: &Path) -> bool {
+pub fn own(root: &Path) -> bool {
     static HOME: OnceLock<Option<String>> = OnceLock::new();
     HOME.get_or_init(|| {
         std::path::absolute(crate::store::home())

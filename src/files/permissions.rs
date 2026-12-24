@@ -17,12 +17,16 @@
 use crate::hostfs::Open as OpenOptions;
 use crate::ram::common::{self, Vector};
 use crate::sys::errno::{EACCES, EPERM};
+use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 pub const HAS_MODE: u32 = 1;
 pub const HAS_UID: u32 = 2;
@@ -32,6 +36,18 @@ const SIZE: usize = 32;
 /// Required to open a stream of a directory.
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const STREAM: &str = ":elfo.perms";
+const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryVolumeInformationFile(
+        file: HANDLE,
+        io: *mut IO_STATUS_BLOCK,
+        info: *mut c_void,
+        len: u32,
+        class: u32,
+    ) -> NTSTATUS;
+}
 
 /// A record: what the guest defined for a file.
 #[repr(C)]
@@ -187,6 +203,62 @@ fn open_log(stream: &Path) -> Option<File> {
         .ok()
 }
 
+/// The records of a log that still count, in key order: the last one of each file. With
+/// `numbered`, an identity is a record number (low 48 bits) and the times that record was used: it
+/// holds one file at a time, so a later record with the same number tells that the earlier file
+/// was deleted. Without it those of deleted files would pile up for as long as the volume lives.
+fn live(log: &[u8], numbered: bool) -> Vec<Reg> {
+    let file = |r: &Reg| {
+        if numbered {
+            r.id & 0xFFFF_FFFF_FFFF
+        } else {
+            r.id
+        }
+    };
+    let mut all: Vec<Reg> = log
+        .as_chunks::<SIZE>()
+        .0
+        .iter()
+        .filter_map(|c| Reg::from_bytes(c))
+        .collect();
+    // The sort is stable: after the reversal the latest of each file comes first and stays.
+    all.reverse();
+    all.sort_by_key(file);
+    all.dedup_by_key(|r| file(r));
+    all.sort_unstable_by_key(Reg::key);
+    all
+}
+
+/// Whether the file system of `dir` numbers files as NTFS does.
+fn numbers_records(dir: &Path) -> bool {
+    let Ok(f) = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(dir)
+    else {
+        return false;
+    };
+    // FILE_FS_ATTRIBUTE_INFORMATION: attributes, longest name, length of the name, name.
+    let mut info = [0u32; 3 + 16];
+    // SAFETY: the structure is only integers.
+    let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: valid handle; the output has the length given.
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            f.as_raw_handle() as HANDLE,
+            &mut io,
+            info.as_mut_ptr().cast(),
+            size_of_val(&info) as u32,
+            FILE_FS_ATTRIBUTE_INFORMATION,
+        )
+    };
+    let ntfs = [
+        u32::from_le_bytes(*b"N\0T\0"),
+        u32::from_le_bytes(*b"F\0S\0"),
+    ];
+    status >= 0 && info[2] == 8 && info[3..5] == ntfs
+}
+
 /// Registers a guest root and loads its log into the table.
 pub fn register_root(dir: &Path) {
     let Ok(abs) = std::path::absolute(dir) else {
@@ -215,20 +287,14 @@ pub fn register_root(dir: &Path) {
         let _ = f.read_to_end(&mut bytes);
     }
     let read = bytes.len() / SIZE;
+    let live = live(&bytes, crate::hostfs::own(dir) && numbers_records(dir));
     let _t = lock();
-    let mut unique: Vec<Reg> = Vec::new();
-    for c in bytes.as_chunks::<SIZE>().0 {
-        if let Some(r) = Reg::from_bytes(c) {
-            put(r);
-            match unique.binary_search_by_key(&r.key(), Reg::key) {
-                Ok(i) => unique[i] = r,
-                Err(i) => unique.insert(i, r),
-            }
-        }
+    for &r in &live {
+        put(r);
     }
-    // Too many stale records in the log: rewrite with only the latest of each file.
-    if read > 4096 && read > 4 * unique.len() {
-        let new: Vec<u8> = unique.iter().flat_map(Reg::encode).collect();
+    // Too many stale records in the log: rewrite with only those that still count.
+    if read > 4096 && read > 4 * live.len() {
+        let new: Vec<u8> = live.iter().flat_map(Reg::encode).collect();
         if let Ok(mut f) = OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -302,5 +368,30 @@ mod tests {
         let mut bad = r.encode();
         bad[31] = 0;
         assert_eq!(Reg::from_bytes(&bad), None);
+    }
+
+    #[test]
+    fn a_reused_file_record_drops_the_deleted_file() {
+        let reg = |id, mode| Reg {
+            id,
+            mode,
+            uid: 0,
+            gid: 0,
+            flags: HAS_MODE,
+        };
+        let old = (1 << 48) | 40;
+        let new = (2 << 48) | 40;
+        let other = (1 << 48) | 41;
+        let log: Vec<u8> = [reg(old, 1), reg(other, 2), reg(new, 3), reg(other, 4)]
+            .iter()
+            .flat_map(Reg::encode)
+            .collect();
+        assert_eq!(live(&log, true), [reg(other, 4), reg(new, 3)]);
+        assert_eq!(live(&log, false), [reg(old, 1), reg(other, 4), reg(new, 3)]);
+    }
+
+    #[test]
+    fn the_project_folder_is_on_a_file_system_that_numbers_records() {
+        assert!(numbers_records(Path::new(".")));
     }
 }

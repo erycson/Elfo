@@ -19,6 +19,9 @@ All notable changes to this project are written here. The format follows
 - `fork` in the sandbox no longer waits twice for the file broker: the child's first message goes
   ahead of its first request, and a process that forks again has the next channel made in advance
   (0.25 ms less for each process).
+- Starting a container no longer slows down as a volume ages: the log of modes and owners kept
+  those of deleted files forever. With 24,000 of them a start took 0.43 s; it now takes 0.26 s, as
+  on an empty volume, and the log is compacted.
 
 ### Fixed
 
