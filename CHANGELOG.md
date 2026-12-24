@@ -74,6 +74,9 @@ All notable changes to this project are written here. The format follows
 - Constants kept among a library's code are no longer patched as `syscall` or `fs:` instructions.
   OpenSSL's table of P-256 points was corrupted, so TLS handshakes and ECDSA signatures on that
   curve failed with `bad signature` (`pecl download` said "No releases available").
+  Only bytes proven to be instructions are patched now: what cannot be proven from the file is
+  proven when the program gets to it, and a `syscall` that is reached that way (hand-written
+  assembly, computed jumps) is still served.
 - GNU tar can set the mode of the directories it extracts (`Cannot change mode: Permission
   denied`, as in `docker-php-source extract`): `chmod`, `chown` and `utimensat` work through
   `/proc/self/fd/N`, O_PATH descriptors work on symbolic links and FIFOs without waiting,

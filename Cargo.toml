@@ -7,7 +7,7 @@ license = "MIT"
 
 [dependencies]
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "encoder"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "encoder", "block_encoder"] }
 ruzstd = "0.9.1"
 saphyr = "0.4.1"
 saphyr-parser = "0.4.1"

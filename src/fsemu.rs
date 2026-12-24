@@ -13,7 +13,7 @@
 use crate::alu::{self, Op};
 use crate::mem;
 use crate::regs;
-use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use std::arch::asm;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
@@ -80,6 +80,36 @@ pub fn base() -> u64 {
         asm!("mov {}, qword ptr gs:[0x28]", out(reg) v, options(nostack, preserves_flags, readonly))
     };
     v
+}
+
+/// A fault at `addr`. When FS cannot be loaded, is it of an `fs:` access, which then read its
+/// address without the base? Runs it. `None`: it is not, or the program has nothing there.
+pub fn access(c: &mut CONTEXT, addr: u64) -> Option<Result<(), String>> {
+    if native() {
+        return None;
+    }
+    let mut bytes = [0u8; 15];
+    let next = (c.Rip | 0xFFF) + 1;
+    let len = if crate::mm::readable(next) {
+        15
+    } else {
+        (next - c.Rip).min(15) as usize
+    };
+    // SAFETY: the instruction was being executed, and the next page is only read when it is there.
+    bytes[..len].copy_from_slice(unsafe { mem::slice(c.Rip, len) });
+    let ins = Decoder::with_ip(64, &bytes[..len], c.Rip, DecoderOptions::NONE).decode();
+    if ins.is_invalid() || ins.segment_prefix() != Register::FS {
+        return None;
+    }
+    let meant = effective_address(c, &ins).ok()?;
+    if meant.wrapping_sub(base()).abs_diff(addr) >= 64 || !crate::mm::mapped(meant) {
+        return None;
+    }
+    let done = emulate(c, &ins);
+    if done.is_ok() {
+        c.Rip = ins.next_ip();
+    }
+    Some(done)
 }
 
 /// Executes `ins` (an instruction with an fs: operand) on the context.

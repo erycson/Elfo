@@ -35,7 +35,8 @@ struct List {
     pages: u64,
 }
 
-/// Starts each block; the sites, the writes, the written bytes and the stubs follow it.
+/// Starts each block; the sites, the writes, the suspects, the written bytes and the
+/// stubs follow it.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Head {
@@ -47,6 +48,7 @@ struct Head {
     /// The stubs without the zeros at their end, and with them.
     stubs: u64,
     stub_block: u64,
+    suspects: u64,
 }
 
 const _: () = assert!(align_of::<Instruction>() <= 8 && size_of::<Head>().is_multiple_of(8));
@@ -83,7 +85,8 @@ pub(super) fn get(name: [u64; 2], len: usize) -> Option<Patched> {
         let head = (block as *const Head).read();
         let sites = (block + size_of::<Head>() as u64) as *const Instruction;
         let writes = sites.add(head.sites as usize).cast::<(u32, u32)>();
-        let bytes = writes.add(head.writes as usize).cast::<u8>();
+        let suspects = writes.add(head.writes as usize).cast::<u32>();
+        let bytes = suspects.add(head.suspects as usize).cast::<u8>();
         let stubs = bytes.add(head.bytes as usize);
         let mut stubs = std::slice::from_raw_parts(stubs, head.stubs as usize).to_vec();
         stubs.resize(head.stub_block as usize, 0);
@@ -94,6 +97,7 @@ pub(super) fn get(name: [u64; 2], len: usize) -> Option<Patched> {
             writes: std::slice::from_raw_parts(writes, head.writes as usize).to_vec(),
             bytes: std::slice::from_raw_parts(bytes, head.bytes as usize).to_vec(),
             sites: std::slice::from_raw_parts(sites, head.sites as usize).to_vec(),
+            suspects: std::slice::from_raw_parts(suspects, head.suspects as usize).to_vec(),
         })
     }
 }
@@ -108,10 +112,12 @@ pub(super) fn put(name: [u64; 2], len: usize, p: &Patched) {
         bytes: p.bytes.len() as u64,
         stubs: stubs as u64,
         stub_block: p.stubs.len() as u64,
+        suspects: p.suspects.len() as u64,
     };
     let size = size_of::<Head>()
         + size_of_val(&p.sites[..])
         + size_of_val(&p.writes[..])
+        + size_of_val(&p.suspects[..])
         + p.bytes.len()
         + stubs;
     // Blocks come in powers of two.
@@ -126,14 +132,16 @@ pub(super) fn put(name: [u64; 2], len: usize, p: &Patched) {
         return;
     };
     // SAFETY: a block of `size` bytes, just allocated; the parts follow one another in it, each
-    // aligned as its type asks (the sites need 8, the pairs after them 4).
+    // aligned as its type asks (the sites need 8, the pairs and the numbers after them 4).
     unsafe {
         (block as *mut Head).write(head);
         let sites = (block + size_of::<Head>() as u64) as *mut Instruction;
         sites.copy_from_nonoverlapping(p.sites.as_ptr(), p.sites.len());
         let writes = sites.add(p.sites.len()).cast::<(u32, u32)>();
         writes.copy_from_nonoverlapping(p.writes.as_ptr(), p.writes.len());
-        let bytes = writes.add(p.writes.len()).cast::<u8>();
+        let suspects = writes.add(p.writes.len()).cast::<u32>();
+        suspects.copy_from_nonoverlapping(p.suspects.as_ptr(), p.suspects.len());
+        let bytes = suspects.add(p.suspects.len()).cast::<u8>();
         bytes.copy_from_nonoverlapping(p.bytes.as_ptr(), p.bytes.len());
         bytes
             .add(p.bytes.len())

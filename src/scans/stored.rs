@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
 
-const MAGIC: [u8; 8] = *b"ELFOSCN1";
+const MAGIC: [u8; 8] = *b"ELFOSCN2";
+/// What the name of the file ends in, in place of the `flat` of the image.
+const EXTENSION: &str = "scans2";
 /// Most places kept for one image.
 const MOST: usize = 4096;
 /// The longest run of code a container may name.
@@ -63,7 +65,8 @@ impl Store {
             meta.len(),
             meta.last_write_time(),
         ];
-        let path = path.with_extension("scans");
+        // Its own name: the versions before this one kept another set of places in `.scans`.
+        let path = path.with_extension(EXTENSION);
         let table = std::fs::read(&path)
             .ok()
             .and_then(|b| decode(&b))
@@ -131,20 +134,17 @@ impl Store {
                 .checked_add(offset)
                 .is_some_and(|at| self.read(at, out))
         };
-        let Some(functions) = crate::elf::function_starts(read) else {
-            return false;
-        };
+        let segments = crate::elf::code_segments(read).unwrap_or_default();
         let to = from + len;
-        if !functions.code.iter().any(|&(a, b)| a <= from && to <= b) {
+        if !segments.iter().any(|&(a, b)| a <= from && to <= b) {
             return false;
         }
         let mut code = vec![0; len as usize];
         if !self.read(at, &mut code) {
             return false;
         }
-        let starts = functions.within(from, to);
-        self.table
-            .insert((at, len), crate::rewrite::records(&code, &starts));
+        let found = crate::rewrite::records(&code, from, &read);
+        self.table.insert((at, len), found);
         true
     }
 
@@ -229,10 +229,11 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("folder");
         let path = dir.join(format!("scans-{}.flat", std::process::id()));
         // An ELF file some way into the image: one executable segment with mov eax, 39; syscall;
-        // ret after the headers.
+        // ret after the headers, where the program starts.
         let mut image = vec![0u8; 100 + 120];
         let elf = &mut image[100..];
         elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[24] = 120; // e_entry
         elf[32] = 64; // e_phoff
         elf[54] = 56; // e_phentsize
         elf[56] = 1; // e_phnum
@@ -262,7 +263,7 @@ mod tests {
         assert!(Store::open(&path, &file).expect("store").table.is_empty());
         // What the user keeps gets nothing written next to it.
         assert!(Store::open(&path.with_extension("tar"), &file).is_none());
-        let _ = std::fs::remove_file(path.with_extension("scans"));
+        let _ = std::fs::remove_file(path.with_extension(EXTENSION));
         let _ = std::fs::remove_file(path);
     }
 }

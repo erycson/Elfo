@@ -1,0 +1,738 @@
+//! Which bytes of an executable section are instructions, and where each one starts: what is
+//! reached from the places the file says are code (see [`crate::elf::layout`]), following every
+//! direct jump and call. Constants kept among the code are not reached, whatever they read as.
+//!
+//! A run of instructions counts only once it is seen to end where one can: at a jump, a return, or
+//! in code already known. One that comes to bytes that are no instruction, to the middle of
+//! another one or to what a symbol says is data was not code, back to the last call: that one did
+//! not return.
+
+use iced_x86::{
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
+};
+
+/// Reads the file where it is loaded: fills the buffer with what is at an address.
+pub type Read<'a> = &'a dyn Fn(u64, &mut [u8]) -> bool;
+
+/// What is known of the code before reading it, as offsets into it, each list sorted.
+#[derive(Default)]
+pub struct Known<'a> {
+    /// Where the file is loaded, as it says itself, and how to read it there: for the tables of
+    /// jumps, which are not in the code.
+    pub memory: Option<(u64, Read<'a>)>,
+    /// Functions: where each starts and ends.
+    pub functions: Vec<(u64, u64)>,
+    /// Other places where an instruction starts.
+    pub entries: Vec<u64>,
+    /// Data.
+    pub objects: Vec<(u64, u64)>,
+}
+
+impl Known<'_> {
+    /// Does the file say where few of its functions end? Then one that nothing names is as good as
+    /// any other. In a file with an unwind table it is not.
+    fn bare(&self) -> bool {
+        let in_table = |&&at: &&u64| {
+            let next = self.functions.partition_point(|f| f.0 <= at);
+            next.checked_sub(1)
+                .is_some_and(|k| at < self.functions[k].1)
+        };
+        2 * self.entries.iter().filter(in_table).count() < self.entries.len()
+    }
+}
+
+/// One bit for each byte of the code.
+pub struct Bits(Vec<u64>);
+
+impl Bits {
+    fn new(len: usize) -> Bits {
+        // Room for an instruction that ends past the last byte.
+        Bits(vec![0; len / 64 + 2])
+    }
+
+    pub fn has(&self, at: usize) -> bool {
+        self.0[at / 64] >> (at % 64) & 1 != 0
+    }
+
+    fn set(&mut self, at: usize) {
+        self.0[at / 64] |= 1 << (at % 64);
+    }
+
+    /// The bits of `from..from + len`, `len` up to 63, the first one lowest.
+    fn some(&self, from: usize, len: usize) -> u64 {
+        let (word, shift) = (from / 64, from % 64);
+        let low = self.0[word] >> shift;
+        let high = if shift == 0 {
+            0
+        } else {
+            self.0[word + 1] << (64 - shift)
+        };
+        (low | high) & ((1 << len) - 1)
+    }
+
+    fn clear_run(&mut self, from: usize, len: usize) {
+        for at in from..from + len {
+            self.0[at / 64] &= !(1 << (at % 64));
+        }
+    }
+
+    fn set_run(&mut self, from: usize, len: usize) {
+        for at in from..from + len {
+            self.set(at);
+        }
+    }
+
+    pub fn any(&self, from: usize, to: usize) -> bool {
+        (from..to).any(|at| self.has(at))
+    }
+}
+
+pub struct Reached {
+    /// Where instructions start.
+    pub starts: Bits,
+    /// The bytes of instructions.
+    pub covered: Bits,
+    /// Where a jump, a call or a pointer may lead.
+    pub targets: Bits,
+    /// The `syscall` instructions and the `fs:` accesses, sorted.
+    pub sites: Vec<u32>,
+    /// The jumps to places not known that may be in the same function, sorted.
+    pub indirect: Vec<u32>,
+}
+
+impl Reached {
+    /// Does the function of the instruction at `at` have a jump to a place not known?
+    pub fn wanders(&self, known: &Known, at: u32) -> bool {
+        let place = u64::from(at);
+        let next = known.functions.partition_point(|f| f.0 <= place);
+        let named = (next.checked_sub(1).map(|k| known.functions[k])).filter(|f| f.1 > place);
+        let (from, to) = named.unwrap_or_else(|| {
+            let next = known.entries.partition_point(|&e| e <= place);
+            let from = next.checked_sub(1).map_or(0, |k| known.entries[k]);
+            (from, known.entries.get(next).copied().unwrap_or(u64::MAX))
+        });
+        let first = self.indirect.partition_point(|&i| u64::from(i) < from);
+        self.indirect.get(first).is_some_and(|&i| u64::from(i) < to)
+    }
+}
+
+/// Follows `code`, loaded at `ip0`, from what is `known`.
+pub fn reach(code: &[u8], ip0: u64, known: &Known) -> Reached {
+    let mut walk = Walk::new(code, ip0, known);
+    for &(from, _) in &known.functions {
+        walk.from(from as usize);
+    }
+    for &at in &known.entries {
+        walk.from(at as usize);
+    }
+    if let Some(memory) = known.memory {
+        walk.tables(memory, 0);
+    }
+    walk.gaps(known.bare(), known.memory);
+    walk.done()
+}
+
+struct Walk<'a> {
+    code: &'a [u8],
+    ip0: u64,
+    decoder: Decoder<'a>,
+    out: Reached,
+    /// The places known beforehand, and where functions end.
+    roots: Bits,
+    ends: Bits,
+    /// Where a direct call of code already known leads.
+    called: Bits,
+    /// Bytes of data.
+    data: Bits,
+    /// Where to go on from.
+    next: Vec<u32>,
+    /// The run at hand, not yet known to be code.
+    run: Vec<(u32, u8, bool)>,
+    run_targets: Vec<u32>,
+    run_leads: Vec<u32>,
+    /// Where the call at its end leads.
+    run_call: Option<usize>,
+    /// Inside a gap (see [`Walk::gaps`]): what was found there.
+    attempt: Option<Attempt>,
+    /// The instructions of functions that only have their address taken (see [`Walk::gaps`]).
+    trusted: Vec<(u32, u8)>,
+}
+
+/// The code found from one place of a gap.
+#[derive(Default)]
+struct Attempt {
+    /// The gap.
+    from: usize,
+    to: usize,
+    found: Vec<(u32, u8)>,
+    /// Did it come to something that is not code?
+    failed: bool,
+    /// Does it call, or jump to, a function known before?
+    linked: bool,
+}
+
+impl<'a> Walk<'a> {
+    fn new(code: &'a [u8], ip0: u64, known: &Known) -> Walk<'a> {
+        let bits = || Bits::new(code.len());
+        let mut walk = Walk {
+            code,
+            ip0,
+            decoder: Decoder::with_ip(64, code, ip0, DecoderOptions::NONE),
+            out: Reached {
+                starts: bits(),
+                covered: bits(),
+                targets: bits(),
+                sites: Vec::new(),
+                indirect: Vec::new(),
+            },
+            roots: bits(),
+            ends: bits(),
+            data: bits(),
+            called: bits(),
+            next: Vec::new(),
+            run: Vec::new(),
+            run_targets: Vec::new(),
+            run_leads: Vec::new(),
+            run_call: None,
+            attempt: None,
+            trusted: Vec::new(),
+        };
+        let len = code.len() as u64;
+        for &(from, to) in &known.functions {
+            walk.out.targets.set(from.min(len) as usize);
+            walk.roots.set(from.min(len) as usize);
+            walk.ends.set(to.min(len) as usize);
+        }
+        for &at in &known.entries {
+            walk.out.targets.set(at.min(len) as usize);
+            walk.roots.set(at.min(len) as usize);
+        }
+        for &(from, to) in &known.objects {
+            for at in from.min(len)..to.min(len) {
+                walk.data.set(at as usize);
+            }
+        }
+        walk
+    }
+
+    fn done(mut self) -> Reached {
+        self.out.sites.sort_unstable();
+        self.out.indirect.sort_unstable();
+        self.out
+    }
+
+    /// Goes on from where the tables of jumps found so far lead, until no more is found.
+    /// The first `seen` jumps are left as they are.
+    fn tables(&mut self, memory: (u64, Read), mut seen: usize) {
+        while seen < self.out.indirect.len() {
+            let jumps = self.out.indirect.split_off(seen);
+            for at in jumps {
+                match self.table(at as usize, memory) {
+                    Some(targets) => {
+                        for at in targets {
+                            self.out.targets.set(at as usize);
+                            self.from(at as usize);
+                        }
+                    }
+                    // Kept, as one with targets not known.
+                    None if self.selects(at as usize) => {
+                        self.out.indirect.insert(seen, at);
+                        seen += 1;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    /// Looks at what is left between the code found, where it has the bytes of a `syscall`: the
+    /// functions of a file without an unwind table that are only called through a pointer.
+    ///
+    /// Such a gap is code only if all of it is: instructions, from its first byte to its last,
+    /// with padding between functions, and every jump leading to one of them or to code already
+    /// known. Of its functions, those with a direct call or jump to a function known before count:
+    /// the 32-bit distance from that very instruction to one of a few thousand places is not
+    /// something constants hold. The others count if code takes their address, but only when
+    /// `bare` (nothing says where functions are) and nothing at all in the section fails to read
+    /// as code: a file that keeps constants there is not trusted with this.
+    fn gaps(&mut self, bare: bool, memory: Option<(u64, Read)>) {
+        let mut trusted = bare;
+        loop {
+            let before = self.out.sites.len();
+            let mut at = 0;
+            while let Some((from, to)) = self.gap_after(at, bare) {
+                at = to;
+                let tiled = self.gap(from, to, trusted, memory);
+                if trusted && !tiled {
+                    // What was taken on trust so far goes.
+                    trusted = false;
+                    for (at, len) in std::mem::take(&mut self.trusted) {
+                        self.forget(at, len);
+                    }
+                }
+            }
+            if self.out.sites.len() == before {
+                return;
+            }
+        }
+    }
+
+    /// The next gap from `at` on: any one, or one with the bytes of a `syscall`.
+    fn gap_after(&self, at: usize, any: bool) -> Option<(usize, usize)> {
+        let covered = |p: &usize| self.out.covered.has(*p);
+        let end = self.code.len();
+        let inside = if any {
+            (at..end).find(|p| !covered(p))?
+        } else {
+            self.suspect(at)?
+        };
+        let from = (at..inside).rev().find(covered).map_or(at, |p| p + 1);
+        Some((from, (inside..end).find(covered).unwrap_or(end)))
+    }
+
+    /// The next bytes of a `syscall` from `at` on that no instruction found covers.
+    fn suspect(&self, mut at: usize) -> Option<usize> {
+        loop {
+            at += syscall_bytes(self.code.get(at..)?)?;
+            if !self.out.covered.has(at) && !self.out.covered.has(at + 1) {
+                return Some(at);
+            }
+            at += 1;
+        }
+    }
+
+    /// Looks at one gap. False if not all of it reads as code.
+    fn gap(&mut self, from: usize, to: usize, trust: bool, memory: Option<(u64, Read)>) -> bool {
+        let (mut at, mut all) = (from, Vec::new());
+        let whole = loop {
+            while at < to && self.out.covered.has(at) {
+                at += 1;
+            }
+            if at >= to {
+                break true;
+            }
+            let i = self.decode(at);
+            if matches!(i.mnemonic(), Mnemonic::Nop | Mnemonic::Int3) || padding(&i) {
+                at += i.len();
+                continue;
+            }
+            self.attempt = Some(Attempt {
+                from,
+                to,
+                ..Attempt::default()
+            });
+            let taken = self.out.targets.has(at);
+            let jumps = self.out.indirect.len();
+            self.from(at);
+            if let Some(memory) = memory {
+                self.tables(memory, jumps);
+            }
+            let attempt = self.attempt.take().expect("put there above");
+            let failed = attempt.failed || !self.out.covered.has(at);
+            all.push((attempt, taken));
+            if failed {
+                break false;
+            }
+        };
+        for (attempt, taken) in all {
+            if whole && attempt.linked {
+                self.called.set(attempt.found[0].0 as usize);
+            } else if whole && trust && taken {
+                self.trusted.extend(attempt.found);
+            } else {
+                for (at, len) in attempt.found {
+                    self.forget(at, len);
+                }
+            }
+        }
+        whole
+    }
+
+    fn forget(&mut self, at: u32, len: u8) {
+        self.out.starts.clear_run(at as usize, 1);
+        self.out.covered.clear_run(at as usize, len.into());
+        self.out.sites.retain(|&s| s != at);
+        self.out.indirect.retain(|&s| s != at);
+    }
+
+    /// Where the jump at `at` leads, if it is what compilers make of a `switch`: an index is
+    /// compared with the last one, then used in a table of addresses, or of distances from it.
+    fn table(&self, at: usize, (address, read): (u64, Read)) -> Option<Vec<u32>> {
+        let back = self.before(at);
+        let jump = back.first()?;
+        let mut rest = back[1..].iter();
+        let near = |r: Register| r.full_register();
+        // The load from the table, and the register with its address.
+        let (base, wide, fixed) = if jump.op0_kind() == OpKind::Register {
+            let to = near(jump.op0_register());
+            let add = rest.find(|i| writes(i, to))?;
+            if add.mnemonic() != Mnemonic::Add || add.op1_kind() != OpKind::Register {
+                return None;
+            }
+            let other = near(add.op1_register());
+            let load = rest.find(|i| writes(i, to) || writes(i, other))?;
+            let base = near(load.memory_base());
+            let sum = [to, other].contains(&base) || near(load.op0_register()) != base;
+            if load.mnemonic() != Mnemonic::Movsxd
+                || load.op1_kind() != OpKind::Memory
+                || load.memory_index_scale() != 4
+                || !sum
+                || ![to, other].contains(&base)
+            {
+                return None;
+            }
+            (base, false, None)
+        } else if jump.memory_index_scale() == 8 {
+            match near(jump.memory_base()) {
+                Register::None => (Register::None, true, Some(jump.memory_displacement64())),
+                r if jump.memory_displacement64() == 0 => (r, true, None),
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
+        let table = match fixed {
+            Some(at) => at,
+            None => self
+                .pointer(at, &back, base)?
+                .wrapping_sub(self.ip0)
+                .wrapping_add(address),
+        };
+        let count = bound(rest.as_slice())?;
+        let size = if wide { 8 } else { 4 };
+        let mut entries = vec![0; count * size];
+        if !read(table, &mut entries) {
+            return None;
+        }
+        let targets = entries.chunks_exact(size).map(|e| {
+            let to = match *e {
+                [a, b, c, d] => table.wrapping_add_signed(i32::from_le_bytes([a, b, c, d]).into()),
+                _ => u64::from_le_bytes(e.try_into().ok()?),
+            };
+            let at = to.wrapping_sub(address);
+            (at < self.code.len() as u64).then_some(at as u32)
+        });
+        targets.collect()
+    }
+
+    /// May the jump at `at` choose one of several places of its own function? One through a
+    /// pointer that is just read from somewhere is a call at the end of a function.
+    fn selects(&self, at: usize) -> bool {
+        let back = self.before(at);
+        let indexed = |i: &Instruction| i.memory_index() != Register::None;
+        if back[0].op0_kind() != OpKind::Register {
+            return indexed(&back[0]);
+        }
+        let to = back[0].op0_register().full_register();
+        let from = back[1..].iter().find(|i| writes(i, to));
+        from.is_none_or(|i| !matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Pop) || indexed(i))
+    }
+
+    /// The instruction at `at` and those right before it, going back.
+    fn before(&self, at: usize) -> Vec<Instruction> {
+        const MOST: usize = 24;
+        let mut out = vec![self.decode(at)];
+        let mut at = at;
+        while out.len() < MOST {
+            let start = (at.saturating_sub(15)..at)
+                .rev()
+                .find(|&p| self.out.starts.has(p));
+            let Some(start) = start else { break };
+            let i = self.decode(start);
+            if start + i.len() != at {
+                break;
+            }
+            out.push(i);
+            at = start;
+        }
+        out
+    }
+
+    fn decode(&self, at: usize) -> Instruction {
+        let end = (at + 15).min(self.code.len());
+        let ip = self.ip0 + at as u64;
+        Decoder::with_ip(64, &self.code[at..end], ip, DecoderOptions::NONE).decode()
+    }
+
+    /// The address `register` has at `at`: taken by a `lea` right before it (`back`), or by the
+    /// only one of the function into that register.
+    fn pointer(&self, at: usize, back: &[Instruction], register: Register) -> Option<u64> {
+        let taken = |i: &Instruction| {
+            (i.mnemonic() == Mnemonic::Lea
+                && i.is_ip_rel_memory_operand()
+                && i.op0_register() == register)
+                .then(|| i.ip_rel_memory_address())
+        };
+        if let Some(i) = back[1..]
+            .iter()
+            .find(|i| writes(i, register) && i.mnemonic() != Mnemonic::Add)
+            && let Some(at) = taken(i)
+        {
+            return Some(at);
+        }
+        // The function: up to the places known on each side.
+        const FAR: usize = 1 << 16;
+        let from = (at.saturating_sub(FAR)..=at)
+            .rev()
+            .find(|&p| self.roots.has(p))?;
+        let to = (at + 1..(at + FAR).min(self.code.len())).find(|&p| self.roots.has(p))?;
+        let mut found = None;
+        for p in (from..to).filter(|&p| self.out.starts.has(p)) {
+            // `lea r64, [rip+disp32]`.
+            if self.code[p] & 0xF8 != 0x48 || self.code[p + 1] != 0x8D {
+                continue;
+            }
+            if let Some(at) = taken(&self.decode(p))
+                && found.replace(at).is_some_and(|other| other != at)
+            {
+                return None;
+            }
+        }
+        found
+    }
+
+    /// Follows the code from `at` and from everywhere it leads to.
+    fn from(&mut self, at: usize) {
+        self.next.push(at as u32);
+        while let Some(at) = self.next.pop() {
+            self.follow(at as usize);
+        }
+    }
+
+    fn follow(&mut self, mut at: usize) {
+        if at >= self.code.len() || self.out.starts.has(at) {
+            return;
+        }
+        self.drop_run();
+        self.decoder.set_position(at).expect("inside the code");
+        self.decoder.set_ip(self.ip0 + at as u64);
+        let mut ins = Instruction::default();
+        loop {
+            if at >= self.code.len() {
+                // The code goes on where it cannot be seen.
+                return self.keep_run();
+            }
+            if self.out.starts.has(at) {
+                return self.keep_run();
+            }
+            self.decoder.decode_out(&mut ins);
+            if ins.is_invalid() || !self.fits(at, ins.len()) {
+                if let Some(attempt) = &mut self.attempt {
+                    attempt.failed = true;
+                }
+                return self.drop_run();
+            }
+            let site = ins.code() == Code::Syscall || ins.segment_prefix() == Register::FS;
+            self.run.push((at as u32, ins.len() as u8, site));
+            let end = at + ins.len();
+            match ins.flow_control() {
+                FlowControl::Next => {
+                    if ins.mnemonic() == Mnemonic::Hlt {
+                        return self.keep_run();
+                    }
+                    if ins.mnemonic() == Mnemonic::Lea && ins.is_ip_rel_memory_operand() {
+                        let target = ins.ip_rel_memory_address().wrapping_sub(self.ip0);
+                        if target < self.code.len() as u64 {
+                            self.run_leads.push(target as u32);
+                        }
+                    }
+                }
+                FlowControl::UnconditionalBranch => {
+                    self.jump(&ins);
+                    return self.keep_run();
+                }
+                FlowControl::ConditionalBranch | FlowControl::XbeginXabortXend => self.jump(&ins),
+                FlowControl::Call => {
+                    if ins.code() != Code::Syscall {
+                        self.jump(&ins);
+                        self.run_call = self.target(&ins);
+                    }
+                    self.keep_run();
+                    if self.ends.has(end) || self.takes_return(&ins) {
+                        return;
+                    }
+                }
+                FlowControl::IndirectCall => {
+                    self.keep_run();
+                    if self.ends.has(end) {
+                        return;
+                    }
+                }
+                FlowControl::IndirectBranch => {
+                    self.keep_run();
+                    self.out.indirect.push(at as u32);
+                    return;
+                }
+                FlowControl::Return | FlowControl::Exception => return self.keep_run(),
+                FlowControl::Interrupt => {
+                    if ins.mnemonic() == Mnemonic::Int3 {
+                        return self.keep_run();
+                    }
+                }
+            }
+            at = end;
+        }
+    }
+
+    /// Does `call` lead to a `pop`? What follows it is then what the function takes the address
+    /// of, constants as a rule, and not where it returns.
+    fn takes_return(&self, call: &Instruction) -> bool {
+        let Some(at) = self.target(call) else {
+            return false;
+        };
+        let mut decoder = Decoder::with_ip(64, &self.code[at..], 0, DecoderOptions::NONE);
+        let first = decoder.decode();
+        first.mnemonic() == Mnemonic::Pop && at != (call.next_ip() - self.ip0) as usize
+    }
+
+    /// Is an instruction of `len` bytes at `at`, where none starts, free of others and of data?
+    fn fits(&self, at: usize, len: usize) -> bool {
+        if self.data.some(at, len) != 0 {
+            return false;
+        }
+        let prefixes = |mut from: usize, to: usize| {
+            while from < to && prefix(self.code[from]) {
+                from += 1;
+            }
+            from == to
+        };
+        // A jump past the `lock` of an instruction leads to the same instruction.
+        if self.out.covered.has(at) {
+            let Some(from) = (at.saturating_sub(4)..at)
+                .rev()
+                .find(|&p| self.out.starts.has(p))
+            else {
+                return false;
+            };
+            return prefixes(from, at);
+        }
+        let inside = self.roots.some(at + 1, len - 1) | self.out.starts.some(at + 1, len - 1);
+        if inside != 0 {
+            let first = at + 1 + inside.trailing_zeros() as usize;
+            return prefixes(at, first);
+        }
+        // An instruction that starts before the end of this one covers bytes after its start.
+        self.out.covered.some(at + 1, len - 1) == 0
+    }
+
+    fn target(&self, i: &Instruction) -> Option<usize> {
+        let near = matches!(
+            i.op0_kind(),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        );
+        let at = i.near_branch_target().wrapping_sub(self.ip0);
+        (near && at < self.code.len() as u64).then_some(at as usize)
+    }
+
+    fn jump(&mut self, i: &Instruction) {
+        if let Some(at) = self.target(i) {
+            self.run_targets.push(at as u32);
+        }
+    }
+
+    fn keep_run(&mut self) {
+        if let Some(attempt) = &mut self.attempt {
+            attempt
+                .found
+                .extend(self.run.iter().map(|&(at, len, _)| (at, len)));
+            attempt.linked |= self.run_targets.iter().any(|&at| {
+                let at = at as usize;
+                !(attempt.from..attempt.to).contains(&at)
+                    && (self.roots.has(at) || self.called.has(at))
+            });
+        } else if let Some(at) = self.run_call {
+            self.called.set(at);
+        }
+        for &(at, len, site) in &self.run {
+            self.out.starts.set(at as usize);
+            self.out.covered.set_run(at as usize, len.into());
+            if site {
+                self.out.sites.push(at);
+            }
+        }
+        for &at in &self.run_targets {
+            self.out.targets.set(at as usize);
+            if !self.out.starts.has(at as usize) {
+                self.next.push(at);
+            }
+        }
+        for &at in &self.run_leads {
+            self.out.targets.set(at as usize);
+        }
+        self.drop_run();
+    }
+
+    fn drop_run(&mut self) {
+        self.run.clear();
+        self.run_targets.clear();
+        self.run_leads.clear();
+        self.run_call = None;
+    }
+}
+
+/// Is `register` what `i` writes?
+fn writes(i: &Instruction, register: Register) -> bool {
+    i.op_count() > 0
+        && i.op0_kind() == OpKind::Register
+        && i.op0_register().full_register() == register
+        && !matches!(
+            i.mnemonic(),
+            Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push
+        )
+}
+
+/// How many entries of a table the instructions before its use (`back`, the last one first) let
+/// through: those up to the constant that a jump `above` it leaves out.
+fn bound(back: &[Instruction]) -> Option<usize> {
+    const MOST: u64 = 1 << 14;
+    let at = back
+        .iter()
+        .position(|i| matches!(i.mnemonic(), Mnemonic::Ja | Mnemonic::Jae))?;
+    let compare = back[at + 1..]
+        .iter()
+        .find(|i| i.mnemonic() == Mnemonic::Cmp)?;
+    let last = match compare.op1_kind() {
+        OpKind::Register | OpKind::Memory => return None,
+        _ => compare.immediate(1),
+    };
+    let count = last + u64::from(back[at].mnemonic() == Mnemonic::Ja);
+    (count <= MOST).then_some(count as usize)
+}
+
+/// Is `i` one of the forms of nothing that assemblers fill with?
+fn padding(i: &Instruction) -> bool {
+    // `xchg ax, ax` and `lea rsi, [rsi+0]`.
+    i.op_count() == 2
+        && i.op0_kind() == OpKind::Register
+        && match i.op1_kind() {
+            OpKind::Register => {
+                i.mnemonic() == Mnemonic::Xchg && i.op0_register() == i.op1_register()
+            }
+            OpKind::Memory => {
+                i.mnemonic() == Mnemonic::Lea
+                    && i.memory_base() == i.op0_register()
+                    && i.memory_index() == Register::None
+                    && i.memory_displacement64() == 0
+            }
+            _ => false,
+        }
+}
+
+/// Where the bytes of a `syscall` are in `code`.
+pub fn syscall_bytes(code: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += code[at..].iter().position(|&b| b == 0x0F)?;
+        if code.get(at + 1) == Some(&0x05) {
+            return Some(at);
+        }
+        at += 1;
+    }
+}
+
+fn prefix(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x26 | 0x2E | 0x36 | 0x3E | 0x64..=0x67 | 0xF0 | 0xF2 | 0xF3
+    )
+}

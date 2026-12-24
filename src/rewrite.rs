@@ -1,4 +1,4 @@
-//! Linear disassembly (iced-x86) and rewriting of the executable sections.
+//! Finding and rewriting the `syscall`s and `fs:` accesses of the executable sections (iced-x86).
 //!
 //! Three ways of handling an instruction:
 //! - `syscall` (0F 05) becomes int3 + nop (2 bytes). The VEH executes the syscall (slow path).
@@ -11,18 +11,20 @@
 //!   flags. An access shorter than the `jmp` takes the linear instructions after it along. What is
 //!   left (branch targets in the way, stack instructions) stays as int3 (the VEH emulates them).
 //!
-//! A window is only used if none of its instructions branches or uses RIP-relative addressing, and if no
-//! jump target falls inside it after the start. Otherwise, int3.
+//! A window is only used if none of its instructions branches or uses RIP-relative addressing, if no
+//! jump target falls inside it after the start, and if its function has no jump to a place not
+//! known. Otherwise, int3.
 //!
-//! Only bytes on instruction boundaries are changed, so 0F 05 inside an
-//! immediate or displacement is not mistaken for a syscall. Constants kept among the code
-//! (OpenSSL's table of P-256 points) are left alone too: they read as invalid instructions,
-//! and nothing between two of those is changed (see [`among_constants`]).
-//!
-//! Limitation: an indirect jump (jmp/call through a register or memory) has no known target,
-//! so it is not checked. musl's code does not generate that pattern in the middle of a window.
+//! Only bytes proven to be instructions are changed: those reached from the places the file says
+//! are code (see [`reach`]). Executable sections also hold constants (OpenSSL's table of P-256
+//! points), and nothing in how such bytes read tells them from code. A `syscall` that is not
+//! proven is a [`Points::suspects`] entry: its page is mapped without execution, and what runs in
+//! it is proven, and patched, when the processor gets there (see [`arrive`] and
+//! `mm::fault`). An `fs:` access that is not proven is left alone: it works as it is, or faults and
+//! is emulated.
 
-use crate::elf::{Elf, Functions, PF_X};
+use crate::elf::layout::{Layout, layout};
+use crate::elf::{Elf, PF_X};
 use crate::fsemu::{self, TEB_FS_OFF};
 use crate::scans::{self, Found};
 use crate::section;
@@ -39,7 +41,13 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
 
+pub mod arrive;
 pub mod built;
+#[cfg(test)]
+mod check;
+pub mod reach;
+
+use reach::{Bits, Known, Reached};
 
 const INT3: u8 = 0xCC;
 const NOP: u8 = 0x90;
@@ -96,13 +104,24 @@ struct Relative {
 struct Scan {
     traps: Vec<Instruction>,
     tramps: Vec<Tramp>,
+    /// Bytes of a `syscall` that may be one or not, as offsets.
+    suspects: Vec<u32>,
 }
 
-/// Instructions of `code` (loaded at `ip0`) that need int3.
-#[cfg(test)]
-pub fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
-    scan(code, ip0).traps
+/// What a rewrite leaves for the others to know.
+#[derive(Default)]
+pub struct Points {
+    /// The int3 sites.
+    pub sites: Vec<Instruction>,
+    /// Where there are bytes of a `syscall` not proven to be one, nor to be something else: the
+    /// page must not run as it is.
+    pub suspects: Vec<u64>,
+    /// Was all of the code read?
+    pub read: bool,
 }
+
+/// Reads the ELF file the code is of: fills the buffer with what is at an offset.
+pub type FileRead<'a> = &'a dyn Fn(u64, &mut [u8]) -> bool;
 
 /// Code already patched in this process or in one it was forked from (the rest of the container's
 /// is in [`built`]): what a `fork` child `exec`ing a program with the same libraries needs, without decoding the code or building the stubs again.
@@ -124,12 +143,14 @@ struct Patched {
     bytes: Vec<u8>,
     /// The int3 points, at the addresses of `addr`.
     sites: Vec<Instruction>,
+    /// See [`Scan::suspects`].
+    suspects: Vec<u32>,
 }
 
 impl Patched {
     /// Patches the code at `addr`, the same bytes this was built from. `None`, with nothing
     /// changed, if the place of the stubs is taken.
-    fn apply(&self, addr: u64) -> Option<Vec<Instruction>> {
+    fn apply(&self, addr: u64) -> Option<Points> {
         let pool = addr.wrapping_add(self.delta);
         let len = self.stubs.len() as u64;
         if !mm::reserve_at(pool, len) {
@@ -156,16 +177,20 @@ impl Patched {
                 .copy_from_slice(&self.bytes[from..from + n]);
             from += n;
         }
-        Some(self.sites_at(addr))
+        Some(self.points_at(addr))
     }
 
-    fn sites_at(&self, addr: u64) -> Vec<Instruction> {
+    fn points_at(&self, addr: u64) -> Points {
         let shift = addr.wrapping_sub(self.addr);
-        self.sites.iter().map(|i| moved(*i, shift)).collect()
+        Points {
+            sites: self.sites.iter().map(|i| moved(*i, shift)).collect(),
+            suspects: self.suspects.iter().map(|&s| addr + u64::from(s)).collect(),
+            read: false,
+        }
     }
 
     /// Maps the pages another process patched, if there are any, with their stubs.
-    fn show(&self, addr: u64, (name, code_len): Key) -> Option<Vec<Instruction>> {
+    fn show(&self, addr: u64, (name, code_len): Key) -> Option<Points> {
         let at = built::pages_at(name, code_len, self.delta)?;
         let pool = addr.wrapping_add(self.delta);
         let len = self.stubs.len() as u64;
@@ -174,7 +199,7 @@ impl Patched {
             if let Ok(mut b) = BLOCKS.write() {
                 b.push((pool, pool + len));
             }
-            self.sites_at(addr)
+            self.points_at(addr)
         })
     }
 
@@ -230,9 +255,6 @@ fn moved(mut i: Instruction, shift: u64) -> Instruction {
 /// what was found in them is looked up without reading them all.
 pub type Origin = [u64; 2];
 
-/// Where functions start in the code at hand, as offsets into it: asked only to disassemble.
-type Starts<'a> = &'a dyn Fn() -> Vec<u64>;
-
 /// The scan of `code`. Also says whether all of `code` was read.
 /// `offset` is where the code is in its file.
 fn scan_at(
@@ -240,12 +262,21 @@ fn scan_at(
     ip0: u64,
     origin: Option<Origin>,
     offset: u64,
-    starts: Starts,
+    file: &Source,
 ) -> (Scan, bool) {
     if let Some(found) = origin.and_then(|o| scans::get(o, code.len())) {
         return (restore(code, ip0, &found), false);
     }
-    let (scan, found) = scan_records(code, ip0, starts);
+    let hash = scans::hash(code);
+    let (scan, found) = match scans::get(hash, code.len()) {
+        Some(found) => (restore(code, ip0, &found), found),
+        None => {
+            let scan = file.scan(code, ip0, offset);
+            let found = found_in(&scan, ip0);
+            scans::put(hash, code.len(), &found);
+            (scan, found)
+        }
+    };
     if let Some(o) = origin {
         scans::put(o, code.len(), &found);
         crate::hostfs::scanned(o[0], code.len() as u64, o[0].wrapping_sub(offset));
@@ -253,43 +284,76 @@ fn scan_at(
     (scan, true)
 }
 
-/// The disassembly of `code`, from the container's cache when these bytes were seen before.
-fn scan(code: &[u8], ip0: u64) -> Scan {
-    scan_records(code, ip0, &Vec::new).0
+/// The file some code is of. What it says of its code is read at most once, and not at all when
+/// the scans are known.
+struct Source<'a> {
+    read: FileRead<'a>,
+    layout: OnceCell<Layout>,
 }
 
-/// [`scan`], with the records the cache keeps of it.
-fn scan_records(code: &[u8], ip0: u64, starts: Starts) -> (Scan, Vec<Found>) {
-    let hash = scans::hash(code);
-    if let Some(found) = scans::get(hash, code.len()) {
-        return (restore(code, ip0, &found), found);
+impl Source<'_> {
+    fn new(read: FileRead) -> Source {
+        Source {
+            read,
+            layout: OnceCell::new(),
+        }
     }
-    let out = disassemble(code, ip0, &starts());
-    let found = found_in(&out, ip0);
-    scans::put(hash, code.len(), &found);
-    (out, found)
+
+    /// The disassembly of `code`, which is at `offset` of the file.
+    fn scan(&self, code: &[u8], ip0: u64, offset: u64) -> Scan {
+        let layout = (self.layout).get_or_init(|| layout(self.read).unwrap_or_default());
+        with_known(layout, self.read, offset, code.len() as u64, |known| {
+            disassemble(code, ip0, known)
+        })
+    }
 }
 
-/// What a scan of `code` finds, without looking in or adding to any cache.
-pub fn records(code: &[u8], starts: &[u64]) -> Vec<Found> {
+/// What `layout` says of the `len` bytes of code at `offset` of the file, for [`reach::reach`].
+pub fn with_known<T>(
+    layout: &Layout,
+    read: FileRead,
+    offset: u64,
+    len: u64,
+    f: impl FnOnce(&Known) -> T,
+) -> T {
+    let end = offset + len;
+    let within = |&(from, to): &(u64, u64)| {
+        let (from, to) = (from.max(offset), to.min(end));
+        (from < to).then(|| (from - offset, to - offset))
+    };
+    let memory = |address: u64, out: &mut [u8]| {
+        let at = layout.offset(address, out.len() as u64);
+        at.is_some_and(|at| read(at, out))
+    };
+    let functions = layout.functions.iter().filter(|x| x.0 >= offset);
+    f(&Known {
+        memory: layout.address(offset).map(|at| (at, &memory as _)),
+        functions: functions.filter_map(within).collect(),
+        entries: (layout.entries.iter())
+            .filter(|&&at| (offset..end).contains(&at))
+            .map(|at| at - offset)
+            .collect(),
+        objects: layout.objects.iter().filter_map(within).collect(),
+    })
+}
+
+/// What a scan of `code`, at `offset` of the file `read` reads, finds, without looking in or adding
+/// to any cache.
+pub fn records(code: &[u8], offset: u64, read: FileRead) -> Vec<Found> {
     // Offsets alone are kept: where the code would be loaded does not change them.
     const AT: u64 = 0x1_0000_0000;
-    found_in(&disassemble(code, AT, starts), AT)
+    found_in(&Source::new(read).scan(code, AT, offset), AT)
 }
 
 fn found_in(out: &Scan, ip0: u64) -> Vec<Found> {
     let offset = |ip: u64| (ip - ip0) as u32;
-    let mut found: Vec<Found> = out
-        .traps
-        .iter()
-        .map(|i| Found {
-            at: offset(i.ip()),
-            begin: scans::TRAP,
-        })
-        .chain(out.tramps.iter().map(|t| Found {
-            at: offset(t.sys.ip()),
-            begin: offset(t.ip),
-        }))
+    let traps = out.traps.iter().map(|i| (offset(i.ip()), scans::TRAP));
+    let tramps = (out.tramps.iter()).map(|t| (offset(t.sys.ip()), offset(t.ip)));
+    let suspects = out.suspects.iter().map(|&at| (at, scans::SUSPECT));
+    let mut found: Vec<Found> = traps
+        .chain(tramps)
+        .chain(suspects)
+        .map(|(at, begin)| Found { at, begin })
         .collect();
     found.sort_unstable_by_key(|f| f.at);
     found
@@ -299,6 +363,10 @@ fn found_in(out: &Scan, ip0: u64) -> Vec<Found> {
 fn restore(code: &[u8], ip0: u64, found: &[Found]) -> Scan {
     let mut out = Scan::default();
     for f in found {
+        if f.begin == scans::SUSPECT {
+            out.suspects.push(f.at);
+            continue;
+        }
         let at = f.at as usize;
         let ins =
             Decoder::with_ip(64, &code[at..], ip0 + u64::from(f.at), DecoderOptions::NONE).decode();
@@ -314,54 +382,40 @@ fn restore(code: &[u8], ip0: u64, found: &[Found]) -> Scan {
             });
         } else {
             let begin = f.begin as usize;
-            // A window holds no function start.
             let before: Vec<Instruction> =
-                instructions(&code[begin..at], ip0 + u64::from(f.begin), &[]).collect();
-            out.tramps.extend(fs_tramp(&ins, &before, &[], code, ip0));
+                instructions(&code[begin..at], ip0 + u64::from(f.begin)).collect();
+            out.tramps
+                .extend(fs_tramp(&ins, &before, &|_, _| false, code, ip0));
         }
     }
     out
 }
 
-fn disassemble(code: &[u8], ip0: u64, starts: &[u64]) -> Scan {
-    let mut out = Scan::default();
-    // Where the decoding fails, in order.
-    let mut invalid = Vec::new();
-    // Direct jump targets: no window may contain one of them after its start.
-    // A function may be called through a pointer, so its start is one too.
-    let mut targets: Vec<u64> = instructions(code, ip0, starts)
-        .inspect(|i| {
-            if i.is_invalid() {
-                invalid.push(i.ip());
-            }
-        })
-        .filter(|i| !i.is_invalid() && detour_direct(i))
-        .map(|i| i.near_branch_target())
-        .chain(starts.iter().map(|s| ip0 + s))
-        .collect();
-    targets.sort_unstable();
-    targets.dedup();
+/// Is there a place in `from..=to` that something may jump to?
+type Lands<'a> = &'a dyn Fn(u64, u64) -> bool;
 
-    // Only the last few instructions are kept: a large binary has tens of millions of them.
-    let mut recent: Vec<Instruction> = Vec::with_capacity(LOOK_BACK + 1);
+fn disassemble(code: &[u8], ip0: u64, known: &Known) -> Scan {
+    let found = reach::reach(code, ip0, known);
+    let mut out = Scan {
+        suspects: suspects(code, &found),
+        ..Scan::default()
+    };
+    let lands =
+        |from: u64, to: u64| (found.targets).any((from - ip0) as usize, (to - ip0) as usize + 1);
     // End of the last fs window: the window after it must not reach into it.
     let mut claimed = 0;
-    for ins in instructions(code, ip0, starts) {
-        if recent.len() == LOOK_BACK {
-            recent.remove(0);
-        }
-        recent.push(ins);
-        if ins.is_invalid()
-            || ((ins.code() == Code::Syscall || ins.segment_prefix() == Register::FS)
-                && among_constants(ins.ip() - ip0, ip0, starts, &invalid))
-        {
-            continue;
-        }
+    for &at in &found.sites {
+        let recent = leading(code, ip0, &found.starts, at as usize);
+        let ins = *recent.last().expect("the site itself");
+        // Some jump of the function may lead into the middle of a window.
+        let alone = found.wanders(known, at);
         if ins.code() == Code::Syscall {
-            let mut found = window(&recent, recent.len() - 1, &targets, code, ip0);
+            let mut tramp = (!alone)
+                .then(|| window(&recent, recent.len() - 1, &lands, code, ip0))
+                .flatten();
             if !emulates_fs() {
                 // The syscall comes first: an fs: access left alone still works.
-                while let Some(begin) = found.as_ref().map(|t| t.ip)
+                while let Some(begin) = tramp.as_ref().map(|t| t.ip)
                     && out
                         .tramps
                         .last()
@@ -371,16 +425,18 @@ fn disassemble(code: &[u8], ip0: u64, starts: &[u64]) -> Scan {
                     claimed = out.tramps.last().map_or(0, |t| t.ret);
                 }
             }
-            match found.take().filter(|t| t.ip >= claimed) {
+            match tramp.take().filter(|t| t.ip >= claimed) {
                 Some(t) => out.tramps.push(t),
                 None => out.traps.push(ins),
             }
-        } else if ins.segment_prefix() == Register::FS {
-            let found = fs_tramp(&ins, &[], &targets, code, ip0).or_else(|| {
-                let before = preceding(&recent, claimed)?;
-                fs_tramp(&ins, before, &targets, code, ip0)
-            });
-            match found {
+        } else {
+            let tramp = fs_tramp(&ins, &[], &lands, code, ip0)
+                .or_else(|| {
+                    let before = preceding(&recent, claimed)?;
+                    fs_tramp(&ins, before, &lands, code, ip0)
+                })
+                .filter(|t| !alone || (t.ip, t.ret) == (ins.ip(), ins.next_ip()));
+            match tramp {
                 Some(t) => {
                     claimed = t.ret;
                     out.tramps.push(t);
@@ -393,26 +449,57 @@ fn disassemble(code: &[u8], ip0: u64, starts: &[u64]) -> Scan {
     out
 }
 
-/// How far to each side of an instruction [`among_constants`] looks for a place where the
-/// decoding fails. Code has none; in random bytes about one instruction in a dozen is one.
-const AROUND: u64 = 256;
-
-/// Is what reads as an instruction at offset `at` part of constants kept among the code? It is if
-/// the decoding fails both before it and after it: code with constants only on one side of it is
-/// still code. Only asked of a file that says where its functions start: the look does not leave
-/// the function (and what follows it up to the next one).
-fn among_constants(at: u64, ip0: u64, starts: &[u64], invalid: &[u64]) -> bool {
-    if starts.is_empty() {
-        return false;
+/// The instruction at `at` and the few in a row that lead to it, in order.
+fn leading(code: &[u8], ip0: u64, starts: &Bits, mut at: usize) -> Vec<Instruction> {
+    let decode = |at: usize| {
+        let bytes = &code[at..code.len().min(at + 15)];
+        Decoder::with_ip(64, bytes, ip0 + at as u64, DecoderOptions::NONE).decode()
+    };
+    let mut out = vec![decode(at)];
+    while out.len() < LOOK_BACK {
+        let Some(from) = (at.saturating_sub(15)..at).rev().find(|&p| starts.has(p)) else {
+            break;
+        };
+        let i = decode(from);
+        if from + i.len() != at {
+            break;
+        }
+        out.push(i);
+        at = from;
     }
-    let next = starts.partition_point(|&s| s <= at);
-    let low = next.checked_sub(1).map_or(0, |k| starts[k]);
-    let from = ip0 + at.saturating_sub(AROUND).max(low);
-    let high = starts.get(next).map_or(u64::MAX, |&s| ip0 + s);
-    let to = (ip0 + at + AROUND).min(high);
-    let after = invalid.partition_point(|&i| i <= ip0 + at);
-    let before = after.checked_sub(1).map(|k| invalid[k]);
-    before.is_some_and(|i| i >= from) && invalid.get(after).is_some_and(|&i| i < to)
+    out.reverse();
+    out
+}
+
+/// The bytes of a `syscall` in `code` that are not inside instructions found.
+fn suspects(code: &[u8], found: &Reached) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(next) = reach::syscall_bytes(&code[at..]) {
+        at += next;
+        let inside = found.covered.has(at) && found.covered.has(at + 1);
+        if !inside && !pushed(code, at, found) {
+            out.push(at as u32);
+        }
+        at += 1;
+    }
+    out
+}
+
+/// Is what is at `at` the number an entry of the PLT pushes: `push imm32` and a jump to the start
+/// of the table, which is known? Only the entry itself leads there, through a pointer.
+fn pushed(code: &[u8], at: usize, found: &Reached) -> bool {
+    let Some(entry) = at.checked_sub(1).and_then(|p| code.get(p..p + 11)) else {
+        return false;
+    };
+    let jump = match entry {
+        [0x68, _, _, _, _, 0xE9, ..] => 6,
+        [0x68, _, _, _, _, 0xF2, 0xE9, ..] => 7,
+        _ => return false,
+    };
+    let distance = i32::from_le_bytes(entry[jump..jump + 4].try_into().expect("4 bytes"));
+    let to = (at - 1 + jump + 4).checked_add_signed(distance as isize);
+    to.is_some_and(|to| to < code.len() && found.starts.has(to))
 }
 
 /// Is every `fs:` access rewritten or emulated? Not when the FS register can hold the guest's
@@ -426,81 +513,9 @@ fn emulates_fs() -> bool {
 /// Instructions kept behind the current one: a window covers `JMP_LEN` bytes, at most one each.
 const LOOK_BACK: usize = JMP_LEN as usize + 1;
 
-/// The instructions of `code` in a row. The decoding starts anew at each of `starts` (sorted
-/// offsets of functions): what would run across one is not code, but constants. A `nop` that runs
-/// across one is kept: it is padding, and the unwind entry of a signal return starts in it, one
-/// byte before the code.
-fn instructions<'a>(
-    code: &'a [u8],
-    ip0: u64,
-    starts: &'a [u64],
-) -> impl Iterator<Item = Instruction> + 'a {
-    let mut decoder = Decoder::with_ip(64, code, ip0, DecoderOptions::NONE);
-    let mut next_start = 0;
-    let go = move |decoder: &mut Decoder, at: usize| {
-        decoder.set_position(at).expect("inside the code");
-        decoder.set_ip(ip0 + at as u64);
-    };
-    std::iter::from_fn(move || {
-        loop {
-            while ignored_rex(&code[decoder.position()..]) {
-                let next = decoder.position() + 1;
-                go(&mut decoder, next);
-            }
-            if !decoder.can_decode() {
-                return None;
-            }
-            let at = decoder.position() as u64;
-            let instruction = decoder.decode();
-            while starts.get(next_start).is_some_and(|&s| s <= at) {
-                next_start += 1;
-            }
-            match starts.get(next_start) {
-                Some(&s)
-                    if s < decoder.position() as u64
-                        && s < code.len() as u64
-                        && instruction.mnemonic() != Mnemonic::Nop =>
-                {
-                    go(&mut decoder, s as usize);
-                }
-                _ => return Some(instruction),
-            }
-        }
-    })
-}
-
-/// Does `code` start with a REX prefix that another prefix follows? The processor ignores it and no
-/// assembler writes it: the decoding is out of step, after constants kept among the code, and this
-/// byte ends the instruction before. Libgcrypt has such a table before a function: the `0x48` of its
-/// `sub rsp, 0x48` read as the start of the `fs:` load that follows, which a trampoline there would
-/// have cut in two.
-fn ignored_rex(code: &[u8]) -> bool {
-    matches!(
-        code,
-        [
-            0x40..=0x4F,
-            0x26 | 0x2E | 0x36 | 0x3E | 0x40
-                ..=0x4F | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3,
-            ..
-        ]
-    )
-}
-
-/// Is there a jump target in `from..=to`? (`targets` is sorted.)
-fn lands_in(targets: &[u64], from: u64, to: u64) -> bool {
-    let at = targets.partition_point(|&t| t < from);
-    targets.get(at).is_some_and(|&t| t <= to)
-}
-
-/// Direct branch (call, jmp or jcc with a fixed target in the code).
-fn detour_direct(i: &Instruction) -> bool {
-    matches!(
-        i.flow_control(),
-        FlowControl::Call | FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
-    ) && matches!(
-        i.op0_kind(),
-        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
-    )
+/// The instructions of `code` in a row.
+fn instructions(code: &[u8], ip0: u64) -> impl Iterator<Item = Instruction> {
+    Decoder::with_ip(64, code, ip0, DecoderOptions::NONE).into_iter()
 }
 
 /// The instructions before the last one of `recent` that a window can take along to reach the
@@ -536,7 +551,7 @@ fn copyable(i: &Instruction) -> bool {
 }
 
 /// Window of at least 5 bytes ending at the syscall `all[k]`, or None if it is not possible.
-fn window(all: &[Instruction], k: usize, targets: &[u64], code: &[u8], ip0: u64) -> Option<Tramp> {
+fn window(all: &[Instruction], k: usize, lands: Lands, code: &[u8], ip0: u64) -> Option<Tramp> {
     let sys = all[k];
     let ret = sys.ip() + sys.len() as u64;
     let mut j = k;
@@ -551,7 +566,7 @@ fn window(all: &[Instruction], k: usize, targets: &[u64], code: &[u8], ip0: u64)
     }
     let begin = all[j].ip();
     // A jump target inside (begin, syscall] would make the stub be entered in the middle.
-    if lands_in(targets, begin + 1, sys.ip()) {
+    if lands(begin + 1, sys.ip()) {
         return None;
     }
     let a = (begin - ip0) as usize;
@@ -571,7 +586,7 @@ fn window(all: &[Instruction], k: usize, targets: &[u64], code: &[u8], ip0: u64)
 fn fs_tramp(
     ins: &Instruction,
     before: &[Instruction],
-    targets: &[u64],
+    lands: Lands,
     code: &[u8],
     ip0: u64,
 ) -> Option<Tramp> {
@@ -593,12 +608,12 @@ fn fs_tramp(
     }
     // The window: the access plus, if it is too short for the jmp, what follows it.
     let mut ret = ins.next_ip();
-    let mut after = instructions(&code[(ret - ip0) as usize..], ret, &[]);
+    let mut after = instructions(&code[(ret - ip0) as usize..], ret);
     while ret - begin < JMP_LEN {
         let next = after.next().filter(copyable)?;
         ret = next.next_ip();
     }
-    if lands_in(targets, begin + 1, ret - 1) {
+    if lands(begin + 1, ret - 1) {
         return None;
     }
     // A load into a register the address does not use takes the base in it: nothing on the stack.
@@ -848,7 +863,7 @@ pub fn blocks_from(n: usize) -> Vec<(u64, u64)> {
 
 /// Rewrites the executable sections of an image loaded at `base`, read from `file`, and returns
 /// the points.
-pub fn rewrite(elf: &Elf, base: u64, file: &[u8]) -> Result<Vec<Instruction>, String> {
+pub fn rewrite(elf: &Elf, base: u64, file: &[u8]) -> Points {
     let read = |at: u64, out: &mut [u8]| {
         let bytes = usize::try_from(at)
             .ok()
@@ -856,55 +871,48 @@ pub fn rewrite(elf: &Elf, base: u64, file: &[u8]) -> Result<Vec<Instruction>, St
         bytes.map(|b| out.copy_from_slice(b)).is_some()
     };
     let code = crate::elf::code_ranges(read);
-    let functions = || crate::elf::function_starts(read);
-    let mut found = Vec::new();
+    let mut all = Points::default();
     for seg in elf.segments.iter().filter(|s| s.flags & PF_X != 0) {
         let at = base + seg.vaddr;
-        let code = code.as_deref();
-        found.extend(rewrite_code(at, seg.filesz, seg.offset, code, None, &functions).0);
+        let found = rewrite_code(at, seg.filesz, seg.offset, code.as_deref(), None, &read);
+        all.sites.extend(found.sites);
+        all.suspects.extend(found.suspects);
     }
-    Ok(found)
+    all
 }
 
-/// [`rewrite_from`] of the parts of `addr..addr+len`, which shows the file from `offset` on, that
-/// are in `code` (see [`crate::elf::code_ranges`]); all of it when the file does not say.
+/// Rewrites the parts of `addr..addr+len` (RW memory already filled), which shows the file `read`
+/// reads from `offset` on, that are in `code` (see [`crate::elf::code_ranges`]); all of it when the
+/// file does not say.
 pub fn rewrite_code(
     addr: u64,
     len: u64,
     offset: u64,
     code: Option<&[(u64, u64)]>,
     origin: Option<Origin>,
-    functions: &dyn Fn() -> Option<Functions>,
-) -> (Vec<Instruction>, bool) {
-    // Read at most once, and not at all when the scans are known.
-    let kept = OnceCell::new();
-    let starts_in = |from: u64, to: u64| {
-        kept.get_or_init(functions)
-            .as_ref()
-            .map_or_else(Vec::new, |f| f.within(from, to))
-    };
-    let Some(code) = code else {
-        let starts = || starts_in(offset, offset + len);
-        return rewrite_from(addr, len as usize, origin, offset, &starts, false);
-    };
-    let (mut sites, mut read) = (Vec::new(), false);
+    read: FileRead,
+) -> Points {
+    let file = Source::new(read);
+    let whole = [(offset, offset + len)];
+    let code = code.unwrap_or(&whole);
+    let mut all = Points::default();
     let alone = parts(code, offset, len).count() == 1;
     for (from, to) in parts(code, offset, len) {
         let skip = from - offset;
         let origin = origin.map(|[at, size]| [at + skip, size]);
-        let starts = || starts_in(from, to);
-        let (found, all) = rewrite_from(
+        let found = rewrite_from(
             addr + skip,
             (to - from) as usize,
             origin,
             from,
-            &starts,
+            &file,
             alone,
         );
-        sites.extend(found);
-        read |= all;
+        all.sites.extend(found.sites);
+        all.suspects.extend(found.suspects);
+        all.read |= found.read;
     }
-    (sites, read)
+    all
 }
 
 /// The parts of `code` in the `len` bytes of the file from `offset` on.
@@ -922,7 +930,7 @@ pub fn show(
     offset: u64,
     code: Option<&[(u64, u64)]>,
     origin: Option<Origin>,
-) -> Option<Vec<Instruction>> {
+) -> Option<Points> {
     let mut parts = parts(code?, offset, len);
     let (from, to) = parts.next().filter(|_| parts.next().is_none())?;
     let ([at, size], skip) = (origin?, from - offset);
@@ -946,21 +954,16 @@ fn known(key: Key, trampolines: bool) -> Option<Arc<Patched>> {
     })
 }
 
-/// Rewrites `addr..addr+len` (RW memory already filled) and returns the int3 points.
-pub fn rewrite_range(addr: u64, len: usize) -> Vec<Instruction> {
-    rewrite_from(addr, len, None, 0, &Vec::new, false).0
-}
-
-/// [`rewrite_range`] of memory that shows `origin`. Also says whether the whole range was read.
+/// Rewrites `addr..addr+len`, which shows `origin`.
 /// `alone`: no other code of the mapping is patched.
 fn rewrite_from(
     addr: u64,
     len: usize,
     origin: Option<Origin>,
     offset: u64,
-    starts: Starts,
+    file: &Source,
     alone: bool,
-) -> (Vec<Instruction>, bool) {
+) -> Points {
     // SAFETY: the caller guarantees the range is readable and writable guest memory.
     // Borrowed only while scanning: what follows writes over it.
     let code = unsafe { mem::slice(addr, len) };
@@ -969,14 +972,15 @@ fn rewrite_from(
     let key = (name, len);
     let trampolines = env::var_os(VAR_WITHOUT_TRAMP).is_none();
     if let Some(p) = known(key, trampolines)
-        && let Some(sites) = p.apply(addr)
+        && let Some(mut points) = p.apply(addr)
     {
         if alone && origin.is_some() {
             p.share(addr, key);
         }
-        return (sites, read);
+        points.read = read;
+        return points;
     }
-    let (scan, all) = scan_at(code, addr, origin, offset, starts);
+    let (scan, all) = scan_at(code, addr, origin, offset, file);
     read |= all;
     let mut traps = scan.traps;
     let tramps = scan.tramps;
@@ -1016,11 +1020,17 @@ fn rewrite_from(
             writes,
             bytes,
             sites: traps.clone(),
+            suspects: scan.suspects.clone(),
         });
         built::put(name, len, &patched);
         keep(key, patched);
     }
-    (traps, read)
+    let suspects = scan.suspects.iter().map(|&s| addr + u64::from(s));
+    Points {
+        sites: traps,
+        suspects: suspects.collect(),
+        read,
+    }
 }
 
 fn keep(key: Key, patched: Arc<Patched>) {
@@ -1030,25 +1040,6 @@ fn keep(key: Key, patched: Arc<Patched>) {
         kept.remove(0);
     }
     kept.push((key, patched));
-}
-
-/// Rewrite that can be undone (code generated by the program): int3 only, and returns the
-/// original bytes of each point. RW memory already filled; only instructions that start before
-/// `until` count.
-pub fn points(addr: u64, len: usize, until: u64) -> Vec<(Instruction, Vec<u8>)> {
-    // SAFETY: the caller guarantees the range is readable and writable guest memory.
-    let code = unsafe { mem::slice(addr, len) }.to_vec();
-    let Scan { traps, tramps } = scan(&code, addr);
-    traps
-        .into_iter()
-        .chain(tramps.into_iter().map(|t| t.sys).filter(needs_trap))
-        .filter(|i| i.ip() < until)
-        .map(|i| {
-            let a = (i.ip() - addr) as usize;
-            trap_in_place(i.ip(), i.len());
-            (i, code[a..a + i.len()].to_vec())
-        })
-        .collect()
 }
 
 /// Must this instruction trap where it has no trampoline?
@@ -1164,8 +1155,13 @@ fn allocate_block(len: u64, ips: &[u64], end: u64) -> Option<u64> {
     {
         return Some(at);
     }
-    // 2) ET_EXEC (outside the arena): below the image, or well past it (the gap after the
-    // image belongs to its other segments and to brk).
+    // 2) ET_EXEC (outside the arena).
+    allocate_outside(len, ips, end)
+}
+
+/// The same outside the arena: below the image, or well past it (the gap after the image belongs
+/// to its other segments and to brk).
+pub fn allocate_outside(len: u64, ips: &[u64], end: u64) -> Option<u64> {
     let step = 0x10_0000;
     let first = ips.iter().min().copied().unwrap_or(end);
     let below = (1..=256).map_while(|i| (first & !(GRAN - 1)).checked_sub(len + i * step));
@@ -1192,13 +1188,52 @@ fn allocate_block(len: u64, ips: &[u64], end: u64) -> Option<u64> {
 }
 
 /// JMP rel32 reaches -2 GB to +2 GB: every point must be within 2 GB of the block.
-fn in_range(block: u64, ips: &[u64]) -> bool {
+pub fn in_range(block: u64, ips: &[u64]) -> bool {
     ips.iter().all(|&ip| block.abs_diff(ip) < 0x7000_0000)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The disassembly of `code`, whose first byte is known to be an instruction, as are the
+    /// `functions`.
+    fn scan_known(code: &[u8], ip0: u64, functions: &[(u64, u64)]) -> Scan {
+        let mut entries = vec![0];
+        entries.extend(functions.iter().map(|f| f.0));
+        entries.dedup();
+        let known = Known {
+            memory: None,
+            functions: functions.to_vec(),
+            entries,
+            objects: Vec::new(),
+        };
+        disassemble(code, ip0, &known)
+    }
+
+    /// The same of code that goes on with a `ret`. What the caches keep of it gives the same.
+    fn scan(code: &[u8], ip0: u64) -> Scan {
+        let mut code = code.to_vec();
+        code.push(0xC3);
+        let s = scan_known(&code, ip0, &[]);
+        let again = restore(&code, ip0, &found_in(&s, ip0));
+        let of = |s: &Scan| {
+            let tramps = s.tramps.iter();
+            (
+                tramps
+                    .map(|t| (t.ip, t.ret, t.body.clone()))
+                    .collect::<Vec<_>>(),
+                s.traps.clone(),
+                s.suspects.clone(),
+            )
+        };
+        assert_eq!(of(&s), of(&again));
+        s
+    }
+
+    fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
+        scan(code, ip0).traps
+    }
 
     #[test]
     fn isolated_syscall_becomes_site() {
@@ -1209,50 +1244,50 @@ mod tests {
     }
 
     #[test]
-    fn the_decoding_starts_anew_at_a_function() {
-        // Constants that read as the start of `mov rax, imm64`, then a function.
-        let code = [0x48, 0xB8, 0xb8, 39, 0, 0, 0, 0x0f, 0x05, 0xc3];
-        assert!(records(&code, &[]).is_empty());
-        assert_eq!(records(&code, &[2])[0].at, 7);
-        // `nop dword [rax]`, then `mov eax, 15; syscall`, with a start on the last byte of the
-        // nop: the window still begins at the mov.
-        let code = [0x0f, 0x1f, 0x40, 0x00, 0xb8, 15, 0, 0, 0, 0x0f, 0x05, 0xc3];
-        assert_eq!(records(&code, &[3])[0].begin, 4);
+    fn what_nothing_says_is_code_is_left_alone() {
+        // A function of one `ret`, then what reads as `mov eax, 1; syscall; ret`, then a function
+        // that does the same.
+        let call = [0xB8, 0x01, 0, 0, 0, 0x0F, 0x05, 0xC3];
+        let mut code = vec![0xC3];
+        code.extend(call);
+        code.extend(call);
+        let s = scan_known(&code, 0x1000, &[(0, 1), (9, 17)]);
+        let at: Vec<u64> = s.tramps.iter().map(|t| t.ip).collect();
+        assert_eq!(at, [0x1009]);
+        assert!(s.traps.is_empty());
+        // Whether that one is a `syscall` is for whoever gets there to say.
+        assert_eq!(s.suspects, [6]);
     }
 
     #[test]
     fn a_table_before_a_function_does_not_move_its_fs_load() {
-        // The end of a table, `sub rsp, 0x48` (which the table's last byte swallows), then
+        // The end of a table, `sub rsp, 0x48` (which the table's last byte would swallow), then
         // `mov rax, fs:[0x28]`.
         let code = [
-            0x0B, 0x48, 0x83, 0xEC, 0x48, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0, 0xC3,
+            0xC3, 0x0B, 0x48, 0x83, 0xEC, 0x48, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0, 0xC3,
         ];
-        let fs: Vec<u64> = instructions(&code, 0x1000, &[])
-            .filter(|i| i.segment_prefix() == Register::FS)
-            .map(|i| i.ip())
-            .collect();
-        assert_eq!(fs, [0x1005]);
+        let s = scan_known(&code, 0x1000, &[(0, 1), (2, 16)]);
+        assert_eq!(s.tramps.len(), 1);
+        assert_eq!(s.tramps[0].ip, 0x1006);
     }
 
     #[test]
-    fn constants_after_a_function_are_left_alone() {
-        // A function of one `ret`, then a table with bytes no instruction starts with (`06`) on
-        // both sides of what reads as `mov eax, 1; syscall`, then a function that does the same
-        // and has a table after it.
-        let call = [0xB8, 0x01, 0, 0, 0, 0x0F, 0x05];
-        let mut code = vec![0xC3, 0x06, 0x06, 0x06, 0x06];
-        code.extend(call);
-        code.extend([0x06, 0x06, 0x06, 0x06, 0xC3]);
-        let function = code.len() as u64;
-        code.extend(call);
-        code.extend([0xC3, 0x06, 0x06, 0x06, 0x06]);
-        let found: Vec<u32> = records(&code, &[0, function])
-            .iter()
-            .map(|f| f.at)
-            .collect();
-        assert_eq!(found, [function as u32 + 5]);
-        // A file that does not say where its functions are is read as before.
-        assert_eq!(records(&code, &[]).len(), 2);
+    fn a_jump_to_a_place_not_known_leaves_no_window_in_its_function() {
+        // mov eax, 1 ; syscall ; jmp [rsi+rax*8]: the jump may lead to the syscall.
+        let code = [0xB8, 0x01, 0, 0, 0, 0x0F, 0x05, 0xFF, 0x24, 0xC6];
+        let s = scan_known(&code, 0x1000, &[(0, 10)]);
+        assert!(s.tramps.is_empty());
+        assert_eq!(s.traps[0].ip(), 0x1005);
+    }
+
+    #[test]
+    fn the_number_a_plt_entry_pushes_is_not_suspect() {
+        // ret (start of the table) ; push 0x50F ; jmp to the start
+        let code = [0xC3, 0x68, 0x0F, 0x05, 0, 0, 0xE9, 0xF5, 0xFF, 0xFF, 0xFF];
+        assert!(scan_known(&code, 0x1000, &[(0, 1)]).suspects.is_empty());
+        // The same with a jump elsewhere.
+        let code = [0xC3, 0x68, 0x0F, 0x05, 0, 0, 0xE9, 0xF6, 0xFF, 0xFF, 0xFF];
+        assert_eq!(scan_known(&code, 0x1000, &[(0, 1)]).suspects, [2]);
     }
 
     #[test]
@@ -1282,12 +1317,6 @@ mod tests {
         assert!(t.body.windows(4).any(|w| w == [0x48, 0x8B, 0x04, 0x18]));
         assert!(!t.body.starts_with(&LEA_RED_ZONE_LOW));
         assert!(t.body.ends_with(&[0x48, 0x85, 0xD2]));
-        // The same bytes again come from the cache, with the same stub.
-        let again = scan(&code, 0x3000);
-        assert_eq!(
-            (again.tramps[0].ret, &again.tramps[0].body),
-            (t.ret, &t.body)
-        );
     }
 
     #[test]
@@ -1313,8 +1342,6 @@ mod tests {
         let c = finish(t, 0x9000);
         let disp = i32::from_le_bytes(c[3..7].try_into().unwrap());
         assert_eq!(0x9007u64.wrapping_add_signed(disp.into()), 0x6107);
-        // The same bytes again come from the cache, with the same stub.
-        assert_eq!(finish(&scan(&code, 0x6000).tramps[0], 0x9000), c);
     }
 
     #[test]
@@ -1354,14 +1381,12 @@ mod tests {
     }
 
     #[test]
-    fn absolute_fs_with_jump_target_inside_stays_int3() {
+    fn absolute_fs_with_jump_target_inside_gets_no_window() {
         // je +1 (target = middle of the fs:) ; mov rax, fs:[0x28]
         let code = [
             0x74, 0x01, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0, 0xC3,
         ];
-        let s = scan(&code, 0x2000);
-        assert!(s.tramps.is_empty());
-        assert_eq!(s.traps.len(), 1);
+        assert!(scan(&code, 0x2000).tramps.is_empty());
     }
 
     #[test]

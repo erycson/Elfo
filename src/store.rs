@@ -67,7 +67,7 @@ pub fn is_untagged(name: &str) -> bool {
 }
 
 /// What is stored beside the tar of an image.
-const BESIDE: [&str; 5] = ["name", "meta", "digest", "flat", "scans"];
+const BESIDE: [&str; 6] = ["name", "meta", "digest", "flat", "scans", "scans2"];
 
 /// Deletes the image kept under `name`.
 pub fn remove(name: &str) -> Result<(), String> {

@@ -521,8 +521,10 @@ fn map_image(elf: &Elf, data: &Arc<Vec<u8>>, kept: &mut Vec<Loaded>) -> Result<u
         None => {
             let base = elf_image::load(elf, data)?;
             let blocks = rewrite::block_count();
-            veh::add_sites(rewrite::rewrite(elf, base, data)?);
+            let found = rewrite::rewrite(elf, base, data);
+            veh::add_sites(found.sites);
             elf_image::protect(elf, base)?;
+            mm::gate(&found.suspects);
             let mut ranges = vec![elf_image::extent(elf, base)];
             ranges.extend(rewrite::blocks_from(blocks));
             // A large file is not kept read, so no execve would find it again.
@@ -677,7 +679,12 @@ fn record_image(elf: &Elf, base: u64, name: &str) {
     for s in &elf.segments {
         let start = (base + s.vaddr) & !(PAGE_SIZE - 1);
         let end = (base + s.vaddr + s.memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        mm::record(start, end - start, protection(s.flags), name);
+        let prot = protection(s.flags);
+        mm::record(start, end - start, prot, name);
+        if s.flags & (PF_W | PF_X) == PF_W | PF_X {
+            // Each page is writable or runs, as in any memory of the program that is both.
+            mm::mprotect(start, end - start, prot);
+        }
     }
 }
 

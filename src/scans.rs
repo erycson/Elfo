@@ -12,11 +12,13 @@ pub mod stored;
 pub struct Found {
     /// The `syscall` or `fs:` instruction.
     pub at: u32,
-    /// Start of its trampoline window, or [`TRAP`] for an int3.
+    /// Start of its trampoline window, [`TRAP`] for an int3 or [`SUSPECT`].
     pub begin: u32,
 }
 
 pub const TRAP: u32 = u32::MAX;
+/// In place of [`Found::begin`]: the bytes of a `syscall`, not known to be one.
+pub const SUSPECT: u32 = u32::MAX - 1;
 
 /// Most scans kept; beyond that, further code is just disassembled every time.
 const MOST: usize = 4096;

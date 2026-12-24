@@ -2,6 +2,8 @@
 //! runs the matching syscall or fs: access, then resumes execution.
 //! On x64 Windows reports `Rip` pointing at the int3 itself.
 
+use crate::mm::Fault;
+use crate::rewrite::arrive;
 use crate::signals::{self, Info, delivery};
 use crate::sites::Sites;
 use crate::{fsemu, process, sys, threads, trace};
@@ -43,6 +45,11 @@ pub fn add_sites(list: Vec<Instruction>) {
 /// The original bytes are back: the site ceases to exist.
 pub fn remove_site(ip: u64) {
     SITES.write().expect("sites table poisoned").remove(ip);
+}
+
+/// The original instruction of the site at `ip`.
+pub fn site(ip: u64) -> Option<Instruction> {
+    SITES.read().ok().and_then(|s| s.get(ip).copied())
 }
 
 /// execve: the old program's sites cease to exist, except those of the images that stay.
@@ -134,15 +141,40 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
         };
         {
             let _d = threads::enter();
-            if let Some(step) = crate::mm::missing_rwx(addr, kind, ctx.Rip) {
-                // Write to the very page that is executing: an instruction with everything unprotected.
-                if step {
-                    ctx.EFlags |= 0x100;
+            match crate::mm::fault(addr, kind, ctx.Rip, ctx.Rsp) {
+                Some(Fault::Retry) => return CONTINUE_EXECUTION,
+                Some(Fault::Go(rip)) => {
+                    ctx.Rip = rip;
+                    return CONTINUE_EXECUTION;
                 }
-                return CONTINUE_EXECUTION;
+                // One instruction with everything unprotected.
+                Some(Fault::Step(rip, rsp)) => {
+                    (ctx.Rip, ctx.Rsp) = (rip, rsp);
+                    ctx.EFlags |= 0x100;
+                    return CONTINUE_EXECUTION;
+                }
+                Some(Fault::Illegal) => {
+                    drop(_d);
+                    let rip = ctx.Rip;
+                    return fail(ctx, signals::SIGILL, 2, rip);
+                }
+                None => {}
             }
             if crate::mm::missing(addr) {
                 return CONTINUE_EXECUTION;
+            }
+            // An `fs:` access that was not rewritten, where the register cannot be loaded.
+            if code == EXCEPTION_ACCESS_VIOLATION
+                && kind != 8
+                && let Some(done) = fsemu::access(ctx, addr)
+            {
+                return done.map_or_else(
+                    |e| {
+                        eprintln!("[loader] {e} (at 0x{:x})", ctx.Rip);
+                        std::process::exit(134)
+                    },
+                    |()| CONTINUE_EXECUTION,
+                );
             }
         }
         let beyond = {
@@ -169,7 +201,7 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
         && ctx.Rip == threads::hijack_address()
         && let Some((rip, rsp)) = threads::take_hijack()
     {
-        (ctx.Rip, ctx.Rsp) = (rip, rsp);
+        (ctx.Rip, ctx.Rsp) = arrive::original(rip, rsp).unwrap_or((rip, rsp));
         let _d = threads::enter();
         delivery::divert(ctx, None);
         return CONTINUE_EXECUTION;
@@ -194,7 +226,7 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     let found = {
         let _d = threads::enter();
-        SITES.read().ok().and_then(|s| s.get(ctx.Rip).copied())
+        self::site(ctx.Rip)
     };
     if found.is_none() {
         // Another thread may have undone or redone the site between the int3 and the lookup.
@@ -209,6 +241,7 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
         if threads::in_module(rip) {
             return CONTINUE_SEARCH;
         }
+        settle(ctx);
         ctx.Rip += 1;
         return fail(ctx, signals::SIGTRAP, SI_KERNEL, 0);
     };
@@ -224,6 +257,12 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
             }
         );
     }
+    let mut site = site;
+    if site.code() != Code::Jmp_rel32_64
+        && let Some((of, _)) = arrive::original(site.ip(), 0)
+    {
+        site.set_ip(of);
+    }
     if let Err(e) = trap(ctx, &site) {
         eprintln!("[loader] {e} (at 0x{:x})", site.ip());
         std::process::exit(134);
@@ -231,11 +270,19 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
     CONTINUE_EXECUTION
 }
 
+/// From a copy of code to the program's own.
+fn settle(ctx: &mut CONTEXT) {
+    if let Some((rip, rsp)) = arrive::original(ctx.Rip, ctx.Rsp) {
+        (ctx.Rip, ctx.Rsp) = (rip, rsp);
+    }
+}
+
 /// Fault in the guest's own code: becomes a signal. A loader or Windows fault goes on.
 fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
     if threads::in_module(ctx.Rip) {
         return CONTINUE_SEARCH;
     }
+    settle(ctx);
     let _d = threads::enter();
     let mut info = Info::new(signal, code, 0);
     info.value = address;
