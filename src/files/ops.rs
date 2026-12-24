@@ -828,6 +828,7 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
         |g| inotify::event(inotify::IN_CREATE, g, false),
         |g| {
             not_virtual(g)?;
+            may_name(g)?;
             with(|t| {
                 if let Some(key) = ram_key(t, g) {
                     if t.ram.contains_key(&key) {
@@ -1189,16 +1190,29 @@ pub fn truncate_path(path: &str, len: u64) -> Result<(), i64> {
     })
 }
 
+/// A new name by a user other than root: the folder's w and x, after a taken name (see
+/// `cred::create`). Root needs none, and is spared the lookup.
+fn may_name(g: &str) -> Result<(), i64> {
+    if crate::cred::root() {
+        return Ok(());
+    }
+    crate::cred::create(g)
+}
+
 /// mknod: regular file, FIFO and the socket node; devices give EPERM (only root creates them).
 pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
     // S_IFSOCK is the node created by the bind of an AF_UNIX socket.
     const S_IFSOCK: u32 = 0o140000;
     const S_IFIFO: u32 = 0o010000;
+    const S_IFCHR: u32 = 0o020000;
+    const S_IFBLK: u32 = 0o060000;
+    // Linux judges the type before the path, and the right to make a device after the folder's.
     let kind = match mode & S_IFMT {
-        0 | S_IFREG => S_IFREG,
-        S_IFSOCK => S_IFSOCK,
-        S_IFIFO => S_IFIFO,
-        _ => return Err(-EPERM),
+        0 => Some(S_IFREG),
+        k @ (S_IFREG | S_IFSOCK | S_IFIFO) => Some(k),
+        S_IFCHR | S_IFBLK => None,
+        S_IFDIR => return Err(-EPERM),
+        _ => return Err(-EINVAL),
     };
     with_warning(
         dirfd,
@@ -1207,6 +1221,10 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
         |g| inotify::event(inotify::IN_CREATE, g, false),
         |g| {
             not_virtual(g)?;
+            may_name(g)?;
+            let Some(kind) = kind else {
+                return Err(-EPERM);
+            };
             with(|t| {
                 let perm = mode & 0o7777 & !t.umask;
                 if let Some(key) = ram_key(t, g) {

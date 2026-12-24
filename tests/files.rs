@@ -168,6 +168,12 @@ fn a_descriptor_of_a_directory_follows_it_and_not_the_name() {
     in_every_mount("dirfollow", "dirfollow ok\n");
 }
 
+/// A user other than root needs w and x on the folder for every call that makes a name.
+#[test]
+fn making_a_name_takes_the_right_to_write_in_its_folder() {
+    in_every_mount("newnames", "newnames ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));

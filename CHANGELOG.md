@@ -50,6 +50,9 @@ All notable changes to this project are written here. The format follows
   "Permission denied" when the machine is busy, or when the two containers share a volume.
 - `mknod`, `mkfifo`, `bind` of a UNIX socket and `symlink` by a user other than root give the new
   name to that user instead of root, and `mknod` keeps the mode of a regular file.
+- `mknod`, `mkfifo`, `bind` of a UNIX socket and `symlink` by a user other than root are refused with
+  "Permission denied" in a folder the user may not write in and search, as `open` and `mkdir`
+  already were. `mknod` of an unknown type answers "Invalid argument".
 - A descriptor of a folder (`openat`, `fchdir`, `fchmod`, `fstat`, `getdents`, `/proc/self/fd`),
   the current directory, and an `O_PATH` descriptor of a symbolic link or FIFO stay with it when
   it or a folder above it is renamed, on every kind of mount. A removed folder takes nothing from
