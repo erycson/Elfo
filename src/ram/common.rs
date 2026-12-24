@@ -201,8 +201,14 @@ impl Drop for BusLock {
 }
 
 pub fn bus_lock() -> BusLock {
-    take(bus_heap(), me());
-    BusLock(())
+    let me = me();
+    take(bus_heap(), me);
+    let lock = BusLock(());
+    if ending(me) {
+        drop(lock);
+        park();
+    }
+    lock
 }
 
 /// Whether `addr` is in the bus; maps it if so, as an address may arrive before the mapping.
@@ -499,9 +505,21 @@ fn gone(owner: u64) -> bool {
 
 fn wait_for_lock(h: &Heap, me: u64) {
     let word = owner(h);
+    // The lock of the container comes before the others: nothing is held while waiting for it.
+    let first = HEAP.get().is_some_and(|own| own.base == h.base);
+    // Free because the process is ending: taking it would only leave it behind.
+    let released = |now: u64| {
+        if now == 0 && first && ending(me) {
+            // The event may have woken this thread in the place of another.
+            // SAFETY: the event of the lock.
+            unsafe { SetEvent(h.free) };
+            park();
+        }
+        now == 0
+    };
     for _ in 0..SPINS {
         std::hint::spin_loop();
-        if word.load(Ordering::Relaxed) == 0
+        if released(word.load(Ordering::Acquire))
             && word
                 .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
@@ -510,9 +528,9 @@ fn wait_for_lock(h: &Heap, me: u64) {
         }
     }
     loop {
-        let now = word.load(Ordering::Relaxed);
+        let now = word.load(Ordering::Acquire);
         // Taken as contended: whoever else is waiting is woken when this thread releases it.
-        if now == 0 {
+        if released(now) {
             if word
                 .compare_exchange(0, me | CONTENDED, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
@@ -540,8 +558,10 @@ fn wait_for_lock(h: &Heap, me: u64) {
                 )
                 .is_ok()
         {
+            crate::trace!("common memory: the lock was left by {:x}", now & !CONTENDED);
             // What the dead owner had taken again dies with it.
             again(h).store(0, Ordering::Relaxed);
+            super::mend(h.base);
             return;
         }
     }
@@ -609,7 +629,38 @@ pub fn lock() -> Lock {
     for h in heaps() {
         take(h, me);
     }
-    Lock(())
+    let lock = Lock(());
+    if ending(me) {
+        drop(lock);
+        park();
+    }
+    lock
+}
+
+/// The thread that is ending the process ([`me`]); 0 is none.
+static ENDING: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a thread other than `me` is ending the process. For whoever took a lock, or saw it free,
+/// after [`end`] had it.
+fn ending(me: u64) -> bool {
+    let by = ENDING.load(Ordering::Relaxed);
+    by != 0 && by != me
+}
+
+/// The process ends before this thread is needed again.
+fn park() -> ! {
+    loop {
+        std::thread::sleep(std::time::Duration::MAX);
+    }
+}
+
+/// The calling thread is about to end the process: no other takes the locks from here on. Windows
+/// stops them wherever they are, and one that looks after a child that ended would leave the
+/// lists half changed, for the other processes to find.
+pub fn end() {
+    let _t = lock();
+    let _b = mapped_bus().map(|_| bus_lock());
+    ENDING.store(me(), Ordering::Relaxed);
 }
 
 fn head() -> *mut Head {
@@ -982,8 +1033,10 @@ impl Vector {
         unsafe {
             std::ptr::copy_nonoverlapping(self.ptr as *const T, new as *mut T, self.len());
         }
-        release(self.ptr, self.cap as usize * size_of::<T>());
+        // The block goes back only once nothing points to it, for whoever is killed in between.
+        let (old, had) = (self.ptr, self.cap);
         (self.ptr, self.cap) = (new, cap);
+        release(old, had as usize * size_of::<T>());
         Some(())
     }
 
@@ -1003,7 +1056,7 @@ impl Vector {
     }
 
     pub fn release<T>(&mut self) {
-        release(self.ptr, self.cap as usize * size_of::<T>());
-        *self = Vector::EMPTY;
+        let old = std::mem::replace(self, Vector::EMPTY);
+        release(old.ptr, old.cap as usize * size_of::<T>());
     }
 }

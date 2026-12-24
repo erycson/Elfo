@@ -65,3 +65,25 @@ fn make_hears_of_a_job_older_than_thousands_of_others() {
 fn a_parallel_make_reaps_every_job() {
     passes("make", &["make", "10"]);
 }
+
+/// A parent that ends as soon as it is told of its child does not stop the thread that looks after
+/// that child in the middle of its work on what the processes share: the next to come would find
+/// half of it done, and die of it (`Aborted`, in the output of `make`).
+#[test]
+fn a_parent_that_ends_with_its_child_leaves_no_lock_behind() {
+    let out = run("last", &["last", "15"], &[("LOADER_TRACE", "1")]);
+    let (text, trace) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let with = |what: &str| -> Vec<String> {
+        let lines = trace.lines().filter(|l| l.contains(what));
+        lines.map(str::to_owned).collect()
+    };
+    assert_eq!(with("panicked"), Vec::<String>::new());
+    // It was over one a second. A thread can still take the lock as the process ends, but gives it
+    // back with nothing changed, and is stopped in between once in a long while.
+    let left = with("the lock was left by");
+    assert!(left.len() <= 3, "{left:?}");
+    assert_eq!(text, "last ok\n");
+}

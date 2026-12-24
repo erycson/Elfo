@@ -74,6 +74,9 @@ All notable changes to this project are written here. The format follows
   intl`). Once 4096 newer processes and threads had been started, a process that was still running
   lost its pid: `wait4` never reported its end, `kill` and `/proc` did not find it, and its own
   children saw `getppid()` change to 1.
+- A process no longer dies with `Aborted` now and then in a build (`index out of bounds` in the
+  log) because another one ended, right after its child, in the middle of a change to the list of
+  files in RAM. The same moment also made the others wait up to 10 ms.
 - `elfo start` no longer reports success for a container with a restart policy that ended before
   its program started without saying why. It ended with status -1073741510 when the console that
   Windows made for it, unseen, failed on a loaded machine: a detached container no longer gets one.

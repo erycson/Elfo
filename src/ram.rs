@@ -224,6 +224,38 @@ fn let_go(no: u64) {
     }
 }
 
+/// The lock of the heap at `base` was left by a process that was killed: the lists of files may be
+/// half changed, and are made again from the files. With the lock held.
+fn mend(base: u64) {
+    // SAFETY: header field.
+    if unsafe { *common::nodes_root(base) } == 0 {
+        return;
+    }
+    // SAFETY: a node of the list, which is live.
+    let node = |no: u64| unsafe { &mut *(no as *mut Node) };
+    let Lists { nodes, held, .. } = lists(base);
+    // One on its way to the place of another is in both: its last place is the one that counts.
+    // SAFETY: the vector is of u64.
+    for (i, &no) in unsafe { nodes.slice::<u64>() }.iter().enumerate() {
+        node(no).listed = i as u32;
+    }
+    let mut i = 0;
+    nodes.retain(|&no: &u64| {
+        i += 1;
+        node(no).listed == i - 1
+    });
+    held.retain(|_: &u64| false);
+    // SAFETY: as above.
+    for (i, &no) in unsafe { nodes.slice::<u64>() }.iter().enumerate() {
+        let n = node(no);
+        (n.listed, n.held) = (i as u32, 0);
+        // Without a name or an owner it was about to be deleted: the next sweep does it.
+        if n.owners.len() != 0 || n.names == 0 {
+            hold(no);
+        }
+    }
+}
+
 /// This process's segment: the section and the loader's view of it.
 struct Local {
     id: u64,
@@ -1587,6 +1619,59 @@ impl Drop for RamNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process killed between any two writes to the lists of files leaves them so that the
+    /// next one can use them.
+    #[test]
+    fn half_changed_lists_are_mended() {
+        let _t = common::lock();
+        let files: Vec<_> = (0..4).map(|_| RamNode::new().expect("file")).collect();
+        let no: Vec<u64> = files.iter().map(|f| f.no()).collect();
+        // SAFETY: live nodes, with the lock held; the vectors are of u64.
+        let node = |no: u64| unsafe { &mut *(no as *mut Node) };
+        let right = || {
+            for (list, held) in [(&lists(0).nodes, false), (&lists(0).held, true)] {
+                // SAFETY: as above.
+                for (i, &no) in unsafe { list.slice::<u64>() }.iter().enumerate() {
+                    let n = node(no);
+                    let place = if held {
+                        n.held as usize - 1
+                    } else {
+                        n.listed as usize
+                    };
+                    assert_eq!(place, i);
+                }
+            }
+        };
+        let count = lists(0).nodes.len();
+        // Moved, but its place not written.
+        node(no[3]).held += 1;
+        node(no[2]).listed += 1;
+        mend(0);
+        right();
+        // Copied to the place of another, but still in its own.
+        let (all, held) = (&lists(0).nodes, &lists(0).held);
+        let (i, k) = (node(no[1]).listed as usize, node(no[0]).held as usize - 1);
+        // SAFETY: as above.
+        unsafe {
+            all.slice::<u64>()[i] = all.slice::<u64>()[all.len() - 1];
+            held.slice::<u64>()[k] = held.slice::<u64>()[held.len() - 1];
+        }
+        mend(0);
+        right();
+        assert_eq!(lists(0).nodes.len(), count - 1);
+        // In the list, but not told so; and out of it, but still told so.
+        node(no[0]).held = 0;
+        lists(0).held.push(no[0]).expect("room");
+        mend(0);
+        right();
+        // The one taken out on purpose goes back, to be deleted as the others.
+        list(no[1]).expect("room");
+        mend(0);
+        right();
+        drop(files);
+        right();
+    }
     use crate::mm::{self, PROT_READ};
     use crate::section;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_NOACCESS, PAGE_READONLY};
