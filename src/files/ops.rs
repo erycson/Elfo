@@ -66,7 +66,7 @@ fn walk(
     };
     // A link in the middle of the way (or at its end) is one the host would follow on its own,
     // out of the root or the volume: then each component is looked at.
-    let look_disk = everything
+    let mut look_disk = everything
         || together.split('/').any(|c| c == "..")
         || (!is_proc(&together) && super::crosses_link(&t.root, &together, follow_last));
     let mut queue: Vec<String> = together.split('/').rev().map(str::to_string).collect();
@@ -91,6 +91,17 @@ fn walk(
                     continue;
                 }
                 let current = format!("/{}", done.join("/"));
+                // /proc/self/fd/N in the middle of the way leads to the directory it holds,
+                // whose name is already the whole one.
+                if !last
+                    && is_proc(&current)
+                    && let Some(target) = held(t, &current)
+                {
+                    done.clear();
+                    queue.extend(target.split('/').rev().map(str::to_string));
+                    look_disk = true;
+                    continue;
+                }
                 if !look_disk && ram_key(t, &current).is_none() {
                     continue;
                 }
@@ -109,6 +120,15 @@ fn walk(
         }
     }
     Ok(format!("/{}", done.join("/")))
+}
+
+/// The name of what `guest`, a link of the process to itself in /proc, holds.
+fn held(t: &Table, guest: &str) -> Option<String> {
+    match procfs::own_link(guest)? {
+        None => Some(t.cwd.clone()),
+        Some(n) => t.fds.get(n as usize)?.as_ref().map(super::name_of),
+    }
+    .filter(|name| name.starts_with('/') && !is_proc(name))
 }
 
 /// Base of a relative path: the current directory or that of descriptor `dirfd`.
@@ -511,6 +531,41 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<
 /// Hard link.
 pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     let origin = absolute_with_links(from_fd, from, false)?;
+    // A link of /proc itself is on another filesystem than any destination.
+    if is_proc(&origin) && procfs::link(&origin).is_some() {
+        return Err(-EXDEV);
+    }
+    link_names(&origin, to_fd, to)
+}
+
+/// linkat with AT_SYMLINK_FOLLOW: /proc/self/fd/N and cwd stand for what they hold, which is not
+/// followed further.
+pub fn link_followed(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
+    let real = absolute_with_links(from_fd, from, true)?;
+    let origin = with(|t| held(t, &real)).unwrap_or(real);
+    link_names(&origin, to_fd, to)
+}
+
+/// linkat with AT_EMPTY_PATH: a name for the file of the descriptor itself.
+pub fn link_descriptor(fd: u64, to_fd: u64, to: &str) -> Result<(), i64> {
+    // Without CAP_DAC_READ_SEARCH Linux does not let a descriptor be named.
+    if !crate::cred::root() {
+        return Err(-ENOENT);
+    }
+    let origin = with(|t| {
+        if fd as u32 == AT_FDCWD as u32 {
+            return Ok(t.cwd.clone());
+        }
+        let e = t.fds.get(fd as usize).and_then(Option::as_ref);
+        let name = super::name_of(e.ok_or(-EBADF)?);
+        // A pipe or a socket is on a filesystem of its own.
+        name.starts_with('/').then_some(name).ok_or(-EXDEV)
+    })?;
+    link_names(&origin, to_fd, to)
+}
+
+fn link_names(origin: &str, to_fd: u64, to: &str) -> Result<(), i64> {
+    let origin = origin.to_string();
     let destination = absolute_with_links(to_fd, to, false)?;
     not_virtual(&origin)?;
     not_virtual(&destination)?;
@@ -748,7 +803,7 @@ pub fn change_empty(dirfd: u64, change: Change) -> Result<(), i64> {
 
 /// fchmod, fchown and futimens, which refuse an O_PATH descriptor.
 pub fn change_open(fd: u64, change: Change) -> Result<(), i64> {
-    if super::path_only(fd).is_some() {
+    if super::is_path(fd) {
         return Err(-EBADF);
     }
     change_fd(fd, change)

@@ -431,8 +431,31 @@ fn charge_read(nr: u64, a: [u64; 6], n: u64) {
     }
 }
 
+/// The calls on the file of the descriptor in their first argument, which an O_PATH descriptor
+/// does not give. The others refuse it where they check the access asked for at open.
+fn on_the_file(nr: u64) -> bool {
+    matches!(
+        nr,
+        SYS_FTRUNCATE
+            | SYS_FALLOCATE
+            | SYS_LSEEK
+            | SYS_GETDENTS64
+            | SYS_FLOCK
+            | SYS_FSYNC
+            | SYS_FDATASYNC
+            | SYS_SYNCFS
+            | SYS_SYNC_FILE_RANGE
+            | SYS_FADVISE64
+            // fsetxattr, fgetxattr, flistxattr and fremovexattr.
+            | 190 | 193 | 196 | 199
+    )
+}
+
 fn run(nr: u64, a: [u64; 6]) -> i64 {
     trace!("syscall {nr} args={:x?}", &a[..3]);
+    if on_the_file(nr) && crate::files::is_path(a[0]) {
+        return -errno::EBADF;
+    }
     match nr {
         crate::gpu::SYS_ELFO_VULKAN => crate::gpu::syscall(a[0], a[1], a[2]),
         SYS_WRITE => io::write(a[0], a[1], a[2]),

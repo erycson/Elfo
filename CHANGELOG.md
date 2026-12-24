@@ -45,6 +45,10 @@ All notable changes to this project are written here. The format follows
   `/proc/self/fd/N`, O_PATH descriptors work on symbolic links and FIFOs without waiting,
   `fchmodat2` and `utimensat` honor their flags, and a change by a link in an anonymous or named
   volume reaches its target.
+- O_PATH descriptors of files and directories give no access, as on Linux: reading, writing,
+  `fchmod`, `fchown`, `ftruncate`, `mmap`, `ioctl`, locks and the other calls on the file answer
+  `EBADF`. Paths go through `/proc/self/fd/N` and `/proc/self/cwd` (`/proc/self/fd/N/sub/file`),
+  and `linkat` takes `AT_EMPTY_PATH` and follows `/proc/self/fd/N` with `AT_SYMLINK_FOLLOW`.
 - With `--memory`, a program that unmapped or replaced only a piece of an anonymous mapping got
   `EIO`: executables over 4 MiB (`redis-server`) did not start (`mapping at 0x...: errno 5`) and
   Go programs (`gosu`) died while starting.

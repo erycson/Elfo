@@ -1,6 +1,6 @@
 //! File syscalls: open, read, `stat`, directories, names, attributes and times.
 
-use super::errno::{EACCES, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE};
+use super::errno::{EACCES, EBADF, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE};
 use super::io;
 use super::network::{join, spread};
 use crate::files::ops::{self, AT_FDCWD, Change};
@@ -396,10 +396,14 @@ pub fn renameat2(from_fd: u64, from: u64, to_fd: u64, to: u64, flags: u64) -> i6
 }
 
 pub fn linkat(from_fd: u64, from: u64, to_fd: u64, to: u64, flags: u64) -> i64 {
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return -EINVAL;
+    }
     with_two(from, to, |a, b| {
-        if flags & AT_SYMLINK_FOLLOW != 0 {
-            let real = ops::absolute_with_links(from_fd, a, true)?;
-            ops::link(AT_FDCWD, &real, to_fd, b)
+        if a.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            ops::link_descriptor(from_fd, to_fd, b)
+        } else if flags & AT_SYMLINK_FOLLOW != 0 {
+            ops::link_followed(from_fd, a, to_fd, b)
         } else {
             ops::link(from_fd, a, to_fd, b)
         }
@@ -722,6 +726,12 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         Ok(f) => f,
         Err(e) => return e,
     };
+    // What an O_PATH descriptor takes: only what is about the descriptor itself.
+    if flags & files::O_PATH != 0
+        && !matches!(cmd, F_DUPFD | F_DUPFD_CLOEXEC | F_GETFD | F_SETFD | F_GETFL)
+    {
+        return -EBADF;
+    }
     match cmd {
         F_ADD_SEALS => files::seals(fd, Some(arg)),
         F_GET_SEALS => files::seals(fd, None),
@@ -785,6 +795,9 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         Ok(f) => f,
         Err(e) => return e,
     };
+    if flags & files::O_PATH != 0 {
+        return -EBADF;
+    }
     if crate::files::netlink::and_interface_request(request) {
         // Valid on any socket; on another descriptor, not.
         return if files::socket(fd).is_some() {

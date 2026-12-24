@@ -208,7 +208,8 @@ fn select_sets(n: u64, sets: [u64; 3], deadline: Option<Duration>) -> i64 {
         let mut total = 0i64;
         for (&(fd, _), ready) in wanted.iter().zip(wait::readiness_of(&wanted)) {
             let (w, b) = ((fd / 64) as usize, 1u64 << (fd % 64));
-            if ready & POLLNVAL != 0 {
+            // An O_PATH descriptor is open: Linux never finds it ready, and that is all.
+            if ready & POLLNVAL != 0 && !crate::files::is_path(fd) {
                 bad = true;
                 return Some(0);
             }

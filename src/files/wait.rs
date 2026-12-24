@@ -105,6 +105,10 @@ fn same_file(carried: &Fd, entry: &Fd) -> bool {
 }
 
 fn from(table: &[Option<Fd>], e: &Fd, depth: u32) -> u32 {
+    // As for a descriptor that is not open.
+    if super::path_fd(e) {
+        return POLLNVAL;
+    }
     match e {
         Fd::Pipe {
             f,
@@ -140,7 +144,7 @@ fn from(table: &[Option<Fd>], e: &Fd, depth: u32) -> u32 {
         Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. } | Fd::Mem { .. } | Fd::Dev { .. } => {
             READ | WRITE
         }
-        Fd::Path { .. } => 0,
+        Fd::Path { .. } => POLLNVAL,
     }
 }
 
@@ -428,6 +432,7 @@ pub fn control(epfd: u64, op: u64, fd: u64, event: (u32, u64)) -> i64 {
             Err(e) => return e,
         };
         match t.fds.get(fd as usize) {
+            Some(Some(e)) if super::path_fd(e) => return -EBADF,
             // Regular files and directories do not go into epoll.
             Some(Some(Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. })) => return -EPERM,
             Some(Some(_)) => {}

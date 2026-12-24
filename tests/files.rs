@@ -64,3 +64,50 @@ fn changes_through_o_path_descriptors() {
     }
     std::fs::remove_dir_all(&root).expect("clean up the test root");
 }
+
+/// The same in the mounts of a container: the image's layer, a bind mount, an anonymous and a
+/// named volume, and a tmpfs.
+#[test]
+fn changes_through_o_path_descriptors_in_a_container() {
+    let root = root_new("pathfd-mounts");
+    let (home, ctx, bind) = (root.join("home"), root.join("ctx"), root.join("bind"));
+    for dir in [&home, &ctx, &bind] {
+        std::fs::create_dir_all(dir).expect("create the test folders");
+    }
+    std::fs::copy(fixture("musl/pathfd"), ctx.join("pathfd")).expect("copy the fixture");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY pathfd /pathfd\nCOPY pathfd /work/.keep/pathfd\n",
+    )
+    .expect("write the Dockerfile");
+    let elfo = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .env("ELFO_HOME", &home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("could not run the loader")
+    };
+    let out = elfo(&["build", "-t", "pathfd:1", ctx.to_str().expect("UTF-8")]);
+    assert!(out.status.success(), "{}", describe(&out));
+    let bind = format!("{}:/bind", bind.to_str().expect("UTF-8"));
+    for (dir, mount) in [
+        ("/work", None),
+        ("/bind", Some(["-v", &bind])),
+        ("/anonymous", Some(["-v", "/anonymous"])),
+        ("/named", Some(["-v", "data:/named"])),
+        ("/ram", Some(["--tmpfs", "/ram"])),
+    ] {
+        let mut args = vec!["run", "--rm"];
+        args.extend(mount.into_iter().flatten());
+        args.extend(["pathfd:1", "/pathfd", dir]);
+        let out = elfo(&args);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "end 0\n",
+            "{dir}: {}",
+            describe(&out)
+        );
+    }
+    std::fs::remove_dir_all(&root).expect("clean up the test root");
+}

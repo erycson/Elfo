@@ -67,7 +67,7 @@ const O_DSYNC: u64 = 0o10000;
 /// The Windows handle flag with that meaning.
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 const O_DIRECTORY: u64 = 0o200000;
-const O_PATH: u64 = 0o10000000;
+pub const O_PATH: u64 = 0o10000000;
 pub const O_NOFOLLOW: u64 = 0o400000;
 pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_ASYNC: u64 = 0o20000;
@@ -1434,6 +1434,54 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
 }
 
 fn open_path(guest: &str, flags: u64, mode: u32) -> i64 {
+    let r = open_kind(guest, flags, mode);
+    if flags & O_PATH != 0 && r >= 0 {
+        without_access(r as u64);
+    }
+    r
+}
+
+/// Takes from a new descriptor the access that O_PATH does not give.
+fn without_access(fd: u64) {
+    let _ = with_fd(fd, |entry| match entry {
+        Fd::File {
+            mark,
+            readable,
+            writable,
+            append,
+            ..
+        }
+        | Fd::Ram {
+            mark,
+            readable,
+            writable,
+            append,
+            ..
+        } => {
+            (*readable, *writable, *append) = (false, false, false);
+            mark.set_path(true);
+        }
+        Fd::Dir { mark, .. } => mark.set_path(true),
+        // A /proc file: its name is all the descriptor keeps.
+        Fd::Mem { name, .. } if is_proc(name) => {
+            let name = std::mem::take(name);
+            *entry = Fd::Path { name };
+        }
+        _ => {}
+    });
+}
+
+/// Whether `e` was opened with O_PATH.
+fn path_fd(e: &Fd) -> bool {
+    matches!(e, Fd::Path { .. }) || description(e).is_some_and(locks::Mark::path)
+}
+
+/// Whether `fd` was opened with O_PATH, which the calls on the file itself refuse with EBADF.
+pub fn is_path(fd: u64) -> bool {
+    with_fd(fd, |e| path_fd(e)) == Ok(true)
+}
+
+fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
     if (flags & O_ACCMODE != 0 || flags & (O_CREAT | O_TRUNC) != 0) && volume_ro(guest) {
         return -EROFS;
     }
@@ -1894,6 +1942,10 @@ fn description(e: &Fd) -> Option<&locks::Mark> {
 /// The close event of `e`, if the `here` descriptors of this process that share its
 /// description are all that is left of it.
 fn closing(e: &Fd, here: usize) -> Option<(u32, String, bool)> {
+    // Linux reports nothing for an O_PATH descriptor.
+    if path_fd(e) {
+        return None;
+    }
     let (bits, name, dir) = match e {
         Fd::File { writable, name, .. } | Fd::Ram { writable, name, .. } => {
             let bits = if *writable {
@@ -2648,7 +2700,7 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
             n
         }
         Fd::Dev { dev, .. } => read_device(*dev, buf) as i64,
-        Fd::Dir { .. } => -EISDIR,
+        Fd::Dir { mark, .. } if !mark.path() => -EISDIR,
         _ => -EBADF,
     })
     .unwrap_or_else(|e| e)
@@ -3265,8 +3317,8 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
         }
         Some(procfs::Entry::Link(target)) if !is_proc(&target) => open(&target, flags),
         // Reopening an O_PATH descriptor opens what it names; a link cannot be opened.
-        Some(procfs::Entry::Fd(n)) if flags & O_PATH == 0 && path_only(n).is_some() => {
-            let name = path_only(n).unwrap_or_default();
+        Some(procfs::Entry::Fd(n)) if flags & O_PATH == 0 && is_path(n) => {
+            let name = with_fd(n, |e| name_of(e)).unwrap_or_default();
             match ops::stat_guest(&name) {
                 Ok(s) if s.mode & S_IFMT == S_IFLNK => -ELOOP,
                 Ok(_) => open_mode(&name, flags, 0),
@@ -3619,6 +3671,7 @@ pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> 
     overlay::ensure(fd)?;
     let root = with(|t| t.root.clone());
     with_fd(fd, |entry| match entry {
+        e if path_fd(e) => Err(-EBADF),
         Fd::File {
             f,
             readable,
@@ -4022,6 +4075,10 @@ pub fn console_of(fd: u64) -> Option<u32> {
 /// Access flags for F_GETFL.
 pub fn getfl(fd: u64) -> Result<u64, i64> {
     with_fd(fd, |entry| {
+        // No access: only the kind of descriptor.
+        if path_fd(entry) {
+            return O_PATH;
+        }
         let mut free_slot = false;
         let (r, w, a) = match entry {
             Fd::File {
@@ -4062,7 +4119,6 @@ pub fn getfl(fd: u64) -> Result<u64, i64> {
                 (true, true, false)
             }
             Fd::Stdin | Fd::Dir { .. } | Fd::Mem { .. } => (true, false, false),
-            // No access: only the kind of descriptor.
             Fd::Path { .. } => return O_PATH,
             Fd::Stdout | Fd::Stderr | Fd::Dev { .. } | Fd::Epoll(_) => (true, true, false),
         };

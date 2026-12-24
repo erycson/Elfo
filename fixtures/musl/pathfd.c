@@ -5,10 +5,20 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
+#include <sys/epoll.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static int failures;
@@ -116,6 +126,188 @@ static void on_fifo(void) {
     OK(fchmodat(AT_FDCWD, "fifo", 0660, AT_SYMLINK_NOFOLLOW) == 0 && mode_of("fifo") == 0660);
 }
 
+// The calls on the file itself refuse an O_PATH descriptor; those about the name or the
+// descriptor take it.
+static void no_access(const char *name, int dir) {
+    struct stat s;
+    struct statfs fs;
+    char buf[1024];
+    int fd = open(name, O_PATH);
+    OK(fd >= 0);
+    ERR(read(fd, buf, 1), EBADF);
+    ERR(write(fd, buf, 1), EBADF);
+    ERR(pread(fd, buf, 1, 0), EBADF);
+    ERR(pwrite(fd, buf, 1, 0), EBADF);
+    struct iovec v = {buf, 1};
+    ERR(readv(fd, &v, 1), EBADF);
+    ERR(writev(fd, &v, 1), EBADF);
+    ERR(lseek(fd, 0, SEEK_CUR), EBADF);
+    ERR(ftruncate(fd, 0), EBADF);
+    ERR(syscall(SYS_fallocate, fd, 0, 0L, 8L), EBADF);
+    ERR(fsync(fd), EBADF);
+    ERR(fdatasync(fd), EBADF);
+    ERR(syscall(SYS_syncfs, fd), EBADF);
+    ERR(syscall(SYS_fadvise64, fd, 0L, 0L, 0), EBADF);
+    ERR(flock(fd, LOCK_SH | LOCK_NB), EBADF);
+    struct flock l = {.l_type = F_RDLCK};
+    ERR(fcntl(fd, F_SETLK, &l), EBADF);
+    ERR(fcntl(fd, F_GETLK, &l), EBADF);
+    ERR(fcntl(fd, F_SETFL, O_NONBLOCK), EBADF);
+    int n;
+    ERR(ioctl(fd, FIONREAD, &n), EBADF);
+    ERR(ioctl(fd, FIOCLEX), EBADF);
+    ERR(syscall(SYS_getdents64, fd, buf, sizeof buf), EBADF);
+    OK(mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EBADF);
+    OK(mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EBADF);
+    // The raw calls: musl retries fchmod, fchown and futimens through /proc on EBADF.
+    ERR(syscall(SYS_fchmod, fd, 0777), EBADF);
+    ERR(syscall(SYS_fchown, fd, 1, 2), EBADF);
+    ERR(syscall(SYS_utimensat, fd, NULL, NULL, 0), EBADF);
+    ERR(fsetxattr(fd, "user.a", "1", 1, 0), EBADF);
+    ERR(fgetxattr(fd, "user.a", buf, sizeof buf), EBADF);
+    ERR(flistxattr(fd, buf, sizeof buf), EBADF);
+    ERR(fremovexattr(fd, "user.a"), EBADF);
+    int ep = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN};
+    ERR(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev), EBADF);
+    OK(close(ep) == 0);
+    struct pollfd p = {fd, POLLIN | POLLOUT, 0};
+    OK(poll(&p, 1, 0) == 1 && p.revents == POLLNVAL);
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    struct timeval none = {0, 0};
+    OK(select(fd + 1, &set, &set, NULL, &none) == 0);
+
+    OK(fstat(fd, &s) == 0);
+    OK(fstatfs(fd, &fs) == 0);
+    OK(fcntl(fd, F_GETFD) == 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
+    OK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    int fl = fcntl(fd, F_GETFL);
+    // musl counts O_PATH in O_ACCMODE.
+    OK((fl & O_PATH) && (fl & 3) == 0);
+    // A child gets it as it is.
+    pid_t child = fork();
+    if (child == 0) {
+        _exit(!(syscall(SYS_fchmod, fd, 0777) == -1 && errno == EBADF &&
+                (fcntl(fd, F_GETFL) & O_PATH)));
+    }
+    int status = -1;
+    OK(child > 0 && waitpid(child, &status, 0) == child && status == 0);
+    int copy = dup(fd);
+    OK(copy >= 0);
+    ERR(syscall(SYS_fchmod, copy, 0777), EBADF);
+    OK(close(copy) == 0);
+    if (dir) {
+        int inner = openat(fd, ".", O_RDONLY | O_DIRECTORY);
+        OK(inner >= 0 && close(inner) == 0);
+        int back = open(".", O_RDONLY | O_DIRECTORY);
+        OK(fchdir(fd) == 0 && fchdir(back) == 0 && close(back) == 0);
+    } else {
+        // Opened again without O_PATH it gives access.
+        int again = open(self_fd(fd), O_RDWR);
+        OK(again >= 0 && write(again, "ab", 2) == 2 && lseek(again, 0, SEEK_SET) == 0);
+        OK(read(again, buf, 2) == 2 && ftruncate(again, 0) == 0 && close(again) == 0);
+        ERR(fchdir(fd), ENOTDIR);
+    }
+    OK(close(fd) == 0);
+}
+
+// A descriptor opened through a symbolic link is of the target.
+static void through_link(const char *name) {
+    struct stat s;
+    OK(symlink(name, "to") == 0);
+    int fd = open("to", O_RDONLY);
+    OK(fd >= 0);
+    OK(fchmod(fd, 0741) == 0 && mode_of(name) == 0741);
+    OK(stat(name, &s) == 0 && (s.st_mode & 07777) == 0741);
+    OK(fchown(fd, 21, 22) == 0);
+    OK(lstat(name, &s) == 0 && s.st_uid == 21 && s.st_gid == 22);
+    OK(lstat("to", &s) == 0 && S_ISLNK(s.st_mode) && s.st_uid != 21);
+    struct timespec t[2] = {{1000, 0}, {5000, 0}};
+    OK(futimens(fd, t) == 0);
+    OK(lstat(name, &s) == 0 && s.st_mtime == 5000);
+    OK(lstat("to", &s) == 0 && s.st_mtime != 5000);
+    OK(close(fd) == 0);
+    OK(unlink("to") == 0);
+    OK(chown(name, 0, 0) == 0);
+}
+
+// Extended attributes through /proc/self/fd/N answer as by name: there are none, and the
+// filesystems take none (EOPNOTSUPP), as Linux's without the feature.
+static void xattr_through_proc(const char *name) {
+    char buf[64];
+    int fd = open(name, O_PATH);
+    OK(fd >= 0);
+    ERR(setxattr(self_fd(fd), "user.p", "12", 2, 0), EOPNOTSUPP);
+    ERR(getxattr(self_fd(fd), "user.p", buf, sizeof buf), ENODATA);
+    OK(listxattr(self_fd(fd), buf, sizeof buf) == 0);
+    ERR(removexattr(self_fd(fd), "user.p"), EOPNOTSUPP);
+    OK(close(fd) == 0);
+    ERR(getxattr(self_fd(fd), "user.p", buf, sizeof buf), ENOENT);
+}
+
+// /proc/self/fd/N in the middle of a path.
+static void in_the_middle(void) {
+    struct stat s;
+    char a[96], b[96];
+    OK(mkdir("mid", 0700) == 0 && mkdir("mid/sub", 0700) == 0);
+    int flags[] = {O_PATH, O_RDONLY | O_DIRECTORY};
+    for (int i = 0; i < 2; i++) {
+        int fd = open("mid", flags[i]);
+        OK(fd >= 0);
+        snprintf(a, sizeof a, "/proc/self/fd/%d/sub/file", fd);
+        snprintf(b, sizeof b, "/proc/self/fd/%d/sub/moved", fd);
+        int f = open(a, O_WRONLY | O_CREAT, 0600);
+        OK(f >= 0 && write(f, "x", 1) == 1 && close(f) == 0);
+        OK(stat("mid/sub/file", &s) == 0 && s.st_size == 1);
+        OK(chmod(a, 0640) == 0 && mode_of("mid/sub/file") == 0640);
+        OK(rename(a, b) == 0 && stat("mid/sub/moved", &s) == 0);
+        OK(unlink(b) == 0);
+        ERR(stat("mid/sub/moved", &s), ENOENT);
+        snprintf(a, sizeof a, "/proc/self/fd/%d/sub/dir", fd);
+        OK(mkdir(a, 0700) == 0 && rmdir(a) == 0);
+        OK(close(fd) == 0);
+        ERR(stat(a, &s), ENOENT);
+    }
+    int fd = open("file", O_PATH);
+    snprintf(a, sizeof a, "/proc/self/fd/%d/x", fd);
+    // Nothing is under a file (the errno is that of the same path by name).
+    errno = 0;
+    OK(open(a, O_RDONLY) == -1);
+    int by_path = errno;
+    ERR(open("file/x", O_RDONLY), by_path);
+    OK(close(fd) == 0);
+}
+
+static int same_file(const char *a, const char *b) {
+    struct stat x, y;
+    return !lstat(a, &x) && !lstat(b, &y) && x.st_ino == y.st_ino && x.st_dev == y.st_dev;
+}
+
+// The two ways of giving a name to the file of a descriptor.
+static void link_from_descriptor(void) {
+    struct stat s;
+    int fd = open("file", O_PATH);
+    OK(fd >= 0);
+    OK(linkat(AT_FDCWD, self_fd(fd), AT_FDCWD, "hard1", AT_SYMLINK_FOLLOW) == 0);
+    OK(same_file("file", "hard1") && lstat("hard1", &s) == 0 && S_ISREG(s.st_mode));
+    OK(linkat(fd, "", AT_FDCWD, "hard2", AT_EMPTY_PATH) == 0);
+    OK(same_file("file", "hard2"));
+    // Without following, it is the link in /proc that would be linked, on another filesystem.
+    ERR(linkat(AT_FDCWD, self_fd(fd), AT_FDCWD, "hard3", 0), EXDEV);
+    OK(close(fd) == 0);
+    fd = open("file", O_RDONLY);
+    OK(linkat(fd, "", AT_FDCWD, "hard3", AT_EMPTY_PATH) == 0 && same_file("file", "hard3"));
+    OK(close(fd) == 0);
+    OK(unlink("hard1") == 0 && unlink("hard2") == 0 && unlink("hard3") == 0);
+    fd = open("dir", O_PATH);
+    ERR(linkat(fd, "", AT_FDCWD, "hard1", AT_EMPTY_PATH), EPERM);
+    ERR(linkat(AT_FDCWD, self_fd(fd), AT_FDCWD, "hard1", AT_SYMLINK_FOLLOW), EPERM);
+    OK(close(fd) == 0);
+    ERR(linkat(AT_FDCWD, "file", AT_FDCWD, "hard1", 0x8000), EINVAL);
+}
+
 // The owner of a file with no permission bits gets them back the same way.
 static void as_user(void) {
     OK(mkdir("user", 0777) == 0 && chmod("user", 0777) == 0);
@@ -128,6 +320,7 @@ static void as_user(void) {
     OK(fd >= 0);
     ERR(chmod(self_fd(fd), 0777), EPERM);
     ERR(chmod2(fd, "", 0777, AT_EMPTY_PATH), EPERM);
+    ERR(linkat(fd, "", AT_FDCWD, "user/hard", AT_EMPTY_PATH), ENOENT);
 }
 
 int main(int argc, char **argv) {
@@ -149,6 +342,14 @@ int main(int argc, char **argv) {
     OK(close(dir) == 0);
     on_link();
     on_fifo();
+    no_access("file", 0);
+    no_access("dir", 1);
+    through_link("file");
+    through_link("dir");
+    xattr_through_proc("file");
+    xattr_through_proc("dir");
+    in_the_middle();
+    link_from_descriptor();
     as_user();
     printf("end %d\n", failures);
     return failures != 0;

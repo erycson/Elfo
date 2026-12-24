@@ -416,6 +416,8 @@ struct Description {
     /// The processes that hold the description, once it is in more than one: a [`Vector`] in
     /// the bus, with one entry for each process (0 = a descriptor, or a child, on its way). 0 = only here.
     holders: AtomicU64,
+    /// Opened with O_PATH: names the file without giving access to it.
+    path: AtomicBool,
 }
 
 fn holders<'a>(at: u64) -> &'a mut Vector {
@@ -487,6 +489,7 @@ impl Mark {
                 key: c,
                 remote: AtomicU64::new(0),
                 holders: AtomicU64::new(0),
+                path: AtomicBool::new(false),
             }),
             h,
         }
@@ -510,6 +513,16 @@ impl Mark {
             desc: Arc::clone(&self.desc),
             h: f.map_or(0, |f| f.as_raw_handle() as usize),
         }
+    }
+
+    /// Marks the description as opened with O_PATH (or not).
+    pub fn set_path(&self, path: bool) {
+        self.desc.path.store(path, SeqCst);
+    }
+
+    /// Whether the description was opened with O_PATH.
+    pub fn path(&self) -> bool {
+        self.desc.path.load(SeqCst)
     }
 
     /// Tells descriptions apart within this process.
@@ -652,8 +665,10 @@ impl Drop for Mark {
         if file != 0 {
             crate::nfs::client::release_locks(|f, o| f == file && o == posix_owner());
         }
-        // POSIX: closing any descriptor of the file releases the process's locks.
+        // POSIX: closing any descriptor of the file releases the process's locks. Linux leaves
+        // them alone when the descriptor is an O_PATH one.
         if HAS_POSIX.load(SeqCst)
+            && !self.path()
             && let Some(key) = self.key()
             && MY.lock().unwrap_or_else(|e| e.into_inner()).remove(&key)
         {

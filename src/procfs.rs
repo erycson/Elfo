@@ -279,6 +279,18 @@ fn parts(guest: &str) -> Option<Vec<String>> {
     Some(v)
 }
 
+/// The process's own links that a path goes through: `Some(Some(n))` for fd/N and `Some(None)`
+/// for cwd.
+pub fn own_link(guest: &str) -> Option<Option<u64>> {
+    let p = parts(guest)?;
+    let p: Vec<&str> = p.iter().map(String::as_str).collect();
+    match p.as_slice() {
+        ["self", "fd", n] => n.parse().ok().map(Some),
+        ["self", "cwd"] => Some(None),
+        _ => None,
+    }
+}
+
 /// Tids of the live threads; the leader (tid == pid) always shows up.
 fn tids() -> Vec<String> {
     let mut v: Vec<String> = threads::tids().iter().map(u32::to_string).collect();
