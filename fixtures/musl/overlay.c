@@ -21,6 +21,12 @@ static void ms(int n) {
     nanosleep(&t, 0);
 }
 
+// Tells the test where the guest is and holds it there until the test has looked at the disk.
+static int gate(void) {
+    char c;
+    return write(1, "at\n", 3) == 3 && read(0, &c, 1) == 1;
+}
+
 static int read_file(const char *p, char *b, int n) {
     int fd = open(p, O_RDONLY);
     if (fd < 0) return -1;
@@ -48,10 +54,17 @@ int main(int argc, char **argv) {
         memset(blk, 'x', sizeof blk);
         int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         OK(fd >= 0 && write(fd, blk, sizeof blk) == sizeof blk);
-        ms(400);
+        ms(100);
         OK(close(fd) == 0 && unlink(p) == 0);
         struct stat st;
         OK(stat(p, &st) < 0 && errno == ENOENT);
+    } else if (!strcmp(m, "held")) {
+        char blk[5000];
+        memset(blk, 'x', sizeof blk);
+        int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        OK(fd >= 0 && write(fd, blk, sizeof blk) == sizeof blk);
+        OK(gate());
+        OK(close(fd) == 0);
     } else if (!strcmp(m, "stays")) {
         int fd = create(p, "hi!", 0640);
         OK(fd >= 0 && close(fd) == 0);
@@ -111,13 +124,12 @@ int main(int argc, char **argv) {
         close(rec); close(fd);
     } else if (!strcmp(m, "age")) {
         int fd = create(p, "abc", 0644);
-        OK(fd >= 0);
-        ms(2200);
+        OK(fd >= 0 && gate());
         close(fd);
     } else if (!strcmp(m, "fsync")) {
         int fd = create(p, "dur", 0644);
         OK(fd >= 0 && fsync(fd) == 0);
-        ms(600);
+        OK(gate());
         close(fd);
     } else if (!strcmp(m, "pos")) {
         int fd = open(p, O_RDWR | O_CREAT | O_EXCL, 0644);

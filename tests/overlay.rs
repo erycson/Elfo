@@ -5,6 +5,7 @@
 mod common;
 use common::{describe, fixture};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -65,6 +66,7 @@ impl Environment {
 
     fn start(&self, args: &[&str]) -> Child {
         self.command(args)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -102,6 +104,35 @@ fn ok(o: &Output) {
     );
 }
 
+/// Only a safety net against a hang: no test passes or fails by how fast the machine is.
+const DEADLINE: Duration = Duration::from_secs(60);
+
+/// Waits until the guest says it is at its gate, where it stays until `release`.
+fn reach(c: &mut Child) {
+    let mut out = c.stdout.take().expect("piped");
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Byte by byte: what follows the line is left for `wait_with_output`.
+        let (mut line, mut b) = (Vec::new(), [0u8]);
+        while !line.ends_with(b"\n") && out.read(&mut b).is_ok_and(|n| n == 1) {
+            line.push(b[0]);
+        }
+        let _ = send.send((line, out));
+    });
+    let Ok((line, out)) = receive.recv_timeout(DEADLINE) else {
+        let _ = c.kill();
+        panic!("the guest never reached its gate");
+    };
+    c.stdout = Some(out);
+    assert_eq!(String::from_utf8_lossy(&line), "at\n");
+}
+
+/// Lets the guest at its gate go on to the end.
+fn release(mut c: Child) {
+    c.stdin.take().expect("piped").write_all(b"\n").unwrap();
+    ok(&c.wait_with_output().unwrap());
+}
+
 /// Waits for `cond` with the process still running; returns whether the condition held before exit.
 fn wait(c: &mut Child, until: Duration, cond: impl Fn() -> bool) -> bool {
     let t = Instant::now();
@@ -122,7 +153,7 @@ fn deleted_temporary_never_reaches_disk() {
     let a = prepare("temp", "8MB");
     let mut c = a.start(&["temp", "/data"]);
     let dir = a.data();
-    // While the guest holds the file (400 ms), the host folder gains nothing.
+    // While the guest holds the file, the host folder gains nothing.
     let t = Instant::now();
     let mut seen = false;
     while c.try_wait().unwrap().is_none() && t.elapsed() < Duration::from_secs(30) {
@@ -157,13 +188,13 @@ fn age_carries_file_to_disk_with_live_process() {
     let a = prepare("age", "8MB");
     let mut c = a.start(&["age", "/data"]);
     let p = a.data().join("a.tmp");
-    // 1 s of age plus the cache thread's step; the guest sleeps 2.2 s.
+    reach(&mut c);
+    // The guest does nothing more: only the age of the file can take it to the disk.
     assert!(
-        wait(&mut c, Duration::from_millis(2100), || p.exists()),
+        wait(&mut c, DEADLINE, || fs::read(&p).is_ok_and(|d| d == b"abc")),
         "the file did not reach the disk while the process was alive"
     );
-    let o = c.wait_with_output().unwrap();
-    ok(&o);
+    release(c);
     assert_eq!(fs::read(&p).unwrap(), b"abc");
 }
 
@@ -172,13 +203,13 @@ fn fsync_writes_immediately() {
     let a = prepare("fsync", "8MB");
     let mut c = a.start(&["fsync", "/data"]);
     let p = a.data().join("a.tmp");
+    reach(&mut c);
+    // Looked at once, as soon as `fsync` has returned: the content is already there.
     assert!(
-        wait(&mut c, Duration::from_millis(900), || {
-            fs::read(&p).is_ok_and(|d| d == b"dur")
-        }),
+        fs::read(&p).is_ok_and(|d| d == b"dur"),
         "fsync did not take the file to disk"
     );
-    ok(&c.wait_with_output().unwrap());
+    release(c);
 }
 
 #[test]
@@ -257,13 +288,15 @@ fn fork_carries_file_to_disk_and_child_sees_it() {
 #[test]
 fn volume_without_cache_stays_direct() {
     let a = prepare("direct", "direct");
-    let mut c = a.start(&["temp", "/data"]);
+    let mut c = a.start(&["held", "/data"]);
     let p = a.data().join("a.tmp");
+    reach(&mut c);
+    // Looked at once, as soon as the guest has written: it did nothing else that could flush.
     assert!(
-        wait(&mut c, Duration::from_millis(350), || p.exists()),
-        "without cache the file must exist on disk right away"
+        fs::read(&p).is_ok_and(|d| d == [b'x'; 5000]),
+        "without cache the file must be on disk as soon as it is written"
     );
-    ok(&c.wait_with_output().unwrap());
+    release(c);
 }
 
 #[test]
