@@ -46,6 +46,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- A hard link to a symbolic link (`ln -P`, `cp -al`) works in a `tmpfs` and the other RAM-backed
+  folders, where it answered "Operation not permitted".
 - `/proc/<pid>/root/...` and `/proc/<pid>/cwd/...` lead to the files under them, for the caller and
   for the other processes of the container, which now also have these two links in `/proc`.
 - A path that goes through a regular file (`file/x`), or names one followed by `/`, `/.` or `/..`,

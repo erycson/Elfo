@@ -468,7 +468,9 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                                 drop(e);
                                 nfs::remove(&key, dir, open)?;
                             }
-                            if let Some(RamEntry::File(n)) = t.ram.remove(&key) {
+                            if let Some(RamEntry::File(n) | RamEntry::Link(n, _)) =
+                                t.ram.remove(&key)
+                            {
                                 n.meta.change(|a| a.nlink = a.nlink.saturating_sub(1));
                             }
                             Ok(())
@@ -585,8 +587,10 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<
         if without_replace {
             return Err(-EEXIST);
         }
-        if let (Some(RamEntry::File(x)), RamEntry::File(y)) = (t.ram.get(a), target)
-            && Arc::ptr_eq(&x, y)
+        // Two names of one file or link: nothing to do.
+        if let (Some(x), y) = (t.ram.get(a), target)
+            && !matches!(x, RamEntry::Dir(_))
+            && Arc::ptr_eq(x.no(), y.no())
         {
             return Ok(());
         }
@@ -605,7 +609,7 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<
                 nfs::remove(b, false, true)?;
             }
         }
-        if let Some(RamEntry::File(n)) = t.ram.remove(b) {
+        if let Some(RamEntry::File(n) | RamEntry::Link(n, _)) = t.ram.remove(b) {
             n.meta.change(|x| x.nlink = x.nlink.saturating_sub(1));
         }
     }
@@ -679,13 +683,13 @@ fn link_names(origin: &str, to_fd: u64, to: &str) -> Result<(), i64> {
             if !Space::same_mount(&a, &b) {
                 return Err(-EXDEV);
             }
-            let n = match t.ram.get(&a) {
-                Some(RamEntry::File(n)) => n,
+            // A symbolic link gets a second name like any file: it is the link that is named.
+            let entry = match t.ram.get(&a) {
                 Some(RamEntry::Dir(_)) => return Err(-EPERM),
-                // A symbolic link is not duplicated: the inode belongs to the link itself.
-                Some(RamEntry::Link(..)) => return Err(-EPERM),
+                Some(e) => e,
                 None => return Err(-ENOENT),
             };
+            let n = Arc::clone(entry.no());
             if t.ram.contains_key(&b) {
                 return Err(-EEXIST);
             }
@@ -693,7 +697,7 @@ fn link_names(origin: &str, to_fd: u64, to: &str) -> Result<(), i64> {
             if nfs::is_remote(&a) {
                 nfs::link(&a, &b)?;
             }
-            t.ram.insert(b, RamEntry::File(Arc::clone(&n)))?;
+            t.ram.insert(b, entry)?;
             n.meta.change(|x| x.nlink += 1);
             Ok(())
         }

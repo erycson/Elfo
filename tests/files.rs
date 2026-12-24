@@ -122,6 +122,31 @@ fn paths_through_the_root_and_cwd_of_proc_in_a_container() {
     in_every_mount("procroot", "procroot ok\n");
 }
 
+/// linkat of a symbolic link gives the link a second name, not the file it leads to.
+#[test]
+fn hard_links_to_symbolic_links() {
+    let root = root_new("linksym");
+    let env = [
+        ("ELFO_ROOT", root.to_str().expect("UTF-8")),
+        ("ELFO_TMPFS", "/ram"),
+    ];
+    for dir in ["/work", "/ram"] {
+        let out = run_loader(&fixture("musl/linksym"), &[dir], &env);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "linksym ok\n",
+            "{dir}: {}",
+            describe(&out)
+        );
+    }
+    std::fs::remove_dir_all(&root).expect("clean up the test root");
+}
+
+#[test]
+fn hard_links_to_symbolic_links_in_a_container() {
+    in_every_mount("linksym", "linksym ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));
