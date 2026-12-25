@@ -3,6 +3,7 @@
 use super::errno::{EFAULT, EINVAL, EPERM};
 use crate::fsemu;
 use crate::mem;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::procfs;
@@ -12,11 +13,16 @@ use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes, INFINITE, OpenProcess,
-    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
+
+thread_local! {
+    static SLACK: Cell<u64> = const { Cell::new(DEFAULT_SLACK) };
+}
+const DEFAULT_SLACK: u64 = 50_000;
 
 static DUMPABLE: AtomicU64 = AtomicU64::new(1);
 
@@ -77,7 +83,10 @@ pub fn prctl(option: u64, arg: u64, arg3: u64) -> i64 {
     const PR_SET_DUMPABLE: u64 = 4;
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
+    const PR_SET_TIMERSLACK: u64 = 29;
+    const PR_GET_TIMERSLACK: u64 = 30;
     const PR_SET_VMA: u64 = 0x5356_4d41;
+    const PR_SET_PTRACER: u64 = 0x5961_6d61;
     if let Some(r) = crate::caps::prctl(option, arg, arg3) {
         return r;
     }
@@ -93,6 +102,15 @@ pub fn prctl(option: u64, arg: u64, arg3: u64) -> i64 {
             0
         }
         PR_SET_VMA => 0,
+        // As Yama, whose `ptrace_scope` is in /proc/sys: nobody is traced here.
+        PR_SET_PTRACER => 0,
+        // Nanoseconds by which the thread's waits may be joined; Windows decides that.
+        PR_SET_TIMERSLACK => {
+            let slack = if arg == 0 { DEFAULT_SLACK } else { arg };
+            SLACK.set(slack);
+            0
+        }
+        PR_GET_TIMERSLACK => SLACK.get() as i64,
         PR_SET_PDEATHSIG => set_pdeath_signal(arg),
         PR_GET_PDEATHSIG => {
             // SAFETY: the guest's int.
@@ -238,8 +256,45 @@ pub fn clock(clk: u64) -> Option<Duration> {
             }
             Some(from_times([t[2], t[3]]))
         }
-        _ => None,
+        _ => cpu_clock(clk as u32),
     }
+}
+
+/// The CPU clock of a process or thread by its number (`clock_getcpuclockid`,
+/// `pthread_getcpuclockid`): `!id << 3`, 4 for a thread, and which time it counts.
+fn cpu_clock(clk: u32) -> Option<Duration> {
+    let id = !((clk as i32 >> 3) as u32);
+    // The kernel's own ids are the positive ones; 3 is a descriptor.
+    if clk as i32 >= 0 || clk & 3 == 3 {
+        return None;
+    }
+    let mut t = [FILETIME::default(); 4];
+    let [a, b, c, d] = &mut t;
+    let known = if clk & 4 != 0 {
+        let i = threads::entry(u64::from(id))?;
+        // SAFETY: handle of a live thread (a closed one only makes the call fail); valid pointers.
+        unsafe { GetThreadTimes(threads::handle_at(i), a, b, c, d) }
+    } else {
+        let real = if id == 0 {
+            std::process::id()
+        } else {
+            crate::tree::real(id)?
+        };
+        // SAFETY: opened only to query, closed right after; valid pointers.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, real);
+            let known = GetProcessTimes(h, a, b, c, d);
+            CloseHandle(h);
+            known
+        }
+    };
+    // Kernel and user; the user's alone is CPUCLOCK_VIRT.
+    let kernel = if clk & 3 == 1 {
+        FILETIME::default()
+    } else {
+        t[2]
+    };
+    (known != 0).then_some(from_times([kernel, t[3]]))
 }
 
 /// # Safety
@@ -271,7 +326,7 @@ pub fn clock_getres(clk: u64, ts: u64) -> i64 {
         return -EINVAL;
     }
     if ts != 0 {
-        let res = if matches!(clk, 2 | 3 | 5 | 6) {
+        let res = if (matches!(clk, 2 | 3 | 5 | 6) || (clk as i32) < 0) {
             Duration::from_micros(15_625)
         } else {
             Duration::from_nanos(100)
@@ -326,7 +381,11 @@ pub fn arch_prctl(code: u64, addr: u64) -> i64 {
 }
 
 /// getrandom(buf, len, flags): random bytes from the system. The flags are ignored.
-pub fn getrandom(buf: u64, len: u64) -> i64 {
+pub fn getrandom(buf: u64, len: u64, flags: u64) -> i64 {
+    // GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE; the last two do not go together.
+    if flags > 7 || flags & 6 == 6 {
+        return -EINVAL;
+    }
     if len == 0 {
         return 0;
     }

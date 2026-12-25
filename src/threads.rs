@@ -10,7 +10,9 @@ use crate::sys::errno::{EAGAIN, EFAULT, EINVAL, EPERM};
 use crate::{fsemu, mem, process, signals, trace, tree};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
+};
 use std::sync::mpsc;
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext, SetThreadContext};
@@ -68,6 +70,7 @@ pub struct Line {
     leader: AtomicBool,
     event: AtomicUsize,
     handle: AtomicUsize,
+    nice: AtomicI32,
     /// Copy of the signal mask, for whoever sends a signal.
     mask: AtomicU64,
     /// Where guest code was when `poke` moved the thread to `hijack` (rip 0 = not moved).
@@ -89,6 +92,7 @@ impl Line {
             leader: AtomicBool::new(false),
             event: AtomicUsize::new(0),
             handle: AtomicUsize::new(0),
+            nice: AtomicI32::new(0),
             mask: AtomicU64::new(0),
             hijacked_rip: AtomicU64::new(0),
             hijacked_rsp: AtomicU64::new(0),
@@ -169,8 +173,12 @@ fn occupy(i: usize, leader: bool) {
     l.handle.store(h as usize, SeqCst);
     l.event.store(new_event(), SeqCst);
     l.leader.store(leader, SeqCst);
-    l.vtid
-        .store(if leader { 0 } else { tree::new_id() }, SeqCst);
+    let tid = if leader { 0 } else { tree::new_id() };
+    if tid != 0 {
+        tree::thread_began(tid);
+    }
+    l.vtid.store(tid, SeqCst);
+    l.nice.store(crate::sys::info::first_nice(), SeqCst);
     l.mask.store(0, SeqCst);
     l.hijacked_rip.store(0, SeqCst);
     l.host.store(host_top(RSP_HOST.get()), SeqCst);
@@ -182,6 +190,7 @@ fn occupy(i: usize, leader: bool) {
 }
 
 fn release_slot(l: &Line) {
+    tree::thread_ended(l.vtid.load(SeqCst));
     for h in [l.handle.swap(0, SeqCst), l.event.swap(0, SeqCst)] {
         if h != 0 {
             // SAFETY: handles of the entry, which goes out of use.
@@ -254,6 +263,28 @@ pub fn tids() -> Vec<u32> {
 /// Windows handle of guest thread `tid`.
 pub fn handle(tid: u32) -> Option<HANDLE> {
     find(tid).map(|i| LINES[i].handle.load(SeqCst) as HANDLE)
+}
+
+/// Handle of the thread of entry `i`.
+pub fn handle_at(i: usize) -> HANDLE {
+    LINES[i].handle.load(SeqCst) as HANDLE
+}
+
+/// Entry of the thread a call names (0 = the caller).
+pub fn entry(tid: u64) -> Option<usize> {
+    if tid == 0 {
+        my().map(|_| index())
+    } else {
+        find(tid as u32)
+    }
+}
+
+pub fn nice(i: usize) -> i32 {
+    LINES[i].nice.load(SeqCst)
+}
+
+pub fn set_nice(i: usize, nice: i32) {
+    LINES[i].nice.store(nice, SeqCst);
 }
 
 /// Entry of guest thread `tid`.

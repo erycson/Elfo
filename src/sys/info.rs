@@ -1,14 +1,14 @@
 //! System information and control: statfs, sysinfo, CPUs, priority, waiting and identity.
 
-use super::errno::{EFAULT, EINTR, EINVAL, ENOENT, EPERM, ESRCH};
+use super::errno::{EACCES, EFAULT, EINTR, EINVAL, ENOENT, EPERM, ESRCH};
 use super::fs::guest_path;
-use super::proc::getpid;
 use crate::files::{self, ops};
 use crate::mem;
+use crate::threads;
 use crate::tree;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -16,9 +16,10 @@ use windows_sys::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
-    GetCurrentProcessorNumber, GetCurrentThread, GetProcessTimes, GetThreadId, HIGH_PRIORITY_CLASS,
-    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass, SetThreadAffinityMask,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, FlushProcessWriteBuffers,
+    GetCurrentProcess, GetCurrentProcessorNumber, GetCurrentThread, GetProcessTimes, GetThreadId,
+    GetThreadTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    SetPriorityClass, SetThreadAffinityMask, SetThreadPriority,
 };
 
 const PAGE: u64 = 4096;
@@ -106,10 +107,6 @@ pub fn sysinfo(buf: u64) -> i64 {
         unsafe { mem::write(buf + off, size, v) };
     }
     0
-}
-
-fn is_this(pid: u64) -> bool {
-    pid == 0 || pid as i64 == getpid()
 }
 
 /// The thread a `sched_*affinity` call names (0 = the caller); only those of this process.
@@ -303,24 +300,47 @@ pub fn sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
     8
 }
 
-/// The guest's nice value (-20..19).
+/// The `nice` a new thread starts with: that of the process while it had only one.
 static NICE: AtomicI32 = AtomicI32::new(0);
+const CAP_SYS_NICE: usize = 23;
 
-/// setpriority: stores the nice value and applies the matching priority class on Windows.
+pub fn first_nice() -> i32 {
+    NICE.load(Ordering::Relaxed)
+}
+
+/// setpriority(PRIO_PROCESS): `nice` belongs to a thread, as on Linux; the only thread of a
+/// process sets it for those to come.
 pub fn setpriority(which: u64, who: u64, prio: u64) -> i64 {
     if which != PRIO_PROCESS {
         return -EINVAL;
     }
-    if !is_this(who) {
+    let Some(i) = threads::entry(who) else {
         return -ESRCH;
-    }
+    };
     let nice = (prio as i32).clamp(-20, 19);
+    // RLIMIT_NICE is 0: nobody lowers it without the capability, which Docker does not give.
+    if nice < threads::nice(i) && !crate::caps::has(CAP_SYS_NICE) {
+        return -EACCES;
+    }
+    let level = match nice {
+        ..=-11 => 2,
+        -10..=-1 => 1,
+        0 => 0,
+        1..=14 => -1,
+        _ => -2,
+    };
+    threads::set_nice(i, nice);
+    if threads::tids().len() > 1 {
+        // SAFETY: handle of a live thread; a closed one only makes the call fail.
+        unsafe { SetThreadPriority(threads::handle_at(i), level) };
+        return 0;
+    }
     NICE.store(nice, Ordering::Relaxed);
-    let class = match nice {
-        ..=-11 => HIGH_PRIORITY_CLASS,
-        -10..=-1 => ABOVE_NORMAL_PRIORITY_CLASS,
+    let class = match level {
+        2 => HIGH_PRIORITY_CLASS,
+        1 => ABOVE_NORMAL_PRIORITY_CLASS,
         0 => NORMAL_PRIORITY_CLASS,
-        1..=14 => BELOW_NORMAL_PRIORITY_CLASS,
+        -1 => BELOW_NORMAL_PRIORITY_CLASS,
         _ => IDLE_PRIORITY_CLASS,
     };
     // SAFETY: pseudo-handle of the current process.
@@ -328,15 +348,40 @@ pub fn setpriority(which: u64, who: u64, prio: u64) -> i64 {
     0
 }
 
-/// getpriority: the kernel returns 20 - nice.
+/// getpriority: the kernel answers `20 - nice`, always positive.
 pub fn getpriority(which: u64, who: u64) -> i64 {
     if which != PRIO_PROCESS {
         return -EINVAL;
     }
-    if !is_this(who) {
-        return -ESRCH;
+    threads::entry(who).map_or(-ESRCH, |i| i64::from(20 - threads::nice(i)))
+}
+
+/// membarrier: the commands over the threads of the process, which Windows interrupts one by one.
+/// Those that reach other processes are not in the answer of MEMBARRIER_CMD_QUERY.
+pub fn membarrier(command: u64, flags: u64) -> i64 {
+    const PRIVATE: u32 = 8;
+    const REGISTER_PRIVATE: u32 = 16;
+    const SYNC_CORE: u32 = 32;
+    const REGISTER_SYNC_CORE: u32 = 64;
+    static REGISTERED: AtomicU32 = AtomicU32::new(0);
+    if flags != 0 {
+        return -EINVAL;
     }
-    i64::from(20 - NICE.load(Ordering::Relaxed))
+    match command as u32 {
+        0 => i64::from(PRIVATE | REGISTER_PRIVATE | SYNC_CORE | REGISTER_SYNC_CORE),
+        c @ (REGISTER_PRIVATE | REGISTER_SYNC_CORE) => {
+            REGISTERED.fetch_or(c, Ordering::Relaxed);
+            0
+        }
+        c @ (PRIVATE | SYNC_CORE) if REGISTERED.load(Ordering::Relaxed) & c << 1 != 0 => {
+            // SAFETY: no preconditions. The interrupt also makes each processor fetch its
+            // instructions again.
+            unsafe { FlushProcessWriteBuffers() };
+            0
+        }
+        PRIVATE | SYNC_CORE => -EPERM,
+        _ => -EINVAL,
+    }
 }
 
 fn read_duration(addr: u64) -> Result<Duration, i64> {
@@ -454,11 +499,12 @@ pub fn times(buf: u64) -> i64 {
     (unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 10) as i64
 }
 
-/// getrusage: CPU times and peak memory of the process (it has a single thread and no children).
+/// getrusage: CPU times and peak memory of the process, or the times of the calling thread.
 pub fn getrusage(who: u64, buf: u64) -> i64 {
     const CHILDREN: i32 = -1;
+    const THREAD: i32 = 1;
     let who = who as i32;
-    if !(CHILDREN..=1).contains(&who) {
+    if !(CHILDREN..=THREAD).contains(&who) {
         return -EINVAL;
     }
     if buf == 0 {
@@ -474,15 +520,14 @@ pub fn getrusage(who: u64, buf: u64) -> i64 {
         dwHighDateTime: 0,
     };
     let (mut created, mut left, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: pseudo-handle of the current process and four valid outputs.
+    let out = (&mut created, &mut left, &mut kernel, &mut user);
+    // SAFETY: pseudo-handles of the current process and thread, and four valid outputs.
     unsafe {
-        GetProcessTimes(
-            GetCurrentProcess(),
-            &mut created,
-            &mut left,
-            &mut kernel,
-            &mut user,
-        )
+        if who == THREAD {
+            GetThreadTimes(GetCurrentThread(), out.0, out.1, out.2, out.3)
+        } else {
+            GetProcessTimes(GetCurrentProcess(), out.0, out.1, out.2, out.3)
+        }
     };
     // SAFETY: structure of integers only.
     let mut memory: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };

@@ -311,6 +311,9 @@ const SYS_SYNC_FILE_RANGE: u64 = 277;
 const SYS_MEMBARRIER: u64 = 324;
 const SYS_PTRACE: u64 = 101;
 const SYS_RSEQ: u64 = 334;
+const SYS_PKEY_ALLOC: u64 = 330;
+/// The overlay a container's root is on makes no handles, unless it is mounted with `nfs_export`.
+const SYS_NAME_TO_HANDLE_AT: u64 = 303;
 const SYS_TGKILL: u64 = 234;
 const SYS_ALARM: u64 = 37;
 const SYS_SETITIMER: u64 = 38;
@@ -597,7 +600,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_LSEEK => fs::lseek(a[0], a[1], a[2]),
         SYS_FCNTL => fs::fcntl(a[0], a[1], a[2]),
         SYS_DUP => fs::dup(a[0]),
-        SYS_GETRANDOM => proc::getrandom(a[0], a[1]),
+        SYS_GETRANDOM => proc::getrandom(a[0], a[1], a[2]),
         SYS_GETTID => i64::from(threads::gettid()),
         SYS_READV => fs::readv(a[0], a[1], a[2]),
         SYS_MREMAP => mm::mremap(a[0], a[1], a[2], a[3], a[4]),
@@ -649,7 +652,10 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_FADVISE64 => crate::files::getfl(a[0]).map_or_else(|e| e, |_| 0),
         SYS_SET_ROBUST_LIST => threads::set_robust_list(a[0], a[1]),
         // musl and glibc have their own fallback path when these do not exist.
-        SYS_MEMBARRIER | SYS_RSEQ => -errno::ENOSYS,
+        SYS_MEMBARRIER => info::membarrier(a[0], a[1]),
+        SYS_RSEQ => -errno::ENOSYS,
+        SYS_PKEY_ALLOC => misc::pkey_alloc(a[0], a[1]),
+        SYS_NAME_TO_HANDLE_AT => -errno::EOPNOTSUPP,
         // Like a Docker container without CAP_SYS_PTRACE: the call exists and is denied.
         SYS_PTRACE => -errno::EPERM,
         SYS_FUTEX => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),

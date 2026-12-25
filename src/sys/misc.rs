@@ -382,6 +382,15 @@ pub fn splice(a: [u64; 6]) -> i64 {
     done as i64
 }
 
+/// pkey_alloc: there are no protection keys, as on a processor without them.
+pub fn pkey_alloc(flags: u64, rights: u64) -> i64 {
+    const DISABLE_ACCESS_AND_WRITE: u64 = 3;
+    if flags != 0 || rights & !DISABLE_ACCESS_AND_WRITE != 0 {
+        return -EINVAL;
+    }
+    -ENOSPC
+}
+
 /// process_vm_readv/writev: on the process itself or on another one in the tree.
 pub fn process_vm(a: [u64; 6], write: bool) -> i64 {
     let [pid, local, n_local, remote, n_remote, flags] = a;

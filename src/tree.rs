@@ -39,6 +39,7 @@ const SLOTS: usize = 1024;
 const HISTORY: usize = 4096;
 /// Room for a process's published record (name, ids, path, command line and environment).
 const RECORD_WORDS: usize = 2048;
+const ADJ: i64 = 1001;
 /// Like Linux's `pid_max`: virtual pids wrap around here.
 const PID_MAX: u32 = 4_194_304;
 const SI_USER: i32 = 0;
@@ -67,6 +68,8 @@ struct Slot {
     sid: AtomicU32,
     /// Signal that stopped the process (0 = running), `| 0x200` already reported to the parent, or CONTINUED.
     stop: AtomicU32,
+    /// `oom_score_adj` plus [`ADJ`]; 0 is what the container started with.
+    adj: AtomicU32,
     /// There is a message-queue notification (`mq_notify` with a thread) for this process to deliver.
     warning_mq: AtomicU32,
     pending: AtomicU64,
@@ -95,6 +98,9 @@ struct Table {
     /// `history`: the parent is told before Windows finishes taking the process down. A newer
     /// process may take the entry before the parent looks: then Windows has the code.
     ends: [AtomicU64; HISTORY],
+    /// The threads there are besides the first of each process (real pid << 32 | tid), indexed by
+    /// tid: the /proc of the others shows them. One whose place is taken is left out.
+    threads: [AtomicU64; HISTORY],
     /// Who holds the pending data of the volume caches.
     cache: crate::files::cache::Shared,
     /// Threads sleeping on each bell (see `bell`).
@@ -288,6 +294,58 @@ pub fn new_id() -> u32 {
     };
     let n = t.next.fetch_add(1, SeqCst).wrapping_add(1);
     (n.wrapping_sub(2)) % (PID_MAX - 2) + 2
+}
+
+fn thread_entry(tid: u32) -> Option<(&'static AtomicU64, u64)> {
+    let entry = &table()?.threads[tid as usize % HISTORY];
+    Some((entry, u64::from(self_pid()) << 32 | u64::from(tid)))
+}
+
+/// This process has thread `tid`.
+pub fn thread_began(tid: u32) {
+    if let Some((entry, value)) = thread_entry(tid) {
+        // That of a process that was killed is free.
+        let held = entry.load(SeqCst);
+        if held == 0 || gone((held >> 32) as u32) {
+            entry.store(value, SeqCst);
+        }
+    }
+}
+
+pub fn thread_ended(tid: u32) {
+    if let Some((entry, value)) = thread_entry(tid) {
+        let _ = entry.compare_exchange(value, 0, SeqCst, SeqCst);
+    }
+}
+
+/// The threads of process `real` besides its first.
+pub fn threads_of(real: u32) -> Vec<u32> {
+    let mut all: Vec<u32> = table().map_or_else(Vec::new, |t| {
+        t.threads
+            .iter()
+            .map(|v| v.load(SeqCst))
+            .filter(|v| (v >> 32) as u32 == real)
+            .map(|v| v as u32)
+            .collect()
+    });
+    all.sort_unstable();
+    all
+}
+
+/// The `oom_score_adj` process `real` was given, if one was written.
+pub fn oom_score_adj(real: u32) -> Option<i64> {
+    match slot(real)?.adj.load(SeqCst) {
+        0 => None,
+        v => Some(i64::from(v) - ADJ),
+    }
+}
+
+/// False if the process is not there any more.
+pub fn set_oom_score_adj(real: u32, v: i64) -> bool {
+    slot(real).is_some_and(|s| {
+        s.adj.store((v + ADJ) as u32, SeqCst);
+        true
+    })
 }
 
 fn register(real: u32, virt: u32) {
@@ -651,6 +709,7 @@ pub fn was_born(i: usize, child: u32, parent: u32) {
         v.pgid.store(p.pgid.load(SeqCst), SeqCst);
         v.sid.store(p.sid.load(SeqCst), SeqCst);
         v.stop.store(0, SeqCst);
+        v.adj.store(p.adj.load(SeqCst), SeqCst);
         v.warning_mq.store(0, SeqCst);
         v.pid.store(child, SeqCst);
     }
