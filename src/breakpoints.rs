@@ -3,8 +3,8 @@
 //! own registers, so every one of the process is set; a new thread sets its own ([`own`]).
 //!
 //! Something else may take them: a debugger, or a program that calls Windows by itself, which this
-//! does not contain (`docs`, "Security boundary"). No system call of Linux gets to them (`ptrace` is
-//! refused). It is noticed at the next exception of a thread, so one that has none before it gets to
+//! does not contain (`docs`, "Security boundary"). No system call of Linux gets to them (there is
+//! no `ptrace`). It is noticed at the next exception of a thread, so one that has none before it gets to
 //! a place no longer watched is not stopped there.
 
 use crate::others;
