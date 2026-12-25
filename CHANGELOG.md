@@ -20,6 +20,9 @@ All notable changes to this project are written here. The format follows
   a query says whether there is a link. In the same volume a `stat` that took 344 us takes 58, and
   one of a missing name in a nested volume went from 747 us to 68. Names in a container's own
   root cost about half too.
+- A `syscall` with no room for a jump before it, such as the one in the `read` of glibc, takes along the
+  comparison that follows it. Each `read` took an exception. What was found in the code of an image
+  is looked for again once.
 
 ## [0.2.3] - 2026-12-25
 

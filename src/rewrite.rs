@@ -4,7 +4,8 @@
 //! - `syscall` (0F 05) becomes int3 + nop (2 bytes). The VEH executes the syscall (slow path).
 //! - Syscall trampoline: a window of linear instructions (>= 5 bytes) ending in the
 //!   `syscall` becomes `jmp rel32` to a stub. The stub runs the copy of the window (which leaves the
-//!   number in rax), calls `sys::fast` and returns. It works for any syscall number.
+//!   number in rax), calls `sys::fast` and returns. It works for any syscall number. One with no room
+//!   before it takes along the comparison of its result, after it.
 //! - fs trampoline: an `fs:[base + index*scale + disp]` access becomes `jmp` to a stub. The stub
 //!   saves a free register, reads the fs base from the TEB (`gs:[0x28]`, per thread), redoes the
 //!   access with that base in place of the segment and restores the register. It does not touch the
@@ -460,13 +461,12 @@ fn restore(code: &[u8], ip0: u64, found: &[Found]) -> Scan {
         if f.begin == scans::TRAP {
             out.traps.push(ins);
         } else if ins.code() == Code::Syscall {
-            out.tramps.push(Tramp {
-                ip: ip0 + u64::from(f.begin),
-                ret: ins.next_ip(),
-                body: body_sys(&code[f.begin as usize..at]),
-                relative: Vec::new(),
-                sys: ins,
-                how: How::Site,
+            let begin = ip0 + u64::from(f.begin);
+            out.tramps.push(if begin < ins.ip() {
+                sys_tramp(&ins, begin, ins.next_ip(), code, ip0)
+            } else {
+                let ret = tested(&ins, code, ip0).expect("found there before");
+                sys_tramp(&ins, begin, ret, code, ip0)
             });
         } else {
             let begin = f.begin as usize;
@@ -496,7 +496,10 @@ fn disassemble(code: &[u8], ip0: u64, known: &Known) -> Scan {
         let alone = found.wanders(at);
         if ins.code() == Code::Syscall {
             let mut tramp = (!alone)
-                .then(|| window(&recent, recent.len() - 1, &lands, code, ip0))
+                .then(|| {
+                    window(&recent, recent.len() - 1, &lands, code, ip0)
+                        .or_else(|| window_after(&ins, &lands, code, ip0))
+                })
                 .flatten();
             if !emulates_fs() {
                 // The syscall comes first: an fs: access left alone still works.
@@ -511,7 +514,10 @@ fn disassemble(code: &[u8], ip0: u64, known: &Known) -> Scan {
                 }
             }
             match tramp.take().filter(|t| t.ip >= claimed) {
-                Some(t) => out.tramps.push(t),
+                Some(t) => {
+                    claimed = claimed.max(t.ret);
+                    out.tramps.push(t);
+                }
                 None => out.traps.push(ins),
             }
         } else {
@@ -675,16 +681,39 @@ fn window(all: &[Instruction], k: usize, lands: Lands, code: &[u8], ip0: u64) ->
     if lands(begin + 1, sys.ip()) {
         return None;
     }
-    let a = (begin - ip0) as usize;
-    let b = (sys.ip() - ip0) as usize;
-    Some(Tramp {
+    Some(sys_tramp(&sys, begin, ret, code, ip0))
+}
+
+/// The window of a syscall with no room before it, as in the `read` of glibc (`je; xor eax, eax;
+/// syscall; cmp rax, -4096; ja`): it and the comparison of its result, done in the stub.
+fn window_after(sys: &Instruction, lands: Lands, code: &[u8], ip0: u64) -> Option<Tramp> {
+    let ret = tested(sys, code, ip0)?;
+    // Whatever jumps to the comparison would land in the middle of the `jmp`.
+    (!lands(sys.ip() + 1, ret - 1)).then(|| sys_tramp(sys, sys.ip(), ret, code, ip0))
+}
+
+/// Where the comparison of rax with a constant ends, if that is what follows `sys`. It only
+/// changes the flags, and no signal or fault can be seen between the two.
+fn tested(sys: &Instruction, code: &[u8], ip0: u64) -> Option<u64> {
+    let next = instructions(&code[(sys.next_ip() - ip0) as usize..], sys.next_ip()).next()?;
+    let fits = next.code() == Code::Cmp_RAX_imm32 && !carry::has(&next);
+    fits.then(|| next.next_ip())
+}
+
+/// The trampoline of `sys` for the window `begin..ret`: what comes before it runs before the call
+/// in the stub, and what comes after it, after.
+fn sys_tramp(sys: &Instruction, begin: u64, ret: u64, code: &[u8], ip0: u64) -> Tramp {
+    let part = |from: u64, to: u64| &code[(from - ip0) as usize..(to - ip0) as usize];
+    let mut body = body_sys(part(begin, sys.ip()));
+    body.extend_from_slice(part(sys.next_ip(), ret));
+    Tramp {
         ip: begin,
         ret,
-        body: body_sys(&code[a..b]),
+        body,
         relative: Vec::new(),
-        sys,
+        sys: *sys,
         how: How::Site,
-    })
+    }
 }
 
 /// Trampoline for an `fs:` access. Redoes the instruction with a free register as the base,
@@ -1320,16 +1349,17 @@ fn install(tramps: &[Tramp], end: u64, code: &[u8]) -> Option<Block> {
     for (t, at) in tramps.iter().zip(&placed) {
         let Some(at) = *at else { continue };
         if t.how == How::Site && t.sys.code() == Code::Syscall {
-            // The syscall is the last instruction of the window; before it comes what was relocated.
-            let reloc = t.ret - t.sys.len() as u64 - t.ip;
+            // Relocated instructions come before the call in the stub, and may come after it too.
+            let reloc = t.sys.ip() - t.ip;
+            let after = t.ret - t.sys.next_ip();
             let mut ins = t.sys;
             ins.set_ip(at + reloc + CLONE_INT3 as u64);
             nos_stubs.push(ins);
-            // The delivery int3 is the last byte of the body; restarting means returning to this point
-            // after the relocated instructions.
+            // The delivery int3 is the last byte of the call; restarting means returning to this
+            // point after the relocated instructions.
             let mut delivery = Instruction::with_branch(Code::Jmp_rel32_64, at + reloc)
                 .expect("jmp with a 64-bit destination");
-            delivery.set_ip(at + t.body.len() as u64 - 1);
+            delivery.set_ip(at + t.body.len() as u64 - after - 1);
             nos_stubs.push(delivery);
         }
     }
@@ -1732,6 +1762,34 @@ mod tests {
     fn window_too_small_stays_int3() {
         // nop ; syscall: only 3 bytes available
         let s = scan(&[0x90, 0x0F, 0x05], 0x1000);
+        assert!(s.tramps.is_empty());
+        assert_eq!(s.traps.len(), 1);
+    }
+
+    /// je +12 (to the ret) ; xor eax, eax ; syscall ; cmp rax, -4096 ; ja +0 ; ret
+    const READ: [u8; 15] = [
+        0x74, 0x0C, 0x31, 0xC0, 0x0F, 0x05, 0x48, 0x3D, 0, 0xF0, 0xFF, 0xFF, 0x77, 0, 0xC3,
+    ];
+
+    #[test]
+    fn a_syscall_with_no_room_before_it_takes_the_comparison_after_it() {
+        let s = scan(&READ, 0x1000);
+        assert!(s.traps.is_empty());
+        let [t] = &s.tramps[..] else { panic!() };
+        assert_eq!((t.ip, t.ret), (0x1004, 0x100C));
+        assert!(t.body.ends_with(&READ[6..12]));
+        assert_eq!(t.body[t.body.len() - 7], INT3);
+        // What is kept of it gives the same one.
+        let again = restore(&READ, 0x1000, &found_in(&s, 0x1000));
+        assert_eq!((again.tramps[0].ip, again.tramps[0].ret), (t.ip, t.ret));
+        assert_eq!(again.tramps[0].body, t.body);
+    }
+
+    #[test]
+    fn a_comparison_something_jumps_to_stays_in_place() {
+        let mut code = READ;
+        code[1] = 4;
+        let s = scan(&code, 0x1000);
         assert!(s.tramps.is_empty());
         assert_eq!(s.traps.len(), 1);
     }

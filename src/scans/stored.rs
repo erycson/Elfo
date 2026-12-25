@@ -14,7 +14,7 @@ use std::sync::mpsc::Receiver;
 /// Which code finds the places. To be raised with every change to it that finds other ones: what is
 /// kept by an Elfo with another number is not used, and with the same one it is. The test
 /// `the_number_changes_with_the_code` fails until that was thought about.
-const FINDER: u64 = 2;
+const FINDER: u64 = 3;
 const MAGIC: [u8; 8] = *b"ELFOSCN3";
 /// What the name of the file ends in, in place of the `flat` of the image.
 const EXTENSION: &str = "scans3";
@@ -245,8 +245,8 @@ mod tests {
     fn the_number_changes_with_the_code() {
         // `rewrite/arrive.rs` and `rewrite/built.rs` use what was found, and find nothing.
         const OF: (u64, &str) = (
-            2,
-            "c6c6ecf9a154516cbe135a027ef3f3f4dc66284d90efe0e34d3c2f3dc438d1b1",
+            3,
+            "4242df4651a8dd4375682cac3957ad14f8d66c071ef19bd1ad4173daa0193989",
         );
         let now = (FINDER, finder());
         assert!(
