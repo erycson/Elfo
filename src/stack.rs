@@ -104,10 +104,19 @@ pub fn fill(
         region,
         base,
     };
+    // The arguments and then the environment in one stretch, in their order. Programs that change
+    // their title rely on it: from `argv[0]` they write up to the end of the last argument (libuv)
+    // or of the last variable, and in any other order that lands on other strings.
+    d.push(&[0; 8]);
     let exec_fn = d.push_cstr(&argv[0]);
+    let mut strings = |list: &[String]| -> Vec<u64> {
+        let mut at: Vec<u64> = list.iter().rev().map(|s| d.push_cstr(s)).collect();
+        at.reverse();
+        at
+    };
+    let env_ptrs = strings(envp);
+    let arg_ptrs = strings(argv);
     let random = d.push(&random16());
-    let arg_ptrs: Vec<u64> = argv.iter().map(|a| d.push_cstr(a)).collect();
-    let env_ptrs: Vec<u64> = envp.iter().map(|e| d.push_cstr(e)).collect();
     d.top &= !15;
 
     let mut words = Vec::with_capacity(arg_ptrs.len() + env_ptrs.len() + 2 * (aux.len() + 4));
@@ -176,5 +185,22 @@ mod tests {
         assert_eq!(auxv.last(), Some(&(AT_NULL, 0)));
         let execfn = auxv.iter().find(|(k, _)| *k == AT_EXECFN).unwrap().1;
         assert_eq!(cstr(&region, BASE, execfn), "prog");
+    }
+
+    #[test]
+    fn arguments_and_environment_are_one_stretch_in_order() {
+        const BASE: u64 = 0x10_0000;
+        let mut region = vec![0u8; 4096];
+        let argv = ["prog", "run", "x"].map(String::from);
+        let envp = ["PATH=/bin", "A=", "B=2"].map(String::from);
+
+        let sp = fill(&mut region, BASE, &argv, &envp, &[]);
+
+        let at = (word(&region, BASE, sp + 8) - BASE) as usize;
+        let expected = b"prog\0run\0x\0PATH=/bin\0A=\0B=2\0prog\0";
+        assert_eq!(&region[at..at + expected.len()], expected);
+        let pointers = [8, 16, 24, 40, 48, 56].map(|o| word(&region, BASE, sp + o));
+        let texts = pointers.map(|p| cstr(&region, BASE, p));
+        assert_eq!(texts, ["prog", "run", "x", "PATH=/bin", "A=", "B=2"]);
     }
 }

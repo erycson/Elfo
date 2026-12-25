@@ -83,3 +83,21 @@ udp ::: got x from ::1
     );
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
 }
+
+/// Linux puts the strings of the arguments and of the environment one after the other. libuv
+/// takes that stretch for the title of the process, as npm does at its start.
+#[test]
+fn a_title_over_the_arguments_leaves_the_environment() {
+    let env = [("GONE", "1"), ("KEPT", "a b"), ("LAST", "z")];
+    let out = run_loader(&fixture("musl/environ"), &["stretch", "x"], &env);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let (before, after) = text.split_once("after:\n").expect("two lists");
+    for (k, v) in env {
+        let line = format!("{k}={v}");
+        assert!(before.lines().any(|l| l == line), "{line}: {text}");
+        assert_eq!(after.lines().any(|l| l == line), k != "GONE", "{text}");
+    }
+    let path: Vec<_> = after.lines().filter(|l| l.starts_with("PATH=")).collect();
+    assert_eq!(path, ["PATH=/of/the/script:/bin"], "{text}");
+}
