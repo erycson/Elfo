@@ -127,6 +127,8 @@ int main(void) {
         s->ran = call(code);
         while (!s->go) usleep(1000);
         s->ran = (call(code) == getpid()) + 2 * (call(fresh) == getpid());
+        // The thread that reads gets the byte once it has a processor.
+        while (!s->got) usleep(1000);
         raise(SIGSTOP);
         s->ran = 99;
         for (;;) pause();
