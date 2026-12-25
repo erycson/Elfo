@@ -68,7 +68,7 @@ Un invitado que accede a memoria más allá del final de un archivo mapeado o fu
 
 ## Un contenedor con límite de memoria muere con 137 al escribir archivos
 
-Con `--memory`, lo que un contenedor escribe en su propio sistema de archivos se guarda en RAM, así que el límite necesita espacio para ello: un proceso que escribe más de lo que cabe es terminado con código de salida 137, y un contenedor que todavía guarda archivos grandes al terminar también puede salir con 137. En Linux esas escrituras van al disco. Para un programa que escribe archivos temporales grandes, monta un volumen donde los escriba, o sube el límite muy por encima de su tamaño. Un `tmpfs` no ayuda: como en Linux, su contenido cuenta para el límite.
+Los archivos que un contenedor escribe en su propia raíz no cuentan para `--memory`, como no cuenta la caché de páginas en Linux: ocupan RAM y archivo de paginación de Windows, así que un contenedor puede escribir archivos mayores que su límite mientras Windows tenga espacio. Lo que sí cuenta, como en Linux, es el contenido de un `tmpfs`, de `/dev/shm` o de un memfd, además de la memoria anónima compartida: un proceso que escribe ahí más de lo que cabe en el límite es terminado con código de salida 137. Un programa que escribe archivos temporales grandes en uno de esos lugares necesita un límite mayor, o sus archivos en la raíz del contenedor o en un volumen.
 
 ## Un contenedor no puede alcanzar otro servicio
 

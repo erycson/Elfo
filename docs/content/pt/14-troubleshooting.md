@@ -68,7 +68,7 @@ Um convidado que acessa memória além do fim de um arquivo mapeado ou fora de q
 
 ## Um contêiner com limite de memória morre com 137 ao gravar arquivos
 
-Com `--memory`, o que um contêiner grava no próprio sistema de arquivos fica em RAM, então o limite precisa ter espaço para isso: um processo que grava mais do que cabe é morto com código de saída 137, e um contêiner que ainda guarda arquivos grandes ao terminar também pode sair com 137. No Linux essas gravações vão para o disco. Para um programa que grava arquivos temporários grandes, monte um volume onde ele os grava, ou aumente o limite para bem acima do tamanho deles. Um `tmpfs` não resolve: como no Linux, o conteúdo dele conta no limite.
+Os arquivos que um contêiner grava na própria raiz não contam no `--memory`, como o cache de páginas não conta no Linux: eles ocupam RAM e arquivo de paginação do Windows, então um contêiner pode gravar arquivos maiores que o limite enquanto o Windows tiver espaço. O que conta, como no Linux, é o conteúdo de um `tmpfs`, de `/dev/shm` ou de um memfd, além da memória anônima compartilhada: um processo que grava ali mais do que cabe no limite é morto com código de saída 137. Um programa que grava arquivos temporários grandes em um desses lugares precisa de um limite maior, ou dos arquivos na raiz do contêiner ou em um volume.
 
 ## O contêiner não alcança outro serviço
 

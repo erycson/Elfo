@@ -68,7 +68,7 @@ A guest that touches memory past the end of a mapped file or outside any mapping
 
 ## A container with a memory limit dies with 137 while writing files
 
-With `--memory`, what a container writes in its own filesystem is held in RAM, so the limit needs room for it: a process that writes more than fits is killed with exit code 137, and a container that still holds large files when it ends can exit with 137 too. On Linux those writes go to disk. For a program that writes large temporary files, mount a volume where it writes them, or raise the limit well above their size. A `tmpfs` mount does not help: as on Linux, what is in it counts against the limit.
+The files a container writes in its own root do not count against `--memory`, as page cache does not on Linux: they take RAM and page file of Windows, so a container can write files larger than its limit for as long as Windows has room. What does count, as on Linux, is what is in a `tmpfs` mount, in `/dev/shm` or in a memfd, along with shared anonymous memory: a process that writes more there than fits in the limit is killed with exit code 137. A program that writes large temporary files to one of those needs a higher limit, or its files in the container's root or in a volume.
 
 ## Container cannot reach another service
 
