@@ -44,6 +44,8 @@ All notable changes to this project are written here. The format follows
   with a stop of the loader at the next instruction.
 - When Elfo may create native links (an administrator, or Developer Mode), those in its own folders are
   of the kind that Windows does not follow, as nothing looks for native ones there.
+- `ln` of a symbolic link to a directory works also when the link is a native one, to which NTFS gives
+  no second name.
 
 ## [0.2.3] - 2026-12-25
 

@@ -65,6 +65,7 @@ NTFS se niega a renombrar un directorio mientras algo en él está abierto (`STA
 - Un archivo que un programa de Windows abrió sin `FILE_SHARE_DELETE` (muchos editores y Office lo hacen) no se puede mover: tras unos 50 ms el invitado recibe `EACCES`. Cierre el programa, o el archivo en él.
 - Otros sistemas de archivos (FAT, exFAT, algunos recursos de red) no tienen esos pasos: un directorio con un archivo abierto da `EACCES`, y los archivos de `O_TMPFILE` no pueden recibir un nombre.
 - `RENAME_EXCHANGE` de dos archivos nunca deja un nombre sin archivo. Con un directorio, y al renombrar un directorio en uso, son varios pasos: los procesos de los contenedores esperan al último, pero un programa de Windows puede ver que falta un nombre. Si el loader muere o la máquina se detiene entre dos pasos, algo puede quedar con un nombre que empieza por `.elfo~` en lo alto del volumen, que el invitado no ve: renómbrelo de vuelta desde Windows. Entre directorios, ext4 lo desharía con su journal.
+- Un segundo nombre para un enlace a un directorio (`ln` de un enlace simbólico, `linkat`): cuando Elfo puede crear enlaces nativos de Windows (Modo de desarrollador o administrador), NTFS rechaza un segundo nombre para ellos. Antes, el enlace se cambia por uno que solo Elfo sigue, con el mismo destino, dueño y fechas. No es un único paso atómico, y desde entonces los programas de Windows no siguen ese enlace.
 
 ## Antivirus
 
