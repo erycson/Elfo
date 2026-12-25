@@ -52,6 +52,9 @@ All notable changes to this project are written here. The format follows
 - The names given with `prctl(PR_SET_NAME)` and `pthread_setname_np` show in `/proc` (`comm`, `Name` of `status`,
   `stat`, per thread in `task/<tid>`), also to the other processes, and `comm` can be written by the threads of
   the process.
+- Programs no longer end with a fault of the loader after a trap or a signal in some versions of Windows
+  (Windows Server 2025, Windows 11 24H2): what Windows leaves in the reserved bytes of the extended
+  state, which `XRSTOR` does not take, is cleared.
 
 ## [0.2.3] - 2026-12-25
 
