@@ -88,6 +88,18 @@ static IPC_NS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 /// This process's own hostname and domain, after `unshare(CLONE_NEWUTS)`.
 static UTS_LOCAL: Mutex<Option<[Name; 2]>> = Mutex::new(None);
 
+/// Tells that UTS namespace apart; 0 is the container's.
+static UTS_NS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The numbers of the IPC and UTS namespaces this process unshared; 0 is the container's.
+pub fn ipc_namespace() -> u32 {
+    ns()
+}
+
+pub fn uts_namespace() -> u32 {
+    UTS_NS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn ns() -> u32 {
     IPC_NS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1517,6 +1529,10 @@ pub fn unshare(flags: u64) -> i64 {
     if flags & CLONE_NEWUTS != 0 {
         let current = [uts_name(false), uts_name(true)];
         *UTS_LOCAL.lock().expect("uts") = Some(current);
+        let _t = common::lock();
+        let r = reg();
+        r.next_ns += 1;
+        UTS_NS.store(r.next_ns, std::sync::atomic::Ordering::Relaxed);
     }
     if flags & CLONE_NEWIPC != 0 {
         let _t = common::lock();

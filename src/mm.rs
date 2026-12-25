@@ -3280,31 +3280,66 @@ pub fn place(addr: u64) -> String {
     format!("{}+{:#x}", r.name, addr - start + off)
 }
 
-/// Text in the /proc/self/maps format.
-pub fn maps_text() -> String {
+/// A mapping as /proc shows it.
+pub struct Region {
+    pub start: u64,
+    pub end: u64,
+    /// Of a file, not anonymous memory.
+    pub file: bool,
+    /// Its line in /proc/<pid>/maps.
+    pub line: String,
+    /// The `VmFlags` of smaps.
+    pub flags: String,
+}
+
+pub fn regions() -> Vec<Region> {
     let g = lock();
     let Some(st) = g.as_ref() else {
-        return String::new();
+        return Vec::new();
     };
-    let mut out = String::new();
-    for (start, r) in &st.vmas {
-        let perm = |bit: u64, c: char| if r.prot & bit != 0 { c } else { '-' };
-        let (kind, off) = match &r.obj {
-            Obj::File(m) => (if m.shared { 's' } else { 'p' }, m.off),
-            Obj::Anon(c) => ('p', c.as_ref().map_or(0, |c| c.off)),
-            Obj::Closed => ('p', 0),
-        };
-        out.push_str(&format!(
-            "{:08x}-{:08x} {}{}{}{kind} {off:08x} 00:00 0          {}\n",
-            start,
-            r.end,
-            perm(PROT_READ, 'r'),
-            perm(PROT_WRITE, 'w'),
-            perm(PROT_EXEC, 'x'),
-            r.name
-        ));
-    }
-    out
+    st.vmas
+        .iter()
+        .map(|(&start, r)| {
+            let perm = |bit: u64, c: char| if r.prot & bit != 0 { c } else { '-' };
+            let (kind, off) = match &r.obj {
+                Obj::File(m) => (if m.shared { 's' } else { 'p' }, m.off),
+                Obj::Anon(c) => ('p', c.as_ref().map_or(0, |c| c.off)),
+                Obj::Closed => ('p', 0),
+            };
+            let line = format!(
+                "{:08x}-{:08x} {}{}{}{kind} {off:08x} 00:00 0          {}\n",
+                start,
+                r.end,
+                perm(PROT_READ, 'r'),
+                perm(PROT_WRITE, 'w'),
+                perm(PROT_EXEC, 'x'),
+                r.name
+            );
+            let mut flags: String = [(PROT_READ, "rd "), (PROT_WRITE, "wr "), (PROT_EXEC, "ex ")]
+                .iter()
+                .filter(|(bit, _)| r.prot & bit != 0)
+                .map(|(_, f)| *f)
+                .collect();
+            if kind == 's' {
+                flags.push_str("sh ms ");
+            }
+            flags.push_str("mr mw me ");
+            if r.name == "[stack]" {
+                flags.push_str("gd ");
+            }
+            Region {
+                start,
+                end: r.end,
+                file: matches!(r.obj, Obj::File(_)),
+                line,
+                flags,
+            }
+        })
+        .collect()
+}
+
+pub fn maps_text() -> String {
+    regions().into_iter().map(|r| r.line).collect()
 }
 
 #[cfg(test)]

@@ -1,7 +1,8 @@
 //! Virtual /proc: entries generated on lookup from the process's real state, the
 //! open descriptors (files.rs) and memory (mm.rs). Nothing is stored on disk.
 //!
-//! Tree: /proc/{self,<pid>}/{cmdline,comm,cwd,environ,exe,fd/,maps,mountinfo,root,stat,status,task/}
+//! Tree: /proc/{self,<pid>}/{auxv,cgroup,cmdline,comm,cwd,environ,exe,fd/,fdinfo/,io,limits,maps,
+//! mountinfo,ns/,oom_score,root,smaps,smaps_rollup,stat,statm,status,task/}
 //! and /proc/{meminfo,cpuinfo,uptime}. The process entries also apply to task/<pid>: the
 //! guest has a single thread (real threads arrive in step 9).
 //! `stat` fields the loader does not model (pgrp, session, tty, page faults, children's
@@ -9,7 +10,7 @@
 
 use crate::files::{DT_DIR, DT_LNK, DT_REG};
 use crate::threads;
-use crate::{files, mm};
+use crate::{files, mm, procns, procpeer, smaps};
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};
 use windows_sys::Wdk::System::SystemServices::{KERNEL_USER_TIMES, VM_COUNTERS_EX};
@@ -48,6 +49,31 @@ static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
 
 fn lock() -> MutexGuard<'static, Option<Process>> {
     PROCESS.lock().expect("procfs mutex poisoned")
+}
+
+/// The auxiliary vector the program was started with, as /proc/<pid>/auxv gives it.
+static AUXV: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Takes the auxiliary vector from the stack at `sp`, past the arguments and the environment.
+pub fn set_auxv(sp: u64) {
+    // SAFETY: the initial stack the loader has just built: argc, argv, envp and auxv.
+    let word = |at: u64| unsafe { *(at as *const u64) };
+    let mut at = sp + 8 * (word(sp) + 2);
+    while word(at) != 0 {
+        at += 8;
+    }
+    at += 8;
+    let mut auxv = Vec::new();
+    loop {
+        let (kind, value) = (word(at), word(at + 8));
+        auxv.extend(kind.to_le_bytes());
+        auxv.extend(value.to_le_bytes());
+        if kind == 0 {
+            break;
+        }
+        at += 16;
+    }
+    *AUXV.lock().expect("auxv") = auxv;
 }
 
 /// Registers the guest's executable, name, argv and envp (at load and on each execve).
@@ -126,13 +152,22 @@ struct Other {
     stopped: bool,
 }
 
-const OTHER_FILES: [&str; 9] = [
+const OTHER_FILES: [&str; 18] = [
+    "auxv",
+    "cgroup",
     "cmdline",
     "comm",
     "environ",
+    "io",
+    "limits",
+    "maps",
+    "mountinfo",
+    "mounts",
     "oom_adj",
     "oom_score",
     "oom_score_adj",
+    "smaps",
+    "smaps_rollup",
     "stat",
     "statm",
     "status",
@@ -195,31 +230,41 @@ fn holds(o: &Other, uid: u32, gid: u32) -> bool {
     crate::caps::has(CAP_SYS_PTRACE) || all(0..3, uid) && all(3..6, gid)
 }
 
-/// Whether this process may not go through the /proc link at `guest`: exe, cwd, root or a
-/// descriptor of another process it may not inspect.
+/// The path below /proc, with that of a thread taken as that of its process.
+fn of_process(guest: &str) -> Vec<String> {
+    let mut p = parts(guest).unwrap_or_default();
+    if p.len() > 3 && p[1] == "task" {
+        p.drain(1..3);
+    }
+    p
+}
+
+/// Whether this process may not go through the /proc link at `guest`: exe, cwd, root, a
+/// descriptor or a namespace of another process it may not inspect.
 pub fn link_denied(guest: &str) -> bool {
-    let Some(p) = parts(guest) else {
-        return false;
-    };
+    let p = of_process(guest);
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
-        [pid, "exe" | "cwd" | "root"] | [pid, "fd", _] => {
+        [pid, "exe" | "cwd" | "root"] | [pid, "fd" | "ns", _] => {
             other(pid).is_some_and(|o| !may_inspect(&o))
         }
         _ => false,
     }
 }
 
-/// Whether this process may not open `guest`: the environment of a process it may not inspect,
-/// or the descriptor folder (mode 0500) of another user's.
+/// Whether this process may not open `guest`, of a process it may not inspect: what shows its
+/// memory or its counters (`fs/proc/base.c` asks ptrace read access), and the folders of its
+/// descriptors and namespaces, closed to other users.
 pub fn open_denied(guest: &str) -> bool {
-    let Some(p) = parts(guest) else {
-        return false;
-    };
+    let p = of_process(guest);
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
-        [pid, "environ"] => other(pid).is_some_and(|o| !may_inspect(&o)),
-        [pid, "fd"] => other(pid).is_some_and(|o| {
+        [
+            pid,
+            "auxv" | "environ" | "io" | "maps" | "smaps" | "smaps_rollup",
+        ]
+        | [pid, "fdinfo", _] => other(pid).is_some_and(|o| !may_inspect(&o)),
+        [pid, "fd" | "fdinfo" | "ns"] => other(pid).is_some_and(|o| {
             let owner = o.ids.get(1).and_then(|i| i.parse().ok());
             owner != Some(crate::cred::fsuid())
                 && !crate::caps::has(CAP_DAC_OVERRIDE)
@@ -258,6 +303,12 @@ fn socket_link(real: u32, n: &str) -> Option<String> {
 }
 
 fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
+    // One that is stopped answers nothing: what is left is what it had published.
+    if procpeer::asked(rest)
+        && let Some(node) = procpeer::ask(o.real, rest)
+    {
+        return node;
+    }
     let state = if o.stopped { "T" } else { "S" };
     let ppid = crate::tree::ppid(o.real);
     let (vsize, rss, times) = measure(o.real);
@@ -270,6 +321,9 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
             v.push(("cwd".into(), DT_LNK));
             v.push(("exe".into(), DT_LNK));
             v.push(("fd".into(), DT_DIR));
+            v.push(("fdinfo".into(), DT_DIR));
+            v.push(("net".into(), DT_DIR));
+            v.push(("ns".into(), DT_DIR));
             v.push(("root".into(), DT_LNK));
             v.push(("task".into(), DT_DIR));
             return Some(Entry::Dir(v));
@@ -294,7 +348,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
                 node => node,
             });
         }
-        // Of another process, only its sockets are known.
+        // Of one that does not answer, only the sockets are known.
         ["fd"] => {
             let v = crate::files::socket::table::descriptors(o.real);
             return Some(Entry::Dir(
@@ -309,11 +363,15 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
         ["root"] => return Some(Entry::Link(files::seen_as(&o.root))),
         ["comm"] => format!("{}\n", o.comm),
         ["statm"] => statm(vsize, rss),
+        ["cgroup"] => CGROUP_OF_PROCESS.into(),
+        ["mountinfo"] => files::mounts::mountinfo_text(),
+        ["mounts"] => files::mounts::mounts_text(),
+        ["net", rest @ ..] => return net(rest),
         [name @ ("oom_adj" | "oom_score" | "oom_score_adj")] => oom_text(o.real, name, rss),
         ["status"] => {
             let id = |i: usize| o.ids.get(i).map_or("0", String::as_str);
             format!(
-                "Name:\t{}\nState:\t{state}\nTgid:\t{p}\nPid:\t{p}\nPPid:\t{ppid}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\n",
+                "Name:\t{}\nState:\t{state}\nTgid:\t{p}\nPid:\t{p}\nPPid:\t{ppid}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
                 o.comm,
                 id(0),
                 id(1),
@@ -325,6 +383,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
                 id(4),
                 vsize / 1024,
                 rss / 1024,
+                1 + crate::tree::threads_of(o.real).len(),
                 p = o.pid,
             )
         }
@@ -560,7 +619,11 @@ pub fn link(guest: &str) -> Option<String> {
         ["self", "root"] => Some("/".into()),
         ["mounts"] => Some("self/mounts".into()),
         ["self", "fd", n] => files::fd_guest_name(n.parse().ok()?),
-        [pid, "fd", n] if *pid != "self" => socket_link(other(pid)?.real, n),
+        ["self", "ns", name] | ["self", "task", _, "ns", name] => procns::link(name),
+        [_, "fd" | "ns", _] | [_, "task", _, "fd" | "ns", _] => match lookup(guest)? {
+            Entry::Link(target) => Some(target),
+            _ => None,
+        },
         [pid, "cwd"] => {
             let o = other(pid)?;
             Some(files::seen_as(&files::published_cwd(&o.cwd, o.cwd_number)))
@@ -601,21 +664,28 @@ fn root_entries() -> Vec<(String, u8)> {
 /// /proc/self entries. `task` does not repeat inside task/<tid>.
 fn process_entries(leader: bool) -> Vec<(String, u8)> {
     let mut v: Vec<(String, u8)> = [
+        "auxv",
+        "cgroup",
         "cmdline",
         "comm",
         "cwd",
         "environ",
         "exe",
         "fd",
+        "fdinfo",
+        "io",
         "maps",
         "mountinfo",
         "mounts",
         "net",
+        "ns",
         "limits",
         "oom_adj",
         "oom_score",
         "oom_score_adj",
         "root",
+        "smaps",
+        "smaps_rollup",
         "stat",
         "statm",
         "status",
@@ -623,7 +693,7 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
     .iter()
     .map(|n| {
         let kind = match *n {
-            "fd" | "net" => DT_DIR,
+            "fd" | "fdinfo" | "net" | "ns" => DT_DIR,
             "cwd" | "exe" | "root" => DT_LNK,
             _ => DT_REG,
         };
@@ -643,15 +713,20 @@ fn oom_text(real: u32, name: &str, rss: u64) -> String {
         "oom_score_adj" => adj,
         "oom_adj" if adj == -1000 => -17,
         "oom_adj" => adj * 17 / 1000,
-        _ => {
-            let total = crate::limits::num("memory")
-                .filter(|m| *m > 0)
-                .map_or(0, |m| m as u64);
-            let base = (rss * 1000).checked_div(total).unwrap_or(0);
-            (base as i64 + adj).clamp(0, 1000)
-        }
+        _ => oom_score(rss, adj),
     };
     format!("{value}\n")
+}
+
+/// As `proc_oom_score`: what the OOM killer of the machine would make of it, of RAM and swap
+/// together, scaled to 0..2000.
+fn oom_score(rss: u64, adj: i64) -> i64 {
+    let total = machine_memory().map_or(0, |m| m.ullTotalPageFile.max(m.ullTotalPhys)) as i64;
+    if adj == -1000 || total == 0 {
+        return 0;
+    }
+    let badness = rss as i64 + adj * (total / 1000);
+    (1000 + badness.saturating_mul(1000) / total) * 2 / 3
 }
 
 fn statm(vsize: u64, rss: u64) -> String {
@@ -684,6 +759,26 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
             None => Entry::Link(proc_.path.clone()),
         },
         ["maps"] => Entry::File(mm::maps_text().into_bytes()),
+        ["smaps"] => Entry::File(smaps::smaps().into_bytes()),
+        ["smaps_rollup"] => Entry::File(smaps::rollup().into_bytes()),
+        ["auxv"] => Entry::File(AUXV.lock().expect("auxv").clone()),
+        ["cgroup"] => Entry::File(CGROUP_OF_PROCESS.into()),
+        ["io"] => Entry::File(crate::iocount::text().into_bytes()),
+        ["net", rest @ ..] => return net(rest),
+        ["ns"] => Entry::Dir(
+            procns::NAMES
+                .iter()
+                .map(|n| ((*n).to_string(), DT_LNK))
+                .collect(),
+        ),
+        ["ns", name] => Entry::Link(procns::link(name)?),
+        ["fdinfo"] => Entry::Dir(
+            files::fd_numbers()
+                .into_iter()
+                .map(|n| (n.to_string(), DT_REG))
+                .collect(),
+        ),
+        ["fdinfo", n] => Entry::File(procns::fdinfo(n.parse().ok()?)?.into_bytes()),
         ["mountinfo"] => Entry::File(files::mounts::mountinfo_text().into_bytes()),
         ["status"] => Entry::File(status(proc_).into_bytes()),
         ["stat"] => Entry::File(stat(proc_).into_bytes()),
@@ -718,6 +813,15 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         }
         _ => return None,
     })
+}
+
+/// `/proc/<pid>/cgroup` under cgroup v2 with its own cgroup namespace, as Docker runs it.
+const CGROUP_OF_PROCESS: &str = "0::/\n";
+
+/// The node of this process that another asks for.
+pub fn own_node(rest: &[&str]) -> Option<Entry> {
+    let g = lock();
+    process_node(g.as_ref()?, rest)
 }
 
 /// Files of /sys/fs/cgroup (cgroup v2 of the container), from the limits table.
@@ -1011,8 +1115,24 @@ fn now_ft() -> i64 {
 
 /// Process memory: (virtual memory, resident memory) in bytes. None if the query fails.
 fn memory() -> Option<(u64, u64)> {
-    let vm = query::<VM_COUNTERS_EX>(CURRENT_PROCESS, ProcessVmCounters)?;
+    let vm = counters()?;
     Some((vm.VirtualSize as u64, vm.WorkingSetSize as u64))
+}
+
+fn counters() -> Option<VM_COUNTERS_EX> {
+    query::<VM_COUNTERS_EX>(CURRENT_PROCESS, ProcessVmCounters)
+}
+
+/// The state of this process and the processors of its thread: of the caller, or, told to
+/// another process, of one that waits and of the leader.
+fn state_and_mask() -> (&'static str, u64) {
+    use crate::sys::info::{current_thread, thread_mask};
+    if !procpeer::serving() {
+        return ("R (running)", thread_mask(current_thread()));
+    }
+    let leader = threads::tids().first().and_then(|&t| threads::handle(t));
+    let mask = leader.map_or_else(crate::cpusets::visible, thread_mask);
+    ("S (sleeping)", mask)
 }
 
 /// A CPU mask as the kernel writes it: `0-3,6`.
@@ -1039,11 +1159,19 @@ fn cpu_list(mask: u64) -> String {
 /// Contents of /proc/self/status (without CPU times, which are in stat).
 fn status(p: &Process) -> String {
     let pid = pid_text();
-    let (vsize, rss) = memory().unwrap_or((0, 0));
+    let vm = counters();
+    let (vsize, rss, peak_vsize, peak_rss) = vm.map_or((0, 0, 0, 0), |v| {
+        (
+            v.VirtualSize as u64,
+            v.WorkingSetSize as u64,
+            v.PeakVirtualSize as u64,
+            v.PeakWorkingSetSize as u64,
+        )
+    });
     let i = crate::cred::ids();
-    let cpus = crate::sys::info::thread_mask(crate::sys::info::current_thread());
+    let (state, cpus) = state_and_mask();
     format!(
-        "Name:\t{}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nGroups:\t{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
+        "Name:\t{}\nState:\t{state}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmPeak:\t{} kB\nVmSize:\t{} kB\nVmHWM:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nGroups:\t{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
         comm(p),
         ppid(),
         i[0],
@@ -1054,7 +1182,9 @@ fn status(p: &Process) -> String {
         i[4],
         i[5],
         crate::cred::fsgid(),
+        peak_vsize / 1024,
         vsize / 1024,
+        peak_rss / 1024,
         rss / 1024,
         tids().len(),
         crate::cred::group_list(),
@@ -1069,7 +1199,7 @@ fn stat(p: &Process) -> String {
     let set = |f: &mut Vec<String>, n: usize, v: String| f[n - 1] = v;
     set(&mut f, 1, pid_text());
     set(&mut f, 2, format!("({})", comm(p)));
-    set(&mut f, 3, "R".into());
+    set(&mut f, 3, state_and_mask().0[..1].into());
     set(&mut f, 4, ppid().to_string());
     let self_pid = std::process::id();
     set(
@@ -1084,6 +1214,7 @@ fn stat(p: &Process) -> String {
     );
     let (vsize, rss) = memory().unwrap_or((0, 0));
     fill_usage(&mut f, times(), vsize, rss);
+    set(&mut f, 20, tids().len().to_string());
     let mut s = f.join(" ");
     s.push('\n');
     s

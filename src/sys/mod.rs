@@ -418,6 +418,7 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
     if r > 0 {
         charge_read(nr, a, r as u64);
     }
+    crate::iocount::count(nr, &a, r);
     // A file that shrinks takes its views with it (what grows is mapped on the access fault).
     if matches!(
         nr,

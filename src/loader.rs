@@ -672,6 +672,7 @@ fn install(p: Program, mut kept: Vec<Loaded>) -> Result<(u64, u64), String> {
     let aux = auxv(elf, base, main_entry, interp_base);
     let sp = stack::fill(stack_region, stack_base, &p.argv, &p.envp, &aux);
     let exe = (!p.mapped).then_some(p.data);
+    procfs::set_auxv(sp);
     procfs::set_process(exe, p.path, p.name, p.argv, p.envp);
     trace!("entry=0x{entry:x} sp=0x{sp:x}");
     Ok((entry, sp))

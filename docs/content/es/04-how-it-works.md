@@ -124,10 +124,11 @@ Otros objetos simulados: FIFO, bloqueos `fcntl` y `flock` (en una sección con n
 
 `procfs.rs` sirve un `/proc` virtual:
 
-- `/proc/self` y `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `statm`, `status`, `task/`
+- `/proc/self` y `/proc/<pid>`: `auxv`, `cgroup`, `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `fdinfo/`, `io`, `limits`, `maps`, `mountinfo`, `ns/`, `oom_score`, `root`, `smaps`, `smaps_rollup`, `stat`, `statm`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
 - `/proc/<pid>/root/...` y `/proc/<pid>/cwd/...` llevan a los archivos dentro de esas carpetas, también en medio de una ruta y para los demás procesos del contenedor
 - `mounts`, `limits`, `oom_score` y `oom_score_adj` de un proceso, `/proc/sys` y también `/sys/class/net` y `/sys/fs/cgroup`
+- `maps`, `smaps`, `fd`, `fdinfo`, `io`, `status`, `auxv` y `ns` se le preguntan al propio proceso; uno detenido muestra solo lo que ya había publicado. `smaps` y `smaps_rollup` se miden página a página y no listan `Swap` ni `Referenced`, que Windows no informa
 
 Algunos campos de `stat` se informan como cero.
 

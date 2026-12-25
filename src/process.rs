@@ -336,6 +336,7 @@ fn clone_process(
         std::mem::forget(held);
         threads::in_child();
         crate::mm::in_child();
+        crate::iocount::in_child();
         crate::neighbors::in_child();
         crate::gpu::in_child();
         crate::limits::publish_to_oom_killer();

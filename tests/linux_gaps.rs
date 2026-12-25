@@ -42,3 +42,33 @@ unknown-call -38
     let (_, traced) = output("musl/sched_attr", &[], &[("LOADER_TRACE", "1")]);
     assert!(traced.contains("[loader] syscall 1000 not implemented"));
 }
+
+#[test]
+fn proc_entries_of_itself_and_of_another_process() {
+    let (stdout, _) = output("musl/proc_entries", &[], &[]);
+    let each = |who: &str| {
+        format!(
+            "{who} maps 1 stack 1\n{who} smaps 1 1 1\n{who} rollup 1 1\n{who} limits 1\n\
+             {who} cgroup 0::/\n{who} auxv 4096\n{who} fd 1 1\n{who} fdinfo 5 1 1 1\n\
+             {who} io 1 1 1\n{who} status 1 1 1\n{who} score 1\n"
+        )
+    };
+    let denied: String = [
+        "maps",
+        "smaps",
+        "smaps_rollup",
+        "io",
+        "auxv",
+        "environ",
+        "ns",
+    ]
+    .iter()
+    .map(|n| format!("{n} errno 13\n"))
+    .collect();
+    let expected = format!(
+        "{}self ns 1 user:[4026531837]\nself rchar 1\n{}other ns 1 1\n{denied}world 1 1 1\n",
+        each("self"),
+        each("other")
+    );
+    assert_eq!(stdout, expected);
+}

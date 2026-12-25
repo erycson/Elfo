@@ -587,6 +587,7 @@ pub fn receive() {
     }
     if t.slots[MY.load(SeqCst)].warning_memory.swap(0, SeqCst) != 0 {
         crate::vmaccess::serve();
+        crate::procpeer::serve();
     }
 }
 

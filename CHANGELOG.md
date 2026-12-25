@@ -8,6 +8,9 @@ All notable changes to this project are written here. The format follows
 
 ### Added
 
+- `/proc/<pid>` of itself and of the other processes of a container: `maps`, `smaps`, `smaps_rollup`, `limits`,
+  `fd/`, `fdinfo/`, `cgroup`, `auxv`, `io` (counted), `ns/` and a fuller `status`; `oom_score` is computed as
+  Linux does.
 - With `LOADER_TRACE`, each process says at its end how many times it arrived at a page that is mapped
   without execution because it may hold a `syscall` not proven, and at which pages.
 - A container could end with 101 when others were created or removed while it listed them.
