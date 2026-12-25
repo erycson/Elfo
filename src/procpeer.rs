@@ -40,6 +40,7 @@ pub fn asked(rest: &[&str]) -> bool {
                 | "smaps_rollup"
                 | "stat"
                 | "statm"
+                | "sched"
                 | "status"
                 | "oom_score")
         )
@@ -95,8 +96,22 @@ pub fn serve() {
         let rest: Vec<&str> = path.split('\0').collect();
         // Fork waits for it: no lock of the memory or of the files is cloned while held.
         let _p = threads::port_host();
-        encode(procfs::own_node(&rest))
+        encode(match rest.as_slice() {
+            ["", ask @ ..] => Some(Entry::File(
+                crate::sys::sched::answer(ask).to_string().into_bytes(),
+            )),
+            rest => procfs::own_node(rest),
+        })
     });
+}
+
+/// What `sys::sched::answer` says to `words` in process `pid`: no path has an empty component, so
+/// no name in /proc gets there.
+pub fn ask_sched(pid: u32, words: &[&str]) -> Option<i64> {
+    match ask(pid, &[&[""], words].concat())?? {
+        Entry::File(text) => String::from_utf8_lossy(&text).parse().ok(),
+        _ => None,
+    }
 }
 
 /// The node `rest` of process `pid`; None if it does not answer (paused, or gone).

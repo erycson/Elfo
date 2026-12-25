@@ -401,6 +401,13 @@ pub fn threads_of(real: u32) -> Vec<u32> {
     all
 }
 
+/// The living process of this container that has the thread, or is the process, `tid`.
+pub fn owner(tid: u32) -> Option<u32> {
+    let entry = table()?.threads[tid as usize % HISTORY].load(SeqCst);
+    let holder = (entry as u32 == tid && entry != 0).then_some((entry >> 32) as u32);
+    holder.or_else(|| real(tid)).filter(|&p| exist(p))
+}
+
 /// The `oom_score_adj` process `real` was given, if one was written.
 pub fn oom_score_adj(real: u32) -> Option<i64> {
     match slot(real)?.adj.load(SeqCst) {

@@ -165,7 +165,7 @@ struct Other {
     zombie: bool,
 }
 
-const OTHER_FILES: [&str; 18] = [
+const OTHER_FILES: [&str; 19] = [
     "auxv",
     "cgroup",
     "cmdline",
@@ -179,6 +179,7 @@ const OTHER_FILES: [&str; 18] = [
     "oom_adj",
     "oom_score",
     "oom_score_adj",
+    "sched",
     "smaps",
     "smaps_rollup",
     "stat",
@@ -274,7 +275,7 @@ pub fn permission(guest: &str) -> Option<(u32, u32, u32)> {
         ["fd"] => (true, 0o500),
         ["ns"] => (true, 0o511),
         ["auxv" | "environ" | "io"] => (false, 0o400),
-        ["comm" | "oom_adj" | "oom_score_adj"] => (false, 0o644),
+        ["comm" | "oom_adj" | "oom_score_adj" | "sched"] => (false, 0o644),
         _ => (false, 0o444),
     };
     let (ids, dumpable) = if own {
@@ -420,7 +421,14 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
             if t != o.pid && !crate::tree::threads_of(o.real).contains(&t) {
                 return None;
             }
-            let node = other_node(o, rest)?;
+            let node = match rest {
+                ["stat" | "sched"] => {
+                    procpeer::ask(o.real, &[&["task", &t.to_string()], rest].concat())
+                        .flatten()
+                        .or_else(|| other_node(o, rest))?
+                }
+                _ => other_node(o, rest)?,
+            };
             return Some(match node {
                 Entry::Dir(mut v) if rest.is_empty() => {
                     v.retain(|(name, _)| name != "task");
@@ -548,7 +556,9 @@ fn parts(guest: &str) -> Option<Vec<String>> {
     {
         *first = "self".into();
     }
-    if v.len() >= 3 && v[0] == "self" && v[1] == "task" && is_thread(&v[2]) {
+    // Only these two differ from one thread to the next.
+    let of_thread = v.len() == 4 && matches!(v[3].as_str(), "stat" | "sched");
+    if v.len() >= 3 && v[0] == "self" && v[1] == "task" && is_thread(&v[2]) && !of_thread {
         v[2] = "self".into();
     }
     Some(v)
@@ -782,6 +792,7 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
         "oom_score",
         "oom_score_adj",
         "root",
+        "sched",
         "smaps",
         "smaps_rollup",
         "stat",
@@ -896,7 +907,8 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         ["fdinfo", n] => Entry::File(procns::fdinfo(n.parse().ok()?)?.into_bytes()),
         ["mountinfo"] => Entry::File(files::mounts::mountinfo_text().into_bytes()),
         ["status"] => Entry::File(status(proc_).into_bytes()),
-        ["stat"] => Entry::File(stat(proc_).into_bytes()),
+        ["stat"] => Entry::File(stat(proc_, crate::tree::my()).into_bytes()),
+        ["sched"] => Entry::File(sched_text(proc_, crate::tree::my()).into_bytes()),
         ["cwd"] => Entry::Link(files::ops::cwd()),
         ["root"] => Entry::Link("/".into()),
         ["mounts"] => Entry::File(files::mounts::mounts_text().into_bytes()),
@@ -920,6 +932,12 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         ["task"] => Entry::Dir(tids().into_iter().map(|t| (t, DT_DIR)).collect()),
         // Every thread shows the same process.
         ["task", t] if *t == "self" || is_thread(t) => Entry::Dir(process_entries(false)),
+        ["task", t, "stat"] if is_thread(t) => {
+            Entry::File(stat(proc_, t.parse().ok()?).into_bytes())
+        }
+        ["task", t, "sched"] if is_thread(t) => {
+            Entry::File(sched_text(proc_, t.parse().ok()?).into_bytes())
+        }
         ["task", t, rest @ ..] if (*t == "self" || is_thread(t)) && !rest.is_empty() => {
             return process_node(proc_, rest);
         }
@@ -1327,11 +1345,31 @@ fn status(p: &Process) -> String {
     )
 }
 
-/// /proc/self/stat in Linux format (52 fields). Unmodeled fields stay zero.
-fn stat(p: &Process) -> String {
+/// `/proc/<pid>/sched` (`proc_sched_show_task`), of what is known here: Windows gives no load
+/// averages, switches or migrations of a thread to show.
+fn sched_text(p: &Process, tid: u32) -> String {
+    let s = threads::entry(u64::from(tid)).map_or_else(Default::default, crate::sys::sched::of);
+    let ran = threads::handle(tid).map_or(0, crate::sys::sched::ran) / 10;
+    format!(
+        "{} ({tid}, #threads: {})\n{}\n{:<45}:{:>14}.{:06}\n{:<45}:{:>21}\n{:<45}:{:>21}\n",
+        comm(p),
+        tids().len(),
+        "-".repeat(67),
+        "se.sum_exec_runtime",
+        ran / 1000,
+        ran % 1000 * 1000,
+        "policy",
+        s.policy,
+        "prio",
+        s.priority() + 100,
+    )
+}
+
+/// /proc/self/stat in Linux format (52 fields), of the thread `tid`. Unmodeled fields stay zero.
+fn stat(p: &Process, tid: u32) -> String {
     let mut f: Vec<String> = vec!["0".into(); STAT_FIELDS];
     let set = |f: &mut Vec<String>, n: usize, v: String| f[n - 1] = v;
-    set(&mut f, 1, pid_text());
+    set(&mut f, 1, tid.to_string());
     set(&mut f, 2, format!("({})", comm(p)));
     set(&mut f, 3, state_and_mask().0[..1].into());
     set(&mut f, 4, ppid().to_string());
@@ -1352,6 +1390,13 @@ fn stat(p: &Process) -> String {
     set(&mut f, 16, (user as i64 / USER_HZ_100NS).to_string());
     set(&mut f, 17, (kernel as i64 / USER_HZ_100NS).to_string());
     set(&mut f, 20, tids().len().to_string());
+    if let Some(i) = threads::entry(u64::from(tid)) {
+        let s = crate::sys::sched::of(i);
+        set(&mut f, 18, s.priority().to_string());
+        set(&mut f, 19, s.nice.to_string());
+        set(&mut f, 40, s.real_time.to_string());
+        set(&mut f, 41, s.policy.to_string());
+    }
     let mut s = f.join(" ");
     s.push('\n');
     s
@@ -2064,7 +2109,7 @@ mod tests {
 
     #[test]
     fn stat_has_52_fields_with_name_in_parentheses() {
-        let s = stat(&process("ls"));
+        let s = stat(&process("ls"), crate::tree::my());
         let fields: Vec<&str> = s.split_whitespace().collect();
         assert_eq!(fields[0], pid_text());
         assert_eq!(fields[1], "(ls)");

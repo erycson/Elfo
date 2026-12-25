@@ -33,6 +33,11 @@ All notable changes to this project are written here. The format follows
   `State.Health.Log`.
 - `prctl(PR_SET_PTRACER)` names the process that may reach into the memory of the caller, and
   `PR_SET_DUMPABLE` keeps the others out; `/proc/<pid>` has the owners and modes of Linux.
+- The real-time policies (`SCHED_FIFO`, `SCHED_RR`), with `--cap-add SYS_NICE` or up to
+  `--ulimit rtprio`, for the caller and for other processes of the container; threads, children and
+  `execve` keep them, and `SCHED_RESET_ON_FORK` does not. They answered `EPERM` always. A real-time
+  thread takes the priority 15 of Windows, above the others of the container. `/proc/<pid>/sched`,
+  and the priorities and the policy in `/proc/<pid>/stat` and `task/<tid>/stat`.
 - `/proc/version`, with what `uname` says; `Referenced`, `Swap` and `SwapPss` in `smaps`; `Umask`,
   `RssAnon`, `RssFile`, `RssShmem`, `VmData`, `VmStk`, `VmExe`, `VmLib` and `VmSwap` in `status`; and
   `cgroup`, `limits`, `mounts` and `mountinfo` of the pid 1 that `--init` gives.

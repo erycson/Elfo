@@ -71,6 +71,8 @@ pub struct Line {
     event: AtomicUsize,
     handle: AtomicUsize,
     nice: AtomicI32,
+    /// Scheduling policy and real-time priority (see `sys::sched`).
+    sched: AtomicU32,
     /// Copy of the signal mask, for whoever sends a signal.
     mask: AtomicU64,
     /// Where guest code was when `poke` moved the thread to `hijack` (rip 0 = not moved).
@@ -95,6 +97,7 @@ impl Line {
             event: AtomicUsize::new(0),
             handle: AtomicUsize::new(0),
             nice: AtomicI32::new(0),
+            sched: AtomicU32::new(0),
             mask: AtomicU64::new(0),
             hijacked_rip: AtomicU64::new(0),
             hijacked_rsp: AtomicU64::new(0),
@@ -183,7 +186,8 @@ fn occupy(i: usize, leader: bool) {
         tree::thread_began(tid);
     }
     l.vtid.store(tid, SeqCst);
-    l.nice.store(crate::sys::info::first_nice(), SeqCst);
+    l.nice.store(crate::sys::sched::first_nice(), SeqCst);
+    l.sched.store(0, SeqCst);
     l.mask.store(0, SeqCst);
     l.hijacked_rip.store(0, SeqCst);
     l.host.store(host_top(RSP_HOST.get()), SeqCst);
@@ -291,6 +295,14 @@ pub fn nice(i: usize) -> i32 {
 
 pub fn set_nice(i: usize, nice: i32) {
     LINES[i].nice.store(nice, SeqCst);
+}
+
+pub fn sched(i: usize) -> u32 {
+    LINES[i].sched.load(SeqCst)
+}
+
+pub fn set_sched(i: usize, sched: u32) {
+    LINES[i].sched.store(sched, SeqCst);
 }
 
 /// Entry of guest thread `tid`.
@@ -675,7 +687,9 @@ pub fn in_child() {
             release_slot(l);
         }
     }
+    let mut maker = None;
     if let Some(l) = my() {
+        maker = Some(crate::sys::sched::of(EU.get()));
         // The inherited handles are the parent's thread's.
         let i = EU.get();
         let inside = l.inside.load(SeqCst);
@@ -684,6 +698,7 @@ pub fn in_child() {
         occupy(i, true);
         l.inside.store(inside, SeqCst);
     }
+    crate::sys::sched::in_child(EU.get(), maker);
     ALIVE.store(1, SeqCst);
     HOSTS.store(0, SeqCst);
     STOPPING.store(false, SeqCst);
@@ -770,6 +785,7 @@ pub fn create(
         fsemu::base()
     };
     let mask = signals::mask();
+    let maker = my().map(|_| crate::sys::sched::of(index()));
     let (warn, was_born) = mpsc::channel();
     ALIVE.fetch_add(1, SeqCst);
     let r = std::thread::Builder::new()
@@ -778,6 +794,9 @@ pub fn create(
             let context: Records = *r;
             drop(r);
             occupy(i, false);
+            if let Some(maker) = maker {
+                crate::sys::sched::inherit(i, maker);
+            }
             fsemu::set_base(base);
             signals::define_mask(mask);
             let tid = gettid();

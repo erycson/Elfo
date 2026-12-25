@@ -20,6 +20,7 @@ pub mod proc;
 pub const KERNEL_RELEASE: &str = "6.1.0-elfo";
 pub const KERNEL_VERSION: &str = "#1 elfo";
 mod random;
+pub mod sched;
 pub(crate) mod wait;
 pub use proc::{clock, getpid};
 pub(crate) mod network;
@@ -663,8 +664,8 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_RSEQ => -errno::ENOSYS,
         // As a kernel built without Landlock (Docker's default seccomp profile lets these through).
         SYS_LANDLOCK_CREATE_RULESET..=SYS_LANDLOCK_RESTRICT_SELF => -errno::ENOSYS,
-        SYS_SCHED_SETATTR => info::sched_setattr(a[0], a[1], a[2]),
-        SYS_SCHED_GETATTR => info::sched_getattr(a[0], a[1], a[2], a[3]),
+        SYS_SCHED_SETATTR => sched::sched_setattr(a[0], a[1], a[2]),
+        SYS_SCHED_GETATTR => sched::sched_getattr(a[0], a[1], a[2], a[3]),
         SYS_PKEY_ALLOC => misc::pkey_alloc(a[0], a[1]),
         SYS_NAME_TO_HANDLE_AT => -errno::EOPNOTSUPP,
         SYS_PTRACE => crate::ptrace::ptrace(a[0], a[1]),
@@ -722,15 +723,15 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_GETCPU => info::getcpu(a[0], a[1]),
         SYS_MBIND | SYS_SET_MEMPOLICY => info::set_memory_policy(),
         SYS_GET_MEMPOLICY => info::get_memory_policy(a[0], a[1], a[2]),
-        SYS_SCHED_SETPARAM => info::sched_setscheduler(a[0], None, a[1]),
-        SYS_SCHED_GETPARAM => info::sched_getparam(a[0], a[1]),
-        SYS_SCHED_SETSCHEDULER => info::sched_setscheduler(a[0], Some(a[1]), a[2]),
-        SYS_SCHED_GETSCHEDULER => info::sched_getscheduler(a[0]),
+        SYS_SCHED_SETPARAM => sched::sched_setscheduler(a[0], None, a[1]),
+        SYS_SCHED_GETPARAM => sched::sched_getparam(a[0], a[1]),
+        SYS_SCHED_SETSCHEDULER => sched::sched_setscheduler(a[0], Some(a[1]), a[2]),
+        SYS_SCHED_GETSCHEDULER => sched::sched_getscheduler(a[0]),
         SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => {
-            info::sched_priority_limit(a[0], nr == SYS_SCHED_GET_PRIORITY_MAX)
+            sched::sched_priority_limit(a[0], nr == SYS_SCHED_GET_PRIORITY_MAX)
         }
-        SYS_GETPRIORITY => info::getpriority(a[0], a[1]),
-        SYS_SETPRIORITY => info::setpriority(a[0], a[1], a[2]),
+        SYS_GETPRIORITY => sched::getpriority(a[0], a[1]),
+        SYS_SETPRIORITY => sched::setpriority(a[0], a[1], a[2]),
         SYS_NANOSLEEP => info::nanosleep(a[0], a[1]),
         SYS_CLOCK_NANOSLEEP => info::clock_nanosleep(a[0], a[1], a[2], a[3]),
         SYS_CAPGET => crate::caps::capget(a[0], a[1]),

@@ -1,0 +1,540 @@
+//! Scheduling: the policy, the real-time priority and the `nice` of each thread, as
+//! kernel/sched/core.c keeps them, and the priority they give the thread in Windows.
+//!
+//! They belong to the process of the thread. Another process of the container asks it for them
+//! (`procpeer`), and has it check and make the changes.
+
+use super::errno::{E2BIG, EACCES, EINVAL, EOPNOTSUPP, EPERM, ESRCH};
+use crate::{caps, cred, limits, mem, procpeer, threads, tree};
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
+use windows_sys::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetThreadTimes,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+    SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
+
+const PAGE: u64 = 4096;
+const PRIO_PROCESS: u64 = 0;
+const CAP_SYS_NICE: usize = 23;
+const RLIMIT_NICE: u64 = 13;
+const RLIMIT_RTPRIO: u64 = 14;
+
+const NORMAL: u32 = 0;
+const FIFO: u32 = 1;
+const RR: u32 = 2;
+const BATCH: u32 = 3;
+const IDLE: u32 = 5;
+const DEADLINE: u32 = 6;
+/// `sched_setparam`, and `sched_setattr` with SCHED_FLAG_KEEP_POLICY.
+const SAME: u32 = u32::MAX;
+/// SCHED_RESET_ON_FORK, as it goes along with the policy.
+const RESET_ON_FORK: u32 = 0x4000_0000;
+
+const FLAG_RESET_ON_FORK: u64 = 0x01;
+const FLAG_KEEP_POLICY: u64 = 0x08;
+const FLAG_KEEP_PARAMS: u64 = 0x10;
+const FLAG_UTIL_CLAMP: u64 = 0x60;
+const FLAG_ALL: u64 = 0x7f;
+
+/// Sizes of `struct sched_attr`: the first version, and with the utilization clamps.
+const ATTR_SIZE_VER0: u64 = 48;
+const ATTR_SIZE: u64 = 56;
+
+fn is_fair(policy: u32) -> bool {
+    matches!(policy, NORMAL | BATCH)
+}
+
+fn is_real_time(policy: u32) -> bool {
+    matches!(policy, FIFO | RR)
+}
+
+/// How a thread is scheduled.
+#[derive(Clone, Copy, Default)]
+pub struct Sched {
+    pub policy: u32,
+    /// 1 to 99 under SCHED_FIFO and SCHED_RR, else 0.
+    pub real_time: u32,
+    pub nice: i32,
+    reset_on_fork: bool,
+}
+
+impl Sched {
+    /// As in `/proc/<pid>/stat`: 20 plus `nice`, and below 0 the real-time ones.
+    pub fn priority(self) -> i32 {
+        if is_real_time(self.policy) {
+            -1 - self.real_time as i32
+        } else {
+            20 + self.nice
+        }
+    }
+
+    fn pack(self) -> u32 {
+        self.policy | self.real_time << 8 | u32::from(self.reset_on_fork) << 16
+    }
+
+    fn unpack(v: u32, nice: i32) -> Sched {
+        Sched {
+            policy: v & 0xff,
+            real_time: v >> 8 & 0xff,
+            nice,
+            reset_on_fork: v >> 16 & 1 != 0,
+        }
+    }
+
+    /// Of a new thread or process of this one (`sched_fork`).
+    fn child(mut self) -> Sched {
+        if self.reset_on_fork {
+            if is_real_time(self.policy) {
+                return Sched::default();
+            }
+            self.nice = self.nice.max(0);
+            self.reset_on_fork = false;
+        }
+        self
+    }
+}
+
+/// Of the thread of entry `i` of this process.
+pub fn of(i: usize) -> Sched {
+    Sched::unpack(threads::sched(i), threads::nice(i))
+}
+
+/// The `nice` that the priority class of the process stands for: the one it was given while it
+/// had a single thread. What the loader's own threads run at.
+static NICE: AtomicI32 = AtomicI32::new(0);
+
+pub fn first_nice() -> i32 {
+    NICE.load(Relaxed)
+}
+
+fn level(nice: i32) -> i32 {
+    match nice {
+        ..=-11 => 2,
+        -10..=-1 => 1,
+        0 => 0,
+        1..=14 => -1,
+        _ => -2,
+    }
+}
+
+fn set_class(nice: i32) {
+    NICE.store(nice, Relaxed);
+    let class = match level(nice) {
+        2 => HIGH_PRIORITY_CLASS,
+        1 => ABOVE_NORMAL_PRIORITY_CLASS,
+        0 => NORMAL_PRIORITY_CLASS,
+        -1 => BELOW_NORMAL_PRIORITY_CLASS,
+        _ => IDLE_PRIORITY_CLASS,
+    };
+    // SAFETY: pseudo-handle of the current process.
+    unsafe { SetPriorityClass(GetCurrentProcess(), class) };
+}
+
+/// Gives the thread its priority in Windows. The real-time ones, which run before any other on
+/// Linux, take the highest that needs no privilege: 15, above every thread of the normal classes
+/// and below the real-time ones of Windows, so that the machine goes on answering.
+fn apply(i: usize) {
+    let s = of(i);
+    let level = if is_real_time(s.policy) {
+        THREAD_PRIORITY_TIME_CRITICAL
+    } else if s.nice == first_nice() {
+        0
+    } else {
+        level(s.nice)
+    };
+    // SAFETY: handle of a live thread; a closed one only makes the call fail.
+    unsafe { SetThreadPriority(threads::handle_at(i), level) };
+}
+
+fn put(i: usize, s: Sched) {
+    threads::set_nice(i, s.nice);
+    threads::set_sched(i, s.pack());
+}
+
+/// The new thread of entry `i`, made by one scheduled as `maker`.
+pub fn inherit(i: usize, maker: Sched) {
+    put(i, maker.child());
+    let s = of(i);
+    if is_real_time(s.policy) || s.nice != first_nice() {
+        apply(i);
+    }
+}
+
+/// In the child of a fork, whose thread is entry `i`. `maker` is None when the loader forked, for
+/// a process that enters the container (`exec`): it has the priorities of a new container.
+pub fn in_child(i: usize, maker: Option<Sched>) {
+    let s = maker.map_or_else(Sched::default, Sched::child);
+    // Windows passes on only the low classes.
+    if s.nice != 0 || first_nice() != 0 {
+        set_class(s.nice);
+    }
+    if maker.is_some() {
+        put(i, s);
+        if is_real_time(s.policy) {
+            apply(i);
+        }
+    }
+}
+
+/// The time the thread ran, in 100 ns.
+pub fn ran(thread: HANDLE) -> u64 {
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut t = [zero; 4];
+    let [made, ended, kernel, user] = &mut t;
+    // SAFETY: handle of a live thread; a closed one only makes the call fail.
+    unsafe { GetThreadTimes(thread, made, ended, kernel, user) };
+    let of = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    of(t[2]) + of(t[3])
+}
+
+/// Who asks for a change.
+#[derive(Clone, Copy)]
+struct Caller {
+    euid: u32,
+    /// Has CAP_SYS_NICE.
+    capable: bool,
+}
+
+impl Caller {
+    fn this() -> Caller {
+        Caller {
+            euid: cred::ids()[1],
+            capable: caps::has(CAP_SYS_NICE),
+        }
+    }
+
+    /// `check_same_owner`, where the owner is this process.
+    fn owns(self) -> bool {
+        let [uid, euid, ..] = cred::ids();
+        self.euid == euid || self.euid == uid
+    }
+}
+
+/// `is_nice_reduction`: whether RLIMIT_NICE of this process lets it have `nice`.
+fn within_limit(nice: i32) -> bool {
+    (20 - nice) as u64 <= limits::rlimit(RLIMIT_NICE).0
+}
+
+struct Change {
+    policy: u32,
+    flags: u64,
+    real_time: u32,
+    nice: i32,
+    /// `sched_setscheduler`, which does not touch `nice`.
+    keep_nice: bool,
+}
+
+/// `__sched_setscheduler` for the thread of entry `i` of this process.
+fn change(i: usize, by: Caller, mut c: Change) -> i64 {
+    let now = of(i);
+    if c.flags & FLAG_KEEP_PARAMS != 0 {
+        (c.nice, c.real_time) = (now.nice, now.real_time);
+    }
+    if c.keep_nice {
+        c.nice = now.nice;
+    }
+    let mut reset = c.flags & FLAG_RESET_ON_FORK != 0;
+    if c.policy == SAME {
+        (c.policy, reset) = (now.policy, now.reset_on_fork);
+    }
+    let real_time = is_real_time(c.policy);
+    if !(real_time || is_fair(c.policy) || matches!(c.policy, IDLE | DEADLINE))
+        || c.flags & !FLAG_ALL != 0
+        || c.real_time > 99
+        || real_time != (c.real_time != 0)
+    {
+        return -EINVAL;
+    }
+    let most = limits::rlimit(RLIMIT_RTPRIO).0;
+    let privileged = is_fair(c.policy) && c.nice < now.nice && !within_limit(c.nice)
+        || real_time && c.policy != now.policy && most == 0
+        || c.real_time > now.real_time && u64::from(c.real_time) > most
+        || c.policy == DEADLINE
+        || now.policy == IDLE && c.policy != IDLE && !within_limit(now.nice)
+        || !by.owns()
+        || now.reset_on_fork && !reset;
+    // A deadline is refused also with the capability, as to a task that may not run on all the
+    // processors: two are not of the container.
+    if privileged && !by.capable || c.policy == DEADLINE {
+        return -EPERM;
+    }
+    // As a kernel without CONFIG_UCLAMP_TASK.
+    if c.flags & FLAG_UTIL_CLAMP != 0 {
+        return -EOPNOTSUPP;
+    }
+    let new = Sched {
+        policy: c.policy,
+        real_time: c.real_time,
+        nice: now.nice,
+        reset_on_fork: reset,
+    };
+    threads::set_sched(i, new.pack());
+    if is_fair(c.policy) && c.nice != now.nice {
+        renice(i, c.nice);
+    } else if real_time != is_real_time(now.policy) {
+        apply(i);
+    }
+    0
+}
+
+/// `nice` belongs to a thread, as on Linux; the only thread of a process sets it for all of it.
+fn renice(i: usize, nice: i32) {
+    threads::set_nice(i, nice);
+    if threads::tids().len() == 1 {
+        set_class(nice);
+    }
+    apply(i);
+}
+
+/// `set_one_prio` for the thread of entry `i` of this process.
+fn set_priority(i: usize, by: Caller, nice: i32) -> i64 {
+    if !(by.owns() || by.capable) {
+        return -EPERM;
+    }
+    if nice < threads::nice(i) && !(within_limit(nice) || by.capable) {
+        return -EACCES;
+    }
+    renice(i, nice);
+    0
+}
+
+/// What another process of the container wants of a thread of this one: its number, `get`, `set`
+/// or `nice`, and the values.
+pub fn answer(words: &[&str]) -> i64 {
+    let [tid, what, values @ ..] = words else {
+        return -EINVAL;
+    };
+    let Some(i) = tid.parse().ok().and_then(threads::entry) else {
+        return -ESRCH;
+    };
+    let v: Vec<i64> = values.iter().filter_map(|v| v.parse().ok()).collect();
+    match (*what, v.as_slice()) {
+        ("get", []) => i64::from(of(i).pack()) << 8 | i64::from(threads::nice(i) + 20),
+        (what, &[euid, capable, ref values @ ..]) => {
+            let by = Caller {
+                euid: euid as u32,
+                capable: capable != 0,
+            };
+            match (what, values) {
+                ("nice", &[nice]) => set_priority(i, by, nice as i32),
+                ("set", &[policy, flags, real_time, nice, keep_nice]) => change(
+                    i,
+                    by,
+                    Change {
+                        policy: policy as u32,
+                        flags: flags as u64,
+                        real_time: real_time as u32,
+                        nice: nice as i32,
+                        keep_nice: keep_nice != 0,
+                    },
+                ),
+                _ => -EINVAL,
+            }
+        }
+        _ => -EINVAL,
+    }
+}
+
+/// Asks the process that has the thread `tid`.
+fn elsewhere(tid: u64, what: &str, values: &[i64]) -> i64 {
+    let owner = u32::try_from(tid).ok().and_then(tree::owner);
+    let Some(owner) = owner.filter(|&p| p != std::process::id()) else {
+        return -ESRCH;
+    };
+    let mut words = vec![tid.to_string(), what.to_string()];
+    words.extend(values.iter().map(i64::to_string));
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    procpeer::ask_sched(owner, &words).unwrap_or(-ESRCH)
+}
+
+fn get(tid: u64) -> Result<Sched, i64> {
+    if let Some(i) = threads::entry(tid) {
+        return Ok(of(i));
+    }
+    match elsewhere(tid, "get", &[]) {
+        e if e < 0 => Err(e),
+        v => Ok(Sched::unpack((v >> 8) as u32, (v & 0xff) as i32 - 20)),
+    }
+}
+
+fn set(tid: u64, c: Change) -> i64 {
+    let by = Caller::this();
+    if let Some(i) = threads::entry(tid) {
+        return change(i, by, c);
+    }
+    let values = [
+        i64::from(by.euid),
+        i64::from(by.capable),
+        i64::from(c.policy),
+        c.flags as i64,
+        i64::from(c.real_time),
+        i64::from(c.nice),
+        i64::from(c.keep_nice),
+    ];
+    elsewhere(tid, "set", &values)
+}
+
+/// `sched_setscheduler` (and `sched_setparam`, with no policy).
+pub fn sched_setscheduler(pid: u64, policy: Option<u64>, param: u64) -> i64 {
+    let policy = policy.map_or(SAME, |p| p as u32);
+    if param == 0 || (pid as i32) < 0 || policy != SAME && (policy as i32) < 0 {
+        return -EINVAL;
+    }
+    // SAFETY: the guest's `struct sched_param`, one int.
+    let real_time = unsafe { mem::read(param, 4) } as u32;
+    let reset = policy != SAME && policy & RESET_ON_FORK != 0;
+    let c = Change {
+        policy: if reset {
+            policy & !RESET_ON_FORK
+        } else {
+            policy
+        },
+        flags: if reset { FLAG_RESET_ON_FORK } else { 0 },
+        real_time,
+        nice: 0,
+        keep_nice: true,
+    };
+    set(pid, c)
+}
+
+pub fn sched_setattr(pid: u64, attr: u64, flags: u64) -> i64 {
+    if attr == 0 || (pid as i32) < 0 || flags != 0 {
+        return -EINVAL;
+    }
+    // SAFETY: the guest's structure, whose first field is its size.
+    let mut size = unsafe { mem::read(attr, 4) };
+    if size == 0 {
+        size = ATTR_SIZE_VER0;
+    }
+    let too_big = || {
+        // SAFETY: the guest's size field, which the kernel rewrites with the size it knows.
+        unsafe { mem::write(attr, 4, ATTR_SIZE) };
+        -E2BIG
+    };
+    if !(ATTR_SIZE_VER0..=PAGE).contains(&size) {
+        return too_big();
+    }
+    // SAFETY: the guest passed `size` bytes.
+    let bytes = unsafe { mem::slice(attr, size as usize) };
+    // What a newer program knows and this one does not has to be zero.
+    if bytes.iter().skip(ATTR_SIZE as usize).any(|&b| b != 0) {
+        return too_big();
+    }
+    let field = |at: usize, len: usize| {
+        let mut v = [0u8; 8];
+        if at + len <= bytes.len() {
+            v[..len].copy_from_slice(&bytes[at..at + len]);
+        }
+        u64::from_le_bytes(v)
+    };
+    let mut policy = field(4, 4) as u32;
+    let flags = field(8, 8);
+    let (runtime, deadline, period) = (field(24, 8), field(32, 8), field(40, 8));
+    if flags & FLAG_UTIL_CLAMP != 0 && size < ATTR_SIZE || (policy as i32) < 0 {
+        return -EINVAL;
+    }
+    if flags & FLAG_KEEP_POLICY != 0 {
+        policy = SAME;
+    }
+    if policy == DEADLINE
+        && (runtime < 1024 || runtime > deadline || period != 0 && deadline > period)
+    {
+        return -EINVAL;
+    }
+    let c = Change {
+        policy,
+        flags,
+        real_time: field(20, 4) as u32,
+        nice: (field(16, 4) as i32).clamp(-20, 19),
+        keep_nice: false,
+    };
+    set(pid, c)
+}
+
+/// `sched_getattr`: in as much of the structure as fits.
+pub fn sched_getattr(pid: u64, attr: u64, size: u64, flags: u64) -> i64 {
+    if attr == 0 || (pid as i32) < 0 || !(ATTR_SIZE_VER0..=PAGE).contains(&size) || flags != 0 {
+        return -EINVAL;
+    }
+    let s = match get(pid) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let size = size.min(ATTR_SIZE);
+    let mut out = [0u8; ATTR_SIZE as usize];
+    out[0..4].copy_from_slice(&(size as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&s.policy.to_le_bytes());
+    out[8..16].copy_from_slice(&u64::from(s.reset_on_fork).to_le_bytes());
+    // `get_params`: one or the other.
+    if is_real_time(s.policy) {
+        out[20..24].copy_from_slice(&s.real_time.to_le_bytes());
+    } else {
+        out[16..20].copy_from_slice(&s.nice.to_le_bytes());
+    }
+    // SAFETY: the guest passed at least `size` bytes.
+    unsafe { mem::slice_mut(attr, size as usize) }.copy_from_slice(&out[..size as usize]);
+    0
+}
+
+pub fn sched_getscheduler(pid: u64) -> i64 {
+    if (pid as i32) < 0 {
+        return -EINVAL;
+    }
+    get(pid).map_or_else(
+        |e| e,
+        |s| i64::from(s.policy | if s.reset_on_fork { RESET_ON_FORK } else { 0 }),
+    )
+}
+
+pub fn sched_getparam(pid: u64, param: u64) -> i64 {
+    if param == 0 || (pid as i32) < 0 {
+        return -EINVAL;
+    }
+    match get(pid) {
+        Ok(s) => {
+            // SAFETY: the guest's `struct sched_param`, one int.
+            unsafe { mem::write(param, 4, u64::from(s.real_time)) };
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+/// `sched_get_priority_max` and `_min`.
+pub fn sched_priority_limit(policy: u64, max: bool) -> i64 {
+    match policy as u32 {
+        FIFO | RR => {
+            if max {
+                99
+            } else {
+                1
+            }
+        }
+        NORMAL | BATCH | IDLE | DEADLINE => 0,
+        _ => -EINVAL,
+    }
+}
+
+pub fn setpriority(which: u64, who: u64, prio: u64) -> i64 {
+    if which != PRIO_PROCESS {
+        return -EINVAL;
+    }
+    let (by, nice) = (Caller::this(), (prio as i32).clamp(-20, 19));
+    if let Some(i) = threads::entry(who) {
+        return set_priority(i, by, nice);
+    }
+    let values = [i64::from(by.euid), i64::from(by.capable), i64::from(nice)];
+    elsewhere(who, "nice", &values)
+}
+
+/// getpriority: the kernel answers `20 - nice`, always positive.
+pub fn getpriority(which: u64, who: u64) -> i64 {
+    if which != PRIO_PROCESS {
+        return -EINVAL;
+    }
+    get(who).map_or_else(|e| e, |s| i64::from(20 - s.nice))
+}
