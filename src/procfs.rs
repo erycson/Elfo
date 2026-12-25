@@ -126,7 +126,17 @@ struct Other {
     stopped: bool,
 }
 
-const OTHER_FILES: [&str; 6] = ["cmdline", "comm", "environ", "stat", "statm", "status"];
+const OTHER_FILES: [&str; 9] = [
+    "cmdline",
+    "comm",
+    "environ",
+    "oom_adj",
+    "oom_score",
+    "oom_score_adj",
+    "stat",
+    "statm",
+    "status",
+];
 
 fn other(pid: &str) -> Option<Other> {
     let pid: u32 = pid.parse().ok()?;
@@ -208,6 +218,26 @@ pub fn open_denied(guest: &str) -> bool {
     }
 }
 
+/// The process a path of /proc is about.
+pub fn process_of(guest: &str) -> Option<u32> {
+    match parts(guest)?.first()?.as_str() {
+        "self" => Some(std::process::id()),
+        pid => Some(other(pid)?.real),
+    }
+}
+
+/// Whether this process may write to a file of /proc that its owner may: that of its own user.
+pub fn may_change(guest: &str) -> bool {
+    let first = parts(guest).and_then(|p| p.into_iter().next());
+    first.is_some_and(|pid| {
+        pid == "self"
+            || other(&pid).is_some_and(|o| {
+                let owner = o.ids.get(1).and_then(|i| i.parse().ok());
+                owner == Some(crate::cred::fsuid()) || crate::caps::has(CAP_DAC_OVERRIDE)
+            })
+    })
+}
+
 /// What descriptor `n` of another process points to, if it is a socket.
 fn socket_link(real: u32, n: &str) -> Option<String> {
     let n: u64 = n.parse().ok()?;
@@ -230,7 +260,28 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
             v.push(("exe".into(), DT_LNK));
             v.push(("fd".into(), DT_DIR));
             v.push(("root".into(), DT_LNK));
+            v.push(("task".into(), DT_DIR));
             return Some(Entry::Dir(v));
+        }
+        ["task"] => {
+            let threads = std::iter::once(o.pid).chain(crate::tree::threads_of(o.real));
+            return Some(Entry::Dir(
+                threads.map(|t| (t.to_string(), DT_DIR)).collect(),
+            ));
+        }
+        ["task", t, rest @ ..] if rest.first() != Some(&"task") => {
+            let t: u32 = t.parse().ok()?;
+            if t != o.pid && !crate::tree::threads_of(o.real).contains(&t) {
+                return None;
+            }
+            let node = other_node(o, rest)?;
+            return Some(match node {
+                Entry::Dir(mut v) if rest.is_empty() => {
+                    v.retain(|(name, _)| name != "task");
+                    Entry::Dir(v)
+                }
+                node => node,
+            });
         }
         // Of another process, only its sockets are known.
         ["fd"] => {
@@ -246,7 +297,8 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
         ["cwd"] => return Some(Entry::Link(files::seen_as(&o.cwd))),
         ["root"] => return Some(Entry::Link(files::seen_as(&o.root))),
         ["comm"] => format!("{}\n", o.comm),
-        ["statm"] => format!("{} {} 0 0 0 0 0\n", vsize / PAGE, rss / PAGE),
+        ["statm"] => statm(vsize, rss),
+        [name @ ("oom_adj" | "oom_score" | "oom_score_adj")] => oom_text(o.real, name, rss),
         ["status"] => {
             let id = |i: usize| o.ids.get(i).map_or("0", String::as_str);
             format!(
@@ -554,6 +606,7 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
         "oom_score_adj",
         "root",
         "stat",
+        "statm",
         "status",
     ]
     .iter()
@@ -570,6 +623,28 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
         v.push(("task".into(), DT_DIR));
     }
     v
+}
+
+/// `oom_adj`, `oom_score` or `oom_score_adj` of process `real`, which has `rss` bytes in memory.
+fn oom_text(real: u32, name: &str, rss: u64) -> String {
+    let adj = crate::limits::oom_score_adj(real);
+    let value = match name {
+        "oom_score_adj" => adj,
+        "oom_adj" if adj == -1000 => -17,
+        "oom_adj" => adj * 17 / 1000,
+        _ => {
+            let total = crate::limits::num("memory")
+                .filter(|m| *m > 0)
+                .map_or(0, |m| m as u64);
+            let base = (rss * 1000).checked_div(total).unwrap_or(0);
+            (base as i64 + adj).clamp(0, 1000)
+        }
+    };
+    format!("{value}\n")
+}
+
+fn statm(vsize: u64, rss: u64) -> String {
+    format!("{} {} 0 0 0 0 0\n", vsize / PAGE, rss / PAGE)
 }
 
 /// Node inside /proc/self (or task/<pid>, without `task`).
@@ -605,22 +680,13 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         ["root"] => Entry::Link("/".into()),
         ["mounts"] => Entry::File(files::mounts::mounts_text().into_bytes()),
         ["limits"] => Entry::File(crate::limits::limits_text().into_bytes()),
-        ["oom_score_adj"] => {
-            Entry::File(format!("{}\n", crate::limits::oom_score_adj()).into_bytes())
+        [name @ ("oom_adj" | "oom_score" | "oom_score_adj")] => {
+            let rss = memory().map_or(0, |(_, rss)| rss);
+            Entry::File(oom_text(std::process::id(), name, rss).into_bytes())
         }
-        ["oom_adj"] => {
-            let a = crate::limits::oom_score_adj();
-            let legacy = if a == -1000 { -17 } else { a * 17 / 1000 };
-            Entry::File(format!("{legacy}\n").into_bytes())
-        }
-        ["oom_score"] => {
-            let used = memory().map_or(0, |(rss, _)| rss);
-            let total = crate::limits::num("memory")
-                .filter(|m| *m > 0)
-                .map_or(0, |m| m as u64);
-            let base = (used * 1000).checked_div(total).unwrap_or(0);
-            let score = (base as i64 + crate::limits::oom_score_adj()).clamp(0, 1000);
-            Entry::File(format!("{score}\n").into_bytes())
+        ["statm"] => {
+            let (vsize, rss) = memory().unwrap_or_default();
+            Entry::File(statm(vsize, rss).into_bytes())
         }
         ["fd"] => Entry::Dir(
             files::fd_numbers()
@@ -939,16 +1005,25 @@ fn stat(p: &Process) -> String {
     s
 }
 
-fn meminfo() -> String {
+/// The memory of the machine, in bytes.
+fn ram_total() -> u64 {
+    machine_memory().map_or(0, |m| m.ullTotalPhys)
+}
+
+fn machine_memory() -> Option<MEMORYSTATUSEX> {
     let mut m = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..unsafe { std::mem::zeroed() }
     };
     // SAFETY: m has the correct dwLength; the call only fills in the structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) };
-    if ok == 0 {
+    (ok != 0).then_some(m)
+}
+
+fn meminfo() -> String {
+    let Some(m) = machine_memory() else {
         return String::new();
-    }
+    };
     let kb = |b: u64| b / 1024;
     format!(
         "MemTotal:\t{} kB\nMemFree:\t{} kB\nMemAvailable:\t{} kB\n",
@@ -1455,7 +1530,7 @@ fn controller_class(path: &str) -> Option<Entry> {
 }
 
 /// Kernel parameters a container sees, with Docker's values (and what `sysctls` changed).
-const SYSCTLS: [(&str, &str); 35] = [
+const SYSCTLS: [(&str, &str); 41] = [
     ("kernel.osrelease", "6.1.0-elfo"),
     ("kernel.ostype", "Linux"),
     ("kernel.version", "#1 elfo"),
@@ -1483,6 +1558,12 @@ const SYSCTLS: [(&str, &str); 35] = [
     ("fs.protected_regular", "2"),
     ("fs.protected_symlinks", "1"),
     ("fs.mqueue.msg_max", "10"),
+    ("fs.pipe-max-size", "1048576"),
+    ("fs.inotify.max_queued_events", "16384"),
+    ("fs.inotify.max_user_instances", "128"),
+    ("kernel.randomize_va_space", "2"),
+    ("kernel.yama.ptrace_scope", "1"),
+    ("kernel.cap_last_cap", "40"),
     ("vm.overcommit_memory", "0"),
     ("vm.max_map_count", "65530"),
     ("vm.dirty_ratio", "20"),
@@ -1493,6 +1574,13 @@ const SYSCTLS: [(&str, &str); 35] = [
     ("net.ipv4.ip_unprivileged_port_start", "0"),
     ("net.ipv6.conf.all.disable_ipv6", "0"),
 ];
+
+/// The watches the kernel gives each user: what fits in 1% of the memory, between 8192 and
+/// 1048576. One costs a mark and two inodes, 1.3 KiB on x86-64.
+fn inotify_watches(ram: u64) -> u64 {
+    const COST: u64 = 1368;
+    (ram / 100 / COST).clamp(8192, 1 << 20)
+}
 
 /// Every parameter with its current value.
 pub fn sysctl_table() -> std::collections::BTreeMap<String, String> {
@@ -1506,6 +1594,10 @@ pub fn sysctl_table() -> std::collections::BTreeMap<String, String> {
     t.insert(
         "vm.swappiness".into(),
         l.get("swappiness").cloned().unwrap_or_else(|| "60".into()),
+    );
+    t.insert(
+        "fs.inotify.max_user_watches".into(),
+        inotify_watches(ram_total()).to_string(),
     );
     t.insert("kernel.random.boot_id".into(), uuid(boot_seed()));
     let mut fresh = [0u8; 16];
@@ -1603,6 +1695,13 @@ mod tests {
             argv: vec![name.into()],
             envp: vec!["A=1".into()],
         }
+    }
+
+    #[test]
+    fn inotify_watches_follow_the_memory() {
+        assert_eq!(inotify_watches(1 << 30), 8192);
+        assert_eq!(inotify_watches(16 << 30), 125_583);
+        assert_eq!(inotify_watches(1 << 40), 1_048_576);
     }
 
     #[test]

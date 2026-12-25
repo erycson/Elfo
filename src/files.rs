@@ -2955,7 +2955,10 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
                 // Legacy scale: -17..15 maps to -1000..1000.
                 v = if v == -17 { -1000 } else { v * 1000 / 17 };
             }
-            match crate::limits::set_oom_score_adj(v) {
+            let Some(real) = procfs::process_of(name) else {
+                return -ESRCH;
+            };
+            match crate::limits::set_oom_score_adj(real, v) {
                 Ok(()) => data.len() as i64,
                 Err(e) => -e,
             }
@@ -3388,7 +3391,12 @@ fn stat_proc(guest: &str) -> Result<Stat, i64> {
             };
             Ok(proc(S_IFREG | perm, d.len() as u64))
         }
-        Some(procfs::Entry::Dir(_)) => Ok(proc(S_IFDIR | 0o555, 0)),
+        // A link for each folder inside: `self/task` has 2 and one more per thread, by which
+        // programs know whether they are alone.
+        Some(procfs::Entry::Dir(entries)) => Ok(Stat {
+            nlink: 2 + entries.iter().filter(|(_, kind)| *kind == DT_DIR).count() as u64,
+            ..proc(S_IFDIR | 0o555, 0)
+        }),
         Some(procfs::Entry::Link(target)) if !is_proc(&target) => ops::stat_guest(&target),
         Some(procfs::Entry::Fd(n)) => fstat(n),
         _ => Err(-ENOENT),
@@ -3418,7 +3426,7 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
                 if !crate::input::writable(name.trim_start_matches("/sys/class/")) {
                     return -EACCES;
                 }
-            } else if flags & O_ACCMODE != 0 && !settable {
+            } else if flags & O_ACCMODE != 0 && !(settable && procfs::may_change(guest)) {
                 return -EACCES;
             }
             with(|t| install(&mut t.fds, Fd::Mem { data, pos: 0, name }))
@@ -3454,18 +3462,71 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
                 Err(e) => e,
             }
         }
-        Some(procfs::Entry::Fd(n)) => with(|t| {
-            let copy = match t.fds.get(n as usize) {
-                Some(Some(e)) => match clone_entry(e) {
-                    Ok(c) => c,
-                    Err(err) => return io_errno(&err),
-                },
-                _ => return -EBADF,
-            };
-            install(&mut t.fds, copy)
-        }),
+        Some(procfs::Entry::Fd(n)) => reopen(n, flags),
         _ => -ENOENT,
     }
+}
+
+/// Open of the file behind descriptor `n`: a description of its own, with the access and the
+/// position this open asks for, even if the file has no name any more. What is not a regular
+/// file (a pipe, a socket, a terminal) is the same object under another number.
+fn reopen(n: u64, flags: u64) -> i64 {
+    let node = with(|t| match t.fds.get(n as usize) {
+        Some(Some(Fd::Ram { node, name, .. })) if !overlay::eh(node) => {
+            Some((Arc::clone(node), name.clone()))
+        }
+        _ => None,
+    });
+    if let Some((node, name)) = node {
+        let size = node.size();
+        if let Err(e) = crate::cred::open("/", flags, || Some(node.meta.stat(size))) {
+            return e;
+        }
+        if flags & O_DIRECTORY != 0 {
+            return -ENOTDIR;
+        }
+        let access = flags & O_ACCMODE;
+        if access != 0
+            && flags & O_TRUNC != 0
+            && let Err(e) = node.set_len(0)
+        {
+            return e;
+        }
+        let pos = match node.cursor() {
+            Ok(pos) => pos,
+            Err(e) => return e,
+        };
+        let entry = Fd::Ram {
+            mark: locks::Mark::ram(node.meta.ino),
+            pos,
+            node,
+            readable: access != O_WRONLY,
+            writable: access != 0,
+            append: flags & O_APPEND != 0,
+            name,
+        };
+        return with(|t| install(&mut t.fds, entry));
+    }
+    let named = with(|t| match t.fds.get(n as usize) {
+        Some(Some(e @ (Fd::File { .. } | Fd::Ram { .. }))) => Some(name_of(e)),
+        _ => None,
+    });
+    if let Some(name) = named
+        && let (Ok(here), Ok(there)) = (fstat(n), ops::stat_guest(&name))
+        && (here.dev, here.ino) == (there.dev, there.ino)
+    {
+        return open_mode(&name, flags & !(O_CREAT | O_EXCL), 0);
+    }
+    with(|t| {
+        let copy = match t.fds.get(n as usize) {
+            Some(Some(e)) => match clone_entry(e) {
+                Ok(c) => c,
+                Err(err) => return io_errno(&err),
+            },
+            _ => return -EBADF,
+        };
+        install(&mut t.fds, copy)
+    })
 }
 
 /// fstat: metadata of a descriptor.

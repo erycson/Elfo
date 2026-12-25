@@ -490,33 +490,27 @@ pub fn limits_text() -> String {
     s
 }
 
-/// `oom_score_adj` of the process.
-pub fn oom_score_adj() -> i64 {
-    num("oom_score_adj").unwrap_or(0)
+/// `oom_score_adj` of process `real`.
+pub fn oom_score_adj(real: u32) -> i64 {
+    crate::tree::oom_score_adj(real)
+        .or_else(|| num("oom_score_adj"))
+        .unwrap_or(0)
 }
 
-/// Write to /proc/self/oom_score_adj: raising is free, lowering below the value the container
+/// Write to /proc/<pid>/oom_score_adj: raising is free, lowering below the value the container
 /// started with needs CAP_SYS_RESOURCE, which Docker does not give (EACCES).
-pub fn set_oom_score_adj(v: i64) -> Result<(), i64> {
+pub fn set_oom_score_adj(real: u32, v: i64) -> Result<(), i64> {
     if !(-1000..=1000).contains(&v) {
         return Err(22);
     }
-    let floor = with(|r| {
-        let start =
-            r.kv.get("oom_score_adj")
-                .cloned()
-                .unwrap_or_else(|| "0".into());
-        r.kv.entry("oom_score_adj_floor".into())
-            .or_insert(start)
-            .parse::<i64>()
-            .unwrap_or(0)
-    })
-    .unwrap_or(0);
+    let floor = num("oom_score_adj").unwrap_or(0);
     if v < floor && !crate::caps::has(24) {
         return Err(13);
     }
-    with(|r| r.kv.insert("oom_score_adj".into(), v.to_string()));
-    publish_to_oom_killer();
+    if !crate::tree::set_oom_score_adj(real, v) {
+        return Err(3);
+    }
+    publish_oom_score_adj(real);
     Ok(())
 }
 
@@ -533,11 +527,15 @@ pub fn publish_to_oom_killer() {
         let file = crate::status::ctl_dir().join(format!("elfo-account-{}", std::process::id()));
         let _ = std::fs::write(file, (&raw const crate::charge::ACCOUNT).addr().to_string());
     }
-    // `floor` is what the container started with, kept once the process changes it.
-    let changed = get("oom_score_adj_floor").is_some();
-    if changed {
-        let file = crate::status::ctl_dir().join(format!("elfo-adj-{}", std::process::id()));
-        let _ = std::fs::write(file, oom_score_adj().to_string());
+    publish_oom_score_adj(std::process::id());
+}
+
+fn publish_oom_score_adj(real: u32) {
+    if std::env::var_os(crate::status::VAR_CTL).is_some()
+        && let Some(v) = crate::tree::oom_score_adj(real)
+    {
+        let file = crate::status::ctl_dir().join(format!("elfo-adj-{real}"));
+        let _ = std::fs::write(file, v.to_string());
     }
 }
 
