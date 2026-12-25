@@ -713,11 +713,22 @@ pub fn to_child(child: u32) {
     cursor::to_child(child);
 }
 
-static NEXT: AtomicU64 = AtomicU64::new(1);
-
-/// Unique number in the tree (inodes and segments).
+/// A number no other file or segment ever had, in any container (inodes and segments). Counted in
+/// the bus: made from the process's, two files got one when Windows gave the process number again.
 fn new_id() -> u64 {
-    (u64::from(self_pid()) << 32) | NEXT.fetch_add(1, Ordering::Relaxed)
+    // SAFETY: a field of the bus, only touched atomically.
+    let last = unsafe { &(*common::bus()).numbers };
+    if last.load(Ordering::Relaxed) == 0 {
+        // The bus goes with the last container, and what is named by these numbers may outlast it
+        // or be of another store: the count begins at the time, in sixteenths of a second since
+        // 2025, each with room for a million. It stays below 2^53, which a double can hold.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let begin = (now.saturating_sub(1_735_689_600_000) * 2 / 125).max(1) << 20;
+        let _ = last.compare_exchange(0, begin, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    last.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Splits [off, off+n) across the segments: (index, offset within the segment, bytes).

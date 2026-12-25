@@ -121,6 +121,9 @@ All notable changes to this project are written here. The format follows
   each got a file of its own, and what one wrote was lost; `O_EXCL`, `mkdir`, `symlink` and `link`
   could succeed for both, which let two processes hold one lock file; an `O_APPEND` write could
   land on another's; and a file replaced by `rename` was missing for a moment.
+- Files in memory made by short-lived processes could have the same inode number, when Windows gave
+  a process the number of one that had ended. Containers of this version and of earlier ones that
+  run at the same time do not share `tmpfs` volumes or IPC.
 - With `--oom-kill-disable`, a program that waits at the memory limit no longer goes on without
   room. The memory it had swapped out was left out of the sum between two looks at it, so on a busy
   machine the program ran in short bursts past the limit to its end. When Windows refuses memory to

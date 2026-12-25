@@ -29,7 +29,7 @@ const SIZE: u64 = 1 << 30;
 const GRAIN: u64 = 1 << 16;
 /// Part of the name of what containers share, changed with the layout of what is in there: the
 /// containers of two versions of Elfo that run at the same time do not see each other's.
-const LAYOUT: u32 = 4;
+const LAYOUT: u32 = 5;
 /// Block classes: 2^4 to 2^29 bytes.
 const SMALLER: u32 = 4;
 const CLASSES: usize = 26;
@@ -87,6 +87,8 @@ pub struct Bus {
     pub bells: [AtomicU32; crate::bell::SHARED],
     /// Renames and removals of directories the guests did (see `files::follow`).
     pub moves: AtomicU64,
+    /// The last number given to a file in memory, or to a piece of one.
+    pub numbers: AtomicU64,
 }
 
 /// The address a `tmpfs` volume has while some container uses it.
