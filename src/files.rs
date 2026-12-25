@@ -1822,6 +1822,25 @@ fn open_fifo(
     }
 }
 
+/// Creates the file of a RAM path that had none; EEXIST if another process was first.
+fn create_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> Result<Arc<RamNode>, i64> {
+    ops::require_parent(t, key)?;
+    if flags & O_CREAT == 0 {
+        return Err(-ENOENT);
+    }
+    if crate::nfs::client::is_remote(key) {
+        let made = crate::nfs::client::create(key, S_IFREG | perm, "");
+        return match (made, t.ram.get(key)) {
+            (Err(e), _) if e != -EEXIST || flags & O_EXCL != 0 => Err(e),
+            (_, Some(RamEntry::File(n))) => Ok(n),
+            _ => Err(-EIO),
+        };
+    }
+    let n = t.ram.node(key, S_IFREG | perm)?;
+    t.ram.add(key.to_string(), RamEntry::File(Arc::clone(&n)))?;
+    Ok(n)
+}
+
 fn open_ram(
     t: &mut Table,
     key: &str,
@@ -1831,7 +1850,16 @@ fn open_ram(
 ) -> i64 {
     let acc = flags & O_ACCMODE;
     let writing = acc != 0;
-    let node = match t.ram.get(key) {
+    let (mut found, mut made) = (t.ram.get(key), None);
+    while found.is_none() && made.is_none() {
+        match create_ram(t, key, flags, perm) {
+            Ok(n) => made = Some(n),
+            // Another process created it in between.
+            Err(e) if e == -EEXIST && flags & O_EXCL == 0 => found = t.ram.get(key),
+            Err(e) => return e,
+        }
+    }
+    let node = match found {
         Some(e) => {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                 return -EEXIST;
@@ -1858,31 +1886,7 @@ fn open_ram(
                 RamEntry::File(n) => n,
             }
         }
-        None => {
-            if let Err(e) = ops::require_parent(t, key) {
-                return e;
-            }
-            if flags & O_CREAT == 0 {
-                return -ENOENT;
-            }
-            if crate::nfs::client::is_remote(key) {
-                let made = crate::nfs::client::create(key, S_IFREG | perm, "");
-                match (made, t.ram.get(key)) {
-                    (Err(e), _) if e != -EEXIST || flags & O_EXCL != 0 => return e,
-                    (_, Some(RamEntry::File(n))) => n,
-                    _ => return -EIO,
-                }
-            } else {
-                let made = t.ram.node(key, S_IFREG | perm).and_then(|n| {
-                    let entry = RamEntry::File(Arc::clone(&n));
-                    t.ram.insert(key.to_string(), entry).map(|()| n)
-                });
-                match made {
-                    Ok(n) => n,
-                    Err(e) => return e,
-                }
-            }
-        }
+        None => made.expect("one of the two"),
     };
     if flags & O_DIRECTORY != 0 {
         return -ENOTDIR;
@@ -2920,16 +2924,19 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
             ..
         } => {
             let mut p = pos.lock().expect("no error");
-            if *append {
-                *p = node.size();
-            }
             crate::limits::throttle(data.len() as u64, true);
-            let n = match node.write_at(*p, data) {
-                Ok(n) => n,
-                Err(e) => return e,
+            let wrote = if *append {
+                node.append(data)
+            } else {
+                node.write_at(*p, data).map(|n| (*p, n))
             };
-            *p += n as u64;
-            n as i64
+            match wrote {
+                Ok((at, n)) => {
+                    *p = at + n as u64;
+                    n as i64
+                }
+                Err(e) => e,
+            }
         }
         Fd::Dev { dev, .. } => write_device(*dev, data.len()).map_or_else(|e| e, |n| n as i64),
         Fd::Mem { name, .. } if name.starts_with("/proc/sys/") => {
@@ -3005,10 +3012,15 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
         Fd::Ram {
             node,
             writable: true,
+            append,
             ..
         } => {
             crate::limits::throttle(data.len() as u64, true);
-            node.write_at(off, data)
+            if *append {
+                node.append(data).map(|(_, n)| n)
+            } else {
+                node.write_at(off, data)
+            }
         }
         Fd::Dev { dev, .. } => write_device(*dev, data.len()),
         _ => Err(-EBADF),

@@ -93,6 +93,11 @@ All notable changes to this project are written here. The format follows
   no longer stall for a minute at a time, or die of signal 11, when nothing above such a region is
   free: room for the loader's copies of code is also taken below it, Windows is asked for it at most
   twice instead of 512 times, and a place that had none is not searched again.
+- In the files kept in memory (a container's own layer, `tmpfs`, `/dev/shm`), processes that use one
+  name at the same moment no longer get in each other's way. Two of them that created the same file
+  each got a file of its own, and what one wrote was lost; `O_EXCL`, `mkdir`, `symlink` and `link`
+  could succeed for both, which let two processes hold one lock file; an `O_APPEND` write could
+  land on another's; and a file replaced by `rename` was missing for a moment.
 - With `--oom-kill-disable`, a program that waits at the memory limit no longer goes on without
   room. The memory it had swapped out was left out of the sum between two looks at it, so on a busy
   machine the program ran in short bursts past the limit to its end. When Windows refuses memory to

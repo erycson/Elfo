@@ -480,7 +480,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                         return nfs::create(&key, S_IFDIR | mode, "");
                     }
                     let dir = t.ram.node(&key, S_IFDIR | mode)?;
-                    return t.ram.insert(key, RamEntry::Dir(dir));
+                    return t.ram.add(key, RamEntry::Dir(dir));
                 }
                 let p = resolve(&t.root, g)?;
                 let creation = permissions::Creation::start();
@@ -557,10 +557,14 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                                 drop(e);
                                 nfs::remove(&key, dir, open)?;
                             }
-                            if let Some(RamEntry::File(n) | RamEntry::Link(n, _)) =
-                                t.ram.remove(&key)
-                            {
-                                n.meta.change(|a| a.nlink = a.nlink.saturating_sub(1));
+                            match t.ram.remove(&key) {
+                                Some(RamEntry::File(n) | RamEntry::Link(n, _)) => {
+                                    n.meta.change(|a| a.nlink = a.nlink.saturating_sub(1));
+                                }
+                                Some(RamEntry::Dir(_)) => {}
+                                // Another process removed it in between.
+                                None if nfs::is_remote(&key) => {}
+                                None => return Err(-ENOENT),
                             }
                             Ok(())
                         }
@@ -702,9 +706,6 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<
                 nfs::remove(b, false, true)?;
             }
         }
-        if let Some(RamEntry::File(n) | RamEntry::Link(n, _)) = t.ram.remove(b) {
-            n.meta.change(|x| x.nlink = x.nlink.saturating_sub(1));
-        }
     }
     if nfs::is_remote(a) {
         nfs::rename(a, b)?;
@@ -713,10 +714,13 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<
     let children = t.ram.paths(&prefix);
     for k in children.into_iter().chain([a.to_string()]) {
         let to = format!("{b}{}", &k[a.len()..]);
-        // Under both names for a moment, so that nothing is lost when there is no memory.
-        if let Some(e) = t.ram.local_get(&k) {
-            t.ram.insert(to, e)?;
-            t.ram.remove(&k);
+        // Of the names being moved only the last, `a` itself, can find its new one taken.
+        let replaced = match t.ram.rename(&k, to, !without_replace) {
+            Err(e) if e == -ENOENT && (k != a || nfs::is_remote(a)) => None,
+            r => r?,
+        };
+        if let Some(RamEntry::File(n) | RamEntry::Link(n, _)) = replaced {
+            n.meta.change(|x| x.nlink = x.nlink.saturating_sub(1));
         }
     }
     Ok(())
@@ -868,7 +872,7 @@ fn link_names(origin: &str, parted: Option<Parted>, to_fd: u64, to: &str) -> Res
             if nfs::is_remote(&a) {
                 nfs::link(&a, &b)?;
             }
-            t.ram.insert(b, entry)?;
+            t.ram.add(b, entry)?;
             n.meta.change(|x| x.nlink += 1);
             Ok(())
         }
@@ -917,7 +921,7 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
                     }
                     let m = t.ram.node(&key, S_IFLNK | 0o777)?;
                     m.define_target(target)?;
-                    return t.ram.insert(key, RamEntry::Link(m, target.to_string()));
+                    return t.ram.add(key, RamEntry::Link(m, target.to_string()));
                 }
                 let p = resolve(&t.root, g)?;
                 let limit = volume_of(g).map_or_else(|| t.root.clone(), |(v, _)| v.host.clone());
@@ -1318,7 +1322,7 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                     }
                     let n = t.ram.node(&key, S_IFREG | 0o644)?;
                     n.meta.change(|a| a.mode = kind | perm);
-                    return t.ram.insert(key, RamEntry::File(n));
+                    return t.ram.add(key, RamEntry::File(n));
                 }
                 let p = resolve(&t.root, g)?;
                 let creation = permissions::Creation::start();

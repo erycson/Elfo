@@ -1395,6 +1395,14 @@ impl RamNode {
         })
     }
 
+    /// Writes at the end, wherever other processes left it by then; returns where that was.
+    pub fn append(self: &Arc<Self>, data: &[u8]) -> Result<(u64, usize), i64> {
+        // Only the holder of the lock changes the size. A server is not asked with it held.
+        let _t = (self.remote() == 0).then(|| self.locked());
+        let at = self.size();
+        Ok((at, self.write_at(at, data)?))
+    }
+
     /// Keeps in this memory what a server has at `off`, without telling it.
     pub fn store_local(&self, off: u64, data: &[u8]) -> Result<(), i64> {
         self.with(|n, l| Self::put(n, l, off, data).map(drop))

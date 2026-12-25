@@ -3,7 +3,7 @@
 use super::RamNode;
 use super::common::{self, Vector};
 use crate::files::{S_IFDIR, S_IFLNK, S_IFMT};
-use crate::sys::errno::ENOMEM;
+use crate::sys::errno::{EEXIST, ENOENT, ENOMEM};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -194,6 +194,31 @@ impl Space {
         let _t = common::lock();
         let (space, path) = self.of(path);
         space.search(path.as_bytes()).is_ok()
+    }
+
+    /// Gives the file the name `path`, if nothing has it: of several processes that create one
+    /// name at once, a single one does, and the others get EEXIST.
+    pub fn add(&self, path: String, e: RamEntry) -> Result<(), i64> {
+        let _t = common::lock();
+        let (space, inside) = self.of(&path);
+        if space.search(inside.as_bytes()).is_ok() {
+            return Err(-EEXIST);
+        }
+        self.insert(path, e)
+    }
+
+    /// Moves a name, and returns what had the new one: nobody sees either of them missing in
+    /// between. Without `replace`, a new name that is taken is EEXIST.
+    pub fn rename(&self, from: &str, to: String, replace: bool) -> Result<Option<RamEntry>, i64> {
+        let _t = common::lock();
+        let old = self.local_get(&to);
+        if old.is_some() && !replace {
+            return Err(-EEXIST);
+        }
+        let e = self.local_get(from).ok_or(-ENOENT)?;
+        self.insert(to, e)?;
+        self.remove(from);
+        Ok(old)
     }
 
     /// Gives the file the name `path` (taking it from whoever had it).
