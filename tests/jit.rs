@@ -85,3 +85,98 @@ fn generated_code_runs_with_nothing_free_in_reach() {
     // Seen once, not at each of the 4,000 calls.
     assert_eq!(run("all"), 1);
 }
+
+#[test]
+fn a_program_sees_its_own_traps_and_none_of_the_loader() {
+    for mode in ["own", "exec"] {
+        let out = run_loader(&fixture("musl/traps"), &[mode], &[]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && !text.contains("FAILED") && text.contains("reached ok"),
+            "{}",
+            describe(&out)
+        );
+        if mode == "own" {
+            // As in a container without those capabilities.
+            for call in ["ptrace", "perf_event_open"] {
+                let denied = format!("{call}: Operation not permitted");
+                assert!(text.contains(&denied), "{}", describe(&out));
+            }
+        }
+    }
+}
+
+/// What a debugger does, from its own process, to take the debug registers of another.
+fn clear_debug_registers(process: u32) -> usize {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, SetThreadContext};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, ResumeThread, SuspendThread, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
+    };
+    const CONTEXT_DEBUG_REGISTERS: u32 = 0x0010_0010;
+    #[repr(C, align(16))]
+    struct Registers(CONTEXT);
+    let mut cleared = 0;
+    // SAFETY: structures of integers, valid handles, each closed once.
+    unsafe {
+        let mut none: Registers = std::mem::zeroed();
+        none.0.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        let mut more = Thread32First(all, &mut entry);
+        while more != 0 {
+            if entry.th32OwnerProcessID == process {
+                let access = THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME;
+                let thread = OpenThread(access, 0, entry.th32ThreadID);
+                assert!(!thread.is_null());
+                SuspendThread(thread);
+                cleared += usize::from(SetThreadContext(thread, &none.0) != 0);
+                ResumeThread(thread);
+                CloseHandle(thread);
+            }
+            more = Thread32Next(all, &mut entry);
+        }
+        CloseHandle(all);
+    }
+    cleared
+}
+
+#[test]
+fn registers_taken_by_somebody_else_are_not_trusted_again() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .arg(fixture("musl/traps"))
+        .arg("taken")
+        .env("LOADER_TRACE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("could not run the loader");
+    let mut errors = child.stderr.take().expect("piped");
+    let trace = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        errors.read_to_end(&mut text).expect("the trace");
+        String::from_utf8_lossy(&text).into_owned()
+    });
+    let mut said = BufReader::new(child.stdout.take().expect("piped"));
+    let mut line = String::new();
+    said.read_line(&mut line).expect("a line");
+    assert_eq!(line, "heat ok\n");
+    assert!(clear_debug_registers(child.id()) > 0);
+    (child.stdin.take().expect("piped").write_all(b"\n")).expect("a line");
+    line.clear();
+    said.read_line(&mut line).expect("a line");
+    let status = child.wait().expect("the loader");
+    let trace = trace.join().expect("the trace");
+    assert!(
+        status.success() && line == "reached ok\n",
+        "{status} {line}"
+    );
+    let told = trace.find("the debug registers were taken away");
+    let after = &trace[told.expect("it is noticed")..];
+    assert!(!after.contains("runs, stopping at"), "a page runs by them");
+}

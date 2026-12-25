@@ -310,6 +310,7 @@ const SYS_FADVISE64: u64 = 221;
 const SYS_SYNC_FILE_RANGE: u64 = 277;
 const SYS_MEMBARRIER: u64 = 324;
 const SYS_PTRACE: u64 = 101;
+const SYS_PERF_EVENT_OPEN: u64 = 298;
 const SYS_RSEQ: u64 = 334;
 const SYS_PKEY_ALLOC: u64 = 330;
 /// The overlay a container's root is on makes no handles, unless it is mounted with `nfs_export`.
@@ -656,8 +657,8 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_RSEQ => -errno::ENOSYS,
         SYS_PKEY_ALLOC => misc::pkey_alloc(a[0], a[1]),
         SYS_NAME_TO_HANDLE_AT => -errno::EOPNOTSUPP,
-        // Like a Docker container without CAP_SYS_PTRACE: the call exists and is denied.
-        SYS_PTRACE => -errno::EPERM,
+        // Like a Docker container without CAP_SYS_PTRACE and CAP_PERFMON: they exist and are denied.
+        SYS_PTRACE | SYS_PERF_EVENT_OPEN => -errno::EPERM,
         SYS_FUTEX => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         SYS_FLOCK => fs::flock(a[0], a[1]),
         SYS_FSYNC | SYS_SYNCFS => fs::fsync(a[0], false),

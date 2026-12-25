@@ -3,7 +3,10 @@
 //! own registers, so every one of the process is set; a new thread sets its own ([`own`]).
 
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, NTSTATUS, STATUS_THREAD_IS_TERMINATING};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 use windows_sys::Win32::System::Threading::{
@@ -30,6 +33,7 @@ unsafe extern "system" {
         flags: u32,
         next: *mut HANDLE,
     ) -> NTSTATUS;
+    fn NtGetContextThread(thread: HANDLE, context: *mut CONTEXT) -> NTSTATUS;
     fn NtSetContextThread(thread: HANDLE, context: *const CONTEXT) -> NTSTATUS;
     fn NtSuspendThread(thread: HANDLE, before: *mut u32) -> NTSTATUS;
     fn NtResumeThread(thread: HANDLE, before: *mut u32) -> NTSTATUS;
@@ -41,6 +45,9 @@ struct Registers(CONTEXT);
 
 /// The places in use, zero for none.
 static PLACES: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
+
+/// The bits of Dr7 that turn the four on.
+const ON: u64 = 0b0101_0101;
 
 fn registers() -> Registers {
     // SAFETY: the structure is only integers and floats.
@@ -57,8 +64,9 @@ fn registers() -> Registers {
 }
 
 /// Makes `places`, [`MOST`] at the most, the ones every thread stops at. `false`: some thread may
-/// not. The caller lets one call run at a time.
+/// not, or somebody else has a hand on them. The caller lets one call run at a time.
 pub fn set(places: &[u64]) -> bool {
+    let mine = held();
     for (k, place) in PLACES.iter().enumerate() {
         place.store(places.get(k).copied().unwrap_or(0), SeqCst);
     }
@@ -96,7 +104,36 @@ pub fn set(places: &[u64]) -> bool {
             all &= st >= 0 || st == STATUS_THREAD_IS_TERMINATING;
         }
     }
-    all
+    all && mine && held()
+}
+
+/// Stops asking for any, without a word to the threads: what holds the registers keeps them, and a
+/// thread that still stops is told then ([`own`]).
+pub fn forget() {
+    for place in &PLACES {
+        place.store(0, SeqCst);
+    }
+}
+
+/// Does this thread still have what [`set`] gave it? A debugger, or what protects a program from
+/// one, may have taken the registers for itself.
+pub fn held() -> bool {
+    let wanted = registers().0;
+    // SAFETY: the structure is only integers and floats.
+    let mut r: Registers = unsafe { std::mem::zeroed() };
+    r.0.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    // SAFETY: a valid context of the thread that runs this.
+    let read = unsafe { NtGetContextThread(CURRENT_THREAD, &mut r.0) } >= 0;
+    read && r.0.Dr7 & ON == wanted.Dr7
+        && [r.0.Dr0, r.0.Dr1, r.0.Dr2, r.0.Dr3] == [wanted.Dr0, wanted.Dr1, wanted.Dr2, wanted.Dr3]
+}
+
+/// Do the registers at the exception of `ctx` differ from what [`set`] gave the threads? Another
+/// thread may be giving them right now: [`held`] tells.
+pub fn differ(ctx: &CONTEXT) -> bool {
+    let on = |k: usize| u64::from(PLACES[k].load(Relaxed) != 0) << (2 * k);
+    let wanted: u64 = (0..MOST).map(on).sum();
+    wanted != 0 && ctx.Dr7 & ON != wanted
 }
 
 /// Makes this thread, new or the only one of a `fork` child, stop at them too.
@@ -105,10 +142,26 @@ pub fn own() -> bool {
     unsafe { NtSetContextThread(CURRENT_THREAD, &registers().0) >= 0 }
 }
 
+/// The processor stops at no register for one instruction with this flag set, as it is after a
+/// fault, which is raised before the instruction is done.
+const RESUME: u32 = 0x1_0000;
+
 /// An exception was raised: its context has the registers of that moment, and going on from it
 /// must not undo what [`set`] did since.
 pub fn leave_alone(ctx: &mut CONTEXT) {
     ctx.ContextFlags &= !DEBUG_REGISTERS;
+}
+
+/// The code goes on from `ctx`, and must stop even at the first instruction.
+pub fn heed(ctx: &mut CONTEXT) {
+    ctx.EFlags &= !RESUME;
+}
+
+/// Was the exception of `ctx` raised after an instruction, and by none of the registers? The
+/// processor tells only while some are in use.
+pub fn only_stepped(ctx: &CONTEXT) -> bool {
+    const STEP: u64 = 0x4000;
+    ctx.Dr6 & (STEP | 0xF) == STEP
 }
 
 /// Was the exception of `ctx` raised by one of the registers?

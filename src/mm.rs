@@ -271,6 +271,8 @@ struct State {
     /// Pages with a gate that run in their place, by the time they were opened: the processor stops
     /// at what is suspect in them.
     stops: Vec<Open>,
+    /// Something else in the machine uses those registers: no page is opened any more.
+    no_stops: bool,
     /// What is left of the blocks taken for copies of code.
     room: Vec<(u64, u64)>,
     /// Where there was no room for one: near which page, and for how many bytes.
@@ -377,7 +379,7 @@ thread_local! {
     static REPEATED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static WITH_LOCK: Cell<bool> = const { Cell::new(false) };
     /// Page released for one instruction in `fault`.
-    static STEP: Cell<u64> = const { Cell::new(0) };
+    static STEP: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
 }
 
 /// `STATE` held by this thread. Marks who has it, so `missing` and `touch` can tell the thread
@@ -1058,7 +1060,7 @@ fn written(st: &mut State, page: u64, rip: u64, rsp: u64) -> Option<Fault> {
         return Some(Fault::Retry);
     }
     // The instruction writes to its own page.
-    STEP.set(page);
+    step_with(page);
     protect_regions(page, PAGE, PAGE_EXECUTE_READWRITE).ok()?;
     Some(Fault::Step(rip, rsp))
 }
@@ -1132,14 +1134,15 @@ fn arrived(st: &mut State, page: u64, rip: u64, rsp: u64) -> Option<Fault> {
     }
     section::protect(page, PAGE, gate.closed()).ok()?;
     let steps = matches!(next, Some(Fault::Step(..)));
-    if (steps || matches!(next, Some(Fault::Site)))
-        && gate.opened == 0
+    // While one thread steps, the page is open to the others.
+    let others = steps && !crate::threads::alone();
+    if ((steps || matches!(next, Some(Fault::Site))) && gate.opened == 0 || others)
         && open_with_stops(st, page, &mut gate)
     {
         return Some(Fault::Retry);
     }
     if steps {
-        STEP.set(page);
+        step_with(page);
         section::protect(page, PAGE, PAGE_EXECUTE_READ).ok()?;
     }
     st.gates.insert(page, gate);
@@ -1154,7 +1157,11 @@ fn open_with_stops(st: &mut State, page: u64, gate: &mut Gate) -> bool {
     gate.opened += 1;
     let places = stops_of(gate);
     let most = breakpoints::MOST;
-    if gate.written() || places.len() > most {
+    if st.no_stops || gate.written() || places.len() > most {
+        return false;
+    }
+    if !st.stops.is_empty() && !breakpoints::held() {
+        distrust(st);
         return false;
     }
     while st.stops.iter().map(|o| o.places.len()).sum::<usize>() + places.len() > most {
@@ -1199,6 +1206,32 @@ fn stops_of(gate: &Gate) -> Vec<u64> {
         }
     }
     all
+}
+
+/// An exception came with other registers than those the threads were given (as far as
+/// [`breakpoints::differ`] can tell). If they are lost, nothing is trusted to them again: the pages
+/// they watched are closed, and stay so.
+pub fn doubt_stops() {
+    let Some(mut g) = outside_lock() else { return };
+    if let Some(st) = g.as_mut()
+        && !st.stops.is_empty()
+        && !breakpoints::held()
+    {
+        distrust(st);
+    }
+}
+
+fn distrust(st: &mut State) {
+    trace!("the debug registers were taken away: no page runs by them from here on");
+    st.no_stops = true;
+    breakpoints::forget();
+    for o in std::mem::take(&mut st.stops) {
+        if section::protect(o.page, PAGE, o.gate.closed()).is_err() {
+            eprintln!("[loader] could not close page 0x{:x}", o.page);
+            std::process::abort();
+        }
+        st.gates.insert(o.page, o.gate);
+    }
 }
 
 /// Tells every thread the places of `st.stops`.
@@ -1405,20 +1438,30 @@ pub fn point_changed(rip: u64, registered: impl FnOnce() -> bool) -> bool {
     em_rwx(st, rip) && (unsafe { crate::mem::slice(rip, 1) }[0] != 0xCC || registered())
 }
 
+/// The single step of `fault` needs `page` unprotected, and maybe the one before too: an
+/// instruction may be in two.
+fn step_with(page: u64) {
+    let [first, second] = STEP.get();
+    STEP.set(match (first, second) {
+        (0, _) => [page, 0],
+        (first, 0) if first != page => [first, page],
+        _ => return,
+    });
+}
+
 /// End of the single step of `fault`.
 pub fn step_rwx() -> bool {
-    let page = STEP.replace(0);
-    if page == 0 {
-        return false;
+    let pages = STEP.replace([0; 2]);
+    for page in pages.into_iter().filter(|&p| p != 0) {
+        let done = state(|st| {
+            let closed = st.gates.get(&page).map_or(PAGE_READWRITE, Gate::closed);
+            protect_regions(page, PAGE, closed)
+        });
+        if done.is_err() {
+            eprintln!("[loader] could not protect page 0x{page:x}");
+        }
     }
-    let done = state(|st| {
-        let closed = st.gates.get(&page).map_or(PAGE_READWRITE, Gate::closed);
-        protect_regions(page, PAGE, closed)
-    });
-    if done.is_err() {
-        eprintln!("[loader] could not protect page 0x{page:x}");
-    }
-    true
+    pages[0] != 0
 }
 
 /// Mounts the views missing in the file mappings that cross [a, b) and rebuilds those that no longer
@@ -1485,6 +1528,7 @@ pub fn init() -> Result<(), String> {
         jit: BTreeSet::new(),
         gates: BTreeMap::new(),
         stops: Vec::new(),
+        no_stops: false,
         room: Vec::new(),
         full: Vec::new(),
         copied: BTreeMap::new(),

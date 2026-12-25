@@ -21,6 +21,12 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- A program that traps after each of its own instructions (the TF flag) keeps doing so after the
+  handler returns, sees none of the loader's code, and may step over a system call. It got one
+  `SIGTRAP`, and could end at a system call.
+- The debug registers are the loader's no more once something else (a debugger, what protects a
+  program from one) takes them: the pages that ran by them are closed for good. `perf_event_open`
+  answers `EPERM`, as in a container without `CAP_PERFMON`, instead of `ENOSYS`.
 - A page that may hold a `syscall` not proven, and that a program keeps coming back to, runs at full
   speed: the processor's debug registers stop it only if it gets to those bytes. Each call into such
   a page took a fault, some 9 us.

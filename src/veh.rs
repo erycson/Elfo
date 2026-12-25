@@ -9,6 +9,7 @@ use crate::sites::Sites;
 use crate::{breakpoints, fsemu, process, sys, threads, trace};
 use iced_x86::{Code, Instruction};
 use std::arch::asm;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, RwLock};
@@ -93,7 +94,18 @@ pub fn tolerate_invalid_handle<R>(f: impl FnOnce() -> R) -> R {
 /// to stay there: a guest stack can be a few KB (Go), and what is below it is guest memory.
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid pointers for the duration of the handler call.
-    breakpoints::leave_alone(unsafe { &mut *(*info).ContextRecord });
+    let ctx = unsafe { &mut *(*info).ContextRecord };
+    breakpoints::leave_alone(ctx);
+    // SAFETY: the same pointers Windows passed.
+    let result = unsafe { on_host_stack(info) };
+    // Changed by the handler through `info`.
+    // SAFETY: as above.
+    breakpoints::heed(unsafe { &mut *(*info).ContextRecord });
+    result
+}
+
+/// Runs [`handle`] off the guest's stack.
+unsafe fn on_host_stack(info: *mut EXCEPTION_POINTERS) -> i32 {
     // An `fs:` access right after a thread switch: Windows zeroed the FS register.
     // SAFETY: Windows passes valid pointers for the duration of the handler call.
     let fault =
@@ -185,14 +197,28 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
         };
         return fail(ctx, signal, code, addr);
     }
-    if code == EXCEPTION_SINGLE_STEP && crate::mm::step_rwx() {
-        ctx.EFlags &= !0x100;
-        return CONTINUE_EXECUTION;
+    if breakpoints::differ(ctx) {
+        let _d = threads::enter();
+        crate::mm::doubt_stops();
     }
     if code == EXCEPTION_SINGLE_STEP {
+        if crate::mm::step_rwx() {
+            ctx.EFlags &= !delivery::TF;
+            return if BOTH_STEP.take() {
+                stepped(ctx)
+            } else {
+                CONTINUE_EXECUTION
+            };
+        }
         let _d = threads::enter();
-        if let Some(what) = crate::mm::came(ctx.Rip, ctx.Rsp, breakpoints::stopped(ctx)) {
+        if !breakpoints::only_stepped(ctx)
+            && let Some(what) = crate::mm::came(ctx.Rip, ctx.Rsp, breakpoints::stopped(ctx))
+        {
             drop(_d);
+            // Windows clears the flag at this exception too, and nothing ran since the step here.
+            if LAST_STEP.get()[0] == ctx.Rip {
+                ctx.EFlags |= delivery::TF;
+            }
             return go_on(ctx, what);
         }
     }
@@ -209,10 +235,7 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
     let rip = ctx.Rip;
     match code {
         EXCEPTION_BREAKPOINT => {}
-        EXCEPTION_SINGLE_STEP => {
-            ctx.EFlags &= !0x100;
-            return fail(ctx, signals::SIGTRAP, 2, rip);
-        }
+        EXCEPTION_SINGLE_STEP => return stepped(ctx),
         EXCEPTION_ILLEGAL_INSTRUCTION => return fail(ctx, signals::SIGILL, 2, rip),
         EXCEPTION_INT_DIVIDE_BY_ZERO | EXCEPTION_INT_OVERFLOW => {
             return fail(ctx, signals::SIGFPE, 1, rip);
@@ -251,6 +274,65 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
     run_site(ctx, site)
 }
 
+thread_local! {
+    /// The one instruction the loader steps over is one the program steps over too.
+    static BOTH_STEP: Cell<bool> = const { Cell::new(false) };
+    /// The last place the program stepped to: where it runs, where that is in its code, and its stack
+    /// pointer there. Zeros once it steps no more.
+    static LAST_STEP: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+}
+
+/// The program runs one instruction at a time. It sees its own, wherever they run, and nothing of
+/// what the loader put in their way.
+fn stepped(ctx: &mut CONTEXT) -> i32 {
+    let rip = ctx.Rip;
+    if threads::in_module(rip) {
+        delivery::steps_in(ctx);
+        return CONTINUE_EXECUTION;
+    }
+    ctx.EFlags |= delivery::TF;
+    if crate::rewrite::em_stub(rip) {
+        return CONTINUE_EXECUTION;
+    }
+    let of = arrive::original(rip, ctx.Rsp).map_or(rip, |o| o.0);
+    let [before, before_of, before_rsp] = LAST_STEP.replace([rip, of, ctx.Rsp]);
+    // One instruction may be several in a copy, or a jump to where it is.
+    if of == before_of && rip != before {
+        return CONTINUE_EXECUTION;
+    }
+    // Windows clears the flag before anybody can see if the instruction did.
+    if loaded_flags(before, before_rsp, rip, ctx.Rsp)
+        .is_some_and(|flags| flags & u64::from(delivery::TF) == 0)
+    {
+        ctx.EFlags &= !delivery::TF;
+        LAST_STEP.set([0; 3]);
+    }
+    fail(ctx, signals::SIGTRAP, 2, of)
+}
+
+/// The flags that the instruction just done, which left `rip` and `rsp`, took from the stack. It was
+/// at `before`, with `before_rsp`; zero if that is not known.
+fn loaded_flags(before: u64, before_rsp: u64, rip: u64, rsp: u64) -> Option<u64> {
+    const POPF: u8 = 0x9D;
+    const IRET: u8 = 0xCF;
+    // SAFETY: code that just ran, and what it took from the stack, not written since: Windows puts
+    // the exception further below.
+    let byte = |at: u64| unsafe { crate::mem::slice(at, 1) }[0];
+    let at = match before {
+        // What is before the page may not be there.
+        0 if rip.is_multiple_of(crate::mm::PAGE) => return None,
+        0 => rip - 1,
+        _ => before,
+    };
+    let from = match byte(at) {
+        POPF if rip == at + 1 => rsp - 8,
+        0x48 if before != 0 && byte(at + 1) == IRET => before_rsp + 16,
+        _ => return None,
+    };
+    // SAFETY: as above.
+    Some(unsafe { crate::mem::read(from, 8) })
+}
+
 /// Runs what `site`, where `ctx` is, stands for.
 fn run_site(ctx: &mut CONTEXT, mut site: Instruction) -> i32 {
     {
@@ -274,6 +356,10 @@ fn run_site(ctx: &mut CONTEXT, mut site: Instruction) -> i32 {
         eprintln!("[loader] {e} (at 0x{:x})", site.ip());
         std::process::exit(134);
     }
+    if ctx.EFlags & delivery::TF != 0 && !matches!(site.code(), Code::Syscall | Code::Jmp_rel32_64)
+    {
+        return stepped(ctx);
+    }
     CONTINUE_EXECUTION
 }
 
@@ -285,7 +371,8 @@ fn go_on(ctx: &mut CONTEXT, what: Fault) -> i32 {
         // One instruction with everything unprotected.
         Fault::Step(rip, rsp) => {
             (ctx.Rip, ctx.Rsp) = (rip, rsp);
-            ctx.EFlags |= 0x100;
+            BOTH_STEP.set(ctx.EFlags & delivery::TF != 0);
+            ctx.EFlags |= delivery::TF;
         }
         Fault::Site => {
             let found = {
@@ -327,6 +414,10 @@ fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
         return CONTINUE_SEARCH;
     }
     settle(ctx);
+    // The one instruction the loader stepped over is what failed.
+    if crate::mm::step_rwx() && !BOTH_STEP.take() {
+        ctx.EFlags &= !delivery::TF;
+    }
     let _d = threads::enter();
     let mut info = Info::new(signal, code, 0);
     info.value = address;
@@ -392,6 +483,7 @@ fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
         // The stub raised the int3 on the host stack.
         ctx.Rsp = crate::process::guest_rsp();
         ctx.Rip += 1;
+        delivery::steps_again(ctx);
         if delivery::take_mark() {
             let _d = threads::enter();
             delivery::divert(ctx, Some(restart));

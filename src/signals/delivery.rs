@@ -34,6 +34,9 @@ const RED_ZONE: u64 = 128;
 /// Flags the guest may change through the ucontext (the others belong to the processor/system).
 const USER_FLAGS: u32 = 0x0004_0DD5;
 const DF: u32 = 0x400;
+/// Trap after the next instruction, and the one that lets it pass a breakpoint of the processor.
+pub const TF: u32 = 0x100;
+const RF: u32 = 0x1_0000;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -58,6 +61,8 @@ thread_local! {
     /// Interrupted syscall: (number, address that runs it again).
     static RESTART: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
     /// Signal from a synchronous fault, delivered before the pending ones.
+    /// The program steps through its code and made a system call, which counts as one step.
+    static STEPS: Cell<bool> = const { Cell::new(false) };
     static FAIL: Cell<Option<Info>> = const { Cell::new(None) };
     /// Upper halves of the guest's YMM: on delivery, the interrupted ones; on rt_sigreturn, the
     /// ones coming back. `None` without AVX.
@@ -97,6 +102,22 @@ pub fn take_mark() -> bool {
             v = out(reg) v, o = in(reg) off, options(nostack));
     }
     v != 0
+}
+
+/// A thread that traps after each instruction got to the loader, in a system call: it goes on without
+/// that, and has it back when the call is over ([`steps_again`]).
+pub fn steps_in(ctx: &mut CONTEXT) {
+    ctx.EFlags &= !TF;
+    STEPS.set(true);
+    mark(true);
+}
+
+/// The end of a call: traps after the next instruction, if it did before.
+pub fn steps_again(ctx: &mut CONTEXT) {
+    if STEPS.take() {
+        ctx.EFlags |= TF;
+        ctx.R11 |= u64::from(TF);
+    }
 }
 
 fn has_avx() -> bool {
@@ -158,11 +179,11 @@ unsafe fn load_high(p: *const u8) {
 /// `restart` applies when the syscall returned ERESTART (in `ctx.Rax`).
 pub fn divert(ctx: &mut CONTEXT, restart: Option<(u64, u64)>) {
     mark(false);
-    // A pending single step cannot proceed into the handler.
-    ctx.EFlags &= !0x100;
     RESTART.set(restart.filter(|_| ctx.Rax as i64 == -ERESTART));
     HIGH.set(high_of(ctx));
     keep(ctx);
+    // The program steps through its own code, not through the loader's.
+    ctx.EFlags &= !TF;
     (ctx.Rip, ctx.Rsp) = threads::context_host(dispatch);
 }
 
@@ -231,6 +252,7 @@ extern "win64" fn dispatch() -> ! {
         let _d = threads::enter();
         mount_pending(&mut r.0);
     }
+    crate::breakpoints::heed(&mut r.0);
     if threads::end_now() {
         threads::goes_for_host(threads::end);
     }
@@ -391,7 +413,7 @@ fn mount(ctx: &mut CONTEXT, info: Info, handler: u64, flags: u64, restorer: u64,
     ctx.Rsi = si;
     ctx.Rdx = uc;
     ctx.Rax = 0;
-    ctx.EFlags &= !DF;
+    ctx.EFlags &= !(DF | TF | RF);
 }
 
 /// rt_sigreturn: rsp points to the ucontext (the restorer already left through the handler's `ret`). With
@@ -441,6 +463,7 @@ pub fn finish_return(ctx: &mut CONTEXT) {
 
 /// On execve the new program starts without an alternate stack.
 pub fn no_exec() {
+    STEPS.set(false);
     ALTERNATIVE.set((0, SS_DISABLE, 0));
     mark(false);
 }
