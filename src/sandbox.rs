@@ -156,6 +156,7 @@ pub fn run_child() -> Result<u32, String> {
         inherit: Vec::new(),
         broker: None,
         gpu: false,
+        ctl: crate::status::ctl_dir(),
     };
     create_and_wait(l)
 }
@@ -297,6 +298,7 @@ pub fn run_appcontainer(
         inherit,
         broker: Some((broker, req_r, rep_w)),
         gpu: compose.is_some_and(|c| c.gpu),
+        ctl: temp,
     };
     let r = create_and_wait(l);
     crate::oci_hooks::ended();
@@ -343,6 +345,9 @@ struct Launch {
     broker: Option<(Arc<Broker>, File, File)>,
     /// The graphics card was asked for.
     gpu: bool,
+    /// The control folder. Not asked of the registry: a container whose folder is not known has no
+    /// limit of memory.
+    ctl: PathBuf,
 }
 
 fn create_and_wait(l: Launch) -> Result<u32, String> {
@@ -938,8 +943,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
             pi.dwProcessId,
             cgroup(),
             cid,
-            id.and_then(|i| crate::status::get(i, "ctl_dir"))
-                .map(PathBuf::from),
+            id.map(|_| l.ctl),
             crate::status::oom_killed,
         );
         ended.store(true, std::sync::atomic::Ordering::Release);

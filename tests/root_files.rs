@@ -49,7 +49,7 @@ fn image(name: &str) -> Option<(PathBuf, PathBuf)> {
 const KILLS: &str = "; echo dd=$?; grep '^oom_kill ' /sys/fs/cgroup/memory.events";
 
 /// Runs `script` under `limit`, and gives the exit status and what it said. Why the OOM killer
-/// acted goes to the output of the test.
+/// acted, or did not, goes to the output of the test.
 fn limited(home: &Path, limit: &str, script: &str) -> (Option<i32>, String) {
     let o = elfo(
         home,
@@ -69,7 +69,7 @@ fn limited(home: &Path, limit: &str, script: &str) -> (Option<i32>, String) {
         ],
     );
     for line in String::from_utf8_lossy(&o.stderr).lines() {
-        if line.contains("oom kills") {
+        if line.contains("oom kill") {
             eprintln!("{limit} {script}: {line}");
         }
     }

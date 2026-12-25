@@ -202,8 +202,17 @@ pub fn read_fields(path: &Path) -> Fields {
     {
         return f.clone();
     }
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
+    let mut text = std::fs::read_to_string(path);
+    // Another program (the antivirus) may hold it for a moment. Not there is an answer.
+    for _ in 0..100 {
+        match &text {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
+            _ => break,
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        text = std::fs::read_to_string(path);
+    }
+    text.unwrap_or_default()
         .lines()
         .filter_map(|l| l.split_once('='))
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -739,6 +748,28 @@ mod tests {
 
     fn fields(v: &str) -> Fields {
         Fields::from([("k".to_string(), v.to_string())])
+    }
+
+    /// A file that another program has for itself is read once it lets go.
+    #[test]
+    fn fields_are_read_after_who_holds_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("elfo-held-fields-{}", std::process::id()));
+        std::fs::write(&path, "k=v\n").unwrap();
+        let alone = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let read = std::thread::scope(|s| {
+            let read = s.spawn(|| read_fields(&path));
+            std::thread::sleep(Duration::from_millis(50));
+            drop(alone);
+            read.join().unwrap()
+        });
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read, fields("v"));
+        assert_eq!(read_fields(&path), Fields::new());
     }
 
     #[test]

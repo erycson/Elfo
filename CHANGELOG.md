@@ -89,6 +89,8 @@ All notable changes to this project are written here. The format follows
 - A signal always interrupts a `write` that waits in a full pipe: the write, and the thread that sent
   the signal, could stay there until somebody read. And the write returns what was read of it in the
   meantime: it said `EINTR`, and a program that wrote again repeated data.
+- `--memory` could go without its OOM killer for what is in a `tmpfs`: the folder where a container tells
+  what it holds was read from a file at its start, and one read that failed left it unknown.
 
 ## [0.2.3] - 2026-12-25
 

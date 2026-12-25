@@ -203,6 +203,9 @@ fn wait(seq: u64) {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+    if ACCOUNT.done.load(SeqCst) < seq {
+        crate::trace!("the oom killer did not hear of {seq} in 2 s");
+    }
 }
 
 /// Records one event and returns its number.
