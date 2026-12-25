@@ -602,11 +602,16 @@ fn control(f: &File, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<u
     }
 }
 
-/// Creates a symbolic link pointing to `target` (guest path, stored as is).
+/// Creates a symbolic link pointing to `target` (guest path, stored as is). In the folders of the
+/// loader itself it is never one Windows would follow: nothing looks for those there.
 pub fn create_link(path: &Path, target: &str, limit: &Path) -> io::Result<()> {
-    if create_link_native(path, target, limit)? {
+    if !crate::hostfs::own(path) && create_link_native(path, target, limit)? {
         return Ok(());
     }
+    create_link_lx(path, target)
+}
+
+fn create_link_lx(path: &Path, target: &str) -> io::Result<()> {
     let f = OpenOptions::new()
         .write(true)
         .create_new(true)
