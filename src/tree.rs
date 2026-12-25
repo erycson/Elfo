@@ -91,6 +91,8 @@ struct Slot {
     subreaper: AtomicU32,
     /// It came from outside the container (see [`was_born`]): it has no parent in it.
     apart: AtomicU32,
+    /// Signals waiting in this process's queue.
+    queued: AtomicU32,
     /// Real user id: what `RLIMIT_NPROC` counts tasks by.
     uid: AtomicU32,
     /// What it used of its own and of the children it waited for (see `iocount`).
@@ -1023,6 +1025,25 @@ fn find_slot(t: &Table, pid: u32) -> Option<&Slot> {
     t.taken().iter().find(|v| v.pid.load(SeqCst) == pid)
 }
 
+/// How many signals wait in the queue of this process.
+pub fn set_queued(n: usize) {
+    if let Some(t) = table() {
+        t.slots[MY.load(SeqCst)].queued.store(n as u32, SeqCst);
+    }
+}
+
+/// The signals queued for the real user of this process, in all its processes (`SigQ`).
+pub fn queued_signals() -> u64 {
+    let Some(t) = table() else { return 0 };
+    let uid = t.slots[MY.load(SeqCst)].uid.load(SeqCst);
+    (t.taken().iter())
+        .filter(|v| v.uid.load(SeqCst) == uid)
+        .map(|v| (v.pid.load(SeqCst), v.queued.load(SeqCst)))
+        .filter(|&(pid, n)| n != 0 && slot(pid).is_some())
+        .map(|(_, n)| u64::from(n))
+        .sum()
+}
+
 /// The real user of this process changed, or is being told for the first time.
 pub fn set_uid(uid: u32) {
     let Some(t) = table() else { return };
@@ -1128,6 +1149,7 @@ pub fn reserve() -> Option<usize> {
         t.slots[i].warning_memory.store(0, SeqCst);
         t.slots[i].subreaper.store(0, SeqCst);
         t.slots[i].apart.store(0, SeqCst);
+        t.slots[i].queued.store(0, SeqCst);
         t.slots[i].ppid.store(0, SeqCst);
         t.slots[i].used.iter().for_each(|n| n.store(0, SeqCst));
         // Until it publishes its own, /proc shows the copy of its parent that it is.

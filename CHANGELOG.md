@@ -34,6 +34,8 @@ All notable changes to this project are written here. The format follows
   `/proc`.
 - A directory is read when it is asked for, as on Linux: `readdir` after `opendir`, and again after
   `rewinddir`, shows the names made since. `/proc/self/fd` lists the descriptor it is read by.
+- `FDSize`, `SigQ` and `VmPin` in `/proc/<pid>/status`.
+
 ### Fixed
 
 - A process started by `exec` has `PPid` 0 (`status`, `stat`, `getppid()`), as with Docker; it was 1.

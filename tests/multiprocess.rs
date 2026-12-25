@@ -87,3 +87,8 @@ fn processes_and_threads_have_the_names_they_take() {
 fn a_task_has_its_own_ids_in_proc() {
     direct_and_in_a_container("proctask");
 }
+
+#[test]
+fn status_has_the_table_of_descriptors_and_the_queue() {
+    direct_and_in_a_container("proclines");
+}

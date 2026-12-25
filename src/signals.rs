@@ -196,6 +196,7 @@ fn enqueue(target: Option<usize>, info: Info) {
             .any(|p| p.target == target && p.info.signal == info.signal);
     if !repeated {
         f.push(Pending { target, info });
+        tree::set_queued(f.len());
     }
 }
 
@@ -213,7 +214,9 @@ fn position(f: &[Pending], serve: u64) -> Option<usize> {
 fn remove(serve: u64) -> Option<Info> {
     let mut f = queue();
     let i = position(&f, serve)?;
-    Some(f.remove(i).info)
+    let info = f.remove(i).info;
+    tree::set_queued(f.len());
+    Some(info)
 }
 
 /// Takes the next unblocked pending signal.
@@ -351,7 +354,9 @@ pub fn rt_sigaction(signal: u64, act: u64, oact: u64) -> i64 {
         let s = signal as u32;
         // Starting to ignore a signal discards what was pending.
         if n[0] == SIG_IGN || (n[0] == SIG_DFL && ignored_by_default(s)) {
-            queue().retain(|p| p.info.signal != s);
+            let mut f = queue();
+            f.retain(|p| p.info.signal != s);
+            tree::set_queued(f.len());
         }
     }
     0

@@ -34,6 +34,8 @@ const PAGE: u64 = 4096;
 const USER_HZ_100NS: i64 = 100_000;
 /// Linux /proc/<pid>/stat fields (up to exit_code).
 const STAT_FIELDS: usize = 52;
+const RLIMIT_SIGPENDING: u64 = 11;
+
 /// The files of a task that differ from one thread of a process to the next.
 const PER_THREAD: [&str; 4] = ["comm", "sched", "stat", "status"];
 
@@ -1361,6 +1363,8 @@ fn memory_lines(m: &smaps::Memory, peak_size: u64, peak_rss: u64) -> String {
     [
         ("VmPeak", peak_size),
         ("VmSize", m.size),
+        // Nothing here pins pages (`pinned_vm`, for devices).
+        ("VmPin", 0),
         ("VmHWM", peak_rss),
         ("VmRSS", m.resident()),
         ("RssAnon", m.anonymous),
@@ -1400,7 +1404,7 @@ fn status(tid: u32) -> Vec<u8> {
     }
     let text = format!(
         "Umask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{}\nTracerPid:\t0\n\
-         Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\n{}Threads:\t{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
+         Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t{}\nGroups:\t{}\n{}Threads:\t{}\nSigQ:\t{}/{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
         files::ops::umask_now(),
         ppid(),
         i[0],
@@ -1411,9 +1415,12 @@ fn status(tid: u32) -> Vec<u8> {
         i[4],
         i[5],
         crate::cred::fsgid(),
+        files::table_size(),
         crate::cred::group_list(),
         memory_lines(&m, peak_vsize, peak_rss),
         tids().len(),
+        crate::tree::queued_signals(),
+        crate::limits::rlimit(RLIMIT_SIGPENDING).0,
         crate::caps::status_lines(),
         cpu_list(cpus)
     );

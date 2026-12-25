@@ -2865,6 +2865,9 @@ pub fn in_child() {
         }
     }
     with(|t| {
+        // The child's table is made for what is open (`dup_fd`).
+        let end = t.fds.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+        t.fds.truncate(end);
         // What the epolls carry is open too, held once by its set and once by this list.
         let carried = wait::carried(&t.fds);
         for file in &carried {
@@ -3712,6 +3715,21 @@ pub fn fd_numbers() -> Vec<u64> {
             .map(|(i, _)| i as u64)
             .collect()
     })
+}
+
+/// The room in the table of descriptors (`FDSize`): 64, and past that the step Linux grows it by
+/// (`alloc_fdtable`). The table does not shrink while the process lives; a fork makes one that fits
+/// what is open (see [`in_child`]).
+pub fn table_size() -> usize {
+    with(|t| fdtable_size(t.fds.len()))
+}
+
+fn fdtable_size(end: usize) -> usize {
+    if end <= 64 {
+        64
+    } else {
+        ((end - 1) / 128 + 1).next_power_of_two() * 128
+    }
 }
 
 /// Host folder that is the guest's root (for mountinfo).
