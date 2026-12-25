@@ -184,9 +184,10 @@ fn the_first_process_of_the_namespace_waits_for_the_orphans_of_other_containers(
     let _ = elfo(&home, &["rm", "-f", "j", "k", "t"]);
     let _ = std::fs::remove_dir_all(&root);
     let mut lines: Vec<&str> = log.lines().collect();
-    // Two at a time, in either order.
-    for pair in [5..7, 7..9] {
-        if let Some(p) = lines.get_mut(pair) {
+    // Those of `leave`, which goes on when the pipe of the orphan closes, and then two at a time:
+    // in any order.
+    for group in [1..5, 5..7, 7..9] {
+        if let Some(p) = lines.get_mut(group) {
             p.sort_unstable();
         }
     }
