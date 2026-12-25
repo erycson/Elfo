@@ -14,6 +14,7 @@ const AT_REMOVEDIR: u64 = 0x200;
 const AT_SYMLINK_FOLLOW: u64 = 0x400;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const RENAME_NOREPLACE: u64 = 1;
+const RENAME_EXCHANGE: u64 = 2;
 const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
@@ -385,14 +386,14 @@ pub fn unlinkat(dirfd: u64, path: u64, flags: u64) -> i64 {
 }
 
 pub fn renameat2(from_fd: u64, from: u64, to_fd: u64, to: u64, flags: u64) -> i64 {
-    // RENAME_EXCHANGE and RENAME_WHITEOUT are not supported (as on filesystems that
-    // do not implement them).
-    if flags & !RENAME_NOREPLACE != 0 {
-        return -EINVAL;
-    }
-    with_two(from, to, |a, b| {
-        ops::rename(from_fd, a, to_fd, b, flags == RENAME_NOREPLACE)
-    })
+    // RENAME_WHITEOUT, for who implements overlay filesystems, is not supported.
+    let taken = match flags {
+        0 => ops::Taken::Replace,
+        RENAME_NOREPLACE => ops::Taken::Refuse,
+        RENAME_EXCHANGE => ops::Taken::Exchange,
+        _ => return -EINVAL,
+    };
+    with_two(from, to, |a, b| ops::rename(from_fd, a, to_fd, b, taken))
 }
 
 pub fn linkat(from_fd: u64, from: u64, to_fd: u64, to: u64, flags: u64) -> i64 {

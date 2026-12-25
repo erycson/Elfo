@@ -3,7 +3,8 @@
 use super::RamNode;
 use super::common::{self, Vector};
 use crate::files::{S_IFDIR, S_IFLNK, S_IFMT};
-use crate::sys::errno::{EEXIST, ENOENT, ENOMEM};
+use crate::sys::errno::{EEXIST, ENOENT, ENOMEM, EXDEV};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -47,6 +48,13 @@ impl Name {
     fn path<'a>(&self) -> &'a [u8] {
         // SAFETY: block of `len` bytes written at insertion.
         unsafe { std::slice::from_raw_parts(self.text as *const u8, self.len as usize) }
+    }
+}
+
+/// Gives back the texts of names that nobody will have.
+fn forget(names: &[Vec<Name>; 2]) {
+    for n in names.iter().flatten() {
+        common::release(n.text, n.len as usize);
     }
 }
 
@@ -196,6 +204,53 @@ impl Space {
         space.search(path.as_bytes()).is_ok()
     }
 
+    /// The inode and the mode of what has the name, without opening it.
+    pub fn look(&self, path: &str) -> Option<(u64, u32)> {
+        crate::nfs::client::refresh(path);
+        let _t = common::lock();
+        let (space, path) = self.of(path);
+        let i = space.search(path.as_bytes()).ok()?;
+        Some(RamNode::peek(space.name(i).no))
+    }
+
+    /// Whether there is anything in the directory `path`, without asking a server.
+    pub fn occupied(&self, path: &str) -> bool {
+        let _t = common::lock();
+        let prefix = format!("{path}/");
+        let (space, inside) = self.of(&prefix);
+        !space.under(&inside[..inside.len() - 1]).is_empty()
+            || mounts().iter().any(|m| m.0.starts_with(&prefix))
+    }
+
+    /// Whether a `tmpfs` volume is mounted somewhere below `path`.
+    pub fn mount_below(path: &str) -> bool {
+        mounts()
+            .iter()
+            .any(|m| m.0.strip_prefix(path).is_some_and(|r| r.starts_with('/')))
+    }
+
+    /// The name the file of inode `ino` has now.
+    pub fn find(&self, ino: u64) -> Option<String> {
+        let _t = common::lock();
+        let shm = Some(SHM.load(Ordering::Relaxed)).filter(|&s| s != 0);
+        let lists = [("", *self)]
+            .into_iter()
+            .chain(shm.map(|s| ("", Space(s))))
+            .chain(mounts().iter().map(|m| (m.0.as_str(), Space(m.1))));
+        for (top, space) in lists {
+            // SAFETY: list of `Name`, not changed while the lock is held.
+            let names = unsafe { space.list().slice::<Name>() };
+            if let Some(n) = names.iter().find(|n| RamNode::peek(n.no).0 == ino) {
+                return Some(match (top, String::from_utf8_lossy(n.path())) {
+                    ("", path) => path.into_owned(),
+                    (top, path) if path == "/" => top.to_string(),
+                    (top, path) => format!("{top}{path}"),
+                });
+            }
+        }
+        None
+    }
+
     /// Gives the file the name `path`, if nothing has it: of several processes that create one
     /// name at once, a single one does, and the others get EEXIST.
     pub fn add(&self, path: String, e: RamEntry) -> Result<(), i64> {
@@ -207,18 +262,108 @@ impl Space {
         self.insert(path, e)
     }
 
-    /// Moves a name, and returns what had the new one: nobody sees either of them missing in
-    /// between. Without `replace`, a new name that is taken is EEXIST.
-    pub fn rename(&self, from: &str, to: String, replace: bool) -> Result<Option<RamEntry>, i64> {
+    /// Gives `from`, with all that is under it, the name `to`, and returns what had that name:
+    /// nobody sees either of them missing in between. What is under `to` goes too: whoever calls
+    /// made sure there is nothing, or a server did.
+    pub fn rename(&self, from: &str, to: &str) -> Result<Option<RamEntry>, i64> {
         let _t = common::lock();
-        let old = self.local_get(&to);
-        if old.is_some() && !replace {
-            return Err(-EEXIST);
+        let ((space, a), (other, b)) = (self.of(from), self.of(to));
+        if space.0 != other.0 {
+            return Err(-EXDEV);
         }
-        let e = self.local_get(from).ok_or(-ENOENT)?;
-        self.insert(to, e)?;
-        self.remove(from);
+        let moved = space.renamed(a, b)?;
+        let old = self.remove(to);
+        space.uproot(space.under(b));
+        space.uproot(space.under(a));
+        space.uproot(space.own(a));
+        space.plant(&moved);
         Ok(old)
+    }
+
+    /// `a` and `b` trade names, each with all that is under it. Neither is inside the other.
+    pub fn exchange(&self, a: &str, b: &str) -> Result<(), i64> {
+        let _t = common::lock();
+        let ((space, a), (other, b)) = (self.of(a), self.of(b));
+        if space.0 != other.0 {
+            return Err(-EXDEV);
+        }
+        let to_b = space.renamed(a, b)?;
+        let to_a = space.renamed(b, a).inspect_err(|_| forget(&to_b))?;
+        for path in [a, b] {
+            space.uproot(space.under(path));
+            space.uproot(space.own(path));
+        }
+        space.plant(&to_b);
+        space.plant(&to_a);
+        Ok(())
+    }
+
+    /// Where the name `path` is: one position, or none.
+    fn own(&self, path: &str) -> Range<usize> {
+        match self.search(path.as_bytes()) {
+            Ok(i) => i..i + 1,
+            Err(i) => i..i,
+        }
+    }
+
+    /// Where what is under the directory `path` is. Not next to it: "a-b" is between "a" and "a/b".
+    fn under(&self, path: &str) -> Range<usize> {
+        // '0' follows '/'.
+        let [begin, end] = ["/", "0"].map(|c| {
+            self.search(format!("{path}{c}").as_bytes())
+                .unwrap_or_else(|i| i)
+        });
+        begin..end
+    }
+
+    /// `from`, and what is under it, as they will be called when it is `to`.
+    fn renamed(&self, from: &str, to: &str) -> Result<[Vec<Name>; 2], i64> {
+        let own = self.own(from);
+        if own.is_empty() {
+            return Err(-ENOENT);
+        }
+        let mut new = [Vec::new(), Vec::new()];
+        for (k, range) in [own, self.under(from)].into_iter().enumerate() {
+            for i in range {
+                let name = self.name(i);
+                let path = [to.as_bytes(), &name.path()[from.len()..]].concat();
+                let Some(text) = self.text(&path) else {
+                    forget(&new);
+                    return Err(-ENOMEM);
+                };
+                new[k].push(Name {
+                    text,
+                    len: path.len() as u64,
+                    ..name
+                });
+            }
+        }
+        Ok(new)
+    }
+
+    /// A copy of `path` for a name of this list.
+    fn text(&self, path: &[u8]) -> Option<u64> {
+        let text = common::allocate_by(self.0, path.len())?;
+        // SAFETY: new block of at least `path.len()` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), text as *mut u8, path.len()) };
+        Some(text)
+    }
+
+    /// Takes the names of `range` out. The files keep the count of them: they get others.
+    fn uproot(&self, range: Range<usize>) {
+        for i in range.clone() {
+            let name = self.name(i);
+            common::release(name.text, name.len as usize);
+        }
+        self.list().cut::<Name>(range);
+    }
+
+    /// Puts back as many names as were taken out, or fewer.
+    fn plant(&self, names: &[Vec<Name>; 2]) {
+        for names in names.iter().filter(|n| !n.is_empty()) {
+            let at = self.search(names[0].path()).unwrap_or_else(|i| i);
+            common::sure(|| self.list().splice(at, names));
+        }
     }
 
     /// Gives the file the name `path` (taking it from whoever had it).
@@ -237,9 +382,7 @@ impl Space {
             }
             Err(i) => {
                 space.list().room::<Name>(1).ok_or(-ENOMEM)?;
-                let text = common::allocate_by(space.0, b.len()).ok_or(-ENOMEM)?;
-                // SAFETY: new block of at least `b.len()` bytes.
-                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), text as *mut u8, b.len()) };
+                let text = space.text(b).ok_or(-ENOMEM)?;
                 let name = Name {
                     text,
                     len: b.len() as u64,

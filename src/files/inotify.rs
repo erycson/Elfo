@@ -608,7 +608,32 @@ pub fn renamed(from: &str, to: &str, dir: bool) {
     move_path((scope, &from), (other, &to), dir, None);
 }
 
+/// `a` and `b` traded names (`RENAME_EXCHANGE`): a move each way, and the watches go along.
+pub fn exchanged(a: &str, b: &str, a_dir: bool, b_dir: bool) {
+    if !active() {
+        return;
+    }
+    let ((scope, a), (other, b)) = (named(a), named(b));
+    let _t = lock();
+    prune();
+    for name in [&a, &b] {
+        note(name, GONE);
+        note(name, CREATED);
+    }
+    tell_move((scope, &a), (other, &b), a_dir, None);
+    tell_move((other, &b), (scope, &a), b_dir, None);
+    // No path has a NUL: a place for one while the other moves.
+    move_watches(scope, &a, "\0", a_dir, None);
+    move_watches(other, &b, &a, b_dir, None);
+    move_watches(scope, "\0", &b, a_dir, None);
+}
+
 fn move_path(from: (Scope, &str), to: (Scope, &str), dir: bool, by: Option<u32>) {
+    tell_move(from, to, dir, by);
+    move_watches(from.0, from.1, to.1, dir, by);
+}
+
+fn tell_move(from: (Scope, &str), to: (Scope, &str), dir: bool, by: Option<u32>) {
     let cookie = (self_pid() << 16) ^ COOKIE.fetch_add(1, Ordering::Relaxed);
     let extra = if dir { IN_ISDIR } else { 0 };
     for ((scope, path), bit) in [(from, IN_MOVED_FROM), (to, IN_MOVED_TO)] {
@@ -619,7 +644,10 @@ fn move_path(from: (Scope, &str), to: (Scope, &str), dir: bool, by: Option<u32>)
             }
         }
     }
-    let ((scope, from), (_, to)) = (from, to);
+}
+
+fn move_watches(scope: Scope, from: &str, to: &str, dir: bool, by: Option<u32>) {
+    let extra = if dir { IN_ISDIR } else { 0 };
     for v in list(scope).iter_mut() {
         let current = v.path().to_vec();
         let rest = match current.strip_prefix(from.as_bytes()) {
@@ -631,7 +659,7 @@ fn move_path(from: (Scope, &str), to: (Scope, &str), dir: bool, by: Option<u32>)
         if !told(v, by) {
             continue;
         }
-        if rest.is_empty() && v.mask & IN_MOVE_SELF != 0 {
+        if rest.is_empty() && from != "\0" && v.mask & IN_MOVE_SELF != 0 {
             put(queue(v.queue), v.wd, IN_MOVE_SELF | extra, 0, b"");
         }
         let new = [to.as_bytes(), &rest].concat();

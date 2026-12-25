@@ -140,6 +140,8 @@ struct Node {
 /// A block of the common memory is a power of two, and each file takes one of these.
 const _: () = assert!(size_of::<Node>() <= 256);
 
+/// Kept with the seals: see [`RamNode::unnamed`].
+const UNNAMED: u32 = 1 << 31;
 const SEAL_SEAL: u32 = 1;
 const SEAL_SHRINK: u32 = 2;
 const SEAL_GROW: u32 = 4;
@@ -1075,6 +1077,14 @@ impl RamNode {
         r
     }
 
+    /// The inode and the mode of the file at address `no`, which the namespace holds, without
+    /// opening it. With the lock held.
+    fn peek(no: u64) -> (u64, u32) {
+        // SAFETY: the node is in the namespace.
+        let n = unsafe { &*(follow(no) as *const Node) };
+        (n.ino, n.attr.mode)
+    }
+
     /// The file at address `no`, which the namespace holds. With the lock held.
     fn open(no: u64) -> Arc<RamNode> {
         let no = follow(no);
@@ -1229,11 +1239,20 @@ impl RamNode {
     }
 
     pub fn seals(&self) -> u32 {
-        self.with(|n, _| n.seals)
+        self.with(|n, _| n.seals & !UNNAMED)
     }
 
     pub fn define_seals(&self, seals: u32) {
-        self.with(|n, _| n.seals = seals);
+        self.with(|n, _| n.seals = seals | n.seals & UNNAMED);
+    }
+
+    /// Whether the file was born without a name (`O_TMPFILE`) and may still be given one.
+    pub fn unnamed(&self) -> bool {
+        self.with(|n, _| n.seals & UNNAMED != 0)
+    }
+
+    pub fn define_unnamed(&self, unnamed: bool) {
+        self.with(|n, _| n.seals = n.seals & !UNNAMED | if unnamed { UNNAMED } else { 0 });
     }
 
     /// Do the seals forbid mapping the file as shared and writable?

@@ -68,6 +68,8 @@ const O_DSYNC: u64 = 0o10000;
 /// The Windows handle flag with that meaning.
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 const O_DIRECTORY: u64 = 0o200000;
+/// With `O_DIRECTORY`, a file without a name in the directory.
+const O_TMPFILE: u64 = 0o20000000 | O_DIRECTORY;
 pub const O_PATH: u64 = 0o10000000;
 pub const O_NOFOLLOW: u64 = 0o400000;
 pub const O_NONBLOCK: u64 = 0o4000;
@@ -638,8 +640,19 @@ fn ram_key(t: &Table, guest: &str) -> Option<String> {
     inside.then_some(key)
 }
 
+#[cfg(test)]
 fn ram_is_dir(t: &Table, key: &str) -> bool {
     matches!(t.ram.get(key), Some(RamEntry::Dir(_)))
+}
+
+/// Whether something is mounted below the directory `key` of the temp FS.
+fn mounted_below(t: &Table, key: &str) -> bool {
+    let below = |p: &str| p.strip_prefix(key).is_some_and(|r| r.starts_with('/'));
+    Space::mount_below(key)
+        || t.tmpfs.iter().any(|p| below(p))
+        || VOLUMES
+            .get()
+            .is_some_and(|vs| vs.iter().any(|v| below(&v.guest)))
 }
 
 /// Direct entries of a RAM directory.
@@ -1560,6 +1573,11 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
     if is_proc(guest) {
         return open_proc(guest, flags);
     }
+    if flags & O_TMPFILE == O_TMPFILE
+        && let Some(r) = open_unnamed(guest, flags, mode)
+    {
+        return r;
+    }
     if flags & O_PATH != 0
         && let Some(r) = open_path_only(guest, flags)
     {
@@ -1635,11 +1653,17 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
             // A directory does not open as a file on Windows: is_dir is only queried after the failure,
             // to avoid paying an extra stat on every regular-file open.
             Err(e) if e.kind() != io::ErrorKind::NotFound && crate::hostfs::is_dir(&path) => {
+                if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                    return -EEXIST;
+                }
                 if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
                     return -EISDIR;
                 }
                 let name = name_guest(guest);
-                let anchor = follow::Anchor::of(t, &name);
+                let anchor = match follow::Anchor::found(t, &name) {
+                    Ok(anchor) => anchor,
+                    Err(e) => return e,
+                };
                 match list_dir(t, guest, &path) {
                     Ok(entries) => install(
                         &mut t.fds,
@@ -1677,6 +1701,47 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
         }),
         _ => r,
     }
+}
+
+/// O_TMPFILE: a file no name leads to, gone with its last descriptor unless `linkat` names it.
+/// None on disk, where nothing is like it: the directory is then refused as one, as by a
+/// filesystem that lacks it.
+fn open_unnamed(guest: &str, flags: u64, mode: u32) -> Option<i64> {
+    let acc = flags & O_ACCMODE;
+    if acc == 0 || flags & O_CREAT != 0 {
+        return Some(-EINVAL);
+    }
+    with(|t| ram_key(t, guest)).filter(|key| !crate::nfs::client::is_remote(key))?;
+    let inside = |key: &str, name: &str| format!("{}/{name}", key.trim_end_matches('/'));
+    let made = ops::stat_guest(guest).and_then(|s| match s.mode & S_IFMT {
+        S_IFDIR => crate::cred::folder(&inside(guest, "#")),
+        // Only seen now: it is followed on the second attempt.
+        S_IFLNK => Err(-ELOOP),
+        _ => Err(-ENOTDIR),
+    });
+    let opened = made.and_then(|()| {
+        with(|t| {
+            let key = ram_key(t, guest).ok_or(-ENOENT)?;
+            let _step = ops::step(t, &key)?;
+            t.ram.look(&key).ok_or(-ENOENT)?;
+            let node = t
+                .ram
+                .node(&inside(&key, "#"), S_IFREG | mode & 0o7777 & !t.umask)?;
+            node.meta.change(|a| a.nlink = 0);
+            node.define_unnamed(flags & O_EXCL == 0);
+            let entry = Fd::Ram {
+                mark: locks::Mark::ram(node.meta.ino),
+                pos: node.cursor()?,
+                readable: acc != O_WRONLY,
+                writable: true,
+                append: flags & O_APPEND != 0,
+                name: inside(&key, &format!("#{}", node.meta.ino)),
+                node,
+            };
+            Ok(install(&mut t.fds, entry))
+        })
+    });
+    Some(opened.unwrap_or_else(|e| e))
 }
 
 /// O_PATH: needs no permission on the file itself, only the search of its folders. None for a
@@ -1732,6 +1797,38 @@ static CREATING: AtomicBool = AtomicBool::new(false);
 
 /// Opens a disk file; what gets created receives the requested mode.
 fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
+    // Between a creation that finds the name taken and the open that then finds nothing, another
+    // process removed the file: it is to be created again.
+    let (mut tries, mut there) = (0, None);
+    loop {
+        let mut taken = false;
+        match open_disk_once(path, flags, perm, &mut taken) {
+            Err(e) if taken && e.kind() == io::ErrorKind::NotFound && tries < 100 => tries += 1,
+            // Windows refuses everything of a file from its removal to the end of the call that
+            // removes it. What is there afterwards may be another file: the refusal is its own
+            // only if it was there before too.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tries < 100 => {
+                match disk::stat(path) {
+                    Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                    Ok(s) if s.is_dir() || there == Some(s.ino) => return Err(e),
+                    Ok(s) => {
+                        there = Some(s.ino);
+                        tries += 1;
+                    }
+                    Err(_) => {
+                        tries += 2;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+            r => return r,
+        }
+    }
+}
+
+fn open_disk_once(path: &Path, flags: u64, perm: u32, taken: &mut bool) -> io::Result<File> {
     // A file that is already there takes one open; creating first would make it two. A failed open
     // costs as much as one, so a name that is not there goes straight to the creation.
     if flags & O_CREAT != 0 {
@@ -1746,7 +1843,20 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
             }
         }
         let creation = permissions::Creation::start();
-        let made = disk::create_new(path);
+        let acc = flags & O_ACCMODE;
+        let what = match acc {
+            0 => disk::Use::Read,
+            acc => disk::Use::Write {
+                read: acc != O_WRONLY,
+                append: flags & O_APPEND != 0,
+            },
+        };
+        let through = if acc != 0 && flags & O_DSYNC != 0 {
+            FILE_FLAG_WRITE_THROUGH
+        } else {
+            0
+        };
+        let made = disk::create_new_to(path, &what, through);
         CREATING.store(made.is_ok(), Ordering::Relaxed);
         if made.is_ok() {
             creation.named();
@@ -1764,12 +1874,12 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
                         crate::cred::fsgid(),
                     )
                 };
-                if flags & O_ACCMODE == O_WRONLY && flags & (O_APPEND | O_DSYNC) == 0 {
-                    return Ok(f);
-                }
+                return Ok(f);
             }
             // Someone else created it in between.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && flags & O_EXCL == 0 => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && flags & O_EXCL == 0 => {
+                *taken = true;
+            }
             Err(e) => return Err(e),
         }
     }
@@ -1823,6 +1933,7 @@ fn open_fifo(
 }
 
 /// Creates the file of a RAM path that had none; EEXIST if another process was first.
+/// On a server the look and the creation are not one step.
 fn create_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> Result<Arc<RamNode>, i64> {
     ops::require_parent(t, key)?;
     if flags & O_CREAT == 0 {
@@ -1850,6 +1961,10 @@ fn open_ram(
 ) -> i64 {
     let acc = flags & O_ACCMODE;
     let writing = acc != 0;
+    let step = match ops::step(t, key) {
+        Ok(step) => step,
+        Err(e) => return e,
+    };
     let (mut found, mut made) = (t.ram.get(key), None);
     while found.is_none() && made.is_none() {
         match create_ram(t, key, flags, perm) {
@@ -1888,6 +2003,8 @@ fn open_ram(
         }
         None => made.expect("one of the two"),
     };
+    // From here on it is the file, whatever becomes of the name.
+    drop(step);
     if flags & O_DIRECTORY != 0 {
         return -ENOTDIR;
     }
@@ -3237,6 +3354,9 @@ pub fn fd_guest_name(n: u64) -> Option<String> {
                 Some("/dev/pts/0".into())
             }
             Some(Some(Fd::Dir { name, anchor, .. })) if anchor.gone() => {
+                Some(format!("{} (deleted)", t.root_outside(name)))
+            }
+            Some(Some(Fd::Ram { name, node, .. })) if node.meta.attr().nlink == 0 => {
                 Some(format!("{} (deleted)", t.root_outside(name)))
             }
             Some(Some(e)) => Some(t.root_outside(&name_of(e))),

@@ -24,7 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
+    FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+    ReOpenFile,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
@@ -104,6 +105,8 @@ unsafe extern "system" {
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = 0xC000_0034_u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND: NTSTATUS = 0xC000_003A_u32 as i32;
+/// The file is being removed: on Linux its name is gone by now.
+const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056_u32 as i32;
 
 fn handle(f: &File) -> HANDLE {
     f.as_raw_handle() as HANDLE
@@ -232,6 +235,7 @@ fn stat_by_name(path: &Path) -> Option<io::Result<Stat>> {
         STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => {
             Some(Err(nt(status).expect_err("a failure status")))
         }
+        STATUS_DELETE_PENDING => Some(Err(io::ErrorKind::NotFound.into())),
         0.. if s.attributes & ATTR_REPARSE == 0 => Some(Ok(to_stat(&s, || 0).0)),
         _ => None,
     }
@@ -327,10 +331,39 @@ pub fn stat(path: &Path) -> io::Result<Stat> {
 
 /// Creates a new file (fails if it already exists) whose attributes can also be read.
 pub fn create_new(path: &Path) -> io::Result<File> {
+    create_new_for(path, GENERIC_WRITE, 0)
+}
+
+/// What a descriptor may do with a new file.
+pub enum Use {
+    Read,
+    Write { read: bool, append: bool },
+}
+
+/// The same, with the handle a descriptor keeps. It is never opened again by the name, which
+/// another process may have taken away by then, or given to a file of its own.
+pub fn create_new_to(path: &Path, what: &Use, custom_flags: u32) -> io::Result<File> {
+    let access = match what {
+        Use::Read => GENERIC_READ,
+        Use::Write { read, append } => {
+            let write = if *append {
+                // As the standard library does it: without the right to write anywhere else.
+                FILE_GENERIC_WRITE & !FILE_WRITE_DATA
+            } else {
+                GENERIC_WRITE
+            };
+            write | if *read { GENERIC_READ } else { 0 }
+        }
+    };
+    create_new_for(path, access, custom_flags)
+}
+
+fn create_new_for(path: &Path, access: u32, custom_flags: u32) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
-        .access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES | FILE_READ_EA)
+        .access_mode(access | FILE_READ_ATTRIBUTES | FILE_READ_EA)
+        .custom_flags(custom_flags)
         .open(path)
 }
 

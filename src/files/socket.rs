@@ -844,8 +844,10 @@ fn key(name: &[u8], create: bool) -> Result<u64, i64> {
         return Err(-ENOENT);
     }
     if create {
-        ops::mknod(AT_FDCWD, path, S_IFSOCK | 0o777)
+        // Of the node made here: another process may have replaced it by now.
+        let (guest, ino) = ops::make_node(AT_FDCWD, path, S_IFSOCK | 0o777)
             .map_err(|e| if e == -EEXIST { -EADDRINUSE } else { e })?;
+        return Ok(path_key(super::identity(&guest, ino)));
     }
     let s = ops::stat_at(AT_FDCWD, path, true)?;
     if s.mode & super::S_IFMT != S_IFSOCK {

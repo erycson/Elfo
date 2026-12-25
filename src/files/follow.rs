@@ -12,6 +12,7 @@ use super::{Fd, Table, disk, is_proc, name_guest, ram_key, resolve, volume_of};
 use crate::hostfs::Open as OpenOptions;
 use crate::ram::RamNode;
 use crate::ram::common;
+use crate::sys::errno::ENOENT;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,7 +36,7 @@ pub struct Anchor {
 }
 
 /// The renames and removals of the guests, of every container: they may share volumes.
-fn moves() -> u64 {
+pub(super) fn moves() -> u64 {
     // SAFETY: a field of the bus, only touched atomically.
     unsafe { (*common::bus()).moves.load(Ordering::Acquire) }
 }
@@ -44,6 +45,19 @@ fn moves() -> u64 {
 pub fn moved() {
     // SAFETY: as above.
     unsafe { (*common::bus()).moves.fetch_add(1, Ordering::Release) };
+}
+
+/// The renames of directories on disk, of every container.
+pub(super) fn folders() -> u64 {
+    // SAFETY: as above.
+    unsafe { (*common::bus()).folders.load(Ordering::Acquire) }
+}
+
+/// Counts one of those, after it was done. Whoever sees it here also sees it in [`moves`].
+pub(super) fn folder_moved() {
+    moved();
+    // SAFETY: as above.
+    unsafe { (*common::bus()).folders.fetch_add(1, Ordering::Release) };
 }
 
 /// The inode of what `name` holds now.
@@ -76,6 +90,17 @@ impl Anchor {
         }
     }
 
+    /// The same, for a name just found: ENOENT if a rename took it away since. A descriptor with
+    /// no identity would stay with the name.
+    pub(super) fn found(t: &Table, name: &str) -> Result<Anchor, i64> {
+        let anchor = Anchor::of(t, name);
+        let made_up = is_proc(name) || name == "/dev" || name.starts_with("/dev/");
+        if anchor.ino == 0 && !made_up {
+            return Err(-ENOENT);
+        }
+        Ok(anchor)
+    }
+
     /// The identity of a process's current directory, known to another by its number.
     pub(super) fn published(ino: u64) -> Anchor {
         Anchor {
@@ -89,6 +114,11 @@ impl Anchor {
 
     pub(super) fn ino(&self) -> u64 {
         self.ino
+    }
+
+    /// The count of renames and removals when the name was last looked at.
+    pub(super) fn seen(&self) -> u64 {
+        self.seen
     }
 
     /// Whether nothing was renamed or removed since `name` was looked at.
@@ -112,10 +142,15 @@ impl Anchor {
         if self.fresh() || self.gone {
             return;
         }
+        // In memory it is one step: a rename in between would hide the object from the search. One
+        // that comes while the disk is looked at makes the next use look again.
+        let _step = ram_key(t, name)
+            .filter(|key| !crate::nfs::client::is_remote(key))
+            .map(|_| common::lock());
         let seen = moves();
         if identity_of(t, name).is_none_or(|(ino, _)| ino != self.ino) {
             let found = if ram_key(t, name).is_some() {
-                find_ram(t, self.ino)
+                t.ram.find(self.ino)
             } else {
                 find_disk(t, name, self.ino)
             };
@@ -133,13 +168,6 @@ impl Anchor {
         anchor.follow(t, &mut name);
         name
     }
-}
-
-fn find_ram(t: &Table, ino: u64) -> Option<String> {
-    t.ram
-        .paths("/")
-        .into_iter()
-        .find(|p| t.ram.local_get(p).is_some_and(|e| e.no().meta.ino == ino))
 }
 
 /// The file `ino` of the disk that holds `name`: in its volume, or in the root. One that was

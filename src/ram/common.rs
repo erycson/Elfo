@@ -89,7 +89,13 @@ pub struct Bus {
     pub moves: AtomicU64,
     /// The last number given to a file in memory, or to a piece of one.
     pub numbers: AtomicU64,
+    /// Renames of directories on disk only.
+    pub folders: AtomicU64,
+    /// Who has each [`turn`] (see [`me`]; 0 is free).
+    turns: [AtomicU64; TURNS],
 }
+
+const TURNS: usize = 64;
 
 /// The address a `tmpfs` volume has while some container uses it.
 #[repr(C)]
@@ -505,6 +511,47 @@ fn gone(owner: u64) -> bool {
         CloseHandle(h);
         dead
     }
+}
+
+/// A turn at one of the things that processes of any container do on disk one after the other.
+pub struct Turn(&'static AtomicU64);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // A forked child also has its parent's, which is not its own.
+        let _ = self
+            .0
+            .compare_exchange(me(), 0, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+/// Waits for the turn that `what` falls on: two things may share one. Not reentrant, and never
+/// taken with a lock of the common memory held: whoever has it goes to the disk. 0 has a turn of
+/// its own, taken after any other.
+pub fn turn(what: u64) -> Turn {
+    let i = match what {
+        0 => 0,
+        what => 1 + what as usize % (TURNS - 1),
+    };
+    // SAFETY: a field of the bus, only touched atomically.
+    let word = unsafe { &(*bus()).turns[i] };
+    let me = me();
+    let mut tries = 0u32;
+    while let Err(now) = word.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
+        tries += 1;
+        match tries {
+            ..SPINS => std::hint::spin_loop(),
+            SPINS..1000 => std::thread::yield_now(),
+            _ => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                // Its process was killed in the middle.
+                if now != 0 && gone(now) {
+                    let _ = word.compare_exchange(now, 0, Ordering::Relaxed, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    Turn(word)
 }
 
 fn wait_for_lock(h: &Heap, me: u64) {
@@ -1049,6 +1096,26 @@ impl Vector {
         // SAFETY: `i < len`.
         unsafe { std::ptr::copy(p.add(i + 1), p.add(i), self.len() - i - 1) };
         self.len -= 1;
+    }
+
+    /// Takes the elements of `range` out.
+    pub fn cut<T: Copy>(&mut self, range: std::ops::Range<usize>) {
+        // SAFETY: the vector is of `T`, as the caller fills it.
+        unsafe { self.slice::<T>() }.copy_within(range.end.., range.start);
+        self.len -= range.len() as u64;
+    }
+
+    /// Puts `more` at position `i`, all together.
+    pub fn splice<T: Copy>(&mut self, i: usize, more: &[T]) -> Option<()> {
+        self.room::<T>(more.len())?;
+        // SAFETY: there is capacity for `more`; `i <= len`.
+        unsafe {
+            let p = (self.ptr as *mut T).add(i);
+            std::ptr::copy(p, p.add(more.len()), self.len() - i);
+            std::ptr::copy_nonoverlapping(more.as_ptr(), p, more.len());
+        }
+        self.len += more.len() as u64;
+        Some(())
     }
 
     /// Puts the last element in the place of element `i`.

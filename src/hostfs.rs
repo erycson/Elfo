@@ -30,7 +30,8 @@ use windows_sys::Win32::Foundation::{
     HANDLE_FLAG_INHERIT, SetHandleInformation, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateSymbolicLinkW, GetFinalPathNameByHandleW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    CreateSymbolicLinkW, GetFinalPathNameByHandleW, MoveFileExW,
+    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
@@ -51,6 +52,7 @@ const OP_REMOVE_FILE: u8 = 5;
 const OP_REMOVE_DIR: u8 = 6;
 const OP_RENAME: u8 = 7;
 const OP_LINK: u8 = 8;
+const OP_RENAME_NEW: u8 = 28;
 const OP_SYMBOLIC: u8 = 9;
 const OP_LE_DIR: u8 = 10;
 const OP_CANONICAL: u8 = 11;
@@ -799,6 +801,30 @@ pub fn rename(a: &Path, b: &Path) -> io::Result<()> {
     direct(reach(a) && reach(b), || std::fs::rename(a, b)).unwrap_or_else(|| two(OP_RENAME, a, b))
 }
 
+/// Like [`rename`], only if nothing has the new name, in one step.
+pub fn rename_new(a: &Path, b: &Path) -> io::Result<()> {
+    direct(reach(a) && reach(b), || move_new(a, b)).unwrap_or_else(|| two(OP_RENAME_NEW, a, b))
+}
+
+fn move_new(a: &Path, b: &Path) -> io::Result<()> {
+    // `std` does this by itself; past MAX_PATH only a whole path with this prefix works.
+    let w = |p: &Path| -> io::Result<Vec<u16>> {
+        let mut p = std::path::absolute(p)?.into_os_string();
+        if p.len() >= 240 && !p.to_string_lossy().starts_with(r"\\") {
+            let mut long = OsString::from(r"\\?\");
+            long.push(p);
+            p = long;
+        }
+        Ok(p.encode_wide().chain(Some(0)).collect())
+    };
+    let (a, b) = (w(a)?, w(b)?);
+    // SAFETY: both strings are zero-terminated UTF-16.
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn hard_link<A: AsRef<Path>, B: AsRef<Path>>(a: A, b: B) -> io::Result<()> {
     let (a, b) = (a.as_ref(), b.as_ref());
     direct(reach(a) && reach(b), || std::fs::hard_link(a, b)).unwrap_or_else(|| two(OP_LINK, a, b))
@@ -1501,16 +1527,16 @@ impl Broker {
                 self.guard(&p, false)?;
                 std::fs::remove_dir(&p)?;
             }
-            OP_RENAME | OP_LINK => {
+            OP_RENAME | OP_RENAME_NEW | OP_LINK => {
                 let (a, b) = (l.path(), l.path());
                 self.check_real(&a)?;
                 self.check_real(&b)?;
                 self.guard(&a, false)?;
                 self.guard(&b, false)?;
-                if op == OP_LINK {
-                    std::fs::hard_link(&a, &b)?;
-                } else {
-                    std::fs::rename(&a, &b)?;
+                match op {
+                    OP_LINK => std::fs::hard_link(&a, &b)?,
+                    OP_RENAME_NEW => move_new(&a, &b)?,
+                    _ => std::fs::rename(&a, &b)?,
                 }
             }
             OP_SYMBOLIC => {

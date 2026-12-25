@@ -5,18 +5,19 @@ use super::follow;
 use super::inotify;
 use super::meta::{Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Time};
 use super::{
-    Fd, RamEntry, Table, disk, io_errno, is_proc, ram_is_dir, ram_key, resolve, volume_of,
-    volume_ro, with,
+    Fd, RamEntry, Table, disk, io_errno, is_proc, ram_key, resolve, volume_of, volume_ro, with,
 };
 use crate::files::permissions;
 use crate::nfs::client as nfs;
 use crate::procfs;
 use crate::ram::RamNode;
 use crate::ram::Space;
+use crate::ram::common;
 use crate::sys::errno::{
     EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, EOPNOTSUPP,
-    EPERM, EROFS, EXDEV,
+    EPERM, EROFS, ESTALE, EXDEV,
 };
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 pub const AT_FDCWD: u64 = (-100i64) as u64;
@@ -177,6 +178,135 @@ fn base_of(t: &Table, dirfd: u64, path: &str) -> Result<String, i64> {
     }
 }
 
+/// A directory that a relative path started at: the name it had, its inode and the count of renames
+/// then (on disk, of directories).
+struct Base {
+    name: String,
+    ino: u64,
+    seen: u64,
+    on_disk: bool,
+    /// It was found to have another name by now.
+    stale: bool,
+}
+
+thread_local! {
+    /// Those of the calls under way in this thread, and how many [`again_if_moved`] there are.
+    static BASES: RefCell<(u32, Vec<Base>)> = const { RefCell::new((0, Vec::new())) };
+}
+
+/// Runs a call on relative paths, and once more if the directory one started at was renamed before
+/// the call got to it: Linux goes from the directory, whatever its name.
+fn again_if_moved<T>(mut f: impl FnMut() -> Result<T, i64>) -> Result<T, i64> {
+    let mut tries = 0;
+    loop {
+        let begin = BASES.with_borrow_mut(|b| {
+            b.0 += 1;
+            b.1.len()
+        });
+        let r = f();
+        let bases = BASES.with_borrow_mut(|b| {
+            b.0 -= 1;
+            b.1.split_off(begin)
+        });
+        if r.is_ok() || tries == MOST_TRIES {
+            return r;
+        }
+        tries += 1;
+        if bases.iter().any(|base| base.stale) {
+            // Whoever changed the name counted it; this only makes sure of a new look.
+            follow::moved();
+        } else if !bases
+            .iter()
+            .any(|b| b.on_disk && folder_renamed_since(b.seen))
+        {
+            return r;
+        }
+    }
+}
+
+/// For a disk where directories never stop being renamed.
+const MOST_TRIES: u32 = 1000;
+
+/// Whether a directory of the disk was renamed since the count was `seen`. There that is all there
+/// is to tell why a name was not found: a directory does not stay while something in it is looked
+/// up, and may have its name back by now.
+fn folder_renamed_since(seen: u64) -> bool {
+    // Who renames a directory counts it before giving up the turn.
+    drop(common::turn(DIRECTORIES));
+    follow::folders() != seen
+}
+
+/// The turn of who renames a directory on disk.
+const DIRECTORIES: u64 = 0;
+
+/// The turn of who removes or renames the disk file `path`: Windows does both to an open file,
+/// and lets several processes that opened it by the name take that one name away.
+fn name_turn(path: &std::path::Path) -> common::Turn {
+    use std::hash::{Hash, Hasher};
+    // The same in every process: `new` has fixed keys.
+    let mut h = std::hash::DefaultHasher::new();
+    path.as_os_str().hash(&mut h);
+    common::turn(h.finish() | 1)
+}
+
+/// Makes what follows, on the name `key` in memory, one step for every process, until what is
+/// returned is dropped: a look at a name and the change that depends on it. ESTALE, and then
+/// [`again_if_moved`], if a directory that led to the name has another one by now.
+///
+/// None for a name on an NFS server, which has steps of its own and may take long to answer.
+pub(super) fn step(t: &Table, key: &str) -> Result<Option<common::Lock>, i64> {
+    if nfs::is_remote(key) {
+        return Ok(None);
+    }
+    let lock = common::lock();
+    BASES.with_borrow_mut(|b| {
+        for base in b.1.iter_mut().filter(|base| !base.on_disk) {
+            if base.seen != follow::moves()
+                && t.ram
+                    .look(&base.name)
+                    .is_none_or(|(ino, _)| ino != base.ino)
+            {
+                base.stale = true;
+                return Err(-ESTALE);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(Some(lock))
+}
+
+/// Remembers where a relative path started, for [`step`] and [`again_if_moved`]. `folders`: the
+/// count from before the name was brought up to date.
+fn starts_at(t: &Table, dirfd: u64, name: &str, folders: u64) {
+    let anchor = if dirfd as u32 == AT_FDCWD as u32 {
+        &t.cwd_anchor
+    } else {
+        match t.fds.get(dirfd as usize) {
+            Some(Some(Fd::Dir { anchor, .. })) => anchor,
+            _ => return,
+        }
+    };
+    let key = ram_key(t, name);
+    if anchor.ino() == 0 || key.as_ref().is_some_and(|key| nfs::is_remote(key)) {
+        return;
+    }
+    BASES.with_borrow_mut(|b| {
+        if b.0 > 0 {
+            b.1.push(Base {
+                name: name.to_string(),
+                ino: anchor.ino(),
+                seen: if key.is_none() {
+                    folders
+                } else {
+                    anchor.seen()
+                },
+                on_disk: key.is_none(),
+                stale: false,
+            });
+        }
+    });
+}
+
 /// Resolves (dirfd, path) to an absolute path. `follow`: follow the link of the last component.
 pub fn absolute(dirfd: u64, path: &str, follow: bool) -> Result<String, i64> {
     resolved(dirfd, path, follow, false)
@@ -186,6 +316,7 @@ fn resolved(dirfd: u64, path: &str, follow: bool, everything: bool) -> Result<St
     let mut directories = Vec::new();
     let mut followed = Vec::new();
     let name = with(|t| {
+        let folders = follow::folders();
         if !path.starts_with('/') {
             if dirfd as u32 == AT_FDCWD as u32 {
                 follow::settle_cwd(t);
@@ -194,6 +325,9 @@ fn resolved(dirfd: u64, path: &str, follow: bool, everything: bool) -> Result<St
             }
         }
         let base = base_of(t, dirfd, path)?;
+        if !path.starts_with('/') {
+            starts_at(t, dirfd, &base, folders);
+        }
         walk(
             t,
             &base,
@@ -313,6 +447,15 @@ fn with_new_path<T>(
     follow: bool,
     mut f: impl FnMut(&str) -> Result<T, i64>,
 ) -> Result<T, i64> {
+    again_if_moved(|| with_new_path_once(dirfd, path, follow, &mut f))
+}
+
+fn with_new_path_once<T>(
+    dirfd: u64,
+    path: &str,
+    follow: bool,
+    f: &mut impl FnMut(&str) -> Result<T, i64>,
+) -> Result<T, i64> {
     let first = absolute(dirfd, path, follow)?;
     match f(&first) {
         // A program that asks for names that are not there (most do, all the time) must not pay
@@ -373,6 +516,7 @@ fn stat_at_point(guest: &str) -> Result<Stat, i64> {
     }
     let r = with(|t| {
         if let Some(key) = ram_key(t, guest) {
+            let _step = step(t, &key)?;
             let found = match t.ram.get(&key) {
                 Some(RamEntry::File(n)) => Ok(n.meta.stat(n.size())),
                 Some(RamEntry::Dir(m)) => Ok(m.meta.stat(4096)),
@@ -419,13 +563,22 @@ pub(super) fn require_parent(t: &Table, key: &str) -> Result<(), i64> {
         Some(0) | None => "/",
         Some(i) => &key[..i],
     };
-    if ram_is_dir(t, parent) || t.tmpfs.iter().any(|p| p == key) {
-        Ok(())
-    } else if t.ram.contains_key(parent) {
-        Err(-ENOTDIR)
-    } else {
-        Err(-ENOENT)
+    match t.ram.look(parent) {
+        Some((_, mode)) if mode & S_IFMT == S_IFDIR => Ok(()),
+        _ if t.tmpfs.iter().any(|p| p == key) => Ok(()),
+        Some(_) => Err(-ENOTDIR),
+        None => Err(-ENOENT),
     }
+}
+
+/// The [`step`] that gives the name `key`: nothing has it, and its directory exists.
+fn free_name(t: &Table, key: &str) -> Result<Option<common::Lock>, i64> {
+    let step = step(t, key)?;
+    if t.ram.look(key).is_some() {
+        return Err(-EEXIST);
+    }
+    require_parent(t, key)?;
+    Ok(step)
 }
 
 /// Like `with_path`, and on success notifies inotify with the path the operation applied to.
@@ -472,10 +625,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
             with(|t| {
                 let mode = mode & 0o7777 & !t.umask;
                 if let Some(key) = ram_key(t, g) {
-                    if t.ram.contains_key(&key) {
-                        return Err(-EEXIST);
-                    }
-                    require_parent(t, &key)?;
+                    let _step = free_name(t, &key)?;
                     if nfs::is_remote(&key) {
                         return nfs::create(&key, S_IFDIR | mode, "");
                     }
@@ -500,11 +650,10 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
 }
 
 fn has_children(t: &Table, key: &str) -> bool {
-    let prefix = format!("{key}/");
     if nfs::is_remote(key) {
-        return !t.ram.children(&prefix).is_empty();
+        return !t.ram.children(&format!("{key}/")).is_empty();
     }
-    !t.ram.paths(&prefix).is_empty()
+    t.ram.occupied(key)
 }
 
 /// unlink (`dir` false) and rmdir (`dir` true).
@@ -544,6 +693,7 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                     if t.tmpfs.contains(&key) || Space::is_mount(&key) {
                         return Err(if dir { -EBUSY } else { -EISDIR });
                     }
+                    let step = step(t, &key)?;
                     return match t.ram.get(&key) {
                         None => Err(-ENOENT),
                         Some(RamEntry::Dir(_)) if !dir => Err(-EISDIR),
@@ -561,6 +711,8 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                                 Some(RamEntry::File(n) | RamEntry::Link(n, _)) => {
                                     n.meta.change(|a| a.nlink = a.nlink.saturating_sub(1));
                                 }
+                                // Counted before another process can look.
+                                Some(RamEntry::Dir(_)) if step.is_some() => follow::moved(),
                                 Some(RamEntry::Dir(_)) => {}
                                 // Another process removed it in between.
                                 None if nfs::is_remote(&key) => {}
@@ -574,12 +726,13 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                     return Ok(());
                 }
                 let p = resolve(&t.root, g)?;
+                if dir {
+                    super::overlay::before_dir(&p)?;
+                }
+                let _turn = name_turn(&p);
                 // Removing a file is one call when it works; what it is only matters to tell why not.
                 if !dir && crate::hostfs::remove_file(&p).is_ok() {
                     return Ok(());
-                }
-                if dir {
-                    super::overlay::before_dir(&p)?;
                 }
                 let s = disk::stat(&p).map_err(|e| io_errno(&e))?;
                 if s.is_dir() != dir {
@@ -603,13 +756,21 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
     )
 }
 
-pub fn rename(
-    from_fd: u64,
-    from: &str,
-    to_fd: u64,
-    to: &str,
-    without_replace: bool,
-) -> Result<(), i64> {
+/// What a rename does with who has the new name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    Replace,
+    /// `RENAME_NOREPLACE`: EEXIST.
+    Refuse,
+    /// `RENAME_EXCHANGE`: it gets the old one.
+    Exchange,
+}
+
+pub fn rename(from_fd: u64, from: &str, to_fd: u64, to: &str, taken: Taken) -> Result<(), i64> {
+    again_if_moved(|| rename_once(from_fd, from, to_fd, to, taken))
+}
+
+fn rename_once(from_fd: u64, from: &str, to_fd: u64, to: &str, taken: Taken) -> Result<(), i64> {
     let origin = absolute_with_links(from_fd, from, false)?;
     let destination = absolute_with_links(to_fd, to, false)?;
     if through_a_file(&origin) || through_a_file(&destination) {
@@ -620,28 +781,39 @@ pub fn rename(
     }
     // A "/" at the end of either name is only for a directory.
     slash_names_directory(from, &origin)?;
-    slash_names_directory(to, &origin)?;
+    let swap = taken == Taken::Exchange;
+    slash_names_directory(to, if swap { &destination } else { &origin })?;
     not_virtual(&origin)?;
     not_virtual(&destination)?;
     crate::cred::delete(&origin)?;
-    crate::cred::folder(&destination)?;
+    if swap {
+        crate::cred::delete(&destination)?;
+    } else {
+        crate::cred::folder(&destination)?;
+    }
     if destination.starts_with(&format!("{origin}/")) {
         return Err(-EINVAL);
     }
     if super::is_volume_target(&origin) || super::is_volume_target(&destination) {
         return Err(-EBUSY);
     }
-    let dir = inotify::active() && stat_guest(&origin).is_ok_and(|s| s.is_dir());
+    let is_dir = |g: &str| inotify::active() && stat_guest(g).is_ok_and(|s| s.is_dir());
+    let (dir, other_dir) = (is_dir(&origin), swap && is_dir(&destination));
     let r = with(|t| match (ram_key(t, &origin), ram_key(t, &destination)) {
-        (Some(a), Some(b)) => rename_ram(t, &a, &b, without_replace),
+        (Some(a), Some(b)) => rename_ram(t, &a, &b, taken),
+        // Windows has no such step, and Linux allows a filesystem to say so.
+        (None, None) if swap => Err(-EINVAL),
         (None, None) => {
+            let without_replace = taken == Taken::Refuse;
             if let Some(r) = super::overlay::rename(&origin, &destination, without_replace) {
                 return r;
             }
             let a = resolve(&t.root, &origin)?;
             let b = resolve(&t.root, &destination)?;
             super::overlay::before_dir(&a)?;
+            let _turn = name_turn(&a);
             let sa = disk::stat(&a).map_err(|e| io_errno(&e))?;
+            let _directories = sa.is_dir().then(|| common::turn(DIRECTORIES));
             if let Ok(sb) = disk::stat(&b) {
                 if without_replace {
                     return Err(-EEXIST);
@@ -652,82 +824,140 @@ pub fn rename(
                 match (sa.is_dir(), sb.is_dir()) {
                     (false, true) => return Err(-EISDIR),
                     (true, false) => return Err(-ENOTDIR),
-                    // Windows does not replace a directory; Linux replaces an empty one.
-                    (true, true) => crate::hostfs::remove_dir(&b).map_err(|e| io_errno(&e))?,
+                    // Linux replaces an empty directory; not all of Windows' filesystems do.
+                    (true, true) => {
+                        if crate::hostfs::rename(&a, &b).is_ok() {
+                            follow::folder_moved();
+                            return Ok(());
+                        }
+                        crate::hostfs::remove_dir(&b).map_err(|e| io_errno(&e))?;
+                    }
                     (false, false) => {}
                 }
             }
-            crate::hostfs::rename(&a, &b).map_err(|e| io_errno(&e))
+            let mut tries = 0;
+            loop {
+                let r = if without_replace {
+                    crate::hostfs::rename_new(&a, &b)
+                } else {
+                    crate::hostfs::rename(&a, &b)
+                };
+                match r {
+                    // Windows does not rename a directory while something in it is open. Who is
+                    // only creating or looking at a file there is soon done.
+                    Err(e)
+                        if sa.is_dir()
+                            && e.kind() == std::io::ErrorKind::PermissionDenied
+                            && tries < 50 =>
+                    {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    r => break r,
+                }
+            }
+            .map_err(|e| io_errno(&e))?;
+            if sa.is_dir() {
+                follow::folder_moved();
+            } else {
+                follow::moved();
+            }
+            Ok(())
         }
         _ => Err(-EXDEV),
     });
     if r.is_ok() && origin != destination {
-        follow::moved();
-        inotify::renamed(&origin, &destination, dir);
+        if swap {
+            inotify::exchanged(&origin, &destination, dir, other_dir);
+        } else {
+            inotify::renamed(&origin, &destination, dir);
+        }
     }
     r
 }
 
-fn rename_ram(t: &mut Table, a: &str, b: &str, without_replace: bool) -> Result<(), i64> {
+fn rename_ram(t: &mut Table, a: &str, b: &str, taken: Taken) -> Result<(), i64> {
     if t.tmpfs.iter().any(|p| p == a || p == b) || Space::is_mount(a) || Space::is_mount(b) {
         return Err(-EBUSY);
     }
-    if !Space::same_mount(a, b) {
+    let remote = nfs::is_remote(a);
+    if !Space::same_mount(a, b) || remote != nfs::is_remote(b) {
         return Err(-EXDEV);
     }
-    let origin_dir = match t.ram.get(a) {
-        None => return Err(-ENOENT),
-        Some(e) => matches!(e, RamEntry::Dir(_)),
-    };
+    if remote && taken == Taken::Exchange {
+        return Err(-EINVAL);
+    }
+    let _step = step(t, a)?;
+    let is_dir = |mode: u32| mode & S_IFMT == S_IFDIR;
+    let (ino, mode) = t.ram.look(a).ok_or(-ENOENT)?;
     require_parent(t, b)?;
-    if let Some(target) = &t.ram.get(b) {
-        if without_replace {
-            return Err(-EEXIST);
+    let target = t.ram.look(b);
+    match (taken, target) {
+        (Taken::Refuse, Some(_)) => return Err(-EEXIST),
+        (Taken::Exchange, None) => return Err(-ENOENT),
+        _ => {}
+    }
+    if a.starts_with(&format!("{b}/")) {
+        return Err(if taken == Taken::Exchange {
+            -EINVAL
+        } else {
+            -ENOTEMPTY
+        });
+    }
+    // Two names of one file or link: nothing to do.
+    if target.is_some_and(|x| x.0 == ino) {
+        return Ok(());
+    }
+    // What is mounted stays at its path: the directories above it cannot leave.
+    if is_dir(mode) && super::mounted_below(t, a) {
+        return Err(-EBUSY);
+    }
+    if taken == Taken::Exchange {
+        if super::mounted_below(t, b) {
+            return Err(-EBUSY);
         }
-        // Two names of one file or link: nothing to do.
-        if let (Some(x), y) = (t.ram.get(a), target)
-            && !matches!(x, RamEntry::Dir(_))
-            && Arc::ptr_eq(x.no(), y.no())
-        {
-            return Ok(());
-        }
-        match (origin_dir, matches!(target, RamEntry::Dir(_))) {
+        t.ram.exchange(a, b)?;
+        follow::moved();
+        return Ok(());
+    }
+    if let Some((_, other)) = target {
+        match (is_dir(mode), is_dir(other)) {
             (false, true) => return Err(-EISDIR),
             (true, false) => return Err(-ENOTDIR),
             (true, true) if has_children(t, b) => return Err(-ENOTEMPTY),
             _ => {}
         }
-        if nfs::is_remote(b) {
-            // The server replaces the target; one that is open is put aside first.
-            if let Some(e) = t.ram.get(b).filter(|e| !matches!(e, RamEntry::Dir(_)))
-                && e.no().meta.attr().nlink <= 1
-                && e.no().held()
-            {
-                nfs::remove(b, false, true)?;
-            }
+        // The server replaces the target; one that is open is put aside first.
+        if remote
+            && let Some(e) = t.ram.get(b).filter(|e| !matches!(e, RamEntry::Dir(_)))
+            && e.no().meta.attr().nlink <= 1
+            && e.no().held()
+        {
+            nfs::remove(b, false, true)?;
         }
     }
-    if nfs::is_remote(a) {
+    if remote {
         nfs::rename(a, b)?;
     }
-    let prefix = format!("{a}/");
-    let children = t.ram.paths(&prefix);
-    for k in children.into_iter().chain([a.to_string()]) {
-        let to = format!("{b}{}", &k[a.len()..]);
-        // Of the names being moved only the last, `a` itself, can find its new one taken.
-        let replaced = match t.ram.rename(&k, to, !without_replace) {
-            Err(e) if e == -ENOENT && (k != a || nfs::is_remote(a)) => None,
-            r => r?,
-        };
-        if let Some(RamEntry::File(n) | RamEntry::Link(n, _)) = replaced {
-            n.meta.change(|x| x.nlink = x.nlink.saturating_sub(1));
-        }
+    let replaced = match t.ram.rename(a, b) {
+        // What the server said meanwhile took the name out already.
+        Err(e) if e == -ENOENT && remote => None,
+        r => r?,
+    };
+    if let Some(RamEntry::File(n) | RamEntry::Link(n, _)) = replaced {
+        n.meta.change(|x| x.nlink = x.nlink.saturating_sub(1));
     }
+    // Counted before another process can look.
+    follow::moved();
     Ok(())
 }
 
 /// Hard link.
 pub fn link(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
+    again_if_moved(|| link_once(from_fd, from, to_fd, to))
+}
+
+fn link_once(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(), i64> {
     let origin = absolute_with_links(from_fd, from, from.ends_with('/'))?;
     // A link of /proc itself is on another filesystem than any destination.
     if is_proc(&origin) && procfs::link(&origin).is_some() {
@@ -751,7 +981,7 @@ pub fn link_followed(from_fd: u64, from: &str, to_fd: u64, to: &str) -> Result<(
         _ => None,
     };
     let origin = link.and_then(|l| with(|t| held(t, l))).unwrap_or(real);
-    link_names(&origin, of_descriptor, to_fd, to)
+    again_if_moved(|| link_names(&origin, of_descriptor.as_ref(), to_fd, to))
 }
 
 /// linkat with AT_EMPTY_PATH: a name for the file of the descriptor itself.
@@ -780,7 +1010,7 @@ pub fn link_descriptor(fd: u64, to_fd: u64, to: &str) -> Result<(), i64> {
         }
         Ok((name, parted(t, fd)))
     })?;
-    link_names(&origin, held, to_fd, to)
+    again_if_moved(|| link_names(&origin, held.as_ref(), to_fd, to))
 }
 
 /// The file of a descriptor whose name is no longer one of it: renamed, removed, or the name
@@ -799,7 +1029,7 @@ fn parted(t: &Table, fd: u64) -> Option<Parted> {
         Fd::Ram { node, name, .. } if node.remote() == 0 => {
             if t.ram.get(name).is_some_and(|e| Arc::ptr_eq(e.no(), node)) {
                 None
-            } else if node.meta.attr().nlink == 0 {
+            } else if node.meta.attr().nlink == 0 && !node.unnamed() {
                 Some(Parted::Gone)
             } else {
                 Some(Parted::Ram(Arc::clone(node)))
@@ -824,7 +1054,7 @@ fn lost_name(root: &std::path::Path, name: &str, f: &std::fs::File) -> bool {
 }
 
 /// Gives `destination` to the file of `origin`, or to the one `parted` from that name.
-fn link_names(origin: &str, parted: Option<Parted>, to_fd: u64, to: &str) -> Result<(), i64> {
+fn link_names(origin: &str, parted: Option<&Parted>, to_fd: u64, to: &str) -> Result<(), i64> {
     let origin = origin.to_string();
     let destination = absolute_with_links(to_fd, to, false)?;
     if through_a_file(&origin) || through_a_file(&destination) {
@@ -848,8 +1078,9 @@ fn link_names(origin: &str, parted: Option<Parted>, to_fd: u64, to: &str) -> Res
             if !Space::same_mount(&a, &b) {
                 return Err(-EXDEV);
             }
+            let _step = step(t, &b)?;
             // A symbolic link gets a second name like any file: it is the link that is named.
-            let entry = match &parted {
+            let entry = match parted {
                 Some(Parted::Ram(n)) => RamEntry::File(Arc::clone(n)),
                 Some(_) => {
                     return Err(if t.ram.contains_key(&b) {
@@ -869,16 +1100,23 @@ fn link_names(origin: &str, parted: Option<Parted>, to_fd: u64, to: &str) -> Res
                 return Err(-EEXIST);
             }
             require_parent(t, &b)?;
+            // The last name may have gone since the descriptor was looked at.
+            if n.meta.attr().nlink == 0 && !n.unnamed() {
+                return Err(-ENOENT);
+            }
             if nfs::is_remote(&a) {
                 nfs::link(&a, &b)?;
             }
             t.ram.add(b, entry)?;
             n.meta.change(|x| x.nlink += 1);
+            if n.unnamed() {
+                n.define_unnamed(false);
+            }
             Ok(())
         }
         (None, None) => {
             let b = resolve(&t.root, &destination)?;
-            let a = match &parted {
+            let a = match parted {
                 Some(Parted::Disk(path)) => path.clone(),
                 Some(_) if disk::stat(&b).is_ok() => return Err(-EEXIST),
                 Some(_) => return Err(-ENOENT),
@@ -912,10 +1150,7 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
             may_name(g)?;
             with(|t| {
                 if let Some(key) = ram_key(t, g) {
-                    if t.ram.contains_key(&key) {
-                        return Err(-EEXIST);
-                    }
-                    require_parent(t, &key)?;
+                    let _step = free_name(t, &key)?;
                     if nfs::is_remote(&key) {
                         return nfs::create(&key, S_IFLNK | 0o777, target);
                     }
@@ -1181,17 +1416,20 @@ fn change_handle(
 }
 
 pub fn chdir(path: &str) -> Result<(), i64> {
-    let destination = with_path(AT_FDCWD, path, true, |g| {
-        if stat_guest(g)?.is_dir() {
-            Ok(g.to_string())
-        } else {
-            Err(-ENOTDIR)
+    with_path(AT_FDCWD, path, true, |g| {
+        if !stat_guest(g)?.is_dir() {
+            return Err(-ENOTDIR);
         }
+        with(|t| {
+            let _step = match ram_key(t, g) {
+                Some(key) => step(t, &key)?,
+                None => None,
+            };
+            t.cwd_anchor = follow::Anchor::found(t, g)?;
+            t.cwd = g.to_string();
+            Ok(())
+        })
     })?;
-    with(|t| {
-        t.cwd_anchor = follow::Anchor::of(t, &destination);
-        t.cwd = destination;
-    });
     procfs::publish();
     Ok(())
 }
@@ -1285,6 +1523,12 @@ fn may_name(g: &str) -> Result<(), i64> {
 
 /// mknod: regular file, FIFO and the socket node; devices give EPERM (only root creates them).
 pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
+    make_node(dirfd, path, mode).map(drop)
+}
+
+/// The same, with the name and the inode of what was made, whatever has the name by now (the
+/// inode is 0 on an NFS server).
+pub fn make_node(dirfd: u64, path: &str, mode: u32) -> Result<(String, u64), i64> {
     // S_IFSOCK is the node created by the bind of an AF_UNIX socket.
     const S_IFSOCK: u32 = 0o140000;
     const S_IFIFO: u32 = 0o010000;
@@ -1298,11 +1542,15 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
         S_IFDIR => return Err(-EPERM),
         _ => return Err(-EINVAL),
     };
+    let (ino, made) = (Cell::new(0), RefCell::new(String::new()));
     with_warning(
         dirfd,
         path,
         false,
-        |g| inotify::event(inotify::IN_CREATE, g, false),
+        |g| {
+            made.replace(g.to_string());
+            inotify::event(inotify::IN_CREATE, g, false);
+        },
         |g| {
             new_name(path, g)?;
             not_virtual(g)?;
@@ -1313,21 +1561,20 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
             with(|t| {
                 let perm = mode & 0o7777 & !t.umask;
                 if let Some(key) = ram_key(t, g) {
-                    if t.ram.contains_key(&key) {
-                        return Err(-EEXIST);
-                    }
-                    require_parent(t, &key)?;
+                    let _step = free_name(t, &key)?;
                     if nfs::is_remote(&key) {
                         return nfs::create(&key, kind | perm, "");
                     }
                     let n = t.ram.node(&key, S_IFREG | 0o644)?;
                     n.meta.change(|a| a.mode = kind | perm);
+                    ino.set(n.meta.ino);
                     return t.ram.add(key, RamEntry::File(n));
                 }
                 let p = resolve(&t.root, g)?;
                 let creation = permissions::Creation::start();
                 let f = super::disk::create_new(&p).map_err(|e| io_errno(&e))?;
                 creation.named();
+                ino.set(super::disk::stat_handle(&f).map_or(0, |s| s.ino));
                 let done = if crate::cred::root() {
                     super::disk::write_mode(&p, &f, kind | perm)
                 } else {
@@ -1342,5 +1589,6 @@ pub fn mknod(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                 done.map_err(|e| io_errno(&e))
             })
         },
-    )
+    )?;
+    Ok((made.into_inner(), ino.get()))
 }
