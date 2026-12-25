@@ -70,6 +70,14 @@ NTFS se niega a renombrar un directorio mientras algo en él está abierto (`STA
 
 Elfo reescribe código máquina en memoria y ejecuta un manejador de excepciones vectorizado, lo que algunos productos de seguridad pueden marcar. Si un producto bloquea o ralentiza el cargador, agrega una exclusión para la carpeta que contiene `elfo.exe`. Es una precaución general; el repositorio no documenta ningún producto específico.
 
+## El primer acceso a los archivos de un volumen es lento
+
+Un programa que recorre muchos archivos de un volumen o de un bind mount tarda milisegundos por archivo la primera vez y una fracción de eso la segunda. Normalmente es un analizador de archivos en tiempo real en el host, que examina cada archivo cuando se abre por primera vez después de escribirse. Los archivos de la imagen no pasan por él uno a uno, porque el contenedor los tiene en memoria.
+
+Para saberlo, lee la misma carpeta dos veces con un programa nativo de Windows: si su primera pasada también es lenta y la segunda rápida, el tiempo es del analizador y no de Elfo. `LOADER_TRACE=calls` muestra lo mismo dentro del contenedor: el tiempo está en las aperturas (llamada 257), y solo en la primera ejecución.
+
+Dejar una carpeta fuera del análisis, o tener los volúmenes en un Dev Drive, es una decisión del administrador de la máquina.
+
 ## Errores de memoria en el invitado
 
 Un invitado que accede a memoria más allá del final de un archivo mapeado o fuera de cualquier mapeo recibe `SIGBUS` o `SIGSEGV`, como en Linux; sin manejador, muere con código de salida 135 o 139. Ejecuta con `LOADER_TRACE` para encontrar el acceso. En un contenedor con límite de memoria, un proceso que muere con 137 fue terminado por el OOM killer.

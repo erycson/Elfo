@@ -70,6 +70,14 @@ O NTFS recusa renomear um diretório enquanto algo nele está aberto (`STATUS_AC
 
 O Elfo reescreve código de máquina na memória e executa um vectored exception handler, o que alguns produtos de segurança podem sinalizar. Se um produto bloquear ou deixar o loader lento, adicione uma exclusão para a pasta do `elfo.exe`. Esta é uma precaução geral; o repositório não documenta um produto específico.
 
+## O primeiro acesso aos arquivos de um volume é lento
+
+Um programa que percorre muitos arquivos de um volume ou de um bind mount leva milissegundos por arquivo na primeira vez e uma fração disso na segunda. Em geral é um verificador de arquivos em tempo real no host, que examina cada arquivo quando ele é aberto pela primeira vez depois de gravado. Os arquivos da imagem não passam por ele um a um, porque o contêiner os tem na memória.
+
+Para saber, leia a mesma pasta duas vezes com um programa nativo do Windows: se a primeira passagem dele também for lenta e a segunda rápida, o tempo é do verificador e não do Elfo. `LOADER_TRACE=calls` mostra o mesmo dentro do contêiner: o tempo está nas aberturas (chamada 257), e só na primeira execução.
+
+Deixar uma pasta fora da verificação, ou manter os volumes em um Dev Drive, é uma decisão do administrador da máquina.
+
 ## Erros de memória no convidado
 
 Um convidado que acessa memória além do fim de um arquivo mapeado ou fora de qualquer mapeamento recebe `SIGBUS` ou `SIGSEGV`, como no Linux; sem handler, morre com código de saída 135 ou 139. Execute com `LOADER_TRACE` para encontrar o acesso. Em um contêiner com limite de memória, um processo que morre com 137 foi morto pelo OOM killer.

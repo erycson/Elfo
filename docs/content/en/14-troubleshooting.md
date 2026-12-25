@@ -70,6 +70,14 @@ NTFS refuses to rename a directory while anything in it is open (`STATUS_ACCESS_
 
 Elfo rewrites machine code in memory and runs a vectored exception handler, which some security products may flag. If a product blocks or slows the loader, add an exclusion for the folder with `elfo.exe`. This is a general precaution; the repository does not document a specific product.
 
+## The first access to the files of a volume is slow
+
+A program that goes through many files of a volume or of a bind mount takes milliseconds per file the first time and a fraction of that the second. Usually it is a real-time file scanner on the host, which looks at each file when it is first opened after it was written. The files of the image do not go through it one by one, because the container has them in memory.
+
+To tell, read the same folder twice with a native Windows program: if its first pass is slow and its second is fast too, the time is the scanner's and not Elfo's. `LOADER_TRACE=calls` shows the same inside the container: the time is in the opens (call 257), and only in the first run.
+
+Whether a folder is left out of the scan, or the volumes are kept on a Dev Drive, is a decision of the machine's administrator.
+
 ## Memory errors in the guest
 
 A guest that touches memory past the end of a mapped file or outside any mapping receives `SIGBUS` or `SIGSEGV`, as on Linux; without a handler it dies with exit code 135 or 139. Run with `LOADER_TRACE` to find the access. In a container with a memory limit, a process that dies with 137 was killed by the OOM killer.
