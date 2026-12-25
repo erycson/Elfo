@@ -9,6 +9,8 @@ All notable changes to this project are written here. The format follows
 ### Added
 
 - Headless Chromium runs, alone and under Playwright, with `--no-sandbox` as in Docker.
+- With `LOADER_TRACE`, each process says at its end how many times it arrived at a page that is mapped
+  without execution because it may hold a `syscall` not proven, and at which pages.
 
 ### Changed
 

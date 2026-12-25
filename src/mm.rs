@@ -270,6 +270,8 @@ struct State {
     gates: BTreeMap<u64, Gate>,
     /// What is left of the last block taken for copies of code.
     room: (u64, u64),
+    /// How many times something arrived at each page with a gate, while tracing.
+    arrivals: BTreeMap<u64, u64>,
     /// Loaded images the next execve may take over, as long as nothing here touches them.
     images: Vec<Watched>,
 }
@@ -1003,8 +1005,34 @@ fn written(st: &mut State, page: u64, rip: u64, rsp: u64) -> Option<Fault> {
     Some(Fault::Step(rip, rsp))
 }
 
+/// Tells how many times something arrived at a page with a gate since the last execve.
+pub fn trace_arrivals() {
+    if crate::trace::enabled()
+        && let Some(mut g) = outside_lock()
+        && let Some(st) = g.as_mut()
+    {
+        tell_arrivals(st);
+    }
+}
+
+fn tell_arrivals(st: &mut State) {
+    const MOST: usize = 8;
+    let mut pages: Vec<(u64, u64)> = std::mem::take(&mut st.arrivals).into_iter().collect();
+    let all: u64 = pages.iter().map(|p| p.1).sum();
+    trace!("{all} arrivals at {} pages with a gate", pages.len());
+    pages.sort_by_key(|p| std::cmp::Reverse(p.1));
+    for (page, times) in pages.into_iter().take(MOST) {
+        let vma = st.vmas.range(..=page).next_back();
+        let name = vma.map_or("", |(_, v)| v.name.as_str());
+        trace!("{times} at 0x{page:x} {name}");
+    }
+}
+
 /// Something jumps to `rip`, in `page` or in an instruction that ends there.
 fn arrived(st: &mut State, page: u64, rip: u64, rsp: u64) -> Option<Fault> {
+    if crate::trace::enabled() {
+        *st.arrivals.entry(page).or_default() += 1;
+    }
     match protection(page) {
         PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => {
             return Some(Fault::Retry);
@@ -1249,6 +1277,7 @@ pub fn init() -> Result<(), String> {
         jit: BTreeSet::new(),
         gates: BTreeMap::new(),
         room: (0, 0),
+        arrivals: BTreeMap::new(),
         images: Vec::new(),
     };
     allocate_anon(&mut st, base, HEAP_RESERVE)
@@ -1262,6 +1291,9 @@ pub fn init() -> Result<(), String> {
 /// `keep` that are still as they were loaded stay where they are; returns their names.
 pub fn reset(keep: &[u64]) -> Result<Vec<u64>, String> {
     state(|st| {
+        if crate::trace::enabled() {
+            tell_arrivals(st);
+        }
         st.images.retain(|i| keep.contains(&i.ranges[0].0));
         let kept: Vec<u64> = st.images.iter().map(|i| i.ranges[0].0).collect();
         let mut holes: Vec<(u64, u64)> = st.images.iter().flat_map(|i| i.ranges.clone()).collect();

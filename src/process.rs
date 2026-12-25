@@ -870,6 +870,7 @@ fn end(code: u32) -> ! {
     // Only now: the sweep of another process takes what a process outside the table holds in the
     // RAM files, and its descriptors and mappings were still being released above.
     tree::left();
+    crate::mm::trace_arrivals();
     crate::ram::common::end();
     // SAFETY: ends the whole process; there is no state to preserve.
     unsafe {
