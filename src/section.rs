@@ -234,11 +234,30 @@ pub fn keeper() -> Option<u32> {
     if let Some(k) = KEEPER.get() {
         return Some(k.0);
     }
-    use std::os::windows::io::AsRawHandle;
     let file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+    let image = image_of(&file).ok()?;
+    let mut made = None;
+    for _ in 0..100 {
+        made = with_no_thread(&image).ok()?;
+        if made.is_some() {
+            break;
+        }
+    }
+    let process = made?;
+    // SAFETY: the process just made.
+    let pid = unsafe {
+        SetHandleInformation(process, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        GetProcessId(process)
+    };
+    Some(KEEPER.get_or_init(|| (pid, process as usize)).0)
+}
+
+/// The section a process is made from.
+fn image_of(file: &std::fs::File) -> Result<Section, i64> {
+    use std::os::windows::io::AsRawHandle;
     let mut image: HANDLE = null_mut();
     // SAFETY: valid pointers and file.
-    let st = unsafe {
+    check(unsafe {
         NtCreateSection(
             &mut image,
             SECTION_ALL_ACCESS,
@@ -248,13 +267,18 @@ pub fn keeper() -> Option<u32> {
             SEC_IMAGE,
             file.as_raw_handle(),
         )
-    };
-    check(st).ok()?;
-    let image = Section(image);
+    })?;
+    Ok(Section(image))
+}
+
+/// A process of `image` with no thread. Windows ends one when the last handle to it closes, and
+/// that can be the handle of whoever looks at the processes of the machine (the OOM killer does),
+/// closed before the one asked for here is given: `Ok(None)`, and another is to be made.
+fn with_no_thread(image: &Section) -> Result<Option<HANDLE>, i64> {
     let mut process: HANDLE = null_mut();
     // SAFETY: valid pointers and section; the process starts with no thread.
-    let pid = unsafe {
-        let st = NtCreateProcessEx(
+    unsafe {
+        check(NtCreateProcessEx(
             &mut process,
             PROCESS_ALL_ACCESS,
             std::ptr::null(),
@@ -264,12 +288,24 @@ pub fn keeper() -> Option<u32> {
             null_mut(),
             null_mut(),
             0,
-        );
-        check(st).ok()?;
-        SetHandleInformation(process, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        GetProcessId(process)
-    };
-    Some(KEEPER.get_or_init(|| (pid, process as usize)).0)
+        ))?;
+        // One that ended takes no handle.
+        let mut held: HANDLE = null_mut();
+        if DuplicateHandle(
+            CURRENT_PROCESS,
+            image.0,
+            process,
+            &mut held,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        ) == 0
+        {
+            NtClose(process);
+            return Ok(None);
+        }
+    }
+    Ok(Some(process))
 }
 
 /// Whether the process has any thread, which one made by [`keeper`] does not. `h` can query it.
@@ -1169,6 +1205,61 @@ pub fn file_prot(shared: bool, writable: bool) -> u32 {
 mod tests {
     use super::*;
     use std::os::windows::io::AsRawHandle;
+
+    /// Another process that looks at each new one, as the OOM killer does, does not take it away.
+    #[test]
+    fn a_process_without_threads_is_kept_while_others_look() {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtGetNextProcess(
+                after: HANDLE,
+                access: u32,
+                attributes: u32,
+                flags: u32,
+                next: *mut HANDLE,
+            ) -> NTSTATUS;
+        }
+        const LAST_FIRST: u32 = 1;
+        const QUERY: u32 = 0x1000;
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let image = image_of(&file).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !done.load(SeqCst) {
+                        let mut h: HANDLE = null_mut();
+                        // SAFETY: a valid pointer; the handle is closed here.
+                        unsafe {
+                            if NtGetNextProcess(null_mut(), QUERY, 0, LAST_FIRST, &mut h) >= 0 {
+                                NtClose(h);
+                            }
+                        }
+                    }
+                });
+            }
+            let mut all = true;
+            for _ in 0..500 {
+                let Ok(made) = with_no_thread(&image) else {
+                    all = false;
+                    break;
+                };
+                if let Some(process) = made {
+                    let mut h: HANDLE = null_mut();
+                    // SAFETY: valid handles; closing the process drops what it holds.
+                    all &= unsafe {
+                        let me = CURRENT_PROCESS;
+                        let same = DUPLICATE_SAME_ACCESS;
+                        DuplicateHandle(me, image.0, process, &mut h, 0, 0, same)
+                    } != 0;
+                    // SAFETY: made above.
+                    unsafe { NtClose(process) };
+                }
+            }
+            done.store(true, SeqCst);
+            assert!(all);
+        });
+    }
 
     #[test]
     fn two_views_of_the_same_section_share_memory() {
