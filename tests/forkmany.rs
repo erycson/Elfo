@@ -7,7 +7,7 @@ use common::{InTime, describe, fixture};
 use std::io::{BufRead, Write};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -106,15 +106,22 @@ fn tree(pid: u32) -> Vec<Living> {
         mine.push(p.pid);
     }
     all.retain(|p| mine.contains(&p.pid));
-    for p in &mut all {
+    all.retain_mut(|p| {
         // SAFETY: the handle is closed here.
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
-            assert!(!h.is_null(), "process {} cannot be asked", p.pid);
+            if h.is_null() {
+                let e = std::io::Error::last_os_error();
+                // It ended since the list was made.
+                let ended = e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+                assert!(ended, "process {} cannot be asked: {e}", p.pid);
+                return false;
+            }
             GetProcessHandleCount(h, &mut p.handles);
             CloseHandle(h);
         }
-    }
+        true
+    });
     all
 }
 
@@ -246,20 +253,25 @@ fn killed_holding(how: &str, who: &str, sandbox: &str) {
     });
     let id = child.id();
     let mut rounds = || -> Result<(), String> {
-        let mut before = 0;
+        // What the first round starts with: the next ones may still be giving back.
+        let mut before = None;
         loop {
             let line = lines
                 .recv_timeout(DEADLINE)
                 .map_err(|_| "no more lines".to_string())?;
             match line.as_str() {
-                "start" => before = held_files(id),
+                "start" => {
+                    before.get_or_insert_with(|| held_files(id));
+                }
                 "held" => {
+                    let before = before.expect("a start");
                     let now = held_files(id);
                     if now < before + FILES {
                         return Err(format!("{now} handles with the files, {before} without"));
                     }
                 }
                 "killed" => {
+                    let before = before.expect("a start");
                     let left = std::time::Instant::now() + Duration::from_secs(10);
                     while held_files(id) >= before + FILES / 2 {
                         if std::time::Instant::now() > left {
