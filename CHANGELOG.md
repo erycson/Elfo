@@ -28,6 +28,7 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- Troubleshooting docs: what a memory limit has to hold when a container writes files.
 - A system call that Elfo does not have prints nothing, as Linux: the program gets the errno
   (`ENOSYS`; `LOADER_TRACE` still names the call). `sched_getattr` and `sched_setattr` work, and
   `landlock_*` answers as a kernel without Landlock.

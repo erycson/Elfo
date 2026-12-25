@@ -66,6 +66,10 @@ O Elfo reescreve código de máquina na memória e executa um vectored exception
 
 Um convidado que acessa memória além do fim de um arquivo mapeado ou fora de qualquer mapeamento recebe `SIGBUS` ou `SIGSEGV`, como no Linux; sem handler, morre com código de saída 135 ou 139. Execute com `LOADER_TRACE` para encontrar o acesso. Em um contêiner com limite de memória, um processo que morre com 137 foi morto pelo OOM killer.
 
+## Um contêiner com limite de memória morre com 137 ao gravar arquivos
+
+Com `--memory`, o que um contêiner grava no próprio sistema de arquivos fica em RAM, então o limite precisa ter espaço para isso: um processo que grava mais do que cabe é morto com código de saída 137, e um contêiner que ainda guarda arquivos grandes ao terminar também pode sair com 137. No Linux essas gravações vão para o disco. Para um programa que grava arquivos temporários grandes, monte um volume onde ele os grava, ou aumente o limite para bem acima do tamanho deles. Um `tmpfs` não resolve: como no Linux, o conteúdo dele conta no limite.
+
 ## O contêiner não alcança outro serviço
 
 - Os serviços devem compartilhar uma rede, e nenhum deles pode usar `network_mode: none`.

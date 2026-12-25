@@ -66,6 +66,10 @@ Elfo rewrites machine code in memory and runs a vectored exception handler, whic
 
 A guest that touches memory past the end of a mapped file or outside any mapping receives `SIGBUS` or `SIGSEGV`, as on Linux; without a handler it dies with exit code 135 or 139. Run with `LOADER_TRACE` to find the access. In a container with a memory limit, a process that dies with 137 was killed by the OOM killer.
 
+## A container with a memory limit dies with 137 while writing files
+
+With `--memory`, what a container writes in its own filesystem is held in RAM, so the limit needs room for it: a process that writes more than fits is killed with exit code 137, and a container that still holds large files when it ends can exit with 137 too. On Linux those writes go to disk. For a program that writes large temporary files, mount a volume where it writes them, or raise the limit well above their size. A `tmpfs` mount does not help: as on Linux, what is in it counts against the limit.
+
 ## Container cannot reach another service
 
 - Services must share a network, and none of them may use `network_mode: none`.

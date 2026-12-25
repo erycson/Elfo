@@ -66,6 +66,10 @@ Elfo reescribe código máquina en memoria y ejecuta un manejador de excepciones
 
 Un invitado que accede a memoria más allá del final de un archivo mapeado o fuera de cualquier mapeo recibe `SIGBUS` o `SIGSEGV`, como en Linux; sin manejador, muere con código de salida 135 o 139. Ejecuta con `LOADER_TRACE` para encontrar el acceso. En un contenedor con límite de memoria, un proceso que muere con 137 fue terminado por el OOM killer.
 
+## Un contenedor con límite de memoria muere con 137 al escribir archivos
+
+Con `--memory`, lo que un contenedor escribe en su propio sistema de archivos se guarda en RAM, así que el límite necesita espacio para ello: un proceso que escribe más de lo que cabe es terminado con código de salida 137, y un contenedor que todavía guarda archivos grandes al terminar también puede salir con 137. En Linux esas escrituras van al disco. Para un programa que escribe archivos temporales grandes, monta un volumen donde los escriba, o sube el límite muy por encima de su tamaño. Un `tmpfs` no ayuda: como en Linux, su contenido cuenta para el límite.
+
 ## Un contenedor no puede alcanzar otro servicio
 
 - Los servicios deben compartir una red, y ninguno puede usar `network_mode: none`.
