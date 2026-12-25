@@ -152,6 +152,8 @@ struct Other {
     cmdline: Vec<u8>,
     environ: Vec<u8>,
     stopped: bool,
+    /// It ended and was not waited for: it has ids and a name, and no memory nor files.
+    zombie: bool,
 }
 
 const OTHER_FILES: [&str; 18] = [
@@ -181,7 +183,10 @@ fn other(pid: &str) -> Option<Other> {
     if real == std::process::id() {
         return None;
     }
-    let (data, stopped) = crate::tree::record(real)?;
+    let Some((data, stopped)) = crate::tree::record(real) else {
+        let z = crate::tree::zombie(real).filter(|z| z.pid == pid)?;
+        return Some(dead(&z));
+    };
     let mut parts = data.splitn(8, |&b| b == 0);
     let mut text = || Some(String::from_utf8_lossy(parts.next()?).into_owned());
     let (comm, ids, path) = (text()?, text()?, text()?);
@@ -201,7 +206,33 @@ fn other(pid: &str) -> Option<Other> {
         cmdline: cmdline.to_vec(),
         environ: environ.to_vec(),
         stopped,
+        zombie: false,
     })
+}
+
+fn dead(z: &crate::tree::Zombie) -> Other {
+    let mut parts = z.record.split(|&b| b == 0);
+    let mut text = || String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
+    let (comm, ids) = (text(), text());
+    Other {
+        pid: z.pid,
+        real: z.real,
+        comm,
+        ids: ids.split(' ').map(String::from).collect(),
+        path: String::new(),
+        cwd: String::new(),
+        cwd_number: 0,
+        root: String::new(),
+        cmdline: Vec::new(),
+        environ: Vec::new(),
+        stopped: false,
+        zombie: true,
+    }
+}
+
+/// Another process that has not ended: only that has an executable, a directory and a root.
+fn running(pid: &str) -> Option<Other> {
+    other(pid).filter(|o| !o.zombie)
 }
 
 const CAP_DAC_OVERRIDE: usize = 1;
@@ -311,9 +342,23 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
     {
         return node;
     }
-    let state = if o.stopped { "T" } else { "S" };
-    let ppid = crate::tree::ppid(o.real);
-    let (vsize, rss, times) = measure(o.real);
+    if o.zombie && matches!(rest, ["exe" | "cwd" | "root"] | ["fd" | "fdinfo", _]) {
+        return None;
+    }
+    let state = match (o.zombie, o.stopped) {
+        (true, _) => "Z (zombie)",
+        (_, true) => "T (stopped)",
+        _ => "S (sleeping)",
+    };
+    let ppid = match crate::tree::zombie(o.real).filter(|_| o.zombie) {
+        Some(z) => z.ppid,
+        None => crate::tree::ppid(o.real),
+    };
+    let (vsize, rss, times) = match measure(o.real) {
+        // The times of a process that ended are there while its parent has it.
+        (_, _, times) if o.zombie => (0, 0, times.filter(|_| !crate::tree::alive(o.real))),
+        m => m,
+    };
     let text = match rest {
         [] => {
             let mut v: Vec<(String, u8)> = OTHER_FILES
@@ -393,7 +438,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
             let mut f: Vec<String> = vec!["0".into(); STAT_FIELDS];
             f[0] = o.pid.to_string();
             f[1] = format!("({})", o.comm);
-            f[2] = state.into();
+            f[2] = state[..1].into();
             f[3] = ppid.to_string();
             f[4] = crate::tree::group(o.real).unwrap_or(0).to_string();
             f[5] = crate::tree::session(o.real).unwrap_or(0).to_string();
@@ -494,8 +539,8 @@ pub fn held_link(guest: &str) -> Option<Held> {
         ["self", "fd", n] => n.parse().ok().map(Held::Fd),
         ["self", "cwd"] => Some(Held::Cwd),
         ["self", "root"] => Some(Held::Root),
-        [pid, "cwd"] => Some(Held::Name(other(pid)?.cwd)),
-        [pid, "root"] => Some(Held::Name(other(pid)?.root)),
+        [pid, "cwd"] => Some(Held::Name(running(pid)?.cwd)),
+        [pid, "root"] => Some(Held::Name(running(pid)?.root)),
         _ => None,
     }
 }
@@ -611,7 +656,7 @@ pub fn link(guest: &str) -> Option<String> {
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
         ["self"] => Some(pid_text()),
-        [pid, "exe"] if *pid != "self" => other(pid).map(|o| o.path),
+        [pid, "exe"] if *pid != "self" => running(pid).map(|o| o.path),
         ["self", "exe"] => {
             let g = lock();
             let proc_ = g.as_ref()?;
@@ -627,10 +672,10 @@ pub fn link(guest: &str) -> Option<String> {
             _ => None,
         },
         [pid, "cwd"] => {
-            let o = other(pid)?;
+            let o = running(pid)?;
             Some(files::seen_as(&files::published_cwd(&o.cwd, o.cwd_number)))
         }
-        [pid, "root"] => Some(files::seen_as(&other(pid)?.root)),
+        [pid, "root"] => Some(files::seen_as(&running(pid)?.root)),
         _ => None,
     }
 }
@@ -647,6 +692,7 @@ fn root_entries() -> Vec<(String, u8)> {
             v.push((pid.to_string(), DT_DIR));
         }
     }
+    v.extend((crate::tree::zombies().iter()).map(|z| (z.pid.to_string(), DT_DIR)));
     v.extend([
         (pid_text(), DT_DIR),
         ("meminfo".into(), DT_REG),

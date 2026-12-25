@@ -137,6 +137,11 @@ All notable changes to this project are written here. The format follows
 - The orphans of a container become children of its first process, which hears of their end and waits
   for them, running or already ended, left by an exit, by a kill or by `exec`; its `wait` used to say
   that there was no child. With `--init` they are reaped as before.
+- What a killed process had not waited for goes on to who takes its orphans, with its exit code, also when
+  its own parent was killed with it. It was lost.
+- `/proc` lists the processes that ended and wait to be reaped, in state `Z` with their name, parent, group,
+  session and ids, so `ps` shows them. `kill` with signal 0, `getpgid` and `getsid` find those of
+  other processes too.
 - A container that takes long to save its files at `stop` or `kill` is waited for while it does.
 - A `NETLINK_KOBJECT_UEVENT` socket (the udev monitor) opens and binds, as in a Docker container, and
   never receives an event.

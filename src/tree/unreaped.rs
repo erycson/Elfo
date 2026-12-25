@@ -1,0 +1,247 @@
+//! The children their parents have not waited for. Once one has ended, its entry is a zombie: still
+//! a task, still in /proc and still somebody's to wait for, even when the parent was killed and the
+//! handles of the child went with it.
+
+use super::{SLOTS, Slot, Table, find, find_slot, open_or_mine, self_pid, shown, slot, table};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+
+/// The start of a published record: the name and the ids (see `procfs::publish`).
+const RECORD: usize = 14;
+/// An entry being filled.
+const FILLING: u64 = u64::MAX;
+const CODE: u64 = 1 << 32;
+
+#[repr(C)]
+pub(super) struct Entry {
+    /// Parent << 32 | child, both real pids; 0 is free.
+    key: AtomicU64,
+    /// The pid of the child in its own table.
+    vpid: AtomicU32,
+    /// Its real user: what `RLIMIT_NPROC` counts tasks by.
+    uid: AtomicU32,
+    /// The exit code it left, with [`CODE`].
+    code: AtomicU64,
+    /// Its slot plus 1, for as long as nobody else has it; then what /proc shows is here.
+    at: AtomicU32,
+    pgid: AtomicU32,
+    sid: AtomicU32,
+    record: [AtomicU64; RECORD],
+}
+
+impl Entry {
+    fn parent(&self) -> u32 {
+        (self.key.load(SeqCst) >> 32) as u32
+    }
+
+    fn child(&self) -> u32 {
+        self.key.load(SeqCst) as u32
+    }
+
+    fn used(&self) -> bool {
+        !matches!(self.key.load(SeqCst), 0 | FILLING)
+    }
+
+    /// It ended: no process has its slot.
+    fn ended(&self, t: &Table) -> bool {
+        self.used()
+            && !find_slot(t, self.child())
+                .is_some_and(|v| v.vpid.load(SeqCst) == self.vpid.load(SeqCst))
+    }
+
+    fn keep(&self, v: &Slot) {
+        self.pgid.store(v.pgid.load(SeqCst), SeqCst);
+        self.sid.store(v.sid.load(SeqCst), SeqCst);
+        // The first word of a record is its length.
+        for (to, from) in self.record.iter().zip(&v.record[1..]) {
+            to.store(from.load(SeqCst), SeqCst);
+        }
+    }
+}
+
+fn key(parent: u32, child: u32) -> u64 {
+    u64::from(parent) << 32 | u64::from(child)
+}
+
+fn entries(t: &Table) -> &[Entry] {
+    &t.unreaped[..t.unreaped_top.load(SeqCst).min(SLOTS)]
+}
+
+/// This process has a child to reap, `virt` to the guest, in slot `at`.
+pub fn has_child(child: u32, virt: u32, at: Option<usize>) {
+    let Some(t) = table() else { return };
+    let take = |e: &Entry, old: u64| e.key.compare_exchange(old, FILLING, SeqCst, SeqCst).is_ok();
+    // What a killed parent left is somebody's yet, and taken only when there is no other.
+    let abandoned = |e: &Entry| {
+        let old = e.key.load(SeqCst);
+        old != FILLING && find_slot(t, (old >> 32) as u32).is_none() && take(e, old)
+    };
+    let i = (t.unreaped.iter().position(|e| take(e, 0)))
+        .or_else(|| t.unreaped.iter().position(abandoned));
+    let Some(i) = i else { return };
+    let e = &t.unreaped[i];
+    e.vpid.store(virt, SeqCst);
+    e.uid.store(crate::cred::ids()[0], SeqCst);
+    e.code.store(0, SeqCst);
+    e.at.store(at.map_or(0, |i| i as u32 + 1), SeqCst);
+    e.key.store(key(self_pid(), child), SeqCst);
+    t.unreaped_top.fetch_max(i + 1, SeqCst);
+    // It may have ended, and another taken its slot, before there was where to say so.
+    if at.is_some_and(|i| t.slots[i].vpid.load(SeqCst) != virt) {
+        e.at.store(0, SeqCst);
+        e.record[0].store(0, SeqCst);
+    }
+    if let Some(code) = super::reported(t, child, virt) {
+        e.code.store(CODE | u64::from(code), SeqCst);
+    }
+}
+
+/// This process reaped its child.
+pub fn reaped(child: u32) {
+    let Some(t) = table() else { return };
+    for e in entries(t) {
+        let _ = (e.key).compare_exchange(key(self_pid(), child), 0, SeqCst, SeqCst);
+    }
+}
+
+/// The child to reap of `from` is one of `to` from now on: false if it no longer was.
+pub fn pass(child: u32, from: u32, to: u32) -> bool {
+    table().is_some_and(|t| {
+        entries(t).iter().any(|e| {
+            (e.key)
+                .compare_exchange(key(from, child), key(to, child), SeqCst, SeqCst)
+                .is_ok()
+        })
+    })
+}
+
+/// The children of `parent` have nobody to wait for them here: docker-init does.
+pub fn forget(parent: u32) {
+    let Some(t) = table() else { return };
+    for e in entries(t) {
+        let old = e.key.load(SeqCst);
+        if old != FILLING && (old >> 32) as u32 == parent {
+            let _ = e.key.compare_exchange(old, 0, SeqCst, SeqCst);
+        }
+    }
+}
+
+/// The zombies `parent`, which was killed, had not waited for: (real pid, guest pid).
+pub fn zombies_of(parent: u32) -> Vec<(u32, u32)> {
+    let Some(t) = table() else {
+        return Vec::new();
+    };
+    (entries(t).iter())
+        .filter(|e| e.parent() == parent && e.ended(t))
+        .map(|e| (e.child(), e.vpid.load(SeqCst)))
+        .collect()
+}
+
+/// This process ends with `code`.
+pub(super) fn ends_with(t: &Table, code: u32) {
+    let me = self_pid();
+    for e in entries(t).iter().filter(|e| e.used() && e.child() == me) {
+        e.code.store(CODE | u64::from(code), SeqCst);
+    }
+}
+
+/// The code the child left, if it had the time to.
+pub fn code_left(child: u32, virt: u32) -> Option<u32> {
+    let t = table()?;
+    (entries(t).iter())
+        .find(|e| e.used() && e.child() == child && e.vpid.load(SeqCst) == virt)
+        .map(|e| e.code.load(SeqCst))
+        .filter(|&code| code != 0)
+        .map(|code| code as u32)
+}
+
+/// Before another process takes slot `i`: what /proc shows of the zombie that had it is kept.
+pub(super) fn leave_slot(t: &Table, i: usize) {
+    for e in entries(t) {
+        if e.at.load(SeqCst) == i as u32 + 1 && e.used() {
+            e.keep(&t.slots[i]);
+            e.at.store(0, SeqCst);
+        }
+    }
+}
+
+/// The real user of this process changed.
+pub(super) fn set_uid(t: &Table, uid: u32) {
+    let me = self_pid();
+    for e in entries(t).iter().filter(|e| e.used() && e.child() == me) {
+        e.uid.store(uid, SeqCst);
+    }
+}
+
+fn waiting(t: &Table) -> impl Iterator<Item = &Entry> {
+    // One whose parent is gone too is on its way to another, or reaped by init at once.
+    (entries(t).iter()).filter(|e| e.ended(t) && slot(e.parent()).is_some())
+}
+
+/// The users of the processes that ended and wait to be reaped.
+pub(super) fn users(t: &Table) -> impl Iterator<Item = u32> {
+    waiting(t).map(|e| e.uid.load(SeqCst))
+}
+
+/// A process that ended and was not waited for, as /proc shows it.
+pub struct Zombie {
+    pub pid: u32,
+    pub real: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
+    /// The start of its record: the name and the ids.
+    pub record: Vec<u8>,
+}
+
+fn show(t: &Table, e: &Entry) -> Zombie {
+    // Kept here before the slot is another's, so that a second look settles it.
+    if let Some(v) = (e.at.load(SeqCst) as usize)
+        .checked_sub(1)
+        .and_then(|i| t.slots.get(i))
+    {
+        let copy = Entry {
+            key: AtomicU64::new(0),
+            vpid: AtomicU32::new(0),
+            uid: AtomicU32::new(0),
+            code: AtomicU64::new(0),
+            at: AtomicU32::new(0),
+            pgid: AtomicU32::new(0),
+            sid: AtomicU32::new(0),
+            record: [const { AtomicU64::new(0) }; RECORD],
+        };
+        copy.keep(v);
+        if e.at.load(SeqCst) != 0 {
+            return shape(t, e, &copy);
+        }
+    }
+    shape(t, e, e)
+}
+
+fn shape(t: &Table, e: &Entry, data: &Entry) -> Zombie {
+    Zombie {
+        pid: shown(t, e.vpid.load(SeqCst)),
+        real: e.child(),
+        ppid: super::virt(e.parent()),
+        pgid: shown(t, data.pgid.load(SeqCst)),
+        sid: shown(t, data.sid.load(SeqCst)),
+        record: (data.record.iter())
+            .flat_map(|w| w.load(SeqCst).to_le_bytes())
+            .collect(),
+    }
+}
+
+/// The zombies this container sees.
+pub fn zombies() -> Vec<Zombie> {
+    open_or_mine()
+        .into_iter()
+        .flat_map(|t| waiting(t).map(move |e| show(t, e)))
+        .collect()
+}
+
+/// The zombie whose Windows process was `real`.
+pub fn zombie(real: u32) -> Option<Zombie> {
+    if find(real).is_some() {
+        return None;
+    }
+    zombies().into_iter().find(|z| z.real == real)
+}

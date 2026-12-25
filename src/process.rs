@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
 use windows_sys::Win32::System::Threading::{
     CRITICAL_SECTION, CreateEventW, ExitProcess, GetCurrentProcess, GetCurrentThreadId,
-    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_DUP_HANDLE,
+    GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE, OpenProcess, PROCESS_DUP_HANDLE,
     PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent, TerminateProcess, TlsAlloc,
     WaitForMultipleObjects, WaitForSingleObject, WakeByAddressAll,
 };
@@ -430,7 +430,7 @@ fn clone_process(
         0 => info.pid as u32,
         v => v,
     };
-    tree::has_child(info.pid as u32);
+    tree::has_child(info.pid as u32, child_virtual, slot);
     watch(info.process, done, info.pid as u32, child_virtual);
     children().push(Child {
         pid: info.pid as u32,
@@ -544,8 +544,17 @@ fn exit_code(f: &Child) -> Option<u32> {
         return None;
     }
     let mut code = 0;
-    // SAFETY: terminated process.
-    unsafe { GetExitCodeProcess(f.process as HANDLE, &mut code) };
+    // SAFETY: terminated process, or the event that stands for one (see `zombie`), which has no
+    // id: `GetExitCodeProcess` answers 0 for it, and says it did well.
+    unsafe {
+        if GetProcessId(f.process as HANDLE) != 0 {
+            GetExitCodeProcess(f.process as HANDLE, &mut code);
+        } else {
+            // Nothing else ends a process with no time to leave its code.
+            code = tree::code_left(f.pid, f.virt)
+                .unwrap_or_else(|| code_by_signal(signals::SIGKILL, false));
+        }
+    }
     crate::trace!("process {} was killed: 0x{code:x}", f.virt);
     Some(code)
 }
@@ -783,8 +792,9 @@ fn give_children_away() {
     if list.is_empty() {
         return;
     }
-    if let Some(reaper) = tree::reaper_above().and_then(Reaper::of) {
-        list.iter().for_each(|f| reaper.give(f));
+    match tree::reaper_above().and_then(Reaper::of) {
+        Some(reaper) => list.iter().for_each(|f| reaper.give(f)),
+        None => tree::forget(std::process::id()),
     }
 }
 
@@ -800,6 +810,55 @@ pub fn settle(dead: u32) {
 }
 
 fn settle_alone(dead: u32) {
+    settle_running(dead);
+    // Those it had not waited for. One killed with it left its own, which go to the same reaper.
+    for (pid, virt) in tree::zombies_of(dead) {
+        if !tree::exist(pid) {
+            settle_alone(pid);
+        }
+        let Some(to) = tree::reaper_from_here() else {
+            continue;
+        };
+        let me = std::process::id();
+        let reaper = if to == me { None } else { Reaper::of(to) };
+        if to != me && reaper.is_none() || !tree::pass(pid, dead, to) {
+            continue;
+        }
+        let Some(child) = zombie(pid, virt) else {
+            continue;
+        };
+        let Some(reaper) = reaper else {
+            adopt(&mut children(), child);
+            threads::wake_all();
+            continue;
+        };
+        reaper.give(&child);
+        // SAFETY: handles of this function.
+        unsafe {
+            CloseHandle(child.process as HANDLE);
+            CloseHandle(child.done as HANDLE);
+        }
+    }
+    if tree::reaper_from_here().is_none() {
+        tree::forget(dead);
+    }
+}
+
+/// A child that ended and whose handles went with its parent: a set event stands for them. What it
+/// left is in the tree.
+fn zombie(pid: u32, virt: u32) -> Option<Child> {
+    // SAFETY: anonymous manual-reset event, signaled.
+    let process = unsafe { CreateEventW(ptr::null(), 1, 1, ptr::null()) };
+    let done = (!process.is_null()).then(|| duplicate(process)).flatten()?;
+    Some(Child {
+        pid,
+        virt,
+        process: process as usize,
+        done: done as usize,
+    })
+}
+
+fn settle_running(dead: u32) {
     for (pid, virt, from) in tree::left_by(dead) {
         let me = std::process::id();
         let Some(to) = tree::reaper_from_here() else {
@@ -1043,6 +1102,8 @@ fn end(code: u32) -> ! {
             crate::layer::collect(id);
         }
     }
+    // Whoever finds it gone from the table finds its code.
+    let recorded = CLONED.load(Ordering::Relaxed) && tree::ended(code);
     // Only now: the sweep of another process takes what a process outside the table holds in the
     // RAM files, and its descriptors and mappings were still being released above.
     tree::left();
@@ -1053,7 +1114,7 @@ fn end(code: u32) -> ! {
     unsafe {
         if CLONED.load(Ordering::Relaxed) {
             let done = DONE.load(Ordering::Relaxed);
-            if tell && done != 0 && tree::ended(code) {
+            if tell && done != 0 && recorded {
                 SetEvent(done as HANDLE);
             }
             TerminateProcess(GetCurrentProcess(), code);

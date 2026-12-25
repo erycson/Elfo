@@ -35,6 +35,11 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::core::BOOL;
 
+mod unreaped;
+pub use unreaped::{
+    Zombie, code_left, forget, has_child, pass, reaped, zombie, zombies, zombies_of,
+};
+
 const SLOTS: usize = 1024;
 const HISTORY: usize = 4096;
 /// Room for a process's published record (name, ids, path, command line and environment).
@@ -142,11 +147,9 @@ struct Table {
     pids_max: AtomicU64,
     tasks_peak: AtomicU64,
     tasks_refused: AtomicU64,
-    /// The children `fork` made that their parent has not reaped (parent << 32 | child, both real
-    /// pids), the user of each, and how far the array was ever used. Once a child has ended, its
-    /// entry is a zombie: still a task, as to Linux's pids controller.
-    unreaped: [AtomicU64; SLOTS],
-    unreaped_uid: [AtomicU32; SLOTS],
+    /// The children `fork` made that their parent has not reaped, and how far the array was ever
+    /// used.
+    unreaped: [unreaped::Entry; SLOTS],
     unreaped_top: AtomicUsize,
     /// Children on their way to a subreaper, whose parent is ending.
     adoptions: [Adoption; ADOPTIONS],
@@ -241,6 +244,11 @@ fn peers() -> Vec<&'static Table> {
         .filter(|&r| r != 0)
         .filter_map(open_table)
         .collect()
+}
+
+/// This container's table and those of the containers that share the PID namespace.
+fn open_or_mine() -> Vec<&'static Table> {
+    table().into_iter().chain(peers()).collect()
 }
 
 /// Which containers share the namespace from now on (their first processes).
@@ -743,19 +751,7 @@ fn tasks_in(t: &Table) -> u64 {
         .filter(|v| v.pid.load(SeqCst) != 0)
         .map(|v| 1 + u64::from(v.extra.load(SeqCst)))
         .sum();
-    living + zombies(t).count() as u64
-}
-
-/// The users of the processes that ended and wait to be reaped. One whose parent is gone too is
-/// reaped by init at once.
-fn zombies(t: &Table) -> impl Iterator<Item = u32> {
-    let there = |pid: u32| t.taken().iter().any(|v| v.pid.load(SeqCst) == pid);
-    let top = t.unreaped_top.load(SeqCst).min(SLOTS);
-    (0..top).filter_map(move |i| {
-        let e = t.unreaped[i].load(SeqCst);
-        let (parent, child) = ((e >> 32) as u32, e as u32);
-        (e != 0 && !there(child) && there(parent)).then(|| t.unreaped_uid[i].load(SeqCst))
-    })
+    living + unreaped::users(t).count() as u64
 }
 
 /// The tasks of the real user `uid`: its processes, their threads and its zombies.
@@ -764,7 +760,7 @@ fn user_tasks(t: &Table, uid: u32) -> u64 {
         .filter(|v| v.pid.load(SeqCst) != 0 && v.uid.load(SeqCst) == uid)
         .map(|v| 1 + u64::from(v.extra.load(SeqCst)))
         .sum();
-    living + zombies(t).filter(|&u| u == uid).count() as u64
+    living + unreaped::users(t).filter(|&u| u == uid).count() as u64
 }
 
 /// `RLIMIT_NPROC`, as `copy_process` checks it: the tasks of the real user, the new one among
@@ -783,31 +779,6 @@ fn past_nproc(t: &Table) -> bool {
     }
     free_gone(t);
     user_tasks(t, uid) > limit
-}
-
-/// This process has a child to reap.
-pub fn has_child(child: u32) {
-    let Some(t) = table() else { return };
-    let e = u64::from(self_pid()) << 32 | u64::from(child);
-    for (i, slot) in t.unreaped.iter().enumerate() {
-        // Free, or left by a parent that is gone.
-        let old = slot.load(SeqCst);
-        let free = old == 0 || find_slot(t, (old >> 32) as u32).is_none();
-        if free && slot.compare_exchange(old, e, SeqCst, SeqCst).is_ok() {
-            t.unreaped_uid[i].store(crate::cred::ids()[0], SeqCst);
-            t.unreaped_top.fetch_max(i + 1, SeqCst);
-            return;
-        }
-    }
-}
-
-/// This process reaped its child.
-pub fn reaped(child: u32) {
-    let Some(t) = table() else { return };
-    let e = u64::from(self_pid()) << 32 | u64::from(child);
-    for slot in &t.unreaped[..t.unreaped_top.load(SeqCst).min(SLOTS)] {
-        let _ = slot.compare_exchange(e, 0, SeqCst, SeqCst);
-    }
 }
 
 pub fn set_subreaper(on: bool) {
@@ -887,18 +858,9 @@ pub fn left_by(dead: u32) -> Vec<(u32, u32, u32)> {
 pub fn claim(pid: u32, from: u32, to: u32) -> bool {
     let mine = slot(pid).is_some_and(|v| v.ppid.compare_exchange(from, to, SeqCst, SeqCst).is_ok());
     if mine {
-        move_unreaped(pid, from, to);
+        pass(pid, from, to);
     }
     mine
-}
-
-/// The child to reap of `from` is one of `to` from now on.
-fn move_unreaped(child: u32, from: u32, to: u32) {
-    let Some(t) = table() else { return };
-    let entry = |parent: u32| u64::from(parent) << 32 | u64::from(child);
-    for e in &t.unreaped[..t.unreaped_top.load(SeqCst).min(SLOTS)] {
-        let _ = e.compare_exchange(entry(from), entry(to), SeqCst, SeqCst);
-    }
 }
 
 /// Gives a child of this process, running or a zombie, to `to`, in whose handle table `process`
@@ -920,7 +882,7 @@ pub fn give_to(to: u32, pid: u32, virt: u32, process: u64, done: u64) -> bool {
     if let Some(v) = slot(pid) {
         v.ppid.store(to, SeqCst);
     }
-    move_unreaped(pid, self_pid(), to);
+    pass(pid, self_pid(), to);
     a.to.store(to, SeqCst);
     true
 }
@@ -950,12 +912,7 @@ fn find_slot(t: &Table, pid: u32) -> Option<&Slot> {
 pub fn set_uid(uid: u32) {
     let Some(t) = table() else { return };
     t.slots[MY.load(SeqCst)].uid.store(uid, SeqCst);
-    let me = self_pid();
-    for i in 0..t.unreaped_top.load(SeqCst).min(SLOTS) {
-        if t.unreaped[i].load(SeqCst) as u32 == me {
-            t.unreaped_uid[i].store(uid, SeqCst);
-        }
-    }
+    unreaped::set_uid(t, uid);
 }
 
 /// Frees the slots of the processes that fell without saying so.
@@ -1039,7 +996,7 @@ pub fn tasks_of(root: u32) -> u64 {
             })
             .map(|v| 1 + u64::from(v.extra.load(SeqCst)))
             .sum::<u64>()
-            + zombies(t).count() as u64
+            + unreaped::users(t).count() as u64
     })
 }
 
@@ -1049,6 +1006,7 @@ pub fn reserve() -> Option<usize> {
     let free_slot = |v: &Slot| v.pid.compare_exchange(0, u32::MAX, SeqCst, SeqCst).is_ok();
     // Signals left for whoever used the slot before do not pass to the child.
     let clear = |i: usize| {
+        unreaped::leave_slot(t, i);
         t.slots[i].pending.store(0, SeqCst);
         t.slots[i].extra.store(0, SeqCst);
         t.slots[i].subreaper.store(0, SeqCst);
@@ -1124,6 +1082,7 @@ pub fn ended(code: u32) -> bool {
     let v = MY_VIRTUAL.load(SeqCst) as usize;
     let entry = u64::from(self_pid()) << 32 | u64::from(code);
     t.ends[v % HISTORY].store(entry, SeqCst);
+    unreaped::ends_with(t, code);
     true
 }
 
@@ -1146,7 +1105,10 @@ pub fn left_memory() -> (u64, u64) {
 /// The exit code process `pid`, `virt` for the guest, recorded in `ended`. None if a newer process
 /// took the entry.
 pub fn exit_of(pid: u32, virt: u32) -> Option<u32> {
-    let t = table()?;
+    reported(table()?, pid, virt)
+}
+
+fn reported(t: &Table, pid: u32, virt: u32) -> Option<u32> {
     let e = t.ends[virt as usize % HISTORY].load(SeqCst);
     ((e >> 32) as u32 == pid).then_some(e as u32)
 }
@@ -1338,11 +1300,11 @@ pub fn ppid(pid: u32) -> u32 {
 }
 
 pub fn group(pid: u32) -> Option<u32> {
-    find(pid).map(|(t, v)| shown(t, v.pgid.load(SeqCst)))
+    (find(pid).map(|(t, v)| shown(t, v.pgid.load(SeqCst)))).or_else(|| zombie(pid).map(|z| z.pgid))
 }
 
 pub fn session(pid: u32) -> Option<u32> {
-    find(pid).map(|(t, v)| shown(t, v.sid.load(SeqCst)))
+    (find(pid).map(|(t, v)| shown(t, v.sid.load(SeqCst)))).or_else(|| zombie(pid).map(|z| z.sid))
 }
 
 /// setpgid(pid, pgid): the process itself or a child.
@@ -1463,8 +1425,9 @@ fn send_to(pid: u32, info: Info) -> i64 {
 /// continue). `info.signal` 0 only queries.
 pub fn send_signal(pid: u32, info: Info) -> i64 {
     if !exist(pid) {
-        // A dead child that has not been reaped yet exists, and the signal does nothing to it.
-        return if process::is_child(pid) { 0 } else { -ESRCH };
+        // A process that has not been reaped yet exists, and the signal does nothing to it.
+        let there = process::is_child(pid) || zombie(pid).is_some();
+        return if there { 0 } else { -ESRCH };
     }
     match info.signal {
         0 => 0,
@@ -1535,7 +1498,14 @@ pub fn kill(pid: i32, signal: u32) -> i64 {
     }
     // The process itself last: the signal may kill it.
     targets.sort_by_key(|&p| p == self_pid());
+    // A zombie is still of its group.
     let mut r = -ESRCH;
+    if targets.is_empty() && pid != -1 {
+        let g = pid.unsigned_abs();
+        if zombies().iter().any(|z| z.pgid == g) {
+            r = 0;
+        }
+    }
     for p in targets {
         if shielded(p, signal) || send_signal(p, info) == 0 {
             r = 0;

@@ -25,12 +25,18 @@ fn wait_reports_a_child_that_holds_nothing() {
 
 /// What `orphans` says as pid 1.
 const ORPHANS: &str = "\
-pid 1
+reaper 1
 running: child 1 code 7, orphan code 41, then ECHILD
 zombie: child 1 code 7, orphan code 42, then ECHILD
 killed: child 1 signal 9, orphan code 41, then ECHILD
 by signal: child 1 code 7, orphan signal 15, then ECHILD
 both killed: child 1 signal 9, orphan code 41, then ECHILD
+zombie of killed: child 1 signal 9, orphan code 42, then ECHILD
+family: 6 waited, 3 killed, codes add to 66, then No child process
+own: 1 (orphans) Z parent 1 group 1 session 1
+own: 1 cmdline 0 exe -1 listed 1 kill 0 group 1, reaped: listed 0 kill -1 tasks -1
+taken: 1 (orphans) Z parent 1 group 1 session 1
+taken: 1 cmdline 0 exe -1 listed 1 kill 0 group 1, reaped: listed 0 kill -1 tasks -1
 many: 301, then No child process
 signals: 2
 ignored: -1 No child process
@@ -43,6 +49,20 @@ fn the_first_process_waits_for_the_orphans() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         ORPHANS,
+        "{}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn a_child_subreaper_waits_for_what_the_killed_leave() {
+    let out = run_loader(&fixture("musl/orphans"), &["sub"], &[]);
+    let expected = ORPHANS
+        .replace("reaper 1", "reaper 2")
+        .replace("processes 1", "processes 2");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
         "{}",
         describe(&out)
     );
@@ -84,7 +104,7 @@ fn the_command_of_a_container_waits_for_the_orphans() {
     // docker-init reaps them: the program below it never hears of them.
     assert_eq!(
         ok(&["run", "--rm", "--init", "bb:1", "orphans", "init"]),
-        "pid 2\n\
+        "reaper 1\n\
          init: child 1 code 7, waitpid=-1 No child process, then ECHILD\n\
          init: child 1 code 7, waitpid=-1 No child process, then ECHILD\n\
          processes 2\n"
