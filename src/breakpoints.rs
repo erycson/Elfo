@@ -154,11 +154,11 @@ pub fn heed(ctx: &mut CONTEXT) {
     ctx.EFlags &= !RESUME;
 }
 
-/// Was the exception of `ctx` raised after an instruction, and by none of the registers? The
-/// processor tells only while some are in use.
-pub fn only_stepped(ctx: &CONTEXT) -> bool {
+/// Was the exception of `ctx` raised after an instruction? The processor tells only while some of
+/// the registers are in use, and may tell at once of the one that is at the next instruction.
+pub fn after_a_step(ctx: &CONTEXT) -> bool {
     const STEP: u64 = 0x4000;
-    ctx.Dr6 & (STEP | 0xF) == STEP
+    ctx.Dr6 & STEP != 0
 }
 
 /// Was the exception of `ctx` raised by one of the registers?

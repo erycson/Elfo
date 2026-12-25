@@ -218,9 +218,10 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
             };
         }
         let _d = threads::enter();
-        if !breakpoints::only_stepped(ctx)
-            && let Some(what) = crate::mm::came(ctx.Rip, ctx.Rsp, breakpoints::stopped(ctx))
-        {
+        // A step to where the processor stops: first the step, and the stop when it goes on.
+        let new = breakpoints::after_a_step(ctx)
+            && (!breakpoints::stopped(ctx) || LAST_STEP.get()[0] != ctx.Rip);
+        if !new && let Some(what) = crate::mm::came(ctx.Rip, ctx.Rsp, breakpoints::stopped(ctx)) {
             drop(_d);
             // Windows clears the flag at this exception too, and nothing ran since the step here.
             if LAST_STEP.get()[0] == ctx.Rip {
@@ -426,10 +427,13 @@ fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
         let module = module_name(base);
         let line = format!(
             "[loader] fault in {module}+0x{:x} (process {}, signal {signal}), address \
-             0x{address:x}: {}; copy of 0x{:x} bytes from 0x{:x} to 0x{:x}; {}\n",
+             0x{address:x}: {}; code {:02x?}; copy of 0x{:x} bytes from 0x{:x} to 0x{:x}; {}\n",
             ctx.Rip.wrapping_sub(base),
             std::process::id(),
             crate::mm::describe(address),
+            // SAFETY: the processor just read the code there; no instruction of a module is at its
+            // very end.
+            unsafe { crate::mem::slice(ctx.Rip, 8) },
             ctx.R8,
             ctx.Rdx,
             ctx.Rcx,
