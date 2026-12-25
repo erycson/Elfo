@@ -61,6 +61,8 @@ All notable changes to this project are written here. The format follows
   of the kind that Windows does not follow, as nothing looks for native ones there.
 - `ln` of a symbolic link to a directory works also when the link is a native one, to which NTFS gives
   no second name.
+- In the sandbox of the versions of Windows that do not tell an AppContainer the name of an open file, the
+  loader outside the sandbox tells it.
 
 ## [0.2.3] - 2026-12-25
 
