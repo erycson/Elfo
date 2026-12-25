@@ -173,7 +173,7 @@ fn machine_memory() -> u64 {
 /// committed whole and, when it is more than a process may commit, only as it is touched.
 #[test]
 fn memory_never_touched_reaches_the_kernel() {
-    let Some((root, home)) = image("untouched") else {
+    let Some((root, home)) = image("untouched", "untouched") else {
         return;
     };
     for size in ["64".to_string(), (machine_memory() * 3 / 4).to_string()] {
