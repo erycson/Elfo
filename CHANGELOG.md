@@ -28,6 +28,9 @@ All notable changes to this project are written here. The format follows
   the user they run as (with `--user` it was still `/root`). `USER`, `LOGNAME` and `SHELL` are no
   longer added, variables that look like Windows ones are no longer dropped, a `RUN` has no
   `HOSTNAME`, and a health check runs with the user and folder of the container.
+- The first run of an image with a large program waits half as long for its code to be read: the loader
+  inside the container and the one outside read it at the same time, not one after the other. Chromium's
+  first start went from 10.0 s to 5.9 s.
 - Static programs without symbols or an unwind table, such as the `busybox` of Alpine's static package,
   run at full speed again: their code is proven before it runs, instead of piece by piece at a fault
   each time. A loop of 100,000 steps in its `sh` went from 11.3 s to 0.31 s, one of 40,000 in its

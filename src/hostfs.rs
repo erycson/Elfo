@@ -342,7 +342,7 @@ pub fn windows_sockets() -> io::Result<Vec<u8>> {
     call(&Msg::new(OP_SOCKETS))
 }
 
-/// Says that the code at `at` of the image had to be disassembled, for the loader outside to keep
+/// Says that the code at `at` of the image is not known, for the loader outside to scan it and keep
 /// what is there ([`crate::scans::stored`]).
 pub fn scanned(at: u64, len: u64, file_at: u64) {
     if remote() {

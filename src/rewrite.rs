@@ -267,6 +267,11 @@ fn scan_at(
     if let Some(found) = origin.and_then(|o| scans::get(o, code.len())) {
         return (restore(code, ip0, &found), false);
     }
+    // Said before the work: the loader outside, which believes no scan made in here and does its
+    // own, does it meanwhile and not after.
+    if let Some(o) = origin {
+        crate::hostfs::scanned(o[0], code.len() as u64, o[0].wrapping_sub(offset));
+    }
     let hash = scans::hash(code);
     let (scan, found) = match scans::get(hash, code.len()) {
         Some(found) => (restore(code, ip0, &found), found),
@@ -279,7 +284,6 @@ fn scan_at(
     };
     if let Some(o) = origin {
         scans::put(o, code.len(), &found);
-        crate::hostfs::scanned(o[0], code.len() as u64, o[0].wrapping_sub(offset));
     }
     (scan, true)
 }
