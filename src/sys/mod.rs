@@ -494,7 +494,12 @@ fn on_the_file(nr: u64) -> bool {
 }
 
 fn run(nr: u64, a: [u64; 6]) -> i64 {
-    trace!("{}.{} call {nr}", tree::my(), threads::gettid());
+    trace!(
+        "{}.{} call {nr}({a:x?}){}",
+        tree::my(),
+        threads::gettid(),
+        path_of(nr, a)
+    );
     if on_the_file(nr) && crate::files::is_path(a[0]) {
         return -errno::EBADF;
     }

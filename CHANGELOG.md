@@ -46,6 +46,8 @@ All notable changes to this project are written here. The format follows
   becomes a signal and a process that was killed are reported, a fault in the loader or in
   Windows lists the functions of the loader it happened in, and a program ended by a fault says where
   it was and what is there.
+- The lines of `LOADER_TRACE` have the time, the same clock in all the processes, and those of a call that
+  begins have its arguments and path: what each thread waits in can be read.
 
 ### Changed
 

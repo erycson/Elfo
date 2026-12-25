@@ -121,7 +121,8 @@ fn nothing_can_be_touched_next_to_the_stack() {
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     let line = err.lines().find(|l| l.contains("dies of signal 11"));
     let line = line.unwrap_or_else(|| panic!("{}", describe(&out)));
-    assert!(line.starts_with("[trace] the first process, "), "{line}");
+    assert!(line.starts_with("[trace] "), "{line}");
+    assert!(line.contains(" the first process, "), "{line}");
     assert!(line.contains(" at rip 0x"), "{line}");
     assert!(line.ends_with(": nothing mapped"), "{line}");
 }
