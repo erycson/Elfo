@@ -29,6 +29,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- A Windows hook (and any program run in a job of its own) started for a detached container gets a console with no
+  window: Windows opened one with a window, and now and then ended the program with `STATUS_CONTROL_C_EXIT`
+  (`exit status -1073741510`), which failed the start.
 - The inodes that a listing of a directory gives (`d_ino`) are those that `stat` gives; they were only
   the position in the list. The listings of `/proc` have `.` and `..`, and its links the device of
   `/proc`.

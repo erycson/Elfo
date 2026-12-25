@@ -5,10 +5,11 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Console::GetConsoleCP;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -34,7 +35,15 @@ impl Job {
 
     /// Starts the command inside a job of its own: nothing it starts is left outside.
     pub fn spawn(command: &mut Command) -> std::io::Result<(Child, Job)> {
-        let child = command.creation_flags(CREATE_SUSPENDED).spawn()?;
+        let mut flags = CREATE_SUSPENDED;
+        // With no console (a detached container) Windows would open one for the program, with a
+        // window; when that console fails or is closed, the program ends with
+        // STATUS_CONTROL_C_EXIT. It gets one with no window, which what it starts shares.
+        // SAFETY: no preconditions.
+        if unsafe { GetConsoleCP() } == 0 {
+            flags |= CREATE_NO_WINDOW;
+        }
+        let child = command.creation_flags(flags).spawn()?;
         let job = Job::of(&child);
         // SAFETY: the handle of the child just started, suspended.
         unsafe { NtResumeProcess(child.as_raw_handle()) };
