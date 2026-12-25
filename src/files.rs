@@ -1038,68 +1038,81 @@ pub fn changes() -> Vec<(char, String)> {
     out
 }
 
-/// The entire RAM layer (except /dev and /proc), so `build` keeps what a `RUN` did.
-pub fn dump() -> Vec<crate::image::Node> {
+/// The names of the entire RAM layer (except /dev and /proc), so `build` keeps what a `RUN` did.
+pub fn all_names() -> Vec<String> {
+    with(|t| t.ram.paths("/").into_iter().filter(|c| shown(c)).collect())
+}
+
+/// An entry of the container's own filesystem taken out bit by bit: a file is not copied whole.
+/// Between two reads nothing of it is open here, so a `fork` in the middle inherits nothing.
+pub struct Taken {
+    /// What it is, with no content if it is a file.
+    pub node: crate::image::Node,
+    /// The bytes it had when it was taken: `read` gives this many, whatever happens to it.
+    pub size: u64,
+    /// The file (0 = not a file), kept as one on its way in a socket is.
+    file: u64,
+    at: u64,
+}
+
+/// The entry at `path`, if it is still there.
+pub fn take(path: &str) -> Option<Taken> {
     with(|t| {
-        let mut nodes = Vec::new();
-        for c in t.ram.paths("/") {
-            if c == "/"
-                || c == "/dev"
-                || c == "/proc"
-                || c.starts_with("/dev/")
-                || c.starts_with("/proc/")
-            {
-                continue;
-            }
-            let Some(e) = t.ram.get(&c) else { continue };
-            nodes.push(node_of(c, &e));
-        }
-        nodes
+        let e = t.ram.get(path)?;
+        let no = e.no();
+        let st = no.meta.stat(no.size());
+        let (size, file, data) = match &e {
+            RamEntry::File(n) => (n.size(), n.in_flight(), Vec::new()),
+            RamEntry::Link(_, target) => (0, 0, target.clone().into_bytes()),
+            RamEntry::Dir(_) => (0, 0, Vec::new()),
+        };
+        Some(Taken {
+            node: crate::image::Node {
+                path: path.to_string(),
+                mode: st.mode,
+                uid: st.uid,
+                gid: st.gid,
+                data: data.into(),
+            },
+            size,
+            file,
+            at: 0,
+        })
     })
 }
 
-fn node_of(path: String, e: &RamEntry) -> crate::image::Node {
-    let no = e.no();
-    let st = no.meta.stat(no.size());
-    let data = match e {
-        RamEntry::File(n) => {
-            let mut v = vec![0u8; n.size() as usize];
-            let read = n.read_at(0, &mut v);
-            v.truncate(read);
-            v
+impl io::Read for Taken {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = (self.size - self.at).min(buf.len() as u64) as usize;
+        if n > 0 {
+            let read = RamNode::safe(self.file).read_at(self.at, &mut buf[..n]);
+            // Cut short in the meantime: zeros.
+            buf[read..n].fill(0);
+            self.at += n as u64;
         }
-        RamEntry::Link(_, target) => target.clone().into_bytes(),
-        RamEntry::Dir(_) => Vec::new(),
-    };
-    crate::image::Node {
-        path,
-        mode: st.mode,
-        uid: st.uid,
-        gid: st.gid,
-        data: data.into(),
+        Ok(n)
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if self.file != 0 {
+            RamNode::release_in_flight(self.file);
+        }
     }
 }
 
 /// What the container changed against its image: the `docker diff` list without the entries
-/// `skip` refuses, and the content of the added and changed ones. This is the writable layer.
-pub fn export_changes(
-    skip: &dyn Fn(&str) -> bool,
-) -> (Vec<(char, String)>, Vec<crate::image::Node>) {
-    let list: Vec<(char, String)> = changes().into_iter().filter(|(_, p)| !skip(p)).collect();
-    let nodes = with(|t| {
-        list.iter()
-            .filter(|(k, _)| *k != 'D')
-            .filter_map(|(_, p)| t.ram.get(p).map(|e| node_of(p.clone(), &e)))
-            .collect()
-    });
-    (list, nodes)
+/// `skip` refuses. With the content of the added and changed ones, this is the writable layer.
+pub fn layer_changes(skip: &dyn Fn(&str) -> bool) -> Vec<(char, String)> {
+    changes().into_iter().filter(|(_, p)| !skip(p)).collect()
 }
 
 /// A number that changes whenever the writable layer does (paths, sizes and times).
 pub fn changes_signature(skip: &dyn Fn(&str) -> bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let list: Vec<(char, String)> = changes().into_iter().filter(|(_, p)| !skip(p)).collect();
+    let list = layer_changes(skip);
     with(|t| {
         for (k, p) in &list {
             (k, p).hash(&mut h);
@@ -1173,6 +1186,7 @@ pub fn seed(
     let key = norm(path).ok_or_else(|| format!("invalid path in image: {path}"))?;
     let failed = |e: i64| format!("{path}: errno {}", -e);
     let no = RamNode::with_mode(mode).map_err(failed)?;
+    no.define_cached(crate::ram::on_disk(&key));
     no.meta.change(|a| {
         a.uid = uid;
         a.gid = gid;

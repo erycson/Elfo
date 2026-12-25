@@ -31,6 +31,11 @@ fn mounted(path: &str) -> Option<(&'static (String, u64), &str)> {
         })
 }
 
+/// Whether a file made at `path` would be on a disk on Linux: not in a `tmpfs`, nor in /dev.
+pub fn on_disk(path: &str) -> bool {
+    !path.starts_with("/dev/") && mounted(path).is_none() && !crate::layer::in_tmpfs(path)
+}
+
 /// The size of the /dev/shm that another container of the IPC namespace mounted.
 pub fn shared_shm_size() -> Option<u64> {
     Some(SHM_SIZE.load(Ordering::Relaxed)).filter(|&n| n != 0)
@@ -164,7 +169,11 @@ impl Space {
     pub fn node(self, path: &str, mode: u32) -> Result<Arc<RamNode>, i64> {
         match mounted(path) {
             Some((m, _)) => Space(m.1).file(mode),
-            None => RamNode::with_mode(mode),
+            None => {
+                let no = RamNode::with_mode(mode)?;
+                no.define_cached(on_disk(path));
+                Ok(no)
+            }
         }
     }
 

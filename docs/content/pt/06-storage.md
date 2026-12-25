@@ -26,7 +26,7 @@ Um valor `/` coloca tudo na RAM. Se `ELFO_TMPFS` estiver ausente, tudo fica em d
 
 ## Modo contêiner
 
-Em `elfo run <image>`, o sistema de arquivos da imagem é carregado na memória do loader. Um contêiner com registro (`run` com opções, `create`, Compose) salva o que altera como camada gravável (`layer.tar` e `layer.changes`), então `stop` e `start` o mantêm; `rm` e `--rm` a descartam. A forma curta `elfo run <image>` não guarda nada. Para compartilhar dados ou mantê-los após o `rm`, monte um volume ou um bind mount.
+Em `elfo run <image>`, o sistema de arquivos da imagem é carregado na memória do loader. Um contêiner com registro (`run` com opções, `create`, Compose) salva o que altera como camada gravável (`layer.tar` e `layer.changes`), então `stop` e `start` o mantêm; `rm` e `--rm` a descartam. A forma curta `elfo run <image>` não guarda nada. Até lá, as alterações ocupam espaço do arquivo de paginação do Windows, não a memória de `-m`: um contêiner pode gravar arquivos maiores que o seu limite, desde que o Windows tenha espaço para eles (RAM mais arquivo de paginação). Para compartilhar dados ou mantê-los após o `rm`, monte um volume ou um bind mount.
 
 ### Volumes
 

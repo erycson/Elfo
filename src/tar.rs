@@ -1,6 +1,8 @@
 //! Tar archives (ustar, with the pax and GNU long-name headers): the format of the layers
 //! of an OCI image and of the container that holds them.
 
+use std::io::{self, Read, Write};
+
 /// A tar entry.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Item {
@@ -25,7 +27,7 @@ fn text_of(b: &[u8]) -> String {
 }
 
 /// A uid or gid field. `docker save` writes zero as an all-NUL field, which is not octal.
-fn owner(field: &[u8], read: impl FnOnce() -> std::io::Result<u64>) -> Result<u32, String> {
+fn owner(field: &[u8], read: impl FnOnce() -> io::Result<u64>) -> Result<u32, String> {
     if field.iter().all(|&c| c == 0 || c == b' ') {
         return Ok(0);
     }
@@ -53,7 +55,7 @@ pub enum Data {
 /// The entries of a tar without copying their content (`Item::data` comes empty).
 pub fn entries(b: &[u8]) -> Result<Vec<(Item, Data)>, String> {
     let mut items = Vec::new();
-    let mut file = ::tar::Archive::new(std::io::Cursor::new(b));
+    let mut file = ::tar::Archive::new(io::Cursor::new(b));
     for e in file.entries_with_seek().map_err(|e| format!("tar: {e}"))? {
         let mut e = e.map_err(|e| format!("tar: {e}"))?;
         let h = e.header();
@@ -90,7 +92,7 @@ pub fn entries(b: &[u8]) -> Result<Vec<(Item, Data)>, String> {
             Some(end) if kind != b'S' => Data::At(at..end),
             _ => {
                 let mut v = Vec::new();
-                std::io::Read::read_to_end(&mut e, &mut v).map_err(|e| format!("tar: {e}"))?;
+                e.read_to_end(&mut v).map_err(|e| format!("tar: {e}"))?;
                 Data::Own(v)
             }
         };
@@ -99,82 +101,115 @@ pub fn entries(b: &[u8]) -> Result<Vec<(Item, Data)>, String> {
     Ok(items)
 }
 
+fn builder<W: Write>(to: W) -> ::tar::Builder<W> {
+    let mut b = ::tar::Builder::new(to);
+    b.mode(::tar::HeaderMode::Deterministic);
+    b
+}
+
+/// Adds `i` to the archive, a file with the `size` bytes that `data` gives (and not `i.data`).
+fn append<W: Write>(
+    b: &mut ::tar::Builder<W>,
+    i: &Item,
+    size: u64,
+    data: impl Read,
+) -> io::Result<()> {
+    let mut h = ::tar::Header::new_ustar();
+    h.set_entry_type(::tar::EntryType::new(i.kind));
+    h.set_mode(i.mode & 0o7777);
+    h.set_mtime(0);
+    let big = |v: u32| v > 0o777_7777;
+    if big(i.uid) || big(i.gid) {
+        let mut ext = Vec::new();
+        if big(i.uid) {
+            ext.push(("uid", i.uid.to_string()));
+        }
+        if big(i.gid) {
+            ext.push(("gid", i.gid.to_string()));
+        }
+        b.append_pax_extensions(ext.iter().map(|(k, v)| (*k, v.as_bytes())))?;
+    }
+    h.set_uid(u64::from(i.uid.min(0o777_7777)));
+    h.set_gid(u64::from(i.gid.min(0o777_7777)));
+    h.set_size(if i.kind == FILE { size } else { 0 });
+    // A backslash is part of a name in Linux, but the archive library takes it for a
+    // separator on Windows: such names go as they are, in the pax header.
+    if i.path.contains('\\') || i.target.contains('\\') {
+        return append_verbatim(b, h, i, data);
+    }
+    match i.kind {
+        LINK | HARDLINK => b.append_link(&mut h, &i.path, &i.target),
+        FILE => b.append_data(&mut h, &i.path, data),
+        _ => b.append_data(&mut h, &i.path, io::empty()),
+    }
+}
+
+fn append_verbatim<W: Write>(
+    b: &mut ::tar::Builder<W>,
+    mut h: ::tar::Header,
+    i: &Item,
+    data: impl Read,
+) -> io::Result<()> {
+    let link = matches!(i.kind, LINK | HARDLINK);
+    let mut ext = vec![("path", i.path.as_bytes())];
+    if link {
+        ext.push(("linkpath", i.target.as_bytes()));
+    }
+    b.append_pax_extensions(ext)?;
+    // The names in the header are only for readers that ignore pax.
+    let short = |field: &mut [u8], s: &str| {
+        for (to, from) in field.iter_mut().zip(s.replace('\\', "_").bytes()) {
+            *to = from;
+        }
+    };
+    short(&mut h.as_old_mut().name, &i.path);
+    if link {
+        short(&mut h.as_old_mut().linkname, &i.target);
+    }
+    h.set_cksum();
+    if i.kind == FILE {
+        b.append(&h, data)
+    } else {
+        b.append(&h, io::empty())
+    }
+}
+
 /// Builds a tar in memory. The modification time is always zero: the same entry yields the
 /// same bytes (and the same digest).
 pub struct Writer(::tar::Builder<Vec<u8>>);
 
 impl Default for Writer {
     fn default() -> Self {
-        let mut b = ::tar::Builder::new(Vec::new());
-        b.mode(::tar::HeaderMode::Deterministic);
-        Writer(b)
+        Writer(builder(Vec::new()))
     }
 }
 
 impl Writer {
     pub fn write(&mut self, i: &Item) {
-        let mut h = ::tar::Header::new_ustar();
-        h.set_entry_type(::tar::EntryType::new(i.kind));
-        h.set_mode(i.mode & 0o7777);
-        h.set_mtime(0);
-        let big = |v: u32| v > 0o777_7777;
-        if big(i.uid) || big(i.gid) {
-            let mut ext = Vec::new();
-            if big(i.uid) {
-                ext.push(("uid", i.uid.to_string()));
-            }
-            if big(i.gid) {
-                ext.push(("gid", i.gid.to_string()));
-            }
-            self.0
-                .append_pax_extensions(ext.iter().map(|(k, v)| (*k, v.as_bytes())))
-                .expect("write to memory");
-        }
-        h.set_uid(u64::from(i.uid.min(0o777_7777)));
-        h.set_gid(u64::from(i.gid.min(0o777_7777)));
-        h.set_size(if i.kind == FILE {
-            i.data.len() as u64
-        } else {
-            0
-        });
-        // A backslash is part of a name in Linux, but the archive library takes it for a
-        // separator on Windows: such names go as they are, in the pax header.
-        if i.path.contains('\\') || i.target.contains('\\') {
-            return self.write_verbatim(h, i);
-        }
-        match i.kind {
-            LINK | HARDLINK => self.0.append_link(&mut h, &i.path, &i.target),
-            FILE => self.0.append_data(&mut h, &i.path, i.data.as_slice()),
-            _ => self.0.append_data(&mut h, &i.path, std::io::empty()),
-        }
-        .expect("write to memory");
-    }
-
-    fn write_verbatim(&mut self, mut h: ::tar::Header, i: &Item) {
-        let link = matches!(i.kind, LINK | HARDLINK);
-        let mut ext = vec![("path", i.path.as_bytes())];
-        if link {
-            ext.push(("linkpath", i.target.as_bytes()));
-        }
-        self.0.append_pax_extensions(ext).expect("write to memory");
-        // The names in the header are only for readers that ignore pax.
-        let short = |field: &mut [u8], s: &str| {
-            for (to, from) in field.iter_mut().zip(s.replace('\\', "_").bytes()) {
-                *to = from;
-            }
-        };
-        short(&mut h.as_old_mut().name, &i.path);
-        if link {
-            short(&mut h.as_old_mut().linkname, &i.target);
-        }
-        h.set_cksum();
-        let data: &[u8] = if i.kind == FILE { &i.data } else { &[] };
-        self.0.append(&h, data).expect("write to memory");
+        append(&mut self.0, i, i.data.len() as u64, i.data.as_slice()).expect("write to memory");
     }
 
     /// End of archive: two zeroed blocks.
     pub fn close(self) -> Vec<u8> {
         self.0.into_inner().expect("write to memory")
+    }
+}
+
+/// The same archive, byte for byte, written as it is made: no file has to fit in memory.
+pub struct Stream<W: Write>(::tar::Builder<W>);
+
+impl<W: Write> Stream<W> {
+    pub fn new(to: W) -> Self {
+        Stream(builder(to))
+    }
+
+    /// An entry whose content is the `size` bytes that `data` gives.
+    pub fn write(&mut self, i: &Item, size: u64, data: impl Read) -> io::Result<()> {
+        append(&mut self.0, i, size, data)
+    }
+
+    pub fn close(self) -> io::Result<W> {
+        self.0.into_inner()
     }
 }
 
@@ -241,6 +276,12 @@ mod tests {
         assert_eq!(read(&t).unwrap(), items);
         // Equal again, byte for byte: the layer digest is stable.
         assert_eq!(t, mount(&items));
+        let mut stream = Stream::new(Vec::new());
+        for i in &items {
+            let size = i.data.len() as u64;
+            stream.write(i, size, i.data.as_slice()).unwrap();
+        }
+        assert_eq!(t, stream.close().unwrap());
         // A flipped bit in the header breaks the checksum.
         t[10] ^= 1;
         assert!(read(&t).is_err());

@@ -43,7 +43,7 @@ Job 使用以下限制：`JOB_OBJECT_LIMIT_PROCESS_MEMORY`、`JOB_OBJECT_LIMIT_A
 `run <image>` 从 manifest 中设置它们（`mem_limit`、`pids_limit`、CPU 相关键和 `deploy.resources.limits`），`update` 可以在容器运行时修改。
 
 !!! note "内存限制作用于整个容器"
-    显式设置的限制（`-m`、`mem_limit`、`update`、`ELFO_LIMIT_MEMORY`）是覆盖容器所有进程的 cgroup。Windows 内核用硬性工作集上限把它们的物理内存压在限制之内，因此永远不会超出；放不下的部分换出到页面文件，最多为 `--memory-swap` 给出的 swap（未指定时与限制相同，`-1` 表示不设上限）。超过内存加 swap 后，OOM killer 杀死 badness（大小和 `oom_score_adj`）最高的进程，该进程以 137 退出，置位 `OOMKilled` 并发出 `oom` 事件；使用 `--oom-kill-disable` 时则挂起它，直到 `update` 给出更多内存。程序映射但没有触碰的内存（线程栈、分配器的 arena）与 Linux 一样不计入：Job 的按进程提交上限从不低于默认的一半物理内存。没有显式限制时，只有它生效。
+    显式设置的限制（`-m`、`mem_limit`、`update`、`ELFO_LIMIT_MEMORY`）是覆盖容器所有进程的 cgroup。Windows 内核用硬性工作集上限把它们的物理内存压在限制之内，因此永远不会超出；放不下的部分换出到页面文件，最多为 `--memory-swap` 给出的 swap（未指定时与限制相同，`-1` 表示不设上限）。超过内存加 swap 后，OOM killer 杀死 badness（大小和 `oom_score_adj`）最高的进程，该进程以 137 退出，置位 `OOMKilled` 并发出 `oom` 事件；使用 `--oom-kill-disable` 时则挂起它，直到 `update` 给出更多内存。程序映射但没有触碰的内存（线程栈、分配器的 arena）与 Linux 一样不计入：Job 的按进程提交上限从不低于默认的一半物理内存。容器写入自己根文件系统的文件即使被映射也不计入：它们相当于磁盘上的文件，Linux 会丢弃其页面，而不会为此杀死进程。`tmpfs` 或 `/dev/shm` 中的内容则与 Linux 一样计入。没有显式限制时，只有它生效。
 
 ### 卷与文件代理
 

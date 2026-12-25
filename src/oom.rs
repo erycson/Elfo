@@ -13,7 +13,7 @@
 //! * `--memory-reservation` is a hard working set minimum and `mem_swappiness` the memory priority
 //!   of the pages. Block I/O weights are shared out by the processes themselves (`blkio`).
 
-use crate::charge::{Account, EVENTS, Event, FREE};
+use crate::charge::{Account, EVENTS, Event, FREE, VIEWS};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::offset_of;
@@ -35,7 +35,8 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQueryEx,
+    MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_WRITECOPY,
+    PAGE_WRITECOPY, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetMappedFileNameW, K32GetProcessMemoryInfo, K32QueryWorkingSetEx, PROCESS_MEMORY_COUNTERS,
@@ -191,6 +192,8 @@ struct Process {
     answered: u64,
     /// `(faults, private, shared)` of the last look at every page.
     scanned: Option<(u32, usize, usize)>,
+    /// The first process, whose program has ended: see `Account::leaving`.
+    leaving: bool,
     suspended: bool,
 }
 
@@ -375,8 +378,11 @@ fn written(h: HANDLE, base: usize, size: usize, seen: &mut BTreeMap<usize, u64>)
 }
 
 /// `(private, shared)` bytes of memory that was touched, resident or paged out: what a cgroup
-/// charges. Image and file pages that are not resident are not charged (they are reclaimed).
-fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>) -> (usize, usize) {
+/// charges. The pages of files are not: Linux takes them back instead of killing for them. Those
+/// are the images, the files of the host and, among what the container has in memory, the files
+/// of its root (`section::CACHE` and the ranges in `cached`); what a private mapping of one of them
+/// changed is the process's.
+fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>, cached: &[(u64, u64)]) -> (usize, usize) {
     const BATCH: usize = 4096;
     let (mut private, mut shared) = (0usize, 0usize);
     // What is no longer committed drops out of the set.
@@ -394,6 +400,20 @@ fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>) -> (usize, usize) {
         let base = m.BaseAddress as usize;
         at = base.saturating_add(m.RegionSize);
         if m.State != MEM_COMMIT {
+            continue;
+        }
+        if m.Type == MEM_MAPPED
+            && (crate::section::CACHE.contains(&(base as u64))
+                || cached
+                    .iter()
+                    .any(|&(a, n)| (a..a + n).contains(&(base as u64))))
+        {
+            continue;
+        }
+        let copies = [PAGE_WRITECOPY, PAGE_EXECUTE_WRITECOPY];
+        let private_view = m.Type == MEM_MAPPED && copies.contains(&m.AllocationProtect);
+        // Windows shows a page of such a view that was not written with the protection it had.
+        if private_view && copies.contains(&m.Protect) {
             continue;
         }
         // A mapped section without a file is shared anonymous memory (tmpfs, /dev/shm).
@@ -427,6 +447,10 @@ fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>) -> (usize, usize) {
                 // SAFETY: the flags word of the union.
                 let v = unsafe { p.VirtualAttributes.Flags };
                 let valid = v & 1 != 0;
+                let common = v & (1 << 15) != 0;
+                if private_view && common {
+                    continue;
+                }
                 // Invalid pages say where they are: 0 is nowhere (never touched).
                 let location = (v >> 22) & 3;
                 let page = p.VirtualAddress as usize / PAGE;
@@ -436,7 +460,7 @@ fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>) -> (usize, usize) {
                     continue;
                 }
                 *seen.entry(group).or_default() |= bit;
-                if anonymous || v & (1 << 15) != 0 {
+                if !private_view && (anonymous || common) {
                     shared += PAGE;
                 } else {
                     private += PAGE;
@@ -479,6 +503,27 @@ fn read_u64(h: HANDLE, at: usize) -> Option<u64> {
         )
     };
     (ok != 0).then_some(v)
+}
+
+/// The files of the container's root the process has mapped to share: `(address, bytes)`.
+fn views(p: &Process) -> Vec<(u64, u64)> {
+    if p.account == 0 {
+        return Vec::new();
+    }
+    let n = read_u64(p.handle, p.account + offset_of!(Account, views)).unwrap_or(0) as usize;
+    let mut all = vec![(0u64, 0u64); n.min(VIEWS)];
+    // SAFETY: pairs of integers, as `Event` is, into an array of the size passed.
+    let ok = unsafe {
+        ReadProcessMemory(
+            p.handle,
+            (p.account + offset_of!(Account, cached)) as *const c_void,
+            all.as_mut_ptr().cast(),
+            size_of_val(&all[..]),
+            std::ptr::null_mut(),
+        )
+    };
+    all.retain(|v| ok != 0 && v.0 != 0);
+    all
 }
 
 fn write_u64(h: HANDLE, at: usize, v: u64) {
@@ -712,6 +757,7 @@ impl Monitor {
                     read: 0,
                     answered: 0,
                     scanned: None,
+                    leaving: false,
                     suspended: false,
                 },
             );
@@ -874,6 +920,10 @@ impl Monitor {
         for p in self.processes.values_mut() {
             p.trimmed |= p.cap != 0 && p.private + p.shared + p.cap / 8 >= p.cap;
         }
+        for p in self.processes.values_mut().filter(|p| p.account != 0) {
+            let at = p.account + offset_of!(Account, leaving);
+            p.leaving = read_u64(p.handle, at).is_some_and(|v| v != 0);
+        }
         let trimmed = self.processes.values().any(|p| p.trimmed);
         // Below the memory limit even with everything committed touched: nothing can be swapped
         // out past it, so there is nothing to look for, resident or not.
@@ -885,7 +935,10 @@ impl Monitor {
             .unwrap_or(0);
         let ceiling = committed.saturating_add(shared_commit.max(most_shared));
         if ceiling <= bound.min(self.group.memory) || (ceiling <= bound && !trimmed) {
-            let resident = |(&pid, p): (&u32, &Process)| (pid, p.private, p.shared);
+            let resident = |(&pid, p): (&u32, &Process)| match p.leaving {
+                true => (pid, 0, 0),
+                false => (pid, p.private, p.shared),
+            };
             return Some(self.processes.iter().map(resident).collect());
         }
         if Instant::now() < self.scan_after {
@@ -896,16 +949,23 @@ impl Monitor {
             .processes
             .iter_mut()
             .map(|(&pid, p)| {
+                if p.leaving {
+                    return (pid, 0, 0);
+                }
                 if !p.trimmed {
                     return (pid, p.private, p.shared);
                 }
                 let (private, shared) = match p.scanned {
                     // No fault since the last look: nothing new was touched.
                     Some((faults, private, shared)) if faults == p.faults => (private, shared),
-                    _ => touched(p.handle, &mut p.seen),
+                    _ => {
+                        let cached = views(p);
+                        touched(p.handle, &mut p.seen, &cached)
+                    }
                 };
                 p.scanned = Some((p.faults, private, shared));
-                (pid, private.max(p.private), shared.max(p.shared))
+                // Resident shared pages may be of files, which do not count.
+                (pid, private.max(p.private), shared)
             })
             .collect();
         // A large container is not looked at more than half of the time.
@@ -958,7 +1018,7 @@ impl Monitor {
         // limit. -1000 is never killed.
         let victim = all
             .iter()
-            .filter(|p| !self.processes[&p.0].suspended)
+            .filter(|p| !self.processes[&p.0].suspended && !self.processes[&p.0].leaving)
             .filter_map(|p| {
                 let adj = self.adj_of(p.0);
                 (adj > -1000).then(|| {
@@ -1342,6 +1402,7 @@ mod tests {
             read: 0,
             answered: 0,
             scanned: Some((0, 60 << 20, 0)),
+            leaving: false,
             suspended: false,
         };
         let limits = ["memory", "memswap"].map(|k| (k.to_string(), (50 << 20).to_string()));

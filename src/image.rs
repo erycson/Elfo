@@ -162,37 +162,48 @@ fn digest(data: &[u8]) -> String {
 pub fn layer_of(nodes: &[Node]) -> Vec<u8> {
     let mut layer = tar::Writer::default();
     for n in nodes {
-        let (kind, name, target, data) = match n.mode & S_IFMT {
-            S_IFDIR => (
-                tar::DIR,
-                format!("{}/", &n.path[1..]),
-                String::new(),
-                Vec::new(),
-            ),
-            S_IFLNK => (
-                tar::LINK,
-                n.path[1..].to_string(),
-                String::from_utf8_lossy(&n.data).into_owned(),
-                Vec::new(),
-            ),
-            _ => (
-                tar::FILE,
-                n.path[1..].to_string(),
-                String::new(),
-                n.data.to_vec(),
-            ),
-        };
-        layer.write(&Item {
-            path: name,
-            kind,
-            mode: n.mode & 0o7777,
-            uid: n.uid,
-            gid: n.gid,
-            target,
-            data,
-        });
+        let mut item = item_of(n);
+        if item.kind == tar::FILE {
+            item.data = n.data.to_vec();
+        }
+        layer.write(&item);
     }
     layer.close()
+}
+
+/// The entry of a layer for `n`, without the content of a file.
+pub fn item_of(n: &Node) -> Item {
+    let name = &n.path[1..];
+    let (kind, path, target) = match n.mode & S_IFMT {
+        S_IFDIR => (tar::DIR, format!("{name}/"), String::new()),
+        S_IFLNK => (
+            tar::LINK,
+            name.to_string(),
+            String::from_utf8_lossy(&n.data).into_owned(),
+        ),
+        _ => (tar::FILE, name.to_string(), String::new()),
+    };
+    Item {
+        path,
+        kind,
+        mode: n.mode & 0o7777,
+        uid: n.uid,
+        gid: n.gid,
+        target,
+        data: Vec::new(),
+    }
+}
+
+/// The nodes of a layer that stays mapped at `layer`: their content is there, not copied.
+pub fn nodes_of(layer: &'static [u8]) -> Result<BTreeMap<String, Node>, String> {
+    let (items, data): (Vec<Item>, Vec<tar::Data>) = tar::entries(layer)?.into_iter().unzip();
+    let content = |k: usize| match &data[k] {
+        tar::Data::At(r) => Cow::Borrowed(&layer[r.clone()]),
+        tar::Data::Own(v) => Cow::Owned(v.clone()),
+    };
+    let mut map = BTreeMap::new();
+    apply_layer_with(&items, &content, &mut map)?;
+    Ok(map)
 }
 
 /// The OCI (and `docker save`) image with a single layer; `name` goes in as `RepoTags`.

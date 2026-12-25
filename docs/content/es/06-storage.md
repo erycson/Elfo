@@ -26,7 +26,7 @@ Un valor de `/` pone todo en RAM. Si `ELFO_TMPFS` no está definida, todo está 
 
 ## Modo contenedor
 
-En `elfo run <image>`, el sistema de archivos de la imagen se carga en la memoria del cargador. Un contenedor con registro (`run` con opciones, `create`, Compose) guarda lo que cambia como capa escribible (`layer.tar` y `layer.changes`), así que `stop` y `start` lo conservan; `rm` y `--rm` la descartan. La forma corta `elfo run <image>` no conserva nada. Para compartir datos o conservarlos tras `rm`, monta un volumen o un bind mount.
+En `elfo run <image>`, el sistema de archivos de la imagen se carga en la memoria del cargador. Un contenedor con registro (`run` con opciones, `create`, Compose) guarda lo que cambia como capa escribible (`layer.tar` y `layer.changes`), así que `stop` y `start` lo conservan; `rm` y `--rm` la descartan. La forma corta `elfo run <image>` no conserva nada. Hasta entonces, los cambios ocupan espacio del archivo de paginación de Windows, no la memoria de `-m`: un contenedor puede escribir archivos más grandes que su límite, siempre que Windows tenga sitio para ellos (RAM más archivo de paginación). Para compartir datos o conservarlos tras `rm`, monta un volumen o un bind mount.
 
 ### Volúmenes
 

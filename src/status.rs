@@ -614,28 +614,27 @@ fn kill_by_force(id: u32) {
         post_signal(&d, id, 9);
         // A first process stopped by a signal would not read it.
         crate::tree::wake(first_process(id));
-        wait_end(run(), Duration::from_secs(3));
+        wait_end(id, run(), Duration::from_secs(3));
     }
     if alive(run()) {
         crate::layer::checkpoint(id);
         terminate(first_process(id));
-        wait_end(run(), Duration::from_secs(5));
+        wait_end(id, run(), Duration::from_secs(5));
         terminate(run());
     }
     await_end(id);
 }
 
-fn wait_end(pid: u32, patience: Duration) {
-    let limit = Instant::now() + patience;
-    while alive(pid) && Instant::now() < limit {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+/// Waits for process `pid` of container `id` to end, longer than `patience` only while the
+/// container writes its layer: Docker has it on the disk already, and here it is lost if cut.
+fn wait_end(id: u32, pid: u32, patience: Duration) {
+    crate::layer::wait(supervised(id).unwrap_or(id), patience, || !alive(pid));
 }
 
 /// Waits for the loader of container `id` to leave, ending it if it stays.
 fn await_end(id: u32) {
     // With a supervisor, the supervisor leaves by itself when it sees `stopped`.
-    wait_end(id, Duration::from_secs(5));
+    wait_end(id, id, Duration::from_secs(5));
     terminate(id);
     // With no loader left to record the end, the listing does.
     let _ = list();

@@ -26,7 +26,7 @@ elfo fixtures\alpine-dyn\busybox sh -c "echo x > /tmp/a"
 
 ## 容器模式
 
-在 `elfo run <image>` 中，镜像的文件系统被加载到加载器的内存中。有记录的容器（带选项的 `run`、`create`、Compose）会把它的更改保存为可写层（`layer.tar` 和 `layer.changes`），因此 `stop` 和 `start` 之后仍然保留；`rm` 和 `--rm` 会丢弃它。简短形式 `elfo run <image>` 不保留任何内容。要共享数据或在 `rm` 之后保留数据，请挂载卷或 bind mount。
+在 `elfo run <image>` 中，镜像的文件系统被加载到加载器的内存中。有记录的容器（带选项的 `run`、`create`、Compose）会把它的更改保存为可写层（`layer.tar` 和 `layer.changes`），因此 `stop` 和 `start` 之后仍然保留；`rm` 和 `--rm` 会丢弃它。简短形式 `elfo run <image>` 不保留任何内容。在此之前，这些更改占用的是 Windows 页面文件空间，而不是 `-m` 的内存：只要 Windows 有足够空间（物理内存加页面文件），容器就可以写入大于其限制的文件。要共享数据或在 `rm` 之后保留数据，请挂载卷或 bind mount。
 
 ### 卷
 

@@ -372,13 +372,17 @@ pub fn start() {
 /// it drops it, as on Linux, and `stop` kills after the grace period).
 fn control() {
     let watch = crate::status::DirWatch::new(&crate::status::ctl_dir());
-    let mut saved = Instant::now();
+    const PAUSE: Duration = Duration::from_secs(5);
+    let (mut saved, mut pause) = (Instant::now(), PAUSE);
     loop {
         watch.wait(Duration::from_millis(250));
         let _p = crate::threads::port_host();
-        if saved.elapsed() >= Duration::from_secs(5) {
-            saved = Instant::now();
+        if saved.elapsed() >= pause {
+            let start = Instant::now();
             crate::layer::autosave();
+            saved = Instant::now();
+            // Large files are not written over and over while they change.
+            pause = PAUSE.max(start.elapsed() * 10);
         }
         deliver(&crate::status::take_signals());
         crate::requests::poll();

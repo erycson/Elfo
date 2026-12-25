@@ -8,7 +8,8 @@ All notable changes to this project are written here. The format follows
 
 ### Added
 
-- `prctl(PR_SET_CHILD_SUBREAPER)` and `PR_GET_CHILD_SUBREAPER`: the orphans below a subreaper become its\n  children, running or already ended, and it waits for them.
+- `prctl(PR_SET_CHILD_SUBREAPER)` and `PR_GET_CHILD_SUBREAPER`: the orphans below a subreaper become its
+  children, running or already ended, and it waits for them.
 - `/proc/<pid>` of itself and of the other processes of a container: `maps`, `smaps`, `smaps_rollup`, `limits`,
   `fd/`, `fdinfo/`, `cgroup`, `auxv`, `io` (counted), `ns/` and a fuller `status`; `oom_score` is computed as
   Linux does.
@@ -120,9 +121,23 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
-- A `NETLINK_KOBJECT_UEVENT` socket (the udev monitor) opens and binds, as in a Docker container, and\n  never receives an event.
-- A container that was created and never started has its working folder, as with Docker: `diff`,\n  `cp`, `export` and `commit` see it.
-- `pids.current` and `--pids-limit` count a child that ended until it is reaped. `--ulimit nproc` counts the\n  tasks of the real user, threads included, and does not hold root (nor `CAP_SYS_ADMIN` or\n  `CAP_SYS_RESOURCE`), as on Linux. A program run without a container keeps the limits it sets.
+- With `--memory`, a container that wrote large files to its own root exited with 137, and lost all it
+  had written, though its program had ended well: saving the files made copies of them in memory,
+  and the OOM killer ended the container for it, also every few seconds while it ran, at `stop` and
+  at `kill`. The files now go to the disk piece by piece, `--rm` saves nothing, and what is left to
+  do after the program ends is not held to its limit. `cp`, `export`, `commit` and the start of a
+  stopped container do not hold the files in memory either.
+- Files in a container's own root no longer count against `--memory`, as page cache does not on Linux:
+  a program could be killed for writing a file larger than the limit. `tmpfs`, `/dev/shm`, memfds
+  and shared anonymous memory count as before.
+- A container that takes long to save its files at `stop` or `kill` is waited for while it does.
+- A `NETLINK_KOBJECT_UEVENT` socket (the udev monitor) opens and binds, as in a Docker container, and
+  never receives an event.
+- A container that was created and never started has its working folder, as with Docker: `diff`,
+  `cp`, `export` and `commit` see it.
+- `pids.current` and `--pids-limit` count a child that ended until it is reaped. `--ulimit nproc` counts the
+  tasks of the real user, threads included, and does not hold root (nor `CAP_SYS_ADMIN` or
+  `CAP_SYS_RESOURCE`), as on Linux. A program run without a container keeps the limits it sets.
 - `process_vm_writev` wrote into read-only and executable memory, past the check of the code for
   system calls. It now honours the page protections of the target, as on Linux, moves what comes
   before the first page it may not access, and asks for the permission to trace it (`EPERM`).

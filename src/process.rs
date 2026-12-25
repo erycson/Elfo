@@ -10,7 +10,7 @@ use crate::{futex, mem, signals, threads, trace, tree};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
 use windows_sys::Win32::Foundation::{
@@ -892,6 +892,20 @@ fn end(code: u32) -> ! {
     // Before anyone can learn of this end: a subreaper that waits for it looks for them next.
     give_children_away();
     if !CLONED.load(Ordering::Relaxed) {
+        // A `kill` from outside may find the program already at its end: that end goes on.
+        static ENDING: AtomicU32 = AtomicU32::new(0);
+        // SAFETY: a thread number, never 0.
+        let me = unsafe { GetCurrentThreadId() };
+        match ENDING.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {}
+            // This very end failed: there is no more to do.
+            // SAFETY: ends the whole process.
+            Err(by) if by == me => unsafe { ExitProcess(code) },
+            Err(_) => loop {
+                threads::run_blocking(|| std::thread::sleep(std::time::Duration::from_secs(1)));
+            },
+        }
+        crate::charge::leaving();
         crate::tty::restore();
         // Before anything of the container is written back or saved: the others could still write.
         tree::end_others();
@@ -920,15 +934,13 @@ fn end(code: u32) -> ! {
     // Dockerfile `build`: whatever the RUN left in RAM becomes the next layer.
     if !CLONED.load(Ordering::Relaxed)
         && let Some(p) = std::env::var_os("ELFO_DUMP")
+        && let Err(e) = crate::layer::write_all(p.as_ref())
     {
-        let layer = crate::image::layer_of(&crate::files::dump());
-        if let Err(e) = std::fs::write(&p, layer) {
-            eprintln!("[loader] ELFO_DUMP: {e}");
-        }
+        eprintln!("[loader] ELFO_DUMP: {e}");
     }
     // The writable layer stays with the container record.
     if !CLONED.load(Ordering::Relaxed) {
-        crate::layer::save();
+        crate::layer::save_last();
         if !crate::sandbox::is_child()
             && let Some(id) = crate::status::current_id()
         {

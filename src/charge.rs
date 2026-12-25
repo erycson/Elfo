@@ -63,6 +63,18 @@ pub struct Event {
     pub len: AtomicU64,
 }
 
+impl Event {
+    const fn none() -> Event {
+        Event {
+            addr: AtomicU64::new(0),
+            len: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Mappings of files the killer is told of. What does not fit is charged.
+pub const VIEWS: usize = 2048;
+
 /// Read, and `done` written, by the parent through the address the process gives it.
 #[repr(C)]
 pub struct Account {
@@ -78,7 +90,14 @@ pub struct Account {
     pub ack: AtomicU64,
     /// Times Windows refused memory to the process and it asked for the killer.
     pub refused: AtomicU64,
+    /// Not zero in the first process of the container once its program has ended: what is left
+    /// is the loader putting things away, which no limit of the program is to kill.
+    pub leaving: AtomicU64,
     pub events: [Event; EVENTS],
+    /// Entries of `cached` that were ever used.
+    pub views: AtomicU64,
+    /// Where the program mapped files that are cache on Linux (`addr` 0 = free).
+    pub cached: [Event; VIEWS],
 }
 
 pub static ACCOUNT: Account = Account {
@@ -88,12 +107,10 @@ pub static ACCOUNT: Account = Account {
     owner: AtomicU64::new(0),
     ack: AtomicU64::new(0),
     refused: AtomicU64::new(0),
-    events: [const {
-        Event {
-            addr: AtomicU64::new(0),
-            len: AtomicU64::new(0),
-        }
-    }; EVENTS],
+    leaving: AtomicU64::new(0),
+    events: [const { Event::none() }; EVENTS],
+    views: AtomicU64::new(0),
+    cached: [const { Event::none() }; VIEWS],
 };
 
 /// One writer at a time. Not a `Mutex`: a forked child starts it again.
@@ -129,6 +146,39 @@ pub fn publish() -> bool {
     ACCOUNT.ack.store(ack as u64, SeqCst);
     ACCOUNT.owner.store(pid, SeqCst);
     before == 0
+}
+
+/// The first process of the container is about to end.
+pub fn leaving() {
+    ACCOUNT.leaving.store(1, SeqCst);
+}
+
+/// The program has `[addr, addr + len)` mapped, to share, from a file that is cache on Linux: no
+/// process is killed for its pages. Only called with the lock of the mappings held.
+pub fn cached(addr: u64, len: u64) {
+    let used = ACCOUNT.views.load(SeqCst) as usize;
+    let free = ACCOUNT.cached[..used]
+        .iter()
+        .position(|v| v.addr.load(SeqCst) == 0)
+        .unwrap_or(used);
+    let Some(v) = ACCOUNT.cached.get(free) else {
+        return;
+    };
+    v.len.store(len, SeqCst);
+    v.addr.store(addr, SeqCst);
+    if free == used {
+        ACCOUNT.views.store(used as u64 + 1, SeqCst);
+    }
+}
+
+/// The view at `addr` is about to go, if it was one of those.
+pub fn no_longer_cached(addr: u64) {
+    let used = ACCOUNT.views.load(SeqCst) as usize;
+    for v in &ACCOUNT.cached[..used] {
+        if v.addr.load(SeqCst) == addr {
+            v.addr.store(0, SeqCst);
+        }
+    }
 }
 
 pub fn on() -> bool {

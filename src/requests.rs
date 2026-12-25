@@ -4,10 +4,12 @@
 //! up and answers in `.out`, `.err` and, last, `.exit`.
 
 use crate::files::{self, ops};
+use crate::layer::{PIECE, Unhurried};
 use crate::sys::errno::{EACCES, EBUSY, ENOENT, ENOTDIR};
 use crate::{process, status, tar};
 use serde_json::Value;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -164,8 +166,7 @@ fn diff(out: &Path) -> i32 {
 }
 
 fn dump(out: &Path) -> i32 {
-    let layer = crate::image::layer_of(&files::dump());
-    std::fs::write(out, layer).map_or(1, |()| 0)
+    crate::layer::write_all(out).map_or(1, |()| 0)
 }
 
 // ---- exec ----
@@ -453,20 +454,57 @@ fn list(path: &str) -> Vec<String> {
     names
 }
 
-fn walk(path: &str, name: &str, w: &mut tar::Writer) -> Result<(), String> {
+type Archive = tar::Stream<BufWriter<Unhurried>>;
+
+/// The `left` bytes of an open file of the container; zeros if it was cut short meanwhile.
+struct Content {
+    fd: u64,
+    left: u64,
+}
+
+impl Read for Content {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.left.min(buf.len() as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        let got = match files::read(self.fd, &mut buf[..n]) {
+            0 => {
+                buf[..n].fill(0);
+                n
+            }
+            r => usize::try_from(r).map_err(|_| io::Error::other(format!("errno {}", -r)))?,
+        };
+        self.left -= got as u64;
+        Ok(got)
+    }
+}
+
+impl Drop for Content {
+    fn drop(&mut self) {
+        files::close(self.fd);
+    }
+}
+
+fn walk(path: &str, name: &str, w: &mut Archive) -> Result<(), String> {
+    let written = |r: io::Result<()>| r.map_err(|e| format!("{path}: {e}"));
     let st =
         ops::stat_at(ops::AT_FDCWD, path, false).map_err(|e| format!("{path}: errno {}", -e))?;
     let mode = st.mode & 0o7777;
     match st.mode & files::S_IFMT {
         files::S_IFDIR => {
-            w.write(&tar::Item {
-                path: format!("{name}/"),
-                kind: tar::DIR,
-                mode,
-                uid: st.uid,
-                gid: st.gid,
-                ..tar::Item::default()
-            });
+            written(w.write(
+                &tar::Item {
+                    path: format!("{name}/"),
+                    kind: tar::DIR,
+                    mode,
+                    uid: st.uid,
+                    gid: st.gid,
+                    ..tar::Item::default()
+                },
+                0,
+                io::empty(),
+            ))?;
             for n in list(path) {
                 walk(
                     &format!("{}/{n}", path.trim_end_matches('/')),
@@ -478,28 +516,45 @@ fn walk(path: &str, name: &str, w: &mut tar::Writer) -> Result<(), String> {
         files::S_IFLNK => {
             let target =
                 ops::readlink(ops::AT_FDCWD, path).map_err(|e| format!("{path}: errno {}", -e))?;
-            w.write(&tar::Item {
-                path: name.to_string(),
-                kind: tar::LINK,
-                mode,
-                uid: st.uid,
-                gid: st.gid,
-                target,
-                data: Vec::new(),
-            });
+            written(w.write(
+                &tar::Item {
+                    path: name.to_string(),
+                    kind: tar::LINK,
+                    mode,
+                    uid: st.uid,
+                    gid: st.gid,
+                    target,
+                    data: Vec::new(),
+                },
+                0,
+                io::empty(),
+            ))?;
         }
         _ => {
-            let data = files::read_everything(ops::AT_FDCWD, path)
-                .map_err(|e| format!("{path}: errno {}", -e))?;
-            w.write(&tar::Item {
+            let file = tar::Item {
                 path: name.to_string(),
                 kind: tar::FILE,
                 mode,
                 uid: st.uid,
                 gid: st.gid,
-                data,
                 ..tar::Item::default()
-            });
+            };
+            // The files of /proc say 0, and are small.
+            if st.size == 0 {
+                let data = files::read_everything(ops::AT_FDCWD, path)
+                    .map_err(|e| format!("{path}: errno {}", -e))?;
+                return written(w.write(&file, data.len() as u64, data.as_slice()));
+            }
+            let fd = files::open_at(ops::AT_FDCWD, path, 0, 0);
+            if fd < 0 {
+                return Err(format!("{path}: errno {}", -fd));
+            }
+            let content = Content {
+                fd: fd as u64,
+                left: st.size,
+            };
+            let content = BufReader::with_capacity(PIECE, content);
+            written(w.write(&file, st.size, content))?;
         }
     }
     Ok(())
@@ -517,7 +572,10 @@ fn cp_out(req: &Value, out: &Path, err: &Path) -> i32 {
             trimmed.rsplit('/').next().unwrap_or("").to_string(),
         ),
     };
-    let mut w = tar::Writer::default();
+    let Ok(file) = File::create(out) else {
+        return 1;
+    };
+    let mut w: Archive = tar::Stream::new(BufWriter::with_capacity(PIECE, Unhurried(file)));
     let r = if root.is_empty() {
         let dir = if path.is_empty() { "/" } else { &path };
         list(dir)
@@ -527,7 +585,7 @@ fn cp_out(req: &Value, out: &Path, err: &Path) -> i32 {
         walk(&path, &root, &mut w)
     };
     match r {
-        Ok(()) => std::fs::write(out, w.close()).map_or(1, |()| 0),
+        Ok(()) => w.close().and_then(|mut f| f.flush()).map_or(1, |()| 0),
         Err(e) => fail(
             err,
             &format!("Could not find the file {path} in container: {e}"),
@@ -545,13 +603,16 @@ fn make_dirs(path: &str) {
 }
 
 fn cp_in(req: &Value, base: &Path, err: &Path) -> i32 {
+    let sent = base.with_extension("in");
+    let done = crate::layer::in_place(&sent, |bytes| put_in(req, bytes, err));
+    let _ = std::fs::remove_file(&sent);
+    done.unwrap_or_else(|| fail(err, "no data to copy"))
+}
+
+fn put_in(req: &Value, bytes: &[u8], err: &Path) -> i32 {
     let dest = req["path"].as_str().unwrap_or("/");
     let src_name = req["name"].as_str().unwrap_or("");
-    let Ok(bytes) = std::fs::read(base.with_extension("in")) else {
-        return fail(err, "no data to copy");
-    };
-    let _ = std::fs::remove_file(base.with_extension("in"));
-    let items = match tar::read(&bytes) {
+    let items = match tar::entries(bytes) {
         Ok(i) => i,
         Err(e) => return fail(err, &e),
     };
@@ -567,7 +628,11 @@ fn cp_in(req: &Value, base: &Path, err: &Path) -> i32 {
         }
     };
     make_dirs(&parent);
-    for it in items {
+    for (it, data) in items {
+        let data = match &data {
+            tar::Data::At(r) => &bytes[r.clone()],
+            tar::Data::Own(v) => v,
+        };
         let rel = it.path.trim_end_matches('/');
         let rel = match (&new_root, rel.split_once('/')) {
             (Some(n), Some((first, rest))) if first == src_name => format!("{n}/{rest}"),
@@ -603,8 +668,8 @@ fn cp_in(req: &Value, base: &Path, err: &Path) -> i32 {
                     return fail(err, &format!("{target}: errno {}", -fd));
                 }
                 let mut off = 0;
-                while off < it.data.len() {
-                    let n = files::write(fd as u64, &it.data[off..]);
+                while off < data.len() {
+                    let n = files::write(fd as u64, &data[off..]);
                     if n <= 0 {
                         break;
                     }

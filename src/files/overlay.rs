@@ -166,6 +166,8 @@ pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<
                 Ok(no) => no,
                 Err(e) => return Some(e),
             };
+            // It is on its way to the disk.
+            no.define_cached(true);
             r.add(Input {
                 key,
                 host,

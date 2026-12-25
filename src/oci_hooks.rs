@@ -14,7 +14,7 @@ use crate::{process, status};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -550,10 +550,16 @@ fn guest_name(name: &str) -> String {
         .collect()
 }
 
-fn hash(data: &[u8]) -> u64 {
+fn hash(file: &Path) -> std::io::Result<u64> {
+    use std::io::Read;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    data.hash(&mut h);
-    h.finish()
+    let (mut file, mut piece) = (File::open(file)?, vec![0; 256 << 10]);
+    loop {
+        match file.read(&mut piece)? {
+            0 => return Ok(h.finish()),
+            n => h.write(&piece[..n]),
+        }
+    }
 }
 
 impl View {
@@ -567,9 +573,8 @@ impl View {
             links: HashSet::new(),
         };
         // Parents come first.
-        let mut nodes = files::dump();
-        nodes.sort_by(|a, b| a.path.cmp(&b.path));
-        for n in nodes {
+        for mut entry in files::all_names().iter().filter_map(|p| files::take(p)) {
+            let n = entry.node.clone();
             if n.path == GUEST_DIR || n.path.starts_with("/.elfo-hooks/") {
                 continue;
             }
@@ -589,13 +594,19 @@ impl View {
             let dir = n.mode & S_IFMT == S_IFDIR;
             match n.mode & S_IFMT {
                 S_IFDIR => fs::create_dir_all(&at).map_err(|e| io(&at, e))?,
-                S_IFREG => fs::write(&at, &n.data).map_err(|e| io(&at, e))?,
+                S_IFREG => File::create(&at)
+                    .and_then(|mut f| std::io::copy(&mut entry, &mut f))
+                    .map(drop)
+                    .map_err(|e| io(&at, e))?,
                 _ => {
                     view.links.insert(n.path);
                     continue;
                 }
             }
-            let data = if dir { 0 } else { hash(&n.data) };
+            let data = match dir {
+                true => 0,
+                false => hash(&at).map_err(|e| io(&at, e))?,
+            };
             view.entries
                 .insert(n.path, (dir, data, n.mode, n.uid, n.gid));
         }
@@ -636,12 +647,12 @@ impl View {
                     }
                     (S_IFDIR | 0o755, Vec::new())
                 } else {
+                    if was.is_some_and(|w| !w.0 && hash(&e.path()).is_ok_and(|h| h == w.1)) {
+                        continue;
+                    }
                     let Ok(data) = fs::read(e.path()) else {
                         continue;
                     };
-                    if was.is_some_and(|w| !w.0 && w.1 == hash(&data)) {
-                        continue;
-                    }
                     let program = data.starts_with(b"\x7fELF") || data.starts_with(b"#!");
                     let new = if program { 0o755 } else { 0o644 };
                     let mode = was.filter(|w| !w.0).map_or(S_IFREG | new, |w| w.2);

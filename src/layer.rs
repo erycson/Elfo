@@ -5,20 +5,21 @@
 //! files and the list of deleted ones) as `elfo-layer-<id>.tar` and `.changes` in its control
 //! folder: when it ends, every few seconds while it runs, and when a `stop` or `kill` asks for it.
 //! Whoever outlives it (the broker, the stopper) moves them to `containers/<name>/layer.*`. The
-//! next start offers them back as `elfo-restore-<id>.*`.
+//! next start offers them back as `elfo-restore-<id>.*`. An `elfo-layer-<id>.none` says that nobody
+//! will (`--rm`), and nothing is written.
 
-use crate::image::Node;
-use crate::{containers, files, image, status, tar};
-use std::collections::BTreeMap;
+use crate::{containers, files, image, section, status, tar, threads};
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::System::Memory::PAGE_READONLY;
 
 /// Generated at every start; restoring an old copy would show stale addresses.
 const GENERATED: [&str; 3] = ["/etc/hosts", "/etc/resolv.conf", "/etc/hostname"];
 
 static TMPFS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static LAST: Mutex<Option<u64>> = Mutex::new(None);
 
 /// The `tmpfs` mounts: Docker does not keep their content.
 pub fn set_tmpfs(paths: &[String]) {
@@ -28,14 +29,18 @@ pub fn set_tmpfs(paths: &[String]) {
         .collect();
 }
 
+/// Whether `path` is a `tmpfs` mount or is in one.
+pub fn in_tmpfs(path: &str) -> bool {
+    TMPFS.lock().expect("layer mutex poisoned").iter().any(|t| {
+        path == t
+            || path
+                .strip_prefix(t.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+    })
+}
+
 fn skipped(path: &str) -> bool {
-    GENERATED.contains(&path)
-        || TMPFS.lock().expect("layer mutex poisoned").iter().any(|t| {
-            path == t
-                || path
-                    .strip_prefix(t.as_str())
-                    .is_some_and(|r| r.starts_with('/'))
-        })
+    GENERATED.contains(&path) || in_tmpfs(path)
 }
 
 fn stash(dir: &Path, id: u32, kind: &str, ext: &str) -> PathBuf {
@@ -61,32 +66,139 @@ fn write_atomic(path: &Path, data: &[u8]) -> bool {
     std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }
 
+/// The size of what goes through memory at a time.
+pub const PIECE: usize = 1 << 20;
+
+/// A file being written by a thread of the loader: a `fork` does not wait for the disk.
+pub struct Unhurried(pub File);
+
+impl Write for Unhurried {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        threads::run_blocking(|| self.0.write(data))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes the entries `paths` of the container as a layer. The files go through piece by piece:
+/// the layer may be larger than the memory the container is allowed.
+fn write_tar(to: &Path, paths: impl Iterator<Item = impl AsRef<str>>) -> io::Result<()> {
+    let file = Unhurried(File::create(to)?);
+    let mut layer = tar::Stream::new(BufWriter::with_capacity(PIECE, file));
+    let mut piece = vec![0; PIECE];
+    for path in paths {
+        // One deleted since it was listed is not there: a reader finds no content for it.
+        let Some(entry) = files::take(path.as_ref()) else {
+            continue;
+        };
+        let (item, size) = (image::item_of(&entry.node), entry.size);
+        let content = Pieces {
+            from: entry,
+            piece: &mut piece,
+            at: 0,
+            end: 0,
+        };
+        layer.write(&item, size, content)?;
+    }
+    layer.close()?.flush()
+}
+
+/// Reads `from` a whole `piece` at a time: each read of it looks the file up.
+struct Pieces<'a> {
+    from: files::Taken,
+    piece: &'a mut [u8],
+    at: usize,
+    end: usize,
+}
+
+impl Read for Pieces<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.at == self.end {
+            (self.at, self.end) = (0, self.from.read(self.piece)?);
+        }
+        let n = buf.len().min(self.end - self.at);
+        buf[..n].copy_from_slice(&self.piece[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Everything the container's filesystem has, as a single layer.
+pub fn write_all(to: &Path) -> io::Result<()> {
+    write_tar(to, files::all_names().iter())
+}
+
+/// Writes the layer and then its list, which is what tells a reader that the layer is complete.
+fn write_layer(layer: &Path, list_file: &Path) -> bool {
+    let list = files::layer_changes(&skipped);
+    let part = layer.with_extension("part");
+    let there = list.iter().filter(|(k, _)| *k != 'D').map(|(_, p)| p);
+    if write_tar(&part, there).is_err() {
+        let _ = std::fs::remove_file(&part);
+        return false;
+    }
+    std::fs::rename(&part, layer).is_ok() && write_atomic(list_file, changes_text(&list).as_bytes())
+}
+
+/// Held by the thread that writes the layer; the state of the files at the last `autosave`.
+fn saving() -> MutexGuard<'static, Option<u64>> {
+    static SAVING: Mutex<Option<u64>> = Mutex::new(None);
+    // Whoever has it may be waiting for a fork, and the fork for this thread.
+    threads::run_blocking(|| SAVING.lock().expect("layer mutex poisoned"))
+}
+
+/// Whether anybody will want the layer: a `--rm` container goes with its files.
+fn kept(id: u32) -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    *KEPT.get_or_init(|| !stash(&status::ctl_dir(), id, "layer", "none").exists())
+}
+
+fn save_as(id: u32) -> bool {
+    let dir = status::ctl_dir();
+    write_layer(
+        &stash(&dir, id, "layer", "tar"),
+        &stash(&dir, id, "layer", "changes"),
+    )
+}
+
 /// The container writes its layer (called inside the container).
 pub fn save() -> bool {
     let Some(id) = status::current_id() else {
         return false;
     };
-    let dir = status::ctl_dir();
-    let (list, nodes) = files::export_changes(&skipped);
-    let layer = image::layer_of(&nodes);
-    // The list goes last: it is what tells a reader that the layer is complete.
-    write_atomic(&stash(&dir, id, "layer", "tar"), &layer)
-        && write_atomic(
-            &stash(&dir, id, "layer", "changes"),
-            changes_text(&list).as_bytes(),
-        )
+    let _alone = saving();
+    !kept(id) || save_as(id)
+}
+
+/// The same, as the container ends: nobody writes it again.
+pub fn save_last() {
+    if let Some(id) = status::current_id().filter(|&id| kept(id)) {
+        let alone = saving();
+        save_as(id);
+        std::mem::forget(alone);
+    }
 }
 
 /// Every few seconds, inside the container: saves the layer if it changed since the last time.
 pub fn autosave() {
-    if status::current_id().is_none() {
+    let Some(id) = status::current_id().filter(|&id| kept(id)) else {
         return;
-    }
+    };
+    let mut last = saving();
     let sig = files::changes_signature(&skipped);
-    let mut last = LAST.lock().expect("layer mutex poisoned");
-    if *last != Some(sig) && save() {
+    if *last != Some(sig) && save_as(id) {
         *last = Some(sig);
     }
+}
+
+/// How far container `id` is in writing its layer: a number that moves while it does.
+fn progress(id: u32) -> u64 {
+    status::get(id, "ctl_dir").map_or(0, |ctl| {
+        let part = stash(Path::new(&ctl), id, "layer", "part");
+        std::fs::metadata(part).map_or(0, |m| m.len())
+    })
 }
 
 /// Moves what the container saved into its record (by whoever outlives it).
@@ -95,8 +207,7 @@ pub fn collect(id: u32) {
         return;
     };
     let ctl = PathBuf::from(ctl);
-    let keep =
-        containers::exists(&name) && containers::spec(&name).get("rm").is_none_or(|r| r != "1");
+    let keep = containers::exists(&name) && !goes_away(&name);
     let dest = containers::dir(&name);
     for ext in ["tar", "changes"] {
         let from = stash(&ctl, id, "layer", ext);
@@ -109,6 +220,13 @@ pub fn collect(id: u32) {
         }
         let _ = std::fs::remove_file(from);
     }
+    // One cut short.
+    let _ = std::fs::remove_file(stash(&ctl, id, "layer", "part"));
+}
+
+/// Whether the container is removed when it ends (`--rm`).
+fn goes_away(name: &str) -> bool {
+    containers::spec(name).get("rm").is_some_and(|r| r == "1")
 }
 
 /// Before a container starts: leaves its saved layer where it will look for it.
@@ -118,6 +236,9 @@ pub fn offer(id: u32) {
     };
     let src = containers::dir(&name);
     let ctl = PathBuf::from(ctl);
+    if goes_away(&name) {
+        let _ = std::fs::write(stash(&ctl, id, "layer", "none"), "");
+    }
     for ext in ["tar", "changes"] {
         let from = src.join(format!("layer.{ext}"));
         if from.is_file() {
@@ -126,15 +247,32 @@ pub fn offer(id: u32) {
     }
 }
 
-type Saved = (Vec<(char, String)>, BTreeMap<String, Node>);
+/// Hands `f` what the file has where it is on the disk: no copy of it in memory. `f` keeps nothing
+/// of it, although the type lets it. `None`: it cannot be read.
+pub fn in_place<R>(path: &Path, f: impl FnOnce(&'static [u8]) -> R) -> Option<R> {
+    use std::os::windows::io::AsRawHandle;
+    let file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let view = section::create_for_file(file.as_raw_handle().cast(), PAGE_READONLY)
+        .and_then(|s| section::map(&s, 0, size, PAGE_READONLY, None))
+        .ok()?;
+    // SAFETY: `size` bytes of the view, mapped until `f` is done with them.
+    let r = f(unsafe { std::slice::from_raw_parts(view.base as *const u8, size as usize) });
+    section::unmap(view.base);
+    Some(r)
+}
 
-/// Reads a saved layer: the list of changes and the nodes of the added and changed entries.
-pub fn read(tar_path: &Path, changes_path: &Path) -> Option<Saved> {
-    let list = parse_changes(&std::fs::read_to_string(changes_path).ok()?);
-    let items = tar::read(&std::fs::read(tar_path).ok()?).ok()?;
-    let mut nodes = BTreeMap::new();
-    image::apply_layer(&items, &mut nodes).ok()?;
-    Some((list, nodes))
+/// Puts a saved layer over the files there are. False: there is none, or it cannot be read.
+fn put_back(tar_path: &Path, changes_path: &Path) -> bool {
+    let Ok(list) = std::fs::read_to_string(changes_path) else {
+        return false;
+    };
+    in_place(tar_path, |bytes| {
+        let nodes = image::nodes_of(bytes)?;
+        files::import_changes(&parse_changes(&list), &nodes);
+        Ok::<_, String>(())
+    })
+    .is_some_and(|r| r.is_ok())
 }
 
 /// Inside the container, right after the image is mounted: puts the saved layer back.
@@ -147,8 +285,8 @@ pub fn restore() {
         stash(&dir, id, "restore", "tar"),
         stash(&dir, id, "restore", "changes"),
     );
-    if let Some((list, nodes)) = read(&t, &c) {
-        files::import_changes(&list, &nodes);
+    if !put_back(&t, &c) && c.is_file() {
+        eprintln!("[loader] warning: the files the container had changed cannot be read");
     }
     let _ = std::fs::remove_file(t);
     let _ = std::fs::remove_file(c);
@@ -182,9 +320,7 @@ pub fn serve_stopped(
     files::mark_baseline();
     let dir = containers::dir(name);
     let (layer, list_file) = (dir.join("layer.tar"), dir.join("layer.changes"));
-    if let Some((list, nodes)) = read(&layer, &list_file) {
-        files::import_changes(&list, &nodes);
-    } else if !state.contains_key("started") {
+    if !put_back(&layer, &list_file) && !state.contains_key("started") {
         // Docker makes the working folder as it creates the container; here it is made when the
         // files of one that never ran are first asked for, and by its start.
         let workdir = workdir_of(name).unwrap_or_else(|| img.config.workdir.clone());
@@ -202,15 +338,26 @@ pub fn serve_stopped(
         let _ = std::fs::remove_file(base.with_extension(ext));
     }
     if code == 0 && req["kind"] == "cp-in" {
-        let (list, nodes) = files::export_changes(&skipped);
-        write_atomic(&layer, &image::layer_of(&nodes));
-        write_atomic(&list_file, changes_text(&list).as_bytes());
+        write_layer(&layer, &list_file);
     }
     Ok((code, out, err))
 }
 
+/// Waits until `done`, at most `patience` counted from when the layer of container `id` last grew.
+pub fn wait(id: u32, patience: Duration, done: impl Fn() -> bool) {
+    let mut last = progress(id);
+    let mut limit = Instant::now() + patience;
+    while !done() && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+        let now = progress(id);
+        if now != last {
+            (last, limit) = (now, Instant::now() + patience);
+        }
+    }
+}
+
 /// A running container is asked to save its layer now (before it is stopped by force), and the
-/// answer is collected. Waits a few seconds at most.
+/// answer is collected. Waits a few seconds at most from the last sign of it being written.
 pub fn checkpoint(id: u32) {
     let Some(ctl) = status::get(id, "ctl_dir").map(PathBuf::from) else {
         return;
@@ -225,10 +372,9 @@ pub fn checkpoint(id: u32) {
     {
         return;
     }
-    let limit = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < limit && !base.with_extension("exit").is_file() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait(id, Duration::from_secs(3), || {
+        base.with_extension("exit").is_file()
+    });
     for ext in ["exit", "out", "err", "req", "run", "tmp"] {
         let _ = std::fs::remove_file(base.with_extension(ext));
     }

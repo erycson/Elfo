@@ -38,11 +38,11 @@ mod space;
 
 pub use common::growth;
 pub use cursor::Cursor;
-pub use space::{RamEntry, Space, shared_shm_size};
+pub use space::{RamEntry, Space, on_disk, shared_shm_size};
 
 use crate::files::{Attr, Meta, S_IFREG};
 use crate::mm::PAGE;
-use crate::section::{self, GRAN, Section, View};
+use crate::section::{self, GRAN, Section};
 use crate::sys::errno::{ENOMEM, EPERM};
 use common::Vector;
 use std::collections::BTreeMap;
@@ -142,6 +142,10 @@ const _: () = assert!(size_of::<Node>() <= 256);
 
 /// Kept with the seals: see [`RamNode::unnamed`].
 const UNNAMED: u32 = 1 << 31;
+/// The same: see [`RamNode::define_cached`].
+const CACHED: u32 = 1 << 30;
+/// What is kept with the seals and is not one.
+const MARKS: u32 = UNNAMED | CACHED;
 const SEAL_SEAL: u32 = 1;
 const SEAL_SHRINK: u32 = 2;
 const SEAL_GROW: u32 = 4;
@@ -764,7 +768,10 @@ fn local<'a>(n: &mut Node, l: &'a mut Vec<Option<Local>>, i: usize) -> Result<&'
         } else {
             section::duplicate_local(own_copy(copies).ok_or(-ENOMEM)?)?
         };
-        let View { base, .. } = section::map(&sec, 0, n.step, PAGE_READWRITE, None)?;
+        let base = match n.seals & CACHED {
+            0 => section::map(&sec, 0, n.step, PAGE_READWRITE, None)?.base,
+            _ => section::map_cache(&sec, n.step)?,
+        };
         l[i] = Some(Local {
             id: s.id,
             sec: Arc::new(sec),
@@ -1239,11 +1246,11 @@ impl RamNode {
     }
 
     pub fn seals(&self) -> u32 {
-        self.with(|n, _| n.seals & !UNNAMED)
+        self.with(|n, _| n.seals & !MARKS)
     }
 
     pub fn define_seals(&self, seals: u32) {
-        self.with(|n, _| n.seals = seals | n.seals & UNNAMED);
+        self.with(|n, _| n.seals = seals | n.seals & MARKS);
     }
 
     /// Whether the file was born without a name (`O_TMPFILE`) and may still be given one.
@@ -1253,6 +1260,17 @@ impl RamNode {
 
     pub fn define_unnamed(&self, unnamed: bool) {
         self.with(|n, _| n.seals = n.seals & !UNNAMED | if unnamed { UNNAMED } else { 0 });
+    }
+
+    /// Says whether the file would be on a disk on Linux (the container's root, a volume), where
+    /// its pages are cache: they go out under pressure and no process is killed for them. Those of
+    /// a `tmpfs` or a memfd are memory of the container. Said before there is anything in it.
+    pub fn define_cached(&self, cached: bool) {
+        self.with(|n, _| n.seals = n.seals & !CACHED | if cached { CACHED } else { 0 });
+    }
+
+    pub fn cached(&self) -> bool {
+        self.with(|n, _| n.seals & CACHED != 0)
     }
 
     /// Do the seals forbid mapping the file as shared and writable?

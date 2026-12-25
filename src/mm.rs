@@ -603,6 +603,9 @@ fn mount_view(st: &mut State, addr: u64, v: View, saved: &Saved) -> Result<(), i
         }
     };
     section::fill(addr, &v.sec, v.sec_off, v.visible, initial)?;
+    if !v.private && matches!(&*v.origin, Origin::Ram(node) if node.cached()) {
+        crate::charge::cached(addr, v.len);
+    }
     let len = v.len;
     if matches!(*v.origin, Origin::Image { .. }) && v.visible < len {
         // What follows the file in its last page is the rest of the image: it reads as zeros.

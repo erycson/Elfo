@@ -648,6 +648,7 @@ pub fn fill(addr: u64, sec: &Section, off: u64, len: u64, prot: u32) -> Result<(
 
 /// Undoes the view at `addr`, leaving a placeholder: the address stays reserved and access faults.
 pub fn empty(addr: u64) {
+    crate::charge::no_longer_cached(addr);
     // SAFETY: `addr` is the base of a view that replaced a placeholder.
     unsafe {
         NtUnmapViewOfSectionEx(
@@ -1086,6 +1087,30 @@ pub fn map(sec: &Section, off: u64, len: u64, prot: u32, at: Option<u64>) -> Res
         base,
         user: base + delta,
     })
+}
+
+/// Where the loader maps the files that are cache on Linux (see `RamNode::define_cached`), and only
+/// them: the OOM killer, which sees the process from outside, knows by the address that nobody is
+/// to be killed for these pages.
+pub const CACHE: std::ops::Range<u64> = 0x3000_0000_0000..0x4000_0000_0000;
+
+/// Maps the first `len` bytes of the section, to read and write, in [`CACHE`].
+pub fn map_cache(sec: &Section, len: u64) -> Result<u64, i64> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let size = len.next_multiple_of(GRAN);
+    let room = CACHE.end - CACHE.start;
+    // It takes long to come round to what is still in use; what is long-lived is jumped over.
+    for _ in 0..1024 {
+        let at = NEXT.fetch_add(size, SeqCst) % room;
+        if at + size > room {
+            continue;
+        }
+        if let Ok(v) = map(sec, 0, len, PAGE_READWRITE, Some(CACHE.start + at)) {
+            return Ok(v.base);
+        }
+    }
+    // Anywhere, and charged.
+    map(sec, 0, len, PAGE_READWRITE, None).map(|v| v.base)
 }
 
 /// Undoes a view mapped by `map`.
