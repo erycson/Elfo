@@ -48,6 +48,8 @@ All notable changes to this project are written here. The format follows
   no second name.
 - In the sandbox of the versions of Windows that do not tell an AppContainer the name of an open file, the
   loader outside the sandbox tells it.
+- `linkat` of an open file whose first name was removed finds its other names also when Elfo runs as
+  an administrator.
 
 ## [0.2.3] - 2026-12-25
 

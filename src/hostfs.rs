@@ -674,6 +674,11 @@ pub fn current_name(file: &File) -> Option<PathBuf> {
     Some(PathBuf::from(name))
 }
 
+/// Where NTFS keeps the files that were removed while open.
+fn removed(name: &str) -> bool {
+    name.contains("\\$Extend\\$Deleted")
+}
+
 /// A name that `file` still has when the one it was opened by was removed, which NTFS goes on
 /// giving for it.
 fn other_name(file: &File) -> Option<PathBuf> {
@@ -706,8 +711,10 @@ fn other_name(file: &File) -> Option<PathBuf> {
                 std::slice::from_raw_parts(entry.add(20).cast::<u16>(), len),
             )
         };
-        // The folder of the removed ones does not open.
-        if let Some(folder) = open_by_id(file, folder).and_then(|f| final_name(&f)) {
+        // The folder of the removed ones opens only for an administrator.
+        if let Some(folder) = open_by_id(file, folder).and_then(|f| final_name(&f))
+            && !removed(&folder)
+        {
             return Some(Path::new(&folder).join(String::from_utf16_lossy(name)));
         }
         at += next;
