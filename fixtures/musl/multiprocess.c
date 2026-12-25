@@ -1,5 +1,6 @@
-// What a browser asks of the kernel before it draws anything (Chromium's zygote, Mojo, protected
-// memory and shared memory).
+// What a program made of many cooperating processes asks of the kernel: files passed over sockets,
+// sender credentials, per-thread clocks, other processes under /proc and what a peer leaves behind
+// when it ends.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

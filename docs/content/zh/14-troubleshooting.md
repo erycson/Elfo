@@ -44,19 +44,6 @@ elfo fixtures\alpine\busybox echo hi 2> trace.log
 
 加载器会向 stderr 打印 `[trace]` 行。要比较两条拦截路径，请设置 `ELFO_NO_TRAMP=1`。
 
-## Chromium 与 Playwright
-
-无头 Chromium 可以单独运行，也可以由 Playwright 启动，前提是按 Docker 的要求启动：
-
-```powershell
-elfo run --rm my-playwright-image chrome-headless-shell --no-sandbox --disable-gpu --dump-dom https://example.com
-```
-
-- 必须使用 `--no-sandbox`，与没有 `--cap-add SYS_ADMIN` 或 `--security-opt seccomp=unconfined` 的 Docker 相同：容器不能创建用户命名空间。没有它，Chromium 会以 `Running as root without --no-sandbox is not supported` 结束；使用其他用户时则是 `No usable sandbox!`。Playwright 会自动传入该选项，除非 `chromiumSandbox` 为 `true`。在 Elfo 中，这两个选项不能让沙箱工作。
-- `/dev/shm` 为 64 MiB。页面较大时，请使用 `--shm-size 1g`、`--ipc=host` 或 Chromium 的 `--disable-dev-shm-usage`。
-- 使用 `--memory` 时，请给 1 GB 或更多：容器写入其根目录的文件也计算在内。
-- 关于 D-Bus、udev、`vaapi` 和蓝牙的消息在容器中是正常的，Chromium 会继续运行。
-
 ## 某个 syscall 未实现
 
 Elfo 只实现了 Linux 系统调用接口的一部分。如果程序因缺少 syscall 或功能而失败，请参见[兼容性](compatibility.md)。使用 `LOADER_TRACE` 查看失败的调用。

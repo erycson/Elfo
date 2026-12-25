@@ -1,5 +1,5 @@
 //! Bad pointers: Linux answers `EFAULT` to a structure it cannot read or write in the program,
-//! and programs count on it (Chromium checks that way that a page is read-only). The loader reads
+//! and programs count on it (some programs check that way that a page is read-only). The loader reads
 //! and writes the guest's memory as its own, so the pointers of a call are tried before it runs.
 //!
 //! The try is one instruction whose fault the exception handler knows ([`recover`]): it costs
