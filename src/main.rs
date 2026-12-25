@@ -79,6 +79,7 @@ mod requests;
 mod resolve;
 mod resources;
 mod rewrite;
+mod room;
 mod sandbox;
 mod scans;
 mod section;

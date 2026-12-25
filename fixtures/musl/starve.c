@@ -1,4 +1,4 @@
-// starve GIB [MIB]: a process maps GIB pieces of 1 GiB and touches the last one, while another one
+// starve GIB [MIB]: a process maps GIB pieces of 1 GiB and touches the last ones, while another one
 // answers questions. When there is no memory to back a page that was promised, the one that asked
 // for so much is killed; the other, and whoever waits for both, go on.
 // With MIB it writes that much ordinary memory, which is for a container with a limit.
@@ -27,14 +27,17 @@ int main(int argc, char **argv) {
             for (int at = 0; at < 1 << 20; at += 4096)
                 p[at] = 1;
         }
+        enum { TOUCHED = 32 };
+        char *last[TOUCHED] = {0};
         for (int i = 0; i < gib; i++) {
             char *p = mmap(0, 1 << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p == MAP_FAILED)
                 _exit(4);
-            if (i == gib - 1)
-                for (long at = 0; at < 1L << 30; at += 65536)
-                    p[at] = 1;
+            last[i % TOUCHED] = p;
         }
+        for (int i = 0; i < TOUCHED; i++)
+            for (long at = 0; last[i] && at < 1L << 30; at += 65536)
+                last[i][at] = 1;
         _exit(0);
     }
     waitpid(hog, &status, 0);

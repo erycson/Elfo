@@ -52,6 +52,8 @@ All notable changes to this project are written here. The format follows
   an administrator.
 - A fault of the loader ends its process at once, without the error report of Windows, which could keep
   a container waiting.
+- Thousands of threads with large stacks no longer take all the memory that Windows can promise: when
+  little is left, memory is committed as it is used.
 
 ## [0.2.3] - 2026-12-25
 
