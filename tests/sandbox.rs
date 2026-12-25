@@ -230,6 +230,35 @@ fn files_moved_into_a_volume_are_accessible() {
     // The first run puts the ACE on the volume; what arrives after it by a rename has none.
     let r = run("B=/bin/busybox; echo made > /data/made");
     assert_eq!(r.status.code(), Some(0), "{}", describe(&r));
+    // Folders are opened and listed directly too: no request to the loader outside for each.
+    for i in 0..40 {
+        std::fs::create_dir_all(tmp.join(format!("vol/many/{i}"))).unwrap();
+        std::fs::write(tmp.join(format!("vol/many/{i}/file")), "x").unwrap();
+    }
+    let traced = std::process::Command::new(loader)
+        .args(["run", "-f"])
+        .arg(tmp.join("run.yml"))
+        .args(["find", "/data/many", "-name", "file"])
+        .env("LOADER_TRACE", "calls")
+        .output()
+        .unwrap();
+    let found = String::from_utf8_lossy(&traced.stdout).lines().count();
+    assert_eq!(found, 40, "{}", describe(&traced));
+    let trace = String::from_utf8_lossy(&traced.stderr);
+    assert!(trace.contains(" syscall "), "{}", describe(&traced));
+    let requests: u32 = trace
+        .lines()
+        .filter_map(|l| {
+            l.split_once("broker request ")?
+                .1
+                .split_once(": ")?
+                .1
+                .split(' ')
+                .next()
+        })
+        .map(|n| n.parse::<u32>().unwrap())
+        .sum();
+    assert!(requests < 20, "{}", describe(&traced));
     std::fs::rename(tmp.join("outside/file"), tmp.join("vol/file")).unwrap();
     std::fs::rename(tmp.join("outside/folder"), tmp.join("vol/folder")).unwrap();
     let r = run(

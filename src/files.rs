@@ -68,6 +68,7 @@ pub const O_APPEND: u64 = 0o2000;
 const O_DSYNC: u64 = 0o10000;
 /// The Windows handle flag with that meaning.
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const O_DIRECTORY: u64 = 0o200000;
 /// With `O_DIRECTORY`, a file without a name in the directory.
 const O_TMPFILE: u64 = 0o20000000 | O_DIRECTORY;
@@ -1659,12 +1660,16 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
         }
         match open_disk(&path, flags, perm) {
             Ok(f) => {
+                let acc = flags & O_ACCMODE;
+                // A write-only handle does not allow reading attributes: then query by path.
+                let st = disk::stat_handle(&f).or_else(|_| disk::stat(&path));
+                if st.as_ref().is_ok_and(|st| st.is_dir()) {
+                    return open_folder(t, guest, flags, &path, Some(&f));
+                }
                 if flags & O_DIRECTORY != 0 {
                     return -ENOTDIR;
                 }
-                let acc = flags & O_ACCMODE;
-                // A write-only handle does not allow reading attributes: then query by path.
-                if let Ok(st) = disk::stat_handle(&f).or_else(|_| disk::stat(&path))
+                if let Ok(st) = st
                     && st.mode & S_IFMT == S_IFIFO
                 {
                     drop(f);
@@ -1683,33 +1688,10 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
                     },
                 )
             }
-            // A directory does not open as a file on Windows: is_dir is only queried after the failure,
-            // to avoid paying an extra stat on every regular-file open.
+            // To write, a directory does not open on Windows: is_dir is only queried after the
+            // failure, to avoid paying an extra stat on every regular-file open.
             Err(e) if e.kind() != io::ErrorKind::NotFound && crate::hostfs::is_dir(&path) => {
-                if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
-                    return -EEXIST;
-                }
-                if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
-                    return -EISDIR;
-                }
-                let name = name_guest(guest);
-                let anchor = match follow::Anchor::found(t, &name) {
-                    Ok(anchor) => anchor,
-                    Err(e) => return e,
-                };
-                match list_dir(t, guest, &path) {
-                    Ok(entries) => install(
-                        &mut t.fds,
-                        Fd::Dir {
-                            mark: locks::Mark::name(&name),
-                            entries,
-                            pos: 0,
-                            name,
-                            anchor,
-                        },
-                    ),
-                    Err(e) => io_errno(&e),
-                }
+                open_folder(t, guest, flags, &path, None)
             }
             Err(e) => io_errno(&e),
         }
@@ -1733,6 +1715,35 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
             )
         }),
         _ => r,
+    }
+}
+
+/// Installs a descriptor of the directory `guest`, at `path` on disk; `open`: its handle, if it
+/// opened to read.
+fn open_folder(t: &mut Table, guest: &str, flags: u64, path: &Path, open: Option<&File>) -> i64 {
+    if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+        return -EEXIST;
+    }
+    if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
+        return -EISDIR;
+    }
+    let name = name_guest(guest);
+    let anchor = match follow::Anchor::found(t, &name) {
+        Ok(anchor) => anchor,
+        Err(e) => return e,
+    };
+    match list_dir(t, guest, path, open) {
+        Ok(entries) => install(
+            &mut t.fds,
+            Fd::Dir {
+                mark: locks::Mark::name(&name),
+                entries,
+                pos: 0,
+                name,
+                anchor,
+            },
+        ),
+        Err(e) => io_errno(&e),
     }
 }
 
@@ -1966,10 +1977,14 @@ fn open_existing(path: &Path, flags: u64) -> io::Result<File> {
     }
     let mut o = OpenOptions::new();
     o.read(acc != O_WRONLY);
-    if acc != 0 && flags & O_DSYNC != 0 {
-        o.custom_flags(FILE_FLAG_WRITE_THROUGH);
-    }
-    if acc != 0 {
+    if acc == 0 {
+        // A directory opens too, in the same call. Without this Windows refuses it as it does a
+        // file with other permissions, and in a container the broker would be asked about each.
+        o.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    } else {
+        if flags & O_DSYNC != 0 {
+            o.custom_flags(FILE_FLAG_WRITE_THROUGH);
+        }
         if flags & O_APPEND != 0 {
             o.append(true);
         } else {
@@ -2122,13 +2137,22 @@ fn ram_read(node: &Node, pos: &Cursor, buf: &mut [u8]) -> i64 {
 
 /// Lists a disk directory with "." and ".." first (like Linux), then by name. The
 /// virtual mount points appear even if they do not exist on disk.
-fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>> {
+fn list_dir(
+    t: &Table,
+    guest: &str,
+    path: &Path,
+    open: Option<&File>,
+) -> io::Result<Vec<(String, u8)>> {
     // New files that exist only in RAM must show up.
     overlay::before_dir(path).map_err(|_| io::Error::other("overlay layer"))?;
     cache::path_before(path).map_err(io::Error::from_raw_os_error)?;
     let mut names = BTreeMap::new();
     let top = top_of(t, guest).0 == path;
-    for e in crate::hostfs::read_dir(path)? {
+    let items = match open {
+        Some(f) => crate::hostfs::list_open(f)?,
+        None => crate::hostfs::read_dir(path)?,
+    };
+    for e in items {
         let name = e.name.to_string_lossy();
         if cache::hide(path, &name) || top && name.starts_with(crate::renames::HIDDEN) {
             continue;

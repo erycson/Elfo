@@ -11,6 +11,12 @@ All notable changes to this project are written here. The format follows
 - `LOADER_TRACE=calls`: each process says at its end how many times it made each system call and how long
   they took, and the requests it made to the loader outside the sandbox.
 
+### Changed
+
+- Opening and listing a folder of a volume or bind mount no longer goes through the loader outside the
+  sandbox: `scandir` of a folder in a named volume went from 1.05 ms to 0.21, and reading the
+  6,000 files of a tree of folders from 1.64 ms per file to 0.44, with the changes below.
+
 ## [0.2.3] - 2026-12-25
 
 ### Added

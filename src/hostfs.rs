@@ -580,7 +580,25 @@ use crate::files::disk::NtQueryInformationFile;
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtQueryAttributesFile(object: *const OBJECT_ATTRIBUTES, info: *mut BasicInformation) -> i32;
+    fn NtQueryDirectoryFile(
+        folder: HANDLE,
+        event: HANDLE,
+        apc: *const std::ffi::c_void,
+        context: *const std::ffi::c_void,
+        status: *mut windows_sys::Win32::System::IO::IO_STATUS_BLOCK,
+        info: *mut std::ffi::c_void,
+        length: u32,
+        class: u32,
+        single: u8,
+        mask: *const UNICODE_STRING,
+        restart: u8,
+    ) -> i32;
 }
+
+const FILE_FULL_DIR_INFORMATION: u32 = 2;
+const STATUS_NO_MORE_FILES: i32 = 0x8000_0006_u32 as i32;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const REPARSE_NAME_SURROGATE: u32 = 0x2000_0000;
 
 const FILE_NORMALIZED_NAME_INFORMATION: u32 = 48;
 const FILE_ID_INFORMATION: u32 = 59;
@@ -989,6 +1007,76 @@ fn list_here(p: &Path) -> io::Result<Vec<Item>> {
         });
     }
     Ok(v)
+}
+
+/// The entries of a folder open to read, asked of the kernel in large pieces.
+pub fn list_open(folder: &File) -> io::Result<Vec<Item>> {
+    // FILE_FULL_DIR_INFORMATION: next entry, index, 4 times, 2 sizes, attributes, bytes of the
+    // name, size of the EAs (the tag, in a reparse point), and the name.
+    const ATTRIBUTES: usize = 56;
+    const NAME_BYTES: usize = 60;
+    const TAG: usize = 64;
+    const NAME: usize = 68;
+    let mut buf = vec![0u64; 8 << 10];
+    let size = size_of_val(&buf[..]);
+    let mut items = Vec::new();
+    let mut first = 1;
+    loop {
+        // SAFETY: an output structure; zero is valid.
+        let mut status = unsafe { std::mem::zeroed() };
+        // SAFETY: a synchronous handle and a buffer of the given size, alive across the call.
+        let st = unsafe {
+            NtQueryDirectoryFile(
+                folder.as_raw_handle() as HANDLE,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut status,
+                buf.as_mut_ptr().cast(),
+                size as u32,
+                FILE_FULL_DIR_INFORMATION,
+                0,
+                std::ptr::null(),
+                std::mem::take(&mut first),
+            )
+        };
+        if st == STATUS_NO_MORE_FILES {
+            return Ok(items);
+        }
+        if st < 0 {
+            // SAFETY: pure code conversion.
+            let e = unsafe { windows_sys::Win32::Foundation::RtlNtStatusToDosError(st) };
+            return Err(io::Error::from_raw_os_error(e as i32));
+        }
+        // SAFETY: the same memory, as bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size) };
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+        let mut at = 0;
+        loop {
+            let attributes = word(at + ATTRIBUTES);
+            let length = word(at + NAME_BYTES) as usize;
+            let name: Vec<u16> = bytes[at + NAME..at + NAME + length]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            if name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
+                // As the standard library tells: a reparse point that stands for another name.
+                let link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    && word(at + TAG) & REPARSE_NAME_SURROGATE != 0;
+                items.push(Item {
+                    name: OsString::from_wide(&name),
+                    dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !link,
+                    link,
+                });
+            }
+            match word(at) {
+                0 => break,
+                next => at += next as usize,
+            }
+        }
+    }
 }
 
 pub fn read_dir(p: &Path) -> io::Result<Vec<Item>> {
