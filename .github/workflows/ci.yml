@@ -29,7 +29,7 @@ env:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -90,7 +90,7 @@ jobs:
       - name: Test
         if: matrix.part == 'suite'
         shell: pwsh
-        timeout-minutes: 18
+        timeout-minutes: 30
         env:
           FILTER: ${{ inputs.filter }}
         run: |
@@ -114,14 +114,33 @@ jobs:
           Get-Volume | Format-Table -AutoSize
           Get-CimInstance Win32_Processor | Format-List Name, NumberOfCores, NumberOfLogicalProcessors
           whoami /priv
-          foreach ($i in 1..6) {
+          foreach ($way in 'old', 'new', 'zero') {
+            $env:ELFO_DIAG = $way
             foreach ($t in 'jit', 'chroot', 'fifo', 'inotify') {
-              cargo test --release --no-fail-fast --test $t > "$crash\$t-$i.txt" 2>&1
-              if (-not $LASTEXITCODE) { Remove-Item "$crash\$t-$i.txt" } else { "$t $i failed" }
+              cargo test --release --no-fail-fast --test $t > "$crash\$way-$t.txt" 2>&1
+              "$way $t $LASTEXITCODE"
             }
           }
-          cargo test --release --no-fail-fast --test files > "$crash\files.txt" 2>&1
-          cargo test --release --no-fail-fast --test many_threads never_touched > "$crash\untouched.txt" 2>&1
+          $env:ELFO_DIAG = ''
+          foreach ($t in 'files', 'renames', 'junction', 'links', 'signals') {
+            cargo test --release --no-fail-fast --test $t > "$crash\$t.txt" 2>&1
+            "$t $LASTEXITCODE"
+          }
+          cargo test --release --no-fail-fast --test many_threads > "$crash\many_threads.txt" 2>&1
+          "many_threads $LASTEXITCODE"
+          # The hang: without and with the error report of Windows, on the way that faults.
+          $env:ELFO_DIAG = 'old'
+          $env:LOADER_TRACE = $null
+          foreach ($wer in $null, 1) {
+            $env:ELFO_DIAG_WER = $wer
+            $job = Start-Process cargo -PassThru -NoNewWindow -RedirectStandardOutput "$crash\wer$wer.txt" -RedirectStandardError "$crash\wer$wer.err" -ArgumentList 'test --release --test many_threads never_touched'
+            Start-Sleep 40
+            Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'elfo|wer' } |
+              Format-List Name, ProcessId, ParentProcessId, CreationDate, CommandLine |
+              Out-File "$crash\processes$wer.txt" -Width 300
+            "wer '$wer': ended $($job.HasExited)"
+            $job.WaitForExit(120000)
+          }
           exit 0
 
       - name: Read what the faults left

@@ -549,11 +549,16 @@ fn control(f: &File, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<u
     }
 }
 
-/// Creates a symbolic link pointing to `target` (guest path, stored as is).
+/// Creates a symbolic link pointing to `target` (guest path, stored as is). In the folders of the
+/// loader itself it is never one Windows would follow: nothing looks for those there.
 pub fn create_link(path: &Path, target: &str, limit: &Path) -> io::Result<()> {
-    if create_link_native(path, target, limit)? {
+    if !crate::hostfs::own(path) && create_link_native(path, target, limit)? {
         return Ok(());
     }
+    create_link_lx(path, target)
+}
+
+fn create_link_lx(path: &Path, target: &str) -> io::Result<()> {
     let f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -573,6 +578,46 @@ pub fn create_link(path: &Path, target: &str, limit: &Path) -> io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Whether `path` is a native link to a directory such as [`create_link`] makes. It is a directory
+/// for NTFS: it can have no second name.
+pub fn single_name_link(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(f) = open(path, FILE_READ_ATTRIBUTES) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 16 << 10];
+    f.metadata()
+        .is_ok_and(|m| m.file_attributes() & ATTR_DIRECTORY != 0)
+        && control(&f, FSCTL_GET_REPARSE_POINT, &[], &mut buf).is_ok_and(|n| n >= SYMLINK_BASE)
+        && buf[0..4] == TAG_SYMLINK.to_le_bytes()
+        && buf[16] & SYMLINK_FLAG_RELATIVE as u8 != 0
+}
+
+/// A second name, `b`, for the link `a` that [`single_name_link`] is true of: the link becomes one
+/// of the LX format, which is a file. `top`: the top of their volume. There is a moment in which
+/// `a` has nothing.
+pub fn link_to_link(a: &Path, b: &Path, top: &Path) -> io::Result<()> {
+    let (was, target) = (stat(a)?, read_link(a)?);
+    let new = renames::hidden_name(top, 's');
+    let creation = permissions::Creation::start();
+    create_link_lx(&new, &target)?;
+    creation.named();
+    let r = change_owner(&new, was.uid, was.gid)
+        .and_then(|()| change_times(&new, Some(was.atime), Some(was.mtime)))
+        .and_then(|()| crate::hostfs::hard_link(&new, b));
+    if let Err(e) = r {
+        let _ = crate::hostfs::remove_file(&new);
+        return Err(e);
+    }
+    if let Err(e) = crate::hostfs::exchange(a, &new, top) {
+        let _ = crate::hostfs::remove_file(b);
+        let _ = crate::hostfs::remove_file(&new);
+        return Err(e);
+    }
+    // The old link, for Windows a directory.
+    crate::hostfs::remove_dir(&new)
 }
 
 /// Target text (the guest's) as the native Windows link stores it.

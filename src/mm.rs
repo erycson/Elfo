@@ -29,7 +29,7 @@ use crate::ram::RamNode;
 use crate::rewrite::{Points, arrive};
 use crate::section::{self, Section};
 use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, ENXIO, EOPNOTSUPP, EPERM};
-use crate::{breakpoints, files, rewrite, trace, veh};
+use crate::{breakpoints, files, rewrite, room, trace, veh};
 use iced_x86::{Code, Decoder, DecoderOptions};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2110,6 +2110,8 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         && !rwx(prot)
         && prot & PROT_WRITE != 0
         && win_anon(prot) == PAGE_READWRITE;
+    // Linux only charges what is touched.
+    let sparing = map.is_none() && copy.is_none() && spares(prot, len);
     let mut ready = false;
     // Mapping served by section views: no commit or copy afterwards.
     let por_view = map.is_some();
@@ -2152,7 +2154,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
                 register(st, target, len, prot, name, Obj::File(m));
                 update(st, target, target + len)?;
             }
-            None if plain && section::allocate_committed(target, len) => {
+            None if plain && !sparing && section::allocate_committed(target, len) => {
                 occupy(st, target, target + len);
                 register(st, target, len, prot, "[anon]", Obj::Anon(None));
                 ready = true;
@@ -2181,8 +2183,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         state(|st| register(st, target, len, prot, "[anon]", Obj::Closed));
         return target as i64;
     }
-    if commit_rw(target, len).is_err() {
-        // Linux only charges what is touched.
+    if sparing || commit_rw(target, len).is_err() {
         if copy.is_none() && may_wait(prot, len) {
             LAZILY.store(true, SeqCst);
             state(|st| register(st, target, len, prot, "[anon]", Obj::Closed));
@@ -2684,12 +2685,21 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
 /// Memory to be written and run opened in stretches from this size is committed as it is used: V8
 /// opens 512 MB of it for each worker and uses little.
 const LAZY: u64 = 16 << 20;
+/// The same of any memory to be written, such as the stack of a thread, when there is no room for it
+/// whole.
+const LAZY_SHORT: u64 = 1 << 20;
 /// Can a stretch Windows did not commit whole (the limit of the Job or the machine's) be committed
 /// as it is used? As the overcommit of Linux: not when it could never fit in the machine. It is
 /// not done from the start because Windows ends a process whose stack is not committed.
 fn may_wait(prot: u64, len: u64) -> bool {
-    let machine = crate::sandbox::default_memory() as u64 * 2;
-    prot & PROT_WRITE != 0 && (LAZY..=machine).contains(&len)
+    prot & PROT_WRITE != 0
+        && len >= LAZY_SHORT
+        && len <= crate::sandbox::default_memory() as u64 * 2
+}
+
+/// Is it one of those, with so little left to commit that it is better not to try?
+fn spares(prot: u64, len: u64) -> bool {
+    may_wait(prot, len) && !room::spare(len, &room::FROM_WHOLE)
 }
 
 /// How much of it is committed at a time.
@@ -2724,6 +2734,9 @@ fn open_closed(st: &mut State, k: u64, end: u64, prot: u64) -> Result<(), i64> {
         if p.is_null() { Err(-ENOMEM) } else { Ok(()) }
     };
     // The range may join more than one reservation, and one call does not cross the seam.
+    if spares(prot, end - k) {
+        return reserve(st);
+    }
     if open(k, end - k).is_err()
         && let Err(e) = section::regions(k, end - k, |a, n, _| open(a, n))
     {
@@ -2805,7 +2818,15 @@ pub fn commit_stack(top: u64, len: u64) {
         return;
     }
     // As much as Windows gives: the bound may be near.
-    for most in [8 << 20, 1 << 20, 128 << 10] {
+    let steps = [
+        (8 << 20, Some(room::FROM_WHOLE)),
+        (1 << 20, Some(room::FROM_STACKS)),
+        (128 << 10, None),
+    ];
+    for (most, kept) in steps {
+        if kept.is_some_and(|kept| !room::spare(most, &kept)) {
+            continue;
+        }
         let a = (top.saturating_sub(len.min(most)) & !(PAGE - 1)).max(k);
         let ok = section::regions(a, align_up(top, PAGE) - a, |a, n, info| match info.State {
             MEM_COMMIT => Ok(()),

@@ -7,7 +7,7 @@ use common::{InTime, describe, fixture};
 use std::io::{BufRead, Write};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -106,15 +106,22 @@ fn tree(pid: u32) -> Vec<Living> {
         mine.push(p.pid);
     }
     all.retain(|p| mine.contains(&p.pid));
-    for p in &mut all {
+    all.retain_mut(|p| {
         // SAFETY: the handle is closed here.
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
-            assert!(!h.is_null(), "process {} cannot be asked", p.pid);
+            if h.is_null() {
+                let e = std::io::Error::last_os_error();
+                // It ended since the list was made.
+                let ended = e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+                assert!(ended, "process {} cannot be asked: {e}", p.pid);
+                return false;
+            }
             GetProcessHandleCount(h, &mut p.handles);
             CloseHandle(h);
         }
-    }
+        true
+    });
     all
 }
 

@@ -1202,7 +1202,21 @@ fn link_names(origin: &str, parted: Option<&Parted>, to_fd: u64, to: &str) -> Re
                     -EXDEV
                 });
             }
-            crate::hostfs::hard_link(a, b).map_err(|e| io_errno(&e))
+            match crate::hostfs::hard_link(&a, &b) {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        && disk::single_name_link(&a) =>
+                {
+                    // The volume cache knows a file by its name.
+                    crate::files::cache::turn_off_global("link with a second name");
+                    let _swap = follow::Swap::start(common::turn(DIRECTORIES));
+                    let r = disk::link_to_link(&a, &b, &super::top_of(t, &origin).0);
+                    follow::folder_moved();
+                    r
+                }
+                r => r,
+            }
+            .map_err(|e| io_errno(&e))
         }
         _ => Err(-EXDEV),
     });

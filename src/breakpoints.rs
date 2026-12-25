@@ -116,6 +116,42 @@ const RESUME: u32 = 0x1_0000;
 /// must not undo what [`set`] did since.
 pub fn leave_alone(ctx: &mut CONTEXT) {
     ctx.ContextFlags &= !DEBUG_REGISTERS;
+    diag(ctx);
+}
+
+/// Throwaway: which way Windows goes on after an exception, and what it finds in the header.
+fn diag(ctx: &mut CONTEXT) {
+    static WAY: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let way = *WAY.get_or_init(|| match std::env::var("ELFO_DIAG").as_deref() {
+        Ok("old") => 1,
+        Ok("new") => 0,
+        _ => 2,
+    });
+    if ctx.ContextFlags & 0x10_0040 == 0x10_0040 {
+        let at = (&raw const *ctx) as u64;
+        // SAFETY: CONTEXT_EX follows the context: offset and size of all, legacy and extended.
+        unsafe {
+            let ex = (at + 0x4d0) as *const i32;
+            let header = (at + 0x2d0).wrapping_add(*ex.add(4) as i64 as u64) + 0x200;
+            let h = std::slice::from_raw_parts_mut(header as *mut u64, 8);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::trace!("first header {h:x?}"));
+            if h[2..].iter().any(|&x| x != 0) {
+                crate::trace!(
+                    "header at 0x{header:x} of context 0x{at:x} (off 0x{:x} size 0x{:x}): {h:x?}",
+                    *ex.add(4),
+                    *ex.add(5)
+                );
+                if way == 2 {
+                    h[2..].fill(0);
+                }
+            }
+        }
+    }
+    if way == 0 {
+        // CONTEXT_SEGMENTS.
+        ctx.ContextFlags &= !4;
+    }
 }
 
 /// The code goes on from `ctx`, and must stop even at the first instruction.

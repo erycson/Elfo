@@ -125,6 +125,18 @@ fn a_program_sees_its_own_traps_and_none_of_the_loader() {
     }
 }
 
+/// Windows writes the state of the processor under the stack of who has the exception.
+#[test]
+fn what_the_stack_had_before_an_exception_does_not_matter() {
+    let out = run_loader(&fixture("musl/dirtystack"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "dirtystack ok\n",
+        "{}",
+        describe(&out)
+    );
+}
+
 /// What a debugger does, from its own process, to take the debug registers of another.
 fn clear_debug_registers(process: u32) -> usize {
     use windows_sys::Win32::Foundation::CloseHandle;

@@ -426,16 +426,24 @@ fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
         let module = module_name(base);
         let line = format!(
             "[loader] fault in {module}+0x{:x} (process {}, signal {signal}), address \
-             0x{address:x}: {}; copy of 0x{:x} bytes from 0x{:x} to 0x{:x}; {}\n",
+             0x{address:x}: {}; code {:02x?}; copy of 0x{:x} bytes from 0x{:x} to 0x{:x}; {}\n",
             ctx.Rip.wrapping_sub(base),
             std::process::id(),
             crate::mm::describe(address),
+            // SAFETY: the processor just read the code there; no instruction of a module is at its
+            // very end.
+            unsafe { crate::mem::slice(ctx.Rip, 8) },
             ctx.R8,
             ctx.Rdx,
             ctx.Rcx,
             callers(ctx)
         );
         trace::print(&line);
+        // SAFETY: throwaway; the header `xrstor [rbx]` was to read.
+        if unsafe { crate::mem::slice(ctx.Rip, 3) } == [0x0f, 0xae, 0x2b] {
+            let h = unsafe { std::slice::from_raw_parts((ctx.Rbx + 0x200) as *const u64, 8) };
+            trace::print(&format!("[loader] xrstor of {h:x?}, mask {:x}\n", ctx.Rax));
+        }
         return CONTINUE_SEARCH;
     }
     settle(ctx);
