@@ -11,6 +11,7 @@ All notable changes to this project are written here. The format follows
 - With `LOADER_TRACE`, each process says at its end how many times it arrived at a page that is mapped
   without execution because it may hold a `syscall` not proven, and at which pages.
 - Headless Chromium runs, alone and under Playwright, with `--no-sandbox` as in Docker.
+- A container could end with 101 when others were created or removed while it listed them.
 - `/sys/fs/cgroup` has `memory.peak` (read-only, as before Linux 6.12), `memory.stat`, `memory.min`,
   `memory.events.local`, `memory.swap.events`, `memory.swap.high` and `memory.swap.peak`, and
   `memory.current` counts what `tmpfs` mounts hold.

@@ -389,7 +389,8 @@ pub fn names() -> Vec<String> {
             Some(name_in(&e.path(), &folder))
         })
         .collect();
-    v.sort_by_key(|n| {
+    // Read once each: another process may write to a record meanwhile.
+    v.sort_by_cached_key(|n| {
         (
             read(n).get("created").and_then(|c| c.parse::<u64>().ok()),
             n.clone(),
