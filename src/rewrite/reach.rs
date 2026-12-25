@@ -984,6 +984,11 @@ pub fn syscall_bytes(code: &[u8]) -> Option<usize> {
     Some(at + left)
 }
 
+/// Any byte that may come before the opcode, REX included.
+pub fn any_prefix(byte: u8) -> bool {
+    prefix(byte) || matches!(byte, 0x40..=0x4F)
+}
+
 fn prefix(byte: u8) -> bool {
     matches!(
         byte,

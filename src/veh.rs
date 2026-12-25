@@ -6,7 +6,7 @@ use crate::mm::Fault;
 use crate::rewrite::arrive;
 use crate::signals::{self, Info, delivery};
 use crate::sites::Sites;
-use crate::{fsemu, process, sys, threads, trace};
+use crate::{breakpoints, fsemu, process, sys, threads, trace};
 use iced_x86::{Code, Instruction};
 use std::arch::asm;
 use std::ffi::c_void;
@@ -92,6 +92,8 @@ pub fn tolerate_invalid_handle<R>(f: impl FnOnce() -> R) -> R {
 /// The kernel writes the exception record on the stack in use, but the handler does not have
 /// to stay there: a guest stack can be a few KB (Go), and what is below it is guest memory.
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: Windows passes valid pointers for the duration of the handler call.
+    breakpoints::leave_alone(unsafe { &mut *(*info).ContextRecord });
     // An `fs:` access right after a thread switch: Windows zeroed the FS register.
     // SAFETY: Windows passes valid pointers for the duration of the handler call.
     let fault =
@@ -143,24 +145,9 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
         };
         {
             let _d = threads::enter();
-            match crate::mm::fault(addr, kind, ctx.Rip, ctx.Rsp) {
-                Some(Fault::Retry) => return CONTINUE_EXECUTION,
-                Some(Fault::Go(rip)) => {
-                    ctx.Rip = rip;
-                    return CONTINUE_EXECUTION;
-                }
-                // One instruction with everything unprotected.
-                Some(Fault::Step(rip, rsp)) => {
-                    (ctx.Rip, ctx.Rsp) = (rip, rsp);
-                    ctx.EFlags |= 0x100;
-                    return CONTINUE_EXECUTION;
-                }
-                Some(Fault::Illegal) => {
-                    drop(_d);
-                    let rip = ctx.Rip;
-                    return fail(ctx, signals::SIGILL, 2, rip);
-                }
-                None => {}
+            if let Some(what) = crate::mm::fault(addr, kind, ctx.Rip, ctx.Rsp) {
+                drop(_d);
+                return go_on(ctx, what);
             }
             if crate::mm::missing(addr) {
                 return CONTINUE_EXECUTION;
@@ -201,6 +188,13 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code == EXCEPTION_SINGLE_STEP && crate::mm::step_rwx() {
         ctx.EFlags &= !0x100;
         return CONTINUE_EXECUTION;
+    }
+    if code == EXCEPTION_SINGLE_STEP {
+        let _d = threads::enter();
+        if let Some(what) = crate::mm::came(ctx.Rip, ctx.Rsp, breakpoints::stopped(ctx)) {
+            drop(_d);
+            return go_on(ctx, what);
+        }
     }
     // A thread that `poke` moved off its guest code to receive a signal.
     if code == EXCEPTION_BREAKPOINT
@@ -254,6 +248,11 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
         ctx.Rip += 1;
         return fail(ctx, signals::SIGTRAP, SI_KERNEL, 0);
     };
+    run_site(ctx, site)
+}
+
+/// Runs what `site`, where `ctx` is, stands for.
+fn run_site(ctx: &mut CONTEXT, mut site: Instruction) -> i32 {
     {
         let _d = threads::enter();
         crate::trace!(
@@ -266,7 +265,6 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
             }
         );
     }
-    let mut site = site;
     if site.code() != Code::Jmp_rel32_64
         && let Some((of, _)) = arrive::original(site.ip(), 0)
     {
@@ -275,6 +273,32 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
     if let Err(e) = trap(ctx, &site) {
         eprintln!("[loader] {e} (at 0x{:x})", site.ip());
         std::process::exit(134);
+    }
+    CONTINUE_EXECUTION
+}
+
+/// What the code at hand needs after a fault in it.
+fn go_on(ctx: &mut CONTEXT, what: Fault) -> i32 {
+    match what {
+        Fault::Retry => {}
+        Fault::Go(rip) => ctx.Rip = rip,
+        // One instruction with everything unprotected.
+        Fault::Step(rip, rsp) => {
+            (ctx.Rip, ctx.Rsp) = (rip, rsp);
+            ctx.EFlags |= 0x100;
+        }
+        Fault::Site => {
+            let found = {
+                let _d = threads::enter();
+                site(ctx.Rip)
+            };
+            // Undone meanwhile: the arrival is repeated.
+            return found.map_or(CONTINUE_EXECUTION, |site| run_site(ctx, site));
+        }
+        Fault::Illegal => {
+            let rip = ctx.Rip;
+            return fail(ctx, signals::SIGILL, 2, rip);
+        }
     }
     CONTINUE_EXECUTION
 }

@@ -9,6 +9,7 @@ mod attest;
 mod audio;
 mod bell;
 mod blkio;
+mod breakpoints;
 mod build_cache;
 mod builder;
 mod bulk;

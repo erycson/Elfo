@@ -28,7 +28,7 @@ use crate::ram::RamNode;
 use crate::rewrite::{Points, arrive};
 use crate::section::{self, Section};
 use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, ENXIO, EOPNOTSUPP, EPERM};
-use crate::{files, rewrite, trace, veh};
+use crate::{breakpoints, files, rewrite, trace, veh};
 use iced_x86::Code;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -268,6 +268,9 @@ struct State {
     jit: BTreeSet<u64>,
     /// Pages that do not run as they are.
     gates: BTreeMap<u64, Gate>,
+    /// Pages with a gate that run in their place, by the time they were opened: the processor stops
+    /// at what is suspect in them.
+    stops: Vec<Open>,
     /// What is left of the blocks taken for copies of code.
     room: Vec<(u64, u64)>,
     /// Where there was no room for one: near which page, and for how many bytes.
@@ -290,9 +293,37 @@ struct Gate {
     open: u32,
     /// Copies of what runs from the place of an arrival (see [`arrive`]).
     copies: BTreeMap<u64, u64>,
+    /// How many arrivals there were since the page was last open, and how many times it was.
+    arrivals: u32,
+    opened: u32,
+}
+
+/// A page with a gate that runs in its place.
+struct Open {
+    page: u64,
+    gate: Gate,
+    /// Where an instruction that ends in one of its suspects may start.
+    places: Vec<u64>,
 }
 
 impl Gate {
+    fn new(suspects: Vec<u64>, open: u32) -> Gate {
+        Gate {
+            suspects,
+            open,
+            copies: BTreeMap::new(),
+            arrivals: 0,
+            opened: 0,
+        }
+    }
+
+    /// Did so much arrive that the page should run in its place? Each time takes longer, as pages
+    /// may compete for the registers.
+    fn busy(&self) -> bool {
+        const MANY: u32 = 64;
+        self.arrivals >= MANY << self.opened.min(20)
+    }
+
     fn closed(&self) -> u32 {
         if self.written() {
             PAGE_READWRITE
@@ -850,8 +881,20 @@ fn put(st: &mut State, p: u64, byte: u8) -> Result<(), i64> {
 }
 
 /// The pages in `[a, b)` are about to change or to be looked at again: they keep the protection
-/// they have, which does not run.
+/// they have, which the caller changes if they run.
 fn drop_gates(st: &mut State, a: u64, b: u64) {
+    let before = st.stops.len();
+    st.stops.retain(|o| {
+        let stays = !(a..b).contains(&o.page);
+        if !stays {
+            // Nothing suspect runs until the caller is done. What is unmapped already does not.
+            let _ = section::protect(o.page, PAGE, o.gate.closed());
+        }
+        stays
+    });
+    if st.stops.len() != before {
+        set_stops(st);
+    }
     if !st.gates.is_empty() {
         for p in st.gates.range(a..b).map(|(&p, _)| p).collect::<Vec<_>>() {
             st.gates.remove(&p);
@@ -873,13 +916,12 @@ pub fn gate(suspects: &[u64]) {
 fn close(st: &mut State, suspects: &[u64]) -> Result<(), i64> {
     for same in suspects.chunk_by(|a, b| a / PAGE == b / PAGE) {
         let page = same[0] & !(PAGE - 1);
-        let mut gate = st.gates.remove(&page).unwrap_or_else(|| Gate {
-            suspects: Vec::new(),
-            open: match protection(page) {
+        let mut gate = st.gates.remove(&page).unwrap_or_else(|| {
+            let open = match protection(page) {
                 PAGE_EXECUTE_READWRITE => PAGE_EXECUTE_READWRITE,
                 _ => PAGE_EXECUTE_READ,
-            },
-            copies: BTreeMap::new(),
+            };
+            Gate::new(Vec::new(), open)
         });
         gate.suspects.extend_from_slice(same);
         section::protect(page, PAGE, gate.closed())?;
@@ -979,6 +1021,8 @@ pub enum Fault {
     Step(u64, u64),
     /// Go on in a copy of the code.
     Go(u64),
+    /// Do what the rewritten site there stands for, without getting to its int3.
+    Site,
     /// There is no instruction there.
     Illegal,
 }
@@ -1065,16 +1109,16 @@ fn arrived(st: &mut State, page: u64, rip: u64, rsp: u64) -> Option<Fault> {
         None if runs(st, page) => {
             // The program must not write to it from here on without a fault.
             section::protect(page, PAGE, PAGE_READONLY).ok()?;
-            Gate {
-                suspects: raw_suspects(st, page),
-                open: PAGE_EXECUTE_READ,
-                copies: BTreeMap::new(),
-            }
+            Gate::new(raw_suspects(st, page), PAGE_EXECUTE_READ)
         }
         None => return None,
     };
     if gate.suspects.is_empty() {
         section::protect(page, PAGE, gate.open).ok()?;
+        return Some(Fault::Retry);
+    }
+    gate.arrivals += 1;
+    if gate.busy() && open_with_stops(st, page, &mut gate) {
         return Some(Fault::Retry);
     }
     if let Some(&copy) = gate.copies.get(&rip) {
@@ -1087,12 +1131,114 @@ fn arrived(st: &mut State, page: u64, rip: u64, rsp: u64) -> Option<Fault> {
         return Some(Fault::Retry);
     }
     section::protect(page, PAGE, gate.closed()).ok()?;
-    if matches!(next, Some(Fault::Step(..))) {
+    let steps = matches!(next, Some(Fault::Step(..)));
+    if (steps || matches!(next, Some(Fault::Site)))
+        && gate.opened == 0
+        && open_with_stops(st, page, &mut gate)
+    {
+        return Some(Fault::Retry);
+    }
+    if steps {
         STEP.set(page);
         section::protect(page, PAGE, PAGE_EXECUTE_READ).ok()?;
     }
     st.gates.insert(page, gate);
     next
+}
+
+/// Lets `page` run in its place, with the processor told to stop at what is suspect in it, and at
+/// the prefixes it may have. `false`, with nothing changed, if that cannot be: the program writes to
+/// the page unseen, or there are more places than the processor can watch.
+fn open_with_stops(st: &mut State, page: u64, gate: &mut Gate) -> bool {
+    gate.arrivals = 0;
+    gate.opened += 1;
+    let places = stops_of(gate);
+    let most = breakpoints::MOST;
+    if gate.written() || places.len() > most {
+        return false;
+    }
+    while st.stops.iter().map(|o| o.places.len()).sum::<usize>() + places.len() > most {
+        // The one opened first makes room.
+        let old = st.stops.remove(0);
+        if section::protect(old.page, PAGE, old.gate.closed()).is_err() {
+            st.stops.insert(0, old);
+            return false;
+        }
+        st.gates.insert(old.page, old.gate);
+    }
+    trace!("page 0x{page:x} runs, stopping at {places:x?}");
+    let open = gate.open;
+    let gate_now = std::mem::replace(gate, Gate::new(Vec::new(), open));
+    st.stops.push(Open {
+        page,
+        gate: gate_now,
+        places,
+    });
+    let set = set_stops(st) && section::protect(page, PAGE, open).is_ok();
+    if !set {
+        *gate = st.stops.pop().expect("put there above").gate;
+        set_stops(st);
+    }
+    set
+}
+
+/// Where an instruction whose last two bytes are a suspect of `gate` may start.
+fn stops_of(gate: &Gate) -> Vec<u64> {
+    let mut all: Vec<u64> = Vec::new();
+    for &at in &gate.suspects {
+        all.push(at);
+        for before in (at - 14..at).rev() {
+            let page = before & !(PAGE - 1);
+            // SAFETY: the page of the gate, or one just seen to be readable.
+            let byte = (page == at & !(PAGE - 1) || readable(page))
+                .then(|| unsafe { crate::mem::slice(before, 1) }[0]);
+            if !byte.is_some_and(rewrite::reach::any_prefix) {
+                break;
+            }
+            all.push(before);
+        }
+    }
+    all
+}
+
+/// Tells every thread the places of `st.stops`.
+fn set_stops(st: &State) -> bool {
+    let places: Vec<u64> = (st.stops.iter())
+        .flat_map(|o| o.places.iter().copied())
+        .collect();
+    breakpoints::set(&places)
+}
+
+/// The processor stopped at `rip`, or so it says (`stopped`). `None`: it was for something else.
+pub fn came(rip: u64, rsp: u64, stopped: bool) -> Option<Fault> {
+    let mut g = outside_lock()?;
+    let st = g.as_mut()?;
+    let here = st.stops.iter().position(|o| o.places.contains(&rip));
+    let Some(k) = here else {
+        // Another thread got here first, and the place is settled.
+        return (stopped && breakpoints::own()).then_some(Fault::Retry);
+    };
+    let page = st.stops[k].page;
+    section::protect(page, PAGE, st.stops[k].gate.closed()).ok()?;
+    let gate = st.stops.remove(k).gate;
+    st.gates.insert(page, gate);
+    set_stops(st);
+    arrived(st, page, rip, rsp)
+}
+
+/// A thread is about to run the program's code for the first time.
+pub fn thread_born() {
+    // With the lock: what is opened from here on counts this thread.
+    let g = lock();
+    if g.as_ref().is_some_and(|st| !st.stops.is_empty()) && !breakpoints::own() {
+        eprintln!("[loader] a new thread could not be told where to stop");
+        std::process::abort();
+    }
+}
+
+/// In the child of a `fork`, whose thread is new to Windows.
+pub fn in_child() {
+    thread_born();
 }
 
 /// Follows the code from `rip`, patches the `syscall`s it comes to and takes out of the gate what
@@ -1144,8 +1290,12 @@ fn prove(st: &mut State, page: u64, rip: u64, rsp: u64, gate: &mut Gate) -> Opti
         gate.copies.insert(rip, entry);
         return Some(Fault::Go(entry));
     }
-    // An instruction that only works in its place, alone.
-    (!found[&rip].site).then_some(Fault::Step(rip, rsp))
+    // An instruction that only works in its place, or for whose copy there is no room, alone.
+    Some(if found[&rip].site {
+        Fault::Site
+    } else {
+        Fault::Step(rip, rsp)
+    })
 }
 
 /// The nearest free address above `page` for `len` bytes that a jump in the page reaches, or below
@@ -1334,6 +1484,7 @@ pub fn init() -> Result<(), String> {
         dirty: BTreeSet::new(),
         jit: BTreeSet::new(),
         gates: BTreeMap::new(),
+        stops: Vec::new(),
         room: Vec::new(),
         full: Vec::new(),
         copied: BTreeMap::new(),
@@ -1366,6 +1517,14 @@ pub fn reset(keep: &[u64]) -> Result<Vec<u64>, String> {
         }
         st.vmas.clear();
         st.dirty.clear();
+        if !st.stops.is_empty() {
+            for o in std::mem::take(&mut st.stops) {
+                section::protect(o.page, PAGE, o.gate.closed())
+                    .map_err(|e| format!("could not close a page (errno {e})"))?;
+                st.gates.insert(o.page, o.gate);
+            }
+            set_stops(st);
+        }
         // The gates of the images that stay hold, but the copies are gone.
         for gate in st.gates.values_mut() {
             gate.copies.clear();

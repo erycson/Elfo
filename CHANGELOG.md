@@ -21,6 +21,9 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- A page that may hold a `syscall` not proven, and that a program keeps coming back to, runs at full
+  speed: the processor's debug registers stop it only if it gets to those bytes. Each call into such
+  a page took a fault, some 9 us.
 - The code a signal handler returns to in a static musl program is proven before it runs. Its page
   could stay without execution, and every call into it took a fault.
 - The test of the CPU limits does less work and takes about 25 s instead of 6 minutes.

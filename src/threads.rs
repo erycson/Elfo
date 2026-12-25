@@ -696,6 +696,7 @@ pub fn create(
             // SAFETY: only reads rsp.
             unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
             keep_rsp(rsp);
+            crate::mm::thread_born();
             // SAFETY: context copied from the thread that called clone, with a valid stack and rip.
             unsafe { RtlRestoreContext(&context.0, std::ptr::null()) }
         });

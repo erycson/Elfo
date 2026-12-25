@@ -37,3 +37,51 @@ fn the_copy_of_code_goes_with_its_mapping() {
         places.len()
     );
 }
+
+/// How many times something arrived at a page with a gate, by each process that ended.
+fn arrivals(trace: &str) -> Vec<u32> {
+    (trace.lines())
+        .filter_map(|l| l.split_once(" arrivals at ")?.0.rsplit_once(' '))
+        .map(|(_, n)| n.parse().expect("a number"))
+        .collect()
+}
+
+#[test]
+fn a_page_much_gone_to_runs_in_its_place_until_it_comes_to_what_was_not_proven() {
+    let trace = [("LOADER_TRACE", "1")];
+    let out = run_loader(&fixture("musl/crowded"), &["hot"], &trace);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && !text.contains("FAILED") && text.contains("reached ok"),
+        "{}",
+        describe(&out)
+    );
+    // Of 100,000 calls, each of which was one or two.
+    let counts = arrivals(&String::from_utf8_lossy(&out.stderr));
+    assert!(
+        !counts.is_empty() && counts.iter().all(|&n| n < 1000),
+        "{counts:?}"
+    );
+}
+
+#[test]
+fn generated_code_runs_with_nothing_free_in_reach() {
+    let run = |mode| {
+        let start = std::time::Instant::now();
+        let out = run_loader(&fixture("musl/crowded"), &[mode], &[("LOADER_TRACE", "1")]);
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "{mode}: {:?}, {} arrivals",
+            out.status.code(),
+            arrivals(&trace).iter().sum::<u32>()
+        );
+        // The calls take some 0.2 s; most of this is writing the trace.
+        assert!(start.elapsed().as_secs() < 30, "{mode}: too slow");
+        trace.matches("no room for a copy").count()
+    };
+    // Only below the code, past a place too far that is seen first.
+    assert_eq!(run("above"), 0);
+    // Seen once, not at each of the 4,000 calls.
+    assert_eq!(run("all"), 1);
+}
