@@ -109,6 +109,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `process_vm_writev` wrote into read-only and executable memory, past the check of the code for
+  system calls. It now honours the page protections of the target, as on Linux, moves what comes
+  before the first page it may not access, and asks for the permission to trace it (`EPERM`).
 - Programs that generate code in several large regions, such as a `node` build with worker threads,
   no longer stall for a minute at a time, or die of signal 11, when nothing above such a region is
   free: room for the loader's copies of code is also taken below it, Windows is asked for it at most

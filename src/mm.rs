@@ -3118,6 +3118,33 @@ fn reserved_at(addr: u64) -> bool {
 
 /// Before handing a guest buffer to Windows: the kernel does not go through `missing`.
 pub fn touch(addr: u64, len: usize) {
+    ready(addr, len, true);
+}
+
+/// How many of the `len` bytes from `addr` on the program may read (or write) by its own
+/// mappings, whatever Windows has there at the moment; those are made ready for the kernel to
+/// copy. For who reaches into the memory other than by running (`process_vm_readv`).
+pub fn reach(addr: u64, len: u64, write: bool) -> u64 {
+    let end = addr.saturating_add(len);
+    let need = if write { PROT_WRITE } else { PROT_READ };
+    let allowed = {
+        let Some(g) = outside_lock() else { return 0 };
+        let Some(st) = g.as_ref() else { return 0 };
+        let mut at = addr;
+        while at < end {
+            match st.vmas.range(..=at).next_back() {
+                Some((_, v)) if v.end > at && v.prot & need != 0 => at = v.end,
+                _ => break,
+            }
+        }
+        at.min(end) - addr
+    };
+    ready(addr, allowed as usize, write);
+    allowed
+}
+
+/// Commits, mounts and, to be written, opens what the kernel is about to copy at `addr`.
+fn ready(addr: u64, len: usize, write: bool) {
     let Some(mut g) = outside_lock() else { return };
     let Some(st) = g.as_mut() else { return };
     if len == 0 || st.vmas.is_empty() {
@@ -3129,9 +3156,9 @@ pub fn touch(addr: u64, len: usize) {
         if commit_used(st, p) == Some(false) {
             drop(g);
             starved(p);
-            return touch(addr, len);
+            return ready(addr, len, write);
         }
-        if em_rwx(st, p) && matches!(protection(p), PAGE_EXECUTE_READ | PAGE_READONLY) {
+        if write && em_rwx(st, p) && matches!(protection(p), PAGE_EXECUTE_READ | PAGE_READONLY) {
             drop_gates(st, p, p + PAGE);
             let ok = restore_points(st, p, p + PAGE)
                 .and_then(|()| protect_regions(p, PAGE, PAGE_READWRITE));

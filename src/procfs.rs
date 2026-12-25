@@ -175,13 +175,24 @@ const CAP_SYS_PTRACE: usize = 19;
 /// caller's are all three of the target's, or it holds CAP_SYS_PTRACE, which root has no more
 /// than anyone in a container that did not ask for it.
 fn may_inspect(o: &Other) -> bool {
+    holds(o, crate::cred::fsuid(), crate::cred::fsgid())
+}
+
+/// Linux's ptrace access check to reach into the memory of process `pid`, as `process_vm_readv`
+/// asks it (PTRACE_MODE_ATTACH_REALCREDS): the same with the real ids.
+pub fn may_attach(pid: u32) -> bool {
+    let [uid, _, _, gid, _, _] = crate::cred::ids();
+    // One just born has nothing published yet, and the ids of its parent.
+    other(&pid.to_string()).is_none_or(|o| holds(&o, uid, gid))
+}
+
+fn holds(o: &Other, uid: u32, gid: u32) -> bool {
     let all = |ids: std::ops::Range<usize>, own: u32| {
         o.ids
             .get(ids)
             .is_some_and(|v| v.iter().all(|i| i.parse() == Ok(own)))
     };
-    crate::caps::has(CAP_SYS_PTRACE)
-        || all(0..3, crate::cred::fsuid()) && all(3..6, crate::cred::fsgid())
+    crate::caps::has(CAP_SYS_PTRACE) || all(0..3, uid) && all(3..6, gid)
 }
 
 /// Whether this process may not go through the /proc link at `guest`: exe, cwd, root or a

@@ -2,7 +2,7 @@
 
 use super::errno::*;
 use crate::files::{self, O_CLOEXEC, O_NONBLOCK, Object, Stat, ops};
-use crate::{mem, process, signals, tree};
+use crate::{mem, mm, process, procfs, signals, tree, vmaccess};
 use std::sync::Arc;
 
 const CHUNK: usize = 64 << 10;
@@ -397,21 +397,47 @@ pub fn process_vm(a: [u64; 6], write: bool) -> i64 {
     if flags != 0 || n_local > 1024 || n_remote > 1024 {
         return -EINVAL;
     }
-    let Some(pid) = tree::real(pid as u32) else {
-        return -ESRCH;
-    };
-    if pid != std::process::id() && !tree::pids().contains(&pid) {
-        return -ESRCH;
-    }
-    let iov = |p: u64, n: u64| -> Vec<(u64, usize)> {
-        (0..n)
+    let iov = |p: u64, n: u64| -> Result<(Vec<(u64, usize)>, u64), i64> {
+        if mm::reach(p, 16 * n, false) < 16 * n {
+            return Err(-EFAULT);
+        }
+        let mut total = 0u64;
+        let list = (0..n)
             .map(|i| {
-                // SAFETY: the guest's iovec vector.
+                // SAFETY: the guest's iovec vector, just seen to be readable.
                 let (base, len) =
                     unsafe { (mem::read(p + 16 * i, 8), mem::read(p + 16 * i + 8, 8)) };
+                total = total.saturating_add(len);
                 (base, len as usize)
             })
-            .collect()
+            .collect();
+        // Linux's lengths add up to a ssize_t.
+        match i64::try_from(total) {
+            Ok(_) => Ok((list, total)),
+            Err(_) => Err(-EINVAL),
+        }
     };
-    process::copy_memory(pid, &iov(local, n_local), &iov(remote, n_remote), write)
+    // In Linux's order: with nothing to move the process is not even looked for.
+    let local = match iov(local, n_local) {
+        Ok((_, 0)) => return 0,
+        Ok((list, _)) => list,
+        Err(e) => return e,
+    };
+    let remote = match iov(remote, n_remote) {
+        Ok((_, 0)) => return 0,
+        Ok((list, _)) => list,
+        Err(e) => return e,
+    };
+    let Some(real) = tree::real(pid as u32) else {
+        return -ESRCH;
+    };
+    if real != std::process::id() {
+        if !tree::pids().contains(&real) {
+            return -ESRCH;
+        }
+        if !procfs::may_attach(pid as u32) {
+            return -EPERM;
+        }
+    }
+    vmaccess::copy(real, &local, &remote, write)
 }

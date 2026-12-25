@@ -91,6 +91,7 @@ mod trace;
 mod tree;
 mod tty;
 mod veh;
+mod vmaccess;
 mod volume_driver;
 mod yaml;
 

@@ -72,6 +72,8 @@ struct Slot {
     adj: AtomicU32,
     /// There is a message-queue notification (`mq_notify` with a thread) for this process to deliver.
     warning_mq: AtomicU32,
+    /// Another process wants to reach into the memory of this one (see `vmaccess`).
+    warning_memory: AtomicU32,
     /// Threads of the process besides its first: what `pids.max` counts is threads.
     extra: AtomicU32,
     pending: AtomicU64,
@@ -582,6 +584,24 @@ pub fn receive() {
     receive_signals(t);
     if t.slots[MY.load(SeqCst)].warning_mq.swap(0, SeqCst) != 0 {
         crate::sysv::delivery_warnings_mq();
+    }
+    if t.slots[MY.load(SeqCst)].warning_memory.swap(0, SeqCst) != 0 {
+        crate::vmaccess::serve();
+    }
+}
+
+/// Rings process `pid` to answer for its memory (see `vmaccess`).
+pub fn ring_for_memory(pid: u32) {
+    let Some((t, v)) = find(pid) else { return };
+    v.warning_memory.store(1, SeqCst);
+    // SAFETY: NUL-terminated name; handle opened and closed here.
+    unsafe {
+        let name = name_event(t.root.load(SeqCst), pid);
+        let e = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if !e.is_null() {
+            SetEvent(e);
+            CloseHandle(e);
+        }
     }
 }
 

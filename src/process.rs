@@ -5,7 +5,7 @@
 use crate::files::locks;
 use crate::fsemu;
 use crate::signals::Info;
-use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, EPERM, ERESTART};
+use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, ERESTART};
 use crate::{futex, mem, signals, threads, trace, tree};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -25,13 +25,11 @@ use windows_sys::Win32::System::Console::{
     AttachConsole, FreeConsole, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
-use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
 use windows_sys::Win32::System::Threading::{
     CRITICAL_SECTION, CreateEventW, ExitProcess, GetCurrentProcess, GetCurrentThreadId,
-    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE,
-    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, SetEvent, TerminateProcess, TlsAlloc,
-    WaitForMultipleObjects, WaitForSingleObject, WakeByAddressAll,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
+    TerminateProcess, TlsAlloc, WaitForMultipleObjects, WaitForSingleObject, WakeByAddressAll,
 };
 
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -1177,61 +1175,6 @@ pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
 }
 
 /// waitid(idtype, id, siginfo, options, rusage).
-/// process_vm_readv/writev between the `local` vectors (in this process) and `remote` (in `pid`).
-pub fn copy_memory(pid: u32, local: &[(u64, usize)], remote: &[(u64, usize)], write: bool) -> i64 {
-    // SAFETY: pid checked by the caller; the handle is closed at the end.
-    let h = unsafe {
-        OpenProcess(
-            PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION,
-            0,
-            pid,
-        )
-    };
-    if h.is_null() {
-        return -EPERM;
-    }
-    let (mut i, mut j, mut a, mut b, mut total) = (0, 0, 0usize, 0usize, 0usize);
-    let mut buf = vec![0u8; 64 << 10];
-    let self_pid = unsafe { GetCurrentProcess() };
-    let mut failed = false;
-    while i < local.len() && j < remote.len() {
-        let n = (local[i].1 - a).min(remote[j].1 - b).min(buf.len());
-        let (l, r) = (local[i].0 + a as u64, remote[j].0 + b as u64);
-        let ((from, from_h), (to, to_h)) = if write {
-            ((l, self_pid), (r, h))
-        } else {
-            ((r, h), (l, self_pid))
-        };
-        let mut done = 0;
-        // SAFETY: Windows checks both addresses; `buf` has `n` bytes.
-        let ok = n == 0
-            || unsafe {
-                ReadProcessMemory(from_h, from as _, buf.as_mut_ptr().cast(), n, &mut done) != 0
-                    && WriteProcessMemory(to_h, to as _, buf.as_ptr().cast(), n, &mut done) != 0
-            };
-        if !ok {
-            failed = true;
-            break;
-        }
-        total += n;
-        a += n;
-        b += n;
-        if a == local[i].1 {
-            (i, a) = (i + 1, 0);
-        }
-        if b == remote[j].1 {
-            (j, b) = (j + 1, 0);
-        }
-    }
-    // SAFETY: handle opened above.
-    unsafe { CloseHandle(h) };
-    if failed && total == 0 {
-        -EFAULT
-    } else {
-        total as i64
-    }
-}
-
 pub fn waitid(kind: u64, id: u64, info: u64, options: u64, rusage: u64) -> i64 {
     // In waitid, 2 is WSTOPPED.
     if options & (WEXITED | WUNTRACED | WCONTINUED) == 0 || !matches!(kind, P_ALL | P_PID | P_PGID)
