@@ -120,6 +120,10 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `restart` of a `--rm` container restarts it, with its files, instead of removing it and failing, and
+  takes `--signal`. It is removed when it ends by itself.
+- After a change of user past `RLIMIT_NPROC`, the next `execve` fails with `EAGAIN` while the user still
+  has more processes than the limit.
 - `process_vm_readv` and `process_vm_writev` reached into any process of the same user, though
   `kernel.yama.ptrace_scope` says 1. As on Linux with it, they reach what descends from the caller and
   who named it with `PR_SET_PTRACER`, and all of them with `--cap-add SYS_PTRACE`. A process that

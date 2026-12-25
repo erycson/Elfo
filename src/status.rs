@@ -249,6 +249,21 @@ pub fn record_of(f: &Fields) -> Option<&str> {
         .then_some(name)
 }
 
+/// Marks the entry of a run that `restart` ends.
+pub const RESTARTING: &str = "restarting";
+
+/// Before the `stop` of a `restart`: a `--rm` container is not removed, as Docker, which turns
+/// AutoRemove off until the container is up again.
+pub fn restarting(id: u32) {
+    set(id, RESTARTING, "1");
+    crate::layer::keep(id);
+}
+
+/// Whether the end of this run removes the container (`--rm`).
+fn goes_away(f: &Fields, name: &str) -> bool {
+    !f.contains_key(RESTARTING) && crate::layer::goes_away(name)
+}
+
 /// Whether the entry's container id is the record's (entries of older builds carry none).
 pub fn same_container(entry: &Fields, record: &Fields) -> bool {
     entry
@@ -430,11 +445,7 @@ pub fn finish(code: i32) {
                 }
             }
             let awaited = failed && std::env::var_os(crate::containers::VAR_AWAITED).is_some();
-            if !awaited
-                && crate::containers::spec(name)
-                    .get("rm")
-                    .is_some_and(|r| r == "1")
-            {
+            if !awaited && goes_away(&f, name) {
                 crate::containers::remove(name);
             }
         }
@@ -521,10 +532,7 @@ fn reap(f: &Fields) {
     {
         crate::containers::set(name, "finished", &now().to_string());
         crate::containers::set(name, "exit", "137");
-        if crate::containers::spec(name)
-            .get("rm")
-            .is_some_and(|r| r == "1")
-        {
+        if goes_away(f, name) {
             crate::containers::remove(name);
         }
     }

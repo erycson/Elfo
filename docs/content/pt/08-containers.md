@@ -55,7 +55,7 @@ Um processo cujo pai terminou passa a ser filho do pid 1 (ou do `PR_SET_CHILD_SU
 | --- | --- |
 | `stop -t N -s SIG` | Período de tolerância e sinal |
 | `kill [-s SIG]` | O sinal padrão é 9. `SIGKILL` encerra o contêiner imediatamente e o marca como parado. Outros sinais vão para o primeiro processo sem período de tolerância. |
-| `restart` | `stop` seguido de `start` |
+| `restart` | `stop` seguido de `start`; um contêiner `--rm` fica, com os seus arquivos, e sai quando termina por si |
 | `rm [-f] [-v] [-l]` | Um contêiner em execução exige `-f`, que o para com período de tolerância 0 |
 | `pause` / `unpause` | Suspendem e retomam toda a árvore de processos |
 | `rename` | Também um contêiner em execução; os outros o encontram pelo nome novo |

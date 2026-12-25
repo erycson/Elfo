@@ -55,7 +55,7 @@ Un proceso cuyo padre terminó pasa a ser hijo del pid 1 (o del `PR_SET_CHILD_SU
 | --- | --- |
 | `stop -t N -s SIG` | Período de gracia y señal |
 | `kill [-s SIG]` | La señal por defecto es 9. `SIGKILL` termina el contenedor de inmediato y lo marca como detenido. Las demás señales van al primer proceso sin período de gracia. |
-| `restart` | `stop` seguido de `start` |
+| `restart` | `stop` seguido de `start`; un contenedor `--rm` se queda, con sus archivos, y desaparece cuando termina por sí mismo |
 | `rm [-f] [-v] [-l]` | Un contenedor en ejecución necesita `-f`, que lo detiene con un período de gracia de 0 |
 | `pause` / `unpause` | Suspenden y reanudan todo el árbol de procesos |
 | `rename` | También un contenedor en ejecución; los demás lo encuentran por el nombre nuevo |

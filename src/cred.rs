@@ -572,6 +572,9 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
     }
     // /proc of the others shows the new ids.
     crate::procfs::publish();
+    if UID.load(Relaxed) != before[0] {
+        crate::tree::user_changed();
+    }
     0
 }
 

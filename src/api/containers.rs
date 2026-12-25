@@ -554,11 +554,14 @@ fn start(state: &State, name: &str, s: &Stream) -> Reply {
 }
 
 fn stop(state: &State, req: &Request, name: &str, what: &str, s: &Stream) -> Reply {
-    let running = c::running(name).is_some();
-    if what == "stop" && !running {
+    let running = c::running(name);
+    if what == "stop" && running.is_none() {
         return done(s, 304);
     }
-    if running {
+    if let Some(id) = running {
+        if what == "restart" {
+            crate::status::restarting(id);
+        }
         let mut args = vec!["stop".to_string()];
         if let Some(t) = req.param("t") {
             args.push(format!("--time={t}"));

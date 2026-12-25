@@ -715,9 +715,14 @@ pub fn restart(args: &[String]) -> i32 {
         return fail(e);
     }
     let grace = val(&flags, &["-t", "--time"]).and_then(|v| v.parse().ok());
+    let signal =
+        val(&flags, &["-s", "--signal"]).and_then(|v| crate::compose::signal_number(v).ok());
     each(&names, |n| {
         let r = target(n)?;
-        stop_one(&r, grace, None);
+        if let Some(id) = c::running(&r) {
+            status::restarting(id);
+        }
+        stop_one(&r, grace, signal);
         c::start(&r, true)?;
         crate::resources::container_event(&r, "restart");
         Ok(())

@@ -6,7 +6,7 @@
 
 use crate::elf::{self, Elf};
 use crate::files::{self, S_IFMT, S_IFREG, ops, ops::AT_FDCWD};
-use crate::sys::errno::{E2BIG, EACCES, EFAULT, EINVAL, ELOOP, ENOENT, ENOEXEC};
+use crate::sys::errno::{E2BIG, EACCES, EAGAIN, EFAULT, EINVAL, ELOOP, ENOENT, ENOEXEC};
 use crate::{loader, mem, process, threads};
 use std::sync::{Arc, Mutex};
 
@@ -255,6 +255,9 @@ pub fn execve(dirfd: u64, path: u64, argv: u64, envp: u64, flags: u64) -> i64 {
             return -ENOENT;
         }
         path = format!("/proc/self/fd/{dirfd}");
+    }
+    if crate::tree::too_many_for_exec() {
+        return -EAGAIN;
     }
     let mut total = 0;
     let r = vector(argv, &mut total).and_then(|mut a| {

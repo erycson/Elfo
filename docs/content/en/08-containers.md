@@ -55,7 +55,7 @@ A process whose parent ended becomes a child of pid 1 (or of the nearest `PR_SET
 | --- | --- |
 | `stop -t N -s SIG` | Grace period and signal |
 | `kill [-s SIG]` | Default signal is 9. `SIGKILL` ends the container at once and marks it stopped. Other signals go to the first process without a grace period. |
-| `restart` | `stop` followed by `start` |
+| `restart` | `stop` followed by `start`; a `--rm` container stays, with its files, and goes when it exits by itself |
 | `rm [-f] [-v] [-l]` | A running container needs `-f`, which stops it with a grace period of 0 |
 | `pause` / `unpause` | Suspend and resume the whole process tree |
 | `rename` | Also a running container; other containers find it by the new name |

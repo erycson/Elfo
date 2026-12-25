@@ -151,8 +151,20 @@ fn saving() -> MutexGuard<'static, Option<u64>> {
 
 /// Whether anybody will want the layer: a `--rm` container goes with its files.
 fn kept(id: u32) -> bool {
-    static KEPT: OnceLock<bool> = OnceLock::new();
-    *KEPT.get_or_init(|| !stash(&status::ctl_dir(), id, "layer", "none").exists())
+    // Only the yes lasts: a `restart` may come to want it (`keep`).
+    static KEPT: OnceLock<()> = OnceLock::new();
+    KEPT.get().is_some()
+        || !stash(&status::ctl_dir(), id, "layer", "none").exists() && {
+            let _ = KEPT.set(());
+            true
+        }
+}
+
+/// The run `id` of a `--rm` container ends to start again: its files stay.
+pub fn keep(id: u32) {
+    if let Some(ctl) = status::get(id, "ctl_dir") {
+        let _ = std::fs::remove_file(stash(Path::new(&ctl), id, "layer", "none"));
+    }
 }
 
 fn save_as(id: u32) -> bool {
@@ -207,7 +219,8 @@ pub fn collect(id: u32) {
         return;
     };
     let ctl = PathBuf::from(ctl);
-    let keep = containers::exists(&name) && !goes_away(&name);
+    let keep = containers::exists(&name)
+        && (status::get(id, status::RESTARTING).is_some() || !goes_away(&name));
     let dest = containers::dir(&name);
     for ext in ["tar", "changes"] {
         let from = stash(&ctl, id, "layer", ext);
@@ -225,7 +238,7 @@ pub fn collect(id: u32) {
 }
 
 /// Whether the container is removed when it ends (`--rm`).
-fn goes_away(name: &str) -> bool {
+pub fn goes_away(name: &str) -> bool {
     containers::spec(name).get("rm").is_some_and(|r| r == "1")
 }
 

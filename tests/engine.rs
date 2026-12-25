@@ -763,6 +763,48 @@ fn update_reaches_the_running_container_and_inspect_shows_limits() {
     let _ = elfo(&home, &["rm", "-f", "u"]);
 }
 
+/// A `--rm` container goes when it ends, not when `restart` ends one of its runs.
+#[test]
+fn restart_keeps_a_container_that_is_removed_at_its_end() {
+    let (home, ctx) = (folder("home-engrr"), folder("ctx-engrr"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            "again",
+            "bb",
+            "sh",
+            "-c",
+            "busybox echo run >>/runs; while [ ! -e /end ]; do busybox sleep 0.1; done",
+        ],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let id = |home: &Path| text(&elfo(home, &["inspect", "-f", "{{.Id}}", "again"]));
+    let first = id(&home);
+    for runs in 2..4 {
+        let o = elfo(&home, &["restart", "-t", "1", "again"]);
+        assert!(o.status.success(), "{}", describe(&o));
+        // The same container, with what its last run wrote.
+        assert_eq!(id(&home), first);
+        let o = until(
+            &home,
+            &["exec", "again", "/bin/busybox", "cat", "/runs"],
+            |o| text(o).lines().count() == runs,
+        );
+        assert_eq!(text(&o), "run\n".repeat(runs), "{}", describe(&o));
+    }
+    let o = elfo(&home, &["exec", "again", "/bin/busybox", "touch", "/end"]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = until(&home, &["ps", "-aq"], |o| text(o).is_empty());
+    assert_eq!(text(&o), "", "the container stayed after its end");
+}
+
 #[test]
 fn nproc_and_io_rate_limits_are_enforced() {
     let (home, ctx) = (folder("home-engnp"), folder("ctx-engnp"));

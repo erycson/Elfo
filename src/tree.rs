@@ -16,7 +16,7 @@ use crate::{process, threads};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{
-    AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE,
@@ -789,6 +789,43 @@ fn past_nproc(t: &Table) -> bool {
     user_tasks(t, uid) > limit
 }
 
+/// The user this process changed to had more tasks than `RLIMIT_NPROC` (Linux's
+/// `PF_NPROC_EXCEEDED`): set*uid does not fail for it, the next `execve` does.
+static EXCEEDED: AtomicBool = AtomicBool::new(false);
+
+/// The real user of this process changed, and the table knows it. As `flag_nproc_exceeded`, which
+/// counts before the change: the tasks of this process are not among those of the new user.
+pub fn user_changed() {
+    let (limit, uid) = (crate::limits::nproc(), crate::cred::ids()[0]);
+    let over = limit != crate::limits::INFINITY
+        && uid != 0
+        && table().is_some_and(|t| {
+            let mine = 1 + u64::from(t.slots[MY.load(SeqCst)].extra.load(SeqCst));
+            let others = || user_tasks(t, uid).saturating_sub(mine);
+            others() > limit && {
+                free_gone(t);
+                others() > limit
+            }
+        });
+    EXCEEDED.store(over, SeqCst);
+}
+
+/// Whether `execve` fails with EAGAIN: the limit was past at the change of user and still is.
+pub fn too_many_for_exec() -> bool {
+    if !EXCEEDED.load(SeqCst) {
+        return false;
+    }
+    let (limit, uid) = (crate::limits::nproc(), crate::cred::ids()[0]);
+    let over = table().is_some_and(|t| {
+        user_tasks(t, uid) > limit && {
+            free_gone(t);
+            user_tasks(t, uid) > limit
+        }
+    });
+    EXCEEDED.store(over, SeqCst);
+    over
+}
+
 pub fn set_subreaper(on: bool) {
     if let Some(t) = table() {
         t.slots[MY.load(SeqCst)]
@@ -984,6 +1021,7 @@ pub fn add_task() -> bool {
         drop_task();
         return false;
     }
+    EXCEEDED.store(false, SeqCst);
     t.tasks_peak.fetch_max(n, SeqCst);
     true
 }

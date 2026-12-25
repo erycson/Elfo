@@ -88,6 +88,14 @@ fn zombies_and_a_users_threads_are_tasks() {
     assert_eq!(stdout, expected);
 }
 
+/// `flag_nproc_exceeded` and the check of `do_execveat_common`: 50 is the program run.
+#[test]
+fn a_change_of_user_past_nproc_fails_at_the_next_execve() {
+    let (stdout, _) = output("musl/nprocexec", &[], &[]);
+    let expected = "past 1\nat 50\nraised 50\nagain 50\nlowered 50\nanother user 50\nroot 50\n";
+    assert_eq!(stdout, expected);
+}
+
 #[test]
 fn a_udev_monitor_opens_and_hears_nothing() {
     let (out, _) = output("musl/uevent", &[], &[]);
