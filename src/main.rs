@@ -108,8 +108,19 @@ mod yaml;
 use std::env;
 use std::path::Path;
 use std::process::exit;
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+};
+
+/// A fault of the loader ends the process at once. Otherwise Windows may keep it for its error
+/// report, or show a window, while a container waits for its end. The children inherit it.
+fn end_on_a_fault() {
+    // SAFETY: only sets a mode of the process.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+}
 
 fn main() {
+    end_on_a_fault();
     cpusets::keep_windows_free();
     api::remember_environment();
     if env::args().nth(1).as_deref() == Some(audio::midi::HUB) {

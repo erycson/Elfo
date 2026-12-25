@@ -50,6 +50,8 @@ All notable changes to this project are written here. The format follows
   loader outside the sandbox tells it.
 - `linkat` of an open file whose first name was removed finds its other names also when Elfo runs as
   an administrator.
+- A fault of the loader ends its process at once, without the error report of Windows, which could keep
+  a container waiting.
 
 ## [0.2.3] - 2026-12-25
 
