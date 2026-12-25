@@ -112,10 +112,41 @@ pub fn own() -> bool {
 /// fault, which is raised before the instruction is done.
 const RESUME: u32 = 0x1_0000;
 
+/// The flags of a [`CONTEXT`] with the extended state of the processor after it.
+const CONTEXT_XSTATE: u32 = 0x0010_0040;
+
 /// An exception was raised: its context has the registers of that moment, and going on from it
 /// must not undo what [`set`] did since.
 pub fn leave_alone(ctx: &mut CONTEXT) {
     ctx.ContextFlags &= !DEBUG_REGISTERS;
+    // SAFETY: a context that Windows wrote for an exception has all that its flags say.
+    unsafe { make_restorable(ctx) };
+}
+
+/// The header of the extended state has 48 bytes that must be zero for `XRSTOR`, in any processor.
+/// Some versions of Windows leave there what the stack had. They do not read them to go on from an
+/// exception, unless the debug registers are left out: then it is `XRSTOR` in ntdll that does.
+///
+/// # Safety
+/// If the flags of `ctx` have [`CONTEXT_XSTATE`], what they tell of must follow it.
+unsafe fn make_restorable(ctx: &mut CONTEXT) {
+    if ctx.ContextFlags & CONTEXT_XSTATE != CONTEXT_XSTATE {
+        return;
+    }
+    // CONTEXT_EX, right after the context: where the whole, the CONTEXT and the extended state
+    // are, from itself, and how long they are.
+    const STATE: usize = 4;
+    const RESERVED: usize = 16;
+    const HEADER: usize = 64;
+    // SAFETY: as the caller says.
+    unsafe {
+        let ex = (&raw mut *ctx).add(1).cast::<i32>();
+        let (at, length) = (*ex.add(STATE), *ex.add(STATE + 1));
+        if length as usize >= HEADER {
+            let header = ex.cast::<u8>().offset(at as isize);
+            header.add(RESERVED).write_bytes(0, HEADER - RESERVED);
+        }
+    }
 }
 
 /// The code goes on from `ctx`, and must stop even at the first instruction.
@@ -133,4 +164,54 @@ pub fn only_stepped(ctx: &CONTEXT) -> bool {
 /// Was the exception of `ctx` raised by one of the registers?
 pub fn stopped(ctx: &CONTEXT) -> bool {
     ctx.Dr6 & 0xF != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use windows_sys::Win32::Foundation::EXCEPTION_BREAKPOINT;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_POINTERS,
+    };
+
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+
+    /// As the versions of Windows that do not clear the header.
+    unsafe extern "system" fn dirty(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: what Windows passes to a handler.
+        unsafe {
+            if (*(*info).ExceptionRecord).ExceptionCode != EXCEPTION_BREAKPOINT {
+                return 0;
+            }
+            let ctx = &mut *(*info).ContextRecord;
+            if ctx.ContextFlags & CONTEXT_XSTATE == CONTEXT_XSTATE {
+                let ex = (&raw mut *ctx).add(1).cast::<i32>();
+                let header = ex.cast::<u8>().offset(*ex.add(4) as isize);
+                header.add(16).write_bytes(0xCC, 48);
+                SEEN.fetch_add(1, SeqCst);
+            }
+            ctx.Rip += 1;
+            leave_alone(ctx);
+        }
+        -1
+    }
+
+    /// In a process of its own: without the clearing, it ends in `XRSTOR`.
+    #[test]
+    fn what_windows_leaves_in_the_extended_state_does_no_harm() {
+        if !crate::alone::alone(
+            "breakpoints::tests::what_windows_leaves_in_the_extended_state_does_no_harm",
+        ) {
+            return;
+        }
+        // SAFETY: a handler with the right signature, and an exception that it takes.
+        unsafe {
+            AddVectoredExceptionHandler(1, Some(dirty));
+            std::arch::asm!("int3");
+        }
+        if std::arch::is_x86_feature_detected!("avx") {
+            assert_eq!(SEEN.load(SeqCst), 1);
+        }
+    }
 }
