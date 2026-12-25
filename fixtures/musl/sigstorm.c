@@ -31,7 +31,8 @@ int main(int argc, char **argv) {
     pthread_t t;
     pthread_create(&t, 0, storm, 0);
     long pid = syscall(SYS_getpid);
-    for (int i = 0; i < calls; i++)
+    // Until one came: on a busy machine the other thread may not have started by the last call.
+    for (int i = 0; i < calls || !atomic_load(&got); i++)
         if (syscall(SYS_getpid) != pid)
             return 1;
     atomic_store(&done, 1);
