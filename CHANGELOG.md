@@ -40,6 +40,8 @@ All notable changes to this project are written here. The format follows
 - Programs no longer end with a fault of the loader after a trap or a signal in some versions of Windows
   (Windows Server 2025, Windows 11 24H2): what Windows leaves in the reserved bytes of the extended
   state, which `XRSTOR` does not take, is cleared.
+- A program that steps through its own code gets the step also when the processor tells of it together
+  with a stop of the loader at the next instruction.
 
 ## [0.2.3] - 2026-12-25
 
