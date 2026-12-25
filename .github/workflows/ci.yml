@@ -1,0 +1,112 @@
+name: ci
+
+# The whole suite on the runner that builds the releases. It publishes nothing. A tag is only
+# pushed once the run of its commit on main is green (scripts/check-release.ps1).
+on:
+  push:
+    branches: [main, "ci/**"]
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "Arguments for cargo test, such as: --test jit generated_code"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  # Every commit of main has its result; of a branch only the last one matters.
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  # The names of the functions in a report of a fault, which the code generated does not change.
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Check the release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install markdown
+          ./scripts/check-release.ps1
+
+      # What the tests run: programs compiled with Zig and binaries of Alpine.
+      - name: Get the test fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install ziglang
+          pwsh -NoProfile -File fixtures/build.ps1
+          pwsh -NoProfile -File fixtures/alpine/fetch.ps1
+          pwsh -NoProfile -File fixtures/alpine-dyn/fetch.ps1
+          python fixtures/alpine-py/fetch.py
+          python fixtures/alpine-php/fetch.py
+          python fixtures/alpine-x11/fetch.py
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+
+      # The tests write there a dump of each process that is late.
+      - name: Tell what the runner is
+        shell: pwsh
+        run: |
+          $dumps = Join-Path $env:RUNNER_TEMP 'crash'
+          New-Item -ItemType Directory -Force $dumps | Out-Null
+          "ELFO_TEST_DUMPS=$dumps" >> $env:GITHUB_ENV
+          Get-CimInstance Win32_OperatingSystem | Format-List Version, TotalVisibleMemorySize
+          Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors
+
+      - name: Test
+        shell: pwsh
+        timeout-minutes: 30
+        env:
+          FILTER: ${{ inputs.filter }}
+        run: |
+          $filter = @("$env:FILTER".Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
+          cargo test --release --no-fail-fast @filter 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'tests.txt')
+          exit $LASTEXITCODE
+
+      - name: Read the dumps
+        if: always()
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $dumps = Join-Path $env:RUNNER_TEMP 'crash'
+          $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+          if (Test-Path $cdb) {
+            $symbols = (Get-ChildItem target\release -Recurse -Filter elfo.pdb | Select-Object -First 1).DirectoryName
+            foreach ($dump in Get-ChildItem $dumps -Filter *.dmp | Select-Object -First 30) {
+              & $cdb -y "$symbols" -z $dump.FullName -c '.lines;.exr -1;.ecxr;k 40;~*k 40;lm;q' > "$($dump.FullName).txt"
+            }
+          }
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tests
+          path: |
+            ${{ runner.temp }}/tests.txt
+            ${{ runner.temp }}/crash
+          if-no-files-found: ignore
