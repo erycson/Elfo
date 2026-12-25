@@ -68,6 +68,11 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- Processes that accept on the same listener after a `fork` no longer break each other: Winsock
+  kept waiting on the event of the parent in every child, so the answer of one process ended the
+  wait of another and the kernel wrote over its memory later. `php -S` with
+  `PHP_CLI_SERVER_WORKERS` (what `php artisan serve` starts) died of signal 11 within seconds of
+  concurrent requests, and took the container with it.
 - A program that sets its title no longer erases its own environment. The arguments and the variables
   are now laid out in memory in the order Linux uses; in the reverse order npm, which writes over its
   arguments at the start, wiped the first variables: `exec app npm run build` ran without the `PATH`

@@ -2,16 +2,20 @@
 //! event when any of them has something, so it can be waited for together with the signal event
 //! and the timer.
 //!
-//! `WSAPoll` is not used: Winsock waits for it on an event it keeps per thread, and in a forked
-//! child that handle no longer exists. The wait then returns at once and the kernel writes the
-//! answer later, over whatever is on the stack by then.
+//! Winsock waits on an event it keeps per thread, and a forked child starts with the very event of
+//! its parent: see [`ThreadEvent`].
 
 use crate::signals;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, EVENT_ALL_ACCESS, GetCurrentProcess, INFINITE, WaitForSingleObject,
+};
 
 #[repr(C)]
 pub(crate) struct IoStatus {
@@ -32,6 +36,20 @@ unsafe extern "system" {
         input_len: u32,
         output: *mut c_void,
         output_len: u32,
+    ) -> i32;
+    fn NtCreateEvent(
+        event: *mut HANDLE,
+        access: u32,
+        attributes: *const c_void,
+        kind: i32,
+        set: u8,
+    ) -> i32;
+    fn NtQueryEvent(
+        event: HANDLE,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+        written: *mut u32,
     ) -> i32;
     fn NtCancelIoFileEx(file: HANDLE, request: *const IoStatus, io: *mut IoStatus) -> i32;
 }
@@ -60,9 +78,118 @@ thread_local! {
 }
 
 /// In a forked child: the event belongs to the parent's handle table, and the number kept here
-/// may name something else by now.
-pub fn in_child() {
+/// may name something else by now. `winsock` is what [`before_fork`] found.
+pub fn in_child(winsock: Option<ThreadEvent>) {
     EVENT.set(0);
+    if let Some(e) = winsock {
+        // SAFETY: an anonymous event of the type of the one it replaces, in the block of this
+        // thread, which the clone copied and only this thread uses.
+        unsafe {
+            let mut new: HANDLE = std::ptr::null_mut();
+            if NtCreateEvent(&mut new, EVENT_ALL_ACCESS, std::ptr::null(), e.kind, 0) >= 0 {
+                let old = std::mem::replace(&mut *(e.at as *mut HANDLE), new);
+                // The inherited copy, only of this process.
+                crate::veh::tolerate_invalid_handle(|| CloseHandle(old));
+            }
+        }
+    }
+}
+
+/// Where Winsock keeps the event of this thread, and the type of that event.
+///
+/// Winsock waits on it for whatever does not end at once: an `accept` whose connection another
+/// process took, a `send` with no room. A clone inherits the handle, so parent and child would wait
+/// on one event: the answer of one ends the wait of the other, whose own answer the kernel writes
+/// later, over whatever is on the stack by then.
+#[derive(Clone, Copy)]
+pub struct ThreadEvent {
+    at: u64,
+    kind: i32,
+}
+
+/// The event Winsock has for the calling thread, which is about to fork. `None`: it has none yet.
+pub fn before_fork() -> Option<ThreadEvent> {
+    /// `TEB.TlsSlots`.
+    const SLOTS: u64 = 0x1480;
+    /// The handle is among the first fields of the block.
+    const FIELDS: u64 = 8;
+    /// Blocks are in a list whose head is in the module; one for each thread.
+    const THREADS: usize = 1 << 16;
+
+    let name: Vec<u16> = "mswsock.dll\0".encode_utf16().collect();
+    // SAFETY: NUL-terminated name.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) } as u64;
+    if module == 0 {
+        return None;
+    }
+    let teb: u64;
+    // SAFETY: `TEB.Self`.
+    unsafe {
+        std::arch::asm!("mov {t}, qword ptr gs:[0x30]", t = out(reg) teb,
+            options(nostack, readonly, preserves_flags));
+    }
+    (0..64)
+        // SAFETY: the slots are part of the TEB.
+        .map(|i| unsafe { *((teb + SLOTS + 8 * i) as *const u64) })
+        .filter(|&block| block > 0xFFFF && block.is_multiple_of(8))
+        .find(|&block| {
+            std::iter::successors(Some(block), |&b| read(b).filter(|&n| n != block))
+                .take(THREADS)
+                .any(|b| in_image(b, module))
+        })
+        .and_then(|block| {
+            (2..FIELDS).find_map(|i| {
+                let at = block + 8 * i;
+                let kind = event_kind(read(at)?)?;
+                Some(ThreadEvent { at, kind })
+            })
+        })
+}
+
+/// The word at `address`, if there is memory there.
+fn read(address: u64) -> Option<u64> {
+    let mut word = 0u64;
+    // SAFETY: the kernel checks the address.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const c_void,
+            (&raw mut word).cast(),
+            8,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(word)
+}
+
+/// Is `address` in the image of `module`?
+fn in_image(address: u64, module: u64) -> bool {
+    // SAFETY: plain data, filled in by the call.
+    unsafe {
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(address as *const c_void, &mut info, size_of_val(&info)) != 0
+            && info.AllocationBase as u64 == module
+    }
+}
+
+/// The type (manual or automatic reset) of event `handle`; `None` if it is not one.
+fn event_kind(handle: u64) -> Option<i32> {
+    if handle == 0 || !handle.is_multiple_of(4) || handle > u64::from(u32::MAX) {
+        return None;
+    }
+    // Type and state.
+    let mut info = [0i32; 2];
+    // SAFETY: the kernel checks the handle; the block has the size of `EVENT_BASIC_INFORMATION`.
+    let status = unsafe {
+        NtQueryEvent(
+            handle as HANDLE,
+            0,
+            info.as_mut_ptr().cast(),
+            size_of_val(&info) as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (status >= 0).then_some(info[0])
 }
 
 /// An `AFD_POLL` request. The block the kernel reads and writes is `AFD_POLL_INFO`: the

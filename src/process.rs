@@ -311,6 +311,7 @@ fn clone_process(
     let locks = [heap_lock(), Some(peb_lock(0x38)), Some(peb_lock(0x110))];
     // Refused while there is nothing to undo: the lists of the parent take the child afterwards.
     let room = crate::ram::before_fork().is_some();
+    let winsock = crate::afd::before_fork();
     assert!(!dies_in_fork(), "told to die in fork");
     let mut st = if room { run() } else { STATUS_NO_MEMORY };
     // The limit may be taken by a child that was reaped and is not gone yet.
@@ -344,7 +345,7 @@ fn clone_process(
         open.iter()
             .for_each(|&at| locks::handed(at, std::process::id()));
         crate::files::in_child();
-        crate::afd::in_child();
+        crate::afd::in_child(winsock);
         crate::bell::in_child();
         crate::sysv::in_child();
         locks::in_child();

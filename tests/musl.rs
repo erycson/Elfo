@@ -125,3 +125,14 @@ fn nothing_can_be_touched_next_to_the_stack() {
     assert!(line.contains(" at rip 0x"), "{line}");
     assert!(line.ends_with(": nothing mapped"), "{line}");
 }
+
+#[test]
+fn processes_that_accept_on_one_listener_do_not_break_each_other() {
+    let out = run_loader(&fixture("musl/herd"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "unanswered 0, died 0\n",
+        "{}",
+        describe(&out)
+    );
+}
