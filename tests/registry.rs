@@ -1,7 +1,7 @@
 //! login, push, pull and search against a small registry that runs in the test.
 
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -192,7 +192,7 @@ fn elfo(home: &Path, hub: &str, args: &[&str]) -> Output {
         // The cache format of Elfo: no frontend is pulled from the mock.
         .env("ELFO_CACHE_FRONTEND", "off")
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 
@@ -402,7 +402,7 @@ fn a_pushed_image_carries_its_attestations() {
             .current_dir(&ctx)
             .env("ELFO_HOME", &home)
             .env("ELFO_HUB", &hub)
-            .output()
+            .output_in_time()
             .expect("run the loader");
         assert!(o.status.success(), "{}", describe(&o));
         o

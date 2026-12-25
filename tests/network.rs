@@ -1,7 +1,7 @@
 //! Sockets: socketpair, TCP, UDP and AF_UNIX, with fork.
 
 mod common;
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
 
 fn network(name: &str, extra: &[(&str, &str)]) {
     // Own root: AF_UNIX creates nodes in /tmp.
@@ -78,7 +78,7 @@ fn twin_of_a_listener_leaves_no_file() {
             .arg(how)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()
+            .spawn_in_time()
             .expect("start the server");
         let mut port = String::new();
         BufReader::new(server.stdout.take().expect("piped"))

@@ -2,7 +2,7 @@
 //! persist in the root's `:elfo.perms` stream and apply to the whole process tree.
 
 mod common;
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
 use std::path::{Path, PathBuf};
 
 fn root_new(name: &str) -> PathBuf {
@@ -50,7 +50,7 @@ fn modes_persist_across_runs_without_ea() {
     let eas = std::process::Command::new("fsutil")
         .args(["file", "queryEA"])
         .arg(root.join("renamed"))
-        .output();
+        .output_in_time();
     if let Ok(o) = eas {
         let t = String::from_utf8_lossy(&o.stdout);
         assert!(!t.contains("$LXMOD"), "EA written: {t}");
@@ -112,7 +112,7 @@ fn a_slow_creation_of_another_container_is_waited_for() {
         .env("ELFO_ROOT", r)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("run the loader");
     let out = run_loader(&fixture("musl/perm"), &["make"], &[("ELFO_ROOT", r), SLOW]);
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));

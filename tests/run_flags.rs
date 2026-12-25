@@ -1,7 +1,7 @@
 //! `run` flags about the image, the id file and the log, as Docker treats them.
 
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -10,7 +10,7 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 
@@ -1448,7 +1448,7 @@ fn cifs_volume_options() {
     let net = |args: &[&str]| {
         Command::new("net")
             .args(args)
-            .output()
+            .output_in_time()
             .expect("run net")
             .stdout
     };
@@ -1531,7 +1531,7 @@ fn containers_meet_in_a_volume() {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_in_time()
             .expect("run the loader");
         let client = ok(
             &home,
@@ -1651,7 +1651,7 @@ fn host_writes_in_a_bind_raise_inotify() {
         .env("ELFO_HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("run the loader");
     let out = Lines::of(run.stdout.take().expect("piped"));
     let mut before = String::new();
@@ -1828,7 +1828,7 @@ fn cp_raises_inotify_and_a_mount_point_is_busy() {
         .env("ELFO_HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("run the loader");
     let out = Lines::of(run.stdout.take().expect("piped"));
     let from = from.to_str().expect("utf8");
@@ -1904,7 +1904,7 @@ fn a_forked_child_takes_over_the_host_changes() {
         .env("ELFO_HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("run the loader");
     let out = Lines::of(run.stdout.take().expect("piped"));
     let mut before = String::new();
@@ -1960,7 +1960,7 @@ fn a_killed_container_without_sandbox_leaves_no_record() {
             .env("ELFO_HOME", &home)
             .env("ELFO_SANDBOX", "0")
             .stdin(Stdio::null())
-            .output()
+            .output_in_time()
             .expect("run the loader")
     };
     let records = || {
@@ -1988,7 +1988,7 @@ fn a_killed_container_without_sandbox_leaves_no_record() {
     let pid = ok(&home, &["inspect", "-f", "{{.State.Pid}}", "out"]);
     let killed = Command::new("taskkill")
         .args(["/F", "/PID", pid.trim()])
-        .output()
+        .output_in_time()
         .expect("run taskkill");
     assert!(killed.status.success(), "{}", describe(&killed));
     // `taskkill` returns before the process is gone.

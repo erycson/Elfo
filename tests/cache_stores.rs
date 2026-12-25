@@ -5,7 +5,7 @@ mod common;
 #[path = "common/gha.rs"]
 mod gha;
 
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -95,7 +95,7 @@ fn the_build_cache_travels_by_object_stores() {
                 .current_dir(&ctx)
                 .env("ELFO_HOME", folder(&format!("home-stores-{home}-{i}")))
                 .env("ELFO_CACHE_FRONTEND", "off")
-                .output()
+                .output_in_time()
                 .expect("run the loader");
             assert!(o.status.success(), "{}", describe(&o));
             String::from_utf8_lossy(&o.stderr).to_string()

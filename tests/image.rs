@@ -2,7 +2,7 @@
 
 #[allow(dead_code)]
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::fs;
 use std::process::Command;
 
@@ -56,7 +56,7 @@ fn build_and_run_with_volumes_env_and_workdir() {
         .arg(&manifest)
         .arg("-o")
         .arg(&img)
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
 
@@ -75,7 +75,7 @@ fn build_and_run_with_volumes_env_and_workdir() {
         .arg(&execution)
         .arg("a b")
         .env("USERPROFILE", env!("CARGO_TARGET_TMPDIR"))
-        .output()
+        .output_in_time()
         .unwrap();
     let out = String::from_utf8_lossy(&r.stdout).into_owned();
     assert_eq!(r.status.code(), Some(7), "{}", describe(&r));
@@ -111,7 +111,7 @@ fn build_and_run_with_volumes_env_and_workdir() {
         .arg("run")
         .arg("-f")
         .arg(&execution)
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(
         String::from_utf8_lossy(&r.stdout).contains("argc=2 [/bin/app] [default]"),
@@ -129,7 +129,7 @@ fn build_and_run_with_volumes_env_and_workdir() {
         .arg("run")
         .arg("-f")
         .arg(&other)
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(
         String::from_utf8_lossy(&r.stdout).contains("argc=2 [/bin/app] [replaced]"),
@@ -147,7 +147,7 @@ fn invalid_image_and_manifest_are_rejected() {
     let r = Command::new(LOADER)
         .arg("run")
         .arg(&garbage)
-        .output()
+        .output_in_time()
         .unwrap();
     assert_eq!(r.status.code(), Some(1), "{}", describe(&r));
     assert!(String::from_utf8_lossy(&r.stderr).contains("not an image"));
@@ -162,7 +162,7 @@ fn invalid_image_and_manifest_are_rejected() {
         .arg(&man)
         .arg("-o")
         .arg(tmp.join("x.tar"))
-        .output()
+        .output_in_time()
         .unwrap();
     assert_eq!(b.status.code(), Some(1), "{}", describe(&b));
     assert!(String::from_utf8_lossy(&b.stderr).contains("bogus"));
@@ -177,7 +177,7 @@ fn invalid_image_and_manifest_are_rejected() {
         .arg(&man)
         .arg("-o")
         .arg(&ok)
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     let mut bytes = fs::read(&ok).unwrap();
@@ -188,7 +188,11 @@ fn invalid_image_and_manifest_are_rejected() {
     bytes[pos] ^= 1;
     let bad = tmp.join("bad.tar");
     fs::write(&bad, &bytes).unwrap();
-    let r = Command::new(LOADER).arg("run").arg(&bad).output().unwrap();
+    let r = Command::new(LOADER)
+        .arg("run")
+        .arg(&bad)
+        .output_in_time()
+        .unwrap();
     assert_eq!(r.status.code(), Some(1), "{}", describe(&r));
     assert!(
         String::from_utf8_lossy(&r.stderr).contains("digest"),
@@ -240,7 +244,7 @@ fn dynamic_busybox_in_image_with_subprocess() {
         .arg(&manifest)
         .arg("-o")
         .arg(&img)
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     let r = Command::new(LOADER)
@@ -248,7 +252,7 @@ fn dynamic_busybox_in_image_with_subprocess() {
         .arg(&img)
         .arg("-f")
         .arg(&execution)
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(r.status.success(), "{}", describe(&r));
     assert_eq!(

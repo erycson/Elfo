@@ -1,7 +1,7 @@
 //! Image commands over the local store: images, tag, rmi, save/load, import, history, inspect, commit.
 
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -18,7 +18,7 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 
@@ -733,7 +733,7 @@ fn a_run_that_dies_fails_the_build() {
             .env("ELFO_HOME", &home)
             .env("ELFO_DIE_IN_FORK", "1")
             .stdin(Stdio::null())
-            .output()
+            .output_in_time()
             .expect("run the loader");
         assert_eq!(o.status.code(), Some(1), "{progress}: {}", describe(&o));
         let error = String::from_utf8_lossy(&o.stderr);

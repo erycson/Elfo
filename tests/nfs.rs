@@ -4,7 +4,7 @@ mod common;
 #[path = "common/nfs_server.rs"]
 mod nfs_server;
 
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use nfs_server::{Lock, Server};
 use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,9 @@ fn command(home: &Path, args: &[&str]) -> Command {
 }
 
 fn ok(home: &Path, args: &[&str]) -> String {
-    let o: Output = command(home, args).output().expect("run the loader");
+    let o: Output = command(home, args)
+        .output_in_time()
+        .expect("run the loader");
     assert!(o.status.success(), "{args:?}: {}", describe(&o));
     String::from_utf8_lossy(&o.stdout).to_string()
 }
@@ -213,7 +215,7 @@ fn mappings_and_what_others_change() {
     )
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
-    .spawn()
+    .spawn_in_time()
     .expect("run the loader");
     let start = Instant::now();
     while server.state().file("ready").is_none() {
@@ -545,7 +547,7 @@ fn files_sent_to_another_container() {
         )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("run the loader");
         let nfs = format!("{nfs}:/n");
         let file = format!("/n/sent{}", &vers[5..]);

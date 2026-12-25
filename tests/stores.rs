@@ -1,7 +1,7 @@
 //! Local image store, `load`, named volume and Dockerfile `build`.
 
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -9,7 +9,7 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(args)
         .env("ELFO_HOME", home)
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 
@@ -243,7 +243,7 @@ fn files_in_memory_of_two_stores_get_different_numbers() {
     )
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .spawn()
+    .spawn_in_time()
     .expect("run the loader");
     let mut out = std::io::BufReader::new(first.stdout.take().expect("piped"));
     let mut next = || {
@@ -255,7 +255,7 @@ fn files_in_memory_of_two_stores_get_different_numbers() {
     // Longer than a count takes to pass another one that began later.
     std::thread::sleep(std::time::Duration::from_millis(200));
     let second = container(&homes[1], ": > /ram/a; /bin/busybox stat -c %i /ram/a")
-        .output()
+        .output_in_time()
         .expect("run the loader");
     let other = number(&text(&second));
     first

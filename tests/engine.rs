@@ -5,7 +5,7 @@ use std::os::windows::process::CommandExt;
 /// Children that must never put a console window on the screen.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -22,7 +22,7 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 
@@ -400,7 +400,7 @@ fn exec_interactive_streams_stdin() {
         .env("ELFO_HOME", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("spawn");
     let mut stdin = child.stdin.take().expect("stdin");
     let mut stdout = child.stdout.take().expect("stdout");
@@ -1141,7 +1141,7 @@ fn a_killed_container_does_not_take_the_next_one_of_its_name() {
     let mut dead = Command::new("cmd")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["/c", "exit"])
-        .spawn()
+        .spawn_in_time()
         .expect("spawn");
     let pid = dead.id();
     dead.wait().expect("wait");
@@ -1780,7 +1780,7 @@ fn a_loader_that_ends_on_the_way_is_a_failed_start() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("start");
     // `start` -> what applies the policy -> the loader of the container -> the hook.
     let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -2172,7 +2172,7 @@ fn an_attached_start_shows_only_the_run_it_follows() {
         .env("ELFO_HOME", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("run the loader");
     std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), b"hello\n").expect("write");
     let o = child.wait_with_output().expect("wait");
@@ -2192,7 +2192,7 @@ fn an_attached_start_shows_only_the_run_it_follows() {
         .args(["start", "-a", "u"])
         .env("ELFO_HOME", &home)
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("run the loader");
     let mut out = std::io::BufReader::new(follower.stdout.take().expect("piped"));
     let mut followed = String::new();

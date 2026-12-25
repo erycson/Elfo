@@ -2,7 +2,7 @@
 //! the local copy that `logs` reads.
 
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::io::{Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 
@@ -271,7 +271,7 @@ fn certificate(dir: &Path) -> Option<(PathBuf, PathBuf)> {
         .arg(&key)
         .arg("-out")
         .arg(&cert)
-        .output();
+        .output_in_time();
     made.is_ok_and(|o| o.status.success())
         .then_some((cert, key))
 }
@@ -405,7 +405,7 @@ fn awslogs_joins_multiline_events() {
         .env("AWS_ACCESS_KEY_ID", "test")
         .env("AWS_SECRET_ACCESS_KEY", "test")
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader");
     assert!(o.status.success(), "{}", describe(&o));
     let requests = server.join().expect("server");
@@ -549,7 +549,7 @@ fn awslogs_takes_the_role_of_the_instance() {
         .env_remove("AWS_REGION")
         .env_remove("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader");
     assert!(o.status.success(), "{}", describe(&o));
     let requests = server.join().expect("server");
@@ -578,7 +578,7 @@ fn awslogs_against_a_real_cloudwatch_service() {
         Command::new("docker")
             .args(args)
             .creation_flags(0x0800_0000)
-            .output()
+            .output_in_time()
     };
     let have = docker(&["image", "inspect", "localstack/localstack:3.8"])
         .is_ok_and(|o| o.status.success());
@@ -637,7 +637,7 @@ fn awslogs_against_a_real_cloudwatch_service() {
         .env("AWS_ACCESS_KEY_ID", "test")
         .env("AWS_SECRET_ACCESS_KEY", "test")
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader");
     let body = r#"{"logGroupName":"real-group","logStreamName":"real-stream"}"#;
     let request = format!(

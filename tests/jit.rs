@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
 
 #[test]
 fn generated_code() {
@@ -173,7 +173,7 @@ fn registers_taken_by_somebody_else_are_not_trusted_again() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("could not run the loader");
     let mut errors = child.stderr.take().expect("piped");
     let trace = std::thread::spawn(move || {

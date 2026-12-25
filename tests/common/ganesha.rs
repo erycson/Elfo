@@ -1,5 +1,6 @@
 //! A real NFS server (and KDC) in a container, and an image to mount its export with.
 
+use super::InTime;
 use crate::common::{describe, fixture};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ fn docker(args: &[&str]) -> Option<Output> {
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .ok()?;
     o.status.success().then_some(o)
 }
@@ -162,7 +163,9 @@ pub fn command(home: &Path, args: &[&str]) -> Command {
 }
 
 pub fn ok(home: &Path, args: &[&str]) -> String {
-    let o = command(home, args).output().expect("run the loader");
+    let o = command(home, args)
+        .output_in_time()
+        .expect("run the loader");
     assert!(o.status.success(), "{args:?}: {}", describe(&o));
     String::from_utf8_lossy(&o.stdout).to_string()
 }

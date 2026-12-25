@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -44,7 +44,7 @@ fn image(program: &str) -> Option<(PathBuf, PathBuf)> {
         .arg(tmp.join("build.yml"))
         .arg("-o")
         .arg(tmp.join("app.tar"))
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     let run = tmp.join("run.yml");
@@ -58,7 +58,7 @@ fn run(compose: &Path, line: &str) -> Output {
         .args(["run", "-f"])
         .arg(compose)
         .args(["sh", "-c", line])
-        .output()
+        .output_in_time()
         .unwrap()
 }
 
@@ -180,7 +180,7 @@ fn files_and_text_are_dropped_on_programs() {
                     "-c",
                     &format!("{take}; busybox cat /tmp/.elfo-drop/1/*.txt /tmp/.elfo-drop/1/d/*"),
                 ])
-                .output()
+                .output_in_time()
                 .unwrap()
         };
         let files = format!(
@@ -222,7 +222,7 @@ fn drags_cross_between_wayland_and_x11() {
         .arg(tmp.join("build.yml"))
         .arg("-o")
         .arg(tmp.join("app.tar"))
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     let go = |over: &str, line: &str| {
@@ -232,7 +232,7 @@ fn drags_cross_between_wayland_and_x11() {
             .args(["run", "-f"])
             .arg(&compose)
             .args(["sh", "-c", line])
-            .output()
+            .output_in_time()
             .unwrap();
         (
             String::from_utf8_lossy(&r.stdout).into_owned(),
@@ -283,7 +283,7 @@ fn files_are_dragged_out_of_programs() {
             .args(["run", "-f"])
             .arg(&compose)
             .args(["sh", "-c", &line])
-            .output()
+            .output_in_time()
             .unwrap();
         let staged: Vec<PathBuf> = std::fs::read_dir(home.join("drag"))
             .into_iter()

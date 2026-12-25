@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -45,7 +45,7 @@ fn a_folder_of_windows() {
         .arg("/w")
         .env("ELFO_ROOT", &root)
         .env("ELFO_SANDBOX", "0")
-        .output()
+        .output_in_time()
         .expect("run the loader");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert_eq!(text, expected(false), "{}", describe(&out));
@@ -74,7 +74,7 @@ fn volumes_of_a_container() {
             .args(args)
             .env("ELFO_HOME", &home)
             .stdin(Stdio::null())
-            .output()
+            .output_in_time()
             .expect("run the loader")
     };
     let built = elfo(&["build", "-t", "rn:1", ctx.to_str().expect("utf8")]);

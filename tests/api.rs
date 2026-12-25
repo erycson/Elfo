@@ -5,7 +5,7 @@ use std::os::windows::process::CommandExt;
 /// Children that must never put a console window on the screen.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ fn image(home: &Path, ctx: &Path) -> bool {
     let built = Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(["build", "-t", "bb", ctx.to_str().expect("utf8")])
         .env("ELFO_HOME", home)
-        .output()
+        .output_in_time()
         .expect("build");
     assert!(built.status.success(), "{}", describe(&built));
     true
@@ -65,7 +65,7 @@ impl Server {
             .env("ELFO_HOME", home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .spawn()
+            .spawn_in_time()
             .expect("start the server");
         let server = Server { child, address };
         let begin = Instant::now();
@@ -395,7 +395,7 @@ fn containers_over_the_api() {
             .args(option)
             .args(["bb", "sh", "-c", request])
             .env("ELFO_HOME", &home)
-            .output()
+            .output_in_time()
             .expect("run");
         assert!(
             find(&o.stdout, b"200 OK").is_some(),
@@ -418,7 +418,7 @@ fn docker_config(folder: &Path) -> Option<PathBuf> {
         .creation_flags(CREATE_NO_WINDOW)
         .args(["buildx", "version"])
         .env("DOCKER_CONFIG", folder)
-        .output()
+        .output_in_time()
         .is_ok_and(|o| o.status.success())
         .then(|| folder.to_path_buf())
 }
@@ -438,7 +438,7 @@ fn docker_build_with_buildkit() {
         .env("ELFO_HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .spawn()
+        .spawn_in_time()
         .expect("start the server");
     let _server = Server {
         child,
@@ -472,7 +472,7 @@ fn docker_build_with_buildkit() {
             .env_remove("DOCKER_HOST")
             .env_remove("DOCKER_CONTEXT")
             .env_remove("DOCKER_BUILDKIT")
-            .output()
+            .output_in_time()
             .expect("docker")
     };
     let context = format!("more={}", more.display());
@@ -483,7 +483,7 @@ fn docker_build_with_buildkit() {
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-q", "-t", "ed25519", "-N", "", "-C", "elfo-test", "-f"])
         .arg(keys.join("key"))
-        .status();
+        .status_in_time();
     assert!(made.is_ok_and(|s| s.success()), "ssh-keygen");
     let agent = format!("default={}", keys.join("key").display());
     let agent_key = agent.clone();
@@ -547,7 +547,7 @@ fn docker_build_with_buildkit() {
         ])
         .current_dir(&ctx)
         .env("ELFO_HOME", &home)
-        .output()
+        .output_in_time()
         .expect("build");
     assert!(built.status.success(), "{}", describe(&built));
     assert!(read("agent").contains("200 OK"), "{:?}", read("agent"));
@@ -565,7 +565,7 @@ fn docker_build_with_buildkit() {
         .args(["-o", &out_arg, "."])
         .current_dir(&ctx)
         .env("ELFO_HOME", &home)
-        .output()
+        .output_in_time()
         .expect("build");
     assert!(built.status.success(), "{}", describe(&built));
     let answer = std::fs::read(out.join("agent")).unwrap_or_default();
@@ -596,7 +596,7 @@ fn docker_build_with_buildkit() {
         let pruned = Command::new(env!("CARGO_BIN_EXE_elfo"))
             .args(["builder", "prune", "-f"])
             .env("ELFO_HOME", &home)
-            .output()
+            .output_in_time()
             .expect("prune");
         assert!(pruned.status.success(), "{}", describe(&pruned));
         if flag == "--cache-from" {
