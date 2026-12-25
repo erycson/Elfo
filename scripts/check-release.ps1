@@ -11,6 +11,12 @@ Checks, for the version in Cargo.toml, what every release must have in order. It
 release.ps1 runs it first, so every release (and every manual run of the workflow) is checked
 before the long steps.
 
+It does not run the tests. Before the tag, the last run of `.github/workflows/ci.yml` for the commit
+that is tagged must be green: it runs the whole suite on every push to main, on the same Windows
+that builds the release. A tag whose tests fail there stays without a release. To see it:
+
+    gh run list --workflow ci.yml --commit (git rev-parse HEAD)
+
 .EXAMPLE
 .\scripts\check-release.ps1
 #>
