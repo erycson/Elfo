@@ -124,9 +124,14 @@ O release é feito pelo GitHub Actions (`.github/workflows/release.yml`) quando 
 # 1. defina a versão no Cargo.toml e então:
 cargo update --workspace
 git commit -am "chore(release): v0.2.0"
+git push origin main
+# 2. when the ci run of this commit is green:
+gh run list --workflow ci.yml --commit (git rev-parse HEAD)
 git tag v0.2.0
-git push origin main v0.2.0
+git push origin v0.2.0
 ```
+
+A suíte inteira também roda no GitHub Actions a cada push na `main` (`.github/workflows/ci.yml`). Só crie a tag depois que a execução daquele commit ficar verde: aquele Windows não é o da sua máquina, e uma tag cujos testes falham fica sem release.
 
 Rodar o workflow manualmente (Actions → release → Run workflow) faz tudo menos publicar, e `.\scripts\release.ps1` gera os mesmos arquivos localmente em `target\dist`.
 
