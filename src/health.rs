@@ -380,16 +380,30 @@ fn control() {
             saved = Instant::now();
             crate::layer::autosave();
         }
-        if let Some(signal) = crate::status::take_signal() {
-            if signal == crate::signals::SIGKILL {
-                crate::tree::teardown();
-            }
-            crate::tree::container_signal(signal);
-        }
+        deliver(&crate::status::take_signals());
         crate::requests::poll();
         if let Some(id) = crate::status::current_id() {
             crate::limits::reload(&crate::status::ctl_dir().join(format!("elfo-limits-{id}")));
         }
+    }
+}
+
+/// What `kill` and `stop` sent, in order.
+fn deliver(signals: &[u32]) {
+    use crate::signals::{SIGCONT, SIGKILL, SIGSTOP};
+    for (i, &signal) in signals.iter().enumerate() {
+        if signal == SIGKILL {
+            crate::tree::teardown();
+        }
+        // A stop that was already undone would freeze this thread with what undid it unread.
+        if signal == SIGSTOP
+            && signals[i + 1..]
+                .iter()
+                .any(|&s| s == SIGCONT || s == SIGKILL)
+        {
+            continue;
+        }
+        crate::tree::container_signal(signal);
     }
 }
 

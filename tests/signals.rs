@@ -238,3 +238,72 @@ fn signals_from_outside_the_container() {
     drop(_ended);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Signals sent one after the other, faster than the container takes them, all arrive: none
+/// overwrites another. Stopped, the container takes nothing until `SIGCONT`.
+#[test]
+fn signals_from_outside_are_queued() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfogap-queue-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::copy(&busybox, ctx.join("busybox")).unwrap();
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/sh\nCOPY busybox /bin/sleep\n",
+    )
+    .unwrap();
+    let elfo = |args: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .env("ELFO_HOME", &home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run the loader");
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    elfo(&["build", "-t", "q:1", ctx.to_str().unwrap()]);
+    let script = "trap 'echo usr1' USR1; trap 'echo hup' HUP; trap 'echo term' TERM; echo ready; \
+                  while :; do sleep 0.05; done";
+    elfo(&[
+        "run",
+        "-d",
+        "--name",
+        "elfogap-queue",
+        "q:1",
+        "sh",
+        "-c",
+        script,
+    ]);
+    let said = |word: &str| {
+        for _ in 0..100 {
+            if elfo(&["logs", "elfogap-queue"]).contains(word) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    };
+    assert!(said("ready"));
+    elfo(&["kill", "-s", "STOP", "elfogap-queue"]);
+    // Time to be taken: from here on nothing is until `SIGCONT`.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    for signal in ["USR1", "HUP", "TERM", "CONT"] {
+        elfo(&["kill", "-s", signal, "elfogap-queue"]);
+    }
+    for word in ["usr1", "hup", "term"] {
+        assert!(said(word), "{word}: {}", elfo(&["logs", "elfogap-queue"]));
+    }
+    // `SIGKILL` right after another signal still ends it.
+    elfo(&["kill", "-s", "USR1", "elfogap-queue"]);
+    elfo(&["kill", "elfogap-queue"]);
+    assert_eq!(elfo(&["wait", "elfogap-queue"]).trim(), "137");
+    elfo(&["rm", "-f", "elfogap-queue"]);
+    let _ = std::fs::remove_dir_all(root);
+}

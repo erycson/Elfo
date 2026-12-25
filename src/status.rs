@@ -5,6 +5,7 @@
 //! folder, which the sandbox lets it write) and `ctl_dir` in the file says where.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -363,10 +364,7 @@ pub fn signal_id(id: u32, signal: u32) {
         set(id, "stopped", "1");
         kill_by_force(id);
     } else if let Some(d) = get(id, "ctl_dir") {
-        let _ = std::fs::write(
-            PathBuf::from(d).join(format!("elfo-ctl-{id}")),
-            signal.to_string(),
-        );
+        post_signal(&d, id, signal);
         // A stopped pid 1 cannot read the file: SIGCONT resumes it from here.
         if signal == crate::signals::SIGCONT && get(id, "paused").is_none() {
             crate::tree::wake(first_process(id));
@@ -584,8 +582,8 @@ pub fn stop_id(id: u32) -> i32 {
     // The supervisor must not bring it back.
     set(id, "stopped", "1");
     if let Some(d) = get(id, "ctl_dir") {
-        let signal = get(id, "stop_signal").unwrap_or_else(|| "15".to_string());
-        let _ = std::fs::write(PathBuf::from(d).join(format!("elfo-ctl-{id}")), signal);
+        let signal = get(id, "stop_signal").and_then(|s| s.parse().ok());
+        post_signal(&d, id, signal.unwrap_or(15));
     }
     let grace = get(id, "stop_grace")
         .and_then(|g| g.parse::<u64>().ok())
@@ -614,7 +612,7 @@ fn kill_by_force(id: u32) {
     if get(id, "paused").is_none()
         && let Some(d) = get(id, "ctl_dir")
     {
-        let _ = std::fs::write(PathBuf::from(d).join(format!("elfo-ctl-{id}")), "9");
+        post_signal(&d, id, 9);
         // A first process stopped by a signal would not read it.
         crate::tree::wake(first_process(id));
         wait_end(run(), Duration::from_secs(3));
@@ -680,13 +678,53 @@ pub fn is_up(id: u32) -> bool {
     get(id, "ctl_dir").is_some_and(|d| PathBuf::from(d).join(format!("elfo-up-{id}")).is_file())
 }
 
-/// The signal the `stop` command left in the control file (a number); consumed here.
-pub fn take_signal() -> Option<u32> {
-    let id = current_id()?;
-    let p = ctl_dir().join(format!("elfo-ctl-{id}"));
-    let text = std::fs::read_to_string(&p).ok()?;
-    std::fs::remove_file(p).ok()?;
-    Some(text.trim().parse().unwrap_or(15))
+/// Adds a signal to the control file of the container: one per line, in the order sent. Whoever
+/// writes has the file to itself, so none is lost or cut.
+fn post_signal(dir: &str, id: u32, signal: u32) {
+    let path = PathBuf::from(dir).join(format!("elfo-ctl-{id}"));
+    let limit = Instant::now() + Duration::from_secs(2);
+    loop {
+        let open = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .share_mode(0)
+            .open(&path);
+        match open {
+            Ok(mut f) => {
+                let _ = f.write_all(format!("{signal}\n").as_bytes());
+                return;
+            }
+            // Another sender, or the container taking the file.
+            Err(_) if Instant::now() < limit => std::thread::sleep(Duration::from_millis(1)),
+            Err(_) => return,
+        }
+    }
+}
+
+/// The signals left in the control file, oldest first; consumed here.
+pub fn take_signals() -> Vec<u32> {
+    let Some(id) = current_id() else {
+        return Vec::new();
+    };
+    take_from(&ctl_dir().join(format!("elfo-ctl-{id}")))
+}
+
+fn take_from(path: &Path) -> Vec<u32> {
+    // Renamed first: what is sent from here on goes to a new file. A sender that still has the
+    // file open refuses the rename for an instant.
+    let taken = path.with_extension("taking");
+    for _ in 0..50 {
+        match std::fs::rename(path, &taken) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    let Ok(text) = std::fs::read_to_string(&taken) else {
+        return Vec::new();
+    };
+    let _ = std::fs::remove_file(&taken);
+    text.lines().filter_map(|l| l.trim().parse().ok()).collect()
 }
 
 #[cfg(test)]
@@ -695,6 +733,24 @@ mod tests {
 
     fn fields(v: &str) -> Fields {
         Fields::from([("k".to_string(), v.to_string())])
+    }
+
+    #[test]
+    fn signals_sent_before_they_are_taken_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("elfo-signals-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = dir.to_str().unwrap();
+        let path = dir.join("elfo-ctl-7");
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| (0..20).for_each(|_| post_signal(folder, 7, 10)));
+            }
+        });
+        post_signal(folder, 7, 9);
+        let taken = take_from(&path);
+        assert_eq!((taken.len(), taken.last()), (161, Some(&9)));
+        assert!(take_from(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
