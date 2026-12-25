@@ -1003,6 +1003,10 @@ fn settle_running(dead: u32) {
 
 /// Removes from the list, without counting them for anyone, the children that already ended.
 fn collect_finished() {
+    // The thread that watches a child and a `wait` both do it: the one that finds no child left
+    // must not say so before the other has done away with it.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().expect("collecting mutex poisoned");
     let ended: Vec<Child> = children()
         .extract_if(.., |f| signaled(f.done) || signaled(f.process))
         .collect();

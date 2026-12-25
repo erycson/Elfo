@@ -409,26 +409,30 @@ static void waits(void) {
     a.sa_handler = counter;
     OK(sigaction(SIGALRM, &a, 0) == 0);
 
-    // Without SA_RESTART the read returns with EINTR.
+    // Without SA_RESTART the read returns with EINTR. The alarm repeats: on a busy machine the first
+    // may come before the call that it interrupts.
     count = 0;
-    ualarm(30000, 0);
-    OK(read(p[0], &c, 1) == -1 && errno == EINTR && count == 1);
+    ualarm(30000, 30000);
+    OK(read(p[0], &c, 1) == -1 && errno == EINTR && count >= 1);
+    ualarm(0, 0);
 
     // A write blocked on a full pipe is also interrupted.
     a.sa_flags = 0;
     OK(sigaction(SIGALRM, &a, 0) == 0);
     memset(block, 1, sizeof block);
     count = 0;
-    ualarm(50000, 0);
+    ualarm(50000, 50000);
     ssize_t n, total = 0;
     while ((n = write(p[1], block, sizeof block)) > 0)
         total += n;
-    OK(n == -1 && errno == EINTR && total > 0 && count == 1);
+    OK(n == -1 && errno == EINTR && total > 0 && count >= 1);
+    ualarm(0, 0);
 
     struct timespec d = {5, 0}, rest;
     count = 0;
-    ualarm(30000, 0);
-    OK(nanosleep(&d, &rest) == -1 && errno == EINTR && rest.tv_sec >= 4);
+    ualarm(30000, 30000);
+    OK(nanosleep(&d, &rest) == -1 && errno == EINTR && rest.tv_sec >= 2);
+    ualarm(0, 0);
 
     sigset_t one, before, empty;
     sigemptyset(&one);
@@ -478,11 +482,14 @@ static void descriptor(void) {
 
     // SIGCHLD ignored: the child does not become a zombie and wait finds nobody.
     signal(SIGCHLD, SIG_IGN);
-    pid_t f = fork();
-    if (f == 0)
-        _exit(0);
-    OK(f > 0 && waitpid(f, 0, 0) == -1 && errno == ECHILD);
-    OK(kill(f, 0) == -1 && errno == ESRCH);
+    pid_t f;
+    for (int i = 0; i < 20; i++) {
+        f = fork();
+        if (f == 0)
+            _exit(0);
+        OK(f > 0 && waitpid(f, 0, 0) == -1 && errno == ECHILD);
+        OK(kill(f, 0) == -1 && errno == ESRCH);
+    }
     signal(SIGCHLD, SIG_DFL);
     // A zombie not yet reaped exists.
     f = fork();

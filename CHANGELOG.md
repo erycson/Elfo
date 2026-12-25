@@ -82,6 +82,8 @@ All notable changes to this project are written here. The format follows
   ended at that moment, it could stay.
 - A child just born could be reached with `process_vm_readv` by whoever its parent had let in with
   `PR_SET_PTRACER`, which a child does not inherit.
+- With `SIGCHLD` ignored, `wait` said that there was no child left a moment before the last one was gone:
+  `kill(pid, 0)` still found it.
 
 ## [0.2.3] - 2026-12-25
 
