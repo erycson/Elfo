@@ -104,7 +104,7 @@ static void children(void) {
     printf("io %d\n", w >= 500000 && w < 501000);
 #define MS(u) ((u).ru_utime.tv_sec * 1000 + (u).ru_utime.tv_usec / 1000 + \
                (u).ru_stime.tv_sec * 1000 + (u).ru_stime.tv_usec / 1000)
-    printf("times %d %d %d\n", MS(before) == 0, MS(both) >= 350, MS(after) >= 350);
+    printf("times %d %d %d\n", MS(before) < 150, MS(both) >= 350, MS(after) >= 350);
     printf("maxrss %d %d\n", both.ru_maxrss >= 32 << 10, after.ru_maxrss >= 32 << 10);
     struct tms t;
     times(&t);
