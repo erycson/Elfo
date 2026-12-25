@@ -20,7 +20,22 @@ struct Position {
 /// The address of the position, or of what it left behind.
 pub struct Cursor(AtomicU64);
 
-static OPEN: Mutex<Vec<Weak<Cursor>>> = Mutex::new(Vec::new());
+/// A position this process has open. It is one owner of it, however many descriptors have it and
+/// however many times it arrived from another process.
+struct Open {
+    /// Where it was when it was opened.
+    at: u64,
+    cursor: Weak<Cursor>,
+    /// The cursors there are, with those another thread is letting go of.
+    uses: usize,
+}
+
+static OPEN: Mutex<Vec<Open>> = Mutex::new(Vec::new());
+
+/// The entry of the position that is now at `p`. With the lock held.
+fn opened(all: &mut [Open], p: u64) -> Option<usize> {
+    all.iter().rposition(|o| follow(o.at) == p)
+}
 
 fn position<'a>(p: u64) -> &'a mut Position {
     // SAFETY: block from `Cursor::new`, alive while there is an owner; access with the lock held.
@@ -87,6 +102,17 @@ fn enter(owners: &mut Vector, pid: u32) {
     }
 }
 
+/// The first cursor of this process over the position at `p`.
+fn open_at(all: &mut Vec<Open>, p: u64) -> Arc<Cursor> {
+    let c = Arc::new(Cursor(AtomicU64::new(p)));
+    all.push(Open {
+        at: p,
+        cursor: Arc::downgrade(&c),
+        uses: 1,
+    });
+    c
+}
+
 impl Cursor {
     pub fn new() -> Result<Arc<Cursor>, i64> {
         Cursor::near(0)
@@ -101,11 +127,8 @@ impl Cursor {
             free(p);
             return Err(-ENOMEM);
         }
-        let c = Arc::new(Cursor(AtomicU64::new(p)));
-        let mut a = OPEN.lock().expect("cursors mutex poisoned");
-        a.retain(|w| w.strong_count() > 0);
-        a.push(Arc::downgrade(&c));
-        Ok(c)
+        let mut all = OPEN.lock().expect("cursors mutex poisoned");
+        Ok(open_at(&mut all, p))
     }
 
     /// The locks that guard the position where it is now, and its address.
@@ -154,10 +177,17 @@ impl Cursor {
             d.remove::<u32>(i);
         }
         enter(d, std::process::id());
+        let mut all = OPEN.lock().expect("cursors mutex poisoned");
+        let Some(i) = opened(&mut all, p) else {
+            return open_at(&mut all, p);
+        };
+        // A description this process already has: the same one.
+        if let Some(c) = all[i].cursor.upgrade() {
+            return c;
+        }
         let c = Arc::new(Cursor(AtomicU64::new(p)));
-        OPEN.lock()
-            .expect("cursors mutex poisoned")
-            .push(Arc::downgrade(&c));
+        all[i].cursor = Arc::downgrade(&c);
+        all[i].uses += 1;
         c
     }
 
@@ -170,6 +200,14 @@ impl Cursor {
 impl Drop for Cursor {
     fn drop(&mut self) {
         let (_t, _b, p) = self.locked();
+        let mut all = OPEN.lock().expect("cursors mutex poisoned");
+        if let Some(i) = opened(&mut all, p) {
+            all[i].uses -= 1;
+            if all[i].uses > 0 {
+                return;
+            }
+            all.swap_remove(i);
+        }
         let d = &mut position(p).owners;
         let self_pid = std::process::id();
         // SAFETY: u32 vector.
@@ -188,7 +226,7 @@ impl Drop for Cursor {
 
 fn open() -> Vec<Arc<Cursor>> {
     let all = OPEN.lock().expect("cursors mutex poisoned");
-    all.iter().filter_map(Weak::upgrade).collect()
+    all.iter().filter_map(|o| o.cursor.upgrade()).collect()
 }
 
 /// Before a fork: makes room for the child in what [`to_child`] writes. With the lock held.
