@@ -65,6 +65,7 @@ NTFS refuses to rename a directory while anything in it is open (`STATUS_ACCESS_
 - A file that a Windows program opened without `FILE_SHARE_DELETE` (many editors and Office do so) cannot be moved: after some 50 ms the guest gets `EACCES`. Close the program, or its file.
 - Other file systems (FAT, exFAT, some network shares) have no such steps: a directory with an open file gives `EACCES`, and `O_TMPFILE` files cannot be given a name.
 - `RENAME_EXCHANGE` of two files never leaves a name without a file. With a directory, and when a directory in use is renamed, it takes several steps: the processes of the containers wait for the last one, but a Windows program can see a name missing. If the loader is killed or the machine stops between two steps, something may be left under a name that starts with `.elfo~` at the top of the volume, which the guest does not see: rename it back from Windows. Between directories, ext4 would undo it by its journal.
+- A second name for a link to a directory (`ln` of a symbolic link, `linkat`): when Elfo may create native Windows links (Developer Mode or an administrator), NTFS refuses a second name for them. The link is first replaced by one that only Elfo follows, with the same target, owner and times. It is not one atomic step, and from then on Windows programs do not follow that link.
 
 ## Antivirus
 
