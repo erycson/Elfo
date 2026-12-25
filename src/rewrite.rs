@@ -37,9 +37,7 @@ use iced_x86::{
 use std::cell::OnceCell;
 use std::sync::{Arc, Mutex};
 use std::{env, ptr, slice};
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
-};
+use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
 
 pub mod arrive;
 pub mod built;
@@ -1170,36 +1168,32 @@ fn allocate_block(len: u64, ips: &[u64], end: u64) -> Option<u64> {
 }
 
 /// The same outside the arena: below the image, or well past it (the gap after the image belongs
-/// to its other segments and to brk).
+/// to its other segments and to brk). Windows is asked for each side once, by its bounds.
 pub fn allocate_outside(len: u64, ips: &[u64], end: u64) -> Option<u64> {
-    let step = 0x10_0000;
+    const AWAY: u64 = 0x10_0000;
+    const PAST: u64 = 0x1000_0000;
     let first = ips.iter().min().copied().unwrap_or(end);
-    let below = (1..=256).map_while(|i| (first & !(GRAN - 1)).checked_sub(len + i * step));
-    let above = (0..256).map(|i| end.next_multiple_of(GRAN) + 0x1000_0000 + i * step);
-    for hint in below
-        .chain(above)
-        .filter(|&h| h >= GRAN && in_range(h, ips))
-    {
-        // SAFETY: reserve and commit of a new range; the result is checked.
-        let p = unsafe {
-            VirtualAlloc(
-                hint as *const _,
-                len as usize,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        } as u64;
-        if p == hint {
-            elf_image::register_fixed(p);
-            return Some(p);
-        }
-    }
-    None
+    let last = ips.iter().max().copied().unwrap_or(end);
+    let lowest = last.saturating_sub(REACH).next_multiple_of(GRAN).max(GRAN);
+    let below = (lowest, first.saturating_sub(AWAY) & !(GRAN - 1), true);
+    let above = (
+        end.next_multiple_of(GRAN) + PAST,
+        (first + REACH) & !(GRAN - 1),
+        false,
+    );
+    [below, above].into_iter().find_map(|(from, to, top)| {
+        let at = section::commit_within(len, from, to, top).filter(|&at| in_range(at, ips))?;
+        elf_image::register_fixed(at);
+        Some(at)
+    })
 }
 
-/// JMP rel32 reaches -2 GB to +2 GB: every point must be within 2 GB of the block.
+/// JMP rel32 reaches -2 GB to +2 GB: every point must be within 2 GB of the block, with room for
+/// its length.
+pub const REACH: u64 = 0x7000_0000;
+
 pub fn in_range(block: u64, ips: &[u64]) -> bool {
-    ips.iter().all(|&ip| block.abs_diff(ip) < 0x7000_0000)
+    ips.iter().all(|&ip| block.abs_diff(ip) < REACH)
 }
 
 #[cfg(test)]

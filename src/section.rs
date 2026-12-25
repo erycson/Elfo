@@ -18,12 +18,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
-    MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MemExtendedParameterNumaNode,
-    PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-    SEC_COMMIT, SEC_IMAGE, SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery,
-    VirtualUnlock,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
+    MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION,
+    MemExtendedParameterAddressRequirements, MemExtendedParameterNumaNode, PAGE_EXECUTE_READWRITE,
+    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_IMAGE,
+    SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery, VirtualUnlock,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
@@ -675,6 +675,40 @@ pub fn reserve_placeholder(at: Option<u64>, len: u64) -> Result<u64, i64> {
         )
     };
     check(st).map(|()| base as u64)
+}
+
+/// `len` bytes for reading and writing anywhere in [from, to), both multiples of 64 KB, as low as
+/// there is room or, with `top`, as high.
+pub fn commit_within(len: u64, from: u64, to: u64, top: bool) -> Option<u64> {
+    if from >= to || to - from < len {
+        return None;
+    }
+    let mut bounds = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: from as *mut c_void,
+        HighestEndingAddress: (to - 1) as *mut c_void,
+        Alignment: 0,
+    };
+    // SAFETY: plain data.
+    let mut parameter: MEM_EXTENDED_PARAMETER = unsafe { std::mem::zeroed() };
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut bounds).cast();
+    let mut base: *mut c_void = null_mut();
+    let mut size = len as usize;
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    let extra = if top { MEM_TOP_DOWN } else { 0 };
+    // SAFETY: a new range, chosen by the kernel; `parameter` and what it points to outlive the call.
+    let st = unsafe {
+        NtAllocateVirtualMemoryEx(
+            CURRENT_PROCESS,
+            &mut base,
+            &mut size,
+            MEM_RESERVE | MEM_COMMIT | extra,
+            PAGE_READWRITE,
+            (&raw mut parameter).cast(),
+            1,
+        )
+    };
+    check(st).ok().map(|()| base as u64)
 }
 
 /// Splits or coalesces (`mode`) placeholders in [addr, addr+len).

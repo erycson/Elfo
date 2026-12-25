@@ -86,6 +86,10 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- Programs that generate code in several large regions, such as a `node` build with worker threads,
+  no longer stall for a minute at a time, or die of signal 11, when nothing above such a region is
+  free: room for the loader's copies of code is also taken below it, Windows is asked for it at most
+  twice instead of 512 times, and a place that had none is not searched again.
 - Processes that accept on the same listener after a `fork` no longer break each other: Winsock
   kept waiting on the event of the parent in every child, so the answer of one process ended the
   wait of another and the kernel wrote over its memory later. `php -S` with

@@ -268,8 +268,10 @@ struct State {
     jit: BTreeSet<u64>,
     /// Pages that do not run as they are.
     gates: BTreeMap<u64, Gate>,
-    /// What is left of the last block taken for copies of code.
-    room: (u64, u64),
+    /// What is left of the blocks taken for copies of code.
+    room: Vec<(u64, u64)>,
+    /// Where there was no room for one: near which page, and for how many bytes.
+    full: Vec<(u64, u64)>,
     /// The copies made of the code of each page, start and length, and the ones of pages that are
     /// gone, to be used again.
     copied: BTreeMap<u64, Vec<(u64, u64)>>,
@@ -670,6 +672,8 @@ fn release_range(st: &mut State, mut a: u64, mut b: u64) {
         b = b.max(f);
     }
     st.free.insert(a, b);
+    let reach = rewrite::REACH;
+    (st.full).retain(|&(page, len)| b - a < len || b + reach < page || page + reach < a);
 }
 
 /// First free address, a multiple of `grain`, with `len` bytes from `from`. For a `view`, not
@@ -1144,8 +1148,24 @@ fn prove(st: &mut State, page: u64, rip: u64, rsp: u64, gate: &mut Gate) -> Opti
     (!found[&rip].site).then_some(Fault::Step(rip, rsp))
 }
 
-/// `len` writable bytes near `page`: those of a copy no longer needed, of the last block taken for
-/// copies while it has room, or of a new one. They are taken once `room` or `spare` leaves them out.
+/// The nearest free address above `page` for `len` bytes that a jump in the page reaches, or below
+/// it. There, as in [`find`], only in the arena.
+fn find_near(st: &State, len: u64, page: u64) -> Option<u64> {
+    let grain = |at: u64| at & !(PAGE - 1);
+    let above = (st.free.range(page..).map(|(&a, &b)| (align_up(a, PAGE), b)))
+        .take_while(|&(a, _)| rewrite::in_range(a, &[page]))
+        .find(|&(a, b)| b.saturating_sub(a) >= len);
+    let below = || {
+        (st.free.range(..page).rev())
+            .take_while(|&(_, &b)| rewrite::in_range(b, &[page]))
+            .map(|(&a, &b)| (a.max(st.heap_base), grain(b.saturating_sub(len))))
+            .find(|&(a, at)| at >= a && rewrite::in_range(at, &[page]))
+    };
+    above.map(|(a, _)| a).or_else(|| below().map(|(_, at)| at))
+}
+
+/// `len` writable bytes near `page`: those of a copy no longer needed, of a block taken for copies
+/// that has room, or of a new one. They are taken once `room` or `spare` leaves them out.
 fn room_for_copy(st: &mut State, page: u64, len: u64) -> Option<u64> {
     let fits = |&(at, size): &(u64, u64)| size == len && rewrite::in_range(at, &[page]);
     if let Some(k) = st.spare.iter().position(fits) {
@@ -1153,23 +1173,36 @@ fn room_for_copy(st: &mut State, page: u64, len: u64) -> Option<u64> {
         section::protect(at, len, PAGE_READWRITE).ok()?;
         return Some(at);
     }
-    let (at, end) = st.room;
-    if end - at >= len && rewrite::in_range(at, &[page]) {
+    let has = |&&(at, end): &&(u64, u64)| end - at >= len && rewrite::in_range(at, &[page]);
+    if let Some(&(at, _)) = st.room.iter().find(has) {
         return Some(at);
     }
     let len = len.max(GRAN);
-    let place = [page, 0].into_iter().find_map(|near| {
-        find(st, len, near, PAGE, false).filter(|&at| rewrite::in_range(at, &[page]))
-    });
-    let at = match place {
+    // Pages next to each other reach the same, but for what is at the very end.
+    const NEXT: u64 = 16 << 20;
+    if (st.full.iter()).any(|&(near, least)| near.abs_diff(page) < NEXT && len >= least) {
+        return None;
+    }
+    let at = match find_near(st, len, page) {
         Some(at) => {
             allocate_anon(st, at, len).ok()?;
             commit_rw(at, len).ok()?;
             at
         }
-        None => rewrite::allocate_outside(len, &[page], page + PAGE)?,
+        None => match rewrite::allocate_outside(len, &[page], page + PAGE) {
+            Some(at) => at,
+            None => {
+                trace!("no room for a copy of code near 0x{page:x}");
+                const KEPT: usize = 16;
+                if st.full.len() == KEPT {
+                    st.full.remove(0);
+                }
+                st.full.push((page, len));
+                return None;
+            }
+        },
     };
-    st.room = (at, at + len);
+    st.room.push((at, at + len));
     Some(at)
 }
 
@@ -1191,7 +1224,7 @@ fn copy_code(
         arrive::moved(&alone, rip, at)
     });
     let Some(copy) = copy.filter(|c| c.code.len() as u64 <= len) else {
-        if at != st.room.0 {
+        if st.room.iter().all(|r| r.0 != at) {
             st.spare.push((at, len));
         }
         return None;
@@ -1199,8 +1232,9 @@ fn copy_code(
     // SAFETY: the block just committed, long enough.
     unsafe { crate::mem::slice_mut(at, copy.code.len()) }.copy_from_slice(&copy.code);
     section::protect(at, len, PAGE_EXECUTE_READ).ok()?;
-    if at == st.room.0 {
-        st.room.0 += len;
+    if let Some(room) = st.room.iter_mut().find(|r| r.0 == at) {
+        room.0 += len;
+        st.room.retain(|r| r.0 != r.1);
     }
     st.copied.entry(page).or_default().push((at, len));
     let entry = copy.entry;
@@ -1300,7 +1334,8 @@ pub fn init() -> Result<(), String> {
         dirty: BTreeSet::new(),
         jit: BTreeSet::new(),
         gates: BTreeMap::new(),
-        room: (0, 0),
+        room: Vec::new(),
+        full: Vec::new(),
         copied: BTreeMap::new(),
         spare: Vec::new(),
         arrivals: BTreeMap::new(),
@@ -1335,7 +1370,8 @@ pub fn reset(keep: &[u64]) -> Result<Vec<u64>, String> {
         for gate in st.gates.values_mut() {
             gate.copies.clear();
         }
-        st.room = (0, 0);
+        st.room.clear();
+        st.full.clear();
         st.copied.clear();
         st.spare.clear();
         arrive::forget();
