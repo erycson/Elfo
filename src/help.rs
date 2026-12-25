@@ -793,7 +793,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ("password-stdin", "Read the password from standard input"),
     ("pause", "Pause the container while it is saved"),
     ("pid", "PID namespace to use"),
-    ("pids-limit", "Most processes in the container"),
+    ("pids-limit", "Most processes and threads in the container"),
     ("platform", "Platform of the image (linux/amd64)"),
     ("policy", "When to download: always or missing"),
     ("print", "Show the equivalent build definition"),

@@ -1126,7 +1126,7 @@ struct Sample {
     cpu_nanos: u64,
     wall_nanos: u64,
     memory: u64,
-    processes: usize,
+    tasks: u64,
     at: u64,
 }
 
@@ -1142,7 +1142,7 @@ fn sample(name: &str) -> Sample {
                 cpu_nanos: crate::procs::cpu_time(pid) * 100,
                 wall_nanos: at.saturating_mul(cpus),
                 memory: crate::oom::used(&pids) as u64,
-                processes: pids.len(),
+                tasks: crate::tree::tasks_of(pid),
                 at,
             }
         }
@@ -1150,7 +1150,7 @@ fn sample(name: &str) -> Sample {
             cpu_nanos: 0,
             wall_nanos: 0,
             memory: 0,
-            processes: 0,
+            tasks: 0,
             at,
         },
     }
@@ -1175,7 +1175,7 @@ fn stats(req: &Request, name: &str, s: &Stream) -> Reply {
             "cpu_stats": cpu(x),
             "precpu_stats": cpu(before),
             "memory_stats": {"usage": x.memory, "limit": engine::memory_limit(name), "stats": {}},
-            "pids_stats": {"current": x.processes},
+            "pids_stats": {"current": x.tasks},
             "blkio_stats": {},
             "networks": {},
         })

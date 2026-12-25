@@ -58,7 +58,7 @@ Um arquivo ou pasta **movido** para dentro de um volume mantém as permissões q
 | Configuração | Efeito |
 | --- | --- |
 | `mem_limit`, `deploy.resources.limits.memory`, `-m`, `memswap_limit` | Cgroup de memória do contêiner inteiro: limite físico rígido, swap até `memswap_limit` menos o limite, depois o OOM killer |
-| `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Limite do Job para processos ativos |
+| `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Tarefas (processos e threads), como o cgroup pids do Linux: `fork` e `pthread_create` recebem `EAGAIN` (`/sys/fs/cgroup/pids.*`). O Job também limita os processos ativos |
 | `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Teto rígido de CPU no Job. Sem `cpuset`, os processos também ficam num grupo pequeno de processadores de desempenho (CPU Sets; o `nproc` continua mostrando os outros), para que os despertares não atravessem a máquina toda |
 | `cpu_shares` | Peso de CPU no Job |
 | `cpuset`, `cpu_count` | Afinidade de CPU no Job. Os processadores lógicos 0 e 1 são do Windows: um contêiner nunca roda neles (e uma afinidade que os cita os perde), nem os conta: `nproc`, `/proc/cpuinfo`, `/proc/stat`, `/sys/devices/system/cpu/online` e `cpuset.cpus.effective` dão os processadores em que ele pode rodar, com os números reais, como no Docker com um cpuset. Uma máquina com menos de quatro mantém todos |

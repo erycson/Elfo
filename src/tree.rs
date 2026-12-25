@@ -72,6 +72,8 @@ struct Slot {
     adj: AtomicU32,
     /// There is a message-queue notification (`mq_notify` with a thread) for this process to deliver.
     warning_mq: AtomicU32,
+    /// Threads of the process besides its first: what `pids.max` counts is threads.
+    extra: AtomicU32,
     pending: AtomicU64,
     sender: [AtomicU32; 65],
     code: [AtomicU32; 65],
@@ -112,6 +114,10 @@ struct Table {
     beside: [AtomicU8; 1 << 16],
     /// Slots ever taken: the searches stop there, so the pages of the others are never touched.
     taken: AtomicUsize,
+    /// `--pids-limit` (0 = none), the most tasks there were and the times one more was refused.
+    pids_max: AtomicU64,
+    tasks_peak: AtomicU64,
+    tasks_refused: AtomicU64,
     slots: [Slot; SLOTS],
 }
 
@@ -261,6 +267,7 @@ pub fn start() {
     }
     TABLE.store(base.cast(), SeqCst);
     let t = table().expect("freshly mapped table");
+    set_pids_max(crate::limits::num("pids"));
     t.root.store(self_pid(), SeqCst);
     let number = std::env::var(VAR_PIDSLOT)
         .ok()
@@ -673,6 +680,97 @@ fn slot(pid: u32) -> Option<&'static Slot> {
     find(pid).map(|(_, v)| v)
 }
 
+// Tasks ------------------------------------------------------------------------
+//
+// Linux's pids controller counts tasks: each process of the table is one, plus its other threads.
+
+fn tasks_in(t: &Table) -> u64 {
+    (t.taken().iter())
+        .filter(|v| v.pid.load(SeqCst) != 0)
+        .map(|v| 1 + u64::from(v.extra.load(SeqCst)))
+        .sum()
+}
+
+/// Frees the slots of the processes that fell without saying so.
+fn free_gone(t: &Table) {
+    for v in t.taken() {
+        let pid = v.pid.load(SeqCst);
+        if pid != 0 && pid != u32::MAX && pid != self_pid() && gone(pid) {
+            let _ = v.pid.compare_exchange(pid, 0, SeqCst, SeqCst);
+        }
+    }
+}
+
+pub fn set_pids_max(max: Option<i64>) {
+    if let Some(t) = table() {
+        t.pids_max
+            .store(max.and_then(|m| u64::try_from(m).ok()).unwrap_or(0), SeqCst);
+    }
+}
+
+/// One more task, charged to this process: before a thread is made, or for the time a fork takes
+/// to have its slot. False when the limit does not leave room for it.
+pub fn add_task() -> bool {
+    let Some(t) = table() else { return true };
+    let mine = &t.slots[MY.load(SeqCst)].extra;
+    mine.fetch_add(1, SeqCst);
+    let max = t.pids_max.load(SeqCst);
+    let mut n = tasks_in(t);
+    if max != 0 && n > max {
+        free_gone(t);
+        n = tasks_in(t);
+        if n > max {
+            drop_task();
+            t.tasks_refused.fetch_add(1, SeqCst);
+            return false;
+        }
+    }
+    t.tasks_peak.fetch_max(n, SeqCst);
+    true
+}
+
+pub fn drop_task() {
+    // Each one follows an `add_task` of this process.
+    if let Some(t) = table() {
+        t.slots[MY.load(SeqCst)].extra.fetch_sub(1, SeqCst);
+    }
+}
+
+/// `execve` left this process with one thread.
+pub fn one_task() {
+    if let Some(t) = table() {
+        t.slots[MY.load(SeqCst)].extra.store(0, SeqCst);
+    }
+}
+
+/// What `/sys/fs/cgroup/pids.*` show: current, maximum (0 = none), peak and refusals.
+pub fn tasks() -> (u64, u64, u64, u64) {
+    let Some(t) = table() else {
+        return (1, 0, 1, 0);
+    };
+    free_gone(t);
+    let n = tasks_in(t);
+    (
+        n,
+        t.pids_max.load(SeqCst),
+        t.tasks_peak.fetch_max(n, SeqCst).max(n),
+        t.tasks_refused.load(SeqCst),
+    )
+}
+
+/// The tasks of the container whose first process is `root`.
+pub fn tasks_of(root: u32) -> u64 {
+    open_table(root).map_or(0, |t| {
+        (t.taken().iter())
+            .filter(|v| {
+                let pid = v.pid.load(SeqCst);
+                pid != 0 && pid != u32::MAX && !gone(pid)
+            })
+            .map(|v| 1 + u64::from(v.extra.load(SeqCst)))
+            .sum()
+    })
+}
+
 /// Before the fork: a slot for the child (marked `u32::MAX` until it has a pid).
 pub fn reserve() -> Option<usize> {
     let t = table()?;
@@ -680,6 +778,7 @@ pub fn reserve() -> Option<usize> {
     // Signals left for whoever used the slot before do not pass to the child.
     let clear = |i: usize| {
         t.slots[i].pending.store(0, SeqCst);
+        t.slots[i].extra.store(0, SeqCst);
         i
     };
     let number = |i: usize| {

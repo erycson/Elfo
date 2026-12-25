@@ -738,7 +738,9 @@ fn cgroup(rest: &str) -> Option<Entry> {
         "memory.swap.current",
         "memory.swap.max",
         "pids.current",
+        "pids.events",
         "pids.max",
+        "pids.peak",
     ];
     if rest.is_empty() {
         return Some(Entry::Dir(
@@ -801,8 +803,13 @@ fn cgroup(rest: &str) -> Option<Entry> {
             (_, Some(m)) if m > 0 => format!("{m}\n"),
             _ => "max\n".into(),
         },
-        "pids.current" => format!("{}\n", crate::tree::pids().len()),
-        "pids.max" => format!("{}\n", max(n("pids"))),
+        "pids.current" => format!("{}\n", crate::tree::tasks().0),
+        "pids.events" => format!("max {}\n", crate::tree::tasks().3),
+        "pids.max" => match crate::tree::tasks().1 {
+            0 => "max\n".into(),
+            m => format!("{m}\n"),
+        },
+        "pids.peak" => format!("{}\n", crate::tree::tasks().2),
         _ => return None,
     };
     Some(Entry::File(text.into_bytes()))

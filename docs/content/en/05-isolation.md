@@ -58,7 +58,7 @@ A file or folder **moved** into a volume keeps the permissions it had before. Wh
 | Setting | Effect |
 | --- | --- |
 | `mem_limit`, `deploy.resources.limits.memory`, `-m`, `memswap_limit` | Memory cgroup of the whole container: hard physical limit, swap up to `memswap_limit` minus the limit, then the OOM killer |
-| `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Job limit on active processes |
+| `pids_limit`, `deploy.resources.limits.pids`, `--pids-limit` | Tasks (processes and threads), as Linux's pids cgroup: `fork` and `pthread_create` get `EAGAIN` (`/sys/fs/cgroup/pids.*`). The Job also limits the active processes |
 | `cpus`, `cpu_quota`/`cpu_period`, `cpu_percent`, `deploy.resources.limits.cpus` | Job CPU hard cap. Without `cpuset`, the processes also keep to a small group of performance processors (CPU Sets; `nproc` still shows the others), so that wakes do not cross the whole machine |
 | `cpu_shares` | Job CPU weight |
 | `cpuset`, `cpu_count` | Job CPU affinity. Logical processors 0 and 1 belong to Windows: a container never runs on them (and an affinity that names them loses them), nor counts them: `nproc`, `/proc/cpuinfo`, `/proc/stat`, `/sys/devices/system/cpu/online` and `cpuset.cpus.effective` give the processors it can run on, by their real numbers, as in Docker with a cpuset. A machine with fewer than four keeps them all |

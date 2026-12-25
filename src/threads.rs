@@ -647,7 +647,12 @@ pub fn create(
         return -EINVAL;
     }
     let _d = enter();
+    // `--pids-limit` counts threads.
+    if !tree::add_task() {
+        return -EAGAIN;
+    }
     let Some(i) = free_slot() else {
+        tree::drop_task();
         return -EAGAIN;
     };
     let mut r = Box::new(Records(*ctx));
@@ -696,6 +701,7 @@ pub fn create(
     if r.is_err() {
         ALIVE.fetch_sub(1, SeqCst);
         LINES[i].id.store(0, SeqCst);
+        tree::drop_task();
         return -EAGAIN;
     }
     match run_blocking(|| was_born.recv()) {
@@ -708,6 +714,10 @@ pub fn create(
 pub fn exit(code: u64) -> i64 {
     if ALIVE.fetch_sub(1, SeqCst) <= 1 {
         process::exit(code);
+    }
+    // A leader that leaves before the others stays a task until they end, as on Linux.
+    if !my().is_some_and(|l| l.leader.load(SeqCst)) {
+        tree::drop_task();
     }
     LEAVING.set(true);
     0
@@ -808,6 +818,7 @@ pub fn end_other() {
     }
     DYING.store(0, SeqCst);
     ALIVE.store(1, SeqCst);
+    tree::one_task();
     if let Some(l) = my() {
         l.leader.store(true, SeqCst);
     }

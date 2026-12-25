@@ -58,7 +58,7 @@ guest 自己打开其卷中的文件，速度与原生 Windows 程序相同。�
 | 设置 | 效果 |
 | --- | --- |
 | `mem_limit`、`deploy.resources.limits.memory`、`-m`、`memswap_limit` | 整个容器的内存 cgroup：硬性物理限制，swap 最多为 `memswap_limit` 减去限制，之后由 OOM killer 处理 |
-| `pids_limit`、`deploy.resources.limits.pids`、`--pids-limit` | Job 的活动进程数限制 |
+| `pids_limit`、`deploy.resources.limits.pids`、`--pids-limit` | 任务（进程和线程），同 Linux 的 pids cgroup：`fork` 和 `pthread_create` 返回 `EAGAIN`（`/sys/fs/cgroup/pids.*`）。Job 同时限制活动进程数 |
 | `cpus`、`cpu_quota`/`cpu_period`、`cpu_percent`、`deploy.resources.limits.cpus` | Job 的 CPU 硬上限。没有 `cpuset` 时，进程还会固定在一小组性能核心上（CPU Sets；`nproc` 仍显示其余处理器），让唤醒不必跨越整台机器 |
 | `cpu_shares` | Job 的 CPU 权重 |
 | `cpuset`、`cpu_count` | Job 的 CPU 亲和性。逻辑处理器 0 和 1 属于 Windows：容器从不在它们上运行（指定它们的亲和性会丢掉这两个），也不把它们计算在内：`nproc`、`/proc/cpuinfo`、`/proc/stat`、`/sys/devices/system/cpu/online` 和 `cpuset.cpus.effective` 给出容器真正可以运行的处理器及其真实编号，与 Docker 使用 cpuset 时一样。少于四个处理器的机器保留全部 |

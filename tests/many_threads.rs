@@ -14,14 +14,15 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .expect("run the loader")
 }
 
-/// An image with only the program `name` of the fixtures, and the folder to delete at the end.
-fn image(name: &str) -> Option<(PathBuf, PathBuf)> {
+/// An image with only the program `name` of the fixtures, and the folder (named by `test`) to
+/// delete at the end.
+fn image(test: &str, name: &str) -> Option<(PathBuf, PathBuf)> {
     let program = fixture(&format!("musl/{name}"));
     if !program.is_file() {
         return None;
     }
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("elfo-{name}-{}", std::process::id()));
+        .join(format!("elfo-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (home, ctx) = (root.join("home"), root.join("ctx"));
     std::fs::create_dir_all(&ctx).expect("create the folder");
@@ -51,7 +52,7 @@ fn a_process_has_more_than_a_thousand_threads() {
 /// size: 1024 stacks of 8 MB fit in a small container.
 #[test]
 fn threads_fit_under_a_memory_limit() {
-    let Some((root, home)) = image("manythreads") else {
+    let Some((root, home)) = image("memory", "manythreads") else {
         return;
     };
     for limit in ["1536m", "256m"] {
@@ -81,11 +82,41 @@ fn threads_fit_under_a_memory_limit() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `--pids-limit` counts threads, as Linux's pids cgroup does.
+#[test]
+fn the_pids_limit_counts_threads() {
+    let Some((root, home)) = image("pids", "manythreads") else {
+        return;
+    };
+    let o = elfo(
+        &home,
+        &["run", "--rm", "--pids-limit", "16", "p:1", "tasks", "16"],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "max=16 start=1",
+            "threads=15 error=Resource temporarily unavailable current=16",
+            "fork=Resource temporarily unavailable events=2",
+            "joined=1 peak=16",
+            "with_child=7",
+            "threads=9",
+            "child_killed=1",
+            "after_exec=1",
+        ],
+        "{}",
+        describe(&o)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Everything that counts processors gives those the container runs on, and io_uring is refused
 /// as by Docker's seccomp profile, without a word.
 #[test]
 fn processors_are_counted_the_same_everywhere() {
-    let Some((root, home)) = image("cpucount") else {
+    let Some((root, home)) = image("cpucount", "cpucount") else {
         return;
     };
     let ask = |flags: &[&str]| {

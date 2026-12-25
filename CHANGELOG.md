@@ -12,6 +12,9 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- `--pids-limit` counts threads as well as processes, as Linux does: `pthread_create` and `fork`
+  get `EAGAIN` at the limit, and `pids.current`, `pids.max`, `pids.peak`, `pids.events` and the
+  PIDs of `stats` count tasks.
 - A working folder that the container does not have (`-w`, `WORKDIR`, `working_dir`, `WorkingDir`)
   is made, as `root:root` and 0755, instead of failing the start. `exec -w` of a missing folder
   fails with runc's message and exit code 127.

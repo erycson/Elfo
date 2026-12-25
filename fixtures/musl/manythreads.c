@@ -2,6 +2,8 @@
 // stack touched, and what the container is charged for them. `arena`: each also reserves a heap
 // as glibc's malloc does (128 MB without access, cut to 64 MB, of which the start is opened).
 // manythreads cycles N: N times create and join.
+// manythreads tasks N: what `--pids-limit N` allows of threads and processes, and what
+// /sys/fs/cgroup/pids.* say of it.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -10,8 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #define HEAP (64UL << 20)
 static sem_t up;
@@ -39,6 +44,92 @@ static void *waits(void *a) {
     pthread_mutex_lock(&gate);
     pthread_mutex_unlock(&gate);
     return a;
+}
+
+static long number(const char *file) {
+    char t[64] = {0};
+    FILE *f = fopen(file, "r");
+    if (!f) return -1;
+    if (!fgets(t, sizeof t, f)) t[0] = 0;
+    fclose(f);
+    return atol(strncmp(t, "max ", 4) ? t : t + 4);
+}
+
+#define PIDS(name) number("/sys/fs/cgroup/pids." name)
+
+static void *sleeps(void *a) {
+    sem_post(&up);
+    pthread_mutex_lock(&gate);
+    pthread_mutex_unlock(&gate);
+    return a;
+}
+
+/* Threads that wait at the gate, until one is refused or there are `most`. */
+static int fill(pthread_t *t, int most, int *error) {
+    int made = 0;
+    *error = 0;
+    while (made < most && !(*error = pthread_create(&t[made], 0, sleeps, 0))) made++;
+    for (int i = 0; i < made; i++) sem_wait(&up);
+    return made;
+}
+
+static void empty(pthread_t *t, int made) {
+    pthread_mutex_unlock(&gate);
+    for (int i = 0; i < made; i++) pthread_join(t[i], 0);
+}
+
+static void *runs_again(void *program) {
+    char *again[] = {program, "tasks", "0", 0};
+    execv(program, again);
+    _exit(3);
+}
+
+static int tasks(char *program, int limit) {
+    pthread_t t[128];
+    int e, ready[2];
+    char c;
+    if (!limit) {
+        printf("after_exec=%ld\n", PIDS("current"));
+        return 0;
+    }
+    sem_init(&up, 0, 0);
+    printf("max=%ld start=%ld\n", PIDS("max"), PIDS("current"));
+    pthread_mutex_lock(&gate);
+    int made = fill(t, 100, &e);
+    printf("threads=%d error=%s current=%ld\n", made, strerror(e), PIDS("current"));
+    pid_t child = fork();
+    if (!child) _exit(0);
+    printf("fork=%s events=%ld\n", child < 0 ? strerror(errno) : "done", PIDS("events"));
+    empty(t, made);
+    printf("joined=%ld peak=%ld\n", PIDS("current"), PIDS("peak"));
+
+    /* A process with its own threads takes of the same limit, and gives all back when killed. */
+    if (pipe(ready)) return 1;
+    child = fork();
+    if (!child) {
+        pthread_mutex_lock(&gate);
+        fill(t, 5, &e);
+        write(ready[1], "r", 1);
+        for (;;) pause();
+    }
+    if (read(ready[0], &c, 1) != 1) return 1;
+    printf("with_child=%ld\n", PIDS("current"));
+    pthread_mutex_lock(&gate);
+    made = fill(t, 100, &e);
+    printf("threads=%d\n", made);
+    empty(t, made);
+    kill(child, SIGKILL);
+    waitpid(child, 0, 0);
+    printf("child_killed=%ld\n", PIDS("current"));
+
+    /* `execve` from a thread leaves one. */
+    fflush(stdout);
+    pthread_mutex_lock(&gate);
+    fill(t, 3, &e);
+    pthread_t last;
+    if (pthread_create(&last, 0, runs_again, program)) return 1;
+    pthread_join(last, 0);
+    return 1;
 }
 
 static long charged(void) {
@@ -69,6 +160,7 @@ int main(int argc, char **argv) {
         printf("cycles=%d ms=%.0f\n", n, ms() - s);
         return 0;
     }
+    if (!strcmp(argv[1], "tasks")) return tasks(argv[0], atoi(argv[2]));
     if (!strcmp(argv[1], "map")) {
         /* So many mappings of 1 GiB, writable, each touched at both ends. */
         int n = atoi(argv[2]), ok = 0;

@@ -1828,16 +1828,15 @@ pub fn stats(args: &[String]) -> i32 {
             let cpu = format!("{cpu:.2}%");
             let usage = format!("{} / {}", binary_size(used), binary_size(limit));
             let percent = format!("{:.2}%", used / limit.max(1.0) * 100.0);
+            // Threads, as Docker's PIDS column.
+            let tasks = crate::tree::tasks_of(*p);
             match &format {
-                None => println!(
-                    "{id:<13} {n:<20} {cpu:<8} {usage:<22} {percent:<7} {}",
-                    procs.len()
-                ),
+                None => println!("{id:<13} {n:<20} {cpu:<8} {usage:<22} {percent:<7} {tasks}"),
                 Some(f) => {
                     let row = serde_json::json!({
                         "Container": n, "Name": n, "ID": id, "CPUPerc": cpu, "MemUsage": usage,
                         "MemPerc": percent, "NetIO": "--", "BlockIO": "--",
-                        "PIDs": procs.len().to_string(),
+                        "PIDs": tasks.to_string(),
                     });
                     let f = f.strip_prefix("table").map_or(&f[..], str::trim);
                     println!("{}", template_value(&f.replace("\\t", "\t"), &row));

@@ -220,6 +220,17 @@ pub fn guest_exit_code(code: u32) -> i32 {
     }
 }
 
+/// The task charged for a process being forked, given back when it is dropped.
+struct Charge(bool);
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        if self.0 {
+            crate::tree::drop_task();
+        }
+    }
+}
+
 fn clone_process(
     flags: u64,
     stack: u64,
@@ -231,7 +242,14 @@ fn clone_process(
     if flags & CLONE_THREAD != 0 {
         return -ENOSYS;
     }
-    // RLIMIT_NPROC (ulimits, pids_limit): no more processes than the limit.
+    // `--pids-limit`: the child is charged to this process until it has its own slot. The
+    // loader's forks (`exec`, health checks) enter the container as Docker's do, unrefused.
+    let charged = threads::runs_guest();
+    if charged && !crate::tree::add_task() {
+        return -crate::sys::errno::EAGAIN;
+    }
+    let charge = Charge(charged);
+    // RLIMIT_NPROC (ulimits): no more processes than the limit.
     if crate::limits::nproc() != crate::limits::INFINITY
         && crate::tree::pids().len() as u64 >= crate::limits::nproc()
     {
@@ -265,6 +283,7 @@ fn clone_process(
     inherit_handles();
     let parent = std::process::id();
     let slot = tree::reserve();
+    drop(charge);
     let done = inheritable_event();
 
     let mut info = InfoClone {

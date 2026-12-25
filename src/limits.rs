@@ -356,6 +356,8 @@ fn build(kv: BTreeMap<String, String>, old: Option<&Runtime>) -> Runtime {
         _ => 0,
     };
     NODES.store(nodes, Relaxed);
+    // In the container's table, so that an `update` reaches every process of it.
+    crate::tree::set_pids_max(kv.get("pids").and_then(|v| v.parse().ok()));
     let mut rl = [(0, 0); 16];
     for (i, slot) in rl.iter_mut().enumerate() {
         *slot = default_of(i);
