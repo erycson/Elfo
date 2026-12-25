@@ -1,6 +1,7 @@
 /* A directory is read when it is asked for: a listing that starts, the first one or after a
  * rewinddir, has what is there by then.
  * rewound DIR: a directory it may write in.
+ * rewound DIR -: lists the directory, and again after each line it is given.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -57,7 +58,22 @@ static void is(int line, DIR *d, const char *expected) {
 }
 #define IS(d, expected) is(__LINE__, d, expected)
 
+static int on_request(const char *dir) {
+    char line[64];
+    DIR *d = opendir(dir);
+    if (!d)
+        return 1;
+    do {
+        rewinddir(d);
+        printf("[%s]\n", rest(d));
+        fflush(stdout);
+    } while (fgets(line, sizeof line, stdin));
+    return bad;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3)
+        return on_request(argv[1]);
     if (argc != 2 || chdir(argv[1]))
         return 2;
     OK(!mkdir("r", 0755) && !mkdir("r/one", 0755));

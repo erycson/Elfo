@@ -961,7 +961,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             Fd::Dir {
                 mark,
                 entries,
-                read: (pos != 0).then_some(0),
+                read: (pos != 0).then(super::Seen::default),
                 pos,
                 name,
                 anchor,

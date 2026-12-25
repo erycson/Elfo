@@ -14,8 +14,8 @@ All notable changes to this project are written here. The format follows
 ### Changed
 
 - Opening and listing a folder of a volume or bind mount no longer goes through the loader outside the
-  sandbox: `scandir` of a folder in a named volume went from 1.05 ms to 0.21, and reading the
-  6,000 files of a tree of folders from 1.64 ms per file to 0.44, with the changes below.
+  sandbox: `scandir` of a folder in a named volume went from 1.48 ms to 0.31, and reading the
+  6,000 files of a tree of folders from 2.04 ms per file to 0.63, with the changes below.
 - A path with `..`, or in a volume mounted inside another one, no longer opens each folder on its way:
   a query says whether there is a link. In the same volume a `stat` that took 344 us takes 58, and
   one of a missing name in a nested volume went from 747 us to 68. Names in a container's own
@@ -25,7 +25,7 @@ All notable changes to this project are written here. The format follows
   is looked for again once.
 - `open` no longer goes through every mapping of the process: only when it cuts a file, or another process
   cut one in memory. `php artisan --version`, with its `vendor` in a named volume inside a bind
-  mount, went from 3.0 s to 1.0 with this and the changes above.
+  mount, went from 3.4 s to 1.1 with this and the changes above.
 
 ### Fixed
 

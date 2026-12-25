@@ -279,3 +279,41 @@ fn a_listing_has_the_numbers_of_stat() {
 fn a_directory_is_read_again_after_a_rewind() {
     in_every_mount("rewound", "rewound ok\n");
 }
+
+/// What a program of Windows makes in a folder that was still for long shows after a rewind too.
+#[test]
+fn a_rewind_shows_what_windows_made() {
+    use std::io::{BufRead, Write};
+    let root = root_new("rewound-by-windows");
+    let dir = root.join("dir");
+    std::fs::create_dir_all(&dir).expect("create the test folder");
+    std::fs::write(dir.join("one"), "").expect("write a file");
+    // Past the time in which a listing is not kept at all.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let mut guest = std::process::Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .arg(fixture("musl/rewound"))
+        .args(["/dir", "-"])
+        .env("ELFO_ROOT", &root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("could not run the loader");
+    let mut input = guest.stdin.take().expect("piped");
+    let mut lines = std::io::BufReader::new(guest.stdout.take().expect("piped")).lines();
+    let mut next = || lines.next().expect("a line").expect("text");
+    assert_eq!(next(), "[one]");
+    let mut again = |expected: &str| {
+        input.write_all(b"again\n").expect("ask for a listing");
+        assert_eq!(next(), expected);
+    };
+    again("[one]");
+    std::fs::write(dir.join("two"), "").expect("write a file");
+    again("[one two]");
+    std::fs::rename(dir.join("one"), dir.join("three")).expect("rename a file");
+    again("[three two]");
+    std::fs::remove_file(dir.join("two")).expect("remove a file");
+    again("[three]");
+    drop(input);
+    assert!(guest.wait().expect("the end of the loader").success());
+    std::fs::remove_dir_all(&root).expect("clean up the test root");
+}

@@ -228,6 +228,34 @@ fn plain_stat(f: &File) -> Option<StatLx> {
 /// `lstat` in one call, without opening the file (about eight times cheaper). `None`: a reparse
 /// point, or something this call does not answer, so take the long way.
 fn stat_by_name(path: &Path) -> Option<io::Result<Stat>> {
+    let (status, s) = ask_name(path)?;
+    match status {
+        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => {
+            Some(Err(nt(status).expect_err("a failure status")))
+        }
+        STATUS_DELETE_PENDING => Some(Err(io::ErrorKind::NotFound.into())),
+        0.. if s.attributes & ATTR_REPARSE == 0 => Some(Ok(to_stat(&s, || 0).0)),
+        _ => None,
+    }
+}
+
+/// When what the folder at `path` lists last changed, by any program. 0: it is not known, or too
+/// recent for a change right after it to have another time.
+pub fn listing_time(path: &Path) -> i64 {
+    /// The coarsest a file system keeps times: the 2 s of FAT.
+    const RESOLUTION: i64 = 2 * 10_000_000;
+    let Some((0.., s)) = ask_name(path) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| EPOCH + (d.as_nanos() / 100) as i64);
+    let settled = s.attributes & ATTR_REPARSE == 0 && s.change < now - RESOLUTION;
+    if settled { s.change } else { 0 }
+}
+
+/// Asks about a name without opening it: the status and the answer.
+fn ask_name(path: &Path) -> Option<(NTSTATUS, StatLx)> {
     let dos: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut name = UNICODE_STRING {
         Length: 0,
@@ -264,14 +292,7 @@ fn stat_by_name(path: &Path) -> Option<io::Result<Stat>> {
         RtlFreeUnicodeString(&mut name);
         status
     };
-    match status {
-        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => {
-            Some(Err(nt(status).expect_err("a failure status")))
-        }
-        STATUS_DELETE_PENDING => Some(Err(io::ErrorKind::NotFound.into())),
-        0.. if s.attributes & ATTR_REPARSE == 0 => Some(Ok(to_stat(&s, || 0).0)),
-        _ => None,
-    }
+    Some((status, s))
 }
 
 /// The status and the attributes of a name, asked without opening it. `None`: the file system does

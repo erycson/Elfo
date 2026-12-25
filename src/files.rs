@@ -144,12 +144,12 @@ pub enum Fd {
         readable: bool,
         writable: bool,
     },
-    /// Directory: entries listed at open time and the getdents64 position.
+    /// Directory: its entries and the getdents64 position.
     Dir {
         mark: locks::Mark,
         entries: Vec<Listed>,
-        /// [`follow::changes`] when they were read. None: to be read again.
-        read: Option<u64>,
+        /// When they were read. None: they are still to be.
+        read: Option<Seen>,
         pos: usize,
         name: String,
         /// The directory itself, which `name` follows through renames.
@@ -715,8 +715,28 @@ fn ram_list(t: &Table, key: &str) -> Vec<Listed> {
     entries
 }
 
-/// A descriptor of the directory `name`, listed when [`follow::changes`] was `read`.
-fn folder(name: String, entries: Vec<Listed>, read: u64, anchor: follow::Anchor) -> Fd {
+/// When the entries of an open directory were read.
+#[derive(Clone, Copy, Default)]
+pub struct Seen {
+    /// [`follow::changes`] by then: what the guests did.
+    changes: u64,
+    /// [`disk::listing_time`] by then: what the programs of Windows did too.
+    time: i64,
+    /// The position went back to the start since.
+    rewound: bool,
+}
+
+impl Seen {
+    fn after(changes: u64) -> Self {
+        Self {
+            changes,
+            ..Self::default()
+        }
+    }
+}
+
+/// A descriptor of the directory `name`, listed at `read`.
+fn folder(name: String, entries: Vec<Listed>, read: Seen, anchor: follow::Anchor) -> Fd {
     Fd::Dir {
         mark: locks::Mark::name(&name),
         entries,
@@ -1492,7 +1512,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
         folder(
             guest.to_string(),
             entries,
-            changes,
+            Seen::after(changes),
             follow::Anchor::default(),
         )
     } else if let Some(n) = crate::audio::alsa::node(guest) {
@@ -1773,9 +1793,12 @@ fn open_folder(t: &mut Table, guest: &str, flags: u64, path: &Path, open: Option
         Ok(anchor) => anchor,
         Err(e) => return e,
     };
-    let changes = follow::changes();
+    let read = Seen {
+        time: disk::listing_time(path),
+        ..Seen::after(follow::changes())
+    };
     match list_dir(t, guest, path, open) {
-        Ok(entries) => install(&mut t.fds, folder(name, entries, changes, anchor)),
+        Ok(entries) => install(&mut t.fds, folder(name, entries, read, anchor)),
         Err(e) => io_errno(&e),
     }
 }
@@ -2110,7 +2133,7 @@ fn open_ram(
                     let anchor = follow::Anchor::of(t, key);
                     return install(
                         &mut t.fds,
-                        folder(key.to_string(), entries, changes, anchor),
+                        folder(key.to_string(), entries, Seen::after(changes), anchor),
                     );
                 }
                 RamEntry::File(n) => n,
@@ -2236,41 +2259,74 @@ fn announce_sockets(fds: &[Option<Fd>]) {
     socket::table::set_descriptors(std::process::id(), &mine);
 }
 
-/// Lists the directory at `fd` once more, if a listing that starts now is to say other than what it
-/// was opened with: Linux reads a directory as it is asked for, not when it opens.
+/// Lists the directory at `fd` once more, if a listing that starts now may say other than the one
+/// there is: Linux reads a directory as it is asked for, not when it opens.
 fn read_again(fd: u64) -> Result<(), i64> {
+    // The name now and when it was read, if it has to be again; with a time, only if it is not
+    // the one on disk.
     let to_read = |changes| {
         with(|t| follow::settle_fd(t, fd));
-        let name = with_fd(fd, |entry| match entry {
+        let found = with_fd(fd, |entry| match entry {
             Fd::Dir { anchor, .. } if anchor.gone() => None,
             Fd::Dir {
                 read, pos, name, ..
             } => {
-                let old = |seen| *pos == 0 && !is_proc(name) && seen != changes;
-                read.is_none_or(old).then(|| name.clone())
+                let time = match read {
+                    None => 0,
+                    Some(_) if *pos != 0 => return None,
+                    Some(r) if r.changes != changes && !is_proc(name) => 0,
+                    Some(r) if r.rewound => r.time,
+                    Some(_) => return None,
+                };
+                Some((name.clone(), time))
             }
             _ => None,
         });
-        name.ok().flatten()
+        found.ok().flatten()
     };
     loop {
         let changes = follow::changes();
-        let Some(name) = to_read(changes) else {
+        let Some((name, known)) = to_read(changes) else {
             return Ok(());
         };
-        let listed = ops::again_if_moved(|| list_name(&name));
+        let read = Seen {
+            time: time_of(&name),
+            ..Seen::after(changes)
+        };
+        let listed = if known != 0 && known == read.time {
+            None
+        } else {
+            Some(ops::again_if_moved(|| list_name(&name)))
+        };
         // Renamed meanwhile: that was the listing of nothing, or of what took its name.
-        if to_read(changes).is_some_and(|now| now != name) {
+        if to_read(changes).is_some_and(|(now, _)| now != name) {
             continue;
         }
-        let listed = listed?;
+        let listed = listed.transpose()?;
         let _ = with_fd(fd, |entry| {
-            if let Fd::Dir { entries, read, .. } = entry {
-                (*entries, *read) = (listed, Some(changes));
+            if let Fd::Dir {
+                entries, read: was, ..
+            } = entry
+            {
+                *was = Some(read);
+                if let Some(listed) = listed {
+                    *entries = listed;
+                }
             }
         });
         return Ok(());
     }
+}
+
+/// [`disk::listing_time`] of the directory `name`; 0 if it is not on disk.
+fn time_of(name: &str) -> i64 {
+    if is_proc(name) || name.starts_with("/dev") {
+        return 0;
+    }
+    with(|t| match resolve(&t.root, name) {
+        Ok(path) if ram_key(t, name).is_none() => disk::listing_time(&path),
+        _ => 0,
+    })
 }
 
 /// The entries of the directory `name`, wherever it is.
@@ -3855,7 +3911,8 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
             }
             // Read when it is asked for: `/proc/self/fd` has the descriptor opened here.
             with(|t| {
-                let mut entry = folder(name, Vec::new(), 0, follow::Anchor::default());
+                let mut entry =
+                    folder(name, Vec::new(), Seen::default(), follow::Anchor::default());
                 if let Fd::Dir { read, .. } = &mut entry {
                     *read = None;
                 }
@@ -4525,8 +4582,10 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
             if np < 0 {
                 return -EINVAL;
             }
-            if np == 0 {
-                *read = None;
+            if np == 0
+                && let Some(read) = read
+            {
+                read.rewound = true;
             }
             *pos = np as usize;
             np
