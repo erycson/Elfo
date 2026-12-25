@@ -58,6 +58,14 @@ Elfo implements part of the Linux system call surface. If a program fails on a m
 
 The processes of a container share a fixed area of memory for what they all see (names of the files in RAM, open files, sockets, processes). When it is full, `fork`, `open`, `mkdir`, `link`, `rename` and the like return `ENOMEM` and the container goes on; end processes or remove files to make room. A process that dies inside the loader prints its message and ends as if by `SIGABRT` (exit code 134), without stopping the others.
 
+## A directory in a volume cannot be renamed, or a name is missing for a moment
+
+NTFS refuses to rename a directory while anything in it is open (`STATUS_ACCESS_DENIED`, 0xC0000022). Elfo moves what the processes of the container have open aside, renames the directory and puts it back, so on NTFS `rename` works as on Linux. What is left:
+
+- A file that a Windows program opened without `FILE_SHARE_DELETE` (many editors and Office do so) cannot be moved: after some 50 ms the guest gets `EACCES`. Close the program, or its file.
+- Other file systems (FAT, exFAT, some network shares) have no such steps: a directory with an open file gives `EACCES`, and `O_TMPFILE` files cannot be given a name.
+- `RENAME_EXCHANGE` of two files never leaves a name without a file. With a directory, and when a directory in use is renamed, it takes several steps: the processes of the containers wait for the last one, but a Windows program can see a name missing. If the loader is killed or the machine stops between two steps, something may be left under a name that starts with `.elfo~` at the top of the volume, which the guest does not see: rename it back from Windows. Between directories, ext4 would undo it by its journal.
+
 ## Antivirus
 
 Elfo rewrites machine code in memory and runs a vectored exception handler, which some security products may flag. If a product blocks or slows the loader, add an exclusion for the folder with `elfo.exe`. This is a general precaution; the repository does not document a specific product.

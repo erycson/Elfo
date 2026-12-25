@@ -25,8 +25,8 @@ All notable changes to this project are written here. The format follows
 - `/sys/fs/cgroup` has `memory.peak` (read-only, as before Linux 6.12), `memory.stat`, `memory.min`,
   `memory.events.local`, `memory.swap.events`, `memory.swap.high` and `memory.swap.peak`, and
   `memory.current` counts what `tmpfs` mounts hold.
-- In memory (a container's own layer, `tmpfs`, `/dev/shm`), `open` takes `O_TMPFILE`, whose file
-  `linkat` can name later, and `renameat2` takes `RENAME_EXCHANGE`.
+- `open` takes `O_TMPFILE`, whose file `linkat` can name later, and `renameat2` takes `RENAME_EXCHANGE`,
+  both in memory (a container's own layer, `tmpfs`, `/dev/shm`) and on disk (volumes, bind mounts).
 - A `NETLINK_KOBJECT_UEVENT` socket (the udev monitor) opens and binds, as in a Docker container, and
   never receives an event.
 - `inspect` shows the last 5 health checks, with their output and exit code, in
@@ -125,6 +125,12 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- On disk, a directory can be renamed while something in it is open, by any process of the container; it
+  gave `EACCES`. A rename over an empty directory is one step: the name was missing for a moment.
+- `rename` and `link` between two volumes give `EXDEV`, as on Linux, also when Windows has both on one
+  disk, and `rename` of a directory with a volume mounted in it gives `EBUSY`.
+- `linkat` names a file on disk by its descriptor also when the name it was opened by was removed and
+  the file has another.
 - `restart` of a `--rm` container restarts it, with its files, instead of removing it and failing, and
   takes `--signal`. It is removed when it ends by itself.
 - After a change of user past `RLIMIT_NPROC`, the next `execve` fails with `EAGAIN` while the user still

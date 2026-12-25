@@ -8,20 +8,15 @@
 //! not, the object is looked for: in the temp FS by its number, on disk by its NTFS identity.
 //! What Windows renames by itself is not counted.
 
-use super::{Fd, Table, disk, is_proc, name_guest, ram_key, resolve, volume_of};
+use super::{Fd, Table, disk, is_proc, name_guest, ram_key, resolve};
 use crate::hostfs::Open as OpenOptions;
 use crate::ram::RamNode;
 use crate::ram::common;
 use crate::sys::errno::ENOENT;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::PathBuf;
+use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, OpenFileById,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
 /// The identity behind a name.
 #[derive(Clone, Default)]
@@ -58,6 +53,56 @@ pub(super) fn folder_moved() {
     moved();
     // SAFETY: as above.
     unsafe { (*common::bus()).folders.fetch_add(1, Ordering::Release) };
+}
+
+fn swaps() -> &'static AtomicU64 {
+    // SAFETY: as above.
+    unsafe { &(*common::bus()).swaps }
+}
+
+/// Names on disk that change places in more than one step: until this is dropped, who starts to
+/// look at a name waits, and who found nothing meanwhile looks again (see [`way_clear`]).
+pub(super) struct Swap(#[expect(dead_code)] common::Turn);
+
+thread_local! {
+    /// What this thread itself added to [`swaps`]: it does not look again for its own sake.
+    static MINE: Cell<u64> = const { Cell::new(0) };
+}
+
+impl Swap {
+    /// `turn`: that of who renames directories, given up at the end.
+    pub(super) fn start(turn: common::Turn) -> Swap {
+        // Already odd if a process was killed in the middle of one.
+        let was = swaps().fetch_or(1, Ordering::AcqRel);
+        MINE.set(MINE.get() + 2 - (was & 1));
+        Swap(turn)
+    }
+}
+
+impl Drop for Swap {
+    fn drop(&mut self) {
+        swaps().fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Waits for the names on their way, if any, and tells how many times there were some. `turn`
+/// waits for who renames directories.
+pub(super) fn way_clear(turn: impl Fn() -> common::Turn) -> u64 {
+    let now = swaps().load(Ordering::Acquire);
+    if now & 1 == 0 {
+        return now - MINE.get();
+    }
+    let _turn = turn();
+    // Whoever had it is done, or was killed.
+    if swaps().load(Ordering::Acquire) & 1 != 0 {
+        swaps().fetch_add(1, Ordering::AcqRel);
+    }
+    swaps().load(Ordering::Acquire) - MINE.get()
+}
+
+/// Whether some were since [`way_clear`] said `seen`.
+pub(super) fn swapped_since(seen: u64) -> bool {
+    swaps().load(Ordering::Acquire) - MINE.get() != seen
 }
 
 /// The inode of what `name` holds now.
@@ -173,38 +218,13 @@ impl Anchor {
 /// The file `ino` of the disk that holds `name`: in its volume, or in the root. One that was
 /// moved out of it (only Windows can do that) is as good as removed.
 fn find_disk(t: &Table, name: &str, ino: u64) -> Option<String> {
-    let (host, mount): (PathBuf, &str) = match volume_of(name) {
-        Some((v, _)) => (v.host.clone(), v.guest.as_str()),
-        None => (t.root.clone(), ""),
-    };
+    let (host, mount) = super::top_of(t, name);
     let top = OpenOptions::new()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(&host)
         .ok()?;
-    let id = FILE_ID_DESCRIPTOR {
-        dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
-        Type: FileIdType,
-        Anonymous: windows_sys::Win32::Storage::FileSystem::FILE_ID_DESCRIPTOR_0 {
-            FileId: ino as i64,
-        },
-    };
-    // SAFETY: a valid handle of the volume and a descriptor that lives across the call.
-    let h = unsafe {
-        OpenFileById(
-            top.as_raw_handle().cast(),
-            &id,
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    };
-    if h == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    // SAFETY: the handle just opened, owned by the File from here.
-    let found = unsafe { std::fs::File::from_raw_handle(h.cast()) };
+    let found = crate::hostfs::open_by_id(&top, ino as i64)?;
     let found = crate::hostfs::current_name(&found)?;
     let top = crate::hostfs::current_name(&top)?;
     let rest = found.strip_prefix(&top).ok()?;

@@ -646,6 +646,19 @@ fn ram_is_dir(t: &Table, key: &str) -> bool {
     matches!(t.ram.get(key), Some(RamEntry::Dir(_)))
 }
 
+/// The mount that `guest` is on, as far as the volumes go: where it is mounted.
+fn mount_of(guest: &str) -> &'static str {
+    volume_of(guest).map_or("", |(v, _)| v.guest.as_str())
+}
+
+/// The folder of Windows that the mount of the disk file `guest` is, and where it is mounted.
+fn top_of(t: &Table, guest: &str) -> (PathBuf, &'static str) {
+    match volume_of(guest) {
+        Some((v, _)) => (v.host.clone(), v.guest.as_str()),
+        None => (t.root.clone(), ""),
+    }
+}
+
 /// Whether something is mounted below the directory `key` of the temp FS.
 fn mounted_below(t: &Table, key: &str) -> bool {
     let below = |p: &str| p.strip_prefix(key).is_some_and(|r| r.starts_with('/'));
@@ -924,7 +937,12 @@ fn join(mut out: PathBuf, rest: &str) -> Result<PathBuf, i64> {
 
 /// Write cache of the volume containing file `guest`, with its host path.
 fn cache_of(guest: &str) -> Option<(&'static Arc<cache::Cache>, PathBuf)> {
-    if !cache::active() {
+    // The cache goes by the names, and what `O_TMPFILE` made has none.
+    let unnamed = |name: &str| {
+        name.strip_prefix('#')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !cache::active() || guest.rsplit('/').next().is_some_and(unnamed) {
         return None;
     }
     let (v, rest) = volume_of(guest)?;
@@ -1719,14 +1737,19 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
 }
 
 /// O_TMPFILE: a file no name leads to, gone with its last descriptor unless `linkat` names it.
-/// None on disk, where nothing is like it: the directory is then refused as one, as by a
-/// filesystem that lacks it.
+/// None on an NFS server: the directory is then refused as one, as by a filesystem that lacks it.
 fn open_unnamed(guest: &str, flags: u64, mode: u32) -> Option<i64> {
     let acc = flags & O_ACCMODE;
     if acc == 0 || flags & O_CREAT != 0 {
         return Some(-EINVAL);
     }
-    with(|t| ram_key(t, guest)).filter(|key| !crate::nfs::client::is_remote(key))?;
+    let in_memory = with(|t| ram_key(t, guest));
+    if in_memory
+        .as_deref()
+        .is_some_and(crate::nfs::client::is_remote)
+    {
+        return None;
+    }
     let inside = |key: &str, name: &str| format!("{}/{name}", key.trim_end_matches('/'));
     let made = ops::stat_guest(guest).and_then(|s| match s.mode & S_IFMT {
         S_IFDIR => crate::cred::folder(&inside(guest, "#")),
@@ -1736,6 +1759,9 @@ fn open_unnamed(guest: &str, flags: u64, mode: u32) -> Option<i64> {
     });
     let opened = made.and_then(|()| {
         with(|t| {
+            if in_memory.is_none() {
+                return open_unnamed_disk(t, guest, flags, mode & 0o7777 & !t.umask);
+            }
             let key = ram_key(t, guest).ok_or(-ENOENT)?;
             let _step = ops::step(t, &key)?;
             t.ram.look(&key).ok_or(-ENOENT)?;
@@ -1757,6 +1783,37 @@ fn open_unnamed(guest: &str, flags: u64, mode: u32) -> Option<i64> {
         })
     });
     Some(opened.unwrap_or_else(|e| e))
+}
+
+/// The same on disk. Windows has no file without a name: it is one at the top of the volume that
+/// the guest is not shown, which Windows itself removes once nobody has it open, however the
+/// processes ended.
+fn open_unnamed_disk(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Result<i64, i64> {
+    let error = |e: io::Error| io_errno(&e);
+    resolve(&t.root, guest)?;
+    let what = disk::Use::Write {
+        read: flags & O_ACCMODE != O_WRONLY,
+        append: flags & O_APPEND != 0,
+    };
+    let through = if flags & O_DSYNC != 0 {
+        FILE_FLAG_WRITE_THROUGH
+    } else {
+        0
+    };
+    let place = disk::unnamed_place(&top_of(t, guest).0, flags & O_EXCL == 0);
+    let f = disk::create_unnamed(&place, &what, through).map_err(error)?;
+    let (uid, gid) = (crate::cred::fsuid(), crate::cred::fsgid());
+    disk::write_attributes(&place, &f, S_IFREG | perm, uid, gid).map_err(error)?;
+    let ino = disk::stat_handle(&f).map_err(error)?.ino;
+    let entry = Fd::File {
+        mark: locks::Mark::disk(&f),
+        f,
+        name: format!("{}/#{ino}", name_guest(guest).trim_end_matches('/')),
+        append: flags & O_APPEND != 0,
+        readable: flags & O_ACCMODE != O_WRONLY,
+        writable: true,
+    };
+    Ok(install(&mut t.fds, entry))
 }
 
 /// O_PATH: needs no permission on the file itself, only the search of its folders. None for a
@@ -2070,8 +2127,10 @@ fn list_dir(t: &Table, guest: &str, path: &Path) -> io::Result<Vec<(String, u8)>
     overlay::before_dir(path).map_err(|_| io::Error::other("overlay layer"))?;
     cache::path_before(path).map_err(io::Error::from_raw_os_error)?;
     let mut names = BTreeMap::new();
+    let top = top_of(t, guest).0 == path;
     for e in crate::hostfs::read_dir(path)? {
-        if cache::hide(path, &e.name.to_string_lossy()) {
+        let name = e.name.to_string_lossy();
+        if cache::hide(path, &name) || top && name.starts_with(crate::renames::HIDDEN) {
             continue;
         }
         let kind = if e.link {

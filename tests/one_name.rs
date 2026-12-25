@@ -5,9 +5,8 @@ mod common;
 use common::{describe, fixture};
 use std::process::Command;
 
-/// Runs `rounds` of the races in /tmp. `unnamed` and `exchange`: whether O_TMPFILE and
-/// RENAME_EXCHANGE work there.
-fn run(name: &str, rounds: &str, more: &[(&str, &str)], unnamed: bool, exchange: bool) {
+/// Runs `rounds` of the races in /tmp.
+fn run(name: &str, rounds: &str, more: &[(&str, &str)]) {
     let program = fixture("musl/append");
     if !program.is_file() {
         return;
@@ -32,8 +31,8 @@ fn run(name: &str, rounds: &str, more: &[(&str, &str)], unnamed: bool, exchange:
         .filter(|w| !w.starts_with("tmpfile=") && !w.starts_with("exchange="))
         .find(|w| !w.ends_with("=0"));
     assert_eq!(wrong, None, "{}", describe(&out));
-    for (what, works) in [("tmpfile", unnamed), ("exchange", exchange)] {
-        let is = format!("{what}={}", u8::from(works));
+    // O_TMPFILE and RENAME_EXCHANGE work there.
+    for is in ["tmpfile=1", "exchange=1"] {
         assert!(found.any(|w| w == is), "{is}: {}", describe(&out));
     }
     assert!(found.any(|w| w == "exchange=0"), "{}", describe(&out));
@@ -43,10 +42,10 @@ fn run(name: &str, rounds: &str, more: &[(&str, &str)], unnamed: bool, exchange:
 
 #[test]
 fn in_memory() {
-    run("ram", "30", &[("ELFO_TMPFS", "/tmp")], true, true);
+    run("ram", "30", &[("ELFO_TMPFS", "/tmp")]);
 }
 
 #[test]
 fn on_disk() {
-    run("disk", "10", &[], false, false);
+    run("disk", "10", &[]);
 }

@@ -195,10 +195,14 @@ thread_local! {
 }
 
 /// Runs a call on relative paths, and once more if the directory one started at was renamed before
-/// the call got to it: Linux goes from the directory, whatever its name.
+/// the call got to it: Linux goes from the directory, whatever its name. Also if names on disk
+/// were changing places, which there takes more than one step.
 fn again_if_moved<T>(mut f: impl FnMut() -> Result<T, i64>) -> Result<T, i64> {
     let mut tries = 0;
+    // A call inside another may come with turns taken.
+    let first = BASES.with_borrow(|b| b.0 == 0);
     loop {
+        let swaps = first.then(|| follow::way_clear(|| common::turn(DIRECTORIES)));
         let begin = BASES.with_borrow_mut(|b| {
             b.0 += 1;
             b.1.len()
@@ -212,6 +216,9 @@ fn again_if_moved<T>(mut f: impl FnMut() -> Result<T, i64>) -> Result<T, i64> {
             return r;
         }
         tries += 1;
+        if swaps.is_some_and(follow::swapped_since) {
+            continue;
+        }
         if bases.iter().any(|base| base.stale) {
             // Whoever changed the name counted it; this only makes sure of a new look.
             follow::moved();
@@ -242,11 +249,15 @@ const DIRECTORIES: u64 = 0;
 /// The turn of who removes or renames the disk file `path`: Windows does both to an open file,
 /// and lets several processes that opened it by the name take that one name away.
 fn name_turn(path: &std::path::Path) -> common::Turn {
+    common::turn(name_number(path))
+}
+
+fn name_number(path: &std::path::Path) -> u64 {
     use std::hash::{Hash, Hasher};
     // The same in every process: `new` has fixed keys.
     let mut h = std::hash::DefaultHasher::new();
     path.as_os_str().hash(&mut h);
-    common::turn(h.finish() | 1)
+    h.finish() | 1
 }
 
 /// Makes what follows, on the name `key` in memory, one step for every process, until what is
@@ -802,12 +813,15 @@ fn rename_once(from_fd: u64, from: &str, to_fd: u64, to: &str, taken: Taken) -> 
     if super::is_volume_target(&origin) || super::is_volume_target(&destination) {
         return Err(-EBUSY);
     }
+    // As between two mounts of Linux, even if Windows has them on one disk.
+    if super::mount_of(parent_of(&origin)) != super::mount_of(parent_of(&destination)) {
+        return Err(-EXDEV);
+    }
     let is_dir = |g: &str| inotify::active() && stat_guest(g).is_ok_and(|s| s.is_dir());
     let (dir, other_dir) = (is_dir(&origin), swap && is_dir(&destination));
     let r = with(|t| match (ram_key(t, &origin), ram_key(t, &destination)) {
         (Some(a), Some(b)) => rename_ram(t, &a, &b, taken),
-        // Windows has no such step, and Linux allows a filesystem to say so.
-        (None, None) if swap => Err(-EINVAL),
+        (None, None) if swap => exchange_disk(t, &origin, &destination),
         (None, None) => {
             let without_replace = taken == Taken::Refuse;
             if let Some(r) = super::overlay::rename(&origin, &destination, without_replace) {
@@ -818,7 +832,9 @@ fn rename_once(from_fd: u64, from: &str, to_fd: u64, to: &str, taken: Taken) -> 
             super::overlay::before_dir(&a)?;
             let _turn = name_turn(&a);
             let sa = disk::stat(&a).map_err(|e| io_errno(&e))?;
-            let _directories = sa.is_dir().then(|| common::turn(DIRECTORIES));
+            if sa.is_dir() && super::mounted_below(t, &origin) {
+                return Err(-EBUSY);
+            }
             if let Ok(sb) = disk::stat(&b) {
                 if without_replace {
                     return Err(-EEXIST);
@@ -829,44 +845,20 @@ fn rename_once(from_fd: u64, from: &str, to_fd: u64, to: &str, taken: Taken) -> 
                 match (sa.is_dir(), sb.is_dir()) {
                     (false, true) => return Err(-EISDIR),
                     (true, false) => return Err(-ENOTDIR),
-                    // Linux replaces an empty directory; not all of Windows' filesystems do.
-                    (true, true) => {
-                        if crate::hostfs::rename(&a, &b).is_ok() {
-                            follow::folder_moved();
-                            return Ok(());
-                        }
-                        crate::hostfs::remove_dir(&b).map_err(|e| io_errno(&e))?;
-                    }
-                    (false, false) => {}
+                    _ => {}
                 }
             }
-            let mut tries = 0;
-            loop {
-                let r = if without_replace {
-                    crate::hostfs::rename_new(&a, &b)
-                } else {
-                    crate::hostfs::rename(&a, &b)
-                };
-                match r {
-                    // Windows does not rename a directory while something in it is open. Who is
-                    // only creating or looking at a file there is soon done.
-                    Err(e)
-                        if sa.is_dir()
-                            && e.kind() == std::io::ErrorKind::PermissionDenied
-                            && tries < 50 =>
-                    {
-                        tries += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                    r => break r,
-                }
+            if sa.is_dir() {
+                let top = super::top_of(t, &origin).0;
+                return rename_folder(&a, &b, !without_replace, &top).map_err(|e| io_errno(&e));
+            }
+            if without_replace {
+                crate::hostfs::rename_new(&a, &b)
+            } else {
+                crate::hostfs::rename(&a, &b)
             }
             .map_err(|e| io_errno(&e))?;
-            if sa.is_dir() {
-                follow::folder_moved();
-            } else {
-                follow::moved();
-            }
+            follow::moved();
             Ok(())
         }
         _ => Err(-EXDEV),
@@ -879,6 +871,67 @@ fn rename_once(from_fd: u64, from: &str, to_fd: u64, to: &str, taken: Taken) -> 
         }
     }
     r
+}
+
+fn parent_of(guest: &str) -> &str {
+    guest.rsplit_once('/').map_or("", |(above, _)| above)
+}
+
+/// Renames the directory `a` on disk, in one step unless something in it is open. `top`: the
+/// folder of its mount.
+fn rename_folder(
+    a: &std::path::Path,
+    b: &std::path::Path,
+    replace: bool,
+    top: &std::path::Path,
+) -> std::io::Result<()> {
+    let turn = common::turn(DIRECTORIES);
+    let r = match crate::hostfs::rename_folder(a, b, replace) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let _swap = follow::Swap::start(turn);
+            let r = crate::hostfs::rename_folder_in_use(a, b, replace, top);
+            if r.is_ok() {
+                follow::folder_moved();
+            }
+            return r;
+        }
+        r => r,
+    };
+    if r.is_ok() {
+        // Before giving up the turn.
+        follow::folder_moved();
+    }
+    drop(turn);
+    r
+}
+
+/// `RENAME_EXCHANGE` on disk.
+fn exchange_disk(t: &Table, a: &str, b: &str) -> Result<(), i64> {
+    let (from, to) = (resolve(&t.root, a)?, resolve(&t.root, b)?);
+    super::overlay::before_dir(&from)?;
+    super::overlay::before_dir(&to)?;
+    let _turns = common::turns(name_number(&from), name_number(&to));
+    let look = |p| disk::stat(p).map_err(|e| io_errno(&e));
+    let (sa, sb) = (look(&from)?, look(&to)?);
+    if a.starts_with(&format!("{b}/")) {
+        return Err(-EINVAL);
+    }
+    if sa.ino == sb.ino {
+        return Ok(());
+    }
+    if [(a, &sa), (b, &sb)]
+        .iter()
+        .any(|(name, s)| s.is_dir() && super::mounted_below(t, name))
+    {
+        return Err(-EBUSY);
+    }
+    // The volume cache knows a file by its name.
+    crate::files::cache::turn_off_global("names exchanged");
+    let _swap = follow::Swap::start(common::turn(DIRECTORIES));
+    let r = crate::hostfs::exchange(&from, &to, &super::top_of(t, a).0);
+    // Also after a failure, which may have moved one and put it back.
+    follow::folder_moved();
+    r.map_err(|e| io_errno(&e))
 }
 
 fn rename_ram(t: &mut Table, a: &str, b: &str, taken: Taken) -> Result<(), i64> {
@@ -1023,6 +1076,8 @@ pub fn link_descriptor(fd: u64, to_fd: u64, to: &str) -> Result<(), i64> {
 enum Parted {
     Ram(Arc<RamNode>),
     Disk(std::path::PathBuf),
+    /// A file of `O_TMPFILE` on disk, and where it is kept.
+    Unnamed(std::fs::File, std::path::PathBuf),
     /// No name is left: Linux gives it no other.
     Gone,
 }
@@ -1042,6 +1097,10 @@ fn parted(t: &Table, fd: u64) -> Option<Parted> {
         }
         Fd::File { f, name, .. } if lost_name(&t.root, name, f) => {
             Some(match crate::hostfs::current_name(f) {
+                Some(path) if disk::unnamed(&path) => match f.try_clone() {
+                    Ok(f) if disk::may_be_named(&path) => Parted::Unnamed(f, path),
+                    _ => Parted::Gone,
+                },
                 Some(path) => Parted::Disk(path),
                 None => Parted::Gone,
             })
@@ -1122,6 +1181,12 @@ fn link_names(origin: &str, parted: Option<&Parted>, to_fd: u64, to: &str) -> Re
         (None, None) => {
             let b = resolve(&t.root, &destination)?;
             let a = match parted {
+                Some(Parted::Unnamed(f, path)) => {
+                    if super::mount_of(&origin) != super::mount_of(parent_of(&destination)) {
+                        return Err(-EXDEV);
+                    }
+                    return disk::give_name(f, path, &b).map_err(|e| io_errno(&e));
+                }
                 Some(Parted::Disk(path)) => path.clone(),
                 Some(_) if disk::stat(&b).is_ok() => return Err(-EEXIST),
                 Some(_) => return Err(-ENOENT),
@@ -1129,6 +1194,13 @@ fn link_names(origin: &str, parted: Option<&Parted>, to_fd: u64, to: &str) -> Re
             };
             if disk::stat(&a).map_err(|e| io_errno(&e))?.is_dir() {
                 return Err(-EPERM);
+            }
+            if super::mount_of(&origin) != super::mount_of(parent_of(&destination)) {
+                return Err(if disk::stat(&b).is_ok() {
+                    -EEXIST
+                } else {
+                    -EXDEV
+                });
             }
             crate::hostfs::hard_link(a, b).map_err(|e| io_errno(&e))
         }

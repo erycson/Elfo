@@ -58,6 +58,14 @@ Elfo implementa una parte de la superficie de llamadas al sistema de Linux. Si u
 
 Los procesos de un contenedor comparten un área de memoria de tamaño fijo para lo que todos ven (nombres de los archivos en RAM, archivos abiertos, sockets, procesos). Cuando se llena, `fork`, `open`, `mkdir`, `link`, `rename` y similares devuelven `ENOMEM` y el contenedor sigue en marcha; termine procesos o borre archivos para liberar espacio. Un proceso que muere dentro del cargador imprime su mensaje y termina como por `SIGABRT` (código de salida 134), sin detener a los demás.
 
+## Un directorio de un volumen no se puede renombrar, o un nombre falta por un momento
+
+NTFS se niega a renombrar un directorio mientras algo en él está abierto (`STATUS_ACCESS_DENIED`, 0xC0000022). Elfo aparta lo que los procesos del contenedor tienen abierto, renombra el directorio y lo devuelve a su sitio, de modo que en NTFS `rename` funciona como en Linux. Lo que queda:
+
+- Un archivo que un programa de Windows abrió sin `FILE_SHARE_DELETE` (muchos editores y Office lo hacen) no se puede mover: tras unos 50 ms el invitado recibe `EACCES`. Cierre el programa, o el archivo en él.
+- Otros sistemas de archivos (FAT, exFAT, algunos recursos de red) no tienen esos pasos: un directorio con un archivo abierto da `EACCES`, y los archivos de `O_TMPFILE` no pueden recibir un nombre.
+- `RENAME_EXCHANGE` de dos archivos nunca deja un nombre sin archivo. Con un directorio, y al renombrar un directorio en uso, son varios pasos: los procesos de los contenedores esperan al último, pero un programa de Windows puede ver que falta un nombre. Si el loader muere o la máquina se detiene entre dos pasos, algo puede quedar con un nombre que empieza por `.elfo~` en lo alto del volumen, que el invitado no ve: renómbrelo de vuelta desde Windows. Entre directorios, ext4 lo desharía con su journal.
+
 ## Antivirus
 
 Elfo reescribe código máquina en memoria y ejecuta un manejador de excepciones vectorizado, lo que algunos productos de seguridad pueden marcar. Si un producto bloquea o ralentiza el cargador, agrega una exclusión para la carpeta que contiene `elfo.exe`. Es una precaución general; el repositorio no documenta ningún producto específico.

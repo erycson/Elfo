@@ -58,6 +58,14 @@ O Elfo implementa parte da superfície de chamadas de sistema do Linux. Se um pr
 
 Os processos de um contêiner compartilham uma área de memória de tamanho fixo para o que todos enxergam (nomes dos arquivos em RAM, arquivos abertos, sockets, processos). Quando ela enche, `fork`, `open`, `mkdir`, `link`, `rename` e afins devolvem `ENOMEM` e o contêiner segue rodando; encerre processos ou remova arquivos para liberar espaço. Um processo que morre dentro do loader imprime a mensagem e termina como por `SIGABRT` (código de saída 134), sem parar os outros.
 
+## Um diretório de um volume não pode ser renomeado, ou um nome some por um instante
+
+O NTFS recusa renomear um diretório enquanto algo nele está aberto (`STATUS_ACCESS_DENIED`, 0xC0000022). O Elfo tira do caminho o que os processos do contêiner têm aberto, renomeia o diretório e põe tudo de volta; assim, no NTFS, `rename` funciona como no Linux. O que resta:
+
+- Um arquivo que um programa do Windows abriu sem `FILE_SHARE_DELETE` (muitos editores e o Office fazem isso) não pode ser movido: após uns 50 ms o convidado recebe `EACCES`. Feche o programa, ou o arquivo nele.
+- Outros sistemas de arquivos (FAT, exFAT, alguns compartilhamentos de rede) não têm esses passos: um diretório com um arquivo aberto dá `EACCES`, e os arquivos de `O_TMPFILE` não podem receber um nome.
+- `RENAME_EXCHANGE` de dois arquivos nunca deixa um nome sem arquivo. Com um diretório, e ao renomear um diretório em uso, são vários passos: os processos dos contêineres esperam pelo último, mas um programa do Windows pode ver um nome faltando. Se o loader for morto ou a máquina parar entre dois passos, algo pode ficar com um nome que começa com `.elfo~` no topo do volume, que o convidado não vê: renomeie de volta pelo Windows. Entre diretórios, o ext4 desfaria isso pelo journal.
+
 ## Antivírus
 
 O Elfo reescreve código de máquina na memória e executa um vectored exception handler, o que alguns produtos de segurança podem sinalizar. Se um produto bloquear ou deixar o loader lento, adicione uma exclusão para a pasta do `elfo.exe`. Esta é uma precaução geral; o repositório não documenta um produto específico.

@@ -13,6 +13,7 @@
 //! Each guest process has its own channel (its threads take turns on it). On fork the parent
 //! asks the broker for a new channel before the clone and the child starts using it (`in_child`).
 
+use crate::renames;
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -27,13 +28,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
-    HANDLE_FLAG_INHERIT, SetHandleInformation, UNICODE_STRING,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateSymbolicLinkW, GetFinalPathNameByHandleW, MoveFileExW,
-    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    CreateSymbolicLinkW, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, GetFinalPathNameByHandleW, MoveFileExW,
+    OpenFileById, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
@@ -53,6 +55,11 @@ const OP_REMOVE_DIR: u8 = 6;
 const OP_RENAME: u8 = 7;
 const OP_LINK: u8 = 8;
 const OP_RENAME_NEW: u8 = 28;
+const OP_FOLDER: u8 = 29;
+const OP_FOLDER_NEW: u8 = 30;
+const OP_FOLDER_IN_USE: u8 = 31;
+const OP_FOLDER_IN_USE_NEW: u8 = 32;
+const OP_EXCHANGE: u8 = 33;
 const OP_SYMBOLIC: u8 = 9;
 const OP_LE_DIR: u8 = 10;
 const OP_CANONICAL: u8 = 11;
@@ -635,9 +642,74 @@ impl Known {
 /// The path `file` is at now, which a rename changes. None once it was removed: NTFS keeps a file
 /// that is still open in `$Extend\$Deleted`.
 pub fn current_name(file: &File) -> Option<PathBuf> {
-    final_name(file)
-        .filter(|name| !name.contains("\\$Extend\\$Deleted\\"))
-        .map(PathBuf::from)
+    let name = final_name(file)?;
+    if name.contains("\\$Extend\\$Deleted\\") {
+        return other_name(file);
+    }
+    Some(PathBuf::from(name))
+}
+
+/// A name that `file` still has when the one it was opened by was removed, which NTFS goes on
+/// giving for it.
+fn other_name(file: &File) -> Option<PathBuf> {
+    const FILE_HARD_LINK_INFORMATION: u32 = 46;
+    let mut info = [0u64; 512];
+    // SAFETY: an output structure; zero is valid.
+    let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: valid handle and buffer of the stated size. If not all fit, the ones that do come.
+    unsafe {
+        NtQueryInformationFile(
+            file.as_raw_handle() as HANDLE,
+            &mut status,
+            info.as_mut_ptr().cast(),
+            size_of_val(&info) as u32,
+            FILE_HARD_LINK_INFORMATION,
+        )
+    };
+    // The bytes of them all and how many came; then, for each, how far the next one is, its
+    // folder at 8, and the length of its name at 16, before the name.
+    let base = info.as_ptr().cast::<u8>();
+    let mut at = 8;
+    for _ in 0..(info[0] >> 32) {
+        // SAFETY: the kernel wrote so many entries within the buffer.
+        let (next, folder, name) = unsafe {
+            let entry = base.add(at);
+            let len = entry.add(16).cast::<u32>().read() as usize;
+            (
+                entry.cast::<u32>().read() as usize,
+                entry.add(8).cast::<i64>().read(),
+                std::slice::from_raw_parts(entry.add(20).cast::<u16>(), len),
+            )
+        };
+        // The folder of the removed ones does not open.
+        if let Some(folder) = open_by_id(file, folder).and_then(|f| final_name(&f)) {
+            return Some(Path::new(&folder).join(String::from_utf16_lossy(name)));
+        }
+        at += next;
+    }
+    None
+}
+
+/// The file of number `id` in the volume where `near` is, only to ask about it.
+pub fn open_by_id(near: &File, id: i64) -> Option<File> {
+    let id = FILE_ID_DESCRIPTOR {
+        dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: id },
+    };
+    // SAFETY: a valid handle of the volume and a descriptor that lives across the call.
+    let h = unsafe {
+        OpenFileById(
+            near.as_raw_handle() as HANDLE,
+            &id,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    // SAFETY: the handle just opened, owned by the File from here.
+    (h != INVALID_HANDLE_VALUE).then(|| unsafe { File::from_raw_handle(h.cast()) })
 }
 
 /// `GetFinalPathNameByHandleW`, as text.
@@ -804,6 +876,42 @@ pub fn rename(a: &Path, b: &Path) -> io::Result<()> {
 /// Like [`rename`], only if nothing has the new name, in one step.
 pub fn rename_new(a: &Path, b: &Path) -> io::Result<()> {
     direct(reach(a) && reach(b), || move_new(a, b)).unwrap_or_else(|| two(OP_RENAME_NEW, a, b))
+}
+
+/// Renames a directory in one step. With `replace`, an empty one may have the new name.
+pub fn rename_folder(a: &Path, b: &Path, replace: bool) -> io::Result<()> {
+    let op = if replace { OP_FOLDER } else { OP_FOLDER_NEW };
+    direct(reach(a) && reach(b), || renames::folder(a, b, replace)).unwrap_or_else(|| two(op, a, b))
+}
+
+/// The same with files open in it, which takes more than one step: in a container the broker does
+/// it, so that the end of this process does not leave it half done. `top`: that of the volume.
+pub fn rename_folder_in_use(a: &Path, b: &Path, replace: bool, top: &Path) -> io::Result<()> {
+    if !remote() {
+        return renames::folder_in_use(a, b, replace, top);
+    }
+    let op = if replace {
+        OP_FOLDER_IN_USE
+    } else {
+        OP_FOLDER_IN_USE_NEW
+    };
+    three(op, a, b, top)
+}
+
+/// `a` and `b` trade names, see [`renames::exchange`]. Done by the broker as well.
+pub fn exchange(a: &Path, b: &Path, top: &Path) -> io::Result<()> {
+    if !remote() {
+        return renames::exchange(a, b, top);
+    }
+    three(OP_EXCHANGE, a, b, top)
+}
+
+fn three(op: u8, a: &Path, b: &Path, top: &Path) -> io::Result<()> {
+    let mut m = Msg::new(op);
+    m.path(a);
+    m.path(b);
+    m.path(top);
+    call(&m).map(|_| ())
 }
 
 fn move_new(a: &Path, b: &Path) -> io::Result<()> {
@@ -1527,7 +1635,7 @@ impl Broker {
                 self.guard(&p, false)?;
                 std::fs::remove_dir(&p)?;
             }
-            OP_RENAME | OP_RENAME_NEW | OP_LINK => {
+            OP_RENAME | OP_RENAME_NEW | OP_LINK | OP_FOLDER | OP_FOLDER_NEW => {
                 let (a, b) = (l.path(), l.path());
                 self.check_real(&a)?;
                 self.check_real(&b)?;
@@ -1536,7 +1644,20 @@ impl Broker {
                 match op {
                     OP_LINK => std::fs::hard_link(&a, &b)?,
                     OP_RENAME_NEW => move_new(&a, &b)?,
+                    OP_FOLDER | OP_FOLDER_NEW => renames::folder(&a, &b, op == OP_FOLDER)?,
                     _ => std::fs::rename(&a, &b)?,
+                }
+            }
+            OP_FOLDER_IN_USE | OP_FOLDER_IN_USE_NEW | OP_EXCHANGE => {
+                let (a, b, top) = (l.path(), l.path(), l.path());
+                for p in [&a, &b, &top.join("x")] {
+                    self.check_real(p)?;
+                    self.guard(p, false)?;
+                }
+                if op == OP_EXCHANGE {
+                    renames::exchange(&a, &b, &top)?;
+                } else {
+                    renames::folder_in_use(&a, &b, op == OP_FOLDER_IN_USE, &top)?;
                 }
             }
             OP_SYMBOLIC => {

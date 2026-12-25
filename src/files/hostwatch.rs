@@ -168,8 +168,12 @@ fn arm(root: &mut Root) {
 
 /// The notices in the `len` bytes a read left in the buffer of `root`.
 fn parse(root: &Root, len: usize, to: &mut Vec<Notice>) {
+    let hidden = |name: &str| name.starts_with(crate::renames::HIDDEN);
     let base = root.buffer.as_ptr().cast::<u8>();
     let mut at = 0;
+    // Of the two halves of a move, which come one after the other: where the first one is, and
+    // whether it came from a name of the loader's own.
+    let (mut left, mut from_hidden) = (None, false);
     // The structure itself is longer than a record with a short name.
     let head = std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileName);
     while at + head < len {
@@ -185,6 +189,31 @@ fn parse(root: &Root, len: usize, to: &mut Vec<Notice>) {
                 .collect();
             (info, String::from_utf16_lossy(&name).replace('\\', "/"))
         };
+        // The steps of what a guest did, who tells of it: neither side of such a move counts.
+        let aside = match info.Action {
+            FILE_ACTION_RENAMED_OLD_NAME => {
+                left = Some(to.len());
+                hidden(&name)
+            }
+            FILE_ACTION_RENAMED_NEW_NAME => {
+                let old = left.take();
+                if hidden(&name)
+                    && let Some(old) = old.filter(|old| *old < to.len())
+                {
+                    to.truncate(old);
+                }
+                hidden(&name) || from_hidden
+            }
+            _ => hidden(&name),
+        };
+        from_hidden = info.Action == FILE_ACTION_RENAMED_OLD_NAME && aside;
+        if aside {
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            at += info.NextEntryOffset as usize;
+            continue;
+        }
         to.push(Notice {
             action: info.Action,
             name: format!("{}/{name}", root.name),

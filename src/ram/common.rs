@@ -91,6 +91,8 @@ pub struct Bus {
     pub folders: AtomicU64,
     /// Who has each [`turn`] (see [`me`]; 0 is free).
     turns: [AtomicU64; TURNS],
+    /// Odd while names on disk are on their way to another place (see `files::follow`).
+    pub swaps: AtomicU64,
 }
 
 const TURNS: usize = 64;
@@ -543,16 +545,32 @@ impl Drop for Turn {
     }
 }
 
+/// The turns of two things, which others that need both take in the same order.
+pub fn turns(a: u64, b: u64) -> (Turn, Option<Turn>) {
+    let (first, second) = if turn_of(a) <= turn_of(b) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    (
+        turn(first),
+        (turn_of(first) != turn_of(second)).then(|| turn(second)),
+    )
+}
+
+fn turn_of(what: u64) -> usize {
+    match what {
+        0 => 0,
+        what => 1 + what as usize % (TURNS - 1),
+    }
+}
+
 /// Waits for the turn that `what` falls on: two things may share one. Not reentrant, and never
 /// taken with a lock of the common memory held: whoever has it goes to the disk. 0 has a turn of
 /// its own, taken after any other.
 pub fn turn(what: u64) -> Turn {
-    let i = match what {
-        0 => 0,
-        what => 1 + what as usize % (TURNS - 1),
-    };
     // SAFETY: a field of the bus, only touched atomically.
-    let word = unsafe { &(*bus()).turns[i] };
+    let word = unsafe { &(*bus()).turns[turn_of(what)] };
     let me = me();
     let mut tries = 0u32;
     while let Err(now) = word.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {

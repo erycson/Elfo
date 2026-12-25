@@ -71,6 +71,7 @@ mod ptrace;
 mod ram;
 mod registry;
 mod regs;
+mod renames;
 mod requests;
 mod resolve;
 mod resources;

@@ -9,6 +9,7 @@
 use super::meta::{Stat, Time};
 use super::permissions;
 use crate::hostfs::Open as OpenOptions;
+use crate::renames;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
@@ -40,6 +41,10 @@ const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 const ATTR_DIRECTORY: u32 = 0x10;
 const ATTR_REPARSE: u32 = 0x400;
+/// NTFS keeps what is written in memory while it can. The files of `O_TMPFILE` have it.
+const ATTR_TEMPORARY: u32 = 0x100;
+const DELETE: u32 = 0x1_0000;
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const TAG_LX_SYMLINK: u32 = 0xA000_001D;
 const TAG_SYMLINK: u32 = 0xA000_000C;
 /// A junction (or a volume mounted on a folder): a link made on the Windows side.
@@ -113,7 +118,7 @@ fn handle(f: &File) -> HANDLE {
     f.as_raw_handle() as HANDLE
 }
 
-fn nt(st: NTSTATUS) -> io::Result<()> {
+pub(crate) fn nt(st: NTSTATUS) -> io::Result<()> {
     if st >= 0 {
         Ok(())
     } else {
@@ -164,7 +169,11 @@ pub fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
         s = plain_stat(f).ok_or(e)?;
     }
     let (mut st, id) = to_stat(&s, || read_link_handle(f).map_or(0, |t| t.len() as u64));
-    if s.links == 0 && removed(f) {
+    if s.links == 0 && removed(f)
+        || s.links == 1
+            && s.attributes & ATTR_TEMPORARY != 0
+            && crate::hostfs::current_name(f).is_some_and(|p| unnamed(&p))
+    {
         st.nlink = 0;
     }
     Ok((st, id))
@@ -384,6 +393,53 @@ fn create_new_for(path: &Path, access: u32, custom_flags: u32) -> io::Result<Fil
         .access_mode(access | FILE_READ_ATTRIBUTES | FILE_READ_EA)
         .custom_flags(custom_flags)
         .open(path)
+}
+
+/// Creates the file of an `O_TMPFILE` under the name `path`, which goes with its last handle.
+pub fn create_unnamed(path: &Path, what: &Use, custom_flags: u32) -> io::Result<File> {
+    let mut access = DELETE;
+    if let Use::Write { read, append } = what {
+        access |= if *append {
+            FILE_GENERIC_WRITE & !FILE_WRITE_DATA
+        } else {
+            GENERIC_WRITE
+        };
+        access |= if *read { GENERIC_READ } else { 0 };
+    }
+    let flags = FILE_FLAG_DELETE_ON_CLOSE | ATTR_TEMPORARY;
+    create_new_for(path, access, custom_flags | flags)
+}
+
+/// A place in the folder `top` for a file with no name for the guest. `nameable`: `linkat` may
+/// give it one.
+pub fn unnamed_place(top: &Path, nameable: bool) -> std::path::PathBuf {
+    renames::hidden_name(top, if nameable { 't' } else { 'x' })
+}
+
+/// Whether `path` is one of those.
+pub fn unnamed(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with(renames::HIDDEN))
+}
+
+pub fn may_be_named(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| {
+        n.to_string_lossy()
+            .strip_prefix(renames::HIDDEN)
+            .is_some_and(|n| n.starts_with('t'))
+    })
+}
+
+/// Gives the name `to`, which nothing may have, to the file `f` that is kept at `place`.
+pub fn give_name(f: &File, place: &Path, to: &Path) -> io::Result<()> {
+    crate::hostfs::hard_link(place, to)?;
+    // From here on it has a name, even if this process ends. The place is then given up: the
+    // rename to another name of the same file leaves only that one.
+    if renames::stay(f).is_ok() && crate::hostfs::rename_folder(place, to, true).is_err() {
+        let _ = crate::hostfs::remove_file(place);
+    }
+    let _ = renames::not_temporary(f);
+    Ok(())
 }
 
 /// Opens only to read the identity and state (the `stat`).
