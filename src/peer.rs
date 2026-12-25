@@ -6,13 +6,24 @@
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::{Arc, Mutex};
-use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES,
 };
+use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+use crate::tree;
 
 /// The pipes this process serves.
 static SERVED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -65,15 +76,18 @@ pub fn serves(name: &str) -> bool {
     SERVED.lock().expect("pipes").contains(name)
 }
 
-/// Answers on the pipe `name` with `answer` from now on; a second time changes nothing.
-pub fn serve(name: &str, answer: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static) {
+/// Answers on the pipe `name` with `answer` from now on; a second time changes nothing. False if
+/// Windows gives no pipe.
+pub fn serve(name: &str, answer: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static) -> bool {
     if !SERVED.lock().expect("pipes").insert(name.to_string()) {
-        return;
+        return true;
     }
     let wide: Vec<u16> = path(name).encode_utf16().chain([0]).collect();
     // The first instance is there before the descriptor arrives.
     let Some(mut pipe) = instance(&wide) else {
-        return;
+        crate::trace!("no pipe {name}: {}", io::Error::last_os_error());
+        SERVED.lock().expect("pipes").remove(name);
+        return false;
     };
     let answer = Arc::new(answer);
     std::thread::spawn(move || {
@@ -100,6 +114,138 @@ pub fn serve(name: &str, answer: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'stat
             });
         }
     });
+    true
+}
+
+/// One transfer on `pipe`, opened for overlapped ones, that ends at `until`.
+fn by(
+    pipe: &File,
+    until: Instant,
+    start: impl Fn(HANDLE, *mut OVERLAPPED) -> i32,
+) -> io::Result<usize> {
+    let h = pipe.as_raw_handle();
+    // SAFETY: the event is closed below, and the transfer has ended when `o` goes: it is waited
+    // for, also after it is given up.
+    unsafe {
+        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut o: OVERLAPPED = std::mem::zeroed();
+        o.hEvent = event;
+        let mut n = 0;
+        let started = start(h, &mut o) != 0 || GetLastError() == ERROR_IO_PENDING;
+        let mut late = false;
+        let done = started && {
+            let left = until.saturating_duration_since(Instant::now());
+            if WaitForSingleObject(event, left.as_millis() as u32) != WAIT_OBJECT_0 {
+                late = true;
+                CancelIoEx(h, &o);
+            }
+            GetOverlappedResult(h, &o, &mut n, 1) != 0
+        };
+        let error = io::Error::last_os_error();
+        CloseHandle(event);
+        match (done, late) {
+            (true, _) => Ok(n as usize),
+            (_, true) => Err(io::ErrorKind::TimedOut.into()),
+            _ => Err(error),
+        }
+    }
+}
+
+/// As [`ask`], but a process that has the pipe and does not answer by `until`, as one that is
+/// suspended, gives `TimedOut`.
+pub fn ask_until(name: &str, request: &[u8], until: Instant) -> io::Result<Vec<u8>> {
+    let pipe = loop {
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(path(name));
+        match opened {
+            // All instances busy for a moment.
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                if Instant::now() >= until {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other => break other?,
+        }
+    };
+    let message = [&(request.len() as u32).to_le_bytes()[..], request].concat();
+    let mut sent = 0;
+    while sent < message.len() {
+        let rest = &message[sent..];
+        // SAFETY: `rest` outlives the transfer, which `by` waits for.
+        sent += by(&pipe, until, |h, o| unsafe {
+            WriteFile(h, rest.as_ptr(), rest.len() as u32, std::ptr::null_mut(), o)
+        })?;
+    }
+    let read = |data: &mut [u8]| {
+        let mut at = 0;
+        while at < data.len() {
+            let (to, room) = (data[at..].as_mut_ptr(), (data.len() - at) as u32);
+            // SAFETY: `data` outlives the transfer, which `by` waits for.
+            at += by(&pipe, until, |h, o| unsafe {
+                ReadFile(h, to, room, std::ptr::null_mut(), o)
+            })?;
+        }
+        Ok::<(), io::Error>(())
+    };
+    let mut size = [0; 4];
+    read(&mut size)?;
+    let size = u32::from_le_bytes(size) as usize;
+    if size > LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut data = vec![0; size];
+    read(&mut data)?;
+    Ok(data)
+}
+
+/// The processes that did not answer in time, suspended for one: until they answer again they are not
+/// waited for, so whoever reads many things of one waits once.
+static SILENT: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+/// How long one of those is given.
+const SOON: Duration = Duration::from_millis(5);
+
+/// Asks process `pid` of the container, which serves `name` once it is rung. None if it ended
+/// or cannot serve, at once, or does not answer within `limit`.
+pub fn ask_process(pid: u32, name: &str, request: &[u8], limit: Duration) -> Option<Vec<u8>> {
+    let silent = SILENT.lock().expect("silent").contains(&pid);
+    let wait = if silent { SOON } else { limit };
+    let until = Instant::now() + wait;
+    let mut served = false;
+    let answer = loop {
+        if !tree::exist(pid) {
+            break None;
+        }
+        match ask_until(name, request, until) {
+            Ok(reply) => break Some(reply),
+            Err(e) => crate::trace!("process {pid} does not answer on {name}: {e}"),
+        }
+        if Instant::now() >= until {
+            SILENT.lock().expect("silent").insert(pid);
+            return None;
+        }
+        match tree::ring_for_memory(pid) {
+            tree::Peer::Rung => {}
+            // Its pipes came between the two looks, or this process cannot open them.
+            tree::Peer::Serving if !served => {
+                served = true;
+                continue;
+            }
+            tree::Peer::Serving | tree::Peer::Refused => break None,
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    if silent {
+        SILENT.lock().expect("silent").remove(&pid);
+    }
+    answer
 }
 
 /// Asks the process that serves `name`; an error means there is none.

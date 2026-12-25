@@ -3,9 +3,9 @@
 //! the same code that serves `/proc/self`.
 
 use crate::procfs::{self, Entry};
-use crate::{files, peer, threads, tree};
+use crate::{files, peer, threads};
 use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long one that does not answer is waited for.
 const ANSWER: Duration = Duration::from_secs(2);
@@ -88,8 +88,8 @@ fn decode(reply: &[u8]) -> Option<Option<Entry>> {
     })
 }
 
-/// Answers the others from now on; a second time changes nothing.
-pub fn serve() {
+/// Answers the others from now on; a second time changes nothing. False if it cannot.
+pub fn serve() -> bool {
     peer::serve(&pipe(std::process::id()), |request| {
         SERVING.set(true);
         let path = String::from_utf8_lossy(request);
@@ -102,7 +102,7 @@ pub fn serve() {
             )),
             rest => procfs::own_node(rest),
         })
-    });
+    })
 }
 
 /// What `sys::sched::answer` says to `words` in process `pid`: no path has an empty component, so
@@ -114,20 +114,15 @@ pub fn ask_sched(pid: u32, words: &[&str]) -> Option<i64> {
     }
 }
 
-/// The node `rest` of process `pid`; None if it does not answer (paused, or gone).
+/// The node `rest` of process `pid`; None if it does not answer (suspended, or gone).
 pub fn ask(pid: u32, rest: &[&str]) -> Option<Option<Entry>> {
     let request = rest.join("\0");
-    let start = Instant::now();
     threads::run_blocking(|| {
-        loop {
-            if !tree::exist(pid) || start.elapsed() > ANSWER {
-                return None;
-            }
-            if let Ok(reply) = peer::ask(&pipe(pid), request.as_bytes()) {
-                return decode(&reply);
-            }
-            tree::ring_for_memory(pid);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        decode(&peer::ask_process(
+            pid,
+            &pipe(pid),
+            request.as_bytes(),
+            ANSWER,
+        )?)
     })
 }

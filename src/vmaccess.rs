@@ -7,9 +7,9 @@
 //! Another process is asked on a pipe, which it starts to serve when first rung. One stopped by a
 //! signal answers too: only the threads of the program stop.
 
-use crate::{mm, peer, threads, tree};
+use crate::{mm, peer, threads};
 use std::ffi::c_void;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
@@ -72,8 +72,9 @@ fn pipe(pid: u32) -> String {
     format!("memory-{pid}")
 }
 
-/// Another process rang: from now on this one answers for its memory.
-pub fn serve() {
+/// Another process rang: from now on this one answers for its memory. False
+/// if it cannot.
+pub fn serve() -> bool {
     peer::serve(&pipe(std::process::id()), |asked| {
         let Ok(asked) = <[u8; 17]>::try_from(asked) else {
             return Vec::new();
@@ -84,7 +85,7 @@ pub fn serve() {
         mm::reach(number(0), number(8), asked[16] != 0)
             .to_le_bytes()
             .to_vec()
-    });
+    })
 }
 
 /// [`mm::reach`] in process `pid`.
@@ -93,20 +94,10 @@ fn ask(pid: u32, addr: u64, len: usize, write: bool) -> usize {
     request[..8].copy_from_slice(&addr.to_le_bytes());
     request[8..16].copy_from_slice(&(len as u64).to_le_bytes());
     request[16] = u8::from(write);
-    let start = Instant::now();
     threads::run_blocking(|| {
-        loop {
-            if !tree::exist(pid) || start.elapsed() > ANSWER {
-                return 0;
-            }
-            if let Ok(reply) = peer::ask(&pipe(pid), &request)
-                && let Ok(reply) = <[u8; 8]>::try_from(reply)
-            {
-                return (u64::from_le_bytes(reply) as usize).min(len);
-            }
-            tree::ring_for_memory(pid);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        peer::ask_process(pid, &pipe(pid), &request, ANSWER)
+            .and_then(|reply| <[u8; 8]>::try_from(reply).ok())
+            .map_or(0, |reply| (u64::from_le_bytes(reply) as usize).min(len))
     })
 }
 

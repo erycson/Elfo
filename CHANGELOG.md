@@ -157,6 +157,10 @@ All notable changes to this project are written here. The format follows
 - In a container, `/proc/<pid>/maps`, `smaps`, `limits`, `io`, `auxv`, `ns/` and `fdinfo/` of another
   process were missing, after 2 s of waiting, and `process_vm_readv` waited as long: Windows did not
   let a process of a container make the pipe on which it answers.
+- A look at another process (`/proc/<pid>`, `process_vm_readv`) fails at once when that one cannot answer,
+  and one that is suspended is waited for once, not again for each file or thread; a suspended one
+  that had answered before was waited for without end. A program that looks at each thread of the
+  processes it starts stood still for 2 s per thread.
 - With `--memory`, a container that wrote large files to its own root exited with 137, and lost all it
   had written, though its program had ended well: saving the files made copies of them in memory,
   and the OOM killer ended the container for it, also every few seconds while it ran, at `stop` and

@@ -6,8 +6,7 @@
 
 use super::unreaped::{CODE, Entry, entries, find_entry, key, vacant};
 use super::{
-    OPENED, Reaper, Table, find_slot, first_reaper, peers, ring_for_memory, root, self_pid, slot,
-    table,
+    OPENED, Reaper, Table, find_slot, first_reaper, peers, root, self_pid, slot, table, wake,
 };
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -69,7 +68,7 @@ pub fn hand_over(child: u32, virt: u32) {
         return;
     };
     if enter(to, mine, child, virt).is_some() {
-        ring_for_memory(to.root.load(SeqCst));
+        wake(to.root.load(SeqCst));
     }
 }
 
@@ -84,7 +83,7 @@ pub fn tell_end(child: u32, virt: u32, code: u32, times: (u64, u64)) {
             let _ = v.pid.compare_exchange(child, 0, SeqCst, SeqCst);
         }
         end(e, mine, code, times);
-        ring_for_memory(to.root.load(SeqCst));
+        wake(to.root.load(SeqCst));
     }
 }
 
@@ -124,7 +123,7 @@ pub fn bequeath(killed: u32) {
     };
     if mine.root.load(SeqCst) == self_pid() {
         all_to(to, mine, killed);
-        ring_for_memory(to.root.load(SeqCst));
+        wake(to.root.load(SeqCst));
     }
 }
 

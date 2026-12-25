@@ -5,6 +5,8 @@
 mod common;
 
 use common::{describe, fixture, run_loader};
+use std::path::PathBuf;
+use std::process::Command;
 
 #[test]
 fn what_a_multiprocess_program_asks() {
@@ -17,4 +19,51 @@ fn what_a_multiprocess_program_asks() {
             describe(&out)
         );
     }
+}
+
+/// A helper forks the workers of a program with threads, which looks at each one in `/proc` and in
+/// its memory. In a container too: Windows gives its processes fewer names to meet by.
+#[test]
+fn workers_of_a_helper_are_seen_at_once() {
+    let direct = run_loader(&fixture("musl/zygote"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&direct.stdout),
+        "end 0\n",
+        "{}",
+        describe(&direct)
+    );
+
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-zygote-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
+    std::fs::copy(fixture("musl/zygote"), tmp.join("rootfs/bin/zygote")).unwrap();
+    std::fs::write(
+        tmp.join("build.yml"),
+        "services:\n  app:\n    entrypoint: /bin/zygote\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("run.yml"),
+        "services:\n  app:\n    image: app.tar\n",
+    )
+    .unwrap();
+    let elfo = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .current_dir(&tmp)
+            .output()
+            .unwrap()
+    };
+    let built = elfo(&["build", "rootfs", "build.yml", "-o", "app.tar"]);
+    assert!(built.status.success(), "{}", describe(&built));
+    let out = elfo(&["run", "-f", "run.yml"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "end 0\n",
+        "{}",
+        describe(&out)
+    );
+    assert!(out.status.success(), "{}", describe(&out));
+    let _ = std::fs::remove_dir_all(&tmp);
 }

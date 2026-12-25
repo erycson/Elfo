@@ -82,7 +82,8 @@ struct Slot {
     adj: AtomicU32,
     /// There is a message-queue notification (`mq_notify` with a thread) for this process to deliver.
     warning_mq: AtomicU32,
-    /// Another process wants to reach into the memory of this one (see `vmaccess`).
+    /// Another process wants to look into this one, and what came of it: [`RUNG`], [`SERVING`] or
+    /// [`REFUSED`].
     warning_memory: AtomicU32,
     /// Threads of the process besides its first: what `pids.max` counts is threads.
     extra: AtomicU32,
@@ -640,17 +641,45 @@ pub fn receive() {
     if t.slots[MY.load(SeqCst)].warning_mq.swap(0, SeqCst) != 0 {
         crate::sysv::delivery_warnings_mq();
     }
-    if t.slots[MY.load(SeqCst)].warning_memory.swap(0, SeqCst) != 0 {
-        crate::vmaccess::serve();
-        crate::procpeer::serve();
+    let looks = &t.slots[MY.load(SeqCst)].warning_memory;
+    if looks.load(SeqCst) == RUNG {
+        let serving = crate::vmaccess::serve() & crate::procpeer::serve();
+        looks.store(if serving { SERVING } else { REFUSED }, SeqCst);
     }
 }
 
-/// Rings process `pid` to answer for its memory (see `vmaccess`).
-pub fn ring_for_memory(pid: u32) {
-    let Some((t, v)) = find(pid) else { return };
-    v.warning_memory.store(1, SeqCst);
+const RUNG: u32 = 1;
+const SERVING: u32 = 2;
+const REFUSED: u32 = 3;
+
+/// Whether a process answers the others that look into it (see `peer::ask_process`).
+pub enum Peer {
+    Rung,
+    Serving,
+    /// Gone, or Windows gave it no pipe.
+    Refused,
+}
+
+/// Rings process `pid` to answer for itself, unless it already does or cannot.
+pub fn ring_for_memory(pid: u32) -> Peer {
+    let Some((t, v)) = find(pid) else {
+        return Peer::Refused;
+    };
+    match v.warning_memory.compare_exchange(0, RUNG, SeqCst, SeqCst) {
+        Err(SERVING) => return Peer::Serving,
+        Err(REFUSED) => return Peer::Refused,
+        // Rung again: the event may not have been there the first time.
+        _ => {}
+    }
     ring(t, pid);
+    Peer::Rung
+}
+
+/// Wakes process `pid`, to take the orphans given to it.
+pub fn wake(pid: u32) {
+    if let Some((t, _)) = find(pid) {
+        ring(t, pid);
+    }
 }
 
 /// Wakes the thread that brings in the signals of process `pid`, of table `t`.
@@ -1085,6 +1114,7 @@ pub fn reserve() -> Option<usize> {
         unreaped::leave_slot(t, i);
         t.slots[i].pending.store(0, SeqCst);
         t.slots[i].extra.store(0, SeqCst);
+        t.slots[i].warning_memory.store(0, SeqCst);
         t.slots[i].subreaper.store(0, SeqCst);
         t.slots[i].ppid.store(0, SeqCst);
         t.slots[i].used.iter().for_each(|n| n.store(0, SeqCst));

@@ -831,10 +831,10 @@ impl Reaper {
         // Whoever takes them makes room at once, unless it is stopped.
         for _ in 0..1000 {
             if tree::give_to(self.of, f.pid, f.virt, process, done) {
-                tree::ring_for_memory(self.of.by);
+                tree::wake(self.of.by);
                 return;
             }
-            tree::ring_for_memory(self.of.by);
+            tree::wake(self.of.by);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         trace!("no room to give child {} to {}", f.virt, self.of.by);
