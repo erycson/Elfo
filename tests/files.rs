@@ -207,6 +207,11 @@ fn a_mapping_shows_what_others_cut() {
 
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
+    in_mounts(program, expected, &[]);
+}
+
+/// The same with these variables for the loader. Returns what each run wrote to stderr.
+fn in_mounts(program: &str, expected: &str, env: &[(&str, &str)]) -> Vec<String> {
     let root = root_new(&format!("{program}-mounts"));
     let (home, ctx, bind) = (root.join("home"), root.join("ctx"), root.join("bind"));
     for dir in [&home, &ctx, &bind] {
@@ -223,6 +228,7 @@ fn in_every_mount(program: &str, expected: &str) {
         std::process::Command::new(env!("CARGO_BIN_EXE_elfo"))
             .args(args)
             .env("ELFO_HOME", &home)
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::null())
             .output()
             .expect("could not run the loader")
@@ -230,6 +236,7 @@ fn in_every_mount(program: &str, expected: &str) {
     let out = elfo(&["build", "-t", "program:1", ctx.to_str().expect("UTF-8")]);
     assert!(out.status.success(), "{}", describe(&out));
     let bind = format!("{}:/bind", bind.to_str().expect("UTF-8"));
+    let mut said = Vec::new();
     for (dir, mount) in [
         ("/work", None),
         ("/bind", Some(["-v", &bind])),
@@ -247,6 +254,18 @@ fn in_every_mount(program: &str, expected: &str) {
             "{dir}: {}",
             describe(&out)
         );
+        said.push(String::from_utf8_lossy(&out.stderr).into_owned());
     }
     std::fs::remove_dir_all(&root).expect("clean up the test root");
+    said
+}
+
+#[test]
+fn a_file_without_a_name_is_in_no_listing() {
+    let traces = in_mounts("unlisted", "unlisted ok\n", &[("LOADER_TRACE", "calls")]);
+    // The guest lists the folders itself: 10 is that request to the loader outside the sandbox.
+    for trace in traces {
+        assert!(trace.contains(" syscall 217: "), "{trace}");
+        assert!(!trace.contains(" broker request 10: "), "{trace}");
+    }
 }
