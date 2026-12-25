@@ -376,6 +376,11 @@ fn socket_link(real: u32, n: &str) -> Option<String> {
 }
 
 fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
+    other_task(o, o.pid, rest)
+}
+
+/// The node `rest` of thread `tid` of another process.
+fn other_task(o: &Other, tid: u32, rest: &[&str]) -> Option<Entry> {
     // One that does not answer (paused): what is left is what it had published.
     if procpeer::asked(rest)
         && let Some(node) = procpeer::ask(o.real, rest)
@@ -430,7 +435,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
                 [file] if PER_THREAD.contains(file) => {
                     procpeer::ask(o.real, &["task", &t.to_string(), file])
                         .flatten()
-                        .or_else(|| other_node(o, rest))?
+                        .or_else(|| other_task(o, t, rest))?
                 }
                 _ => other_node(o, rest)?,
             };
@@ -465,7 +470,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
         ["status"] => {
             let id = |i: usize| o.seen.ids[i];
             let text = format!(
-                "State:\t{state}\nTgid:\t{p}\nPid:\t{p}\nPPid:\t{ppid}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
+                "State:\t{state}\nTgid:\t{p}\nPid:\t{tid}\nPPid:\t{ppid}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
                 id(0),
                 id(1),
                 id(2),
@@ -483,7 +488,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
         }
         ["stat"] => {
             let mut f: Vec<String> = vec!["0".into(); STAT_FIELDS];
-            f[0] = o.pid.to_string();
+            f[0] = tid.to_string();
             f[2] = state[..1].into();
             f[3] = ppid.to_string();
             f[4] = crate::tree::group(o.real).unwrap_or(0).to_string();
@@ -555,16 +560,37 @@ fn parts(guest: &str) -> Option<Vec<String>> {
         .map(String::from)
         .collect();
     let me = pid_text();
-    if let Some(first) = v.first_mut()
-        && *first == me
-    {
-        *first = "self".into();
+    if let Some(first) = v.first_mut() {
+        if *first == me {
+            *first = "self".into();
+        } else if let Ok(tid) = first.parse() {
+            of_thread_alone(&mut v, tid);
+        }
     }
     let of_thread = v.len() == 4 && PER_THREAD.contains(&v[3].as_str());
     if v.len() >= 3 && v[0] == "self" && v[1] == "task" && is_thread(&v[2]) && !of_thread {
         v[2] = "self".into();
     }
     Some(v)
+}
+
+/// `/proc/<tid>` of a thread that is not the first: not listed, but it opens (`proc_pid_lookup`
+/// takes any task), and shows that thread of its process.
+fn of_thread_alone(v: &mut Vec<String>, tid: u32) {
+    let process = if is_thread(&v[0]) {
+        "self".to_string()
+    } else {
+        match crate::tree::process_of_thread(tid) {
+            Some(real) => crate::tree::virt(real).to_string(),
+            None => return,
+        }
+    };
+    if v.len() == 2 && PER_THREAD.contains(&v[1].as_str()) {
+        let file = v.pop().expect("two parts");
+        *v = vec![process, "task".into(), tid.to_string(), file];
+    } else {
+        v[0] = process;
+    }
 }
 
 /// The thread of this process whose `comm` is at `guest`, which it may write.
@@ -1373,7 +1399,7 @@ fn status(tid: u32) -> Vec<u8> {
         cpus = crate::sys::info::thread_mask(h);
     }
     let text = format!(
-        "Umask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\nTracerPid:\t0\n\
+        "Umask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{}\nTracerPid:\t0\n\
          Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\n{}Threads:\t{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
         files::ops::umask_now(),
         ppid(),

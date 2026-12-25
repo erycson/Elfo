@@ -82,3 +82,8 @@ fn workers_of_a_helper_are_seen_at_once() {
 fn processes_and_threads_have_the_names_they_take() {
     direct_and_in_a_container("procnames");
 }
+
+#[test]
+fn a_task_has_its_own_ids_in_proc() {
+    direct_and_in_a_container("proctask");
+}

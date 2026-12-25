@@ -125,6 +125,7 @@ Futex 等待队列存放在加载器的内存中（`futex.rs`）。跨越 `fork`
 - `/proc/self` 和 `/proc/<pid>`：`auxv`、`cgroup`、`cmdline`、`comm`、`cwd`、`environ`、`exe`、`fd/`、`fdinfo/`、`io`、`limits`、`maps`、`mountinfo`、`ns/`、`oom_score`、`root`、`smaps`、`smaps_rollup`、`stat`、`statm`、`status`、`task/`
 - `/proc/meminfo`、`/proc/cpuinfo`、`/proc/uptime`、`/proc/version`
 - 进程和每个线程的名称（`prctl(PR_SET_NAME)`、`pthread_setname_np`）显示在 `comm`、`Name` 和 `stat` 中，其他进程也能看到。同一进程的线程可以写彼此的 `task/<tid>/comm`；`execve` 使用新程序的名称
+- 在 `task/<tid>` 中，`Pid` 和 `stat` 的第 1 个字段是线程号，`Tgid` 是所属进程。非首线程的 `/proc/<tid>` 可以打开，但 `/proc` 不列出它
 - `/proc/<pid>/root/...` 和 `/proc/<pid>/cwd/...` 通向这些目录下的文件，出现在路径中间时同样如此，对容器内的其他进程也有效
 - 进程的 `mounts`、`limits`、`oom_score` 和 `oom_score_adj`，`/proc/sys`，以及 `/sys/class/net` 和 `/sys/fs/cgroup`
 - `maps`、`smaps`、`fd`、`fdinfo`、`io`、`stat`、`statm`、`status`、`auxv` 和 `ns` 由进程本身回答，被信号停止时也是如此；在暂停的容器中，进程只显示它此前发布的内容。`smaps` 和 `smaps_rollup` 逐页测量，`VmRSS` 是它们的总和，不含加载器的内存。被 Windows 移出工作集的页面仍是常驻的，但不算 `Referenced`；只存在于页面文件中时计入 `Swap`

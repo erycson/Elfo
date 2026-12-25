@@ -404,9 +404,14 @@ pub fn threads_of(real: u32) -> Vec<u32> {
 
 /// The living process of this container that has the thread, or is the process, `tid`.
 pub fn owner(tid: u32) -> Option<u32> {
+    process_of_thread(tid).or_else(|| real(tid).filter(|&p| exist(p)))
+}
+
+/// The living process of this container that has `tid` as a thread besides its first.
+pub fn process_of_thread(tid: u32) -> Option<u32> {
     let entry = table()?.threads[tid as usize % HISTORY].load(SeqCst);
     let holder = (entry as u32 == tid && entry != 0).then_some((entry >> 32) as u32);
-    holder.or_else(|| real(tid)).filter(|&p| exist(p))
+    holder.filter(|&p| exist(p))
 }
 
 /// The `oom_score_adj` process `real` was given, if one was written.

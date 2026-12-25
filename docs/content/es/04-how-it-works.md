@@ -127,6 +127,7 @@ Otros objetos simulados: FIFO, bloqueos `fcntl` y `flock` (en una sección con n
 - `/proc/self` y `/proc/<pid>`: `auxv`, `cgroup`, `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `fdinfo/`, `io`, `limits`, `maps`, `mountinfo`, `ns/`, `oom_score`, `root`, `smaps`, `smaps_rollup`, `stat`, `statm`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/version`
 - El nombre de un proceso y de cada hilo (`prctl(PR_SET_NAME)`, `pthread_setname_np`) está en `comm`, `Name` y `stat`, también para los demás procesos. Los hilos de un proceso escriben el `task/<tid>/comm` unos de otros; `execve` pone el nombre del nuevo programa
+- En `task/<tid>`, `Pid` y el campo 1 de `stat` son el hilo y `Tgid` es su proceso. `/proc/<tid>` de un hilo que no es el primero se abre, aunque `/proc` no lo liste
 - `/proc/<pid>/root/...` y `/proc/<pid>/cwd/...` llevan a los archivos dentro de esas carpetas, también en medio de una ruta y para los demás procesos del contenedor
 - `mounts`, `limits`, `oom_score` y `oom_score_adj` de un proceso, `/proc/sys` y también `/sys/class/net` y `/sys/fs/cgroup`
 - `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` y `ns` se le preguntan al propio proceso, también cuando una señal lo detuvo; en un contenedor en pausa muestra solo lo que ya había publicado. `smaps` y `smaps_rollup` se miden página a página, y `VmRSS` es su suma, sin la memoria del cargador. Una página que Windows quitó del working set es residente pero no `Referenced`, y está en `Swap` cuando solo queda en el archivo de paginación
