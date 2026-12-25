@@ -64,6 +64,9 @@ pub fn define_fs(gid: bool, value: u32) -> i64 {
         fs.store(value, Relaxed);
         if value != before {
             renewed();
+            crate::ptrace::new_ids();
+            crate::sys::proc::forget_parent();
+            crate::procfs::publish();
         }
     }
     i64::from(before)
@@ -504,6 +507,7 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
     let v = |i: usize| (a[i] as u32 != u32::MAX).then_some(a[i] as u32);
     let (ur, ue, us) = (r.load(Relaxed), e.load(Relaxed), s.load(Relaxed));
     let before = [UID.load(Relaxed), EUID.load(Relaxed), SUID.load(Relaxed)];
+    let accessed = [&EUID, &EGID, &FSUID, &FSGID].map(|i| i.load(Relaxed));
     // CAP_SETGID or CAP_SETUID, which root has and `keepcaps` can keep after leaving root.
     let privileged = crate::caps::has(if gid { 6 } else { 7 });
     let holds = |x: u32| privileged || x == ur || x == ue || x == us;
@@ -562,6 +566,10 @@ pub fn define(nr: u64, a: [u64; 3]) -> i64 {
         crate::caps::uids_changed(before, after);
     }
     renewed();
+    if accessed != [&EUID, &EGID, &FSUID, &FSGID].map(|i| i.load(Relaxed)) {
+        crate::ptrace::new_ids();
+        crate::sys::proc::forget_parent();
+    }
     // /proc of the others shows the new ids.
     crate::procfs::publish();
     0

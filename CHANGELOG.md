@@ -31,6 +31,8 @@ All notable changes to this project are written here. The format follows
   never receives an event.
 - `inspect` shows the last 5 health checks, with their output and exit code, in
   `State.Health.Log`.
+- `prctl(PR_SET_PTRACER)` names the process that may reach into the memory of the caller, and
+  `PR_SET_DUMPABLE` keeps the others out; `/proc/<pid>` has the owners and modes of Linux.
 - With `LOADER_TRACE`, each process says at its end how many times it arrived at a page that is mapped
   without execution because it may hold a `syscall` not proven, and at which pages. A fault that
   becomes a signal and a process that was killed are reported, a fault in the loader or in
@@ -115,6 +117,12 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `process_vm_readv` and `process_vm_writev` reached into any process of the same user, though
+  `kernel.yama.ptrace_scope` says 1. As on Linux with it, they reach what descends from the caller and
+  who named it with `PR_SET_PTRACER`, and all of them with `--cap-add SYS_PTRACE`. A process that
+  changed user and did not run another program since, or that turned `PR_SET_DUMPABLE` off, shows its
+  memory, environment and descriptors only to that capability.
+- `ptrace` said `EPERM` to everything; it says `ENOSYS`, as it is not there, to those that may trace.
 - In a container, `/proc/<pid>/maps`, `smaps`, `limits`, `io`, `auxv`, `ns/` and `fdinfo/` of another
   process were missing, after 2 s of waiting, and `process_vm_readv` waited as long: Windows did not
   let a process of a container make the pipe on which it answers.

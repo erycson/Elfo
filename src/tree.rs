@@ -1297,6 +1297,22 @@ pub fn parent(pid: u32) -> Option<u32> {
     Some(ppid_real(pid)).filter(|&p| p != 1)
 }
 
+/// Whether process `pid` is `above` or descends from it (`task_is_descendant` of Yama).
+pub fn descends(pid: u32, above: u32) -> bool {
+    let mut at = pid;
+    // A chain is no longer than the table.
+    for _ in 0..SLOTS {
+        if at == above {
+            return true;
+        }
+        match ppid_real(at) {
+            0 | 1 => return false,
+            p => at = p,
+        }
+    }
+    false
+}
+
 fn ppid_real(pid: u32) -> u32 {
     let Some(v) = slot(pid) else { return 1 };
     loop {

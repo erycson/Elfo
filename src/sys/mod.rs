@@ -14,7 +14,7 @@ mod io;
 mod misc;
 mod narrow;
 pub(crate) mod pointers;
-mod proc;
+pub mod proc;
 
 /// What `uname` reports.
 pub const KERNEL_RELEASE: &str = "6.1.0-elfo";
@@ -666,8 +666,9 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SCHED_GETATTR => info::sched_getattr(a[0], a[1], a[2], a[3]),
         SYS_PKEY_ALLOC => misc::pkey_alloc(a[0], a[1]),
         SYS_NAME_TO_HANDLE_AT => -errno::EOPNOTSUPP,
-        // Like a Docker container without CAP_SYS_PTRACE and CAP_PERFMON: they exist and are denied.
-        SYS_PTRACE | SYS_PERF_EVENT_OPEN => -errno::EPERM,
+        SYS_PTRACE => crate::ptrace::ptrace(a[0], a[1]),
+        // Like a Docker container without CAP_PERFMON: it exists and is denied.
+        SYS_PERF_EVENT_OPEN => -errno::EPERM,
         SYS_FUTEX => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         SYS_FLOCK => fs::flock(a[0], a[1]),
         SYS_FSYNC | SYS_SYNCFS => fs::fsync(a[0], false),

@@ -24,8 +24,6 @@ thread_local! {
 }
 const DEFAULT_SLACK: u64 = 50_000;
 
-static DUMPABLE: AtomicU64 = AtomicU64::new(1);
-
 /// `PR_SET_PDEATHSIG`: the signal (low half) and the process that asked (high half). A forked
 /// child finds its parent's pid there, so it starts without one.
 static PDEATH: AtomicU64 = AtomicU64::new(0);
@@ -37,6 +35,11 @@ fn pdeath_signal() -> u32 {
     } else {
         0
     }
+}
+
+/// The credentials changed: the parent's end no longer sends a signal (`commit_creds`).
+pub fn forget_parent() {
+    PDEATH.fetch_and(!u64::from(u32::MAX), Relaxed);
 }
 
 /// Asks for `signal` when the parent ends (0 cancels): a thread waits for the parent process,
@@ -104,8 +107,7 @@ pub fn prctl(option: u64, arg: u64, arg3: u64) -> i64 {
             0
         }
         PR_SET_VMA => 0,
-        // As Yama, whose `ptrace_scope` is in /proc/sys: nobody is traced here.
-        PR_SET_PTRACER => 0,
+        PR_SET_PTRACER => crate::ptrace::set_tracer(arg),
         // Nanoseconds by which the thread's waits may be joined; Windows decides that.
         PR_SET_TIMERSLACK => {
             let slack = if arg == 0 { DEFAULT_SLACK } else { arg };
@@ -129,12 +131,8 @@ pub fn prctl(option: u64, arg: u64, arg3: u64) -> i64 {
             0
         }
         // There are no core dumps to control; only the flag is kept.
-        PR_GET_DUMPABLE => DUMPABLE.load(Relaxed) as i64,
-        PR_SET_DUMPABLE if arg > 1 => -EINVAL,
-        PR_SET_DUMPABLE => {
-            DUMPABLE.store(arg, Relaxed);
-            0
-        }
+        PR_GET_DUMPABLE => i64::from(crate::ptrace::dumpable()),
+        PR_SET_DUMPABLE => crate::ptrace::set_dumpable(arg),
         _ => -EINVAL,
     }
 }

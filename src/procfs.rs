@@ -9,6 +9,7 @@
 //! times, signals, etc.) come out as zero, like a process without that information.
 
 use crate::files::{DT_DIR, DT_LNK, DT_REG};
+use crate::ptrace::Seen;
 use crate::threads;
 use crate::{files, mm, procns, procpeer, smaps};
 use std::ffi::c_void;
@@ -84,6 +85,9 @@ pub fn set_process(
     argv: Vec<String>,
     envp: Vec<String>,
 ) {
+    let readable = crate::cred::root()
+        || files::ops::stat_guest(&path).map_or(true, |s| crate::cred::allow(&s, crate::cred::R));
+    crate::ptrace::new_program(readable);
     let mut g = lock();
     // execve of /proc/self/exe: the path remains that of the executable.
     let path = match &*g {
@@ -118,6 +122,7 @@ pub fn publish() {
         let ids = crate::cred::ids();
         crate::tree::set_uid(ids[0]);
         let i = ids.map(|v| v.to_string()).join(" ");
+        let guard = crate::ptrace::published();
         let strings = |list: &[String]| {
             let mut v = Vec::new();
             for s in list {
@@ -129,7 +134,7 @@ pub fn publish() {
         let (cmdline, environ) = (strings(&p.argv), strings(&p.envp));
         let length = cmdline.len();
         let mut data = format!(
-            "{}\0{i}\0{}\0{cwd}\0{number}\0{root}\0{length}\0",
+            "{}\0{i} {guard}\0{}\0{cwd}\0{number}\0{root}\0{length}\0",
             comm(p),
             p.path
         )
@@ -146,8 +151,7 @@ struct Other {
     pid: u32,
     real: u32,
     comm: String,
-    /// uid, euid, suid, gid, egid, sgid.
-    ids: Vec<String>,
+    seen: Seen,
     path: String,
     /// Current directory and root, as this container names them outside any `chroot`.
     cwd: String,
@@ -190,7 +194,7 @@ fn other(pid: &str) -> Option<Other> {
     }
     let Some((data, stopped)) = crate::tree::record(real) else {
         let z = crate::tree::zombie(real).filter(|z| z.pid == pid)?;
-        return Some(dead(&z));
+        return dead(&z);
     };
     let mut parts = data.splitn(8, |&b| b == 0);
     let mut text = || Some(String::from_utf8_lossy(parts.next()?).into_owned());
@@ -203,7 +207,7 @@ fn other(pid: &str) -> Option<Other> {
         pid,
         real,
         comm,
-        ids: ids.split(' ').map(String::from).collect(),
+        seen: Seen::of(&ids)?,
         path,
         cwd,
         cwd_number,
@@ -215,15 +219,15 @@ fn other(pid: &str) -> Option<Other> {
     })
 }
 
-fn dead(z: &crate::tree::Zombie) -> Other {
+fn dead(z: &crate::tree::Zombie) -> Option<Other> {
     let mut parts = z.record.split(|&b| b == 0);
     let mut text = || String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
     let (comm, ids) = (text(), text());
-    Other {
+    Some(Other {
         pid: z.pid,
         real: z.real,
         comm,
-        ids: ids.split(' ').map(String::from).collect(),
+        seen: Seen::of(&ids)?,
         path: String::new(),
         cwd: String::new(),
         cwd_number: 0,
@@ -232,7 +236,7 @@ fn dead(z: &crate::tree::Zombie) -> Other {
         environ: Vec::new(),
         stopped: false,
         zombie: true,
-    }
+    })
 }
 
 /// Another process that has not ended: only that has an executable, a directory and a root.
@@ -242,30 +246,48 @@ fn running(pid: &str) -> Option<Other> {
 
 const CAP_DAC_OVERRIDE: usize = 1;
 const CAP_DAC_READ_SEARCH: usize = 2;
-const CAP_SYS_PTRACE: usize = 19;
-
-/// Linux's ptrace access check with the file system ids (PTRACE_MODE_READ_FSCREDS): the
-/// caller's are all three of the target's, or it holds CAP_SYS_PTRACE, which root has no more
-/// than anyone in a container that did not ask for it.
+/// Whether this process may look into `o`. One that ended has nothing more to look into.
 fn may_inspect(o: &Other) -> bool {
-    holds(o, crate::cred::fsuid(), crate::cred::fsgid())
+    o.zombie || crate::ptrace::may_read(&o.seen)
 }
 
-/// Linux's ptrace access check to reach into the memory of process `pid`, as `process_vm_readv`
-/// asks it (PTRACE_MODE_ATTACH_REALCREDS): the same with the real ids.
-pub fn may_attach(pid: u32) -> bool {
-    let [uid, _, _, gid, _, _] = crate::cred::ids();
-    // One just born has nothing published yet, and the ids of its parent.
-    other(&pid.to_string()).is_none_or(|o| holds(&o, uid, gid))
+/// Whether this process may reach into the memory of process `real`.
+pub fn may_attach(real: u32) -> bool {
+    let o = other(&crate::tree::virt(real).to_string());
+    crate::ptrace::may_attach(real, o.as_ref().map(|o| &o.seen))
 }
 
-fn holds(o: &Other, uid: u32, gid: u32) -> bool {
-    let all = |ids: std::ops::Range<usize>, own: u32| {
-        o.ids
-            .get(ids)
-            .is_some_and(|v| v.iter().all(|i| i.parse() == Ok(own)))
+/// The permissions and the owner Linux gives to what is below /proc/<pid> (`tgid_base_stuff`,
+/// `task_dump_owner`): the effective user, or root for a process that may not be dumped, except
+/// for the folders all may read. None for the rest of /proc.
+pub fn permission(guest: &str) -> Option<(u32, u32, u32)> {
+    let p = of_process(guest);
+    let p: Vec<&str> = p.iter().map(String::as_str).collect();
+    let (pid, rest) = p.split_first()?;
+    let own = *pid == "self";
+    if !own && pid.parse::<u32>().is_err() {
+        return None;
+    }
+    const OPEN: u32 = 0o555;
+    let (folder, mode) = match rest {
+        [] | ["task" | "fdinfo"] | ["net", ..] => (true, OPEN),
+        ["fd"] => (true, 0o500),
+        ["ns"] => (true, 0o511),
+        ["auxv" | "environ" | "io"] => (false, 0o400),
+        ["comm" | "oom_adj" | "oom_score_adj"] => (false, 0o644),
+        _ => (false, 0o444),
     };
-    crate::caps::has(CAP_SYS_PTRACE) || all(0..3, uid) && all(3..6, gid)
+    let (ids, dumpable) = if own {
+        (crate::cred::ids(), crate::ptrace::dumpable())
+    } else {
+        let o = other(pid)?;
+        (o.seen.ids, o.seen.dumpable || o.zombie)
+    };
+    Some(if dumpable || folder && mode == OPEN {
+        (mode, ids[1], ids[4])
+    } else {
+        (mode, 0, 0)
+    })
 }
 
 /// The path below /proc, with that of a thread taken as that of its process.
@@ -301,14 +323,26 @@ pub fn open_denied(guest: &str) -> bool {
             pid,
             "auxv" | "environ" | "io" | "maps" | "smaps" | "smaps_rollup",
         ]
-        | [pid, "fdinfo", _] => other(pid).is_some_and(|o| !may_inspect(&o)),
-        [pid, "fd" | "fdinfo" | "ns"] => other(pid).is_some_and(|o| {
-            let owner = o.ids.get(1).and_then(|i| i.parse().ok());
-            owner != Some(crate::cred::fsuid())
-                && !crate::caps::has(CAP_DAC_OVERRIDE)
+        | [pid, "fdinfo", _]
+            if other(pid).is_some_and(|o| !may_inspect(&o)) =>
+        {
+            true
+        }
+        // A process reads its own descriptors whoever owns the folder (`proc_fd_permission`).
+        ["self", "fd"] => false,
+        _ => {
+            !crate::caps::has(CAP_DAC_OVERRIDE)
                 && !crate::caps::has(CAP_DAC_READ_SEARCH)
-        }),
-        _ => false,
+                && permission(guest).is_some_and(|(mode, uid, gid)| {
+                    let s = files::Stat {
+                        mode,
+                        uid,
+                        gid,
+                        ..files::Stat::default()
+                    };
+                    !crate::cred::allow(&s, crate::cred::R)
+                })
+        }
     }
 }
 
@@ -320,15 +354,10 @@ pub fn process_of(guest: &str) -> Option<u32> {
     }
 }
 
-/// Whether this process may write to a file of /proc that its owner may: that of its own user.
+/// Whether this process may write to a file of /proc that its owner may.
 pub fn may_change(guest: &str) -> bool {
-    let first = parts(guest).and_then(|p| p.into_iter().next());
-    first.is_some_and(|pid| {
-        pid == "self"
-            || other(&pid).is_some_and(|o| {
-                let owner = o.ids.get(1).and_then(|i| i.parse().ok());
-                owner == Some(crate::cred::fsuid()) || crate::caps::has(CAP_DAC_OVERRIDE)
-            })
+    permission(guest).is_some_and(|(_, uid, _)| {
+        uid == crate::cred::fsuid() || crate::caps::has(CAP_DAC_OVERRIDE)
     })
 }
 
@@ -421,7 +450,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
         ["net", rest @ ..] => return net(rest),
         [name @ ("oom_adj" | "oom_score" | "oom_score_adj")] => oom_text(o.real, name, rss),
         ["status"] => {
-            let id = |i: usize| o.ids.get(i).map_or("0", String::as_str);
+            let id = |i: usize| o.seen.ids[i];
             format!(
                 "Name:\t{}\nState:\t{state}\nTgid:\t{p}\nPid:\t{p}\nPPid:\t{ppid}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
                 o.comm,

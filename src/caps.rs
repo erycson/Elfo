@@ -126,6 +126,14 @@ pub fn has(cap: usize) -> bool {
     EFFECTIVE.load(Relaxed) >> cap & 1 == 1
 }
 
+pub fn effective() -> u64 {
+    EFFECTIVE.load(Relaxed)
+}
+
+pub fn permitted() -> u64 {
+    PERMITTED.load(Relaxed)
+}
+
 const EPERM: i64 = 1;
 const EINVAL: i64 = 22;
 const EFAULT: i64 = 14;
@@ -191,6 +199,7 @@ pub fn capset(header: u64, data: u64) -> i64 {
     INHERIT.store(inh, Relaxed);
     AMBIENT.fetch_and(prm & inh, Relaxed);
     crate::cred::renewed();
+    crate::procfs::publish();
     0
 }
 

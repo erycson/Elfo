@@ -546,7 +546,12 @@ pub fn stat_at(dirfd: u64, path: &str, follow: bool) -> Result<Stat, i64> {
     with_path(dirfd, path, follow, |g| {
         if !follow && let Some(target) = is_proc(g).then(|| procfs::link(g)).flatten() {
             let ino = super::ident(std::path::Path::new(g));
-            return Ok(Stat::simple(S_IFLNK | 0o777, target.len() as u64, ino));
+            let (_, uid, gid) = procfs::permission(g).unwrap_or_default();
+            return Ok(Stat {
+                uid,
+                gid,
+                ..Stat::simple(S_IFLNK | 0o777, target.len() as u64, ino)
+            });
         }
         let s = stat_guest(g)?;
         // A link only seen now must be followed on the second attempt.

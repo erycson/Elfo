@@ -34,3 +34,4 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 - [CDI hooks](08-containers.md#cdi-hooks): a Linux hook runs inside the container instead of on the host, a Windows one works on a copy of the rootfs, and `poststop` sees a copy too.
 - CUDA programs built on `libcudart`, PyTorch included, need a glibc image and a host with WSL.
 - Vulkan and OpenGL do not reach the card in a program executed after `fork` when the parent had already used it (OpenGL runs on the CPU): the Windows driver does not survive the copy. The same holds for CUDA in images without glibc or on hosts without WSL.
+- `ptrace` is not there, so `strace` and `gdb` do not work inside a container: it answers `ENOSYS`, and `EPERM` where Linux would not let the caller trace. Docker allows it by default to a process that traces its own children. `process_vm_readv` and `/proc/<pid>` work, with the same permissions as on Linux.

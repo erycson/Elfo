@@ -432,10 +432,10 @@ pub fn process_vm(a: [u64; 6], write: bool) -> i64 {
         return -ESRCH;
     };
     if real != std::process::id() {
-        if !tree::pids().contains(&real) {
+        if !tree::exist(real) {
             return -ESRCH;
         }
-        if !procfs::may_attach(pid as u32) {
+        if !procfs::may_attach(real) {
             return -EPERM;
         }
     }

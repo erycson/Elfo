@@ -67,6 +67,7 @@ mod procpeer;
 mod procs;
 mod progress;
 mod project;
+mod ptrace;
 mod ram;
 mod registry;
 mod regs;

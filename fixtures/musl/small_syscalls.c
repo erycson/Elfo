@@ -149,7 +149,8 @@ int main(void) {
     check("robust_list", syscall(SYS_get_robust_list, 0, &head, &size) == 0 && size == 24);
     check("fadvise", syscall(SYS_fadvise64, open("/dev/null", O_RDONLY), 0L, 0L, 2) == 0 &&
                          syscall(SYS_fadvise64, 999, 0L, 0L, 2) == -1 && errno == EBADF);
-    check("dumpable", prctl(PR_GET_DUMPABLE) == 1 && prctl(PR_SET_DUMPABLE, 1) == 0);
+    // setfsuid turned it off, as every change of the ids files are accessed with.
+    check("dumpable", prctl(PR_GET_DUMPABLE) == 0 && prctl(PR_SET_DUMPABLE, 1) == 0 && prctl(PR_GET_DUMPABLE) == 1);
     // Native AIO: write then read back through a context, woken by an eventfd.
     aio_context_t ctx = 0;
     int mf = memfd_create("aio", 0), aio_fd = eventfd(0, 0);

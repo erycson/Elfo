@@ -3570,19 +3570,25 @@ fn disk_gate(f: &mut File, append: bool, off: Option<u64>, len: usize) -> Result
 /// Metadata of a /proc node. A link follows the target; a descriptor uses the descriptor itself.
 fn stat_proc(guest: &str) -> Result<Stat, i64> {
     let ino = ident(Path::new(guest));
-    let proc = |mode, size| Stat {
-        dev: meta::DEV_PROC,
-        ..Stat::simple(mode, size, ino)
+    let proc = |mode, size| {
+        let (perm, uid, gid) = procfs::permission(guest).unwrap_or((mode & 0o7777, 0, 0));
+        Stat {
+            dev: meta::DEV_PROC,
+            uid,
+            gid,
+            ..Stat::simple(mode & S_IFMT | perm, size, ino)
+        }
     };
     match procfs::lookup(guest) {
         Some(procfs::Entry::File(d)) => {
             // The executable can be executed again through /proc/self/exe.
-            let perm = if guest.ends_with("/exe") {
-                0o755
-            } else {
-                0o444
-            };
-            Ok(proc(S_IFREG | perm, d.len() as u64))
+            if guest.ends_with("/exe") {
+                return Ok(Stat {
+                    dev: meta::DEV_PROC,
+                    ..Stat::simple(S_IFREG | 0o755, d.len() as u64, ino)
+                });
+            }
+            Ok(proc(S_IFREG | 0o444, d.len() as u64))
         }
         // A link for each folder inside: `self/task` has 2 and one more per thread, by which
         // programs know whether they are alone.
@@ -3747,11 +3753,14 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             let size = node.size();
             Where::Ready(node.meta.stat(size))
         }
-        Fd::Mem { data, name, .. } => Where::Ready(Stat::simple(
-            S_IFREG | 0o444,
-            data.len() as u64,
-            ident(Path::new(name)),
-        )),
+        Fd::Mem { data, name, .. } => {
+            let (mode, uid, gid) = procfs::permission(name).unwrap_or((0o444, 0, 0));
+            Where::Ready(Stat {
+                uid,
+                gid,
+                ..Stat::simple(S_IFREG | mode, data.len() as u64, ident(Path::new(name)))
+            })
+        }
         // Removed: no name leads to it, and it has no link left.
         Fd::Dir { anchor, .. } if anchor.gone() => Where::Ready(match anchor.node() {
             Some(n) => Stat {
