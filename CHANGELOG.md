@@ -73,6 +73,8 @@ All notable changes to this project are written here. The format follows
   freed a piece of the same mapping at that moment.
 - A container with `--memory` that starts no longer fails at times with `/etc/hosts: errno 12`: Windows
   ends a process with no thread when whoever looked at it lets it go first.
+- `--blkio-weight`: what a container read while it was alone was held against it when another one
+  started, which then had the disk for itself.
 
 ## [0.2.3] - 2026-12-25
 

@@ -1241,7 +1241,9 @@ fn block_io_weights_are_proportions() {
     .expect("write");
     std::fs::write(
         volume.join("run.sh"),
-        "B=/bin/busybox\n$B dd if=/dev/zero of=/v/f$1 bs=1M count=32 2>/dev/null\n\
+        // Both measure the same seconds, most of them in reads and not in new processes.
+        "B=/bin/busybox\n$B truncate -s 256M /v/f$1\n\
+         echo >/v/ready$1; until [ -e /v/readylight -a -e /v/readyheavy ]; do $B sleep 0.05; done\n\
          end=$(($($B date +%s)+6)); n=0\n\
          while [ $($B date +%s) -lt $end ]; do $B dd if=/v/f$1 of=/dev/null bs=64k 2>/dev/null; n=$((n+1)); done\n\
          echo $n\n",
@@ -1270,7 +1272,7 @@ fn block_io_weights_are_proportions() {
         });
         (light.join().expect("light"), heavy.join().expect("heavy"))
     });
-    // Eight to one while both run; they do not start at the same instant.
+    // Eight to one while both read, and what one does between two passes of the other is free.
     assert!(heavy > light * 2, "light {light}, heavy {heavy}");
     let _ = std::fs::remove_dir_all(&root);
 }
