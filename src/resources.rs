@@ -1837,15 +1837,21 @@ fn hosts_file_of(id: u32, ctl: Option<&str>) -> PathBuf {
 }
 
 /// Writes, for each running container on user networks, the file its control thread reads to keep
-/// `/etc/hosts` current. Called when containers start, stop, connect or disconnect.
+/// `/etc/hosts` current. Called when containers start, stop, connect or disconnect. One process at
+/// a time: with the list taken before another container ended, the news of that end would be
+/// written over, and nobody would tell it again.
 pub fn publish_hosts() {
+    crate::endpoints::locked(publish_running);
+}
+
+fn publish_running() {
     let running = status::list();
     crate::pidns::publish(&running);
     let names: Vec<String> = running
         .iter()
         .filter_map(|(_, f)| f.get("name").cloned())
         .collect();
-    crate::endpoints::locked(|| crate::endpoints::allocate(&names));
+    crate::endpoints::allocate(&names);
     for (pid, f) in running {
         let Some(name) = f.get("name") else {
             continue;
@@ -1862,7 +1868,7 @@ pub fn publish_hosts() {
         };
         let p = hosts_file_of(pid, Some(ctl));
         if fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
-            let _ = fs::write(&p, text);
+            status::replace(&p, &text);
         }
     }
 }

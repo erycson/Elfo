@@ -78,6 +78,8 @@ All notable changes to this project are written here. The format follows
   pid 1 got `ECHILD` instead of it.
 - `SIGCHLD` comes before `wait` can take the child, as on Linux: it could come after it, for a child that
   the program had already done with.
+- A container that joined the PID namespace of another always ends with it: when other containers started or
+  ended at that moment, it could stay.
 
 ## [0.2.3] - 2026-12-25
 

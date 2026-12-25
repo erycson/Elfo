@@ -99,7 +99,7 @@ pub fn publish(running: &[(u32, status::Fields)]) {
         let text = text.join("\n");
         let old = std::fs::read_to_string(&path).ok();
         if old.as_deref() != Some(text.as_str()) && (old.is_some() || !text.is_empty()) {
-            let _ = std::fs::write(path, text);
+            status::replace(&path, &text);
         }
     }
 }

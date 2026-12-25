@@ -149,37 +149,41 @@ const REMEMBERED: usize = 32;
 
 /// Replaces the file in one step: who reads it sees the old fields or the new ones, never half.
 pub fn write_fields(path: &Path, f: &Fields) {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let text: String = f.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    let Some(stamp) = replace(path, &text) else {
+        return;
+    };
+    // Without the lock the old entry stays, and its stamp no longer matches.
+    let Ok(mut written) = WRITTEN.try_lock() else {
+        return;
+    };
+    if written.len() >= REMEMBERED {
+        written.clear();
+    }
+    match stamp {
+        Some(s) => written.insert(path.to_path_buf(), (s, f.clone())),
+        None => written.remove(path),
+    };
+}
+
+/// Replaces the text of the file in one step, and says what the new one is known by. None if it
+/// could not.
+pub fn replace(path: &Path, text: &str) -> Option<Option<Stamp>> {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     // A name of its own: two writers must not share the temporary file.
     let tmp = path.with_extension(format!(
         "{}-{}.tmp",
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    if std::fs::write(&tmp, text).is_err() {
-        return;
-    }
+    std::fs::write(&tmp, text).ok()?;
     // Taken while the file is still only ours.
     let stamp = stamp(&tmp);
     // Readers do not take the lock, and Windows refuses to replace a file while one of them (or
     // the antivirus) holds it: wait for it to let go, or the update would be lost.
     for _ in 0..200 {
         match std::fs::rename(&tmp, path) {
-            Ok(()) => {
-                // Without the lock the old entry stays, and its stamp no longer matches.
-                let Ok(mut written) = WRITTEN.try_lock() else {
-                    return;
-                };
-                if written.len() >= REMEMBERED {
-                    written.clear();
-                }
-                match stamp {
-                    Some(s) => written.insert(path.to_path_buf(), (s, f.clone())),
-                    None => written.remove(path),
-                };
-                return;
-            }
+            Ok(()) => return Some(stamp),
             // The folder went away with the container.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(_) => {}
@@ -187,6 +191,7 @@ pub fn write_fields(path: &Path, f: &Fields) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let _ = std::fs::remove_file(&tmp);
+    None
 }
 
 pub fn read_fields(path: &Path) -> Fields {
@@ -273,7 +278,7 @@ pub fn same_container(entry: &Fields, record: &Fields) -> bool {
 
 /// What the manifest says about stopping and naming, kept for `stop`, `ps` and `inspect`.
 pub fn record(id: u32, m: &crate::compose::Manifest) {
-    let _lock = Lock::take();
+    let lock = Lock::take();
     let mut f = read_fields(&file(id));
     if let Some(s) = m.stop_signal {
         f.insert("stop_signal".into(), s.to_string());
@@ -312,6 +317,7 @@ pub fn record(id: u32, m: &crate::compose::Manifest) {
         f.insert(format!("label.{k}"), v.clone());
     }
     write_fields(&file(id), &f);
+    drop(lock);
     if started {
         crate::resources::publish_hosts();
     }
