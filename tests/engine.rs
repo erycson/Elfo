@@ -663,7 +663,10 @@ fn the_memory_files_of_the_cgroup_tell_what_was_used() {
             .collect();
         let number = |f: &str| files[f].parse::<u64>().expect(f);
         let (peak, now) = (number("memory.peak"), number("memory.current"));
-        assert!(peak > 100 << 20 && peak <= 256 << 20, "{t}");
+        // The peak is of what is resident. Under a limit a process first gets a part of it, and on
+        // a busy machine it may end before it was given more: some of its pages were out.
+        let least = if limit.is_empty() { 100 } else { 75 };
+        assert!(peak > least << 20 && peak <= 256 << 20, "{t}");
         assert!(now > 0 && now < 50 << 20, "{t}");
         assert_eq!(files["memory.max"], max, "{t}");
         for (file, content) in [
@@ -781,7 +784,9 @@ fn restart_keeps_a_container_that_is_removed_at_its_end() {
             "bb",
             "sh",
             "-c",
-            "busybox echo run >>/runs; while [ ! -e /end ]; do busybox sleep 0.1; done",
+            // It outlives the `exec` that makes /end, which would end with it.
+            "busybox echo run >>/runs; while [ ! -e /end ]; do busybox sleep 0.1; done; \
+             busybox sleep 2",
         ],
     );
     assert!(o.status.success(), "{}", describe(&o));
