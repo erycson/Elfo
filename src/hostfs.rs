@@ -60,6 +60,7 @@ const OP_FOLDER_NEW: u8 = 30;
 const OP_FOLDER_IN_USE: u8 = 31;
 const OP_FOLDER_IN_USE_NEW: u8 = 32;
 const OP_EXCHANGE: u8 = 33;
+const OP_NAME: u8 = 34;
 const OP_SYMBOLIC: u8 = 9;
 const OP_LE_DIR: u8 = 10;
 const OP_CANONICAL: u8 = 11;
@@ -86,6 +87,7 @@ const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
 /// The only reparse point the broker writes: a WSL link, which Windows never follows.
 const TAG_LX_SYMLINK: u32 = 0xA000_001D;
 const ERROR_NOT_REPARSE: i32 = 4390;
+const ERROR_LONG_NAME: i32 = 206;
 const CONTROL_MAX: usize = 64 << 10;
 
 // ───────────────────────────── guest side ─────────────────────────────
@@ -666,7 +668,7 @@ impl Known {
 /// that is still open in `$Extend\$Deleted`.
 pub fn current_name(file: &File) -> Option<PathBuf> {
     let name = final_name(file)?;
-    if name.contains("\\$Extend\\$Deleted\\") {
+    if removed(&name) {
         return other_name(file);
     }
     Some(PathBuf::from(name))
@@ -738,8 +740,37 @@ pub fn open_by_id(near: &File, id: i64) -> Option<File> {
     (h != INVALID_HANDLE_VALUE).then(|| unsafe { File::from_raw_handle(h.cast()) })
 }
 
-/// `GetFinalPathNameByHandleW`, as text.
+/// `GetFinalPathNameByHandleW`, as text. Some versions of Windows do not let an AppContainer ask
+/// for the drive letter: the broker does it from then on.
 fn final_name(file: &File) -> Option<String> {
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    if !remote() || !REFUSED.load(Ordering::Relaxed) {
+        match own_final_name(file) {
+            Err(e) if remote() && e.raw_os_error() == Some(ERROR_ACCESS) => {
+                crate::trace!("names of open files come from the broker: {e}");
+                REFUSED.store(true, Ordering::Relaxed);
+            }
+            r => {
+                return r
+                    .inspect_err(|e| crate::trace!("no name for a handle: {e}"))
+                    .ok();
+            }
+        }
+    }
+    let mut m = Msg::new(OP_NAME);
+    m.u64(file.as_raw_handle() as usize as u64);
+    let name = call(&m)
+        .inspect_err(|e| crate::trace!("no name for a handle, from the broker: {e}"))
+        .ok()?;
+    String::from_utf8(name).ok()
+}
+
+fn own_final_name(file: &File) -> io::Result<String> {
+    name_of(file, 0).map(|name| String::from_utf16_lossy(&name))
+}
+
+/// `GetFinalPathNameByHandleW`, the volume named as `how` says.
+fn name_of(file: &File, how: u32) -> io::Result<Vec<u16>> {
     let mut buf = [0u16; 1024];
     // SAFETY: valid handle and buffer of the stated size.
     let n = unsafe {
@@ -747,14 +778,14 @@ fn final_name(file: &File) -> Option<String> {
             file.as_raw_handle() as HANDLE,
             buf.as_mut_ptr(),
             buf.len() as u32,
-            0,
+            how,
         )
     } as usize;
-    if n == 0 || n >= buf.len() {
-        crate::trace!("no name for a handle: {}", io::Error::last_os_error());
-        return None;
+    match n {
+        0 => Err(io::Error::last_os_error()),
+        n if n >= buf.len() => Err(io::Error::from_raw_os_error(ERROR_LONG_NAME)),
+        n => Ok(buf[..n].to_vec()),
     }
-    Some(String::from_utf16_lossy(&buf[..n]))
 }
 
 /// Names of folders once resolved, `(folder, way of naming, name)`.
@@ -773,20 +804,10 @@ fn root_name(root: &Path, how: u32) -> Option<Arc<[u16]>> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(root)
         .ok()?;
-    let mut buf = [0u16; 1024];
-    // SAFETY: valid handle and buffer of the given length.
-    let n = unsafe {
-        GetFinalPathNameByHandleW(
-            dir.as_raw_handle() as HANDLE,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            how,
-        )
-    } as usize;
-    if n == 0 || n >= buf.len() {
-        return None;
-    }
-    let name: Arc<[u16]> = buf[..n].into();
+    let name: Arc<[u16]> = match how {
+        0 => final_name(&dir)?.encode_utf16().collect(),
+        _ => name_of(&dir, how).ok()?.into(),
+    };
     known.push((root.to_path_buf(), how, name.clone()));
     Some(name)
 }
@@ -1933,6 +1954,10 @@ impl Broker {
                 }
                 return Ok(crate::files::socket::table::packed());
             }
+            OP_NAME => {
+                let file = file_of(target, l.u64())?;
+                return Ok(own_final_name(&file)?.into_bytes());
+            }
             OP_CONTROL => {
                 let (handle, code, room) = (l.u64(), l.u32(), l.u32() as usize);
                 let input = q.get(17..).unwrap_or_default();
@@ -1944,25 +1969,7 @@ impl Broker {
                 if !allowed || input.len() > CONTROL_MAX {
                     return Err(denied());
                 }
-                let mut own: HANDLE = std::ptr::null_mut();
-                // SAFETY: the source is a handle of the verified guest; the access is the one
-                // it already has.
-                let ok = unsafe {
-                    DuplicateHandle(
-                        target,
-                        handle as usize as HANDLE,
-                        GetCurrentProcess(),
-                        &mut own,
-                        0,
-                        0,
-                        DUPLICATE_SAME_ACCESS,
-                    )
-                };
-                if ok == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: a new handle of this process, owned from here on.
-                let file = unsafe { File::from_raw_handle(own.cast()) };
+                let file = file_of(target, handle)?;
                 let end = self.end_of(&file).ok_or_else(denied)?;
                 let end = match end.get(2..).and_then(|r| r.find(':')) {
                     Some(i) => &end[..i + 2],
@@ -2038,6 +2045,28 @@ pub fn pipe() -> io::Result<(File, File)> {
     }
     // SAFETY: newly created handles, only ours.
     Ok(unsafe { (File::from_raw_handle(r as _), File::from_raw_handle(w as _)) })
+}
+
+/// A copy, in the broker, of a file the guest has open, with the access it has there.
+fn file_of(guest: HANDLE, handle: u64) -> io::Result<File> {
+    let mut own: HANDLE = std::ptr::null_mut();
+    // SAFETY: the source is a handle of the verified guest.
+    let ok = unsafe {
+        DuplicateHandle(
+            guest,
+            handle as usize as HANDLE,
+            GetCurrentProcess(),
+            &mut own,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new handle of this process, owned from here on.
+    Ok(unsafe { File::from_raw_handle(own.cast()) })
 }
 
 /// Copies a handle from the broker to the guest, inheritable (the next fork carries it).
