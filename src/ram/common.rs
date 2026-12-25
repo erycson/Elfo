@@ -89,6 +89,8 @@ pub struct Bus {
     pub moves: AtomicU64,
     /// Renames of directories on disk only.
     pub folders: AtomicU64,
+    /// Calls of the guests that may have changed what a directory lists (see `files::follow`).
+    pub changes: AtomicU64,
     /// Times a file in memory lost bytes that somebody may have mapped (see `mm::follow`).
     pub cuts: AtomicU64,
     /// Who has each [`turn`] (see [`me`]; 0 is free).

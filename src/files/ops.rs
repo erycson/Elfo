@@ -222,7 +222,7 @@ thread_local! {
 /// Runs a call on relative paths, and once more if the directory one started at was renamed before
 /// the call got to it: Linux goes from the directory, whatever its name. Also if names on disk
 /// were changing places, which there takes more than one step.
-fn again_if_moved<T>(mut f: impl FnMut() -> Result<T, i64>) -> Result<T, i64> {
+pub(super) fn again_if_moved<T>(mut f: impl FnMut() -> Result<T, i64>) -> Result<T, i64> {
     let mut tries = 0;
     // A call inside another may come with turns taken.
     let first = BASES.with_borrow(|b| b.0 == 0);

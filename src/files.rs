@@ -8,7 +8,7 @@ pub(crate) mod disk;
 mod dns;
 pub mod etc;
 pub mod fifo;
-mod follow;
+pub mod follow;
 mod hostwatch;
 pub mod inotify;
 pub mod locks;
@@ -148,6 +148,8 @@ pub enum Fd {
     Dir {
         mark: locks::Mark,
         entries: Vec<Listed>,
+        /// [`follow::changes`] when they were read. None: to be read again.
+        read: Option<u64>,
         pos: usize,
         name: String,
         /// The directory itself, which `name` follows through renames.
@@ -711,6 +713,18 @@ fn ram_list(t: &Table, key: &str) -> Vec<Listed> {
         entries.push(Listed { name, kind, ino });
     }
     entries
+}
+
+/// A descriptor of the directory `name`, listed when [`follow::changes`] was `read`.
+fn folder(name: String, entries: Vec<Listed>, read: u64, anchor: follow::Anchor) -> Fd {
+    Fd::Dir {
+        mark: locks::Mark::name(&name),
+        entries,
+        read: Some(read),
+        pos: 0,
+        name,
+        anchor,
+    }
 }
 
 fn points() -> Vec<(String, u8)> {
@@ -1428,60 +1442,21 @@ pub fn tty_stat() -> Stat {
     s
 }
 
-fn open_device(guest: &str, flags: u64) -> Option<i64> {
-    let input = if guest == "/dev/pts" {
-        if flags & O_ACCMODE != 0 {
-            return Some(-EISDIR);
-        }
-        let mut entries = points();
+/// What the folder `guest` of /dev has. `None`: it is none.
+fn device_folder(guest: &str) -> Option<Vec<Listed>> {
+    let mut entries = points();
+    if guest == "/dev/pts" {
         entries.push(("ptmx".to_string(), DT_CHR));
         let console = crate::tty::on().then_some(0);
         for n in console.into_iter().chain(pty::numbers()) {
             entries.push((n.to_string(), DT_CHR));
         }
-        Fd::Dir {
-            mark: locks::Mark::name(guest),
-            entries: listed(entries),
-            pos: 0,
-            name: guest.to_string(),
-            anchor: follow::Anchor::default(),
-        }
     } else if guest == "/dev/input" && crate::input::enabled() {
-        if flags & O_ACCMODE != 0 {
-            return Some(-EISDIR);
-        }
-        let mut entries = points();
         entries.extend(crate::input::nodes().iter().map(|n| (n.name(), DT_CHR)));
-        Fd::Dir {
-            mark: locks::Mark::name(guest),
-            entries: listed(entries),
-            pos: 0,
-            name: guest.to_string(),
-            anchor: follow::Anchor::default(),
-        }
     } else if guest == "/dev/snd" && crate::audio::alsa::enabled() {
-        if flags & O_ACCMODE != 0 {
-            return Some(-EISDIR);
-        }
-        let mut entries = points();
         let nodes = crate::audio::alsa::nodes();
         entries.extend(nodes.map(|n| (n.name().to_string(), DT_CHR)));
-        Fd::Dir {
-            mark: locks::Mark::name(guest),
-            entries: listed(entries),
-            pos: 0,
-            name: guest.to_string(),
-            anchor: follow::Anchor::default(),
-        }
-    } else if let Some(n) = crate::audio::alsa::node(guest) {
-        return Some(crate::audio::alsa::open(n, flags));
-    } else if let Some(n) = crate::input::device(guest) {
-        return Some(crate::input::open(n, flags));
     } else if guest == "/dev" {
-        if flags & O_ACCMODE != 0 {
-            return Some(-EISDIR);
-        }
-        let mut entries = points();
         let mut names: BTreeMap<String, u8> =
             devices().map(|d| (d.0.to_string(), DT_CHR)).collect();
         names.insert("tty".to_string(), DT_CHR);
@@ -1502,13 +1477,28 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             }
         });
         entries.extend(names);
-        Fd::Dir {
-            mark: locks::Mark::name(guest),
-            entries: listed(entries),
-            pos: 0,
-            name: guest.to_string(),
-            anchor: follow::Anchor::default(),
+    } else {
+        return None;
+    }
+    Some(listed(entries))
+}
+
+fn open_device(guest: &str, flags: u64) -> Option<i64> {
+    let changes = follow::changes();
+    let input = if let Some(entries) = device_folder(guest) {
+        if flags & O_ACCMODE != 0 {
+            return Some(-EISDIR);
         }
+        folder(
+            guest.to_string(),
+            entries,
+            changes,
+            follow::Anchor::default(),
+        )
+    } else if let Some(n) = crate::audio::alsa::node(guest) {
+        return Some(crate::audio::alsa::open(n, flags));
+    } else if let Some(n) = crate::input::device(guest) {
+        return Some(crate::input::open(n, flags));
     } else {
         let name = guest.strip_prefix("/dev/")?;
         match name {
@@ -1783,17 +1773,9 @@ fn open_folder(t: &mut Table, guest: &str, flags: u64, path: &Path, open: Option
         Ok(anchor) => anchor,
         Err(e) => return e,
     };
+    let changes = follow::changes();
     match list_dir(t, guest, path, open) {
-        Ok(entries) => install(
-            &mut t.fds,
-            Fd::Dir {
-                mark: locks::Mark::name(&name),
-                entries,
-                pos: 0,
-                name,
-                anchor,
-            },
-        ),
+        Ok(entries) => install(&mut t.fds, folder(name, entries, changes, anchor)),
         Err(e) => io_errno(&e),
     }
 }
@@ -2123,17 +2105,12 @@ fn open_ram(
                     if writing || flags & O_CREAT != 0 {
                         return -EISDIR;
                     }
+                    let changes = follow::changes();
                     let entries = ram_list(t, key);
                     let anchor = follow::Anchor::of(t, key);
                     return install(
                         &mut t.fds,
-                        Fd::Dir {
-                            mark: locks::Mark::name(key),
-                            entries,
-                            pos: 0,
-                            name: key.to_string(),
-                            anchor,
-                        },
+                        folder(key.to_string(), entries, changes, anchor),
                     );
                 }
                 RamEntry::File(n) => n,
@@ -2259,6 +2236,63 @@ fn announce_sockets(fds: &[Option<Fd>]) {
     socket::table::set_descriptors(std::process::id(), &mine);
 }
 
+/// Lists the directory at `fd` once more, if a listing that starts now is to say other than what it
+/// was opened with: Linux reads a directory as it is asked for, not when it opens.
+fn read_again(fd: u64) -> Result<(), i64> {
+    let to_read = |changes| {
+        with(|t| follow::settle_fd(t, fd));
+        let name = with_fd(fd, |entry| match entry {
+            Fd::Dir { anchor, .. } if anchor.gone() => None,
+            Fd::Dir {
+                read, pos, name, ..
+            } => {
+                let old = |seen| *pos == 0 && !is_proc(name) && seen != changes;
+                read.is_none_or(old).then(|| name.clone())
+            }
+            _ => None,
+        });
+        name.ok().flatten()
+    };
+    loop {
+        let changes = follow::changes();
+        let Some(name) = to_read(changes) else {
+            return Ok(());
+        };
+        let listed = ops::again_if_moved(|| list_name(&name));
+        // Renamed meanwhile: that was the listing of nothing, or of what took its name.
+        if to_read(changes).is_some_and(|now| now != name) {
+            continue;
+        }
+        let listed = listed?;
+        let _ = with_fd(fd, |entry| {
+            if let Fd::Dir { entries, read, .. } = entry {
+                (*entries, *read) = (listed, Some(changes));
+            }
+        });
+        return Ok(());
+    }
+}
+
+/// The entries of the directory `name`, wherever it is.
+fn list_name(name: &str) -> Result<Vec<Listed>, i64> {
+    if is_proc(name) {
+        return match procfs::lookup(name) {
+            Some(procfs::Entry::Dir(entries)) => Ok(proc_folder(entries)),
+            _ => Err(-ENOENT),
+        };
+    }
+    if let Some(entries) = device_folder(name) {
+        return Ok(entries);
+    }
+    with(|t| {
+        if let Some(key) = ram_key(t, name) {
+            return Ok(ram_list(t, &key));
+        }
+        let path = resolve(&t.root, name)?;
+        list_dir(t, name, &path, None).map_err(|e| io_errno(&e))
+    })
+}
+
 /// Gives the entries of the directory at `fd` the inodes that its listing did not tell.
 fn number(fd: u64) {
     let unknown = with_fd(fd, |entry| match entry {
@@ -2309,7 +2343,9 @@ fn number(fd: u64) {
 
 /// getdents64: writes linux_dirent64 records starting at the descriptor's position.
 pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
-    with(|t| follow::settle_fd(t, fd));
+    if let Err(e) = read_again(fd) {
+        return e;
+    }
     number(fd);
     with_fd(fd, |entry| match entry {
         // As Linux answers for a directory that was removed.
@@ -3781,6 +3817,10 @@ fn stat_proc(guest: &str) -> Result<Stat, i64> {
     }
 }
 
+fn proc_folder(entries: Vec<(String, u8)>) -> Vec<Listed> {
+    listed([points(), entries].concat())
+}
+
 /// Open of a /proc node: generated file, directory, link target or duplicate of
 /// /proc/<pid>/fd/N (the same object as the original descriptor, as on Linux).
 fn open_proc(guest: &str, flags: u64) -> i64 {
@@ -3809,23 +3849,17 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
             }
             with(|t| install(&mut t.fds, Fd::Mem { data, pos: 0, name }))
         }
-        Some(procfs::Entry::Dir(entries)) => {
+        Some(procfs::Entry::Dir(_)) => {
             if flags & O_ACCMODE != 0 {
                 return -EISDIR;
             }
-            let mut all = listed(points());
-            all.extend(listed(entries));
+            // Read when it is asked for: `/proc/self/fd` has the descriptor opened here.
             with(|t| {
-                install(
-                    &mut t.fds,
-                    Fd::Dir {
-                        mark: locks::Mark::name(&name),
-                        entries: all,
-                        pos: 0,
-                        name,
-                        anchor: follow::Anchor::default(),
-                    },
-                )
+                let mut entry = folder(name, Vec::new(), 0, follow::Anchor::default());
+                if let Fd::Dir { read, .. } = &mut entry {
+                    *read = None;
+                }
+                install(&mut t.fds, entry)
             })
         }
         Some(procfs::Entry::Link(target)) if !is_proc(&target) => open(&target, flags),
@@ -4482,7 +4516,7 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
             np
         }
         // rewinddir/seekdir: the position is the entry index.
-        Fd::Dir { entries, pos, .. } => {
+        Fd::Dir { read, pos, .. } => {
             let np = match whence {
                 0 => off,
                 1 => *pos as i64 + off,
@@ -4491,7 +4525,10 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
             if np < 0 {
                 return -EINVAL;
             }
-            *pos = (np as usize).min(entries.len());
+            if np == 0 {
+                *read = None;
+            }
+            *pos = np as usize;
             np
         }
         Fd::Dev { .. } => 0,
@@ -4549,12 +4586,14 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         Fd::Dir {
             mark,
             entries,
+            read,
             pos,
             name,
             anchor,
         } => Fd::Dir {
             mark: mark.duplicate(None),
             entries: entries.clone(),
+            read: *read,
             pos: *pos,
             name: name.clone(),
             anchor: anchor.clone(),

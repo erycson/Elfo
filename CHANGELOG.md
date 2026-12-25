@@ -32,6 +32,8 @@ All notable changes to this project are written here. The format follows
 - The inodes that a listing of a directory gives (`d_ino`) are those that `stat` gives; they were only
   the position in the list. The listings of `/proc` have `.` and `..`, and its links the device of
   `/proc`.
+- A directory is read when it is asked for, as on Linux: `readdir` after `opendir`, and again after
+  `rewinddir`, shows the names made since. `/proc/self/fd` lists the descriptor it is read by.
 
 ## [0.2.3] - 2026-12-25
 

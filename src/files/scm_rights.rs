@@ -780,6 +780,7 @@ fn write(
             pos,
             name,
             anchor,
+            ..
         } => {
             s.n(DIR);
             s.n(anchor.ino());
@@ -960,6 +961,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             Fd::Dir {
                 mark,
                 entries,
+                read: (pos != 0).then_some(0),
                 pos,
                 name,
                 anchor,

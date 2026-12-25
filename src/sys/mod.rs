@@ -434,6 +434,19 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
         SYS_OPEN | SYS_OPENAT => crate::mm::follow_others(),
         _ => {}
     }
+    const O_CREAT: u64 = 0o100;
+    match nr {
+        SYS_OPEN if a[1] & O_CREAT == 0 => {}
+        SYS_OPENAT if a[2] & O_CREAT == 0 => {}
+        SYS_OPEN | SYS_OPENAT | SYS_OPENAT2 | SYS_CREAT | SYS_MKDIR | SYS_MKDIRAT | SYS_MKNOD
+        | SYS_MKNODAT | SYS_LINK | SYS_LINKAT | SYS_SYMLINK | SYS_SYMLINKAT | SYS_BIND
+        | SYS_UNLINK | SYS_UNLINKAT | SYS_RMDIR | SYS_RENAME | SYS_RENAMEAT | SYS_RENAMEAT2
+            if r >= 0 =>
+        {
+            crate::files::follow::changed();
+        }
+        _ => {}
+    }
     r
 }
 

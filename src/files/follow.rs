@@ -55,6 +55,18 @@ pub(super) fn folder_moved() {
     unsafe { (*common::bus()).folders.fetch_add(1, Ordering::Release) };
 }
 
+/// Counts a call that may have made, moved or removed a name, after it was done.
+pub fn changed() {
+    // SAFETY: as above.
+    unsafe { (*common::bus()).changes.fetch_add(1, Ordering::Release) };
+}
+
+/// How many there were, in every container: with the same count a directory lists the same.
+pub(super) fn changes() -> u64 {
+    // SAFETY: as above.
+    unsafe { (*common::bus()).changes.load(Ordering::Acquire) }
+}
+
 fn swaps() -> &'static AtomicU64 {
     // SAFETY: as above.
     unsafe { &(*common::bus()).swaps }

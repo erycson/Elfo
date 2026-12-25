@@ -274,3 +274,8 @@ fn a_file_without_a_name_is_in_no_listing() {
 fn a_listing_has_the_numbers_of_stat() {
     in_every_mount("numbers", "numbers ok\n");
 }
+
+#[test]
+fn a_directory_is_read_again_after_a_rewind() {
+    in_every_mount("rewound", "rewound ok\n");
+}
