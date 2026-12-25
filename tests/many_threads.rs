@@ -48,6 +48,45 @@ fn a_process_has_more_than_a_thousand_threads() {
     assert!(String::from_utf8_lossy(&o.stdout).starts_with("threads=3000 error=none"));
 }
 
+/// Puts `process` under a Job that lets each process commit `bytes`. It is closed with the test.
+fn bound_commit(process: &std::process::Child, bytes: usize) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    // SAFETY: plain data of the size passed and valid handles.
+    unsafe {
+        let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        l.ProcessMemoryLimit = bytes;
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let size = size_of_val(&l) as u32;
+        let info = (&raw const l).cast();
+        assert!(SetInformationJobObject(job, JobObjectExtendedLimitInformation, info, size) != 0);
+        assert!(AssignProcessToJobObject(job, process.as_raw_handle().cast()) != 0);
+    }
+}
+
+/// 24 GB of stacks, of which next to nothing is touched, where Windows lets the process commit 4.
+#[test]
+fn threads_have_stacks_larger_than_what_may_be_committed() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .arg(fixture("musl/manythreads"))
+        .args(["3000", "8192"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn_in_time()
+        .expect("run the loader");
+    bound_commit(&child, 4 << 30);
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().expect("piped"), &mut text)
+        .expect("its output");
+    assert!(child.wait().expect("its end").success(), "{text}");
+    assert!(text.starts_with("threads=3000 error=none"), "{text}");
+}
+
 /// Linux charges the stacks and the arenas of an allocator for what is touched, not for their
 /// size: 1024 stacks of 8 MB fit in a small container.
 #[test]
