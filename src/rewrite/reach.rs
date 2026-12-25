@@ -8,7 +8,8 @@
 //! not return.
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
+    OpAccess, OpKind, Register,
 };
 
 /// Reads the file where it is loaded: fills the buffer with what is at an address.
@@ -402,7 +403,7 @@ impl<'a> Walk<'a> {
         let mut rest = back[1..].iter();
         let near = |r: Register| r.full_register();
         // The load from the table, and the register with its address.
-        let (base, wide, fixed) = if jump.op0_kind() == OpKind::Register {
+        let (base, index, wide, fixed) = if jump.op0_kind() == OpKind::Register {
             let to = near(jump.op0_register());
             let add = rest.find(|i| writes(i, to))?;
             if add.mnemonic() != Mnemonic::Add || add.op1_kind() != OpKind::Register {
@@ -420,11 +421,15 @@ impl<'a> Walk<'a> {
             {
                 return None;
             }
-            (base, false, None)
+            (base, load.memory_index(), false, None)
         } else if jump.memory_index_scale() == 8 {
+            let index = jump.memory_index();
             match near(jump.memory_base()) {
-                Register::None => (Register::None, true, Some(jump.memory_displacement64())),
-                r if jump.memory_displacement64() == 0 => (r, true, None),
+                Register::None => {
+                    let at = jump.memory_displacement64();
+                    (Register::None, index, true, Some(at))
+                }
+                r if jump.memory_displacement64() == 0 => (r, index, true, None),
                 _ => return None,
             }
         } else {
@@ -437,7 +442,7 @@ impl<'a> Walk<'a> {
                 .wrapping_sub(self.ip0)
                 .wrapping_add(address),
         };
-        let count = bound(rest.as_slice())?;
+        let count = bound(rest.as_slice(), index)?;
         let size = if wide { 8 } else { 4 };
         let mut entries = vec![0; count * size];
         if !read(table, &mut entries) {
@@ -729,20 +734,84 @@ fn writes(i: &Instruction, register: Register) -> bool {
 }
 
 /// How many entries of a table the instructions before its use (`back`, the last one first) let
-/// through: those up to the constant that a jump `above` it leaves out.
-fn bound(back: &[Instruction]) -> Option<usize> {
+/// through when `index` chooses one: those up to the constant that a jump `above` it leaves out,
+/// less what is taken from the index after it. `None` if `index` is not seen to be what was
+/// compared: past its end there may be another table, of distances from another place.
+fn bound(back: &[Instruction], index: Register) -> Option<usize> {
     const MOST: u64 = 1 << 14;
     let at = back
         .iter()
         .position(|i| matches!(i.mnemonic(), Mnemonic::Ja | Mnemonic::Jae))?;
-    let compare = back[at + 1..]
-        .iter()
-        .find(|i| i.mnemonic() == Mnemonic::Cmp)?;
+    let skip = (back[at + 1..].iter()).position(|i| i.mnemonic() == Mnemonic::Cmp)?;
+    let compare = &back[at + 1 + skip];
     let last = match compare.op1_kind() {
         OpKind::Register | OpKind::Memory => return None,
         _ => compare.immediate(1),
     };
-    let count = last + u64::from(back[at].mnemonic() == Mnemonic::Ja);
+    // The registers with what was compared, and what was taken from it in each.
+    let mut held: Vec<(Register, u64)> = Vec::new();
+    let place = |i: &Instruction, operand: u32| {
+        (i.op_kind(operand) == OpKind::Memory).then(|| {
+            let index = (i.memory_index(), i.memory_index_scale());
+            (i.memory_base(), index, i.memory_displacement64())
+        })
+    };
+    let compared = place(compare, 0);
+    if compared.is_none() {
+        held.push((compare.op0_register().full_register(), 0));
+    }
+    let mut info = InstructionInfoFactory::new();
+    for i in back[..at + 1 + skip].iter().rev() {
+        if matches!(
+            i.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) {
+            held.clear();
+        }
+        // Written besides the first operand, as `xchg` and `mul` do.
+        for used in info.info(i).used_registers() {
+            let other = i.op0_kind() != OpKind::Register
+                || used.register().full_register() != i.op0_register().full_register();
+            if other && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead) {
+                held.retain(|h| h.0 != used.register().full_register());
+            }
+        }
+        if i.op0_kind() != OpKind::Register {
+            continue;
+        }
+        let to = i.op0_register().full_register();
+        let of = |r: Register| {
+            let found = held.iter().find(|h| h.0 == r.full_register());
+            found.map(|h| h.1)
+        };
+        let constant = || {
+            let any = !matches!(i.op1_kind(), OpKind::Register | OpKind::Memory);
+            any.then(|| i.immediate(1))
+        };
+        let now = match i.mnemonic() {
+            Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd => {
+                match i.op1_kind() {
+                    OpKind::Register => of(i.op1_register()),
+                    OpKind::Memory if compared.is_some() && place(i, 1) == compared => Some(0),
+                    _ => None,
+                }
+            }
+            Mnemonic::Lea if i.memory_index() == Register::None => {
+                of(i.memory_base()).map(|less| less.wrapping_sub(i.memory_displacement64()))
+            }
+            Mnemonic::Sub => of(to).zip(constant()).map(|(a, b)| a.wrapping_add(b)),
+            Mnemonic::Add => of(to).zip(constant()).map(|(a, b)| a.wrapping_sub(b)),
+            Mnemonic::Dec => of(to).map(|a| a.wrapping_add(1)),
+            _ if writes(i, to) => None,
+            _ => continue,
+        };
+        held.retain(|h| h.0 != to);
+        held.extend(now.map(|less| (to, less)));
+    }
+    let less = held.iter().find(|h| h.0 == index.full_register())?.1;
+    let count = last
+        .checked_add(u64::from(back[at].mnemonic() == Mnemonic::Ja))?
+        .checked_sub(less)?;
     (count <= MOST).then_some(count as usize)
 }
 
@@ -797,6 +866,43 @@ fn prefix(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The instructions of `code`, the last one first.
+    fn back(code: &[u8]) -> Vec<Instruction> {
+        let mut all: Vec<_> = Decoder::with_ip(64, code, 0, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        assert!(all.iter().all(|i| !i.is_invalid()));
+        all.reverse();
+        all
+    }
+
+    #[test]
+    fn the_end_of_a_table_is_that_of_the_register_that_chooses() {
+        // `cmp edi, 9; ja`.
+        const CHECK: [u8; 5] = [0x83, 0xFF, 0x09, 0x77, 0x40];
+        let of = |rest: &[u8], index| bound(&back(&[&CHECK, rest].concat()), index);
+        assert_eq!(of(&[], Register::RDI), Some(10));
+        assert_eq!(of(&[], Register::RAX), None);
+        // `mov eax, edi`.
+        assert_eq!(of(&[0x89, 0xF8], Register::RAX), Some(10));
+        // `cmp edi, 4; jbe; sub edi, 5`: the table is only for 5 to 9.
+        let rebased = [0x83, 0xFF, 0x04, 0x76, 0x40, 0x83, 0xEF, 0x05];
+        assert_eq!(of(&rebased, Register::RDI), Some(5));
+        // `lea eax, [rdi-5]`.
+        assert_eq!(of(&[0x8D, 0x47, 0xFB], Register::RAX), Some(5));
+        // `mov edi, [rsi]`, `shl edi, 1` and `xchg eax, edi`: something else.
+        assert_eq!(of(&[0x8B, 0x3E], Register::RDI), None);
+        assert_eq!(of(&[0xD1, 0xE7], Register::RDI), None);
+        assert_eq!(of(&[0x97], Register::RDI), None);
+        // `cmp dword [rsp+8], 9; ja; mov eax, [rsp+8]`, then from another place.
+        let spilled = |from| {
+            let load = [0x8B, 0x44, 0x24, from];
+            back(&[&[0x83, 0x7C, 0x24, 0x08, 0x09, 0x77, 0x40][..], &load].concat())
+        };
+        assert_eq!(bound(&spilled(8), Register::RAX), Some(10));
+        assert_eq!(bound(&spilled(16), Register::RAX), None);
+    }
 
     #[test]
     fn the_bytes_of_a_syscall_are_found_at_every_place() {
