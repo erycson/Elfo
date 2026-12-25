@@ -344,17 +344,9 @@ mod tests {
     /// again for that, as the station is one of the whole process.
     #[test]
     fn text_and_images_go_through_the_clipboard() {
-        const CHILD: &str = "ELFO_CLIPBOARD_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "gui::host::clipboard::tests::text_and_images_go_through_the_clipboard",
-                ])
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !crate::alone::alone(
+            "gui::host::clipboard::tests::text_and_images_go_through_the_clipboard",
+        ) {
             return;
         }
         const ALL: u32 = 0x1000_0000;

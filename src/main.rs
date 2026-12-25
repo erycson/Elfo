@@ -3,6 +3,8 @@
 
 mod acl;
 mod afd;
+#[cfg(test)]
+mod alone;
 mod alu;
 mod api;
 mod attest;

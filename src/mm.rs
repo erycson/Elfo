@@ -3915,6 +3915,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_fixed_image_address_stays_free_for_the_next_program() {
+        // Any other thread of the tests could take the address while it is free.
+        if !crate::alone::alone("mm::tests::a_fixed_image_address_stays_free_for_the_next_program")
+        {
+            return;
+        }
         let _root = Root::new("mmi");
         let anon = MAP_ANONYMOUS | MAP_PRIVATE;
         // As when a program linked at a fixed address execs another one.
