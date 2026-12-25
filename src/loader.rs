@@ -642,12 +642,15 @@ fn read_interpreter(guest: &str) -> Result<(String, std::sync::Arc<Vec<u8>>, Elf
 fn install(p: Program, mut kept: Vec<Loaded>) -> Result<(u64, u64), String> {
     let elf = &p.elf;
     let base = if p.mapped {
-        let base = map_file(elf, &p.path)?;
-        name_image(elf, base, &p.name);
-        base
+        map_file(elf, &p.path)?
     } else {
         let base = map_image(elf, &p.data, &mut kept)?;
-        record_image(elf, base, &p.name);
+        // An execve of /proc/self/exe runs the same file again.
+        if p.path.starts_with("/proc/") {
+            record_image(elf, base, &procfs::program());
+        } else {
+            record_image(elf, base, &p.path);
+        }
         base
     };
     let main_entry = base + elf.entry;
@@ -668,6 +671,7 @@ fn install(p: Program, mut kept: Vec<Loaded>) -> Result<(u64, u64), String> {
         stack_region.len() as u64,
         mm::PROT_READ | mm::PROT_WRITE,
         "[stack]",
+        None,
     );
     let aux = auxv(elf, base, main_entry, interp_base);
     let sp = stack::fill(stack_region, stack_base, &p.argv, &p.envp, &aux);
@@ -752,22 +756,24 @@ fn protection(flags: u32) -> u64 {
     .fold(0, |acc, (_, prot)| acc | prot)
 }
 
-/// Names the mapped segments of the executable in /proc/self/maps.
-fn name_image(elf: &Elf, base: u64, name: &str) {
-    for s in &elf.segments {
-        let start = (base + s.vaddr) & !(PAGE_SIZE - 1);
-        let end = (base + s.vaddr + s.memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        mm::set_name(start, end - start, name);
-    }
-}
-
 /// Registers each PT_LOAD segment in /proc/self/maps.
 fn record_image(elf: &Elf, base: u64, name: &str) {
     for s in &elf.segments {
         let start = (base + s.vaddr) & !(PAGE_SIZE - 1);
         let end = (base + s.vaddr + s.memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let prot = protection(s.flags);
-        mm::record(start, end - start, prot, name);
+        // What goes beyond the file is memory with no name, as the kernel maps it.
+        let file_end = match s.filesz {
+            0 => start,
+            n => (base + s.vaddr + n).next_multiple_of(PAGE_SIZE),
+        };
+        if file_end > start {
+            let off = s.offset & !(PAGE_SIZE - 1);
+            mm::record(start, file_end - start, prot, name, Some(off));
+        }
+        if end > file_end {
+            mm::record(file_end, end - file_end, prot, "[anon]", None);
+        }
         if s.flags & (PF_W | PF_X) == PF_W | PF_X {
             // Each page is writable or runs, as in any memory of the program that is both.
             mm::mprotect(start, end - start, prot);

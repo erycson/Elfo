@@ -60,7 +60,9 @@ fn interpreter(guest: &str) -> Result<(String, Arc<Vec<u8>>, Elf), i64> {
     if !elf.is_dyn() {
         return Err(-ENOEXEC);
     }
-    Ok((guest.to_string(), data, elf))
+    // /proc/self/maps names the file, not a link to it.
+    let path = ops::absolute_with_links(AT_FDCWD, guest, true)?;
+    Ok((path, data, elf))
 }
 
 /// The last executables read, by file identity. A `fork` child inherits them, so the usual

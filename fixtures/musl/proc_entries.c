@@ -9,6 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/shm.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -57,6 +61,100 @@ static const char *holding(const char *s, void *at) {
 static long mapping(const char *smaps, void *at, const char *key) {
     const char *l = holding(smaps, at);
     return l ? field(l, key) : -1;
+}
+
+// Everything maps says of the mapping that holds `at`: 1 if it is what `stat` and the call say.
+static int maps_as(const char *pid, void *at, const char *perms, long off, const char *name,
+                   dev_t dev, ino_t ino) {
+    const char *l = holding(slurp(pid, "maps"), at);
+    unsigned long from, to, offset, inode;
+    unsigned major, minor;
+    char p[8], path[512] = "";
+    if (!l)
+        return -1;
+    char line[1024];
+    snprintf(line, sizeof line, "%.*s", (int)strcspn(l, "\n"), l);
+    if (sscanf(line, "%lx-%lx %7s %lx %x:%x %lu %511[^\n]", &from, &to, p, &offset, &major, &minor,
+               &inode, path) < 7)
+        return -2;
+    int good = !strcmp(p, perms) && !strcmp(path, name) && major == major(dev) &&
+               minor == minor(dev) && inode == ino && (!*name || line + 73 == strstr(line, name)) &&
+               (off < 0 || offset == (unsigned long)off);
+    if (!good)
+        fprintf(stderr, "%s: %s; expected %s %lx %x:%x %lu %s\n", pid, line, perms, off, major(dev),
+                minor(dev), ino, name);
+    return good;
+}
+
+static int changed;
+
+// One mapping of each kind, as this process and another one see them.
+static void kinds(const char *file) {
+    char full[512], exe[512], shown[600];
+    struct stat f, e, m;
+    if (!realpath(file, full) || !realpath("/proc/self/exe", exe) || stat(full, &f) || stat(exe, &e))
+        exit(3);
+    int fd = open(file, O_RDWR);
+    if (ftruncate(fd, 5 * 4096))
+        exit(3);
+    int mem = memfd_create("seen", 0);
+    if (ftruncate(mem, 4096) || fstat(mem, &m))
+        exit(3);
+    int rw = PROT_READ | PROT_WRITE;
+    // Apart from each other: what is alike and adjacent is one mapping.
+    char *shared = mmap(0, 2 * 4096, rw, MAP_SHARED, fd, 4096);
+    char *private = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 3 * 4096);
+    char *code = mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 2 * 4096);
+    char *anon = mmap(0, 4096, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *zero = mmap(0, 4096, rw, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    char *memory = mmap(0, 4096, rw, MAP_SHARED, mem, 0);
+    int id = shmget(0x5ee, 4096, IPC_CREAT | 0600);
+    char *segment = shmat(id, 0, 0);
+    // musl has no sbrk.
+    char *heap = (char *)syscall(SYS_brk, 0);
+    syscall(SYS_brk, heap + 8192);
+    char stack;
+    int to[2], back[2];
+    if (pipe(to) || pipe(back))
+        exit(3);
+    pid_t child = fork();
+    if (!child) {
+        char c;
+        for (;;)
+            if (read(to[0], &c, 1) != 1)
+                _exit(0);
+    }
+    char pid[2][16] = {"self"};
+    snprintf(pid[1], sizeof pid[1], "%d", child);
+    for (int i = 0; i < 2; i++) {
+        const char *p = pid[i];
+        printf("%s files %d %d %d\n", i ? "other" : "self",
+               maps_as(p, shared, "rw-s", 4096, full, f.st_dev, f.st_ino),
+               maps_as(p, private, "r--p", 3 * 4096, full, f.st_dev, f.st_ino),
+               maps_as(p, code, "r-xp", 2 * 4096, full, f.st_dev, f.st_ino));
+        printf("%s program %d %d\n", i ? "other" : "self",
+               maps_as(p, (void *)kinds, "r-xp", -1, exe, e.st_dev, e.st_ino),
+               maps_as(p, &changed, "rw-p", -1, "", 0, 0) == 1 ||
+                   maps_as(p, &changed, "rw-p", -1, exe, e.st_dev, e.st_ino) == 1);
+        printf("%s memory %d %d %d %d\n", i ? "other" : "self",
+               maps_as(p, anon, "rw-p", 0, "", 0, 0), maps_as(p, heap, "rw-p", 0, "[heap]", 0, 0),
+               maps_as(p, &stack, "rw-p", 0, "[stack]", 0, 0),
+               maps_as(p, memory, "rw-s", 0, "/memfd:seen (deleted)", m.st_dev, m.st_ino));
+        const char *l = holding(slurp(p, "maps"), zero);
+        printf("%s shared %d", i ? "other" : "self", l && strstr(l, "/dev/zero (deleted)\n") > l);
+        l = holding(slurp(p, "maps"), segment);
+        printf(" %d\n", l && strstr(l, "/SYSV000005ee (deleted)\n") > l);
+    }
+    // A file removed while it is mapped.
+    unlink(file);
+    fstat(fd, &f);
+    snprintf(shown, sizeof shown, "%s (deleted)", full);
+    printf("self removed %d\n", maps_as("self", private, "r--p", 3 * 4096, shown, f.st_dev, f.st_ino));
+    close(to[1]);
+    kill(child, SIGKILL);
+    waitpid(child, 0, 0);
+    shmdt(segment);
+    shmctl(id, IPC_RMID, 0);
 }
 
 static const char *link_of(const char *pid, const char *name) {
@@ -203,6 +301,7 @@ int main(int argc, char **argv) {
            !strcmp(slurp(pid, "cgroup"), "0::/\n"));
     kill(child, SIGKILL);
     waitpid(child, 0, 0);
-    unlink(file);
+    fflush(stdout);
+    kinds(file);
     return 0;
 }

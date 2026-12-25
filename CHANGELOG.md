@@ -142,6 +142,13 @@ All notable changes to this project are written here. The format follows
 - `/proc` lists the processes that ended and wait to be reaped, in state `Z` with their name, parent, group,
   session and ids, so `ps` shows them. `kill` with signal 0, `getpgid` and `getsid` find those of
   other processes too.
+- `/proc/<pid>/maps` and `smaps` show the full path of a mapped file with its offset, device and inode, the
+  ones `stat` gives, `(deleted)` for a removed file, and the names Linux gives to shared memory;
+  memory with no file has no name. A program was shown by its bare name, a library as `[file]`.
+- `fstat` of a removed file on the disk says it has no link left, and its link in `/proc/<pid>/fd` ends in
+  `(deleted)`.
+- `/proc/<number>` of the process that asks is a folder, not a link: `realpath` of a path under
+  `/proc/self` failed with `ELOOP` in musl programs.
 - A container that takes long to save its files at `stop` or `kill` is waited for while it does.
 - A `NETLINK_KOBJECT_UEVENT` socket (the udev monitor) opens and binds, as in a Docker container, and
   never receives an event.

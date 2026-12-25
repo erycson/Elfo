@@ -31,6 +31,7 @@ pub use objects::Object;
 pub use pipe::{adopt, create_pipe};
 
 use crate::hostfs::Open as OpenOptions;
+use crate::maps::Behind;
 use crate::procfs;
 pub use crate::ram::RamEntry;
 use crate::ram::{Cursor, RamNode, Space};
@@ -3373,10 +3374,51 @@ pub fn fd_guest_name(n: u64) -> Option<String> {
             Some(Some(Fd::Ram { name, node, .. })) if node.meta.attr().nlink == 0 => {
                 Some(format!("{} (deleted)", t.root_outside(name)))
             }
+            Some(Some(Fd::File { name, f, .. }))
+                if disk::stat_handle(f).is_ok_and(|s| s.nlink == 0) =>
+            {
+                Some(format!("{} (deleted)", t.root_outside(name)))
+            }
             Some(Some(e)) => Some(t.root_outside(&name_of(e))),
             _ => None,
         }
     })
+}
+
+/// The name of what is open at `n`, for a mapping of it. A `chroot` does not show in it.
+pub fn mapped_name(n: u64) -> Option<String> {
+    with_fd(n, |e| name_of(e)).ok()
+}
+
+/// Device, inode and links of the file of a mapping, called `name`: what `stat` gives.
+pub fn mapped_identity(name: &str, behind: &Behind) -> Option<(u64, u64, u64)> {
+    let node = |n: &Arc<RamNode>| {
+        // The memory of a device is not its file.
+        dev_stat(name).or_else(|| {
+            Some(if overlay::eh(n) {
+                overlay::stat(n)
+            } else {
+                n.meta.stat(n.size())
+            })
+        })
+    };
+    let s = match behind {
+        Behind::Nothing | Behind::Shared(_) => None,
+        Behind::Disk(f) => disk::stat_handle(f).ok(),
+        Behind::Ram(n) => node(n),
+        Behind::Copy(source) => match &**source {
+            Source::Disk(f) => disk::stat_handle(f).ok(),
+            Source::Ram(n) => node(n),
+            Source::Generated(_) => ops::stat_guest(name).ok(),
+        },
+        Behind::Name => ops::stat_guest(name).ok(),
+    }?;
+    let dev = match mounts::dev(name) {
+        0 => s.dev,
+        dev => dev,
+    };
+    // As `stat` tells the guest.
+    Some((dev.max(1), s.ino, s.nlink))
 }
 
 /// Numbers of the open descriptors, in order (entries of /proc/<pid>/fd).

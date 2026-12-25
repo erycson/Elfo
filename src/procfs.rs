@@ -102,6 +102,11 @@ pub fn set_process(
     publish();
 }
 
+/// The full path of the executable of this process.
+pub fn program() -> String {
+    lock().as_ref().map_or_else(String::new, |p| p.path.clone())
+}
+
 /// Makes this process visible in the /proc of the others: name, ids, path, current directory,
 /// root, the length of the command line, the command line and the environment.
 pub fn publish() {
@@ -655,7 +660,8 @@ pub fn link(guest: &str) -> Option<String> {
     let p = parts(guest)?;
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
-        ["self"] => Some(pid_text()),
+        // Its number stands for the same process, and is a folder.
+        ["self"] => guest.contains("self").then(pid_text),
         [pid, "exe"] if *pid != "self" => running(pid).map(|o| o.path),
         ["self", "exe"] => {
             let g = lock();

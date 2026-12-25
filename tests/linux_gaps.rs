@@ -65,10 +65,16 @@ fn proc_entries_of_itself_and_of_another_process() {
     .iter()
     .map(|n| format!("{n} errno 13\n"))
     .collect();
+    let kinds = |who: &str| {
+        format!("{who} files 1 1 1\n{who} program 1 1\n{who} memory 1 1 1 1\n{who} shared 1 1\n")
+    };
     let expected = format!(
-        "{}self ns 1 user:[4026531837]\nself rchar 1\n{}other ns 1 1\n{denied}world 1 1 1\n",
+        "{}self ns 1 user:[4026531837]\nself rchar 1\n{}other ns 1 1\n{denied}world 1 1 1\n\
+         {}{}self removed 1\n",
         each("self"),
-        each("other")
+        each("other"),
+        kinds("self"),
+        kinds("other")
     );
     assert_eq!(stdout, expected);
 }

@@ -277,7 +277,7 @@ pub fn shmget(key: u64, size: u64, flags: u64) -> i64 {
 }
 
 pub fn shmat(id: u64, addr: u64, flags: u64) -> i64 {
-    let (no, size) = {
+    let (no, size, key) = {
         let _t = common::lock();
         clear();
         let Some(e) = find(SHM, id) else {
@@ -285,7 +285,7 @@ pub fn shmat(id: u64, addr: u64, flags: u64) -> i64 {
         };
         e.atime = now();
         e.last = self_pid();
-        (e.data, e.n)
+        (e.data, e.n, e.key as u32)
     };
     let hint = if flags & SHM_RND != 0 {
         addr & !(PAGE - 1)
@@ -294,7 +294,7 @@ pub fn shmat(id: u64, addr: u64, flags: u64) -> i64 {
     };
     let prot = if flags & SHM_RDONLY != 0 { 1 } else { 3 };
     let node = RamNode::safe(no);
-    mm::map_ram(&node, size, prot, hint).map_or_else(|e| e, |a| a as i64)
+    mm::map_ram(&node, size, prot, hint, key).map_or_else(|e| e, |a| a as i64)
 }
 
 /// The size of a segment, for the X server's MIT-SHM.

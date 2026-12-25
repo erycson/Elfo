@@ -48,6 +48,7 @@ mod layer;
 mod limits;
 mod loader;
 mod logdriver;
+mod maps;
 mod mem;
 mod mm;
 mod neighbors;

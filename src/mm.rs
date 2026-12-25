@@ -24,6 +24,7 @@
 //! Lock order: file table -> STATE -> temp FS node.
 
 use crate::files::{MapSrc, Source};
+use crate::maps::{self, Behind};
 use crate::ram::RamNode;
 use crate::rewrite::{Points, arrive};
 use crate::section::{self, Section};
@@ -62,6 +63,11 @@ const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
+
+/// The names of shared memory that is no file: anonymous, and the start of that of `shmat` (what
+/// the kernel calls it; no path starts like that one).
+const SHARED: &str = "[shared]";
+const SYSV: &str = "/SYSV";
 
 /// File behind a mapping.
 enum Origin {
@@ -246,7 +252,10 @@ impl Obj {
 struct Vma {
     end: u64,
     prot: u64,
+    /// The full path of a file, or `[anon]`, `[heap]`, `[stack]`...
     name: String,
+    /// Where it starts in the file of a program copied when it was loaded.
+    program: Option<u64>,
     obj: Obj,
 }
 
@@ -646,6 +655,7 @@ fn divide_vma(st: &mut State, at: u64) {
     let mut after = v.clone();
     v.end = at;
     after.obj = after.obj.ahead(at - s);
+    after.program = after.program.map(|o| o + (at - s));
     st.vmas.insert(at, after);
 }
 
@@ -657,7 +667,12 @@ fn join_vmas(st: &mut State, a: u64, b: u64) {
     };
     for k in keys {
         let (x, y) = (&st.vmas[&current], &st.vmas[&k]);
-        if x.end == k && x.prot == y.prot && x.name == y.name && x.obj.follow(&y.obj, k - current) {
+        if x.end == k
+            && x.prot == y.prot
+            && x.name == y.name
+            && x.obj.follow(&y.obj, k - current)
+            && x.program.map(|o| o + (k - current)) == y.program
+        {
             let end = y.end;
             st.vmas.remove(&k);
             st.vmas.get_mut(&current).expect("region registered").end = end;
@@ -681,6 +696,7 @@ fn register(st: &mut State, addr: u64, len: u64, prot: u64, name: &str, obj: Obj
             end,
             prot,
             name: name.to_string(),
+            program: None,
             obj,
         },
     );
@@ -2022,6 +2038,10 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     let anon = flags & MAP_ANONYMOUS != 0 || files::is_zero(fd);
     let shared = flags & MAP_SHARED != 0;
 
+    let name = (!anon).then(|| files::mapped_name(fd)).flatten();
+    let name = name
+        .as_deref()
+        .unwrap_or(if anon && shared { SHARED } else { "[anon]" });
     // The source comes before touching the destination: an error must not destroy what MAP_FIXED would cover.
     let (mut map, mut copy) = (None, None);
     let mut code = false;
@@ -2105,7 +2125,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
             {
                 st.images.retain(|i| !i.overlaps(addr, end));
                 drop_gates(st, addr, end);
-                register(st, addr, len, prot, "[file]", Obj::File(m.clone()));
+                register(st, addr, len, prot, name, Obj::File(m.clone()));
                 protect_views(st, addr, end)?;
                 return Ok(addr);
             }
@@ -2129,7 +2149,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
         match map {
             Some(m) => {
                 occupy(st, target, target + len);
-                register(st, target, len, prot, "[file]", Obj::File(m));
+                register(st, target, len, prot, name, Obj::File(m));
                 update(st, target, target + len)?;
             }
             None if plain && section::allocate_committed(target, len) => {
@@ -2188,7 +2208,6 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i6
     if let Err(e) = done {
         return e;
     }
-    let name = if anon { "[anon]" } else { "[file]" };
     state(|st| register(st, target, len, prot, name, Obj::Anon(copy)));
     gate(&suspects);
     target as i64
@@ -2253,7 +2272,7 @@ fn image_origin(node: &Arc<RamNode>, off: u64, shared: bool) -> Option<Origin> {
 pub fn unmap_shm(addr: u64) -> i64 {
     state(|st| {
         let end = match st.vmas.get(&addr) {
-            Some(v) if v.name == "[shm]" => v.end,
+            Some(v) if v.name.starts_with(SYSV) && matches!(v.obj, Obj::File(_)) => v.end,
             _ => return -EINVAL,
         };
         remove(st, addr, end).map_or_else(|e| e, |()| 0)
@@ -2261,8 +2280,8 @@ pub fn unmap_shm(addr: u64) -> i64 {
 }
 
 /// Maps `len` bytes of a RAM file, shared, where the hint says (if free) or
-/// wherever there is room. It is `shmat`.
-pub fn map_ram(node: &Arc<RamNode>, len: u64, prot: u64, hint: u64) -> Result<u64, i64> {
+/// wherever there is room. It is `shmat`, of the segment `key`.
+pub fn map_ram(node: &Arc<RamNode>, len: u64, prot: u64, hint: u64, key: u32) -> Result<u64, i64> {
     let len = align_up(len.max(1), PAGE);
     let map = Map {
         origin: Arc::new(Origin::Ram(Arc::clone(node))),
@@ -2280,7 +2299,8 @@ pub fn map_ram(node: &Arc<RamNode>, len: u64, prot: u64, hint: u64) -> Result<u6
             space(st, len, true).ok_or(-ENOMEM)?
         };
         occupy(st, a, a + len);
-        register(st, a, len, prot, "[shm]", Obj::File(map));
+        let name = format!("{SYSV}{key:08x} (deleted)");
+        register(st, a, len, prot, &name, Obj::File(map));
         update(st, a, a + len)?;
         Ok(a)
     })
@@ -2986,23 +3006,18 @@ pub fn brk(addr: u64) -> i64 {
     })
 }
 
-/// Registers a mapping for /proc/self/maps (image and stack, set up by the loader).
-pub fn record(addr: u64, len: u64, perms: u64, name: &str) {
-    state(|st| register(st, addr, len, perms, name, Obj::Anon(None)));
-}
-
-/// Gives the mappings in `[addr, addr+len)` the name /proc/self/maps shows, whatever they are.
-pub fn set_name(addr: u64, len: u64, name: &str) {
+/// Registers a mapping for /proc/self/maps (image and stack, set up by the loader). `program`: where
+/// it starts in the file `name`, for a segment of an executable.
+pub fn record(addr: u64, len: u64, perms: u64, name: &str, program: Option<u64>) {
     state(|st| {
-        let end = addr + len;
-        divide_vma(st, addr);
-        divide_vma(st, end);
-        for s in vmas_em(st, addr, end) {
-            if let Some(v) = st.vmas.get_mut(&s).filter(|_| s >= addr) {
-                v.name = name.to_string();
+        register(st, addr, len, perms, name, Obj::Anon(None));
+        if program.is_some() {
+            // It joined nothing: what is beside it has another name, or is of a program too.
+            if let Some(v) = st.vmas.get_mut(&addr) {
+                v.program = program;
             }
+            join_vmas(st, addr, addr + len);
         }
-        join_vmas(st, addr, end);
     });
 }
 
@@ -3295,50 +3310,64 @@ pub struct Region {
     pub flags: String,
 }
 
+/// The mappings, in order.
 pub fn regions() -> Vec<Region> {
-    let g = lock();
-    let Some(st) = g.as_ref() else {
-        return Vec::new();
+    // What a file is called and its inode take the file table, which comes before this lock.
+    let found: Vec<(u64, Vma)> = {
+        let g = lock();
+        let Some(st) = g.as_ref() else {
+            return Vec::new();
+        };
+        st.vmas.iter().map(|(&a, v)| (a, v.clone())).collect()
     };
-    st.vmas
+    found.into_iter().map(|(a, v)| region(a, &v)).collect()
+}
+
+fn region(start: u64, r: &Vma) -> Region {
+    let perm = |bit: u64, c: char| if r.prot & bit != 0 { c } else { '-' };
+    let (shared, off) = match &r.obj {
+        Obj::File(m) => (m.shared, m.off),
+        Obj::Anon(Some(c)) => (c.shared, c.off),
+        Obj::Anon(None) | Obj::Closed => (r.name == SHARED, r.program.unwrap_or(0)),
+    };
+    let behind = match &r.obj {
+        Obj::Anon(Some(c)) => Behind::Copy(Arc::clone(&c.source)),
+        Obj::Anon(None) | Obj::Closed if r.program.is_some() => Behind::Name,
+        Obj::Anon(None) | Obj::Closed => Behind::Nothing,
+        Obj::File(m) => match &*m.origin {
+            Origin::Ram(node) if r.name == SHARED => Behind::Shared(Arc::clone(node)),
+            Origin::Ram(node) | Origin::Image { node, .. } => Behind::Ram(Arc::clone(node)),
+            Origin::Disk { f, .. } => Behind::Disk(Arc::clone(f)),
+            Origin::Stubs => Behind::Nothing,
+        },
+    };
+    let head = format!(
+        "{start:08x}-{:08x} {}{}{}{} {off:08x}",
+        r.end,
+        perm(PROT_READ, 'r'),
+        perm(PROT_WRITE, 'w'),
+        perm(PROT_EXEC, 'x'),
+        if shared { 's' } else { 'p' },
+    );
+    let mut flags: String = [(PROT_READ, "rd "), (PROT_WRITE, "wr "), (PROT_EXEC, "ex ")]
         .iter()
-        .map(|(&start, r)| {
-            let perm = |bit: u64, c: char| if r.prot & bit != 0 { c } else { '-' };
-            let (kind, off) = match &r.obj {
-                Obj::File(m) => (if m.shared { 's' } else { 'p' }, m.off),
-                Obj::Anon(c) => ('p', c.as_ref().map_or(0, |c| c.off)),
-                Obj::Closed => ('p', 0),
-            };
-            let line = format!(
-                "{:08x}-{:08x} {}{}{}{kind} {off:08x} 00:00 0          {}\n",
-                start,
-                r.end,
-                perm(PROT_READ, 'r'),
-                perm(PROT_WRITE, 'w'),
-                perm(PROT_EXEC, 'x'),
-                r.name
-            );
-            let mut flags: String = [(PROT_READ, "rd "), (PROT_WRITE, "wr "), (PROT_EXEC, "ex ")]
-                .iter()
-                .filter(|(bit, _)| r.prot & bit != 0)
-                .map(|(_, f)| *f)
-                .collect();
-            if kind == 's' {
-                flags.push_str("sh ms ");
-            }
-            flags.push_str("mr mw me ");
-            if r.name == "[stack]" {
-                flags.push_str("gd ");
-            }
-            Region {
-                start,
-                end: r.end,
-                file: matches!(r.obj, Obj::File(_)),
-                line,
-                flags,
-            }
-        })
-        .collect()
+        .filter(|(bit, _)| r.prot & bit != 0)
+        .map(|(_, f)| *f)
+        .collect();
+    if shared {
+        flags.push_str("sh ms ");
+    }
+    flags.push_str("mr mw me ");
+    if r.name == "[stack]" {
+        flags.push_str("gd ");
+    }
+    Region {
+        start,
+        end: r.end,
+        file: matches!(r.obj, Obj::File(_)),
+        line: maps::finish(&head, &r.name, &behind),
+        flags,
+    }
 }
 
 pub fn maps_text() -> String {

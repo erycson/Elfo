@@ -21,7 +21,8 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
@@ -162,9 +163,27 @@ pub fn read_stat(f: &File) -> io::Result<(Stat, u64)> {
         // A share does not know this class: the plain query of every file system.
         s = plain_stat(f).ok_or(e)?;
     }
-    Ok(to_stat(&s, || {
-        read_link_handle(f).map_or(0, |t| t.len() as u64)
-    }))
+    let (mut st, id) = to_stat(&s, || read_link_handle(f).map_or(0, |t| t.len() as u64));
+    if s.links == 0 && removed(f) {
+        st.nlink = 0;
+    }
+    Ok((st, id))
+}
+
+/// Whether no name leads to an open file any more. A file system that counts no links says 0 too.
+fn removed(f: &File) -> bool {
+    // SAFETY: a structure of integers only.
+    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: valid handle and a buffer of the size of the requested class.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle(f),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    ok != 0 && info.DeletePending != 0
 }
 
 /// What any file system answers, without the WSL attributes.
