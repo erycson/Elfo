@@ -77,6 +77,110 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .expect("run the loader")
 }
 
+/// Until `text` is in the log of `name`.
+fn logged(home: &Path, name: &str, text: &str) {
+    for _ in 0..200 {
+        let log = elfo(home, &["logs", name]);
+        if String::from_utf8_lossy(&log.stdout).contains(text) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{name} never said {text:?}");
+}
+
+#[test]
+fn the_first_process_of_the_namespace_waits_for_the_orphans_of_other_containers() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-pidshare-{}", std::process::id()));
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(fixture("musl/pidshare"), ctx.join("pidshare")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY pidshare /pidshare\nENTRYPOINT [\"/pidshare\"]\n",
+    )
+    .expect("write");
+    let run = |args: &[&str]| {
+        let o = elfo(&home, args);
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout).to_string(),
+        )
+    };
+    assert_eq!(
+        run(&["build", "-t", "p:1", ctx.to_str().expect("utf8")]).0,
+        Some(0)
+    );
+    run(&["run", "-d", "--name", "t", "p:1", "wait", "8"]);
+    logged(&home, "t", "ready");
+    // By way of one that joined: its namespace is the same.
+    let joined = ["run", "-d", "--name", "k", "--pid", "container:t", "p:1"];
+    run(&[&joined[..], &["pause"]].concat());
+    let sharing = ["run", "--rm", "--pid", "container:k", "p:1"];
+    let join = |what: &str| run(&[&sharing[..], &[what]].concat());
+    let look = join("look").1;
+    // While the first process of the container runs, and its orphans end one after the other.
+    let gone = "first: -1 No child process\n";
+    assert_eq!(
+        join("leave"),
+        (
+            Some(0),
+            format!("orphan 31: parent 1\n{gone}{gone}orphan 33: parent 1\n{gone}{gone}")
+        )
+    );
+    logged(&home, "t", "code 34");
+    // It ends, and what it leaves is killed, as Docker does with a shared namespace.
+    assert_eq!(join("end").0, Some(5));
+    logged(&home, "t", "code 35");
+    // It is killed itself.
+    let joined = ["run", "-d", "--name", "j", "--pid", "container:t", "p:1"];
+    run(&[&joined[..], &["killed"]].concat());
+    logged(&home, "j", "ready");
+    let (code, _) = run(&["kill", "j"]);
+    assert_eq!(code, Some(0));
+    let ended = run(&["wait", "t"]);
+    let log = run(&["logs", "t"]).1;
+    // The namespace ended with its first process, and all in it with that.
+    let ended = (ended, run(&["wait", "k"]).1);
+    let _ = elfo(&home, &["rm", "-f", "j", "k", "t"]);
+    let _ = std::fs::remove_dir_all(&root);
+    let mut lines: Vec<&str> = log.lines().collect();
+    // Two at a time, in either order.
+    for pair in [5..7, 7..9] {
+        if let Some(p) = lines.get_mut(pair) {
+            p.sort_unstable();
+        }
+    }
+    let line = |how: &str| format!("{how}: Z parent 1, SIGCHLD 1, reaped 1");
+    let expected = [
+        "ready".to_string(),
+        line("code 31"),
+        line("code 32"),
+        line("code 33"),
+        line("code 34"),
+        line("code 35"),
+        line("signal 9"),
+        line("code 36"),
+        line("signal 9"),
+        "then -1 No child process".to_string(),
+    ];
+    assert_eq!(lines, expected, "{ended:?}");
+    assert_eq!(ended.1, "137\n");
+    let shown = "stat: 1 (pidshare) S 0 1 1 0 0\nstatus: Name:\tpidshare\nmaps: ";
+    assert!(look.starts_with(shown), "{look}");
+    for text in [
+        "limits: Limit ",
+        "cgroup: 0::/\n",
+        "io: rchar: ",
+        "exe: /pidshare\nfd: opened\n",
+        "kill 0: 0, parent 0, tasks 1\n",
+    ] {
+        assert!(look.contains(text), "{text:?} not in\n{look}");
+    }
+    assert!(!look.contains("No such file"), "{look}");
+}
+
 #[test]
 fn the_command_of_a_container_waits_for_the_orphans() {
     let busybox = fixture("alpine/busybox");

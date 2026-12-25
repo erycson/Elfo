@@ -69,7 +69,7 @@ A file or folder **moved** into a volume keeps the permissions it had before. Wh
 | `cpu_rt_*` | Discarded with a warning, as by Docker on a cgroup v2 host |
 | `oom_kill_disable`, `oom_score_adj` | `oom_kill_disable` suspends instead of killing; `oom_score_adj` shows in `/proc` and weighs in the choice of the process to kill (-1000 is never chosen) |
 | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` | Simulated by the loader (see [Containers](containers.md)); they never loosen the AppContainer |
-| `pid`, `ipc` | `pid: host` and `container:x` share the PID namespace (`/proc`, signals); `ipc: shareable`, `host` and `container:x` share SysV IPC, POSIX queues and `/dev/shm` |
+| `pid`, `ipc` | `pid: host` and `container:x` share the PID namespace (`/proc`, signals). With `container:x` the orphans go to the first process of `x`, which waits for them, and its end ends the others; `ipc: shareable`, `host` and `container:x` share SysV IPC, POSIX queues and `/dev/shm` |
 
 ## ELFO_SANDBOX modes
 

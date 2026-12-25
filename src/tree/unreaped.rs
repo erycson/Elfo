@@ -3,24 +3,33 @@
 //! handles of the child went with it.
 
 use super::{SLOTS, Slot, Table, find, find_slot, open_or_mine, self_pid, shown, slot, table};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
 /// The start of a published record: the name and the ids (see `procfs::publish`).
 const RECORD: usize = 14;
 /// An entry being filled.
 const FILLING: u64 = u64::MAX;
-const CODE: u64 = 1 << 32;
+pub(super) const CODE: u64 = 1 << 32;
 
 #[repr(C)]
 pub(super) struct Entry {
     /// Parent << 32 | child, both real pids; 0 is free.
-    key: AtomicU64,
+    pub(super) key: AtomicU64,
     /// The pid of the child in its own table.
-    vpid: AtomicU32,
+    pub(super) vpid: AtomicU32,
     /// Its real user: what `RLIMIT_NPROC` counts tasks by.
-    uid: AtomicU32,
+    pub(super) uid: AtomicU32,
     /// The exit code it left, with [`CODE`].
-    code: AtomicU64,
+    pub(super) code: AtomicU64,
+    /// A child from another container (see `across`): the first process there, and whether its
+    /// parent knows of it.
+    pub(super) from: AtomicU32,
+    pub(super) known: AtomicU32,
+    /// In the table of that other container: it is in the table of its parent too.
+    pub(super) given: AtomicU32,
+    /// User and kernel times, of one from another container that ended.
+    pub(super) times: [AtomicU64; 2],
     /// Its slot plus 1, for as long as nobody else has it; then what /proc shows is here.
     at: AtomicU32,
     pgid: AtomicU32,
@@ -33,16 +42,19 @@ impl Entry {
         (self.key.load(SeqCst) >> 32) as u32
     }
 
-    fn child(&self) -> u32 {
+    pub(super) fn child(&self) -> u32 {
         self.key.load(SeqCst) as u32
     }
 
-    fn used(&self) -> bool {
+    pub(super) fn used(&self) -> bool {
         !matches!(self.key.load(SeqCst), 0 | FILLING)
     }
 
     /// It ended: no process has its slot.
     fn ended(&self, t: &Table) -> bool {
+        if self.from.load(SeqCst) != 0 {
+            return self.used() && self.code.load(SeqCst) != 0;
+        }
         self.used()
             && !find_slot(t, self.child())
                 .is_some_and(|v| v.vpid.load(SeqCst) == self.vpid.load(SeqCst))
@@ -56,19 +68,29 @@ impl Entry {
             to.store(from.load(SeqCst), SeqCst);
         }
     }
+
+    /// What /proc shows of it is that of `other`, of table `t`.
+    pub(super) fn show_as(&self, t: &Table, other: &Entry) {
+        with_data(t, other, |data| {
+            self.pgid.store(data.pgid.load(SeqCst), SeqCst);
+            self.sid.store(data.sid.load(SeqCst), SeqCst);
+            for (to, from) in self.record.iter().zip(&data.record) {
+                to.store(from.load(SeqCst), SeqCst);
+            }
+        });
+    }
 }
 
-fn key(parent: u32, child: u32) -> u64 {
+pub(super) fn key(parent: u32, child: u32) -> u64 {
     u64::from(parent) << 32 | u64::from(child)
 }
 
-fn entries(t: &Table) -> &[Entry] {
+pub(super) fn entries(t: &Table) -> &[Entry] {
     &t.unreaped[..t.unreaped_top.load(SeqCst).min(SLOTS)]
 }
 
-/// This process has a child to reap, `virt` to the guest, in slot `at`.
-pub fn has_child(child: u32, virt: u32, at: Option<usize>) {
-    let Some(t) = table() else { return };
+/// An entry of `t` for a new child, to be put to use by storing its key.
+pub(super) fn vacant(t: &Table) -> Option<&Entry> {
     let take = |e: &Entry, old: u64| e.key.compare_exchange(old, FILLING, SeqCst, SeqCst).is_ok();
     // What a killed parent left is somebody's yet, and taken only when there is no other.
     let abandoned = |e: &Entry| {
@@ -76,15 +98,24 @@ pub fn has_child(child: u32, virt: u32, at: Option<usize>) {
         old != FILLING && find_slot(t, (old >> 32) as u32).is_none() && take(e, old)
     };
     let i = (t.unreaped.iter().position(|e| take(e, 0)))
-        .or_else(|| t.unreaped.iter().position(abandoned));
-    let Some(i) = i else { return };
+        .or_else(|| t.unreaped.iter().position(abandoned))?;
     let e = &t.unreaped[i];
+    for v in [&e.from, &e.known, &e.given, &e.at] {
+        v.store(0, SeqCst);
+    }
+    e.code.store(0, SeqCst);
+    t.unreaped_top.fetch_max(i + 1, SeqCst);
+    Some(e)
+}
+
+/// This process has a child to reap, `virt` to the guest, in slot `at`.
+pub fn has_child(child: u32, virt: u32, at: Option<usize>) {
+    let Some(t) = table() else { return };
+    let Some(e) = vacant(t) else { return };
     e.vpid.store(virt, SeqCst);
     e.uid.store(crate::cred::ids()[0], SeqCst);
-    e.code.store(0, SeqCst);
     e.at.store(at.map_or(0, |i| i as u32 + 1), SeqCst);
     e.key.store(key(self_pid(), child), SeqCst);
-    t.unreaped_top.fetch_max(i + 1, SeqCst);
     // It may have ended, and another taken its slot, before there was where to say so.
     if at.is_some_and(|i| t.slots[i].vpid.load(SeqCst) != virt) {
         e.at.store(0, SeqCst);
@@ -95,10 +126,9 @@ pub fn has_child(child: u32, virt: u32, at: Option<usize>) {
     }
 }
 
-/// This process reaped its child.
+/// This process reaped its child, which may be of another container.
 pub fn reaped(child: u32) {
-    let Some(t) = table() else { return };
-    for e in entries(t) {
+    for e in open_or_mine().into_iter().flat_map(entries) {
         let _ = (e.key).compare_exchange(key(self_pid(), child), 0, SeqCst, SeqCst);
     }
 }
@@ -146,12 +176,20 @@ pub(super) fn ends_with(t: &Table, code: u32) {
 
 /// The code the child left, if it had the time to.
 pub fn code_left(child: u32, virt: u32) -> Option<u32> {
-    let t = table()?;
-    (entries(t).iter())
-        .find(|e| e.used() && e.child() == child && e.vpid.load(SeqCst) == virt)
+    find_entry(table()?, child, virt)
         .map(|e| e.code.load(SeqCst))
         .filter(|&code| code != 0)
         .map(|code| code as u32)
+}
+
+pub(super) fn find_entry(t: &Table, child: u32, virt: u32) -> Option<&Entry> {
+    (entries(t).iter()).find(|e| e.used() && e.child() == child && e.vpid.load(SeqCst) == virt)
+}
+
+/// User and kernel times of a child from another container.
+pub fn times_left(child: u32, virt: u32) -> Option<(u64, u64)> {
+    let e = find_entry(table()?, child, virt).filter(|e| e.from.load(SeqCst) != 0)?;
+    Some((e.times[0].load(SeqCst), e.times[1].load(SeqCst)))
 }
 
 /// Before another process takes slot `i`: what /proc shows of the zombie that had it is kept.
@@ -177,9 +215,9 @@ fn waiting(t: &Table) -> impl Iterator<Item = &Entry> {
     (entries(t).iter()).filter(|e| e.ended(t) && slot(e.parent()).is_some())
 }
 
-/// The users of the processes that ended and wait to be reaped.
+/// The users of the processes of this container that ended and wait to be reaped.
 pub(super) fn users(t: &Table) -> impl Iterator<Item = u32> {
-    waiting(t).map(|e| e.uid.load(SeqCst))
+    (waiting(t).filter(|e| e.from.load(SeqCst) == 0)).map(|e| e.uid.load(SeqCst))
 }
 
 /// A process that ended and was not waited for, as /proc shows it.
@@ -194,6 +232,11 @@ pub struct Zombie {
 }
 
 fn show(t: &Table, e: &Entry) -> Zombie {
+    with_data(t, e, |data| shape(t, e, data))
+}
+
+/// `f` of the entry that holds what /proc shows of `e`.
+fn with_data<R>(t: &Table, e: &Entry, f: impl Fn(&Entry) -> R) -> R {
     // Kept here before the slot is another's, so that a second look settles it.
     if let Some(v) = (e.at.load(SeqCst) as usize)
         .checked_sub(1)
@@ -204,6 +247,10 @@ fn show(t: &Table, e: &Entry) -> Zombie {
             vpid: AtomicU32::new(0),
             uid: AtomicU32::new(0),
             code: AtomicU64::new(0),
+            from: AtomicU32::new(0),
+            known: AtomicU32::new(0),
+            given: AtomicU32::new(0),
+            times: [const { AtomicU64::new(0) }; 2],
             at: AtomicU32::new(0),
             pgid: AtomicU32::new(0),
             sid: AtomicU32::new(0),
@@ -211,10 +258,10 @@ fn show(t: &Table, e: &Entry) -> Zombie {
         };
         copy.keep(v);
         if e.at.load(SeqCst) != 0 {
-            return shape(t, e, &copy);
+            return f(&copy);
         }
     }
-    shape(t, e, e)
+    f(e)
 }
 
 fn shape(t: &Table, e: &Entry, data: &Entry) -> Zombie {
@@ -232,9 +279,12 @@ fn shape(t: &Table, e: &Entry, data: &Entry) -> Zombie {
 
 /// The zombies this container sees.
 pub fn zombies() -> Vec<Zombie> {
+    // One whose parent is in another container is in both tables.
+    let mut seen = BTreeSet::new();
     open_or_mine()
         .into_iter()
         .flat_map(|t| waiting(t).map(move |e| show(t, e)))
+        .filter(|z| seen.insert(z.real))
         .collect()
 }
 

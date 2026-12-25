@@ -69,7 +69,7 @@ guest 自己打开其卷中的文件，速度与原生 Windows 程序相同。�
 | `cpu_rt_*` | 丢弃并给出警告，与 Docker 在 cgroup v2 主机上一致 |
 | `oom_kill_disable`、`oom_score_adj` | `oom_kill_disable` 改为挂起而不是杀死；`oom_score_adj` 在 `/proc` 中可见，并影响选择杀死哪个进程（-1000 永远不会被选中） |
 | `privileged`、`cap_add`、`cap_drop`、`security_opt`、`group_add`、`sysctls` | 由加载器模拟（见[容器](containers.md)）；绝不会放宽 AppContainer |
-| `pid`、`ipc` | `pid: host` 和 `container:x` 共享 PID namespace（`/proc`、信号）；`ipc: shareable`、`host` 和 `container:x` 共享 SysV IPC、POSIX 队列和 `/dev/shm` |
+| `pid`、`ipc` | `pid: host` 和 `container:x` 共享 PID namespace（`/proc`、信号）。使用 `container:x` 时，孤儿进程归 `x` 的第一个进程，由它等待；它结束时其他进程也随之结束；`ipc: shareable`、`host` 和 `container:x` 共享 SysV IPC、POSIX 队列和 `/dev/shm` |
 
 ## ELFO_SANDBOX 模式
 

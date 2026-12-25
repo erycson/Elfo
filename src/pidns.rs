@@ -24,8 +24,21 @@ pub fn prepare(mode: &str) -> Result<(), String> {
                     "cannot join PID of a non running container: {target}"
                 ));
             }
-            status::set(id, "pid_mode", &format!("container:{name}"));
-            "join"
+            // The namespace of one that joined another is that other's.
+            let theirs = containers::running(&name)
+                .and_then(|t| status::all_fields(t).remove("pid_mode"))
+                .unwrap_or_default();
+            match theirs.as_str() {
+                "host" => "host",
+                "" => {
+                    status::set(id, "pid_mode", &format!("container:{name}"));
+                    "join"
+                }
+                joined => {
+                    status::set(id, "pid_mode", joined);
+                    "join"
+                }
+            }
         }
     };
     if shared == "host" {
@@ -114,5 +127,13 @@ pub fn poll() {
         return;
     }
     let roots: Vec<u32> = text.lines().filter_map(|l| l.parse().ok()).collect();
-    tree::set_peers(&roots);
+    let left = tree::set_peers(&roots);
+    if !left.is_empty() {
+        let killed = crate::process::code_by_signal(crate::signals::SIGKILL, false);
+        for root in left {
+            tree::abandon(root, killed);
+        }
+        let _p = crate::threads::port_host();
+        crate::process::adopt_given();
+    }
 }

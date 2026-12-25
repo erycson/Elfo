@@ -13,6 +13,10 @@ All notable changes to this project are written here. The format follows
 - The orphans of a container become children of its first process, which hears of their end and waits
   for them, running or already ended, left by an exit, by a kill or by `exec`; its `wait` used to say
   that there was no child. With `--init` they are reaped as before.
+- With `--pid container:x` (Compose `pid: service:x`), the orphans of the container that joined become
+  children of the first process of `x`, which hears of their end and waits for them, also of what
+  is left when the first process of the one that joined ends or is killed. Joining one that joined
+  another shares the namespace of that other.
 - `/proc` lists the processes that ended and wait to be reaped, in state `Z` with their name, parent, group,
   session and ids, so `ps` shows them. `kill` with signal 0, `getpgid` and `getsid` find those of
   other processes too.
@@ -111,6 +115,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- In a container, `/proc/<pid>/maps`, `smaps`, `limits`, `io`, `auxv`, `ns/` and `fdinfo/` of another
+  process were missing, after 2 s of waiting, and `process_vm_readv` waited as long: Windows did not
+  let a process of a container make the pipe on which it answers.
 - With `--memory`, a container that wrote large files to its own root exited with 137, and lost all it
   had written, though its program had ended well: saving the files made copies of them in memory,
   and the OOM killer ended the container for it, also every few seconds while it ran, at `stop` and

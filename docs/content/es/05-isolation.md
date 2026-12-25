@@ -69,7 +69,7 @@ Un archivo o carpeta **movido** dentro de un volumen conserva los permisos que t
 | `cpu_rt_*` | Se descartan con un aviso, como hace Docker en un host con cgroup v2 |
 | `oom_kill_disable`, `oom_score_adj` | `oom_kill_disable` suspende en vez de matar; `oom_score_adj` se ve en `/proc` y pesa en la elección del proceso que se mata (-1000 nunca se elige) |
 | `privileged`, `cap_add`, `cap_drop`, `security_opt`, `group_add`, `sysctls` | Simulados por el cargador (véase [Contenedores](containers.md)); nunca relajan el AppContainer |
-| `pid`, `ipc` | `pid: host` y `container:x` comparten el espacio de PID (`/proc`, señales); `ipc: shareable`, `host` y `container:x` comparten IPC SysV, colas POSIX y `/dev/shm` |
+| `pid`, `ipc` | `pid: host` y `container:x` comparten el espacio de PID (`/proc`, señales). Con `container:x`, los huérfanos pasan al primer proceso de `x`, que espera por ellos, y su fin termina los demás; `ipc: shareable`, `host` y `container:x` comparten IPC SysV, colas POSIX y `/dev/shm` |
 
 ## Modos de ELFO_SANDBOX
 

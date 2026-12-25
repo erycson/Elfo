@@ -35,9 +35,11 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::core::BOOL;
 
+mod across;
 mod unreaped;
+pub use across::{abandon, bequeath, hand_over, take_foreign, tell_end};
 pub use unreaped::{
-    Zombie, code_left, forget, has_child, pass, reaped, zombie, zombies, zombies_of,
+    Zombie, code_left, forget, has_child, pass, reaped, times_left, zombie, zombies, zombies_of,
 };
 
 const SLOTS: usize = 1024;
@@ -103,6 +105,9 @@ struct Adoption {
     /// already in the subreaper's own table.
     pid: AtomicU32,
     virt: AtomicU32,
+    /// Whose child it is: `to`, or the first process of another container, for which `to` watches
+    /// it (see `across`).
+    parent: AtomicU32,
     process: AtomicU64,
     done: AtomicU64,
 }
@@ -251,12 +256,19 @@ fn open_or_mine() -> Vec<&'static Table> {
     table().into_iter().chain(peers()).collect()
 }
 
-/// Which containers share the namespace from now on (their first processes).
-pub fn set_peers(roots: &[u32]) {
-    let Some(t) = table() else { return };
+/// Which containers share the namespace from now on (their first processes). Answers those that no
+/// longer do.
+pub fn set_peers(roots: &[u32]) -> Vec<u32> {
+    let Some(t) = table() else { return Vec::new() };
+    let left = (t.peers.iter().map(|p| p.load(SeqCst)))
+        .filter(|r| *r != 0 && !roots.contains(r))
+        .collect();
     for (i, p) in t.peers.iter().enumerate() {
         p.store(roots.get(i).copied().unwrap_or(0), SeqCst);
     }
+    // Opened while they are there: what one that is killed leaves is read from its table.
+    peers();
+    left
 }
 
 /// The pid this container shows for pid `vpid` of table `of`.
@@ -798,7 +810,8 @@ pub fn subreaper_above() -> Option<u32> {
     let mut pid = ppid_real(self_pid());
     // Bounded: a pid taken again could make a ring of the chain.
     for _ in 0..SLOTS {
-        if pid == 1 {
+        // The first process of another container is the reaper itself.
+        if pid == 1 || find_slot(table()?, pid).is_none() {
             break;
         }
         if slot(pid)?.subreaper.load(SeqCst) != 0 {
@@ -815,18 +828,38 @@ fn first_reaper() -> Option<u32> {
     Some(root()).filter(|&r| virt(r) == 1)
 }
 
+/// Who takes orphans.
+#[derive(Clone, Copy)]
+pub struct Reaper {
+    /// Their parent from then on.
+    pub parent: u32,
+    /// Who holds their handles: the parent or, when it is the first process of another container,
+    /// the first of this one (see `across`).
+    pub by: u32,
+}
+
+impl Reaper {
+    fn itself(pid: u32) -> Self {
+        Self {
+            parent: pid,
+            by: pid,
+        }
+    }
+}
+
 /// Who takes the orphans of this process: the nearest child subreaper above it, or pid 1.
-pub fn reaper_above() -> Option<u32> {
-    subreaper_above()
-        .or_else(first_reaper)
-        .filter(|&r| r != self_pid())
+pub fn reaper_above() -> Option<Reaper> {
+    (subreaper_above().or_else(first_reaper))
+        .map(Reaper::itself)
+        .or_else(across::reaper)
+        .filter(|r| r.parent != self_pid())
 }
 
 /// Who takes those of a child of this process.
-pub fn reaper_from_here() -> Option<u32> {
+pub fn reaper_from_here() -> Option<Reaper> {
     let me = self_pid();
     if is_subreaper() || first_reaper() == Some(me) {
-        return Some(me);
+        return Some(Reaper::itself(me));
     }
     reaper_above()
 }
@@ -863,9 +896,9 @@ pub fn claim(pid: u32, from: u32, to: u32) -> bool {
     mine
 }
 
-/// Gives a child of this process, running or a zombie, to `to`, in whose handle table `process`
-/// and `done` already are. False when too many are on their way.
-pub fn give_to(to: u32, pid: u32, virt: u32, process: u64, done: u64) -> bool {
+/// Gives a child of this process, running or a zombie, to `to`, in whose handle table (that of
+/// `to.by`) `process` and `done` already are. False when too many are on their way.
+pub fn give_to(to: Reaper, pid: u32, virt: u32, process: u64, done: u64) -> bool {
     let Some(t) = table() else { return false };
     let free = |a: &Adoption| {
         let old = a.to.load(SeqCst);
@@ -879,16 +912,17 @@ pub fn give_to(to: u32, pid: u32, virt: u32, process: u64, done: u64) -> bool {
     a.virt.store(virt, SeqCst);
     a.process.store(process, SeqCst);
     a.done.store(done, SeqCst);
+    a.parent.store(to.parent, SeqCst);
     if let Some(v) = slot(pid) {
-        v.ppid.store(to, SeqCst);
+        v.ppid.store(to.parent, SeqCst);
     }
-    pass(pid, self_pid(), to);
-    a.to.store(to, SeqCst);
+    pass(pid, self_pid(), to.parent);
+    a.to.store(to.by, SeqCst);
     true
 }
 
-/// A child given to this process: (real pid, guest pid, process handle, end event).
-pub fn take_given() -> Option<(u32, u32, u64, u64)> {
+/// A child given to this process: (real pid, guest pid, parent, process handle, end event).
+pub fn take_given() -> Option<(u32, u32, u32, u64, u64)> {
     let t = table()?;
     let me = self_pid();
     let a = t.adoptions.iter().find(|a| {
@@ -897,6 +931,7 @@ pub fn take_given() -> Option<(u32, u32, u64, u64)> {
     let got = (
         a.pid.load(SeqCst),
         a.virt.load(SeqCst),
+        a.parent.load(SeqCst),
         a.process.load(SeqCst),
         a.done.load(SeqCst),
     );
