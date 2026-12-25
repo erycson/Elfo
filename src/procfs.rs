@@ -110,7 +110,9 @@ pub fn publish() {
     let data = {
         let g = lock();
         let Some(p) = g.as_ref() else { return };
-        let i = crate::cred::ids().map(|v| v.to_string()).join(" ");
+        let ids = crate::cred::ids();
+        crate::tree::set_uid(ids[0]);
+        let i = ids.map(|v| v.to_string()).join(" ");
         let strings = |list: &[String]| {
             let mut v = Vec::new();
             for s in list {

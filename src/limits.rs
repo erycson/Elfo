@@ -448,7 +448,11 @@ pub fn set_rlimit(resource: u64, soft: u64, hard: u64, root: bool) -> Result<(),
     if hard > cur_hard && !root {
         return Err(EPERM);
     }
-    with(|r| r.rlimits[i] = (soft, hard));
+    // A program run by itself has no table from a container; it sets its limits all the same.
+    RT.lock()
+        .expect("limits mutex poisoned")
+        .get_or_insert_with(|| build(BTreeMap::new(), None))
+        .rlimits[i] = (soft, hard);
     Ok(())
 }
 

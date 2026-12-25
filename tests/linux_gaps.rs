@@ -72,3 +72,12 @@ fn proc_entries_of_itself_and_of_another_process() {
     );
     assert_eq!(stdout, expected);
 }
+
+#[test]
+fn zombies_and_a_users_threads_are_tasks() {
+    let (stdout, _) = output("musl/tasks", &[], &[]);
+    // 11 is EAGAIN.
+    let expected = "alone 1\nzombie 2\nreaped 1\nignored 1\nroot 1\nthird 1\n\
+                    fork -1 11\nthread 11\nthread 0\n";
+    assert_eq!(stdout, expected);
+}

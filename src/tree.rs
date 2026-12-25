@@ -76,6 +76,8 @@ struct Slot {
     warning_memory: AtomicU32,
     /// Threads of the process besides its first: what `pids.max` counts is threads.
     extra: AtomicU32,
+    /// Real user id: what `RLIMIT_NPROC` counts tasks by.
+    uid: AtomicU32,
     pending: AtomicU64,
     sender: [AtomicU32; 65],
     code: [AtomicU32; 65],
@@ -124,6 +126,12 @@ struct Table {
     pids_max: AtomicU64,
     tasks_peak: AtomicU64,
     tasks_refused: AtomicU64,
+    /// The children `fork` made that their parent has not reaped (parent << 32 | child, both real
+    /// pids), the user of each, and how far the array was ever used. Once a child has ended, its
+    /// entry is a zombie: still a task, as to Linux's pids controller.
+    unreaped: [AtomicU64; SLOTS],
+    unreaped_uid: [AtomicU32; SLOTS],
+    unreaped_top: AtomicUsize,
     slots: [Slot; SLOTS],
 }
 
@@ -710,10 +718,91 @@ fn slot(pid: u32) -> Option<&'static Slot> {
 // Linux's pids controller counts tasks: each process of the table is one, plus its other threads.
 
 fn tasks_in(t: &Table) -> u64 {
-    (t.taken().iter())
+    let living: u64 = (t.taken().iter())
         .filter(|v| v.pid.load(SeqCst) != 0)
         .map(|v| 1 + u64::from(v.extra.load(SeqCst)))
-        .sum()
+        .sum();
+    living + zombies(t).count() as u64
+}
+
+/// The users of the processes that ended and wait to be reaped. One whose parent is gone too is
+/// reaped by init at once.
+fn zombies(t: &Table) -> impl Iterator<Item = u32> {
+    let there = |pid: u32| t.taken().iter().any(|v| v.pid.load(SeqCst) == pid);
+    let top = t.unreaped_top.load(SeqCst).min(SLOTS);
+    (0..top).filter_map(move |i| {
+        let e = t.unreaped[i].load(SeqCst);
+        let (parent, child) = ((e >> 32) as u32, e as u32);
+        (e != 0 && !there(child) && there(parent)).then(|| t.unreaped_uid[i].load(SeqCst))
+    })
+}
+
+/// The tasks of the real user `uid`: its processes, their threads and its zombies.
+fn user_tasks(t: &Table, uid: u32) -> u64 {
+    let living: u64 = (t.taken().iter())
+        .filter(|v| v.pid.load(SeqCst) != 0 && v.uid.load(SeqCst) == uid)
+        .map(|v| 1 + u64::from(v.extra.load(SeqCst)))
+        .sum();
+    living + zombies(t).filter(|&u| u == uid).count() as u64
+}
+
+/// `RLIMIT_NPROC`, as `copy_process` checks it: the tasks of the real user, the new one among
+/// them. Root and who may override resource limits are not held to it.
+fn past_nproc(t: &Table) -> bool {
+    const CAP_SYS_ADMIN: usize = 21;
+    const CAP_SYS_RESOURCE: usize = 24;
+    let (limit, uid) = (crate::limits::nproc(), crate::cred::ids()[0]);
+    if limit == crate::limits::INFINITY
+        || uid == 0
+        || crate::caps::has(CAP_SYS_ADMIN)
+        || crate::caps::has(CAP_SYS_RESOURCE)
+        || user_tasks(t, uid) <= limit
+    {
+        return false;
+    }
+    free_gone(t);
+    user_tasks(t, uid) > limit
+}
+
+/// This process has a child to reap.
+pub fn has_child(child: u32) {
+    let Some(t) = table() else { return };
+    let e = u64::from(self_pid()) << 32 | u64::from(child);
+    for (i, slot) in t.unreaped.iter().enumerate() {
+        // Free, or left by a parent that is gone.
+        let old = slot.load(SeqCst);
+        let free = old == 0 || find_slot(t, (old >> 32) as u32).is_none();
+        if free && slot.compare_exchange(old, e, SeqCst, SeqCst).is_ok() {
+            t.unreaped_uid[i].store(crate::cred::ids()[0], SeqCst);
+            t.unreaped_top.fetch_max(i + 1, SeqCst);
+            return;
+        }
+    }
+}
+
+/// This process reaped its child.
+pub fn reaped(child: u32) {
+    let Some(t) = table() else { return };
+    let e = u64::from(self_pid()) << 32 | u64::from(child);
+    for slot in &t.unreaped[..t.unreaped_top.load(SeqCst).min(SLOTS)] {
+        let _ = slot.compare_exchange(e, 0, SeqCst, SeqCst);
+    }
+}
+
+fn find_slot(t: &Table, pid: u32) -> Option<&Slot> {
+    t.taken().iter().find(|v| v.pid.load(SeqCst) == pid)
+}
+
+/// The real user of this process changed, or is being told for the first time.
+pub fn set_uid(uid: u32) {
+    let Some(t) = table() else { return };
+    t.slots[MY.load(SeqCst)].uid.store(uid, SeqCst);
+    let me = self_pid();
+    for i in 0..t.unreaped_top.load(SeqCst).min(SLOTS) {
+        if t.unreaped[i].load(SeqCst) as u32 == me {
+            t.unreaped_uid[i].store(uid, SeqCst);
+        }
+    }
 }
 
 /// Frees the slots of the processes that fell without saying so.
@@ -749,6 +838,10 @@ pub fn add_task() -> bool {
             t.tasks_refused.fetch_add(1, SeqCst);
             return false;
         }
+    }
+    if past_nproc(t) {
+        drop_task();
+        return false;
     }
     t.tasks_peak.fetch_max(n, SeqCst);
     true
@@ -792,7 +885,8 @@ pub fn tasks_of(root: u32) -> u64 {
                 pid != 0 && pid != u32::MAX && !gone(pid)
             })
             .map(|v| 1 + u64::from(v.extra.load(SeqCst)))
-            .sum()
+            .sum::<u64>()
+            + zombies(t).count() as u64
     })
 }
 
@@ -840,6 +934,7 @@ pub fn was_born(i: usize, child: u32, parent: u32, apart: bool) {
         v.stop.store(0, SeqCst);
         v.adj.store(p.adj.load(SeqCst), SeqCst);
         v.warning_mq.store(0, SeqCst);
+        v.uid.store(p.uid.load(SeqCst), SeqCst);
         v.pid.store(child, SeqCst);
     }
     register(child, v.vpid.load(SeqCst));

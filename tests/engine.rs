@@ -769,7 +769,26 @@ fn nproc_and_io_rate_limits_are_enforced() {
     if !image(&home, &ctx) {
         return;
     }
-    // One process only: the shell cannot start another.
+    // One task only: the shell of a user cannot start another; root is not held to it.
+    let o = elfo(
+        &home,
+        &[
+            "run",
+            "--ulimit",
+            "nproc=1",
+            "-u",
+            "1000",
+            "bb",
+            "sh",
+            "-c",
+            "/bin/busybox true; echo rc=$?",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("Resource temporarily unavailable"),
+        "{}",
+        describe(&o)
+    );
     let o = elfo(
         &home,
         &[
@@ -782,11 +801,7 @@ fn nproc_and_io_rate_limits_are_enforced() {
             "/bin/busybox true; echo rc=$?",
         ],
     );
-    assert!(
-        String::from_utf8_lossy(&o.stderr).contains("Resource temporarily unavailable"),
-        "{}",
-        describe(&o)
-    );
+    assert!(text(&o).contains("rc=0"), "{}", describe(&o));
     // 100 KB/s of writes: 300 KB cannot take less than two seconds.
     let start = std::time::Instant::now();
     let o = elfo(

@@ -247,12 +247,6 @@ fn clone_process(
         return -crate::sys::errno::EAGAIN;
     }
     let charge = Charge(charged);
-    // RLIMIT_NPROC (ulimits): no more processes than the limit.
-    if crate::limits::nproc() != crate::limits::INFINITY
-        && crate::tree::pids().len() as u64 >= crate::limits::nproc()
-    {
-        return -crate::sys::errno::EAGAIN;
-    }
     // Held until the child has its copies of the associations.
     crate::files::socket::table::open();
     let hubs = crate::files::sctp_hubs();
@@ -435,6 +429,7 @@ fn clone_process(
         0 => info.pid as u32,
         v => v,
     };
+    tree::has_child(info.pid as u32);
     watch(info.process, done, info.pid as u32, child_virtual);
     children().push(Child {
         pid: info.pid as u32,
@@ -556,6 +551,7 @@ fn exit_code(f: &Child) -> Option<u32> {
 
 /// The child left the list: its handle is kept while Windows still counts the process.
 fn retire(f: Child) {
+    tree::reaped(f.pid);
     let mut list = dying();
     list.push(f.process);
     list.retain(|&h| {
