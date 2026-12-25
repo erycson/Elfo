@@ -382,7 +382,18 @@ fn written(h: HANDLE, base: usize, size: usize, seen: &mut BTreeMap<usize, u64>)
 /// are the images, the files of the host and, among what the container has in memory, the files
 /// of its root (`section::CACHE` and the ranges in `cached`); what a private mapping of one of them
 /// changed is the process's.
-fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>, cached: &[(u64, u64)]) -> (usize, usize) {
+fn touched(
+    h: HANDLE,
+    seen: &mut BTreeMap<usize, u64>,
+    cached: impl Fn() -> Vec<(u64, u64)>,
+) -> (usize, usize) {
+    let among = |all: &[(u64, u64)], base: usize| {
+        all.iter()
+            .any(|&(a, n)| (a..a + n).contains(&(base as u64)))
+    };
+    let known = cached();
+    // The views counted: where, and the bytes of each kind.
+    let mut views = Vec::new();
     const BATCH: usize = 4096;
     let (mut private, mut shared) = (0usize, 0usize);
     // What is no longer committed drops out of the set.
@@ -403,10 +414,7 @@ fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>, cached: &[(u64, u64)]) ->
             continue;
         }
         if m.Type == MEM_MAPPED
-            && (crate::section::CACHE.contains(&(base as u64))
-                || cached
-                    .iter()
-                    .any(|&(a, n)| (a..a + n).contains(&(base as u64))))
+            && (crate::section::CACHE.contains(&(base as u64)) || among(&known, base))
         {
             continue;
         }
@@ -428,6 +436,7 @@ fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>, cached: &[(u64, u64)]) ->
         if m.Type == MEM_PRIVATE {
             written(h, base, m.RegionSize, &mut old);
         }
+        let before = (private, shared);
         let mut next = base;
         while next < at {
             pages.clear();
@@ -465,6 +474,20 @@ fn touched(h: HANDLE, seen: &mut BTreeMap<usize, u64>, cached: &[(u64, u64)]) ->
                 } else {
                     private += PAGE;
                 }
+            }
+        }
+        if m.Type == MEM_MAPPED && before != (private, shared) {
+            views.push((base, m.RegionSize, private - before.0, shared - before.1));
+        }
+    }
+    // The program runs meanwhile: it may have mapped a file, and touched it, since `known`.
+    if !views.is_empty() {
+        let now = cached();
+        for (base, size, own, common) in views {
+            if among(&now, base) {
+                private -= own;
+                shared -= common;
+                mark(seen, base as u64, size as u64, false);
             }
         }
     }
@@ -506,17 +529,17 @@ fn read_u64(h: HANDLE, at: usize) -> Option<u64> {
 }
 
 /// The files of the container's root the process has mapped to share: `(address, bytes)`.
-fn views(p: &Process) -> Vec<(u64, u64)> {
-    if p.account == 0 {
+fn views(process: HANDLE, account: usize) -> Vec<(u64, u64)> {
+    if account == 0 {
         return Vec::new();
     }
-    let n = read_u64(p.handle, p.account + offset_of!(Account, views)).unwrap_or(0) as usize;
+    let n = read_u64(process, account + offset_of!(Account, views)).unwrap_or(0) as usize;
     let mut all = vec![(0u64, 0u64); n.min(VIEWS)];
     // SAFETY: pairs of integers, as `Event` is, into an array of the size passed.
     let ok = unsafe {
         ReadProcessMemory(
-            p.handle,
-            (p.account + offset_of!(Account, cached)) as *const c_void,
+            process,
+            (account + offset_of!(Account, cached)) as *const c_void,
             all.as_mut_ptr().cast(),
             size_of_val(&all[..]),
             std::ptr::null_mut(),
@@ -959,8 +982,8 @@ impl Monitor {
                     // No fault since the last look: nothing new was touched.
                     Some((faults, private, shared)) if faults == p.faults => (private, shared),
                     _ => {
-                        let cached = views(p);
-                        touched(p.handle, &mut p.seen, &cached)
+                        let (process, account) = (p.handle, p.account);
+                        touched(process, &mut p.seen, || views(process, account))
                     }
                 };
                 p.scanned = Some((p.faults, private, shared));
@@ -1047,6 +1070,21 @@ impl Monitor {
 
     /// SIGKILL to one process.
     fn kill(&mut self, pid: u32, killed: &mut impl FnMut()) {
+        for (at, p) in self.processes.iter().filter(|_| crate::trace::enabled()) {
+            crate::trace!(
+                "oom kills {pid}: process {at} may have {} KiB resident and has {} private and {} \
+                 shared, committed {} and {}; looked at {}: {:?}; its record {:#x} names {} files",
+                p.cap >> 10,
+                p.private >> 10,
+                p.shared >> 10,
+                p.commit >> 10,
+                p.shared_commit >> 10,
+                p.trimmed,
+                p.scanned,
+                p.account,
+                views(p.handle, p.account).len()
+            );
+        }
         let Some(p) = self.processes.remove(&pid) else {
             return;
         };
@@ -1439,6 +1477,55 @@ mod tests {
         assert!(!m.processes[&pid].suspended, "there is room again");
         child.kill().expect("end the process");
         child.wait().expect("wait for its end");
+    }
+
+    /// Pages seen in shared memory are still charged once trimmed. Of those that were not seen
+    /// before, Windows may say nothing: how many it tells of is printed, for each version.
+    #[test]
+    fn trimmed_shared_memory_is_still_charged() {
+        const SIZE: usize = 8 << 20;
+        let s = crate::section::create_anon(SIZE as u64).expect("section");
+        let view = crate::section::map(
+            &s,
+            0,
+            SIZE as u64,
+            windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            None,
+        )
+        .expect("view")
+        .base;
+        // SAFETY: the view just made.
+        unsafe { std::ptr::write_bytes(view as *mut u8, 1, SIZE) };
+        // SAFETY: the pseudo-handle of this process.
+        let me = unsafe { GetCurrentProcess() };
+        let there = |seen: &BTreeMap<usize, u64>| -> u32 {
+            (view as usize / PAGE..(view as usize + SIZE) / PAGE)
+                .map(|p| (seen.get(&(p / 64)).copied().unwrap_or(0) >> (p % 64)) as u32 & 1)
+                .sum()
+        };
+        let mut seen = BTreeMap::new();
+        touched(me, &mut seen, Vec::new);
+        assert_eq!(there(&seen), (SIZE / PAGE) as u32);
+        // Twice, as the first may only unlock.
+        crate::section::trim(view, SIZE as u64);
+        crate::section::trim(view, SIZE as u64);
+        let mut anew = BTreeMap::new();
+        touched(me, &mut anew, Vec::new);
+        crate::trace::print(&format!(
+            "of {} trimmed shared pages Windows tells of {}\n",
+            SIZE / PAGE,
+            there(&anew)
+        ));
+        touched(me, &mut seen, Vec::new);
+        assert_eq!(there(&seen), (SIZE / PAGE) as u32);
+        // A file of the root, mapped after the look began.
+        let looked = std::cell::Cell::new(false);
+        touched(me, &mut seen, || match looked.replace(true) {
+            false => Vec::new(),
+            true => vec![(view, SIZE as u64)],
+        });
+        assert_eq!(there(&seen), 0);
+        crate::section::unmap(view);
     }
 
     #[test]

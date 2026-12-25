@@ -684,7 +684,6 @@ pub fn fill(addr: u64, sec: &Section, off: u64, len: u64, prot: u32) -> Result<(
 
 /// Undoes the view at `addr`, leaving a placeholder: the address stays reserved and access faults.
 pub fn empty(addr: u64) {
-    crate::charge::no_longer_cached(addr);
     // SAFETY: `addr` is the base of a view that replaced a placeholder.
     unsafe {
         NtUnmapViewOfSectionEx(
@@ -693,6 +692,8 @@ pub fn empty(addr: u64) {
             MEM_PRESERVE_PLACEHOLDER,
         )
     };
+    // Only now: the killer may look in between.
+    crate::charge::no_longer_cached(addr);
 }
 
 /// Reserves `len` bytes of address space as a placeholder (`at`: requested address, multiple of 64 KB).

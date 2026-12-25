@@ -171,7 +171,7 @@ pub fn cached(addr: u64, len: u64) {
     }
 }
 
-/// The view at `addr` is about to go, if it was one of those.
+/// The view at `addr` is gone, if it was one of those. Before anything else is mapped there.
 pub fn no_longer_cached(addr: u64) {
     let used = ACCOUNT.views.load(SeqCst) as usize;
     for v in &ACCOUNT.cached[..used] {

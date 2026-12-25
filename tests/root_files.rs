@@ -12,6 +12,7 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(args)
         .env("ELFO_HOME", home)
+        .env("LOADER_TRACE", "1")
         .stdin(Stdio::null())
         .output_in_time()
         .expect("run the loader")
@@ -47,7 +48,8 @@ fn image(name: &str) -> Option<(PathBuf, PathBuf)> {
 
 const KILLS: &str = "; echo dd=$?; grep '^oom_kill ' /sys/fs/cgroup/memory.events";
 
-/// Runs `script` under `limit`, and gives the exit status and what it said.
+/// Runs `script` under `limit`, and gives the exit status and what it said. Why the OOM killer
+/// acted goes to the output of the test.
 fn limited(home: &Path, limit: &str, script: &str) -> (Option<i32>, String) {
     let o = elfo(
         home,
@@ -66,6 +68,11 @@ fn limited(home: &Path, limit: &str, script: &str) -> (Option<i32>, String) {
             script,
         ],
     );
+    for line in String::from_utf8_lossy(&o.stderr).lines() {
+        if line.contains("oom kills") {
+            eprintln!("{limit} {script}: {line}");
+        }
+    }
     (
         o.status.code(),
         String::from_utf8_lossy(&o.stdout).to_string(),
