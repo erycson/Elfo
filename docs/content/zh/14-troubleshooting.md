@@ -46,7 +46,7 @@ elfo fixtures\alpine\busybox echo hi 2> trace.log
 
 ## 某个 syscall 未实现
 
-Elfo 只实现了 Linux 系统调用接口的一部分。如果程序因缺少 syscall 或功能而失败，请参见[兼容性](compatibility.md)。使用 `LOADER_TRACE` 查看失败的调用。
+Elfo 只实现了 Linux 系统调用接口的一部分。如果程序因缺少 syscall 或功能而失败，请参见[兼容性](compatibility.md)。与 Linux 一样，不会打印任何内容：程序会收到一个 errno，通常是 `ENOSYS`。设置 `LOADER_TRACE` 可查看该调用。
 
 ## 孤儿进程和过期记录
 

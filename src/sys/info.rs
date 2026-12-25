@@ -1,6 +1,6 @@
 //! System information and control: statfs, sysinfo, CPUs, priority, waiting and identity.
 
-use super::errno::{EACCES, EFAULT, EINTR, EINVAL, ENOENT, EPERM, ESRCH};
+use super::errno::{E2BIG, EACCES, EFAULT, EINTR, EINVAL, ENOENT, EOPNOTSUPP, EPERM, ESRCH};
 use super::fs::guest_path;
 use crate::files::{self, ops};
 use crate::mem;
@@ -213,7 +213,6 @@ fn thread_key(pid: u64) -> Option<u64> {
 /// `sched_setscheduler` (and `sched_setparam`, with no policy): the real-time ones need
 /// CAP_SYS_NICE, which a container does not have.
 pub fn sched_setscheduler(pid: u64, policy: Option<u64>, param: u64) -> i64 {
-    const RESET_ON_FORK: u64 = 0x4000_0000;
     if param == 0 || pid > i32::MAX as u64 {
         return -EINVAL;
     }
@@ -222,17 +221,149 @@ pub fn sched_setscheduler(pid: u64, policy: Option<u64>, param: u64) -> i64 {
     };
     // SAFETY: the guest's `struct sched_param`, one int.
     let priority = unsafe { mem::read(param, 4) };
-    let policy = policy.map(|p| p & !RESET_ON_FORK);
+    let reset = policy.map_or(0, |p| p as u32 & RESET_ON_FORK);
+    let policy = policy.map(|p| p & !u64::from(RESET_ON_FORK));
     match policy {
         Some(SCHED_FIFO | SCHED_RR) if (1..=99).contains(&priority) => -EPERM,
         Some(0 | 3 | 5) | None if priority == 0 => {
             if let Some(p) = policy {
-                POLICIES.lock().expect("sched").insert(key, p as u32);
+                POLICIES
+                    .lock()
+                    .expect("sched")
+                    .insert(key, p as u32 | reset);
             }
             0
         }
         _ => -EINVAL,
     }
+}
+
+/// Sizes of `struct sched_attr`: the first version, and with the utilization clamps.
+const SCHED_ATTR_SIZE_VER0: u64 = 48;
+const SCHED_ATTR_SIZE: u64 = 56;
+const SCHED_NORMAL: u32 = 0;
+const SCHED_BATCH: u32 = 3;
+const SCHED_IDLE: u32 = 5;
+const SCHED_DEADLINE: u32 = 6;
+const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
+const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
+const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
+const SCHED_FLAG_UTIL_CLAMP: u64 = 0x60;
+const SCHED_FLAG_ALL: u64 = 0x7f;
+/// SCHED_RESET_ON_FORK, as it goes along with the policy.
+const RESET_ON_FORK: u32 = 0x4000_0000;
+
+fn stored_policy(key: u64) -> u32 {
+    *POLICIES.lock().expect("sched").get(&key).unwrap_or(&0)
+}
+
+/// `sched_setattr`, as kernel/sched/core.c does it for a task without CAP_SYS_NICE; the real-time
+/// and deadline policies are refused, as in `sched_setscheduler`.
+pub fn sched_setattr(pid: u64, attr: u64, flags: u64) -> i64 {
+    if attr == 0 || pid > i32::MAX as u64 || flags != 0 {
+        return -EINVAL;
+    }
+    // SAFETY: the guest's structure, whose first field is its size.
+    let mut size = unsafe { mem::read(attr, 4) };
+    if size == 0 {
+        size = SCHED_ATTR_SIZE_VER0;
+    }
+    let too_big = || {
+        // SAFETY: the guest's size field, which the kernel rewrites with the size it knows.
+        unsafe { mem::write(attr, 4, SCHED_ATTR_SIZE) };
+        -E2BIG
+    };
+    if !(SCHED_ATTR_SIZE_VER0..=PAGE).contains(&size) {
+        return too_big();
+    }
+    // SAFETY: the guest passed `size` bytes.
+    let bytes = unsafe { mem::slice(attr, size as usize) };
+    // What a newer program knows and this one does not has to be zero.
+    if bytes.iter().skip(SCHED_ATTR_SIZE as usize).any(|&b| b != 0) {
+        return too_big();
+    }
+    let field = |at: usize, len: usize| {
+        let mut v = [0u8; 8];
+        if at + len <= bytes.len() {
+            v[..len].copy_from_slice(&bytes[at..at + len]);
+        }
+        u64::from_le_bytes(v)
+    };
+    let mut policy = field(4, 4) as u32;
+    let wanted = field(8, 8);
+    let mut nice = (field(16, 4) as i32).clamp(-20, 19);
+    let mut priority = field(20, 4) as u32;
+    let (runtime, deadline, period) = (field(24, 8), field(32, 8), field(40, 8));
+    if wanted & SCHED_FLAG_UTIL_CLAMP != 0 && size < SCHED_ATTR_SIZE {
+        return -EINVAL;
+    }
+    if (policy as i32) < 0 {
+        return -EINVAL;
+    }
+    let (Some(key), Some(i)) = (thread_key(pid), threads::entry(pid)) else {
+        return -ESRCH;
+    };
+    let now = stored_policy(key) & !RESET_ON_FORK;
+    if wanted & SCHED_FLAG_KEEP_POLICY != 0 {
+        policy = now;
+    }
+    if wanted & SCHED_FLAG_KEEP_PARAMS != 0 {
+        (nice, priority) = (threads::nice(i), 0);
+    }
+    let real_time = matches!(u64::from(policy), SCHED_FIFO | SCHED_RR);
+    let fair = matches!(policy, SCHED_NORMAL | SCHED_BATCH);
+    if !(real_time || fair || matches!(policy, SCHED_IDLE | SCHED_DEADLINE))
+        || wanted & !SCHED_FLAG_ALL != 0
+        || priority > 99
+        || real_time != (priority != 0)
+        || policy == SCHED_DEADLINE
+            && (runtime < 1024 || runtime > deadline || period != 0 && deadline > period)
+    {
+        return -EINVAL;
+    }
+    let lower = fair && nice < threads::nice(i) && !crate::caps::has(CAP_SYS_NICE);
+    let leaves_idle = now == SCHED_IDLE && policy != SCHED_IDLE && !crate::caps::has(CAP_SYS_NICE);
+    if lower || leaves_idle || real_time || policy == SCHED_DEADLINE {
+        return -EPERM;
+    }
+    // As a kernel without CONFIG_UCLAMP_TASK.
+    if wanted & SCHED_FLAG_UTIL_CLAMP != 0 {
+        return -EOPNOTSUPP;
+    }
+    let reset = if wanted & SCHED_FLAG_RESET_ON_FORK != 0 {
+        RESET_ON_FORK
+    } else {
+        0
+    };
+    POLICIES.lock().expect("sched").insert(key, policy | reset);
+    if fair && nice != threads::nice(i) {
+        return setpriority(PRIO_PROCESS, pid, nice as u64);
+    }
+    0
+}
+
+/// `sched_getattr`: the policy and `nice` of the thread, in as much of the structure as fits.
+pub fn sched_getattr(pid: u64, attr: u64, size: u64, flags: u64) -> i64 {
+    if attr == 0
+        || pid > i32::MAX as u64
+        || !(SCHED_ATTR_SIZE_VER0..=PAGE).contains(&size)
+        || flags != 0
+    {
+        return -EINVAL;
+    }
+    let (Some(key), Some(i)) = (thread_key(pid), threads::entry(pid)) else {
+        return -ESRCH;
+    };
+    let policy = stored_policy(key);
+    let size = size.min(SCHED_ATTR_SIZE);
+    let mut out = [0u8; SCHED_ATTR_SIZE as usize];
+    out[0..4].copy_from_slice(&(size as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&(policy & !RESET_ON_FORK).to_le_bytes());
+    out[8..16].copy_from_slice(&u64::from(policy & RESET_ON_FORK != 0).to_le_bytes());
+    out[16..20].copy_from_slice(&threads::nice(i).to_le_bytes());
+    // SAFETY: the guest passed at least `size` bytes.
+    unsafe { mem::slice_mut(attr, size as usize) }.copy_from_slice(&out[..size as usize]);
+    0
 }
 
 pub fn sched_getscheduler(pid: u64) -> i64 {

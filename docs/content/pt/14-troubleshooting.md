@@ -46,7 +46,7 @@ O loader imprime linhas `[trace]` no stderr. Para comparar os dois caminhos de i
 
 ## Uma syscall não está implementada
 
-O Elfo implementa parte da superfície de chamadas de sistema do Linux. Se um programa falha por falta de uma syscall ou de um recurso, veja [Compatibilidade](compatibility.md). Use `LOADER_TRACE` para ver a chamada que falha.
+O Elfo implementa parte da superfície de chamadas de sistema do Linux. Se um programa falha por falta de uma syscall ou de um recurso, veja [Compatibilidade](compatibility.md). Como no Linux, nada é impresso: o programa recebe um errno, em geral `ENOSYS`. Defina `LOADER_TRACE` para ver a chamada.
 
 ## Processos órfãos e registros obsoletos
 

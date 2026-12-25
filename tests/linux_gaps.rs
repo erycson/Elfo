@@ -1,0 +1,44 @@
+//! Behaviour of Linux and of a Docker container that programs count on.
+
+mod common;
+
+use common::{describe, fixture, run_loader};
+
+/// The output of a fixture that ran to the end.
+fn output(name: &str, args: &[&str], env: &[(&str, &str)]) -> (String, String) {
+    let out = run_loader(&fixture(name), args, env);
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn sched_attr_and_calls_a_container_does_not_have() {
+    let (stdout, stderr) = output("musl/sched_attr", &[], &[]);
+    let expected = "\
+get 0 size 56 policy 0 nice 0 prio 0
+get48 0 size 48 beyond 0xaaaaaaaa
+small -22 flags -22
+batch 0 policy 3 nice 5 scheduler 3 getpriority 5
+lower -1
+fifo -1
+policy4 -22
+short -7 size 56
+unknown -7 size 56
+zeros 0
+landlock -38
+landlock -38
+landlock -38
+rseq -38
+unknown-call -38
+";
+    assert_eq!(stdout, expected);
+    assert_eq!(
+        stderr, "",
+        "Linux prints nothing for a call it does not have"
+    );
+    let (_, traced) = output("musl/sched_attr", &[], &[("LOADER_TRACE", "1")]);
+    assert!(traced.contains("[loader] syscall 1000 not implemented"));
+}

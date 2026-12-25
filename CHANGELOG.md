@@ -24,6 +24,9 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- A system call that Elfo does not have prints nothing, as Linux: the program gets the errno
+  (`ENOSYS`; `LOADER_TRACE` still names the call). `sched_getattr` and `sched_setattr` work, and
+  `landlock_*` answers as a kernel without Landlock.
 - A program that traps after each of its own instructions (the TF flag) keeps doing so after the
   handler returns, sees none of the loader's code, and may step over a system call. It got one
   `SIGTRAP`, and could end at a system call.

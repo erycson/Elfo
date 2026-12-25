@@ -252,6 +252,10 @@ const SYS_EXECVEAT: u64 = 322;
 const SYS_IO_URING_SETUP: u64 = 425;
 const SYS_IO_URING_REGISTER: u64 = 427;
 const SYS_CLONE3: u64 = 435;
+const SYS_SCHED_SETATTR: u64 = 314;
+const SYS_SCHED_GETATTR: u64 = 315;
+const SYS_LANDLOCK_CREATE_RULESET: u64 = 444;
+const SYS_LANDLOCK_RESTRICT_SELF: u64 = 446;
 const SYS_PAUSE: u64 = 34;
 const SYS_SOCKET: u64 = 41;
 const SYS_CONNECT: u64 = 42;
@@ -655,6 +659,10 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         // musl and glibc have their own fallback path when these do not exist.
         SYS_MEMBARRIER => info::membarrier(a[0], a[1]),
         SYS_RSEQ => -errno::ENOSYS,
+        // As a kernel built without Landlock (Docker's default seccomp profile lets these through).
+        SYS_LANDLOCK_CREATE_RULESET..=SYS_LANDLOCK_RESTRICT_SELF => -errno::ENOSYS,
+        SYS_SCHED_SETATTR => info::sched_setattr(a[0], a[1], a[2]),
+        SYS_SCHED_GETATTR => info::sched_getattr(a[0], a[1], a[2], a[3]),
         SYS_PKEY_ALLOC => misc::pkey_alloc(a[0], a[1]),
         SYS_NAME_TO_HANDLE_AT => -errno::EOPNOTSUPP,
         // Like a Docker container without CAP_SYS_PTRACE and CAP_PERFMON: they exist and are denied.
@@ -757,7 +765,10 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_EXIT => threads::exit(a[0]),
         SYS_EXIT_GROUP => process::exit(a[0]),
         _ => {
-            eprintln!("[loader] syscall {nr} not implemented, args={:x?}", &a[..3]);
+            // Linux says nothing of a call it does not have; the program gets the errno.
+            if crate::trace::enabled() {
+                eprintln!("[loader] syscall {nr} not implemented, args={:x?}", &a[..3]);
+            }
             -errno::ENOSYS
         }
     }

@@ -49,6 +49,9 @@ const fn mask(nr: u64) -> u8 {
         93 => A | B | C,
         // getrlimit, getrusage, setuid, setgid, setgroups, getpgid, setfsuid, setfsgid, getsid.
         97 | 98 | 105 | 106 | 116 | 121..=124 => A,
+        // sched_setattr and sched_getattr.
+        314 => A | C,
+        315 => A | C | D,
         // setpgid, setreuid, setregid; setresuid and setresgid; rt_sigqueueinfo.
         109 | 113 | 114 | 129 => A | B,
         117 | 119 => A | B | C,

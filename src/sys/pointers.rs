@@ -122,6 +122,9 @@ const fn pointers(nr: u64) -> &'static [Use] {
         // time, clock_gettime and clock_getres.
         201 => &[Writes(0, 8)],
         228 | 229 => &[Writes(1, 16)],
+        // sched_setattr and sched_getattr.
+        314 => &[Reads(1, 4)],
+        315 => &[Writes(1, 48)],
         // sched_setaffinity and sched_getaffinity.
         203 => &[Reads(2, 1)],
         204 => &[Writes(2, 1)],

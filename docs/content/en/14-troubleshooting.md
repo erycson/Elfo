@@ -46,7 +46,7 @@ The loader prints `[trace]` lines to stderr. To compare the two interception pat
 
 ## A syscall is not implemented
 
-Elfo implements part of the Linux system call surface. If a program fails on a missing syscall or feature, see [Compatibility](compatibility.md). Use `LOADER_TRACE` to see the failing call.
+Elfo implements part of the Linux system call surface. If a program fails on a missing syscall or feature, see [Compatibility](compatibility.md). As on Linux, nothing is printed: the program gets an errno, usually `ENOSYS`. Set `LOADER_TRACE` to see the call.
 
 ## Orphan processes and stale records
 
